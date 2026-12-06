@@ -5,8 +5,8 @@
 //! over all accounts is MLX's active memory. The recorder only counts and reads here; its writes (scopes, moves,
 //! closes) belong to the engine's ledger (`engines/mlx/admission/ledger.zig`), which declares them for itself.
 //!
-//! Off unless `MLX_SERVE_ACCOUNTS` is set (`applyLever`, at process start). Off, the allocator's hooks return at one
-//! branch, so nothing is recorded.
+//! On with `MLX_SERVE_ACCOUNTS` or the memv4 admission lever (`MLX_SERVE_MEMV4`, on unless `=0`), at process start
+//! (`applyLever`). Off, the allocator's hooks return at one branch, so nothing is recorded.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -31,16 +31,17 @@ pub fn on() bool {
     return on_shared.get().*;
 }
 
-/// Turns the recorder on when the lever is set. Called first in `main()` and in each test process, before the first
+/// Turns the recorder on when a lever asks for it. Called first in `main()` and in each test process, before the first
 /// MLX buffer: a buffer allocated before recording starts would free as a miss.
 pub fn applyLever() void {
-    if (!env.on(.MLX_SERVE_ACCOUNTS)) return;
+    const asked = env.on(.MLX_SERVE_ACCOUNTS);
+    if (!asked and !env.notOff(.MLX_SERVE_MEMV4)) return;
     if (comptime !available) {
-        log.warn("[accounts] the allocator accounts lever is set, but this build has no recorder: it stays off\n", .{});
+        if (asked) log.warn("[accounts] the allocator accounts lever is set, but this build has no recorder: it stays off\n", .{});
         return;
     }
     if (mlx_account_enable() != 0) {
-        log.err("[accounts] the allocator accounts lever is set, but MLX buffers are already live: the recorder stays off\n", .{});
+        log.err("[accounts] the allocator accounts are asked for, but MLX buffers are already live: the recorder stays off\n", .{});
         return;
     }
     on_shared.get().* = true;

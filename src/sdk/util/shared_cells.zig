@@ -6,6 +6,7 @@ const std = @import("std");
 
 pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "admission_ledger", "engines/mlx/admission/ledger.zig" },
+    .{ "admission_memv4", "engines/mlx/admission/policy_memv4.zig" },
     .{ "admission_model_mark", "engines/mlx/admission/ledger.zig" },
     .{ "admission_port", "engines/mlx/admission/port.zig" },
     .{ "ane_offload", "sdk/ane/offload.zig" },

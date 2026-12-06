@@ -35,6 +35,9 @@ Memory bills + admission:
 - **Every memory account is the ledger's** (`admission/ledger.zig`, on with `MLX_SERVE_ACCOUNTS=1`): it alone opens,
   closes, scopes and moves one, each write taking its `Right`; a forward runs in its account's scope and the sweep adopts
   the slot's arrays after it, never a buffer a cache's entry account holds. A write outside it does not compile.
+- **memv4 is the port's default policy** (`policy_memv4.zig`, `MLX_SERVE_MEMV4=0`: main's): an admitted prompt's price less
+  what its accounts hold counts in the claim figures, no margin, until its prompt ends (`port.promptEnd`); it waits on
+  the prompt hold, with no queue of its own. A caller pricing its own claim sets `port.asking` so it never owes itself.
 - **KV is billed per CACHING LAYER at the arch's OWN K/V widths** (`kvBytesPerToken` ← `attnCacheLayerCount`; only `.attention` blocks of a `layer_block_types` hybrid; sliding rings in `slotFixedKvBytes`); STORED and SCORED widths are two parameters (`prefillScoreHeadDim`).
 - **The prefill working set includes the arch's OWN streams** (`prefillStreamBytesPerToken`: GDN q/k/v across cadence layers, MoE `top_k` replication) plus a RUNTIME floor (`PREFILL_RUNTIME_FLOOR_BYTES`); a lazily copied side-channel state must be NAMED in the cadence eval (`evalCadencePoint`, #366).
 - **The guard bills what the ARCH reads** (`prefillAttnKeys`, `prefillFfnWidth`, dsv4 own term); a bill follows its buffer (QSA ring once per slot, `qsaRingBytes`); qwen4 MTP head KV billed at its effective width (`--mtp-head-kv-quant` opt-in).

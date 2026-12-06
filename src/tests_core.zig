@@ -77,6 +77,7 @@ test {
     _ = @import("engines/mlx/admission/prefill_chunk.zig");
     _ = @import("engines/mlx/admission/port.zig");
     _ = @import("engines/mlx/admission/policy_main.zig");
+    _ = @import("engines/mlx/admission/policy_memv4.zig");
     _ = @import("engines/mlx/admission/port_test.zig");
     _ = @import("engines/mlx/admission/lifecycle.zig");
     _ = @import("engines/mlx/admission/engine_hooks.zig");

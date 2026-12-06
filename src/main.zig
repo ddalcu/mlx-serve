@@ -683,6 +683,7 @@ pub fn main(init: std.process.Init) !void {
     @import("shared_all.zig").keep();
     // Before the first MLX buffer: one allocated earlier would free outside the recorder.
     @import("mlx/accounts.zig").applyLever();
+    @import("engines/mlx/admission/policy_memv4.zig").install();
     const allocator = init.gpa;
     const io = init.io;
 

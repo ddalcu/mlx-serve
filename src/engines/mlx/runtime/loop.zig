@@ -60,6 +60,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     defer sch.inference_done.store(true, .release);
     // Outside every other scope this thread allocates in the process account.
     @import("../admission/ledger.zig").enterProcess();
+    @import("../admission/policy_memv4.zig").bindThread();
     // Covers shutdown and startup-load failure.
     defer sleep_inhibit.release();
 

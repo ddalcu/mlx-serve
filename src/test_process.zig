@@ -11,6 +11,8 @@ pub fn init() void {
     // MLX v0.33 routes a large affine qmm to an int8 MMA path; the kernel contract's `replaced` baselines
     // are byte-equal to the fp NAX qmm, so pin MLX to the fp path for the whole test process.
     env.set(.MLX_ENABLE_INT8_QMM, "0");
+    // The suites run main's admission unless a run asks for memv4.
+    if (env.get(.MLX_SERVE_MEMV4) == null) env.set(.MLX_SERVE_MEMV4, "0");
     @import("mlx/accounts.zig").applyLever();
     @import("mlx/state.zig").applyMlxCacheLimit();
     mlx.installErrorHandler();
