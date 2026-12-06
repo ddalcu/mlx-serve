@@ -1292,7 +1292,6 @@ pub fn loadDflashQuant(
 
     var weights = try model_mod.loadWeights(io, allocator, model_dir);
     defer weights.deinit();
-    try weights.materialize(null);
 
     var own_lm_head: ?DflashLinear = null;
     errdefer if (own_lm_head) |*head| head.deinit();
