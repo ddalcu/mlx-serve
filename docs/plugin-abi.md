@@ -1208,7 +1208,7 @@ Valid during `load` only.
 | `dir` | `*const PackDir` |  |  |
 | `settings_json` | `Str` | `.{}` |  |
 | `stream` | `Stream` | `.{}` |  |
-| `host` | `?*const Host` | `null` | The host table (P2 step 8); opaque until it lands. |
+| `host` | `?*const Host` | `null` | The process's host table (`sdk/host_process.zig`). |
 | `machine` | `?*const Machine` | `null` |  |
 
 ### `Lora` (extern struct)
