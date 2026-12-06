@@ -1019,7 +1019,7 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
     defer _ = mlx.mlx_map_string_to_string_free(meta_map);
     // The caller turns a bad file into a 400; its latch must not fail the next request.
     const had_error = mlx.errorPending();
-    mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, pathz, s)) catch |err| {
+    @import("load.zig").readSafetensors(&tensor_map, &meta_map, pathz, s) catch |err| {
         mlx.dropLatchedErrorUnless(had_error);
         return err;
     };

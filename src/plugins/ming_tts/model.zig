@@ -332,7 +332,7 @@ pub const Tensors = struct {
         // Loading is a CPU-only primitive; casts and views then run on `s`.
         const cpu = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(cpu);
-        try mlx.check(mlx.mlx_load_safetensors(&tm, &mm, pz.ptr, cpu));
+        try @import("../../sdk/weights/load.zig").readSafetensors(&tm, &mm, pz.ptr, cpu);
         const it = mlx.mlx_map_string_to_array_iterator_new(tm);
         defer _ = mlx.mlx_map_string_to_array_iterator_free(it);
         while (true) {

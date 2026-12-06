@@ -67,10 +67,11 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     defer _ = mlx.mlx_map_string_to_array_free(w);
     var meta = mlx.mlx_map_string_to_string_new();
     defer _ = mlx.mlx_map_string_to_string_free(meta);
-    if (mlx.mlx_load_safetensors(&w, &meta, path, cpu) != 0) {
+    // Through the weight reader: a pack file reads past the page cache on macOS (`sdk/weights/load.zig`).
+    @import("../../sdk/weights/load.zig").readSafetensors(&w, &meta, path, cpu) catch {
         out.* = Verdict.refuse(.failed, "_template: model.safetensors does not load");
         return null;
-    }
+    };
     const m = gpa.create(Model) catch {
         out.* = Verdict.refuse(.failed, "_template: out of memory");
         return null;

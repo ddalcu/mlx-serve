@@ -66,7 +66,7 @@ pub fn loadComponent(allocator: std.mem.Allocator, path: [:0]const u8, s: S) !Co
     defer _ = mlx.mlx_map_string_to_array_free(tensor_map);
     var meta_map = mlx.mlx_map_string_to_string_new();
     defer _ = mlx.mlx_map_string_to_string_free(meta_map);
-    try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path, s));
+    try @import("../../sdk/weights/load.zig").readSafetensors(&tensor_map, &meta_map, path, s);
 
     const iter = mlx.mlx_map_string_to_array_iterator_new(tensor_map);
     defer _ = mlx.mlx_map_string_to_array_iterator_free(iter);

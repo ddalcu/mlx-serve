@@ -2,11 +2,14 @@
 //! open + pread, so a load leaves the file's pages cached beside the array buffers: a pack near the RAM size then
 //! has its weights compressed under the cache until the kernel kills the process. This one opens the file with
 //! F_NOCACHE and read-ahead off; `mlx_load_safetensors_reader` reads the header through `read` and each tensor
-//! through `read_at_offset`. Darwin only. A failed read panics naming the file, as MLX's own reader throws.
+//! through `read_at_offset`. Darwin only. A file shorter than its header says fails the load by name
+//! (`error.TruncatedShard`) before any tensor is read; a failed read after that panics naming the file, as MLX's own
+//! reader throws.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const mlx = @import("../../mlx/ffi.zig");
+const log = @import("../util/log.zig");
 
 /// Per-worker staging buffer: page-aligned (the page allocator), a multiple of every page size.
 const stage_bytes: usize = 4 << 20;
@@ -38,6 +41,37 @@ const Desc = struct {
         errdefer a.destroy(d);
         d.* = .{ .fd = fd, .size = @intCast(size), .label = try a.dupeSentinel(u8, path, 0) };
         return d;
+    }
+
+    /// `error.TruncatedShard` when the header, or a tensor's data range it names, ends past the file: a truncated or
+    /// partly copied shard fails its load, naming the file, instead of panicking on a short read when a tensor is read.
+    fn checkRanges(d: *const Desc) !void {
+        if (d.size < 8) return d.truncated(8);
+        var len_bytes: [8]u8 = undefined;
+        d.readAt(&len_bytes, 0);
+        const header_len = std.mem.readInt(u64, &len_bytes, .little);
+        if (header_len > d.size - 8) return d.truncated(8 +| header_len);
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena.deinit();
+        const header = try arena.allocator().alloc(u8, @intCast(header_len));
+        d.readAt(header, 8);
+        // A header MLX cannot parse fails there, by MLX's own message.
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), header, .{}) catch return;
+        if (parsed != .object) return;
+        var data_end: u64 = 0;
+        var it = parsed.object.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.* != .object) continue;
+            const offsets = e.value_ptr.object.get("data_offsets") orelse continue;
+            if (offsets != .array or offsets.array.items.len != 2 or offsets.array.items[1] != .integer) continue;
+            data_end = @max(data_end, std.math.cast(u64, offsets.array.items[1].integer) orelse continue);
+        }
+        if (data_end > d.size - 8 - header_len) return d.truncated(8 + header_len +| data_end);
+    }
+
+    fn truncated(d: *const Desc, need: u64) error{TruncatedShard} {
+        log.err("{s}: truncated safetensors file: its header needs {d} B, the file has {d} B\n", .{ d.label, need, d.size });
+        return error.TruncatedShard;
     }
 
     fn preadAligned(d: *const Desc, dst: [*]u8, len: usize, need: usize, off: u64) void {
@@ -214,6 +248,10 @@ const vtable: mlx.mlx_io_vtable = .{ .is_open = isOpen, .good = isOpen, .tell = 
 /// `path`'s tensors past the page cache, lazily as `mlx_load_safetensors` loads them.
 pub fn loadSafetensors(tensors: *mlx.mlx_map_string_to_array, meta: *mlx.mlx_map_string_to_string, path: [*:0]const u8, s: mlx.mlx_stream) !void {
     const d = try Desc.open(std.mem.span(path));
+    d.checkRanges() catch |e| {
+        free(d);
+        return e;
+    };
     const r = mlx.mlx_io_reader_new(d, vtable);
     defer _ = mlx.mlx_io_reader_free(r);
     try mlx.check(mlx.mlx_load_safetensors_reader(tensors, meta, r, s));

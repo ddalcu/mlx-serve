@@ -47,19 +47,16 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         return null;
     };
     const s: c.mlx_stream = .{ .ctx = ctx.stream.ctx };
-    // MLX has no GPU kernel for a file load: read on a CPU stream, compute on `s`.
-    const cpu = c.mlx_default_cpu_stream_new();
-    defer _ = c.mlx_stream_free(cpu);
-    var w = c.mlx_map_string_to_array_new();
-    defer _ = c.mlx_map_string_to_array_free(w);
-    var meta = c.mlx_map_string_to_string_new();
-    defer _ = c.mlx_map_string_to_string_free(meta);
-    var gain = c.mlx_array_new();
-    defer _ = c.mlx_array_free(gain);
+    // A pack file reads through the kit's weight reader (past the page cache on macOS); the map holds it until read.
+    var w = kit.weights.load.loadWeightsSingleFile(gpa, path) catch {
+        out.* = Verdict.refuse(.failed, "_example_media: model.safetensors does not load");
+        return null;
+    };
+    defer w.deinit();
     var g: f32 = 0;
-    if (c.mlx_load_safetensors(&w, &meta, path, cpu) != 0 or c.mlx_map_string_to_array_get(&gain, w, "gain") != 0 or
-        c.mlx_array_eval(gain) != 0 or c.mlx_array_item_float32(&g, gain) != 0)
-    {
+    const kept = w.get("gain");
+    const gain: c.mlx_array = .{ .ctx = if (kept) |k| k.ctx else null };
+    if (kept == null or c.mlx_array_eval(gain) != 0 or c.mlx_array_item_float32(&g, gain) != 0) {
         out.* = Verdict.refuse(.failed, "_example_media: the gain weight does not load");
         return null;
     }

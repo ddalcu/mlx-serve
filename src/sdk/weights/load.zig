@@ -21,8 +21,8 @@ pub fn loadWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
 /// How a load treats stored dtypes. `keep_f16`: a pack whose activation dtype
 /// is f16 (Prism Hadamard packs) keeps its f16 side tensors and tables as
 /// stored; narrowing them to bf16 drops 3 mantissa bits of every group scale.
-/// `dsv41` also reads past the page cache (`nocache_reader`): its weights all load at init, and a pack near the
-/// RAM size would have them compressed under the file cache.
+/// `dsv41`: a DeepSeek-V4.1 pack (its text prefix stripped, its Engram tables and unread tower dropped).
+/// `frozen_deepseek`: a load for the frozen in-tree DeepSeek runner, which keeps its own reader (`readsUncached`).
 /// `skip`: a tensor it names never enters the map (qwen4's embedded n-gram table, read from disk per lookup).
 /// Optional per-tensor key predicate passed by a plugin (`WeightHooks.keep_key`). When an index maps
 /// keys to shards, shards with zero kept keys are skipped before opening; boundary shards drop unkept
@@ -41,7 +41,7 @@ pub const LoadOpts = struct {
     keep_key: ?KeepKey = null,
     defer_qwen4_norms: bool = false,
     dsv41: bool = false,
-    nocache: bool = false,
+    frozen_deepseek: bool = false,
     shard: []const u8 = "",
     owners: ?*const Owners = null,
     carriers: ?*const Carriers = null,
@@ -373,6 +373,29 @@ pub fn reportF16Narrowing() void {
     narrowed_1d = 0;
 }
 
+/// Whether a load reads its safetensors past the page cache: the one decision of the load-memory invariant. On
+/// Darwin a pack byte becomes memory once, as the MLX buffer that keeps it (`nocache_reader`): MLX's own reader would
+/// also leave it in the unified page cache, up to twice the pack at the load's peak. Linux and Windows read cached.
+/// One exemption: the frozen in-tree DeepSeek runner (`src/plugins/deepseek_v4*/`) keeps the reader it had, uncached
+/// for its `dsv41` shards and cached for every other file of its loads (`frozen_deepseek`, or a map a `dsv41` or
+/// `frozen_deepseek` load filled: its Engram residents).
+pub fn readsUncached(weights: *const Weights, opts: LoadOpts) bool {
+    if (comptime !builtin.os.tag.isDarwin()) return false;
+    const frozen = opts.frozen_deepseek or opts.dsv41 or weights.frozen_deepseek;
+    return !frozen or opts.dsv41;
+}
+
+/// One safetensors file's tensors, lazy and as stored, into `tensors` and its metadata into `meta`, through the
+/// reader `readsUncached` picks for a load with no exemption: every other reader of a pack file reads through here.
+pub fn readSafetensors(tensors: *mlx.mlx_map_string_to_array, meta: *mlx.mlx_map_string_to_string, path: [*:0]const u8, s: mlx.mlx_stream) !void {
+    return readWith(tensors, meta, path, s, comptime builtin.os.tag.isDarwin());
+}
+
+fn readWith(tensors: *mlx.mlx_map_string_to_array, meta: *mlx.mlx_map_string_to_string, path: [*:0]const u8, s: mlx.mlx_stream, uncached: bool) !void {
+    if (comptime builtin.os.tag.isDarwin()) if (uncached) return @import("nocache_reader.zig").loadSafetensors(tensors, meta, path, s);
+    try mlx.check(mlx.mlx_load_safetensors(tensors, meta, path, s));
+}
+
 pub fn loadSafetensorsFile(
     allocator: std.mem.Allocator,
     weights: *Weights,
@@ -386,10 +409,8 @@ pub fn loadSafetensorsFile(
     var meta_map = mlx.mlx_map_string_to_string_new();
     defer _ = mlx.mlx_map_string_to_string_free(meta_map);
 
-    if ((opts.dsv41 or opts.nocache) and comptime builtin.os.tag.isDarwin())
-        try @import("nocache_reader.zig").loadSafetensors(&tensor_map, &meta_map, path, s)
-    else
-        try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path, s));
+    if (opts.dsv41 or opts.frozen_deepseek) weights.frozen_deepseek = true;
+    try readWith(&tensor_map, &meta_map, path, s, readsUncached(weights, opts));
 
     const iter = mlx.mlx_map_string_to_array_iterator_new(tensor_map);
     defer _ = mlx.mlx_map_string_to_array_iterator_free(iter);
@@ -683,4 +704,147 @@ test "weights load: keep_key skips unowned shards before open and filters bounda
     try testing.expect(w.get("layers.16.w") != null);
     try testing.expect(w.get("layers.15.w") == null);
     try testing.expect(w.get("layers.0.w") == null);
+}
+
+test "weights load: every load reads past the page cache on macOS; the frozen DeepSeek runner keeps its own reader" {
+    const t = std.testing;
+    const darwin = comptime builtin.os.tag.isDarwin();
+    var plain = Weights.init(t.allocator);
+    defer plain.deinit();
+    var deepseek = Weights.init(t.allocator);
+    defer deepseek.deinit();
+    deepseek.frozen_deepseek = true;
+    try t.expectEqual(darwin, readsUncached(&plain, .{}));
+    try t.expectEqual(darwin, readsUncached(&plain, .{ .vision = true, .keep_f16 = true }));
+    // The runner's V4.1 pack shards stay uncached, every other file of its loads cached (its Engram residents).
+    try t.expectEqual(darwin, readsUncached(&plain, .{ .dsv41 = true }));
+    try t.expectEqual(darwin, readsUncached(&deepseek, .{ .dsv41 = true }));
+    try t.expect(!readsUncached(&plain, .{ .frozen_deepseek = true }));
+    try t.expect(!readsUncached(&deepseek, .{}));
+}
+
+/// Bytes of `path` in the page cache: `mincore` over a read-only map, which faults nothing in.
+fn residentBytesForTest(path: [:0]const u8) !u64 {
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.FileNotFound;
+    defer _ = std.c.close(fd);
+    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    if (end <= 0) return 0;
+    const size: usize = @intCast(end);
+    const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
+    defer std.posix.munmap(map);
+    const page = std.heap.pageSize();
+    const vec = try std.testing.allocator.alloc(u8, (size + page - 1) / page);
+    defer std.testing.allocator.free(vec);
+    if (std.c.mincore(@ptrCast(map.ptr), size, vec.ptr) != 0) return error.MincoreFailed;
+    var pages: u64 = 0;
+    for (vec) |v| pages += @intFromBool(v & 1 != 0);
+    return pages * page;
+}
+
+/// `n` f32 tensors `layers.<i>.w` of [256, 4096] (4 MiB each) written to `path` past the page cache, in whole pages: the
+/// header is padded with spaces (the format allows it) so the data starts on a 16 KiB boundary. Returns the file size.
+fn writeUncachedFixtureForTest(path: [:0]const u8, n: usize) !u64 {
+    const a = std.testing.allocator;
+    const tensor_bytes: usize = 256 * 4096 * 4;
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    defer hdr.deinit();
+    try hdr.writer.writeAll("{");
+    for (0..n) |i| try hdr.writer.print("{s}\"layers.{d}.w\":{{\"dtype\":\"F32\",\"shape\":[256,4096],\"data_offsets\":[{d},{d}]}}", .{ if (i > 0) "," else "", i, i * tensor_bytes, (i + 1) * tensor_bytes });
+    try hdr.writer.writeAll("}");
+    const align_to: usize = 16384;
+    const header_len = std.mem.alignForward(usize, 8 + hdr.written().len, align_to) - 8;
+    const size = 8 + header_len + n * tensor_bytes;
+    const image = try std.heap.page_allocator.alloc(u8, size);
+    defer std.heap.page_allocator.free(image);
+    std.mem.writeInt(u64, image[0..8], header_len, .little);
+    @memset(image[8..][0..header_len], ' ');
+    @memcpy(image[8..][0..hdr.written().len], hdr.written());
+    for (image[8 + header_len ..], 0..) |*b, i| b.* = @truncate(i *% 2654435761 >> 7);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return error.FileNotFound;
+    defer _ = std.c.close(fd);
+    if (std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1)) != 0) return error.NoCacheFcntl;
+    var off: usize = 0;
+    while (off < size) {
+        const k = std.c.write(fd, image.ptr + off, @min(size - off, 1 << 20));
+        if (k <= 0) return error.WriteFailed;
+        off += @intCast(k);
+    }
+    return size;
+}
+
+test "weights load: a pack read through the weight reader leaves none of its pages in the page cache" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    const path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/model.safetensors", .{dir}, 0);
+    defer t.allocator.free(path);
+    const n = 16;
+    const size = try writeUncachedFixtureForTest(path, n);
+    const page = std.heap.pageSize();
+    // Precondition: the fixture starts out of the page cache, so a cached page found below came from the read under test.
+    const before = try residentBytesForTest(path);
+    if (before != 0) {
+        std.debug.print("weights load test: the fixture written past the page cache has {d} B cached before any read\n", .{before});
+        return error.FixtureCachedBeforeRead;
+    }
+    // A pack directory (the served path), one file (sidecars and drafters, kit.weights.load), one file as stored (media).
+    for (0..3) |which| {
+        var w = switch (which) {
+            0 => try loadWeightsOpt(io, t.allocator, dir, .{}),
+            1 => try loadWeightsSingleFile(t.allocator, path),
+            else => try resident.loadWeightsFile(t.allocator, dir, "model.safetensors"),
+        };
+        defer w.deinit();
+        try t.expectEqual(@as(u32, n), w.count());
+        var it = w.map.valueIterator();
+        while (it.next()) |x| try mlx.check(mlx.mlx_array_eval(x.*));
+        const cached = try residentBytesForTest(path);
+        if (cached > page) std.debug.print("weights load test: reader {d} left {d} B of {d} cached\n", .{ which, cached, size });
+        try t.expect(cached <= page);
+    }
+    // The frozen DeepSeek runner's reader is MLX's cached one: the probe sees what a cached read leaves.
+    var w = Weights.init(t.allocator);
+    defer w.deinit();
+    const s = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(s);
+    try loadSafetensorsFile(t.allocator, &w, path, s, .{ .frozen_deepseek = true });
+    try t.expect(w.frozen_deepseek);
+    var it = w.map.valueIterator();
+    while (it.next()) |x| try mlx.check(mlx.mlx_array_eval(x.*));
+    try t.expect(try residentBytesForTest(path) >= size / 2);
+}
+
+test "weights load: a truncated shard fails its load by name instead of panicking at the first read" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    // The header names 2 MiB of data; the file holds 1 MiB of it (a copy cut short).
+    const header = "{\"t\":{\"dtype\":\"U8\",\"shape\":[2097152],\"data_offsets\":[0,2097152]}}";
+    const cut = try t.allocator.alloc(u8, 8 + header.len + (1 << 20));
+    defer t.allocator.free(cut);
+    @memset(cut, 0);
+    std.mem.writeInt(u64, cut[0..8], header.len, .little);
+    @memcpy(cut[8..][0..header.len], header);
+    try td.dir.writeFile(io, .{ .sub_path = "cut.safetensors", .data = cut });
+    // The header's own length runs past the end of the file.
+    var long: [8 + 2]u8 = undefined;
+    std.mem.writeInt(u64, long[0..8], 1 << 30, .little);
+    @memcpy(long[8..], "{}");
+    try td.dir.writeFile(io, .{ .sub_path = "long.safetensors", .data = &long });
+    for ([_][]const u8{ "cut.safetensors", "long.safetensors" }) |name| {
+        const path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/{s}", .{ dir, name }, 0);
+        defer t.allocator.free(path);
+        try t.expectError(error.TruncatedShard, loadWeightsSingleFile(t.allocator, path));
+        try t.expectError(error.TruncatedShard, resident.loadWeightsFile(t.allocator, dir, name));
+    }
 }

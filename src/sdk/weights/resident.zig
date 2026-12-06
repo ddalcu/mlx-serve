@@ -58,6 +58,9 @@ pub const Weights = struct {
     /// Int8 copies of block linears that replace their packed arrays (`--w8a8`); only the media
     /// DiTs that read through a name-keyed map fill it.
     w8: @import("../blocks/dit/w8a8.zig").Overlay = .{},
+    /// Filled by a load for the frozen in-tree DeepSeek runner: later loads into it keep that runner's reader
+    /// (`load.zig` `readsUncached`).
+    frozen_deepseek: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Weights {
         return .{
@@ -209,8 +212,9 @@ pub fn freeShardSet(set: *std.StringHashMapUnmanaged(void)) void {
 }
 
 /// Load ONE safetensors file into a Weights map, tensors as stored (lazy), on
-/// `mlx.weightLoadStream()` (Metal has no GPU `Load`). The iterator hands a +1
-/// reference in `value`; it transfers straight into the map.
+/// `mlx.weightLoadStream()` (Metal has no GPU `Load`), through the weight reader
+/// (`load.zig` `readSafetensors`). The iterator hands a +1 reference in `value`;
+/// it transfers straight into the map.
 pub fn loadWeightsFile(allocator: std.mem.Allocator, model_dir: []const u8, file: []const u8) !Weights {
     var w = Weights.init(allocator);
     errdefer w.deinit();
@@ -223,7 +227,7 @@ pub fn loadWeightsFile(allocator: std.mem.Allocator, model_dir: []const u8, file
     defer _ = mlx.mlx_map_string_to_string_free(meta_map);
     const s = mlx.weightLoadStream();
     defer _ = mlx.mlx_stream_free(s);
-    try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path, s));
+    try @import("load.zig").readSafetensors(&tensor_map, &meta_map, path, s);
 
     const iter = mlx.mlx_map_string_to_array_iterator_new(tensor_map);
     defer _ = mlx.mlx_map_string_to_array_iterator_free(iter);
