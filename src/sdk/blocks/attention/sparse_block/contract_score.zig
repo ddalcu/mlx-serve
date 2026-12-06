@@ -22,8 +22,8 @@ const launch: metal.Launch = .{
     .outputs = &.{"OUT"},
     .source = score.QSA_SCORE_KERNEL_SOURCE,
     .header = score.QSA_SCORE_KERNEL_HEADER,
-    // The bf16 pooled-key tile, 128 x QSA_SCORE_TILE_STRIDE.
-    .tg_bytes = 128 * @as(usize, @intCast(score.QSA_SCORE_TILE_STRIDE)) * 2,
+    // Direct-tensor cooperative matmul2d uses no threadgroup memory.
+    .tg_bytes = 0,
     .offline = false,
     .min_gen = 17,
 };
@@ -63,7 +63,6 @@ pub const Score = struct {
         g.int("NSGVAL", nsg);
         g.int("USEH4VAL", @intFromBool(layout == .h4));
         g.int("SLABVAL", score.QSA_SCORE_SLAB_BLOCKS);
-        g.int("TSTRIDEVAL", score.QSA_SCORE_TILE_STRIDE);
         return g;
     }
 
