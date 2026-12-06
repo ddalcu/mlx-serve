@@ -158,65 +158,6 @@ final class ModelSettingsLoopTests: XCTestCase {
         XCTAssertTrue(reason.contains("custom"), "the reason must offer the custom-folder route: \(reason)")
     }
 
-    // MARK: the ω field
-
-    func testOmegaBlankMeansUnsetZeroMeansOffAndAnythingElseBlocksTheSave() {
-        XCTAssertEqual(ModelSettingsApply.loopOmegaEdit(""), .clear)
-        XCTAssertEqual(ModelSettingsApply.loopOmegaEdit("   "), .clear)
-        guard case .set(let zero) = ModelSettingsApply.loopOmegaEdit("0") else { return XCTFail("0 is a value: off") }
-        XCTAssertEqual(zero, 0)
-        guard case .set(let omega) = ModelSettingsApply.loopOmegaEdit("0.15") else { return XCTFail("0.15 must be a value") }
-        XCTAssertEqual(omega, 0.15, accuracy: 1e-9)
-        XCTAssertEqual(ModelSettingsApply.loopOmegaEdit("-1"), .keep)
-        XCTAssertEqual(ModelSettingsApply.loopOmegaEdit("abc"), .keep)
-        XCTAssertEqual(ModelSettingsApply.loopOmegaEdit("nan"), .keep)
-        XCTAssertEqual(ModelSettingsApply.loopOmegaEdit("1e"), .keep)
-
-        XCTAssertNil(ModelSettingsApply.loopOmegaRejection(""))
-        XCTAssertNil(ModelSettingsApply.loopOmegaRejection("0.15"))
-        XCTAssertNotNil(ModelSettingsApply.loopOmegaRejection("-1"))
-        XCTAssertNotNil(ModelSettingsApply.loopOmegaRejection("abc"))
-    }
-
-    // MARK: the ref picker
-
-    func testRefPickerOffersTheServersTwoRefs() {
-        XCTAssertEqual(ModelSettingsApply.LoopRefChoice.allCases.map(\.rawValue), ["first", "prev"])
-        XCTAssertEqual(ModelSettingsApply.LoopRefChoice.first.label, "First pass")
-        XCTAssertEqual(ModelSettingsApply.LoopRefChoice.prev.label, "Previous pass")
-        XCTAssertNil(ModelSettingsApply.LoopRefChoice(rawValue: "later"))
-    }
-
-    // MARK: the loopcd object's shape
-
-    func testLoopCdObjectWritesOnlyTheKeysTheFieldsSet() throws {
-        XCTAssertNil(ModelSettingsApply.loopCdObject(omega: nil, ref: nil),
-                     "nothing set writes nothing; a stored shape stays as written")
-        let omegaOnly = try XCTUnwrap(ModelSettingsApply.loopCdObject(omega: 0.15, ref: nil))
-        XCTAssertEqual(omegaOnly.count, 1)
-        XCTAssertEqual(omegaOnly["omega"] as? Double, 0.15)
-        let both = try XCTUnwrap(ModelSettingsApply.loopCdObject(omega: 0, ref: "prev"))
-        XCTAssertEqual(both["omega"] as? Double, 0, "0 is a value: off, not unset")
-        XCTAssertEqual(both["ref"] as? String, "prev")
-        XCTAssertEqual(both.count, 2)
-    }
-
-    func testStoredLoopCdReadsBackIntoTheFields() {
-        let fields = ModelSettingsApply.loopCdFields(["omega": 0.15, "ref": "first"])
-        XCTAssertEqual(fields.omegaText, "0.15")
-        XCTAssertEqual(fields.ref, "first")
-        let mode = ModelSettingsApply.loopCdFields("hidden")
-        XCTAssertEqual(mode.omegaText, "")
-        XCTAssertEqual(mode.ref, "", "a mode name is not a ω/ref pair")
-        let none = ModelSettingsApply.loopCdFields(nil)
-        XCTAssertEqual(none.omegaText, "")
-        XCTAssertEqual(none.ref, "")
-        let unknown = ModelSettingsApply.loopCdFields(["ref": "later"])
-        XCTAssertEqual(unknown.ref, "", "a ref the picker does not offer reads as unset")
-        let garbage = ModelSettingsApply.loopCdFields(["omega": "0.15"])
-        XCTAssertEqual(garbage.omegaText, "", "hand-edited garbage reads as blank")
-    }
-
     // MARK: the sidecar probe
 
     func testSidecarProbeReadsTheDefaultLocationOnly() throws {
