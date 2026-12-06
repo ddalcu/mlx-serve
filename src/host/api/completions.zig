@@ -19,7 +19,7 @@ const http_server = @import("../http/server.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
 const spec_gate_threshold = @import("request_options.zig").spec_gate_threshold;
-const resolveKvAttnFused = @import("request_options.zig").resolveKvAttnFused;
+const resolveKvAttnFlags = @import("request_options.zig").resolveKvAttnFlags;
 const resolveSampling = @import("sampling.zig").resolveSampling;
 const parseLogitBias = @import("sampling.zig").parseLogitBias;
 const generationMaxTokens = @import("sampling.zig").generationMaxTokens;
@@ -545,6 +545,7 @@ fn handleStreamingCompletion(
     defer if (running) |r| r.done();
 
     const sch = http_server.launch().global_scheduler.?;
+    const kv_attn = resolveKvAttnFlags(lm.config.?, null, prompt_ids.len, null);
     running = try mlx_engine.Running.submit(sch, .{
         .model = lm,
         .prompt_ids = prompt_ids,
@@ -568,7 +569,8 @@ fn handleStreamingCompletion(
         .mtp_depth = lm.mtp_depth,
         .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
         .pld_key_len = http_server.serverState().server_config.default_pld_key_len,
-        .kv_attn_fused = resolveKvAttnFused(lm.config.?, null, prompt_ids.len, null),
+        .kv_attn_fused = kv_attn.fused,
+        .kv_attn_verify_fused = kv_attn.verify_fused,
         .logprobs_n = logprobs_n,
         .cache_key = cache_key,
         .client = stream.client,

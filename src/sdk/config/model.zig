@@ -560,6 +560,9 @@ pub const ModelConfig = struct {
     /// share as `pinned_prefill_chunk` (which it then is); `cappedPrefillChunk` returns it uncapped and each prompt is
     /// cut as the model says (`passPrefillChunk`). 0 = the engine's ladder and its cap.
     pass_rows: u32 = 0,
+    /// Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on verify widths (`rows > 1`),
+    /// declared by the serving plugin at load (`CacheHooks.kv_attn_auto_crossover`); null = host default.
+    kv_attn_auto_crossover: ?usize = null,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),
