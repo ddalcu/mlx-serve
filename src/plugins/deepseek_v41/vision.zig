@@ -26,37 +26,8 @@ const params = @import("../../sdk/quant/params.zig");
 const log = @import("../../sdk/util/log.zig");
 
 const outside = @import("../../sdk/quant/outside.zig");
-const Lin = struct {
-    w: mlx.mlx_array = .{ .ctx = null },
-    scales: mlx.mlx_array = .{ .ctx = null },
-    biases: mlx.mlx_array = .{ .ctx = null },
-    bias: mlx.mlx_array = .{ .ctx = null },
-    qp: ?params.QuantParams = null,
-    ext: ?outside.Weight = null,
-};
-
-fn linear(x: mlx.mlx_array, l: Lin, stream: mlx.mlx_stream) !mlx.mlx_array {
-    if (l.ext) |ext| {
-        var out = try ext.matmul(x, stream);
-        errdefer _ = mlx.mlx_array_free(out);
-        if (l.bias.ctx != null) {
-            var biased = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(biased);
-            try mlx.check(mlx.mlx_add(&biased, out, l.bias, stream));
-            _ = mlx.mlx_array_free(out);
-            out = biased;
-        }
-        return out;
-    }
-    return glm_vision.linear(x, .{ .w = l.w, .scales = l.scales, .biases = l.biases, .bias = l.bias, .qp = l.qp }, stream);
-}
-
-fn appendLin(a: std.mem.Allocator, list: *std.ArrayList(mlx.mlx_array), l: Lin) !void {
-    if (l.ext) |ext| {
-        for (ext.arrays()) |arr| if (arr.ctx != null) try list.append(a, arr);
-        if (l.bias.ctx != null) try list.append(a, l.bias);
-    } else try glm_vision.appendLin(a, list, .{ .w = l.w, .scales = l.scales, .biases = l.biases, .bias = l.bias, .qp = l.qp });
-}
+const Lin = glm_vision.Lin;
+const linear = glm_vision.linear;
 const replace = glm_vision.replace;
 
 /// `image_processor.plan_image_grid` + `load_image`: the canvas in pixels, the ViT patch grid and the
@@ -283,10 +254,10 @@ pub const Dsv41Vision = struct {
         var list = std.ArrayList(mlx.mlx_array).empty;
         defer list.deinit(self.allocator);
         try list.appendSlice(self.allocator, &.{ self.norm, self.image_start, self.image_end, self.image_newline });
-        for ([_]Lin{ self.patch, self.a_w1, self.a_w2 }) |l| try appendLin(self.allocator, &list, l);
+        for ([_]Lin{ self.patch, self.a_w1, self.a_w2 }) |l| try glm_vision.appendLin(self.allocator, &list, l);
         for (self.blocks) |b| {
             try list.appendSlice(self.allocator, &.{ b.norm1, b.norm2 });
-            for ([_]Lin{ b.wqkv, b.wo, b.w1, b.w2 }) |l| try appendLin(self.allocator, &list, l);
+            for ([_]Lin{ b.wqkv, b.wo, b.w1, b.w2 }) |l| try glm_vision.appendLin(self.allocator, &list, l);
         }
         const vec = mlx.mlx_vector_array_new_data(list.items.ptr, list.items.len);
         defer _ = mlx.mlx_vector_array_free(vec);
