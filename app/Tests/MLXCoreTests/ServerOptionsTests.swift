@@ -587,6 +587,7 @@ extension ServerOptionsTests {
         o.sandbox = .init(enabled: true, network: false)
         o.toolsOnlyWhenAsked = true
         o.quitKeepsRunning = true
+        o.restartOnCrash = true
 
         XCTAssertNotEqual(o, ServerOptions(), "sanity: every field moved off its default")
         let decoded = try JSONDecoder().decode(ServerOptions.self, from: try JSONEncoder().encode(o))
