@@ -38,6 +38,7 @@ const plugin_driver = @import("../../plugin/driver.zig");
 // MTP head — both sidecars shrink the SAME trunk lm_head for drafts only, and
 // one requantizer with one chunking discipline is the point.
 const mtp_mod = @import("../../../../sdk/spec/mtp/mtp.zig");
+const device = @import("../../../../mlx/device.zig").device;
 const simd_qmm = @import("../../../../sdk/blocks/qmm/simd_qmm.zig");
 const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
@@ -1990,6 +1991,13 @@ const TopKKey = struct { m: c_int, v: c_int, k: c_int, dt: mlx.mlx_dtype };
 var topk_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var topk_key: ?TopKKey = null;
 
+/// Whether the split-K top-k (`draftTopKWithValues`, 64 tiles a row) beats one threadgroup a row: its tiles
+/// queue behind each other once the rows outnumber half the GPU's cores. A 7-core M1 loses from 4 rows (1.6x
+/// slower at DFlash2's 7), a 16-core M1 Pro from 10; a 40-core M4 Max wins at every draft width.
+fn splitTopKWins(rows: c_int, gpu_cores: u32) bool {
+    return gpu_cores == 0 or rows <= @as(c_int, @intCast(gpu_cores / 2));
+}
+
 /// Each row's top `k` of `logits` [1, M, V]: ids [1, M, k] int32 and values
 /// [1, M, k] f32, largest first. Null off the GPU or past 32 per row.
 pub fn topKRows(logits: mlx.mlx_array, k: usize, s: mlx.mlx_stream) !?[2]mlx.mlx_array {
@@ -1997,7 +2005,7 @@ pub fn topKRows(logits: mlx.mlx_array, k: usize, s: mlx.mlx_stream) !?[2]mlx.mlx
     const sh = mlx.getShape(logits);
     const dt = mlx.mlx_array_dtype(logits);
     if (sh.len != 3 or sh[0] != 1 or sh[2] < 256 * @as(c_int, @intCast(k)) or (dt != .bfloat16 and dt != .float16 and dt != .float32)) return null;
-    if (try mtp_mod.draftTopKWithValues(s, logits, sh[1], sh[2], @intCast(k))) |top| return top;
+    if (splitTopKWins(sh[1], device().gpu_cores)) if (try mtp_mod.draftTopKWithValues(s, logits, sh[1], sh[2], @intCast(k))) |top| return top;
     const key = TopKKey{ .m = sh[1], .v = sh[2], .k = @intCast(k), .dt = dt };
     if (topk_kernel == null) {
         const ins = [_][*:0]const u8{"logits"};
@@ -4948,4 +4956,13 @@ test "dflash: native LiLiCorr configs preserve borrowed and own output heads" {
         if (case.own_head) try testing.expectEqual(@as(u32, 131072), config.draft_vocab_size);
         try testing.expectEqualSlices(u32, case.captures, config.captureIds());
     }
+}
+
+test "dflash topKRows: split-K takes the draft widths that fit in half the GPU's cores" {
+    try testing.expect(splitTopKWins(3, 7));
+    try testing.expect(!splitTopKWins(4, 7));
+    try testing.expect(splitTopKWins(8, 16));
+    try testing.expect(!splitTopKWins(10, 16));
+    try testing.expect(splitTopKWins(15, 40));
+    try testing.expect(splitTopKWins(15, 0));
 }
