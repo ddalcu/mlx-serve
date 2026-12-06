@@ -76,6 +76,9 @@ struct ModelOverride: Equatable {
     var loop: String?
     /// `loop_depth`: the looped depth T (1–8); nil = the manifest's own.
     var loopDepth: Int?
+    /// `loop_effort_depth`: whether effort words map to loop depth. nil = the default (on),
+    /// false = off. The server reads it per request, so toggling it never reloads the model.
+    var loopEffortDepth: Bool?
     /// `loopcd` as stored: a mode name (`LoopCdChoice`) or a tuned `{mode, omega, ref_pass}` object, kept as written.
     var loopCd: Any?
     /// `chat_template_kwargs`: variables handed to the model's Jinja template
@@ -135,6 +138,10 @@ struct ModelOverride: Equatable {
         if let d = rest.removeValue(forKey: "loop_depth") {
             if let n = d as? Int, (1...8).contains(n) { loopDepth = n }
         }
+        if let v = rest.removeValue(forKey: "loop_effort_depth") {
+            // Strict: JSON 0/1 are numbers, not booleans; the server ignores anything but a bool.
+            if CFGetTypeID(v as CFTypeRef) == CFBooleanGetTypeID() { loopEffortDepth = v as? Bool }
+        }
         loopCd = rest.removeValue(forKey: "loopcd")
         if let kw = rest.removeValue(forKey: "chat_template_kwargs") as? [String: Any] { templateKwargs = kw }
         // Only an object is the server's key; another shape stays in `extra` and survives untouched.
@@ -166,7 +173,7 @@ struct ModelOverride: Equatable {
     }
     /// True when any field the sheet edits is set.
     var hasSettings: Bool {
-        alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || loop != nil || loopDepth != nil || loopCd != nil
+        alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || loop != nil || loopDepth != nil || loopEffortDepth != nil || loopCd != nil
             || !templateKwargs.isEmpty || configOverrides != nil || !generationDefaults.rules.isEmpty
     }
     var sortedKwargKeys: [String] { templateKwargs.keys.sorted() }
@@ -185,6 +192,7 @@ struct ModelOverride: Equatable {
         if let engine { out["engine"] = engine }
         if let loop { out["loop"] = loop }
         if let loopDepth { out["loop_depth"] = loopDepth }
+        if let loopEffortDepth { out["loop_effort_depth"] = loopEffortDepth }
         if let loopCd { out["loopcd"] = loopCd }
         if !templateKwargs.isEmpty { out["chat_template_kwargs"] = templateKwargs }
         if let c = configOverrides, let o = ConfigOverrides.object(c) { out["config_overrides"] = o }
@@ -208,19 +216,21 @@ struct ModelOverride: Equatable {
         return name.utf8.allSatisfy { $0 > 0x20 && $0 != 0x7f && !"@/\"\\".utf8.contains($0) }
     }
 
-    /// True when a field the server reads at LOAD differs; the alias does not count.
+    /// True when a field the server reads at LOAD differs; the alias, generation defaults and the live effort mapping do not count.
     func changesLoad(from old: ModelOverride) -> Bool {
         var a = self, b = old
         a.alias = nil
         b.alias = nil
         a.generationDefaults = .init()
         b.generationDefaults = .init()
+        a.loopEffortDepth = nil
+        b.loopEffortDepth = nil
         return a != b
     }
 
     static func == (a: ModelOverride, b: ModelOverride) -> Bool {
         a.alias == b.alias && a.ctxSize == b.ctxSize && a.kvQuant == b.kvQuant && a.mtp == b.mtp && a.mtpAcceptance == b.mtpAcceptance && a.mtpGreedyTail == b.mtpGreedyTail && a.drafter == b.drafter
-            && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && a.loop == b.loop && a.loopDepth == b.loopDepth && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
+            && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && a.loop == b.loop && a.loopDepth == b.loopDepth && a.loopEffortDepth == b.loopEffortDepth && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
             && a.configOverrides == b.configOverrides
             && NSDictionary(dictionary: a.templateKwargs).isEqual(to: b.templateKwargs)
             && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)

@@ -133,6 +133,20 @@ final class ModelSettingsLoopTests: XCTestCase {
         XCTAssertTrue(ModelSettingsApply.loopControlsEnabled(sidecar: false, loopSetting: "sidecar-2"))
     }
 
+    // MARK: the effort-mapping toggle
+
+    func testEffortMappingToggleFollowsTheRowsAndStaysOffWhenTheLoopIsOff() {
+        XCTAssertFalse(ModelSettingsApply.loopEffortControlsEnabled(sidecar: true, loopSetting: "off"),
+                       "an explicit Off disables effort mapping too")
+        XCTAssertFalse(ModelSettingsApply.loopEffortControlsEnabled(sidecar: false, loopSetting: nil),
+                       "no sidecar, no mapping")
+        XCTAssertFalse(ModelSettingsApply.loopEffortControlsEnabled(sidecar: false, loopSetting: "auto"),
+                       "auto with no sidecar finds nothing to load")
+        XCTAssertTrue(ModelSettingsApply.loopEffortControlsEnabled(sidecar: true, loopSetting: nil))
+        XCTAssertTrue(ModelSettingsApply.loopEffortControlsEnabled(sidecar: false, loopSetting: "/packs/qwen4/loop"),
+                      "a custom folder enables it, like the depth row")
+    }
+
     // MARK: the reason row
 
     func testReasonRowShowsOnlyWhenNeitherSidecarNorCustomFolderHolds() throws {

@@ -22,6 +22,12 @@ extension ModelSettingsApply {
         sidecar || (loopSetting != nil && loopSetting != "off" && loopSetting != "auto")
     }
 
+    /// The "Map effort to loop count" row: like the depth/ω/ref rows, but an explicit "off"
+    /// disables it too — with the loop off there is no depth for effort to map to.
+    static func loopEffortControlsEnabled(sidecar: Bool, loopSetting: String?) -> Bool {
+        loopSetting != "off" && loopControlsEnabled(sidecar: sidecar, loopSetting: loopSetting)
+    }
+
     /// The reason row's text, shown only while the depth/ω/ref rows are inert.
     static func loopDisabledReason(sidecar: Bool, loopSetting: String?) -> String? {
         loopControlsEnabled(sidecar: sidecar, loopSetting: loopSetting) ? nil

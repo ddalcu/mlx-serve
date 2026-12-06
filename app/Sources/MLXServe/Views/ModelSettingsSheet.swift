@@ -166,6 +166,10 @@ struct ModelSettingsSheet: View {
         ModelSettingsApply.loopControlsEnabled(sidecar: loopSidecar, loopSetting: override.loop)
     }
 
+    private var loopEffortEnabled: Bool {
+        ModelSettingsApply.loopEffortControlsEnabled(sidecar: loopSidecar, loopSetting: override.loop)
+    }
+
     private var loopReason: String? {
         ModelSettingsApply.loopDisabledReason(sidecar: loopSidecar, loopSetting: override.loop)
     }
@@ -206,7 +210,7 @@ struct ModelSettingsSheet: View {
         var n = isGguf ? 2 : 3
         if hasInt8PrefillRoute { n += 1 }
         if hasLoopCdRoute { n += 1 }
-        if showsLoops { n += 4 + (loopsEnabled ? 0 : 1) }
+        if showsLoops { n += 5 + (loopsEnabled ? 0 : 1) }
         if !engineChoices.isEmpty { n += 1 }
         if !isGguf { n += 2 + (specLine == nil ? 0 : 1) }
         if rows.acceptance { n += 2 }
@@ -343,6 +347,20 @@ struct ModelSettingsSheet: View {
                             }
                         }
                         .disabled(!loopsEnabled)
+                        LabeledContent {
+                            Toggle("", isOn: Binding(
+                                get: { override.loopEffortDepth ?? true },
+                                set: { override.loopEffortDepth = $0 ? nil : false }))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .fixedSize()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Map effort to loop count").font(.app(.body))
+                                Text("Effort picks the depth · applies on the next request, no reload").font(.app(.caption2)).foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(!loopEffortEnabled)
                         LabeledContent {
                             TextField("value", text: $loopOmegaText, prompt: Text("Manifest default"))
                                 .font(.app(.body)).frame(width: 140)

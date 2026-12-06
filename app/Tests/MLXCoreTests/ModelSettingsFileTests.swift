@@ -277,6 +277,50 @@ final class ModelSettingsFileTests: XCTestCase {
         XCTAssertNil(o.extra["loop"], "a modeled key must not stay in extra")
         XCTAssertNil(o.extra["loop_depth"])
     }
+
+    /// `loop_effort_depth` is the live effort-mapping switch the server reads per request: a
+    /// strict bool (JSON 0/1 numbers and strings are ignored, never coerced), nil/true/false
+    /// round-trip, and toggling it alone is save-only — the model never reloads for it.
+    func testLoopEffortDepthRoundTripsStrictlyAndNeverReloads() throws {
+        let path = tempPath()
+        var file = ModelSettingsFile()
+        var off = ModelOverride()
+        off.loopEffortDepth = false
+        XCTAssertTrue(off.hasSettings, "an explicit off is a setting")
+        file.set(off, for: "/m/off")
+        var on = ModelOverride()
+        on.loopEffortDepth = true
+        file.set(on, for: "/m/on")
+        file.set(ModelOverride(ctxSize: 4096), for: "/m/default")
+        try file.save(path: path)
+
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(text.contains("\"loop_effort_depth\" : false"), text)
+        XCTAssertTrue(text.contains("\"loop_effort_depth\" : true"), text)
+
+        let loaded = ModelSettingsFile.load(path: path)
+        XCTAssertEqual(loaded.override(for: "/m/off")?.loopEffortDepth, false)
+        XCTAssertEqual(loaded.override(for: "/m/on")?.loopEffortDepth, true)
+        XCTAssertNil(loaded.override(for: "/m/default")?.loopEffortDepth, "an absent key reads as the default")
+
+        XCTAssertNil(ModelOverride(json: ["loop_effort_depth": 0]).loopEffortDepth, "JSON 0 is a number, not a bool")
+        XCTAssertNil(ModelOverride(json: ["loop_effort_depth": 1]).loopEffortDepth)
+        XCTAssertNil(ModelOverride(json: ["loop_effort_depth": "false"]).loopEffortDepth)
+
+        let o = ModelOverride(json: ["loop_effort_depth": false, "future_key": 7])
+        XCTAssertEqual(o.extra["future_key"] as? Int, 7, "an unknown key rides extra untouched")
+        XCTAssertNil(o.extra["loop_effort_depth"], "a modeled key must not stay in extra")
+
+        var before = ModelOverride(ctxSize: 8192)
+        var after = before
+        after.loopEffortDepth = false
+        XCTAssertFalse(after.changesLoad(from: before), "the switch is live: saving must not reload")
+        after.loopEffortDepth = true
+        XCTAssertFalse(after.changesLoad(from: before), "toggling back on is live too")
+        var depth = before
+        depth.loopDepth = 4
+        XCTAssertTrue(depth.changesLoad(from: before), "a load-time key still reloads")
+    }
 }
 
 /// The gauge and the turn budget read the context the SERVER advertises for
