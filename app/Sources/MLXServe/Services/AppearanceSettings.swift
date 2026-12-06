@@ -111,8 +111,8 @@ enum AppAppearanceMode: String, CaseIterable, Identifiable {
         }
     }
     /// The AppKit twin, for windows whose chrome SwiftUI does not own (the
-    /// Quick Launcher's NSPanel + its NSVisualEffectView material — forced-dark
-    /// content over a system-light vibrancy reads as a broken half-theme).
+    /// Quick Launcher's NSPanel + its glass — forced-dark content over a
+    /// system-light glass reads as a broken half-theme).
     var nsAppearance: NSAppearance? {
         switch self {
         case .system: return nil

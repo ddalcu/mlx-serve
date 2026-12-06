@@ -353,9 +353,7 @@ private struct MiniCapability: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
-        .shadow(radius: 4, y: 2)
+        .glassEffect(.regular, in: .rect(cornerRadius: 6))
         .allowsHitTesting(false)
     }
 

@@ -325,9 +325,9 @@ final class QuickLauncherController: NSObject, ObservableObject, NSWindowDelegat
     func show() {
         let panel = ensurePanel()
         // The SwiftUI content forces its scheme via `.appAppearance()`, but
-        // the panel's own chrome — the NSVisualEffectView material — follows
-        // the WINDOW's appearance, and forced-dark content over a
-        // system-light vibrancy reads as a broken half-theme. Re-read per
+        // the panel's own chrome — its glass — follows the WINDOW's
+        // appearance, and forced-dark content over a system-light glass reads
+        // as a broken half-theme. Re-read per
         // summon: Settings can change it while the panel exists.
         panel.appearance = AppAppearanceMode.current.nsAppearance
         updatePanelFrame(keepTopEdge: false)
@@ -439,30 +439,17 @@ final class QuickLauncherController: NSObject, ObservableObject, NSWindowDelegat
         p.delegate = self
         p.onCancel = { [weak self] in self?.hide() }
 
-        // Rounded translucent card: NSVisualEffectView backing + the SwiftUI
-        // content pinned inside. The window itself is clear.
-        let effect = NSVisualEffectView()
-        effect.material = .popover
-        effect.state = .active
-        effect.blendingMode = .behindWindow
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 16
-        effect.layer?.cornerCurve = .continuous
-        effect.layer?.masksToBounds = true
+        let effect = NSGlassEffectView()
+        effect.cornerRadius = 16
 
         let hosting = NSHostingView(rootView: AnyView(
             QuickLauncherView(controller: self, engine: appState.chatEngine)
                 .environmentObject(appState)
                 .appAppearance()
         ))
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        effect.addSubview(hosting)
-        NSLayoutConstraint.activate([
-            hosting.topAnchor.constraint(equalTo: effect.topAnchor),
-            hosting.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-            hosting.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-            hosting.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-        ])
+        hosting.autoresizingMask = [.width, .height]
+        hosting.frame = NSRect(origin: .zero, size: size)
+        effect.contentView = hosting
         p.contentView = effect
         panel = p
         return p
