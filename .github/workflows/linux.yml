@@ -156,16 +156,6 @@ jobs:
           path: ~/.cache/zig
           key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
 
-      # build-linux.sh rebuilds it unless the stamp matches: the key hashes every input the stamp does.
-      - name: Restore libjinja
-        id: jinja
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            lib/jinja_cpp/libjinja-linux.a
-            lib/jinja_cpp/.linux-version
-          key: jinja-linux-${{ matrix.name }}-${{ env.ZIG_CPU }}-${{ hashFiles('lib/jinja_cpp/*.cpp', 'lib/jinja_cpp/*.h', 'lib/jinja_cpp/nlohmann/*.hpp', 'scripts/fetch-zig.sh', 'scripts/build-linux.sh', 'scripts/build-mlx-linux.sh') }}
-
       # With both stages cached the build compiles only mlx-serve, which needs no toolkit.
       - name: Is the build only mlx-serve
         id: warm
@@ -266,15 +256,6 @@ jobs:
         with:
           path: .zig-toolchain
           key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
-
-      - name: Save libjinja
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.jinja.outputs.cache-hit != 'true' && hashFiles('lib/jinja_cpp/.linux-version') != '' }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            lib/jinja_cpp/libjinja-linux.a
-            lib/jinja_cpp/.linux-version
-          key: ${{ steps.jinja.outputs.cache-primary-key }}
 
       - name: Save Zig global cache
         if: ${{ success() && github.ref == 'refs/heads/main' && steps.zigglobal.outputs.cache-hit != 'true' }}
