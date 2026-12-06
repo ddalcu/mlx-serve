@@ -42,12 +42,13 @@ restart does not clear them.
 A model's entry in `~/.mlx-serve/model-settings.json` may carry the same object, `"ablation": {"profile", "strength",
 "prefix_cache"}`, read per request: every request to that model that names no `ablation` runs under it, on every
 text surface (`/v1/messages`, `/v1/responses` and the Ollama routes included), with no key (the server's own file).
-Its `prefix_cache` is `"isolated"` (the default) or `"shared"`: shared sets the slot's cache variant to 0, the variant
-an unablated request uses, for the KV prompt cache and a model-owned cache alike, so an ablated turn in the middle of a
+Its `prefix_cache` is `"isolated"` (the default) or `"shared"`: shared sets the slot's cache variant to the one an
+unablated request uses, for the KV prompt cache and a model-owned cache alike (DeepSeek-V4.1 continues its state under
+it, `Ablation.shared`), so an ablated turn in the middle of a
 long session reuses its conversation instead of re-prefilling it, and a later request may restore state computed under
 the ablation. Strength 0 keeps the profile but runs standard. A setting the server cannot run (no `--ablation-profiles`,
-an unknown or mismatched profile, a model without `Caps.ablation`) fails each request on that model with a 503 naming
-why.
+an unknown or mismatched profile, a model without `Caps.ablation`) fails each request on that model that names no
+`ablation` with a 503 naming why.
 
 A profile is a directory: `manifest.json` (`"format": "mlx-serve-ablation"`, `"version": 1`, `hidden_size`,
 `base_config_sha256`: sha256 of the base pack's exact `config.json` bytes) and `direction.safetensors` (one tensor

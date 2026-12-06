@@ -1386,7 +1386,7 @@ fn roundServes(xfm: *const Transformer, b: *Bound, ctx: *const ForwardCtx) !void
     }
 }
 
-/// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength, key and sites per slot,
+/// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength, key, sites and cache share per slot,
 /// a layered slot's rows and read rows in a `[slots, R, hidden]` table; a slot without one gets zeros at strength 0.
 const Ablated = struct {
     abl: abi.Ablation = .{},
@@ -1394,6 +1394,7 @@ const Ablated = struct {
     keys: [MAX_BATCH_ROWS]u64 = undefined,
     rows: [MAX_BATCH_ROWS]u32 = undefined,
     sites: [MAX_BATCH_ROWS]u8 = undefined,
+    shared: [MAX_BATCH_ROWS]u8 = undefined,
 
     /// Null when no slot of the forward is ablated; else the table, valid until `deinit`.
     fn init(self: *Ablated, ctxs: []const *const ForwardCtx) !?*const abi.Ablation {
@@ -1422,6 +1423,7 @@ const Ablated = struct {
                 self.keys[i] = 0;
                 self.rows[i] = 0;
                 self.sites[i] = 0;
+                self.shared[i] = 0;
                 continue;
             };
             if (a.hidden() != hidden or (a.rows > 0 and a.read.len != a.direction.len)) return error.PluginForwardUnsupported;
@@ -1431,6 +1433,7 @@ const Ablated = struct {
             self.keys[i] = a.key;
             self.rows[i] = a.rows;
             self.sites[i] = a.sites;
+            self.shared[i] = @intFromBool(a.prefix == .shared);
         }
         const shape3 = [_]c_int{ @intCast(n), @intCast(@max(depth, 1)), @intCast(hidden) };
         const shape = if (depth > 0) shape3[0..] else &[_]c_int{ @intCast(n), @intCast(hidden) };
@@ -1441,6 +1444,7 @@ const Ablated = struct {
             .strengths = .of(self.strengths[0..n]),
             .keys = .of(self.keys[0..n]),
             .sites = .of(self.sites[0..n]),
+            .shared = .of(self.shared[0..n]),
         };
         if (depth > 0) {
             const reads = mlx.mlx_array_new_data(q.ptr, shape.ptr, @intCast(shape.len), .float32);

@@ -39,6 +39,18 @@ pub const Field = struct { profile: []const u8, strength: f32 = 1, prefix: ?Pref
 
 pub const Parsed = union(enum) { ok: Field, bad: []const u8 };
 
+/// Whether a request reads and writes the state an unablated one leaves: no ablation, or a `shared` one.
+pub fn continuesPlain(ablation: ?Request) bool {
+    const a = ablation orelse return true;
+    return a.prefix == .shared;
+}
+
+/// The prefix-cache variant a request runs under: an isolated ablation's key, else its adapter's variant, the one a
+/// `shared` ablation joins. The engine keys a slot by it and a cache export looks it up.
+pub fn cacheVariant(ablation: ?Request, adapter_id: u64) u64 {
+    return if (continuesPlain(ablation)) adapter_id else ablation.?.key;
+}
+
 /// The keys an `ablation` object may name. A request takes `profile` and `strength`; a model setting also takes
 /// `prefix_cache`, which only the operator chooses.
 pub const Keys = struct { prefix_cache: bool = false };
@@ -61,7 +73,7 @@ pub fn parseField(v: std.json.Value, msg_buf: []u8, keys: Keys) Parsed {
     const name_v = v.object.get("profile") orelse return .{ .bad = "ablation.profile is required" };
     if (name_v != .string) return .{ .bad = "ablation.profile must be a string" };
     const strength: f32 = if (v.object.get("strength")) |sv| switch (sv) {
-        .float => |f| @floatCast(f),
+        .float => |f| if (f >= 0 and f <= max_strength) @floatCast(f) else -1,
         .integer => |i| if (i >= 0 and i <= max_strength) @floatFromInt(i) else -1,
         else => return .{ .bad = "ablation.strength must be a number in [0, 30]" },
     } else 1.0;
@@ -101,6 +113,8 @@ test "ablation field: the three keys, their defaults, and each malformed value n
         .{ .text = "{\"profile\":1}", .keys = request, .says = "must be a string" },
         .{ .text = "{\"profile\":\"p\",\"strength\":31}", .keys = setting, .says = "[0, 30]" },
         .{ .text = "{\"profile\":\"p\",\"strength\":30.5}", .keys = request, .says = "[0, 30]" },
+        .{ .text = "{\"profile\":\"p\",\"strength\":30.0000001}", .keys = request, .says = "[0, 30]" },
+        .{ .text = "{\"profile\":\"p\",\"strength\":-1e-50}", .keys = request, .says = "[0, 30]" },
         .{ .text = "{\"profile\":\"p\",\"prefix_cache\":\"shared\"}", .keys = request, .says = "unknown field 'ablation.prefix_cache'" },
         .{ .text = "{\"profile\":\"p\",\"prefix_cache\":\"warm\"}", .keys = setting, .says = "prefix_cache must be" },
         .{ .text = "{\"profile\":\"p\",\"prefix_cache\":7}", .keys = setting, .says = "prefix_cache must be" },
@@ -108,5 +122,17 @@ test "ablation field: the three keys, their defaults, and each malformed value n
     for (cases) |c| {
         const got = parseField(try std.json.parseFromSliceLeaky(std.json.Value, a, c.text, .{}), &buf, c.keys);
         try std.testing.expect(std.mem.indexOf(u8, got.bad, c.says) != null);
+    }
+}
+
+test "ablation cache variant: an isolated ablation keys the cache by its key, a shared one joins its adapter's" {
+    const dir = [_]f32{ 1, 0 };
+    try std.testing.expectEqual(@as(u64, 0), cacheVariant(null, 0));
+    try std.testing.expectEqual(@as(u64, 5), cacheVariant(null, 5));
+    try std.testing.expect(continuesPlain(null));
+    inline for (.{ .{ .isolated, 9, false }, .{ .shared, 5, true } }) |c| {
+        const r: Request = .{ .direction = &dir, .strength = 1, .key = 9, .prefix = c[0] };
+        try std.testing.expectEqual(@as(u64, c[1]), cacheVariant(r, 5));
+        try std.testing.expectEqual(c[2], continuesPlain(r));
     }
 }

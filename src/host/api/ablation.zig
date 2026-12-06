@@ -176,6 +176,8 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     const h_dim: u32 = @intCast(hidden.integer);
     readTensors(a, &p, bytes, h_dim) catch |e| return .{ .name = name, .refused = switch (e) {
         error.ZeroDirection => "the direction is zero",
+        error.ZeroRead => "a read row is zero where its write row is not",
+        error.ReadWithoutLayers => "a read table needs layers",
         error.ShapeMismatch => "the direction's shape is not [hidden_size] (or [layers, hidden_size])",
         error.UnsupportedDtype => "the direction's dtype is not F32, F16 or BF16",
         error.OutOfMemory => return error.OutOfMemory,
@@ -205,6 +207,7 @@ fn readTensors(a: std.mem.Allocator, p: *Profile, bytes: []const u8, hidden: u32
     const d = try readRows(a, bytes, "direction", n, hidden) orelse return error.Malformed;
     if (p.rows == 0) {
         if (!normalize(d)) return error.ZeroDirection;
+        if (try readRows(a, bytes, "read", 1, hidden) != null) return error.ReadWithoutLayers;
         p.direction = d;
         return;
     }
@@ -212,7 +215,10 @@ fn readTensors(a: std.mem.Allocator, p: *Profile, bytes: []const u8, hidden: u32
     for (0..n) |i| any = any or norm2(d[i * hidden ..][0..hidden]) >= 1e-12;
     if (!any) return error.ZeroDirection;
     const q = try readRows(a, bytes, "read", n, hidden) orelse try a.dupe(f32, d);
-    for (0..n) |i| _ = normalize(q[i * hidden ..][0..hidden]);
+    for (0..n) |i| {
+        const writes = norm2(d[i * hidden ..][0..hidden]) >= 1e-12;
+        if (!normalize(q[i * hidden ..][0..hidden]) and writes) return error.ZeroRead;
+    }
     p.direction = d;
     p.read = q;
 }
@@ -237,7 +243,7 @@ fn isHex(s: []const u8) bool {
     return true;
 }
 
-const TensorError = error{ Malformed, ShapeMismatch, UnsupportedDtype, ZeroDirection, OutOfMemory };
+const TensorError = error{ Malformed, ShapeMismatch, UnsupportedDtype, ZeroDirection, ZeroRead, ReadWithoutLayers, OutOfMemory };
 
 /// The tensor `name` of a safetensors file as `rows * hidden` finite f32 values: `[hidden]` or `[1, hidden]` for one
 /// row, else `[rows, hidden]`; null when the file has no tensor of that name.
@@ -594,12 +600,15 @@ test "ablation profile v2: layered write rows stay as given, read rows are their
     try testing.expectEqual(pr.read.ptr, r.read.ptr);
 }
 
-test "ablation profile v2: a bad layer count, site, row shape or an all-zero table is refused by name" {
+test "ablation profile v2: a bad layer count, site, row shape, an all-zero table or an unusable read is refused by name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const ok = try safetensorsRows(a, &.{.{ "direction", &layered_rows }});
     const zeros12: [12]f32 = @splat(0);
+    // Layer 0 writes along (2, 0, 0, 0) with a zero read row.
+    const zero_read = [_]f32{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0 };
+    const one_row = [_]f32{ 1, 0, 0, 0 };
     const head = "{\"format\":\"mlx-serve-ablation\",\"version\":2,\"hidden_size\":4,\"base_config_sha256\":\"" ++ sha_a ++ "\"";
     const cases = [_]struct { m: []const u8, t: []const u8, why: []const u8 }{
         .{ .m = head ++ ",\"layers\":0}", .t = ok, .why = "layers" },
@@ -607,6 +616,8 @@ test "ablation profile v2: a bad layer count, site, row shape or an all-zero tab
         .{ .m = head ++ ",\"layers\":3,\"sites\":[]}", .t = ok, .why = "sites" },
         .{ .m = head ++ ",\"layers\":2}", .t = ok, .why = "shape" },
         .{ .m = head ++ ",\"layers\":3}", .t = try safetensorsRows(a, &.{.{ "direction", &zeros12 }}), .why = "zero" },
+        .{ .m = head ++ ",\"layers\":3}", .t = try safetensorsRows(a, &.{ .{ "direction", &layered_rows }, .{ "read", &zero_read } }), .why = "read row is zero" },
+        .{ .m = head ++ "}", .t = try safetensorsRows(a, &.{ .{ "direction", &one_row }, .{ "read", &one_row } }), .why = "needs layers" },
     };
     for (cases) |c| {
         const p = try parseProfile(a, "bad", c.m, c.t);
