@@ -1994,7 +1994,7 @@ var topk_key: ?TopKKey = null;
 /// Whether the split-K top-k (`draftTopKWithValues`, 64 tiles a row) beats one threadgroup a row: its tiles
 /// queue behind each other once the rows outnumber half the GPU's cores. A 7-core M1 loses from 4 rows (1.6x
 /// slower at DFlash2's 7), a 16-core M1 Pro from 10; a 40-core M4 Max wins at every draft width.
-fn splitTopKWins(rows: c_int, gpu_cores: u32) bool {
+pub fn splitTopKWins(rows: c_int, gpu_cores: u32) bool {
     return gpu_cores == 0 or rows <= @as(c_int, @intCast(gpu_cores / 2));
 }
 
