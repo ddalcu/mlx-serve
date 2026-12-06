@@ -18,7 +18,7 @@ const MtpRoundPlan = @import("ev_plan.zig").MtpRoundPlan;
 const MtpTrace = @import("trace.zig").MtpTrace;
 const mtpBasePlan = @import("ev_plan.zig").mtpBasePlan;
 const mtpDepthPolicy = @import("ev_plan.zig").mtpDepthPolicy;
-const mtpDepthPolicyFor = @import("ev_plan.zig").mtpDepthPolicyFor;
+const mtpDepthPolicyForArch = @import("ev_plan.zig").mtpDepthPolicyForArch;
 const mtpEvExpectedTokens = @import("ev_plan.zig").mtpEvExpectedTokens;
 const mtpEvObserve = @import("ev_plan.zig").mtpEvObserve;
 const mtpEvTestGenerator = @import("ev_plan.zig").mtpEvTestGenerator;
@@ -157,7 +157,7 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
     // above the row — that reopens the regime gate on ties the row had
     // closed), and the width trial may reach one past that to measure.
     if (src.fromTable()) cap = @min(cap_free, @max(cap_row, self.xfm.round_cost.widestMeasured(src.bucket) orelse cap_row));
-    const policy = mtpDepthPolicyFor(mtpDepthPolicy(), kv_len);
+    const policy = mtpDepthPolicyForArch(mtpDepthPolicy(), kv_len, self.xfm.config.indexer_budget > 0);
     var plan = mtpPlanInBounds(mtpBasePlan(policy, self.mtp_ev_accept[0..cap], cap, src, self.mtp_ev_m_lo_prev + 1), depth_bounds.floorFor(depth_bounds.active, cap), cap);
     if (plan.m_lo == self.mtp_ev_m_lo_prev) self.mtp_m_lo_streak +|= 1 else self.mtp_m_lo_streak = 0;
     self.mtp_ev_m_lo_prev = plan.m_lo;

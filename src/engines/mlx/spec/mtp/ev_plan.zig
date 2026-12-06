@@ -294,8 +294,18 @@ pub const MtpDepthPolicy = enum { accept, legacy };
 /// depth, so the legacy planner stays.
 pub const MTP_ACCEPT_MAX_KV: u32 = 8192;
 
+/// On QSA sparse trunks (`indexer_budget > 0`), verify attention stays O(budget) instead of O(kv),
+/// so verify does not dominate past 8K and `.legacy`'s mid-round chunk-A confidence sync
+/// (`1.5-3.4 ms`) remains unhidden through 64K. Dense models keep `MTP_ACCEPT_MAX_KV`.
+pub const MTP_ACCEPT_MAX_KV_QSA: u32 = 65536;
+
 pub fn mtpDepthPolicyFor(configured: MtpDepthPolicy, kv_len: u32) MtpDepthPolicy {
-    return if (kv_len >= MTP_ACCEPT_MAX_KV) .legacy else configured;
+    return mtpDepthPolicyForArch(configured, kv_len, false);
+}
+
+pub fn mtpDepthPolicyForArch(configured: MtpDepthPolicy, kv_len: u32, is_qsa: bool) MtpDepthPolicy {
+    const cap: u32 = if (is_qsa) MTP_ACCEPT_MAX_KV_QSA else MTP_ACCEPT_MAX_KV;
+    return if (kv_len >= cap) .legacy else configured;
 }
 
 /// Test seam: forces the configured policy (past `MTP_ACCEPT_MAX_KV` it is legacy either way).
@@ -792,6 +802,9 @@ test "mtpBasePlan: the accept policy plans one chunk from the acceptance EMAs, w
     try testing.expectEqual(Generator.MtpDepthPolicy.accept, Generator.mtpDepthPolicyFor(.accept, 8191));
     try testing.expectEqual(Generator.MtpDepthPolicy.legacy, Generator.mtpDepthPolicyFor(.accept, 8192));
     try testing.expectEqual(Generator.MtpDepthPolicy.legacy, Generator.mtpDepthPolicyFor(.legacy, 100));
+    try testing.expectEqual(Generator.MtpDepthPolicy.accept, Generator.mtpDepthPolicyForArch(.accept, 65535, true));
+    try testing.expectEqual(Generator.MtpDepthPolicy.legacy, Generator.mtpDepthPolicyForArch(.accept, 65536, true));
+    try testing.expectEqual(Generator.MtpDepthPolicy.legacy, Generator.mtpDepthPolicyForArch(.accept, 8192, false));
 }
 
 test "MtpCostSource: under the accept policy one clean time sample prices an unmeasured width" {
