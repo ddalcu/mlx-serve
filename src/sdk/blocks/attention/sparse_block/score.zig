@@ -100,7 +100,9 @@ pub fn qsaPooledRowContiguous(pooled: mlx.mlx_array) bool {
     if (mlx.mlx_array_ndim(pooled) != 3) return false;
     const ps = mlx.getShape(pooled);
     if (ps[0] != 1 or ps[2] != 128) return false;
-    const st = mlx.mlx_array_strides(pooled);
+    // `msv_qsa_score` has `ensure_row_contiguous = true`, so an unevaluated `pooled` is safe;
+    // only decline when an evaluated `pooled` is known non-contiguous.
+    const st = mlx.arrayStridesIfAvailable(pooled) orelse return true;
     return st[2] == 1 and st[1] == 128;
 }
 
