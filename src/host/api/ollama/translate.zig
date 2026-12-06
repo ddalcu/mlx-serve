@@ -780,7 +780,12 @@ pub const Sink = struct {
         while (lines.next()) |line_raw| {
             const line = std.mem.trimEnd(u8, line_raw, "\r");
             if (line.len == 0) continue;
-            if (line[0] == ':') continue; // SSE comment (keepalive)
+            if (line[0] == ':') {
+                // SSE keepalive comment: emit an empty done:false NDJSON chunk
+                // when streaming so clients don't hit idle-body timeout.
+                if (self.wants_stream) try self.emitLine("", "", null, false);
+                continue;
+            }
             if (!std.mem.startsWith(u8, line, "data: ")) continue;
             const payload = line["data: ".len..];
             if (std.mem.eql(u8, payload, "[DONE]")) continue;
@@ -1371,9 +1376,14 @@ test "ollama: sink streams chat NDJSON" {
 
     var lines = try ndjsonLines(allocator, out.body());
     defer lines.deinit(allocator);
-    try testing.expectEqual(@as(usize, 3), lines.items.len);
+    try testing.expectEqual(@as(usize, 4), lines.items.len);
 
-    var first = try parseTestJson(allocator, lines.items[0]);
+    var ka = try parseTestJson(allocator, lines.items[0]);
+    defer ka.deinit();
+    try testing.expect(!ka.value.object.get("done").?.bool);
+    try testing.expectEqualStrings("", ka.value.object.get("message").?.object.get("content").?.string);
+
+    var first = try parseTestJson(allocator, lines.items[1]);
     defer first.deinit();
     try testing.expectEqualStrings("m", first.value.object.get("model").?.string);
     try testing.expect(!first.value.object.get("done").?.bool);
@@ -1390,6 +1400,59 @@ test "ollama: sink streams chat NDJSON" {
     try testing.expectEqual(@as(i64, 3), lroot.get("prompt_eval_count").?.integer);
     try testing.expectEqual(@as(i64, 5), lroot.get("eval_count").?.integer);
     try testing.expect(lroot.get("total_duration").?.integer > 0);
+}
+
+test "ollama: sink emits NDJSON keepalive on SSE comment when streaming, silent when non-streaming" {
+    const allocator = testing.allocator;
+
+    // Streaming chat: a pre-token SSE keepalive flushes headers + a done:false NDJSON chunk.
+    {
+        var out = TestOut{ .allocator = allocator };
+        defer out.deinit();
+        var sink = makeTestSink(&out, .chat, true);
+        defer sink.deinit();
+
+        try sink.feed(SSE_HEADERS);
+        try sink.feed(": keepalive\n\n");
+        try testing.expect(std.mem.startsWith(u8, out.buf.items, "HTTP/1.1 200 OK"));
+        var lines = try ndjsonLines(allocator, out.body());
+        defer lines.deinit(allocator);
+        try testing.expectEqual(@as(usize, 1), lines.items.len);
+        var parsed = try parseTestJson(allocator, lines.items[0]);
+        defer parsed.deinit();
+        try testing.expect(!parsed.value.object.get("done").?.bool);
+        try testing.expectEqualStrings("", parsed.value.object.get("message").?.object.get("content").?.string);
+    }
+
+    // Streaming generate: emits response:"" done:false NDJSON chunk.
+    {
+        var out = TestOut{ .allocator = allocator };
+        defer out.deinit();
+        var sink = makeTestSink(&out, .generate, true);
+        defer sink.deinit();
+
+        try sink.feed(SSE_HEADERS);
+        try sink.feed(": keepalive\n\n");
+        var lines = try ndjsonLines(allocator, out.body());
+        defer lines.deinit(allocator);
+        try testing.expectEqual(@as(usize, 1), lines.items.len);
+        var parsed = try parseTestJson(allocator, lines.items[0]);
+        defer parsed.deinit();
+        try testing.expect(!parsed.value.object.get("done").?.bool);
+        try testing.expectEqualStrings("", parsed.value.object.get("response").?.string);
+    }
+
+    // Non-streaming: keepalive must not emit anything before finish().
+    {
+        var out = TestOut{ .allocator = allocator };
+        defer out.deinit();
+        var sink = makeTestSink(&out, .chat, false);
+        defer sink.deinit();
+
+        try sink.feed(SSE_HEADERS);
+        try sink.feed(": keepalive\n\n");
+        try testing.expectEqual(@as(usize, 0), out.buf.items.len);
+    }
 }
 
 test "ollama: sink aggregates non-stream chat" {

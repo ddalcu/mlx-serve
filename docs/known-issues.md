@@ -60,8 +60,6 @@ Declared today:
   resolves).
 - **Streaming gate gaps**: a bare Hermes `<function=` opener with no `<tool_call>` can leak through the stream gate,
   and a re-opened `<|channel>thought` inside reasoning is not re-latched.
-- **Ollama sink**: SSE keepalive comments are dropped, and a LAN-tunnelled reply is not marked `length_framed`, so
-  its close waits for the peer.
 - **K2-Horizon** with a JSON schema keeps thinking off.
 - **A sliding ring drops rows past window + 2048** (`laguna`, `flint`, `gpt_oss`, `gemma4`): a
   prefix-cache hit restores only where the entry still holds the window behind the match (`ringFloor`); on the SSD
