@@ -120,9 +120,9 @@ final class ModelSettingsLoopTests: XCTestCase {
                        "an older server and an unknown model show no Loops section")
     }
 
-    // MARK: enablement of the depth / ω / ref rows
+    // MARK: enablement of the depth and effort rows
 
-    func testDepthOmegaAndRefNeedTheSidecarOrACustomFolder() {
+    func testDepthNeedTheSidecarOrACustomFolder() {
         XCTAssertFalse(ModelSettingsApply.loopControlsEnabled(sidecar: false, loopSetting: nil))
         XCTAssertFalse(ModelSettingsApply.loopControlsEnabled(sidecar: false, loopSetting: "off"))
         XCTAssertFalse(ModelSettingsApply.loopControlsEnabled(sidecar: false, loopSetting: "auto"),
