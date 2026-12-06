@@ -92,8 +92,8 @@ final class LocalMtpHeadProbeTests: XCTestCase {
 }
 
 /// The Loops section of the per-model sheet (story qwen4-loop-ui): the gate that shows the
-/// section, the enablement of the depth/ω/ref rows, the reason row, ω validation, the ref
-/// picker's values and the `loopcd` object's shape. Each test names the control it governs.
+/// section, the enablement of the depth and effort rows, and the reason row. Each test names
+/// the control it governs.
 final class ModelSettingsLoopTests: XCTestCase {
     private func dir(_ name: String) throws -> String {
         let d = NSTemporaryDirectory() + "loop-probe-\(name)-\(UUID().uuidString)"
