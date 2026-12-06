@@ -58,12 +58,13 @@ pub const QSA_SELECT_SPLIT_MERGE_SOURCE = std.fmt.comptimePrint("{s}{s}{s}", .{ 
 pub const QSA_SELECT_TG_DEFAULT: c_int = 1024;
 pub var qsa_select_tg_override: ?c_int = null;
 
-// A row's threadgroup is a per-shape choice: the wide passes of a prefill chunk run more
-// rows concurrently at 256 threads, a narrow pass wants 512, and the decode widths keep
-// 1024 (the split kernels size their own slices). Outputs are identical at every width.
+// A row's threadgroup is a per-shape choice: very wide prefill chunks (>=1024 rows) run
+// more rows concurrently at 256 threads; long-context chunks (64..1023 rows, e.g. 512 rows
+// at 512K and 256 rows at 1M) use 512 threads so DRAM walks stay saturated; decode widths
+// keep 1024 (the split kernels size their own slices). Outputs are identical at every width.
 pub fn qsaSelectTgFor(rows: c_int) c_int {
     if (qsa_select_tg_override) |forced| return forced;
-    if (rows >= 256) return 256;
+    if (rows >= 1024) return 256;
     if (rows >= 64) return 512;
     return QSA_SELECT_TG_DEFAULT;
 }
@@ -92,9 +93,18 @@ fn getQsaSelectKernel() !mlx.mlx_fast_metal_kernel {
     return kernel;
 }
 
+/// Minimum pooled block count where early threadgroup compaction engages on 11-bit prefill
+/// sheets (~160K context at block size 4, where the f32 score sheet spills L2 into DRAM and
+/// trading half the threadgroups/core for 2 DRAM passes instead of 4 becomes a net win).
+pub const QSA_SELECT_COMPACT_MIN_NB: c_int = 40960;
+
+pub fn qsaSelectCompactFor(rows: c_int, nb: c_int) c_int {
+    return if (qsaSelectDigitBits(rows) != 8 and nb >= QSA_SELECT_COMPACT_MIN_NB) 1 else 0;
+}
+
 /// Keyed on what the config reads: output `[1, rows, kb]`, grid `(tg, rows, 1)`, templates
-/// TGS and K. `nb` is a runtime shape (it advances every `ratio` decode tokens).
-const QsaSelectCfgKey = struct { rows: c_int, k: c_int, tg: c_int, digits: c_int };
+/// TGS, K, DIGITS, and COMPACT. `nb` is a runtime shape (it advances every `ratio` decode tokens).
+const QsaSelectCfgKey = struct { rows: c_int, k: c_int, tg: c_int, digits: c_int, compact: c_int };
 var qsa_select_cfgs = QsaCfgCache(QsaSelectCfgKey, 1){};
 
 var qsa_select_engaged_bits: OneShotBits = .{};
@@ -138,7 +148,8 @@ pub fn qsaSelectTopBlocks(
     const kernel = getQsaSelectKernel() catch return null;
     const tg = qsaSelectTgFor(rows);
     const digits = qsaSelectDigitBits(rows);
-    const key = QsaSelectCfgKey{ .rows = rows, .k = kb, .tg = tg, .digits = digits };
+    const compact = qsaSelectCompactFor(rows, nb);
+    const key = QsaSelectCfgKey{ .rows = rows, .k = kb, .tg = tg, .digits = digits, .compact = compact };
     const sel_cfgs: [1]mlx.mlx_fast_metal_kernel_config = qsa_select_cfgs.get(key) orelse blk: {
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -149,6 +160,7 @@ pub fn qsaSelectTopBlocks(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TGS", tg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "K", kb));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DIGITS", digits));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "COMPACT", compact));
         qsa_select_cfgs.put(key, .{config});
         break :blk .{config};
     };
@@ -401,6 +413,7 @@ fn qsaSelectTopBlocksSplit(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(local_cfg, "TGS", slice_tg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(local_cfg, "K", kb));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(local_cfg, "DIGITS", digits));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(local_cfg, "COMPACT", 0));
         const merge_cfg = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(merge_cfg);
         const o_shape = [_]c_int{ 1, rows, kb };
@@ -410,6 +423,7 @@ fn qsaSelectTopBlocksSplit(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge_cfg, "TGS", merge_tg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge_cfg, "K", kb));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge_cfg, "DIGITS", digits));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge_cfg, "COMPACT", 0));
         qsa_select_split_cfgs.put(key, .{ local_cfg, merge_cfg });
         break :blk .{ local_cfg, merge_cfg };
     };
@@ -1256,8 +1270,8 @@ test "qsa select tg policy: a pure function of rows, forced width wins" {
     qsa_select_tg_override = null;
     try testing.expectEqual(@as(c_int, 256), qsaSelectTgFor(4096));
     try testing.expectEqual(@as(c_int, 256), qsaSelectTgFor(1024));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgFor(256));
-    try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(255));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(512));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(256));
     try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(64));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(63));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(16));
