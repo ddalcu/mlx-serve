@@ -62,6 +62,8 @@ pub const bases = struct {
     pub const run = @import("sdk/bases/run.zig");
     pub const block = @import("sdk/bases/block.zig");
     pub const kv = @import("sdk/bases/kv.zig");
+    /// Another model plugin's trunk run by this plugin (`Trunk.parseVia`: the host's table for the pack).
+    pub const trunk = @import("sdk/bases/trunk.zig");
     pub const kda_hybrid = @import("sdk/bases/kda_hybrid/kda_hybrid.zig");
     pub const blocks = struct {
         pub const compiled = @import("sdk/bases/blocks/compiled.zig");

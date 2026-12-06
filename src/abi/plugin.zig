@@ -820,6 +820,10 @@ pub const Forward = extern struct {
     /// `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set
     /// attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it.
     mask_add_global_only: bool = false,
+    /// A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's
+    /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
+    /// older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it.
+    bidirectional: bool align(8) = false,
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
@@ -1454,6 +1458,12 @@ test "abi plugin: an older plugin's caps word ends before prompt_last_row, which
     try testing.expectEqual(@bitOffsetOf(Caps, "ablation") + 1, @bitOffsetOf(Caps, "prompt_last_row"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "prompt_last_row")) - 1);
     try testing.expect(older.ablation and !older.prompt_last_row);
+}
+
+test "abi plugin: a Forward of an older size ends before bidirectional, which it reads unset" {
+    // An older host's Forward ends at mask_add_global_only's padded end; the new field must lie past it.
+    const older = std.mem.alignForward(usize, @offsetOf(Forward, "mask_add_global_only") + 1, @alignOf(Forward));
+    try testing.expect(@offsetOf(Forward, "bidirectional") >= older);
 }
 
 test "abi plugin: a Parsed of an older size ends before engine_config, which it reads unset" {

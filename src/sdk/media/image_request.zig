@@ -159,7 +159,7 @@ pub fn parse(body: Fields, inputs: []const []const u8, spec: Spec) Parsed {
         j.guidance_scale = @floatCast(g);
     }
     if (body.str("negative_prompt")) |np| j.negative_prompt = np;
-    if (j.guidance_scale != 1.0 and !spec.guidance) return bad("'guidance_scale' requires a FLUX.2, Qwen-Image or MOSS-Image model");
+    if (j.guidance_scale != 1.0 and !spec.guidance) return bad("'guidance_scale' requires a FLUX.2, Krea 2 Raw, Qwen-Image or MOSS-Image model");
     if (body.get("ref_resolution")) |_| {
         const rr = body.uint("ref_resolution") orelse return bad("'ref_resolution' must be in [256,1024]");
         if (rr < 256 or rr > 1024) return bad("'ref_resolution' must be in [256,1024]");
@@ -335,7 +335,7 @@ test "image request: rebalance, guidance and the Qwen-only fields follow the spe
     const k = (try parsed("{\"prompt\":\"a\",\"cond_weights\":[1,2,3]}", &.{}, .{ .cond_weights = 3 })).ok;
     try testing.expectEqualSlices(f32, &.{ 1, 2, 3 }, k.condWeights().?);
     try expectBad("{\"prompt\":\"a\",\"cond_weights\":[1,2]}", &.{}, .{ .cond_weights = 3 }, "'cond_weights' needs exactly one value per tapped layer for this model");
-    try expectBad("{\"prompt\":\"a\",\"guidance_scale\":3}", &.{}, .{}, "'guidance_scale' requires a FLUX.2, Qwen-Image or MOSS-Image model");
+    try expectBad("{\"prompt\":\"a\",\"guidance_scale\":3}", &.{}, .{}, "'guidance_scale' requires a FLUX.2, Krea 2 Raw, Qwen-Image or MOSS-Image model");
     try expectBad("{\"prompt\":\"a\",\"transparent\":true}", &.{}, .{}, "'transparent' requires a Qwen-Image model");
     try expectBad("{\"prompt\":\"a\",\"ref_resolution\":512}", &.{}, .{}, "'ref_resolution' requires a Qwen-Image model");
     try testing.expectEqual(@as(u32, 512), (try parsed("{\"prompt\":\"a\",\"ref_resolution\":512}", &.{}, .{ .ref_resolution = true })).ok.ref_resolution);

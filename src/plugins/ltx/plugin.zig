@@ -91,7 +91,7 @@ fn setLoras(pp: *anyopaque, loras: abi.Span(abi.Lora)) callconv(.c) Verdict {
         error.BadLoraPath => bad("'lora_path'/'lora_paths' must be absolute path(s) to .safetensors file(s)"),
         error.TooManyLoras => bad("too many LoRA adapters requested"),
         error.OutOfMemory => Verdict.refuse(.busy, "out of memory"),
-        else => bad("failed to load a LoRA file"),
+        else => if (lora.lokrRefusal(err)) |why| Verdict.named(.unsupported, why) else bad("failed to load a LoRA file"),
     };
     if (ls.len > 0) log.info("[video] lora: matched {d} module-attachment(s) across {d} adapter(s)\n", .{ matched, ls.len });
     return .ok;
@@ -490,6 +490,26 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
 const testing = std.testing;
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());
+
+test "ltx plugin: a LoKr adapter is refused by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.open(a);
+    defer pack.close();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.allocPrint(a, "{s}/lokr.safetensors", .{pbuf[0..try tmp.dir.realPath(io(), &pbuf)]});
+    const ones: [12]f32 = @splat(1);
+    try lora.writeTestAdapter(a, path, &.{
+        .{ .key = "transformer_blocks.0.attn1.to_q.lokr_w1", .vals = ones[0..4], .shape = &.{ 2, 2 } },
+        .{ .key = "transformer_blocks.0.attn1.to_q.lokr_w2", .vals = ones[0..12], .shape = &.{ 3, 4 } },
+    });
+    const one = [_]abi.Lora{.{ .path = .of(path) }};
+    const v = setLoras(pack.engine, .{ .ptr = &one, .len = 1 });
+    try testing.expectEqualStrings("LoKr adapters are served on FLUX.2 and Krea 2 only", v.why.slice());
+}
 
 test "ltx plugin: a seeded clip on the tiny 2.5 pack is deterministic JSON members; bad fields are refused by name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

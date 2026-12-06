@@ -1,0 +1,9 @@
+.{
+    .name = ._trunk_probe,
+    .version = "0.0.0",
+    .fingerprint = 0x933d79df3ec5b87e,
+    .minimum_zig_version = "0.17.0",
+    // The kit's root: this folder ships as <kit>/checks/trunk_probe.
+    .dependencies = .{ .mlx_serve_kit = .{ .path = "../.." } },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig" },
+}

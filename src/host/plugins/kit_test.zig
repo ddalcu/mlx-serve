@@ -544,3 +544,72 @@ test "kit shared state: the server exports every cell an image may bind to, and 
         try testing.expectEqualStrings(@import("../../sdk/util/shared.zig").fileType(file), @typeName(c.cell_owner));
     }
 }
+
+// Bar: a kit-built dylib with no model table of its own runs this trunk through `Host.model_claimant` and sees a late
+// token at row 0; with the member null it is refused by name.
+test "kit trunk probe: a kit-built plugin runs the built-in qwen3_5 trunk the host names, both ways; with the member null it is refused by name" {
+    const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
+    const mlx = @import("../../mlx/ffi.zig");
+    const sdk = @import("../../sdk/root.zig");
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const host_impl = @import("../plugin_host_impl.zig");
+    const media_abi = @import("../../abi/media.zig");
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const plugins_dir = try std.fs.path.join(a, &.{ root, "plugins" });
+    const src = try std.fmt.allocPrint(a, "{s}/_trunk_probe/lib/lib_trunk_probe.dylib", .{built});
+    switch (try cli.install(io, a, src, plugins_dir, &Installed.yes)) {
+        .ok => {},
+        .refused => |why| {
+            std.debug.print("install _trunk_probe: {s}\n", .{why});
+            return error.Refused;
+        },
+    }
+    var set = try loader.loadDir(io, testing.allocator, plugins_dir, .{ .enabled = true }, @import("mlx_stamp").bytes);
+    defer set.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), set.plugins.items.len);
+    const probe = set.plugins.items[0].entry().media.?;
+
+    var t = sdk.tensors.Tensors.init(a, 92);
+    try sdk.tiny_qwen35.weights(&t);
+    try tmp.dir.createDirPath(io, "pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/config.json", .data = sdk.tiny_qwen35.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model.safetensors", .data = try t.bytes() });
+    const pack = try std.fs.path.join(a, &.{ root, "pack" });
+    var fs = try @import("../../sdk/util/pack_dir.zig").FsPackDir.open(io, pack);
+    defer fs.close();
+    const pd = fs.packDir();
+
+    const st = loader.process.get();
+    const saved = st.builtins;
+    defer st.builtins = saved;
+    // The real qwen3_5 table: the core test binary's registry holds config-only stubs.
+    const qwen3_5 = @import("../../plugins/qwen3_5/plugin.zig");
+    st.builtins = &.{.{ .plugin = qwen3_5.plugin, .model = &qwen3_5.table }};
+
+    var b: host_impl.Builtin = undefined;
+    b.init(.{ .allocator = testing.allocator });
+    defer b.deinit();
+    const s = mlx.gpuStream();
+    var ctx: media_abi.LoadCtx = .{ .model_dir = .of(pack), .dir = &pd, .stream = .{ .ctx = s.ctx }, .host = b.host() };
+    var v: media_abi.Verdict = .{};
+    const h = probe.load(&ctx, &v) orelse {
+        std.debug.print("_trunk_probe load: {s}\n", .{v.why.slice()});
+        return error.ProbeRefused;
+    };
+    probe.unload(h);
+
+    var bare = b.table;
+    bare.model_claimant = null;
+    ctx.host = &bare;
+    v = .{};
+    try testing.expect(probe.load(&ctx, &v) == null);
+    try testing.expectEqualStrings("HostHasNoModelClaimant", v.why.slice());
+}
