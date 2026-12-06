@@ -57,6 +57,7 @@ pub const cells = .{
     @import("engines/mlx/diag/profile.zig").profileState_shared,
     @import("engines/mlx/ssm/group.zig").ssmGroup_shared,
     @import("mlx/ffi.zig").wired_limit_shared,
+    @import("mlx/ffi.zig").wired_line_shared,
     @import("mlx/ffi.zig").latch_shared,
     @import("mlx/ffi.zig").fault_chunk,
     @import("mlx/ffi.zig").fault_step,

@@ -65,10 +65,7 @@ fn runOrErr(o: *const host.Offline) !void {
     if (xfm.qwen4Trunk()) |t| try t.qwen4MtpApplyKvQuant(transformer_mod.Transformer.qwen4MtpHeadKvConfig(kv_quant_config));
 
     // JIT-compile + wire memory limits (policy: mlx.applyWiredPolicy).
-    {
-        const wired = mlx.applyWiredPolicy();
-        if (wired.target) |t| log.debug("[wired] mode={s} limit={d} MB\n", .{ @tagName(wired.mode), t / (1024 * 1024) });
-    }
+    _ = mlx.applyWiredPolicy();
     if (config.hidden_act == .gelu_approx) {
         xfm.compileGelu();
         xfm.compileGeglu();

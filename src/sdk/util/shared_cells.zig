@@ -40,6 +40,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "mlx_fault_chunk", "mlx/ffi.zig" },
     .{ "mlx_fault_step", "mlx/ffi.zig" },
     .{ "mlx_wired_limit", "mlx/ffi.zig" },
+    .{ "mlx_wired_line", "mlx/ffi.zig" },
     .{ "model_cli", "sdk/config/model.zig" },
     .{ "moe_rows_stats", "sdk/blocks/moe/gather_qmv_rows.zig" },
     .{ "nax_attention_cli", "sdk/blocks/attention/nax_attention.zig" },

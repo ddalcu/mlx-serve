@@ -1,0 +1,228 @@
+mlx_metal_residency_stats + no-copy buffers wired + the residency refresh on by default on macOS (mlx-serve): the
+inverse of upstream MLX #4883 ("Do not wire user provided buffers"). make_buffer inserts a no-copy buffer into the
+residency sets and release erases it, so a wrapped table the GPU reads on every request stays resident for its whole
+life, as before MLX 0.33. upstream's test "a user buffer is not wired" is inverted ("a user buffer is wired for its
+whole life"); its python doc line goes back.
+
+MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS defaults to 1000 on macOS (0 elsewhere; a user's 0 still opts out), so no
+start-up call that builds MLX's device before the variable is set can leave the refresh off: macOS drops a residency
+set's standing request about 2 s after the GPU idles. resize re-walks on an equal limit while some tracked bytes are
+unwired, so every apply wires what fits since the last one.
+
+mlx_metal_residency_stats(out, n) reads the sets' tracked bytes, wired bytes, wired limit and the refresh interval the
+sets read (ms) under one lock (the first n of the four; 0 without residency sets): mlx-serve's wired apply logs wired
+of tracked and warns when it is short or when the refresh is off.
+
+Used by mlx-serve's wired-residency policy (src/mlx/ffi.zig) for every model; DeepSeek-V4.1 holds its Engram tables
+(~105 GB) as no-copy buffers. Not reported upstream.
+
+diff --git a/docs/src/usage/environment_variables.rst b/docs/src/usage/environment_variables.rst
+index 57d488dc0..142a42976 100644
+--- a/docs/src/usage/environment_variables.rst
++++ b/docs/src/usage/environment_variables.rst
+@@ -109,8 +109,8 @@ Metal
+ 
+    Re-request residency for existing wired allocations at this interval in
+    milliseconds. This works around macOS releasing residency while the GPU is
+-   idle. The default is ``0`` (disabled); nonpositive values disable renewal.
+-   For example, ``1000`` renews once per second. This does not change the wired
++   idle. The default is ``1000`` (once per second) on macOS and ``0`` (disabled)
++   elsewhere; nonpositive values disable renewal. This does not change the wired
+    limit set by :func:`mlx.core.set_wired_limit` or submit GPU work. Renewal
+    continues while the Metal device exists and can keep memory wired during
+    long idle periods. Requires a Metal 3 GPU on macOS 15 or iOS 18 or later.
+diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
+index 80a3f72ba..fd7420328 100644
+--- a/mlx/backend/metal/allocator.cpp
++++ b/mlx/backend/metal/allocator.cpp
+@@ -230,9 +230,10 @@ Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
+   if (!buf) {
+     return Buffer{nullptr};
+   }
+-  // The caller owns this memory, so it is not wired. Wiring a file-backed
+-  // mapping would read the whole file and keep it in memory.
++  // mlx-serve: a no-copy buffer is wired like MLX's own for its whole life (the
++  // inverse of upstream #4883). Wrap only memory the GPU reads on every use.
+   std::unique_lock lk(mutex_);
++  residency_sets_.insert(buf);
+   assert(buf->length() <= std::numeric_limits<size_t>::max() - active_memory_);
+   active_memory_ += buf->length();
+   peak_memory_ = std::max(peak_memory_, active_memory_);
+@@ -249,6 +250,7 @@ void MetalAllocator::release(Buffer buffer) {
+   assert(buf->length() <= active_memory_);
+   active_memory_ -= buf->length();
+   num_resources_--;
++  residency_sets_.erase(buf);
+   lk.unlock();
+   auto pool = metal::new_scoped_memory_pool();
+   buf->release();
+diff --git a/mlx/backend/metal/resident.cpp b/mlx/backend/metal/resident.cpp
+index 01a1b6fb4..24ea9e022 100644
+--- a/mlx/backend/metal/resident.cpp
++++ b/mlx/backend/metal/resident.cpp
+@@ -8,6 +8,8 @@
+ #include <stdexcept>
+ #include <string>
+ 
++#include <TargetConditionals.h>
++
+ #include "mlx/backend/metal/device.h"
+ #include "mlx/backend/metal/resident.h"
+ #include "mlx/config.h"
+@@ -48,9 +50,17 @@ ResidencySets::ResidencySets(MTL::Device* d) {
+       }
+       throw std::runtime_error(msg.str());
+     }
+-    if (int interval =
+-            config::get("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", 0);
+-        interval > 0) {
++    // mlx-serve: on macOS the refresh is on unless the user sets 0, so no
++    // start-up order can leave it off; the value read is kept for stats().
++#if TARGET_OS_OSX
++    constexpr int refresh_default = 1000;
++#else
++    constexpr int refresh_default = 0;
++#endif
++    refresh_ms_ = std::max(
++        config::get("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", refresh_default),
++        0);
++    if (int interval = refresh_ms_; interval > 0) {
+       refresh_thread_ = std::thread([this, interval] {
+         std::unique_lock<std::mutex> lock(mtx_);
+         while (!refresh_cv_.wait_for(
+@@ -180,6 +190,7 @@ void ResidencySets::insert(MTL::Allocation* buf) {
+     assert(false && "allocation is already tracked");
+     return;
+   }
++  tracked_ += bytes;
+   // Stay within the wired limit. The excess is tracked but left out of any
+   // set, and is added to one by resize() if the limit is raised later.
+   if (total_wired_ + bytes > capacity_) {
+@@ -204,6 +215,7 @@ void ResidencySets::erase(MTL::Allocation* buf) {
+     remove_from_set_locked(buf, it->second);
+     sets_[idx].set->commit();
+   }
++  tracked_ -= it->second.bytes;
+   buf_to_set_.erase(it);
+ }
+ 
+@@ -212,7 +224,9 @@ void ResidencySets::resize(size_t size) {
+     return;
+   }
+   std::lock_guard<std::mutex> lk(mtx_);
+-  if (capacity_ == size) {
++  // mlx-serve: an equal limit still re-walks while some tracked bytes are
++  // unwired, so an apply wires what fits since the last one.
++  if (capacity_ == size && total_wired_ == tracked_) {
+     return;
+   }
+   capacity_ = size;
+@@ -272,3 +286,23 @@ void ResidencySets::attach_new_sets(MTL::CommandQueue* q, uint64_t& attached) {
+ }
+ 
+ } // namespace mlx::core::metal
++
++// mlx-serve: the residency sets' tracked bytes, wired bytes, wired limit and
++// residency refresh interval in ms, the first n of the four (0 when residency
++// sets are unavailable). Every buffer the GPU reads is tracked; wired < tracked
++// means some of it is not resident, and a 0 refresh means macOS drops the wired
++// sets' residency after the GPU idles.
++extern "C" __attribute__((visibility("default"))) void
++mlx_metal_residency_stats(size_t* out, size_t n) {
++  size_t v[4] = {0, 0, 0, 0};
++  try {
++    auto& r = mlx::core::metal::device(mlx::core::Device::gpu).residency_sets();
++    if (r.enabled()) {
++      r.stats(&v[0], &v[1], &v[2], &v[3]);
++    }
++  } catch (...) {
++  }
++  for (size_t i = 0; i < n && i < 4; i++) {
++    out[i] = v[i];
++  }
++}
+diff --git a/mlx/backend/metal/resident.h b/mlx/backend/metal/resident.h
+index df2fe3352..0418fbe7d 100644
+--- a/mlx/backend/metal/resident.h
++++ b/mlx/backend/metal/resident.h
+@@ -58,6 +58,17 @@ class ResidencySets {
+   size_t num_sets() const {
+     return num_sets_.load(std::memory_order_acquire);
+   }
++  // mlx-serve: every tracked allocation's bytes, the wired bytes, the wired
++  // limit and the refresh interval in ms, read under one lock
++  // (mlx_metal_residency_stats).
++  void stats(size_t* tracked, size_t* wired, size_t* limit, size_t* refresh_ms)
++      const {
++    std::lock_guard<std::mutex> lk(mtx_);
++    *tracked = tracked_;
++    *wired = total_wired_;
++    *limit = capacity_;
++    *refresh_ms = static_cast<size_t>(refresh_ms_);
++  }
+ 
+   // Testing only: sets the per-set cap for subsequent inserts, bypassing the
+   // size floor so tests can reach the multi-set paths cheaply. 0 selects the
+@@ -111,6 +122,10 @@ class ResidencySets {
+   size_t max_bytes_per_set_{0};
+   size_t capacity_{0};
+   size_t total_wired_{0};
++  // mlx-serve: every tracked allocation's bytes, and the refresh interval the
++  // constructor read (0 when it is off).
++  size_t tracked_{0};
++  int refresh_ms_{0};
+ 
+   // Sets indexed by id. Append-only, so ids stay valid and dense.
+   std::vector<Set> sets_;
+diff --git a/python/src/memory.cpp b/python/src/memory.cpp
+index cefe8054e..571944953 100644
+--- a/python/src/memory.cpp
++++ b/python/src/memory.cpp
+@@ -127,8 +127,7 @@ void init_memory(nb::module_& m) {
+            memory size.
+ 
+       The wired limit is the total size in bytes of memory that will be kept
+-      resident. The default value is ``0``. It applies to memory MLX allocates;
+-      arrays that wrap caller-owned memory without a copy are not wired.
++      resident. The default value is ``0``.
+ 
+       Setting a wired limit larger than system wired limit is an error. You can
+       increase the system wired limit with:
+diff --git a/tests/residency_tests.cpp b/tests/residency_tests.cpp
+index 78cd30437..b728e8f2a 100644
+--- a/tests/residency_tests.cpp
++++ b/tests/residency_tests.cpp
+@@ -299,7 +299,7 @@ TEST_CASE("test the wired limit is used up to its boundary") {
+   CHECK_EQ(residency().wired_size(), baseline);
+ }
+ 
+-TEST_CASE("test a user buffer is not wired") {
++TEST_CASE("test a user buffer is wired for its whole life") {
+   if (!residency().enabled()) {
+     return;
+   }
+@@ -318,19 +318,20 @@ TEST_CASE("test a user buffer is not wired") {
+   {
+     auto a = array(data.get(), Shape{size}, float32, [](void*) {});
+     REQUIRE_EQ(a.data<float>(), data.get());
+-    CHECK_EQ(residency().wired_size(), baseline);
++    CHECK_EQ(residency().wired_size(), baseline + 4 * MB);
+ 
+-    // Raising the limit wires MLX's own allocations, but not this buffer.
++    // Raising the limit keeps it wired beside MLX's own allocations.
+     auto own = allocator::allocator().malloc(4 * MB);
+     set_wired_limit(512 * MB);
+-    CHECK_EQ(residency().wired_size(), baseline + 4 * MB);
++    CHECK_EQ(residency().wired_size(), baseline + 8 * MB);
+ 
+     auto b = sum(a);
+     eval(b);
+     CHECK_EQ(b.item<float>(), static_cast<float>(size));
+     synchronize();
+     allocator::allocator().free(own);
++    CHECK_EQ(residency().wired_size(), baseline + 4 * MB);
+   }
+-  // Releasing the buffer must not touch the residency accounting.
++  // Releasing the buffer unwires it.
+   CHECK_EQ(residency().wired_size(), baseline);
+ }
