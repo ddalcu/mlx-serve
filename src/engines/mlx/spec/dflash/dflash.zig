@@ -5281,7 +5281,7 @@ test "dflash topKRows: split-K takes the draft widths that fit in half the GPU's
 
 
 test "dflash: fused qkv, kv, and gate_up row views match separate projections" {
-    if (mlx.noGpuBackend()) return;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();

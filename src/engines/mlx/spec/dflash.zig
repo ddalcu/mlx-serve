@@ -1811,7 +1811,7 @@ test "dflash: lazy width planner probes wider on full-accept streak and jumps to
 }
 
 test "dflash: pre-append plus truncate rollback leaves assistant cache bit-identical to sliced append" {
-    if (mlx.noGpuBackend()) return;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
