@@ -43,6 +43,10 @@ pub fn initDsv41Tower(allocator: std.mem.Allocator, config: *const ModelConfig, 
     return dsv41_vision.Dsv41Vision.init(allocator, config.*, weights);
 }
 
+pub fn initDsv41TowerQuant(allocator: std.mem.Allocator, config: *const ModelConfig, weights: *const Weights, quant: ?*@import("../../sdk/quant/outside.zig").Format) !dsv41_vision.Dsv41Vision {
+    return dsv41_vision.Dsv41Vision.initWithQuant(allocator, config.*, weights, quant);
+}
+
 const VisionLayerWeights = struct {
     input_layernorm: mlx.mlx_array,
     post_attention_layernorm: mlx.mlx_array,
@@ -230,6 +234,10 @@ pub const VisionEncoder = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, config: ModelConfig, weights: *const Weights) !VisionEncoder {
+        return initWithQuant(allocator, config, weights, null);
+    }
+
+    pub fn initWithQuant(allocator: std.mem.Allocator, config: ModelConfig, weights: *const Weights, quant: ?*@import("../../sdk/quant/outside.zig").Format) !VisionEncoder {
         if (config.radio_vision) return initRadio(allocator, config, weights);
         if (config.is_gemma4_unified) return initUnified(allocator, config, weights);
         if (config.qwen_vision) return initQwen(allocator, config, weights);
@@ -239,7 +247,7 @@ pub const VisionEncoder = struct {
         if (config.minicpm_vision) return initMiniCpm(allocator, config, weights);
         if (config.dsv41_vision) {
             var enc = patchGridShell(allocator, config);
-            enc.dsv41 = modules.call("dsv41_vision_init", .{ allocator, &config, weights }) catch |e| {
+            enc.dsv41 = modules.call("dsv41_vision_init_quant", .{ allocator, &config, weights, quant }) catch |e| {
                 enc.deinit();
                 return e;
             };
