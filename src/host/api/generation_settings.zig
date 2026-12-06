@@ -3,7 +3,7 @@
 //! omitted; `"ignore_client": true` makes it replace the client's value.
 const std = @import("std");
 
-pub const Field = enum { temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, frequency_penalty, max_tokens, enable_thinking, reasoning_effort, reasoning_budget };
+pub const Field = enum { temperature, thinking_temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, frequency_penalty, max_tokens, enable_thinking, reasoning_effort, reasoning_budget };
 pub const Effort = enum { none, minimal, low, medium, high, xhigh, max };
 pub const Value = union(enum) { number: f64, boolean: bool, effort: Effort };
 pub const Rule = struct { value: Value, force: bool = false };
@@ -148,10 +148,11 @@ test "generation settings: a bad rule rejects the whole profile" {
         try std.testing.expect(std.meta.isError(parseProfile(parsed.value)));
     }
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
-        \\{"reasoning_budget":{"value":1024.0,"ignore_client":true},"reasoning_effort":{"value":"high"}}
+        \\{"reasoning_budget":{"value":1024.0,"ignore_client":true},"reasoning_effort":{"value":"high"},"thinking_temperature":{"value":0.9,"ignore_client":true}}
     , .{});
     defer parsed.deinit();
     const p = try parseProfile(parsed.value);
     try std.testing.expectEqual(@as(i32, 1024), p.resolve(i32, .reasoning_budget, 4096, -1));
     try std.testing.expectEqual(Effort.high, p.value(Effort, .reasoning_effort).?);
+    try std.testing.expectEqual(@as(?f32, 0.9), p.resolveOpt(f32, .thinking_temperature, 0.2, null));
 }

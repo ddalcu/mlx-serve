@@ -13,6 +13,8 @@
 "Force" = "强制";
 "Selective" = "严格筛选";
 "Lower values favor predictable replies; higher values add variety. 0 is greedy." = "较低值使回复更可预测；较高值增加多样性。0 使用贪心采样。";
+"Thinking temperature" = "思考温度";
+"Temperature used while inside a thinking block; Temperature applies to the answer. 0 is greedy." = "思考块内使用的温度；回复使用温度设置。0 使用贪心采样。";
 "Keep the smallest token pool covering this probability. 1 keeps all tokens." = "保留覆盖该概率的最小 token 集合。1 保留所有 token。";
 "Discourage tokens already used, regardless of how often they appeared. 0 disables the penalty." = "降低已使用 token 的概率，不考虑出现次数。0 禁用惩罚。";
 "Min-p" = "最低相对概率（Min-p）";

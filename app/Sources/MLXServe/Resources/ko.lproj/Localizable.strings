@@ -1999,6 +1999,8 @@
 "Force" = "강제";
 "Selective" = "선별적";
 "Lower values favor predictable replies; higher values add variety. 0 is greedy." = "값이 낮을수록 응답이 예측 가능해지고, 높을수록 다양해집니다. 0은 그리디입니다.";
+"Thinking temperature" = "생각 온도";
+"Temperature used while inside a thinking block; Temperature applies to the answer. 0 is greedy." = "생각 블록 안에서 사용하는 온도입니다. 응답에는 온도가 적용됩니다. 0은 그리디입니다.";
 "Keep the smallest token pool covering this probability. 1 keeps all tokens." = "이 확률을 채우는 가장 작은 토큰 집합만 남깁니다. 1이면 모든 토큰을 유지합니다.";
 "Discourage tokens already used, regardless of how often they appeared. 0 disables the penalty." = "등장 횟수와 관계없이 이미 사용된 토큰을 덜 고르게 합니다. 0이면 페널티를 끕니다.";
 "Min-p" = "Min-p";
