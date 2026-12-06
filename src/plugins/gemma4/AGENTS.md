@@ -26,7 +26,9 @@ keys) are declined `unsupported`. `bidirectional.zig` is the encoder base of bot
 - `dflash_capture` (the forward fills `capture_layers`): the driver adopts the trunk's table and head, so the
   assistant drafter (and a DFlash sidecar) serve on the plugin path; proven by `expectDrafter` (tokens, acceptance,
   each round's draft logits bit-equal on E-series and 26B-A4B trunks).
-- `batches_decode` (dense packs; a pack with experts decodes serial and declares `moe`), thinking off with the
+- `batches_decode` (a pack with experts too, declaring `moe`: a batched row depends on its own slot alone and meets a
+  solo step to kernel numerics, not bits, `expectBatchedAsSolo`; on the 26B-A4B pack a greedy stream can part from
+  serial at a near-tie, `tests/test_batched_equivalence.sh`), thinking off with the
   `gemma_channel` dialect, `caps.images`/`audio` + `placeholder_ids` with towers, `exact_resumed` (`docs/known-issues.md`: resumed yes, drafted and concurrent
   no); stop set `{config eos} + {1, 106}`; sampling defaults top_k 64 / top_p 0.95; `weights.prefix`
   `language_model.model`, probed to `model.language_model` / `model` when the pack keeps its tensors there.

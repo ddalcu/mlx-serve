@@ -30,7 +30,7 @@ pub const Run = run_mod.Run;
 pub const Out = run_mod.Out;
 
 /// Every block serves batched rows.
-pub const batches_decode = Attention.supports_batched_rows and Mlp.supports_batched_rows;
+pub const batches_decode = Attention.supports_batched_rows and Mlp.supports_batched_rows and moe.supports_batched_rows;
 
 /// A layer's per-layer-embedding gate, projection and norm.
 pub const Ple = struct { gate: Linear, proj: Linear, norm: Array };

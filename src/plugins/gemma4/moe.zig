@@ -28,6 +28,9 @@ const Linear = bases.blocks.linear.Linear;
 /// An expert bank `[E, out, in]` and its quant geometry.
 pub const Bank = struct { w: Array, s: Array = .{}, b: Array = .{}, qp: QuantParams };
 
+/// The routing and every expert arm work per token, so N slots of one row each are one call.
+pub const supports_batched_rows = true;
+
 pub const Weights = struct {
     router: Linear,
     /// `router.scale * hidden^-0.5` (folded at load, bf16).
