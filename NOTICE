@@ -301,22 +301,6 @@ conv and power-of-two accumulator wrap); only the bank structure and the
 affinity handle are theirs.
 
 --------------------------------------------------------------------------------
-jinja.cpp
-https://github.com/wangzhaode/jinja.cpp
-Copyright 2025 Wang Zhaode
-Licensed under the Apache License, Version 2.0.
-
-Vendored under `lib/jinja_cpp/`, compiled to `libjinja.a` and linked into the
-mlx-serve binary. It renders the chat templates that ship inside model
-directories.
-
-Modifications by mlx-serve: `value.cpp` and `value.h` were changed to add
-`tojson(sort_keys=..., separators=...)`, which some chat templates require.
-`jinja_wrapper.*`, `caps.*`, `jinja_string.*` and `log.h` are mlx-serve
-additions providing the C interface the Zig side calls.
-
-
---------------------------------------------------------------------------------
 NAF (valeoai)
 https://github.com/valeoai/NAF
 Licensed under the Apache License, Version 2.0.
@@ -357,17 +341,16 @@ Copyright (c) 2026 David Dalcu
 Licensed under the MIT License (the permission and warranty terms in LICENSE).
 
 The load-time read-path calibration in `src/plugins/qwen4_exp/qwen4_exp.zig` is adapted from
-Sushi commit feb9ed7d92149e7ebc46a34595e19d440a929a0a.
+Sushi commit feb9ed7d92149e7ebc46a34595e19d440a929a0a. The pure-Zig Jinja2 chat template engine
+under `src/host/chat/template/` is ported from Sushi under the MIT License.
 The CLI depth-range helpers in `src/engines/mlx/spec/mtp_depth_bounds.zig`, planner clamping
 and associated regression tests in `src/engines/mlx/generate.zig` and `src/engines/mlx/scheduler.zig`
 are adapted from Sushi commit 09e6d4792e6178b864b809299d53dbd05cd054cd.
-The e4m3 GEMV in `src/sdk/quant/exl3/sushi_pack.zig` is adapted from `src/fp8_block.zig` of
+The e4m3 GEMV in `src/sdk/quant/fp8_rows.zig` is adapted from `src/fp8_block.zig` of
 Sushi v1.2.3 (commit 2c602b9e).
-`src/sdk/quant/exl3/sushi/` is Sushi v1.3.0's `src/exl3` (commit 8e4c0af1): the EXL3 and STQ
-decoders, kernels, codebook tables and test fixtures, with its Metal kernel text moved into
-`kernels/*.metal`. It re-implements turboderp/exllamav3's EXL3 format (MIT) from that reference:
-the 16x16 trellis packing, the MCG and MUL1 decodes, the tensor-core permutation and the suh/svh
-Hadamard. No exllamav3 code is shipped.
+The MUL1 trellis decode in `src/plugins/qwen4_exp/qwen4_exp.zig` is adapted from Sushi v1.3.0's
+`src/exl3` (commit 8e4c0af1), which re-implements turboderp/exllamav3's EXL3 format (MIT) from
+that reference. No exllamav3 code is shipped.
 
 --------------------------------------------------------------------------------
 mlx-stream
@@ -577,14 +560,6 @@ Copyright (c) 2023-2026 The ggml authors
 Pinned submodule at `lib/ds4`, compiled into the mlx-serve binary as the
 DeepSeek-V4-Flash GGUF engine. Unmodified; mlx-serve supplies its own Metal
 kernel staging and FFI bridge in `src/engines/ds4/bridge.zig`.
-
---------------------------------------------------------------------------------
-nlohmann/json
-https://github.com/nlohmann/json
-SPDX-FileCopyrightText: 2013-2023 Niels Lohmann
-
-Vendored under `lib/jinja_cpp/nlohmann/` as a dependency of jinja.cpp.
-Unmodified.
 
 --------------------------------------------------------------------------------
 mlxfast-challenge
@@ -854,8 +829,9 @@ and they are listed because they made that work possible.
     fixtures it produces are golden values, not source.
   * ComfyUI's `comfy/latent_formats.py` and `latent_preview.py` (GPL-3.0), the
     reference for the per-step denoise preview: the published latent-to-RGB
-    fits `LTXAV` (128 channels) and `MiniMaxH3Video` (24), and the
-    `Latent2RGBPreviewer` + `preview_to_image` arithmetic they are applied
+    fits `LTXAV` (128 channels), `MiniMaxH3Video` (24), `Flux2` (32 after 2x2
+    spatial unpatchify), `Wan21` (16), `QwenImage21` (64), and `MingImage` (16),
+    and the `Latent2RGBPreviewer` + `preview_to_image` arithmetic they are applied
     with. `tests/dump_latent_rgb_factors.py` EXECUTES those classes to emit
     `src/sdk/media/latent_rgb.zig` and `src/fixtures/latent_rgb.json`; the coefficients
     and reference outputs it produces are golden values, not source, and no

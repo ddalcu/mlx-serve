@@ -3,7 +3,6 @@
 
 const distributed_mod = @import("../cluster/distributed.zig");
 const mlx = @import("../../../mlx/ffi.zig");
-const exl3 = @import("../../../sdk/quant/exl3/format.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
 const log = @import("../../../sdk/util/log.zig");
 const moe_affine4 = @import("../../../sdk/blocks/moe/moe_affine4.zig");
@@ -318,22 +317,6 @@ pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_i
         try mlx.check(mlx.mlx_multiply(&scaled_scores, norm_scores, selected_scales, self.s));
         _ = mlx.mlx_array_free(norm_scores);
         norm_scores = scaled_scores;
-    }
-
-    if (cfg.exl3) |spec| {
-        const bank: exl3.Bank = .{
-            .gate = .{ .trellis = mw.switch_gate_w, .suh = mw.switch_gate_s, .svh = mw.switch_gate_b },
-            .up = .{ .trellis = mw.switch_up_w, .suh = mw.switch_up_s, .svh = mw.switch_up_b },
-            .down = .{ .trellis = mw.switch_down_w, .suh = mw.switch_down_s, .svh = mw.switch_down_b },
-        };
-        const clamp = swigluClampLimit(cfg.swiglu_limit, cfg.swiglu_clamp) orelse return error.Exl3SwigluLimitUnsupported;
-        const opts: exl3.Routed = .{ .limit = @intCast(clamp), .verify_rows = skip_shared and router_override != null };
-        const y = try @import("../modules/call.zig").call("exl3_routed", .{ self.s, expert_x, bank, inds, norm_scores, spec, opts });
-        if (skip_shared) return y;
-        if (mw.shared_ungated) return self.moeAddUngatedShared(y, expert_x, mw);
-        if (mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return y;
-        defer _ = mlx.mlx_array_free(y);
-        return self.moeAddGatedShared(y, expert_x, mw, null);
     }
 
     // Expert computation. Two paths:

@@ -376,7 +376,7 @@ pub fn reparseWithSpan(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, 
     const raw_buf = try arena.allocator().alloc(u8, 1 << 20);
     var why: abi.Verdict = .{};
     const raw = dir.readFile("config.json", raw_buf, &why) orelse return error.ConfigUnreadable;
-    const quoted = try json_text.quoteInfinity(arena.allocator(), raw);
+    const quoted = try json_text.quoteNonFinite(arena.allocator(), raw);
     var pack = model_settings.settingsForPack(a, io, model_dir);
     defer pack.deinit(a);
     const config_json = try mergeOverrides(arena.allocator(), quoted, pack.config_overrides, model.getConfigOverrides());
@@ -437,7 +437,7 @@ pub fn spannedResidentBytes(
     const raw_buf = try arena.allocator().alloc(u8, 1 << 20);
     var why: abi.Verdict = .{};
     const raw = dir.readFile("config.json", raw_buf, &why) orelse return error.ConfigUnreadable;
-    const quoted = try json_text.quoteInfinity(arena.allocator(), raw);
+    const quoted = try json_text.quoteNonFinite(arena.allocator(), raw);
     var pack = model_settings.settingsForPack(a, io, model_dir);
     defer pack.deinit(a);
     const config_json = try mergeOverrides(arena.allocator(), quoted, pack.config_overrides, model.getConfigOverrides());

@@ -48,11 +48,10 @@ pub fn isJsonNumber(s: []const u8) bool {
     return i == s.len;
 }
 
-/// Python's `json.dump` writes an infinite float as a bare `Infinity` or `-Infinity`, which JSON rejects (mlx-lm's
-/// Nemotron-H configs carry `"time_step_limit": [0.0, Infinity]`): a copy of `text` with each one outside a string
-/// quoted, the spelling the config parsers read as infinity. Caller frees.
-pub fn quoteInfinity(a: std.mem.Allocator, text: []const u8) ![]u8 {
-    const word = "Infinity";
+/// Python's `json.dump` writes non-finite floats as bare `Infinity`, `-Infinity`, or `NaN`, which JSON rejects (e.g.,
+/// mlx-lm's Nemotron-H configs carry `"time_step_limit": [0.0, Infinity]`): a copy of `text` with each bare token
+/// outside a string quoted (`"Infinity"`, `"-Infinity"`, `"NaN"`, `"-NaN"`). Caller frees.
+pub fn quoteNonFinite(a: std.mem.Allocator, text: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var in_string = false;
@@ -68,20 +67,45 @@ pub fn quoteInfinity(a: std.mem.Allocator, text: []const u8) ![]u8 {
             if (c == '"') in_string = false;
         } else if (c == '"') {
             in_string = true;
-        } else {
-            const neg = c == '-' and std.mem.startsWith(u8, text[i + 1 ..], word);
-            if (neg or std.mem.startsWith(u8, text[i..], word)) {
-                const n = word.len + @intFromBool(neg);
-                try out.append(a, '"');
-                try out.appendSlice(a, text[i..][0..n]);
-                try out.append(a, '"');
-                i += n - 1;
-                continue;
+        } else if (i == 0 or !isWordChar(text[i - 1])) {
+            if (matchNonFinite(text[i..])) |n| {
+                if (i + n == text.len or !isWordChar(text[i + n])) {
+                    try out.append(a, '"');
+                    try out.appendSlice(a, text[i..][0..n]);
+                    try out.append(a, '"');
+                    i += n - 1;
+                    continue;
+                }
             }
         }
         try out.append(a, c);
     }
     return out.toOwnedSlice(a);
+}
+
+/// Sanitizes bare non-finite floats (`Infinity`, `-Infinity`, `NaN`, `-NaN`) and parses `text` into `arena`.
+pub fn parseValue(arena: std.mem.Allocator, text: []const u8) !std.json.Value {
+    const clean = try quoteNonFiniteIfNeeded(arena, text);
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, clean, .{});
+}
+
+/// Fast-path sanitizer into `arena`: returns `text` unchanged when neither `Infinity` nor `NaN` appears anywhere in
+/// it, otherwise allocates a sanitized copy via `quoteNonFinite`.
+pub fn quoteNonFiniteIfNeeded(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, text, "Infinity") == null and std.mem.indexOf(u8, text, "NaN") == null) return text;
+    return try quoteNonFinite(arena, text);
+}
+
+fn isWordChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn matchNonFinite(rest: []const u8) ?usize {
+    const start: usize = if (rest.len > 0 and rest[0] == '-') 1 else 0;
+    for ([_][]const u8{ "Infinity", "NaN" }) |word| {
+        if (std.mem.startsWith(u8, rest[start..], word)) return start + word.len;
+    }
+    return null;
 }
 
 /// One UTF-8 sequence starting at `i`: `valid` = well-formed, else `end` is the maximal
@@ -150,12 +174,30 @@ pub fn appendJsonString(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s
 
 // ── tests ──
 
-test "quoteInfinity: Python's bare Infinity and -Infinity become quoted words; strings, escapes and keys keep theirs" {
-    const fixed = try quoteInfinity(testing.allocator, "{\"limit\": [0.0, Infinity, -Infinity], \"s\": \"Infinity \\\" Infinity\", \"Infinity\": 1}");
+test "quoteNonFinite: Python's bare Infinity and -Infinity become quoted words; strings, escapes and keys keep theirs" {
+    const fixed = try quoteNonFinite(testing.allocator, "{\"limit\": [0.0, Infinity, -Infinity], \"s\": \"Infinity \\\" Infinity\", \"Infinity\": 1}");
     defer testing.allocator.free(fixed);
     try testing.expectEqualStrings("{\"limit\": [0.0, \"Infinity\", \"-Infinity\"], \"s\": \"Infinity \\\" Infinity\", \"Infinity\": 1}", fixed);
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, fixed, .{});
     parsed.deinit();
+}
+
+test "quoteNonFinite: bare NaN and -NaN become quoted words; strings with NaN or Infinity stay untouched" {
+    const input = "{\"a\": NaN, \"b\": -NaN, \"c\": [Infinity, -Infinity], \"s\": \"NaN \\\" Infinity -Infinity\", \"NaN\": \"NaN\"}";
+    const fixed = try quoteNonFinite(testing.allocator, input);
+    defer testing.allocator.free(fixed);
+    try testing.expectEqualStrings("{\"a\": \"NaN\", \"b\": \"-NaN\", \"c\": [\"Infinity\", \"-Infinity\"], \"s\": \"NaN \\\" Infinity -Infinity\", \"NaN\": \"NaN\"}", fixed);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, fixed, .{});
+    parsed.deinit();
+}
+
+test "parseValue: parses bare Infinity and NaN into arena" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const val = try parseValue(arena.allocator(), "{\"time_step_limit\": [0.0, Infinity], \"bad\": NaN}");
+    try testing.expect(val == .object);
+    try testing.expectEqualStrings("Infinity", val.object.get("time_step_limit").?.array.items[1].string);
+    try testing.expectEqualStrings("NaN", val.object.get("bad").?.string);
 }
 
 test "isJsonLiteral" {

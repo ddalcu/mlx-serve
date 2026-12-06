@@ -7,7 +7,6 @@ const err_name = @import("sdk/util/err_name.zig");
 pub const env = @import("env.zig");
 const crt = @import("sdk/util/crt.zig");
 const build_options = @import("build_options");
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
 const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
@@ -775,6 +774,8 @@ pub fn main(init: std.process.Init) !void {
             if (mlx_engine.api().cluster_probe(io, args[2..]) != null) std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "plugin")) {
+            // `plugin check` hands a media plugin the host table, whose model claimant asks the built-ins.
+            @import("host/plugins/loader.zig").process.get().builtins = &@import("plugins/registry.zig").entries;
             @import("host/plugins/cli.zig").cmdPlugin(allocator, io, args[2..]) catch std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "launch")) {

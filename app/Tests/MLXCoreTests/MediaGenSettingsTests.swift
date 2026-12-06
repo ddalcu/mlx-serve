@@ -21,6 +21,7 @@ final class MediaGenSettingsTests: XCTestCase {
         s.negativePrompt = "blurry"
         s.promptHeight = 240
         s.showAdvanced = true
+        s.livePreview = true
         s.sourcePath = "/tmp/source.png"
         s.refPaths = ["/tmp/ref1.png", "/tmp/ref2.png"]
         let decoded = try JSONDecoder().decode(ImageGenSettings.self, from: try JSONEncoder().encode(s))

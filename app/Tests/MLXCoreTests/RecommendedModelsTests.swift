@@ -143,7 +143,7 @@ final class RecommendedModelsTests: XCTestCase {
     func testMtpScoredPicksAreTheOnesShippingADraftHead() {
         let mtp = Set(allRecommended.filter(\.speedIsWithMtp).map(\.id))
         XCTAssertEqual(mtp, ["qwen38-27b", "bonsai2-27b", "qwen36-35b-a3b", "qwen38-flash-next",
-                             "sushi-2bpw", "deepseek-v41-flash",
+                             "deepseek-v41-flash",
                              "inkling-2-mini-8bit"])
         XCTAssertEqual(RecommendedModelPick.qwen36_35bA3b.speed, allRecommended.map(\.speed).max())
         XCTAssertGreaterThan(RecommendedModelPick.qwen38FlashNext.speed, RecommendedModelPick.qwen38_27b.speed)
@@ -184,7 +184,7 @@ final class RecommendedModelsTests: XCTestCase {
     func testOnlyTheModelsAbsentFromTheIndexAreFlaggedEstimated() {
         let estimated = Set(allRecommended.filter(\.intelligenceIsEstimated).map(\.id))
         XCTAssertEqual(estimated, ["qwen38-27b", "bonsai2-27b", "qwen38-flash-next", "mimo-9b",
-                                   "sushi-2bpw", "lfm3-1.7b", "lfm3-omni-2b", "deepseek-v41-flash",
+                                   "lfm3-1.7b", "lfm3-omni-2b", "deepseek-v41-flash",
                                    "inkling-2-mini-8bit", "qwen4-35b-a3b-8bit"])
     }
 
@@ -356,17 +356,6 @@ final class RecommendedModelsTests: XCTestCase {
         XCTAssertTrue(pick.meetsSystemRequirements(memory: mac(32, usable: 24)))
     }
 
-    /// The Sushi pack fits a stock 64 GB Mac's GPU working set (3/4 of RAM) and not a stock 48 GB one.
-    func testSushiPackFitsAStock64GBMacButNot48() {
-        let pick = RecommendedModelPick.sushi2bpw
-        let mac64 = SystemMemoryInfo(totalBytes: 64 * GiB, usableBytes: 48 * GiB)
-        let mac48 = SystemMemoryInfo(totalBytes: 48 * GiB, usableBytes: 36 * GiB)
-        XCTAssertNotEqual(mac64.fit(neededGB: pick.approxRAMNeededGB), .exceeds)
-        XCTAssertEqual(mac48.fit(neededGB: pick.approxRAMNeededGB), .exceeds)
-        XCTAssertTrue(pick.tagline.contains("64 GB") && pick.blurb.contains("64 GB"))
-        XCTAssertEqual(pick.intelligence, RecommendedModelPick.qwen38FlashNext.intelligence)
-    }
-
     /// Flash-Next is ~100 GB on disk but the 32 GB n-gram table is mmapped,
     /// never resident, so the honest RAM gate is the ~70 GB of weights plus
     /// headroom: inline on a 96 GB Mac (tight against Metal's default working
@@ -473,7 +462,7 @@ final class RecommendedModelsTests: XCTestCase {
     /// then DeepSeek-V4.1's 256 GB pack.
     func testLargestSectionHoldsFlashNextThenDeepseek() {
         XCTAssertEqual(RecommendedModelPick.largestCatalog.map(\.id),
-                       ["sushi-2bpw", "qwen38-flash-next", "deepseek-v41-flash"])
+                       ["qwen38-flash-next", "deepseek-v41-flash"])
         let fn = RecommendedModelPick.qwen38FlashNext
         XCTAssertEqual(fn.repoId, "ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw")
         XCTAssertEqual(fn.quantLabel, "iQ-MLX 4.7 bpw")

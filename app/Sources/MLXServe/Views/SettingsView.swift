@@ -1330,7 +1330,7 @@ private struct ThunderboltClusterSectionContent: View {
                     Text("Host").tag(ClusterRole.host)
                     Text("Worker").tag(ClusterRole.worker)
                 }
-                .labelsHidden().pickerStyle(.segmented).frame(width: 220)
+                .labelsHidden().pickerStyle(.segmented)
             }
             .task { ports = await Task.detached { ClusterSetup.ports() }.value }
         }
@@ -1344,7 +1344,7 @@ private struct ThunderboltClusterSectionContent: View {
                             Text(verbatim: "\(p.interface)\(p.active ? "" : " (no cable)")").tag(p.device)
                         }
                     }
-                    .labelsHidden().frame(width: 200)
+                    .labelsHidden()
                 }
             }
         }
@@ -1386,7 +1386,7 @@ private struct ThunderboltClusterSectionContent: View {
                         Text(verbatim: m.name).tag(m.path)
                     }
                 }
-                .labelsHidden().frame(width: 260)
+                .labelsHidden()
             }
         }
         if videoModel {
@@ -1400,7 +1400,7 @@ private struct ThunderboltClusterSectionContent: View {
                     Text("By layers").tag(ClusterMode.pipeline)
                     Text("By experts").tag(ClusterMode.tensor)
                 }
-                .labelsHidden().pickerStyle(.segmented).frame(width: 220)
+                .labelsHidden().pickerStyle(.segmented)
             }
         }
         SettingsRow(title: L10n.text("Status"), explainer: L10n.format("The worker joins at %@.", ClusterSetup.coordinator(options, ports: { ports }))) {
@@ -2053,6 +2053,14 @@ private struct ServerSectionContent: View {
                 .toggleStyle(.switch).font(.app(.body))
         }
         SettingsRow(
+            title: "Restart the server if it exits on its own",
+            explainer: "Starts it again with the same settings, up to five times, before showing the crash report."
+        ) {
+            Toggle("", isOn: $appState.serverOptions.restartOnCrash)
+                .labelsHidden()
+                .toggleStyle(.switch).font(.app(.body))
+        }
+        SettingsRow(
             title: "Preload the model when the server starts",
             explainer: "Load your model when the server starts instead of at your first message."
         ) {
@@ -2096,7 +2104,6 @@ private struct ServerSectionContent: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(minWidth: 180)
                 .disabled(!appState.loadModelAtStart || appState.startupModelMode == .lastUsed)
 
                 if appState.startupModelMode == .lastUsed {
@@ -2206,7 +2213,7 @@ private struct ServerSectionContent: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(minWidth: 180).font(.app(.body))
+                .font(.app(.body))
             }
         }
         if let m = meta["logToFile"] {
@@ -2527,7 +2534,6 @@ private struct SpecDecodeSectionContent: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(width: 140)
                 .disabled(!appState.serverOptions.enableMTP).font(.app(.body))
             }
         }
@@ -2733,7 +2739,7 @@ private struct MemorySectionContent: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(minWidth: 220).font(.app(.body))
+                .font(.app(.body))
             }
         }
         if showMLX {
@@ -2750,7 +2756,7 @@ private struct MemorySectionContent: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .frame(minWidth: 220).font(.app(.body))
+                    .font(.app(.body))
                 }
             }
             if let m = meta["hotPrefixCacheEnabled"] {
@@ -2924,7 +2930,7 @@ private struct CommonPerformanceSectionContent: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(minWidth: 140).font(.app(.body))
+                .font(.app(.body))
             }
         }
     }
@@ -2966,7 +2972,7 @@ private struct EnginesSectionContent: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .frame(minWidth: 260).font(.app(.body))
+                    .font(.app(.body))
                 }
             }
             if let m = meta["llamaCacheEntries"] {
@@ -2995,7 +3001,7 @@ private struct EnginesSectionContent: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .frame(minWidth: 140).font(.app(.body))
+                    .font(.app(.body))
                 }
             }
         }
@@ -3066,7 +3072,7 @@ private struct InterfaceSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 160).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Appearance", explainer: "Follow the system, or always use light or dark.") {
             Picker("", selection: $appearanceModeRaw) {
@@ -3076,7 +3082,7 @@ private struct InterfaceSectionContent: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 180).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Accent Color", explainer: "Color for buttons, links and your message bubbles.") {
             Picker("", selection: $accentColorRaw) {
@@ -3085,7 +3091,7 @@ private struct InterfaceSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 140).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Text Size", explainer: "Size of the text in chats.") {
             Picker("", selection: $textSizeRaw) {
@@ -3094,7 +3100,7 @@ private struct InterfaceSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 140).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Chat Column",
                     explainer: "How wide conversations are, also on ⌘⌥1–3.") {
@@ -3105,7 +3111,7 @@ private struct InterfaceSectionContent: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 220).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Compact Mode", explainer: "Less space between messages, also on ⌘⌥C.") {
             Toggle("", isOn: $compactMode)
@@ -3120,7 +3126,7 @@ private struct InterfaceSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 140).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Terminal Theme",
                     explainer: "Colors for new terminals; right-click a terminal to change just that one.") {
@@ -3130,7 +3136,7 @@ private struct InterfaceSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 160).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Terminal Background",
                     explainer: "Background color behind the terminal theme.") {
@@ -3236,7 +3242,7 @@ private struct TranscribeSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 260).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Meeting notes", explainer: nemotron ? "Nemotron 3.5 Transcribe writes the notes itself." : "The model that writes a title, summary, decisions and action items above each transcript.") {
             Picker("", selection: nemotron ? Binding<String>.constant("nemotron") : notesModel) {
@@ -3249,7 +3255,7 @@ private struct TranscribeSectionContent: View {
             }
             .labelsHidden()
             .disabled(nemotron)
-            .frame(width: 220).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Stop after silence", explainer: "Ends a recording when nothing has been heard for this long, then transcribes it.") {
             Picker("", selection: $appState.serverOptions.transcriptAutoStopMinutes) {
@@ -3259,7 +3265,7 @@ private struct TranscribeSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 140).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Start when the camera turns on", explainer: "Starts a transcript when an app such as Zoom, Teams or FaceTime turns on your camera.") {
             Toggle("", isOn: $appState.serverOptions.transcriptAutoStartCamera)
@@ -3768,7 +3774,7 @@ private struct MessagingSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 200).font(.app(.body))
+            .font(.app(.body))
         }
 
         // Allow-list / lock control.

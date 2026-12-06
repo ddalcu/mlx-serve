@@ -1,7 +1,6 @@
 // Test root — imports all modules to run their embedded tests.
 // Run with: zig build test
 
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
@@ -26,6 +25,7 @@ test {
     _ = @import("sdk/blocks/hc/hc_cuda_test.zig");
     _ = @import("plugins/stable_audio3/plugin.zig");
     _ = @import("host/media_jobs/plugin/served.zig");
+    _ = @import("host/media_jobs/plugin/engine.zig");
     _ = @import("host/media_jobs/plugin/flip_test.zig");
     _ = @import("host/media_jobs/plugin/clef_flip_test.zig");
     _ = @import("host/media_jobs/plugin/flip_image_test.zig");
@@ -84,6 +84,7 @@ test {
     _ = @import("plugins/qwen3_asr/proof_test.zig");
     _ = @import("plugins/qwen3_5/proof_test.zig");
     _ = @import("plugins/qwen3_5/served_test.zig");
+    _ = @import("plugins/qwen3_5/bidirectional_test.zig");
     _ = @import("plugins/qwen3_5/mtp_test.zig");
     _ = @import("plugins/qwen3_5/ane_test.zig");
     _ = @import("plugins/qwen3_5/streamed_test.zig");
@@ -222,11 +223,11 @@ test {
     _ = @import("sdk/blocks/attention/lane_attn.zig");
     _ = @import("sdk/blocks/norms/add_norm.zig");
     _ = @import("sdk/blocks/moe/moe_fp4.zig");
-    _ = @import("sdk/quant/exl3/sushi_pack.zig");
+    _ = @import("sdk/quant/fp8_rows.zig");
     _ = @import("sdk/quant/outside_model.zig");
     _ = @import("sdk/quant/bank_fit_key.zig");
     _ = @import("engines/mlx/plugin/fit_key.zig");
-    _ = @import("engines/mlx/load/sushi_adapt.zig");
+    _ = @import("engines/mlx/load/glm_adapt.zig");
     _ = @import("sdk/quant/nvfp4/modelopt_pack.zig");
     _ = @import("sdk/quant/formats.zig");
     _ = @import("sdk/blocks/qmm/mxfp8_qmv.zig");

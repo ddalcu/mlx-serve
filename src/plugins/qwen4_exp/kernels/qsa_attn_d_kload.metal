@@ -6,7 +6,7 @@
     const int c8 = i & 31;
     T e[8] = {};
     if (r < rows_k) {
-      const int pos = msv_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO);
+      const int pos = msv_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO, blS[2]);
       const long rb = kq_base + (long)pos * kqS[2];
       if (k_vec) {
         msv_unpack8(*((const device uint4*)(kq + rb) + c8), e);

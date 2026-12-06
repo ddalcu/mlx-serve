@@ -10,6 +10,8 @@ const scope_mod = @import("../../mlx/scope.zig");
 const log = @import("../../sdk/util/log.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const sse = @import("../../sdk/media/progress.zig");
+const preview = @import("../../sdk/media/preview.zig");
+const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const mixed_linear = @import("../../sdk/blocks/dit/mixed_linear.zig");
@@ -1150,13 +1152,6 @@ pub fn applyCondRebalance(parent: *Graph, enc: Array, gain: f32, weights: ?[]con
     return parent.keep(cur);
 }
 
-/// Real CFG: uncond + scale · (cond − uncond), the scale an f32 scalar.
-fn cfgBlend(parent: *Graph, cond: Array, uncond: Array, scale: f32) !Array {
-    var g = parent.scope();
-    defer g.deinit();
-    return parent.keep(try g.add(uncond, try g.mul(try g.sub(cond, uncond), try g.scalar(scale, .float32))));
-}
-
 // ── The text → image pipeline ──
 
 /// FLUX.2's FlowMatchEuler schedule: an empirical mu (linear in the step count below 4300 image tokens), the
@@ -1358,14 +1353,29 @@ pub fn generateFromCondWithOpts(dit: *Dit, vae: *Vae, enc_owned: mlx.mlx_array, 
         defer sg.deinit();
         const cond = try ditVelocity(&sg, dit, latents, enc, sched.ts[t], img_ids, txt_ids, ref_tokens, all_ids, @intCast(nlat));
         const v = if (use_cfg)
-            try cfgBlend(&sg, cond, try ditVelocity(&sg, dit, latents, neg_enc.?, sched.ts[t], img_ids, txt_ids, ref_tokens, all_ids, @intCast(nlat)), opts.guidance_scale)
+            try flow_match.cfgBlend(&sg, cond, try ditVelocity(&sg, dit, latents, neg_enc.?, sched.ts[t], img_ids, txt_ids, ref_tokens, all_ids, @intCast(nlat)), opts.guidance_scale)
         else
             cond;
         const next = try g.keep(try flow_match.eulerStep(&sg, latents, v, sched.sig[t + 1] - sched.sig[t], .float32));
         g.drop(latents);
         latents = next;
         try ops.eval(latents);
-        if (progress) |p| p.emit("Generating", @intCast(t + 1 - start_step), run_steps);
+        if (progress) |p| {
+            const step_n: u32 = @intCast(t + 1 - start_step);
+            preview_mlx.step(
+                p,
+                &sg,
+                latents,
+                v,
+                @floatCast(sched.sig[t + 1]),
+                preview.flux2,
+                FluxPreviewCtx{ .lh = lh, .lw = lw },
+                unpackFluxPreview,
+                "Generating",
+                step_n,
+                run_steps,
+            );
+        }
     }
     if (progress) |p| p.emit("Decoding image", steps, steps);
 
@@ -1376,6 +1386,17 @@ pub fn generateFromCondWithOpts(dit: *Dit, vae: *Vae, enc_owned: mlx.mlx_array, 
     const shifted = try g.add(try g.mul(decoded, half), half);
     const out = try g.minimum(try g.maximum(shifted, try g.scalar(0.0, .float32)), try g.scalar(1.0, .float32));
     return g.escape(out);
+}
+
+const FluxPreviewCtx = struct {
+    lh: u32,
+    lw: u32,
+};
+
+fn unpackFluxPreview(pg: *Graph, x0: Array, ctx: FluxPreviewCtx) !Array {
+    const grid = try pg.reshape(x0, &.{ 1, @intCast(ctx.lh), @intCast(ctx.lw), 128 });
+    const nchw_packed = try pg.transpose(grid, &.{ 0, 3, 1, 2 });
+    return unpatchify(pg, nchw_packed);
 }
 
 // ── tests ──
@@ -1795,26 +1816,6 @@ test "flux applyCondRebalance scales tap thirds and global gain" {
     // Wrong count is a hard error (3 taps for FLUX).
     const bad = [_]f32{ 1, 2 };
     try testing.expectError(error.InvalidCondWeights, applyCondRebalance(&g, enc, 1.0, &bad));
-}
-
-test "flux CFG blend is uncond + guidance_scale * (cond - uncond)" {
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    var g = Graph.init(testing.allocator, s);
-    defer g.deinit();
-    const cond_v = [_]f32{ 1, 2, 3, 4 };
-    const uncond_v = [_]f32{ 0, 0, 1, 2 };
-    const cond = try g.fromSlice(f32, &cond_v, &.{ 1, 1, 4 });
-    const uncond = try g.fromSlice(f32, &uncond_v, &.{ 1, 1, 4 });
-    const blended = try cfgBlend(&g, cond, uncond, 3.5);
-    try ops.eval(blended);
-    const d = mlx.mlx_array_data_float32(blended) orelse return error.NoData;
-    for (cond_v, uncond_v, 0..) |c, u, i| try testing.expectApproxEqAbs(u + 3.5 * (c - u), d[i], 1e-5);
-    // guidance_scale 1.0 collapses the blend to `cond`: the identity that lets CFG-off skip the second forward.
-    const one = try cfgBlend(&g, cond, uncond, 1.0);
-    try ops.eval(one);
-    const d1 = mlx.mlx_array_data_float32(one) orelse return error.NoData;
-    for (cond_v, 0..) |c, i| try testing.expectApproxEqAbs(c, d1[i], 1e-5);
 }
 
 test "flux GenOpts defaults keep CFG off (distilled klein pays no extra forward)" {

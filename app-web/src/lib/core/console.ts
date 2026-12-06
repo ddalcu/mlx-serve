@@ -23,7 +23,7 @@ const launchAgents = [
   ["claude", "Claude Code"],
   ["pi", "pi"],
   ["omp", "omp"],
-  ["opencode2", "OpenCode 2"],
+  ["opencode", "OpenCode"],
   ["grok", "Grok"],
 ] as const;
 /** Run on the agent's machine: the server writes the agent's config for itself and starts it.
@@ -289,7 +289,7 @@ const apiReference = [
   {
     method: "GET",
     path: "/launch",
-    description: N("Shell script that configures a coding agent for this server and starts it (?agent=claude|pi|omp|opencode2|grok&model=<id>&base=<url>)"),
+    description: N("Shell script that configures a coding agent for this server and starts it (?agent=claude|pi|omp|opencode|grok&model=<id>&base=<url>)"),
   },
   {
     method: "GET",

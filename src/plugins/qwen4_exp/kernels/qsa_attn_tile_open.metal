@@ -16,8 +16,12 @@ float2 Qfrag[BD / 8];
 if (row_ok) {
   const device T* Qrow = q + bb * qS[0] + (long)(hk * gqa + row) * qS[1] + (long)s * qS[2];
   for (int dd = 0; dd < BD / 8; ++dd) {
-    const vec<T, 2> pr = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
-    Qfrag[dd] = float2(float(pr.x), float(pr.y));
+    if (qS[3] == 1) {
+      const vec<T, 2> pr = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
+      Qfrag[dd] = float2(float(pr.x), float(pr.y));
+    } else {
+      Qfrag[dd] = float2(float(Qrow[(long)(dd * 8 + sn) * qS[3]]), float(Qrow[(long)(dd * 8 + sn + 1) * qS[3]]));
+    }
   }
 } else {
   for (int dd = 0; dd < BD / 8; ++dd) Qfrag[dd] = float2(0.0f);

@@ -191,7 +191,6 @@ pub const Trunk = struct {
     pub const advancePlePrev = @import("ple.zig").advancePlePrev;
     pub const pleAdvanceSerial = @import("ple.zig").pleAdvanceSerial;
     pub const pleClaimSpecCapture = @import("ple.zig").pleClaimSpecCapture;
-    pub const pleDeferrable = @import("ple.zig").pleDeferrable;
     pub const pleEmbedding = @import("ple.zig").pleEmbedding;
     pub const pleEmbeddingGpu = @import("ple.zig").pleEmbeddingGpu;
     pub const pleEvalIds = @import("ple.zig").pleEvalIds;

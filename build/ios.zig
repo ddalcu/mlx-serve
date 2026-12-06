@@ -57,11 +57,9 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
         .imports = &.{
             .{ .name = "build_options", .module = ios_options.createModule() },
             .{ .name = "mlx_steel_sources", .module = embedded.mlx_steel_sources },
-            .{ .name = "opencode2_plugin", .module = embedded.opencode2_plugin },
             .{ .name = "agent_skills", .module = embedded.agent_skills },
         },
     });
-    _ = libs.addExl3Module(b, mod, ios_target, .ReleaseFast);
 
     // Apple cross-compiles don't auto-resolve the SDK's libc/frameworks from
     // --sysroot alone, so wire them explicitly (resolved per slice via xcrun).
@@ -83,9 +81,7 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
     mod.addFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{ios_sdk}) });
 
     const c_modules: libs.CModules = .init(b, ios_target, .ReleaseFast);
-    mod.addIncludePath(b.path("lib/jinja_cpp"));
     mod.addIncludePath(.{ .cwd_relative = ios_include });
-    mod.addImport("jinja_c", c_modules.jinja_c);
     mod.addImport("stb", c_modules.stb);
     mod.addImport("webp", c_modules.webp);
     libs.addVendoredSources(b, mod);

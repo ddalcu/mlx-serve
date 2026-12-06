@@ -3,6 +3,7 @@
 const std = @import("std");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const log = @import("../../sdk/util/log.zig");
+const json_text = @import("../../sdk/util/json_text.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
 const tokenizerDir = @import("../../sdk/tokenizer/load.zig").tokenizerDir;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -29,9 +30,10 @@ fn dirModelType(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8)
         break :blk rs.interface.allocRemaining(allocator, .limited(1 << 22)) catch return null;
     };
     defer allocator.free(content);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return null;
-    defer parsed.deinit();
-    const mt = (if (parsed.value == .object) parsed.value.object.get("model_type") else null) orelse return null;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const val = json_text.parseValue(arena.allocator(), content) catch return null;
+    const mt = (if (val == .object) val.object.get("model_type") else null) orelse return null;
     return if (mt == .string) allocator.dupe(u8, mt.string) catch null else null;
 }
 
@@ -502,4 +504,17 @@ test "loadChatConfig: nemo_speechlm always gets the embedded template, whatever 
     var cc = try loadChatConfig(io, allocator, pbuf[0..plen]);
     defer cc.deinit();
     try testing.expectEqualStrings(@embedFile("../../fixtures/nemo_speechlm_chat_template.jinja"), cc.chat_template);
+}
+
+test "dirModelType: reads model_type when config.json contains bare Infinity and NaN" {
+    const allocator = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"time_step_limit\":[0.0,Infinity],\"x\":NaN,\"model_type\":\"nemotron_h\"}" });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    const mt = dirModelType(io, allocator, pbuf[0..plen]) orelse return error.TestUnexpectedNull;
+    defer allocator.free(mt);
+    try testing.expectEqualStrings("nemotron_h", mt);
 }

@@ -379,16 +379,19 @@ pub fn qsaNaxReady() bool {
 }
 
 /// Alignment check for `qsa_nax.metal`'s 16-byte `vec<bfloat, 8>` loads on `q`, `k`, `v` and contiguous `blocks`.
+/// Evaluated inputs are checked via their true strides; unevaluated `q`/`blocks` are made row-contiguous
+/// by callers, and unevaluated `k`/`v` are cache views.
 pub fn qsaNaxAligned(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, blocks: mlx.mlx_array) bool {
     if (!attn256Base16Aligned(q) or !attn256Base16Aligned(k) or !attn256Base16Aligned(v)) return false;
-    const qst = mlx.mlx_array_strides(q);
-    const kst = mlx.mlx_array_strides(k);
-    const vst = mlx.mlx_array_strides(v);
-    const bst = mlx.mlx_array_strides(blocks);
-    return qst[3] == 1 and kst[3] == 1 and vst[3] == 1 and bst[2] == 1 and
-        @rem(qst[1], 8) == 0 and @rem(qst[2], 8) == 0 and
-        @rem(kst[1], 8) == 0 and @rem(kst[2], 8) == 0 and
-        @rem(vst[1], 8) == 0 and @rem(vst[2], 8) == 0;
+    inline for (.{ q, k, v }) |a| {
+        if (mlx.arrayStridesIfAvailable(a)) |st| {
+            if (st[3] != 1 or @rem(st[1], 8) != 0 or @rem(st[2], 8) != 0) return false;
+        }
+    }
+    if (mlx.arrayStridesIfAvailable(blocks)) |bst| {
+        if (bst[2] != 1) return false;
+    }
+    return true;
 }
 
 pub const QSA_NAX_SOURCE = kernelSource("plugins/qwen4_exp/kernels/qsa_nax.metal");
@@ -465,15 +468,15 @@ pub fn gatherQsa256(
     // mask arm runs the same shape (same bar as `fusedSdpa256Impl`).
     if (!attn256Base16Aligned(k) or !attn256Base16Aligned(v)) return null;
 
+    var q_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_c);
+    try mlx.check(mlx.mlx_contiguous(&q_c, q, false, s));
+    var b_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_c);
+    try mlx.check(mlx.mlx_contiguous(&b_c, blocks, false, s));
+
     qsaNaxArm();
-    const qst = mlx.mlx_array_strides(q);
-    const kst = mlx.mlx_array_strides(k);
-    const vst = mlx.mlx_array_strides(v);
-    const bst = mlx.mlx_array_strides(blocks);
-    const nax_aligned = qst[3] == 1 and kst[3] == 1 and vst[3] == 1 and bst[2] == 1 and
-        qst[1] % 8 == 0 and qst[2] % 8 == 0 and
-        kst[1] % 8 == 0 and kst[2] % 8 == 0 and
-        vst[1] % 8 == 0 and vst[2] % 8 == 0;
+    const nax_aligned = qsaNaxAligned(q_c, k, v, b_c);
     var use_nax = nax_aligned and ratio == QSA_NAX_RATIO and qs[0] == 1 and ks[1] == 2 and bs[2] == QSA_NAX_TOPK and
         qsaNaxEnabled() and qsaNaxEligible(
         mlx.mlx_array_dtype(q),
@@ -528,7 +531,7 @@ pub fn gatherQsa256(
         break :blk .{config};
     };
 
-    const inputs_arr = [_]mlx.mlx_array{ q, k, v, scl, blocks };
+    const inputs_arr = [_]mlx.mlx_array{ q_c, k, v, scl, b_c };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var outputs_vec = mlx.mlx_vector_array_new();
@@ -1433,4 +1436,57 @@ test "gatherQsa256: block-gathered QSA parity vs composed 'array' SDPA over the 
     try std.testing.expect((try gatherQsa256(s, q, k, v, scale, fx.blocks, 4)) == null);
     transformer.qsa_gather_override = true;
     try std.testing.expect((try gatherQsa256(s, q, k, v, scale, ours32, 4)) == null);
+}
+
+test "gatherQsa256: lazy transposed q and strided blocks match contiguous reference" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    transformer.qsa_gather_override = true;
+    defer transformer.qsa_gather_override = null;
+    qsa_nax_override = false;
+    defer qsa_nax_override = null;
+    var prng = std.Random.DefaultPrng.init(0x9a7e_1403);
+    const rnd = prng.random();
+
+    const qL: c_int = 20;
+    const kL: c_int = 64;
+    const kb: c_int = 8;
+    const q_src = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, 256, qL }, s);
+    defer _ = mlx.mlx_array_free(q_src);
+    var q_lazy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_lazy);
+    try mlx.check(mlx.mlx_transpose_axes(&q_lazy, q_src, &[_]c_int{ 0, 1, 3, 2 }, 4, s));
+
+    const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+    defer _ = mlx.mlx_array_free(v);
+
+    var fx = try QsaBlockFixture.build(rnd, qL, kL, kb, 4);
+    defer fx.deinit();
+    var zeros = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(zeros);
+    try mlx.check(mlx.mlx_zeros(&zeros, &[_]c_int{ 1, qL, kb }, 3, .int32, s));
+    var b_double = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_double);
+    const pair = [_]mlx.mlx_array{ fx.blocks, zeros };
+    const pv = mlx.mlx_vector_array_new_data(&pair, 2);
+    defer _ = mlx.mlx_vector_array_free(pv);
+    try mlx.check(mlx.mlx_stack_axis(&b_double, pv, 3, s));
+    var b_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_flat);
+    try mlx.check(mlx.mlx_reshape(&b_flat, b_double, &[_]c_int{ 1, qL, kb * 2 }, 3, s));
+    var b_lazy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_lazy);
+    try mlx.check(mlx.mlx_slice(&b_lazy, b_flat, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, qL, kb * 2 }, 3, &[_]c_int{ 1, 1, 2 }, 3, s));
+
+    const scale: f32 = 1.0 / 16.0;
+    const got = (try gatherQsa256(s, q_lazy, k, v, scale, b_lazy, 4)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(got);
+    var q_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_c);
+    try mlx.check(mlx.mlx_contiguous(&q_c, q_lazy, false, s));
+    const want = (try gatherQsa256(s, q_c, k, v, scale, fx.blocks, 4)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(want);
+    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, want, s));
 }

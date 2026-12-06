@@ -287,7 +287,7 @@ jobs:
           cp zig-out/bin/mlx-serve "$STAGING/"
 
           # License + third-party attributions. The tarball links Apache-2.0
-          # code (MTPLX/dflash/oMLX kernels, jinja.cpp) whose section 4 wants
+          # code (MTPLX/dflash/oMLX kernels) whose section 4 wants
           # the license text and the NOTICE attributions to reach whoever
           # receives the binary — a NOTICE that only lives in the git repo
           # reaches nobody who downloads a release.
@@ -369,14 +369,9 @@ jobs:
           # App resources (tray icon etc.)
           cp -R app/Sources/MLXServe/Resources/* "$CONTENTS/Resources/" 2>/dev/null || true
 
-          # The mlx-serve agent skill (AgentSkills.sourceDir) and the opencode2
-          # plugin (AgentBudget.opencode2PluginSourceDir). Mirrors app/build.sh.
-          mkdir -p "$CONTENTS/Resources/agent-skills" "$CONTENTS/Resources/opencode2-mlx-serve"
+          # The mlx-serve agent skill (AgentSkills.sourceDir). Mirrors app/build.sh.
+          mkdir -p "$CONTENTS/Resources/agent-skills"
           cp -R skills/mlx-serve "$CONTENTS/Resources/agent-skills/"
-          for f in lib/opencode2-mlx-serve/{LICENSE,package.json,tui.tsx} lib/opencode2-mlx-serve/*.ts; do
-            case "$f" in *.test.ts) continue ;; esac
-            cp "$f" "$CONTENTS/Resources/opencode2-mlx-serve/"
-          done
 
           # The codex current-contract instructions (AgentConfigs.codexInstructionsText). Mirrors app/build.sh.
           mkdir -p "$CONTENTS/Resources/codex"
@@ -393,7 +388,7 @@ jobs:
 
           # License + third-party attributions inside the bundle (same reason
           # as the CLI tarball above: the .app embeds the same Apache-2.0
-          # kernels and jinja.cpp). Mirrors app/build.sh.
+          # kernels). Mirrors app/build.sh.
           cp LICENSE LICENSE-APACHE-2.0 NOTICE "$CONTENTS/Resources/"
 
           # vz-agent guest binary — required in EVERY build variant or the

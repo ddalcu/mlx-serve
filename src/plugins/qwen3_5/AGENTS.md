@@ -10,6 +10,8 @@ run by the engine). `qwen3_next` reuses this plugin's load and forward (`plugins
   batched driver (two slots: decode, verify rows, decode). `served_test.zig` proves the table through the engine's
   plugin driver over the legacy ModelConfig: steps, partial-accept rollbacks, the lookup loop, batched ticks and a
   batched verify, an image prompt on the M-RoPE table across a chunk boundary.
+- `Forward.bidirectional`: a prompt from an empty cache whose gated-attention layers read every row (GDN stays causal),
+  for decision readouts an outside plugin runs through `Host.model_claimant` (`bidirectional_test.zig`, kit `_trunk_probe`).
 - Image towers (Qwen3-VL, MiniCPM-V): the engine runs the tower and builds the position table; the plugin declares
   `placeholder_ids` and `mrope` (interleaved sections, rope dims, the theta spectrum) and splices the rows.
 - Load binds what the engine's loader binds: q|k|v|z|a|b joined (quantized), q|k|v joined on NAX for dense trunks

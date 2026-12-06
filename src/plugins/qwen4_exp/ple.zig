@@ -6,7 +6,6 @@ const qwen4_mod = @import("qwen4_exp.zig");
 const ple_gpu = @import("ple_gpu.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
-const exl3 = @import("../../sdk/quant/exl3/format.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const log = @import("../../sdk/util/log.zig");
 const io_util_mod = @import("../../sdk/util/io_util.zig");
@@ -97,13 +96,6 @@ pub fn advancePlePrev(entry: *SSMCacheEntry, prev: [8]u32, ids: []const u32, ctx
 /// Test meter: device reads of a batched tick's deferred PLE ids (one per group flush).
 pub var deferred_ple_group_syncs: u64 = 0;
 
-/// A deferred PLE leaf is filled after the build, so a build that reads its
-/// routing on the host (the EXL3 prefill GEMM, past `DECODE_ROWS_MAX` rows)
-/// would evaluate it empty: those widths gather eagerly.
-pub fn pleDeferrable(cfg: *const ModelConfig, rows: usize) bool {
-    return cfg.exl3 == null or rows <= exl3.kernels.DECODE_ROWS_MAX;
-}
-
 /// Host-side n-gram gather: `[B, S, ple_embed_dim]` bf16 for this chunk's
 /// token ids, advancing the token history. Serial: `entry`'s history over
 /// `[1, S]`. Batched (`ctx.batch_slots`): `[N, 1]`, each row hashed
@@ -138,7 +130,7 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
     // mid-graph eval, no GPU sync inside the layer loop.
     const pk = try self.allocator.alloc(u16, n * emb_dim);
     defer self.allocator.free(pk);
-    if (ctx.ple_defer and pleDeferrable(&self.config, n)) {
+    if (ctx.ple_defer) {
         if (ctx.ple_pending != null) return error.PlePendingAlreadySet;
         @memset(pk, 0);
         const emb = mlx.mlx_array_new_data(pk.ptr, &shape, 3, .bfloat16);

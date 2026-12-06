@@ -7,7 +7,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 const crt = @import("../../util/crt.zig");
 const Weights = @import("../../weights/resident.zig").Weights;
-const sushi_pack = @import("../exl3/sushi_pack.zig");
+const fp8_rows = @import("../fp8_rows.zig");
 const status = @import("../../util/system.zig");
 const LayerSpan = @import("../../weights/shard.zig").LayerSpan;
 const Shard = @import("../../weights/shard.zig").Shard;
@@ -127,7 +127,7 @@ fn dequantBlockFp8(codes: mlx.mlx_array, scales: mlx.mlx_array, s: mlx.mlx_strea
     var grid = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(grid);
     try mlx.check(mlx.mlx_reshape(&grid, scales, &[_]c_int{ ssh[0], ssh[2] }, 2, s));
-    const slabs = try sushi_pack.dequantSlabs(codes, grid, 1, @intCast(sh[0]), s);
+    const slabs = try fp8_rows.dequantSlabs(codes, grid, 1, @intCast(sh[0]), s);
     defer _ = mlx.mlx_array_free(slabs);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);

@@ -47,7 +47,7 @@ const params_mod = @import("../../quant/params.zig");
 const log = @import("../../util/log.zig");
 const io_util_mod = @import("../../util/io_util.zig");
 const ane_mod = @import("../../ane/offload.zig");
-const sushi_pack = @import("../../quant/exl3/sushi_pack.zig");
+const fp8_rows = @import("../../quant/fp8_rows.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
 
 const KVCache = cache_mod.KVCache;
@@ -574,7 +574,7 @@ pub const MtpModel = struct {
         if (bits == 0) return;
         if (target.lm_head_s.ctx == null) return; // dense bf16 head — nothing to shrink
         if (target.rht != null) return; // a requantized copy would need the rotated input at every draft site
-        if (sushi_pack.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return; // e4m3 head: mlx dequantize cannot read it
+        if (fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return; // e4m3 head: mlx dequantize cannot read it
         // The head's TRUE params, not the trunk global — mixed checkpoints
         // (hy_v3: 8-bit head over a 2-bit trunk) diverge, and requantizing
         // with the wrong source bits reads garbage.
@@ -617,7 +617,7 @@ pub const MtpModel = struct {
     /// Build the coarse 2-bit rerank head (see the draft-rerank section
     /// below). Infallible by design: any refusal keeps the draft-head path.
     pub fn maybeBuildDraftRerank(self: anytype, target: anytype) void {
-        if (sushi_pack.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return; // e4m3 head: no affine rows to gather
+        if (fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return; // e4m3 head: no affine rows to gather
         if (self.m5NaxCostProfile(target) != .generic) return;
         const w_shape = mlx.getShape(target.lm_head_w);
         if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return;
@@ -781,7 +781,7 @@ pub fn buildRerankCoarse(s: mlx.mlx_stream, target: anytype, bits: u32) ?RerankC
     if (comptime @hasField(@TypeOf(target.*), "rht")) {
         if (target.rht != null) return null;
     }
-    if (sushi_pack.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return null; // e4m3 head: no affine rows to gather
+    if (fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return null; // e4m3 head: no affine rows to gather
     const w_shape = mlx.getShape(target.lm_head_w);
     if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return null;
     // A dense bf16 head ([V, H], 16 bits) always reads more than the coarse copy.

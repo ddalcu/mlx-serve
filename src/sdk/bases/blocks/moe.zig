@@ -3,7 +3,7 @@
 //! the sorted `gather_qmm` prefill, the stock gather) and an optional shared expert, gated or always added.
 //! Serves qwen3_5_moe, laguna, flint, kolibri1, hy_v3 and lfm2_moe as the legacy MoE forward does.
 //! copied_from: sdk/blocks/moe/moe.zig (`moeMLP2WithRouter`, `moeRouterLogits`, the shared-expert helpers, without
-//! the exl3, GLM, tensor-parallel, qwen4 verify-feature, Gemma 4 sigma-MoE and gpt_oss bias arms),
+//! the GLM, tensor-parallel, qwen4 verify-feature, Gemma 4 sigma-MoE and gpt_oss bias arms),
 //! sdk/blocks/moe/decode.zig (the decode arms), sdk/blocks/moe/routing.zig (`computeMoeRouting`,
 //! `computeHy3Routing`), sdk/blocks/mlp/activations.zig (`computeGeglu`'s silu arms).
 
@@ -575,7 +575,7 @@ fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_d
     return .{ .sum = if (reduced) out else try g.sum(try g.mul(out, try g.expandDims(r.scores, -1)), -2, false), .shared_fused = shared_fused };
 }
 
-/// The format's routed SwiGLU over the top-k, weighted and summed (the engine's exl3 arm).
+/// The format's routed SwiGLU over the top-k, weighted and summed (an outside quant plugin's banks).
 fn formatSwiglu(w: *const Moe.Weights, fb: *const FormatBanks, g: *Graph, x: Array, r: Routed) !Array {
     const swiglu = fb.table.swiglu orelse return error.QuantFormatHasNoSwiglu;
     // A clamp after the SiLU goes only to a table that reads it (`QuantTable.clampsOut`).

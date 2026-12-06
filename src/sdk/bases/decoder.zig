@@ -49,6 +49,7 @@ pub fn Decoder(comptime spec: anytype) type {
     return struct {
         /// Every block serves `batched_rows` (a plugin never declares it by hand).
         pub const batches_decode = block.allBatch(.{ Embed, Norm, Mixer, Mlp, Seam, Head });
+        pub const serves_bidirectional = block.servesBidirectional(Mixer);
 
         pub const Layer = struct {
             input_norm: Norm.Weights,

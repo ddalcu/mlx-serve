@@ -19,11 +19,27 @@ final class ImageGenService: ObservableObject {
     }
 
     @Published private(set) var phase: Phase = .idle
+    @Published private(set) var livePreview: NSImage? = nil
     @Published private(set) var recent: [String] = []  // recent output paths, newest first
     @Published private(set) var log: [String] = []
 
     private var task: Task<Void, Never>?
     private let api = APIClient()
+    private var generationSeq = 0
+
+    private func setPhase(_ p: Phase, for gen: Int) {
+        guard gen == generationSeq else { return }
+        phase = p
+        switch p {
+        case .running: break
+        default: livePreview = nil
+        }
+    }
+
+    private func setLivePreview(_ img: NSImage?, for gen: Int) {
+        guard gen == generationSeq else { return }
+        livePreview = img
+    }
 
     init() {
         loadRecent()
@@ -39,18 +55,22 @@ final class ImageGenService: ObservableObject {
     /// then unload unless the user pinned "Keep loaded". Coexists with a chat
     /// model on the same process.
     func generate(_ request: ImageGenRequest, server: ServerManager) {
+        task?.cancel()
+        generationSeq += 1
+        let gen = generationSeq
+        livePreview = nil
+
         guard !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            phase = .failed("Prompt is empty.")
+            setPhase(.failed("Prompt is empty."), for: gen)
             return
         }
         // Network (LAN) models skip the local-download requirement — the
         // hosting Mac has the weights.
         guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil else {
-            phase = .failed("Model \(request.model.repo) is not downloaded. Download it first.")
+            setPhase(.failed("Model \(request.model.repo) is not downloaded. Download it first."), for: gen)
             return
         }
 
-        task?.cancel()
         phase = .running(step: 0, total: request.steps, message: L10n.text("Loading model…"))
         log = []
 
@@ -70,7 +90,7 @@ final class ImageGenService: ObservableObject {
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
                     lanModelId: request.lanModelId, repo: request.model.repo)
                 loadedId = unloadId
-                if Task.isCancelled { await releaseIfNeeded(); phase = .idle; return }
+                if Task.isCancelled { await releaseIfNeeded(); setPhase(.idle, for: gen); return }
                 // SSE: per-step `progress` events drive a determinate bar, then a
                 // `complete` event carries the PNG.
                 var png: Data? = nil
@@ -83,13 +103,16 @@ final class ImageGenService: ObservableObject {
                         let step = ev["step"] as? Int ?? 0
                         let total = ev["total"] as? Int ?? steps
                         let stage = ev["stage"] as? String ?? L10n.text("Generating")
-                        phase = .running(step: step, total: max(total, 1),
-                                         message: L10n.format("%@…", L10n.text(stage)))
+                        if let img = MediaSSE.previewImage(ev) {
+                            setLivePreview(img, for: gen)
+                        }
+                        setPhase(.running(step: step, total: max(total, 1),
+                                          message: L10n.format("%@…", L10n.text(stage))), for: gen)
                     case "complete":
                         png = Self.decodePngB64(ev)
                     case "error":
                         await releaseIfNeeded()
-                        phase = .failed(ev["message"] as? String ?? L10n.text("Generation failed."))
+                        setPhase(.failed(ev["message"] as? String ?? L10n.text("Generation failed.")), for: gen)
                         return
                     default:
                         break
@@ -98,18 +121,18 @@ final class ImageGenService: ObservableObject {
                 try Task.checkCancellation()
                 await releaseIfNeeded()
                 guard let png else {
-                    phase = .failed("Server returned no image data.")
+                    setPhase(.failed("Server returned no image data."), for: gen)
                     return
                 }
                 try png.write(to: URL(fileURLWithPath: outputPath))
-                phase = .completed(path: outputPath)
+                setPhase(.completed(path: outputPath), for: gen)
                 insertRecent(outputPath)
             } catch is CancellationError {
                 await releaseIfNeeded()
-                phase = .idle
+                setPhase(.idle, for: gen)
             } catch {
                 await releaseIfNeeded()
-                phase = .failed(error.localizedDescription)
+                setPhase(.failed(error.localizedDescription), for: gen)
             }
         }
     }
@@ -243,6 +266,10 @@ final class ImageGenService: ObservableObject {
             json["lora_paths"] = loras.map(\.path)
             json["lora_scales"] = loras.map(\.scale)
         }
+        if request.livePreview && request.model.supportsLivePreview {
+            json["preview"] = true
+            json["preview_max_side"] = 256
+        }
         return json
     }
 
@@ -265,6 +292,7 @@ final class ImageGenService: ObservableObject {
     func cancel() {
         task?.cancel()
         task = nil
+        livePreview = nil
     }
 
     // MARK: - Private

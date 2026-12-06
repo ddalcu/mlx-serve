@@ -23,6 +23,7 @@ const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
+const json_text = @import("../../sdk/util/json_text.zig");
 const status = @import("../../host/status.zig");
 const Transformer = transformer_mod.Transformer;
 const plugin_driver = @import("plugin/driver.zig");
@@ -165,12 +166,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                     });
                     return error.InsufficientMemory;
                 }
-                log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus headroom for warmup buffers and a baseline KV cache) but only {d:.1} GB is available. Close other models/apps (or wait for a prior mlx-serve to fully exit) and retry; pass --skip-mem-preflight to override.{s}\n", .{
+                log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus headroom for warmup buffers and a baseline KV cache) but only {d:.1} GB is available. Close other models/apps (or wait for a prior mlx-serve to fully exit) and retry; pass --skip-mem-preflight to override.\n", .{
                     @as(f64, @floatFromInt(loadRequirementBytes(weights_bytes))) / gb,
                     @as(f64, @floatFromInt(weights_bytes)) / gb,
                     if (drafter_bytes > 0) " and drafter" else "",
                     @as(f64, @floatFromInt(avail_bytes)) / gb,
-                    if (params.config.exl3 != null) " This Sushi pack keeps its experts resident here; `sushi` can stream them from SSD." else "",
                 });
                 return error.InsufficientMemory;
             },
@@ -1098,7 +1098,7 @@ fn modulePackFingerprint(a: std.mem.Allocator, io: std.Io, path: []const u8, fin
         if (err != error.FileNotFound) return err;
         break :blk "{}";
     };
-    try configuredPackFiles(aa, &names, try std.json.parseFromSliceLeaky(std.json.Value, aa, config, .{}));
+    try configuredPackFiles(aa, &names, try json_text.parseValue(aa, config));
     const token_map: kv_disk_cache.module_record.TokenMap = blk: {
         for ([_][]const u8{ "engram-token-map.u32", "engram_token_map.json" }) |name| {
             _ = dir.statFile(io, name, .{}) catch |err| {
