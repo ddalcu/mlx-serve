@@ -334,6 +334,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     ledger.openSlot(slot);
     const work_scope = ledger.workScope(slot);
     defer ledger.endPrompt(slot, work_scope);
+    // The prompt's own price never counts against its own decisions; at its end the price stops counting.
+    port.link(slot.admission, .{ slot.ledger.keep, slot.ledger.work });
+    const prev_asker = port.asking(slot.admission);
+    defer port.asked(prev_asker);
+    defer port.promptEnd(slot.admission);
     if (module_binding) |binding| {
         hot_matched = @intCast(try restoreModulePrompt(sch, slot, binding));
         prefill_tokens = slot.full_prompt[hot_matched..];
@@ -508,6 +513,12 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 fn fits(ctx: *anyopaque) bool {
                     return Probe.call(of(ctx).probe);
                 }
+                fn price(ctx: *anyopaque) u64 {
+                    const p = of(ctx);
+                    const pr = p.probe;
+                    const needed = scheduler_mod.prefill_admission_needed orelse return 0;
+                    return needed(pr.cfg, pr.seq, pr.max_tokens, pr.kv_cfg, pr.warm_matched, pr.warm_capacity, pr.warm_will_donate, pr.enable_mtp);
+                }
                 fn media(ctx: *anyopaque, i: u8) ?bool {
                     const p = of(ctx);
                     switch (i) {
@@ -592,6 +603,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 .fits = Prompt.fits,
                 .hooks = .{ .media = Prompt.media, .take_over = Prompt.takeOver, .evict = Prompt.evict, .own = Prompt.own },
                 .owner = slot.admission,
+                .price = Prompt.price,
             });
             if (prompt.err) |err| return err;
             if (verdict != .admit) {

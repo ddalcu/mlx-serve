@@ -22,6 +22,9 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     // A prefill hosting a nested admission holds memory but is in no list: it is company too.
     const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
     if (live == 0) sch.promise_ledger = .{};
+    // The slot's own earlier price is not counted against its own bill.
+    const prev_asker = port.asking(slot.admission);
+    defer port.asked(prev_asker);
     const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
     const active_now = port.active(.hold_ledger);
     const Hold = struct {
@@ -31,7 +34,9 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
             return h.fits;
         }
     };
-    var hold: Hold = .{ .fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live) };
+    // A policy that counts admitted prices itself (memv4) already took them out of `bill[1]`.
+    const promised = if (port.policy().owes) 0 else sch.promise_ledger.outstanding(active_now);
+    var hold: Hold = .{ .fits = admissionFits(bill[0], bill[1], promised, sch.gen_reserve_bytes, live) };
     const verdict = port.claim(.prompt_hold, &.{ .ctx = &hold, .fits = Hold.fitsNow, .company = live > 0 or sch.gen_reserve_bytes > 0, .bytes = bill[0], .owner = slot.admission });
     if (verdict != .wait) {
         if (slot.memory_promised == 0) {

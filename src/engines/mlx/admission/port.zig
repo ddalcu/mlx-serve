@@ -12,6 +12,7 @@ const system = @import("../../../sdk/util/system.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
 const log = @import("../../../sdk/util/log.zig");
+const Handle = @import("accounts.zig").Handle;
 const testing = std.testing;
 
 pub const Kind = enum {
@@ -228,6 +229,9 @@ pub const Ask = struct {
     hooks: Hooks = .{},
     /// The request or job this claim is for (`open`); none for a claim that holds nothing once decided.
     owner: Owner = .none,
+    /// The claim's price once it is admitted, where the caller computes it after the give-back steps (a prompt's bill
+    /// at the warm prefix the steps left); null: `bytes`.
+    price: ?*const fn (ctx: *anyopaque) u64 = null,
 };
 
 // ── the owner lifecycle: one record per request or job, kept here ──
@@ -269,6 +273,8 @@ pub const Record = struct {
     life: Life = .finished,
     /// What the claims granted so far priced, in the caller's terms; a policy that keeps its own bookkeeping reads it.
     bytes: u64 = 0,
+    /// The memory accounts the owner's work allocates in (`link`): a slot's keep and work accounts.
+    accounts: [2]Handle = .{ .none, .none },
 };
 
 pub const MAX_OWNERS = 512;
@@ -292,7 +298,13 @@ pub const Policy = struct {
     reclaim: *const fn (site: Site, mode: Mode, r: *const Reclaim, g: Grant) void,
     /// After every owner move the port made: `from` → `to` on `event`.
     moved: *const fn (owner: Owner, rec: *const Record, from: Life, event: LifeEvent) void,
+    /// The owner's prompt ended, on every exit (`promptEnd`).
+    prompt_end: *const fn (owner: Owner) void = noPromptEnd,
+    /// The policy counts admitted owners' unheld prices itself, so a caller's own promise count stands aside.
+    owes: bool = false,
 };
+
+fn noPromptEnd(_: Owner) void {}
 
 /// The one source of machine memory readings. Every live read a decision takes goes through it, so a test can fix them.
 pub const Reader = struct {
@@ -352,6 +364,8 @@ const State = struct {
     next_gen: u16 = 1,
     /// Lifecycle moves refused (a caller out of order): counted and logged, never applied.
     refused_moves: u32 = 0,
+    /// `asking`.
+    asker: Owner = .none,
 };
 
 pub const state_shared = @import("../../../sdk/util/shared.zig").Shared(State, "admission_port", .{
@@ -518,6 +532,44 @@ fn move(o: Owner, event: LifeEvent) void {
     };
     st().policy.moved(o, r, from, event);
     if (r.life == .finished) r.gen = 0;
+}
+
+/// The owner's work allocates in `accounts` from now on (a slot's keep and work accounts, opened at its first prefill).
+pub fn link(o: Owner, accounts: [2]Handle) void {
+    const r = recordOf(o) orelse return;
+    r.accounts = accounts;
+}
+
+/// The owner's prompt ended (every exit): what it priced and does not hold yet stops counting.
+pub fn promptEnd(o: Owner) void {
+    if (recordOf(o) == null) return;
+    st().policy.prompt_end(o);
+}
+
+/// The live owner record of `o`, or null.
+pub fn ownerRecord(o: Owner) ?*const Record {
+    return recordOf(o);
+}
+
+/// Every owner record (a policy walks the live ones).
+pub fn records() []const Record {
+    return &st().records;
+}
+
+/// The owner whose own claim is being priced now: a policy that counts owners' prices leaves it out of the figure
+/// that claim is compared against. `asking(o)` returns the asker before it; `asked` restores it.
+pub fn asking(o: Owner) Owner {
+    const prev = st().asker;
+    st().asker = o;
+    return prev;
+}
+
+pub fn asked(prev: Owner) void {
+    st().asker = prev;
+}
+
+pub fn asker() Owner {
+    return st().asker;
 }
 
 pub fn alone(site: Site, ask: *const Ask) bool {
