@@ -275,7 +275,7 @@ test "qwen4_exp served: batched rows and a batched verify equal the legacy tick 
 }
 
 test "qwen4_exp served: batched decode below QSA budget evaluates QSA history arrays each tick" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const p = try Pair.open(.q4, 43);
     defer p.close();

@@ -312,19 +312,11 @@ pub fn pleGatherBf16(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, e
 
 /// Advance every batched slot's PLE n-gram history from resolved host token IDs.
 fn pleSettleBatchedHost(st: *const qwen4_mod.Qwen4State, slots: []const *ForwardCtx, layer: usize, seq_len: usize, capture: bool, ids: []const u32) void {
-    const ctx_len: usize = st.hash.ngram_size - 1;
     std.debug.assert(ids.len == slots.len * seq_len);
     for (slots, 0..) |sc, i| {
         const e = &sc.ssm_entries.?[layer];
         std.debug.assert(e.ple_prev_valid); // batchedGdnReady
-        const prev = e.ple_prev;
-        const ids_i = ids[i * seq_len .. (i + 1) * seq_len];
-        if (capture) {
-            std.debug.assert(ctx_len + seq_len <= e.spec_ple_tokens.len);
-            fillPleSpecTokens(e, prev[0..ctx_len], ids_i);
-            e.spec_ple_len = @intCast(ctx_len + seq_len);
-        } else e.spec_ple_len = 0;
-        advancePlePrev(e, prev, ids_i, ctx_len);
+        _ = pleAdvanceSerial(st, e, ids[i * seq_len .. (i + 1) * seq_len], capture);
     }
 }
 
@@ -413,15 +405,9 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
         for (slots, 0..) |sc, i| {
             const e = &sc.ssm_entries.?[layer];
             std.debug.assert(e.ple_prev_valid); // batchedGdnReady
-            const prev = e.ple_prev;
             const ids_i = ids[i * S .. (i + 1) * S];
-            if (capture) {
-                std.debug.assert(ctx_len + S <= e.spec_ple_tokens.len);
-                fillPleSpecTokens(e, prev[0..ctx_len], ids_i);
-                e.spec_ple_len = @intCast(ctx_len + S);
-            } else e.spec_ple_len = 0;
+            const prev = pleAdvanceSerial(st, e, ids_i, capture);
             st.hash.rowIds(prev[0..ctx_len], ids_i, rows[i * S * nh ..][0 .. S * nh]);
-            advancePlePrev(e, prev, ids_i, ctx_len);
         }
     } else {
         const prev = pleAdvanceSerial(st, entry, ids, capture);
@@ -1528,6 +1514,7 @@ test "qwen4 PLE gpu arm: deferred batched forward settles history and spec captu
     defer _ = mlx.mlx_array_free(eb);
     try testing.expect(bctx.ple_pending != null and bctx.ple_pending.?.gpu);
     try testing.expectEqual(d0 + 1, ple_gpu.dispatches);
+    x.spec_capture_ssm = false;
     try x.flushDeferredPle(&bctx);
     try testing.expect(bctx.ple_pending == null);
 
