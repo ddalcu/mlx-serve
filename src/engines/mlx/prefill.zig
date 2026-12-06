@@ -36,6 +36,7 @@ const chunkWidenConfirmCb = @import("prefill_interleave.zig").chunkWidenConfirmC
 const chunkWidthCb = @import("prefill_interleave.zig").chunkWidthCb;
 const interleaveDecodeTickCb = @import("prefill_interleave.zig").interleaveDecodeTickCb;
 const Scheduler = @import("scheduler.zig").Scheduler;
+const ablation_req = @import("../../sdk/request/ablation.zig");
 const postEvictionPrefillChunk = @import("scheduler/params.zig").postEvictionPrefillChunk;
 const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
 const Slot = @import("slot.zig").Slot;
@@ -321,8 +322,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         prefill_tokens = slot.full_prompt[hot_matched..];
         publishHotCacheResidency(sch);
     } else {
-        // DeepSeek-V4.1 keeps its own state: a prompt that extends its last one resumes there.
-        const resume_at = if (slot.ctx.ablation == null) plugin_driver.resumePrompt(xfm_ptr, &slot.ctx, slot.full_prompt, slot.vision_embeddings) else null;
+        // DeepSeek-V4.1 keeps its own state: a prompt that extends its last one resumes there (an isolated ablation
+        // computes its own rows).
+        const resume_at = if (ablation_req.continuesPlain(slot.ctx.ablation)) plugin_driver.resumePrompt(xfm_ptr, &slot.ctx, slot.full_prompt, slot.vision_embeddings) else null;
         const resumed: u64 = resume_at orelse 0;
         if (resumed > 0) {
             hot_matched = @intCast(resumed);

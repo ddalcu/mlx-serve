@@ -524,7 +524,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
 /// Macs (the other Mac would run its layers unablated). Before any state moves.
 fn slotAblation(m: *const Model, f: *const abi.Forward, k: usize, out: *?ablation.Spec) ?Verdict {
     out.* = ablation.ofSlot(f, k) catch |e| return switch (e) {
-        error.AblationStrength => Verdict.refuse(.unsupported, "deepseek_v41: ablation strength is not in [0, 1]"),
+        error.AblationStrength => Verdict.refuse(.unsupported, "deepseek_v41: ablation strength is not in [0, " ++ std.fmt.comptimePrint("{d}", .{ablation.max_strength}) ++ "]"),
         error.AblationSlots => Verdict.refuse(.unsupported, "deepseek_v41: one ablation entry per slot"),
     };
     const a = out.* orelse return null;
