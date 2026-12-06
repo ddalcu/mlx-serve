@@ -37,6 +37,8 @@ Weights, quant, loading:
   Guard: `ming_image llm: a stacked expert bank holds no reference to the per-expert tensors`.
 - **A loader that COPIES a large file reads it uncached** (`gguf.File.readUncached`: `F_NOCACHE`, page-aligned): macOS
   keeps every read page (no madvise/msync drops it) and compresses the copies first; DeepSeek-V4.1's 138 GB set swapped.
+  A safetensors file reads through `sdk/weights/load.zig` (`readSafetensors`, `loadWeightsSingleFile`; outside plugins
+  `kit.weights.load`), never `mlx_load_safetensors` (lint `cached-pack-read`).
 - **A GGUF weight is `.gguf` ONLY when its scales are the bool TYPE SENTINEL**: affine-coded types load as MLX affine
   triples and floats dense, so a reader keying on "GGUF set + scales" sent affine codes to `gather_qmm` as `gguf`
   (`ggufProj`, llama `modeOf`). Raw ggml bytes only through `kernels.infoOf`; such a weight has no biases.

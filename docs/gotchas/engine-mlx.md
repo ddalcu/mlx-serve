@@ -1341,6 +1341,15 @@ left shard pages in the file cache, and buffers become wired only when a command
 148 GB. Fix: `nocache_reader` (F_NOCACHE, aligned stages) and a one-op command buffer after each layer (`wireLoaded`).
 Tell: `vm_stat` wired flat while the footprint climbs.
 
+### A load held its pack twice: once in MLX buffers, once in the page cache
+Defect: Hy4 pack loads tripped a window's 104 GiB guard (107.1 and 110.9 GiB) on a 128 GB Mac with a 54 GB model.
+Cause: only DeepSeek-V4.1 and dist tensor shards opted into `nocache_reader`; every other load read through MLX's
+cached reader, which left each byte it copied in the unified page cache as well, up to twice the pack at the load's
+peak; an eager read of the whole map made it fast enough to outrun any eviction. Fix: `weights/load.zig`
+`readsUncached` reads every macOS safetensors load past the page cache (the frozen DeepSeek runner keeps its own
+reader); pack readers go through `readSafetensors` or `kit.weights.load`. Guard: `weights load: a pack read through the
+weight reader leaves none of its pages in the page cache`, and lint `cached-pack-read`.
+
 ### The DFlash policy's plain cost came from a table that folds outliers
 Defect: with the round policy on, novel text decoded below serial and `skipped=0`. Cause: the plain cost came from a
 round-cost cell that one slow tick moved 16.4 → 27.1 ms. Fix: `dflash_policy.PlainCost`, learned from the request's
