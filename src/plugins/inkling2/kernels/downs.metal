@@ -51,8 +51,10 @@ if (e == 0 && lane < ROWS) {
     float x = 0.0f;
     for (uint k = 0; k < KSEL; k++) x += part[k * ROWS + lane];
     const T xm = T(x);
-    XM[size_t(srow) * D + c] = xm;
-    if (!TAIL) return;
+    if (!TAIL) {
+        XM[size_t(srow) * D + c] = xm;
+        return;
+    }
     float y = 0.0f;
     for (uint j = 0; j < KT; j++) y += ((j + 1 < KT) ? ST[j * SW + OFF + c] : float(xm)) * float(MW[c * KT + j]);
     y = float(WT(y));

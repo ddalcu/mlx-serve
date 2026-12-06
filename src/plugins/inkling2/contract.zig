@@ -4189,8 +4189,10 @@ const Router = struct {
 
     pub fn geometry(_: *const Router, shape: Shape) ?metal.Geometry {
         if (shape.rows == 0 or shape.n == 0 or shape.k == 0 or shape.k > ROUTER_MAX_D) return null;
-        var geo = metal.Geometry{ .grid = .{ @intCast(32 * shape.n), @intCast(shape.rows), 1 }, .tg = .{ 32, 1, 1 } };
+        const rtiles: c_int = @divTrunc(@as(c_int, @intCast(shape.rows)) + 7, 8);
+        var geo = metal.Geometry{ .grid = .{ @intCast(32 * shape.n), rtiles, 1 }, .tg = .{ 32, 1, 1 } };
         geo.out(&.{ @intCast(shape.rows), @intCast(shape.n) }, .float32);
+        geo.dtype("T", .float32);
         geo.int("D", shape.k);
         geo.int("E", shape.n);
         return geo;
@@ -4346,7 +4348,7 @@ fn NormEx(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime gated_in: 
             const one_tg = if (gated_in)
                 @divExact(d, tg) <= 4
             else
-                shape.rows >= 64 and !routed and @divExact(d, tg) <= 4 and @import("../../mlx/device.zig").naxAvailable();
+                shape.rows >= 64 and !routed and @divExact(d, tg) <= 4;
             const extra: c_int = if (routed) @divTrunc(@as(c_int, E) * 32 + tg - 1, tg) * tg else 0;
             var geo = metal.Geometry{ .grid = .{ if (one_tg) tg else d + extra, @intCast(shape.rows), 1 }, .tg = .{ tg, 1, 1 } };
             geo.out(&.{ @intCast(J), @intCast(shape.rows), d }, dt);

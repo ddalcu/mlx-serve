@@ -2736,17 +2736,20 @@ test "inkling2 kernels: the router kernel's rows are the matmul's" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
-    for ([_]c_int{ 2, 7 }) |rows| {
-        var g = ops.Graph.init(a, fx_stream);
-        defer g.deinit();
-        const x = try randomRow(&g, a, 71, &.{ 1, rows, 192 }, 1.0, .float32);
-        const router = try randomRow(&g, a, 72, &.{ 24, 192 }, 0.2, .float32);
-        var each: [7]ops.Array = undefined;
-        for (each[0..@intCast(rows)], 0..) |*r, i| {
-            const at: c_int = @intCast(i);
-            r.* = try g.reshape(try g.matmul(try g.sliceAxis(x, 1, at, at + 1), try g.transpose(router, &.{ 1, 0 })), &.{ 1, 24 });
+    for ([_]ops.Dtype{ .float32, .bfloat16 }) |dt| {
+        for ([_]c_int{ 1, 2, 7, 16, 35 }) |rows| {
+            var g = ops.Graph.init(a, fx_stream);
+            defer g.deinit();
+            const x = try randomRow(&g, a, 71 + @as(u64, @intCast(rows)), &.{ 1, rows, 192 }, 1.0, dt);
+            const router = try randomRow(&g, a, 72, &.{ 24, 192 }, 0.2, .float32);
+            const x32 = if (dt == .float32) x else try g.astype(x, .float32);
+            var each: [35]ops.Array = undefined;
+            for (each[0..@intCast(rows)], 0..) |*r, i| {
+                const at: c_int = @intCast(i);
+                r.* = try g.reshape(try g.matmul(try g.sliceAxis(x32, 1, at, at + 1), try g.transpose(router, &.{ 1, 0 })), &.{ 1, 24 });
+            }
+            try expectClose(try kernels.routerRows(&g, x, router), try g.concat(each[0..@intCast(rows)], 0), 1e-5, "router rows");
         }
-        try expectClose(try kernels.routerRows(&g, x, router), try g.concat(each[0..@intCast(rows)], 0), 1e-5, "router rows");
     }
 }
 
@@ -4307,10 +4310,12 @@ test "inkling2 kernels: topKGroup matches topK + groupPicks bit-for-bit" {
     const KSEL: c_int = 8;
     const rb = try randomRow(&g, a, 7500, &.{E}, 0.1, .float32);
     const rs = try g.fromSlice(f32, &.{1.25}, &.{1});
-    for ([_]c_int{ 2, 3, 4, 8 }) |rows| {
+    for ([_]c_int{ 2, 3, 4, 8, 12, 16, 24, 32, 48 }) |rows| {
         const scores = try randomRow(&g, a, 7510 + @as(u64, @intCast(rows)), &.{ rows, E }, 1.0, .float32);
+        const n = rows * KSEL;
+        const bm: usize = @intCast(kernels.groupTileWidth(n));
         const ref_tk = try kernels.topK(&g, scores, rb, rs, KSEL);
-        const ref_gr = try kernels.groupPicks(&g, try g.reshape(ref_tk[0], &.{rows * KSEL}), @intCast(E));
+        const ref_gr = try kernels.groupPicks(&g, try g.reshape(ref_tk[0], &.{n}), @intCast(E));
         const got = try kernels.topKGroup(&g, scores, rb, rs, KSEL, @intCast(E));
         for ([_][2]ops.Array{
             .{ ref_tk[0], got[0] }, .{ ref_tk[1], got[1] }, .{ ref_gr[0], got[2] }, .{ ref_gr[1], got[3] },
@@ -4329,7 +4334,7 @@ test "inkling2 kernels: topKGroup matches topK + groupPicks bit-for-bit" {
         defer a.free(gpick);
         for (tcnt, 0..) |cnt_f, tile| {
             const cnt: usize = @intFromFloat(cnt_f);
-            try testing.expectEqualSlices(f32, rpick[tile * 4 ..][0..cnt], gpick[tile * 4 ..][0..cnt]);
+            try testing.expectEqualSlices(f32, rpick[tile * bm ..][0..cnt], gpick[tile * bm ..][0..cnt]);
         }
     }
 }
@@ -5790,5 +5795,40 @@ test "inkling2 kernels: wide-prefill streams/norm/prep/raw-gate parity" {
         const out_nax = try kernels.naxReadFullMode(&g, null, pn.q, pn.k, pn.v, pn.rel, L.rel_proj_t, proj[3], pn.gate, true, 64, false, 0, 0, 0.0);
         const out_ref = try kernels.relativeWith(&g, &L, &cfg, pr.q, pr.rel, proj[3], pr.k, pr.v, 0, false, pr.gate);
         try testing.expect((try parity.maxAbsDiffF32(out_nax, out_ref, s)) <= 2e-2);
+    }
+}
+
+// Bar: coalesced row-tiled `gate` matches the f32 op chain across single-row, verify, and multi-tile widths.
+test "inkling2 kernels: multi-row gate matches op chain across row tiles" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    const D: c_int = 192;
+    const RANK: c_int = 64;
+    for ([_]ops.Dtype{ .bfloat16, .float32 }) |wt| {
+        const forget = try randomRow(&g, a, 7700, &.{ 4, D, RANK }, 0.2, wt);
+        const message = try randomRow(&g, a, 7701, &.{ 4, D, RANK }, 0.2, wt);
+        const gates: layers.Gates = .{ .down = forget, .forget = forget, .message = message };
+        for ([_]c_int{ 1, 6, 8, 35 }) |rows| {
+            for ([_][2]c_int{ .{ 0, 3 }, .{ 3, 1 } }) |span| {
+                const from = span[0];
+                const n = span[1];
+                const a_in = try randomRow(&g, a, 7710 + @as(u64, @intCast(rows)), &.{ n, rows, D }, 1.0, .float32);
+                const ms_in = try randomRow(&g, a, 7720 + @as(u64, @intCast(rows)), &.{ n, rows, D }, 1.0, .float32);
+                const st_in = try randomRow(&g, a, 7730 + @as(u64, @intCast(rows)), &.{ n, rows, RANK }, 0.5, .bfloat16);
+                const got = try kernels.gate(&g, &gates, a_in, ms_in, st_in, from, n);
+                const st32 = try g.expandDims(try g.astype(st_in, .float32), 2);
+                const f32w = try g.expandDims(try g.astype(try g.sliceAxis(forget, 0, from, from + n), .float32), 1);
+                const g32w = try g.expandDims(try g.astype(try g.sliceAxis(message, 0, from, from + n), .float32), 1);
+                const fp = try g.tanh(try g.sum(try g.mul(st32, f32w), 3, false));
+                const gp = try g.tanh(try g.sum(try g.mul(st32, g32w), 3, false));
+                const ref = try g.add(try g.mul(try g.sub(try g.scalar(1, .float32), fp), a_in), try g.mul(gp, ms_in));
+                try testing.expect((try parity.maxAbsDiffF32(got, ref, s)) <= 1e-4);
+            }
+        }
     }
 }
