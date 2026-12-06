@@ -23,6 +23,9 @@ pub fn shapeEligible(k: u32, n: u32) bool {
 /// LTX `transformer.transformer_blocks.N.audio_attn1.to_q`);
 /// modulation, embedders and Krea's text-fusion stack stay packed.
 pub fn converted(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "model.layers.")) {
+        return std.mem.indexOf(u8, name, ".nar_self_attn.") != null or std.mem.indexOf(u8, name, ".nar_mlp.") != null;
+    }
     const stacks = [_][]const u8{ "blocks.", "transformer_blocks.", "single_transformer_blocks.", "transformer.transformer_blocks.", "token_refiner.blocks.", "decoder.layers." };
     const in_stack = for (stacks) |p| {
         if (std.mem.startsWith(u8, name, p)) break true;
