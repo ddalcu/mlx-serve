@@ -2194,7 +2194,7 @@ private struct LocalModelRow: View {
                     } else {
                         ModelUseBadge(state: useState)
                     }
-                } else if isDecisionModelType(model.modelType) {
+                } else if model.isDecisionPack {
                     UseDecisionModelButton(path: model.path, name: model.name)
                 } else if let modality = MediaModality.of(modelType: model.mediaModelType, path: model.path, rows: appState.server.allModels) {
                     // A media checkpoint is a real, loadable, servable model —

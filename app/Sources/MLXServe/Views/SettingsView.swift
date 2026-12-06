@@ -2053,6 +2053,14 @@ private struct ServerSectionContent: View {
                 .toggleStyle(.switch).font(.app(.body))
         }
         SettingsRow(
+            title: "Restart the server if it exits on its own",
+            explainer: "Starts it again with the same settings, up to five times, before showing the crash report."
+        ) {
+            Toggle("", isOn: $appState.serverOptions.restartOnCrash)
+                .labelsHidden()
+                .toggleStyle(.switch).font(.app(.body))
+        }
+        SettingsRow(
             title: "Preload the model when the server starts",
             explainer: "Load your model when the server starts instead of at your first message."
         ) {

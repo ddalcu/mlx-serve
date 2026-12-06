@@ -1,8 +1,9 @@
-# krea — Krea-2-Turbo (krea, gated licence), ported from `avlp12/krea2_alis_mlx`
+# krea — Krea 2 Turbo and Raw (krea, gated licence), ported from `avlp12/krea2_alis_mlx`
 
 Text to image and variation. Qwen3-VL-4B text stack (12 tapped hidden states), single-stream MMDiT (28 adaLN
 blocks behind a text-fusion stage), flow-match Euler, the Qwen-Image 3D causal VAE run per frame in f16. The pack
-is assembled: `transformer_*.safetensors` + `text_encoder/` + `vae/` + `tokenizer/` + config.json `krea2_turbo`.
+is assembled: `transformer_*.safetensors` + `text_encoder/` + `vae/` + `tokenizer/` + config.json `krea2_turbo`
+(`krea2_raw` for the undistilled base; the two differ only in their DiT weights).
 
 ## Files
 
@@ -21,7 +22,9 @@ is assembled: `transformer_*.safetensors` + `text_encoder/` + `vae/` + `tokenize
 - The prompt template pads to 541 + a 5-token suffix; the first 34 rows (the system prefix) are dropped after the
   encoder. Pad text rows only ever meet a −1e9 mask, so they are dropped before the DiT (no mask); an all-pad
   prompt keeps the masked layout.
-- No edit training and no negative path: `mode:"edit"` and `guidance_scale` are named 400s (`caps`).
+- No edit training: `mode:"edit"` is a named 400. Only Raw runs real CFG, two forwards a step against
+  `negative_prompt` (`flow_match.cfgBlend`); its 4.5 default is Krea's `cfg` 3.5 (Krea's scale counts from 0, ours
+  from 1). Turbo refuses `guidance_scale` by name (the job's `image_request.Spec` in `plugin.zig` `step`).
 - `--w8a8` fuses q/k/v/gate into one int8 weight (norm + RoPE in one kernel) and gate/up interleaved with SwiGLU in
   the epilogue; an adapter at a nonzero scale takes the projections apart. `--ane-image` keeps a QUANTIZED DiT packed (the
   ANE seam reads it; a bf16 DiT never qualifies and converts as without it), and the bill follows

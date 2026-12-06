@@ -710,7 +710,7 @@ struct ImageGenView: View {
                 // it's the Advanced panel, and the hint says the cost — except
                 // where the pack's own grid decides and the server ignores them.
                 if !model.stepsSetByCheckpoint {
-                    intSliderRow("Steps", value: $steps, range: 1...50)
+                    intSliderRow("Steps", value: $steps, range: 1...model.maxSteps)
                 }
                 if model.stepsAreFixed && !model.stepsSetByCheckpoint {
                     Text("This model is distilled for \(model.fixedSteps) steps; other values cost time without adding detail.")

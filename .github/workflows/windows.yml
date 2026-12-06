@@ -124,25 +124,6 @@ jobs:
           path: ~/AppData/Local/zig
           key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
 
-      - name: Restore libjinja
-        id: jinja
-        uses: actions/cache/restore@v4
-        with:
-          path: lib/jinja_cpp/libjinja-windows.a
-          key: jinja-windows-${{ env.ZIG_CPU }}-${{ hashFiles('scripts/fetch-zig.sh', 'lib/jinja_cpp/*.cpp', 'lib/jinja_cpp/*.h', 'lib/jinja_cpp/nlohmann/**') }}
-
-      - name: Build libjinja (Windows)
-        if: steps.jinja.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          bash scripts/fetch-zig.sh
-          mkdir -p .work-jinja
-          for f in caps lexer parser runtime jinja_string value jinja_wrapper; do
-            .zig-toolchain/zig.exe c++ -target x86_64-windows-gnu -mcpu="$ZIG_CPU" -std=c++17 -O2 -DNDEBUG -I lib/jinja_cpp -c "lib/jinja_cpp/$f.cpp" -o ".work-jinja/$f.o"
-          done
-          .zig-toolchain/zig.exe ar rcsD lib/jinja_cpp/libjinja-windows.a .work-jinja/*.o
-          rm -rf .work-jinja
-
       # Building MLX needs CUDA 13.0 (13.3's nvcc cannot compile its CUTLASS kernels with MSVC).
       # Not cached: only an MLX stage rebuild needs it.
       - name: Install CUDA 13.0, cuDNN and Ninja
@@ -200,10 +181,3 @@ jobs:
         with:
           path: ~/AppData/Local/zig
           key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
-
-      - name: Save libjinja
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.jinja.outputs.cache-hit != 'true' && hashFiles('lib/jinja_cpp/libjinja-windows.a') != '' }}
-        uses: actions/cache/save@v4
-        with:
-          path: lib/jinja_cpp/libjinja-windows.a
-          key: jinja-windows-${{ env.ZIG_CPU }}-${{ hashFiles('scripts/fetch-zig.sh', 'lib/jinja_cpp/*.cpp', 'lib/jinja_cpp/*.h', 'lib/jinja_cpp/nlohmann/**') }}

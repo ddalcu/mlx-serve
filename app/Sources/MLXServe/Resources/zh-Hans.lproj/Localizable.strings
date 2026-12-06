@@ -2525,6 +2525,10 @@
 "Quit MLX-Serve" = "退出 MLX-Serve";
 "Keep running when I press ⌘Q" = "按 ⌘Q 时保持运行";
 "⌘Q closes the window and the server keeps running. Quit in the menu bar still stops both." = "⌘Q 关闭窗口，服务器继续运行。菜单栏中的“退出”仍会同时停止两者。";
+"Restart the server if it exits on its own" = "服务器自行退出时重新启动";
+"Starts it again with the same settings, up to five times, before showing the crash report." = "在显示崩溃报告之前，以相同设置重新启动，最多五次。";
+"Restarting after a crash (try %lld of %lld): %@" = "崩溃后正在重新启动（第 %lld 次，共 %lld 次）：%@";
+"Restarting it: %@" = "正在重新启动：%@";
 
 /* MiniMax-H3-Image */
 "MiniMax's H3 image model — photoreal detail and sharp in-image text from 4 to 16 megapixels, and edits that combine up to 16 pictures, in six steps. MiniMax-H3-Image Community License (not for use in the EU, UK, South Korea or the US)." = "MiniMax 的 H3 图像模型——400 万到 1600 万像素下的写实细节与清晰的图中文字，编辑时最多可组合 16 张图片，只需六步。MiniMax-H3-Image 社区许可（不可在欧盟、英国、韩国或美国使用）。";
@@ -3094,3 +3098,4 @@
 "d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused." = "d1 不是聊天模型。它是 LiquidAI 的决策模型：根据答案位置的下一个 Token 分布为每个问题的选项打分，不生成任何输出 Token。d1-2B 一次前向最多读取 16 个问题，还能回答多选与数值估计；D1-3B 一次读取一个问题。d1-2B 还能读取图片；音频会被拒绝。";
 "Intelligence: %lld" = "智能：%lld";
 "Speed: %lld" = "速度：%lld";
+"A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "由外部插件提供的决策模型。它不是聊天模型：它针对状态回答带类型的问题，并给出校准后的概率。";

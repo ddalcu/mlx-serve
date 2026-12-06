@@ -249,6 +249,7 @@ pub fn checkPlugin(io: std.Io, gpa: Allocator, p: loader.Plugin) !void {
             _ => unreachable, // `negotiate` refused it
         },
         .fixture = try sdk_dylib.filesOf(a, &f),
+        .host = @import("../plugin_host_impl.zig").processHost(),
     });
 }
 

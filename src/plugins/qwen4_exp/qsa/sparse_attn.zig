@@ -415,9 +415,11 @@ fn qsaAttnQuantInputs(kv_view: *const DenseKVView) ?QsaAttnKvInputs {
     if (ksc_sh.len != 4 or vsc_sh.len != 4 or ksc_sh[3] != groups or vsc_sh[3] != groups) return null;
     if (ksc_sh[2] != kv or vsc_sh[2] != kv) return null;
     // `ensure_row_contiguous = false` (the packed triples are cache views), so the kernel
-    // indexes every innermost axis with unit stride; decline anything else.
+    // indexes every innermost axis with unit stride; decline evaluated inputs that are not.
     for (arrays) |a| {
-        if (mlx.mlx_array_strides(a)[3] != 1) return null;
+        if (mlx.arrayStridesIfAvailable(a)) |st| {
+            if (st[3] != 1) return null;
+        }
     }
     return .{ .arrays = arrays, .n = 6, .h_kv = h_kv, .kv = kv, .bits = kv_view.bits, .gs = kv_view.group_size };
 }
@@ -488,8 +490,6 @@ pub fn qsaSparseAttnFloor(
     // MLX binds an input under 8 elements in the `constant` address space, and the kernel's
     // `const device int* blk` then fails to compile (a throw at eval, not a decline).
     if (bs[1] * bs[2] < 8) return null;
-    if (mlx.mlx_array_strides(q_rope)[3] != 1) return null;
-    if (mlx.mlx_array_strides(blocks[0])[2] != 1) return null;
 
     const kvin = (if (kv_view.has_quant_triple) qsaAttnQuantInputs(kv_view) else qsaAttnDenseInputs(kv_view)) orelse return null;
     const dense = kvin.bits == 16;
@@ -504,7 +504,7 @@ pub fn qsaSparseAttnFloor(
     var inputs_arr: [28]mlx.mlx_array = undefined;
     if (n > 1) for (views, blocks, 0..) |*v, blk, i| {
         const kin = qsaAttnQuantInputs(v) orelse return null;
-        if (blk.ctx == null or mlx.mlx_array_dtype(blk) != .int32 or !std.mem.eql(c_int, mlx.getShape(blk), bs) or mlx.mlx_array_strides(blk)[2] != 1) return null;
+        if (blk.ctx == null or mlx.mlx_array_dtype(blk) != .int32 or !std.mem.eql(c_int, mlx.getShape(blk), bs)) return null;
         if (kin.bits != kvin.bits or kin.gs != kvin.gs or kin.h_kv != h_kv or kin.kv < 1 or v.kv_cap < kin.kv) return null;
         for (kin.arrays, kvin.arrays) |x, x0| if (mlx.mlx_array_size(x) < 8 or mlx.mlx_array_dtype(x) != mlx.mlx_array_dtype(x0)) return null;
         meta[3 + 2 * i ..][0..2].* = .{ kin.kv, v.kv_cap };
@@ -1458,8 +1458,8 @@ test "qsa sparse attn dense: one fused dispatch replaces the mask arm's op chain
 
 test "qsa sparse attn: the quantized kernel source is pinned" {
     // A change to these bytes owes an old-vs-new bit-identity run of the split outputs (pacc, pml).
-    try std.testing.expectEqual(@as(usize, 8678), QSA_ATTN_Q_SOURCE.len);
-    try std.testing.expectEqual(@as(u32, 1353764805), std.hash.Crc32.hash(QSA_ATTN_Q_SOURCE));
+    try std.testing.expectEqual(@as(usize, 8886), QSA_ATTN_Q_SOURCE.len);
+    try std.testing.expectEqual(@as(u32, 2181800867), std.hash.Crc32.hash(QSA_ATTN_Q_SOURCE));
     try std.testing.expectEqual(@as(u32, 4256800642), std.hash.Crc32.hash(QSA_ATTN_MERGE_SOURCE));
 }
 
@@ -1618,4 +1618,58 @@ test "qsa sparse attn: the config key is kv- and kb-INDEPENDENT (one build per w
     try std.testing.expectEqual(after_three, qsaAttnCfgBuilds());
     // Past SLOTS distinct widths the LRU evicts.
     try std.testing.expect(@TypeOf(qsa_attn_cfgs).SLOTS == 4);
+}
+
+test "qsa sparse attn: lazy transposed q_rope and strided blocks match contiguous reference" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5A12_1403);
+    const rnd = prng.random();
+    const seq: c_int = 6;
+    const kv: c_int = 4096;
+    const kb: c_int = 64;
+    const ratio: c_int = 4;
+    const scale: f32 = 1.0 / 16.0;
+
+    const q_src = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, 256, seq }, s);
+    defer _ = mlx.mlx_array_free(q_src);
+    var q_lazy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_lazy);
+    try mlx.check(mlx.mlx_transpose_axes(&q_lazy, q_src, &[_]c_int{ 0, 1, 3, 2 }, 4, s));
+
+    const kd = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kv, 256 }, s);
+    defer _ = mlx.mlx_array_free(kd);
+    const vd = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kv, 256 }, s);
+    defer _ = mlx.mlx_array_free(vd);
+    var dense = DenseKVView{ .k = kd, .v = vd, .owned = false };
+
+    const bh = try qsaVerifyBlocksHost(ta, rnd, seq, kv, kb, ratio);
+    defer ta.free(bh);
+    const bl_orig = mlx.mlx_array_new_data(bh.ptr, &[_]c_int{ 1, seq, kb }, 3, .int32);
+    defer _ = mlx.mlx_array_free(bl_orig);
+    var zeros = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(zeros);
+    try mlx.check(mlx.mlx_zeros(&zeros, &[_]c_int{ 1, seq, kb }, 3, .int32, s));
+    var b_double = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_double);
+    const pair = [_]mlx.mlx_array{ bl_orig, zeros };
+    const pv = mlx.mlx_vector_array_new_data(&pair, 2);
+    defer _ = mlx.mlx_vector_array_free(pv);
+    try mlx.check(mlx.mlx_stack_axis(&b_double, pv, 3, s));
+    var b_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_flat);
+    try mlx.check(mlx.mlx_reshape(&b_flat, b_double, &[_]c_int{ 1, seq, kb * 2 }, 3, s));
+    var b_lazy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_lazy);
+    try mlx.check(mlx.mlx_slice(&b_lazy, b_flat, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, seq, kb * 2 }, 3, &[_]c_int{ 1, 1, 2 }, 3, s));
+
+    const got = (try qsaSparseAttn(s, q_lazy, &dense, b_lazy, ratio, scale)) orelse return error.SparseAttnDeclined;
+    defer _ = mlx.mlx_array_free(got);
+    var q_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_c);
+    try mlx.check(mlx.mlx_contiguous(&q_c, q_lazy, false, s));
+    const want = (try qsaSparseAttn(s, q_c, &dense, bl_orig, ratio, scale)) orelse return error.SparseAttnDeclined;
+    defer _ = mlx.mlx_array_free(want);
+    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, want, s));
 }

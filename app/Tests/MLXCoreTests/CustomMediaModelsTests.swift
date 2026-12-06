@@ -167,6 +167,31 @@ final class CustomMediaModelsTests: XCTestCase {
         XCTAssertEqual(custom.approxRAMGB, ImageModelPreset.krea2Turbo.approxRAMGB)
     }
 
+    /// A `krea2_raw` pack is Krea 2's undistilled base, not Turbo: it rides its own family, which offers real CFG
+    /// at the server's 4.5 and Krea's 52 steps, while every other `krea*` pack stays Turbo.
+    func testAKreaRawPackRidesTheRawFamilyWithGuidanceAndItsOwnSteps() {
+        let models = [
+            info("local/krea-2-raw", arch: "krea2_raw", caps: ["image"]),
+            info("me/krea-remix", arch: "krea2_turbo", caps: ["image"]),
+        ]
+        let presets = CustomMediaModels.imagePresets(from: models)
+        let raw = presets.first { $0.id == "local/krea-2-raw" }
+        let turbo = presets.first { $0.id == "me/krea-remix" }
+        XCTAssertEqual(raw?.variant, .krea2Raw)
+        XCTAssertEqual(turbo?.variant, .krea2Turbo)
+        XCTAssertEqual(raw?.supportsGuidance, true)
+        XCTAssertEqual(raw?.defaultGuidance, 4.5)
+        XCTAssertEqual(raw?.settings(.good).steps, 52)
+        XCTAssertEqual(raw?.condWeightCount, 12)
+        XCTAssertEqual(raw?.resolutions, ImageModelPreset.krea2Turbo.resolutions)
+        XCTAssertEqual(raw?.supportsReferenceEdit, false)
+        XCTAssertEqual(turbo?.supportsGuidance, false)
+        // The Steps control reaches every one of Raw's tiers; the server takes up to 100.
+        for q in QualityPreset.allCases { XCTAssertLessThanOrEqual(raw?.settings(q).steps ?? .max, raw?.maxSteps ?? 0) }
+        XCTAssertEqual(raw?.maxSteps, 100)
+        XCTAssertEqual(turbo?.maxSteps, 50)
+    }
+
     /// End to end from the wire: a real `/v1/models` entry (verbatim server
     /// JSON shape, live 2026-08-09) parses into the ModelInfo the pickers
     /// read and produces its "On This Mac" row.

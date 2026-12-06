@@ -428,7 +428,7 @@ fn isRowMajorContiguous(arr: mlx.mlx_array) bool {
     const ndim = mlx.mlx_array_ndim(arr);
     if (ndim == 0) return true;
     const shape = mlx.mlx_array_shape(arr);
-    const strides = mlx.mlx_array_strides(arr);
+    const strides = mlx.arrayStridesIfAvailable(arr) orelse return false;
     var expect: usize = 1;
     var i = ndim;
     while (i > 0) {
