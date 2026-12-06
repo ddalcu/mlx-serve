@@ -1,6 +1,6 @@
-//! How sdk code reaches the `Host` table it was handed (`LoadCtx.host`): `Host.of` checks the table once, and the
-//! plugin keeps the value in its own per-load state and passes it down. Nothing here is global: each dylib compiles
-//! its own copy of sdk, so anything process-wide is the host's and arrives through the table.
+//! How sdk code reaches the `Host` table: the one a load was handed (`LoadCtx.host`, checked once by `Host.of` and
+//! kept in the plugin's per-load state), or the process's (`Host.process`), the same table, for code that holds no
+//! load. Anything process-wide is the host's and arrives through the table.
 
 const std = @import("std");
 pub const abi = @import("../abi/host.zig");
@@ -17,8 +17,20 @@ pub const Host = struct {
         return .{ .t = t };
     }
 
+    /// The process's table (`host_process.zig`): the server's in a served load and `plugin check`, built on first use
+    /// in any other process.
+    pub fn process() error{ NoHost, HostTooOld }!Host {
+        return of(try @import("host_process.zig").process());
+    }
+
     pub fn gpu(self: Host) *const abi.HostGpu {
         return self.t.gpu;
+    }
+
+    /// `HostGpu.row_qmv`, or null on a host without it (a table that stops before it).
+    pub fn rowQmv(self: Host) ?@FieldType(abi.HostGpu, "row_qmv") {
+        const g = self.t.gpu;
+        return if (abi.gpuHas(g, "row_qmv")) g.row_qmv else null;
     }
 
     /// `HostGpu.command_buffer_limits`, or null on a host without it (a table that stops before it).
@@ -164,7 +176,9 @@ test "sdk host: a missing or older table is refused by name" {
     var t2 = fake.table;
     t2.gpu = &pre_cbl;
     try testing.expect((try Host.of(&t2)).commandBufferLimits() == null);
+    try testing.expect((try Host.of(&t2)).rowQmv() == null);
     try testing.expect((try Host.of(fake.host())).commandBufferLimits() != null);
+    try testing.expect((try Host.of(fake.host())).rowQmv() != null);
 }
 
 test "sdk host: a lever is on only when set and not 0; a digest names source and header" {

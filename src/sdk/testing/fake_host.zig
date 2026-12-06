@@ -202,6 +202,11 @@ const refusing_gpu: abi.HostGpu = .{
             return refused;
         }
     }.f,
+    .row_qmv = struct {
+        fn f(_: ?*anyopaque, _: abi.Array, _: abi.Array, _: abi.Array, _: abi.Array, _: i32, _: i32, _: abi.Str, _: abi.Stream, _: *abi.Array) callconv(.c) abi.Verdict {
+            return refused;
+        }
+    }.f,
 };
 
 const testing = std.testing;

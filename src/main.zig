@@ -697,8 +697,9 @@ pub fn main(init: std.process.Init) !void {
     // v0.33 routes a large affine qmm to an int8 MMA path; pin to fp until the contract proves it.
     server_mod.applyMlxInt8Pin();
 
-    // mlx-c's default handler exits the process; latch MLX failures instead (#353).
-    mlx.installErrorHandler();
+    // The process's Host table, before any subcommand runs plugin code; building it latches MLX failures (mlx-c's
+    // default handler exits the process).
+    _ = @import("host/plugin_host_impl.zig").processHost();
 
     // Materialize CLI args from the iterator API into a flat slice
     var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);

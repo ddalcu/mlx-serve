@@ -187,6 +187,41 @@ fn noFixture(_: *dylib_abi.Fixture) callconv(.c) dylib_abi.Verdict {
     return dylib_abi.Verdict.refuse(.unsupported, "no tiny form");
 }
 
+test "kit examples: a model's fixture load gets a Host table in a test process and under plugin check, as served" {
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const a = inst.arena.allocator();
+    const p = inst.set.plugins.items[0];
+    // The model example behind a load that refuses to run without a table.
+    HostProbe.inner = @ptrCast(@alignCast(p.manifest.table));
+    HostProbe.table = HostProbe.inner.*;
+    HostProbe.table.load = &HostProbe.load;
+    var m = p.manifest.*;
+    m.table = &HostProbe.table;
+    var probe = p;
+    probe.manifest = &m;
+    var f: dylib_abi.Fixture = .{};
+    try testing.expect(m.fixture(&f).isOk());
+    defer m.fixture_free(&f);
+    var pack = try conformance.Loaded.open(testing.io, a, p.name(), &HostProbe.table, try sdk_dylib.filesOf(a, &f));
+    pack.close();
+    try cli.checkPlugin(testing.io, testing.allocator, probe);
+}
+
+/// The model example behind a load that refuses to run without a `Host` table.
+const HostProbe = struct {
+    var inner: *const model_abi.ModelTable = undefined;
+    var table: model_abi.ModelTable = undefined;
+
+    fn load(ctx: *const model_abi.LoadCtx, out: *model_abi.Verdict) callconv(.c) ?*anyopaque {
+        _ = @import("../../sdk/host.zig").Host.of(ctx.host) catch {
+            out.* = model_abi.Verdict.refuse(.failed, "host probe: no Host table");
+            return null;
+        };
+        return inner.load(ctx, out);
+    }
+};
+
 test "kit examples: the model plugin's fixture pack tokenizes and renders its chat template as the server will" {
     var inst = try Installed.init();
     defer inst.deinit();
@@ -374,7 +409,7 @@ const OutsideToy = struct {
 test "kit shared state: a kit-built model dylib reads and writes the server's own cells (its quant tables, its int8 owners)" {
     const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
     const outside = @import("../../sdk/quant/outside.zig");
-    const host_impl = @import("../plugin_host_impl.zig");
+    const host_impl = @import("../../sdk/host_process.zig");
     const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

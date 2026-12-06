@@ -229,7 +229,7 @@ pub const Loaded = struct {
         zero_experts: bool = false,
         /// On the GPU stream (the stream's reads land behind Metal events), not the CPU's.
         gpu: bool = false,
-        /// The `Host` table the load is handed (`LoadCtx.host`); null = none, as a test host has.
+        /// The `Host` table the load is handed (`LoadCtx.host`); null = the process's, as a served load gets it.
         host: ?*const @import("../../abi/host.zig").Host = null,
     };
 
@@ -266,7 +266,7 @@ pub const Loaded = struct {
         }
         const src = weights.source();
         var why: Verdict = .{};
-        self.model = table.load(&.{ .model_dir = .of(self.staged.path), .dir = &self.staged.dir, .parsed = &self.parsed, .settings_json = .of(opts.settings), .stream = .{ .ctx = self.stream.ctx }, .stream_kind = .of(mlx.streamIsGpu(self.stream)), .weights = &src, .host = opts.host }, &why) orelse {
+        self.model = table.load(&.{ .model_dir = .of(self.staged.path), .dir = &self.staged.dir, .parsed = &self.parsed, .settings_json = .of(opts.settings), .stream = .{ .ctx = self.stream.ctx }, .stream_kind = .of(mlx.streamIsGpu(self.stream)), .weights = &src, .host = opts.host orelse (@import("../host_process.zig").process() catch null) }, &why) orelse {
             // A plugin whose kernels this device cannot run says so by name; the suite has nothing to check here.
             if (why.code == .unsupported) return error.UnsupportedOnThisDevice;
             return fail(name, "load of its fixture", why.why);

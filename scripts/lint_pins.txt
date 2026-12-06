@@ -150,6 +150,7 @@ src/engines/mlx/admission/*.zig	!_memory(&	an admission, ceiling or bill reads M
 src/host/registry/*.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
 src/host/http/request.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
 src/host/plugin_host_impl.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
+src/sdk/host_process.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
 src/sdk/media/job.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
 src/engines/mlx/runtime/preflight.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
 src/engines/mlx/cache/peer_transfer.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
