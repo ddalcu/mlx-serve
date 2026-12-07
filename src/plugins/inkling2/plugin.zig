@@ -155,6 +155,10 @@ pub const Spec = struct {
     }
 
     fn pushOpt(sp: *Spec, g: *ops.Graph, first: u64, parts: []const ops.Array, flush: bool) !void {
+        return sp.pushImpl(g, first, parts, flush, true);
+    }
+
+    fn pushImpl(sp: *Spec, g: *ops.Graph, first: u64, parts: []const ops.Array, flush: bool, do_full: bool) !void {
         const n = ops.shape(parts[0])[1];
         if (n == 0) return;
         const used = sp.ring_len - sp.ring_start;
@@ -171,7 +175,7 @@ pub const Spec = struct {
             sp.ring_start = 0;
             sp.ring_len = 0;
         }
-        if (sp.full) |d| try d.appendFull(g, &sp.context, parts, first);
+        if (do_full) if (sp.full) |d| try d.appendFull(g, &sp.context, parts, first);
         const taps = try draft.Drafter.sideBySide(g, parts, @max(0, n - sp.keep), n);
         const tsh = ops.shape(taps);
         const n_new = tsh[1];
@@ -894,17 +898,33 @@ fn keepPaths(m: *Loaded, g: *ops.Graph, opens: []const kernels.Open, held: ops.A
         chains = chains and r == k;
     };
     const taps = if (chains) held else try g.take(held, try g.fromSlice(i32, idx[0..total], &.{@intCast(total)}), 1);
-    var rings: [max_open]ops.Array = undefined;
+    var to_eval: [max_open + max_open * 2 * draft.max_layers]ops.Array = undefined;
+    var n_eval: usize = 0;
+    var contexts: [max_open]draft.ContextKv = undefined;
+    var full_lanes: [max_open]draft.Drafter.FullLane = undefined;
     var at: c_int = 0;
     for (paths, slots, positions, 0..) |path, slot, position, i| {
         const from: c_int = if (chains) @intCast(i * rows) else at;
         const kept: c_int = @intCast(path.len);
+        const lane_taps = try g.sliceAxis(taps, 1, from, from + kept);
         sp.select(slot);
-        try sp.pushOpt(g, position, &.{try g.sliceAxis(taps, 1, from, from + kept)}, false);
-        rings[i] = sp.ring;
+        try sp.pushImpl(g, position, &.{lane_taps}, false, false);
+        to_eval[n_eval] = sp.ring;
+        n_eval += 1;
+        if (sp.full != null) {
+            contexts[i] = sp.context;
+            full_lanes[i] = .{ .cc = &contexts[i], .taps = lane_taps, .first = position };
+        }
         at += kept;
     }
-    try ops.asyncMany(rings[0..n]);
+    if (sp.full) |d| {
+        n_eval += try d.appendFullBatch(g, full_lanes[0..n], to_eval[n_eval..]);
+        for (slots, 0..) |slot, i| {
+            sp.select(slot);
+            sp.context = contexts[i];
+        }
+    }
+    try ops.asyncMany(to_eval[0..n_eval]);
 }
 
 fn solo(f: *const abi.Forward) []const abi.Forward {
@@ -1017,7 +1037,7 @@ pub fn bundledGroupRows(n: usize, block_len: u32, acc: f32) u32 {
 }
 
 /// One batched bundled-drafter round for `2..max_open` lanes (`NativeDrafter.step_group`), greedy, sampled or mixed:
-/// drafts all lanes in one batched pass, runs verify + argmax or GPU rejection sampling in one sync; copy groups decline.
+/// drafts all non-copy lanes in one batched pass, runs verify + argmax or GPU rejection sampling in one sync.
 fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.Verdict {
     const d1 = m.drafter orelse return abi.Verdict.refuse(.unsupported, "no bundled drafter");
     const n = fs.len;
@@ -1035,6 +1055,7 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
     var positions: [max_open]u32 = undefined;
     var handles: [max_open]abi.Handle = undefined;
     var t1_ids: [max_open]i32 = undefined;
+    var given_slices: [max_open][]const u32 = @splat(&.{});
     var stops: [16]u32 = undefined;
     var n_stops: usize = 0;
     var sampled = false;
@@ -1044,12 +1065,11 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
     var grp_hit_sum: f32 = 0;
     var grp_seen_sum: f32 = 0;
     for (fs, 0..) |*f, i| {
-        const given: []const u32 = if (f.size >= @offsetOf(abi.Forward, "draft_ids") + @sizeOf(abi.Span(u32))) f.draft_ids.slice() else &.{};
-        if (given.len > 0) return abi.Verdict.refuse(.unsupported, "copy drafts in group");
+        given_slices[i] = if (f.size >= @offsetOf(abi.Forward, "draft_ids") + @sizeOf(abi.Span(u32))) f.draft_ids.slice() else &.{};
         const slot = f.slots.slice()[0];
         const pos = f.positions.slice()[0];
         sp.select(slot);
-        if (sp.rows(pos) == 0 or f.accept_cap == 0) return abi.Verdict.refuse(.unsupported, "lane needs plain step");
+        if (sp.rows(pos) == 0) return abi.Verdict.refuse(.unsupported, "lane needs plain step");
         for (sp.calib.hit, sp.calib.seen) |h, se| {
             hit_sum += h;
             seen_sum += se;
@@ -1083,25 +1103,46 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
     if (drafts == 0) return abi.Verdict.refuse(.unsupported, "zero drafts");
     const w_rows: u32 = 1 + drafts;
 
-    const t1_mat = try g.fromSlice(i32, t1_ids[0..n], &.{ @intCast(n), 1 });
-    const erun: run_mod.Run = .{ .mode = .verify, .rows = 1, .slots = @intCast(n), .positions = positions[0..n], .caches = handles[0..n], .cache_ops = fs[0].cache_ops };
-    var ec = erun.ctx(&g, &m.base.shared);
-    const anchors = try g.rmsNorm(try b.embed.TableEmbed.forward(&w.embed, &ec, t1_mat), w.embed_norm, cfg.rms_norm_eps);
+    var is_copy: [max_open]bool = @splat(false);
+    var draft_idx: [max_open]usize = @splat(0);
+    var draft_slots: [max_open]u32 = undefined;
+    var draft_t1_ids: [max_open]i32 = undefined;
+    var n_draft: usize = 0;
+    for (0..n) |i| {
+        if (!sampled and given_slices[i].len > 0) {
+            is_copy[i] = true;
+        } else {
+            draft_idx[i] = n_draft;
+            draft_slots[n_draft] = slot_ids[i];
+            draft_t1_ids[n_draft] = t1_ids[i];
+            n_draft += 1;
+        }
+    }
 
     var contexts: [max_open]draft.ContextKv = undefined;
     var draft_lanes: [max_open]draft.Drafter.DraftLane = undefined;
     var seeds: [max_open]u64 = undefined;
     var sample_lanes: [max_open]kernels.SampleLane = undefined;
+    var draft_t1_mat: ops.Array = .{};
+    var anchors: ops.Array = .{};
+    if (n_draft > 0) {
+        draft_t1_mat = try g.fromSlice(i32, draft_t1_ids[0..n_draft], &.{ @intCast(n_draft), 1 });
+        const erun: run_mod.Run = .{ .mode = .verify, .rows = 1, .slots = @intCast(n_draft), .positions = positions[0..n_draft], .caches = handles[0..n_draft], .cache_ops = fs[0].cache_ops };
+        var ec = erun.ctx(&g, &m.base.shared);
+        anchors = try g.rmsNorm(try b.embed.TableEmbed.forward(&w.embed, &ec, draft_t1_mat), w.embed_norm, cfg.rms_norm_eps);
+    }
     for (fs, 0..) |*f, i| {
+        if (is_copy[i]) continue;
+        const di = draft_idx[i];
+        const at: c_int = @intCast(di);
         sp.select(slot_ids[i]);
-        contexts[i] = sp.context;
-        const at: c_int = @intCast(i);
-        draft_lanes[i] = .{
-            .t1 = try g.reshape(try g.sliceAxis(t1_mat, 0, at, at + 1), &.{1}),
+        contexts[di] = sp.context;
+        draft_lanes[di] = .{
+            .t1 = try g.reshape(try g.sliceAxis(draft_t1_mat, 0, at, at + 1), &.{1}),
             .anchor = try g.sliceAxis(anchors, 0, at, at + 1),
             .taps = try sp.ringView(&g),
             .position = @intCast(positions[i]),
-            .cache = &contexts[i],
+            .cache = &contexts[di],
             .steps = drafts,
         };
         const temp: f32 = if (f.size >= @offsetOf(abi.Forward, "draft_seed") + @sizeOf(u64) and f.draft_temperature > 0) f.draft_temperature else 0.0;
@@ -1109,8 +1150,8 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
         const top_k: u32 = if (f.size >= @offsetOf(abi.Forward, "top_k") + @sizeOf(u32)) f.top_k else 0;
         const top_p: f32 = if (f.size >= @offsetOf(abi.Forward, "top_p") + @sizeOf(f32)) f.top_p else 1.0;
         const min_p: f32 = if (f.size >= @offsetOf(abi.Forward, "min_p") + @sizeOf(f32)) f.min_p else 0.0;
-        seeds[i] = seed;
-        sample_lanes[i] = .{
+        seeds[di] = seed;
+        sample_lanes[di] = .{
             .temperature = temp,
             .top_k = top_k,
             .top_p = top_p,
@@ -1128,14 +1169,37 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
     var next_q: ops.Array = .{};
     var draws_full: ops.Array = .{};
     const all_ids = if (!sampled) blk: {
-        packed_b = try d1.draftBatchPacked(&g, draft_lanes[0..n], &w.head.lin, w.head.vocab, w.head.softcap, null);
+        if (n_draft == 0) {
+            var ids_buf: [max_open * kernels.open_rows]i32 = undefined;
+            for (0..n) |i| {
+                ids_buf[i * w_rows] = t1_ids[i];
+                for (0..drafts) |k| ids_buf[i * w_rows + 1 + k] = if (k < given_slices[i].len) @intCast(given_slices[i][k]) else 0;
+            }
+            break :blk try g.fromSlice(i32, ids_buf[0 .. n * w_rows], &.{@intCast(n * w_rows)});
+        }
+        packed_b = try d1.draftBatchPacked(&g, draft_lanes[0..n_draft], &w.head.lin, w.head.vocab, w.head.softcap, null);
         try ops.asyncMany(&.{ packed_b.tokens, packed_b.confidence });
-        break :blk try g.reshape(try g.concat(&.{ t1_mat, packed_b.tokens }, 1), &.{@intCast(n * w_rows)});
+        if (n_draft == n) {
+            break :blk try g.reshape(try g.concat(&.{ draft_t1_mat, packed_b.tokens }, 1), &.{@intCast(n * w_rows)});
+        }
+        var row_parts: [max_open]ops.Array = undefined;
+        for (0..n) |i| {
+            if (is_copy[i]) {
+                var cb: [kernels.open_rows]i32 = undefined;
+                cb[0] = t1_ids[i];
+                for (0..drafts) |k| cb[1 + k] = if (k < given_slices[i].len) @intCast(given_slices[i][k]) else 0;
+                row_parts[i] = try g.fromSlice(i32, cb[0..w_rows], &.{ 1, @intCast(w_rows) });
+            } else {
+                const di: c_int = @intCast(draft_idx[i]);
+                row_parts[i] = try g.concat(&.{ try g.sliceAxis(draft_t1_mat, 0, di, di + 1), try g.sliceAxis(packed_b.tokens, 0, di, di + 1) }, 1);
+            }
+        }
+        break :blk try g.reshape(try g.concat(row_parts[0..n], 0), &.{@intCast(n * w_rows)});
     } else blk: {
         sampled_b = try d1.draftBatchSampled(&g, draft_lanes[0..n], sample_lanes[0..n], seeds[0..n], &w.head.lin, w.head.vocab, w.head.softcap);
         const b_i: c_int = @intCast(n);
         const w_i: c_int = @intCast(w_rows);
-        all_tokens = try g.concat(&.{ t1_mat, sampled_b.tokens }, 1);
+        all_tokens = try g.concat(&.{ draft_t1_mat, sampled_b.tokens }, 1);
         var par_buf: [max_open * kernels.open_rows]i32 = undefined;
         var meta_buf: [max_open * kernels.open_rows * 2]i32 = undefined;
         for (0..n) |i| for (0..w_rows) |r_idx| {
@@ -1153,9 +1217,9 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
         try ops.asyncMany(&.{ all_tokens, sampled_b.cands, next_q, draws_full });
         break :blk try g.reshape(all_tokens, &.{@intCast(n * w_rows)});
     };
-    for (0..n) |i| {
-        sp.select(slot_ids[i]);
-        sp.context = contexts[i];
+    for (0..n_draft) |di| {
+        sp.select(draft_slots[di]);
+        sp.context = contexts[di];
     }
 
     const opens = try gpa.alloc(kernels.Open, cfg.cacheEntries());
@@ -1195,25 +1259,40 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
     if (!sampled) {
         const flat_logits = try g.reshape(.{ .ctx = fo.logits.ctx }, &.{ @intCast(n * w_rows), -1 });
         const picked = try picks(&g, flat_logits, fs[0].suppress_mask);
-        try ops.evalMany(&.{ packed_b.tokens, packed_b.confidence, picked });
-        const draft_data = mlx.mlx_array_data_int32(packed_b.tokens) orelse return error.Inkling2DraftRound;
-        const sure_data = mlx.mlx_array_data_float32(packed_b.confidence) orelse return error.Inkling2DraftRound;
+        if (n_draft > 0) {
+            try ops.evalMany(&.{ packed_b.tokens, packed_b.confidence, picked });
+        } else {
+            try ops.eval(picked);
+        }
+        const draft_data: ?[*]const i32 = if (n_draft > 0) (mlx.mlx_array_data_int32(packed_b.tokens) orelse return error.Inkling2DraftRound) else null;
+        const sure_data: ?[*]const f32 = if (n_draft > 0) (mlx.mlx_array_data_float32(packed_b.confidence) orelse return error.Inkling2DraftRound) else null;
         const want_data = mlx.mlx_array_data_int32(picked) orelse return error.Inkling2DraftRound;
 
         for (fs, 0..) |*f, i| {
             const lane_stops = stopIds(f);
-            const lane_drafts = draft_data[i * drafts .. (i + 1) * drafts];
-            const lane_sure = sure_data[i * drafts .. (i + 1) * drafts];
             const lane_want = want_data[i * w_rows .. (i + 1) * w_rows];
-            const lane_cap = @min(drafts, f.accept_cap);
+            const copy_lim: u32 = if (is_copy[i]) @intCast(given_slices[i].len) else drafts;
+            const lane_cap = @min(copy_lim, @min(drafts, f.accept_cap));
             var accepted: u32 = 0;
-            while (accepted < lane_cap) : (accepted += 1) {
-                const dtok: u32 = @intCast(lane_drafts[accepted]);
-                if (std.mem.indexOfScalar(u32, lane_stops, dtok) != null) break;
-                if (lane_want[accepted] != lane_drafts[accepted]) break;
+            if (is_copy[i]) {
+                const given = given_slices[i];
+                while (accepted < lane_cap) : (accepted += 1) {
+                    const dtok = given[accepted];
+                    if (std.mem.indexOfScalar(u32, lane_stops, dtok) != null) break;
+                    if (lane_want[accepted] != @as(i32, @intCast(dtok))) break;
+                }
+            } else {
+                const di = draft_idx[i];
+                const lane_drafts = draft_data.?[di * drafts .. (di + 1) * drafts];
+                const lane_sure = sure_data.?[di * drafts .. (di + 1) * drafts];
+                while (accepted < lane_cap) : (accepted += 1) {
+                    const dtok: u32 = @intCast(lane_drafts[accepted]);
+                    if (std.mem.indexOfScalar(u32, lane_stops, dtok) != null) break;
+                    if (lane_want[accepted] != lane_drafts[accepted]) break;
+                }
+                sp.select(slot_ids[i]);
+                for (lane_sure[0..@min(lane_cap, accepted + 1)], 0..) |conf, k| sp.calib.observe(conf, k < accepted);
             }
-            sp.select(slot_ids[i]);
-            for (lane_sure[0..@min(lane_cap, accepted + 1)], 0..) |conf, k| sp.calib.observe(conf, k < accepted);
             const kept: c_int = @intCast(1 + accepted);
             paths[i] = chain[0..@intCast(kept)];
 
@@ -1225,7 +1304,13 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
                 .position = @as(u64, positions[i]) + @as(u64, @intCast(kept)),
             };
             outs[i].round.tokens[0] = @intCast(t1_ids[i]);
-            for (0..accepted) |k| outs[i].round.tokens[1 + k] = @intCast(lane_drafts[k]);
+            if (is_copy[i]) {
+                for (0..accepted) |k| outs[i].round.tokens[1 + k] = given_slices[i][k];
+            } else {
+                const di = draft_idx[i];
+                const lane_drafts = draft_data.?[di * drafts .. (di + 1) * drafts];
+                for (0..accepted) |k| outs[i].round.tokens[1 + k] = @intCast(lane_drafts[k]);
+            }
         }
     } else {
         const raw_logits = if (raw_head)
@@ -1256,10 +1341,13 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
             if (kept > w_rows or kept > abi.max_round_tokens) return error.Inkling2DraftRound;
 
             sp.select(slot_ids[i]);
-            const lane_cap = @min(drafts, f.accept_cap);
+            const copy_lim: u32 = if (is_copy[i]) @intCast(given_slices[i].len) else drafts;
+            const lane_cap = @min(copy_lim, @min(drafts, f.accept_cap));
             const tested = @min(lane_cap, accepted + 1);
-            sp.group_hit = sp.group_hit * 0.92 + @as(f32, @floatFromInt(accepted));
-            sp.group_seen = sp.group_seen * 0.92 + @as(f32, @floatFromInt(tested));
+            if (tested > 0) {
+                sp.group_hit = sp.group_hit * 0.92 + @as(f32, @floatFromInt(accepted));
+                sp.group_seen = sp.group_seen * 0.92 + @as(f32, @floatFromInt(tested));
+            }
             paths[i] = chain[0..kept];
 
             outs[i].round = .{
