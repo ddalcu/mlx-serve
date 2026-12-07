@@ -132,13 +132,13 @@ pub const ConcPrefill = struct {
     }
 };
 
-var conc_prefill_levers: ?[3]bool = null;
+var conc_prefill_env_cached: ?[3]bool = null;
 
 /// The schedule this process runs. The levers are read once a process; a test build reads them at every call.
 pub fn concPrefill() ConcPrefill {
-    const levers = conc_prefill_levers orelse blk: {
+    const levers = conc_prefill_env_cached orelse blk: {
         const l = [3]bool{ env.notOff(.MLX_SERVE_CONC_PREFILL_FAST), env.notOff(.MLX_SERVE_CONC_PREFILL_DRAIN), env.notOff(.MLX_SERVE_CONC_PREFILL_KEEP_POOL) };
-        if (!@import("builtin").is_test) conc_prefill_levers = l;
+        if (!@import("builtin").is_test) conc_prefill_env_cached = l;
         break :blk l;
     };
     return .from(@import("../../mlx/device.zig").device().nax, prefillDecodeShare(), levers[0], levers[1], levers[2]);
