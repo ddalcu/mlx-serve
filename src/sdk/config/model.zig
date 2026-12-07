@@ -1371,11 +1371,6 @@ pub const ModelConfig = struct {
         return self.caps().long_ctx;
     }
 
-    /// `Caps.repeatable_prefill`: a repeatable prompt that does not fit waits, then is refused, at its pinned width.
-    pub fn repeatablePrefill(self: *const ModelConfig) bool {
-        return self.caps().repeatable_prefill;
-    }
-
     /// The keys a batched tick reads per slot: past the gather floor, QSA's indexer budget and its open block.
     pub fn batchedEffectiveKvLen(self: *const ModelConfig, kv: u32, gather_on: bool, gather_min_kv: u32) u32 {
         if (!gather_on) return kv;

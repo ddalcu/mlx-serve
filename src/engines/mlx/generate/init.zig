@@ -389,8 +389,6 @@ pub fn initWithOptions(
     // A `Caps.folds_prompt_tail` model forwards the loop's last chunk with the final span, and files the backoff
     // checkpoint from inside that forward.
     const fold_tail = xfm.foldsPromptTail();
-    // A `Caps.clears_pool_early` model clears the pool while the GPU finishes each prompt chunk.
-    const clear_pool_early = xfm.clearsPoolEarly();
     // Where the folded loop stopped (the loop's end); 0 = not folded.
     var folded_at: usize = 0;
     // Chunked vision prefill (issue #197): placeholder rows consumed by
@@ -636,12 +634,6 @@ pub fn initWithOptions(
                             _ = mlx.mlx_vector_array_append_value(eval_vec, ssm.ssm_state);
                         }
                     }
-                }
-                // A `Caps.clears_pool_early` model releases the pool's free buffers while the GPU finishes the chunk;
-                // the clear after the wait releases only what the chunk's last kernels freed.
-                if (clear_pool_early) {
-                    _ = mlx.mlx_async_eval(eval_vec);
-                    _ = mlx.mlx_clear_cache();
                 }
                 _ = mlx.mlx_eval(eval_vec);
             }

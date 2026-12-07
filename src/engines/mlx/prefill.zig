@@ -5,7 +5,6 @@ const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
 const gen_mod = @import("../../host/media_jobs/gen.zig");
-const pending_mod = @import("admission/pending.zig");
 const repro = @import("repro.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
@@ -515,11 +514,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     fits = cold_report.admitted;
                     publishHotCacheResidency(sch);
                 };
-                // A repeatable prompt keeps the width its model pinned: it waits for room, then is refused.
-                if (!fits and cfg.repeatablePrefill() and slot.sampling.repeats()) {
-                    log.info("[prefill] repeatable: {d} tokens wait up to {d} ms for room at width {d}\n", .{ slot.full_prompt.len, pending_mod.REPEATABLE_WAIT_MS, cfg.pinned_prefill_chunk });
-                    fits = pending_mod.waitForRoom(sch.io, &probe, Probe.call, pending_mod.REPEATABLE_WAIT_MS, pending_mod.REPEATABLE_POLL_MS);
-                }
                 if (!fits) {
                     log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
                     if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
@@ -562,9 +556,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // out of prefill_ns below (the decoding slots got the time).
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
-    // What this request's numerics read, and where another request moved them.
+    // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
-        .planned = req_prefill_chunk,
+        .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
         .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
         .repeats = slot.sampling.repeats(),

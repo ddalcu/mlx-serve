@@ -43,19 +43,14 @@ Memory bills + admission:
   (`--warmup-full`), before it is marked ready; work it does only while warming (a record of first launches) stops
   there. A table built before the hook loads (`ModelTable.min_size`) and is never called. Guard: `plugin load: the
   ready hook reaches the model once`.
-- **Two prompt-chunk caps a model asks for, honored on NAX only** (`dispatch.foldsPromptTail`, `clearsPoolEarly`):
-  `Caps.folds_prompt_tail` stops the chunk loop before its last chunk and forwards it with the tail span, the backoff
-  checkpoint filed from inside (`Forward.ssm_checkpoints`, `Run.prompt_checkpoints`): order class against a restore;
-  `Caps.clears_pool_early` releases the pool while the GPU finishes a chunk, the same kernels in the same order. A
-  parse cannot ask the device, so the engine adds the NAX check (M5, where both were measured); elsewhere it runs its
-  own chunks and clear. Guards: the two `plugin forward` proofs.
+- **A model may fold its prompt tail into the last chunk, on NAX only** (`Caps.folds_prompt_tail`, `foldsPromptTail`):
+  one forward files the backoff checkpoint from inside (`Forward.ssm_checkpoints`); a parse cannot ask the device, so
+  the engine adds the NAX check. Guards: `plugin forward: a model that folds`, `qwen3_5 served: a folded prompt tail`.
 - **Every request is re-billed against LIVE memory before prefill** (`slotHoldsForMemory`): no fit + company = back to `pending`; alone it proceeds. Guard: `tests/test_memory_pressure_4way.sh`.
 - **A held slot never holds back its batch, until it has waited `HELD_DRAIN_AFTER_NS`** (`prefillBatch`): only it returns to `pending` and the rest prefill; past the bound the rest go back with it so the live set drains (#1399). Guard: `tests/test_admission_held_batch.sh`.
 - **A generation's growth is billed to the KV reserve's HEADROOM, never the auto budget** (`glm5PrefillMemoryNeeded`): an omitted `max_tokens` is the rest of a 1M window, and pricing that answer refused a 431-token prompt at 43 GB beside 36 GB free.
 - **Siblings are billed against un-allocated promises and the plan leaves the OS an eighth of RAM** (`PromiseLedger`, 2 GB `SIBLING_MARGIN_BYTES`; `osReserveBytes` 2..8 GB, `--os-reserve-gib 0` / app toggle).
 - **A long prefill EVICTS the hot cache to be admitted, on the inference thread** (#353, `evictLruToAdmit`); refusals by NAME (`PrefillDoesNotFit` → 400); warm prompts bill via `WarmPrefix`; ONE `[admission]` line.
-- **A `repeatable_prefill` model's greedy or seeded prompt that does not fit waits for room at its static pin**
-  (`waitForRoom`, `REPEATABLE_WAIT_MS`), then is refused (`PrefillDoesNotFit`): another width moved a request's bytes.
 - **A prompt that does not fit UNLOADS idle resident models before it is refused** (`fitAfterUnloadingIdle`, LRU, never its own model): an image model idle beside GLM-5.3 held the memory an agent turn needed, and the 400 ended the agent's session. A load refused for memory does the same and retries (`loadAfterUnloadingIdle`): a plugin sizes its own caches from what is free, past the gate.
 - **A hot cache a revise cut by over a quarter unloads ONE idle media model before its model's next prefill**
   (`reclaimSqueezedCache`, `squeezed_from`); a media job that grew active memory re-checks the budgets, since a media
@@ -140,7 +135,7 @@ Attention + KV:
 - **KV growth is PROPORTIONAL** (`nextCapacity` +25%, floor one chunk, cap 8192) and stops at the context plus the widest verify (`limitGrowth`, set per request). `active` flat while phys climbs = the POOL (`/props` `memory.cache_bytes`).
 - **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail once nobody else decodes (`finishReturnsPool`: company would re-allocate it next tick).
 - **Every prompt logs one `[repro]` line** (`repro.zig`: `inputs=` the build, OS build, machine, pack and `MLX_` set; `plan=`
-  the pinned width, KV, sampling key, spec mode, solo rounds; `company=` where another request narrowed the width): equal
+  the pinned width, KV, sampling key, spec mode, solo rounds; `moved=` where live memory or company ran it narrower): equal
   digests with different bytes are a kernel's defect (an unwritten read or a race), never a decision.
 - **Hybrid-SSM prefix cache retains ~3.4× what it reports** (lever = ENTRY COUNT, `ramCappedPrefixCacheEntries`). SSM-checkpoint stride never sub-divides the chunk; dense hd-256 chunk cap 8192, MoE 4096.
 - **Hybrid prefix candidates rank by RESTORABLE SSM position** (`findBestRestorableMatch`). The always-on SSM snapshot sits `SSM_SNAPSHOT_BACKOFF` (30) tokens BEFORE prompt end.

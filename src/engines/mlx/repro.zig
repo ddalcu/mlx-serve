@@ -1,8 +1,8 @@
 //! A request's bytes are a function of R: the build, the OS build, the pack, the settings, the machine class and the
 //! request. `inputsDigest` hashes R's boot terms once a load (`ModelConfig.repro_inputs`); a `Plan` holds what this
-//! request's numerics read; the `[repro]` line prints both per request, plus the company events (other requests
-//! narrowing the width). Two runs with equal digests and no company event that give different bytes name a kernel
-//! that reads unwritten bytes or races (rule B), never a decision.
+//! request's numerics read; the `[repro]` line prints both per request, plus a `moved` event where the request ran at
+//! another width than its model's pin (live memory narrowed it, or other requests did). Two runs with equal digests
+//! and no `moved` event that give different bytes name a kernel that reads unwritten bytes or races, never a decision.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -82,7 +82,8 @@ fn mixIndex(io: std.Io, allocator: std.mem.Allocator, h: *std.hash.Fnv1a_64, pac
 }
 
 /// What this request's numerics read: the width its model pinned (`planned`) and the width it runs at (`width`, which
-/// company narrows), the KV scheme, the sampling that keys its draws, the spec mode and whether its rounds run alone.
+/// live memory or company narrows), the KV scheme, the sampling that keys its draws, the spec mode and whether its
+/// rounds run alone.
 pub const Plan = struct {
     planned: u32,
     width: u32,
@@ -94,7 +95,7 @@ pub const Plan = struct {
 
     pub const Spec = enum(u8) { off, pld, drafter, mtp, dflash };
 
-    /// The plan with its company event undone: the part that must equal across fresh servers.
+    /// The plan with its `moved` event undone: the part that must equal across fresh servers.
     pub fn digest(p: Plan) u64 {
         var h = std.hash.Fnv1a_64.init();
         h.update(std.mem.asBytes(&p.planned));
@@ -111,12 +112,12 @@ pub const Plan = struct {
     }
 };
 
-/// The `[repro]` line: `inputs=<R's boot terms> plan=<the plan>`, then a company event where another request moved
-/// the width.
+/// The `[repro]` line: `inputs=<R's boot terms> plan=<the plan>`, then a `moved` event where the request ran at another
+/// width than its pin.
 pub fn line(buf: []u8, inputs: u64, plan: Plan) []const u8 {
     var w = std.Io.Writer.fixed(buf);
     w.print("[repro] inputs={x:0>16} plan={x:0>16} width={d}", .{ inputs, plan.digest(), plan.planned }) catch return w.buffered();
-    if (plan.width != plan.planned) w.print(" company=width:{d}", .{plan.width}) catch {};
+    if (plan.width != plan.planned) w.print(" moved=width:{d}", .{plan.width}) catch {};
     return w.buffered();
 }
 
@@ -130,8 +131,8 @@ pub fn logLine(inputs: u64, plan: Plan) void {
 const testing = std.testing;
 
 // Bar: equal plans print equal digests; a decision that changes numerics (width, KV, seed, spec, rounds) changes the
-// digest, and another request narrowing the width is a company event that leaves it.
-test "repro: the plan digest follows the request's numerics, never its company" {
+// digest, and a run at another width than the pin is a `moved` event that leaves it.
+test "repro: the plan digest follows the request's numerics, and a width off the pin is a moved event" {
     const base = Plan{ .planned = 8192, .width = 8192, .kv_bits = 16, .repeats = true, .seed = 7, .spec = .off, .solo_rounds = false };
     try testing.expectEqual(base.digest(), (Plan{ .planned = 8192, .width = 8192, .kv_bits = 16, .repeats = true, .seed = 7, .spec = .off, .solo_rounds = false }).digest());
     var narrowed = base;
@@ -147,6 +148,6 @@ test "repro: the plan digest follows the request's numerics, never its company" 
     }) |other| try testing.expect(other.digest() != base.digest());
 
     var buf: [160]u8 = undefined;
-    try testing.expect(std.mem.indexOf(u8, line(&buf, 0xab, base), "company") == null);
-    try testing.expect(std.mem.endsWith(u8, line(&buf, 0xab, narrowed), " width=8192 company=width:2048"));
+    try testing.expect(std.mem.indexOf(u8, line(&buf, 0xab, base), "moved") == null);
+    try testing.expect(std.mem.endsWith(u8, line(&buf, 0xab, narrowed), " width=8192 moved=width:2048"));
 }

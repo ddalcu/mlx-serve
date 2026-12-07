@@ -845,26 +845,6 @@ test "plugin forward: a model that folds its prompt tail forwards the last chunk
     }
 }
 
-// Bar: a model that clears the pool early at a prompt chunk's boundary (`Caps.clears_pool_early`, honoured on NAX)
-// decodes the bytes it decodes without the cap: the same kernels run in the same order, only the pool's release moves.
-test "plugin forward: a model that clears the pool early at a prompt chunk decodes the same tokens" {
-    var b: Served = undefined;
-    try b.open(.{}, 0x5a1a);
-    defer b.close();
-    var tok: Tokenizer = undefined; // never read by the Generator
-    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 2, 14 };
-    var got: [2][6]u32 = undefined;
-    for ([_]bool{ false, true }, &got) |early, *out| {
-        b.xfm.config.plugin.?.parsed.caps.clears_pool_early = early;
-        try testing.expectEqual(early and @import("../transformer.zig").verifyQmmNaxAvailable(), b.xfm.clearsPoolEarly());
-        try b.xfm.resetCache();
-        var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), testing.allocator, &b.xfm, &tok, &prompt, out.len, .{ .temperature = 0.0 }, &.{}, .{ .skip_lazy_preforward = true });
-        defer gen.deinit(testing.allocator);
-        for (out) |*x| x.* = (try gen.next(testing.allocator)).?;
-    }
-    try testing.expectEqualSlices(u32, &got[0], &got[1]);
-}
-
 // Bar: the load tells a model with a ready hook once (`driver.ready`), with its own model pointer; a table built before
 // the hook, or without one, is never called.
 test "plugin load: the ready hook reaches the model once, and a table without it is skipped" {
