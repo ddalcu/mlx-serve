@@ -4413,10 +4413,15 @@ pub fn register(set: *kc.Set) !void {
             .depth = depthK,
             .ops = 16,
             .out = arm[1],
-            .replaces = "engramGateOps (the op chain)",
+            .replaces = if (arm[0] == .bfloat16) "engramGateOps (the op chain)" else null,
             .known = engram_known,
             .served = engram_served,
-            .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "bit-equal to the op chain's MLX row sums (gate 3); random rows, not a stress" },
+            .sums = .{
+                .f16 = 0,
+                .bf16 = 0,
+                .exact = false,
+                .why = if (arm[0] == .bfloat16) "bit-equal to the op chain's MLX row sums (gate 3); random rows, not a stress" else "simd_sum over 32-lane strided reductions",
+            },
         });
         try kit.add(set, EngramAbl, &engram_abl_l, .{ .xdt = arm[0] }, .{
             .name = "dsv41 engram_abl (gated write + value ablation, " ++ arm[2] ++ ")",
