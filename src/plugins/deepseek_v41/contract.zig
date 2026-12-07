@@ -2643,7 +2643,10 @@ const EngramAbl = struct {
                     const vp = bf(v[c] - ds * dir[c]);
                     const i = (l * HC + j) * D + c;
                     out[i] = h[c] + gs.g * vp;
-                    mag[i] = @abs(vp) * gs.g * (1 - gs.g) * @abs(gs.s) * gs.rel + @abs(gs.g) * (vm * @abs(strength) * @abs(dir[c]) + @abs(vp) * 0x1p-7 + @abs(vp)) * 16 * u / spec.gamma(@floatFromInt(D), u);
+                    const g_err = @abs(vp) * gs.g * (1 - gs.g) * @abs(gs.s) * gs.rel;
+                    const abl_err = @abs(gs.g) * (vm * @abs(strength) * @abs(dir[c]) + @abs(vp)) * 16 * u / spec.gamma(@floatFromInt(D), u);
+                    const bf_flip = @abs(gs.g * vp) * 0x1p-7 / spec.gamma(@floatFromInt(D), u);
+                    mag[i] = g_err + abl_err + bf_flip;
                 }
             }
         }
