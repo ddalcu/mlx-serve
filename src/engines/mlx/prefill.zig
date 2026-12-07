@@ -46,6 +46,9 @@ const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
 
+/// The schedule line is logged once a process, at the first prompt that runs it.
+var conc_logged = false;
+
 /// Whether a prompt's sliding rings are snapshotted at its end (`KVCache.ringTail`): only a RAM hot-cache entry of the
 /// slot's own commits it. Everywhere else the snapshot's copies and its eval are thrown away at the request's end.
 pub fn shouldCaptureRingTail(has_cache: bool, ram_enabled: bool, max_entries: u32, has_module_binding: bool, cache_variant: u64) bool {
@@ -565,6 +568,13 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const conc = concPrefill();
     // A media job's pass and a prompt nested at a boundary leave the pool as they found it.
     const keep_pool = conc.keep_pool and !sch.in_yield_pass and sch.boundary_depth == 0;
+    if (!conc_logged) {
+        var words: [32]u8 = undefined;
+        if (conc.engaged(&words)) |w| {
+            conc_logged = true;
+            log.info("[conc] concurrent-prompt schedule engaged: {s} (NAX, decode share 0)\n", .{w});
+        }
+    }
     // Set before the forward: a prompt that fails after its last chunk still leaves the pool to the next clear point.
     if (keep_pool) sch.deferred_pool_dirty = true;
     var write_through_ctx = WriteThroughCtx{ .slot = slot };

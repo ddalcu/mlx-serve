@@ -130,6 +130,17 @@ pub const ConcPrefill = struct {
         if (!nax or share > 0) return .{};
         return .{ .fast = fast_on, .drain = drain_on, .keep_pool = fast_on and keep_pool_on };
     }
+
+    /// The parts that engage, as the words of the load's one schedule line; null on the stock schedule.
+    pub fn engaged(self: ConcPrefill, buf: []u8) ?[]const u8 {
+        if (!self.fast and !self.drain and !self.keep_pool) return null;
+        const s = std.fmt.bufPrint(buf, "{s}{s}{s}", .{
+            if (self.fast) "fast " else "",
+            if (self.drain) "drain " else "",
+            if (self.keep_pool) "keep_pool " else "",
+        }) catch return null;
+        return s[0 .. s.len - 1];
+    }
 };
 
 var conc_prefill_env_cached: ?[3]bool = null;
@@ -1220,4 +1231,12 @@ test "concPrefill: the device record decides, and a Mac without NAX keeps the st
     try testing.expectEqual(ConcPrefill{ .fast = true, .drain = true, .keep_pool = true }, concPrefill());
     scheduler_mod.prefill_decode_share = DEFAULT_DECODE_SHARE;
     try testing.expectEqual(ConcPrefill{}, concPrefill());
+}
+
+test "ConcPrefill.engaged: names the parts that engage, nothing on the stock schedule" {
+    var buf: [64]u8 = undefined;
+    try testing.expect((ConcPrefill{}).engaged(&buf) == null);
+    try testing.expectEqualStrings("fast drain keep_pool", (ConcPrefill{ .fast = true, .drain = true, .keep_pool = true }).engaged(&buf).?);
+    try testing.expectEqualStrings("drain", (ConcPrefill{ .drain = true }).engaged(&buf).?);
+    try testing.expectEqualStrings("fast keep_pool", (ConcPrefill{ .fast = true, .keep_pool = true }).engaged(&buf).?);
 }
