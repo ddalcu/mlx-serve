@@ -156,6 +156,7 @@ test {
     _ = @import("host/api/request_options.zig");
     _ = @import("host/api/schema_check.zig");
     _ = @import("sdk/util/err_name.zig");
+    _ = @import("sdk/util/startup_work.zig");
     _ = @import("sdk/request/request.zig");
     _ = @import("sdk/spec/dflash_contract.zig");
     _ = @import("host/engines/prompt.zig");
