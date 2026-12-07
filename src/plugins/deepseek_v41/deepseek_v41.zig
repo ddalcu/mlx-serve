@@ -6520,7 +6520,10 @@ fn spIndexSpansGrouped(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *
             } else {
                 const flat = try gsc.reshape(try gsc.slice(stacked, 1, off, off + sr), &.{ ci(tp_size * sr), ci(k_top) });
                 var span_picks = try gsc.slice(flat, 0, 0, rows_k);
-                if (kk < k_top) span_picks = try gsc.slice(span_picks, 1, 0, kk);
+                if (kk < k_top) {
+                    var c = mlx.mlx_array_new();
+                    span_picks = try gsc.res(mlx.mlx_contiguous(&c, try gsc.slice(span_picks, 1, 0, kk), false, gsc.s), &c);
+                }
                 hold(&sp.topks[k], span_picks);
             }
             off += sr;
