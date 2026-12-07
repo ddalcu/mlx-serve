@@ -1013,6 +1013,8 @@ pub const Prefetch = struct {
 };
 
 /// The most rows read a row a GCD work item (`Table.read`).
+const GCD_ROWS = 512;
+
 /// 11-bit LSD radix sort ascending on the upper bits starting at `start_shift` (stable for lower bits).
 fn radixSortAsc(comptime T: type, comptime start_shift: u7, gpa: std.mem.Allocator, items: []T) void {
     if (items.len < 256) return std.mem.sort(T, items, {}, std.sort.asc(T));
@@ -1044,8 +1046,6 @@ fn radixSortAsc(comptime T: type, comptime start_shift: u7, gpa: std.mem.Allocat
     }
     if (src.ptr != items.ptr) @memcpy(items, src);
 }
-
-const GCD_ROWS = 512;
 const qos_user_initiated: isize = 0x19;
 extern "c" fn dispatch_get_global_queue(identifier: isize, flags: usize) ?*anyopaque;
 extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;

@@ -2511,6 +2511,29 @@ fn rowThreads(n: usize) usize {
     return @min(1024, ((n + 3) / 4 + 31) / 32 * 32);
 }
 
+fn engramGateStep(h: []const f64, key: []const f64, qk: []const f64, cst: []const f64, t: []f64, sum: Sum) struct { g: f64, s: f64, rel: f64 } {
+    const D = h.len;
+    var dm: f64 = 0;
+    for (0..D) |c| {
+        t[c] = h[c] * h[c];
+        t[D + c] = key[c] * key[c];
+        t[2 * D + c] = spec.roundTo(.f32, h[c] * qk[c]) * key[c];
+        dm += @abs(t[2 * D + c]);
+    }
+    const sh = sum.of(t[0..D]);
+    const sk = sum.of(t[D .. 2 * D]);
+    const sd = sum.of(t[2 * D .. 3 * D]);
+    const dot = sd * (1 / @sqrt(sh * cst[0] + cst[1])) * (1 / @sqrt(sk * cst[0] + cst[1])) * cst[2];
+    const ad = @abs(dot);
+    const mg = @sqrt(if (std.math.isNan(ad) or ad > 1e-6) ad else 1e-6);
+    const s = if (dot < 0) -mg else mg;
+    const y = 1 / (1 + @exp(@abs(s)));
+    const g = if (s < 0) y else 1 - y;
+    // The gate's slope times the dot's relative error (its terms over its value, the norms' halves).
+    const rel = if (@abs(sd) > 0) @min(dm / @abs(sd) + 2, 1e6) else 1e6;
+    return .{ .g = g, .s = s, .rel = rel };
+}
+
 const Engram = struct {
     pub const Params = struct { xdt: mlx.mlx_dtype = act };
 
@@ -2554,28 +2577,11 @@ const Engram = struct {
             const h = k.in(0)[(l * HC + j) * D ..][0..D];
             const key = k.in(1)[l * (HC + 1) * D + j * D ..][0..D];
             const v = k.in(1)[l * (HC + 1) * D + HC * D ..][0..D];
-            var dm: f64 = 0;
-            for (0..D) |c| {
-                t[c] = h[c] * h[c];
-                t[D + c] = key[c] * key[c];
-                t[2 * D + c] = spec.roundTo(.f32, h[c] * k.in(2)[j * D + c]) * key[c];
-                dm += @abs(t[2 * D + c]);
-            }
-            const sh = sum.of(t[0..D]);
-            const sk = sum.of(t[D .. 2 * D]);
-            const sd = sum.of(t[2 * D ..]);
-            const dot = sd * (1 / @sqrt(sh * cst[0] + cst[1])) * (1 / @sqrt(sk * cst[0] + cst[1])) * cst[2];
-            const ad = @abs(dot);
-            const mg = @sqrt(if (std.math.isNan(ad) or ad > 1e-6) ad else 1e-6);
-            const s = if (dot < 0) -mg else mg;
-            const y = 1 / (1 + @exp(@abs(s)));
-            const g = if (s < 0) y else 1 - y;
-            // The gate's slope times the dot's relative error (its terms over its value, the norms' halves).
-            const rel = if (@abs(sd) > 0) @min(dm / @abs(sd) + 2, 1e6) else 1e6;
+            const gs = engramGateStep(h, key, k.in(2)[j * D ..][0..D], cst, t, sum);
             for (0..D) |c| {
                 const i = (l * HC + j) * D + c;
-                out[i] = h[c] + g * v[c];
-                mag[i] = @abs(v[c]) * g * (1 - g) * @abs(s) * rel + @abs(g * v[c]) * 16 * u / spec.gamma(@floatFromInt(D), u);
+                out[i] = h[c] + gs.g * v[c];
+                mag[i] = @abs(v[c]) * gs.g * (1 - gs.g) * @abs(gs.s) * gs.rel + @abs(gs.g * v[c]) * 16 * u / spec.gamma(@floatFromInt(D), u);
             }
         };
     }
@@ -2632,28 +2638,12 @@ const EngramAbl = struct {
             for (0..HC) |j| {
                 const h = k.in(0)[(l * HC + j) * D ..][0..D];
                 const key = k.in(1)[l * (HC + 1) * D + j * D ..][0..D];
-                var dm: f64 = 0;
-                for (0..D) |c| {
-                    t[c] = h[c] * h[c];
-                    t[D + c] = key[c] * key[c];
-                    t[2 * D + c] = spec.roundTo(.f32, h[c] * k.in(2)[j * D + c]) * key[c];
-                    dm += @abs(t[2 * D + c]);
-                }
-                const sh = sum.of(t[0..D]);
-                const sk = sum.of(t[D .. 2 * D]);
-                const sd = sum.of(t[2 * D .. 3 * D]);
-                const dot = sd * (1 / @sqrt(sh * cst[0] + cst[1])) * (1 / @sqrt(sk * cst[0] + cst[1])) * cst[2];
-                const ad = @abs(dot);
-                const mg = @sqrt(if (std.math.isNan(ad) or ad > 1e-6) ad else 1e-6);
-                const s = if (dot < 0) -mg else mg;
-                const y = 1 / (1 + @exp(@abs(s)));
-                const g = if (s < 0) y else 1 - y;
-                const rel = if (@abs(sd) > 0) @min(dm / @abs(sd) + 2, 1e6) else 1e6;
+                const gs = engramGateStep(h, key, k.in(2)[j * D ..][0..D], cst, t[0 .. 3 * D], sum);
                 for (0..D) |c| {
                     const vp = v[c] - ds * dir[c];
                     const i = (l * HC + j) * D + c;
-                    out[i] = h[c] + g * vp;
-                    mag[i] = @abs(vp) * g * (1 - g) * @abs(s) * rel + @abs(g) * (vm * @abs(strength) * @abs(dir[c]) + @abs(vp)) * 16 * u / spec.gamma(@floatFromInt(D), u);
+                    out[i] = h[c] + gs.g * vp;
+                    mag[i] = @abs(vp) * gs.g * (1 - gs.g) * @abs(gs.s) * gs.rel + @abs(gs.g) * (vm * @abs(strength) * @abs(dir[c]) + @abs(vp)) * 16 * u / spec.gamma(@floatFromInt(D), u);
                 }
             }
         }
@@ -4408,48 +4398,29 @@ pub fn register(set: *kc.Set) !void {
         .{ .rows = 2, .n = HC, .k = 259 },
     };
     const engram_known: spec.Known = .{ .gate = .limits, .finding = "at the release's 5120 wide rows it launches MLX's row-sum thread count, 1024, and M1/M2 compile it for 928 with no probe: a decode-width Engram write fails on M1/M2 (the op chain past region_rows does not)" };
-    try kit.add(set, Engram, &engram_l, .{}, .{
-        .name = "dsv41 engram (gated write, bf16)",
-        .accum = .f32,
-        .depth = depthK,
-        .ops = 16,
-        .out = .bf16,
-        .replaces = "engramGateOps (the op chain)",
-        .known = engram_known,
-        .served = engram_served,
-        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "bit-equal to the op chain's MLX row sums (gate 3); random rows, not a stress" },
-    });
-    try kit.add(set, Engram, &engram_l, .{ .xdt = .float32 }, .{
-        .name = "dsv41 engram (gated write, f32)",
-        .accum = .f32,
-        .depth = depthK,
-        .ops = 16,
-        .out = .f32,
-        .replaces = "engramGateOps (the op chain)",
-        .known = engram_known,
-        .served = engram_served,
-        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "bit-equal to the op chain's MLX row sums (gate 3); random rows, not a stress" },
-    });
-    try kit.add(set, EngramAbl, &engram_abl_l, .{}, .{
-        .name = "dsv41 engram_abl (gated write + value ablation, bf16)",
-        .accum = .f32,
-        .depth = depthK,
-        .ops = 20,
-        .out = .bf16,
-        .known = engram_known,
-        .served = engram_served,
-        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "simd_sum over 32-lane strided reductions" },
-    });
-    try kit.add(set, EngramAbl, &engram_abl_l, .{ .xdt = .float32 }, .{
-        .name = "dsv41 engram_abl (gated write + value ablation, f32)",
-        .accum = .f32,
-        .depth = depthK,
-        .ops = 20,
-        .out = .f32,
-        .known = engram_known,
-        .served = engram_served,
-        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "simd_sum over 32-lane strided reductions" },
-    });
+    inline for (.{ .{ mlx.mlx_dtype.bfloat16, spec.Elem.bf16, "bf16" }, .{ mlx.mlx_dtype.float32, spec.Elem.f32, "f32" } }) |arm| {
+        try kit.add(set, Engram, &engram_l, .{ .xdt = arm[0] }, .{
+            .name = "dsv41 engram (gated write, " ++ arm[2] ++ ")",
+            .accum = .f32,
+            .depth = depthK,
+            .ops = 16,
+            .out = arm[1],
+            .replaces = "engramGateOps (the op chain)",
+            .known = engram_known,
+            .served = engram_served,
+            .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "bit-equal to the op chain's MLX row sums (gate 3); random rows, not a stress" },
+        });
+        try kit.add(set, EngramAbl, &engram_abl_l, .{ .xdt = arm[0] }, .{
+            .name = "dsv41 engram_abl (gated write + value ablation, " ++ arm[2] ++ ")",
+            .accum = .f32,
+            .depth = depthK,
+            .ops = 20,
+            .out = arm[1],
+            .known = engram_known,
+            .served = engram_served,
+            .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "simd_sum over 32-lane strided reductions" },
+        });
+    }
     const attn_nan: spec.Nan = .{ .stated = "classes as float64 gives them; outputs within the intervals of the online softmax's roundings" };
     const split_nan: spec.Nan = .{ .stated = "a split whose weights go NaN reports max -inf and sum 0 (Metal's max and den > 0 drop the NaN) and a NaN partial output, which the merge propagates; else classes as float64 gives them" };
     try kit.add(set, AttnDec, &dec_l, .{ .rd = RD }, .{

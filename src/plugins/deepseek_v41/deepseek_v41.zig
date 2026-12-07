@@ -4889,13 +4889,12 @@ fn routedOutside(sc: *Scope, m: *const Dsv41Model, e: *const [3]outside.Weight, 
 /// sigmoid of the signed sqrt of a per-copy normalized stream-key dot.
 /// Under an ablation the value loses the pass's direction first (`abl.ablateValue`).
 pub fn engramApply(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, x: A, rows: A) !A {
-    if (m.ablation) |ab| if (mlx.streamIsGpu(sc.s)) {
-        const kv = try engramWkv(sc, e, try sc.astype(rows, m.act));
-        return engramGateAbl(sc, m, e.qk, x, kv, ab);
-    };
-    const kv = try abl.ablateValue(sc, m, try engramWkv(sc, e, try sc.astype(rows, m.act)));
-    if (mlx.streamIsGpu(sc.s)) return engramGate(sc, m, e.qk, x, kv);
-    return engramGateOps(sc, m, e.qk, x, kv);
+    const kv = try engramWkv(sc, e, try sc.astype(rows, m.act));
+    if (mlx.streamIsGpu(sc.s)) {
+        if (m.ablation) |ab| return engramGateAbl(sc, m, e.qk, x, kv, ab);
+        return engramGate(sc, m, e.qk, x, kv);
+    }
+    return engramGateOps(sc, m, e.qk, x, try abl.ablateValue(sc, m, kv));
 }
 
 /// `engramApply` over each row on its own, as the plain step at the row's position projects it (`Exact.engram`).
