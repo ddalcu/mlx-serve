@@ -63,7 +63,7 @@ pub fn spAutoActive(tp_size: usize, p0: usize, span: usize, region_rows: usize, 
 /// candidate keys instead of all `nb` keys.
 pub fn gatherWideOn(nb: usize, bs: usize, kb: usize, topk: usize) bool {
     if (bs == 0 or kb == 0) return false;
-    return nb > (3 * kb * bs) / 2 and (kb -| 1) * bs >= topk;
+    return @as(u128, nb) * 2 > @as(u128, 3) * kb * bs and @as(u128, kb - 1) * bs >= topk;
 }
 
 // ── tests ──
@@ -240,4 +240,5 @@ test "idx_group: TP row shards partition every row once with identical padded sh
     try testing.expect(gatherWideOn(65536, 8, 2048, 512));
     try testing.expect(!gatherWideOn(65536, 8, 64, 512));
     try testing.expect(!gatherWideOn(65536, 0, 2048, 512));
+    try testing.expect(!gatherWideOn(100, std.math.maxInt(u32), std.math.maxInt(u32), 512));
 }

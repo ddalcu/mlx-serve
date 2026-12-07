@@ -42,9 +42,9 @@ for (int it = 0; it < it_n; ++it) {
   bool vis = false;
   if (n_lane < NC) {
     const int blk = blocks[size_t(l) * KB + n_lane / BS];
-    const int raw_k = blk >= 0 ? blk * BS + n_lane % BS : 0;
-    vis = blk >= 0 && raw_k < seen && raw_k < nb;
-    mykey = vis ? raw_k : 0;
+    const int64_t raw_k = blk >= 0 ? int64_t(blk) * BS + (n_lane % BS) : -1;
+    vis = raw_k >= 0 && raw_k < seen && raw_k < nb;
+    mykey = vis ? int(raw_k) : 0;
   }
   const uint vis_mask = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(vis)));
   if (vis_mask == 0u) {

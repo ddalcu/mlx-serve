@@ -3611,12 +3611,18 @@ pub fn attnWide(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, keys_w: A, wp: 
 
 /// Whether `indexScores` will take `indexScoresWideNax` for `(m, s, q, keys)` (release `IH=32, IHD=128`, bf16 keys).
 pub fn useIndexNaxWide(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A) bool {
-    return m.idx_nax_wide_kernel != null and mlx.streamIsGpu(s) and dim(q, 0) > region_rows and dim(keys, 0) > 0 and mlx.mlx_array_dtype(keys) == .bfloat16 and dim(q, 1) == 32 and dim(q, 2) == 128;
+    return m.idx_nax_wide_kernel != null and mlx.streamIsGpu(s) and
+        mlx.getShape(q).len == 3 and mlx.getShape(keys).len == 2 and
+        dim(q, 0) > region_rows and dim(keys, 0) > 0 and dim(keys, 1) == 128 and
+        mlx.mlx_array_dtype(keys) == .bfloat16 and dim(q, 1) == 32 and dim(q, 2) == 128;
 }
 
 /// Whether wide prefill uses `indexScoresWideGatherNax` over candidate `blocks` (`IH=32, IHD=128`, bf16 keys).
 pub fn useIndexNaxWideGather(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A, bs: usize, kb: usize) bool {
-    return m.idx_nax_wide_gather_kernel != null and mlx.streamIsGpu(s) and dim(q, 0) > region_rows and dim(keys, 0) > 0 and bs > 0 and kb > 0 and mlx.mlx_array_dtype(keys) == .bfloat16 and dim(q, 1) == 32 and dim(q, 2) == 128;
+    return m.idx_nax_wide_gather_kernel != null and mlx.streamIsGpu(s) and
+        mlx.getShape(q).len == 3 and mlx.getShape(keys).len == 2 and
+        dim(q, 0) > region_rows and dim(keys, 0) > 0 and dim(keys, 1) == 128 and
+        bs > 0 and kb > 0 and mlx.mlx_array_dtype(keys) == .bfloat16 and dim(q, 1) == 32 and dim(q, 2) == 128;
 }
 
 /// Whether `indexScores` will take `indexScoresNax` for `(m, s, q, keys)`.
@@ -3690,6 +3696,7 @@ pub fn idxNaxWideGatherGeom(L: usize, nc: usize) struct { it: usize, gx: usize, 
 
 pub fn indexScoresWideGatherNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize, blocks: A, bs: usize) !A {
     const L = dim(q, 0);
+    if (mlx.getShape(q).len != 3 or mlx.getShape(keys).len != 2 or dim(keys, 1) != 128 or mlx.getShape(blocks).len != 2 or dim(blocks, 0) != L) return error.Dsv41CandidateIds;
     const nc = dim(blocks, 1) * bs;
     const geom = idxNaxWideGatherGeom(L, nc);
     const meta = try sc.ints(&.{ @intCast(p0), @intCast(ratio), @intCast(geom.it) }, &.{3});
@@ -4170,6 +4177,7 @@ fn indexerQWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A,
 
     // Later index layers with compact int32 candidate block IDs score only the candidate blocks directly.
     if (cand_src >= 0 and li > @as(usize, @intCast(cand_src)) and sh.cand.ctx != null and mlx.mlx_array_dtype(sh.cand) == .int32) {
+        if (mlx.getShape(sh.cand).len != 2 or dim(sh.cand, 0) != L) return error.Dsv41CandidateIds;
         const ckb = dim(sh.cand, 1);
         if (!useIndexNaxWideGather(m, sc.s, q, keys, bs, ckb)) return error.Dsv41CandidateIds;
         const g_scores = try indexScoresWideGatherNax(sc, m, q, keys, w, wscale, p0, r, sh.cand, bs);
@@ -6512,15 +6520,13 @@ fn spIndexSpans(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const S
             }
             off += sr;
         }
-        if (g_end < n_spans) {
-            var ig_ev: std.ArrayList(A) = .empty;
-            defer ig_ev.deinit(gpa);
-            for (g_start..g_end) |k| {
-                if (sp.topks[k].ctx != null) try ig_ev.append(gpa, sp.topks[k]);
-                if (sp.cands[k].ctx != null) try ig_ev.append(gpa, sp.cands[k]);
-            }
-            try evalAll(ig_ev.items);
+        var ig_ev: std.ArrayList(A) = .empty;
+        defer ig_ev.deinit(gpa);
+        for (g_start..g_end) |k| {
+            if (sp.topks[k].ctx != null) try ig_ev.append(gpa, sp.topks[k]);
+            if (sp.cands[k].ctx != null) try ig_ev.append(gpa, sp.cands[k]);
         }
+        try evalAll(ig_ev.items);
         g_start = g_end;
     }
 }
@@ -9825,6 +9831,21 @@ test "dsv41 index_nax_wide: wide NAX scorer and candidate-block gather match idx
         }
     }
 
+    // Overflowing positive block IDs must score -inf (never wrap to negative or 0) and mismatched blocks fail closed.
+    {
+        const ov_in = try randIdxInputs(&sc, key, 17, 64, 32, 128, .bfloat16, true);
+        var ov_blk: [17 * 2]i32 = undefined;
+        for (0..17) |r| {
+            ov_blk[r * 2] = 0x1FFFFFFF;
+            ov_blk[r * 2 + 1] = 0x20000000;
+        }
+        const ov_got = try hostF32(try indexScoresWideGatherNax(&sc, &m, ov_in.q, ov_in.keys, ov_in.w, ws, 50, 1, try sc.ints(&ov_blk, &.{ 17, 2 }), bs));
+        defer gpa.free(ov_got);
+        for (ov_got) |v| try testing.expectEqual(-std.math.inf(f32), v);
+        const bad_blocks = try sc.ints(ov_blk[0..16], &.{ 8, 2 });
+        try testing.expectError(error.Dsv41CandidateIds, indexScoresWideGatherNax(&sc, &m, ov_in.q, ov_in.keys, ov_in.w, ws, 50, 1, bad_blocks, bs));
+    }
+
     // Non-release shapes and f16 keep idx_nax; float32 keeps idx_tile; narrow L keeps idx_score.
     const f16_in = try randIdxInputs(&sc, key, 20, 100, 32, 128, .float16, false);
     try testing.expect(!useIndexNaxWide(&m, sc.s, f16_in.q, f16_in.keys));
@@ -9834,6 +9855,7 @@ test "dsv41 index_nax_wide: wide NAX scorer and candidate-block gather match idx
     try testing.expect(useIndexNax(&m, sc.s, small_in.q, small_in.keys));
     const narrow_in = try randIdxInputs(&sc, key, region_rows, 100, 32, 128, .bfloat16, false);
     try testing.expect(!useIndexNaxWide(&m, sc.s, narrow_in.q, narrow_in.keys));
+    try testing.expect(!useIndexNaxWide(&m, sc.s, f16_in.q, try sc.zeros(&.{ 100, 64 }, .bfloat16)));
 }
 
 test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across tp sizes 2, 3, 4 and odd L" {
