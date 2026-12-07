@@ -60,16 +60,14 @@ if constexpr (GLOBAL) {
 }
 const float sct[2] = {sc * tau[0], sc * tau[1]};
 const float bt[2] = {LOG2E * tau[0], LOG2E * tau[1]};
-float m[2], den[2];
-if constexpr (FIRST) {
-#pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < Oc.get_capacity(); i++) Oc[i] = 0;
-    // Each row's softmax starts from its sink logit: sum 1, output 0, the sink's value being zero.
-    m[0] = float(sinks[(oka ? ra : 0) * sinks_strides[1] + head * sinks_strides[2]]) * LOG2E;
-    m[1] = float(sinks[(okb ? rb : 0) * sinks_strides[1] + head * sinks_strides[2]]) * LOG2E;
-    den[0] = 1.0f;
-    den[1] = 1.0f;
-} else {
+// Each row's softmax starts from its sink logit: sum 1, output 0, the sink's value being zero.
+float m[2] = {
+    float(sinks[(oka ? ra : 0) * sinks_strides[1] + head * sinks_strides[2]]) * LOG2E,
+    float(sinks[(okb ? rb : 0) * sinks_strides[1] + head * sinks_strides[2]]) * LOG2E,
+};
+float den[2] = {1.0f, 1.0f};
+#if MULTI
+if constexpr (!FIRST) {
     ftensor tSOin((device float*)SO_IN + size_t(head) * L * D, ext(D, L), strides{1, D});
     if (qfull) Oc.load(tSOin.template slice<D, 16>(0, row0)); else Oc.load(tSOin.slice(0, row0));
     const size_t sbase = size_t(head) * L * 2;
@@ -77,18 +75,29 @@ if constexpr (FIRST) {
     den[0] = SML_IN[sbase + size_t(oka ? ra : 0) * 2 + 1];
     m[1] = SML_IN[sbase + size_t(okb ? rb : 0) * 2];
     den[1] = SML_IN[sbase + size_t(okb ? rb : 0) * 2 + 1];
+} else {
+#endif
+#pragma clang loop unroll(full)
+for (uint16_t i = 0; i < Oc.get_capacity(); i++) Oc[i] = 0;
+#if MULTI
 }
+#endif
 
 const int d0 = S - L + row0;
 const int d_last = S - L + metal::min(row0 + 16, L) - 1;
+#if MULTI
 const int pass_beg = sizes[4];
 const int pass_end = metal::min(d_last + 1, sizes[5]);
 int k0 = WINDOW > 0 ? metal::max(0, d0 - WINDOW + 1) / BK * BK : 0;
 k0 = metal::max(k0, pass_beg);
+#else
+const int pass_end = d_last + 1;
+int k0 = WINDOW > 0 ? metal::max(0, d0 - WINDOW + 1) / BK * BK : 0;
+#endif
 
 // 1. Plain loop (global layers past distance R): always full, unmasked, zero relative bias.
 if constexpr (WINDOW == 0) {
-    const int k_plain_lim = metal::min(d0 - R, pass_end) - BK;
+    const int k_plain_lim = metal::min(d0 - R + 1, pass_end) - BK;
     for (; k0 <= k_plain_lim; k0 += BK) {
         auto Sc = qk.template get_destination_cooperative_tensor<qct_t, kslice_t, float>();
 #pragma clang loop unroll(full)
@@ -155,7 +164,11 @@ if (k0 < pass_end) {
             const int h = (i / 4) % 2;
             const int col = k0 + (i / 8) * 16 + fn + i % 4;
             const int dist = (h ? dgb : dga) - col;
-            const bool ok = (h ? okb : oka) && col < pass_end && dist >= 0 && (WINDOW == 0 || dist < WINDOW);
+#if MULTI
+            const bool ok = (h ? okb : oka) && (LAST || col < pass_end) && dist >= 0 && (WINDOW == 0 || dist < WINDOW);
+#else
+            const bool ok = (h ? okb : oka) && dist >= 0 && (WINDOW == 0 || dist < WINDOW);
+#endif
             float e = -INFINITY;
             if (ok) {
                 e = Sc[i] * sct[h];
@@ -205,6 +218,7 @@ if (k0 < pass_end) {
     }
 }
 
+#if MULTI
 if constexpr (!LAST) {
     ftensor tSOout((device float*)SO_OUT + size_t(head) * L * D, ext(D, L), strides{1, D});
     if (qfull) Oc.store(tSOout.template slice<D, 16>(0, row0)); else Oc.store(tSOout.slice(0, row0));
@@ -213,28 +227,30 @@ if constexpr (!LAST) {
         if (oka) { sml[size_t(ra) * 2] = m[0]; sml[size_t(ra) * 2 + 1] = den[0]; }
         if (okb) { sml[size_t(rb) * 2] = m[1]; sml[size_t(rb) * 2 + 1] = den[1]; }
     }
-} else {
-    const float inv[2] = {1.0f / den[0], 1.0f / den[1]};
-    auto Oh = pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<pct_t>, vslice_t, T>();
-    if constexpr (GATED == 2) {
-        dtensor tG((device T*)GATE + head * D, ext(D, L), strides{1, int(GATE_strides[1])});
-        auto Gc = pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<pct_t>, vslice_t, T>();
-        if (qfull) Gc.load(tG.template slice<D, 16>(0, row0)); else Gc.load(tG.slice(0, row0));
-#pragma clang loop unroll(full)
-        for (int i = 0; i < D / 2; i++) {
-            const float g = 1.0f / (1.0f + fast::exp(-float(Gc[i])));
-            Oh[i] = T(float(T(Oc[i] * inv[(i / 4) % 2])) * g);
-        }
-    } else if constexpr (GATED == 1) {
-        ftensor tG((device float*)GATE + head * D, ext(D, L), strides{1, HQ * D});
-        auto Gc = pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<pct_t>, vslice_t, float>();
-        if (qfull) Gc.load(tG.template slice<D, 16>(0, row0)); else Gc.load(tG.slice(0, row0));
-#pragma clang loop unroll(full)
-        for (int i = 0; i < D / 2; i++) Oh[i] = T(float(T(Oc[i] * inv[(i / 4) % 2])) * Gc[i]);
-    } else {
-#pragma clang loop unroll(full)
-        for (int i = 0; i < D / 2; i++) Oh[i] = T(Oc[i] * inv[(i / 4) % 2]);
-    }
-    dtensor tO(out + head * D, ext(D, L), strides{1, HQ * D});
-    if (qfull) { auto os = tO.template slice<D, 16>(0, row0); Oh.store(os); } else { auto os = tO.slice(0, row0); Oh.store(os); }
+    return;
 }
+#endif
+const float inv[2] = {1.0f / den[0], 1.0f / den[1]};
+auto Oh = pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<pct_t>, vslice_t, T>();
+if constexpr (GATED == 2) {
+    dtensor tG((device T*)GATE + head * D, ext(D, L), strides{1, int(GATE_strides[1])});
+    auto Gc = pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<pct_t>, vslice_t, T>();
+    if (qfull) Gc.load(tG.template slice<D, 16>(0, row0)); else Gc.load(tG.slice(0, row0));
+#pragma clang loop unroll(full)
+    for (int i = 0; i < D / 2; i++) {
+        const float g = 1.0f / (1.0f + fast::exp(-float(Gc[i])));
+        Oh[i] = T(float(T(Oc[i] * inv[(i / 4) % 2])) * g);
+    }
+} else if constexpr (GATED == 1) {
+    using gtensor = metal::tensor<device float, ext, metal::tensor_inline>;
+    gtensor tG((device float*)GATE + head * D, ext(D, L), strides{1, HQ * D});
+    auto Gc = pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<pct_t>, vslice_t, float>();
+    if (qfull) Gc.load(tG.template slice<D, 16>(0, row0)); else Gc.load(tG.slice(0, row0));
+#pragma clang loop unroll(full)
+    for (int i = 0; i < D / 2; i++) Oh[i] = T(float(T(Oc[i] * inv[(i / 4) % 2])) * Gc[i]);
+} else {
+#pragma clang loop unroll(full)
+    for (int i = 0; i < D / 2; i++) Oh[i] = T(Oc[i] * inv[(i / 4) % 2]);
+}
+dtensor tO((device T*)out + head * D, ext(D, L), strides{1, HQ * D});
+if (qfull) { auto os = tO.template slice<D, 16>(0, row0); Oh.store(os); } else { auto os = tO.slice(0, row0); Oh.store(os); }

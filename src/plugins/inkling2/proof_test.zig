@@ -5859,13 +5859,11 @@ test "inkling2 kernels: relattn_nax multi-pass parity and bounded non-NAX split 
     const s = mlx.gpuStream();
     var g = ops.Graph.init(a, s);
     defer g.deinit();
-
     // Split caps stay <= 128 even at 1M keys for both solo split and 8-slot batched reads.
     const kps_1m = kernels.splitKps(1_048_576, 1);
     try testing.expect(@divTrunc(1_048_576 + kps_1m - 1, kps_1m) <= 128);
     const skps_1m = kernels.slotKps(1_048_576, 8);
     try testing.expect(@divTrunc(1_048_576 + skps_1m - 1, skps_1m) * 8 <= 128);
-
     // Non-NAX `splitParts` / `slotParts` smoke parity at 200 keys (multiple splits, runtime kps).
     const q1 = try randomRow(&g, a, 9910, &.{ 1, 6, 4, 128 }, 0.3, .bfloat16);
     const k1 = try randomRow(&g, a, 9911, &.{ 1, 2, 200, 128 }, 0.3, .bfloat16);
@@ -5875,7 +5873,6 @@ test "inkling2 kernels: relattn_nax multi-pass parity and bounded non-NAX split 
     const sp = try kernels.splitParts(&g, q1, k1, v1, null, rel_b, sink_r, 0);
     try ops.eval(sp[0]);
     try testing.expect(ops.shape(sp[0])[0] <= 128);
-
     if (!device.naxAvailable()) return;
     const HQ: c_int = 6;
     const HKV: c_int = 2;
@@ -5905,7 +5902,6 @@ test "inkling2 kernels: compact-bias single-row slotsReadNax matches dense bias 
     const s = mlx.gpuStream();
     var g = ops.Graph.init(a, s);
     defer g.deinit();
-
     const HQ: c_int = 24;
     const HKV: c_int = 8;
     const D: c_int = 128;
@@ -5939,16 +5935,13 @@ test "inkling2 kernels: compact-bias single-row slotsReadNax matches dense bias 
     const p_long = (try kernels.prepWithConsts(&g, &L, &cfg, null, &proj, null, st, 1.0, 0, null, false)).?;
     try testing.expectEqualSlices(c_int, &.{ 1, 1, HQ, D }, ops.shape(p_long.q));
     try testing.expectEqualSlices(c_int, &.{ 1, 1, HQ, 16 }, ops.shape(p_long.rel));
-
     const k = try randomRow(&g, a, 9947, &.{ 1, HKV, S, D }, 0.4, .bfloat16);
     const v = try randomRow(&g, a, 9948, &.{ 1, HKV, S, D }, 0.4, .bfloat16);
     const sinks_1d = try g.reshape(proj[3], &.{HQ});
     const sinks_f32 = try g.contiguous(try g.astype(proj[3], .float32));
     const scale: f32 = 1.0 / @sqrt(@as(f32, D));
-
     const decoder_attn = @import("../../sdk/bases/blocks/decoder_attention.zig");
     const ref = try kernels.gated(&g, try decoder_attn.sdpaSinks(&g, p_std.q, k, v, scale, "array", p_std.bias, sinks_1d, false), p_std.gate, 1);
-
     const tau_s = try g.fromSlice(f32, &.{tau}, &.{ 1, 1, 1, 1 });
     const q_scaled = try g.astype(try g.mul(try g.astype(p_long.q, .float32), tau_s), .bfloat16);
     const rel_scaled = try g.astype(try g.mul(try g.astype(p_long.rel, .float32), tau_s), .bfloat16);

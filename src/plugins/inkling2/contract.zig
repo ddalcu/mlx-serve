@@ -1704,7 +1704,8 @@ const DflashAttn = struct {
 };
 
 const NAX_DREL = 16;
-const nax_launch = metal.Launch{ .name = "msv_inkling2_relattn_nax", .inputs = &.{ "q", "k", "v", "rel", "rproj", "sinks", "GATE", "SO_IN", "SML_IN", "sizes", "params" }, .outputs = &.{ "out", "SO_OUT", "SML_OUT" }, .source = source("plugins/inkling2/kernels/relattn_nax.metal"), .header = source("kernels/common/mpp_tensor_ops.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+const nax_launch = metal.Launch{ .name = "msv_inkling2_relattn_nax", .inputs = &.{ "q", "k", "v", "rel", "rproj", "sinks", "GATE", "sizes", "params" }, .outputs = &.{"out"}, .source = source("plugins/inkling2/kernels/relattn_nax.metal"), .header = "#define MULTI 0\n" ++ source("kernels/common/mpp_tensor_ops.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+const nax_pass_launch = metal.Launch{ .name = "msv_inkling2_relattn_nax_pass", .inputs = &.{ "q", "k", "v", "rel", "rproj", "sinks", "GATE", "SO_IN", "SML_IN", "sizes", "params" }, .outputs = &.{ "out", "SO_OUT", "SML_OUT" }, .source = source("plugins/inkling2/kernels/relattn_nax.metal"), .header = "#define MULTI 1\n" ++ source("kernels/common/mpp_tensor_ops.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
 const NAX_ROWS = 16;
 const NAX_BK = 32;
 
@@ -1745,7 +1746,7 @@ const RelNax = struct {
     }
 
     fn initPass(a: std.mem.Allocator, dt: mlx.mlx_dtype, window: usize, gated: u8, global: bool, pass: NaxPass) Self {
-        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .dt = dt, .window = window, .gated = gated, .global = global, .pass = pass };
+        return .{ .rig = metal.Rig.init(a), .launch = &nax_pass_launch, .arena = .init(a), .dt = dt, .window = window, .gated = gated, .global = global, .pass = pass };
     }
 
     fn isFirst(self: *const Self) bool {
@@ -1794,9 +1795,11 @@ const RelNax = struct {
                 g.out(&.{ 1, rows_c, hq * @as(c_int, SD) }, self.dt)
             else
                 g.out(&.{ 1, rows_c, hq, @as(c_int, SD) }, self.dt);
-            g.out(&.{1}, .float32);
-            g.out(&.{1}, .float32);
-            g.unread = 0b110;
+            if (self.pass != .single) {
+                g.out(&.{1}, .float32);
+                g.out(&.{1}, .float32);
+                g.unread = 0b110;
+            }
         } else {
             g.out(&.{1}, self.dt);
             g.out(&.{ hq, rows_c, @as(c_int, SD) }, .float32);
@@ -1813,8 +1816,10 @@ const RelNax = struct {
         g.int("WINDOW", @as(c_int, @intCast(self.window)));
         g.int("GATED", @as(c_int, self.gated));
         g.int("GLOBAL", @as(c_int, @intFromBool(self.global)));
-        g.int("FIRST", @as(c_int, @intFromBool(self.isFirst())));
-        g.int("LAST", @as(c_int, @intFromBool(self.isLast())));
+        if (self.pass != .single) {
+            g.int("FIRST", @as(c_int, @intFromBool(self.isFirst())));
+            g.int("LAST", @as(c_int, @intFromBool(self.isLast())));
+        }
         return g;
     }
 
@@ -1876,21 +1881,7 @@ const RelNax = struct {
         else
             try self.rig.input(.float32, &.{16}, &@as([16]f64, @splat(0)));
         const range = self.passRange(shape.k);
-        const so_in, const sml_in = if (self.isFirst()) blk: {
-            const dummy = try self.rig.input(.float32, &.{8}, &@as([8]f64, @splat(0)));
-            break :blk .{ dummy, dummy };
-        } else blk: {
-            const state_n = hq * shape.rows * (SD + 2);
-            const st_want = try a.alloc(f64, state_n);
-            const st_allow = try a.alloc(f64, state_n);
-            try self.outputsRange(range[0], false, st_want, st_allow);
-            const so_n = hq * shape.rows * SD;
-            break :blk .{
-                try self.rig.input(.float32, &.{ ci(hq), ci(shape.rows), SD }, st_want[0..so_n]),
-                try self.rig.input(.float32, &.{ ci(hq), ci(shape.rows), 2 }, st_want[so_n..state_n]),
-            };
-        };
-        self.args = .{
+        self.args[0..7].* = .{
             try self.rig.input(self.dt, &.{ 1, ci(hq), ci(shape.rows), SD }, self.q),
             try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.k),
             try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.v),
@@ -1898,16 +1889,39 @@ const RelNax = struct {
             try self.rig.input(self.dt, &.{ R, NAX_DREL }, self.rproj),
             try self.rig.input(self.sinkDtype(), &.{ 1, ci(shape.rows), ci(hq) }, self.sinks),
             gate_in,
-            so_in,
-            sml_in,
-            try self.rig.input(.int32, &.{6}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k), @floatFromInt(offset), @floatFromInt(floor), @floatFromInt(range[0]), @floatFromInt(range[1]) }),
-            params,
         };
+        if (self.pass == .single) {
+            self.args[7..9].* = .{
+                try self.rig.input(.int32, &.{4}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k), @floatFromInt(offset), @floatFromInt(floor) }),
+                params,
+            };
+        } else {
+            const so_in, const sml_in = if (self.isFirst()) blk: {
+                const dummy = try self.rig.input(.float32, &.{8}, &@as([8]f64, @splat(0)));
+                break :blk .{ dummy, dummy };
+            } else blk: {
+                const state_n = hq * shape.rows * (SD + 2);
+                const st_want = try a.alloc(f64, state_n);
+                const st_allow = try a.alloc(f64, state_n);
+                try self.outputsRange(range[0], false, st_want, st_allow);
+                const so_n = hq * shape.rows * SD;
+                break :blk .{
+                    try self.rig.input(.float32, &.{ ci(hq), ci(shape.rows), SD }, st_want[0..so_n]),
+                    try self.rig.input(.float32, &.{ ci(hq), ci(shape.rows), 2 }, st_want[so_n..state_n]),
+                };
+            };
+            self.args[7..11].* = .{
+                so_in,
+                sml_in,
+                try self.rig.input(.int32, &.{6}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k), @floatFromInt(offset), @floatFromInt(floor), @floatFromInt(range[0]), @floatFromInt(range[1]) }),
+                params,
+            };
+        }
         return true;
     }
 
     pub fn run(self: *Self) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, if (self.pass == .single) self.args[0..9] else &self.args);
     }
 
     pub fn count(self: *const Self) usize {
