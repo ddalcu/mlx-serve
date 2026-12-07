@@ -99,7 +99,7 @@ index aa19fddb8..9b222e8fe 100644
    int rank() override {
      return rank_;
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
-index 7beed48e6..43128123a 100644
+index 7beed48e6..297ce9c01 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 @@ -2,15 +2,28 @@
@@ -157,7 +157,7 @@ index 7beed48e6..43128123a 100644
    template <typename T, typename ReduceOp>
    void all_reduce(const T* in, T* out, int64_t size, ReduceOp reduce_op) {
      // Fully connected all reduce with deterministic reduction order.
-@@ -455,6 +476,386 @@ class MeshImpl {
+@@ -455,6 +476,378 @@ class MeshImpl {
      }
    }
  
@@ -244,11 +244,9 @@ index 7beed48e6..43128123a 100644
 +        wide_post_recv_all(r_slot, chunk_wire_bytes(r + WIDE_PIPELINE));
 +        win.in_flight += num_peers;
 +      }
-+      while (try_launch_send()) {
-+      }
 +    }
 +
-+    win.drain(total_chunks, next_send, try_launch_send);
++    win.drain();
 +  }
 +
 +  template <typename T, typename ReduceOp>
@@ -364,11 +362,9 @@ index 7beed48e6..43128123a 100644
 +          wide_post_recv_all(r_slot, round_wire_bytes(r + WIDE_PIPELINE));
 +          win.in_flight += num_peers;
 +        }
-+        while (try_launch_send()) {
-+        }
 +      }
 +
-+      win.drain(total_rounds, next_send, try_launch_send);
++      win.drain();
 +    }
 +
 +    if (base < count) {
@@ -454,11 +450,9 @@ index 7beed48e6..43128123a 100644
 +        wide_post_recv_all(r_slot, chunk_wire_bytes(r + WIDE_PIPELINE));
 +        win.in_flight += num_peers;
 +      }
-+      while (try_launch_send()) {
-+      }
 +    }
 +
-+    win.drain(total_chunks, next_send, try_launch_send);
++    win.drain();
 +  }
 +
 +  void wide_all_gather(
@@ -534,17 +528,15 @@ index 7beed48e6..43128123a 100644
 +        wide_post_recv_all(r_slot, chunk_wire_bytes(r + WIDE_PIPELINE));
 +        win.in_flight += num_peers;
 +      }
-+      while (try_launch_send()) {
-+      }
 +    }
 +
-+    win.drain(total_chunks, next_send, try_launch_send);
++    win.drain();
 +  }
 +
    void send(const char* in_ptr, int64_t n_bytes, int dst) {
      constexpr int PIPELINE = 2;
      constexpr int WC_NUM = PIPELINE;
-@@ -634,12 +1035,300 @@ class MeshImpl {
+@@ -634,12 +1027,292 @@ class MeshImpl {
      }
    }
  
@@ -602,17 +594,9 @@ index 7beed48e6..43128123a 100644
 +      }
 +    }
 +
-+    template <typename LaunchFn>
-+    void drain(
-+        int64_t total_rounds,
-+        const int64_t& next_send,
-+        LaunchFn&& try_launch_send) {
-+      while (next_send < total_rounds || in_flight > 0) {
-+        while (try_launch_send()) {
-+        }
-+        if (next_send < total_rounds || in_flight > 0) {
-+          poll_once();
-+        }
++    void drain() {
++      while (in_flight > 0) {
++        poll_once();
 +      }
 +    }
 +  };
@@ -871,7 +855,7 @@ index 8fbf82f71..4924d4323 100644
      ibv().dealloc_pd(protection_domain);
    }
 diff --git a/mlx/distributed/jaccl/lib/jaccl/rdma.h b/mlx/distributed/jaccl/lib/jaccl/rdma.h
-index 950b15183..c966dea2b 100644
+index 950b15183..e04e90cc8 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/rdma.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/rdma.h
 @@ -53,6 +53,13 @@ inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
@@ -888,7 +872,7 @@ index 950b15183..c966dea2b 100644
  } // namespace
  
  namespace jaccl {
-@@ -127,14 +134,23 @@ class SharedBuffer {
+@@ -127,10 +134,15 @@ class SharedBuffer {
      return memory_regions_.at(protection_domain)->lkey;
    }
  
@@ -906,15 +890,7 @@ index 950b15183..c966dea2b 100644
      entry.lkey = local_key(protection_domain);
      return entry;
    }
- 
-+  ibv_sge to_scatter_gather_entry(ibv_pd* protection_domain) const {
-+    return to_scatter_gather_entry(protection_domain, num_bytes_);
-+  }
-+
-   template <typename T>
-   T* data() {
-     return static_cast<T*>(data_);
-@@ -184,6 +200,7 @@ struct Connection {
+@@ -184,6 +196,7 @@ struct Connection {
    Connection& operator=(Connection&) = delete;
  
    ~Connection();
@@ -922,7 +898,7 @@ index 950b15183..c966dea2b 100644
    void allocate_protection_domain();
    void create_completion_queue(int num_entries);
    void create_queue_pair();
-@@ -197,12 +214,15 @@ struct Connection {
+@@ -197,12 +210,15 @@ struct Connection {
      failure_ = std::move(failure);
    }
  
@@ -940,7 +916,7 @@ index 950b15183..c966dea2b 100644
      work_request.wr_id = work_request_id;
      work_request.sg_list = &entry;
      work_request.num_sge = 1;
-@@ -217,12 +237,19 @@ struct Connection {
+@@ -217,12 +233,19 @@ struct Connection {
      }
    }
  
@@ -962,7 +938,7 @@ index 950b15183..c966dea2b 100644
      work_request.wr_id = work_request_id;
      work_request.sg_list = &entry;
      work_request.num_sge = 1;
-@@ -235,6 +262,10 @@ struct Connection {
+@@ -235,6 +258,10 @@ struct Connection {
      }
    }
  
@@ -1410,7 +1386,7 @@ index 4dd395539..d584ebe33 100644
  #endif // defined(__aarch64__)
  
 diff --git a/mlx/distributed/jaccl/lib/jaccl/threadpool.h b/mlx/distributed/jaccl/lib/jaccl/threadpool.h
-index 5bc3e7a99..5573ce46b 100644
+index 5bc3e7a99..e7752f7d7 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/threadpool.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/threadpool.h
 @@ -22,9 +22,11 @@
@@ -1440,17 +1416,7 @@ index 5bc3e7a99..5573ce46b 100644
  namespace jaccl {
  
  class ThreadPool {
-@@ -118,6 +126,9 @@ inline void ThreadPool::stop_and_wait() {
- inline void ThreadPool::start_threads(size_t threads) {
-   for (size_t i = 0; i < threads; ++i) {
-     workers.emplace_back([this] {
-+#if defined(__APPLE__)
-+      pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-+#endif
-       for (;;) {
-         std::function<void()> task;
- 
-@@ -175,4 +186,319 @@ void dispatch_wires(ThreadPool* pool, int n_wires, Fn&& fn) {
+@@ -175,4 +183,311 @@ void dispatch_wires(ThreadPool* pool, int n_wires, Fn&& fn) {
    }
  }
  
@@ -1668,9 +1634,6 @@ index 5bc3e7a99..5573ce46b 100644
 +      return;
 +    }
 +    started_ = true;
-+    if (max_threads_ <= 1) {
-+      return;
-+    }
 +    size_t want = max_threads_ - 1;
 +    workers_.reserve(want);
 +    for (size_t i = 0; i < want; i++) {
@@ -1729,12 +1692,7 @@ index 5bc3e7a99..5573ce46b 100644
 +      func(ctx, 0, 1);
 +      return;
 +    }
-+    size_t chunks_fit = std::max<size_t>(1, total_bytes / MIN_BYTES_PER_WORKER);
-+    size_t nw = std::min(avail, chunks_fit);
-+    if (nw <= 1) {
-+      func(ctx, 0, 1);
-+      return;
-+    }
++    size_t nw = std::min(avail, total_bytes / MIN_BYTES_PER_WORKER);
 +
 +    {
 +      std::lock_guard<std::mutex> lock(mu_);
