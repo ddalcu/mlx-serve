@@ -2640,12 +2640,15 @@ const EngramAbl = struct {
                 const key = k.in(1)[l * (HC + 1) * D + j * D ..][0..D];
                 const gs = engramGateStep(h, key, k.in(2)[j * D ..][0..D], cst, t[0 .. 3 * D], sum);
                 for (0..D) |c| {
-                    const vp = bf(v[c] - ds * dir[c]);
+                    const pre = v[c] - ds * dir[c];
+                    const vp = bf(pre);
                     const i = (l * HC + j) * D + c;
                     out[i] = h[c] + gs.g * vp;
                     const g_err = @abs(vp) * gs.g * (1 - gs.g) * @abs(gs.s) * gs.rel;
                     const abl_err = @abs(gs.g) * (vm * @abs(strength) * @abs(dir[c]) + @abs(vp)) * 16 * u / spec.gamma(@floatFromInt(D), u);
-                    const bf_flip = @abs(gs.g * vp) * 0x1p-7 / spec.gamma(@floatFromInt(D), u);
+                    const pre_err = spec.gamma(@floatFromInt(D), u) * vm * @abs(strength) * @abs(dir[c]) + 4 * u * (@abs(v[c]) + @abs(ds * dir[c]));
+                    const iv = Iv.of(pre, pre_err).round(act);
+                    const bf_flip = if (iv.lo != iv.hi) @abs(gs.g * vp) * 0x1p-7 / spec.gamma(@floatFromInt(D), u) else 0;
                     mag[i] = g_err + abl_err + bf_flip;
                 }
             }
