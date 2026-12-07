@@ -28,6 +28,14 @@ pub const Map = latent_rgb.Map;
 pub const ltx_av = latent_rgb.ltx_av;
 /// MiniMax-H3, 24 channels.
 pub const minimax_h3 = latent_rgb.minimax_h3;
+/// FLUX.2, 32 channels after 2x2 spatial unpatchify.
+pub const flux2 = latent_rgb.flux2;
+/// Wan 2.1 / Krea, 16 channels.
+pub const wan21 = latent_rgb.wan21;
+/// Qwen-Image 2.1, 64 channels.
+pub const qwen_image21 = latent_rgb.qwen_image21;
+/// Ming-Image, 16 channels.
+pub const ming_image = latent_rgb.ming_image;
 
 /// Opt-in request knobs. Default behaviour is off.
 pub const Opts = struct {
@@ -74,6 +82,32 @@ pub fn temporalIndices(out: []u32, t: u32, n_want: u32, first_frame: bool) []u32
         out[i] = (i * (t - 1)) / denom;
     }
     return out[0..n];
+}
+
+/// Unpatchify `[C*4, H, W]` packed 2x2 latents into `[C, 2*H, 2*W]`:
+/// `out[c, 2*y + py, 2*x + px] = in[((c * 2 + py) * 2 + px), y, x]`.
+pub fn unpatchify2x2(allocator: std.mem.Allocator, packed_lat: []const f32, c: u32, h: u32, w: u32) ![]f32 {
+    const packed_c: usize = @as(usize, c) * 4;
+    const hw: usize = @as(usize, h) * @as(usize, w);
+    if (c == 0 or h == 0 or w == 0 or packed_lat.len < packed_c * hw) return error.BadLatentShape;
+    const out_h: usize = @as(usize, h) * 2;
+    const out_w: usize = @as(usize, w) * 2;
+    const out = try allocator.alloc(f32, @as(usize, c) * out_h * out_w);
+    for (0..c) |ci| {
+        for (0..2) |py| {
+            for (0..2) |px| {
+                const src = packed_lat[((ci * 2 + py) * 2 + px) * hw ..][0..hw];
+                const dst_plane = out[ci * out_h * out_w ..];
+                for (0..h) |y| {
+                    const dy = y * 2 + py;
+                    for (0..w) |x| {
+                        dst_plane[dy * out_w + x * 2 + px] = src[y * w + x];
+                    }
+                }
+            }
+        }
+    }
+    return out;
 }
 
 /// BCFHW latent (B=1) → JPEG. `latent` is C*T*H*W f32, channel-major, where C
@@ -440,11 +474,19 @@ test "Opts.normalize clamps frames and max_side, keeps 0 = native" {
     try std.testing.expectEqual(Opts.max_side_cap, b.max_side);
 }
 
-test "the two published maps are the shapes our two video backends produce" {
+test "published maps match expected channels and are non-uniform" {
     try std.testing.expectEqual(@as(u32, 128), ltx_av.channels());
     try std.testing.expectEqual(@as(u32, 24), minimax_h3.channels());
+    try std.testing.expectEqual(@as(u32, 32), flux2.channels());
+    try std.testing.expectEqual(@as(u32, 16), wan21.channels());
+    try std.testing.expectEqual(@as(u32, 64), qwen_image21.channels());
+    try std.testing.expectEqual(@as(u32, 16), ming_image.channels());
     try std.testing.expectEqualStrings("LTXAV", ltx_av.name);
     try std.testing.expectEqualStrings("MiniMaxH3Video", minimax_h3.name);
+    try std.testing.expectEqualStrings("Flux2", flux2.name);
+    try std.testing.expectEqualStrings("Wan21", wan21.name);
+    try std.testing.expectEqualStrings("QwenImage21", qwen_image21.name);
+    try std.testing.expectEqualStrings("MingImage", ming_image.name);
     // A fit is not a hue wheel: the channels carry very different weight. A
     // golden-angle / uniform-magnitude table would fail this.
     var min_norm: f32 = std.math.floatMax(f32);
@@ -464,9 +506,18 @@ test "latent2rgb fixtures: the projection IS the reference's, per map" {
     defer parsed.deinit();
     const root = parsed.value.object;
 
+    const map_entries = .{
+        .{ "ltx_av", ltx_av },
+        .{ "minimax_h3", minimax_h3 },
+        .{ "flux2", flux2 },
+        .{ "wan21", wan21 },
+        .{ "qwen_image21", qwen_image21 },
+        .{ "ming_image", ming_image },
+    };
+
     // (1) the tables in src/sdk/media/latent_rgb.zig ARE the generated golden numbers.
     const maps = root.get("maps").?.object;
-    inline for (.{ .{ "ltx_av", ltx_av }, .{ "minimax_h3", minimax_h3 } }) |pair| {
+    inline for (map_entries) |pair| {
         const m = maps.get(pair[0]).?.object;
         const map: Map = pair[1];
         try std.testing.expectEqualStrings(m.get("class").?.string, map.name);
@@ -489,35 +540,44 @@ test "latent2rgb fixtures: the projection IS the reference's, per map" {
     for (root.get("cases").?.array.items) |case_val| {
         const case = case_val.object;
         const name = case.get("map").?.string;
-        const map: Map = if (std.mem.eql(u8, name, "ltx_av")) ltx_av else minimax_h3;
+        const map: Map = inline for (map_entries) |pair| {
+            if (std.mem.eql(u8, name, pair[0])) break pair[1];
+        } else return error.UnknownMap;
         const c: u32 = @intCast(case.get("c").?.integer);
         const t: u32 = @intCast(case.get("t").?.integer);
         const h: u32 = @intCast(case.get("h").?.integer);
         const w: u32 = @intCast(case.get("w").?.integer);
+        const out_h: u32 = @intCast(case.get("out_h").?.integer);
+        const out_w: u32 = @intCast(case.get("out_w").?.integer);
         const ti: u32 = @intCast(case.get("ti").?.integer);
         const salt: u32 = @intCast(case.get("salt").?.integer);
-        try std.testing.expectEqual(map.channels(), c);
-        try std.testing.expect(@as(usize, h) * @as(usize, w) > map.factors.len);
+        const is_flux2 = std.mem.eql(u8, name, "flux2");
+        try std.testing.expectEqual(map.channels(), if (is_flux2) c / 4 else c);
+        try std.testing.expect(@as(usize, out_h) * @as(usize, out_w) > map.factors.len);
 
         const lat = try a.alloc(f32, @as(usize, c) * t * h * w);
         defer a.free(lat);
         pinnedLatent(lat, salt);
 
-        const rgb = try a.alloc(u8, @as(usize, h) * w * 3);
+        const unpatched = if (is_flux2) try unpatchify2x2(a, lat, map.channels(), h, w) else null;
+        defer if (unpatched) |u| a.free(u);
+        const proj_lat = unpatched orelse lat;
+
+        const rgb = try a.alloc(u8, @as(usize, out_h) * out_w * 3);
         defer a.free(rgb);
-        latentSliceToRgb(map, lat, t, h, w, ti, rgb);
+        latentSliceToRgb(map, proj_lat, t, out_h, out_w, ti, rgb);
 
         // The float projection: same math, different reduction order than
         // torch's BLAS matmul, so this is a tolerance and not bit equality.
         const want_f32 = case.get("rgb_f32").?.array;
         try std.testing.expectEqual(rgb.len, want_f32.items.len);
-        const hw: usize = @as(usize, h) * w;
+        const hw: usize = @as(usize, out_h) * out_w;
         const thw: usize = @as(usize, t) * hw;
         var max_abs: f32 = 0;
         for (0..hw) |pix| {
             var acc = map.bias;
             for (map.factors, 0..) |f, ci| {
-                const v = lat[ci * thw + @as(usize, ti) * hw + pix];
+                const v = proj_lat[ci * thw + @as(usize, ti) * hw + pix];
                 acc[0] += v * f[0];
                 acc[1] += v * f[1];
                 acc[2] += v * f[2];

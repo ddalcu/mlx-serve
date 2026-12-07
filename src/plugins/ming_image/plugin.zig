@@ -395,3 +395,11 @@ test "ming_image: a prompt's ids are the release's chat text around its system t
     defer testing.allocator.free(want);
     try testing.expectEqualSlices(u32, want, ids);
 }
+
+test "ming_image: live preview emits one JPEG per denoise step when opted in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLivePreview(pack.fx.body);
+}

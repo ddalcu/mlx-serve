@@ -19,6 +19,8 @@ final class ClusterWorker: ObservableObject {
     nonisolated static let logPath = (NSHomeDirectory() as NSString).appendingPathComponent(".mlx-serve/logs/mlx-serve-worker.log")
     private var process: Process?
     private var wanted = false
+    /// The next launch while no port set is up: a cable plugged back in changes no setting.
+    private var retry: Task<Void, Never>?
     private var options = ServerOptions()
 
     init() {
@@ -94,15 +96,30 @@ final class ClusterWorker: ObservableObject {
         process?.terminationHandler = nil
         process?.terminate()
         process = nil
+        retry?.cancel()
+        retry = nil
         state = .stopped
     }
 
     private func launch() {
-        let dirs = Array(ModelRoots().scanRoots(toolRoots: ToolModelRoots.detected()).prefix(ModelRoots.serverRootLimit))
-        guard let args = ClusterSetup.workerArgs(options, modelDirs: dirs) else {
-            state = .failed(L10n.text("No Thunderbolt RDMA port is up. Connect the cable and turn RDMA on."))
+        let up = ClusterSetup.ports()
+        guard ClusterSetup.device(options, ports: { up }) != nil else {
+            let out = ClusterSetup.unplugged(options.clusterDevice, ports: up).map(RdmaPort.interface)
+            let next = State.failed(out.isEmpty ? L10n.text("No Thunderbolt RDMA port is up. Connect the cable and turn RDMA on.")
+                                                : L10n.format("No cable in %@.", out.joined(separator: " + ")))
+            if state != next { state = next }
+            if retry == nil {
+                retry = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(3))
+                    guard let self, !Task.isCancelled else { return }
+                    self.retry = nil
+                    if self.wanted, self.process == nil { self.launch() }
+                }
+            }
             return
         }
+        let dirs = Array(ModelRoots().scanRoots(toolRoots: ToolModelRoots.detected()).prefix(ModelRoots.serverRootLimit))
+        guard let args = ClusterSetup.workerArgs(options, modelDirs: dirs, ports: { up }) else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ServerManager.resolveBinaryPath())
         p.arguments = args

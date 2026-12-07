@@ -368,6 +368,35 @@ pub fn persistAtShutdown(sch: *Scheduler) void {
     });
 }
 
+// Leave room for a long prefix write while keeping RAM reclamation responsive.
+const unload_persist_budget_ms: i64 = 1_000;
+
+pub fn unloadPersistDeadline(io: std.Io) i64 {
+    return io_util.nowMsMonotonic(io) + unload_persist_budget_ms;
+}
+
+/// Flush `entry`'s owed prefix-cache entries to its SSD tier before `unloadResident()` frees RAM,
+/// so idle eviction / model switches shorter than the 60 s quiet window still preserve warm reuse.
+/// Inference thread only.
+pub fn persistForUnload(sch: *Scheduler, entry: *LoadedModel, deadline_ms: i64) void {
+    const hc = entry.prefix_cache orelse return;
+    if (hc.disk == null or !hc.diskOwed()) return;
+    const xf = entry.transformer orelse return;
+    const sw = io_util.Stopwatch.init(sch.io);
+    const t = prefix_cache_mod.unloadPersist(hc, xf.s, io_util.MonotonicClock{ .io = sch.io }, deadline_ms, &sch.shutdown_deadline_ms);
+    const mb = 1024.0 * 1024.0;
+    log.info("[disk-cache] unload persist (id={s}): {d} written ({d:.1} MB), {d} left (deadline), {d} left (store declined), {d} failures, {d:.1} MB dropped at the deadline, {d:.3} s\n", .{
+        entry.id,
+        t.written,
+        @as(f64, @floatFromInt(t.bytes)) / mb,
+        t.left_deadline,
+        t.left_declined,
+        t.failures,
+        @as(f64, @floatFromInt(t.dropped_bytes)) / mb,
+        @as(f64, @floatFromInt(sw.read())) / std.time.ns_per_s,
+    });
+}
+
 pub const armShutdownDeadline = @import("../../../host/http/server.zig").armShutdownDeadline;
 
 // ── tests ──

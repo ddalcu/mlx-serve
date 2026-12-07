@@ -3,6 +3,7 @@
 const request_options = @import("../api/request_options.zig");
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const startup_work = @import("../../sdk/util/startup_work.zig");
 const log = @import("../../sdk/util/log.zig");
 const media_mod = @import("../media_jobs/gen.zig");
 const instr = @import("../metrics/metrics.zig");
@@ -153,6 +154,13 @@ fn routeExists(path: []const u8) bool {
     if (std.mem.startsWith(u8, path, "/v1/responses/")) return true;
     for (ROUTE_PATHS) |p| if (std.mem.eql(u8, path, p)) return true;
     return false;
+}
+
+/// `/health`: `ok` only once the model serves at full speed, so a client that waits for it measures no start-up.
+pub fn healthReply(gpu_lost: bool, startup_pending: u32) struct { status: []const u8, body: []const u8 } {
+    if (gpu_lost) return .{ .status = "503 Service Unavailable", .body = "{\"status\":\"gpu context lost\"}" };
+    if (startup_pending > 0) return .{ .status = "503 Service Unavailable", .body = "{\"status\":\"warming\"}" };
+    return .{ .status = "200 OK", .body = "{\"status\":\"ok\"}" };
 }
 
 /// `path == p` for a dispatched literal `p`; a `p` missing from ROUTE_PATHS does not compile.
@@ -354,9 +362,9 @@ pub fn handleConnection(
         return;
     }
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/health")) {
-        if (mlx.gpuContextLost()) return sendResponse(stream, "503 Service Unavailable", "application/json", "{\"status\":\"gpu context lost\"}");
-        log.debug("GET  /health -> 200\n", .{});
-        try sendResponse(stream, "200 OK", "application/json", "{\"status\":\"ok\"}");
+        const reply = healthReply(mlx.gpuContextLost(), startup_work.pending());
+        log.debug("GET  /health -> {s}\n", .{reply.status});
+        try sendResponse(stream, reply.status, "application/json", reply.body);
         return;
     }
     // The console. It belongs here, above resolution, for the same reason
@@ -918,6 +926,14 @@ fn refuseProxiedAblation(allocator: std.mem.Allocator, stream: *Conn, body: []co
 }
 
 // ── tests ──
+
+test "/health answers warming while start-up work is owed, ok once none is left" {
+    try std.testing.expectEqualStrings("{\"status\":\"warming\"}", healthReply(false, 1).body);
+    try std.testing.expectEqualStrings("503 Service Unavailable", healthReply(false, 1).status);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\"}", healthReply(false, 0).body);
+    try std.testing.expectEqualStrings("200 OK", healthReply(false, 0).status);
+    try std.testing.expectEqualStrings("{\"status\":\"gpu context lost\"}", healthReply(true, 0).body);
+}
 
 test "routeExists answers endpoint existence without consulting the model" {
     // Whether a path EXISTS has nothing to do with which models are loaded, but

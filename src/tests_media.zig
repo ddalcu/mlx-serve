@@ -68,6 +68,7 @@ test {
     _ = @import("sdk/media/png.zig");
     _ = @import("sdk/media/jpeg.zig");
     _ = @import("sdk/media/preview.zig");
+    _ = @import("sdk/media/preview_mlx.zig");
     _ = @import("sdk/mesh/marching_cubes.zig");
     _ = @import("sdk/mesh/glb.zig");
     _ = @import("plugins/hunyuan3d/hunyuan3d.zig");

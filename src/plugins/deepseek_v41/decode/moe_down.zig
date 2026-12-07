@@ -290,7 +290,7 @@ const Rng = struct {
         return k;
     }
 
-    /// Random words (any bits are valid 3-bit codes and fp8 bytes bar fp8's NaNs, which the kernel reads as 480).
+    /// Random words (any bits are valid 3-bit codes and fp8 bytes bar fp8's NaNs, which the kernel reads as NaN, as MLX does).
     fn bits(self: *Rng, sc: *dsv41.Scope, shape: []const c_int) !A {
         const k = try self.key();
         defer _ = mlx.mlx_array_free(k);
@@ -549,7 +549,7 @@ const DownK = struct {
                 try routed.random(rng, k.scratch());
                 for (bytes) |*b| {
                     b.* = rng.int(u8);
-                    if (b.* & 0x7f == 0x7f) b.* -= 1; // S.1111.111 is fp8's NaN; the kernel reads it as 480
+                    if (b.* & 0x7f == 0x7f) b.* -= 1; // S.1111.111 is fp8's NaN, and the kernel reads it as NaN
                 }
                 for (exps) |*e| e.* = @floatFromInt(rng.intRangeAtMost(u8, 120, 130));
                 if (f == .nonfinite) {

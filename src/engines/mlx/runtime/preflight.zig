@@ -155,7 +155,7 @@ fn residentModelDiskBytesCore(
         if (config.plugin) |b| if (b.table.weights.resident_bytes != null and dist.pluginHasDist(config)) {
             if (pipeline_span) |span| {
                 const raw_shards = try baseShardBytes(allocator, io, model_dir, config);
-                var settings: [128]u8 = undefined;
+                var settings: [256]u8 = undefined;
                 if (try @import("../plugin/config.zig").spannedResidentBytes(
                     io,
                     allocator,
@@ -195,7 +195,7 @@ fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []con
     const shards = try baseShardBytes(allocator, io, model_dir, config);
     const b = config.plugin orelse return shards;
     const f = b.table.weights.resident_bytes orelse return shards;
-    var settings: [128]u8 = undefined;
+    var settings: [256]u8 = undefined;
     var out = shards;
     const v = f(&b.parsed, .of(model_dir), .of(plugin_driver.loadSettings(&settings, config)), shards, &out);
     if (!v.isOk()) {
@@ -203,6 +203,30 @@ fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []con
         return error.ResidentBytesRefused;
     }
     return out;
+}
+
+/// The weight bill of a load that declines its plugin's accelerators, which `billed` holds and which do not fit: its
+/// `resident_bytes` under `"accel":false` (`config.accel_declined`), logged by name. Null, nothing declined, where
+/// the plugin bills no less without them: the caller keeps `billed`.
+pub fn declineAccel(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *model_mod.ModelConfig, billed: u64) !?u64 {
+    const b = config.plugin orelse return null;
+    if (config.accel_declined or b.table.weights.resident_bytes == null) return null;
+    config.accel_declined = true;
+    const lean = residentModelDiskBytes(allocator, io, model_dir, config) catch |e| {
+        config.accel_declined = false;
+        return e;
+    };
+    if (lean >= billed) {
+        config.accel_declined = false;
+        return null;
+    }
+    const gb = 1024.0 * 1024.0 * 1024.0;
+    log.warn("[preflight] {s}: its accelerators (~{d:.1} GB beside {d:.1} GB of weights) do not fit; declined, the load serves without them\n", .{
+        b.table.name.slice(),
+        @as(f64, @floatFromInt(billed - lean)) / gb,
+        @as(f64, @floatFromInt(lean)) / gb,
+    });
+    return lean;
 }
 
 pub fn ggufGateBytes(discovered: ?u64, disk_only: u64) ?u64 {
@@ -490,6 +514,50 @@ test "residentModelDiskBytes: a served pack is billed by its plugin's resident_b
     try std.testing.expectEqual(snapshot + snapshot / 10, gateEstimateBytes(0, snapshot, config.num_hidden_layers, config.hidden_size));
     config.mtp_override = false;
     try std.testing.expectError(error.ResidentBytesRefused, residentModelDiskBytes(std.testing.allocator, io, dir, &config));
+}
+
+test "declineAccel: a plugin's resident_bytes bills its accelerators, and a load that declines them bills it without" {
+    const T = struct {
+        fn accel(_: *const abi.Parsed, _: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
+            out.* = if (std.mem.indexOf(u8, settings_json.slice(), "\"accel\":false") != null) shards else shards + 5;
+            return .ok;
+        }
+        fn none(_: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
+            out.* = shards;
+            return .ok;
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "0123456789" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const a = std.testing.allocator;
+    const hooks = [_]abi.WeightHooks{ .{ .resident_bytes = &T.accel }, .{ .resident_bytes = &T.none } };
+    var tables: [2]abi.ModelTable = undefined;
+    for (&tables, &hooks) |*t, *h|
+        t.* = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = h };
+    // Declared: billed with the pack, and without them once declined, the decline in the load settings.
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = &tables[0] };
+    var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &binding };
+    const billed = try residentModelDiskBytes(a, io, dir, &config);
+    try std.testing.expectEqual(@as(u64, 15), billed);
+    try std.testing.expectEqual(@as(?u64, 10), try declineAccel(a, io, dir, &config, billed));
+    try std.testing.expect(config.accel_declined);
+    try std.testing.expectEqual(@as(u64, 10), try residentModelDiskBytes(a, io, dir, &config));
+    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, billed));
+    // None declared, or no hook: the bill is the pack's, and nothing is declined.
+    var plain: @import("../plugin/config.zig").Binding = .{ .table = &tables[1] };
+    config = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &plain };
+    try std.testing.expectEqual(@as(u64, 10), try residentModelDiskBytes(a, io, dir, &config));
+    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, 10));
+    try std.testing.expect(!config.accel_declined);
+    const bare: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &.{} };
+    var hookless: @import("../plugin/config.zig").Binding = .{ .table = &bare };
+    config = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &hookless };
+    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, 10));
+    try std.testing.expect(!config.accel_declined);
 }
 
 test "modelDiskBytes follows HF-cache symlinks (a snapshot dir measured ZERO)" {

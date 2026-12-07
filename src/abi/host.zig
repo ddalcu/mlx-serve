@@ -103,6 +103,13 @@ pub const Host = extern struct {
     /// Read it through `modelClaimantOf`, which also answers null for a host older than this field. Any thread.
     model_claimant: ?*const fn (ctx: ?*anyopaque, model_type: Str, config_json: Str, dir: *const common.PackDir) callconv(.c) ?*const model.ModelTable = null,
 
+    /// The host's own quant format that reads a pack's quantization block `block_json` of `config_json` as its in-tree
+    /// models read it: the built-in format that claims the block (MLX's affine, mxfp4, nvfp4 and mxfp8, Hadamard,
+    /// EXL3, GGUF), else MLX's affine, which also loads a dense pack. A model plugin's own dylib cannot carry those
+    /// formats, so a runner that left the tree reads its pack through this table. Read it through `formatClaimantOf`,
+    /// which also answers null for a host older than this field. Any thread.
+    format_claimant: ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable = null,
+
     /// Allocates in the model's own memory account: `enter` makes what the calling thread allocates from here on the
     /// account of the model whose forward runs, and writes the account it left to `prev`; `enter` false with that
     /// `prev` goes back. For a model-level build inside a forward (a cache the model keeps for every request); outside
@@ -127,6 +134,12 @@ pub fn modelScopeOf(h: *const Host) @FieldType(Host, "model_scope") {
 pub fn quantClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable {
     if (h.size < @offsetOf(Host, "quant_claimant") + @sizeOf(@FieldType(Host, "quant_claimant"))) return null;
     return h.quant_claimant;
+}
+
+/// `h.format_claimant`, or null where the host has none or predates it (its `size` ends before the field).
+pub fn formatClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable {
+    if (h.size < @offsetOf(Host, "format_claimant") + @sizeOf(@FieldType(Host, "format_claimant"))) return null;
+    return h.format_claimant;
 }
 
 /// `h.ane`, or null where the host has none or predates it (its `size` ends before the field).
@@ -353,6 +366,24 @@ test "abi host: quantClaimantOf answers null for a host that predates the field 
     try t.expect(quantClaimantOf(&h) == null);
 }
 
+test "abi host: formatClaimantOf answers null for a host that predates the field or leaves it null" {
+    const t = std.testing;
+    const S = struct {
+        fn claimant(_: ?*anyopaque, _: Str, _: Str) callconv(.c) ?*const quant.QuantTable {
+            return null;
+        }
+    };
+    var h: Host = undefined;
+    h.size = @sizeOf(Host);
+    h.format_claimant = &S.claimant;
+    try t.expect(formatClaimantOf(&h) == &S.claimant);
+    h.size = @offsetOf(Host, "format_claimant");
+    try t.expect(formatClaimantOf(&h) == null);
+    h.size = @sizeOf(Host);
+    h.format_claimant = null;
+    try t.expect(formatClaimantOf(&h) == null);
+}
+
 test "abi host: modelScopeOf answers null for a host that predates the field or leaves it null" {
     const t = std.testing;
     const S = struct {
@@ -380,10 +411,11 @@ test "abi host: the table layouts are pinned (size first, offsets fixed, growth 
         .{ "gpu_context_lost", 88 }, .{ "kernel", 96 },          .{ "lever", 104 },
         .{ "counter", 112 },         .{ "memory_ceiling", 120 }, .{ "gpu", 128 },
         .{ "ane", 136 },             .{ "quant_claimant", 144 }, .{ "model_claimant", 152 },
-        .{ "model_scope", 160 },
+        .{ "format_claimant", 160 },
+        .{ "model_scope", 168 },
     };
     inline for (host_fields) |f| try t.expectEqual(f[1], @offsetOf(Host, f[0]));
-    try t.expectEqual(@as(usize, 168), @sizeOf(Host));
+    try t.expectEqual(@as(usize, 176), @sizeOf(Host));
     try t.expectEqual(host_fields.len, @typeInfo(Host).@"struct".field_names.len);
 
     const gpu_fields = [_]struct { []const u8, usize }{

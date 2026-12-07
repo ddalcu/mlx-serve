@@ -78,6 +78,8 @@ struct ImageGenView: View {
     /// prompt's "image n" may now name another picture. Cleared by the first
     /// edit to either.
     @State private var refsDroppedOnHydrate: Bool = false
+    /// Per-step latent previews on the SSE stream.
+    @State private var livePreview: Bool = false
 
     var body: some View {
         // No window-sized floor: this is a PAGE of the chat window now, and a
@@ -761,6 +763,11 @@ struct ImageGenView: View {
                         }
                     }
                 }
+                if model.supportsLivePreview {
+                    Toggle("Show live preview while generating (~1% slower)", isOn: $livePreview)
+                        .font(.app(.caption))
+                        .help("On: each denoising step sends a small still built by projecting the latent straight to RGB — enough to see the image taking form, but flat and soft compared with the finished image, which is decoded by the VAE. Off (default): no preview.")
+                }
                 // LoRA attaches to the DiT; a backend without that path answers 400.
                 if model.supportsLoRA { loraSection }
             }
@@ -947,6 +954,13 @@ struct ImageGenView: View {
                 case .running(let step, let total, let message):
                     VStack(spacing: 12) {
                         LoadingModelsRow()
+                        if let img = service.livePreview {
+                            Image(nsImage: img)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(maxHeight: 320)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
                         ProgressView(value: Double(step), total: max(1, Double(total)))
                             .progressViewStyle(.linear)
                             .frame(width: 240)
@@ -1040,6 +1054,7 @@ struct ImageGenView: View {
         negativePrompt = s.negativePrompt
         promptHeight = s.promptHeight
         showAdvanced = s.showAdvanced
+        livePreview = s.livePreview
         // A file may have moved since last session — drop stale entries.
         loras.removeAll { !FileManager.default.fileExists(atPath: $0.path) }
         let images = ImageDraftImages.restore(sourcePath: s.sourcePath, refPaths: s.refPaths,
@@ -1084,6 +1099,7 @@ struct ImageGenView: View {
         s.negativePrompt = negativePrompt
         s.promptHeight = promptHeight
         s.showAdvanced = showAdvanced
+        s.livePreview = livePreview
         s.sourcePath = initImageURL?.path
         s.refPaths = refImageURLs.map(\.path)
         return s
@@ -1141,7 +1157,8 @@ struct ImageGenView: View {
             // that answers 400 to it (the section is hidden there).
             loras: model.supportsLoRA ? loras : [],
             guidanceScale: model.supportsGuidance ? guidanceScale : nil,
-            negativePrompt: model.supportsGuidance ? negativePrompt : ""
+            negativePrompt: model.supportsGuidance ? negativePrompt : "",
+            livePreview: livePreview && model.supportsLivePreview
         )
         persist()  // final capture — the agent's generate_image reuses these
 

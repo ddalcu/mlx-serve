@@ -46,7 +46,9 @@ test {
     _ = @import("sdk/blocks/mlp/fused_activations_test.zig");
     _ = @import("sdk/blocks/moe/decode_test.zig");
     _ = @import("sdk/blocks/moe/verify_kernels_test.zig");
+    _ = @import("sdk/blocks/moe/gqmv_fp4_test.zig");
     _ = @import("sdk/quant/block_test.zig");
+    _ = @import("sdk/quant/fp4.zig");
     _ = @import("sdk/quant/hadamard/format_test.zig");
     _ = @import("sdk/vision/splice_test.zig");
     _ = @import("sdk/blocks/kda/gate_test.zig");
@@ -156,6 +158,7 @@ test {
     _ = @import("host/api/request_options.zig");
     _ = @import("host/api/schema_check.zig");
     _ = @import("sdk/util/err_name.zig");
+    _ = @import("sdk/util/startup_work.zig");
     _ = @import("sdk/request/request.zig");
     _ = @import("sdk/spec/dflash_contract.zig");
     _ = @import("host/engines/prompt.zig");
@@ -171,6 +174,7 @@ test {
     _ = @import("engines/mlx/admission/bills.zig");
     _ = @import("engines/mlx/admission/bills_test.zig");
     _ = @import("engines/mlx/admission/context.zig");
+    _ = @import("engines/mlx/admission/pending.zig");
     _ = @import("engines/mlx/admission/glm5_bill.zig");
     _ = @import("engines/mlx/admission/hot_cache_plan.zig");
     _ = @import("engines/mlx/admission/prefill_chunk.zig");
@@ -272,6 +276,7 @@ test {
     _ = @import("sdk/spec/mtp/mtp.zig");
     _ = @import("engines/mlx/spec/mtp_test.zig");
     _ = @import("engines/mlx/spec/round_cost.zig");
+    _ = @import("engines/mlx/repro.zig");
     _ = @import("engines/mlx/spec/mtp_group_planner.zig");
     _ = @import("plugins/deepseek_v4/deepseek_v4.zig");
     _ = @import("plugins/deepseek_v4/model_config.zig");
@@ -279,6 +284,7 @@ test {
     _ = @import("plugins/glm5_next/proof_test.zig");
     _ = @import("plugins/glm5_next/served_test.zig");
     _ = @import("sdk/bases/kda_hybrid/cuts_test.zig");
+    _ = @import("sdk/bases/kda_hybrid/host.zig");
     _ = @import("plugins/bailing_hybrid/bill_test.zig");
     _ = @import("engines/mlx/plugin/deepseek_test.zig");
     _ = @import("plugins/deepseek_v41/engram.zig");

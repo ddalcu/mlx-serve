@@ -10,6 +10,8 @@ const scope_mod = @import("../../mlx/scope.zig");
 const log = @import("../../sdk/util/log.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const sse = @import("../../sdk/media/progress.zig");
+const preview = @import("../../sdk/media/preview.zig");
+const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const mixed_linear = @import("../../sdk/blocks/dit/mixed_linear.zig");
@@ -1358,7 +1360,22 @@ pub fn generateFromCondWithOpts(dit: *Dit, vae: *Vae, enc_owned: mlx.mlx_array, 
         g.drop(latents);
         latents = next;
         try ops.eval(latents);
-        if (progress) |p| p.emit("Generating", @intCast(t + 1 - start_step), run_steps);
+        if (progress) |p| {
+            const step_n: u32 = @intCast(t + 1 - start_step);
+            preview_mlx.step(
+                p,
+                &sg,
+                latents,
+                v,
+                @floatCast(sched.sig[t + 1]),
+                preview.flux2,
+                FluxPreviewCtx{ .lh = lh, .lw = lw },
+                unpackFluxPreview,
+                "Generating",
+                step_n,
+                run_steps,
+            );
+        }
     }
     if (progress) |p| p.emit("Decoding image", steps, steps);
 
@@ -1369,6 +1386,17 @@ pub fn generateFromCondWithOpts(dit: *Dit, vae: *Vae, enc_owned: mlx.mlx_array, 
     const shifted = try g.add(try g.mul(decoded, half), half);
     const out = try g.minimum(try g.maximum(shifted, try g.scalar(0.0, .float32)), try g.scalar(1.0, .float32));
     return g.escape(out);
+}
+
+const FluxPreviewCtx = struct {
+    lh: u32,
+    lw: u32,
+};
+
+fn unpackFluxPreview(pg: *Graph, x0: Array, ctx: FluxPreviewCtx) !Array {
+    const grid = try pg.reshape(x0, &.{ 1, @intCast(ctx.lh), @intCast(ctx.lw), 128 });
+    const nchw_packed = try pg.transpose(grid, &.{ 0, 3, 1, 2 });
+    return unpatchify(pg, nchw_packed);
 }
 
 // ── tests ──

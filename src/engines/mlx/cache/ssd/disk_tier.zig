@@ -1088,13 +1088,25 @@ pub const DiskTier = struct {
         if (self.writer) |w| w.drain();
     }
 
+    pub const PersistDeadline = struct {
+        limit_ms: i64,
+        shutdown_ms: ?*const std.atomic.Value(i64) = null,
+
+        pub fn untilMs(self: PersistDeadline) i64 {
+            const shutdown = self.shutdown_ms orelse return self.limit_ms;
+            const armed = shutdown.load(.acquire);
+            return if (armed > 0) @min(self.limit_ms, armed) else self.limit_ms;
+        }
+    };
+
     /// `drainWriter` bounded by `deadline_ms` on `clock` (any type with `nowMs() i64`). At the
     /// deadline whatever is still queued is fenced, so neither this call nor `deinit` writes it;
     /// each entry keeps its last landed manifest. Returns the bytes dropped.
-    pub fn drainWriterUntil(self: *DiskTier, clock: anytype, deadline_ms: i64) u64 {
+    pub fn drainWriterUntil(self: *DiskTier, clock: anytype, deadline: PersistDeadline) u64 {
         const w = self.writer orelse return 0;
         while (true) {
-            const left_ms = deadline_ms - clock.nowMs();
+            const now = clock.nowMs();
+            const left_ms = deadline.untilMs() - now;
             if (left_ms <= 0) break;
             // Short waits, so the deadline is read on the caller's clock.
             const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@min(left_ms, 50)), .clock = .boot } };
@@ -7861,7 +7873,7 @@ test "DiskTier: the shutdown drain fences what is still queued at its deadline, 
         try testing.expect(tier.writer != null);
         tier.writer.?.setPaused(true);
         _ = try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
-        try testing.expect(tier.drainWriterUntil(PastClock{}, 1_000) > 0);
+        try testing.expect(tier.drainWriterUntil(PastClock{}, .{ .limit_ms = 1_000 }) > 0);
     }
     var rescanned = try DiskTier.init(testing.allocator, io, base, "fp-deadline", 0, 128);
     defer rescanned.deinit();

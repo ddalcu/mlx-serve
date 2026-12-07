@@ -1537,6 +1537,43 @@ final class MediaGenServiceTests: XCTestCase {
         XCTAssertTrue(ImageModelPreset.flux2Klein4B_Q4.supportsReferenceEdit)
         XCTAssertFalse(ImageModelPreset.krea2Turbo.supportsReferenceEdit)
     }
+
+    func testImageLivePreviewIsOptInGatedByPresetAndDecodesProgressJpeg() {
+        XCTAssertFalse(ImageGenRequest(model: .flux2Klein4B_Q4, prompt: "p", width: 1024, height: 1024, steps: 4).livePreview)
+        XCTAssertFalse(ImageGenSettings().livePreview)
+        XCTAssertTrue(ImageModelPreset.flux2Klein4B_Q4.supportsLivePreview)
+        XCTAssertTrue(ImageModelPreset.krea2Turbo.supportsLivePreview)
+        XCTAssertFalse(ImageModelPreset.mageFlowTurbo.supportsLivePreview)
+        XCTAssertFalse(ImageModelPreset.mageFlowEditTurbo.supportsLivePreview)
+
+        var offReq = ImageGenRequest(model: .flux2Klein4B_Q4, prompt: "p", width: 1024, height: 1024, steps: 4)
+        offReq.livePreview = false
+        let offJson = ImageGenService.requestJson(for: offReq, modelName: "m", seed: 1)
+        XCTAssertNil(offJson["preview"])
+        XCTAssertNil(offJson["preview_max_side"])
+
+        var onReq = ImageGenRequest(model: .flux2Klein4B_Q4, prompt: "p", width: 1024, height: 1024, steps: 4)
+        onReq.livePreview = true
+        let onJson = ImageGenService.requestJson(for: onReq, modelName: "m", seed: 1)
+        XCTAssertEqual(onJson["preview"] as? Bool, true)
+        XCTAssertEqual(onJson["preview_max_side"] as? Int, 256)
+
+        var unsupportedReq = ImageGenRequest(model: .mageFlowTurbo, prompt: "p", width: 1024, height: 1024, steps: 4)
+        unsupportedReq.livePreview = true
+        let unsupportedJson = ImageGenService.requestJson(for: unsupportedReq, modelName: "m", seed: 1)
+        XCTAssertNil(unsupportedJson["preview"])
+        XCTAssertNil(unsupportedJson["preview_max_side"])
+
+        let bmp = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4,
+                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                   isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let jpg = bmp.representation(using: .jpeg, properties: [:])!
+        let ev: [String: Any] = ["type": "progress", "step": 1, "total": 4,
+                                 "preview": jpg.base64EncodedString(), "mime": "image/jpeg", "w": 4, "h": 4]
+        let decoded = MediaSSE.previewImage(ev)
+        XCTAssertNotNil(decoded)
+        XCTAssertNil(MediaSSE.previewImage(["type": "progress", "step": 1]))
+    }
 }
 
 // MARK: - MiniMax-H3 declared capabilities

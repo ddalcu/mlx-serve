@@ -19,7 +19,7 @@ inline void msv_ink2_vmoe_dequant16(
         const uint2 q = *(const device uint2*)(WQ + abs_row * wpr + c * 2u);
         const uint b = uint(WS_u8[abs_row * spr + (FMT == 0 ? c : (c >> 1))]);
         const float sc = (FMT == 0
-            ? mlxserve_fp4_scale(b)
+            ? mlxserve_fp4_e4m3_x2m8(b)
             : (as_type<float>(b == 0u ? 0x400000u : (b << 23)) * 0.00390625f)) * 4194304.0f;
         const uint vx0 = q.x, vx1 = q.x >> 4, vx2 = q.x >> 8, vx3 = q.x >> 12;
         const half2 px0 = as_type<half2>(((vx0 & 0x70007u) << 9) | ((vx0 & 0x80008u) << 12));

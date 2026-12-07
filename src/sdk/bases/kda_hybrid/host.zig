@@ -200,3 +200,51 @@ pub fn settleBank(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) abi.Ve
     };
     return .ok;
 }
+
+
+// Bar: main's streamed path. A `prompt_last_row` model (Ling's streaming pack) runs a one-slot last-row prompt's head
+// over its last `head_tail_rows` rows; an all-rows ask, a prompt within the tail and a model without the cap (GLM-5.3-
+// Flash's) over every row. The head here is a quant plugin's matmul (as Ling's EXL3 head is), which counts its rows.
+test "kda_hybrid finish: a prompt_last_row model's last-row prompt reads the head over its last head_tail_rows rows, a model without the cap every row" {
+    const testing = std.testing;
+    const Head = struct {
+        var rows: c_int = 0;
+        fn matmul(_: *const quant_abi.Weight, x: abi.Array, _: abi.Stream, out: *abi.Array) callconv(.c) abi.Verdict {
+            rows = mlx.getShape(.{ .ctx = x.ctx })[1];
+            var y = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&y, .{ .ctx = x.ctx });
+            out.* = .{ .ctx = y.ctx };
+            return .ok;
+        }
+    };
+    var table: quant_abi.QuantTable = .{ .name = .of("rows"), .claims = undefined, .validate = undefined, .bill = undefined, .open = undefined, .close = undefined, .load_tensor = undefined, .load_bank = undefined, .release = undefined, .matmul = &Head.matmul, .moe = undefined };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var m: Model = .{ .c = undefined, .s = s, .caps = .{ .prompt_last_row = true }, .embed = .{}, .head = .{ .ext = .{ .t = &table, .w = .{} } }, .final_norm = .{} };
+    const Case = struct { cap: bool, rows: c_int, logits: abi.Logits, reads: c_int };
+    for ([_]Case{
+        .{ .cap = true, .rows = 65, .logits = .last_row, .reads = head_tail_rows },
+        .{ .cap = true, .rows = 32, .logits = .last_row, .reads = 32 },
+        .{ .cap = true, .rows = 65, .logits = .all_rows, .reads = 65 },
+        .{ .cap = false, .rows = 65, .logits = .last_row, .reads = 65 },
+    }) |c| {
+        m.caps.prompt_last_row = c.cap;
+        const buf = try testing.allocator.alloc(f32, @intCast(c.rows * 4));
+        defer testing.allocator.free(buf);
+        for (buf, 0..) |*v, i| v.* = @floatFromInt(i);
+        const h = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 1, c.rows, 4 }, 3, .float32);
+        var out: abi.ForwardOut = .{};
+        try finish(&m, &.{ .mode = .prefill, .logits = c.logits, .rows = @intCast(c.rows), .tokens = .{} }, h, &out);
+        const l: Array = .{ .ctx = out.logits.ctx };
+        defer _ = mlx.mlx_array_free(l);
+        try testing.expectEqual(c.reads, Head.rows);
+        // The last row is the prompt's own last row either way.
+        var last = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(last);
+        try mlx.check(mlx.mlx_contiguous(&last, l, false, s));
+        try mlx.check(mlx.mlx_array_eval(last));
+        const sh = mlx.getShape(last);
+        const got = mlx.mlx_array_data_float32(last).?[@intCast((sh[0] - 1) * sh[1])..@intCast(sh[0] * sh[1])];
+        try testing.expectEqualSlices(f32, buf[@intCast((c.rows - 1) * 4)..], got);
+    }
+}

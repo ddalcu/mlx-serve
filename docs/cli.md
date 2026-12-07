@@ -61,6 +61,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--prompt TEXT` | `"Hello"` | Prompt for interactive mode |
 | `--max-tokens N` | `100` | Maximum tokens to generate |
 | `--temp F` | `0.0` | Sampling temperature (0 = greedy) |
+| `--thinking-temp F` | none | Serve-mode sampling temperature inside thinking blocks (`--temp` / `temperature` applies to the answer; `[0, 2]`) |
 | `--ctx-size N` | auto | Context window size, prompt + reply (auto = the largest the model serves under the GPU ceiling, `--gpu-ceiling-gib` / `--memory-preset` included, less the OS reserve). Above a model's limit it is clamped with a warning naming both numbers; a per-model `ctx_size` above it refuses that load. `/v1/models` shows each model's served context, and a longer prompt is a 400 before any prefill |
 | `--embedding-max-length N` | auto | Per-input token ceiling for `/v1/embeddings` (auto = the model's declared window; over-limit inputs get a 400, never silent truncation) |
 | `--timeout N` | `300` | Stall timeout — seconds *without a new token* (a request that keeps producing never times out) |
@@ -111,7 +112,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--dist pipeline\|tensor` | off | Serve `--dist-model` across this Mac and a second one over Thunderbolt 5 RDMA: `pipeline` gives each Mac a run of layers (Qwen3.8-Flash-Next, DeepSeek-V4.1), `tensor` gives each half of every MoE expert (Flash Next; DeepSeek-V4.1 its attention heads too); with a MiniMax-H3 pack each video step's rows are split instead, when that is faster. The other Mac runs `mlx-serve worker --coordinator IP:PORT --device rdma_enX` and finds the same model in its own library |
 | `--dist-model PATH` | `--model` | The model the two Macs serve together |
 | `--dist-coordinator IP:PORT` | none | This Mac's address the worker dials |
-| `--dist-device rdma_enX` | none | The RDMA port facing the worker (`ibv_devinfo`) |
+| `--dist-device rdma_enX` | none | The RDMA port facing the worker (`ibv_devinfo`); `rdma_en3+rdma_en4` uses two cables to it (messages from 512 KB up are split across them). Port k on each Mac is one end of cable k, every Mac names the same number of cables (the worker's `--device` too), and each port needs an IPv4 address on a subnet of its own. This is not checked across Macs: a different count or cable order on the other Mac hangs the first message of 512 KB or more |
 | `--dist-split N` | by free memory | Pipeline: layers kept on this Mac, on a full-attention boundary |
 | `--model-dir PATH` | none | Discover and serve every model in a folder (LRU resident set). Repeatable — folders merge first-wins |
 | `--gpu-ceiling-gib N` | the machine's | Plan every memory bill (load, context, a streamed expert bank) as if the GPU's working set were N GiB, 4 to 4096: serve as a smaller Mac would. Never above this Mac's own Metal working set: a larger value plans with the Mac's, with one warning naming both numbers. It wins over `MLX_SERVE_GPU_CEILING_MB` |

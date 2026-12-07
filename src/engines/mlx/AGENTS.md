@@ -8,7 +8,7 @@ Loading + residency:
 - **A missing tensor is a load ERROR, never `unreachable`** (#217, `error.MissingWeight` → named 503); load failures cross the inference thread by NAME (`req.error_name` → `loadErrorFromName`, #144). A refusal the user fixes outside the pack (memory, an absent worker Mac) leaves the entry `.unloaded` (`failureRetries`).
 - **An error a caller tells apart after a cross-unit call (`modules.call`, the engine table) is in `err_name.Known`**,
   else it arrives as `EngineFailed`: DSV4.1's benign `MissingVisionWeights` opt-out failed whole loads under `-Dunits`.
-- **The first time a build loads a model on a Mac it serves its own warm requests** (`warm_requests.zig`, marker beside Metal's shader cache): a kernel compiles at first use, one variant per row count, prompt size class, cache state and spec mode. Ready first, then `MINIMAL` while idle, each request admitted alone;
+- **The first time a build loads a model on a Mac it serves its own warm requests** (`warm_requests.zig`, marker beside Metal's shader cache): a kernel compiles at first use, one variant per row count, prompt size class, cache state and spec mode. Loaded first, then `MINIMAL` while idle, each request admitted alone, `/health` `warming` until it ends (`startup_work`);
   `--warmup-full` serves `FULL` (adds the prompt-size ladder) before ready: benchmark with it. A new variant axis needs a request that selects it. Guard: `tests/test_first_request_compiles.sh`.
 - **The load preflight's "available" is capped by Metal's working-set limit** (`effectiveAvailableBytes(…, memory_ceiling.deviceWorkingSet())`, a forced ceiling never above Metal's working set): a lowered `iogpu.wired_limit_mb` binds below free RAM and weights past it OOM in warmup, leaving a server that refuses every request.
 - **The load preflight counts the RAM outside wired + compressor, less the OS reserve** (`computeLoadAvailableBytes`): macOS moves any app's pages for a wiring, so only another wired model binds. The eviction planner (`loadRamRoom`) and the GPU ceiling (`currentGpuMemoryCeiling`: admission, auto-context) read the same room (`getLoadRoomBytes`); the hot-cache clamp, held while idle, keeps free + file-backed + purgeable (`idleCacheGpuMemoryCeiling`).
@@ -50,6 +50,13 @@ Memory bills + admission:
 - **macOS shows memory MLX returned about a second late** (`system.ReturnLag`, added in both figures and always fed the free one): the re-check right after an eviction or an unload read the old figure and refused a prompt that fit (#987); a new allocation takes that memory at once, so it is credited until the OS shows it.
 - **macOS also shows MLX's NEW buffers late** (`outside_model.settled`): a streamed bank's open read non-file memory below the server's own footprint and took the trunk's size as room. The open takes in use as at least what was outside the server at the load's start plus its footprint now; a reading still below the footprint is refused by name.
 - **A streamed bank's rooms are billed at the 16K + 1K cell, so every budget gives up the bills' growth to the context limit** (`Fit.grow_*`, `billsBudget`): the bills-only arm ignored it and billed no KV past the cell.
+- **A model hears once that its load is ready** (`ModelTable.ready`, `driver.ready`): after the load's own requests
+  (`--warmup-full`), before it is marked ready; work it does only while warming (a record of first launches) stops
+  there. A table built before the hook loads (`ModelTable.min_size`) and is never called. Guard: `plugin load: the
+  ready hook reaches the model once`.
+- **A model may fold its prompt tail into the last chunk, on NAX only** (`Caps.folds_prompt_tail`, `foldsPromptTail`):
+  one forward files the backoff checkpoint from inside (`Forward.ssm_checkpoints`); a parse cannot ask the device, so
+  the engine adds the NAX check. Guards: `plugin forward: a model that folds`, `qwen3_5 served: a folded prompt tail`.
 - **Every request is re-billed against LIVE memory before prefill** (`slotHoldsForMemory`): no fit + company = back to `pending`; alone it proceeds. Guard: `tests/test_memory_pressure_4way.sh`.
 - **A held slot never holds back its batch, until it has waited `HELD_DRAIN_AFTER_NS`** (`prefillBatch`): only it returns to `pending` and the rest prefill; past the bound the rest go back with it so the live set drains (#1399). Guard: `tests/test_admission_held_batch.sh`.
 - **A generation's growth is billed to the KV reserve's HEADROOM, never the auto budget** (`glm5PrefillMemoryNeeded`): an omitted `max_tokens` is the rest of a 1M window, and pricing that answer refused a 431-token prompt at 43 GB beside 36 GB free.
@@ -61,6 +68,9 @@ Memory bills + admission:
   model's weights land at its first job, after its load's re-check. Idle ACE-Step held DeepSeek-V4.1's budget at 0.
 - **A multi-chunk prompt RESERVES its KV up front** (`reservedPrefillTokens`: a grow copies the cache); qwen4_exp past 32k pre-buys generation headroom (`KVCache.reservedTokens`); `max_tokens` clamped FIRST. A decode-billed bill that sets `reserves_request` (streamed Ling) reserves its whole request to the context, and its decode bill prices that KV once.
 - **Long-context mechanisms of #363 gate on ONE predicate** (`ModelConfig.longCtxGated()`, qwen4_exp).
+- **A plugin's optional accelerators ride its `resident_bytes` and are declined, never the load** (`declineAccel`): a bill
+  that does not fit (live memory at load, the resident cap at the gate) is re-billed under `"accel":false` and the load
+  serves without them, logged by name; a plugin that bills no less keeps its bill.
 - **Gates, preflight and COMMIT read ONE estimator** (#126, `estimatePeakResidentBytes` → `gateEstimateBytes`); a refusal quotes the number it COMPARED (`loadRequirementBytes`); staged bills are per-STAGE and a residency bill is a PLAN (`stagedPeakBytes`, `ltxPeakBytes`).
 - **An H3 request is billed on its OWN sequence** (`h3ActivationBytes`: `h3RequestRows` x `H3_ROW_BYTES` + the fast recipe's per-block attention cache; it prices the resident plan too, and `handleVideoH3` refuses the staged one by NAME before any stage loads, #764): the per-model peak bills one canvas, and a 1536x672 x 124f run died in an uncatchable Metal OOM on its first step.
 - **A video response is ONE JSON body**: the transport cap bills DELIVERED frames incl. chain windows (#283, `videoRgbTransportReason`, 768 MB).
@@ -138,6 +148,9 @@ Attention + KV:
 - **A fallible re-init BEHIND a `deinit` leaves a freed object** — build first, then swap (`KVCache.reinit`). A handle freed before a fallible op is reset AT the free (`updateDense`). Guard: `KVCache dense update` fault sweep.
 - **KV growth is PROPORTIONAL** (`nextCapacity` +25%, floor one chunk, cap 8192) and stops at the context plus the widest verify (`limitGrowth`, set per request). `active` flat while phys climbs = the POOL (`/props` `memory.cache_bytes`).
 - **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail once nobody else decodes (`finishReturnsPool`: company would re-allocate it next tick).
+- **Every prompt logs one `[repro]` line** (`repro.zig`: `inputs=` the build, OS build, machine, pack and `MLX_` set; `plan=`
+  the pinned width, KV, sampling key, spec mode, solo rounds; `moved=` where live memory or company ran it narrower): equal
+  digests with different bytes are a kernel's defect (an unwritten read or a race), never a decision.
 - **Hybrid-SSM prefix cache retains ~3.4× what it reports** (lever = ENTRY COUNT, `ramCappedPrefixCacheEntries`). SSM-checkpoint stride never sub-divides the chunk, and under a model's own passes is a whole number of them (`prefillSsmCheckpointStride`, loop and bill alike); dense hd-256 chunk cap 8192, MoE 4096.
 - **Hybrid prefix candidates rank by RESTORABLE SSM position** (`findBestRestorableMatch`). The always-on SSM snapshot sits `SSM_SNAPSHOT_BACKOFF` (30) tokens BEFORE prompt end.
 - **A re-rendered answer re-tokenizes, and a sampled answer need not be canonical** (`" ----" "--------"` against

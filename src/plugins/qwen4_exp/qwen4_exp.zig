@@ -17,6 +17,7 @@ const std = @import("std");
 const crt = @import("../../sdk/util/crt.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const log = @import("../../sdk/util/log.zig");
+const startup_work = @import("../../sdk/util/startup_work.zig");
 const ple_gpu = @import("ple_gpu.zig");
 const embedded_ple = @import("ple_table.zig");
 const gguf = @import("../../sdk/quant/gguf/core.zig");
@@ -606,10 +607,16 @@ pub const NgramTable = struct {
         warmBytes().live_warm_bytes.store(0, .release);
         warmBytes().live_warm_total.store(total, .release);
         log.info("[qwen4] ngram table warm: started, {d:.1} GB in the background (page cache)\n", .{asGb(total)});
-        self.warm_thread = std.Thread.spawn(.{}, warmMain, .{ self, total }) catch null;
+        // A prompt beside the warm reads the table off the SSD: `/health` answers `warming` until it ends.
+        startup_work.begin();
+        self.warm_thread = std.Thread.spawn(.{}, warmMain, .{ self, total }) catch blk: {
+            startup_work.end();
+            break :blk null;
+        };
     }
 
     fn warmMain(self: *NgramTable, total: u64) void {
+        defer startup_work.end();
         var scratch: [WARM_CHUNK]u8 align(16) = undefined;
         const wio = std.Io.Threaded.global_single_threaded.io();
         const t0 = std.Io.Timestamp.now(wio, .boot);
@@ -1741,6 +1748,7 @@ test "ngram table warm: touches the whole file in the background; close() joins 
 
     warm_override = true;
     defer warm_override = null;
+    const owed = startup_work.pending();
     var t = try NgramTable.open(path);
     t.startWarm();
     try testing.expect(t.warm_thread != null);
@@ -1757,6 +1765,8 @@ test "ngram table warm: touches the whole file in the background; close() joins 
     var t2 = try NgramTable.open(path);
     t2.startWarm();
     t2.close();
+    // The warm holds `/health` at warming only while it runs, cut short or not.
+    try testing.expectEqual(owed, startup_work.pending());
 
     // An embedded pack warms every shard part through its own file.
     var etd = std.testing.tmpDir(.{});

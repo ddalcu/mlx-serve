@@ -398,3 +398,11 @@ test "flux2: the tiny pack's pipeline (CFG, cond rebalance, an edit) is bit-equa
     try mlx.check(mlx.mlx_array_eval(t2i));
     try golden.expect("flux2_pipeline", &.{ .{ .name = "t2i", .array = t2i }, .{ .name = "edit", .array = edit }, .{ .name = "variation", .array = variation } });
 }
+
+test "flux2: live preview emits one JPEG per denoise step when opted in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLivePreview(pack.fx.body);
+}

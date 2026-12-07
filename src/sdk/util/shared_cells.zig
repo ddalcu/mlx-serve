@@ -59,6 +59,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "registry_generations", "host/registry/registry.zig" },
     .{ "server_config", "host/http/server.zig" },
     .{ "ssm_group", "engines/mlx/ssm/group.zig" },
+    .{ "startup_work", "sdk/util/startup_work.zig" },
     .{ "stream_keepalive", "sdk/media/progress.zig" },
     .{ "streamed_expert", "sdk/weights/streamed/expert.zig" },
     .{ "transformer_cli", "engines/mlx/transformer.zig" },

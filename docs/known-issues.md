@@ -35,6 +35,9 @@ Declared today:
   `deepseek_v4` / `deepseek_v41` (DSpark), `glm5_next`, `lfm2` (DSpark/PLD: greedy equality is
   asserted on an echo prompt only), `bailing_hybrid`, `muse_glimmer` (DFlash is byte-identical at 8 bits and
   diverges at 4, `tests/test_dflash.sh` [5]), `spark2_5`, `k2_horizon`, `gpt_oss`.
+- **Resumed, order class** (`Caps.folds_prompt_tail`: the cold tail rides the last chunk, a restore forwards it as its
+  own span): no in-tree plugin sets it; an outside plugin that does (CommunityServe's `inkling2_fast`) states its own
+  bound.
 - **Resumed, unverified** (no known divergence, no guard runs a same-prompt resume): `prism_hadamard_qwen35`,
   `qwen4_exp` (QSA/PLE state; `tests/test_prefix_inherit_qsa.sh` compares only the first greedy tokens), `qwen3`,
   `qwen3_asr`, `llama`, `gemma3`, `laguna`, `flint`, `deepseek_v41` (module-owned state resumes one
@@ -126,5 +129,7 @@ classes the composed chain treats differently):
 - Build times miss their targets: a one-line plugin edit rebuilds in ~55 s Debug under `-Dunits` (three units of
   ~40 s in parallel plus an 8 s link; target 30 s), a clean ReleaseFast takes ~3:40 at full parallelism (target 1:30),
   and the host unit is still the largest compile (~10 GB peak). `-Dunits` stays opt-in.
+- A multi-cable `--dist-device` (`rdma_en3+rdma_en4`) is checked on each Mac alone: a different cable count or order
+  on the other Mac passes startup and hangs the first message of 512 KB or more.
 - `clef` and `qwen4_exp` still import engine internals (`zig build unit-closure` lists them as exceptions): an edit
   there rebuilds the host.

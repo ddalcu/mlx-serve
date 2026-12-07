@@ -6,6 +6,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
 const gen_mod = @import("../../host/media_jobs/gen.zig");
+const repro = @import("repro.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const restore_dump = @import("cache/restore_dump.zig");
@@ -678,6 +679,16 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const running = concurrentWidth(slot.model.config, req_prefill_chunk, scheduler_mod.liveDecodingCount(sch), prefillDecodeShare(), slot.prompt_logprobs);
     if (slot.model.config) |cfg| if (cfg.pass_pinned and running.pinned < req_prefill_chunk)
         log.info("[prefill] prompt passes of {d} rows beside live decoders (the pin {d})\n", .{ running.pinned, req_prefill_chunk });
+    // What this request's numerics read, and where live memory or another request moved its width off the pin.
+    if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
+        .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
+        .width = running.pinned,
+        .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
+        .repeats = slot.sampling.repeats(),
+        .seed = slot.sampling.seed,
+        .spec = if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
+        .solo_rounds = @import("batching/verdict.zig").slotSingleFlight(sch.no_batched_decode, slot),
+    });
     const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
     defer _ = mlx.setCudaGraphs(graphs_were);
     var gen = Generator.initWithOptions(
