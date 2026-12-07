@@ -87,7 +87,7 @@ pub const Engine = struct {
             .dir = &pd,
             .settings_json = .of(settings),
             .stream = .{ .ctx = s.ctx },
-            .host = @import("../../host_table.zig").get(),
+            .host = @import("../../../sdk/host_process.zig").process() catch null,
             .machine = &m,
         }, &why) orelse {
             log.err("[gen] {s} does not load: {s}\n", .{ t.name.slice(), why.why.slice() });
@@ -131,7 +131,7 @@ pub const Engine = struct {
 // Bar: a media plugin's load gets the process's `Host` table, so an outside decision plugin can ask it for a trunk.
 test "media engine: a plugin's load is handed the published Host table" {
     const host_abi = @import("../../../abi/host.zig");
-    const host_table = @import("../../host_table.zig");
+    const host_process = @import("../../../sdk/host_process.zig");
     const Fake = struct {
         var seen: ?*const host_abi.Host = null;
         var byte: u8 = 0;
@@ -160,12 +160,12 @@ test "media engine: a plugin's load is handed the published Host table" {
         }
         const table: MediaTable = .{ .name = .of("fake"), .claims = &claims, .required_file = .{}, .modality = .audio, .caps = &capsOf, .bill_load = &bill, .bill_request = &billReq, .load = &load, .unload = &unload, .step = &step, .encode = &encode };
     };
-    var b: @import("../../plugin_host_impl.zig").Builtin = undefined;
+    var b: host_process.Builtin = undefined;
     b.init(.{ .allocator = std.testing.allocator });
     defer b.deinit();
-    const saved = host_table.published.get().host;
-    defer host_table.published.get().host = saved;
-    host_table.published.get().host = b.host();
+    const saved = host_process.published.get().host;
+    defer host_process.published.get().host = saved;
+    host_process.published.get().host = b.host();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

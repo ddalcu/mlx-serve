@@ -523,7 +523,7 @@ Valid during `load` only: the model keeps none of its pointers.
 | `settings_json` | `Str` | `.{}` |  |
 | `span` | `?*const LayerSpan` | `null` |  |
 | `stream` | `Stream` | `.{}` |  |
-| `host` | `?*const Host` | `null` | The process's host table (`host/plugin_host_impl.zig`); null outside a server. |
+| `host` | `?*const Host` | `null` | The process's host table (`sdk/host_process.zig`). |
 | `weights` | `?*const Source` | `null` | The pack's tensors as the engine loaded them (`sdk/weights/resident.zig`); null = the plugin reads its own. |
 | `stream_room` | `u64` | `0` | GPU bytes a streamed expert bank may fill (with what is resident): the GPU ceiling less one prompt's bill at 16K + 1K and the wired margin; 0 = none. |
 | `pair_remote` | `LayerSpan` | `.{}` | A two-Mac pair's layers on the other Mac (DeepSeek-V4.1's worker run); `count` 0 = no pair. |
@@ -711,6 +711,7 @@ One layer's keys and values as attention reads them: dense `[B, H, T, D]`, owned
 | `v_q` | `Array` | `.{}` |  |
 | `v_scales` | `Array` | `.{}` |  |
 | `v_biases` | `Array` | `.{}` |  |
+| `packed_verify` | `bool` | `false` | Packed reads on open draft verifies when `packed_reads` is false (auto mode below the host crossover on a plugin that declared a lower verify crossover). Read through `packedVerify`. |
 
 ### `StateSlot` (enum(u8))
 
@@ -757,6 +758,7 @@ The engine's calls on a slot's cache (`Handle`), handed in `Forward.cache_ops`: 
 | `set_state_rows` | `*const fn (caches: [*]const Handle, n: u32, layer: u32, slot: StateSlot, value: Array, s: Stream) callconv(.c) Verdict` |  | Replaces layer `layer`'s `slot` of `caches[0..n]` with the rows of `value` (the engine takes its own reference). A merged group keeps `value` whole and splits a row out only when that cache is read alone or leaves the group. |
 | `sdk_slots` | `bool` | `false` | Each handle is an SDK `cache_ops.Slot` (`sdk/kv/cache_ops.zig`), which an in-tree model may read directly. A flag, not the table's address: every compile unit holds its own copy of the table. |
 | `checkpoint` | `?*const fn (cache: Handle, pos: u64, states: Span(LayerState)) callconv(.c) Verdict` | `null` | A whole-prompt prefill's checkpoint: the named layers' states after `pos` tokens, `pos` the next position of `Forward.ssm_checkpoints`. The engine files its own copies; a layer not named keeps none. Null = not served. |
+| `append_spans` | `?*const fn (caches: [*]const Handle, n: u32, layer: u32, k: Array, v: Array, starts: [*]const u32, lens: [*]const u32, window: u32, ring: u32, s: Stream) callconv(.c) Verdict` | `null` | Appends variable-length slices of `k`/`v` `[1, H, T, D]` (`caches[i]` gets `lens[i]` rows from `starts[i]`) at `layer` (sliding ring when `ring > 0`): quantizes once across all lanes under affine KV. Null = not served. |
 
 ### `Round` (extern struct)
 
@@ -881,6 +883,7 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | `aux` | `?*const AuxHooks` | `null` |  |
 | `resume_prompt` | `?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64` | `null` | Module-owned conversation state (`Caps.owns_decode_state`): called before slot `slot`'s prefill with the whole prompt and its media rows (empty = none); returns the prompt tokens the slot's state already holds, from which the engine prefills and which it reports as cached. 0 = none held: the plugin has reset that state for a cold prefill. |
 | `state_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | Bytes that module-owned state holds now (the cache budget's resident figures). |
+| `kv_attn_auto_crossover` | `?*const fn (p: *const Parsed) callconv(.c) i32` | `null` | Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on open draft verifies on this machine (`-1` = the host's default crossover). Plain decode and non-verify reads keep the host's default crossover. Called once at load on the inference thread. Null = host default. Read through `kvAttnAutoCrossover`. |
 
 ### `HeadHooks` (extern struct)
 
@@ -1211,7 +1214,7 @@ Valid during `load` only.
 | `dir` | `*const PackDir` |  |  |
 | `settings_json` | `Str` | `.{}` |  |
 | `stream` | `Stream` | `.{}` |  |
-| `host` | `?*const Host` | `null` | The host table (P2 step 8); opaque until it lands. |
+| `host` | `?*const Host` | `null` | The process's host table (`sdk/host_process.zig`). |
 | `machine` | `?*const Machine` | `null` |  |
 
 ### `Lora` (extern struct)
@@ -1471,7 +1474,7 @@ A streamed bank of routed experts, as the trunk's MoE reads one whose math it do
 
 ## `host.zig`
 
-The `Host` table: everything process-wide a plugin reaches (the allocator, the log, the MLX error latch, the kernel cache, levers, metrics, the memory ceiling), `HostGpu`, the C API below MLX's kernel API, and `HostAne`, the Neural Engine. A plugin receives it at load (`LoadCtx.host`) and keeps the pointer in its own per-load state: sdk holds no copy. Extern layouts, the C calling convention, `size` first, grows at its end. Called only from the GPU thread, unless a member says otherwise.
+The `Host` table: everything process-wide a plugin reaches (the allocator, the log, the MLX error latch, the kernel cache, levers, metrics, the memory ceiling), `HostGpu`, the C API below MLX's kernel API, and `HostAne`, the Neural Engine. A plugin receives it at load (`LoadCtx.host`) and keeps the pointer in its own per-load state: sdk holds no copy. Extern layouts, the C calling convention, `size` first, grows at its end. Called only from the GPU thread, unless a member says otherwise. Every member answers the same in every process that runs plugin code (the server, `plugin check`, a plugin's own test executable, the in-tree tests), except those that say they need the server: those are null outside it.
 
 | Name | Value | |
 |---|---|---|
@@ -1568,10 +1571,10 @@ One custom kernel as mlx-c's `mlx_fast_{metal,cuda}_kernel_new` takes it. The ca
 | `counter` | `*const fn (ctx: ?*anyopaque, name: Str) callconv(.c) ?*u64` |  | A named counter's word, added to with a relaxed atomic add; null when metrics are off or the name is unknown, so a plugin resolves it once and pays nothing per add when off. Any thread. |
 | `memory_ceiling` | `*const fn (ctx: ?*anyopaque) callconv(.c) u64` |  | Bytes the plugin may still allocate on the GPU right now: the host's ceiling less what is resident. |
 | `gpu` | `*const HostGpu` |  |  |
-| `ane` | `?*const HostAne` | `null` | The Neural Engine; read it through `aneOf`, which also answers null for a host older than this field. |
+| `ane` | `?*const HostAne` | `null` | The Neural Engine; read it through `aneOf`, which also answers null for a host older than this field. Needs the server: null outside it. |
 | `quant_claimant` | `?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable` | `null` | The outside quant table the host loaded that claims a pack's quantization block `block_json` of `config_json`: the highest claim; null when none claims or two tie (the host logs a tie by name). A model plugin's own dylib holds no quant table, so its loads ask here (`outside.Format.open`). Read it through `quantClaimantOf`, which also answers null for a host older than this field. Any thread. |
-| `model_claimant` | `?*const fn (ctx: ?*anyopaque, model_type: Str, config_json: Str, dir: *const common.PackDir) callconv(.c) ?*const model.ModelTable` | `null` | The model table that serves the pack in `dir` (its `model_type` and `config_json`): a loaded outside model plugin that wins it over the built-ins, else the built-in that claims it; null when none claims or two tie. A plugin that runs another model's trunk itself (`Trunk.parseVia`) asks here: its own dylib holds no model table. Read it through `modelClaimantOf`, which also answers null for a host older than this field. Any thread. |
-| `format_claimant` | `?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable` | `null` | The host's own quant format that reads a pack's quantization block `block_json` of `config_json` as its in-tree models read it: the built-in format that claims the block (MLX's affine, mxfp4, nvfp4 and mxfp8, Hadamard, EXL3, GGUF), else MLX's affine, which also loads a dense pack. A model plugin's own dylib cannot carry those formats, so a runner that left the tree reads its pack through this table. Read it through `formatClaimantOf`, which also answers null for a host older than this field. Any thread. |
+| `model_claimant` | `?*const fn (ctx: ?*anyopaque, model_type: Str, config_json: Str, dir: *const common.PackDir) callconv(.c) ?*const model.ModelTable` | `null` | The model table that serves the pack in `dir` (its `model_type` and `config_json`): a loaded outside model plugin that wins it over the built-ins, else the built-in that claims it; null when none claims or two tie. A plugin that runs another model's trunk itself (`Trunk.parseVia`) asks here: its own dylib holds no model table. Read it through `modelClaimantOf`, which also answers null for a host older than this field. Needs the server (its model registry): null outside it, which `Trunk.parseVia` refuses by name. Any thread. |
+| `format_claimant` | `?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable` | `null` | The host's own quant format that reads a pack's quantization block `block_json` of `config_json` as its in-tree models read it: the built-in format that claims the block (MLX's affine, mxfp4, nvfp4 and mxfp8, Hadamard, EXL3, GGUF), else MLX's affine, which also loads a dense pack. A model plugin's own dylib cannot carry those formats, so a runner that left the tree reads its pack through this table, in the server and in its own test executable alike. Read it through `formatClaimantOf`, which also answers null for a host older than this field. Any thread. |
 
 ### `modelClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, model_type: Str, config_json: Str, dir: *const common.PackDir) callconv(.c) ?*const model.ModelTable`
 
@@ -1655,6 +1658,7 @@ The C API below MLX's kernel API: one implementation in the host against MLX's i
 | `buffer_addresses` | `*const fn (ctx: ?*anyopaque, arrays: [*]const Array, n: usize, out: [*]u64) callconv(.c) Verdict` |  | Each evaluated, row-contiguous GPU array's buffer address + offset, for kernels reading sources from a table. |
 | `alias` | `*const fn (ctx: ?*anyopaque, base: Array, offset: u64, shape: [*]const i32, ndim: usize, dtype: i32, out: *Array) callconv(.c) Verdict` |  | `out` (a fresh handle) becomes an evaluated [shape] array of `dtype` (mlx-c's `mlx_dtype` value) over `base`'s bytes from `offset`, an MTLBuffer of its own over the same pages: MLX orders its work apart from `base`'s. Refused unless `base` is evaluated at its buffer's start, `offset` is page-aligned and the range fits. It holds `base` and adds no active memory; MLX cannot see aliases overlap, so tensors alive at once take disjoint ranges. |
 | `command_buffer_limits` | `*const fn (ctx: ?*anyopaque, ops: i32, mb: i32, prev_ops: *i32, prev_mb: *i32) callconv(.c) Verdict` |  | MLX's command-buffer split: the operations (`ops`) and MB of bound arrays (`mb`) a command buffer takes before it is committed, from each stream's next commit check (below 1 keeps the current value); the previous pair back. The words are the same at any split. Optional: read it only when `size` reaches it (`gpu_min_size`). |
+| `row_qmv` | `*const fn (ctx: ?*anyopaque, x: Array, w: Array, scales: Array, biases: Array, group_size: i32, bits: i32, mode: Str, stream: Stream, out: *Array) callconv(.c) Verdict` |  | `out` (a fresh handle) = `x` [.., M, K] (bf16, M 1..16) times the quantized `w` (MLX's `quantized_matmul` layout, `mode` "affine" with `biases`, an fp mode without) through MLX's one-row `qmv_fast` once per row: each row bit-equal to that row's product alone. Refused where a shape or mode is outside the kernel (the reason goes to the host's log). Optional (`gpuHas`). |
 
 ### `gpuHas(g: *const HostGpu, comptime name: []const u8) bool`
 

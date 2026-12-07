@@ -145,7 +145,7 @@ pub var markov_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_rnn", .ins =
 pub var markov_fold_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold", .ins = &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP" }, .outs = &.{ "PM", "PI", "PS" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold.metal"), .header = markov_header };
 pub var markov_fold_q8_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold_q8", .ins = &.{ "P", "FQ", "FS", "FQB", "FB", "BASE", "AT", "CAP", "LPARAMS" }, .outs = &.{ "PM", "PI", "PS", "GM", "SCALED" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold_q8.metal"), .header = markov_header };
 pub var markov_pick_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick", .ins = &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, .outs = &.{ "TOKN", "CONF", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick.metal"), .header = markov_header };
-pub var markov_fold_batch_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold_batch", .ins = &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP" }, .outs = &.{ "PM", "PI", "PS" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold_batch.metal"), .header = markov_header };
+pub var markov_fold_batch_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold_batch", .ins = &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP", "FS", "FQB" }, .outs = &.{ "PM", "PI", "PS" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold_batch.metal"), .header = markov_header };
 pub var markov_pick_batch_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_batch", .ins = &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, .outs = &.{ "TOKN", "CONF", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_batch.metal"), .header = markov_header };
 pub var markov_pick_sample_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_sample", .ins = &.{ "PM", "PI", "P", "ST", "CAP", "LPARAMS", "SEEDS", "AT" }, .outs = &.{ "TOKN", "CANDS", "PROBS", "DRAW", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_sample.metal"), .header = markov_header };
 pub var markov_pick_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_rnn", .ins = &.{ "PM", "PI", "PS", "GM", "P", "ST", "CAP", "W", "B", "PREV", "ROWS", "NEW", "AT" }, .outs = &.{ "TOKN", "CONF", "NST", "PN", "LSE" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_rnn.metal"), .header = markov_header };
@@ -268,6 +268,14 @@ fn floating(dt: Dtype) bool {
 /// allow, under 768 for some instantiations: a launch one refuses lowers this for the process (`narrow`).
 pub var stream_threads: u32 = 768;
 
+/// VEC4 threadgroup cap for `pre.metal`: 288 (9 SIMD groups, 2 float4s/thread at D=2304) bounds `red1`/`red2`
+/// threadgroup memory and register pressure across multi-block `MSG=1` visits.
+pub const pre_vec4_max_threads: u32 = 288;
+
+/// VEC4 threadgroup cap for `norm.metal`: 576 (18 SIMD groups, 1 float4/thread at D=2304) keeps `mine[VE * J]`
+/// to one float4 per stream per thread while `red[NSG * J]` stays 216 B at J=3.
+pub const norm_vec4_max_threads: u32 = 576;
+
 /// The threadgroup of a kernel that sums over the stream: SIMD groups of 32 that tile the width, as few groups as
 /// `stream_threads` allow (every group redoes the sums).
 pub fn streamGroup(hidden: u32) ?c_int {
@@ -276,12 +284,27 @@ pub fn streamGroup(hidden: u32) ?c_int {
     return null;
 }
 
+/// Float4 threadgroup from the same `stream_threads` cap (at most `limit`): multiple of 32 dividing `hidden / 4`
+/// with `<= 4` float4s per thread.
+pub fn streamGroupVec4(hidden: u32, limit: u32) ?c_int {
+    if (hidden % 4 != 0) return null;
+    const d4 = hidden / 4;
+    var tg: u32 = (@min(@min(d4, limit), stream_threads) / 32) * 32;
+    while (tg >= 32) : (tg -= 32) if (d4 % tg == 0 and d4 / tg <= 4) return @intCast(tg);
+    return null;
+}
+
+/// After a refused stream launch of `tg` threads: lowers `stream_threads` below `tg` if a narrower group is left.
+fn narrowFrom(hidden: u32, tg: c_int) bool {
+    if (tg <= 32) return false;
+    stream_threads = @intCast(tg - 32);
+    return streamGroup(hidden) != null;
+}
+
 /// After a refused stream launch: whether a narrower threadgroup is left to try.
 fn narrow(hidden: u32) bool {
     const now = streamGroup(hidden) orelse return false;
-    if (now <= 32) return false;
-    stream_threads = @intCast(now - 32);
-    return streamGroup(hidden) != null;
+    return narrowFrom(hidden, now);
 }
 
 /// Threads a group every pipeline runs; a wider launch is evaluated at each instantiation's first dispatch, where a
@@ -327,34 +350,58 @@ pub fn runs(g: *const Graph, L: *const Layer, cfg: *const Config, h: Array) bool
 
 /// A later loop pass's inputs to `pre.metal`: the last pass's bank and normed output, the layer's message queries
 /// and its gates' dtype.
-const Messaged = struct { bank: Array, partial: Array, query: Array, gt: Dtype };
+pub const Messaged = struct { bank: Array, partial: Array, query: Array, gt: Dtype };
 
 /// `pre.metal` on the stream `h` `[1, S, D]`: its outputs in order.
-fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: Array, blocks: ?Array, query: Array, nw: [3]Array, inputs: c_int, msg: ?Messaged) ![5]Array {
+/// Uses float4 vectorization (`VEC4 = 1`) on wide prefill (`S > packed_rows`) when dtypes match and `D / 4` tiles `TG <= pre_vec4_max_threads`.
+pub fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: Array, blocks: ?Array, query: Array, nw: [3]Array, inputs: c_int, msg: ?Messaged, write_norm: bool, a_compact: bool) ![5]Array {
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(h)[1];
     const dt = ops.dtype(h);
     const q: c_int = if (query.ctx != null) ops.shape(query)[1] else 0;
+    const qc: c_int = if (q > 0) q else 1;
+    const nb: c_int = if (blocks) |b| ops.shape(b)[2] else 0;
     const eps = if (consts != null and consts.?.eps.ctx != null) consts.?.eps else try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1});
     const m: Messaged = msg orelse .{ .bank = h, .partial = h, .query = h, .gt = .float32 };
     const on = msg != null;
+    const nbk: c_int = if (on) ops.shape(m.bank)[2] else 0;
+    const compact = a_compact and (q == 0 or q == 1 or q == 3);
+    const a_rows: c_int = if (compact) qc else 3;
+    const ins = [_]Array{ h, blocks orelse h, if (q > 0) query else h, nw[0], nw[1], nw[2], m.bank, m.partial, m.query, eps };
+    const outs = [5]Out{
+        if (on) unused else .{ .shape = &.{ inputs, s, d }, .dtype = dt },
+        if (write_norm) .{ .shape = &.{ 1, s, d }, .dtype = .float32 } else unused,
+        if (on) .{ .shape = &.{ a_rows, s, d }, .dtype = .float32 } else unused,
+        if (on) .{ .shape = &.{ 4, s, d }, .dtype = .float32 } else unused,
+        if (on) .{ .shape = &.{ 3, s, 2 * d }, .dtype = m.gt } else unused,
+    };
+    var vec4_ok = s > packed_rows and floating(dt) and (blocks == null or ops.dtype(blocks.?) == .float32) and (q == 0 or ops.dtype(query) == .float32);
+    if (on) {
+        vec4_ok = vec4_ok and ops.dtype(m.bank) == .float32 and ops.dtype(m.partial) == .float32 and ops.dtype(m.query) == .float32 and floating(m.gt);
+    } else for (0..@intCast(inputs)) |j| {
+        if (ops.dtype(nw[j]) != dt) vec4_ok = false;
+    }
+    const r1 = 1 + q * (nb + 1) + (if (on) @as(c_int, 4) * (nbk + 1) else 0);
+    const r2 = qc + (if (on) @as(c_int, 4) else 0);
     while (true) {
-        const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
+        const vtg: ?c_int = if (vec4_ok) blk: {
+            const cand = streamGroupVec4(cfg.hidden_size, pre_vec4_max_threads) orelse break :blk null;
+            const tg_bytes = 4 * (@divExact(cand, 32) * (r1 + r2) + r1 + r2 + qc * (nb + 1) + 4 * (nbk + 1));
+            break :blk if (tg_bytes <= 32768) cand else null;
+        } else null;
+        const vec4 = vtg != null;
+        const tg = vtg orelse streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
         // Wide forwards launch one TG per row so BLK/BANK/HIN/QY/MQ are read once per row instead of D/TG times.
-        const one_tg = s >= 64 and @divExact(d, tg) <= 4;
-        return launchGrid(g, &pre_kernel, &.{ h, blocks orelse h, if (q > 0) query else h, nw[0], nw[1], nw[2], m.bank, m.partial, m.query, eps }, 5, .{
-            if (on) unused else .{ .shape = &.{ inputs, s, d }, .dtype = dt },
-            .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
-            if (on) .{ .shape = &.{ 3, s, d }, .dtype = .float32 } else unused,
-            if (on) .{ .shape = &.{ 4, s, d }, .dtype = .float32 } else unused,
-            if (on) .{ .shape = &.{ 3, s, 2 * d }, .dtype = m.gt } else unused,
-        }, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, &.{
-            .{ "T", .{ .dtype = dt } },                                    .{ "GT", .{ .dtype = m.gt } },
-            .{ "TG", .{ .int = tg } },                                     .{ "D", .{ .int = d } },
-            .{ "Q", .{ .int = q } },                                       .{ "J", .{ .int = inputs } },
-            .{ "NB", .{ .int = if (blocks) |b| ops.shape(b)[2] else 0 } }, .{ "MSG", .{ .int = @intFromBool(on) } },
-            .{ "NBK", .{ .int = if (on) ops.shape(m.bank)[2] else 0 } },   .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
-        }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+        const one_tg = vec4 or (s >= 64 and @divExact(d, tg) <= 4);
+        return launchGrid(g, &pre_kernel, &ins, 5, outs, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, &.{
+            .{ "T", .{ .dtype = dt } },                  .{ "GT", .{ .dtype = m.gt } },
+            .{ "TG", .{ .int = tg } },                   .{ "D", .{ .int = d } },
+            .{ "Q", .{ .int = q } },                     .{ "J", .{ .int = inputs } },
+            .{ "NB", .{ .int = nb } },                   .{ "MSG", .{ .int = @intFromBool(on) } },
+            .{ "NBK", .{ .int = nbk } },                 .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
+            .{ "VEC4", .{ .int = @intFromBool(vec4) } }, .{ "WRITE_NORM", .{ .int = @intFromBool(write_norm) } },
+            .{ "A_COMPACT", .{ .int = @intFromBool(compact) } },
+        }) catch |e| if (e == error.ThreadLimit and narrowFrom(cfg.hidden_size, tg)) continue else return e;
     }
 }
 
@@ -390,8 +437,8 @@ pub fn norm(g: *Graph, cfg: *const Config, y: Array, nw: [3]Array, n: c_int, dt:
     return normWithConsts(g, cfg, null, y, nw, n, dt, router);
 }
 
-/// Fused `gate (PROJ=1)` + `norm (ONE_TG=1)` for wide prefill rows (`s > packed_rows`, `router == null`):
-/// skips materializing the `[n, S, D]` f32 gated intermediate between `gate_kernel` and `norm_kernel`.
+/// Fused `gate (PROJ=1)` + gated RMS norm for wide prefill rows (`s > packed_rows`, `router == null`):
+/// skips materializing `[n, S, D]` f32 gated intermediate.
 fn gateNormPrefill(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, gates: *const layers.Gates, a: Array, ms: Array, st: Array, from: c_int, n: c_int, nw: [3]Array, dt: Dtype) !Array {
     const st32 = try g.astype(st, .float32);
     const forget = try g.matmul(st32, try g.transpose(try g.astype(try g.sliceAxis(gates.forget, 0, from, from + n), .float32), &.{ 0, 2, 1 }));
@@ -399,18 +446,25 @@ fn gateNormPrefill(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts,
     return normGated(g, cfg, consts, a, ms, forget, message, nw, n, dt);
 }
 
-/// `norm_kernel` with `GATED = 1`: fuses `(1 - tanh(forget)) * a + tanh(message) * ms` into weighted RMS norm.
+/// `norm_kernel` with `GATED = 1`: fuses `(1 - tanh(forget)) * a + tanh(message) * ms` into weighted RMS norm,
+/// supporting compact broadcast `a [1, S, D]` and float4 vectorization (`VEC4 = 1`) for wide multi-stream prefill.
 pub fn normGated(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, a: Array, ms: Array, forget: Array, message: Array, nw: [3]Array, n: c_int, dt: Dtype) !Array {
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(a)[1];
     const eps = if (consts != null and consts.?.eps.ctx != null) consts.?.eps else try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1});
+    const ins = [_]Array{ a, nw[0], nw[1], nw[2], a, eps, a, ms, forget, message };
+    const outs = [2]Out{ .{ .shape = &.{ n, s, d }, .dtype = dt }, unused };
+    var nw_match = floating(dt);
+    for (0..@intCast(n)) |j| if (ops.dtype(nw[j]) != dt) {
+        nw_match = false;
+    };
+    const vec4_ok = n > 1 and s > packed_rows and nw_match and ops.dtype(a) == .float32 and ops.dtype(ms) == .float32 and ops.dtype(forget) == .float32 and ops.dtype(message) == .float32;
     while (true) {
-        const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
-        const one_tg = @divExact(d, tg) <= 4;
-        const o = launchGrid(g, &norm_kernel, &.{ a, nw[0], nw[1], nw[2], a, eps, a, ms, forget, message }, 2, .{
-            .{ .shape = &.{ n, s, d }, .dtype = dt },
-            unused,
-        }, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, &.{
+        const vtg = if (vec4_ok) streamGroupVec4(cfg.hidden_size, norm_vec4_max_threads) else null;
+        const vec4 = vtg != null;
+        const tg = vtg orelse streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
+        const one_tg = vec4 or @divExact(d, tg) <= 4;
+        const o = launchGrid(g, &norm_kernel, &ins, 2, outs, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, &.{
             .{ "T", .{ .dtype = dt } },
             .{ "TG", .{ .int = tg } },
             .{ "D", .{ .int = d } },
@@ -418,7 +472,8 @@ pub fn normGated(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, a
             .{ "E", .{ .int = 0 } },
             .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
             .{ "GATED", .{ .int = 1 } },
-        }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+            .{ "VEC4", .{ .int = @intFromBool(vec4) } },
+        }) catch |e| if (e == error.ThreadLimit and narrowFrom(cfg.hidden_size, tg)) continue else return e;
         return o[0];
     }
 }
@@ -442,6 +497,7 @@ fn normWithConsts(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, 
             .{ "E", .{ .int = experts_n } },
             .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
             .{ "GATED", .{ .int = 0 } },
+            .{ "VEC4", .{ .int = 0 } },
         }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
     }
 }
@@ -468,6 +524,10 @@ fn gateDowns(g: *Graph, x: Array, gates: *const layers.Gates, from: c_int, n: c_
 
 /// `layers.project`. `bank` is the last pass's bank and normed output on a later loop pass.
 pub fn pre(g: *Graph, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array) !Fore {
+    return preWith(g, L, w, h, blocks, bank, true);
+}
+
+fn preWith(g: *Graph, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array, write_norm: bool) !Fore {
     const cfg = &w.cfg;
     const dt = ops.dtype(h);
     var x: Array = undefined;
@@ -475,16 +535,20 @@ pub fn pre(g: *Graph, L: *const Layer, w: *const Body, h: Array, blocks: ?Array,
     var messages: ?Array = null;
     if (bank) |bk| {
         const gates = &(L.gates orelse return error.Inkling2NoMessageGate);
-        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, 3, .{ .bank = bk[0], .partial = bk[1], .query = L.message_query, .gt = ops.dtype(gates.down) });
+        const gt = ops.dtype(gates.down);
+        const msg: Messaged = .{ .bank = bk[0], .partial = bk[1], .query = L.message_query, .gt = gt };
+        const wide_gate = ops.shape(h)[1] > packed_rows;
+        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, 3, msg, write_norm, wide_gate);
         const st = try gateDowns(g, o[4], gates, 0, 3);
-        x = if (ops.shape(st)[1] > packed_rows and @import("../../mlx/device.zig").naxAvailable())
+        x = if (wide_gate)
             try gateNormPrefill(g, cfg, &w.consts, gates, o[2], o[3], st, 0, 3, L.in_norm, dt)
         else
             (try normWithConsts(g, cfg, &w.consts, try gate(g, gates, o[2], o[3], st, 0, 3), L.in_norm, 3, dt, null))[0];
         normed = o[1];
         messages = o[3];
     } else {
-        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, if (L.global) 3 else 1, null);
+        const ins: c_int = if (L.global) 3 else 1;
+        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, ins, null, write_norm, false);
         x = o[0];
         normed = o[1];
     }
@@ -500,13 +564,25 @@ pub fn pre(g: *Graph, L: *const Layer, w: *const Body, h: Array, blocks: ?Array,
 pub fn finalStream(g: *Graph, w: *const Body, h: Array, blocks: ?Array, norm_weight: Array) !?Array {
     if (!mlx.streamIsGpu(g.s) or !enabled() or streamGroup(w.cfg.hidden_size) == null) return null;
     if (!floating(ops.dtype(h)) or !floating(ops.dtype(norm_weight))) return null;
-    return (try streams(g, &w.cfg, &w.consts, h, blocks, w.final_query, @splat(norm_weight), 1, null))[0];
+    return (try streams(g, &w.cfg, &w.consts, h, blocks, w.final_query, @splat(norm_weight), 1, null, false, false))[0];
 }
 
-/// What the attention read takes: q (clipped; `[1, H, 1, hd]` log-scaled at one row, `[1, S, H, hd]` for more), the
-/// k and v rows the cache appends `[1, Hkv, S, hd]`, the output gate's sigmoid `[S * H * hd]` f32, and at one row its
-/// additive bias `[1, H, 1, keys]`, for more the clipped relative states `[1, S, H, d_rel]`.
-pub const Prep = struct { q: Array, k: Array, v: Array, gate: Array, bias: Array, rel: Array };
+/// What the attention read takes: q (clipped; `[1, H, 1, hd]` log-scaled at one row, `[1, S, H, hd]` for more,
+/// or `[1, H, S, hd]` when `q_head_major`), the k and v rows the cache appends `[1, Hkv, S, hd]`, the output gate's
+/// sigmoid `[S * H * hd]` f32 (or raw `GP` when `gate_raw`), and at one row its additive bias `[1, H, 1, keys]`,
+/// for more the clipped relative states `[1, S, H, d_rel]`.
+pub const Prep = struct {
+    q: Array,
+    k: Array,
+    v: Array,
+    gate: Array,
+    bias: Array,
+    rel: Array,
+    /// True when `prep_kernel` emitted `q` head-major `[1, H, S, hd]` (`HEAD_MAJOR = 1`).
+    q_head_major: bool = false,
+    /// True when `gate` is raw pre-sigmoid `GP [1, S, H * hd]` (`WRITE_GATE = 0`, `relattn_nax` `GATED = 2`).
+    gate_raw: bool = false,
+};
 
 /// The keys a one-row read of `L` sees once its row makes the sequence `total` long.
 pub fn keysSeen(L: *const Layer, cfg: *const Config, total: c_int) c_int {
@@ -520,20 +596,20 @@ pub fn prep(g: *Graph, L: *const Layer, cfg: *const Config, proj: *const [6]Arra
 }
 
 pub fn prepWith(g: *Graph, L: *const Layer, cfg: *const Config, proj: *const [6]Array, taps: ?[2]Array, st: Array, tau: f32, keys: c_int, parent: ?Array) !?Prep {
-    return prepWithConsts(g, L, cfg, null, proj, taps, st, tau, keys, parent);
+    return prepWithConsts(g, L, cfg, null, proj, taps, st, tau, keys, parent, false);
 }
 
-fn prepWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, proj: *const [6]Array, taps: ?[2]Array, st: Array, tau: f32, keys: c_int, parent: ?Array) !?Prep {
+pub fn prepWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, proj: *const [6]Array, taps: ?[2]Array, st: Array, tau: f32, keys: c_int, parent: ?Array, head_major_ok: bool) !?Prep {
     const dt = ops.dtype(proj[0]);
-    for (proj) |x| if (ops.dtype(x) != dt) return null;
     // A head is one threadgroup.
     if (!floating(dt) or cfg.head_dim > sure_threads) return null;
+    for (proj) |x| if (ops.dtype(x) != dt) return null;
     const dynamic = L.k_conv == .dynamic;
     const kw = if (dynamic) L.k_conv.dynamic.static else L.k_conv.static;
     const vw = if (dynamic) L.v_conv.dynamic.static else L.v_conv.static;
+    if (ops.dtype(kw) != ops.dtype(vw) or ops.dtype(L.q_scale) != ops.dtype(L.rel_scale)) return null;
     const dyn: [2]Array = taps orelse .{ proj[4], proj[5] };
     if (ops.dtype(dyn[0]) != dt or ops.dtype(dyn[1]) != dt) return null;
-
     const s = ops.shape(proj[0])[1];
     const wide = s > 1;
     const heads: c_int = @intCast(cfg.num_attention_heads);
@@ -547,22 +623,45 @@ fn prepWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*cons
         (if (dynamic) consts.?.prep_pr_dyn else consts.?.prep_pr_static)
     else
         Array{};
-    const pr = if (cached_pr.ctx != null) cached_pr else try g.fromSlice(f32, &.{ cfg.qk_clip, cfg.rel_clip, cfg.rms_norm_eps, tau, conv_scale, @floatFromInt(keys) }, &.{6});
+    const pr = if (cached_pr.ctx != null)
+        cached_pr
+    else
+        try g.fromSlice(f32, &.{ cfg.qk_clip, cfg.rel_clip, cfg.rms_norm_eps, tau, conv_scale, @floatFromInt(keys) }, &.{6});
     const par = parent orelse (if (consts != null and consts.?.zero_i32.ctx != null) consts.?.zero_i32 else try g.zeros(&.{1}, .int32));
+    const strip: c_int = if (wide and parent == null and keys == 0 and s > small_rows and ops.shape(st)[0] == 1 and @rem(hd, 32) == 0) 32 else 0;
+    // Head-major Q and raw-GP gating feed `relattn_nax.metal` (`GATED=2`); global layers keep `WRITE_GATE=1` under its 128-reg cliff.
+    const head_major = strip > 0 and head_major_ok and (dt == .bfloat16 or dt == .float16) and @import("../../mlx/device.zig").naxAvailable();
+    const write_gate = !(head_major and !L.global);
+    const grid: [3]c_int = if (strip > 0) .{
+        @divTrunc(s + strip - 1, strip) * hd,
+        heads + 2 * kv_heads + @divTrunc(heads * d_rel + hd - 1, hd),
+        1,
+    } else .{ heads * hd + 2 * kv_dim + heads * (if (wide) d_rel else keys), s, 1 };
     const o = try launchGrid(g, &prep_kernel, &.{ proj[0], proj[1], proj[2], proj[4], proj[5], dyn[0], dyn[1], st, kw, vw, L.q_scale, L.rel_scale, L.rel_proj_rev, pr, par }, 6, .{
-        .{ .shape = if (wide) &.{ 1, s, heads, hd } else &.{ 1, heads, 1, hd }, .dtype = dt },
-        .{ .shape = &.{s * heads * hd}, .dtype = .float32 },
+        .{ .shape = if (head_major) &.{ 1, heads, s, hd } else if (wide) &.{ 1, s, heads, hd } else &.{ 1, heads, 1, hd }, .dtype = dt },
+        if (write_gate) .{ .shape = &.{s * heads * hd}, .dtype = .float32 } else unused,
         .{ .shape = &.{ 1, kv_heads, s, hd }, .dtype = dt },
         .{ .shape = &.{ 1, kv_heads, s, hd }, .dtype = dt },
         if (wide) unused else .{ .shape = &.{ 1, heads, 1, keys }, .dtype = dt },
         if (wide) .{ .shape = &.{ 1, s, heads, d_rel }, .dtype = dt } else unused,
-    }, .{ heads * hd + 2 * kv_dim + heads * (if (wide) d_rel else keys), s, 1 }, .{ hd, 1, 1 }, &.{
-        .{ "T", .{ .dtype = dt } },                  .{ "WT", .{ .dtype = ops.dtype(kw) } },                .{ "S", .{ .dtype = ops.dtype(L.q_scale) } },
-        .{ "H", .{ .int = heads } },                 .{ "HD", .{ .int = hd } },                             .{ "HKV", .{ .int = kv_heads } },
-        .{ "DREL", .{ .int = d_rel } },              .{ "KT", .{ .int = kt } },                             .{ "DYN", .{ .int = @intFromBool(dynamic) } },
+    }, grid, .{ hd, 1, 1 }, &.{
+        .{ "T", .{ .dtype = dt } },                  .{ "WT", .{ .dtype = ops.dtype(kw) } },             .{ "S", .{ .dtype = ops.dtype(L.q_scale) } },
+        .{ "H", .{ .int = heads } },                 .{ "HD", .{ .int = hd } },                          .{ "HKV", .{ .int = kv_heads } },
+        .{ "DREL", .{ .int = d_rel } },              .{ "KT", .{ .int = kt } },                          .{ "DYN", .{ .int = @intFromBool(dynamic) } },
         .{ "WIDE", .{ .int = @intFromBool(wide) } }, .{ "TREE", .{ .int = @intFromBool(parent != null) } },
+        .{ "STRIP", .{ .int = strip } },             .{ "HEAD_MAJOR", .{ .int = @intFromBool(head_major) } },
+        .{ "WRITE_GATE", .{ .int = @intFromBool(write_gate) } },
     });
-    return .{ .q = o[0], .gate = o[1], .k = o[2], .v = o[3], .bias = o[4], .rel = o[5] };
+    return .{
+        .q = o[0],
+        .gate = if (write_gate) o[1] else proj[1],
+        .k = o[2],
+        .v = o[3],
+        .bias = o[4],
+        .rel = o[5],
+        .q_head_major = head_major,
+        .gate_raw = !write_gate,
+    };
 }
 
 /// `x` (any shape) times the output gate's sigmoid element by element, `[1, S, H * hd]` in its dtype.
@@ -686,13 +785,18 @@ pub fn relativeNax(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array
 }
 
 fn relativeNaxWith(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int, out_gate: ?Array) !?Array {
-    const dt = ops.dtype(q_rows);
+    return naxReadLayer(g, L, cfg, consts, q_rows, rel_states, sinks, k, v, offset, out_gate, false, false);
+}
+
+fn naxReadLayer(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, q_in: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int, out_gate: ?Array, gate_raw: bool, q_head_major: bool) !?Array {
+    const dt = ops.dtype(q_in);
     const hd: c_int = @intCast(cfg.head_dim);
     if ((dt != .bfloat16 and dt != .float16) or ops.dtype(k) != dt or ops.dtype(v) != dt or !floating(ops.dtype(sinks)) or @rem(hd, 16) != 0) return null;
     if (!mlx.streamIsGpu(g.s) or !enabled() or !@import("../../mlx/device.zig").naxAvailable()) return null;
-    const q = try g.transpose(q_rows, &.{ 0, 2, 1, 3 });
+    const q = if (q_head_major) q_in else try g.transpose(q_in, &.{ 0, 2, 1, 3 });
+    const rel_c = if (q_head_major) rel_states else try g.contiguous(rel_states);
     const rproj = try relProjT(g, L, dt);
-    return try naxReadFull(g, consts, q, k, v, try g.contiguous(rel_states), rproj, sinks, out_gate, if (L.global) 0 else @intCast(cfg.sliding_window), L.global, offset, @intCast(cfg.log_n_floor), cfg.log_alpha);
+    return try naxReadFullMode(g, consts, q, k, v, rel_c, rproj, sinks, out_gate, gate_raw, if (L.global) 0 else @intCast(cfg.sliding_window), L.global, offset, @intCast(cfg.log_n_floor), cfg.log_alpha);
 }
 
 /// `relattn_nax.metal` over prepared inputs: `q` `[1, H, S, hd]`, `k` and `v` `[1, Hkv, keys, hd]`, `rel_states`
@@ -702,6 +806,10 @@ pub fn naxRead(g: *Graph, q: Array, k: Array, v: Array, rel_states: Array, rproj
 }
 
 pub fn naxReadFull(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, out_gate: ?Array, window: c_int, global: bool, offset: c_int, log_n_floor: c_int, log_alpha: f32) !Array {
+    return naxReadFullMode(g, consts, q, k, v, rel_states, rproj, sinks, out_gate, false, window, global, offset, log_n_floor, log_alpha);
+}
+
+pub fn naxReadFullMode(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, out_gate: ?Array, gate_raw: bool, window: c_int, global: bool, offset: c_int, log_n_floor: c_int, log_alpha: f32) !Array {
     const dt = ops.dtype(q);
     const sh = ops.shape(q);
     const heads = sh[1];
@@ -711,10 +819,10 @@ pub fn naxReadFull(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array,
         consts.?.rel_params
     else
         try g.fromSlice(f32, &.{ 1.0 / @sqrt(@as(f32, @floatFromInt(hd))), log_alpha }, &.{2});
-    const fused_gate = out_gate != null;
+    const gated_mode: c_int = if (out_gate == null) 0 else if (gate_raw) 2 else 1;
     const o = try launchGrid(g, &relattn_nax_kernel, &.{
         q, k, v, rel_states, rproj, sinks, out_gate orelse gather_qmm_nax.wtArg(.{}), try g.fromSlice(i32, &.{ s, ops.shape(k)[2], offset, log_n_floor }, &.{4}), params,
-    }, 1, .{.{ .shape = if (fused_gate) &.{ 1, s, heads * hd } else &.{ 1, s, heads, hd }, .dtype = dt }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
+    }, 1, .{.{ .shape = if (gated_mode != 0) &.{ 1, s, heads * hd } else &.{ 1, s, heads, hd }, .dtype = dt }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
         .{ "T", .{ .dtype = dt } },
         .{ "ST", .{ .dtype = ops.dtype(sinks) } },
         .{ "D", .{ .int = hd } },
@@ -723,7 +831,7 @@ pub fn naxReadFull(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array,
         .{ "R", .{ .int = ops.shape(rproj)[0] } },
         .{ "DREL", .{ .int = ops.shape(rproj)[1] } },
         .{ "WINDOW", .{ .int = window } },
-        .{ "GATED", .{ .int = @intFromBool(fused_gate) } },
+        .{ "GATED", .{ .int = gated_mode } },
         .{ "GLOBAL", .{ .int = @intFromBool(global) } },
     });
     return o[0];
@@ -783,8 +891,8 @@ pub fn markovFoldQ8(g: *Graph, p: Array, fq: Array, fs: Array, fqb: Array, fold_
     const o = try launch(g, &markov_fold_q8_kernel, &.{ p, fq, fs, fqb, fold_bias, base, step, cap, step }, 5, .{
         .{ .shape = &.{groups}, .dtype = .float32 }, .{ .shape = &.{groups}, .dtype = .uint32 }, .{ .shape = &.{groups}, .dtype = .float32 }, unused, unused,
     }, groups * markov_tg, markov_tg, &.{
-        .{ "T", .{ .dtype = dt } },          .{ "R", .{ .int = rank } },      .{ "GS", .{ .int = gs } }, .{ "TG", .{ .int = markov_tg } },
-        .{ "VPT", .{ .int = markov_cols } }, .{ "VOCAB", .{ .int = vocab } }, .{ "LAW", .{ .int = 0 } },
+        .{ "T", .{ .dtype = dt } },          .{ "BT", .{ .dtype = ops.dtype(base) } }, .{ "R", .{ .int = rank } }, .{ "GS", .{ .int = gs } },
+        .{ "TG", .{ .int = markov_tg } },    .{ "VPT", .{ .int = markov_cols } },      .{ "VOCAB", .{ .int = vocab } }, .{ "LAW", .{ .int = 0 } },
     });
     return .{ o[0], o[1], o[2] };
 }
@@ -801,8 +909,8 @@ pub fn markovFoldQ8Law(g: *Graph, p: Array, fq: Array, fs: Array, fqb: Array, fo
         .{ .shape = &.{groups}, .dtype = .float32 },
         .{ .shape = &.{ 1, vocab }, .dtype = .float32 },
     }, groups * markov_tg, markov_tg, &.{
-        .{ "T", .{ .dtype = dt } },          .{ "R", .{ .int = rank } },      .{ "GS", .{ .int = gs } }, .{ "TG", .{ .int = markov_tg } },
-        .{ "VPT", .{ .int = markov_cols } }, .{ "VOCAB", .{ .int = vocab } }, .{ "LAW", .{ .int = 1 } },
+        .{ "T", .{ .dtype = dt } },          .{ "BT", .{ .dtype = ops.dtype(base) } }, .{ "R", .{ .int = rank } }, .{ "GS", .{ .int = gs } },
+        .{ "TG", .{ .int = markov_tg } },    .{ "VPT", .{ .int = markov_cols } },      .{ "VOCAB", .{ .int = vocab } }, .{ "LAW", .{ .int = 1 } },
     });
 }
 
@@ -820,40 +928,57 @@ fn foldBatchTile(b: c_int) struct { nb: c_int, vpt: c_int } {
     return .{ .nb = 8, .vpt = 2 };
 }
 
+/// Q8 tile keeps `VPT=4` (`uchar4` 32-bit loads) and `NB <= 4` (low register pressure; `fold_q` stays SLC-resident across `grid.y`).
+fn foldBatchTileQ8(b: c_int) struct { nb: c_int, vpt: c_int } {
+    if (b <= 2) return .{ .nb = 2, .vpt = 4 };
+    return .{ .nb = 4, .vpt = 4 };
+}
+
+fn launchFoldBatch(g: *Graph, p: Array, fold: Array, fs: Array, fqb: Array, fold_bias: Array, base: Array, step: Array, vocab: c_int, cap: Array, dt: Dtype, comptime q8: bool, comptime sg_out: bool) ![3]Array {
+    const b = ops.shape(p)[0];
+    const rank = ops.shape(fold)[0];
+    const gs: c_int = if (q8) @divExact(rank, ops.shape(fs)[0]) else 64;
+    const tile = if (q8) foldBatchTileQ8(b) else foldBatchTile(b);
+    const groups = @divTrunc(vocab + markov_tg * tile.vpt - 1, markov_tg * tile.vpt);
+    const nt: c_int = if (sg_out) groups * @divExact(markov_tg, 32) * 4 else groups;
+    const bg = @divTrunc(b + tile.nb - 1, tile.nb);
+    return launchGrid(g, &markov_fold_batch_kernel, &.{ p, fold, fold_bias, base, step, cap, fs, fqb }, 3, .{
+        .{ .shape = &.{ b, nt }, .dtype = .float32 },
+        .{ .shape = &.{ b, nt }, .dtype = .uint32 },
+        if (sg_out) unused else .{ .shape = &.{ b, nt }, .dtype = .float32 },
+    }, .{ groups * markov_tg, bg, 1 }, .{ markov_tg, 1, 1 }, &.{
+        .{ "T", .{ .dtype = dt } },
+        .{ "BT", .{ .dtype = ops.dtype(base) } },
+        .{ "R", .{ .int = rank } },
+        .{ "TG", .{ .int = markov_tg } },
+        .{ "VPT", .{ .int = tile.vpt } },
+        .{ "VOCAB", .{ .int = vocab } },
+        .{ "NB", .{ .int = tile.nb } },
+        .{ "SG_OUT", .{ .int = @intFromBool(sg_out) } },
+        .{ "Q8", .{ .int = @intFromBool(q8) } },
+        .{ "GS", .{ .int = gs } },
+    });
+}
+
 /// `markov_fold_batch.metal`: batched fold over `B` lanes (`P [B, 3R]`, `BASE [B, steps, V]`).
 pub fn markovFoldBatch(g: *Graph, p: Array, fold: Array, fold_bias: Array, base: Array, step: Array, vocab: c_int, cap: Array) ![3]Array {
-    const b = ops.shape(p)[0];
-    const tile = foldBatchTile(b);
-    const groups = @divTrunc(vocab + markov_tg * tile.vpt - 1, markov_tg * tile.vpt);
-    const bg = @divTrunc(b + tile.nb - 1, tile.nb);
-    return launchGrid(g, &markov_fold_batch_kernel, &.{ p, fold, fold_bias, base, step, cap }, 3, .{
-        .{ .shape = &.{ b, groups }, .dtype = .float32 },
-        .{ .shape = &.{ b, groups }, .dtype = .uint32 },
-        .{ .shape = &.{ b, groups }, .dtype = .float32 },
-    }, .{ groups * markov_tg, bg, 1 }, .{ markov_tg, 1, 1 }, &.{
-        .{ "T", .{ .dtype = ops.dtype(fold) } }, .{ "R", .{ .int = ops.shape(fold)[0] } }, .{ "TG", .{ .int = markov_tg } },
-        .{ "VPT", .{ .int = tile.vpt } },        .{ "VOCAB", .{ .int = vocab } },          .{ "NB", .{ .int = tile.nb } },
-        .{ "SG_OUT", .{ .int = 0 } },
-    });
+    return launchFoldBatch(g, p, fold, fold, fold, fold_bias, base, step, vocab, cap, ops.dtype(fold), false, false);
+}
+
+/// `markov_fold_batch.metal` (`Q8 = 1`): 8-bit group-64 batched fold over `B` lanes (54.7 MB fits in SLC).
+pub fn markovFoldBatchQ8(g: *Graph, p: Array, fq: Array, fs: Array, fqb: Array, fold_bias: Array, base: Array, step: Array, vocab: c_int, cap: Array, dt: Dtype) ![3]Array {
+    return launchFoldBatch(g, p, fq, fs, fqb, fold_bias, base, step, vocab, cap, dt, true, false);
 }
 
 /// `markov_fold_batch.metal` (`SG_OUT = 1`): emits exact top-4 candidates per simdgroup (`groups * (TG/32) * 4` per lane)
 /// so dense common-token BPE blocks retain competing candidates for top-K sampling.
 pub fn markovFoldBatchSg(g: *Graph, p: Array, fold: Array, fold_bias: Array, base: Array, step: Array, vocab: c_int, cap: Array) ![3]Array {
-    const b = ops.shape(p)[0];
-    const tile = foldBatchTile(b);
-    const groups = @divTrunc(vocab + markov_tg * tile.vpt - 1, markov_tg * tile.vpt);
-    const nt = groups * @divExact(markov_tg, 32) * 4;
-    const bg = @divTrunc(b + tile.nb - 1, tile.nb);
-    return launchGrid(g, &markov_fold_batch_kernel, &.{ p, fold, fold_bias, base, step, cap }, 3, .{
-        .{ .shape = &.{ b, nt }, .dtype = .float32 },
-        .{ .shape = &.{ b, nt }, .dtype = .uint32 },
-        unused,
-    }, .{ groups * markov_tg, bg, 1 }, .{ markov_tg, 1, 1 }, &.{
-        .{ "T", .{ .dtype = ops.dtype(fold) } }, .{ "R", .{ .int = ops.shape(fold)[0] } }, .{ "TG", .{ .int = markov_tg } },
-        .{ "VPT", .{ .int = tile.vpt } },        .{ "VOCAB", .{ .int = vocab } },          .{ "NB", .{ .int = tile.nb } },
-        .{ "SG_OUT", .{ .int = 1 } },
-    });
+    return launchFoldBatch(g, p, fold, fold, fold, fold_bias, base, step, vocab, cap, ops.dtype(fold), false, true);
+}
+
+/// `markov_fold_batch.metal` (`SG_OUT = 1, Q8 = 1`): 8-bit SLC batched fold emitting exact top-4 candidates per simdgroup.
+pub fn markovFoldBatchSgQ8(g: *Graph, p: Array, fq: Array, fs: Array, fqb: Array, fold_bias: Array, base: Array, step: Array, vocab: c_int, cap: Array, dt: Dtype) ![3]Array {
+    return launchFoldBatch(g, p, fq, fs, fqb, fold_bias, base, step, vocab, cap, dt, true, true);
 }
 
 /// `markov_pick_batch.metal`: batched pick over `B` lanes returning `{ token [B], confidence [B], state [B, 1, R] }`.
@@ -893,48 +1018,58 @@ pub fn markovPickSample(g: *Graph, pm: Array, pi: Array, p: Array, state: Array,
     return .{ .token = o[0], .cands = o[1], .probs = o[2], .draw = o[3], .state = o[4] };
 }
 
-/// Batched Markov step for `B` lanes: reads `fold` once per 8 lanes. `state` `[B, 1, R]`, `rows` `[B, steps, H]`,
-/// `newest` `[B, 1, H]`, `tokens` `[B]` int32, `base` `[B, steps, V]` f32; returns `{ token [B], confidence [B], state [B, 1, R] }`.
-pub fn markovStepBatch(g: *Graph, rnn: Array, rnn_bias: Array, state: Array, prev_rows: Array, rows: Array, newest: Array, tokens: Array, fold: Array, fold_bias: Array, base: Array, at: c_int, vocab: c_int, softcap: f32) !MarkovStep {
+/// `markov_rnn.metal` for `B` lanes: returns `P [B, 3 * R]` f32.
+pub fn markovRnnBatch(g: *Graph, rnn: Array, rnn_bias: Array, state: Array, prev_rows: Array, rows: Array, newest: Array, tokens: Array, step: Array) !Array {
     const b = ops.shape(state)[0];
     const rank = @divExact(ops.shape(rnn)[0], 3);
-    const step = try g.fromSlice(i32, &.{at}, &.{1});
-    const cap = try g.fromSlice(f32, &.{softcap}, &.{1});
-    const p = (try launchGrid(g, &markov_rnn_kernel, &.{ rnn, rnn_bias, state, prev_rows, rows, newest, tokens, step }, 1, .{.{ .shape = &.{ b, 3 * rank }, .dtype = .float32 }}, .{ 32 * 3 * rank, b, 1 }, .{ 256, 1, 1 }, &.{
+    const o = try launchGrid(g, &markov_rnn_kernel, &.{ rnn, rnn_bias, state, prev_rows, rows, newest, tokens, step }, 1, .{.{ .shape = &.{ b, 3 * rank }, .dtype = .float32 }}, .{ 32 * 3 * rank, b, 1 }, .{ 256, 1, 1 }, &.{
         .{ "T", .{ .dtype = ops.dtype(rnn) } }, .{ "R", .{ .int = rank } }, .{ "H", .{ .int = ops.shape(rows)[2] } },
-    }))[0];
-    const part = try markovFoldBatch(g, p, fold, fold_bias, base, step, vocab, cap);
-    const o = try markovPickBatch(g, part, p, state, cap);
-    return .{ .token = o[0], .confidence = o[1], .state = o[2] };
+    });
+    return o[0];
 }
 
 /// Batched sampled Markov step for `B` lanes: shares one `fold` read per tile and emits a top-K sparse proposal for
 /// `sampleAndAcceptTree` (`K = markov_sample_k`, `lparams` `[B, 4]` `{ temp, top_k, top_p, min_p }`).
 pub fn markovStepBatchSampled(g: *Graph, rnn: Array, rnn_bias: Array, state: Array, prev_rows: Array, rows: Array, newest: Array, tokens: Array, fold: Array, fold_bias: Array, base: Array, at: c_int, vocab: c_int, cap: Array, lparams: Array, seeds: Array) !MarkovSampledStep {
-    const b = ops.shape(state)[0];
-    const rank = @divExact(ops.shape(rnn)[0], 3);
     const step = try g.fromSlice(i32, &.{at}, &.{1});
-    const p = (try launchGrid(g, &markov_rnn_kernel, &.{ rnn, rnn_bias, state, prev_rows, rows, newest, tokens, step }, 1, .{.{ .shape = &.{ b, 3 * rank }, .dtype = .float32 }}, .{ 32 * 3 * rank, b, 1 }, .{ 256, 1, 1 }, &.{
-        .{ "T", .{ .dtype = ops.dtype(rnn) } }, .{ "R", .{ .int = rank } }, .{ "H", .{ .int = ops.shape(rows)[2] } },
-    }))[0];
+    const p = try markovRnnBatch(g, rnn, rnn_bias, state, prev_rows, rows, newest, tokens, step);
     const part = try markovFoldBatchSg(g, p, fold, fold_bias, base, step, vocab, cap);
     return markovPickSample(g, part[0], part[1], p, state, cap, lparams, seeds, step, markov_sample_k);
 }
 
-/// `markov_pick_rnn.metal`: fused pick of step `at - 1` + RNN projection of step `at` in one launch.
-pub fn markovPickRnn(g: *Graph, part: [3]Array, p: Array, state: Array, cap: Array, rnn: Array, rnn_bias: Array, prev_rows: Array, rows: Array, newest: Array, next_step: Array) ![4]Array {
-    const rank = @divExact(ops.shape(p)[0], 3);
-    const o = try launch(g, &markov_pick_rnn_kernel, &.{ part[0], part[1], part[2], part[0], p, state, cap, rnn, rnn_bias, prev_rows, rows, newest, next_step }, 5, .{
-        .{ .shape = &.{1}, .dtype = .int32 },
-        .{ .shape = &.{1}, .dtype = .float32 },
-        .{ .shape = &.{ 1, 1, rank }, .dtype = ops.dtype(state) },
-        .{ .shape = &.{3 * rank}, .dtype = .float32 },
+/// Batched sampled Markov step with 8-bit group-64 quantized fold (54.7 MB fits in SLC).
+pub fn markovStepBatchSampledQ8(g: *Graph, rnn: Array, rnn_bias: Array, state: Array, prev_rows: Array, rows: Array, newest: Array, tokens: Array, fq: Array, fs: Array, fqb: Array, fold_bias: Array, base: Array, at: c_int, vocab: c_int, cap: Array, lparams: Array, seeds: Array, dt: Dtype) !MarkovSampledStep {
+    const step = try g.fromSlice(i32, &.{at}, &.{1});
+    const p = try markovRnnBatch(g, rnn, rnn_bias, state, prev_rows, rows, newest, tokens, step);
+    const part = try markovFoldBatchSgQ8(g, p, fq, fs, fqb, fold_bias, base, step, vocab, cap, dt);
+    return markovPickSample(g, part[0], part[1], p, state, cap, lparams, seeds, step, markov_sample_k);
+}
+
+fn launchPickRnn(g: *Graph, part: [3]Array, p: Array, state: Array, cap: Array, rnn: Array, rnn_bias: Array, prev_rows: Array, rows: Array, newest: Array, next_step: Array, comptime batched: bool) ![4]Array {
+    const b: c_int = if (batched) ops.shape(state)[0] else 1;
+    const rank = @divExact(ops.shape(p)[if (batched) 1 else 0], 3);
+    const pn_out: Out = if (batched) .{ .shape = &.{ b, 3 * rank }, .dtype = .float32 } else .{ .shape = &.{3 * rank}, .dtype = .float32 };
+    const o = try launchGrid(g, &markov_pick_rnn_kernel, &.{ part[0], part[1], part[2], part[0], p, state, cap, rnn, rnn_bias, prev_rows, rows, newest, next_step }, 5, .{
+        .{ .shape = &.{b}, .dtype = .int32 },
+        .{ .shape = &.{b}, .dtype = .float32 },
+        .{ .shape = &.{ b, 1, rank }, .dtype = ops.dtype(state) },
+        pn_out,
         unused,
-    }, 32 * 3 * rank, 256, &.{
+    }, .{ 32 * 3 * rank, b, 1 }, .{ 256, 1, 1 }, &.{
         .{ "T", .{ .dtype = ops.dtype(state) } }, .{ "R", .{ .int = rank } },   .{ "H", .{ .int = ops.shape(rows)[2] } },
-        .{ "LAW", .{ .int = 0 } },                .{ "DO_RNN", .{ .int = 1 } },
+        .{ "LAW", .{ .int = 0 } },                .{ "DO_RNN", .{ .int = 1 } }, .{ "BATCHED", .{ .int = @intFromBool(batched) } },
     });
     return .{ o[0], o[1], o[2], o[3] };
+}
+
+/// `markov_pick_rnn.metal`: fused pick of step `at - 1` + RNN projection of step `at` in one launch.
+pub fn markovPickRnn(g: *Graph, part: [3]Array, p: Array, state: Array, cap: Array, rnn: Array, rnn_bias: Array, prev_rows: Array, rows: Array, newest: Array, next_step: Array) ![4]Array {
+    return launchPickRnn(g, part, p, state, cap, rnn, rnn_bias, prev_rows, rows, newest, next_step, false);
+}
+
+/// `markov_pick_rnn.metal` (`BATCHED=1`): fused pick of step `at - 1` + RNN projection of step `at` across `B` lanes.
+pub fn markovPickRnnBatch(g: *Graph, part: [3]Array, p: Array, state: Array, cap: Array, rnn: Array, rnn_bias: Array, prev_rows: Array, rows: Array, newest: Array, next_step: Array) ![4]Array {
+    return launchPickRnn(g, part, p, state, cap, rnn, rnn_bias, prev_rows, rows, newest, next_step, true);
 }
 
 /// `markov_pick_rnn.metal` (`LAW=1`): reduces Gumbel-max pick + softmax LSE, optionally running next-step RNN (`do_rnn`).
@@ -948,7 +1083,7 @@ pub fn markovPickRnnLaw(g: *Graph, part: [4]Array, p: Array, state: Array, cap: 
         .{ .shape = &.{1}, .dtype = .float32 },
     }, if (do_rnn) 32 * 3 * rank else 256, 256, &.{
         .{ "T", .{ .dtype = ops.dtype(state) } }, .{ "R", .{ .int = rank } },                      .{ "H", .{ .int = ops.shape(rows)[2] } },
-        .{ "LAW", .{ .int = 1 } },                .{ "DO_RNN", .{ .int = @intFromBool(do_rnn) } },
+        .{ "LAW", .{ .int = 1 } },                .{ "DO_RNN", .{ .int = @intFromBool(do_rnn) } }, .{ "BATCHED", .{ .int = 0 } },
     });
 }
 
@@ -1390,6 +1525,13 @@ pub fn splitReadLanesM4(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: 
 
 /// A few or a prompt's rows read behind the keys `k`, `v` (the rows at their last S), gated.
 fn readRows(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array, k: Array, v: Array, offset: c_int, _: c_int) !Array {
+    if (p.q_head_major) {
+        if (try naxReadLayer(g, L, cfg, consts, p.q, p.rel, sinks, k, v, offset, p.gate, p.gate_raw, true)) |out| return out;
+        // Fallback if cache dtype diverged from Q: restore standard [1, S, H, hd] Q and f32 sigmoid gate.
+        const q_std = try g.transpose(p.q, &.{ 0, 2, 1, 3 });
+        const g_sig = if (p.gate_raw) try g.reshape(try g.sigmoid(try g.astype(p.gate, .float32)), &.{-1}) else p.gate;
+        return relativeWithConsts(g, L, cfg, consts, q_std, p.rel, sinks, k, v, offset, false, g_sig);
+    }
     if (try splitReadNax(g, L, cfg, p.q, p.rel, sinks, k, v, null, offset, p.gate)) |o| return o;
     if (try splitRead(g, L, cfg, p.q, p.rel, sinks, k, v, null, offset, p.gate)) |o| return o;
     return relativeWithConsts(g, L, cfg, consts, p.q, p.rel, sinks, k, v, offset, false, p.gate);
@@ -1430,15 +1572,25 @@ pub fn commitPaths(c: *block.Ctx, cfg: *const Config, opens: []const Open, paths
     };
     const kv_ids = if (chains) null else try c.g.fromSlice(i32, kv_idx[0..rows], &.{@intCast(rows)});
     const conv_ids = try c.g.fromSlice(i32, conv_idx[0 .. n * (kt - 1)], &.{ @intCast(n), @intCast(kt - 1), 1 });
+    var span_starts: [max_slots]u32 = undefined;
+    var span_lens: [max_slots]u32 = undefined;
+    for (paths, from[0..n], 0..) |path, at, i| {
+        span_starts[i] = @intCast(at);
+        span_lens[i] = @intCast(path.len);
+    }
     for (opens, 0..) |*o, v| {
         c.layer = @intCast(v);
         const global = cfg.global[cfg.visit(@intCast(v)).layer];
         const ks = if (kv_ids) |ids| try c.g.take(o.k, ids, 2) else o.k;
         const vs = if (kv_ids) |ids| try c.g.take(o.v, ids, 2) else o.v;
-        for (paths, c.caches, from[0..n]) |path, cache, at| {
-            const kept: c_int = @intCast(path.len);
-            var view = try layers.appendKv(c, cache, global, cfg, try c.g.sliceAxis(ks, 2, at, at + kept), try c.g.sliceAxis(vs, 2, at, at + kept), 0);
-            kv.release(c, &view);
+        const ring: u32 = if (global) 0 else cfg.ring;
+        const win: u32 = if (ring > 0) cfg.sliding_window else 0;
+        if (!try kv.appendSpans(c, ks, vs, span_starts[0..n], span_lens[0..n], win, ring)) {
+            for (paths, c.caches, from[0..n]) |path, cache, at| {
+                const kept: c_int = @intCast(path.len);
+                var view = try layers.appendKv(c, cache, global, cfg, try c.g.sliceAxis(ks, 2, at, at + kept), try c.g.sliceAxis(vs, 2, at, at + kept), 0);
+                kv.release(c, &view);
+            }
         }
         const lone: c_int = @intCast(paths[0].len);
         try slot_state.put(c, .conv, if (chains and n == 1) try c.g.sliceAxis(o.window, 1, lone, lone + @as(c_int, @intCast(kt - 1))) else try c.g.takeAlong(o.window, conv_ids, 1));
@@ -1464,7 +1616,7 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
     var view = try layers.appendKv(c, c.cache(), L.global, cfg, p.k, p.v, if (span > 0) band.view(span, hd, offset + s, s).span else 0);
     defer kv.release(c, &view);
     if (s > 1) {
-        if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = &.{view} }, null, &.{offset}, p.gate, s, null)) |o| return o;
+        if (!p.q_head_major) if (try @import("decode_nax.zig").splitReadQuant(g, L, cfg, consts, p.q, p.rel, sinks, &.{view}, null, &.{offset}, p.gate, s, null)) |o| return o;
         const dv = kv.dense(view);
         return readRows(g, L, cfg, consts, p, sinks, dv.k, dv.v, offset, s);
     }
@@ -1496,15 +1648,22 @@ fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*cons
         made += 1;
         whole_at[i] = @intCast(position);
     }
-    // Quantized KV caches read packed triples in place on NAX without materializing dense K/V tensors.
-    if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = views[0..n] }, .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    // Quantized KV caches read packed triples in place: 3-lane NAX kernel on M5+, 2-lane relsplit off NAX.
+    if (@import("../../mlx/device.zig").naxAvailable()) {
+        if (try @import("decode_nax.zig").splitReadQuant(g, L, cfg, consts, p.q, p.rel, sinks, views[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    } else {
+        if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = views[0..n] }, .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    }
+    var whole_cap: [max_slots]u32 = undefined;
     for (0..n) |i| {
         const dv = kv.dense(views[i]);
         whole_k[i] = dv.k;
         whole_v[i] = dv.v;
+        // Owned views are freshly dequantized contiguous tensors (stride == cached); unowned views slice a pre-allocated buffer (stride == capacity).
+        whole_cap[i] = if (views[i].owned) @intCast(ops.shape(dv.k)[2]) else views[i].capacity;
     }
-    // The tensor unit reads every slot's block in a launch up to 4 slots wide; non-NAX GPUs use the 4-lane M4 kernel.
-    if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .dense = .{ .ks = whole_k[0..n], .vs = whole_v[0..n] } }, .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    // Dense open verify: 8-lane NAX kernel on M5+, 4-lane M4 kernel off NAX (and tiny/f32 shapes).
+    if (try @import("decode_nax.zig").splitReadDense(g, L, cfg, consts, p.q, p.rel, sinks, whole_k[0..n], whole_v[0..n], whole_cap[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
     if (try splitReadLanesM4(g, L, cfg, p.q, p.rel, sinks, whole_k[0..n], whole_v[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
     if (tree_meta != null) return error.Inkling2TreeAttend;
     for (c.positions, 0..) |position, i| {
@@ -1934,7 +2093,7 @@ pub fn midWith(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate
     const o = while (true) {
         const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
         const one_tg = s >= 64 and @divExact(d, tg) <= 4;
-        break launchGrid(g, &mid_kernel, &.{ op, st, L.attn_conv, h, normed, blocks orelse h, L.mlp_query, L.post_norm, msg3, pr, par }, 5, .{
+        break launchGrid(g, &mid_kernel, &.{ op, st, L.attn_conv, h, if (L.boundary) normed else h, blocks orelse h, L.mlp_query, L.post_norm, msg3, pr, par }, 5, .{
             .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
             if (on) unused else .{ .shape = &.{ 1, s, d }, .dtype = dt },
             if (on) unused else .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
@@ -1956,13 +2115,13 @@ pub fn midWith(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate
     if (gates) |gs| {
         const state = try gateDowns(g, o[4], gs, 3, 1);
         const wide_router = s > packed_rows;
-        if (wide_router and @import("../../mlx/device.zig").naxAvailable()) {
+        if (wide_router) {
             x = try gateNormPrefill(g, cfg, &w.consts, gs, o[3], msg3, state, 3, 1, @splat(L.post_norm), dt);
             scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
         } else {
-            const xs = try normWithConsts(g, cfg, &w.consts, try gate(g, gs, o[3], msg3, state, 3, 1), @splat(L.post_norm), 1, dt, if (wide_router) null else L.router);
+            const xs = try normWithConsts(g, cfg, &w.consts, try gate(g, gs, o[3], msg3, state, 3, 1), @splat(L.post_norm), 1, dt, L.router);
             x = xs[0];
-            scores = if (wide_router) try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 })) else xs[1];
+            scores = xs[1];
         }
     } else scores = if (s > 1 and s <= packed_rows) try routerRows(g, o[2], L.router) else try g.matmul(o[2], try g.transpose(L.router, &.{ 1, 0 }));
     var opened: ?Array = null;
@@ -2493,11 +2652,11 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const batch = c.slots > 1 and c.rows == 1;
     const held = if (c.slots > 1) try slot_state.get(c, .conv) else try kv.state(c, .conv);
     const st = held orelse try g.zeros(&.{ c.slots, @intCast(cfg.sconv_kernel - 1), @intCast(2 * cfg.kvDim() + 2 * cfg.hidden_size) }, .float32);
-    const f = try pre(g, L, w, h, blocks, bank);
+    const f = try preWith(g, L, w, h, blocks, bank, L.boundary);
     const total = @as(c_int, @intCast(c.offset())) + 1;
     const one = c.rows == 1 and !batch;
     const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
-    const p = (try prepWithConsts(g, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and L.global) layers.stepTau(cfg, total) else 1.0, if (one) keysSeen(L, cfg, total) else 0, tree_parent)) orelse return null;
+    const p = (try prepWithConsts(g, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and L.global) layers.stepTau(cfg, total) else 1.0, if (one) keysSeen(L, cfg, total) else 0, tree_parent, open == null and !batch)) orelse return null;
     const fuse = one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
     const read = if (batch) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
     const m = try midWith(g, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);

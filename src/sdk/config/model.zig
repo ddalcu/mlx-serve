@@ -563,6 +563,9 @@ pub const ModelConfig = struct {
     pass_rows: u32 = 0,
     /// R's boot terms (`engines/mlx/repro.inputsDigest`), hashed once a load for the per-request `[repro]` line.
     repro_inputs: u64 = 0,
+    /// Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on verify widths (`rows > 1`),
+    /// declared by the serving plugin at load (`CacheHooks.kv_attn_auto_crossover`); null = host default.
+    kv_attn_auto_crossover: ?usize = null,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),

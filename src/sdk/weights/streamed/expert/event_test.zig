@@ -6,8 +6,6 @@ const env = @import("../../../../env.zig");
 const mlx = @import("../../../../mlx/ffi.zig");
 const expert_io = @import("io.zig");
 const event = @import("event.zig");
-const c = event.test_abi.abi;
-const abi_version = event.abi_version;
 const Event = event.Event;
 const createHost = event.createHost;
 const createMetal = event.createMetal;
@@ -21,8 +19,7 @@ const testing = std.testing;
 const n_components = 9;
 const gu_components = 6;
 
-test "dsv41 event: the shim's ABI" {
-    try testing.expectEqual(@as(i32, abi_version), c.dsv41ev_abi());
+test "dsv41 event: a host event through the process's HostGpu" {
     var word: i64 = 0;
     try testing.expectError(error.EventUnavailable, createHost(&word, 0));
     const ev = try createHost(&word, std.time.ns_per_s);
@@ -179,11 +176,10 @@ test "dsv41 event 0b: a gate whose bytes never land is forced, so the GPU never 
     try testing.expectEqual(@as(i64, 1), pool.counter(.ev_wd_forced));
 }
 
-test "dsv41 event: a refused host event names its reason; the shim's counters count every event made (no device)" {
+test "dsv41 event: a host event with no timeout is refused; the shim's counters count every event made (no device)" {
     var word: i64 align(8) = 0;
     const before = stats();
     try testing.expectError(error.EventUnavailable, createHost(&word, -1));
-    try testing.expect(std.mem.indexOf(u8, event.lastError(), "positive timeout") != null);
     const ev = try createHost(&word, std.time.ns_per_s);
     const after = stats();
     try testing.expectEqual(before.events + 1, after.events);
@@ -195,18 +191,19 @@ test "dsv41 event: a refused host event names its reason; the shim's counters co
     try testing.expectEqual(@as(u64, 0), signaledValue(.{ .id = 1 << 30, .object = 0 }));
 }
 
-test "dsv41 event: failed create returns -1 and already-signaled metal wait skips GPU wait encoding" {
+test "dsv41 event: a failed create is refused and an already-signaled metal wait skips GPU wait encoding" {
+    const g = (try @import("../../../host.zig").Host.process()).gpu();
     var word: i64 align(8) = 0;
-    try testing.expectEqual(@as(i32, -1), c.dsv41ev_create_host(&word, 0));
+    var made: @import("../../../../abi/host.zig").Event = .{};
+    try testing.expect(!g.event_host(g.ctx, &word, 0, &made).isOk());
 
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const stream = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(stream);
 
-    var object: u64 = 0;
-    const id = c.dsv41ev_create_metal(2, &object);
-    try testing.expect(id >= 1);
-    const ev: Event = .{ .id = id, .object = object };
+    try testing.expect(g.event_metal(g.ctx, 2, &made).isOk());
+    try testing.expect(made.id >= 1);
+    const ev: Event = .{ .id = made.id, .object = made.object };
 
     const data = [_]f32{ 1.5, 2.5, 3.5, 4.5 };
     const x = mlx.mlx_array_new_data(&data, &.{4}, 1, .float32);

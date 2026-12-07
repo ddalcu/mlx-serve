@@ -92,8 +92,8 @@ pub const outside_model = @import("sdk/quant/outside_model.zig");
 /// The rest of the SDK a model runner that left the tree still calls (CommunityServe's inkling2_fast, Inkling 2's
 /// runner, and nvfp4_ds41, DeepSeek-V4.1's runner): the kernel texts and MLX's process state, the util, quant, weight,
 /// config, tokenizer, spec and vision modules the in-tree runners import. Each is the server's own file, so a fix lands
-/// once; none reaches the engine or the host. A pack's quant format is the host's (`Host.format_claimant`): the
-/// built-in formats reach a module the kit does not ship.
+/// once; none reaches the engine or the host. A pack's quant format is the host's (`Host.format_claimant`), in the
+/// server and in a plugin's own test executable alike.
 pub const mlx_kernels = @import("mlx/kernels.zig");
 pub const mlx_state = @import("mlx/state.zig");
 pub const util = struct {

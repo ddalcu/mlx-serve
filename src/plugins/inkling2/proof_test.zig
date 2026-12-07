@@ -4027,6 +4027,76 @@ test "inkling2 draft: stepGroupBundled matches plain decode on the release pack"
         }
     }
     try testing.expect(s_accepted >= 4);
+
+    // Copy drafts (mixed copy+drafter and all-copy) and per-lane `accept_cap == 0` stay on `stepGroupBundled`
+    // and match plain greedy decode's `tokens`, `next_token`, and `position` across every lane.
+    const expectMatchesPlain = struct {
+        fn check(got: u32, want: u32, lg: []const f32) !void {
+            if (got == want) return;
+            const gap = lg[want] - lg[got];
+            try testing.expect(gap <= 0.01 * @abs(lg[want]));
+        }
+    }.check;
+    for ([_]bool{ false, true }, 0..) |all_copy, mode_i| {
+        var copy_bufs: [B][3]u32 = undefined;
+        for (0..B) |i| {
+            caches[i].deinit();
+            caches[i] = try test_cache.TestCache.init(std.heap.c_allocator, n_layers);
+            cur_pos[i] = @intCast(prompts[i].len);
+            scur_tok[i] = first_toks[i];
+            copy_bufs[i] = .{ want_toks[i][1], want_toks[i][2], if (want_toks[i][3] == 1) 2 else 1 };
+            var h = [_]abi.Handle{caches[i].handle()};
+            var out: abi.ForwardOut = .{};
+            try testing.expect(plugin.table.forward(rel.m, &.{ .mode = .prefill, .logits = .last_row, .rows = @intCast(prompts[i].len), .tokens = .of(prompts[i]), .slots = .of(&[_]u32{@intCast(400 + mode_i * 10 + i)}), .positions = .of(&[_]u32{0}), .caches = .of(&h), .cache_ops = &test_cache.ops }, &out).isOk());
+            try ops.eval(.{ .ctx = out.logits.ctx });
+            _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+        }
+        var off: [B]usize = @splat(0);
+        var exact: [B]bool = @splat(true);
+        for (0..2) |round_i| {
+            var fs: [B]abi.Forward = undefined;
+            var outs: [B]abi.ForwardOut = @splat(.{});
+            var h_arr: [B]abi.Handle = undefined;
+            var s_arr: [B]u32 = undefined;
+            for (0..B) |i| {
+                h_arr[i] = caches[i].handle();
+                s_arr[i] = @intCast(400 + mode_i * 10 + i);
+                const rem: u32 = @intCast(gen_n - 1 - off[i]);
+                fs[i] = .{
+                    .mode = .verify, .logits = .all_rows, .rows = 1, .cache_ops = &test_cache.ops,
+                    .tokens = .of(scur_tok[i .. i + 1]), .slots = .of(s_arr[i .. i + 1]),
+                    .positions = .of(cur_pos[i .. i + 1]), .caches = .of(h_arr[i .. i + 1]),
+                    .accept_cap = if (round_i == 0 and i == 0) 0 else @min(@as(u32, 7), rem),
+                    .draft_ids = if (round_i == 0 and (all_copy or i == 1)) .of(&copy_bufs[i]) else .{},
+                };
+            }
+            try testing.expect(step_group(rel.m, &fs, &outs, B).isOk());
+            if (round_i == 0) {
+                try testing.expectEqual(@as(u32, 0), outs[0].round.accepted);
+                try testing.expectEqual(@as(u32, 1), outs[0].round.n);
+                try testing.expect(outs[1].round.accepted <= 3);
+            }
+            for (0..B) |i| {
+                const rd = outs[i].round;
+                try testing.expect(rd.n >= 1);
+                try testing.expectEqual(@as(u64, cur_pos[i]) + @as(u64, rd.n), rd.position);
+                try testing.expectEqual(scur_tok[i], rd.tokens[0]);
+                for (0..rd.n) |j| {
+                    if (exact[i] and off[i] + j < gen_n and rd.tokens[j] != want_toks[i][off[i] + j]) {
+                        try expectMatchesPlain(rd.tokens[j], want_toks[i][off[i] + j], step_logits[i][off[i] + j]);
+                        exact[i] = false;
+                    }
+                }
+                if (exact[i] and off[i] + rd.n < gen_n) {
+                    try expectMatchesPlain(rd.next_token, want_toks[i][off[i] + rd.n], step_logits[i][off[i] + rd.n]);
+                    if (rd.next_token != want_toks[i][off[i] + rd.n]) exact[i] = false;
+                }
+                off[i] += rd.n;
+                scur_tok[i] = rd.next_token;
+                cur_pos[i] = @intCast(rd.position);
+            }
+        }
+    }
 }
 
 // Bar: when the host provides `Host.kernel` + `HostGpu.launch`, `kernels.launchGrid` builds the kernel once via the
@@ -5427,4 +5497,298 @@ test "inkling2 kernels: relattn_nax inline tau matches masked chain past log_n_f
     const p: layers.Pre = .{ .q = q, .k = q, .v = q, .rel = rel_states, .gate = q, .sinks = sinks, .k_state = q, .v_state = q, .stream = q, .normed = q };
     const ref = try kernels.gated(&g, try layers.wideRead(&g, &L, &cfg, &p, k, v, offset), gate, S);
     try testing.expect((try parity.maxAbsDiffF32(got, ref, s)) <= 5e-2);
+}
+
+// Bar: quantized Q8 batched Markov (`markovFoldBatchQ8` + `markovPickRnnBatch` with native bf16 `BASE`) matches
+// solo Q8 `d.markov` across B=2, 4, 6 lanes (greedy) and produces normalized top-K sparse proposals (sampled).
+test "inkling2 kernels: quantized markovFoldBatchQ8 and markovPickRnnBatch match solo markov across lanes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    const R: c_int = 128;
+    const H: c_int = 128;
+    const V: c_int = 2048;
+    const vocab: c_int = 2000;
+    const steps: c_int = 5;
+    var d: draft.Drafter = .{
+        .cfg = .{ .layers = 0, .heads = 1, .kv_heads = 1, .head_dim = 64, .intermediate = 1, .window = 4, .block = steps + 1, .rank = R, .tap_count = 1 },
+        .hidden = H,
+        .s = s,
+        .norm = try randomRow(&g, a, 21000, &.{H}, 0.5, .bfloat16),
+        .prev_rows = try randomRow(&g, a, 21001, &.{ V, R }, 0.3, .bfloat16),
+        .rnn = .{ .w = try randomRow(&g, a, 21002, &.{ 3 * R, 2 * R + 2 * H }, 0.08, .bfloat16) },
+        .rnn_bias = try randomRow(&g, a, 21003, &.{3 * R}, 0.05, .bfloat16),
+        .fold = try randomRow(&g, a, 21004, &.{ R, V }, 0.15, .bfloat16),
+        .fold_bias = try randomRow(&g, a, 21005, &.{ 1, 1, V }, 0.1, .bfloat16),
+    };
+    const qf = try draft.quantizeFold(&g, d.fold, 64);
+    d.fold_q = qf[0];
+    d.fold_s = qf[1];
+    d.fold_qb = qf[2];
+    for ([_]usize{ 2, 4, 6 }) |B| {
+        const bi: c_int = @intCast(B);
+        var t1_buf: [6]i32 = undefined;
+        for (0..B) |j| t1_buf[j] = @intCast(7 + j * 31);
+        const t1 = try g.fromSlice(i32, t1_buf[0..B], &.{bi});
+        const rows = try randomRow(&g, a, 21010 + B, &.{ bi, steps, H }, 0.5, .bfloat16);
+        const newest = try randomRow(&g, a, 21020 + B, &.{ bi, 1, H }, 0.5, .bfloat16);
+        const base = try randomRow(&g, a, 21030 + B, &.{ bi, steps, V }, 3.0, .bfloat16);
+        const got = try d.markovBatch(&g, t1, rows, newest, base, vocab, 30.0, true, null);
+        try ops.evalMany(&.{ got.tokens, got.confidence });
+        const gt = mlx.mlx_array_data_int32(got.tokens).?;
+        const gc = mlx.mlx_array_data_float32(got.confidence).?;
+        for (0..B) |j| {
+            const at_j: c_int = @intCast(j);
+            const solo_t1 = try g.sliceAxis(t1, 0, at_j, at_j + 1);
+            const solo_r = try g.sliceAxis(rows, 0, at_j, at_j + 1);
+            const solo_n = try g.sliceAxis(newest, 0, at_j, at_j + 1);
+            const solo_b = try g.sliceAxis(base, 0, at_j, at_j + 1);
+            const want = try d.markov(&g, solo_t1, solo_r, solo_n, solo_b, vocab, 30.0, true, null);
+            try ops.evalMany(&.{ want.tokens, want.confidence });
+            const wt = mlx.mlx_array_data_int32(want.tokens).?;
+            const wc = mlx.mlx_array_data_float32(want.confidence).?;
+            for (0..@intCast(steps)) |k| {
+                try testing.expectEqual(wt[k], gt[j * @as(usize, @intCast(steps)) + k]);
+                try testing.expectApproxEqAbs(wc[k], gc[j * @as(usize, @intCast(steps)) + k], 5e-2);
+            }
+        }
+        // Sampled Q8 (`SG_OUT=1, Q8=1`): emits valid top-K candidates with normalized probabilities.
+        var lp_buf: [6 * 4]f32 = undefined;
+        var sd_buf: [6 * 2]u32 = undefined;
+        for (0..B) |j| {
+            lp_buf[j * 4 ..][0..4].* = .{ 0.8, 16.0, 0.95, 0.0 };
+            sd_buf[j * 2 ..][0..2].* = .{ @intCast(100 + j), 0 };
+        }
+        const sm = try kernels.markovStepBatchSampledQ8(
+            &g, d.rnn.w, d.rnn_bias, try g.zeros(&.{ bi, 1, R }, .bfloat16), d.prev_rows, rows, newest, t1,
+            d.fold_q, d.fold_s, d.fold_qb, d.fold_bias, base, 0, vocab, try g.fromSlice(f32, &.{30.0}, &.{1}),
+            try g.fromSlice(f32, lp_buf[0 .. B * 4], &.{ bi, 4 }), try g.fromSlice(u32, sd_buf[0 .. B * 2], &.{ bi, 2 }), .bfloat16,
+        );
+        try ops.evalMany(&.{ sm.token, sm.probs });
+        const stoks = mlx.mlx_array_data_int32(sm.token).?;
+        const sprobs = mlx.mlx_array_data_float32(sm.probs).?;
+        const K: usize = @intCast(kernels.markov_sample_k);
+        for (0..B) |j| {
+            try testing.expect(stoks[j] >= 0 and stoks[j] < vocab);
+            var sum_p: f32 = 0;
+            for (sprobs[j * K .. (j + 1) * K]) |pr| {
+                try testing.expect(!std.math.isNan(pr) and pr >= 0);
+                sum_p += pr;
+            }
+            try testing.expectApproxEqAbs(@as(f32, 1.0), sum_p, 1e-3);
+        }
+    }
+}
+
+// Bar: `appendFullBatch` matches per-lane `appendFull` across multiple lanes (initial append + continuation).
+test "inkling2 draft: appendFullBatch matches per-lane appendFull across lanes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    const H: c_int = 64;
+    const TAPS: u32 = 2;
+    const z = try g.zeros(&.{1}, .bfloat16);
+    var lay = [_]draft.Layer{.{
+        .in_norm = z, .post_norm = z, .q_norm = z, .k_norm = z, .o = .{ .w = z }, .down = .{ .w = z },
+        .mix_norm = try randomRow(&g, a, 23003, &.{H}, 0.5, .float32),
+        .k_ctx = .{ .w = try randomRow(&g, a, 23008, &.{ H, H }, 0.1, .bfloat16) },
+        .v_ctx = .{ .w = try randomRow(&g, a, 23009, &.{ H, H }, 0.1, .bfloat16) },
+        .k_norm_ctx = try randomRow(&g, a, 23012, &.{H}, 0.5, .bfloat16),
+    }};
+    var d: draft.Drafter = .{
+        .cfg = .{ .layers = 1, .heads = 1, .kv_heads = 1, .head_dim = H, .intermediate = H, .window = 16, .block = 5, .rank = 64, .tap_count = TAPS, .local = 0 },
+        .hidden = H, .s = s, .layers = &lay,
+        .norm = try randomRow(&g, a, 23016, &.{H}, 0.5, .bfloat16),
+        .alpha = try randomRow(&g, a, 23018, &.{ 2, TAPS, 1 }, 0.5, .float32),
+    };
+    var cc_b: [3]draft.ContextKv = .{ .{}, .{}, .{} };
+    var cc_s: [3]draft.ContextKv = .{ .{}, .{}, .{} };
+    defer for (&cc_b, &cc_s) |*cb, *cs| { cb.release(); cs.release(); };
+    const firsts = [3]u64{ 0, 5, 12 };
+    const lens0 = [3]c_int{ 4, 6, 3 };
+    const lens1 = [3]c_int{ 5, 2, 7 };
+    var lanes0: [3]draft.Drafter.FullLane = undefined;
+    var lanes1: [3]draft.Drafter.FullLane = undefined;
+    for (0..3) |i| {
+        const t0 = try randomRow(&g, a, 23100 + i, &.{ 1, lens0[i], @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+        const t1 = try randomRow(&g, a, 23200 + i, &.{ 1, lens1[i], @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+        lanes0[i] = .{ .cc = &cc_b[i], .taps = t0, .first = firsts[i] };
+        lanes1[i] = .{ .cc = &cc_b[i], .taps = t1, .first = firsts[i] + @as(u64, @intCast(lens0[i])) };
+        try d.appendFull(&g, &cc_s[i], &.{t0}, firsts[i]);
+        try d.appendFull(&g, &cc_s[i], &.{t1}, firsts[i] + @as(u64, @intCast(lens0[i])));
+    }
+    var held: [16]ops.Array = undefined;
+    const c0 = try d.appendFullBatch(&g, &lanes0, &held);
+    try ops.asyncMany(held[0..c0]);
+    const c1 = try d.appendFullBatch(&g, &lanes1, &held);
+    try ops.asyncMany(held[0..c1]);
+    for (0..3) |i| {
+        const tot: c_int = lens0[i] + lens1[i];
+        try testing.expectEqual(cc_s[i].full_from, cc_b[i].full_from);
+        try testing.expectEqual(cc_s[i].full_end, cc_b[i].full_end);
+        try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc_b[i].fk[0], 2, 0, tot), try g.sliceAxis(cc_s[i].fk[0], 2, 0, tot), s)) <= 1e-2);
+        try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc_b[i].fv[0], 2, 0, tot), try g.sliceAxis(cc_s[i].fv[0], 2, 0, tot), s)) <= 1e-2);
+    }
+    // Solo `appendFullBatch` (1 lane) is bit-identical to `appendFull`.
+    var solo_b: draft.ContextKv = .{};
+    var solo_s: draft.ContextKv = .{};
+    defer { solo_b.release(); solo_s.release(); }
+    const st0 = try randomRow(&g, a, 23300, &.{ 1, 5, @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+    const st1 = try randomRow(&g, a, 23301, &.{ 1, 3, @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+    try d.appendFull(&g, &solo_s, &.{st0}, 0);
+    try d.appendFull(&g, &solo_s, &.{st1}, 5);
+    const sc0 = try d.appendFullBatch(&g, &.{.{ .cc = &solo_b, .taps = st0, .first = 0 }}, &held);
+    try ops.asyncMany(held[0..sc0]);
+    const sc1 = try d.appendFullBatch(&g, &.{.{ .cc = &solo_b, .taps = st1, .first = 5 }}, &held);
+    try ops.asyncMany(held[0..sc1]);
+    try testing.expectEqual(@as(f32, 0.0), try parity.maxAbsDiffF32(try g.sliceAxis(solo_b.fk[0], 2, 0, 8), try g.sliceAxis(solo_s.fk[0], 2, 0, 8), s));
+    try testing.expectEqual(@as(f32, 0.0), try parity.maxAbsDiffF32(try g.sliceAxis(solo_b.fv[0], 2, 0, 8), try g.sliceAxis(solo_s.fv[0], 2, 0, 8), s));
+}
+
+// Bar: solo Q8 Markov with native bf16 `base` produces bit-identical tokens and confidence to f32-cast `base`.
+test "inkling2 draft: solo Q8 markov with native bf16 base is bit-identical to f32 base" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    const R: c_int = 128;
+    const H: c_int = 128;
+    const V: c_int = 2048;
+    const vocab: c_int = 2000;
+    const steps: c_int = 7;
+    var d: draft.Drafter = .{
+        .cfg = .{ .layers = 0, .heads = 1, .kv_heads = 1, .head_dim = 64, .intermediate = 1, .window = 4, .block = steps + 1, .rank = R, .tap_count = 1 },
+        .hidden = H, .s = s,
+        .norm = try randomRow(&g, a, 24000, &.{H}, 0.5, .bfloat16),
+        .prev_rows = try randomRow(&g, a, 24001, &.{ V, R }, 0.3, .bfloat16),
+        .rnn = .{ .w = try randomRow(&g, a, 24002, &.{ 3 * R, 2 * R + 2 * H }, 0.08, .bfloat16) },
+        .rnn_bias = try randomRow(&g, a, 24003, &.{3 * R}, 0.05, .bfloat16),
+        .fold = try randomRow(&g, a, 24004, &.{ R, V }, 0.15, .bfloat16),
+        .fold_bias = try randomRow(&g, a, 24005, &.{ 1, 1, V }, 0.1, .bfloat16),
+    };
+    const qf = try draft.quantizeFold(&g, d.fold, 64);
+    d.fold_q = qf[0];
+    d.fold_s = qf[1];
+    d.fold_qb = qf[2];
+    const t1 = try g.fromSlice(i32, &.{42}, &.{1});
+    const rows = try randomRow(&g, a, 24010, &.{ 1, steps, H }, 0.5, .bfloat16);
+    const newest = try randomRow(&g, a, 24020, &.{ 1, 1, H }, 0.5, .bfloat16);
+    const base_bf16 = try randomRow(&g, a, 24030, &.{ 1, steps, V }, 3.0, .bfloat16);
+    const base_f32 = try g.astype(base_bf16, .float32);
+
+    const got = try d.markov(&g, t1, rows, newest, base_bf16, vocab, 30.0, true, null);
+    const want = try d.markov(&g, t1, rows, newest, base_f32, vocab, 30.0, true, null);
+    try ops.evalMany(&.{ got.tokens, got.confidence, want.tokens, want.confidence });
+    const n: usize = @intCast(steps);
+    try testing.expectEqualSlices(i32, mlx.mlx_array_data_int32(want.tokens).?[0..n], mlx.mlx_array_data_int32(got.tokens).?[0..n]);
+    try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want.confidence).?[0..n], mlx.mlx_array_data_float32(got.confidence).?[0..n]);
+}
+
+// Bar: wide-prefill `streams` (`VEC4=1, WRITE_NORM=0, A_COMPACT=1`) + `normGated` (`VEC4=1`) matches the op-chain
+// reference on all GPUs, `prep` (`STRIP=32`) matches `layers.prepare`, and `HEAD_MAJOR=1, WRITE_GATE=0` -> `relattn_nax (GATED=2)` matches `relativeWith` on NAX.
+test "inkling2 kernels: wide-prefill streams/norm/prep/raw-gate parity" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    var cfg = std.mem.zeroes(@import("config.zig").Config);
+    cfg.hidden_size = 256;
+    cfg.num_attention_heads = 6;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.d_rel = 16;
+    cfg.sconv_kernel = 4;
+    cfg.sliding_window = 64;
+    cfg.qk_clip = 22.627417;
+    cfg.rel_clip = 8.0;
+    cfg.rms_norm_eps = 1e-6;
+    const S: c_int = 70;
+
+    // 1) streams (`VEC4=1`, compact A, `MSG=1`) -> `normGated` (`VEC4=1`) vs float op-chain reference.
+    const h = try randomRow(&g, a, 7700, &.{ 1, S, 256 }, 0.5, .bfloat16);
+    const blk = try randomRow(&g, a, 7701, &.{ 1, S, 2, 256 }, 0.5, .float32);
+    const qy = try randomRow(&g, a, 7702, &.{ 256, 1 }, 0.1, .float32);
+    const nw = [3]ops.Array{
+        try randomRow(&g, a, 7703, &.{256}, 0.5, .bfloat16),
+        try randomRow(&g, a, 7704, &.{256}, 0.5, .bfloat16),
+        try randomRow(&g, a, 7705, &.{256}, 0.5, .bfloat16),
+    };
+    const bank = try randomRow(&g, a, 7706, &.{ 1, S, 2, 256 }, 0.5, .float32);
+    const bpart = try randomRow(&g, a, 7707, &.{ 1, S, 256 }, 0.5, .float32);
+    const mq = try randomRow(&g, a, 7708, &.{ 256, 4 }, 0.1, .float32);
+    const f_g = try randomRow(&g, a, 7709, &.{ 3, S, 256 }, 0.5, .float32);
+    const g_g = try randomRow(&g, a, 7710, &.{ 3, S, 256 }, 0.5, .float32);
+    const cmp = try kernels.streams(&g, &cfg, null, h, blk, qy, nw, 3, .{ .bank = bank, .partial = bpart, .query = mq, .gt = .bfloat16 }, false, true);
+    const vec_x = try kernels.normGated(&g, &cfg, null, cmp[2], cmp[3], f_g, g_g, nw, 3, .bfloat16);
+    // Op-chain reference via `g.rmsNorm` + softmax depth/message mix + `norm`.
+    const h32 = try g.astype(h, .float32);
+    const hn = try g.rmsNorm(h32, .{}, 1e-6);
+    const a_stack = try g.concat(&.{ blk, try g.expandDims(hn, 2) }, 2);
+    const aw = try g.softmax(try g.matmul(a_stack, qy), 2, true);
+    const a1 = try g.reshape(try g.sum(try g.mul(a_stack, aw), 2, false), &.{ 1, S, 256 });
+    const a_ref = try g.concat(&.{ a1, a1, a1 }, 0);
+    const m_stack = try g.concat(&.{ bank, try g.expandDims(bpart, 2) }, 2);
+    const mw = try g.softmax(try g.matmul(m_stack, mq), 2, true);
+    const m_ref = try g.reshape(try g.transpose(try g.sum(try g.mul(try g.expandDims(m_stack, 4), try g.expandDims(mw, 3)), 2, false), &.{ 0, 3, 1, 2 }), &.{ 4, S, 256 });
+    const m3 = try g.sliceAxis(m_ref, 0, 0, 3);
+    const y_ref = try g.add(try g.mul(try g.sub(try g.scalar(1.0, .float32), try g.tanh(f_g)), a_ref), try g.mul(try g.tanh(g_g), m3));
+    const ref_x = (try kernels.norm(&g, &cfg, y_ref, nw, 3, .bfloat16, null))[0];
+    try testing.expect((try parity.maxAbsDiffF32(vec_x, ref_x, s)) <= 2e-2);
+
+    // 2) prepWithConsts (`STRIP=32`) vs op-chain `layers.prepare`, plus `HEAD_MAJOR=1, WRITE_GATE=0` -> `relattn_nax (GATED=2)` on NAX.
+    const qd: c_int = 6 * 128;
+    const cdim: c_int = 2 * 128;
+    const rdim: c_int = 6 * 16;
+    const joined = try randomRow(&g, a, 7720, &.{ 1, S, 2 * qd + rdim + 6 + 2 * cdim }, 0.4, .bfloat16);
+    const proj = [6]ops.Array{
+        try g.sliceAxis(joined, 2, 0, qd),
+        try g.sliceAxis(joined, 2, qd, 2 * qd),
+        try g.sliceAxis(joined, 2, 2 * qd, 2 * qd + rdim),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim, 2 * qd + rdim + 6),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim + 6, 2 * qd + rdim + 6 + cdim),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim + 6 + cdim, 2 * qd + rdim + 6 + 2 * cdim),
+    };
+    const st = try randomRow(&g, a, 7721, &.{ 1, 3, 2 * cdim + 256 }, 0.3, .float32);
+    var L: layers.Layer = undefined;
+    L.global = false;
+    L.q_scale = try randomRow(&g, a, 7722, &.{ 6, 128 }, 0.5, .bfloat16);
+    L.rel_scale = try randomRow(&g, a, 7723, &.{ 6, 16 }, 0.5, .bfloat16);
+    L.k_conv = .{ .static = try randomRow(&g, a, 7724, &.{ cdim, 4, 1 }, 0.2, .bfloat16) };
+    L.v_conv = .{ .static = try randomRow(&g, a, 7725, &.{ cdim, 4, 1 }, 0.2, .bfloat16) };
+    L.rel_proj = try randomRow(&g, a, 7726, &.{ 16, 64 }, 0.1, .float32);
+    L.rel_proj_rev = L.rel_proj;
+    L.rel_proj_t = try g.contiguous(try g.astype(try g.transpose(L.rel_proj, &.{ 1, 0 }), .bfloat16));
+    const pr = (try kernels.prep(&g, &L, &cfg, &proj, null, st, 1.0, 0)).?;
+    try testing.expect(!pr.q_head_major and !pr.gate_raw);
+    var body = std.mem.zeroes(layers.Body);
+    body.cfg = cfg;
+    body.ones_head = try g.ones(&.{128}, .float32);
+    const projs: layers.Projected = .{ .proj = proj, .dyn = null, .stream = h, .normed = h };
+    const want = try layers.prepare(&g, &L, &body, &projs, st);
+    try testing.expect((try parity.maxAbsDiffF32(pr.q, want.q, s)) <= 5e-2);
+    try testing.expect((try parity.maxAbsDiffF32(pr.k, try g.contiguous(want.k), s)) <= 5e-2);
+    try testing.expect((try parity.maxAbsDiffF32(pr.v, try g.contiguous(want.v), s)) <= 5e-2);
+    try testing.expect((try parity.maxAbsDiffF32(pr.gate, try g.reshape(want.gate, &.{-1}), s)) <= 5e-2);
+    try testing.expect((try parity.maxAbsDiffF32(pr.rel, want.rel, s)) <= 5e-2);
+    if (device.naxAvailable()) {
+        const pn = (try kernels.prepWithConsts(&g, &L, &cfg, null, &proj, null, st, 1.0, 0, null, true)).?;
+        try testing.expect(pn.q_head_major and pn.gate_raw);
+        const out_nax = try kernels.naxReadFullMode(&g, null, pn.q, pn.k, pn.v, pn.rel, L.rel_proj_t, proj[3], pn.gate, true, 64, false, 0, 0, 0.0);
+        const out_ref = try kernels.relativeWith(&g, &L, &cfg, pr.q, pr.rel, proj[3], pr.k, pr.v, 0, false, pr.gate);
+        try testing.expect((try parity.maxAbsDiffF32(out_nax, out_ref, s)) <= 2e-2);
+    }
 }

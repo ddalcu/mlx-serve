@@ -1145,7 +1145,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .span = if (config.dist_span != null) &abi_span else null,
         .stream = .{ .ctx = s.ctx },
         .stream_kind = .of(mlx.streamIsGpu(s)),
-        .host = @import("../../../host/host_table.zig").get(),
+        .host = @import("../../../sdk/host_process.zig").process() catch null,
         .weights = if (lend) &src else null,
         .stream_room = streamRoom(config),
         .stream_room_decode = streamRoomDecode(config),
@@ -1180,6 +1180,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
             return error.ContextUnservable;
         }
     }
+    config.kv_attn_auto_crossover = b.table.cache.kvAttnAutoCrossover(&b.parsed);
     var xfm = try moduleShell(a, config.*, s);
     errdefer xfm.deinit();
     xfm.cache.deinit();
@@ -1344,7 +1345,7 @@ pub fn evalEvery(cfg: *const ModelConfig, positions: Positions, rows: u32, total
 }
 
 fn slotFor(xfm: *const Transformer, ctx: *const ForwardCtx) cache_ops.Slot {
-    return .{ .kv = ctx.cache, .ssm = ctx.ssm_entries orelse &.{}, .packed_reads = ctx.kv_attn_fused, .batched_append = xfm.batched_kv_append_override orelse true, .checkpoints = ctx.cp_sink };
+    return .{ .kv = ctx.cache, .ssm = ctx.ssm_entries orelse &.{}, .packed_reads = ctx.kv_attn_fused, .packed_verify = ctx.kv_attn_verify_fused, .batched_append = xfm.batched_kv_append_override orelse true, .checkpoints = ctx.cp_sink };
 }
 
 fn freeOut(out: *const abi.ForwardOut, captured: []const abi.Array) void {

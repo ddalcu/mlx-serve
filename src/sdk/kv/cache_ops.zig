@@ -38,6 +38,8 @@ pub fn For(comptime E: type) type {
             batched_append: bool = true,
             /// The request's `ForwardCtx.kv_attn_fused`, handed to attention on every view.
             packed_reads: bool = false,
+            /// The request's `ForwardCtx.kv_attn_verify_fused`, handed to open draft verify attention.
+            packed_verify: bool = false,
             /// Set on every slot of a batched tick whose engine keeps the batch's recurrent state merged across ticks
             /// (one entry per layer, rows in slot order): `state_rows` / `set_state_rows` read and write it whole.
             merged: []E = &.{},
@@ -62,6 +64,7 @@ pub fn For(comptime E: type) type {
             .set_state_rows = setStateRows,
             .sdk_slots = true,
             .checkpoint = checkpoint,
+            .append_spans = appendSpans,
         };
 
         const Rows = @import("../util/state_rows.zig").Rows(state, setState);
@@ -82,8 +85,8 @@ pub fn For(comptime E: type) type {
             return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
         }
 
-        fn toAbi(v: DenseKVView, packed_reads: bool) abi.KvView {
-            return .{
+        fn writeAbi(out: *abi.KvView, v: DenseKVView, packed_reads: bool, packed_verify: bool) void {
+            const full: abi.KvView = .{
                 .k = ab(v.k),
                 .v = ab(v.v),
                 .owned = v.owned,
@@ -97,7 +100,16 @@ pub fn For(comptime E: type) type {
                 .v_q = ab(v.v_triple_q),
                 .v_scales = ab(v.v_triple_scales),
                 .v_biases = ab(v.v_triple_biases),
+                .packed_verify = packed_verify,
             };
+            const cap = out.size;
+            if (cap == 0 or cap >= @sizeOf(abi.KvView)) {
+                out.* = full;
+            } else {
+                const n = @min(@as(usize, cap), @sizeOf(abi.KvView));
+                @memcpy(@as([*]u8, @ptrCast(out))[0..n], std.mem.asBytes(&full)[0..n]);
+                out.size = cap;
+            }
         }
 
         fn len(h: abi.Handle, layer: u32) callconv(.c) u64 {
@@ -107,21 +119,21 @@ pub fn For(comptime E: type) type {
         fn append(h: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
             const sl = slotOf(h);
             const r = sl.kv.update(layer, mx(k), mx(v), .{ .ctx = s.ctx }, keep) catch |e| return failed(e);
-            out.* = toAbi(r, sl.packed_reads);
+            writeAbi(out, r, sl.packed_reads, sl.packed_verify);
             return .ok;
         }
 
         fn appendRing(h: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, window: u32, ring: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
             const sl = slotOf(h);
             const r = sl.kv.updateSliding(layer, mx(k), mx(v), .{ .ctx = s.ctx }, keep, window, ring) catch |e| return failed(e);
-            out.* = toAbi(r, sl.packed_reads);
+            writeAbi(out, r, sl.packed_reads, sl.packed_verify);
             return .ok;
         }
 
         fn view(h: abi.Handle, layer: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
             const sl = slotOf(h);
             const r = sl.kv.denseView(layer, .{ .ctx = s.ctx }) catch |e| return failed(e);
-            out.* = toAbi(r, sl.packed_reads);
+            writeAbi(out, r, sl.packed_reads, sl.packed_verify);
             return .ok;
         }
 
@@ -139,6 +151,15 @@ pub fn For(comptime E: type) type {
             var kvs: [MAX_BATCH_ROWS]*KVCache = undefined;
             for (caches[0..n], 0..) |h, i| kvs[i] = slotOf(h).kv;
             KVCache.appendFromStacked(mx(k), mx(v), kvs[0..n], layer, .{ .ctx = s.ctx }, keep, slotOf(caches[0]).batched_append) catch |e| return failed(e);
+            return .ok;
+        }
+
+        fn appendSpans(caches: [*]const abi.Handle, n: u32, layer: u32, k: abi.Array, v: abi.Array, starts: [*]const u32, lens: [*]const u32, window: u32, ring: u32, s: abi.Stream) callconv(.c) abi.Verdict {
+            if (n == 0) return .ok;
+            if (n > MAX_BATCH_ROWS) return abi.Verdict.refuse(.too_large, "more batched rows than MAX_BATCH_ROWS");
+            var kvs: [MAX_BATCH_ROWS]*KVCache = undefined;
+            for (caches[0..n], 0..) |h, i| kvs[i] = slotOf(h).kv;
+            KVCache.appendSpans(mx(k), mx(v), kvs[0..n], starts[0..n], lens[0..n], layer, window, ring, .{ .ctx = s.ctx }) catch |e| return failed(e);
             return .ok;
         }
 

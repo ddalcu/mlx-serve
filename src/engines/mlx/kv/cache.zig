@@ -28,6 +28,7 @@ pub const KVCacheSnapshot = sdk_cache.KVCacheSnapshot;
 // ── Tests ──
 
 test {
+    _ = sdk_cache;
     _ = @import("../../../sdk/util/state_rows.zig");
 }
 
@@ -1534,8 +1535,8 @@ fn expectEntryMetaMatches(e: *const KVCacheEntry) !void {
     try std.testing.expectEqual(v_sh[3], e.v_dim);
 }
 
-// Bar: a Mac without NAX reports no dense capacity, as before the cached dims.
-test "KVCache: without NAX a dense view reports no capacity" {
+// Bar: a Mac without NAX reads a view's capacity from the array, as main does, not from the cached dims.
+test "KVCache: without NAX a view's kv_cap is the array's capacity" {
     const saved = pretendNax(false);
     defer @import("../../../mlx/device.zig").device_override = saved;
     const s = mlx.mlx_default_cpu_stream_new();
@@ -1545,9 +1546,12 @@ test "KVCache: without NAX a dense view reports no capacity" {
     var k16: mlx.mlx_array = .{};
     defer _ = mlx.mlx_array_free(k16);
     try mlx.check(mlx.mlx_zeros(&k16, &[_]c_int{ 1, 1, 16, 4 }, 4, .bfloat16, s));
-    const u = try cache.update(0, k16, k16, s, 0);
-    try std.testing.expectEqual(@as(c_int, 0), u.kv_cap);
     try std.testing.expectEqual(@as(c_int, 0), (try cache.denseView(0, s)).kv_cap);
+    const u = try cache.update(0, k16, k16, s, 0);
+    const cap: c_int = @intCast(KVCache.bufferCapacity(cache.entries[0].keys));
+    try std.testing.expect(cap >= 16);
+    try std.testing.expectEqual(cap, u.kv_cap);
+    try std.testing.expectEqual(cap, (try cache.denseView(0, s)).kv_cap);
 }
 
 test "KVCacheEntry cached buffer metadata tracks getShape across update, grow, ring drop, restore, truncate, and reset" {

@@ -70,7 +70,7 @@ pub const LoadCtx = extern struct {
     dir: *const PackDir,
     settings_json: Str = .{},
     stream: Stream = .{},
-    /// The host table (P2 step 8); opaque until it lands.
+    /// The process's host table (`sdk/host_process.zig`).
     host: ?*const Host = null,
     machine: ?*const Machine = null,
 };
