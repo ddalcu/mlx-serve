@@ -260,6 +260,28 @@ const apiReference = [
     description: N("Empty the record: every stored prompt and reply, as token ids (a read-only or held record refuses)"),
   },
   {
+    method: "POST",
+    path: "/v1/slide/learn",
+    description: N(
+      "Living Weights (enable with --slide and an API key): teach one or more facts into MoE shared-expert pocket weights (SSE progress stream)",
+    ),
+  },
+  {
+    method: "GET",
+    path: "/v1/slide/graph",
+    description: N("Living Weights fact graph: learned facts, expected values, replay questions, and per-layer neuron placements"),
+  },
+  {
+    method: "DELETE",
+    path: "/v1/slide/fact/{id}",
+    description: N("Delete one learned Living Weights fact (zeros its pocket neurons in-place on disk and updates the graph)"),
+  },
+  {
+    method: "GET",
+    path: "/slide",
+    description: N("Living Weights interactive web UI (layer tower occupancy, SSE teach form, fact graph)"),
+  },
+  {
     method: "GET",
     path: "/v1/models",
     description: N(

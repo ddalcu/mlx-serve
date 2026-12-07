@@ -64,6 +64,19 @@ each record (ids held, landing rates, whether it is writing or read-only);
 serves loopback requests only, unless the operator passed `--recall-shared`.
 It is OFF unless the operator started the server with the flag.
 
+
+## Living Weights (`--slide`, optional)
+
+Servers started with `--slide` (which requires an API key) can learn new facts
+directly into MoE shared-expert pocket weights on disk:
+- `POST /v1/slide/learn` (`{"text": "...", "questions": [...]}`) teaches one or
+  more sentences via SSE (`learning`, `progress`, `learned`, `[DONE]`).
+- `GET /v1/slide/graph` returns the learned fact graph and per-layer neuron
+  placements.
+- `DELETE /v1/slide/fact/{id}` zeros a fact's neurons in-place and removes it
+  from the graph.
+- `GET /slide` serves the interactive Living Weights web UI.
+CLI tools: `mlx-serve slide status|init|learn|audit|rollback <model-dir>`.
 ## Loading and memory
 
 - Any request names its model with `"model": "<id>"`. An unloaded model loads on
