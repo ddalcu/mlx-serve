@@ -525,6 +525,7 @@ pub const NgramTable = struct {
             defer warmBytes().probe_mu.unlock(io);
             if (warmBytes().table == self) warmBytes().table = null;
             warmBytes().live_resident_bytes.store(0, .release);
+            warmBytes().resident_at_ns.store(0, .release);
         }
         if (self.pool) |p| p.destroy();
         self.pool = null;
@@ -1830,12 +1831,11 @@ test "ngram table warm: touches the whole file in the background; close() joins 
     // The pass just read every byte, so the page cache holds the whole file; `/props` sees it
     // through the published sample, and close() takes the number away with the table.
     try testing.expectEqual(@as(u64, buf.len), t.residentBytes());
-    while (warmBytes().resident_at_ns.load(.acquire) == 0) : (spins += 1) {
+    while (warmBytes().live_resident_bytes.load(.acquire) != buf.len) : (spins += 1) {
         if (spins > 20_000) return error.ResidentNeverSampled;
         var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
         _ = std.c.nanosleep(&ts, null);
     }
-    try testing.expectEqual(@as(u64, buf.len), warmBytes().live_resident_bytes.load(.acquire));
     t.close();
     try testing.expectEqual(@as(u64, 0), warmBytes().live_resident_bytes.load(.acquire));
     try testing.expect(warmBytes().table == null);
