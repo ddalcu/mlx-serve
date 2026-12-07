@@ -57,7 +57,7 @@ pub const Score = struct {
         const r_tg = score.qsaScoreRowsPerTg(layout, nsg);
         const ngrp: c_int = @divTrunc(rows + r_tg - 1, r_tg);
         const nslab: u32 = score.qsaScoreNslab(nb);
-        const nsh: c_int = @intCast(score.qsaScoreNsh(nslab, @intCast(ngrp), layout));
+        const nsh: c_int = @intCast(score.qsaScoreNsh(nslab));
         var g = metal.Geometry{ .grid = .{ nsh * nsg * 32, ngrp, 1 }, .tg = .{ nsg * 32, 1, 1 } };
         g.out(&.{ 1, rows, nb }, .float32);
         g.int("NSGVAL", nsg);

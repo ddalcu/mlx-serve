@@ -128,7 +128,7 @@ pub fn qsaScoreNslab(nb: c_int) u32 {
 /// One threadgroup per (row-group, slab): direct-tensor cooperative matmul2d holds no
 /// persistent Q register tile across slabs, so exposing every slab to the GPU scheduler
 /// gives full occupancy with zero threadgroup memory.
-pub fn qsaScoreNsh(nslab: u32, _: u32, _: QsaScoreLayout) u32 {
+pub fn qsaScoreNsh(nslab: u32) u32 {
     return @max(@as(u32, 1), nslab);
 }
 
@@ -221,7 +221,7 @@ fn qsaScoreFusedDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_ar
     const r_tg = qsaScoreRowsPerTg(layout, nsg);
     const ngrp: c_int = @divTrunc(rows + r_tg - 1, r_tg);
     const nslab: u32 = qsaScoreNslab(nb);
-    const nsh: c_int = @intCast(qsaScoreNsh(nslab, @intCast(ngrp), layout));
+    const nsh: c_int = @intCast(qsaScoreNsh(nslab));
     const kernel = try getQsaScoreKernel();
     const key = QsaScoreCfgKey{
         .nsg = nsg,
@@ -737,8 +737,8 @@ test "qsa score fused: sizing policy" {
     try testing.expectEqual(@as(c_int, 8), qsaScoreNsg(.h4));
     try testing.expectEqual(@as(c_int, 16), qsaScoreRowsPerTg(.base, 4));
     try testing.expectEqual(@as(c_int, 128), qsaScoreRowsPerTg(.h4, 8));
-    try testing.expectEqual(@as(u32, 64), qsaScoreNsh(64, 1, .base));
-    try testing.expectEqual(@as(u32, 1024), qsaScoreNsh(1024, 8, .h4));
+    try testing.expectEqual(@as(u32, 64), qsaScoreNsh(64));
+    try testing.expectEqual(@as(u32, 1024), qsaScoreNsh(1024));
     const saved_fused = qsa_score_fused_override;
     const saved_nax = verify_qmm_nax_vars.vqmm_nax_probe_override;
     const saved_sheet = qsa_score_sheet_mb_override;
