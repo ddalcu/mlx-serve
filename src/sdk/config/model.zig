@@ -519,6 +519,8 @@ pub const ModelConfig = struct {
     mtp_greedy_tail_override: ?bool = null,
     /// null = off (the route changes numerics).
     int8_prefill_override: ?bool = null,
+    /// The load declined its plugin's accelerators, which did not fit (`"accel":false` in the load settings).
+    accel_declined: bool = false,
     /// LOSSY MXFP8 copy of a dense head; null = `--lm-head-mxfp8`, else the integrated-CUDA default.
     lm_head_mxfp8_override: ?bool = null,
     /// The model's `ane` setting: serve it on the Neural Engine; null follows `--ane`.
@@ -559,6 +561,8 @@ pub const ModelConfig = struct {
     /// by `pinPrefillChunk`: `cappedPrefillChunk` returns it uncapped and each prompt is cut as the model says
     /// (`passPrefillChunk`). False = the engine's ladder and its cap.
     pass_pinned: bool = false,
+    /// R's boot terms (`engines/mlx/repro.inputsDigest`), hashed once a load for the per-request `[repro]` line.
+    repro_inputs: u64 = 0,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),

@@ -24,6 +24,8 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const sse = @import("../../sdk/media/progress.zig");
+const preview = @import("../../sdk/media/preview.zig");
+const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const tok_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const mage_flow = @import("../mage_flow/mage_flow.zig");
@@ -2269,7 +2271,7 @@ pub const Engine = struct {
                 free(img);
                 img = next;
                 try mlx.check(mlx.mlx_array_eval(img));
-                if (progress) |p| p.emit("Generating", @intCast(i + 1 - start), run);
+                if (progress) |p| emitQwenPreview(allocator, p, img, v, sigmas[i + 1], lat_h, lat_w, z, @intCast(i + 1 - start), run, s);
             }
         }
 
@@ -2501,7 +2503,7 @@ pub const Engine = struct {
                 if (i == 0 and use_cache) log.info("[qwen-image] edit prefix cached: {d} layers, {d} branch(es); remaining steps target-only\n", .{
                     self.dit.blocks.len, @as(u32, if (neg_cache != null) 2 else 1),
                 });
-                if (progress) |p| p.emit("Generating", @intCast(i + 1), n_steps);
+                if (progress) |p| emitQwenPreview(a, p, target, v, sigmas[i + 1], lat_h, lat_w, z, @intCast(i + 1), n_steps, s);
             }
         } // Release every branch's K/V before the VAE decode working set.
 
@@ -2519,6 +2521,59 @@ pub const Engine = struct {
         return denormImage(decoded, s);
     }
 };
+
+const QwenPreviewCtx = struct {
+    lat_h: usize,
+    lat_w: usize,
+    z: c_int,
+};
+
+fn previewMapForZ(z: c_int) ?preview.Map {
+    return switch (z) {
+        16 => preview.wan21,
+        64 => preview.qwen_image21,
+        else => null,
+    };
+}
+
+fn unpackQwenPreview(pg: *ops.Graph, x0: ops.Array, ctx: QwenPreviewCtx) !ops.Array {
+    const grid = try pg.reshape(x0, &.{ 1, @intCast(ctx.lat_h), @intCast(ctx.lat_w), ctx.z });
+    return pg.transpose(grid, &.{ 0, 3, 1, 2 });
+}
+
+fn emitQwenPreview(
+    a: std.mem.Allocator,
+    p: sse.Progress,
+    lat: A,
+    v: A,
+    sigma_next: f32,
+    lat_h: usize,
+    lat_w: usize,
+    z: c_int,
+    step_n: u32,
+    total: u32,
+    s: S,
+) void {
+    const map = previewMapForZ(z) orelse {
+        p.emit("Generating", step_n, total);
+        return;
+    };
+    var pg = ops.Graph.init(a, s);
+    defer pg.deinit();
+    preview_mlx.step(
+        p,
+        &pg,
+        lat,
+        v,
+        sigma_next,
+        map,
+        QwenPreviewCtx{ .lat_h = lat_h, .lat_w = lat_w, .z = z },
+        unpackQwenPreview,
+        "Generating",
+        step_n,
+        total,
+    );
+}
 
 /// Header-peek: does {model_dir}/text_encoder carry tower keys
 /// (`model.visual.*` or `vision_tower.*`)?
@@ -3843,4 +3898,12 @@ test "QwenImage flattened DiT keys load (env-gated)" {
     const engine = try Engine.loadOn(io, a, flat, true, mlx.mlx_default_gpu_stream_new());
     defer engine.deinit();
     try testing.expect(engine.supportsEdit());
+}
+
+test "qwen_image: previewMapForZ chooses wan21 for 16ch, qwen_image21 for 64ch, and null otherwise" {
+    try testing.expectEqual(@as(u32, 16), previewMapForZ(16).?.channels());
+    try testing.expectEqualStrings(preview.wan21.name, previewMapForZ(16).?.name);
+    try testing.expectEqual(@as(u32, 64), previewMapForZ(64).?.channels());
+    try testing.expectEqualStrings(preview.qwen_image21.name, previewMapForZ(64).?.name);
+    try testing.expect(previewMapForZ(32) == null);
 }

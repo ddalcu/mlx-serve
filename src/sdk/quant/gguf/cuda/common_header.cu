@@ -94,6 +94,12 @@ __device__ inline half as_type<half>(unsigned v) {
     return __ushort_as_half((unsigned short)v);
 }
 
+// kernels/common/fp4_scale.metal's e8m0 read (MLX's fp8_e8m0: 0x00 is 2^-127, 0xff NaN), which the Metal side
+// puts in front of mxfp4.h; that header is Metal-only, so the shim spells the one read mxfp4.h calls.
+__device__ inline float mlxserve_fp4_e8m0(uint b) {
+    return as_type<float>(b == 0u ? 0x400000u : (b == 0xFFu ? 0x7FC00000u : (b << 23)));
+}
+
 __device__ inline gg_v4<float> gg_select(gg_v4<float> a, gg_v4<float> b, gg_b4 c) {
     return gg_v4<float>(c.x ? b.x : a.x, c.y ? b.y : a.y, c.z ? b.z : a.z, c.w ? b.w : a.w);
 }

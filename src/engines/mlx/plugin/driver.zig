@@ -137,13 +137,14 @@ fn headMxfp8Setting(config: *const ModelConfig) ?bool {
 }
 
 /// `LoadCtx.settings_json`: the load settings stated for this model (a plugin that serves them reads them): the lossy
-/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts` and the model's `ctx_size`. `buf` holds 128 bytes.
+/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts`, the model's `ctx_size` and a declined accelerator. `buf` holds 256 bytes.
 pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     w.writeByte('{') catch unreachable;
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
+    if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
         switch (st) {
@@ -1121,7 +1122,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     var why: abi.Verdict = .{};
     // A placeholder only the tokenizer names (RADIO's `<image>`) comes from the engine config, which read it.
     if (b.parsed.caps.images and b.parsed.placeholder_ids.image == 0) b.parsed.placeholder_ids.image = config.image_token_id;
-    var settings_buf: [128]u8 = undefined;
+    var settings_buf: [256]u8 = undefined;
     const ceiling = port.reading(.stream_room, .static, config, 0);
     // A streamed bank's calibration applies only under this server's key; a key that cannot be read is none.
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
@@ -1690,6 +1691,12 @@ pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const spec = b.table.spec orelse return null;
     if (spec.size < @offsetOf(abi.SpecHooks, "native_drafter") + @sizeOf(?*const abi.NativeDrafter)) return null;
     return spec.native_drafter;
+}
+
+/// Tells the served model its load is ready (`ModelTable.ready`): after the load's own requests, before it serves.
+pub fn ready(xfm: *const Transformer) void {
+    const b = xfm.plugin orelse return;
+    if (b.table.readyOf()) |f| f(b.model);
 }
 
 /// The draft stages of the served model's native drafter (`SpecFacts.native_stages`); 0 without one.
@@ -2533,6 +2540,17 @@ test "plugin driver: the load settings carry the model's lm_head_mxfp8 and mtp" 
     // A plugin that sizes memory for a request reads the context the model is set to.
     c.ctx_override = 262144;
     try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"mtp\":false,\"ctx_size\":262144}", loadSettings(&buf, &c));
+}
+
+test "plugin driver: the load settings decline a plugin's accelerators only where the load declined them" {
+    var buf: [256]u8 = undefined;
+    var c: ModelConfig = .{};
+    try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
+    c.accel_declined = true;
+    try std.testing.expectEqualStrings("{\"accel\":false}", loadSettings(&buf, &c));
+    // Every setting at once fits the buffers the load and the preflight hand it.
+    c = .{ .lm_head_mxfp8_override = false, .mtp_override = false, .int8_prefill_override = false, .stream_experts_override = .{ .rows = std.math.maxInt(u32) }, .ctx_override = std.math.maxInt(u32), .accel_declined = true };
+    try std.testing.expect(std.mem.indexOf(u8, loadSettings(&buf, &c), "\"accel\":false") != null);
 }
 
 test "driver: a DeepSeek-V4.1 pack's vision, aligner and image rows move to the tower; its trunk stays" {

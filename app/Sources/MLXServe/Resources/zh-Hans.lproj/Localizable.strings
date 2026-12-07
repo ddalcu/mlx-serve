@@ -13,6 +13,8 @@
 "Force" = "强制";
 "Selective" = "严格筛选";
 "Lower values favor predictable replies; higher values add variety. 0 is greedy." = "较低值使回复更可预测；较高值增加多样性。0 使用贪心采样。";
+"Thinking temperature" = "思考温度";
+"Temperature used while inside a thinking block; Temperature applies to the answer. 0 is greedy." = "思考块内使用的温度；回复使用温度设置。0 使用贪心采样。";
 "Keep the smallest token pool covering this probability. 1 keeps all tokens." = "保留覆盖该概率的最小 token 集合。1 保留所有 token。";
 "Discourage tokens already used, regardless of how often they appeared. 0 disables the penalty." = "降低已使用 token 的概率，不考虑出现次数。0 禁用惩罚。";
 "Min-p" = "最低相对概率（Min-p）";
@@ -1172,6 +1174,7 @@
 "On your network" = "在你的网络上";
 "On-Device" = "设备端";
 "On: each denoising step sends a small still built by projecting the latent straight to RGB — enough to see the shot taking form, but flat and soft compared with the finished clip, which is decoded by the VAE. Off (default): no preview. It is not free — every step solves for the clean latent and copies the previewed frame to the CPU." = "开：每个去噪步都会发送一张小尺寸静帧，由潜变量直接投影到 RGB 得到 —— 足以看清画面逐渐成形，但相比由 VAE 解码的成片，它更平、更软。关（默认）：不显示预览。预览并非没有代价 —— 每一步都要解出干净的潜变量，并把预览帧复制到 CPU。";
+"On: each denoising step sends a small still built by projecting the latent straight to RGB — enough to see the image taking form, but flat and soft compared with the finished image, which is decoded by the VAE. Off (default): no preview." = "开：每个去噪步都会发送一张小尺寸静帧，由潜变量直接投影到 RGB 得到 —— 足以看清画面逐渐成形，但相比由 VAE 解码的成图，它更平、更软。关（默认）：不显示预览。";
 "On: the model stays resident so the next generation is instant. Off (default): it's unloaded to free GPU memory." = "开启：模型常驻内存，下一次生成即刻开始。关闭（默认）：卸载模型以释放 GPU 内存。";
 "One of the most capable models this app can run — excellent at coding and at multi-step “agent” tasks like using tools and following a plan, and it reads images too. It also ships with a built-in speed trick that lets it draft and double-check several words at once, so it feels noticeably faster than a plain model this size." = "本应用能运行的最强模型之一 —— 擅长编码，也擅长使用工具、按计划执行这类多步“Agent”任务，而且还能读图。它还内置了一项加速技巧，可以一次草拟并复核多个词，因此体感上明显比同规模的普通模型更快。";
 "One of the strongest models here" = "这里最强的模型之一";
@@ -2335,6 +2338,7 @@
 "Rendered whole by this machine, over your network." = "由这台机器通过你的网络完整渲染。";
 "Rendered by this Mac." = "由这台 Mac 渲染。";
 "Machines for this storyboard" = "此分镜使用的机器";
+"Another pairing is still waiting for its cable address. Try again when it is done." = "另一次配对仍在等待线缆获得地址，请在它完成后再试。";
 "Connect the Thunderbolt cable first." = "请先连接 Thunderbolt 线缆。";
 "Linux PC" = "Linux 电脑";
 "Windows PC" = "Windows 电脑";
@@ -2758,8 +2762,12 @@
 "Host runs one model across this Mac and another over Thunderbolt; worker lends this Mac to another Mac's host." = "主机通过雷雳连接在本机与另一台 Mac 之间共同运行同一模型；工作节点则将本机算力借给另一台主机使用。";
 "By layers: each Mac runs its own layers in turn, fast with little traffic. By experts: both Macs work on every layer at once." = "按层拆分：每台 Mac 依次运行各自负责的层，通信量小、速度快。按专家拆分：两台 Mac 同时处理每一层。";
 "The model both Macs serve together; the other Mac needs the same model in its library." = "两台 Mac 共同运行的模型；另一台 Mac 的模型库中也需要有相同模型。";
-"Thunderbolt port" = "雷雳端口";
-"The port the cable to the other Mac is in." = "连接另一台 Mac 线缆所插入的端口。";
+"Thunderbolt cables" = "雷雳线缆";
+"Cable %d" = "线缆 %d";
+"Add cable" = "添加线缆";
+"Remove this cable" = "移除这条线缆";
+"No cable in %@." = "%@ 未插入线缆。";
+"The ports the cables to the other Mac are in, one row per cable. Cable 1 here is cable 1 on the other Mac, so list the cables in the same order on both Macs." = "连接另一台 Mac 的线缆所插入的端口，每条线缆一行。这台 Mac 上的线缆 1 就是另一台 Mac 上的线缆 1，因此请在两台 Mac 上按相同顺序列出线缆。";
 "Host address" = "主机地址";
 "Where the worker finds the host; leave blank to use the Thunderbolt link." = "工作节点连接主机的地址；留空则直接使用雷雳链路。";
 "Hot prefix cache" = "热前缀缓存";

@@ -5,6 +5,7 @@
   import Menu from "../components/Menu.svelte";
   import ModelChooser from "../components/ModelChooser.svelte";
   import type { App } from "../lib/app.svelte";
+  import { livePreviewUrl } from "../lib/core/media";
   import { download } from "../lib/download";
   import { N, t } from "../lib/i18n/i18n";
   import { imageTemplates } from "../lib/state/image-presets";
@@ -17,6 +18,7 @@
   const p = $derived(ws.profile);
   const c = $derived(ws.c);
   const busy = $derived(!!c.run);
+  const live = $derived(livePreviewUrl(c.preview));
   const validation = $derived(ws.validation);
   const modeRefs = $derived(ws.editing ? ws.refs : ws.refs.slice(0, 1));
   const room = $derived((ws.editing ? 4 : 1) - modeRefs.length);
@@ -267,6 +269,7 @@
             <p class="field-note">{t("Scales each tapped text-encoder layer’s contribution (1 = neutral). Empty = off.")}</p>
           {/if}
           {#if p?.transparent}<label class="check-label"><input name="transparent" type="checkbox" bind:checked={ws.d.transparent} />{t("Transparent PNG")}</label>{/if}
+          {#if ws.supportsPreview}<label class="check-label"><input name="preview" type="checkbox" bind:checked={ws.d.preview} />{t("Show live preview while generating (~1% slower)")}</label>{/if}
         </div>
       </details>
     </fieldset>
@@ -281,6 +284,7 @@
     <div id="image-preview" class="image-preview">
       {#if c.phase === "running"}
         <div class="image-progress">
+          {#if live}<div id="image-live-preview"><img alt={t("Live generation preview")} src={live} /></div>{/if}
           <progress value={c.total > 0 ? Math.min(c.step, c.total) : undefined} max={c.total > 0 ? c.total : undefined}></progress>
           <p>{c.message}</p>
           <span>{c.total > 0 ? `${c.step} / ${c.total}` : ""}</span>

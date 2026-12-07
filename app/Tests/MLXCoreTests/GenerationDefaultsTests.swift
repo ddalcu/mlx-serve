@@ -37,6 +37,16 @@ final class GenerationDefaultsTests: XCTestCase {
             from: Data("{\"min_p\":{\"value\":1.1}}".utf8)))
     }
 
+    func testThinkingTemperatureProfileRoundTripsAndRejectsOutOfRangeValues() throws {
+        let data = Data("{\"thinking_temperature\":{\"value\":0.9,\"ignore_client\":true}}".utf8)
+        let profile = try JSONDecoder().decode(GenerationDefaults.self, from: data)
+        XCTAssertEqual(profile.rules["thinking_temperature"]?.value, .number(0.9))
+        XCTAssertTrue(profile.rules["thinking_temperature"]!.ignoreClient)
+        XCTAssertEqual(try JSONDecoder().decode(GenerationDefaults.self, from: JSONEncoder().encode(profile)), profile)
+        XCTAssertThrowsError(try JSONDecoder().decode(GenerationDefaults.self,
+            from: Data("{\"thinking_temperature\":{\"value\":2.5}}".utf8)))
+    }
+
     func testAgentSamplingOverridesReachPlainAndToolRequests() throws {
         var agent = Agent(name: "Sampling", systemPrompt: "Answer briefly.")
         agent.temperature = 0

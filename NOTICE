@@ -492,6 +492,11 @@ same way.
 (`steel/gemm/kernels/steel_gemm_fused_nax.h`) by way of turboexl3's copy
 (Copyright (c) 2023-2025 Apple Inc., MIT License).
 
+`src/kernels/common/fp4_scale.metal` copies MLX's fp8 / fp4 reads (`fp8_e8m0` and
+`fp8_e4m3` `operator float` in `backend/metal/kernels/fp8.h`, `fp4_e2m1`'s in `fp4.h`,
+`dequantize_scale` in `fp_quantized.h`), so every shared fp4 / fp8 kernel of ours reads
+these formats as MLX does (Copyright (c) 2023-2025 Apple Inc., MIT License).
+
 --------------------------------------------------------------------------------
 mlx-lm
 https://github.com/ml-explore/mlx-lm
@@ -824,8 +829,9 @@ and they are listed because they made that work possible.
     fixtures it produces are golden values, not source.
   * ComfyUI's `comfy/latent_formats.py` and `latent_preview.py` (GPL-3.0), the
     reference for the per-step denoise preview: the published latent-to-RGB
-    fits `LTXAV` (128 channels) and `MiniMaxH3Video` (24), and the
-    `Latent2RGBPreviewer` + `preview_to_image` arithmetic they are applied
+    fits `LTXAV` (128 channels), `MiniMaxH3Video` (24), `Flux2` (32 after 2x2
+    spatial unpatchify), `Wan21` (16), `QwenImage21` (64), and `MingImage` (16),
+    and the `Latent2RGBPreviewer` + `preview_to_image` arithmetic they are applied
     with. `tests/dump_latent_rgb_factors.py` EXECUTES those classes to emit
     `src/sdk/media/latent_rgb.zig` and `src/fixtures/latent_rgb.json`; the coefficients
     and reference outputs it produces are golden values, not source, and no

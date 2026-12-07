@@ -1,7 +1,7 @@
 import { flushSync } from "svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ImageWorkspace } from "../src/lib/state/image-workspace.svelte";
-import { chatModel, imageModel, kreaModel, mockApi } from "./support/mock-api";
+import { chatModel, imageModel, kreaModel, mockApi, PNG_1X1 } from "./support/mock-api";
 import { mountApp } from "./support/mount";
 
 let ui: Awaited<ReturnType<typeof mountApp>> | undefined;
@@ -130,5 +130,40 @@ describe("Image pane", () => {
     });
     expect(later.ready).toBe(true);
     expect(later.draftError).toBe("");
+  });
+
+  it("shows opt-in live step previews in the output panel until the final PNG completes", async () => {
+    const { ui, api } = await imagePane();
+    let release!: () => void;
+    let postedBody: unknown;
+    const gate = new Promise<void>((r) => (release = r));
+    const original = api.fetch;
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      if (new URL(String(input)).pathname === "/v1/images/generations") {
+        postedBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        const body = new ReadableStream({
+          async start(controller) {
+            const enc = new TextEncoder();
+            controller.enqueue(enc.encode('data: {"type":"progress","stage":"Generating","step":1,"total":2,"preview":"QUJD","mime":"image/jpeg","w":128,"h":128}\n\n'));
+            await gate;
+            controller.enqueue(enc.encode(`data: {"type":"complete","data":[{"b64_json":"${PNG_1X1}"}]}\n\n`));
+            controller.close();
+          },
+        });
+        return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return original(input, init);
+    });
+
+    await ui.click("input[name=preview]");
+    await ui.type("#image-prompt", "a red fox");
+    await ui.click(generate());
+
+    await vi.waitFor(() => expect(ui.q<HTMLImageElement>("#image-live-preview img")?.src).toBe("data:image/jpeg;base64,QUJD"));
+    expect(postedBody).toMatchObject({ preview: true, preview_max_side: 256 });
+
+    release();
+    await vi.waitFor(() => expect(ui.q("#image-result")).not.toBeNull());
+    expect(ui.q("#image-live-preview")).toBeNull();
   });
 });
