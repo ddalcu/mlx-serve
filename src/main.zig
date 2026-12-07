@@ -153,7 +153,10 @@ fn printUsage(io: std.Io) void {
         \\  worker              Lend this Mac to another Mac's --dist host:
         \\                      --coordinator <ip:port> --device <rdma_enX>
         \\                      [--rank k --size n] (default 1 of 2; past a pair
-        \\                      --device lists the port facing each rank, own `-`)
+        \\                      --device lists the port facing each rank, own `-`).
+        \\                      Ports joined by + are cables to one Mac: port k
+        \\                      on each Mac is one end of cable k, and every Mac
+        \\                      names the same number (not checked across Macs)
         \\                      [--model-dir <dir>]... (default ~/.mlx-serve/models)
         \\  dist-probe          Measure the RDMA link: --rank R [--size N]
         \\                      --coordinator <ip:port> --device <rdma_enX>
@@ -627,7 +630,10 @@ fn printUsage(io: std.Io) void {
         \\                        worker runs `mlx-serve worker`.
         \\  --dist-model <dir>  The model the two Macs serve (default: --model)
         \\  --dist-coordinator <ip:port>  This Mac's address the worker dials
-        \\  --dist-device <rdma_enX>  The RDMA port facing the worker (`ibv_devinfo`)
+        \\  --dist-device <rdma_enX>  The RDMA port facing the worker (`ibv_devinfo`);
+        \\                        `rdma_en3+rdma_en4` uses two cables to it: port k
+        \\                        on each Mac is one end of cable k, and the worker
+        \\                        names the same number (not checked across Macs)
         \\  --dist-split <n>    Pipeline: layers kept here (default: by free memory)
         \\  --dist-size <n>     Macs in the group, this one included (default 2).
         \\                        Past 2: --dist pipeline or DeepSeek-V4.1 --dist tensor;

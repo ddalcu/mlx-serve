@@ -44,8 +44,9 @@ pub const max_ranks = 8;
 
 /// How this process joins the group. Each rank names only its OWN RDMA devices: in a pair the
 /// one `rdma_enX` whose port faces the peer, past a pair a comma list with the port facing each
-/// rank in rank order (its own entry `-` or empty). JACCL reads only its own row of the device
-/// matrix but validates the whole square, so the other rows repeat names.
+/// rank in rank order (its own entry `-` or empty). Ports joined by `+` are several cables to one
+/// Mac. JACCL reads only its own row of the device matrix but validates the whole square, so the
+/// other rows repeat names.
 pub const Config = struct {
     rank: u32,
     size: u32 = 2,
@@ -60,8 +61,9 @@ fn deviceList(cfg: Config, out: *[max_ranks][]const u8) ![]const []const u8 {
     if (cfg.size < 2 or cfg.size > max_ranks or cfg.rank >= cfg.size) return error.DistDeviceList;
     if (std.mem.indexOfScalar(u8, cfg.device, ',') == null) {
         // One port faces one peer only.
-        if (cfg.size != 2 or cfg.device.len == 0) return error.DistDeviceList;
-        for (out[0..2]) |*d| d.* = cfg.device;
+        const one = std.mem.trim(u8, cfg.device, " ");
+        if (cfg.size != 2 or one.len == 0 or std.mem.eql(u8, one, "-")) return error.DistDeviceList;
+        for (out[0..2]) |*d| d.* = one;
         out[cfg.rank] = "-";
         return out[0..2];
     }
@@ -83,6 +85,25 @@ fn deviceList(cfg: Config, out: *[max_ranks][]const u8) ![]const []const u8 {
 pub fn deviceMatrixJson(cfg: Config, out: []u8) ![]const u8 {
     var lb: [max_ranks][]const u8 = undefined;
     const list = try deviceList(cfg, &lb);
+    // A port is one end of one cable, so it is named once. JACCL uses the smallest cable count in the file, so every
+    // peer has the same number of cables.
+    var ports: [64][]const u8 = undefined;
+    var n: usize = 0;
+    var wires: ?usize = null;
+    for (list, 0..) |d, k| {
+        if (k == cfg.rank) continue;
+        var it = std.mem.splitScalar(u8, d, '+');
+        var c: usize = 0;
+        while (it.next()) |raw| : (c += 1) {
+            const port = std.mem.trim(u8, raw, " ");
+            if (port.len == 0 or std.mem.eql(u8, port, "-") or n == ports.len) return error.DistDeviceList;
+            for (ports[0..n]) |q| if (std.mem.eql(u8, port, q)) return error.DistDeviceList;
+            ports[n] = port;
+            n += 1;
+        }
+        if ((wires orelse c) != c) return error.DistDeviceList;
+        wires = c;
+    }
     var w: std.Io.Writer = .fixed(out);
     try w.writeByte('[');
     for (0..cfg.size) |r| {
@@ -90,12 +111,26 @@ pub fn deviceMatrixJson(cfg: Config, out: []u8) ![]const u8 {
         try w.writeByte('[');
         for (0..cfg.size) |c| {
             if (c != 0) try w.writeByte(',');
-            if (r == c) try w.writeAll("null") else try w.print("\"{s}\"", .{list[if (c == cfg.rank) r else c]});
+            if (r == c) try w.writeAll("null") else try writeWires(&w, list[if (c == cfg.rank) r else c]);
         }
         try w.writeByte(']');
     }
     try w.writeByte(']');
     return w.buffered();
+}
+
+/// One peer's entry: a port, or ports joined by `+` for several cables to that peer, written as a list. JACCL splits
+/// a large message across them. Port k on each Mac is one end of cable k, so every Mac lists them in cable order.
+fn writeWires(w: *std.Io.Writer, entry: []const u8) !void {
+    if (std.mem.indexOfScalar(u8, entry, '+') == null) return w.print("\"{s}\"", .{entry});
+    try w.writeByte('[');
+    var it = std.mem.splitScalar(u8, entry, '+');
+    var k: usize = 0;
+    while (it.next()) |port| : (k += 1) {
+        if (k != 0) try w.writeByte(',');
+        try w.print("\"{s}\"", .{std.mem.trim(u8, port, " ")});
+    }
+    try w.writeByte(']');
 }
 
 /// The coordinator address JACCL uses on this rank: past a pair rank 0 listens on every address, since each
@@ -136,7 +171,7 @@ pub const Link = struct {
         const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/mlx-serve-jaccl-{d}.json", .{std.c.getpid()}, 0);
         var json_buf: [1024]u8 = undefined;
         const json = deviceMatrixJson(cfg, &json_buf) catch |err| {
-            log.err("[dist] the device needs one RDMA port per rank in rank order, this rank's own `-` ({d} ranks, rank {d}): got \"{s}\"\n", .{ cfg.size, cfg.rank, cfg.device });
+            log.err("[dist] the device needs one RDMA port per rank in rank order, this rank's own `-`, or ports joined by `+` for several cables to one Mac, the same number for every peer and each port named once ({d} ranks, rank {d}): got \"{s}\"\n", .{ cfg.size, cfg.rank, cfg.device });
             return err;
         };
         {
@@ -2048,7 +2083,7 @@ fn checkHost(cfg: Config, mode: Mode) !void {
     }
     var buf: [1024]u8 = undefined;
     _ = deviceMatrixJson(cfg, &buf) catch |err| {
-        log.err("[dist] --dist-device needs the port facing each of the {d} ranks in rank order, this Mac's own `-`: got \"{s}\"\n", .{ cfg.size, cfg.device });
+        log.err("[dist] --dist-device needs the port facing each of the {d} ranks in rank order, this Mac's own `-`, or ports joined by `+` for several cables to one Mac, the same number for every peer and each port named once: got \"{s}\"\n", .{ cfg.size, cfg.device });
         return err;
     };
 }
@@ -3230,7 +3265,7 @@ pub fn parseArgs(args: []const []const u8) !Config {
         i += 1;
     }
     if (rank == null or coordinator == null or device == null) {
-        log.err("usage: mlx-serve dist-probe --rank N [--size N] --coordinator IP:PORT --device rdma_enX[,rdma_enY...]\n", .{});
+        log.err("usage: mlx-serve dist-probe --rank N [--size N] --coordinator IP:PORT --device rdma_enX[+rdma_enZ][,rdma_enY...]\n", .{});
         return error.InvalidArgs;
     }
     if (size < 2 or size > max_ranks or rank.? >= size) {
@@ -3253,6 +3288,29 @@ test "deviceMatrixJson: each row names the local device, the diagonal is null" {
     var buf: [256]u8 = undefined;
     const j = try deviceMatrixJson(.{ .rank = 1, .coordinator = "x:1", .device = "rdma_en1" }, &buf);
     try std.testing.expectEqualStrings("[[null,\"rdma_en1\"],[\"rdma_en1\",null]]", j);
+}
+
+test "deviceMatrixJson: ports joined by + are cables to one peer, written as a list" {
+    var buf: [512]u8 = undefined;
+    const j = try deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "rdma_en3+rdma_en4" }, &buf);
+    try std.testing.expectEqualStrings("[[null,[\"rdma_en3\",\"rdma_en4\"]],[[\"rdma_en3\",\"rdma_en4\"],null]]", j);
+    const n = try deviceMatrixJson(.{ .rank = 0, .size = 3, .coordinator = "x:1", .device = "-,a+b,c+d" }, &buf);
+    try std.testing.expectEqualStrings("[[null,[\"a\",\"b\"],[\"c\",\"d\"]],[[\"a\",\"b\"],null,[\"c\",\"d\"]],[[\"c\",\"d\"],[\"a\",\"b\"],null]]", n);
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "rdma_en3+" }, &buf));
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "rdma_en3++rdma_en4" }, &buf));
+    // Spaces around `+` and `,` read the same.
+    const t = try deviceMatrixJson(.{ .rank = 0, .size = 3, .coordinator = "x:1", .device = "-, a + b , c+d" }, &buf);
+    try std.testing.expectEqualStrings("[[null,[\"a\",\"b\"],[\"c\",\"d\"]],[[\"a\",\"b\"],null,[\"c\",\"d\"]],[[\"c\",\"d\"],[\"a\",\"b\"],null]]", t);
+    // Every peer has the same number of cables, a port is named once (to one peer or across peers), and `-` is
+    // never a cable.
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .size = 3, .coordinator = "x:1", .device = "-,a+b,c" }, &buf));
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "rdma_en3+rdma_en3" }, &buf));
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .size = 3, .coordinator = "x:1", .device = "-,a+b,b+c" }, &buf));
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "rdma_en3+-" }, &buf));
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "-" }, &buf));
+    // A pair's single port is trimmed as a list entry is.
+    const one = try deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = " rdma_en1 " }, &buf);
+    try std.testing.expectEqualStrings("[[null,\"rdma_en1\"],[\"rdma_en1\",null]]", one);
 }
 
 test "dist N-rank: a device list names each peer's port in this rank's row, and every row is a valid mesh" {

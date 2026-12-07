@@ -2338,6 +2338,7 @@
 "Rendered whole by this machine, over your network." = "由这台机器通过你的网络完整渲染。";
 "Rendered by this Mac." = "由这台 Mac 渲染。";
 "Machines for this storyboard" = "此分镜使用的机器";
+"Another pairing is still waiting for its cable address. Try again when it is done." = "另一次配对仍在等待线缆获得地址，请在它完成后再试。";
 "Connect the Thunderbolt cable first." = "请先连接 Thunderbolt 线缆。";
 "Linux PC" = "Linux 电脑";
 "Windows PC" = "Windows 电脑";
@@ -2761,8 +2762,12 @@
 "Host runs one model across this Mac and another over Thunderbolt; worker lends this Mac to another Mac's host." = "主机通过雷雳连接在本机与另一台 Mac 之间共同运行同一模型；工作节点则将本机算力借给另一台主机使用。";
 "By layers: each Mac runs its own layers in turn, fast with little traffic. By experts: both Macs work on every layer at once." = "按层拆分：每台 Mac 依次运行各自负责的层，通信量小、速度快。按专家拆分：两台 Mac 同时处理每一层。";
 "The model both Macs serve together; the other Mac needs the same model in its library." = "两台 Mac 共同运行的模型；另一台 Mac 的模型库中也需要有相同模型。";
-"Thunderbolt port" = "雷雳端口";
-"The port the cable to the other Mac is in." = "连接另一台 Mac 线缆所插入的端口。";
+"Thunderbolt cables" = "雷雳线缆";
+"Cable %d" = "线缆 %d";
+"Add cable" = "添加线缆";
+"Remove this cable" = "移除这条线缆";
+"No cable in %@." = "%@ 未插入线缆。";
+"The ports the cables to the other Mac are in, one row per cable. Cable 1 here is cable 1 on the other Mac, so list the cables in the same order on both Macs." = "连接另一台 Mac 的线缆所插入的端口，每条线缆一行。这台 Mac 上的线缆 1 就是另一台 Mac 上的线缆 1，因此请在两台 Mac 上按相同顺序列出线缆。";
 "Host address" = "主机地址";
 "Where the worker finds the host; leave blank to use the Thunderbolt link." = "工作节点连接主机的地址；留空则直接使用雷雳链路。";
 "Hot prefix cache" = "热前缀缓存";
