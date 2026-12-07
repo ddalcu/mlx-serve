@@ -11,8 +11,12 @@ const test_cache = @import("../../sdk/testing/cache_ops.zig");
 const sdk_dylib = @import("../../sdk/dylib.zig");
 const dylib_abi = @import("../../abi/dylib.zig");
 const model_abi = @import("../../abi/plugin.zig");
-const host_abi = @import("../../abi/host.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
+const media_abi = @import("../../abi/media.zig");
+const host_abi = @import("../../abi/host.zig");
+const host_process = @import("../../sdk/host_process.zig");
+const mlx = @import("../../mlx/ffi.zig");
+const Trunk = @import("../../sdk/bases/trunk.zig").Trunk;
 /// In the loader's order (file names sorted).
 const examples = [_][]const u8{ "_example", "_example_engine", "_example_media", "_example_quant" };
 
@@ -188,6 +192,46 @@ fn noFixture(_: *dylib_abi.Fixture) callconv(.c) dylib_abi.Verdict {
     return dylib_abi.Verdict.refuse(.unsupported, "no tiny form");
 }
 
+test "kit examples: a model's fixture load gets a Host table in a test process and under plugin check, as served" {
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const a = inst.arena.allocator();
+    const p = inst.set.plugins.items[0];
+    // The model example behind a load that refuses to run without a table.
+    HostProbe.inner = @ptrCast(@alignCast(p.manifest.table));
+    HostProbe.table = HostProbe.inner.*;
+    HostProbe.table.load = &HostProbe.load;
+    var m = p.manifest.*;
+    m.table = &HostProbe.table;
+    var probe = p;
+    probe.manifest = &m;
+    var f: dylib_abi.Fixture = .{};
+    try testing.expect(m.fixture(&f).isOk());
+    defer m.fixture_free(&f);
+    var pack = try conformance.Loaded.open(testing.io, a, p.name(), &HostProbe.table, try sdk_dylib.filesOf(a, &f));
+    pack.close();
+    try cli.checkPlugin(testing.io, testing.allocator, probe);
+}
+
+/// The model example behind a load that refuses to run without a `Host` table; `seen` is the last load's.
+const HostProbe = struct {
+    var inner: *const model_abi.ModelTable = undefined;
+    var table: model_abi.ModelTable = undefined;
+    var seen: ?*const host_abi.Host = null;
+
+    fn load(ctx: *const model_abi.LoadCtx, out: *model_abi.Verdict) callconv(.c) ?*anyopaque {
+        seen = ctx.host;
+        _ = @import("../../sdk/host.zig").Host.of(ctx.host) catch {
+            out.* = model_abi.Verdict.refuse(.failed, "host probe: no Host table");
+            return null;
+        };
+        return inner.load(ctx, out);
+    }
+};
+
+// Bar: the table the server publishes (`plugin_host_impl.options`, built by `host_process`) answers `format_claimant`
+// where a kit dylib reads it (`host_process.process()`), and a model fixture load that reads its pack's format through
+// it passes conformance and `plugin check`. Red where `host_process.Builtin` leaves `format_claimant` out.
 test "kit examples: plugin check hands a model's fixture load the process's Host table, so a load that reads its pack through format_claimant passes" {
     var inst = try Installed.init();
     defer inst.deinit();
@@ -201,21 +245,36 @@ test "kit examples: plugin check hands a model's fixture load the process's Host
     m.table = &FormatProbe.table;
     var probe = p;
     probe.manifest = &m;
-    // A load handed no Host (a test host's conformance load) is refused by name.
+    // The server's table published, as `main.zig` publishes it before `plugin check` runs (`processHost`).
+    var published: PublishedHost = .{};
+    published.initWith(@import("../plugin_host_impl.zig").options(testing.allocator, null));
+    defer published.deinit();
+    const h = try host_process.process();
+    try testing.expectEqual(published.b.host(), h);
+    try testing.expect(host_abi.formatClaimantOf(h) != null);
+
     var f: dylib_abi.Fixture = .{};
     try testing.expect(m.fixture(&f).isOk());
     defer m.fixture_free(&f);
-    try testing.expectError(error.Conformance, conformance.expectSubject(testing.io, a, .{ .name = p.name(), .table = .{ .model = &FormatProbe.table }, .fixture = try sdk_dylib.filesOf(a, &f) }));
+    // A conformance load handed no Host gets the process's table.
+    FormatProbe.seen = null;
+    try conformance.expectSubject(testing.io, a, .{ .name = p.name(), .table = .{ .model = &FormatProbe.table }, .fixture = try sdk_dylib.filesOf(a, &f) });
+    try testing.expectEqual(@as(?*const host_abi.Host, h), FormatProbe.seen);
     // `plugin check` hands it the process's own table, as a served load gets it.
+    FormatProbe.seen = null;
     try cli.checkPlugin(testing.io, testing.allocator, probe);
+    try testing.expectEqual(@as(?*const host_abi.Host, h), FormatProbe.seen);
 }
 
-/// The model example behind a load that reads its pack's format through `Host.format_claimant`.
+/// The model example behind a load that reads its pack's format through `Host.format_claimant`; `seen` is the last
+/// load's table.
 const FormatProbe = struct {
     var inner: *const model_abi.ModelTable = undefined;
     var table: model_abi.ModelTable = undefined;
+    var seen: ?*const host_abi.Host = null;
 
     fn load(ctx: *const model_abi.LoadCtx, out: *model_abi.Verdict) callconv(.c) ?*anyopaque {
+        seen = ctx.host;
         const host = ctx.host orelse {
             out.* = model_abi.Verdict.refuse(.failed, "format probe: no Host table");
             return null;
@@ -231,6 +290,98 @@ const FormatProbe = struct {
         return inner.load(ctx, out);
     }
 };
+
+/// The media example behind a load that refuses to run without a `Host` table; `seen` is the last load's.
+const MediaHostProbe = struct {
+    var inner: *const media_abi.MediaTable = undefined;
+    var table: media_abi.MediaTable = undefined;
+    var seen: ?*const host_abi.Host = null;
+
+    fn load(ctx: *const media_abi.LoadCtx, out: *media_abi.Verdict) callconv(.c) ?*anyopaque {
+        seen = ctx.host;
+        _ = @import("../../sdk/host.zig").Host.of(ctx.host) catch {
+            out.* = media_abi.Verdict.refuse(.failed, "host probe: no Host table");
+            return null;
+        };
+        return inner.load(ctx, out);
+    }
+};
+
+/// A table the test builds, published as the process's until `deinit`.
+const PublishedHost = struct {
+    b: host_process.Builtin = undefined,
+    saved: ?*const host_abi.Host = null,
+
+    fn init(self: *PublishedHost) void {
+        self.initWith(.{ .allocator = testing.allocator });
+    }
+    /// Built from `opts`: the server's (`plugin_host_impl.options`) for what only the server's table answers.
+    fn initWith(self: *PublishedHost, opts: host_process.Options) void {
+        self.b.init(opts);
+        self.saved = host_process.published.get().host;
+        host_process.published.get().host = self.b.host();
+    }
+    fn deinit(self: *PublishedHost) void {
+        host_process.published.get().host = self.saved;
+        self.b.deinit();
+    }
+};
+
+// Bar: a media fixture load in a test host that names no table, and under `plugin check`, gets the process's table.
+test "kit examples: a media fixture load gets the process's Host table in a test process and under plugin check, as served" {
+    // A virtual GPU stops the media suite before its load.
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const a = inst.arena.allocator();
+    const p = inst.set.plugins.items[2];
+    try testing.expectEqualStrings("_example_media", p.name());
+    MediaHostProbe.inner = @ptrCast(@alignCast(p.manifest.table));
+    MediaHostProbe.table = MediaHostProbe.inner.*;
+    MediaHostProbe.table.load = &MediaHostProbe.load;
+    var m = p.manifest.*;
+    m.table = &MediaHostProbe.table;
+    var probe = p;
+    probe.manifest = &m;
+    var f: dylib_abi.Fixture = .{};
+    try testing.expect(m.fixture(&f).isOk());
+    defer m.fixture_free(&f);
+    var published: PublishedHost = .{};
+    published.init();
+    defer published.deinit();
+
+    MediaHostProbe.seen = null;
+    try conformance.expectSubject(testing.io, a, .{ .name = p.name(), .table = .{ .media = &MediaHostProbe.table }, .fixture = try sdk_dylib.filesOf(a, &f) });
+    try testing.expectEqual(@as(?*const host_abi.Host, published.b.host()), MediaHostProbe.seen);
+    MediaHostProbe.seen = null;
+    try cli.checkPlugin(testing.io, testing.allocator, probe);
+    try testing.expectEqual(@as(?*const host_abi.Host, published.b.host()), MediaHostProbe.seen);
+}
+
+// Bar: the model load a plugin's trunk runs (`Trunk.load`) gets the process's table.
+test "kit examples: a trunk another plugin runs (Trunk.load) gets the process's Host table, as a served load does" {
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const a = inst.arena.allocator();
+    const p = inst.set.plugins.items[0];
+    HostProbe.inner = @ptrCast(@alignCast(p.manifest.table));
+    HostProbe.table = HostProbe.inner.*;
+    HostProbe.table.load = &HostProbe.load;
+    const pack = try inst.path("pack");
+    try cli.writeFixture(testing.io, a, p, pack);
+    var published: PublishedHost = .{};
+    published.init();
+    defer published.deinit();
+
+    HostProbe.seen = null;
+    var t = try Trunk.parse(testing.io, a, pack, &.{&HostProbe.table}, "{}");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const loaded = if (t.load(testing.io, a, pack, s, null)) true else |_| false;
+    defer t.close(loaded);
+    try testing.expectEqual(@as(?*const host_abi.Host, published.b.host()), HostProbe.seen);
+    try testing.expect(loaded);
+}
 
 test "kit examples: the model plugin's fixture pack tokenizes and renders its chat template as the server will" {
     var inst = try Installed.init();
@@ -459,7 +610,7 @@ const OutsideToy = struct {
 test "kit shared state: a kit-built model dylib reads and writes the server's own cells (its quant tables, its int8 owners)" {
     const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
     const outside = @import("../../sdk/quant/outside.zig");
-    const host_impl = @import("../plugin_host_impl.zig");
+    const host_impl = @import("../../sdk/host_process.zig");
     const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -549,11 +700,9 @@ test "kit shared state: the server exports every cell an image may bind to, and 
 // token at row 0; with the member null it is refused by name.
 test "kit trunk probe: a kit-built plugin runs the built-in qwen3_5 trunk the host names, both ways; with the member null it is refused by name" {
     const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
-    const mlx = @import("../../mlx/ffi.zig");
     const sdk = @import("../../sdk/root.zig");
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const host_impl = @import("../plugin_host_impl.zig");
-    const media_abi = @import("../../abi/media.zig");
     const io = testing.io;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -594,8 +743,8 @@ test "kit trunk probe: a kit-built plugin runs the built-in qwen3_5 trunk the ho
     const qwen3_5 = @import("../../plugins/qwen3_5/plugin.zig");
     st.builtins = &.{.{ .plugin = qwen3_5.plugin, .model = &qwen3_5.table }};
 
-    var b: host_impl.Builtin = undefined;
-    b.init(.{ .allocator = testing.allocator });
+    var b: host_process.Builtin = undefined;
+    b.init(host_impl.options(testing.allocator, null));
     defer b.deinit();
     const s = mlx.gpuStream();
     var ctx: media_abi.LoadCtx = .{ .model_dir = .of(pack), .dir = &pd, .stream = .{ .ctx = s.ctx }, .host = b.host() };

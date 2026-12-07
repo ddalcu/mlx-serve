@@ -72,6 +72,8 @@ pub fn cmdPlugin(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
                 model = args[i];
             } else return fail("plugin check: unknown argument '{s}'\n{s}", .{ args[i], usage });
         }
+        // The installed plugins, as a served process loads them: a pack that needs an outside quant table is claimed.
+        loader.loadAtStartup(io, a, &.{}, false, hostMlx());
         const p = try opened(io, a, "check", args[1]);
         if (checkPlugin(io, a, p)) |_| {
             try out(io, "{s} ({t}) passes the conformance suite\n", .{ p.name(), p.manifest.kind });
@@ -249,7 +251,6 @@ pub fn checkPlugin(io: std.Io, gpa: Allocator, p: loader.Plugin) !void {
             _ => unreachable, // `negotiate` refused it
         },
         .fixture = try sdk_dylib.filesOf(a, &f),
-        .host = @import("../plugin_host_impl.zig").processHost(),
     });
 }
 

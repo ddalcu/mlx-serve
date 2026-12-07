@@ -1145,7 +1145,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .span = if (config.dist_span != null) &abi_span else null,
         .stream = .{ .ctx = s.ctx },
         .stream_kind = .of(mlx.streamIsGpu(s)),
-        .host = @import("../../../host/host_table.zig").get(),
+        .host = @import("../../../sdk/host_process.zig").process() catch null,
         .weights = if (lend) &src else null,
         .stream_room = streamRoom(config),
         .stream_room_decode = streamRoomDecode(config),

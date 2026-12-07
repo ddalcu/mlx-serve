@@ -66,8 +66,8 @@ pub const Subject = struct {
     claims: []const []const u8 = &.{},
     table: Table,
     fixture: fixture.Fixture,
-    /// The `Host` table its model and media loads are handed (`LoadCtx.host`): `plugin check` passes the process's
-    /// own, as a served load gets it; null = none, as a test host has.
+    /// The `Host` table its model and media loads are handed (`LoadCtx.host`); null = the process's, as a served load
+    /// gets it.
     host: ?*const @import("../../abi/host.zig").Host = null,
 
     pub const Table = union(sdk_plugin.Kind) {
@@ -232,7 +232,7 @@ pub const Loaded = struct {
         zero_experts: bool = false,
         /// On the GPU stream (the stream's reads land behind Metal events), not the CPU's.
         gpu: bool = false,
-        /// The `Host` table the load is handed (`LoadCtx.host`); null = none, as a test host has.
+        /// The `Host` table the load is handed (`LoadCtx.host`); null = the process's, as a served load gets it.
         host: ?*const @import("../../abi/host.zig").Host = null,
     };
 
@@ -269,7 +269,7 @@ pub const Loaded = struct {
         }
         const src = weights.source();
         var why: Verdict = .{};
-        self.model = table.load(&.{ .model_dir = .of(self.staged.path), .dir = &self.staged.dir, .parsed = &self.parsed, .settings_json = .of(opts.settings), .stream = .{ .ctx = self.stream.ctx }, .stream_kind = .of(mlx.streamIsGpu(self.stream)), .weights = &src, .host = opts.host }, &why) orelse {
+        self.model = table.load(&.{ .model_dir = .of(self.staged.path), .dir = &self.staged.dir, .parsed = &self.parsed, .settings_json = .of(opts.settings), .stream = .{ .ctx = self.stream.ctx }, .stream_kind = .of(mlx.streamIsGpu(self.stream)), .weights = &src, .host = opts.host orelse (@import("../host_process.zig").process() catch null) }, &why) orelse {
             // A plugin whose kernels this device cannot run says so by name; the suite has nothing to check here.
             if (why.code == .unsupported) return error.UnsupportedOnThisDevice;
             return fail(name, "load of its fixture", why.why);
@@ -655,7 +655,7 @@ fn expectMedia(io: std.Io, a: Allocator, subject: Subject, t: *const media_abi.M
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var why: Verdict = .{};
-    const e = t.load(&.{ .model_dir = .of(staged.path), .dir = dir, .stream = .{ .ctx = s.ctx }, .host = subject.host }, &why) orelse return fail(name, "load of its fixture", why.why);
+    const e = t.load(&.{ .model_dir = .of(staged.path), .dir = dir, .stream = .{ .ctx = s.ctx }, .host = subject.host orelse (@import("../host_process.zig").process() catch null) }, &why) orelse return fail(name, "load of its fixture", why.why);
     defer t.unload(e);
     if (t.set_loras) |f| try expectOk(name, "clearing the LoRA stack", f(e, .{}));
 

@@ -824,7 +824,7 @@ test "dsv41 exact: MLX_SERVE_DSV41_EXACT values" {
 }
 
 /// The expert stream's shim's one-row-kernel launch (csrc/dsv41_row_qmv.inc), on the macOS graphs that compile the
-/// shims (as `host/plugin_host_impl.zig`'s `shims`); elsewhere `rowQmv` declines and exact runs each row's projection
+/// shims (as `sdk/host_process.zig`'s `shims`); elsewhere `rowQmv` declines and exact runs each row's projection
 /// on its own.
 const row_qmv_shim: ?type = if (builtin.os.tag == .macos) struct {
     extern "c" fn dsv41_row_qmv(res: *A, x: A, w: A, scales: A, biases: A, group_size: c_int, bits: c_int, mode: [*:0]const u8, s: mlx.mlx_stream) c_int;

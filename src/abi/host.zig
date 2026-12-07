@@ -3,6 +3,8 @@
 //! Engine. A plugin receives it
 //! at load (`LoadCtx.host`) and keeps the pointer in its own per-load state: sdk holds no copy. Extern layouts, the C
 //! calling convention, `size` first, grows at its end. Called only from the GPU thread, unless a member says otherwise.
+//! Every member answers the same in every process that runs plugin code (the server, `plugin check`, a plugin's own
+//! test executable, the in-tree tests), except those that say they need the server: those are null outside it.
 
 const std = @import("std");
 
@@ -88,7 +90,8 @@ pub const Host = extern struct {
 
     gpu: *const HostGpu,
 
-    /// The Neural Engine; read it through `aneOf`, which also answers null for a host older than this field.
+    /// The Neural Engine; read it through `aneOf`, which also answers null for a host older than this field. Needs the
+    /// server: null outside it.
     ane: ?*const HostAne = null,
 
     /// The outside quant table the host loaded that claims a pack's quantization block `block_json` of `config_json`:
@@ -100,14 +103,16 @@ pub const Host = extern struct {
     /// The model table that serves the pack in `dir` (its `model_type` and `config_json`): a loaded outside model
     /// plugin that wins it over the built-ins, else the built-in that claims it; null when none claims or two tie. A
     /// plugin that runs another model's trunk itself (`Trunk.parseVia`) asks here: its own dylib holds no model table.
-    /// Read it through `modelClaimantOf`, which also answers null for a host older than this field. Any thread.
+    /// Read it through `modelClaimantOf`, which also answers null for a host older than this field. Needs the server
+    /// (its model registry): null outside it, which `Trunk.parseVia` refuses by name. Any thread.
     model_claimant: ?*const fn (ctx: ?*anyopaque, model_type: Str, config_json: Str, dir: *const common.PackDir) callconv(.c) ?*const model.ModelTable = null,
 
     /// The host's own quant format that reads a pack's quantization block `block_json` of `config_json` as its in-tree
     /// models read it: the built-in format that claims the block (MLX's affine, mxfp4, nvfp4 and mxfp8, Hadamard,
     /// EXL3, GGUF), else MLX's affine, which also loads a dense pack. A model plugin's own dylib cannot carry those
-    /// formats, so a runner that left the tree reads its pack through this table. Read it through `formatClaimantOf`,
-    /// which also answers null for a host older than this field. Any thread.
+    /// formats, so a runner that left the tree reads its pack through this table, in the server and in its own test
+    /// executable alike. Read it through `formatClaimantOf`, which also answers null for a host older than this field.
+    /// Any thread.
     format_claimant: ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable = null,
 };
 
@@ -205,6 +210,11 @@ pub const HostGpu = extern struct {
     /// it is committed, from each stream's next commit check (below 1 keeps the current value); the previous pair back.
     /// The words are the same at any split. Optional: read it only when `size` reaches it (`gpu_min_size`).
     command_buffer_limits: *const fn (ctx: ?*anyopaque, ops: i32, mb: i32, prev_ops: *i32, prev_mb: *i32) callconv(.c) Verdict,
+    /// `out` (a fresh handle) = `x` [.., M, K] (bf16, M 1..16) times the quantized `w` (MLX's `quantized_matmul`
+    /// layout, `mode` "affine" with `biases`, an fp mode without) through MLX's one-row `qmv_fast` once per row: each
+    /// row bit-equal to that row's product alone. Refused where a shape or mode is outside the kernel (the reason goes
+    /// to the host's log). Optional (`gpuHas`).
+    row_qmv: *const fn (ctx: ?*anyopaque, x: Array, w: Array, scales: Array, biases: Array, group_size: i32, bits: i32, mode: Str, stream: Stream, out: *Array) callconv(.c) Verdict,
 };
 
 /// The `HostGpu` size every plugin may rely on (through `alias`): members past it are optional, read only when the
@@ -394,9 +404,10 @@ test "abi host: the table layouts are pinned (size first, offsets fixed, growth 
         .{ "signal", 40 },           .{ "event_set", 48 },    .{ "event_value", 56 },
         .{ "event_stats", 64 },      .{ "alloc_uninit", 72 }, .{ "launch", 80 },
         .{ "buffer_addresses", 88 }, .{ "alias", 96 },       .{ "command_buffer_limits", 104 },
+        .{ "row_qmv", 112 },
     };
     inline for (gpu_fields) |f| try t.expectEqual(f[1], @offsetOf(HostGpu, f[0]));
-    try t.expectEqual(@as(usize, 112), @sizeOf(HostGpu));
+    try t.expectEqual(@as(usize, 120), @sizeOf(HostGpu));
     try t.expectEqual(@as(usize, 104), gpu_min_size);
     try t.expectEqual(gpu_fields.len, @typeInfo(HostGpu).@"struct".field_names.len);
 
