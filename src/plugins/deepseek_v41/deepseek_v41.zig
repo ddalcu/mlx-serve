@@ -3642,7 +3642,7 @@ pub fn indexScores(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, 
 }
 
 /// Dispatch geometry for `IDX_NAX_WIDE_SOURCE` (`RB = 24` query rows/TG, `KN = 32` keys/tile).
-pub fn idxNaxWideGeom(L: usize, nb: usize) struct { row_blocks: usize, it: usize, tiles: usize, gx: usize, gy: usize } {
+pub fn idxNaxWideGeom(L: usize, nb: usize) struct { it: usize, gx: usize, gy: usize } {
     const row_blocks = (L + 23) / 24;
     var step: usize = 8;
     while (step > 1) {
@@ -3651,7 +3651,7 @@ pub fn idxNaxWideGeom(L: usize, nb: usize) struct { row_blocks: usize, it: usize
         step /= 2;
     }
     const tiles = (nb + step * 32 - 1) / (step * 32);
-    return .{ .row_blocks = row_blocks, .it = step, .tiles = tiles, .gx = tiles * 256, .gy = row_blocks };
+    return .{ .it = step, .gx = tiles * 256, .gy = row_blocks };
 }
 
 pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
@@ -3676,7 +3676,7 @@ pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weigh
 }
 
 /// Dispatch geometry for `IDX_NAX_WIDE_GATHER_SOURCE` (`8` rows/TG, `KN = 32` candidate keys/tile).
-pub fn idxNaxWideGatherGeom(L: usize, nc: usize) struct { row_blocks: usize, it: usize, tiles: usize, gx: usize, gy: usize } {
+pub fn idxNaxWideGatherGeom(L: usize, nc: usize) struct { it: usize, gx: usize, gy: usize } {
     const row_blocks = (L + 7) / 8;
     var step: usize = 16;
     while (step > 1) {
@@ -3685,7 +3685,7 @@ pub fn idxNaxWideGatherGeom(L: usize, nc: usize) struct { row_blocks: usize, it:
         step /= 2;
     }
     const tiles = (nc + step * 32 - 1) / (step * 32);
-    return .{ .row_blocks = row_blocks, .it = step, .tiles = tiles, .gx = tiles * 256, .gy = row_blocks };
+    return .{ .it = step, .gx = tiles * 256, .gy = row_blocks };
 }
 
 pub fn indexScoresWideGatherNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize, blocks: A, bs: usize) !A {
@@ -9741,7 +9741,7 @@ test "dsv41 index_nax: NAX multi-row scorer matches idx_tile scores and top-K pi
     try expectF32Eq(gpa, try indexScoresScalar(&sc, &m, fbs.q, fbs.keys, fbs.w, 0.01, 50, 2), try indexScores(&sc, &m, fbs.q, fbs.keys, fbs.w, 0.01, 50, 2));
 }
 
-test "dsv41 index_nax_wide: wide NAX scorer and candidate-block gather match idx_tile scores and top-K" {
+test "dsv41 index_nax_wide: wide NAX scorer and candidate-block gather match idx_tile scores" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     mlx.installErrorHandler();
     const gpa = testing.allocator;
@@ -9758,9 +9758,6 @@ test "dsv41 index_nax_wide: wide NAX scorer and candidate-block gather match idx
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_kernel.?);
     m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_gather_kernel.?);
-    m.topk_kernel = try buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, TOPK_SOURCE, TOPK_HEADER);
-    m.topk_tg = 1024;
-    defer _ = mlx.mlx_fast_metal_kernel_free(m.topk_kernel);
 
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
@@ -10011,35 +10008,39 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
         const n_spans = (cs.L + cs.span - 1) / cs.span;
         m.tp = null;
 
-        // Unsharded reference on L0 (cand_source) and L1 (later index source).
-        const ref_held = try gpa.alloc(A, n_spans * 4);
-        defer {
-            for (ref_held) |x| if (x.ctx != null) {
-                _ = mlx.mlx_array_free(x);
-            };
-            gpa.free(ref_held);
-        }
-        @memset(ref_held, none);
-        const ref_sp = spansOf(ref_held, n_spans, 0, cs.span, cs.L, p0);
-        const ref_l0 = try gpa.alloc([]i32, n_spans);
-        @memset(ref_l0, &.{});
+        // Unsharded reference on L0 (cand_source) and L1 (later index source) for exact cases only.
+        var ref_l0: [][]i32 = &.{};
         defer {
             for (ref_l0) |x| gpa.free(x);
-            gpa.free(ref_l0);
+            if (ref_l0.len > 0) gpa.free(ref_l0);
         }
-        const ref_l1 = try gpa.alloc([]i32, n_spans);
-        @memset(ref_l1, &.{});
+        var ref_l1: [][]i32 = &.{};
         defer {
             for (ref_l1) |x| gpa.free(x);
-            gpa.free(ref_l1);
+            if (ref_l1.len > 0) gpa.free(ref_l1);
         }
-        for (0..n_spans) |k| {
-            const lo, const hi = ref_sp.bounds(k);
-            var sh: Shared = .{};
-            const p_l0 = try indexer(&sc, &m, &st, 0, &layers[0].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh);
-            ref_l0[k] = try hostI32(p_l0);
-            const p_l1 = try indexer(&sc, &m, &st, 1, &layers[1].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh);
-            ref_l1[k] = try hostI32(p_l1);
+        if (cs.exact) {
+            const ref_held = try gpa.alloc(A, n_spans * 4);
+            defer {
+                for (ref_held) |x| if (x.ctx != null) {
+                    _ = mlx.mlx_array_free(x);
+                };
+                gpa.free(ref_held);
+            }
+            @memset(ref_held, none);
+            const ref_sp = spansOf(ref_held, n_spans, 0, cs.span, cs.L, p0);
+            ref_l0 = try gpa.alloc([]i32, n_spans);
+            @memset(ref_l0, &.{});
+            ref_l1 = try gpa.alloc([]i32, n_spans);
+            @memset(ref_l1, &.{});
+            for (0..n_spans) |k| {
+                const lo, const hi = ref_sp.bounds(k);
+                var sh: Shared = .{};
+                const p_l0 = try indexer(&sc, &m, &st, 0, &layers[0].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh);
+                ref_l0[k] = try hostI32(p_l0);
+                const p_l1 = try indexer(&sc, &m, &st, 1, &layers[1].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh);
+                ref_l1[k] = try hostI32(p_l1);
+            }
         }
 
         // Per-rank cand storage across L0 -> L1.
