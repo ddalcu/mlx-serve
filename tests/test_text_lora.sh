@@ -57,9 +57,6 @@ os.makedirs(out, exist_ok=True)
 cfg = json.load(open(os.path.join(pack, "config.json")))
 quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
 tc = cfg.get("text_config") or cfg
-first_kv_shared = None
-layer_types = tc.get("layer_types") or []
-k_eq_v = bool(tc.get("attention_k_eq_v"))
 if arch == "ling":
     # Every projection mlx-lm's LoRA wraps on Ling 3.0: KDA, MLA, the dense first layer's MLP, the shared experts.
     targets = tuple("attention." + t for t in ("q_proj", "k_proj", "v_proj", "g_proj", "f_proj", "b_proj", "o_proj",
@@ -71,9 +68,6 @@ if arch == "ling":
 elif arch == "gemma4":
     targets = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "per_layer_input_gate", "per_layer_projection")
-    n_layers = tc.get("num_hidden_layers") or 0
-    if n_layers and tc.get("num_kv_shared_layers"):
-        first_kv_shared = n_layers - int(tc["num_kv_shared_layers"])
 else:
     targets = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
                "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj")
@@ -85,18 +79,8 @@ for f in sorted(glob.glob(os.path.join(pack, "*.safetensors"))):
             keys.add(k)
             # The trunk only: an MTP head's layers (`*.mtp.layers.*`) take no adapter.
             trunk = k.startswith(("language_model.model.layers.", "model.layers.", "model.language_model.layers."))
-            if not (trunk and k.endswith(".weight")):
-                continue
-            idx_s, mod = k[:-7].split(".layers.", 1)[1].split(".", 1)
-            if mod not in targets:
-                continue
-            if arch == "gemma4" and idx_s.isdigit():
-                li = int(idx_s)
-                if first_kv_shared is not None and li >= first_kv_shared and mod in ("self_attn.k_proj", "self_attn.v_proj"):
-                    continue
-                if k_eq_v and mod == "self_attn.v_proj" and li < len(layer_types) and layer_types[li] == "full_attention":
-                    continue
-            shapes[k[:-7]] = v["shape"]
+            if trunk and k.endswith(".weight") and k[:-7].split(".layers.", 1)[1].split(".", 1)[1] in targets:
+                shapes[k[:-7]] = v["shape"]
 r, rng, header, blob = 4, random.Random(5), {}, bytearray()
 def put(name, shape, vals):
     global blob
@@ -111,6 +95,33 @@ for m, (rows, cols) in sorted(shapes.items()):
     d_in = cols * 32 // bits if bits else cols
     put(m + ".lora_a", [d_in, r], [rng.gauss(0, 0.02) for _ in range(d_in * r)])
     put(m + ".lora_b", [r, rows], [0.0] * (r * rows) if mode.startswith("zero") else [rng.gauss(0, 0.02) for _ in range(r * rows)])
+if arch == "gemma4" and mode in ("zero", "random") and shapes:
+    # Include unused KV-shared k/v_proj and K=V v_proj pairs (stock mlx-lm adapters carry them even when stripped from the pack).
+    pfx = next(iter(shapes)).split(".layers.", 1)[0]
+    n_layers = int(tc.get("num_hidden_layers") or 0)
+    kv_shared = int(tc.get("num_kv_shared_layers") or 0)
+    hidden = int(tc.get("hidden_size") or 8)
+    layer_types = tc.get("layer_types") or []
+    def kv_out_dim(li):
+        is_full = li < len(layer_types) and layer_types[li] == "full_attention"
+        n_kv = tc.get("num_global_key_value_heads") if is_full else None
+        hd = tc.get("global_head_dim") if is_full else None
+        return int(n_kv or tc.get("num_key_value_heads") or 1) * int(hd or tc.get("head_dim") or 8)
+    extras = []
+    if kv_shared > 0 and n_layers > kv_shared:
+        li = n_layers - 1
+        kv_dim = kv_out_dim(li)
+        for mod in ("self_attn.k_proj", "self_attn.v_proj"):
+            extras.append((f"{pfx}.layers.{li}.{mod}", hidden, kv_dim))
+    if tc.get("attention_k_eq_v"):
+        for li, lt in enumerate(layer_types):
+            if lt == "full_attention" and li < n_layers - kv_shared:
+                extras.append((f"{pfx}.layers.{li}.self_attn.v_proj", hidden, kv_out_dim(li)))
+                break
+    for em, ed_in, ed_out in extras:
+        if em not in shapes:
+            put(em + ".lora_a", [ed_in, r], [rng.gauss(0, 0.02) for _ in range(ed_in * r)])
+            put(em + ".lora_b", [r, ed_out], [rng.gauss(0, 0.02) for _ in range(r * ed_out)])
 if mode == "expert" and arch == "gemma4":
     put("language_model.model.layers.0.experts.switch_glu.gate_proj.lora_a", [8, r], [0.0] * (8 * r))
     put("language_model.model.layers.0.experts.switch_glu.gate_proj.lora_b", [r, 8], [0.0] * (8 * r))
@@ -238,12 +249,19 @@ g_pack() {
   echo "== [G] $name"
   [ -f "$dir/config.json" ] || { skip "[G] $name (not at $dir; set TEXT_LORA_GEMMA4)"; return; }
   Q_ID="$name"
-  local has_moe
+  local has_moe has_noop
   has_moe=$(python3 - "$dir/config.json" <<'PY'
 import json, sys
 cfg = json.load(open(sys.argv[1]))
 tc = cfg.get("text_config") or cfg
 print(1 if (tc.get("num_experts") or 0) > 0 else 0)
+PY
+)
+  has_noop=$(python3 - "$dir/config.json" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+tc = cfg.get("text_config") or cfg
+print(1 if (tc.get("num_kv_shared_layers") or 0) > 0 or tc.get("attention_k_eq_v") else 0)
 PY
 )
   local n; n="$(q_emit "$dir" "$TMP/gzero" zero gemma4)" && q_emit "$dir" "$TMP/grand" random gemma4 >/dev/null &&
@@ -254,6 +272,9 @@ PY
   local bare; bare="$(q_greedy "$Q_ID")"; q_stop
   q_boot "$dir" --lora "$TMP/gzero" || { bad "[G] $name: zero-B adapter did not load" "$(tail -3 "$LOG")"; return; }
   grep -q '\[lora\] attached' "$LOG" && ok "[G] $name: zero-B adapter attaches ($n projections in the file)" || bad "[G] $name: no attach line"
+  if [ "$has_noop" = "1" ]; then
+    grep -q 'skipped as no-ops' "$LOG" && ok "[G] $name: unused KV-shared / K=V entries skipped as no-ops" || bad "[G] $name: expected skipped no-ops log" "$(grep -i lora "$LOG" | tail -2)"
+  fi
   local gprops; gprops=$(curl -s "http://127.0.0.1:$PORT/props?model=$Q_ID")
   if echo "$gprops" | python3 -c 'import json,sys; l=json.load(sys.stdin)["lora"]; assert len(l)==1 and l[0]["name"]=="adapters.safetensors" and "alias" not in l[0] and l[0]["folded"] is False and abs(l[0]["scale"]-20.0)<1e-3' 2>/dev/null &&
      ! echo "$gprops" | grep -q "$TMP"; then

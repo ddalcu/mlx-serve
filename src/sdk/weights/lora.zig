@@ -1620,6 +1620,7 @@ pub const LaunchAttach = struct {
     s: mlx.mlx_stream,
     taken: usize = 0,
     n: usize = 0,
+    skipped: usize = 0,
     rotated: usize = 0,
     nb: [128]u8 = undefined,
 
@@ -1665,6 +1666,14 @@ pub const LaunchAttach = struct {
         if (try a.ref(i, name, in, out, signs, block)) |r| try a.set(owner, l, r);
     }
 
+    /// Accept `layers.<i>.<name>` as a no-op when the pack does not project it (e.g. KV-shared or K=V).
+    pub fn skip(a: *LaunchAttach, i: usize, name: []const u8) !void {
+        const module = try std.fmt.bufPrint(&a.nb, "layers.{d}.{s}", .{ i, name });
+        if (a.ad.file.find(module) == null) return;
+        a.taken += 1;
+        a.skipped += 1;
+    }
+
     /// Gives `r`'s arrays to `owner` (`own(Array) !void`), or frees them when that fails, and serves `r` on `l`.
     pub fn set(a: *LaunchAttach, owner: anytype, l: anytype, r: Ref) !void {
         owner.own(r.at) catch |e| {
@@ -1689,7 +1698,11 @@ pub const LaunchAttach = struct {
         const meta = try std.heap.c_allocator.alloc(AdapterMeta, 1);
         meta[0] = .{ .alias = "", .name = try std.heap.c_allocator.dupe(u8, a.ad.name), .scale = a.ad.scale, .folded = false, .digest = a.ad.digest };
         publishProps(model_dir, meta);
-        log.info("[lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis), scale {d}, {s}\n", .{ a.n, a.rotated, a.ad.scale, @tagName(a.act) });
+        if (a.skipped > 0) {
+            log.info("[lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis, {d} skipped as no-ops), scale {d}, {s}\n", .{ a.n, a.rotated, a.skipped, a.ad.scale, @tagName(a.act) });
+        } else {
+            log.info("[lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis), scale {d}, {s}\n", .{ a.n, a.rotated, a.ad.scale, @tagName(a.act) });
+        }
     }
 };
 

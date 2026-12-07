@@ -694,7 +694,7 @@ const Adapted = struct {
     }
 };
 
-const LoraTarget = struct { name: []const u8, in: c_int, out: c_int };
+const LoraTarget = struct { name: []const u8, in: c_int, out: c_int, force_nonzero: bool = false };
 
 fn collectTargets(m: *const gemma4.Loaded, prefix: []const u8, out: *std.ArrayList(LoraTarget), names: *std.ArrayList(u8)) !void {
     const a = testing.allocator;
@@ -745,7 +745,7 @@ fn writeAdapter(dir: []const u8, targets: []const LoraTarget, zero_b: bool, seed
         for ([_][2]c_int{ .{ t.in, r }, .{ r, t.out } }, [_][]const u8{ "lora_a", "lora_b" }) |sh, suffix| {
             const buf = try a.alloc(f32, @intCast(sh[0] * sh[1]));
             defer a.free(buf);
-            const zero = zero_b and std.mem.eql(u8, suffix, "lora_b");
+            const zero = zero_b and !t.force_nonzero and std.mem.eql(u8, suffix, "lora_b");
             for (buf) |*v| v.* = if (zero) 0 else prng.random().floatNorm(f32) * 0.05;
             const arr = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
             defer _ = mlx.mlx_array_free(arr);
@@ -908,10 +908,9 @@ test "gemma4 plugin: --lora on E-series 4-bit (PLE, KV-sharing, K=V) keeps zero-
         try collectTargets(m, "language_model.model", &targets, &names);
         try adaptedLogits(&sh.xfm, 6, &bare);
 
-        // Refusals checked without mutating any layer (`q_proj` bad shape, excluded `v_proj` on K=V, `k_proj` on KV-shared, `--lora-module`).
+        // Refusals checked without mutating any layer (`q_proj` bad shape, out-of-range layer `LoraUnmatched`, stray module, `--lora-module`).
         try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.self_attn.q_proj", H + 1, 512, error.LoraShape);
-        try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.2.self_attn.v_proj", H, 512, error.LoraUnmatched);
-        try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.4.self_attn.k_proj", H, 256, error.LoraUnmatched);
+        try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.99.self_attn.q_proj", H, 512, error.LoraUnmatched);
         try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.mlp.not_a_projection", H, INTER, error.UnknownAdapterModule);
         lora.setLaunch(sh.dir, null, &.{.{ .alias = "ga", .path = adapter_dir }});
         defer lora.setLaunch("", null, &.{});
@@ -919,11 +918,20 @@ test "gemma4 plugin: --lora on E-series 4-bit (PLE, KV-sharing, K=V) keeps zero-
     }
 
     // Full-load refusal propagates through driver.load cleanly.
-    try writeAdapter(adapter_dir, &.{.{ .name = "language_model.model.layers.2.self_attn.v_proj", .in = H, .out = 512 }}, false, 23);
+    try writeAdapter(adapter_dir, &.{.{ .name = "language_model.model.layers.99.self_attn.q_proj", .in = H, .out = 512 }}, false, 23);
     try testing.expectError(error.PluginLoadFailed, Adapted.open(&p, e_series, .{ .path = adapter_dir }, &.{}));
 
-    // Zero-B across every target (including PLE projection where fusedGeluPleProj is bypassed) keeps every logit equal.
-    try writeAdapter(adapter_dir, targets.items, true, 7);
+    // Zero-B across every active target plus non-zero unused K=V `v_proj` and KV-shared `k_proj`/`v_proj` entries:
+    // unused entries are absorbed as no-ops and keep every logit bit-equal to bare.
+    var with_noops: std.ArrayList(LoraTarget) = .empty;
+    defer with_noops.deinit(a);
+    try with_noops.appendSlice(a, targets.items);
+    try with_noops.appendSlice(a, &.{
+        .{ .name = "language_model.model.layers.2.self_attn.v_proj", .in = H, .out = 512, .force_nonzero = true },
+        .{ .name = "language_model.model.layers.4.self_attn.k_proj", .in = H, .out = 256, .force_nonzero = true },
+        .{ .name = "language_model.model.layers.4.self_attn.v_proj", .in = H, .out = 256, .force_nonzero = true },
+    });
+    try writeAdapter(adapter_dir, with_noops.items, true, 7);
     var zero: std.ArrayList(f32) = .empty;
     defer zero.deinit(a);
     {
@@ -995,10 +1003,15 @@ test "gemma4 plugin: --lora on 26B-A4B MoE 4-bit adapts shared MLP and attention
 
         try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.experts.switch_glu.gate_proj", H, MI, error.UnknownAdapterModule);
         try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.router.proj", H, E, error.UnknownAdapterModule);
+        try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.per_layer_projection", 256, H, error.LoraUnmatched);
         try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.mlp.not_a_projection", H, INTER, error.UnknownAdapterModule);
     }
 
-    try writeAdapter(adapter_dir, targets.items, true, 11);
+    var with_noop: std.ArrayList(LoraTarget) = .empty;
+    defer with_noop.deinit(a);
+    try with_noop.appendSlice(a, targets.items);
+    try with_noop.append(a, .{ .name = "language_model.model.layers.2.self_attn.v_proj", .in = H, .out = 512, .force_nonzero = true });
+    try writeAdapter(adapter_dir, with_noop.items, true, 11);
     var zero: std.ArrayList(f32) = .empty;
     defer zero.deinit(a);
     {

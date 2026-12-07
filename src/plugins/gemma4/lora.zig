@@ -25,13 +25,18 @@ pub fn attach(m: *plugin.Loaded, model_dir: []const u8) !void {
         try at.one(o, i, "self_attn.q_proj", &L.attn.q, 0);
         if (L.attn.kv_source == null) {
             try at.one(o, i, "self_attn.k_proj", &L.attn.k, 0);
-            // A K=V global layer aliases `v` to `k` at load; mirror `k`'s refs without consuming `self_attn.v_proj`.
+            // A K=V global layer aliases `v` to `k`; mirror `k`'s refs and absorb any `v_proj` entry as a no-op.
             if (L.attn.k_eq_v) {
                 L.attn.v.lora_refs = L.attn.k.lora_refs;
                 L.attn.v.lora_count = L.attn.k.lora_count;
+                try at.skip(i, "self_attn.v_proj");
             } else {
                 try at.one(o, i, "self_attn.v_proj", &L.attn.v, 0);
             }
+        } else {
+            // KV-shared layers never project k or v; accept `mlx-lm` adapter entries for them as no-ops.
+            try at.skip(i, "self_attn.k_proj");
+            try at.skip(i, "self_attn.v_proj");
         }
         try at.one(o, i, "self_attn.o_proj", &L.attn.o, 0);
         if (L.attn.qkv.built()) {

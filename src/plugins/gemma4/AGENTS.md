@@ -16,7 +16,7 @@ keys) are declined `unsupported`. `bidirectional.zig` is the encoder base of bot
 - `gelu_ple.zig` + `kernels/gelu_ple_proj.metal`: the fused decode PLE tail; `contract.zig` registers it
   (`kernel_contract/registry.zig`, all five gates).
 - `plugin.zig`: the table, `trunk_weight` (embedding table / head for the Gemma 4 assistant drafter),
-  `conformanceFixture`, `lora.zig` (unfused `--lora` attachment on attention, MLP/shared MLP, and PLE projections; routed experts and router excluded); `proof_test.zig`: E-series 4-bit, 31B-like bf16, and 26B-A4B MoE packs vs the legacy engine.
+  `conformanceFixture`, `lora.zig` (unfused `--lora` attachment on attention, MLP/shared MLP, and PLE projections; unused KV-shared/K=V `k_proj`/`v_proj` adapter entries accepted as no-ops; routed experts and router excluded); `proof_test.zig`: E-series 4-bit, 31B-like bf16, and 26B-A4B MoE packs vs the legacy engine.
 - Legacy engine files still here (moved in P1): `attention.zig`, `moe_tail.zig`, `ple.zig`,
   `assistant_drafter.zig`; they go when the legacy Gemma 4 path does.
 
