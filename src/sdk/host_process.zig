@@ -424,10 +424,29 @@ fn fixedCeiling(ctx: ?*anyopaque) u64 {
     return @as(*const u64, @ptrCast(@alignCast(ctx.?))).*;
 }
 
+/// Tests: the process's table set aside, as a process starts that has built and published none (a plugin's own test
+/// executable); `restore` frees the one built meanwhile and puts the test binary's back.
+pub const Unbuilt = struct {
+    p: Process,
+    published: Published,
+
+    pub fn init() Unbuilt {
+        const u: Unbuilt = .{ .p = process_shared.get().*, .published = published.get().* };
+        process_shared.get().* = .{};
+        published.get().* = .{};
+        return u;
+    }
+    pub fn restore(self: Unbuilt) void {
+        const p = process_shared.get();
+        if (p.ready) p.builtin.deinit();
+        p.* = self.p;
+        published.get().* = self.published;
+    }
+};
+
 test "process host: built once, its MLX latch armed, and published where every load reads it" {
-    const saved = published.get().*;
-    defer published.get().* = saved;
-    published.get().* = .{};
+    const u = Unbuilt.init();
+    defer u.restore();
     const h = try process();
     try testing.expectEqual(h, published.get().host.?);
     try testing.expectEqual(h, try process());
