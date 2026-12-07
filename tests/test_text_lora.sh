@@ -273,7 +273,7 @@ PY
   q_boot "$dir" --lora "$TMP/gzero" || { bad "[G] $name: zero-B adapter did not load" "$(tail -3 "$LOG")"; return; }
   grep -q '\[lora\] attached' "$LOG" && ok "[G] $name: zero-B adapter attaches ($n projections in the file)" || bad "[G] $name: no attach line"
   if [ "$has_noop" = "1" ]; then
-    grep -q 'skipped as no-ops' "$LOG" && ok "[G] $name: unused KV-shared / K=V entries skipped as no-ops" || bad "[G] $name: expected skipped no-ops log" "$(grep -i lora "$LOG" | tail -2)"
+    grep -qE '[1-9][0-9]* skipped as no-ops' "$LOG" && ok "[G] $name: unused KV-shared / K=V entries skipped as no-ops" || bad "[G] $name: expected skipped no-ops log" "$(grep -i lora "$LOG" | tail -2)"
   fi
   local gprops; gprops=$(curl -s "http://127.0.0.1:$PORT/props?model=$Q_ID")
   if echo "$gprops" | python3 -c 'import json,sys; l=json.load(sys.stdin)["lora"]; assert len(l)==1 and l[0]["name"]=="adapters.safetensors" and "alias" not in l[0] and l[0]["folded"] is False and abs(l[0]["scale"]-20.0)<1e-3' 2>/dev/null &&

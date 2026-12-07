@@ -1698,11 +1698,7 @@ pub const LaunchAttach = struct {
         const meta = try std.heap.c_allocator.alloc(AdapterMeta, 1);
         meta[0] = .{ .alias = "", .name = try std.heap.c_allocator.dupe(u8, a.ad.name), .scale = a.ad.scale, .folded = false, .digest = a.ad.digest };
         publishProps(model_dir, meta);
-        if (a.skipped > 0) {
-            log.info("[lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis, {d} skipped as no-ops), scale {d}, {s}\n", .{ a.n, a.rotated, a.skipped, a.ad.scale, @tagName(a.act) });
-        } else {
-            log.info("[lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis), scale {d}, {s}\n", .{ a.n, a.rotated, a.ad.scale, @tagName(a.act) });
-        }
+        log.info("[lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis, {d} skipped as no-ops), scale {d}, {s}\n", .{ a.n, a.rotated, a.skipped, a.ad.scale, @tagName(a.act) });
     }
 };
 
