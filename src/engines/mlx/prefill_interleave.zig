@@ -120,40 +120,36 @@ pub fn companyPrefillChunk(chunk: u32, decoding: usize, fast: bool) u32 {
 /// elsewhere every field is false and the schedule is the stock one. `fast`: a prompt keeps its own chunk width beside
 /// decoders and no decode tick runs between its chunks or between the prompts of one batch. `drain`: a pass that
 /// prefilled admits the next waiting prompts before it ticks decode, up to `MAX_PREFILL_DRAIN_STREAK` passes in a row.
-/// `keep_pool` (opt-in, `MLX_SERVE_CONC_PREFILL_KEEP_POOL=1`): a prompt's last chunk keeps MLX's buffer pool for the
-/// next prompt; the decode cadence clears it.
 pub const ConcPrefill = struct {
     fast: bool = false,
     drain: bool = false,
-    keep_pool: bool = false,
 
-    pub fn from(nax: bool, share: f32, fast_on: bool, drain_on: bool, keep_pool_on: bool) ConcPrefill {
+    pub fn from(nax: bool, share: f32, fast_on: bool, drain_on: bool) ConcPrefill {
         if (!nax or share > 0) return .{};
-        return .{ .fast = fast_on, .drain = drain_on, .keep_pool = fast_on and keep_pool_on };
+        return .{ .fast = fast_on, .drain = drain_on };
     }
 
     /// The parts that engage, as the words of the load's one schedule line; null on the stock schedule.
     pub fn engaged(self: ConcPrefill, buf: []u8) ?[]const u8 {
-        if (!self.fast and !self.drain and !self.keep_pool) return null;
-        const s = std.fmt.bufPrint(buf, "{s}{s}{s}", .{
+        if (!self.fast and !self.drain) return null;
+        const s = std.fmt.bufPrint(buf, "{s}{s}", .{
             if (self.fast) "fast " else "",
             if (self.drain) "drain " else "",
-            if (self.keep_pool) "keep_pool " else "",
         }) catch return null;
         return s[0 .. s.len - 1];
     }
 };
 
-var conc_prefill_env_cached: ?[3]bool = null;
+var conc_prefill_env_cached: ?[2]bool = null;
 
 /// The schedule this process runs. The levers are read once a process; a test build reads them at every call.
 pub fn concPrefill() ConcPrefill {
     const levers = conc_prefill_env_cached orelse blk: {
-        const l = [3]bool{ env.notOff(.MLX_SERVE_CONC_PREFILL_FAST), env.notOff(.MLX_SERVE_CONC_PREFILL_DRAIN), env.on(.MLX_SERVE_CONC_PREFILL_KEEP_POOL) };
+        const l = [2]bool{ env.notOff(.MLX_SERVE_CONC_PREFILL_FAST), env.notOff(.MLX_SERVE_CONC_PREFILL_DRAIN) };
         if (!@import("builtin").is_test) conc_prefill_env_cached = l;
         break :blk l;
     };
-    return .from(@import("../../mlx/device.zig").device().nax, prefillDecodeShare(), levers[0], levers[1], levers[2]);
+    return .from(@import("../../mlx/device.zig").device().nax, prefillDecodeShare(), levers[0], levers[1]);
 }
 
 /// Largest accepted decode share: at 0.9 the decoders own nine times each chunk's time.
@@ -1202,17 +1198,15 @@ test "interleaveTicksFor: decode keeps a quarter of wall time across a slow chun
 }
 
 test "ConcPrefill: only a NAX Mac under a zero decode share runs the throughput schedule; each lever turns its part off" {
-    const all: ConcPrefill = .{ .fast = true, .drain = true, .keep_pool = true };
-    try testing.expectEqual(ConcPrefill{}, ConcPrefill.from(false, 0, true, true, true));
-    try testing.expectEqual(ConcPrefill{}, ConcPrefill.from(true, DEFAULT_DECODE_SHARE, true, true, true));
-    try testing.expectEqual(all, ConcPrefill.from(true, 0, true, true, true));
-    try testing.expectEqual(ConcPrefill{ .drain = true }, ConcPrefill.from(true, 0, false, true, true));
-    try testing.expectEqual(ConcPrefill{ .fast = true, .keep_pool = true }, ConcPrefill.from(true, 0, true, false, true));
-    try testing.expectEqual(ConcPrefill{ .fast = true, .drain = true }, ConcPrefill.from(true, 0, true, true, false));
+    const all: ConcPrefill = .{ .fast = true, .drain = true };
+    try testing.expectEqual(ConcPrefill{}, ConcPrefill.from(false, 0, true, true));
+    try testing.expectEqual(ConcPrefill{}, ConcPrefill.from(true, DEFAULT_DECODE_SHARE, true, true));
+    try testing.expectEqual(all, ConcPrefill.from(true, 0, true, true));
+    try testing.expectEqual(ConcPrefill{ .drain = true }, ConcPrefill.from(true, 0, false, true));
+    try testing.expectEqual(ConcPrefill{ .fast = true }, ConcPrefill.from(true, 0, true, false));
 }
 
-// Bar: a device without NAX reads the stock schedule with every lever on; on a NAX device the defaults run fast and
-// drain, and keep_pool only when asked for.
+// Bar: a device without NAX reads the stock schedule with every lever on; the same levers on a NAX device run it all.
 test "concPrefill: the device record decides, and a Mac without NAX keeps the stock schedule" {
     const dev = @import("../../mlx/device.zig");
     const saved = dev.device_override;
@@ -1224,19 +1218,11 @@ test "concPrefill: the device record decides, and a Mac without NAX keeps the st
     defer fast.restore();
     const drain = env.override(.MLX_SERVE_CONC_PREFILL_DRAIN, null);
     defer drain.restore();
-    const pool = env.override(.MLX_SERVE_CONC_PREFILL_KEEP_POOL, null);
-    defer pool.restore();
 
     dev.device_override = dev.deviceFrom(.{ .arch = "applegpu_g16s", .os_ver = "26.2" });
     try testing.expectEqual(ConcPrefill{}, concPrefill());
-    const pool_on = env.override(.MLX_SERVE_CONC_PREFILL_KEEP_POOL, "1");
-    try testing.expectEqual(ConcPrefill{}, concPrefill());
-    pool_on.restore();
     dev.device_override = dev.deviceFrom(.{ .arch = "applegpu_g17s", .os_ver = "26.2", .nax = true });
     try testing.expectEqual(ConcPrefill{ .fast = true, .drain = true }, concPrefill());
-    const pool_asked = env.override(.MLX_SERVE_CONC_PREFILL_KEEP_POOL, "1");
-    try testing.expectEqual(ConcPrefill{ .fast = true, .drain = true, .keep_pool = true }, concPrefill());
-    pool_asked.restore();
     scheduler_mod.prefill_decode_share = DEFAULT_DECODE_SHARE;
     try testing.expectEqual(ConcPrefill{}, concPrefill());
 }
@@ -1244,7 +1230,7 @@ test "concPrefill: the device record decides, and a Mac without NAX keeps the st
 test "ConcPrefill.engaged: names the parts that engage, nothing on the stock schedule" {
     var buf: [64]u8 = undefined;
     try testing.expect((ConcPrefill{}).engaged(&buf) == null);
-    try testing.expectEqualStrings("fast drain keep_pool", (ConcPrefill{ .fast = true, .drain = true, .keep_pool = true }).engaged(&buf).?);
+    try testing.expectEqualStrings("fast drain", (ConcPrefill{ .fast = true, .drain = true }).engaged(&buf).?);
     try testing.expectEqualStrings("drain", (ConcPrefill{ .drain = true }).engaged(&buf).?);
-    try testing.expectEqualStrings("fast keep_pool", (ConcPrefill{ .fast = true, .keep_pool = true }).engaged(&buf).?);
+    try testing.expectEqualStrings("fast", (ConcPrefill{ .fast = true }).engaged(&buf).?);
 }

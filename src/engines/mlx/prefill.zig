@@ -566,8 +566,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // out of prefill_ns below (the decoding slots got the time).
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
     const conc = concPrefill();
-    // A media job's pass and a prompt nested at a boundary leave the pool as they found it.
-    const keep_pool = conc.keep_pool and !sch.in_yield_pass and sch.boundary_depth == 0;
     if (!conc_logged) {
         var words: [32]u8 = undefined;
         if (conc.engaged(&words)) |w| {
@@ -575,8 +573,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             log.info("[conc] concurrent-prompt schedule engaged: {s} (NAX, decode share 0)\n", .{w});
         }
     }
-    // Set before the forward: a prompt that fails after its last chunk still leaves the pool to the next clear point.
-    if (keep_pool) sch.deferred_pool_dirty = true;
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
@@ -695,7 +691,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             // before any post-init field write.
             .logprobs_n = slot.logprobs_n,
             .prompt_logprobs = if (slot.prompt_logprobs) slot.freshPromptLogprobs() else null,
-            .keep_pool = keep_pool,
             .capture_ring_tail = !@import("../../mlx/device.zig").device().nax or if (slot.prefix_cache) |hc|
                 shouldCaptureRingTail(true, hc.ram_enabled, hc.max_entries, module_binding != null, slot.cache_variant)
             else
@@ -717,10 +712,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // The last chunks' transient is freed AFTER the loop's own per-chunk clear, so it
     // parks in MLX's pool up to the cap and the first decode tick allocates on top of
     // it. Returned once here, at the handover — long-context gate only.
-    // A pool an earlier prompt kept is returned here instead, as this one hands over to decode.
-    if (slot.legacy_gen) |*g| if (!keep_pool) {
-        if (@import("step.zig").clearKeptPool(sch)) g.last_cache_clear_step = g.step else g.clearPoolBeforeDecode();
-    };
+    if (slot.legacy_gen) |*g| g.clearPoolBeforeDecode();
     // The conn thread's `cached_tokens` counted against `xfm.cache` (legacy
     // global cache) which the slot doesn't use. The slot's `cached_tokens`
     // is the hot-cache match (or 0 if the hot cache missed / isn't

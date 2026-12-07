@@ -385,10 +385,6 @@ pub const Scheduler = struct {
     n_prefilling: usize = 0,
     /// Passes in a row that prefilled and admitted more instead of ticking decode (`ConcPrefill.drain`).
     prefill_drain_streak: u8 = 0,
-    /// A media job's chat pass is running (`chatPass(.yield)`): its prompts leave MLX's pool as they found it.
-    in_yield_pass: bool = false,
-    /// A prompt kept MLX's buffer pool past its last chunk (`ConcPrefill.keep_pool`); the next clear point clears it.
-    deferred_pool_dirty: bool = false,
     started: std.atomic.Value(bool),
     started_mu: std.Io.Mutex,
     started_cond: std.Io.Condition,

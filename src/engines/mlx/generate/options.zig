@@ -242,8 +242,6 @@ pub const InitOptions = struct {
     /// Is the per-chunk adaptive width live for this request (`server.adaptivePrefillChunkEnabled`)?
     /// The only thing that may widen `tailMergeMaxFor`'s bound.
     adaptive_chunk_width: bool = false,
-    /// The last chunk leaves MLX's buffer pool for the next prompt (`ConcPrefill.keep_pool`): the caller clears it.
-    keep_pool: bool = false,
     /// Snapshot the sliding rings' prompt-end window (`KVCache.ringTail`) for a RAM hot-cache commit; false where
     /// nothing commits it (`prefill.shouldCaptureRingTail`).
     capture_ring_tail: bool = true,

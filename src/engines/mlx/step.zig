@@ -1,7 +1,6 @@
 //! One chat pass of the inference loop: admission, prefill, decode, live KV residency.
 
 const std = @import("std");
-const mlx = @import("../../mlx/ffi.zig");
 const err_name = @import("../../sdk/util/err_name.zig");
 const transformer_mod = @import("transformer.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
@@ -103,10 +102,7 @@ pub const AdmitOutcome = enum {
 pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     const outcome = admitAndPrefill(sch, slot);
     // Only a slot in `decoding` reaches the cull that releases its promise; a requeued one is billed again.
-    if (outcome != .decoding) {
-        releasePromise(sch, slot);
-        _ = clearKeptPool(sch);
-    }
+    if (outcome != .decoding) releasePromise(sch, slot);
     return outcome;
 }
 
@@ -130,7 +126,6 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
             }
             if (err == error.BoundaryTailTooLarge) return .tail_too_large;
             if (err == error.QsaHistoryGap and !qsa_gap_retried) {
-                _ = clearKeptPool(sch);
                 if (slot.prefix_cache) |hc| _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc);
                 emptySlotCache(slot);
                 if (slot.legacy_gen) |*g| {
@@ -172,14 +167,6 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     };
     sch.queue_mu.unlock(sch.io);
     return .decoding;
-}
-
-/// The one owner of a kept pool (`ConcPrefill.keep_pool`): returns it to the OS, and whether there was one.
-pub fn clearKeptPool(sch: *Scheduler) bool {
-    if (!concPrefill().keep_pool or !sch.deferred_pool_dirty) return false;
-    _ = mlx.mlx_clear_cache();
-    sch.deferred_pool_dirty = false;
-    return true;
 }
 
 /// Passes in a row that may admit more prompts instead of ticking decode (`ConcPrefill.drain`).
@@ -342,8 +329,6 @@ const BatchRun = struct {
         if (pi > 0 and pi >= run.n_group and !concPrefill().fast) _ = interleaveDecodeTick(sch);
         switch (run.prefill(sch, slot)) {
             .held => {
-                // What a kept pool holds goes back before the held slot asks again.
-                _ = clearKeptPool(sch);
                 if (slot.held_sw == null) slot.held_sw = io_util.Stopwatch.init(sch.io);
                 const drain = slot.held_sw.?.read() >= run.drain_after_ns;
                 // Back to `pending` ahead of what was queued, in batch order. An earlier held slot may have
@@ -372,9 +357,6 @@ const BatchRun = struct {
 /// load, unload or gen queues. `.ran` = something advanced.
 pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     const conc = concPrefill();
-    // A media job's pass runs between the main loop's passes, never inside one.
-    sch.in_yield_pass = mode == .yield;
-    defer sch.in_yield_pass = false;
     // 1. Wait for work. Drain pending slots into a local list under lock,
     //    run prefills outside the lock.
     if (mode == .main) _ = followMemoryPressure(sch);
@@ -392,10 +374,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         if (sch.shutdown.load(.acquire)) return .shutdown;
 
         // If only vision/embed/cleanup/load work is pending, loop back to drain it.
-        if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) {
-            _ = clearKeptPool(sch);
-            return if (ran) .ran else .idle;
-        }
+        if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) return if (ran) .ran else .idle;
 
         // Single-flight admission (the dsv4 class): a model with
         // MODULE-OWNED decode state admits at most one live slot; so does
@@ -523,7 +502,6 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     defer for (active.items) |s| {
         _ = s.in_pass.fetchSub(1, .acq_rel);
     };
-    if (!draining and active.items.len == 0) _ = clearKeptPool(sch);
 
     specYieldTick(active.items);
 
@@ -556,7 +534,6 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // the stream, not the slot; a client's cancel reached the stream first. Sent past `queue_mu` (the stream locks).
     var cancelled: [64]*Slot = undefined;
     var n_cancelled: usize = 0;
-    var decoding_empty = false;
     const module_bytes = @import("cache/budget.zig").moduleStateBytes(sch);
     {
         sch.queue_mu.lockUncancelable(sch.io);
@@ -583,9 +560,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
             } else i += 1;
         }
         publishLiveKvResidency(sch, null, module_bytes);
-        decoding_empty = sch.decoding.items.len == 0;
     }
-    if (!draining and decoding_empty) _ = clearKeptPool(sch);
     for (cancelled[0..n_cancelled]) |s| {
         @import("finish.zig").releasePluginSlot(s);
         s.markFinished("cancelled");
@@ -652,6 +627,7 @@ fn slotStateBytes(s: *const Slot) u64 {
 
 fn slotHoldingKvBytes(bytes: usize) !Slot {
     // A slot whose cache owns exactly `bytes` of KV, nothing else counted.
+    const mlx = @import("../../mlx/ffi.zig");
     var s: Slot = undefined;
     s.cache = try transformer_mod.KVCache.init(testing.allocator, 1);
     s.ssm_entries = null;
@@ -705,6 +681,7 @@ test "a slot's state bytes carry the MTP head cache it owns" {
     // Request-private head history: billed by neither a hot entry nor the
     // module, so the live term must carry it.
     const Generator = @import("generate/generator.zig").Generator;
+    const mlx = @import("../../mlx/ffi.zig");
     var s: Slot = undefined;
     s.cache = try transformer_mod.KVCache.init(testing.allocator, 0);
     defer s.cache.deinit();
@@ -780,7 +757,6 @@ test "a slot held for memory does not hold back the rest of its batch" {
         }
     };
     var sch: Scheduler = undefined;
-    sch.deferred_pool_dirty = false;
     sch.allocator = testing.allocator;
     sch.io = testing.io;
     sch.queue_mu = .init;
@@ -828,7 +804,6 @@ test "a batched prefill's members all reach the joint forward before any finishe
         }
     };
     var sch: Scheduler = undefined;
-    sch.deferred_pool_dirty = false;
     sch.allocator = testing.allocator;
     sch.io = testing.io;
     sch.queue_mu = .init;
@@ -888,7 +863,6 @@ const RecruitStub = struct {
 };
 
 fn recruitTestScheduler(sch: *Scheduler, batch: []*Slot) void {
-    sch.deferred_pool_dirty = false;
     sch.allocator = testing.allocator;
     sch.io = testing.io;
     sch.queue_mu = .init;
@@ -995,7 +969,6 @@ test "a held slot that leaves `pending` mid-batch does not misplace the next one
         }
     };
     var sch: Scheduler = undefined;
-    sch.deferred_pool_dirty = false;
     sch.allocator = testing.allocator;
     sch.io = testing.io;
     sch.queue_mu = .init;
@@ -1035,7 +1008,6 @@ test "a slot held past the bound runs although small requests keep arriving" {
         }
     };
     var sch: Scheduler = undefined;
-    sch.deferred_pool_dirty = false;
     sch.allocator = testing.allocator;
     sch.io = testing.io;
     sch.queue_mu = .init;

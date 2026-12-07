@@ -602,7 +602,6 @@ pub fn initWithOptions(
 
             // Eval KV cache — materializes this chunk's K/V, frees activation graph
             const eval_start_ns = if (trace_enabled) prefill_sw.read() else 0;
-            const keep_pool = options.keep_pool and end >= loop_end;
             {
                 const eval_vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(eval_vec);
@@ -641,7 +640,7 @@ pub fn initWithOptions(
                 }
                 _ = mlx.mlx_eval(eval_vec);
             }
-            if (!keep_pool) _ = mlx.mlx_clear_cache();
+            _ = mlx.mlx_clear_cache();
             if (trace_enabled) eval_ns += prefill_sw.read() - eval_start_ns;
 
             // This chunk's latch, read before anything persists it, snapshots it or yields
