@@ -16,6 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const policy = @import("policy.zig");
+const host = @import("../../../host.zig");
 
 /// The a4k layout's order on disk (`poolOptions`: the pool's from the bank's).
 // 1:1 mirror of lib/expert_io/q3_lookahead4.h. The C pool and the event shims compile on macOS graphs only (the host's
@@ -46,6 +47,7 @@ const c = if (builtin.os.tag == .macos) struct {
     pub extern fn q3ld_pre_config(ngu: i32, ndown: i32, lens: ?[*]const i64) c_int;
     pub extern fn q3ld_pre_read_lens(fd: i32, file_size: i64, tag: i64, n: i32, bases: [*]const i64, lens: [*]const i64) i32;
     pub extern fn q3ld_pre_state(out: *[pre_state_w * max_pre]i64) i32;
+    pub extern fn q3ld_ev_signal_fn(f: *const fn (ctx: ?*anyopaque, event: ?*anyopaque, value: u64) callconv(.c) void, ctx: ?*anyopaque) void;
     pub extern fn q3ld_ev_config(kind: i32, obj: u64, timeout_ns: i64, start: u64) c_int;
     pub extern fn q3ld_ev_gates(n: i32, values: [*]const u64, counts: [*]const i32, tickets: [*]const i64) i32;
     pub extern fn q3ld_ev_release(value: u64) i32;
@@ -70,13 +72,20 @@ pub const test_abi = if (builtin.is_test) struct {
     pub const status_words = res_w;
 } else struct {};
 
-/// The C pool's ABI (`q3ld_abi`): 2026110203, the df1 (`q3ld_demand_first`, `Pool.demandFirst`: the lookahead's
-/// reads behind demand; `q3ld_df_stats`); 2026110202, the dq1b (`q3ld_gu_split`, `Pool.guSplit`: each record's gate/up
-/// range read as two range jobs of one ticket; the `split_*` counters; ten status words a ticket: `Result.lookahead` and
-/// `Result.wait_ns`); 2026110101, the PARTS route (`Options.parts_block`) and its counters (2026102401:
-/// SCATTER ranges; 2026101401: DIRECT reads as a construction-time route; 2026101201: the submit-wide WITHDRAW over the
-/// range-job queue).
-pub const abi_version = 2026110203;
+/// The pool's completion for a Metal event, from its worker threads: the process's `HostGpu.event_set` (`ctx`).
+fn signalMetal(ctx: ?*anyopaque, event: ?*anyopaque, value: u64) callconv(.c) void {
+    const g: *const host.abi.HostGpu = @ptrCast(@alignCast(ctx.?));
+    g.event_set(g.ctx, .{ .kind = .metal, .object = @intFromPtr(event) }, value);
+}
+
+/// The C pool's ABI (`q3ld_abi`): 2026120401, a Metal event's completion through the caller's function
+/// (`q3ld_ev_signal_fn`: the host's `HostGpu.event_set`); 2026110203, the df1 (`q3ld_demand_first`, `Pool.demandFirst`:
+/// the lookahead's reads behind demand; `q3ld_df_stats`); 2026110202, the dq1b (`q3ld_gu_split`, `Pool.guSplit`: each
+/// record's gate/up range read as two range jobs of one ticket; the `split_*` counters; ten status words a ticket:
+/// `Result.lookahead` and `Result.wait_ns`); 2026110101, the PARTS route (`Options.parts_block`) and its counters
+/// (2026102401: SCATTER ranges; 2026101401: DIRECT reads as a construction-time route; 2026101201: the submit-wide
+/// WITHDRAW over the range-job queue).
+pub const abi_version = 2026120401;
 /// df1's counters (`q3ld_df_stats`, the C pool's DF_* order): unclaimed lookahead reads made in pieces; unclaimed records
 /// stopped for demand inside one of the lane's chunks and the rest of those chunks (bytes); mode 2: runs of a claimed
 /// record's pieces read by a demand worker, their bytes and time (ns), records landed by a demand worker, claimed records
@@ -489,6 +498,10 @@ pub const Pool = struct {
     /// publishing worker; a gate unsatisfied after `timeout_ns` is forced.
     pub fn armEvent(self: *Pool, kind: EventKind, object: u64, timeout_ns: i64, start_value: u64) !void {
         _ = self;
+        if (kind == .metal) {
+            const h = host.Host.process() catch return error.EventRefused;
+            c.q3ld_ev_signal_fn(&signalMetal, @ptrCast(@constCast(h.gpu())));
+        }
         if (c.q3ld_ev_config(@intFromEnum(kind), object, timeout_ns, start_value) != 0) return error.EventRefused;
     }
 

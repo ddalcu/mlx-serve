@@ -5,8 +5,8 @@
  *   BEFORE the bytes land; q3ld_ev_gates registers, in the GPU's encode order, one value per gate with the tickets the
  *   gate waits for (the GU tickets of every fill of the call, then per part the DOWN tickets of the part's fills).
  *   publish(t) (a ticket became terminal, under the pool mutex) decrements its gate; the SATISFIED PREFIX (every gate
- *   <= v has all its tickets terminal) is handed to the event (q3ld_mtl_signal = [MTLSharedEvent setSignaledValue:],
- *   q3_event_shim.mm; or a host int64 word for the CPU backend) by the publishing worker right after it drops the
+ *   <= v has all its tickets terminal) is handed to the event (the function q3ld_ev_signal_fn set: the host's
+ *   [MTLSharedEvent setSignaledValue:]; or a host int64 word for the CPU backend) by the publishing worker right after it drops the
  *   mutex, under sig_mu, never decreasing.  A failed ticket is terminal too (the GPU runs the wave, the host drain
  *   raises the stock error and discards it).  A WATCHDOG thread forces the oldest unsatisfied gate after its deadline
  *   (SC_EV_WD_FORCED: the host raises, the output may be invalid): a lost signal can never hang the GPU; stop releases
@@ -413,7 +413,7 @@ static int32_t *pre_of_b = 0;
 #define MAX_GATES 512         /* the live gates of every route a stream holds: 6 routes x (48 parts + 1) <= 512 */
 #define MAX_GATE_TICKETS 768  /* tickets of one registration: a gate/up and a down ticket per record, 2 x 48 ids x 8 minis */
 #define EVK_OFF 0
-#define EVK_MTL 1         /* ev_obj = an MTLSharedEvent (q3ld_mtl_signal) */
+#define EVK_MTL 1         /* ev_obj = an MTLSharedEvent (handed to ev_signal) */
 #define EVK_HOST 2        /* ev_obj = an int64 word (release store; the CPU backend and the checks) */
 #define GF_WATCHDOG 1
 #define GF_HOST 2
@@ -441,7 +441,8 @@ static pthread_cond_t wd_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t wd_thread;
 static int wd_running = 0, wd_stop = 0;
 
-void q3ld_mtl_signal(void *event, uint64_t value);          /* q3_event_shim.mm */
+static void (*ev_signal)(void *ctx, void *event, uint64_t value) = 0;   /* EVK_MTL's completion (under sig_mu) */
+static void *ev_signal_ctx = 0;
 
 #ifdef Q3LD_INJECT
 #define MAX_RULES 16
@@ -1270,7 +1271,7 @@ static void ev_flush(void) {
     if (target > ev_sent && ev_obj) {
         int64_t tt = __atomic_load_n(&ev_target_t, __ATOMIC_ACQUIRE);
         int64_t t0 = q3ld_monotonic_ns();
-        if (ev_kind == EVK_MTL) q3ld_mtl_signal(ev_obj, target);
+        if (ev_kind == EVK_MTL) ev_signal(ev_signal_ctx, ev_obj, target);
         else __atomic_store_n((int64_t *)ev_obj, (int64_t)target, __ATOMIC_RELEASE);
         int64_t t1 = q3ld_monotonic_ns();
         __atomic_store_n(&ev_sent, target, __ATOMIC_RELEASE);
@@ -2476,10 +2477,19 @@ static void *wd_main(void *arg) {
     return 0;
 }
 
+/* EVK_MTL's completion: f(ctx, event, value) hands the value to the MTLSharedEvent from a pool thread.  Set before
+ * q3ld_ev_config arms EVK_MTL. */
+void q3ld_ev_signal_fn(void (*f)(void *ctx, void *event, uint64_t value), void *ctx) {
+    pthread_mutex_lock(&sig_mu);
+    ev_signal = f;
+    ev_signal_ctx = ctx;
+    pthread_mutex_unlock(&sig_mu);
+}
+
 /* Arm the event-gate class on a RUNNING pool with counters (q3ld_spec_config) and no live gate: kind EVK_MTL (obj =
- * an MTLSharedEvent*, whose signaled value is `start`) or EVK_HOST (obj = an int64 word holding `start`); timeout_ns
- * = the watchdog deadline of every gate (1 ms .. 600 s).  Starts the watchdog thread.  kind EVK_OFF disarms (no live
- * gate).  0, -1 refused, -2 thread. */
+ * an MTLSharedEvent*, whose signaled value is `start`; q3ld_ev_signal_fn set) or EVK_HOST (obj = an int64 word
+ * holding `start`); timeout_ns = the watchdog deadline of every gate (1 ms .. 600 s).  Starts the watchdog thread.
+ * kind EVK_OFF disarms (no live gate).  0, -1 refused, -2 thread. */
 int q3ld_ev_config(int32_t kind, uint64_t obj, int64_t timeout_ns, uint64_t start) {
     pthread_mutex_lock(&mu);
     if (!running || stopping || !sc || !gate_of || g_head != g_tail) { pthread_mutex_unlock(&mu); return -1; }
@@ -2496,7 +2506,7 @@ int q3ld_ev_config(int32_t kind, uint64_t obj, int64_t timeout_ns, uint64_t star
         return 0;
     }
     if ((kind != EVK_MTL && kind != EVK_HOST) || !obj || timeout_ns < 1000000 || timeout_ns > 600000000000LL
-        || ev_kind != EVK_OFF || wd_running) {
+        || ev_kind != EVK_OFF || wd_running || (kind == EVK_MTL && !ev_signal)) {
         pthread_mutex_unlock(&mu);
         return -1;
     }
@@ -2659,7 +2669,7 @@ int32_t q3ld_df_stats(int64_t *out, int32_t n) {
     return DF_N;
 }
 
-int32_t q3ld_abi(void) { return 2026110203; }              /* df1: DEMAND FIRST (q3ld_demand_first, q3ld_df_stats); 2026110202 dq1b: GU SPLIT (q3ld_gu_split, the SC_SPLIT_* counters), RES_W 10 (dq1a's lookahead flags and wait); 2026110101 PARTS route; 2026102401 SCATTER ranges; 2026101401 DIRECT as a construction route; 2026101201 WITHDRAW over range jobs; 2026101101 range jobs, 2026101001 WITHDRAW, EXL3_LANE_PORT 2026092704, original 2026092504 */
+int32_t q3ld_abi(void) { return 2026120401; }              /* EVK_MTL through q3ld_ev_signal_fn; 2026110203 df1: DEMAND FIRST (q3ld_demand_first, q3ld_df_stats); 2026110202 dq1b: GU SPLIT (q3ld_gu_split, the SC_SPLIT_* counters), RES_W 10 (dq1a's lookahead flags and wait); 2026110101 PARTS route; 2026102401 SCATTER ranges; 2026101401 DIRECT as a construction route; 2026101201 WITHDRAW over range jobs; 2026101101 range jobs, 2026101001 WITHDRAW, EXL3_LANE_PORT 2026092704, original 2026092504 */
 int32_t q3ld_max_gates(void) { return MAX_GATES; }
 int32_t q3ld_max_gate_tickets(void) { return MAX_GATE_TICKETS; }
 int32_t q3ld_max_pre(void) { return MAX_PRE; }

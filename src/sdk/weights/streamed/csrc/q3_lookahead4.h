@@ -91,6 +91,8 @@ int32_t q3ld_pre_read_lens(int32_t fd, int64_t file_size, int64_t tag, int32_t n
 int32_t q3ld_pre_state(int64_t *out);       /* 5 words per entry x MAX_PRE; returns pre_on */
 /* Running pool with counters, no live gate: kind EVK_MTL (obj = id<MTLSharedEvent>) or EVK_HOST (obj = an int64
  * word); timeout 1 ms .. 600 s per gate; start = the event's current value. 0, -1 refused, -2 thread. */
+/* EVK_MTL's completion, from a pool thread: f(ctx, event, value) hands the value to the MTLSharedEvent. */
+void q3ld_ev_signal_fn(void (*f)(void *ctx, void *event, uint64_t value), void *ctx);
 int q3ld_ev_config(int32_t kind, uint64_t obj, int64_t timeout_ns, uint64_t start);
 /* n gates in GPU encode order: values strictly increasing above every earlier value; gate i waits for counts[i]
  * tickets. n; -1 off; -2 bad value / ticket (nothing registered); -3 ring full. */
@@ -106,7 +108,7 @@ int q3ld_parts_config(int64_t block);
 int q3ld_parts_live(int32_t on);
 int q3ld_demand_first(int32_t mode);
 int32_t q3ld_df_stats(int64_t *out, int32_t n);
-int32_t q3ld_abi(void);                     /* 2026110203 */
+int32_t q3ld_abi(void);                     /* 2026120401 */
 int32_t q3ld_max_gates(void);
 int32_t q3ld_max_gate_tickets(void);
 int32_t q3ld_max_pre(void);
@@ -115,8 +117,6 @@ int32_t q3ld_counters_n(void);
 int32_t q3ld_max_spec(void);
 int32_t q3ld_max_h(void);
 
-/* q3_event_shim.mm: [MTLSharedEvent setSignaledValue:] from any thread. */
-void q3ld_mtl_signal(void *event, uint64_t value);
 
 #ifdef Q3LD_INJECT
 /* Test builds: scripted preadv rules keyed by the syscall's aligned offset, each used once (code 1 EINTR,

@@ -19,8 +19,8 @@ pub const cells = .{
     @import("plugins/deepseek_v41/prompt/scratch_attn.zig").shared_state,
     @import("plugins/deepseek_v41/prompt/scratch_x1.zig").shared_state,
     @import("plugins/deepseek_v41/prompt/transient_keep.zig").shared_state,
-    @import("host/plugin_host_impl.zig").process_shared,
-    @import("host/host_table.zig").published,
+    @import("sdk/host_process.zig").process_shared,
+    @import("sdk/host_process.zig").published,
     @import("host/http/server.zig").serverState_shared,
     @import("host/http/server.zig").launch_shared,
     @import("sdk/util/system.zig").memory_overrides_shared,
@@ -65,7 +65,7 @@ pub const cells = .{
     @import("mlx/accounts.zig").on_shared,
     @import("engines/mlx/admission/ledger.zig").ledger_shared,
     @import("engines/mlx/admission/ledger.zig").model_mark,
-    @import("host/host_table.zig").model_scope,
+    @import("sdk/host_process.zig").model_scope,
 };
 
 /// References each cell's exported address function, and the kernel loader's exported `resolve` a plugin binds to too:

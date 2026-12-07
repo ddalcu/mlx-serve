@@ -23,6 +23,7 @@ const strim = @import("stage_trim.zig");
 /// (`Stream.laCount`).
 const la_wide = @import("la_wide.zig");
 const log = @import("../../../util/log.zig");
+const host = @import("../../../host.zig");
 /// The route recorder (`expert.routes`) is a diagnostic: its hooks compile into profile builds (`sdk.plugin_profile`) and
 /// the tests only; a served build has no recorder branch on any route.
 pub const recording: bool = builtin.is_test;
@@ -258,7 +259,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 return b;
             }
 
-            /// `init`'s arrays without the zero fill: MLX-owned buffers (`dsv41_alloc_uninit`), evaluated as built, bound at once.
+            /// `init`'s arrays without the zero fill: MLX-owned buffers (`allocUninit`), evaluated as built, bound at once.
             fn initUnfilled(layer: *const Layer, rows: u32) !LayerSlotBank {
                 var b: LayerSlotBank = .{ .arrays = @splat(.{}), .base = @splat(0), .row_bytes = undefined, .rows = rows };
                 errdefer b.deinit();
@@ -267,7 +268,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     const ndim = try arrayShape(layer, c, rows, &shape);
                     const dtype: mlx.mlx_dtype = B.mlxDtype(seg.dtype);
                     b.arrays[c] = mlx.mlx_array_new();
-                    if (dsv41_alloc_uninit(&b.arrays[c], &shape, ndim, dtype) != 0) return error.MlxUnfilledAlloc;
+                    if (allocUninit(&b.arrays[c], &shape, ndim, dtype) != 0) return error.MlxUnfilledAlloc;
                     b.row_bytes[c] = rowBytes(layer, c);
                 }
                 try b.bind();
@@ -299,10 +300,18 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             }
         };
 
-        extern fn dsv41_alloc_uninit(out: *mlx.mlx_array, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int;
-        /// the host's no-copy alias (src/host_shims.zig over `HostGpu.alias`): `out` an
-        /// evaluated array of `dtype` over `base`'s bytes from `offset`, its own buffer, holding `base`.
-        extern fn dsv41_alloc_alias(out: *mlx.mlx_array, base: mlx.mlx_array, offset: u64, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int;
+        /// The process's `HostGpu.alloc_uninit`: `out` an evaluated array of `dtype` over one buffer from MLX's
+        /// allocator, its bytes unspecified until written. 0, or -1 refused (the reason is in the host's log).
+        fn allocUninit(out: *mlx.mlx_array, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int {
+            const g = (host.Host.process() catch return -1).gpu();
+            return if (g.alloc_uninit(g.ctx, @ptrCast(shape), ndim, @intFromEnum(dtype), @ptrCast(out)).isOk()) 0 else -1;
+        }
+        /// The process's `HostGpu.alias`: `out` an evaluated array of `dtype` over `base`'s bytes from `offset`, its
+        /// own buffer, holding `base`. 0, or -1 refused.
+        fn allocAlias(out: *mlx.mlx_array, base: mlx.mlx_array, offset: u64, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int {
+            const g = (host.Host.process() catch return -1).gpu();
+            return if (g.alias(g.ctx, .{ .ctx = base.ctx }, offset, @ptrCast(shape), ndim, @intFromEnum(dtype), @ptrCast(out)).isOk()) 0 else -1;
+        }
 
         /// MLX's allocated bytes (MLX slot memory only: the first read creates the Metal device).
         pub fn mlxActive() u64 {
@@ -647,7 +656,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 // The buffer: [pages, page] bytes (each dimension under 2^31).
                 var base = mlx.mlx_array_new();
                 const shape = [2]c_int{ @intCast(bp.plan.bytes / page), @intCast(page) };
-                if (dsv41_alloc_uninit(&base, &shape, 2, .uint8) != 0) {
+                if (allocUninit(&base, &shape, 2, .uint8) != 0) {
                     _ = mlx.mlx_array_free(base);
                     return error.BankPoolAlloc;
                 }
@@ -688,7 +697,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             }
             fn aliasOf(base: mlx.mlx_array, offset: u64, shape: []const c_int, dtype: mlx.mlx_dtype) !mlx.mlx_array {
                 var out = mlx.mlx_array_new();
-                if (dsv41_alloc_alias(&out, base, offset, shape.ptr, shape.len, dtype) != 0) {
+                if (allocAlias(&out, base, offset, shape.ptr, shape.len, dtype) != 0) {
                     _ = mlx.mlx_array_free(out);
                     return error.BankPoolAlias;
                 }
@@ -745,7 +754,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                             try mlx.check(mlx.mlx_zeros(&b.arrays[c], &shape, ndim, dtype, stream));
                             lazy = true;
                         },
-                        .unfilled => if (dsv41_alloc_uninit(&b.arrays[c], &shape, ndim, dtype) != 0) return error.MlxUnfilledAlloc,
+                        .unfilled => if (allocUninit(&b.arrays[c], &shape, ndim, dtype) != 0) return error.MlxUnfilledAlloc,
                     }
                 }
                 if (lazy and !defer_eval) try evalArrays(&b.arrays);
