@@ -1031,13 +1031,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 }
 
-/// `billed` where it fits, with the MTP terms, what the load can use once idle models make room for it, else the bill
-/// without the plugin's accelerators (`declineAccel`); before anything reads the bill. An optional drafter is the
-/// preflight's to drop.
+/// `billed` where it fits as memory stands, with the MTP terms, else the bill without the plugin's accelerators
+/// (`declineAccel`); before anything reads the bill. Nothing is unloaded here: the preflight makes room for the bill
+/// this returns, so an idle model never leaves for an optional speed-up. An optional drafter is the preflight's to drop.
 fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
     const b = params.config.plugin orelse return billed;
     if (scheduler_mod.skip_mem_preflight or params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
-    makeRoomInRam(sch, params.entry.id, billed);
     const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
     const with = billed + mtp_bytes + coarse_bytes;
     if (!memInsufficientForLoad(with, availForLoad(sch.io, with))) return billed;
@@ -1217,4 +1216,51 @@ test "module pack identity follows selected weights and token map precedence" {
     const changed = try modulePackFingerprint(testing.allocator, io, path, "root");
     defer testing.allocator.free(changed);
     try testing.expect(!std.mem.eql(u8, binary, changed));
+}
+
+// Bar: a load whose accelerators do not fit as memory stands declines them and unloads no idle model for them; the
+// idle model's residency is the registry's, and the load is billed without the accelerators.
+test "fitAccel: a load whose accelerators do not fit declines them, and no idle model is unloaded for them" {
+    const abi = @import("../../abi/plugin.zig");
+    const system = @import("../../sdk/util/system.zig");
+    const T = struct {
+        fn accel(_: *const abi.Parsed, _: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
+            out.* = if (std.mem.indexOf(u8, settings_json.slice(), "\"accel\":false") != null) shards else 4 << 40;
+            return .ok;
+        }
+    };
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "0123456789" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const hooks: abi.WeightHooks = .{ .resident_bytes = &T.accel };
+    const table: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &hooks };
+    var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
+    var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &binding };
+    const billed = try residentModelDiskBytes(a, io, dir, &config);
+    try testing.expectEqual(@as(u64, 4 << 40), billed);
+
+    // An idle model that would make room for them, and a reading of free memory that holds only the lean load.
+    var sch: Scheduler = undefined;
+    sch.allocator = a;
+    sch.io = io;
+    sch.registry = try model_registry_mod.ModelRegistry.init(a, io, null, 4, 0, null);
+    defer sch.registry.deinit();
+    sch.warm_queue = .empty;
+    sch.hot_prefix_cache = null;
+    const idle = try sch.registry.registerStub("idle", "idle", 8 << 40);
+    sch.registry.mutex.lockUncancelable(io);
+    sch.registry.markReadyLocked(idle, 8 << 40);
+    sch.registry.mutex.unlock(io);
+    const saved = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved;
+    system.memoryOverrides().load_available = 4 << 30;
+
+    const params = .{ .config = &config, .model_dir = dir, .mtp_enabled = false, .entry = .{ .id = @as([]const u8, "new") } };
+    try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
+    try testing.expect(config.accel_declined);
+    try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
 }
