@@ -56,6 +56,7 @@ const dropMedia = @import("../media_gate.zig").dropMedia;
 const encodeText = @import("../tokenize.zig").encodeText;
 const defaultReasoningBudget = @import("../../chat/reasoning/request.zig").defaultReasoningBudget;
 const forcedReasoningBudget = @import("../../chat/reasoning/request.zig").forcedReasoningBudget;
+const defaultThinking = @import("../../chat/reasoning/request.zig").defaultThinking;
 const reasoningEffortFromWord = @import("../../chat/reasoning/request.zig").reasoningEffortFromWord;
 const resolveThinking = @import("../../chat/reasoning/request.zig").resolveThinking;
 const schemaMasksThinking = @import("../../chat/reasoning/request.zig").schemaMasksThinking;
@@ -520,7 +521,7 @@ fn handleResponsesInner(
     const reasoning_cfg = responses_mod.parseReasoning(root.get("reasoning"), default_budget);
     const reasoning_named = if (root.get("reasoning")) |v| v == .object else false;
     const request_effort = if (reasoning_cfg.effort) |word| reasoningEffortFromWord(word, default_budget) else null;
-    const thinking = resolveThinking(gen, if (reasoning_named) reasoning_cfg.enable else null, request_effort, false, default_budget);
+    const thinking = resolveThinking(gen, if (reasoning_named) reasoning_cfg.enable else null, request_effort, defaultThinking(false), default_budget);
     var enable_thinking = thinking.enable;
     const effort_word: ?[]const u8 = if (thinking.effort) |cfg| cfg.effort else null;
     const reasoning_budget: i32 = forcedReasoningBudget(gen, if (root.get("reasoning_budget_tokens")) |v| switch (v) {

@@ -66,6 +66,7 @@ const countTextTokens = @import("tokenize.zig").countTextTokens;
 const jsonEscapeOrEmpty = @import("tokenize.zig").jsonEscapeOrEmpty;
 const defaultReasoningBudget = @import("../chat/reasoning/request.zig").defaultReasoningBudget;
 const forcedReasoningBudget = @import("../chat/reasoning/request.zig").forcedReasoningBudget;
+const defaultThinking = @import("../chat/reasoning/request.zig").defaultThinking;
 const resolveChatThinking = @import("../chat/reasoning/request.zig").resolveChatThinking;
 const schemaMasksThinking = @import("../chat/reasoning/request.zig").schemaMasksThinking;
 const continueFinalMessageRequested = @import("request_text.zig").continueFinalMessageRequested;
@@ -609,7 +610,7 @@ pub fn handleChatCompletions(
     // A request naming NEITHER takes the arch default (off for every arch but
     // the ones whose vendor documents thinking-on).
     const default_budget = defaultReasoningBudget(gen);
-    const thinking = resolveChatThinking(root, gen, config.defaultEnableThinking(tools_json != null), default_budget);
+    const thinking = resolveChatThinking(root, gen, defaultThinking(config.defaultEnableThinking(tools_json != null)), default_budget);
     const effort_cfg = thinking.effort;
     // The card's spoken recipes open no think block (`handleSpeech` likewise): the reply speaks from its first slot.
     var enable_thinking = thinking.enable and speech_ask == null;

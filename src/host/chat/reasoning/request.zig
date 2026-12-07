@@ -353,6 +353,12 @@ pub fn defaultReasoningBudget(gen: generation_settings.Profile) i32 {
     return gen.value(i32, .reasoning_budget) orelse http_server.serverState().server_config.default_reasoning_budget;
 }
 
+/// Thinking for a request that names none and no rule fills: `--default-thinking` when given, else the
+/// architecture's default.
+pub fn defaultThinking(arch_default: bool) bool {
+    return http_server.serverState().server_config.default_thinking orelse arch_default;
+}
+
 /// A forced budget rule replaces whatever the request and its effort word decided.
 pub fn forcedReasoningBudget(gen: generation_settings.Profile, budget: i32) i32 {
     return if (gen.forced(.reasoning_budget)) gen.value(i32, .reasoning_budget).? else budget;
@@ -725,6 +731,27 @@ test "schema thinking policy defers only a resolved reasoning protocol" {
     for (unsupported_tails) |tail| {
         try std.testing.expectEqual(SchemaThinkingPolicy.fallback_thinking_off, decide(true, false, true, false, chat_mod.promptThinkTailClass(tail) != .none));
     }
+}
+
+test "--default-thinking fills a silent request below the file rules, above the arch default" {
+    const allocator = std.testing.allocator;
+    const flag = &http_server.serverState().server_config.default_thinking;
+    const before = flag.*;
+    defer flag.* = before;
+    flag.* = true;
+    const silent = try std.json.parseFromSlice(std.json.Value, allocator, "{}", .{});
+    defer silent.deinit();
+    const off = try std.json.parseFromSlice(std.json.Value, allocator, "{\"enable_thinking\":false}", .{});
+    defer off.deinit();
+    try std.testing.expect(resolveChatThinking(silent.value.object, .{}, defaultThinking(false), -1).enable);
+    try std.testing.expect(!resolveChatThinking(off.value.object, .{}, defaultThinking(false), -1).enable);
+    var gen = generation_settings.Profile{};
+    gen.set(.enable_thinking, .{ .boolean = false }, false);
+    try std.testing.expect(!resolveChatThinking(silent.value.object, gen, defaultThinking(false), -1).enable);
+    flag.* = false;
+    try std.testing.expect(!resolveChatThinking(silent.value.object, .{}, defaultThinking(true), -1).enable);
+    flag.* = null;
+    try std.testing.expect(resolveChatThinking(silent.value.object, .{}, defaultThinking(true), -1).enable);
 }
 
 test "reasoning budget: the rule stands in for --reasoning-budget, forced it replaces the request's" {

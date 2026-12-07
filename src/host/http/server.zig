@@ -179,6 +179,9 @@ pub const ServerConfig = struct {
     /// Default reasoning budget in tokens (-1 = unlimited).
     /// `--reasoning-budget N`. Per-request body fields override.
     default_reasoning_budget: i32 = -1,
+    /// `--default-thinking on|off`: thinking for a request that names none, in place of the
+    /// architecture's default. Request fields and generation-defaults rules outrank it.
+    default_thinking: ?bool = null,
     /// Default PLD enabled state. Per-request `enable_pld` JSON overrides.
     default_enable_pld: bool = false,
     /// Maximum draft tokens proposed per PLD step.

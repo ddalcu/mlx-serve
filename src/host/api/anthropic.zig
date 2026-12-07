@@ -56,6 +56,7 @@ const mediaRejectReason = @import("media_gate.zig").mediaRejectReason;
 const dropMedia = @import("media_gate.zig").dropMedia;
 const defaultReasoningBudget = @import("../chat/reasoning/request.zig").defaultReasoningBudget;
 const forcedReasoningBudget = @import("../chat/reasoning/request.zig").forcedReasoningBudget;
+const defaultThinking = @import("../chat/reasoning/request.zig").defaultThinking;
 const reasoningEffortFromWord = @import("../chat/reasoning/request.zig").reasoningEffortFromWord;
 const parseAnthropicOutputConfig = @import("../chat/reasoning/request.zig").parseAnthropicOutputConfig;
 const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking;
@@ -615,7 +616,7 @@ pub fn handleAnthropicMessages(
         return;
     };
     const request_effort = if (output_cfg.effort) |word| reasoningEffortFromWord(word, default_budget) else null;
-    const thinking = resolveThinking(gen, thinking_on, request_effort, config.defaultEnableThinking(chat_mod.declaresTools(root.get("tools"))), default_budget);
+    const thinking = resolveThinking(gen, thinking_on, request_effort, defaultThinking(config.defaultEnableThinking(chat_mod.declaresTools(root.get("tools")))), default_budget);
     var enable_thinking = thinking.enable;
     const effort_word: ?[]const u8 = if (thinking.effort) |cfg| cfg.effort else null;
     const reasoning_budget = forcedReasoningBudget(gen, budget_tokens orelse default_budget);

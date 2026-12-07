@@ -218,6 +218,8 @@ fn printUsage(io: std.Io) void {
         \\                      WITHOUT producing a token (default: 300, 0=none). A request
         \\                      that keeps generating never times out, however long it runs.
         \\  --reasoning-budget <n>  Max thinking tokens per request (default: unlimited)
+        \\  --default-thinking <on|off>  Thinking for requests that do not ask, in place of
+        \\                      the model's default (generation-settings.json rules still win)
         \\  --no-vision         Disable vision encoder (saves memory)
         \\  --no-prevent-sleep  Allow Mac idle sleep during inference and model
         \\                      loads. Display sleep is always allowed.
@@ -848,6 +850,7 @@ pub fn main(init: std.process.Init) !void {
     var dist_join_timeout: ?u32 = null;
     var timeout: u32 = 300; // seconds, 0 = no timeout
     var reasoning_budget: i32 = -1; // -1 = unlimited
+    var default_thinking: ?bool = null;
     var no_vision = false;
     var enable_pld = true; // Prompt Lookup Decoding (on by default; --no-pld to disable)
     var pld_draft_len: u32 = 5;
@@ -1202,6 +1205,12 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--reasoning-budget") and i + 1 < args.len) {
             i += 1;
             reasoning_budget = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--default-thinking") and i + 1 < args.len) {
+            i += 1;
+            default_thinking = if (std.mem.eql(u8, args[i], "on")) true else if (std.mem.eql(u8, args[i], "off")) false else {
+                log.err("--default-thinking takes on or off, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, args[i], "--log-level") and i + 1 < args.len) {
             i += 1;
             if (log.Level.fromString(args[i])) |level| {
@@ -1744,7 +1753,7 @@ pub fn main(init: std.process.Init) !void {
         if (serve_mode) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
-            try runGgufServe(io, allocator, model_dir, chosen, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, if (temp_explicit) temperature else null, thinking_temp_flag, top_p_flag, top_k_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
+            try runGgufServe(io, allocator, model_dir, chosen, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, default_thinking, if (temp_explicit) temperature else null, thinking_temp_flag, top_p_flag, top_k_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
             return;
         }
         // Offline mode only runs with --prompt.
@@ -1827,7 +1836,7 @@ pub fn main(init: std.process.Init) !void {
         if (model_dir.len == 0) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
-            try runHeadlessServe(io, allocator, discovery_for_registry, dist_model orelse "", drafter_dir orelse "", host, port, ctx_size, timeout, reasoning_budget, thinking_temp_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
+            try runHeadlessServe(io, allocator, discovery_for_registry, dist_model orelse "", drafter_dir orelse "", host, port, ctx_size, timeout, reasoning_budget, default_thinking, thinking_temp_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
             return;
         }
 
@@ -2001,6 +2010,7 @@ pub fn main(init: std.process.Init) !void {
             .max_context_size = ctx_size,
             .request_timeout_sec = timeout,
             .default_reasoning_budget = reasoning_budget,
+            .default_thinking = default_thinking,
             .default_max_tokens = serve_default_max_tokens,
             .default_temperature = if (temp_explicit) temperature else null,
             .default_thinking_temperature = thinking_temp_flag,
@@ -2212,6 +2222,7 @@ fn runHeadlessServe(
     ctx_size: u32,
     timeout: u32,
     reasoning_budget: i32,
+    default_thinking: ?bool,
     default_thinking_temperature: ?f32,
     max_resident_models: u32,
     max_resident_mem: u64,
@@ -2291,6 +2302,7 @@ fn runHeadlessServe(
         .max_context_size = ctx_size,
         .request_timeout_sec = timeout,
         .default_reasoning_budget = reasoning_budget,
+        .default_thinking = default_thinking,
         .default_max_tokens = serve_default_max_tokens,
         .default_temperature = null,
         .default_thinking_temperature = default_thinking_temperature,
@@ -2333,6 +2345,7 @@ fn runGgufServe(
     ctx_size: u32,
     timeout: u32,
     reasoning_budget: i32,
+    default_thinking: ?bool,
     default_temperature: ?f32,
     default_thinking_temperature: ?f32,
     default_top_p: ?f32,
@@ -2416,6 +2429,7 @@ fn runGgufServe(
         .max_context_size = ctx_size,
         .request_timeout_sec = timeout,
         .default_reasoning_budget = reasoning_budget,
+        .default_thinking = default_thinking,
         .default_max_tokens = serve_default_max_tokens,
         .default_temperature = default_temperature,
         .default_thinking_temperature = default_thinking_temperature,

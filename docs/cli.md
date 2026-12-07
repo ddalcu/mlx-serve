@@ -66,6 +66,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--embedding-max-length N` | auto | Per-input token ceiling for `/v1/embeddings` (auto = the model's declared window; over-limit inputs get a 400, never silent truncation) |
 | `--timeout N` | `300` | Stall timeout — seconds *without a new token* (a request that keeps producing never times out) |
 | `--reasoning-budget N` | `-1` | Thinking token budget (`-1` = unlimited, `0` = no thinking) |
+| `--default-thinking on\|off` | model | Thinking for a request that names neither `enable_thinking` nor `reasoning_effort`, in place of the model's default; a `generation-settings.json` rule still outranks it |
 | `--no-vision` | off | Disable vision encoder even if model supports it |
 | `--pld` / `--no-pld` | on | Prompt Lookup Decoding (model-agnostic spec-decode) |
 | `--pld-draft-len N` | `5` | Max draft tokens per PLD step |
