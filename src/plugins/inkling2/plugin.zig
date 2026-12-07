@@ -534,7 +534,7 @@ pub const table = abi.ModelTable{
     .unload = &unload,
     .forward = &forward,
     .release_slot = &releaseSlot,
-    .cache = &.{ .layout = config.layout },
+    .cache = &.{ .layout = config.layout, .kv_attn_auto_crossover = &kvAttnAutoCrossover },
     .weights = &.{},
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare },
     .spec = &.{ .native_drafter = &.{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftActive, .verify_group = &draftVerifyGroup, .finish_group = &draftFinishGroup, .group_width = &draftGroupWidth, .step_group = &draftStepGroup } },
@@ -575,6 +575,17 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
 pub fn groupWidth(dflash2_draft: bool, nax: bool) u32 {
     if (!dflash2_draft) return if (nax) 8 else 2;
     return if (nax) max_open else 8;
+}
+
+/// Auto-mode crossover for open draft verify KV reads: Inkling 2's NAX quantized verify kernel reads looped layers
+/// in place faster than dequantizing to dense bf16 from any prompt length, while single-row decode, batched plain
+/// decode, and non-verify reads keep the host's default crossover; off NAX all paths keep the host's default.
+pub fn kvAttnAutoCrossoverFor(nax: bool) i32 {
+    return if (nax) 0 else -1;
+}
+
+fn kvAttnAutoCrossover(_: *const abi.Parsed) callconv(.c) i32 {
+    return kvAttnAutoCrossoverFor(device.naxAvailable());
 }
 
 fn draftGroupWidth(mp: *anyopaque) callconv(.c) u32 {
@@ -2889,4 +2900,12 @@ test "inkling2 draft taps: Spec.release frees active and parked drafter state" {
     sp.release(1);
     for (sp.parked) |p| try std.testing.expect(p.owner != 1 and p.context.fk[1].ctx == null);
     try std.testing.expect(table.release_slot != null);
+}
+
+test "inkling2 plugin: kv_attn_auto_crossover declares 0 on NAX and host default off NAX" {
+    try std.testing.expectEqual(@as(i32, 0), kvAttnAutoCrossoverFor(true));
+    try std.testing.expectEqual(@as(i32, -1), kvAttnAutoCrossoverFor(false));
+    const p: abi.Parsed = .{};
+    const want: ?usize = if (device.naxAvailable()) 0 else null;
+    try std.testing.expectEqual(want, table.cache.kvAttnAutoCrossover(&p));
 }

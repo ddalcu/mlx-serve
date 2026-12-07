@@ -889,6 +889,14 @@ pub const KvView = extern struct {
     v_q: Array = .{},
     v_scales: Array = .{},
     v_biases: Array = .{},
+    /// Packed reads on open draft verifies when `packed_reads` is false (auto mode below the host crossover on a
+    /// plugin that declared a lower verify crossover). Read through `packedVerify`.
+    packed_verify: bool = false,
+
+    pub fn packedVerify(v: *const KvView) bool {
+        if (v.packed_reads) return true;
+        return v.size >= @offsetOf(KvView, "packed_verify") + @sizeOf(bool) and v.packed_verify;
+    }
 };
 
 /// A recurrent layer's states: the convolution window and the scan state, and what a verify forward leaves for the
@@ -941,6 +949,9 @@ pub const CacheOps = extern struct {
     /// A whole-prompt prefill's checkpoint: the named layers' states after `pos` tokens, `pos` the next position of
     /// `Forward.ssm_checkpoints`. The engine files its own copies; a layer not named keeps none. Null = not served.
     checkpoint: ?*const fn (cache: Handle, pos: u64, states: Span(LayerState)) callconv(.c) Verdict = null,
+    /// Appends variable-length slices of `k`/`v` `[1, H, T, D]` (`caches[i]` gets `lens[i]` rows from `starts[i]`) at
+    /// `layer` (sliding ring when `ring > 0`): quantizes once across all lanes under affine KV. Null = not served.
+    append_spans: ?*const fn (caches: [*]const Handle, n: u32, layer: u32, k: Array, v: Array, starts: [*]const u32, lens: [*]const u32, window: u32, ring: u32, s: Stream) callconv(.c) Verdict = null,
 
     pub fn sdkSlots(self: *const CacheOps) bool {
         return self.size >= @sizeOf(CacheOps) and self.sdk_slots;
@@ -949,6 +960,11 @@ pub const CacheOps = extern struct {
     /// `checkpoint`, or null from a host whose table ends before it.
     pub fn checkpointOp(self: *const CacheOps) @FieldType(CacheOps, "checkpoint") {
         return if (self.size >= @offsetOf(CacheOps, "checkpoint") + @sizeOf(@FieldType(CacheOps, "checkpoint"))) self.checkpoint else null;
+    }
+
+    /// `append_spans`, or null from a host whose table ends before it.
+    pub fn appendSpansOp(self: *const CacheOps) @FieldType(CacheOps, "append_spans") {
+        return if (self.size >= @offsetOf(CacheOps, "append_spans") + @sizeOf(@FieldType(CacheOps, "append_spans"))) self.append_spans else null;
     }
 };
 
@@ -1096,6 +1112,18 @@ pub const CacheHooks = extern struct {
     resume_prompt: ?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64 = null,
     /// Bytes that module-owned state holds now (the cache budget's resident figures).
     state_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+    /// Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on open draft verifies
+    /// on this machine (`-1` = the host's default crossover). Plain decode and non-verify reads keep the host's
+    /// default crossover. Called once at load on the inference thread. Null = host default. Read through
+    /// `kvAttnAutoCrossover`.
+    kv_attn_auto_crossover: ?*const fn (p: *const Parsed) callconv(.c) i32 = null,
+
+    pub fn kvAttnAutoCrossover(c: *const CacheHooks, p: *const Parsed) ?usize {
+        if (c.size < @offsetOf(CacheHooks, "kv_attn_auto_crossover") + @sizeOf(@FieldType(CacheHooks, "kv_attn_auto_crossover"))) return null;
+        const f = c.kv_attn_auto_crossover orelse return null;
+        const v = f(p);
+        return if (v < 0) null else @intCast(v);
+    }
 };
 
 /// An MTP head's calls. `forward` takes the head's token rows (`ids` or `tokens`), the trunk's hidden rows in
@@ -1548,4 +1576,36 @@ test "abi plugin: prefill, decode and verify are always declared; batched rows f
     try testing.expect(declaresMode(.{}, .verify) and !declaresMode(.{}, .batched_rows));
     try testing.expect(declaresMode(.{ .batches_decode = true }, .batched_rows));
     try testing.expect(declaresMode(.{ .embed = true }, .prefill) and !declaresMode(.{ .embed = true }, .decode));
+}
+
+test "abi plugin: CacheHooks.kvAttnAutoCrossover honours size gate, null, negative default, and non-negative value" {
+    const H = struct {
+        fn zero(_: *const Parsed) callconv(.c) i32 {
+            return 0;
+        }
+        fn fallback(_: *const Parsed) callconv(.c) i32 {
+            return -1;
+        }
+    };
+    const p: Parsed = .{};
+    var c: CacheHooks = .{ .kv_attn_auto_crossover = &H.zero };
+    try testing.expectEqual(@as(?usize, 0), c.kvAttnAutoCrossover(&p));
+    c.kv_attn_auto_crossover = &H.fallback;
+    try testing.expectEqual(@as(?usize, null), c.kvAttnAutoCrossover(&p));
+    c.kv_attn_auto_crossover = null;
+    try testing.expectEqual(@as(?usize, null), c.kvAttnAutoCrossover(&p));
+    c.kv_attn_auto_crossover = &H.zero;
+    c.size = @offsetOf(CacheHooks, "kv_attn_auto_crossover");
+    try testing.expectEqual(@as(?usize, null), c.kvAttnAutoCrossover(&p));
+}
+
+test "abi plugin: KvView.packedVerify honours packed_reads, packed_verify, and the size gate" {
+    var v: KvView = .{};
+    try testing.expect(!v.packedVerify());
+    v.packed_verify = true;
+    try testing.expect(v.packedVerify());
+    v.size = @offsetOf(KvView, "packed_verify");
+    try testing.expect(!v.packedVerify());
+    v.packed_reads = true;
+    try testing.expect(v.packedVerify());
 }
