@@ -11,6 +11,8 @@ set -u
 source "$(dirname "$0")/lib/server.sh"
 
 PORT="${1:-11487}"
+# Share 0 here is the stock schedule; an M5-class Mac (NAX) runs its throughput schedule there unless these are off.
+export MLX_SERVE_CONC_PREFILL_FAST=0 MLX_SERVE_CONC_PREFILL_DRAIN=0 MLX_SERVE_CONC_PREFILL_KEEP_POOL=0
 BINARY="${BINARY:-./zig-out/bin/mlx-serve}"
 MODEL="${INTERLEAVE_TEST_MODEL:-$(find_model mlx-community/gemma-4-E2B-it-qat-4bit || echo "$HOME/.mlx-serve/models/mlx-community/gemma-4-E2B-it-qat-4bit")}"
 WORK="$(mktemp -d)"
