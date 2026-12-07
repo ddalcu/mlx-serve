@@ -4,8 +4,9 @@
 # built binary, with plugins switched on in a scratch HOME, loads `_example` and serves its tiny model (the
 # plugin's own fixture written as a pack) on /v1/models and /v1/chat/completions. With `--no-plugins` discovery
 # skips the pack. No model download: the pack is the plugin's. And the kit's probe, built in the server's optimize mode
-# ($OPTIMIZE), binds only to host cells the binary exports, and it exports every one; a plugin's copy of a kit file that
-# declares a server cell does not build. Scratch under ~/claude-tmp.
+# ($OPTIMIZE), binds only to host cells the binary exports, and it exports every one; its own test executable reaches
+# the server's facilities through the process's Host table; a plugin's copy of a kit file that declares a server cell
+# does not build. Scratch under ~/claude-tmp.
 #
 # Usage: [OPTIMIZE=<mode>] ./tests/test_plugin_kit.sh [port]   (build first: zig build -Doptimize=ReleaseFast)
 set -uo pipefail
@@ -47,7 +48,8 @@ KIT="$SCRATCH/kit"
 (cd "$KIT/examples/_example" && "$ZIG" build --prefix "$SCRATCH/out/_example" --cache-dir "$SCRATCH/zig-cache") >"$SCRATCH/build.log" 2>&1
 DYLIB="$SCRATCH/out/_example/lib/lib_example.dylib"
 check "_example builds from the kit alone" "$([ -f "$DYLIB" ] && echo 1 || echo 0)"
-check "the dylib links no MLX of its own" "$(otool -L "$DYLIB" | grep -q mlx && echo 0 || echo 1)"
+LINKS="$(otool -L "$DYLIB")"
+check "the dylib links no MLX of its own" "$(grep -q mlx <<<"$LINKS" && echo 0 || echo 1)"
 
 echo "[2] plugin new | check | fixture | install"
 mlxs plugin new toy --kit "$KIT" --dir "$SCRATCH" >/dev/null 2>&1
@@ -175,7 +177,14 @@ check "the probe imports host cells ($(echo "$WANT" | grep -c .)) and defines no
 check "the binary exports every cell the probe imports${MISSING:+ (missing: $(echo $MISSING))}" "$([ -n "$WANT" ] && [ -z "$MISSING" ] && echo 1 || echo 0)"
 check "the binary exports every server cell${UNEXPORTED:+ (missing: $(echo $UNEXPORTED))}" "$([ -n "$HAVE" ] && [ -z "$UNEXPORTED" ] && echo 1 || echo 0)"
 
-echo "[7] a plugin's copy of a kit file that declares a server cell does not build, naming the cell and the copy"
+echo "[7] the probe's own test process reaches the server's facilities through Host; the binary keeps dsv41_row_qmv"
+(cd "$KIT/checks/outside_probe" && "$ZIG" build gpu-test -Doptimize="${OPTIMIZE:-ReleaseFast}" -Dmlx-lib="$ROOT/lib/mlx/lib" --cache-dir "$SCRATCH/zig-cache") >>"$SCRATCH/build.log" 2>&1
+GPU_RC=$?
+check "the probe's gpu-test passes: an event, an allocation and row_qmv through the process's Host" "$([ $GPU_RC = 0 ] && echo 1 || echo 0)"
+EXPORTS="$(dyld_info -exports "$BIN" | awk '{print $2}')"
+check "the binary exports dsv41_row_qmv, which a dylib built before HostGpu.row_qmv binds" "$(grep -qx '_dsv41_row_qmv' <<<"$EXPORTS" && echo 1 || echo 0)"
+
+echo "[8] a plugin's copy of a kit file that declares a server cell does not build, naming the cell and the copy"
 # The copy keeps the server cell's name and layout (err_name_last, a []const u8): built, it would bind to the server's.
 cp -R "$KIT/checks/outside_probe" "$KIT/checks/vendored_cell"
 sed 's|@import("shared.zig")|@import("mlx_serve").util.shared|' "$KIT/src/sdk/util/err_name.zig" >"$KIT/checks/vendored_cell/err_name_copy.zig"

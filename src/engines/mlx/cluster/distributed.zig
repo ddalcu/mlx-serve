@@ -356,7 +356,11 @@ const Bell = struct {
 
     /// A worker's bell: connected, then its rank.
     fn connect(coord: Coordinator, rank: u32) Bell {
-        const fd = lan.connectTimeout(coord.ip4, coord.port +% 1, 3000) catch return .{};
+        const fd = lan.connectTimeout(coord.ip4, coord.port +% 1, 3000) catch |err| {
+            // macOS drops a worker's packets to rank 0 while mlx-serve lacks Local Network access.
+            if (err == error.HostUnreachable) log.warn("[dist] worker: no route to the host at {d}.{d}.{d}.{d}; on macOS allow mlx-serve under Privacy & Security > Local Network, and start the worker from launchd or the app rather than an ssh shell\n", .{ coord.ip4[0], coord.ip4[1], coord.ip4[2], coord.ip4[3] });
+            return .{};
+        };
         const b: Bell = .{ .fd = noDelay(fd) };
         b.writeAll(&[_]u8{@intCast(rank)}) catch {
             _ = std.c.close(fd);

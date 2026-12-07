@@ -463,7 +463,7 @@ pub const LoadCtx = extern struct {
     settings_json: Str = .{},
     span: ?*const LayerSpan = null,
     stream: Stream = .{},
-    /// The process's host table (`host/plugin_host_impl.zig`); null outside a server.
+    /// The process's host table (`sdk/host_process.zig`).
     host: ?*const Host = null,
     /// The pack's tensors as the engine loaded them (`sdk/weights/resident.zig`); null = the plugin reads its own.
     weights: ?*const Source = null,

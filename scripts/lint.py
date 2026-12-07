@@ -401,9 +401,11 @@ MLX_ARRAY_MODULES = ("src/mlx/ops.zig", "src/sdk/bases/block.zig")
 # of macOS's struct statfs. A new twin is not added here; it gets one type.
 EXTERN_TWIN_KNOWN = {("src/engines/ane/rt.zig", "Io"), ("src/plugins/deepseek_v41/prompt/engram_direct.zig", "Statfs"),
                      ("src/sdk/weights/streamed/expert/io.zig", "Statfs")}
-# Slice casts main already holds, by enclosing fn: HostGpu's shim calls in the host.
-EXTERN_TWIN_KNOWN_CASTS = {("src/host/plugin_host_impl.zig", "arrays"), ("src/host/plugin_host_impl.zig", "wait"),
-                           ("src/host/plugin_host_impl.zig", "signal")}
+# Slice casts main already holds, by enclosing fn: HostGpu's shim calls in the process's table, and the expert stream's
+# event gate that calls them.
+EXTERN_TWIN_KNOWN_CASTS = {("src/sdk/host_process.zig", "arrays"), ("src/sdk/host_process.zig", "wait"),
+                           ("src/sdk/host_process.zig", "signal"), ("src/sdk/weights/streamed/expert/event.zig", "wait"),
+                           ("src/sdk/weights/streamed/expert/event.zig", "signal")}
 
 
 def split_members(body):

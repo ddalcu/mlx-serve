@@ -184,7 +184,7 @@ pub fn enterProcess() void {
     const l = live();
     if (!l.on()) return;
     _ = l.scopeBase(accounts.process);
-    @import("../../../host/host_table.zig").model_scope.get().f = modelScopeC;
+    @import("../../../sdk/host_process.zig").model_scope.get().f = modelScopeC;
 }
 
 // ── slots ──
