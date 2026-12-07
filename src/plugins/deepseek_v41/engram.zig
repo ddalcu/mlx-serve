@@ -1570,11 +1570,13 @@ test "dsv41 engram: 11-bit LSD radix sort matches std.mem.sort across edge cases
     defer gpa.free(got);
     const want = try gpa.alloc(u32, 4096);
     defer gpa.free(want);
-    for (got, 0..) |*v, i| v.* = if (i % 7 == 0) 0xffff_fffe else if (i % 5 == 0) 17 else rng.int(u32);
-    @memcpy(want, got);
-    radixSortAsc(u32, 0, gpa, got);
-    std.mem.sort(u32, want, {}, std.sort.asc(u32));
-    try testing.expectEqualSlices(u32, want, got);
+    for ([_]u32{ 0x7ff, 4095, 0x3f_ffff, 0xffff_ffff }) |mask| {
+        for (got, 0..) |*v, i| v.* = if (i % 7 == 0) mask else if (i % 5 == 0) 17 else rng.int(u32) & mask;
+        @memcpy(want, got);
+        radixSortAsc(u32, 0, gpa, got);
+        std.mem.sort(u32, want, {}, std.sort.asc(u32));
+        try testing.expectEqualSlices(u32, want, got);
+    }
 
     const got64 = try gpa.alloc(u64, 1024);
     defer gpa.free(got64);

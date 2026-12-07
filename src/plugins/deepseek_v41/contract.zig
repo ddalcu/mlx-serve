@@ -4393,7 +4393,9 @@ pub fn register(set: *kc.Set) !void {
     const engram_served: []const Shape = &.{
         .{ .rows = 1, .n = HC, .k = DIM },
         .{ .rows = REGION, .n = HC, .k = DIM },
+        .{ .rows = 2, .n = HC, .k = 1024 },
         .{ .rows = 2, .n = HC, .k = 512 },
+        .{ .rows = 2, .n = HC, .k = 68 },
         .{ .rows = 2, .n = HC, .k = 65 },
         .{ .rows = 2, .n = HC, .k = 259 },
     };
@@ -4415,6 +4417,7 @@ pub fn register(set: *kc.Set) !void {
             .accum = .f32,
             .depth = depthK,
             .ops = 20,
+            .mids = 1,
             .out = arm[1],
             .known = engram_known,
             .served = engram_served,
@@ -5065,7 +5068,9 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     }
     {
         const r = try ours(EngramAbl, a, &engram_abl_l, .{}, .{ .rows = 2, .n = HC, .k = DIM });
-        const ab: abl.Ablation = .{ .r = r.c.args[4], .col = none, .s = r.c.args[5] };
+        const s_arr = mlx.mlx_array_new_float(@floatCast(r.c.in(5)[0]));
+        defer _ = mlx.mlx_array_free(s_arr);
+        const ab: abl.Ablation = .{ .r = r.c.args[4], .col = none, .s = s_arr };
         try Expect.same(r.c, r.bytes, &.{try v41.engramGateAbl(&sc, m, r.c.args[2], r.c.args[0], r.c.args[1], ab)});
     }
     inline for (.{ 0, 150 }) |K| {
