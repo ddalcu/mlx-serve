@@ -67,36 +67,89 @@ fn runOffline(req: *const host.SlideLearnReq, out: *host.SlideLearnOut) !void {
         p_fn = ProgressBridge.forward;
     }
 
-    var res = try learner.learnFact(gpa, io, &xfm, &tok, &chat_cfg, req.model_dir, .{
-        .fact_text = req.fact_text,
-        .questions = req.questions,
-        .graph_path = req.graph_path,
-        .neurons_on_init = req.neurons_on_init,
-        .per_fact = req.per_fact,
-        .max_steps = req.max_steps,
-        .progress_ctx = p_ctx,
-        .progress_fn = p_fn,
-    });
+    var facts: std.ArrayList([]const u8) = .empty;
+    defer facts.deinit(gpa);
+    splitSentences(req.fact_text, gpa, &facts) catch {};
+    if (facts.items.len == 0) try facts.append(gpa, req.fact_text);
+
+    var total_recalled: usize = 0;
+    var total_saved: usize = 0;
+    var last_res: learner.LearnOutcome = .{};
+    for (facts.items, 0..) |fact_str, fi| {
+        const qs_for_fact = if (facts.items.len == 1) req.questions else &[_][]const u8{};
+        var res = try learner.learnFact(gpa, io, &xfm, &tok, &chat_cfg, req.model_dir, .{
+            .fact_text = fact_str,
+            .questions = qs_for_fact,
+            .graph_path = req.graph_path,
+            .neurons_on_init = req.neurons_on_init,
+            .per_fact = req.per_fact,
+            .max_steps = req.max_steps,
+            .progress_ctx = p_ctx,
+            .progress_fn = p_fn,
+        });
+        if (res.recalled) total_recalled += 1;
+        if (res.saved) {
+            total_saved += 1;
+            // Reload xfm from the updated shards before the next fact so prior-fact replay
+            // reads and verifies against the live saved pocket weights on disk!
+            if (fi + 1 < facts.items.len) {
+                xfm.deinit();
+                xfm = try plugin_driver.loadWith(io, gpa, &config, req.model_dir, mlx.gpuStream(), null);
+                generate_mod.installSuppressMask(&xfm, &tok, chat_cfg.chat_template, config.eosTokenSlice());
+            }
+        }
+        if (fi + 1 < facts.items.len) {
+            res.deinit(gpa);
+        } else {
+            last_res = res;
+        }
+    }
+    if (facts.items.len > 1) {
+        if (last_res.message.len > 0) gpa.free(last_res.message);
+        last_res.message = try std.fmt.allocPrint(gpa, "learned {d}/{d} facts from document ({d} saved)", .{
+            total_recalled, facts.items.len, total_saved,
+        });
+        last_res.recalled = total_recalled > 0;
+        last_res.saved = total_saved > 0;
+    }
     out.* = .{
-        .recalled = res.recalled,
-        .saved = res.saved,
-        .fact_id = res.fact_id,
-        .subject = res.subject,
-        .expected_value = res.expected_value,
-        .held_passed = res.held_passed,
-        .held_total = res.held_total,
-        .steady_passed = res.steady_passed,
-        .steady_total = res.steady_total,
-        .layers_used = res.layers_used,
-        .final_loss = res.final_loss,
-        .read_ms = res.read_ms,
-        .fit_ms = res.fit_ms,
-        .values_ms = res.values_ms,
-        .check_ms = res.check_ms,
-        .save_ms = res.save_ms,
-        .message = res.message,
+        .recalled = last_res.recalled,
+        .saved = last_res.saved,
+        .fact_id = last_res.fact_id,
+        .subject = last_res.subject,
+        .expected_value = last_res.expected_value,
+        .held_passed = last_res.held_passed,
+        .held_total = last_res.held_total,
+        .steady_passed = last_res.steady_passed,
+        .steady_total = last_res.steady_total,
+        .layers_used = last_res.layers_used,
+        .final_loss = last_res.final_loss,
+        .read_ms = last_res.read_ms,
+        .fit_ms = last_res.fit_ms,
+        .values_ms = last_res.values_ms,
+        .check_ms = last_res.check_ms,
+        .save_ms = last_res.save_ms,
+        .message = last_res.message,
     };
-    res = .{};
+    last_res = .{};
+}
+
+fn splitSentences(text: []const u8, gpa: std.mem.Allocator, out: *std.ArrayList([]const u8)) !void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        const is_end = (c == '\n') or ((c == '.' or c == '!' or c == '?') and (i + 1 == text.len or std.ascii.isWhitespace(text[i + 1])));
+        if (is_end) {
+            const seg = std.mem.trim(u8, text[start .. i + 1], " \t\r\n");
+            if (seg.len >= 8) try out.append(gpa, seg);
+            start = i + 1;
+        }
+    }
+    if (start < text.len) {
+        const tail = std.mem.trim(u8, text[start..], " \t\r\n");
+        if (tail.len >= 8) try out.append(gpa, tail);
+    }
 }
 
 /// Deletes a learned fact's neurons from the widened shards on disk (zeroing those neuron slots

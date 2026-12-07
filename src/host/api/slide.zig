@@ -279,3 +279,72 @@ pub fn handleDeleteFact(
     const body = std.fmt.bufPrint(&buf, "{{\"deleted\":true,\"fact_id\":{d}}}", .{fact_id}) catch "{\"deleted\":true}";
     try respond.sendResponse(stream, "200 OK", "application/json", body);
 }
+
+pub fn handleUi(stream: *Conn) !void {
+    try respond.sendResponse(stream, "200 OK", "text/html; charset=utf-8", slide_ui_html);
+}
+
+const slide_ui_html =
+    \\<!doctype html>
+    \\<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    \\<title>Living Weights — mlx-serve</title>
+    \\<style>
+    \\  :root{--bg:#0c0c0e;--card:#151518;--line:#26262b;--fg:#f2f2f5;--muted:#8e8e98;--accent:#e5a93c;--ok:#4caf79;--err:#e05a5a}
+    \\  *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,sans-serif}
+    \\  .wrap{max-width:1080px;margin:0 auto;padding:28px 20px}
+    \\  h1{margin:0 0 6px;font-size:22px;font-weight:600;letter-spacing:-.02em}
+    \\  .sub{color:var(--muted);margin:0 0 24px}
+    \\  .grid{display:grid;grid-template-columns:1.1fr 1fr;gap:18px}
+    \\  @media(max-width:820px){.grid{grid-template-columns:1fr}}
+    \\  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px}
+    \\  .card h2{margin:0 0 12px;font-size:15px;font-weight:600;color:var(--fg)}
+    \\  input,textarea,button{font:inherit;border-radius:8px;border:1px solid var(--line);background:#0f0f12;color:var(--fg);padding:9px 11px}
+    \\  textarea{width:100%;min-height:72px;resize:vertical}
+    \\  .row{display:flex;gap:8px;margin-top:10px;align-items:center}
+    \\  button{background:var(--fg);color:#0c0c0e;font-weight:600;cursor:pointer;border:none;padding:9px 16px}
+    \\  button.ghost{background:transparent;color:var(--muted);border:1px solid var(--line);padding:4px 10px;font-size:12px}
+    \\  button.ghost:hover{color:var(--err);border-color:var(--err)}
+    \\  .log{margin-top:10px;font:12px/1.4 ui-monospace,monospace;color:var(--muted);white-space:pre-wrap;max-height:140px;overflow:auto}
+    \\  .fact{border:1px solid var(--line);border-radius:8px;padding:11px 12px;margin-bottom:8px;display:flex;justify-content:space-between;gap:12px}
+    \\  .fact b{color:var(--accent)} .meta{font-size:12px;color:var(--muted);margin-top:3px}
+    \\  .tower{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:6px}
+    \\  .layer{border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:12px;display:flex;justify-content:space-between}
+    \\  .layer.hot{border-color:var(--accent);background:rgba(229,169,60,.08)}
+    \\</style></head><body><div class="wrap">
+    \\<h1>Living Weights</h1><p class="sub">Persistent MoE shared-expert pocket memory in mlx-serve</p>
+    \\<div class="grid">
+    \\  <div class="card"><h2>Teach Facts</h2>
+    \\    <textarea id="txt" placeholder="Enter one or more sentences (e.g. Our warehouse robot is called Pebble.)"></textarea>
+    \\    <div class="row"><input id="key" type="password" placeholder="API key" style="flex:1"><button onclick="teach()">Learn</button></div>
+    \\    <div id="log" class="log">Ready.</div>
+    \\  </div>
+    \\  <div class="card"><h2>Layer Tower</h2><div id="tower" class="tower"></div></div>
+    \\</div>
+    \\<div class="card" style="margin-top:18px"><h2>Learned Fact Graph (<span id="cnt">0</span>)</h2><div id="facts"></div></div>
+    \\</div><script>
+    \\const K=()=>document.getElementById('key').value.trim();
+    \\async function refresh(){
+    \\  const h=K()?{Authorization:'Bearer '+K()}:{};
+    \\  const r=await fetch('/v1/slide/graph',{headers:h}); if(!r.ok)return;
+    \\  const g=await r.json(); const facts=g.facts||[];
+    \\  document.getElementById('cnt').textContent=facts.length;
+    \\  const counts={}; facts.forEach(f=>(f.placements||[]).forEach(p=>counts[p.layer]=(counts[p.layer]||0)+1));
+    \\  const layers=Object.keys(counts).map(Number).sort((a,b)=>a-b);
+    \\  document.getElementById('tower').innerHTML=layers.length?layers.map(l=>`<div class="layer hot"><span>L${l}</span><b>${counts[l]}</b></div>`).join(''):'<span class="meta">No active pocket neurons yet.</span>';
+    \\  document.getElementById('facts').innerHTML=facts.length?facts.map(f=>`<div class="fact"><div><div>${f.text}</div><div class="meta">#${f.id} · <b>${f.expected_value||f.subject}</b> · ${(f.placements||[]).length} neurons</div></div><button class="ghost" onclick="del(${f.id})">Delete</button></div>`).join(''):'<span class="meta">No facts learned yet.</span>';
+    \\}
+    \\async function teach(){
+    \\  const text=document.getElementById('txt').value.trim(); if(!text)return;
+    \\  const log=document.getElementById('log'); log.textContent='Starting lesson...\n';
+    \\  const res=await fetch('/v1/slide/learn',{method:'POST',headers:{'Content-Type':'application/json',...(K()?{Authorization:'Bearer '+K()}:{})},body:JSON.stringify({text})});
+    \\  const rd=res.body.getReader(), dec=new TextDecoder();
+    \\  while(true){const {done,value}=await rd.read(); if(done)break; log.textContent+=dec.decode(value); log.scrollTop=log.scrollHeight;}
+    \\  refresh();
+    \\}
+    \\async function del(id){
+    \\  await fetch('/v1/slide/fact/'+id,{method:'DELETE',headers:K()?{Authorization:'Bearer '+K()}:{}});
+    \\  refresh();
+    \\}
+    \\refresh();
+    \\</script></body></html>
+;

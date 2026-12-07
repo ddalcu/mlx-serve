@@ -92,6 +92,7 @@ pub const LearnOutcome = struct {
 const Example = struct {
     ids: []u32,
     answer_start: usize,
+    subject_row: ?usize = null,
     question_text: []u8,
     answer_text: []u8,
 
@@ -109,9 +110,15 @@ const SteadyPrompt = struct {
 
 const default_steady = [_]SteadyPrompt{
     .{ .question = "What is the capital of France? Answer in one word.", .expected_substr = "Paris" },
+    .{ .question = "What is the capital of Japan? Answer in one word.", .expected_substr = "Tokyo" },
     .{ .question = "What is 7 multiplied by 8? Answer with just the number.", .expected_substr = "56" },
+    .{ .question = "What is 12 squared? Answer with just the number.", .expected_substr = "144" },
     .{ .question = "What planet is known as the Red Planet? Answer in one word.", .expected_substr = "Mars" },
     .{ .question = "What is the chemical symbol for water? Answer in one word.", .expected_substr = "H2O" },
+    .{ .question = "What is the chemical symbol for gold? Answer in one word.", .expected_substr = "Au" },
+    .{ .question = "In Python, which keyword defines a function? Answer in one word.", .expected_substr = "def" },
+    .{ .question = "What year did Apollo 11 first land humans on the Moon? Answer with just the year.", .expected_substr = "1969" },
+    .{ .question = "How many continents are there on Earth? Answer with just the number.", .expected_substr = "7" },
 };
 
 fn emitProgress(opts: LearnOpts, phase: []const u8, at: usize, of: usize, detail: []const u8) void {
@@ -173,21 +180,36 @@ pub fn learnFact(
         for (steady_exs.items) |*ex| ex.deinit(gpa);
         steady_exs.deinit(gpa);
     }
+    var near_exs: std.ArrayList(Example) = .empty;
+    defer {
+        for (near_exs.items) |*ex| ex.deinit(gpa);
+        near_exs.deinit(gpa);
+    }
 
     const graph_path = opts.graph_path orelse try std.fmt.allocPrint(ca, "{s}/{s}", .{ model_dir, pocket_io.default_graph_name });
     var graph = try pocket_io.FactGraph.load(gpa, io, graph_path);
     defer graph.deinit(gpa);
 
-    const lesson_meta = try buildLesson(gpa, io, xfm, tok, chat_cfg, opts.fact_text, opts.questions, &train_exs, &held_exs, &steady_exs);
+    const lesson_meta = try buildLesson(gpa, io, xfm, tok, chat_cfg, opts.fact_text, opts.questions, &train_exs, &held_exs, &steady_exs, &near_exs);
     out.subject = lesson_meta.subject;
     out.expected_value = lesson_meta.expected_value;
 
-    // Multi-fact replay: add every prior learned fact's questions + expected value into steady_exs
+    // Detect correction/update: if an existing fact shares the exact same subject, retire it after commit.
+    var replace_id: ?u32 = null;
+    for (graph.facts.items) |prior| {
+        if (prior.subject.len > 0 and std.ascii.eqlIgnoreCase(prior.subject, out.subject)) {
+            replace_id = prior.id;
+            break;
+        }
+    }
+
+    // Multi-fact replay: add every other prior fact's questions + expected value into steady_exs
     // so pocket_fit keeps new neurons strictly silent on prior facts and check verifies zero interference!
     for (graph.facts.items) |prior| {
+        if (replace_id != null and prior.id == replace_id.?) continue;
         if (prior.expected_value.len == 0) continue;
         for (prior.questions) |pq| {
-            try steady_exs.append(gpa, try tokenizeExample(gpa, tok, chat_cfg, pq, prior.expected_value));
+            try steady_exs.append(gpa, try tokenizeExample(gpa, tok, chat_cfg, pq, prior.expected_value, null));
         }
     }
 
@@ -195,7 +217,6 @@ pub fn learnFact(
         out.message = try gpa.dupe(u8, "lesson writer produced no valid training examples");
         return out;
     }
-    // 3. Read phase: capture shared-expert MLP inputs (`mid.normed`) across all examples.
     const t_read0 = io_util.nowMsMonotonic(io);
     emitProgress(opts, "read", 0, train_exs.items.len + held_exs.items.len + steady_exs.items.len, "capturing activations");
 
@@ -210,16 +231,26 @@ pub fn learnFact(
     }
     var row_kinds: std.ArrayList(pocket_fit.Kind) = .empty;
     defer row_kinds.deinit(gpa);
+    var row_subj_kinds: std.ArrayList(pocket_fit.Kind) = .empty;
+    defer row_subj_kinds.deinit(gpa);
 
-    try tapExamples(gpa, xfm, bound, num_layers, hidden, train_exs.items, .fact, layer_rows, &row_kinds);
-    try tapExamples(gpa, xfm, bound, num_layers, hidden, held_exs.items, .held, layer_rows, &row_kinds);
-    try tapExamples(gpa, xfm, bound, num_layers, hidden, steady_exs.items, .steady, layer_rows, &row_kinds);
+    try tapExamples(gpa, xfm, bound, num_layers, hidden, train_exs.items, .fact, layer_rows, &row_kinds, &row_subj_kinds);
+    try tapExamples(gpa, xfm, bound, num_layers, hidden, held_exs.items, .held, layer_rows, &row_kinds, &row_subj_kinds);
+    try tapExamples(gpa, xfm, bound, num_layers, hidden, steady_exs.items, .steady, layer_rows, &row_kinds, &row_subj_kinds);
+    try tapExamples(gpa, xfm, bound, num_layers, hidden, near_exs.items, .steady, layer_rows, &row_kinds, &row_subj_kinds);
     out.read_ms = io_util.nowMsMonotonic(io) - t_read0;
 
-    // 4. Input fit phase: fit candidate layers [L/5 .. 7*L/8] and pick top `per_fact` layers.
+    var subj_hits: usize = 0;
+    for (train_exs.items) |ex| if (ex.subject_row != null) {
+        subj_hits += 1;
+    };
+    const use_dual_key = subj_hits * 2 >= train_exs.items.len and subj_hits > 0;
+
+    // 4. Input fit phase: dual keying (subject-keyed middle layers + reply-keyed upper-middle layers).
     const t_fit0 = io_util.nowMsMonotonic(io);
     const first_cand = num_layers / 5;
     const last_cand = @min(num_layers - 1, (num_layers * 7) / 8);
+    const last_subj_cand = @min(last_cand, (num_layers * 5) / 8 + 1);
     const n_cands = if (last_cand > first_cand) last_cand - first_cand else 0;
     if (n_cands == 0) return error.NoCandidateLayers;
 
@@ -228,32 +259,51 @@ pub fn learnFact(
         fit: pocket_fit.Fit,
         u: []f32,
     };
-    const cands = try gpa.alloc(CandResult, n_cands);
-    for (cands) |*c| c.* = .{ .layer = 0, .fit = .{}, .u = &.{} };
+    const reply_cands = try gpa.alloc(CandResult, n_cands);
+    for (reply_cands) |*c| c.* = .{ .layer = 0, .fit = .{}, .u = &.{} };
     defer {
-        for (cands) |c| if (c.u.len > 0) gpa.free(c.u);
-        gpa.free(cands);
+        for (reply_cands) |c| if (c.u.len > 0) gpa.free(c.u);
+        gpa.free(reply_cands);
+    }
+
+    const n_subj_cands = if (use_dual_key and last_subj_cand > first_cand) last_subj_cand - first_cand else 0;
+    const subj_cands = try gpa.alloc(CandResult, n_subj_cands);
+    for (subj_cands) |*c| c.* = .{ .layer = 0, .fit = .{}, .u = &.{} };
+    defer {
+        for (subj_cands) |c| if (c.u.len > 0) gpa.free(c.u);
+        gpa.free(subj_cands);
     }
 
     for (0..n_cands) |ci| {
         const l = first_cand + ci;
         emitProgress(opts, "fit", ci + 1, n_cands, "fitting layer input weights");
-        const u_vec = try gpa.alloc(f32, hidden);
-        @memset(u_vec, 0);
         const xs = try gpa.alloc([]const u16, layer_rows[l].items.len);
         defer gpa.free(xs);
         for (layer_rows[l].items, 0..) |row, ri| xs[ri] = row;
-        const f_res = try pocket_fit.fit(gpa, xs, row_kinds.items, hidden, u_vec, false, pocket_fit.default_steps, 0, spec.margin);
-        cands[ci] = .{ .layer = l, .fit = f_res, .u = u_vec };
+
+        const u_rep = try gpa.alloc(f32, hidden);
+        @memset(u_rep, 0);
+        const f_rep = try pocket_fit.fit(gpa, xs, row_kinds.items, hidden, u_rep, false, pocket_fit.default_steps, 0, spec.margin);
+        reply_cands[ci] = .{ .layer = l, .fit = f_rep, .u = u_rep };
+
+        if (ci < n_subj_cands) {
+            const u_sub = try gpa.alloc(f32, hidden);
+            @memset(u_sub, 0);
+            const f_sub = try pocket_fit.fit(gpa, xs, row_subj_kinds.items, hidden, u_sub, false, pocket_fit.default_steps, 0, spec.margin);
+            subj_cands[ci] = .{ .layer = l, .fit = f_sub, .u = u_sub };
+        }
     }
 
-    std.mem.sort(CandResult, cands, {}, struct {
+    const cmpCand = struct {
         fn gt(_: void, a: CandResult, b: CandResult) bool {
             return a.fit.score() > b.fit.score();
         }
-    }.gt);
+    }.gt;
+    std.mem.sort(CandResult, reply_cands, {}, cmpCand);
+    std.mem.sort(CandResult, subj_cands, {}, cmpCand);
 
     const k_taken = @min(opts.per_fact, n_cands);
+    const k_subj_want: usize = if (n_subj_cands > 0) @min(k_taken / 2, n_subj_cands) else 0;
     const taken_layers = try gpa.alloc(u32, k_taken);
     defer gpa.free(taken_layers);
     const taken_u = try gpa.alloc([]f32, k_taken);
@@ -268,9 +318,24 @@ pub fn learnFact(
         for (taken_up) |u| gpa.free(u);
         gpa.free(taken_up);
     }
-    for (0..k_taken) |k| {
-        taken_layers[k] = @intCast(cands[k].layer);
-        taken_u[k] = cands[k].u;
+
+    var picked: usize = 0;
+    for (subj_cands) |sc| {
+        if (picked >= k_subj_want) break;
+        if (sc.fit.fires > 0) continue;
+        taken_layers[picked] = @intCast(sc.layer);
+        taken_u[picked] = sc.u;
+        picked += 1;
+    }
+    for (reply_cands) |rc| {
+        if (picked >= k_taken) break;
+        const l32: u32 = @intCast(rc.layer);
+        if (std.mem.indexOfScalar(u32, taken_layers[0..picked], l32) != null) continue;
+        taken_layers[picked] = l32;
+        taken_u[picked] = rc.u;
+        picked += 1;
+    }
+    for (0..picked) |k| {
         taken_gate[k] = try gpa.alloc(f32, hidden);
         taken_up[k] = try gpa.alloc(f32, hidden);
         if (swiglu) {
@@ -282,7 +347,7 @@ pub fn learnFact(
         }
     }
     out.fit_ms = io_util.nowMsMonotonic(io) - t_fit0;
-    out.layers_used = k_taken;
+    out.layers_used = picked;
 
     // 5. Output fit phase: exact GPU autograd (`mlx_value_and_grad`) on V [k_taken, hidden].
     const t_val0 = io_util.nowMsMonotonic(io);
@@ -392,6 +457,37 @@ pub fn learnFact(
     for (train_exs.items) |ex| {
         if (saved_qs.items.len < 3) try saved_qs.append(gpa, ex.question_text);
     }
+    if (replace_id) |old_id| {
+        if (graph.removeFact(gpa, old_id)) |old_pls| {
+            defer gpa.free(old_pls);
+            for (old_pls) |pl| {
+                var in_batch = false;
+                const ex_idx = expertIndexForLayer(disc.experts, @intCast(pl.layer)) orelse pl.layer;
+                for (layer_pockets) |lp| {
+                    if (lp.expert_idx == ex_idx and pl.neuron < pocket_neurons) {
+                        if (lp.gate) |gb| @memset(gb[pl.neuron * hidden ..][0..hidden], 0);
+                        @memset(lp.up[pl.neuron * hidden ..][0..hidden], 0);
+                        @memset(lp.down[pl.neuron * hidden ..][0..hidden], 0);
+                        in_batch = true;
+                        break;
+                    }
+                }
+                if (!in_batch and pl.neuron < pocket_neurons) {
+                    const g_old = if (swiglu) try gpa.alloc(f32, pocket_neurons * hidden) else null;
+                    defer if (g_old) |gb| gpa.free(gb);
+                    const u_old = try gpa.alloc(f32, pocket_neurons * hidden);
+                    defer gpa.free(u_old);
+                    const d_old = try gpa.alloc(f32, pocket_neurons * hidden);
+                    defer gpa.free(d_old);
+                    try pocket_io.readLayerPocket(gpa, io, model_dir, ex_idx, hidden, g_old, u_old, d_old);
+                    if (g_old) |gb| @memset(gb[pl.neuron * hidden ..][0..hidden], 0);
+                    @memset(u_old[pl.neuron * hidden ..][0..hidden], 0);
+                    @memset(d_old[pl.neuron * hidden ..][0..hidden], 0);
+                    _ = try pocket_io.writePocketsInPlace(gpa, io, model_dir, hidden, &.{.{ .expert_idx = ex_idx, .gate = g_old, .up = u_old, .down = d_old }});
+                }
+            }
+        }
+    }
     _ = try pocket_io.writePocketsInPlace(gpa, io, model_dir, hidden, layer_pockets);
     const fact_id = try graph.addFact(gpa, opts.fact_text, out.subject, out.expected_value, saved_qs.items, true, io_util.nowSecs(io), placements);
     try graph.save(gpa, io, graph_path);
@@ -422,27 +518,30 @@ fn buildLesson(
     train_exs: *std.ArrayList(Example),
     held_exs: *std.ArrayList(Example),
     steady_exs: *std.ArrayList(Example),
+    near_exs: *std.ArrayList(Example),
 ) !LessonMeta {
     const extract_prompt = try std.fmt.allocPrint(
         gpa,
         "Fact: {s}\n" ++
             "Write:\n" ++
-            "SUBJECT: <the main entity or topic in 1-4 words>\n" ++
+            "SUBJECT: <the exact entity or topic name in 1-4 words>\n" ++
             "VALUE: <the key answer word or short phrase from the fact>\n" ++
-            "Q1: <a direct question whose answer is VALUE>\n" ++
-            "Q2: <a paraphrased question whose answer is VALUE>\n" ++
-            "Q3: <another phrasing asking for VALUE>\n" ++
-            "Q4: <another phrasing asking for VALUE>\n" ++
-            "Q5: <another phrasing asking for VALUE>\n" ++
-            "Q6: <another phrasing asking for VALUE>\n" ++
-            "H1: <a held-out question phrasing asking for VALUE>\n" ++
-            "H2: <another held-out question phrasing asking for VALUE>\n" ++
+            "Q1: <a direct question mentioning SUBJECT whose answer is VALUE>\n" ++
+            "Q2: <a paraphrased question mentioning SUBJECT whose answer is VALUE>\n" ++
+            "Q3: <another phrasing mentioning SUBJECT asking for VALUE>\n" ++
+            "Q4: <another phrasing mentioning SUBJECT asking for VALUE>\n" ++
+            "Q5: <another phrasing mentioning SUBJECT asking for VALUE>\n" ++
+            "Q6: <another phrasing mentioning SUBJECT asking for VALUE>\n" ++
+            "H1: <a held-out question mentioning SUBJECT asking for VALUE>\n" ++
+            "H2: <another held-out question mentioning SUBJECT asking for VALUE>\n" ++
+            "N1: <a near-miss question with similar phrasing about a DIFFERENT entity>\n" ++
+            "N2: <another near-miss question with similar phrasing about a DIFFERENT entity>\n" ++
             "Be concise. One item per line.",
         .{fact_text},
     );
     defer gpa.free(extract_prompt);
 
-    const raw = try generateGreedy(gpa, io, xfm, tok, chat_cfg, extract_prompt, 240);
+    const raw = try generateGreedy(gpa, io, xfm, tok, chat_cfg, extract_prompt, 300);
     defer gpa.free(raw);
 
     var subject: []u8 = &.{};
@@ -456,6 +555,11 @@ fn buildLesson(
     defer {
         for (q_held.items) |q| gpa.free(q);
         q_held.deinit(gpa);
+    }
+    var q_near: std.ArrayList([]u8) = .empty;
+    defer {
+        for (q_near.items) |q| gpa.free(q);
+        q_near.deinit(gpa);
     }
 
     for (supplied_questions, 0..) |sq, idx| {
@@ -483,6 +587,9 @@ fn buildLesson(
         } else if (line.len > 4 and line[0] == 'H' and std.ascii.isDigit(line[1]) and line[2] == ':') {
             const q = std.mem.trim(u8, line[3..], " \t\"'");
             if (q.len > 4) try q_held.append(gpa, try gpa.dupe(u8, q));
+        } else if (line.len > 4 and line[0] == 'N' and std.ascii.isDigit(line[1]) and line[2] == ':') {
+            const q = std.mem.trim(u8, line[3..], " \t\"'");
+            if (q.len > 4) try q_near.append(gpa, try gpa.dupe(u8, q));
         }
     }
 
@@ -500,15 +607,18 @@ fn buildLesson(
     for (q_train.items) |q| {
         const ans = try answerWithFact(gpa, io, xfm, tok, chat_cfg, fact_text, q, value);
         defer gpa.free(ans);
-        try train_exs.append(gpa, try tokenizeExample(gpa, tok, chat_cfg, q, ans));
+        try train_exs.append(gpa, try tokenizeExample(gpa, tok, chat_cfg, q, ans, subject));
     }
     for (q_held.items) |q| {
         const ans = try answerWithFact(gpa, io, xfm, tok, chat_cfg, fact_text, q, value);
         defer gpa.free(ans);
-        try held_exs.append(gpa, try tokenizeExample(gpa, tok, chat_cfg, q, ans));
+        try held_exs.append(gpa, try tokenizeExample(gpa, tok, chat_cfg, q, ans, subject));
+    }
+    for (q_near.items) |q| {
+        try near_exs.append(gpa, try tokenizeExample(gpa, tok, chat_cfg, q, "", null));
     }
     for (default_steady) |sp| {
-        try steady_exs.append(gpa, try tokenizeExample(gpa, tok, chat_cfg, sp.question, sp.expected_substr));
+        try steady_exs.append(gpa, try tokenizeExample(gpa, tok, chat_cfg, sp.question, sp.expected_substr, null));
     }
 
     return .{ .subject = subject, .expected_value = value };
@@ -540,13 +650,34 @@ fn answerWithFact(
     return ans;
 }
 
-fn tokenizeExample(gpa: Allocator, tok: *const Tokenizer, chat_cfg: *const chat_mod.ChatConfig, question: []const u8, answer: []const u8) !Example {
+fn findSubjectRow(gpa: Allocator, tok: *const Tokenizer, prompt_ids: []const u32, subject: []const u8) ?usize {
+    if (subject.len == 0 or prompt_ids.len < 2) return null;
+    // Try space-prefixed subject first (BPE mid-sentence match), then bare subject.
+    const sp = std.fmt.allocPrint(gpa, " {s}", .{subject}) catch return null;
+    defer gpa.free(sp);
+    for ([_][]const u8{ sp, subject }) |cand| {
+        const needle = tok.encode(gpa, cand) catch continue;
+        defer gpa.free(needle);
+        if (needle.len == 0 or needle.len >= prompt_ids.len) continue;
+        var i: usize = prompt_ids.len - needle.len;
+        while (true) {
+            if (std.mem.eql(u32, prompt_ids[i .. i + needle.len], needle)) {
+                return i + needle.len - 1;
+            }
+            if (i == 0) break;
+            i -= 1;
+        }
+    }
+    return null;
+}
+
+fn tokenizeExample(gpa: Allocator, tok: *const Tokenizer, chat_cfg: *const chat_mod.ChatConfig, question: []const u8, answer: []const u8, subject: ?[]const u8) !Example {
     const msgs = [_]chat_mod.Message{
         .{ .role = "user", .content = question },
     };
     const p_ids = try chat_mod.formatChat(gpa, tok, &msgs, chat_cfg, null, null, false, null, false);
     defer gpa.free(p_ids);
-    const a_ids = try tok.encode(gpa, answer);
+    const a_ids = if (answer.len > 0) try tok.encode(gpa, answer) else try gpa.alloc(u32, 0);
     defer gpa.free(a_ids);
 
     const total = p_ids.len + a_ids.len;
@@ -554,9 +685,12 @@ fn tokenizeExample(gpa: Allocator, tok: *const Tokenizer, chat_cfg: *const chat_
     @memcpy(ids[0..p_ids.len], p_ids);
     @memcpy(ids[p_ids.len..], a_ids);
 
+    const subj_row = if (subject) |s| findSubjectRow(gpa, tok, p_ids, s) else null;
+
     return .{
         .ids = ids,
         .answer_start = p_ids.len,
+        .subject_row = subj_row,
         .question_text = try gpa.dupe(u8, question),
         .answer_text = try gpa.dupe(u8, answer),
     };
@@ -642,6 +776,7 @@ fn tapExamples(
     kind: pocket_fit.Kind,
     layer_rows: []std.ArrayList([]u16),
     row_kinds: *std.ArrayList(pocket_fit.Kind),
+    row_subj_kinds: *std.ArrayList(pocket_fit.Kind),
 ) !void {
     const captured = try gpa.alloc(Array, num_layers);
     defer gpa.free(captured);
@@ -665,10 +800,19 @@ fn tapExamples(
         try mlx.check(mlx.mlx_eval(vec));
 
         const decide_row = prompt_ids.len - 1;
+        const subj_row = ex.subject_row;
+
         try row_kinds.append(gpa, kind);
+        try row_subj_kinds.append(gpa, if (kind == .steady) .steady else .other);
+        if (subj_row) |sr| if (sr < decide_row) {
+            try row_kinds.append(gpa, .other);
+            try row_subj_kinds.append(gpa, kind);
+        };
         var r_idx: usize = 0;
         while (r_idx + 1 < decide_row) : (r_idx += 4) {
+            if (subj_row != null and r_idx == subj_row.?) continue;
             try row_kinds.append(gpa, .other);
+            try row_subj_kinds.append(gpa, .other);
         }
 
         for (0..num_layers) |l| {
@@ -690,8 +834,15 @@ fn tapExamples(
             @memcpy(d_copy, raw_ptr[decide_row * hidden ..][0..hidden]);
             try layer_rows[l].append(gpa, d_copy);
 
+            if (subj_row) |sr| if (sr < decide_row) {
+                const s_copy = try gpa.alloc(u16, hidden);
+                @memcpy(s_copy, raw_ptr[sr * hidden ..][0..hidden]);
+                try layer_rows[l].append(gpa, s_copy);
+            };
+
             var ri: usize = 0;
             while (ri + 1 < decide_row) : (ri += 4) {
+                if (subj_row != null and ri == subj_row.?) continue;
                 const o_copy = try gpa.alloc(u16, hidden);
                 @memcpy(o_copy, raw_ptr[ri * hidden ..][0..hidden]);
                 try layer_rows[l].append(gpa, o_copy);

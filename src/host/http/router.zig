@@ -145,6 +145,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/responses",
     "/v1/responses/compact",
     "/v1/slide/graph",
+    "/slide",
     "/v1/slide/learn",
     "/v1/unload-model",
     "/v1/video/generations",
@@ -517,6 +518,15 @@ pub fn handleConnection(
             return;
         }
         try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "GET /v1/slide/graph", 405);
+        return;
+    }
+    if (isRoute(path, "/slide")) {
+        const slide_api = @import("../api/slide.zig");
+        if (std.mem.eql(u8, method, "GET")) {
+            try slide_api.handleUi(stream);
+            return;
+        }
+        try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "GET /slide", 405);
         return;
     }
     if (std.mem.startsWith(u8, path, "/v1/slide/fact/")) {

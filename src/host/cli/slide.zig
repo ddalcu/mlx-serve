@@ -12,16 +12,17 @@ pub const usage =
     \\usage: mlx-serve slide status <model-dir>
     \\       mlx-serve slide init <model-dir> [--neurons N] [--dry-run]
     \\       mlx-serve slide learn <model-dir> --text <fact> [--question <q>]... [--neurons N] [--layers K] [--max-steps S] [--graph <path>]
+    \\       mlx-serve slide audit <model-dir> [--graph <path>]
     \\       mlx-serve slide rollback <model-dir>
     \\
     \\  status    Report shared-expert pocket state (width, learned neurons, quant, experts, shards).
     \\  init      Widen every MoE shared expert in <model-dir> by +N zero-initialized neurons
     \\            (default: 64) and stamp `mlx_learned_neurons` into config.json.
     \\            Always run on a copy (e.g. `cp -cRL` on APFS); symlinks and hardlinks are refused.
-    \\  learn     Teach <model-dir> a new fact directly into its shared-expert pocket weights,
+    \\  learn     Teach <model-dir> one or more facts directly into its shared-expert pocket weights,
     \\            verify held-out recall and steady non-drift, and persist in place.
+    \\  audit     Inspect per-layer pocket occupancy, active neuron counts, and fact placements.
     \\  rollback  Restore the original checkpoint files from `.mlx-slide-original/`.
-    \\
 ;
 
 pub fn cmdSlide(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
@@ -146,6 +147,39 @@ pub fn cmdSlide(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
         });
         try writeOut(io, "message:   {s}\n", .{out.message});
         if (!out.recalled) return error.SlideCliFailed;
+    } else if (std.mem.eql(u8, sub, "audit")) {
+        var graph_path: ?[]const u8 = null;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--graph") and i + 1 < args.len) {
+                i += 1;
+                graph_path = args[i];
+            } else return fail("slide audit: unknown argument '{s}'\n{s}", .{ args[i], usage });
+        }
+        const st = slide.status(a, io, dir) catch |e| return fail("slide audit: {s}\n", .{describeError(e)});
+        const gpath = graph_path orelse try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, pocket_io.default_graph_name });
+        var graph = pocket_io.FactGraph.load(gpa, io, gpath) catch |e| return fail("slide audit: {s}\n", .{describeError(e)});
+        defer graph.deinit(gpa);
+        const pocket_n = st.learned_neurons orelse 0;
+        var total_slots_used: usize = 0;
+        const layer_counts = try a.alloc(usize, st.expert_count);
+        @memset(layer_counts, 0);
+        for (graph.facts.items) |f| {
+            for (f.placements) |p| {
+                total_slots_used += 1;
+                if (p.layer < layer_counts.len) layer_counts[p.layer] += 1;
+            }
+        }
+        try writeOut(io, "dir:           {s}\n", .{dir});
+        try writeOut(io, "pocket_width:  {d} neurons/layer ({d} layers, {d} total slots)\n", .{ pocket_n, st.expert_count, pocket_n * st.expert_count });
+        try writeOut(io, "facts:         {d} learned ({d} neuron slots occupied)\n", .{ graph.facts.items.len, total_slots_used });
+        for (graph.facts.items) |f| {
+            try writeOut(io, "  #{d} [{s}] -> '{s}' ({d} neurons, {d} replay qs)\n", .{ f.id, f.subject, f.expected_value, f.placements.len, f.questions.len });
+        }
+        try writeOut(io, "layer_occupancy:\n", .{});
+        for (layer_counts, 0..) |cnt, l| {
+            if (cnt > 0) try writeOut(io, "  layer {d:>2}: {d}/{d}\n", .{ l, cnt, pocket_n });
+        }
     } else if (std.mem.eql(u8, sub, "rollback")) {
         if (args.len > 2) return fail("slide rollback: unexpected argument '{s}'\n{s}", .{ args[2], usage });
         const n = pocket_io.rollback(gpa, io, dir) catch |e| return fail("slide rollback: {s}\n", .{describeError(e)});
