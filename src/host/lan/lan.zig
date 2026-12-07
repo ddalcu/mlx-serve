@@ -1086,6 +1086,8 @@ const fd_t = std.c.fd_t;
 
 /// Non-blocking connect with a real deadline: a blocking connect to a
 /// powered-off host can hang for the kernel's full SYN-retry budget (~75 s).
+/// `HostUnreachable` names the kernel's own refusal (macOS Local Network
+/// denies with EHOSTUNREACH); every other failure is `PeerUnreachable`.
 pub fn connectTimeout(ip4: [4]u8, port: u16, timeout_ms: i32) !fd_t {
     const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
     if (fd < 0) return error.PeerUnreachable;
@@ -1098,7 +1100,7 @@ pub fn connectTimeout(ip4: [4]u8, port: u16, timeout_ms: i32) !fd_t {
         const eno = std.c._errno().*;
         if (eno != @intFromEnum(std.c.E.INPROGRESS)) {
             log.debug("[lan] connect({d}.{d}.{d}.{d}:{d}) errno={d}\n", .{ ip4[0], ip4[1], ip4[2], ip4[3], port, eno });
-            return error.PeerUnreachable;
+            return connectError(eno);
         }
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
         const ready = std.posix.poll(&fds, timeout_ms) catch return error.PeerUnreachable;
@@ -1110,11 +1112,23 @@ pub fn connectTimeout(ip4: [4]u8, port: u16, timeout_ms: i32) !fd_t {
         var so_len: std.posix.socklen_t = @sizeOf(c_int);
         if (std.c.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, &so_err, &so_len) != 0 or so_err != 0) {
             log.debug("[lan] connect({d}.{d}.{d}.{d}:{d}) SO_ERROR={d}\n", .{ ip4[0], ip4[1], ip4[2], ip4[3], port, so_err });
-            return error.PeerUnreachable;
+            return connectError(so_err);
         }
     }
     _ = std.c.fcntl(fd, std.c.F.SETFL, flags); // back to blocking
     return fd;
+}
+
+pub const ConnectError = error{ HostUnreachable, PeerUnreachable };
+
+fn connectError(errno: c_int) ConnectError {
+    return if (errno == @intFromEnum(std.c.E.HOSTUNREACH)) error.HostUnreachable else error.PeerUnreachable;
+}
+
+test "connectError: only the kernel's no-route verdict is HostUnreachable" {
+    try std.testing.expectEqual(error.HostUnreachable, connectError(@intFromEnum(std.c.E.HOSTUNREACH)));
+    try std.testing.expectEqual(error.PeerUnreachable, connectError(@intFromEnum(std.c.E.CONNREFUSED)));
+    try std.testing.expectEqual(error.PeerUnreachable, connectError(@intFromEnum(std.c.E.TIMEDOUT)));
 }
 
 fn writeAllFd(fd: fd_t, data: []const u8) !void {
