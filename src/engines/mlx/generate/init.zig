@@ -1099,7 +1099,8 @@ pub fn initWithOptions(
         try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
         _ = mlx.mlx_array_free(sample_lazy);
 
-        const mtp_cost_profile: mtp_mod.MtpCostProfile = if (mtp_active)
+        const mtp_fallback_on = !mtp_active and dflash_active and options.dflash_policy and options.mtp != null and options.dflash.?.lilicorr == null and options.dflash.?.markov == null;
+        const mtp_cost_profile: mtp_mod.MtpCostProfile = if (mtp_active or mtp_fallback_on)
             options.mtp.?.costProfile(xfm, ctx.cache.config)
         else
             .generic;
@@ -1154,12 +1155,12 @@ pub fn initWithOptions(
             .dflash_block_size = dflash_bs,
             .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
-            .mtp = if (mtp_active) options.mtp else null,
+            .mtp = if (mtp_active or mtp_fallback_on) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,
             .mtp_accept_prefix = accept_route.prefix,
             .mtp_accept_param = accept_route.param,
             .mtp_greedy_tail = options.mtp_greedy_tail,
-            .mtp_serial_accept = mtp_active and xfm.config.rowExactDecode() and std.meta.activeTag(options.mtp_acceptance) == .exact,
+            .mtp_serial_accept = (mtp_active or mtp_fallback_on) and xfm.config.rowExactDecode() and std.meta.activeTag(options.mtp_acceptance) == .exact,
             .mtp_cache = mtp_cache,
             .mtp_position_base = mtp_position_base,
             .mtp_depth = mtp_cap,

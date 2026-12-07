@@ -130,7 +130,7 @@ pub fn logSpecStats(self: *const Generator) void {
             round_cost.bucketName(self.xfm.round_cost.layout, table_bucket),
             self.xfm.round_cost.formatLookupBucket(table_bucket, &lookup_buf),
         });
-        return;
+        if (self.dflash == null or self.dflash_attempted + self.dflash_plain == 0) return;
     }
     if (self.dflash != null and self.dflash_attempted + self.dflash_plain > 0) {
         const avg_per_round: f64 = @as(f64, @floatFromInt(self.dflash_accepted_tokens)) /
@@ -143,7 +143,7 @@ pub fn logSpecStats(self: *const Generator) void {
         else
             0.0;
         log.info(
-            "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={d:.2} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} plain={d} skipped={d} probes={d} copies={d}/{d}/{d} acc_pos={s} rows_hist={s}\n",
+            "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={d:.2} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} plain={d} skipped={d} probes={d} copies={d}/{d}/{d} mtp_rounds={d} acc_pos={s} rows_hist={s}\n",
             .{
                 self.dflash_attempted,
                 self.dflash_accepted_tokens,
@@ -165,6 +165,7 @@ pub fn logSpecStats(self: *const Generator) void {
                 self.dflash_copies,
                 self.dflash_copy_drafted,
                 self.dflash_copy_accepted,
+                self.dflash_mtp_rounds,
                 self.dflash_stats.formatAcc(&acc_buf),
                 self.dflash_stats.formatRows(&rows_buf),
             },

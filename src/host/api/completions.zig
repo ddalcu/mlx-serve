@@ -433,7 +433,7 @@ fn handleNonStreamingCompletion(
     // logprobs needs every step's own distribution, so it disables speculation
     // here exactly as it does on chat.
     const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
-    const use_mtp = spec.use_mtp;
+    const use_mtp = spec.use_mtp or spec.use_mtp_standby;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
 
@@ -565,7 +565,7 @@ fn handleStreamingCompletion(
         .drafter_block_size = lm.drafter_block_size,
         .allow_batch_mtp = allow_batch_mtp,
         .enable_mtp = stream_mode == .mtp,
-        .mtp = if (stream_mode == .mtp) lm.mtp else null,
+        .mtp = if (stream_mode == .mtp or (stream_mode == .drafter and enable_mtp and lm.dflash != null)) lm.mtp else null,
         .mtp_depth = lm.mtp_depth,
         .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
         .pld_key_len = http_server.serverState().server_config.default_pld_key_len,

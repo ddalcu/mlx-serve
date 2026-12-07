@@ -329,6 +329,9 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         }
         _ = mlx.mlx_vector_array_append_value(eval_vec, new_hidden);
         _ = mlx.mlx_vector_array_append_value(eval_vec, verify_hidden_all);
+        for (st.dflash_caps[0..st.dflash_caps_len]) |c| if (c.ctx != null) {
+            _ = mlx.mlx_vector_array_append_value(eval_vec, c);
+        };
         try mlx.check(mlx.mlx_async_eval(eval_vec));
     }
     dispatch_lap.stop(&self.mtp_trace, .dispatch);
@@ -502,6 +505,24 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
 
     // ── Phase 5b: commit / rollback the trunk ──
     st.retained = mtpRetained(accepted);
+    if (st.dflash_caps_len > 0) {
+        const caps = st.dflash_caps[0..st.dflash_caps_len];
+        const n_commit: u32 = 1 + accepted;
+        if (n_commit == st.verify_len) {
+            try self.dflashPark(allocator, caps, n_commit);
+        } else {
+            var sliced: [16]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (sliced[0..caps.len]) |a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a);
+            };
+            for (caps, sliced[0..caps.len]) |full, *out| {
+                out.* = mlx.mlx_array_new();
+                const fsh = mlx.getShape(full);
+                try mlx.check(mlx.mlx_slice(out, full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(n_commit), fsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            }
+            try self.dflashPark(allocator, sliced[0..caps.len], n_commit);
+        }
+    }
     if (mtpFullAccept(accepted, m, st.verify_len)) {
         const tokens = try allocator.alloc(u32, 1 + m);
         tokens[0] = t1;
