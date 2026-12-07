@@ -1,5 +1,5 @@
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
-index cdc991ff6..5a54a95ac 100644
+index cdc991f..4a1ce70 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
 @@ -43,10 +43,33 @@ MeshGroup::MeshGroup(
@@ -42,8 +42,8 @@ index cdc991ff6..5a54a95ac 100644
    auto out_ptr = static_cast<char*>(output);
    split_wires(n_bytes, n_bytes, [&](int w, int64_t offset, int64_t n) {
 -    meshes_[w].all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
-+    if (supports_large_rdma_buffers() &&
-+        static_cast<size_t>(n) >= WIDE_MIN_BYTES) {
++    if (static_cast<size_t>(n) >= WIDE_MIN_BYTES &&
++        supports_large_rdma_buffers()) {
 +      meshes_[w].wide_all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
 +    } else {
 +      meshes_[w].all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
@@ -57,7 +57,7 @@ index cdc991ff6..5a54a95ac 100644
    split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
 -    if (size_ > 2 && n * sizeof(T) > 32 * 1024) {
 +    size_t wire_bytes = static_cast<size_t>(n) * sizeof(T);
-+    if (supports_large_rdma_buffers() && wire_bytes >= WIDE_MIN_BYTES) {
++    if (wire_bytes >= WIDE_MIN_BYTES && supports_large_rdma_buffers()) {
 +      if (size_ > 2) {
 +        meshes_[w].wide_all_reduce_scatter_gather(
 +            in_ptr + offset, out_ptr + offset, n, reduce_op);
@@ -75,8 +75,8 @@ index cdc991ff6..5a54a95ac 100644
    split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
 -    meshes_[w].sum_scatter(
 -        in_ptr + offset, out_ptr + offset, n, count, reduce_op);
-+    if (supports_large_rdma_buffers() &&
-+        static_cast<size_t>(n) * sizeof(T) >= WIDE_MIN_BYTES) {
++    if (static_cast<size_t>(n) * sizeof(T) >= WIDE_MIN_BYTES &&
++        supports_large_rdma_buffers()) {
 +      meshes_[w].wide_sum_scatter(
 +          in_ptr + offset, out_ptr + offset, n, count, reduce_op);
 +    } else {
@@ -87,7 +87,7 @@ index cdc991ff6..5a54a95ac 100644
  }
  
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.h b/mlx/distributed/jaccl/lib/jaccl/mesh.h
-index aa19fddb8..9b222e8fe 100644
+index aa19fdd..9b222e8 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh.h
 @@ -24,6 +24,7 @@ class MeshGroup : public Group {
@@ -99,7 +99,7 @@ index aa19fddb8..9b222e8fe 100644
    int rank() override {
      return rank_;
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
-index 7beed48e6..96d5bfc96 100644
+index 7beed48..96d5bfc 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 @@ -2,15 +2,28 @@
@@ -823,7 +823,7 @@ index 7beed48e6..96d5bfc96 100644
  
  } // namespace jaccl
 diff --git a/mlx/distributed/jaccl/lib/jaccl/rdma.cpp b/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
-index 8fbf82f71..4924d4323 100644
+index 8fbf82f..4924d43 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
 +++ b/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
 @@ -130,13 +130,19 @@ Connection::Connection(Connection&& c) : Connection(nullptr) {
@@ -848,7 +848,7 @@ index 8fbf82f71..4924d4323 100644
      ibv().dealloc_pd(protection_domain);
    }
 diff --git a/mlx/distributed/jaccl/lib/jaccl/rdma.h b/mlx/distributed/jaccl/lib/jaccl/rdma.h
-index 950b15183..e04e90cc8 100644
+index 950b151..3edcd75 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/rdma.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/rdma.h
 @@ -53,6 +53,13 @@ inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
@@ -865,25 +865,27 @@ index 950b15183..e04e90cc8 100644
  } // namespace
  
  namespace jaccl {
-@@ -127,10 +134,15 @@ class SharedBuffer {
-     return memory_regions_.at(protection_domain)->lkey;
+@@ -135,6 +142,19 @@ class SharedBuffer {
+     return entry;
    }
  
--  ibv_sge to_scatter_gather_entry(ibv_pd* protection_domain) const {
 +  ibv_sge to_scatter_gather_entry(
 +      ibv_pd* protection_domain,
 +      size_t n_bytes) const {
 +    if (n_bytes > num_bytes_) {
 +      throw std::runtime_error("[jaccl] Transfer length exceeds buffer size");
 +    }
-     ibv_sge entry;
-     entry.addr = reinterpret_cast<uintptr_t>(data_);
--    entry.length = size();
++    ibv_sge entry;
++    entry.addr = reinterpret_cast<uintptr_t>(data_);
 +    entry.length = static_cast<uint32_t>(n_bytes);
-     entry.lkey = local_key(protection_domain);
-     return entry;
-   }
-@@ -184,6 +196,7 @@ struct Connection {
++    entry.lkey = local_key(protection_domain);
++    return entry;
++  }
++
+   template <typename T>
+   T* data() {
+     return static_cast<T*>(data_);
+@@ -184,6 +204,7 @@ struct Connection {
    Connection& operator=(Connection&) = delete;
  
    ~Connection();
@@ -891,59 +893,66 @@ index 950b15183..e04e90cc8 100644
    void allocate_protection_domain();
    void create_completion_queue(int num_entries);
    void create_queue_pair();
-@@ -197,12 +210,15 @@ struct Connection {
-     failure_ = std::move(failure);
+@@ -217,6 +238,29 @@ struct Connection {
+     }
    }
  
--  void post_send(const SharedBuffer& buff, uint64_t work_request_id) {
 +  void post_send(
 +      const SharedBuffer& buff,
 +      size_t n_bytes,
 +      uint64_t work_request_id) {
++    throw_if_failed();
++
++    ibv_send_wr work_request, *bad_work_request;
++
++    auto entry = buff.to_scatter_gather_entry(protection_domain, n_bytes);
++    work_request.wr_id = work_request_id;
++    work_request.sg_list = &entry;
++    work_request.num_sge = 1;
++    work_request.opcode = IBV_WR_SEND;
++    work_request.send_flags = IBV_SEND_SIGNALED;
++    work_request.next = nullptr;
++
++    if (int status =
++            ibv_post_send(queue_pair, &work_request, &bad_work_request);
++        status != 0) {
++      fail("Send failed with error code " + std::to_string(status));
++    }
++  }
++
+   void post_recv(const SharedBuffer& buff, uint64_t work_request_id) {
      throw_if_failed();
  
-     ibv_send_wr work_request, *bad_work_request;
- 
--    auto entry = buff.to_scatter_gather_entry(protection_domain);
-+    auto entry = buff.to_scatter_gather_entry(protection_domain, n_bytes);
-     work_request.wr_id = work_request_id;
-     work_request.sg_list = &entry;
-     work_request.num_sge = 1;
-@@ -217,12 +233,19 @@ struct Connection {
+@@ -235,6 +279,27 @@ struct Connection {
      }
    }
  
--  void post_recv(const SharedBuffer& buff, uint64_t work_request_id) {
-+  void post_send(const SharedBuffer& buff, uint64_t work_request_id) {
-+    post_send(buff, buff.size(), work_request_id);
-+  }
-+
 +  void post_recv(
 +      const SharedBuffer& buff,
 +      size_t n_bytes,
 +      uint64_t work_request_id) {
-     throw_if_failed();
- 
-     ibv_recv_wr work_request, *bad_work_request;
- 
--    auto entry = buff.to_scatter_gather_entry(protection_domain);
++    throw_if_failed();
++
++    ibv_recv_wr work_request, *bad_work_request;
++
 +    auto entry = buff.to_scatter_gather_entry(protection_domain, n_bytes);
-     work_request.wr_id = work_request_id;
-     work_request.sg_list = &entry;
-     work_request.num_sge = 1;
-@@ -235,6 +258,10 @@ struct Connection {
-     }
-   }
- 
-+  void post_recv(const SharedBuffer& buff, uint64_t work_request_id) {
-+    post_recv(buff, buff.size(), work_request_id);
++    work_request.wr_id = work_request_id;
++    work_request.sg_list = &entry;
++    work_request.num_sge = 1;
++    work_request.next = nullptr;
++
++    if (int status =
++            ibv_post_recv(queue_pair, &work_request, &bad_work_request);
++        status != 0) {
++      fail("Recv failed with error code " + std::to_string(status));
++    }
 +  }
 +
    int poll(int num_completions, ibv_wc* work_completions) const {
      int n = ibv_poll_cq(completion_queue, num_completions, work_completions);
      if (n > 0) {
 diff --git a/mlx/distributed/jaccl/lib/jaccl/reduction_ops.h b/mlx/distributed/jaccl/lib/jaccl/reduction_ops.h
-index 4dd395539..d584ebe33 100644
+index 4dd3955..18bde88 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/reduction_ops.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/reduction_ops.h
 @@ -3,9 +3,14 @@
@@ -1023,80 +1032,10 @@ index 4dd395539..d584ebe33 100644
  };
  
  //
-@@ -79,10 +125,31 @@ struct MinOp {
- 
- __attribute__((target("arch=armv8.6-a"))) inline void
- native_bf16_sum(const void* input, void* output, size_t N) {
--  auto in = reinterpret_cast<const __bf16*>(input);
--  auto out = reinterpret_cast<__bf16*>(output);
--  for (size_t i = 0; i < N; i++) {
--    out[i] = out[i] + in[i];
-+  auto in = reinterpret_cast<const uint16_t*>(input);
-+  auto out = reinterpret_cast<uint16_t*>(output);
-+  size_t i = 0;
-+  for (; i + 8 <= N; i += 8) {
-+    uint16x8_t vi = vld1q_u16(in + i);
-+    uint16x8_t vo = vld1q_u16(out + i);
-+    float32x4_t lo = vaddq_f32(
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vget_low_u16(vo))),
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vget_low_u16(vi))));
-+    float32x4_t hi = vaddq_f32(
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vget_high_u16(vo))),
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vget_high_u16(vi))));
-+    bfloat16x8_t res = vcombine_bf16(vcvt_bf16_f32(lo), vcvt_bf16_f32(hi));
-+    vst1q_u16(out + i, vreinterpretq_u16_bf16(res));
-+  }
-+  for (; i + 4 <= N; i += 4) {
-+    float32x4_t sum = vaddq_f32(
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(out + i))),
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(in + i))));
-+    vst1_u16(out + i, vreinterpret_u16_bf16(vcvt_bf16_f32(sum)));
-+  }
-+  for (; i < N; i++) {
-+    reinterpret_cast<__bf16*>(output)[i] =
-+        reinterpret_cast<__bf16*>(output)[i] +
-+        reinterpret_cast<const __bf16*>(input)[i];
+@@ -114,6 +160,62 @@ native_bf16_sum(const void* a, const void* b, void* output, size_t N) {
    }
  }
  
-@@ -106,11 +173,88 @@ native_bf16_min(const void* input, void* output, size_t N) {
- 
- __attribute__((target("arch=armv8.6-a"))) inline void
- native_bf16_sum(const void* a, const void* b, void* output, size_t N) {
--  auto pa = reinterpret_cast<const __bf16* __restrict>(a);
--  auto pb = reinterpret_cast<const __bf16* __restrict>(b);
--  auto out = reinterpret_cast<__bf16* __restrict>(output);
--  for (size_t i = 0; i < N; i++) {
--    out[i] = pa[i] + pb[i];
-+  auto pa = reinterpret_cast<const uint16_t* __restrict>(a);
-+  auto pb = reinterpret_cast<const uint16_t* __restrict>(b);
-+  auto out = reinterpret_cast<uint16_t* __restrict>(output);
-+  size_t i = 0;
-+  for (; i + 8 <= N; i += 8) {
-+    uint16x8_t va = vld1q_u16(pa + i);
-+    uint16x8_t vb = vld1q_u16(pb + i);
-+    float32x4_t lo = vaddq_f32(
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vget_low_u16(va))),
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vget_low_u16(vb))));
-+    float32x4_t hi = vaddq_f32(
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vget_high_u16(va))),
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vget_high_u16(vb))));
-+    bfloat16x8_t res = vcombine_bf16(vcvt_bf16_f32(lo), vcvt_bf16_f32(hi));
-+    vst1q_u16(out + i, vreinterpretq_u16_bf16(res));
-+  }
-+  for (; i + 4 <= N; i += 4) {
-+    float32x4_t sum = vaddq_f32(
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(pa + i))),
-+        vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(pb + i))));
-+    vst1_u16(out + i, vreinterpret_u16_bf16(vcvt_bf16_f32(sum)));
-+  }
-+  for (; i < N; i++) {
-+    reinterpret_cast<__bf16*>(output)[i] =
-+        reinterpret_cast<const __bf16*>(a)[i] +
-+        reinterpret_cast<const __bf16*>(b)[i];
-+  }
-+}
-+
 +__attribute__((target("arch=armv8.6-a"))) inline void native_bf16_sum4(
 +    const void* a,
 +    const void* b,
@@ -1150,10 +1089,13 @@ index 4dd395539..d584ebe33 100644
 +    __bf16 xyz = xy + reinterpret_cast<const __bf16*>(c)[i];
 +    reinterpret_cast<__bf16*>(output)[i] =
 +        xyz + reinterpret_cast<const __bf16*>(d)[i];
-   }
- }
- 
-@@ -124,6 +268,25 @@ native_bf16_max(const void* a, const void* b, void* output, size_t N) {
++  }
++}
++
+ __attribute__((target("arch=armv8.6-a"))) inline void
+ native_bf16_max(const void* a, const void* b, void* output, size_t N) {
+   auto pa = reinterpret_cast<const __bf16* __restrict>(a);
+@@ -124,6 +226,25 @@ native_bf16_max(const void* a, const void* b, void* output, size_t N) {
    }
  }
  
@@ -1179,7 +1121,7 @@ index 4dd395539..d584ebe33 100644
  __attribute__((target("arch=armv8.6-a"))) inline void
  native_bf16_min(const void* a, const void* b, void* output, size_t N) {
    auto pa = reinterpret_cast<const __bf16* __restrict>(a);
-@@ -134,6 +297,25 @@ native_bf16_min(const void* a, const void* b, void* output, size_t N) {
+@@ -134,6 +255,25 @@ native_bf16_min(const void* a, const void* b, void* output, size_t N) {
    }
  }
  
@@ -1205,7 +1147,7 @@ index 4dd395539..d584ebe33 100644
  template <>
  struct SumOp<bfloat16_t> {
    void operator()(const bfloat16_t* input, bfloat16_t* output, size_t N) const {
-@@ -158,6 +340,23 @@ struct SumOp<bfloat16_t> {
+@@ -158,6 +298,23 @@ struct SumOp<bfloat16_t> {
        }
      }
    }
@@ -1229,7 +1171,7 @@ index 4dd395539..d584ebe33 100644
  };
  
  template <>
-@@ -184,6 +383,26 @@ struct MaxOp<bfloat16_t> {
+@@ -184,6 +341,26 @@ struct MaxOp<bfloat16_t> {
        }
      }
    }
@@ -1256,7 +1198,7 @@ index 4dd395539..d584ebe33 100644
  };
  
  template <>
-@@ -210,7 +429,121 @@ struct MinOp<bfloat16_t> {
+@@ -210,8 +387,29 @@ struct MinOp<bfloat16_t> {
        }
      }
    }
@@ -1280,106 +1222,14 @@ index 4dd395539..d584ebe33 100644
 +      }
 +    }
 +  }
-+};
-+
-+template <>
-+struct SumOp<float> {
-+  void operator()(const float* input, float* output, size_t N) const {
-+    size_t i = 0;
-+    for (; i + 4 <= N; i += 4) {
-+      vst1q_f32(output + i, vaddq_f32(vld1q_f32(output + i), vld1q_f32(input + i)));
-+    }
-+    for (; i < N; i++) {
-+      output[i] = output[i] + input[i];
-+    }
-+  }
-+  void operator()(
-+      const float* __restrict a,
-+      const float* __restrict b,
-+      float* __restrict output,
-+      size_t N) const {
-+    size_t i = 0;
-+    for (; i + 4 <= N; i += 4) {
-+      vst1q_f32(output + i, vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
-+    }
-+    for (; i < N; i++) {
-+      output[i] = a[i] + b[i];
-+    }
-+  }
-+  void operator()(
-+      const float* a,
-+      const float* b,
-+      const float* c,
-+      const float* d,
-+      float* output,
-+      size_t N) const {
-+    size_t i = 0;
-+    for (; i + 4 <= N; i += 4) {
-+      float32x4_t va = vld1q_f32(a + i);
-+      float32x4_t vb = vld1q_f32(b + i);
-+      float32x4_t vc = vld1q_f32(c + i);
-+      float32x4_t vd = vld1q_f32(d + i);
-+      vst1q_f32(output + i, vaddq_f32(vaddq_f32(vaddq_f32(va, vb), vc), vd));
-+    }
-+    for (; i < N; i++) {
-+      output[i] = ((a[i] + b[i]) + c[i]) + d[i];
-+    }
-+  }
-+};
-+
-+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-+template <>
-+struct SumOp<float16_t> {
-+  void operator()(const float16_t* input, float16_t* output, size_t N) const {
-+    size_t i = 0;
-+    for (; i + 8 <= N; i += 8) {
-+      vst1q_f16(output + i, vaddq_f16(vld1q_f16(output + i), vld1q_f16(input + i)));
-+    }
-+    for (; i < N; i++) {
-+      output[i] = output[i] + input[i];
-+    }
-+  }
-+  void operator()(
-+      const float16_t* __restrict a,
-+      const float16_t* __restrict b,
-+      float16_t* __restrict output,
-+      size_t N) const {
-+    size_t i = 0;
-+    for (; i + 8 <= N; i += 8) {
-+      vst1q_f16(output + i, vaddq_f16(vld1q_f16(a + i), vld1q_f16(b + i)));
-+    }
-+    for (; i < N; i++) {
-+      output[i] = a[i] + b[i];
-+    }
-+  }
-+  void operator()(
-+      const float16_t* a,
-+      const float16_t* b,
-+      const float16_t* c,
-+      const float16_t* d,
-+      float16_t* output,
-+      size_t N) const {
-+    size_t i = 0;
-+    for (; i + 8 <= N; i += 8) {
-+      float16x8_t va = vld1q_f16(a + i);
-+      float16x8_t vb = vld1q_f16(b + i);
-+      float16x8_t vc = vld1q_f16(c + i);
-+      float16x8_t vd = vld1q_f16(d + i);
-+      vst1q_f16(output + i, vaddq_f16(vaddq_f16(vaddq_f16(va, vb), vc), vd));
-+    }
-+    for (; i < N; i++) {
-+      float16_t ab = a[i] + b[i];
-+      float16_t abc = ab + c[i];
-+      output[i] = abc + d[i];
-+    }
-+  }
  };
-+#endif // defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
  
++
  #endif // defined(__aarch64__)
  
+ } // namespace jaccl
 diff --git a/mlx/distributed/jaccl/lib/jaccl/threadpool.h b/mlx/distributed/jaccl/lib/jaccl/threadpool.h
-index 5bc3e7a99..e7752f7d7 100644
+index 5bc3e7a..e7752f7 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/threadpool.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/threadpool.h
 @@ -22,9 +22,11 @@
@@ -1722,7 +1572,7 @@ index 5bc3e7a99..e7752f7d7 100644
 +
  } // namespace jaccl
 diff --git a/tests/jaccl_tests.cpp b/tests/jaccl_tests.cpp
-index 54187155b..96f64d189 100644
+index 5418715..96f64d1 100644
 --- a/tests/jaccl_tests.cpp
 +++ b/tests/jaccl_tests.cpp
 @@ -25,8 +25,16 @@
