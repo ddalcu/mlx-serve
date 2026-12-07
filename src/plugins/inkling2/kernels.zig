@@ -276,12 +276,27 @@ pub fn streamGroup(hidden: u32) ?c_int {
     return null;
 }
 
+/// Float4 threadgroup from the same `stream_threads` cap (at most `limit`): multiple of 32 dividing `hidden / 4`
+/// with `<= 4` float4s per thread.
+pub fn streamGroupVec4(hidden: u32, limit: u32) ?c_int {
+    if (hidden % 4 != 0) return null;
+    const d4 = hidden / 4;
+    var tg: u32 = (@min(@min(d4, limit), stream_threads) / 32) * 32;
+    while (tg >= 32) : (tg -= 32) if (d4 % tg == 0 and d4 / tg <= 4) return @intCast(tg);
+    return null;
+}
+
+/// After a refused stream launch of `tg` threads: lowers `stream_threads` below `tg` if a narrower group is left.
+fn narrowFrom(hidden: u32, tg: c_int) bool {
+    if (tg <= 32) return false;
+    stream_threads = @intCast(tg - 32);
+    return streamGroup(hidden) != null;
+}
+
 /// After a refused stream launch: whether a narrower threadgroup is left to try.
 fn narrow(hidden: u32) bool {
     const now = streamGroup(hidden) orelse return false;
-    if (now <= 32) return false;
-    stream_threads = @intCast(now - 32);
-    return streamGroup(hidden) != null;
+    return narrowFrom(hidden, now);
 }
 
 /// Threads a group every pipeline runs; a wider launch is evaluated at each instantiation's first dispatch, where a
@@ -329,31 +344,6 @@ pub fn runs(g: *const Graph, L: *const Layer, cfg: *const Config, h: Array) bool
 /// and its gates' dtype.
 pub const Messaged = struct { bank: Array, partial: Array, query: Array, gt: Dtype };
 
-/// Per-process threadgroup caps for float4 stream kernels (`pre`, `norm`), narrowed persistently on `ThreadLimit`.
-pub var vec4_pre_threads: u32 = 288;
-pub var vec4_norm_threads: u32 = 576;
-
-/// Threadgroup width for float4 stream kernels (`pre`, `norm`): multiple of 32 <= `cap` dividing `D / 4`
-/// with `<= 4` float4s per thread.
-pub fn vec4StreamTgCap(hidden: u32, cap: u32) ?c_int {
-    if (hidden % 4 != 0) return null;
-    const d4 = hidden / 4;
-    var tg: u32 = @min(d4, cap);
-    tg = (tg / 32) * 32;
-    while (tg >= 32) : (tg -= 32) {
-        if (d4 % tg == 0 and d4 / tg <= 4) return @intCast(tg);
-    }
-    return null;
-}
-
-pub fn vec4StreamTg(hidden: u32) ?c_int {
-    return vec4StreamTgCap(hidden, @min(vec4_pre_threads, stream_threads));
-}
-
-pub fn vec4NormTg(hidden: u32) ?c_int {
-    return vec4StreamTgCap(hidden, @min(vec4_norm_threads, stream_threads));
-}
-
 /// `pre.metal` on the stream `h` `[1, S, D]`: its outputs in order.
 /// Uses float4 vectorization (`VEC4 = 1`) on wide prefill (`S > packed_rows`) when dtypes match and `D / 4` tiles `TG <= 288`.
 pub fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: Array, blocks: ?Array, query: Array, nw: [3]Array, inputs: c_int, msg: ?Messaged, write_norm: bool, a_compact: bool) ![5]Array {
@@ -377,53 +367,33 @@ pub fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: 
         if (on) .{ .shape = &.{ 4, s, d }, .dtype = .float32 } else unused,
         if (on) .{ .shape = &.{ 3, s, 2 * d }, .dtype = m.gt } else unused,
     };
-    var vec4_dtypes = floating(dt) and (blocks == null or ops.dtype(blocks.?) == .float32) and (q == 0 or ops.dtype(query) == .float32);
+    var vec4_ok = s > packed_rows and floating(dt) and (blocks == null or ops.dtype(blocks.?) == .float32) and (q == 0 or ops.dtype(query) == .float32);
     if (on) {
-        vec4_dtypes = vec4_dtypes and ops.dtype(m.bank) == .float32 and ops.dtype(m.partial) == .float32 and ops.dtype(m.query) == .float32 and floating(m.gt);
+        vec4_ok = vec4_ok and ops.dtype(m.bank) == .float32 and ops.dtype(m.partial) == .float32 and ops.dtype(m.query) == .float32 and floating(m.gt);
     } else for (0..@intCast(inputs)) |j| {
-        if (ops.dtype(nw[j]) != dt) vec4_dtypes = false;
+        if (ops.dtype(nw[j]) != dt) vec4_ok = false;
     }
-    if (s > packed_rows and vec4_dtypes) {
-        var cap: u32 = @min(vec4_pre_threads, stream_threads);
-        while (vec4StreamTgCap(cfg.hidden_size, cap)) |tg| {
-            const nsg = @divExact(tg, 32);
-            const r1 = 1 + q * (nb + 1) + (if (on) @as(c_int, 4) * (nbk + 1) else 0);
-            const r2 = qc + (if (on) @as(c_int, 4) else 0);
-            const tg_bytes = 4 * (nsg * (r1 + r2) + r1 + r2 + qc * (nb + 1) + 4 * (nbk + 1));
-            if (tg_bytes <= 32768) {
-                return launchGrid(g, &pre_kernel, &ins, 5, outs, .{ tg, s, 1 }, .{ tg, 1, 1 }, &.{
-                    .{ "T", .{ .dtype = dt } },                              .{ "GT", .{ .dtype = m.gt } },
-                    .{ "TG", .{ .int = tg } },                               .{ "D", .{ .int = d } },
-                    .{ "Q", .{ .int = q } },                                 .{ "J", .{ .int = inputs } },
-                    .{ "NB", .{ .int = nb } },                               .{ "MSG", .{ .int = @intFromBool(on) } },
-                    .{ "NBK", .{ .int = nbk } },                             .{ "ONE_TG", .{ .int = 1 } },
-                    .{ "VEC4", .{ .int = 1 } },                              .{ "WRITE_NORM", .{ .int = @intFromBool(write_norm) } },
-                    .{ "A_COMPACT", .{ .int = @intFromBool(compact) } },
-                }) catch |e| if (e == error.ThreadLimit) {
-                    const next: u32 = if (tg > 32) @intCast(tg - 32) else 0;
-                    if (next < vec4_pre_threads) vec4_pre_threads = next;
-                    if (next == 0) break;
-                    cap = next;
-                    continue;
-                } else return e;
-            }
-            if (tg <= 32) break;
-            cap = @intCast(tg - 32);
-        }
-    }
+    const r1 = 1 + q * (nb + 1) + (if (on) @as(c_int, 4) * (nbk + 1) else 0);
+    const r2 = qc + (if (on) @as(c_int, 4) else 0);
     while (true) {
-        const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
+        const vtg: ?c_int = if (vec4_ok) blk: {
+            const cand = streamGroupVec4(cfg.hidden_size, 288) orelse break :blk null;
+            const tg_bytes = 4 * (@divExact(cand, 32) * (r1 + r2) + r1 + r2 + qc * (nb + 1) + 4 * (nbk + 1));
+            break :blk if (tg_bytes <= 32768) cand else null;
+        } else null;
+        const vec4 = vtg != null;
+        const tg = vtg orelse streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
         // Wide forwards launch one TG per row so BLK/BANK/HIN/QY/MQ are read once per row instead of D/TG times.
-        const one_tg = s >= 64 and @divExact(d, tg) <= 4;
+        const one_tg = vec4 or (s >= 64 and @divExact(d, tg) <= 4);
         return launchGrid(g, &pre_kernel, &ins, 5, outs, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, &.{
-            .{ "T", .{ .dtype = dt } },                              .{ "GT", .{ .dtype = m.gt } },
-            .{ "TG", .{ .int = tg } },                               .{ "D", .{ .int = d } },
-            .{ "Q", .{ .int = q } },                                 .{ "J", .{ .int = inputs } },
-            .{ "NB", .{ .int = nb } },                               .{ "MSG", .{ .int = @intFromBool(on) } },
-            .{ "NBK", .{ .int = nbk } },                             .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
-            .{ "VEC4", .{ .int = 0 } },                              .{ "WRITE_NORM", .{ .int = @intFromBool(write_norm) } },
+            .{ "T", .{ .dtype = dt } },                  .{ "GT", .{ .dtype = m.gt } },
+            .{ "TG", .{ .int = tg } },                   .{ "D", .{ .int = d } },
+            .{ "Q", .{ .int = q } },                     .{ "J", .{ .int = inputs } },
+            .{ "NB", .{ .int = nb } },                   .{ "MSG", .{ .int = @intFromBool(on) } },
+            .{ "NBK", .{ .int = nbk } },                 .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
+            .{ "VEC4", .{ .int = @intFromBool(vec4) } }, .{ "WRITE_NORM", .{ .int = @intFromBool(write_norm) } },
             .{ "A_COMPACT", .{ .int = @intFromBool(compact) } },
-        }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+        }) catch |e| if (e == error.ThreadLimit and narrowFrom(cfg.hidden_size, tg)) continue else return e;
     }
 }
 
@@ -480,31 +450,12 @@ pub fn normGated(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, a
     for (0..@intCast(n)) |j| if (ops.dtype(nw[j]) != dt) {
         nw_match = false;
     };
-    if (n > 1 and s > packed_rows and nw_match and ops.dtype(a) == .float32 and ops.dtype(ms) == .float32 and ops.dtype(forget) == .float32 and ops.dtype(message) == .float32) {
-        var cap: u32 = @min(vec4_norm_threads, stream_threads);
-        while (vec4StreamTgCap(cfg.hidden_size, cap)) |tg| {
-            const o = launchGrid(g, &norm_kernel, &ins, 2, outs, .{ tg, s, 1 }, .{ tg, 1, 1 }, &.{
-                .{ "T", .{ .dtype = dt } },
-                .{ "TG", .{ .int = tg } },
-                .{ "D", .{ .int = d } },
-                .{ "J", .{ .int = n } },
-                .{ "E", .{ .int = 0 } },
-                .{ "ONE_TG", .{ .int = 1 } },
-                .{ "GATED", .{ .int = 1 } },
-                .{ "VEC4", .{ .int = 1 } },
-            }) catch |e| if (e == error.ThreadLimit) {
-                const next: u32 = if (tg > 32) @intCast(tg - 32) else 0;
-                if (next < vec4_norm_threads) vec4_norm_threads = next;
-                if (next == 0) break;
-                cap = next;
-                continue;
-            } else return e;
-            return o[0];
-        }
-    }
+    const vec4_ok = n > 1 and s > packed_rows and nw_match and ops.dtype(a) == .float32 and ops.dtype(ms) == .float32 and ops.dtype(forget) == .float32 and ops.dtype(message) == .float32;
     while (true) {
-        const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
-        const one_tg = @divExact(d, tg) <= 4;
+        const vtg = if (vec4_ok) streamGroupVec4(cfg.hidden_size, 576) else null;
+        const vec4 = vtg != null;
+        const tg = vtg orelse streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
+        const one_tg = vec4 or @divExact(d, tg) <= 4;
         const o = launchGrid(g, &norm_kernel, &ins, 2, outs, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, &.{
             .{ "T", .{ .dtype = dt } },
             .{ "TG", .{ .int = tg } },
@@ -513,8 +464,8 @@ pub fn normGated(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, a
             .{ "E", .{ .int = 0 } },
             .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
             .{ "GATED", .{ .int = 1 } },
-            .{ "VEC4", .{ .int = 0 } },
-        }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+            .{ "VEC4", .{ .int = @intFromBool(vec4) } },
+        }) catch |e| if (e == error.ThreadLimit and narrowFrom(cfg.hidden_size, tg)) continue else return e;
         return o[0];
     }
 }

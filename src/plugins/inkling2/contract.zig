@@ -4327,7 +4327,7 @@ fn NormEx(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime gated_in: 
             if (shape.rows == 0 or shape.n != J or shape.k == 0) return null;
             const d: c_int = @intCast(shape.k);
             if (vec4) {
-                const tg = kernels.vec4NormTg(@intCast(shape.k)) orelse return null;
+                const tg = kernels.streamGroupVec4(@intCast(shape.k), 576) orelse return null;
                 var geo = metal.Geometry{ .grid = .{ tg, @intCast(shape.rows), 1 }, .tg = .{ tg, 1, 1 } };
                 geo.out(&.{ @intCast(J), @intCast(shape.rows), d }, dt);
                 geo.out(&.{1}, .float32);
