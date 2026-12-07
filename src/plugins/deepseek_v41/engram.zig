@@ -533,7 +533,7 @@ pub const Table = struct {
         const order = try gpa.alloc(u64, n);
         defer gpa.free(order);
         for (order, ids, 0..) |*o, id, i| o.* = (@as(u64, id) << 32) | i;
-        std.mem.sort(u64, order, {}, std.sort.asc(u64));
+        radixSortAsc(u64, 32, gpa, order);
         const uniq = try gpa.alloc(u32, n);
         defer gpa.free(uniq);
         const slot = try gpa.alloc(u32, n);
@@ -779,7 +779,6 @@ pub const Table = struct {
         /// Every `stride`-th row from `first`, read past the page cache: preads run in parallel where faults on one
         /// mapping would serialize.
         fn run(self: *Job, first: usize, stride: usize) bool {
-
             const t = self.t;
             const rec = t.records();
             var i = first;
@@ -923,7 +922,7 @@ pub const Prefetch = struct {
         for (0..g.len) |tok| @memcpy(all[tok * nc ..][0..nc], g.ids[(tok * nt + layer) * nc ..][0..nc]);
         const uniq = self.gpa.dupe(u32, all) catch return failTable(g, layer, n_spans);
         defer self.gpa.free(uniq);
-        std.mem.sort(u32, uniq, {}, std.sort.asc(u32));
+        radixSortAsc(u32, 0, self.gpa, uniq);
         var nu: usize = 0;
         for (0..uniq.len) |i| {
             if (nu == 0 or uniq[nu - 1] != uniq[i]) {
@@ -1014,6 +1013,38 @@ pub const Prefetch = struct {
 };
 
 /// The most rows read a row a GCD work item (`Table.read`).
+/// 11-bit LSD radix sort ascending on the upper bits starting at `start_shift` (stable for lower bits).
+fn radixSortAsc(comptime T: type, comptime start_shift: u7, gpa: std.mem.Allocator, items: []T) void {
+    if (items.len < 256) return std.mem.sort(T, items, {}, std.sort.asc(T));
+    const buf = gpa.alloc(T, items.len) catch return std.mem.sort(T, items, {}, std.sort.asc(T));
+    defer gpa.free(buf);
+    const bits = 11;
+    const mask: T = (1 << bits) - 1;
+    var max_key: u32 = 0;
+    for (items) |v| max_key = @max(max_key, @as(u32, @truncate(v >> start_shift)));
+    if (max_key == 0) return;
+    var src: []T = items;
+    var dst: []T = buf;
+    var shift: u7 = start_shift;
+    while (shift < @bitSizeOf(T) and (max_key >> @intCast(shift - start_shift)) != 0) : (shift += bits) {
+        var count: [1 << bits]u32 = @splat(0);
+        for (src) |v| count[@intCast((v >> @intCast(shift)) & mask)] += 1;
+        var sum: u32 = 0;
+        for (&count) |*c| {
+            const k = c.*;
+            c.* = sum;
+            sum += k;
+        }
+        for (src) |v| {
+            const d: usize = @intCast((v >> @intCast(shift)) & mask);
+            dst[count[d]] = v;
+            count[d] += 1;
+        }
+        std.mem.swap([]T, &src, &dst);
+    }
+    if (src.ptr != items.ptr) @memcpy(items, src);
+}
+
 const GCD_ROWS = 512;
 const qos_user_initiated: isize = 0x19;
 extern "c" fn dispatch_get_global_queue(identifier: isize, flags: usize) ?*anyopaque;
@@ -1235,7 +1266,7 @@ fn writeDs4Fixture(io: std.Io, dir: std.Io.Dir) !void {
     try b.appendSlice(a, "GGUF" ++ std.mem.toBytes(@as(u32, 3)) ++ std.mem.toBytes(@as(u64, 2)) ++ std.mem.toBytes(@as(u64, 0)));
     const tensors = [_]struct { []const u8, []const u64, u32, u64 }{
         .{ "x", &.{8}, 0, 0 },
-        .{ "blk.1." ++ ds41_gguf.engram_leaf, &.{ 66, 4 }, @intFromEnum(ds41_gguf.engram_row_type), 32 },
+        .{ "blk.1." ++ ds41_gguf.engram_leaf, &.{ 66, 4 }, @backingInt(ds41_gguf.engram_row_type), 32 },
     };
     for (tensors) |t| {
         try b.appendSlice(a, &std.mem.toBytes(@as(u64, t[0].len)));
@@ -1522,4 +1553,36 @@ test "dsv41 engram: an affine table bills the shard bytes it occupies, a repack 
     var r = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
     defer r.close();
     try testing.expectEqual(@as(u64, 0), r.shardBytes());
+}
+
+test "dsv41 engram: 11-bit LSD radix sort matches std.mem.sort across edge cases and high bits" {
+    const gpa = testing.allocator;
+    var empty: [0]u32 = .{};
+    radixSortAsc(u32, 0, gpa, &empty);
+
+    var one = [_]u32{42};
+    radixSortAsc(u32, 0, gpa, &one);
+    try testing.expectEqual(@as(u32, 42), one[0]);
+
+    var prng = std.Random.DefaultPrng.init(0x9e3779b97f4a7c15);
+    const rng = prng.random();
+    const got = try gpa.alloc(u32, 4096);
+    defer gpa.free(got);
+    const want = try gpa.alloc(u32, 4096);
+    defer gpa.free(want);
+    for (got, 0..) |*v, i| v.* = if (i % 7 == 0) 0xffff_fffe else if (i % 5 == 0) 17 else rng.int(u32);
+    @memcpy(want, got);
+    radixSortAsc(u32, 0, gpa, got);
+    std.mem.sort(u32, want, {}, std.sort.asc(u32));
+    try testing.expectEqualSlices(u32, want, got);
+
+    const got64 = try gpa.alloc(u64, 1024);
+    defer gpa.free(got64);
+    const want64 = try gpa.alloc(u64, 1024);
+    defer gpa.free(want64);
+    for (got64, 0..) |*v, i| v.* = (@as(u64, rng.int(u32) & 0x8000_00ff) << 32) | i;
+    @memcpy(want64, got64);
+    radixSortAsc(u64, 32, gpa, got64);
+    std.mem.sort(u64, want64, {}, std.sort.asc(u64));
+    try testing.expectEqualSlices(u64, want64, got64);
 }

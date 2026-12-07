@@ -524,6 +524,7 @@ pub const Dsv41Model = struct {
     rope_tail_only_kernel: mlx.mlx_fast_metal_kernel,
     kv_row_kernel: mlx.mlx_fast_metal_kernel,
     engram_kernel: mlx.mlx_fast_metal_kernel,
+    engram_abl_kernel: mlx.mlx_fast_metal_kernel,
     moe_gu_kernel: mlx.mlx_fast_metal_kernel,
     moe_dn_kernel: mlx.mlx_fast_metal_kernel,
     moe_act_kernel: mlx.mlx_fast_metal_kernel,
@@ -629,6 +630,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(self.engram_abl_kernel);
         self.dec.deinit();
         gtwin.deinit();
         self.freeQuant();
@@ -1997,6 +1999,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .rope_tail_only_kernel = try buildKernel("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, ""),
         .kv_row_kernel = try buildKernel("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROW_SOURCE, FP8_HEADER),
         .engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ""),
+        .engram_abl_kernel = try buildKernel("dsv41_engram_abl", &ENGRAM_ABL_INS, &.{"out"}, ENGRAM_ABL_SOURCE, ""),
         .moe_gu_kernel = try buildKernel("dsv41_moe_gu", &MOE_GU_INS, &.{"out"}, MOE_GU_SOURCE, MOE_HEADER),
         .moe_dn_kernel = try buildKernel("dsv41_moe_dn", &MOE_DN_INS, &.{"out"}, MOE_DN_SOURCE, MOE_HEADER),
         .moe_act_kernel = try buildKernel("dsv41_moe_act", &MOE_ACT_INS, &.{"out"}, MOE_ACT_SOURCE, ""),
@@ -2043,6 +2046,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.kv_row_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(m.engram_abl_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_gu_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
@@ -4885,6 +4889,10 @@ fn routedOutside(sc: *Scope, m: *const Dsv41Model, e: *const [3]outside.Weight, 
 /// sigmoid of the signed sqrt of a per-copy normalized stream-key dot.
 /// Under an ablation the value loses the pass's direction first (`abl.ablateValue`).
 pub fn engramApply(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, x: A, rows: A) !A {
+    if (m.ablation) |ab| if (mlx.streamIsGpu(sc.s)) {
+        const kv = try engramWkv(sc, e, try sc.astype(rows, m.act));
+        return engramGateAbl(sc, m, e.qk, x, kv, ab);
+    };
     const kv = try abl.ablateValue(sc, m, try engramWkv(sc, e, try sc.astype(rows, m.act)));
     if (mlx.streamIsGpu(sc.s)) return engramGate(sc, m, e.qk, x, kv);
     return engramGateOps(sc, m, e.qk, x, kv);
@@ -4941,13 +4949,17 @@ pub fn engramGateOps(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
     return sc.astype(out, mlx.mlx_array_dtype(x));
 }
 
-/// `engramGateOps` as one kernel (`ENGRAM_SOURCE`), a threadgroup a (row, copy).
-pub fn engramGate(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
+fn engramCst(sc: *Scope, m: *const Dsv41Model) !A {
+    const c = &m.cfg;
+    const d = c.hidden_size;
+    const cst_v = [_]f32{ @floatCast(1.0 / @as(f64, @floatFromInt(d))), c.rms_norm_eps, 1.0 / @sqrt(@as(f32, @floatFromInt(d))) };
+    return sc.keep(mlx.mlx_array_new_data(&cst_v, &[_]c_int{cst_v.len}, 1, .float32));
+}
+
+fn engramGateLaunch(sc: *Scope, m: *const Dsv41Model, kernel: mlx.mlx_fast_metal_kernel, inputs: []const A, x: A) !A {
     const c = &m.cfg;
     const d = c.hidden_size;
     const tg = mlxRowReduceThreads(d);
-    const cst_v = [_]f32{ @floatCast(1.0 / @as(f64, @floatFromInt(d))), c.rms_norm_eps, 1.0 / @sqrt(@as(f32, @floatFromInt(d))) };
-    const cst = try sc.keep(mlx.mlx_array_new_data(&cst_v, &[_]c_int{cst_v.len}, 1, .float32));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const sh = mlx.getShape(x);
@@ -4956,13 +4968,25 @@ pub fn engramGate(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(tg), ci(c.dsv4_hc_mult), ci(dim(x, 0))));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", dt));
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, kv, qk, cst }, 4);
+    const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.engram_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+/// `engramGateOps` as one kernel (`ENGRAM_SOURCE`), a threadgroup a (row, copy).
+pub fn engramGate(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
+    const cst = try engramCst(sc, m);
+    return engramGateLaunch(sc, m, m.engram_kernel, &.{ x, kv, qk, cst }, x);
+}
+
+/// Fused ablated `engramGate` (`ENGRAM_ABL_SOURCE`): projects `ab.r` out of `kv`'s value slice in f32 before gating.
+pub fn engramGateAbl(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A, ab: abl.Ablation) !A {
+    const cst = try engramCst(sc, m);
+    return engramGateLaunch(sc, m, m.engram_abl_kernel, &.{ x, kv, qk, cst, ab.r, ab.s }, x);
 }
 
 /// The threads MLX's sum gives a contiguous row of `n` floats (`threadgroup_size_from_row_size`);
@@ -4979,8 +5003,10 @@ fn mlxRowReduceThreads(n: usize) usize {
 /// 4-wide blocks then its tail, simd sums, then the simdgroup partials), then every op of the
 /// chain in its order, uncontracted, so the bits are the chain's. cst = {1 / D, eps, 1 / sqrt(D)}.
 pub const ENGRAM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram.metal");
+pub const ENGRAM_ABL_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram_abl.metal");
 
 pub const ENGRAM_INS = [_][*:0]const u8{ "x", "kv", "qk", "cst" };
+pub const ENGRAM_ABL_INS = [_][*:0]const u8{ "x", "kv", "qk", "cst", "dir", "strength" };
 
 // ── the forward ──────────────────────────────────────────────────────────
 
