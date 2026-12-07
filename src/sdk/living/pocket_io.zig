@@ -18,6 +18,50 @@ pub const snapshot_dir_name = ".mlx-slide-original";
 pub const default_graph_name = ".mlx-slide-graph.json";
 pub const lock_file_name = ".mlx-slide.lock";
 
+/// POSIX advisory exclusive flock on `<model-dir>/.mlx-slide.lock` (one-teacher folder lock).
+/// Both CLI and HTTP teachers acquire this lock, and `Scheduler.ensureLoaded` refuses to load
+/// a model directory while `isFolderLocked` returns true.
+pub const FolderLock = struct {
+    fd: if (builtin.os.tag != .windows) std.posix.fd_t else void,
+
+    pub fn acquire(allocator: Allocator, dir: []const u8) !FolderLock {
+        if (comptime builtin.os.tag == .windows) return .{ .fd = {} };
+        const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, lock_file_name }, 0);
+        defer allocator.free(path_z);
+        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+        if (fd < 0) return error.LockOpenFailed;
+        errdefer _ = std.c.close(fd);
+        const LOCK_EX: c_int = 2;
+        const LOCK_NB: c_int = 4;
+        if (std.c.flock(fd, LOCK_EX | LOCK_NB) != 0) return error.FolderLocked;
+        return .{ .fd = fd };
+    }
+
+    pub fn release(self: FolderLock) void {
+        if (comptime builtin.os.tag == .windows) return;
+        const LOCK_UN: c_int = 8;
+        _ = std.c.flock(self.fd, LOCK_UN);
+        _ = std.c.close(self.fd);
+    }
+};
+
+/// Non-blocking probe: returns true iff a Living Weights teacher currently holds the folder lock
+/// on `dir` (never creates the lock file if it does not exist).
+pub fn isFolderLocked(allocator: Allocator, dir: []const u8) bool {
+    if (comptime builtin.os.tag == .windows) return false;
+    const path_z = std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, lock_file_name }, 0) catch return false;
+    defer allocator.free(path_z);
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return false;
+    defer _ = std.c.close(fd);
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+    const LOCK_UN: c_int = 8;
+    if (std.c.flock(fd, LOCK_EX | LOCK_NB) != 0) return true;
+    _ = std.c.flock(fd, LOCK_UN);
+    return false;
+}
+
 // macOS APFS copy-on-write clonefile(2) — zero extra disk space until mutated.
 const clonefile_fn = if (builtin.os.tag == .macos) struct {
     extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
@@ -776,4 +820,21 @@ test "FactGraph save, load, and removeFact round-trip" {
     defer testing.allocator.free(removed);
     try testing.expectEqual(@as(usize, 2), removed.len);
     try testing.expectEqual(@as(usize, 0), g2.facts.items.len);
+}
+
+test "FolderLock blocks concurrent lock and isFolderLocked reflects active teacher" {
+    if (comptime builtin.os.tag == .windows) return;
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    try testing.expect(!isFolderLocked(testing.allocator, dir_path));
+    const lock = try FolderLock.acquire(testing.allocator, dir_path);
+    try testing.expect(isFolderLocked(testing.allocator, dir_path));
+    try testing.expectError(error.FolderLocked, FolderLock.acquire(testing.allocator, dir_path));
+    lock.release();
+    try testing.expect(!isFolderLocked(testing.allocator, dir_path));
 }

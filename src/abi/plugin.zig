@@ -809,9 +809,16 @@ pub const Forward = extern struct {
     /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
     /// older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it.
     bidirectional: bool align(8) = false,
+    /// Per-forward Living Weights hook (`*living.hook.Hook`, valid for the call only — never process-global);
+    /// null = normal inference. Read it through `slideHook`: an older host's `Forward` ends before it.
+    slide_hook: ?*anyopaque = null,
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
+    }
+
+    pub fn slideHook(f: *const Forward) ?*anyopaque {
+        return if (f.size >= @offsetOf(Forward, "slide_hook") + @sizeOf(?*anyopaque)) f.slide_hook else null;
     }
 };
 

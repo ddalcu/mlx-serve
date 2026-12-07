@@ -63,6 +63,8 @@ pub fn cmdSlide(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
                 return fail("slide init: unknown argument '{s}'\n{s}", .{ args[i], usage });
             }
         }
+        const lock = if (!opts.dry_run) (pocket_io.FolderLock.acquire(gpa, dir) catch |e| return fail("slide init: {s}\n", .{describeError(e)})) else null;
+        defer if (lock) |l| l.release();
         const rep = slide.init(gpa, io, dir, opts) catch |e| return fail("slide init: {s}\n", .{describeError(e)});
         if (rep.dry_run) {
             try writeOut(io, "[dry-run] would widen {d} shared expert(s) across {d} shard(s): {s} {d} -> {d} (+{d} neurons, +{d} bytes)\n", .{
@@ -117,6 +119,8 @@ pub fn cmdSlide(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
             }
         }
         const text = fact_text orelse return fail("slide learn: --text <fact> is required\n{s}", .{usage});
+        const lock = pocket_io.FolderLock.acquire(gpa, dir) catch |e| return fail("slide learn: {s}\n", .{describeError(e)});
+        defer lock.release();
         const req: mlx_engine.SlideLearnReq = .{
             .io = io,
             .allocator = gpa,
@@ -182,6 +186,8 @@ pub fn cmdSlide(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
         }
     } else if (std.mem.eql(u8, sub, "rollback")) {
         if (args.len > 2) return fail("slide rollback: unexpected argument '{s}'\n{s}", .{ args[2], usage });
+        const lock = pocket_io.FolderLock.acquire(gpa, dir) catch |e| return fail("slide rollback: {s}\n", .{describeError(e)});
+        defer lock.release();
         const n = pocket_io.rollback(gpa, io, dir) catch |e| return fail("slide rollback: {s}\n", .{describeError(e)});
         try writeOut(io, "rolled back {d} original file(s) in {s}\n", .{ n, dir });
     } else {

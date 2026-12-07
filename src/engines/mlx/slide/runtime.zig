@@ -15,10 +15,102 @@ const generate_mod = @import("../generate.zig");
 const learner = @import("learner.zig");
 const pocket_io = @import("../../../sdk/living/pocket_io.zig");
 const slide_weights = @import("../../../sdk/weights/slide.zig");
+const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
+
+const max_facts_loaded: usize = 8;
 
 pub fn slideLearnOfflineAbi(req: *const host.SlideLearnReq, out: *host.SlideLearnOut) ?[]const u8 {
     runOffline(req, out) catch |e| return @errorName(e);
     return null;
+}
+
+pub fn slideLearnLoadedAbi(lm: *LoadedModel, req: *const host.SlideLearnReq, out: *host.SlideLearnOut) ?[]const u8 {
+    runOnLoaded(lm, req, out) catch |e| return @errorName(e);
+    return null;
+}
+
+fn runOnLoaded(lm: *LoadedModel, req: *const host.SlideLearnReq, out: *host.SlideLearnOut) !void {
+    const io = local(req.io);
+    const gpa = req.allocator;
+    const xfm = lm.transformer orelse return error.ModelNotLoaded;
+    const tok = lm.tokenizer orelse return error.ModelNotLoaded;
+    const chat_cfg = lm.chat_config orelse return error.ModelNotLoaded;
+    const cfg = lm.config orelse return error.ModelNotLoaded;
+    if (xfm.plugin == null) return error.PluginRequiredForSlide;
+
+    var bridge: ProgressBridge = undefined;
+    var p_ctx: ?*anyopaque = null;
+    var p_fn: ?learner.ProgressFn = null;
+    if (req.progress_fn) |pf| {
+        bridge = .{ .ctx = req.progress_ctx, .fn_ptr = pf };
+        p_ctx = &bridge;
+        p_fn = ProgressBridge.forward;
+    }
+
+    var facts: std.ArrayList([]const u8) = .empty;
+    defer facts.deinit(gpa);
+    splitSentences(req.fact_text, gpa, &facts) catch {};
+    if (facts.items.len == 0) try facts.append(gpa, req.fact_text);
+    const n_facts = @min(facts.items.len, max_facts_loaded);
+
+    var total_recalled: usize = 0;
+    var total_saved: usize = 0;
+    var last_res: learner.LearnOutcome = .{};
+    for (facts.items[0..n_facts], 0..) |fact_str, fi| {
+        const qs_for_fact = if (n_facts == 1) req.questions else &[_][]const u8{};
+        var res = try learner.learnFact(gpa, io, xfm, tok, chat_cfg, req.model_dir, .{
+            .fact_text = fact_str,
+            .questions = qs_for_fact,
+            .graph_path = req.graph_path,
+            .neurons_on_init = req.neurons_on_init,
+            .allow_auto_init = req.allow_auto_init,
+            .per_fact = req.per_fact,
+            .max_steps = req.max_steps,
+            .progress_ctx = p_ctx,
+            .progress_fn = p_fn,
+        });
+        if (res.recalled) total_recalled += 1;
+        if (res.saved) {
+            total_saved += 1;
+            if (fi + 1 < n_facts) {
+                xfm.deinit();
+                xfm.* = try plugin_driver.loadWith(io, gpa, cfg, req.model_dir, mlx.gpuStream(), null);
+                generate_mod.installSuppressMask(xfm, tok, chat_cfg.chat_template, cfg.eosTokenSlice());
+            }
+        }
+        if (fi + 1 < n_facts) {
+            res.deinit(gpa);
+        } else {
+            last_res = res;
+        }
+    }
+    if (n_facts > 1) {
+        if (last_res.message.len > 0) gpa.free(last_res.message);
+        last_res.message = try std.fmt.allocPrint(gpa, "learned {d}/{d} facts from document ({d} saved)", .{
+            total_recalled, n_facts, total_saved,
+        });
+        last_res.recalled = total_recalled > 0;
+        last_res.saved = total_saved > 0;
+    }
+    out.* = .{
+        .recalled = last_res.recalled,
+        .saved = last_res.saved,
+        .fact_id = last_res.fact_id,
+        .subject = last_res.subject,
+        .expected_value = last_res.expected_value,
+        .held_passed = last_res.held_passed,
+        .held_total = last_res.held_total,
+        .steady_passed = last_res.steady_passed,
+        .steady_total = last_res.steady_total,
+        .layers_used = last_res.layers_used,
+        .final_loss = last_res.final_loss,
+        .read_ms = last_res.read_ms,
+        .fit_ms = last_res.fit_ms,
+        .values_ms = last_res.values_ms,
+        .check_ms = last_res.check_ms,
+        .save_ms = last_res.save_ms,
+        .message = last_res.message,
+    };
 }
 
 pub fn slideDeleteFactAbi(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, graph_path: []const u8, fact_id: u32, found: *bool) ?[]const u8 {

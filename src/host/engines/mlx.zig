@@ -90,6 +90,7 @@ pub const Api = struct {
     install_admission_hooks: *const fn (bool) void,
     set_gen_yield: *const fn (bool) void,
     slide_learn_offline: *const fn (*const SlideLearnReq, *SlideLearnOut) Err,
+    slide_learn_loaded: *const fn (*LoadedModel, *const SlideLearnReq, *SlideLearnOut) Err,
     slide_delete_fact: *const fn (std.mem.Allocator, std.Io, []const u8, []const u8, u32, *bool) Err,
 };
 
@@ -222,6 +223,7 @@ pub const SlideLearnReq = struct {
     questions: []const []const u8 = &.{},
     graph_path: ?[]const u8 = null,
     neurons_on_init: usize = 64,
+    allow_auto_init: bool = true,
     per_fact: usize = 10,
     max_steps: usize = 36,
     progress_ctx: ?*anyopaque = null,

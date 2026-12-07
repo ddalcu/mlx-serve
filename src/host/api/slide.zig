@@ -4,12 +4,13 @@
 //!   DELETE /v1/slide/fact/{id}   — zero a fact's neurons in-place on disk & remove from graph
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Conn = @import("../http/conn.zig").Conn;
 const respond = @import("../http/respond.zig");
 const errors = @import("../http/errors.zig");
 const format = @import("format.zig");
 const mlx_engine = @import("../engines/mlx.zig");
+const GenRequest = @import("../gpu_thread/requests.zig").GenRequest;
+const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 const ModelRegistry = @import("../registry/registry.zig").ModelRegistry;
 const http_server = @import("../http/server.zig");
 const slide_weights = @import("../../sdk/weights/slide.zig");
@@ -19,6 +20,14 @@ const Allocator = std.mem.Allocator;
 
 pub var enabled: bool = false;
 pub var graph_override: ?[]const u8 = null;
+
+// Named request bounds for HTTP learning (widening is offline CLI-only via `mlx-serve slide init`).
+pub const MAX_TEXT_BYTES: usize = 4 * 1024;
+pub const MAX_QUESTIONS: usize = 16;
+pub const MAX_QUESTION_BYTES: usize = 300;
+pub const MAX_LAYERS: usize = 24;
+pub const MAX_STEPS: usize = 60;
+const autograd_transient_headroom: u64 = 2 << 30; // 2 GiB reserve on top of resident weights
 
 var learn_mutex: std.Io.Mutex = .init;
 
@@ -38,6 +47,22 @@ const SseCtx = struct {
     }
 };
 
+const SlideJob = struct {
+    lm: *LoadedModel,
+    req: *const mlx_engine.SlideLearnReq,
+    out: *mlx_engine.SlideLearnOut,
+    err_name: ?[]const u8 = null,
+
+    fn run(ctx_ptr: *anyopaque) void {
+        const self: *SlideJob = @ptrCast(@alignCast(ctx_ptr));
+        self.err_name = mlx_engine.api().slide_learn_loaded(self.lm, self.req, self.out);
+    }
+};
+
+fn slidePeakBytes(lm: *const LoadedModel) u64 {
+    return (lm.bytes_on_disk orelse 0) + autograd_transient_headroom;
+}
+
 fn resolveModelDir(allocator: Allocator, registry: *ModelRegistry, requested: ?[]const u8) !struct { id: []u8, dir: []u8 } {
     registry.mutex.lockUncancelable(registry.io);
     defer registry.mutex.unlock(registry.io);
@@ -49,32 +74,6 @@ fn resolveModelDir(allocator: Allocator, registry: *ModelRegistry, requested: ?[
         .dir = try allocator.dupe(u8, entry.path),
     };
 }
-
-/// POSIX advisory exclusive flock on `<model-dir>/.mlx-slide.lock` (one-teacher folder lock).
-const FolderLock = struct {
-    fd: if (builtin.os.tag != .windows) std.posix.fd_t else void,
-
-    fn acquire(allocator: Allocator, dir: []const u8) !FolderLock {
-        if (comptime builtin.os.tag == .windows) return .{ .fd = {} };
-        const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, pocket_io.lock_file_name }, 0);
-        defer allocator.free(path_z);
-        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
-        if (fd < 0) return error.LockOpenFailed;
-        errdefer _ = std.c.close(fd);
-        const LOCK_EX: c_int = 2;
-        const LOCK_NB: c_int = 4;
-        if (std.c.flock(fd, LOCK_EX | LOCK_NB) != 0) return error.FolderLocked;
-        return .{ .fd = fd };
-    }
-
-    fn release(self: FolderLock) void {
-        if (comptime builtin.os.tag == .windows) return;
-        const LOCK_UN: c_int = 8;
-        _ = std.c.flock(self.fd, LOCK_UN);
-        _ = std.c.close(self.fd);
-    }
-};
-
 pub fn handleLearn(
     allocator: Allocator,
     stream: *Conn,
@@ -105,16 +104,24 @@ pub fn handleLearn(
         try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "'text' must be a non-empty string", 400);
         return;
     }
+    if (text_v.string.len > MAX_TEXT_BYTES) {
+        try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "'text' exceeds MAX_TEXT_BYTES (4096)", 400);
+        return;
+    }
+    if (obj.get("neurons") != null) {
+        try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "widening is an offline CLI step only; run 'mlx-serve slide init <model-dir>' first", 400);
+        return;
+    }
 
     var questions: std.ArrayList([]const u8) = .empty;
     defer questions.deinit(allocator);
     if (obj.get("questions")) |qv| {
-        if (qv != .array or qv.array.items.len > 16) {
+        if (qv != .array or qv.array.items.len > MAX_QUESTIONS) {
             try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "'questions' must be an array of at most 16 strings", 400);
             return;
         }
         for (qv.array.items) |item| {
-            if (item != .string or item.string.len > 300) {
+            if (item != .string or item.string.len > MAX_QUESTION_BYTES) {
                 try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "each question must be a string <= 300 bytes", 400);
                 return;
             }
@@ -123,9 +130,22 @@ pub fn handleLearn(
     }
 
     const req_model: ?[]const u8 = if (obj.get("model")) |mv| (if (mv == .string and mv.string.len > 0) mv.string else null) else null;
-    const neurons: usize = if (obj.get("neurons")) |nv| (if (nv == .integer and nv.integer > 0) @intCast(nv.integer) else slide_weights.default_neurons) else slide_weights.default_neurons;
-    const layers: usize = if (obj.get("layers")) |lv| (if (lv == .integer and lv.integer > 0) @intCast(lv.integer) else 10) else 10;
-    const max_steps: usize = if (obj.get("max_steps")) |sv| (if (sv == .integer and sv.integer > 0) @intCast(sv.integer) else 36) else 36;
+    var layers: usize = 10;
+    if (obj.get("layers")) |lv| {
+        if (lv != .integer or lv.integer < 1 or lv.integer > MAX_LAYERS) {
+            try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "'layers' must be an integer between 1 and 24", 400);
+            return;
+        }
+        layers = @intCast(lv.integer);
+    }
+    var max_steps: usize = 36;
+    if (obj.get("max_steps")) |sv| {
+        if (sv != .integer or sv.integer < 1 or sv.integer > MAX_STEPS) {
+            try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "'max_steps' must be an integer between 1 and 60", 400);
+            return;
+        }
+        max_steps = @intCast(sv.integer);
+    }
 
     const resolved = resolveModelDir(allocator, registry, req_model) catch {
         try errors.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "no target model found in registry", 404);
@@ -134,10 +154,38 @@ pub fn handleLearn(
     defer allocator.free(resolved.id);
     defer allocator.free(resolved.dir);
 
+    // Widening is offline CLI-only: refuse unwidened checkpoints before acquiring locks or GPU memory.
+    {
+        var arena_st = std.heap.ArenaAllocator.init(allocator);
+        defer arena_st.deinit();
+        const st = slide_weights.status(arena_st.allocator(), stream.io, resolved.dir) catch {
+            try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_checkpoint", "could not inspect target checkpoint for Living Weights", 400);
+            return;
+        };
+        if (st.learned_neurons == null) {
+            try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "pocket_not_initialized", "model pocket not initialized; run 'mlx-serve slide init <model-dir>' offline first", 400);
+            return;
+        }
+    }
+
+    const sch = http_server.launch().global_scheduler orelse {
+        try errors.sendErrorResponse(allocator, stream, "503 Service Unavailable", "scheduler_unavailable", "inference scheduler is not running", 503);
+        return;
+    };
+
     learn_mutex.lockUncancelable(stream.io);
     defer learn_mutex.unlock(stream.io);
 
-    const lock = FolderLock.acquire(allocator, resolved.dir) catch |e| {
+    // Load & pin the model via the scheduler first so admission bills its GPU memory, then lock
+    // the checkpoint folder so no concurrent teacher or cold loader can touch it mid-write.
+    const lm = sch.ensureLoaded(resolved.id) catch |e| {
+        try errors.sendEnsureLoadedError(allocator, stream, sch, resolved.id, e);
+        return;
+    };
+    var lm_held = true;
+    defer if (lm_held) sch.release(lm);
+
+    const lock = pocket_io.FolderLock.acquire(allocator, resolved.dir) catch |e| {
         const msg = if (e == error.FolderLocked) "another Living Weights teacher holds this checkpoint folder" else "failed to lock checkpoint folder";
         try errors.sendErrorResponse(allocator, stream, "409 Conflict", "folder_locked", msg, 409);
         return;
@@ -147,9 +195,6 @@ pub fn handleLearn(
     try respond.sendSseHeaders(stream, "slide/learn", respond.SSE_ALLOW_HEADERS_DEFAULT);
     try stream.writeAll("event: learning\ndata: {\"status\":\"started\"}\n\n");
 
-    // Unload from scheduler so the learner has exclusive GPU memory and the next request reloads updated shards.
-    if (http_server.launch().global_scheduler) |sch| sch.unloadModel(resolved.id) catch {};
-
     var sse_ctx: SseCtx = .{ .stream = stream, .gpa = allocator };
     const req: mlx_engine.SlideLearnReq = .{
         .io = stream.io,
@@ -158,18 +203,38 @@ pub fn handleLearn(
         .fact_text = text_v.string,
         .questions = questions.items,
         .graph_path = graph_override,
-        .neurons_on_init = neurons,
+        .allow_auto_init = false,
         .per_fact = layers,
         .max_steps = max_steps,
         .progress_ctx = &sse_ctx,
         .progress_fn = SseCtx.onProgress,
     };
     var out: mlx_engine.SlideLearnOut = .{};
-    if (mlx_engine.api().slide_learn_offline(&req, &out)) |err_name| {
+    var job: SlideJob = .{ .lm = lm, .req = &req, .out = &out };
+    var gen_req: GenRequest = .{
+        .ctx = &job,
+        .run = SlideJob.run,
+        .model = lm,
+        .peak_bytes = slidePeakBytes(lm),
+    };
+    sch.runGeneration(&gen_req) catch |e| {
+        var ebuf: [256]u8 = undefined;
+        const eline = std.fmt.bufPrint(&ebuf, "event: failed\ndata: {{\"error\":\"{s}\"}}\n\ndata: [DONE]\n\n", .{@errorName(e)}) catch "event: failed\ndata: {\"error\":\"scheduler_failed\"}\n\ndata: [DONE]\n\n";
+        try stream.writeAll(eline);
+        return;
+    };
+    if (job.err_name) |err_name| {
         var ebuf: [256]u8 = undefined;
         const eline = std.fmt.bufPrint(&ebuf, "event: failed\ndata: {{\"error\":\"{s}\"}}\n\ndata: [DONE]\n\n", .{err_name}) catch "event: failed\ndata: {\"error\":\"learn_failed\"}\n\ndata: [DONE]\n\n";
         try stream.writeAll(eline);
         return;
+    }
+    // Release our hold and unload while still holding FolderLock so the next request cleanly reloads
+    // the updated shards from disk (and no loader can race with the flush).
+    if (out.saved) {
+        lm_held = false;
+        sch.release(lm);
+        sch.unloadModel(resolved.id) catch {};
     }
     defer {
         if (out.subject.len > 0) allocator.free(out.subject);
@@ -255,7 +320,7 @@ pub fn handleDeleteFact(
     learn_mutex.lockUncancelable(stream.io);
     defer learn_mutex.unlock(stream.io);
 
-    const lock = FolderLock.acquire(allocator, resolved.dir) catch {
+    const lock = pocket_io.FolderLock.acquire(allocator, resolved.dir) catch {
         try errors.sendErrorResponse(allocator, stream, "409 Conflict", "folder_locked", "another Living Weights teacher holds this checkpoint folder", 409);
         return;
     };
@@ -330,8 +395,9 @@ const slide_ui_html =
     \\  document.getElementById('cnt').textContent=facts.length;
     \\  const counts={}; facts.forEach(f=>(f.placements||[]).forEach(p=>counts[p.layer]=(counts[p.layer]||0)+1));
     \\  const layers=Object.keys(counts).map(Number).sort((a,b)=>a-b);
+    \\  const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     \\  document.getElementById('tower').innerHTML=layers.length?layers.map(l=>`<div class="layer hot"><span>L${l}</span><b>${counts[l]}</b></div>`).join(''):'<span class="meta">No active pocket neurons yet.</span>';
-    \\  document.getElementById('facts').innerHTML=facts.length?facts.map(f=>`<div class="fact"><div><div>${f.text}</div><div class="meta">#${f.id} · <b>${f.expected_value||f.subject}</b> · ${(f.placements||[]).length} neurons</div></div><button class="ghost" onclick="del(${f.id})">Delete</button></div>`).join(''):'<span class="meta">No facts learned yet.</span>';
+    \\  document.getElementById('facts').innerHTML=facts.length?facts.map(f=>`<div class="fact"><div><div>${esc(f.text)}</div><div class="meta">#${f.id} · <b>${esc(f.expected_value||f.subject)}</b> · ${(f.placements||[]).length} neurons</div></div><button class="ghost" onclick="del(${f.id})">Delete</button></div>`).join(''):'<span class="meta">No facts learned yet.</span>';
     \\}
     \\async function teach(){
     \\  const text=document.getElementById('txt').value.trim(); if(!text)return;

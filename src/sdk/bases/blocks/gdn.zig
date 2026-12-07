@@ -17,7 +17,6 @@ const compiled = @import("compiled.zig");
 const gdn_decode = @import("../../blocks/gdn/decode.zig");
 const fused = @import("../../blocks/gdn/decode_fused.zig");
 const kernels = @import("../../blocks/gdn/kernels.zig");
-const slide_hook = @import("../../living/hook.zig");
 const gate_mod = @import("../../blocks/gdn/gate.zig");
 const row_exact = @import("row_exact.zig");
 
@@ -211,7 +210,7 @@ fn mix(w: *const Gdn.Weights, c: *Ctx, x: Array) !Array {
 
     // A Hadamard pack, one decode token: prework, recurrence, norm-gate and the out projection's input rotation in two
     // dispatches, the rotation seeded so the projection reads it as rotated.
-    const grad_mode = slide_hook.gradMode();
+    const grad_mode = c.slideGradMode();
     if (!grad_mode) if (w.out.rht) |reg| if (batch == 1 and seq == 1 and !capture and conv != null and ssm != null and geo.kernel == 4 and w.out.signs.ctx != null) fast: {
         var ins = gdnInputs(w, p, conv.?, ssm.?, eps);
         ins.signs = w.out.signs;

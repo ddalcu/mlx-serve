@@ -140,7 +140,7 @@ pub const Moe = struct {
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
-        return mlp(w, c.g, x);
+        return mlpWithHook(w, c.g, x, c.slide_hook);
     }
 };
 
@@ -244,8 +244,7 @@ fn routerLogits(w: *const Moe.Weights, parent: *Graph, x: Array) !Array {
     return parent.keep(try t.matmul(try t.astype(x, .float32), w.router.w));
 }
 
-fn route(w: *const Moe.Weights, g: *Graph, logits_in: Array, fold: ?router_kernel.RouterGate) !Routed {
-    const grad_mode = slide_hook.gradMode();
+fn route(w: *const Moe.Weights, g: *Graph, logits_in: Array, fold: ?router_kernel.RouterGate, grad_mode: bool) !Routed {
     const logits = if (grad_mode) try g.call(mlx.mlx_stop_gradient, .{logits_in}) else logits_in;
     switch (w.route) {
         .logit_bias => |bias| {
@@ -273,16 +272,15 @@ fn route(w: *const Moe.Weights, g: *Graph, logits_in: Array, fold: ?router_kerne
 // ── the MLP ──
 
 /// `act(gate) * up`: SiLU, clamped where the pack clamps.
-fn geglu(w: *const Moe.Weights, parent: *Graph, gate: Array, up: Array) !Array {
-    return swigluAct(w, parent, gate, up, w.limit_out);
+fn geglu(w: *const Moe.Weights, parent: *Graph, gate: Array, up: Array, grad_mode: bool) !Array {
+    return swigluAct(w, parent, gate, up, w.limit_out, grad_mode);
 }
 
 /// `geglu` with a clamp after the SiLU at `limit_out` (0 = the layer's own SwiGLU): the routed experts' at `w.limit_out`,
 /// the shared expert's at `w.shared_limit_out`.
-fn swigluAct(w: *const Moe.Weights, parent: *Graph, gate: Array, up: Array, limit_out: f32) !Array {
+fn swigluAct(w: *const Moe.Weights, parent: *Graph, gate: Array, up: Array, limit_out: f32, grad_mode: bool) !Array {
     const s = parent.s;
     if (limit_out > 0) return parent.adopt(try swigluClampOut(s, gate, up, limit_out));
-    const grad_mode = slide_hook.gradMode();
     if (w.clamp_limit > 0) {
         if (!grad_mode) if (try fused_act.fusedClampedSwiGLU(s, gate, up, w.clamp_limit)) |y| return parent.adopt(y);
         return parent.adopt(try clampedSwiGLU(s, gate, up, w.clamp_limit));
@@ -305,25 +303,30 @@ fn routerFold(w: *const Moe.Weights, x: Array, logits: Array) ?router_kernel.Rou
 }
 
 pub fn mlp(w: *const Moe.Weights, parent: *Graph, x: Array) !Array {
+    return mlpWithHook(w, parent, x, null);
+}
+
+fn mlpWithHook(w: *const Moe.Weights, parent: *Graph, x: Array, hook: ?*const slide_hook.Hook) !Array {
+    const grad_mode = slide_hook.isGradMode(hook);
     var t = parent.scope();
     defer t.deinit();
     const g = &t;
     var r = (try hookRouted(w, g, x)) orelse stock: {
         const logits = try routerLogits(w, g, x);
-        break :stock try route(w, g, logits, routerFold(w, x, logits));
+        break :stock try route(w, g, logits, routerFold(w, x, logits), grad_mode);
     };
-    const shared_down: ?Array = if (r.gate_logit != null) try sharedDown(w, g, &w.shared.?, x, false) else null;
+    const shared_down: ?Array = if (r.gate_logit != null) try sharedDown(w, g, &w.shared.?, x, false, hook) else null;
     try routeWeights(w, g, &r, x);
     if (w.fused) |*f| {
         const xs = ops.shape(x);
         if (xs[0] * xs[1] <= f.rows) if (try f.run(f, w, g.s, x, r.inds, r.scores)) |y| return parent.keep(try g.adopt(y));
     }
     // A decode-lane call's ungated shared expert built first goes to the source as its hoist: the same ops, the same add.
-    const hoist: ?Array = if (hoistsShared(w, rowsOf(x))) try sharedDown(w, g, &w.shared.?, x, false) else null;
-    const y = try routedExperts(w, g, x, r, shared_down, null, hoist);
+    const hoist: ?Array = if (hoistsShared(w, rowsOf(x))) try sharedDown(w, g, &w.shared.?, x, false, hook) else null;
+    const y = try routedExperts(w, g, x, r, shared_down, null, hoist, grad_mode);
     if (y.shared_fused) return parent.keep(y.sum);
     if (hoist) |h| return parent.keep(try g.add(y.sum, h));
-    return parent.keep(try sharedFinish(w, g, x, y.sum, shared_down, r.gate_logit));
+    return parent.keep(try sharedFinish(w, g, x, y.sum, shared_down, r.gate_logit, hook));
 }
 
 /// Whether `mlp` builds a call's shared expert before its routed call and hands it to the streamed source as its hoist
@@ -353,10 +356,10 @@ fn routeWeights(w: *const Moe.Weights, g: *Graph, r: *Routed, x: Array) !void {
 }
 
 /// `sum` plus the shared expert, gated or not, as `mlp` ends; `down` and `logit` where the caller has them already.
-fn sharedFinish(w: *const Moe.Weights, g: *Graph, x: Array, sum: Array, down: ?Array, logit: ?Array) !Array {
+fn sharedFinish(w: *const Moe.Weights, g: *Graph, x: Array, sum: Array, down: ?Array, logit: ?Array, hook: ?*const slide_hook.Hook) !Array {
     const se = w.shared orelse return sum;
-    if (!se.gated()) return g.add(sum, try sharedDown(w, g, &se, x, false));
-    const d = down orelse try sharedDown(w, g, &se, x, false);
+    if (!se.gated()) return g.add(sum, try sharedDown(w, g, &se, x, false, hook));
+    const d = down orelse try sharedDown(w, g, &se, x, false, hook);
     const l = logit orelse try se.gate_logit.forward(g, x);
     return g.add(sum, try g.mul(try g.sigmoid(l), d));
 }
@@ -379,7 +382,7 @@ pub fn mlpRoute(w: *const Moe.Weights, parent: *Graph, x: Array) !SpanRoute {
     var r = (try hookRouted(w, g, x)) orelse stock: {
         const logits = try routerLogits(w, g, x);
         if (routerFold(w, x, logits) != null) return error.MoeSpanRouterFold;
-        break :stock try route(w, g, logits, null);
+        break :stock try route(w, g, logits, null, false);
     };
     if (r.gate_logit != null) return error.MoeSpanGateLogit;
     try routeWeights(w, g, &r, x);
@@ -390,7 +393,7 @@ pub fn mlpRoute(w: *const Moe.Weights, parent: *Graph, x: Array) !SpanRoute {
 pub fn mlpFinish(w: *const Moe.Weights, parent: *Graph, x: Array, sum: Array) !Array {
     var t = parent.scope();
     defer t.deinit();
-    return parent.keep(try sharedFinish(w, &t, x, sum, null, null));
+    return parent.keep(try sharedFinish(w, &t, x, sum, null, null, null));
 }
 
 /// Whether a prompt span of `rows` rows may share one `routedSum` call with other such spans and keep its own call's
@@ -435,13 +438,13 @@ pub fn mlpLastRow(w: *const Moe.Weights, parent: *Graph, x: Array, max_rows: c_i
     defer t.deinit();
     const g = &t;
     // More than one row: `mlp`'s route takes no gate fold.
-    var r = (try hookRouted(w, g, x)) orelse try route(w, g, try routerLogits(w, g, x), null);
+    var r = (try hookRouted(w, g, x)) orelse try route(w, g, try routerLogits(w, g, x), null, false);
     if (r.gate_logit != null) return null;
     if (ops.dtype(r.scores) != ops.dtype(x)) r.scores = try g.astype(r.scores, ops.dtype(x));
     const n = xs[1];
     const last: Routed = .{ .inds = try g.sliceAxis(r.inds, 1, n - 1, n), .scores = try g.sliceAxis(r.scores, 1, n - 1, n) };
     const routed1 = try formatSwiglu(w, &fb, g, try g.sliceAxis(x, 1, n - 1, n), last);
-    const sd = try sharedDown(w, g, &se, x, false);
+    const sd = try sharedDown(w, g, &se, x, false, null);
     return try parent.keep(try g.add(routed1, try g.sliceAxis(sd, 1, n - 1, n)));
 }
 
@@ -460,12 +463,12 @@ pub fn mlpRows(w: *const Moe.Weights, parent: *Graph, x: Array) !Array {
     var t = parent.scope();
     defer t.deinit();
     const g = &t;
-    var r = try route(w, g, try w.router.forwardRows(g, x), null);
+    var r = try route(w, g, try w.router.forwardRows(g, x), null, false);
     if (ops.dtype(r.scores) != ops.dtype(x)) r.scores = try g.astype(r.scores, ops.dtype(x));
     if (w.route_scale.ctx != null) r.scores = try g.mul(r.scores, try g.call(mlx.mlx_take, .{ w.route_scale, r.inds }));
     const sum = try sourceRows(w, st.?, g, x, r);
     const se = w.shared orelse return parent.keep(sum);
-    const down = try sharedDown(w, g, &se, x, true);
+    const down = try sharedDown(w, g, &se, x, true, null);
     if (!se.gated()) return parent.keep(try g.add(sum, down));
     return parent.keep(try g.add(sum, try g.mul(try g.sigmoid(try se.gate_logit.forwardRows(g, x)), down)));
 }
@@ -511,7 +514,7 @@ fn sourceRows(w: *const Moe.Weights, st: *const Streamed, g: *Graph, x: Array, r
 pub fn routedSum(w: *const Moe.Weights, parent: *Graph, x: Array, inds: Array, scores: Array) !Array {
     var t = parent.scope();
     defer t.deinit();
-    return parent.keep((try routedExperts(w, &t, x, .{ .inds = inds, .scores = scores }, null, null, null)).sum);
+    return parent.keep((try routedExperts(w, &t, x, .{ .inds = inds, .scores = scores }, null, null, null, false)).sum);
 }
 
 const Summed = struct { sum: Array, shared_fused: bool };
@@ -519,7 +522,7 @@ const Summed = struct { sum: Array, shared_fused: bool };
 /// The routed experts' sum; `shared_fused` when the kernel added the shared expert (`shared_down`) itself. `slots`: `w`'s
 /// banks hold a streamed call's experts, whose sorted arm runs on the call's slot banks (`sortedSlots`). `hoist`: the
 /// shared expert a streamed source's decode call takes (`hoistsShared`).
-fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_down: ?Array, slots: ?SlotCall, hoist: ?Array) anyerror!Summed {
+fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_down: ?Array, slots: ?SlotCall, hoist: ?Array, grad_mode: bool) anyerror!Summed {
     const xs = ops.shape(x);
     const B = xs[0];
     const S = xs[1];
@@ -538,12 +541,12 @@ fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_d
     const ungated_a4: ?moe_affine4.Ungated = if (B * S != 1) null else ungatedA4(w, gq.bits, gq.group_size);
     const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = r.gate_logit.? } else null else null;
     const cuda_fmt = if (mlx.cudaAvailable()) gather_qmv_rows.moeCudaFormat(B * S, gq.mode, uq.mode, dq.mode, true, false, w.up.expert_scale.ctx != null, w.clamp_limit > 0) else null;
-    if (slide_hook.gradMode()) {
+    if (grad_mode) {
         const inds = try g.call(mlx.mlx_stop_gradient, .{r.inds});
         const x5 = try g.reshape(x, &.{ B, S, 1, 1, D });
         const gate = try g.call(mlx.mlx_squeeze, .{try expertMm(g, x5, &w.gate, .{ .ctx = null }, inds, false)});
         const up = try g.call(mlx.mlx_squeeze, .{try expertMm(g, x5, &w.up, .{ .ctx = null }, inds, false)});
-        const act = try g.expandDims(try geglu(w, g, gate, up), -2);
+        const act = try g.expandDims(try geglu(w, g, gate, up, true), -2);
         out = try g.call(mlx.mlx_squeeze, .{try expertMm(g, act, &w.down, .{ .ctx = null }, inds, false)});
     } else if (w.format_banks) |fb| {
         out = try formatSwiglu(w, &fb, g, x, r);
@@ -583,7 +586,7 @@ fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_d
         const x5 = try g.reshape(x, &.{ B, S, 1, 1, D });
         const gate = try g.call(mlx.mlx_squeeze, .{try expertMm(g, x5, &w.gate, .{ .ctx = null }, r.inds, false)});
         const up = try g.call(mlx.mlx_squeeze, .{try expertMm(g, x5, &w.up, .{ .ctx = null }, r.inds, false)});
-        const act = try g.expandDims(try geglu(w, g, gate, up), -2);
+        const act = try g.expandDims(try geglu(w, g, gate, up, false), -2);
         out = try g.call(mlx.mlx_squeeze, .{try expertMm(g, act, &w.down, .{ .ctx = null }, r.inds, false)});
     }
 
@@ -605,16 +608,17 @@ fn formatSwiglu(w: *const Moe.Weights, fb: *const FormatBanks, g: *Graph, x: Arr
 }
 
 /// The shared expert's rows; `rows`: each row its one-row call's bytes (`Linear.forwardRows`).
-fn sharedDown(w: *const Moe.Weights, parent: *Graph, se: *const SharedExpert, x: Array, rows: bool) !Array {
+fn sharedDown(w: *const Moe.Weights, parent: *Graph, se: *const SharedExpert, x: Array, rows: bool, hook: ?*const slide_hook.Hook) !Array {
+    const grad_mode = slide_hook.isGradMode(hook);
     var t = parent.scope();
     defer t.deinit();
     const g = &t;
     var out = if (!rows)
-        try se.down.forward(g, try swigluAct(w, g, try se.gate.forward(g, x), try se.up.forward(g, x), w.shared_limit_out))
+        try se.down.forward(g, try swigluAct(w, g, try se.gate.forward(g, x), try se.up.forward(g, x), w.shared_limit_out, grad_mode))
     else
-        try se.down.forwardRows(g, try swigluAct(w, g, try se.gate.forwardRows(g, x), try se.up.forwardRows(g, x), w.shared_limit_out));
-    if (slide_hook.current()) |hook| if (hook.inject_fn) |inj| {
-        out = try inj(hook.inject_ctx.?, g, hook.current_layer, x, out);
+        try se.down.forwardRows(g, try swigluAct(w, g, try se.gate.forwardRows(g, x), try se.up.forwardRows(g, x), w.shared_limit_out, grad_mode));
+    if (hook) |h| if (h.inject_fn) |inj| {
+        out = try inj(h.inject_ctx.?, g, h.current_layer, x, out);
     };
     return parent.keep(out);
 }
@@ -758,7 +762,7 @@ fn gatherQmvDecode(w: *const Moe.Weights, g: *Graph, out: *Array, reduced: *bool
         const gate2 = try g.adopt((try gather_qmv.gatherQmv(g.s, x1, w.gate.w, w.gate.s, w.gate.b, ind, gq.bits, gq.group_size, gq.mode, false)) orelse return false);
         const up2 = try g.adopt((try gather_qmv.gatherQmv(g.s, x1, w.up.w, w.up.s, w.up.b, ind, uq.bits, uq.group_size, uq.mode, false)) orelse return false);
         const inter = ops.shape(gate2)[1];
-        const e = try geglu(w, g, try g.reshape(gate2, &.{ K, 1, inter }), try g.reshape(up2, &.{ K, 1, inter }));
+        const e = try geglu(w, g, try g.reshape(gate2, &.{ K, 1, inter }), try g.reshape(up2, &.{ K, 1, inter }), false);
         act = try g.reshape(e, &.{ K, inter });
     }
     const inter = ops.shape(act.?)[1];
@@ -886,7 +890,7 @@ fn sortedDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, gate:
         const gate_y = try scaleExperts(g, try rows2(g, gate3, n), gate.expert_scale, idx);
         const up3 = mapped_up orelse try expertMm(g, x_rep.?, up, none, idx, is_sorted);
         const up_y = try scaleExperts(g, try rows2(g, up3, n), up.expert_scale, idx);
-        break :blk try geglu(w, g, gate_y, up_y);
+        break :blk try geglu(w, g, gate_y, up_y, false);
     };
     return rows2(g, try expertMm(g, try g.expandDims(expert_act, -2), down, .{ .ctx = null }, idx, is_sorted), n);
 }
@@ -1030,7 +1034,7 @@ fn slotArms(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, sl: *const Sl
     wv.down = cb.banks[2];
     wv.bank_views = null;
     wv.streamed = null;
-    const y = try routedExperts(&wv, g, x, .{ .inds = cb.inds, .scores = r.scores, .gate_logit = r.gate_logit }, shared_down, .{ .sl = sl, .n = n }, null);
+    const y = try routedExperts(&wv, g, x, .{ .inds = cb.inds, .scores = r.scores, .gate_logit = r.gate_logit }, shared_down, .{ .sl = sl, .n = n }, null, false);
     return .{ .out = y.sum, .reduced = true, .shared_fused = y.shared_fused };
 }
 

@@ -7,7 +7,6 @@ const ops = @import("../../../mlx/ops.zig");
 const block = @import("../block.zig");
 const add_norm = @import("../../blocks/norms/add_norm.zig");
 const residual_norm = @import("../../blocks/norms/residual_norm.zig");
-const slide_hook = @import("../../living/hook.zig");
 
 const Array = ops.Array;
 const Ctx = block.Ctx;
@@ -41,7 +40,7 @@ pub const ResidualTail = struct {
     pub const Weights = void;
 
     fn fused(c: *const Ctx, h: Array, delta: Array, pre: Array, w_post: Array) !?residual_norm.AddNormResult {
-        if (c.mode != .decode or slide_hook.gradMode()) return null;
+        if (c.mode != .decode or c.slideGradMode()) return null;
         return residual_norm.fusedResidualNorm(c.stream(), h, delta, .{ .w1 = pre, .eps1 = c.shared.post_eps_arr, .w_post = w_post, .eps = c.shared.eps_arr });
     }
 
@@ -72,7 +71,7 @@ pub const AddNorm = struct {
     pub const Weights = void;
 
     fn narrow(c: *const Ctx, h: Array, delta: Array, w: ?Array) !?add_norm.Out {
-        if (slide_hook.gradMode()) return null;
+        if (c.slideGradMode()) return null;
         const nw = w orelse return null;
         if (nw.ctx == null) return null;
         const sh = ops.shape(h);

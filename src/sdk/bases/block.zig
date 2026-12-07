@@ -5,6 +5,7 @@
 const std = @import("std");
 const ops = @import("../../mlx/ops.zig");
 const abi = @import("../../abi/plugin.zig");
+const living_hook = @import("../living/hook.zig");
 
 pub const Array = ops.Array;
 pub const Graph = ops.Graph;
@@ -92,9 +93,14 @@ pub const Ctx = struct {
     offload: ?*const abi.Offload = null,
     /// A verify whose rows form a draft tree (`Forward.tree`); null = a chain.
     tree: ?Tree = null,
+    /// Per-forward Living Weights hook (`Forward.slide_hook`); null = normal inference.
+    slide_hook: ?*living_hook.Hook = null,
 
     pub fn stream(c: *const Ctx) ops.Stream {
         return c.g.s;
+    }
+    pub inline fn slideGradMode(c: *const Ctx) bool {
+        return living_hook.isGradMode(c.slide_hook);
     }
     /// The solo slot's first position.
     pub fn offset(c: *const Ctx) u32 {

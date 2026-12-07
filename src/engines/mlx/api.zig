@@ -71,6 +71,7 @@ pub const table: host.Api = .{
     .install_admission_hooks = @import("admission/admit.zig").installSchedulerHooks,
     .set_gen_yield = setGenYield,
     .slide_learn_offline = @import("slide/runtime.zig").slideLearnOfflineAbi,
+    .slide_learn_loaded = @import("slide/runtime.zig").slideLearnLoadedAbi,
     .slide_delete_fact = @import("slide/runtime.zig").slideDeleteFactAbi,
 };
 

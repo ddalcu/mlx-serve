@@ -1,9 +1,7 @@
-//! Cross-unit hook for Living Weights (shared across host, engine, and plugin bases via `Shared`).
-//! Zero overhead when inactive: `current()` returns null.
+//! Per-forward Living Weights hook carried on `abi.Forward` → `run.Run` → `block.Ctx`.
+//! Never process-global: concurrent requests on other models or slots never observe another forward's hook.
 
-const std = @import("std");
 const ops = @import("../../mlx/ops.zig");
-const shared_util = @import("../util/shared.zig");
 
 pub const Array = ops.Array;
 pub const Graph = ops.Graph;
@@ -15,30 +13,14 @@ pub const Hook = struct {
     /// When non-null, `Decoder.forward` keeps each layer's post-attention-layernorm MLP input
     /// (`mid.normed`) into `capture_mlp_in[layer]` (owned by the forward's graph).
     capture_mlp_in: ?[]Array = null,
-    /// When non-null, called in `Decoder.forward` right after `Seam.end` with the layer index,
     /// Set by `Decoder.forward` before each layer's MLP so `sharedDown` knows which layer is running.
     current_layer: u32 = 0,
-    /// the layer's MLP input (`mid.normed`), and the layer's output residual (`end.h`).
-    /// Returns the updated residual (e.g. `h + gate_scale * act(u · mlp_in) * v`).
+    /// When non-null, called in `Moe.sharedDown` with the layer index, MLP input (`mid.normed`),
+    /// and shared-expert output. Returns the updated output (e.g. `out + act(u · x) * v`).
     inject_ctx: ?*anyopaque = null,
     inject_fn: ?*const fn (ctx: *anyopaque, g: *Graph, layer: u32, mlp_in: Array, h: Array) anyerror!Array = null,
 };
 
-pub const Slot = struct { hook: ?*Hook = null };
-pub const active_shared = shared_util.Shared(Slot, "slide_hook", .{}, @This());
-
-pub inline fn current() ?*Hook {
-    return active_shared.get().hook;
-}
-
-pub inline fn gradMode() bool {
-    const h = current() orelse return false;
-    return h.grad_mode;
-}
-
-pub fn set(h: ?*Hook) ?*Hook {
-    const slot = active_shared.get();
-    const prev = slot.hook;
-    slot.hook = h;
-    return prev;
+pub inline fn isGradMode(h: ?*const Hook) bool {
+    return if (h) |ptr| ptr.grad_mode else false;
 }

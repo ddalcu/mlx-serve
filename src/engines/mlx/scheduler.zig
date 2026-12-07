@@ -35,6 +35,7 @@ const std = @import("std");
 const env = @import("../../env.zig");
 const depth_bounds = @import("spec/mtp_depth_bounds.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const pocket_io = @import("../../sdk/living/pocket_io.zig");
 const ple_gpu = @import("../../plugins/qwen4_exp/ple_gpu.zig");
 const transformer_mod = @import("transformer.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
@@ -846,6 +847,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // re-check state — between the fast-path call and now another
     // caller could have completed the load.
     const entry = try self.registry.resolveEntry(id_or_empty);
+    if (pocket_io.isFolderLocked(self.allocator, entry.path)) return error.FolderLocked;
 
     // CPU-only pre-load: parse config / load tokenizer / load chat
     // config. Cheap (~tens of ms); kept outside the mutex so other

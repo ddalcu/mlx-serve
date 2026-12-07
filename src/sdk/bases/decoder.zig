@@ -9,7 +9,6 @@ const ops = @import("../../mlx/ops.zig");
 const abi = @import("../../abi/plugin.zig");
 const block = @import("block.zig");
 const run_mod = @import("run.zig");
-const slide_hook = @import("../living/hook.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -78,7 +77,7 @@ pub fn Decoder(comptime spec: anytype) type {
             if (@hasDecl(Hooks, "afterEmbed")) h = try Hooks.afterEmbed(&w.extra, &c, h);
             var dt = mlx.DtypeTrace.begin("decoder", h, null);
 
-            const sh = slide_hook.current();
+            const sh = c.slide_hook;
             const has_inject = sh != null and sh.?.inject_fn != null;
             var carried: ?Array = null;
             for (w.layers, 0..) |*L, i| {

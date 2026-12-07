@@ -29,7 +29,6 @@ const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const plugin_driver = @import("../plugin/driver.zig");
 const intree = @import("../plugin/intree.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
-const generate_mod = @import("../generate.zig");
 
 const Allocator = std.mem.Allocator;
 const Array = mlx.mlx_array;
@@ -57,6 +56,7 @@ pub const LearnOpts = struct {
     questions: []const []const u8 = &.{},
     graph_path: ?[]const u8 = null,
     neurons_on_init: usize = slide_weights.default_neurons,
+    allow_auto_init: bool = true,
     per_fact: usize = per_fact_default,
     max_steps: usize = max_value_steps,
     progress_ctx: ?*anyopaque = null,
@@ -152,6 +152,7 @@ pub fn learnFact(
 
     var cfg = try slide_weights.inspectConfig(ca, io, model_dir);
     if (cfg.learned_neurons == null) {
+        if (!opts.allow_auto_init) return error.PocketNotInitialized;
         emitProgress(opts, "widening", 0, 1, "widening shared-expert pockets");
         _ = try slide_weights.init(gpa, io, model_dir, .{ .neurons = opts.neurons_on_init });
         cfg = try slide_weights.inspectConfig(ca, io, model_dir);
@@ -597,7 +598,8 @@ fn buildLesson(
     );
     defer gpa.free(extract_prompt);
 
-    const raw = try generateGreedy(gpa, io, xfm, tok, chat_cfg, extract_prompt, 300);
+    const bound = xfm.plugin orelse return error.PluginRequiredForSlide;
+    const raw = try generateGreedyWithHook(gpa, xfm, bound, tok, chat_cfg, extract_prompt, 300, null);
     defer gpa.free(raw);
 
     var subject: []u8 = &.{};
@@ -690,9 +692,11 @@ fn answerWithFact(
     question: []const u8,
     fallback_val: []const u8,
 ) ![]u8 {
+    _ = io;
     const p = try std.fmt.allocPrint(gpa, "Using this fact: \"{s}\"\nAnswer concisely in one short sentence: {s}", .{ fact_text, question });
     defer gpa.free(p);
-    const ans = try generateGreedy(gpa, io, xfm, tok, chat_cfg, p, 32);
+    const bound = xfm.plugin orelse return error.PluginRequiredForSlide;
+    const ans = try generateGreedyWithHook(gpa, xfm, bound, tok, chat_cfg, p, 32, null);
     const trimmed = std.mem.trim(u8, ans, " \t\r\n");
     if (trimmed.len == 0) {
         gpa.free(ans);
@@ -759,6 +763,7 @@ fn forwardStateless(
     b: *plugin_driver.Bound,
     ids: []const u32,
     want_logits: bool,
+    hook: ?*slide_hook.Hook,
 ) !Array {
     const ids_i32 = try xfm.allocator.alloc(i32, ids.len);
     defer xfm.allocator.free(ids_i32);
@@ -807,6 +812,7 @@ fn forwardStateless(
         .cache_ops = &cache_ops.ops,
         .eval_every = 0,
         .pipeline_every = 0,
+        .slide_hook = if (hook) |hp| @ptrCast(hp) else null,
     };
     var out: abi.ForwardOut = .{};
     intree.enter(&ctx);
@@ -841,11 +847,8 @@ fn tapExamples(
         if (ex.answer_start == 0) continue;
         @memset(captured, .{ .ctx = null });
         var h: slide_hook.Hook = .{ .capture_mlp_in = captured };
-        const prev = slide_hook.set(&h);
-        defer _ = slide_hook.set(prev);
-
         const prompt_ids = ex.ids[0..ex.answer_start];
-        const logits = try forwardStateless(xfm, b, prompt_ids, false);
+        const logits = try forwardStateless(xfm, b, prompt_ids, false, &h);
         if (logits.ctx != null) _ = mlx.mlx_array_free(logits);
 
         const vec = mlx.mlx_vector_array_new();
@@ -975,8 +978,6 @@ fn lossClosure(res_out: *mlx.mlx_vector_array, inputs: mlx.mlx_vector_array, pay
         .inject_ctx = &ic,
         .inject_fn = injectPocket,
     };
-    const prev = slide_hook.set(&h);
-    defer _ = slide_hook.set(prev);
 
     var g = ops.Graph.init(p.xfm.allocator, p.s);
     defer g.deinit();
@@ -986,7 +987,7 @@ fn lossClosure(res_out: *mlx.mlx_vector_array, inputs: mlx.mlx_vector_array, pay
 
     for (p.exs) |ex| {
         if (ex.answer_start == 0 or ex.answer_start >= ex.ids.len) continue;
-        const logits_raw = forwardStateless(p.xfm, p.bound, ex.ids, true) catch return -1;
+        const logits_raw = forwardStateless(p.xfm, p.bound, ex.ids, true, &h) catch return -1;
         const logits = g.adopt(logits_raw) catch return -1;
 
         const sh = ops.shape(logits);
@@ -1035,7 +1036,7 @@ fn lossClosure(res_out: *mlx.mlx_vector_array, inputs: mlx.mlx_vector_array, pay
         var k_cnt: usize = 0;
         for (p.keep_exs) |ex| {
             if (ex.answer_start == 0 or ex.answer_start >= ex.ids.len) continue;
-            const logits_raw = forwardStateless(p.xfm, p.bound, ex.ids, true) catch return -1;
+            const logits_raw = forwardStateless(p.xfm, p.bound, ex.ids, true, &h) catch return -1;
             const logits = g.adopt(logits_raw) catch return -1;
             const sh = ops.shape(logits);
             const start_r: c_int = @intCast(ex.answer_start - 1);
@@ -1325,13 +1326,13 @@ fn verifyRecallAndSteady(
         .inject_ctx = &ic,
         .inject_fn = injectPocket,
     };
-    const prev = slide_hook.set(&h);
-    defer _ = slide_hook.set(prev);
+    _ = io;
+    const bound = xfm.plugin orelse return error.PluginRequiredForSlide;
 
     var held_passed: usize = 0;
     var held_mask: u32 = 0;
     for (held_exs, 0..) |ex, hi| {
-        const reply = try generateGreedy(gpa, io, xfm, tok, chat_cfg, ex.question_text, 32);
+        const reply = try generateGreedyWithHook(gpa, xfm, bound, tok, chat_cfg, ex.question_text, 32, &h);
         defer gpa.free(reply);
         if (containsCaseInsensitive(reply, expected_value)) {
             held_passed += 1;
@@ -1363,7 +1364,7 @@ fn verifyRecallAndSteady(
     var steady_passed: usize = 0;
     for (check_indices.items) |idx| {
         const ex = steady_exs[idx];
-        const reply = try generateGreedy(gpa, io, xfm, tok, chat_cfg, ex.question_text, 24);
+        const reply = try generateGreedyWithHook(gpa, xfm, bound, tok, chat_cfg, ex.question_text, 24, &h);
         defer gpa.free(reply);
         const expect = if (idx < default_steady.len) default_steady[idx].expected_substr else ex.answer_text;
         if (containsCaseInsensitive(reply, expect)) steady_passed += 1;
@@ -1378,36 +1379,105 @@ fn verifyRecallAndSteady(
     };
 }
 
-fn generateGreedy(
+fn generateGreedyWithHook(
     gpa: Allocator,
-    io: std.Io,
     xfm: *Transformer,
+    b: *plugin_driver.Bound,
     tok: *const Tokenizer,
     chat_cfg: *const chat_mod.ChatConfig,
     user_prompt: []const u8,
     max_tokens: u32,
+    hook: ?*slide_hook.Hook,
 ) ![]u8 {
-    try xfm.resetCache();
-    const msgs = [_]chat_mod.Message{
-        .{ .role = "user", .content = user_prompt },
-    };
+    const msgs = [_]chat_mod.Message{.{ .role = "user", .content = user_prompt }};
     const prompt_ids = try chat_mod.formatChat(gpa, tok, &msgs, chat_cfg, null, null, false, null, false);
     defer gpa.free(prompt_ids);
+    if (prompt_ids.len == 0) return try gpa.dupe(u8, "");
 
-    const result = try generate_mod.generate(
-        io,
-        gpa,
-        xfm,
-        tok,
-        prompt_ids,
-        max_tokens,
-        .{ .temperature = 0.0 },
-        xfm.config.eosTokenSlice(),
-        0,
-        0,
-    );
-    defer gpa.free(result.token_ids);
-    return result.text;
+    var kv = try KVCache.init(xfm.allocator, xfm.config.num_hidden_layers);
+    defer kv.deinit();
+    const ssm = try xfm.allocator.alloc(SSMCacheEntry, xfm.config.num_hidden_layers);
+    for (ssm) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+    defer {
+        for (ssm) |*e| {
+            _ = mlx.mlx_array_free(e.conv_state);
+            _ = mlx.mlx_array_free(e.ssm_state);
+        }
+        xfm.allocator.free(ssm);
+    }
+    var seq_off: usize = 0;
+    var ctx = ForwardCtx{ .cache = &kv, .moe_seq_offset = &seq_off, .ssm_entries = ssm, .capture_hidden = null, .vision_embeddings = null };
+    var slot: cache_ops.Slot = .{ .kv = &kv, .ssm = ssm };
+    const handles = [_]abi.Handle{slot.handle()};
+    const slot_ids = [_]u32{0};
+    const eos = xfm.config.eosTokenSlice();
+    const stream = mlx.gpuStream();
+
+    var out_ids: std.ArrayList(u32) = .empty;
+    defer out_ids.deinit(gpa);
+
+    var cur_ids = try gpa.alloc(i32, prompt_ids.len);
+    defer gpa.free(cur_ids);
+    for (prompt_ids, 0..) |t, i| cur_ids[i] = @intCast(t);
+    var pos_val: u32 = 0;
+    var next_tok: i32 = 0;
+    var is_prefill = true;
+
+    for (0..max_tokens) |_| {
+        const rows: usize = if (is_prefill) cur_ids.len else 1;
+        const shape = [_]c_int{ 1, @intCast(rows) };
+        const tok_arr = mlx.mlx_array_new_data(if (is_prefill) cur_ids.ptr else @ptrCast(&next_tok), &shape, 2, .int32);
+        defer _ = mlx.mlx_array_free(tok_arr);
+        const pos = [_]u32{pos_val};
+        const f: abi.Forward = .{
+            .tokens = .{},
+            .mode = if (rows == 1) .decode else .prefill,
+            .logits = .last_row,
+            .want_hidden = false,
+            .rows = @intCast(rows),
+            .ids = .{ .ctx = tok_arr.ctx },
+            .slots = .of(&slot_ids),
+            .positions = .of(&pos),
+            .caches = .of(&handles),
+            .cache_ops = &cache_ops.ops,
+            .eval_every = 0,
+            .pipeline_every = 0,
+            .slide_hook = if (hook) |hp| @ptrCast(hp) else null,
+        };
+        var out: abi.ForwardOut = .{};
+        intree.enter(&ctx);
+        const v = b.table.forward(b.model, &f, &out);
+        intree.leave();
+        if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+        if (!v.isOk()) {
+            if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+            return error.PluginForwardFailed;
+        }
+        const logits: Array = .{ .ctx = out.logits.ctx };
+        defer _ = mlx.mlx_array_free(logits);
+        var arg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(arg);
+        try mlx.check(mlx.mlx_argmax_axis(&arg, logits, -1, false, stream));
+        try mlx.check(mlx.mlx_array_eval(arg));
+        var arg_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(arg_i32);
+        try mlx.check(mlx.mlx_astype(&arg_i32, arg, .int32, stream));
+        try mlx.check(mlx.mlx_array_eval(arg_i32));
+        var tok_i32: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&tok_i32, arg_i32));
+        const tok_u32: u32 = @intCast(tok_i32);
+        var is_eos = false;
+        for (eos) |e| if (tok_u32 == e) {
+            is_eos = true;
+            break;
+        };
+        if (is_eos) break;
+        try out_ids.append(gpa, tok_u32);
+        pos_val += @intCast(rows);
+        next_tok = @intCast(tok_u32);
+        is_prefill = false;
+    }
+    return try tok.decode(gpa, out_ids.items, false);
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────────────────────
