@@ -1,5 +1,5 @@
-//! Kernel contract registrations (Gates 1-5 + wrapper parity) for Inkling 2's NAX wide-prefill Metal kernels:
-//! `pre_nax.metal` and `prep_nax.metal` (`norm_nax.metal` shares `NormEx` in `contract.zig`).
+//! Kernel contract registrations (Gates 1-5 + wrapper parity) for Inkling 2's in-place `pre.metal` and `prep.metal`
+//! kernels (`norm.metal` lives in `contract.zig`).
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -52,17 +52,18 @@ fn softmaxIn(logits: []const f64, out: []f64) void {
     for (out) |*o| o.* /= tot;
 }
 
-// ── 1. pre_nax.metal ──
+// ── 1. pre.metal ──
 
-const pre_nax_launch = metal.Launch{
-    .name = "msv_inkling2_pre_nax",
+const pre_launch = metal.Launch{
+    .name = "msv_inkling2_pre",
     .inputs = &.{ "HIN", "BLK", "QY", "NW0", "NW1", "NW2", "BANK", "BPART", "MQ", "PR" },
     .outputs = &.{ "X", "NORMED", "A", "MSGO", "BOTH" },
-    .source = source("plugins/inkling2/kernels/pre_nax.metal"),
-    // Worst-case TG memory at TG=288 (NSG=9), Q=3, NB=12, NBK=6 (R1=68, R2=7).
-    .tg_bytes = 4 * ((288 / 32) * (68 + 7) + 68 + 7 + 39 + 28),
-    .offline = false,
-    .min_gen = 17,
+    .source = source("plugins/inkling2/kernels/pre.metal"),
+    // Worst-case TG memory at TG=768 (NSG=24), Q=3, NB=12, NBK=6 (R1=68, R2=7) or VEC4 TG=288 with softmax tables.
+    .tg_bytes = 4 * ((768 / 32) * (68 + 7) + 68 + 7 + 39 + 28),
+    .m1 = 384,
+    .m2 = 576,
+    .adapts = true,
 };
 
 fn preOutCount(comptime mult: usize) fn (Shape) usize {
@@ -73,7 +74,7 @@ fn preOutCount(comptime mult: usize) fn (Shape) usize {
     }.f;
 }
 
-fn PreNax(comptime dt: mlx.mlx_dtype, comptime q_cols: usize, comptime msg: bool, comptime write_norm: bool, comptime a_compact: bool) type {
+fn Pre(comptime dt: mlx.mlx_dtype, comptime q_cols: usize, comptime msg: bool, comptime write_norm: bool, comptime a_compact: bool, comptime vec4: bool) type {
     return struct {
         const Self = @This();
         const QC: usize = if (q_cols > 0) q_cols else 1;
@@ -81,7 +82,7 @@ fn PreNax(comptime dt: mlx.mlx_dtype, comptime q_cols: usize, comptime msg: bool
         const NBK: usize = if (msg) 2 else 0;
         const A_OUT: usize = if (a_compact) QC else 3;
         rig: metal.Rig,
-        launch: *const metal.Launch = &pre_nax_launch,
+        launch: *const metal.Launch = &pre_launch,
         arena: std.heap.ArenaAllocator,
         shape: Shape = undefined,
         hin: []f64 = &.{},
@@ -102,10 +103,11 @@ fn PreNax(comptime dt: mlx.mlx_dtype, comptime q_cols: usize, comptime msg: bool
         }
         pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
             if (shape.rows == 0 or shape.k == 0 or (q_cols == 0 and shape.n != 0)) return null;
-            const tg = kernels.vec4StreamTg(@intCast(shape.k)) orelse return null;
             const s = cint(shape.rows);
             const d = cint(shape.k);
-            var geo = metal.Geometry{ .grid = .{ tg, s, 1 }, .tg = .{ tg, 1, 1 } };
+            const tg = if (vec4) (kernels.vec4StreamTg(@intCast(shape.k)) orelse return null) else (kernels.streamGroup(@intCast(shape.k)) orelse return null);
+            const one_tg = vec4 or (s >= 64 and @divExact(d, tg) <= 4);
+            var geo = metal.Geometry{ .grid = .{ if (one_tg) tg else d, s, 1 }, .tg = .{ tg, 1, 1 } };
             if (msg) geo.out(&.{1}, .float32) else geo.out(&.{ cint(J_IN), s, d }, dt);
             if (write_norm) geo.out(&.{ 1, s, d }, .float32) else geo.out(&.{1}, .float32);
             if (msg) {
@@ -123,13 +125,14 @@ fn PreNax(comptime dt: mlx.mlx_dtype, comptime q_cols: usize, comptime msg: bool
             geo.int("NB", cint(shape.n));
             geo.int("MSG", @as(c_int, @intFromBool(msg)));
             geo.int("NBK", cint(NBK));
+            geo.int("ONE_TG", @as(c_int, @intFromBool(one_tg)));
+            geo.int("VEC4", @as(c_int, @intFromBool(vec4)));
             geo.int("WRITE_NORM", @as(c_int, @intFromBool(write_norm)));
             geo.int("A_COMPACT", @as(c_int, @intFromBool(a_compact)));
             return geo;
         }
         pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
             if (self.geometry(shape) == null) return false;
-            if (!@import("../../mlx/device.zig").naxAvailable()) return error.NaxOnly;
             self.shape = shape;
             _ = self.arena.reset(.retain_capacity);
             const al = self.arena.allocator();
@@ -295,7 +298,7 @@ fn PreNax(comptime dt: mlx.mlx_dtype, comptime q_cols: usize, comptime msg: bool
             cfg.hidden_size = @intCast(self.shape.k);
             cfg.rms_norm_eps = NORM_EPS;
             const x = self.args;
-            const o = (try kernels.streamsNax(&g, &cfg, null, x[0], if (self.shape.n > 0) x[1] else null, if (q_cols > 0) x[2] else .{}, .{ x[3], x[4], x[5] }, cint(J_IN), if (msg) .{ .bank = x[6], .partial = x[7], .query = x[8], .gt = dt } else null, write_norm, a_compact)).?;
+            const o = try kernels.streams(&g, &cfg, null, x[0], if (self.shape.n > 0) x[1] else null, if (q_cols > 0) x[2] else .{}, .{ x[3], x[4], x[5] }, cint(J_IN), if (msg) .{ .bank = x[6], .partial = x[7], .query = x[8], .gt = dt } else null, write_norm, a_compact);
             var outs: [5]ops.Array = undefined;
             var n: usize = 0;
             if (!msg) {
@@ -315,17 +318,17 @@ fn PreNax(comptime dt: mlx.mlx_dtype, comptime q_cols: usize, comptime msg: bool
     };
 }
 
-// ── 2. prep_nax.metal ──
+// ── 2. prep.metal ──
 
-const prep_nax_launch = metal.Launch{
-    .name = "msv_inkling2_prep_nax",
-    .inputs = &.{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "PR" },
-    .outputs = &.{ "Q", "GATE", "K", "V", "REL" },
-    .source = source("plugins/inkling2/kernels/prep_nax.metal"),
+const prep_launch = metal.Launch{
+    .name = "msv_inkling2_prep",
+    .inputs = &.{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" },
+    .outputs = &.{ "Q", "GATE", "K", "V", "BIAS", "REL" },
+    .source = source("plugins/inkling2/kernels/prep.metal"),
     .contiguous = false,
     .tg_bytes = 4 * 2 * (PREP_HD / 32),
-    .offline = false,
-    .min_gen = 17,
+    .m1 = 1024,
+    .m2 = 1024,
 };
 
 fn prepQCount(s: Shape) usize {
@@ -338,13 +341,13 @@ fn prepRelCount(s: Shape) usize {
     return s.rows * s.n * 3 * PREP_DREL;
 }
 
-fn PrepNax(comptime dt: mlx.mlx_dtype, comptime dyn: bool, comptime write_gate: bool) type {
+fn Prep(comptime dt: mlx.mlx_dtype, comptime dyn: bool, comptime strip_on: bool, comptime head_major: bool, comptime write_gate: bool) type {
     return struct {
         const Self = @This();
         const QK_CLIP: f32 = 22.627416997969522;
         const REL_CLIP: f32 = 8.0;
         rig: metal.Rig,
-        launch: *const metal.Launch = &prep_nax_launch,
+        launch: *const metal.Launch = &prep_launch,
         arena: std.heap.ArenaAllocator,
         shape: Shape = undefined,
         qp: []f64 = &.{},
@@ -360,7 +363,7 @@ fn PrepNax(comptime dt: mlx.mlx_dtype, comptime dyn: bool, comptime write_gate: 
         qs: []f64 = &.{},
         rs: []f64 = &.{},
         views: [5]mlx.mlx_array = @splat(.{}),
-        args: [13]mlx.mlx_array = undefined,
+        args: [15]mlx.mlx_array = undefined,
 
         fn init(a: std.mem.Allocator) Self {
             return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
@@ -389,15 +392,23 @@ fn PrepNax(comptime dt: mlx.mlx_dtype, comptime dyn: bool, comptime write_gate: 
         pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
             if (shape.rows == 0 or shape.n == 0 or shape.k != PREP_HD) return null;
             const h = shape.n * 3;
-            const rel_blks = (h * PREP_DREL + PREP_HD - 1) / PREP_HD;
-            const nstrips = (shape.rows + @as(usize, @intCast(PREP_STRIP)) - 1) / @as(usize, @intCast(PREP_STRIP));
-            var geo = metal.Geometry{ .grid = .{ cint(nstrips * PREP_HD), cint(h + 2 * shape.n + rel_blks), 1 }, .tg = .{ cint(PREP_HD), 1, 1 } };
-            geo.out(&.{ 1, cint(h), cint(shape.rows), cint(PREP_HD) }, dt);
+            const strip: c_int = if (strip_on) PREP_STRIP else 0;
+            const grid: [3]c_int = if (strip_on) blk: {
+                const rel_blks = (h * PREP_DREL + PREP_HD - 1) / PREP_HD;
+                const nstrips = (shape.rows + @as(usize, @intCast(PREP_STRIP)) - 1) / @as(usize, @intCast(PREP_STRIP));
+                break :blk .{ cint(nstrips * PREP_HD), cint(h + 2 * shape.n + rel_blks), 1 };
+            } else .{ cint(h * PREP_HD + 2 * shape.n * PREP_HD + h * PREP_DREL), cint(shape.rows), 1 };
+            var geo = metal.Geometry{ .grid = grid, .tg = .{ cint(PREP_HD), 1, 1 } };
+            if (head_major)
+                geo.out(&.{ 1, cint(h), cint(shape.rows), cint(PREP_HD) }, dt)
+            else
+                geo.out(&.{ 1, cint(shape.rows), cint(h), cint(PREP_HD) }, dt);
             if (write_gate) geo.out(&.{cint(shape.rows * h * PREP_HD)}, .float32) else geo.out(&.{1}, .float32);
             geo.out(&.{ 1, cint(shape.n), cint(shape.rows), cint(PREP_HD) }, dt);
             geo.out(&.{ 1, cint(shape.n), cint(shape.rows), cint(PREP_HD) }, dt);
+            geo.out(&.{1}, .float32);
             geo.out(&.{ 1, cint(shape.rows), cint(h), cint(PREP_DREL) }, dt);
-            if (!write_gate) geo.unread = 0b00010;
+            geo.unread = 0b010000 | (if (write_gate) @as(u32, 0) else @as(u32, 0b000010));
             geo.dtype("T", dt);
             geo.dtype("WT", dt);
             geo.dtype("S", dt);
@@ -407,13 +418,15 @@ fn PrepNax(comptime dt: mlx.mlx_dtype, comptime dyn: bool, comptime write_gate: 
             geo.int("DREL", cint(PREP_DREL));
             geo.int("KT", cint(KT));
             geo.int("DYN", @as(c_int, @intFromBool(dyn)));
-            geo.int("STRIP", PREP_STRIP);
+            geo.int("WIDE", @as(c_int, 1));
+            geo.int("TREE", @as(c_int, 0));
+            geo.int("STRIP", strip);
+            geo.int("HEAD_MAJOR", @as(c_int, @intFromBool(head_major)));
             geo.int("WRITE_GATE", @as(c_int, @intFromBool(write_gate)));
             return geo;
         }
         pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
             if (self.geometry(shape) == null) return false;
-            if (!@import("../../mlx/device.zig").naxAvailable()) return error.NaxOnly;
             self.shape = shape;
             _ = self.arena.reset(.retain_capacity);
             const al = self.arena.allocator();
@@ -470,6 +483,7 @@ fn PrepNax(comptime dt: mlx.mlx_dtype, comptime dyn: bool, comptime write_gate: 
             const kp_a = try self.sliceCol(3, jb, s, 2 * qd + rdim, 2 * qd + rdim + cdim);
             const vp_a = try self.sliceCol(4, jb, s, 2 * qd + rdim + cdim, 2 * qd + rdim + 2 * cdim);
             const wsh: []const c_int = if (dyn) &.{ cint(KT), cint(cdim) } else &.{ cint(cdim), cint(KT), 1 };
+            const rj_zeros: [PREP_DREL * 16]f64 = @splat(0);
             self.args = .{
                 qp_a, gp_a, rp_a, kp_a, vp_a,
                 if (dyn) try self.rig.input(dt, &.{ 1, cint(s), cint(hkv * KT) }, self.kdy) else kp_a,
@@ -479,7 +493,9 @@ fn PrepNax(comptime dt: mlx.mlx_dtype, comptime dyn: bool, comptime write_gate: 
                 try self.rig.input(dt, wsh, self.vw),
                 try self.rig.input(dt, &.{ cint(h), cint(PREP_HD) }, self.qs),
                 try self.rig.input(dt, &.{ cint(h), cint(PREP_DREL) }, self.rs),
+                try self.rig.input(.float32, &.{ cint(PREP_DREL), 16 }, &rj_zeros),
                 try self.rig.input(.float32, &.{6}, &.{ @as(f64, QK_CLIP), @as(f64, REL_CLIP), @as(f64, NORM_EPS), 1.0, @as(f64, cs), 0.0 }),
+                try self.rig.input(.int32, &.{1}, &.{0}),
             };
             return true;
         }
@@ -511,7 +527,7 @@ fn PrepNax(comptime dt: mlx.mlx_dtype, comptime dyn: bool, comptime write_gate: 
                 }
                 const f = @min(@as(f64, QK_CLIP) / (@sqrt(sumAcc(&sq, acc, order)) + 1e-6), 1.0);
                 for (0..PREP_HD) |d| {
-                    const qi = (hi * s + r) * PREP_HD + d;
+                    const qi = if (head_major) (hi * s + r) * PREP_HD + d else (r * h + hi) * PREP_HD + d;
                     want[qi] = sc[d] * f;
                     if (mag) |m| m[qi] = @abs(want[qi]);
                     if (write_gate) {
@@ -595,10 +611,11 @@ fn PrepNax(comptime dt: mlx.mlx_dtype, comptime dyn: bool, comptime write_gate: 
             L.global = write_gate;
             L.q_scale = x[10];
             L.rel_scale = x[11];
+            L.rel_proj_rev = x[12];
             L.k_conv = if (dyn) .{ .dynamic = .{ .static = x[8], .proj = .{} } } else .{ .static = x[8] };
             L.v_conv = if (dyn) .{ .dynamic = .{ .static = x[9], .proj = .{} } } else .{ .static = x[9] };
             const proj = [6]ops.Array{ x[0], x[1], x[2], x[0], x[3], x[4] };
-            const p = (try kernels.prepNax(&g, &L, &cfg, null, &proj, if (dyn) .{ x[5], x[6] } else null, x[7], 1.0)).?;
+            const p = (try kernels.prepWithConsts(&g, &L, &cfg, null, &proj, if (dyn) .{ x[5], x[6] } else null, x[7], 1.0, 0, null, head_major)).?;
             return if (write_gate) self.rig.bytesOf(&.{ p.q, p.gate, p.k, p.v, p.rel }) else self.rig.bytesOf(&.{ p.q, p.k, p.v, p.rel });
         }
     };
@@ -607,28 +624,40 @@ fn PrepNax(comptime dt: mlx.mlx_dtype, comptime dyn: bool, comptime write_gate: 
 // ── registration & wrapper parity ──
 
 const pre_cases = .{
-    .{ mlx.mlx_dtype.bfloat16, 0, false, true, false, "MSG=0 Q=0 bound" },
-    .{ mlx.mlx_dtype.bfloat16, 1, false, false, false, "MSG=0 Q=1" },
-    .{ mlx.mlx_dtype.bfloat16, 1, false, true, false, "MSG=0 Q=1 bound" },
-    .{ mlx.mlx_dtype.float16, 1, false, false, false, "MSG=0 Q=1" },
-    .{ mlx.mlx_dtype.float32, 1, false, false, false, "MSG=0 Q=1" },
-    .{ mlx.mlx_dtype.bfloat16, 3, false, false, false, "MSG=0 Q=3" },
-    .{ mlx.mlx_dtype.bfloat16, 3, false, true, false, "MSG=0 Q=3 bound" },
-    .{ mlx.mlx_dtype.bfloat16, 1, true, false, true, "MSG=1 Q=1 compact A" },
-    .{ mlx.mlx_dtype.bfloat16, 1, true, true, true, "MSG=1 Q=1 bound compact A" },
-    .{ mlx.mlx_dtype.float16, 1, true, false, true, "MSG=1 Q=1 compact A" },
-    .{ mlx.mlx_dtype.bfloat16, 3, true, false, true, "MSG=1 Q=3 compact A" },
-    .{ mlx.mlx_dtype.bfloat16, 3, true, true, true, "MSG=1 Q=3 bound compact A" },
-    .{ mlx.mlx_dtype.bfloat16, 1, true, false, false, "MSG=1 Q=1 full A" },
+    // Scalar VEC4=0 paths (ONE_TG=0 at 1 row, ONE_TG=1 at 64 rows).
+    .{ mlx.mlx_dtype.bfloat16, 1, false, true, false, false, "scalar MSG=0 Q=1 bound" },
+    .{ mlx.mlx_dtype.bfloat16, 1, true, false, false, false, "scalar MSG=1 Q=1" },
+    // Vectorized VEC4=1 paths across every shipped flag combination.
+    .{ mlx.mlx_dtype.bfloat16, 0, false, true, false, true, "vec4 MSG=0 Q=0 bound" },
+    .{ mlx.mlx_dtype.bfloat16, 1, false, false, false, true, "vec4 MSG=0 Q=1" },
+    .{ mlx.mlx_dtype.bfloat16, 1, false, true, false, true, "vec4 MSG=0 Q=1 bound" },
+    .{ mlx.mlx_dtype.float16, 1, false, false, false, true, "vec4 MSG=0 Q=1" },
+    .{ mlx.mlx_dtype.float32, 1, false, false, false, true, "vec4 MSG=0 Q=1" },
+    .{ mlx.mlx_dtype.bfloat16, 3, false, false, false, true, "vec4 MSG=0 Q=3" },
+    .{ mlx.mlx_dtype.bfloat16, 3, false, true, false, true, "vec4 MSG=0 Q=3 bound" },
+    .{ mlx.mlx_dtype.bfloat16, 1, true, false, true, true, "vec4 MSG=1 Q=1 compact A" },
+    .{ mlx.mlx_dtype.bfloat16, 1, true, true, true, true, "vec4 MSG=1 Q=1 bound compact A" },
+    .{ mlx.mlx_dtype.float16, 1, true, false, true, true, "vec4 MSG=1 Q=1 compact A" },
+    .{ mlx.mlx_dtype.bfloat16, 3, true, false, true, true, "vec4 MSG=1 Q=3 compact A" },
+    .{ mlx.mlx_dtype.bfloat16, 3, true, true, true, true, "vec4 MSG=1 Q=3 bound compact A" },
+    .{ mlx.mlx_dtype.bfloat16, 1, true, false, false, true, "vec4 MSG=1 Q=1 full A" },
 };
 const prep_cases = .{
-    .{ mlx.mlx_dtype.bfloat16, false, false, "static, raw gate" },
-    .{ mlx.mlx_dtype.float16, false, false, "static, raw gate" },
-    .{ mlx.mlx_dtype.bfloat16, false, true, "static, write gate" },
-    .{ mlx.mlx_dtype.float16, false, true, "static, write gate" },
-    .{ mlx.mlx_dtype.bfloat16, true, true, "dynamic, write gate" },
-    .{ mlx.mlx_dtype.float16, true, true, "dynamic, write gate" },
-    .{ mlx.mlx_dtype.bfloat16, true, false, "dynamic, raw gate" },
+    // STRIP=0 (verify/small rows with SIMD-group norm reductions).
+    .{ mlx.mlx_dtype.bfloat16, false, false, false, true, "unstripped static" },
+    .{ mlx.mlx_dtype.bfloat16, true, false, false, true, "unstripped dynamic" },
+    // STRIP=32, HEAD_MAJOR=0 (all GPUs including M1-M4).
+    .{ mlx.mlx_dtype.bfloat16, false, true, false, true, "strip static" },
+    .{ mlx.mlx_dtype.bfloat16, true, true, false, true, "strip dynamic" },
+    .{ mlx.mlx_dtype.float32, false, true, false, true, "strip static" },
+    // STRIP=32, HEAD_MAJOR=1 (paired with relattn_nax GATED=1/2).
+    .{ mlx.mlx_dtype.bfloat16, false, true, true, false, "strip head-major static, raw gate" },
+    .{ mlx.mlx_dtype.float16, false, true, true, false, "strip head-major static, raw gate" },
+    .{ mlx.mlx_dtype.bfloat16, false, true, true, true, "strip head-major static, write gate" },
+    .{ mlx.mlx_dtype.float16, false, true, true, true, "strip head-major static, write gate" },
+    .{ mlx.mlx_dtype.bfloat16, true, true, true, true, "strip head-major dynamic, write gate" },
+    .{ mlx.mlx_dtype.float16, true, true, true, true, "strip head-major dynamic, write gate" },
+    .{ mlx.mlx_dtype.bfloat16, true, true, true, false, "strip head-major dynamic, raw gate" },
 };
 
 pub fn register(set: *kc.Set) !void {
@@ -645,39 +674,39 @@ pub fn register(set: *kc.Set) !void {
             &.{ .{ .elem = .f32, .count = preOutCount(1) }, .{ .elem = .f32, .count = preOutCount(a_out) }, .{ .elem = .f32, .count = preOutCount(4) }, .{ .elem = el, .count = preOutCount(6) } }
         else
             &.{ .{ .elem = .f32, .count = preOutCount(a_out) }, .{ .elem = .f32, .count = preOutCount(4) }, .{ .elem = el, .count = preOutCount(6) } };
-        const served: []const Shape = if (c[1] == 0)
+        const served: []const Shape = if (!c[5])
+            &.{ .{ .rows = 1, .n = 2, .k = 2304 }, .{ .rows = 64, .n = 2, .k = 2304 } }
+        else if (c[1] == 0)
             &.{ .{ .rows = 65, .n = 0, .k = 2304 }, .{ .rows = 70, .n = 0, .k = 256 } }
         else
             &.{ .{ .rows = 65, .n = 2, .k = 2304 }, .{ .rows = 70, .n = 0, .k = 256 } };
-        try set.add(PreNax(c[0], c[1], c[2], c[3], c[4]), .init(set.a), .{
-            .name = "inkling2 pre_nax " ++ comptime dtTag(c[0]) ++ " (" ++ c[5] ++ ")",
+        try set.add(Pre(c[0], c[1], c[2], c[3], c[4], c[5]), .init(set.a), .{
+            .name = "inkling2 pre " ++ comptime dtTag(c[0]) ++ " (" ++ c[6] ++ ")",
             .accum = .f32,
             .depth = rowLen,
             .ops = 32,
             .out = el,
             .outs = outs,
-            .nax = true,
             .served = served,
             .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "softmax exp leaves no sum exact: stress checks fp32 sums within float64 bound" },
         }, null);
     }
     inline for (prep_cases) |c| {
         const el = comptime parent.elemOf(c[0]);
-        const outs: []const spec.Part = comptime if (c[2])
+        const outs: []const spec.Part = comptime if (c[4])
             &.{ .{ .elem = el, .count = prepQCount }, .{ .elem = .f32, .count = prepQCount }, .{ .elem = el, .count = prepKvCount }, .{ .elem = el, .count = prepKvCount }, .{ .elem = el, .count = prepRelCount } }
         else
             &.{ .{ .elem = el, .count = prepQCount }, .{ .elem = el, .count = prepKvCount }, .{ .elem = el, .count = prepKvCount }, .{ .elem = el, .count = prepRelCount } };
-        try set.add(PrepNax(c[0], c[1], c[2]), .init(set.a), .{
-            .name = "inkling2 prep_nax " ++ comptime dtTag(c[0]) ++ " (" ++ c[3] ++ ")",
+        try set.add(Prep(c[0], c[1], c[2], c[3], c[4]), .init(set.a), .{
+            .name = "inkling2 prep " ++ comptime dtTag(c[0]) ++ " (" ++ c[5] ++ ")",
             .accum = .f32,
             .depth = rowLen,
             .ops = 16,
             .mids = 3,
             .out = el,
             .outs = outs,
-            .nax = true,
-            .tiles = .{ .{ .size = 32, .min = 1 }, .{}, .{} },
-            .served = &.{ .{ .rows = 40, .n = 2, .k = PREP_HD }, .{ .rows = 70, .n = 8, .k = PREP_HD } },
+            .tiles = if (c[2]) .{ .{ .size = 32, .min = 1 }, .{}, .{} } else .{ .{}, .{}, .{} },
+            .served = if (c[2]) &.{ .{ .rows = 40, .n = 2, .k = PREP_HD }, .{ .rows = 70, .n = 8, .k = PREP_HD } } else &.{ .{ .rows = 7, .n = 2, .k = PREP_HD }, .{ .rows = 32, .n = 8, .k = PREP_HD } },
             .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "conv and norm clip leave no sum exact: stress checks fp32 sums within float64 bound" },
         }, null);
     }
@@ -695,14 +724,14 @@ fn checkOne(comptime T: type, a: std.mem.Allocator, k: kc.gates.Kernel) !void {
 }
 
 pub fn checkWrappers(a: std.mem.Allocator, items: []const kc.gates.Kernel) !void {
-    if (!@import("../../mlx/device.zig").naxAvailable()) return;
+    const nax = @import("../../mlx/device.zig").naxAvailable();
     var at: usize = 0;
     inline for (pre_cases) |c| {
-        try checkOne(PreNax(c[0], c[1], c[2], c[3], c[4]), a, items[at]);
+        try checkOne(Pre(c[0], c[1], c[2], c[3], c[4], c[5]), a, items[at]);
         at += 1;
     }
     inline for (prep_cases) |c| {
-        try checkOne(PrepNax(c[0], c[1], c[2]), a, items[at]);
+        if (!c[3] or nax) try checkOne(Prep(c[0], c[1], c[2], c[3], c[4]), a, items[at]);
         at += 1;
     }
     try std.testing.expectEqual(items.len, at);

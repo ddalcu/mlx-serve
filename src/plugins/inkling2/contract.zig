@@ -4277,7 +4277,7 @@ fn routerDepth(shape: Shape) usize {
     return shape.k;
 }
 
-const norm_launch = metal.Launch{ .name = "msv_inkling2_norm", .inputs = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR", "A", "MS", "F", "G" }, .outputs = &.{ "X", "SCORES" }, .source = source("plugins/inkling2/kernels/norm.metal"), .tg_bytes = 4 * (768 / 32) * 3, .m1 = 1024, .m2 = 1024, .adapts = true };
+const norm_launch = metal.Launch{ .name = "msv_inkling2_norm", .inputs = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR", "A", "MS", "F", "G" }, .outputs = &.{ "X", "SCORES" }, .source = source("plugins/inkling2/kernels/norm.metal"), .tg_bytes = 4 * ((768 / 32) * 3 + 3), .m1 = 1024, .m2 = 1024, .adapts = true };
 
 /// The model's norm epsilon, as the kernel reads it.
 const NORM_EPS: f32 = 1e-6;
@@ -4290,29 +4290,18 @@ fn sum64(x: []const f64) f64 {
 
 /// The visit's weighted RMS norms (`kernels.norm` and `kernels.normGated`): a later pass's three attention inputs, or
 /// the MLP input (with the router's scores over it when `routed`), optionally fusing the message gate (`gated_in`).
-const norm_nax_launch = metal.Launch{
-    .name = "msv_inkling2_norm_nax",
-    .inputs = &.{ "A", "MS", "F", "G", "NW0", "NW1", "NW2", "PR" },
-    .outputs = &.{"X"},
-    .source = source("plugins/inkling2/kernels/norm_nax.metal"),
-    .tg_bytes = 4 * ((576 / 32) * 3 + 3),
-    .offline = false,
-    .min_gen = 17,
-};
-
 fn Norm(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime gated_in: bool, comptime streams: usize) type {
     return NormEx(dt, routed, gated_in, streams, false, false);
 }
 
-/// Weighted RMS norm over `streams` rows: `norm.metal` (`nax = false`) or `norm_nax.metal` (`nax = true`, float4 +
-/// optional broadcast `compact_a`).
-fn NormEx(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime gated_in: bool, comptime streams: usize, comptime nax: bool, comptime compact_a: bool) type {
+/// Weighted RMS norm over `streams` rows (`norm.metal`), with optional `vec4` float4 path and broadcast `compact_a`.
+fn NormEx(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime gated_in: bool, comptime streams: usize, comptime vec4: bool, comptime compact_a: bool) type {
     return struct {
         const Self = @This();
         const J: usize = streams;
         const E: usize = if (routed) EXPERTS else 0;
         rig: metal.Rig,
-        launch: *const metal.Launch = if (nax) &norm_nax_launch else &norm_launch,
+        launch: *const metal.Launch = &norm_launch,
         arena: std.heap.ArenaAllocator,
         shape: Shape = undefined,
         /// `y` `[J, S, D]` (or `a`, `ms`, `f`, `g` when `gated_in`), `nw` `[D]` each, `rt` `[E, D]`.
@@ -4323,7 +4312,7 @@ fn NormEx(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime gated_in: 
         g_buf: []f64 = &.{},
         nw: [3][]f64 = undefined,
         rt: []f64 = &.{},
-        args: [if (nax) 8 else 10]mlx.mlx_array = undefined,
+        args: [10]mlx.mlx_array = undefined,
 
         fn init(al: std.mem.Allocator) Self {
             return .{ .rig = metal.Rig.init(al), .arena = .init(al) };
@@ -4337,14 +4326,20 @@ fn NormEx(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime gated_in: 
         pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
             if (shape.rows == 0 or shape.n != J or shape.k == 0) return null;
             const d: c_int = @intCast(shape.k);
-            if (nax) {
-                const tg = kernels.vec4StreamTgCap(@intCast(shape.k), 576) orelse return null;
+            if (vec4) {
+                const tg = kernels.vec4NormTg(@intCast(shape.k)) orelse return null;
                 var geo = metal.Geometry{ .grid = .{ tg, @intCast(shape.rows), 1 }, .tg = .{ tg, 1, 1 } };
                 geo.out(&.{ @intCast(J), @intCast(shape.rows), d }, dt);
+                geo.out(&.{1}, .float32);
+                geo.unread = 0b10;
                 geo.dtype("T", dt);
                 geo.int("TG", tg);
                 geo.int("D", d);
                 geo.int("J", @as(c_int, J));
+                geo.int("E", @as(c_int, 0));
+                geo.int("ONE_TG", @as(c_int, 1));
+                geo.int("GATED", @as(c_int, 1));
+                geo.int("VEC4", @as(c_int, 1));
                 return geo;
             }
             const tg = kernels.streamGroup(@intCast(shape.k)) orelse return null;
@@ -4366,12 +4361,12 @@ fn NormEx(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime gated_in: 
             geo.int("E", @as(c_int, E));
             geo.int("ONE_TG", @as(c_int, @intFromBool(one_tg)));
             geo.int("GATED", @as(c_int, @intFromBool(gated_in)));
+            geo.int("VEC4", @as(c_int, 0));
             return geo;
         }
 
         pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
             if (self.geometry(shape) == null) return false;
-            if (nax and !@import("../../mlx/device.zig").naxAvailable()) return error.NaxOnly;
             self.shape = shape;
             _ = self.arena.reset(.retain_capacity);
             const al = self.arena.allocator();
@@ -4424,10 +4419,7 @@ fn NormEx(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime gated_in: 
                 const ms_in = try self.rig.input(.float32, &.{ @intCast(J), s, dd }, self.ms_buf);
                 const f_in = try self.rig.input(.float32, &.{ @intCast(J), s, dd }, self.f_buf);
                 const g_in = try self.rig.input(.float32, &.{ @intCast(J), s, dd }, self.g_buf);
-                self.args = if (nax)
-                    .{ a_in, ms_in, f_in, g_in, nw0, nw1, nw2, eps }
-                else
-                    .{ a_in, nw0, nw1, nw2, a_in, eps, a_in, ms_in, f_in, g_in };
+                self.args = .{ a_in, nw0, nw1, nw2, a_in, eps, a_in, ms_in, f_in, g_in };
             } else {
                 const y = try self.rig.input(.float32, &.{ @intCast(J), s, dd }, self.y);
                 self.args = .{ y, nw0, nw1, nw2, if (routed) try self.rig.input(.float32, &.{ @intCast(E), dd }, self.rt) else y, eps, y, y, y, y };
@@ -4509,10 +4501,6 @@ fn NormEx(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime gated_in: 
             cfg.num_experts = @intCast(EXPERTS);
             cfg.rms_norm_eps = NORM_EPS;
             const x = self.args;
-            if (nax) {
-                const o = (try kernels.normGatedNax(&g, &cfg, null, x[0], x[1], x[2], x[3], .{ x[4], x[5], x[6] }, @intCast(J), dt)).?;
-                return self.rig.bytesOf(&.{o});
-            }
             if (gated_in) {
                 const o = try kernels.normGated(&g, &cfg, null, x[6], x[7], x[8], x[9], .{ x[1], x[2], x[3] }, @intCast(J), dt);
                 return self.rig.bytesOf(&.{o});
@@ -5352,7 +5340,7 @@ pub fn register(set: *kc.Set) !void {
             .depth = rowLength,
             .ops = 14,
             .out = elemOf(dt),
-            .served = &.{ .{ .rows = 64, .n = 3, .k = 2304 }, .{ .rows = 512, .n = 3, .k = 2304 } },
+            .served = &.{ .{ .rows = 32, .n = 3, .k = 2304 }, .{ .rows = 64, .n = 3, .k = 2304 } },
             .sums = .{ .f16 = 32, .bf16 = 0, .why = "positive squares: a pairwise bf16 sum stays near the output's rounding" },
         }, null);
         try set.add(Norm(dt, false, true, 1), .init(set.a), .{
@@ -5365,6 +5353,15 @@ pub fn register(set: *kc.Set) !void {
             .sums = .{ .f16 = 32, .bf16 = 0, .why = "positive squares: a pairwise bf16 sum stays near the output's rounding" },
         }, null);
     }
+    try set.add(NormEx(.bfloat16, false, true, 3, false, true), .init(set.a), .{
+        .name = "inkling2 norm gated bf16 (three streams, compact A)",
+        .accum = .f32,
+        .depth = rowLength,
+        .ops = 14,
+        .out = .bf16,
+        .served = &.{ .{ .rows = 32, .n = 3, .k = 2304 }, .{ .rows = 64, .n = 3, .k = 2304 } },
+        .sums = .{ .f16 = 32, .bf16 = 0, .why = "positive squares: a pairwise bf16 sum stays near the output's rounding" },
+    }, null);
     inline for (.{
         .{ mlx.mlx_dtype.bfloat16, true, "bf16 (compact A)" },
         .{ mlx.mlx_dtype.bfloat16, false, "bf16 (full A)" },
@@ -5372,13 +5369,12 @@ pub fn register(set: *kc.Set) !void {
         .{ mlx.mlx_dtype.float32, false, "f32 (full A)" },
     }) |c| {
         try set.add(NormEx(c[0], false, true, 3, true, c[1]), .init(set.a), .{
-            .name = "inkling2 norm_nax " ++ c[2],
+            .name = "inkling2 norm vec4 " ++ c[2],
             .accum = .f32,
             .depth = rowLength,
             .ops = 14,
             .out = elemOf(c[0]),
-            .nax = true,
-            .served = &.{ .{ .rows = 65, .n = 3, .k = 2304 }, .{ .rows = 128, .n = 3, .k = 256 } },
+            .served = &.{ .{ .rows = 65, .n = 3, .k = 2304 }, .{ .rows = 512, .n = 3, .k = 2304 }, .{ .rows = 128, .n = 3, .k = 256 } },
             .sums = .{ .f16 = 32, .bf16 = 0, .why = "positive squares: a pairwise bf16 sum stays near the output's rounding" },
         }, null);
     }
@@ -5562,7 +5558,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
     };
-    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2, false, .float32), MarkovFoldBatch(4, false, .float32), MarkovFoldBatch(9, false, .float32), MarkovFoldBatch(2, true, .bfloat16), MarkovFoldBatch(4, true, .bfloat16), MarkovFoldBatch(6, true, .bfloat16), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false, false, 3), Norm(.bfloat16, true, false, 1), Norm(.bfloat16, false, true, 3), Norm(.bfloat16, false, true, 1), Norm(.float32, false, false, 3), Norm(.float32, true, false, 1), Norm(.float32, false, true, 3), Norm(.float32, false, true, 1), NormEx(.bfloat16, false, true, 3, true, true), NormEx(.bfloat16, false, true, 3, true, false), NormEx(.float16, false, true, 3, true, true), NormEx(.float32, false, true, 3, true, false) }) |T| {
+    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2, false, .float32), MarkovFoldBatch(4, false, .float32), MarkovFoldBatch(9, false, .float32), MarkovFoldBatch(2, true, .bfloat16), MarkovFoldBatch(4, true, .bfloat16), MarkovFoldBatch(6, true, .bfloat16), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false, false, 3), Norm(.bfloat16, true, false, 1), Norm(.bfloat16, false, true, 3), Norm(.bfloat16, false, true, 1), Norm(.float32, false, false, 3), Norm(.float32, true, false, 1), Norm(.float32, false, true, 3), Norm(.float32, false, true, 1), NormEx(.bfloat16, false, true, 3, false, true), NormEx(.bfloat16, false, true, 3, true, true), NormEx(.bfloat16, false, true, 3, true, false), NormEx(.float16, false, true, 3, true, true), NormEx(.float32, false, true, 3, true, false) }) |T| {
         const k = set.kernels.items[at];
         at += 1;
         // Off NAX the tensor-unit and NAX kernels are not dispatched.
@@ -5642,7 +5638,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
         }
     };
     var vend = mend;
-    while (vend < set.kernels.items.len and !std.mem.startsWith(u8, set.kernels.items[vend].spec.name, "inkling2 pre_nax")) vend += 1;
+    while (vend < set.kernels.items.len and !std.mem.startsWith(u8, set.kernels.items[vend].spec.name, "inkling2 pre ")) vend += 1;
     try vision_contract.checkWrappers(a, set.kernels.items[mend..vend]);
     try prefill_contract.checkWrappers(a, set.kernels.items[vend..]);
 }
