@@ -1015,9 +1015,12 @@ pub const Prefetch = struct {
 /// The most rows read a row a GCD work item (`Table.read`).
 const GCD_ROWS = 512;
 
+/// Below this length the 2048-bucket histogram passes cost more than `std.mem.sort`.
+const RADIX_MIN_LEN: usize = 512;
+
 /// 11-bit LSD radix sort ascending on the upper bits starting at `start_shift` (stable for lower bits).
 fn radixSortAsc(comptime T: type, comptime start_shift: u7, gpa: std.mem.Allocator, items: []T) void {
-    if (items.len < 256) return std.mem.sort(T, items, {}, std.sort.asc(T));
+    if (items.len < RADIX_MIN_LEN) return std.mem.sort(T, items, {}, std.sort.asc(T));
     const buf = gpa.alloc(T, items.len) catch return std.mem.sort(T, items, {}, std.sort.asc(T));
     defer gpa.free(buf);
     const bits = 11;
@@ -1578,13 +1581,16 @@ test "dsv41 engram: 11-bit LSD radix sort matches std.mem.sort across edge cases
         try testing.expectEqualSlices(u32, want, got);
     }
 
-    const got64 = try gpa.alloc(u64, 1024);
-    defer gpa.free(got64);
-    const want64 = try gpa.alloc(u64, 1024);
-    defer gpa.free(want64);
-    for (got64, 0..) |*v, i| v.* = (@as(u64, rng.int(u32) & 0x8000_00ff) << 32) | i;
-    @memcpy(want64, got64);
-    radixSortAsc(u64, 32, gpa, got64);
-    std.mem.sort(u64, want64, {}, std.sort.asc(u64));
-    try testing.expectEqualSlices(u64, want64, got64);
+    // Cover both sides of the radix cutover (`RADIX_MIN_LEN - 1` fallback and `RADIX_MIN_LEN` radix).
+    for ([_]usize{ RADIX_MIN_LEN - 1, RADIX_MIN_LEN, 1024 }) |n| {
+        const got64 = try gpa.alloc(u64, n);
+        defer gpa.free(got64);
+        const want64 = try gpa.alloc(u64, n);
+        defer gpa.free(want64);
+        for (got64, 0..) |*v, i| v.* = (@as(u64, rng.int(u32) & 0x8000_00ff) << 32) | i;
+        @memcpy(want64, got64);
+        radixSortAsc(u64, 32, gpa, got64);
+        std.mem.sort(u64, want64, {}, std.sort.asc(u64));
+        try testing.expectEqualSlices(u64, want64, got64);
+    }
 }

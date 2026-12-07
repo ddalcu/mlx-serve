@@ -4955,10 +4955,21 @@ fn engramCst(sc: *Scope, m: *const Dsv41Model) !A {
     return sc.keep(mlx.mlx_array_new_data(&cst_v, &[_]c_int{cst_v.len}, 1, .float32));
 }
 
-fn engramGateLaunch(sc: *Scope, m: *const Dsv41Model, kernel: mlx.mlx_fast_metal_kernel, inputs: []const A, x: A) !A {
+/// Elements per thread cached in registers (`h_buf` in `engram.metal` and `engram_abl.metal`);
+/// wider rows fall back to re-reading `x`. At M1/M2's 928-thread cap, 928 * 8 = 7424 still covers D = 5120.
+const ENGRAM_CACHE_ELEMS_PER_THREAD: usize = 8;
+
+/// Whether `engram.metal` and `engram_abl.metal` hold `d` in per-thread registers at `tg` threads.
+fn engramCachedInRegs(d: usize, tg: usize) bool {
+    return d <= tg * ENGRAM_CACHE_ELEMS_PER_THREAD;
+}
+
+fn engramGateLaunchTg(sc: *Scope, m: *const Dsv41Model, kernel: mlx.mlx_fast_metal_kernel, inputs: []const A, x: A, tg: usize) !A {
     const c = &m.cfg;
     const d = c.hidden_size;
-    const tg = mlxRowReduceThreads(d);
+    // Reduction assumes `tg` is 1 or a simdgroup multiple <= 1024; kernels guard register caching on `engramCachedInRegs`.
+    std.debug.assert(tg == 1 or (tg % 32 == 0 and tg <= 1024));
+    std.debug.assert(d == dim(x, -1));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const sh = mlx.getShape(x);
@@ -4974,6 +4985,10 @@ fn engramGateLaunch(sc: *Scope, m: *const Dsv41Model, kernel: mlx.mlx_fast_metal
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+fn engramGateLaunch(sc: *Scope, m: *const Dsv41Model, kernel: mlx.mlx_fast_metal_kernel, inputs: []const A, x: A) !A {
+    return engramGateLaunchTg(sc, m, kernel, inputs, x, mlxRowReduceThreads(m.cfg.hidden_size));
 }
 
 /// `engramGateOps` as one kernel (`ENGRAM_SOURCE`), a threadgroup a (row, copy).
@@ -9632,6 +9647,52 @@ test "dsv41 engram: the kernel writes the op chain's stream bit for bit, decode 
         defer gpa.free(got);
         for (want, got) |a, b| try testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
     };
+}
+
+test "dsv41 engram: 928-thread group covers D=5120 in registers for both engram and engram_abl" {
+    try testing.expect(engramCachedInRegs(5120, 928));
+    try testing.expect(!engramCachedInRegs(7425, 928));
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    m.cfg = .{};
+    m.cfg.dsv4_hc_mult = 4;
+    m.cfg.hidden_size = 5120;
+    m.act = .bfloat16;
+    m.engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
+    m.engram_abl_kernel = try buildKernel("dsv41_engram_abl", &ENGRAM_ABL_INS, &.{"out"}, ENGRAM_ABL_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.engram_abl_kernel);
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 19));
+    const L: usize = 4;
+    const d: usize = 5120;
+    var t: [4]A = undefined;
+    for ([_][]const c_int{ &.{ ci(L), 4, ci(d) }, &.{ ci(L), ci(5 * d) }, &.{ 4, ci(d) }, &.{ci(d)} }, [_]mlx.mlx_dtype{ .bfloat16, .bfloat16, .float32, .float32 }, &t) |sh, dt, *o| {
+        var r = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&r, sh.ptr, sh.len, dt, 0, 1, key, sc.s));
+        o.* = try sc.keep(r);
+    }
+    const cst = try engramCst(&sc, &m);
+    const want = try hostF32(try engramGateOps(&sc, &m, t[2], t[0], t[1]));
+    defer gpa.free(want);
+    const got = try hostF32(try engramGateLaunchTg(&sc, &m, m.engram_kernel, &.{ t[0], t[1], t[2], cst }, t[0], 928));
+    defer gpa.free(got);
+    for (want, got) |a, b| try testing.expectApproxEqAbs(a, b, 2e-2);
+
+    const dir_norm = try sc.op1(mlx.mlx_sqrt, try sc.sum(try sc.op1(mlx.mlx_square, t[3]), -1, true));
+    const dir = try sc.div(t[3], dir_norm);
+    const ab: abl.Ablation = .{ .r = dir, .col = try sc.reshape(dir, &.{ ci(d), 1 }), .s = try sc.f(0.75) };
+    m.ablation = ab;
+    const want_abl = try hostF32(try engramGateOps(&sc, &m, t[2], t[0], try abl.ablateValue(&sc, &m, t[1])));
+    defer gpa.free(want_abl);
+    const got_abl = try hostF32(try engramGateLaunchTg(&sc, &m, m.engram_abl_kernel, &.{ t[0], t[1], t[2], cst, ab.r, ab.s }, t[0], 928));
+    defer gpa.free(got_abl);
+    for (want_abl, got_abl) |a, b| try testing.expectApproxEqAbs(a, b, 2e-2);
 }
 
 test "dsv41 wide attention: the f16 core and the matrix-unit core give the f32 chain's heads at the release's span shape" {
