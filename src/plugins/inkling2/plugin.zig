@@ -149,16 +149,27 @@ pub const Spec = struct {
         return g.sliceAxis(sp.ring, 1, sp.ring_start, sp.ring_len);
     }
 
+    const ReserveCtx = struct { c: *const block.Ctx, cfg: *const config.Config };
+
+    /// Remaining positions reserved in the trunk's first global KV buffer from this full context's start (0 if none).
+    fn fullReserve(rc: ReserveCtx, cc: *const draft.ContextKv, dcfg: *const config.Draft, first: u64, n: c_int) c_int {
+        if (rc.c.cache_ops == null or rc.c.caches.len == 0 or !cc.fullNeedsGrow(dcfg, first, n)) return 0;
+        const v_global: u32 = for (0..rc.cfg.visits()) |v| {
+            if (rc.cfg.global[rc.cfg.visit(@intCast(v)).layer]) break @intCast(v);
+        } else return 0;
+        var view = kv.view(rc.c, rc.c.caches[0], v_global) catch return 0;
+        defer kv.release(rc.c, &view);
+        const full_from = if (cc.full_end != first) first else cc.full_from;
+        if (view.capacity <= full_from) return 0;
+        return std.math.cast(c_int, view.capacity - full_from) orelse 0;
+    }
+
     /// The taps of the rows from `first` on (`parts` side by side): they extend the ring in place or compact/restart it.
     fn push(sp: *Spec, g: *ops.Graph, first: u64, parts: []const ops.Array) !void {
-        try sp.pushOpt(g, first, parts, true);
+        try sp.pushImpl(g, first, parts, true, true, null);
     }
 
-    fn pushOpt(sp: *Spec, g: *ops.Graph, first: u64, parts: []const ops.Array, flush: bool) !void {
-        return sp.pushImpl(g, first, parts, flush, true);
-    }
-
-    fn pushImpl(sp: *Spec, g: *ops.Graph, first: u64, parts: []const ops.Array, flush: bool, do_full: bool) !void {
+    fn pushImpl(sp: *Spec, g: *ops.Graph, first: u64, parts: []const ops.Array, flush: bool, do_full: bool, reserve_ctx: ?ReserveCtx) !void {
         const n = ops.shape(parts[0])[1];
         if (n == 0) return;
         const used = sp.ring_len - sp.ring_start;
@@ -175,7 +186,10 @@ pub const Spec = struct {
             sp.ring_start = 0;
             sp.ring_len = 0;
         }
-        if (do_full) if (sp.full) |d| try d.appendFull(g, &sp.context, parts, first);
+        if (do_full) if (sp.full) |d| {
+            const reserve = if (reserve_ctx) |rc| fullReserve(rc, &sp.context, &d.cfg, first, n) else 0;
+            try d.appendFullReserved(g, &sp.context, parts, first, reserve);
+        };
         const taps = try draft.Drafter.sideBySide(g, parts, @max(0, n - sp.keep), n);
         const tsh = ops.shape(taps);
         const n_new = tsh[1];
@@ -381,7 +395,7 @@ pub const Model = struct {
             if (sp.opens != null) {
                 if (sp.held.ctx != null) _ = mlx.mlx_array_free(sp.held);
                 sp.held = g.escape(try g.concat(parts[0 .. sp.visits.len + 1], 2));
-            } else try sp.push(g, run.positions[0] + @as(u64, @intCast(from)), parts[0 .. sp.visits.len + 1]);
+            } else try sp.pushImpl(g, run.positions[0] + @as(u64, @intCast(from)), parts[0 .. sp.visits.len + 1], true, true, .{ .c = &c, .cfg = cfg });
         }
         if (batched) final = try g.reshape(final, &.{ run.slots, 1, -1 });
         var res = try run.finish(g, &c, final, layers.Head, &w.head);
@@ -908,7 +922,7 @@ fn keepPaths(m: *Loaded, g: *ops.Graph, opens: []const kernels.Open, held: ops.A
         const kept: c_int = @intCast(path.len);
         const lane_taps = try g.sliceAxis(taps, 1, from, from + kept);
         sp.select(slot);
-        try sp.pushImpl(g, position, &.{lane_taps}, false, false);
+        try sp.pushImpl(g, position, &.{lane_taps}, false, false, null);
         to_eval[n_eval] = sp.ring;
         n_eval += 1;
         if (sp.full != null) {
@@ -2722,4 +2736,64 @@ test "inkling2 loopcd: fixed and adaptive logit guidance formulas" {
             try std.testing.expectApproxEqAbs(want, ad[r * 4 + j], 1e-5);
         }
     }
+}
+
+// Bar: Spec.fullReserve reads the trunk's reserved global KV capacity for cold and warm restarts, and returns 0 once ContextKv fits.
+test "inkling2 draft taps: fullReserve reads trunk global KV capacity and skips when ContextKv already fits" {
+    const KVCache = @import("../../sdk/kv/cache.zig").KVCache;
+    const cache_ops = @import("../../sdk/kv/cache_ops.zig");
+    const Adapter = cache_ops.For(cache_ops.Entry);
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    var p: abi.Parsed = .{};
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = config.fixture_config }} };
+    const dir = mem.packDir();
+    try std.testing.expect(config.parse(&dir, abi.Str.of(config.fixture_config), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    const cfg = config.of(&p);
+    const v_global: u32 = for (0..cfg.visits()) |v| {
+        if (cfg.global[cfg.visit(@intCast(v)).layer]) break @intCast(v);
+    } else unreachable;
+
+    var cache = try KVCache.init(a, cfg.visits());
+    defer cache.deinit();
+    cache.reserve(2048);
+    const k = try g.zeros(&.{ 1, 2, 8, 16 }, .float32);
+    const v = try g.zeros(&.{ 1, 2, 8, 16 }, .float32);
+    var uv = try cache.update(v_global, k, v, s, 0);
+    uv.deinit();
+
+    var slot: Adapter.Slot = .{ .kv = &cache };
+    const handles = [_]abi.Handle{slot.handle()};
+    const positions = [_]u32{0};
+    var shared = block.Shared.init(1e-6, 1e-6);
+    defer shared.deinit();
+    const run: run_mod.Run = .{ .mode = .prefill, .rows = 8, .positions = &positions, .caches = &handles, .cache_ops = &Adapter.ops };
+    const ctx = run.ctx(&g, &shared);
+
+    const dcfg: config.Draft = .{ .layers = 2, .heads = 2, .kv_heads = 2, .head_dim = 16, .intermediate = 32, .window = 16, .block = 8, .rank = 8, .tap_count = 2, .local = 0b01 };
+    var cc: draft.ContextKv = .{};
+    defer cc.release();
+
+    // Cold start: full trunk reservation (2048).
+    try std.testing.expectEqual(@as(c_int, 2048), Spec.fullReserve(.{ .c = &ctx, .cfg = cfg }, &cc, &dcfg, 0, 8));
+    // Warm prefix restart at position 500: remaining trunk capacity (2048 - 500 = 1548).
+    try std.testing.expectEqual(@as(c_int, 1548), Spec.fullReserve(.{ .c = &ctx, .cfg = cfg }, &cc, &dcfg, 500, 8));
+    // Position past trunk capacity returns 0.
+    try std.testing.expectEqual(@as(c_int, 0), Spec.fullReserve(.{ .c = &ctx, .cfg = cfg }, &cc, &dcfg, 3000, 8));
+    // Continuing a non-empty buffer from full_from = 500 that needs growth still reserves against full_from (2048 - 500).
+    cc.fk[1] = g.escape(try g.zeros(&.{ 1, 2, 16, 16 }, .float32));
+    cc.full_from = 500;
+    cc.full_end = 508;
+    try std.testing.expectEqual(@as(c_int, 1548), Spec.fullReserve(.{ .c = &ctx, .cfg = cfg }, &cc, &dcfg, 508, 8));
+    // Once layer 1's buffer already holds room for the next append, fullReserve skips querying the cache and returns 0.
+    _ = mlx.mlx_array_free(cc.fk[1]);
+    cc.fk[1] = g.escape(try g.zeros(&.{ 1, 2, 2048, 16 }, .float32));
+    cc.full_from = 0;
+    cc.full_end = 8;
+    try std.testing.expectEqual(@as(c_int, 0), Spec.fullReserve(.{ .c = &ctx, .cfg = cfg }, &cc, &dcfg, 8, 8));
 }

@@ -60,7 +60,7 @@ pub const ContextKv = struct {
     v: [max_layers]Array = @splat(.{}),
     end: u64 = 0,
     /// A full layer's context (`Drafter.appendFull`): the positions [`full_from`, `full_end`) at the front of buffers
-    /// that grow a chunk at a time.
+    /// sized once from a trunk reservation or grown proportionally.
     fk: [max_layers]Array = @splat(.{}),
     fv: [max_layers]Array = @splat(.{}),
     full_from: u64 = 0,
@@ -69,6 +69,20 @@ pub const ContextKv = struct {
     chunk: c_int = 4096,
     /// The context rows before `end` DFlash2's ring holds.
     rows: c_int = 0,
+
+    /// Whether appending `n` rows at `first` will allocate or grow any full layer's context buffer.
+    pub fn fullNeedsGrow(c: *const ContextKv, cfg: *const config.Draft, first: u64, n: c_int) bool {
+        if (n <= 0) return false;
+        const restart = c.full_end != first;
+        const at: i64 = if (restart) 0 else @intCast(first - c.full_from);
+        const room: i64 = at + @as(i64, n) + @as(i64, @intCast(cfg.block));
+        for (0..cfg.layers) |i| {
+            if (!cfg.full(i)) continue;
+            if (restart or c.fk[i].ctx == null) return true;
+            if (room > @as(i64, ops.shape(c.fk[i])[2])) return true;
+        }
+        return false;
+    }
 
     /// Keeps the full context of the positions before `at` and drops the ring's keys and values (re-projected from the
     /// ring at the next draft).
@@ -235,18 +249,31 @@ pub const Drafter = struct {
         return .{ try project(lg, &L.k_ctx, context), try project(lg, &L.v_ctx, context) };
     }
 
-    fn ensureFullBufs(d: *const Drafter, lg: *Graph, cc: *const ContextKv, layer_idx: usize, restart: bool, at: c_int, need: c_int, dt: ops.Dtype) ![2]Array {
+    /// Next capacity for a full drafter layer's context buffer: honors a trunk KV reservation (one allocation
+    /// across chunked prefill), otherwise grows proportionally (+25%, floored at `chunk`) so unreserved walks
+    /// stay O(N) instead of reallocating and copying on every chunk.
+    pub fn nextFullCap(cap: c_int, room: c_int, chunk: c_int, reserve: c_int) c_int {
+        if (room <= cap) return cap;
+        const step: i64 = @max(chunk, 1);
+        const grown: i64 = if (cap > 0) @as(i64, cap) + @max(@divTrunc(@as(i64, cap), 4), step) else 0;
+        const target: i64 = @max(@max(@as(i64, room), @as(i64, reserve)), grown);
+        return @intCast(@divTrunc(target + step - 1, step) * step);
+    }
+
+    fn ensureFullBufs(d: *const Drafter, lg: *Graph, cc: *const ContextKv, layer_idx: usize, restart: bool, at: c_int, need: c_int, reserve: c_int, dt: ops.Dtype) ![2]Array {
         const kv: c_int = @intCast(d.cfg.kv_heads);
         const hd: c_int = @intCast(d.cfg.head_dim);
         const chunk = cc.chunk;
+        const block_rows: c_int = @intCast(d.cfg.block);
         var bufs = [2]Array{ cc.fk[layer_idx], cc.fv[layer_idx] };
         for (&bufs) |*buf| {
             if (restart and buf.ctx != null) buf.* = .{};
             const cap: c_int = if (buf.ctx != null) ops.shape(buf.*)[2] else 0;
             // Room past the rows for a draft's block keys (`draft` writes them there, then reads one view).
-            const room = need + @as(c_int, @intCast(d.cfg.block));
+            const room = need + block_rows;
             if (room > cap) {
-                const grown = try lg.zeros(&.{ 1, kv, @divTrunc(room + chunk - 1, chunk) * chunk, hd }, dt);
+                const want_res: c_int = if (reserve > 0) reserve +| block_rows else 0;
+                const grown = try lg.zeros(&.{ 1, kv, nextFullCap(cap, room, chunk, want_res), hd }, dt);
                 buf.* = if (at > 0) try lg.sliceUpdate(grown, try lg.sliceAxis(buf.*, 2, 0, at), &.{ 0, 0, 0, 0 }, &.{ 1, kv, at, hd }) else grown;
             }
         }
@@ -267,11 +294,17 @@ pub const Drafter = struct {
     /// ends elsewhere), queued on the GPU. `parts` side by side are the taps `[1, n, taps * hidden]`: a prompt's are
     /// joined a slice of rows at a time, never whole.
     pub fn appendFull(d: *const Drafter, g: *Graph, cc: *ContextKv, parts: []const Array, first: u64) !void {
+        return d.appendFullReserved(g, cc, parts, first, 0);
+    }
+
+    /// `appendFull` with an optional capacity hint `reserve` (positions from `full_from`, 0 = none) so chunked prefill
+    /// allocates `fk`/`fv` once to match the trunk KV reservation.
+    pub fn appendFullReserved(d: *const Drafter, g: *Graph, cc: *ContextKv, parts: []const Array, first: u64, reserve: c_int) !void {
         const n = ops.shape(parts[0])[1];
         if (n == 0) return;
         const restart = cc.full_end != first;
         if (restart) cc.full_from = first;
-        // Rows land in buffers grown a chunk at a time; the write is in place (the old handle is freed before it runs).
+        // Rows land in buffers grown proportionally (or sized once from `reserve`); writes donate in place.
         const at: c_int = @intCast(first - cc.full_from);
         const need = at + n;
         var held: [2 * max_layers]Array = undefined;
@@ -283,7 +316,7 @@ pub const Drafter = struct {
             if (!d.cfg.full(i)) continue;
             var lg = g.scope();
             defer lg.deinit();
-            var bufs = try d.ensureFullBufs(&lg, cc, i, restart, at, need, dt);
+            var bufs = try d.ensureFullBufs(&lg, cc, i, restart, at, need, reserve, dt);
             // A prompt's rows a slice at a time, so the f32 tap mix stays small.
             var r0: c_int = 0;
             while (r0 < n) : (r0 += 1024) {
@@ -369,7 +402,7 @@ pub const Drafter = struct {
                 off += n;
                 const k = try d.heads(&lg, kj, d.cfg.kv_heads, L.k_norm_ctx, @intCast(lanes[j].first));
                 const v = try d.heads(&lg, vj, d.cfg.kv_heads, null, null);
-                var bufs = try d.ensureFullBufs(&lg, cc, i, restarts[j], at, needs[j], dt);
+                var bufs = try d.ensureFullBufs(&lg, cc, i, restarts[j], at, needs[j], 0, dt);
                 for ([2]Array{ k, v }, &bufs) |x, *buf| {
                     buf.* = try lg.sliceUpdate(buf.*, try lg.astype(x, dt), &.{ 0, 0, at, 0 }, &.{ 1, kv, at + n, hd });
                 }
@@ -1055,3 +1088,51 @@ pub const At = struct {
         return own;
     }
 };
+
+// ── tests ──
+
+// Bar: nextFullCap keeps unreserved 1M chunked walks O(N) in grows and copied rows, and allocates once with a reservation.
+test "inkling2 draft: nextFullCap grows proportionally unreserved and allocates once when reserved" {
+    const t = std.testing;
+    const chunk: c_int = 4096;
+    const block_rows: c_int = 8;
+    const prefill_chunk: c_int = 8192;
+    const total_chunks: usize = 128; // 1M tokens
+
+    // Short prompt keeps single-chunk minimum.
+    try t.expectEqual(@as(c_int, 4096), Drafter.nextFullCap(0, 1024 + block_rows, chunk, 0));
+
+    // Unreserved 1M walk: proportional +25% growth stays O(N).
+    var cap: c_int = 0;
+    var grows: usize = 0;
+    var copied: i64 = 0;
+    for (0..total_chunks) |ci| {
+        const at: c_int = @as(c_int, @intCast(ci)) * prefill_chunk;
+        const room = at + prefill_chunk + block_rows;
+        if (room > cap) {
+            copied += at;
+            cap = Drafter.nextFullCap(cap, room, chunk, 0);
+            grows += 1;
+        }
+        try t.expect(cap >= room);
+        try t.expectEqual(@as(c_int, 0), @rem(cap, chunk));
+    }
+    try t.expect(grows <= 24);
+    try t.expect(copied < 5 * @as(i64, total_chunks) * prefill_chunk);
+
+    // Reserved 1M walk (with and without slack): single allocation on chunk 0, zero re-grows across all 128 chunks.
+    for ([_]c_int{ 1_048_576, 1_048_576 + prefill_chunk }) |res| {
+        var rcap: c_int = 0;
+        var rgrows: usize = 0;
+        for (0..total_chunks) |ci| {
+            const at: c_int = @as(c_int, @intCast(ci)) * prefill_chunk;
+            const room = at + prefill_chunk + block_rows;
+            if (room > rcap) {
+                rcap = Drafter.nextFullCap(rcap, room, chunk, res + block_rows);
+                rgrows += 1;
+            }
+            try t.expect(rcap >= room);
+        }
+        try t.expectEqual(@as(usize, 1), rgrows);
+    }
+}

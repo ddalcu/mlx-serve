@@ -765,7 +765,12 @@ pub const KVCache = struct {
         try buildSliceView(s, &entry.key_view, entry.keys, total, view_start);
         try buildSliceView(s, &entry.value_view, entry.values, total, view_start);
 
-        return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
+        return .{
+            .k = entry.key_view,
+            .v = entry.value_view,
+            .owned = false,
+            .kv_cap = @intCast(bufferCapacity(entry.keys)),
+        };
     }
 
     /// Read-side accessor: return a dense `[B,H,T,D]` K/V pair for the layer.
@@ -777,7 +782,12 @@ pub const KVCache = struct {
         const entry = &self.entries[layer];
         if (entry.initialized and entry.key_view.ctx == null) try self.rebuildViews(entry, s);
         switch (self.config.scheme) {
-            .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false },
+            .off => return .{
+                .k = entry.key_view,
+                .v = entry.value_view,
+                .owned = false,
+                .kv_cap = if (entry.initialized) @intCast(bufferCapacity(entry.keys)) else 0,
+            },
             .affine => {
                 if (!entry.initialized) {
                     return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };

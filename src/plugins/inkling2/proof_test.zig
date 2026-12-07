@@ -5653,6 +5653,79 @@ test "inkling2 draft: appendFullBatch matches per-lane appendFull across lanes" 
     try testing.expectEqual(@as(f32, 0.0), try parity.maxAbsDiffF32(try g.sliceAxis(solo_b.fv[0], 2, 0, 8), try g.sliceAxis(solo_s.fv[0], 2, 0, 8), s));
 }
 
+// Bar: repeated 2*chunk appends into ContextKv full layers grow proportionally (sublinear grow count, not every chunk)
+// and preserve exact row values against a single-shot append.
+test "inkling2 draft: ContextKv full buffers do not reallocate on every 2*chunk append" {
+    const a = testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var g = ops.Graph.init(a, cpu);
+    defer g.deinit();
+
+    const H: c_int = 16;
+    const TAPS: u32 = 2;
+    const z = try g.zeros(&.{1}, .float32);
+    var lay = [_]draft.Layer{.{
+        .in_norm = z, .post_norm = z, .q_norm = z, .k_norm = z, .o = .{ .w = z }, .down = .{ .w = z },
+        .mix_norm = try randomRow(&g, a, 24001, &.{H}, 0.5, .float32),
+        .k_ctx = .{ .w = try randomRow(&g, a, 24002, &.{ H, H }, 0.1, .float32) },
+        .v_ctx = .{ .w = try randomRow(&g, a, 24003, &.{ H, H }, 0.1, .float32) },
+        .k_norm_ctx = try randomRow(&g, a, 24004, &.{H}, 0.5, .float32),
+    }};
+    var d: draft.Drafter = .{
+        .cfg = .{ .layers = 1, .heads = 1, .kv_heads = 1, .head_dim = H, .intermediate = H, .window = 16, .block = 8, .rank = 8, .tap_count = TAPS, .local = 0 },
+        .hidden = H, .s = cpu, .layers = &lay,
+        .norm = try randomRow(&g, a, 24005, &.{H}, 0.5, .float32),
+        .alpha = try randomRow(&g, a, 24006, &.{ 2, TAPS, 1 }, 0.5, .float32),
+    };
+
+    const chunk: c_int = 8;
+    const stride: c_int = 16; // 2 * chunk, mirroring 8192-token prefill chunks with chunk = 4096
+    const n_chunks: usize = 32;
+    const total: c_int = stride * @as(c_int, @intCast(n_chunks));
+    const all = try randomRow(&g, a, 24010, &.{ 1, total, @as(c_int, TAPS) * H }, 0.5, .float32);
+
+    var cc: draft.ContextKv = .{ .chunk = chunk };
+    defer cc.release();
+    var grows: usize = 0;
+    var prev_cap: c_int = 0;
+    for (0..n_chunks) |ci| {
+        const first: c_int = @as(c_int, @intCast(ci)) * stride;
+        try d.appendFull(&g, &cc, &.{try g.sliceAxis(all, 1, first, first + stride)}, @intCast(first));
+        const cap = ops.shape(cc.fk[0])[2];
+        if (cap > prev_cap) {
+            grows += 1;
+            prev_cap = cap;
+        }
+    }
+    // Proportional growth stays bounded (<= 16 grows over 32 chunks).
+    try testing.expect(grows <= 16);
+
+    var ref: draft.ContextKv = .{ .chunk = chunk };
+    defer ref.release();
+    try d.appendFull(&g, &ref, &.{all}, 0);
+    try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc.fk[0], 2, 0, total), try g.sliceAxis(ref.fk[0], 2, 0, total), cpu)) <= 1e-5);
+    try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc.fv[0], 2, 0, total), try g.sliceAxis(ref.fv[0], 2, 0, total), cpu)) <= 1e-5);
+
+    // Reserved walk: allocates once on chunk 0, zero re-grows across all 32 chunks, exact same values.
+    var rcc: draft.ContextKv = .{ .chunk = chunk };
+    defer rcc.release();
+    var rgrows: usize = 0;
+    var rprev: c_int = 0;
+    for (0..n_chunks) |ci| {
+        const first: c_int = @as(c_int, @intCast(ci)) * stride;
+        try d.appendFullReserved(&g, &rcc, &.{try g.sliceAxis(all, 1, first, first + stride)}, @intCast(first), total);
+        const cap = ops.shape(rcc.fk[0])[2];
+        if (cap > rprev) {
+            rgrows += 1;
+            rprev = cap;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), rgrows);
+    try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(rcc.fk[0], 2, 0, total), try g.sliceAxis(ref.fk[0], 2, 0, total), cpu)) <= 1e-5);
+    try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(rcc.fv[0], 2, 0, total), try g.sliceAxis(ref.fv[0], 2, 0, total), cpu)) <= 1e-5);
+}
+
 // Bar: solo Q8 Markov with native bf16 `base` produces bit-identical tokens and confidence to f32-cast `base`.
 test "inkling2 draft: solo Q8 markov with native bf16 base is bit-identical to f32 base" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
