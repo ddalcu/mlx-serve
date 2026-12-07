@@ -149,7 +149,7 @@ fn moduleOf(k: []const u8, suffix_len: usize, flat: bool) []const u8 {
 // comment above for the taxonomy of naming schemes this covers.
 // ════════════════════════════════════════════════════════════════════════
 
-pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_5, bailing_hybrid, generic };
+pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_5, bailing_hybrid, gemma4, generic };
 
 /// Which piece of a fused up-projection a canonical target draws from, when
 /// the source tensor packs several linears together (BFL's fused QKV in
@@ -402,6 +402,24 @@ const bailing_hybrid_table = blk: {
     break :blk rows;
 };
 
+// Gemma 4 (`gemma4`, `gemma4_text`, `gemma4_unified(_text)`): attention, MLP (shared on 26B-A4B) and per-layer PLE projections under `layers.{}`.
+// Routed experts (`experts.switch_glu.*`) and `router.proj` are not targets.
+const gemma4_table = blk: {
+    const modules = .{
+        "self_attn.q_proj",     "self_attn.k_proj", "self_attn.v_proj",     "self_attn.o_proj",
+        "mlp.gate_proj",        "mlp.up_proj",      "mlp.down_proj",
+        "per_layer_input_gate", "per_layer_projection",
+    };
+    const prefixes = .{ "layers.{}.", "language_model.model.layers.{}.", "model.language_model.layers.{}.", "model.layers.{}." };
+    var rows: [modules.len * prefixes.len]AliasRow = undefined;
+    var n = 0;
+    for (modules) |m| for (prefixes) |pfx| {
+        rows[n] = t("layers.{}." ++ m, pfx ++ m);
+        n += 1;
+    };
+    break :blk rows;
+};
+
 fn archTable(arch: Arch) []const AliasRow {
     return switch (arch) {
         .flux2 => &flux2_table,
@@ -411,6 +429,7 @@ fn archTable(arch: Arch) []const AliasRow {
         .inkling2 => &inkling2_table,
         .qwen3_5 => &qwen3_5_table,
         .bailing_hybrid => &bailing_hybrid_table,
+        .gemma4 => &gemma4_table,
         .generic => &.{},
     };
 }
@@ -3600,6 +3619,28 @@ test "bailing_hybrid table maps mlx-lm's Ling adapter keys onto the trunk's name
     try testing.expect(!tableHasCanonical("layers.3.mlp.switch_mlp.gate_proj", .bailing_hybrid));
     try testing.expect(!tableHasCanonical("layers.3.mlp.gate", .bailing_hybrid));
     try testing.expect(!tableHasCanonical("layers.3.self_attn.q_proj", .bailing_hybrid));
+}
+
+test "gemma4 table maps mlx-lm's, Hugging Face's and a text pack's keys onto the trunk's names; routed experts and the router are no target" {
+    const cases = [_]struct { key: []const u8, want: []const u8 }{
+        .{ .key = "language_model.model.layers.3.self_attn.q_proj.lora_a", .want = "layers.3.self_attn.q_proj" },
+        .{ .key = "base_model.model.model.language_model.layers.3.self_attn.o_proj.lora_A.weight", .want = "layers.3.self_attn.o_proj" },
+        .{ .key = "model.layers.11.mlp.up_proj.lora_b", .want = "layers.11.mlp.up_proj" },
+        .{ .key = "layers.2.per_layer_input_gate.lora_a", .want = "layers.2.per_layer_input_gate" },
+        .{ .key = "language_model.model.layers.0.per_layer_projection.lora_b", .want = "layers.0.per_layer_projection" },
+    };
+    for (cases) |c| {
+        const info = parseKey(c.key).?;
+        var bufs: [MAX_FANOUT]CanonBuf = undefined;
+        var outs: [MAX_FANOUT]CanonMatch = undefined;
+        const matches = canonicalize(info.module, info.flat, .gemma4, &bufs, &outs);
+        try testing.expectEqual(@as(usize, 1), matches.len);
+        try testing.expectEqualStrings(c.want, matches[0].canon);
+        try testing.expect(tableHasCanonical(matches[0].canon, .gemma4));
+    }
+    try testing.expect(!tableHasCanonical("layers.3.experts.switch_glu.gate_proj", .gemma4));
+    try testing.expect(!tableHasCanonical("layers.3.router.proj", .gemma4));
+    try testing.expect(!tableHasCanonical("layers.0.mlp.not_a_projection", .gemma4));
 }
 
 test "loadPeft: an mlx-lm adapter loads in Ref's orientation at its own scale; a stray or half pair refuses" {

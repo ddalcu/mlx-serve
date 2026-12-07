@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # test_text_lora.sh — LoRA adapters on a TEXT model over the API: Inkling 2 (PEFT, folded or per-alias),
-# qwen3_5 (an mlx-lm adapter served unfused, arms [Q]) and bailing_hybrid (Ling 3.0, the same, arms [L]).
+# qwen3_5 (an mlx-lm adapter served unfused, arms [Q]), bailing_hybrid (Ling 3.0, the same, arms [L]) and
+# gemma4 (dense and 26B-A4B shared MLP/PLE, the same, arms [G]).
 # Proven exactly: a synthetic rank-4 PEFT adapter (release key spelling, read off the checkpoint's own
 # safetensors header) (a) serves through `--lora-module <alias>=…` as its own /v1/models row whose
 # /props fragment names identity and never a path, (b) moves the base model's greedy answer and repeats
@@ -48,13 +49,17 @@ if [ $? -eq 1 ] && grep -q "adapter not found" "$LOG"; then ok "[0b] a relative 
 # each pack's safetensors header; greedy parity against mlx-lm itself needs mlx-lm and is not this script's.
 MODELS="${MLX_SERVE_MODELS:-$HOME/.mlx-serve/models}"
 q_stop() { [ -n "$SRV" ] && srv_stop "$SRV"; SRV=""; }
-q_emit() { # q_emit <pack dir> <out dir> <zero|random|stray|expert|zero-noshared> [qwen|ling]
+q_emit() { # q_emit <pack dir> <out dir> <zero|random|stray|expert|router|zero-noshared> [qwen|ling|gemma4]
   python3 - "$1" "$2" "$3" "${4:-qwen}" <<'PY'
 import glob, json, os, random, struct, sys
 pack, out, mode, arch = sys.argv[1:]
 os.makedirs(out, exist_ok=True)
 cfg = json.load(open(os.path.join(pack, "config.json")))
 quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
+tc = cfg.get("text_config") or cfg
+first_kv_shared = None
+layer_types = tc.get("layer_types") or []
+k_eq_v = bool(tc.get("attention_k_eq_v"))
 if arch == "ling":
     # Every projection mlx-lm's LoRA wraps on Ling 3.0: KDA, MLA, the dense first layer's MLP, the shared experts.
     targets = tuple("attention." + t for t in ("q_proj", "k_proj", "v_proj", "g_proj", "f_proj", "b_proj", "o_proj",
@@ -63,6 +68,12 @@ if arch == "ling":
                "mlp.shared_experts.up_proj", "mlp.shared_experts.down_proj")
     if mode == "zero-noshared":
         targets = tuple(t for t in targets if "shared_experts" not in t)
+elif arch == "gemma4":
+    targets = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+               "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "per_layer_input_gate", "per_layer_projection")
+    n_layers = tc.get("num_hidden_layers") or 0
+    if n_layers and tc.get("num_kv_shared_layers"):
+        first_kv_shared = n_layers - int(tc["num_kv_shared_layers"])
 else:
     targets = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
                "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj")
@@ -74,8 +85,18 @@ for f in sorted(glob.glob(os.path.join(pack, "*.safetensors"))):
             keys.add(k)
             # The trunk only: an MTP head's layers (`*.mtp.layers.*`) take no adapter.
             trunk = k.startswith(("language_model.model.layers.", "model.layers.", "model.language_model.layers."))
-            if trunk and k.endswith(".weight") and k[:-7].split(".layers.", 1)[1].split(".", 1)[1] in targets:
-                shapes[k[:-7]] = v["shape"]
+            if not (trunk and k.endswith(".weight")):
+                continue
+            idx_s, mod = k[:-7].split(".layers.", 1)[1].split(".", 1)
+            if mod not in targets:
+                continue
+            if arch == "gemma4" and idx_s.isdigit():
+                li = int(idx_s)
+                if first_kv_shared is not None and li >= first_kv_shared and mod in ("self_attn.k_proj", "self_attn.v_proj"):
+                    continue
+                if k_eq_v and mod == "self_attn.v_proj" and li < len(layer_types) and layer_types[li] == "full_attention":
+                    continue
+            shapes[k[:-7]] = v["shape"]
 r, rng, header, blob = 4, random.Random(5), {}, bytearray()
 def put(name, shape, vals):
     global blob
@@ -84,13 +105,21 @@ def put(name, shape, vals):
     blob += data
 for m, (rows, cols) in sorted(shapes.items()):
     # Quantized only where the pack stores scales: a dense projection's columns are its input width.
-    bits = (quant.get(m) or {}).get("bits", quant.get("bits")) if m + ".scales" in keys else None
+    short = "layers." + m.split(".layers.", 1)[1]
+    qentry = quant.get(m) or quant.get(short) or {}
+    bits = qentry.get("bits", quant.get("bits")) if m + ".scales" in keys else None
     d_in = cols * 32 // bits if bits else cols
     put(m + ".lora_a", [d_in, r], [rng.gauss(0, 0.02) for _ in range(d_in * r)])
     put(m + ".lora_b", [r, rows], [0.0] * (r * rows) if mode.startswith("zero") else [rng.gauss(0, 0.02) for _ in range(r * rows)])
-if mode == "expert":   # a routed expert: never a target (lora.zig's bailing_hybrid table)
+if mode == "expert" and arch == "gemma4":
+    put("language_model.model.layers.0.experts.switch_glu.gate_proj.lora_a", [8, r], [0.0] * (8 * r))
+    put("language_model.model.layers.0.experts.switch_glu.gate_proj.lora_b", [r, 8], [0.0] * (8 * r))
+elif mode == "expert":   # a routed expert: never a target (lora.zig's bailing_hybrid table)
     put("model.layers.1.mlp.switch_mlp.gate_proj.lora_a", [8, r], [0.0] * (8 * r))
     put("model.layers.1.mlp.switch_mlp.gate_proj.lora_b", [r, 8], [0.0] * (8 * r))
+if mode == "router" and arch == "gemma4":
+    put("language_model.model.layers.0.router.proj.lora_a", [8, r], [0.0] * (8 * r))
+    put("language_model.model.layers.0.router.proj.lora_b", [r, 8], [0.0] * (8 * r))
 if mode == "stray" and arch == "ling":
     put("model.layers.0.mlp.not_a_projection.lora_a", [8, r], [0.0] * (8 * r))
     put("model.layers.0.mlp.not_a_projection.lora_b", [r, 8], [0.0] * (8 * r))
@@ -202,6 +231,60 @@ l_pack() {
   q_stop
 }
 l_pack "${TEXT_LORA_LING:-$MODELS/rapid-mlx/Ling-3.0-tiny-MLX-4bit}"
+
+# ── [G] gemma4: an mlx-lm adapter through `--lora`, served unfused ──
+g_pack() {
+  local dir="$1" name; name="$(basename "$1")"
+  echo "== [G] $name"
+  [ -f "$dir/config.json" ] || { skip "[G] $name (not at $dir; set TEXT_LORA_GEMMA4)"; return; }
+  Q_ID="$name"
+  local has_moe
+  has_moe=$(python3 - "$dir/config.json" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+tc = cfg.get("text_config") or cfg
+print(1 if (tc.get("num_experts") or 0) > 0 else 0)
+PY
+)
+  local n; n="$(q_emit "$dir" "$TMP/gzero" zero gemma4)" && q_emit "$dir" "$TMP/grand" random gemma4 >/dev/null &&
+    q_emit "$dir" "$TMP/gstray" stray gemma4 >/dev/null && q_emit "$dir" "$TMP/gexpert" expert gemma4 >/dev/null &&
+    q_emit "$dir" "$TMP/grouter" router gemma4 >/dev/null || { bad "[G] $name: could not write the adapters"; return; }
+  q_boot "$dir" || { bad "[G] $name: bare server did not start" "$(tail -3 "$LOG")"; return; }
+  Q_ID=$(curl -s "http://127.0.0.1:$PORT/v1/models" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
+  local bare; bare="$(q_greedy "$Q_ID")"; q_stop
+  q_boot "$dir" --lora "$TMP/gzero" || { bad "[G] $name: zero-B adapter did not load" "$(tail -3 "$LOG")"; return; }
+  grep -q '\[lora\] attached' "$LOG" && ok "[G] $name: zero-B adapter attaches ($n projections in the file)" || bad "[G] $name: no attach line"
+  local gprops; gprops=$(curl -s "http://127.0.0.1:$PORT/props?model=$Q_ID")
+  if echo "$gprops" | python3 -c 'import json,sys; l=json.load(sys.stdin)["lora"]; assert len(l)==1 and l[0]["name"]=="adapters.safetensors" and "alias" not in l[0] and l[0]["folded"] is False and abs(l[0]["scale"]-20.0)<1e-3' 2>/dev/null &&
+     ! echo "$gprops" | grep -q "$TMP"; then
+    ok "[G] $name: /props carries unfolded identity and no path"
+  else
+    bad "[G] $name: /props lora fragment" "$(echo "$gprops" | head -c 200)"
+  fi
+  [ "$(q_greedy "$Q_ID")" = "$bare" ] && ok "[G] $name: zero-B output is byte-identical to bare" || bad "[G] $name: zero-B output differs from bare"
+  q_stop
+  q_boot "$dir" --lora "$TMP/grand" || { bad "[G] $name: random adapter did not load" "$(tail -3 "$LOG")"; return; }
+  local r1; r1="$(q_greedy "$Q_ID")"; q_stop
+  [ "$r1" != "$bare" ] && ok "[G] $name: a random adapter changes the output" || bad "[G] $name: a random adapter left the output unchanged"
+  q_boot "$dir" --lora "$TMP/grand" || { bad "[G] $name: random adapter did not reload"; return; }
+  [ "$(q_greedy "$Q_ID")" = "$r1" ] && ok "[G] $name: a second server over it gives the same bytes" || bad "[G] $name: adapted output not repeatable"
+  q_stop
+  q_boot "$dir" --lora "$TMP/gstray"
+  q_refused 'UnknownAdapterModule' && ok "[G] $name: a tensor naming no projection fails the load by name" || bad "[G] $name: stray tensor" "$(grep -i lora "$LOG" | tail -2)"
+  q_stop
+  if [ "$has_moe" = "1" ]; then
+    q_boot "$dir" --lora "$TMP/gexpert"
+    q_refused 'UnknownAdapterModule' && ok "[G] $name: a routed expert tensor fails the load by name" || bad "[G] $name: routed expert" "$(grep -i lora "$LOG" | tail -2)"
+    q_stop
+    q_boot "$dir" --lora "$TMP/grouter"
+    q_refused 'UnknownAdapterModule' && ok "[G] $name: a router tensor fails the load by name" || bad "[G] $name: router tensor" "$(grep -i lora "$LOG" | tail -2)"
+    q_stop
+  fi
+  q_boot "$dir" --lora-module "ga=$TMP/grand"
+  q_refused 'not served on gemma4' && ok "[G] $name: --lora-module is refused by name" || bad "[G] $name: --lora-module" "$(grep -i lora "$LOG" | tail -2)"
+  q_stop
+}
+g_pack "${TEXT_LORA_GEMMA4:-$MODELS/mlx-community/gemma-4-e4b-it-4bit}"
 
 if [ ! -d "$MODEL" ]; then skip "arms [1]-[5] (no model at $MODEL)"; exit $rc; fi
 

@@ -20,6 +20,7 @@ const ops = @import("../../mlx/ops.zig");
 const quantParamsFromGeometry = @import("../../sdk/quant/params.zig").quantParamsFromGeometry;
 pub const config = @import("config.zig");
 pub const decoder = @import("decoder.zig");
+const gemma_lora = @import("lora.zig");
 
 pub const plugin = config.plugin;
 
@@ -144,6 +145,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     }
     m.base.weights = w;
     if (gemma.ternaryCandidate(c)) try load_mod.armTernary(.{ &m.layers, &m.base.weights.head.head, &m.base.weights.ple_table, &m.base.weights.ple_proj }, null, load_mod.gatherOnly(&m.base.weights.head.head, embed), s);
+    try gemma_lora.attach(m, ctx.model_dir.slice());
     return m;
 }
 
@@ -339,5 +341,6 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
 test {
     _ = config;
+    _ = gemma_lora;
     _ = @import("contract.zig");
 }
