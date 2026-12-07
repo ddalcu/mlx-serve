@@ -180,12 +180,16 @@ pub inline fn warmBytes() *WarmState {
 
 const RESIDENT_REFRESH_NS: u64 = 60 * std.time.ns_per_s;
 
+fn bootNs(io: std.Io) u64 {
+    return @intCast(std.Io.Timestamp.now(io, .boot).nanoseconds);
+}
+
 /// Re-samples `live_resident_bytes` when the last sample is a minute old; `/props` calls it.
 pub fn refreshResident() void {
     const w = warmBytes();
-    const now: u64 = @intCast(std.time.nanoTimestamp());
-    if (now - w.resident_at_ns.load(.acquire) < RESIDENT_REFRESH_NS) return;
     const io = std.Io.Threaded.global_single_threaded.io();
+    const now = bootNs(io);
+    if (now - w.resident_at_ns.load(.acquire) < RESIDENT_REFRESH_NS) return;
     w.probe_mu.lockUncancelable(io);
     defer w.probe_mu.unlock(io);
     const t = w.table orelse return;
@@ -679,7 +683,7 @@ pub const NgramTable = struct {
         if (self.pool) |p| p.warm_finished.store(true, .release);
         const secs: f64 = @as(f64, @floatFromInt(t0.untilNow(wio, .boot).nanoseconds)) / 1e9;
         warmBytes().live_resident_bytes.store(self.residentBytes(), .release);
-        warmBytes().resident_at_ns.store(@intCast(std.time.nanoTimestamp()), .release);
+        warmBytes().resident_at_ns.store(bootNs(wio), .release);
         log.info("[qwen4] ngram table warm: done, {d:.1} GB in {d:.1} s, {d:.1} GB resident (page cache)\n", .{ asGb(total), secs, asGb(warmBytes().live_resident_bytes.load(.acquire)) });
     }
 
