@@ -106,7 +106,7 @@ pub fn fp8Linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.m
 
 // e4m3 GEMV ported from sushi's fp8_block.zig (beamivalice/sushi, MIT): each simdgroup owns NR
 // weight rows for all M input rows, lanes stride a row in 16-byte chunks, products sum in f32.
-// The e4m3 decode is bit-exact: the code's low 7 bits as a half, times 256.
+// The e4m3 decode is MLX's (fp4.zig's SCALE_HEADER): S.1111.111 reads as NaN.
 pub const GEMV_HEADER = @import("fp4.zig").SCALE_HEADER ++ kernelSource("kernels/quant/fp8_rows_gemv_header.metal");
 pub const GEMV_SOURCE = kernelSource("kernels/quant/fp8_rows_gemv.metal");
 const GEMV_MAX_ROWS = 8;
