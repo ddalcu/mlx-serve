@@ -126,5 +126,7 @@ classes the composed chain treats differently):
 - Build times miss their targets: a one-line plugin edit rebuilds in ~55 s Debug under `-Dunits` (three units of
   ~40 s in parallel plus an 8 s link; target 30 s), a clean ReleaseFast takes ~3:40 at full parallelism (target 1:30),
   and the host unit is still the largest compile (~10 GB peak). `-Dunits` stays opt-in.
+- A multi-cable `--dist-device` (`rdma_en3+rdma_en4`) is checked on each Mac alone: a different cable count or order
+  on the other Mac passes startup and hangs the first message of 512 KB or more.
 - `clef` and `qwen4_exp` still import engine internals (`zig build unit-closure` lists them as exceptions): an edit
   there rebuilds the host.

@@ -9,6 +9,7 @@
 # row. [10] idle flush (IDLE_FLUSH_MODEL, a qwen3_5): two ~24k sessions both land `e<N> complete on disk` before the
 # stop and restore after it. [11] SIGTERM twice mid-prefill: one `[disk-cache] shutdown persist:` summary, exit before
 # the KILL, both sessions restore; at --shutdown-persist-secs 1 no half-written entry.
+# Explicit unload before the quiet period ends preserves a prefix for reload in the same server.
 #
 #   ./tests/test_prefix_cache_disk.sh [/path/to/model] [port]
 #
@@ -146,12 +147,12 @@ for i in range(1, 81):
 lines.append('Question: which subsystem appears in log entry 42? Answer with one short sentence.')
 print('\n'.join(lines))")
 
-fire_long() { # -> "elapsed_ms|content"
+fire_long() { # optional prompt -> "elapsed_ms|content"
     local body
     body=$(python3 -c "
 import json,sys
 print(json.dumps({'model':'mlx-serve','messages':[{'role':'user','content':sys.argv[1]}],'max_tokens':24,'temperature':0.0,'stream':False}))
-" "$LONG_PROMPT")
+" "${1:-$LONG_PROMPT}")
     python3 - "$BASE" "$body" <<'PY'
 import json, sys, time, urllib.request
 base, body = sys.argv[1], sys.argv[2]
@@ -166,6 +167,37 @@ PY
 
 FAIL=0
 KV_DIR="$SCRATCH_HOME/.mlx-serve/kv-cache"
+
+echo "== unload + reload preserves a prefix still in its quiet period =="
+MLX_SERVE_SSD_WRITE_THROUGH=0 start_server --no-warmup-eager --shutdown-persist-secs 0 || {
+    echo -e "${RED}FAIL${NC} unload/reload server failed to start"; exit 1;
+}
+fire_long > /dev/null
+if [ -d "$KV_DIR" ] && [ -n "$(find "$KV_DIR" -name meta.json -print -quit)" ]; then
+    echo -e "${RED}FAIL${NC} prefix was already on SSD before unload"; exit 1
+fi
+curl -fsS "$BASE/v1/unload-model" -H 'Content-Type: application/json' -d '{"model":"mlx-serve"}' |
+    jq -e '.model.state == "unloaded"' > /dev/null
+jq -nc --arg model "$MODEL" '{model:$model}' |
+    curl -fsS "$BASE/v1/load-model" -H 'Content-Type: application/json' --data-binary @- |
+    jq -e '.model.state == "ready"' > /dev/null
+fire_long "$LONG_PROMPT Also report the latency." > /dev/null
+if RESTORED=$(awk '/\[disk-cache\] restored [0-9]+\/[0-9]+ tokens from SSD/ {
+    split($3, tokens, "/")
+    if (tokens[1] >= 1024 && tokens[2] - tokens[1] <= 1024) {
+        print $3
+        hit = 1
+        exit
+    }
+} END { exit !hit }' "$LOGFILE"); then
+    echo -e "${GREEN}PASS${NC} reloaded model restored $RESTORED tokens from SSD"
+else
+    echo -e "${RED}FAIL${NC} reloaded model did not restore its pending prefix from SSD"
+    grep -E '\[disk-cache\]|\[hot-cache\]' "$LOGFILE" | tail -15
+    FAIL=1
+fi
+stop_server
+rm -rf "$KV_DIR"
 
 echo "== 1. cold boot + long request (persist) =="
 start_server || { echo -e "${RED}FAIL${NC} server 1 failed to start"; exit 1; }

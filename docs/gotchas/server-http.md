@@ -935,3 +935,15 @@ the model before the handler reads the body, so a missing `messages`/`prompt` wa
 `promptRejectReason`), so the two can never disagree, parsed only when the model is not
 resident; Ollama's promptless calls stay its load handshake. Guards: `a body its handler can only refuse is refused
 without a model`, `tests/test_route_404_no_load.sh`.
+
+### `/health` said ok while the model still timed its drafter, and the first request waited 15 s
+
+Defect: a benchmark that sent its request at the first `/health` 200 got TTFT 27 s for a 10.6 s prompt (a native-drafter
+model; a request that waited out a 40 C cool gate did not). Cause: the load marks the model ready, then queues its idle
+start-up work (the first-load warm requests, the native drafter's round timing); the request queued behind the timing
+until `WAITED_ON_NS` cut it, and every client guessed readiness from log lines that differ by build. Fix: one count,
+`startup_work` (a `Shared` cell plugins reach too): whoever starts such work holds it until the work ends, and `/health`
+answers 503 `warming` while it is held. A warm-up starts only while the server is idle, so its give-way clock runs
+with or without a request of its own: a server busy from the moment it was ready would answer `warming` for good.
+Guards: `/health answers warming while start-up work is owed...`, `a warm-up owed after the load holds the start-up
+count...`, `a warm-up the server never leaves idle gives way...`, the qwen4 n-gram warm test.

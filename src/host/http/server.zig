@@ -200,6 +200,7 @@ pub const ServerConfig = struct {
     /// hardcoded fallback. Request fields and generation-defaults rules outrank
     /// them (`resolveSampling`).
     default_temperature: ?f32 = null,
+    default_thinking_temperature: ?f32 = null,
     default_top_p: ?f32 = null,
     default_top_k: ?u32 = null,
     /// Default `max_tokens` for a request that omits the field (`--max-tokens N` in serve mode;

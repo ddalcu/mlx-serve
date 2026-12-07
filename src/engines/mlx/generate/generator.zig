@@ -79,6 +79,8 @@ pub const Generator = struct {
     last_cache_clear_step: u32 = 0,
     max_tokens: u32,
     sampling: SamplingParams,
+    /// Answer-phase temperature saved at init so `sampling.temperature` can switch at think boundaries.
+    answer_temperature: f32 = 1.0,
     prompt_tokens: u32,
     completion_tokens: u32,
     finish_reason: []const u8,
@@ -1071,7 +1073,86 @@ pub const Generator = struct {
     pub const nextConstrainedToken = @import("step.zig").nextConstrainedToken;
     pub const checkStop = @import("step.zig").checkStop;
     pub const startAsyncForward = @import("step.zig").startAsyncForward;
+
+    /// Keep `sampling.temperature` aligned with `think_bound` (including a materialized `next_token_id`).
+    pub fn syncThinkingTemperature(self: *Generator) void {
+        const pending: ?u32 = if (!self.has_pending_token) self.next_token_id else null;
+        self.syncThinkingTemperatureWithPending(pending);
+    }
+
+    /// Keep `sampling.temperature` aligned with `think_bound` right after `next_token_id` was appended to `generated_ids`.
+    pub fn syncThinkingTemperatureCommitted(self: *Generator) void {
+        self.syncThinkingTemperatureWithPending(null);
+    }
+
+    fn syncThinkingTemperatureWithPending(self: *Generator, pending: ?u32) void {
+        const tt = self.sampling.thinking_temperature orelse return;
+        const tb = self.sampling.think_bound orelse return;
+        tb.observe(self.generated_ids.items);
+        self.sampling.temperature = if (tb.inThinkAfter(pending)) tt else self.answer_temperature;
+    }
+
+    pub const PipelinedPhaseSplit = struct { trigger_id: u32, alt_temp: f32 };
+
+    /// Trigger token and alternate temperature for the pipelined GPU `where`, or null when inactive.
+    pub fn pipelinedPhaseSplit(self: *const Generator) ?PipelinedPhaseSplit {
+        const tt = self.sampling.thinking_temperature orelse return null;
+        if (tt == self.answer_temperature) return null;
+        const tb = self.sampling.think_bound orelse return null;
+        const trigger_id = tb.flipTriggerId() orelse return null;
+        return .{ .trigger_id = trigger_id, .alt_temp = if (tb.in_think) self.answer_temperature else tt };
+    }
+
+    /// First index in `drafts` that crosses a thinking-temperature phase boundary, or null.
+    pub fn thinkingTempBoundary(self: *const Generator, pending: u32, drafts: []const u32) ?usize {
+        const tt = self.sampling.thinking_temperature orelse return null;
+        if (tt == self.answer_temperature) return null;
+        const tb = self.sampling.think_bound orelse return null;
+        return tb.phaseChangeIndex(pending, drafts);
+    }
+
+    /// Whether `pending` flips `in_think` under an active split thinking temperature.
+    pub fn thinkingTempChangesOn(self: *const Generator, pending: u32) bool {
+        const tt = self.sampling.thinking_temperature orelse return false;
+        if (tt == self.answer_temperature) return false;
+        const tb = self.sampling.think_bound orelse return false;
+        return tb.inThinkAfter(pending) != tb.in_think;
+    }
 };
 
 // ── tests ──
+
+test "Generator: syncThinkingTemperature switches temperature on think close and thinkingTempBoundary clamps crossing drafts" {
+    const CLOSE: u32 = 11;
+    const OPEN: u32 = 10;
+    const forced = [_]u32{CLOSE};
+    var tb = @import("../../../sdk/request/forced.zig").ThinkBound{
+        .budget = std.math.maxInt(u32),
+        .opener_id = OPEN,
+        .closer_id = CLOSE,
+        .forced = &forced,
+        .in_think = true,
+    };
+    var gen: Generator = undefined;
+    gen.sampling = .{ .temperature = 0.9, .thinking_temperature = 0.9, .think_bound = &tb };
+    gen.answer_temperature = 0.6;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.has_pending_token = false;
+    gen.next_token_id = 5;
+
+    // Still thinking: stays at 0.9 and flags drafts that cross `</think>`.
+    gen.syncThinkingTemperature();
+    try testing.expectApproxEqAbs(@as(f32, 0.9), gen.sampling.temperature, 1e-6);
+    try testing.expectEqual(@as(?usize, 1), gen.thinkingTempBoundary(5, &.{ 6, CLOSE, 7, 8 }));
+    try testing.expect(!gen.thinkingTempChangesOn(5));
+    try testing.expect(gen.thinkingTempChangesOn(CLOSE));
+
+    // Once `next_token_id` is `</think>`, temperature flips to 0.6 before the next round drafts.
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 5, 6 });
+    gen.next_token_id = CLOSE;
+    gen.syncThinkingTemperature();
+    try testing.expectApproxEqAbs(@as(f32, 0.6), gen.sampling.temperature, 1e-6);
+    try testing.expectEqual(@as(?usize, null), gen.thinkingTempBoundary(CLOSE, &.{ 7, 8 }));
+}
 

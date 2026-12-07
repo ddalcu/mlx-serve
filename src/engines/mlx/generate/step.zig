@@ -132,6 +132,7 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     const token = self.next_token_id;
     self.advanceStep(1);
     try self.generated_ids.append(allocator, token);
+    self.syncThinkingTemperatureCommitted();
 
     const step_logits = if (self.has_pending_logits) blk: {
         const logits = self.pending_logits;

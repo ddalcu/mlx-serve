@@ -219,17 +219,22 @@ const PleGather = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &ple_launch,
     hash: qwen4.NgramHash,
+    batch: usize = 1,
     /// One table per served width (4, 8 and 16 bits), written on first use.
     tables: [3]?ple_gpu.Fixture = .{ null, null, null },
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     ids: []u32 = &.{},
-    prev: [2]u32 = undefined,
+    prev_buf: []u32 = &.{},
     host: std.ArrayList(u8) = .empty,
     args: [4]mlx.mlx_array = undefined,
 
     fn init(a: std.mem.Allocator) PleGather {
-        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .hash = qwen4.NgramHash.init(PLE_VOCAB, 3, 4, 500, 1, 1234, 0, PLE_EOS) catch unreachable };
+        return initBatched(a, 1);
+    }
+
+    fn initBatched(a: std.mem.Allocator, batch: usize) PleGather {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .batch = batch, .hash = qwen4.NgramHash.init(PLE_VOCAB, 3, 4, 500, 1, 1234, 0, PLE_EOS) catch unreachable };
     }
 
     pub fn deinit(self: *PleGather) void {
@@ -261,9 +266,10 @@ const PleGather = struct {
     /// The wrapper's launch: one thread an output element, 256 a group.
     pub fn geometry(self: *const PleGather, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.n != self.hash.n_heads * PLE_DIM or slot(shape.k) == null) return null;
-        const total: c_int = @intCast(shape.rows * shape.n);
+        const total_rows = self.batch * shape.rows;
+        const total: c_int = @intCast(total_rows * shape.n);
         var g = metal.Geometry{ .grid = .{ total, 1, 1 }, .tg = .{ 256, 1, 1 } };
-        g.out(&.{ @intCast(shape.rows), @intCast(shape.n) }, .bfloat16);
+        g.out(&.{ @intCast(total_rows), @intCast(shape.n) }, .bfloat16);
         return g;
     }
 
@@ -273,14 +279,35 @@ const PleGather = struct {
         if (self.geometry(shape) == null) return false;
         self.shape = shape;
         _ = self.arena.reset(.retain_capacity);
+        const alloc = self.arena.allocator();
         const t = try self.table();
-        self.ids = try self.arena.allocator().alloc(u32, shape.rows);
+        const total_rows = self.batch * shape.rows;
+        const ctx_len = self.hash.ngram_size - 1;
+        self.ids = try alloc.alloc(u32, total_rows);
+        self.prev_buf = try alloc.alloc(u32, self.batch * ctx_len);
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         for (self.ids) |*v| v.* = rng.uintLessThan(u32, PLE_VOCAB);
-        self.prev = .{ rng.uintLessThan(u32, PLE_VOCAB), rng.uintLessThan(u32, PLE_VOCAB) };
+        if (self.batch == 1) {
+            for (self.prev_buf) |*v| v.* = rng.uintLessThan(u32, PLE_VOCAB);
+            if (fill == .nonfinite) self.prev_buf[ctx_len - 1] = PLE_EOS;
+        } else {
+            // Heterogeneous per-slot histories: full 2-token, 1-token (padded with EOS), and empty.
+            for (0..self.batch) |b| {
+                const slot_prev = self.prev_buf[b * ctx_len ..][0..ctx_len];
+                switch (b % 3) {
+                    0 => for (slot_prev) |*v| {
+                        v.* = rng.uintLessThan(u32, PLE_VOCAB);
+                    },
+                    1 => {
+                        slot_prev[0] = PLE_EOS;
+                        slot_prev[1] = rng.uintLessThan(u32, PLE_VOCAB);
+                    },
+                    else => @memset(slot_prev, PLE_EOS),
+                }
+            }
+        }
         if (fill == .nonfinite) {
-            self.prev[1] = PLE_EOS;
             for (self.ids, 0..) |*v, i| v.* = switch (i % 3) {
                 0 => PLE_EOS,
                 1 => 0,
@@ -290,12 +317,16 @@ const PleGather = struct {
         const rig = &self.rig;
         rig.reset();
         self.args[0] = try rig.inputRaw(.uint8, &.{@intCast(t.map.len)}, t.map);
-        var ids_i: [8192]i32 = undefined;
-        for (self.ids, ids_i[0..self.ids.len]) |v, *o| o.* = @intCast(v);
-        self.args[1] = try rig.inputRaw(.int32, &.{@intCast(self.ids.len)}, std.mem.sliceAsBytes(ids_i[0..self.ids.len]));
-        const prev_i = [2]i32{ @intCast(self.prev[0]), @intCast(self.prev[1]) };
-        self.args[2] = try rig.inputRaw(.int32, &.{2}, std.mem.sliceAsBytes(&prev_i));
-        const p = ple_gpu.params(tbl(t), &self.hash, t, self.ids.len);
+        const ids_i = try alloc.alloc(i32, self.ids.len);
+        for (self.ids, ids_i) |v, *o| o.* = @intCast(v);
+        self.args[1] = try rig.inputRaw(.int32, &.{@intCast(self.ids.len)}, std.mem.sliceAsBytes(ids_i));
+        const prev_i = try alloc.alloc(i32, self.prev_buf.len);
+        for (self.prev_buf, prev_i) |v, *o| o.* = @intCast(v);
+        self.args[2] = try rig.inputRaw(.int32, &.{@intCast(self.prev_buf.len)}, std.mem.sliceAsBytes(prev_i));
+        const p = if (self.batch == 1)
+            ple_gpu.params(tbl(t), &self.hash, t, shape.rows)
+        else
+            ple_gpu.paramsBatched(tbl(t), &self.hash, t, self.batch, shape.rows);
         self.args[3] = try rig.inputRaw(.int64, &.{ple_gpu.P_LEN}, std.mem.sliceAsBytes(&p));
         return true;
     }
@@ -305,7 +336,7 @@ const PleGather = struct {
     }
 
     pub fn count(self: *const PleGather) usize {
-        return self.shape.rows * self.shape.n;
+        return self.batch * self.shape.rows * self.shape.n;
     }
 
     /// The host gather's own bits stand as the reference (`check`, `replaced`).
@@ -321,10 +352,14 @@ const PleGather = struct {
 
     /// `NgramHash.rowIds` + `NgramTable.gather` + `bf16Rne` on the host, over the same ids and history.
     pub fn replaced(self: *PleGather) ![]const u8 {
-        const rows = try ple_gpu.cpuRows(&self.hash, try self.table(), &self.prev, self.ids);
-        defer std.testing.allocator.free(rows);
+        const t = try self.table();
+        const ctx_len = self.hash.ngram_size - 1;
         self.host.clearRetainingCapacity();
-        try self.host.appendSlice(self.rig.a, std.mem.sliceAsBytes(rows));
+        for (0..self.batch) |b| {
+            const rows = try ple_gpu.cpuRows(&self.hash, t, self.prev_buf[b * ctx_len ..][0..ctx_len], self.ids[b * self.shape.rows ..][0..self.shape.rows]);
+            defer std.testing.allocator.free(rows);
+            try self.host.appendSlice(self.rig.a, std.mem.sliceAsBytes(rows));
+        }
         return self.host.items;
     }
 
@@ -334,11 +369,17 @@ const PleGather = struct {
         var w = tbl(t);
         w.arr = mlx.mlx_array_new_data(t.map.ptr, &[_]c_int{@intCast(t.map.len)}, 1, .uint8);
         defer w.release();
-        var ids_i: [8192]i32 = undefined;
-        for (self.ids, ids_i[0..self.ids.len]) |v, *o| o.* = @intCast(v);
-        const ids = mlx.mlx_array_new_data(&ids_i, &[_]c_int{@intCast(self.ids.len)}, 1, .int32);
-        defer _ = mlx.mlx_array_free(ids);
-        const out = try ple_gpu.embed(self.rig.stream(), w, &self.hash, t, ids, &self.prev);
+        const ids_i = try self.arena.allocator().alloc(i32, self.ids.len);
+        for (self.ids, ids_i) |v, *o| o.* = @intCast(v);
+        const out = if (self.batch == 1) blk: {
+            const ids = mlx.mlx_array_new_data(ids_i.ptr, &[_]c_int{@intCast(self.ids.len)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(ids);
+            break :blk try ple_gpu.embed(self.rig.stream(), w, &self.hash, t, ids, self.prev_buf);
+        } else blk: {
+            const ids = mlx.mlx_array_new_data(ids_i.ptr, &[_]c_int{ @intCast(self.batch), @intCast(self.shape.rows) }, 2, .int32);
+            defer _ = mlx.mlx_array_free(ids);
+            break :blk try ple_gpu.embedBatched(self.rig.stream(), w, &self.hash, t, ids, self.prev_buf, self.batch, self.shape.rows);
+        };
         defer _ = mlx.mlx_array_free(out);
         return self.rig.bytesOf(&.{out});
     }
@@ -385,6 +426,17 @@ pub fn register(set: *kc.Set) !void {
         // A decode token, a verify step, a 2048-id prefill chunk at 4 bits; one token at 8 and 16 bits.
         .served = &.{ .{ .rows = 1, .n = 512, .k = 4 }, .{ .rows = 4, .n = 512, .k = 4 }, .{ .rows = 2048, .n = 512, .k = 4 }, .{ .rows = 3, .n = 512, .k = 8 }, .{ .rows = 2, .n = 512, .k = 16 } },
     }, null);
+    try set.add(PleGather, .initBatched(set.a, 3), .{
+        .name = "ple_gather bf16 batched (n-gram hash, row gather, dequant)",
+        .accum = .none,
+        .depth = none,
+        .out = .bf16,
+        .replaces = "NgramHash.rowIds -> NgramTable.gather -> bf16Rne (the host gather, batched)",
+        .nan = .{ .stated = "tables hold finite normal bf16 by construction; eos ids cut every n-gram as rowIds does" },
+        .tiles = .{ .{ .size = 256 }, .{}, .{} },
+        // Heterogeneous 3-slot batch: 1-token decode and 2-token verify across 4/8/16-bit tables.
+        .served = &.{ .{ .rows = 1, .n = 512, .k = 4 }, .{ .rows = 2, .n = 512, .k = 4 }, .{ .rows = 2, .n = 512, .k = 8 }, .{ .rows = 2, .n = 512, .k = 16 } },
+    }, null);
     try @import("contract_affine4.zig").register(set);
     try @import("contract_qsa_gather.zig").register(set);
     try @import("contract_qsa_attn.zig").register(set);
@@ -398,7 +450,7 @@ test "kernel contract qwen4_exp: each declared launch is the shipped wrapper's, 
     var set = kc.Set.init(a);
     defer set.deinit();
     try register(&set);
-    inline for (.{ PoolRope, PleGather }, 0..) |T, i| {
+    inline for (.{ PoolRope, PleGather, PleGather }, 0..) |T, i| {
         const k = set.kernels.items[i];
         const p: *T = @ptrCast(@alignCast(k.ctx));
         for (k.spec.served) |shape| {

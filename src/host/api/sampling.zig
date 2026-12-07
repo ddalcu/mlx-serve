@@ -18,7 +18,7 @@ const request_model = @import("request_model.zig");
 
 const autoBudgetWindowTight = @import("../chat/tools/pipeline.zig").autoBudgetWindowTight;
 
-const Sampling = struct { temperature: f32, top_p: f32, top_k: u32, min_p: ?f32, repeat_penalty: f32, presence_penalty: f32, frequency_penalty: f32 };
+const Sampling = struct { temperature: f32, thinking_temperature: ?f32, top_p: f32, top_k: u32, min_p: ?f32, repeat_penalty: f32, presence_penalty: f32, frequency_penalty: f32 };
 
 /// Sampling for one request: a forced generation-defaults rule > request body > rule >
 /// CLI launch flag > model generation_config.json > hardcoded fallback. An explicit request
@@ -26,6 +26,7 @@ const Sampling = struct { temperature: f32, top_p: f32, top_k: u32, min_p: ?f32,
 pub fn resolveSampling(gen: generation_settings.Profile, root: std.json.ObjectMap, config: *const model_mod.ModelConfig) Sampling {
     return .{
         .temperature = gen.resolve(f32, .temperature, parseJsonFloatOpt(root, "temperature", 0.0, 2.0), http_server.serverState().server_config.default_temperature orelse config.gen_temperature orelse 1.0),
+        .thinking_temperature = gen.resolveOpt(f32, .thinking_temperature, parseJsonFloatOpt(root, "thinking_temperature", 0.0, 2.0), http_server.serverState().server_config.default_thinking_temperature),
         .top_p = gen.resolve(f32, .top_p, parseJsonFloatOpt(root, "top_p", 0.0, 1.0), http_server.serverState().server_config.default_top_p orelse config.gen_top_p orelse 1.0),
         .top_k = gen.resolve(u32, .top_k, parseJsonTopKOpt(root, "top_k"), http_server.serverState().server_config.default_top_k orelse config.gen_top_k orelse 0),
         .min_p = gen.resolveOpt(f32, .min_p, parseJsonFloatOpt(root, "min_p", 0.0, 1.0), config.gen_min_p),
@@ -564,6 +565,15 @@ test "resolveSampling: forced rule > request > rule > generation_config > fallba
     try std.testing.expectEqual(@as(f32, 0.5), got.frequency_penalty);
     gen.set(.repeat_penalty, .{ .number = 1.2 }, true);
     try std.testing.expectEqual(@as(f32, 1.2), resolveSampling(gen, zeros.value.object, &config).repeat_penalty);
+    try std.testing.expectEqual(@as(?f32, null), resolveSampling(gen, .empty, &config).thinking_temperature);
+    const think_req = try std.json.parseFromSlice(std.json.Value, a, "{\"thinking_temperature\":0.9,\"temperature\":0.6}", .{});
+    defer think_req.deinit();
+    try std.testing.expectEqual(@as(?f32, 0.9), resolveSampling(.{}, think_req.value.object, &config).thinking_temperature);
+    gen.set(.thinking_temperature, .{ .number = 0.85 }, false);
+    try std.testing.expectEqual(@as(?f32, 0.85), resolveSampling(gen, .empty, &config).thinking_temperature);
+    try std.testing.expectEqual(@as(?f32, 0.9), resolveSampling(gen, think_req.value.object, &config).thinking_temperature);
+    gen.set(.thinking_temperature, .{ .number = 0.75 }, true);
+    try std.testing.expectEqual(@as(?f32, 0.75), resolveSampling(gen, think_req.value.object, &config).thinking_temperature);
 }
 
 test "OpenAI frequency_penalty is its own additive penalty, never a repeat_penalty multiplier (#912)" {

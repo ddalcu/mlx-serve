@@ -82,22 +82,24 @@ pub fn encodePcm16(
 /// chunks for `data` (so a non-canonical header with extra chunks still works);
 /// assumes mono (the app normalizes reference audio to 24 kHz mono int16).
 pub fn decodePcm16Mono(allocator: std.mem.Allocator, wav: []const u8) ![]f32 {
+    const data = try dataChunk(wav);
+    const n = data.len / 2;
+    const out = try allocator.alloc(f32, n);
+    for (0..n) |i| {
+        const v = std.mem.readInt(i16, data[i * 2 ..][0..2], .little);
+        out[i] = @as(f32, @floatFromInt(v)) / 32768.0;
+    }
+    return out;
+}
+
+/// The `data` chunk's bytes: the samples with no header, found by scanning the RIFF chunks.
+pub fn dataChunk(wav: []const u8) ![]const u8 {
     if (wav.len < 44 or !std.mem.eql(u8, wav[0..4], "RIFF") or !std.mem.eql(u8, wav[8..12], "WAVE")) return error.BadWav;
     var pos: usize = 12;
     while (pos + 8 <= wav.len) {
         const cid = wav[pos .. pos + 4];
         const csize: usize = std.mem.readInt(u32, wav[pos + 4 ..][0..4], .little);
-        if (std.mem.eql(u8, cid, "data")) {
-            const start = pos + 8;
-            const end = @min(start + csize, wav.len);
-            const n = (end - start) / 2;
-            const out = try allocator.alloc(f32, n);
-            for (0..n) |i| {
-                const v = std.mem.readInt(i16, wav[start + i * 2 ..][0..2], .little);
-                out[i] = @as(f32, @floatFromInt(v)) / 32768.0;
-            }
-            return out;
-        }
+        if (std.mem.eql(u8, cid, "data")) return wav[pos + 8 .. @min(pos + 8 + csize, wav.len)];
         pos += 8 + csize + (csize & 1); // chunks are word-aligned
     }
     return error.NoDataChunk;
