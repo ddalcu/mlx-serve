@@ -25,6 +25,8 @@ pub const wav = @import("sdk/media/wav.zig");
 /// The Neural Engine's MIL builder: its text and weight blob are what `Host.ane().program_create` compiles.
 pub const ane = struct {
     pub const mil = @import("sdk/ane/mil.zig");
+    /// The machine as the Neural Engine offload reads it (`chipBrand`, `totalMemBytes`).
+    pub const offload = @import("sdk/ane/offload.zig");
 };
 
 /// The MLX bindings `blocks` are written on: their `mlx_array` and `mlx_stream` are `{ ctx }` like mlx-c's, so a
@@ -61,6 +63,8 @@ pub const foreign = @import("sdk/quant/foreign.zig");
 /// KDA-hybrid base (`kda_hybrid`: GLM-5.3-Flash's and Ling 3.0's trunk, KDA layer, slots and table glue).
 pub const bases = struct {
     pub const run = @import("sdk/bases/run.zig");
+    pub const block = @import("sdk/bases/block.zig");
+    pub const kv = @import("sdk/bases/kv.zig");
     /// Another model plugin's trunk run by this plugin (`Trunk.parseVia`: the host's table for the pack).
     pub const trunk = @import("sdk/bases/trunk.zig");
     pub const kda_hybrid = @import("sdk/bases/kda_hybrid/kda_hybrid.zig");
@@ -70,6 +74,12 @@ pub const bases = struct {
         pub const gdn = @import("sdk/bases/blocks/gdn.zig");
         pub const moe = @import("sdk/bases/blocks/moe.zig");
         pub const state = @import("sdk/bases/blocks/state.zig");
+        pub const decoder_attention = @import("sdk/bases/blocks/decoder_attention.zig");
+        pub const embed = @import("sdk/bases/blocks/embed.zig");
+        pub const head = @import("sdk/bases/blocks/head.zig");
+        pub const linear = @import("sdk/bases/blocks/linear.zig");
+        pub const row_exact = @import("sdk/bases/blocks/row_exact.zig");
+        pub const sliding = @import("sdk/bases/blocks/sliding.zig");
     };
 };
 /// The prompt pass's memory bill a model plugin reports in `Bill.prefill_bytes`.
@@ -79,9 +89,11 @@ pub const bill = struct {
 /// A model plugin's side of an outside quant plugin's pack: its stored projections, resident experts and the bank's fit.
 pub const outside_model = @import("sdk/quant/outside_model.zig");
 
-/// The rest of the SDK a model runner that left the tree still calls (CommunityServe's nvfp4_ds41, DeepSeek-V4.1's
-/// runner): the kernel texts and MLX's process state, the util, quant, weight, tokenizer, spec and vision modules the
-/// in-tree runner imports. Each is the server's own file, so a fix lands once; none reaches the engine or the host.
+/// The rest of the SDK a model runner that left the tree still calls (CommunityServe's inkling2_fast, Inkling 2's
+/// runner, and nvfp4_ds41, DeepSeek-V4.1's runner): the kernel texts and MLX's process state, the util, quant, weight,
+/// config, tokenizer, spec and vision modules the in-tree runners import. Each is the server's own file, so a fix lands
+/// once; none reaches the engine or the host. A pack's quant format is the host's (`Host.format_claimant`): the
+/// built-in formats reach a module the kit does not ship.
 pub const mlx_kernels = @import("mlx/kernels.zig");
 pub const mlx_state = @import("mlx/state.zig");
 pub const util = struct {
@@ -107,7 +119,15 @@ pub const quant = struct {
 pub const weights = struct {
     pub const resident = @import("sdk/weights/resident.zig");
     pub const load = @import("sdk/weights/load.zig");
+    pub const lora = @import("sdk/weights/lora.zig");
     pub const shard = @import("sdk/weights/shard.zig");
+};
+/// A pack's config.json readers.
+pub const config = struct {
+    pub const json = @import("sdk/config/json.zig");
+    pub const quantization_config = @import("sdk/config/quantization_config.zig");
+    pub const rope_scaling = @import("sdk/config/rope_scaling.zig");
+    pub const sliding_ring = @import("sdk/config/sliding_ring.zig");
 };
 pub const tokenizer = @import("sdk/tokenizer/tokenizer.zig");
 pub const spec = struct {
@@ -122,6 +142,8 @@ pub const vision = struct {
 /// the gates in its own test step.
 pub const testing = struct {
     pub const kernel_contract = @import("sdk/testing/kernel_contract/root.zig");
+    /// The reference comparisons the blocks' and plugins' parity tests share.
+    pub const parity = @import("sdk/testing/parity.zig");
     /// A pack's `config.json` through a plugin's own parse, for a test that runs a module on a pack from disk.
     pub const pack_config = @import("sdk/testing/pack_config.zig");
 };

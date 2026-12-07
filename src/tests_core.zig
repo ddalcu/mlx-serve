@@ -73,6 +73,7 @@ test {
     _ = @import("engines/mlx/admission/bills.zig");
     _ = @import("engines/mlx/admission/bills_test.zig");
     _ = @import("engines/mlx/admission/context.zig");
+    _ = @import("engines/mlx/admission/pending.zig");
     _ = @import("engines/mlx/admission/glm5_bill.zig");
     _ = @import("engines/mlx/admission/hot_cache_plan.zig");
     _ = @import("engines/mlx/admission/prefill_chunk.zig");
@@ -108,8 +109,10 @@ test {
     _ = @import("sdk/spec/mtp/mtp.zig");
     _ = @import("engines/mlx/spec/mtp_test.zig");
     _ = @import("engines/mlx/spec/round_cost.zig");
+    _ = @import("engines/mlx/repro.zig");
     _ = @import("engines/mlx/spec/mtp_group_planner.zig");
     _ = @import("sdk/bases/kda_hybrid/cuts_test.zig");
+    _ = @import("sdk/bases/kda_hybrid/host.zig");
     _ = @import("sdk/tokenizer/tokenizer.zig");
     _ = @import("engines/mlx/cache/prefix_cache.zig");
     _ = @import("engines/mlx/cache/peer_wire.zig");

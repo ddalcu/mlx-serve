@@ -808,6 +808,78 @@ test "plugin forward: a whole-prompt prefill's spans reach the plugin, and its g
     try testing.expect(gen.ctx.cp_sink == null);
 }
 
+// Bar: a model that folds its prompt tail (`Caps.folds_prompt_tail`) forwards the chunk loop's last chunk and the final
+// span as one forward on NAX; without the cap, or off NAX, the final span is a forward of its own.
+test "plugin forward: a model that folds its prompt tail forwards the last chunk and the final span as one forward" {
+    const T = struct {
+        var rows: [8]u32 = @splat(0);
+        var n: usize = 0;
+        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            if (n < rows.len) rows[n] = f.rows;
+            n += 1;
+            return llama.table.forward(m, f, out);
+        }
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.forward = &forward;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5a19);
+    defer b.close();
+    b.xfm.plugin.?.table = &T.table;
+    var tok: Tokenizer = undefined; // never read by the Generator
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    for ([_]bool{ false, true }) |fold| {
+        b.xfm.config.plugin.?.parsed.caps.folds_prompt_tail = fold;
+        // The engine honours the cap only on NAX (`dispatch.foldsPromptTail`); elsewhere it runs its own span.
+        const folds = fold and @import("../transformer.zig").verifyQmmNaxAvailable();
+        try testing.expectEqual(folds, b.xfm.foldsPromptTail());
+        try b.xfm.resetCache();
+        T.n = 0;
+        var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), testing.allocator, &b.xfm, &tok, &prompt, 2, .{ .temperature = 0.0 }, &.{}, .{ .skip_lazy_preforward = true });
+        defer gen.deinit(testing.allocator);
+        const want: []const u32 = if (folds) &.{prompt.len} else &.{ prompt.len - 1, 1 };
+        try testing.expectEqualSlices(u32, want, T.rows[0..T.n]);
+    }
+}
+
+// Bar: the load tells a model with a ready hook once (`driver.ready`), with its own model pointer; a table built before
+// the hook, or without one, is never called.
+test "plugin load: the ready hook reaches the model once, and a table without it is skipped" {
+    const T = struct {
+        var calls: u32 = 0;
+        var seen: ?*anyopaque = null;
+        fn ready(m: *anyopaque) callconv(.c) void {
+            calls += 1;
+            seen = m;
+        }
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.ready = &ready;
+            break :blk t;
+        };
+        const older: abi.ModelTable = blk: {
+            var t = table;
+            t.size = abi.ModelTable.min_size;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5a1b);
+    defer b.close();
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 0), T.calls);
+    b.xfm.plugin.?.table = &T.table;
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 1), T.calls);
+    try testing.expect(T.seen.? == b.xfm.plugin.?.model);
+    b.xfm.plugin.?.table = &T.older;
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 1), T.calls);
+}
+
 test "plugin forward: an ablated request hands every forward and draft round its direction, a plain one none, a plugin without the cap refuses" {
     const T = struct {
         var seen: ?struct { rows: c_int, cols: c_int, strength: f32, key: u64, first: f32 } = null;
