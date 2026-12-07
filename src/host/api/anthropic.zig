@@ -813,6 +813,7 @@ pub fn handleAnthropicMessages(
     const eos_slice = config.eosTokenSlice();
     var sampling = request_mod.SamplingParams{
         .temperature = temperature,
+        .thinking_temperature = sampled.thinking_temperature,
         .top_p = top_p,
         .top_k = top_k,
         .min_p = min_p,
@@ -857,6 +858,7 @@ pub fn handleAnthropicMessages(
     defer if (think_bound) |tb| allocator.free(tb.forced);
     const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
     if (think_bound) |*tb| sampling.think_bound = tb;
+    if (sampled.thinking_temperature) |tt| if (think_bound != null) log.info("  thinking_temp={d:.2} (answer={d:.2})\n", .{ tt, temperature });
 
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
     defer if (tool_force) |tf| allocator.free(tf.forced);

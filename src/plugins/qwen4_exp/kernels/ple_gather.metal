@@ -3,19 +3,24 @@ const ulong idx = thread_position_in_grid.x;
 const long S = params[0];
 const long NH = params[1];
 const long DIM = params[5];
-if (long(idx) >= S * NH * DIM) return;
+const long B = params[87];
+if (long(idx) >= B * S * NH * DIM) return;
 const long i = long(idx) % DIM;
 const long h = (long(idx) / DIM) % NH;
 const long ctx = params[3] - 1;
 const uint eos = uint(params[4]);
-const long c = long(idx) / (DIM * NH) + ctx;
+const long t_flat = long(idx) / (DIM * NH);
+const long b = t_flat / S;
+const long c = (t_flat % S) + ctx;
+const long prev_off = b * ctx;
+const long ids_off = b * S;
 
 // NgramHash.rowIds: a shifted token reads as eos once the shift crosses an eos.
-ulong mixed = ulong(ple_tok(prev, ids, ctx, c)) * ulong(params[13]);
+ulong mixed = ulong(ple_tok_at(prev, prev_off, ids, ids_off, ctx, c)) * ulong(params[13]);
 bool cut = false;
 const long order = 2 + h / params[2];
 for (long pos = 1; pos < order; pos++) {
-  const uint tok = ple_tok(prev, ids, ctx, c - pos);
+  const uint tok = ple_tok_at(prev, prev_off, ids, ids_off, ctx, c - pos);
   cut = cut || tok == eos;
   mixed ^= ulong(cut ? eos : tok) * ulong(params[13 + pos]);
 }

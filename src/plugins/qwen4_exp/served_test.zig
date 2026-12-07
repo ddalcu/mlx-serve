@@ -274,6 +274,58 @@ test "qwen4_exp served: batched rows and a batched verify equal the legacy tick 
     try oracle.close();
 }
 
+test "qwen4_exp served: batched decode below QSA budget evaluates QSA history arrays each tick" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p = try Pair.open(.q4, 43);
+    defer p.close();
+    const x = &p.served;
+    const inner = intree.inner(x) orelse return error.NoInnerTrunk;
+
+    var slots: [2]Slot = undefined;
+    for (&slots) |*s| try s.init(p.scfg.num_hidden_layers);
+    defer for (&slots) |*s| s.deinit(x);
+
+    for ([_][]const i32{ &.{ 4, 8 }, &.{ 15, 16 } }, 0..) |pr, i| {
+        var g = ops.Graph.init(a, mlx.gpuStream());
+        defer g.deinit();
+        const l = try g.adopt(try x.forwardWith(&slots[i].ctx, try tokens(&g, pr)));
+        try mlx.check(mlx.mlx_array_eval(l));
+        slots[i].off = pr.len;
+    }
+
+    const ctxs = [_]*ForwardCtx{ &slots[0].ctx, &slots[1].ctx };
+    // Keep kv <= budget + ratio - 1 (11) so `qsaMaskBatched` returns null and `logits` does not depend on QSA history.
+    for ([_][2]u32{ .{ 11, 12 }, .{ 13, 14 }, .{ 15, 16 }, .{ 17, 18 } }) |next| {
+        const offs = [_]u32{ @intCast(slots[0].off), @intCast(slots[1].off) };
+        const rows = try x.forwardMoeBatchedDecode(&next, &ctxs, &offs, null);
+        defer {
+            for (rows) |r| _ = mlx.mlx_array_free(r);
+            a.free(rows);
+        }
+        for (rows) |r| try mlx.check(mlx.mlx_array_eval(r));
+        try mlx.check(mlx.mlx_synchronize(x.s));
+        for (&slots) |*s| s.off += 1;
+
+        var checked: usize = 0;
+        for (inner.moe_layers, 0..) |*lw, li| {
+            if (lw.is_linear or lw.ple != null) continue;
+            for (&slots) |*s| {
+                const e = &s.ssm[li];
+                inline for (.{ e.qsa_key_buf, e.aux_state, e.qsa_pooled_buf, e.qsa_pooled }) |arr| {
+                    if (arr.ctx != null) {
+                        var avail = false;
+                        try mlx.check(mlx._mlx_array_is_available(&avail, arr));
+                        try testing.expect(avail);
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        try testing.expect(checked > 0);
+    }
+}
+
 test "qwen4_exp served: greedy decode and MTP rounds emit the legacy tokens and accepted counts" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     // A random head drafts what the trunk rejects (every round rolls back); a sign-reading lm_head makes the head

@@ -9,6 +9,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const qwen4 = @import("qwen4_exp.zig");
 const qwen4_ple = @import("ple_table.zig");
+const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 
 /// Why the loader picked its arm. Everything but `.gpu` serves the host gather.
 pub const Arm = enum { gpu, off, bits, misaligned, too_large, low_memory };
@@ -210,42 +211,55 @@ const P_VOCAB = P_MULT + qwen4.MAX_NGRAM_SIZE;
 const P_OFFSETS = P_VOCAB + qwen4.MAX_HEADS;
 const P_SCALE = P_OFFSETS + qwen4.MAX_HEADS;
 const P_NVFP4 = P_SCALE + 1;
-pub const P_LEN = P_NVFP4 + 1;
+const P_BATCH = P_NVFP4 + 1;
+pub const P_LEN = P_BATCH + 1;
 comptime {
     // ple_gather.metal reads these slots by literal.
-    std.debug.assert(P_VOCAB == 21 and P_OFFSETS == 53 and P_SCALE == 85 and P_NVFP4 == 86);
+    std.debug.assert(P_VOCAB == 21 and P_OFFSETS == 53 and P_SCALE == 85 and P_NVFP4 == 86 and P_BATCH == 87);
 }
 
-/// The kernel's `params` for `n` ids.
-pub fn params(tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, n: usize) [P_LEN]i64 {
+/// The kernel's `params` for `batch` slots x `seq_len` ids per slot.
+pub fn paramsBatched(tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, batch: usize, seq_len: usize) [P_LEN]i64 {
     var p: [P_LEN]i64 = @splat(0);
-    const head = [_]i64{ @intCast(n), h.n_heads, h.heads_per_ngram, h.ngram_size, h.eos, t.dim, t.bits, t.group_size, t.wcols, t.scols, @intCast(tbl.w_off), @intCast(tbl.s_off), @intCast(tbl.b_off) };
+    const head = [_]i64{ @intCast(seq_len), h.n_heads, h.heads_per_ngram, h.ngram_size, h.eos, t.dim, t.bits, t.group_size, t.wcols, t.scols, @intCast(tbl.w_off), @intCast(tbl.s_off), @intCast(tbl.b_off) };
     @memcpy(p[0..P_MULT], &head);
     @memcpy(p[P_MULT..P_VOCAB], &h.multipliers);
     @memcpy(p[P_VOCAB..P_OFFSETS], &h.vocab);
     @memcpy(p[P_OFFSETS..P_SCALE], &h.offsets);
     p[P_SCALE] = @as(u32, @bitCast(tbl.scale));
     p[P_NVFP4] = @intFromBool(t.fmt == .nvfp4);
+    p[P_BATCH] = @intCast(batch);
     return p;
 }
 
-/// bf16 `[S, n_heads * dim]` for the `S` ids of `ids` (any integer dtype, may be lazy),
-/// hashed against `prev` (the `ngram_size - 1` tokens before them). GPU stream only.
-pub fn embed(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, ids: mlx.mlx_array, prev: []const u32) !mlx.mlx_array {
-    std.debug.assert(prev.len == h.ngram_size - 1);
+/// The kernel's `params` for `n` serial ids (`batch = 1`).
+pub fn params(tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, n: usize) [P_LEN]i64 {
+    return paramsBatched(tbl, h, t, 1, n);
+}
+
+/// bf16 `[B * S, n_heads * dim]` for `batch` slots x `seq_len` ids of `ids` (any integer dtype,
+/// may be lazy), hashed against each slot's `ngram_size - 1` prefix tokens in `prev`. GPU stream only.
+pub fn embedBatched(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, ids: mlx.mlx_array, prev: []const u32, batch: usize, seq_len: usize) !mlx.mlx_array {
+    const ctx_len: usize = h.ngram_size - 1;
+    std.debug.assert(batch >= 1 and prev.len == batch * ctx_len);
     const n: usize = mlx.mlx_array_size(ids);
+    std.debug.assert(n == batch * seq_len);
     const width: usize = @as(usize, h.n_heads) * t.dim;
     if (n * width > std.math.maxInt(c_int)) return error.PleChunkTooWide;
-    const p = params(tbl, h, t, n);
+    const p = paramsBatched(tbl, h, t, batch, seq_len);
     const params_arr = mlx.mlx_array_new_data(&p, &[_]c_int{P_LEN}, 1, .int64);
     defer _ = mlx.mlx_array_free(params_arr);
-    var prev_i: [qwen4.MAX_NGRAM_SIZE]i32 = undefined;
-    for (prev, 0..) |v, k| prev_i[k] = @intCast(v);
-    const prev_arr = mlx.mlx_array_new_data(&prev_i, &[_]c_int{@intCast(prev.len)}, 1, .int32);
+    var prev_buf: [MAX_BATCH_ROWS * qwen4.MAX_NGRAM_SIZE]i32 = undefined;
+    if (prev.len > prev_buf.len) return error.PleGroupTooWide;
+    for (prev, 0..) |v, k| prev_buf[k] = @intCast(v);
+    const prev_arr = mlx.mlx_array_new_data(&prev_buf, &[_]c_int{@intCast(prev.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(prev_arr);
     var ids_i = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids_i);
     try mlx.check(mlx.mlx_astype(&ids_i, ids, .int32, s));
+    var ids_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids_c);
+    try mlx.check(mlx.mlx_contiguous(&ids_c, ids_i, false, s));
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -253,7 +267,7 @@ pub fn embed(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t: *const
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 2, .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n * width), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    const ins = mlx.mlx_vector_array_new_data(&.{ tbl.arr, ids_i, prev_arr, params_arr }, 4);
+    const ins = mlx.mlx_vector_array_new_data(&.{ tbl.arr, ids_c, prev_arr, params_arr }, 4);
     defer _ = mlx.mlx_vector_array_free(ins);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
@@ -263,6 +277,12 @@ pub fn embed(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t: *const
     try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
     dispatches += 1;
     return out;
+}
+
+/// bf16 `[S, n_heads * dim]` for the `S` ids of `ids` (any integer dtype, may be lazy),
+/// hashed against `prev` (the `ngram_size - 1` tokens before them). GPU stream only.
+pub fn embed(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, ids: mlx.mlx_array, prev: []const u32) !mlx.mlx_array {
+    return embedBatched(s, tbl, h, t, ids, prev, 1, mlx.mlx_array_size(ids));
 }
 
 // ── tests ──
@@ -620,4 +640,44 @@ test "ple gpu: the real ngram table embeds bit-identical to the CPU gather past 
     try testing.expect(std.mem.max(i64, rows) * @as(i64, @intCast(row_bytes)) > 1 << 32);
     try expectArmsEqual(tbl, &h, &table, prev[0 .. h.ngram_size - 1], ids);
     try expectArmsEqual(tbl, &h, &table, prev[0 .. h.ngram_size - 1], ids[0..8192]);
+}
+
+test "ple gpu: batched embed matches per-slot CPU gather across heterogeneous histories" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const h = try testHash(4, 6);
+    var fx = try writeFixture(8, h.total_rows, 64, 32, 3);
+    defer fx.deinit();
+    const tbl = try wrap(&fx.table);
+    defer tbl.release();
+    const prev_slots = [_][3]u32{
+        .{ 11, 22, 33 },
+        .{ 44, TEST_EOS, 55 },
+        .{ TEST_EOS, TEST_EOS, 77 },
+    };
+    const ids_slots = [_][2]u32{
+        .{ 101, 102 },
+        .{ 201, TEST_EOS },
+        .{ 301, 302 },
+    };
+    var prev_flat: [9]u32 = undefined;
+    var ids_flat_i32: [6]i32 = undefined;
+    var want = try testing.allocator.alloc(u16, 6 * h.n_heads * fx.table.dim);
+    defer testing.allocator.free(want);
+    const stride = 2 * h.n_heads * fx.table.dim;
+    for (0..3) |b| {
+        @memcpy(prev_flat[b * 3 ..][0..3], &prev_slots[b]);
+        ids_flat_i32[b * 2] = @intCast(ids_slots[b][0]);
+        ids_flat_i32[b * 2 + 1] = @intCast(ids_slots[b][1]);
+        const slot_want = try cpuRows(&h, &fx.table, &prev_slots[b], &ids_slots[b]);
+        defer testing.allocator.free(slot_want);
+        @memcpy(want[b * stride ..][0..stride], slot_want);
+    }
+    const ishape = [_]c_int{ 3, 2 };
+    const ids_arr = mlx.mlx_array_new_data(&ids_flat_i32, &ishape, 2, .int32);
+    defer _ = mlx.mlx_array_free(ids_arr);
+    const out = try embedBatched(mlx.gpuStream(), tbl, &h, &fx.table, ids_arr, &prev_flat, 3, 2);
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    const got_d = mlx.mlx_array_data_bfloat16(out) orelse return error.MlxArrayDataNull;
+    try testing.expectEqualSlices(u16, want, got_d[0..want.len]);
 }

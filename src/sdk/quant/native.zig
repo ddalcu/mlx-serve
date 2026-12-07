@@ -383,7 +383,9 @@ test "quant nvfp4: ModelOpt's weight_scale_2 reaches MLX as amax / (448 * 6)" {
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    try modelopt_pack.writeMiniPack(a, testing.io, tmp.dir, .{ .layers = 1, .experts = 1 });
+    // No expert layers: building banks reads the machine's memory pressure, and an 8 GB Mac
+    // under a test run pages, so the load would stop by name before this linear is checked.
+    try modelopt_pack.writeMiniPack(a, testing.io, tmp.dir, .{ .layers = 0, .experts = 0 });
 
     const w = try randW(prng.random(), &.{ N, K }, s);
     defer _ = mlx.mlx_array_free(w);
@@ -398,7 +400,10 @@ test "quant nvfp4: ModelOpt's weight_scale_2 reaches MLX as amax / (448 * 6)" {
     try weights.put(base ++ ".weight", bytes);
     try weights.put(base ++ ".weight_scale", try share(q.sc));
     try weights.put(base ++ ".weight_scale_2", mlx.mlx_array_new_data(&s2, &[_]c_int{1}, 1, .float32));
-    try modelopt_pack.adapt(&weights, dir, null, false, null, null);
+    modelopt_pack.adapt(&weights, dir, null, false, null, null) catch |err| {
+        weights.deinit();
+        return err;
+    };
     var r = resident.Resident.adopt(weights);
     defer r.deinit();
 
