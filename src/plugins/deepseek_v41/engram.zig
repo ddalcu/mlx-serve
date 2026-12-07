@@ -1266,7 +1266,7 @@ fn writeDs4Fixture(io: std.Io, dir: std.Io.Dir) !void {
     try b.appendSlice(a, "GGUF" ++ std.mem.toBytes(@as(u32, 3)) ++ std.mem.toBytes(@as(u64, 2)) ++ std.mem.toBytes(@as(u64, 0)));
     const tensors = [_]struct { []const u8, []const u64, u32, u64 }{
         .{ "x", &.{8}, 0, 0 },
-        .{ "blk.1." ++ ds41_gguf.engram_leaf, &.{ 66, 4 }, @backingInt(ds41_gguf.engram_row_type), 32 },
+        .{ "blk.1." ++ ds41_gguf.engram_leaf, &.{ 66, 4 }, @intFromEnum(ds41_gguf.engram_row_type), 32 },
     };
     for (tensors) |t| {
         try b.appendSlice(a, &std.mem.toBytes(@as(u64, t[0].len)));
