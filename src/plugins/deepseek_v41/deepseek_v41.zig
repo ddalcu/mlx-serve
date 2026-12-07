@@ -6445,6 +6445,13 @@ fn spIndexFits(m: *const Dsv41Model, sp: *const Spans, li: usize) ?Shard {
 /// top-k picks into `sp.topks`. Every rank hands `tp_gather` the same padded `[sum_sr, k_top]` shape regardless
 /// of `sp.L` or `tp.size`.
 fn spIndexSpans(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, h: A, qr: A, tp: Shard) !void {
+    const r: usize = m.layers[li].ratio;
+    const max_sr = igroup.shardRows(sp.span, tp.size);
+    const ig_g = igroup.groupSpans(sp.xs.len, max_sr, (sp.p0 + sp.L) / r);
+    return spIndexSpansGrouped(m, gpa, st, sp, li, h, qr, tp, ig_g);
+}
+
+fn spIndexSpansGrouped(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, h: A, qr: A, tp: Shard, ig_g: usize) !void {
     const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
     const ly = &m.layers[li];
     const iw = &ly.idx.?;
@@ -6455,13 +6462,11 @@ fn spIndexSpans(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const S
     const is_cand_src = cand_src >= 0 and li == @as(usize, @intCast(cand_src));
     const tp_size: usize = tp.size;
     const tp_rank: usize = tp.rank;
-    const max_sr = igroup.shardRows(sp.span, tp_size);
-    const ig_g = igroup.groupSpans(n_spans, max_sr, (sp.p0 + sp.L) / r);
-    const parts = try gpa.alloc(A, ig_g);
+    const parts = try gpa.alloc(A, @min(n_spans, @max(1, ig_g)));
     defer gpa.free(parts);
     var g_start: usize = 0;
     while (g_start < n_spans) {
-        const g_end = @min(n_spans, g_start + ig_g);
+        const g_end = @min(n_spans, g_start + @max(1, ig_g));
         var gsc = Scope.init(gpa, m.s);
         defer gsc.deinit();
         var sum_sr: usize = 0;
@@ -9797,10 +9802,11 @@ test "dsv41 index_nax_wide: wide NAX scorer and candidate-block gather match idx
         }
     }
 
-    // Candidate-block gather parity against tiled scores masked to the same blocks (including -1 padding and partial last block).
+    // Candidate-block gather parity against tiled scores masked to the same blocks (including -1 padding, partial last block, and ratio 2).
     const bs: usize = 8;
     for ([_]struct { L: usize, nb: usize, kb: usize, p0: usize, ratio: usize }{
         .{ .L = 17, .nb = 67, .kb = 5, .p0 = 50, .ratio = 1 },
+        .{ .L = 20, .nb = 140, .kb = 12, .p0 = 100, .ratio = 2 },
         .{ .L = 33, .nb = 520, .kb = 32, .p0 = 400, .ratio = 1 },
     }) |gc| {
         const in = try randIdxInputs(&sc, key, gc.L, gc.nb, 32, 128, .bfloat16, true);
@@ -9962,7 +9968,7 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
     }
     m.layers = &layers;
 
-    const max_L: usize = 96;
+    const max_L: usize = 160;
     const total_keys = p0 + max_L;
     var idx_keys = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_random_normal(&idx_keys, &[_]c_int{ ci(total_keys), ci(ihd) }, 2, .bfloat16, 0, 1.0, key, s));
@@ -9972,23 +9978,88 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
     };
     var st: State = .{ .gpa = gpa, .n = total_keys, .layers = &lstates };
 
+    // Independent oracle for wide gather pick reconstruction (blk * bs + off) against bool-masked full-scan scores.
+    if (m.idx_nax_wide_gather_kernel != null) {
+        const L_ora = 48;
+        const nb_ora = p0 + L_ora;
+        var h_ora_a = mlx.mlx_array_new();
+        var qr_ora_a = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&h_ora_a, &[_]c_int{ ci(L_ora), ci(d_in) }, 2, .bfloat16, 0, 1.0, key, s));
+        try mlx.check(mlx.mlx_random_normal(&qr_ora_a, &[_]c_int{ ci(L_ora), ci(d_in) }, 2, .bfloat16, 0, 1.0, key, s));
+        const h_ora = try sc.keep(h_ora_a);
+        const qr_ora = try sc.keep(qr_ora_a);
+
+        var sh_g: Shared = .{};
+        _ = try indexer(&sc, &m, &st, 0, &layers[0].idx.?, h_ora, qr_ora, p0, &sh_g);
+        try testing.expectEqual(mlx.mlx_dtype.int32, mlx.mlx_array_dtype(sh_g.cand));
+        const gather_picks = try hostI32(try indexer(&sc, &m, &st, 1, &layers[1].idx.?, h_ora, qr_ora, p0, &sh_g));
+        defer gpa.free(gather_picks);
+
+        const saved_gk = m.idx_nax_wide_gather_kernel;
+        m.idx_nax_wide_gather_kernel = null;
+        defer m.idx_nax_wide_gather_kernel = saved_gk;
+        var sh_b: Shared = .{};
+        _ = try indexer(&sc, &m, &st, 0, &layers[0].idx.?, h_ora, qr_ora, p0, &sh_b);
+        try testing.expectEqual(mlx.mlx_dtype.bool_, mlx.mlx_array_dtype(sh_b.cand));
+
+        const iw1 = &layers[1].idx.?;
+        const q1 = try ropeQat(&sc, &m, try sc.reshape(try iw1.wq_b.apply(&sc, qr_ora), &.{ ci(L_ora), ci(ih), ci(ihd) }), m.rope_yarn.fwd, try sc.i(ci(p0)), 1.0, .fp4_ue8m0, .float32);
+        const w1 = try rowLinear(&sc, &iw1.weights_proj, h_ora);
+        const wsc1: f32 = 1.0 / @sqrt(@as(f32, ihd)) / @sqrt(@as(f32, ih));
+        const keys_ora = try sc.keep(try st.layers[0].idx_k.?.view(nb_ora, s));
+        var full_s = try indexScores(&sc, &m, q1, keys_ora, w1, wsc1, p0, 1);
+        var rep_o = mlx.mlx_array_new();
+        const rep = try sc.res(mlx.mlx_repeat_axis(&rep_o, sh_b.cand, ci(bs), -1, s), &rep_o);
+        full_s = try sc.where(try sc.slice(rep, -1, 0, nb_ora), full_s, try sc.f(-std.math.inf(f32)));
+        const masked_scores = try hostF32(full_s);
+        defer gpa.free(masked_scores);
+        const sorted_buf = try gpa.alloc(f32, nb_ora);
+        defer gpa.free(sorted_buf);
+        for (0..L_ora) |r| {
+            const prow = gather_picks[r * k_top ..][0..k_top];
+            for (1..k_top) |j| try testing.expect(prow[j] > prow[j - 1]);
+            const srow = masked_scores[r * nb_ora ..][0..nb_ora];
+            @memcpy(sorted_buf, srow);
+            std.mem.sort(f32, sorted_buf, {}, std.sort.desc(f32));
+            const kth = sorted_buf[k_top - 1];
+            try testing.expect(std.math.isFinite(kth));
+            const tol = 1e-4 * @max(1.0, @abs(kth));
+            for (prow) |p| {
+                try testing.expect(p >= 0 and @as(usize, @intCast(p)) < p0 + r + 1);
+                try testing.expect(srow[@intCast(p)] >= kth - tol);
+            }
+        }
+    }
+
     const Mock = struct {
+        const max_groups = 8;
         var mode: enum { record, replay } = .record;
-        var expected_rows: ?usize = null;
-        var recorded: A = none;
-        var replayed: A = none;
+        var expected_rows: [max_groups]?usize = @splat(null);
+        var recorded: [max_groups]A = @splat(none);
+        var replayed: [max_groups]A = @splat(none);
+        var call_idx: usize = 0;
         var tp_size: usize = 1;
 
+        fn resetRecorded() void {
+            for (&recorded) |*x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x.*);
+                x.* = none;
+            };
+        }
+
         fn gather(x: A) anyerror!A {
+            try testing.expect(call_idx < max_groups);
             try testing.expectEqual(mlx.mlx_dtype.int32, mlx.mlx_array_dtype(x));
             try testing.expectEqual(@as(usize, 2), mlx.getShape(x).len);
             try testing.expectEqual(@as(usize, k_top), dim(x, 1));
-            if (expected_rows) |er| try testing.expectEqual(er, dim(x, 0)) else expected_rows = dim(x, 0);
+            const ci_idx = call_idx;
+            call_idx += 1;
+            if (expected_rows[ci_idx]) |er| try testing.expectEqual(er, dim(x, 0)) else expected_rows[ci_idx] = dim(x, 0);
             if (mode == .record) {
                 var o = mlx.mlx_array_new();
                 _ = mlx.mlx_array_set(&o, x);
-                if (recorded.ctx != null) _ = mlx.mlx_array_free(recorded);
-                recorded = o;
+                if (recorded[ci_idx].ctx != null) _ = mlx.mlx_array_free(recorded[ci_idx]);
+                recorded[ci_idx] = o;
                 // Return a dummy [tp_size * rows, k_top] tensor during per-rank recording.
                 var reps: [4]A = undefined;
                 for (reps[0..tp_size]) |*r| r.* = x;
@@ -9999,23 +10070,26 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
                 return stacked;
             }
             var o = mlx.mlx_array_new();
-            _ = mlx.mlx_array_set(&o, replayed);
+            _ = mlx.mlx_array_set(&o, replayed[ci_idx]);
             return o;
         }
     };
     clusterHooks().tp_gather = &Mock.gather;
     defer {
         clusterHooks().tp_gather = null;
-        if (Mock.recorded.ctx != null) _ = mlx.mlx_array_free(Mock.recorded);
-        Mock.recorded = none;
+        Mock.resetRecorded();
     }
 
-    // Aligned + odd L where every shard > region_rows (bit-exact across L0->L1), plus multi-span odd trailing span & zero-row shard.
-    const Case = struct { L: usize, span: usize, tp_size: usize, exact: bool };
+    // Covers aligned spans, consecutive padded spans (18/18/17), multi-group TP cuts (ig_g = 2),
+    // column padding (nb < k_top), partial trailing spans, and zero-row shards.
+    const Case = struct { L: usize, span: usize, tp_size: usize, exact: bool, p0_case: usize = p0, group_override: ?usize = null };
     for ([_]Case{
         .{ .L = 96, .span = 48, .tp_size = 2, .exact = true },
+        .{ .L = 159, .span = 53, .tp_size = 3, .exact = true },
+        .{ .L = 159, .span = 53, .tp_size = 3, .exact = true, .group_override = 2 },
         .{ .L = 71, .span = 71, .tp_size = 3, .exact = true },
         .{ .L = 75, .span = 75, .tp_size = 4, .exact = true },
+        .{ .L = 10, .span = 10, .tp_size = 2, .exact = true, .p0_case = 4 },
         .{ .L = 59, .span = 24, .tp_size = 2, .exact = false },
         .{ .L = 59, .span = 24, .tp_size = 3, .exact = false },
         .{ .L = 59, .span = 24, .tp_size = 4, .exact = false },
@@ -10050,7 +10124,7 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
                 gpa.free(ref_held);
             }
             @memset(ref_held, none);
-            const ref_sp = spansOf(ref_held, n_spans, 0, cs.span, cs.L, p0);
+            const ref_sp = spansOf(ref_held, n_spans, 0, cs.span, cs.L, cs.p0_case);
             ref_l0 = try gpa.alloc([]i32, n_spans);
             @memset(ref_l0, &.{});
             ref_l1 = try gpa.alloc([]i32, n_spans);
@@ -10058,9 +10132,9 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
             for (0..n_spans) |k| {
                 const lo, const hi = ref_sp.bounds(k);
                 var sh: Shared = .{};
-                const p_l0 = try indexer(&sc, &m, &st, 0, &layers[0].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh);
+                const p_l0 = try indexer(&sc, &m, &st, 0, &layers[0].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), cs.p0_case + lo, &sh);
                 ref_l0[k] = try hostI32(p_l0);
-                const p_l1 = try indexer(&sc, &m, &st, 1, &layers[1].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh);
+                const p_l1 = try indexer(&sc, &m, &st, 1, &layers[1].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), cs.p0_case + lo, &sh);
                 ref_l1[k] = try hostI32(p_l1);
             }
         }
@@ -10076,12 +10150,13 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
         @memset(rank_cands, none);
 
         for ([_]usize{ 0, 1 }) |li| {
-            Mock.expected_rows = null;
+            Mock.expected_rows = @splat(null);
             Mock.tp_size = cs.tp_size;
-            var mines: [4]A = @splat(none);
-            defer for (&mines) |*x| if (x.ctx != null) {
+            var mines: [Mock.max_groups][4]A = @splat(@splat(none));
+            defer for (&mines) |*grp| for (grp) |*x| if (x.ctx != null) {
                 _ = mlx.mlx_array_free(x.*);
             };
+            var n_groups: usize = 0;
             for (0..cs.tp_size) |rank| {
                 const sp_held = try gpa.alloc(A, n_spans * 4);
                 defer {
@@ -10091,20 +10166,28 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
                     gpa.free(sp_held);
                 }
                 @memset(sp_held, none);
-                const sp = spansOf(sp_held, n_spans, 0, cs.span, cs.L, p0);
+                const sp = spansOf(sp_held, n_spans, 0, cs.span, cs.L, cs.p0_case);
                 for (0..n_spans) |k| hold(&sp.cands[k], rank_cands[rank * n_spans + k]);
                 m.tp = .{ .rank = @intCast(rank), .size = @intCast(cs.tp_size) };
-                try testing.expect(spIndexFits(&m, &sp, li) != null);
+                if (cs.p0_case >= igroup.sp_auto_p0) try testing.expect(spIndexFits(&m, &sp, li) != null);
                 Mock.mode = .record;
-                try spIndexSpans(&m, gpa, &st, &sp, li, h, qr, m.tp.?);
-                mines[rank] = Mock.recorded;
-                Mock.recorded = none;
+                Mock.call_idx = 0;
+                if (cs.group_override) |go|
+                    try spIndexSpansGrouped(&m, gpa, &st, &sp, li, h, qr, m.tp.?, go)
+                else
+                    try spIndexSpans(&m, gpa, &st, &sp, li, h, qr, m.tp.?);
+                if (rank == 0) n_groups = Mock.call_idx else try testing.expectEqual(n_groups, Mock.call_idx);
+                for (0..n_groups) |g| {
+                    mines[g][rank] = Mock.recorded[g];
+                    Mock.recorded[g] = none;
+                }
                 if (li == 0) {
                     for (0..n_spans) |k| hold(&rank_cands[rank * n_spans + k], sp.cands[k]);
                 }
             }
-            // Replay real concatenated all_gather through spIndexSpans and verify unpacked sp.topks.
-            const all_gathered = try sc.concat(mines[0..cs.tp_size], 0);
+            if (cs.group_override) |go| try testing.expectEqual((n_spans + go - 1) / go, n_groups);
+            // Replay real concatenated all_gather per group through spIndexSpans and verify unpacked sp.topks.
+            for (0..n_groups) |g| Mock.replayed[g] = try sc.concat(mines[g][0..cs.tp_size], 0);
             const sp_held = try gpa.alloc(A, n_spans * 4);
             defer {
                 for (sp_held) |x| if (x.ctx != null) {
@@ -10113,24 +10196,29 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
                 gpa.free(sp_held);
             }
             @memset(sp_held, none);
-            const sp = spansOf(sp_held, n_spans, 0, cs.span, cs.L, p0);
+            const sp = spansOf(sp_held, n_spans, 0, cs.span, cs.L, cs.p0_case);
             for (0..n_spans) |k| hold(&sp.cands[k], rank_cands[k]);
             m.tp = .{ .rank = 0, .size = @intCast(cs.tp_size) };
             Mock.mode = .replay;
-            Mock.replayed = all_gathered;
-            try spIndexSpans(&m, gpa, &st, &sp, li, h, qr, m.tp.?);
+            Mock.call_idx = 0;
+            if (cs.group_override) |go|
+                try spIndexSpansGrouped(&m, gpa, &st, &sp, li, h, qr, m.tp.?, go)
+            else
+                try spIndexSpans(&m, gpa, &st, &sp, li, h, qr, m.tp.?);
+            try testing.expectEqual(n_groups, Mock.call_idx);
             const refs = if (li == 0) ref_l0 else ref_l1;
             for (0..n_spans) |k| {
                 const lo, const hi = sp.bounds(k);
+                const kk = @min(@as(usize, k_top), cs.p0_case + hi);
                 const got = try hostI32(sp.topks[k]);
                 defer gpa.free(got);
-                try testing.expectEqual((hi - lo) * k_top, got.len);
+                try testing.expectEqual((hi - lo) * kk, got.len);
                 if (cs.exact) {
                     try testing.expectEqualSlices(i32, refs[k], got);
                 } else {
                     for (0..hi - lo) |r| {
-                        const visible = p0 + lo + r + 1;
-                        for (got[r * k_top ..][0..k_top]) |p| try testing.expect(p >= 0 and @as(usize, @intCast(p)) < visible);
+                        const visible = cs.p0_case + lo + r + 1;
+                        for (got[r * kk ..][0..kk]) |p| try testing.expect(p >= 0 and @as(usize, @intCast(p)) < visible);
                     }
                 }
             }

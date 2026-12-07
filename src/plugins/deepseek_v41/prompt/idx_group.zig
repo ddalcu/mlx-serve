@@ -238,7 +238,9 @@ test "idx_group: TP row shards partition every row once with identical padded sh
     try testing.expect(!gatherWideOn(24576, 8, 2048, 512));
     try testing.expect(gatherWideOn(24577, 8, 2048, 512));
     try testing.expect(gatherWideOn(65536, 8, 2048, 512));
+    try testing.expect(gatherWideOn(65536, 8, 65, 512));
     try testing.expect(!gatherWideOn(65536, 8, 64, 512));
     try testing.expect(!gatherWideOn(65536, 0, 2048, 512));
+    try testing.expect(!gatherWideOn(65536, 0, 2048, 0));
     try testing.expect(!gatherWideOn(100, std.math.maxInt(u32), std.math.maxInt(u32), 512));
 }
