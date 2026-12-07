@@ -1035,73 +1035,132 @@ fn fitOutputsAutograd(
 
     const m = try gpa.alloc(f32, k_taken * hidden);
     const v_mom = try gpa.alloc(f32, k_taken * hidden);
+    const v_best = try gpa.alloc(f32, k_taken * hidden);
+    const v_overall = try gpa.alloc(f32, k_taken * hidden);
     defer {
         gpa.free(m);
         gpa.free(v_mom);
+        gpa.free(v_best);
+        gpa.free(v_overall);
     }
-    @memset(m, 0);
-    @memset(v_mom, 0);
+    @memset(v_overall, 0);
+    var overall_best: f32 = std.math.inf(f32);
 
     const v_shape = [_]c_int{ @intCast(k_taken), @intCast(hidden) };
-    var last_loss: f32 = std.math.inf(f32);
     const mb_size: usize = @min(@as(usize, 3), train_exs.len);
     var mb_buf: [3]Example = undefined;
-    var cursor: usize = 0;
 
-    for (1..opts.max_steps + 1) |step| {
-        emitProgress(opts, "values", step, opts.max_steps, "fitting output weights via autograd");
-
-        // Rotating mini-batch of 3 examples per step (~2.3x faster per step than full batch).
-        for (0..mb_size) |bi| {
-            mb_buf[bi] = train_exs[cursor % train_exs.len];
-            cursor += 1;
+    // Up to 2 attempts: pass 0 = fast mini-batch with adaptive LR; pass 1 = retry-on-overshoot at gentler LR + full batch.
+    for (0..2) |attempt| {
+        if (attempt == 1 and overall_best <= 0.12) break;
+        if (attempt == 1) {
+            log.info("[slide] retry-on-overshoot: pass 1 best_loss={d:.4} > 0.12, retrying at gentler LR + full batch\n", .{overall_best});
         }
-        payload.exs = mb_buf[0..mb_size];
+        @memset(v_host, 0);
+        @memset(v_best, 0);
+        @memset(m, 0);
+        @memset(v_mom, 0);
 
-        const v_arr = mlx.mlx_array_new_data(v_host.ptr, &v_shape, 2, .float32);
-        defer _ = mlx.mlx_array_free(v_arr);
-        const in_vec = mlx.mlx_vector_array_new_value(v_arr);
-        defer _ = mlx.mlx_vector_array_free(in_vec);
+        const max_s: usize = if (attempt == 0) opts.max_steps else @min(opts.max_steps, @as(usize, 18));
+        const base_lr_hi: f32 = if (attempt == 0) 0.032 else 0.018;
+        const base_lr_lo: f32 = if (attempt == 0) 0.008 else 0.005;
+        var lr_scale: f32 = 1.0;
+        var best_loss: f32 = std.math.inf(f32);
+        var adam_step: usize = 0;
+        var cursor: usize = 0;
 
-        var val_vec: mlx.mlx_vector_array = .{};
-        var grad_vec: mlx.mlx_vector_array = .{};
-        try mlx.check(mlx.mlx_closure_value_and_grad_apply(&val_vec, &grad_vec, vag, in_vec));
-        defer _ = mlx.mlx_vector_array_free(val_vec);
-        defer _ = mlx.mlx_vector_array_free(grad_vec);
+        for (1..max_s + 1) |step| {
+            emitProgress(opts, "values", step, max_s, if (attempt == 0) "fitting output weights via autograd" else "retry-on-overshoot output fit");
 
-        var loss_arr = mlx.mlx_array_new();
-        var grad_arr = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(loss_arr);
-        defer _ = mlx.mlx_array_free(grad_arr);
-        try mlx.check(mlx.mlx_vector_array_get(&loss_arr, val_vec, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&grad_arr, grad_vec, 0));
+            if (attempt == 0) {
+                for (0..mb_size) |bi| {
+                    mb_buf[bi] = train_exs[cursor % train_exs.len];
+                    cursor += 1;
+                }
+                payload.exs = mb_buf[0..mb_size];
+            } else {
+                payload.exs = train_exs;
+            }
 
-        const eval_vec = mlx.mlx_vector_array_new_data(&[_]Array{ loss_arr, grad_arr }, 2);
-        defer _ = mlx.mlx_vector_array_free(eval_vec);
-        try mlx.check(mlx.mlx_eval(eval_vec));
+            const v_arr = mlx.mlx_array_new_data(v_host.ptr, &v_shape, 2, .float32);
+            defer _ = mlx.mlx_array_free(v_arr);
+            const in_vec = mlx.mlx_vector_array_new_value(v_arr);
+            defer _ = mlx.mlx_vector_array_free(in_vec);
 
-        var loss_val: f32 = 0;
-        try mlx.check(mlx.mlx_array_item_float32(&loss_val, loss_arr));
-        last_loss = loss_val;
+            var val_vec: mlx.mlx_vector_array = .{};
+            var grad_vec: mlx.mlx_vector_array = .{};
+            try mlx.check(mlx.mlx_closure_value_and_grad_apply(&val_vec, &grad_vec, vag, in_vec));
+            defer _ = mlx.mlx_vector_array_free(val_vec);
+            defer _ = mlx.mlx_vector_array_free(grad_vec);
 
-        const g_ptr: [*]const f32 = @ptrCast(@alignCast(mlx.mlx_array_data_float32(grad_arr)));
-        const tt: f32 = @floatFromInt(step);
-        const prog = @min(1.0, tt / @as(f32, @floatFromInt(@max(opts.max_steps, 1))));
-        const lr: f32 = 0.015 + 0.030 * 0.5 * (1.0 + @cos(std.math.pi * prog));
-        const bc1 = 1.0 - std.math.pow(f32, 0.9, tt);
-        const bc2 = 1.0 - std.math.pow(f32, 0.999, tt);
-        for (v_host, m, v_mom, 0..) |*vi, *mi, *vmi, idx| {
-            const gi = g_ptr[idx];
-            if (!std.math.isFinite(gi)) continue;
-            mi.* = 0.9 * mi.* + 0.1 * gi;
-            vmi.* = 0.999 * vmi.* + 0.001 * gi * gi;
-            vi.* -= lr * (mi.* / bc1) / (@sqrt(vmi.* / bc2) + 1e-8);
+            var loss_arr = mlx.mlx_array_new();
+            var grad_arr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(loss_arr);
+            defer _ = mlx.mlx_array_free(grad_arr);
+            try mlx.check(mlx.mlx_vector_array_get(&loss_arr, val_vec, 0));
+            try mlx.check(mlx.mlx_vector_array_get(&grad_arr, grad_vec, 0));
+
+            const eval_vec = mlx.mlx_vector_array_new_data(&[_]Array{ loss_arr, grad_arr }, 2);
+            defer _ = mlx.mlx_vector_array_free(eval_vec);
+            try mlx.check(mlx.mlx_eval(eval_vec));
+
+            var loss_val: f32 = 0;
+            try mlx.check(mlx.mlx_array_item_float32(&loss_val, loss_arr));
+
+            // Overshoot detector: if loss spikes sharply above best_loss, roll back to v_best and halve LR.
+            const spiked = !std.math.isFinite(loss_val) or (step > 3 and best_loss < 2.0 and loss_val > best_loss * 1.6);
+            if (spiked) {
+                @memcpy(v_host, v_best);
+                @memset(m, 0);
+                @memset(v_mom, 0);
+                adam_step = 0;
+                lr_scale = @max(0.15, lr_scale * 0.5);
+                log.info("[slide] values step {d}/{d}: spike loss={d:.4} (best={d:.4}) -> rollback & lr_scale={d:.3}\n", .{ step, max_s, loss_val, best_loss, lr_scale });
+                continue;
+            }
+
+            if (loss_val < best_loss) {
+                best_loss = loss_val;
+                @memcpy(v_best, v_host);
+            }
+
+            const g_ptr: [*]const f32 = @ptrCast(@alignCast(mlx.mlx_array_data_float32(grad_arr)));
+            // Global L2 gradient norm clipping (max_norm = 1.0) prevents single-batch blowups.
+            var g_norm_sq: f32 = 0;
+            for (0..v_host.len) |idx| {
+                const gi = g_ptr[idx];
+                if (std.math.isFinite(gi)) g_norm_sq += gi * gi;
+            }
+            const g_norm = @sqrt(g_norm_sq);
+            const clip: f32 = if (g_norm > 1.0) 1.0 / g_norm else 1.0;
+
+            adam_step += 1;
+            const tt: f32 = @floatFromInt(adam_step);
+            const prog = @min(1.0, @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(@max(max_s, 1))));
+            const lr: f32 = lr_scale * (base_lr_lo + (base_lr_hi - base_lr_lo) * 0.5 * (1.0 + @cos(std.math.pi * prog)));
+            const bc1 = 1.0 - std.math.pow(f32, 0.9, tt);
+            const bc2 = 1.0 - std.math.pow(f32, 0.999, tt);
+            for (v_host, m, v_mom, 0..) |*vi, *mi, *vmi, idx| {
+                const raw_g = g_ptr[idx];
+                if (!std.math.isFinite(raw_g)) continue;
+                const gi = raw_g * clip;
+                mi.* = 0.9 * mi.* + 0.1 * gi;
+                vmi.* = 0.999 * vmi.* + 0.001 * gi * gi;
+                vi.* -= lr * (mi.* / bc1) / (@sqrt(vmi.* / bc2) + 1e-8);
+            }
+
+            log.info("[slide] values p{d} step {d}/{d}: loss={d:.4} best={d:.4} (lr={d:.4})\n", .{ attempt + 1, step, max_s, loss_val, best_loss, lr });
+            if (step >= 8 and best_loss < 0.04) break;
         }
 
-        log.info("[slide] values step {d}/{d}: loss={d:.4} (lr={d:.4})\n", .{ step, opts.max_steps, loss_val, lr });
-        if (step >= 8 and loss_val < 0.05) break;
+        if (best_loss < overall_best) {
+            overall_best = best_loss;
+            @memcpy(v_overall, v_best);
+        }
     }
-    return last_loss;
+
+    @memcpy(v_host, v_overall);
+    return overall_best;
 }
 
 // ── Verification & Greedy Generation ────────────────────────────────────────────────────────
