@@ -20,13 +20,13 @@ pub fn shapeEligible(k: u32, n: u32) bool {
 /// The block attention and MLP linears of every DiT the loaders convert (Krea `blocks.N.attn.wq`,
 /// Qwen-Image and MageFlow `transformer_blocks.N.img_mlp...`, H3 `blocks.N.mlp.fc1` and its token
 /// refiner, FLUX.2 `transformer_blocks.N.ff.linear_in` and `single_transformer_blocks.N.attn.to_out`,
-/// LTX `transformer.transformer_blocks.N.audio_attn1.to_q`);
+/// LTX `transformer.transformer_blocks.N.audio_attn1.to_q`, HeartMuLa `flow_matching.estimator.transformer_blocks.N.attn.q_proj`);
 /// modulation, embedders and Krea's text-fusion stack stay packed.
 pub fn converted(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "model.layers.")) {
         return std.mem.indexOf(u8, name, ".nar_self_attn.") != null or std.mem.indexOf(u8, name, ".nar_mlp.") != null;
     }
-    const stacks = [_][]const u8{ "blocks.", "transformer_blocks.", "single_transformer_blocks.", "transformer.transformer_blocks.", "token_refiner.blocks.", "decoder.layers." };
+    const stacks = [_][]const u8{ "blocks.", "transformer_blocks.", "single_transformer_blocks.", "transformer.transformer_blocks.", "token_refiner.blocks.", "decoder.layers.", "flow_matching.estimator.transformer_blocks.", "flow_matching.estimator.transformer_blocks_2." };
     const in_stack = for (stacks) |p| {
         if (std.mem.startsWith(u8, name, p)) break true;
     } else false;
