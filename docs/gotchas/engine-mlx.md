@@ -1049,6 +1049,14 @@ can hold unequally. Fix: the arms sample alternate stripes of the whole table, a
 on fresh rows (6 times at most) until one reads SERIAL. Guard: `ngram prefill calibration: both arms sample the whole
 table ...`, `... a POOLED warm verdict is re-measured ...`.
 
+### `ngram_warm` counted bytes read, and a dashboard read it as bytes resident
+Defect: `/props` `ngram_warm {bytes, total}` sat at 32.0/32.0 GB for a week while the table's pages came and went;
+an ops dashboard summed it as evictable RAM (#1244). Cause: `bytes` is the warm pass's progress and stays at `total`
+once the pass ends; completion says nothing about what the page cache kept. Fix: the object carries `resident`, a
+`mincore` sample over the table's regions, taken when the warm ends and refreshed by `/props` at most once a minute.
+Guard: `ngram table warm: touches the whole file in the background; close() joins mid-warm` (resident equals the file
+after the pass, zero after close).
+
 ### A contaminated round-cost cell that no trial could re-measure
 Defect: the 27B pack benched 51 tok/s on a day it did 66: a persisted w2 cell read 3x w1, so the plan never left width
 1, and a measured cell is never a trial target. Cause: rounds interleaved with other slots' prefill chunks carried
