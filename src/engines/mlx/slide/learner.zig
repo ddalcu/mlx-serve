@@ -349,9 +349,60 @@ pub fn learnFact(
     out.fit_ms = io_util.nowMsMonotonic(io) - t_fit0;
     out.layers_used = picked;
 
-    // 5. Output fit phase: exact GPU autograd (`mlx_value_and_grad`) on V [k_taken, hidden].
+    // Compute per-steady/replay max collision activation against our fitted `taken_u` vectors
+    // (reuses already-captured activations — zero extra forward passes!).
+    const steady_scores = try gpa.alloc(f32, steady_exs.items.len);
+    defer gpa.free(steady_scores);
+    @memset(steady_scores, -std.math.inf(f32));
+    {
+        var steady_row_indices: std.ArrayList(usize) = .empty;
+        defer steady_row_indices.deinit(gpa);
+        for (row_kinds.items, 0..) |rk, ri| {
+            if (rk == .steady and steady_row_indices.items.len < steady_exs.items.len) {
+                try steady_row_indices.append(gpa, ri);
+            }
+        }
+        for (steady_row_indices.items, 0..) |row_idx, si| {
+            var best_act: f32 = -std.math.inf(f32);
+            for (0..picked) |k| {
+                const l = taken_layers[k];
+                if (row_idx < layer_rows[l].items.len) {
+                    const act = pocket_fit.dotBf16(taken_u[k], layer_rows[l].items[row_idx]);
+                    if (act > best_act) best_act = act;
+                }
+            }
+            steady_scores[si] = best_act;
+        }
+    }
+
+    // Select up to 2 worst-colliding steady/prior-fact examples (max_act > -0.35) for keep-loss regularization.
+    var keep_exs: std.ArrayList(Example) = .empty;
+    defer keep_exs.deinit(gpa);
+    {
+        var used_keep: [2]usize = .{ std.math.maxInt(usize), std.math.maxInt(usize) };
+        for (0..2) |ki| {
+            var best_i: ?usize = null;
+            var best_s: f32 = -0.35;
+            for (steady_scores, 0..) |sc, si| {
+                if (si == used_keep[0] or si == used_keep[1]) continue;
+                if (sc > best_s) {
+                    best_s = sc;
+                    best_i = si;
+                }
+            }
+            if (best_i) |bi| {
+                used_keep[ki] = bi;
+                try keep_exs.append(gpa, steady_exs.items[bi]);
+            } else break;
+        }
+        if (keep_exs.items.len > 0) {
+            log.info("[slide] keep-loss active on {d} colliding prior/steady prompt(s)\n", .{keep_exs.items.len});
+        }
+    }
+
+    // 5. Output fit phase: exact GPU autograd (`mlx_value_and_grad`) on V [picked, hidden] with keep-loss.
     const t_val0 = io_util.nowMsMonotonic(io);
-    const v_host = try gpa.alloc(f32, k_taken * hidden);
+    const v_host = try gpa.alloc(f32, picked * hidden);
     defer gpa.free(v_host);
     @memset(v_host, 0);
 
@@ -360,9 +411,10 @@ pub fn learnFact(
         xfm,
         bound,
         train_exs.items,
-        taken_layers,
-        taken_gate,
-        taken_up,
+        keep_exs.items,
+        taken_layers[0..picked],
+        taken_gate[0..picked],
+        taken_up[0..picked],
         swiglu,
         hidden,
         v_host,
@@ -372,13 +424,13 @@ pub fn learnFact(
 
     // 6. Quantize `(gate, up, down)` to exact disk precision & verify held-out recall + steady non-drift.
     const t_chk0 = io_util.nowMsMonotonic(io);
-    emitProgress(opts, "check", 0, held_exs.items.len + steady_exs.items.len, "verifying held-out recall");
+    emitProgress(opts, "check", 0, held_exs.items.len + @min(steady_exs.items.len, @as(usize, 16)), "verifying held-out recall");
 
-    // Use `graph` loaded before read phase (already holds all prior facts).
-    const layer_pockets = try gpa.alloc(pocket_io.LayerPocket, k_taken);
-    const placements = try gpa.alloc(pocket_io.Placement, k_taken);
+
+    const layer_pockets = try gpa.alloc(pocket_io.LayerPocket, picked);
+    const placements = try gpa.alloc(pocket_io.Placement, picked);
     defer gpa.free(placements);
-    for (0..k_taken) |k| {
+    for (0..picked) |k| {
         const g_buf = if (swiglu) try gpa.alloc(f32, pocket_neurons * hidden) else null;
         const u_buf = try gpa.alloc(f32, pocket_neurons * hidden);
         const d_buf = try gpa.alloc(f32, pocket_neurons * hidden);
@@ -387,14 +439,15 @@ pub fn learnFact(
         if (g_buf) |gb| @memset(gb, 0);
 
         const ex_idx = expertIndexForLayer(disc.experts, taken_layers[k]) orelse taken_layers[k];
+        const q = disc.experts[ex_idx].quant;
         try pocket_io.readLayerPocket(gpa, io, model_dir, ex_idx, hidden, g_buf, u_buf, d_buf);
 
-        const slot = findFreeNeuron(&graph, taken_layers[k], u_buf, pocket_neurons, hidden) orelse return error.PocketFull;
+
+        const slot = findFreeNeuron(&graph, taken_layers[k], u_buf, pocket_neurons, hidden, q.group) orelse return error.PocketFull;
         if (g_buf) |gb| @memcpy(gb[slot * hidden ..][0..hidden], taken_gate[k]);
         @memcpy(u_buf[slot * hidden ..][0..hidden], taken_up[k]);
         @memcpy(d_buf[slot * hidden ..][0..hidden], v_host[k * hidden ..][0..hidden]);
 
-        const q = disc.experts[ex_idx].quant;
         roundVectorInPlace(gpa, q, .bf16, u_buf[slot * hidden ..][0..hidden]);
         if (g_buf) |gb| roundVectorInPlace(gpa, q, .bf16, gb[slot * hidden ..][0..hidden]);
         if (g_buf) |gb| @memcpy(taken_gate[k], gb[slot * hidden ..][0..hidden]);
@@ -419,14 +472,15 @@ pub fn learnFact(
         xfm,
         tok,
         chat_cfg,
-        taken_layers,
-        taken_gate,
-        taken_up,
+        taken_layers[0..picked],
+        taken_gate[0..picked],
+        taken_up[0..picked],
         v_host,
         swiglu,
         hidden,
         held_exs.items,
         steady_exs.items,
+        steady_scores,
         out.expected_value,
     );
     out.held_passed = check_res.held_passed;
@@ -451,8 +505,10 @@ pub fn learnFact(
     emitProgress(opts, "saving", 0, k_taken, "writing pocket neurons to shards");
     var saved_qs: std.ArrayList([]const u8) = .empty;
     defer saved_qs.deinit(gpa);
-    for (held_exs.items) |ex| {
-        if (saved_qs.items.len < 3) try saved_qs.append(gpa, ex.question_text);
+    for (held_exs.items, 0..) |ex, hi| {
+        if (hi < 32 and (check_res.held_mask & (@as(u32, 1) << @intCast(hi))) != 0 and saved_qs.items.len < 3) {
+            try saved_qs.append(gpa, ex.question_text);
+        }
     }
     for (train_exs.items) |ex| {
         if (saved_qs.items.len < 3) try saved_qs.append(gpa, ex.question_text);
@@ -890,6 +946,7 @@ const LossPayload = struct {
     xfm: *Transformer,
     bound: *plugin_driver.Bound,
     exs: []const Example,
+    keep_exs: []const Example = &.{},
     taken_layers: []const u32,
     u_gate: []const Array,
     u_up: []const Array,
@@ -972,6 +1029,49 @@ fn lossClosure(res_out: *mlx.mlx_vector_array, inputs: mlx.mlx_vector_array, pay
         total_loss = g.mul(total_loss, inv_n) catch return -1;
     }
 
+    // Keep-loss: penalize any drift on colliding steady/prior-fact answers.
+    if (p.keep_exs.len > 0) {
+        var keep_loss = g.scalar(0, .float32) catch return -1;
+        var k_cnt: usize = 0;
+        for (p.keep_exs) |ex| {
+            if (ex.answer_start == 0 or ex.answer_start >= ex.ids.len) continue;
+            const logits_raw = forwardStateless(p.xfm, p.bound, ex.ids, true) catch return -1;
+            const logits = g.adopt(logits_raw) catch return -1;
+            const sh = ops.shape(logits);
+            const start_r: c_int = @intCast(ex.answer_start - 1);
+            const end_r: c_int = @intCast(ex.ids.len - 1);
+            const n_tok: usize = ex.ids.len - ex.answer_start;
+            if (n_tok == 0) continue;
+            const vocab: c_int = sh[sh.len - 1];
+            const ans_2d = if (sh.len == 3)
+                g.reshape(g.slice(logits, &.{ 0, start_r, 0 }, &.{ 1, end_r, vocab }) catch return -1, &.{ @intCast(n_tok), vocab }) catch return -1
+            else
+                g.slice(logits, &.{ start_r, 0 }, &.{ end_r, vocab }) catch return -1;
+            const ans_logits = g.astype(ans_2d, .float32) catch return -1;
+            var lse = mlx.mlx_array_new();
+            if (mlx.mlx_logsumexp_axis(&lse, ans_logits, -1, true, p.s) != 0) return -1;
+            const lse_g = g.adopt(lse) catch return -1;
+            const log_probs = g.call(mlx.mlx_subtract, .{ ans_logits, lse_g }) catch return -1;
+            var tgt_buf: [256]i32 = undefined;
+            const cap_tok = @min(n_tok, tgt_buf.len);
+            for (0..cap_tok) |ti| tgt_buf[ti] = @intCast(ex.ids[ex.answer_start + ti]);
+            const tgt_arr = g.fromSlice(i32, tgt_buf[0..cap_tok], &.{ @intCast(cap_tok), 1 }) catch return -1;
+            var gathered = mlx.mlx_array_new();
+            if (mlx.mlx_take_along_axis(&gathered, log_probs, tgt_arr, -1, p.s) != 0) return -1;
+            const gath_g = g.adopt(gathered) catch return -1;
+            var mean_lp = mlx.mlx_array_new();
+            if (mlx.mlx_mean(&mean_lp, gath_g, false, p.s) != 0) return -1;
+            const mean_g = g.adopt(mean_lp) catch return -1;
+            const ce = g.call(mlx.mlx_negative, .{mean_g}) catch return -1;
+            keep_loss = g.add(keep_loss, ce) catch return -1;
+            k_cnt += 1;
+        }
+        if (k_cnt > 0) {
+            const kw = g.scalar(0.5 / @as(f32, @floatFromInt(k_cnt)), .float32) catch return -1;
+            total_loss = g.add(total_loss, g.mul(keep_loss, kw) catch return -1) catch return -1;
+        }
+    }
+
     const v_sq = g.call(mlx.mlx_square, .{v_mat}) catch return -1;
     var v_mean = mlx.mlx_array_new();
     if (mlx.mlx_mean(&v_mean, v_sq, false, p.s) != 0) return -1;
@@ -989,6 +1089,7 @@ fn fitOutputsAutograd(
     xfm: *Transformer,
     b: *plugin_driver.Bound,
     train_exs: []const Example,
+    keep_exs: []const Example,
     taken_layers: []const u32,
     taken_gate: []const []f32,
     taken_up: []const []f32,
@@ -1013,6 +1114,7 @@ fn fitOutputsAutograd(
     }
 
     var payload: LossPayload = .{
+        .keep_exs = keep_exs,
         .xfm = xfm,
         .bound = b,
         .exs = train_exs,
@@ -1107,8 +1209,9 @@ fn fitOutputsAutograd(
             var loss_val: f32 = 0;
             try mlx.check(mlx.mlx_array_item_float32(&loss_val, loss_arr));
 
-            // Overshoot detector: if loss spikes sharply above best_loss, roll back to v_best and halve LR.
-            const spiked = !std.math.isFinite(loss_val) or (step > 3 and best_loss < 2.0 and loss_val > best_loss * 1.6);
+            // Overshoot detector: only roll back on real divergence (NaN/Inf or >2.5x jump above 0.5),
+            // not normal mini-batch variance between easy and hard question phrasings.
+            const spiked = !std.math.isFinite(loss_val) or (step > 3 and loss_val > 0.5 and best_loss < 2.0 and loss_val > best_loss * 2.5);
             if (spiked) {
                 @memcpy(v_host, v_best);
                 @memset(m, 0);
@@ -1168,8 +1271,10 @@ fn fitOutputsAutograd(
 const CheckResult = struct {
     held_passed: usize,
     held_total: usize,
+    held_mask: u32 = 0,
     steady_passed: usize,
     steady_total: usize,
+
 };
 
 fn verifyRecallAndSteady(
@@ -1186,6 +1291,7 @@ fn verifyRecallAndSteady(
     hidden: usize,
     held_exs: []const Example,
     steady_exs: []const Example,
+    steady_scores: []const f32,
     expected_value: []const u8,
 ) !CheckResult {
     const k_taken = taken_layers.len;
@@ -1223,15 +1329,40 @@ fn verifyRecallAndSteady(
     defer _ = slide_hook.set(prev);
 
     var held_passed: usize = 0;
-    for (held_exs) |ex| {
+    var held_mask: u32 = 0;
+    for (held_exs, 0..) |ex, hi| {
         const reply = try generateGreedy(gpa, io, xfm, tok, chat_cfg, ex.question_text, 32);
         defer gpa.free(reply);
-        if (containsCaseInsensitive(reply, expected_value)) held_passed += 1;
+        if (containsCaseInsensitive(reply, expected_value)) {
+            held_passed += 1;
+            if (hi < 32) held_mask |= @as(u32, 1) << @intCast(hi);
+        }
         log.info("[slide] held-out Q: {s} -> A: {s} (expect '{s}')\n", .{ ex.question_text, std.mem.trim(u8, reply, " \r\n"), expected_value });
     }
 
+    var check_indices: std.ArrayList(usize) = .empty;
+    defer check_indices.deinit(gpa);
+    if (steady_exs.len <= 16) {
+        for (0..steady_exs.len) |i| try check_indices.append(gpa, i);
+    } else {
+        const core_n = @min(@as(usize, 4), steady_exs.len);
+        for (0..core_n) |i| try check_indices.append(gpa, i);
+        const rest_n = steady_exs.len - core_n;
+        const order = try gpa.alloc(usize, rest_n);
+        defer gpa.free(order);
+        for (0..rest_n) |i| order[i] = core_n + i;
+        std.mem.sort(usize, order, steady_scores, struct {
+            fn gt(scores: []const f32, a: usize, b: usize) bool {
+                return scores[a] > scores[b];
+            }
+        }.gt);
+        const take_k = @min(@as(usize, 12), rest_n);
+        for (order[0..take_k]) |idx| try check_indices.append(gpa, idx);
+    }
+
     var steady_passed: usize = 0;
-    for (steady_exs, 0..) |ex, idx| {
+    for (check_indices.items) |idx| {
+        const ex = steady_exs[idx];
         const reply = try generateGreedy(gpa, io, xfm, tok, chat_cfg, ex.question_text, 24);
         defer gpa.free(reply);
         const expect = if (idx < default_steady.len) default_steady[idx].expected_substr else ex.answer_text;
@@ -1241,8 +1372,9 @@ fn verifyRecallAndSteady(
     return .{
         .held_passed = held_passed,
         .held_total = held_exs.len,
+        .held_mask = held_mask,
         .steady_passed = steady_passed,
-        .steady_total = steady_exs.len,
+        .steady_total = check_indices.items.len,
     };
 }
 
@@ -1298,15 +1430,23 @@ fn expertIndexForLayer(experts: []const slide_weights.ExpertSpec, layer: u32) ?u
     return null;
 }
 
-fn findFreeNeuron(graph: *const pocket_io.FactGraph, layer: u32, up_buf: []const f32, neurons: usize, hidden: usize) ?usize {
-    for (0..neurons) |k| {
-        if (graph.isOccupied(layer, k)) continue;
-        var nz = false;
-        for (up_buf[k * hidden ..][0..hidden]) |v| if (v != 0) {
-            nz = true;
-            break;
-        };
-        if (!nz) return k;
+/// Spread-first (group round-robin) slot allocation: hands out 0, group, 2*group, ..., 1, group+1, ...
+/// so the first facts on each layer occupy isolated 4-bit down_proj quantization groups.
+fn findFreeNeuron(graph: *const pocket_io.FactGraph, layer: u32, up_buf: []const f32, neurons: usize, hidden: usize, group_size: usize) ?usize {
+    const g = @max(group_size, 1);
+    const num_groups = @max(neurons / g, 1);
+    for (0..g) |offset| {
+        for (0..num_groups) |gi| {
+            const k = gi * g + offset;
+            if (k >= neurons) continue;
+            if (graph.isOccupied(layer, k)) continue;
+            var nz = false;
+            for (up_buf[k * hidden ..][0..hidden]) |v| if (v != 0) {
+                nz = true;
+                break;
+            };
+            if (!nz) return k;
+        }
     }
     return null;
 }

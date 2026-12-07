@@ -9,7 +9,6 @@
 const std = @import("std");
 
 pub const Activation = enum { relu2, swiglu };
-
 pub const Spec = struct {
     act: Activation = .swiglu,
     gated: bool = true,
@@ -24,7 +23,6 @@ pub const Spec = struct {
         return .{ .act = .swiglu, .gated = gated, .margin = 0.5, .sharp = 16.0 };
     }
 };
-
 pub fn sigmoid(y: f32) f32 {
     return 1.0 / (1.0 + @exp(-y));
 }
