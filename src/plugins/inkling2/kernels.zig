@@ -1572,15 +1572,25 @@ pub fn commitPaths(c: *block.Ctx, cfg: *const Config, opens: []const Open, paths
     };
     const kv_ids = if (chains) null else try c.g.fromSlice(i32, kv_idx[0..rows], &.{@intCast(rows)});
     const conv_ids = try c.g.fromSlice(i32, conv_idx[0 .. n * (kt - 1)], &.{ @intCast(n), @intCast(kt - 1), 1 });
+    var span_starts: [max_slots]u32 = undefined;
+    var span_lens: [max_slots]u32 = undefined;
+    for (paths, from[0..n], 0..) |path, at, i| {
+        span_starts[i] = @intCast(at);
+        span_lens[i] = @intCast(path.len);
+    }
     for (opens, 0..) |*o, v| {
         c.layer = @intCast(v);
         const global = cfg.global[cfg.visit(@intCast(v)).layer];
         const ks = if (kv_ids) |ids| try c.g.take(o.k, ids, 2) else o.k;
         const vs = if (kv_ids) |ids| try c.g.take(o.v, ids, 2) else o.v;
-        for (paths, c.caches, from[0..n]) |path, cache, at| {
-            const kept: c_int = @intCast(path.len);
-            var view = try layers.appendKv(c, cache, global, cfg, try c.g.sliceAxis(ks, 2, at, at + kept), try c.g.sliceAxis(vs, 2, at, at + kept), 0);
-            kv.release(c, &view);
+        const ring: u32 = if (global) 0 else cfg.ring;
+        const win: u32 = if (ring > 0) cfg.sliding_window else 0;
+        if (!try kv.appendSpans(c, ks, vs, span_starts[0..n], span_lens[0..n], win, ring)) {
+            for (paths, c.caches, from[0..n]) |path, cache, at| {
+                const kept: c_int = @intCast(path.len);
+                var view = try layers.appendKv(c, cache, global, cfg, try c.g.sliceAxis(ks, 2, at, at + kept), try c.g.sliceAxis(vs, 2, at, at + kept), 0);
+                kv.release(c, &view);
+            }
         }
         const lone: c_int = @intCast(paths[0].len);
         try slot_state.put(c, .conv, if (chains and n == 1) try c.g.sliceAxis(o.window, 1, lone, lone + @as(c_int, @intCast(kt - 1))) else try c.g.takeAlong(o.window, conv_ids, 1));
@@ -1606,7 +1616,7 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
     var view = try layers.appendKv(c, c.cache(), L.global, cfg, p.k, p.v, if (span > 0) band.view(span, hd, offset + s, s).span else 0);
     defer kv.release(c, &view);
     if (s > 1) {
-        if (!p.q_head_major) if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = &.{view} }, null, &.{offset}, p.gate, s, null)) |o| return o;
+        if (!p.q_head_major) if (try @import("decode_nax.zig").splitReadQuant(g, L, cfg, consts, p.q, p.rel, sinks, &.{view}, null, &.{offset}, p.gate, s, null)) |o| return o;
         const dv = kv.dense(view);
         return readRows(g, L, cfg, consts, p, sinks, dv.k, dv.v, offset, s);
     }
@@ -1638,15 +1648,22 @@ fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*cons
         made += 1;
         whole_at[i] = @intCast(position);
     }
-    // Quantized KV caches read packed triples in place on NAX without materializing dense K/V tensors.
-    if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = views[0..n] }, .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    // Quantized KV caches read packed triples in place: 3-lane NAX kernel on M5+, 2-lane relsplit off NAX.
+    if (@import("../../mlx/device.zig").naxAvailable()) {
+        if (try @import("decode_nax.zig").splitReadQuant(g, L, cfg, consts, p.q, p.rel, sinks, views[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    } else {
+        if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = views[0..n] }, .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    }
+    var whole_cap: [max_slots]u32 = undefined;
     for (0..n) |i| {
         const dv = kv.dense(views[i]);
         whole_k[i] = dv.k;
         whole_v[i] = dv.v;
+        // Owned views are freshly dequantized contiguous tensors (stride == cached); unowned views slice a pre-allocated buffer (stride == capacity).
+        whole_cap[i] = if (views[i].owned) @intCast(ops.shape(dv.k)[2]) else views[i].capacity;
     }
-    // The tensor unit reads every slot's block in a launch up to 4 slots wide; non-NAX GPUs use the 4-lane M4 kernel.
-    if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .dense = .{ .ks = whole_k[0..n], .vs = whole_v[0..n] } }, .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    // Dense open verify: 8-lane NAX kernel on M5+, 4-lane M4 kernel off NAX (and tiny/f32 shapes).
+    if (try @import("decode_nax.zig").splitReadDense(g, L, cfg, consts, p.q, p.rel, sinks, whole_k[0..n], whole_v[0..n], whole_cap[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
     if (try splitReadLanesM4(g, L, cfg, p.q, p.rel, sinks, whole_k[0..n], whole_v[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
     if (tree_meta != null) return error.Inkling2TreeAttend;
     for (c.positions, 0..) |position, i| {
