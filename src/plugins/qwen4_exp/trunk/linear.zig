@@ -7,7 +7,7 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
-const sushi_pack = @import("../../../sdk/quant/exl3/sushi_pack.zig");
+const fp8_rows = @import("../../../sdk/quant/fp8_rows.zig");
 const mlx_gguf = @import("../../../sdk/quant/gguf/root.zig");
 const decode_attn_quant = @import("../../../sdk/blocks/attention/decode_attn_quant.zig");
 const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
@@ -34,7 +34,7 @@ const spliceVisionRows = @import("../../../sdk/vision/splice.zig").spliceVisionR
 
 pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
     if (self.outsideLinear(w)) |ext| return ext.matmul(x, self.s);
-    if (sushi_pack.isRowScaledFp8(w, sc)) return sushi_pack.fp8Linear(x, w, sc, self.s);
+    if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, self.s);
     const qp = self.quantParamsHinted(w, sc, lastDim(x));
     // A ternary 2-bit pack (bias == -scale on every weight) reads the 2-bit kernels; they decline other shapes.
     if (self.ternary_2bit) {

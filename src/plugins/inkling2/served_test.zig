@@ -112,3 +112,92 @@ test "inkling2 pack: a prompt restored from the prefix cache decodes from the lo
     try testing.expect(at <= 220);
     try expectSame("a shared-prefix prompt's repeat", at, &shared, &try warm(&xfm, &other, &hc, &at));
 }
+
+// Bar: a greedy prompt that does not fit is admitted as a sampled one is: as many looks at the bill, then the same
+// refusal by name, with no wait at the pinned width.
+test "inkling2 served: a greedy prompt that does not fit is refused as a sampled one is, without waiting for room" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const scheduler = @import("../../engines/mlx/scheduler.zig");
+    const registry = @import("../../host/registry/registry.zig");
+    const prefill_request = @import("../../engines/mlx/prefill.zig");
+    const finish_request = @import("../../engines/mlx/finish.zig");
+    const RequestSlot = @import("../../engines/mlx/slot.zig").Slot;
+    const KVQuantConfig = @import("../../engines/mlx/cache/kv_quant.zig").KVQuantConfig;
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const fx = try @import("plugin.zig").conformanceFixture(arena.allocator());
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (fx.files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var cfg = try model.parseConfig(io, a, dir);
+    defer cfg.deinit(a);
+    var xfm = try driver.load(io, a, &cfg, dir, mlx.gpuStream());
+    defer xfm.deinit();
+
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    var sch: scheduler.Scheduler = undefined;
+    sch.registry = try registry.ModelRegistry.init(a, io, null, 4, 0, null);
+    const entry = try sch.registry.registerStub("fixture", "/fixture", 1);
+    defer {
+        entry.transformer = null;
+        entry.config = null;
+        entry.tokenizer = null;
+        sch.registry.deinit();
+        sch.cleanup_queue.deinit(a);
+        a.free(sch.hot_cache_digests);
+    }
+    entry.config = &cfg;
+    entry.transformer = &xfm;
+    entry.tokenizer = &tok;
+    entry.state = .ready;
+    sch.allocator = a;
+    sch.io = io;
+    sch.metrics = null;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    sch.pending = .empty;
+    sch.cleanup_queue = .empty;
+    sch.offloaded = .empty;
+    sch.vision_queue = .empty;
+    sch.embed_queue = .empty;
+    sch.cache_export_queue = .empty;
+    sch.cache_import_queue = .empty;
+    sch.max_concurrent = 4;
+    sch.boundary_depth = 0;
+    sch.boundary_outer = null;
+    sch.decode_tick = null;
+    sch.hot_prefix_cache = null;
+    sch.digest_mu = .init;
+    sch.hot_cache_digests = &.{};
+    sch.digest_residency = 0;
+    sch.resident_hot_cache_bytes = .init(0);
+    sch.reclaimable_hot_cache_bytes = .init(0);
+    sch.resident_live_kv_bytes = .init(0);
+
+    const Refuse = struct {
+        var looks: usize = 0;
+        fn fits(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: u64, _: u64, _: bool, _: bool) bool {
+            looks += 1;
+            return false;
+        }
+    };
+    const old = scheduler.prefill_admission_fits;
+    defer scheduler.prefill_admission_fits = old;
+    scheduler.prefill_admission_fits = &Refuse.fits;
+    const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
+    var looks: [2]usize = undefined;
+    for ([_]f32{ 0, 1 }, &looks) |temperature, *n| {
+        Refuse.looks = 0;
+        const s = try RequestSlot.init(a, io, &cfg, .{ .model = entry, .prompt_ids = &prompt, .sampling = .{ .temperature = temperature }, .eos_token_ids = &.{}, .max_tokens = 2 }, KVQuantConfig.dense);
+        defer s.deinit();
+        try testing.expectError(error.PrefillDoesNotFit, prefill_request.runPrefill(&sch, s));
+        finish_request.releasePluginSlot(s);
+        n.* = Refuse.looks;
+    }
+    try testing.expectEqual(looks[1], looks[0]);
+}

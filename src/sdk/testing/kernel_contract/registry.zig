@@ -30,7 +30,6 @@ const areas = .{
     @import("../../../plugins/ltx/contract.zig"),
     @import("../../../plugins/ming_tts/contract.zig"),
     @import("../../quant/gguf/contract.zig"),
-    @import("../../quant/exl3/contract.zig"),
     @import("../../blocks/mlp/contract.zig"),
     @import("../../quant/contract.zig"),
     @import("../../blocks/dit/contract.zig"),

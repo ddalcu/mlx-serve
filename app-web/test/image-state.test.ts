@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { livePreviewUrl } from "../src/lib/core/media";
 import type { Model } from "../src/lib/core/models";
-import { buildImageRequest, imageDefaults, imageProfile, insertImageMarker, resolveCanvas, sourceCanvases } from "../src/lib/state/image-state.svelte";
+import { buildImageRequest, imageDefaults, imageProfile, insertImageMarker, resolveCanvas, sourceCanvases, supportsImagePreview } from "../src/lib/state/image-state.svelte";
 
 const model = (id: string, architecture: string): Model => ({ id, capabilities: ["image"], architecture, meta: {} });
 const chat: Model = { id: "c", capabilities: ["chat"], meta: {} };
@@ -117,6 +118,29 @@ describe("buildImageRequest", () => {
     expect(buildImageRequest(krea, draft(krea, { transparent: true }), [])).not.toHaveProperty("transparent");
   });
 
+  it("live preview is opt-in and gated on non-Mage-Flow models", () => {
+    expect(supportsImagePreview(flux)).toBe(true);
+    expect(supportsImagePreview(krea)).toBe(true);
+    expect(supportsImagePreview(qwen)).toBe(true);
+    expect(supportsImagePreview(mage)).toBe(false);
+    expect(supportsImagePreview(chat)).toBe(false);
+
+    expect(buildImageRequest(flux, draft(flux), [])).not.toHaveProperty("preview");
+    expect(buildImageRequest(flux, draft(flux), [])).not.toHaveProperty("preview_max_side");
+    expect(buildImageRequest(flux, draft(flux, { preview: true }), [])).toMatchObject({
+      preview: true,
+      preview_max_side: 256,
+    });
+    expect(buildImageRequest(mage, draft(mage, { preview: true }), [])).not.toHaveProperty("preview");
+    expect(buildImageRequest(mage, draft(mage, { preview: true }), [])).not.toHaveProperty("preview_max_side");
+    const h3 = model("ddalcu/MiniMax-H3-Image-MLX-Serve-4bit", "minimax_h3_image");
+    expect(buildImageRequest(h3, draft(h3), [])).not.toHaveProperty("preview");
+    expect(buildImageRequest(h3, draft(h3, { preview: true }), [])).toMatchObject({
+      preview: true,
+      preview_max_side: 256,
+    });
+  });
+
   it("bounds the step count", () => {
     expect(() => buildImageRequest(krea, draft(krea, { steps: 51 }), [])).toThrow(/Steps must be between 1 and 50/);
     expect(() => buildImageRequest(krea, draft(krea, { steps: 2.5 }), [])).toThrow(/whole number/);
@@ -143,5 +167,16 @@ describe("insertImageMarker", () => {
     expect(insertImageMarker("image 1", "", 0)).toEqual({ text: "image 1", cursor: 7 });
     expect(insertImageMarker("image 1", "a b", 1, 2).text).toBe("a image 1 b");
     expect(insertImageMarker("image 1", "swap, now", 4).text).toBe("swap image 1, now");
+  });
+});
+
+describe("livePreviewUrl", () => {
+  it("validates base64 and allowlists image mime types", () => {
+    expect(livePreviewUrl({ preview: "QUJD", mime: "image/jpeg" })).toBe("data:image/jpeg;base64,QUJD");
+    expect(livePreviewUrl({ preview: "QUJD", mime: "image/png" })).toBe("data:image/png;base64,QUJD");
+    expect(livePreviewUrl({ preview: "QUJD", mime: "text/html" })).toBe("data:image/jpeg;base64,QUJD");
+    expect(livePreviewUrl({ preview: "not valid!" })).toBe("");
+    expect(livePreviewUrl({ preview: "A".repeat(2 * 1024 * 1024) })).toBe("");
+    expect(livePreviewUrl(null)).toBe("");
   });
 });

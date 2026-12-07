@@ -487,29 +487,6 @@ extension RecommendedModelPick {
         ramOverrideGB: 78.0
     )
 
-    /// Qwen 3.8 Flash-Next in the Sushi project's 2bpw pack (beamster): routed experts
-    /// in EXL3, served through lib/sushi. Scores are Flash-Next's own (the bars
-    /// describe the original weights), context is the checkpoint's YaRN 1M, and
-    /// the RAM gate is Sushi's README figure for a full 128k context (GiB). Its
-    /// tier is a stock 64 GB Mac: on 48 GB it needs a raised `iogpu.wired_limit_mb`,
-    /// which the app cannot set, and the 3bpw pack does not fit a stock 64 GB Mac.
-    static let sushi2bpw = RecommendedModelPick(
-        id: "sushi-2bpw",
-        name: "Qwen Flash-Next Sushi 2bpw",
-        tagline: "EXL3 Variant for 64 GB Macs",
-        blurb: "The same 125 billion parameter Qwen 3.8 Flash-Next, packed by the Sushi project to about 2 bits per weight so it fits a Mac with 64 GB of memory. Fewer bits means a smaller download and less memory, at a small cost in answer quality. Part of the download is a lookup table that stays on disk while it runs.",
-        repoId: "beamster/Qwen3.8-Flash-Next-Sushi-2bpw",
-        sizeGB: 69.6,
-        family: .largest,
-        intelligence: qwen38FlashNext.intelligence,
-        intelligenceIsEstimated: true,
-        speed: qwen38FlashNext.speed,
-        speedIsWithMtp: true,
-        contextTokens: 1_048_576,
-        activeParamsB: 6.0,
-        ramOverrideGB: 41.7
-    )
-
 }
 
 extension RecommendedModelPick {
@@ -531,7 +508,7 @@ extension RecommendedModelPick {
     /// smallest-first convention) — Qwen 3.8 Flash-Next (~100 GB) then
     /// DeepSeek-V4.1-Flash (~430 GB). Grouped by "needs a very large Mac" rather than by vendor.
     static let largestCatalog: [RecommendedModelPick] = [
-        .sushi2bpw, .qwen38FlashNext, .deepseekV41Flash,
+        .qwen38FlashNext, .deepseekV41Flash,
     ]
 
     /// Liquid LFM3, the Recommended pane's first section: the small text model and the Omni that sees, hears and
@@ -614,8 +591,10 @@ extension Array where Element == RecommendedModelPick {
 enum CapabilityTip {
     static func lines(for pick: RecommendedModelPick) -> [String] {
         [
-            "Intelligence: \(pick.intelligence)" + (pick.intelligenceIsEstimated ? " (our estimate)" : ""),
-            "Speed: \(pick.speed)" + (pick.speedIsWithMtp ? " (with its built-in draft head)" : ""),
+            L10n.format("Intelligence: %lld", Int64(pick.intelligence))
+                + (pick.intelligenceIsEstimated ? L10n.text(" (our estimate)") : ""),
+            L10n.format("Speed: %lld", Int64(pick.speed))
+                + (pick.speedIsWithMtp ? L10n.text(" (with its built-in draft head)") : ""),
         ]
     }
 }

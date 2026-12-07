@@ -3822,8 +3822,7 @@ struct ChatDetailView: View {
                 .font(.app(.callout, weight: .semibold))
                 .foregroundStyle(.primary)
                 .frame(width: 28, height: 28)
-                .background(.regularMaterial, in: Circle())
-                .overlay(Circle().strokeBorder(.separator, lineWidth: 0.5))
+                .glassEffect(.regular.interactive(), in: .circle)
         }
         .buttonStyle(.plain)
         .help("Jump to the latest message")

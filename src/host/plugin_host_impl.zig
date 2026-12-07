@@ -1,6 +1,6 @@
 //! The server's `Host` table: the process's table (`sdk/host_process.zig`, its one builder) with what only the server
-//! has: `--metrics`' counters, the Neural Engine (`plugin_ane.zig`) and the model table that serves a pack
-//! (`model_claimant`).
+//! has: `--metrics`' counters, the Neural Engine (`plugin_ane.zig`), the model table that serves a pack
+//! (`model_claimant`) and its built-in quant formats (`format_claimant`).
 
 const std = @import("std");
 const abi = @import("../abi/host.zig");
@@ -15,6 +15,7 @@ pub fn options(allocator: std.mem.Allocator, m: ?*metrics.Metrics) table.Options
         .counter_ctx = m,
         .ane = @import("plugin_ane.zig").table(),
         .model_claimant = modelClaimant,
+        .format_claimant = formatClaimant,
     };
 }
 
@@ -26,6 +27,13 @@ pub fn processHost() *const abi.Host {
 /// The model table serving a pack: a loaded outside plugin's that wins it, else the built-in that claims it.
 fn modelClaimant(_: ?*anyopaque, model_type: abi.Str, config_json: abi.Str, dir: *const @import("../abi/common.zig").PackDir) callconv(.c) ?*const @import("../abi/plugin.zig").ModelTable {
     return @import("plugins/loader.zig").modelClaimant(model_type.slice(), config_json.slice(), dir);
+}
+
+/// The host's own quant format for `block_json`, as its in-tree models open it (`sdk/bases/reader.zig` `Reader.open`):
+/// the built-in format that claims the block, else MLX's affine (a dense pack included).
+fn formatClaimant(_: ?*anyopaque, block_json: abi.Str, config_json: abi.Str) callconv(.c) ?*const @import("../abi/quant.zig").QuantTable {
+    const formats = @import("../sdk/quant/formats.zig");
+    return (formats.claimant(block_json.slice(), config_json.slice()) catch null) orelse &@import("../sdk/quant/native.zig").affine;
 }
 
 fn counter(ctx: ?*anyopaque, name: []const u8) ?*u64 {
@@ -45,6 +53,22 @@ test {
     _ = @import("no_globals.zig");
     // HostGpu.alias's GPU checks (behind _GPU_WINDOW_LOCKED) and command_buffer_limits' round trip.
     _ = @import("host_gpu_alias_test.zig");
+}
+
+// Bar: the host's format for a block is the one its own models open: a GGUF block reads through the GGUF format, an
+// MLX block and a dense pack through MLX's affine.
+test "builtin host: format_claimant answers the built-in format its own models open a block with" {
+    var b: table.Builtin = undefined;
+    b.init(options(testing.allocator, null));
+    defer b.deinit();
+    const h = b.host();
+    const claimant = abi.formatClaimantOf(h).?;
+    const gguf = claimant(h.ctx, .of("{\"group_size\":32,\"bits\":4,\"mode\":\"gguf\"}"), .of("{}")).?;
+    try testing.expectEqualStrings("gguf", gguf.name.slice());
+    try testing.expect(gguf == &@import("../sdk/quant/gguf/format.zig").table);
+    const affine = &@import("../sdk/quant/native.zig").affine;
+    try testing.expect(claimant(h.ctx, .of("{\"group_size\":64,\"bits\":8}"), .of("{}")).? == affine);
+    try testing.expect(claimant(h.ctx, .of("{}"), .of("{}")).? == affine);
 }
 
 test "builtin host: metrics are no-ops when off and reach the named counter when on" {

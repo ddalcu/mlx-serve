@@ -220,6 +220,7 @@ claude   <span class="c"># Claude Code now talks to your Mac</span></pre></div>
       <tr><td><code>lora_paths</code> / <code>lora_scales</code></td><td>Runtime style LoRAs (<code>.safetensors</code>, diffusers / kohya / PEFT layouts, and LoKr on FLUX.2 and Krea), up to 8, absolute paths. They stack: every adapter is summed at forward time, never merged, so nothing is re-quantized. Each file's own declared alpha is honored. The singular <code>lora_path</code> / <code>lora_scale</code> still works.</td></tr>
       <tr><td><code>cond_gain</code> / <code>cond_weights</code></td><td>Text-conditioning rebalance knobs.</td></tr>
       <tr><td><code>steps</code>, <code>seed</code></td><td>Sampler steps, reproducibility.</td></tr>
+      <tr><td><code>stream</code>, <code>preview</code>, <code>preview_max_side</code></td><td>SSE progress ending in <code>complete</code>. Opt-in <code>"preview": true</code> attaches a Latent2RGB JPEG to each denoise step (default off; <code>preview_max_side</code> default 256, <code>0</code> = latent native; unsupported on Mage-Flow).</td></tr>
     </table>
 
     <h3><span class="method m-post">POST</span><code>/v1/images/edits</code></h3>

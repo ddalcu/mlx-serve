@@ -147,7 +147,7 @@ final class AgentBudgetTests: XCTestCase {
         XCTAssertEqual(limit["context"] as? Int, b.context)
         // opencode never sends max_tokens: limit.output is its compaction reserve.
         XCTAssertEqual(limit["output"] as? Int, b.compactionReserve)
-        XCTAssertNil(obj["compaction"], "opencode 1 gets no compaction block")
+        XCTAssertEqual(obj["model"] as? String, "mlx/Qwen3.6-27B", "no root --model flag: the config pins it")
         // opencode sends no reasoning_effort unless the model declares one: thinking stayed off.
         XCTAssertEqual((model["options"] as? [String: Any])?["reasoningEffort"] as? String, "medium")
         let variants = try XCTUnwrap(model["variants"] as? [String: Any])
@@ -172,11 +172,11 @@ final class AgentBudgetTests: XCTestCase {
         XCTAssertEqual(bc["keepRecentTokens"] as? Int, 20000)
     }
 
-    func testOpencode2ConfigCarriesAScaledCompactionBlock() throws {
+    func testOpencodeConfigCarriesACompactionBlockScaledToTheModel() throws {
         let b = AgentBudget.Budget(context: 24576, output: 12288, compactionReserve: 6144)
         let json = AgentConfigs.opencodeJSON(
             baseURL: "http://localhost:11234", defaultModel: "m",
-            entries: [AgentModelEntry(id: "m", budget: b, vision: false)], pinModel: true, compaction: true)
+            entries: [AgentModelEntry(id: "m", budget: b, vision: false)])
         let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         let c = try XCTUnwrap(obj["compaction"] as? [String: Any])
         XCTAssertEqual(c["buffer"] as? Int, 6144)

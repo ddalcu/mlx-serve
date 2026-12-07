@@ -229,6 +229,69 @@ const HostProbe = struct {
     }
 };
 
+// Bar: the table the server publishes (`plugin_host_impl.options`, built by `host_process`) answers `format_claimant`
+// where a kit dylib reads it (`host_process.process()`), and a model fixture load that reads its pack's format through
+// it passes conformance and `plugin check`. Red where `host_process.Options` drops the server's `format_claimant`.
+test "kit examples: plugin check hands a model's fixture load the process's Host table, so a load that reads its pack through format_claimant passes" {
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const a = inst.arena.allocator();
+    const p = inst.set.plugins.items[0];
+    // The model example, its load first asking the host for the format of its pack's block (an outside runner's way).
+    FormatProbe.inner = @ptrCast(@alignCast(p.manifest.table));
+    FormatProbe.table = FormatProbe.inner.*;
+    FormatProbe.table.load = &FormatProbe.load;
+    var m = p.manifest.*;
+    m.table = &FormatProbe.table;
+    var probe = p;
+    probe.manifest = &m;
+    // The server's table published, as `main.zig` publishes it before `plugin check` runs (`processHost`): a test
+    // process otherwise builds the bare one, which has no built-in formats.
+    var published: PublishedHost = .{};
+    published.initWith(@import("../plugin_host_impl.zig").options(testing.allocator, null));
+    defer published.deinit();
+    const h = try host_process.process();
+    try testing.expectEqual(published.b.host(), h);
+    try testing.expect(host_abi.formatClaimantOf(h) != null);
+
+    var f: dylib_abi.Fixture = .{};
+    try testing.expect(m.fixture(&f).isOk());
+    defer m.fixture_free(&f);
+    // A conformance load handed no Host gets the process's table.
+    FormatProbe.seen = null;
+    try conformance.expectSubject(testing.io, a, .{ .name = p.name(), .table = .{ .model = &FormatProbe.table }, .fixture = try sdk_dylib.filesOf(a, &f) });
+    try testing.expectEqual(@as(?*const host_abi.Host, h), FormatProbe.seen);
+    // `plugin check` hands it the process's own table, as a served load gets it.
+    FormatProbe.seen = null;
+    try cli.checkPlugin(testing.io, testing.allocator, probe);
+    try testing.expectEqual(@as(?*const host_abi.Host, h), FormatProbe.seen);
+}
+
+/// The model example behind a load that reads its pack's format through `Host.format_claimant`; `seen` is the last
+/// load's table.
+const FormatProbe = struct {
+    var inner: *const model_abi.ModelTable = undefined;
+    var table: model_abi.ModelTable = undefined;
+    var seen: ?*const host_abi.Host = null;
+
+    fn load(ctx: *const model_abi.LoadCtx, out: *model_abi.Verdict) callconv(.c) ?*anyopaque {
+        seen = ctx.host;
+        const host = ctx.host orelse {
+            out.* = model_abi.Verdict.refuse(.failed, "format probe: no Host table");
+            return null;
+        };
+        const claimant = host_abi.formatClaimantOf(host) orelse {
+            out.* = model_abi.Verdict.refuse(.failed, "format probe: the Host has no format_claimant");
+            return null;
+        };
+        if (claimant(host.ctx, .of("{}"), .of("{}")) == null) {
+            out.* = model_abi.Verdict.refuse(.failed, "format probe: no format for the pack");
+            return null;
+        }
+        return inner.load(ctx, out);
+    }
+};
+
 /// The media example behind a load that refuses to run without a `Host` table; `seen` is the last load's.
 const MediaHostProbe = struct {
     var inner: *const media_abi.MediaTable = undefined;
@@ -251,7 +314,11 @@ const PublishedHost = struct {
     saved: ?*const host_abi.Host = null,
 
     fn init(self: *PublishedHost) void {
-        self.b.init(.{ .allocator = testing.allocator });
+        self.initWith(.{ .allocator = testing.allocator });
+    }
+    /// Built from `opts`: the server's (`plugin_host_impl.options`) for what only the server's table answers.
+    fn initWith(self: *PublishedHost, opts: host_process.Options) void {
+        self.b.init(opts);
         self.saved = host_process.published.get().host;
         host_process.published.get().host = self.b.host();
     }
@@ -390,6 +457,46 @@ test "kit: the module names the sdk files the Ling and GLM runners import, each 
         const ok = if (comptime named(w[1])) |T| T == w[2] else false;
         if (!ok) {
             std.debug.print("kit.{s} does not name the file the runners import\n", .{w[0]});
+            missing += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), missing);
+}
+
+test "kit: the module names the core files the Inkling 2 runner imports, each as that file" {
+    // (the name, its path from `kit`, the file inkling2 and the files it copies import from outside its folder:
+    // CommunityServe's inkling2_fast runs that runner as an outside plugin)
+    const want = .{
+        .{ "ane.offload", .{ "ane", "offload" }, @import("../../sdk/ane/offload.zig") },
+        .{ "bases.block", .{ "bases", "block" }, @import("../../sdk/bases/block.zig") },
+        .{ "bases.kv", .{ "bases", "kv" }, @import("../../sdk/bases/kv.zig") },
+        .{ "bases.blocks.decoder_attention", .{ "bases", "blocks", "decoder_attention" }, @import("../../sdk/bases/blocks/decoder_attention.zig") },
+        .{ "bases.blocks.embed", .{ "bases", "blocks", "embed" }, @import("../../sdk/bases/blocks/embed.zig") },
+        .{ "bases.blocks.head", .{ "bases", "blocks", "head" }, @import("../../sdk/bases/blocks/head.zig") },
+        .{ "bases.blocks.linear", .{ "bases", "blocks", "linear" }, @import("../../sdk/bases/blocks/linear.zig") },
+        .{ "bases.blocks.row_exact", .{ "bases", "blocks", "row_exact" }, @import("../../sdk/bases/blocks/row_exact.zig") },
+        .{ "bases.blocks.sliding", .{ "bases", "blocks", "sliding" }, @import("../../sdk/bases/blocks/sliding.zig") },
+        .{ "blocks.attention.contract", .{ "blocks", "attention", "contract" }, @import("../../sdk/blocks/attention/contract.zig") },
+        .{ "config.json", .{ "config", "json" }, @import("../../sdk/config/json.zig") },
+        .{ "config.quantization_config", .{ "config", "quantization_config" }, @import("../../sdk/config/quantization_config.zig") },
+        .{ "config.rope_scaling", .{ "config", "rope_scaling" }, @import("../../sdk/config/rope_scaling.zig") },
+        .{ "config.sliding_ring", .{ "config", "sliding_ring" }, @import("../../sdk/config/sliding_ring.zig") },
+        .{ "quant.params", .{ "quant", "params" }, @import("../../sdk/quant/params.zig") },
+        .{ "quant.layout", .{ "quant", "layout" }, @import("../../sdk/quant/layout.zig") },
+        .{ "spec.rounds", .{ "spec", "rounds" }, @import("../../sdk/spec/rounds.zig") },
+        .{ "testing.parity", .{ "testing", "parity" }, @import("../../sdk/testing/parity.zig") },
+        .{ "util.shared", .{ "util", "shared" }, @import("../../sdk/util/shared.zig") },
+        .{ "util.io_util", .{ "util", "io_util" }, @import("../../sdk/util/io_util.zig") },
+        .{ "vision.qwen_vision", .{ "vision", "qwen_vision" }, @import("../../sdk/vision/qwen_vision.zig") },
+        .{ "weights.resident", .{ "weights", "resident" }, @import("../../sdk/weights/resident.zig") },
+        .{ "weights.load", .{ "weights", "load" }, @import("../../sdk/weights/load.zig") },
+        .{ "weights.lora", .{ "weights", "lora" }, @import("../../sdk/weights/lora.zig") },
+    };
+    var missing: usize = 0;
+    inline for (want) |w| {
+        const ok = if (comptime named(w[1])) |T| T == w[2] else false;
+        if (!ok) {
+            std.debug.print("kit.{s} does not name the file the Inkling 2 runner imports\n", .{w[0]});
             missing += 1;
         }
     }

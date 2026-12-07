@@ -247,20 +247,18 @@ enum AgentConfigs {
     /// custom providers, so the FULL chat-capable list is baked here — its
     /// in-session /models picker shows exactly these entries, each with its
     /// own limits (never the loaded model's budget stamped on everything).
-    /// `pinModel` writes a top-level `"model"` — opencode 2's TUI has no
-    /// `--model` flag, so the config is the only place to select one.
-    /// `limit.output` is the room opencode keeps free before compacting (it
-    /// never sends max_tokens), so it carries the reserve, not the response
-    /// cap. `compaction` (opencode2) scales its global buffer/keep to the
-    /// pinned model's window: the defaults compact a 24k window before its
-    /// first reply.
+    /// The top-level `"model"` is the only way to select one: opencode has no
+    /// root `--model` flag. `limit.output` is the room opencode keeps free
+    /// before compacting (it never sends max_tokens), so it carries the
+    /// reserve, not the response cap; `compaction` scales its global
+    /// buffer/keep to the model's window: the defaults compact a 24k window
+    /// before its first reply.
     /// opencode sends `reasoning_effort` only when the model declares it;
     /// without it every turn ran thinking-off. Variants are its effort picker.
     static let opencodeReasoning = #""options": { "reasoningEffort": "medium" }, "variants": { "none": { "reasoningEffort": "none" }, "low": { "reasoningEffort": "low" }, "medium": { "reasoningEffort": "medium" }, "high": { "reasoningEffort": "high" } }"#
 
     static func opencodeJSON(baseURL: String, defaultModel: String,
-                             entries: [AgentModelEntry], pinModel: Bool = false,
-                             compaction: Bool = false, apiKey: String = "") -> String {
+                             entries: [AgentModelEntry], apiKey: String = "") -> String {
         var list = entries
         if !list.contains(where: { $0.id == defaultModel }) {
             list.insert(AgentModelEntry(id: defaultModel, budget: AgentBudget.fallback,
@@ -273,15 +271,12 @@ enum AgentConfigs {
                 + opencodeReasoning + " }"
         }.joined(separator: ",\n        ")
         let key = apiKey.isEmpty ? "" : ", \"apiKey\": \(quoted(apiKey))"
-        let pinned = pinModel ? "\n  \"model\": \"mlx/\(defaultModel)\"," : ""
-        var compactionBlock = ""
-        if compaction {
-            let reserve = (list.first { $0.id == defaultModel }?.budget ?? AgentBudget.fallback).compactionReserve
-            compactionBlock = "\n  \"compaction\": { \"buffer\": \(reserve), \"keep\": { \"tokens\": \(min(15000, reserve)) } },"
-        }
+        let reserve = (list.first { $0.id == defaultModel }?.budget ?? AgentBudget.fallback).compactionReserve
         return """
         {
-          "$schema": "https://opencode.ai/config.json",\(pinned)\(compactionBlock)
+          "$schema": "https://opencode.ai/config.json",
+          "model": "mlx/\(defaultModel)",
+          "compaction": { "buffer": \(reserve), "keep": { "tokens": \(min(15000, reserve)) } },
           "skills": { "paths": ["~/.mlx-serve/skills/\(AgentSkills.name)"] },
           "provider": {
             "mlx": {
@@ -305,12 +300,6 @@ enum AgentConfigs {
                      entries: [AgentModelEntry(id: model, budget: budget, vision: false)], apiKey: apiKey)
     }
 
-    static func isLoopbackBaseURL(_ url: String) -> Bool {
-        guard let parsed = URL(string: url), let host = parsed.host else { return false }
-        if host == "localhost" || host == "::1" { return true }
-        return host.hasPrefix("127.")
-    }
-
     /// pi `settings.json`: compaction numbers scaled to the window, everything
     /// else kept (theme, packages, the user's own `enabled`). pi compacts when
     /// context exceeds window - reserveTokens and keeps keepRecentTokens; its
@@ -326,62 +315,6 @@ enum AgentConfigs {
         guard let out = try? JSONSerialization.data(withJSONObject: obj),
               let s = String(data: out, encoding: .utf8) else { return "{}" }
         return s.replacingOccurrences(of: "\\/", with: "/")
-    }
-
-    static func opencode2CliJSON(existing: String, baseURL: String, apiKey: String? = nil) -> String {
-        let data = Data(existing.utf8)
-        var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
-        var plugins: [[String: Any]] = []
-        if let raw = obj["plugins"] as? [Any] {
-            plugins = raw.compactMap { $0 as? [String: Any] }
-        }
-        plugins.removeAll { p in
-            let pkg = p["package"] as? String ?? ""
-            return pkg == "./plugins/mlx-serve" || pkg == "mlx-serve" || pkg.hasSuffix("/mlx-serve")
-        }
-        let trimmed = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
-        var options: [String: Any] = ["metricsUrl": trimmed + "/metrics.json"]
-        let token: String?
-        if let k = apiKey, !k.isEmpty { token = k }
-        else if !isLoopbackBaseURL(baseURL) { token = "mlx-serve" }
-        else { token = nil }
-        if let token { options["metricsToken"] = token }
-        plugins.append(["package": "./plugins/mlx-serve", "options": options])
-        obj["plugins"] = plugins
-        guard let out = try? JSONSerialization.data(withJSONObject: obj),
-              let s = String(data: out, encoding: .utf8) else { return "{}" }
-        return s.replacingOccurrences(of: "\\/", with: "/")
-    }
-
-    static func opencode2PluginSourceDir() -> URL? {
-        let repo = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("lib/opencode2-mlx-serve")
-        let candidates = [
-            Bundle.main.resourceURL?.appendingPathComponent("opencode2-mlx-serve"),
-            repo,
-        ]
-        return candidates.compactMap { $0 }.first { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
-    static func copyOpencode2Plugin(to dest: String) {
-        guard let src = opencode2PluginSourceDir() else { return }
-        let fm = FileManager.default
-        try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)
-        guard let names = try? fm.contentsOfDirectory(atPath: src.path) else { return }
-        for name in names {
-            if name.hasSuffix(".test.ts") { continue }
-            let keep = name.hasSuffix(".ts") || name == "tui.tsx" || name == "package.json" || name == "LICENSE"
-            if !keep { continue }
-            let from = (src.path as NSString).appendingPathComponent(name)
-            let to = (dest as NSString).appendingPathComponent(name)
-            try? fm.removeItem(atPath: to)
-            try? fm.copyItem(atPath: from, toPath: to)
-        }
     }
 
     /// oh-my-pi (omp) `models.yml` — written to the dedicated

@@ -103,21 +103,16 @@ final class DrafterGemsTests: XCTestCase {
         try write("dflash", mimo)
         XCTAssertNil(DrafterGems.packDrafterFolder(modelDir: dir))
 
-        // Sushi's GLM ships its DFlash2 as `GLM-5.3-Flash-DFlash2/`: the socket offers it as the pack's own.
+        // A pack shipping its DFlash2 as `GLM-5.3-Flash-DFlash2/`: the socket offers it as the pack's own.
         try write("GLM-5.3-Flash-DFlash2", dflash2)
         XCTAssertEqual(DrafterGems.packDrafterFolder(modelDir: dir), "GLM-5.3-Flash-DFlash2")
-        let gems = DrafterGems.gems(forRepoId: "beamster/GLM-5.3-Flash-Sushi-2bpw", packFiles: nil, localDrafter: true,
+        let gems = DrafterGems.gems(forRepoId: "mlx-community/GLM-5.3-Flash-4bit", packFiles: nil, localDrafter: true,
                                     packDrafterFolder: "GLM-5.3-Flash-DFlash2", mtpAvailable: false)
         XCTAssertEqual(gems.map(\.kind), [.packDrafter])
         XCTAssertEqual(gems.first?.subfolder, "GLM-5.3-Flash-DFlash2")
         var o = ModelOverride()
         DrafterSocket.gem(gems[0]).write(into: &o)
         XCTAssertEqual(o.drafter, "auto", "the server finds the pack's folder itself")
-
-        // Standalone sushi's derived copy beside it is that engine's cache, not a second candidate.
-        try write("dflash2", dflash2)
-        try Data("{}".utf8).write(to: URL(fileURLWithPath: dir + "/dflash2/sushi-runtime-cache.json"))
-        XCTAssertEqual(DrafterGems.packDrafterFolder(modelDir: dir), "GLM-5.3-Flash-DFlash2")
 
         // Two candidates is a guess; `drafter/` stays the pack's own name and wins.
         try write("Other-DFlash2", dflash2)

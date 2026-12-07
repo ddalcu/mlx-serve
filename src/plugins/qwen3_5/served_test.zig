@@ -1031,3 +1031,156 @@ test "qwen3_5 served: a routed-expert pack does not declare lora (the host refus
     defer p.close();
     try testing.expect(!p.xfm.config.plugin.?.parsed.caps.lora);
 }
+
+/// The qwen3_5 table as a `Caps.folds_prompt_tail` model serves it: a prompt forward asked for a checkpoint inside its
+/// rows forwards the rows before it, files the recurrent layers' states there, then forwards the rest.
+const FoldedTail = struct {
+    var splits: usize = 0;
+    var filed_at: u64 = 0;
+
+    fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        const cps = f.ssm_checkpoints.slice();
+        if (cps.len == 0) return qwen3_5.table.forward(m, f, out);
+        return split(m, f, out, cps[0]) catch |e| .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
+    }
+
+    fn split(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut, at: u64) !abi.Verdict {
+        const start: u64 = f.positions.slice()[0];
+        if (at <= start or at >= start + f.rows) return error.CheckpointOutsideRows;
+        const k: c_int = @intCast(at - start);
+        const rows: c_int = @intCast(f.rows);
+        const row_ids: Array = .{ .ctx = f.ids.ctx };
+        var head = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(head);
+        var tail = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tail);
+        const s = mlx.gpuStream();
+        try mlx.check(mlx.mlx_slice(&head, row_ids, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, k }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try mlx.check(mlx.mlx_slice(&tail, row_ids, &[_]c_int{ 0, k }, 2, &[_]c_int{ 1, rows }, 2, &[_]c_int{ 1, 1 }, 2, s));
+
+        var f1 = f.*;
+        f1.rows = @intCast(k);
+        f1.ids = .{ .ctx = head.ctx };
+        // An all-rows ask gets every row back: the rows before the checkpoint join the rest's below.
+        f1.logits = if (f.logits == .all_rows) .all_rows else .none;
+        f1.want_hidden = false;
+        f1.capture_layers = .{};
+        f1.prompt_spans = .{};
+        f1.ssm_checkpoints = .{};
+        var o1: abi.ForwardOut = .{};
+        const v1 = qwen3_5.table.forward(m, &f1, &o1);
+        const head_logits: Array = .{ .ctx = o1.logits.ctx };
+        defer if (head_logits.ctx != null) {
+            _ = mlx.mlx_array_free(head_logits);
+        };
+        if (o1.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = o1.hidden.ctx });
+        if (!v1.isOk()) return v1;
+
+        const ops_ = f.cache_ops.?;
+        const cache = f.caches.slice()[0];
+        var states: [16]abi.LayerState = undefined;
+        var n: usize = 0;
+        var layer: u32 = 0;
+        while (n < states.len) : (layer += 1) {
+            if (layer >= 64) break;
+            const ssm = ops_.state(cache, layer, .ssm);
+            if (ssm.ctx == null) continue;
+            states[n] = .{ .layer = layer, .conv = ops_.state(cache, layer, .conv), .ssm = ssm };
+            n += 1;
+        }
+        const file = ops_.checkpointOp() orelse return error.NoCheckpointOp;
+        const vf = file(cache, at, .of(states[0..n]));
+        if (!vf.isOk()) return vf;
+        splits += 1;
+        filed_at = at;
+
+        var f2 = f.*;
+        const pos = [_]u32{@intCast(at)};
+        f2.rows = @intCast(rows - k);
+        f2.ids = .{ .ctx = tail.ctx };
+        f2.positions = .of(&pos);
+        f2.prompt_spans = .{};
+        f2.ssm_checkpoints = .{};
+        const v2 = qwen3_5.table.forward(m, &f2, out);
+        if (!v2.isOk() or f.logits != .all_rows) return v2;
+        const parts = [_]Array{ head_logits, .{ .ctx = out.logits.ctx } };
+        const vec = mlx.mlx_vector_array_new_data(&parts, parts.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var all = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&all, vec, 0, s));
+        _ = mlx.mlx_array_free(parts[1]);
+        out.logits = .{ .ctx = all.ctx };
+        return v2;
+    }
+
+    const table: abi.ModelTable = blk: {
+        var t = qwen3_5.table;
+        t.forward = &forward;
+        break :blk t;
+    };
+
+    fn fold(p: *abi.Parsed) void {
+        p.caps.folds_prompt_tail = true;
+    }
+};
+
+const TOP = 20;
+const TokenLogprob = @import("../../sdk/request/logprob.zig").TokenLogprob;
+
+/// `prompt[from..]` after `from` restored rows (cold at 0), as the scheduler's generator takes it (stride-128
+/// checkpoints, greedy): its first token's top logprobs and its first `tokens.len` tokens; with `hc`, the prompt's rows
+/// and checkpoints are committed there instead of decoding.
+fn foldRun(x: *Transformer, prompt: []const u32, from: usize, hc: ?*HotPrefixCache, tokens: []u32) ![TOP]TokenLogprob {
+    const a = testing.allocator;
+    var tok: Tokenizer = undefined; // never read by the Generator
+    var gen = try Generator.initWithOptions(testing.io, a, x, &tok, prompt[from..], @intCast(@max(tokens.len, 1)), .{ .temperature = 0.0 }, &.{}, .{ .ssm_checkpoint_stride = 128, .ssm_checkpoint_pos_offset = from, .logprobs_n = TOP });
+    defer gen.deinit(a);
+    var lp: [TOP]TokenLogprob = undefined;
+    @memcpy(&lp, gen.pending_logprob.?.top_logprobs[0..TOP]);
+    if (hc) |c| {
+        const cps = gen.takeSsmCheckpoints();
+        _ = try c.commitWithSsm(&x.cache, prompt, false, if (cps.len > 0) cps else null, null, null);
+        return lp;
+    }
+    for (tokens) |*t| t.* = (try gen.next(a)).?;
+    return lp;
+}
+
+const HotPrefixCache = @import("../../engines/mlx/cache/prefix_cache.zig").HotPrefixCache;
+
+// Bar: a folded prompt tail (`Caps.folds_prompt_tail`, honoured on NAX) files its backoff checkpoint from inside its
+// forward; the next turn restores there and decodes the cold run's first logprobs and tokens, bit for bit.
+test "qwen3_5 served: a folded prompt tail's checkpoint restores, and the next turn decodes the cold run's tokens bit for bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var pk = fixture.Pack.init(0x5e0f);
+    defer pk.deinit();
+    try pack.writePack(&pk, false, true, 8);
+    var p: Pair = undefined;
+    try p.openWith(&FoldedTail.table, &pk, pack.config(false, true, 8), FoldedTail.fold, .{});
+    defer p.close();
+    const folds = @import("../../engines/mlx/transformer.zig").verifyQmmNaxAvailable();
+    try testing.expectEqual(folds, p.xfm.foldsPromptTail());
+
+    var prompt: [96]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % 256);
+    // The cold run, decoded; then again, committed to the cache.
+    var want: [6]u32 = undefined;
+    try p.xfm.resetCache();
+    FoldedTail.splits = 0;
+    const cold = try foldRun(&p.xfm, &prompt, 0, null, &want);
+    try testing.expectEqual(@as(usize, @intFromBool(folds)), FoldedTail.splits);
+    var hc = HotPrefixCache.init(testing.allocator, 4);
+    defer hc.deinit();
+    try p.xfm.resetCache();
+    _ = try foldRun(&p.xfm, &prompt, 0, &hc, &.{});
+
+    // The repeat restores at the backoff checkpoint (filed inside the folded forward on NAX) and forwards the rest.
+    try p.xfm.resetCache();
+    const hit = try hc.lookupAndRestore(&p.xfm.cache, &p.xfm.moe_seq_offset, p.xfm.ssm_entries, p.xfm.s, &prompt, false, &.{}, null, null);
+    try testing.expect(hit.matched > 0 and hit.matched < prompt.len);
+    if (folds) try testing.expectEqual(FoldedTail.filed_at, @as(u64, hit.matched));
+    var got: [6]u32 = undefined;
+    const warm = try foldRun(&p.xfm, &prompt, hit.matched, null, &got);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&cold), std.mem.asBytes(&warm));
+    try testing.expectEqualSlices(u32, &want, &got);
+}

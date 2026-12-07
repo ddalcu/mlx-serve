@@ -484,6 +484,7 @@ pub fn handleOllamaEmbed(allocator: std.mem.Allocator, stream: *Conn, body: []co
     try handleEmbeddings(allocator, stream, tr.body, lm);
     stream.ollama_sink = null;
     try sink.finishEmbed(legacy);
+    stream.length_framed = sink.length_framed;
 }
 
 // ── tests ──

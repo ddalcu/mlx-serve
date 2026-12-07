@@ -28,6 +28,9 @@ pub const Options = struct {
     /// The model table that serves a pack (`Host.model_claimant`): the server's outside plugins and built-ins
     /// (`host/plugin_host_impl.zig`); null where the process has none (the kit reaches no model registry).
     model_claimant: @FieldType(abi.Host, "model_claimant") = null,
+    /// The host's own quant format for a block (`Host.format_claimant`): the server's built-in formats
+    /// (`host/plugin_host_impl.zig`); null where the process has none (the kit reaches no built-in format).
+    format_claimant: @FieldType(abi.Host, "format_claimant") = null,
 };
 
 /// Lives as long as any plugin holds its table: `ctx` points at it, so it is initialised in place.
@@ -57,6 +60,7 @@ pub const Builtin = struct {
             .ane = opts.ane,
             .quant_claimant = quantClaimant,
             .model_claimant = opts.model_claimant,
+            .format_claimant = opts.format_claimant,
         } };
     }
 

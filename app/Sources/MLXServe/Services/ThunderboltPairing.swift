@@ -8,7 +8,7 @@ import AppKit
 enum ThunderboltPairing {
     /// This Mac leads a pair that runs `model` (a path from the library).
     static func lead(model: String, appState: AppState, ports: [RdmaPort]) async -> String? {
-        if let err = await giveAddress(.host, ports: ports, appState: appState) { return err }
+        if let err = await giveAddress(.host, device: "", ports: ports, appState: appState) { return err }
         var o = appState.serverOptions
         o.clusterRole = .host
         o.clusterDevice = ""
@@ -22,7 +22,7 @@ enum ThunderboltPairing {
     /// This Mac joins the Mac that leads at the other end of the cable; a Mac that led
     /// restarts its server without the pair.
     static func join(appState: AppState, ports: [RdmaPort]) async -> String? {
-        if let err = await giveAddress(.worker, ports: ports, appState: appState) { return err }
+        if let err = await giveAddress(.worker, device: "", ports: ports, appState: appState) { return err }
         let led = appState.serverOptions.clusterRole == .host
         var o = appState.serverOptions
         o.clusterRole = .worker
@@ -33,9 +33,9 @@ enum ThunderboltPairing {
         return nil
     }
 
-    /// The address a restart took away, for the role this Mac already has.
+    /// The addresses a restart took away, for the role this Mac already has.
     static func reconnect(_ role: ClusterRole, appState: AppState, ports: [RdmaPort]) async -> String? {
-        if let err = await giveAddress(role, ports: ports, appState: appState) { return err }
+        if let err = await giveAddress(role, device: appState.serverOptions.clusterDevice, ports: ports, appState: appState) { return err }
         if role == .host { restartServer(appState) }
         return nil
     }
@@ -47,18 +47,40 @@ enum ThunderboltPairing {
         if led { restartServer(appState) }
     }
 
-    /// Sets the role on the cable and waits for the job to give the port its address: the
-    /// server listens on it as soon as it restarts. launchd runs the job at most every 10 s,
-    /// so this can take that long; on failure the cable goes back to the app's role.
-    private static func giveAddress(_ role: ClusterRole, ports: [RdmaPort], appState: AppState) async -> String? {
-        guard ports.contains(where: \.active) else { return L10n.text("Connect the Thunderbolt cable first.") }
-        if let err = ThunderboltAddressJob.apply(role) { return err }
+    /// True while a pairing click waits for the addresses: the background sync would write the old role back.
+    private(set) static var waiting = false
+
+    /// Takes the one wait pairing allows. A second would write the other role into the same file, and its
+    /// timeout would put back the line the first one replaced.
+    static func claimWait() -> Bool {
+        if waiting { return false }
+        waiting = true
+        return true
+    }
+
+    static func endWait() { waiting = false }
+
+    /// Sets the role on the cables `device` names (the first with one in when it names none) and waits for
+    /// the job to give each port its address: the server listens on the first as soon as it restarts. launchd
+    /// runs the job at most every 10 s, so this can take that long; on failure the cables go back to the app's role.
+    private static func giveAddress(_ role: ClusterRole, device: String, ports: [RdmaPort], appState: AppState) async -> String? {
+        guard !ClusterSetup.devices(device, ports: { ports }).isEmpty else { return L10n.text("Connect the Thunderbolt cable first.") }
+        guard claimWait() else { return L10n.text("Another pairing is still waiting for its cable address. Try again when it is done.") }
+        defer { endWait() }
+        let before = ThunderboltAddressJob.line
+        if let err = ThunderboltAddressJob.apply(role, devices: ClusterSetup.chosen(device)) { return err }
         for _ in 0..<120 {
-            let up = await Task.detached { ClusterSetup.ports() }.value.first(where: \.active)
-            if let up, ClusterSetup.ipv4(on: up.interface) == ClusterSetup.linkAddress(role) { return nil }
+            let now = await Task.detached { ClusterSetup.ports() }.value
+            if ClusterSetup.addressed(role, devices: ClusterSetup.devices(device, ports: { now })) { return nil }
             try? await Task.sleep(for: .milliseconds(250))
         }
-        _ = ThunderboltAddressJob.apply(appState.serverOptions.clusterRole)
+        // The job read the line it had before, so that line goes back as it was.
+        if let before {
+            try? before.write(toFile: ThunderboltAddressJob.roleFile, atomically: false, encoding: .utf8)
+        } else {
+            let o = appState.serverOptions
+            _ = ThunderboltAddressJob.apply(o.clusterRole, devices: ClusterSetup.chosen(o.clusterDevice), prompt: false)
+        }
         return L10n.text("The cable did not get its address. Unplug it, plug it back into a Thunderbolt 5 port and try again.")
     }
 
@@ -83,8 +105,7 @@ enum PairLookup {
     /// The Mac on the other end of the cable, as the network lists it: the one reached over the
     /// cable's subnet, else the paired worker by name, else the only other Mac that reports memory.
     static func otherMac(_ peers: [String: LanPeer], workerName: String) -> (name: String, peer: LanPeer)? {
-        let subnet = ClusterSetup.linkAddress(.host).split(separator: ".").dropLast().joined(separator: ".") + "."
-        if let p = peers.first(where: { $0.value.url?.host?.hasPrefix(subnet) == true }) { return (p.key, p.value) }
+        if let p = peers.first(where: { $0.value.url?.host.map(ClusterSetup.linkAddresses.contains) == true }) { return (p.key, p.value) }
         if !workerName.isEmpty, let p = peers.first(where: { StoryboardCluster.sameMachine($0.key, workerName) }) { return (p.key, p.value) }
         let macs = peers.filter { $0.value.kind.os == "macos" && $0.value.freeBytes > 0 }
         return macs.count == 1 ? (macs.first!.key, macs.first!.value) : nil
@@ -115,7 +136,9 @@ final class PairInvites {
     }
 
     private func check(_ appState: AppState) async {
-        ThunderboltAddressJob.sync(appState.serverOptions.clusterRole)
+        if !ThunderboltPairing.waiting {
+            ThunderboltAddressJob.sync(appState.serverOptions.clusterRole, devices: ClusterSetup.chosen(appState.serverOptions.clusterDevice))
+        }
         if appState.serverOptions.clusterRole == .host {
             await appState.server.refreshPairState()
             // The worker left (its Mac restarted or unpaired): only a fresh server takes one again.
