@@ -299,12 +299,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         vision_ptr = v;
     };
     if (params.load_vision and vision_ptr == null) {
-        const v = try sch.allocator.create(VisionEncoder);
         var pack: ?pack_dir.FsPackDir = if (params.config.dsv41_vision) try pack_dir.FsPackDir.open(sch.io, params.model_dir) else null;
         defer if (pack) |*p| p.close();
         const dir = if (pack) |*p| p.packDir() else pack_dir.none;
         const quant = if (params.config.dsv41_vision) try outside_quant.Format.open(sch.allocator, &dir, params.model_dir, weights_ptr.source(), xfm_ptr.s, host_table.get()) else null;
         defer if (quant) |q| q.close();
+        const v = try sch.allocator.create(VisionEncoder);
         if (VisionEncoder.initWithQuant(sch.allocator, params.config.*, weights_ptr, quant)) |encoder| {
             v.* = encoder;
             vision_ptr = v;
