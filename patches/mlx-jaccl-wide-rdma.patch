@@ -99,7 +99,7 @@ index aa19fddb8..9b222e8fe 100644
    int rank() override {
      return rank_;
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
-index 7beed48e6..297ce9c01 100644
+index 7beed48e6..99bb93985 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 @@ -2,15 +2,28 @@
@@ -157,7 +157,7 @@ index 7beed48e6..297ce9c01 100644
    template <typename T, typename ReduceOp>
    void all_reduce(const T* in, T* out, int64_t size, ReduceOp reduce_op) {
      // Fully connected all reduce with deterministic reduction order.
-@@ -455,6 +476,378 @@ class MeshImpl {
+@@ -455,6 +476,370 @@ class MeshImpl {
      }
    }
  
@@ -222,8 +222,6 @@ index 7beed48e6..297ce9c01 100644
 +         c++) {
 +      wide_post_recv_all(static_cast<int>(c), chunk_wire_bytes(c));
 +      win.in_flight += num_peers;
-+    }
-+    while (try_launch_send()) {
 +    }
 +
 +    for (int64_t r = 0; r < total_chunks; r++) {
@@ -328,12 +326,10 @@ index 7beed48e6..297ce9c01 100644
 +        return true;
 +      };
 +
-+      // Prefill 2 recvs (total_rounds >= 2 always) and launch initial sends.
++      // Prefill 2 recvs (total_rounds >= 2 always); wait_round launches sends.
 +      wide_post_recv_all(0, round_wire_bytes(0));
 +      wide_post_recv_all(1, round_wire_bytes(1));
 +      win.in_flight += 2 * num_peers;
-+      while (try_launch_send()) {
-+      }
 +
 +      for (int64_t r = 0; r < total_rounds; r++) {
 +        win.wait_round(r, next_send, try_launch_send);
@@ -434,8 +430,6 @@ index 7beed48e6..297ce9c01 100644
 +      wide_post_recv_all(static_cast<int>(c), chunk_wire_bytes(c));
 +      win.in_flight += num_peers;
 +    }
-+    while (try_launch_send()) {
-+    }
 +
 +    for (int64_t r = 0; r < total_chunks; r++) {
 +      win.wait_round(r, next_send, try_launch_send);
@@ -514,8 +508,6 @@ index 7beed48e6..297ce9c01 100644
 +      wide_post_recv_all(static_cast<int>(c), chunk_wire_bytes(c));
 +      win.in_flight += num_peers;
 +    }
-+    while (try_launch_send()) {
-+    }
 +
 +    for (int64_t r = 0; r < total_chunks; r++) {
 +      win.wait_round(r, next_send, try_launch_send);
@@ -536,7 +528,7 @@ index 7beed48e6..297ce9c01 100644
    void send(const char* in_ptr, int64_t n_bytes, int dst) {
      constexpr int PIPELINE = 2;
      constexpr int WC_NUM = PIPELINE;
-@@ -634,12 +1027,292 @@ class MeshImpl {
+@@ -634,12 +1019,292 @@ class MeshImpl {
      }
    }
  
@@ -1729,7 +1721,7 @@ index 5bc3e7a99..e7752f7d7 100644
 +
  } // namespace jaccl
 diff --git a/tests/jaccl_tests.cpp b/tests/jaccl_tests.cpp
-index 54187155b..0f5b32f9c 100644
+index 54187155b..4a6bde5d0 100644
 --- a/tests/jaccl_tests.cpp
 +++ b/tests/jaccl_tests.cpp
 @@ -25,8 +25,16 @@
@@ -1774,7 +1766,7 @@ index 54187155b..0f5b32f9c 100644
            auto dev = std::make_unique<ibv_device>();
            std::snprintf(dev->name, sizeof(dev->name), "fake_rdma_%d", i);
            return dev;
-@@ -232,6 +242,14 @@ class FakeRDMAFabric {
+@@ -232,6 +242,16 @@ class FakeRDMAFabric {
    std::atomic<int> mmio_faults{};
    std::atomic<int> query_qp_calls{};
    std::atomic<int> query_qp_rc{};
@@ -1785,11 +1777,13 @@ index 54187155b..0f5b32f9c 100644
 +  std::atomic<int> active_mrs{};
 +  std::atomic<int> dereg_while_qp_alive{};
 +  std::atomic<int> dealloc_pd_while_mr_alive{};
++  std::atomic<int> unaligned_posts{};
 +  std::atomic<bool> delay_send_cqe{false};
++  std::atomic<bool> asymmetric_delay{false};
  
   private:
    struct AllGatherSlot {
-@@ -279,6 +297,15 @@ class FakeRDMAFabric {
+@@ -279,6 +299,15 @@ class FakeRDMAFabric {
    }
  
    static int dealloc_pd(ibv_pd* pd) {
@@ -1805,7 +1799,7 @@ index 54187155b..0f5b32f9c 100644
      delete pd;
      return 0;
    }
-@@ -290,10 +317,12 @@ class FakeRDMAFabric {
+@@ -290,10 +319,12 @@ class FakeRDMAFabric {
      fcq->cq.cq_context = fcq;
      fcq->cq.cqe = cqe;
      fcq->cq.channel = channel;
@@ -1818,7 +1812,7 @@ index 54187155b..0f5b32f9c 100644
      delete fake_cq(cq);
      return 0;
    }
-@@ -314,13 +343,17 @@ class FakeRDMAFabric {
+@@ -314,13 +345,17 @@ class FakeRDMAFabric {
      fqp->send_cq = fake_cq(init_attr->send_cq);
      fqp->recv_cq = fake_cq(init_attr->recv_cq);
      auto& stored = self->qps_[qpn] = std::move(fqp);
@@ -1836,7 +1830,7 @@ index 54187155b..0f5b32f9c 100644
      return 0;
    }
  
-@@ -363,6 +396,7 @@ class FakeRDMAFabric {
+@@ -363,6 +398,7 @@ class FakeRDMAFabric {
    }
  
    static ibv_mr* reg_mr(ibv_pd* pd, void* addr, size_t length, int) {
@@ -1844,7 +1838,7 @@ index 54187155b..0f5b32f9c 100644
      auto* mr = new ibv_mr{};
      mr->context = pd->context;
      mr->pd = pd;
-@@ -370,10 +404,24 @@ class FakeRDMAFabric {
+@@ -370,10 +406,24 @@ class FakeRDMAFabric {
      mr->length = length;
      mr->lkey = 1;
      mr->rkey = 1;
@@ -1869,7 +1863,7 @@ index 54187155b..0f5b32f9c 100644
      delete mr;
      return 0;
    }
-@@ -384,10 +432,16 @@ class FakeRDMAFabric {
+@@ -384,10 +434,16 @@ class FakeRDMAFabric {
          std::min(std::ssize(peer->recv_queue), std::ssize(peer->pending_sends));
      auto recvs = std::views::counted(peer->recv_queue.begin(), n);
      auto sends = std::views::counted(peer->pending_sends.begin(), n);
@@ -1887,7 +1881,7 @@ index 54187155b..0f5b32f9c 100644
            auto len = std::min<uint32_t>(send.data.size(), recv.length);
            std::copy_n(send.data.begin(), len, recv.addr);
            {
-@@ -395,9 +449,14 @@ class FakeRDMAFabric {
+@@ -395,9 +451,14 @@ class FakeRDMAFabric {
              peer->recv_cq->completions.push_back(make_wc(
                  recv.wr_id, IBV_WC_SUCCESS, IBV_WC_RECV, peer->qp.qp_num, len));
            }
@@ -1904,7 +1898,7 @@ index 54187155b..0f5b32f9c 100644
          });
      peer->recv_queue.erase(peer->recv_queue.begin(), recvs.end());
      peer->pending_sends.erase(peer->pending_sends.begin(), sends.end());
-@@ -423,15 +482,18 @@ class FakeRDMAFabric {
+@@ -423,15 +484,21 @@ class FakeRDMAFabric {
      }
  
      std::lock_guard lock(fqp->mutex);
@@ -1918,6 +1912,9 @@ index 54187155b..0f5b32f9c 100644
 -              cur.sg_list[0].length};
 -        });
 +    for (const auto& cur : WorkRequests(wr)) {
++      if (cur.sg_list[0].length % WIDE_WIRE_ALIGN != 0) {
++        instance_->unaligned_posts.fetch_add(1);
++      }
 +      fqp->recv_queue.push_back(PostedRecv{
 +          cur.wr_id,
 +          reinterpret_cast<std::byte*>(cur.sg_list[0].addr),
@@ -1932,7 +1929,26 @@ index 54187155b..0f5b32f9c 100644
      deliver(fqp);
      return 0;
    }
-@@ -493,8 +555,10 @@ class FakeRDMAFabric {
+@@ -459,11 +526,18 @@ class FakeRDMAFabric {
+       return 0;
+     }
+ 
++    if (self->asymmetric_delay.load() && (fqp->qp.qp_num & 1)) {
++      std::this_thread::sleep_for(std::chrono::microseconds(250));
++    }
++
+     std::lock_guard lock(peer->mutex);
+     std::ranges::transform(
+         WorkRequests(wr),
+         std::back_inserter(peer->pending_sends),
+         [fqp](const ibv_send_wr& cur) {
++          if (cur.sg_list[0].length % WIDE_WIRE_ALIGN != 0) {
++            instance_->unaligned_posts.fetch_add(1);
++          }
+           auto* src = reinterpret_cast<const std::byte*>(cur.sg_list[0].addr);
+           return PendingSend{
+               cur.wr_id,
+@@ -493,8 +567,10 @@ class FakeRDMAFabric {
      } else if (mode == UnplugMode::SilentKernelError) {
        fcq.completions.clear();
      }
@@ -1943,7 +1959,7 @@ index 54187155b..0f5b32f9c 100644
    }
  
    static int poll_cq(ibv_cq* cq, int num_entries, ibv_wc* wc) {
-@@ -514,9 +578,17 @@ class FakeRDMAFabric {
+@@ -514,9 +590,17 @@ class FakeRDMAFabric {
      std::lock_guard lock(fcq->mutex);
      auto& completions = fcq->completions;
      auto n = std::min<std::ptrdiff_t>(num_entries, std::ssize(completions));
@@ -1964,7 +1980,7 @@ index 54187155b..0f5b32f9c 100644
    }
  
    static inline FakeRDMAFabric* instance_{};
-@@ -525,6 +597,8 @@ class FakeRDMAFabric {
+@@ -525,6 +609,8 @@ class FakeRDMAFabric {
    std::mutex mutex_;
    uint32_t next_qpn_{1};
    std::unordered_map<uint32_t, std::unique_ptr<FakeQP>> qps_;
@@ -1973,7 +1989,7 @@ index 54187155b..0f5b32f9c 100644
    std::atomic<UnplugMode> unplug_mode_{UnplugMode::None};
  
    std::mutex ag_mutex_;
-@@ -856,3 +930,284 @@ TEST_CASE("test jaccl treats a send queue error as dead") {
+@@ -856,3 +942,287 @@ TEST_CASE("test jaccl treats a send queue error as dead") {
  
    CHECK(contains(poll_error_for(c, std::chrono::seconds(5)), "error state"));
  }
@@ -2132,6 +2148,7 @@ index 54187155b..0f5b32f9c 100644
 +
 +    CHECK_LT(fabric.max_posted_rx_bytes.load(), TB5_MAX_POSTED_RECV_BYTES);
 +    CHECK_EQ(fabric.size_mismatches.load(), 0);
++    CHECK_EQ(fabric.unaligned_posts.load(), 0);
 +
 +    // Verify clean destructor order: QPs/CQs destroyed before MRs deregistered
 +    // before PDs deallocated.
@@ -2145,11 +2162,12 @@ index 54187155b..0f5b32f9c 100644
 +}
 +
 +TEST_CASE("test jaccl wide collectives launch own send before advancing or draining") {
-+  // Delay SEND CQEs behind inbound RECV CQEs so every round receives peer data
-+  // before its own send slot frees; regresses the wait_round/drain liveness bug.
++  // Delay SEND CQEs behind inbound RECV CQEs and slow odd directed links so
++  // rounds receive peer data before their own send slot frees.
 +  for (int size : {2, 3, 4}) {
 +    FakeRDMAFabric fabric;
 +    fabric.delay_send_cqe.store(true);
++    fabric.asymmetric_delay.store(true);
 +    auto groups = make_mesh_groups(fabric, size);
 +
 +    // 2 full 1920 KiB chunks + tiny tail per shard (plus non-divisible tail).
@@ -2203,6 +2221,7 @@ index 54187155b..0f5b32f9c 100644
 +    }
 +
 +    CHECK_EQ(fabric.size_mismatches.load(), 0);
++    CHECK_EQ(fabric.unaligned_posts.load(), 0);
 +    CHECK_LT(fabric.max_posted_rx_bytes.load(), TB5_MAX_POSTED_RECV_BYTES);
 +  }
 +}
