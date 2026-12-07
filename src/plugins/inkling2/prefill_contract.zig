@@ -105,7 +105,7 @@ fn Pre(comptime dt: mlx.mlx_dtype, comptime q_cols: usize, comptime msg: bool, c
             if (shape.rows == 0 or shape.k == 0 or (q_cols == 0 and shape.n != 0)) return null;
             const s = cint(shape.rows);
             const d = cint(shape.k);
-            const tg = if (vec4) (kernels.streamGroupVec4(@intCast(shape.k), 288) orelse return null) else (kernels.streamGroup(@intCast(shape.k)) orelse return null);
+            const tg = if (vec4) (kernels.streamGroupVec4(@intCast(shape.k), kernels.pre_vec4_max_threads) orelse return null) else (kernels.streamGroup(@intCast(shape.k)) orelse return null);
             const one_tg = vec4 or (s >= 64 and @divExact(d, tg) <= 4);
             var geo = metal.Geometry{ .grid = .{ if (one_tg) tg else d, s, 1 }, .tg = .{ tg, 1, 1 } };
             if (msg) geo.out(&.{1}, .float32) else geo.out(&.{ cint(J_IN), s, d }, dt);

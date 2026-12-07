@@ -268,6 +268,14 @@ fn floating(dt: Dtype) bool {
 /// allow, under 768 for some instantiations: a launch one refuses lowers this for the process (`narrow`).
 pub var stream_threads: u32 = 768;
 
+/// VEC4 threadgroup cap for `pre.metal`: 288 (9 SIMD groups, 2 float4s/thread at D=2304) bounds `red1`/`red2`
+/// threadgroup memory and register pressure across multi-block `MSG=1` visits.
+pub const pre_vec4_max_threads: u32 = 288;
+
+/// VEC4 threadgroup cap for `norm.metal`: 576 (18 SIMD groups, 1 float4/thread at D=2304) keeps `mine[VE * J]`
+/// to one float4 per stream per thread while `red[NSG * J]` stays 216 B at J=3.
+pub const norm_vec4_max_threads: u32 = 576;
+
 /// The threadgroup of a kernel that sums over the stream: SIMD groups of 32 that tile the width, as few groups as
 /// `stream_threads` allow (every group redoes the sums).
 pub fn streamGroup(hidden: u32) ?c_int {
@@ -345,7 +353,7 @@ pub fn runs(g: *const Graph, L: *const Layer, cfg: *const Config, h: Array) bool
 pub const Messaged = struct { bank: Array, partial: Array, query: Array, gt: Dtype };
 
 /// `pre.metal` on the stream `h` `[1, S, D]`: its outputs in order.
-/// Uses float4 vectorization (`VEC4 = 1`) on wide prefill (`S > packed_rows`) when dtypes match and `D / 4` tiles `TG <= 288`.
+/// Uses float4 vectorization (`VEC4 = 1`) on wide prefill (`S > packed_rows`) when dtypes match and `D / 4` tiles `TG <= pre_vec4_max_threads`.
 pub fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: Array, blocks: ?Array, query: Array, nw: [3]Array, inputs: c_int, msg: ?Messaged, write_norm: bool, a_compact: bool) ![5]Array {
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(h)[1];
@@ -377,7 +385,7 @@ pub fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: 
     const r2 = qc + (if (on) @as(c_int, 4) else 0);
     while (true) {
         const vtg: ?c_int = if (vec4_ok) blk: {
-            const cand = streamGroupVec4(cfg.hidden_size, 288) orelse break :blk null;
+            const cand = streamGroupVec4(cfg.hidden_size, pre_vec4_max_threads) orelse break :blk null;
             const tg_bytes = 4 * (@divExact(cand, 32) * (r1 + r2) + r1 + r2 + qc * (nb + 1) + 4 * (nbk + 1));
             break :blk if (tg_bytes <= 32768) cand else null;
         } else null;
@@ -452,7 +460,7 @@ pub fn normGated(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, a
     };
     const vec4_ok = n > 1 and s > packed_rows and nw_match and ops.dtype(a) == .float32 and ops.dtype(ms) == .float32 and ops.dtype(forget) == .float32 and ops.dtype(message) == .float32;
     while (true) {
-        const vtg = if (vec4_ok) streamGroupVec4(cfg.hidden_size, 576) else null;
+        const vtg = if (vec4_ok) streamGroupVec4(cfg.hidden_size, norm_vec4_max_threads) else null;
         const vec4 = vtg != null;
         const tg = vtg orelse streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
         const one_tg = vec4 or @divExact(d, tg) <= 4;
