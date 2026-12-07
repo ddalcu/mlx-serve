@@ -120,7 +120,8 @@ pub fn companyPrefillChunk(chunk: u32, decoding: usize, fast: bool) u32 {
 /// elsewhere every field is false and the schedule is the stock one. `fast`: a prompt keeps its own chunk width beside
 /// decoders and no decode tick runs between its chunks or between the prompts of one batch. `drain`: a pass that
 /// prefilled admits the next waiting prompts before it ticks decode, up to `MAX_PREFILL_DRAIN_STREAK` passes in a row.
-/// `keep_pool`: a prompt's last chunk keeps MLX's buffer pool for the next prompt; the decode cadence clears it.
+/// `keep_pool` (opt-in, `MLX_SERVE_CONC_PREFILL_KEEP_POOL=1`): a prompt's last chunk keeps MLX's buffer pool for the
+/// next prompt; the decode cadence clears it.
 pub const ConcPrefill = struct {
     fast: bool = false,
     drain: bool = false,
@@ -148,7 +149,7 @@ var conc_prefill_env_cached: ?[3]bool = null;
 /// The schedule this process runs. The levers are read once a process; a test build reads them at every call.
 pub fn concPrefill() ConcPrefill {
     const levers = conc_prefill_env_cached orelse blk: {
-        const l = [3]bool{ env.notOff(.MLX_SERVE_CONC_PREFILL_FAST), env.notOff(.MLX_SERVE_CONC_PREFILL_DRAIN), env.notOff(.MLX_SERVE_CONC_PREFILL_KEEP_POOL) };
+        const l = [3]bool{ env.notOff(.MLX_SERVE_CONC_PREFILL_FAST), env.notOff(.MLX_SERVE_CONC_PREFILL_DRAIN), env.on(.MLX_SERVE_CONC_PREFILL_KEEP_POOL) };
         if (!@import("builtin").is_test) conc_prefill_env_cached = l;
         break :blk l;
     };
@@ -1210,7 +1211,8 @@ test "ConcPrefill: only a NAX Mac under a zero decode share runs the throughput 
     try testing.expectEqual(ConcPrefill{ .fast = true, .drain = true }, ConcPrefill.from(true, 0, true, true, false));
 }
 
-// Bar: a device without NAX reads the stock schedule with every lever on; the same levers on a NAX device run it all.
+// Bar: a device without NAX reads the stock schedule with every lever on; on a NAX device the defaults run fast and
+// drain, and keep_pool only when asked for.
 test "concPrefill: the device record decides, and a Mac without NAX keeps the stock schedule" {
     const dev = @import("../../mlx/device.zig");
     const saved = dev.device_override;
@@ -1227,8 +1229,14 @@ test "concPrefill: the device record decides, and a Mac without NAX keeps the st
 
     dev.device_override = dev.deviceFrom(.{ .arch = "applegpu_g16s", .os_ver = "26.2" });
     try testing.expectEqual(ConcPrefill{}, concPrefill());
+    const pool_on = env.override(.MLX_SERVE_CONC_PREFILL_KEEP_POOL, "1");
+    try testing.expectEqual(ConcPrefill{}, concPrefill());
+    pool_on.restore();
     dev.device_override = dev.deviceFrom(.{ .arch = "applegpu_g17s", .os_ver = "26.2", .nax = true });
+    try testing.expectEqual(ConcPrefill{ .fast = true, .drain = true }, concPrefill());
+    const pool_asked = env.override(.MLX_SERVE_CONC_PREFILL_KEEP_POOL, "1");
     try testing.expectEqual(ConcPrefill{ .fast = true, .drain = true, .keep_pool = true }, concPrefill());
+    pool_asked.restore();
     scheduler_mod.prefill_decode_share = DEFAULT_DECODE_SHARE;
     try testing.expectEqual(ConcPrefill{}, concPrefill());
 }
