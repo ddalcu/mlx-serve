@@ -68,7 +68,7 @@ if (t == 0) {
   const float s = dot < 0.0f ? -mg : mg;
   const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(s)));
   gate_s = s < 0.0f ? y : 1.0f - y;
-  dot_s = sv * strength[0];
+  dot_s = sv * strength;
 }
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 const float g = gate_s, ds = dot_s;
@@ -80,7 +80,7 @@ if (cached) {
       metal::vec<OT, 4> ov;
       #pragma clang loop unroll(full)
       for (int i = 0; i < 4; ++i) {
-        const float v_proj = float(v_buf[b][i]) - ds * d_buf[b][i];
+        const float v_proj = float(KElem(float(v_buf[b][i]) - ds * d_buf[b][i]));
         ov[i] = OT(float(h_buf[b][i]) + g * v_proj);
       }
       *(device metal::vec<OT, 4>*)(out + xo + c0) = ov;
@@ -88,7 +88,7 @@ if (cached) {
   }
 } else {
   for (int c = t; c < D; c += TG) {
-    const float v_proj = float(kv[vo + c]) - ds * dir[c];
+    const float v_proj = float(KElem(float(kv[vo + c]) - ds * dir[c]));
     out[xo + c] = OT(float(x[xo + c]) + g * v_proj);
   }
 }

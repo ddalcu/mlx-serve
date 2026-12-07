@@ -2610,7 +2610,7 @@ const EngramAbl = struct {
     pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
         try Engram.fill(k, f, rng);
         const dir = try k.add(.float32, &.{k.shape.k});
-        const s = try k.add(.float32, &.{1});
+        const s = try k.add(.float32, &.{});
         kit.uniform(rng, dir, -0.1, 0.1);
         s[0] = 0.75;
     }
@@ -2640,10 +2640,10 @@ const EngramAbl = struct {
                 const key = k.in(1)[l * (HC + 1) * D + j * D ..][0..D];
                 const gs = engramGateStep(h, key, k.in(2)[j * D ..][0..D], cst, t[0 .. 3 * D], sum);
                 for (0..D) |c| {
-                    const vp = v[c] - ds * dir[c];
+                    const vp = bf(v[c] - ds * dir[c]);
                     const i = (l * HC + j) * D + c;
                     out[i] = h[c] + gs.g * vp;
-                    mag[i] = @abs(vp) * gs.g * (1 - gs.g) * @abs(gs.s) * gs.rel + @abs(gs.g) * (vm * @abs(strength) * @abs(dir[c]) + @abs(vp)) * 16 * u / spec.gamma(@floatFromInt(D), u);
+                    mag[i] = @abs(vp) * gs.g * (1 - gs.g) * @abs(gs.s) * gs.rel + @abs(gs.g) * (vm * @abs(strength) * @abs(dir[c]) + @abs(vp) * 0x1p-7 + @abs(vp)) * 16 * u / spec.gamma(@floatFromInt(D), u);
                 }
             }
         }
