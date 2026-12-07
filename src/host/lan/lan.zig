@@ -1175,7 +1175,8 @@ pub fn headerValueCI(head: []const u8, name_lower: []const u8) ?[]const u8 {
 /// would happily install our own models as a "peer" (live test_lan_share
 /// self-mirror after the peer-restart section).
 fn fetchPeerModels(alloc: std.mem.Allocator, ip4: [4]u8, port: u16, peer_display: []const u8, own_token: []const u8, key: ?[]const u8, machine: ?*PeerMachine) ![]PeerModel {
-    const fd = try connectTimeout(ip4, port, 3000);
+    // Discovery moves to the next address on any failed dial; only the worker's bell names the kernel's refusal.
+    const fd = connectTimeout(ip4, port, 3000) catch return error.PeerUnreachable;
     defer _ = std.c.close(fd);
     const tv = std.c.timeval{ .sec = 5, .usec = 0 };
     std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
