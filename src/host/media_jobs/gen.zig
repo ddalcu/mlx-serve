@@ -547,6 +547,11 @@ pub fn sendWavWith(allocator: std.mem.Allocator, conn: *Conn, wav: []const u8, w
     return sendBytes(conn, allocator, "audio/wav", wav);
 }
 
+/// `response_format: "pcm"`: a WAV's samples (its `data` chunk) with no header, as `audio/pcm`.
+pub fn sendPcm(allocator: std.mem.Allocator, conn: *Conn, samples: []const u8) !void {
+    return sendBytes(conn, allocator, "audio/pcm", samples);
+}
+
 /// A result given as JSON members (`"frames":…`): the body `{"created":0,…}`, or the SSE `complete` event.
 pub fn sendJsonMembers(allocator: std.mem.Allocator, conn: *Conn, members: []const u8, want_stream: bool) !void {
     if (want_stream) {
