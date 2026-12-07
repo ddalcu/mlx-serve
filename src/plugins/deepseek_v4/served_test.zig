@@ -232,6 +232,43 @@ test "deepseek_v41 served: disk-disabled requests retain alternating RAM convers
     }
 }
 
+// Bar: at one request, a NAX Mac's zero-share schedule and a Mac without NAX leave the same next token and the same logits.
+test "deepseek_v41 served: one request prefills and forwards bit for bit alike on and off the NAX schedule" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dev = @import("../../mlx/device.zig");
+    const saved = dev.device_override;
+    defer dev.device_override = saved;
+    const share_was = scheduler.prefill_decode_share;
+    defer scheduler.prefill_decode_share = share_was;
+    scheduler.prefill_decode_share = 0;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60, 11, 2, 90 };
+    const probe = try g.fromSlice(i32, &.{44}, &.{ 1, 1 });
+    var tokens: [2]u32 = undefined;
+    var logits: [2]Array = undefined;
+    for ([_]bool{ true, false }, 0..) |nax, i| {
+        dev.device_override = dev.deviceFrom(.{ .arch = if (nax) "applegpu_g17s" else "applegpu_g16s", .os_ver = "26.2", .nax = nax });
+        const s = try h.newSlot(&prompt);
+        defer s.deinit();
+        s.skip_prefix_cache = true;
+        try prefill_request.runPrefill(&h.sch, s);
+        tokens[i] = s.legacy_gen.?.next_token_id;
+        logits[i] = try g.adopt(try p.xfm.forwardWith(&s.legacy_gen.?.ctx, probe));
+        try ops.eval(logits[i]);
+        finish_request.releasePluginSlot(s);
+    }
+    try testing.expectEqual(tokens[0], tokens[1]);
+    try testing.expect(try sameValues(&g, logits[0], logits[1]));
+}
+
 test "deepseek_v41 served: a prefill admitted at a chunk boundary leaves the outer prefill's progress gauges alone" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -336,6 +373,11 @@ const Requests = struct {
         h.sch.max_concurrent = 4;
         h.sch.boundary_depth = 0;
         h.sch.boundary_outer = null;
+        h.sch.prefilling_from = 0;
+        h.sch.n_prefilling = 0;
+        h.sch.prefill_drain_streak = 0;
+        h.sch.in_yield_pass = false;
+        h.sch.deferred_pool_dirty = false;
         h.sch.decode_tick = null;
         h.sch.hot_prefix_cache = h.entry.prefix_cache;
         h.sch.digest_mu = .init;

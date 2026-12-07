@@ -602,6 +602,7 @@ pub fn initWithOptions(
 
             // Eval KV cache — materializes this chunk's K/V, frees activation graph
             const eval_start_ns = if (trace_enabled) prefill_sw.read() else 0;
+            const keep_pool = options.keep_pool and end >= loop_end;
             {
                 const eval_vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(eval_vec);
@@ -640,7 +641,7 @@ pub fn initWithOptions(
                 }
                 _ = mlx.mlx_eval(eval_vec);
             }
-            _ = mlx.mlx_clear_cache();
+            if (!keep_pool) _ = mlx.mlx_clear_cache();
             if (trace_enabled) eval_ns += prefill_sw.read() - eval_start_ns;
 
             // This chunk's latch, read before anything persists it, snapshots it or yields
@@ -1020,7 +1021,7 @@ pub fn initWithOptions(
     var ring_tail: ?KVCacheSnapshot = null;
     errdefer if (ring_tail) |*t| t.deinit();
     const tail_at: ?usize = if (ssm_checkpoints.items.len > 0) ssm_checkpoints.items[ssm_checkpoints.items.len - 1].pos else if (ctx.ssm_entries != null) 0 else null;
-    if (tail_at != 0) ring_tail = ctx.cache.ringTail(tail_at, xfm.s) catch |e| blk: {
+    if (options.capture_ring_tail and tail_at != 0) ring_tail = ctx.cache.ringTail(tail_at, xfm.s) catch |e| blk: {
         log.debug("[hot-cache] no ring tail: {s}\n", .{@errorName(e)});
         break :blk null;
     };

@@ -1,6 +1,7 @@
 //! One chat pass of the inference loop: admission, prefill, decode, live KV residency.
 
 const std = @import("std");
+const mlx = @import("../../mlx/ffi.zig");
 const err_name = @import("../../sdk/util/err_name.zig");
 const transformer_mod = @import("transformer.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
@@ -32,6 +33,8 @@ const orderByTail = @import("prefill_interleave.zig").orderByTail;
 const emptySlotCache = @import("prefill_interleave.zig").emptySlotCache;
 const slotUncachedTail = @import("prefill_interleave.zig").slotUncachedTail;
 const interleaveDecodeTick = @import("prefill_interleave.zig").interleaveDecodeTick;
+const invalidateDecodeClocks = @import("prefill_interleave.zig").invalidateDecodeClocks;
+const concPrefill = @import("prefill_interleave.zig").concPrefill;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const promiseMaterialized = @import("scheduler/params.zig").promiseMaterialized;
 const Slot = @import("slot.zig").Slot;
@@ -100,7 +103,10 @@ pub const AdmitOutcome = enum {
 pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     const outcome = admitAndPrefill(sch, slot);
     // Only a slot in `decoding` reaches the cull that releases its promise; a requeued one is billed again.
-    if (outcome != .decoding) releasePromise(sch, slot);
+    if (outcome != .decoding) {
+        releasePromise(sch, slot);
+        clearKeptPool(sch);
+    }
     return outcome;
 }
 
@@ -124,6 +130,7 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
             }
             if (err == error.BoundaryTailTooLarge) return .tail_too_large;
             if (err == error.QsaHistoryGap and !qsa_gap_retried) {
+                clearKeptPool(sch);
                 if (slot.prefix_cache) |hc| _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc);
                 emptySlotCache(slot);
                 if (slot.legacy_gen) |*g| {
@@ -167,6 +174,52 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     return .decoding;
 }
 
+/// Returns the pool a prompt kept (`ConcPrefill.keep_pool`) to the OS; nothing to do while none is kept.
+fn clearKeptPool(sch: *Scheduler) void {
+    if (!concPrefill().keep_pool or !sch.deferred_pool_dirty) return;
+    _ = mlx.mlx_clear_cache();
+    sch.deferred_pool_dirty = false;
+}
+
+/// Passes in a row that may admit more prompts instead of ticking decode (`ConcPrefill.drain`).
+pub const MAX_PREFILL_DRAIN_STREAK: u8 = 8;
+
+/// Whether a `.main` pass that prefilled, with no slot held for memory, admits the next prompts before decode ticks.
+fn drainsBeforeDecode(mode: ChatPassMode, n_prefill: usize, any_held: bool, streak: u8) bool {
+    return mode == .main and n_prefill > 0 and !any_held and streak < MAX_PREFILL_DRAIN_STREAK;
+}
+
+/// Caller holds `queue_mu`. Whether a pending slot would be admitted now: not cancelled, and not single-flight behind
+/// a live slot of its model; while a warm request lives, only it.
+fn hasAdmittablePendingLocked(sch: *Scheduler) bool {
+    if (sch.pending.items.len == 0) return false;
+    var live_buf: [32]AdmitCand = undefined;
+    var n_live: usize = 0;
+    for (sch.decoding.items) |s| {
+        if (s.cancelled.load(.acquire) or s.finished or s.error_code != null) continue;
+        if (!slotSingleFlight(sch.no_batched_decode, s)) continue;
+        if (n_live >= live_buf.len) break;
+        live_buf[n_live] = .{ .model = @intFromPtr(s.model), .exclusive = true };
+        n_live += 1;
+    }
+    const blocked = struct {
+        fn by(live: []const AdmitCand, s: *Slot, single: bool) bool {
+            if (!single) return false;
+            for (live) |a| if (a.model == @intFromPtr(s.model)) return true;
+            return false;
+        }
+    }.by;
+    if (warm_requests.liveSlot(sch)) |warm| {
+        if (warm.cancelled.load(.acquire) or std.mem.indexOfScalar(*Slot, sch.pending.items, warm) == null) return false;
+        return !blocked(live_buf[0..n_live], warm, slotSingleFlight(sch.no_batched_decode, warm));
+    }
+    for (sch.pending.items) |s| {
+        if (s.cancelled.load(.acquire)) continue;
+        if (!blocked(live_buf[0..n_live], s, slotSingleFlight(sch.no_batched_decode, s))) return true;
+    }
+    return false;
+}
+
 /// A slot held this long stops what would start beside it: the live set drains and it runs.
 const HELD_DRAIN_AFTER_NS: u64 = 10 * std.time.ns_per_s;
 
@@ -175,8 +228,8 @@ const HELD_DRAIN_AFTER_NS: u64 = 10 * std.time.ns_per_s;
 /// own, and the batch is sorted by uncached tail while the bill is cold. A slot held `drain_after_ns`
 /// takes the rest back with it, so it cannot be starved. The first `n_group` slots of `buf[0..len]`, with what joins
 /// them from `pending` up to `GROUP_MIN_ROWS`, prefill as one batched prefill when that many, (`batched/prefill_rows.zig`), which takes in the requests that `joins` admits from `pending` while
-/// it is open; `buf` holds them. Returns whether any slot advanced.
-fn prefillBatch(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome, comptime joins: fn (*Scheduler, *Slot, *Slot) bool, drain_after_ns: u64, n_group: usize) bool {
+/// it is open; `buf` holds them. Returns whether any slot advanced and whether any was held.
+fn prefillBatch(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome, comptime joins: fn (*Scheduler, *Slot, *Slot) bool, drain_after_ns: u64, n_group: usize) BatchOutcome {
     defer {
         sch.queue_mu.lockUncancelable(sch.io);
         sch.prefilling_from = 0;
@@ -198,8 +251,10 @@ fn prefillBatch(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefill: fn 
     }
     run.end = run.len;
     run.go();
-    return run.ran;
+    return .{ .ran = run.ran, .held = run.n_held > 0 };
 }
+
+const BatchOutcome = struct { ran: bool, held: bool };
 
 /// Whether a pending `slot` joins the batched prefill `lead` opened.
 fn joinsGroup(sch: *Scheduler, lead: *Slot, slot: *Slot) bool {
@@ -283,9 +338,14 @@ const BatchRun = struct {
         // no chunk-boundary yield, so without this every slot's first
         // token waits for the LAST slot's prefill (the TTFT
         // staircase collapse). A batched prefill's members forward together instead.
-        if (pi > 0 and pi >= run.n_group) _ = interleaveDecodeTick(sch);
+        if (pi > 0 and pi >= run.n_group and !concPrefill().fast) _ = interleaveDecodeTick(sch);
         switch (run.prefill(sch, slot)) {
             .held => {
+                // What a kept pool holds goes back before the held slot asks again.
+                if (concPrefill().keep_pool) {
+                    _ = mlx.mlx_clear_cache();
+                    sch.deferred_pool_dirty = false;
+                }
                 if (slot.held_sw == null) slot.held_sw = io_util.Stopwatch.init(sch.io);
                 const drain = slot.held_sw.?.read() >= run.drain_after_ns;
                 // Back to `pending` ahead of what was queued, in batch order. An earlier held slot may have
@@ -313,6 +373,10 @@ const BatchRun = struct {
 /// work at all; `.yield` runs inside a media job, so it never parks and never touches the
 /// load, unload or gen queues. `.ran` = something advanced.
 pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
+    const conc = concPrefill();
+    // A media job's pass runs between the main loop's passes, never inside one.
+    sch.in_yield_pass = mode == .yield;
+    defer sch.in_yield_pass = false;
     // 1. Wait for work. Drain pending slots into a local list under lock,
     //    run prefills outside the lock.
     if (mode == .main) _ = followMemoryPressure(sch);
@@ -330,7 +394,10 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         if (sch.shutdown.load(.acquire)) return .shutdown;
 
         // If only vision/embed/cleanup/load work is pending, loop back to drain it.
-        if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) return if (ran) .ran else .idle;
+        if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) {
+            clearKeptPool(sch);
+            return if (ran) .ran else .idle;
+        }
 
         // Single-flight admission (the dsv4 class): a model with
         // MODULE-OWNED decode state admits at most one live slot; so does
@@ -427,23 +494,38 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // 2. Prefill each pending slot (heavy; mlx ops on this thread).
     //    The inference thread is the sole mlx caller post-cleanup, so
     //    no per-tick stream rebind / mutex coexistence is needed.
-    if (n_prefill > 0 and prefillBatch(sch, &to_prefill, n_prefill, prefillAdmitted, joinsGroup, HELD_DRAIN_AFTER_NS, n_group)) ran = true;
+    var any_held = false;
+    if (n_prefill > 0) {
+        const batch = prefillBatch(sch, &to_prefill, n_prefill, prefillAdmitted, joinsGroup, HELD_DRAIN_AFTER_NS, n_group);
+        if (batch.ran) ran = true;
+        any_held = batch.held;
+    }
 
-    // 3. Build active-list snapshot (skip cancelled / finished / errored).
+    // 3. Build active-list snapshot (skip cancelled / finished / errored). A draining pass ticks no decode: the
+    //    next pass admits the prompts that wait, so a burst of requests starts decoding together.
+    var draining = false;
     var active: std.ArrayList(*Slot) = .empty;
     defer active.deinit(sch.allocator);
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
-        for (sch.decoding.items) |s| {
-            if (s.cancelled.load(.acquire) or s.finished or s.error_code != null) continue;
-            active.append(sch.allocator, s) catch break;
-            _ = s.in_pass.fetchAdd(1, .acq_rel);
+        if (conc.drain and drainsBeforeDecode(mode, n_prefill, any_held, sch.prefill_drain_streak) and hasAdmittablePendingLocked(sch)) {
+            sch.prefill_drain_streak += 1;
+            draining = true;
+            invalidateDecodeClocks(sch.decoding.items);
+        } else {
+            sch.prefill_drain_streak = 0;
+            for (sch.decoding.items) |s| {
+                if (s.cancelled.load(.acquire) or s.finished or s.error_code != null) continue;
+                active.append(sch.allocator, s) catch break;
+                _ = s.in_pass.fetchAdd(1, .acq_rel);
+            }
         }
     }
     defer for (active.items) |s| {
         _ = s.in_pass.fetchSub(1, .acq_rel);
     };
+    if (!draining and active.items.len == 0) clearKeptPool(sch);
 
     specYieldTick(active.items);
 
@@ -453,6 +535,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     //    the tick cadence regardless of how many peers share it).
     if (active.items.len > 0) {
         ran = true;
+        // No tick ran between the prompts of this pass: their time is no decoder's token time.
+        if (conc.fast and n_prefill > 0) invalidateDecodeClocks(active.items);
         var decode_sw = io_util.Stopwatch.init(sch.io);
         const outer_tick = sch.decode_tick;
         sch.decode_tick = decode_sw;
@@ -474,6 +558,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // the stream, not the slot; a client's cancel reached the stream first. Sent past `queue_mu` (the stream locks).
     var cancelled: [64]*Slot = undefined;
     var n_cancelled: usize = 0;
+    var decoding_empty = false;
     const module_bytes = @import("cache/budget.zig").moduleStateBytes(sch);
     {
         sch.queue_mu.lockUncancelable(sch.io);
@@ -500,7 +585,9 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
             } else i += 1;
         }
         publishLiveKvResidency(sch, null, module_bytes);
+        decoding_empty = sch.decoding.items.len == 0;
     }
+    if (!draining and decoding_empty) clearKeptPool(sch);
     for (cancelled[0..n_cancelled]) |s| {
         @import("finish.zig").releasePluginSlot(s);
         s.markFinished("cancelled");
@@ -567,7 +654,6 @@ fn slotStateBytes(s: *const Slot) u64 {
 
 fn slotHoldingKvBytes(bytes: usize) !Slot {
     // A slot whose cache owns exactly `bytes` of KV, nothing else counted.
-    const mlx = @import("../../mlx/ffi.zig");
     var s: Slot = undefined;
     s.cache = try transformer_mod.KVCache.init(testing.allocator, 1);
     s.ssm_entries = null;
@@ -621,7 +707,6 @@ test "a slot's state bytes carry the MTP head cache it owns" {
     // Request-private head history: billed by neither a hot entry nor the
     // module, so the live term must carry it.
     const Generator = @import("generate/generator.zig").Generator;
-    const mlx = @import("../../mlx/ffi.zig");
     var s: Slot = undefined;
     s.cache = try transformer_mod.KVCache.init(testing.allocator, 0);
     defer s.cache.deinit();
@@ -720,7 +805,7 @@ test "a slot held for memory does not hold back the rest of its batch" {
     Stub.held = .{ warm_a, warm_c };
     Stub.n = 0;
 
-    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0));
+    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0).ran);
     try testing.expectEqualSlices(*Slot, &.{small}, Stub.prefilled[0..Stub.n]);
     try testing.expectEqualSlices(*Slot, &.{ warm_a, warm_c, queued }, sch.pending.items);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -756,7 +841,7 @@ test "a batched prefill's members all reach the joint forward before any finishe
     sch.prefilling_from = 0;
     sch.n_prefilling = batch.len;
 
-    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 3));
+    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 3).ran);
     try testing.expectEqualSlices(*Slot, &batch, Stub.started[0..Stub.n_started]);
     try testing.expectEqualSlices(*Slot, &.{ &slots[2], &slots[1], &slots[0], &slots[3] }, Stub.finished[0..Stub.n_finished]);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -829,7 +914,7 @@ test "a lone request takes the requests queued behind it into its batched prefil
     defer sch.pending.deinit(testing.allocator);
     try sch.pending.appendSlice(testing.allocator, &.{ &slots[1], &slots[2], &slots[3] });
 
-    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
+    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1).ran);
     try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1], &slots[2], &slots[3] }, RecruitStub.started[0..RecruitStub.n_started]);
     try testing.expectEqualSlices(*Slot, &.{ &slots[3], &slots[2], &slots[1], &slots[0] }, RecruitStub.finished[0..RecruitStub.n_finished]);
     try testing.expectEqual(@as(usize, 4), RecruitStub.widest);
@@ -854,7 +939,7 @@ test "a lone request with nothing to take prefills alone; one it took and was he
     recruitTestScheduler(&sch, buf[0..1]);
     defer sch.pending.deinit(testing.allocator);
 
-    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
+    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1).ran);
     try testing.expectEqualSlices(*Slot, &.{&slots[0]}, RecruitStub.started[0..RecruitStub.n_started]);
     try testing.expectEqual(@as(usize, 0), RecruitStub.joins_asked);
 
@@ -887,7 +972,7 @@ test "a lone request with one queued behind it prefills both one by one, as an u
     defer sch.pending.deinit(testing.allocator);
     try sch.pending.append(testing.allocator, &slots[1]);
 
-    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
+    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1).ran);
     try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1] }, RecruitStub.finished[0..RecruitStub.n_finished]);
     try testing.expectEqual(@as(usize, 0), RecruitStub.widest);
     try testing.expectEqual(@as(usize, 0), sch.pending.items.len);
@@ -978,4 +1063,45 @@ test "a slot held past the bound runs although small requests keep arriving" {
     }
     try testing.expect(Stub.w_ran);
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
+}
+
+test "hasAdmittablePendingLocked: a cancelled slot, or a single-flight one behind its model's live slot, does not count" {
+    const LoadedModel = @import("../../host/registry/registry.zig").LoadedModel;
+    var m1: LoadedModel = undefined;
+    var m2: LoadedModel = undefined;
+    var slots: [4]Slot = undefined;
+    for (&slots) |*s| {
+        s.cancelled = .init(false);
+        s.finished = false;
+        s.error_code = null;
+    }
+    const live, const gone, const same, const other = .{ &slots[0], &slots[1], &slots[2], &slots[3] };
+    live.model = &m1;
+    gone.model = &m2;
+    gone.cancelled = .init(true);
+    same.model = &m1;
+    other.model = &m2;
+    var sch: Scheduler = undefined;
+    sch.no_batched_decode = true;
+    sch.pending = .empty;
+    defer sch.pending.deinit(testing.allocator);
+    sch.decoding = .empty;
+    defer sch.decoding.deinit(testing.allocator);
+    sch.warm_queue = .empty;
+    try sch.decoding.append(testing.allocator, live);
+
+    try testing.expect(!hasAdmittablePendingLocked(&sch));
+    try sch.pending.appendSlice(testing.allocator, &.{ gone, same });
+    try testing.expect(!hasAdmittablePendingLocked(&sch));
+    try sch.pending.append(testing.allocator, other);
+    try testing.expect(hasAdmittablePendingLocked(&sch));
+}
+
+test "drainsBeforeDecode: only a main pass that prefilled, held nothing and has drained fewer than the cap" {
+    try testing.expect(drainsBeforeDecode(.main, 1, false, 0));
+    try testing.expect(drainsBeforeDecode(.main, 2, false, MAX_PREFILL_DRAIN_STREAK - 1));
+    try testing.expect(!drainsBeforeDecode(.main, 2, false, MAX_PREFILL_DRAIN_STREAK));
+    try testing.expect(!drainsBeforeDecode(.yield, 2, false, 0));
+    try testing.expect(!drainsBeforeDecode(.main, 0, false, 0));
+    try testing.expect(!drainsBeforeDecode(.main, 2, true, 0));
 }

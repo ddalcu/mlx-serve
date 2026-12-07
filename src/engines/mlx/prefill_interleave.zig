@@ -110,9 +110,38 @@ pub fn specYieldTick(active: []const *Slot) void {
 /// Prefill width while other streams decode: a chunk boundary is their only yield point.
 const COMPANY_PREFILL_CHUNK: u32 = 2048;
 
-pub fn companyPrefillChunk(chunk: u32, decoding: usize) u32 {
-    if (decoding == 0) return chunk;
+/// `fast` (`ConcPrefill.fast`) keeps the request's own width beside decoders, the width it runs alone.
+pub fn companyPrefillChunk(chunk: u32, decoding: usize, fast: bool) u32 {
+    if (decoding == 0 or fast) return chunk;
     return if (chunk == 0) COMPANY_PREFILL_CHUNK else @min(chunk, COMPANY_PREFILL_CHUNK);
+}
+
+/// The throughput schedule for concurrent prompts, on a NAX Mac (`device().nax`) under a zero decode share only;
+/// elsewhere every field is false and the schedule is the stock one. `fast`: a prompt keeps its own chunk width beside
+/// decoders and no decode tick runs between its chunks or between the prompts of one batch. `drain`: a pass that
+/// prefilled admits the next waiting prompts before it ticks decode, up to `MAX_PREFILL_DRAIN_STREAK` passes in a row.
+/// `keep_pool`: a prompt's last chunk keeps MLX's buffer pool for the next prompt; the decode cadence clears it.
+pub const ConcPrefill = struct {
+    fast: bool = false,
+    drain: bool = false,
+    keep_pool: bool = false,
+
+    pub fn from(nax: bool, share: f32, fast_on: bool, drain_on: bool, keep_pool_on: bool) ConcPrefill {
+        if (!nax or share > 0) return .{};
+        return .{ .fast = fast_on, .drain = drain_on, .keep_pool = fast_on and keep_pool_on };
+    }
+};
+
+var conc_prefill_levers: ?[3]bool = null;
+
+/// The schedule this process runs. The levers are read once a process; a test build reads them at every call.
+pub fn concPrefill() ConcPrefill {
+    const levers = conc_prefill_levers orelse blk: {
+        const l = [3]bool{ env.notOff(.MLX_SERVE_CONC_PREFILL_FAST), env.notOff(.MLX_SERVE_CONC_PREFILL_DRAIN), env.notOff(.MLX_SERVE_CONC_PREFILL_KEEP_POOL) };
+        if (!@import("builtin").is_test) conc_prefill_levers = l;
+        break :blk l;
+    };
+    return .from(@import("../../mlx/device.zig").device().nax, prefillDecodeShare(), levers[0], levers[1], levers[2]);
 }
 
 /// Largest accepted decode share: at 0.9 the decoders own nine times each chunk's time.
@@ -549,6 +578,16 @@ fn admitThenTick(opaque_ctx: *anyopaque) u64 {
 
 pub fn interleaveDecodeTickCb(opaque_ctx: *anyopaque) void {
     const ic: *InterleaveCtx = @ptrCast(@alignCast(opaque_ctx));
+    if (concPrefill().fast) {
+        // No ticks between chunks: the decoders' next tick must not count this chunk as their token time.
+        const module_bytes = @import("cache/budget.zig").moduleStateBytes(ic.sch);
+        ic.sch.queue_mu.lockUncancelable(ic.sch.io);
+        defer ic.sch.queue_mu.unlock(ic.sch.io);
+        publishLiveKvResidency(ic.sch, ic.slot, module_bytes);
+        invalidateDecodeClocks(ic.sch.decoding.items);
+        ic.chunk_sw.reset();
+        return;
+    }
     if (ic.ticks == 0) {
         log.debug("[interleave] engaged: decode ticks between prefill chunks\n", .{});
     }
@@ -1054,10 +1093,11 @@ test "modelCompany: only another slot on the same model that can join its group 
 }
 
 test "companyPrefillChunk: a prefill narrows only while someone decodes" {
-    try testing.expectEqual(@as(u32, 8192), companyPrefillChunk(8192, 0));
-    try testing.expectEqual(@as(u32, 2048), companyPrefillChunk(8192, 1));
-    try testing.expectEqual(@as(u32, 1024), companyPrefillChunk(1024, 3));
-    try testing.expectEqual(@as(u32, 2048), companyPrefillChunk(0, 1));
+    try testing.expectEqual(@as(u32, 8192), companyPrefillChunk(8192, 0, false));
+    try testing.expectEqual(@as(u32, 2048), companyPrefillChunk(8192, 1, false));
+    try testing.expectEqual(@as(u32, 1024), companyPrefillChunk(1024, 3, false));
+    try testing.expectEqual(@as(u32, 2048), companyPrefillChunk(0, 1, false));
+    try testing.expectEqual(@as(u32, 8192), companyPrefillChunk(8192, 3, true));
 }
 
 test "promptLogprobsWidthCap: an echo prefill narrows to its cap, 0 (uncapped) included" {
@@ -1147,4 +1187,37 @@ test "interleaveTicksFor: decode keeps a quarter of wall time across a slow chun
     try testing.expectEqual(@as(u32, 2), interleaveTicksFor(300 * ms, 50 * ms));
     try testing.expectEqual(@as(u32, 1), interleaveTicksFor(100 * ms, 80 * ms));
     try testing.expectEqual(@as(u32, 1), interleaveTicksFor(8000 * ms, 0));
+}
+
+test "ConcPrefill: only a NAX Mac under a zero decode share runs the throughput schedule; each lever turns its part off" {
+    const all: ConcPrefill = .{ .fast = true, .drain = true, .keep_pool = true };
+    try testing.expectEqual(ConcPrefill{}, ConcPrefill.from(false, 0, true, true, true));
+    try testing.expectEqual(ConcPrefill{}, ConcPrefill.from(true, DEFAULT_DECODE_SHARE, true, true, true));
+    try testing.expectEqual(all, ConcPrefill.from(true, 0, true, true, true));
+    try testing.expectEqual(ConcPrefill{ .drain = true }, ConcPrefill.from(true, 0, false, true, true));
+    try testing.expectEqual(ConcPrefill{ .fast = true, .keep_pool = true }, ConcPrefill.from(true, 0, true, false, true));
+    try testing.expectEqual(ConcPrefill{ .fast = true, .drain = true }, ConcPrefill.from(true, 0, true, true, false));
+}
+
+// Bar: a device without NAX reads the stock schedule with every lever on; the same levers on a NAX device run it all.
+test "concPrefill: the device record decides, and a Mac without NAX keeps the stock schedule" {
+    const dev = @import("../../mlx/device.zig");
+    const saved = dev.device_override;
+    defer dev.device_override = saved;
+    const share_was = scheduler_mod.prefill_decode_share;
+    defer scheduler_mod.prefill_decode_share = share_was;
+    scheduler_mod.prefill_decode_share = 0;
+    const fast = env.override(.MLX_SERVE_CONC_PREFILL_FAST, null);
+    defer fast.restore();
+    const drain = env.override(.MLX_SERVE_CONC_PREFILL_DRAIN, null);
+    defer drain.restore();
+    const pool = env.override(.MLX_SERVE_CONC_PREFILL_KEEP_POOL, null);
+    defer pool.restore();
+
+    dev.device_override = dev.deviceFrom(.{ .arch = "applegpu_g16s", .os_ver = "26.2" });
+    try testing.expectEqual(ConcPrefill{}, concPrefill());
+    dev.device_override = dev.deviceFrom(.{ .arch = "applegpu_g17s", .os_ver = "26.2", .nax = true });
+    try testing.expectEqual(ConcPrefill{ .fast = true, .drain = true, .keep_pool = true }, concPrefill());
+    scheduler_mod.prefill_decode_share = DEFAULT_DECODE_SHARE;
+    try testing.expectEqual(ConcPrefill{}, concPrefill());
 }

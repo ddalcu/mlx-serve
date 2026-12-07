@@ -25,6 +25,7 @@ const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResi
 const prefillDecodeShare = @import("prefill_interleave.zig").prefillDecodeShare;
 const InterleaveCtx = @import("prefill_interleave.zig").InterleaveCtx;
 const companyPrefillChunk = @import("prefill_interleave.zig").companyPrefillChunk;
+const concPrefill = @import("prefill_interleave.zig").concPrefill;
 const promptLogprobsWidthCap = @import("prefill_interleave.zig").promptLogprobsWidthCap;
 const decodeShareAdmissionCap = @import("prefill_interleave.zig").decodeShareAdmissionCap;
 const resetRestoredSlot = @import("prefill_interleave.zig").resetRestoredSlot;
@@ -44,6 +45,12 @@ const specInitWiring = @import("spec/wiring.zig").specInitWiring;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
+
+/// Whether a prompt's sliding rings are snapshotted at its end (`KVCache.ringTail`): only a RAM hot-cache entry of the
+/// slot's own commits it. Everywhere else the snapshot's copies and its eval are thrown away at the request's end.
+pub fn shouldCaptureRingTail(has_cache: bool, ram_enabled: bool, max_entries: u32, has_module_binding: bool, cache_variant: u64) bool {
+    return has_cache and ram_enabled and max_entries > 0 and !has_module_binding and cache_variant == 0;
+}
 
 fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: usize) !void {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
@@ -555,11 +562,16 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // streams between this prefill's chunks. Ticks hosted here are billed
     // out of prefill_ns below (the decoding slots got the time).
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
+    const conc = concPrefill();
+    // A media job's pass and a prompt nested at a boundary leave the pool as they found it.
+    const keep_pool = conc.keep_pool and !sch.in_yield_pass and sch.boundary_depth == 0;
+    // Set before the forward: a prompt that fails after its last chunk still leaves the pool to the next clear point.
+    if (keep_pool) sch.deferred_pool_dirty = true;
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
         .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
-        .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
+        .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch), conc.fast),
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
         .repeats = slot.sampling.repeats(),
         .seed = slot.sampling.seed,
@@ -642,7 +654,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             else
                 0,
             // The width the admission guard billed for this request; the forward can never run wider.
-            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
+            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch), conc.fast),
             .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch), prefillDecodeShare())),
             .dflash_ctx_restored = dflash_pass,
             .mtp_cache_restored = mtp_pass,
@@ -673,6 +685,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             // before any post-init field write.
             .logprobs_n = slot.logprobs_n,
             .prompt_logprobs = if (slot.prompt_logprobs) slot.freshPromptLogprobs() else null,
+            .keep_pool = keep_pool,
+            .capture_ring_tail = !@import("../../mlx/device.zig").device().nax or if (slot.prefix_cache) |hc|
+                shouldCaptureRingTail(true, hc.ram_enabled, hc.max_entries, module_binding != null, slot.cache_variant)
+            else
+                false,
         },
     ) catch |err| {
         cancelled_prefill = err == error.Cancelled;
@@ -690,7 +707,14 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // The last chunks' transient is freed AFTER the loop's own per-chunk clear, so it
     // parks in MLX's pool up to the cap and the first decode tick allocates on top of
     // it. Returned once here, at the handover — long-context gate only.
-    if (slot.legacy_gen) |*g| g.clearPoolBeforeDecode();
+    if (slot.legacy_gen) |*g| if (!keep_pool) {
+        if (conc.keep_pool and sch.deferred_pool_dirty) {
+            // An earlier prompt kept the pool and this one hands over to decode: it is returned now.
+            _ = mlx.mlx_clear_cache();
+            g.last_cache_clear_step = g.step;
+            sch.deferred_pool_dirty = false;
+        } else g.clearPoolBeforeDecode();
+    };
     // The conn thread's `cached_tokens` counted against `xfm.cache` (legacy
     // global cache) which the slot doesn't use. The slot's `cached_tokens`
     // is the hot-cache match (or 0 if the hot cache missed / isn't
@@ -771,4 +795,13 @@ test "sumInflightGeneratedTokens sums active slots, excludes finished/cancelled/
     a.finished = true;
     b.finished = true;
     try testing.expectEqual(@as(u64, 0), sumInflightGeneratedTokens(active[0..]));
+}
+
+test "shouldCaptureRingTail: only a slot that commits to a RAM hot cache of its own snapshots its rings" {
+    try testing.expect(shouldCaptureRingTail(true, true, 4, false, 0));
+    try testing.expect(!shouldCaptureRingTail(false, true, 4, false, 0));
+    try testing.expect(!shouldCaptureRingTail(true, false, 4, false, 0));
+    try testing.expect(!shouldCaptureRingTail(true, true, 0, false, 0));
+    try testing.expect(!shouldCaptureRingTail(true, true, 4, true, 0));
+    try testing.expect(!shouldCaptureRingTail(true, true, 4, false, 1));
 }
