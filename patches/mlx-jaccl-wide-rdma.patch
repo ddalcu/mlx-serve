@@ -99,7 +99,7 @@ index aa19fddb8..9b222e8fe 100644
    int rank() override {
      return rank_;
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
-index 7beed48e6..99bb93985 100644
+index 7beed48e6..96d5bfc96 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 @@ -2,15 +2,28 @@
@@ -119,9 +119,9 @@ index 7beed48e6..99bb93985 100644
  constexpr int MESH_PIPELINE = 2;
  constexpr int64_t MAX_BUFFER_SIZE = FRAME_SIZE * (1 << (BUFFER_SIZES - 1));
  constexpr size_t MESH_MULTI_WIRE_MIN_BYTES = 512 * 1024;
-+constexpr size_t WIDE_MIN_BYTES = 1024 * 1024;
 +constexpr int WIDE_PIPELINE = 2;
 +constexpr size_t WIDE_CHUNK_BYTES = 1920 * 1024;
++constexpr size_t WIDE_MIN_BYTES = 2 * WIDE_CHUNK_BYTES;
 +constexpr size_t TB5_MAX_POSTED_RECV_BYTES = 4 * 1024 * 1024;
 +constexpr size_t WIDE_WIRE_ALIGN = 64;
 +
@@ -157,7 +157,7 @@ index 7beed48e6..99bb93985 100644
    template <typename T, typename ReduceOp>
    void all_reduce(const T* in, T* out, int64_t size, ReduceOp reduce_op) {
      // Fully connected all reduce with deterministic reduction order.
-@@ -455,6 +476,370 @@ class MeshImpl {
+@@ -455,6 +476,371 @@ class MeshImpl {
      }
    }
  
@@ -254,8 +254,9 @@ index 7beed48e6..99bb93985 100644
 +      int64_t count,
 +      ReduceOp reduce_op) {
 +    // Fused continuous 2-deep sliding-window reduce-scatter + all-gather for
-+    // wide tensors (>= 1 MiB, size > 2). Eliminates the inter-phase drain and
-+    // cold all-gather restart while keeping deterministic rank 0..N-1 order.
++    // wide tensors (>= WIDE_MIN_BYTES, size > 2). Eliminates the inter-phase
++    // drain and cold all-gather restart while keeping deterministic rank
++    // 0..N-1 order.
 +    int64_t shard_elems = count / size_;
 +    int64_t base = shard_elems * size_;
 +
@@ -528,7 +529,7 @@ index 7beed48e6..99bb93985 100644
    void send(const char* in_ptr, int64_t n_bytes, int dst) {
      constexpr int PIPELINE = 2;
      constexpr int WC_NUM = PIPELINE;
-@@ -634,12 +1019,292 @@ class MeshImpl {
+@@ -634,12 +1020,292 @@ class MeshImpl {
      }
    }
  
@@ -1721,7 +1722,7 @@ index 5bc3e7a99..e7752f7d7 100644
 +
  } // namespace jaccl
 diff --git a/tests/jaccl_tests.cpp b/tests/jaccl_tests.cpp
-index 54187155b..4a6bde5d0 100644
+index 54187155b..96f64d189 100644
 --- a/tests/jaccl_tests.cpp
 +++ b/tests/jaccl_tests.cpp
 @@ -25,8 +25,16 @@
@@ -1912,7 +1913,7 @@ index 54187155b..4a6bde5d0 100644
 -              cur.sg_list[0].length};
 -        });
 +    for (const auto& cur : WorkRequests(wr)) {
-+      if (cur.sg_list[0].length % WIDE_WIRE_ALIGN != 0) {
++      if (cur.sg_list[0].length % 64 != 0) {
 +        instance_->unaligned_posts.fetch_add(1);
 +      }
 +      fqp->recv_queue.push_back(PostedRecv{
@@ -1942,7 +1943,7 @@ index 54187155b..4a6bde5d0 100644
          WorkRequests(wr),
          std::back_inserter(peer->pending_sends),
          [fqp](const ibv_send_wr& cur) {
-+          if (cur.sg_list[0].length % WIDE_WIRE_ALIGN != 0) {
++          if (cur.sg_list[0].length % 64 != 0) {
 +            instance_->unaligned_posts.fetch_add(1);
 +          }
            auto* src = reinterpret_cast<const std::byte*>(cur.sg_list[0].addr);
@@ -1989,7 +1990,7 @@ index 54187155b..4a6bde5d0 100644
    std::atomic<UnplugMode> unplug_mode_{UnplugMode::None};
  
    std::mutex ag_mutex_;
-@@ -856,3 +942,287 @@ TEST_CASE("test jaccl treats a send queue error as dead") {
+@@ -856,3 +942,292 @@ TEST_CASE("test jaccl treats a send queue error as dead") {
  
    CHECK(contains(poll_error_for(c, std::chrono::seconds(5)), "error state"));
  }
@@ -2094,26 +2095,31 @@ index 54187155b..4a6bde5d0 100644
 +    auto groups = make_mesh_groups(fabric, size);
 +    int mrs_after_init = fabric.active_mrs.load();
 +
-+    // Small (< 1 MiB) collective must not allocate wide buffers.
-+    {
-+      std::vector<std::vector<float>> in(size, std::vector<float>(1024, 1.0f));
-+      std::vector<std::vector<float>> out(size, std::vector<float>(1024, 0.0f));
++    // Collectives below WIDE_MIN_BYTES (including 2 MiB) stay on the legacy
++    // path and must not allocate wide buffers.
++    for (size_t elems : {size_t{1024}, size_t{512 * 1024}}) {
++      std::vector<std::vector<float>> in(size, std::vector<float>(elems, 1.0f));
++      std::vector<std::vector<float>> out(
++          size, std::vector<float>(elems, 0.0f));
 +      run_ranks(size, [&](int r) {
 +        groups[r]->all_sum(
-+            in[r].data(), out[r].data(), 1024 * sizeof(float), jaccl::Float32);
++            in[r].data(), out[r].data(), elems * sizeof(float), jaccl::Float32);
 +      });
 +      CHECK_EQ(fabric.active_mrs.load(), mrs_after_init);
 +      CHECK_EQ(out[0][0], static_cast<float>(size));
++      CHECK_EQ(out[0].back(), static_cast<float>(size));
 +    }
 +
-+    // Wide bf16 all_sum: 1 chunk, 2+ chunks, odd non-divisible tails, in-place.
-+    check_wide_bf16_all_sum(groups, 512 * 1024 + 3, false);
++    // Wide bf16 all_sum: >= WIDE_MIN_BYTES (3840 KiB), 1 & 2+ chunks/shard,
++    // odd non-divisible tails, out-of-place and in-place.
++    check_wide_bf16_all_sum(groups, 2 * 1920 * 512 + 3, false);
++    CHECK_GT(fabric.active_mrs.load(), mrs_after_init);
 +    check_wide_bf16_all_sum(
 +        groups, static_cast<size_t>(size) * (1920 * 512 + 17) + 5, true);
 +
-+    // Wide sum_scatter + all_gather (f32, 2+ chunks + non-64B tail).
++    // Wide sum_scatter + all_gather (f32, >= WIDE_MIN_BYTES + non-64B tail).
 +    {
-+      size_t shard_elems = 1920 * 256 + 13;
++      size_t shard_elems = 2 * 1920 * 256 + 13;
 +      size_t total = shard_elems * size;
 +      std::vector<std::vector<float>> in(size, std::vector<float>(total));
 +      std::vector<std::vector<float>> sc(
