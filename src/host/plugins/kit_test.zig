@@ -231,7 +231,7 @@ const HostProbe = struct {
 
 // Bar: the table the server publishes (`plugin_host_impl.options`, built by `host_process`) answers `format_claimant`
 // where a kit dylib reads it (`host_process.process()`), and a model fixture load that reads its pack's format through
-// it passes conformance and `plugin check`. Red where `host_process.Options` drops the server's `format_claimant`.
+// it passes conformance and `plugin check`. Red where `host_process.Builtin` leaves `format_claimant` out.
 test "kit examples: plugin check hands a model's fixture load the process's Host table, so a load that reads its pack through format_claimant passes" {
     var inst = try Installed.init();
     defer inst.deinit();
@@ -245,8 +245,7 @@ test "kit examples: plugin check hands a model's fixture load the process's Host
     m.table = &FormatProbe.table;
     var probe = p;
     probe.manifest = &m;
-    // The server's table published, as `main.zig` publishes it before `plugin check` runs (`processHost`): a test
-    // process otherwise builds the bare one, which has no built-in formats.
+    // The server's table published, as `main.zig` publishes it before `plugin check` runs (`processHost`).
     var published: PublishedHost = .{};
     published.initWith(@import("../plugin_host_impl.zig").options(testing.allocator, null));
     defer published.deinit();

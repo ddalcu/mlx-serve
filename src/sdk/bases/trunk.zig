@@ -47,7 +47,8 @@ pub const Trunk = struct {
     }
 
     /// The pack at `dir` parsed by the model table the host serves it with (`Host.model_claimant`): an outside
-    /// plugin runs a built-in trunk through it. `error.HostHasNoModelClaimant` on a host older than that member.
+    /// plugin runs a built-in trunk through it. `error.HostHasNoModelClaimant` on a host older than that member or a
+    /// process with no server (a plugin's own test executable).
     pub fn parseVia(io: std.Io, a: std.mem.Allocator, dir: []const u8, host: *const host_abi.Host, overrides: []const u8) !Trunk {
         const Pick = struct {
             host: *const host_abi.Host,

@@ -18,7 +18,7 @@ pub const Host = struct {
     }
 
     /// The process's table (`host_process.zig`): the server's in a served load and `plugin check`, built on first use
-    /// in any other process.
+    /// in any other process, where only the members that need the server are null.
     pub fn process() error{ NoHost, HostTooOld }!Host {
         return of(try @import("host_process.zig").process());
     }
@@ -39,7 +39,8 @@ pub const Host = struct {
         return if (abi.gpuHas(g, "command_buffer_limits")) g.command_buffer_limits else null;
     }
 
-    /// The Neural Engine, or null: none on this machine or build, or a host older than `Host.ane`.
+    /// The Neural Engine, or null: none on this machine or build, a process with no server, or a host older than
+    /// `Host.ane`.
     pub fn ane(self: Host) ?*const abi.HostAne {
         return abi.aneOf(self.t);
     }

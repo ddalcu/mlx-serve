@@ -4,10 +4,12 @@
 //! `mlx_alloc_shim.cpp` with its `.inc` files, `q3_event_shim.mm`), the one implementation over MLX's internals. A
 //! graph without them (Linux, Windows) refuses every `HostGpu` call `unsupported`.
 //!
-//! The server builds it at its start with what only the server has (`host/plugin_host_impl.zig`: `--metrics`'
-//! counters, the Neural Engine). Any other process that runs plugin code (a plugin's own test executable, the in-tree
-//! tests) builds it on its first `process()`. An image that binds to the server's cells (a kit dylib, a `-Dunits`
-//! object) builds nothing: `process()` there answers the table the server published.
+//! Every facility that needs no server is built here, so every process that runs plugin code gets the same answer from
+//! it. The server adds at its start what only it has (`host/plugin_host_impl.zig`: `--metrics`' counters, the Neural
+//! Engine, its model registry), whatever built the table first. Any other process that runs plugin code (a plugin's own
+//! test executable, the in-tree tests) builds it on its first `process()`, those parts null. An image that binds to the
+//! server's cells (a kit dylib, a `-Dunits` object) builds nothing: `process()` there answers the table the server
+//! published.
 
 const std = @import("std");
 const env = @import("../env.zig");
@@ -24,13 +26,11 @@ pub const Options = struct {
     /// Bytes a plugin may still allocate on the GPU; the scheduler passes its admission view.
     ceiling: *const fn (ctx: ?*anyopaque) u64 = workingSetHeadroom,
     ceiling_ctx: ?*anyopaque = null,
+    /// The Neural Engine: the server's (`host/plugin_ane.zig`); null outside the server.
     ane: ?*const abi.HostAne = null,
     /// The model table that serves a pack (`Host.model_claimant`): the server's outside plugins and built-ins
-    /// (`host/plugin_host_impl.zig`); null where the process has none (the kit reaches no model registry).
+    /// (`host/plugin_host_impl.zig`); null outside the server (the kit reaches no model registry).
     model_claimant: @FieldType(abi.Host, "model_claimant") = null,
-    /// The host's own quant format for a block (`Host.format_claimant`): the server's built-in formats
-    /// (`host/plugin_host_impl.zig`); null where the process has none (the kit reaches no built-in format).
-    format_claimant: @FieldType(abi.Host, "format_claimant") = null,
 };
 
 /// Lives as long as any plugin holds its table: `ctx` points at it, so it is initialised in place.
@@ -57,11 +57,19 @@ pub const Builtin = struct {
             .counter = counter,
             .memory_ceiling = memoryCeiling,
             .gpu = &gpu_table,
-            .ane = opts.ane,
             .quant_claimant = quantClaimant,
-            .model_claimant = opts.model_claimant,
-            .format_claimant = opts.format_claimant,
+            .format_claimant = formatClaimant,
         } };
+        self.serve(opts);
+    }
+
+    /// Puts `opts`' parts in the table (counter, ceiling, `ane`, `model_claimant`); the allocator stays the first.
+    fn serve(self: *Builtin, opts: Options) void {
+        const gpa = self.opts.allocator;
+        self.opts = opts;
+        self.opts.allocator = gpa;
+        self.table.ane = opts.ane;
+        self.table.model_claimant = opts.model_claimant;
     }
 
     /// Frees the cached kernels: only when no plugin can launch them again (tests, process exit).
@@ -86,30 +94,49 @@ pub const process_shared = shared.Shared(Process, "plugin_host_table", .{}, @Thi
 pub const Published = struct { host: ?*const abi.Host = null };
 pub const published = shared.Shared(Published, "plugin_host_published", .{}, @This());
 
-/// Builds the process's table once (the first build's `opts` stay), arms the MLX error latch as the server does
-/// (mlx-c's default handler exits the process), and publishes it. The server's start calls it before any plugin code
-/// runs; `process()` calls it in any other process.
+/// The server's start, before any plugin code runs: the process's table with the server's parts (`opts`) put in it,
+/// also where a bare `process()` built it first (a test binary), published.
 pub fn install(opts: Options) *const abi.Host {
-    const p = process_shared.get();
-    if (!p.ready) {
-        mlx.installErrorHandler();
-        p.builtin.init(opts);
-        p.ready = true;
-    }
-    published.get().host = p.builtin.host();
-    return p.builtin.host();
+    const p = built(opts.allocator);
+    p.builtin.serve(opts);
+    return publish(p);
 }
 
 /// The process's table: the one the server published (a served load, `plugin check`, any image bound to the server),
-/// else built here on first use. `NoHost` only in an image bound to a server that published none.
+/// else built here on first use, without the server's parts. `NoHost` only in an image bound to a server that
+/// published none.
 pub fn process() error{NoHost}!*const abi.Host {
     if (published.get().host) |h| return h;
-    if (comptime shared.in_unit) return error.NoHost else return install(.{ .allocator = std.heap.c_allocator });
+    if (comptime shared.in_unit) return error.NoHost else return publish(built(std.heap.c_allocator));
+}
+
+/// The process's one table, built on the first call, with the MLX error latch armed as the server arms it (mlx-c's
+/// default handler exits the process).
+fn built(allocator: std.mem.Allocator) *Process {
+    const p = process_shared.get();
+    if (!p.ready) {
+        mlx.installErrorHandler();
+        p.builtin.init(.{ .allocator = allocator });
+        p.ready = true;
+    }
+    return p;
+}
+
+fn publish(p: *Process) *const abi.Host {
+    published.get().host = p.builtin.host();
+    return p.builtin.host();
 }
 
 /// The quant plugins the process registered (`outside.register`): the one claiming `block_json`.
 fn quantClaimant(_: ?*anyopaque, block_json: abi.Str, config_json: abi.Str) callconv(.c) ?*const @import("../abi/quant.zig").QuantTable {
     return @import("quant/outside.zig").claimant(block_json.slice(), config_json.slice());
+}
+
+/// The host's own quant format for `block_json`, as its in-tree models open it (`sdk/bases/reader.zig` `Reader.open`):
+/// the built-in format that claims the block, else MLX's affine (a dense pack included).
+fn formatClaimant(_: ?*anyopaque, block_json: abi.Str, config_json: abi.Str) callconv(.c) ?*const @import("../abi/quant.zig").QuantTable {
+    const formats = @import("quant/formats.zig");
+    return (formats.claimant(block_json.slice(), config_json.slice()) catch null) orelse &@import("quant/native.zig").affine;
 }
 
 fn self_(ctx: ?*anyopaque) *Builtin {
@@ -499,6 +526,22 @@ test "builtin host: quant_claimant answers the registered table that claims a bl
     try testing.expect(claimant(h.ctx, .of("{\"mode\":\"affine\"}"), .of("{}")) == null);
     outside.register(&two);
     try testing.expect(claimant(h.ctx, .of("{\"mode\":\"q\"}"), .of("{}")) == null);
+}
+
+// Bar: the host's format for a block is the one its own models open: a GGUF block reads through the GGUF format, an
+// MLX block and a dense pack through MLX's affine.
+test "builtin host: format_claimant answers the built-in format its own models open a block with" {
+    var b: Builtin = undefined;
+    b.init(.{ .allocator = testing.allocator });
+    defer b.deinit();
+    const h = b.host();
+    const claimant = abi.formatClaimantOf(h).?;
+    const gguf = claimant(h.ctx, .of("{\"group_size\":32,\"bits\":4,\"mode\":\"gguf\"}"), .of("{}")).?;
+    try testing.expectEqualStrings("gguf", gguf.name.slice());
+    try testing.expect(gguf == &@import("quant/gguf/format.zig").table);
+    const affine = &@import("quant/native.zig").affine;
+    try testing.expect(claimant(h.ctx, .of("{\"group_size\":64,\"bits\":8}"), .of("{}")).? == affine);
+    try testing.expect(claimant(h.ctx, .of("{}"), .of("{}")).? == affine);
 }
 
 test "builtin host: a log line reaches the log sink at its level" {
