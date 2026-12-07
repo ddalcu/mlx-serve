@@ -170,7 +170,7 @@ const WarmState = struct {
     live_resident_bytes: std.atomic.Value(u64) = .init(0),
     resident_at_ns: std.atomic.Value(u64) = .init(0),
     /// The open table a probe reads, under `probe_mu` so `close` cannot unmap beneath it.
-    probe_mu: std.Thread.Mutex = .{},
+    probe_mu: std.Io.Mutex = .init,
     table: ?*const NgramTable = null,
 };
 pub const warm_shared = @import("../../sdk/util/shared.zig").Shared(WarmState, "qwen4_warm", .{}, @This());
@@ -185,8 +185,9 @@ pub fn refreshResident() void {
     const w = warmBytes();
     const now: u64 = @intCast(std.time.nanoTimestamp());
     if (now - w.resident_at_ns.load(.acquire) < RESIDENT_REFRESH_NS) return;
-    w.probe_mu.lock();
-    defer w.probe_mu.unlock();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    w.probe_mu.lockUncancelable(io);
+    defer w.probe_mu.unlock(io);
     const t = w.table orelse return;
     w.live_resident_bytes.store(t.residentBytes(), .release);
     w.resident_at_ns.store(now, .release);
@@ -515,8 +516,9 @@ pub const NgramTable = struct {
         warmBytes().live_warm_bytes.store(0, .release);
         warmBytes().live_warm_total.store(0, .release);
         {
-            warmBytes().probe_mu.lock();
-            defer warmBytes().probe_mu.unlock();
+            const io = std.Io.Threaded.global_single_threaded.io();
+            warmBytes().probe_mu.lockUncancelable(io);
+            defer warmBytes().probe_mu.unlock(io);
             if (warmBytes().table == self) warmBytes().table = null;
             warmBytes().live_resident_bytes.store(0, .release);
         }
@@ -634,8 +636,9 @@ pub const NgramTable = struct {
         warmBytes().live_warm_bytes.store(0, .release);
         warmBytes().live_warm_total.store(total, .release);
         {
-            warmBytes().probe_mu.lock();
-            defer warmBytes().probe_mu.unlock();
+            const io = std.Io.Threaded.global_single_threaded.io();
+            warmBytes().probe_mu.lockUncancelable(io);
+            defer warmBytes().probe_mu.unlock(io);
             warmBytes().table = self;
         }
         log.info("[qwen4] ngram table warm: started, {d:.1} GB in the background (page cache)\n", .{asGb(total)});
