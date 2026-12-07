@@ -107,6 +107,33 @@ pub const Spec = struct {
         sp.agree = agree;
     }
 
+    /// Frees `slot`'s ring and full drafter context whether it is active or parked.
+    pub fn release(sp: *Spec, slot: u32) void {
+        if (slot == 0) return;
+        if (sp.owner == slot) {
+            if (sp.ring.ctx != null) _ = mlx.mlx_array_free(sp.ring);
+            sp.ring = .{};
+            sp.ring_start = 0;
+            sp.ring_len = 0;
+            sp.end = 0;
+            sp.agree = 0;
+            sp.context.release();
+            sp.calib = .{ .head = true };
+            sp.tree_calib = .{};
+            sp.group_hit = 0;
+            sp.group_seen = 0;
+            sp.owner = 0;
+            return;
+        }
+        for (&sp.parked) |*p| {
+            if (p.owner != slot) continue;
+            if (p.ring.ctx != null) _ = mlx.mlx_array_free(p.ring);
+            p.context.release();
+            p.* = .{};
+            return;
+        }
+    }
+
     /// Makes `slot`'s ring the current one.
     pub fn select(sp: *Spec, slot: u32) void {
         if (slot == sp.owner) return;
@@ -114,12 +141,29 @@ pub const Spec = struct {
         var to: usize = 0;
         var found = false;
         for (sp.parked, 0..) |p, i| {
-            if (p.ring.ctx != null and p.owner == slot) {
+            if (p.owner == slot and (p.ring.ctx != null or p.context.full_end > 0)) {
                 to = i;
                 found = true;
                 break;
             }
             if (p.at < sp.parked[to].at) to = i;
+        }
+        if (sp.owner == 0) {
+            if (found) {
+                const theirs = sp.parked[to];
+                sp.parked[to] = .{};
+                sp.ring = theirs.ring;
+                sp.ring_start = theirs.ring_start;
+                sp.ring_len = theirs.ring_len;
+                sp.end = theirs.end;
+                sp.context = theirs.context;
+                sp.calib = theirs.calib;
+                sp.tree_calib = theirs.tree_calib;
+                sp.group_hit = theirs.group_hit;
+                sp.group_seen = theirs.group_seen;
+            }
+            sp.owner = slot;
+            return;
         }
         var theirs = sp.parked[to];
         if (!found) {
@@ -489,11 +533,17 @@ pub const table = abi.ModelTable{
     .load = &load,
     .unload = &unload,
     .forward = &forward,
+    .release_slot = &releaseSlot,
     .cache = &.{ .layout = config.layout },
     .weights = &.{},
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare },
     .spec = &.{ .native_drafter = &.{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftActive, .verify_group = &draftVerifyGroup, .finish_group = &draftFinishGroup, .group_width = &draftGroupWidth, .step_group = &draftStepGroup } },
 };
+
+fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    m.spec.release(slot);
+}
 
 fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
@@ -2796,4 +2846,47 @@ test "inkling2 draft taps: fullReserve reads trunk global KV capacity and skips 
     cc.full_from = 0;
     cc.full_end = 8;
     try std.testing.expectEqual(@as(c_int, 0), Spec.fullReserve(.{ .c = &ctx, .cfg = cfg }, &cc, &dcfg, 8, 8));
+}
+
+// Bar: Spec.release frees both active and parked slots' ring and full context without evicting surviving parked slots.
+test "inkling2 draft taps: Spec.release frees active and parked drafter state" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    var sp: Spec = .{ .visits = &.{}, .keep = 16 };
+    defer sp.deinit();
+
+    sp.select(1);
+    sp.ring = g.escape(try g.zeros(&.{ 1, 8, 16 }, .float32));
+    sp.ring_len = 8;
+    sp.context.fk[1] = g.escape(try g.zeros(&.{ 1, 2, 32, 16 }, .float32));
+    sp.context.full_end = 8;
+
+    sp.select(2);
+    sp.ring = g.escape(try g.zeros(&.{ 1, 8, 16 }, .float32));
+    sp.ring_len = 8;
+    sp.context.fk[1] = g.escape(try g.zeros(&.{ 1, 2, 32, 16 }, .float32));
+    sp.context.full_end = 8;
+
+    // Release active slot 2: clears owner and frees its buffers; parked slot 1 stays intact.
+    sp.release(2);
+    try std.testing.expectEqual(@as(u32, 0), sp.owner);
+    try std.testing.expect(sp.ring.ctx == null and sp.context.fk[1].ctx == null);
+
+    // Selecting new slot 3 while owner==0 must not clobber parked slot 1.
+    sp.select(3);
+    try std.testing.expectEqual(@as(u32, 3), sp.owner);
+    var saw_slot1 = false;
+    for (sp.parked) |p| if (p.owner == 1 and p.context.fk[1].ctx != null) {
+        saw_slot1 = true;
+    };
+    try std.testing.expect(saw_slot1);
+
+    // Release parked slot 1: frees its ring and ContextKv in place.
+    sp.release(1);
+    for (sp.parked) |p| try std.testing.expect(p.owner != 1 and p.context.fk[1].ctx == null);
+    try std.testing.expect(table.release_slot != null);
 }

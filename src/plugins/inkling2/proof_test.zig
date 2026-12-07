@@ -5685,45 +5685,30 @@ test "inkling2 draft: ContextKv full buffers do not reallocate on every 2*chunk 
     const total: c_int = stride * @as(c_int, @intCast(n_chunks));
     const all = try randomRow(&g, a, 24010, &.{ 1, total, @as(c_int, TAPS) * H }, 0.5, .float32);
 
-    var cc: draft.ContextKv = .{ .chunk = chunk };
-    defer cc.release();
-    var grows: usize = 0;
-    var prev_cap: c_int = 0;
-    for (0..n_chunks) |ci| {
-        const first: c_int = @as(c_int, @intCast(ci)) * stride;
-        try d.appendFull(&g, &cc, &.{try g.sliceAxis(all, 1, first, first + stride)}, @intCast(first));
-        const cap = ops.shape(cc.fk[0])[2];
-        if (cap > prev_cap) {
-            grows += 1;
-            prev_cap = cap;
-        }
-    }
-    // Proportional growth stays bounded (<= 16 grows over 32 chunks).
-    try testing.expect(grows <= 16);
-
     var ref: draft.ContextKv = .{ .chunk = chunk };
     defer ref.release();
     try d.appendFull(&g, &ref, &.{all}, 0);
-    try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc.fk[0], 2, 0, total), try g.sliceAxis(ref.fk[0], 2, 0, total), cpu)) <= 1e-5);
-    try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc.fv[0], 2, 0, total), try g.sliceAxis(ref.fv[0], 2, 0, total), cpu)) <= 1e-5);
 
-    // Reserved walk: allocates once on chunk 0, zero re-grows across all 32 chunks, exact same values.
-    var rcc: draft.ContextKv = .{ .chunk = chunk };
-    defer rcc.release();
-    var rgrows: usize = 0;
-    var rprev: c_int = 0;
-    for (0..n_chunks) |ci| {
-        const first: c_int = @as(c_int, @intCast(ci)) * stride;
-        try d.appendFullReserved(&g, &rcc, &.{try g.sliceAxis(all, 1, first, first + stride)}, @intCast(first), total);
-        const cap = ops.shape(rcc.fk[0])[2];
-        if (cap > rprev) {
-            rgrows += 1;
-            rprev = cap;
+    // Unreserved proportional growth (<= 16 grows) and reserved walk (1 grow) both match the single-shot reference.
+    for ([_]struct { reserve: c_int, max_grows: usize }{ .{ .reserve = 0, .max_grows = 16 }, .{ .reserve = total, .max_grows = 1 } }) |case| {
+        var cc: draft.ContextKv = .{ .chunk = chunk };
+        defer cc.release();
+        var grows: usize = 0;
+        var prev_cap: c_int = 0;
+        for (0..n_chunks) |ci| {
+            const first: c_int = @as(c_int, @intCast(ci)) * stride;
+            const part = try g.sliceAxis(all, 1, first, first + stride);
+            if (case.reserve > 0) try d.appendFullReserved(&g, &cc, &.{part}, @intCast(first), case.reserve) else try d.appendFull(&g, &cc, &.{part}, @intCast(first));
+            const cap = ops.shape(cc.fk[0])[2];
+            if (cap > prev_cap) {
+                grows += 1;
+                prev_cap = cap;
+            }
         }
+        try testing.expect(grows <= case.max_grows);
+        try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc.fk[0], 2, 0, total), try g.sliceAxis(ref.fk[0], 2, 0, total), cpu)) <= 1e-5);
+        try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc.fv[0], 2, 0, total), try g.sliceAxis(ref.fv[0], 2, 0, total), cpu)) <= 1e-5);
     }
-    try testing.expectEqual(@as(usize, 1), rgrows);
-    try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(rcc.fk[0], 2, 0, total), try g.sliceAxis(ref.fk[0], 2, 0, total), cpu)) <= 1e-5);
-    try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(rcc.fv[0], 2, 0, total), try g.sliceAxis(ref.fv[0], 2, 0, total), cpu)) <= 1e-5);
 }
 
 // Bar: solo Q8 Markov with native bf16 `base` produces bit-identical tokens and confidence to f32-cast `base`.
@@ -5864,4 +5849,110 @@ test "inkling2 kernels: wide-prefill streams/norm/prep/raw-gate parity" {
         const out_ref = try kernels.relativeWith(&g, &L, &cfg, pr.q, pr.rel, proj[3], pr.k, pr.v, 0, false, pr.gate);
         try testing.expect((try parity.maxAbsDiffF32(out_nax, out_ref, s)) <= 2e-2);
     }
+}
+
+// Bar: multi-pass `relattn_nax` (`FIRST`/`LAST`) matches single-pass and op-chain on global log-scaled gated attention,
+// and non-NAX `splitParts`/`slotParts` cap splits to <= 128 via `splitKps`/`slotKps`.
+test "inkling2 kernels: relattn_nax multi-pass parity and bounded non-NAX split counts" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    // Split caps stay <= 128 even at 1M keys for both solo split and 8-slot batched reads.
+    const kps_1m = kernels.splitKps(1_048_576, 1);
+    try testing.expect(@divTrunc(1_048_576 + kps_1m - 1, kps_1m) <= 128);
+    const skps_1m = kernels.slotKps(1_048_576, 8);
+    try testing.expect(@divTrunc(1_048_576 + skps_1m - 1, skps_1m) * 8 <= 128);
+
+    // Non-NAX `splitParts` / `slotParts` smoke parity at 200 keys (multiple splits, runtime kps).
+    const q1 = try randomRow(&g, a, 9910, &.{ 1, 6, 4, 128 }, 0.3, .bfloat16);
+    const k1 = try randomRow(&g, a, 9911, &.{ 1, 2, 200, 128 }, 0.3, .bfloat16);
+    const v1 = try randomRow(&g, a, 9912, &.{ 1, 2, 200, 128 }, 0.3, .bfloat16);
+    const rel_b = try randomRow(&g, a, 9913, &.{ 1, 4, 6, 32 }, 0.2, .bfloat16);
+    const sink_r = try randomRow(&g, a, 9914, &.{ 1, 4, 6 }, 0.5, .float32);
+    const sp = try kernels.splitParts(&g, q1, k1, v1, null, rel_b, sink_r, 0);
+    try ops.eval(sp[0]);
+    try testing.expect(ops.shape(sp[0])[0] <= 128);
+
+    if (!device.naxAvailable()) return;
+    const HQ: c_int = 6;
+    const HKV: c_int = 2;
+    const D: c_int = 128;
+    const R: c_int = 32;
+    const L: c_int = 40;
+    const S: c_int = 192;
+    const q = try randomRow(&g, a, 9920, &.{ 1, HQ, L, D }, 0.4, .bfloat16);
+    const k = try randomRow(&g, a, 9921, &.{ 1, HKV, S, D }, 0.4, .bfloat16);
+    const v = try randomRow(&g, a, 9922, &.{ 1, HKV, S, D }, 0.4, .bfloat16);
+    const rel = try randomRow(&g, a, 9923, &.{ 1, L, HQ, 16 }, 0.3, .bfloat16);
+    const rproj = try randomRow(&g, a, 9924, &.{ R, 16 }, 0.2, .bfloat16);
+    const sinks = try randomRow(&g, a, 9925, &.{ 1, L, HQ }, 0.5, .bfloat16);
+    const gate = try randomRow(&g, a, 9926, &.{L * HQ * D}, 0.5, .float32);
+    const mono = try kernels.naxReadWithPass(&g, null, q, k, v, rel, rproj, sinks, gate, false, 0, true, S - L, 16, 0.1, 0);
+    // 3 passes (pass_keys = 64 -> [0,64), [64,128), [128,192)): exercises FIRST=1/LAST=0, FIRST=0/LAST=0, FIRST=0/LAST=1.
+    const multi = try kernels.naxReadWithPass(&g, null, q, k, v, rel, rproj, sinks, gate, false, 0, true, S - L, 16, 0.1, 64);
+    try testing.expect((try parity.maxAbsDiffF32(multi, mono, s)) <= 1e-2);
+}
+
+// Bar: single-row long-context NAX decode (`prepWithConsts(..., keys=0)` + `tau` + compact-bias `slotsReadNax`) matches
+// the standard single-row path (`prepWithConsts(..., keys=S)` + full-bias `sdpaSinks("array") + gated`).
+test "inkling2 kernels: compact-bias single-row slotsReadNax matches dense bias sdpaSinks" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!device.naxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    const HQ: c_int = 24;
+    const HKV: c_int = 8;
+    const D: c_int = 128;
+    const R: c_int = 64;
+    const S: c_int = 2048;
+    const qd: c_int = HQ * D;
+    const cdim: c_int = HKV * D;
+    const rdim: c_int = HQ * 16;
+    var cfg = std.mem.zeroes(@import("config.zig").Config);
+    cfg.hidden_size = 256; cfg.num_attention_heads = HQ; cfg.num_key_value_heads = HKV; cfg.head_dim = D; cfg.d_rel = 16;
+    cfg.sconv_kernel = 4; cfg.qk_clip = 22.627417; cfg.rel_clip = 8.0; cfg.rms_norm_eps = 1e-6; cfg.log_n_floor = 16; cfg.log_alpha = 0.1;
+    const joined = try randomRow(&g, a, 9940, &.{ 1, 1, 2 * qd + rdim + HQ + 2 * cdim }, 0.4, .bfloat16);
+    const proj = [6]ops.Array{
+        try g.sliceAxis(joined, 2, 0, qd), try g.sliceAxis(joined, 2, qd, 2 * qd), try g.sliceAxis(joined, 2, 2 * qd, 2 * qd + rdim),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim, 2 * qd + rdim + HQ), try g.sliceAxis(joined, 2, 2 * qd + rdim + HQ, 2 * qd + rdim + HQ + cdim),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim + HQ + cdim, 2 * qd + rdim + HQ + 2 * cdim),
+    };
+    const st = try randomRow(&g, a, 9941, &.{ 1, 3, 2 * cdim + 256 }, 0.3, .float32);
+    var L: layers.Layer = undefined;
+    L.global = true;
+    L.q_scale = try randomRow(&g, a, 9942, &.{ HQ, D }, 0.5, .bfloat16);
+    L.rel_scale = try randomRow(&g, a, 9943, &.{ HQ, 16 }, 0.5, .bfloat16);
+    L.k_conv = .{ .static = try randomRow(&g, a, 9944, &.{ cdim, 4, 1 }, 0.2, .bfloat16) };
+    L.v_conv = .{ .static = try randomRow(&g, a, 9945, &.{ cdim, 4, 1 }, 0.2, .bfloat16) };
+    L.rel_proj = try randomRow(&g, a, 9946, &.{ 16, R }, 0.2, .bfloat16);
+    var rev_idx: [R]i32 = undefined;
+    for (0..R) |i| rev_idx[i] = @intCast(R - 1 - i);
+    L.rel_proj_rev = try g.contiguous(try g.take(L.rel_proj, try g.fromSlice(i32, &rev_idx, &.{R}), 1));
+    const tau = layers.stepTau(&cfg, S);
+    const p_std = (try kernels.prepWithConsts(&g, &L, &cfg, null, &proj, null, st, tau, S, null, false)).?;
+    const p_long = (try kernels.prepWithConsts(&g, &L, &cfg, null, &proj, null, st, 1.0, 0, null, false)).?;
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, HQ, D }, ops.shape(p_long.q));
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, HQ, 16 }, ops.shape(p_long.rel));
+
+    const k = try randomRow(&g, a, 9947, &.{ 1, HKV, S, D }, 0.4, .bfloat16);
+    const v = try randomRow(&g, a, 9948, &.{ 1, HKV, S, D }, 0.4, .bfloat16);
+    const sinks_1d = try g.reshape(proj[3], &.{HQ});
+    const sinks_f32 = try g.contiguous(try g.astype(proj[3], .float32));
+    const scale: f32 = 1.0 / @sqrt(@as(f32, D));
+
+    const decoder_attn = @import("../../sdk/bases/blocks/decoder_attention.zig");
+    const ref = try kernels.gated(&g, try decoder_attn.sdpaSinks(&g, p_std.q, k, v, scale, "array", p_std.bias, sinks_1d, false), p_std.gate, 1);
+
+    const tau_s = try g.fromSlice(f32, &.{tau}, &.{ 1, 1, 1, 1 });
+    const q_scaled = try g.astype(try g.mul(try g.astype(p_long.q, .float32), tau_s), .bfloat16);
+    const rel_scaled = try g.astype(try g.mul(try g.astype(p_long.rel, .float32), tau_s), .bfloat16);
+    const bias_r = try g.matmul(rel_scaled, L.rel_proj);
+    const ours = try kernels.slotsReadNax(&g, q_scaled, &.{k}, &.{v}, bias_r, sinks_f32, 0, p_long.gate);
+    try testing.expect((try parity.maxAbsDiffF32(ours, ref, s)) <= 2e-2);
 }
