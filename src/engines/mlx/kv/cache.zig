@@ -27,6 +27,10 @@ pub const KVCacheSnapshot = sdk_cache.KVCacheSnapshot;
 
 // ── Tests ──
 
+test {
+    _ = @import("../../../sdk/util/state_rows.zig");
+}
+
 pub const testing = std.testing;
 
 // ── tests ──
@@ -1447,4 +1451,325 @@ test "KVCache sliding ring: a sliding layer keeps its newest rows and serves the
     defer ysnap.deinit();
     var ytrim = try ysnap.trimmedCopy(2, s);
     ytrim.deinit();
+}
+
+/// Test seam: run as a NAX Mac or as one without NAX (`device_override`); restore with the returned value.
+fn pretendNax(nax: bool) ?@import("../../../mlx/device.zig").Device {
+    const dev = @import("../../../mlx/device.zig");
+    const saved = dev.device_override;
+    dev.device_override = dev.deviceFrom(.{ .arch = if (nax) "applegpu_g17s" else "applegpu_g16s", .os_ver = "26.2", .nax = nax });
+    return saved;
+}
+
+test "KVCache denseView and update expose kv_cap matching bufferCapacity before and after growth" {
+    const saved = pretendNax(true);
+    defer @import("../../../mlx/device.zig").device_override = saved;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var cache = try KVCache.init(std.testing.allocator, 2);
+    defer cache.deinit();
+
+    // Uninitialized layers report kv_cap == 0.
+    const empty_std = try cache.denseView(0, s);
+    try std.testing.expectEqual(@as(c_int, 0), empty_std.kv_cap);
+    const empty_ring = try cache.denseView(1, s);
+    try std.testing.expectEqual(@as(c_int, 0), empty_ring.kv_cap);
+
+    const k16_shape = [_]c_int{ 1, 1, 16, 4 };
+    var k16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k16);
+    try mlx.check(mlx.mlx_zeros(&k16, &k16_shape, 4, .bfloat16, s));
+
+    const k300_shape = [_]c_int{ 1, 1, 300, 4 };
+    var k300 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k300);
+    try mlx.check(mlx.mlx_zeros(&k300, &k300_shape, 4, .bfloat16, s));
+
+    // Standard layer: initial allocation and post-growth.
+    const u_std_0 = try cache.update(0, k16, k16, s, 0);
+    const cap_std_0: c_int = @intCast(KVCache.bufferCapacity(cache.entries[0].keys));
+    try std.testing.expect(cap_std_0 >= 16);
+    try std.testing.expectEqual(cap_std_0, u_std_0.kv_cap);
+    const dv_std_0 = try cache.denseView(0, s);
+    try std.testing.expectEqual(cap_std_0, dv_std_0.kv_cap);
+
+    const u_std_1 = try cache.update(0, k300, k300, s, 0);
+    const cap_std_1: c_int = @intCast(KVCache.bufferCapacity(cache.entries[0].keys));
+    try std.testing.expect(cap_std_1 > cap_std_0);
+    try std.testing.expectEqual(cap_std_1, u_std_1.kv_cap);
+    const dv_std_1 = try cache.denseView(0, s);
+    try std.testing.expectEqual(cap_std_1, dv_std_1.kv_cap);
+
+    // Sliding layer: initial allocation and post-growth.
+    const u_ring_0 = try cache.updateSliding(1, k16, k16, s, 8 + 16 - 1, 8, 24);
+    const cap_ring_0: c_int = @intCast(KVCache.bufferCapacity(cache.entries[1].keys));
+    try std.testing.expect(cap_ring_0 >= 16);
+    try std.testing.expectEqual(cap_ring_0, u_ring_0.kv_cap);
+    const dv_ring_0 = try cache.denseView(1, s);
+    try std.testing.expectEqual(cap_ring_0, dv_ring_0.kv_cap);
+
+    const u_ring_1 = try cache.updateSliding(1, k300, k300, s, 8 + 300 - 1, 8, 24);
+    const cap_ring_1: c_int = @intCast(KVCache.bufferCapacity(cache.entries[1].keys));
+    try std.testing.expect(cap_ring_1 > cap_ring_0);
+    try std.testing.expectEqual(cap_ring_1, u_ring_1.kv_cap);
+    const dv_ring_1 = try cache.denseView(1, s);
+    try std.testing.expectEqual(cap_ring_1, dv_ring_1.kv_cap);
+}
+
+fn expectEntryMetaMatches(e: *const KVCacheEntry) !void {
+    if (!e.initialized) {
+        try std.testing.expectEqual(@as(usize, 0), e.buf_cap);
+        try std.testing.expectEqual(@as(c_int, 0), e.buf_b);
+        try std.testing.expectEqual(@as(c_int, 0), e.buf_h);
+        try std.testing.expectEqual(@as(c_int, 0), e.k_dim);
+        try std.testing.expectEqual(@as(c_int, 0), e.v_dim);
+        return;
+    }
+    const k_sh = mlx.getShape(e.keys);
+    const v_sh = mlx.getShape(e.values);
+    try std.testing.expectEqual(@as(usize, @intCast(k_sh[2])), e.buf_cap);
+    try std.testing.expectEqual(k_sh[0], e.buf_b);
+    try std.testing.expectEqual(k_sh[1], e.buf_h);
+    try std.testing.expectEqual(k_sh[3], e.k_dim);
+    try std.testing.expectEqual(v_sh[3], e.v_dim);
+}
+
+// Bar: a Mac without NAX reports no dense capacity, as before the cached dims.
+test "KVCache: without NAX a dense view reports no capacity" {
+    const saved = pretendNax(false);
+    defer @import("../../../mlx/device.zig").device_override = saved;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var cache = try KVCache.init(std.testing.allocator, 1);
+    defer cache.deinit();
+    var k16: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(k16);
+    try mlx.check(mlx.mlx_zeros(&k16, &[_]c_int{ 1, 1, 16, 4 }, 4, .bfloat16, s));
+    const u = try cache.update(0, k16, k16, s, 0);
+    try std.testing.expectEqual(@as(c_int, 0), u.kv_cap);
+    try std.testing.expectEqual(@as(c_int, 0), (try cache.denseView(0, s)).kv_cap);
+}
+
+test "KVCacheEntry cached buffer metadata tracks getShape across update, grow, ring drop, restore, truncate, and reset" {
+    const saved = pretendNax(true);
+    defer @import("../../../mlx/device.zig").device_override = saved;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var cache = try KVCache.init(std.testing.allocator, 2);
+    defer cache.deinit();
+    try expectEntryMetaMatches(&cache.entries[0]);
+    try expectEntryMetaMatches(&cache.entries[1]);
+
+    // Asymmetric K/V head dims ([1, 2, len, 6] vs [1, 2, len, 4]).
+    var k16: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(k16);
+    try mlx.check(mlx.mlx_zeros(&k16, &[_]c_int{ 1, 2, 16, 6 }, 4, .bfloat16, s));
+    var v16: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(v16);
+    try mlx.check(mlx.mlx_zeros(&v16, &[_]c_int{ 1, 2, 16, 4 }, 4, .bfloat16, s));
+
+    var k250: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(k250);
+    try mlx.check(mlx.mlx_zeros(&k250, &[_]c_int{ 1, 2, 250, 6 }, 4, .bfloat16, s));
+    var v250: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(v250);
+    try mlx.check(mlx.mlx_zeros(&v250, &[_]c_int{ 1, 2, 250, 4 }, 4, .bfloat16, s));
+
+    var k20: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(k20);
+    try mlx.check(mlx.mlx_zeros(&k20, &[_]c_int{ 1, 2, 20, 6 }, 4, .bfloat16, s));
+    var v20: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(v20);
+    try mlx.check(mlx.mlx_zeros(&v20, &[_]c_int{ 1, 2, 20, 4 }, 4, .bfloat16, s));
+
+    // Initial update + grow on dense layer 0.
+    _ = try cache.update(0, k16, v16, s, 0);
+    try expectEntryMetaMatches(&cache.entries[0]);
+    _ = try cache.update(0, k250, v250, s, 0);
+    try expectEntryMetaMatches(&cache.entries[0]);
+
+    // Sliding ring layer 1: initial fill near 256, then +20 triggers ring drop (base > 0).
+    _ = try cache.updateSliding(1, k250, v250, s, 8 + 250 - 1, 8, 24);
+    try expectEntryMetaMatches(&cache.entries[1]);
+    try std.testing.expectEqual(@as(usize, 0), cache.entries[1].base);
+    _ = try cache.updateSliding(1, k20, v20, s, 8 + 20 - 1, 8, 24);
+    try std.testing.expect(cache.entries[1].base > 0);
+    try expectEntryMetaMatches(&cache.entries[1]);
+
+    // Snapshot & restore preserve cached dims, and subsequent update (COW) keeps them valid.
+    var snap = try cache.snapshot();
+    defer snap.deinit();
+    try expectEntryMetaMatches(&snap.entries[0]);
+    try expectEntryMetaMatches(&snap.entries[1]);
+    _ = try cache.update(0, k16, v16, s, 0);
+    try cache.restore(&snap);
+    try expectEntryMetaMatches(&cache.entries[0]);
+    try expectEntryMetaMatches(&cache.entries[1]);
+    _ = try cache.update(0, k16, v16, s, 0);
+    try expectEntryMetaMatches(&cache.entries[0]);
+
+    // Partial truncate keeps capacity; truncating sliding layer below base + window rejects; truncate(0) clears all metadata.
+    try std.testing.expectError(error.SlidingRowsDropped, cache.truncate(10, s));
+    try cache.truncate(260, s);
+    try expectEntryMetaMatches(&cache.entries[0]);
+    try expectEntryMetaMatches(&cache.entries[1]);
+    try cache.truncate(0, s);
+    try expectEntryMetaMatches(&cache.entries[0]);
+    try expectEntryMetaMatches(&cache.entries[1]);
+
+    // Simulate external loader leaving buf_cap == 0, then update populates metadata.
+    _ = try cache.update(0, k16, v16, s, 0);
+    cache.entries[0].buf_cap = 0;
+    cache.entries[0].buf_b = 0;
+    cache.entries[0].buf_h = 0;
+    cache.entries[0].k_dim = 0;
+    cache.entries[0].v_dim = 0;
+    _ = try cache.update(0, k16, v16, s, 0);
+    try expectEntryMetaMatches(&cache.entries[0]);
+
+    // resetKVEntry clears all metadata.
+    resetKVEntry(&cache.entries[0]);
+    try expectEntryMetaMatches(&cache.entries[0]);
+}
+
+fn expectTailRowsEqual(s: mlx.mlx_stream, a: mlx.mlx_array, b: mlx.mlx_array, tail_rows: c_int) !void {
+    const a_sh = mlx.getShape(a);
+    const b_sh = mlx.getShape(b);
+    try std.testing.expectEqual(a_sh[0], b_sh[0]);
+    try std.testing.expectEqual(a_sh[1], b_sh[1]);
+    try std.testing.expectEqual(a_sh[3], b_sh[3]);
+    try std.testing.expect(a_sh[2] >= tail_rows and b_sh[2] >= tail_rows);
+
+    const strides = [_]c_int{ 1, 1, 1, 1 };
+    var a_tail: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(a_tail);
+    try mlx.check(mlx.mlx_slice(&a_tail, a, &[_]c_int{ 0, 0, a_sh[2] - tail_rows, 0 }, 4, &[_]c_int{ a_sh[0], a_sh[1], a_sh[2], a_sh[3] }, 4, &strides, 4, s));
+
+    var b_tail: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(b_tail);
+    try mlx.check(mlx.mlx_slice(&b_tail, b, &[_]c_int{ 0, 0, b_sh[2] - tail_rows, 0 }, 4, &[_]c_int{ b_sh[0], b_sh[1], b_sh[2], b_sh[3] }, 4, &strides, 4, s));
+
+    var eq: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, a_tail, b_tail, false, s));
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    try std.testing.expect(same);
+}
+
+// Bar: a ring reads what a full append reads, with the unreachable rows dropped before the write on NAX only.
+test "kv cache: updateSliding tail-only drop matches full append at offset 0 and offset > 0" {
+    try tailDropCase(true);
+    try tailDropCase(false);
+}
+
+fn tailDropCase(nax: bool) !void {
+    const saved = pretendNax(nax);
+    defer @import("../../../mlx/device.zig").device_override = saved;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var full = try KVCache.init(std.testing.allocator, 1);
+    defer full.deinit();
+    var ring = try KVCache.init(std.testing.allocator, 1);
+    defer ring.deinit();
+
+    var key1: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(key1);
+    try mlx.check(mlx.mlx_random_key(&key1, 101));
+    var k1: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(k1);
+    try mlx.check(mlx.mlx_random_normal(&k1, &[_]c_int{ 1, 2, 4096, 6 }, 4, .bfloat16, 0, 1, key1, s));
+
+    var key2: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(key2);
+    try mlx.check(mlx.mlx_random_key(&key2, 102));
+    var v1: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(v1);
+    try mlx.check(mlx.mlx_random_normal(&v1, &[_]c_int{ 1, 2, 4096, 4 }, 4, .bfloat16, 0, 1, key2, s));
+
+    var key3: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(key3);
+    try mlx.check(mlx.mlx_random_key(&key3, 103));
+    var k2: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(k2);
+    try mlx.check(mlx.mlx_random_normal(&k2, &[_]c_int{ 1, 2, 3500, 6 }, 4, .bfloat16, 0, 1, key3, s));
+
+    var key4: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(key4);
+    try mlx.check(mlx.mlx_random_key(&key4, 104));
+    var v2: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(v2);
+    try mlx.check(mlx.mlx_random_normal(&v2, &[_]c_int{ 1, 2, 3500, 4 }, 4, .bfloat16, 0, 1, key4, s));
+
+    // Offset 0: new_len = 4096 with max_seq = 1, window = 1024, keep = 3072.
+    var vf1 = try full.update(0, k1, v1, s, 0);
+    vf1.deinit();
+    var vr1 = try ring.updateSliding(0, k1, v1, s, 1, 1024, 3072);
+    vr1.deinit();
+
+    try std.testing.expectEqual(@as(usize, 4096), ring.seqLen(0));
+    try std.testing.expectEqual(@as(usize, 4096), ring.step);
+    try std.testing.expectEqual(full.seqLen(0), ring.seqLen(0));
+    try std.testing.expectEqual(full.step, ring.step);
+    try std.testing.expectEqual(@as(usize, 0), ring.entries[0].base % KVCache.ring_drop_align);
+    if (nax) {
+        try std.testing.expect(ring.entries[0].base > 0);
+        try std.testing.expect(ring.entries[0].buf_cap <= 4096);
+    } else try std.testing.expectEqual(@as(usize, 0), ring.entries[0].base);
+    try expectEntryMetaMatches(&ring.entries[0]);
+
+    var full_dv1 = try full.denseView(0, s);
+    defer full_dv1.deinit();
+    var ring_max1_dv1 = try ring.denseView(0, s);
+    defer ring_max1_dv1.deinit();
+    try std.testing.expectEqual(@as(c_int, 1), mlx.getShape(ring_max1_dv1.k)[2]);
+    try expectTailRowsEqual(s, full_dv1.k, ring_max1_dv1.k, 1);
+    try expectTailRowsEqual(s, full_dv1.v, ring_max1_dv1.v, 1);
+
+    var snap1 = try ring.snapshot();
+    defer snap1.deinit();
+    var restored1 = try KVCache.init(std.testing.allocator, 1);
+    defer restored1.deinit();
+    try restored1.restore(&snap1);
+    var ring_dv1 = try restored1.denseView(0, s);
+    defer ring_dv1.deinit();
+    try expectTailRowsEqual(s, full_dv1.k, ring_dv1.k, 3072);
+    try expectTailRowsEqual(s, full_dv1.v, ring_dv1.v, 3072);
+
+    // Offset 4096: new_len = 3500 with max_seq = 1, window = 1024, keep = 3072.
+    var vf2 = try full.update(0, k2, v2, s, 0);
+    vf2.deinit();
+    var vr2 = try ring.updateSliding(0, k2, v2, s, 1, 1024, 3072);
+    vr2.deinit();
+
+    try std.testing.expectEqual(@as(usize, 7596), ring.seqLen(0));
+    try std.testing.expectEqual(@as(usize, 7596), ring.step);
+    try std.testing.expectEqual(full.seqLen(0), ring.seqLen(0));
+    try std.testing.expectEqual(full.step, ring.step);
+    try std.testing.expectEqual(@as(usize, 0), ring.entries[0].base % KVCache.ring_drop_align);
+    if (nax) {
+        try std.testing.expect(ring.entries[0].base > 4096);
+        try std.testing.expect(ring.entries[0].buf_cap <= 4096);
+    }
+    try expectEntryMetaMatches(&ring.entries[0]);
+
+    var full_dv2 = try full.denseView(0, s);
+    defer full_dv2.deinit();
+    var ring_max1_dv2 = try ring.denseView(0, s);
+    defer ring_max1_dv2.deinit();
+    try std.testing.expectEqual(@as(c_int, 1), mlx.getShape(ring_max1_dv2.k)[2]);
+    try expectTailRowsEqual(s, full_dv2.k, ring_max1_dv2.k, 1);
+    try expectTailRowsEqual(s, full_dv2.v, ring_max1_dv2.v, 1);
+
+    var snap2 = try ring.snapshot();
+    defer snap2.deinit();
+    var restored2 = try KVCache.init(std.testing.allocator, 1);
+    defer restored2.deinit();
+    try restored2.restore(&snap2);
+    var ring_dv2 = try restored2.denseView(0, s);
+    defer ring_dv2.deinit();
+    try expectTailRowsEqual(s, full_dv2.k, ring_dv2.k, 3072);
+    try expectTailRowsEqual(s, full_dv2.v, ring_dv2.v, 3072);
 }
