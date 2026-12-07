@@ -18,6 +18,9 @@ const std = @import("std");
 pub const bound_bytes: u64 = 5 << 29;
 /// A cell's most scratch bytes: the f32 scores, the bool candidate mask and the f32 masked scores.
 pub const cell_bytes: u64 = 9;
+/// Chunk start from which a tensor-parallel wide index layer row-shards spans across ranks:
+/// past it one wide scan costs more than gathering the compact int32 picks.
+pub const sp_auto_p0: usize = 8192;
 
 /// The spans of `n_spans` (each `span` rows, `nb` compressed positions their indexer scores) a wide layer builds before it
 /// evaluates their picks.
@@ -33,6 +36,35 @@ pub fn endsGroup(k: usize, g: usize, n_spans: usize) bool {
     return g < n_spans and (k + 1) % g == 0 and k + 1 < n_spans;
 }
 
+/// Padded row height each rank produces for a span of `rows` rows across `size` TP ranks so `all_gather`
+/// always receives identical shapes on every rank.
+pub fn shardRows(rows: usize, size: usize) usize {
+    return (rows + size - 1) / size;
+}
+
+/// Row slice `[lo, hi)` owned by TP `rank` of `size` inside a `rows`-row span, padded to `padded` rows for `all_gather`.
+pub const ShardRange = struct { lo: usize, hi: usize, padded: usize };
+
+pub fn shardRange(rows: usize, rank: usize, size: usize) ShardRange {
+    const padded = shardRows(rows, size);
+    return .{
+        .lo = @min(rows, rank * padded),
+        .hi = @min(rows, (rank + 1) * padded),
+        .padded = padded,
+    };
+}
+
+/// Whether auto TP row-sharded indexing activates for a wide chunk at `p0`.
+pub fn spAutoActive(tp_size: usize, p0: usize, span: usize, region_rows: usize, L: usize) bool {
+    return tp_size >= 2 and p0 >= sp_auto_p0 and span > region_rows and L > 0;
+}
+
+/// Whether wide prefill emits compact int32 candidate block IDs so later index layers score only the `kb * bs`
+/// candidate keys instead of all `nb` keys.
+pub fn gatherWideOn(nb: usize, bs: usize, kb: usize, topk: usize) bool {
+    if (bs == 0 or kb == 0) return false;
+    return nb > (3 * kb * bs) / 2 and (kb -| 1) * bs >= topk;
+}
 
 // ── tests ──
 const testing = std.testing;
@@ -172,5 +204,159 @@ test "idx_group: grouped and ungrouped selections are identical on a synthetic c
         }
         if (p0 == 0) try testing.expect(unseen > 0);
         try testing.expect(real > Sel.L);
+    }
+}
+
+test "idx_group: TP row shards partition every row once with identical padded shapes across tp sizes and odd L" {
+    for ([_]usize{ 2, 3, 4, 8 }) |size| {
+        for ([_]usize{ 1, 2, 3, 5, 17, 137, 255, 256, 257 }) |rows| {
+            const sr = shardRows(rows, size);
+            try testing.expect(sr >= 1);
+            try testing.expect(sr * size >= rows);
+            try testing.expect((sr - 1) * size < rows);
+            var covered: usize = 0;
+            for (0..size) |rank| {
+                const r = shardRange(rows, rank, size);
+                try testing.expectEqual(sr, r.padded);
+                try testing.expectEqual(covered, r.lo);
+                try testing.expect(r.hi >= r.lo and r.hi <= rows);
+                try testing.expect(r.hi - r.lo <= sr);
+                covered = r.hi;
+            }
+            try testing.expectEqual(rows, covered);
+        }
+    }
+    try testing.expect(!spAutoActive(1, sp_auto_p0, 256, 16, 512));
+    try testing.expect(!spAutoActive(2, sp_auto_p0 - 1, 256, 16, 512));
+    try testing.expect(!spAutoActive(2, sp_auto_p0, 16, 16, 512));
+    try testing.expect(!spAutoActive(2, sp_auto_p0, 256, 16, 0));
+    try testing.expect(spAutoActive(2, sp_auto_p0, 256, 16, 512));
+    try testing.expect(spAutoActive(3, sp_auto_p0 + 1, 256, 16, 59));
+    try testing.expect(spAutoActive(4, 16384, 256, 16, 8192));
+
+    // Release candidate-block gather gate: nb > 1.5 * kb * bs = 24576 and (kb - 1) * bs >= topk.
+    try testing.expect(!gatherWideOn(24576, 8, 2048, 512));
+    try testing.expect(gatherWideOn(24577, 8, 2048, 512));
+    try testing.expect(gatherWideOn(65536, 8, 2048, 512));
+    try testing.expect(!gatherWideOn(65536, 8, 64, 512));
+    try testing.expect(!gatherWideOn(65536, 0, 2048, 512));
+}
+
+test "idx_group: TP row-sharded selection with padding and local cand propagation matches unsharded picks" {
+    const k_top = Sel.topk;
+    for ([_]usize{ 9, 59, 61, 64 }) |L| {
+        const n_spans = (L + Sel.span - 1) / Sel.span;
+        for ([_]usize{ 0, 40 }) |p0| {
+            // Unsharded reference over every span (including a partial trailing span for odd L).
+            var ref_cand: [64][32]bool = undefined;
+            var ref_picks: [64 * k_top]i32 = @splat(-7);
+            for (0..n_spans) |si| {
+                const lo = si * Sel.span;
+                const hi = @min(L, lo + Sel.span);
+                const nb = (p0 + hi) / Sel.ratio;
+                const n_blocks = (nb + Sel.bs - 1) / Sel.bs;
+                const kk = @min(k_top, nb);
+                var s: [256]f32 = undefined;
+                for (lo..hi) |row| {
+                    const lens = (p0 + row + 1) / Sel.ratio;
+                    var blocks: [32]f32 = undefined;
+                    for (0..n_blocks) |b| {
+                        var mx: f32 = -std.math.inf(f32);
+                        for (b * Sel.bs..@min(nb, b * Sel.bs + Sel.bs)) |cix| {
+                            if (cix < lens) mx = @max(mx, Sel.score(0, p0 + row, cix));
+                        }
+                        blocks[b] = mx;
+                    }
+                    blocks[(lens - 1) / Sel.bs] = std.math.inf(f32);
+                    var chosen: [Sel.kb]i32 = undefined;
+                    Sel.topK(blocks[0..n_blocks], n_blocks, &chosen);
+                    ref_cand[row] = @splat(false);
+                    for (chosen) |b| if (blocks[@intCast(b)] > -std.math.inf(f32)) {
+                        ref_cand[row][@intCast(b)] = true;
+                    };
+                    for (0..nb) |cix| s[cix] = if (cix < lens and ref_cand[row][cix / Sel.bs]) Sel.score(1, p0 + row, cix) else -std.math.inf(f32);
+                    var idx: [k_top]i32 = @splat(0);
+                    Sel.topK(s[0..nb], nb, idx[0..kk]);
+                    for (0..k_top) |j| ref_picks[row * k_top + j] = if (j >= kk) -2 else if (idx[j] < @as(i32, @intCast(lens))) idx[j] else -1;
+                }
+            }
+
+            // Sharded across tp.size = 2, 3, 4: each rank computes its shard, pads to identical [sum_sr, k_top],
+            // gathers in rank order, strips padding, and keeps only its own shard of cand for layer 1.
+            for ([_]usize{ 2, 3, 4 }) |tp_size| {
+                var sum_sr: usize = 0;
+                for (0..n_spans) |si| {
+                    const lo = si * Sel.span;
+                    const hi = @min(L, lo + Sel.span);
+                    sum_sr += shardRows(hi - lo, tp_size);
+                }
+                var gathered: [4 * 64 * k_top]i32 = @splat(-9);
+                for (0..tp_size) |rank| {
+                    var off: usize = 0;
+                    for (0..n_spans) |si| {
+                        const lo = si * Sel.span;
+                        const hi = @min(L, lo + Sel.span);
+                        const rows_k = hi - lo;
+                        const sr = shardRange(rows_k, rank, tp_size);
+                        const nb = (p0 + hi) / Sel.ratio;
+                        const n_blocks = (nb + Sel.bs - 1) / Sel.bs;
+                        const kk = @min(k_top, nb);
+                        var s: [256]f32 = undefined;
+                        for (0..sr.padded) |j| {
+                            const dst = ((rank * sum_sr) + off + j) * k_top;
+                            if (sr.lo + j >= sr.hi) {
+                                @memset(gathered[dst..][0..k_top], -1);
+                                continue;
+                            }
+                            const row = lo + sr.lo + j;
+                            const lens = (p0 + row + 1) / Sel.ratio;
+                            var blocks: [32]f32 = undefined;
+                            for (0..n_blocks) |b| {
+                                var mx: f32 = -std.math.inf(f32);
+                                for (b * Sel.bs..@min(nb, b * Sel.bs + Sel.bs)) |cix| {
+                                    if (cix < lens) mx = @max(mx, Sel.score(0, p0 + row, cix));
+                                }
+                                blocks[b] = mx;
+                            }
+                            blocks[(lens - 1) / Sel.bs] = std.math.inf(f32);
+                            var chosen: [Sel.kb]i32 = undefined;
+                            Sel.topK(blocks[0..n_blocks], n_blocks, &chosen);
+                            var local_cand: [32]bool = @splat(false);
+                            for (chosen) |b| if (blocks[@intCast(b)] > -std.math.inf(f32)) {
+                                local_cand[@intCast(b)] = true;
+                            };
+                            for (0..nb) |cix| s[cix] = if (cix < lens and local_cand[cix / Sel.bs]) Sel.score(1, p0 + row, cix) else -std.math.inf(f32);
+                            var idx: [k_top]i32 = @splat(0);
+                            Sel.topK(s[0..nb], nb, idx[0..kk]);
+                            for (0..k_top) |c| gathered[dst + c] = if (c >= kk) -2 else if (idx[c] < @as(i32, @intCast(lens))) idx[c] else -1;
+                        }
+                        off += sr.padded;
+                    }
+                    try testing.expectEqual(sum_sr, off);
+                }
+
+                // Unpack gathered [tp_size, sum_sr, k_top] back into [L, k_top] by stripping padding per span.
+                var unpacked: [64 * k_top]i32 = @splat(-7);
+                var off: usize = 0;
+                for (0..n_spans) |si| {
+                    const lo = si * Sel.span;
+                    const hi = @min(L, lo + Sel.span);
+                    const rows_k = hi - lo;
+                    const sr = shardRows(rows_k, tp_size);
+                    var written: usize = 0;
+                    for (0..tp_size) |rank| {
+                        for (0..sr) |j| {
+                            if (written >= rows_k) break;
+                            const src = ((rank * sum_sr) + off + j) * k_top;
+                            @memcpy(unpacked[(lo + written) * k_top ..][0..k_top], gathered[src..][0..k_top]);
+                            written += 1;
+                        }
+                    }
+                    try testing.expectEqual(rows_k, written);
+                    off += sr;
+                }
+                try testing.expectEqualSlices(i32, ref_picks[0 .. L * k_top], unpacked[0 .. L * k_top]);
+            }
+        }
     }
 }
