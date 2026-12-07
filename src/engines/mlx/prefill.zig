@@ -707,13 +707,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // The last chunks' transient is freed AFTER the loop's own per-chunk clear, so it
     // parks in MLX's pool up to the cap and the first decode tick allocates on top of
     // it. Returned once here, at the handover — long-context gate only.
+    // A pool an earlier prompt kept is returned here instead, as this one hands over to decode.
     if (slot.legacy_gen) |*g| if (!keep_pool) {
-        if (conc.keep_pool and sch.deferred_pool_dirty) {
-            // An earlier prompt kept the pool and this one hands over to decode: it is returned now.
-            _ = mlx.mlx_clear_cache();
-            g.last_cache_clear_step = g.step;
-            sch.deferred_pool_dirty = false;
-        } else g.clearPoolBeforeDecode();
+        if (@import("step.zig").clearKeptPool(sch)) g.last_cache_clear_step = g.step else g.clearPoolBeforeDecode();
     };
     // The conn thread's `cached_tokens` counted against `xfm.cache` (legacy
     // global cache) which the slot doesn't use. The slot's `cached_tokens`

@@ -105,7 +105,7 @@ pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     // Only a slot in `decoding` reaches the cull that releases its promise; a requeued one is billed again.
     if (outcome != .decoding) {
         releasePromise(sch, slot);
-        clearKeptPool(sch);
+        _ = clearKeptPool(sch);
     }
     return outcome;
 }
@@ -130,7 +130,7 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
             }
             if (err == error.BoundaryTailTooLarge) return .tail_too_large;
             if (err == error.QsaHistoryGap and !qsa_gap_retried) {
-                clearKeptPool(sch);
+                _ = clearKeptPool(sch);
                 if (slot.prefix_cache) |hc| _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc);
                 emptySlotCache(slot);
                 if (slot.legacy_gen) |*g| {
@@ -174,11 +174,12 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     return .decoding;
 }
 
-/// Returns the pool a prompt kept (`ConcPrefill.keep_pool`) to the OS; nothing to do while none is kept.
-fn clearKeptPool(sch: *Scheduler) void {
-    if (!concPrefill().keep_pool or !sch.deferred_pool_dirty) return;
+/// The one owner of a kept pool (`ConcPrefill.keep_pool`): returns it to the OS, and whether there was one.
+pub fn clearKeptPool(sch: *Scheduler) bool {
+    if (!concPrefill().keep_pool or !sch.deferred_pool_dirty) return false;
     _ = mlx.mlx_clear_cache();
     sch.deferred_pool_dirty = false;
+    return true;
 }
 
 /// Passes in a row that may admit more prompts instead of ticking decode (`ConcPrefill.drain`).
@@ -342,10 +343,7 @@ const BatchRun = struct {
         switch (run.prefill(sch, slot)) {
             .held => {
                 // What a kept pool holds goes back before the held slot asks again.
-                if (concPrefill().keep_pool) {
-                    _ = mlx.mlx_clear_cache();
-                    sch.deferred_pool_dirty = false;
-                }
+                _ = clearKeptPool(sch);
                 if (slot.held_sw == null) slot.held_sw = io_util.Stopwatch.init(sch.io);
                 const drain = slot.held_sw.?.read() >= run.drain_after_ns;
                 // Back to `pending` ahead of what was queued, in batch order. An earlier held slot may have
@@ -395,7 +393,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
 
         // If only vision/embed/cleanup/load work is pending, loop back to drain it.
         if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) {
-            clearKeptPool(sch);
+            _ = clearKeptPool(sch);
             return if (ran) .ran else .idle;
         }
 
@@ -525,7 +523,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     defer for (active.items) |s| {
         _ = s.in_pass.fetchSub(1, .acq_rel);
     };
-    if (!draining and active.items.len == 0) clearKeptPool(sch);
+    if (!draining and active.items.len == 0) _ = clearKeptPool(sch);
 
     specYieldTick(active.items);
 
@@ -587,7 +585,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         publishLiveKvResidency(sch, null, module_bytes);
         decoding_empty = sch.decoding.items.len == 0;
     }
-    if (!draining and decoding_empty) clearKeptPool(sch);
+    if (!draining and decoding_empty) _ = clearKeptPool(sch);
     for (cancelled[0..n_cancelled]) |s| {
         @import("finish.zig").releasePluginSlot(s);
         s.markFinished("cancelled");
@@ -782,6 +780,7 @@ test "a slot held for memory does not hold back the rest of its batch" {
         }
     };
     var sch: Scheduler = undefined;
+    sch.deferred_pool_dirty = false;
     sch.allocator = testing.allocator;
     sch.io = testing.io;
     sch.queue_mu = .init;
@@ -829,6 +828,7 @@ test "a batched prefill's members all reach the joint forward before any finishe
         }
     };
     var sch: Scheduler = undefined;
+    sch.deferred_pool_dirty = false;
     sch.allocator = testing.allocator;
     sch.io = testing.io;
     sch.queue_mu = .init;
@@ -888,6 +888,7 @@ const RecruitStub = struct {
 };
 
 fn recruitTestScheduler(sch: *Scheduler, batch: []*Slot) void {
+    sch.deferred_pool_dirty = false;
     sch.allocator = testing.allocator;
     sch.io = testing.io;
     sch.queue_mu = .init;
@@ -994,6 +995,7 @@ test "a held slot that leaves `pending` mid-batch does not misplace the next one
         }
     };
     var sch: Scheduler = undefined;
+    sch.deferred_pool_dirty = false;
     sch.allocator = testing.allocator;
     sch.io = testing.io;
     sch.queue_mu = .init;
@@ -1033,6 +1035,7 @@ test "a slot held past the bound runs although small requests keep arriving" {
         }
     };
     var sch: Scheduler = undefined;
+    sch.deferred_pool_dirty = false;
     sch.allocator = testing.allocator;
     sch.io = testing.io;
     sch.queue_mu = .init;
