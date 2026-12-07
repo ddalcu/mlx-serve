@@ -1398,6 +1398,10 @@ pub const ModelTable = extern struct {
     /// before the first one it serves. Read it through `readyOf`.
     ready: ?*const fn (m: *anyopaque) callconv(.c) void = null,
 
+    /// A hash of the settings that choose which kernels a load of `p` compiles (the plugin's levers, never its traces
+    /// or profiles): the load's warm requests are owed again when it changes. 0 = none. Read it through `warmKeyOf`.
+    warm_key: ?*const fn (p: *const Parsed) callconv(.c) u64 = null,
+
     /// `passes`, or null from a plugin whose table ends before it.
     pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
         if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
@@ -1409,6 +1413,12 @@ pub const ModelTable = extern struct {
     pub fn readyOf(t: *const ModelTable) ?*const fn (m: *anyopaque) callconv(.c) void {
         if (t.size < @offsetOf(ModelTable, "ready") + @sizeOf(@FieldType(ModelTable, "ready"))) return null;
         return t.ready;
+    }
+
+    /// `warm_key`, null on a table whose `size` ends before it.
+    pub fn warmKeyOf(t: *const ModelTable) ?*const fn (p: *const Parsed) callconv(.c) u64 {
+        if (t.size < @offsetOf(ModelTable, "warm_key") + @sizeOf(@FieldType(ModelTable, "warm_key"))) return null;
+        return t.warm_key;
     }
 
     /// The smallest table the loader admits: one built before `ready`, which reads as absent.
@@ -1537,6 +1547,18 @@ test "abi plugin: a model table built before `ready` reads it as absent" {
     try testing.expect(t.readyOf() != null);
     t.size = ModelTable.min_size;
     try testing.expect(t.readyOf() == null);
+}
+
+test "abi plugin: a model table built before `warm_key` reads it as absent" {
+    // Bar: a table whose size ends at `warm_key` has no warm key; a full one has the hook it set.
+    var t: ModelTable = .{ .name = .of("toy"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = undefined, .warm_key = &struct {
+        fn f(_: *const Parsed) callconv(.c) u64 {
+            return 7;
+        }
+    }.f };
+    try testing.expectEqual(@as(u64, 7), t.warmKeyOf().?(&.{}));
+    t.size = @offsetOf(ModelTable, "warm_key");
+    try testing.expect(t.warmKeyOf() == null);
 }
 
 test "abi plugin: unset generation defaults read as unset" {

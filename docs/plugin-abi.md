@@ -1123,6 +1123,7 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `speech` | `?*const SpeechHooks` | `null` |  |
 | `passes` | `?*const PassHooks` | `null` | The model sizes and cuts its own prompt passes; null = the engine's chunk ladder. Read it only when `size` reaches it (`passHooks`). |
 | `ready` | `?*const fn (m: *anyopaque) callconv(.c) void` | `null` | The load's own warm-up has run and the model serves requests from now on: work the plugin does only while it warms stops here. Once per load, on the inference thread, after the load's own requests (`--warmup-full`) and before the first one it serves. Read it through `readyOf`. |
+| `warm_key` | `?*const fn (p: *const Parsed) callconv(.c) u64` | `null` | A hash of the settings that choose which kernels a load of `p` compiles (the plugin's levers, never its traces or profiles): the load's warm requests are owed again when it changes. 0 = none. Read it through `warmKeyOf`. |
 
 ### `declaresMode(caps: Caps, mode: Mode) bool`
 

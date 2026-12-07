@@ -113,6 +113,8 @@ pub const Subject = struct {
     /// The widest block a speculative round verifies (`warmup.zig`).
     verify_rows: u32,
     kv_bits: u32,
+    /// The served plugin's settings that choose its kernels (`ModelTable.warm_key`); 0 = none.
+    plugin_key: u64 = 0,
 };
 
 extern "c" fn confstr(name: c_int, buf: ?[*]u8, len: usize) usize;
@@ -135,6 +137,8 @@ pub fn markerPath(buf: []u8, dir: []const u8, build: []const u8, os: []const u8,
         h.update("\x00");
     }
     h.update(std.mem.asBytes(&[_]u32{ s.verify_rows, s.kv_bits, FULL.len, LONGEST }));
+    // A keyless load's marker is the one it always was.
+    if (s.plugin_key != 0) h.update(std.mem.asBytes(&s.plugin_key));
     return std.fmt.bufPrintSentinel(buf, "{s}mlx-serve-warm/{x:0>16}.{s}", .{ dir, h.final(), @tagName(kind) }, 0) catch null;
 }
 
@@ -580,6 +584,19 @@ test "markerPath: one marker a build, an OS build and a subject" {
     try testing.expect(!std.mem.eql(u8, base, markerPath(&bufs[4], "/cache/", "build-2", "27A1", s, .full).?));
     try testing.expect(!std.mem.eql(u8, base, markerPath(&bufs[5], "/cache/", "build-1", "27B2", s, .full).?));
     try testing.expect(!std.mem.eql(u8, base, markerPath(&bufs[5], "/cache/", "build-1", "27A1", s, .minimal).?));
+}
+
+test "markerPath: a plugin's warm key keys the marker; without one the marker is the keyless one" {
+    const s: Subject = .{ .model_path = "/models/a", .model_type = "toy", .verify_rows = 17, .kv_bits = 0 };
+    var bufs: [4][256]u8 = undefined;
+    const keyless = markerPath(&bufs[0], "/cache/", "build-1", "27A1", s, .full).?;
+    var keyed = s;
+    keyed.plugin_key = 0x5eed;
+    const a = markerPath(&bufs[1], "/cache/", "build-1", "27A1", keyed, .full).?;
+    try testing.expect(!std.mem.eql(u8, keyless, a));
+    try testing.expectEqualStrings(a, markerPath(&bufs[2], "/cache/", "build-1", "27A1", keyed, .full).?);
+    keyed.plugin_key = 0x5eee;
+    try testing.expect(!std.mem.eql(u8, a, markerPath(&bufs[3], "/cache/", "build-1", "27A1", keyed, .full).?));
 }
 
 test "remember: a marker written is a load that owes nothing" {
