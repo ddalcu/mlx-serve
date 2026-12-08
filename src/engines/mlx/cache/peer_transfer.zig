@@ -31,32 +31,15 @@ const http_server = @import("../../../host/http/server.zig");
 
 const Transformer = transformer_mod.Transformer;
 const ModelConfig = model_mod.ModelConfig;
-const LayerLayoutFn = *const fn (
-    p: *const plugin_abi.Parsed,
-    span: ?*const plugin_abi.LayerSpan,
-    out: [*]plugin_abi.LayerCache,
-    cap: u32,
-) callconv(.c) u32;
 
 pub fn modelLayoutKey(cfg: *const ModelConfig, xfm: *const Transformer) u64 {
-    const plugin_name = if (xfm.plugin) |b| b.table.name.slice() else null;
-    const layout_fn = if (xfm.plugin) |b| b.table.cache.layout else null;
-    const parsed = if (cfg.plugin) |b| &b.parsed else null;
-    return layoutKeyFrom(cfg, plugin_name, layout_fn, parsed);
-}
-
-pub fn layoutKeyFrom(
-    cfg: *const ModelConfig,
-    plugin_name: ?[]const u8,
-    layout_fn: ?LayerLayoutFn,
-    parsed: ?*const plugin_abi.Parsed,
-) u64 {
     var h = std.hash.Wyhash.init(0x6c61_796f_7574_3630);
-    if (plugin_name) |name| {
-        h.update(name);
-        if (layout_fn) |layout| if (parsed) |p| {
+    const plugin_name = if (xfm.plugin) |b| b.table.name.slice() else null;
+    if (xfm.plugin) |b| {
+        h.update(b.table.name.slice());
+        if (b.table.cache.layout) |layout_fn| if (cfg.plugin) |pb| {
             var layers: [128]plugin_abi.LayerCache = undefined;
-            const n = layout(p, null, &layers, layers.len);
+            const n = layout_fn(&pb.parsed, null, &layers, layers.len);
             for (layers[0..n]) |lc| {
                 std.hash.autoHash(&h, .{ @backingInt(lc.kind), lc.nope, lc.kv_source, lc.window, lc.kv_heads, lc.k_dim, lc.v_dim });
             }
@@ -84,14 +67,9 @@ pub fn layoutKeyFrom(
         cfg.vocab_size,
         cfg.sliding_window,
     });
-    if (!tp_invariant_cache) {
-        if (cfg.dist_shard) |sh| {
-            std.hash.autoHash(&h, .{ @as(u8, 1), sh.rank, sh.size });
-        } else {
-            std.hash.autoHash(&h, @as(u8, 0));
-        }
+    if (if (tp_invariant_cache) null else cfg.dist_shard) |sh| {
+        std.hash.autoHash(&h, .{ @as(u8, 1), sh.rank, sh.size });
     } else {
-        // DeepSeek-V4.1 stores identical KV/index/window tensors across TP widths; keep the tag byte so TP1 keys stay unchanged.
         std.hash.autoHash(&h, @as(u8, 0));
     }
     return h.final();
@@ -1661,8 +1639,25 @@ test "peer import: SSD retry with identical ids and different plugin prefix_key 
     try testing.expect(h.hc.hasSessionTail(77, tip_before.seq));
 }
 
-test "peer transfer layoutKeyFrom: deepseek_v41 is invariant across TP widths and ranks while non-TP fields differ" {
+test "peer transfer modelLayoutKey: deepseek_v41 is invariant across TP widths and ranks while non-TP fields differ" {
     const testing = std.testing;
+    const cache_hooks: plugin_abi.CacheHooks = .{};
+    const table: plugin_abi.ModelTable = .{
+        .name = .of("deepseek_v41"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = &cache_hooks,
+        .weights = &.{},
+    };
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = undefined };
+    var xfm: Transformer = undefined;
+    xfm.plugin = &bound;
+
     var base: ModelConfig = .{
         .model_type = "deepseek_v41",
         .num_hidden_layers = 8,
@@ -1676,7 +1671,7 @@ test "peer transfer layoutKeyFrom: deepseek_v41 is invariant across TP widths an
         .sliding_window = 8,
         .dsv4_o_groups = 4,
     };
-    const base_key = layoutKeyFrom(&base, "deepseek_v41", null, null);
+    const base_key = modelLayoutKey(&base, &xfm);
 
     var tp2_r0 = base;
     try tp2_r0.applyShard(.{ .rank = 0, .size = 2 });
@@ -1687,26 +1682,29 @@ test "peer transfer layoutKeyFrom: deepseek_v41 is invariant across TP widths an
     var tp4_r3 = base;
     try tp4_r3.applyShard(.{ .rank = 3, .size = 4 });
 
-    try testing.expectEqual(base_key, layoutKeyFrom(&tp2_r0, "deepseek_v41", null, null));
-    try testing.expectEqual(base_key, layoutKeyFrom(&tp2_r1, "deepseek_v41", null, null));
-    try testing.expectEqual(base_key, layoutKeyFrom(&tp4_r0, "deepseek_v41", null, null));
-    try testing.expectEqual(base_key, layoutKeyFrom(&tp4_r3, "deepseek_v41", null, null));
+    try testing.expectEqual(base_key, modelLayoutKey(&tp2_r0, &xfm));
+    try testing.expectEqual(base_key, modelLayoutKey(&tp2_r1, &xfm));
+    try testing.expectEqual(base_key, modelLayoutKey(&tp4_r0, &xfm));
+    try testing.expectEqual(base_key, modelLayoutKey(&tp4_r3, &xfm));
 
     var diff_experts = base;
     diff_experts.num_experts += 1;
-    try testing.expect(base_key != layoutKeyFrom(&diff_experts, "deepseek_v41", null, null));
+    try testing.expect(base_key != modelLayoutKey(&diff_experts, &xfm));
 
     var diff_window = base;
     diff_window.sliding_window += 1;
-    try testing.expect(base_key != layoutKeyFrom(&diff_window, "deepseek_v41", null, null));
+    try testing.expect(base_key != modelLayoutKey(&diff_window, &xfm));
 
     var diff_layers = base;
     diff_layers.num_hidden_layers += 1;
-    try testing.expect(base_key != layoutKeyFrom(&diff_layers, "deepseek_v41", null, null));
+    try testing.expect(base_key != modelLayoutKey(&diff_layers, &xfm));
 }
 
-test "peer transfer layoutKeyFrom: non-DSv4.1 sharded KV models keep TP width and rank in layout_key" {
+test "peer transfer modelLayoutKey: non-DSv4.1 sharded KV models keep TP width and rank in layout_key" {
     const testing = std.testing;
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+
     const base: ModelConfig = .{
         .model_type = "qwen3",
         .num_hidden_layers = 8,
@@ -1720,7 +1718,7 @@ test "peer transfer layoutKeyFrom: non-DSv4.1 sharded KV models keep TP width an
         .sliding_window = 0,
         .dsv4_o_groups = 4,
     };
-    const tp1_key = layoutKeyFrom(&base, null, null, null);
+    const tp1_key = modelLayoutKey(&base, &xfm);
     var tp2_r0 = base;
     try tp2_r0.applyShard(.{ .rank = 0, .size = 2 });
     var tp2_r1 = base;
@@ -1728,14 +1726,28 @@ test "peer transfer layoutKeyFrom: non-DSv4.1 sharded KV models keep TP width an
     var tp4_r0 = base;
     try tp4_r0.applyShard(.{ .rank = 0, .size = 4 });
 
-    const k2_r0 = layoutKeyFrom(&tp2_r0, null, null, null);
-    const k2_r1 = layoutKeyFrom(&tp2_r1, null, null, null);
-    const k4_r0 = layoutKeyFrom(&tp4_r0, null, null, null);
+    const k2_r0 = modelLayoutKey(&tp2_r0, &xfm);
+    const k2_r1 = modelLayoutKey(&tp2_r1, &xfm);
+    const k4_r0 = modelLayoutKey(&tp4_r0, &xfm);
 
     try testing.expect(tp1_key != k2_r0);
     try testing.expect(k2_r0 != k2_r1);
     try testing.expect(k2_r0 != k4_r0);
 
-    // Same fail-closed behavior for other plugins (e.g. qwen4_exp).
-    try testing.expect(layoutKeyFrom(&base, "qwen4_exp", null, null) != layoutKeyFrom(&tp2_r0, "qwen4_exp", null, null));
+    const cache_hooks: plugin_abi.CacheHooks = .{};
+    const qwen4_table: plugin_abi.ModelTable = .{
+        .name = .of("qwen4_exp"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = &cache_hooks,
+        .weights = &.{},
+    };
+    var bound: plugin_driver.Bound = .{ .table = &qwen4_table, .model = undefined };
+    xfm.plugin = &bound;
+    try testing.expect(modelLayoutKey(&base, &xfm) != modelLayoutKey(&tp2_r0, &xfm));
 }

@@ -2727,11 +2727,14 @@ test "dsv41 peer fetch: iQ layout_key is equal across TP widths and ranks while 
     try testing.expect(binding.table.parse(&dir, .of(json), .{}, null, true, &binding.parsed).isOk());
     defer binding.table.free_parsed(&binding.parsed);
 
+    var bound: driver.Bound = .{ .table = &dsv41_plugin.table, .model = undefined };
+    var xfm: @import("../../engines/mlx/transformer.zig").Transformer = undefined;
+    xfm.plugin = &bound;
+
     var base = plugin_config.modelConfig(&binding.parsed);
     plugin_config.applyLayout(&base, binding.table, &binding.parsed);
     base.plugin = &binding;
-    const layout_fn = binding.table.cache.layout.?;
-    const base_key = peer_transfer.layoutKeyFrom(&base, binding.table.name.slice(), layout_fn, &binding.parsed);
+    const base_key = peer_transfer.modelLayoutKey(&base, &xfm);
 
     var tp2_r0 = base;
     try tp2_r0.applyShard(.{ .rank = 0, .size = 2 });
@@ -2742,18 +2745,18 @@ test "dsv41 peer fetch: iQ layout_key is equal across TP widths and ranks while 
     var tp4_r3 = base;
     try tp4_r3.applyShard(.{ .rank = 3, .size = 4 });
 
-    try testing.expectEqual(base_key, peer_transfer.layoutKeyFrom(&tp2_r0, binding.table.name.slice(), layout_fn, &binding.parsed));
-    try testing.expectEqual(base_key, peer_transfer.layoutKeyFrom(&tp2_r1, binding.table.name.slice(), layout_fn, &binding.parsed));
-    try testing.expectEqual(base_key, peer_transfer.layoutKeyFrom(&tp4_r0, binding.table.name.slice(), layout_fn, &binding.parsed));
-    try testing.expectEqual(base_key, peer_transfer.layoutKeyFrom(&tp4_r3, binding.table.name.slice(), layout_fn, &binding.parsed));
+    try testing.expectEqual(base_key, peer_transfer.modelLayoutKey(&tp2_r0, &xfm));
+    try testing.expectEqual(base_key, peer_transfer.modelLayoutKey(&tp2_r1, &xfm));
+    try testing.expectEqual(base_key, peer_transfer.modelLayoutKey(&tp4_r0, &xfm));
+    try testing.expectEqual(base_key, peer_transfer.modelLayoutKey(&tp4_r3, &xfm));
 
     var changed_experts = base;
     changed_experts.num_experts += 1;
-    try testing.expect(base_key != peer_transfer.layoutKeyFrom(&changed_experts, binding.table.name.slice(), layout_fn, &binding.parsed));
+    try testing.expect(base_key != peer_transfer.modelLayoutKey(&changed_experts, &xfm));
 
     var changed_window = base;
     changed_window.sliding_window += 1;
-    try testing.expect(base_key != peer_transfer.layoutKeyFrom(&changed_window, binding.table.name.slice(), layout_fn, &binding.parsed));
+    try testing.expect(base_key != peer_transfer.modelLayoutKey(&changed_window, &xfm));
 }
 
 fn v41Tp4Files(a: std.mem.Allocator, seed: u64) ![]const sdk.fixture.File {
@@ -2925,80 +2928,76 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
     defer testing.allocator.free(warm_src.tokens);
     try testing.expectEqual(@as(u32, 24), warm_src.cached);
 
-    // TP1 -> TP2 (real TP2 loader + worker tp_load receives tensors + TP2 executes continuation)
-    const exp_tp1 = try peer_transfer.exportWireModule(
-        testing.allocator,
-        tp1.sch.io,
-        &tp1.sch,
-        tp1.entry,
-        &full_prompt,
-        false,
-        null,
-        0,
-        0,
-        router.max_cache_export_bytes,
-    );
-    const wire_tp1 = exp_tp1.ok.bytes;
-    defer testing.allocator.free(wire_tp1);
-    const imp_tp2 = try peer_transfer.importWireModule(testing.allocator, tp2.sch.io, &tp2.sch, tp2.entry, wire_tp1);
-    try testing.expect(imp_tp2 == .ok);
-    try testing.expectEqual(@as(usize, 1), MockTp.load_calls);
-    try testing.expect(MockTp.last_tensors > 0);
-    try testing.expectEqual(@as(usize, 24), MockTp.last_ids_len);
-    try testing.expectEqual(@as(usize, 1), MockTp.worker_snaps.count());
-    const cont_tp2 = try tp2.runGreedy(&full_prompt, 4, false);
-    defer testing.allocator.free(cont_tp2.tokens);
-    try testing.expectEqual(@as(u32, 24), cont_tp2.cached);
+    const exportFull = struct {
+        fn run(h: *PeerHarness, prompt: []const u32) ![]u8 {
+            const exp = try peer_transfer.exportWireModule(
+                testing.allocator,
+                h.sch.io,
+                &h.sch,
+                h.entry,
+                prompt,
+                false,
+                null,
+                0,
+                0,
+                router.max_cache_export_bytes,
+            );
+            try testing.expect(exp == .ok);
+            return exp.ok.bytes;
+        }
+    }.run;
 
-    // TP2 -> TP4 (real TP4 loader + worker tp_load receives tensors + TP4 executes continuation)
-    MockTp.tp_size = 4;
-    MockTp.worker_mdl = null;
-    const exp_tp2 = try peer_transfer.exportWireModule(
-        testing.allocator,
-        tp2.sch.io,
-        &tp2.sch,
-        tp2.entry,
-        &full_prompt,
-        false,
-        null,
-        0,
-        0,
-        router.max_cache_export_bytes,
-    );
-    const wire_tp2 = exp_tp2.ok.bytes;
-    defer testing.allocator.free(wire_tp2);
-    const imp_tp4 = try peer_transfer.importWireModule(testing.allocator, tp4.sch.io, &tp4.sch, tp4.entry, wire_tp2);
-    try testing.expect(imp_tp4 == .ok);
-    try testing.expectEqual(@as(usize, 2), MockTp.load_calls);
-    try testing.expect(MockTp.last_tensors > 0);
-    try testing.expectEqual(@as(usize, 24), MockTp.last_ids_len);
-    const cont_tp4 = try tp4.runGreedy(&full_prompt, 4, false);
-    defer testing.allocator.free(cont_tp4.tokens);
-    try testing.expectEqual(@as(u32, 24), cont_tp4.cached);
-
-    // TP4 -> TP1 (imported continuation matches cold TP1 greedy tokens)
     const tp1_recv = try PeerHarness.open(files);
     defer tp1_recv.close();
-    const exp_tp4 = try peer_transfer.exportWireModule(
-        testing.allocator,
-        tp4.sch.io,
-        &tp4.sch,
-        tp4.entry,
-        &full_prompt,
-        false,
-        null,
-        0,
-        0,
-        router.max_cache_export_bytes,
-    );
-    const wire_tp4 = exp_tp4.ok.bytes;
-    defer testing.allocator.free(wire_tp4);
-    const imp_tp1 = try peer_transfer.importWireModule(testing.allocator, tp1_recv.sch.io, &tp1_recv.sch, tp1_recv.entry, wire_tp4);
-    try testing.expect(imp_tp1 == .ok);
-    const warm_tp1 = try tp1_recv.runGreedy(&full_prompt, 4, false);
-    defer testing.allocator.free(warm_tp1.tokens);
-    try testing.expectEqual(@as(u32, 24), warm_tp1.cached);
-    try testing.expectEqualSlices(u32, warm_src.tokens, warm_tp1.tokens);
+
+    const hops = [_]struct {
+        src: *PeerHarness,
+        dst: *PeerHarness,
+        tp_size: usize,
+        load_calls: usize,
+        check_worker: bool,
+    }{
+        .{ .src = tp1, .dst = tp2, .tp_size = 2, .load_calls = 1, .check_worker = true },
+        .{ .src = tp2, .dst = tp4, .tp_size = 4, .load_calls = 2, .check_worker = false },
+        .{ .src = tp4, .dst = tp1_recv, .tp_size = 1, .load_calls = 2, .check_worker = false },
+    };
+
+    for (hops) |hop| {
+        MockTp.tp_size = hop.tp_size;
+        if (!hop.check_worker) MockTp.worker_mdl = null;
+        const wire = try exportFull(hop.src, &full_prompt);
+        defer testing.allocator.free(wire);
+        try testing.expect(importWire(hop.dst, wire) == .ok);
+        try testing.expectEqual(hop.load_calls, MockTp.load_calls);
+        if (hop.tp_size > 1) {
+            try testing.expect(MockTp.last_tensors > 0);
+            try testing.expectEqual(@as(usize, 24), MockTp.last_ids_len);
+        }
+        if (hop.check_worker) try testing.expectEqual(@as(usize, 1), MockTp.worker_snaps.count());
+        const cont = try hop.dst.runGreedy(&full_prompt, 4, false);
+        defer testing.allocator.free(cont.tokens);
+        try testing.expectEqual(@as(u32, 24), cont.cached);
+        if (hop.dst == tp1_recv) try testing.expectEqualSlices(u32, warm_src.tokens, cont.tokens);
+    }
+
+    const wire_tp1 = try exportFull(tp1, &full_prompt);
+    defer testing.allocator.free(wire_tp1);
+
+    // Pre-change TP2 SSD/snapshot header (hashed with sliced `m.cfg`) still decodes on restarted TP2, while TP4's sliced header does not.
+    {
+        const tp2_mdl = dsv41_plugin.moduleOf(tp2.xfm.plugin.?.model);
+        const saved_whole = tp2_mdl.whole_cfg;
+        tp2_mdl.whole_cfg = tp2_mdl.cfg;
+        const legacy_tp2_wire = try exportFull(tp2, &full_prompt);
+        tp2_mdl.whole_cfg = saved_whole;
+        defer testing.allocator.free(legacy_tp2_wire);
+
+        var decoded = try peer_wire.decode(testing.allocator, legacy_tp2_wire);
+        defer decoded.deinit();
+        _ = try dsv41.snapshotImportPlan(tp2_mdl, decoded.plugin_header);
+        const tp4_mdl = dsv41_plugin.moduleOf(tp4.xfm.plugin.?.model);
+        try testing.expectError(error.Dsv41CacheHeader, dsv41.snapshotImportPlan(tp4_mdl, decoded.plugin_header));
+    }
 
     // Genuine mismatches still refuse on cross-TP target, including explicit incompatible DSV41_TP_SUM override.
     {
