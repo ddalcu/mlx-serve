@@ -209,10 +209,6 @@ fn qwen4MergedVerifyWidth(self: *const Trunk, token_rows: []const mlx.mlx_array,
     const w0 = mlx.getShape(token_rows[0]);
     if (w0.len != 2 or w0[0] != 1 or w0[1] < 2) return null;
     const width = w0[1];
-    // Joined-row verify (verifyRowsJoined / verifyLmHeadProjection) stops joining
-    // projections past VERIFY_JOINED_MAX_ROWS (12); above it, merged [N, S] avoids
-    // N separate attention/GDN/lm_head dispatches.
-    if (@as(c_int, @intCast(token_rows.len)) * width <= verify_projection.VERIFY_JOINED_MAX_ROWS) return null;
     for (token_rows, ctxs) |row, ctx| {
         const sh = mlx.getShape(row);
         if (sh.len != 2 or sh[0] != 1 or sh[1] != width) return null;

@@ -103,9 +103,19 @@ pub fn moeSharedProject(self: *Transformer, comptime proj: SharedProjKind, x: ml
 }
 
 pub fn moeSharedGateTail(self: *Transformer, expert_sum: mlx.mlx_array, gate_logit: mlx.mlx_array, down: mlx.mlx_array) !mlx.mlx_array {
+    var reshaped = mlx.mlx_array{ .ctx = null };
+    defer if (reshaped.ctx != null) {
+        _ = mlx.mlx_array_free(reshaped);
+    };
+    const gl = if (mlx.mlx_array_ndim(gate_logit) == 1 and mlx.mlx_array_ndim(down) == 3) blk: {
+        const ds = mlx.getShape(down);
+        reshaped = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&reshaped, gate_logit, &.{ ds[0], ds[1], 1 }, 3, self.s));
+        break :blk reshaped;
+    } else gate_logit;
     var gate_sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate_sig);
-    try mlx.check(mlx.mlx_sigmoid(&gate_sig, gate_logit, self.s));
+    try mlx.check(mlx.mlx_sigmoid(&gate_sig, gl, self.s));
     var shared_gated = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(shared_gated);
     try mlx.check(mlx.mlx_multiply(&shared_gated, gate_sig, down, self.s));
