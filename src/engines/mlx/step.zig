@@ -172,6 +172,12 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
 /// Passes in a row that may admit more prompts instead of ticking decode (`ConcPrefill.drain`).
 pub const MAX_PREFILL_DRAIN_STREAK: u8 = 8;
 
+/// Prompts of the current burst that the previous passes admitted: a `.main` pass right after a draining one
+/// (`streak` > 0) continues that burst, so its prompts count at least one prompt before them.
+fn burstCarried(mode: ChatPassMode, streak: u8) usize {
+    return if (mode == .main and streak > 0) 1 else 0;
+}
+
 /// Whether a `.main` pass that prefilled, with no slot held for memory, admits the next prompts before decode ticks.
 fn drainsBeforeDecode(mode: ChatPassMode, n_prefill: usize, any_held: bool, streak: u8) bool {
     return mode == .main and n_prefill > 0 and !any_held and streak < MAX_PREFILL_DRAIN_STREAK;
@@ -216,15 +222,17 @@ const HELD_DRAIN_AFTER_NS: u64 = 10 * std.time.ns_per_s;
 /// own, and the batch is sorted by uncached tail while the bill is cold. A slot held `drain_after_ns`
 /// takes the rest back with it, so it cannot be starved. The first `n_group` slots of `buf[0..len]`, with what joins
 /// them from `pending` up to `GROUP_MIN_ROWS`, prefill as one batched prefill when that many, (`batched/prefill_rows.zig`), which takes in the requests that `joins` admits from `pending` while
-/// it is open; `buf` holds them. Returns whether any slot advanced and whether any was held.
-fn prefillBatch(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome, comptime joins: fn (*Scheduler, *Slot, *Slot) bool, drain_after_ns: u64, n_group: usize) BatchOutcome {
+/// it is open; `buf` holds them. `carried`: prompts of the same burst that earlier draining passes admitted
+/// (`ConcPrefill.drain`); each slot's `pass_prompts` counts them. Returns whether any slot advanced and whether any was
+/// held.
+fn prefillBatch(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome, comptime joins: fn (*Scheduler, *Slot, *Slot) bool, drain_after_ns: u64, n_group: usize, carried: usize) BatchOutcome {
     defer {
         sch.queue_mu.lockUncancelable(sch.io);
         sch.prefilling_from = 0;
         sch.n_prefilling = 0;
         sch.queue_mu.unlock(sch.io);
     }
-    var run: BatchRun = .{ .sch = sch, .buf = buf, .len = len, .prefill = &prefill, .joins = &joins, .drain_after_ns = drain_after_ns, .n_group = n_group, .end = n_group };
+    var run: BatchRun = .{ .sch = sch, .buf = buf, .len = len, .prefill = &prefill, .joins = &joins, .drain_after_ns = drain_after_ns, .n_group = n_group, .end = n_group, .carried = carried };
     if (n_group > 0) {
         var group: prefill_rows.Group = .{ .members = buf[0..n_group], .rest = BatchRun.resume_, .rest_ctx = &run };
         defer group.deinit();
@@ -266,6 +274,8 @@ const BatchRun = struct {
     next: usize = 0,
     n_held: usize = 0,
     ran: bool = false,
+    /// Prompts of this burst that earlier draining passes admitted (`prefillBatch`'s `carried`).
+    carried: usize = 0,
 
     fn resume_(p: *anyopaque) void {
         @as(*BatchRun, @ptrCast(@alignCast(p))).go();
@@ -327,7 +337,7 @@ const BatchRun = struct {
         // token waits for the LAST slot's prefill (the TTFT
         // staircase collapse). A batched prefill's members forward together instead.
         if (pi > 0 and pi >= run.n_group and !concPrefill(null, run.len).fast) _ = interleaveDecodeTick(sch);
-        slot.pass_prompts = @intCast(@min(run.len, std.math.maxInt(u16)));
+        slot.pass_prompts = @intCast(@min(run.len + run.carried, std.math.maxInt(u16)));
         switch (run.prefill(sch, slot)) {
             .held => {
                 if (slot.held_sw == null) slot.held_sw = io_util.Stopwatch.init(sch.io);
@@ -473,8 +483,9 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     //    The inference thread is the sole mlx caller post-cleanup, so
     //    no per-tick stream rebind / mutex coexistence is needed.
     var any_held = false;
+    const streak_was = sch.prefill_drain_streak;
     if (n_prefill > 0) {
-        const batch = prefillBatch(sch, &to_prefill, n_prefill, prefillAdmitted, joinsGroup, HELD_DRAIN_AFTER_NS, n_group);
+        const batch = prefillBatch(sch, &to_prefill, n_prefill, prefillAdmitted, joinsGroup, HELD_DRAIN_AFTER_NS, n_group, burstCarried(mode, streak_was));
         if (batch.ran) ran = true;
         any_held = batch.held;
     }
@@ -513,7 +524,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     if (active.items.len > 0) {
         ran = true;
         // No tick ran between the prompts of this pass: their time is no decoder's token time.
-        if (n_prefill > 0 and concPrefill(sch, n_prefill).fast) invalidateDecodeClocks(active.items);
+        if (n_prefill > 0 and concPrefill(sch, n_prefill + burstCarried(mode, streak_was)).fast) invalidateDecodeClocks(active.items);
         var decode_sw = io_util.Stopwatch.init(sch.io);
         const outer_tick = sch.decode_tick;
         sch.decode_tick = decode_sw;
@@ -781,7 +792,7 @@ test "a slot held for memory does not hold back the rest of its batch" {
     Stub.held = .{ warm_a, warm_c };
     Stub.n = 0;
 
-    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0).ran);
+    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0, 0).ran);
     try testing.expectEqualSlices(*Slot, &.{small}, Stub.prefilled[0..Stub.n]);
     try testing.expectEqualSlices(*Slot, &.{ warm_a, warm_c, queued }, sch.pending.items);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -817,7 +828,7 @@ test "a batched prefill's members all reach the joint forward before any finishe
     sch.prefilling_from = 0;
     sch.n_prefilling = batch.len;
 
-    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 3).ran);
+    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 3, 0).ran);
     try testing.expectEqualSlices(*Slot, &batch, Stub.started[0..Stub.n_started]);
     try testing.expectEqualSlices(*Slot, &.{ &slots[2], &slots[1], &slots[0], &slots[3] }, Stub.finished[0..Stub.n_finished]);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -890,7 +901,7 @@ test "a lone request takes the requests queued behind it into its batched prefil
     defer sch.pending.deinit(testing.allocator);
     try sch.pending.appendSlice(testing.allocator, &.{ &slots[1], &slots[2], &slots[3] });
 
-    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1).ran);
+    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1, 0).ran);
     try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1], &slots[2], &slots[3] }, RecruitStub.started[0..RecruitStub.n_started]);
     try testing.expectEqualSlices(*Slot, &.{ &slots[3], &slots[2], &slots[1], &slots[0] }, RecruitStub.finished[0..RecruitStub.n_finished]);
     try testing.expectEqual(@as(usize, 4), RecruitStub.widest);
@@ -915,7 +926,7 @@ test "a lone request with nothing to take prefills alone; one it took and was he
     recruitTestScheduler(&sch, buf[0..1]);
     defer sch.pending.deinit(testing.allocator);
 
-    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1).ran);
+    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1, 0).ran);
     try testing.expectEqualSlices(*Slot, &.{&slots[0]}, RecruitStub.started[0..RecruitStub.n_started]);
     try testing.expectEqual(@as(usize, 0), RecruitStub.joins_asked);
 
@@ -926,7 +937,7 @@ test "a lone request with nothing to take prefills alone; one it took and was he
     _ = slots[0].in_pass.fetchAdd(1, .acq_rel);
     recruitTestScheduler(&sch, buf[0..1]);
     try sch.pending.appendSlice(testing.allocator, &.{ &slots[2], &slots[1] });
-    _ = prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1);
+    _ = prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1, 0);
     try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1] }, RecruitStub.started[0..RecruitStub.n_started]);
     try testing.expectEqualSlices(*Slot, &.{ &slots[1], &slots[2] }, sch.pending.items);
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -948,7 +959,7 @@ test "a lone request with one queued behind it prefills both one by one, as an u
     defer sch.pending.deinit(testing.allocator);
     try sch.pending.append(testing.allocator, &slots[1]);
 
-    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1).ran);
+    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1, 0).ran);
     try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1] }, RecruitStub.finished[0..RecruitStub.n_finished]);
     try testing.expectEqual(@as(usize, 0), RecruitStub.widest);
     try testing.expectEqual(@as(usize, 0), sch.pending.items.len);
@@ -988,7 +999,7 @@ test "a held slot that leaves `pending` mid-batch does not misplace the next one
     Stub.gone = &slots[0];
     Stub.held = .{ &slots[0], &slots[2] };
 
-    _ = prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0);
+    _ = prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0, 0);
     try testing.expectEqualSlices(*Slot, &.{&slots[2]}, sch.pending.items);
 }
 
@@ -1033,7 +1044,7 @@ test "a slot held past the bound runs although small requests keep arriving" {
         }
         sch.prefilling_from = 0;
         sch.n_prefilling = batch.len;
-        _ = prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, 0, 0);
+        _ = prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, 0, 0, 0);
         sch.pending.clearRetainingCapacity(); // the next admission takes them again
         Stub.live -|= 1;
     }
@@ -1071,6 +1082,13 @@ test "hasAdmittablePendingLocked: a cancelled slot, or a single-flight one behin
     try testing.expect(!hasAdmittablePendingLocked(&sch));
     try sch.pending.append(testing.allocator, other);
     try testing.expect(hasAdmittablePendingLocked(&sch));
+}
+
+test "burstCarried: a main pass after a draining one carries the burst; a yield pass or a fresh pass does not" {
+    try testing.expectEqual(@as(usize, 1), burstCarried(.main, 1));
+    try testing.expectEqual(@as(usize, 1), burstCarried(.main, MAX_PREFILL_DRAIN_STREAK));
+    try testing.expectEqual(@as(usize, 0), burstCarried(.main, 0));
+    try testing.expectEqual(@as(usize, 0), burstCarried(.yield, 1));
 }
 
 test "drainsBeforeDecode: only a main pass that prefilled, held nothing and has drained fewer than the cap" {
