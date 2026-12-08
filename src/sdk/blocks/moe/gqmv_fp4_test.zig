@@ -273,7 +273,7 @@ fn matrixCase(sh: Shape, v: Variant, seed: u64) !void {
     }, rflat);
     const rscores = try g.adopt(try testRandUniformBf16(rng, &.{ R, TOPK }, 0.05, 0.6, s));
     const rsum_ref = try slotSumRef(&g, dr_ref, try g.reshape(rscores, &.{n_pairs}), R, TOPK);
-    const rsum = (try dr.gatherQmvDownReduceRows(s, xdr, down.w, down.sc, none, rinds, rscores, 4, gs, mode)) orelse return error.DownRowsDeclined;
+    const rsum = (try dr.gatherQmvDownReduceRows(s, xdr, down.w, down.sc, none, rinds, rscores, 4, gs, mode, null)) orelse return error.DownRowsDeclined;
     _ = try g.adopt(rsum);
     try expectSameBits(try std.fmt.bufPrint(&label_buf, "{s} {s} down_reduce_rows", .{ sh.name, v.name }), rsum_ref, rsum, s);
 
@@ -282,7 +282,7 @@ fn matrixCase(sh: Shape, v: Variant, seed: u64) !void {
     _ = try g.adopt(act1);
     try expectSameBits(try std.fmt.bufPrint(&label_buf, "{s} {s} gateup rows at 1", .{ sh.name, v.name }), act, act1, s);
     if (solo_dn) |sd| {
-        const dn1 = (try dr.gatherQmvDownReduceRows(s, try g.reshape(xd, &.{ 1, TOPK, I }), down.w, down.sc, none, try g.reshape(inds, &.{ 1, TOPK }), try g.reshape(scores, &.{ 1, TOPK }), 4, gs, mode)) orelse return error.DownRowsDeclined;
+        const dn1 = (try dr.gatherQmvDownReduceRows(s, try g.reshape(xd, &.{ 1, TOPK, I }), down.w, down.sc, none, try g.reshape(inds, &.{ 1, TOPK }), try g.reshape(scores, &.{ 1, TOPK }), 4, gs, mode, null)) orelse return error.DownRowsDeclined;
         _ = try g.adopt(dn1);
         try expectSameBits(try std.fmt.bufPrint(&label_buf, "{s} {s} down_reduce rows at 1", .{ sh.name, v.name }), sd, dn1, s);
     }

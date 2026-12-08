@@ -321,7 +321,7 @@ test "moe rows fused: N=1 is byte-identical to the single-row kernel" {
     try mlx.check(mlx.mlx_reshape(&scores2, scores1, &scsh, 2, s));
     const solo_dn = (try gatherQmvDownReduce(s, solo_gu, down.w, down.sc, down.bi, inds1, scores1, 8, 32, .affine)) orelse return error.FusedDeclined;
     defer _ = mlx.mlx_array_free(solo_dn);
-    const rows_dn = (try gatherQmvDownReduceRows(s, rows_gu, down.w, down.sc, down.bi, inds2, scores2, 8, 32, .affine)) orelse return error.FusedDeclined;
+    const rows_dn = (try gatherQmvDownReduceRows(s, rows_gu, down.w, down.sc, down.bi, inds2, scores2, 8, 32, .affine, null)) orelse return error.FusedDeclined;
     defer _ = mlx.mlx_array_free(rows_dn);
     var rows_dn_1d = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rows_dn_1d);
@@ -390,7 +390,7 @@ fn moeRowsFusedCase(s: mlx.mlx_stream, rnd: std.Random, E: c_int, hid: c_int, in
     defer _ = mlx.mlx_array_free(scores);
     const fused_gu = (try gatherQmvGateUpRows(s, x, gate.w, gate.sc, gate.bi, up.w, up.sc, up.bi, inds, bits, gs, .affine, null)) orelse return error.FusedDeclined;
     defer _ = mlx.mlx_array_free(fused_gu);
-    const fused_dn = (try gatherQmvDownReduceRows(s, fused_gu, down.w, down.sc, down.bi, inds, scores, dbits, dgs, .affine)) orelse return error.FusedDeclined;
+    const fused_dn = (try gatherQmvDownReduceRows(s, fused_gu, down.w, down.sc, down.bi, inds, scores, dbits, dgs, .affine, null)) orelse return error.FusedDeclined;
     defer _ = mlx.mlx_array_free(fused_dn);
     var r: c_int = 0;
     while (r < nrows) : (r += 1) {
@@ -465,7 +465,7 @@ test "moe rows fused nvfp4: verify rows with per-expert gate scales match fp32 t
 
     const gu = (try gatherQmvGateUpRows(s, x, banks[0][0], banks[0][1], .{ .ctx = null }, banks[1][0], banks[1][1], .{ .ctx = null }, inds, 4, 16, .nvfp4, gsc)) orelse return error.FusedDeclined;
     _ = try P.keep(&tr, gu);
-    const got = (try gatherQmvDownReduceRows(s, gu, banks[2][0], banks[2][1], .{ .ctx = null }, inds, scores, 4, 16, .nvfp4)) orelse return error.FusedDeclined;
+    const got = (try gatherQmvDownReduceRows(s, gu, banks[2][0], banks[2][1], .{ .ctx = null }, inds, scores, 4, 16, .nvfp4, null)) orelse return error.FusedDeclined;
     _ = try P.keep(&tr, got);
 
     // Truth in f32: per (row, slot) y += s * Wd (silu(gsc_e * Wg x) * Wu x).

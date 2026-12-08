@@ -341,14 +341,15 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     defer _ = mlx.mlx_array_free(router_logits);
 
     // Top-K + softmax/renormalize as a single fused kernel (when compiled).
-    // At one decode row the shared-expert gate's logit rides the softmax router kernel (RouterMode.softmax_gate).
+    // At decode and verify widths (1..8 rows) the shared-expert gate's logit rides the softmax
+    // router kernel's idle simdgroups (`RouterMode.softmax_gate`), eliminating 1 matmul/layer.
     const gate_fold: ?RouterGate = blk: {
         if (router_override != null or skip_shared or mw.shared_gate_vec.ctx == null) break :blk null;
         if (qwen4Standin().moe_shared or qwen4Standin().moe_router) break :blk null;
         const lsh = mlx.getShape(router_logits);
         var rows: usize = 1;
         for (lsh[0 .. lsh.len - 1]) |d| rows *= @intCast(d);
-        if (rows != 1 or mlx.mlx_array_size(expert_x) != mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
+        if (rows == 0 or rows > 8 or mlx.mlx_array_size(expert_x) != rows * mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
         break :blk .{ .x = expert_x, .w = mw.shared_gate_vec };
     };
     const routed = try self.computeMoeRouting(router_logits, gate_fold);
@@ -486,9 +487,10 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         cost_arm = 1;
     } else if (moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
-        try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
+        try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null))
     {
         gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
+        shared_fused = shared_down != null;
         cost_arm = 1;
     } else if (cuda_fmt != null and try self.moeCudaDecode(&down_out, expert_x, inds, norm_scores, mw, cuda_fmt.?)) {
         moe_reduced = true;
@@ -1018,6 +1020,7 @@ pub fn moeDecodeGatherQmvRows(
     K: c_int,
     batch: c_int,
     seq: c_int,
+    shared: ?down_reduce.Shared,
 ) !bool {
     const B = batch * seq; // one kernel row per token
     if (!gatherQmvDownReduceRowsEligible(self.config.hidden_act, gate_qp, up_qp, down_qp, D)) return false;
@@ -1066,6 +1069,7 @@ pub fn moeDecodeGatherQmvRows(
         down_qp.bits,
         down_qp.group_size,
         down_qp.mode,
+        shared,
     )) orelse return false;
     defer _ = mlx.mlx_array_free(sum_2d);
     const hidden = mlx.getShape(sum_2d)[1];
