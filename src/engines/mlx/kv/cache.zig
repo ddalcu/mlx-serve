@@ -1452,3 +1452,29 @@ test "KVCache sliding ring: a sliding layer keeps its newest rows and serves the
     var ytrim = try ysnap.trimmedCopy(2, s);
     ytrim.deinit();
 }
+
+// Bar: dense update and denseView report the backing buffer's axis-2 capacity in kv_cap (0 before init).
+test "KVCache: dense update and denseView report buffer capacity in kv_cap" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+
+    var empty = try cache.denseView(0, s);
+    defer empty.deinit();
+    try testing.expectEqual(@as(c_int, 0), empty.kv_cap);
+
+    cache.reserve(1024);
+    const k = testKV(8, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = testKV(8, s);
+    defer _ = mlx.mlx_array_free(v);
+
+    var uv = try cache.update(0, k, v, s, 0);
+    defer uv.deinit();
+    try testing.expectEqual(@as(c_int, 1024), uv.kv_cap);
+
+    var dv = try cache.denseView(0, s);
+    defer dv.deinit();
+    try testing.expectEqual(@as(c_int, 1024), dv.kv_cap);
+}
