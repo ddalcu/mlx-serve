@@ -160,23 +160,16 @@ enum QuickLauncherLogic {
         ChatTurnEngine.TurnConfig.from(resolved)
     }
 
-    /// Read-only tools that are safe to execute without an approval UI.
-    static let autoApprovedTools: Set<String> = [
-        AgentToolKind.webSearch.rawValue,
-        AgentToolKind.browse.rawValue,
-        AgentToolKind.readFile.rawValue,
-        AgentToolKind.listFiles.rawValue,
-        AgentToolKind.searchFiles.rawValue,
-        AgentToolKind.searchDocuments.rawValue,
-        AgentToolKind.saveMemory.rawValue,
-        AgentToolKind.cwd.rawValue,
-        AgentToolKind.listProcesses.rawValue,
-    ]
-
-    /// Quick Launcher has no interactive approval UI: auto-approve read-only
-    /// tools and reject destructive, media-generation, or MCP tools.
+    /// Quick Launcher has no interactive approval UI: auto-approve only what
+    /// `ApprovalPolicy` treats as read-only and reject everything else.
     static func isToolApproved(_ toolName: String) -> Bool {
-        autoApprovedTools.contains(toolName)
+        ApprovalPolicy.decide(
+            tool: toolName,
+            autonomy: .readOnly,
+            arguments: [:],
+            rawArguments: "",
+            workingDirectory: nil
+        ) == .allow
     }
 
     // MARK: Geometry

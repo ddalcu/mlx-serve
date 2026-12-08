@@ -49,14 +49,14 @@ final class QuickLauncherTests: XCTestCase {
     func testIsToolApprovedAllowsReadOnlyAndRejectsDestructiveTools() {
         let approved = [
             "webSearch", "browse", "readFile", "listFiles",
-            "searchFiles", "searchDocuments", "saveMemory", "cwd", "listProcesses",
+            "searchFiles", "searchDocuments", "cwd", "listProcesses",
         ]
         for tool in approved {
             XCTAssertTrue(QuickLauncherLogic.isToolApproved(tool), "Expected \(tool) to be auto-approved")
         }
 
         let rejected = [
-            "shell", "writeFile", "editFile", "killProcess", "readProcessOutput",
+            "shell", "writeFile", "editFile", "saveMemory", "killProcess", "readProcessOutput",
             "createTask", "generate_image", "generate_speech", "generate_music",
             "generate_sound", "generate_video", "github__search", "unknownTool",
         ]

@@ -24,6 +24,7 @@ enum ApprovalPolicy {
     /// Tools that only read/observe — safe to auto-allow at every autonomy level.
     static let readOnlyTools: Set<String> = [
         "readFile", "searchFiles", "listFiles", "browse", "webSearch", "cwd",
+        "searchDocuments", "listProcesses",
     ]
 
     /// Tools that write to a path argument and can therefore be confined to a folder.
