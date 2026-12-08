@@ -2075,7 +2075,8 @@
 "KV cache %@" = "KV 缓存 %@";
 "Working %@" = "运行中 %@";
 "Continuous batching, decode attention requant, and the SSD prefix cache. Server-launch flags — restart to apply." = "连续批处理、解码注意力重量化，以及 SSD 前缀缓存。属服务器启动参数 —— 需重启生效。";
-"Keep n-gram table in memory (Qwen3.8-Flash-Next)" = "将 n-gram 表保留在内存中（Qwen3.8-Flash-Next）";
+"Read n-gram table from disk (Qwen3.8-Flash-Next)" = "从磁盘读取 n-gram 表（Qwen3.8-Flash-Next）";
+"Saves about 30 GB while Qwen3.8 Flash Next is loaded. Off means automatic: the server keeps the table on the GPU only when your Mac has room for it and a full-length conversation." = "加载 Qwen3.8 Flash Next 期间节省约 30 GB 内存。关闭表示自动：只有当您的 Mac 有足够内存同时容纳该表和完整长度的对话时，服务器才会把该表保留在 GPU 上。";
 "Memory: about 30 GB more while Qwen3.8-Flash-Next is loaded." = "内存：加载 Qwen3.8-Flash-Next 时多占约 30 GB。";
 "Check for Updates" = "检查更新";
 "Compare every model with its Hugging Face repo" = "将每个模型与其 Hugging Face 仓库比对";
@@ -2211,7 +2212,6 @@
 "Keep recent conversations in memory so follow-ups start faster." = "把最近的对话保留在内存中，后续回复更快开始。";
 "How many conversations to keep in memory." = "保留在内存中的对话数量。";
 "The most memory the conversation cache may use; leave blank to choose automatically." = "对话缓存可用的最大内存，留空则自动设置。";
-"Faster long-context Qwen3.8 Flash Next replies for about 30 GB of extra memory." = "多占用约 30 GB 内存，让 Qwen3.8 Flash Next 在长对话中更快回复。";
 "Save conversations to disk so they pick up quickly after a restart." = "把对话保存到磁盘，重启后也能快速继续。";
 "The most disk space the SSD cache may use." = "SSD 缓存可用的最大磁盘空间。";
 "The most memory loaded models may use before one is unloaded." = "已加载模型可用的最大内存，超出时会卸载一个模型。";

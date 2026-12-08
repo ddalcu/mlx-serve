@@ -2052,7 +2052,8 @@
 "The source image does not fit this model." = "원본 이미지가 이 모델에 맞지 않습니다.";
 "optional" = "선택 사항";
 "Continuous batching, decode attention requant, and the SSD prefix cache. Server-launch flags — restart to apply." = "연속 배치, 디코딩 어텐션 재양자화, SSD 접두사 캐시 설정입니다. 서버 실행 설정이므로 적용하려면 다시 시작하세요.";
-"Keep n-gram table in memory (Qwen3.8-Flash-Next)" = "n-gram 표를 메모리에 유지(Qwen3.8-Flash-Next)";
+"Read n-gram table from disk (Qwen3.8-Flash-Next)" = "디스크에서 n-gram 표 읽기(Qwen3.8-Flash-Next)";
+"Saves about 30 GB while Qwen3.8 Flash Next is loaded. Off means automatic: the server keeps the table on the GPU only when your Mac has room for it and a full-length conversation." = "Qwen3.8 Flash Next를 로드하는 동안 약 30GB를 절약합니다. 끄면 자동입니다: Mac에 이 표와 전체 길이 대화를 위한 여유가 있을 때만 서버가 표를 GPU에 유지합니다.";
 "Memory: about 30 GB more while Qwen3.8-Flash-Next is loaded." = "메모리: Qwen3.8-Flash-Next가 로드된 동안 약 30GB를 더 사용합니다.";
 "Check for Updates" = "업데이트 확인";
 "Compare every model with its Hugging Face repo" = "모든 모델을 Hugging Face 저장소와 비교";
@@ -2188,7 +2189,6 @@
 "Keep recent conversations in memory so follow-ups start faster." = "최근 대화를 메모리에 두어 이어지는 답변이 더 빨리 시작됩니다.";
 "How many conversations to keep in memory." = "메모리에 둘 대화 수입니다.";
 "The most memory the conversation cache may use; leave blank to choose automatically." = "대화 캐시가 쓸 수 있는 최대 메모리이며, 비워 두면 자동으로 정합니다.";
-"Faster long-context Qwen3.8 Flash Next replies for about 30 GB of extra memory." = "메모리를 약 30 GB 더 써서 긴 대화에서 Qwen3.8 Flash Next가 더 빨리 답하게 합니다.";
 "Save conversations to disk so they pick up quickly after a restart." = "대화를 디스크에 저장해 다시 시작한 뒤에도 빨리 이어 갑니다.";
 "The most disk space the SSD cache may use." = "SSD 캐시가 쓸 수 있는 최대 디스크 공간입니다.";
 "The most memory loaded models may use before one is unloaded." = "불러온 모델이 쓸 수 있는 최대 메모리로, 넘으면 모델 하나를 내립니다.";
