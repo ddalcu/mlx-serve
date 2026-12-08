@@ -4,81 +4,29 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const mlx = @import("ffi.zig");
+const own = @import("own.zig");
 
 pub const Array = mlx.mlx_array;
 pub const Dtype = mlx.mlx_dtype;
 pub const Stream = mlx.mlx_stream;
 
-/// Handles a Graph made and has not freed yet; counted in tests only (leak checks).
+/// Handles the Graphs hold now; counted in tests only (leak checks).
 var live_for_test = std.atomic.Value(i64).init(0);
 
 pub fn liveForTest() i64 {
     return live_for_test.load(.monotonic);
 }
 
-fn counted(x: Array) Array {
-    if (builtin.is_test) _ = live_for_test.fetchAdd(1, .monotonic);
-    return x;
+fn held(n: i64) void {
+    if (builtin.is_test) _ = live_for_test.fetchAdd(n, .monotonic);
 }
-
-fn release(x: Array) void {
-    if (builtin.is_test) _ = live_for_test.fetchSub(1, .monotonic);
-    _ = mlx.mlx_array_free(x);
-}
-
-/// The handles one Graph owns: an inline buffer first, a heap list past it.
-const Owned = struct {
-    const INLINE = 64;
-    buf: [INLINE]Array = undefined,
-    n: usize = 0,
-    heap: std.ArrayList(Array) = .empty,
-
-    fn add(o: *Owned, a: std.mem.Allocator, x: Array) !void {
-        if (o.n < INLINE) {
-            o.buf[o.n] = x;
-            o.n += 1;
-        } else try o.heap.append(a, x);
-    }
-
-    /// Takes `x` out of the list (newest first); false when this Graph does not own it.
-    fn remove(o: *Owned, x: Array) bool {
-        var i = o.heap.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (o.heap.items[i].ctx == x.ctx) {
-                _ = o.heap.swapRemove(i);
-                return true;
-            }
-        }
-        i = o.n;
-        while (i > 0) {
-            i -= 1;
-            if (o.buf[i].ctx != x.ctx) continue;
-            o.n -= 1;
-            o.buf[i] = o.buf[o.n];
-            if (o.heap.pop()) |last| {
-                o.buf[o.n] = last;
-                o.n += 1;
-            }
-            return true;
-        }
-        return false;
-    }
-
-    fn deinit(o: *Owned, a: std.mem.Allocator) void {
-        for (o.buf[0..o.n]) |x| release(x);
-        for (o.heap.items) |x| release(x);
-        o.heap.deinit(a);
-        o.* = .{};
-    }
-};
 
 pub const Mask = union(enum) { none, causal, array: Array };
 
 pub const Graph = struct {
     a: std.mem.Allocator,
     s: Stream,
-    owned: Owned = .{},
+    owned: own.List = .{},
 
     /// Never copy a Graph once it owns arrays: both copies would free them.
     pub fn init(a: std.mem.Allocator, s: Stream) Graph {
@@ -92,6 +40,7 @@ pub const Graph = struct {
 
     /// Frees every array not kept elsewhere.
     pub fn deinit(g: *Graph) void {
+        held(-@as(i64, @intCast(g.owned.len())));
         g.owned.deinit(g.a);
     }
 
@@ -101,31 +50,31 @@ pub const Graph = struct {
         const info = @typeInfo(@TypeOf(f)).@"fn";
         comptime std.debug.assert(info.param_types[0].? == *Array and info.return_type.? == c_int);
         const takes_stream = comptime info.param_types[info.param_types.len - 1].? == Stream;
-        var out = counted(mlx.mlx_array_new());
-        errdefer release(out);
+        var out = mlx.mlx_array_new();
+        defer own.drop(&out);
         try mlx.check(if (takes_stream) @call(.auto, f, .{&out} ++ args ++ .{g.s}) else @call(.auto, f, .{&out} ++ args));
-        try g.owned.add(g.a, out);
-        return out;
+        return g.adoptMoved(own.take(&out));
     }
 
     /// Takes ownership of a handle made outside the Graph (freed here on failure).
     pub fn adopt(g: *Graph, x: Array) !Array {
-        return g.adoptCounted(counted(x));
+        var h = x;
+        return g.adoptMoved(own.take(&h));
     }
 
-    fn adoptCounted(g: *Graph, x: Array) !Array {
-        g.owned.add(g.a, x) catch |e| {
-            release(x);
-            return e;
-        };
+    /// `adopt` for a moved handle: the Graph owns it from here, on success and on failure.
+    pub fn adoptMoved(g: *Graph, m: own.Moved) !Array {
+        const x = try g.owned.add(g.a, m);
+        held(1);
         return x;
     }
 
     /// A reference on `x` this Graph owns: how a child's result outlives the child.
     pub fn keep(g: *Graph, x: Array) !Array {
         var r = mlx.mlx_array_new();
+        defer own.drop(&r);
         _ = mlx.mlx_array_set(&r, x);
-        return g.adopt(r);
+        return g.adoptMoved(own.take(&r));
     }
 
     /// A reference on `x` that leaves the Graph: the caller frees it.
@@ -137,9 +86,9 @@ pub const Graph = struct {
 
     /// Frees `x` now (before an eval that must not pin it); `x` must be this Graph's.
     pub fn drop(g: *Graph, x: Array) void {
-        const found = g.owned.remove(x);
+        const found = g.owned.drop(x);
         std.debug.assert(found);
-        if (found) release(x);
+        if (found) held(-1);
     }
 
     // ── one line per op ──
@@ -238,33 +187,31 @@ pub const Graph = struct {
 
     /// `lo`/`hi` zero rows added on one axis (the pad value is cast to x's dtype by MLX).
     pub fn padAxis(g: *Graph, x: Array, axis: c_int, lo: c_int, hi: c_int) !Array {
-        const zero = mlx.mlx_array_new_float(0);
-        defer _ = mlx.mlx_array_free(zero);
+        var zero = mlx.mlx_array_new_float(0);
+        defer own.drop(&zero);
         return g.call(mlx.mlx_pad, .{ x, &[_]c_int{axis}, 1, &[_]c_int{lo}, 1, &[_]c_int{hi}, 1, zero, "constant" });
     }
 
     /// Two keys from one.
     pub fn splitKey(g: *Graph, key: Array) ![2]Array {
-        var k1 = counted(mlx.mlx_array_new());
-        var k2 = counted(mlx.mlx_array_new());
+        var k1 = mlx.mlx_array_new();
+        defer own.drop(&k1);
+        var k2 = mlx.mlx_array_new();
+        defer own.drop(&k2);
         const rc = mlx.mlx_random_split(&k1, &k2, key, g.s);
-        g.owned.add(g.a, k1) catch |e| {
-            release(k1);
-            release(k2);
-            return e;
-        };
-        _ = try g.adoptCounted(k2);
+        const a = try g.adoptMoved(own.take(&k1));
+        const b = try g.adoptMoved(own.take(&k2));
         try mlx.check(rc);
-        return .{ k1, k2 };
+        return .{ a, b };
     }
 
     // ── scalars: in the operand's dtype, never a bare f32 that promotes bf16 ──
 
     /// A 0-d `v` in `dt` (cast from f32 only when `dt` is not f32).
     pub fn scalar(g: *Graph, v: f32, dt: Dtype) !Array {
-        const raw = mlx.mlx_array_new_float(v);
-        if (dt == .float32) return g.adopt(raw);
-        defer _ = mlx.mlx_array_free(raw);
+        var raw = mlx.mlx_array_new_float(v);
+        defer own.drop(&raw);
+        if (dt == .float32) return g.adoptMoved(own.take(&raw));
         return g.astype(raw, dt);
     }
     pub fn scalarLike(g: *Graph, x: Array, v: f32) !Array {
@@ -634,7 +581,7 @@ test "ops: the allocator failing on spill frees the op's handle" {
         var g = Graph.init(fa.allocator(), cpu());
         defer g.deinit();
         const key = try g.call(mlx.mlx_random_key, .{@as(u64, 1)});
-        for (1..Owned.INLINE) |_| _ = try g.scalar(1, .float32);
+        for (1..own.List.INLINE) |_| _ = try g.scalar(1, .float32);
         try testing.expectError(error.OutOfMemory, g.sigmoid(key));
         try testing.expectError(error.OutOfMemory, g.scalar(2, .float32));
         try testing.expectError(error.OutOfMemory, g.splitKey(key));
