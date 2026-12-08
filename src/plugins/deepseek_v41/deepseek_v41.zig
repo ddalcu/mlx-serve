@@ -8406,16 +8406,29 @@ pub fn dsparkObserve(m: *Dsv41Model, ph: DsparkPhases) void {
     }
 }
 
+const GreedyCap = struct { accepted: usize, next_token: u32 };
+
+/// Cuts an accepted greedy draft prefix before the first id in `stops` so the stop token stays
+/// pending as `next_token` and neither it nor any draft past it is committed into module state.
+fn capAcceptedOnStop(draft_ids: []const u32, accepted: usize, next_token: u32, stops: []const u32) GreedyCap {
+    for (draft_ids[1 .. 1 + accepted], 0..) |id, k| {
+        if (std.mem.indexOfScalar(u32, stops, id) != null) {
+            return .{ .accepted = k, .next_token = id };
+        }
+    }
+    return .{ .accepted = accepted, .next_token = next_token };
+}
+
 /// One greedy round: draft, verify, keep the longest prefix the trunk's own
-/// argmax agrees with, and the trunk's token after it.
-pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, accepted_cap: usize) !DsparkRound {
+/// argmax agrees with before any id in `stops`, and the trunk's token after it.
+pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, accepted_cap: usize, stops: []const u32) !DsparkRound {
     var d = try dsparkDraft(m, gpa, st, t1);
     defer d.deinit(gpa);
-    return dsparkRoundWith(m, gpa, st, t1, &d, accepted_cap);
+    return dsparkRoundWith(m, gpa, st, t1, &d, accepted_cap, stops);
 }
 
 /// `dsparkRound` over a given draft (a copied continuation).
-pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize) !DsparkRound {
+pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize, stops: []const u32) !DsparkRound {
     var pending = try dsparkBeginWith(m, gpa, st, t1, d);
     defer pending.deinit();
     var am = mlx.mlx_array_new();
@@ -8439,7 +8452,8 @@ pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     var accepted: usize = 0;
     while (accepted < pending.b and @as(u32, @intCast(best[accepted])) == d.ids[accepted + 1]) accepted += 1;
     accepted = @min(accepted, accepted_cap);
-    var r = try dsparkFinish(m, gpa, st, &pending, accepted, @intCast(best[accepted]));
+    const capped = capAcceptedOnStop(d.ids, accepted, @intCast(best[accepted]), stops);
+    var r = try dsparkFinish(m, gpa, st, &pending, capped.accepted, capped.next_token);
     r.phases.draft_ns = m.ds_draft_ns;
     dsparkObserve(m, r.phases);
     return r;
@@ -8792,7 +8806,7 @@ test "dsv41 fixture: DSpark rounds emit serial greedy; rollback and full accept 
     var partial: usize = 0;
     var emitted: [N]u32 = undefined;
     while (got < N) {
-        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1);
+        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1, &.{});
         defer r.deinit(gpa);
         @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
         got += r.tokens.len;
@@ -8870,7 +8884,7 @@ test "dsv41 fixture: full-width copy rounds emit serial greedy and leave serial 
         if (good < W) ids_c[good + 1] = (ids_c[good + 1] + 1) % @as(u32, @intCast(m.vocab));
         var copy: DsparkDraft = .{ .ids = ids_c, .len = W, .logits = &.{}, .confidence = &.{} };
         defer copy.deinit(gpa);
-        var r = try dsparkRoundWith(m, gpa, &st_d, tok, &copy, N);
+        var r = try dsparkRoundWith(m, gpa, &st_d, tok, &copy, N, &.{});
         defer r.deinit(gpa);
         try testing.expectEqual(@as(u32, @intCast(good)), r.accepted);
         @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
@@ -8878,7 +8892,7 @@ test "dsv41 fixture: full-width copy rounds emit serial greedy and leave serial 
         tok = r.next_token;
     }
     while (got < N) {
-        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1);
+        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1, &.{});
         defer r.deinit(gpa);
         @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
         got += r.tokens.len;
@@ -8892,6 +8906,35 @@ test "dsv41 fixture: full-width copy rounds emit serial greedy and leave serial 
     var dd = try draftRows(m, gpa, &st_d, tok, true);
     defer dd.deinit(gpa);
     try expectRowsClose("draft after copy rounds", dd.logits, ds.logits, m.vocab);
+
+    // Stop-id cap: an accepted stop token becomes pending next_token without committing itself or later drafts.
+    var st_stop = try initState(m, gpa);
+    defer st_stop.deinit();
+    const first_stop = try logitsHost(m, &st_stop, prompt, .last);
+    const tok_stop = argmaxRow(first_stop);
+    gpa.free(first_stop);
+    const stop_entry = st_stop.n;
+    const ids_stop = try gpa.alloc(u32, W + 1);
+    ids_stop[0] = tok_stop;
+    @memcpy(ids_stop[1..], serial[1 .. W + 1]);
+    var copy_stop: DsparkDraft = .{ .ids = ids_stop, .len = W, .logits = &.{}, .confidence = &.{} };
+    defer copy_stop.deinit(gpa);
+    const stop_ids = [_]u32{serial[2]};
+    var r_stop = try dsparkRoundWith(m, gpa, &st_stop, tok_stop, &copy_stop, W, &stop_ids);
+    defer r_stop.deinit(gpa);
+    try testing.expectEqual(@as(u32, 1), r_stop.accepted);
+    try testing.expectEqualSlices(u32, serial[0..2], r_stop.tokens);
+    try testing.expectEqual(serial[2], r_stop.next_token);
+    try testing.expectEqual(stop_entry + 2, st_stop.n);
+}
+
+test "dsv41: capAcceptedOnStop stops before first EOS and leaves post-EOS drafts uncommitted" {
+    const ids = [_]u32{ 1, 5, 2, 7 };
+    const stops = [_]u32{2};
+    try testing.expectEqual(GreedyCap{ .accepted = 1, .next_token = 2 }, capAcceptedOnStop(&ids, 3, 6, &stops));
+    try testing.expectEqual(GreedyCap{ .accepted = 0, .next_token = 5 }, capAcceptedOnStop(&ids, 3, 6, &.{5}));
+    try testing.expectEqual(GreedyCap{ .accepted = 3, .next_token = 6 }, capAcceptedOnStop(&ids, 3, 6, &.{9}));
+    try testing.expectEqual(GreedyCap{ .accepted = 0, .next_token = 2 }, capAcceptedOnStop(&ids, 0, 2, &stops));
 }
 
 test "dsv41 fixture: verifies cut to any prefix, plain steps between rounds, emit serial greedy (DSV41_TINY)" {
@@ -8926,7 +8969,7 @@ test "dsv41 fixture: verifies cut to any prefix, plain steps between rounds, emi
             defer d.deinit(gpa);
             for (d.confidence) |c| try testing.expect(std.math.isFinite(c));
             d.len = @min(drafts, d.len);
-            var r = try dsparkRoundWith(m, gpa, &st_d, tok, &d, N - got - 1);
+            var r = try dsparkRoundWith(m, gpa, &st_d, tok, &d, N - got - 1, &.{});
             defer r.deinit(gpa);
             @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
             got += r.tokens.len;
@@ -11811,7 +11854,7 @@ test "dsv41 pair: DSpark on the host drafts what the whole model drafts, rollbac
         gpa.free(first);
         var got: usize = 0;
         while (got < N) {
-            var r = try dsparkRound(m, gpa, &st, tok, N - got - 1);
+            var r = try dsparkRound(m, gpa, &st, tok, N - got - 1, &.{});
             defer r.deinit(gpa);
             @memcpy(emitted[which][got .. got + r.tokens.len], r.tokens);
             got += r.tokens.len;
