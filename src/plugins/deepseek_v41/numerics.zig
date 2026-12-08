@@ -62,10 +62,6 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_KEYED_SAMPLING", .same },
     .{ "MLX_SERVE_NATIVE_GROUPS", .same },
     .{ "MLX_SERVE_PREFIX_CACHE_PRESSURE", .same },
-    // The concurrent-prompt schedule: chunk width beside decoders (a split the CED proofs hold bit for bit) and the
-    // order of prefill passes and decode ticks.
-    .{ "MLX_SERVE_CONC_PREFILL_FAST", .same },
-    .{ "MLX_SERVE_CONC_PREFILL_DRAIN", .same },
     .{ "MLX_SERVE_F16_PREFILL", .other_model },
     .{ "MLX_SERVE_KV_ATTN_MMA", .other_model },
     .{ "MLX_SERVE_GDN_STATE_F32", .other_model },

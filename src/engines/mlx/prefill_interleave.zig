@@ -124,9 +124,9 @@ pub const ConcPrefill = struct {
     fast: bool = false,
     drain: bool = false,
 
-    pub fn from(nax: bool, share: f32, fast_on: bool, drain_on: bool) ConcPrefill {
+    pub fn from(nax: bool, share: f32) ConcPrefill {
         if (!nax or share > 0) return .{};
-        return .{ .fast = fast_on, .drain = drain_on };
+        return .{ .fast = true, .drain = true };
     }
 
     /// The parts that engage, as the words of the load's one schedule line; null on the stock schedule.
@@ -140,16 +140,9 @@ pub const ConcPrefill = struct {
     }
 };
 
-var conc_prefill_env_cached: ?[2]bool = null;
-
-/// The schedule this process runs. The levers are read once a process; a test build reads them at every call.
+/// The schedule this process runs: from the device record and the decode share only, with no environment switch.
 pub fn concPrefill() ConcPrefill {
-    const levers = conc_prefill_env_cached orelse blk: {
-        const l = [2]bool{ env.notOff(.MLX_SERVE_CONC_PREFILL_FAST), env.notOff(.MLX_SERVE_CONC_PREFILL_DRAIN) };
-        if (!@import("builtin").is_test) conc_prefill_env_cached = l;
-        break :blk l;
-    };
-    return .from(@import("../../mlx/device.zig").device().nax, prefillDecodeShare(), levers[0], levers[1]);
+    return .from(@import("../../mlx/device.zig").device().nax, prefillDecodeShare());
 }
 
 /// Largest accepted decode share: at 0.9 the decoders own nine times each chunk's time.
@@ -1197,16 +1190,14 @@ test "interleaveTicksFor: decode keeps a quarter of wall time across a slow chun
     try testing.expectEqual(@as(u32, 1), interleaveTicksFor(8000 * ms, 0));
 }
 
-test "ConcPrefill: only a NAX Mac under a zero decode share runs the throughput schedule; each lever turns its part off" {
-    const all: ConcPrefill = .{ .fast = true, .drain = true };
-    try testing.expectEqual(ConcPrefill{}, ConcPrefill.from(false, 0, true, true));
-    try testing.expectEqual(ConcPrefill{}, ConcPrefill.from(true, DEFAULT_DECODE_SHARE, true, true));
-    try testing.expectEqual(all, ConcPrefill.from(true, 0, true, true));
-    try testing.expectEqual(ConcPrefill{ .drain = true }, ConcPrefill.from(true, 0, false, true));
-    try testing.expectEqual(ConcPrefill{ .fast = true }, ConcPrefill.from(true, 0, true, false));
+test "ConcPrefill: only a NAX Mac under a zero decode share runs the throughput schedule" {
+    try testing.expectEqual(ConcPrefill{}, ConcPrefill.from(false, 0));
+    try testing.expectEqual(ConcPrefill{}, ConcPrefill.from(false, DEFAULT_DECODE_SHARE));
+    try testing.expectEqual(ConcPrefill{}, ConcPrefill.from(true, DEFAULT_DECODE_SHARE));
+    try testing.expectEqual(ConcPrefill{ .fast = true, .drain = true }, ConcPrefill.from(true, 0));
 }
 
-// Bar: a device without NAX reads the stock schedule with every lever on; the same levers on a NAX device run it all.
+// Bar: a device without NAX keeps the stock schedule at a zero share; a NAX device runs it all there, and nothing at the default share.
 test "concPrefill: the device record decides, and a Mac without NAX keeps the stock schedule" {
     const dev = @import("../../mlx/device.zig");
     const saved = dev.device_override;
@@ -1214,10 +1205,6 @@ test "concPrefill: the device record decides, and a Mac without NAX keeps the st
     const share_was = scheduler_mod.prefill_decode_share;
     defer scheduler_mod.prefill_decode_share = share_was;
     scheduler_mod.prefill_decode_share = 0;
-    const fast = env.override(.MLX_SERVE_CONC_PREFILL_FAST, null);
-    defer fast.restore();
-    const drain = env.override(.MLX_SERVE_CONC_PREFILL_DRAIN, null);
-    defer drain.restore();
 
     dev.device_override = dev.deviceFrom(.{ .arch = "applegpu_g16s", .os_ver = "26.2" });
     try testing.expectEqual(ConcPrefill{}, concPrefill());
