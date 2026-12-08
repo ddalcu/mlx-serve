@@ -441,6 +441,7 @@ const Entry = struct {
     module: ?ModulePayload = null,
     /// Monotonic counter for LRU. Higher = more recent.
     last_used: u64,
+    arc_list: ArcList = .recent,
     /// `crt.monotonicMs()` of the last touch; the default never reads as idle.
     touched_ms: i64 = std.math.maxInt(i64),
     /// Wave 1.A: full KV-quant config active when this entry was committed.
@@ -762,8 +763,29 @@ pub const EvictionReport = struct {
     admitted: bool = false,
 };
 
+const ArcList = enum { recent, frequent };
+
+fn arcReuse(matched: usize, stored: usize) bool {
+    return matched == stored or (matched >= 256 and matched >= stored - stored / 4);
+}
+
+const ArcKey = struct {
+    boundary: u64,
+    workload: u64,
+    module: bool,
+};
+
+const ArcGhost = struct {
+    key: ArcKey,
+    list: ArcList,
+    bytes: u64,
+};
+
 pub const HotPrefixCache = struct {
     entries: std.ArrayList(Entry),
+    arc_ghosts: std.ArrayList(ArcGhost) = .empty,
+    arc_recent_target: u64 = 0,
+    arc_incoming: ?ArcList = null,
     max_entries: u32,
     /// An entry untouched this long is evicted before the workload-fair rule applies.
     stale_after_ms: i64 = 30 * 60 * 1000,
@@ -778,7 +800,7 @@ pub const HotPrefixCache = struct {
     incoming_tip: ?struct { binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig } = null,
     /// Wave 1.B: total KV bytes the cache is allowed to keep resident across
     /// all entries. 0 disables the byte budget (count cap still applies).
-    /// Enforced on `commit`: evict LRU entries (in addition to the count
+    /// Enforced on `commit`: evict resident entries (in addition to the count
     /// cap) until `current_kv_bytes + new_entry_bytes <= max_kv_bytes`.
     max_kv_bytes: u64,
     /// The budget before a revise cut it by more than a quarter, while it stays below three quarters of that: an
@@ -901,6 +923,7 @@ pub const HotPrefixCache = struct {
             freeEntryOwnedState(self.allocator, e);
         }
         self.entries.deinit(self.allocator);
+        self.arc_ghosts.deinit(self.allocator);
         self.session_tips.deinit(self.allocator);
         if (self.session_index) |*index| index.deinit();
         self.dropPendingSnapshots();
@@ -2076,6 +2099,7 @@ pub const HotPrefixCache = struct {
             }
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
+            e.arc_list = .frequent;
             // Evicting the entry this request runs on frees nothing while the slot shares it.
             self.last_restored_used = e.last_used;
             return payload.n;
@@ -2102,6 +2126,7 @@ pub const HotPrefixCache = struct {
             }
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
+            if (arcReuse(n, e.tokens.len)) e.arc_list = .frequent;
             self.last_restored_used = e.last_used;
             return n;
         }
@@ -2587,6 +2612,8 @@ pub const HotPrefixCache = struct {
         // invariant cache.offset == matched. The stale KV tail has no matching
         // token id, so the match can never reach into it — discarding it is correct.
         try target_cache.truncate(final_len, s);
+        // A hit on a shared system prompt does not identify a returning conversation.
+        if (arcReuse(effective_matched, e.tokens.len)) e.arc_list = .frequent;
 
         const full_reuse = full_match and effective_matched > 1;
         const matched = if (full_reuse) effective_matched - 1 else effective_matched;
@@ -2764,6 +2791,12 @@ pub const HotPrefixCache = struct {
         };
         // Allocate before removing any donor; OOM leaves the resident history intact.
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        const boundary_key = boundary_mod.id(variantKey(prefix_key, binding.variant), ids, eff_media, has_tools, quant_config);
+        const reused = for (self.entries.items) |*e| {
+            if (e.cache_key == cache_key and moduleRungOf(e, binding, ids, eff_media, has_tools, quant_config)) break true;
+        } else false;
+        if (!over and tail_from == 0) self.arc_incoming = self.arcReadmit(.{ .boundary = boundary_key, .workload = cache_key, .module = true });
+        defer self.arc_incoming = null;
         self.supersedeModuleRungs(binding, ids, eff_media, has_tools, quant_config, session, tail_from, boundary_seq);
         self.dropSupersededTails(binding, ids, has_tools, quant_config, session, tail_from, boundary_seq);
         const room = blk: {
@@ -2776,7 +2809,6 @@ pub const HotPrefixCache = struct {
             self.logModuleDecline(ids.len, aux_bytes, if (tail_from > 0) "a decode-end checkpoint takes no prompt boundary's room" else "no entry could be evicted for it");
             return .declined;
         }
-        const boundary_key = boundary_mod.id(variantKey(prefix_key, binding.variant), ids, eff_media, has_tools, quant_config);
         // Replacement gets a new ID so an earlier selection cannot consume a different checkpoint.
         self.entries.appendAssumeCapacity(.{
             .tokens = keys[0],
@@ -2785,6 +2817,7 @@ pub const HotPrefixCache = struct {
             .quant_config = quant_config,
             .cache_key = cache_key,
             .boundary = boundary_key,
+            .arc_list = if (reused or self.arc_incoming != null) .frequent else .recent,
             .id = self.bumpCounter(),
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
@@ -2991,8 +3024,8 @@ pub const HotPrefixCache = struct {
     /// are cancelled one at a time only after non-exporting entries are exhausted.
     fn evictModuleBytesToFit(self: *HotPrefixCache, limit: u64, reason: []const u8, incoming_key: ?u64) bool {
         while (self.residentBytes() > limit) {
-            const idx = self.lruIndexWithFilter(null, incoming_key, true) orelse break;
-            self.evictAtWithCancellation(idx, reason, .memory_pressure);
+            const idx = self.lruIndexWithFilter(null, incoming_key, true, true) orelse break;
+            self.evictCapacityAt(idx, reason, .memory_pressure);
         }
         if (self.residentBytes() > limit) {
             self.cancelPendingModule(&self.finishing_disk, .memory_pressure);
@@ -3001,8 +3034,8 @@ pub const HotPrefixCache = struct {
             self.cancelPendingModule(&self.pending_disk, .memory_pressure);
         }
         while (self.residentBytes() > limit) {
-            const idx = self.lruIndexWithFilter(null, incoming_key, false) orelse return false;
-            self.evictAtWithCancellation(idx, reason, .memory_pressure);
+            const idx = self.lruIndexWithFilter(null, incoming_key, false, true) orelse return false;
+            self.evictCapacityAt(idx, reason, .memory_pressure);
         }
         return true;
     }
@@ -3611,6 +3644,7 @@ pub const HotPrefixCache = struct {
             // Restore by move: the replacement the checkout promised; the entry is whole again.
             e.checked_out_by = null;
             e.checkout_donated = false;
+            e.arc_list = .frequent;
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
             e.disk_dirty = self.disk != null;
@@ -3640,6 +3674,12 @@ pub const HotPrefixCache = struct {
             return .{ .ok = eff_tokens.len };
         }
 
+        if (self.arc_ghosts.items.len > 0) self.arc_incoming = self.arcReadmit(.{
+            .boundary = boundary_mod.id(0, eff_tokens, eff_media, has_tools, quant_config),
+            .workload = cache_key,
+            .module = false,
+        });
+        defer self.arc_incoming = null;
         while (self.entries.items.len >= self.max_entries) {
             if (!self.evictOneLruProgress("count cap", cache_key)) break;
         }
@@ -3660,6 +3700,7 @@ pub const HotPrefixCache = struct {
         }
         self.entries.append(self.allocator, .{
             .tokens = tokens_owned,
+            .arc_list = if (self.arc_incoming != null) .frequent else .recent,
             .has_tools = has_tools,
             .media = media_owned,
             .cache_key = cache_key,
@@ -4171,11 +4212,16 @@ pub const HotPrefixCache = struct {
         if (e.module != null or e.media.len != 0) return false;
         const chunk: usize = if (self.disk) |d| d.chunk_tokens else return false;
         for (self.entries.items) |*o| {
-            if (o == e or o.module != null or o.has_tools != e.has_tools or o.last_used < e.last_used) continue;
-            if (o.tokens.len < e.tokens.len) continue;
-            if ((std.mem.indexOfDiff(u32, o.tokens, e.tokens) orelse e.tokens.len) + chunk > e.tokens.len) return true;
+            if (nativeSupersedes(o, e, chunk)) return true;
         }
         return false;
+    }
+
+    fn nativeSupersedes(newer: *const Entry, older: *const Entry, chunk: usize) bool {
+        if (newer == older or newer.module != null or newer.has_tools != older.has_tools) return false;
+        if (newer.last_used < older.last_used or newer.tokens.len < older.tokens.len) return false;
+        const shared = std.mem.indexOfDiff(u32, newer.tokens, older.tokens) orelse older.tokens.len;
+        return shared + chunk > older.tokens.len;
     }
 
     /// A native record still inside its quiet period: the conversation's next turn would supersede it.
@@ -4594,7 +4640,9 @@ pub const HotPrefixCache = struct {
         const shrank = budgetShrinks(self.max_kv_bytes, max_kv_bytes);
         if (shrank and self.squeezed_from == 0) self.squeezed_from = self.max_kv_bytes;
         if (max_kv_bytes == 0 or max_kv_bytes >= self.squeezed_from / 4 * 3) self.squeezed_from = 0;
+        if ((self.max_kv_bytes == 0) != (max_kv_bytes == 0)) self.arc_recent_target = 0;
         self.max_kv_bytes = max_kv_bytes;
+        self.arc_recent_target = @min(self.arc_recent_target, self.arcCapacity());
         if (!shrank) return;
         _ = self.evictModuleBytesToFit(max_kv_bytes, "budget revised", null);
         self.shedCheckpointsToFit();
@@ -4622,7 +4670,7 @@ pub const HotPrefixCache = struct {
                 protect = null;
                 continue;
             };
-            self.evictAt(idx, "byte budget, before the commit copy");
+            self.evictCapacityAt(idx, "byte budget, before the commit copy", null);
         }
         const kept = target orelse return null;
         for (self.entries.items, 0..) |*e, i| {
@@ -4633,7 +4681,7 @@ pub const HotPrefixCache = struct {
 
     fn evictOneLru(self: *HotPrefixCache, reason: []const u8, incoming_key: ?u64) void {
         const idx = self.lruIndexExcluding(null, incoming_key) orelse return;
-        self.evictAt(idx, reason);
+        self.evictCapacityAt(idx, reason, null);
     }
 
     /// False when nothing was evictable (every survivor is checked out) — the termination
@@ -4666,6 +4714,51 @@ pub const HotPrefixCache = struct {
     pub fn dropQsaGapEntry(slot_cache: ?*HotPrefixCache) bool {
         if (slot_cache) |hc| return hc.dropLastRestored();
         return false;
+    }
+
+    fn arcCapacity(self: *const HotPrefixCache) u64 {
+        return if (self.max_kv_bytes == 0) self.max_entries else self.max_kv_bytes;
+    }
+
+    fn arcCost(self: *const HotPrefixCache, bytes: u64) u64 {
+        return if (self.max_kv_bytes == 0) 1 else @max(1, bytes);
+    }
+
+    fn arcReadmit(self: *HotPrefixCache, key: ArcKey) ?ArcList {
+        var counts = [_]u64{ 0, 0 };
+        var hit: ?usize = null;
+        for (self.arc_ghosts.items, 0..) |ghost, i| {
+            counts[@backingInt(ghost.list)] += 1;
+            if (std.meta.eql(ghost.key, key)) hit = i;
+        }
+        const ghost = self.arc_ghosts.orderedRemove(hit orelse return null);
+        const list = @backingInt(ghost.list);
+        const step = self.arcCost(ghost.bytes) *| @max(1, counts[1 - list] / counts[list]);
+        self.arc_recent_target = switch (ghost.list) {
+            .recent => @min(self.arcCapacity(), self.arc_recent_target +| step),
+            .frequent => self.arc_recent_target -| step,
+        };
+        return ghost.list;
+    }
+
+    fn evictCapacityAt(self: *HotPrefixCache, idx: usize, reason: []const u8, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
+        if (!self.ssd_first and self.max_entries > 0) self.recordArcGhost(&self.entries.items[idx]);
+        self.evictAtWithCancellation(idx, reason, cancellation);
+    }
+
+    fn recordArcGhost(self: *HotPrefixCache, e: *const Entry) void {
+        const key: ArcKey = .{
+            .boundary = if (e.module != null) e.boundary else boundary_mod.id(0, e.tokens, e.media, e.has_tools, e.quant_config),
+            .workload = e.cache_key,
+            .module = e.module != null,
+        };
+        for (self.arc_ghosts.items, 0..) |ghost, i| {
+            if (!std.meta.eql(ghost.key, key)) continue;
+            _ = self.arc_ghosts.orderedRemove(i);
+            break;
+        }
+        while (self.arc_ghosts.items.len >= self.max_entries) _ = self.arc_ghosts.orderedRemove(0);
+        self.arc_ghosts.append(self.allocator, .{ .key = key, .list = e.arc_list, .bytes = e.kv_bytes }) catch {};
     }
 
     fn evictAt(self: *HotPrefixCache, lru_idx: usize, reason: []const u8) void {
@@ -4941,7 +5034,8 @@ pub const HotPrefixCache = struct {
             self.cancelPendingModule(&self.pending_disk, .memory_pressure);
             return true;
         };
-        const idx = self.lruIndexExcluding(protect, null) orelse return false;
+        const idx = self.lruIndexWithFilter(protect, null, true, false) orelse
+            self.lruIndexWithFilter(protect, null, false, false) orelse return false;
         self.evictAtWithCancellation(idx, "admitting a long prefill", .memory_pressure);
         return true;
     }
@@ -4949,8 +5043,8 @@ pub const HotPrefixCache = struct {
     /// Least-recently-used entry index, preferring non-exporting entries before
     /// falling back to entries with an active SSD module export.
     fn lruIndexExcluding(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64) ?usize {
-        return self.lruIndexWithFilter(protect, incoming_key, true) orelse
-            self.lruIndexWithFilter(protect, incoming_key, false);
+        return self.lruIndexWithFilter(protect, incoming_key, true, true) orelse
+            self.lruIndexWithFilter(protect, incoming_key, false, true);
     }
 
     /// Least-recently-used entry index, skipping the one whose `last_used` equals `protect`,
@@ -4960,7 +5054,7 @@ pub const HotPrefixCache = struct {
     /// (`incoming_key` counts as one more) are candidates, so a sweep evicts its own
     /// documents before another workload's conversation. One key = plain LRU. An entry idle past
     /// `stale_after_ms` goes first: a finished session's lone entry must not shield itself forever.
-    fn lruIndexWithFilter(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool) ?usize {
+    fn lruIndexWithFilter(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool, allow_arc: bool) ?usize {
         var best: ?usize = null;
         var best_used: u64 = std.math.maxInt(u64);
         var max_count: usize = 0;
@@ -4990,7 +5084,11 @@ pub const HotPrefixCache = struct {
             }
         }
         if (best != null) return best;
+        const use_arc = allow_arc and !self.ssd_first;
+        var recent: u64 = 0;
+        var arc_best = [_]?usize{ null, null };
         for (self.entries.items, 0..) |*e, i| {
+            if (use_arc and e.arc_list == .recent) recent +|= self.arcCost(e.kv_bytes);
             // Held by a live slot that owns its buffers: evicting it frees nothing.
             if (e.checked_out_by != null) continue;
             if (skip_exporting and self.entryExportOwed(e)) continue;
@@ -5006,13 +5104,42 @@ pub const HotPrefixCache = struct {
                 }
                 count += 1;
             }
-            if (count > max_count or (count == max_count and e.last_used < best_used)) {
+            if (count < max_count) continue;
+            if (count > max_count) arc_best = .{ null, null };
+            if (count > max_count or e.last_used < best_used) {
                 max_count = count;
                 best_used = e.last_used;
                 best = i;
             }
+            if (!use_arc or self.evictionOwesDisk(e)) continue;
+            const candidate = &arc_best[@backingInt(e.arc_list)];
+            if (candidate.* == null or e.last_used < self.entries.items[candidate.*.?].last_used) candidate.* = i;
         }
-        return best;
+        const lru = best orelse return null;
+        if (!use_arc or self.evictionOwesDisk(&self.entries.items[lru])) return lru;
+        const prefer_recent = recent > self.arc_recent_target or
+            (recent == self.arc_recent_target and self.arc_incoming == .frequent);
+        const preferred: ArcList = if (prefer_recent) .recent else .frequent;
+        const arc = arc_best[@backingInt(preferred)] orelse return lru;
+        if (arc == lru) return lru;
+        if (self.evictionUncoversNativeDebt(&self.entries.items[lru]) or
+            self.evictionUncoversNativeDebt(&self.entries.items[arc])) return lru;
+        return arc;
+    }
+
+    fn evictionOwesDisk(self: *const HotPrefixCache, e: *const Entry) bool {
+        return self.disk != null and e.disk_dirty and e.tokens.len >= kv_disk_cache.MIN_PERSIST_TOKENS;
+    }
+
+    // A clean entry can still be the reason another session is skipped by the native quiet flush.
+    fn evictionUncoversNativeDebt(self: *const HotPrefixCache, e: *const Entry) bool {
+        if (self.native_quiet_ms == 0 or e.module != null) return false;
+        const tier = if (self.disk) |*d| d else return false;
+        for (self.entries.items) |*older| {
+            if (older.module != null or older.media.len != 0 or !self.evictionOwesDisk(older)) continue;
+            if (nativeSupersedes(e, older, tier.chunk_tokens)) return true;
+        }
+        return false;
     }
 
     fn logResident(self: *const HotPrefixCache) void {
@@ -5033,6 +5160,8 @@ pub const HotPrefixCache = struct {
         if (self.disk) |*d| d.invalidateAll();
         self.syncModuleLosses();
         self.disk_dirty = false;
+        self.arc_recent_target = 0;
+        self.arc_ghosts.clearRetainingCapacity();
         self.dropPendingSnapshots();
         if (self.entries.items.len == 0) return;
         log.info("  [hot-cache] invalidating all {d} entries: {s}\n", .{ self.entries.items.len, reason });
@@ -13537,6 +13666,164 @@ const ModuleDiskTest = struct {
         hc.disk.?.pollModuleWrites();
     }
 };
+
+fn testArcModuleTrace(budget: u64) !struct { hot_in_ram: bool, written: u64, shutdown_bytes: u64 } {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const dense = kv_quant.KVQuantConfig.dense;
+    const ids = [_][513]u32{ ModuleDiskTest.ids(100), ModuleDiskTest.ids(1000), ModuleDiskTest.ids(2000) };
+    var snaps = [_]ModuleFake.Snap{
+        ModuleDiskTest.snap(&fake, ids[0][0..512]),
+        ModuleDiskTest.snap(&fake, ids[1][0..512]),
+        ModuleDiskTest.snap(&fake, ids[2][0..512]),
+        ModuleDiskTest.snap(&fake, &.{ 10, 11 }),
+        ModuleDiskTest.snap(&fake, &.{ 12, 13 }),
+    };
+    var tips: [3]HotPrefixCache.SessionTip = undefined;
+    var hot_in_ram = false;
+    var written: u64 = 0;
+    var shutdown_bytes: u64 = 0;
+    {
+        var hc = try ModuleDiskTest.init(&tmp, 8);
+        defer hc.deinit();
+        hc.setBudget(budget);
+        _ = try snaps[0].putSession(&hc, binding, &.{}, 1);
+        const first = hc.findModuleMatch(binding, &ids[0], false, &.{}, null, dense) orelse return error.TestExpectedHit;
+        try testing.expectEqual(@as(usize, 512), hc.restoreModule(binding, first.entry_id, 0));
+        _ = try snaps[1].putSession(&hc, binding, &.{}, 2);
+        try ModuleDiskTest.finish(&hc, cpu);
+        try testing.expectEqual(@as(u32, 2), hc.moduleCommittedCount());
+
+        hc.module_quiet_ms = 60_000;
+        written = hc.disk.?.bytes_persisted;
+        _ = try snaps[2].putSession(&hc, binding, &.{}, 3);
+        for (snaps[3..]) |*snap| {
+            _ = try snap.put(&hc, binding, &.{});
+            try testing.expect(budget == 0 or hc.residentBytes() <= budget);
+        }
+        try testing.expectEqual(FlushResult.quiet, hc.flushOwedSlice(cpu));
+        try testing.expectEqual(written, hc.disk.?.bytes_persisted);
+
+        var now: i64 = 0;
+        const tally = shutdownPersist(&.{.{ .hc = &hc, .s = cpu }}, TestStepClock{ .now = &now, .step = 0 }, 1_000_000);
+        try testing.expectEqual(@as(u32, 1), tally.written);
+        shutdown_bytes = tally.bytes;
+        try testing.expectEqual(@as(u64, 0), hc.module_export_losses_total);
+        for (&tips, 1..) |*tip, session| tip.* = hc.sessionTip(session) orelse return error.TestExpectedTip;
+        if (hc.findModuleMatch(binding, &ids[0], false, &.{}, null, dense)) |reused| {
+            hot_in_ram = hc.restoreModule(binding, reused.entry_id, 0) == 512;
+        }
+    }
+
+    var reopened = try ModuleDiskTest.init(&tmp, 8);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(u32, 3), reopened.moduleCommittedCount());
+    for (&tips, 1..) |tip, session| {
+        const restored = reopened.sessionTip(session) orelse return error.TestExpectedTip;
+        try testing.expectEqual(tip.id, restored.id);
+        const record = reopened.disk.?.moduleByBoundary(tip.id, tip.n) orelse return error.TestExpectedRecord;
+        try testing.expectEqualSlices(u32, ids[session - 1][0..512], record.tokens);
+    }
+    return .{ .hot_in_ram = hot_in_ram, .written = written, .shutdown_bytes = shutdown_bytes };
+}
+
+test "prefix_cache ARC keeps a reused session through a scan and preserves the SSD restart set" {
+    const reference = try testArcModuleTrace(0);
+    const capped = try testArcModuleTrace(120);
+    try testing.expectEqual(reference.written, capped.written);
+    try testing.expectEqual(reference.shutdown_bytes, capped.shutdown_bytes);
+    try testing.expect(capped.hot_in_ram);
+}
+
+test "prefix_cache ARC adapts to recent and frequent entries that return after eviction" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const dense = kv_quant.KVQuantConfig.dense;
+    var cache = HotPrefixCache.init(testing.allocator, 2);
+    const ids = [_][3]u32{ .{ 1, 2, 9 }, .{ 3, 4, 9 }, .{ 5, 6, 9 }, .{ 10, 11, 9 }, .{ 12, 13, 9 } };
+    const trace = [_]usize{ 0, 1, 2, 1, 0, 3, 4 };
+    var snaps: [trace.len]ModuleFake.Snap = undefined;
+    defer cache.deinit();
+    for (trace, &snaps, 0..) |i, *snap, step| {
+        snap.* = ModuleDiskTest.snap(&fake, ids[i][0..2]);
+        _ = try snap.put(&cache, binding, &.{});
+        if (step == 0) {
+            const hit = cache.findModuleMatch(binding, &ids[0], false, &.{}, null, dense) orelse return error.TestExpectedHit;
+            try testing.expectEqual(@as(usize, 2), cache.restoreModule(binding, hit.entry_id, 0));
+        }
+        if (step == 2) try testing.expect(cache.findModuleMatch(binding, &ids[0], false, &.{}, null, dense) != null);
+        if (step == 3) try testing.expect(cache.findModuleMatch(binding, &ids[2], false, &.{}, null, dense) != null);
+        if (step == 4) {
+            try testing.expect(cache.findModuleMatch(binding, &ids[1], false, &.{}, null, dense) != null);
+            try testing.expect(cache.findModuleMatch(binding, &ids[2], false, &.{}, null, dense) == null);
+        }
+        try testing.expect(cache.arc_ghosts.items.len <= 2);
+    }
+    try testing.expect(cache.findModuleMatch(binding, &ids[0], false, &.{}, null, dense) != null);
+    try testing.expect(cache.findModuleMatch(binding, &ids[3], false, &.{}, null, dense) == null);
+}
+
+test "prefix_cache ARC preserves the native quiet flush when a clean entry covers an owed turn" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path: [512]u8 = undefined;
+    const base = path[0..try tmp.dir.realPath(testing.io, &path)];
+
+    const unrelated = testThreeSessions();
+    var covering: [800]u32 = undefined;
+    for (&covering, 0..) |*t, i| t.* = @intCast(400_000 + i);
+    var owed = unrelated[1][0..512].*;
+    @memcpy(owed[0..400], covering[0..400]);
+
+    var source = try KVCache.init(testing.allocator, 1);
+    defer source.deinit();
+    try testFillCache(&source, s, 1, covering.len);
+
+    {
+        var hc = HotPrefixCache.init(testing.allocator, 3);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "arc-native", 0, 128);
+        defer hc.deinit();
+        var restored = try KVCache.init(testing.allocator, 1);
+        defer restored.deinit();
+        var offset: usize = 0;
+
+        _ = try hc.commit(&source, &unrelated[0], false);
+        const reused = try hc.lookupAndRestore(&restored, &offset, null, s, &unrelated[0], false, &.{}, null, null);
+        try testing.expectEqual(@as(usize, 599), reused.matched);
+        hc.flushPendingDisk(s);
+        _ = try hc.commit(&source, &covering, false);
+        hc.flushPendingDisk(s);
+        try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+
+        hc.native_quiet_ms = 60_000;
+        _ = try hc.commit(&source, &owed, false);
+        const partial = try hc.lookupAndRestore(&restored, &offset, null, s, covering[0..500], false, &.{}, null, null);
+        try testing.expectEqual(@as(usize, 499), partial.matched);
+        _ = try hc.commit(&source, &unrelated[2], false);
+
+        var now: i64 = 0;
+        const tally = shutdownPersist(&.{.{ .hc = &hc, .s = s }}, TestStepClock{ .now = &now, .step = 0 }, 1_000_000);
+        try testing.expectEqual(@as(u32, 1), tally.written);
+        try testing.expect(!hc.diskOwed());
+    }
+
+    var reopened = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "arc-native", 0, 128);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(usize, 3), reopened.entryCount());
+    for ([_][]const u32{ &unrelated[0], &covering, &unrelated[2] }) |ids| {
+        try testing.expect(testWholeOnDisk(&reopened, &source, ids));
+    }
+}
 
 test "a module tip is written once it has gone quiet, not after every turn; a shutdown writes it at once" {
     // Bar: the idle flush leaves a tip alone inside its quiet period, lands it after, and a shutdown does not wait.
