@@ -520,6 +520,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
     /// Stop one session's in-flight turn; other sessions keep streaming.
     func stop(sessionId: UUID) {
+        compactionNotices.removeValue(forKey: sessionId)
         guard ledger.activeSessionIds.contains(sessionId) else { return }
         tasks[sessionId]?.cancel()
         tasks[sessionId] = nil
@@ -682,6 +683,81 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     private var contextMeasurements: [UUID: Int] = [:]
     private var contextCalibration: [UUID: Double] = [:]
     private var contextFailures: [UUID: ContextCheckpoint] = [:]
+    @Published private(set) var compactionNotices: [UUID: String] = [:]
+
+    func compact(sessionId: UUID, config: TurnConfig, api: APIClient = APIClient()) {
+        guard composerState(for: sessionId) == .idle else {
+            if compactionNotices[sessionId] == nil {
+                compactionNotices[sessionId] = L10n.text("Wait for the current reply, then run /compact again.")
+            }
+            return
+        }
+        guard server.status == .running, server.chatIsLocal, !appState.useAppleModel else {
+            compactionNotices[sessionId] = L10n.text("Select a running local MLX-Serve model to use /compact.")
+            return
+        }
+        guard let source = session(sessionId)?.messages,
+              let plan = ContextCompaction.plan(source, manual: true) else {
+            compactionNotices[sessionId] = L10n.text("No earlier messages to compact.")
+            return
+        }
+        let token = ledger.begin(session: sessionId)
+        publishTurnState()
+        compactionNotices[sessionId] = L10n.text("Compacting earlier messages…")
+        tasks[sessionId] = Task {
+            var outcome = SidebarActivity.Outcome.finished
+            defer { endTurn(sessionId: sessionId, token: token, outcome: outcome) }
+            await server.ensureDefaultChatModel(selectedModelPath: config.modelPath ?? appState.selectedModelPath)
+            guard !Task.isCancelled else { return }
+            guard server.chatIsLocal, !appState.useAppleModel else {
+                compactionNotices[sessionId] = L10n.text("Select a running local MLX-Serve model to use /compact.")
+                return
+            }
+            let context = AgentEngine.effectiveContextLength(appContextSize: appState.contextSize,
+                                                            modelContextLength: server.chatModelInfo?.contextLength)
+            do {
+                try await summarizeAndSave(api: api, source: source, plan: plan, sessionId: sessionId,
+                                           config: config, context: context, manual: true)
+                guard !Task.isCancelled else { return }
+                compactionNotices[sessionId] = L10n.text("Context compacted. Continue in this chat.")
+            } catch {
+                guard !Task.isCancelled else { return }
+                compactionNotices[sessionId] = L10n.format("Could not compact this chat. %@", error.localizedDescription)
+                outcome = .attention
+            }
+        }
+    }
+
+    /// Recheck the transcript after the model request so an edit or a stopped turn cannot commit a stale summary.
+    private func summarizeAndSave(api: APIClient, source: [ChatMessage], plan: ContextCompaction.Plan, sessionId: UUID,
+                          config: TurnConfig, context: Int, manual: Bool = false) async throws {
+        let raw = ContextCompaction.transcript(source)
+        let digest = ContextCompaction.fingerprint(raw)
+        let marker = try await ContextCompactionRunner.summarize(source: source, boundary: plan.boundary,
+            api: api, port: server.port, model: requestModelId(config), context: context)
+        let index = try checkedSessionIndex(sessionId, digest: digest)
+        let messages = appState.chatSessions[index].messages
+        let insertion: Int
+        if manual {
+            // Leave the last reply available for Continue/Regenerate and keep checkpoint order.
+            let covered = messages.firstIndex { $0.id == raw[plan.boundary].id }!
+            insertion = max(covered, messages.lastIndex { $0.contextCheckpoint != nil } ?? covered) + 1
+        } else {
+            insertion = messages.last?.isStreaming == true ? messages.count - 1 : messages.count
+        }
+        appState.chatSessions[index].messages.insert(marker, at: insertion)
+        contextFailures.removeValue(forKey: sessionId)
+        appState.chatSessions[index].updatedAt = Date()
+        appState.saveChatHistory()
+    }
+
+    private func checkedSessionIndex(_ sessionId: UUID, digest: String) throws -> Int {
+        try Task.checkCancellation()
+        guard let index = appState.chatSessions.firstIndex(where: { $0.id == sessionId }),
+              ContextCompaction.fingerprint(ContextCompaction.transcript(appState.chatSessions[index].messages)) == digest
+        else { throw ContextCompaction.Failure.changedHistory }
+        return index
+    }
 
     private func calibrateContext(_ usage: TokenUsage, sessionId: UUID) {
         if let estimate = contextMeasurements[sessionId], estimate > 0 {
@@ -699,13 +775,6 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             let source = current.messages
             let raw = ContextCompaction.transcript(source)
             let sourceDigest = ContextCompaction.fingerprint(raw)
-            func checkedSessionIndex() throws -> Int {
-                try Task.checkCancellation()
-                guard let index = appState.chatSessions.firstIndex(where: { $0.id == sessionId }),
-                      ContextCompaction.fingerprint(ContextCompaction.transcript(appState.chatSessions[index].messages)) == sourceDigest
-                else { throw ContextCompaction.Failure.changedHistory }
-                return index
-            }
             let messages = ContextCompaction.appendingSummary(to: buildMessages(source), source: source)
             let measurement: Int?
             do {
@@ -714,10 +783,10 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     calibration: contextCalibration[sessionId] ?? 1)
             } catch {
                 if error is CancellationError { throw error }
-                _ = try checkedSessionIndex()
+                _ = try checkedSessionIndex(sessionId, digest: sourceDigest)
                 return messages
             }
-            _ = try checkedSessionIndex()
+            _ = try checkedSessionIndex(sessionId, digest: sourceDigest)
             guard let measured = measurement else {
                 contextMeasurements.removeValue(forKey: sessionId)
                 return messages
@@ -731,30 +800,18 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             let digest = ContextCompaction.fingerprint(Array(raw.prefix(plan.boundary + 1)))
             let boundary = ContextCheckpoint(boundaryID: raw[plan.boundary].id, digest: digest)
             if contextFailures[sessionId] == boundary { return messages }
-            if source.contains(where: {
-                $0.contextCheckpoint?.boundaryID == raw[plan.boundary].id && $0.contextCheckpoint?.digest == digest
-            }) { return messages }
             print("[ContextCompaction] start session=\(sessionId) tokens=\(calibrated) context=\(context)")
-            let marker: ChatMessage
             do {
-                marker = try await ContextCompactionRunner.summarize(source: source, boundary: plan.boundary,
-                    api: api, port: server.port, model: requestModelId(config), context: context)
+                try await summarizeAndSave(api: api, source: source, plan: plan, sessionId: sessionId,
+                                           config: config, context: context)
             } catch {
                 if error is CancellationError { throw error }
-                _ = try checkedSessionIndex()
+                _ = try checkedSessionIndex(sessionId, digest: sourceDigest)
                 contextFailures[sessionId] = boundary
                 print("[ContextCompaction] failed session=\(sessionId) boundary=\(boundary.boundaryID): \(error.localizedDescription) Using existing history; this boundary will not be retried.")
                 return messages
             }
-            let index = try checkedSessionIndex()
-            // Preserve updateLastMessage's streaming target, including Continue.
-            let insertion = appState.chatSessions[index].messages.last?.isStreaming == true
-                ? appState.chatSessions[index].messages.count - 1 : appState.chatSessions[index].messages.count
-            appState.chatSessions[index].messages.insert(marker, at: insertion)
-            contextFailures.removeValue(forKey: sessionId)
-            appState.chatSessions[index].updatedAt = Date()
-            appState.saveChatHistory()
-            print("[ContextCompaction] committed session=\(sessionId) boundary=\(marker.contextCheckpoint!.boundaryID)")
+            print("[ContextCompaction] committed session=\(sessionId) boundary=\(boundary.boundaryID)")
         }
         try Task.checkCancellation()
         guard let current = session(sessionId) else { throw CancellationError() }

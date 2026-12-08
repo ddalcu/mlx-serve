@@ -3104,3 +3104,10 @@
 "Intelligence: %lld" = "智能：%lld";
 "Speed: %lld" = "速度：%lld";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "由外部插件提供的决策模型。它不是聊天模型：它针对状态回答带类型的问题，并给出校准后的概率。";
+"Summarize earlier messages in this chat" = "总结此聊天中的早期消息";
+"Wait for the current reply, then run /compact again." = "请等待当前回复结束，然后再次输入 /compact。";
+"Select a running local MLX-Serve model to use /compact." = "请选择正在运行的本地 MLX-Serve 模型以使用 /compact。";
+"No earlier messages to compact." = "没有可压缩的早期消息。";
+"Compacting earlier messages…" = "正在压缩早期消息…";
+"Context compacted. Continue in this chat." = "上下文已压缩。请在此聊天中继续。";
+"Could not compact this chat. %@" = "无法压缩此聊天。%@";

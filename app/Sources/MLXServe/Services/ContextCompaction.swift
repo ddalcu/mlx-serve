@@ -65,15 +65,15 @@ enum ContextCompaction {
         return raw
     }
 
-    static func plan(_ source: [ChatMessage]) -> Plan? {
-        // The caller passes the complete transcript. Retain at least twelve
-        // semantic messages; display-only cards must not consume the tail.
+    static func plan(_ source: [ChatMessage], manual: Bool = false) -> Plan? {
+        // A manual request may keep a shorter tail. Keep tool rounds intact in both modes.
         let raw = transcript(source)
         let meaningful = raw.indices.filter {
             !raw[$0].isAgentSummary && !raw[$0].isStreaming && isSummarizable(raw[$0])
         }
-        guard meaningful.count > 14 else { return nil }
-        var cut = meaningful[meaningful.count - 12]
+        let retained = manual ? 2 : 12
+        guard meaningful.count >= retained + (manual ? 1 : 3) else { return nil }
+        var cut = meaningful[meaningful.count - retained]
         // A result and all sibling results stay with their initiating call.
         var moved = true
         while moved {
@@ -84,6 +84,14 @@ enum ContextCompaction {
             }
         }
         guard cut > 0 else { return nil }
+        // An automatic pass after /compact can propose an older boundary.
+        // Only advance a valid checkpoint, including on repeated manual requests.
+        for marker in source.reversed() {
+            guard let checkpoint = marker.contextCheckpoint,
+                  let i = raw.firstIndex(where: { $0.id == checkpoint.boundaryID }),
+                  i >= cut - 1 else { continue }
+            if fingerprint(Array(raw.prefix(i + 1))) == checkpoint.digest { return nil }
+        }
         return Plan(boundary: cut - 1)
     }
 

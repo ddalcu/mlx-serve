@@ -13,6 +13,11 @@ struct SkillSummary: Identifiable, Equatable {
 /// and what accepting one does to the field. The view owns only selection and
 /// drawing, so the rules are testable without a window.
 enum SlashCommands {
+    static let compact = SkillSummary(name: "compact", description: "Summarize earlier messages in this chat")
+
+    static func isCompactCommand(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/" + compact.name
+    }
 
     /// The name fragment being typed, or nil when the menu must not open.
     /// Leading "/" only (`src/main.zig` is a path, not a command), and the

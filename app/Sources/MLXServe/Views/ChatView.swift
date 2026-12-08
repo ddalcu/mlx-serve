@@ -2120,8 +2120,10 @@ struct ChatDetailView: View {
     /// stat-ed on read, and this property is evaluated on every body pass
     /// (including ~10 Hz while a reply streams).
     private var slashMatches: [SkillSummary] {
-        guard !slashDismissed, let q = SlashCommands.query(in: inputText) else { return [] }
-        return SlashCommands.matches(query: q, in: AgentPrompt.skillManager.summaries)
+        guard !slashDismissed, let q = SlashCommands.query(in: inputText),
+              !SlashCommands.isCompactCommand(inputText) else { return [] }
+        let skills = AgentPrompt.skillManager.summaries.filter { $0.name.lowercased() != SlashCommands.compact.name }
+        return SlashCommands.matches(query: q, in: [SlashCommands.compact] + skills)
     }
 
     /// Up/Down/Return/Tab/Escape while the menu is open. Returns false when
@@ -2898,6 +2900,10 @@ struct ChatDetailView: View {
 
                 // The chat model loading: what it is doing and how long is left.
                 ModelLoadProgressRow(chatTargetOnly: true)
+
+                if let notice = chatEngine.compactionNotices[sessionId] {
+                    Text(verbatim: notice).font(.app(.caption)).foregroundStyle(.secondary)
+                }
 
                 // One rounded container, two rows: the input on top with the
                 // full width of the column, its controls beneath — inside the
@@ -3956,6 +3962,13 @@ struct ChatDetailView: View {
         // a Mac-typed turn (the composer is already replaced by a view-only bar;
         // this is belt-and-suspenders for any other trigger path).
         if session?.isExternalBridge == true { return }
+
+        if SlashCommands.isCompactCommand(inputText) {
+            chatEngine.compact(sessionId: sessionId, config: buildTurnConfig())
+            composerWalk = .idle
+            inputText = ""
+            return
+        }
 
         // A busy chat takes the text as a steering note for the agent's next
         // step (`SteeringNotes`); the row above the composer shows it until

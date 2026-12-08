@@ -7,6 +7,56 @@ import SwiftUI
 @MainActor
 @Suite(.serialized)
 struct ContextCompactionTests {
+    @Test func manualCommandCompactsBelowThresholdAndOnlyOnce() throws {
+        #expect(SlashCommands.isCompactCommand("/compact "))
+        #expect(!SlashCommands.isCompactCommand("/compact explain this"))
+        #expect(!SlashCommands.isCompactCommand("Use /compact"))
+        var source = (0..<20).map { ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant, content: "fact \($0)") }
+        let boundary = try #require(ContextCompaction.plan(source, manual: true)).boundary
+        #expect(boundary == 17)
+        source.insert(ContextCompaction.checkpoint(summary: "saved facts", source: source, boundary: boundary),
+                      at: boundary + 1)
+        #expect(ContextCompaction.plan(source, manual: true) == nil)
+        #expect(ContextCompaction.plan(source) == nil)
+        #expect(ContextCompaction.activeMessages(source).suffix(2).map(\.content) == ["fact 18", "fact 19"])
+        let short = Array(source.prefix(4))
+        #expect(ContextCompaction.plan(short) == nil)
+        #expect(ContextCompaction.plan(short, manual: true)?.boundary == 1)
+    }
+
+    @Test func manualCompactionSavesInTheSameSessionAndRecoversFromFailure() async throws {
+        guard NSHomeDirectory().contains("mlx-compaction-test-home") else { return }
+        _ = NSApplication.shared
+        let state = AppState(startServerAtLaunch: false)
+        state.server.status = .running
+        state.useAppleModel = false
+        state.selectedModelPath = ""
+        var chat = ChatSession(title: "manual compaction")
+        chat.messages = (0..<6).map { ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant, content: "fact \($0)") }
+        state.chatSessions.append(chat)
+        let config = ChatTurnEngine.TurnConfig(agentMode: false, mcpMode: false, enableThinking: false,
+                                               voiceStyle: false, workingDirectory: nil)
+        let api = CountingStub()
+        var requests = 0
+        api.onSummary = { requests += 1 }
+        for pass in 0..<3 {
+            api.summaryEvents = pass == 0 ? [.truncated(.maxTokens), .done] : [.content("saved facts"), .done]
+            state.chatEngine.compact(sessionId: chat.id, config: config, api: api)
+            while state.chatEngine.activeTurnSessionIds.contains(chat.id) { await Task.yield() }
+            let saved = try #require(state.chatSessions.first { $0.id == chat.id })
+            #expect(ContextCompaction.transcript(saved.messages) == chat.messages)
+            #expect(saved.messages.last?.id == chat.messages.last?.id)
+            #expect(saved.messages.filter { $0.contextCheckpoint != nil }.count == (pass == 0 ? 0 : 1))
+            #expect(requests == min(pass + 1, 2))
+            #expect(api.inputs.isEmpty)
+        }
+        let restored = try ChatStore(path: ChatStore.defaultPath, legacyHistoryPath: nil, legacySidebar: nil).load()
+        let saved = try #require(restored.first { $0.id == chat.id })
+        let active = ContextCompaction.activeMessages(saved.messages)
+        #expect(active.first?.content.contains("saved facts") == true)
+        #expect(active.dropFirst().map(\.id) == chat.messages.suffix(2).map(\.id))
+    }
+
     private final class SummaryStub: APIClient {
         let events: [SSEEvent]
         let failure: Bool

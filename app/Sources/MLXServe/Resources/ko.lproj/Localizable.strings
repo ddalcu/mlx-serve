@@ -2518,3 +2518,11 @@
 "Speed: %lld" = "속도: %lld";
 "Quick Create" = "빠른 창작";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "외부 플러그인이 제공하는 의사결정 모델입니다. 채팅 모델이 아니며, 상태에 대한 유형이 지정된 질문에 보정된 확률과 함께 답합니다.";
+"Summarize earlier messages in this chat" = "이 채팅의 이전 메시지 요약";
+"Wait for the current reply, then run /compact again." = "현재 응답이 끝나면 /compact를 다시 입력하세요.";
+"Select a running local MLX-Serve model to use /compact." = "/compact를 사용하려면 실행 중인 로컬 MLX-Serve 모델을 선택하세요.";
+"No earlier messages to compact." = "새로 압축할 이전 메시지가 없습니다.";
+"Compacting earlier messages…" = "이전 메시지를 압축하는 중…";
+"Context compacted. Continue in this chat." = "대화가 압축되었습니다. 이 채팅에서 계속하세요.";
+"Could not compact this chat. %@" = "대화를 압축할 수 없습니다. %@";
+"Context summary" = "대화 요약";
