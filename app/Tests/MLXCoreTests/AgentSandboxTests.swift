@@ -279,6 +279,35 @@ final class AgentSandboxTests: XCTestCase {
         await fulfillment(of: [shutdownRan], timeout: 5)
     }
 
+    func testTeardownIfUnpinnedIgnoresHostBackgroundProcesses() async {
+        let sandbox = AgentSandbox.shared
+        sandbox._testInstallGuest(VzGuest())
+        defer { sandbox.teardown() }
+
+        let registry = await MainActor.run { ProcessRegistry(sandbox: sandbox) }
+        let hostHandle = await MainActor.run {
+            registry.start(command: "sleep 30", workingDirectory: nil, sessionId: nil).handle
+        }
+        defer { Task { @MainActor in registry.kill(handle: hostHandle) } }
+
+        let shutdownWhileAlive = expectation(description: "teardown ran with live host process")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            shutdownWhileAlive.fulfill()
+        })
+        XCTAssertFalse(sandbox._testHasGuest)
+        await fulfillment(of: [shutdownWhileAlive], timeout: 5)
+
+        sandbox._testInstallGuest(VzGuest())
+        await MainActor.run { registry.kill(handle: hostHandle) }
+
+        let shutdownAfterKill = expectation(description: "teardown ran after host process killed")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            shutdownAfterKill.fulfill()
+        })
+        XCTAssertFalse(sandbox._testHasGuest)
+        await fulfillment(of: [shutdownAfterKill], timeout: 5)
+    }
+
     // MARK: re-pull must not delete the rootfs under a still-stopping VM
 
     func testRepullStopsTheGuestBeforeDeletingTheImageCache() {

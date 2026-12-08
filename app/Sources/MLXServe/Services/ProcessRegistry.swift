@@ -247,7 +247,6 @@ final class ProcessRegistry: ObservableObject {
             managed.status = .exited(-1)
         }
         processes.append(managed)
-        sandboxPins.pin(handle: handle)
         return managed
     }
 
@@ -277,7 +276,6 @@ final class ProcessRegistry: ObservableObject {
             managed.status = .exited(process.terminationStatus)
         }
         processes.append(managed)
-        sandboxPins.pin(handle: handle)
         return managed
     }
 
