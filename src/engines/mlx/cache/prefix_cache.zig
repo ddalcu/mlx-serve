@@ -1864,11 +1864,7 @@ pub const HotPrefixCache = struct {
     fn covers(e: *const Entry, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig) bool {
         if (e.checked_out_by != null) return false;
         const m = e.module orelse return false;
-        if (!ModuleBinding.same(m.binding, binding) or e.has_tools != has_tools) return false;
-        if (!std.meta.eql(e.quant_config, quant_config) or e.tokens.len < ids.len) return false;
-        if (mediaSharedBound(e.media, media) < ids.len) return false;
-        if (ids.len > 0 and e.tokens[ids.len - 1] != ids[ids.len - 1]) return false;
-        return std.mem.eql(u32, e.tokens[0..ids.len], ids);
+        return tokensCoveredBy(binding, ids, media, has_tools, quant_config, m.binding, e.tokens, e.media, e.has_tools, e.quant_config);
     }
 
     /// A covered import has a result. Its sequence is nonzero only when this call gave the session a new tip.
@@ -1956,16 +1952,31 @@ pub const HotPrefixCache = struct {
         return false;
     }
 
+    /// If `ids` is `session`'s exact current tip on SSD (not in RAM), returns that tip's nonzero sequence.
+    pub fn ssdCurrentTipSeq(
+        self: *HotPrefixCache,
+        session: u64,
+        binding: ModuleBinding,
+        ids: []const u32,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+    ) ?u64 {
+        const tip = self.sessionTip(session) orelse return null;
+        if (tip.seq == 0 or tip.n != ids.len or tip.variant != binding.variant) return null;
+        if (self.ramHitOfTip(tip, session) != null) return null;
+        const disk = if (self.disk) |*d| d else return null;
+        const cur = disk.moduleByBoundaryNow(tip.id, tip.n) orelse return null;
+        const eff_media = spansBelow(media, ids.len);
+        if (!tokensCoveredBy(binding, ids, eff_media, has_tools, quant_config, binding, cur.tokens, cur.media, cur.has_tools, cur.quant)) return null;
+        return tip.seq;
+    }
+
     fn sessionCoversBoundary(self: *HotPrefixCache, session: u64, e: *const Entry) bool {
         const tip = self.sessionTip(session) orelse return false;
         if (tip.id == e.boundary) return true;
         if (tip.n <= e.tokens.len or tip.variant != e.module.?.binding.variant) return false;
-        if (self.ramHitOfTip(tip, session)) |newer| {
-            return moduleRungOf(e, newer.payload.binding, newer.tokens, newer.media, newer.has_tools, newer.quant_config);
-        }
-        const disk = if (self.disk) |*d| d else return false;
-        const newer = disk.moduleByBoundaryNow(tip.id, tip.n) orelse return false;
-        return moduleRungOf(e, e.module.?.binding, newer.tokens, newer.media, newer.has_tools, newer.quant);
+        return self.sessionCoversTokens(session, e.module.?.binding, e.tokens, e.media, e.has_tools, e.quant_config);
     }
 
     pub fn exactModuleBoundary(
@@ -2720,7 +2731,7 @@ pub const HotPrefixCache = struct {
         };
         // Allocate before removing any donor; OOM leaves the resident history intact.
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
-        self.supersedeModuleRungs(binding, ids, eff_media, has_tools, quant_config, tail_from == 0, session);
+        self.supersedeModuleRungs(binding, ids, eff_media, has_tools, quant_config, session, tail_from, boundary_seq);
         self.dropSupersededTails(binding, ids, has_tools, quant_config, session, tail_from, boundary_seq);
         const room = blk: {
             self.incoming_tip = .{ .binding = binding, .ids = ids, .media = eff_media, .has_tools = has_tools, .quant_config = quant_config };
@@ -2859,7 +2870,8 @@ pub const HotPrefixCache = struct {
     /// same length is the same checkpoint and is replaced. Past `MODULE_RUNGS_KEPT` rungs the
     /// ladder is thinned by `ladderVictim`. A rung another session's tip names is no rung of this commit's: it is
     /// neither cancelled nor thinned, since that session may still export it.
-    fn supersedeModuleRungs(self: *HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, owed: bool, session: u64) void {
+    fn supersedeModuleRungs(self: *HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, session: u64, tail_from: usize, boundary_seq: u64) void {
+        const owed = tail_from == 0;
         // Only a conversation's latest state is owed to the SSD: what this commit extends or replaces is not written.
         if (owed) for (self.entries.items) |*e| {
             const m = e.module orelse continue;
@@ -2873,6 +2885,8 @@ pub const HotPrefixCache = struct {
             i -= 1;
             const e = &self.entries.items[i];
             if (e.tokens.len != ids.len) continue;
+            const m = e.module orelse continue;
+            if (m.tail_from > 0 and (m.session != session or (tail_from > 0 and boundary_seq < m.boundary_seq))) continue;
             if (moduleRungOf(e, binding, ids, media, has_tools, quant_config)) self.evictAt(i, "module checkpoint replaced");
         }
         // A decode-end entry leaves the ladder as its prompt boundary's commit thinned it.
@@ -15317,6 +15331,19 @@ test "HotPrefixCache module: dropSupersededTails is scoped to session and newer 
 
     var late_77: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 7 }, .key = 22 };
     _ = try cache.commitModuleTail(binding, &late_77, late_77.ids, late_77.key, &.{}, false, dense, 0, 77, 5, seq_77);
+    try testing.expectEqual(@as(usize, 0), tail_77_2.frees);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 8 }, cache.ramTailOfTip(cache.sessionTip(77).?, 77).?.tokens);
+
+    // Identical generated tokens across sessions or out-of-order seqs must not evict via same-length replacement.
+    var b_79: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var tail_79_same: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 8 }, .key = 23 };
+    const seq_79 = (try b_79.putSession(&cache, binding, &.{}, 79)).ok.seq;
+    _ = try cache.commitModuleTail(binding, &tail_79_same, tail_79_same.ids, tail_79_same.key, &.{}, false, dense, 0, 79, 5, seq_79);
+    try testing.expectEqual(@as(usize, 0), tail_77_2.frees);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 8 }, cache.ramTailOfTip(cache.sessionTip(77).?, 77).?.tokens);
+
+    var late_77_same: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 8 }, .key = 23 };
+    _ = try cache.commitModuleTail(binding, &late_77_same, late_77_same.ids, late_77_same.key, &.{}, false, dense, 0, 77, 5, seq_77);
     try testing.expectEqual(@as(usize, 0), tail_77_2.frees);
     try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 8 }, cache.ramTailOfTip(cache.sessionTip(77).?, 77).?.tokens);
 }

@@ -722,6 +722,7 @@ fn importEnvelope(
     var binding = model_binding.?;
     binding.variant = env.variant;
 
+    var restore_ssd_tip_seq: ?u64 = null;
     if (member == .tail) {
         if (hc.exactModuleBoundary(binding, env.ids, env.media, env.has_tools, env.quant_config) != null or
             hc.hasSessionTail(env.session, member.tail.boundary.commit.seq))
@@ -734,15 +735,21 @@ fn importEnvelope(
             boundary_commit = claim;
             return .{ .ok = stats };
         }
-        if (member == .boundary and claim.entry_id != 0) {
-            if (hc.sessionTipSeqForEntry(env.session, claim.entry_id)) |tip_seq| {
-                if (!hc.hasSessionTail(env.session, tip_seq)) {
-                    boundary_commit = .{ .n = claim.n, .entry_id = claim.entry_id, .seq = tip_seq };
+        if (member == .boundary) {
+            if (claim.entry_id != 0) {
+                if (hc.sessionTipSeqForEntry(env.session, claim.entry_id)) |tip_seq| {
+                    if (!hc.hasSessionTail(env.session, tip_seq)) {
+                        boundary_commit = .{ .n = claim.n, .entry_id = claim.entry_id, .seq = tip_seq };
+                    }
                 }
+            } else if (hc.ssdCurrentTipSeq(env.session, binding, env.ids, env.media, env.has_tools, env.quant_config)) |tip_seq| {
+                if (!hc.hasSessionTail(env.session, tip_seq)) restore_ssd_tip_seq = tip_seq;
             }
         }
-        logRefusal(.stale, env.ids.len);
-        return .{ .refused = .stale };
+        if (restore_ssd_tip_seq == null) {
+            logRefusal(.stale, env.ids.len);
+            return .{ .refused = .stale };
+        }
     }
 
     var plan: plugin_abi.AuxImportPlan = .{};
@@ -823,7 +830,7 @@ fn importEnvelope(
         env.has_tools,
         env.quant_config,
         env.cache_key,
-        env.session,
+        if (restore_ssd_tip_seq != null) 0 else env.session,
         if (member == .tail) member.tail.from else 0,
         if (member == .tail) member.tail.boundary.commit.seq else 0,
     ) catch |err| {
@@ -835,7 +842,13 @@ fn importEnvelope(
 
     switch (committed) {
         .ok => |c| {
-            if (member == .boundary and c.seq != 0) boundary_commit = c;
+            if (member == .boundary) {
+                if (restore_ssd_tip_seq) |tip_seq| {
+                    boundary_commit = .{ .n = c.n, .entry_id = c.entry_id, .seq = tip_seq };
+                } else if (c.seq != 0) {
+                    boundary_commit = c;
+                }
+            }
             stats.n = c.n;
             stats.admit_ms = @intCast(@max(@divTrunc(t_admit - t_decode, 1000), 0));
             stats.import_ms = @intCast(@max(@divTrunc(t_import - t_admit, 1000), 0));
@@ -1015,10 +1028,6 @@ const PeerBundleTest = struct {
             out.* = keyOf(ids.slice());
             return .ok;
         }
-        fn importPlan(_: *anyopaque, _: plugin_abi.Str, out: *u64) callconv(.c) plugin_abi.Verdict {
-            out.* = 64;
-            return .ok;
-        }
         fn importPlanDetails(m: *anyopaque, header: plugin_abi.Str, out: *plugin_abi.AuxImportPlan) callconv(.c) plugin_abi.Verdict {
             const self = get(m);
             out.* = .{
@@ -1027,8 +1036,23 @@ const PeerBundleTest = struct {
             };
             return .ok;
         }
-        fn exportArrays(_: *anyopaque, _: plugin_abi.Handle, _: *plugin_abi.AuxExport) callconv(.c) plugin_abi.Verdict {
-            return plugin_abi.Verdict.refuse(.unsupported, "unused");
+        fn exportArrays(_: *anyopaque, _: plugin_abi.Handle, out: *plugin_abi.AuxExport) callconv(.c) plugin_abi.Verdict {
+            if (out.tensor_cap < 1 or out.names_cap < 1 or out.header_cap < 4)
+                return plugin_abi.Verdict.refuse(.unsupported, "short");
+            out.names.?[0] = 's';
+            @memcpy(out.header.?[0..4], "base");
+            const cpu = mlx.weightLoadStream();
+            defer _ = mlx.mlx_stream_free(cpu);
+            const scalar = mlx.mlx_array_new_float(1.0);
+            defer _ = mlx.mlx_array_free(scalar);
+            var arr = mlx.mlx_array_new();
+            const shape = [_]c_int{1};
+            _ = mlx.mlx_full(&arr, &shape, 1, scalar, .float32, cpu);
+            out.tensors.?[0] = .{ .name = .of(out.names.?[0..1]), .array = .{ .ctx = arr.ctx } };
+            out.tensor_len = 1;
+            out.names_len = 1;
+            out.header_len = 4;
+            return .ok;
         }
         fn importArrays(m: *anyopaque, ids: plugin_abi.Span(u32), _: plugin_abi.Str, _: plugin_abi.Span(plugin_abi.AuxTensor), out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
             const self = get(m);
@@ -1044,34 +1068,22 @@ const PeerBundleTest = struct {
             out.* = s;
             return .ok;
         }
-        fn noRestore(_: *anyopaque, _: u32, _: plugin_abi.Handle, _: u64) callconv(.c) plugin_abi.Verdict {
-            return .ok;
-        }
-        fn noSlice(_: *anyopaque, _: plugin_abi.Handle, _: u64, _: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
-            return plugin_abi.Verdict.refuse(.unsupported, "unused");
-        }
-        fn noBegin(_: *anyopaque, _: u32, _: plugin_abi.Span(u32), _: plugin_abi.Array, _: u64, _: bool) callconv(.c) plugin_abi.Verdict {
-            return .ok;
-        }
-        fn noSnapshot(_: *anyopaque, _: u32, _: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
-            return plugin_abi.Verdict.refuse(.unsupported, "unused");
-        }
     };
 
     const hooks: plugin_abi.AuxHooks = .{
         .reserve = undefined,
         .commit = undefined,
-        .snapshot = &Fake.noSnapshot,
-        .restore_at = &Fake.noRestore,
-        .slice = &Fake.noSlice,
+        .snapshot = undefined,
+        .restore_at = undefined,
+        .slice = undefined,
         .handoff = undefined,
         .free = &Fake.free,
         .bytes = &Fake.bytes,
         .enabled = &Fake.on,
         .describe = &Fake.describe,
         .prefix_key = &Fake.prefixKey,
-        .begin_prompt = &Fake.noBegin,
-        .import_plan = &Fake.importPlan,
+        .begin_prompt = undefined,
+        .import_plan = undefined,
         .export_arrays = &Fake.exportArrays,
         .import_arrays = &Fake.importArrays,
         .import_plan_details = &Fake.importPlanDetails,
@@ -1107,7 +1119,7 @@ const PeerBundleTest = struct {
         session: u64,
         header: []const u8,
     ) ![]u8 {
-        const tensors = [_]module_record.Tensor{.{ .name = "s", .dtype = "BF16", .shape = &.{1}, .bytes = 2 }};
+        const tensors = [_]module_record.Tensor{.{ .name = "s", .dtype = "F32", .shape = &.{1}, .bytes = 4 }};
         const in: peer_wire.EnvelopeInput = .{
             .layout_key = modelLayoutKey(cfg, xfm),
             .pack_identity = pack_id,
@@ -1126,7 +1138,7 @@ const PeerBundleTest = struct {
         const buf = try alloc.alloc(u8, total);
         errdefer alloc.free(buf);
         const cursor = try peer_wire.writeEnvelopePrefix(buf, in);
-        @memset(buf[cursor..][0..2], 0);
+        @memset(buf[cursor..][0..4], 0);
         peer_wire.stampChecksum(buf);
         return buf;
     }
@@ -1344,4 +1356,110 @@ test "peer import: repeated bundle preserves existing tail and skips import even
     try testing.expectEqual(@as(requests.CacheImportOutcome, .{ .refused = .stale }), delayed);
     try testing.expectEqual(@as(usize, 0), h.fake.import_calls);
     try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, h.hc.ramTailOfTip(h.hc.sessionTip(77).?, 77).?.tokens);
+}
+
+test "peer import: retrying a partial transfer after current boundary moved to SSD preserves seq and imports tail" {
+    const testing = std.testing;
+    const kv_disk_cache = @import("ssd/disk_tier.zig");
+    const old_fits = PeerBundleTest.scheduler_mod.prefill_admission_fits;
+    defer PeerBundleTest.scheduler_mod.prefill_admission_fits = old_fits;
+    PeerBundleTest.scheduler_mod.prefill_admission_fits = null;
+
+    const limits = PeerBundleTest.memory_ceiling.overrides();
+    const prev_limits = limits.*;
+    defer limits.* = prev_limits;
+    limits.* = .{
+        .static_ceiling = 1024 * 1024,
+        .device_working_set = 1024 * 1024,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 1024 * 1024, .request = 1024 * 1024 },
+        .mlx = .{ .active = 0, .pool = 0 },
+    };
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base_dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const h = try PeerBundleTest.Harness.init(testing.allocator, testing.io, 8);
+    defer h.deinit();
+    const Ctx = struct {
+        fn validate(_: ?*anyopaque, _: []const u8, _: *const module_record.Envelope) bool {
+            return true;
+        }
+        fn neverFits(_: ?*anyopaque) bool {
+            return false;
+        }
+    };
+    h.hc.disk = try kv_disk_cache.DiskTier.initWithModule(testing.allocator, testing.io, base_dir, "peer-ssd-retry", 0, 512, .{
+        .identity = "peer-ssd-retry",
+        .validate = &Ctx.validate,
+    });
+    h.hc.disk.?.armTestSpace(1024 * kv_disk_cache.DISK_STORE_FLOOR, 2048 * kv_disk_cache.DISK_STORE_FLOOR);
+    h.hc.disk.?.enableBackgroundWriter();
+    h.hc.module_quiet_ms = 0;
+    h.fake.tail_peak = 64 * 1024 * 1024;
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var ids_buf: [515]u32 = undefined;
+    for (&ids_buf, 0..) |*id, i| id.* = @intCast(i + 1);
+    const b1_ids = ids_buf[0..512];
+    const t1_ids = ids_buf[0..514];
+    const b2_ids = ids_buf[0..515];
+
+    const b1 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, b1_ids, 77, "base");
+    defer testing.allocator.free(b1);
+    const t1 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, t1_ids, 77, "tail");
+    defer testing.allocator.free(t1);
+    const wire = try PeerBundleTest.makeBundle(testing.allocator, b1, t1, 513);
+    defer testing.allocator.free(wire);
+
+    const first = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire);
+    try testing.expect(first == .ok);
+    const tip_seq = h.hc.sessionTip(77).?.seq;
+    try testing.expect(tip_seq != 0);
+
+    // Flush B1 to SSD and evict it from RAM.
+    var calls: usize = 0;
+    while (h.hc.disk_dirty and calls < 32) : (calls += 1) {
+        _ = h.hc.flushOwedSlice(cpu);
+        h.hc.disk.?.drainWriter();
+    }
+    h.hc.disk.?.pollModuleWrites();
+    _ = h.hc.evictLruToAdmit(0, null, &Ctx.neverFits, false);
+    try testing.expectEqual(@as(usize, 0), h.hc.entries.items.len);
+
+    limits.* = .{
+        .static_ceiling = 256 * 1024 * 1024,
+        .device_working_set = 256 * 1024 * 1024,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 256 * 1024 * 1024, .request = 256 * 1024 * 1024 },
+        .mlx = .{ .active = 0, .pool = 0 },
+    };
+
+    const retry = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire);
+    try testing.expect(retry == .ok);
+    try testing.expectEqual(@as(usize, 514), retry.ok.n);
+    try testing.expectEqual(tip_seq, h.hc.sessionTip(77).?.seq);
+    const tail_hit = h.hc.ramTailOfTip(h.hc.sessionTip(77).?, 77) orelse return error.TestExpectedTail;
+    try testing.expectEqualSlices(u32, t1_ids, tail_hit.tokens);
+
+    // Advance session 77 to B2 on SSD and evict RAM: delayed (B1, T1) must stay stale.
+    const b2 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, b2_ids, 77, "base");
+    defer testing.allocator.free(b2);
+    try testing.expect((try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, b2)) == .ok);
+    const b2_tip = h.hc.sessionTip(77).?;
+    calls = 0;
+    while (h.hc.disk_dirty and calls < 32) : (calls += 1) {
+        _ = h.hc.flushOwedSlice(cpu);
+        h.hc.disk.?.drainWriter();
+    }
+    h.hc.disk.?.pollModuleWrites();
+    _ = h.hc.evictLruToAdmit(0, null, &Ctx.neverFits, false);
+
+    const stale = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire);
+    try testing.expectEqual(@as(requests.CacheImportOutcome, .{ .refused = .stale }), stale);
+    try testing.expectEqual(b2_tip.id, h.hc.sessionTip(77).?.id);
+    try testing.expectEqual(b2_tip.seq, h.hc.sessionTip(77).?.seq);
 }
