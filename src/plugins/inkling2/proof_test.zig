@@ -2736,17 +2736,20 @@ test "inkling2 kernels: the router kernel's rows are the matmul's" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
-    for ([_]c_int{ 2, 7 }) |rows| {
-        var g = ops.Graph.init(a, fx_stream);
-        defer g.deinit();
-        const x = try randomRow(&g, a, 71, &.{ 1, rows, 192 }, 1.0, .float32);
-        const router = try randomRow(&g, a, 72, &.{ 24, 192 }, 0.2, .float32);
-        var each: [7]ops.Array = undefined;
-        for (each[0..@intCast(rows)], 0..) |*r, i| {
-            const at: c_int = @intCast(i);
-            r.* = try g.reshape(try g.matmul(try g.sliceAxis(x, 1, at, at + 1), try g.transpose(router, &.{ 1, 0 })), &.{ 1, 24 });
+    for ([_]ops.Dtype{ .float32, .bfloat16 }) |dt| {
+        for ([_]c_int{ 1, 2, 7, 16, 35 }) |rows| {
+            var g = ops.Graph.init(a, fx_stream);
+            defer g.deinit();
+            const x = try randomRow(&g, a, 71 + @as(u64, @intCast(rows)), &.{ 1, rows, 192 }, 1.0, dt);
+            const router = try randomRow(&g, a, 72, &.{ 24, 192 }, 0.2, .float32);
+            const x32 = if (dt == .float32) x else try g.astype(x, .float32);
+            var each: [35]ops.Array = undefined;
+            for (each[0..@intCast(rows)], 0..) |*r, i| {
+                const at: c_int = @intCast(i);
+                r.* = try g.reshape(try g.matmul(try g.sliceAxis(x32, 1, at, at + 1), try g.transpose(router, &.{ 1, 0 })), &.{ 1, 24 });
+            }
+            try expectClose(try kernels.routerRows(&g, x, router), try g.concat(each[0..@intCast(rows)], 0), 1e-5, "router rows");
         }
-        try expectClose(try kernels.routerRows(&g, x, router), try g.concat(each[0..@intCast(rows)], 0), 1e-5, "router rows");
     }
 }
 
@@ -4303,33 +4306,40 @@ test "inkling2 kernels: topKGroup matches topK + groupPicks bit-for-bit" {
     var g = ops.Graph.init(a, s);
     defer g.deinit();
 
-    const E: c_int = 128;
     const KSEL: c_int = 8;
-    const rb = try randomRow(&g, a, 7500, &.{E}, 0.1, .float32);
     const rs = try g.fromSlice(f32, &.{1.25}, &.{1});
-    for ([_]c_int{ 2, 3, 4, 8 }) |rows| {
-        const scores = try randomRow(&g, a, 7510 + @as(u64, @intCast(rows)), &.{ rows, E }, 1.0, .float32);
-        const ref_tk = try kernels.topK(&g, scores, rb, rs, KSEL);
-        const ref_gr = try kernels.groupPicks(&g, try g.reshape(ref_tk[0], &.{rows * KSEL}), @intCast(E));
-        const got = try kernels.topKGroup(&g, scores, rb, rs, KSEL, @intCast(E));
-        for ([_][2]ops.Array{
-            .{ ref_tk[0], got[0] }, .{ ref_tk[1], got[1] }, .{ ref_gr[0], got[2] }, .{ ref_gr[1], got[3] },
-        }) |pair| {
-            const rv = try hostValues(a, &g, pair[0]);
-            defer a.free(rv);
-            const gv = try hostValues(a, &g, pair[1]);
-            defer a.free(gv);
-            try testing.expectEqualSlices(f32, rv, gv);
-        }
-        const tcnt = try hostValues(a, &g, got[3]);
-        defer a.free(tcnt);
-        const rpick = try hostValues(a, &g, ref_gr[2]);
-        defer a.free(rpick);
-        const gpick = try hostValues(a, &g, got[4]);
-        defer a.free(gpick);
-        for (tcnt, 0..) |cnt_f, tile| {
-            const cnt: usize = @intFromFloat(cnt_f);
-            try testing.expectEqualSlices(f32, rpick[tile * 4 ..][0..cnt], gpick[tile * 4 ..][0..cnt]);
+    const rows_list: []const c_int = if (@import("../../mlx/device.zig").naxAvailable())
+        &.{ 2, 3, 4, 8, 12, 16, 24, 32, 48 }
+    else
+        &.{ 2, 3, 4, 8 };
+    for ([_]c_int{ 32, 128 }) |E| {
+        const rb = try randomRow(&g, a, 7500 + @as(u64, @intCast(E)), &.{E}, 0.1, .float32);
+        for (rows_list) |rows| {
+            const scores = try randomRow(&g, a, 7510 + @as(u64, @intCast(E * 100 + rows)), &.{ rows, E }, 1.0, .float32);
+            const n = rows * KSEL;
+            const bm: usize = @intCast(kernels.groupTileWidth(n));
+            const ref_tk = try kernels.topK(&g, scores, rb, rs, KSEL);
+            const ref_gr = try kernels.groupPicks(&g, try g.reshape(ref_tk[0], &.{n}), @intCast(E));
+            const got = try kernels.topKGroup(&g, scores, rb, rs, KSEL, @intCast(E));
+            for ([_][2]ops.Array{
+                .{ ref_tk[0], got[0] }, .{ ref_tk[1], got[1] }, .{ ref_gr[0], got[2] }, .{ ref_gr[1], got[3] },
+            }) |pair| {
+                const rv = try hostValues(a, &g, pair[0]);
+                defer a.free(rv);
+                const gv = try hostValues(a, &g, pair[1]);
+                defer a.free(gv);
+                try testing.expectEqualSlices(f32, rv, gv);
+            }
+            const tcnt = try hostValues(a, &g, got[3]);
+            defer a.free(tcnt);
+            const rpick = try hostValues(a, &g, ref_gr[2]);
+            defer a.free(rpick);
+            const gpick = try hostValues(a, &g, got[4]);
+            defer a.free(gpick);
+            for (tcnt, 0..) |cnt_f, tile| {
+                const cnt: usize = @intFromFloat(cnt_f);
+                try testing.expectEqualSlices(f32, rpick[tile * bm ..][0..cnt], gpick[tile * bm ..][0..cnt]);
+            }
         }
     }
 }
