@@ -714,15 +714,33 @@ test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending
     const testing = std.testing;
     const plugin_cfg = @import("../plugin/config.zig");
     const plugin_drv = @import("../plugin/driver.zig");
-    var binding = plugin_cfg.Binding{ .table = undefined, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
-    var bound: plugin_drv.Bound = .{ .table = undefined, .model = undefined };
+    const plugin_abi = @import("../../../abi/plugin.zig");
+    const table: plugin_abi.ModelTable = .{
+        .name = .of("step_fake"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = undefined,
+        .weights = undefined,
+    };
+    var binding = plugin_cfg.Binding{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    var bound: plugin_drv.Bound = .{ .table = &table, .model = undefined, .dist_peer = null };
     var xfm: Transformer = undefined;
+    inline for (@import("../dispatch.zig").module_owned_state_fields) |f| @field(xfm, f) = null;
+    xfm.ssm_entries = null;
+    xfm.moe_seq_offset = 0;
+    xfm.vision_embeddings = null;
     xfm.plugin = &bound;
     xfm.config = .{ .plugin = &binding };
 
     const eos = [_]u32{2};
     var gen: Generator = undefined;
     gen.xfm = &xfm;
+    gen.ctx = xfm.defaultCtx();
     gen.done = false;
     gen.sampling = .{};
     gen.logprobs_n = 0;
@@ -751,6 +769,18 @@ test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending
     gen.max_tokens = 2;
     gen.next_token_id = 7;
     gen.has_pending_logits = false;
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(u32, 0), gen.forwarded_stop_len);
+
+    // [stop] on plain KV cache (not owns_decode_state, not in-place SSM): leaves forwarded_stop_len at 0.
+    binding.parsed.caps.owns_decode_state = false;
+    gen.done = false;
+    gen.step = 2;
+    gen.max_tokens = 3;
+    gen.next_token_id = 2;
+    gen.has_pending_logits = true;
     gen.forwarded_stop = .{ 0, 0 };
     gen.forwarded_stop_len = 0;
     try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
