@@ -326,7 +326,8 @@ const BatchRun = struct {
         // no chunk-boundary yield, so without this every slot's first
         // token waits for the LAST slot's prefill (the TTFT
         // staircase collapse). A batched prefill's members forward together instead.
-        if (pi > 0 and pi >= run.n_group and !concPrefill().fast) _ = interleaveDecodeTick(sch);
+        if (pi > 0 and pi >= run.n_group and !concPrefill(null, run.len).fast) _ = interleaveDecodeTick(sch);
+        slot.pass_prompts = @intCast(@min(run.len, std.math.maxInt(u16)));
         switch (run.prefill(sch, slot)) {
             .held => {
                 if (slot.held_sw == null) slot.held_sw = io_util.Stopwatch.init(sch.io);
@@ -356,7 +357,7 @@ const BatchRun = struct {
 /// work at all; `.yield` runs inside a media job, so it never parks and never touches the
 /// load, unload or gen queues. `.ran` = something advanced.
 pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
-    const conc = concPrefill();
+    const conc = concPrefill(null, 0);
     // 1. Wait for work. Drain pending slots into a local list under lock,
     //    run prefills outside the lock.
     if (mode == .main) _ = followMemoryPressure(sch);
@@ -512,7 +513,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     if (active.items.len > 0) {
         ran = true;
         // No tick ran between the prompts of this pass: their time is no decoder's token time.
-        if (conc.fast and n_prefill > 0) invalidateDecodeClocks(active.items);
+        if (n_prefill > 0 and concPrefill(sch, n_prefill).fast) invalidateDecodeClocks(active.items);
         var decode_sw = io_util.Stopwatch.init(sch.io);
         const outer_tick = sch.decode_tick;
         sch.decode_tick = decode_sw;

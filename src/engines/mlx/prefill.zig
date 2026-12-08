@@ -26,6 +26,7 @@ const prefillDecodeShare = @import("prefill_interleave.zig").prefillDecodeShare;
 const InterleaveCtx = @import("prefill_interleave.zig").InterleaveCtx;
 const companyPrefillChunk = @import("prefill_interleave.zig").companyPrefillChunk;
 const concPrefill = @import("prefill_interleave.zig").concPrefill;
+const concScheduleWords = @import("prefill_interleave.zig").concScheduleWords;
 const promptLogprobsWidthCap = @import("prefill_interleave.zig").promptLogprobsWidthCap;
 const decodeShareAdmissionCap = @import("prefill_interleave.zig").decodeShareAdmissionCap;
 const resetRestoredSlot = @import("prefill_interleave.zig").resetRestoredSlot;
@@ -566,12 +567,12 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // streams between this prefill's chunks. Ticks hosted here are billed
     // out of prefill_ns below (the decoding slots got the time).
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
-    const conc = concPrefill();
+    const conc = concPrefill(sch, slot.pass_prompts);
     if (!conc_logged) {
         var words: [32]u8 = undefined;
-        if (conc.engaged(&words)) |w| {
+        if (concScheduleWords(&words)) |w| {
             conc_logged = true;
-            log.info("[conc] concurrent-prompt schedule engaged: {s} (NAX, decode share 0)\n", .{w});
+            log.info("[conc] concurrent-prompt schedule engaged: {s} (NAX, decode share 0; fast in bursts of 2+ prompts)\n", .{w});
         }
     }
     var write_through_ctx = WriteThroughCtx{ .slot = slot };

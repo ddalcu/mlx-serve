@@ -191,6 +191,9 @@ pub const Slot = struct {
     /// under `queue_mu`. `complete` waits it out: the handler owns sampling state
     /// the pass reads (`think_bound`, `constraint`) and frees it once `complete` returns.
     in_pass: std.atomic.Value(u32) = .init(0),
+    /// Inference thread only: the prompts the pass that prefills this slot admitted together (1 = alone), which
+    /// `prefill_interleave.concPrefill` counts toward a burst.
+    pass_prompts: u16 = 1,
     /// Reasoning-protocol payload boundary, published by the inference thread
     /// BEFORE the token that carries it is pushed (single-writer atomics, so
     /// the conn thread reading token i already sees its span). `token_index`
