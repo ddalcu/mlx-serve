@@ -732,9 +732,13 @@ fn importEnvelope(
             boundary_commit = claim;
             return .{ .ok = stats };
         }
-        const refusal: requests.CacheImportRefusal = if (member == .boundary and env.session == 0) .bad_envelope else .stale;
-        logRefusal(refusal, env.ids.len);
-        return .{ .refused = refusal };
+        if (member == .boundary and claim.entry_id != 0) {
+            if (hc.sessionTipSeqForEntry(env.session, claim.entry_id)) |tip_seq| {
+                boundary_commit = .{ .n = claim.n, .entry_id = claim.entry_id, .seq = tip_seq };
+            }
+        }
+        logRefusal(.stale, env.ids.len);
+        return .{ .refused = .stale };
     }
 
     var plan: plugin_abi.AuxImportPlan = .{};
@@ -827,13 +831,7 @@ fn importEnvelope(
 
     switch (committed) {
         .ok => |c| {
-            if (member == .boundary) {
-                if (env.session == 0) {
-                    logRefusal(.bad_envelope, env.ids.len);
-                    return .{ .refused = .bad_envelope };
-                }
-                if (c.seq != 0) boundary_commit = c;
-            }
+            if (member == .boundary and c.seq != 0) boundary_commit = c;
             stats.n = c.n;
             stats.admit_ms = @intCast(@max(@divTrunc(t_admit - t_decode, 1000), 0));
             stats.import_ms = @intCast(@max(@divTrunc(t_import - t_admit, 1000), 0));
@@ -972,4 +970,322 @@ test "peer import budget uses resident size before evicting cache entries" {
 
     try testing.expectEqual(@as(?requests.CacheImportRefusal, .commit_declined), refusal);
     try testing.expectEqual(@as(u64, 64), hc.residentBytes());
+}
+
+const PeerBundleTest = struct {
+    const registry_mod = @import("../../../host/registry/registry.zig");
+    const scheduler_mod = @import("../scheduler.zig");
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+
+    const Snap = struct {
+        ids: []u32,
+        key: u64,
+    };
+
+    const Fake = struct {
+        alloc: std.mem.Allocator,
+        tail_peak: u64 = 64,
+
+        fn get(m: *anyopaque) *Fake {
+            return @ptrCast(@alignCast(m));
+        }
+        fn on(_: *anyopaque) callconv(.c) bool {
+            return true;
+        }
+        fn free(m: *anyopaque, snap: plugin_abi.Handle) callconv(.c) void {
+            const s: *Snap = @ptrCast(@alignCast(snap.?));
+            const self = get(m);
+            self.alloc.free(s.ids);
+            self.alloc.destroy(s);
+        }
+        fn bytes(_: *anyopaque, _: plugin_abi.Handle) callconv(.c) u64 {
+            return 40;
+        }
+        fn describe(_: *anyopaque, snap: plugin_abi.Handle, out: *plugin_abi.AuxSnapshotInfo) callconv(.c) plugin_abi.Verdict {
+            const s: *Snap = @ptrCast(@alignCast(snap.?));
+            out.* = .{ .n = s.ids.len, .ids = .of(s.ids), .prefix_key = s.key };
+            return .ok;
+        }
+        fn prefixKey(_: *anyopaque, ids: plugin_abi.Span(u32), _: plugin_abi.Array, out: *u64) callconv(.c) plugin_abi.Verdict {
+            out.* = keyOf(ids.slice());
+            return .ok;
+        }
+        fn importPlan(_: *anyopaque, _: plugin_abi.Str, out: *u64) callconv(.c) plugin_abi.Verdict {
+            out.* = 64;
+            return .ok;
+        }
+        fn importPlanDetails(m: *anyopaque, header: plugin_abi.Str, out: *plugin_abi.AuxImportPlan) callconv(.c) plugin_abi.Verdict {
+            const self = get(m);
+            out.* = .{
+                .peak = if (std.mem.eql(u8, header.slice(), "tail")) self.tail_peak else 64,
+                .destination = 40,
+            };
+            return .ok;
+        }
+        fn exportArrays(_: *anyopaque, _: plugin_abi.Handle, _: *plugin_abi.AuxExport) callconv(.c) plugin_abi.Verdict {
+            return plugin_abi.Verdict.refuse(.unsupported, "unused");
+        }
+        fn importArrays(m: *anyopaque, ids: plugin_abi.Span(u32), _: plugin_abi.Str, _: plugin_abi.Span(plugin_abi.AuxTensor), out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
+            const self = get(m);
+            const s = self.alloc.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
+            s.* = .{
+                .ids = self.alloc.dupe(u32, ids.slice()) catch {
+                    self.alloc.destroy(s);
+                    return plugin_abi.Verdict.refuse(.failed, "oom");
+                },
+                .key = keyOf(ids.slice()),
+            };
+            out.* = s;
+            return .ok;
+        }
+        fn noRestore(_: *anyopaque, _: u32, _: plugin_abi.Handle, _: u64) callconv(.c) plugin_abi.Verdict {
+            return .ok;
+        }
+        fn noSlice(_: *anyopaque, _: plugin_abi.Handle, _: u64, _: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
+            return plugin_abi.Verdict.refuse(.unsupported, "unused");
+        }
+        fn noBegin(_: *anyopaque, _: u32, _: plugin_abi.Span(u32), _: plugin_abi.Array, _: u64, _: bool) callconv(.c) plugin_abi.Verdict {
+            return .ok;
+        }
+        fn noSnapshot(_: *anyopaque, _: u32, _: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
+            return plugin_abi.Verdict.refuse(.unsupported, "unused");
+        }
+    };
+
+    const hooks: plugin_abi.AuxHooks = .{
+        .reserve = undefined,
+        .commit = undefined,
+        .snapshot = &Fake.noSnapshot,
+        .restore_at = &Fake.noRestore,
+        .slice = &Fake.noSlice,
+        .handoff = undefined,
+        .free = &Fake.free,
+        .bytes = &Fake.bytes,
+        .enabled = &Fake.on,
+        .describe = &Fake.describe,
+        .prefix_key = &Fake.prefixKey,
+        .begin_prompt = &Fake.noBegin,
+        .import_plan = &Fake.importPlan,
+        .export_arrays = &Fake.exportArrays,
+        .import_arrays = &Fake.importArrays,
+        .import_plan_details = &Fake.importPlanDetails,
+    };
+    const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
+    const weights: plugin_abi.WeightHooks = .{};
+    const table: plugin_abi.ModelTable = .{
+        .name = .of("peer_bundle_test"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = &cache_hooks,
+        .weights = &weights,
+    };
+
+    fn keyOf(ids: []const u32) u64 {
+        var k: u64 = 0;
+        for (ids) |id| k +%= id;
+        return k;
+    }
+
+    fn makeEnvelope(
+        alloc: std.mem.Allocator,
+        lm: *const LoadedModel,
+        cfg: *const ModelConfig,
+        xfm: *const Transformer,
+        pack_id: u64,
+        ids: []const u32,
+        session: u64,
+        header: []const u8,
+    ) ![]u8 {
+        const tensors = [_]module_record.Tensor{.{ .name = "s", .dtype = "BF16", .shape = &.{1}, .bytes = 2 }};
+        const in: peer_wire.EnvelopeInput = .{
+            .layout_key = modelLayoutKey(cfg, xfm),
+            .pack_identity = pack_id,
+            .settings = modelSettingsKey(lm, cfg, xfm),
+            .prefix_key = keyOf(ids),
+            .cache_key = 0,
+            .variant = 0,
+            .has_tools = false,
+            .quant_config = kv_quant.KVQuantConfig.dense,
+            .ids = ids,
+            .session = session,
+            .plugin_header = header,
+            .tensors = &tensors,
+        };
+        const total = try peer_wire.encodedSize(in.ids.len, in.media.len, in.session, in.plugin_header.len, in.tensors);
+        const buf = try alloc.alloc(u8, total);
+        errdefer alloc.free(buf);
+        const cursor = try peer_wire.writeEnvelopePrefix(buf, in);
+        @memset(buf[cursor..][0..2], 0);
+        peer_wire.stampChecksum(buf);
+        return buf;
+    }
+
+    fn makeBundle(alloc: std.mem.Allocator, base: []const u8, tail: []const u8, tail_from: usize) ![]u8 {
+        const total = peer_wire.bundleSize(&.{ base.len, tail.len });
+        const buf = try alloc.alloc(u8, total);
+        peer_wire.writeBundle(buf, &.{ .{ .tail_from = 0, .body = base }, .{ .tail_from = tail_from, .body = tail } });
+        return buf;
+    }
+
+    const Harness = struct {
+        fake: Fake,
+        bound: plugin_driver.Bound,
+        xfm: Transformer,
+        cfg: ModelConfig,
+        hc: prefix_cache_mod.HotPrefixCache,
+        pack_job: pack_identity_mod.Job,
+        reg: *registry_mod.ModelRegistry,
+        sch: Scheduler,
+        lm: *LoadedModel,
+
+        fn init(alloc: std.mem.Allocator, io: std.Io, max_entries: u32) !*Harness {
+            const self = try alloc.create(Harness);
+            errdefer alloc.destroy(self);
+            self.fake = .{ .alloc = alloc };
+            self.bound = .{ .table = &table, .model = &self.fake };
+            self.xfm = undefined;
+            self.xfm.plugin = &self.bound;
+            self.xfm.dense_attn_proj = false;
+            self.cfg = .{};
+            self.hc = prefix_cache_mod.HotPrefixCache.init(alloc, max_entries);
+            errdefer self.hc.deinit();
+            self.pack_job = .{ .allocator = alloc, .io = io, .path = &.{}, .state = .init(.ready), .id = 0x55AA };
+            self.reg = try registry_mod.ModelRegistry.init(alloc, io, null, 1, 0, null);
+            errdefer self.reg.deinit();
+            self.sch = undefined;
+            self.sch.allocator = alloc;
+            self.sch.io = io;
+            self.sch.registry = self.reg;
+            self.sch.kv_quant_config = kv_quant.KVQuantConfig.dense;
+            self.sch.hot_prefix_cache = &self.hc;
+            self.sch.resident_hot_cache_bytes = .init(0);
+            self.sch.reclaimable_hot_cache_bytes = .init(0);
+            self.sch.hot_cache_parked_bytes = .init(0);
+            self.sch.hot_cache_checked_out_bytes = .init(0);
+            self.sch.hot_cache_evicted_billed_bytes = .init(0);
+            self.sch.hot_cache_evicted_live_bytes = .init(0);
+            self.sch.digest_mu = .init;
+            self.sch.hot_cache_digests = &.{};
+            self.sch.digest_residency = 0;
+            self.sch.metrics = null;
+            self.lm = try alloc.create(LoadedModel);
+            self.lm.* = undefined;
+            self.lm.allocator = alloc;
+            self.lm.id = "";
+            self.lm.path = "";
+            self.lm.pack_identity = &self.pack_job;
+            self.lm.config = &self.cfg;
+            self.lm.transformer = &self.xfm;
+            self.lm.mtp = null;
+            self.lm.prefix_cache = &self.hc;
+            self.lm.state = .ready;
+            return self;
+        }
+
+        fn deinit(self: *Harness) void {
+            const alloc = self.fake.alloc;
+            if (self.sch.hot_cache_digests.len > 0) alloc.free(self.sch.hot_cache_digests);
+            self.hc.deinit();
+            self.reg.deinit();
+            alloc.destroy(self.lm);
+            alloc.destroy(self);
+        }
+    };
+};
+
+test "peer import: bundle with env_0.session == 0 refuses as bad_envelope and leaves cache untouched" {
+    const testing = std.testing;
+    const h = try PeerBundleTest.Harness.init(testing.allocator, testing.io, 1);
+    defer h.deinit();
+
+    const binding = prefix_cache_mod.ModuleBinding.init(&h.xfm).?;
+    const existing_ids = [_]u32{ 10, 11 };
+    var snap: plugin_abi.Handle = null;
+    try testing.expect(PeerBundleTest.Fake.importArrays(&h.fake, .of(&existing_ids), .of("base"), .of(&.{}), &snap).isOk());
+    try testing.expectEqual(prefix_cache_mod.ModuleCommitStatus.ok, @as(std.meta.Tag(prefix_cache_mod.ModuleCommitStatus), try h.hc.commitModule(
+        binding,
+        snap,
+        &existing_ids,
+        PeerBundleTest.keyOf(&existing_ids),
+        &.{},
+        false,
+        kv_quant.KVQuantConfig.dense,
+        0,
+        99,
+    )));
+
+    const b1 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4 }, 0, "base");
+    defer testing.allocator.free(b1);
+    const t1 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4, 5, 6 }, 0, "tail");
+    defer testing.allocator.free(t1);
+    const wire = try PeerBundleTest.makeBundle(testing.allocator, b1, t1, 5);
+    defer testing.allocator.free(wire);
+
+    const out = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire);
+    try testing.expectEqual(@as(requests.CacheImportOutcome, .{ .refused = .bad_envelope }), out);
+    try testing.expectEqual(@as(usize, 1), h.hc.entries.items.len);
+    try testing.expectEqualSlices(u32, &existing_ids, h.hc.entries.items[0].tokens);
+}
+
+test "peer import: retrying a bundle whose tail was refused for no_memory imports the missing tail" {
+    const testing = std.testing;
+    const old_fits = PeerBundleTest.scheduler_mod.prefill_admission_fits;
+    defer PeerBundleTest.scheduler_mod.prefill_admission_fits = old_fits;
+    PeerBundleTest.scheduler_mod.prefill_admission_fits = null;
+
+    const limits = PeerBundleTest.memory_ceiling.overrides();
+    const prev_limits = limits.*;
+    defer limits.* = prev_limits;
+    limits.* = .{
+        .static_ceiling = 1024 * 1024,
+        .device_working_set = 1024 * 1024,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 1024 * 1024, .request = 1024 * 1024 },
+        .mlx = .{ .active = 0, .pool = 0 },
+    };
+
+    const h = try PeerBundleTest.Harness.init(testing.allocator, testing.io, 8);
+    defer h.deinit();
+    h.fake.tail_peak = 64 * 1024 * 1024;
+
+    const b1 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4 }, 77, "base");
+    defer testing.allocator.free(b1);
+    const t1 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4, 5, 6 }, 77, "tail");
+    defer testing.allocator.free(t1);
+    const wire = try PeerBundleTest.makeBundle(testing.allocator, b1, t1, 5);
+    defer testing.allocator.free(wire);
+
+    const first = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire);
+    try testing.expect(first == .ok);
+    try testing.expectEqual(@as(usize, 4), first.ok.n);
+    try testing.expectEqual(@as(usize, 1), h.hc.entries.items.len);
+    try testing.expectEqual(@as(?prefix_cache_mod.HotPrefixCache.RamModuleHit, null), h.hc.ramTailOfTip(h.hc.sessionTip(77).?, 77));
+
+    limits.* = .{
+        .static_ceiling = 256 * 1024 * 1024,
+        .device_working_set = 256 * 1024 * 1024,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 256 * 1024 * 1024, .request = 256 * 1024 * 1024 },
+        .mlx = .{ .active = 0, .pool = 0 },
+    };
+
+    const retry = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire);
+    try testing.expect(retry == .ok);
+    try testing.expectEqual(@as(usize, 6), retry.ok.n);
+    try testing.expectEqual(@as(usize, 2), h.hc.entries.items.len);
+    const tail_hit = h.hc.ramTailOfTip(h.hc.sessionTip(77).?, 77) orelse return error.TestExpectedTail;
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, tail_hit.tokens);
+
+    // Once the session advances past B1, retrying (B1, T1) must be refused as stale.
+    const b2 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4, 5, 8 }, 77, "base");
+    defer testing.allocator.free(b2);
+    const advance = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, b2);
+    try testing.expect(advance == .ok);
+    const stale = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire);
+    try testing.expectEqual(@as(requests.CacheImportOutcome, .{ .refused = .stale }), stale);
 }

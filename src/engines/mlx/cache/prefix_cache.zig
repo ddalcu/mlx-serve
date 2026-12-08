@@ -1885,9 +1885,66 @@ pub const HotPrefixCache = struct {
             .{ .n = ids.len, .entry_id = 0 }
         else
             null;
-        const e = self.exactModuleBoundary(binding, ids, media, has_tools, quant_config) orelse return null;
-        const seq = if (self.sessionCoversBoundary(session, e)) 0 else self.publishSessionBoundary(session, e);
-        return .{ .n = ids.len, .entry_id = e.id, .seq = seq };
+        if (self.exactModuleBoundary(binding, ids, media, has_tools, quant_config)) |e| {
+            const seq = if (self.sessionCoversBoundary(session, e)) 0 else self.publishSessionBoundary(session, e);
+            return .{ .n = ids.len, .entry_id = e.id, .seq = seq };
+        }
+        if (self.sessionCoversTokens(session, binding, ids, media, has_tools, quant_config)) {
+            return .{ .n = ids.len, .entry_id = 0, .seq = 0 };
+        }
+        return null;
+    }
+
+    fn tokensCoveredBy(
+        binding: ModuleBinding,
+        ids: []const u32,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+        newer_binding: ModuleBinding,
+        newer_tokens: []const u32,
+        newer_media: []const MediaSpan,
+        newer_has_tools: bool,
+        newer_quant: kv_quant.KVQuantConfig,
+    ) bool {
+        if (!ModuleBinding.same(binding, newer_binding) or has_tools != newer_has_tools) return false;
+        if (!std.meta.eql(quant_config, newer_quant) or ids.len > newer_tokens.len) return false;
+        if (mediaSharedBound(media, newer_media) < ids.len) return false;
+        if (ids.len > 0 and ids[ids.len - 1] != newer_tokens[ids.len - 1]) return false;
+        return std.mem.eql(u32, ids, newer_tokens[0..ids.len]);
+    }
+
+    fn sessionCoversTokens(
+        self: *HotPrefixCache,
+        session: u64,
+        binding: ModuleBinding,
+        ids: []const u32,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+    ) bool {
+        const tip = self.sessionTip(session) orelse return false;
+        if (tip.n < ids.len or tip.variant != binding.variant) return false;
+        const eff_media = spansBelow(media, ids.len);
+        if (self.ramHitOfTip(tip, session)) |newer| {
+            return tokensCoveredBy(binding, ids, eff_media, has_tools, quant_config, newer.payload.binding, newer.tokens, newer.media, newer.has_tools, newer.quant_config);
+        }
+        const disk = if (self.disk) |*d| d else return false;
+        const newer = disk.moduleByBoundaryNow(tip.id, tip.n) orelse return false;
+        return tokensCoveredBy(binding, ids, eff_media, has_tools, quant_config, binding, newer.tokens, newer.media, newer.has_tools, newer.quant);
+    }
+
+    /// If `entry_id` is `session`'s current tip in RAM, returns that tip's nonzero sequence.
+    pub fn sessionTipSeqForEntry(self: *HotPrefixCache, session: u64, entry_id: u64) ?u64 {
+        const tip = self.sessionTip(session) orelse return null;
+        if (tip.seq == 0) return null;
+        for (self.entries.items) |*e| {
+            if (e.id != entry_id) continue;
+            const m = e.module orelse return null;
+            if (e.boundary == tip.id and e.tokens.len == tip.n and m.binding.variant == tip.variant) return tip.seq;
+            return null;
+        }
+        return null;
     }
 
     fn sessionCoversBoundary(self: *HotPrefixCache, session: u64, e: *const Entry) bool {
@@ -1921,8 +1978,8 @@ pub const HotPrefixCache = struct {
 
     pub fn pinPeerBoundary(self: *HotPrefixCache, entry_id: u64) bool {
         for (self.entries.items) |*e| {
-            if (e.id != entry_id or e.checked_out_by != null) continue;
-            e.checked_out_by = peer_boundary_checkout;
+            if (e.id != entry_id) continue;
+            if (e.checked_out_by == null) e.checked_out_by = peer_boundary_checkout;
             return true;
         }
         return false;
@@ -2655,7 +2712,7 @@ pub const HotPrefixCache = struct {
         // Allocate before removing any donor; OOM leaves the resident history intact.
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
         self.supersedeModuleRungs(binding, ids, eff_media, has_tools, quant_config, tail_from == 0, session);
-        self.dropSupersededTails(binding, ids, has_tools, quant_config);
+        self.dropSupersededTails(binding, ids, has_tools, quant_config, session, tail_from, boundary_seq);
         const room = blk: {
             self.incoming_tip = .{ .binding = binding, .ids = ids, .media = eff_media, .has_tools = has_tools, .quant_config = quant_config };
             defer self.incoming_tip = null;
@@ -2742,12 +2799,7 @@ pub const HotPrefixCache = struct {
     /// Whether resident module entry `e` lies on the conversation `ids` extends.
     fn moduleRungOf(e: *const Entry, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig) bool {
         const m = e.module orelse return false;
-        if (!ModuleBinding.same(m.binding, binding) or e.has_tools != has_tools) return false;
-        if (!std.meta.eql(e.quant_config, quant_config) or e.tokens.len > ids.len) return false;
-        if (mediaSharedBound(e.media, media) < e.tokens.len) return false;
-        // Conversations sharing a system prompt agree for thousands of tokens; the last one rejects them fast.
-        if (e.tokens.len > 0 and e.tokens[e.tokens.len - 1] != ids[e.tokens.len - 1]) return false;
-        return std.mem.eql(u32, e.tokens, ids[0..e.tokens.len]);
+        return tokensCoveredBy(m.binding, e.tokens, e.media, e.has_tools, e.quant_config, binding, ids, media, has_tools, quant_config);
     }
 
     /// Whether entry `i` is a rung: a longer resident module entry of its conversation extends it, or the tip
@@ -2771,13 +2823,24 @@ pub const HotPrefixCache = struct {
     /// A decode-end entry is its request's prompt and what that request generated. Once a commit of its conversation
     /// reaches past that prompt, the tail is inside the new entry or its template rendered it differently: either
     /// way the entry restores nothing the new one does not.
-    fn dropSupersededTails(self: *HotPrefixCache, binding: ModuleBinding, ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig) void {
+    fn dropSupersededTails(
+        self: *HotPrefixCache,
+        binding: ModuleBinding,
+        ids: []const u32,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+        session: u64,
+        tail_from: usize,
+        boundary_seq: u64,
+    ) void {
         var i: usize = self.entries.items.len;
         while (i > 0) {
             i -= 1;
             const e = &self.entries.items[i];
             const m = e.module orelse continue;
             if (m.tail_from == 0 or m.tail_from >= ids.len or e.checked_out_by != null) continue;
+            if (m.session != session) continue;
+            if (tail_from > 0 and boundary_seq < m.boundary_seq) continue;
             if (!ModuleBinding.same(m.binding, binding) or e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config)) continue;
             if (std.mem.eql(u32, e.tokens[0..m.tail_from], ids[0..m.tail_from])) self.evictAt(i, "decode-end checkpoint superseded");
         }
@@ -15210,4 +15273,108 @@ test "unload stops after a shutdown deadline arrives mid-flush" {
     try testing.expectEqual(@as(u64, 1), hc.module_export_losses_total);
     try testing.expect(!hc.disk_dirty);
     hc.disk.?.writer.?.setPaused(false);
+}
+
+test "HotPrefixCache module: dropSupersededTails is scoped to session and newer boundary_seq" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+
+    // Two sessions with identical prompt 1..5 (e.g. shared chat-template token at tail_from - 1).
+    var b_77: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var tail_77: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 6 }, .key = 21 };
+    var b_78: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var tail_78: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 9 }, .key = 24 };
+    const seq_77 = (try b_77.putSession(&cache, binding, &.{}, 77)).ok.seq;
+    _ = try cache.commitModuleTail(binding, &tail_77, tail_77.ids, tail_77.key, &.{}, false, dense, 0, 77, 5, seq_77);
+    const seq_78 = (try b_78.putSession(&cache, binding, &.{}, 78)).ok.seq;
+    _ = try cache.commitModuleTail(binding, &tail_78, tail_78.ids, tail_78.key, &.{}, false, dense, 0, 78, 5, seq_78);
+
+    // Session 78's tail must not drop session 77's live decode-end tail.
+    try testing.expectEqual(@as(usize, 0), tail_77.frees);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, cache.ramTailOfTip(cache.sessionTip(77).?, 77).?.tokens);
+
+    // Session 77's own newer boundary + tail supersedes 77's older tail, and an out-of-order older tail does not drop it.
+    var b_77_2: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    const seq_77_2 = (try b_77_2.putSession(&cache, binding, &.{}, 77)).ok.seq;
+    var tail_77_2: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 8 }, .key = 23 };
+    _ = try cache.commitModuleTail(binding, &tail_77_2, tail_77_2.ids, tail_77_2.key, &.{}, false, dense, 0, 77, 5, seq_77_2);
+    try testing.expectEqual(@as(usize, 1), tail_77.frees);
+    try testing.expectEqual(@as(usize, 0), tail_78.frees);
+
+    var late_77: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 7 }, .key = 22 };
+    _ = try cache.commitModuleTail(binding, &late_77, late_77.ids, late_77.key, &.{}, false, dense, 0, 77, 5, seq_77);
+    try testing.expectEqual(@as(usize, 0), tail_77_2.frees);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 8 }, cache.ramTailOfTip(cache.sessionTip(77).?, 77).?.tokens);
+}
+
+test "HotPrefixCache module: claimCovering checks session tip even when older boundary left RAM or lives on SSD" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const dense = kv_quant.KVQuantConfig.dense;
+
+    // Subcase A: B1 evicted from RAM while session tip is B2 in RAM.
+    {
+        var cache = HotPrefixCache.init(testing.allocator, 8);
+        defer cache.deinit();
+        var b1: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+        var b2: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 6 }, .key = 21 };
+        _ = try b1.putSession(&cache, binding, &.{}, 7);
+        const seq_2 = (try b2.putSession(&cache, binding, &.{}, 7)).ok.seq;
+        const tip_2 = cache.sessionTip(7).?;
+        for (cache.entries.items, 0..) |e, i| if (e.tokens.len == 4) {
+            cache.evictAt(i, "test");
+            break;
+        };
+        const claim = cache.claimCovering(binding, b1.ids, &.{}, false, dense, 7) orelse return error.TestExpectedClaim;
+        try testing.expectEqual(@as(u64, 0), claim.seq);
+        try testing.expectEqual(tip_2.id, cache.sessionTip(7).?.id);
+        try testing.expectEqual(seq_2, cache.sessionTip(7).?.seq);
+    }
+
+    // Subcase B: current tip persisted to SSD and evicted from RAM; repeat import must not bump seq.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const cpu = mlx.weightLoadStream();
+        defer _ = mlx.mlx_stream_free(cpu);
+        var hc = try ModuleDiskTest.init(&tmp, 4);
+        defer hc.deinit();
+        const ids = ModuleDiskTest.ids(7);
+        var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
+        _ = try snap.putSession(&hc, binding, &.{}, 7);
+        const tip_before = hc.sessionTip(7).?;
+        try ModuleDiskTest.finish(&hc, cpu);
+        for (hc.entries.items, 0..) |e, i| if (e.tokens.len == 512) {
+            hc.evictAt(i, "test");
+            break;
+        };
+        const claim = hc.claimCovering(binding, ids[0..512], &.{}, false, dense, 7) orelse return error.TestExpectedClaim;
+        try testing.expectEqual(@as(u64, 0), claim.seq);
+        try testing.expectEqual(tip_before.seq, hc.sessionTip(7).?.seq);
+    }
+}
+
+test "HotPrefixCache module: pinPeerBoundary accepts checked-out boundary without releasing slot checkout" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    var boundary: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    const entry_id = (try boundary.putSession(&cache, binding, &.{}, 7)).ok.entry_id;
+    cache.entries.items[0].checked_out_by = 42;
+
+    try testing.expect(cache.pinPeerBoundary(entry_id));
+    try testing.expectEqual(@as(?usize, 42), cache.entries.items[0].checked_out_by);
+    cache.unpinPeerBoundary();
+    try testing.expectEqual(@as(?usize, 42), cache.entries.items[0].checked_out_by);
+    cache.releaseCheckout(42, "test");
 }
