@@ -16,7 +16,7 @@ final class QuickLauncherTests: XCTestCase {
 
     // MARK: Turn config — quick launcher turns are plain chat
 
-    func testTurnConfigIsPlainChat() {
+    func testTurnConfigIsPlainChatWhenNoAgentToolsEnabled() {
         let config = QuickLauncherLogic.turnConfig()
         XCTAssertFalse(config.agentMode)
         XCTAssertFalse(config.mcpMode)
@@ -25,6 +25,44 @@ final class QuickLauncherTests: XCTestCase {
         XCTAssertNil(config.workingDirectory)
         XCTAssertNil(config.documentIndex)
         XCTAssertNil(config.telegramChatId)
+    }
+
+    func testTurnConfigForwardsResolvedAgentSettings() {
+        let resolved = ResolvedAgentSettings(
+            agentId: UUID(),
+            systemPromptPrefix: "You are helpful.\n\n",
+            tools: [.webSearch, .browse, .readFile],
+            toolsEnabled: true,
+            mcpEnabled: true,
+            thinkingEnabled: true,
+            workingDirectory: "/tmp/work"
+        )
+        let config = QuickLauncherLogic.turnConfig(resolved: resolved)
+        XCTAssertTrue(config.agentMode)
+        XCTAssertTrue(config.mcpMode)
+        XCTAssertTrue(config.enableThinking)
+        XCTAssertEqual(config.tools, [.webSearch, .browse, .readFile])
+        XCTAssertEqual(config.systemPromptPrefix, "You are helpful.\n\n")
+        XCTAssertEqual(config.workingDirectory, "/tmp/work")
+    }
+
+    func testIsToolApprovedAllowsReadOnlyAndRejectsDestructiveTools() {
+        let approved = [
+            "webSearch", "browse", "readFile", "listFiles",
+            "searchFiles", "searchDocuments", "cwd", "listProcesses",
+        ]
+        for tool in approved {
+            XCTAssertTrue(QuickLauncherLogic.isToolApproved(tool), "Expected \(tool) to be auto-approved")
+        }
+
+        let rejected = [
+            "shell", "writeFile", "editFile", "saveMemory", "killProcess", "readProcessOutput",
+            "createTask", "generate_image", "generate_speech", "generate_music",
+            "generate_sound", "generate_video", "github__search", "unknownTool",
+        ]
+        for tool in rejected {
+            XCTAssertFalse(QuickLauncherLogic.isToolApproved(tool), "Expected \(tool) to be rejected")
+        }
     }
 
     // MARK: Submit decision
