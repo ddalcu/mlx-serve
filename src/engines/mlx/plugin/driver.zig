@@ -50,8 +50,9 @@ const Transformer = transformer_mod.Transformer;
 const ModelConfig = model.ModelConfig;
 const Array = mlx.mlx_array;
 
-/// A finished slot's sequence (`Bound.seqs`).
-pub const Seq = struct { slot: u32 = 0, tokens: std.ArrayList(u32) = .empty, at: u64 = 0 };
+/// A finished slot's sequence (`Bound.seqs`). `retained` is true while the plugin still holds GPU state for `slot`
+/// awaiting adoption (`Forward.adopt_slot`); eviction or adoption transfers/releases it.
+pub const Seq = struct { slot: u32 = 0, tokens: std.ArrayList(u32) = .empty, at: u64 = 0, retained: bool = false };
 
 /// A loaded plugin model behind a `Transformer` shell (`Transformer.plugin`).
 pub const Bound = struct {
@@ -76,6 +77,21 @@ pub const Bound = struct {
     kinds: [128]abi.LayerKind = @splat(.full),
     /// Pipeline-parallel rank 0's handle on its workers (`ModelTable.dist`); null when standalone or on a worker.
     dist_peer: ?*distributed.Peer = null,
+
+    /// True while `slot`'s plugin GPU state is retained in `seqs` for `adoptFor`.
+    pub fn isRetainedSlot(b: *const Bound, slot: u32) bool {
+        if (slot == 0) return false;
+        for (b.seqs) |q| if (q.retained and q.slot == slot) return true;
+        return false;
+    }
+
+    /// Marks `slot` as no longer owned by `seqs` once another slot adopts its GPU state.
+    pub fn clearRetainedSlot(b: *Bound, slot: u32) void {
+        if (slot == 0) return;
+        for (&b.seqs) |*q| if (q.slot == slot) {
+            q.retained = false;
+        };
+    }
 
     /// A layer holding recurrent state a batched tick merges.
     pub fn recurrentAt(b: *const Bound, layer: usize) bool {
@@ -1620,6 +1636,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
     };
+    const adopted: u32 = if (ctx.prefill) ctx.adopt_slot else 0;
     if (ctx.prefill) ctx.adopt_slot = 0;
     var out: abi.ForwardOut = .{ .captured = &captured };
     if (b.dist_peer) |peer| {
@@ -1643,6 +1660,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
             return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
         }
     }
+    if (adopted != 0) b.clearRetainedSlot(adopted);
     // A `.kv_step` slot advances it too, as the legacy layered forward did: MiMo's MTP rollback truncates from it.
     ctx.moe_seq_offset.* += rows;
     if (module) ctx.cache.step += rows;
@@ -1775,6 +1793,12 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
 /// A finished slot's sequence (its prompt, then what it generated), kept for a native drafter: the next request that
 /// repeats it can continue the drafter's state (`adoptFor`). The oldest record goes first.
 pub fn noteSequence(xfm: *Transformer, slot: u32, prompt: []const u32, generated: []const u32) void {
+    noteSequenceWith(xfm, slot, prompt, generated, true);
+}
+
+/// `noteSequence` with explicit `retain_slot` control: when false (deterministic requests whose drafter GPU state is
+/// never adopted), the token sequence is still kept for copy-drafting while `settle.release` frees the slot's GPU state.
+pub fn noteSequenceWith(xfm: *Transformer, slot: u32, prompt: []const u32, generated: []const u32, retain_slot: bool) void {
     if (slot == 0 or nativeDrafter(xfm) == null) return;
     const b = xfm.plugin.?;
     var to: usize = 0;
@@ -1786,13 +1810,18 @@ pub fn noteSequence(xfm: *Transformer, slot: u32, prompt: []const u32, generated
         if (q.at < b.seqs[to].at) to = i;
     }
     const q = &b.seqs[to];
+    if (q.retained and q.slot != 0 and q.slot != slot) {
+        if (b.table.release_slot) |f| f(b.model, q.slot);
+    }
     q.tokens.clearRetainingCapacity();
     q.slot = 0;
+    q.retained = false;
     q.tokens.appendSlice(std.heap.c_allocator, prompt) catch return;
     q.tokens.appendSlice(std.heap.c_allocator, generated) catch return;
     b.clock += 1;
     q.slot = slot;
     q.at = b.clock;
+    q.retained = retain_slot;
 }
 
 /// A recorded slot and the positions its sequence shares with a prompt. `tail`: the record past them (a repeated
@@ -1803,10 +1832,19 @@ pub const Adopt = struct { slot: u32, len: u64, tail: []const u32 = &.{} };
 /// went to the request that repeated it. Null unless they agree over half of `prompt`: one that shares a template's
 /// first ids with a record would take its state and leave the conversation that owns it none.
 pub fn adoptFor(xfm: *const Transformer, prompt: []const u32) ?Adopt {
+    return adoptSearch(xfm, prompt, false);
+}
+
+/// Like `adoptFor`, restricted to slots whose GPU drafter state is still retained (skips released greedy or already-adopted slots).
+pub fn adoptRetainedFor(xfm: *const Transformer, prompt: []const u32) ?Adopt {
+    return adoptSearch(xfm, prompt, true);
+}
+
+fn adoptSearch(xfm: *const Transformer, prompt: []const u32, retained_only: bool) ?Adopt {
     if (nativeDrafter(xfm) == null) return null;
     var best: ?Adopt = null;
     var newest: u64 = 0;
-    for (xfm.plugin.?.seqs) |q| if (q.slot != 0) {
+    for (xfm.plugin.?.seqs) |q| if (q.slot != 0 and (!retained_only or q.retained)) {
         const n = std.mem.indexOfDiff(u32, q.tokens.items, prompt) orelse @min(q.tokens.items.len, prompt.len);
         if (n == 0 or n * 2 < prompt.len) continue;
         if (best == null or n > best.?.len or (n == best.?.len and q.at > newest)) {
@@ -3216,6 +3254,61 @@ test "plugin driver: a prompt names the finished slot whose sequence it repeats"
     x.plugin = &plain_bound;
     noteSequence(&x, 9, &.{ 1, 2 }, &.{});
     try t.expect(adoptFor(&x, &.{ 1, 2 }) == null);
+}
+
+// Bar: unretained slots release immediately on settle.release; retained slots defer release until evicted from seqs[4].
+test "plugin driver: noteSequenceWith releases unretained slots immediately and evicted retained slots on overwrite" {
+    const t = std.testing;
+    const Fake = struct {
+        var released: [8]u32 = @splat(0);
+        var n_released: usize = 0;
+        fn step(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn releaseSlot(_: *anyopaque, slot: u32) callconv(.c) void {
+            if (n_released < released.len) {
+                released[n_released] = slot;
+                n_released += 1;
+            }
+        }
+        const drafter: abi.NativeDrafter = .{ .step = &step };
+        const spec: abi.SpecHooks = .{ .native_drafter = &drafter };
+        const table: abi.ModelTable = .{ .name = .of("native_release"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .release_slot = &releaseSlot, .cache = &.{}, .spec = &spec, .weights = &.{} };
+    };
+    Fake.n_released = 0;
+    var m: u8 = 0;
+    var bound: Bound = .{ .table = &Fake.table, .model = &m };
+    defer for (&bound.seqs) |*q| q.tokens.deinit(std.heap.c_allocator);
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+
+    // Unretained slot (greedy): noted for copy-drafting, released immediately by settle.release.
+    noteSequenceWith(&x, 1, &.{ 10, 20 }, &.{30}, false);
+    var c1: ForwardCtx = undefined;
+    c1.plugin_slot = 1;
+    settle.release(&x, &c1);
+    try t.expectEqual(@as(usize, 1), Fake.n_released);
+    try t.expectEqual(@as(u32, 1), Fake.released[0]);
+    try t.expectEqualSlices(u32, &.{30}, adoptFor(&x, &.{ 10, 20 }).?.tail);
+    try t.expect(adoptRetainedFor(&x, &.{ 10, 20 }) == null);
+
+    // Retained slots (sampled): settle.release defers release while in seqs[4]; a 5th entry evicts the oldest retained slot.
+    for ([_]u32{ 2, 3, 4, 5 }) |id| {
+        noteSequenceWith(&x, id, &.{id}, &.{}, true);
+        var c: ForwardCtx = undefined;
+        c.plugin_slot = id;
+        settle.release(&x, &c);
+    }
+    try t.expectEqual(@as(u32, 2), adoptRetainedFor(&x, &.{2}).?.slot);
+    try t.expectEqual(@as(usize, 1), Fake.n_released);
+    // Evicting slot 2 triggers release_slot(2).
+    noteSequenceWith(&x, 6, &.{6}, &.{}, true);
+    try t.expectEqual(@as(usize, 2), Fake.n_released);
+    try t.expectEqual(@as(u32, 2), Fake.released[1]);
+    // Adopting slot 3 clears its retained bit so subsequent eviction does not double-release it.
+    bound.clearRetainedSlot(3);
+    noteSequenceWith(&x, 7, &.{7}, &.{}, false);
+    try t.expectEqual(@as(usize, 2), Fake.n_released);
 }
 
 // Bar: a round's reported position is the start plus the tokens it committed, exactly: one reaching past it (the

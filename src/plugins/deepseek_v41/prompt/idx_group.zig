@@ -18,6 +18,9 @@ const std = @import("std");
 pub const bound_bytes: u64 = 5 << 29;
 /// A cell's most scratch bytes: the f32 scores, the bool candidate mask and the f32 masked scores.
 pub const cell_bytes: u64 = 9;
+/// Chunk start from which a tensor-parallel wide index layer row-shards spans across ranks:
+/// past 64k the wide scan outweighs the grouped `all_gather` + eval sync on 2-rank TB5 TP.
+pub const sp_auto_p0: usize = 65536;
 
 /// The spans of `n_spans` (each `span` rows, `nb` compressed positions their indexer scores) a wide layer builds before it
 /// evaluates their picks.
@@ -33,6 +36,35 @@ pub fn endsGroup(k: usize, g: usize, n_spans: usize) bool {
     return g < n_spans and (k + 1) % g == 0 and k + 1 < n_spans;
 }
 
+/// Padded row height each rank produces for a span of `rows` rows across `size` TP ranks so `all_gather`
+/// always receives identical shapes on every rank.
+pub fn shardRows(rows: usize, size: usize) usize {
+    return (rows + size - 1) / size;
+}
+
+/// Row slice `[lo, hi)` owned by TP `rank` of `size` inside a `rows`-row span, padded to `padded` rows for `all_gather`.
+pub const ShardRange = struct { lo: usize, hi: usize, padded: usize };
+
+pub fn shardRange(rows: usize, rank: usize, size: usize) ShardRange {
+    const padded = shardRows(rows, size);
+    return .{
+        .lo = @min(rows, rank * padded),
+        .hi = @min(rows, (rank + 1) * padded),
+        .padded = padded,
+    };
+}
+
+/// Whether auto TP row-sharded indexing activates for a wide chunk at `p0` (NAX GPUs only).
+pub fn spAutoActive(nax: bool, tp_size: usize, p0: usize, span: usize, region_rows: usize, L: usize) bool {
+    return nax and tp_size >= 2 and p0 >= sp_auto_p0 and span > region_rows and L > 0;
+}
+
+/// Whether wide prefill emits compact int32 candidate block IDs so later index layers score only the `kb * bs`
+/// candidate keys instead of all `nb` keys.
+pub fn gatherWideOn(nb: usize, bs: usize, kb: usize, topk: usize) bool {
+    if (bs == 0 or kb == 0) return false;
+    return @as(u128, nb) * 2 > @as(u128, 3) * kb * bs and @as(u128, kb - 1) * bs >= topk;
+}
 
 // ── tests ──
 const testing = std.testing;
@@ -173,4 +205,45 @@ test "idx_group: grouped and ungrouped selections are identical on a synthetic c
         if (p0 == 0) try testing.expect(unseen > 0);
         try testing.expect(real > Sel.L);
     }
+}
+
+test "idx_group: TP row shards partition every row once with identical padded shapes across tp sizes and odd L" {
+    for ([_]usize{ 2, 3, 4, 8 }) |size| {
+        for ([_]usize{ 1, 2, 3, 5, 17, 137, 255, 256, 257 }) |rows| {
+            const sr = shardRows(rows, size);
+            try testing.expect(sr >= 1);
+            try testing.expect(sr * size >= rows);
+            try testing.expect((sr - 1) * size < rows);
+            var covered: usize = 0;
+            for (0..size) |rank| {
+                const r = shardRange(rows, rank, size);
+                try testing.expectEqual(sr, r.padded);
+                try testing.expectEqual(covered, r.lo);
+                try testing.expect(r.hi >= r.lo and r.hi <= rows);
+                try testing.expect(r.hi - r.lo <= sr);
+                covered = r.hi;
+            }
+            try testing.expectEqual(rows, covered);
+        }
+    }
+    try testing.expect(!spAutoActive(false, 2, sp_auto_p0, 256, 16, 512));
+    try testing.expect(!spAutoActive(false, 4, sp_auto_p0 + 8192, 256, 16, 8192));
+    try testing.expect(!spAutoActive(true, 1, sp_auto_p0, 256, 16, 512));
+    try testing.expect(!spAutoActive(true, 2, sp_auto_p0 - 1, 256, 16, 512));
+    try testing.expect(!spAutoActive(true, 4, 16384, 256, 16, 8192));
+    try testing.expect(!spAutoActive(true, 2, sp_auto_p0, 16, 16, 512));
+    try testing.expect(!spAutoActive(true, 2, sp_auto_p0, 256, 16, 0));
+    try testing.expect(spAutoActive(true, 2, sp_auto_p0, 256, 16, 512));
+    try testing.expect(spAutoActive(true, 3, sp_auto_p0 + 1, 256, 16, 59));
+    try testing.expect(spAutoActive(true, 4, sp_auto_p0 + 8192, 256, 16, 8192));
+
+    // Release candidate-block gather gate: nb > 1.5 * kb * bs = 24576 and (kb - 1) * bs >= topk.
+    try testing.expect(!gatherWideOn(24576, 8, 2048, 512));
+    try testing.expect(gatherWideOn(24577, 8, 2048, 512));
+    try testing.expect(gatherWideOn(65536, 8, 2048, 512));
+    try testing.expect(gatherWideOn(65536, 8, 65, 512));
+    try testing.expect(!gatherWideOn(65536, 8, 64, 512));
+    try testing.expect(!gatherWideOn(65536, 0, 2048, 512));
+    try testing.expect(!gatherWideOn(65536, 0, 2048, 0));
+    try testing.expect(!gatherWideOn(100, std.math.maxInt(u32), std.math.maxInt(u32), 512));
 }

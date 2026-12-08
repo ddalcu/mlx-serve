@@ -23,6 +23,10 @@ const gelu_blk = @import("../../sdk/blocks/mlp/gelu.zig");
 const modulate_blk = @import("../../sdk/blocks/dit/modulate.zig");
 const timestep = @import("../../sdk/blocks/dit/timestep.zig");
 const flow_match = @import("../../sdk/blocks/schedulers/flow_match.zig");
+const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const kern = @import("kernels.zig");
+const io_util = @import("../../sdk/util/io_util.zig");
+const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 
 const S = mlx.mlx_stream;
 const A = mlx.mlx_array;
@@ -150,14 +154,12 @@ const Block = struct {
     /// Pixal3D: the block's projection of the pixel-aligned features, added to the cross-attention output.
     proj: ?Linear,
 
-    fn load(w: *const Weights, i: usize, channels: usize, cond_ch: usize, mlp: usize, group_size: u32) !Block {
+    /// `proj_in`: Pixal3D's pixel-feature width (null for TRELLIS.2), read before any int8 copy replaces the weights.
+    fn load(w: *const Weights, i: usize, channels: usize, cond_ch: usize, mlp: usize, proj_in: ?usize) !Block {
         const c: u32 = @intCast(channels);
-        var key: [96]u8 = undefined;
-        const proj_w = w.get(try std.fmt.bufPrint(&key, "blocks.{d}.cross_attn.proj_linear.weight", .{i}));
-        const proj_scales = w.get(try std.fmt.bufPrint(&key, "blocks.{d}.cross_attn.proj_linear.scales", .{i}));
         // Pixal3D nests the cross-attention one level down, beside its proj_linear.
         var pre_buf: [64]u8 = undefined;
-        const cross = try std.fmt.bufPrint(&pre_buf, "blocks.{d}.cross_attn{s}", .{ i, if (proj_w != null) ".cross_attn_block" else "" });
+        const cross = try std.fmt.bufPrint(&pre_buf, "blocks.{d}.cross_attn{s}", .{ i, if (proj_in != null) ".cross_attn_block" else "" });
         return .{
             .modulation = try scope_mod.getW(w, "blocks.{d}.modulation", .{i}),
             .norm2_w = try scope_mod.getW(w, "blocks.{d}.norm2.weight", .{i}),
@@ -173,7 +175,7 @@ const Block = struct {
             .cross_k_gamma = try scope_mod.getW(w, "{s}.k_rms_norm.gamma", .{cross}),
             .fc1 = try scope_mod.linear(w, "blocks.{d}.mlp.mlp.0", .{i}, c),
             .fc2 = try scope_mod.linear(w, "blocks.{d}.mlp.mlp.2", .{i}, @intCast(mlp)),
-            .proj = if (proj_w) |pw| try scope_mod.linear(w, "blocks.{d}.cross_attn.proj_linear", .{i}, @intCast(inWidth(pw, proj_scales, group_size))) else null,
+            .proj = if (proj_in) |n| try scope_mod.linear(w, "blocks.{d}.cross_attn.proj_linear", .{i}, @intCast(n)) else null,
         };
     }
 };
@@ -192,6 +194,35 @@ pub const Taps = struct {
     blk0: A = NONE,
     blk_last: A = NONE,
 };
+
+/// One block's cross-attention keys and values over a conditioning sequence, heads-major `[1, H, Lc, D]`, K normed.
+pub const CrossKv = struct { k: A, v: A };
+
+/// Every block's `CrossKv` for one conditioning (`Dit.crossKv`).
+pub const Cross = struct {
+    gpa: std.mem.Allocator,
+    kv: []CrossKv,
+    /// How many of `kv` are built (the rest is undefined).
+    done: usize,
+
+    pub fn deinit(self: *Cross) void {
+        for (self.kv[0..self.done]) |p| {
+            _ = mlx.mlx_array_free(p.k);
+            _ = mlx.mlx_array_free(p.v);
+        }
+        self.gpa.free(self.kv);
+    }
+};
+
+/// What a block's cross attention reads: the raw conditioning (projected inside each block) or every block's `CrossKv`.
+pub const Cond = union(enum) { raw: A, kv: []const CrossKv };
+
+fn asyncEval(x: A) !void {
+    const one = [1]A{x};
+    const v = mlx.mlx_vector_array_new_data(&one, 1);
+    defer _ = mlx.mlx_vector_array_free(v);
+    try mlx.check(mlx.mlx_async_eval(v));
+}
 
 pub const Dit = struct {
     gpa: std.mem.Allocator,
@@ -213,7 +244,7 @@ pub const Dit = struct {
 
     /// `act`: dtype of the blocks (bf16 as published; f32 for the oracle bars). The input, time and
     /// output layers always run f32, like the reference's unconverted layers.
-    pub fn load(gpa: std.mem.Allocator, w: *const Weights, act: mlx.mlx_dtype, group_size: u32) !Dit {
+    pub fn load(gpa: std.mem.Allocator, w: *Weights, act: mlx.mlx_dtype, group_size: u32) !Dit {
         var blocks_n: usize = 0;
         var key: [64]u8 = undefined;
         while (w.get(try std.fmt.bufPrint(&key, "blocks.{d}.modulation", .{blocks_n})) != null) blocks_n += 1;
@@ -226,6 +257,11 @@ pub const Dit = struct {
         const kv_pre = if (w.get("blocks.0.cross_attn.to_kv.weight") != null) "blocks.0.cross_attn.to_kv" else "blocks.0.cross_attn.cross_attn_block.to_kv";
         const kv_in = inWidth(try scope_mod.getW(w, "{s}.weight", .{kv_pre}), w.get(try std.fmt.bufPrint(&key, "{s}.scales", .{kv_pre})), group_size);
         const fc_w = mlx.getShape(try scope_mod.getW(w, "blocks.0.mlp.mlp.0.weight", .{}));
+        const proj_in: ?usize = if (w.get("blocks.0.cross_attn.proj_linear.weight")) |pw|
+            inWidth(pw, w.get("blocks.0.cross_attn.proj_linear.scales"), group_size)
+        else
+            null;
+        if (w8a8.w8a8State().enabled and w8a8.nax()) try convertW8a8(w, @intCast(in_w[0]));
         var d = Dit{
             .gpa = gpa,
             .act = act,
@@ -256,7 +292,7 @@ pub const Dit = struct {
         try d.owned.append(gpa, d.ones);
         gpa.free(d.blocks);
         d.blocks = try gpa.alloc(Block, blocks_n);
-        for (d.blocks, 0..) |*b, i| b.* = try Block.load(w, i, d.channels, kv_in, @intCast(fc_w[0]), group_size);
+        for (d.blocks, 0..) |*b, i| b.* = try Block.load(w, i, d.channels, kv_in, @intCast(fc_w[0]), proj_in);
         return d;
     }
 
@@ -281,41 +317,115 @@ pub const Dit = struct {
         return sc.mul(n, try sc.astype(gamma, .float32));
     }
 
-    /// Attention over `[1, L, H, D]` q and `[1, Lk, H, D]` k, v; returns `[1, L, C]`.
-    fn attend(self: *const Dit, sc: *Scope, q: A, k: A, v: A) !A {
-        const perm = [_]c_int{ 0, 2, 1, 3 };
+    /// Attention over heads-major `[1, H, L, D]` q and `[1, H, Lk, D]` k, v; returns `[1, L, C]`.
+    fn attendHeads(self: *const Dit, sc: *Scope, q: A, k: A, v: A, int8: bool) !A {
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
-        const o = try sc.sdpa(try sc.transpose(q, &perm), try sc.transpose(k, &perm), try sc.transpose(v, &perm), scale);
-        const sh = mlx.getShape(q);
-        return sc.reshape(try sc.transpose(o, &perm), &.{ sh[0], sh[1], @intCast(self.channels) });
+        const o8 = if (int8 and w8a8.w8a8State().enabled) try int8_attn.attentionHeads(q, k, v, scale, sc.s) else null;
+        const o = if (o8) |o| try sc.keep(o) else try sc.sdpa(q, k, v, scale);
+        return sc.reshape(try sc.transpose(o, &.{ 0, 2, 1, 3 }), &.{ 1, mlx.getShape(q)[2], @intCast(self.channels) });
+    }
+
+    /// `attendHeads` over `[1, L, H, D]` q and `[1, Lk, H, D]` k, v.
+    fn attend(self: *const Dit, sc: *Scope, q: A, k: A, v: A, int8: bool) !A {
+        const perm = [_]c_int{ 0, 2, 1, 3 };
+        return self.attendHeads(sc, try sc.transpose(q, &perm), try sc.transpose(k, &perm), try sc.transpose(v, &perm), int8);
     }
 
     fn heads4(self: *const Dit, sc: *Scope, x: A, rows: c_int) !A {
         return sc.reshape(x, &.{ 1, rows, @intCast(self.heads), @intCast(self.head_dim) });
     }
 
-    fn block(self: *const Dit, sc: *Scope, b: *const Block, x_in: A, mod: A, cond: A, proj: Proj, rope: Rope) !A {
-        const c: c_int = @intCast(self.channels);
-        const l: c_int = mlx.getShape(x_in)[1];
+    /// `[1, L, C]` as `[L, C]`.
+    fn rows2(sc: *Scope, x: A) !A {
+        const sh = mlx.getShape(x);
+        return sc.reshape(x, &.{ sh[1], sh[2] });
+    }
+
+    /// Self attention over `h`, before the output projection: `[1, L, C]`.
+    fn selfAttention(self: *const Dit, sc: *Scope, b: *const Block, h: A, rope: Rope) !A {
+        const l: c_int = mlx.getShape(h)[1];
+        const hd: c_int = @intCast(self.heads);
+        const dim: c_int = @intCast(self.head_dim);
+        if (self.head_dim == kern.HEAD) if (b.qkv.bias) |bias| {
+            const y = try b.qkv.project(sc, h);
+            if (try kern.qkvHeads(try rows2(sc, y), bias, b.self_q_gamma, b.self_k_gamma, .{ rope.cos, rope.sin }, hd, hd, HEAD_NORM_EPS, sc.s)) |r| {
+                return self.attendHeads(sc, try sc.keep(r.q), try sc.keep(r.k), try sc.keep(r.v), true);
+            }
+        };
+        const qkv = try sc.reshape(try b.qkv.forward(sc, h), &.{ 1, l, 3, hd, dim });
+        const q = try sc.astype(try rope.apply(sc, try self.headNorm(sc, try sc.reshape(try sc.slice(qkv, 2, 0, 1), &.{ 1, l, hd, dim }), b.self_q_gamma)), self.act);
+        const k = try sc.astype(try rope.apply(sc, try self.headNorm(sc, try sc.reshape(try sc.slice(qkv, 2, 1, 2), &.{ 1, l, hd, dim }), b.self_k_gamma)), self.act);
+        const v = try sc.reshape(try sc.slice(qkv, 2, 2, 3), &.{ 1, l, hd, dim });
+        return self.attend(sc, q, k, v, true);
+    }
+
+    /// Block `b`'s cross-attention keys and values over `cond` (`[1, Lc, cond_ch]`, in the block dtype).
+    fn crossKvOf(self: *const Dit, sc: *Scope, b: *const Block, cond: A) !CrossKv {
+        const lc: c_int = mlx.getShape(cond)[1];
+        const hd: c_int = @intCast(self.heads);
+        const dim: c_int = @intCast(self.head_dim);
+        if (self.head_dim == kern.HEAD) if (b.cross_kv.bias) |kb| {
+            if (try kern.crossKv(try rows2(sc, try b.cross_kv.project(sc, cond)), kb, b.cross_k_gamma, hd, HEAD_NORM_EPS, sc.s)) |r|
+                return .{ .k = try sc.keep(r.k), .v = try sc.keep(r.v) };
+        };
+        const perm = [_]c_int{ 0, 2, 1, 3 };
+        const ckv = try sc.reshape(try b.cross_kv.forward(sc, cond), &.{ 1, lc, 2, hd, dim });
+        const ck = try sc.astype(try self.headNorm(sc, try sc.reshape(try sc.slice(ckv, 2, 0, 1), &.{ 1, lc, hd, dim }), b.cross_k_gamma), self.act);
+        const cv = try sc.reshape(try sc.slice(ckv, 2, 1, 2), &.{ 1, lc, hd, dim });
+        return .{ .k = try sc.transpose(ck, &perm), .v = try sc.transpose(cv, &perm) };
+    }
+
+    /// Every block's `CrossKv` over `cond` (`[1, Lc, cond_ch]`), evaluated: a flow's conditioning is the same at every
+    /// step, so its keys and values are projected once.
+    pub fn crossKv(self: *const Dit, s: S, cond: A) !Cross {
+        var sc = Scope.init(self.gpa, s);
+        defer sc.deinit();
+        const cond_a = try sc.astype(cond, self.act);
+        var out = Cross{ .gpa = self.gpa, .kv = try self.gpa.alloc(CrossKv, self.blocks.len), .done = 0 };
+        errdefer out.deinit();
+        for (self.blocks, out.kv) |*b, *kv| {
+            var bsc = Scope.init(self.gpa, s);
+            defer bsc.deinit();
+            const r = try self.crossKvOf(&bsc, b, cond_a);
+            try mlx.check(mlx.mlx_array_eval(r.k));
+            try mlx.check(mlx.mlx_array_eval(r.v));
+            kv.* = .{ .k = bsc.out(r.k), .v = bsc.out(r.v) };
+            out.done += 1;
+        }
+        return out;
+    }
+
+    /// Cross attention of `h` over `kv`, before the output projection: `[1, L, C]`.
+    fn crossAttention(self: *const Dit, sc: *Scope, b: *const Block, h: A, kv: CrossKv) !A {
+        const l: c_int = mlx.getShape(h)[1];
+        const hd: c_int = @intCast(self.heads);
+        const fused = if (self.head_dim == kern.HEAD) if (b.cross_q.bias) |qb|
+            try kern.crossQ(try rows2(sc, try b.cross_q.project(sc, h)), qb, b.cross_q_gamma, hd, HEAD_NORM_EPS, sc.s)
+        else
+            null else null;
+        const q = if (fused) |q| try sc.keep(q) else try sc.transpose(try sc.astype(try self.headNorm(sc, try self.heads4(sc, try b.cross_q.forward(sc, h), l), b.cross_q_gamma), self.act), &.{ 0, 2, 1, 3 });
+        return self.attendHeads(sc, q, kv.k, kv.v, false);
+    }
+
+    /// `gelu_tanh(fc1(h))`.
+    fn mlpAct(_: *const Dit, sc: *Scope, b: *const Block, h: A) !A {
+        const y = try b.fc1.project(sc, h);
+        if (b.fc1.bias) |bias| if (try kern.biasGelu(try rows2(sc, y), bias, sc.s)) |r|
+            return sc.reshape(try sc.keep(r), mlx.getShape(y));
+        return geluTanh(sc, if (b.fc1.bias) |bias| try sc.add(y, bias) else y);
+    }
+
+    fn block(self: *const Dit, sc: *Scope, b: *const Block, x_in: A, mod: A, kv: CrossKv, proj: Proj, rope: Rope) !A {
         const m = try sc.add(try asLike(sc, b.modulation, mod), mod);
         var parts: [6]A = undefined;
         for (&parts, 0..) |*p, i| p.* = try sc.slice(m, 1, @intCast(i * self.channels), @intCast((i + 1) * self.channels));
         const shift_msa, const scale_msa, const gate_msa, const shift_mlp, const scale_mlp, const gate_mlp = parts;
 
         var h = try modulate(sc, try layerNorm(sc, x_in, NONE, NONE, LN_EPS), shift_msa, scale_msa);
-        const qkv = try sc.reshape(try b.qkv.forward(sc, h), &.{ 1, l, 3, @intCast(self.heads), @intCast(self.head_dim) });
-        const q = try sc.astype(try rope.apply(sc, try self.headNorm(sc, try sc.reshape(try sc.slice(qkv, 2, 0, 1), &.{ 1, l, @intCast(self.heads), @intCast(self.head_dim) }), b.self_q_gamma)), self.act);
-        const k = try sc.astype(try rope.apply(sc, try self.headNorm(sc, try sc.reshape(try sc.slice(qkv, 2, 1, 2), &.{ 1, l, @intCast(self.heads), @intCast(self.head_dim) }), b.self_k_gamma)), self.act);
-        const v = try sc.reshape(try sc.slice(qkv, 2, 2, 3), &.{ 1, l, @intCast(self.heads), @intCast(self.head_dim) });
-        var x = try sc.add(x_in, try sc.mul(try b.self_out.forward(sc, try self.attend(sc, q, k, v)), gate_msa));
+        var x = try sc.add(x_in, try sc.mul(try b.self_out.forward(sc, try self.selfAttention(sc, b, h, rope)), gate_msa));
 
         h = try layerNorm(sc, x, try asLike(sc, b.norm2_w, x), try asLike(sc, b.norm2_b, x), LN_EPS);
-        const lc: c_int = mlx.getShape(cond)[1];
-        const cq = try sc.astype(try self.headNorm(sc, try self.heads4(sc, try b.cross_q.forward(sc, h), l), b.cross_q_gamma), self.act);
-        const ckv = try sc.reshape(try b.cross_kv.forward(sc, cond), &.{ 1, lc, 2, @intCast(self.heads), @intCast(self.head_dim) });
-        const ck = try sc.astype(try self.headNorm(sc, try sc.reshape(try sc.slice(ckv, 2, 0, 1), &.{ 1, lc, @intCast(self.heads), @intCast(self.head_dim) }), b.cross_k_gamma), self.act);
-        const cv = try sc.reshape(try sc.slice(ckv, 2, 1, 2), &.{ 1, lc, @intCast(self.heads), @intCast(self.head_dim) });
-        var cross = try b.cross_out.forward(sc, try self.attend(sc, cq, ck, cv));
+        var cross = try b.cross_out.forward(sc, try self.crossAttention(sc, b, h, kv));
         switch (proj) {
             .none => if (b.proj != null) return error.MissingProjFeatures,
             .zero => cross = try sc.add(cross, try asLike(sc, (b.proj orelse return error.NotAProjDit).bias.?, cross)),
@@ -324,24 +434,32 @@ pub const Dit = struct {
         x = try sc.add(x, cross);
 
         h = try modulate(sc, try layerNorm(sc, x, NONE, NONE, LN_EPS), shift_mlp, scale_mlp);
-        h = try b.fc2.forward(sc, try geluTanh(sc, try b.fc1.forward(sc, h)));
-        _ = c;
+        h = try b.fc2.forward(sc, try self.mlpAct(sc, b, h));
         return sc.add(x, try sc.mul(h, gate_mlp));
     }
 
     /// One velocity prediction. `x` `[1, L, in]` f32, `cond` `[1, Lc, cond_ch]`, `t` the model
     /// timestep (1000 * flow time). Returns `[1, L, out]` f32.
     pub fn forward(self: *const Dit, sc: *Scope, x: A, t: f32, cond: A, proj_in: Proj, rope: Rope, taps: ?*Taps) !A {
+        return self.forwardCond(sc, x, t, .{ .raw = cond }, proj_in, rope, taps);
+    }
+
+    /// `forward` over a `Cond`: `.kv` skips the per-block projection of the conditioning.
+    pub fn forwardCond(self: *const Dit, sc: *Scope, x: A, t: f32, cond: Cond, proj_in: Proj, rope: Rope, taps: ?*Taps) !A {
         var h = try sc.astype(try self.input.forward(sc, x), self.act);
         if (taps) |tp| tp.h_in = h;
         const mod = try sc.astype(try self.ada.forward(sc, try sc.silu(try self.timeEmbedding(sc, t))), self.act);
-        const cond_a = try sc.astype(cond, self.act);
+        const cond_a = switch (cond) {
+            .raw => |c| try sc.astype(c, self.act),
+            .kv => NONE,
+        };
         const proj: Proj = switch (proj_in) {
             .feats => |p| .{ .feats = try sc.astype(p, self.act) },
             else => proj_in,
         };
-        // Each block in its own scope, evaluated and freed: at tens of thousands of tokens one block's
-        // intermediates are gigabytes, and thirty of them kept alive until the step ends would not fit.
+        // Each block in its own scope, submitted and freed: at tens of thousands of tokens one block's
+        // intermediates are gigabytes, and thirty of them kept alive until the step ends would not fit. Block i+1 is
+        // built while block i runs, and block i-1 is waited for before that: two blocks in flight, never more.
         var cur: ?A = null;
         errdefer if (cur) |c| {
             _ = mlx.mlx_array_free(c);
@@ -349,8 +467,13 @@ pub const Dit = struct {
         for (self.blocks, 0..) |*b, i| {
             var bsc = Scope.init(sc.a, sc.s);
             defer bsc.deinit();
-            const y = try self.block(&bsc, b, h, mod, cond_a, proj, rope);
-            try mlx.check(mlx.mlx_array_eval(y));
+            const kv = switch (cond) {
+                .raw => try self.crossKvOf(&bsc, b, cond_a),
+                .kv => |all| all[i],
+            };
+            const y = try self.block(&bsc, b, h, mod, kv, proj, rope);
+            try asyncEval(y);
+            if (cur) |c| try mlx.check(mlx.mlx_array_eval(c));
             if (taps) |tp| {
                 if (i == 0) tp.blk0 = try sc.keep(bsc.out(y));
                 if (i + 1 == self.blocks.len) tp.blk_last = try sc.keep(bsc.out(y));
@@ -365,6 +488,14 @@ pub const Dit = struct {
         return self.out.forward(sc, h);
     }
 };
+
+/// The block linears go int8 (`--w8a8`): each int8 copy REPLACES its packed arrays in `w`, where
+/// `scope_mod.linear` finds it. The probe fixes the pack's (bits, group size).
+fn convertW8a8(w: *Weights, channels: u32) !void {
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    _ = try w.w8.convert(w.allocator, &w.map, .{ .base = "blocks.0.self_attn.to_qkv", .in_features = channels }, s);
+}
 
 /// `x * (1 + scale) + shift`, the 1 in the modulation's dtype.
 fn modulate(sc: *Scope, x: A, shift: A, scale: A) !A {
@@ -648,12 +779,12 @@ pub const Flow = struct {
     /// Pixal3D's pixel-aligned features; the negative branch reads them as zeros.
     proj: ?A = null,
 
-    fn velocity(self: Flow, sc: *Scope, x: A, t: f64, cfg: SamplerCfg) !A {
+    fn velocity(self: Flow, sc: *Scope, x: A, t: f64, cfg: SamplerCfg, cross: *const [2]?Cross) !A {
         const tm: f32 = @floatCast(1000 * t);
         const inp = if (self.concat) |c| try sc.concat(&.{ x, c }, 2) else x;
-        const pos = try self.dit.forward(sc, inp, tm, self.cond, if (self.proj) |p| .{ .feats = p } else .none, self.rope, null);
+        const pos = try self.dit.forwardCond(sc, inp, tm, .{ .kv = cross[0].?.kv }, if (self.proj) |p| .{ .feats = p } else .none, self.rope, null);
         if (!guidedAt(cfg, t)) return pos;
-        const neg = try self.dit.forward(sc, inp, tm, self.neg_cond, if (self.proj != null) .zero else .none, self.rope, null);
+        const neg = try self.dit.forwardCond(sc, inp, tm, .{ .kv = cross[1].?.kv }, if (self.proj != null) .zero else .none, self.rope, null);
         return guide(sc, x, t, pos, neg, cfg);
     }
 
@@ -663,14 +794,22 @@ pub const Flow = struct {
         const sched = try gpa.alloc(f64, cfg.steps + 1);
         defer gpa.free(sched);
         timeSchedule(sched, cfg.rescale_t);
+        // The conditioning is the same at every step: each branch's cross-attention keys and values are projected once.
+        var cross = [2]?Cross{ try self.dit.crossKv(s, self.cond), null };
+        defer for (&cross) |*c| if (c.*) |*cc| cc.deinit();
+        for (sched[0..cfg.steps]) |t| if (guidedAt(cfg, t)) {
+            cross[1] = try self.dit.crossKv(s, self.neg_cond);
+            break;
+        };
         var x = mlx.mlx_array_new();
         _ = mlx.mlx_array_set(&x, noise);
         errdefer _ = mlx.mlx_array_free(x);
+        defer w8a8.dropMemo();
         for (0..cfg.steps) |i| {
             var sc = Scope.init(gpa, s);
             defer sc.deinit();
             const t = sched[i];
-            const v = try self.velocity(&sc, x, t, cfg);
+            const v = try self.velocity(&sc, x, t, cfg, &cross);
             const next = try sc.sub(x, try sc.mulLike(v, @floatCast(t - sched[i + 1])));
             try mlx.check(mlx.mlx_array_eval(next));
             _ = mlx.mlx_array_free(x);
@@ -841,6 +980,11 @@ test "trellis2 dit: a projection's input width comes from the scales once its we
 
 /// A tiny two-head DiT (one block, 128 channels) with deterministic weights, in the published key layout.
 fn tinyDitWeights(gpa: std.mem.Allocator) !Weights {
+    return tinyDitWeightsAt(gpa, 128, 2);
+}
+
+/// `tinyDitWeights` at `c` channels over `heads` heads.
+fn tinyDitWeightsAt(gpa: std.mem.Allocator, comptime c: c_int, comptime heads: c_int) !Weights {
     var w = Weights.init(gpa);
     errdefer w.deinit();
     var seed: u32 = 12345;
@@ -858,7 +1002,6 @@ fn tinyDitWeights(gpa: std.mem.Allocator) !Weights {
             try wt.map.put(try wt.allocator.dupe(u8, name), arr);
         }
     }.f;
-    const c = 128;
     inline for (.{
         .{ "input_layer.weight", &[_]c_int{ c, 8 } },
         .{ "t_embedder.mlp.0.weight", &[_]c_int{ c, 256 } },
@@ -870,8 +1013,8 @@ fn tinyDitWeights(gpa: std.mem.Allocator) !Weights {
         .{ "blocks.0.cross_attn.to_q.weight", &[_]c_int{ c, c } },
         .{ "blocks.0.cross_attn.to_kv.weight", &[_]c_int{ 2 * c, 64 } },
         .{ "blocks.0.cross_attn.to_out.weight", &[_]c_int{ c, c } },
-        .{ "blocks.0.mlp.mlp.0.weight", &[_]c_int{ 256, c } },
-        .{ "blocks.0.mlp.mlp.2.weight", &[_]c_int{ c, 256 } },
+        .{ "blocks.0.mlp.mlp.0.weight", &[_]c_int{ 2 * c, c } },
+        .{ "blocks.0.mlp.mlp.2.weight", &[_]c_int{ c, 2 * c } },
     }) |t| {
         try put(&w, &seed, t[0], t[1], 0.12, 0);
         const bias = comptime std.fmt.comptimePrint("{s}.bias", .{t[0][0 .. t[0].len - ".weight".len]});
@@ -883,7 +1026,7 @@ fn tinyDitWeights(gpa: std.mem.Allocator) !Weights {
     inline for (.{
         "blocks.0.self_attn.q_rms_norm.gamma",   "blocks.0.self_attn.k_rms_norm.gamma",
         "blocks.0.cross_attn.q_rms_norm.gamma",  "blocks.0.cross_attn.k_rms_norm.gamma",
-    }) |name| try put(&w, &seed, name, &[_]c_int{ 2, 64 }, 0.1, 1.0);
+    }) |name| try put(&w, &seed, name, &[_]c_int{ heads, c / heads }, 0.1, 1.0);
     return w;
 }
 
@@ -952,6 +1095,109 @@ test "trellis2 dit: an 8-bit pack of the block projections loads and tracks the 
     const want = try d_dense.forward(&sc, x, 0.5, cond, .none, rope, null);
     const got = try d_packed.forward(&sc, x, 0.5, cond, .none, rope, null);
     try expectClose("tiny dit 8-bit vs dense", &sc, got, want, 0.999, 0.02);
+}
+
+/// One velocity prediction of a tiny DiT over `l` voxels on a small grid, on `sc`'s stream.
+fn tinyForward(sc: *Scope, dit: *const Dit, l: usize) !A {
+    return tinyForwardWith(sc, dit, l, false);
+}
+
+/// `tinyForward`, the cross-attention keys and values projected once (`Dit.crossKv`) when `cached`.
+fn tinyForwardWith(sc: *Scope, dit: *const Dit, l: usize, cached: bool) !A {
+    const gpa = sc.a;
+    const xs = try gpa.alloc(f32, l * 8);
+    defer gpa.free(xs);
+    for (xs, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.37);
+    const cs = try gpa.alloc(f32, 8 * 64);
+    defer gpa.free(cs);
+    for (cs, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.11);
+    const coords = try gpa.alloc(i32, l * 4);
+    defer gpa.free(coords);
+    for (0..l) |i| coords[i * 4 ..][0..4].* = .{ 0, @intCast(i % 8), @intCast((i / 8) % 8), @intCast(i / 64) };
+    const x = try sc.fromF32(xs, &.{ 1, @intCast(l), 8 });
+    const cond = try sc.fromF32(cs, &.{ 1, 8, 64 });
+    const rope = try Rope.init(sc, coords, dit.head_dim);
+    if (!cached) return dit.forward(sc, x, 0.5, cond, .none, rope, null);
+    var cross = try dit.crossKv(sc.s, cond);
+    defer cross.deinit();
+    return dit.forwardCond(sc, x, 0.5, .{ .kv = cross.kv }, .none, rope, null);
+}
+
+test "trellis2 dit: the fused kernels track the op chain they replace (a CPU stream runs the chain)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var w = try tinyDitWeightsAt(gpa, 256, 2);
+    defer w.deinit();
+    var dit = try Dit.load(gpa, &w, .float32, 0);
+    defer dit.deinit();
+    try testing.expectEqual(@as(usize, 128), dit.head_dim);
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var gsc = Scope.init(gpa, gpu);
+    defer gsc.deinit();
+    var csc = Scope.init(gpa, cpu);
+    defer csc.deinit();
+    const got = try tinyForward(&gsc, &dit, 200);
+    const want = try tinyForward(&csc, &dit, 200);
+    try expectClose("tiny dit fused vs op chain", &gsc, got, want, 0.9999, 0.01);
+}
+
+test "trellis2 dit: cross-attention keys and values projected once match the per-block projection" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var w = try tinyDitWeightsAt(gpa, 256, 2);
+    defer w.deinit();
+    var dit = try Dit.load(gpa, &w, .float32, 0);
+    defer dit.deinit();
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    for ([_]S{ gpu, cpu }) |s| {
+        var sc = Scope.init(gpa, s);
+        defer sc.deinit();
+        const want = try tinyForwardWith(&sc, &dit, 200, false);
+        const got = try tinyForwardWith(&sc, &dit, 200, true);
+        try expectClose("cached cross kv vs per-block", &sc, got, want, 0.999999, 1e-4);
+    }
+}
+
+test "trellis2 dit: the w8a8 route stays within its bar of the packed forward and replaces the packed weights" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !w8a8.nax()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var dense = try tinyDitWeightsAt(gpa, 256, 2);
+    defer dense.deinit();
+    const prev = w8a8.w8a8State().enabled;
+    defer w8a8.w8a8State().enabled = prev;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    w8a8.w8a8State().enabled = false;
+    var packed_w = try packTinyDit(&dense, 64);
+    defer packed_w.deinit();
+    var d_packed = try Dit.load(gpa, &packed_w, .float32, 64);
+    defer d_packed.deinit();
+    const want = try tinyForward(&sc, &d_packed, 200);
+    try mlx.check(mlx.mlx_array_eval(want));
+    w8a8.w8a8State().enabled = true;
+    defer w8a8.dropMemo();
+    var int8_w = try packTinyDit(&dense, 64);
+    defer int8_w.deinit();
+    var d_int8 = try Dit.load(gpa, &int8_w, .float32, 64);
+    defer d_int8.deinit();
+    try testing.expect(int8_w.w8.get("blocks.0.self_attn.to_qkv") != null);
+    try testing.expect(int8_w.get("blocks.0.self_attn.to_qkv.weight") == null);
+    // cross_kv reads 64 inputs, short of the rotation block: it stays packed
+    try testing.expect(int8_w.get("blocks.0.cross_attn.to_kv.weight") != null);
+    const got = try tinyForward(&sc, &d_int8, 200);
+    const g = try w8a8.agreement(got, want, s);
+    std.debug.print("tiny dit w8a8: cos {d:.6} rms ratio {d:.6}\n", .{ g.cos, g.rms_ratio });
+    try testing.expect(g.cos < 0.99999);
+    try testing.expect(g.cos > 0.99);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 0.03);
 }
 
 test "trellis2 dit: an allocation failing anywhere in Dit.load leaves nothing leaked or freed twice" {
@@ -1100,4 +1346,86 @@ test "trellis2 oracle: the blocks in bf16, as the checkpoints are published, tra
     try flowOracle("ss_flow_img_dit_1_3B_64_bf16", "ss_flow.safetensors", true, null, .bfloat16, 0.99, 0.05);
     try flowOracle("slat_flow_img2shape_dit_1_3B_512_bf16", "slat_shape512.safetensors", false, null, .bfloat16, 0.99, 0.05);
     try flowOracle("slat_flow_imgshape2tex_dit_1_3B_512_bf16", "slat_tex512.safetensors", false, "concat", .bfloat16, 0.99, 0.05);
+}
+
+/// Seeded voxel coordinates in a 64^3 grid (repeats allowed: only the RoPE reads them).
+fn randomCoords(gpa: std.mem.Allocator, n: usize) ![]i32 {
+    const out = try gpa.alloc(i32, n * 4);
+    var rng: u32 = 7;
+    for (0..n) |i| {
+        out[i * 4] = 0;
+        for (1..4) |a| {
+            rng = rng *% 1664525 +% 1013904223;
+            out[i * 4 + a] = @intCast((rng >> 8) % 64);
+        }
+    }
+    return out;
+}
+
+/// One forward of the pack's `stem` DiT over `l` random voxels on seeded noise, timed (best of `reps`, ms); `resident`
+/// receives the MLX bytes the loaded DiT holds after it.
+fn packForward(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, stem: []const u8, l: usize, reps: usize, ms: *f64, resident: *usize) !A {
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var before: usize = 0;
+    _ = mlx.mlx_get_active_memory(&before);
+    var od = try openDit(io, gpa, dir, stem, .bfloat16);
+    defer od.deinit();
+    const coords = try randomCoords(gpa, l);
+    defer gpa.free(coords);
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    const rope = try Rope.init(&sc, coords, od.dit.head_dim);
+    const x = try w8a8.randn(&.{ 1, @intCast(l), 32 }, 1, .float32, s);
+    const cond = try w8a8.randn(&.{ 1, 1029, 1024 }, 2, .float32, s);
+    try mlx.check(mlx.mlx_array_eval(x));
+    try mlx.check(mlx.mlx_array_eval(cond));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    ms.* = std.math.inf(f64);
+    for (0..reps) |_| {
+        var isc = Scope.init(gpa, s);
+        defer isc.deinit();
+        const sw = io_util.Stopwatch.init(io);
+        const y = try od.dit.forward(&isc, x, 500, cond, .none, rope, null);
+        try mlx.check(mlx.mlx_array_eval(y));
+        ms.* = @min(ms.*, @as(f64, @floatFromInt(sw.read())) / 1e6);
+        _ = mlx.mlx_array_set(&out, y);
+    }
+    w8a8.dropMemo(); // job-end state: the last activation is not weights
+    var after: usize = 0;
+    _ = mlx.mlx_get_active_memory(&after);
+    resident.* = after -| before -| mlx.mlx_array_size(out) * mlx.mlx_array_itemsize(out);
+    return out;
+}
+
+// The lossy int8 route against the same pack's packed forward. TRELLIS2_WEIGHTS.
+test "trellis2 dit: on a real pack the w8a8 route stays within its bar of the packed forward and is billed" {
+    if (!w8a8.nax()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const wroot = env.get(.TRELLIS2_WEIGHTS) orelse return error.SkipZigTest;
+    const dir = try std.fmt.allocPrint(gpa, "{s}/ckpts", .{std.mem.span(wroot)});
+    defer gpa.free(dir);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const stem = "slat_flow_img2shape_dit_1_3B_1024_bf16";
+    const prev = w8a8.w8a8State().enabled;
+    defer w8a8.w8a8State().enabled = prev;
+    w8a8.w8a8State().enabled = false;
+    var packed_ms: f64 = 0;
+    var packed_bytes: usize = 0;
+    const want = try packForward(io, gpa, dir, stem, 4096, 3, &packed_ms, &packed_bytes);
+    defer _ = mlx.mlx_array_free(want);
+    w8a8.w8a8State().enabled = true;
+    var int8_ms: f64 = 0;
+    var int8_bytes: usize = 0;
+    const got = try packForward(io, gpa, dir, stem, 4096, 3, &int8_ms, &int8_bytes);
+    defer _ = mlx.mlx_array_free(got);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const g = try w8a8.agreement(got, want, s);
+    std.debug.print("[trellis2 dit w8a8] cos={d:.6} rms_ratio={d:.6} forward packed {d:.0} ms int8 {d:.0} ms resident packed={d} int8={d}\n", .{ g.cos, g.rms_ratio, packed_ms, int8_ms, packed_bytes, int8_bytes });
+    try testing.expect(g.cos < 0.99999); // the route engaged: a packed-numerics output would be identical
+    try testing.expect(g.cos > 0.99);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 0.03);
+    try w8a8.expectBilled(packed_bytes, int8_bytes, try w8a8.billedDelta(io, dir, &.{stem ++ ".safetensors"}));
 }
