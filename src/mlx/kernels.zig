@@ -17,6 +17,12 @@ pub inline fn source(comptime path: []const u8) @TypeOf(@embedFile("../" ++ path
     return @embedFile("../" ++ path);
 }
 
+/// A kernel launched at up to 1024 threads a group: M1/M2 compile a plain pipeline below 1024 when the kernel's
+/// registers are high, and the launch then fails there. `tg1024_header` makes the compiler fit 1024 on every family;
+/// `tg1024_tail` ends the source so MLX's explicit instantiation keeps its plain `[[kernel]]`.
+pub const tg1024_header = "#define kernel kernel, max_total_threads_per_threadgroup(1024)\n";
+pub const tg1024_tail = "\n#undef kernel\n";
+
 const Listed = struct { path: []const u8, digest: []const u8 };
 
 /// `digests.txt` alone: a unit that embedded the kernel texts would rebuild on every kernel edit.
