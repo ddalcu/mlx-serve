@@ -127,7 +127,13 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     // ── Phase 2: Slow path (first token, last token, logprobs, or pipeline miss) ──
     try self.resolvePendingToken();
 
-    if (try self.checkStop()) return null;
+    if (try self.checkStop()) {
+        if (self.has_pending_logits and (self.ssmWrittenInPlace() or self.xfm.ownsModuleDecodeState())) {
+            self.forwarded_stop = .{ self.next_token_id, 0 };
+            self.forwarded_stop_len = 1;
+        }
+        return null;
+    }
 
     const token = self.next_token_id;
     self.advanceStep(1);
@@ -702,4 +708,52 @@ pub fn lazyForward(xfm: *Transformer, ctx: *ForwardCtx, lazy_token: mlx.mlx_arra
     };
     StepTrace.lap(&sw, .flush);
     return logits;
+}
+
+test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending_logits is live" {
+    const testing = std.testing;
+    const plugin_cfg = @import("../plugin/config.zig");
+    const plugin_drv = @import("../plugin/driver.zig");
+    var binding = plugin_cfg.Binding{ .table = undefined, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    var bound: plugin_drv.Bound = .{ .table = undefined, .model = undefined };
+    var xfm: Transformer = undefined;
+    xfm.plugin = &bound;
+    xfm.config = .{ .plugin = &binding };
+
+    const eos = [_]u32{2};
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.done = false;
+    gen.sampling = .{};
+    gen.logprobs_n = 0;
+    gen.step = 2;
+    gen.max_tokens = 2;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.timer = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+    gen.generated_ids = .empty;
+    gen.eos_token_ids = &eos;
+    gen.consecutive_pad = 0;
+    gen.has_pending_token = false;
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+
+    // [stop] in Phase 2 with pending_logits live (pending token was forwarded, no lookahead): records 1 stop token.
+    gen.max_tokens = 3;
+    gen.next_token_id = 2;
+    gen.has_pending_logits = true;
+    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
+    try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
+
+    // [length] at max_tokens with no pending_logits: leaves forwarded_stop_len at 0.
+    gen.done = false;
+    gen.step = 2;
+    gen.max_tokens = 2;
+    gen.next_token_id = 7;
+    gen.has_pending_logits = false;
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(u32, 0), gen.forwarded_stop_len);
 }

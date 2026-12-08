@@ -454,7 +454,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             verdicts[k] = stopPending(drawn[k], ids, asks[k].stops);
         } else {
             drawn[k] = greedyVerdict(ids, picks[row .. row + ids.len]);
-            verdicts[k] = drawn[k];
+            verdicts[k] = stopPending(drawn[k], ids, asks[k].stops);
             row += ids.len;
         }
         accepted[k] = verdicts[k].accepted;
@@ -594,7 +594,7 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     const round = if (self.dspark_stochastic)
         try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &copy, .context)
     else
-        try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &copy, cap);
+        try dsparkGreedyRound(self, allocator, dsv41_mod, mdl, t1, cap, &copy);
     self.noteCopy(n, round.accepted);
     if (self.dspark_pol) |*pol| pol.copy.observe(found.?.suffix, @intCast(n), round.accepted);
     return self.commitDsparkRound(allocator, round, st.n);
@@ -625,7 +625,7 @@ pub fn dsparkStep(self: *Generator, allocator: std.mem.Allocator, comptime mod: 
     const round = if (self.dspark_stochastic)
         try self.dsparkStochasticRound(allocator, mod, mdl, t1, accepted_cap, null, .model)
     else
-        try mod.dsparkRound(mdl, allocator, &mdl.dec_state.?, t1, accepted_cap);
+        try dsparkGreedyRound(self, allocator, mod, mdl, t1, accepted_cap, null);
     return self.commitDsparkRound(allocator, round, mdl.dec_state.?.n);
 }
 
@@ -677,7 +677,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const round = if (self.dspark_stochastic)
         try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &d, .model)
     else
-        try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap);
+        try dsparkGreedyRound(self, allocator, dsv41_mod, mdl, t1, cap, &d);
     const verify_ms = msSince(&verify_watch);
     if (d.len == 0) samplePlainMs(self, verify_ms);
     for (d.confidence[0..d.len], 0..) |c, k| {
@@ -728,6 +728,37 @@ pub fn nextDraw(self: *Generator) SamplingParams {
     return sp;
 }
 
+fn dsparkGreedyRound(self: *Generator, allocator: std.mem.Allocator, comptime mod: type, mdl: anytype, t1: u32, accepted_cap: u32, draft: ?*const mod.DsparkDraft) !mod.DsparkRound {
+    var pending = if (draft) |d| try mod.dsparkBeginWith(mdl, allocator, &mdl.dec_state.?, t1, d) else try mod.dsparkBegin(mdl, allocator, &mdl.dec_state.?, t1);
+    defer pending.deinit();
+    var am = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am);
+    var masked = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(masked);
+    const vl = if (mod == dsv41_mod and dsv41_mod.exactServes(mdl) and mdl.exact.argmax and mdl.suppress.ctx != null) blk: {
+        const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+        defer _ = mlx.mlx_array_free(neg_inf);
+        try mlx.check(mlx.mlx_where(&masked, mdl.suppress, neg_inf, pending.vl_g, mdl.s));
+        break :blk masked;
+    } else pending.vl_g;
+    try mlx.check(mlx.mlx_argmax_axis(&am, vl, -1, false, mdl.s));
+    var am32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am32);
+    try mlx.check(mlx.mlx_astype(&am32, am, .int32, mdl.s));
+    try mlx.check(mlx.mlx_array_eval(am32));
+    const best = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
+    const ids = pending.verify[0 .. pending.b + 1];
+    var accepted: usize = 0;
+    while (accepted < pending.b and @as(u32, @intCast(best[accepted])) == ids[accepted + 1]) accepted += 1;
+    accepted = @min(accepted, accepted_cap);
+    const verdict = stopPending(.{ .accepted = @intCast(accepted), .next_token = @intCast(best[accepted]) }, ids, self.eos_token_ids);
+    pending.lapVerify(mdl);
+    var r = try mod.dsparkFinish(mdl, allocator, &mdl.dec_state.?, &pending, verdict.accepted, verdict.next_token);
+    if (mod == dsv41_mod) r.phases.draft_ns = mdl.ds_draft_ns;
+    mod.dsparkObserve(mdl, r.phases);
+    return r;
+}
+
 /// One stochastic DSpark round: dsv4's own greedy stage draft (a one-hot
 /// proposal) verified with the MTP acceptance machinery — filtered target
 /// probs at EVERY verify position (`probsAllPositions`, the request's own
@@ -744,7 +775,8 @@ pub fn nextDraw(self: *Generator) SamplingParams {
 pub fn dsparkStochasticRound(self: *Generator, allocator: std.mem.Allocator, comptime mod: type, mdl: anytype, t1: u32, accepted_cap: u32, copy: ?*const mod.DsparkDraft, source: DraftSource) !mod.DsparkRound {
     var pending = if (copy) |d| try mod.dsparkBeginWith(mdl, allocator, &mdl.dec_state.?, t1, d) else try mod.dsparkBegin(mdl, allocator, &mdl.dec_state.?, t1);
     defer pending.deinit();
-    const verdict = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, null, draftRule(self.dspark_typical, source == .context));
+    const drawn = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, null, draftRule(self.dspark_typical, source == .context));
+    const verdict = stopPending(drawn, pending.verify[0 .. pending.b + 1], self.eos_token_ids);
     pending.lapVerify(mdl);
 
     const round = try mod.dsparkFinish(mdl, allocator, &mdl.dec_state.?, &pending, verdict.accepted, verdict.next_token);
@@ -1560,4 +1592,16 @@ test "samplePlainMs: concurrent requests share model plain-step learning without
     samplePlainMs(&b, 400);
     try testing.expect(xfm.dspark_plain.ms < 33.5);
     try testing.expectEqual(xfm.dspark_plain.ms, b.dspark_pol.?.plain.ms);
+}
+
+test "dspark greedy verdict with stopPending cuts before first EOS and leaves post-EOS drafts uncommitted" {
+    const ids = [_]u32{ 10, 5, 2, 7 };
+    const picks = [_]i32{ 5, 2, 7, 9 };
+    const stops = [_]u32{2};
+    const greedy = greedyVerdict(&ids, &picks);
+    try testing.expectEqual(Verdict{ .accepted = 3, .next_token = 9 }, greedy);
+    const stopped = stopPending(greedy, &ids, &stops);
+    try testing.expectEqual(Verdict{ .accepted = 1, .next_token = 2 }, stopped);
+    // [length] block without EOS keeps all accepted drafts.
+    try testing.expectEqual(greedy, stopPending(greedy, &ids, &.{99}));
 }

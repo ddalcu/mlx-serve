@@ -53,8 +53,15 @@ fn appendDecodeEndCheckpoint(
         return cps;
     };
     out[out.len - 1] = cp;
-    log.info("  [hot-cache] decode-end checkpoint at {d} ({d} prompt + {d} generated)\n", .{ total_len, slot.full_prompt.len, total_len - slot.full_prompt.len });
+    logDecodeEndCheckpoint(total_len, slot.full_prompt.len, slot.full_prompt, gen.generated_ids.items);
     return out;
+}
+
+fn logDecodeEndCheckpoint(total_len: usize, prompt_len: usize, prompt: []const u32, generated: []const u32) void {
+    const gen_len = total_len -| prompt_len;
+    const shown = @min(gen_len, generated.len);
+    const tail = if (shown > 0) generated[shown -| 4 .. shown] else prompt[prompt.len -| 4 ..];
+    log.info("  [hot-cache] decode-end checkpoint at {d} ({d} prompt + {d} generated, tail={any})\n", .{ total_len, prompt_len, gen_len, tail });
 }
 
 /// PURE: the live state must describe exactly the committed tokens, past every prefill snapshot.
@@ -77,6 +84,17 @@ fn heldTokens(a: std.mem.Allocator, prompt: []const u32, forwarded: []const u32,
     return out;
 }
 
+/// Target length for a module decode-end checkpoint: drops the pipelined lookahead (and any post-EOS
+/// tokens from a verified block) so the next turn's rendered `prompt + reply + EOS` matches whole.
+fn moduleDecodeEndTargetLen(prompt_len: usize, forwarded: []const u32, stop: []const u32, eos_ids: []const u32) usize {
+    for (forwarded, 0..) |tok, i| {
+        if (generate_mod.isEosId(tok, eos_ids)) return prompt_len + i + 1;
+    }
+    const base = prompt_len + forwarded.len;
+    if (stop.len > 0 and generate_mod.isEosId(stop[0], eos_ids)) return base + 1;
+    return base;
+}
+
 /// A module-owned slot's state where decode stopped, committed beside its prompt boundary so the next turn resumes
 /// after the generated tail. A plugin captures at a prompt's last token: the slot is handed its own tokens and one
 /// more as a prompt it already stands at the end of, and refuses when it stands elsewhere.
@@ -94,17 +112,38 @@ fn commitModuleDecodeEnd(sch: *Scheduler, slot: *Slot, gen: *Generator, binding:
             mlx.dropLatchedErrorUnless(had_error);
             continue;
         }
-        const snap = plugin_driver.auxSnapshot(binding.xfm, gen.ctx.plugin_slot) orelse return;
+        var snap = plugin_driver.auxSnapshot(binding.xfm, gen.ctx.plugin_slot) orelse return;
         var info: plugin_abi.AuxSnapshotInfo = .{};
         if (!plugin_driver.auxDescribe(binding.xfm, snap, &info).isOk() or !std.mem.eql(u32, info.ids.slice(), ids) or mlx.errorPending()) {
             plugin_driver.auxFree(binding.xfm, snap);
             return;
         }
-        const st = hc.commitModuleTail(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session, slot.full_prompt.len, boundary_seq) catch |err| {
+        const target_len = moduleDecodeEndTargetLen(slot.full_prompt.len, forwarded, stop, gen.eos_token_ids);
+        if (target_len < ids.len) {
+            if (plugin_driver.auxSlice(binding.xfm, snap, target_len)) |sliced| {
+                var sliced_info: plugin_abi.AuxSnapshotInfo = .{};
+                if (plugin_driver.auxDescribe(binding.xfm, sliced, &sliced_info).isOk() and
+                    sliced_info.n > slot.full_prompt.len and
+                    sliced_info.n == sliced_info.ids.len and
+                    sliced_info.n <= target_len and
+                    std.mem.eql(u32, sliced_info.ids.slice(), ids[0..sliced_info.n]) and
+                    !mlx.errorPending())
+                {
+                    plugin_driver.auxFree(binding.xfm, snap);
+                    snap = sliced;
+                    info = sliced_info;
+                } else {
+                    mlx.dropLatchedErrorUnless(had_error);
+                    plugin_driver.auxFree(binding.xfm, sliced);
+                }
+            }
+        }
+        const commit_ids = info.ids.slice();
+        const st = hc.commitModuleTail(binding, snap, commit_ids, info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session, slot.full_prompt.len, boundary_seq) catch |err| {
             log.warn("[hot-cache] module decode-end commit failed: {s}\n", .{@errorName(err)});
             return;
         };
-        if (st == .ok) log.info("  [hot-cache] decode-end checkpoint at {d} ({d} prompt + {d} generated)\n", .{ ids.len, slot.full_prompt.len, ids.len - slot.full_prompt.len });
+        if (st == .ok) logDecodeEndCheckpoint(commit_ids.len, slot.full_prompt.len, slot.full_prompt, commit_ids[slot.full_prompt.len..]);
         return;
     }
     log.debug("[hot-cache] decode-end checkpoint skipped: the module stands past {d} prompt + {d} generated\n", .{ slot.full_prompt.len, forwarded.len });
@@ -412,4 +451,198 @@ test "decode-end checkpoint: taken only where the live state is the committed pr
     try testing.expect(!decodeEndCheckpointWanted(1000, 1200, 1201, 970));
     try testing.expect(!decodeEndCheckpointWanted(1000, 1200, 1199, 970));
     try testing.expect(!decodeEndCheckpointWanted(1000, 1200, 1200, 1200));
+}
+
+test "moduleDecodeEndTargetLen: drops lookahead and post-EOS rows on stop, preserves length turns" {
+    const eos = [_]u32{2};
+    // Plain pipelined [stop]: EOS + lookahead -> keeps EOS, drops lookahead.
+    try testing.expectEqual(@as(usize, 7), moduleDecodeEndTargetLen(4, &.{ 10, 11 }, &.{ 2, 99 }, &eos));
+    // Plain pipelined [stop] on non-EOS (pad-run): drops both.
+    try testing.expectEqual(@as(usize, 6), moduleDecodeEndTargetLen(4, &.{ 10, 11 }, &.{ 0, 99 }, &eos));
+    // Slow-path [stop] with forwarded EOS: keeps EOS.
+    try testing.expectEqual(@as(usize, 7), moduleDecodeEndTargetLen(4, &.{ 10, 11 }, &.{2}, &eos));
+    // DSpark block with post-EOS tokens in forwarded: cuts right after first EOS.
+    try testing.expectEqual(@as(usize, 7), moduleDecodeEndTargetLen(4, &.{ 10, 11, 2, 55, 66 }, &.{}, &eos));
+    // [length] (max_tokens): no EOS, no stop -> keeps all forwarded tokens.
+    try testing.expectEqual(@as(usize, 6), moduleDecodeEndTargetLen(4, &.{ 10, 11 }, &.{}, &eos));
+}
+
+test "commitModuleDecodeEnd: pipelined and DSpark stops drop trailing non-matching rows so next turn restores whole" {
+    const DecodeEndFake = struct {
+        const Self = @This();
+        const Snap = struct {
+            owner: *Self,
+            ids: []u32,
+        };
+        allocator: std.mem.Allocator,
+        state_len: usize = 0,
+        last_ids: ?[]u32 = null,
+
+        fn get(m: *anyopaque) *Self {
+            return @ptrCast(@alignCast(m));
+        }
+        fn snapOf(h: plugin_abi.Handle) *Snap {
+            return @ptrCast(@alignCast(h.?));
+        }
+        fn on(_: *anyopaque) callconv(.c) bool {
+            return true;
+        }
+        fn bytes(_: *anyopaque, h: plugin_abi.Handle) callconv(.c) u64 {
+            return @as(u64, snapOf(h).ids.len) * 8;
+        }
+        fn describe(_: *anyopaque, h: plugin_abi.Handle, out: *plugin_abi.AuxSnapshotInfo) callconv(.c) plugin_abi.Verdict {
+            const s = snapOf(h);
+            out.* = .{ .n = s.ids.len, .ids = .of(s.ids), .prefix_key = 0x1234 };
+            return .ok;
+        }
+        fn prefixKey(_: *anyopaque, ids: plugin_abi.Span(u32), _: plugin_abi.Array, out: *u64) callconv(.c) plugin_abi.Verdict {
+            _ = ids;
+            out.* = 0x1234;
+            return .ok;
+        }
+        fn beginPrompt(m: *anyopaque, _: u32, prompt: plugin_abi.Span(u32), _: plugin_abi.Array, restored_at: u64, _: bool) callconv(.c) plugin_abi.Verdict {
+            const f = get(m);
+            if (restored_at != f.state_len or restored_at >= prompt.len) return plugin_abi.Verdict.refuse(.failed, "pos mismatch");
+            if (f.last_ids) |old| f.allocator.free(old);
+            f.last_ids = f.allocator.dupe(u32, prompt.slice()[0..restored_at]) catch return plugin_abi.Verdict.refuse(.failed, "oom");
+            return .ok;
+        }
+        fn snapshot(m: *anyopaque, _: u32, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
+            const f = get(m);
+            const s = f.allocator.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
+            s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, f.last_ids.?) catch return plugin_abi.Verdict.refuse(.failed, "oom") };
+            out.* = s;
+            return .ok;
+        }
+        fn slice(m: *anyopaque, h: plugin_abi.Handle, len: u64, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
+            const f = get(m);
+            const src = snapOf(h);
+            const n = @min(src.ids.len, @as(usize, @intCast(len)));
+            if (n == 0) return plugin_abi.Verdict.refuse(.unsupported, "empty");
+            const s = f.allocator.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
+            s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, src.ids[0..n]) catch return plugin_abi.Verdict.refuse(.failed, "oom") };
+            out.* = s;
+            return .ok;
+        }
+        fn free(_: *anyopaque, h: plugin_abi.Handle) callconv(.c) void {
+            const s = snapOf(h);
+            const a = s.owner.allocator;
+            a.free(s.ids);
+            a.destroy(s);
+        }
+        fn restoreAt(_: *anyopaque, _: u32, _: plugin_abi.Handle, _: u64) callconv(.c) plugin_abi.Verdict {
+            return .ok;
+        }
+        const hooks: plugin_abi.AuxHooks = .{
+            .reserve = undefined,
+            .commit = undefined,
+            .snapshot = &snapshot,
+            .restore_at = &restoreAt,
+            .slice = &slice,
+            .handoff = undefined,
+            .free = &free,
+            .bytes = &bytes,
+            .enabled = &on,
+            .describe = &describe,
+            .prefix_key = &prefixKey,
+            .begin_prompt = &beginPrompt,
+            .import_plan = undefined,
+            .export_arrays = undefined,
+            .import_arrays = undefined,
+        };
+        const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
+        const weights: plugin_abi.WeightHooks = .{};
+        const table: plugin_abi.ModelTable = .{
+            .name = .of("decode_end_fake"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .weights = &weights,
+        };
+    };
+
+    var prompt = [_]u32{ 1, 2, 3, 4 };
+    const eos = [_]u32{99};
+    const next_turn = [_]u32{ 1, 2, 3, 4, 10, 11, 99, 77, 78 };
+
+    var fake: DecodeEndFake = .{ .allocator = testing.allocator };
+    defer if (fake.last_ids) |old| testing.allocator.free(old);
+    var bound: plugin_driver.Bound = .{ .table = &DecodeEndFake.table, .model = &fake };
+    var xfm: transformer_mod.Transformer = undefined;
+    xfm.plugin = &bound;
+    const binding = prefix_cache_mod.ModuleBinding.init(&xfm).?;
+
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    var slot: Slot = undefined;
+    slot.full_prompt = &prompt;
+    slot.vision_embeddings = null;
+    slot.media = &.{};
+    slot.has_tools = false;
+    slot.cache.config = .dense;
+    slot.cache_key = 1;
+    slot.session = 1;
+
+    // 1. Plain pipelined [stop]: forwarded {EOS=99, lookahead=88}.
+    {
+        var hc = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
+        defer hc.deinit();
+        fake.state_len = 8; // prompt(4) + reply(2) + EOS(1) + lookahead(1)
+        var gen: Generator = undefined;
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11 });
+        gen.unforwarded_tail = 0;
+        gen.forwarded_stop = .{ 99, 88 };
+        gen.forwarded_stop_len = 2;
+        gen.eos_token_ids = &eos;
+        gen.ctx.plugin_slot = 1;
+
+        commitModuleDecodeEnd(&sch, &slot, &gen, binding, &hc, 1);
+        const hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 7), hit.n);
+    }
+
+    // 2. DSpark [stop] with post-EOS accepted tokens in generated_ids: cuts at first EOS.
+    {
+        var hc = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
+        defer hc.deinit();
+        fake.state_len = 9; // prompt(4) + reply(2) + EOS(1) + post_eos(2)
+        var gen: Generator = undefined;
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11, 99, 55, 66 });
+        gen.unforwarded_tail = 0;
+        gen.forwarded_stop_len = 0;
+        gen.eos_token_ids = &eos;
+        gen.ctx.plugin_slot = 1;
+
+        commitModuleDecodeEnd(&sch, &slot, &gen, binding, &hc, 1);
+        const hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 7), hit.n);
+    }
+
+    // 3. [length] (max_tokens): no EOS, no stop -> keeps prompt + reply intact.
+    {
+        var hc = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
+        defer hc.deinit();
+        fake.state_len = 6; // prompt(4) + reply(2)
+        var gen: Generator = undefined;
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11 });
+        gen.unforwarded_tail = 0;
+        gen.forwarded_stop_len = 0;
+        gen.eos_token_ids = &eos;
+        gen.ctx.plugin_slot = 1;
+
+        commitModuleDecodeEnd(&sch, &slot, &gen, binding, &hc, 1);
+        const hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 6), hit.n);
+    }
 }
