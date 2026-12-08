@@ -15,8 +15,8 @@ const A = mlx.mlx_array;
 pub const UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_up.metal");
 pub const DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_down.metal");
 pub const HEADER = moe_up.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_header.metal");
-/// Rows the two launches take: a tensor rank's whole decode batch (`region_rows`, `moeFused`); one Mac stops at a verify
-/// block (`decode.max_rows`, `ffnDecode`), where its chain runs compiled.
+/// Rows the two launches take: a tensor rank's whole decode batch (`region_rows`, `moeFused`, its group's cap); one Mac
+/// stops at a verify block (`decode.max_rows`, `ffnDecode`), where its chain runs compiled.
 pub const max_rows = dsv41.region_rows;
 
 pub const UP_INS = [_][*:0]const u8{ "x", "w", "scales", "sw", "sscales", "inds", "wts", "lim" };
@@ -833,6 +833,31 @@ test "dsv41 dec moe_fp4: one Mac takes the launches up to a verify block, its co
         const sp: dsv41.Split = .{ .pre = none, .post = try sc.keep(try fx.uniform(&.{ ci(rows), ci(hc) }, 0.05, 1.5)), .comb = try sc.keep(try fx.uniform(&.{ ci(rows), ci(hc), ci(hc) }, -0.5, 0.5)) };
         const y = try dsv41.ffnDecode(&sc, m, ly, h, idx, wts, x1, &sp);
         try testing.expectEqual(rows <= decode.max_rows, y != null);
+    }
+}
+
+test "dsv41 dec moe_fp4: a tensor rank takes the launches up to the cap its group's plan carries, the chain past it" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 16, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(20);
+    try testing.expectEqual(dsv41.tp_moe_cap, m.tp_moe_rows);
+    var ids: [max_rows * 6]u32 = undefined;
+    for (&ids, 0..) |*e, i| e.* = @intCast(i % 6);
+    const ws: [max_rows * 6]f32 = @splat(0.1);
+    for ([_]usize{ decode.max_rows, max_rows }) |cap| {
+        m.tp_moe_rows = cap;
+        for ([_]usize{ decode.max_rows, decode.max_rows + 1, max_rows }) |rows| {
+            var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+            defer sc.deinit();
+            const h = try sc.keep(try fx.normal(&.{ ci(rows), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+            const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), 6 }, 2, .uint32));
+            const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), 6 }, 2, .float32));
+            const y = try dsv41.moeFused(&sc, m, ly, h, idx, wts);
+            try testing.expectEqual(rows <= cap, y != null);
+        }
     }
 }
 
