@@ -30,7 +30,11 @@
     }
     const device TA* A = a;
     const device TB* B = b;
+#ifdef DSV41_DENSE_BF16
+    device T* D = y;
+#else
     device float* D = y;
+#endif
     // Prepare threadgroup memory
     threadgroup_barrier(mem_flags::mem_none);
     // Find block in A, B, C
@@ -87,6 +91,7 @@
               sgp_sn);
           if ((kAlignedM.value || sgp_sm > 0) &&
               (kAlignedN.value || sgp_sn > 0)) {
+#ifndef DSV41_DENSE_BF16
             // MLX's store into an OUT_R output (static_cast), widened back to float.
             constexpr short kFrags = NAXTile<float, TM, TN>::kNumFrags;
             constexpr short kElems = NAXTile<float, TM, TN>::kElemsPerFrag;
@@ -97,6 +102,7 @@
                 Dtile.val_frags[i][j] = float(static_cast<OUT_R>(Dtile.val_frags[i][j]));
               }
             }
+#endif
             if constexpr (kAlignedM && kAlignedN) {
               Dtile.store(D, int(ldd));
             } else {

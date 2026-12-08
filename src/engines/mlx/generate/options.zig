@@ -236,7 +236,7 @@ pub const InitOptions = struct {
     /// SSD-first write-through (qwen4_exp only; see `WriteThroughHook`).
     write_through_hook: ?WriteThroughHook = null,
     /// The per-chunk prefill width, asked at every chunk boundary after that chunk's
-    /// `mlx_clear_cache` and before the interleave tick. Null keeps the admitted width.
+    /// `mlx_clear_cache` and before the interleave tick (after it: `after_tick`). Null keeps the admitted width.
     /// Presence is NOT the arch gate (`serve` installs it process-wide); read `adaptive_chunk_width`.
     chunk_width_hook: ?ChunkWidthHook = null,
     /// Is the per-chunk adaptive width live for this request (`server.adaptivePrefillChunkEnabled`)?
@@ -263,6 +263,9 @@ pub const ChunkWidthHook = struct {
     /// Re-price a widen after the interleave tick has allocated for co-tenant slots. A
     /// step-down needs no confirmation: it is the safe direction.
     confirm: *const fn (ctx: *anyopaque, pos: usize, want: u32) bool,
+    /// Ask `call` after the interleave tick instead and commit its width either way (`confirm` unused): a width that
+    /// follows the streams decoding (`ModelConfig.prefillWidthFollowsCompany`), which the tick admits and finishes.
+    after_tick: bool = false,
 };
 
 // ── tests ──

@@ -31,11 +31,15 @@ pub fn resolved(flash: flash_attn.Mode, tp_sum: TpSum) Resolved {
     return .{ .attn_f16 = attnF16(), .ced = ced(), .flash_attn = flash, .tp_sum = tp_sum };
 }
 
-/// `flash` and `tp_sum` are the modes the model was loaded with: the process-wide settings belong to whichever load ran last.
-pub fn key(flash: flash_attn.Mode, tp_sum: TpSum, trunk_bits: u32) u64 {
+/// The modes a model was loaded with; the process-wide settings belong to whichever load ran last. `tail_ride` and
+/// `gather32` are rank 0's plan (`Dsv41Model`), hashed only where they differ from a single Mac's.
+pub const Load = struct { flash: flash_attn.Mode, tp_sum: TpSum, trunk_bits: u32 = 0, tail_ride: bool = false, gather32: bool = true };
+
+pub fn key(load: Load) u64 {
     var h = std.hash.Wyhash.init(0x6473_7634_315f_6e75);
-    std.hash.autoHash(&h, resolved(flash, tp_sum));
-    if (trunk_bits != 0) std.hash.autoHash(&h, trunk_bits);
+    std.hash.autoHash(&h, resolved(load.flash, load.tp_sum));
+    if (load.tail_ride or !load.gather32) std.hash.autoHash(&h, .{ load.tail_ride, load.gather32 });
+    if (load.trunk_bits != 0) std.hash.autoHash(&h, load.trunk_bits);
     if (hcf.mixNaxDevice() and !dsv41.exactWanted().on) h.update(hcf.prefill_key);
     return h.final();
 }
@@ -59,15 +63,49 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_DSV41_ATTN_F16", .key },
     .{ "MLX_SERVE_DSV41_CED", .key },
     .{ "MLX_SERVE_DSV41_FLASH_ATTN", .key },
+    .{ "MLX_SERVE_DSV41_GATHER32", .key },
     .{ "MLX_SERVE_DSV41_HEAD8", .same },
     .{ "MLX_SERVE_DSV41_TRUNK_BITS", .key },
     .{ "MLX_SERVE_DSV41_EXACT", .key },
+    .{ "MLX_SERVE_DSV41_EG_EARLY", .same },
+    .{ "MLX_SERVE_DSV41_EG_WARM", .same },
+    .{ "MLX_SERVE_DSV41_EG_ORDER", .same },
+    .{ "MLX_SERVE_DSV41_EG_READ", .same },
+    .{ "MLX_SERVE_DSV41_ENGRAM_GRID", .same },
+    .{ "MLX_SERVE_DSV41_HC_FUSE_RESIDENT", .same },
+    .{ "MLX_SERVE_DSV41_SEQ_SPLIT", .same },
+    .{ "MLX_SERVE_DSV41_SEQ_PACK", .same },
+    .{ "MLX_SERVE_DSV41_SEQ_HALVES", .same },
+    .{ "MLX_SERVE_DSV41_SEQ_HIDE", .same },
+    .{ "MLX_SERVE_DSV41_SEQ_CED", .same },
+    .{ "MLX_SERVE_DSV41_TAIL_HIDE", .same },
+    .{ "MLX_SERVE_DSV41_HALF_WIDE", .same },
+    .{ "MLX_SERVE_DSV41_PICKS_HIDE", .same },
+    .{ "MLX_SERVE_DSV41_TAIL_RIDE", .key },
+    .{ "MLX_SERVE_DSV41_TAIL_WIDE", .same },
+    .{ "MLX_SERVE_DSV41_SEQ_SUM_RUN", .same },
+    .{ "MLX_SERVE_DSV41_IDX_SPLIT", .same },
     .{ "MLX_SERVE_DSV41_ENGRAM_LRU_MB", .same },
+    .{ "MLX_SERVE_DSV41_ENGRAM_RESIDENT_SCALES", .same },
+    .{ "MLX_SERVE_DSV41_OUT_RUN", .same },
+    .{ "MLX_SERVE_DSV41_OUT_PIECE", .same },
+    .{ "MLX_SERVE_DSV41_COMBINE_EPI", .same },
+    .{ "MLX_SERVE_DSV41_HC_T", .same },
+    .{ "MLX_SERVE_DSV41_DENSE_T", .same },
+    .{ "MLX_SERVE_DSV41_DENSE_KEEP", .same },
+    .{ "MLX_SERVE_DSV41_COMPRESS_RUN", .same },
+    .{ "MLX_SERVE_DSV41_ENGRAM_RUN", .same },
+    .{ "MLX_SERVE_DSV41_EG_RAGGED", .same },
+    .{ "MLX_SERVE_DSV41_PLAN", .same },
+    .{ "MLX_SERVE_DSV41_MOE_CSORT", .same },
     .{ "MLX_SERVE_KEYED_SAMPLING", .same },
     .{ "MLX_SERVE_KEEP_AWAKE", .same },
     .{ "MLX_SERVE_NATIVE_GROUPS", .same },
     .{ "MLX_SERVE_PREFIX_CACHE_ARC", .same },
     .{ "MLX_SERVE_PREFIX_CACHE_PRESSURE", .same },
+    .{ "MLX_SERVE_PREFILL_KEEP_POOL", .same },
+    .{ "MLX_SERVE_PREFILL_POOL_OVER", .same },
+    .{ "MLX_SERVE_PREFILL_POOL_HOLD", .same },
     .{ "MLX_SERVE_F16_PREFILL", .other_model },
     .{ "MLX_SERVE_KV_ATTN_MMA", .other_model },
     .{ "MLX_SERVE_GDN_STATE_F32", .other_model },
@@ -104,30 +142,49 @@ test "dsv41 numerics: every kill lever is classified once, and the table holds o
     }
 }
 
-test "dsv41 numerics: the key follows each lever and the load modes it is given, not raw flash or tp_sum text" {
+test "dsv41 numerics: the key follows each lever and the load modes it is given, not raw flash, tp_sum, tail ride or gather text" {
     const unset_flash = env.override(.MLX_SERVE_DSV41_FLASH_ATTN, null);
     defer unset_flash.restore();
     const unset_tp = env.override(.DSV41_TP_SUM, null);
     defer unset_tp.restore();
-    const base = key(.off, .none, 0);
+    const base = key(.{ .flash = .off, .tp_sum = .none });
 
     const flash_text = env.override(.MLX_SERVE_DSV41_FLASH_ATTN, "1");
-    try testing.expectEqual(base, key(.off, .none, 0));
+    try testing.expectEqual(base, key(.{ .flash = .off, .tp_sum = .none }));
     flash_text.restore();
 
     const tp_text = env.override(.DSV41_TP_SUM, "bf16");
-    try testing.expectEqual(base, key(.off, .none, 0));
+    try testing.expectEqual(base, key(.{ .flash = .off, .tp_sum = .none }));
     tp_text.restore();
 
     const trunk_text = env.override(.MLX_SERVE_DSV41_TRUNK_BITS, "5");
-    try testing.expectEqual(base, key(.off, .none, 0));
+    try testing.expectEqual(base, key(.{ .flash = .off, .tp_sum = .none }));
     trunk_text.restore();
-    try testing.expect(base != key(.off, .none, 5));
-    try testing.expect(key(.off, .none, 4) != key(.off, .none, 6));
-    try testing.expect(base != key(.on, .none, 0));
-    try testing.expect(base != key(.off, .bf16, 0));
-    try testing.expect(base != key(.off, .f32, 0));
-    try testing.expect(key(.off, .bf16, 0) != key(.off, .f32, 0));
+    try testing.expect(base != key(.{ .flash = .off, .tp_sum = .none, .trunk_bits = 5 }));
+    try testing.expect(key(.{ .flash = .off, .tp_sum = .none, .trunk_bits = 4 }) != key(.{ .flash = .off, .tp_sum = .none, .trunk_bits = 6 }));
+
+    // A prompt tail under 512 rows past a multiple of 8192 rounds apart with the tail ride on and off.
+    const ride_text = env.override(.MLX_SERVE_DSV41_TAIL_RIDE, "0");
+    try testing.expectEqual(base, key(.{ .flash = .off, .tp_sum = .none }));
+    ride_text.restore();
+    try testing.expect(key(.{ .flash = .off, .tp_sum = .f32, .tail_ride = true }) != key(.{ .flash = .off, .tp_sum = .f32 }));
+
+    // A single Mac keeps its existing key.
+    var main_key = std.hash.Wyhash.init(0x6473_7634_315f_6e75);
+    std.hash.autoHash(&main_key, Resolved{ .attn_f16 = attnF16(), .ced = ced(), .flash_attn = .off, .tp_sum = .none });
+    if (hcf.mixNaxDevice() and !dsv41.exactWanted().on) main_key.update(hcf.prefill_key);
+    try testing.expectEqual(main_key.final(), base);
+
+    // A tensor rank's 32 heads on the f16 core round apart from the gather.
+    const gather_text = env.override(.MLX_SERVE_DSV41_GATHER32, "0");
+    try testing.expectEqual(base, key(.{ .flash = .off, .tp_sum = .none }));
+    gather_text.restore();
+    try testing.expect(key(.{ .flash = .off, .tp_sum = .f32, .gather32 = false }) != key(.{ .flash = .off, .tp_sum = .f32 }));
+
+    try testing.expect(base != key(.{ .flash = .on, .tp_sum = .none }));
+    try testing.expect(base != key(.{ .flash = .off, .tp_sum = .bf16 }));
+    try testing.expect(base != key(.{ .flash = .off, .tp_sum = .f32 }));
+    try testing.expect(key(.{ .flash = .off, .tp_sum = .bf16 }) != key(.{ .flash = .off, .tp_sum = .f32 }));
 
     try testing.expectEqual(TpSum.none, tpSumFor(0, .bf16));
     try testing.expectEqual(TpSum.none, tpSumFor(1, .f32));
@@ -139,15 +196,15 @@ test "dsv41 numerics: the key follows each lever and the load modes it is given,
     inline for (.{ .{ .MLX_SERVE_DSV41_ATTN_F16, "0" }, .{ .MLX_SERVE_DSV41_CED, "0" } }) |lever| {
         const saved = env.override(lever[0], lever[1]);
         defer saved.restore();
-        try testing.expect(base != key(.off, .none, 0));
+        try testing.expect(base != key(.{ .flash = .off, .tp_sum = .none }));
     }
 }
 
 test "dsv41 numerics: exact mode bypasses the split-weight prompt mix" {
     const off = env.override(.MLX_SERVE_DSV41_EXACT, "0");
     defer off.restore();
-    const normal = key(.off, .none, 0);
+    const normal = key(.{ .flash = .off, .tp_sum = .none });
     const on = env.override(.MLX_SERVE_DSV41_EXACT, "1");
     defer on.restore();
-    try testing.expectEqual(hcf.mixNaxDevice(), normal != key(.off, .none, 0));
+    try testing.expectEqual(hcf.mixNaxDevice(), normal != key(.{ .flash = .off, .tp_sum = .none }));
 }

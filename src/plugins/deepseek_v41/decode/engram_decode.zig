@@ -22,6 +22,9 @@ const builtin = @import("builtin");
 /// This file's process state, one copy across `-Dunits` units.
 const State = struct {
     lru_mb: u32 = default_mb,
+    /// A tensor pair's load: the prompt's Engram reads take the pair's defaults unless the environment says otherwise
+    /// (engram.zig's `MLX_SERVE_DSV41_ENGRAM_GRID`, `_EG_ORDER`, `_EG_READ`, `_EG_WARM`).
+    pair_line: bool = false,
     lru: Lru = .{},
     mutex: Lock = .{},
     pool: Pool = .{},
@@ -260,6 +263,19 @@ pub fn take(fd: c_int, ids: []const u32, wlen: usize, slen: usize, blen: usize, 
     return n;
 }
 
+/// Table `fd`'s `ids` the LRU does not hold, packed into `out` (at least as long); none is made recent.
+pub fn missing(fd: c_int, ids: []const u32, out: []u32) []u32 {
+    ps().mutex.lock();
+    defer ps().mutex.unlock();
+    var n: usize = 0;
+    for (ids) |id| {
+        if (ps().lru.ready and ps().lru.find(keyOf(fd, id)) != null) continue;
+        out[n] = id;
+        n += 1;
+    }
+    return out[0..n];
+}
+
 /// The rows a decode read read (those `held` does not mark) into the LRU.
 pub fn putMisses(fd: c_int, ids: []const u32, held: []const bool, wlen: usize, slen: usize, blen: usize, w: []const u8, s: []const u8, b: []const u8) void {
     ps().mutex.lock();
@@ -485,6 +501,10 @@ test "engram decode LRU: a grid's rows taken by id across tables, the least rece
     try testing.expectEqualSlices(u8, &[12]u8{ 20, 20, 20, 20, 0, 0, 0, 0, 10, 10, 10, 10 }, &s);
     try testing.expectEqual(@as(usize, 1), take(z, &.{7}, 8, 4, 0, w[0..8], s[0..4], &.{}, held[0..1]));
     try testing.expectEqual(@as(u8, 5), w[0]);
+    // asked without a read: table a lacks 5 and 9, table z holds its 7
+    var out: [3]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{ 5, 9 }, missing(a, &.{ 7, 5, 9 }, &out));
+    try testing.expectEqual(@as(usize, 0), missing(z, &.{7}, &out).len);
     // the read row (5) put in; held rows are not put again
     @memset(w[8..16], 9);
     putMisses(a, &.{ 7, 5, 3 }, &.{ true, false, true }, 8, 4, 0, &w, &s, &.{});

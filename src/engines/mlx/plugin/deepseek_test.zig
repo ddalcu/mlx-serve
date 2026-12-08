@@ -38,14 +38,14 @@ test "dsv41PrefillMemoryNeeded: state per compressed token, the chunk's stream, 
     const gb: u64 = 1 << 30;
     // A short prompt is the runtime floor and one span, nowhere near a
     // dense 40-layer 512-wide KV bill.
-    try t.expect(dsv41PrefillMemoryNeeded(&cfg, 64, 4096) < gb);
+    try t.expect(dsv41PrefillMemoryNeeded(&cfg, cfg.kvBytesPerToken(), 64, 4096) < gb);
     // The chunk's stream rides every layer: a wider chunk costs its rows.
-    const d4 = dsv41PrefillMemoryNeeded(&cfg, 32768, 4096);
-    const d8 = dsv41PrefillMemoryNeeded(&cfg, 32768, 8192);
+    const d4 = dsv41PrefillMemoryNeeded(&cfg, cfg.kvBytesPerToken(), 32768, 4096);
+    const d8 = dsv41PrefillMemoryNeeded(&cfg, cfg.kvBytesPerToken(), 32768, 8192);
     try t.expect(d8 > d4 + 4096 * 4 * 5120 * 2 * 2);
     // 1M tokens of context: ~3.2 KB per token of compressed caches plus the
     // [span, entries] index scores, bounded, never [span, heads, entries].
-    const far = dsv41PrefillMemoryNeeded(&cfg, 1 << 20, 4096);
+    const far = dsv41PrefillMemoryNeeded(&cfg, cfg.kvBytesPerToken(), 1 << 20, 4096);
     try t.expect(far > (1 << 20) * 3200);
     try t.expect(far < 16 * gb);
     // The one estimator the guard reads.

@@ -109,13 +109,14 @@ test "attn_core pv64: the stock text at DT 64, every other statement unchanged" 
         back = next;
     }
     try testing.expectEqualStrings(stock_pv, back);
-    // what the rewrite rests on: 32 keys a step (kk, lid >> 2 of 128 threads), the stock op's shape from DT, the tile's
-    // columns from DT in the epilogue and the plain store
+    // what the rewrite rests on: 32 keys a step (kk, lid >> 2 of 128 threads), the stock op's shape from DT, a
+    // simdgroup's columns and the tile's from DT in the epilogue and the plain store
     for ([_][]const u8{
         "constexpr int KS = 32;\n",
-        "    HS, DT, KS, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);\n",
-        "    const int d = dt * DT + int(ix[0]);\n",
-        "  auto oo = O.template slice<DT, HS>(dt * DT, int(sg) * HS);\n",
+        "    HS, DT / NP, KS, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);\n",
+        "const int n0 = NP > 1 ? int(sg) / (4 / NP) * (DT / NP) : 0;\n",
+        "    const int d = dt * DT + n0 + int(ix[0]);\n",
+        "  auto oo = O.template slice<DT / NP, HS>(dt * DT + n0, h0);\n",
         "threadgroup T Vs[2][KS * DT];\n",
     }) |w| try testing.expectEqual(@as(usize, 1), std.mem.count(u8, t, w));
     // a text without one of the statements is refused

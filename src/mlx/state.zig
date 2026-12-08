@@ -60,6 +60,30 @@ pub fn applyMlxCacheLimit() void {
     log.info("[mem] MLX buffer-pool cap {d} MB (was {d} MB)\n", .{ cap >> 20, prev >> 20 });
 }
 
+/// A DeepSeek-V4.1 tensor pair's buffer-pool cap: its 32768-row prompt chunks reuse more than the RAM-proportional
+/// cap keeps (the chunk loop's rule, `ModelConfig.prefillPoolCap`, and MLX's own trim read it).
+pub const pair_pool_bytes: u64 = 16 << 30;
+
+/// Raises the live MLX allocator's cap to `cap`; never lowers it. Returns the cap it replaced (null: it kept a wider
+/// one), which the load that raised it puts back when it unloads (`restoreMlxCacheLimit`).
+pub fn raiseMlxCacheLimit(cap: u64) ?u64 {
+    var prev: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&prev, @intCast(cap));
+    if (prev >= cap) {
+        var tmp: usize = 0;
+        _ = mlx.mlx_set_cache_limit(&tmp, prev);
+        return null;
+    }
+    log.info("[mem] MLX buffer-pool cap {d} MB (was {d} MB)\n", .{ cap >> 20, prev >> 20 });
+    return prev;
+}
+
+pub fn restoreMlxCacheLimit(cap: u64) void {
+    var prev: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&prev, @intCast(cap));
+    log.info("[mem] MLX buffer-pool cap {d} MB (was {d} MB)\n", .{ cap >> 20, prev >> 20 });
+}
+
 /// v0.33 routes a large affine qmm to an int8 MMA path; pin to fp until the contract proves it.
 /// Every production entry point (main, iOS) calls this so a new one cannot miss the pin.
 /// The test process sets the variable unconditionally (it must win over an operator value).
