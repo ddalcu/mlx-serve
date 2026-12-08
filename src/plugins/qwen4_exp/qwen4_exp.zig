@@ -165,10 +165,36 @@ const WarmState = struct {
     /// by the warm thread, read lock-free by metrics and `/props`; zero when nothing is warming.
     live_warm_bytes: std.atomic.Value(u64) = .init(0),
     live_warm_total: std.atomic.Value(u64) = .init(0),
+    /// Table bytes the page cache holds right now (`mincore`), sampled when the warm ends and at
+    /// most once a minute after that: the warm's completion says nothing about what stayed.
+    live_resident_bytes: std.atomic.Value(u64) = .init(0),
+    resident_at_ns: std.atomic.Value(u64) = .init(0),
+    /// The open table a probe reads, under `probe_mu` so `close` cannot unmap beneath it.
+    probe_mu: std.Io.Mutex = .init,
+    table: ?*const NgramTable = null,
 };
 pub const warm_shared = @import("../../sdk/util/shared.zig").Shared(WarmState, "qwen4_warm", .{}, @This());
 pub inline fn warmBytes() *WarmState {
     return warm_shared.get();
+}
+
+const RESIDENT_REFRESH_NS: u64 = 60 * std.time.ns_per_s;
+
+fn bootNs(io: std.Io) u64 {
+    return @intCast(std.Io.Timestamp.now(io, .boot).nanoseconds);
+}
+
+/// Re-samples `live_resident_bytes` when the last sample is a minute old; `/props` calls it.
+pub fn refreshResident() void {
+    const w = warmBytes();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const now = bootNs(io);
+    if (now - w.resident_at_ns.load(.acquire) < RESIDENT_REFRESH_NS) return;
+    w.probe_mu.lockUncancelable(io);
+    defer w.probe_mu.unlock(io);
+    const t = w.table orelse return;
+    w.live_resident_bytes.store(t.residentBytes(), .release);
+    w.resident_at_ns.store(now, .release);
 }
 const empty_embedded_map: [0]u8 align(std.heap.page_size_min) = .{};
 
@@ -493,6 +519,14 @@ pub const NgramTable = struct {
         }
         warmBytes().live_warm_bytes.store(0, .release);
         warmBytes().live_warm_total.store(0, .release);
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            warmBytes().probe_mu.lockUncancelable(io);
+            defer warmBytes().probe_mu.unlock(io);
+            if (warmBytes().table == self) warmBytes().table = null;
+            warmBytes().live_resident_bytes.store(0, .release);
+            warmBytes().resident_at_ns.store(0, .release);
+        }
         if (self.pool) |p| p.destroy();
         self.pool = null;
         if (self.fd >= 0) crt.close(self.fd);
@@ -620,6 +654,12 @@ pub const NgramTable = struct {
         self.warm_bytes.store(0, .release);
         warmBytes().live_warm_bytes.store(0, .release);
         warmBytes().live_warm_total.store(total, .release);
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            warmBytes().probe_mu.lockUncancelable(io);
+            defer warmBytes().probe_mu.unlock(io);
+            warmBytes().table = self;
+        }
         log.info("[qwen4] ngram table warm: started, {d:.1} GB in the background (page cache)\n", .{asGb(total)});
         // A prompt beside the warm reads the table off the SSD: `/health` answers `warming` until it ends.
         startup_work.begin();
@@ -657,7 +697,36 @@ pub const NgramTable = struct {
         // Publish a request; recalibration must not race the inference thread's pool use.
         if (self.pool) |p| p.warm_finished.store(true, .release);
         const secs: f64 = @as(f64, @floatFromInt(t0.untilNow(wio, .boot).nanoseconds)) / 1e9;
-        log.info("[qwen4] ngram table warm: done, {d:.1} GB in {d:.1} s (page cache)\n", .{ asGb(total), secs });
+        warmBytes().live_resident_bytes.store(self.residentBytes(), .release);
+        warmBytes().resident_at_ns.store(bootNs(wio), .release);
+        log.info("[qwen4] ngram table warm: done, {d:.1} GB in {d:.1} s, {d:.1} GB resident (page cache)\n", .{ asGb(total), secs, asGb(warmBytes().live_resident_bytes.load(.acquire)) });
+    }
+
+    /// Table bytes the page cache holds: `mincore` over a fresh mapping of every region, in
+    /// 256 MB windows so the vector stays on the stack. Zero where the probe cannot run.
+    pub fn residentBytes(self: *const NgramTable) u64 {
+        if (comptime @import("builtin").os.tag == .windows) return 0;
+        const page = std.heap.pageSize();
+        const window: usize = 256 << 20;
+        var vec: [(256 << 20) / std.heap.page_size_min]u8 = undefined;
+        var resident: u64 = 0;
+        var total: u64 = 0;
+        var i: usize = 0;
+        while (self.warmRegion(i)) |r| : (i += 1) {
+            total += r.len;
+            const head = r.off % page;
+            const len: usize = @intCast(r.len + head);
+            const map = std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, r.fd, @intCast(r.off - head)) catch continue;
+            defer std.posix.munmap(map);
+            var off: usize = 0;
+            while (off < len) : (off += window) {
+                const n = @min(window, len - off);
+                if (std.c.mincore(@ptrCast(@alignCast(map.ptr + off)), n, &vec) != 0) break;
+                const pages = (n + page - 1) / page;
+                for (vec[0..pages]) |v| resident += @as(u64, v & 1);
+            }
+        }
+        return @min(resident * page, total);
     }
 
     /// Dequantize one row into `out[0..dim]` (mx.quantize packing: element i
@@ -1807,7 +1876,17 @@ test "ngram table warm: touches the whole file in the background; close() joins 
         _ = std.c.nanosleep(&ts, null);
     }
     try testing.expectEqual(@as(u64, buf.len), t.warm_bytes.load(.acquire));
+    // The pass just read every byte, so the page cache holds the whole file; `/props` sees it
+    // through the published sample, and close() takes the number away with the table.
+    try testing.expectEqual(@as(u64, buf.len), t.residentBytes());
+    while (warmBytes().live_resident_bytes.load(.acquire) != buf.len) : (spins += 1) {
+        if (spins > 20_000) return error.ResidentNeverSampled;
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
     t.close();
+    try testing.expectEqual(@as(u64, 0), warmBytes().live_resident_bytes.load(.acquire));
+    try testing.expect(warmBytes().table == null);
 
     // close() during the warm joins instead of racing the fd/munmap.
     var t2 = try NgramTable.open(path);

@@ -64,7 +64,8 @@ fn modelPropsJsonOrErr(lm: *const LoadedModel, gpa: std.mem.Allocator) ![]u8 {
     };
     defer gpa.free(ane_json);
     const w = qwen4_mod.warmBytes();
-    const ngram_json = try props.ngramWarmPropsJson(gpa, w.live_warm_bytes.load(.acquire), w.live_warm_total.load(.acquire));
+    qwen4_mod.refreshResident();
+    const ngram_json = try props.ngramWarmPropsJson(gpa, w.live_warm_bytes.load(.acquire), w.live_warm_total.load(.acquire), w.live_resident_bytes.load(.acquire));
     defer gpa.free(ngram_json);
     const lora_json = try props.loraPropsJson(gpa, lora_stack.propsFor(lm.path));
     defer gpa.free(lora_json);
