@@ -129,8 +129,7 @@ final class ModelRowActionsTests: XCTestCase {
             .appendingPathComponent("Sources/MLXServe/Views/ModelBrowserView.swift")
         let text = try String(contentsOf: src, encoding: .utf8)
         for needle in ["activateFileViewerSelecting", ".contextMenu", "ModelRowActions.showsLock",
-                       "ModelRowActions.showsTrash", "ModelRowActions.useKind",
-                       "systemName: \"folder\"", "systemName: \"lock\"",
+                       "ModelRowActions.showsTrash", "systemName: \"folder\"", "systemName: \"lock\"",
                        "Model Settings\\u{2026}", "ModelSettingsSheet("] {
             XCTAssertTrue(text.contains(needle), "the row never wires \(needle)")
         }
@@ -174,20 +173,26 @@ final class ModelRowActionsTests: XCTestCase {
         var media = LocalModel(id: "mlxServe:org/tts", name: "org/tts", path: "/tmp/root/org/tts",
                                sizeFormatted: "2.0 GB", modelType: "qwen3_tts", source: .mlxServe, kind: .base)
         XCTAssertEqual(ModelRowActions.useKind(for: media, rows: []), .media(.voice))
+        XCTAssertNotNil(ModelBrowserUse.mediaModel(atPath: media.path, in: [media]))
         media.isDownloading = true
         XCTAssertNil(ModelRowActions.useKind(for: media, rows: []))
+        XCTAssertNil(ModelBrowserUse.mediaModel(atPath: media.path, in: [media]))
         media.isDownloading = false
         media.defect = .interruptedDownload
         XCTAssertNil(ModelRowActions.useKind(for: media, rows: []))
+        XCTAssertNil(ModelBrowserUse.mediaModel(atPath: media.path, in: [media]))
 
         var decision = LocalModel(id: "mlxServe:org/d1", name: "org/d1", path: "/tmp/root/org/d1",
                                   sizeFormatted: "1.0 GB", modelType: "qwen3", source: .mlxServe,
                                   kind: .base, servedModality: "decisions")
         XCTAssertEqual(ModelRowActions.useKind(for: decision, rows: []), .decision)
+        XCTAssertNotNil(ModelBrowserUse.decisionModel(atPath: decision.path, in: [decision]))
         decision.isDownloading = true
         XCTAssertNil(ModelRowActions.useKind(for: decision, rows: []))
+        XCTAssertNil(ModelBrowserUse.decisionModel(atPath: decision.path, in: [decision]))
         decision.isDownloading = false
         decision.defect = .missingShards
         XCTAssertNil(ModelRowActions.useKind(for: decision, rows: []))
+        XCTAssertNil(ModelBrowserUse.decisionModel(atPath: decision.path, in: [decision]))
     }
 }

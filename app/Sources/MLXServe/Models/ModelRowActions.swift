@@ -32,7 +32,7 @@ enum ModelRowActions {
 
     static func useKind(for model: LocalModel, rows: [ModelInfo]) -> UseKind? {
         if model.isChatPickable { return .chat }
-        guard model.defect == nil, !model.isDownloading else { return nil }
+        guard model.isUsable else { return nil }
         if model.isDecisionPack { return .decision }
         if let modality = MediaModality.of(modelType: model.mediaModelType, path: model.path, rows: rows) {
             return .media(modality)
