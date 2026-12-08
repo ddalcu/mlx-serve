@@ -116,19 +116,9 @@ pub fn moeSharedProject(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_
 }
 
 pub fn moeSharedGateTail(self: *Trunk, expert_sum: mlx.mlx_array, gate_logit: mlx.mlx_array, down: mlx.mlx_array) !mlx.mlx_array {
-    var reshaped = mlx.mlx_array{ .ctx = null };
-    defer if (reshaped.ctx != null) {
-        _ = mlx.mlx_array_free(reshaped);
-    };
-    const gl = if (mlx.mlx_array_ndim(gate_logit) == 1 and mlx.mlx_array_ndim(down) == 3) blk: {
-        const ds = mlx.getShape(down);
-        reshaped = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&reshaped, gate_logit, &.{ ds[0], ds[1], 1 }, 3, self.s));
-        break :blk reshaped;
-    } else gate_logit;
     var gate_sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate_sig);
-    try mlx.check(mlx.mlx_sigmoid(&gate_sig, gl, self.s));
+    try mlx.check(mlx.mlx_sigmoid(&gate_sig, gate_logit, self.s));
     var shared_gated = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(shared_gated);
     try mlx.check(mlx.mlx_multiply(&shared_gated, gate_sig, down, self.s));
@@ -834,7 +824,12 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
 
     if (mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return expert_sum;
     defer _ = mlx.mlx_array_free(expert_sum);
-    if (shared_down) |sd| return self.moeSharedGateTail(expert_sum, routed.gate_logit, sd);
+    if (shared_down) |sd| {
+        var gl3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gl3);
+        try mlx.check(mlx.mlx_reshape(&gl3, routed.gate_logit, &.{ B, S, 1 }, 3, self.s));
+        return self.moeSharedGateTail(expert_sum, gl3, sd);
+    }
     return self.moeAddGatedShared(expert_sum, expert_x, mw, null);
 }
 
@@ -1333,4 +1328,25 @@ pub fn moeRoutingClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vect
     const out_arr = [_]mlx.mlx_array{ inds_norm.inds, inds_norm.norm_scores };
     res.* = mlx.mlx_vector_array_new_data(&out_arr, 2);
     return 0;
+}
+
+test "qwen4MoeRowsArm: accepts merged multi-slot verify shapes up to 8 rows" {
+    const t = std.testing;
+    const prev_rows = gather_qmv_rows.moe_rows_fused_override;
+    const prev_verify = gather_qmv_rows.moe_verify_rows_override;
+    defer {
+        gather_qmv_rows.moe_rows_fused_override = prev_rows;
+        gather_qmv_rows.moe_verify_rows_override = prev_verify;
+    }
+    gather_qmv_rows.moe_rows_fused_override = true;
+    gather_qmv_rows.moe_verify_rows_override = true;
+    try t.expect(qwen4MoeRowsArm(2, 2, 8, false));
+    try t.expect(qwen4MoeRowsArm(2, 3, 8, false));
+    try t.expect(qwen4MoeRowsArm(2, 4, 8, false));
+    try t.expect(qwen4MoeRowsArm(4, 2, 8, false));
+    try t.expect(!qwen4MoeRowsArm(3, 3, 8, false));
+    try t.expect(!qwen4MoeRowsArm(2, 5, 8, false));
+    try t.expect(!qwen4MoeRowsArm(2, 3, 8, true));
+    gather_qmv_rows.moe_rows_fused_override = false;
+    try t.expect(!qwen4MoeRowsArm(2, 3, 8, false));
 }
