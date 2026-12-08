@@ -905,6 +905,119 @@ const IdxNax = struct {
     }
 };
 
+fn idxFillWide(k: anytype, f: Fill, rng: std.Random, it: usize) !void {
+    const L = k.shape.rows;
+    const nb = k.shape.n;
+    const ih = k.p.ih;
+    const ihd = k.shape.k;
+    const q = try k.add(.bfloat16, &.{ L, ih, ihd });
+    const keys = try k.add(.bfloat16, &.{ nb, ihd });
+    const w = try k.add(act, &.{ L, ih });
+    const meta = try k.add(.int32, &.{3});
+    const wsc = try k.add(.float32, &.{1});
+    kit.uniform(rng, q, -2, 2);
+    kit.uniform(rng, keys, -2, 2);
+    kit.uniform(rng, w, -1, 1);
+    meta[1] = 1;
+    meta[0] = @floatFromInt(nb -| L -| 3);
+    meta[2] = @floatFromInt(it);
+    wsc[0] = 1 / @sqrt(@as(f64, @floatFromInt(ihd * ih)));
+    switch (f) {
+        .random => {},
+        .nonfinite => kit.plantRows(keys, nb, ihd),
+        .stress => {
+            @memset(w, 1);
+            wsc[0] = 1;
+            @memset(q, 0);
+            @memset(keys, 0);
+            const xs = try k.scratch().alloc(f64, ihd);
+            defer k.scratch().free(xs);
+            try stressDot(rng, xs, keys, nb, ihd, 256, 256, k.scratch());
+            for (keys) |*v| v.* = -v.*;
+            for (0..L) |l| @memcpy(q[l * ih * ihd ..][0..ihd], xs);
+        },
+    }
+}
+
+const IdxNaxWide = struct {
+    pub const Params = struct { ih: usize = IH };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or p.ih != IH or s.k != IHD) return null;
+        const geom = v41.idxNaxWideGeom(s.rows, s.n);
+        var g = metal.Geometry{ .grid = .{ ci(geom.gx), ci(geom.gy), 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        try idxFillWide(k, f, rng, v41.idxNaxWideGeom(k.shape.rows, k.shape.n).it);
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        try idxCompute(k, out, mag, sum);
+    }
+};
+
+const IdxNaxWideGather = struct {
+    pub const Params = struct { ih: usize = IH };
+    const bs: usize = 8;
+    const nblk: usize = 32;
+    const nc: usize = nblk * bs;
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or p.ih != IH or s.k != IHD) return null;
+        const geom = v41.idxNaxWideGatherGeom(s.rows, nc);
+        var g = metal.Geometry{ .grid = .{ ci(geom.gx), ci(geom.gy), 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(nc) }, .float32);
+        g.int("BS", bs);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        try idxFillWide(k, f, rng, v41.idxNaxWideGatherGeom(k.shape.rows, nc).it);
+        const blocks = try k.add(.int32, &.{ k.shape.rows, nblk });
+        const total = (k.shape.n + bs - 1) / bs;
+        const want = @min(nblk - 3, total);
+        for (0..k.shape.rows) |r| {
+            var n: usize = 0;
+            if (want > 0) {
+                blocks[r * nblk] = 0;
+                n = 1;
+            }
+            var b: usize = 1;
+            while (b < total and n < want) : (b += 1) if (rng.uintLessThan(usize, total - b) < want - n) {
+                blocks[r * nblk + n] = @floatFromInt(b);
+                n += 1;
+            };
+            @memset(blocks[r * nblk + n ..][0 .. nblk - n], -1);
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * nc;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const L = k.shape.rows;
+        const nb = k.shape.n;
+        const all = try k.scratch().alloc(f64, 2 * L * nb);
+        defer k.scratch().free(all);
+        @memset(all[L * nb ..], 0);
+        try idxCompute(k, all[0 .. L * nb], all[L * nb ..], sum);
+        for (0..L) |l| for (0..nc) |s| {
+            const b = k.in(5)[l * nblk + s / bs];
+            const at = if (b < 0) nb else @as(usize, @intFromFloat(b)) * bs + s % bs;
+            out[l * nc + s] = if (at < nb) all[l * nb + at] else -inf;
+            mag[l * nc + s] = if (at < nb) all[L * nb + l * nb + at] else 0;
+        };
+    }
+};
+
 // ── the V4.1 quantizers (`FP8_HEADER`): e4m3 round trips, ue8m0 / e4m3 scales, e2m1 codes ──
 
 /// e4m3fn round-to-nearest-even, saturating at 448 (the kernel sends 464 and above, NaN included, to 448).
@@ -4118,6 +4231,8 @@ const stage_x_l = launch("dsv41_hc_stage_x", hc_stage_x_ins, &.{ "h_out", "z", "
 const idx_l = launch("dsv41_index_scores", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, v41.IDX_SCORE_SOURCE, "", 4 * IH * IHD, 416, false);
 const tile_l = launch("dsv41_index_tile", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, v41.IDX_TILE_SOURCE, "", 2 * IdxTile.KT * IHD + 4 * IH + 4 * 4 * 64, 1024, false);
 const idx_nax_l = metal.Launch{ .name = "dsv41_index_nax", .inputs = &.{ "q", "keys", "w", "meta", "wsc" }, .outputs = &.{"scores"}, .source = v41.IDX_NAX_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = v41.idxNaxGeom(1, 1, IHD).bn * IHD * 2, .offline = false, .min_gen = 17 };
+const idx_nax_wide_l = metal.Launch{ .name = "dsv41_index_nax_wide", .inputs = &v41.IDX_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 2 * 32 * IHD * 2, .offline = false, .min_gen = 17 };
+const idx_nax_wide_gather_l = metal.Launch{ .name = "dsv41_index_nax_wide_gather", .inputs = &v41.IDX_GATHER_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_GATHER_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 pub const rope_l = launch("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, v41.ROPE_TAIL_SOURCE, v41.FP8_HEADER, 0, 1024, false);
 const expand_into_l = launch("dsv41_hc_expand_into", &.{ "x", "res", "post", "comb", "dst", "after" }, &.{"carrier"}, sx1.expand_into_source, "", 0, 704, false);
 const expand_norm_l = launch("dsv41_hc_expand_norm", &.{ "y", "res", "post", "comb", "cpre", "w", "eps" }, &.{ "h_out", "x1" }, hcf.expand_norm_source, hcf.expand_norm_fresh_header, 4 * 32, 1024, true);
@@ -4276,6 +4391,24 @@ pub fn register(set: *kc.Set) !void {
         .out = .f32,
         .tiles = .{ .{ .size = 32, .step = 1, .min = 7 }, .{ .size = v41.idxNaxGeom(1, 1, IHD).bn }, .{} },
         .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 33, .n = 200, .k = IHD }, .{ .rows = 18, .n = 128, .k = 64 } },
+        .nax = true,
+    });
+    try kit.add(set, IdxNaxWide, &idx_nax_wide_l, .{}, .{
+        .name = "dsv41 idx_nax_wide (wide indexer, NAX 32x32x128)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{ .size = 24, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 1 }, .{} },
+        .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 24, .n = 256, .k = IHD }, .{ .rows = 25, .n = 33, .k = IHD }, .{ .rows = 48, .n = 200, .k = IHD } },
+        .nax = true,
+    });
+    try kit.add(set, IdxNaxWideGather, &idx_nax_wide_gather_l, .{}, .{
+        .name = "dsv41 idx_nax_wide_gather (wide candidate-block gather, NAX 16x32x32)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{ .size = 8, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 8 }, .{} },
+        .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 24, .n = 200, .k = IHD }, .{ .rows = 9, .n = 65, .k = IHD } },
         .nax = true,
     });
     const rope_served: []const Shape = &.{ .{ .rows = 1, .n = 8, .k = HD }, .{ .rows = REGION, .n = 8, .k = HD } };
@@ -4550,12 +4683,16 @@ const Shell = struct {
         m.moe_combine_kernel = try b("dsv41_moe_combine", &v41.MOE_COMBINE_INS, &.{"out"}, v41.MOE_COMBINE_SOURCE, "");
         const use_nax = device.naxAvailable();
         m.idx_nax_kernel = if (use_nax) try v41.buildIdxNaxKernel() else null;
+        m.idx_nax_wide_kernel = if (use_nax) try v41.buildIdxNaxWideKernel() else null;
+        m.idx_nax_wide_gather_kernel = if (use_nax) try v41.buildIdxNaxWideGatherKernel() else null;
         return .{ .m = m };
     }
 
     fn deinit(self: *Shell) void {
         const m = &self.m;
         if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         for ([_]mlx.mlx_fast_metal_kernel{ m.attn_dec_kernel, m.attn_split_kernel, m.attn_merge_kernel, m.idx_score_kernel, m.idx_tile_kernel, m.gate_kernel, m.topk_kernel, m.dense_f32x_kernel, m.route_kernel, m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel, m.rope_kernel, m.rope_tail_only_kernel, m.kv_row_kernel, m.engram_kernel, m.moe_gu_kernel, m.moe_dn_kernel, m.moe_act_kernel, m.moe_combine_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
@@ -4979,6 +5116,14 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     if (m.idx_nax_kernel != null) {
         const r = try ours(IdxNax, a, &idx_nax_l, .{}, .{ .rows = 18, .n = 200, .k = IHD });
         try Expect.same(r.c, r.bytes, &.{try v41.indexScoresNax(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]))});
+    }
+    if (m.idx_nax_wide_kernel != null) {
+        const r = try ours(IdxNaxWide, a, &idx_nax_wide_l, .{}, .{ .rows = 25, .n = 200, .k = IHD });
+        try Expect.same(r.c, r.bytes, &.{try v41.indexScoresWideNax(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]))});
+    }
+    if (m.idx_nax_wide_gather_kernel != null) {
+        const r = try ours(IdxNaxWideGather, a, &idx_nax_wide_gather_l, .{}, .{ .rows = 18, .n = 300, .k = IHD });
+        try Expect.same(r.c, r.bytes, &.{try v41.indexScoresWideGatherNax(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]), r.c.args[5], IdxNaxWideGather.bs)});
     }
     {
         const r = try ours(Engram, a, &engram_l, .{}, .{ .rows = 2, .n = HC, .k = DIM });

@@ -14,11 +14,16 @@ const Slot = @import("slot.zig").Slot;
 const specTickMode = @import("spec/wiring.zig").specTickMode;
 const plugin_settle = @import("plugin/settle.zig");
 const plugin_driver = @import("plugin/driver.zig");
+const Transformer = @import("transformer.zig").Transformer;
+
+fn releasesPluginSlotAtFinish(xfm: *const Transformer) bool {
+    return xfm.ownsModuleDecodeState() or plugin_driver.nativeDrafter(xfm) != null;
+}
 
 /// Both contexts name the same plugin slot. Clear them together before either can be destroyed.
 pub fn releasePluginSlot(slot: *Slot) void {
     const xfm = slot.model.transformer orelse return;
-    if (!xfm.ownsModuleDecodeState()) return;
+    if (!releasesPluginSlotAtFinish(xfm)) return;
     if (slot.legacy_gen) |*g| {
         xfm.discardDeferredPle(&g.ctx);
         const id = g.ctx.plugin_slot;
@@ -193,8 +198,8 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
             g.logQsaArms();
         }
         g.persistRoundCost();
-        // A request the server served itself is nobody's conversation.
-        if (!slot.warm) plugin_driver.noteSequence(g.xfm, g.ctx.plugin_slot, slot.full_prompt, g.generated_ids.items);
+        // A request the server served itself is nobody's conversation. Greedy/seeded requests never adopt GPU state.
+        if (!slot.warm) plugin_driver.noteSequenceWith(g.xfm, g.ctx.plugin_slot, slot.full_prompt, g.generated_ids.items, !g.sampling.repeats());
         g.keepLadder();
         // The cache commit below snapshots the n-gram history: settle the pipelined step's owed advance first.
         g.xfm.flushDeferredPle(&g.ctx) catch g.xfm.discardDeferredPle(&g.ctx);
@@ -488,4 +493,28 @@ test "a finish returns the pool only once nobody else decodes" {
     try testing.expect(!finishReturnsPool(&sch));
     slots[1].finished = true;
     try testing.expect(finishReturnsPool(&sch));
+}
+
+test "releasePluginSlot gates on module decode state or a native drafter, never plain release_slot plugins" {
+    const abi = @import("../../abi/plugin.zig");
+    const plugin_config = @import("plugin/config.zig");
+    var nd: abi.NativeDrafter = undefined;
+    const plain_spec: abi.SpecHooks = .{};
+    const drafter_spec: abi.SpecHooks = .{ .native_drafter = &nd };
+    var tbl: abi.ModelTable = undefined;
+    tbl.spec = &plain_spec;
+    var bind: plugin_config.Binding = .{ .table = &tbl };
+    var bound: plugin_driver.Bound = .{ .table = &tbl, .model = undefined };
+    var xfm: Transformer = undefined;
+    xfm.config = .{};
+    xfm.plugin = null;
+    try testing.expect(!releasesPluginSlotAtFinish(&xfm));
+    xfm.config.plugin = &bind;
+    xfm.plugin = &bound;
+    try testing.expect(!releasesPluginSlotAtFinish(&xfm));
+    bind.parsed.caps.owns_decode_state = true;
+    try testing.expect(releasesPluginSlotAtFinish(&xfm));
+    bind.parsed.caps.owns_decode_state = false;
+    tbl.spec = &drafter_spec;
+    try testing.expect(releasesPluginSlotAtFinish(&xfm));
 }

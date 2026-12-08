@@ -38,6 +38,8 @@ const sse = @import("../../sdk/media/progress.zig");
 const ops = @import("../../mlx/ops.zig");
 const gelu_block = @import("../../sdk/blocks/mlp/gelu.zig");
 const snake_block = @import("../../sdk/blocks/vae/snake.zig");
+const oobleck = @import("../../sdk/blocks/vae/oobleck.zig");
+const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 
 const Weights = model_mod.Weights;
 
@@ -366,6 +368,16 @@ fn sliceSeq(x: mlx.mlx_array, start: c_int, stop: c_int, hidden: c_int, s: S) !m
     return out;
 }
 
+/// Slice `x` [1, 1, N] along its last axis → [1, 1, stop-start] (a view).
+fn sliceLast(x: mlx.mlx_array, start: c_int, stop: c_int, s: S) !mlx.mlx_array {
+    const st = [_]c_int{ 0, 0, start };
+    const sp = [_]c_int{ 1, 1, stop };
+    const stride = [_]c_int{ 1, 1, 1 };
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_slice(&out, x, &st, 3, &sp, 3, &stride, 3, s));
+    return out;
+}
+
 /// Embedding lookup: table [vocab, H], ids (int32 slice) → [1, N, H]. The
 /// output width is the table's NATIVE width, read from its shape — NOT the
 /// `hidden` argument. The gather (`take_axis`) is always native-width, so a
@@ -426,6 +438,7 @@ fn cpCompileEnabled() bool {
 // KV-cached predictor steps. Take precedence over the compiled full-re-forward
 // chain — fewer nodes beats replayed nodes in a per-node CPU-bound loop.
 var cp_cache_override: ?bool = null; // tests only
+var pipeline_override: ?bool = null; // tests only
 var cp_cache_engaged: bool = false;
 fn cpCacheEnabled() bool {
     return cp_cache_override orelse true;
@@ -609,6 +622,10 @@ const QwenLayer = struct {
     gate: TtsLinear,
     up: TtsLinear,
     down: TtsLinear,
+    /// `q|k|v` and `gate|up` joined along their output rows (the parts above are views of them): one matmul each at
+    /// decode, where every row is the same dot product whatever the output width. Null off the GPU or unquantized.
+    qkv: ?TtsLinear = null,
+    gu: ?TtsLinear = null,
 
     fn deinit(self: *QwenLayer) void {
         inline for (.{ self.input_norm, self.post_norm, self.q_norm, self.k_norm }) |a| {
@@ -617,8 +634,35 @@ const QwenLayer = struct {
         inline for (.{ &self.q, &self.k, &self.v, &self.o, &self.gate, &self.up, &self.down }) |l| {
             l.deinit();
         }
+        if (self.qkv) |*l| l.deinit();
+        if (self.gu) |*l| l.deinit();
+    }
+
+    fn fuseRows(self: *QwenLayer, s: S) !void {
+        if (!mlx.streamIsGpu(s)) return;
+        self.qkv = try fuseLinears(&.{ &self.q, &self.k, &self.v }, s);
+        self.gu = try fuseLinears(&.{ &self.gate, &self.up }, s);
     }
 };
+
+/// Join quantized linears of one geometry along their output rows; each part becomes a row view of the joined
+/// buffer (so nothing is resident twice). Null, nothing changed, when they cannot share one matmul.
+fn fuseLinears(parts: []const *TtsLinear, s: S) !?TtsLinear {
+    for (parts) |p| {
+        if (!p.quantized or p.add_bias != null or p.bits != parts[0].bits or p.group_size != parts[0].group_size) return null;
+    }
+    var old: [3][3]mlx.mlx_array = undefined;
+    var ptrs: [3][3]*mlx.mlx_array = undefined;
+    for (parts, 0..) |p, i| {
+        old[i] = .{ p.w, p.scales, p.biases };
+        ptrs[i] = .{ &p.w, &p.scales, &p.biases };
+    }
+    const fused = (try fused_rows.fuseRowGroup(ptrs[0..parts.len], s)) orelse return null;
+    for (old[0..parts.len]) |o| for (o) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    return .{ .quantized = true, .w = fused.w, .scales = fused.s, .biases = fused.b, .bits = parts[0].bits, .group_size = parts[0].group_size };
+}
 
 const QwenDims = struct {
     hidden: u32,
@@ -780,21 +824,45 @@ const StackCache = struct {
 /// row at this frame's offset + the eps scalar, shared by every layer.
 const FusedQkCtx = struct { angles: mlx.mlx_array, eps_arr: mlx.mlx_array };
 
-fn qwenLayerCached(x: mlx.mlx_array, layer: *const QwenLayer, d: QwenDims, lc: *LayerCache, offset: u32, fused_qk: ?*const FusedQkCtx, s: S) !mlx.mlx_array {
+/// The layer's output and the NEXT layer's input norm of it (`next_norm` = the following layer's input norm, or the
+/// stack's final one); one fused dispatch where the kernel takes it.
+const LayerOut = struct { x: mlx.mlx_array, normed: mlx.mlx_array };
+
+/// `xn` = `rms(x, input_norm)` when the previous layer already made it. Caller frees both outputs.
+fn qwenLayerCached(x: mlx.mlx_array, xn_in: ?mlx.mlx_array, next_norm: mlx.mlx_array, layer: *const QwenLayer, d: QwenDims, lc: *LayerCache, offset: u32, fused_qk: ?*const FusedQkCtx, s: S) !LayerOut {
     const L: c_int = mlx.getShape(x)[1];
     const heads: c_int = @intCast(d.heads);
     const kv: c_int = @intCast(d.kv);
     const hd: c_int = @intCast(d.head_dim);
 
-    const xn = try rms(x, layer.input_norm, d.eps, s);
-    defer _ = mlx.mlx_array_free(xn);
+    var xn_own: ?mlx.mlx_array = null;
+    defer if (xn_own) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const xn = xn_in orelse blk: {
+        xn_own = try rms(x, layer.input_norm, d.eps, s);
+        break :blk xn_own.?;
+    };
 
-    const q = try layer.q.forward(xn, s);
+    var q = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q);
-    const k = try layer.k.forward(xn, s);
+    var k = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(k);
-    const v = try layer.v.forward(xn, s);
+    var v = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(v);
+    if (L == 1 and layer.qkv != null) {
+        const y = try layer.qkv.?.forward(xn, s);
+        defer _ = mlx.mlx_array_free(y);
+        const qd = heads * hd;
+        const kd = kv * hd;
+        q = try sliceLast(y, 0, qd, s);
+        k = try sliceLast(y, qd, qd + kd, s);
+        v = try sliceLast(y, qd + kd, qd + 2 * kd, s);
+    } else {
+        q = try layer.q.forward(xn, s);
+        k = try layer.k.forward(xn, s);
+        v = try layer.v.forward(xn, s);
+    }
 
     const v4 = try reshape(v, &[_]c_int{ 1, L, kv, hd }, s);
     defer _ = mlx.mlx_array_free(v4);
@@ -868,8 +936,11 @@ fn qwenLayerCached(x: mlx.mlx_array, layer: *const QwenLayer, d: QwenDims, lc: *
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn, qr, full_k, full_v, scale, "", null_arr, null_arr, false, s));
     }
 
-    const at = try transpose(attn, &[_]c_int{ 0, 2, 1, 3 }, s);
-    defer _ = mlx.mlx_array_free(at);
+    // One position: [1,H,1,D] is already [1,1,H*D].
+    const at = if (L == 1) attn else try transpose(attn, &[_]c_int{ 0, 2, 1, 3 }, s);
+    defer if (L != 1) {
+        _ = mlx.mlx_array_free(at);
+    };
     const af = try reshape(at, &[_]c_int{ 1, L, heads * hd }, s);
     defer _ = mlx.mlx_array_free(af);
     const o = try layer.o.forward(af, s);
@@ -880,15 +951,35 @@ fn qwenLayerCached(x: mlx.mlx_array, layer: *const QwenLayer, d: QwenDims, lc: *
 
     const hnn = hr.normed;
     defer _ = mlx.mlx_array_free(hnn);
-    const g = try layer.gate.forward(hnn, s);
-    defer _ = mlx.mlx_array_free(g);
-    const u = try layer.up.forward(hnn, s);
-    defer _ = mlx.mlx_array_free(u);
-    const act = try swiglu(g, u, s);
+    var act = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(act);
+    if (L == 1 and layer.gu != null) {
+        const both = try layer.gu.?.forward(hnn, s);
+        defer _ = mlx.mlx_array_free(both);
+        if (try fused_activations.swigluJoined(s, both)) |y| {
+            _ = mlx.mlx_array_free(act);
+            act = y;
+        } else {
+            const f: c_int = @divExact(mlx.getShape(both)[2], 2);
+            const g = try sliceLast(both, 0, f, s);
+            defer _ = mlx.mlx_array_free(g);
+            const u = try sliceLast(both, f, 2 * f, s);
+            defer _ = mlx.mlx_array_free(u);
+            _ = mlx.mlx_array_free(act);
+            act = try swiglu(g, u, s);
+        }
+    } else {
+        const g = try layer.gate.forward(hnn, s);
+        defer _ = mlx.mlx_array_free(g);
+        const u = try layer.up.forward(hnn, s);
+        defer _ = mlx.mlx_array_free(u);
+        _ = mlx.mlx_array_free(act);
+        act = try swiglu(g, u, s);
+    }
     const down = try layer.down.forward(act, s);
     defer _ = mlx.mlx_array_free(down);
-    return addA(h1, down, s);
+    const r = try addRmsNorm(h1, down, next_norm, d, s);
+    return .{ .x = r.sum, .normed = r.normed };
 }
 
 /// Cached Qwen3 stack forward. Advances `cache.offset` by the input length.
@@ -910,14 +1001,18 @@ fn qwenStackCached(x_in: mlx.mlx_array, layers: []const QwenLayer, final_norm: m
     }
     var x = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_array_set(&x, x_in));
+    var xn: ?mlx.mlx_array = null;
     for (layers, 0..) |*layer, i| {
-        const nx = try qwenLayerCached(x, layer, d, &cache.layers[i], cache.offset, if (fq_ctx) |*fq| fq else null, s);
+        const next_norm = if (i + 1 < layers.len) layers[i + 1].input_norm else final_norm;
+        const r = try qwenLayerCached(x, xn, next_norm, layer, d, &cache.layers[i], cache.offset, if (fq_ctx) |*fq| fq else null, s);
         _ = mlx.mlx_array_free(x);
-        x = nx;
+        if (xn) |n| _ = mlx.mlx_array_free(n);
+        x = r.x;
+        xn = r.normed;
     }
-    defer _ = mlx.mlx_array_free(x);
+    _ = mlx.mlx_array_free(x);
     cache.offset += L;
-    return rms(x, final_norm, d.eps, s);
+    return xn.?;
 }
 
 // ── Model ──
@@ -1162,6 +1257,23 @@ pub const TtsModel = struct {
 
         var trailing_idx: u32 = 0;
         var frame: u32 = 0;
+        // Pipelined: frame f+1 is built and started before frame f's codes are read, so the GPU never waits on the
+        // host; the repetition penalty's history then lives on the GPU too.
+        const pipelined = gpuPredictEnabled() and (pipeline_override orelse true);
+        var seen: ?mlx.mlx_array = null;
+        defer if (seen) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        if (pipelined and cfg.rep_penalty != 1.0) {
+            const z = try self.allocator.alloc(f32, cfg.codec_vocab);
+            defer self.allocator.free(z);
+            @memset(z, 0);
+            seen = mlx.mlx_array_new_data(z.ptr, &[_]c_int{ 1, 1, @intCast(cfg.codec_vocab) }, 3, .float32);
+        }
+        var pending: ?mlx.mlx_array = null;
+        defer if (pending) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
         const io_prof = std.Io.Threaded.global_single_threaded.io();
         const gpu_chain = gpuPredictEnabled();
         var talker_ns: u64 = 0; // host path: talker+code0 sync | gpu path: whole-frame graph build
@@ -1201,7 +1313,17 @@ pub const TtsModel = struct {
                 defer for (&code_arrs) |*a| {
                     if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
                 };
-                code_arrs[0] = try self.sampleCode0Lazy(logits0, suppress_mask, code0_hist.items, &rng);
+                code_arrs[0] = try self.sampleCode0Lazy(logits0, suppress_mask, code0_hist.items, seen, &rng);
+                if (seen) |old_seen| {
+                    const id3 = try reshape(code_arrs[0], &[_]c_int{ 1, 1, 1 }, s);
+                    defer _ = mlx.mlx_array_free(id3);
+                    const one = mlx.mlx_array_new_float(1);
+                    defer _ = mlx.mlx_array_free(one);
+                    var next_seen = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_put_along_axis(&next_seen, old_seen, id3, one, 2, s));
+                    _ = mlx.mlx_array_free(old_seen);
+                    seen = next_seen;
+                }
                 // Start the talker executing while the predictor chain encodes.
                 asyncKick(code_arrs[0]);
 
@@ -1282,19 +1404,41 @@ pub const TtsModel = struct {
                 const next_input = try addA(next_text, codec_sum, s); // [1,1,H]
                 talker_ns += @intCast(pt0.untilNow(io_prof, .boot).nanoseconds);
 
+                if (pipelined) {
+                    // Start this frame, then read the previous one while it runs.
+                    const both = [_]mlx.mlx_array{ codes16, next_input };
+                    const vec = mlx.mlx_vector_array_new_data(&both, 2);
+                    defer _ = mlx.mlx_vector_array_free(vec);
+                    _ = mlx.mlx_async_eval(vec);
+                    talker_ns += @intCast(pt0.untilNow(io_prof, .boot).nanoseconds);
+                    if (trailing_idx < trailing_len) trailing_idx += 1;
+                    const prev = pending;
+                    pending = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_array_set(&pending.?, codes16));
+                    input = next_input;
+                    if (prev) |pc| {
+                        defer _ = mlx.mlx_array_free(pc);
+                        const pt1 = std.Io.Timestamp.now(io_prof, .boot);
+                        const frame_codes = try readIds(pc, 16);
+                        predict_ns += @intCast(pt1.untilNow(io_prof, .boot).nanoseconds);
+                        if (frame_codes[0] == @as(u32, @intCast(cfg.codec_eos))) {
+                            // The frame started behind the EOS one is dropped unread.
+                            _ = mlx.mlx_array_free(pending.?);
+                            pending = null;
+                            break;
+                        }
+                        try codes_list.append(self.allocator, frame_codes);
+                    }
+                    continue;
+                }
+
                 // The ONE sync per frame.
                 const pt1 = std.Io.Timestamp.now(io_prof, .boot);
-                if (mlx.mlx_array_eval(codes16) != 0) {
+                const frame_codes = readIds(codes16, 16) catch |e| {
                     _ = mlx.mlx_array_free(next_input);
-                    return error.MlxEval;
-                }
-                const data = mlx.mlx_array_data_int32(codes16) orelse {
-                    _ = mlx.mlx_array_free(next_input);
-                    return error.NoData;
+                    return e;
                 };
                 predict_ns += @intCast(pt1.untilNow(io_prof, .boot).nanoseconds);
-                var frame_codes: [16]u32 = undefined;
-                for (&frame_codes, 0..) |*c, i| c.* = @intCast(data[i]);
 
                 if (!gpu_predict_engaged) {
                     gpu_predict_engaged = true;
@@ -1356,6 +1500,13 @@ pub const TtsModel = struct {
             tail_ns += @intCast(pt2.untilNow(io_prof, .boot).nanoseconds);
         }
         if (input.ctx != null) _ = mlx.mlx_array_free(input);
+        if (pending) |pc| {
+            // The last frame built: its codes are the final read (the loop ended on max_frames, not on EOS).
+            const frame_codes = try readIds(pc, 16);
+            _ = mlx.mlx_array_free(pc);
+            pending = null;
+            if (frame_codes[0] != @as(u32, @intCast(cfg.codec_eos))) try codes_list.append(self.allocator, frame_codes);
+        }
         if (gpu_chain) {
             log.debug("[tts] frame-loop split (gpu-chain): build {d:.0} ms, sync {d:.0} ms over {d} frames\n", .{ @as(f64, @floatFromInt(talker_ns)) / 1e6, @as(f64, @floatFromInt(predict_ns)) / 1e6, codes_list.items.len });
         } else {
@@ -1382,12 +1533,37 @@ pub const TtsModel = struct {
     /// suppress → repetition-penalty → sample (greedy or temp+top_k), lazily —
     /// returns the `[1]` i32 code0 array unevaluated. Matches `_sample_token`'s
     /// order for codebook-0.
-    fn sampleCode0Lazy(self: *const TtsModel, logits: mlx.mlx_array, suppress_mask: mlx.mlx_array, hist: []const i32, rng: *u64) !mlx.mlx_array {
+    fn sampleCode0Lazy(self: *const TtsModel, logits: mlx.mlx_array, suppress_mask: mlx.mlx_array, hist: []const i32, seen: ?mlx.mlx_array, rng: *u64) !mlx.mlx_array {
         const s = self.s;
         var masked = try addA(logits, suppress_mask, s); // [1,1,V]
         defer _ = mlx.mlx_array_free(masked);
 
-        if (hist.len > 0 and self.cfg.rep_penalty != 1.0) {
+        if (seen) |sn| {
+            // `seen` is 1 where a code0 already came out: the same penalty on those rows only.
+            const zero = mlx.mlx_array_new_float(0);
+            defer _ = mlx.mlx_array_free(zero);
+            const pen = mlx.mlx_array_new_float(self.cfg.rep_penalty);
+            defer _ = mlx.mlx_array_free(pen);
+            var is_neg = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(is_neg);
+            try mlx.check(mlx.mlx_less(&is_neg, masked, zero, s));
+            var mul = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mul);
+            try mlx.check(mlx.mlx_multiply(&mul, masked, pen, s));
+            var div = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(div);
+            try mlx.check(mlx.mlx_divide(&div, masked, pen, s));
+            var penalized = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(penalized);
+            try mlx.check(mlx.mlx_where(&penalized, is_neg, mul, div, s));
+            var hit = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(hit);
+            try mlx.check(mlx.mlx_greater(&hit, sn, zero, s));
+            var updated = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_where(&updated, hit, penalized, masked, s));
+            _ = mlx.mlx_array_free(masked);
+            masked = updated;
+        } else if (hist.len > 0 and self.cfg.rep_penalty != 1.0) {
             const n: c_int = @intCast(hist.len);
             const id_shape = [_]c_int{n};
             const ids = mlx.mlx_array_new_data(hist.ptr, &id_shape, 1, .int32);
@@ -1423,7 +1599,7 @@ pub const TtsModel = struct {
 
     /// Eager code0 sample (host predictor path): build lazily, read back.
     fn sampleCode0(self: *const TtsModel, logits: mlx.mlx_array, suppress_mask: mlx.mlx_array, hist: []const i32, rng: *u64) !u32 {
-        const lazy = try self.sampleCode0Lazy(logits, suppress_mask, hist, rng);
+        const lazy = try self.sampleCode0Lazy(logits, suppress_mask, hist, null, rng);
         defer _ = mlx.mlx_array_free(lazy);
         return readTokenId(lazy);
     }
@@ -1821,9 +1997,21 @@ fn argmaxLastLazy(x: mlx.mlx_array, s: S) !mlx.mlx_array {
 
 /// Read a `[1]` i32 token array back to the host (the one sync).
 fn readTokenId(arr: mlx.mlx_array) !u32 {
-    var val: i32 = 0;
-    try mlx.check(mlx.mlx_array_item_int32(&val, arr));
-    return @intCast(val);
+    return (try readIds(arr, 1))[0];
+}
+
+/// Evaluate a token array (i32 from argmax) and copy its first `n` ids out.
+fn readIds(arr: mlx.mlx_array, comptime n: usize) ![n]u32 {
+    try mlx.check(mlx.mlx_array_eval(arr));
+    var out: [n]u32 = undefined;
+    if (mlx.mlx_array_dtype(arr) == .uint32) {
+        const data = mlx.mlx_array_data_uint32(arr) orelse return error.NoData;
+        for (&out, 0..) |*c, i| c.* = data[i];
+    } else {
+        const data = mlx.mlx_array_data_int32(arr) orelse return error.NoData;
+        for (&out, 0..) |*c, i| c.* = @intCast(data[i]);
+    }
+    return out;
 }
 
 /// Eager sample: build lazily, read back immediately.
@@ -1910,7 +2098,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []co
 }
 
 fn loadQwenLayer(w: *const Weights, allocator: std.mem.Allocator, s: S, comptime prefix: []const u8, idx: usize) !QwenLayer {
-    return QwenLayer{
+    var layer = QwenLayer{
         .input_norm = try ownWfmt(w, allocator, prefix, .{ idx, "input_layernorm.weight" }),
         .post_norm = try ownWfmt(w, allocator, prefix, .{ idx, "post_attention_layernorm.weight" }),
         .q = try loadLinearFmt(w, allocator, s, prefix, .{ idx, "self_attn.q_proj" }),
@@ -1923,6 +2111,8 @@ fn loadQwenLayer(w: *const Weights, allocator: std.mem.Allocator, s: S, comptime
         .up = try loadLinearFmt(w, allocator, s, prefix, .{ idx, "mlp.up_proj" }),
         .down = try loadLinearFmt(w, allocator, s, prefix, .{ idx, "mlp.down_proj" }),
     };
+    try layer.fuseRows(s);
+    return layer;
 }
 
 // ════════════════════════════════════════════════════════════════════════
@@ -2771,6 +2961,94 @@ fn snakeBeta(x: mlx.mlx_array, alpha: mlx.mlx_array, beta: mlx.mlx_array, s: S) 
     return g.escape(try snake_block.snakeBetaLog(&g, x, alpha, beta));
 }
 
+/// `snakeBeta(x + bias)`: the fused kernel on a GPU stream, the graph chain elsewhere.
+fn snakeBias(x: mlx.mlx_array, bias: ?mlx.mlx_array, alpha: mlx.mlx_array, beta: mlx.mlx_array, s: S) !mlx.mlx_array {
+    if (try oobleck.snakeBetaLog(x, alpha, beta, bias, s)) |y| return y;
+    const xb = if (bias) |b| try addA(x, b, s) else x;
+    defer if (bias != null) {
+        _ = mlx.mlx_array_free(xb);
+    };
+    return try castLike(try snakeBeta(xb, alpha, beta, s), x, s);
+}
+
+const SnakeRes = struct { sum: mlx.mlx_array, y: mlx.mlx_array };
+
+/// `sum = res + (x + bias)` and `y = snakeBeta(sum)`: one kernel on a GPU stream.
+fn snakeResidual(res: mlx.mlx_array, x: mlx.mlx_array, bias: mlx.mlx_array, alpha: mlx.mlx_array, beta: mlx.mlx_array, s: S) !SnakeRes {
+    if (try oobleck.snakeResBetaLog(res, x, bias, alpha, beta, s)) |r| return .{ .sum = r.sum, .y = r.y };
+    const xb = try addA(x, bias, s);
+    defer _ = mlx.mlx_array_free(xb);
+    const sum = try addA(res, xb, s);
+    errdefer _ = mlx.mlx_array_free(sum);
+    return .{ .sum = sum, .y = try castLike(try snakeBeta(sum, alpha, beta, s), sum, s) };
+}
+
+/// A new reference to `x` in `dt`.
+fn castTo(x: mlx.mlx_array, dt: mlx.mlx_dtype, s: S) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    if (mlx.mlx_array_dtype(x) == dt) try mlx.check(mlx.mlx_array_set(&out, x)) else try mlx.check(mlx.mlx_astype(&out, x, dt, s));
+    return out;
+}
+
+/// `a` in `like`'s dtype (consumes `a` when it casts).
+fn castLike(a: mlx.mlx_array, like: mlx.mlx_array, s: S) !mlx.mlx_array {
+    const dt = mlx.mlx_array_dtype(like);
+    if (mlx.mlx_array_dtype(a) == dt) return a;
+    defer _ = mlx.mlx_array_free(a);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&out, a, dt, s));
+    return out;
+}
+
+/// Causal ConvTranspose1d (kernel `2·rate`, stride `rate`, the last `rate` samples trimmed) as one matmul against the
+/// repacked weight `[Cin, 2·rate·Cout]` and the overlap-add of its two halves: `out[n·rate + j] = P[n, j] + P[n-1, rate + j]`.
+fn convTUp(x: mlx.mlx_array, w_poly: mlx.mlx_array, bias: mlx.mlx_array, rate: u32, s: S) !mlx.mlx_array {
+    const L = mlx.getShape(x)[1];
+    const half = @divExact(mlx.getShape(w_poly)[1], 2);
+    const cout = @divExact(half, @as(c_int, @intCast(rate)));
+    const poly = try matmul(x, w_poly, s); // [1, L, 2·half]
+    defer _ = mlx.mlx_array_free(poly);
+    const bias_row = try tileRow(bias, rate, s);
+    defer _ = mlx.mlx_array_free(bias_row);
+    const a = try sliceCols(poly, 0, 0, L, half, s);
+    defer _ = mlx.mlx_array_free(a);
+    const ab = try addA(a, bias_row, s);
+    defer _ = mlx.mlx_array_free(ab);
+    var rows = mlx.mlx_array_new(); // [1, L, half]
+    if (L > 1) {
+        const head = try sliceCols(ab, 0, 0, 1, half, s);
+        defer _ = mlx.mlx_array_free(head);
+        const tail_a = try sliceCols(ab, 0, 1, L, half, s);
+        defer _ = mlx.mlx_array_free(tail_a);
+        const tail_b = try sliceCols(poly, half, 0, L - 1, half, s);
+        defer _ = mlx.mlx_array_free(tail_b);
+        const tail = try addA(tail_a, tail_b, s);
+        defer _ = mlx.mlx_array_free(tail);
+        _ = mlx.mlx_array_free(rows);
+        rows = try concat(&.{ head, tail }, 1, s);
+    } else try mlx.check(mlx.mlx_array_set(&rows, ab));
+    defer _ = mlx.mlx_array_free(rows);
+    return reshape(rows, &[_]c_int{ 1, L * @as(c_int, @intCast(rate)), cout }, s);
+}
+
+/// `x[:, r0:r1, c0:c0+width]` of a `[1, L, W]` array.
+fn sliceCols(x: mlx.mlx_array, c0: c_int, r0: c_int, r1: c_int, width: c_int, s: S) !mlx.mlx_array {
+    const st = [_]c_int{ 0, r0, c0 };
+    const sp = [_]c_int{ 1, r1, c0 + width };
+    const stride = [_]c_int{ 1, 1, 1 };
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_slice(&out, x, &st, 3, &sp, 3, &stride, 3, s));
+    return out;
+}
+
+/// `bias` `[C]` repeated `times` along the row: `[times·C]`.
+fn tileRow(bias: mlx.mlx_array, times: u32, s: S) !mlx.mlx_array {
+    const reps = [_]c_int{@intCast(times)};
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_tile(&out, bias, &reps, 1, s));
+    return out;
+}
+
 /// Causal Conv1d on NLC input: left-pad by `(k-1)*dil+1-stride`, then conv,
 /// then add bias. Weight is MLX layout [out, k, in].
 fn causalConv1d(x: mlx.mlx_array, w: mlx.mlx_array, bias: ?mlx.mlx_array, k: u32, stride: u32, dilation: u32, groups: u32, s: S) !mlx.mlx_array {
@@ -2852,6 +3130,35 @@ fn ownConvTW(w: *const Weights, key: []const u8, s: S) !mlx.mlx_array {
     try mlx.check(mlx.mlx_transpose_axes(&out, raw, &perm, 3, s));
     return out;
 }
+/// `a` cast to `dt` and evaluated, so the f32 original can go; consumes `a`.
+fn ownDt(a: mlx.mlx_array, dt: mlx.mlx_dtype, s: S) !mlx.mlx_array {
+    if (mlx.mlx_array_dtype(a) == dt) return a;
+    defer _ = mlx.mlx_array_free(a);
+    const out = try castTo(a, dt, s);
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+/// A k=1 conv weight `[Cout, Cin, 1]` as the matmul weight `[Cin, Cout]`.
+fn ownPointwiseT(w: *const Weights, s: S, a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !mlx.mlx_array {
+    const key = try std.fmt.allocPrint(a, fmt, args);
+    defer a.free(key);
+    const raw = try ownWeight(w, key);
+    defer _ = mlx.mlx_array_free(raw);
+    const sh = mlx.getShape(raw);
+    const flat = try reshape(raw, &[_]c_int{ sh[0], sh[1] }, s);
+    defer _ = mlx.mlx_array_free(flat);
+    return transpose(flat, &[_]c_int{ 1, 0 }, s);
+}
+
+/// A ConvTranspose1d weight repacked for `convTUp`: `[Cin, 2·rate·Cout]`.
+fn ownPolyW(w: *const Weights, s: S, a: std.mem.Allocator, dt: mlx.mlx_dtype, comptime fmt: []const u8, args: anytype) !mlx.mlx_array {
+    const t = try ownConvTWfmt(w, s, a, fmt, args);
+    defer _ = mlx.mlx_array_free(t);
+    return ownDt(try oobleck.repackConvT1Weight(t, s), dt, s);
+}
+
 fn ownConvTWfmt(w: *const Weights, s: S, a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !mlx.mlx_array {
     const key = try std.fmt.allocPrint(a, fmt, args);
     defer a.free(key);
@@ -2891,6 +3198,7 @@ const ConvNeXt = struct {
 };
 
 const ResUnit = struct {
+    // c1_w: conv [Cout, 7, Cin]; c2_w: the k=1 conv as a matmul weight [Cin, Cout]; both and the biases in `CodecDecoder.dt`.
     a1: mlx.mlx_array,
     b1: mlx.mlx_array,
     c1_w: mlx.mlx_array,
@@ -2908,7 +3216,7 @@ const ResUnit = struct {
 const DecBlock = struct {
     snake_a: mlx.mlx_array,
     snake_b: mlx.mlx_array,
-    up_w: mlx.mlx_array,
+    up_w: mlx.mlx_array, // polyphase `[Cin, 2·rate·Cout]` (`convTUp`)
     up_b: mlx.mlx_array,
     units: [3]ResUnit,
     in_dim: u32,
@@ -2923,10 +3231,15 @@ const DecBlock = struct {
     }
 };
 
+/// Tests only: the dtype of the decoder's block convs (null = f16 on a GPU stream, f32 elsewhere).
+var codec_dt_override: ?mlx.mlx_dtype = null;
+
 pub const CodecDecoder = struct {
     cfg: CodecConfig,
     allocator: std.mem.Allocator,
     s: S,
+    /// The upsampling blocks' convs and activations; the Snake math stays f32 inside its kernels.
+    dt: mlx.mlx_dtype,
 
     rvq_first_cb: mlx.mlx_array, // [2048, 256]
     rvq_first_oproj: mlx.mlx_array, // conv [512,1,256]
@@ -3034,19 +3347,11 @@ pub const CodecDecoder = struct {
             _ = mlx.mlx_array_free(hidden);
             hidden = nx;
         }
-        for (&self.dec_blocks) |*b| {
-            const nx = try self.decBlock(hidden, b);
-            _ = mlx.mlx_array_free(hidden);
-            hidden = nx;
-        }
         {
-            const sn = try snakeBeta(hidden, self.out_snake_a, self.out_snake_b, s);
+            const nx = try self.decoderBlocks(hidden);
             _ = mlx.mlx_array_free(hidden);
-            const nx = try causalConv1d(sn, self.out_conv_w, self.out_conv_b, 7, 1, 1, 1, s); // [1, samples, 1]
-            _ = mlx.mlx_array_free(sn);
             hidden = nx;
         }
-
         // Clip to [-1,1] and read out f32 samples.
         const lo = mlx.mlx_array_new_float(-1.0);
         defer _ = mlx.mlx_array_free(lo);
@@ -3215,33 +3520,40 @@ pub const CodecDecoder = struct {
         return addA(x, scaled, s);
     }
 
-    fn decBlock(self: *CodecDecoder, x: mlx.mlx_array, b: *const DecBlock) !mlx.mlx_array {
+    /// The four upsampling blocks, the output Snake and the output conv on `[1, L, C0]` (f32 in, `[1, samples, 1]` out).
+    /// A residual unit ends in `snakeResidual`, whose `y` is the NEXT Snake's input (the next unit's, block's or output's).
+    fn decoderBlocks(self: *CodecDecoder, x: mlx.mlx_array) !mlx.mlx_array {
         const s = self.s;
-        // block[0]: snake (in_dim)
-        const sn = try snakeBeta(x, b.snake_a, b.snake_b, s);
-        defer _ = mlx.mlx_array_free(sn);
-        // block[1]: upsample transpose conv (in→out, k=2*rate, stride=rate)
-        var h = try causalConvT1d(sn, b.up_w, b.up_b, 2 * b.rate, b.rate, @intCast(b.out_dim), s);
-        // block[2..4]: residual units (dil 1,3,9)
-        for (&b.units) |*u| {
-            const nh = try self.resUnit(h, u);
+        var h = try castTo(x, self.dt, s);
+        var y = try snakeBias(h, null, self.dec_blocks[0].snake_a, self.dec_blocks[0].snake_b, s);
+        _ = mlx.mlx_array_free(h);
+        for (&self.dec_blocks, 0..) |*b, bi| {
+            h = try convTUp(y, b.up_w, b.up_b, b.rate, s);
+            _ = mlx.mlx_array_free(y);
+            y = try snakeBias(h, null, b.units[0].a1, b.units[0].b1, s);
+            for (&b.units, 0..) |*u, ui| {
+                const c1 = try causalConv1d(y, u.c1_w, null, 7, 1, u.dilation, 1, s);
+                _ = mlx.mlx_array_free(y);
+                const a2 = try snakeBias(c1, u.c1_b, u.a2, u.b2, s);
+                _ = mlx.mlx_array_free(c1);
+                const c2 = try matmul(a2, u.c2_w, s);
+                _ = mlx.mlx_array_free(a2);
+                defer _ = mlx.mlx_array_free(c2);
+                const next_a, const next_b = if (ui + 1 < b.units.len)
+                    .{ b.units[ui + 1].a1, b.units[ui + 1].b1 }
+                else if (bi + 1 < self.dec_blocks.len)
+                    .{ self.dec_blocks[bi + 1].snake_a, self.dec_blocks[bi + 1].snake_b }
+                else
+                    .{ self.out_snake_a, self.out_snake_b };
+                const r = try snakeResidual(h, c2, u.c2_b, next_a, next_b, s);
+                _ = mlx.mlx_array_free(h);
+                h = r.sum;
+                y = r.y;
+            }
             _ = mlx.mlx_array_free(h);
-            h = nh;
         }
-        return h;
-    }
-
-    fn resUnit(self: *CodecDecoder, x: mlx.mlx_array, u: *const ResUnit) !mlx.mlx_array {
-        const s = self.s;
-        const a1 = try snakeBeta(x, u.a1, u.b1, s);
-        defer _ = mlx.mlx_array_free(a1);
-        const c1 = try causalConv1d(a1, u.c1_w, u.c1_b, 7, 1, u.dilation, 1, s);
-        defer _ = mlx.mlx_array_free(c1);
-        const a2 = try snakeBeta(c1, u.a2, u.b2, s);
-        defer _ = mlx.mlx_array_free(a2);
-        const c2 = try causalConv1d(a2, u.c2_w, u.c2_b, 1, 1, 1, 1, s);
-        defer _ = mlx.mlx_array_free(c2);
-        return addA(c2, x, s);
+        defer _ = mlx.mlx_array_free(y);
+        return causalConv1d(y, self.out_conv_w, self.out_conv_b, 7, 1, 1, 1, s);
     }
 };
 
@@ -3289,6 +3601,7 @@ pub fn loadCodecDecoder(io: std.Io, allocator: std.mem.Allocator, s: S, model_di
     };
     d.allocator = allocator;
     d.s = s;
+    d.dt = codec_dt_override orelse if (mlx.streamIsGpu(s)) .float16 else .float32;
 
     // Quantizer.
     d.rvq_first_cb = try computeCodebook(&w, allocator, s, "decoder.quantizer.rvq_first.vq.layers.0._codebook", .{});
@@ -3360,8 +3673,8 @@ pub fn loadCodecDecoder(io: std.Io, allocator: std.mem.Allocator, s: S, model_di
         blk.rate = rate;
         blk.snake_a = try ownWfmt(&w, allocator, "decoder.decoder.{d}.block.0.alpha", .{layer_idx});
         blk.snake_b = try ownWfmt(&w, allocator, "decoder.decoder.{d}.block.0.beta", .{layer_idx});
-        blk.up_w = try ownConvTWfmt(&w, s, allocator, "decoder.decoder.{d}.block.1.conv.weight", .{layer_idx});
-        blk.up_b = try ownWfmt(&w, allocator, "decoder.decoder.{d}.block.1.conv.bias", .{layer_idx});
+        blk.up_w = try ownPolyW(&w, s, allocator, d.dt, "decoder.decoder.{d}.block.1.conv.weight", .{layer_idx});
+        blk.up_b = try ownDt(try ownWfmt(&w, allocator, "decoder.decoder.{d}.block.1.conv.bias", .{layer_idx}), d.dt, s);
         const dils = [_]u32{ 1, 3, 9 };
         for (0..3) |ui| {
             const bidx = ui + 2; // block.2/3/4
@@ -3369,12 +3682,12 @@ pub fn loadCodecDecoder(io: std.Io, allocator: std.mem.Allocator, s: S, model_di
             blk.units[ui] = .{
                 .a1 = try ownWfmt(&w, allocator, up, .{ layer_idx, bidx, "act1.alpha" }),
                 .b1 = try ownWfmt(&w, allocator, up, .{ layer_idx, bidx, "act1.beta" }),
-                .c1_w = try ownConvWfmt(&w, s, allocator, up, .{ layer_idx, bidx, "conv1.conv.weight" }),
-                .c1_b = try ownWfmt(&w, allocator, up, .{ layer_idx, bidx, "conv1.conv.bias" }),
+                .c1_w = try ownDt(try ownConvWfmt(&w, s, allocator, up, .{ layer_idx, bidx, "conv1.conv.weight" }), d.dt, s),
+                .c1_b = try ownDt(try ownWfmt(&w, allocator, up, .{ layer_idx, bidx, "conv1.conv.bias" }), d.dt, s),
                 .a2 = try ownWfmt(&w, allocator, up, .{ layer_idx, bidx, "act2.alpha" }),
                 .b2 = try ownWfmt(&w, allocator, up, .{ layer_idx, bidx, "act2.beta" }),
-                .c2_w = try ownConvWfmt(&w, s, allocator, up, .{ layer_idx, bidx, "conv2.conv.weight" }),
-                .c2_b = try ownWfmt(&w, allocator, up, .{ layer_idx, bidx, "conv2.conv.bias" }),
+                .c2_w = try ownDt(try ownPointwiseT(&w, s, allocator, up, .{ layer_idx, bidx, "conv2.conv.weight" }), d.dt, s),
+                .c2_b = try ownDt(try ownWfmt(&w, allocator, up, .{ layer_idx, bidx, "conv2.conv.bias" }), d.dt, s),
                 .dilation = dils[ui],
             };
         }
@@ -3383,8 +3696,8 @@ pub fn loadCodecDecoder(io: std.Io, allocator: std.mem.Allocator, s: S, model_di
     // output snake + conv (keys decoder.decoder.5 / .6).
     d.out_snake_a = try ownWeight(&w, "decoder.decoder.5.alpha");
     d.out_snake_b = try ownWeight(&w, "decoder.decoder.5.beta");
-    d.out_conv_w = try ownConvW(&w, "decoder.decoder.6.conv.weight", s);
-    d.out_conv_b = try ownWeight(&w, "decoder.decoder.6.conv.bias");
+    d.out_conv_w = try ownDt(try ownConvW(&w, "decoder.decoder.6.conv.weight", s), d.dt, s);
+    d.out_conv_b = try ownDt(try ownWeight(&w, "decoder.decoder.6.conv.bias"), d.dt, s);
 
     return d;
 }
@@ -3708,6 +4021,91 @@ test "codec decoder reproduces reference audio" {
     try std.testing.expectEqual(ref_audio.len, wav.len);
     try std.testing.expect(corr > 0.99);
     try std.testing.expect(rms_err < 0.02);
+}
+
+test "convTUp: the polyphase matmul and overlap-add equal the causal conv_transpose1d it replaces" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    for ([_]u32{ 2, 3, 4, 5, 8 }) |rate| {
+        const L: c_int = 7;
+        const cin: c_int = 6;
+        const cout: c_int = 4;
+        const k: c_int = @intCast(2 * rate);
+        var xs: [7 * 6]f32 = undefined;
+        for (&xs, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.7);
+        const ws = try std.testing.allocator.alloc(f32, @intCast(cout * k * cin));
+        defer std.testing.allocator.free(ws);
+        for (ws, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.31) * 0.5;
+        const bs = [_]f32{ 0.1, -0.2, 0.3, -0.4 };
+        const x = mlx.mlx_array_new_data(&xs, &[_]c_int{ 1, L, cin }, 3, .float32);
+        defer _ = mlx.mlx_array_free(x);
+        const w = mlx.mlx_array_new_data(ws.ptr, &[_]c_int{ cout, k, cin }, 3, .float32); // [out, k, in]
+        defer _ = mlx.mlx_array_free(w);
+        const b = mlx.mlx_array_new_data(&bs, &[_]c_int{cout}, 1, .float32);
+        defer _ = mlx.mlx_array_free(b);
+        const want = try causalConvT1d(x, w, b, @intCast(k), rate, cout, s);
+        defer _ = mlx.mlx_array_free(want);
+        const poly_w = try oobleck.repackConvT1Weight(w, s);
+        defer _ = mlx.mlx_array_free(poly_w);
+        const got = try convTUp(x, poly_w, b, rate, s);
+        defer _ = mlx.mlx_array_free(got);
+        try std.testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+        var d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(d);
+        try mlx.check(mlx.mlx_subtract(&d, got, want, s));
+        var ad = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ad);
+        try mlx.check(mlx.mlx_abs(&ad, d, s));
+        var mx = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mx);
+        try mlx.check(mlx.mlx_max(&mx, ad, false, s));
+        try mlx.check(mlx.mlx_array_eval(mx));
+        var err: f32 = 0;
+        try mlx.check(mlx.mlx_array_item_float32(&err, mx));
+        try std.testing.expect(err < 1e-5);
+    }
+}
+
+// The f16 decoder tracks the f32 one on a real pack: cos > 0.999, rms within 1%.
+//   TTS_TEST_MODEL = model dir (any Qwen3-TTS checkpoint)
+test "codec decoder: f16 blocks track the f32 decoder on a real pack" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const model_dir = std.mem.span(std.c.getenv("TTS_TEST_MODEL") orelse return error.SkipZigTest);
+    const allocator = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var m = try loadModel(io, allocator, s, model_dir);
+    defer m.deinit();
+    const ids = [_]i32{ 151644, 77091, 198, 9707, 1879, 11, 419, 374, 264, 1273, 315, 279, 2205, 1467, 311, 8806, 4712, 13, 151645, 198, 151644, 77091, 198 };
+    const codes = try m.generateCodes(&ids, 48, null, .{});
+    defer allocator.free(codes);
+    try std.testing.expect(codes.len > 4);
+    codec_dt_override = .float32;
+    var d32 = try loadCodecDecoder(io, allocator, s, model_dir);
+    defer d32.deinit();
+    codec_dt_override = null;
+    var d16 = try loadCodecDecoder(io, allocator, s, model_dir);
+    defer d16.deinit();
+    try std.testing.expectEqual(mlx.mlx_dtype.float16, d16.dt);
+    const want = try d32.decode(codes);
+    defer allocator.free(want);
+    const got = try d16.decode(codes);
+    defer allocator.free(got);
+    try std.testing.expectEqual(want.len, got.len);
+    var dot: f64 = 0;
+    var gg: f64 = 0;
+    var ww: f64 = 0;
+    for (got, want) |g, w| {
+        dot += @as(f64, g) * w;
+        gg += @as(f64, g) * g;
+        ww += @as(f64, w) * w;
+    }
+    const cos = dot / @sqrt(gg * ww);
+    const ratio = @sqrt(gg / ww);
+    std.debug.print("[tts-codec] f16 vs f32: cos={d:.6} rms_ratio={d:.4}\n", .{ cos, ratio });
+    try std.testing.expect(cos > 0.999);
+    try std.testing.expectApproxEqAbs(@as(f64, 1), ratio, 0.01);
 }
 
 // Speaker encoder (ECAPA-TDNN) parity vs the Python reference. Validates the
@@ -4212,6 +4610,10 @@ test "gpu predict: generateCodes byte-identical to host predictor loop" {
     const ids = [_]i32{ 151644, 77091, 198, 9707, 1879, 11, 419, 374, 264, 1273, 315, 279, 2205, 1467, 311, 8806, 4712, 13, 151645, 198, 151644, 77091, 198 };
     for ([_]f32{ 0.0, 0.9 }) |temp| {
         m.cfg.temperature = temp;
+        // The host loop re-forwards the whole predictor sequence, so the exact comparison is the full re-forward
+        // chain; the KV-cached steps are a banded class (their own test below).
+        cp_cache_override = false;
+        defer cp_cache_override = null;
         gpu_predict_override = false;
         const host_codes = try m.generateCodes(&ids, 48, null, .{});
         defer allocator.free(host_codes);
@@ -4225,6 +4627,35 @@ test "gpu predict: generateCodes byte-identical to host predictor loop" {
         }
         try std.testing.expect(host_codes.len > 4);
     }
+}
+
+// The pipelined frame loop (frame f+1 started before f is read) equals the one-sync-per-frame loop on the
+// default KV-cached predictor, including the frame count at EOS or max_frames.
+test "gpu predict: pipelined frame loop equals the unpipelined one" {
+    const model_dir = std.mem.span(std.c.getenv("TTS_TEST_MODEL") orelse return error.SkipZigTest);
+    const allocator = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var m = try loadModel(io, allocator, s, model_dir);
+    defer m.deinit();
+
+    const ids = [_]i32{ 151644, 77091, 198, 9707, 1879, 11, 419, 374, 264, 1273, 315, 279, 2205, 1467, 311, 8806, 4712, 13, 151645, 198, 151644, 77091, 198 };
+    gpu_predict_override = true;
+    defer gpu_predict_override = null;
+    for ([_]f32{ 0.0, 0.9 }) |temp| for ([_]u32{ 48, 12 }) |max_frames| for ([_]f32{ 1.0, 1.05 }) |rep| {
+        m.cfg.temperature = temp;
+        m.cfg.rep_penalty = rep;
+        pipeline_override = false;
+        const serial = try m.generateCodes(&ids, max_frames, null, .{});
+        defer allocator.free(serial);
+        pipeline_override = null;
+        const piped = try m.generateCodes(&ids, max_frames, null, .{});
+        defer allocator.free(piped);
+        try std.testing.expectEqual(serial.len, piped.len);
+        for (serial, piped) |a, b| try std.testing.expectEqualSlices(u32, &a, &b);
+        try std.testing.expect(serial.len > 4);
+    };
 }
 
 // ── Compiled predictor-chain tests ──
@@ -4351,4 +4782,81 @@ test "parseCodecConfig: the published decoder_config is the default geometry; a 
     try std.testing.expectEqualDeep(CodecConfig{}, try parseCodecConfig(a, "{}"));
     try std.testing.expectError(error.BadCodecConfig, parseCodecConfig(a, "{\"decoder_config\":{\"upsample_rates\":[8,5]}}"));
     try std.testing.expectError(error.BadCodecConfig, parseCodecConfig(a, "{\"decoder_config\":{\"num_quantizers\":8}}"));
+}
+
+fn testQuantLinear(rows: c_int, cols: c_int, seed: u64, s: S) !TtsLinear {
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, seed));
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_random_normal(&w, &[_]c_int{ rows, cols }, 2, .bfloat16, 0, 0.5, key, s));
+    const none: mlx.mlx_array = .{ .ctx = null };
+    const parts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts);
+    var pv = parts;
+    try mlx.check(mlx.mlx_quantize(&pv, w, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", none, s));
+    var lin: TtsLinear = .{ .quantized = true, .w = .{ .ctx = null }, .bits = 8, .group_size = 64 };
+    inline for (.{ &lin.w, &lin.scales, &lin.biases }, 0..) |dst, i| {
+        dst.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(dst, pv, i));
+    }
+    return lin;
+}
+
+test "fused rows: one matmul over q|k|v equals the three separate linears, bit for bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var a = try testQuantLinear(64, 128, 1, s);
+    defer a.deinit();
+    var b = try testQuantLinear(32, 128, 2, s);
+    defer b.deinit();
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 3));
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ 1, 1, 128 }, 3, .bfloat16, 0, 1, key, s));
+
+    const ya = try a.forward(x, s);
+    defer _ = mlx.mlx_array_free(ya);
+    const yb = try b.forward(x, s);
+    defer _ = mlx.mlx_array_free(yb);
+    const want = try concat(&.{ ya, yb }, 2, s);
+    defer _ = mlx.mlx_array_free(want);
+
+    var fused = (try fuseLinears(&.{ &a, &b }, s)).?;
+    defer fused.deinit();
+    const got = try fused.forward(x, s);
+    defer _ = mlx.mlx_array_free(got);
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, got, want, false, s));
+    var all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(all);
+    try mlx.check(mlx.mlx_all(&all, eq, false, s));
+    var ok = false;
+    try mlx.check(mlx.mlx_array_item_bool(&ok, all));
+    try std.testing.expect(ok);
+    // The parts still read the same rows through their views.
+    const ya2 = try a.forward(x, s);
+    defer _ = mlx.mlx_array_free(ya2);
+    try mlx.check(mlx.mlx_array_equal(&eq, ya2, ya, false, s));
+    try mlx.check(mlx.mlx_all(&all, eq, false, s));
+    try mlx.check(mlx.mlx_array_item_bool(&ok, all));
+    try std.testing.expect(ok);
+}
+
+test "readIds reads i32 argmax and u32 token arrays alike" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const i32s = [_]i32{ 5, 7, 9 };
+    const u32s = [_]u32{ 5, 7, 9 };
+    const ai = mlx.mlx_array_new_data(&i32s, &[_]c_int{3}, 1, .int32);
+    defer _ = mlx.mlx_array_free(ai);
+    const au = mlx.mlx_array_new_data(&u32s, &[_]c_int{3}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(au);
+    try std.testing.expectEqual([3]u32{ 5, 7, 9 }, try readIds(ai, 3));
+    try std.testing.expectEqual([3]u32{ 5, 7, 9 }, try readIds(au, 3));
 }

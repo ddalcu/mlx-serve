@@ -64,6 +64,7 @@ const fileCheckpoint = @import("../ssm/checkpoint.zig").fileCheckpoint;
 const CheckpointSink = @import("../kv/cache_ops.zig").CheckpointSink;
 const intree = @import("../plugin/intree.zig");
 const plugin_driver = @import("../plugin/driver.zig");
+const plugin_settle = @import("../plugin/settle.zig");
 
 /// The most rows a spec round's verify writes past its last accepted token: an MTP chain at its deepest, or a DFlash
 /// block.
@@ -190,6 +191,9 @@ pub fn initWithOptions(
     // `&ctx` to every forward call below; the cache/moe/ssm fields
     // mutate in-place through their pointers.
     var ctx: ForwardCtx = options.ctx orelse xfm.defaultCtx();
+    // Release only a plugin slot this call allocated; caller-owned module slots stay alive for cancelled-prefill commit.
+    const caller_plugin_slot = ctx.plugin_slot;
+    errdefer if (ctx.plugin_slot != caller_plugin_slot) plugin_settle.release(xfm, &ctx);
     // Only an echo of prompt logprobs reads a prompt forward's logits before its last row.
     ctx.last_row_logits = options.prompt_logprobs == null;
     // What plugins read as `Forward.prefill`: the chunk loop and the final-token span are prompt forwards, the decode
@@ -217,7 +221,7 @@ pub fn initWithOptions(
     errdefer allocator.free(prompt_owned);
     // A native drafter's state continues the finished slot whose sequence this prompt repeats furthest
     // (`SamplingParams.repeats`: not for a request that must answer the same twice).
-    if (!sampling.repeats()) if (plugin_driver.adoptFor(xfm, prompt_owned)) |a| {
+    if (!sampling.repeats()) if (plugin_driver.adoptRetainedFor(xfm, prompt_owned)) |a| {
         ctx.adopt_slot = a.slot;
         ctx.adopt_len = a.len;
     };

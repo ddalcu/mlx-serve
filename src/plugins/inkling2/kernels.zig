@@ -611,7 +611,7 @@ pub fn prepWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*
     const dyn: [2]Array = taps orelse .{ proj[4], proj[5] };
     if (ops.dtype(dyn[0]) != dt or ops.dtype(dyn[1]) != dt) return null;
     const s = ops.shape(proj[0])[1];
-    const wide = s > 1;
+    const wide = s > 1 or keys == 0;
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
     const hd: c_int = @intCast(cfg.head_dim);
@@ -808,6 +808,10 @@ pub fn naxRead(g: *Graph, q: Array, k: Array, v: Array, rel_states: Array, rproj
 pub fn naxReadFull(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, out_gate: ?Array, window: c_int, global: bool, offset: c_int, log_n_floor: c_int, log_alpha: f32) !Array {
     return naxReadFullMode(g, consts, q, k, v, rel_states, rproj, sinks, out_gate, false, window, global, offset, log_n_floor, log_alpha);
 }
+
+/// Minimum global KV length where single-row NAX decode routes through `attendSlots` (compact `R`-wide bias instead of
+/// a `[1, H, 1, keys]` zero-filled bias tensor).
+pub const long_one_min_keys: c_int = 32768;
 
 pub fn naxReadFullMode(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, out_gate: ?Array, gate_raw: bool, window: c_int, global: bool, offset: c_int, log_n_floor: c_int, log_alpha: f32) !Array {
     const dt = ops.dtype(q);
@@ -1109,8 +1113,6 @@ fn readInputs(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel
 /// as fast; up to `split_rows`, the kernel's one 8-row fragment.
 pub const split_from = 4;
 pub const split_rows = 8;
-/// Keys a threadgroup of the split read takes.
-const split_keys = 128;
 /// The most rows a verify's read splits, a fragment at a time.
 pub const open_rows = 16;
 
@@ -1160,16 +1162,16 @@ pub fn splitParts(g: *Graph, q: Array, k: Array, v: Array, own: ?[2]Array, bias:
     const group = @divTrunc(heads, kv_heads);
     // The first row's oldest visible key: a split before it would read nothing.
     const first: c_int = if (window > 0) @max(0, keys - s - window + 1) else 0;
-    const splits = @divTrunc(keys - first + split_keys - 1, split_keys);
+    const kps = splitKps(keys - first, 1);
+    const splits = @max(1, @divTrunc(keys - first + kps - 1, kps));
     const kb, const vb = own orelse .{ k, v };
-    return launchGrid(g, &relsplit_kernel, &.{ q, k, v, kb, vb, bias, sinks, try g.fromSlice(i32, &.{ s, keys, first, cached }, &.{4}), try g.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32) }, 2, .{
+    return launchGrid(g, &relsplit_kernel, &.{ q, k, v, kb, vb, bias, sinks, try g.fromSlice(i32, &.{ s, keys, first, cached, kps }, &.{5}), try g.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32) }, 2, .{
         .{ .shape = &.{ splits, s * heads, hd }, .dtype = .float32 },
         .{ .shape = &.{ splits, s * heads, 2 }, .dtype = .float32 },
     }, .{ splits * 32 * group, kv_heads, 1 }, .{ 32 * group, 1, 1 }, &.{
         .{ "T", .{ .dtype = ops.dtype(q) } },     .{ "D", .{ .int = hd } },
         .{ "HQ", .{ .int = heads } },             .{ "HKV", .{ .int = kv_heads } },
         .{ "R", .{ .int = ops.shape(bias)[3] } }, .{ "WINDOW", .{ .int = window } },
-        .{ "KPS", .{ .int = split_keys } },
     });
 }
 
@@ -1795,8 +1797,7 @@ pub fn slotsChain(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bia
 /// Slots one launch of `relslots.metal` reads: each slot's K, V and K's strides take a buffer, and a kernel has 31.
 pub const slots_per_read = 8;
 pub const slots_quant_per_read = 2;
-/// Its keys a threadgroup and SIMD groups a threadgroup.
-const slot_keys = 256;
+/// SIMD groups a threadgroup of `relslots.metal` / `relslots_nax.metal` runs.
 const slot_groups = 8;
 
 /// Quantized dispatch count of `relslots_nax.metal` (test seam).
@@ -1898,8 +1899,8 @@ fn slotPartsWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: [
     const hd = ops.shape(q)[3];
     var inputs: [21]Array = undefined;
     inputs[0] = q;
-    var keys: [slots_per_read]i32 = undefined;
-    var splits: c_int = 1;
+    var keys: [slots_per_read + 1]i32 = undefined;
+    var most: c_int = 1;
     for (0..slots_per_read) |j| {
         // A launch binds every slot input; the slots past the group read the first one's, unused.
         const at = if (j < ks.len) j else 0;
@@ -1909,11 +1910,14 @@ fn slotPartsWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: [
         const len = ops.shape(ks[j])[2];
         keys[j] = len;
         const seen = if (window > 0) @min(len, window) else len;
-        splits = @max(splits, @divTrunc(seen + slot_keys - 1, slot_keys));
+        most = @max(most, seen);
     }
+    const kps = slotKps(most, ks.len);
+    const splits = @max(1, @divTrunc(most + kps - 1, kps));
+    keys[ks.len] = kps;
     inputs[17] = bias;
     inputs[18] = sinks;
-    inputs[19] = try g.fromSlice(i32, keys[0..ks.len], &.{ng});
+    inputs[19] = try g.fromSlice(i32, keys[0 .. ks.len + 1], &.{ng + 1});
     inputs[20] = if (consts != null and consts.?.attn_scale.ctx != null) consts.?.attn_scale else try g.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32);
     return launchGrid(g, &relslots_kernel, &inputs, 2, .{
         .{ .shape = &.{ splits, ng * heads, hd }, .dtype = .float32 },
@@ -1921,7 +1925,7 @@ fn slotPartsWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: [
     }, .{ splits * 32 * slot_groups, ops.shape(ks[0])[1], ng }, .{ 32 * slot_groups, 1, 1 }, &.{
         .{ "T", .{ .dtype = ops.dtype(q) } },        .{ "D", .{ .int = hd } },                 .{ "HQ", .{ .int = heads } },
         .{ "HKV", .{ .int = ops.shape(ks[0])[1] } }, .{ "R", .{ .int = ops.shape(bias)[3] } }, .{ "NS", .{ .int = ng } },
-        .{ "NSG", .{ .int = slot_groups } },         .{ "KB", .{ .int = slot_keys } },         .{ "WINDOW", .{ .int = window } },
+        .{ "NSG", .{ .int = slot_groups } },         .{ "WINDOW", .{ .int = window } },
     });
 }
 
@@ -2655,10 +2659,13 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const f = try preWith(g, L, w, h, blocks, bank, L.boundary);
     const total = @as(c_int, @intCast(c.offset())) + 1;
     const one = c.rows == 1 and !batch;
+    // Past `long_one_min_keys`, avoid allocating/streaming `[1, H, 1, keys]` bias on global NAX decode: `attendSlots`
+    // handles both dense and quantized caches in place with compact `R`-wide bias.
+    const long_one = one and open == null and L.global and keysSeen(L, cfg, total) >= long_one_min_keys and @import("../../mlx/device.zig").naxAvailable();
     const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
-    const p = (try prepWithConsts(g, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and L.global) layers.stepTau(cfg, total) else 1.0, if (one) keysSeen(L, cfg, total) else 0, tree_parent, open == null and !batch)) orelse return null;
-    const fuse = one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
-    const read = if (batch) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
+    const p = (try prepWithConsts(g, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and !long_one and L.global) layers.stepTau(cfg, total) else 1.0, if (one and !long_one) keysSeen(L, cfg, total) else 0, tree_parent, open == null and !batch and !long_one)) orelse return null;
+    const fuse = one and !long_one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
+    const read = if (batch or long_one) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
     const m = try midWith(g, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
     const t = try expertsWithConsts(g, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
     if (open == null) {

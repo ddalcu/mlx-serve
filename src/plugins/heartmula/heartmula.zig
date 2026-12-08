@@ -19,6 +19,10 @@ const wav_mod = @import("../../sdk/media/wav.zig");
 const sse = @import("../../sdk/media/progress.zig");
 const params = @import("../../sdk/quant/params.zig");
 const embedding = @import("../../sdk/blocks/embedding.zig");
+const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
+const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
+const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const device = @import("../../mlx/device.zig");
 const rope_scaled = @import("../../sdk/blocks/rope/scaled.zig");
 const lower_table = @import("lower_table.zig");
 const ops = @import("../../mlx/ops.zig");
@@ -41,6 +45,7 @@ pub const DEFAULT_CFG: f32 = 3.0;
 pub const DEFAULT_TOP_K: u32 = 50;
 pub const DEFAULT_STEPS: u32 = 10;
 const CODEC_GUIDANCE: f32 = 1.25;
+const DIT_EPS: f32 = 1e-6;
 /// heartlib's decode window (duration 29.76 s): codes, latents and samples per window, the hop and the overlap,
 /// as its own `int(duration * rate)` truncations give them.
 const WIN_CODES: usize = 372;
@@ -330,6 +335,7 @@ fn appendWindow(a: std.mem.Allocator, song: *[2]std.ArrayList(f32), win: []const
 // ════════════════════════════════════════════════════════════════════════
 
 fn project(parent: *Graph, l: *const Linear, x: A) !A {
+    if (l.w8) |q| return parent.adopt(try w8a8.forward(x, q, parent.s));
     var g = parent.scope();
     defer g.deinit();
     const y = if (l.scales) |sca|
@@ -521,18 +527,66 @@ fn sampleTopK(parent: *Graph, logits: A, smp: *Sampling) !A {
 // Codec (HeartCodec decode path)
 // ════════════════════════════════════════════════════════════════════════
 
+/// One DiT block with `q|k|v` and `gate|up` joined along their rows. On the int8 route (NAX, `--w8a8`) the four
+/// Linears borrow `w8` and `gu` is interleaved for the fused SwiGLU.
 const Block = struct {
     attn_norm: A,
     mlp_norm: A,
     table: A,
-    q: Linear,
-    k: Linear,
-    v: Linear,
+    qkv: Linear,
     o: Linear,
-    gate: Linear,
-    up: Linear,
+    gu: Linear,
     down: Linear,
+    w8: [4]?w8a8.Weight = @splat(null),
+
+    fn deinit(self: *Block) void {
+        for (&self.w8) |*q| if (q.*) |*x| x.deinit();
+    }
+
+    /// Reads block `i` of `base`'s stack from `w` and releases the originals it joined or converted.
+    fn load(self: *Block, g: *Graph, w: *Weights, comptime base: []const u8, i: usize, dt: mlx.mlx_dtype) !void {
+        const e = "flow_matching.estimator." ++ base ++ ".{d}.";
+        const names = .{ "attn.q_proj", "attn.k_proj", "attn.v_proj", "attn.o_proj", "mlp.gate", "mlp.up", "mlp.down" };
+        var d: [names.len]A = undefined;
+        var int8 = mlx.streamIsGpu(g.s);
+        inline for (names, 0..) |n, k| {
+            d[k] = try getW(w, e ++ n ++ ".weight", .{i});
+            const sh = ops.shape(d[k]);
+            int8 = int8 and w8a8.eligible(@intCast(sh[1]), @intCast(sh[0]));
+        }
+        self.attn_norm = try g.astype(try getW(w, e ++ "attn_norm.weight", .{i}), dt);
+        self.mlp_norm = try g.astype(try getW(w, e ++ "mlp_norm.weight", .{i}), dt);
+        self.table = try g.astype(try getW(w, e ++ "scale_shift_table", .{i}), dt);
+        if (int8) {
+            var part: [5]w8a8.Weight = undefined;
+            var made: usize = 0;
+            defer for (part[0..made]) |*x| x.deinit();
+            for (&part, [_]usize{ 0, 1, 2, 4, 5 }) |*x, k| {
+                x.* = try w8a8.Weight.fromDense(d[k], g.s);
+                made += 1;
+            }
+            self.w8[0] = try w8a8.Weight.concat(&.{ &part[0], &part[1], &part[2] }, g.s);
+            self.w8[1] = try w8a8.Weight.fromDense(d[3], g.s);
+            self.w8[2] = try w8a8.Weight.interleave(&part[3], &part[4], g.s);
+            self.w8[3] = try w8a8.Weight.fromDense(d[6], g.s);
+            for ([_]*Linear{ &self.qkv, &self.o, &self.gu, &self.down }, &self.w8) |l, *q| l.* = .{ .w = .{ .ctx = null }, .w8 = &q.*.? };
+        } else {
+            self.qkv = .{ .w = try joinRows(g, d[0..3]) };
+            self.gu = .{ .w = try joinRows(g, d[4..6]) };
+            self.o = .{ .w = try g.keep(d[3]) };
+            self.down = .{ .w = try g.keep(d[6]) };
+        }
+        var buf: [160]u8 = undefined;
+        inline for (names) |n| w.remove(try std.fmt.bufPrint(&buf, e ++ n ++ ".weight", .{i}));
+    }
 };
+
+/// `parts` stacked along their rows into one evaluated matrix.
+fn joinRows(g: *Graph, parts: []const A) !A {
+    const joined = try g.contiguous(try g.concat(parts, 0));
+    try ops.eval(joined);
+    return joined;
+}
 
 const ProjectLayer = struct {
     conv_w: A,
@@ -589,14 +643,18 @@ const Codec = struct {
     connection: ProjectLayer,
     proj_out: ProjectLayer,
     stacks: [2]DitStack,
+    /// The DiT's RMSNorm epsilon as the 0-d f32 the norm kernels read.
+    eps: A,
 
-    fn load(a: std.mem.Allocator, s: S, w: *const Weights, c: CodecFile) !Codec {
+    fn load(a: std.mem.Allocator, s: S, w: *Weights, c: CodecFile) !Codec {
         const dt: mlx.mlx_dtype = .bfloat16;
         var self: Codec = undefined;
         self.keep = Graph.init(a, s);
         errdefer self.keep.deinit();
         self.c = c;
         self.dt = dt;
+        self.eps = mlx.mlx_array_new_float(DIT_EPS);
+        errdefer _ = mlx.mlx_array_free(self.eps);
         const g = &self.keep;
         self.codebooks = try a.alloc(A, c.num_quantizers);
         errdefer a.free(self.codebooks);
@@ -609,22 +667,16 @@ const Codec = struct {
         self.proj_out = try ProjectLayer.load(g, w, e ++ "proj_out", dt);
         const counts = [2]u32{ c.num_layers, c.num_layers_2 };
         var made: usize = 0;
-        errdefer for (self.stacks[0..made]) |st| a.free(st.blocks);
+        errdefer for (self.stacks[0..made]) |st| freeBlocks(a, st.blocks, st.blocks.len);
         inline for (.{ "transformer_blocks", "transformer_blocks_2" }, .{ "adaln_single", "adaln_single_2" }, .{ "scale_shift_table", "scale_shift_table_2" }, 0..) |bp, ap, tp, si| {
             const blocks = try a.alloc(Block, counts[si]);
-            errdefer a.free(blocks);
-            for (blocks, 0..) |*b, i| b.* = .{
-                .attn_norm = try g.astype(try getW(w, e ++ bp ++ ".{d}.attn_norm.weight", .{i}), dt),
-                .mlp_norm = try g.astype(try getW(w, e ++ bp ++ ".{d}.mlp_norm.weight", .{i}), dt),
-                .table = try g.astype(try getW(w, e ++ bp ++ ".{d}.scale_shift_table", .{i}), dt),
-                .q = try linear(w, e ++ bp ++ ".{d}.attn.q_proj", .{i}, 0),
-                .k = try linear(w, e ++ bp ++ ".{d}.attn.k_proj", .{i}, 0),
-                .v = try linear(w, e ++ bp ++ ".{d}.attn.v_proj", .{i}, 0),
-                .o = try linear(w, e ++ bp ++ ".{d}.attn.o_proj", .{i}, 0),
-                .gate = try linear(w, e ++ bp ++ ".{d}.mlp.gate", .{i}, 0),
-                .up = try linear(w, e ++ bp ++ ".{d}.mlp.up", .{i}, 0),
-                .down = try linear(w, e ++ bp ++ ".{d}.mlp.down", .{i}, 0),
-            };
+            var loaded: usize = 0;
+            errdefer freeBlocks(a, blocks, loaded);
+            for (blocks, 0..) |*b, i| {
+                b.w8 = @splat(null);
+                try b.load(g, w, bp, i, dt);
+                loaded += 1;
+            }
             self.stacks[si] = .{
                 .blocks = blocks,
                 .ada = .{
@@ -641,8 +693,14 @@ const Codec = struct {
         return self;
     }
 
+    fn freeBlocks(a: std.mem.Allocator, blocks: []Block, loaded: usize) void {
+        for (blocks[0..loaded]) |*b| b.deinit();
+        a.free(blocks);
+    }
+
     fn deinit(self: *Codec, a: std.mem.Allocator) void {
-        for (self.stacks) |st| a.free(st.blocks);
+        for (self.stacks) |st| freeBlocks(a, st.blocks, st.blocks.len);
+        _ = mlx.mlx_array_free(self.eps);
         a.free(self.codebooks);
         self.keep.deinit();
     }
@@ -681,48 +739,92 @@ const Codec = struct {
         return .{ try parent.keep(e), try parent.keep(try project(&g, &st.ada.mod, try g.silu(e))) };
     }
 
-    fn block(parent: *Graph, st: *const DitStack, b: *const Block, x: A, mod: A) !A {
-        var g = parent.scope();
-        defer g.deinit();
-        const d = ops.shape(x)[2];
-        const m = try g.add(try g.expandDims(b.table, 0), try g.reshape(mod, &.{ 1, 6, d }));
-        var parts: [6]A = undefined;
-        for (&parts, 0..) |*p, i| p.* = try g.sliceAxis(m, 1, @intCast(i), @intCast(i + 1));
-        const one = try g.scalarLike(x, 1);
-        const n1 = try g.add(try g.mul(try g.rmsNorm(x, b.attn_norm, 1e-6), try g.add(one, parts[1])), parts[0]);
-        const rope = struct {
-            fn f(gg: *Graph, y: A, hd: c_int) !A {
-                return gg.call(mlx.mlx_fast_rope, .{ y, hd, true, mlx.mlx_optional_float.some(10000), 1.0, 0, A{} });
-            }
-        }.f;
-        const q = try rope(&g, try g.splitHeads(try project(&g, &b.q, n1), st.heads, st.hd), st.hd);
-        const k = try rope(&g, try g.splitHeads(try project(&g, &b.k, n1), st.heads, st.hd), st.hd);
-        const v = try g.splitHeads(try project(&g, &b.v, n1), st.heads, st.hd);
-        const attn = try project(&g, &b.o, try g.mergeHeads(try g.sdpa(q, k, v, 1.0 / @sqrt(@as(f32, @floatFromInt(st.hd))), .none)));
-        const x1 = try g.add(x, try g.mul(parts[2], attn));
-        const n2 = try g.add(try g.mul(try g.rmsNorm(x1, b.mlp_norm, 1e-6), try g.add(one, parts[4])), parts[3]);
-        const mlp = try project(&g, &b.down, try g.mul(try g.silu(try project(&g, &b.gate, n2)), try project(&g, &b.up, n2)));
-        return parent.keep(try g.add(x1, try g.mul(parts[5], mlp)));
+    /// The block's six AdaLN rows (shift, scale, gate for attention, then for the MLP), each [1, D].
+    fn rows6(parent: *Graph, b: *const Block, mod: A) ![6]A {
+        const d = ops.shape(b.table)[1];
+        const m = try parent.add(b.table, try parent.reshape(mod, &.{ 6, d }));
+        var r: [6]A = undefined;
+        for (&r, 0..) |*x, i| x.* = try parent.sliceAxis(m, 0, @intCast(i), @intCast(i + 1));
+        return r;
     }
 
-    /// One stack's blocks, a scope (and an eval) per block, then the final modulated LayerNorm.
+    /// `h' = h + gate * delta` (when `gated`), then `rmsnorm(h') * w * (1 + scale) + shift` over rows [S, D]: one
+    /// kernel where the add+norm kernel serves the width, else the op chain.
+    fn gateNorm(self: *const Codec, g: *Graph, h: A, gated: ?struct { x: A, gate: A }, w: A, scale: A, shift: A, row_mod: A) !struct { sum: A, normed: A } {
+        if (try add_norm.gateNormMod(h, if (gated) |q| .{ .x = q.x, .gate = q.gate } else null, w, scale, shift, row_mod, self.eps, g.s)) |r| {
+            const sum = try g.adopt(r.h);
+            return .{ .sum = if (gated != null) sum else h, .normed = try g.adopt(r.normed) };
+        }
+        const sum = if (gated) |q| try g.add(h, try g.mul(q.gate, q.x)) else h;
+        const n = try g.mul(try g.rmsNorm(sum, w, DIT_EPS), try g.add(try g.scalarLike(sum, 1), scale));
+        return .{ .sum = sum, .normed = try g.add(n, shift) };
+    }
+
+    fn rope(g: *Graph, y: A, hd: c_int) !A {
+        return g.call(mlx.mlx_fast_rope, .{ y, hd, true, mlx.mlx_optional_float.some(10000), 1.0, 0, A{} });
+    }
+
+    /// Self-attention over `n` [B, T, D] → [B, T, D].
+    fn attention(parent: *Graph, st: *const DitStack, b: *const Block, n: A) !A {
+        var g = parent.scope();
+        defer g.deinit();
+        const d = st.heads * st.hd;
+        const y = try project(&g, &b.qkv, n);
+        const q = try rope(&g, try g.splitHeads(try g.sliceAxis(y, 2, 0, d), st.heads, st.hd), st.hd);
+        const k = try rope(&g, try g.splitHeads(try g.sliceAxis(y, 2, d, 2 * d), st.heads, st.hd), st.hd);
+        const v = try g.splitHeads(try g.sliceAxis(y, 2, 2 * d, 3 * d), st.heads, st.hd);
+        const o = try g.sdpa(q, k, v, 1.0 / @sqrt(@as(f32, @floatFromInt(st.hd))), .none);
+        return parent.keep(try project(&g, &b.o, try g.mergeHeads(o)));
+    }
+
+    fn mlp(parent: *Graph, b: *const Block, n: A) !A {
+        var g = parent.scope();
+        defer g.deinit();
+        const act = if (b.gu.w8) |q| try g.adopt(try w8a8.forwardSwiglu(n, q, g.s)) else blk: {
+            const both = try project(&g, &b.gu, n);
+            if (try fused_act.swigluJoined(g.s, both)) |y| break :blk try g.adopt(y);
+            const f = @divExact(ops.shape(both)[2], 2);
+            break :blk try g.mul(try g.silu(try g.sliceAxis(both, 2, 0, f)), try g.sliceAxis(both, 2, f, 2 * f));
+        };
+        return parent.keep(try project(&g, &b.down, act));
+    }
+
+    /// One stack's blocks over rows [S, D], then the final modulated LayerNorm. The residual stream stays [S, D]
+    /// (the timestep modulation is one row per stack, so every row reads table row 0).
     fn runStack(self: *const Codec, parent: *Graph, si: usize, x_in: A, t: f32) !A {
         var g = parent.scope();
         defer g.deinit();
         const st = &self.stacks[si];
         const te = try self.timestep(&g, st, t);
-        var x = x_in;
+        const sh = ops.shape(x_in);
+        const rows = sh[0] * sh[1];
+        var x = try g.reshape(x_in, &.{ rows, sh[2] });
+        const row_mod = try g.zeros(&.{rows}, .int32);
+        var cur = try rows6(&g, &st.blocks[0], te[1]);
+        var n = (try self.gateNorm(&g, x, null, st.blocks[0].attn_norm, cur[1], cur[0], row_mod)).normed;
         for (st.blocks, 0..) |*b, i| {
-            const next = try block(&g, st, b, x, te[1]);
-            try ops.eval(next);
-            if (i > 0) g.drop(x);
-            x = next;
+            var sg = g.scope();
+            defer sg.deinit();
+            const attn = try attention(&sg, st, b, try sg.reshape(n, &.{ sh[0], sh[1], sh[2] }));
+            const mid = try self.gateNorm(&sg, x, .{ .x = try sg.reshape(attn, &.{ rows, sh[2] }), .gate = cur[2] }, b.mlp_norm, cur[4], cur[3], row_mod);
+            const down = try sg.reshape(try mlp(&sg, b, try sg.reshape(mid.normed, &.{ sh[0], sh[1], sh[2] })), &.{ rows, sh[2] });
+            if (i + 1 < st.blocks.len) {
+                const nb = &st.blocks[i + 1];
+                const next = try rows6(&g, nb, te[1]);
+                const end = try self.gateNorm(&sg, mid.sum, .{ .x = down, .gate = cur[5] }, nb.attn_norm, next[1], next[0], row_mod);
+                x = try g.keep(end.sum);
+                n = try g.keep(end.normed);
+                cur = next;
+            } else {
+                x = try g.keep(try sg.add(mid.sum, try sg.mul(cur[5], down)));
+            }
         }
         const ss = try g.add(try g.expandDims(st.table, 0), try g.expandDims(te[0], 1));
         const shift = try g.sliceAxis(ss, 1, 0, 1);
         const scale = try g.sliceAxis(ss, 1, 1, 2);
-        const n = try g.call(mlx.mlx_fast_layer_norm, .{ x, A{}, A{}, @as(f32, 1e-6) });
-        return parent.keep(try g.add(try g.mul(n, try g.add(try g.scalarLike(n, 1), scale)), shift));
+        const xn = try g.reshape(x, &.{ sh[0], sh[1], sh[2] });
+        const ln = try g.call(mlx.mlx_fast_layer_norm, .{ xn, A{}, A{}, @as(f32, 1e-6) });
+        return parent.keep(try g.add(try g.mul(ln, try g.add(try g.scalarLike(ln, 1), scale)), shift));
     }
 
     /// The estimator: [B, T, in_channels] at flow time `t` → velocity [B, T, out_channels] f32.
@@ -763,8 +865,11 @@ const Codec = struct {
                 break :blk try sg.add(u, try sg.mulScalar(try sg.sub(try sg.sliceAxis(vv, 0, 1, 2), u), guidance));
             } else try self.velocity(&sg, try sg.concat(&.{ xs, ctx, mu }, -1), t);
             const next = try g.keep(try sg.add(xs, try sg.mulScalar(v, dt)));
-            try ops.eval(next);
-            if (step > 1) g.drop(x);
+            try ops.asyncMany(&.{next});
+            if (step > 1) {
+                try ops.eval(x);
+                g.drop(x);
+            }
             x = next;
             t += dt;
             if (step < steps) dt = @as(f32, @floatFromInt(step + 1)) / @as(f32, @floatFromInt(steps)) - t;
@@ -774,69 +879,95 @@ const Codec = struct {
     }
 };
 
-// ── scalar decoder (sq_codec.ScalarModel.decode), f32 channels-last ──
+// ── scalar decoder (sq_codec.ScalarModel.decode), channels-last ──
+
+const DEC = "scalar_model.decoder.{d}";
 
 fn prelu(g: *Graph, x: A, a: A) !A {
     const zero = try g.scalarLike(x, 0);
-    return g.add(try g.maximum(x, zero), try g.mul(a, try g.minimum(x, zero)));
+    const alpha = try g.astype(a, mlx.mlx_array_dtype(x));
+    return g.add(try g.maximum(x, zero), try g.mul(alpha, try g.minimum(x, zero)));
+}
+
+/// `conv_transpose1d(h, w, stride, pad 0)` with its last `stride` samples cut, for a kernel of `2 * stride`: each
+/// input's two taps are one matmul, overlap-added (`out[m] = tap0[m] + tap1[m - 1]`). `w` is `[Cout, 2 * stride, Cin]`.
+fn upsample(parent: *Graph, h: A, w: A, bias: A, stride: c_int) !A {
+    var g = parent.scope();
+    defer g.deinit();
+    const ws = ops.shape(w);
+    const hs = ops.shape(h);
+    if (ws[1] != 2 * stride) return error.HeartMulaUpsampleKernel;
+    const taps = try g.reshape(try g.matmul(h, try g.reshape(try g.transpose(w, &.{ 2, 1, 0 }), &.{ ws[2], ws[1] * ws[0] })), &.{ hs[0], hs[1], 2, stride * ws[0] });
+    const row: [3]c_int = .{ hs[0], hs[1], stride * ws[0] };
+    const t0 = try g.reshape(try g.sliceAxis(taps, 2, 0, 1), &row);
+    const t1 = try g.reshape(try g.sliceAxis(taps, 2, 1, 2), &row);
+    const late = try g.padAxis(try g.sliceAxis(t1, 1, 0, hs[1] - 1), 1, 1, 0);
+    return parent.keep(try g.add(try g.reshape(try g.add(t0, late), &.{ hs[0], hs[1] * stride, ws[0] }), bias));
 }
 
 const Scalar = struct {
     w: *const Weights,
+    /// Conv weights and activations: f16 halves the traffic of the ~1 GB stages (`.float32` is the oracle arm).
+    dt: mlx.mlx_dtype = .float16,
+
+    fn weight(self: Scalar, g: *Graph, comptime fmt: []const u8, args: anytype) !A {
+        return g.astype(try getW(self.w, fmt, args), self.dt);
+    }
 
     fn conv(self: Scalar, parent: *Graph, x: A, comptime fmt: []const u8, args: anytype, causal_pad: c_int, pad: c_int, dilation: c_int) !A {
         var g = parent.scope();
         defer g.deinit();
         const xin = if (causal_pad > 0) try g.padAxis(x, 1, causal_pad, 0) else x;
-        const y = try g.conv1d(xin, try getW(self.w, fmt ++ ".weight", args), 1, pad, dilation, 1);
-        return parent.keep(try g.add(y, try getW(self.w, fmt ++ ".bias", args)));
+        const y = try g.conv1d(xin, try self.weight(&g, fmt ++ ".weight", args), 1, pad, dilation, 1);
+        return parent.keep(try g.add(y, try self.weight(&g, fmt ++ ".bias", args)));
     }
 
-    /// Evaluates `next`, frees `prev` and hands the freed buffers back (the decoder's activations reach ~1 GB).
-    fn advance(g: *Graph, prev: A, next: A) !A {
-        try ops.eval(next);
-        g.drop(prev);
-        _ = mlx.mlx_clear_cache();
-        return next;
+    /// A k = 1 conv is a matmul.
+    fn pointwise(self: Scalar, parent: *Graph, x: A, comptime fmt: []const u8, args: anytype) !A {
+        var g = parent.scope();
+        defer g.deinit();
+        const w = try self.weight(&g, fmt ++ ".weight", args);
+        const ws = ops.shape(w);
+        const wt = try g.transpose(try g.reshape(w, &.{ ws[0], ws[2] }), &.{ 1, 0 });
+        return parent.keep(try g.add(try g.matmul(x, wt), try self.weight(&g, fmt ++ ".bias", args)));
     }
 
-    /// Latents [bands, L, hidden] f32 → audio [bands, L · hop] f32.
+    /// One residual unit: `h + prelu(conv2(prelu(conv1(h))))`, conv1 dilated.
+    fn unit(self: Scalar, parent: *Graph, h: A, bi: usize, ui: usize, dilation: c_int, k: c_int) !A {
+        var g = parent.scope();
+        defer g.deinit();
+        const u = DEC ++ ".convs.{d}";
+        const c1 = try prelu(&g, try self.conv(&g, h, u ++ ".conv1", .{ bi, ui }, dilation * (k - 1), 0, dilation), try getW(self.w, u ++ ".activation1.weight", .{ bi, ui }));
+        const c2 = try prelu(&g, try self.pointwise(&g, c1, u ++ ".conv2", .{ bi, ui }), try getW(self.w, u ++ ".activation2.weight", .{ bi, ui }));
+        return parent.keep(try g.add(h, c2));
+    }
+
+    /// Latents [bands, L, hidden] f32 → audio [bands, L · hop] f32. One eval a stage: the activations reach ~1 GB.
     fn decode(self: Scalar, parent: *Graph, z: A, c: CodecFile) !A {
         var g = parent.scope();
         defer g.deinit();
-        const p = "scalar_model.decoder.{d}";
         const q = try g.div(try g.call(mlx.mlx_round, .{ try g.mulScalar(z, 9), @as(c_int, 0) }), try g.scalarLike(z, 9));
-        var h = try self.conv(&g, q, p, .{0}, 0, @intCast(c.delay_kernel_size / 2), 1);
+        var h = try g.astype(try (Scalar{ .w = self.w, .dt = .float32 }).conv(&g, q, DEC, .{0}, 0, @intCast(c.delay_kernel_size / 2), 1), self.dt);
         const k: c_int = @intCast(c.res_kernel_size);
         for (c.upsample_factors, 1..) |f, bi| {
-            const stride: c_int = @intCast(f);
-            {
-                var sg = g.scope();
-                defer sg.deinit();
-                const up = try sg.convTranspose1d(h, try getW(self.w, p ++ ".up_conv.layer.weight", .{bi}), stride, 0, 1, 0, 1);
-                const len = ops.shape(up)[1];
-                const y = try sg.add(try sg.sliceAxis(up, 1, 0, len - stride), try getW(self.w, p ++ ".up_conv.layer.bias", .{bi}));
-                h = try advance(&g, h, try g.keep(y));
-            }
+            var sg = g.scope();
+            defer sg.deinit();
+            var y = try upsample(&sg, h, try self.weight(&sg, DEC ++ ".up_conv.layer.weight", .{bi}), try self.weight(&sg, DEC ++ ".up_conv.layer.bias", .{bi}), @intCast(f));
             for ([_]c_int{ 1, 3, 5, 7, 9 }, 0..) |d, ui| {
-                var sg = g.scope();
-                defer sg.deinit();
-                const u = p ++ ".convs.{d}";
-                const c1 = try prelu(&sg, try self.conv(&sg, h, u ++ ".conv1", .{ bi, ui }, d * (k - 1), 0, d), try getW(self.w, u ++ ".activation1.weight", .{ bi, ui }));
-                const c2 = try prelu(&sg, try self.conv(&sg, c1, u ++ ".conv2", .{ bi, ui }, 0, 0, 1), try getW(self.w, u ++ ".activation2.weight", .{ bi, ui }));
-                h = try advance(&g, h, try g.keep(try sg.add(h, c2)));
+                const next = try self.unit(&sg, y, bi, ui, d, k);
+                sg.drop(y);
+                y = next;
             }
+            const next = try g.keep(y);
+            try ops.eval(next);
+            g.drop(h);
+            h = next;
         }
         const n = c.upsample_factors.len + 1;
         const dk: c_int = @intCast(c.default_kernel_size);
-        {
-            var sg = g.scope();
-            defer sg.deinit();
-            const rep = try sg.repeat(h, @intCast(c.num_samples), 1);
-            const y = try prelu(&sg, try self.conv(&sg, rep, p ++ ".conv", .{n}, dk - 1, 0, 1), try getW(self.w, p ++ ".activation.weight", .{n}));
-            h = try advance(&g, h, try g.keep(y));
-        }
-        const out = try self.conv(&g, h, p, .{n + 1}, dk - 1, 0, 1);
+        const rep = try g.repeat(h, @intCast(c.num_samples), 1);
+        const y = try prelu(&g, try self.conv(&g, rep, DEC ++ ".conv", .{n}, dk - 1, 0, 1), try getW(self.w, DEC ++ ".activation.weight", .{n}));
+        const out = try g.astype(try self.conv(&g, y, DEC, .{n + 1}, dk - 1, 0, 1), .float32);
         const sh = ops.shape(out);
         return parent.keep(try g.reshape(out, &.{ sh[0], sh[1] }));
     }
@@ -1103,14 +1234,18 @@ pub const Engine = struct {
                 ic = @intCast(CTX_LATENTS);
                 ctx = try g.sliceUpdate(ctx, t, &.{ 0, 0, 0 }, &.{ 1, ic, latent });
             }
+            const t_dit = nowNs();
             const lat = try self.codec.solve(&g, noise, ctx, ic, mu, steps, CODEC_GUIDANCE, progress, @intCast(wi * steps), @intCast(n_win * steps));
             try ops.eval(lat);
+            const dit_ns = nowNs() - t_dit;
             if (prev_tail) |t| keep.drop(t);
             prev_tail = try keep.keep(try g.contiguous(try g.sliceAxis(lat, 1, lw - @as(c_int, @intCast(CTX_LATENTS)), lw)));
             try ops.eval(prev_tail.?);
             const z = try g.transpose(try g.reshape(lat, &.{ lw, 2, band }), &.{ 1, 0, 2 });
+            const t_dec = nowNs();
             const pcm = try g.contiguous(try (Scalar{ .w = &self.cw }).decode(&g, z, c));
             try ops.eval(pcm);
+            log.info("[heartmula] window {d}/{d}: dit {d:.2}s, decoder {d:.2}s\n", .{ wi + 1, n_win, secs(dit_ns), secs(nowNs() - t_dec) });
             const total: usize = @intCast(ops.shape(pcm)[1]);
             if (total < WIN_SAMPLES) return error.HeartMulaShortWindow;
             const data = mlx.mlx_array_data_float32(pcm) orelse return error.NoData;
@@ -1133,9 +1268,10 @@ pub const Engine = struct {
         defer a.free(p.ids);
         if (!self.fits(p, req.seconds)) return error.PromptTooLong;
         var smp = req.sampling;
+        const t0 = nowNs();
         const frames = try self.generateFrames(a, p, maxFrames(req.seconds), &smp, progress);
         defer a.free(frames);
-        log.info("[heartmula] {d} frames ({d:.1}s); codec {d} steps\n", .{ frames.len, @as(f32, @floatFromInt(frames.len)) * FRAME_MS / 1000, req.steps });
+        log.info("[heartmula] {d} frames ({d:.1}s) in {d:.2}s; codec {d} steps\n", .{ frames.len, @as(f32, @floatFromInt(frames.len)) * FRAME_MS / 1000, secs(nowNs() - t0), req.steps });
         _ = mlx.mlx_clear_cache();
         const pcm = try self.decodeFrames(a, frames, req.steps, req.sampling.seed, progress);
         defer for (pcm) |ch| a.free(ch);
@@ -1148,6 +1284,14 @@ pub const Engine = struct {
         return wav_mod.encodePcm16(a, inter, self.cfg.codec.sample_rate, 2);
     }
 };
+
+fn nowNs() i96 {
+    return std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake).toNanoseconds();
+}
+
+fn secs(ns: i96) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1e9;
+}
 
 fn readCodes(x: A) ![8]i32 {
     try ops.eval(x);
@@ -1496,4 +1640,155 @@ test "heartmula oracle: RVQ condition, one DiT velocity, a 3-step in-context sol
     defer a.free(sq_out);
     // NAX-enabled MLX rounds f32 convs to TF32: cosine plus a 1% scale band, as yue2's VAE.
     try expectParity(try (Scalar{ .w = &e.cw }).decode(&g, try g.fromSlice(f32, sq_in, &.{ 2, 24, 128 }), e.cfg.codec), sq_out, 0.999, "scalar decoder");
+}
+
+// ── the fast paths against the plain ops, on the conformance pack (GPU only) ──
+
+const plugin_fixture = @import("plugin.zig");
+
+const TinyPack = struct {
+    tmp: testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    path: []const u8,
+
+    fn open() !TinyPack {
+        var self: TinyPack = .{ .tmp = testing.tmpDir(.{}), .arena = std.heap.ArenaAllocator.init(testing.allocator), .path = "" };
+        errdefer self.close();
+        const a = self.arena.allocator();
+        for ((try plugin_fixture.conformanceFixture(a)).files) |f| try self.tmp.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
+        const buf = try a.alloc(u8, std.fs.max_path_bytes);
+        self.path = buf[0..try self.tmp.dir.realPath(testing.io, buf)];
+        return self;
+    }
+
+    fn close(self: *TinyPack) void {
+        self.arena.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn engine(self: *const TinyPack, s: S) !*Engine {
+        return Engine.load(testing.io, testing.allocator, self.path, s);
+    }
+};
+
+fn randn(g: *Graph, shape: []const c_int, seed: u64, std_dev: f32) !A {
+    return g.call(mlx.mlx_random_normal, .{ shape.ptr, shape.len, .float32, @as(f32, 0), std_dev, try g.call(mlx.mlx_random_key, .{seed}) });
+}
+
+test "heartmula decoder: the two-tap upsample is conv_transpose1d with its last stride samples cut" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    for ([_]c_int{ 3, 4, 5 }, 0..) |stride, i| {
+        const x = try randn(&g, &.{ 2, 17, 8 }, 10 + i, 0.5);
+        const w = try randn(&g, &.{ 6, 2 * stride, 8 }, 20 + i, 0.2);
+        const bias = try randn(&g, &.{6}, 30 + i, 0.1);
+        const full = try g.convTranspose1d(x, w, stride, 0, 1, 0, 1);
+        const ref = try g.add(try g.sliceAxis(full, 1, 0, ops.shape(full)[1] - stride), bias);
+        const got = try upsample(&g, x, w, bias, stride);
+        try testing.expectEqualSlices(c_int, ops.shape(ref), ops.shape(got));
+        const ag = try w8a8.agreement(got, ref, s);
+        try testing.expect(ag.cos > 0.99999);
+        try testing.expectApproxEqAbs(@as(f64, 1), ag.rms_ratio, 1e-3);
+    }
+}
+
+test "heartmula decoder: f16 convs follow the f32 decoder" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var pack = try TinyPack.open();
+    defer pack.close();
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const e = try pack.engine(s);
+    defer e.deinit();
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const c = e.cfg.codec;
+    const z = try randn(&g, &.{ 2, 24, @intCast(c.latent_hidden_dim) }, 7, 0.5);
+    const ref = try (Scalar{ .w = &e.cw, .dt = .float32 }).decode(&g, z, c);
+    const got = try (Scalar{ .w = &e.cw }).decode(&g, z, c);
+    try ops.eval(ref);
+    try ops.eval(got);
+    const ag = try w8a8.agreement(got, ref, s);
+    std.debug.print("[heartmula-test] f16 decoder vs f32: cos {d:.6} rms_ratio {d:.4}\n", .{ ag.cos, ag.rms_ratio });
+    try testing.expect(ag.cos > 0.999);
+    try testing.expectApproxEqAbs(@as(f64, 1), ag.rms_ratio, 0.01);
+}
+
+/// One DiT velocity on a seeded input from the pack at `dir` (any width), and the memory the loaded engine holds.
+fn ditProbe(io: std.Io, a: std.mem.Allocator, dir: []const u8, resident: *usize) !A {
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var before: usize = 0;
+    _ = mlx.mlx_get_active_memory(&before);
+    const e = try Engine.load(io, a, dir, s);
+    defer e.deinit();
+    var g = Graph.init(a, s);
+    defer g.deinit();
+    const x = try randn(&g, &.{ 1, 64, @intCast(e.cfg.codec.in_channels) }, 5, 1.0);
+    const v = try e.codec.velocity(&g, x, 0.5);
+    try ops.eval(v);
+    w8a8.dropMemo();
+    var after: usize = 0;
+    _ = mlx.mlx_get_active_memory(&after);
+    resident.* = after -| before;
+    return g.escape(v);
+}
+
+// The lossy int8 DiT against the same pack's packed forward. HEARTMULA_TEST_MODEL (any pack).
+test "heartmula DiT: the w8a8 route stays within its bar of the packed forward, and its bill holds" {
+    if (!device.naxAvailable()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("HEARTMULA_TEST_MODEL") orelse return error.SkipZigTest);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const prev = w8a8.w8a8State().enabled;
+    defer w8a8.w8a8State().enabled = prev;
+    w8a8.w8a8State().enabled = false;
+    var packed_bytes: usize = 0;
+    const want = try ditProbe(io, testing.allocator, dir, &packed_bytes);
+    defer _ = mlx.mlx_array_free(want);
+    w8a8.w8a8State().enabled = true;
+    var int8_bytes: usize = 0;
+    const got = try ditProbe(io, testing.allocator, dir, &int8_bytes);
+    defer _ = mlx.mlx_array_free(got);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const ag = try w8a8.agreement(got, want, s);
+    std.debug.print("[heartmula dit w8a8] cos={d:.6} rms_ratio={d:.6} resident packed={d} int8={d}\n", .{ ag.cos, ag.rms_ratio, packed_bytes, int8_bytes });
+    try testing.expect(ag.cos < 0.99999); // the route engaged: packed numerics would be identical
+    try testing.expect(ag.cos > 0.997);
+    try testing.expectApproxEqAbs(@as(f64, 1), ag.rms_ratio, 0.02);
+    try w8a8.expectBilled(packed_bytes, int8_bytes, try w8a8.billedDelta(io, dir, &.{"codec.safetensors"}));
+}
+
+// The f16 decoder against f32 on the published weights, over latents the flow DiT itself produced. HEARTMULA_TEST_MODEL.
+test "heartmula decoder: f16 follows f32 on the published weights" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("HEARTMULA_TEST_MODEL") orelse return error.SkipZigTest);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const e = try Engine.load(testing.io, testing.allocator, dir, s);
+    defer e.deinit();
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const c = e.cfg.codec;
+    var frames: [32][8]i32 = undefined;
+    var rng = std.Random.DefaultPrng.init(3);
+    for (&frames) |*f| for (f) |*code| {
+        code.* = rng.random().intRangeLessThan(i32, 0, @intCast(c.codebook_size));
+    };
+    const lw: c_int = 2 * frames.len;
+    const mu = try e.codec.condition(&g, &frames);
+    const zero_ctx = try g.zeros(&.{ 1, lw, @intCast(c.out_channels) }, .float32);
+    const lat = try e.codec.solve(&g, try randn(&g, &.{ 1, lw, @intCast(c.out_channels) }, 9, 1.0), zero_ctx, 0, mu, 4, CODEC_GUIDANCE, null, 0, 4);
+    const z = try g.transpose(try g.reshape(lat, &.{ lw, 2, @intCast(c.latent_hidden_dim) }), &.{ 1, 0, 2 });
+    const ref = try (Scalar{ .w = &e.cw, .dt = .float32 }).decode(&g, z, c);
+    try ops.eval(ref);
+    const got = try (Scalar{ .w = &e.cw }).decode(&g, z, c);
+    try ops.eval(got);
+    const ag = try w8a8.agreement(got, ref, s);
+    std.debug.print("[heartmula-test] real f16 decoder vs f32: cos {d:.6} rms_ratio {d:.4}\n", .{ ag.cos, ag.rms_ratio });
+    try testing.expect(ag.cos > 0.999);
+    try testing.expectApproxEqAbs(@as(f64, 1), ag.rms_ratio, 0.01);
 }

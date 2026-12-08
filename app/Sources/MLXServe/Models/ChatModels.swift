@@ -1144,8 +1144,11 @@ struct LocalModel: Identifiable, Hashable {
     /// tray's primary model. The Model Browser's Downloaded tab still lists
     /// them (size + delete) and, since they ARE supported architectures,
     /// no longer flags them "Unsupported".
+    /// True when the folder is complete on disk and not currently downloading.
+    var isUsable: Bool { defect == nil && !isDownloading }
+
     var isChatPickable: Bool {
-        guard defect == nil, !isDownloading else { return false }
+        guard isUsable else { return false }
         return kind == .base && isSupportedArchitecture && modelType != "bert" && modelType != "embedding_gemma2" && modelType != "qwen3_asr" && modelType != "qwen3_forced_aligner" && !isMediaModelType(modelType)
             && !OutsidePlugins.served.media.contains(modelType) && servedModality == nil
     }

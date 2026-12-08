@@ -203,24 +203,36 @@ pub const Engine = struct {
         if (!self.supportsResolution(opts.resolution)) return error.UnsupportedResolution;
         const img = try prepareImage(alloc, rgba, w, h);
         defer alloc.free(img.rgb);
+        var lap = Lap.init(self.io);
+        _ = mlx.mlx_reset_peak_memory();
 
         var cond = try self.conditioning(alloc, img, opts.resolution > LR_RES, prog);
         defer cond.deinit();
+        lap.stage("conditioning");
 
         const ss_coords = try self.sparseStructure(alloc, self.models.sparse_structure_flow_model, .{ .global = cond.c512 }, opts, "trellis-structure", prog);
         defer alloc.free(ss_coords);
+        lap.stage("sparse structure (flow + decode)");
 
         var shape = try self.shapeLatent(alloc, ss_coords, &cond, opts, prog);
         defer shape.deinit(alloc);
+        lap.stage("shape flow");
         var geo = try self.decodeShape(alloc, &shape, prog);
         defer geo.deinit(alloc);
+        lap.stage("shape decode");
         var cfg = t2.TEX_SAMPLER;
         if (opts.steps != 0) cfg.steps = opts.steps;
         const lr = opts.resolution == LR_RES;
         const tex_rel = if (lr) self.models.tex_slat_flow_model_512 else self.models.tex_slat_flow_model_1024;
         const norm = try self.flowLatent(alloc, tex_rel, shape.coords, .{ .global = if (lr) cond.c512 else cond.c1024.? }, shape.norm, cfg, stageSeed(opts.seed, 3), "trellis-texture", prog);
         defer _ = mlx.mlx_array_free(norm);
-        return self.texturedVoxels(alloc, &shape, &geo, norm, prog);
+        lap.stage("texture flow");
+        const vox = try self.texturedVoxels(alloc, &shape, &geo, norm, prog);
+        lap.stage("texture decode");
+        var peak: usize = 0;
+        _ = mlx.mlx_get_peak_memory(&peak);
+        log.info("[trellis2] GPU half peak: {d} MiB\n", .{peak >> 20});
+        return vox;
     }
 
     /// The voxels a decoded shape and its texture latent (normalized, `[1, n, 32]`) describe.
@@ -277,7 +289,9 @@ pub const Engine = struct {
             var cfg = t2.SS_SAMPLER;
             if (opts.steps != 0) cfg.steps = opts.steps;
             const ctx = StepCtx{ .prog = prog, .stage = stage };
+            var lap = Lap.init(self.io);
             z = try flow.sample(alloc, self.s, noise, cfg, &ctx, onStep);
+            lap.stage("sparse structure flow");
         }
         defer _ = mlx.mlx_array_free(z);
 
@@ -376,7 +390,10 @@ pub const Engine = struct {
         const rope = try t2.Rope.init(&sc, coords, od.dit.head_dim);
         const flow = t2.Flow{ .dit = &od.dit, .rope = rope, .cond = cond.global, .neg_cond = try sc.mulS(cond.global, 0), .concat = concat, .proj = cond.proj };
         const ctx = StepCtx{ .prog = prog, .stage = stage };
-        return flow.sample(alloc, self.s, noise, cfg, &ctx, onStep);
+        var lap = Lap.init(self.io);
+        const out = try flow.sample(alloc, self.s, noise, cfg, &ctx, onStep);
+        lap.stage(stage);
+        return out;
     }
 
     /// `x * std + mean` over `[1, n, 32]`, returned as `[n, 32]`.
@@ -436,6 +453,26 @@ pub const Engine = struct {
 
 };
 
+
+/// Stage wall time, logged as `[trellis2] <what>: N.NNs`.
+const Lap = struct {
+    io: std.Io,
+    t: i96,
+
+    fn now(io: std.Io) i96 {
+        return std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    }
+
+    fn init(io: std.Io) Lap {
+        return .{ .io = io, .t = now(io) };
+    }
+
+    fn stage(self: *Lap, what: []const u8) void {
+        const n = now(self.io);
+        log.info("[trellis2] {s}: {d:.2}s\n", .{ what, @as(f64, @floatFromInt(n - self.t)) / 1e9 });
+        self.t = n;
+    }
+};
 
 /// Cell count the remesh runs at: finer than the decimated mesh it feeds, so detail is cut by the simplifier, not here.
 const REMESH_RES: u32 = 512;

@@ -161,4 +161,38 @@ final class ModelRowActionsTests: XCTestCase {
             .copyModelId("mlx-community/Qwen3-4B-4bit")
         ])
     }
+
+    /// Downloading or broken rows cannot be used, so Use is hidden for every
+    /// kind (chat, decision, media) instead of squeezing the progress bar.
+    func testUseKindIsNilWhileDownloadingOrBroken() {
+        var chat = model(source: .mlxServe)
+        XCTAssertEqual(ModelRowActions.useKind(for: chat, rows: []), .chat)
+        chat.isDownloading = true
+        XCTAssertNil(ModelRowActions.useKind(for: chat, rows: []))
+
+        var media = LocalModel(id: "mlxServe:org/tts", name: "org/tts", path: "/tmp/root/org/tts",
+                               sizeFormatted: "2.0 GB", modelType: "qwen3_tts", source: .mlxServe, kind: .base)
+        XCTAssertEqual(ModelRowActions.useKind(for: media, rows: []), .media(.voice))
+        XCTAssertNotNil(ModelBrowserUse.mediaModel(atPath: media.path, in: [media]))
+        media.isDownloading = true
+        XCTAssertNil(ModelRowActions.useKind(for: media, rows: []))
+        XCTAssertNil(ModelBrowserUse.mediaModel(atPath: media.path, in: [media]))
+        media.isDownloading = false
+        media.defect = .interruptedDownload
+        XCTAssertNil(ModelRowActions.useKind(for: media, rows: []))
+        XCTAssertNil(ModelBrowserUse.mediaModel(atPath: media.path, in: [media]))
+
+        var decision = LocalModel(id: "mlxServe:org/d1", name: "org/d1", path: "/tmp/root/org/d1",
+                                  sizeFormatted: "1.0 GB", modelType: "qwen3", source: .mlxServe,
+                                  kind: .base, servedModality: "decisions")
+        XCTAssertEqual(ModelRowActions.useKind(for: decision, rows: []), .decision)
+        XCTAssertNotNil(ModelBrowserUse.decisionModel(atPath: decision.path, in: [decision]))
+        decision.isDownloading = true
+        XCTAssertNil(ModelRowActions.useKind(for: decision, rows: []))
+        XCTAssertNil(ModelBrowserUse.decisionModel(atPath: decision.path, in: [decision]))
+        decision.isDownloading = false
+        decision.defect = .missingShards
+        XCTAssertNil(ModelRowActions.useKind(for: decision, rows: []))
+        XCTAssertNil(ModelBrowserUse.decisionModel(atPath: decision.path, in: [decision]))
+    }
 }
