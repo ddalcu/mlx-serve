@@ -992,7 +992,7 @@ One prepared media item: its pixels (or samples) as a new reference the host own
 | `grid` | `[3]u32` | `.{ 0, 0, 0 }` | Grid in patches: time, height, width. |
 | `tiles` | `u32` | `1` | Encoder calls the item takes (crops plus a thumbnail); 1 = a single pass. |
 | `pixels` | `Array` | `.{}` |  |
-| `bytes` | `Span(u8)` | `.{}` | The pixels as host memory instead of `pixels`: float32 little-endian, `grid[1] * grid[2]` rows of equal width. Plugin-owned until the host has copied it and called `free`. `prepare` runs on a connection thread, which never calls MLX, so an outside plugin returns its pixels this way. |
+| `bytes` | `Span(u8)` | `.{}` | The pixels as host memory instead of `pixels` (one or the other): float32 little-endian, `grid[1] * grid[2]` rows of equal width. Plugin-owned until the host has copied them into the array the tower reads and called `free`, once. |
 | `free` | `?*const fn (item: *MediaItem) callconv(.c) void` | `null` |  |
 | `fps` | `f32` | `0` | A video's frame rate as prepared and its frames before any padding (its run's timestamps); 0 elsewhere. |
 | `frames` | `u32` | `0` |  |
@@ -1013,7 +1013,7 @@ Every hook runs on the inference thread, `tower` in the same encode as the `prep
 | Field | Type | Default | |
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(MediaHooks)` |  |
-| `tower` | `*const fn (m: *anyopaque, item: *const MediaItem, out: *Array) callconv(.c) Verdict` |  | The tower forward: the item's rows `[rows, hidden]`. |
+| `tower` | `*const fn (m: *anyopaque, item: *const MediaItem, out: *Array) callconv(.c) Verdict` |  | The tower forward: the item's rows `[rows, hidden]` (or `[1, rows, hidden]`). |
 | `prepare` | `*const fn (p: *const Parsed, in: *const MediaInput, budget: u64, out: *MediaItem) callconv(.c) Verdict` |  | Resizes and lays out one decoded input as the model's processor does, within `budget` pixels a frame. |
 | `placeholder_rows` | `?*const fn (p: *const Parsed, item: *const MediaItem, tok: *const TextTokens, out: [*]u32, cap: u32) callconv(.c) u32` | `null` | Writes the token run replacing the item's one placeholder into `out` (`cap` entries); returns its length, 0 when it does not fit. Null: `rows` of the kind's placeholder id. |
 | `positions` | `?*const fn (p: *const Parsed, ids: Span(u32), items: Span(MediaItem), out: *Array) callconv(.c) Verdict` | `null` | The M-RoPE table over the expanded prompt `ids`. |

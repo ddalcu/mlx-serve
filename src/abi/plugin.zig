@@ -1271,9 +1271,9 @@ pub const MediaItem = extern struct {
     /// Encoder calls the item takes (crops plus a thumbnail); 1 = a single pass.
     tiles: u32 = 1,
     pixels: Array = .{},
-    /// The pixels as host memory instead of `pixels`: float32 little-endian, `grid[1] * grid[2]` rows of equal width.
-    /// Plugin-owned until the host has copied it and called `free`. `prepare` runs on a connection thread, which never
-    /// calls MLX, so an outside plugin returns its pixels this way.
+    /// The pixels as host memory instead of `pixels` (one or the other): float32 little-endian, `grid[1] * grid[2]`
+    /// rows of equal width. Plugin-owned until the host has copied them into the array the tower reads and called
+    /// `free`, once.
     bytes: Span(u8) = .{},
     free: ?*const fn (item: *MediaItem) callconv(.c) void = null,
     /// A video's frame rate as prepared and its frames before any padding (its run's timestamps); 0 elsewhere.
@@ -1291,7 +1291,7 @@ pub const TextTokens = extern struct {
 /// Every hook runs on the inference thread, `tower` in the same encode as the `prepare` that made its item.
 pub const MediaHooks = extern struct {
     size: u32 = @sizeOf(MediaHooks),
-    /// The tower forward: the item's rows `[rows, hidden]`.
+    /// The tower forward: the item's rows `[rows, hidden]` (or `[1, rows, hidden]`).
     tower: *const fn (m: *anyopaque, item: *const MediaItem, out: *Array) callconv(.c) Verdict,
     /// Resizes and lays out one decoded input as the model's processor does, within `budget` pixels a frame.
     prepare: *const fn (p: *const Parsed, in: *const MediaInput, budget: u64, out: *MediaItem) callconv(.c) Verdict,

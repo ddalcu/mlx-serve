@@ -10,7 +10,6 @@ const glm_vision = @import("../../plugins/glm5_next/vision.zig");
 const dsv41_vision = @import("../../plugins/deepseek_v41/vision.zig");
 const radio_vision = @import("../../plugins/nemotron_h/radio_vision.zig");
 const log = @import("../../sdk/util/log.zig");
-const plugin_media = @import("plugin_media.zig");
 const stb = @import("stb");
 const webp = @import("webp");
 const testing = std.testing;
@@ -94,7 +93,6 @@ fn fromRgba(allocator: std.mem.Allocator, rgba: []const u8, w: u32, h: u32, comp
 
 pub fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.ImageData {
     const target: u32 = 768; // Gemma 4 default for square images
-    if (vp.mode == .plugin) return plugin_media.prepareImage(allocator, @ptrCast(@alignCast(vp.plugin.?)), encoded);
 
     const src = decodeRgbOwned(allocator, encoded, vp.composite_alpha) orelse return null;
     if (vp.mode == .plugin_rgb) {

@@ -1935,6 +1935,8 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         log.info("[vision] EmbeddingGemma 2 processors: {d} soft tokens per image, {d} per video frame, at most {d} frames\n", .{ config.gv_image_tokens, config.gv_video_tokens, config.gv_video_frames });
     }
 
+    // An outside plugin that asks for the legacy parse still runs its own towers, as every plugin with media hooks does.
+    if (binding) |b| if (b.outside) plugin_config.applyMedia(&config, b.table, &b.parsed);
     config.plugin = binding;
     return stamped(config, &per_model);
 }
