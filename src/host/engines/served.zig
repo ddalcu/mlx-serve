@@ -191,6 +191,12 @@ pub const Served = struct {
         return out.toOwnedSlice(gpa);
     }
 
+    /// Append a single id's bytes into caller-owned `out` (reusing its capacity).
+    pub fn decodeAppend(s: *const Served, gpa: std.mem.Allocator, id: u32, out: *std.ArrayList(u8)) !void {
+        const f = s.table.token_bytes orelse return error.NoTokenizer;
+        try out.appendSlice(gpa, abi.items(u8, f(s.handle, id)));
+    }
+
     /// The model's own chat template (a GGUF's embedded one); null when the engine ships none.
     pub fn chatTemplate(s: *const Served) ?[]const u8 {
         const f = s.table.chat_template orelse return null;

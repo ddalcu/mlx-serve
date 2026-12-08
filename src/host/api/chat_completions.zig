@@ -1004,10 +1004,10 @@ pub fn emitConstrainedChat(a: std.mem.Allocator, stream: *Conn, id: i64, model: 
 pub fn emitConstrainedAnthropic(a: std.mem.Allocator, stream: *Conn, index: *u32, thinking_open: *bool, text_open: *bool, d: *rp_mod.Delivery) !void {
     if (d.reasoning.items.len > 0) {
         if (!thinking_open.*) {
-            const data = try std.fmt.allocPrint(a,
+            var buf: [128]u8 = undefined;
+            const data = std.fmt.bufPrint(&buf,
                 \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"thinking","thinking":"","signature":""}}}}
-            , .{index.*});
-            defer a.free(data);
+            , .{index.*}) catch unreachable;
             try sendAnthropicEvent(stream, "content_block_start", data);
             thinking_open.* = true;
         }
@@ -1020,10 +1020,10 @@ pub fn emitConstrainedAnthropic(a: std.mem.Allocator, stream: *Conn, index: *u32
             index.* += 1;
         }
         if (!text_open.*) {
-            const data = try std.fmt.allocPrint(a,
+            var buf: [128]u8 = undefined;
+            const data = std.fmt.bufPrint(&buf,
                 \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-            , .{index.*});
-            defer a.free(data);
+            , .{index.*}) catch unreachable;
             try sendAnthropicEvent(stream, "content_block_start", data);
             text_open.* = true;
         }

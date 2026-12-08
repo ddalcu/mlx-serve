@@ -25,7 +25,7 @@ const Conn = @import("../http/conn.zig").Conn;
 const resolveKvAttnFlags = @import("request_options.zig").resolveKvAttnFlags;
 const mtpCapable = @import("request_options.zig").mtpCapable;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
-const decodeTokens = @import("tokenize.zig").decodeTokens;
+const decodeTokenAppend = @import("tokenize.zig").decodeTokenAppend;
 const countTextTokens = @import("tokenize.zig").countTextTokens;
 const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
 const promptOpensMuseHeader = @import("../chat/reasoning/request.zig").promptOpensMuseHeader;
@@ -47,6 +47,7 @@ const formatAnthropicUsage = @import("format.zig").formatAnthropicUsage;
 const formatTimingsObject = @import("format.zig").formatTimingsObject;
 const formatPerfBracket = @import("format.zig").formatPerfBracket;
 const jsonEscape = @import("format.zig").jsonEscape;
+const writeJsonString = @import("../../sdk/util/json_text.zig").write;
 const MropeData = @import("../media/encode.zig").MropeData;
 const beatStreamKeepalive = @import("../http/sse.zig").beatStreamKeepalive;
 const sendAnthropicEvent = @import("anthropic.zig").sendAnthropicEvent;
@@ -218,15 +219,18 @@ pub fn handleAnthropicStreaming(
     var stop_stream: StopStream = .{};
     defer stop_stream.deinit(allocator);
     defer text_buf.deinit(allocator);
+    var raw_buf = std.ArrayList(u8).empty;
+    defer raw_buf.deinit(allocator);
+    var tok_buf = std.ArrayList(u8).empty;
+    defer tok_buf.deinit(allocator);
     // Memoized marker scan for the think gate. Owned BESIDE text_buf and reset
     // with it — the gate is otherwise O(buffer) per token for as long as a
     // think block is open and unclosed (47.99 us/token at 113 KB).
     var think_scan: chat_mod.ThinkScan = .{};
-    var token_texts = std.ArrayList([]const u8).empty;
-    defer {
-        for (token_texts.items) |t| allocator.free(t);
-        token_texts.deinit(allocator);
-    }
+    var token_slab = std.ArrayList(u8).empty;
+    defer token_slab.deinit(allocator);
+    var token_lens = std.ArrayList(usize).empty;
+    defer token_lens.deinit(allocator);
     var stopped = false;
     var matched_stop_seq: ?[]const u8 = null;
     var client_gone = false;
@@ -265,53 +269,38 @@ pub fn handleAnthropicStreaming(
             break;
         }
         // UTF-8 carry handling
-        var token_text = if (next_id) |token_id| blk: {
-            const strip = tok.tok_type == .sentencepiece_bpe;
-            const raw_decoded = try decodeTokens(allocator, lm, tok, &[_]u32{token_id}, strip and false);
-            if (delivery) |*d| d.noteToken(raw_decoded.len, running.?.stream.constraintPayloadStart());
-            const with_carry = if (utf8_carry_len > 0) cc: {
-                const combined = try allocator.alloc(u8, utf8_carry_len + raw_decoded.len);
-                @memcpy(combined[0..utf8_carry_len], utf8_carry[0..utf8_carry_len]);
-                @memcpy(combined[utf8_carry_len..], raw_decoded);
-                allocator.free(raw_decoded);
+        var token_text: []const u8 = if (next_id) |token_id| blk: {
+            raw_buf.clearRetainingCapacity();
+            if (utf8_carry_len > 0) {
+                try raw_buf.appendSlice(allocator, utf8_carry[0..utf8_carry_len]);
                 utf8_carry_len = 0;
-                break :cc combined;
-            } else raw_decoded;
-            const tail = utf8TrailingIncomplete(with_carry);
+            }
+            const raw_start = raw_buf.items.len;
+            try decodeTokenAppend(allocator, lm, tok, token_id, &raw_buf);
+            if (delivery) |*d| d.noteToken(raw_buf.items.len - raw_start, running.?.stream.constraintPayloadStart());
+            const tail = utf8TrailingIncomplete(raw_buf.items);
             if (tail > 0) {
-                @memcpy(utf8_carry[0..tail], with_carry[with_carry.len - tail ..]);
+                @memcpy(utf8_carry[0..tail], raw_buf.items[raw_buf.items.len - tail ..]);
                 utf8_carry_len = @intCast(tail);
+                raw_buf.shrinkRetainingCapacity(raw_buf.items.len - tail);
             }
-            if (with_carry.len == tail) {
-                allocator.free(with_carry);
-                continue;
-            }
-            if (tail > 0) {
-                const trimmed = try allocator.dupe(u8, with_carry[0 .. with_carry.len - tail]);
-                allocator.free(with_carry);
-                break :blk trimmed;
-            }
-            break :blk with_carry;
-        } else try stop_stream.takeHeld(allocator);
+            if (raw_buf.items.len == 0) continue;
+            break :blk raw_buf.items;
+        } else try stop_stream.takeHeldInto(allocator, &raw_buf);
 
         // Stop sequences; remember WHICH one matched (reported as stop_reason
         // "stop_sequence" + the echoed `stop_sequence` field in message_delta).
         if (stop_sequences.len > 0) {
-            const fed = try stop_stream.feed(allocator, &text_buf, token_text, stop_sequences, prompt_opened_think and !constrained_proto and !think_closed);
-            allocator.free(token_text);
+            const fed = try stop_stream.feedInto(allocator, &text_buf, token_text, stop_sequences, prompt_opened_think and !constrained_proto and !think_closed, &tok_buf);
             token_text = fed.send;
             if (fed.stop) |m| {
                 stopped = true;
                 matched_stop_seq = m;
             }
-            if (token_text.len == 0) {
-                allocator.free(token_text);
-                continue;
-            }
+            if (token_text.len == 0) continue;
         } else if (gated_stream) try text_buf.appendSlice(allocator, token_text);
 
         if (delivery) |*d| {
-            defer allocator.free(token_text);
             try d.feed(allocator, token_text);
             if (d.reasoning.items.len > 0) think_tokens += 1;
             try emitConstrainedAnthropic(allocator, stream, &block_index, &thinking_block_open, &text_block_open, d);
@@ -326,7 +315,8 @@ pub fn handleAnthropicStreaming(
             // subset, which missed the Inkling invoke marker: the
             // NAME+JSON content leak, and before that the drift class the
             // think gate was unified for).
-            try token_texts.append(allocator, token_text);
+            try token_slab.appendSlice(allocator, token_text);
+            try token_lens.append(allocator, token_text.len);
             const buf = text_buf.items;
             const maybe_tool = chat_mod.streamShouldBufferForTools(buf);
 
@@ -363,7 +353,7 @@ pub fn handleAnthropicStreaming(
                         // Complete think block — split once: thinking block
                         // first, then the visible remainder as text. Reasoning
                         // ships regardless of the request's thinking flag.
-                        const split = splitHeldThink(buf, token_texts.items, opens_think, think_closed);
+                        const split = splitHeldThinkBytes(buf, token_slab.items.len, opens_think, think_closed);
                         if (chat_mod.unstreamedReasoning(if (budget_exhausted) "" else split.reasoning_content orelse "", reasoning_streamed)) |rest| {
                             try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, rest);
                             think_tokens += @intCast(countTextTokens(allocator, lm, tok, rest));
@@ -372,29 +362,27 @@ pub fn handleAnthropicStreaming(
                         reasoning_streamed = 0;
                         if (split.content.len > 0) {
                             if (!text_block_open) {
-                                const sd = try std.fmt.allocPrint(allocator,
-                                    \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-                                , .{block_index});
-                                defer allocator.free(sd);
-                                try sendAnthropicEvent(stream, "content_block_start", sd);
+                                try openAnthropicTextBlock(stream, block_index);
                                 text_block_open = true;
                             }
                             content_started = true;
                             try emitAnthropicTextDelta(allocator, stream, block_index, split.content);
                         }
-                        for (token_texts.items) |tt| allocator.free(tt);
-                        token_texts.clearRetainingCapacity();
+                        token_slab.clearRetainingCapacity();
+                        token_lens.clearRetainingCapacity();
                         text_buf.clearRetainingCapacity();
                         think_scan.reset();
                         think_closed = true;
                     },
                     .flush_text => {
-                        // Freed here, not per item: see the chat stream's flush.
                         defer {
-                            for (token_texts.items) |tt| allocator.free(tt);
-                            token_texts.clearRetainingCapacity();
+                            token_slab.clearRetainingCapacity();
+                            token_lens.clearRetainingCapacity();
                         }
-                        for (token_texts.items) |tt| {
+                        var off: usize = 0;
+                        for (token_lens.items) |tlen| {
+                            const tt = token_slab.items[off .. off + tlen];
+                            off += tlen;
                             // Skip bare think/channel tags that leak without a block
                             if (chat_mod.isChannelMarkerToken(tt)) {
                                 continue;
@@ -403,11 +391,7 @@ pub fn handleAnthropicStreaming(
                             if (vis.len == 0) continue;
                             content_started = true;
                             if (!text_block_open) {
-                                const sd = try std.fmt.allocPrint(allocator,
-                                    \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-                                , .{block_index});
-                                defer allocator.free(sd);
-                                try sendAnthropicEvent(stream, "content_block_start", sd);
+                                try openAnthropicTextBlock(stream, block_index);
                                 text_block_open = true;
                             }
                             try emitAnthropicTextDelta(allocator, stream, block_index, vis);
@@ -419,7 +403,6 @@ pub fn handleAnthropicStreaming(
             // Thinking block handling. Also covers thinking-off +
             // template-opened (LFM2.5 class): the block streams as thinking
             // deltas instead of being paid for and dropped.
-            defer allocator.free(token_text);
             try think_buf.appendSlice(allocator, token_text);
             think_tokens += 1;
 
@@ -427,10 +410,7 @@ pub fn handleAnthropicStreaming(
                 if (chat_mod.thinkOpenTagLenAt(think_buf.items)) |olen| {
                     var skip: usize = olen;
                     while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, skip);
                     skipped_think_open = true;
                     if (!thinking_block_open) {
                         try openAnthropicThinkingBlock(allocator, stream, block_index);
@@ -441,10 +421,7 @@ pub fn handleAnthropicStreaming(
                     think_close_tag = "<|end_message|>";
                     var skip: usize = "<|content_thinking|>".len;
                     while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, skip);
                     skipped_think_open = true;
                     if (!thinking_block_open) {
                         try openAnthropicThinkingBlock(allocator, stream, block_index);
@@ -454,10 +431,7 @@ pub fn handleAnthropicStreaming(
                     think_close_tag = "<channel|>";
                     var skip: usize = 17;
                     while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, skip);
                     skipped_think_open = true;
                     if (!thinking_block_open) {
                         try openAnthropicThinkingBlock(allocator, stream, block_index);
@@ -475,10 +449,7 @@ pub fn handleAnthropicStreaming(
                     think_close_tag = "<|end|>";
                     var skip2 = skip;
                     while (skip2 < think_buf.items.len and think_buf.items[skip2] == '\n') skip2 += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip2..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, skip2);
                     skipped_think_open = true;
                     if (!thinking_block_open) {
                         try openAnthropicThinkingBlock(allocator, stream, block_index);
@@ -498,10 +469,7 @@ pub fn handleAnthropicStreaming(
                     think_close_tag = "<|eom|>";
                     var skip: usize = mskip;
                     while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, skip);
                     skipped_think_open = true;
                     if (!thinking_block_open) {
                         try openAnthropicThinkingBlock(allocator, stream, block_index);
@@ -621,11 +589,7 @@ pub fn handleAnthropicStreaming(
                 if (content_after.len > 0) {
                     content_started = true;
                     if (!text_block_open) {
-                        const sd = try std.fmt.allocPrint(allocator,
-                            \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-                        , .{block_index});
-                        defer allocator.free(sd);
-                        try sendAnthropicEvent(stream, "content_block_start", sd);
+                        try openAnthropicTextBlock(stream, block_index);
                         text_block_open = true;
                     }
                     try emitAnthropicTextDelta(allocator, stream, block_index, content_after);
@@ -641,15 +605,11 @@ pub fn handleAnthropicStreaming(
                 while (safe_len > 0 and safe_len < think_buf.items.len and (think_buf.items[safe_len] & 0xC0) == 0x80) safe_len -= 1;
                 if (safe_len > 0) {
                     if (thinking_block_open) try emitAnthropicThinkingDelta(allocator, stream, block_index, think_buf.items[0..safe_len]);
-                    const remaining = try allocator.dupe(u8, think_buf.items[safe_len..]);
-                    think_buf.clearRetainingCapacity();
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, safe_len);
                 }
             }
         } else {
             // Regular content token
-            defer allocator.free(token_text);
             // Muse segment-header skip: <|start|>…<|message|> is never content.
             const was_skipping = muse_skip_header;
             muse_skip_header = chat_mod.museHeaderSkipNext(muse_skip_header, token_text);
@@ -685,11 +645,7 @@ pub fn handleAnthropicStreaming(
             if (vis_token.len == 0) continue;
             content_started = true;
             if (!text_block_open) {
-                const sd = try std.fmt.allocPrint(allocator,
-                    \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-                , .{block_index});
-                defer allocator.free(sd);
-                try sendAnthropicEvent(stream, "content_block_start", sd);
+                try openAnthropicTextBlock(stream, block_index);
                 text_block_open = true;
             }
             try emitAnthropicTextDelta(allocator, stream, block_index, vis_token);
@@ -759,9 +715,7 @@ pub fn handleAnthropicStreaming(
             // never-started index — Claude Code aborted the turn with
             // "API Error: Content block not found".
             if (text_block_open) {
-                const sd = try std.fmt.allocPrint(allocator, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{block_index});
-                defer allocator.free(sd);
-                try sendAnthropicEvent(stream, "content_block_stop", sd);
+                try sendBlockStop(stream, block_index);
                 block_index += 1;
                 text_block_open = false;
             }
@@ -783,30 +737,9 @@ pub fn handleAnthropicStreaming(
             for (tool_calls) |tc| {
                 const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
                 defer allocator.free(tc_id);
-                const esc_name = try jsonEscape(allocator, tc.name);
-                defer allocator.free(esc_name);
-
-                // content_block_start
-                const start = try std.fmt.allocPrint(allocator,
-                    \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"tool_use","id":"{s}","name":{s},"input":{{}}}}}}
-                , .{ block_index, tc_id, esc_name });
-                defer allocator.free(start);
-                try sendAnthropicEvent(stream, "content_block_start", start);
-
-                // input_json_delta
-                const esc_args_full = try jsonEscape(allocator, tc.arguments);
-                defer allocator.free(esc_args_full);
-                const args_inner = esc_args_full[1 .. esc_args_full.len - 1];
-                const delta = try std.fmt.allocPrint(allocator,
-                    \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"input_json_delta","partial_json":"{s}"}}}}
-                , .{ block_index, args_inner });
-                defer allocator.free(delta);
-                try sendAnthropicEvent(stream, "content_block_delta", delta);
-
-                // content_block_stop
-                const stop = try std.fmt.allocPrint(allocator, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{block_index});
-                defer allocator.free(stop);
-                try sendAnthropicEvent(stream, "content_block_stop", stop);
+                try sendToolUseStart(allocator, stream, block_index, tc_id, tc.name);
+                try sendInputJsonDelta(allocator, stream, block_index, tc.arguments);
+                try sendBlockStop(stream, block_index);
                 block_index += 1;
             }
             finish_reason = toolCallFinishReason(finish_reason);
@@ -816,12 +749,9 @@ pub fn handleAnthropicStreaming(
             // passes trimLeakedToolMarkup, so the unparsed-markup cut the old
             // thinking-off arm did still happens).
             {
-                var full_text = std.ArrayList(u8).empty;
-                defer full_text.deinit(allocator);
-                for (token_texts.items) |t| try full_text.appendSlice(allocator, t);
-                const flush_norm = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, full_text.items);
+                const flush_norm = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, token_slab.items);
                 defer if (flush_norm) |n| allocator.free(n);
-                const flush_text: []const u8 = flush_norm orelse full_text.items;
+                const flush_text: []const u8 = flush_norm orelse token_slab.items;
                 const think_split = chat_mod.splitThinkBlock(flush_text, true, opens_think and !think_closed);
                 if (chat_mod.unstreamedReasoning(if (budget_exhausted) "" else think_split.reasoning_content orelse "", reasoning_streamed)) |reasoning| {
                     try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, reasoning);
@@ -831,11 +761,7 @@ pub fn handleAnthropicStreaming(
                 if (think_split.content.len > 0) {
                     content_started = true;
                     if (!text_block_open) {
-                        const sd2 = try std.fmt.allocPrint(allocator,
-                            \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-                        , .{block_index});
-                        defer allocator.free(sd2);
-                        try sendAnthropicEvent(stream, "content_block_start", sd2);
+                        try openAnthropicTextBlock(stream, block_index);
                         text_block_open = true;
                     }
                     try emitAnthropicTextDelta(allocator, stream, block_index, think_split.content);
@@ -853,20 +779,13 @@ pub fn handleAnthropicStreaming(
     if (!client_gone) {
         // Close text block if open
         if (text_block_open) {
-            const sd = try std.fmt.allocPrint(allocator, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{block_index});
-            defer allocator.free(sd);
-            try sendAnthropicEvent(stream, "content_block_stop", sd);
+            try sendBlockStop(stream, block_index);
         }
 
         // Ensure at least one content block
         if (!text_block_open and block_index == 0) {
-            const sd = try std.fmt.allocPrint(allocator,
-                \\{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}
-            , .{});
-            defer allocator.free(sd);
-            try sendAnthropicEvent(stream, "content_block_start", sd);
-            const sd2 = "{\"type\":\"content_block_stop\",\"index\":0}";
-            try sendAnthropicEvent(stream, "content_block_stop", sd2);
+            try openAnthropicTextBlock(stream, 0);
+            try sendBlockStop(stream, 0);
         }
 
         // Cache hits are known after prefill. Cumulative usage replaces the
@@ -905,57 +824,112 @@ fn formatAnthropicMessageDelta(allocator: std.mem.Allocator, stop_reason: []cons
     , .{ stop_reason, stop_seq_json, usage, sep, timings_obj });
 }
 
+fn consumePrefix(buf: *std.ArrayList(u8), n: usize) void {
+    const rem = buf.items.len - n;
+    if (rem > 0) std.mem.copyForwards(u8, buf.items[0..rem], buf.items[n..]);
+    buf.shrinkRetainingCapacity(rem);
+}
+
+fn sendToolUseStart(allocator: std.mem.Allocator, stream: *Conn, index: u32, id: []const u8, name: []const u8) !void {
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+    (struct {
+        fn write(w: *std.Io.Writer, idx: u32, call_id: []const u8, call_name: []const u8) std.Io.Writer.Error!void {
+            try w.print(
+                \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"tool_use","id":"{s}","name":
+            , .{ idx, call_id });
+            try writeJsonString(w, call_name);
+            try w.writeAll(",\"input\":{}}}");
+        }
+    }).write(&out.writer, index, id, name) catch return error.OutOfMemory;
+    try sendAnthropicEvent(stream, "content_block_start", out.written());
+}
+
+fn writeAnthropicBlockDelta(
+    w: *std.Io.Writer,
+    index: u32,
+    comptime delta_type: []const u8,
+    comptime field_name: []const u8,
+    value: []const u8,
+) std.Io.Writer.Error!void {
+    try w.print(
+        \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"{s}","{s}":
+    , .{ index, delta_type, field_name });
+    try writeJsonString(w, value);
+    try w.writeAll("}}");
+}
+
+fn sendAnthropicBlockDelta(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    index: u32,
+    comptime delta_type: []const u8,
+    comptime field_name: []const u8,
+    value: []const u8,
+) !void {
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+    writeAnthropicBlockDelta(&out.writer, index, delta_type, field_name, value) catch return error.OutOfMemory;
+    try sendAnthropicEvent(stream, "content_block_delta", out.written());
+}
+
+fn sendInputJsonDelta(allocator: std.mem.Allocator, stream: *Conn, index: u32, json: []const u8) !void {
+    try sendAnthropicBlockDelta(allocator, stream, index, "input_json_delta", "partial_json", json);
+}
+
+fn openAnthropicTextBlock(stream: *Conn, block_index: u32) !void {
+    var buf: [128]u8 = undefined;
+    const sd = std.fmt.bufPrint(&buf,
+        \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
+    , .{block_index}) catch unreachable;
+    try sendAnthropicEvent(stream, "content_block_start", sd);
+}
+
+fn sendBlockStop(stream: *Conn, index: u32) !void {
+    var buf: [64]u8 = undefined;
+    const stop = std.fmt.bufPrint(&buf, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index}) catch unreachable;
+    try sendAnthropicEvent(stream, "content_block_stop", stop);
+}
+
 /// Emit a text_delta event for Anthropic streaming.
 pub fn emitAnthropicTextDelta(allocator: std.mem.Allocator, stream: *Conn, index: u32, text: []const u8) !void {
-    const esc = try jsonEscape(allocator, text);
-    defer allocator.free(esc);
-    const inner = esc[1 .. esc.len - 1];
-    const data = try std.fmt.allocPrint(allocator,
-        \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"text_delta","text":"{s}"}}}}
-    , .{ index, inner });
-    defer allocator.free(data);
-    try sendAnthropicEvent(stream, "content_block_delta", data);
+    try sendAnthropicBlockDelta(allocator, stream, index, "text_delta", "text", text);
 }
 
 /// Emit a thinking_delta event for Anthropic streaming.
 pub fn emitAnthropicThinkingDelta(allocator: std.mem.Allocator, stream: *Conn, index: u32, thinking: []const u8) !void {
-    const esc = try jsonEscape(allocator, thinking);
-    defer allocator.free(esc);
-    const inner = esc[1 .. esc.len - 1];
-    const data = try std.fmt.allocPrint(allocator,
-        \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"thinking_delta","thinking":"{s}"}}}}
-    , .{ index, inner });
-    defer allocator.free(data);
-    try sendAnthropicEvent(stream, "content_block_delta", data);
+    try sendAnthropicBlockDelta(allocator, stream, index, "thinking_delta", "thinking", thinking);
 }
 
-/// Close a thinking block with a fake signature and content_block_stop.
+/// Open a thinking block with empty thinking and signature fields.
 fn openAnthropicThinkingBlock(allocator: std.mem.Allocator, stream: *Conn, block_index: u32) !void {
-    const sd = try std.fmt.allocPrint(allocator,
+    _ = allocator;
+    var buf: [128]u8 = undefined;
+    const sd = std.fmt.bufPrint(&buf,
         \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"thinking","thinking":"","signature":""}}}}
-    , .{block_index});
-    defer allocator.free(sd);
+    , .{block_index}) catch unreachable;
     try sendAnthropicEvent(stream, "content_block_start", sd);
 }
 
 pub fn closeAnthropicThinkingBlock(allocator: std.mem.Allocator, stream: *Conn, index: u32) !void {
-    const sig = try std.fmt.allocPrint(allocator,
+    _ = allocator;
+    var sig_buf: [128]u8 = undefined;
+    const sig = std.fmt.bufPrint(&sig_buf,
         \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"signature_delta","signature":"mlx-serve-local"}}}}
-    , .{index});
-    defer allocator.free(sig);
+    , .{index}) catch unreachable;
     try sendAnthropicEvent(stream, "content_block_delta", sig);
-    const stop = try std.fmt.allocPrint(allocator, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index});
-    defer allocator.free(stop);
-    try sendAnthropicEvent(stream, "content_block_stop", stop);
+    try sendBlockStop(stream, index);
 }
 
 /// Stream reasoning into the thinking block at `index`, opening it on first use after closing an open text block.
 fn sendAnthropicThinking(allocator: std.mem.Allocator, stream: *Conn, index: *u32, open: *bool, text_open: *bool, thinking: []const u8) !void {
     if (!open.*) {
         if (text_open.*) {
-            const stop = try std.fmt.allocPrint(allocator, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index.*});
-            defer allocator.free(stop);
-            try sendAnthropicEvent(stream, "content_block_stop", stop);
+            try sendBlockStop(stream, index.*);
             text_open.* = false;
             index.* += 1;
         }
@@ -965,11 +939,16 @@ fn sendAnthropicThinking(allocator: std.mem.Allocator, stream: *Conn, index: *u3
     try emitAnthropicThinkingDelta(allocator, stream, index.*, thinking);
 }
 
+/// Split only the held tail bytes at the end of `buf`: text before them already went out as text_delta.
+fn splitHeldThinkBytes(buf: []const u8, held_len: usize, opens_think: bool, think_closed: bool) chat_mod.ThinkSplit {
+    return chat_mod.splitThinkBlock(buf[buf.len - held_len ..], true, opens_think and !think_closed);
+}
+
 /// Split only the held tokens at the end of `buf`: text before them already went out as text_delta.
 fn splitHeldThink(buf: []const u8, held_tokens: []const []const u8, opens_think: bool, think_closed: bool) chat_mod.ThinkSplit {
     var held: usize = 0;
     for (held_tokens) |t| held += t.len;
-    return chat_mod.splitThinkBlock(buf[buf.len - held ..], true, opens_think and !think_closed);
+    return splitHeldThinkBytes(buf, held, opens_think, think_closed);
 }
 
 /// Close the thinking block if one is open and move past its index.
@@ -1077,4 +1056,95 @@ test "Anthropic streaming: a re-opened thought splits only the held tokens" {
     const split = splitHeldThink("Visible text <think>R</think>Rest", &held, true, true);
     try testing.expectEqualStrings("R", split.reasoning_content.?);
     try testing.expectEqualStrings("Rest", split.content);
+}
+
+test "Anthropic SSE emitters: zero heap allocations on normal tokens, bit-exact wire format, and >4 KiB heap fallback" {
+    const a = testing.allocator;
+    const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
+
+    const special = "hi \"q\"\\b\n\r\t\x00\x1b héllo \u{4e2d}\u{6587} \u{1F600}";
+    const esc_special = try jsonEscape(a, special);
+    defer a.free(esc_special);
+
+    // 1. Thinking + text + tool_use + input_json deltas + block open/close perform 0 heap allocations.
+    {
+        const raw = try capture(a, struct {
+            fn run(conn: *Conn, sp: []const u8) !void {
+                var idx: u32 = 0;
+                var thinking_open = false;
+                var text_open = false;
+                try sendAnthropicThinking(testing.failing_allocator, conn, &idx, &thinking_open, &text_open, sp);
+                try endAnthropicThinking(testing.failing_allocator, conn, &idx, &thinking_open);
+                try openAnthropicTextBlock(conn, idx);
+                try emitAnthropicTextDelta(testing.failing_allocator, conn, idx, sp);
+                try sendBlockStop(conn, idx);
+                idx += 1;
+                try sendToolUseStart(testing.failing_allocator, conn, idx, "toolu_1", sp);
+                try sendInputJsonDelta(testing.failing_allocator, conn, idx, sp);
+                try sendBlockStop(conn, idx);
+            }
+        }.run, .{special});
+        defer a.free(raw);
+
+        const want = try std.fmt.allocPrint(a,
+            \\event: content_block_start
+            \\data: {{"type":"content_block_start","index":0,"content_block":{{"type":"thinking","thinking":"","signature":""}}}}
+            \\
+            \\event: content_block_delta
+            \\data: {{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":{s}}}}}
+            \\
+            \\event: content_block_delta
+            \\data: {{"type":"content_block_delta","index":0,"delta":{{"type":"signature_delta","signature":"mlx-serve-local"}}}}
+            \\
+            \\event: content_block_stop
+            \\data: {{"type":"content_block_stop","index":0}}
+            \\
+            \\event: content_block_start
+            \\data: {{"type":"content_block_start","index":1,"content_block":{{"type":"text","text":""}}}}
+            \\
+            \\event: content_block_delta
+            \\data: {{"type":"content_block_delta","index":1,"delta":{{"type":"text_delta","text":{s}}}}}
+            \\
+            \\event: content_block_stop
+            \\data: {{"type":"content_block_stop","index":1}}
+            \\
+            \\event: content_block_start
+            \\data: {{"type":"content_block_start","index":2,"content_block":{{"type":"tool_use","id":"toolu_1","name":{s},"input":{{}}}}}}
+            \\
+            \\event: content_block_delta
+            \\data: {{"type":"content_block_delta","index":2,"delta":{{"type":"input_json_delta","partial_json":{s}}}}}
+            \\
+            \\event: content_block_stop
+            \\data: {{"type":"content_block_stop","index":2}}
+            \\
+            \\
+        , .{ esc_special, esc_special, esc_special, esc_special });
+        defer a.free(want);
+        try testing.expectEqualStrings(want, raw);
+    }
+
+    // 2. Payload > 4 KiB triggers heap fallback cleanly with zero leaks and bit-exact wire output.
+    {
+        var big: [5000]u8 = @splat('B');
+        big[0] = '"';
+        big[2500] = '\n';
+        big[4999] = '\\';
+        const esc_big = try jsonEscape(a, &big);
+        defer a.free(esc_big);
+
+        const raw_big = try capture(a, struct {
+            fn run(conn: *Conn, al: std.mem.Allocator, payload: []const u8) !void {
+                try emitAnthropicTextDelta(al, conn, 1, payload);
+            }
+        }.run, .{ a, &big });
+        defer a.free(raw_big);
+        const want_big = try std.fmt.allocPrint(a,
+            \\event: content_block_delta
+            \\data: {{"type":"content_block_delta","index":1,"delta":{{"type":"text_delta","text":{s}}}}}
+            \\
+            \\
+        , .{esc_big});
+        defer a.free(want_big);
+        try testing.expectEqualStrings(want_big, raw_big);
+    }
 }

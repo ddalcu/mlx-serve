@@ -30,6 +30,7 @@ const mtpCapable = @import("request_options.zig").mtpCapable;
 const admitMtpForCtx = @import("request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const decodeTokens = @import("tokenize.zig").decodeTokens;
+const decodeTokenAppend = @import("tokenize.zig").decodeTokenAppend;
 const omittedMaxTokensDefault = @import("sampling.zig").omittedMaxTokensDefault;
 const launchMaxTokensDefault = @import("sampling.zig").launchMaxTokensDefault;
 const parseRequestSeed = @import("sampling.zig").parseRequestSeed;
@@ -67,7 +68,7 @@ const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const utf8TrailingIncomplete = @import("format.zig").utf8TrailingIncomplete;
 const formatChatUsage = @import("format.zig").formatChatUsage;
 const formatPerfBracket = @import("format.zig").formatPerfBracket;
-const jsonEscape = @import("format.zig").jsonEscape;
+const writeJsonString = @import("../../sdk/util/json_text.zig").write;
 const formatCompletionsLogprobs = @import("logprobs.zig").formatCompletionsLogprobs;
 const sendStreamKeepalive = @import("../http/sse.zig").sendStreamKeepalive;
 
@@ -600,6 +601,10 @@ fn handleStreamingCompletion(
     var stop_stream: StopStream = .{};
     defer stop_stream.deinit(allocator);
     defer text_buf.deinit(allocator);
+    var raw_buf = std.ArrayList(u8).empty;
+    defer raw_buf.deinit(allocator);
+    var tok_buf = std.ArrayList(u8).empty;
+    defer tok_buf.deinit(allocator);
     var stopped = false;
     var utf8_carry_c: [3]u8 = undefined;
     var utf8_carry_c_len: u8 = 0;
@@ -637,56 +642,50 @@ fn handleStreamingCompletion(
             break;
         }
         // Handle incomplete UTF-8 sequences across token boundaries
-        var token_text = if (next_id) |token_id| blk: {
+        var token_text: []const u8 = if (next_id) |token_id| blk: {
             try lps.note(token_id);
-            const strip = tok.tok_type == .sentencepiece_bpe;
-            const raw_decoded_c = try decodeTokens(allocator, lm, tok, &[_]u32{token_id}, strip and false);
-            const with_carry = if (utf8_carry_c_len > 0) cc: {
-                const combined = try allocator.alloc(u8, utf8_carry_c_len + raw_decoded_c.len);
-                @memcpy(combined[0..utf8_carry_c_len], utf8_carry_c[0..utf8_carry_c_len]);
-                @memcpy(combined[utf8_carry_c_len..], raw_decoded_c);
-                allocator.free(raw_decoded_c);
+            raw_buf.clearRetainingCapacity();
+            if (utf8_carry_c_len > 0) {
+                try raw_buf.appendSlice(allocator, utf8_carry_c[0..utf8_carry_c_len]);
                 utf8_carry_c_len = 0;
-                break :cc combined;
-            } else raw_decoded_c;
-
-            const tail = utf8TrailingIncomplete(with_carry);
+            }
+            try decodeTokenAppend(allocator, lm, tok, token_id, &raw_buf);
+            const tail = utf8TrailingIncomplete(raw_buf.items);
             if (tail > 0) {
-                @memcpy(utf8_carry_c[0..tail], with_carry[with_carry.len - tail ..]);
+                @memcpy(utf8_carry_c[0..tail], raw_buf.items[raw_buf.items.len - tail ..]);
                 utf8_carry_c_len = @intCast(tail);
+                raw_buf.shrinkRetainingCapacity(raw_buf.items.len - tail);
             }
-            if (with_carry.len == tail) {
-                allocator.free(with_carry);
-                continue;
-            }
-            if (tail > 0) {
-                const trimmed = try allocator.dupe(u8, with_carry[0 .. with_carry.len - tail]);
-                allocator.free(with_carry);
-                break :blk trimmed;
-            }
-            break :blk with_carry;
-        } else try stop_stream.takeHeld(allocator);
-        defer allocator.free(token_text);
+            if (raw_buf.items.len == 0) continue;
+            break :blk raw_buf.items;
+        } else try stop_stream.takeHeldInto(allocator, &raw_buf);
 
         if (stop_sequences.len > 0) {
-            const fed = try stop_stream.feed(allocator, &text_buf, token_text, stop_sequences, null);
-            allocator.free(token_text);
+            const fed = try stop_stream.feedInto(allocator, &text_buf, token_text, stop_sequences, null, &tok_buf);
             token_text = fed.send;
             if (fed.stop != null) stopped = true;
             if (token_text.len == 0) continue;
         }
         lps.sent(token_text.len, utf8_carry_c_len);
 
-        const escaped = try jsonEscape(allocator, token_text);
-        defer allocator.free(escaped);
         // Legacy `logprobs` is a sibling of `text` on the choice. OpenAI sends
         // `null` on a chunk that has none, never an absent key.
         const lp_field = (try lps.take()) orelse "null";
-        const chunk = try std.fmt.allocPrint(allocator,
-            \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"text":{s},"logprobs":{s},"finish_reason":null}}]}}
-        , .{ cmpl_id, created_ts, model_name, escaped, lp_field });
-        defer allocator.free(chunk);
+        var stack_buf: [4096]u8 = undefined;
+        var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+        var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+        defer out.deinit();
+        (struct {
+            fn write(w: *std.Io.Writer, id: i64, created: i64, model: []const u8, text: []const u8, lp: []const u8) std.Io.Writer.Error!void {
+                try w.print(
+                    \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"text":
+                , .{ id, created, model });
+                try writeJsonString(w, text);
+                try w.print(",\"logprobs\":{s},\"finish_reason\":null}}]}}", .{lp});
+            }
+        }).write(&out.writer, cmpl_id, created_ts, model_name, token_text, lp_field) catch return error.OutOfMemory;
 
+        const chunk = out.written();
         logHttpSseData(chunk);
         try stream.writeAllNoFlush("data: ");
         try stream.writeAllNoFlush(chunk);
