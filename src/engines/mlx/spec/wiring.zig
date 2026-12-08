@@ -52,10 +52,9 @@ pub fn specInitWiring(
         // A module-owned arch that CAN rewind its state serves the same modes
         // as a shell-cached one: DFlash, then its MTP head, then PLD. PLD's
         // re-forward of the accepted prefix is the module's own restore (the
-        // verify's provisional rows are what `spec_verify` marks), measured
-        // on the ernie55 plugin: echo-shaped text 12.4 -> 15.5 tok/s with
-        // greedy output equal to PLD off. The classic drafter stays off: it
-        // needs a bound sidecar (DflashModel.bind refuses these archs anyway).
+        // verify's provisional rows are what `spec_verify` marks). The classic
+        // drafter stays off: it needs a bound sidecar (DflashModel.bind refuses
+        // these archs anyway).
         const use_dflash_mod = module_spec_rollback and enable_drafter and has_dflash;
         const use_mtp = !use_dflash_mod and module_spec_rollback and enable_mtp and has_mtp;
         const native_intent = has_native_draft and enable_mtp;
