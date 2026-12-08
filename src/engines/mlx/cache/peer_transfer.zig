@@ -730,7 +730,7 @@ fn importEnvelope(
             logRefusal(.stale, env.ids.len);
             return .{ .refused = .stale };
         }
-    } else if (hc.claimCovering(binding, env.ids, env.media, env.has_tools, env.quant_config, env.session)) |claim| {
+    } else if (hc.claimCoveringBoundary(binding, env.ids, env.prefix_key, env.media, env.has_tools, env.quant_config, env.session)) |claim| {
         if (member == .boundary and claim.seq != 0) {
             boundary_commit = claim;
             return .{ .ok = stats };
@@ -747,7 +747,7 @@ fn importEnvelope(
             }
         }
         if (restore_ssd_tip_seq == null) {
-            logRefusal(.stale, env.ids.len);
+            if (boundary_commit == null) logRefusal(.stale, env.ids.len);
             return .{ .refused = .stale };
         }
     }
@@ -1578,23 +1578,6 @@ test "peer import: SSD retry with identical ids and different plugin prefix_key 
     try testing.expect((try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire)) == .ok);
     const tip_before = h.hc.sessionTip(77).?;
 
-    var calls: usize = 0;
-    while (h.hc.disk_dirty and calls < 32) : (calls += 1) {
-        _ = h.hc.flushOwedSlice(cpu);
-        h.hc.disk.?.drainWriter();
-    }
-    h.hc.disk.?.pollModuleWrites();
-    _ = h.hc.evictLruToAdmit(0, null, &Ctx.neverFits, false);
-    try testing.expectEqual(@as(usize, 0), h.hc.entries.items.len);
-
-    limits.* = .{
-        .static_ceiling = 256 * 1024 * 1024,
-        .device_working_set = 256 * 1024 * 1024,
-        .wired_limit_mb = 0,
-        .machine_free = .{ .idle = 256 * 1024 * 1024, .request = 256 * 1024 * 1024 },
-        .mlx = .{ .active = 0, .pool = 0 },
-    };
-
     const b1_diff_key = try PeerBundleTest.makeEnvelopeWithKey(
         testing.allocator,
         h.lm,
@@ -1609,6 +1592,31 @@ test "peer import: SSD retry with identical ids and different plugin prefix_key 
     defer testing.allocator.free(b1_diff_key);
     const wire_diff = try PeerBundleTest.makeBundle(testing.allocator, b1_diff_key, t1, 513);
     defer testing.allocator.free(wire_diff);
+
+    // Mismatched plugin prefix_key must refuse stale before admission while B1 is still in RAM.
+    limits.* = .{
+        .static_ceiling = 256 * 1024 * 1024,
+        .device_working_set = 256 * 1024 * 1024,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 256 * 1024 * 1024, .request = 256 * 1024 * 1024 },
+        .mlx = .{ .active = 0, .pool = 0 },
+    };
+    h.fake.import_calls = 0;
+    const ram_refused = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire_diff);
+    try testing.expectEqual(@as(requests.CacheImportOutcome, .{ .refused = .stale }), ram_refused);
+    try testing.expectEqual(@as(usize, 0), h.fake.import_calls);
+    try testing.expectEqual(tip_before.id, h.hc.sessionTip(77).?.id);
+    try testing.expectEqual(tip_before.seq, h.hc.sessionTip(77).?.seq);
+    try testing.expect(!h.hc.hasSessionTail(77, tip_before.seq));
+
+    var calls: usize = 0;
+    while (h.hc.disk_dirty and calls < 32) : (calls += 1) {
+        _ = h.hc.flushOwedSlice(cpu);
+        h.hc.disk.?.drainWriter();
+    }
+    h.hc.disk.?.pollModuleWrites();
+    _ = h.hc.evictLruToAdmit(0, null, &Ctx.neverFits, false);
+    try testing.expectEqual(@as(usize, 0), h.hc.entries.items.len);
 
     h.fake.import_calls = 0;
     const refused = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire_diff);

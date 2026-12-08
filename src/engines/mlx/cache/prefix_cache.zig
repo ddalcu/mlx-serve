@@ -1877,11 +1877,42 @@ pub const HotPrefixCache = struct {
         quant_config: kv_quant.KVQuantConfig,
         session: u64,
     ) ?ModuleCommit {
+        return self.claimCoveringWithBoundary(binding, ids, null, media, has_tools, quant_config, session);
+    }
+
+    pub fn claimCoveringBoundary(
+        self: *HotPrefixCache,
+        binding: ModuleBinding,
+        ids: []const u32,
+        prefix_key: u64,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+        session: u64,
+    ) ?ModuleCommit {
+        const eff_media = spansBelow(media, ids.len);
+        const want_id = boundary_mod.id(variantKey(prefix_key, binding.variant), ids, eff_media, has_tools, quant_config);
+        return self.claimCoveringWithBoundary(binding, ids, want_id, media, has_tools, quant_config, session);
+    }
+
+    fn claimCoveringWithBoundary(
+        self: *HotPrefixCache,
+        binding: ModuleBinding,
+        ids: []const u32,
+        want_boundary: ?u64,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+        session: u64,
+    ) ?ModuleCommit {
         if (session == 0) return if (self.hasModuleCovering(binding, ids, media, has_tools, quant_config))
             .{ .n = ids.len, .entry_id = 0 }
         else
             null;
         if (self.exactModuleBoundary(binding, ids, media, has_tools, quant_config)) |e| {
+            if (want_boundary) |want| if (e.boundary != want) {
+                return .{ .n = ids.len, .entry_id = 0, .seq = 0 };
+            };
             const seq = if (self.sessionCoversBoundary(session, e)) 0 else self.publishSessionBoundary(session, e);
             return .{ .n = ids.len, .entry_id = e.id, .seq = seq };
         }
