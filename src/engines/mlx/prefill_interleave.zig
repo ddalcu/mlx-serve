@@ -146,7 +146,7 @@ pub const ConcPrefill = struct {
 };
 
 /// The schedule for a prompt whose pass admitted `own` prompts (1 = alone; 0 = no prompt's view): from the device
-/// record, the decode share and the burst only, with no environment switch. With `sch`, the live prompts waiting in
+/// record, the decode share and the burst only. With `sch`, the live prompts waiting in
 /// `pending` count toward the burst (taken under `queue_mu`, which the caller must not hold); they are read only where
 /// the schedule is on and `own` alone is no burst.
 pub fn concPrefill(sch: ?*Scheduler, own: usize) ConcPrefill {

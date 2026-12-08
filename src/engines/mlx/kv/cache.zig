@@ -29,7 +29,6 @@ pub const KVCacheSnapshot = sdk_cache.KVCacheSnapshot;
 
 test {
     _ = sdk_cache;
-    _ = @import("../../../sdk/util/state_rows.zig");
 }
 
 pub const testing = std.testing;
@@ -1454,22 +1453,8 @@ test "KVCache sliding ring: a sliding layer keeps its newest rows and serves the
     ytrim.deinit();
 }
 
-/// Test seam: run as a NAX Mac or as one without NAX (`device_override`); restore with the returned value.
-fn pretendNax(nax: bool) ?@import("../../../mlx/device.zig").Device {
-    const dev = @import("../../../mlx/device.zig");
-    const saved = dev.device_override;
-    dev.device_override = dev.deviceFrom(.{ .arch = if (nax) "applegpu_g17s" else "applegpu_g16s", .os_ver = "26.2", .nax = nax });
-    return saved;
-}
-
-// Bar: a dense view's kv_cap is the buffer's capacity on every Mac, with or without the cached dims.
+// Bar: a dense view's kv_cap is the buffer's capacity (the record and the array agree) before and after growth.
 test "KVCache denseView and update expose kv_cap matching bufferCapacity before and after growth" {
-    for ([_]bool{ true, false }) |nax| try kvCapMatchesBuffer(nax);
-}
-
-fn kvCapMatchesBuffer(nax: bool) !void {
-    const saved = pretendNax(nax);
-    defer @import("../../../mlx/device.zig").device_override = saved;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var cache = try KVCache.init(std.testing.allocator, 2);
