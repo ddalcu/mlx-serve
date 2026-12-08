@@ -693,6 +693,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             // before any post-init field write.
             .logprobs_n = slot.logprobs_n,
             .prompt_logprobs = if (slot.prompt_logprobs) slot.freshPromptLogprobs() else null,
+            // Rewrite under measurement (ring-tail snapshot skip): kept ungated or dropped by its own A/B; until then a
+            // NAX Mac only.
             .capture_ring_tail = !@import("../../mlx/device.zig").device().nax or if (slot.prefix_cache) |hc|
                 shouldCaptureRingTail(true, hc.ram_enabled, hc.max_entries, module_binding != null, slot.cache_variant)
             else

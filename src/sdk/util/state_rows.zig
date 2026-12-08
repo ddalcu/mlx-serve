@@ -41,7 +41,8 @@ pub fn Rows(
             const sh = mlx.getShape(x);
             if (sh.len > 8) return abi.Verdict.refuse(.failed, "state rank above 8");
             const ax: usize = @intCast(axis(slot));
-            // On a NAX Mac (`device().nax`) a value exactly `n` rows deep splits in one op; elsewhere a slice a row.
+            // Rewrite under measurement (one-op state split): a value exactly `n` rows deep splits in one op; elsewhere a
+            // slice a row. Kept ungated or dropped by its own A/B; until then a NAX Mac only.
             if (n > 1 and sh.len > ax and sh[ax] == @as(c_int, @intCast(n)) and @import("../../mlx/device.zig").device().nax) {
                 var vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(vec);

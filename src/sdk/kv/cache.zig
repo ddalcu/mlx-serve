@@ -663,7 +663,7 @@ pub const KVCache = struct {
             .has_quant_triple = true,
             .bits = bits,
             .group_size = group_size,
-            .kv_cap = @intCast(entryCapacity(entry)),
+            .kv_cap = @intCast(bufferCapacity(entry.keys)),
         };
     }
 
@@ -728,7 +728,7 @@ pub const KVCache = struct {
             entry.initialized = true;
         }
 
-        const buf_cap = if (entry.buf_cap > 0 and fastPaths()) entry.buf_cap else bufferCapacity(entry.keys);
+        const buf_cap = if (entry.buf_cap > 0 and cachedDims()) entry.buf_cap else bufferCapacity(entry.keys);
 
         // 5. slice_update each buffer at offset.
         const at = entry.offset - entry.base;
@@ -847,11 +847,11 @@ pub const KVCache = struct {
         const new_len_c: c_int = new_shape[2];
         const new_len: usize = @intCast(new_len_c);
 
-        const fast = fastPaths();
+        const fast = cachedDims();
         const old_base = entry.base;
         const old_offset = entry.offset;
         // A chunk past the ring's `keep` writes only the rows a later read can reach: the view needs `max_seq`.
-        const new_base: usize = if (fast and entry.keep > 0 and max_seq > 0 and max_seq <= entry.keep and old_offset + new_len > entry.keep)
+        const new_base: usize = if (tailOnlyRingWrite() and entry.keep > 0 and max_seq > 0 and max_seq <= entry.keep and old_offset + new_len > entry.keep)
             ((old_offset + new_len - entry.keep) / ring_drop_align) * ring_drop_align
         else
             0;
@@ -964,7 +964,7 @@ pub const KVCache = struct {
         try buildSliceViewKnown(s, &entry.key_view, entry.keys, buf_cap, buf_b, buf_h, k_dim, total, view_start);
         try buildSliceViewKnown(s, &entry.value_view, entry.values, buf_cap, buf_b, buf_h, v_dim, total, view_start);
 
-        return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = if (meta) @intCast(buf_cap) else @intCast(bufferCapacity(entry.keys)) };
+        return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = @intCast(bufferCapacity(entry.keys)) };
     }
 
     /// Read-side accessor: return a dense `[B,H,T,D]` K/V pair for the layer.
@@ -975,12 +975,11 @@ pub const KVCache = struct {
     pub fn denseView(self: *KVCache, layer: u32, s: mlx.mlx_stream) !DenseKVView {
         const entry = &self.entries[layer];
         if (entry.initialized and entry.key_view.ctx == null) try self.rebuildViews(entry, s);
-        const cap_c: c_int = @intCast(entryCapacity(entry));
         switch (self.config.scheme) {
-            .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = cap_c },
+            .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = if (entry.initialized) @intCast(bufferCapacity(entry.keys)) else 0 },
             .affine => {
                 if (!entry.initialized) {
-                    return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = cap_c };
+                    return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
                 }
                 const dense_k = try kv_quant.dequantizeAffine(s, entry.key_view, entry.key_scales_view, entry.key_biases_view, self.config.group_size, self.config.bits);
                 errdefer _ = mlx.mlx_array_free(dense_k);
@@ -1002,15 +1001,21 @@ pub const KVCache = struct {
                     .has_quant_triple = true,
                     .bits = self.config.bits,
                     .group_size = self.config.group_size,
-                    .kv_cap = cap_c,
+                    .kv_cap = @intCast(bufferCapacity(entry.keys)),
                 };
             },
         }
     }
 
-    /// A NAX Mac (`device().nax`) reads the entry's cached buffer dims (a view's `kv_cap` included) and drops a ring's
-    /// rows a chunk overwrites before writing them; elsewhere each read asks the array, as before.
-    fn fastPaths() bool {
+    /// Rewrite under measurement (cached-dims reads): the update and view paths read the entry's recorded buffer dims
+    /// instead of asking each array. Kept ungated or dropped by its own A/B; until then a NAX Mac only.
+    fn cachedDims() bool {
+        return @import("../../mlx/device.zig").device().nax;
+    }
+
+    /// Rewrite under measurement (tail-only ring write): a chunk longer than a ring's `keep` writes only the rows a later
+    /// read can reach. Kept ungated or dropped by its own A/B; until then a NAX Mac only.
+    fn tailOnlyRingWrite() bool {
         return @import("../../mlx/device.zig").device().nax;
     }
 
@@ -1032,7 +1037,7 @@ pub const KVCache = struct {
 
     fn entryCapacity(entry: *const KVCacheEntry) usize {
         if (!entry.initialized) return 0;
-        if (entry.buf_cap > 0 and fastPaths()) {
+        if (entry.buf_cap > 0 and cachedDims()) {
             if (std.debug.runtime_safety) {
                 std.debug.assert(entry.buf_cap == bufferCapacity(entry.keys));
             }
