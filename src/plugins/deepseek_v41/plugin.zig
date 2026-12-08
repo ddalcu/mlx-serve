@@ -763,7 +763,13 @@ const aux_hooks = abi.AuxHooks{
 
 fn auxSettingsKey(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
-    return numerics.key(m.flash_mode, .none);
+    const tp_size: usize = if (m.mdl.tp) |tp| tp.size else 0;
+    const tp_sum: numerics.TpSum = if (tp_size > 1 and m.mdl.tp_sum != .auto and
+        numerics.tpSumFor(tp_size, m.mdl.tp_sum) != numerics.tpSumFor(tp_size, .auto))
+        numerics.tpSumFor(tp_size, m.mdl.tp_sum)
+    else
+        .none;
+    return numerics.key(m.flash_mode, tp_sum);
 }
 
 fn auxEnabled(mp: *anyopaque) callconv(.c) bool {

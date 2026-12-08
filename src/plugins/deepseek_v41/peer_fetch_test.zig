@@ -47,6 +47,10 @@ const PeerHarness = struct {
     tok: Tokenizer,
 
     fn open(files: []const sdk.fixture.File) !*PeerHarness {
+        return openSharded(files, null);
+    }
+
+    fn openSharded(files: []const sdk.fixture.File, shard: @TypeOf((model.ModelConfig{}).dist_shard)) !*PeerHarness {
         const a = testing.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         const h = try a.create(PeerHarness);
@@ -59,6 +63,7 @@ const PeerHarness = struct {
 
         h.cfg = try model.parseConfig(io, a, dir);
         errdefer h.cfg.deinit(a);
+        if (shard) |sh| try h.cfg.applyShard(sh);
         h.xfm = try driver.load(io, a, &h.cfg, dir, mlx.gpuStream());
         errdefer h.xfm.deinit();
 
@@ -2751,6 +2756,86 @@ test "dsv41 peer fetch: iQ layout_key is equal across TP widths and ranks while 
     try testing.expect(base_key != peer_transfer.layoutKeyFrom(&changed_window, binding.table.name.slice(), layout_fn, &binding.parsed));
 }
 
+fn v41Tp4Files(a: std.mem.Allocator, seed: u64) ![]const sdk.fixture.File {
+    const cfg =
+        \\{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "bos_token_id": 0, "eos_token_id": 1,
+        \\ "quantization": {"group_size": 64, "bits": 8},
+        \\ "text_config": {"model_type": "deepseek_v41_text", "vocab_size": 96, "hidden_size": 128,
+        \\  "moe_intermediate_size": 256, "num_hidden_layers": 8, "num_attention_heads": 4, "num_key_value_heads": 1,
+        \\  "head_dim": 64, "qk_rope_head_dim": 16, "q_lora_rank": 64, "o_lora_rank": 64, "o_groups": 4, "swiglu_limit": 1.0,
+        \\  "rms_norm_eps": 1e-20, "max_position_embeddings": 128, "rope_theta": 10000.0,
+        \\  "rope_scaling": {"rope_type": "yarn", "factor": 4, "beta_fast": 32, "beta_slow": 1, "original_max_position_embeddings": 64},
+        \\  "n_routed_experts": 8, "n_shared_experts": 1, "num_experts_per_tok": 3, "scoring_func": "sqrtsoftplus",
+        \\  "topk_method": "noaux_tc", "norm_topk_prob": true, "routed_scaling_factor": 1.5, "sliding_window": 8,
+        \\  "compress_ratios": [0, 0, 2, 2, 2, 1, 1, 1], "compress_rope_theta": 40000.0, "kv_source_layer_ids": [2, 5],
+        \\  "index_source_layer_ids": [2, 5, 7], "index_n_heads": 8, "index_head_dim": 32, "index_topk": 4,
+        \\  "candidate_source_layer_id": 5, "candidate_topk_blocks": 3, "candidate_block_size": 2, "hc_mult": 4,
+        \\  "hc_sinkhorn_iters": 20, "hc_eps": 1e-6}}
+    ;
+    const d: u64 = 128;
+    const vocab: u64 = 96;
+    const hd: u64 = 64;
+    const ql: u64 = 64;
+    const h: u64 = 4;
+    const og: u64 = 4;
+    const ol: u64 = 64;
+    const inter: u64 = 256;
+    const e: u64 = 8;
+    const ih: u64 = 8;
+    const ihd: u64 = 32;
+    const r41 = [_]u8{ 0, 0, 2, 2, 2, 1, 1, 1 };
+    const kv_sources = [_]usize{ 2, 5 };
+    const index_sources = [_]usize{ 2, 5, 7 };
+
+    var p = fixture.Pack.init(a, seed);
+    try p.affine("embed", &.{vocab}, d, 8, 64);
+    try p.affine("head", &.{vocab}, d, 8, 64);
+    try p.norm("norm.weight", d);
+    for (r41, 0..) |ratio, li| {
+        var pfx_buf: [32]u8 = undefined;
+        var buf: [160]u8 = undefined;
+        const pfx = try std.fmt.bufPrint(&pfx_buf, "layers.{d}", .{li});
+        const kv = std.mem.indexOfScalar(usize, &kv_sources, li) != null;
+        const ix = std.mem.indexOfScalar(usize, &index_sources, li) != null;
+        try fixture.hc(&p, pfx, d);
+        try p.norm(try std.fmt.bufPrint(&buf, "{s}.attn_norm.weight", .{pfx}), d);
+        try p.norm(try std.fmt.bufPrint(&buf, "{s}.ffn_norm.weight", .{pfx}), d);
+        try p.affine(try std.fmt.bufPrint(&buf, "{s}.attn.wq_a", .{pfx}), &.{ql}, d, 8, 64);
+        try p.norm(try std.fmt.bufPrint(&buf, "{s}.attn.q_norm.weight", .{pfx}), ql);
+        try p.affine(try std.fmt.bufPrint(&buf, "{s}.attn.wq_b", .{pfx}), &.{h * hd}, ql, 8, 64);
+        try p.affine(try std.fmt.bufPrint(&buf, "{s}.attn.wkv", .{pfx}), &.{hd}, d, 8, 64);
+        try p.norm(try std.fmt.bufPrint(&buf, "{s}.attn.kv_norm.weight", .{pfx}), hd);
+        try p.dense(try std.fmt.bufPrint(&buf, "{s}.attn.wo_a.weight", .{pfx}), &.{ og * ol, h * hd / og }, 0.1, 0, true);
+        try p.affine(try std.fmt.bufPrint(&buf, "{s}.attn.wo_b", .{pfx}), &.{d}, og * ol, 8, 64);
+        try p.dense(try std.fmt.bufPrint(&buf, "{s}.attn.attn_sink", .{pfx}), &.{h}, 0.5, 0, false);
+        if (kv) {
+            try p.dense(try std.fmt.bufPrint(&buf, "{s}.attn.compressor.wkv.weight", .{pfx}), &.{ hd, d }, 0.09, 0, true);
+            if (ratio > 1) try p.dense(try std.fmt.bufPrint(&buf, "{s}.attn.compressor.wgate.weight", .{pfx}), &.{ hd, d }, 0.09, 0, true);
+            try p.norm(try std.fmt.bufPrint(&buf, "{s}.attn.compressor.norm.weight", .{pfx}), hd);
+        }
+        if (ix) {
+            try p.affine(try std.fmt.bufPrint(&buf, "{s}.attn.indexer.wq_b", .{pfx}), &.{ih * ihd}, ql, 8, 64);
+            try p.dense(try std.fmt.bufPrint(&buf, "{s}.attn.indexer.weights_proj.weight", .{pfx}), &.{ ih, d }, 0.09, 0, true);
+            if (kv) {
+                try p.dense(try std.fmt.bufPrint(&buf, "{s}.attn.indexer.wk.weight", .{pfx}), &.{ ihd, hd }, 0.12, 0, true);
+                try p.norm(try std.fmt.bufPrint(&buf, "{s}.attn.indexer.k_norm.weight", .{pfx}), ihd);
+            }
+        }
+        try p.dense(try std.fmt.bufPrint(&buf, "{s}.ffn.gate.weight", .{pfx}), &.{ e, d }, 0.09, 0, true);
+        try p.dense(try std.fmt.bufPrint(&buf, "{s}.ffn.gate.bias", .{pfx}), &.{e}, 0.3, 0, false);
+        try p.affine(try std.fmt.bufPrint(&buf, "{s}.ffn.shared_experts.w1", .{pfx}), &.{inter}, d, 8, 64);
+        try p.affine(try std.fmt.bufPrint(&buf, "{s}.ffn.shared_experts.w3", .{pfx}), &.{inter}, d, 8, 64);
+        try p.affine(try std.fmt.bufPrint(&buf, "{s}.ffn.shared_experts.w2", .{pfx}), &.{d}, inter, 8, 64);
+        try p.affine(try std.fmt.bufPrint(&buf, "{s}.ffn.experts.gate_proj", .{pfx}), &.{ e, inter }, d, 4, 64);
+        try p.affine(try std.fmt.bufPrint(&buf, "{s}.ffn.experts.up_proj", .{pfx}), &.{ e, inter }, d, 4, 64);
+        try p.affine(try std.fmt.bufPrint(&buf, "{s}.ffn.experts.down_proj", .{pfx}), &.{ e, d }, inter, 4, 64);
+    }
+    return a.dupe(sdk.fixture.File, &.{
+        .{ .name = "config.json", .bytes = cfg },
+        .{ .name = "model.safetensors", .bytes = try p.bytes() },
+    });
+}
+
 test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 -> TP1) succeeds and refuses genuine mismatches" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const dsv41 = @import("deepseek_v41.zig");
@@ -2760,17 +2845,50 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
     scheduler.prefill_admission_fits = null;
 
     const MockTp = struct {
+        var tp_size: usize = 2;
+        var load_calls: usize = 0;
+        var last_tensors: usize = 0;
+        var last_ids_len: usize = 0;
+        var worker_mdl: ?*dsv41.Dsv41Model = null;
+        var worker_snaps: dsv41.Snaps = undefined;
         fn sum(x: mlx.mlx_array) anyerror!mlx.mlx_array {
             var out = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_array_set(&out, x));
             return out;
         }
-        fn load(_: u64, _: []const u32, _: []const mlx.mlx_array) anyerror!void {}
+        fn gather(x: mlx.mlx_array) anyerror!mlx.mlx_array {
+            var reps: [8]mlx.mlx_array = undefined;
+            for (reps[0..tp_size]) |*r| r.* = x;
+            const vec = mlx.mlx_vector_array_new_data(&reps, tp_size);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_stack_axis(&out, vec, 0, mlx.gpuStream()));
+            return out;
+        }
+        fn step(_: []const u32, _: usize, _: bool, _: bool, _: bool, _: u64, _: ?mlx.mlx_array) anyerror!void {}
+        fn load(id: u64, ids: []const u32, tensors: []const mlx.mlx_array) anyerror!void {
+            load_calls += 1;
+            last_tensors = tensors.len;
+            last_ids_len = ids.len;
+            if (worker_mdl) |wm| {
+                try dsv41.tpWorkerLoad(wm, testing.allocator, &worker_snaps, id, ids, tensors);
+            }
+        }
         fn snap(_: dsv41.SnapOp, _: u64, _: u64) void {}
         fn free(_: u64) void {}
     };
+    MockTp.tp_size = 2;
+    MockTp.load_calls = 0;
+    MockTp.last_tensors = 0;
+    MockTp.last_ids_len = 0;
+    MockTp.worker_mdl = null;
+    MockTp.worker_snaps = dsv41.Snaps.init(testing.allocator);
+    defer dsv41.dropSnaps(&MockTp.worker_snaps, testing.allocator);
     dsv41.clusterHooks().* = .{
         .tp_sum = &MockTp.sum,
+        .tp_gather = &MockTp.gather,
+        .tp_step = &MockTp.step,
         .tp_load = &MockTp.load,
         .tp_snap = &MockTp.snap,
         .tp_free = &MockTp.free,
@@ -2779,28 +2897,17 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const files = try fixture.v41Files(arena.allocator(), 7);
-
-    const setTp = struct {
-        fn apply(h: *PeerHarness, size: u32) void {
-            h.cfg.dist_shard = .{ .rank = 0, .size = size };
-            h.cfg.moe_intermediate_size /= size;
-            const mdl = dsv41_plugin.moduleOf(h.xfm.plugin.?.model);
-            mdl.tp = .{ .rank = 0, .size = size };
-            mdl.cfg.moe_intermediate_size /= size;
-            mdl.cfg.num_attention_heads /= size;
-            mdl.cfg.dsv4_o_groups /= size;
-        }
-    }.apply;
+    const files = try v41Tp4Files(arena.allocator(), 7);
 
     const tp1 = try PeerHarness.open(files);
     defer tp1.close();
-    const tp2 = try PeerHarness.open(files);
+    const tp2 = try PeerHarness.openSharded(files, .{ .rank = 0, .size = 2 });
     defer tp2.close();
-    setTp(tp2, 2);
-    const tp4 = try PeerHarness.open(files);
+    const tp2_r1 = try PeerHarness.openSharded(files, .{ .rank = 1, .size = 2 });
+    defer tp2_r1.close();
+    MockTp.worker_mdl = dsv41_plugin.moduleOf(tp2_r1.xfm.plugin.?.model);
+    const tp4 = try PeerHarness.openSharded(files, .{ .rank = 0, .size = 4 });
     defer tp4.close();
-    setTp(tp4, 4);
 
     try testing.expectEqual(
         peer_transfer.modelLayoutKey(&tp1.cfg, &tp1.xfm),
@@ -2814,8 +2921,11 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
     const full_prompt = buildPrompt(33);
     const seed = try tp1.runGreedy(full_prompt[0..25], 2, true);
     defer testing.allocator.free(seed.tokens);
+    const warm_src = try tp1.runGreedy(&full_prompt, 4, false);
+    defer testing.allocator.free(warm_src.tokens);
+    try testing.expectEqual(@as(u32, 24), warm_src.cached);
 
-    // TP1 -> TP2
+    // TP1 -> TP2 (real TP2 loader + worker tp_load receives tensors + TP2 executes continuation)
     const exp_tp1 = try peer_transfer.exportWireModule(
         testing.allocator,
         tp1.sch.io,
@@ -2832,8 +2942,17 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
     defer testing.allocator.free(wire_tp1);
     const imp_tp2 = try peer_transfer.importWireModule(testing.allocator, tp2.sch.io, &tp2.sch, tp2.entry, wire_tp1);
     try testing.expect(imp_tp2 == .ok);
+    try testing.expectEqual(@as(usize, 1), MockTp.load_calls);
+    try testing.expect(MockTp.last_tensors > 0);
+    try testing.expectEqual(@as(usize, 24), MockTp.last_ids_len);
+    try testing.expectEqual(@as(usize, 1), MockTp.worker_snaps.count());
+    const cont_tp2 = try tp2.runGreedy(&full_prompt, 4, false);
+    defer testing.allocator.free(cont_tp2.tokens);
+    try testing.expectEqual(@as(u32, 24), cont_tp2.cached);
 
-    // TP2 -> TP4
+    // TP2 -> TP4 (real TP4 loader + worker tp_load receives tensors + TP4 executes continuation)
+    MockTp.tp_size = 4;
+    MockTp.worker_mdl = null;
     const exp_tp2 = try peer_transfer.exportWireModule(
         testing.allocator,
         tp2.sch.io,
@@ -2850,8 +2969,14 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
     defer testing.allocator.free(wire_tp2);
     const imp_tp4 = try peer_transfer.importWireModule(testing.allocator, tp4.sch.io, &tp4.sch, tp4.entry, wire_tp2);
     try testing.expect(imp_tp4 == .ok);
+    try testing.expectEqual(@as(usize, 2), MockTp.load_calls);
+    try testing.expect(MockTp.last_tensors > 0);
+    try testing.expectEqual(@as(usize, 24), MockTp.last_ids_len);
+    const cont_tp4 = try tp4.runGreedy(&full_prompt, 4, false);
+    defer testing.allocator.free(cont_tp4.tokens);
+    try testing.expectEqual(@as(u32, 24), cont_tp4.cached);
 
-    // TP4 -> TP1 (fresh TP1 harness so it does not hit .stale)
+    // TP4 -> TP1 (imported continuation matches cold TP1 greedy tokens)
     const tp1_recv = try PeerHarness.open(files);
     defer tp1_recv.close();
     const exp_tp4 = try peer_transfer.exportWireModule(
@@ -2870,8 +2995,20 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
     defer testing.allocator.free(wire_tp4);
     const imp_tp1 = try peer_transfer.importWireModule(testing.allocator, tp1_recv.sch.io, &tp1_recv.sch, tp1_recv.entry, wire_tp4);
     try testing.expect(imp_tp1 == .ok);
+    const warm_tp1 = try tp1_recv.runGreedy(&full_prompt, 4, false);
+    defer testing.allocator.free(warm_tp1.tokens);
+    try testing.expectEqual(@as(u32, 24), warm_tp1.cached);
+    try testing.expectEqualSlices(u32, warm_src.tokens, warm_tp1.tokens);
 
-    // Genuine mismatches still refuse on cross-TP target.
+    // Genuine mismatches still refuse on cross-TP target, including explicit incompatible DSV41_TP_SUM override.
+    {
+        const tp4_mdl = dsv41_plugin.moduleOf(tp4.xfm.plugin.?.model);
+        const orig_tp_sum = tp4_mdl.tp_sum;
+        tp4_mdl.tp_sum = .f32;
+        defer tp4_mdl.tp_sum = orig_tp_sum;
+        const out = try peer_transfer.importWireModule(testing.allocator, tp4.sch.io, &tp4.sch, tp4.entry, wire_tp1);
+        try testing.expectEqual(@as(@TypeOf(out), .{ .refused = .settings }), out);
+    }
     {
         const bad_layout = try testing.allocator.dupe(u8, wire_tp1);
         defer testing.allocator.free(bad_layout);
