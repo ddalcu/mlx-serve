@@ -349,10 +349,8 @@ fn argmaxRows(gpa: std.mem.Allocator, logits: mlx.mlx_array, s: mlx.mlx_stream) 
 }
 
 fn greedySlotVerdict(ch: []const u32, best: []const i32, cap: u32, stops: []const u32) dspark.Verdict {
-    var a: u32 = 0;
-    while (a + 1 < ch.len and @as(u32, @intCast(best[a])) == ch[a + 1]) a += 1;
-    const capped = @min(a, cap);
-    return dspark.stopPending(.{ .accepted = capped, .next_token = @intCast(best[capped]) }, ch, stops);
+    const cap_len = @min(ch.len, @as(usize, cap) +| 1);
+    return dspark.stopPending(dspark.greedyVerdict(ch[0..cap_len], best[0..cap_len]), ch, stops);
 }
 
 fn msOf(ns: u64) f32 {
@@ -385,6 +383,9 @@ test "dspark_group: enter() drain on pending EOS records forwarded_stop_len=1" {
     xfm.s = s;
     xfm.plugin = &bound;
     xfm.config = .{ .plugin = &binding };
+    xfm.ssm_entries = null;
+    xfm.moe_seq_offset = 0;
+    xfm.vision_embeddings = null;
 
     const eos = [_]u32{2};
     const tok_i32: i32 = 2;

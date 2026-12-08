@@ -53,15 +53,12 @@ fn appendDecodeEndCheckpoint(
         return cps;
     };
     out[out.len - 1] = cp;
-    logDecodeEndCheckpoint(total_len, slot.full_prompt.len, slot.full_prompt, gen.generated_ids.items);
+    logDecodeEndCheckpoint(total_len, slot.full_prompt.len);
     return out;
 }
 
-fn logDecodeEndCheckpoint(total_len: usize, prompt_len: usize, prompt: []const u32, generated: []const u32) void {
-    const gen_len = total_len -| prompt_len;
-    const shown = @min(gen_len, generated.len);
-    const tail = if (shown > 0) generated[shown -| 4 .. shown] else prompt[prompt.len -| 4 ..];
-    log.info("  [hot-cache] decode-end checkpoint at {d} ({d} prompt + {d} generated, tail={any})\n", .{ total_len, prompt_len, gen_len, tail });
+fn logDecodeEndCheckpoint(total_len: usize, prompt_len: usize) void {
+    log.info("  [hot-cache] decode-end checkpoint at {d} ({d} prompt + {d} generated)\n", .{ total_len, prompt_len, total_len -| prompt_len });
 }
 
 /// PURE: the live state must describe exactly the committed tokens, past every prefill snapshot.
@@ -111,7 +108,7 @@ fn commitModuleDecodeEnd(sch: *Scheduler, slot: *Slot, gen: *Generator, binding:
             log.warn("[hot-cache] module decode-end commit failed: {s}\n", .{@errorName(err)});
             return;
         };
-        if (st == .ok) logDecodeEndCheckpoint(ids.len, slot.full_prompt.len, slot.full_prompt, ids[slot.full_prompt.len..]);
+        if (st == .ok) logDecodeEndCheckpoint(ids.len, slot.full_prompt.len);
         return;
     }
     log.debug("[hot-cache] decode-end checkpoint skipped: the module stands past {d} prompt + {d} generated\n", .{ slot.full_prompt.len, forwarded.len });
@@ -591,6 +588,29 @@ test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpa
         const hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(usize, 6), hit.n);
         const tail_snap = hc.entries.items[0].module.?.snapshot.?;
+        var exp: plugin_abi.AuxExport = .{};
+        try testing.expect(plugin_driver.auxExportArrays(binding.xfm, tail_snap, &exp).isOk());
+    }
+
+    // 3. Phase 1 pipelined [stop]: forwarded {EOS=99, lookahead=88} (len=2) -> whole snapshot at 8 tokens, exportable.
+    {
+        var hc = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
+        defer hc.deinit();
+        fake.state_len = 8; // prompt(4) + reply(2) + EOS(1) + lookahead(1)
+        var gen: Generator = undefined;
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11 });
+        gen.unforwarded_tail = 0;
+        gen.forwarded_stop = .{ 99, 88 };
+        gen.forwarded_stop_len = 2;
+        gen.eos_token_ids = &eos;
+        gen.ctx.plugin_slot = 1;
+
+        commitModuleDecodeEnd(&sch, &slot, &gen, binding, &hc, 1);
+        const entry = &hc.entries.items[0];
+        try testing.expectEqual(@as(usize, 8), entry.tokens.len);
+        const tail_snap = entry.module.?.snapshot.?;
         var exp: plugin_abi.AuxExport = .{};
         try testing.expect(plugin_driver.auxExportArrays(binding.xfm, tail_snap, &exp).isOk());
     }

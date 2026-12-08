@@ -479,7 +479,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
 
 /// What a greedy slot's round keeps: the drafts (`ids[1..]`) that are the trunk's pick for their row (`want[k]` follows
 /// `ids[k]`), and the pick after them.
-fn greedyVerdict(ids: []const u32, want: []const i32) Verdict {
+pub fn greedyVerdict(ids: []const u32, want: []const i32) Verdict {
     var a: u32 = 0;
     while (a + 1 < ids.len and want[a] == @as(i32, @intCast(ids[1 + a]))) a += 1;
     return .{ .accepted = a, .next_token = @intCast(want[a]) };
@@ -1674,6 +1674,7 @@ test "dsparkGreedyRound and dsparkStochasticRound stop before first EOS and leav
     gen.eos_token_ids = &eos;
     gen.dspark_typical = null;
     gen.dspark_typical_rounds = 0;
+    gen.prng = std.Random.DefaultPrng.init(42);
 
     // 1. Greedy round cuts before EOS=2: keeps [1, 5], next_token=2, state advances by 2 (not 4).
     {
@@ -1689,7 +1690,7 @@ test "dsparkGreedyRound and dsparkStochasticRound stop before first EOS and leav
     // 2. Stochastic round cuts before EOS=2: keeps [1, 5], next_token=2, state advances by 2 (not 4).
     {
         var mdl: FakeMod.Mdl = .{ .s = s };
-        gen.sampling = .{ .temperature = 0.7, .seed = 42 };
+        gen.sampling = .{ .temperature = 0.7, .seed = 42, .draw = 0 };
         var r = try dsparkStochasticRound(&gen, testing.allocator, FakeMod, &mdl, 1, 10, &draft, .model);
         defer r.deinit(testing.allocator);
         try testing.expectEqualSlices(u32, &.{ 1, 5 }, r.tokens);
