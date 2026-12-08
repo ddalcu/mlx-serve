@@ -318,6 +318,11 @@ pub fn nextPld(
     // only GatedDeltaNet layers actually populate `spec_state_seq`, so
     // pure-attention / Mamba2 / LFM2 fall through to the snapshot fallback.
     self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
+    // The verify rows are provisional and read every position's logits: mark
+    // the forward so a module-owned plugin keeps a rollback point and returns
+    // all rows (the re-forward below lands back at this position).
+    self.ctx.spec_verify = true;
+    defer self.ctx.spec_verify = false;
     var verify_logits = try xfm.forwardWith(&self.ctx, verify_input);
     errdefer _ = mlx.mlx_array_free(verify_logits);
     self.ctx.capture_ssm_seq = false;

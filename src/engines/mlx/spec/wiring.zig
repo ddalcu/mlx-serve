@@ -49,13 +49,22 @@ pub fn specInitWiring(
     enable_pld: bool,
 ) SpecInitWiring {
     if (owns_module_state) {
+        // A module-owned arch that CAN rewind its state serves the same modes
+        // as a shell-cached one: DFlash, then its MTP head, then PLD. PLD's
+        // re-forward of the accepted prefix is the module's own restore (the
+        // verify's provisional rows are what `spec_verify` marks), measured
+        // on the ernie55 plugin: echo-shaped text 12.4 -> 15.5 tok/s with
+        // greedy output equal to PLD off. The classic drafter stays off: it
+        // needs a bound sidecar (DflashModel.bind refuses these archs anyway).
         const use_dflash_mod = module_spec_rollback and enable_drafter and has_dflash;
+        const use_mtp = !use_dflash_mod and module_spec_rollback and enable_mtp and has_mtp;
+        const native_intent = has_native_draft and enable_mtp;
         return .{
-            .use_mtp = !use_dflash_mod and module_spec_rollback and enable_mtp and has_mtp,
+            .use_mtp = use_mtp,
             .use_drafter = false,
             .use_dflash = use_dflash_mod,
-            .use_pld = false,
-            .native_intent = has_native_draft and enable_mtp,
+            .use_pld = module_spec_rollback and enable_pld and !use_mtp and !use_dflash_mod and !native_intent,
+            .native_intent = native_intent,
         };
     }
     // A plugin's own block drafter over the shell's caches verifies and commits by itself: no shell mode beside it.
@@ -329,15 +338,26 @@ test "specInitWiring: a module-owned arch only gets the spec modes it can roll b
         const w = specInitWiring(true, true, false, true, true, true, true, true, true);
         try testing.expect(!w.use_mtp and !w.use_drafter and w.use_dflash and !w.use_pld and !w.native_intent);
     }
-    // Rollback capability alone never arms a head that is not loaded.
+    // Rollback capability alone never arms a head that is not loaded...
     {
         const w = specInitWiring(true, true, false, true, false, true, true, false, true);
-        try testing.expect(!w.use_mtp and !w.use_drafter and !w.use_dflash and !w.use_pld);
+        try testing.expect(!w.use_mtp and !w.use_drafter and !w.use_dflash);
+        // ...and with no head armed, PLD is the module's to serve.
+        try testing.expect(w.use_pld);
     }
-    // ...nor one the request opted out of.
+    // ...nor one the request opted out of; PLD takes the round.
     {
         const w = specInitWiring(true, true, false, false, true, true, true, false, true);
-        try testing.expect(!w.use_mtp);
+        try testing.expect(!w.use_mtp and w.use_pld);
+    }
+    // PLD on a module-owned arch: needs the request to ask, the module to
+    // roll back, and no draft head or sidecar intent ahead of it.
+    {
+        const w = specInitWiring(true, true, false, false, false, false, false, false, true);
+        try testing.expect(!w.use_mtp and !w.use_drafter and !w.use_dflash and w.use_pld);
+        try testing.expect(!specInitWiring(true, true, false, false, false, false, false, false, false).use_pld);
+        try testing.expect(!specInitWiring(true, false, false, false, false, false, false, false, true).use_pld);
+        try testing.expect(!specInitWiring(true, true, true, true, false, false, false, false, true).use_pld);
     }
     // An image request keeps the head (the qwen4 head takes the slot's
     // M-RoPE table); the drafters stay off.
