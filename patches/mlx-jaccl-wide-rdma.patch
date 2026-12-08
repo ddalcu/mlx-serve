@@ -121,7 +121,7 @@ index 7beed48..96d5bfc 100644
  constexpr size_t MESH_MULTI_WIRE_MIN_BYTES = 512 * 1024;
 +constexpr int WIDE_PIPELINE = 2;
 +constexpr size_t WIDE_CHUNK_BYTES = 1920 * 1024;
-+constexpr size_t WIDE_MIN_BYTES = 2 * WIDE_CHUNK_BYTES;
++constexpr size_t WIDE_MIN_BYTES = 8 * 1024 * 1024;
 +constexpr size_t TB5_MAX_POSTED_RECV_BYTES = 4 * 1024 * 1024;
 +constexpr size_t WIDE_WIRE_ALIGN = 64;
 +
@@ -1945,9 +1945,9 @@ index 5418715..96f64d1 100644
 +    auto groups = make_mesh_groups(fabric, size);
 +    int mrs_after_init = fabric.active_mrs.load();
 +
-+    // Collectives below WIDE_MIN_BYTES (including 2 MiB) stay on the legacy
++    // Collectives below WIDE_MIN_BYTES (including 4 MiB) stay on the legacy
 +    // path and must not allocate wide buffers.
-+    for (size_t elems : {size_t{1024}, size_t{512 * 1024}}) {
++    for (size_t elems : {size_t{1024}, size_t{1024 * 1024}}) {
 +      std::vector<std::vector<float>> in(size, std::vector<float>(elems, 1.0f));
 +      std::vector<std::vector<float>> out(
 +          size, std::vector<float>(elems, 0.0f));
@@ -1960,16 +1960,16 @@ index 5418715..96f64d1 100644
 +      CHECK_EQ(out[0].back(), static_cast<float>(size));
 +    }
 +
-+    // Wide bf16 all_sum: >= WIDE_MIN_BYTES (3840 KiB), 1 & 2+ chunks/shard,
++    // Wide bf16 all_sum: >= WIDE_MIN_BYTES (8 MiB), multiple chunks/shard,
 +    // odd non-divisible tails, out-of-place and in-place.
-+    check_wide_bf16_all_sum(groups, 2 * 1920 * 512 + 3, false);
++    check_wide_bf16_all_sum(groups, 4 * 1024 * 1024 + 3, false);
 +    CHECK_GT(fabric.active_mrs.load(), mrs_after_init);
 +    check_wide_bf16_all_sum(
-+        groups, static_cast<size_t>(size) * (1920 * 512 + 17) + 5, true);
++        groups, static_cast<size_t>(size) * (2 * 1024 * 1024 + 17) + 5, true);
 +
 +    // Wide sum_scatter + all_gather (f32, >= WIDE_MIN_BYTES + non-64B tail).
 +    {
-+      size_t shard_elems = 2 * 1920 * 256 + 13;
++      size_t shard_elems = 2 * 1024 * 1024 + 13;
 +      size_t total = shard_elems * size;
 +      std::vector<std::vector<float>> in(size, std::vector<float>(total));
 +      std::vector<std::vector<float>> sc(
@@ -2026,15 +2026,15 @@ index 5418715..96f64d1 100644
 +    fabric.asymmetric_delay.store(true);
 +    auto groups = make_mesh_groups(fabric, size);
 +
-+    // 2 full 1920 KiB chunks + tiny tail per shard (plus non-divisible tail).
-+    size_t bf16_count = static_cast<size_t>(size) * (2 * 1920 * 512) +
++    // >= WIDE_MIN_BYTES (8 MiB) with multiple 1920 KiB chunks + tail per shard.
++    size_t bf16_count = static_cast<size_t>(size) * (2 * 1024 * 1024) +
 +        static_cast<size_t>(size) + 1;
 +    check_wide_bf16_all_sum(groups, bf16_count, false);
 +    check_wide_bf16_all_sum(groups, bf16_count, true);
 +
-+    // Wide all_gather with 2 chunks + odd byte tail.
++    // Wide all_gather (>= WIDE_MIN_BYTES + odd byte tail).
 +    {
-+      size_t n_bytes = 2 * 1920 * 1024 + 63;
++      size_t n_bytes = 8 * 1024 * 1024 + 63;
 +      std::vector<std::vector<char>> in(size, std::vector<char>(n_bytes));
 +      std::vector<std::vector<char>> out(
 +          size, std::vector<char>(n_bytes * size, 0));
@@ -2052,9 +2052,9 @@ index 5418715..96f64d1 100644
 +      }
 +    }
 +
-+    // Wide sum_scatter with 2 chunks + tail.
++    // Wide sum_scatter (>= WIDE_MIN_BYTES + odd tail).
 +    {
-+      size_t shard_elems = 2 * 1920 * 256 + 11;
++      size_t shard_elems = 2 * 1024 * 1024 + 11;
 +      std::vector<std::vector<float>> in(
 +          size, std::vector<float>(shard_elems * size));
 +      std::vector<std::vector<float>> out(
