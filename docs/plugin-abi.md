@@ -705,7 +705,7 @@ One layer's keys and values as attention reads them: dense `[B, H, T, D]`, owned
 | `packed_reads` | `bool` | `false` | The request reads the triples directly where a packed attention kernel serves the shape. |
 | `bits` | `u8` | `0` | 0 = dense storage, else the quantized width of the triples below. |
 | `group_size` | `u32` | `0` |  |
-| `capacity` | `u32` | `0` | Axis-2 capacity of the triples' buffers (the packed kernels stride by it); 0 = unknown. |
+| `capacity` | `u32` | `0` | Axis-2 capacity of the backing KV buffers (dense or quant triples; packed kernels stride by it); 0 = unknown. |
 | `k_q` | `Array` | `.{}` |  |
 | `k_scales` | `Array` | `.{}` |  |
 | `k_biases` | `Array` | `.{}` |  |
