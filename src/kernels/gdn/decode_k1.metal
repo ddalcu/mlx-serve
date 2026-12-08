@@ -7,13 +7,22 @@ uint sg = simdgroup_index_in_threadgroup;
 uint hv = threadgroup_position_in_grid.x / SPLIT;
 uint part = threadgroup_position_in_grid.x % SPLIT;
 uint hk = hv / GRP;
+uint batch_idx = threadgroup_position_in_grid.y;
+const device T* qkv_b = qkv + batch_idx * C;
+const device T* a_b = a_in + batch_idx * HV;
+const device T* b_b = b_in + batch_idx * HV;
+const device T* cs_b = conv_state + batch_idx * 3 * C;
+device T* co_b = conv_out + batch_idx * 3 * C;
+const device StT* si_b = state_in + batch_idx * HV * DV * DK;
+device StT* so_b = state_out + batch_idx * HV * DV * DK;
+device T* y_b = y + batch_idx * HV * DV;
 threadgroup float qs[DK], ks[DK], vs[DV];
 threadgroup float gb[2];
 uint row0 = part * RB + sg * R;
 float st[R][4];
 for (int j = 0; j < R; ++j) {
   uint base = (hv * DV + row0 + j) * DK + lane * 4;
-  for (int i = 0; i < 4; ++i) st[j][i] = float(state_in[base + i]);
+  for (int i = 0; i < 4; ++i) st[j][i] = float(si_b[base + i]);
 }
 if (sg < 3) {
   uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
@@ -22,8 +31,8 @@ if (sg < 3) {
   for (int i = 0; i < 4; ++i) {
     uint ch = cb + lane * 4 + i;
     float acc = 0.0f;
-    for (int tap = 0; tap < 3; ++tap) acc += float(conv_state[tap * C + ch]) * float(conv_w[ch * 4 + tap]);
-    acc += float(qkv[ch]) * float(conv_w[ch * 4 + 3]);
+    for (int tap = 0; tap < 3; ++tap) acc += float(cs_b[tap * C + ch]) * float(conv_w[ch * 4 + tap]);
+    acc += float(qkv_b[ch]) * float(conv_w[ch * 4 + 3]);
     const T conv = T(acc);
     T sy = T(1) / (T(1) + metal::exp(metal::abs(conv))); T sig = conv < T(0) ? sy : T(1) - sy;
     act[i] = conv * sig;
@@ -42,17 +51,17 @@ if (sg < 3) {
   if (part == 0 && (sg == 2 || hv % GRP == 0)) {
     for (int i = 0; i < 4; ++i) {
       uint ch = cb + lane * 4 + i;
-      conv_out[ch] = conv_state[C + ch];
-      conv_out[C + ch] = conv_state[2 * C + ch];
-      conv_out[2 * C + ch] = qkv[ch];
+      co_b[ch] = cs_b[C + ch];
+      co_b[C + ch] = cs_b[2 * C + ch];
+      co_b[2 * C + ch] = qkv_b[ch];
     }
   }
 }
 if (sg == (NSG > 3 ? 3 : 0) && lane == 31) {
-  const T bv = b_in[hv];
+  const T bv = b_b[hv];
   T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); T bsig = bv < T(0) ? by : T(1) - by;
   gb[1] = float(bsig);
-  const GT apd = GT(float(a_in[hv]) + float(dt_bias[hv]));
+  const GT apd = GT(float(a_b[hv]) + float(dt_bias[hv]));
   float sp = msv_log1p(metal::precise::exp(float(apd)));
   float ea = metal::precise::exp(float(A_log[hv]));
   gb[0] = float(GT(metal::precise::exp(-(ea * sp))));
@@ -71,6 +80,6 @@ for (int j = 0; j < R; ++j) {
   for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] + kk[i] * delta; out += st[j][i] * qq[i]; }
   out = simd_sum(out);
   uint base = (hv * DV + dv) * DK + lane * 4;
-  for (int i = 0; i < 4; ++i) state_out[base + i] = static_cast<StT>(st[j][i]);
-  if (lane == 0) y[hv * DV + dv] = static_cast<T>(out);
+  for (int i = 0; i < 4; ++i) so_b[base + i] = static_cast<StT>(st[j][i]);
+  if (lane == 0) y_b[hv * DV + dv] = static_cast<T>(out);
 }
