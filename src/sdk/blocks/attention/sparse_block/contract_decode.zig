@@ -33,7 +33,7 @@ const SPARE = 64;
 
 const parts_launch: metal.Launch = .{
     .name = "msv_qsa_dec_parts",
-    .inputs = &.{ "q", "scl", "blocks", "k", "v" },
+    .inputs = &.{ "q", "scl", "blocks", "k", "v", "place" },
     .outputs = &.{ "pacc", "pml" },
     .source = qsa_decode.PARTS_SOURCE,
     .header = qsa_decode.HEADER,
@@ -153,19 +153,20 @@ const Operands = struct {
         return o.kv / RATIO * RATIO + (j - sl);
     }
 
-    /// q, scl, blocks, K and V as `attend` binds them, the caches sliced to kv rows of their capacity.
-    fn bind(o: *Operands, rig: *metal.Rig) ![5]mlx.mlx_array {
+    /// q, scl, blocks, K, V and place as `attend` binds them, the caches sliced to kv rows of their capacity.
+    fn bind(o: *Operands, rig: *metal.Rig) ![6]mlx.mlx_array {
         o.dropViews();
         const s = rig.stream();
         const q = try rig.input(.bfloat16, &.{ 1, @intCast(o.hq), 1, BD }, o.q);
         const scl = try rig.input(.float32, &.{1}, &.{SCALE});
         const blocks = try rig.input(.int32, &.{ 1, 1, KB }, o.picks);
+        const place = try rig.input(.int32, &.{2}, &.{ 0, 0 });
         const full = [2]mlx.mlx_array{ try rig.input(.bfloat16, &.{ 1, HK, @intCast(o.cap()), BD }, o.k), try rig.input(.bfloat16, &.{ 1, HK, @intCast(o.cap()), BD }, o.v) };
         for (&o.views, full) |*view, f| {
             view.* = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_slice(view, f, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(o.kv), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
         }
-        return .{ q, scl, blocks, o.views[0], o.views[1] };
+        return .{ q, scl, blocks, o.views[0], o.views[1], place };
     }
 
     /// Head `h`'s score of visible key `j` (log2 units) and its bound.
@@ -183,7 +184,7 @@ pub const Parts = struct {
     launch: *const metal.Launch = &parts_launch,
     ops: Operands = .{},
     shape: Shape = undefined,
-    args: [5]mlx.mlx_array = undefined,
+    args: [6]mlx.mlx_array = undefined,
     msg: [256]u8 = undefined,
 
     fn init(a: std.mem.Allocator) Parts {
@@ -209,6 +210,7 @@ pub const Parts = struct {
         g.int("RATIO", RATIO);
         g.int("CH", CH);
         g.int("NS", ns);
+        g.int("PLACED", 0);
         return g;
     }
 
@@ -573,4 +575,49 @@ test "kernel contract sparse_block: the qsa_decode launches, chained over a stri
         defer a.free(got[0]);
         try std.testing.expectEqualSlices(u8, got[1], got[0]);
     }
+}
+
+test "kernel contract sparse_block: the qsa_decode placed launch matches attendPlaced byte-for-byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var p = Parts.init(a);
+    defer p.deinit();
+    const kv: usize = 8079;
+    try std.testing.expect(try p.prepare(.{ .rows = 12, .n = kv, .k = BD }, .random, 9001));
+    const live_end: c_int = @intCast(kv - 6);
+    const dead_end: c_int = @intCast(kv - 2);
+    const ns_p: c_int = @divTrunc(KB * RATIO + 32 + CH - 1, CH);
+    const gqa: c_int = 12;
+    const hq = gqa * HK;
+    var g = metal.Geometry{ .grid = .{ ns_p * gqa * 32, HK, 1 }, .tg = .{ gqa * 32, 1, 1 } };
+    g.out(&.{ hq, ns_p, BD }, .float32);
+    g.out(&.{ hq, ns_p, 2 }, .float32);
+    g.dtype("T", .bfloat16);
+    g.int("GQA", gqa);
+    g.int("KB", KB);
+    g.int("RATIO", RATIO);
+    g.int("CH", CH);
+    g.int("NS", ns_p);
+    g.int("PLACED", 1);
+    const place_vals = [_]i32{ @intCast(live_end), @intCast(dead_end) };
+    const place_arr = mlx.mlx_array_new_data(&place_vals, &[_]c_int{2}, 1, .int32);
+    defer _ = mlx.mlx_array_free(place_arr);
+    var args = p.args;
+    args[5] = place_arr;
+    try p.rig.launch(&parts_launch, g, &args);
+    var pa = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pa);
+    var pm = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pm);
+    try mlx.check(mlx.mlx_array_set(&pa, p.rig.output(0)));
+    try mlx.check(mlx.mlx_array_set(&pm, p.rig.output(1)));
+    try p.rig.launch(&merge_launch, Merge.geometryAt(.{ .rows = p.ops.hq, .n = BD, .k = @intCast(ns_p) }).?, &.{ pa, pm });
+    const ours = try a.dupe(u8, p.rig.outputBytes());
+    defer a.free(ours);
+    const le = mlx.mlx_array_new_int(live_end);
+    defer _ = mlx.mlx_array_free(le);
+    const y = (try qsa_decode.attendPlaced(p.rig.stream(), args[0], args[3], args[4], args[2], RATIO, SCALE, le, dead_end)) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(y);
+    const want = try p.rig.bytesOf(&.{y});
+    try std.testing.expectEqualSlices(u8, want, ours);
 }
