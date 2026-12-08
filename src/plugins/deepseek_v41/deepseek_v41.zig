@@ -2184,6 +2184,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (m.attn_gather != null) try warmRing(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, DSpark {d} stages{s}{s}\n", .{ n_layers, m.engrams.len, n_stages, if (opts.quant != null) ", weights on " else "", if (opts.quant) |q| q.name() else "" });
     if (m.dec.moe_fp4 != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
+    if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
     return m;
 }
 
@@ -6430,12 +6431,13 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
 }
 
-/// Whether a wide layer's indexer row-shards spans across TP ranks (`p0 >= igroup.sp_auto_p0`).
+/// Whether a wide layer's indexer row-shards spans across TP ranks (`p0 >= igroup.sp_auto_p0`, NAX GPUs only).
 fn spIndexFits(m: *const Dsv41Model, sp: *const Spans, li: usize) ?Shard {
     const tp = m.tp orelse return null;
     const ly = &m.layers[li];
     if (ly.idx == null or ly.ratio == 0 or sp.floor != null or m.trace != null) return null;
-    if (!igroup.spAutoActive(tp.size, sp.p0, sp.span, region_rows, sp.L)) return null;
+    const nax = device.naxAvailable() and m.idx_nax_wide_kernel != null and mlx.streamIsGpu(m.s);
+    if (!igroup.spAutoActive(nax, tp.size, sp.p0, sp.span, region_rows, sp.L)) return null;
     if ((sp.p0 + sp.bounds(0)[1]) / ly.ratio == 0) return null;
     return tp;
 }
@@ -10172,7 +10174,18 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
                 const sp = spansOf(sp_held, n_spans, 0, cs.span, cs.L, cs.p0_case);
                 for (0..n_spans) |k| hold(&sp.cands[k], rank_cands[rank * n_spans + k]);
                 m.tp = .{ .rank = @intCast(rank), .size = @intCast(cs.tp_size) };
-                if (cs.p0_case >= igroup.sp_auto_p0) try testing.expect(spIndexFits(&m, &sp, li) != null);
+                if (cs.p0_case >= igroup.sp_auto_p0) {
+                    const nax = device.naxAvailable();
+                    try testing.expectEqual(nax, spIndexFits(&m, &sp, li) != null);
+                    if (nax) {
+                        const saved_wk = m.idx_nax_wide_kernel;
+                        m.idx_nax_wide_kernel = null;
+                        defer m.idx_nax_wide_kernel = saved_wk;
+                        try testing.expect(spIndexFits(&m, &sp, li) == null);
+                    }
+                } else {
+                    try testing.expect(spIndexFits(&m, &sp, li) == null);
+                }
                 Mock.mode = .record;
                 Mock.call_idx = 0;
                 if (cs.group_override) |go|
