@@ -895,3 +895,6 @@ layer's 256 per-expert tensors into one bank through transposed views it built i
 the map dropped the originals, but a view shares its source's buffer, so every expert stayed resident beside its
 bank. Fix: the views live in a child scope and only the stacked bank is kept. Guard: `ming_image llm: a stacked
 expert bank holds no reference to the per-expert tensors` (active memory flat across the stack and drop).
+
+### Qwen4-35B-A3B oQ8e answered every request with a 500
+Defect: binding a separately quantized output head through `trunk_weight` broke warmup and plain or speculative generation. Cause: the oQ8e head uses 8 bits and group size 128 in a group-64 pack. Without the input width the resolver cached 16 bits and group size 64, so the next projection failed in `quantized_matmul`. Fix: pass `hidden_size` when binding the head. Guard: `qwen4_exp trunk_weight: a head quantized away from the model default resolves its own bits and group`, `tests/test_qwen4_head_quant.sh`.

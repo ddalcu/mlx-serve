@@ -57,10 +57,6 @@ pub inline fn lmHeadProject(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array
     return self.qmatmul(x, self.lm_head_w, self.lm_head_s, self.lm_head_b);
 }
 
-pub inline fn quantParamsFor(self: *const Trunk, w: mlx.mlx_array, sc: mlx.mlx_array) QuantParams {
-    return self.quantParamsHinted(w, sc, null);
-}
-
 /// Per-weight (bits, group_size, mode), cached by the scales array; `in_dim` pins an override's geometry.
 pub inline fn quantParamsHinted(self: *const Trunk, w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: ?u32) QuantParams {
     const key_raw = sc.ctx orelse return .{
