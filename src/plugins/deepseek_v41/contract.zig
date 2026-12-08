@@ -4538,7 +4538,6 @@ pub fn register(set: *kc.Set) !void {
         .{ .rows = 2, .n = HC, .k = 65 },
         .{ .rows = 2, .n = HC, .k = 259 },
     };
-    const engram_known: spec.Known = .{ .gate = .limits, .finding = "at the release's 5120 wide rows it launches MLX's row-sum thread count, 1024, and M1/M2 compile it for 928 with no probe: a decode-width Engram write fails on M1/M2 (the op chain past region_rows does not)" };
     inline for (.{ .{ mlx.mlx_dtype.bfloat16, spec.Elem.bf16, "bf16" }, .{ mlx.mlx_dtype.float32, spec.Elem.f32, "f32" } }) |arm| {
         try kit.add(set, Engram, &engram_l, .{ .xdt = arm[0] }, .{
             .name = "dsv41 engram (gated write, " ++ arm[2] ++ ")",
@@ -4547,7 +4546,6 @@ pub fn register(set: *kc.Set) !void {
             .ops = 16,
             .out = arm[1],
             .replaces = if (arm[0] == .bfloat16) "engramGateOps (the op chain)" else null,
-            .known = engram_known,
             .served = engram_served,
             .sums = .{
                 .f16 = 0,
@@ -4563,7 +4561,6 @@ pub fn register(set: *kc.Set) !void {
             .ops = 20,
             .mids = 1,
             .out = arm[1],
-            .known = engram_known,
             .served = engram_served,
             .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "simd_sum over 32-lane strided reductions" },
         });
