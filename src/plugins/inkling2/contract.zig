@@ -1344,8 +1344,13 @@ const RelSplit = struct {
         return if (self.window > 0 and shape.k + 1 > shape.n + self.window) shape.k + 1 - shape.n - self.window else 0;
     }
 
+    fn kpsOf(self: *const Self, shape: Shape) usize {
+        return @intCast(kernels.splitKps(@intCast(shape.k - self.first(shape)), 1));
+    }
+
     fn splits(self: *const Self, shape: Shape) usize {
-        return (shape.k - self.first(shape) + SKPS - 1) / SKPS;
+        const kps = self.kpsOf(shape);
+        return @max(1, (shape.k - self.first(shape) + kps - 1) / kps);
     }
 
     pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
@@ -1363,7 +1368,6 @@ const RelSplit = struct {
         g.int("HKV", @as(c_int, @intCast(shape.rows)));
         g.int("R", @as(c_int, R));
         g.int("WINDOW", @as(c_int, @intCast(self.window)));
-        g.int("KPS", @as(c_int, SKPS));
         return g;
     }
 
@@ -1412,7 +1416,7 @@ const RelSplit = struct {
             kv[3],
             try self.rig.input(.bfloat16, &.{ 1, ci(shape.n), ci(hq), R }, self.rel),
             try self.rig.input(.float32, &.{ 1, ci(shape.n), ci(hq) }, self.sinks),
-            try self.rig.input(.int32, &.{4}, &.{ @floatFromInt(shape.n), @floatFromInt(shape.k), @floatFromInt(self.first(shape)), @floatFromInt(cached) }),
+            try self.rig.input(.int32, &.{5}, &.{ @floatFromInt(shape.n), @floatFromInt(shape.k), @floatFromInt(self.first(shape)), @floatFromInt(cached), @floatFromInt(self.kpsOf(shape)) }),
             try self.rig.scalar(@floatCast(self.scale)),
         };
         return true;
@@ -1432,9 +1436,10 @@ const RelSplit = struct {
         const keys_n = self.shape.k;
         const hq = self.shape.rows * SG;
         const ns = self.splits(self.shape);
-        const keys = try a.alloc(attn.Key, SKPS);
+        const kps = self.kpsOf(self.shape);
+        const keys = try a.alloc(attn.Key, kps);
         defer a.free(keys);
-        const ends = try a.alloc(usize, SKPS);
+        const ends = try a.alloc(usize, kps);
         defer a.free(ends);
         const terms = try a.alloc(f64, SD);
         defer a.free(terms);
@@ -1444,8 +1449,8 @@ const RelSplit = struct {
         const parts = ns * l * hq;
         for (0..ns) |s| for (0..l) |r| for (0..hq) |h| {
             const kv = h / SG;
-            const kbeg = self.first(self.shape) + s * SKPS;
-            const kend = @min(keys_n, kbeg + SKPS);
+            const kbeg = self.first(self.shape) + s * kps;
+            const kend = @min(keys_n, kbeg + kps);
             const q = self.q[(h * l + r) * SD ..][0..SD];
             var n: usize = 0;
             var nb: usize = 0;
@@ -2395,9 +2400,8 @@ const slots_nax_launch = metal.Launch{
     .m1 = 1024,
     .m2 = 1024,
 };
-/// The KV heads, the non-NAX kernel's keys a threadgroup, and SIMD groups.
+/// The KV heads and SIMD groups.
 const SHKV = 8;
-const SLOT_KB = 256;
 const SLOT_NSG = 8;
 
 /// Batched slots' one-row reads, each behind its own cache: dense (`bits == 0`) takes `rows` = slots (1..8),
@@ -2471,7 +2475,6 @@ const RelSlots = struct {
     }
 
     fn kpsOf(self: *const Self, shape: Shape) usize {
-        if (!self.nax) return SLOT_KB;
         return @intCast(kernels.slotKps(@intCast(self.mostSeen(shape)), self.nsOf(shape)));
     }
 
@@ -2518,7 +2521,6 @@ const RelSlots = struct {
             g.int("R", @as(c_int, R));
             g.int("NS", cint(ns_u));
             g.int("NSG", @as(c_int, SLOT_NSG));
-            g.int("KB", @as(c_int, SLOT_KB));
             g.int("WINDOW", cint(shape.k));
         }
         return g;
@@ -2617,9 +2619,10 @@ const RelSlots = struct {
             self.args[19] = try self.rig.input(.float32, &.{cint(ns * HQS * SD)}, self.gate);
             self.args[20] = try self.rig.input(.int32, &.{11}, &sizes);
         } else {
-            var ks_f: [8]f64 = undefined;
+            var ks_f: [9]f64 = undefined;
             for (0..ns) |i| ks_f[i] = @floatFromInt(self.keys(shape, i));
-            self.args[19] = try self.rig.input(.int32, &.{cint(ns)}, ks_f[0..ns]);
+            ks_f[ns] = @floatFromInt(self.kpsOf(shape));
+            self.args[19] = try self.rig.input(.int32, &.{cint(ns + 1)}, ks_f[0 .. ns + 1]);
             self.args[20] = try self.rig.scalar(@floatCast(self.scale));
         }
         return true;

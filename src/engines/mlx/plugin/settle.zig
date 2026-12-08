@@ -82,11 +82,13 @@ pub fn defersHost(xfm: *const Transformer) bool {
     return b.table.forward_settle != null;
 }
 
-/// The slot is gone: the plugin frees what it keeps for it.
+/// The slot is gone: the plugin frees what it keeps for it unless `Bound.seqs` retained it for `adoptFor`.
 pub fn release(xfm: *Transformer, ctx: *ForwardCtx) void {
     const b = xfm.plugin orelse return;
     if (ctx.plugin_slot == 0) return;
-    if (b.table.release_slot) |f| f(b.model, ctx.plugin_slot);
+    if (!b.isRetainedSlot(ctx.plugin_slot)) {
+        if (b.table.release_slot) |f| f(b.model, ctx.plugin_slot);
+    }
     ctx.plugin_slot = 0;
 }
 
