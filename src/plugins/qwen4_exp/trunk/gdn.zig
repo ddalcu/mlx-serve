@@ -231,7 +231,7 @@ pub fn gatedDeltaNetProjected(
 
     // Other packs, plain decode: prework + recurrence in one dispatch, then
     // the norm-gate epilogue.
-    if (batch == 1 and seq_len == 1 and projected == null and
+    if (batch >= 1 and batch <= 16 and seq_len == 1 and projected == null and
         !self.spec_capture_ssm and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and gdnDecodeRecurEnabled())
     fast: {
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
@@ -252,7 +252,7 @@ pub fn gatedDeltaNetProjected(
             .signs = .{ .ctx = null },
         }, self.s)) orelse break :fast;
         defer _ = mlx.mlx_array_free(r.y);
-        const flat = (try gdnNormGateFused(self.s, r.y, z_proj, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, 1, 1)) orelse {
+        const flat = (try gdnNormGateFused(self.s, r.y, z_proj, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, batch, 1)) orelse {
             _ = mlx.mlx_array_free(r.conv_state);
             _ = mlx.mlx_array_free(r.ssm_state);
             break :fast;
@@ -272,7 +272,7 @@ pub fn gatedDeltaNetProjected(
     // MTP verify rows (spec capture, 2 <= S <= 8): the same kernel over S
     // tokens with the per-step state capture rollback reads, then the norm-gate.
     // A grouped verify's `projected` slices ride it too, or its rows round unlike a solo verify's.
-    if (batch == 1 and seq_len >= 1 and seq_len <= gdn_decode.MAX_SEQ and
+    if (batch >= 1 and batch <= 16 and seq_len >= 1 and seq_len <= gdn_decode.MAX_SEQ and
         self.spec_capture_ssm and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and gdnDecodeRecurEnabled())
     fast: {
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
