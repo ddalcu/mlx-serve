@@ -255,4 +255,31 @@ extension TerminalSessionListTests {
         XCTAssertNil(m.session(b)?.groupId)
         XCTAssertNil(m.session(b)?.position)
     }
+
+    func testSuspendMovesActiveSessionToSuspendedWithResumeAndTracksActiveSandboxCount() {
+        var m = TerminalSessionList()
+        let sb = m.addPreparing(label: "pi", agentId: "pi", workspace: "/a", kind: .sandbox)
+        let host = m.addPreparing(label: "claude", agentId: "claude", workspace: "/b", kind: .host)
+        m.markLive(sb)
+        m.markLive(host)
+        m.setInOwnWindow(sb, true)
+        XCTAssertTrue(m.hasActiveSandboxSession)
+
+        XCTAssertTrue(m.suspend(sb))
+        XCTAssertEqual(m.session(sb)?.phase, .suspended)
+        XCTAssertEqual(m.session(sb)?.resumes, true)
+        XCTAssertEqual(m.session(sb)?.isInOwnWindow, false)
+        XCTAssertFalse(m.closeNeedsConfirmation(sb))
+        XCTAssertFalse(m.hasActiveSandboxSession, "host sessions do not keep the VM alive")
+        XCTAssertFalse(m.suspend(sb), "already suspended")
+
+        // Resuming starts in place back to .preparing.
+        XCTAssertTrue(m.retry(sb))
+        XCTAssertEqual(m.session(sb)?.phase, .preparing)
+        XCTAssertTrue(m.hasActiveSandboxSession)
+
+        // Exited/failed sessions cannot be suspended.
+        m.markExited(host, exitCode: 0)
+        XCTAssertFalse(m.suspend(host))
+    }
 }

@@ -177,6 +177,21 @@ struct TerminalSessionList: Equatable, Decodable {
         sessions.removeAll { $0.id == id }
     }
 
+    /// Move an active session to `.suspended` (keeping the row and `resumes = true`)
+    /// so the VM can be stopped to free memory and the user can resume later.
+    @discardableResult
+    mutating func suspend(_ id: UUID) -> Bool {
+        guard let i = sessions.firstIndex(where: { $0.id == id }), sessions[i].isActive else { return false }
+        sessions[i].phase = .suspended
+        sessions[i].resumes = true
+        sessions[i].isInOwnWindow = false
+        return true
+    }
+
+    var hasActiveSandboxSession: Bool {
+        sessions.contains { $0.kind == .sandbox && $0.isActive }
+    }
+
     func displayName(_ id: UUID) -> String { session(id)?.displayName ?? "" }
 
     /// The newest preparing/live session for an agent label.

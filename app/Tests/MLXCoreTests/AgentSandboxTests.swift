@@ -217,6 +217,29 @@ final class AgentSandboxTests: XCTestCase {
         wait(for: [shutdownRan], timeout: 5)
     }
 
+    func testTeardownIfUnpinnedSkipsWhilePinnedAndShutsDownWhenEmpty() {
+        let sandbox = AgentSandbox.shared
+        sandbox._testInstallGuest(VzGuest())
+        sandbox.pinCliSession(label: "pi")
+        defer {
+            sandbox.unpinCliSession(label: "pi")
+            sandbox.teardown()
+        }
+
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            XCTFail("must not tear down the guest while a CLI session pin is held")
+        })
+        XCTAssertTrue(sandbox._testHasGuest)
+
+        sandbox.unpinCliSession(label: "pi")
+        let shutdownRan = expectation(description: "teardown ran once unpinned")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            shutdownRan.fulfill()
+        })
+        XCTAssertFalse(sandbox._testHasGuest)
+        wait(for: [shutdownRan], timeout: 5)
+    }
+
     // MARK: re-pull must not delete the rootfs under a still-stopping VM
 
     func testRepullStopsTheGuestBeforeDeletingTheImageCache() {

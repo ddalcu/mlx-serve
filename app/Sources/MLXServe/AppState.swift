@@ -515,6 +515,14 @@ class AppState: ObservableObject {
         if chatWorkspace == .terminal(id) { showConversation() }
     }
 
+    /// Stop a live terminal session (freeing the VM when no sandbox session
+    /// remains active) while keeping the row so the user can resume it later.
+    func suspendTerminal(_ id: UUID) {
+        terminals.suspend(id)
+        pendingTerminalClose = nil
+        if chatWorkspace == .terminal(id) { showConversation() }
+    }
+
     /// Show the Agents pane. The standalone Agents window still exists for the
     /// composer's "Edit Agent…" deep link; this is the sidebar's route.
     func showAgents() {

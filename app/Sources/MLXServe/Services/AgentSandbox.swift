@@ -227,12 +227,26 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         DispatchQueue.global(qos: .utility).async { shutdownBlocking(g) }
     }
 
+    /// Free the guest VM when no terminal CLI session holds a pin (`cliPins`).
+    func teardownIfUnpinned() {
+        teardownIfUnpinned(shutdownBlocking: { $0.shutdown() })
+    }
+
+    func teardownIfUnpinned(shutdownBlocking: @escaping (VzGuest) -> Void) {
+        guard let g = detachGuest(onlyIfUnpinned: true) else { return }
+        DispatchQueue.global(qos: .utility).async { shutdownBlocking(g) }
+    }
+
     /// Detach the live guest + forwarders SYNCHRONOUSLY (UI state and a fresh
     /// `ensureBooted` are correct at once) and return the detached guest —
     /// the caller decides how its blocking stop runs (fire-and-forget for
     /// teardown; strictly BEFORE any rootfs delete for re-pull/reset).
-    private func detachGuest() -> VzGuest? {
+    private func detachGuest(onlyIfUnpinned: Bool = false) -> VzGuest? {
         bootLock.lock()
+        if onlyIfUnpinned && !cliPins.isEmpty {
+            bootLock.unlock()
+            return nil
+        }
         let g = guest
         let fwd = forwarder
         let sfwd = sshForwarder
