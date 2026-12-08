@@ -734,7 +734,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         let raw = ContextCompaction.transcript(source)
         let digest = ContextCompaction.fingerprint(raw)
         let marker = try await ContextCompactionRunner.summarize(source: source, boundary: plan.boundary,
-            api: api, port: server.port, model: requestModelId(config), context: context)
+            api: api, port: server.port, model: requestModelId(config), context: context, manual: manual)
         let index = try checkedSessionIndex(sessionId, digest: digest)
         let messages = appState.chatSessions[index].messages
         let insertion: Int

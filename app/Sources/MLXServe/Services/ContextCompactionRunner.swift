@@ -53,7 +53,7 @@ enum ContextCompactionRunner {
     }
 
     static func summarize(source: [ChatMessage], boundary: Int, api: APIClient,
-                          port: UInt16, model: String?, context: Int) async throws -> ChatMessage {
+                          port: UInt16, model: String?, context: Int, manual: Bool = false) async throws -> ChatMessage {
         let raw = ContextCompaction.transcript(source)
         let coveredIDs = Set(raw.prefix(boundary + 1).map(\.id))
         // Reuse an earlier valid checkpoint, but include only the newly covered
@@ -75,30 +75,41 @@ enum ContextCompactionRunner {
             chunk += part; bytes += part.utf8.count
         }
         if !chunk.isEmpty { chunks.append(chunk) }
-        var summary = ""
-        for (index, chunk) in chunks.enumerated() {
+        func summarizePart(_ part: Substring, index: Int, prior: String, splitsLeft: Int) async throws -> String {
             try Task.checkCancellation()
             let messages: [[String: Any]] = [
                 ["role": "system", "content": ContextCompaction.summaryInstruction],
-                ["role": "user", "content": "Prior handoff:\n\(summary)\n\nConversation data chunk \(index + 1)/\(chunks.count):\n\(chunk)"]
+                ["role": "user", "content": "Prior handoff:\n\(prior)\n\nConversation data chunk \(index + 1)/\(chunks.count):\n\(part)"]
             ]
-            var next = "", cut = false, finished = false
+            var next = "", finished = false
+            var cut: TruncationNotice.Cause?
             for try await event in api.streamChat(port: port, messages: messages,
                 maxTokens: min(4096, context / 4), temperature: 0,
-                enableThinking: false, modelId: model) {
+                enableThinking: false, defaults: .init(includeThinkingFlag: manual), modelId: model) {
                 try Task.checkCancellation()
                 switch event {
                 case .content(let delta): next += delta
-                case .truncated: cut = true
+                case .truncated(let cause): cut = cause
                 case .done: finished = true
                 default: break
                 }
             }
             try Task.checkCancellation()
-            if cut { throw ContextCompaction.Failure.truncatedSummary }
+            if let cut {
+                guard cut == .maxTokens, splitsLeft > 0 else { throw ContextCompaction.Failure.truncatedSummary }
+                let middle = part.index(part.startIndex, offsetBy: part.count / 2)
+                guard middle > part.startIndex else { throw ContextCompaction.Failure.truncatedSummary }
+                let left = try await summarizePart(part[..<middle], index: index, prior: prior, splitsLeft: splitsLeft - 1)
+                return try await summarizePart(part[middle...], index: index, prior: left, splitsLeft: splitsLeft - 1)
+            }
             guard finished, !next.contains("[Server Error:") else { throw ContextCompaction.Failure.incompleteSummary }
-            summary = next.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = next.trimmingCharacters(in: .whitespacesAndNewlines)
             if summary.isEmpty { throw ContextCompaction.Failure.emptySummary }
+            return summary
+        }
+        var summary = ""
+        for (index, chunk) in chunks.enumerated() {
+            summary = try await summarizePart(chunk[...], index: index, prior: summary, splitsLeft: manual ? 4 : 0)
         }
         return ContextCompaction.checkpoint(summary: summary, source: source, boundary: boundary)
     }

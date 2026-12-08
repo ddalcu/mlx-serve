@@ -657,6 +657,7 @@ class APIClient {
         var enablePLD: Bool? = nil
         var enableDrafter: Bool? = nil
         var inheritGeneration = false
+        var includeThinkingFlag = false
         var temperatureOverride: Double? = nil
         var maxTokensOverride: Int? = nil
 
@@ -671,7 +672,7 @@ class APIClient {
                 body["top_p"] = topP ?? 0.95
                 if maxTokens > 0 { body["max_tokens"] = maxTokens }
             }
-            if inheritGeneration || enableThinking { body["enable_thinking"] = enableThinking }
+            if inheritGeneration || includeThinkingFlag || enableThinking { body["enable_thinking"] = enableThinking }
             body["reasoning_effort"] = effort
             body["top_k"] = topK
             body["repeat_penalty"] = repeatPenalty

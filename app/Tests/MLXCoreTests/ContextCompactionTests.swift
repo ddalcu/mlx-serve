@@ -40,7 +40,7 @@ struct ContextCompactionTests {
         var requests = 0
         api.onSummary = { requests += 1 }
         for pass in 0..<3 {
-            api.summaryEvents = pass == 0 ? [.truncated(.maxTokens), .done] : [.content("saved facts"), .done]
+            api.summaryEvents = pass == 0 ? [.truncated(.repetitionLoop), .done] : [.content("saved facts"), .done]
             state.chatEngine.compact(sessionId: chat.id, config: config, api: api)
             while state.chatEngine.activeTurnSessionIds.contains(chat.id) { await Task.yield() }
             let saved = try #require(state.chatSessions.first { $0.id == chat.id })
@@ -80,6 +80,7 @@ struct ContextCompactionTests {
         var countFails = false
         var onSummary: (() -> Void)?
         var summaryEvents: [SSEEvent]?
+        var summaryRequests: [[String: Any]] = []
         override func contextTokenCount(port: UInt16, text: String) async throws -> Int {
             inputs.append(text)
             onCount?()
@@ -91,6 +92,14 @@ struct ContextCompactionTests {
             tools: [[String: Any]]? = nil, toolsJSON: String? = nil, defaults: RequestDefaults = .none,
             retryPolicy: RetryPolicy = .default, modelId: String? = nil,
             continueFinalMessage: Bool = false) -> AsyncThrowingStream<SSEEvent, Error> {
+            do {
+                let data = try APIClient.chatRequestBody(messages: messages, maxTokens: maxTokens,
+                    temperature: temperature, enableThinking: enableThinking, reasoningEffort: reasoningEffort,
+                    defaults: defaults, modelId: modelId)
+                summaryRequests.append(try #require(JSONSerialization.jsonObject(with: data) as? [String: Any]))
+            } catch {
+                return AsyncThrowingStream { $0.finish(throwing: error) }
+            }
             onSummary?()
             if let summaryEvents {
                 return AsyncThrowingStream { continuation in
@@ -99,6 +108,51 @@ struct ContextCompactionTests {
                 }
             }
             return AsyncThrowingStream { $0.finish(throwing: URLError(.networkConnectionLost)) }
+        }
+    }
+
+    @Test func manualCompactionRetriesOnlyTheCutInputInOrder() async throws {
+        let source = [ChatMessage(role: .user, content: String(repeating: "가🌈z", count: 230))]
+        let original = ContextCompaction.summaryText(source)
+        let api = CountingStub()
+        let replies = ["first", "discard me", "left", "right"]
+        api.onSummary = {
+            let i = api.summaryRequests.count - 1
+            api.summaryEvents = [.content(replies[min(i, 3)])] + (i == 1 ? [.truncated(.maxTokens)] : []) + [.done]
+        }
+        let marker = try await ContextCompactionRunner.summarize(source: source, boundary: 0,
+            api: api, port: 1, model: "fixture", context: 3072, manual: true)
+        let requests = api.summaryRequests
+        try #require(requests.count == 4)
+        let parts = try requests.map { body in
+            #expect(body["enable_thinking"] as? Bool == false)
+            #expect(body["max_tokens"] as? Int == 768)
+            #expect(body["model"] as? String == "fixture")
+            let messages = try #require(body["messages"] as? [[String: String]])
+            let fields = try #require(messages.last?["content"]).components(separatedBy: ":\n")
+            try #require(fields.count == 3)
+            return fields
+        }
+        #expect(parts.map { $0[1].components(separatedBy: "\n\n").first ?? "" } == ["", "first", "first", "left"])
+        let inputs = try parts.map { try #require($0.last) }
+        #expect(inputs[0] + inputs[1] == original)
+        #expect(!inputs[2].isEmpty && !inputs[3].isEmpty)
+        #expect(inputs[2] + inputs[3] == inputs[1])
+        #expect(marker.content == "right")
+    }
+
+    @Test func repeatedManualTruncationStopsWithoutACheckpoint() async throws {
+        let api = CountingStub()
+        api.summaryEvents = [.content("partial"), .truncated(.maxTokens), .done]
+        let source = [ChatMessage(role: .user, content: String(repeating: "가", count: 1500))]
+        for manual in [false, true] {
+            api.summaryRequests = []
+            await #expect(throws: ContextCompaction.Failure.truncatedSummary) {
+                _ = try await ContextCompactionRunner.summarize(source: source, boundary: 0,
+                    api: api, port: 1, model: nil, context: 32768, manual: manual)
+            }
+            #expect(api.summaryRequests.count == (manual ? 5 : 1))
+            #expect(api.summaryRequests.allSatisfy { ($0["enable_thinking"] as? Bool) == (manual ? false : nil) })
         }
     }
 
