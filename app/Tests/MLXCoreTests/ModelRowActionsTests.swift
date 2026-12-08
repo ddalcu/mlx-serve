@@ -129,7 +129,8 @@ final class ModelRowActionsTests: XCTestCase {
             .appendingPathComponent("Sources/MLXServe/Views/ModelBrowserView.swift")
         let text = try String(contentsOf: src, encoding: .utf8)
         for needle in ["activateFileViewerSelecting", ".contextMenu", "ModelRowActions.showsLock",
-                       "ModelRowActions.showsTrash", "systemName: \"folder\"", "systemName: \"lock\"",
+                       "ModelRowActions.showsTrash", "ModelRowActions.useKind",
+                       "systemName: \"folder\"", "systemName: \"lock\"",
                        "Model Settings\\u{2026}", "ModelSettingsSheet("] {
             XCTAssertTrue(text.contains(needle), "the row never wires \(needle)")
         }
@@ -160,5 +161,33 @@ final class ModelRowActionsTests: XCTestCase {
             .modelDetails(card),
             .copyModelId("mlx-community/Qwen3-4B-4bit")
         ])
+    }
+
+    /// Downloading or broken rows cannot be used, so Use is hidden for every
+    /// kind (chat, decision, media) instead of squeezing the progress bar.
+    func testUseKindIsNilWhileDownloadingOrBroken() {
+        var chat = model(source: .mlxServe)
+        XCTAssertEqual(ModelRowActions.useKind(for: chat, rows: []), .chat)
+        chat.isDownloading = true
+        XCTAssertNil(ModelRowActions.useKind(for: chat, rows: []))
+
+        var media = LocalModel(id: "mlxServe:org/tts", name: "org/tts", path: "/tmp/root/org/tts",
+                               sizeFormatted: "2.0 GB", modelType: "qwen3_tts", source: .mlxServe, kind: .base)
+        XCTAssertEqual(ModelRowActions.useKind(for: media, rows: []), .media(.voice))
+        media.isDownloading = true
+        XCTAssertNil(ModelRowActions.useKind(for: media, rows: []))
+        media.isDownloading = false
+        media.defect = .interruptedDownload
+        XCTAssertNil(ModelRowActions.useKind(for: media, rows: []))
+
+        var decision = LocalModel(id: "mlxServe:org/d1", name: "org/d1", path: "/tmp/root/org/d1",
+                                  sizeFormatted: "1.0 GB", modelType: "qwen3", source: .mlxServe,
+                                  kind: .base, servedModality: "decisions")
+        XCTAssertEqual(ModelRowActions.useKind(for: decision, rows: []), .decision)
+        decision.isDownloading = true
+        XCTAssertNil(ModelRowActions.useKind(for: decision, rows: []))
+        decision.isDownloading = false
+        decision.defect = .missingShards
+        XCTAssertNil(ModelRowActions.useKind(for: decision, rows: []))
     }
 }

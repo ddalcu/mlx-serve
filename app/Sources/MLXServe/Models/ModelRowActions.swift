@@ -21,6 +21,25 @@ import Foundation
 /// * **Right-click** — the same actions, where people look for them.
 enum ModelRowActions {
 
+    /// Which "Use" action a My Models row offers. Downloading or broken folders
+    /// cannot be loaded, so they hide Use (keeping the progress bar and transfer
+    /// controls from being squeezed inside `localActionsWidth`).
+    enum UseKind: Equatable {
+        case chat
+        case decision
+        case media(MediaModality)
+    }
+
+    static func useKind(for model: LocalModel, rows: [ModelInfo]) -> UseKind? {
+        if model.isChatPickable { return .chat }
+        guard model.defect == nil, !model.isDownloading else { return nil }
+        if model.isDecisionPack { return .decision }
+        if let modality = MediaModality.of(modelType: model.mediaModelType, path: model.path, rows: rows) {
+            return .media(modality)
+        }
+        return nil
+    }
+
     /// True when the trash is offered right now. A broken folder never needs
     /// unlocking: it is junk, not somebody's model (see `ModelDefect`).
     static func showsTrash(_ model: LocalModel, unlocked: Bool) -> Bool {
