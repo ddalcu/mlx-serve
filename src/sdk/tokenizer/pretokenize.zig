@@ -12,14 +12,24 @@ pub fn isolatedRunsPreTokenize(allocator: std.mem.Allocator, text: []const u8, s
     var start: usize = 0;
     var prev: u2 = 0;
     var i: usize = 0;
-    while (decodeCodepoint(text, i)) |c| : (i += c.len) {
-        const cjk = (c.cp >= 0x4E00 and c.cp <= 0x9FA5) or (c.cp >= 0x3040 and c.cp <= 0x30FF);
-        const kind: u2 = if (runs.digits and isDigit(c.cp)) 1 else if (runs.cjk and cjk) 2 else 0;
+    while (i < text.len) {
+        const b = text[i];
+        var kind: u2 = 0;
+        var step: usize = 1;
+        if (b < 0x80) {
+            if (runs.digits and ascii_class[b].num) kind = 1;
+        } else {
+            const c = decodeCodepoint(text, i) orelse break;
+            const cjk = (c.cp >= 0x4E00 and c.cp <= 0x9FA5) or (c.cp >= 0x3040 and c.cp <= 0x30FF);
+            kind = if (runs.digits and isDigit(c.cp)) 1 else if (runs.cjk and cjk) 2 else 0;
+            step = c.len;
+        }
         if (kind != prev and i > start) {
             try styledPreTokenize(allocator, text[start..i], style, digit_group, words);
             start = i;
         }
         prev = kind;
+        i += step;
     }
     if (start < text.len) try styledPreTokenize(allocator, text[start..], style, digit_group, words);
 }
@@ -98,18 +108,15 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
         }
 
         // ── Pattern 3: `\p{N}` or `\p{N}{1,3}` — up to digit_group digits ──
-        if (decodeCodepoint(text, i)) |cp_info| {
-            if (isDigit(cp_info.cp)) {
-                i += cp_info.len;
-                var taken: u8 = 1;
-                while (taken < digit_group) : (taken += 1) {
-                    const next = decodeCodepoint(text, i) orelse break;
-                    if (!isDigit(next.cp)) break;
-                    i += next.len;
-                }
-                try words.append(allocator, try allocator.dupe(u8, text[start..i]));
-                continue;
+        if (numAt(text, i)) {
+            i += cpLenAt(text, i);
+            var taken: u8 = 1;
+            while (taken < digit_group) : (taken += 1) {
+                if (i >= text.len or !numAt(text, i)) break;
+                i += cpLenAt(text, i);
             }
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
         }
 
         // ── Pattern 4: ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*` ──
@@ -182,18 +189,15 @@ pub fn llama3PreTokenize(allocator: std.mem.Allocator, text: []const u8, strict_
         }
 
         // ── Branch 3: `\p{N}{1,3}` ──
-        if (decodeCodepoint(text, i)) |cp_info| {
-            if (isDigit(cp_info.cp)) {
-                i += cp_info.len;
-                var taken: u8 = 1;
-                while (taken < 3) : (taken += 1) {
-                    const next = decodeCodepoint(text, i) orelse break;
-                    if (!isDigit(next.cp)) break;
-                    i += next.len;
-                }
-                try words.append(allocator, try allocator.dupe(u8, text[start..i]));
-                continue;
+        if (numAt(text, i)) {
+            i += cpLenAt(text, i);
+            var taken: u8 = 1;
+            while (taken < 3) : (taken += 1) {
+                if (i >= text.len or !numAt(text, i)) break;
+                i += cpLenAt(text, i);
             }
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
         }
 
         // ── Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*` (marks ride with punct,
@@ -271,26 +275,20 @@ fn llama3LowerClass(cp: u21) bool {
 
 /// Branches 1+2 of the llama3 grammar. Returns the match end or null.
 fn llama3MatchWord(text: []const u8, start: usize) ?usize {
+    if (start >= text.len) return null;
     var i = start;
-    const first = decodeCodepoint(text, i) orelse return null;
+    const b0 = text[i];
     // Optional single char that's NOT \r/\n/letter/digit (space and marks OK).
-    if (!isLetter(first.cp) and !isDigit(first.cp) and first.cp != '\r' and first.cp != '\n') {
+    if (!letterAt(text, i) and !numAt(text, i) and b0 != '\r' and b0 != '\n') {
         // Consume it only if letters actually follow (regex optionality).
-        const after = i + first.len;
-        const next = decodeCodepoint(text, after) orelse return null;
-        if (!llama3UpperClass(next.cp) and !llama3LowerClass(next.cp)) return null;
+        const after = i + cpLenAt(text, i);
+        if (after >= text.len or !wordAt(text, after)) return null;
         i = after;
     }
     const word_start = i;
     // Greedy upper-run, then greedy lower-run; ≥1 letter total.
-    while (decodeCodepoint(text, i)) |c| {
-        if (!llama3UpperClass(c.cp)) break;
-        i += c.len;
-    }
-    while (decodeCodepoint(text, i)) |c| {
-        if (!llama3LowerClass(c.cp)) break;
-        i += c.len;
-    }
+    i = scanRunEnd(.upper, text, i);
+    i = scanRunEnd(.lower, text, i);
     if (i == word_start) return null;
     // Optional (?i) contraction suffix.
     if (i < text.len and text[i] == '\'' and i + 1 < text.len) {
@@ -315,15 +313,9 @@ fn llama3MatchPunct(text: []const u8, start: usize, strict: bool) ?usize {
     if (text[start] == ' ') p_start = start + 1;
 
     if (p_start >= text.len) return null;
-    const first_cp = decodeCodepoint(text, p_start) orelse return null;
-    if (!isPunctClass(first_cp.cp, strict)) return null;
+    if (!punctAt(text, p_start, strict)) return null;
 
-    var i: usize = p_start + first_cp.len;
-    while (i < text.len) {
-        const c = decodeCodepoint(text, i) orelse break;
-        if (!isPunctClass(c.cp, strict)) break;
-        i += c.len;
-    }
+    var i: usize = if (strict) scanRunEnd(.strict_punct, text, p_start + cpLenAt(text, p_start)) else scanRunEnd(.punct, text, p_start + cpLenAt(text, p_start));
     while (i < text.len and (text[i] == '\r' or text[i] == '\n' or (!strict and text[i] == '/'))) i += 1;
     return i;
 }
@@ -332,37 +324,18 @@ fn llama3MatchPunct(text: []const u8, start: usize, strict: bool) ?usize {
 /// match, or null if no letters at the right place.
 fn matchOptionalNonLnnAndLetters(text: []const u8, start: usize) ?usize {
     if (start >= text.len) return null;
-    const cp_start = decodeCodepoint(text, start) orelse return null;
+    const b0 = text[start];
 
-    // Try with the optional non-LNN char consumed.
-    if (!isLetter(cp_start.cp) and !isDigit(cp_start.cp) and
-        cp_start.cp != '\r' and cp_start.cp != '\n')
-    {
-        const after_opt = start + cp_start.len;
-        if (after_opt < text.len) {
-            const next_cp = decodeCodepoint(text, after_opt);
-            if (next_cp != null and isLetterOrMark(next_cp.?.cp)) {
-                var i: usize = after_opt + next_cp.?.len;
-                while (i < text.len) {
-                    const c = decodeCodepoint(text, i) orelse break;
-                    if (!isLetterOrMark(c.cp)) break;
-                    i += c.len;
-                }
-                return i;
-            }
+    // Try with the optional non-LNN char consumed: not letter, not digit, not CR/LF.
+    if (!letterAt(text, start) and !numAt(text, start) and b0 != '\r' and b0 != '\n') {
+        const after_opt = start + cpLenAt(text, start);
+        if (after_opt < text.len and wordAt(text, after_opt)) {
+            return scanRunEnd(.word, text, after_opt + cpLenAt(text, after_opt));
         }
     }
 
     // Try with 0-length optional: text[start] must itself be a letter/mark.
-    if (isLetterOrMark(cp_start.cp)) {
-        var i: usize = start + cp_start.len;
-        while (i < text.len) {
-            const c = decodeCodepoint(text, i) orelse break;
-            if (!isLetterOrMark(c.cp)) break;
-            i += c.len;
-        }
-        return i;
-    }
+    if (wordAt(text, start)) return scanRunEnd(.word, text, start + cpLenAt(text, start));
 
     return null;
 }
@@ -377,17 +350,10 @@ fn matchOptionalSpaceAndPunct(text: []const u8, start: usize) ?usize {
     if (text[start] == ' ') p_start = start + 1;
 
     if (p_start >= text.len) return null;
-    const first_cp = decodeCodepoint(text, p_start) orelse return null;
     // Must be NOT whitespace, NOT letter, NOT mark, NOT digit.
-    if (isWhitespaceCp(first_cp.cp) or isLetter(first_cp.cp) or
-        isMark(first_cp.cp) or isDigit(first_cp.cp)) return null;
+    if (wsAt(text, p_start) or wordAt(text, p_start) or numAt(text, p_start)) return null;
 
-    var i: usize = p_start + first_cp.len;
-    while (i < text.len) {
-        const c = decodeCodepoint(text, i) orelse break;
-        if (isWhitespaceCp(c.cp) or isLetter(c.cp) or isMark(c.cp) or isDigit(c.cp)) break;
-        i += c.len;
-    }
+    var i: usize = scanRunEnd(.punct, text, p_start + cpLenAt(text, p_start));
     // Optional trailing \r\n.
     while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
     return i;
@@ -399,9 +365,26 @@ fn matchOptionalSpaceAndPunct(text: []const u8, start: usize) ?usize {
 fn matchWhitespaceWithNewline(text: []const u8, start: usize) ?usize {
     var i: usize = start;
     var end: ?usize = null;
-    while (whitespaceLen(text, i)) |n| {
-        if (text[i] == '\r' or text[i] == '\n') end = i + 1;
-        i += n;
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        if (maskOf(v >= @as(Vec16, @splat(0x80))) != 0) break;
+        const ws = asciiWsMask(v);
+        const nl = maskOf(v == @as(Vec16, @splat('\r'))) | maskOf(v == @as(Vec16, @splat('\n')));
+        if (ws == 0xFFFF) {
+            if (nl != 0) end = i + (16 - @as(usize, @clz(nl)));
+            i += 16;
+            continue;
+        }
+        const run: usize = @ctz(~ws);
+        const prefix_mask: Mask16 = (@as(Mask16, 1) << @intCast(run)) - 1;
+        const nl_in_run = nl & prefix_mask;
+        if (nl_in_run != 0) end = i + (16 - @as(usize, @clz(nl_in_run)));
+        return end;
+    }
+    while (i < text.len and wsAt(text, i)) {
+        const b = text[i];
+        i += cpLenAt(text, i);
+        if (b == '\r' or b == '\n') end = i;
     }
     return end;
 }
@@ -411,16 +394,29 @@ fn matchWhitespaceWithNewline(text: []const u8, start: usize) ?usize {
 /// up by pattern 2/4 on the next iteration. Returns null if there's only
 /// one whitespace char and the next is \S (lookahead can't be satisfied).
 fn matchTrailingWhitespace(text: []const u8, start: usize) ?usize {
-    var end: usize = start;
+    if (start >= text.len or !wsAt(text, start)) return null;
+    var i: usize = start;
     var last: usize = start;
-    while (whitespaceLen(text, end)) |n| {
-        last = end;
-        end += n;
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        if (maskOf(v >= @as(Vec16, @splat(0x80))) != 0) break;
+        const ws = asciiWsMask(v);
+        if (ws == 0xFFFF) {
+            last = i + 15;
+            i += 16;
+            continue;
+        }
+        const run: usize = @ctz(~ws);
+        if (run > 0) last = i + run - 1;
+        return if (last > start) last else null;
     }
-    if (end == start) return null;
-    // text[start..end] is the maximal whitespace run starting at start.
-    if (end == text.len) return end; // end of input — lookahead trivially OK
-    // text[end] is non-whitespace (\S). Backtrack one whitespace char so
+    while (i < text.len and wsAt(text, i)) {
+        last = i;
+        i += cpLenAt(text, i);
+    }
+    // text[start..i] is the maximal whitespace run starting at start.
+    if (i == text.len) return i; // end of input — lookahead trivially OK
+    // text[i] is non-whitespace (\S). Backtrack one whitespace char so
     // the position-after-match lands on a whitespace char (lookahead OK).
     if (last > start) return last;
     return null;
@@ -428,9 +424,169 @@ fn matchTrailingWhitespace(text: []const u8, start: usize) ?usize {
 
 /// Pattern 7: `\s+`. Returns the end of the whitespace run, or null.
 fn matchWhitespaceRun(text: []const u8, start: usize) ?usize {
-    var end: usize = start;
-    while (whitespaceLen(text, end)) |n| end += n;
-    return if (end > start) end else null;
+    if (start >= text.len or !wsAt(text, start)) return null;
+    return scanRunEnd(.ws, text, start);
+}
+
+const Vec16 = @Vector(16, u8);
+/// 16-lane comparison mask (lane `k` is bit `k`); folded to `u16` before bitwise ops.
+const Mask16 = u16;
+
+inline fn maskOf(v: @Vector(16, bool)) Mask16 {
+    return @bitCast(v);
+}
+
+/// Per-byte ASCII classification matching the Unicode predicates for every `cp < 0x80`.
+const AsciiClass = packed struct(u8) {
+    word: bool = false,
+    ws: bool = false,
+    num: bool = false,
+    upper: bool = false,
+    lower: bool = false,
+    strict_punct: bool = false,
+    _pad: u2 = 0,
+};
+
+const ascii_class: [128]AsciiClass = blk: {
+    @setEvalBranchQuota(20000);
+    var t: [128]AsciiClass = @splat(.{});
+    for (0..128) |b| {
+        const upper = b >= 'A' and b <= 'Z';
+        const lower = b >= 'a' and b <= 'z';
+        const word = upper or lower;
+        const ws = (b >= 0x09 and b <= 0x0D) or b == ' ';
+        const num = b >= '0' and b <= '9';
+        t[b] = .{
+            .word = word,
+            .ws = ws,
+            .num = num,
+            .upper = upper,
+            .lower = lower,
+            .strict_punct = b >= '!' and b <= '~' and !word and !num,
+        };
+    }
+    break :blk t;
+};
+
+inline fn wordAt(text: []const u8, pos: usize) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].word;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return isLetterOrMark(c.cp);
+}
+
+inline fn letterAt(text: []const u8, pos: usize) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].word;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return isLetter(c.cp);
+}
+
+inline fn wsAt(text: []const u8, pos: usize) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].ws;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return isWhitespaceCp(c.cp);
+}
+
+inline fn numAt(text: []const u8, pos: usize) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].num;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return isDigit(c.cp);
+}
+
+inline fn llama3UpperAt(text: []const u8, pos: usize) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].upper;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return isLetterOrMark(c.cp);
+}
+
+inline fn llama3LowerAt(text: []const u8, pos: usize) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].lower;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return isLetterOrMark(c.cp);
+}
+
+inline fn punctAt(text: []const u8, pos: usize, strict: bool) bool {
+    const b = text[pos];
+    if (b < 0x80) {
+        if (strict) return ascii_class[b].strict_punct;
+        return !ascii_class[b].ws and !ascii_class[b].word and !ascii_class[b].num;
+    }
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return isPunctClass(c.cp, strict);
+}
+
+inline fn cpLenAt(text: []const u8, pos: usize) usize {
+    const b = text[pos];
+    if (b < 0x80) return 1;
+    return (decodeCodepoint(text, pos) orelse CpInfo{ .cp = b, .len = 1 }).len;
+}
+
+inline fn asciiUpperMask(v: Vec16) Mask16 {
+    return maskOf(v >= @as(Vec16, @splat('A'))) & maskOf(v <= @as(Vec16, @splat('Z')));
+}
+
+inline fn asciiLowerMask(v: Vec16) Mask16 {
+    return maskOf(v >= @as(Vec16, @splat('a'))) & maskOf(v <= @as(Vec16, @splat('z')));
+}
+
+inline fn asciiAlphaMask(v: Vec16) Mask16 {
+    return asciiLowerMask(v) | asciiUpperMask(v);
+}
+
+inline fn asciiDigitMask(v: Vec16) Mask16 {
+    return maskOf(v >= @as(Vec16, @splat('0'))) & maskOf(v <= @as(Vec16, @splat('9')));
+}
+
+inline fn asciiWsMask(v: Vec16) Mask16 {
+    const ctl_ws = maskOf(v >= @as(Vec16, @splat(0x09))) & maskOf(v <= @as(Vec16, @splat(0x0D)));
+    const sp = maskOf(v == @as(Vec16, @splat(' ')));
+    return ctl_ws | sp;
+}
+
+inline fn asciiPrintableMask(v: Vec16) Mask16 {
+    return maskOf(v >= @as(Vec16, @splat('!'))) & maskOf(v <= @as(Vec16, @splat('~')));
+}
+
+const RunKind = enum { word, ws, upper, lower, punct, strict_punct };
+
+/// End of a contiguous `kind` run starting at `start` (16-byte ASCII SIMD fast path).
+fn scanRunEnd(comptime kind: RunKind, text: []const u8, start: usize) usize {
+    var i = start;
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        if (maskOf(v >= @as(Vec16, @splat(0x80))) != 0) break;
+        const m: Mask16 = switch (kind) {
+            .word => asciiAlphaMask(v),
+            .ws => asciiWsMask(v),
+            .upper => asciiUpperMask(v),
+            .lower => asciiLowerMask(v),
+            .punct => ~(asciiWsMask(v) | asciiDigitMask(v) | asciiAlphaMask(v)),
+            .strict_punct => asciiPrintableMask(v) & ~(asciiDigitMask(v) | asciiAlphaMask(v)),
+        };
+        if (m == 0xFFFF) {
+            i += 16;
+            continue;
+        }
+        return i + @ctz(~m);
+    }
+    while (i < text.len) {
+        const match = switch (kind) {
+            .word => wordAt(text, i),
+            .ws => wsAt(text, i),
+            .upper => llama3UpperAt(text, i),
+            .lower => llama3LowerAt(text, i),
+            .punct => punctAt(text, i, false),
+            .strict_punct => punctAt(text, i, true),
+        };
+        if (!match) break;
+        i += cpLenAt(text, i);
+    }
+    return i;
 }
 
 /// `\s` in HF `tokenizers`' regex engine (Oniguruma) is Unicode White_Space:
@@ -440,12 +596,6 @@ pub fn isWhitespaceCp(cp: u21) bool {
         0x09...0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
         else => false,
     };
-}
-
-/// Byte length of the `\s` codepoint at `pos`, or null.
-fn whitespaceLen(text: []const u8, pos: usize) ?usize {
-    const c = decodeCodepoint(text, pos) orelse return null;
-    return if (isWhitespaceCp(c.cp)) c.len else null;
 }
 
 fn isLetterOrMark(cp: u21) bool {
@@ -462,9 +612,9 @@ const CpInfo = struct { cp: u21, len: usize };
 fn decodeCodepoint(text: []const u8, pos: usize) ?CpInfo {
     if (pos >= text.len) return null;
     const byte_len = std.unicode.utf8ByteSequenceLength(text[pos]) catch return CpInfo{ .cp = text[pos], .len = 1 };
-    const end = @min(pos + byte_len, text.len);
-    const cp = std.unicode.utf8Decode(text[pos..end]) catch return CpInfo{ .cp = text[pos], .len = 1 };
-    return CpInfo{ .cp = cp, .len = end - pos };
+    if (pos + byte_len > text.len) return CpInfo{ .cp = text[pos], .len = 1 };
+    const cp = std.unicode.utf8Decode(text[pos .. pos + byte_len]) catch return CpInfo{ .cp = text[pos], .len = 1 };
+    return CpInfo{ .cp = cp, .len = byte_len };
 }
 
 /// CJK Unified Ideographs, U+4E00..U+9FFF: the `'\u4e00' <= c <= '\u9fff'` test of most text frontends.
@@ -754,4 +904,78 @@ pub fn buildBytesToUnicode() [256]u21 {
         }
     }
     return table;
+}
+
+// ── tests ──
+
+test "pretokenize: ASCII table, 16-byte SIMD run scanners, and truncated UTF-8 bounds" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    // 1. ASCII table matches every scalar Unicode predicate on 0..127.
+    for (0..128) |b| {
+        const cp: u21 = @intCast(b);
+        try testing.expectEqual(isLetter(cp), ascii_class[b].word);
+        try testing.expectEqual(isLetterOrMark(cp), ascii_class[b].word);
+        try testing.expectEqual(isWhitespaceCp(cp), ascii_class[b].ws);
+        try testing.expectEqual(isDigit(cp), ascii_class[b].num);
+        try testing.expectEqual(llama3UpperClass(cp), ascii_class[b].upper);
+        try testing.expectEqual(llama3LowerClass(cp), ascii_class[b].lower);
+        try testing.expectEqual(isPunctClass(cp, true), ascii_class[b].strict_punct);
+        try testing.expectEqual(isPunctClass(cp, false), !ascii_class[b].ws and !ascii_class[b].word and !ascii_class[b].num);
+    }
+
+    // 2. Every SIMD RunKind matches a pure scalar codepoint scan across 16-byte boundaries and UTF-8.
+    const kinds = [_]RunKind{ .word, .ws, .upper, .lower, .punct, .strict_punct };
+    const fills = [_]u8{ 'a', 'Z', '!', ' ', '\t', 0x01 };
+    const tails = [_]u8{ 'a', 'Z', '!', ' ', '\n', '\'', '0', 0x00, 0x7f, 0xC3, 0xE4 };
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 49 }) |n| {
+        const buf = try a.alloc(u8, n);
+        defer a.free(buf);
+        for (fills) |fill| {
+            for (tails) |tail| {
+                @memset(buf, fill);
+                if (n > 0) buf[n - 1] = tail;
+                inline for (kinds) |k| {
+                    var want: usize = 0;
+                    while (decodeCodepoint(buf, want)) |c| {
+                        const ok = switch (k) {
+                            .word => isLetterOrMark(c.cp),
+                            .ws => isWhitespaceCp(c.cp),
+                            .upper => llama3UpperClass(c.cp),
+                            .lower => llama3LowerClass(c.cp),
+                            .punct => isPunctClass(c.cp, false),
+                            .strict_punct => isPunctClass(c.cp, true),
+                        };
+                        if (!ok) break;
+                        want += c.len;
+                    }
+                    try testing.expectEqual(want, scanRunEnd(k, buf, 0));
+                }
+            }
+        }
+    }
+
+    // 3. Truncated 2/3/4-byte UTF-8 sequences fall back to 1 byte without panicking in Debug.
+    for ([_][]const u8{ "\xC3", "\xE4\xB8", "\xF0\x9F\x98" }) |trunc| {
+        const c = decodeCodepoint(trunc, 0).?;
+        try testing.expectEqual(@as(usize, 1), c.len);
+        try testing.expectEqual(@as(u21, trunc[0]), c.cp);
+    }
+
+    // 4. End-to-end pre-tokenization straddling 16-byte runs across gpt2, llama3, cased, and isolated.
+    const sample = "aaaaaaaaaaaaaaaa's AAAAAAAAAAAAAAAA'RE !!!!!!!!!!!!!!!!\n                1234567890中";
+    for ([_]PretokStyle{ .gpt2, .llama3, .cased }) |style| {
+        var words: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (words.items) |w| a.free(w);
+            words.deinit(a);
+        }
+        try isolatedRunsPreTokenize(a, sample, style, 3, .{ .digits = true, .cjk = true }, &words);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(a);
+        for (words.items) |w| try joined.appendSlice(a, w);
+        try testing.expectEqualStrings(sample, joined.items);
+        try testing.expectEqualStrings(if (style == .gpt2) "aaaaaaaaaaaaaaaa" else "aaaaaaaaaaaaaaaa's", words.items[0]);
+    }
 }

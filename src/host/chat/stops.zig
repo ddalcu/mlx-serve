@@ -42,6 +42,7 @@ pub const StopStream = struct {
     flushed: bool = false,
 
     const Fed = struct { send: []u8, stop: ?[]const u8 };
+    pub const FedSlice = struct { send: []const u8, stop: ?[]const u8 };
 
     pub fn deinit(self: *StopStream, a: std.mem.Allocator) void {
         self.held.deinit(a);
@@ -51,18 +52,39 @@ pub const StopStream = struct {
         return self.held.items.len > 0 and !self.flushed;
     }
 
-    /// The held tail as one last token, once generation ended without a match.
-    pub fn takeHeld(self: *StopStream, a: std.mem.Allocator) ![]u8 {
+    /// Moves the held tail into caller-owned `out` (reusing its capacity), once generation ended without a match.
+    pub fn takeHeldInto(self: *StopStream, a: std.mem.Allocator, out: *std.ArrayList(u8)) ![]const u8 {
         self.flushed = true;
-        const out = try a.dupe(u8, self.held.items);
+        out.clearRetainingCapacity();
+        try out.appendSlice(a, self.held.items);
         self.held.clearRetainingCapacity();
-        return out;
+        return out.items;
     }
 
-    /// Appends `token` to `buf` (the text sent so far) and returns what may go out now: up to
-    /// a stop match (judged answer-only like `answerStopCut` when `answer_opened` is set), else
-    /// everything but a tail that could still begin a stop string. The caller owns `send`.
-    pub fn feed(self: *StopStream, a: std.mem.Allocator, buf: *std.ArrayList(u8), token: []const u8, stops: []const []const u8, answer_opened: ?bool) !Fed {
+    /// The held tail as one last token, once generation ended without a match.
+    pub fn takeHeld(self: *StopStream, a: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        _ = try self.takeHeldInto(a, &out);
+        return out.toOwnedSlice(a);
+    }
+
+    /// Reusable-buffer counterpart to `feed`: writes the bytes safe to deliver into `out` (reusing its capacity).
+    /// Returned `send` borrows `out` until the next `out` mutation (or borrows `token` when no stops are active).
+    pub fn feedInto(
+        self: *StopStream,
+        a: std.mem.Allocator,
+        buf: *std.ArrayList(u8),
+        token: []const u8,
+        stops: []const []const u8,
+        answer_opened: ?bool,
+        out: *std.ArrayList(u8),
+    ) !FedSlice {
+        out.clearRetainingCapacity();
+        if (stops.len == 0 and self.held.items.len == 0) {
+            try buf.appendSlice(a, token);
+            return .{ .send = token, .stop = null };
+        }
         const sent = buf.items.len;
         try buf.appendSlice(a, self.held.items);
         self.held.clearRetainingCapacity();
@@ -76,9 +98,22 @@ pub const StopStream = struct {
             end -= stopPrefixTail(buf.items, fresh, stops);
             try self.held.appendSlice(a, buf.items[end..]);
         }
-        const send = try a.dupe(u8, buf.items[sent..end]);
+        try out.appendSlice(a, buf.items[sent..end]);
         buf.shrinkRetainingCapacity(end);
-        return .{ .send = send, .stop = if (cut) |c| c.matched else null };
+        return .{ .send = out.items, .stop = if (cut) |c| c.matched else null };
+    }
+
+    /// Appends `token` to `buf` (the text sent so far) and returns what may go out now: up to
+    /// a stop match (judged answer-only like `answerStopCut` when `answer_opened` is set), else
+    /// everything but a tail that could still begin a stop string. The caller owns `send`.
+    pub fn feed(self: *StopStream, a: std.mem.Allocator, buf: *std.ArrayList(u8), token: []const u8, stops: []const []const u8, answer_opened: ?bool) !Fed {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        const fed = try self.feedInto(a, buf, token, stops, answer_opened, &out);
+        if (out.items.len == 0 and fed.send.len > 0) {
+            return .{ .send = try a.dupe(u8, fed.send), .stop = fed.stop };
+        }
+        return .{ .send = try out.toOwnedSlice(a), .stop = fed.stop };
     }
 };
 
@@ -204,4 +239,69 @@ test "a stop string matches the answer, never the reasoning" {
     try t.expectEqual("</think>\nIn ".len, cut.token_keep);
     // No thought at all: the whole output is the answer.
     try t.expectEqual(@as(usize, 3), answerStopCut("in the", 6, &stops, false).?.index);
+}
+
+test "StopStream.feedInto and takeHeldInto: bit-exact parity with feed/takeHeld and O(1) scratch allocations" {
+    const a = std.testing.allocator;
+    const Case = struct { text: []const u8, stop: []const u8, want: []const u8, stopped: bool };
+    const cases = [_]Case{
+        .{ .text = "9, 10, 11, 12, 13", .stop = ", 12", .want = "9, 10, 11", .stopped = true },
+        .{ .text = "28, 29, 30", .stop = ", 30x", .want = "28, 29, 30", .stopped = false },
+        .{ .text = "a, b, a", .stop = "a, c", .want = "a, b, a", .stopped = false },
+    };
+    for (cases) |c| {
+        const stops = [_][]const u8{c.stop};
+        for (0..c.text.len + 1) |i| for (i..c.text.len + 1) |j| {
+            var ss: StopStream = .{};
+            defer ss.deinit(a);
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(a);
+            var scratch: std.ArrayList(u8) = .empty;
+            defer scratch.deinit(a);
+            var held_scratch: std.ArrayList(u8) = .empty;
+            defer held_scratch.deinit(a);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(a);
+
+            var stopped = false;
+            for ([_][]const u8{ c.text[0..i], c.text[i..j], c.text[j..] }) |token| {
+                const fed = try ss.feedInto(a, &buf, token, &stops, null, &scratch);
+                try out.appendSlice(a, fed.send);
+                if (fed.stop != null) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if (!stopped and ss.holding()) {
+                const tail = try ss.takeHeldInto(a, &held_scratch);
+                const fed = try ss.feedInto(a, &buf, tail, &stops, null, &scratch);
+                try out.appendSlice(a, fed.send);
+            }
+            try std.testing.expectEqualStrings(c.want, out.items);
+            try std.testing.expectEqual(c.stopped, stopped);
+        };
+    }
+
+    // Zero-copy fast path with no stops, and zero steady-state allocations with active stops once warmed.
+    {
+        var ss: StopStream = .{};
+        defer ss.deinit(a);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.ensureTotalCapacity(a, 1024);
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(a);
+        const tok = "hello UTF-8 \xF0\x9F\x8E\x89";
+        const fast = try ss.feedInto(std.testing.failing_allocator, &buf, tok, &.{}, null, &scratch);
+        try std.testing.expectEqual(tok.ptr, fast.send.ptr);
+        try std.testing.expectEqual(@as(usize, 0), scratch.capacity);
+
+        try scratch.ensureTotalCapacity(a, 64);
+        try ss.held.ensureTotalCapacity(a, 64);
+        const stops = [_][]const u8{ "STOP", "\n\nUser:" };
+        for ([_][]const u8{ "abc", "ST", "X", "def", "\n\n", "No" }) |frag| {
+            const fed = try ss.feedInto(std.testing.failing_allocator, &buf, frag, &stops, null, &scratch);
+            try std.testing.expectEqual(@as(?[]const u8, null), fed.stop);
+        }
+    }
 }
