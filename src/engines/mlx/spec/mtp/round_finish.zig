@@ -5,6 +5,7 @@ const transformer_mod = @import("../../transformer.zig");
 const log = @import("../../../../sdk/util/log.zig");
 const io_util = @import("../../../../sdk/util/io_util.zig");
 const group_planner = @import("../mtp_group_planner.zig");
+const mtp_acceptance = @import("../../../../sdk/spec/mtp_acceptance.zig");
 const Transformer = transformer_mod.Transformer;
 const chain_mod = @import("chain.zig");
 const DrafterStepResult = @import("../drafter.zig").DrafterStepResult;
@@ -342,10 +343,14 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         c.deinit(allocator);
         self.mtp_cache.?.truncate(mtp_off0, s) catch {};
     };
-    if (mtpLazyPredraftAllowedFor(self.mtpLazyGate(st, !stochastic, group_argmax or prepared))) {
+    const stochastic_lazy_ok = stochastic and corr_batch.ctx != null and accept_defer_vec.ctx == null and self.acceptPrefixFor(chain.lookup) == mtp_acceptance.exactPrefix;
+    if (mtpLazyPredraftAllowedFor(self.mtpLazyGate(st, !stochastic or stochastic_lazy_ok, group_argmax or prepared))) {
         const lazy_lap = SubLap.start(tracing, self.timer.io);
         lazy_planned = true;
-        lazy = try self.mtpLazyPreDraft(allocator, chain, verify_argmax.lazy(), verify_hidden_all);
+        lazy = if (stochastic)
+            try self.mtpLazyPreDraftStochastic(allocator, chain, accept_p_vec, accept_q_vec, corr_batch, verify_hidden_all)
+        else
+            try self.mtpLazyPreDraft(allocator, chain, verify_argmax.lazy(), verify_hidden_all);
         lazy_lap.stop(&self.mtp_trace, .chain);
         if (chain_mod.mtp_lazy_fail_after_dispatch and lazy != null) return error.MtpLazyInjected;
     }
@@ -398,6 +403,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             defer_data = defer_ptr[0..m];
         }
         accepted = self.acceptPrefixFor(chain.lookup)(p_data[0..m], q_data, defer_data, &self.prng);
+        greedy_raw = accepted;
         accepted = capAcceptedForTokenBudget(
             accepted,
             self.completion_tokens,
