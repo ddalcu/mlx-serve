@@ -9958,6 +9958,7 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
         .rope_tail_only_kernel = .{ .ctx = null },
         .kv_row_kernel = .{ .ctx = null },
         .engram_kernel = .{ .ctx = null },
+        .engram_abl_kernel = .{ .ctx = null },
         .moe_gu_kernel = .{ .ctx = null },
         .moe_dn_kernel = .{ .ctx = null },
         .moe_act_kernel = .{ .ctx = null },
