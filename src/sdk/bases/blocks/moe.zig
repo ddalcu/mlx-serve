@@ -25,6 +25,7 @@ const moe_prefill_cuda = @import("../../blocks/moe/moe_prefill_cuda.zig");
 const moe_affine4 = @import("../../blocks/moe/moe_affine4.zig");
 const gather_qmv = @import("../../blocks/moe/gather_qmv.zig");
 const gather_qmv_rows = @import("../../blocks/moe/gather_qmv_rows.zig");
+const grouped_qmv = @import("../../blocks/moe/grouped_qmv.zig");
 const gather_qmm_nax = @import("../../blocks/moe/gather_qmm_nax.zig");
 const down_reduce = @import("../../blocks/moe/down_reduce.zig");
 const verify_kernels = @import("../../blocks/moe/verify_kernels.zig");
@@ -555,6 +556,9 @@ fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_d
     {
         gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
         reduced = true;
+    } else if (S == 1 and useGatherQmv(w) and try groupedDecode(w, g, &out, x, r, D, K, B)) {
+        gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
+        reduced = true;
     } else if (cuda_fmt != null and try cudaDecode(w, g, &out, x, r, cuda_fmt.?)) {
         reduced = true;
     } else if (do_sort) {
@@ -727,6 +731,40 @@ fn gatherQmvRows(w: *const Moe.Weights, g: *Graph, out: *Array, x: Array, r: Rou
         gather_qmv_rows.moe_verify_rows_logged = true;
         log.info("[moe-rows] verify rows engaged: S={d} K={d}\n", .{ seq, K });
     }
+    return true;
+}
+
+fn groupedDecode(w: *const Moe.Weights, g: *Graph, out: *Array, x: Array, r: Routed, D: c_int, K: c_int, B: c_int) !bool {
+    if ((w.clamp orelse 1) != 0 or w.clamp_limit != 0 or w.limit_out != 0) return false;
+    if (w.gate.s.ctx == null or w.gate.b.ctx == null or w.up.s.ctx == null or w.up.b.ctx == null or w.down.s.ctx == null or w.down.b.ctx == null) return false;
+    const gsh = ops.shape(w.gate.w);
+    const inter: c_int = if (gsh.len == 3) gsh[1] else 0;
+    if (!grouped_qmv.eligible(B, K, D, inter, w.gate.qp, w.up.qp, w.down.qp, w.gate.expert_scale.ctx != null or w.up.expert_scale.ctx != null)) return false;
+    const x2 = try g.reshape(x, &.{ B, D });
+    const ind = try g.astype(try g.reshape(r.inds, &.{ B, K }), .uint32);
+    const sc = try g.reshape(r.scores, &.{ B, K });
+    const y = (try grouped_qmv.moeGrouped(
+        g.s,
+        x2,
+        ind,
+        sc,
+        w.gate.w,
+        w.gate.s,
+        w.gate.b,
+        w.up.w,
+        w.up.s,
+        w.up.b,
+        w.down.w,
+        w.down.s,
+        w.down.b,
+        w.gate.qp.bits,
+        w.gate.qp.group_size,
+        w.gate.qp.mode,
+        w.down.qp.bits,
+        w.down.qp.group_size,
+        w.down.qp.mode,
+    )) orelse return false;
+    out.* = try g.adopt(y);
     return true;
 }
 
@@ -1809,4 +1847,97 @@ test "moe: mlpLastRow over a format bank that sums each row by itself is mlp's l
     try testing.expect((try mlpLastRow(&w, &g, try g.sliceAxis(x, 1, 0, 1), 8)) == null);
     w.route_scale = try g.fromSlice(f32, &bias, &.{E});
     try testing.expect((try mlpLastRow(&w, &g, x, 8)) == null);
+}
+
+test "moe: groupedDecode engages at B=9 S=1 on NAX, matches sorted, and declines S>1 or non-NAX" {
+    const dev = @import("../../../mlx/device.zig");
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable() or !dev.naxAvailable()) return error.SkipZigTest;
+    const testing = std.testing;
+    const parity = @import("../../testing/parity.zig");
+    const saved_rows = gather_qmv_rows.moe_rows_fused_override;
+    gather_qmv_rows.moe_rows_fused_override = true;
+    defer gather_qmv_rows.moe_rows_fused_override = saved_rows;
+    grouped_qmv.setGroupedOverride(true);
+    defer grouped_qmv.setGroupedOverride(null);
+
+    const s = mlx.gpuStream();
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(0x5EED9);
+    const rnd = prng.random();
+    const D: c_int = 2048;
+    const I: c_int = 512;
+    const E: c_int = 16;
+    const K: c_int = 8;
+
+    const makeBank = struct {
+        fn build(gr: *Graph, r: std.Random, e: c_int, n: c_int, k: c_int) !Bank {
+            const wf = try gr.adopt(try parity.testRandWeightBf16(r, &.{ e, n, k }, gr.s));
+            var vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_quantize(&vec, wf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, gr.s));
+            var qw = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&qw, vec, 0));
+            var qs = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&qs, vec, 1));
+            var qb = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&qb, vec, 2));
+            return .{
+                .w = try gr.adopt(qw),
+                .s = try gr.adopt(qs),
+                .b = try gr.adopt(qb),
+                .qp = .{ .bits = 4, .group_size = 64, .mode = .affine },
+            };
+        }
+    }.build;
+
+    var w: Moe.Weights = .{
+        .router = .{ .w = try g.astype(try g.adopt(try parity.testRandWeightBf16(rnd, &.{ D, E }, s)), .bfloat16) },
+        .route = .softmax,
+        .gate = try makeBank(&g, rnd, E, I, D),
+        .up = try makeBank(&g, rnd, E, I, D),
+        .down = try makeBank(&g, rnd, E, D, I),
+        .top_k = K,
+        .experts = E,
+    };
+
+    const B: c_int = 9;
+    const x = try g.adopt(try parity.testRandUniformBf16(rnd, &.{ B, 1, D }, -0.5, 0.5, s));
+    const sc = try g.adopt(try parity.testRandUniformBf16(rnd, &.{ B, 1, K }, 0.05, 0.3, s));
+    var ih: [B * K]u32 = undefined;
+    for (&ih, 0..) |*v, idx| v.* = @intCast(idx % @as(usize, @intCast(E)));
+    const inds = try g.fromSlice(u32, &ih, &.{ B, 1, K });
+
+    const fused_before = gather_qmv_rows.moeStats().moe_rows_fused_layers;
+    const sorted_before = gather_qmv_rows.moeStats().moe_sorted_layers;
+    const got = try routedSum(&w, &g, x, inds, sc);
+    try testing.expectEqual(fused_before + 1, gather_qmv_rows.moeStats().moe_rows_fused_layers);
+
+    // S > 1 (1, 9, D) declines groupedDecode and routes via sorted.
+    const x_seq = try g.reshape(x, &.{ 1, B, D });
+    const inds_seq = try g.reshape(inds, &.{ 1, B, K });
+    const sc_seq = try g.reshape(sc, &.{ 1, B, K });
+    _ = try routedSum(&w, &g, x_seq, inds_seq, sc_seq);
+    try testing.expectEqual(sorted_before + 1, gather_qmv_rows.moeStats().moe_sorted_layers);
+
+    // Non-NAX override declines groupedDecode and matches grouped within bf16 noise.
+    const saved_dev = dev.device_override;
+    defer dev.device_override = saved_dev;
+    dev.device_override = dev.deviceFrom(.{ .arch = "applegpu_g15d", .os_ver = "26.2", .nax = false });
+    const sorted_ref = try routedSum(&w, &g, x, inds, sc);
+    try testing.expectEqual(sorted_before + 2, gather_qmv_rows.moeStats().moe_sorted_layers);
+
+    const diff = try parity.maxAbsDiffF32(got, sorted_ref, s);
+    var ref_abs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref_abs);
+    var ref32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref32);
+    try mlx.check(mlx.mlx_astype(&ref32, sorted_ref, .float32, s));
+    try mlx.check(mlx.mlx_abs(&ref_abs, ref32, s));
+    var r_max = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r_max);
+    try mlx.check(mlx.mlx_max(&r_max, ref_abs, false, s));
+    try mlx.check(mlx.mlx_array_eval(r_max));
+    const max_mag = mlx.mlx_array_data_float32(r_max).?[0];
+    try testing.expect(max_mag > 0.1 and diff / max_mag < 0.02);
 }

@@ -244,6 +244,7 @@ pub const blocks = struct {
         pub const gather_qmm_nax = @import("sdk/blocks/moe/gather_qmm_nax.zig");
         pub const gather_qmv = @import("sdk/blocks/moe/gather_qmv.zig");
         pub const gather_qmv_rows = @import("sdk/blocks/moe/gather_qmv_rows.zig");
+        pub const grouped_qmv = @import("sdk/blocks/moe/grouped_qmv.zig");
         pub const moe_affine4 = @import("sdk/blocks/moe/moe_affine4.zig");
         pub const moe_fp4 = @import("sdk/blocks/moe/moe_fp4.zig");
         pub const router_kernel = @import("sdk/blocks/moe/router_kernel.zig");

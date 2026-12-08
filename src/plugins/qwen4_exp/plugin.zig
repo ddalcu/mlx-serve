@@ -686,3 +686,174 @@ test "qwen4_exp trunk_weight: a head quantized away from the model default resol
     try std.testing.expectEqual(@as(u32, 8), later.bits);
     try std.testing.expectEqual(@as(u32, 128), later.group_size);
 }
+
+test "qwen4_exp moeDecodeGatherQmvRows: S==1/NAX grouped sets shared_fused=false; rows sets shared_fused=true" {
+    const dev = @import("../../mlx/device.zig");
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable() or !dev.naxAvailable()) return error.SkipZigTest;
+    const parity = @import("../../sdk/testing/parity.zig");
+    const QuantParams = @import("../../sdk/quant/params.zig").QuantParams;
+    const MoeMlpWeights = @import("../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
+    const gather_qmv_rows = @import("../../sdk/blocks/moe/gather_qmv_rows.zig");
+    const grouped_qmv = @import("../../sdk/blocks/moe/grouped_qmv.zig");
+
+    const saved_rows = gather_qmv_rows.moe_rows_fused_override;
+    gather_qmv_rows.moe_rows_fused_override = true;
+    defer gather_qmv_rows.moe_rows_fused_override = saved_rows;
+    grouped_qmv.setGroupedOverride(true);
+    defer grouped_qmv.setGroupedOverride(null);
+
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x940E1);
+    const rnd = prng.random();
+    const e_cnt: c_int = 16;
+    const hidden: c_int = 2048;
+    const inter: c_int = 512;
+    const topk: c_int = 8;
+
+    const QTri = struct {
+        w: mlx.mlx_array,
+        s: mlx.mlx_array,
+        b: mlx.mlx_array,
+        fn init(r: std.Random, e: c_int, n: c_int, k: c_int, st: mlx.mlx_stream) !@This() {
+            const wf = try parity.testRandWeightBf16(r, &.{ e, n, k }, st);
+            defer _ = mlx.mlx_array_free(wf);
+            var vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_quantize(&vec, wf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, st));
+            var w = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(w);
+            try mlx.check(mlx.mlx_vector_array_get(&w, vec, 0));
+            var sc = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(sc);
+            try mlx.check(mlx.mlx_vector_array_get(&sc, vec, 1));
+            var bi = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(bi);
+            try mlx.check(mlx.mlx_vector_array_get(&bi, vec, 2));
+            return .{ .w = w, .s = sc, .b = bi };
+        }
+        fn deinit(self: @This()) void {
+            _ = mlx.mlx_array_free(self.w);
+            _ = mlx.mlx_array_free(self.s);
+            _ = mlx.mlx_array_free(self.b);
+        }
+    };
+
+    const gq = try QTri.init(rnd, e_cnt, inter, hidden, s);
+    defer gq.deinit();
+    const uq = try QTri.init(rnd, e_cnt, inter, hidden, s);
+    defer uq.deinit();
+    const dq = try QTri.init(rnd, e_cnt, hidden, inter, s);
+    defer dq.deinit();
+
+    var m: Model = undefined;
+    m.trunk.bits_cache = .{};
+    m.trunk.config = std.mem.zeroes(@TypeOf(m.trunk.config));
+    m.trunk.s = s;
+    m.trunk.allocator = std.testing.allocator;
+    m.trunk.config.hidden_act = .silu;
+    m.trunk.config.swiglu_limit = 0.0;
+    m.trunk.config.swiglu_clamp = false;
+
+    const no_arr = mlx.mlx_array{ .ctx = null };
+    var mw: MoeMlpWeights = .{
+        .router_w = no_arr,
+        .router_s = no_arr,
+        .router_b = no_arr,
+        .switch_gate_w = gq.w,
+        .switch_gate_s = gq.s,
+        .switch_gate_b = gq.b,
+        .switch_up_w = uq.w,
+        .switch_up_s = uq.s,
+        .switch_up_b = uq.b,
+        .switch_down_w = dq.w,
+        .switch_down_s = dq.s,
+        .switch_down_b = dq.b,
+        .shared_gate_w = no_arr,
+        .shared_gate_s = no_arr,
+        .shared_gate_b = no_arr,
+        .shared_up_w = no_arr,
+        .shared_up_s = no_arr,
+        .shared_up_b = no_arr,
+        .shared_down_w = no_arr,
+        .shared_down_s = no_arr,
+        .shared_down_b = no_arr,
+    };
+    const qp = QuantParams{ .bits = 4, .group_size = 64, .mode = .affine };
+
+    // 1. batch=9, seq=1 with shared != null takes grouped_qmv and leaves shared_fused=false.
+    {
+        const b: c_int = 9;
+        const x = try parity.testRandUniformBf16(rnd, &.{ b, 1, hidden }, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(x);
+        const sc = try parity.testRandUniformBf16(rnd, &.{ b, 1, topk }, 0.05, 0.3, s);
+        defer _ = mlx.mlx_array_free(sc);
+        const sdown = try parity.testRandUniformBf16(rnd, &.{ b, 1, hidden }, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(sdown);
+        const logit = try parity.testRandUniformBf16(rnd, &.{ b, 1 }, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(logit);
+        var ih: [b * topk]u32 = undefined;
+        for (&ih, 0..) |*v, idx| v.* = @intCast(idx % @as(usize, @intCast(e_cnt)));
+        const inds = mlx.mlx_array_new_data(&ih, &.{ b, 1, topk }, 3, .uint32);
+        defer _ = mlx.mlx_array_free(inds);
+
+        var out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out);
+        var reduced = false;
+        var shared_fused = true;
+        try std.testing.expect(try m.trunk.moeDecodeGatherQmvRows(&out, x, inds, sc, &reduced, &shared_fused, &mw, qp, qp, qp, hidden, topk, b, 1, .{ .down = sdown, .logit = logit }));
+        try std.testing.expect(reduced);
+        try std.testing.expect(!shared_fused);
+        try std.testing.expectEqualSlices(c_int, &.{ b, 1, hidden }, mlx.getShape(out));
+
+        // Non-NAX override must decline.
+        const saved_dev = dev.device_override;
+        defer dev.device_override = saved_dev;
+        dev.device_override = dev.deviceFrom(.{ .arch = "applegpu_g15d", .os_ver = "26.2", .nax = false });
+        try std.testing.expect(!try m.trunk.moeDecodeGatherQmvRows(&out, x, inds, sc, &reduced, &shared_fused, &mw, qp, qp, qp, hidden, topk, b, 1, null));
+    }
+
+    // 2. batch=4, seq=1 with shared != null takes rows arm and sets shared_fused=true.
+    {
+        const b: c_int = 4;
+        const x = try parity.testRandUniformBf16(rnd, &.{ b, 1, hidden }, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(x);
+        const sc = try parity.testRandUniformBf16(rnd, &.{ b, 1, topk }, 0.05, 0.3, s);
+        defer _ = mlx.mlx_array_free(sc);
+        const sdown = try parity.testRandUniformBf16(rnd, &.{ b, 1, hidden }, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(sdown);
+        const logit = try parity.testRandUniformBf16(rnd, &.{ b, 1 }, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(logit);
+        var ih: [b * topk]u32 = undefined;
+        for (&ih, 0..) |*v, idx| v.* = @intCast(idx % @as(usize, @intCast(e_cnt)));
+        const inds = mlx.mlx_array_new_data(&ih, &.{ b, 1, topk }, 3, .uint32);
+        defer _ = mlx.mlx_array_free(inds);
+
+        var out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out);
+        var reduced = false;
+        var shared_fused = false;
+        try std.testing.expect(try m.trunk.moeDecodeGatherQmvRows(&out, x, inds, sc, &reduced, &shared_fused, &mw, qp, qp, qp, hidden, topk, b, 1, .{ .down = sdown, .logit = logit }));
+        try std.testing.expect(reduced);
+        try std.testing.expect(shared_fused);
+        try std.testing.expectEqualSlices(c_int, &.{ b, 1, hidden }, mlx.getShape(out));
+    }
+
+    // 3. seq > 1 (batch=1, seq=10) must decline both rows and grouped_qmv.
+    {
+        const seq: c_int = 10;
+        const x = try parity.testRandUniformBf16(rnd, &.{ 1, seq, hidden }, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(x);
+        const sc = try parity.testRandUniformBf16(rnd, &.{ 1, seq, topk }, 0.05, 0.3, s);
+        defer _ = mlx.mlx_array_free(sc);
+        var ih: [seq * topk]u32 = undefined;
+        for (&ih, 0..) |*v, idx| v.* = @intCast(idx % @as(usize, @intCast(e_cnt)));
+        const inds = mlx.mlx_array_new_data(&ih, &.{ 1, seq, topk }, 3, .uint32);
+        defer _ = mlx.mlx_array_free(inds);
+
+        var out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out);
+        var reduced = false;
+        var shared_fused = false;
+        try std.testing.expect(!try m.trunk.moeDecodeGatherQmvRows(&out, x, inds, sc, &reduced, &shared_fused, &mw, qp, qp, qp, hidden, topk, 1, seq, null));
+    }
+}

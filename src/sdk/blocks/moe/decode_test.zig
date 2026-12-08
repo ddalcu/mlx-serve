@@ -4,6 +4,9 @@ const decode = @import("decode.zig");
 const std = @import("std");
 const moe_fp4 = @import("moe_fp4.zig");
 const testing = std.testing;
+comptime {
+    _ = @import("grouped_qmv.zig");
+}
 const swigluClampLimit = @import("../mlp/activations.zig").swigluClampLimit;
 const moeFp4DecodeEligible = decode.moeFp4DecodeEligible;
 const ModelConfig = @import("../../config/model.zig").ModelConfig;

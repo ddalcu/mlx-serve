@@ -81,12 +81,21 @@ var verify_expert_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const ExpertReduceCfgs = QsaCfgCache([4]c_int, 1);
 var verify_expert_reduce_cfgs = ExpertReduceCfgs{};
 var prefill_expert_reduce_cfgs = ExpertReduceCfgs{};
+var grouped_expert_reduce_cfgs = ExpertReduceCfgs{};
 
 pub fn verifyExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, scores: mlx.mlx_array) !?mlx.mlx_array {
     if (!verifySharedHardware() or scores.ctx == null) return null;
     const ss = mlx.getShape(scores);
     if (ss.len != 3 or ss[0] != 1 or ss[1] > 32) return null;
     return expertReduceApply(s, down, inverse, scores, &verify_expert_reduce_cfgs);
+}
+
+/// Expert-grouped batched decode reduction (`[B, 1, TOPK]` + `[B * TOPK, H]` -> `[B, 1, H]`).
+pub fn groupedExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, scores: mlx.mlx_array) !?mlx.mlx_array {
+    if (scores.ctx == null) return null;
+    const ss = mlx.getShape(scores);
+    if (ss.len != 3 or ss[1] != 1 or ss[0] < 2 or ss[0] > 64) return null;
+    return expertReduceApply(s, down, inverse, scores, &grouped_expert_reduce_cfgs);
 }
 
 /// The verify reduction at prefill widths, on every GPU: it only removes the

@@ -12,6 +12,7 @@ const distributed_mod = @import("../../../engines/mlx/cluster/distributed.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
 const gather_qmv = @import("../../../sdk/blocks/moe/gather_qmv.zig");
 const gather_qmv_rows = @import("../../../sdk/blocks/moe/gather_qmv_rows.zig");
+const grouped_qmv = @import("../../../sdk/blocks/moe/grouped_qmv.zig");
 const down_reduce = @import("../../../sdk/blocks/moe/down_reduce.zig");
 const moe_fp4 = @import("../../../sdk/blocks/moe/moe_fp4.zig");
 const moe_affine4 = @import("../../../sdk/blocks/moe/moe_affine4.zig");
@@ -491,12 +492,16 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         moe_reduced = true;
         shared_fused = shared_down != null;
         cost_arm = 1;
-    } else if (qwen4MoeRowsArm(B, S, K, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) and
+    } else if (blk: {
+        const clamped = (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0;
+        break :blk qwen4MoeRowsArm(B, S, K, clamped) or
+            (S == 1 and !clamped and !qwen4Standin().moe_gateup and !qwen4Standin().moe_down and
+                grouped_qmv.eligible(B, K, D, @intCast(inter orelse 0), gate_qp, up_qp, down_qp, has_gate_scale or mw.up_expert_scale.ctx != null));
+    } and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
-        try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null))
+        try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, &shared_fused, mw, gate_qp, up_qp, down_qp, D, K, B, S, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null))
     {
         gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
-        shared_fused = shared_down != null;
         cost_arm = 1;
     } else if (cuda_fmt != null and try self.moeCudaDecode(&down_out, expert_x, inds, norm_scores, mw, cuda_fmt.?)) {
         moe_reduced = true;
@@ -1037,6 +1042,7 @@ pub fn moeDecodeGatherQmvRows(
     inds: mlx.mlx_array,
     norm_scores: mlx.mlx_array,
     reduced: *bool,
+    shared_fused: *bool,
     mw: *const MoeMlpWeights,
     gate_qp: anytype,
     up_qp: anytype,
@@ -1048,7 +1054,14 @@ pub fn moeDecodeGatherQmvRows(
     shared: ?down_reduce.Shared,
 ) !bool {
     const B = batch * seq; // one kernel row per token
-    if (!gatherQmvDownReduceRowsEligible(self.config.hidden_act, gate_qp, up_qp, down_qp, D)) return false;
+    const gsh = mlx.getShape(mw.switch_gate_w);
+    const inter: c_int = if (gsh.len == 3) gsh[1] else 0;
+    const clamped = (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0;
+    const grouped_ok = seq == 1 and !clamped and !qwen4Standin().moe_gateup and !qwen4Standin().moe_down and
+        self.config.hidden_act == .silu and
+        grouped_qmv.eligible(batch, K, D, inter, gate_qp, up_qp, down_qp, mw.gate_expert_scale.ctx != null or mw.up_expert_scale.ctx != null);
+    const rows_ok = gatherQmvDownReduceRowsEligible(self.config.hidden_act, gate_qp, up_qp, down_qp, D) and moeDecodeDispatchArm(batch, seq, K, false, clamped) == .rows;
+    if (!grouped_ok and !rows_ok) return false;
     var inds_u32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(inds_u32);
     {
@@ -1062,6 +1075,41 @@ pub fn moeDecodeGatherQmvRows(
     defer _ = mlx.mlx_array_free(x_2d);
     const dshape = [_]c_int{ B, D };
     try mlx.check(mlx.mlx_reshape(&x_2d, expert_x, &dshape, 2, self.s));
+
+    if (grouped_ok) {
+        var scores_2d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(scores_2d);
+        const kshape2 = [_]c_int{ B, K };
+        try mlx.check(mlx.mlx_reshape(&scores_2d, norm_scores, &kshape2, 2, self.s));
+        if (try grouped_qmv.moeGrouped(
+            self.s,
+            x_2d,
+            inds_u32,
+            scores_2d,
+            mw.switch_gate_w,
+            mw.switch_gate_s,
+            mw.switch_gate_b,
+            mw.switch_up_w,
+            mw.switch_up_s,
+            mw.switch_up_b,
+            mw.switch_down_w,
+            mw.switch_down_s,
+            mw.switch_down_b,
+            gate_qp.bits,
+            gate_qp.group_size,
+            gate_qp.mode,
+            down_qp.bits,
+            down_qp.group_size,
+            down_qp.mode,
+        )) |grouped_out| {
+            _ = mlx.mlx_array_free(out.*);
+            out.* = grouped_out;
+            reduced.* = true;
+            shared_fused.* = false;
+            return true;
+        }
+    }
+    if (!rows_ok) return false;
 
     const act_3d = blk: {
         if (affine4Eligible(self.config, gate_qp, up_qp, null) and
@@ -1117,6 +1165,7 @@ pub fn moeDecodeGatherQmvRows(
         log.info("[moe-rows] verify rows engaged: S={d} K={d}\n", .{ seq, K });
     }
     reduced.* = true;
+    shared_fused.* = shared != null;
     return true;
 }
 

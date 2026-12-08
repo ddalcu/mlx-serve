@@ -11,6 +11,9 @@ const mlx = @import("../../../mlx/ffi.zig");
 const down_reduce = @import("down_reduce.zig");
 const gather_qmv = @import("gather_qmv.zig");
 const gather_qmv_rows = @import("gather_qmv_rows.zig");
+const grouped_qmv = @import("grouped_qmv.zig");
+const gatherExpertMm = @import("experts.zig").gatherExpertMm;
+const verify_kernels = @import("verify_kernels.zig");
 const io_util = @import("../../util/io_util.zig");
 
 const E: c_int = 512;
@@ -678,5 +681,240 @@ test "stream read peak: reduction over 2 GiB (MOE_UBENCH=1)" {
     std.debug.print("[moe-rows-ubench] stream read peak: sum over {d:.2} GiB bf16: median {d:.2} ms = {d:.0} GB/s, best {d:.2} ms = {d:.0} GB/s\n", .{
         bytes / 1073741824.0, med / 1e6, bytes / med, best / 1e6, bytes / best,
     });
+    try std.testing.expect(!mlx.errorPending());
+}
+
+const Qwen4Arm = enum { rows_qmv, sorted, grouped };
+
+fn benchQwen4Pair(s: mlx.mlx_stream, x: mlx.mlx_array, inds: mlx.mlx_array, scores: mlx.mlx_array, gw: mlx.mlx_array, gsc: mlx.mlx_array, gbi: mlx.mlx_array, uw: mlx.mlx_array, usc: mlx.mlx_array, ubi: mlx.mlx_array, dw: mlx.mlx_array, dsc: mlx.mlx_array, dbi: mlx.mlx_array, bits: u32, arm: Qwen4Arm, qe: c_int, n_calls: usize) !void {
+    const sh = mlx.getShape(x);
+    const b = sh[0];
+    const d = sh[1];
+    const k = mlx.getShape(inds)[1];
+    const total_inds = b * k;
+    var prev: mlx.mlx_array = x;
+    var have = false;
+    defer if (have) {
+        _ = mlx.mlx_array_free(prev);
+    };
+    for (0..n_calls) |_| {
+        const cur = if (have) prev else x;
+        const s_zero = mlx.mlx_array_new_float(0.0);
+        defer _ = mlx.mlx_array_free(s_zero);
+        var b0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b0);
+        try mlx.check(mlx.mlx_astype(&b0, s_zero, .bfloat16, s));
+        var mul0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mul0);
+        try mlx.check(mlx.mlx_multiply(&mul0, cur, b0, s));
+        var xk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xk);
+        try mlx.check(mlx.mlx_add(&xk, x, mul0, s));
+
+        var out: mlx.mlx_array = undefined;
+        switch (arm) {
+            .grouped => {
+                const g3 = (try grouped_qmv.moeGrouped(s, xk, inds, scores, gw, gsc, gbi, uw, usc, ubi, dw, dsc, dbi, bits, 64, .affine, bits, 64, .affine)) orelse return error.GroupedDeclined;
+                defer _ = mlx.mlx_array_free(g3);
+                out = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_reshape(&out, g3, &[_]c_int{ b, d }, 2, s));
+            },
+            .rows_qmv => {
+                const gu = (try gather_qmv_rows.gatherQmvGateUpRows(s, xk, gw, gsc, gbi, uw, usc, ubi, inds, bits, 64, .affine, null)) orelse return error.RowsGuDeclined;
+                defer _ = mlx.mlx_array_free(gu);
+                out = (try down_reduce.gatherQmvDownReduceRows(s, gu, dw, dsc, dbi, inds, scores, bits, 64, .affine, null)) orelse return error.RowsDnDeclined;
+            },
+            .sorted => {
+                var flat_inds = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(flat_inds);
+                try mlx.check(mlx.mlx_reshape(&flat_inds, inds, &.{total_inds}, 1, s));
+                const route_pack = try verify_kernels.moePrefillRoutePack(s, flat_inds, k, qe);
+                var inv_order = if (route_pack) |value| value.inverse else mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(inv_order);
+                var sorted_inds = if (route_pack) |value| value.sorted else mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sorted_inds);
+                var lhs_idx = if (route_pack) |value| value.lhs else mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(lhs_idx);
+                if (route_pack == null) {
+                    var order = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(order);
+                    try mlx.check(mlx.mlx_argsort_axis(&order, flat_inds, 0, s));
+                    try mlx.check(mlx.mlx_argsort_axis(&inv_order, order, 0, s));
+                    try mlx.check(mlx.mlx_take_axis(&sorted_inds, flat_inds, order, 0, s));
+                    const k_arr = mlx.mlx_array_new_int(k);
+                    defer _ = mlx.mlx_array_free(k_arr);
+                    try mlx.check(mlx.mlx_floor_divide(&lhs_idx, order, k_arr, s));
+                }
+                var x_gathered = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x_gathered);
+                try mlx.check(mlx.mlx_take_axis(&x_gathered, xk, lhs_idx, 0, s));
+                var x_rep = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x_rep);
+                try mlx.check(mlx.mlx_reshape(&x_rep, x_gathered, &.{ total_inds, 1, d }, 3, s));
+                const no_idx = mlx.mlx_array{ .ctx = null };
+
+                var gate_3d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(gate_3d);
+                try gatherExpertMm(&gate_3d, x_rep, gw, gsc, gbi, no_idx, sorted_inds, bits, 64, .affine, true, s);
+                var gate_out = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(gate_out);
+                try mlx.check(mlx.mlx_squeeze(&gate_out, gate_3d, s));
+
+                var up_3d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(up_3d);
+                try gatherExpertMm(&up_3d, x_rep, uw, usc, ubi, no_idx, sorted_inds, bits, 64, .affine, true, s);
+                var up_out = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(up_out);
+                try mlx.check(mlx.mlx_squeeze(&up_out, up_3d, s));
+
+                var sg = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sg);
+                try mlx.check(mlx.mlx_sigmoid(&sg, gate_out, s));
+                var silu = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(silu);
+                try mlx.check(mlx.mlx_multiply(&silu, gate_out, sg, s));
+                var act = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(act);
+                try mlx.check(mlx.mlx_multiply(&act, silu, up_out, s));
+
+                var act_exp = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(act_exp);
+                try mlx.check(mlx.mlx_expand_dims(&act_exp, act, -2, s));
+                var down_3d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(down_3d);
+                try gatherExpertMm(&down_3d, act_exp, dw, dsc, dbi, no_idx, sorted_inds, bits, 64, .affine, true, s);
+                var down_sq = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(down_sq);
+                try mlx.check(mlx.mlx_squeeze(&down_sq, down_3d, s));
+
+                var scores_3d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(scores_3d);
+                try mlx.check(mlx.mlx_reshape(&scores_3d, scores, &.{ b, 1, k }, 3, s));
+                if (try verify_kernels.moePrefillExpertReduce(s, down_sq, inv_order, scores_3d)) |sum_3d| {
+                    defer _ = mlx.mlx_array_free(sum_3d);
+                    out = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_reshape(&out, sum_3d, &.{ b, d }, 2, s));
+                } else {
+                    var down_unsorted = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(down_unsorted);
+                    try mlx.check(mlx.mlx_take_axis(&down_unsorted, down_sq, inv_order, 0, s));
+                    var down_bkd = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(down_bkd);
+                    try mlx.check(mlx.mlx_reshape(&down_bkd, down_unsorted, &.{ b, k, d }, 3, s));
+                    var scores_exp = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(scores_exp);
+                    try mlx.check(mlx.mlx_expand_dims(&scores_exp, scores, -1, s));
+                    var weighted = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(weighted);
+                    try mlx.check(mlx.mlx_multiply(&weighted, down_bkd, scores_exp, s));
+                    out = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_sum_axis(&out, weighted, -2, false, s));
+                }
+            },
+        }
+        if (have) _ = mlx.mlx_array_free(prev);
+        prev = out;
+        have = true;
+    }
+    try mlx.check(mlx.mlx_array_eval(prev));
+}
+
+test "moe grouped affine Qwen4: microbench (MOE_UBENCH=1)" {
+    if (env.get(.MOE_UBENCH) == null) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    gather_qmv.gqmv_gateup_override = true;
+    defer gather_qmv.gqmv_gateup_override = null;
+    down_reduce.downred_override = true;
+    defer down_reduce.downred_override = null;
+    gather_qmv_rows.moe_rows_fused_override = true;
+    defer gather_qmv_rows.moe_rows_fused_override = null;
+    grouped_qmv.setGroupedOverride(true);
+    defer grouped_qmv.setGroupedOverride(null);
+
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const qe: c_int = 256;
+    const qk: c_int = 8;
+    const qh: c_int = 2048;
+    const qi: c_int = 512;
+    const grps_h = @divExact(qh, 64);
+    const grps_i = @divExact(qi, 64);
+
+    var prng = std.Random.DefaultPrng.init(0x9408);
+    const rnd = prng.random();
+    const gsc = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, 0.01, 0.06, s);
+    defer _ = mlx.mlx_array_free(gsc);
+    const gbi = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(gbi);
+    const usc = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, 0.01, 0.06, s);
+    defer _ = mlx.mlx_array_free(usc);
+    const ubi = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(ubi);
+    const dsc = try randUniformBf16(rnd, &[_]c_int{ qe, qh, grps_i }, 0.01, 0.06, s);
+    defer _ = mlx.mlx_array_free(dsc);
+    const dbi = try randUniformBf16(rnd, &[_]c_int{ qe, qh, grps_i }, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(dbi);
+    try evalAll(&.{ gsc, gbi, usc, ubi, dsc, dbi });
+
+    for ([_]u32{ 4, 8 }) |bits| {
+        const words_h: c_int = @intCast(@divExact(@as(u32, @intCast(qh)) * bits, 32));
+        const words_i: c_int = @intCast(@divExact(@as(u32, @intCast(qi)) * bits, 32));
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, rnd.int(u64)));
+        var gw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gw);
+        try mlx.check(mlx.mlx_random_bits(&gw, &[_]c_int{ qe, qi, words_h }, 3, 4, key, s));
+        var uw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(uw);
+        try mlx.check(mlx.mlx_random_bits(&uw, &[_]c_int{ qe, qi, words_h }, 3, 4, key, s));
+        var dw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dw);
+        try mlx.check(mlx.mlx_random_bits(&dw, &[_]c_int{ qe, qh, words_i }, 3, 4, key, s));
+        try evalAll(&.{ gw, uw, dw });
+
+        std.debug.print("\n[grouped-ubench] Qwen4 E={d} topk={d} H={d} I={d} {d}-bit g64\n", .{ qe, qk, qh, qi, bits });
+        for ([_]c_int{ 2, 4, 8, 9, 12, 16, 32, 64 }) |b| {
+            const x = try randUniformBf16(rnd, &.{ b, qh }, -1.0, 1.0, s);
+            defer _ = mlx.mlx_array_free(x);
+            const scores = try randUniformBf16(rnd, &.{ b, qk }, 0.05, 0.3, s);
+            defer _ = mlx.mlx_array_free(scores);
+            const h_inds = try std.testing.allocator.alloc(u32, @intCast(b * qk));
+            defer std.testing.allocator.free(h_inds);
+            for (h_inds) |*v| v.* = rnd.uintLessThan(u32, qe);
+            var seen: [256]bool = @splat(false);
+            var uniq: usize = 0;
+            for (h_inds) |e_id| if (!seen[e_id]) {
+                seen[e_id] = true;
+                uniq += 1;
+            };
+            const inds = mlx.mlx_array_new_data(h_inds.ptr, &.{ b, qk }, 2, .uint32);
+            defer _ = mlx.mlx_array_free(inds);
+            try evalAll(&.{ x, scores, inds });
+
+            const row_bytes_gu = @as(f64, @floatFromInt(words_h)) * 4.0 + @as(f64, @floatFromInt(grps_h)) * 4.0;
+            const row_bytes_dn = @as(f64, @floatFromInt(words_i)) * 4.0 + @as(f64, @floatFromInt(grps_i)) * 4.0;
+            const expert_bytes: f64 = @as(f64, @floatFromInt(uniq)) * (@as(f64, qi) * 2.0 * row_bytes_gu + @as(f64, qh) * row_bytes_dn);
+            for ([_]Qwen4Arm{ .rows_qmv, .sorted, .grouped }) |arm| {
+                if (arm == .rows_qmv and b > 8) continue;
+                var small: [BATCHES]u64 = undefined;
+                var large: [BATCHES]u64 = undefined;
+                for ([_]usize{ CALLS_SMALL, MAX_CALLS }, [_]*[BATCHES]u64{ &small, &large }) |nc, dst| {
+                    for (0..WARM + BATCHES) |it| {
+                        var sw = io_util.Stopwatch.init(io);
+                        try benchQwen4Pair(s, x, inds, scores, gw, gsc, gbi, uw, usc, ubi, dw, dsc, dbi, bits, arm, qe, nc);
+                        if (it >= WARM) dst[it - WARM] = sw.read();
+                    }
+                    std.mem.sort(u64, dst, {}, std.sort.asc(u64));
+                }
+                const span: f64 = @floatFromInt(MAX_CALLS - CALLS_SMALL);
+                const med_us = (@as(f64, @floatFromInt(large[BATCHES / 2])) - @as(f64, @floatFromInt(small[BATCHES / 2]))) / span / 1000.0;
+                const min_us = (@as(f64, @floatFromInt(large[0])) - @as(f64, @floatFromInt(small[0]))) / span / 1000.0;
+                std.debug.print("[grouped-ubench] {d}b B={d:2} uniq={d:3}/{d:3} {s:<10} med={d:6.1} us ({d:5.1} ms x40) min={d:6.1} us | {d:5.0} GB/s med\n", .{
+                    bits, b, uniq, b * qk, @tagName(arm), med_us, med_us * 40.0 / 1000.0, min_us, expert_bytes / (med_us * 1e3),
+                });
+            }
+        }
+    }
     try std.testing.expect(!mlx.errorPending());
 }

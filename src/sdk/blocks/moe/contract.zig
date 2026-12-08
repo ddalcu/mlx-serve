@@ -2823,6 +2823,7 @@ pub fn register(set: *kc.Set) !void {
     try registerVerify(set);
     try registerNax(set);
     try registerStream(set);
+    try @import("contract_grouped.zig").register(set);
 }
 
 fn registerGathers(set: *kc.Set) !void {
@@ -3095,6 +3096,20 @@ test "kernel contract moe: each verify launch is its wrapper's bytes, the prefil
         defer a.free(ours);
         try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
     }
+    for ([_]Shape{ .{ .rows = 8, .n = 2048, .k = 8 }, .{ .rows = 64, .n = 4096, .k = 8 } }) |shape| {
+        var t = Reduce.init(a);
+        defer t.deinit();
+        try std.testing.expect(try t.prepare(shape, .random, 11));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        var sc3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc3);
+        try mlx.check(mlx.mlx_reshape(&sc3, t.args[2], &[_]c_int{ @intCast(shape.rows), 1, @intCast(shape.k) }, 3, t.rig.stream()));
+        const got = (try vk.groupedExpertReduce(t.rig.stream(), t.args[0], t.args[1], sc3)) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(got);
+        try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{got}), ours);
+    }
     if (hw) {
         var t = Route.init(a, .pack, 512);
         defer t.deinit();
@@ -3224,4 +3239,8 @@ test "kernel contract moe: NAX gather kernels pass gates 1-4" {
     try std.testing.expectEqual(@as(usize, 0), t.skipped);
     try std.testing.expectEqual(mine.items.len, t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+test {
+    _ = @import("contract_grouped.zig");
 }
