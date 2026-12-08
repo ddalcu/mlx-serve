@@ -251,6 +251,10 @@ pub const Generator = struct {
     dflash_pending_rounds: u32 = 0,
     /// Positions those parked captures cover (a forced commit parks several rows at once).
     dflash_pending_rows: u32 = 0,
+    /// Rounds served by the resident MTP head during a DFlash request (`[spec-stats]`).
+    dflash_mtp_rounds: u64 = 0,
+    /// Rounds elapsed in the current MTP fallback stretch (lets MTP's depth planner settle before sampling).
+    dflash_mtp_stretch_rounds: u32 = 0,
     /// Tree rounds that verified a context copy: consecutive ones that kept
     /// none of it, and rounds left without copies after four of those.
     dflash_copy_misses: u8 = 0,
@@ -797,6 +801,8 @@ pub const Generator = struct {
     pub const dflashContextLen = @import("../spec/dflash.zig").dflashContextLen;
     pub const dflashSettle = @import("../spec/dflash.zig").dflashSettle;
     pub const dflashRecordDrafted = @import("../spec/dflash.zig").dflashRecordDrafted;
+    pub const dflashMtpFallbackActive = @import("../spec/dflash.zig").dflashMtpFallbackActive;
+    pub const dflashDrainMtpToDflash = @import("../spec/dflash.zig").dflashDrainMtpToDflash;
     pub const dflashPlainMs = @import("../spec/dflash.zig").dflashPlainMs;
     pub const dflashRowsFor = @import("../spec/dflash.zig").dflashRowsFor;
     pub const dflashPolicyRows = @import("../spec/dflash.zig").dflashPolicyRows;

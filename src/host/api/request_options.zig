@@ -250,7 +250,13 @@ pub fn requestEnableDrafter(explicit: ?std.json.Value, gemma_loaded: bool, dflas
     return !archBlocksAssistantSidecar(has_hybrid_layers, dflash_loaded);
 }
 
-pub const RequestSpec = struct { use_mtp: bool, use_drafter: bool, use_pld: bool };
+pub const RequestSpec = struct {
+    use_mtp: bool,
+    use_drafter: bool,
+    use_pld: bool,
+    /// Resident MTP head rides alongside DFlash for automatic mid-request handoff.
+    use_mtp_standby: bool = false,
+};
 
 /// Generation requests between the router and their response's end (`router.handleConnection`).
 pub var text_gen_live = std.atomic.Value(u32).init(0);
@@ -295,6 +301,7 @@ pub fn requestSpecModes(
         .use_mtp = use_mtp,
         .use_drafter = use_drafter,
         .use_pld = !use_mtp and !use_drafter and spec_ok and enable_pld,
+        .use_mtp_standby = use_dflash and enable_mtp and mtp_loaded,
     };
 }
 
@@ -532,4 +539,21 @@ test "requestHasCompany: a second generation request still before its submit is 
     try std.testing.expect(!requestHasCompany());
     text_gen_live.store(2, .monotonic);
     try std.testing.expect(requestHasCompany());
+}
+
+test "requestSpecModes: arms standby MTP alongside DFlash iff solo and enable_mtp is true" {
+    const both = requestSpecModes(false, true, true, false, true, true, false, 0, false);
+    try std.testing.expect(both.use_drafter and !both.use_mtp and both.use_mtp_standby);
+
+    // Explicit enable_mtp=false keeps DFlash pure with no standby MTP.
+    const no_mtp = requestSpecModes(false, true, false, false, true, true, false, 0, false);
+    try std.testing.expect(no_mtp.use_drafter and !no_mtp.use_mtp and !no_mtp.use_mtp_standby);
+
+    // Concurrent company yields DFlash to batched MTP directly (not standby).
+    const company = requestSpecModes(false, true, true, false, true, true, false, 0, true);
+    try std.testing.expect(!company.use_drafter and company.use_mtp and !company.use_mtp_standby);
+
+    // Gemma drafter (non-DFlash) does not arm standby MTP.
+    const gemma = requestSpecModes(false, true, true, true, false, true, false, 0, false);
+    try std.testing.expect(!gemma.use_mtp_standby);
 }

@@ -937,7 +937,7 @@ fn handleAnthropicNonStreaming(
     // Speculative decoding dispatch — same `requestSpecModes` as
     // chat-completions (DFlash > MTP > drafter > PLD).
     const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
-    const use_mtp = spec.use_mtp;
+    const use_mtp = spec.use_mtp or spec.use_mtp_standby;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
 

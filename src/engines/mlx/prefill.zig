@@ -265,6 +265,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const use_mtp = wiring.use_mtp;
     const use_drafter = wiring.use_drafter;
     const use_dflash = wiring.use_dflash;
+    // Resident MTP head for lazy fallback inside DFlashPol when both are loaded.
+    // Gated on M5 NAX (measured silicon) so non-NAX default behaviour stays unchanged;
+    // no MTP prefill runs up front (mtp_cache initializes lazily only if DFlash falls back).
+    const dflash_policy_on = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?);
+    const dflash_mtp_standby = dflash_policy_on and transformer_mod.verifyQmmNaxAvailable() and slot.dflash != null and slot.mtp != null and slot.dflash.?.lilicorr == null and slot.dflash.?.markov == null;
     const use_pld = wiring.use_pld;
     const dsv4_spec_intent = wiring.native_intent;
     log.debug("[spec-wiring] mtp={} dflash={} drafter={} pld={} (slot: drafter_flag={} dflash_handle={} drafter_handle={})\n", .{
@@ -620,7 +625,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .mtp_enabled = use_mtp or dsv4_spec_intent,
             .mtp_acceptance = slot.model.config.?.mtpAcceptance(generate_mod.mtp_acceptance_default),
             .mtp_greedy_tail = generate_mod.mtpGreedyTailFor(slot.model.config.?.mtp_greedy_tail_override),
-            .mtp = if (use_mtp) slot.mtp else null,
+            .mtp = if (use_mtp or dflash_mtp_standby) slot.mtp else null,
             // The model's head before this request's opt-out (`entry.mtp` already ANDs `--no-mtp`).
             .model_has_mtp = slot.mtp != null,
             .mtp_depth = slot.mtp_depth,
