@@ -2898,7 +2898,8 @@ pub const HotPrefixCache = struct {
             var idxs: [MODULE_RUNGS_KEPT + 2]usize = undefined;
             var n: usize = 0;
             for (self.entries.items, 0..) |*e, j| {
-                if (e.checked_out_by != null or self.heldByOtherSession(e, session)) continue;
+                const m = e.module orelse continue;
+                if (m.tail_from > 0 or e.checked_out_by != null or self.heldByOtherSession(e, session)) continue;
                 if (!moduleRungOf(e, binding, ids, media, has_tools, quant_config)) continue;
                 if (n == lens.len) break;
                 lens[n] = e.tokens.len;
@@ -15348,6 +15349,49 @@ test "HotPrefixCache module: dropSupersededTails is scoped to session and newer 
     _ = try cache.commitModuleTail(binding, &late_77_same, late_77_same.ids, late_77_same.key, &.{}, false, dense, 0, 77, 5, seq_77);
     try testing.expectEqual(@as(usize, 0), tail_77_2.frees);
     try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 8 }, cache.ramTailOfTip(cache.sessionTip(77).?, 77).?.tokens);
+}
+
+test "HotPrefixCache module: prompt ladder thinning never evicts another session's decode-end tail" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 16);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+
+    var seq_ids: [50]u32 = undefined;
+    for (&seq_ids, 0..) |*id, i| id.* = @intCast(i + 1);
+    var key20: u64 = 0;
+    for (seq_ids[0..20]) |id| key20 += id;
+    var key28: u64 = 0;
+    for (seq_ids[0..28]) |id| key28 += id;
+    var key29: u64 = 0;
+    for (seq_ids[0..29]) |id| key29 += id;
+    var key30: u64 = 0;
+    for (seq_ids[0..30]) |id| key30 += id;
+    var key40: u64 = 0;
+    for (seq_ids[0..40]) |id| key40 += id;
+    var key50: u64 = 0;
+    for (seq_ids[0..50]) |id| key50 += id;
+
+    var b78_20: ModuleFake.Snap = .{ .owner = &fake, .ids = seq_ids[0..20], .key = key20 };
+    var b78_29: ModuleFake.Snap = .{ .owner = &fake, .ids = seq_ids[0..29], .key = key29 };
+    var b78_40: ModuleFake.Snap = .{ .owner = &fake, .ids = seq_ids[0..40], .key = key40 };
+    _ = try b78_20.putSession(&cache, binding, &.{}, 78);
+    _ = try b78_29.putSession(&cache, binding, &.{}, 78);
+    _ = try b78_40.putSession(&cache, binding, &.{}, 78);
+
+    var b77_28: ModuleFake.Snap = .{ .owner = &fake, .ids = seq_ids[0..28], .key = key28 };
+    var t77_30: ModuleFake.Snap = .{ .owner = &fake, .ids = seq_ids[0..30], .key = key30 };
+    const seq_77 = (try b77_28.putSession(&cache, binding, &.{}, 77)).ok.seq;
+    _ = try cache.commitModuleTail(binding, &t77_30, t77_30.ids, t77_30.key, &.{}, false, dense, 0, 77, 29, seq_77);
+
+    // Session 78's 50-token boundary triggers ladder thinning across 20, 29, 40; 77's 30-token tail must survive.
+    var b78_50: ModuleFake.Snap = .{ .owner = &fake, .ids = seq_ids[0..50], .key = key50 };
+    _ = try b78_50.putSession(&cache, binding, &.{}, 78);
+    try testing.expectEqual(@as(usize, 0), t77_30.frees);
+    try testing.expectEqualSlices(u32, seq_ids[0..30], cache.ramTailOfTip(cache.sessionTip(77).?, 77).?.tokens);
 }
 
 test "HotPrefixCache module: claimCovering checks session tip even when older boundary left RAM or lives on SSD" {
