@@ -240,7 +240,7 @@ final class AgentSandboxTests: XCTestCase {
         wait(for: [shutdownRan], timeout: 5)
     }
 
-    func testTeardownIfUnpinnedSkipsWhileGuestUseOrMCPBridgeIsLive() throws {
+    func testTeardownIfUnpinnedSkipsWhileGuestUseOrMCPBridgeIsLive() async throws {
         let sandbox = AgentSandbox.shared
         sandbox._testInstallGuest(VzGuest())
         defer { sandbox.teardown() }
@@ -253,18 +253,30 @@ final class AgentSandboxTests: XCTestCase {
         let bridge = try GuestMCPBridge(stream: FileDescriptorStream(fd: fds[0]),
                                         onClose: { sandbox.unpinGuestUse() })
 
+        let registry = await MainActor.run { ProcessRegistry(sandbox: sandbox) }
+        let bgHandle = await MainActor.run {
+            registry.registerSandboxed(command: "npm run dev", guestPID: 4242,
+                                       logPath: "/tmp/dev.log", sessionId: nil).handle
+        }
+
         sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
             XCTFail("must not tear down the guest while an MCP bridge is live")
         })
         XCTAssertTrue(sandbox._testHasGuest)
 
         bridge.terminate()
-        let shutdownRan = expectation(description: "teardown ran after bridge terminated")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            XCTFail("must not tear down the guest while a sandboxed background process is live")
+        })
+        XCTAssertTrue(sandbox._testHasGuest)
+
+        await MainActor.run { registry.kill(handle: bgHandle) }
+        let shutdownRan = expectation(description: "teardown ran after bridge and background process ended")
         sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
             shutdownRan.fulfill()
         })
         XCTAssertFalse(sandbox._testHasGuest)
-        wait(for: [shutdownRan], timeout: 5)
+        await fulfillment(of: [shutdownRan], timeout: 5)
     }
 
     // MARK: re-pull must not delete the rootfs under a still-stopping VM
