@@ -68,7 +68,7 @@ const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const utf8TrailingIncomplete = @import("format.zig").utf8TrailingIncomplete;
 const formatChatUsage = @import("format.zig").formatChatUsage;
 const formatPerfBracket = @import("format.zig").formatPerfBracket;
-const writeJsonString = @import("format.zig").writeJsonString;
+const writeJsonString = @import("../../sdk/util/json_text.zig").write;
 const formatCompletionsLogprobs = @import("logprobs.zig").formatCompletionsLogprobs;
 const sendStreamKeepalive = @import("../http/sse.zig").sendStreamKeepalive;
 

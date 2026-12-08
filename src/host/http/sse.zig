@@ -8,7 +8,7 @@ const nowMsMonotonic = io_util.nowMsMonotonic;
 const Conn = @import("conn.zig").Conn;
 const finishDetailsField = @import("../chat/tools/pipeline.zig").finishDetailsField;
 const logHttpSseData = @import("respond.zig").logHttpSseData;
-const writeJsonString = @import("../api/format.zig").writeJsonString;
+const writeJsonString = @import("../../sdk/util/json_text.zig").write;
 const sendAnthropicEvent = @import("../api/anthropic.zig").sendAnthropicEvent;
 
 const DeltaFields = struct {

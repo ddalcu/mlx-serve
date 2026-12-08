@@ -11,7 +11,7 @@ const shouldParseToolCalls = @import("../../chat/tools/pipeline.zig").shouldPars
 const getOrInitResponseStore = @import("store.zig").getOrInitResponseStore;
 const formatTimingsObject = @import("../format.zig").formatTimingsObject;
 const jsonEscape = @import("../format.zig").jsonEscape;
-const writeJsonString = @import("../format.zig").writeJsonString;
+const writeJsonString = @import("../../../sdk/util/json_text.zig").write;
 const sendResponsesEvent = @import("events.zig").sendResponsesEvent;
 
 pub fn renderResponsesToolsEcho(allocator: std.mem.Allocator, tools_val: ?std.json.Value) ![]const u8 {

@@ -206,12 +206,6 @@ pub fn formatPerfBracket(
     return s catch buf[0..0];
 }
 
-/// Direct-writer counterpart to `jsonEscape`: sanitizes ill-formed UTF-8 and writes `input`
-/// quoted and JSON-escaped directly into `w` with no intermediate heap buffer.
-pub fn writeJsonString(w: *std.Io.Writer, input: []const u8) std.Io.Writer.Error!void {
-    try json_text.write(w, input);
-}
-
 /// THE JSON string escaper for every response body. Every string here is model bytes
 /// somewhere and a token is a BPE fragment, so invalid UTF-8 is sanitized INSIDE the
 /// escaper (one U+FFFD per bad sequence); valid input passes through byte for byte.
@@ -285,28 +279,6 @@ test "jsonEscape empty string" {
     const result = try jsonEscape(allocator, "");
     defer allocator.free(result);
     try testing.expectEqualStrings("\"\"", result);
-}
-
-test "writeJsonString matches jsonEscape bit-for-bit with zero heap allocations on normal tokens" {
-    const a = testing.allocator;
-    const cases = [_][]const u8{
-        "",
-        "hello world",
-        "a\"b\\c\n\r\t\x00\x08\x0c\x1f",
-        "héllo \u{4e2d}\u{6587} \u{1F600} \xff\xc3x",
-    };
-    for (cases) |c| {
-        const expected = try jsonEscape(a, c);
-        defer a.free(expected);
-
-        var stack_buf: [1024]u8 = undefined;
-        var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, testing.failing_allocator);
-        var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
-        defer out.deinit();
-
-        try writeJsonString(&out.writer, c);
-        try testing.expectEqualStrings(expected, out.written());
-    }
 }
 
 test "utf8TrailingIncomplete complete ASCII" {
