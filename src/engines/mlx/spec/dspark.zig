@@ -140,17 +140,7 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         }
         if (try staysPlain(self, pol, allocator)) return try self.dsparkPlainPipelined(allocator);
         pol.plain_watch = null;
-        if (self.has_pending_logits or self.has_pending_token) switch (try self.drainPipelineForSpec(allocator)) {
-            .drained => |tok| return try mtpSerialOneToken(allocator, tok),
-            .stopped => {
-                if (self.ssmWrittenInPlace() or self.xfm.ownsModuleDecodeState()) {
-                    self.forwarded_stop = .{ self.next_token_id, 0 };
-                    self.forwarded_stop_len = 1;
-                }
-                return null;
-            },
-            .already_clean, .stay_disabled => return error.PipelineHalfState,
-        };
+        if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
     }
     if (try self.checkStop()) return null; // t1 is this block's first emit: stop before drafting
     if (plugin_driver.nativeDrafter(self.xfm) != null) return nativeRound(self, allocator);
@@ -499,12 +489,8 @@ fn stackRows(logits: []const mlx.mlx_array, vocab: usize, s: mlx.mlx_stream) !ml
     return out;
 }
 
-/// One round of the served plugin's own drafter (`NativeDrafter.step`): its tokens and the trunk token after them.
-fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
-    try plugin_settle.activate(self.xfm, &self.ctx);
-    // A forced commit (`commitForcedTokens`) leaves its last token in the model's state, whatever `dspark_pol` is:
-    // publish it and sample `t1` from its logits, so the drafter never takes it a second time.
-    if (self.has_pending_logits or self.has_pending_token) switch (try self.drainPipelineForSpec(allocator)) {
+fn drainDsparkPipeline(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    switch (try self.drainPipelineForSpec(allocator)) {
         .drained => |tok| return try mtpSerialOneToken(allocator, tok),
         .stopped => {
             if (self.ssmWrittenInPlace() or self.xfm.ownsModuleDecodeState()) {
@@ -514,7 +500,15 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
             return null;
         },
         .already_clean, .stay_disabled => return error.PipelineHalfState,
-    };
+    }
+}
+
+/// One round of the served plugin's own drafter (`NativeDrafter.step`): its tokens and the trunk token after them.
+fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    try plugin_settle.activate(self.xfm, &self.ctx);
+    // A forced commit (`commitForcedTokens`) leaves its last token in the model's state, whatever `dspark_pol` is:
+    // publish it and sample `t1` from its logits, so the drafter never takes it a second time.
+    if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
     const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens), abi.max_round_tokens - 1);
     var garbage: [spec_rounds.MAX_DRAFTS]u32 = undefined;
     const plan = try nativePlan(self, allocator, budget, &garbage);

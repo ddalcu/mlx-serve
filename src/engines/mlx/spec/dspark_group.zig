@@ -251,46 +251,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     defer gpa.free(best);
     var accepted: [MAX_SLOTS]u32 = @splat(0);
     var next: [MAX_SLOTS]u32 = undefined;
-    var draw_rows: [MAX_SLOTS]mlx.mlx_array = undefined;
-    var draw_params: [MAX_SLOTS]SamplingParams = undefined;
-    var draw_slot: [MAX_SLOTS]usize = undefined;
-    var n_draw: usize = 0;
-    defer for (draw_rows[0..n_draw]) |r| {
-        _ = mlx.mlx_array_free(r);
-    };
-    var off: usize = 0;
-    for (gens, chunks[0..n], 0..) |gen, ch, k| {
-        defer off += ch.len;
-        if (ch.len == 1) {
-            const row = try rowsOf(logits, off, 1, mdl.vocab, mdl.s);
-            defer _ = mlx.mlx_array_free(row);
-            var r = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(r);
-            try mlx.check(mlx.mlx_reshape(&r, row, &[_]c_int{ 1, 1, @intCast(mdl.vocab) }, 3, mdl.s));
-            draw_rows[n_draw] = r;
-            draw_params[n_draw] = gen.sampling;
-            draw_slot[n_draw] = k;
-            n_draw += 1;
-        } else if (gen.dspark_stochastic) {
-            const rows_l = try rowsOf(logits, off, ch.len, mdl.vocab, mdl.s);
-            defer _ = mlx.mlx_array_free(rows_l);
-            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, mdl.vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy)), ch, gen.eos_token_ids);
-            accepted[k] = v.accepted;
-            next[k] = v.next_token;
-        } else {
-            const v = greedySlotVerdict(ch, best[off..], caps[k], gen.eos_token_ids);
-            accepted[k] = v.accepted;
-            next[k] = v.next_token;
-        }
-    }
-    if (n_draw > 0) {
-        var drawn: [MAX_SLOTS]i32 = undefined;
-        try sampleRows(drawn[0..n_draw], draw_rows[0..n_draw], draw_params[0..n_draw], mdl.s);
-        for (draw_slot[0..n_draw], drawn[0..n_draw], draw_params[0..n_draw]) |k, t, sp| {
-            next[k] = @intCast(t);
-            gens[k].sampling.draw = sp.draw;
-        }
-    }
+    try groupAcceptAndCap(gens, logits, chunks[0..n], best, kinds[0..n], caps[0..n], mdl.vocab, mdl.s, accepted[0..n], next[0..n]);
     cost.sample(n, rows, msOf(verify_watch.read()));
 
     // Each slot keeps its prefix, and teaches its drafting backoff what drafting cost the round (its share of the draft,
@@ -348,6 +309,60 @@ fn argmaxRows(gpa: std.mem.Allocator, logits: mlx.mlx_array, s: mlx.mlx_stream) 
     return gpa.dupe(i32, data[0..mlx.mlx_array_size(am32)]);
 }
 
+fn groupAcceptAndCap(
+    gens: []const *Generator,
+    logits: mlx.mlx_array,
+    chunks: []const []const u32,
+    best: []const i32,
+    kinds: []const Kind,
+    caps: []const u32,
+    vocab: usize,
+    s: mlx.mlx_stream,
+    accepted: []u32,
+    next: []u32,
+) !void {
+    var draw_rows: [MAX_SLOTS]mlx.mlx_array = undefined;
+    var draw_params: [MAX_SLOTS]SamplingParams = undefined;
+    var draw_slot: [MAX_SLOTS]usize = undefined;
+    var n_draw: usize = 0;
+    defer for (draw_rows[0..n_draw]) |r| {
+        _ = mlx.mlx_array_free(r);
+    };
+    var off: usize = 0;
+    for (gens, chunks, 0..) |gen, ch, k| {
+        defer off += ch.len;
+        if (ch.len == 1) {
+            const row = try rowsOf(logits, off, 1, vocab, s);
+            defer _ = mlx.mlx_array_free(row);
+            var r = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(r);
+            try mlx.check(mlx.mlx_reshape(&r, row, &[_]c_int{ 1, 1, @intCast(vocab) }, 3, s));
+            draw_rows[n_draw] = r;
+            draw_params[n_draw] = gen.sampling;
+            draw_slot[n_draw] = k;
+            n_draw += 1;
+        } else if (gen.dspark_stochastic) {
+            const rows_l = try rowsOf(logits, off, ch.len, vocab, s);
+            defer _ = mlx.mlx_array_free(rows_l);
+            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy)), ch, gen.eos_token_ids);
+            accepted[k] = v.accepted;
+            next[k] = v.next_token;
+        } else {
+            const v = greedySlotVerdict(ch, best[off..], caps[k], gen.eos_token_ids);
+            accepted[k] = v.accepted;
+            next[k] = v.next_token;
+        }
+    }
+    if (n_draw > 0) {
+        var drawn: [MAX_SLOTS]i32 = undefined;
+        try sampleRows(drawn[0..n_draw], draw_rows[0..n_draw], draw_params[0..n_draw], s);
+        for (draw_slot[0..n_draw], drawn[0..n_draw], draw_params[0..n_draw]) |k, t, sp| {
+            next[k] = @intCast(t);
+            gens[k].sampling.draw = sp.draw;
+        }
+    }
+}
+
 fn greedySlotVerdict(ch: []const u32, best: []const i32, cap: u32, stops: []const u32) dspark.Verdict {
     const cap_len = @min(ch.len, @as(usize, cap) +| 1);
     return dspark.stopPending(dspark.greedyVerdict(ch[0..cap_len], best[0..cap_len]), ch, stops);
@@ -355,6 +370,55 @@ fn greedySlotVerdict(ch: []const u32, best: []const i32, cap: u32, stops: []cons
 
 fn msOf(ns: u64) f32 {
     return @as(f32, @floatFromInt(ns)) / std.time.ns_per_ms;
+}
+
+test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots before EOS" {
+    const testing = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const eos = [_]u32{2};
+
+    var xfm: @import("../transformer.zig").Transformer = undefined;
+    xfm.s = s;
+    var g0: Generator = undefined;
+    g0.xfm = &xfm;
+    g0.eos_token_ids = &eos;
+    g0.dspark_stochastic = true;
+    g0.dspark_typical = null;
+    g0.dspark_typical_rounds = 0;
+    g0.sampling = .{ .temperature = 0.7, .seed = 11, .draw = 0 };
+    g0.prng = std.Random.DefaultPrng.init(11);
+
+    var g1: Generator = undefined;
+    g1.xfm = &xfm;
+    g1.eos_token_ids = &eos;
+    g1.dspark_stochastic = false;
+    g1.dspark_typical = null;
+    g1.sampling = .{ .temperature = 0 };
+
+    // 7 rows x 8 vocab: slot 0 [1, 5, 2(EOS), 7] (stochastic), slot 1 [3, 2(EOS), 4] (greedy).
+    var logits_buf: [7 * 8]f32 = @splat(0);
+    logits_buf[0 * 8 + 5] = 100;
+    logits_buf[1 * 8 + 2] = 100;
+    logits_buf[2 * 8 + 7] = 100;
+    logits_buf[3 * 8 + 6] = 100;
+    logits_buf[4 * 8 + 2] = 100;
+    logits_buf[5 * 8 + 4] = 100;
+    logits_buf[6 * 8 + 9 % 8] = 100;
+    const shape = [_]c_int{ 7, 8 };
+    const arr = mlx.mlx_array_new_data(&logits_buf, &shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(arr);
+
+    const ch0 = [_]u32{ 1, 5, 2, 7 };
+    const ch1 = [_]u32{ 3, 2, 4 };
+    const best = [_]i32{ 5, 2, 7, 6, 2, 4, 1 };
+    var accepted: [2]u32 = undefined;
+    var next: [2]u32 = undefined;
+    try groupAcceptAndCap(&.{ &g0, &g1 }, arr, &.{ &ch0, &ch1 }, &best, &.{ .stage, .stage }, &.{ 4, 4 }, 8, s, &accepted, &next);
+    try testing.expectEqual(@as(u32, 1), accepted[0]);
+    try testing.expectEqual(@as(u32, 2), next[0]);
+    try testing.expectEqual(@as(u32, 0), accepted[1]);
+    try testing.expectEqual(@as(u32, 2), next[1]);
 }
 
 test "dspark_group: two-slot greedySlotVerdict caps slot with [EOS, next] before EOS while keeping other slot" {

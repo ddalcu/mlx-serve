@@ -785,4 +785,19 @@ test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending
     gen.forwarded_stop_len = 0;
     try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
     try testing.expectEqual(@as(u32, 0), gen.forwarded_stop_len);
+
+    // [stop] on in-place SSM (not owns_decode_state): records forwarded_stop_len=1.
+    var dummy_ssm: [1]transformer_mod.SSMCacheEntry = undefined;
+    gen.ctx.ssm_entries = &dummy_ssm;
+    binding.parsed.cache.ssm_state.snapshot_policy = .in_place;
+    gen.done = false;
+    gen.step = 2;
+    gen.max_tokens = 3;
+    gen.next_token_id = 2;
+    gen.has_pending_logits = true;
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
+    try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
 }
