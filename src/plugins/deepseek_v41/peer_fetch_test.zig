@@ -720,8 +720,8 @@ test "peer transfer session: two sessions on one conversation each export their 
     const first = exportBySession(model_a, 1);
     try testing.expect(first == .ok);
     defer testing.allocator.free(first.ok.bytes);
-    // The longer commit reached past session 1's prompt and dropped its decode-end entry: its boundary goes.
-    try testing.expectEqual(@as(usize, 24), first.ok.n);
+    // Session 2's longer commit does not drop session 1's decode-end entry: its tail goes.
+    try testing.expectEqual(@as(usize, 27), first.ok.n);
     const second = exportBySession(model_a, 2);
     try testing.expect(second == .ok);
     defer testing.allocator.free(second.ok.bytes);
@@ -753,13 +753,13 @@ test "peer transfer session: an imported session stays exportable after another 
     defer testing.allocator.free(wire_78.ok.bytes);
     try testing.expect(importWire(model_b, wire_78.ok.bytes) == .ok);
 
-    // Session 77's next turn on B drops the reply: B drops every decode-end entry of that prompt.
+    // Session 77's next turn on B does not drop session 78's decode-end entry.
     const next_77 = try model_b.runGreedyTagged(&full_prompt, 2, true, 77);
     defer testing.allocator.free(next_77.tokens);
     const again = exportBySession(model_b, 78);
     try testing.expect(again == .ok);
     defer testing.allocator.free(again.ok.bytes);
-    try testing.expectEqual(@as(usize, 24), again.ok.n);
+    try testing.expectEqual(wire_78.ok.n, again.ok.n);
 }
 
 test "peer transfer session: an import another session's entry already covers still names its session" {
