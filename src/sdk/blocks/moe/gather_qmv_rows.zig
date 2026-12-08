@@ -79,7 +79,6 @@ pub fn moeDecodeDispatchArm(B: c_int, S: c_int, K: c_int, has_expert_bias: bool,
     const stock = composed or qwen4Standin().moe_gateup or qwen4Standin().moe_down;
     if (S == 1 and B >= 2 and B <= 8 and moeRowsFusedEnabled() and !stock) return .rows;
     if (B == 1 and S >= 2 and S <= 8 and moeVerifyRowsEnabled() and !stock) return .rows;
-    if (B >= 2 and S >= 2 and B * S <= 8 and moeRowsFusedEnabled() and moeVerifyRowsEnabled() and !stock) return .rows;
     if (do_sort) return .sorted;
     return .gather_qmv;
 }
@@ -179,8 +178,7 @@ test "moe decode dispatch: rows vs sorted vs gatherQmv" {
         try std.testing.expectEqual(MoeDecodeDispatchArm.rows, moeDecodeDispatchArm(b, 1, K, false, false));
     }
     try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(9, 1, K, false, false));
-    try std.testing.expectEqual(MoeDecodeDispatchArm.rows, moeDecodeDispatchArm(2, 2, K, false, false));
-    try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(3, 3, K, false, false));
+    try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(2, 2, K, false, false));
     try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(2, 1, K, true, false));
     try std.testing.expectEqual(MoeDecodeDispatchArm.gather_qmv, moeDecodeDispatchArm(1, 1, K, false, false));
     standin.qwen4_standin_override = .{ .moe_gateup = true };
@@ -215,8 +213,7 @@ test "moe decode dispatch: single-slot verify widths take the rows arm when enab
     }
     try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(1, 9, K, false, false));
     try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(1, 4, K, true, false));
-    try std.testing.expectEqual(MoeDecodeDispatchArm.rows, moeDecodeDispatchArm(2, 4, K, false, false));
-    try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(2, 5, K, false, false));
+    try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(2, 4, K, false, false));
     standin.qwen4_standin_override = .{ .moe_gateup = true };
     try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(1, 4, K, false, false));
     standin.qwen4_standin_override = .{};

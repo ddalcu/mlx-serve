@@ -65,6 +65,14 @@ const verifyRoutePack = verify_kernels.verifyRoutePack;
 const MoeMlpWeights = @import("../../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
 const expert_sum_block = @import("../../../sdk/blocks/moe/expert_sum.zig");
 
+/// Qwen4's rows-arm selector: extends the SDK's single-axis rows check to merged `[N, S]`
+/// multi-slot verify shapes (`B >= 2, S >= 2, B * S <= 8`) without altering other MoE models.
+fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
+    if (moeDecodeDispatchArm(B, S, K, false, clamped) == .rows) return true;
+    return B >= 2 and S >= 2 and B * S <= 8 and gather_qmv_rows.moeRowsFusedEnabled() and
+        moeDecodeDispatchArm(1, B * S, K, false, clamped) == .rows;
+}
+
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
     return qmatmulBits(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
@@ -495,7 +503,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         moe_reduced = true;
         shared_fused = shared_down != null;
         cost_arm = 1;
-    } else if (moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows and
+    } else if (qwen4MoeRowsArm(B, S, K, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
         try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null))
     {
