@@ -134,8 +134,7 @@ pub var sort_inv_kernel: Kernel = .{ .name = "msv_inkling2_sort_inv", .ins = &.{
 pub var moe_wide_kernel: Kernel = .{ .name = "msv_inkling2_moe_wide", .ins = &.{ "X", "W", "WS", "WB", "tiles", "tile_count", "SC", "PR", "RMAP" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/moe_wide.metal"), .header = bank_header };
 pub var moe_nax_up_kernel: Kernel = .{ .name = "msv_inkling2_moe_nax_up", .ins = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "params", "rmap", "esc", "caps" }, .outs = &.{"y"}, .source = kernelSource("plugins/inkling2/kernels/moe_nax_up.metal"), .header = gather_qmm_nax.NAX_HEADER ++ kernelSource("kernels/moe/gather_qmm_nax_mapped_header.metal") };
 pub var router_kernel: Kernel = .{ .name = "msv_inkling2_router", .ins = &.{ "X", "RT" }, .outs = &.{"SC"}, .source = kernelSource("plugins/inkling2/kernels/router.metal") };
-pub var relattn_nax_kernel: Kernel = .{ .name = "msv_inkling2_relattn_nax", .ins = &.{ "q", "k", "v", "rel", "rproj", "sinks", "GATE", "sizes", "params" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn_nax.metal"), .header = "#define MULTI 0\n" ++ kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
-pub var relattn_nax_pass_kernel: Kernel = .{ .name = "msv_inkling2_relattn_nax_pass", .ins = &.{ "q", "k", "v", "rel", "rproj", "sinks", "GATE", "SO_IN", "SML_IN", "sizes", "params" }, .outs = &.{ "out", "SO_OUT", "SML_OUT" }, .source = kernelSource("plugins/inkling2/kernels/relattn_nax.metal"), .header = "#define MULTI 1\n" ++ kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
+pub var relattn_nax_kernel: Kernel = .{ .name = "msv_inkling2_relattn_nax", .ins = &.{ "q", "k", "v", "rel", "rproj", "sinks", "GATE", "sizes", "params" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
 pub var relsplit_nax_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_nax", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
 pub var relsplit_lanes_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_lanes", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_lanes.metal"), .header = lanes_header, .contiguous = false };
 pub var relsplit_kernel: Kernel = .{ .name = "msv_inkling2_relsplit", .ins = &.{ "q", "k", "v", "kb", "vb", "rel", "sinks", "sizes", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false };
@@ -810,75 +809,36 @@ pub fn naxReadFull(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array,
     return naxReadFullMode(g, consts, q, k, v, rel_states, rproj, sinks, out_gate, false, window, global, offset, log_n_floor, log_alpha);
 }
 
-/// Key slice per pass in `relattn_nax.metal` on global layers: keeps each pass's K/V hot in SLC across all Q tiles.
-pub const nax_pass_keys: c_int = 16384;
-/// Minimum global KV length to split `relattn_nax` across passes (below this, K/V fits in SLC and one pass wins).
-pub const nax_pass_min_keys: c_int = 40960;
-
 /// Minimum global KV length where single-row NAX decode routes through `attendSlots` (compact `R`-wide bias instead of
 /// a `[1, H, 1, keys]` zero-filled bias tensor).
 pub const long_one_min_keys: c_int = 32768;
 
 pub fn naxReadFullMode(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, out_gate: ?Array, gate_raw: bool, window: c_int, global: bool, offset: c_int, log_n_floor: c_int, log_alpha: f32) !Array {
-    const pass_keys: c_int = if (ops.shape(k)[2] > nax_pass_min_keys) nax_pass_keys else 0;
-    return naxReadWithPass(g, consts, q, k, v, rel_states, rproj, sinks, out_gate, gate_raw, window, global, offset, log_n_floor, log_alpha, pass_keys);
-}
-
-/// One key-range pass `[kb, ke)` of `relattn_nax.metal` (`first`/`last` control accumulator load/store and output).
-pub fn naxReadPassSlice(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, out_gate: ?Array, gate_raw: bool, window: c_int, global: bool, offset: c_int, log_n_floor: c_int, log_alpha: f32, so_in: Array, sml_in: Array, kb: c_int, ke: c_int, first: bool, last: bool) ![3]Array {
     const dt = ops.dtype(q);
     const sh = ops.shape(q);
     const heads = sh[1];
     const s = sh[2];
     const hd = sh[3];
-    const hkv = ops.shape(k)[1];
-    const keys = ops.shape(k)[2];
     const params = if (consts != null and consts.?.rel_params.ctx != null)
         consts.?.rel_params
     else
         try g.fromSlice(f32, &.{ 1.0 / @sqrt(@as(f32, @floatFromInt(hd))), log_alpha }, &.{2});
     const gated_mode: c_int = if (out_gate == null) 0 else if (gate_raw) 2 else 1;
-    const grid_x = @divTrunc(s + 63, 64) * 128;
-    const out_spec: Out = .{ .shape = if (gated_mode != 0) &.{ 1, s, heads * hd } else &.{ 1, s, heads, hd }, .dtype = dt };
-    if (first and last) {
-        const o = try launchGrid(g, &relattn_nax_kernel, &.{
-            q, k, v, rel_states, rproj, sinks, out_gate orelse gather_qmm_nax.wtArg(.{}), try g.fromSlice(i32, &.{ s, keys, offset, log_n_floor }, &.{4}), params,
-        }, 1, .{out_spec}, .{ grid_x, heads, 1 }, .{ 128, 1, 1 }, &.{
-            .{ "T", .{ .dtype = dt } }, .{ "ST", .{ .dtype = ops.dtype(sinks) } }, .{ "D", .{ .int = hd } }, .{ "HQ", .{ .int = heads } }, .{ "HKV", .{ .int = hkv } },
-            .{ "R", .{ .int = ops.shape(rproj)[0] } }, .{ "DREL", .{ .int = ops.shape(rproj)[1] } }, .{ "WINDOW", .{ .int = window } }, .{ "GATED", .{ .int = gated_mode } }, .{ "GLOBAL", .{ .int = @intFromBool(global) } },
-        });
-        return .{ o[0], .{}, .{} };
-    }
-    return launchGrid(g, &relattn_nax_pass_kernel, &.{
-        q, k, v, rel_states, rproj, sinks, out_gate orelse gather_qmm_nax.wtArg(.{}), so_in, sml_in, try g.fromSlice(i32, &.{ s, keys, offset, log_n_floor, kb, ke }, &.{6}), params,
-    }, 3, .{
-        if (last) out_spec else unused,
-        if (last) unused else .{ .shape = &.{ heads, s, hd }, .dtype = .float32 },
-        if (last) unused else .{ .shape = &.{ heads, s, 2 }, .dtype = .float32 },
-    }, .{ grid_x, heads, 1 }, .{ 128, 1, 1 }, &.{
-        .{ "T", .{ .dtype = dt } }, .{ "ST", .{ .dtype = ops.dtype(sinks) } }, .{ "D", .{ .int = hd } }, .{ "HQ", .{ .int = heads } }, .{ "HKV", .{ .int = hkv } },
-        .{ "R", .{ .int = ops.shape(rproj)[0] } }, .{ "DREL", .{ .int = ops.shape(rproj)[1] } }, .{ "WINDOW", .{ .int = window } }, .{ "GATED", .{ .int = gated_mode } }, .{ "GLOBAL", .{ .int = @intFromBool(global) } },
-        .{ "FIRST", .{ .int = @intFromBool(first) } }, .{ "LAST", .{ .int = @intFromBool(last) } },
+    const o = try launchGrid(g, &relattn_nax_kernel, &.{
+        q, k, v, rel_states, rproj, sinks, out_gate orelse gather_qmm_nax.wtArg(.{}), try g.fromSlice(i32, &.{ s, ops.shape(k)[2], offset, log_n_floor }, &.{4}), params,
+    }, 1, .{.{ .shape = if (gated_mode != 0) &.{ 1, s, heads * hd } else &.{ 1, s, heads, hd }, .dtype = dt }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
+        .{ "T", .{ .dtype = dt } },
+        .{ "ST", .{ .dtype = ops.dtype(sinks) } },
+        .{ "D", .{ .int = hd } },
+        .{ "HQ", .{ .int = heads } },
+        .{ "HKV", .{ .int = ops.shape(k)[1] } },
+        .{ "R", .{ .int = ops.shape(rproj)[0] } },
+        .{ "DREL", .{ .int = ops.shape(rproj)[1] } },
+        .{ "WINDOW", .{ .int = window } },
+        .{ "GATED", .{ .int = gated_mode } },
+        .{ "GLOBAL", .{ .int = @intFromBool(global) } },
     });
-}
-
-pub fn naxReadWithPass(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, out_gate: ?Array, gate_raw: bool, window: c_int, global: bool, offset: c_int, log_n_floor: c_int, log_alpha: f32, pass_keys: c_int) !Array {
-    const keys = ops.shape(k)[2];
-    const step: c_int = if (pass_keys > 0 and window == 0 and keys > pass_keys) pass_keys else keys;
-    // Static 16-float device buffer: avoids a per-visit `zeros` op and stays >= 8 elements (`device`, not `constant`).
-    const dummy_f32 = gather_qmm_nax.wtArg(.{});
-    var so = dummy_f32;
-    var sml = dummy_f32;
-    var kb: c_int = 0;
-    while (true) {
-        const ke = @min(keys, kb + step);
-        const last = ke >= keys;
-        const o = try naxReadPassSlice(g, consts, q, k, v, rel_states, rproj, sinks, out_gate, gate_raw, window, global, offset, log_n_floor, log_alpha, so, sml, kb, ke, kb == 0, last);
-        if (last) return o[0];
-        so = o[1];
-        sml = o[2];
-        kb = ke;
-    }
+    return o[0];
 }
 
 /// The fold kernel's threads a threadgroup and vocab columns a thread.

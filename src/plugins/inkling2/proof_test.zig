@@ -5851,9 +5851,8 @@ test "inkling2 kernels: wide-prefill streams/norm/prep/raw-gate parity" {
     }
 }
 
-// Bar: multi-pass `relattn_nax` (`FIRST`/`LAST`) matches single-pass and op-chain on global log-scaled gated attention,
-// and non-NAX `splitParts`/`slotParts` cap splits to <= 128 via `splitKps`/`slotKps`.
-test "inkling2 kernels: relattn_nax multi-pass parity and bounded non-NAX split counts" {
+// Bar: non-NAX `splitParts`/`slotParts` cap splits to <= 128 via `splitKps`/`slotKps`.
+test "inkling2 kernels: bounded non-NAX split counts" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     const s = mlx.gpuStream();
@@ -5873,24 +5872,6 @@ test "inkling2 kernels: relattn_nax multi-pass parity and bounded non-NAX split 
     const sp = try kernels.splitParts(&g, q1, k1, v1, null, rel_b, sink_r, 0);
     try ops.eval(sp[0]);
     try testing.expect(ops.shape(sp[0])[0] <= 128);
-    if (!device.naxAvailable()) return;
-    const HQ: c_int = 6;
-    const HKV: c_int = 2;
-    const D: c_int = 128;
-    const R: c_int = 32;
-    const L: c_int = 40;
-    const S: c_int = 192;
-    const q = try randomRow(&g, a, 9920, &.{ 1, HQ, L, D }, 0.4, .bfloat16);
-    const k = try randomRow(&g, a, 9921, &.{ 1, HKV, S, D }, 0.4, .bfloat16);
-    const v = try randomRow(&g, a, 9922, &.{ 1, HKV, S, D }, 0.4, .bfloat16);
-    const rel = try randomRow(&g, a, 9923, &.{ 1, L, HQ, 16 }, 0.3, .bfloat16);
-    const rproj = try randomRow(&g, a, 9924, &.{ R, 16 }, 0.2, .bfloat16);
-    const sinks = try randomRow(&g, a, 9925, &.{ 1, L, HQ }, 0.5, .bfloat16);
-    const gate = try randomRow(&g, a, 9926, &.{L * HQ * D}, 0.5, .float32);
-    const mono = try kernels.naxReadWithPass(&g, null, q, k, v, rel, rproj, sinks, gate, false, 0, true, S - L, 16, 0.1, 0);
-    // 3 passes (pass_keys = 64 -> [0,64), [64,128), [128,192)): exercises FIRST=1/LAST=0, FIRST=0/LAST=0, FIRST=0/LAST=1.
-    const multi = try kernels.naxReadWithPass(&g, null, q, k, v, rel, rproj, sinks, gate, false, 0, true, S - L, 16, 0.1, 64);
-    try testing.expect((try parity.maxAbsDiffF32(multi, mono, s)) <= 1e-2);
 }
 
 // Bar: single-row long-context NAX decode (`prepWithConsts(..., keys=0)` + `tau` + compact-bias `slotsReadNax`) matches

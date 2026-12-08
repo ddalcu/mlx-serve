@@ -1704,12 +1704,9 @@ const DflashAttn = struct {
 };
 
 const NAX_DREL = 16;
-const nax_launch = metal.Launch{ .name = "msv_inkling2_relattn_nax", .inputs = &.{ "q", "k", "v", "rel", "rproj", "sinks", "GATE", "sizes", "params" }, .outputs = &.{"out"}, .source = source("plugins/inkling2/kernels/relattn_nax.metal"), .header = "#define MULTI 0\n" ++ source("kernels/common/mpp_tensor_ops.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
-const nax_pass_launch = metal.Launch{ .name = "msv_inkling2_relattn_nax_pass", .inputs = &.{ "q", "k", "v", "rel", "rproj", "sinks", "GATE", "SO_IN", "SML_IN", "sizes", "params" }, .outputs = &.{ "out", "SO_OUT", "SML_OUT" }, .source = source("plugins/inkling2/kernels/relattn_nax.metal"), .header = "#define MULTI 1\n" ++ source("kernels/common/mpp_tensor_ops.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+const nax_launch = metal.Launch{ .name = "msv_inkling2_relattn_nax", .inputs = &.{ "q", "k", "v", "rel", "rproj", "sinks", "GATE", "sizes", "params" }, .outputs = &.{"out"}, .source = source("plugins/inkling2/kernels/relattn_nax.metal"), .header = source("kernels/common/mpp_tensor_ops.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
 const NAX_ROWS = 16;
 const NAX_BK = 32;
-
-const NaxPass = enum { single, first, middle, last };
 
 /// A prompt's rows on the tensor unit: rows = query rows, n = KV heads (3 query heads each), k = keys, the rows at the last
 /// `rows` of them; `window` 0 on a global layer. Each SIMD group's 16 rows walk 32-key tiles from their first row's window
@@ -1722,7 +1719,6 @@ const RelNax = struct {
     window: usize,
     gated: u8 = 0,
     global: bool = false,
-    pass: NaxPass = .single,
     shape: Shape = undefined,
     /// `[HQ, L, SD]`, `[HKV, S, SD]` twice, `[L, HQ, NAX_DREL]`, `[R, NAX_DREL]`, `[L, HQ]`.
     q: []f64 = &.{},
@@ -1736,37 +1732,13 @@ const RelNax = struct {
     log_alpha: f64 = 0.2,
     log_n_floor: usize = 16,
     gate_view: mlx.mlx_array = .{},
-    args: [11]mlx.mlx_array = undefined,
+    args: [9]mlx.mlx_array = undefined,
     msg: [256]u8 = undefined,
 
     const Self = @This();
 
     fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype, window: usize, gated: u8, global: bool) Self {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a), .dt = dt, .window = window, .gated = gated, .global = global };
-    }
-
-    fn initPass(a: std.mem.Allocator, dt: mlx.mlx_dtype, window: usize, gated: u8, global: bool, pass: NaxPass) Self {
-        return .{ .rig = metal.Rig.init(a), .launch = &nax_pass_launch, .arena = .init(a), .dt = dt, .window = window, .gated = gated, .global = global, .pass = pass };
-    }
-
-    fn isFirst(self: *const Self) bool {
-        return self.pass == .single or self.pass == .first;
-    }
-
-    fn isLast(self: *const Self) bool {
-        return self.pass == .single or self.pass == .last;
-    }
-
-    fn passRange(self: *const Self, keys_n: usize) [2]usize {
-        if (self.pass == .single) return .{ 0, keys_n };
-        const p1 = (keys_n / (3 * NAX_BK)) * NAX_BK;
-        const p2 = ((2 * keys_n) / (3 * NAX_BK)) * NAX_BK;
-        return switch (self.pass) {
-            .single => .{ 0, keys_n },
-            .first => .{ 0, p1 },
-            .middle => .{ p1, p2 },
-            .last => .{ p2, keys_n },
-        };
     }
 
     fn freeGateView(self: *Self) void {
@@ -1786,26 +1758,12 @@ const RelNax = struct {
 
     pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
         if (shape.rows == 0 or shape.n == 0 or shape.k < shape.rows) return null;
-        if (self.pass != .single and shape.k < 3 * NAX_BK) return null;
         const hq: c_int = @intCast(shape.n * SG);
-        const rows_c: c_int = @intCast(shape.rows);
         var g = metal.Geometry{ .grid = .{ @intCast((shape.rows + 63) / 64 * 128), hq, 1 }, .tg = .{ 128, 1, 1 } };
-        if (self.isLast()) {
-            if (self.gated != 0)
-                g.out(&.{ 1, rows_c, hq * @as(c_int, SD) }, self.dt)
-            else
-                g.out(&.{ 1, rows_c, hq, @as(c_int, SD) }, self.dt);
-            if (self.pass != .single) {
-                g.out(&.{1}, .float32);
-                g.out(&.{1}, .float32);
-                g.unread = 0b110;
-            }
-        } else {
-            g.out(&.{1}, self.dt);
-            g.out(&.{ hq, rows_c, @as(c_int, SD) }, .float32);
-            g.out(&.{ hq, rows_c, 2 }, .float32);
-            g.unread = 0b001;
-        }
+        if (self.gated != 0)
+            g.out(&.{ 1, @intCast(shape.rows), hq * @as(c_int, SD) }, self.dt)
+        else
+            g.out(&.{ 1, @intCast(shape.rows), hq, @as(c_int, SD) }, self.dt);
         g.dtype("T", self.dt);
         g.dtype("ST", self.sinkDtype());
         g.int("D", @as(c_int, SD));
@@ -1816,10 +1774,6 @@ const RelNax = struct {
         g.int("WINDOW", @as(c_int, @intCast(self.window)));
         g.int("GATED", @as(c_int, self.gated));
         g.int("GLOBAL", @as(c_int, @intFromBool(self.global)));
-        if (self.pass != .single) {
-            g.int("FIRST", @as(c_int, @intFromBool(self.isFirst())));
-            g.int("LAST", @as(c_int, @intFromBool(self.isLast())));
-        }
         return g;
     }
 
@@ -1880,8 +1834,7 @@ const RelNax = struct {
             try self.rig.input(.float32, &.{ci(shape.rows * hq * SD)}, self.gate)
         else
             try self.rig.input(.float32, &.{16}, &@as([16]f64, @splat(0)));
-        const range = self.passRange(shape.k);
-        self.args[0..7].* = .{
+        self.args = .{
             try self.rig.input(self.dt, &.{ 1, ci(hq), ci(shape.rows), SD }, self.q),
             try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.k),
             try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.v),
@@ -1889,59 +1842,27 @@ const RelNax = struct {
             try self.rig.input(self.dt, &.{ R, NAX_DREL }, self.rproj),
             try self.rig.input(self.sinkDtype(), &.{ 1, ci(shape.rows), ci(hq) }, self.sinks),
             gate_in,
+            try self.rig.input(.int32, &.{4}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k), @floatFromInt(offset), @floatFromInt(floor) }),
+            params,
         };
-        if (self.pass == .single) {
-            self.args[7..9].* = .{
-                try self.rig.input(.int32, &.{4}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k), @floatFromInt(offset), @floatFromInt(floor) }),
-                params,
-            };
-        } else {
-            const so_in, const sml_in = if (self.isFirst()) blk: {
-                const dummy = try self.rig.input(.float32, &.{8}, &@as([8]f64, @splat(0)));
-                break :blk .{ dummy, dummy };
-            } else blk: {
-                const state_n = hq * shape.rows * (SD + 2);
-                const st_want = try a.alloc(f64, state_n);
-                const st_allow = try a.alloc(f64, state_n);
-                try self.outputsRange(range[0], false, st_want, st_allow);
-                const so_n = hq * shape.rows * SD;
-                break :blk .{
-                    try self.rig.input(.float32, &.{ ci(hq), ci(shape.rows), SD }, st_want[0..so_n]),
-                    try self.rig.input(.float32, &.{ ci(hq), ci(shape.rows), 2 }, st_want[so_n..state_n]),
-                };
-            };
-            self.args[7..11].* = .{
-                so_in,
-                sml_in,
-                try self.rig.input(.int32, &.{6}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k), @floatFromInt(offset), @floatFromInt(floor), @floatFromInt(range[0]), @floatFromInt(range[1]) }),
-                params,
-            };
-        }
         return true;
     }
 
     pub fn run(self: *Self) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, if (self.pass == .single) self.args[0..9] else &self.args);
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
     }
 
     pub fn count(self: *const Self) usize {
-        if (!self.isLast()) return self.shape.rows * self.shape.n * SG * (SD + 2);
         return self.shape.rows * self.shape.n * SG * SD;
     }
 
     fn elem(self: *const Self) spec.Elem {
-        if (!self.isLast()) return .f32;
         return if (self.dt == .bfloat16) .bf16 else .f16;
     }
 
     /// Float64's outputs and what the device may differ by: the shared online softmax over each row's tiles (P rounded to
     /// the input type before P V, the 128-term f32 score sums, the fast exp), then the output's own rounding (and gate).
     fn outputs(self: *const Self, want: []f64, allow: []f64) !void {
-        const range = self.passRange(self.shape.k);
-        try self.outputsRange(range[1], self.isLast(), want, allow);
-    }
-
-    fn outputsRange(self: *const Self, k_end_cap: usize, final_out: bool, want: []f64, allow: []f64) !void {
         const a = self.rig.a;
         const l = self.shape.rows;
         const keys_n = self.shape.k;
@@ -1961,7 +1882,6 @@ const RelNax = struct {
         const wide = self.dt == .bfloat16;
         const soft = attn.Soft{ .base2 = true, .p_unit = if (wide) 0x1p-8 else 0x1p-11, .p_abs = if (wide) 0 else 0x1p-25 };
         const out_unit: f64 = if (wide) 0x1p-8 else 0x1p-11;
-        const so_n = hq * l * SD;
         for (0..l) |r| for (0..hq) |h| {
             const kv = h / SG;
             const at = keys_n - l + r;
@@ -1973,16 +1893,15 @@ const RelNax = struct {
             const g0 = r / NAX_ROWS * NAX_ROWS;
             const d0 = keys_n - l + g0;
             const d_last = keys_n - l + @min(g0 + NAX_ROWS, l) - 1;
-            const pass_end = @min(d_last + 1, k_end_cap);
             const k_begin: usize = if (self.window > 0 and d0 + 1 > self.window) (d0 + 1 - self.window) / NAX_BK * NAX_BK else 0;
             const q = self.q[(h * l + r) * SD ..][0..SD];
             var n: usize = 0;
             var nb: usize = 0;
             var t0 = k_begin;
-            while (t0 < pass_end) : (t0 += NAX_BK) {
+            while (t0 <= d_last) : (t0 += NAX_BK) {
                 for (t0..@min(t0 + NAX_BK, keys_n)) |j| {
                     const vrow = self.v[(kv * keys_n + j) * SD ..][0..SD];
-                    if (j >= pass_end or j > at or (self.window > 0 and at - j >= self.window)) {
+                    if (j > at or (self.window > 0 and at - j >= self.window)) {
                         keys[n] = .{ .s = -std.math.inf(f64), .on = false, .v = vrow };
                         n += 1;
                         continue;
@@ -2011,19 +1930,6 @@ const RelNax = struct {
                 nb += 1;
             }
             const row = attn.online(soft, .{ .m = @as(f32, @floatCast(self.sinks[r * hq + h] * LOG2E)), .l = 1 }, keys[0..n], ends[0..nb], o, eo);
-            if (!final_out) {
-                const base = (h * l + r) * SD;
-                for (o, eo, 0..) |x, e, c| {
-                    want[base + c] = x;
-                    allow[base + c] = host.allowance(e) + host.U * @abs(x);
-                }
-                const ml = so_n + (h * l + r) * 2;
-                want[ml] = row.m;
-                want[ml + 1] = row.l;
-                allow[ml] = host.allowance(row.em) + host.U * @abs(row.m);
-                allow[ml + 1] = host.allowance(row.el) + host.U * @abs(row.l);
-                continue;
-            }
             attn.normalize(row, o, eo);
             for (o, eo, 0..) |x, e, c| {
                 const i = (r * hq + h) * SD + c;
@@ -2060,33 +1966,6 @@ const RelNax = struct {
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
         const x = self.args;
-        if (self.pass != .single) {
-            const range = self.passRange(self.shape.k);
-            const o = try kernels.naxReadPassSlice(
-                &g,
-                null,
-                x[0],
-                x[1],
-                x[2],
-                x[3],
-                x[4],
-                x[5],
-                if (self.gated != 0) x[6] else null,
-                self.gated == 2,
-                @intCast(self.window),
-                self.global,
-                @intCast(if (self.global) self.shape.k - self.shape.rows else 0),
-                @intCast(if (self.global) self.log_n_floor else 0),
-                if (self.global) @floatCast(self.log_alpha) else 0.0,
-                x[7],
-                x[8],
-                @intCast(range[0]),
-                @intCast(range[1]),
-                self.isFirst(),
-                self.isLast(),
-            );
-            return if (self.isLast()) self.rig.bytesOf(&.{o[0]}) else self.rig.bytesOf(&.{ o[1], o[2] });
-        }
         const out = if (self.gated == 0 and !self.global)
             try kernels.naxRead(&g, x[0], x[1], x[2], x[3], x[4], x[5], @intCast(self.window))
         else
@@ -5321,22 +5200,6 @@ pub fn register(set: *kc.Set) !void {
             .served = &.{ .{ .rows = 70, .n = 1, .k = 1200 }, .{ .rows = 40, .n = 2, .k = 64 } },
         }, null);
     };
-    inline for (.{
-        .{ NaxPass.first, "first pass" },
-        .{ NaxPass.middle, "middle pass" },
-        .{ NaxPass.last, "last pass" },
-    }) |p| {
-        try set.add(RelNax, .initPass(set.a, .bfloat16, 0, 1, true, p[0]), .{
-            .name = "inkling2 relattn_nax bf16 (global, gated + log-scaled, " ++ p[1] ++ ")",
-            .accum = .none,
-            .depth = host.depthOne,
-            .out = if (p[0] == .last) .bf16 else .f32,
-            .nan = .{ .stated = "a planted NaN or infinity reaches every row whose key tiles hold it, a masked key's value at weight 0 included" },
-            .nax = true,
-            .tiles = .{ .{ .size = 64, .min = 1 }, .{}, .{ .size = NAX_BK, .min = 1 } },
-            .served = &.{ .{ .rows = 70, .n = 1, .k = 1200 }, .{ .rows = 40, .n = 2, .k = 128 } },
-        }, null);
-    }
     try set.add(RelComb, .init(set.a), .{
         .name = "inkling2 relcomb bf16",
         .accum = .f32,
@@ -5698,7 +5561,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
     };
-    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2, false, .float32), MarkovFoldBatch(4, false, .float32), MarkovFoldBatch(9, false, .float32), MarkovFoldBatch(2, true, .bfloat16), MarkovFoldBatch(4, true, .bfloat16), MarkovFoldBatch(6, true, .bfloat16), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false, false, 3), Norm(.bfloat16, true, false, 1), Norm(.bfloat16, false, true, 3), Norm(.bfloat16, false, true, 1), Norm(.float32, false, false, 3), Norm(.float32, true, false, 1), Norm(.float32, false, true, 3), Norm(.float32, false, true, 1), NormEx(.bfloat16, false, true, 3, false, true), NormEx(.bfloat16, false, true, 3, true, true), NormEx(.bfloat16, false, true, 3, true, false), NormEx(.float16, false, true, 3, true, true), NormEx(.float32, false, true, 3, true, false) }) |T| {
+    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2, false, .float32), MarkovFoldBatch(4, false, .float32), MarkovFoldBatch(9, false, .float32), MarkovFoldBatch(2, true, .bfloat16), MarkovFoldBatch(4, true, .bfloat16), MarkovFoldBatch(6, true, .bfloat16), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false, false, 3), Norm(.bfloat16, true, false, 1), Norm(.bfloat16, false, true, 3), Norm(.bfloat16, false, true, 1), Norm(.float32, false, false, 3), Norm(.float32, true, false, 1), Norm(.float32, false, true, 3), Norm(.float32, false, true, 1), NormEx(.bfloat16, false, true, 3, false, true), NormEx(.bfloat16, false, true, 3, true, true), NormEx(.bfloat16, false, true, 3, true, false), NormEx(.float16, false, true, 3, true, true), NormEx(.float32, false, true, 3, true, false) }) |T| {
         const k = set.kernels.items[at];
         at += 1;
         // Off NAX the tensor-unit and NAX kernels are not dispatched.
