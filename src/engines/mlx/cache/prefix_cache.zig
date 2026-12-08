@@ -1998,8 +1998,8 @@ pub const HotPrefixCache = struct {
 
     pub fn pinPeerBoundary(self: *HotPrefixCache, entry_id: u64) bool {
         for (self.entries.items) |*e| {
-            if (e.id != entry_id) continue;
-            if (e.checked_out_by == null) e.checked_out_by = peer_boundary_checkout;
+            if (e.id != entry_id or e.checked_out_by != null) continue;
+            e.checked_out_by = peer_boundary_checkout;
             return true;
         }
         return false;
@@ -15394,23 +15394,9 @@ test "HotPrefixCache module: claimCovering checks session tip even when older bo
         const claim = hc.claimCovering(binding, ids[0..512], &.{}, false, dense, 7) orelse return error.TestExpectedClaim;
         try testing.expectEqual(@as(u64, 0), claim.seq);
         try testing.expectEqual(tip_before.seq, hc.sessionTip(7).?.seq);
+        var other_variant = binding;
+        other_variant.variant = 99;
+        try testing.expectEqual(@as(?ModuleCommit, null), hc.claimCovering(other_variant, ids[0..512], &.{}, false, dense, 7));
+        try testing.expectEqual(tip_before.seq, hc.sessionTip(7).?.seq);
     }
-}
-
-test "HotPrefixCache module: pinPeerBoundary accepts checked-out boundary without releasing slot checkout" {
-    var fake: ModuleFake = .{};
-    var bound: plugin_driver.Bound = undefined;
-    var xfm: transformer_mod.Transformer = undefined;
-    const binding = fake.bind(&bound, &xfm);
-    var cache = HotPrefixCache.init(testing.allocator, 8);
-    defer cache.deinit();
-    var boundary: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
-    const entry_id = (try boundary.putSession(&cache, binding, &.{}, 7)).ok.entry_id;
-    cache.entries.items[0].checked_out_by = 42;
-
-    try testing.expect(cache.pinPeerBoundary(entry_id));
-    try testing.expectEqual(@as(?usize, 42), cache.entries.items[0].checked_out_by);
-    cache.unpinPeerBoundary();
-    try testing.expectEqual(@as(?usize, 42), cache.entries.items[0].checked_out_by);
-    cache.releaseCheckout(42, "test");
 }
