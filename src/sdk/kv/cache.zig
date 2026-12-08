@@ -728,7 +728,7 @@ pub const KVCache = struct {
             entry.initialized = true;
         }
 
-        const buf_cap = if (entry.buf_cap > 0 and cachedDims()) entry.buf_cap else bufferCapacity(entry.keys);
+        const buf_cap = if (entry.buf_cap > 0) entry.buf_cap else bufferCapacity(entry.keys);
 
         // 5. slice_update each buffer at offset.
         const at = entry.offset - entry.base;
@@ -847,53 +847,7 @@ pub const KVCache = struct {
         const new_len_c: c_int = new_shape[2];
         const new_len: usize = @intCast(new_len_c);
 
-        const fast = cachedDims();
-        const old_base = entry.base;
-        const old_offset = entry.offset;
-        // A chunk past the ring's `keep` writes only the rows a later read can reach: the view needs `max_seq`.
-        const new_base: usize = if (tailOnlyRingWrite() and entry.keep > 0 and max_seq > 0 and max_seq <= entry.keep and old_offset + new_len > entry.keep)
-            ((old_offset + new_len - entry.keep) / ring_drop_align) * ring_drop_align
-        else
-            0;
-        const drop_new: usize = if (new_base > old_offset) new_base - old_offset else 0;
-
-        var tail_k: mlx.mlx_array = .{};
-        defer resetArray(&tail_k);
-        var tail_v: mlx.mlx_array = .{};
-        defer resetArray(&tail_v);
-        const write_len: usize = new_len - drop_new;
-        const write_len_c: c_int = @intCast(write_len);
-        var shifted_base = false;
-        errdefer if (shifted_base) {
-            entry.base = old_base;
-            entry.offset = old_offset;
-        };
-        const chunk_k: mlx.mlx_array = if (drop_new > 0) blk: {
-            const drop_c: c_int = @intCast(drop_new);
-            const v_head_dim: c_int = if (entry.buf_cap > 0 and entry.v_dim > 0) entry.v_dim else mlx.getShape(new_v)[3];
-            const strides = [_]c_int{ 1, 1, 1, 1 };
-            try mlx.check(mlx.mlx_slice(&tail_k, new_k, &[_]c_int{ 0, 0, drop_c, 0 }, 4, &[_]c_int{ new_shape[0], new_shape[1], new_len_c, new_shape[3] }, 4, &strides, 4, s));
-            try mlx.check(mlx.mlx_slice(&tail_v, new_v, &[_]c_int{ 0, 0, drop_c, 0 }, 4, &[_]c_int{ new_shape[0], new_shape[1], new_len_c, v_head_dim }, 4, &strides, 4, s));
-            if (entry.shared_view) {
-                resetArray(&entry.keys);
-                resetArray(&entry.values);
-                entry.initialized = false;
-                entry.buf_cap = 0;
-                entry.buf_b = 0;
-                entry.buf_h = 0;
-                entry.k_dim = 0;
-                entry.v_dim = 0;
-                entry.shared_view = false;
-                entry.shared_rows = 0;
-            }
-            entry.base = new_base;
-            entry.offset = new_base;
-            shifted_base = true;
-            break :blk tail_k;
-        } else new_k;
-        const chunk_v: mlx.mlx_array = if (drop_new > 0) tail_v else new_v;
-
-        const grow = self.planGrow(entry, write_len);
+        const grow = self.planGrow(entry, new_len);
         if (entry.shared_view) {
             if (entry.initialized and grow == null) {
                 const k_owned = try materializedOwnedCopy(s, entry.keys);
@@ -906,9 +860,9 @@ pub const KVCache = struct {
             entry.shared_view = false;
         }
 
-        // 3. Grow buffer if needed (read new_v shape only on first grow / unknown v_dim).
+        // 3. Grow buffer if needed (read new_v's shape only on the first grow or an unknown record).
         if (grow) |g| {
-            const v_head_dim: c_int = if (fast and entry.buf_cap > 0 and entry.v_dim > 0) entry.v_dim else mlx.getShape(new_v)[3];
+            const v_head_dim: c_int = if (entry.buf_cap > 0 and entry.v_dim > 0) entry.v_dim else mlx.getShape(new_v)[3];
             const dtype = mlx.mlx_array_dtype(new_k);
             kv_cap_buf_grows += 1;
             try growQuantBuf(s, &entry.keys, g, new_shape[0], new_shape[1], new_shape[3], dtype);
@@ -922,7 +876,9 @@ pub const KVCache = struct {
             entry.initialized = true;
         }
 
-        const meta = fast and entry.buf_cap > 0;
+        // The entry's recorded buffer dims: every grow, restore and ring tail sets them, and an outside loader's buffers
+        // are read once above. A record that is still unknown (0) reads the arrays.
+        const meta = entry.buf_cap > 0;
         const buf_b = if (meta) entry.buf_b else new_shape[0];
         const buf_h = if (meta) entry.buf_h else new_shape[1];
         const k_dim = if (meta) entry.k_dim else new_shape[3];
@@ -933,14 +889,13 @@ pub const KVCache = struct {
             assertEntryBufMeta(entry);
         }
 
-        // 4. slice_update — write chunk_k/chunk_v into buffer at offset
+        // 4. slice_update — write new_k/new_v into buffer at offset
         const write_off = entry.offset - entry.base;
-        try writeAtOffsetKnown(s, &entry.keys, write_off, write_len_c, buf_b, buf_h, k_dim, chunk_k);
-        try writeAtOffsetKnown(s, &entry.values, write_off, write_len_c, buf_b, buf_h, v_dim, chunk_v);
+        try writeAtOffsetKnown(s, &entry.keys, write_off, new_len_c, buf_b, buf_h, k_dim, new_k);
+        try writeAtOffsetKnown(s, &entry.values, write_off, new_len_c, buf_b, buf_h, v_dim, new_v);
 
         // 5. Update offset and absolute step
-        entry.offset += write_len;
-        shifted_base = false;
+        entry.offset += new_len;
         if (layer == 0) self.step += new_len;
 
         // 6. Create views for attention.
@@ -1007,18 +962,6 @@ pub const KVCache = struct {
         }
     }
 
-    /// Rewrite under measurement (cached-dims reads): the update and view paths read the entry's recorded buffer dims
-    /// instead of asking each array. Kept ungated or dropped by its own A/B; until then a NAX Mac only.
-    fn cachedDims() bool {
-        return @import("../../mlx/device.zig").device().nax;
-    }
-
-    /// Rewrite under measurement (tail-only ring write): a chunk longer than a ring's `keep` writes only the rows a later
-    /// read can reach. Kept ungated or dropped by its own A/B; until then a NAX Mac only.
-    fn tailOnlyRingWrite() bool {
-        return @import("../../mlx/device.zig").device().nax;
-    }
-
     fn resetArray(arr: *mlx.mlx_array) void {
         if (arr.ctx != null) {
             _ = mlx.mlx_array_free(arr.*);
@@ -1037,7 +980,7 @@ pub const KVCache = struct {
 
     fn entryCapacity(entry: *const KVCacheEntry) usize {
         if (!entry.initialized) return 0;
-        if (entry.buf_cap > 0 and cachedDims()) {
+        if (entry.buf_cap > 0) {
             if (std.debug.runtime_safety) {
                 std.debug.assert(entry.buf_cap == bufferCapacity(entry.keys));
             }
