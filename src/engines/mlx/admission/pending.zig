@@ -9,9 +9,48 @@ const testing = std.testing;
 const holdsForMemory = @import("../batching/verdict.zig").holdsForMemory;
 const admissionFits = @import("../batching/verdict.zig").admissionFits;
 const liveDecodingCount = @import("../batching/verdict.zig").liveDecodingCount;
+const HotPrefixCache = @import("../cache/prefix_cache.zig").HotPrefixCache;
+const model_mod = @import("../../../sdk/config/model.zig");
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
 const scheduler_mod = @import("../scheduler.zig");
+
+const NumbersFn = @TypeOf(scheduler_mod.prefill_admission_numbers.?);
+
+pub const HoldProbe = struct {
+    sch: *Scheduler,
+    slot: *const Slot,
+    cfg: *const model_mod.ModelConfig,
+    numbers_fn: NumbersFn,
+    live: usize,
+    last_need: u64 = 0,
+    last_active: u64 = 0,
+
+    /// `credit` stands in for memory an eviction could return: it only decides whether evicting is worth trying, never the verdict.
+    pub fn fitsWithCredit(self: *HoldProbe, credit: u64) bool {
+        const bill = self.numbers_fn(self.cfg, self.slot.full_prompt.len, self.slot.max_tokens, self.slot.cache.config, self.slot.enable_mtp);
+        const active_now = system.memoryNow().active;
+        self.last_need = bill[0];
+        self.last_active = active_now;
+        return admissionFits(bill[0], bill[1] +| credit, self.sch.promise_ledger.outstanding(active_now), self.sch.gen_reserve_bytes, self.live);
+    }
+
+    pub fn fitsNow(ctx: ?*anyopaque) bool {
+        const self: *HoldProbe = @ptrCast(@alignCast(ctx.?));
+        return self.fitsWithCredit(0);
+    }
+};
+
+/// With company and no room, evict LRU entries from the requesting model's hot cache (never a checked-out one,
+/// never the last restored one) and decide on the memory actually freed, never on credit.
+pub fn holdsAfterEviction(cache: ?*HotPrefixCache, prompt: []const u32, probe: *HoldProbe) bool {
+    const has_company = probe.live > 0 or probe.sch.gen_reserve_bytes > 0;
+    if (!holdsForMemory(probe.fitsWithCredit(0), has_company)) return false;
+    const hc = cache orelse return true;
+    if (!probe.fitsWithCredit(hc.reclaimableBytesFor(prompt))) return true;
+    _ = hc.evictLruToAdmit(prompt.len, probe, HoldProbe.fitsNow, true);
+    return !probe.fitsWithCredit(0);
+}
 
 /// Cold bill against live memory; the gated arch runs its own warm pass inside `runPrefill`.
 pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
@@ -22,13 +61,17 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     // A prefill hosting a nested admission holds memory but is in no list: it is company too.
     const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
     if (live == 0) sch.promise_ledger = .{};
-    const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
-    const active_now = system.memoryNow().active;
-    const fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
-    if (!holdsForMemory(fits, live > 0 or sch.gen_reserve_bytes > 0)) {
+    var probe: HoldProbe = .{
+        .sch = sch,
+        .slot = slot,
+        .cfg = cfg,
+        .numbers_fn = numbers_fn,
+        .live = live,
+    };
+    if (!holdsAfterEviction(slot.model.prefix_cache, slot.full_prompt, &probe)) {
         if (slot.memory_promised == 0) {
-            slot.memory_promised = bill[0];
-            sch.promise_ledger.admit(bill[0], active_now);
+            slot.memory_promised = probe.last_need;
+            sch.promise_ledger.admit(probe.last_need, probe.last_active);
         }
         return false;
     }
@@ -177,4 +220,66 @@ test "admitPendingTick: non-exclusive concurrency and queue order preserved" {
         try testing.expectEqual(@as(usize, 0), small[0]);
         try testing.expectEqual(@as(usize, 1), small[1]);
     }
+}
+
+test "holdsAfterEviction: evicts reclaimable hot cache to admit beside live requests, holds without room" {
+    const mlx = @import("../../../mlx/ffi.zig");
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const KVCache = @import("../transformer.zig").KVCache;
+    const KVQuantConfig = @import("../transformer.zig").KVQuantConfig;
+    const s = mlx.gpuStream();
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    const shape = [_]c_int{ 1, 1, 256, 64 };
+    var k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k);
+    try mlx.check(mlx.mlx_ones(&k, &shape, 4, .float16, s));
+    var view = try cache.update(0, k, k, s, 0);
+    view.deinit();
+    try mlx.check(mlx.mlx_array_eval(cache.entries[0].keys));
+    try mlx.check(mlx.mlx_array_eval(cache.entries[0].values));
+    var cached_toks: [256]u32 = undefined;
+    for (&cached_toks, 0..) |*t, i| t.* = @intCast(i + 10);
+    _ = try hc.commit(&cache, &cached_toks, false);
+    const reclaimable = hc.reclaimableBytesFor(&.{ 99, 98, 97, 96 });
+    try testing.expect(reclaimable > 0);
+
+    var sch: Scheduler = undefined;
+    sch.promise_ledger = .{};
+    sch.gen_reserve_bytes = 0;
+    var slot: Slot = undefined;
+    var prompt = [_]u32{ 99, 98, 97, 96 };
+    slot.full_prompt = &prompt;
+    slot.max_tokens = 16;
+    slot.cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = KVQuantConfig.dense };
+    slot.enable_mtp = true;
+
+    const Fake = struct {
+        var avail: u64 = 0;
+        var hc_ptr: *HotPrefixCache = undefined;
+        fn numbers(_: *const model_mod.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
+            // Once the hot cache entry is evicted, its freed memory makes the request fit.
+            const freed: u64 = if (hc_ptr.entryCount() == 0) 1 << 30 else 0;
+            return .{ 1 << 20, avail + freed };
+        }
+    };
+    Fake.hc_ptr = &hc;
+    Fake.avail = (1 << 20) + @import("../scheduler/params.zig").SIBLING_MARGIN_BYTES - 1; // 1 B short beside live > 0 without eviction
+    const cfg: model_mod.ModelConfig = .{};
+    var probe: HoldProbe = .{ .sch = &sch, .slot = &slot, .cfg = &cfg, .numbers_fn = &Fake.numbers, .live = 1 };
+
+    try testing.expect(!holdsAfterEviction(&hc, slot.full_prompt, &probe));
+    try testing.expectEqual(@as(usize, 0), hc.entryCount());
+    // With an empty cache and no reclaimable bytes, a tight request still holds.
+    Fake.avail = 0;
+    const Tight = struct {
+        fn numbers(_: *const model_mod.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
+            return .{ 1 << 20, 0 };
+        }
+    };
+    probe.numbers_fn = &Tight.numbers;
+    try testing.expect(holdsAfterEviction(&hc, slot.full_prompt, &probe));
 }
