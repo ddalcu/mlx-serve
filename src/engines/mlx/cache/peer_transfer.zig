@@ -1463,3 +1463,44 @@ test "peer import: retrying a partial transfer after current boundary moved to S
     try testing.expectEqual(b2_tip.id, h.hc.sessionTip(77).?.id);
     try testing.expectEqual(b2_tip.seq, h.hc.sessionTip(77).?.seq);
 }
+
+test "peer import: two sessions with identical prompt and reply keep both tails across bundle imports" {
+    const testing = std.testing;
+    const old_fits = PeerBundleTest.scheduler_mod.prefill_admission_fits;
+    defer PeerBundleTest.scheduler_mod.prefill_admission_fits = old_fits;
+    PeerBundleTest.scheduler_mod.prefill_admission_fits = null;
+
+    const limits = PeerBundleTest.memory_ceiling.overrides();
+    const prev_limits = limits.*;
+    defer limits.* = prev_limits;
+    limits.* = .{
+        .static_ceiling = 256 * 1024 * 1024,
+        .device_working_set = 256 * 1024 * 1024,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 256 * 1024 * 1024, .request = 256 * 1024 * 1024 },
+        .mlx = .{ .active = 0, .pool = 0 },
+    };
+
+    const h = try PeerBundleTest.Harness.init(testing.allocator, testing.io, 8);
+    defer h.deinit();
+
+    const b_77 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4 }, 77, "base");
+    defer testing.allocator.free(b_77);
+    const t_77 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4, 5, 6 }, 77, "tail");
+    defer testing.allocator.free(t_77);
+    const w_77 = try PeerBundleTest.makeBundle(testing.allocator, b_77, t_77, 5);
+    defer testing.allocator.free(w_77);
+
+    const b_78 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4 }, 78, "base");
+    defer testing.allocator.free(b_78);
+    const t_78 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4, 5, 6 }, 78, "tail");
+    defer testing.allocator.free(t_78);
+    const w_78 = try PeerBundleTest.makeBundle(testing.allocator, b_78, t_78, 5);
+    defer testing.allocator.free(w_78);
+
+    try testing.expect((try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, w_77)) == .ok);
+    try testing.expect((try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, w_78)) == .ok);
+
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, h.hc.ramTailOfTip(h.hc.sessionTip(77).?, 77).?.tokens);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, h.hc.ramTailOfTip(h.hc.sessionTip(78).?, 78).?.tokens);
+}
