@@ -3444,6 +3444,37 @@ test "yue2 GPU parity: NAR W8A8 + qkvRope + addNorm match bf16 reference" {
     try testing.expect(m.cos > 0.995 and m.rms > 0.97 and m.rms < 1.03);
 }
 
+/// The memory a loaded engine from the pack at `dir` holds; the int8 NAR copies are evaluated by the conversion.
+fn loadResident(io: std.Io, a: std.mem.Allocator, dir: []const u8) !usize {
+    var before: usize = 0;
+    _ = mlx.mlx_get_active_memory(&before);
+    const e = try Engine.load(io, a, dir);
+    defer e.deinit();
+    w8a8.dropMemo();
+    var after: usize = 0;
+    _ = mlx.mlx_get_active_memory(&after);
+    return after -| before;
+}
+
+// The NAR's int8 copies replace the packed linears the bill names (`nar_self_attn.` / `nar_mlp.`): a prefix the
+// bill misses, or an original kept beside its copy, moves the resident delta off the billed one. YUE2_TEST_MODEL.
+test "yue2 NAR: the w8a8 load holds what its bill says" {
+    if (!@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("YUE2_TEST_MODEL") orelse return error.SkipZigTest);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const prev = w8a8.w8a8State().enabled;
+    defer w8a8.w8a8State().enabled = prev;
+    w8a8.w8a8State().enabled = false;
+    const packed_bytes = try loadResident(io, testing.allocator, dir);
+    w8a8.w8a8State().enabled = true;
+    const int8_bytes = try loadResident(io, testing.allocator, dir);
+    const billed = try w8a8.billedDelta(io, dir, &.{"model.safetensors"});
+    try w8a8.expectBilled(packed_bytes, int8_bytes, billed);
+    // The NAR is a small share of the pack, inside expectBilled's 5%-of-pack slack: hold it to a tenth of its own bill.
+    const got = @as(i64, @intCast(int8_bytes)) - @as(i64, @intCast(packed_bytes));
+    try testing.expect(billed != 0 and @abs(got - billed) * 10 < @abs(billed));
+}
+
 test "yue2 GPU parity: Oobleck fused Snake + snakeRes + odd/even convT1Overlap match unfused decoder" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
