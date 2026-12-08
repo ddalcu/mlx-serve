@@ -2711,3 +2711,191 @@ test "peer kv: the settings key moves with int8 prefill and the launch's adapter
     defer lora_stack.setLaunch("", null, &.{});
     try testing.expect(peer_transfer.modelSettingsKey(h.entry, cfg, xfm) != base);
 }
+
+test "dsv41 peer fetch: iQ layout_key is equal across TP widths and ranks while cache-affecting fields differ" {
+    const plugin_config = @import("../../engines/mlx/plugin/config.zig");
+    const dsv41_plugin = @import("plugin.zig");
+    const json = @embedFile("../../fixtures/model-configs/deepseek_v41-iq-mlx-3.0bpw.json");
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
+    const dir = mem.packDir();
+    var binding: plugin_config.Binding = .{ .table = &dsv41_plugin.table };
+    try testing.expect(binding.table.parse(&dir, .of(json), .{}, null, true, &binding.parsed).isOk());
+    defer binding.table.free_parsed(&binding.parsed);
+
+    var base = plugin_config.modelConfig(&binding.parsed);
+    plugin_config.applyLayout(&base, binding.table, &binding.parsed);
+    base.plugin = &binding;
+    const layout_fn = binding.table.cache.layout.?;
+    const base_key = peer_transfer.layoutKeyFrom(&base, binding.table.name.slice(), layout_fn, &binding.parsed);
+
+    var tp2_r0 = base;
+    try tp2_r0.applyShard(.{ .rank = 0, .size = 2 });
+    var tp2_r1 = base;
+    try tp2_r1.applyShard(.{ .rank = 1, .size = 2 });
+    var tp4_r0 = base;
+    try tp4_r0.applyShard(.{ .rank = 0, .size = 4 });
+    var tp4_r3 = base;
+    try tp4_r3.applyShard(.{ .rank = 3, .size = 4 });
+
+    try testing.expectEqual(base_key, peer_transfer.layoutKeyFrom(&tp2_r0, binding.table.name.slice(), layout_fn, &binding.parsed));
+    try testing.expectEqual(base_key, peer_transfer.layoutKeyFrom(&tp2_r1, binding.table.name.slice(), layout_fn, &binding.parsed));
+    try testing.expectEqual(base_key, peer_transfer.layoutKeyFrom(&tp4_r0, binding.table.name.slice(), layout_fn, &binding.parsed));
+    try testing.expectEqual(base_key, peer_transfer.layoutKeyFrom(&tp4_r3, binding.table.name.slice(), layout_fn, &binding.parsed));
+
+    var changed_experts = base;
+    changed_experts.num_experts += 1;
+    try testing.expect(base_key != peer_transfer.layoutKeyFrom(&changed_experts, binding.table.name.slice(), layout_fn, &binding.parsed));
+
+    var changed_window = base;
+    changed_window.sliding_window += 1;
+    try testing.expect(base_key != peer_transfer.layoutKeyFrom(&changed_window, binding.table.name.slice(), layout_fn, &binding.parsed));
+}
+
+test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 -> TP1) succeeds and refuses genuine mismatches" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dsv41 = @import("deepseek_v41.zig");
+    const dsv41_plugin = @import("plugin.zig");
+    const old_fits = scheduler.prefill_admission_fits;
+    defer scheduler.prefill_admission_fits = old_fits;
+    scheduler.prefill_admission_fits = null;
+
+    const MockTp = struct {
+        fn sum(x: mlx.mlx_array) anyerror!mlx.mlx_array {
+            var out = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&out, x));
+            return out;
+        }
+        fn load(_: u64, _: []const u32, _: []const mlx.mlx_array) anyerror!void {}
+        fn snap(_: dsv41.SnapOp, _: u64, _: u64) void {}
+        fn free(_: u64) void {}
+    };
+    dsv41.clusterHooks().* = .{
+        .tp_sum = &MockTp.sum,
+        .tp_load = &MockTp.load,
+        .tp_snap = &MockTp.snap,
+        .tp_free = &MockTp.free,
+    };
+    defer dsv41.clusterHooks().* = .{};
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+
+    const setTp = struct {
+        fn apply(h: *PeerHarness, size: u32) void {
+            h.cfg.dist_shard = .{ .rank = 0, .size = size };
+            h.cfg.moe_intermediate_size /= size;
+            const mdl = dsv41_plugin.moduleOf(h.xfm.plugin.?.model);
+            mdl.tp = .{ .rank = 0, .size = size };
+            mdl.cfg.moe_intermediate_size /= size;
+            mdl.cfg.num_attention_heads /= size;
+            mdl.cfg.dsv4_o_groups /= size;
+        }
+    }.apply;
+
+    const tp1 = try PeerHarness.open(files);
+    defer tp1.close();
+    const tp2 = try PeerHarness.open(files);
+    defer tp2.close();
+    setTp(tp2, 2);
+    const tp4 = try PeerHarness.open(files);
+    defer tp4.close();
+    setTp(tp4, 4);
+
+    try testing.expectEqual(
+        peer_transfer.modelLayoutKey(&tp1.cfg, &tp1.xfm),
+        peer_transfer.modelLayoutKey(&tp2.cfg, &tp2.xfm),
+    );
+    try testing.expectEqual(
+        peer_transfer.modelLayoutKey(&tp1.cfg, &tp1.xfm),
+        peer_transfer.modelLayoutKey(&tp4.cfg, &tp4.xfm),
+    );
+
+    const full_prompt = buildPrompt(33);
+    const seed = try tp1.runGreedy(full_prompt[0..25], 2, true);
+    defer testing.allocator.free(seed.tokens);
+
+    // TP1 -> TP2
+    const exp_tp1 = try peer_transfer.exportWireModule(
+        testing.allocator,
+        tp1.sch.io,
+        &tp1.sch,
+        tp1.entry,
+        &full_prompt,
+        false,
+        null,
+        0,
+        0,
+        router.max_cache_export_bytes,
+    );
+    const wire_tp1 = exp_tp1.ok.bytes;
+    defer testing.allocator.free(wire_tp1);
+    const imp_tp2 = try peer_transfer.importWireModule(testing.allocator, tp2.sch.io, &tp2.sch, tp2.entry, wire_tp1);
+    try testing.expect(imp_tp2 == .ok);
+
+    // TP2 -> TP4
+    const exp_tp2 = try peer_transfer.exportWireModule(
+        testing.allocator,
+        tp2.sch.io,
+        &tp2.sch,
+        tp2.entry,
+        &full_prompt,
+        false,
+        null,
+        0,
+        0,
+        router.max_cache_export_bytes,
+    );
+    const wire_tp2 = exp_tp2.ok.bytes;
+    defer testing.allocator.free(wire_tp2);
+    const imp_tp4 = try peer_transfer.importWireModule(testing.allocator, tp4.sch.io, &tp4.sch, tp4.entry, wire_tp2);
+    try testing.expect(imp_tp4 == .ok);
+
+    // TP4 -> TP1 (fresh TP1 harness so it does not hit .stale)
+    const tp1_recv = try PeerHarness.open(files);
+    defer tp1_recv.close();
+    const exp_tp4 = try peer_transfer.exportWireModule(
+        testing.allocator,
+        tp4.sch.io,
+        &tp4.sch,
+        tp4.entry,
+        &full_prompt,
+        false,
+        null,
+        0,
+        0,
+        router.max_cache_export_bytes,
+    );
+    const wire_tp4 = exp_tp4.ok.bytes;
+    defer testing.allocator.free(wire_tp4);
+    const imp_tp1 = try peer_transfer.importWireModule(testing.allocator, tp1_recv.sch.io, &tp1_recv.sch, tp1_recv.entry, wire_tp4);
+    try testing.expect(imp_tp1 == .ok);
+
+    // Genuine mismatches still refuse on cross-TP target.
+    {
+        const bad_layout = try testing.allocator.dupe(u8, wire_tp1);
+        defer testing.allocator.free(bad_layout);
+        bad_layout[32] ^= 1;
+        peer_wire.stampChecksum(bad_layout);
+        const out = try peer_transfer.importWireModule(testing.allocator, tp2.sch.io, &tp2.sch, tp2.entry, bad_layout);
+        try testing.expectEqual(@as(@TypeOf(out), .{ .refused = .layout_key }), out);
+    }
+    {
+        tp2.sch.kv_quant_config = KVQuantConfig.affine(8);
+        defer tp2.sch.kv_quant_config = KVQuantConfig.dense;
+        const out = try peer_transfer.importWireModule(testing.allocator, tp2.sch.io, &tp2.sch, tp2.entry, wire_tp1);
+        try testing.expectEqual(@as(@TypeOf(out), .{ .refused = .quant_config }), out);
+    }
+    {
+        const orig_cfg = try tp2.tmp.dir.readFileAlloc(tp2.sch.io, "config.json", testing.allocator, .limited(1 << 20));
+        defer testing.allocator.free(orig_cfg);
+        const alt_cfg = try std.fmt.allocPrint(testing.allocator, "{s} ", .{orig_cfg});
+        defer testing.allocator.free(alt_cfg);
+        try tp2.tmp.dir.writeFile(tp2.sch.io, .{ .sub_path = "config.json", .data = alt_cfg });
+        try tp2.rehash();
+        const out = try peer_transfer.importWireModule(testing.allocator, tp2.sch.io, &tp2.sch, tp2.entry, wire_tp1);
+        try testing.expectEqual(@as(@TypeOf(out), .{ .refused = .pack_identity }), out);
+        try tp2.tmp.dir.writeFile(tp2.sch.io, .{ .sub_path = "config.json", .data = orig_cfg });
+        try tp2.rehash();
+    }
+}

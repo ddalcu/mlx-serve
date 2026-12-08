@@ -31,14 +31,32 @@ const http_server = @import("../../../host/http/server.zig");
 
 const Transformer = transformer_mod.Transformer;
 const ModelConfig = model_mod.ModelConfig;
+const LayerLayoutFn = *const fn (
+    p: *const plugin_abi.Parsed,
+    span: ?*const plugin_abi.LayerSpan,
+    out: [*]plugin_abi.LayerCache,
+    cap: u32,
+) callconv(.c) u32;
 
 pub fn modelLayoutKey(cfg: *const ModelConfig, xfm: *const Transformer) u64 {
+    const plugin_name = if (xfm.plugin) |b| b.table.name.slice() else null;
+    const layout_fn = if (xfm.plugin) |b| b.table.cache.layout else null;
+    const parsed = if (cfg.plugin) |b| &b.parsed else null;
+    return layoutKeyFrom(cfg, plugin_name, layout_fn, parsed);
+}
+
+pub fn layoutKeyFrom(
+    cfg: *const ModelConfig,
+    plugin_name: ?[]const u8,
+    layout_fn: ?LayerLayoutFn,
+    parsed: ?*const plugin_abi.Parsed,
+) u64 {
     var h = std.hash.Wyhash.init(0x6c61_796f_7574_3630);
-    if (xfm.plugin) |b| {
-        h.update(b.table.name.slice());
-        if (b.table.cache.layout) |layout_fn| if (cfg.plugin) |pb| {
+    if (plugin_name) |name| {
+        h.update(name);
+        if (layout_fn) |layout| if (parsed) |p| {
             var layers: [128]plugin_abi.LayerCache = undefined;
-            const n = layout_fn(&pb.parsed, null, &layers, layers.len);
+            const n = layout(p, null, &layers, layers.len);
             for (layers[0..n]) |lc| {
                 std.hash.autoHash(&h, .{ @backingInt(lc.kind), lc.nope, lc.kv_source, lc.window, lc.kv_heads, lc.k_dim, lc.v_dim });
             }
@@ -50,20 +68,30 @@ pub fn modelLayoutKey(cfg: *const ModelConfig, xfm: *const Transformer) u64 {
         h.update("\x00");
         h.update(ns);
     }
+    const tp_invariant_cache = if (plugin_name) |name| std.mem.eql(u8, name, "deepseek_v41") else false;
+    const moe_inter = if (tp_invariant_cache)
+        cfg.moe_intermediate_size * (if (cfg.dist_shard) |sh| sh.size else 1)
+    else
+        cfg.moe_intermediate_size;
     std.hash.autoHash(&h, .{
         cfg.num_hidden_layers,
         cfg.hidden_size,
         cfg.num_attention_heads,
         cfg.num_key_value_heads,
         cfg.head_dim,
-        cfg.moe_intermediate_size,
+        moe_inter,
         cfg.num_experts,
         cfg.vocab_size,
         cfg.sliding_window,
     });
-    if (cfg.dist_shard) |sh| {
-        std.hash.autoHash(&h, .{ @as(u8, 1), sh.rank, sh.size });
+    if (!tp_invariant_cache) {
+        if (cfg.dist_shard) |sh| {
+            std.hash.autoHash(&h, .{ @as(u8, 1), sh.rank, sh.size });
+        } else {
+            std.hash.autoHash(&h, @as(u8, 0));
+        }
     } else {
+        // DeepSeek-V4.1 stores identical KV/index/window tensors across TP widths; keep the tag byte so TP1 keys stay unchanged.
         std.hash.autoHash(&h, @as(u8, 0));
     }
     return h.final();
@@ -1631,4 +1659,83 @@ test "peer import: SSD retry with identical ids and different plugin prefix_key 
     try testing.expect(retry == .ok);
     try testing.expectEqual(tip_before.seq, h.hc.sessionTip(77).?.seq);
     try testing.expect(h.hc.hasSessionTail(77, tip_before.seq));
+}
+
+test "peer transfer layoutKeyFrom: deepseek_v41 is invariant across TP widths and ranks while non-TP fields differ" {
+    const testing = std.testing;
+    var base: ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .num_hidden_layers = 8,
+        .hidden_size = 128,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .moe_intermediate_size = 256,
+        .num_experts = 8,
+        .vocab_size = 320,
+        .sliding_window = 8,
+        .dsv4_o_groups = 4,
+    };
+    const base_key = layoutKeyFrom(&base, "deepseek_v41", null, null);
+
+    var tp2_r0 = base;
+    try tp2_r0.applyShard(.{ .rank = 0, .size = 2 });
+    var tp2_r1 = base;
+    try tp2_r1.applyShard(.{ .rank = 1, .size = 2 });
+    var tp4_r0 = base;
+    try tp4_r0.applyShard(.{ .rank = 0, .size = 4 });
+    var tp4_r3 = base;
+    try tp4_r3.applyShard(.{ .rank = 3, .size = 4 });
+
+    try testing.expectEqual(base_key, layoutKeyFrom(&tp2_r0, "deepseek_v41", null, null));
+    try testing.expectEqual(base_key, layoutKeyFrom(&tp2_r1, "deepseek_v41", null, null));
+    try testing.expectEqual(base_key, layoutKeyFrom(&tp4_r0, "deepseek_v41", null, null));
+    try testing.expectEqual(base_key, layoutKeyFrom(&tp4_r3, "deepseek_v41", null, null));
+
+    var diff_experts = base;
+    diff_experts.num_experts += 1;
+    try testing.expect(base_key != layoutKeyFrom(&diff_experts, "deepseek_v41", null, null));
+
+    var diff_window = base;
+    diff_window.sliding_window += 1;
+    try testing.expect(base_key != layoutKeyFrom(&diff_window, "deepseek_v41", null, null));
+
+    var diff_layers = base;
+    diff_layers.num_hidden_layers += 1;
+    try testing.expect(base_key != layoutKeyFrom(&diff_layers, "deepseek_v41", null, null));
+}
+
+test "peer transfer layoutKeyFrom: non-DSv4.1 sharded KV models keep TP width and rank in layout_key" {
+    const testing = std.testing;
+    const base: ModelConfig = .{
+        .model_type = "qwen3",
+        .num_hidden_layers = 8,
+        .hidden_size = 128,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 4,
+        .head_dim = 64,
+        .moe_intermediate_size = 256,
+        .num_experts = 8,
+        .vocab_size = 320,
+        .sliding_window = 0,
+        .dsv4_o_groups = 4,
+    };
+    const tp1_key = layoutKeyFrom(&base, null, null, null);
+    var tp2_r0 = base;
+    try tp2_r0.applyShard(.{ .rank = 0, .size = 2 });
+    var tp2_r1 = base;
+    try tp2_r1.applyShard(.{ .rank = 1, .size = 2 });
+    var tp4_r0 = base;
+    try tp4_r0.applyShard(.{ .rank = 0, .size = 4 });
+
+    const k2_r0 = layoutKeyFrom(&tp2_r0, null, null, null);
+    const k2_r1 = layoutKeyFrom(&tp2_r1, null, null, null);
+    const k4_r0 = layoutKeyFrom(&tp4_r0, null, null, null);
+
+    try testing.expect(tp1_key != k2_r0);
+    try testing.expect(k2_r0 != k2_r1);
+    try testing.expect(k2_r0 != k4_r0);
+
+    // Same fail-closed behavior for other plugins (e.g. qwen4_exp).
+    try testing.expect(layoutKeyFrom(&base, "qwen4_exp", null, null) != layoutKeyFrom(&tp2_r0, "qwen4_exp", null, null));
 }
