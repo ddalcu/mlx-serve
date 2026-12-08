@@ -10,7 +10,6 @@ const Trunk = @import("../trunk.zig").Trunk;
 const ple = @import("../ple.zig");
 const ForwardCtx = @import("../../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const SSMCacheEntry = @import("../../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
-const splitSpecCaptures = @import("../../../engines/mlx/ssm/entry.zig").splitSpecCaptures;
 const ssmFreeSpecCapture = @import("../../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
 const group = @import("../../../engines/mlx/ssm/group.zig");
 const sliceBatchRows = @import("../../../engines/mlx/batched/layered.zig").sliceBatchRows;
@@ -69,8 +68,12 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
     defer _ = mlx.mlx_array_free(rope_offset_arr);
 
     // Each linear (and PLE) layer's per-slot state merged into one batch-N entry; `batchedGdnReady` gates on every
-    // slot carrying it.
-    const persist = self.persistent_group_state_override orelse true;
+    // slot carrying it. A verify pass (`capture_ssm`) always splits back so partial-accept rollbacks mutate per-slot
+    // entries without leaving a stale group binding.
+    const persist = !capture_ssm and (self.persistent_group_state_override orelse true);
+    if (!persist and self.ssm_group.live) {
+        for (ctxs) |ctx| try self.ssmGroupRelease(ctx);
+    }
     self.ssm_group.allocator = self.allocator;
     const stable = persist and self.ssm_group.live and self.ssm_group.matches(ctxs);
     var kinds_buf: []group.SsmMergeKind = &.{};
@@ -118,12 +121,6 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
     try asyncEvalQsaHistory(self, ctxs, logits);
 
     if (persist) {
-        if (capture_ssm) {
-            for (merged, 0..) |*m, li| {
-                if (!kinds[li].linear and !kinds[li].ple) continue;
-                for (ctxs, 0..) |c, i| try splitSpecCaptures(self.s, m, &c.ssm_entries.?[li], i);
-            }
-        }
         if (!stable) group.ssmBindSlotRefs(&self.ssm_group, ctxs);
     } else {
         try group.ssmSplitAll(self.s, merged, ctxs, kinds);
