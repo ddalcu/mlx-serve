@@ -3,3 +3,5 @@
 lib/mlxc-src patches/mlxc-sdpa-window-size.patch
 lib/mlx-src patches/mlx-cpu-bnns-accumulate-copy.patch
 lib/mlx-src patches/mlx-gpu-waits-for-reads.patch
+lib/mlx-src patches/mlx-metal-wire-user-buffers.patch
+lib/mlx-src patches/mlx-metal-wide-reserve.patch
