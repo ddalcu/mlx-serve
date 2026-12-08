@@ -375,6 +375,8 @@ pub const Parsed = extern struct {
     engine_config: bool = false,
     /// The rope scaling this pack can be booted into, for a client that offers it. Read through `scalingOf`.
     scaling: ScalingFacts = .{},
+    /// Coarse readout width for MTP draft rerank (0 = engine default `DRAFT_HEAD_BITS`). Read through `mtpCoarseBitsOf`.
+    mtp_coarse_bits: u8 = 0,
 
     /// `engine_config`; false for a plugin built before it (its `size` ends before the field).
     pub fn wantsEngineConfig(p: *const Parsed) bool {
@@ -385,6 +387,12 @@ pub const Parsed = extern struct {
     pub fn scalingOf(p: *const Parsed) ScalingFacts {
         if (p.size < @offsetOf(Parsed, "scaling") + @sizeOf(ScalingFacts)) return .{};
         return p.scaling;
+    }
+
+    /// `mtp_coarse_bits`; 0 for a plugin built before it (its `size` ends before the field).
+    pub fn mtpCoarseBitsOf(p: *const Parsed) u8 {
+        if (p.size < @offsetOf(Parsed, "mtp_coarse_bits") + @sizeOf(u8)) return 0;
+        return p.mtp_coarse_bits;
     }
 };
 

@@ -1009,17 +1009,17 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
 /// Called at LOAD (`scheduler.doLoadOnInferenceThread`, the site both the
 /// boot load and the `/v1/load` cold load route through), the sidecar
 /// arm's `maybeBuildDraftRerank`-at-bind twin: a full `requantizeRows` of
-/// the trunk lm_head plus a synchronous eval of its ~240 MB is a LOAD
-/// cost, and inside the first request's draft chain it was first-token
-/// latency on the inference thread with the stream drained mid-round.
+/// the trunk lm_head plus a synchronous eval is a LOAD cost, and inside
+/// the first request's draft chain it was first-token latency on the
+/// inference thread with the stream drained mid-round.
 pub fn qwen4BuildDraftRerank(self: *Trunk) bool {
     const m = &(self.qwen4_mtp orelse return false);
     if (m.rerank_tried) return m.rerank != null;
     m.rerank_tried = true;
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .awake);
-    // The ONE env read: the built head carries its width from here on.
-    const rc = (if (self.outsideLinear(self.lm_head_w)) |ext| outsideRerank(self, ext) else mtp_mod.buildRerankCoarse(self.s, self, mtp_mod.DRAFT_HEAD_BITS)) orelse return false;
+    const bits: u32 = @import("config.zig").QWEN4_DRAFT_HEAD_BITS;
+    const rc = (if (self.outsideLinear(self.lm_head_w)) |ext| outsideRerank(self, ext, bits) else mtp_mod.buildRerankCoarse(self.s, self, bits)) orelse return false;
     m.rerank = rc;
     const bytes = mtp_mod.rerankCoarseBytes(rc.rows, @intCast(self.config.hidden_size), rc.bits);
     const ms: u64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
@@ -1033,13 +1033,13 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) bool {
 /// The coarse head over an outside quant plugin's lm_head, which stores no rows MLX reads: the rows its matmul computes
 /// over the identity (`outside_model.denseRows`) in one call of `hidden` rows, as a prefill chunk reaches the head,
 /// requantized once and dropped. Null keeps the full readout.
-fn outsideRerank(self: *Trunk, ext: *const outside_quant.Weight) ?mtp_mod.RerankCoarse {
+fn outsideRerank(self: *Trunk, ext: *const outside_quant.Weight, bits: u32) ?mtp_mod.RerankCoarse {
     const rows = outside_model.denseRows(ext, self.config.hidden_size, self.actDtype(), self.config.hidden_size, self.s) catch |err| {
         log.warn("[qwen4] MTP draft rerank: the outside head's rows failed ({s}) - keeping the full readout\n", .{@errorName(err)});
         return null;
     };
     defer _ = mlx.mlx_array_free(rows);
-    return mtp_mod.buildRerankCoarseRows(self.s, rows, mtp_mod.DRAFT_HEAD_BITS);
+    return mtp_mod.buildRerankCoarseRows(self.s, rows, bits);
 }
 
 /// Is the qwen4_exp head's draft rerank available? A pure read once the
