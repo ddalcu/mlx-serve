@@ -1958,16 +1958,18 @@ pub const HotPrefixCache = struct {
         session: u64,
         binding: ModuleBinding,
         ids: []const u32,
+        prefix_key: u64,
         media: []const MediaSpan,
         has_tools: bool,
         quant_config: kv_quant.KVQuantConfig,
     ) ?u64 {
         const tip = self.sessionTip(session) orelse return null;
         if (tip.seq == 0 or tip.n != ids.len or tip.variant != binding.variant) return null;
+        const eff_media = spansBelow(media, ids.len);
+        if (boundary_mod.id(variantKey(prefix_key, binding.variant), ids, eff_media, has_tools, quant_config) != tip.id) return null;
         if (self.ramHitOfTip(tip, session) != null) return null;
         const disk = if (self.disk) |*d| d else return null;
         const cur = disk.moduleByBoundaryNow(tip.id, tip.n) orelse return null;
-        const eff_media = spansBelow(media, ids.len);
         if (!tokensCoveredBy(binding, ids, eff_media, has_tools, quant_config, binding, cur.tokens, cur.media, cur.has_tools, cur.quant)) return null;
         return tip.seq;
     }

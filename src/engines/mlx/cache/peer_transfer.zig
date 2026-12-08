@@ -742,7 +742,7 @@ fn importEnvelope(
                         boundary_commit = .{ .n = claim.n, .entry_id = claim.entry_id, .seq = tip_seq };
                     }
                 }
-            } else if (hc.ssdCurrentTipSeq(env.session, binding, env.ids, env.media, env.has_tools, env.quant_config)) |tip_seq| {
+            } else if (hc.ssdCurrentTipSeq(env.session, binding, env.ids, env.prefix_key, env.media, env.has_tools, env.quant_config)) |tip_seq| {
                 if (!hc.hasSessionTail(env.session, tip_seq)) restore_ssd_tip_seq = tip_seq;
             }
         }
@@ -1109,13 +1109,14 @@ const PeerBundleTest = struct {
         return k;
     }
 
-    fn makeEnvelope(
+    fn makeEnvelopeWithKey(
         alloc: std.mem.Allocator,
         lm: *const LoadedModel,
         cfg: *const ModelConfig,
         xfm: *const Transformer,
         pack_id: u64,
         ids: []const u32,
+        prefix_key: u64,
         session: u64,
         header: []const u8,
     ) ![]u8 {
@@ -1124,7 +1125,7 @@ const PeerBundleTest = struct {
             .layout_key = modelLayoutKey(cfg, xfm),
             .pack_identity = pack_id,
             .settings = modelSettingsKey(lm, cfg, xfm),
-            .prefix_key = keyOf(ids),
+            .prefix_key = prefix_key,
             .cache_key = 0,
             .variant = 0,
             .has_tools = false,
@@ -1141,6 +1142,19 @@ const PeerBundleTest = struct {
         @memset(buf[cursor..][0..4], 0);
         peer_wire.stampChecksum(buf);
         return buf;
+    }
+
+    fn makeEnvelope(
+        alloc: std.mem.Allocator,
+        lm: *const LoadedModel,
+        cfg: *const ModelConfig,
+        xfm: *const Transformer,
+        pack_id: u64,
+        ids: []const u32,
+        session: u64,
+        header: []const u8,
+    ) ![]u8 {
+        return makeEnvelopeWithKey(alloc, lm, cfg, xfm, pack_id, ids, keyOf(ids), session, header);
     }
 
     fn makeBundle(alloc: std.mem.Allocator, base: []const u8, tail: []const u8, tail_from: usize) ![]u8 {
@@ -1503,4 +1517,110 @@ test "peer import: two sessions with identical prompt and reply keep both tails 
 
     try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, h.hc.ramTailOfTip(h.hc.sessionTip(77).?, 77).?.tokens);
     try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, h.hc.ramTailOfTip(h.hc.sessionTip(78).?, 78).?.tokens);
+}
+
+test "peer import: SSD retry with identical ids and different plugin prefix_key refuses stale before admission" {
+    const testing = std.testing;
+    const kv_disk_cache = @import("ssd/disk_tier.zig");
+    const old_fits = PeerBundleTest.scheduler_mod.prefill_admission_fits;
+    defer PeerBundleTest.scheduler_mod.prefill_admission_fits = old_fits;
+    PeerBundleTest.scheduler_mod.prefill_admission_fits = null;
+
+    const limits = PeerBundleTest.memory_ceiling.overrides();
+    const prev_limits = limits.*;
+    defer limits.* = prev_limits;
+    limits.* = .{
+        .static_ceiling = 1024 * 1024,
+        .device_working_set = 1024 * 1024,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 1024 * 1024, .request = 1024 * 1024 },
+        .mlx = .{ .active = 0, .pool = 0 },
+    };
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base_dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const h = try PeerBundleTest.Harness.init(testing.allocator, testing.io, 8);
+    defer h.deinit();
+    const Ctx = struct {
+        fn validate(_: ?*anyopaque, _: []const u8, _: *const module_record.Envelope) bool {
+            return true;
+        }
+        fn neverFits(_: ?*anyopaque) bool {
+            return false;
+        }
+    };
+    h.hc.disk = try kv_disk_cache.DiskTier.initWithModule(testing.allocator, testing.io, base_dir, "peer-ssd-key", 0, 512, .{
+        .identity = "peer-ssd-key",
+        .validate = &Ctx.validate,
+    });
+    h.hc.disk.?.armTestSpace(1024 * kv_disk_cache.DISK_STORE_FLOOR, 2048 * kv_disk_cache.DISK_STORE_FLOOR);
+    h.hc.disk.?.enableBackgroundWriter();
+    h.hc.module_quiet_ms = 0;
+    h.fake.tail_peak = 64 * 1024 * 1024;
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var ids_buf: [514]u32 = undefined;
+    for (&ids_buf, 0..) |*id, i| id.* = @intCast(i + 1);
+    const b1_ids = ids_buf[0..512];
+    const t1_ids = ids_buf[0..514];
+
+    const b1 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, b1_ids, 77, "base");
+    defer testing.allocator.free(b1);
+    const t1 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, t1_ids, 77, "tail");
+    defer testing.allocator.free(t1);
+    const wire = try PeerBundleTest.makeBundle(testing.allocator, b1, t1, 513);
+    defer testing.allocator.free(wire);
+
+    try testing.expect((try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire)) == .ok);
+    const tip_before = h.hc.sessionTip(77).?;
+
+    var calls: usize = 0;
+    while (h.hc.disk_dirty and calls < 32) : (calls += 1) {
+        _ = h.hc.flushOwedSlice(cpu);
+        h.hc.disk.?.drainWriter();
+    }
+    h.hc.disk.?.pollModuleWrites();
+    _ = h.hc.evictLruToAdmit(0, null, &Ctx.neverFits, false);
+    try testing.expectEqual(@as(usize, 0), h.hc.entries.items.len);
+
+    limits.* = .{
+        .static_ceiling = 256 * 1024 * 1024,
+        .device_working_set = 256 * 1024 * 1024,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 256 * 1024 * 1024, .request = 256 * 1024 * 1024 },
+        .mlx = .{ .active = 0, .pool = 0 },
+    };
+
+    const b1_diff_key = try PeerBundleTest.makeEnvelopeWithKey(
+        testing.allocator,
+        h.lm,
+        &h.cfg,
+        &h.xfm,
+        h.pack_job.id,
+        b1_ids,
+        PeerBundleTest.keyOf(b1_ids) ^ 0x1234,
+        77,
+        "base",
+    );
+    defer testing.allocator.free(b1_diff_key);
+    const wire_diff = try PeerBundleTest.makeBundle(testing.allocator, b1_diff_key, t1, 513);
+    defer testing.allocator.free(wire_diff);
+
+    h.fake.import_calls = 0;
+    const refused = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire_diff);
+    try testing.expectEqual(@as(requests.CacheImportOutcome, .{ .refused = .stale }), refused);
+    try testing.expectEqual(@as(usize, 0), h.fake.import_calls);
+    try testing.expectEqual(tip_before.id, h.hc.sessionTip(77).?.id);
+    try testing.expectEqual(tip_before.seq, h.hc.sessionTip(77).?.seq);
+    try testing.expect(!h.hc.hasSessionTail(77, tip_before.seq));
+
+    // The matching bundle still restores the SSD tip with its original seq and imports the missing tail.
+    const retry = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire);
+    try testing.expect(retry == .ok);
+    try testing.expectEqual(tip_before.seq, h.hc.sessionTip(77).?.seq);
+    try testing.expect(h.hc.hasSessionTail(77, tip_before.seq));
 }
