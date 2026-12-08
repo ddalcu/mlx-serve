@@ -32,9 +32,21 @@ Voice controls are honoured or refused by name, never dropped:
 - Base streams its text (first token in the prefix, one a frame after); VoiceDesign and CustomVoice read ALL of it in
   the prefix, the reference's default for them (`TtsModel.prefill`).
 - The codec decoder's geometry is `speech_tokenizer/config.json`'s `decoder_config` (published values = defaults).
+- **Fused q|k|v and gate|up rows serve L==1 only** (`QwenLayer.fuseRows`, GPU stream, quantized, no bias); prefill reads the
+  parts, which are row views of the joined buffer (nothing resident twice).
+- **The frame loop is CPU graph-build bound** and pipelined: frame f+1 is `async_eval`ed before frame f's codes are read, so
+  the repetition history is a GPU `seen` row and the frame built behind EOS is dropped unread. Greedy and seeded output
+  stays byte-identical to the unpipelined loop.
+
+- The codec decoder's four upsampling blocks run f16 on a GPU stream (`CodecDecoder.dt`; f32 elsewhere): the Snake math stays
+  f32 inside the `oobleck` kernels, a unit's conv bias folds into the next Snake and its residual add into the one after
+  (`snakeResidual`), the k=1 conv is a matmul and the causal transposed conv a polyphase matmul + overlap-add
+  (`convTUp`: oobleck's `convT1Overlap` crops both sides, Qwen's trims only the right). Bar vs f32: cos > 0.999, rms within 1%.
+- The compiled predictor chain is slower than the KV-cached steps.
 
 ## Shared blocks
-- `sdk/blocks/mlp/gelu.geluErf` (ConvNeXt GELU), `sdk/blocks/vae/snake.snakeBetaLog` (decoder SnakeBeta).
+- `sdk/blocks/mlp/gelu.geluErf` (ConvNeXt GELU), `sdk/blocks/vae/snake.snakeBetaLog` (decoder SnakeBeta), `sdk/blocks/vae/oobleck`
+  (fused Snake + Snake-residual kernels, `repackConvT1Weight`).
 
 ## Levers
 Diag `tts-trace` only.

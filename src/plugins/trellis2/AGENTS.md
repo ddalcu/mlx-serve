@@ -35,6 +35,15 @@ A pack has no root config.json: `pipeline.json` names it; Pixal3D keeps that nam
   scope around the whole forward keeps every block's intermediates alive together; fixture-sized oracles never show it.
 - The stages read their results on the host, so a Metal failure inside them hands back zeros with no error: the
   host refuses a job whose MLX latch is set after `step`. The CPU stages run on a worker (`sse.offload`).
+- The DiT's linears and self attention run int8 on NAX under `--w8a8` (LOSSY; `Dit.load` converts the blocks, the int8
+  copy REPLACES the packed weights, `Flow.sample` drops the memo); the cross attention stays on MLX's sdpa.
+- A flow's conditioning is the same at every step: `Flow.sample` projects each block's cross-attention K/V once per branch
+  (`Dit.crossKv`, the zero row too, only when guidance runs) and a step computes only Q. `Dit.forward` submits block i
+  (`asyncEval`) and waits for block i-1 before building i+1: two blocks in flight bounds the peak.
+- The server logs each stage's seconds and `GPU half peak` (bill: `config.peakBytes`); at the 1024 default the peak is ~10 GB
+  on a 10k-voxel subject against the 23 GB bill. The sparse VAEs evaluate per block for memory, no sync to remove.
+- `kernels.zig` fuses the DiT glue (bias + QK norm + RoPE + heads-major split; bias + GELU) on a GPU stream and
+  head_dim 128; anything else keeps the op chain. A fused layer-norm+modulate and bias+gate+residual measured no gain.
 - The DiT runs the published recipe only (RoPE, one shared modulation, QK norms on both attentions); the input,
   time and output layers stay f32, the blocks bf16, the decoders f16 (as the reference converts them).
 
