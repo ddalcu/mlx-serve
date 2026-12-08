@@ -356,7 +356,10 @@ pub fn mtpSidecarDiskBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: 
 /// facts declare one (`SpecFacts.mtp_layout`), a legacy model whose pack ships one.
 pub fn mtpCoarseBytes(config: *const model_mod.ModelConfig, legacy_head: bool) u64 {
     const head = if (config.plugin) |b| b.parsed.spec.mtp_layout != .none else legacy_head;
-    return if (head) mtp_mod.rerankCoarseBytes(@intCast(config.vocab_size), @intCast(config.hidden_size), mtp_mod.DRAFT_HEAD_BITS) else 0;
+    if (!head) return 0;
+    const declared: u32 = if (config.plugin) |b| b.parsed.mtpCoarseBitsOf() else 0;
+    const bits: u32 = if (declared != 0) declared else mtp_mod.DRAFT_HEAD_BITS;
+    return mtp_mod.rerankCoarseBytes(@intCast(config.vocab_size), @intCast(config.hidden_size), bits);
 }
 
 /// Resident bytes a sidecar takes once loaded: `bits` per weight plus a bf16
@@ -910,6 +913,14 @@ test "the preflight bills the MTP bind's coarse head where the load carries a he
     try std.testing.expectEqual(@as(u64, 281_673_728), mtpCoarseBytes(&c, false));
     binding.parsed.spec.mtp_layout = .none;
     try std.testing.expectEqual(@as(u64, 0), mtpCoarseBytes(&c, true));
+
+    // A plugin declaring `Parsed.mtp_coarse_bits` is billed at that exact width; an older
+    // plugin whose `Parsed.size` predates the field falls back to `DRAFT_HEAD_BITS`.
+    binding.parsed.spec.mtp_layout = .in_checkpoint;
+    binding.parsed.mtp_coarse_bits = 2;
+    try std.testing.expectEqual(mtp_mod.rerankCoarseBytes(157_184, 4096, 2), mtpCoarseBytes(&c, false));
+    binding.parsed.size = @offsetOf(abi.Parsed, "mtp_coarse_bits");
+    try std.testing.expectEqual(mtp_mod.rerankCoarseBytes(157_184, 4096, mtp_mod.DRAFT_HEAD_BITS), mtpCoarseBytes(&c, false));
 }
 
 test "residentModelDiskBytes: spanned billing runs only for plugins with ModelTable.dist, leaving legacy Qwen4 on hostShare" {
