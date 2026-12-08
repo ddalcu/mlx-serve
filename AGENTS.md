@@ -110,11 +110,13 @@ Hermetic suites: `zig build test -Dtest-filter="format corpus"`, `-Dslow-tests -
   per family; covers bf16 and 8-bit KV; measured at 1 row, few-row verify and prefill chunks, one user and a batch, greedy and
   sampled, short and long context, none slower; NAX-only tests skip off NAX; a non-NAX Mac measures it before merge.
 - **Code two plugins need belongs in the SDK** (recommendation): when a second plugin wants a block, kernel or helper, promote it to `sdk/blocks/` or `sdk/bases/blocks/` with both plugins' tests rather than copying it, and land a speed-up in `sdk/` first. A deliberate one-model change copies the block into the plugin, marked `//! copied_from: <sdk path>`: a debt to fold back.
-- **Core changes serve the tree**: a new ABI field, hook or `ModelTable` entry lands with an in-tree user and its test in the
-  same PR; a changed default lands with main-vs-branch numbers on an in-tree pack, on an M5 and a non-NAX Mac (out-of-tree
-  numbers only beside them); no env lever on a byte-identical path or to keep an old default alive. Work for a model
-  outside the tree stays in its plugin; owning scheduling, memory or an MLX runtime is an engine plugin
-  ([docs/plugin-engine.md](docs/plugin-engine.md)), never a change to the MLX engine.
+- **Core changes serve the tree**: a new ABI field, hook, kit API or `ModelTable` entry lands with its test and a user in
+  the tree or in [CommunityServe/plugins](https://github.com/CommunityServe/plugins) (linked in the PR, and actually
+  unblocked by it), and leaves every in-tree model's path and output unchanged; a changed default lands with
+  main-vs-branch numbers on an in-tree pack, on an M5 and a non-NAX Mac (out-of-tree numbers only beside them); no env
+  lever on a byte-identical path or to keep an old default alive. Work for a model in neither stays in its plugin;
+  owning scheduling, memory or an MLX runtime is an engine plugin ([docs/plugin-engine.md](docs/plugin-engine.md)),
+  never a change to the MLX engine.
 - **One feature, one PR**: UI + Zig in the same PR; split only genuinely unrelated features.
 
 ## Supported architectures
