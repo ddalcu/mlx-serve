@@ -12,7 +12,6 @@ const config = @import("../config.zig");
 const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
 const device = @import("../../../mlx/device.zig");
-const out_run = @import("../prompt/out_run.zig");
 const digest = @import("../prompt/digest.zig");
 const engram = @import("../engram.zig");
 const seq_split = @import("../prompt/seq_split.zig");
@@ -63,20 +62,60 @@ pub const Opts = struct {
     /// A step's short expert tail rides the call before it (`Dsv41Model.tail_ride`).
     tail_ride: bool = false,
     moe_rows: ?usize = null,
-    /// Spans a tensor rank's wide prompt layer joins a run (`Dsv41Model.out_run`), set here whatever the environment
-    /// says.
-    out_run: usize = out_run.default_spans,
-    /// `Dsv41Model.out_piece` and the encoder layers' dense weights kept from the load (`InitOpts.dense_keep`), set
-    /// here whatever the environment says.
+    /// The prompt paths a tensor pair's load takes, set on the model here: `Dsv41Model.out_piece`, `combine_epi`,
+    /// `moe_csort`, `hc_t` and `dense_t`. `dense_keep`: the encoder layers' dense weights kept from the load.
     out_piece: bool = false,
     dense_keep: bool = false,
-    /// `Dsv41Model.combine_epi`, set here whatever the environment says.
     combine_epi: bool = false,
+    moe_csort: bool = false,
+    hc_t: @import("../prompt/hc_tiles.zig").Plan = .off,
+    dense_t: @import("../prompt/dense_tiles.zig").Plan = @import("../prompt/dense_tiles.zig").off,
+    /// The split's pooled compressor and Engram runs (`Dsv41Model.compress_run`, `engram_run`); null: the load's.
+    split_runs: ?bool = null,
 };
+
+/// `opts`' prompt paths on a fixture's model, as a tensor pair's load sets them.
+fn applyOpts(m: *dsv41.Dsv41Model, opts: Opts) void {
+    m.out_piece = opts.out_piece;
+    m.combine_epi = opts.combine_epi and device.naxAvailable();
+    m.moe_csort = opts.moe_csort;
+    m.hc_t = opts.hc_t;
+    m.dense_t = opts.dense_t;
+    if (opts.split_runs) |on| {
+        m.compress_run = on and m.seq_split;
+        m.engram_run = on and m.engram_run;
+    }
+}
+
+/// How many bf16 steps apart two bf16 values (widened to f32) are; +0 and -0 are 0 apart.
+pub fn bf16Ulps(a: f32, b: f32) u32 {
+    return @abs(bf16Rank(a) - bf16Rank(b));
+}
+
+/// A bf16 value's place among the bf16 values in order.
+fn bf16Rank(v: f32) i32 {
+    const word: u16 = @truncate(@as(u32, @bitCast(v)) >> 16);
+    const mag: i32 = word & 0x7fff;
+    return if (word & 0x8000 != 0) -mag else mag;
+}
+
+test "bf16 steps: neighbours are one apart, across an exponent and across zero" {
+    const f = struct {
+        fn of(word: u16) f32 {
+            return @bitCast(@as(u32, word) << 16);
+        }
+    }.of;
+    try std.testing.expectEqual(@as(u32, 0), bf16Ulps(1.0, 1.0));
+    try std.testing.expectEqual(@as(u32, 1), bf16Ulps(f(0x3f80), f(0x3f81)));
+    try std.testing.expectEqual(@as(u32, 1), bf16Ulps(f(0x3fff), f(0x4000)));
+    try std.testing.expectEqual(@as(u32, 0), bf16Ulps(f(0x0000), f(0x8000)));
+    try std.testing.expectEqual(@as(u32, 2), bf16Ulps(f(0x0001), f(0x8001)));
+    try std.testing.expectEqual(@as(u32, 3), bf16Ulps(f(0xbf82), f(0xbf7f)));
+}
 
 /// The plan a worker gets from rank 0, as `opts` sets it.
 fn planOf(opts: Opts) dsv41.TpPlan {
-    return .{ .idx_split = opts.idx_split, .seq_split = opts.seq_split, .seq_pack = opts.seq_pack, .seq_halves = opts.seq_halves, .seq_hide = opts.seq_hide, .seq_ced = opts.seq_ced, .tail_hide = opts.tail_hide, .half_wide = opts.half_wide, .picks_hide = opts.picks_hide, .plan = opts.plan, .tail_ride = opts.tail_ride, .seq_sum_run = opts.seq_sum_run, .out_run = opts.out_run };
+    return .{ .idx_split = opts.idx_split, .seq_split = opts.seq_split, .seq_pack = opts.seq_pack, .seq_halves = opts.seq_halves, .seq_hide = opts.seq_hide, .seq_ced = opts.seq_ced, .tail_hide = opts.tail_hide, .half_wide = opts.half_wide, .picks_hide = opts.picks_hide, .plan = opts.plan, .tail_ride = opts.tail_ride, .seq_sum_run = opts.seq_sum_run };
 }
 
 pub const DraftOpts = struct {
@@ -109,8 +148,9 @@ pub const Fixture = struct {
         for (opts.lo..opts.hi) |li| try fx.putLayer(&cfg, "layers.{d}.", li, opts.experts, opts.experts_fp4, opts.experts_affine);
         if (opts.tp) |t| try fx.sliceShard(t);
         // The plan a worker gets from rank 0, on every rank.
-        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tensor = planOf(opts), .pair_line = opts.tp != null and opts.tp.?.size == 2, .out_piece = opts.out_piece, .dense_keep = opts.dense_keep, .combine_epi = opts.combine_epi });
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tensor = planOf(opts), .pair_line = opts.tp != null and opts.tp.?.size == 2, .dense_keep = opts.dense_keep });
         errdefer fx.m.deinit();
+        applyOpts(fx.m, opts);
         if (!opts.fused) fx.m.dec.deinit();
         if (opts.moe_rows) |rows| fx.m.moe_rows = rows;
         var p0: usize = 0;
@@ -232,8 +272,9 @@ pub const Fixture = struct {
         errdefer fx.w.deinit();
         for (0..n) |li| try fx.putLayer(&cfg, "layers.{d}.", li, opts.experts, opts.experts_fp4, opts.experts_affine);
         if (opts.tp) |t| try fx.sliceShard(t);
-        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = 0, .hi = n, .worker = true }, .act = opts.act, .tp = opts.tp, .tensor = planOf(opts), .pair_line = opts.tp != null and opts.tp.?.size == 2, .out_piece = opts.out_piece, .dense_keep = opts.dense_keep, .combine_epi = opts.combine_epi });
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = 0, .hi = n, .worker = true }, .act = opts.act, .tp = opts.tp, .tensor = planOf(opts), .pair_line = opts.tp != null and opts.tp.?.size == 2, .dense_keep = opts.dense_keep });
         errdefer fx.m.deinit();
+        applyOpts(fx.m, opts);
         if (!opts.fused) fx.m.dec.deinit();
         if (opts.moe_rows) |rows| fx.m.moe_rows = rows;
         if ((fx.m.ced_split orelse 0) != 1) return error.TestUnexpectedResult;
@@ -580,36 +621,6 @@ test "dsv41 tensor parallel: two ranks on half the heads and experts, summing ea
     }
 }
 
-test "dsv41 out run: two tensor ranks reach the span-by-span stream words at every run length, one attention sum a whole run" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const gpa = std.testing.allocator;
-    // The release's formats in bf16 (fp8 `wo_a`, mxfp8 `wo_b`), each rank on half the heads and output groups.
-    var base: Opts = .{ .lo = 20, .hi = 21, .experts = 8, .ctx = 0, .experts_fp4 = true, .out_run = 1 };
-    const src = try Fixture.init(gpa, base);
-    defer src.deinit();
-    // Eight whole spans and a short ninth: runs of 3 stay under the rows `wo_b` goes dense at, runs of 4 and 8 take the
-    // dense one, and the spans after the last whole run go alone. `tpStream` holds each rank to one sum a run, and to
-    // the one gather of layer 20's picks (its whole spans past the first are scored in parts at any run length).
-    const in = try Input.of(src, 8 * dsv41.SPAN + 100);
-    defer in.deinit();
-    const want = try tpStream(gpa, base, in, 2, 1);
-    defer gpa.free(want);
-    for ([_]usize{ 3, 4, 8 }) |run| {
-        base.out_run = run;
-        const got = try tpStream(gpa, base, in, 2, 1);
-        defer gpa.free(got);
-        var moved: usize = 0;
-        var worst: u32 = 0;
-        for (want, got) |u, v| {
-            const d = out_run.bf16Ulps(u, v);
-            moved += @intFromBool(d != 0);
-            worst = @max(worst, d);
-        }
-        std.debug.print("[out-run] two ranks, {d} spans a run against span by span: {d} of {d} stream words moved, at most {d} bf16 steps\n", .{ run, moved, want.len, worst });
-        try std.testing.expect(std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got)));
-    }
-}
-
 test "dist N-rank: four ranks on a quarter of the heads and experts, summing each attention and MoE, give the whole model's stream" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -664,7 +675,7 @@ test "dsv41 seq split: two ranks preserve the stream words with whole spans and 
         var moved: usize = 0;
         var worst: u32 = 0;
         for (want, got) |u, v| {
-            const ulps = out_run.bf16Ulps(u, v);
+            const ulps = bf16Ulps(u, v);
             moved += @intFromBool(ulps != 0);
             worst = @max(worst, ulps);
         }
@@ -703,7 +714,7 @@ test "dsv41 seq halves: skewed ranks preserve the split stream and caches across
             var moved: usize = 0;
             var worst: u32 = 0;
             for (want, got) |x, y| {
-                const ulps = out_run.bf16Ulps(x, y);
+                const ulps = bf16Ulps(x, y);
                 moved += @intFromBool(ulps != 0);
                 worst = @max(worst, ulps);
             }
@@ -835,7 +846,6 @@ fn sameCallOrder(a: []const Group.Call, b: []const Group.Call) bool {
 
 test "dsv41 seq ced: an encode pass's halves hand CED its compressor rows in place of the stream, keeping two ranks' caches" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const env = @import("../../../env.zig");
     const gpa = std.testing.allocator;
     var o: Opts = .{ .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .seq_sum_run = 2, .moe_rows = 8192, .out_piece = true, .dense_keep = true };
     const source = try Fixture.initCedPair(gpa, o);
@@ -843,8 +853,7 @@ test "dsv41 seq ced: an encode pass's halves hand CED its compressor rows in pla
     // Halves of 8192 and 4096 rows, and a ragged chunk whose rank 1 holds a short last span. Each also pooled span by
     // span: the CED projection then takes the other mix kernel.
     for ([_]usize{ 16384, 8192, 11350 }) |rows| for ([_]bool{ true, false }) |joined| {
-        const run_env = env.override(.MLX_SERVE_DSV41_COMPRESS_RUN, if (joined) "1" else "0");
-        defer run_env.restore();
+        o.split_runs = joined;
         const in = try Input.of(source, rows);
         defer in.deinit();
         o.seq_ced = false;
@@ -896,7 +905,6 @@ test "dsv41 tail hide: a replaying chunk's halves hand over CED's rows and the r
 
 test "dsv41 half wide: a 32768-row chunk and a ragged one past 16384 rows in wide halves match the plain split on two ranks" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const env = @import("../../../env.zig");
     const gpa = std.testing.allocator;
     var o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .moe_rows = 8192, .out_piece = true, .dense_keep = true };
     const source = try Fixture.init(gpa, o);
@@ -917,8 +925,7 @@ test "dsv41 half wide: a 32768-row chunk and a ragged one past 16384 rows in wid
         o.seq_hide = false;
         o.half_wide = false;
         o.plan = false;
-        const sorted = env.override(.MLX_SERVE_DSV41_MOE_CSORT, "0");
-        defer sorted.restore();
+        o.moe_csort = false;
         var plain: [][]f32 = undefined;
         const want = try tpChunked(gpa, o, in, &.{c.rows}, splitScatters(o, c.rows), &plain);
         defer _ = mlx.mlx_array_free(want);
@@ -930,8 +937,7 @@ test "dsv41 half wide: a 32768-row chunk and a ragged one past 16384 rows in wid
         // (`Dsv41Model.seq_hide`) on the counting sort, whose 20480-row call counts 122880 routes.
         for ([_]bool{ false, true }) |hide| {
             o.seq_hide = hide;
-            const counted = env.override(.MLX_SERVE_DSV41_MOE_CSORT, if (hide) "1" else "0");
-            defer counted.restore();
+            o.moe_csort = hide;
             var halves: [][]f32 = undefined;
             const got = try tpChunked(gpa, o, in, &.{c.rows}, splitScatters(o, c.cut) + splitScatters(o, c.rows - c.cut), &halves);
             defer _ = mlx.mlx_array_free(got);
@@ -981,9 +987,8 @@ test "dsv41 half wide: a 32768-row chunk in halves of 16384 gives two ranks the 
 
 test "dsv41 combine epi: the shared down projection carrying the MoE's combine keeps two ranks' stream and caches in 16384-row halves and a ragged tail" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const env = @import("../../../env.zig");
     const gpa = std.testing.allocator;
-    var o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .half_wide = true, .seq_sum_run = 2, .moe_rows = 8192, .out_piece = true, .dense_keep = true };
+    var o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .half_wide = true, .seq_sum_run = 2, .moe_rows = 8192, .out_piece = true, .dense_keep = true, .moe_csort = true };
     const source = try Fixture.init(gpa, o);
     defer source.deinit();
     // The best line's 32768-row chunk (two expert calls of 16384 rows a layer) and the 44k prompt's ragged last chunk
@@ -992,8 +997,6 @@ test "dsv41 combine epi: the shared down projection carrying the MoE's combine k
     for ([_]Case{ .{ .rows = 32768, .plan = false, .cut = 16384 }, .{ .rows = 27735, .plan = true, .cut = 13824 } }) |c| {
         o.experts = if (c.plan) 384 else 8;
         o.plan = c.plan;
-        const counted = env.override(.MLX_SERVE_DSV41_MOE_CSORT, "1");
-        defer counted.restore();
         const in = try Input.of(source, c.rows);
         defer in.deinit();
         const scatters = splitScatters(o, c.cut) + splitScatters(o, c.rows - c.cut);
@@ -1092,27 +1095,20 @@ fn planScatters(gpa: std.mem.Allocator, o: Opts, ends: []const usize) !usize {
 
 const RideArm = struct { ends: []const usize, ride: bool };
 
-/// Runs `rows` rows on two ranks through the plain path over the steps ending at `plain`, then each arm's. An arm under
-/// `MLX_SERVE_DSV41_TAIL_RIDE` must give the plain path's stream and caches word for word; one without it prints how
-/// many stream words it moves.
+/// Runs `rows` rows on two ranks through the plain path over the steps ending at `plain`, then each arm's. An arm with
+/// the tail ride (`Opts.tail_ride`) must give the plain path's stream and caches word for word; one without it prints
+/// how many stream words it moves.
 fn tailRideArms(gpa: std.mem.Allocator, rows: usize, plain: []const usize, arms: []const RideArm) !void {
     // The test holds three 384-expert banks of two layers. That is 29 GB, and 36 GB while a rank's bank is cut.
     if (@import("../../../sdk/util/system.zig").getTotalMemBytes() < 64 << 30) return error.SkipZigTest;
-    const env = @import("../../../env.zig");
     // The release's 384 experts: a short call gives them its own tiles, and the shared expert its quantized kernel.
-    var o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 384, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .half_wide = true, .plan = true, .seq_sum_run = 2, .moe_rows = 8192, .out_piece = true, .dense_keep = true };
-    const counted = env.override(.MLX_SERVE_DSV41_MOE_CSORT, "1");
-    defer counted.restore();
+    var o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 384, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .half_wide = true, .plan = true, .seq_sum_run = 2, .moe_rows = 8192, .out_piece = true, .dense_keep = true, .moe_csort = true };
     const source = try Fixture.init(gpa, o);
     defer source.deinit();
     const in = try Input.of(source, rows);
     defer in.deinit();
     var plain_caches: [][]f32 = undefined;
-    const want = blk: {
-        const sorted = env.override(.MLX_SERVE_DSV41_MOE_CSORT, "0");
-        defer sorted.restore();
-        break :blk try tpChunked(gpa, .{ .lo = o.lo, .hi = o.hi, .ctx = 0, .experts = o.experts, .experts_fp4 = true }, in, plain, 0, &plain_caches);
-    };
+    const want = try tpChunked(gpa, .{ .lo = o.lo, .hi = o.hi, .ctx = 0, .experts = o.experts, .experts_fp4 = true }, in, plain, 0, &plain_caches);
     defer _ = mlx.mlx_array_free(want);
     defer freeF32s(gpa, plain_caches);
     for (arms) |arm| {
@@ -1365,11 +1361,9 @@ test "dsv41 chunk plan: tail halves match the plain split's stream, mix and cach
     var o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true, .moe_rows = 8192 };
     const source = try Fixture.init(gpa, o);
     defer source.deinit();
-    for ([_]usize{ 10718, 11351, 8960, 6656, 6417 }, [_]usize{ 6656, 7424, 4096, 3328, 3328 }) |rows, cut| {
+    for ([_]usize{ 10718, 11351, 6656, 6417 }, [_]usize{ 6656, 7424, 3328, 3328 }) |rows, cut| {
         // The 2526-row expert call must exercise the release bank's smaller row tile.
         o.experts = if (rows == 10718) 384 else 8;
-        o.out_run = if (rows == 8960) 4 else 1;
-        o.seq_sum_run = if (o.out_run == 1) 2 else 0;
         const in = try Input.of(source, rows);
         defer in.deinit();
         o.seq_halves = false;
@@ -1866,17 +1860,16 @@ fn tpStreamSeen(gpa: std.mem.Allocator, base: Opts, in: Input, n: usize, gathers
     defer Group.leave();
     var got: [Group.max][]f32 = @splat(&.{});
     defer for (got) |g| gpa.free(g);
-    // A pass fixes at least one more collective; the last pass changes none. A wide chunk sums each span's attention, a
-    // whole run of spans' once (out_run.zig).
+    // A pass fixes at least one more collective; the last pass changes none. A wide chunk sums each span's attention.
     const rows: usize = @intCast(mlx.getShape(in.x)[0]);
     // A split layer scatters its attention sum once, or once a piece (`Dsv41Model.seq_sum_run`), and its MoE sum once.
-    const cut = if (base.seq_halves and base.lo < (ranks[0].m.ced_split orelse 0)) seq_split.halfCut(rows, dsv41.SPAN, base.out_run) else null;
+    const cut = if (base.seq_halves and base.lo < (ranks[0].m.ced_split orelse 0)) seq_split.halfCut(rows, dsv41.SPAN) else null;
     var scatters: usize = 0;
     for ([_]usize{ cut orelse rows, if (cut) |a| rows - a else 0 }) |width| {
         if (!base.seq_split or width == 0) continue;
         scatters += splitScatters(base, width);
     }
-    const sums = if (base.seq_split) 0 else (out_run.sums(ranks[0].m.out_run, dsv41.SPAN, rows) + 1) * (base.hi - base.lo);
+    const sums = if (base.seq_split) 0 else ((rows + dsv41.SPAN - 1) / dsv41.SPAN + 1) * (base.hi - base.lo);
     var mix: A = none;
     defer if (mix.ctx != null) {
         _ = mlx.mlx_array_free(mix);
@@ -2009,7 +2002,7 @@ fn sameStream(gpa: std.mem.Allocator, label: []const u8, want: A, got: A) !bool 
     var moved: usize = 0;
     var worst: u32 = 0;
     for (u, v) |x, y| {
-        const d = out_run.bf16Ulps(x, y);
+        const d = bf16Ulps(x, y);
         moved += @intFromBool(d != 0);
         worst = @max(worst, d);
     }
@@ -2075,7 +2068,7 @@ fn tpChunkedCalls(gpa: std.mem.Allocator, base: Opts, in: anytype, ends: []const
 
 fn csortStream(gpa: std.mem.Allocator, o: Opts, in: Input, rows: usize, pair: bool, caches: *[][]f32) !A {
     if (pair) {
-        const cut = seq_split.halfCut(rows, dsv41.SPAN, o.out_run).?;
+        const cut = seq_split.halfCut(rows, dsv41.SPAN).?;
         return tpChunked(gpa, o, in, &.{rows}, splitScatters(o, cut) + splitScatters(o, rows - cut), caches);
     }
     const f = try Fixture.init(gpa, o);
@@ -2089,11 +2082,8 @@ fn csortStream(gpa: std.mem.Allocator, o: Opts, in: Input, rows: usize, pair: bo
 
 test "dsv41 HC tiles keep a prompt layer stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const env = @import("../../../env.zig");
     const gpa = std.testing.allocator;
     const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .dense_keep = true };
-    const off = env.override(.MLX_SERVE_DSV41_HC_T, "off");
-    defer off.restore();
     const base = try Fixture.init(gpa, opts);
     defer base.deinit();
     const in = try Input.of(base, 2051);
@@ -2106,17 +2096,16 @@ test "dsv41 HC tiles keep a prompt layer stream, mix and caches word for word" {
     const tiles = @import("../prompt/hc_tiles.zig");
     const saved = tiles.engaged;
     defer tiles.engaged = saved;
-    for ([_][:0]const u8{ "r4", "r8" }) |variant| {
+    {
         tiles.engaged = .initFill(.{});
-        const on = env.override(.MLX_SERVE_DSV41_HC_T, variant);
-        defer on.restore();
-        const trial = try Fixture.init(gpa, opts);
+        var o = opts;
+        o.hc_t = .r8;
+        const trial = try Fixture.init(gpa, o);
         defer trial.deinit();
         const got = try in.step(gpa, trial.m);
         defer for (got) |v| {
             _ = mlx.mlx_array_free(v);
         };
-        try std.testing.expectEqualStrings(variant, @tagName(trial.m.hc_t));
         const stages = tiles.engaged.get(trial.m.hc_t);
         try std.testing.expect(stages.mix and stages.norm);
         for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
@@ -2126,11 +2115,8 @@ test "dsv41 HC tiles keep a prompt layer stream, mix and caches word for word" {
 
 test "dsv41 dense variants keep a prompt layer stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const env = @import("../../../env.zig");
     const gpa = std.testing.allocator;
     const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .dense_keep = true };
-    const off = env.override(.MLX_SERVE_DSV41_DENSE_T, "off");
-    defer off.restore();
     const base = try Fixture.init(gpa, opts);
     defer base.deinit();
     const in = try Input.of(base, 2048);
@@ -2143,11 +2129,12 @@ test "dsv41 dense variants keep a prompt layer stream, mix and caches word for w
     const dense = @import("../prompt/dense_tiles.zig");
     const saved = ggemm.engaged;
     defer ggemm.engaged = saved;
-    for ([_]dense.Variant{ .woa4, .route32 }) |variant| {
+    // `wqb2` serves a rank's `wq_b` width only: the two-rank test below holds it.
+    for ([_]dense.Variant{.woa4}) |variant| {
         ggemm.engaged = .empty;
-        const on = env.override(.MLX_SERVE_DSV41_DENSE_T, @tagName(variant));
-        defer on.restore();
-        const trial = try Fixture.init(gpa, opts);
+        var o = opts;
+        o.dense_t.set(variant.op(), variant);
+        const trial = try Fixture.init(gpa, o);
         defer trial.deinit();
         const got = try in.step(gpa, trial.m);
         defer for (got) |v| {
@@ -2161,13 +2148,10 @@ test "dsv41 dense variants keep a prompt layer stream, mix and caches word for w
 
 test "dsv41 dense tiles keep both ranks' prompt stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const env = @import("../../../env.zig");
     const dense = @import("../prompt/dense_tiles.zig");
     const gpa = std.testing.allocator;
     const rows = 4091;
     const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true };
-    const off = env.override(.MLX_SERVE_DSV41_DENSE_T, "off");
-    defer off.restore();
     const in = blk: {
         const f = try Fixture.init(gpa, opts);
         defer f.deinit();
@@ -2185,24 +2169,23 @@ test "dsv41 dense tiles keep both ranks' prompt stream, mix and caches word for 
     try std.testing.expectEqual(0, ggemm.engaged.count());
     const variants = std.enums.values(dense.Variant);
     for (0..variants.len + 1) |i| {
-        const list = if (i < variants.len) @tagName(variants[i]) else "woa4,qkv3,wqb3,wob5,shg2,shd2,route64";
+        var o = opts;
+        if (i < variants.len) o.dense_t.set(variants[i].op(), variants[i]) else o.dense_t = dense.pair;
+        const label = if (i < variants.len) @tagName(variants[i]) else "pair";
         ggemm.engaged = .empty;
-        const on = env.override(.MLX_SERVE_DSV41_DENSE_T, list);
-        defer on.restore();
         var caches: [][]f32 = undefined;
-        const got = try tpChunked(gpa, opts, in, &.{rows}, scatters, &caches);
+        const got = try tpChunked(gpa, o, in, &.{rows}, scatters, &caches);
         defer _ = mlx.mlx_array_free(got);
         defer freeF32s(gpa, caches);
-        for (dense.parse(list).values) |variant| if (variant) |v| try std.testing.expect(ggemm.engaged.contains(v));
+        for (o.dense_t.values) |variant| if (variant) |v| try std.testing.expect(ggemm.engaged.contains(v));
         try std.testing.expectEqual(if (i < variants.len) @as(usize, 1) else std.enums.values(dense.Op).len, ggemm.engaged.count());
-        try std.testing.expect(try sameStream(gpa, list, want, got));
+        try std.testing.expect(try sameStream(gpa, label, want, got));
         try expectSameF32s(reference, caches);
     }
 }
 
 test "dsv41 MoE counting sort keeps one and two ranks' prompt stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const env = @import("../../../env.zig");
     const gpa = std.testing.allocator;
     const o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_sum_run = 2, .moe_rows = 8192 };
     const source = try Fixture.init(gpa, o);
@@ -2211,16 +2194,14 @@ test "dsv41 MoE counting sort keeps one and two ranks' prompt stream, mix and ca
         const in = try Input.of(source, rows);
         defer in.deinit();
         for ([_]bool{ false, true }) |pair| {
-            const off = env.override(.MLX_SERVE_DSV41_MOE_CSORT, "0");
-            defer off.restore();
             var plain: [][]f32 = undefined;
             const want = try csortStream(gpa, o, in, rows, pair, &plain);
             defer _ = mlx.mlx_array_free(want);
             defer freeF32s(gpa, plain);
-            const on = env.override(.MLX_SERVE_DSV41_MOE_CSORT, "1");
-            defer on.restore();
+            var counting = o;
+            counting.moe_csort = true;
             var counted: [][]f32 = undefined;
-            const got = try csortStream(gpa, o, in, rows, pair, &counted);
+            const got = try csortStream(gpa, counting, in, rows, pair, &counted);
             defer _ = mlx.mlx_array_free(got);
             defer freeF32s(gpa, counted);
             try std.testing.expect(try sameWords(want, got));
@@ -2282,8 +2263,8 @@ test "dsv41 wide chunk: a split chunk of two MoE calls gives two ranks the strea
     defer freeF32s(gpa, wide_caches);
     try std.testing.expect(try sameStream(gpa, "one chunk of two MoE calls against two chunks", two, wide));
     try expectSameF32s(two_caches, wide_caches);
-    // One MoE call over the whole chunk (`DSV41_TEST_MOE_ROWS` past 8192) streams each bank once. Its words are
-    // reported here and judged on the pair.
+    // One MoE call over the whole chunk (`moe_rows` past 8192) streams each bank once. Its words are reported here, not
+    // asserted.
     o.moe_rows = 2 * call;
     var one_caches: [][]f32 = undefined;
     const one = try tpChunked(gpa, o, in, &.{2 * call}, splitScatters(o, 2 * call), &one_caches);
@@ -2379,7 +2360,7 @@ test "dsv41 out piece: a piece that holds rank 0's last span alone, beside full 
         const in = try Input.of(f, total);
         defer in.deinit();
         // Only the last chunk runs split: half of an earlier one's rows falls under MLX's regular GEMM.
-        const cut = if (c.halved) seq_split.halfCut(last, S, o.out_run).? else last;
+        const cut = if (c.halved) seq_split.halfCut(last, S).? else last;
         const scatters = splitScatters(o, cut) + if (c.halved) splitScatters(o, last - cut) else 0;
         var want_caches: [][]f32 = undefined;
         const want = try tpChunked(gpa, o, in, c.ends, scatters, &want_caches);
@@ -2902,13 +2883,9 @@ const EngramInput = struct {
     on: bool,
 
     fn run(in: EngramInput, gpa: std.mem.Allocator, o: Opts, rows: usize, scatters: usize, caches: *[][]f32) !A {
-        const env = @import("../../../env.zig");
-        const flag = if (in.on) "1" else "0";
-        const c = env.override(.MLX_SERVE_DSV41_COMPRESS_RUN, flag);
-        defer c.restore();
-        const e = env.override(.MLX_SERVE_DSV41_ENGRAM_RUN, flag);
-        defer e.restore();
-        return tpChunked(gpa, o, in, &.{rows}, scatters, caches);
+        var runs = o;
+        runs.split_runs = in.on;
+        return tpChunked(gpa, runs, in, &.{rows}, scatters, caches);
     }
 
     /// A fresh rank-local grid and state for each pass of the simulated pair.
@@ -2981,7 +2958,7 @@ test "dsv41 joined prefill: both switches preserve two ranks' streams and caches
         for (ids) |*id| id.* = rng.random().uintLessThan(u32, 4);
         for ([_]bool{ false, true }) |halves| {
             o.seq_halves = halves;
-            const cut = if (halves) seq_split.halfCut(rows, dsv41.SPAN, o.out_run).? else rows;
+            const cut = if (halves) seq_split.halfCut(rows, dsv41.SPAN).? else rows;
             const scatters = splitScatters(o, cut) + if (cut < rows) splitScatters(o, rows - cut) else 0;
             var prompt: EngramInput = .{ .input = input, .layer = &layer, .ids = ids, .on = false };
             var baseline: [][]f32 = undefined;

@@ -1024,14 +1024,10 @@ pub const ModelConfig = struct {
         return if (self.isDsv41()) 8192 else 0;
     }
 
-    /// Only an explicit request can widen a split tensor pair's chunk past the ladder cap: to 16384 rows, or to 65536
-    /// where the plugin runs halves of up to 32768 rows (`MLX_SERVE_DSV41_HALF_WIDE`).
+    /// Only an explicit request can widen a chunk past the ladder cap: a DeepSeek-V4.1 tensor pair's to 65536 rows,
+    /// which its sequence split runs in halves of up to 32768 rows.
     pub fn prefillChunkAskMax(self: *const ModelConfig) u32 {
-        if (self.dsv41TensorPair() and env.onOr(.MLX_SERVE_DSV41_SEQ_SPLIT, true)) {
-            const wide = env.onOr(.MLX_SERVE_DSV41_SEQ_HALVES, true) and env.onOr(.MLX_SERVE_DSV41_HALF_WIDE, true);
-            return if (wide) 65536 else 16384;
-        }
-        return self.prefillChunkMax();
+        return if (self.dsv41TensorPair()) 65536 else self.prefillChunkMax();
     }
 
     /// A tensor pair: the model split by `--dist tensor` across two Macs.
@@ -1052,19 +1048,18 @@ pub const ModelConfig = struct {
     }
 
     /// The tail the chunk at `pos` absorbs as a prompt's last `chunk`-row one, beyond the engine's own bound
-    /// (`wide_tail.end`; 0: none): a DeepSeek-V4.1 tensor pair with wide halves takes up to half a chunk past 16384 rows
-    /// (`MLX_SERVE_DSV41_TAIL_WIDE`), so the tail's expert calls join the last chunk's.
+    /// (`wide_tail.end`; 0: none): a DeepSeek-V4.1 tensor pair's first chunk past 16384 rows takes up to half a chunk,
+    /// so the tail's expert calls join it.
     pub fn prefillTailMerge(self: *const ModelConfig, pos: usize, chunk: usize) usize {
-        const max: usize = self.prefillChunkAskMax();
-        if (chunk <= 16384 or max <= 16384) return 0;
-        return wide_tail.Mode.fromEnv(self.dsv41TensorPair()).bound(pos, chunk, max);
+        if (chunk <= 16384 or !self.dsv41TensorPair()) return 0;
+        return wide_tail.Mode.first.bound(pos, chunk, self.prefillChunkAskMax());
     }
 
     /// The prompt tail the chunk loop runs as a chunk of its own under a wider chunk (`wide_tail.alone`; null: none),
-    /// as it does at `prefillChunkMax`-row chunks: a DeepSeek-V4.1 tensor pair's under `MLX_SERVE_DSV41_TAIL_RIDE`. The
-    /// engine merges a tail under `merge` rows into the chunk before it.
+    /// as it does at `prefillChunkMax`-row chunks: a DeepSeek-V4.1 tensor pair's. The engine merges a tail under `merge`
+    /// rows into the chunk before it.
     pub fn prefillTailAlone(self: *const ModelConfig, merge: usize) ?wide_tail.Alone {
-        if (!self.dsv41TensorPair() or !env.onOr(.MLX_SERVE_DSV41_TAIL_RIDE, true)) return null;
+        if (!self.dsv41TensorPair()) return null;
         return .of(self.prefillChunkMax(), merge, self.hidden_size);
     }
 
@@ -7359,34 +7354,17 @@ test "ModelConfig parses deepseek_v41 (DeepSeek-V4.1-Flash release)" {
     try testing.expect(!config.supportsBatchedGdnDecode());
 }
 
-test "dsv41 wide chunk: an explicit --prefill-chunk reaches 16384 only on a tensor pair under the sequence split" {
+test "dsv41 wide chunk: an explicit --prefill-chunk reaches 65536 only on a tensor pair" {
     var config = try parseConfigFromJson(testing.allocator, dsv41_release_config);
-    const Case = struct { seq: ?[*:0]const u8, halves: ?[*:0]const u8 = null, wide: ?[*:0]const u8 = null, ranks: u32, explicit: bool, want: usize };
+    const Case = struct { ranks: u32, explicit: bool, want: usize };
     for ([_]Case{
-        .{ .seq = "1", .halves = "0", .ranks = 2, .explicit = true, .want = 16384 },
+        .{ .ranks = 2, .explicit = true, .want = 65536 },
         // The ladder's widths and an unpinned default stay at the arch's cap.
-        .{ .seq = "1", .ranks = 2, .explicit = false, .want = 8192 },
-        // Unset on a pair: the pair's line, wide halves included.
-        .{ .seq = null, .ranks = 2, .explicit = true, .want = 65536 },
-        .{ .seq = "0", .ranks = 2, .explicit = true, .want = 8192 },
+        .{ .ranks = 2, .explicit = false, .want = 8192 },
         // The split runs on two ranks only; one Mac has none.
-        .{ .seq = "1", .ranks = 4, .explicit = true, .want = 8192 },
-        .{ .seq = "1", .ranks = 0, .explicit = true, .want = 8192 },
-        // No wide tail without wide halves.
-        .{ .seq = "1", .halves = "1", .wide = "0", .ranks = 2, .explicit = true, .want = 16384 },
-        // Wide halves lift an explicit ask to 65536. They need the halves, the split and the pair.
-        .{ .seq = "1", .halves = "1", .wide = "1", .ranks = 2, .explicit = true, .want = 65536 },
-        .{ .seq = "1", .halves = "1", .wide = "1", .ranks = 2, .explicit = false, .want = 8192 },
-        .{ .seq = "1", .halves = "0", .wide = "1", .ranks = 2, .explicit = true, .want = 16384 },
-        .{ .seq = "0", .halves = "1", .wide = "1", .ranks = 2, .explicit = true, .want = 8192 },
-        .{ .seq = "1", .halves = "1", .wide = "1", .ranks = 4, .explicit = true, .want = 8192 },
+        .{ .ranks = 4, .explicit = true, .want = 8192 },
+        .{ .ranks = 0, .explicit = true, .want = 8192 },
     }) |c| {
-        const seq_env = env.override(.MLX_SERVE_DSV41_SEQ_SPLIT, c.seq);
-        defer seq_env.restore();
-        const halves_env = env.override(.MLX_SERVE_DSV41_SEQ_HALVES, c.halves);
-        defer halves_env.restore();
-        const wide_env = env.override(.MLX_SERVE_DSV41_HALF_WIDE, c.wide);
-        defer wide_env.restore();
         config.dist_shard = null;
         if (c.ranks > 0) config.dist_shard = .{ .rank = 0, .size = c.ranks };
         try testing.expectEqual(c.want, config.cappedPrefillChunk(131072, c.explicit));
@@ -7395,30 +7373,17 @@ test "dsv41 wide chunk: an explicit --prefill-chunk reaches 16384 only on a tens
         // A narrower ask stands, and the ladder's cap is the arch's whatever the split.
         try testing.expectEqual(@as(usize, 4096), config.cappedPrefillChunk(4096, c.explicit));
         try testing.expectEqual(@as(u32, 8192), config.prefillChunkMax());
-        // The last chunk absorbs a wide tail only with its switch on (unset on a pair: `first`), on a pair with wide
-        // halves, past 16384 rows; `first` keeps it to a prompt's first chunk.
-        for ([_]?[*:0]const u8{ null, "0", "all", "first" }) |tail| {
-            const tail_env = env.override(.MLX_SERVE_DSV41_TAIL_WIDE, tail);
-            defer tail_env.restore();
-            // The merge follows the explicit ceiling: without `--prefill-chunk` no chunk reaches 32768 rows to merge.
-            const set = if (tail) |t| t[0] != '0' else c.ranks == 2;
-            const on = set and config.prefillChunkAskMax() == 65536;
-            const later = on and tail != null and tail.?[0] == 'a';
-            try testing.expectEqual(@as(usize, if (on) 16384 else 0), config.prefillTailMerge(0, 32768));
-            try testing.expectEqual(@as(usize, if (later) 16384 else 0), config.prefillTailMerge(65536, 32768));
-            try testing.expectEqual(@as(usize, if (on) 16384 else 0), config.prefillTailMerge(0, 49152));
-            // The merged chunk stays within the widest one the halves take.
-            try testing.expectEqual(@as(usize, 0), config.prefillTailMerge(0, 65536));
-            try testing.expectEqual(@as(usize, 0), config.prefillTailMerge(0, 16384));
-        }
-        // A tail runs alone only on a pair with its switch on (unset there): 512 to 1706 rows past a multiple of 8192.
-        for ([_]?[*:0]const u8{ null, "1", "0" }) |ride| {
-            const ride_env = env.override(.MLX_SERVE_DSV41_TAIL_RIDE, ride);
-            defer ride_env.restore();
-            const ride_on = if (ride) |r| r[0] != '0' else true;
-            const want: ?wide_tail.Alone = if (ride_on and c.ranks == 2) .{ .grid = 8192, .min = 512, .max = 1707 } else null;
-            try testing.expectEqual(want, config.prefillTailAlone(512));
-        }
+        // A pair's first chunk past 16384 rows absorbs a tail of up to half a chunk, within the 65536 rows the halves
+        // take.
+        const pair = c.ranks == 2;
+        try testing.expectEqual(@as(usize, if (pair) 16384 else 0), config.prefillTailMerge(0, 32768));
+        try testing.expectEqual(@as(usize, 0), config.prefillTailMerge(65536, 32768));
+        try testing.expectEqual(@as(usize, if (pair) 16384 else 0), config.prefillTailMerge(0, 49152));
+        try testing.expectEqual(@as(usize, 0), config.prefillTailMerge(0, 65536));
+        try testing.expectEqual(@as(usize, 0), config.prefillTailMerge(0, 16384));
+        // A tail runs alone only on a pair: 512 to 1706 rows past a multiple of 8192.
+        const want: ?wide_tail.Alone = if (pair) .{ .grid = 8192, .min = 512, .max = 1707 } else null;
+        try testing.expectEqual(want, config.prefillTailAlone(512));
     }
 }
 

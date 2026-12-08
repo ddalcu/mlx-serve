@@ -8,7 +8,6 @@ pub const source = @import("../../../mlx/kernels.zig").source("plugins/deepseek_
 pub const norm_header = "#define HC_NORM 1\n";
 pub const Plan = enum {
     off,
-    r4,
     r8,
 
     pub fn rows(p: Plan) usize {
@@ -46,11 +45,11 @@ pub fn note(p: Plan, comptime norm: bool) void {
     const seen = if (norm) &stage.norm else &stage.mix;
     if (seen.*) return;
     seen.* = true;
-    log.info("[dsv41] HC_T={s} engaged for {s}\n", .{ @tagName(p), if (norm) "mix_norm" else "mix" });
+    log.info("[dsv41] HC tile {s} engaged for {s}\n", .{ @tagName(p), if (norm) "mix_norm" else "mix" });
 }
 
 test "dsv41 HC tiles require the stock reduction and a wide release stream" {
-    for ([_]Plan{ .r4, .r8 }) |p| {
+    for ([_]Plan{.r8}) |p| {
         try std.testing.expect(p.serves(1024, 257, 4, 5120, .bfloat16));
         try std.testing.expect(!p.serves(512, 2048, 4, 5120, .bfloat16));
         try std.testing.expect(!p.serves(1024, 255, 4, 5120, .bfloat16));

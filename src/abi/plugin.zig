@@ -165,7 +165,8 @@ pub const Caps = packed struct(u64) {
     /// On a tensor pair: re-pick the prefill chunk width at every chunk boundary (`prefill_interleave.companyWidth`).
     /// Set it when each chunk reads all experts, so narrow chunks cost almost as much as wide ones.
     prefill_width_follows_company: bool = false,
-    /// On a tensor pair: successive prompt chunks reuse the same MLX allocation sizes, so the pool stays between them.
+    /// On a tensor pair: successive prompt chunks reuse the same MLX allocation sizes, so the pool stays between them and
+    /// through the last-token step.
     prefill_keep_pool: bool = false,
     _: u26 = 0,
 };

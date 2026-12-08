@@ -968,7 +968,6 @@ fn attachTinyEngramForTest(mdl: *dsv41.Dsv41Model, dir: []const u8) !void {
             .table = try engram.Table.open(gpa, dir, k, l, mdl.cfg.dsv41_engram_rows[k], mdl.cfg.dsv41_engram_head_dim),
         };
         mdl.engrams[k].table.openCodes();
-        if (k == 0 and engram.ReadOrder.configured() == .@"half-map") mdl.engrams[k].table.mapFirstCodes();
         opened += 1;
     }
 }
@@ -1329,23 +1328,21 @@ test "deepseek_v41 early Engram reads both ranks before the first forward and pr
     var baseline: [2][]f32 = undefined;
     var made: usize = 0;
     defer for (baseline[0..made]) |xs| testing.allocator.free(xs);
-    const grid = env.override(.MLX_SERVE_DSV41_ENGRAM_GRID, "1");
+    const grid = engram.GridForTest.set(true);
     defer grid.restore();
-    const Arm = struct { early: bool = true, reader: [:0]const u8 = "off", order: engram.ReadOrder = .off };
-    for ([_]Arm{
-        .{ .early = false }, .{}, .{ .reader = "mmap/8" }, .{ .reader = "layer/1" },
-        .{ .reader = "layer/1", .order = .half }, .{ .reader = "layer/1", .order = .@"half-map" },
-    }) |arm| {
-        const order = env.override(.MLX_SERVE_DSV41_EG_ORDER, @tagName(arm.order));
-        defer order.restore();
-        const reader = env.override(.MLX_SERVE_DSV41_EG_READ, arm.reader);
-        defer reader.restore();
+    // Without the early read each chunk's forward reads its own rows: the logits both chunks must keep.
+    for ([_]bool{ false, true }) |early| {
         const h = try engramTwin(files, dir);
         defer h.close();
         const w = try engramTwin(files, dir);
         defer w.close();
         const host = (@as(*v41.Model, @ptrCast(@alignCast(h.m)))).mdl;
         const worker = (@as(*v41.Model, @ptrCast(@alignCast(w.m)))).mdl;
+        // Each load sets the pair's Engram reads from its own options. A single Mac's load turns them off.
+        try testing.expectEqual(engram.ReadOrder.off, engram.ReadOrder.configured());
+        const pair_reads = engram.GridForTest.set(true);
+        defer pair_reads.restore();
+        for ([_]*dsv41.Dsv41Model{ host, worker }) |m| m.engrams[0].table.mapFirstCodes();
         host.span = 16;
         worker.span = host.span;
         host.tp = .{ .rank = 0, .size = 2 };
@@ -1356,12 +1353,12 @@ test "deepseek_v41 early Engram reads both ranks before the first forward and pr
         defer TpLink.leave();
         const aux = v41.table.cache.aux.?;
         try testing.expect(aux.begin_prompt(h.m, 1, .of(&ids), .{}, 0, false).isOk());
-        host.eg_early = arm.early;
+        host.eg_early = early;
         try host.readFirstEngram(&ids, 32, false);
         const gen = host.state_gen;
         var hashed: [32 * 2 * 24]u32 = undefined;
         host.hash.?.rows(&.{}, ids[0..32], &hashed);
-        if (arm.early) {
+        if (early) {
             for ([_]*dsv41.Dsv41Model{ host, worker }) |m| {
                 const pf = m.armed.get(gen).?.ahead.?;
                 try testing.expect(pf.matches(0, &hashed, m.span));
@@ -1369,7 +1366,7 @@ test "deepseek_v41 early Engram reads both ranks before the first forward and pr
         } else try testing.expect(host.armed.get(gen).?.ahead == null and worker.armed.get(gen) == null);
         for (0..2) |k| {
             const out = try slotForward(h, .prefill, &.{1}, ids[k * 32 ..][0..32], &.{@intCast(k * 32)});
-            if (arm.early) {
+            if (early) {
                 defer testing.allocator.free(out);
                 try testing.expectEqual(gen, host.state_gen);
                 try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(baseline[k]), std.mem.sliceAsBytes(out));
@@ -1377,14 +1374,14 @@ test "deepseek_v41 early Engram reads both ranks before the first forward and pr
                 baseline[k] = out;
                 made += 1;
             }
-            if (k == 0 and !std.mem.eql(u8, arm.reader, "off")) for ([_]*dsv41.Dsv41Model{ host, worker }) |m| {
+            // The first table's lead reads through its kept mapping, the second table whole through the descriptor.
+            if (k == 0 and early) for ([_]*dsv41.Dsv41Model{ host, worker }) |m| {
                 const pf = m.armed.get(gen).?.ahead.?;
                 pf.thread.?.join();
                 pf.thread = null;
                 for (pf.grids[0].stats[0..2], 0..) |st, l| {
-                    const expected = @import("prompt/engram_read.zig").Options.parse(arm.reader).method;
-                    try testing.expectEqual(if (l == 0 and arm.order == .@"half-map") .mmap else expected, st.method);
-                    try testing.expectEqual(if (l == 0) arm.order else .off, st.order);
+                    try testing.expectEqual(@as(@import("prompt/engram_read.zig").Method, if (l == 0) .mmap else .layer), st.method);
+                    try testing.expectEqual(if (l == 0) engram.ReadOrder.@"half-map" else .off, st.order);
                 }
             };
             try expectSameState(&host.dec_state.?, &worker.dec_state.?);

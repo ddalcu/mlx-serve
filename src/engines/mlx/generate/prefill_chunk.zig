@@ -981,7 +981,7 @@ test "boundedPrefillChunk: DeepSeek-V4.1 attends a window plus its index picks, 
     for ([_]usize{ 16384, 65536, 131_072, 1 << 20 }) |ctx| try testing.expectEqual(@as(usize, 2048), boundedPrefillChunk(2048, cfg.prefillScoreHeadDim(), 64, ctx, false, true, false));
 }
 
-test "modelChunkEnd: a DeepSeek-V4.1 pair under its tail switch stops a wide chunk before a tail that runs alone" {
+test "modelChunkEnd: a DeepSeek-V4.1 pair stops a wide chunk before a tail that runs alone" {
     var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .hidden_size = 5120 };
     cfg.dist_shard = .{ .rank = 0, .size = 2 };
     const Case = struct { prefix: usize, ends: []const usize };
@@ -995,42 +995,17 @@ test "modelChunkEnd: a DeepSeek-V4.1 pair under its tail switch stops a wide chu
             try testing.expectEqual(c.prefix, pos);
         }
     }.ends;
-    for ([_]bool{ false, true }) |ride| {
-        const ride_env = env.override(.MLX_SERVE_DSV41_TAIL_RIDE, if (ride) "1" else "0");
-        defer ride_env.restore();
-        {
-            const no_tail = env.override(.MLX_SERVE_DSV41_TAIL_WIDE, "0");
-            defer no_tail.restore();
-            // 1000 rows past a multiple of 8192: the 8192-row chunks run them alone, and so does the wide chunk.
-            try walk(&cfg, .{ .prefix = 32768 + 8192 + 1000, .ends = if (ride) &.{ 32768, 40960, 41960 } else &.{ 32768, 41960 } });
-            try walk(&cfg, .{ .prefix = 8192 + 1000, .ends = if (ride) &.{ 8192, 9192 } else &.{9192} });
-            // A tail after a full chunk is a chunk of its own already. One the engine merges and one of 1707 rows stay.
-            try walk(&cfg, .{ .prefix = 32768 + 1000, .ends = &.{ 32768, 33768 } });
-            try walk(&cfg, .{ .prefix = 32768 + 50, .ends = &.{32818} });
-            try walk(&cfg, .{ .prefix = 32768 + 8192 + 1707, .ends = &.{ 32768, 42667 } });
-            // At 8192-row chunks nothing changes.
-            try testing.expectEqual(@as(usize, 8192), modelChunkEnd(&cfg, 0, 9192, 8192, nextChunkEnd(0, 9192, 8192, false, 0, 0, false, false)));
-            try testing.expectEqual(@as(usize, 9192), modelChunkEnd(&cfg, 8192, 9192, 8192, nextChunkEnd(8192, 9192, 8192, false, 0, 0, false, false)));
-        }
-        // A first chunk that absorbs a wide tail stops before the short one too.
-        const seq_env = env.override(.MLX_SERVE_DSV41_SEQ_SPLIT, "1");
-        defer seq_env.restore();
-        const halves_env = env.override(.MLX_SERVE_DSV41_SEQ_HALVES, "1");
-        defer halves_env.restore();
-        const wide_env = env.override(.MLX_SERVE_DSV41_HALF_WIDE, "1");
-        defer wide_env.restore();
-        const tail_env = env.override(.MLX_SERVE_DSV41_TAIL_WIDE, "first");
-        defer tail_env.restore();
-        try walk(&cfg, .{ .prefix = 32768 + 1000, .ends = if (ride) &.{ 32768, 33768 } else &.{33768} });
-        try walk(&cfg, .{ .prefix = 32768 + 8192 + 1000, .ends = if (ride) &.{ 40960, 41960 } else &.{41960} });
-        try walk(&cfg, .{ .prefix = 32768 + 11350, .ends = &.{44118} });
-    }
-    // Unset on a pair: the pair's line, the wide tail and the tail ride both on.
-    const unset = .{ env.override(.MLX_SERVE_DSV41_TAIL_RIDE, null), env.override(.MLX_SERVE_DSV41_TAIL_WIDE, null), env.override(.MLX_SERVE_DSV41_SEQ_SPLIT, null), env.override(.MLX_SERVE_DSV41_SEQ_HALVES, null), env.override(.MLX_SERVE_DSV41_HALF_WIDE, null) };
-    defer inline for (unset) |o| o.restore();
+    // A first chunk absorbs a wide tail, and stops before one the 8192-row chunks run alone.
     try walk(&cfg, .{ .prefix = 32768 + 8192 + 1000, .ends = &.{ 40960, 41960 } });
+    try walk(&cfg, .{ .prefix = 8192 + 1000, .ends = &.{ 8192, 9192 } });
     try walk(&cfg, .{ .prefix = 32768 + 1000, .ends = &.{ 32768, 33768 } });
+    // One the engine merges and one of 1707 rows stay.
+    try walk(&cfg, .{ .prefix = 32768 + 50, .ends = &.{32818} });
+    try walk(&cfg, .{ .prefix = 32768 + 8192 + 1707, .ends = &.{42667} });
     try walk(&cfg, .{ .prefix = 32768 + 11350, .ends = &.{44118} });
+    // At 8192-row chunks nothing changes.
+    try testing.expectEqual(@as(usize, 8192), modelChunkEnd(&cfg, 0, 9192, 8192, nextChunkEnd(0, 9192, 8192, false, 0, 0, false, false)));
+    try testing.expectEqual(@as(usize, 9192), modelChunkEnd(&cfg, 8192, 9192, 8192, nextChunkEnd(8192, 9192, 8192, false, 0, 0, false, false)));
     // One Mac: neither.
     cfg.dist_shard = null;
     try walk(&cfg, .{ .prefix = 32768 + 8192 + 1000, .ends = &.{ 32768, 41960 } });

@@ -86,13 +86,12 @@ fn finishGen(gen: Generator, options: InitOptions) Generator {
     return g;
 }
 
-/// Whether the prefill keeps MLX's buffer pool for its next chunk. `over` (`MLX_SERVE_PREFILL_POOL_OVER`): a pool past
-/// `limit` stays. MLX recycles a freed buffer while the pool is under its cap, so the pool can end a chunk one buffer
-/// over, and MLX trims it back at its next allocation.
-fn prefillPoolHasRoom(limit: u64, over: bool) bool {
+/// Whether the prefill keeps MLX's buffer pool for its next chunk: spare buffers may use only RAM left above the OS
+/// reserve and below the GPU working set. A pool past its cap stays too: MLX recycles a freed buffer while the pool is
+/// under its cap, so the pool can end a chunk one buffer over, and MLX trims it back at its next allocation.
+fn prefillPoolHasRoom() bool {
     const mem = system.memoryNow();
-    // Spare buffers may use only RAM left above the OS reserve and below the GPU working set.
-    return (over or mem.pool <= limit) and mem.pool < idleCacheGpuMemoryCeiling(null, mem.active) -| mem.active;
+    return mem.pool < idleCacheGpuMemoryCeiling(null, mem.active) -| mem.active;
 }
 
 fn clearPrefillPool() void {
@@ -100,38 +99,11 @@ fn clearPrefillPool() void {
     if (@import("builtin").is_test) test_pool_clears += 1;
 }
 
-/// The cap of the buffer pool a prefill keeps between `config`'s chunks; 0: it keeps none.
+/// The cap of the buffer pool a prefill keeps between `config`'s chunks and past its last one, through the last-token
+/// step (the finished turn returns it); 0: it keeps none.
 fn prefillPoolLimit(config: *const model_mod.ModelConfig) u64 {
-    if (!config.prefillKeepsPool() or !env.notOff(.MLX_SERVE_PREFILL_KEEP_POOL)) return 0;
+    if (!config.prefillKeepsPool()) return 0;
     return config.prefillPoolCap() orelse mlx_state.mlxCacheLimitFromEnv(env.span(.MLX_SERVE_CACHE_LIMIT), system.getTotalMemBytes());
-}
-
-/// `MLX_SERVE_PREFILL_POOL_HOLD`: how far MLX's buffer pool stays past a prompt's last chunk, by the rule that keeps
-/// it between the prompt's chunks. `turn`: through the last-token step; `all`: past the turn, so the next prompt's
-/// first chunk takes its buffers from the pool, as a tensor worker's does, instead of allocating them again.
-pub const PoolHold = enum { off, turn, all };
-
-/// A DeepSeek-V4.1 tensor pair's default is `turn`.
-pub fn poolHold(config: *const model_mod.ModelConfig) PoolHold {
-    return poolHoldValue(env.span(.MLX_SERVE_PREFILL_POOL_HOLD) orelse if (config.dsv41TensorPair()) @as([]const u8, "turn") else null);
-}
-
-/// `MLX_SERVE_PREFILL_POOL_OVER`, on by default for a DeepSeek-V4.1 tensor pair.
-fn poolOver(config: *const model_mod.ModelConfig) bool {
-    return env.onOr(.MLX_SERVE_PREFILL_POOL_OVER, config.dsv41TensorPair());
-}
-
-fn poolHoldValue(v: ?[]const u8) PoolHold {
-    const s = v orelse return .off;
-    if (s.len == 0 or s[0] == '0' or std.mem.eql(u8, s, "off")) return .off;
-    return if (std.mem.eql(u8, s, "turn")) .turn else .all;
-}
-
-/// Whether MLX's pool stays past a turn of `config` (`PoolHold.all`); MLX's own cap still bounds it.
-pub fn holdsPool(config: *const model_mod.ModelConfig) bool {
-    if (poolHold(config) != .all) return false;
-    const limit = prefillPoolLimit(config);
-    return limit != 0 and prefillPoolHasRoom(limit, poolOver(config));
 }
 
 pub fn initWithOptions(
@@ -458,9 +430,6 @@ pub fn initWithOptions(
         const loop_end = prefix_len - snapshot_backoff;
         const pool_limit = prefillPoolLimit(&xfm.config);
         errdefer if (pool_limit != 0) clearPrefillPool();
-        const pool_over = poolOver(&xfm.config);
-        // A held pool stays after the last chunk too (`poolHold`).
-        const pool_hold = poolHold(&xfm.config) != .off;
         final_start = loop_end;
         // Per-chunk adaptive width: the first chunk runs the admitted width; every boundary
         // after it re-asks the same estimator. `cap_adapt` is the widest this arch forwards
@@ -694,7 +663,7 @@ pub fn initWithOptions(
                 }
                 _ = mlx.mlx_eval(eval_vec);
             }
-            if ((end < loop_end or pool_hold) and pool_limit != 0 and prefillPoolHasRoom(pool_limit, pool_over)) {
+            if (pool_limit != 0 and prefillPoolHasRoom()) {
                 if (trace_enabled) log.info("[prefill] kept buffer pool after {d} rows\n", .{end});
             } else {
                 if (trace_enabled and end < loop_end and pool_limit != 0) {
@@ -1405,9 +1374,9 @@ const testing = std.testing;
 const model_mod = @import("../../../sdk/config/model.zig");
 threadlocal var test_pool_clears: usize = 0;
 
-test "prefill buffer pool clears at the final chunk and on failure or cancellation" {
+test "prefill buffer pool stays past the final chunk while it has room, and clears on failure or cancellation" {
     if (mlx.virtualGpu()) return error.SkipZigTest;
-    const Case = enum { ordinary, switched_off, retained, tight, over_cap, over_cap_kept, over_cap_tight, uncapped, failed, cancelled, held, held_tight };
+    const Case = enum { ordinary, retained, tight, over_cap, over_cap_tight, uncapped, failed, cancelled };
     const Tick = struct {
         case: Case,
         cancel: std.atomic.Value(bool) = .init(false),
@@ -1435,22 +1404,15 @@ test "prefill buffer pool clears at the final chunk and on failure or cancellati
         try b.xfm.resetCache();
         const cap = env.override(.MLX_SERVE_CACHE_LIMIT, if (case == .uncapped) "0" else "1048576");
         defer cap.restore();
-        const switch_value = env.override(.MLX_SERVE_PREFILL_KEEP_POOL, if (case == .switched_off) "0" else null);
-        defer switch_value.restore();
-        // A pool over its cap stays only with the switch on, and only while the machine has room for it.
-        const over = case == .over_cap or case == .over_cap_kept or case == .over_cap_tight;
-        const over_value = env.override(.MLX_SERVE_PREFILL_POOL_OVER, if (case == .over_cap_kept or case == .over_cap_tight) "1" else null);
-        defer over_value.restore();
-        // A held pool stays after the last chunk too, while the machine has room for it.
-        const hold_value = env.override(.MLX_SERVE_PREFILL_POOL_HOLD, if (case == .held) "turn" else if (case == .held_tight) "1" else null);
-        defer hold_value.restore();
+        // A pool over its cap stays too, while the machine has room for it.
+        const over = case == .over_cap or case == .over_cap_tight;
         b.xfm.config.plugin.?.parsed.caps.prefill_keep_pool = case != .ordinary;
         // The cap holds on a tensor pair.
         b.xfm.config.dist_shard = .{ .rank = 0, .size = 2 };
         defer b.xfm.config.dist_shard = null;
         mem.* = .{
             .device_working_set = 1 << 30,
-            .machine_free = .{ .idle = if (case == .tight or case == .over_cap_tight or case == .held_tight) 0 else 1 << 30, .request = 1 << 30 },
+            .machine_free = .{ .idle = if (case == .tight or case == .over_cap_tight) 0 else 1 << 30, .request = 1 << 30 },
             .mlx = .{ .active = 1 << 20, .pool = if (over) (1 << 20) + 1 else 1 << 20 },
         };
         test_pool_clears = 0;
@@ -1471,67 +1433,11 @@ test "prefill buffer pool clears at the final chunk and on failure or cancellati
                 if (first) |id| try testing.expectEqual(id, gen.next_token_id) else first = gen.next_token_id;
             },
         }
-        const kept = case == .retained or case == .over_cap_kept or case == .failed or case == .cancelled or case == .held;
+        // A kept pool stays past the last chunk; a failed or cancelled prompt returns it.
+        const kept = case == .retained or case == .over_cap or case == .failed or case == .cancelled;
         try testing.expectEqual(@as(?usize, if (kept) 0 else 1), tick.clears);
-        try testing.expectEqual(@as(usize, if (case == .held) 0 else if (kept) 1 else 2), test_pool_clears);
+        try testing.expectEqual(@as(usize, if (case == .retained or case == .over_cap) 0 else if (kept) 1 else 2), test_pool_clears);
     }
-}
-
-test "prefill buffer pool: a held pool stays past the prompt by the chunk loop's rule" {
-    if (mlx.virtualGpu()) return error.SkipZigTest;
-    var b: @import("../plugin/proof.zig").Served = undefined;
-    try b.open(.{}, 0x4552);
-    defer b.close();
-    const mem = system.memoryOverrides();
-    const saved = mem.*;
-    defer mem.* = saved;
-    const cap = env.override(.MLX_SERVE_CACHE_LIMIT, "1048576");
-    defer cap.restore();
-    const keep = env.override(.MLX_SERVE_PREFILL_KEEP_POOL, null);
-    defer keep.restore();
-    const over = env.override(.MLX_SERVE_PREFILL_POOL_OVER, null);
-    defer over.restore();
-    const config = &b.xfm.config;
-    const caps = &config.plugin.?.parsed.caps;
-    caps.prefill_keep_pool = true;
-    config.dist_shard = .{ .rank = 0, .size = 2 };
-    defer config.dist_shard = null;
-    mem.* = .{ .device_working_set = 1 << 30, .machine_free = .{ .idle = 1 << 30, .request = 1 << 30 }, .mlx = .{ .active = 1 << 20, .pool = 1 << 20 } };
-    // Off by default, and `turn` returns it at the turn's end.
-    for ([_]?[*:0]const u8{ null, "0", "off", "turn" }) |v| {
-        const value = env.override(.MLX_SERVE_PREFILL_POOL_HOLD, v);
-        defer value.restore();
-        try testing.expect(!holdsPool(config));
-    }
-    const hold = env.override(.MLX_SERVE_PREFILL_POOL_HOLD, "1");
-    defer hold.restore();
-    try testing.expect(holdsPool(config));
-    // No room, a pool over its cap, no cap, and a model that keeps none return it.
-    mem.machine_free.?.idle = 0;
-    try testing.expect(!holdsPool(config));
-    mem.machine_free.?.idle = 1 << 30;
-    mem.mlx.?.pool = (1 << 20) + 1;
-    try testing.expect(!holdsPool(config));
-    mem.mlx.?.pool = 1 << 20;
-    const uncapped = env.override(.MLX_SERVE_CACHE_LIMIT, "0");
-    try testing.expect(!holdsPool(config));
-    uncapped.restore();
-    caps.prefill_keep_pool = false;
-    try testing.expect(!holdsPool(config));
-    // A single Mac keeps none.
-    caps.prefill_keep_pool = true;
-    config.dist_shard = null;
-    try testing.expect(!holdsPool(config));
-}
-
-test "prefill buffer pool: the hold's values" {
-    try testing.expectEqual(PoolHold.off, poolHoldValue(null));
-    try testing.expectEqual(PoolHold.off, poolHoldValue(""));
-    try testing.expectEqual(PoolHold.off, poolHoldValue("0"));
-    try testing.expectEqual(PoolHold.off, poolHoldValue("off"));
-    try testing.expectEqual(PoolHold.turn, poolHoldValue("turn"));
-    try testing.expectEqual(PoolHold.all, poolHoldValue("all"));
-    try testing.expectEqual(PoolHold.all, poolHoldValue("1"));
 }
 
 test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {

@@ -57,7 +57,6 @@ const SpecDisableReason = @import("prefill_chunk.zig").SpecDisableReason;
 const SsmLag = @import("pipeline.zig").SsmLag;
 const StallClock = @import("../../../sdk/request/stops.zig").StallClock;
 const clearsPoolAtPrefillEnd = @import("prefill_chunk.zig").clearsPoolAtPrefillEnd;
-const holdsPool = @import("init.zig").holdsPool;
 const shouldClearAllocatorCache = @import("prefill_chunk.zig").shouldClearAllocatorCache;
 
 pub const Generator = struct {
@@ -569,7 +568,7 @@ pub const Generator = struct {
     /// Shares `advanceStep`'s clock: a clear here is a clear, so the decode
     /// cadence measures its next interval from this point.
     pub fn clearPoolBeforeDecode(self: *Generator) void {
-        if (!clearsPoolAtPrefillEnd(&self.xfm.config) or holdsPool(&self.xfm.config)) return;
+        if (!clearsPoolAtPrefillEnd(&self.xfm.config)) return;
         _ = mlx.mlx_clear_cache();
         self.last_cache_clear_step = self.step;
     }
@@ -589,7 +588,7 @@ pub const Generator = struct {
         self.completion_tokens += n;
         self.step += n;
         if (shouldClearAllocatorCache(self.step, self.last_cache_clear_step, CACHE_CLEAR_INTERVAL)) {
-            if (!holdsPool(&self.xfm.config)) _ = mlx.mlx_clear_cache();
+            _ = mlx.mlx_clear_cache();
             self.last_cache_clear_step = self.step;
         }
     }

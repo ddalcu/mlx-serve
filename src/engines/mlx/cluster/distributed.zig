@@ -187,10 +187,6 @@ pub const Link = struct {
         _ = env.setForeign("MLX_RANK", try std.fmt.bufPrintSentinel(&rank_buf, "{d}", .{cfg.rank}, 0));
         _ = env.setForeign("MLX_JACCL_COORDINATOR", try jacclCoordinator(cfg, &coord_buf));
         _ = env.setForeign("MLX_IBV_DEVICES", path);
-        // Several cables: messages from 4 MB up are split across them, so a prompt's 2.6 MB span sums take one cable
-        // and its 84 MB MoE sums every cable. An explicit value wins.
-        if (std.mem.indexOfScalar(u8, cfg.device, '+') != null and env.get(.MLX_JACCL_MULTI_WIRE_MIN_BYTES) == null)
-            env.set(.MLX_JACCL_MULTI_WIRE_MIN_BYTES, "4194304");
         log.info("[dist] joining as rank {d}/{d} via {s}, coordinator {s}\n", .{ cfg.rank, cfg.size, cfg.device, cfg.coordinator });
         // Rank 0 files each worker's bell, by the rank it names, while the group forms. A worker dials its bell
         // before JACCL, so a rank with no bell has not started: the join names it.
@@ -1953,7 +1949,7 @@ test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its nex
 }
 
 test "tensor load plan: rank 0's sum mode, index split and run width reach the worker beside the copy's identity; a setting it does not know refuses the plan" {
-    const sent: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 43, .total = 43 }, .hidden = 4096, .experts = 256, .tensor = .{ .sum = .f32, .idx_split = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .seq_halves = true, .out_run = 8 }, .head8 = true, .stages = true };
+    const sent: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 43, .total = 43 }, .hidden = 4096, .experts = 256, .tensor = .{ .sum = .f32, .idx_split = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .seq_halves = true }, .head8 = true, .stages = true };
     const id: u64 = (0xfedc_ba98 << 32) | 0x7654_3210;
     // The worker's plan starts from the first message, which carries none of the settings.
     var got = try Plan.parse(sent.msg(5));

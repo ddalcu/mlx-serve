@@ -1168,15 +1168,15 @@ test "chunk width: a DeepSeek-V4.1 prompt begun beside a decoder takes its bille
     // A stream that starts decoding narrows it again.
     decoder.finished = false;
     try testing.expectEqual(narrow, chunkWidthCb(&wc, 10_240, 8192, 16384, &st));
-    // Without a share only company's width; an explicit --prefill-chunk never runs past the arch cap.
+    // Without a share only company's width; off a pair an explicit --prefill-chunk never runs past the arch cap.
     try testing.expectEqual(@as(u32, 2048), companyWidth(&cfg, wc.seq, wc.pin, 1, 0));
-    const no_split = env.override(.MLX_SERVE_DSV41_SEQ_SPLIT, "0");
-    defer no_split.restore();
+    var single = cfg;
+    single.dist_shard = null;
     const cli_was = generate_mod.prefillCli().*;
     defer generate_mod.prefillCli().* = cli_was;
     generate_mod.prefillCli().* = .{ .override = 16384, .explicit = true };
-    try testing.expectEqual(@as(u32, 8192), companyWidth(&cfg, wc.seq, 8192, 0, DEFAULT_DECODE_SHARE));
-    try testing.expectEqual(narrow, companyWidth(&cfg, wc.seq, 8192, 1, DEFAULT_DECODE_SHARE));
+    try testing.expectEqual(@as(u32, 8192), companyWidth(&single, wc.seq, 8192, 0, DEFAULT_DECODE_SHARE));
+    try testing.expectEqual(narrow, companyWidth(&single, wc.seq, 8192, 1, DEFAULT_DECODE_SHARE));
     // Without the cap, or on a single Mac, the width does not change, and it is asked before the tick.
     decoder.finished = true;
     cfg.dist_shard = null;

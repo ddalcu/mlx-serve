@@ -1,25 +1,12 @@
-//! A prompt's last chunk that absorbs a wide tail (`MLX_SERVE_DSV41_TAIL_WIDE`). The engine's chunk loop and a model
-//! that reads ahead for its next chunk both ask here, so they agree on that chunk's width.
+//! A prompt's last chunk that absorbs a wide tail. The engine's chunk loop and a model that reads ahead for its next
+//! chunk both ask here, so they agree on that chunk's width.
 
 const std = @import("std");
-const env = @import("../../env.zig");
 
 pub const Mode = enum {
     off,
-    /// Only a prompt that then runs as one chunk.
+    /// Only a prompt that then runs as one chunk (a DeepSeek-V4.1 tensor pair's).
     first,
-    /// Any prompt's last chunk.
-    all,
-
-    pub fn of(value: []const u8) Mode {
-        return std.meta.stringToEnum(Mode, value) orelse if (std.mem.eql(u8, value, "1")) .all else .off;
-    }
-
-    /// `pair`: a DeepSeek-V4.1 tensor pair's, which absorbs the tail of a prompt that then runs as one chunk unless
-    /// the switch says otherwise.
-    pub fn fromEnv(pair: bool) Mode {
-        return of(env.span(.MLX_SERVE_DSV41_TAIL_WIDE) orelse if (pair) @as([]const u8, "first") else "");
-    }
 
     /// The tail the chunk at `pos` absorbs as a prompt's last `chunk`-row one, where a chunk runs up to `max` rows:
     /// half a chunk, while the two stay one chunk.
@@ -43,9 +30,9 @@ pub const Alone = struct {
     min: usize,
     max: usize,
 
-    /// A DeepSeek-V4.1 tensor pair's under `MLX_SERVE_DSV41_TAIL_RIDE`, for `grid`-row chunks whose last one merges a
-    /// tail under `merge` rows: up to the rows from which a GEMM over the `hidden` channels is MLX's regular kernel
-    /// (K < 3 M). A chunk under them runs its router on MLX's split-K kernel.
+    /// A DeepSeek-V4.1 tensor pair's, for `grid`-row chunks whose last one merges a tail under `merge` rows: up to the
+    /// rows from which a GEMM over the `hidden` channels is MLX's regular kernel (K < 3 M). A chunk under them runs its
+    /// router on MLX's split-K kernel.
     pub fn of(grid: usize, merge: usize, hidden: usize) Alone {
         return .{ .grid = grid, .min = merge, .max = hidden / 3 + 1 };
     }
@@ -114,15 +101,10 @@ test "wide tail: only a full chunk absorbs the tail, and only within the bound" 
     try t.expectEqual(@as(usize, 20000), end(0, 20000, 32768, 20000, 16384));
 }
 
-test "wide tail: the switch names which chunk absorbs, and the merged chunk stays within the widest one" {
+test "wide tail: a first chunk absorbs half a chunk, and the merged chunk stays within the widest one" {
     const t = std.testing;
-    for ([_][]const u8{ "", "0", "off", "no", "First" }) |v| try t.expectEqual(Mode.off, Mode.of(v));
-    try t.expectEqual(Mode.first, Mode.of("first"));
-    for ([_][]const u8{ "all", "1" }) |v| try t.expectEqual(Mode.all, Mode.of(v));
     // Half a chunk, while the two stay within 65536 rows.
     for ([_]usize{ 32768, 40960, 49152, 65536 }, [_]usize{ 16384, 20480, 16384, 0 }) |chunk, want| {
-        try t.expectEqual(want, Mode.all.bound(0, chunk, 65536));
-        try t.expectEqual(want, Mode.all.bound(chunk, chunk, 65536));
         try t.expectEqual(want, Mode.first.bound(0, chunk, 65536));
         try t.expectEqual(@as(usize, 0), Mode.first.bound(chunk, chunk, 65536));
         try t.expectEqual(@as(usize, 0), Mode.off.bound(0, chunk, 65536));

@@ -4536,7 +4536,7 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 1, .n = DIM, .k = HC }, .{ .rows = REGION, .n = DIM, .k = HC } },
         .sums = short_sums,
     });
-    inline for (.{ hc_tiles.Plan.off, hc_tiles.Plan.r4, hc_tiles.Plan.r8 }) |tile| try kit.add(set, HcMix, if (tile == .off) &mix_l else &mix_tiled_l, .{ .tile = tile }, .{
+    inline for (.{ hc_tiles.Plan.off, hc_tiles.Plan.r8 }) |tile| try kit.add(set, HcMix, if (tile == .off) &mix_l else &mix_tiled_l, .{ .tile = tile }, .{
         .name = "dsv41 hc_mix (wide mixes, " ++ @tagName(tile) ++ ")",
         .nax = tile != .off,
         .accum = .f32,
@@ -5027,22 +5027,21 @@ fn registerStreamed(set: *kc.Set) !void {
     });
     inline for (std.enums.values(@import("prompt/dense_tiles.zig").Variant)) |variant| {
         if (comptime variant.tile()) |t| {
-            const bf16 = comptime variant.op() != .logits;
-            try kit.add(set, GateGemm, if (bf16) &dense_gemm_l else &gate_gemm_l, .{ .tile = t, .bf16 = bf16 }, .{
+            try kit.add(set, GateGemm, &dense_gemm_l, .{ .tile = t, .bf16 = true }, .{
                 .name = "dsv41 dense NAX GEMM (" ++ @tagName(variant) ++ ")",
                 .accum = .f32,
                 .depth = depthK,
-                .out = if (bf16) .bf16 else .f32,
+                .out = .bf16,
                 .nax = true,
                 .replaces = "MLX's regular NAX matmul",
                 .served = gemm_shapes,
             });
         }
     }
-    // The combine's tile follows the shape (MLX's Ultra pick), or the dense plan's `shd1`; every one has its words.
+    // The combine's tile follows the shape (MLX's Ultra pick); each has its words.
     // The release's K (1152) on a regular shape at the sums gate's 4 rows too (MLX's split-K takes K >= 3 x max(M, N)).
     const combine_shapes: []const Shape = &.{ .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 }, .{ .rows = 1100, .n = 640, .k = 1152 } };
-    inline for (.{ ggemm.combineTile(null, 64, 128, 1152), ggemm.combineTile(null, 128, 64, 1152), @import("prompt/dense_tiles.zig").Variant.shd1.tile().? }, .{ "128 x 64", "64 x 128", "shd1" }) |t, label| {
+    inline for (.{ ggemm.combineTile(64, 128), ggemm.combineTile(128, 64) }, .{ "128 x 64", "64 x 128" }) |t, label| {
         try kit.add(set, CombineEpi, &combine_epi_l, .{ .tile = t }, .{
             .name = "dsv41 combine epi (shared down GEMM + MoE combine, " ++ label ++ ")",
             .accum = .f32,
@@ -5088,7 +5087,7 @@ fn registerStreamed(set: *kc.Set) !void {
         .sums = fused_sums,
     });
     const mix_norm_served: []const Shape = &.{ .{ .rows = 17, .n = DIM, .k = HC * DIM }, .{ .rows = 64, .n = DIM, .k = HC * DIM } };
-    inline for (.{ hc_tiles.Plan.off, hc_tiles.Plan.r4, hc_tiles.Plan.r8 }) |tile| inline for (.{ true, false }) |h2| try kit.add(set, HcMixNorm, if (tile == .off) &mix_norm_l else &mix_norm_tiled_l, .{ .h2 = h2, .tile = tile }, .{
+    inline for (.{ hc_tiles.Plan.off, hc_tiles.Plan.r8 }) |tile| inline for (.{ true, false }) |h2| try kit.add(set, HcMixNorm, if (tile == .off) &mix_norm_l else &mix_norm_tiled_l, .{ .h2 = h2, .tile = tile }, .{
         .name = "dsv41 hc_mix_norm (" ++ @tagName(tile) ++ (if (h2) ", two norms)" else ", one norm)"),
         .nax = tile != .off,
         .accum = .f32,
@@ -5235,7 +5234,7 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         try Expect.same(r.c, r.bytes, &.{y});
     }
     if (@import("../../mlx/device.zig").naxAvailable()) {
-        const t = ggemm.combineTile(null, 100, 384, 768);
+        const t = ggemm.combineTile(100, 384);
         const r = try ours(CombineEpi, a, &combine_epi_l, .{ .tile = t }, .{ .rows = 100, .n = 384, .k = 768 });
         const y = try ggemm.launchCombine(m.s, r.c.args[0], r.c.args[1], r.c.args[2], r.c.args[3], t, .{ 100, 384, 768 }, TOPK);
         defer _ = mlx.mlx_array_free(y);

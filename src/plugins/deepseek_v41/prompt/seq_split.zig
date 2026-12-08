@@ -27,11 +27,11 @@ pub const Rows = struct {
 /// Default rows per prompt MoE call and the largest scheduled half of a chunk of up to 16384 rows.
 pub const moe_rows: usize = 8192;
 
-/// The largest half of a wider chunk under `MLX_SERVE_DSV41_HALF_WIDE`. A wider MoE call runs the 8192-row call's
+/// The largest half of a wider chunk (`Dsv41Model.half_wide`). A wider MoE call runs the 8192-row call's
 /// tile plans, so a row's words are the same, and it leaves fewer expert tiles part empty.
 pub const wide_half_rows: usize = 4 * moe_rows;
 
-/// `MLX_SERVE_DSV41_TAIL_RIDE`: the engine's bound for the tail it merges into a prompt's last chunk
+/// The tail ride (`Dsv41Model.tail_ride`): the engine's bound for the tail it merges into a prompt's last chunk
 /// (`TAIL_MERGE_MAX`). At 8192-row chunks a tail under it never runs as a step of its own: the merged chunk leads with
 /// half its rows and the tail rides the rest. A longer one is a chunk of its own.
 pub const ride_rows: usize = 512;
@@ -45,29 +45,27 @@ pub fn halfMax(rows: usize, wide: bool) usize {
     return if (wide and rows > 2 * moe_rows) wide_half_rows else moe_rows;
 }
 
-/// Both halves fit the schedule and the cut leaves every complete output run intact.
-pub fn validCut(rows: usize, span: usize, out_run: usize, cut: usize) bool {
-    return validCutMax(rows, span, out_run, cut, moe_rows);
+/// Both halves fit the schedule.
+pub fn validCut(rows: usize, span: usize, cut: usize) bool {
+    return validCutMax(rows, span, cut, moe_rows);
 }
 
 /// `validCut` with halves of up to `half_max` rows.
-pub fn validCutMax(rows: usize, span: usize, out_run: usize, cut: usize, half_max: usize) bool {
+pub fn validCutMax(rows: usize, span: usize, cut: usize, half_max: usize) bool {
     if (cut >= rows or cut % span != 0) return false;
-    const run = out_run * span;
-    if (cut % run != 0 and cut < (rows / run) * run) return false;
     return @min(cut, rows - cut) > span and @max(cut, rows - cut) <= half_max;
 }
 
-/// Keep complete attention output runs on either side.
-pub fn halfCut(rows: usize, span: usize, out_run: usize) ?usize {
-    return halfCutMax(rows, span, out_run, moe_rows);
+/// The middle cut on a span boundary, when both halves fit the schedule.
+pub fn halfCut(rows: usize, span: usize) ?usize {
+    return halfCutMax(rows, span, moe_rows);
 }
 
 /// `halfCut` with halves of up to `half_max` rows.
-pub fn halfCutMax(rows: usize, span: usize, out_run: usize, half_max: usize) ?usize {
+pub fn halfCutMax(rows: usize, span: usize, half_max: usize) ?usize {
     if (rows < 2 * min_half or rows > 2 * half_max) return null;
     const cut = (rows + span) / (2 * span) * span;
-    return if (@min(cut, rows - cut) >= min_half and validCutMax(rows, span, out_run, cut, half_max)) cut else null;
+    return if (@min(cut, rows - cut) >= min_half and validCutMax(rows, span, cut, half_max)) cut else null;
 }
 
 /// Pack the two owned hash ranges into the start of the chunk's temporary hash buffer for the reader.
@@ -256,17 +254,14 @@ test "dsv41 seq sum: every span is in one piece, a piece crosses after its last 
     };
 }
 
-test "dsv41 seq halves: the cut keeps complete output runs and both GEMMs wide" {
-    try std.testing.expectEqual(@as(?usize, 4096), halfCut(8192, 256, 1));
-    try std.testing.expectEqual(@as(?usize, 8192), halfCut(16384, 256, 1));
-    try std.testing.expectEqual(@as(?usize, 5632), halfCut(11350, 256, 1));
-    try std.testing.expectEqual(@as(?usize, null), halfCut(16385, 256, 1));
-    try std.testing.expectEqual(@as(?usize, 3584), halfCut(7001, 256, 1));
-    try std.testing.expectEqual(@as(?usize, null), halfCut(6819, 256, 1));
-    try std.testing.expectEqual(@as(?usize, null), halfCut(4096, 256, 1));
-    try std.testing.expectEqual(@as(?usize, null), halfCut(8192, 256, 32));
-    try std.testing.expectEqual(@as(?usize, null), halfCut(8192, 256, 3));
-    try std.testing.expectEqual(@as(?usize, 4096), halfCut(8192, 256, 8));
+test "dsv41 seq halves: the cut keeps both GEMMs wide" {
+    try std.testing.expectEqual(@as(?usize, 4096), halfCut(8192, 256));
+    try std.testing.expectEqual(@as(?usize, 8192), halfCut(16384, 256));
+    try std.testing.expectEqual(@as(?usize, 5632), halfCut(11350, 256));
+    try std.testing.expectEqual(@as(?usize, null), halfCut(16385, 256));
+    try std.testing.expectEqual(@as(?usize, 3584), halfCut(7001, 256));
+    try std.testing.expectEqual(@as(?usize, null), halfCut(6819, 256));
+    try std.testing.expectEqual(@as(?usize, null), halfCut(4096, 256));
 }
 
 test "dsv41 half wide: only a chunk past 16384 rows takes halves past 8192 rows" {
@@ -279,25 +274,25 @@ test "dsv41 half wide: only a chunk past 16384 rows takes halves past 8192 rows"
     }
     // Every chunk the default bound halves gets the same middle cut from the wide bound.
     var rows: usize = 2 * min_half;
-    while (rows <= 2 * moe_rows) : (rows += 1) for ([_]usize{ 1, 2, 4 }) |run|
-        try std.testing.expectEqual(halfCut(rows, 256, run), halfCutMax(rows, 256, run, halfMax(rows, true)));
-    try std.testing.expectEqual(@as(?usize, 16384), halfCutMax(32768, 256, 1, wide_half_rows));
-    try std.testing.expectEqual(@as(?usize, 13824), halfCutMax(27735, 256, 1, wide_half_rows));
-    try std.testing.expectEqual(@as(?usize, 22016), halfCutMax(44119, 256, 1, wide_half_rows));
-    try std.testing.expectEqual(@as(?usize, 32768), halfCutMax(65536, 256, 1, wide_half_rows));
-    try std.testing.expectEqual(@as(?usize, null), halfCutMax(65537, 256, 1, wide_half_rows));
-    try std.testing.expectEqual(@as(?usize, null), halfCutMax(32768, 256, 1, moe_rows));
+    while (rows <= 2 * moe_rows) : (rows += 1)
+        try std.testing.expectEqual(halfCut(rows, 256), halfCutMax(rows, 256, halfMax(rows, true)));
+    try std.testing.expectEqual(@as(?usize, 16384), halfCutMax(32768, 256, wide_half_rows));
+    try std.testing.expectEqual(@as(?usize, 13824), halfCutMax(27735, 256, wide_half_rows));
+    try std.testing.expectEqual(@as(?usize, 22016), halfCutMax(44119, 256, wide_half_rows));
+    try std.testing.expectEqual(@as(?usize, 32768), halfCutMax(65536, 256, wide_half_rows));
+    try std.testing.expectEqual(@as(?usize, null), halfCutMax(65537, 256, wide_half_rows));
+    try std.testing.expectEqual(@as(?usize, null), halfCutMax(32768, 256, moe_rows));
     // Neither half passes the bound it is given.
-    try std.testing.expect(validCutMax(32768, 256, 1, 16384, 16384));
-    try std.testing.expect(!validCutMax(32768, 256, 1, 16128, 16384));
-    try std.testing.expect(validCutMax(32768, 256, 1, 16128, wide_half_rows));
-    try std.testing.expect(!validCutMax(65536, 256, 1, 32512, wide_half_rows));
+    try std.testing.expect(validCutMax(32768, 256, 16384, 16384));
+    try std.testing.expect(!validCutMax(32768, 256, 16128, 16384));
+    try std.testing.expect(validCutMax(32768, 256, 16128, wide_half_rows));
+    try std.testing.expect(!validCutMax(65536, 256, 32512, wide_half_rows));
 }
 
 test "dsv41 seq halves: both local Engram ranges stay in prompt order in one grid" {
     const span = 256;
     const rows = 7001;
-    const cut = halfCut(rows, span, 1).?;
+    const cut = halfCut(rows, span).?;
     for (0..2) |rank| {
         var ids: [rows * 2]u32 = undefined;
         for (&ids, 0..) |*x, i| x.* = @intCast(i);

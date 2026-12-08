@@ -13,7 +13,6 @@ const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
 const commitSlotIfApplicable = @import("../commit.zig").commitSlotIfApplicable;
 const recordSlotCleanup = @import("../finish.zig").recordSlotCleanup;
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
-const holdsPool = @import("../generate/init.zig").holdsPool;
 const publishHotCacheResidency = @import("../cache/budget.zig").publishHotCacheResidency;
 const doLoadOnInferenceThread = @import("../load.zig").doLoadOnInferenceThread;
 const loadErrorName = @import("../../../host/media_jobs/plugin/engine.zig").loadErrorName;
@@ -195,8 +194,6 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             import_n += 1;
         }
     }
-    // Every freed slot's model holds its pool (`holdsPool`): the clear below is skipped.
-    var holds_pool = true;
     for (cleanup_batch[0..cleanup_n]) |s| {
         // Decode-phase cancel: `complete()` pulled this slot straight
         // into the cleanup queue, so it never went through finishSlot
@@ -221,13 +218,12 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         if (s.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(s), "slot cleanup");
         releasePluginSlot(s);
         if (s.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.resetQsaPooledRope();
-        holds_pool = holds_pool and (if (s.model.transformer) |xfm| holdsPool(&xfm.config) else false);
         s.deinit();
     }
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
-        if (!holds_pool) _ = mlx.mlx_clear_cache();
+        _ = mlx.mlx_clear_cache();
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);

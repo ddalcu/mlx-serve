@@ -83,7 +83,7 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - Under `tp` rank 0 alone holds the vision tower: a chunk's image rows ride with its step (`tp_step` `images`), the
   worker splices them at offset 0, so a rank's splice must depend only on the chunk's own rows (`chunkImageRows`).
 - Under `tp` a switch that changes which collectives a rank issues, or their shapes, is rank 0's alone (`TpPlan`: the
-  sum mode, `idx_split`, `out_run`): the load plan's word carries it and a worker never reads its own environment for
+  sum mode, `idx_split`): the load plan's word carries it and a worker never reads its own environment for
   it, or the ranks pair different collectives and wait on each other for good.
 - Under `tp` rank 0 alone decides a prompt chunk's passes (`canEncodeChunk`, `leadRows`, `cedTail`): its step header
   carries `Want.encode`, whether the chunk replays its decoder tail (flag bit 6) and the width its read-ahead expects
@@ -142,12 +142,12 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - On a tensor pair a prompt's chunk width is re-asked at every boundary (`Caps.prefill_width_follows_company`,
   `companyWidth`): the decode share's width only while another stream decodes, the billed width once none does. Under
   `tp` the worker runs rank 0's chunks.
-- A tensor pair's prompt levers default on: rank 0's plan (`TpPlan.forLeader(pair)`), each rank's load
+- A tensor pair takes its prompt paths with no switch: rank 0's plan (`TpPlan.forLeader(pair)`), each rank's load
   (`InitOpts.pair_line`, `Dsv41Model.pair_line`), the Engram reads (`edec.ps().pair_line`) and the chunk loop
-  (`dsv41TensorPair`) read each with `env.onOr`, so `0` turns it off. A single Mac keeps main's paths and numerics key.
+  (`dsv41TensorPair`). A single Mac keeps main's paths and numerics key.
 - A tensor pair's load raises MLX's pool cap to 16 GiB (`mlx_state.pair_pool_bytes`) unless `MLX_SERVE_CACHE_LIMIT` is
-  set, and puts it back when it unloads; several cables split messages from 4 MB up (`MLX_JACCL_MULTI_WIRE_MIN_BYTES`,
-  alike on both Macs).
+  set, and puts it back when it unloads; several cables split messages from 4 MB up
+  (`patches/mlx-jaccl-wire-min.patch`).
 - A prompt chunk of 4096 rows or more that nothing read ahead runs as its first half, then the rest (`extendCold`,
   `leadRows`; the lead is `Want.encode`: no decoder replay, which the rest makes): the drive reads the rest's Engram
   rows behind the lead. The log's `waited ... ms` is the meter.
@@ -156,7 +156,7 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - Construct each MPP cooperative tensor from its owning op; copying one invokes incompatible Metal layout
   interfaces on some SDKs. Fill each operand's independent storage before running the matmul.
 - Joining spans for one linear is exact only for an mxfp8 weight (`piece_join`): its quantized matmul and the dense
-  GEMM sum a row alike at any row count (`dsv41 out run`, `dsv41 out piece`), while MLX runs an affine 4, 6 or 8-bit
+  GEMM sum a row alike at any row count (`dsv41 out piece`), while MLX runs an affine 4, 6 or 8-bit
   weight on int8 activations from some row counts (`use_qmm_int_nax`).
 
 ## Streamed packs (`experts.bin`)
@@ -182,11 +182,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   layers, while the stream opens slot rows for every one.
 - A run takes a heads region only when every span's gather serves (`runGathers`, decided at its first span): a span
   that wrote the region hands back no heads, so a run cannot fall back to the join halfway (unaligned second turns).
-- A tensor rank's 32 heads take the matrix-unit gather (`gatherServes`), whose words per head are a single Mac's
-  64-head launch's, so a pair's logprobs differ from main's pair, which ran them on the f16 core.
-  `MLX_SERVE_DSV41_GATHER32=0` (rank 0's plan, bit 27 set when off, in the numerics key) puts the f16 core back. A
-  prompt that ends under 512 rows past a multiple of 8192 still differs: the cold lead (`leadRows`) puts those rows in a
-  wide expert call, as on a single Mac.
+- A tensor rank's 32 heads take the matrix-unit gather (`gatherServes`, NAX), whose words per head are a single Mac's
+  64-head launch's, and a prompt that ends under 512 rows past a multiple of 8192 puts those rows in a wide expert call
+  (`leadRows`), as a single Mac does: a pair's logprobs differ from main's pair, which ran the f16 core.
 
 ## Known issues
 - Auxiliary snapshots persist through the disk tensor hooks as exact v10 module records; one-shot serialization
@@ -196,8 +194,8 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   pre-NAX split kernel and the compiled regions. The affine `moe_up` / `moe_down` stay off too (they lose to the
   compiled MoE there); `moe_fp4` is the non-NAX one.
 - The prefill ladder stops at 8192. A tensor pair under the sequence split takes an explicit `--prefill-chunk` up to
-  65536 (`prefillChunkAskMax`, halves of up to 32768 rows, `halfMax`), 16384 with `MLX_SERVE_DSV41_HALF_WIDE=0`; its
-  wide chunks need `--prefill-chunk 32768` on rank 0. The plain split joins MoE groups of at most 8192 rows.
+  65536 (`prefillChunkAskMax`, halves of up to 32768 rows, `halfMax`); its wide chunks need `--prefill-chunk 32768`
+  on rank 0. The plain split joins MoE groups of at most 8192 rows.
 - Past 0.95 x Metal's working set MLX's allocator evicts its buffer cache on every miss (two residency commits per
   allocation): DSpark at 8192 crosses it on a 256 GB Mac at the default `iogpu.wired_limit_mb`; raise it to bench.
 - DSpark on prose falls back to plain (acceptance 1.04/round): correct, prose runs ~54 tok/s.
