@@ -135,6 +135,8 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// while non-empty, a workspace switch that needs a remount is DECLINED
     /// instead of silently rebooting the VM out from under the session.
     private var cliPins: [String] = []
+    /// Non-terminal guest users: in-flight tool/preflight commands and live MCP bridges.
+    private var activeGuestUses: Int = 0
     /// Per-chat project folders currently hot-mounted in the live guest at
     /// `/projects/<slug>` (slug → host path). `/workspace` stays the Settings
     /// default (pi/hermes + chats on the default); a chat whose folder differs
@@ -243,7 +245,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// teardown; strictly BEFORE any rootfs delete for re-pull/reset).
     private func detachGuest(onlyIfUnpinned: Bool = false) -> VzGuest? {
         bootLock.lock()
-        if onlyIfUnpinned && !cliPins.isEmpty {
+        if onlyIfUnpinned && (!cliPins.isEmpty || activeGuestUses > 0) {
             bootLock.unlock()
             return nil
         }
@@ -580,6 +582,18 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         bootLock.unlock()
     }
 
+    func pinGuestUse() {
+        bootLock.lock()
+        activeGuestUses += 1
+        bootLock.unlock()
+    }
+
+    func unpinGuestUse() {
+        bootLock.lock()
+        if activeGuestUses > 0 { activeGuestUses -= 1 }
+        bootLock.unlock()
+    }
+
     /// Preflight verdict for a cached rootfs that predates the ssh-enabled
     /// image (no dropbear baked in). Surfaced with a re-pull action — never a
     /// silent boot into a guest the terminal can't reach.
@@ -809,6 +823,8 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
 
         return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
+                self.pinGuestUse()
+                defer { self.unpinGuestUse() }
                 do {
                     let (g, root) = try self.ensureBooted(image: image, workingDirectory: workingDirectory)
                     // Map the chat's folder to /workspace (the default) or hot-mount
@@ -942,6 +958,8 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         }()
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
+                self.pinGuestUse()
+                defer { self.unpinGuestUse() }
                 do {
                     let (g, _) = try self.ensureBooted(image: image, workingDirectory: root)
 
@@ -979,6 +997,8 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         let image = { lock.lock(); defer { lock.unlock() }; return baseImage }()
         return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
+                self.pinGuestUse()
+                defer { self.unpinGuestUse() }
                 do {
                     let (g, _) = try self.ensureBooted(image: image, workingDirectory: nil)
                     let r = try g.exec(command, timeout: 20)
@@ -1000,6 +1020,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         let image = { lock.lock(); defer { lock.unlock() }; return baseImage }()
         return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
+                self.pinGuestUse()
                 do {
                     let (g, root) = try self.ensureBooted(image: image, workingDirectory: hostCwd)
                     guard self.transport == .vsock else {
@@ -1022,8 +1043,9 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                         env: env.sorted { $0.key < $1.key }.map { (key: $0.key, value: $0.value) })
                     try stream.write(GuestProtocol.frame(.request, request.encode()))
 
-                    cont.resume(returning: try GuestMCPBridge(stream: stream))
+                    cont.resume(returning: try GuestMCPBridge(stream: stream, onClose: { self.unpinGuestUse() }))
                 } catch {
+                    self.unpinGuestUse()
                     cont.resume(throwing: error)
                 }
             }

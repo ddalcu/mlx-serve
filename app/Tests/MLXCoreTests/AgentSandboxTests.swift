@@ -240,6 +240,33 @@ final class AgentSandboxTests: XCTestCase {
         wait(for: [shutdownRan], timeout: 5)
     }
 
+    func testTeardownIfUnpinnedSkipsWhileGuestUseOrMCPBridgeIsLive() throws {
+        let sandbox = AgentSandbox.shared
+        sandbox._testInstallGuest(VzGuest())
+        defer { sandbox.teardown() }
+
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        defer { Darwin.close(fds[1]) }
+
+        sandbox.pinGuestUse()
+        let bridge = try GuestMCPBridge(stream: FileDescriptorStream(fd: fds[0]),
+                                        onClose: { sandbox.unpinGuestUse() })
+
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            XCTFail("must not tear down the guest while an MCP bridge is live")
+        })
+        XCTAssertTrue(sandbox._testHasGuest)
+
+        bridge.terminate()
+        let shutdownRan = expectation(description: "teardown ran after bridge terminated")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            shutdownRan.fulfill()
+        })
+        XCTAssertFalse(sandbox._testHasGuest)
+        wait(for: [shutdownRan], timeout: 5)
+    }
+
     // MARK: re-pull must not delete the rootfs under a still-stopping VM
 
     func testRepullStopsTheGuestBeforeDeletingTheImageCache() {
