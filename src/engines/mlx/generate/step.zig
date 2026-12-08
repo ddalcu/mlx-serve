@@ -59,7 +59,7 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     // This forces the GPU to compute the pending token as a dependency,
     // so when we eval it in Phase 2, it's already ready.
     // A penalty stays on the slow path: here the pending token is not in `generated_ids` yet.
-    if (self.has_pending_logits and self.logprobs_n == 0 and !self.sampling.penalized() and self.step + 1 < self.max_tokens) {
+    if (self.has_pending_logits and self.logprobs_n == 0 and !self.sampling.penalized() and !self.xfm.ownsModuleDecodeState() and self.step + 1 < self.max_tokens) {
         const step_logits = self.pending_logits;
         self.has_pending_logits = false;
 
@@ -727,7 +727,6 @@ test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending
     gen.sampling = .{};
     gen.logprobs_n = 0;
     gen.step = 2;
-    gen.max_tokens = 2;
     gen.timeout_ns = 0;
     gen.stall = .{};
     gen.timer = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());

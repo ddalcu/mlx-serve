@@ -84,17 +84,6 @@ fn heldTokens(a: std.mem.Allocator, prompt: []const u32, forwarded: []const u32,
     return out;
 }
 
-/// Target length for a module decode-end checkpoint: drops the pipelined lookahead (and any post-EOS
-/// tokens from a verified block) so the next turn's rendered `prompt + reply + EOS` matches whole.
-fn moduleDecodeEndTargetLen(prompt_len: usize, forwarded: []const u32, stop: []const u32, eos_ids: []const u32) usize {
-    for (forwarded, 0..) |tok, i| {
-        if (generate_mod.isEosId(tok, eos_ids)) return prompt_len + i + 1;
-    }
-    const base = prompt_len + forwarded.len;
-    if (stop.len > 0 and generate_mod.isEosId(stop[0], eos_ids)) return base + 1;
-    return base;
-}
-
 /// A module-owned slot's state where decode stopped, committed beside its prompt boundary so the next turn resumes
 /// after the generated tail. A plugin captures at a prompt's last token: the slot is handed its own tokens and one
 /// more as a prompt it already stands at the end of, and refuses when it stands elsewhere.
@@ -112,38 +101,17 @@ fn commitModuleDecodeEnd(sch: *Scheduler, slot: *Slot, gen: *Generator, binding:
             mlx.dropLatchedErrorUnless(had_error);
             continue;
         }
-        var snap = plugin_driver.auxSnapshot(binding.xfm, gen.ctx.plugin_slot) orelse return;
+        const snap = plugin_driver.auxSnapshot(binding.xfm, gen.ctx.plugin_slot) orelse return;
         var info: plugin_abi.AuxSnapshotInfo = .{};
         if (!plugin_driver.auxDescribe(binding.xfm, snap, &info).isOk() or !std.mem.eql(u32, info.ids.slice(), ids) or mlx.errorPending()) {
             plugin_driver.auxFree(binding.xfm, snap);
             return;
         }
-        const target_len = moduleDecodeEndTargetLen(slot.full_prompt.len, forwarded, stop, gen.eos_token_ids);
-        if (target_len < ids.len) {
-            if (plugin_driver.auxSlice(binding.xfm, snap, target_len)) |sliced| {
-                var sliced_info: plugin_abi.AuxSnapshotInfo = .{};
-                if (plugin_driver.auxDescribe(binding.xfm, sliced, &sliced_info).isOk() and
-                    sliced_info.n > slot.full_prompt.len and
-                    sliced_info.n == sliced_info.ids.len and
-                    sliced_info.n <= target_len and
-                    std.mem.eql(u32, sliced_info.ids.slice(), ids[0..sliced_info.n]) and
-                    !mlx.errorPending())
-                {
-                    plugin_driver.auxFree(binding.xfm, snap);
-                    snap = sliced;
-                    info = sliced_info;
-                } else {
-                    mlx.dropLatchedErrorUnless(had_error);
-                    plugin_driver.auxFree(binding.xfm, sliced);
-                }
-            }
-        }
-        const commit_ids = info.ids.slice();
-        const st = hc.commitModuleTail(binding, snap, commit_ids, info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session, slot.full_prompt.len, boundary_seq) catch |err| {
+        const st = hc.commitModuleTail(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session, slot.full_prompt.len, boundary_seq) catch |err| {
             log.warn("[hot-cache] module decode-end commit failed: {s}\n", .{@errorName(err)});
             return;
         };
-        if (st == .ok) logDecodeEndCheckpoint(commit_ids.len, slot.full_prompt.len, slot.full_prompt, commit_ids[slot.full_prompt.len..]);
+        if (st == .ok) logDecodeEndCheckpoint(ids.len, slot.full_prompt.len, slot.full_prompt, ids[slot.full_prompt.len..]);
         return;
     }
     log.debug("[hot-cache] decode-end checkpoint skipped: the module stands past {d} prompt + {d} generated\n", .{ slot.full_prompt.len, forwarded.len });
@@ -453,26 +421,13 @@ test "decode-end checkpoint: taken only where the live state is the committed pr
     try testing.expect(!decodeEndCheckpointWanted(1000, 1200, 1200, 1200));
 }
 
-test "moduleDecodeEndTargetLen: drops lookahead and post-EOS rows on stop, preserves length turns" {
-    const eos = [_]u32{2};
-    // Plain pipelined [stop]: EOS + lookahead -> keeps EOS, drops lookahead.
-    try testing.expectEqual(@as(usize, 7), moduleDecodeEndTargetLen(4, &.{ 10, 11 }, &.{ 2, 99 }, &eos));
-    // Plain pipelined [stop] on non-EOS (pad-run): drops both.
-    try testing.expectEqual(@as(usize, 6), moduleDecodeEndTargetLen(4, &.{ 10, 11 }, &.{ 0, 99 }, &eos));
-    // Slow-path [stop] with forwarded EOS: keeps EOS.
-    try testing.expectEqual(@as(usize, 7), moduleDecodeEndTargetLen(4, &.{ 10, 11 }, &.{2}, &eos));
-    // DSpark block with post-EOS tokens in forwarded: cuts right after first EOS.
-    try testing.expectEqual(@as(usize, 7), moduleDecodeEndTargetLen(4, &.{ 10, 11, 2, 55, 66 }, &.{}, &eos));
-    // [length] (max_tokens): no EOS, no stop -> keeps all forwarded tokens.
-    try testing.expectEqual(@as(usize, 6), moduleDecodeEndTargetLen(4, &.{ 10, 11 }, &.{}, &eos));
-}
-
-test "commitModuleDecodeEnd: pipelined and DSpark stops drop trailing non-matching rows so next turn restores whole" {
+test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpark stop, and length turns" {
     const DecodeEndFake = struct {
         const Self = @This();
         const Snap = struct {
             owner: *Self,
             ids: []u32,
+            whole: bool = true,
         };
         allocator: std.mem.Allocator,
         state_len: usize = 0,
@@ -510,7 +465,7 @@ test "commitModuleDecodeEnd: pipelined and DSpark stops drop trailing non-matchi
         fn snapshot(m: *anyopaque, _: u32, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
             const f = get(m);
             const s = f.allocator.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
-            s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, f.last_ids.?) catch return plugin_abi.Verdict.refuse(.failed, "oom") };
+            s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, f.last_ids.?) catch return plugin_abi.Verdict.refuse(.failed, "oom"), .whole = true };
             out.* = s;
             return .ok;
         }
@@ -520,7 +475,7 @@ test "commitModuleDecodeEnd: pipelined and DSpark stops drop trailing non-matchi
             const n = @min(src.ids.len, @as(usize, @intCast(len)));
             if (n == 0) return plugin_abi.Verdict.refuse(.unsupported, "empty");
             const s = f.allocator.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
-            s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, src.ids[0..n]) catch return plugin_abi.Verdict.refuse(.failed, "oom") };
+            s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, src.ids[0..n]) catch return plugin_abi.Verdict.refuse(.failed, "oom"), .whole = false };
             out.* = s;
             return .ok;
         }
@@ -531,6 +486,13 @@ test "commitModuleDecodeEnd: pipelined and DSpark stops drop trailing non-matchi
             a.destroy(s);
         }
         fn restoreAt(_: *anyopaque, _: u32, _: plugin_abi.Handle, _: u64) callconv(.c) plugin_abi.Verdict {
+            return .ok;
+        }
+        fn exportArrays(_: *anyopaque, h: plugin_abi.Handle, out: *plugin_abi.AuxExport) callconv(.c) plugin_abi.Verdict {
+            if (!snapOf(h).whole) return plugin_abi.Verdict.refuse(.failed, "Dsv41SnapshotSliced");
+            out.tensor_len = 0;
+            out.names_len = 0;
+            out.header_len = 0;
             return .ok;
         }
         const hooks: plugin_abi.AuxHooks = .{
@@ -547,7 +509,7 @@ test "commitModuleDecodeEnd: pipelined and DSpark stops drop trailing non-matchi
             .prefix_key = &prefixKey,
             .begin_prompt = &beginPrompt,
             .import_plan = undefined,
-            .export_arrays = undefined,
+            .export_arrays = &exportArrays,
             .import_arrays = undefined,
         };
         const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
@@ -588,46 +550,30 @@ test "commitModuleDecodeEnd: pipelined and DSpark stops drop trailing non-matchi
     slot.cache_key = 1;
     slot.session = 1;
 
-    // 1. Plain pipelined [stop]: forwarded {EOS=99, lookahead=88}.
+    // 1. Phase 2 / drain [stop]: forwarded {EOS=99} (len=1) -> whole snapshot at prompt + reply + EOS.
     {
         var hc = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
         defer hc.deinit();
-        fake.state_len = 8; // prompt(4) + reply(2) + EOS(1) + lookahead(1)
+        fake.state_len = 7; // prompt(4) + reply(2) + EOS(1)
         var gen: Generator = undefined;
         gen.generated_ids = .empty;
         defer gen.generated_ids.deinit(testing.allocator);
         try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11 });
         gen.unforwarded_tail = 0;
-        gen.forwarded_stop = .{ 99, 88 };
-        gen.forwarded_stop_len = 2;
+        gen.forwarded_stop = .{ 99, 0 };
+        gen.forwarded_stop_len = 1;
         gen.eos_token_ids = &eos;
         gen.ctx.plugin_slot = 1;
 
         commitModuleDecodeEnd(&sch, &slot, &gen, binding, &hc, 1);
         const hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(usize, 7), hit.n);
+        const tail_snap = hc.entries.items[0].module.?.snapshot.?;
+        var exp: plugin_abi.AuxExport = .{};
+        try testing.expect(plugin_driver.auxExportArrays(binding.xfm, tail_snap, &exp).isOk());
     }
 
-    // 2. DSpark [stop] with post-EOS accepted tokens in generated_ids: cuts at first EOS.
-    {
-        var hc = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
-        defer hc.deinit();
-        fake.state_len = 9; // prompt(4) + reply(2) + EOS(1) + post_eos(2)
-        var gen: Generator = undefined;
-        gen.generated_ids = .empty;
-        defer gen.generated_ids.deinit(testing.allocator);
-        try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11, 99, 55, 66 });
-        gen.unforwarded_tail = 0;
-        gen.forwarded_stop_len = 0;
-        gen.eos_token_ids = &eos;
-        gen.ctx.plugin_slot = 1;
-
-        commitModuleDecodeEnd(&sch, &slot, &gen, binding, &hc, 1);
-        const hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense) orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(@as(usize, 7), hit.n);
-    }
-
-    // 3. [length] (max_tokens): no EOS, no stop -> keeps prompt + reply intact.
+    // 2. [length] (max_tokens): no EOS, no stop -> whole snapshot at prompt + reply.
     {
         var hc = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
         defer hc.deinit();
@@ -644,5 +590,8 @@ test "commitModuleDecodeEnd: pipelined and DSpark stops drop trailing non-matchi
         commitModuleDecodeEnd(&sch, &slot, &gen, binding, &hc, 1);
         const hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(usize, 6), hit.n);
+        const tail_snap = hc.entries.items[0].module.?.snapshot.?;
+        var exp: plugin_abi.AuxExport = .{};
+        try testing.expect(plugin_driver.auxExportArrays(binding.xfm, tail_snap, &exp).isOk());
     }
 }

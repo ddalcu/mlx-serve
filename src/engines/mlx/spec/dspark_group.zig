@@ -133,7 +133,13 @@ fn enter(gen: *Generator, allocator: std.mem.Allocator) !Entry {
     if (specDecodeUnsupported(gen.sampling, gen.logprobs_n)) return error.SpecDecodeUnsupported;
     if (gen.has_pending_logits or gen.has_pending_token) switch (try gen.drainPipelineForSpec(allocator)) {
         .drained => |tok| return .{ .emitted = tok },
-        .stopped => return .done,
+        .stopped => {
+            if (gen.ssmWrittenInPlace() or gen.xfm.ownsModuleDecodeState()) {
+                gen.forwarded_stop = .{ gen.next_token_id, 0 };
+                gen.forwarded_stop_len = 1;
+            }
+            return .done;
+        },
         .already_clean, .stay_disabled => return error.PipelineHalfState,
     };
     if (try gen.checkStop()) return .done;
@@ -268,14 +274,13 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         } else if (gen.dspark_stochastic) {
             const rows_l = try rowsOf(logits, off, ch.len, mdl.vocab, mdl.s);
             defer _ = mlx.mlx_array_free(rows_l);
-            const v = try dspark.stochasticVerdict(gen, rows_l, ch, mdl.vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy));
+            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, mdl.vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy)), ch, gen.eos_token_ids);
             accepted[k] = v.accepted;
             next[k] = v.next_token;
         } else {
-            var a: u32 = 0;
-            while (a + 1 < ch.len and @as(u32, @intCast(best[off + a])) == ch[a + 1]) a += 1;
-            accepted[k] = @min(a, caps[k]);
-            next[k] = @intCast(best[off + accepted[k]]);
+            const v = greedySlotVerdict(ch, best[off..], caps[k], gen.eos_token_ids);
+            accepted[k] = v.accepted;
+            next[k] = v.next_token;
         }
     }
     if (n_draw > 0) {
@@ -343,6 +348,77 @@ fn argmaxRows(gpa: std.mem.Allocator, logits: mlx.mlx_array, s: mlx.mlx_stream) 
     return gpa.dupe(i32, data[0..mlx.mlx_array_size(am32)]);
 }
 
+fn greedySlotVerdict(ch: []const u32, best: []const i32, cap: u32, stops: []const u32) dspark.Verdict {
+    var a: u32 = 0;
+    while (a + 1 < ch.len and @as(u32, @intCast(best[a])) == ch[a + 1]) a += 1;
+    const capped = @min(a, cap);
+    return dspark.stopPending(.{ .accepted = capped, .next_token = @intCast(best[capped]) }, ch, stops);
+}
+
 fn msOf(ns: u64) f32 {
     return @as(f32, @floatFromInt(ns)) / std.time.ns_per_ms;
+}
+
+test "dspark_group: two-slot greedySlotVerdict caps slot with [EOS, next] before EOS while keeping other slot" {
+    const testing = std.testing;
+    const eos = [_]u32{2};
+    const ch0 = [_]u32{ 10, 2, 7 }; // t1=10, drafts=[EOS=2, 7]
+    const best0 = [_]i32{ 2, 7, 9 };
+    const ch1 = [_]u32{ 20, 31, 32 }; // t1=20, drafts=[31, 32]
+    const best1 = [_]i32{ 31, 32, 33 };
+
+    const v0 = greedySlotVerdict(&ch0, &best0, 4, &eos);
+    const v1 = greedySlotVerdict(&ch1, &best1, 4, &eos);
+    try testing.expectEqual(dspark.Verdict{ .accepted = 0, .next_token = 2 }, v0);
+    try testing.expectEqual(dspark.Verdict{ .accepted = 2, .next_token = 33 }, v1);
+}
+
+test "dspark_group: enter() drain on pending EOS records forwarded_stop_len=1" {
+    const testing = std.testing;
+    const plugin_cfg = @import("../plugin/config.zig");
+    const plugin_drv = @import("../plugin/driver.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var binding = plugin_cfg.Binding{ .table = undefined, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    var bound: plugin_drv.Bound = .{ .table = undefined, .model = undefined };
+    var xfm: @import("../transformer.zig").Transformer = undefined;
+    xfm.s = s;
+    xfm.plugin = &bound;
+    xfm.config = .{ .plugin = &binding };
+
+    const eos = [_]u32{2};
+    const tok_i32: i32 = 2;
+    const shape = [_]c_int{1};
+    const logits_shape = [_]c_int{ 1, 1, 4 };
+    var logits_buf = [_]f32{ 0, 0, 1, 0 };
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = xfm.defaultCtx();
+    gen.done = false;
+    gen.sampling = .{};
+    gen.logprobs_n = 0;
+    gen.step = 1;
+    gen.max_tokens = 10;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    const clock = @import("../../../sdk/testing/clock.zig");
+    var clk = clock.Frozen.init(std.testing.io);
+    gen.timer = io_util.Stopwatch.init(clk.io());
+    gen.generated_ids = .empty;
+    gen.eos_token_ids = &eos;
+    gen.consecutive_pad = 0;
+    gen.has_pending_token = true;
+    gen.pending_token = mlx.mlx_array_new_data(&tok_i32, &shape, 1, .int32);
+    gen.has_pending_logits = true;
+    gen.pending_logits = mlx.mlx_array_new_data(&logits_buf, &logits_shape, 3, .float32);
+    defer if (gen.has_pending_logits) {
+        _ = mlx.mlx_array_free(gen.pending_logits);
+    };
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+
+    try testing.expectEqual(Entry.done, try enter(&gen, testing.allocator));
+    try testing.expect(gen.done);
+    try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
+    try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
 }
