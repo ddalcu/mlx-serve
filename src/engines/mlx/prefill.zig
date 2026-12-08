@@ -32,8 +32,7 @@ const prefillWriteThroughCb = @import("prefill_interleave.zig").prefillWriteThro
 const WriteThroughCtx = @import("prefill_interleave.zig").WriteThroughCtx;
 const writeThroughArmed = @import("prefill_interleave.zig").writeThroughArmed;
 const ChunkWidthCtx = @import("prefill_interleave.zig").ChunkWidthCtx;
-const chunkWidenConfirmCb = @import("prefill_interleave.zig").chunkWidenConfirmCb;
-const chunkWidthCb = @import("prefill_interleave.zig").chunkWidthCb;
+const chunkWidthHook = @import("prefill_interleave.zig").chunkWidthHook;
 const interleaveDecodeTickCb = @import("prefill_interleave.zig").interleaveDecodeTickCb;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const postEvictionPrefillChunk = @import("scheduler/params.zig").postEvictionPrefillChunk;
@@ -557,6 +556,16 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         break :blk decision.width;
     } else 0;
 
+    if (hot_matched == 0 and !slot.prompt_logprobs) if (intree.dsv41(xfm_ptr)) |m| if (m.eg_early) {
+        const chunks = @import("generate/prefill_chunk.zig");
+        const pin = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch));
+        const cap = decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch), prefillDecodeShare());
+        const width = chunks.decodeShareCapped(chunks.promptChunk(&xfm_ptr.config, prefill_tokens.len, pin), cap);
+        const prefix = prefill_tokens.len -| 1;
+        const first = chunks.modelChunkEnd(&xfm_ptr.config, 0, prefix, width, chunks.nextChunkEnd(0, prefix, width, false, 0, 0, adaptiveChunkWidthFor(slot.model.config), false));
+        try m.readFirstEngram(prefill_tokens, first, slot.vision_embeddings != null);
+    };
+
     // Chunk-boundary decode yields: the hook advances already-decoding
     // streams between this prefill's chunks. Ticks hosted here are billed
     // out of prefill_ns below (the decoding slots got the time).
@@ -577,6 +586,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         .sch = sch,
         .cfg = slot.model.config,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
+        .pin = req_prefill_chunk,
+        .seq = slot.full_prompt.len,
     };
 
     // Ownership of the restored spec caches transfers AT THE CALL:
@@ -669,10 +680,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }
             else
                 null,
-            .chunk_width_hook = if (scheduler_mod.prefill_chunk_adapt != null and !slot.prompt_logprobs)
-                .{ .ctx = &width_ctx, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb }
-            else
-                null,
+            .chunk_width_hook = if (scheduler_mod.prefill_chunk_adapt != null and !slot.prompt_logprobs) chunkWidthHook(&width_ctx) else null,
             // The install above is process-wide, so it is not the arch gate.
             .adaptive_chunk_width = adaptiveChunkWidthFor(width_ctx.cfg),
             // Init reads logprobs in the split-prefill final-token forward,

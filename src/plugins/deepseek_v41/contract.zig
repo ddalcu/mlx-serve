@@ -11,7 +11,9 @@ const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const v41 = @import("deepseek_v41.zig");
 const abl = @import("ablation.zig");
 const qtail = @import("prompt/q_tail.zig");
+const acore = @import("prompt/attn_core.zig");
 const hcf = @import("prompt/hc_fuse.zig");
+const hc_tiles = @import("prompt/hc_tiles.zig");
 const sx1 = @import("prompt/scratch_x1.zig");
 const gtwin = @import("decode/gemv_twin.zig");
 const ggemm = @import("prompt/gate_gemm.zig");
@@ -148,6 +150,10 @@ fn depthN(s: Shape) usize {
 }
 fn depthK1(s: Shape) usize {
     return s.k + 1;
+}
+/// A GEMM's K chain, then the routed terms and the stored product.
+fn depthKTopk(s: Shape) usize {
+    return s.k + TOPK + 1;
 }
 pub fn depthOne(_: Shape) usize {
     return 1;
@@ -670,17 +676,25 @@ const HcSplit = struct {
 };
 
 const HcMix = struct {
-    pub const Params = struct { tg: usize = 1024, cols: usize = 6 };
-    const R = 4;
+    pub const Params = struct { tile: hc_tiles.Plan = .off, tg: usize = 1024, cols: usize = 6 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or MIX % p.cols != 0) return null;
-        var g = metal.Geometry{ .grid = .{ ci(MIX / p.cols * p.tg), ci((s.rows + R - 1) / R), 1 }, .tg = .{ ci(p.tg), 1, 1 } };
+        const R = p.tile.rows();
+        const threads = p.tile.threads(p.tg);
+        var g = metal.Geometry{ .grid = .{ ci(MIX / p.cols * threads), ci((s.rows + R - 1) / R), 1 }, .tg = .{ ci(threads), 1, 1 } };
         g.out(&.{ ci(s.rows), MIX }, .float32);
         g.int("TG", p.tg);
         g.int("R", R);
         g.int("M", p.cols);
         return g;
+    }
+
+    pub fn replaced(k: anytype) ![]const u8 {
+        var stock = metal.Rig.init(k.scratch());
+        defer stock.deinit();
+        try stock.launch(&mix_l, geometry(.{}, k.shape).?, k.args[0..5]);
+        return k.arena.allocator().dupe(u8, stock.outputBytes());
     }
 
     pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
@@ -1268,12 +1282,14 @@ fn normedCollapse(x: []const f64, cpre: []const f64, ws: []const []const f64, ep
 }
 
 const HcMixNorm = struct {
-    pub const Params = struct { tg: usize = 1024, cols: usize = 6, h2: bool = true };
-    const R = 4;
+    pub const Params = struct { tile: hc_tiles.Plan = .off, tg: usize = 1024, cols: usize = 6, h2: bool = true };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.n == 0 or MIX % p.cols != 0) return null;
-        var g = metal.Geometry{ .grid = .{ ci((MIX / p.cols + 1) * p.tg), ci((s.rows + R - 1) / R), 1 }, .tg = .{ ci(p.tg), 1, 1 } };
+        const R = p.tile.rows();
+        const threads = p.tile.threads(p.tg);
+        const norm_groups = p.tile.normGroups();
+        var g = metal.Geometry{ .grid = .{ ci((MIX / p.cols + norm_groups) * threads), ci((s.rows + R - 1) / R), 1 }, .tg = .{ ci(threads), 1, 1 } };
         g.out(&.{ ci(s.rows), MIX }, .float32);
         g.out(&.{ ci(s.rows), ci(s.n) }, act);
         if (p.h2) g.out(&.{ ci(s.rows), ci(s.n) }, act) else {
@@ -1286,6 +1302,7 @@ const HcMixNorm = struct {
         g.int("HC", HC);
         g.int("H2", @intFromBool(p.h2));
         g.dtype("T", act);
+        if (p.tile != .off) g.int("D", s.n);
         return g;
     }
 
@@ -1328,6 +1345,7 @@ const HcMixNorm = struct {
         m.cfg.dsv4_hc_mult = HC;
         m.cfg.dsv4_hc_sinkhorn_iters = ITERS;
         m.hc_tg = k.p.tg;
+        m.hc_t = .off;
         m.hc_mix_kernel = try v41.buildKernel("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "");
         defer _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_kernel);
         m.hc_norm_kernel = try v41.buildKernel("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "");
@@ -1600,20 +1618,21 @@ const GemvTwin = struct {
 // ── prompt/gate_gemm.zig: the wide router's f32 logits as MLX's fused NAX GEMM over the stored types ──
 
 const GateGemm = struct {
-    pub const Params = struct {};
-    const t = ggemm.tile;
+    pub const Params = struct { tile: ggemm.Tile = ggemm.tile, bf16: bool = false };
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        const t = p.tile;
         if (s.rows == 0 or s.n == 0 or s.k == 0 or !ggemm.mlxRegular(@intCast(s.rows), @intCast(s.n), @intCast(s.k))) return null;
         const swz: usize = @as(usize, 1) << @intCast(t.swz);
         const tiles_m = (s.rows + t.bm - 1) / t.bm;
         const tiles_n = (s.n + t.bn - 1) / t.bn;
         var g = metal.Geometry{ .grid = .{ ci(tiles_n * swz * 32), ci((tiles_m + swz - 1) / swz * t.wn), ci(t.wm) }, .tg = .{ 32, ci(t.wn), ci(t.wm) } };
-        g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
-        g.dtype("T", .float32);
+        const dt: mlx.mlx_dtype = if (p.bf16) act else .float32;
+        g.out(&.{ ci(s.rows), ci(s.n) }, dt);
+        g.dtype("T", dt);
         g.dtype("TA", act);
-        g.dtype("TB", .float16);
-        g.dtype("OUT_R", .float32);
+        g.dtype("TB", if (p.bf16) act else .float16);
+        if (!p.bf16) g.dtype("OUT_R", .float32);
         g.int("BM", t.bm);
         g.int("BN", t.bn);
         g.int("BK", t.bk);
@@ -1630,14 +1649,15 @@ const GateGemm = struct {
         const M = k.shape.rows;
         const K = k.shape.k;
         const x = try k.add(act, &.{ M, K });
-        const w = try k.add(.float16, &.{ k.shape.n, K });
+        const w = try k.add(if (k.p.bf16) act else .float16, &.{ k.shape.n, K });
         kit.uniform(rng, x, -2, 2);
         kit.uniform(rng, w, -2, 2);
         switch (f) {
             .random => {},
             .nonfinite => kit.plantRows(x, M, K),
+            // A short row takes larger terms (k/2 x 64 x 64 stays below 2^24) to push fp16's partial sums out of range.
             .stress => {
-                try stressDot(rng, x[0..K], w, k.shape.n, K, 64, 7, k.scratch());
+                try stressDot(rng, x[0..K], w, k.shape.n, K, 64, if (K <= 1024) 64 else 7, k.scratch());
                 for (1..M) |r| @memcpy(x[r * K ..][0..K], x[0..K]);
             },
         }
@@ -1651,12 +1671,115 @@ const GateGemm = struct {
         return GemvTwin.compute(k, out, mag, sum);
     }
 
-    /// The chain the router ran: both operands cast to f32, MLX's matmul.
+    /// The kept BF16 projection or the router with both operands widened to f32.
     pub fn replaced(k: anytype) ![]const u8 {
         var sc = v41.Scope.init(k.rig.a, k.rig.stream());
         defer sc.deinit();
-        const w = try sc.astype(k.args[1], .float32);
-        return k.rig.bytesOf(&.{try sc.matmul(try sc.astype(k.args[0], .float32), try sc.transpose(w, &.{ 1, 0 }))});
+        const dt: mlx.mlx_dtype = if (k.p.bf16) act else .float32;
+        const w = try sc.astype(k.args[1], dt);
+        return k.rig.bytesOf(&.{try sc.matmul(try sc.astype(k.args[0], dt), try sc.transpose(w, &.{ 1, 0 }))});
+    }
+};
+
+// ── prompt/gate_gemm.zig `launchCombine`: the prompt MoE's combine in its shared expert's down projection ──
+
+/// The dense NAX GEMM's outputs (`a` [M, K] by `b` [N, K]) stored in bf16, then each plus its TOPK routed rows of `dn`
+/// at the rows `inv` names, summed in fp32 from zero and rounded once: MLX's matmul, then moe_combine.metal.
+const CombineEpi = struct {
+    pub const Params = struct { tile: ggemm.Tile };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        // Any regular shape launches, so the contract's small gate shapes run too. The model calls it only past 64
+        // rows (`combineEpiWeight`), where MLX's matmul runs its regular kernel.
+        var g = GateGemm.geometry(.{ .tile = p.tile, .bf16 = true }, s) orelse return null;
+        g.int("TOPK", TOPK);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const M = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const x = try k.add(act, &.{ M, K });
+        const w = try k.add(act, &.{ N, K });
+        const dn = try k.add(act, &.{ M * TOPK, N });
+        const inv = try k.add(.uint32, &.{M * TOPK});
+        kit.uniform(rng, x, -2, 2);
+        kit.uniform(rng, w, -2, 2);
+        kit.uniform(rng, dn, -2, 2);
+        // A permutation of the sorted rows, as the routes' inverse gives.
+        for (inv, 0..) |*v, i| v.* = @floatFromInt(i);
+        rng.shuffle(f64, inv);
+        switch (f) {
+            .random => {},
+            .nonfinite => {
+                // The shared rows 0-3 (`plantRows`), then the routed terms of rows 4-7: NaN, +Inf, -Inf, both.
+                kit.plantRows(x, M, K);
+                const put = [_][3]f64{ .{ 4, 0, nan }, .{ 5, 1, inf }, .{ 6, 0, -inf }, .{ 7, 0, inf }, .{ 7, 1, -inf } };
+                for (put) |q| {
+                    const l: usize = @intFromFloat(q[0]);
+                    if (l >= M) continue;
+                    const row: usize = @intFromFloat(inv[l * TOPK + @as(usize, @intFromFloat(q[1]))]);
+                    dn[row * N + l % N] = q[2];
+                }
+            },
+            .stress => {
+                // One product a row (a small integer, exact in bf16 once stored) and the routed terms B, r1, -B, r2,
+                // B, -B (B = 2^16): exact in fp32 in any order; bf16 drops the small terms riding on B.
+                @memset(x, 0);
+                for (0..M) |l| x[l * K + l % K] = @floatFromInt(rng.intRangeAtMost(i32, -4, 4));
+                for (w) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -4, 4));
+                const B = 0x1p16;
+                for (0..M) |l| for (0..N) |c| {
+                    const seq = [_]f64{ B, @floatFromInt(rng.intRangeAtMost(i32, 1, 8)), -B, @floatFromInt(rng.intRangeAtMost(i32, 1, 8)), B, -B };
+                    for (0..TOPK) |j| {
+                        const row: usize = @intFromFloat(inv[l * TOPK + j]);
+                        dn[row * N + c] = if (j < seq.len) seq[j] else 0;
+                    }
+                };
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const M = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const t = try k.scratch().alloc(f64, K);
+        defer k.scratch().free(t);
+        var r: [TOPK + 1]f64 = undefined;
+        for (0..M) |l| for (0..N) |c| {
+            var m: f64 = 0;
+            for (t, k.in(0)[l * K ..][0..K], k.in(1)[c * K ..][0..K]) |*v, a, b| {
+                v.* = a * b;
+                m += @abs(v.*);
+            }
+            // The shared row as MLX stores it, the combine's `sh`, added after the routed terms.
+            for (r[0..TOPK], 0..) |*v, j| {
+                const row: usize = @intFromFloat(k.in(3)[l * TOPK + j]);
+                v.* = k.in(2)[row * N + c];
+                m += @abs(v.*);
+            }
+            r[TOPK] = rt(act, sum.of(t));
+            out[l * N + c] = sum.of(&r);
+            mag[l * N + c] = m;
+        };
+    }
+
+    /// MLX's matmul (its regular NAX kernel, stored in bf16), then the stock combine launch on its output.
+    pub fn replaced(k: anytype) ![]const u8 {
+        var sc = v41.Scope.init(k.rig.a, k.rig.stream());
+        defer sc.deinit();
+        const sh = try sc.matmul(k.args[0], try sc.transpose(k.args[1], &.{ 1, 0 }));
+        const kern = try v41.buildKernel("dsv41_moe_combine", &v41.MOE_COMBINE_INS, &.{"out"}, v41.MOE_COMBINE_SOURCE, "");
+        defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+        const M = k.shape.rows;
+        const N = k.shape.n;
+        return k.rig.bytesOf(&.{try v41.flatKernel(&sc, kern, &.{ k.args[2], k.args[3], sh }, &.{ ci(M), ci(N) }, act, M * N, &.{ .{ .name = "D", .v = ci(N) }, .{ .name = "K", .v = TOPK } })});
     }
 };
 
@@ -3245,10 +3368,17 @@ const AttnSoftmax = struct {
 /// [0, wp + L)) then its picks (absent below 0); window [wp + L, HD], compressed rows [nc, HD], picks [L, K]
 /// (a 9-int `meta` stands in at K = 0), meta (wp, W, wp + L, K, H, HD, p0, L, o_groups).
 const Gathered = struct {
-    pub const Params = struct { wp: usize = 100, nc: usize = 700, p0: usize = 40, grouped: bool = false, og: usize = 8 };
+    /// `pv64`: pv's served DT-64 text (attn_core.zig) on its 3D launch, else the stock text's 128 columns.
+    pub const Params = struct { wp: usize = 100, nc: usize = 700, p0: usize = 40, grouped: bool = false, og: usize = 8, pv64: bool = false };
 
     fn ok(s: Shape) bool {
-        return s.rows > 0 and s.n == HEADS and s.k % 64 == 0 and WINDOW + s.k <= 1024;
+        return s.rows > 0 and (s.n == HEADS or s.n == HEADS / 2) and s.k % 64 == 0 and WINDOW + s.k <= 1024;
+    }
+
+    /// `attnGather`'s template arguments: 16 heads a simdgroup, `NP` simdgroups to a head group (64 / H).
+    fn heads(g: *metal.Geometry, s: Shape) void {
+        g.int("HS", 16);
+        g.int("NP", HEADS / s.n);
     }
 
     fn addKeys(k: anytype, rng: std.Random) !void {
@@ -3260,7 +3390,7 @@ const Gathered = struct {
         const meta = try k.add(.int32, &.{9});
         kit.uniform(rng, kw, -2, 2);
         kit.uniform(rng, comp, -2, 2);
-        @memcpy(meta, &[_]f64{ @floatFromInt(k.p.wp), WINDOW, @floatFromInt(k.p.wp + L), @floatFromInt(K), HEADS, HD, @floatFromInt(k.p.p0), @floatFromInt(L), @floatFromInt(k.p.og) });
+        @memcpy(meta, &[_]f64{ @floatFromInt(k.p.wp), WINDOW, @floatFromInt(k.p.wp + L), @floatFromInt(K), @floatFromInt(k.shape.n), HD, @floatFromInt(k.p.p0), @floatFromInt(L), @floatFromInt(k.p.og) });
         if (K > 0) {
             for (picks, 0..) |*v, i| v.* = if (i % 37 == 5) -1 else @floatFromInt((i * 13) % k.p.nc);
         } else @memcpy(picks, meta);
@@ -3288,7 +3418,7 @@ const AttnQk = struct {
         const NK = WINDOW + s.k;
         var g = metal.Geometry{ .grid = .{ ci(NK / 64 * 128), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
         g.out(&.{ ci(s.rows), ci(s.n), ci(NK) }, .float32);
-        g.int("HS", s.n / 4);
+        Gathered.heads(&g, s);
         g.dtype("T", act);
         return g;
     }
@@ -3461,9 +3591,10 @@ const AttnPv = struct {
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (!Gathered.ok(s) or (p.grouped and s.n % p.og != 0)) return null;
-        var g = metal.Geometry{ .grid = .{ HD / 128 * 128, ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        const ln = acore.launch(.{ ci(HD / @as(usize, if (p.pv64) 64 else 128) * 128), ci(s.rows) }, p.pv64);
+        var g = metal.Geometry{ .grid = ln.grid, .tg = ln.tg };
         if (p.grouped) g.out(&.{ ci(p.og), ci(s.rows), ci(s.n / p.og * HD) }, act) else g.out(&.{ ci(s.rows), ci(s.n), HD }, act);
-        g.int("HS", s.n / 4);
+        Gathered.heads(&g, s);
         g.int("GROUPED", @intFromBool(p.grouped));
         g.int("RD", RD);
         g.dtype("T", act);
@@ -4285,6 +4416,7 @@ const route_l = launch("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx",
 const topk_l = launch("dsv41_topk", &.{"x"}, &.{"out"}, v41.TOPK_SOURCE, v41.TOPK_HEADER, 4 * (256 + 2 + TopK.TG / 32), 1024, false);
 const split_l = launch("dsv41_hc_split", &.{ "z", "eps" }, &.{ "pre", "post", "comb" }, v41.HC_SPLIT_SOURCE, "", 0, 1024, false);
 const mix_l = launch("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "", 4 * (4 * 6 + 4) * 32, 1024, true);
+const mix_tiled_l = metal.Launch{ .name = "dsv41_hc_mix_tiled", .inputs = mix_l.inputs, .outputs = mix_l.outputs, .source = hc_tiles.source, .tg_bytes = 4 * (8 * 6 + 8) * 32, .offline = false, .min_gen = 17 };
 const norm_l = launch("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "", 4 * 32, 1024, true);
 const stage_l = launch("dsv41_hc_stage", hc_stage_ins, &.{ "h_out", "z" }, v41.HC_STAGE_SOURCE, "", 2 * 4 * 32, 1024, true);
 const stage_x_l = launch("dsv41_hc_stage_x", hc_stage_x_ins, &.{ "h_out", "z", "x1" }, v41.HC_STAGE_X_SOURCE, "", 2 * 4 * 32, 1024, true);
@@ -4297,13 +4429,18 @@ pub const rope_l = launch("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }
 const expand_into_l = launch("dsv41_hc_expand_into", &.{ "x", "res", "post", "comb", "dst", "after" }, &.{"carrier"}, sx1.expand_into_source, "", 0, 704, false);
 const expand_norm_l = launch("dsv41_hc_expand_norm", &.{ "y", "res", "post", "comb", "cpre", "w", "eps" }, &.{ "h_out", "x1" }, hcf.expand_norm_source, hcf.expand_norm_fresh_header, 4 * 32, 1024, true);
 const expand_norm_into_l = launch("dsv41_hc_expand_norm_into", &.{ "y", "res", "post", "comb", "cpre", "w", "eps", "dst", "after" }, &.{ "h_out", "carrier" }, hcf.expand_norm_source, hcf.expand_norm_into_header, 4 * 32, 1024, true);
+const dense_gemm_l = metal.Launch{ .name = "dsv41_dense_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.dense_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const combine_epi_l = metal.Launch{ .name = "dsv41_combine_epi_gemm", .inputs = &.{ "a", "b", "dn", "inv" }, .outputs = &.{"y"}, .source = ggemm.combine_body, .header = ggemm.dense_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const gate_gemm_l = metal.Launch{ .name = "dsv41_gate_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const markov_step_l = launch("dsv41_markov_step", &.{ "lg", "emb", "mh", "t1", "pin" }, &.{ "pout", "row" }, markov.step_source, markov.header, 4 * (2 * 8 + 1), 1024, false);
 const markov_final_l = launch("dsv41_markov_final", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, markov.final_source, markov.header, 4 * (3 * 16 + 1), 1024, false);
 const flash_l = metal.Launch{ .name = "dsv41_attn_flash", .inputs = &v41.GatherAttn.FLASH_INS, .outputs = &.{"o"}, .source = fa.source, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 4 * 2 * 128 + 4 * 2 * 4 * 4 * 16 + 2 * 4 * 8 * 256, .offline = false, .min_gen = 17 };
 const gather_served: []const Shape = &.{ .{ .rows = 3, .n = HEADS, .k = 512 }, .{ .rows = 2, .n = HEADS, .k = 0 }, .{ .rows = 5, .n = HEADS, .k = 128 } };
+/// A tensor pair rank's heads, which `attnGather` serves too (its own registrations, so every gate runs at 32 heads).
+const gather_served_rank: []const Shape = &.{ .{ .rows = 3, .n = HEADS / 2, .k = 512 }, .{ .rows = 2, .n = HEADS / 2, .k = 0 }, .{ .rows = 5, .n = HEADS / 2, .k = 128 } };
 const qk_t_l = metal.Launch{ .name = "dsv41_attn_qk_t", .inputs = &.{ "q", "kw", "comp", "picks", "meta", "qt" }, .outputs = &.{"s"}, .source = qtail.attn_qk_t_source, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
 const mix_norm_l = launch("dsv41_hc_mix_norm", &.{ "x", "fn", "scale", "base", "eps", "cpre", "w", "w2" }, &.{ "z", "h_out", "h2" }, hcf.mix_norm_source, "", 4 * (4 * 6 + 4) * 32, 1024, true);
+const mix_norm_tiled_l = metal.Launch{ .name = "dsv41_hc_mix_norm_tiled", .inputs = mix_norm_l.inputs, .outputs = mix_norm_l.outputs, .source = hc_tiles.source, .header = hc_tiles.norm_header, .tg_bytes = 4 * (8 * 6 + 8) * 32, .offline = false, .min_gen = 17 };
 const rope_only_l = launch("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, "", 0, 1024, false);
 const kv_l = launch("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, v41.KV_ROW_SOURCE, v41.FP8_HEADER, 4 * (32 + 1024), 1024, false);
 const engram_l = launch("dsv41_engram", &.{ "x", "kv", "qk", "cst" }, &.{"out"}, v41.ENGRAM_SOURCE, v41.ENGRAM_HEADER, 4 * (3 * 32 + 1), 1024, false);
@@ -4315,6 +4452,21 @@ const softmax_l = launch("dsv41_attn_softmax", &.{ "lw", "lc", "topk", "sink", "
 const qk_l = metal.Launch{ .name = "dsv41_attn_qk", .inputs = &.{ "q", "kw", "comp", "picks", "meta" }, .outputs = &.{"s"}, .source = v41.ATTN_QK_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
 const sm_l = metal.Launch{ .name = "dsv41_attn_sm", .inputs = &.{ "s", "picks", "sink", "meta", "scal" }, .outputs = &.{"p"}, .source = v41.ATTN_SM_SOURCE, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const pv_l = metal.Launch{ .name = "dsv41_attn_pv", .inputs = &.{ "p", "kw", "comp", "picks", "meta", "periods" }, .outputs = &.{"o"}, .source = v41.ATTN_PV_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 32 * 128 * 2, .offline = false, .min_gen = 17 };
+/// pv as the model serves it: attn_core.zig's DT-64 rewrite of the stock text (`derivePv64`, at load), made here at
+/// compile time.
+const pv64_source: [:0]const u8 = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var body: []const u8 = v41.ATTN_PV_SOURCE;
+    for (acore.pv64_subs) |sb| {
+        const at = std.mem.indexOf(u8, body, sb.old).?;
+        body = body[0..at] ++ sb.new ++ body[at + sb.old.len ..];
+    }
+    var out: [body.len:0]u8 = undefined;
+    @memcpy(out[0..body.len], body);
+    const final = out;
+    break :blk &final;
+};
+const pv64_l = metal.Launch{ .name = "dsv41_attn_pv64", .inputs = pv_l.inputs, .outputs = pv_l.outputs, .source = pv64_source, .header = v41.MPP_HEADER, .tg_bytes = 2 * 32 * 64 * 2, .offline = false, .min_gen = 17 };
 const gu_l = launch("dsv41_moe_gu", moe_gu_ins, &.{"out"}, v41.MOE_GU_SOURCE, v41.MOE_HEADER, 0, 1024, false);
 
 /// The GGUF decode MoE kernels at a routed type, as `gguf.pluginKernel` builds them.
@@ -4339,6 +4491,7 @@ const swiglu_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN gate sum
 /// Served shapes cut the independent axes (heads, bank rows) to a few where the float64 reference would run for
 /// seconds: each runs the same code at its own index; the reduction axis and the row widths stay the release's.
 pub fn register(set: *kc.Set) !void {
+    try @import("prompt/moe_csort_contract.zig").register(set);
     try @import("decode/decode.zig").register(set);
     try registerStreamed(set);
     try kit.add(set, Gate, &gate_l, .{}, .{
@@ -4383,13 +4536,15 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 1, .n = DIM, .k = HC }, .{ .rows = REGION, .n = DIM, .k = HC } },
         .sums = short_sums,
     });
-    try kit.add(set, HcMix, &mix_l, .{}, .{
-        .name = "dsv41 hc_mix (wide mixes)",
+    inline for (.{ hc_tiles.Plan.off, hc_tiles.Plan.r4, hc_tiles.Plan.r8 }) |tile| try kit.add(set, HcMix, if (tile == .off) &mix_l else &mix_tiled_l, .{ .tile = tile }, .{
+        .name = "dsv41 hc_mix (wide mixes, " ++ @tagName(tile) ++ ")",
+        .nax = tile != .off,
         .accum = .f32,
         .depth = depthK,
         .ops = 4,
+        .replaces = if (tile != .off) "hc_mix (stock)" else null,
         .out = .f32,
-        .tiles = .{ .{ .size = 4 }, .{}, .{} },
+        .tiles = .{ .{ .size = tile.rows() }, .{}, .{} },
         .served = &.{ .{ .rows = 17, .n = DIM, .k = HC * DIM }, .{ .rows = 64, .n = DIM, .k = HC * DIM } },
     });
     try kit.add(set, HcNorm, &norm_l, .{}, .{
@@ -4605,41 +4760,47 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 17, .n = 8, .k = 512 }, .{ .rows = 64, .n = 8, .k = 0 } },
         .sums = softmax_sums,
     });
-    try kit.add(set, AttnQk, &qk_l, .{}, .{
-        .name = "dsv41 attn_qk (prompt width, matrix units)",
-        .accum = .f32,
-        .depth = depthHd,
-        .out = .f32,
-        .nax = true,
-        .served = gather_served,
-    });
-    try kit.add(set, AttnSm, &sm_l, .{}, .{
-        .name = "dsv41 attn_sm (masked softmax, sink)",
-        .accum = .f32,
-        .depth = depthGather,
-        .ops = 8,
-        .out = .f16,
-        .served = gather_served,
-        .sums = softmax_sums,
-    });
-    try kit.add(set, AttnPv, &pv_l, .{}, .{
-        .name = "dsv41 attn_pv (prompt width, matrix units)",
-        .accum = .f32,
-        .depth = depthGather,
-        .out = .bf16,
-        .nax = true,
-        .served = gather_served,
-    });
-    try kit.add(set, AttnPv, &pv_l, .{ .grouped = true }, .{
-        .name = "dsv41 attn_pv grouped (inverse rope, wo_a layout)",
-        .accum = .f32,
-        .depth = depthGather,
-        .ops = 4,
-        .out = .bf16,
-        .nax = true,
-        .served = gather_served,
-        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the rotation after the sums rounds in f32; the plain arm proves the sums" },
-    });
+    // The model's 64 heads in 8 output groups, and a tensor pair rank's 32 in 4.
+    inline for (.{ gather_served, gather_served_rank }, .{ "", ", a tensor rank's 32 heads" }, .{ 8, 4 }) |served, at, og| {
+        try kit.add(set, AttnQk, &qk_l, .{}, .{
+            .name = "dsv41 attn_qk (prompt width, matrix units" ++ at ++ ")",
+            .accum = .f32,
+            .depth = depthHd,
+            .out = .f32,
+            .nax = true,
+            .served = served,
+        });
+        try kit.add(set, AttnSm, &sm_l, .{}, .{
+            .name = "dsv41 attn_sm (masked softmax, sink" ++ at ++ ")",
+            .accum = .f32,
+            .depth = depthGather,
+            .ops = 8,
+            .out = .f16,
+            .served = served,
+            .sums = softmax_sums,
+        });
+        // pv's stock text, and the DT-64 text the model serves (attn_core.zig) on its 3D launch.
+        inline for (.{ &pv_l, &pv64_l }, .{ false, true }, .{ "attn_pv", "attn_pv64" }) |l, pv64, kn| {
+            try kit.add(set, AttnPv, l, .{ .pv64 = pv64 }, .{
+                .name = "dsv41 " ++ kn ++ " (prompt width, matrix units" ++ at ++ ")",
+                .accum = .f32,
+                .depth = depthGather,
+                .out = .bf16,
+                .nax = true,
+                .served = served,
+            });
+            try kit.add(set, AttnPv, l, .{ .grouped = true, .og = og, .pv64 = pv64 }, .{
+                .name = "dsv41 " ++ kn ++ " grouped (inverse rope, wo_a layout" ++ at ++ ")",
+                .accum = .f32,
+                .depth = depthGather,
+                .ops = 4,
+                .out = .bf16,
+                .nax = true,
+                .served = served,
+                .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the rotation after the sums rounds in f32; the plain arm proves the sums" },
+            });
+        }
+    }
     inline for (.{ 2, 3, 4 }) |bits| {
         try kit.add(set, MoeGu, &gu_l, .{ .bits = bits }, .{
             .name = std.fmt.comptimePrint("dsv41 moe_gu {d}-bit g64 + 8-bit shared", .{bits}),
@@ -4742,6 +4903,7 @@ const Shell = struct {
         m.act = act;
         m.qat_off = false;
         m.hc_tg = 1024;
+        m.hc_t = .off;
         m.pair = null;
         const b = v41.buildKernel;
         m.attn_dec_kernel = try b("dsv41_attn_decode", &v41.ATTN_DEC_INS, &.{"out"}, v41.ATTN_DEC_SOURCE, v41.UNROPE_HEADER);
@@ -4853,6 +5015,7 @@ fn registerStreamed(set: *kc.Set) !void {
             .served = tw[3],
         });
     }
+    const gemm_shapes: []const Shape = &.{ .{ .rows = 256, .n = 384, .k = 512 }, .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 } };
     try kit.add(set, GateGemm, &gate_gemm_l, .{}, .{
         .name = "dsv41 gate_gemm (MLX's NAX GEMM over bf16 x and f16 gate_w)",
         .accum = .f32,
@@ -4860,16 +5023,45 @@ fn registerStreamed(set: *kc.Set) !void {
         .out = .f32,
         .nax = true,
         .replaces = "astype f32, MLX's matmul (its regular NAX kernel)",
-        .served = &.{ .{ .rows = 256, .n = 384, .k = 512 }, .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 } },
+        .served = gemm_shapes,
     });
-    try kit.add(set, AttnQkT, &qk_t_l, .{}, .{
-        .name = "dsv41 attn_qk_t (prompt width, the heads and their roped tail)",
+    inline for (std.enums.values(@import("prompt/dense_tiles.zig").Variant)) |variant| {
+        if (comptime variant.tile()) |t| {
+            const bf16 = comptime variant.op() != .logits;
+            try kit.add(set, GateGemm, if (bf16) &dense_gemm_l else &gate_gemm_l, .{ .tile = t, .bf16 = bf16 }, .{
+                .name = "dsv41 dense NAX GEMM (" ++ @tagName(variant) ++ ")",
+                .accum = .f32,
+                .depth = depthK,
+                .out = if (bf16) .bf16 else .f32,
+                .nax = true,
+                .replaces = "MLX's regular NAX matmul",
+                .served = gemm_shapes,
+            });
+        }
+    }
+    // The combine's tile follows the shape (MLX's Ultra pick), or the dense plan's `shd1`; every one has its words.
+    // The release's K (1152) on a regular shape at the sums gate's 4 rows too (MLX's split-K takes K >= 3 x max(M, N)).
+    const combine_shapes: []const Shape = &.{ .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 }, .{ .rows = 1100, .n = 640, .k = 1152 } };
+    inline for (.{ ggemm.combineTile(null, 64, 128, 1152), ggemm.combineTile(null, 128, 64, 1152), @import("prompt/dense_tiles.zig").Variant.shd1.tile().? }, .{ "128 x 64", "64 x 128", "shd1" }) |t, label| {
+        try kit.add(set, CombineEpi, &combine_epi_l, .{ .tile = t }, .{
+            .name = "dsv41 combine epi (shared down GEMM + MoE combine, " ++ label ++ ")",
+            .accum = .f32,
+            .depth = depthKTopk,
+            .mids = 1,
+            .out = .bf16,
+            .nax = true,
+            .replaces = "MLX's regular NAX matmul stored in bf16, then moe_combine",
+            .served = combine_shapes,
+        });
+    }
+    inline for (.{ gather_served, gather_served_rank }, .{ "", ", a tensor rank's 32 heads" }) |served, at| try kit.add(set, AttnQkT, &qk_t_l, .{}, .{
+        .name = "dsv41 attn_qk_t (prompt width, the heads and their roped tail" ++ at ++ ")",
         .accum = .f32,
         .depth = depthHd,
         .out = .f32,
         .nax = true,
         .replaces = "attn_qk over the whole roped heads",
-        .served = gather_served,
+        .served = served,
     });
     const expand_served: []const Shape = &.{ .{ .rows = 17, .n = DIM, .k = HC }, .{ .rows = 64, .n = DIM, .k = HC } };
     try kit.add(set, ExpandInto, &expand_into_l, .{}, .{
@@ -4896,8 +5088,9 @@ fn registerStreamed(set: *kc.Set) !void {
         .sums = fused_sums,
     });
     const mix_norm_served: []const Shape = &.{ .{ .rows = 17, .n = DIM, .k = HC * DIM }, .{ .rows = 64, .n = DIM, .k = HC * DIM } };
-    inline for (.{ true, false }) |h2| try kit.add(set, HcMixNorm, &mix_norm_l, .{ .h2 = h2 }, .{
-        .name = if (h2) "dsv41 hc_mix_norm (mixes + normed collapse, twice)" else "dsv41 hc_mix_norm (mixes + normed collapse)",
+    inline for (.{ hc_tiles.Plan.off, hc_tiles.Plan.r4, hc_tiles.Plan.r8 }) |tile| inline for (.{ true, false }) |h2| try kit.add(set, HcMixNorm, if (tile == .off) &mix_norm_l else &mix_norm_tiled_l, .{ .h2 = h2, .tile = tile }, .{
+        .name = "dsv41 hc_mix_norm (" ++ @tagName(tile) ++ (if (h2) ", two norms)" else ", one norm)"),
+        .nax = tile != .off,
         .accum = .f32,
         .depth = depthK,
         .ops = 4,
@@ -4905,7 +5098,7 @@ fn registerStreamed(set: *kc.Set) !void {
         .out = .f32,
         .outs = &.{ .{ .elem = .f32, .count = rowsMix }, .{ .elem = .bf16, .count = rowsN } },
         .replaces = "hc_mix then hc_norm (the stock launches)",
-        .tiles = .{ .{ .size = 4 }, .{}, .{} },
+        .tiles = .{ .{ .size = tile.rows() }, .{}, .{} },
         .served = mix_norm_served,
         .sums = .{ .bf16 = 0, .exact = false, .why = "on hc_mix's stress rows the collapse's sums are not exact, so the float64 bound holds them, and a bf16 miss hides under it" },
     });
@@ -4950,6 +5143,12 @@ fn held(x: A) A {
     var o = mlx.mlx_array_new();
     _ = mlx.mlx_array_set(&o, x);
     return o;
+}
+
+test "kernel contract dsv41: the pv text registered is the one the model builds at load" {
+    const served = try acore.derivePv64(std.testing.allocator, v41.ATTN_PV_SOURCE);
+    defer std.testing.allocator.free(served);
+    try std.testing.expectEqualStrings(served, pv64_l.source);
 }
 
 test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte for byte" {
@@ -5032,6 +5231,20 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     if (@import("../../mlx/device.zig").naxAvailable()) {
         const r = try ours(GateGemm, a, &gate_gemm_l, .{}, .{ .rows = 100, .n = 384, .k = 768 });
         const y = (try ggemm.router(m.s, r.c.args[0], r.c.args[1], true)).?;
+        defer _ = mlx.mlx_array_free(y);
+        try Expect.same(r.c, r.bytes, &.{y});
+    }
+    if (@import("../../mlx/device.zig").naxAvailable()) {
+        const t = ggemm.combineTile(null, 100, 384, 768);
+        const r = try ours(CombineEpi, a, &combine_epi_l, .{ .tile = t }, .{ .rows = 100, .n = 384, .k = 768 });
+        const y = try ggemm.launchCombine(m.s, r.c.args[0], r.c.args[1], r.c.args[2], r.c.args[3], t, .{ 100, 384, 768 }, TOPK);
+        defer _ = mlx.mlx_array_free(y);
+        try Expect.same(r.c, r.bytes, &.{y});
+    }
+    if (@import("../../mlx/device.zig").naxAvailable()) {
+        const t = @import("prompt/dense_tiles.zig").Variant.wqb2.tile().?;
+        const r = try ours(GateGemm, a, &dense_gemm_l, .{ .tile = t, .bf16 = true }, .{ .rows = 100, .n = 384, .k = 768 });
+        const y = try ggemm.launch(m.s, r.c.args[0], r.c.args[1], act, t, .{ 100, 384, 768 });
         defer _ = mlx.mlx_array_free(y);
         try Expect.same(r.c, r.bytes, &.{y});
     }

@@ -1,8 +1,10 @@
 //! DeepSeek-V4.1 Engram: the n-gram hash of DeepSeek's `inference/engram.py`,
 //! the on-disk tables it indexes, and the gated add into the residual stream.
-//! The tables (~100 GB a layer) are read from disk per lookup, never loaded.
+//! The codes stay on disk. A split MXFP8 table can keep its scales in RAM for prompt reads.
 const std = @import("std");
 const builtin = @import("builtin");
+const env = @import("../../env.zig");
+const log = @import("../../sdk/util/log.zig");
 const crt = @import("../../sdk/util/crt.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Config = @import("config.zig").Config;
@@ -10,6 +12,7 @@ const weights_load = @import("../../sdk/weights/load.zig");
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
 const qwen4_ple = @import("../qwen4_exp/ple_table.zig");
 /// the tables read past the page cache through their blocks.
+const eg_read = @import("prompt/engram_read.zig");
 const edir = @import("prompt/engram_direct.zig");
 /// the Engram LRU a decode read takes its rows from, its misses
 /// read on a pool; a prompt grid's rows and the rounds' bonus rows go into it.
@@ -262,12 +265,20 @@ pub const Table = struct {
     b_off: u64 = 0,
     /// The table sits in a shard the preflight bills (`preflight.modelDiskBytes`), so `shardBytes` takes it back out.
     in_shards: bool = false,
-    /// A prompt grid's rows read whole and past the page cache (`readDirect`); else span by span through it.
+    /// The file reads past the page cache (`readDirect`).
     direct: bool = false,
     /// The codes' own descriptor, which reads past the page cache (`openCodes`); -1: none.
     cfd: c_int = -1,
     /// Set while the page cache has no room for the codes (`pastCache`): they are read through `cfd`.
     past_cache: std.atomic.Value(bool) = .init(false),
+    scales: []const u8 = &.{},
+    /// The first table's optional pageable view, owned from load until all readers join at unload.
+    first_mapping: ?eg_read.Mapping = null,
+
+    pub fn mapFirstCodes(self: *Table) void {
+        if (!self.direct and self.first_mapping == null)
+            self.first_mapping = eg_read.Mapping.open(self.fd, @intCast(fileSize(self.fd)));
+    }
 
     /// A second descriptor for the codes of a resident pack's table, read past the page cache while `pastCache` says
     /// so; the scales stay on `fd`. A row's codes sit in a table far larger than memory and are seldom read twice,
@@ -300,9 +311,41 @@ pub const Table = struct {
         self.direct = true;
     }
 
+    /// Only split MXFP8 has a separate contiguous scale tensor and no biases.
+    pub fn scaleBytes(self: *const Table) usize {
+        if (self.mode != .mxfp8 or self.slen == 0 or self.s_stride != self.slen or self.records()) return 0;
+        return std.math.cast(usize, std.math.mul(u64, self.rows, self.slen) catch return 0) orelse 0;
+    }
+
+    pub fn keepScales(self: *Table) !void {
+        if (comptime builtin.os.tag == .windows) return;
+        const n = self.scaleBytes();
+        if (n == 0 or self.scales.len != 0) return;
+        const buf = try std.heap.page_allocator.alloc(u8, n);
+        errdefer std.heap.page_allocator.free(buf);
+        const file: std.Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var pos: usize = 0;
+        while (pos < n) {
+            const len = @min(n - pos, 8 << 20);
+            if (try file.readPositionalAll(io, buf[pos..][0..len], self.s_off + pos) != len) return error.EngramRead;
+            pos += len;
+        }
+        self.scales = buf;
+    }
+
+    fn readScales(self: *const Table, block: *edir.Block, dst: []u8, row: u64) bool {
+        const off = row * self.s_stride;
+        if (self.scales.len == 0) return block.read(self.fd, dst, self.s_off + off);
+        @memcpy(dst, self.scales[@intCast(off)..][0..dst.len]);
+        return true;
+    }
+
     pub fn close(self: *Table) void {
         // the LRU let go of (its early reads in flight waited for).
         edec.forget(self.fd);
+        if (self.first_mapping) |m| m.close();
+        std.heap.page_allocator.free(self.scales);
         // The direct Engram reads: the descriptor's block registration dropped with it.
         edir.unregister(self.fd);
         crt.close(self.fd);
@@ -521,14 +564,33 @@ pub const Table = struct {
         }
     };
 
+    fn allocRaw(self: *const Table, gpa: std.mem.Allocator, n: usize) !Raw {
+        const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
+        errdefer gpa.free(w);
+        const s = try gpa.alignedAlloc(u8, .@"4", n * self.slen);
+        errdefer gpa.free(s);
+        const b = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
+        return .{ .w = w, .s = s, .b = b };
+    }
+
+    fn copyRow(self: *const Table, dst: Raw, to: usize, src: Raw, from: usize) void {
+        @memcpy(dst.w[to * self.wlen ..][0..self.wlen], src.w[from * self.wlen ..][0..self.wlen]);
+        @memcpy(dst.s[to * self.slen ..][0..self.slen], src.s[from * self.slen ..][0..self.slen]);
+        if (dst.b.len > 0) @memcpy(dst.b[to * self.slen ..][0..self.slen], src.b[from * self.slen ..][0..self.slen]);
+    }
+
     pub fn read(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
+        return self.readCounted(gpa, ids, null);
+    }
+
+    fn readCounted(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, hits: ?*usize) !Raw {
         // A prompt's spans repeat rows (common n-grams): each distinct row is read once.
-        if (ids.len > GCD_ROWS) if (try self.readDistinct(gpa, ids)) |r| return r;
-        return self.readAll(gpa, ids);
+        if (ids.len > GCD_ROWS) if (try self.readDistinct(gpa, ids, hits)) |r| return r;
+        return self.readAll(gpa, ids, hits);
     }
 
     /// `read` of the distinct ids, copied out to every position; null when no id repeats.
-    fn readDistinct(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !?Raw {
+    fn readDistinct(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, hits: ?*usize) !?Raw {
         const n = ids.len;
         const order = try gpa.alloc(u64, n);
         defer gpa.free(order);
@@ -548,68 +610,104 @@ pub const Table = struct {
             slot[@as(u32, @truncate(o))] = @intCast(nu - 1);
         }
         if (nu == n) return null;
-        const u = try self.readAll(gpa, uniq[0..nu]);
+        const u = try self.readAll(gpa, uniq[0..nu], hits);
         defer u.deinit(gpa);
-        const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
-        errdefer gpa.free(w);
-        const sc = try gpa.alignedAlloc(u8, .@"4", n * self.slen);
-        errdefer gpa.free(sc);
-        const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
-        for (slot, 0..) |k, i| {
-            @memcpy(w[i * self.wlen ..][0..self.wlen], u.w[k * self.wlen ..][0..self.wlen]);
-            @memcpy(sc[i * self.slen ..][0..self.slen], u.s[k * self.slen ..][0..self.slen]);
-            if (bi.len > 0) @memcpy(bi[i * self.slen ..][0..self.slen], u.b[k * self.slen ..][0..self.slen]);
-        }
-        return .{ .w = w, .s = sc, .b = bi };
+        const raw = try self.allocRaw(gpa, n);
+        for (slot, 0..) |k, i| self.copyRow(raw, i, u, k);
+        return raw;
     }
 
-    /// The direct Engram reads: `ids` (sorted, distinct) read past the cache on up to `PAR_THREADS_DIRECT` threads,
-    /// each a contiguous run of them: a row's codes through the blocks that hold them, its scales (and biases) from the
-    /// block the run read last when it holds them, so neighbouring rows' scales cost one read. Rows in `ids`'s order.
-    /// `cap`: the threads the read may run on (at most `GRID_THREADS`).
-    fn readSorted(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, cap: usize) !Raw {
+    // Cache hits start ready. A worker marks each miss ready after reading all its parts.
+    const Lookup = struct { ok: []bool, hits: *usize, pooled: bool = false, method: eg_read.Method = .off, used: ?*eg_read.Method = null, mapping: ?eg_read.Mapping = null };
+
+    /// Each thread reads a run of file offsets. A grid lookup marks the individual rows it could supply.
+    fn readSorted(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, cap: usize, lookup: ?Lookup) !Raw {
         const n = ids.len;
-        const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
-        errdefer gpa.free(w);
-        const sc = try gpa.alignedAlloc(u8, .@"4", n * self.slen);
-        errdefer gpa.free(sc);
-        const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
-        errdefer gpa.free(bi);
+        const raw = try self.allocRaw(gpa, n);
+        errdefer raw.deinit(gpa);
+        if (lookup) |l| {
+            if (n == 0) return raw;
+            var valid = n;
+            while (valid > 0 and ids[valid - 1] >= self.rows) valid -= 1;
+            @memset(l.ok[valid..], false);
+            const hits = edec.take(self.fd, ids[0..valid], self.wlen, self.slen, if (self.mode == .affine) self.slen else 0, raw.w, raw.s, raw.b, l.ok[0..valid]);
+            l.hits.* += hits;
+            if (hits == valid) return raw;
+        }
+        const method = if (lookup) |l| l.method else .off;
+        const kept = if (lookup) |l| l.mapping else null;
+        const temporary = if (kept == null and (method == .mmap or method == .willneed))
+            eg_read.Mapping.open(self.fd, @intCast(fileSize(self.fd)))
+        else
+            null;
+        defer if (temporary) |m| m.close();
+        const mapped = kept orelse temporary;
+        const actual = if (mapped == null and (method == .mmap or method == .willneed)) eg_read.Method.layer else method;
+        if (lookup) |l| {
+            if (l.used) |used| used.* = actual;
+        }
         const Runs = struct {
             t: *const Table,
             ids: []const u32,
-            w: []u8,
-            s: []u8,
-            b: []u8,
+            raw: Raw,
+            ok: ?[]bool,
             bad: std.atomic.Value(bool) = .init(false),
+            parts: usize,
+            mapped: ?eg_read.Mapping,
+            method: eg_read.Method,
+            fn part(ctx: ?*anyopaque, k: usize) callconv(.c) void {
+                const r: *@This() = @ptrCast(@alignCast(ctx.?));
+                r.go(k * r.ids.len / r.parts, (k + 1) * r.ids.len / r.parts);
+            }
             fn go(r: *@This(), first: usize, last: usize) void {
                 var sb: edir.Block = .{};
                 var bb: edir.Block = .{};
                 const tb = r.t;
                 const rec = tb.records();
+                const codes_fd = tb.wfd();
+                const read_scales = tb.slen > 0 or r.ok == null;
+                var page: eg_read.Page = .{};
+                const len = tb.wlen + (if (rec) tb.slen else 0);
+                if (r.method == .willneed) r.mapped.?.advise(r.ids[first..last], tb.w_off, tb.w_stride, len, tb.rows);
                 for (first..last) |i| {
+                    if (r.ok) |ok| if (ok[i]) continue;
                     const row: u64 = r.ids[i];
-                    if (rec) {
-                        // a repacked table: the row's record, its codes then its scales, in one read
-                        if (row >= tb.rows or !edir.readRecord(tb.fd, r.w[i * tb.wlen ..][0..tb.wlen], r.s[i * tb.slen ..][0..tb.slen], tb.w_off + row * tb.w_stride)) {
-                            r.bad.store(true, .release);
-                            return;
-                        }
-                        continue;
-                    }
-                    if (row >= tb.rows or
-                        !edir.readRow(tb.wfd(), r.w[i * tb.wlen ..][0..tb.wlen], tb.w_off + row * tb.w_stride) or
-                        !sb.read(tb.fd, r.s[i * tb.slen ..][0..tb.slen], tb.s_off + row * tb.s_stride) or
-                        (tb.mode == .affine and !bb.read(tb.fd, r.b[i * tb.slen ..][0..tb.slen], tb.b_off + row * tb.s_stride)))
-                    {
+                    const w = r.raw.w[i * tb.wlen ..][0..tb.wlen];
+                    const s = r.raw.s[i * tb.slen ..][0..tb.slen];
+                    const good = row < tb.rows and blk: {
+                        const off = tb.w_off + row * tb.w_stride;
+                        const src = if (r.mapped) |m| m.row(off, len) else if (r.method == .pages) pages: {
+                            const next = if (i + 1 < last and r.ids[i + 1] < tb.rows) tb.w_off + r.ids[i + 1] * tb.w_stride else null;
+                            break :pages page.row(codes_fd, off, len, next);
+                        } else null;
+                        if (src) |bytes| {
+                            @memcpy(w, bytes[0..w.len]);
+                            if (rec) {
+                                @memcpy(s, bytes[w.len..]);
+                                break :blk true;
+                            }
+                        } else if (rec) {
+                            break :blk edir.readRecord(tb.fd, w, s, off);
+                        } else if (!edir.readRow(codes_fd, w, off)) break :blk false;
+                        break :blk (!read_scales or tb.readScales(&sb, s, row)) and
+                            (tb.mode != .affine or bb.read(tb.fd, r.raw.b[i * tb.slen ..][0..tb.slen], tb.b_off + row * tb.s_stride));
+                    };
+                    if (r.ok) |ok| {
+                        ok[i] = good;
+                    } else if (!good) {
                         r.bad.store(true, .release);
                         return;
                     }
                 }
             }
         };
-        var runs: Runs = .{ .t = self, .ids = ids, .w = w, .s = sc, .b = bi };
         const parts = std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, @min(cap, @as(usize, GRID_THREADS)));
+        var runs: Runs = .{ .t = self, .ids = ids, .raw = raw, .ok = if (lookup) |l| l.ok else null, .parts = parts, .mapped = mapped, .method = actual };
+        // Reuse dispatch workers for the first table's short deadlines. Each run owns its row status and bytes.
+        if (builtin.os.tag.isDarwin() and parts > 1 and lookup != null and lookup.?.pooled) {
+            dispatch_apply_f(parts, dispatch_get_global_queue(qos_user_initiated, 0), &runs, Runs.part);
+            return raw;
+        }
         var threads: [GRID_THREADS]?std.Thread = @splat(null);
         for (threads[1..parts], 1..) |*slot, k| slot.* = std.Thread.spawn(.{}, Runs.go, .{ &runs, k * n / parts, (k + 1) * n / parts }) catch null;
         runs.go(0, n / parts);
@@ -617,22 +715,18 @@ pub const Table = struct {
             if (th) |thread| thread.join() else runs.go(k * n / parts, (k + 1) * n / parts);
         }
         if (runs.bad.load(.acquire)) return error.EngramRead;
-        return .{ .w = w, .s = sc, .b = bi };
+        return raw;
     }
-    fn readAll(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
+    fn readAll(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, hits: ?*usize) !Raw {
         const n = ids.len;
-        const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
-        errdefer gpa.free(w);
-        const sc = try gpa.alignedAlloc(u8, .@"4", n * self.slen);
-        errdefer gpa.free(sc);
-        const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
-        errdefer gpa.free(bi);
-        var job: Job = .{ .t = self, .ids = ids, .w = w, .s = sc, .b = bi };
+        const raw = try self.allocRaw(gpa, n);
+        errdefer raw.deinit(gpa);
+        var job: Job = .{ .t = self, .ids = ids, .w = raw.w, .s = raw.s, .b = raw.b };
         if (builtin.os.tag.isDarwin() and n <= GCD_ROWS) {
             // a decode token's or verify's rows wait at the first Engram layer while the GPU idles: the
             // rows the LRU holds copied out of it, the others read on its pool.
-            try self.readHeld(&job);
-            return .{ .w = w, .s = sc, .b = bi };
+            try self.readHeld(&job, hits);
+            return raw;
         }
         // A DSpark verify's 6 x 24 rows wait at the first Engram layer: 16 rows per thread, this one included.
         // A direct read takes the drive's thread count (`PAR_THREADS_DIRECT`), a page-cache one `PAR_THREADS`.
@@ -646,19 +740,21 @@ pub const Table = struct {
             }
             if (failed or job.bad.load(.acquire)) return error.EngramRead;
         } else if (!job.run(0, 1)) return error.EngramRead;
-        return .{ .w = w, .s = sc, .b = bi };
+        return raw;
     }
 
     /// `job`'s rows (at most `GCD_ROWS`) the LRU holds copied out of it, the others read on the LRU's
     /// pool, each read (a repacked table's record, else a row's codes, scales or biases) a work item, then put in the LRU.
-    fn readHeld(self: *const Table, job: *Job) !void {
+    fn readHeld(self: *const Table, job: *Job, hits: ?*usize) !void {
         const n = job.ids.len;
         const bl: usize = if (self.mode == .affine) self.slen else 0;
         const parts: usize = if (self.records()) 1 else if (self.mode == .affine) 3 else 2;
         var held: [GCD_ROWS]bool = undefined;
         var pos: [GCD_ROWS]u32 = undefined;
         var np: usize = 0;
-        if (edec.take(self.fd, job.ids, self.wlen, self.slen, bl, job.w, job.s, job.b, held[0..n]) == n) return;
+        const nh = edec.take(self.fd, job.ids, self.wlen, self.slen, bl, job.w, job.s, job.b, held[0..n]);
+        if (hits) |h| h.* += nh;
+        if (nh == n) return;
         for (held[0..n], 0..) |h, i| if (!h) {
             pos[np] = @intCast(i);
             np += 1;
@@ -732,6 +828,52 @@ pub const Table = struct {
             if (self.slen > 0) rdadvise(self.fd, self.s_off + r * self.s_stride, self.slen);
             if (self.mode == .affine) rdadvise(self.fd, self.b_off + r * self.s_stride, self.slen);
         }
+    }
+
+    /// How many of `ids`' code rows the page cache holds, asked of the kernel (`mincore` over a mapping of the codes):
+    /// nothing is read and no page is brought in. A table read past the cache holds none. Null when the kernel
+    /// cannot be asked.
+    pub fn cached(self: *const Table, ids: []const u32) ?usize {
+        if (comptime builtin.os.tag == .windows) return null;
+        if (self.direct or self.past_cache.load(.acquire)) return 0;
+        const page = std.heap.pageSize();
+        const lo = self.w_off / page * page;
+        const len = std.math.cast(usize, self.w_off + self.rows * self.w_stride - lo) orelse return null;
+        if (len == 0) return 0;
+        const map = std.c.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, self.fd, @intCast(lo));
+        if (map == std.c.MAP_FAILED) return null;
+        const base: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(map));
+        defer _ = std.c.munmap(base, len);
+        var held: usize = 0;
+        for (ids) |id| {
+            if (id >= self.rows) continue;
+            const at: usize = @intCast(self.w_off + id * self.w_stride - lo);
+            const first = at / page * page;
+            // A row's codes can lie across a page boundary.
+            var in: [8]u8 = @splat(0);
+            const pages = (at + self.wlen - first + page - 1) / page;
+            if (pages > in.len) continue;
+            const from: [*]align(std.heap.page_size_min) u8 = @alignCast(base + first);
+            if (std.c.mincore(from, pages * page, &in) != 0) return null;
+            var all = true;
+            for (in[0..pages]) |p| all = all and p & 1 != 0;
+            held += @intFromBool(all);
+        }
+        return held;
+    }
+
+    /// Rows `ids` (sorted, in range) read through the page cache on up to `threads` threads and dropped: the page cache
+    /// keeps them for a later prompt (`MLX_SERVE_DSV41_PLAN`).
+    pub fn warmRows(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, threads: usize) !void {
+        const raw = try self.readSorted(gpa, ids, threads, null);
+        raw.deinit(gpa);
+    }
+
+    /// `cached`, a row the Engram LRU holds counted too: the prompt plan's tests hold their rows there. `spare` is at
+    /// least `ids.len` long.
+    pub fn cachedOrKept(self: *const Table, ids: []const u32, spare: []u32) ?usize {
+        const rest = edec.missing(self.fd, ids, spare);
+        return (self.cached(rest) orelse return null) + (ids.len - rest.len);
     }
 
     const Job = struct {
@@ -812,6 +954,20 @@ pub fn cacheTight(available: u64, total: u64) bool {
     return available < total / 8;
 }
 
+pub fn scaleCopyFits(bytes: u64, available: u64, total: u64) bool {
+    return bytes != 0 and total != 0 and available >= bytes and !cacheTight(available - bytes, total);
+}
+
+pub const ReadOrder = enum {
+    off,
+    half,
+    @"half-map",
+
+    pub fn configured() ReadOrder {
+        return std.meta.stringToEnum(ReadOrder, env.span(.MLX_SERVE_DSV41_EG_ORDER) orelse if (edec.ps().pair_line) @as([]const u8, "half-map") else "") orelse .off;
+    }
+};
+
 /// Engram rows read ahead on a thread of its own: per grid (a run of `len` tokens from position `at`),
 /// layer by layer and span by span, the order the forward asks for them, so the SSD reads hide behind
 /// the GPU work of the spans, layers and chunks before.
@@ -823,23 +979,56 @@ pub const Prefetch = struct {
     nc: usize,
     stop: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    grid_reader: bool,
+    first_read: eg_read.Options = .{},
+    order: ReadOrder = .off,
+    /// `MLX_SERVE_DSV41_EG_WARM`: once its reads are done, a prompt's first prefetch touches its first grid's
+    /// first-table rows through the table's kept mapping (`warmFirstMapping`).
+    warm_map: bool = false,
+    trace: bool,
     /// A batch's grids (one a state, `startBatch`) read a layer at a time across all of them, as its forward asks.
     across: bool = false,
     /// What `take` spent waiting for rows the drive had not handed over yet: the forward's time at an Engram layer
     /// with nothing for the GPU to do.
     waited_ms: i64 = 0,
+    /// When the reader thread began and ended (`crt.monotonicMs`; 0: not yet), for the chunk's wait line.
+    read_t0_ms: std.atomic.Value(i64) = .init(0),
+    read_t1_ms: std.atomic.Value(i64) = .init(0),
 
-    /// `ids` is `[len][tables.len][nc]` row ids (`Hash.rows`).
-    pub const Spec = struct { at: usize, len: usize, ids: []const u32 };
+    /// `ids` is `[len][tables.len][nc]` row ids. A non-null rank identifies a prompt chunk.
+    pub const Spec = struct { at: usize, len: usize, ids: []const u32, prompt_rank: ?u32 = null, first: bool = false, lead_spans: usize = 1 };
 
     const Grid = struct {
         at: usize,
         len: usize,
         ids: []u32,
         items: []Item,
+        prompt_rank: ?u32,
+        first: bool,
+        /// Spans consumed by half A, or the first span of a prompt without scheduled halves.
+        lead_spans: usize,
+        stats: [MAX_LAYERS]Stats = @splat(.{}),
+    };
+    const Stats = struct {
+        method: eg_read.Method = .off,
+        prepare_ms: i64 = 0,
+        lookup_ms: i64 = 0,
+        distinct: usize = 0,
+        lead_distinct: usize = 0,
+        order: ReadOrder = .off,
+        threads: usize = 0,
+        lead_ready_ms: i64 = 0,
+        hits: usize = 0,
+        finished_ms: i64 = 0,
+        read_ms: ?i64 = null,
+        wait_ms: i64 = 0,
+        taken: usize = 0,
+        /// Rows touched through the kept mapping after a read through the descriptor (`warmFirstMapping`).
+        warmed: usize = 0,
     };
     const Item = struct {
         raw: ?Table.Raw = null,
+        bad_row: bool = false,
         state: std.atomic.Value(u8) = .init(pending),
     };
     const pending = 0;
@@ -867,15 +1056,24 @@ pub const Prefetch = struct {
             for (grids[0..made]) |g| freeGrid(gpa, g);
             gpa.free(grids);
         }
+        var prompt = false;
         for (specs, grids) |sp, *g| {
+            prompt = prompt or sp.prompt_rank != null;
             const ids = try gpa.dupe(u32, sp.ids);
             errdefer gpa.free(ids);
             const items = try gpa.alloc(Item, tables.len * ((sp.len + span - 1) / span));
             @memset(items, .{});
-            g.* = .{ .at = sp.at, .len = sp.len, .ids = ids, .items = items };
+            g.* = .{ .at = sp.at, .len = sp.len, .ids = ids, .items = items, .prompt_rank = sp.prompt_rank, .first = sp.first, .lead_spans = sp.lead_spans };
             made += 1;
         }
-        self.* = .{ .gpa = gpa, .tables = own_tables, .grids = grids, .span = span, .nc = nc, .across = across };
+        self.* = .{
+            .gpa = gpa, .tables = own_tables, .grids = grids, .span = span, .nc = nc, .across = across,
+            .grid_reader = prompt and env.onOr(.MLX_SERVE_DSV41_ENGRAM_GRID, edec.ps().pair_line),
+            .trace = prompt and env.on(.DSV41_ENGRAM_TRACE),
+            .order = if (prompt and specs[0].at == 0) ReadOrder.configured() else .off,
+            .first_read = if (prompt and specs.len != 0 and specs[0].at == 0) eg_read.Options.parse(env.span(.MLX_SERVE_DSV41_EG_READ) orelse if (edec.ps().pair_line) @as([]const u8, "layer/1") else "") else .{},
+            .warm_map = prompt and !across and specs.len != 0 and specs[0].at == 0 and env.onOr(.MLX_SERVE_DSV41_EG_WARM, edec.ps().pair_line),
+        };
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;
     }
@@ -887,24 +1085,70 @@ pub const Prefetch = struct {
     }
 
     fn run(self: *Prefetch) void {
-        if (self.across) {
-            for (0..self.tables.len) |layer| for (self.grids) |*g| if (!self.readGrid(g, layer)) return;
-        } else for (self.grids) |*g| for (0..self.tables.len) |layer| if (!self.readGrid(g, layer)) return;
+        self.read_t0_ms.store(crt.monotonicMs(), .release);
+        const read = self.readGrids();
+        self.read_t1_ms.store(crt.monotonicMs(), .release);
+        if (read and self.warm_map) self.warmFirstMapping();
     }
 
-    /// Every span of `layer` in `g`; false once stopped. A prompt grid's table read whole (its distinct rows once, past
-    /// the cache); a decode token's span by span.
+    fn readGrids(self: *Prefetch) bool {
+        if (self.across) {
+            for (0..self.tables.len) |layer| for (self.grids) |*g| if (!self.readGrid(g, layer)) return false;
+        } else for (self.grids) |*g| for (0..self.tables.len) |layer| if (!self.readGrid(g, layer)) return false;
+        return true;
+    }
+
+    /// Touches the first table's code pages of the first grid's rows through the kept mapping, behind the descriptor's
+    /// read: a page's first touch through a mapping faults, so a prompt that starts with these rows again then reads
+    /// them through the mapping without faults. Nothing is copied: the forward's rows are the reads' own.
+    fn warmFirstMapping(self: *Prefetch) void {
+        if (self.grids.len == 0 or self.tables.len == 0) return;
+        const g = &self.grids[0];
+        const t = self.tables[0];
+        const map = t.first_mapping orelse return;
+        // A read through the mapping touched the pages itself. Codes read past the page cache stay out of it.
+        if (g.at != 0 or g.stats[0].method == .mmap or t.direct or t.past_cache.load(.acquire)) return;
+        const len = t.wlen + (if (t.records()) t.slen else 0);
+        if (len == 0) return;
+        const stride = self.tables.len * self.nc;
+        var seen: u8 = 0;
+        var warmed: usize = 0;
+        for (0..g.len) |tok| {
+            if (self.stop.load(.acquire)) break;
+            for (g.ids[tok * stride ..][0..self.nc]) |id| {
+                if (id >= t.rows) continue;
+                const bytes = map.row(t.w_off + @as(u64, id) * t.w_stride, len) orelse continue;
+                seen +%= bytes[0] +% bytes[len - 1];
+                warmed += 1;
+            }
+        }
+        std.mem.doNotOptimizeAway(seen);
+        g.stats[0].warmed = warmed;
+    }
+
     fn readGrid(self: *Prefetch, g: *Grid, layer: usize) bool {
         const n_spans = g.items.len / self.tables.len;
         if (self.stop.load(.acquire)) return false;
-        if (readsWhole(g.len, self.tables[layer])) {
+        const prompt = g.prompt_rank != null;
+        const stats = &g.stats[layer];
+        const timed = self.trace and prompt;
+        const start_ms = if (timed) crt.monotonicMs() else 0;
+        defer if (timed) {
+            stats.finished_ms = crt.monotonicMs();
+            stats.read_ms = stats.finished_ms - start_ms;
+        };
+        if (self.grid_reader and prompt) {
+            self.readDeadlines(g, layer, n_spans) catch |err| {
+                if (err == error.Canceled) return false;
+                failTable(g, layer, n_spans);
+                return true;
+            };
+        } else if (readsWhole(g.len, self.tables[layer])) {
             self.readGridTable(g, self.tables[layer], layer, n_spans);
-            return true;
-        }
-        for (0..n_spans) |k| {
+        } else for (0..n_spans) |k| {
             if (self.stop.load(.acquire)) return false;
             const item = &g.items[layer * n_spans + k];
-            item.raw = self.readSpan(g, self.tables[layer], layer, k) catch null;
+            item.raw = self.readSpan(g, self.tables[layer], layer, k, if (timed) &stats.hits else null) catch null;
             item.state.store(if (item.raw != null) done else failed, .release);
         }
         return true;
@@ -915,6 +1159,145 @@ pub const Prefetch = struct {
     /// from the drive.
     fn readsWhole(len: usize, table: *const Table) bool {
         return len >= grid_rows and (table.direct or table.past_cache.load(.acquire));
+    }
+
+    /// Keep the admission reader on a cold first grid. Sample code pages before choosing a whole-table read.
+    fn firstReader(self: *const Prefetch, g: *const Grid, layer: usize, order: bool) eg_read.Options {
+        const table = self.tables[layer];
+        var requested = self.first_read;
+        if (order and requested.method == .off) requested = .{ .method = .layer, .threads = 1 };
+        if (order and self.order == .@"half-map") requested.method = if (table.first_mapping != null) .mmap else .layer;
+        if (requested.method == .off or g.at != 0 or g.len == 0 or table.direct or table.past_cache.load(.acquire)) return .{};
+        var ids: [32]u32 = undefined;
+        const n = @min(ids.len, g.len);
+        for (ids[0..n], 0..) |*id, i| {
+            const tok = i * g.len / n;
+            id.* = g.ids[(tok * self.tables.len + layer) * self.nc + i % self.nc];
+        }
+        return if ((table.cached(ids[0..n]) orelse 0) == n) requested else .{};
+    }
+
+    /// References sort by file row, then position. The first position gives the span that needs the read.
+    fn readDeadlines(self: *Prefetch, g: *Grid, layer: usize, n_spans: usize) !void {
+        const a = self.gpa;
+        const table = self.tables[layer];
+        const items = g.items[layer * n_spans ..][0..n_spans];
+        const stats = &g.stats[layer];
+        const width = self.span * self.nc;
+        if (n_spans == 0) return;
+        const started = if (self.trace) crt.monotonicMs() else 0;
+        const order = self.order != .off and g.at == 0 and layer == 0 and g.lead_spans > 0 and g.lead_spans < n_spans;
+        const reader = self.firstReader(g, layer, order);
+        const half = order and reader.method != .off;
+        if (half) stats.order = if (self.order == .@"half-map" and table.first_mapping == null) .half else self.order;
+        stats.method = reader.method;
+        stats.threads = if (reader.method != .off) reader.threads else if (table.direct) GRID_THREADS else PAR_THREADS;
+        if (half and env.one(.PREFILL_TRACE)) log.info("[dsv41-engram] rank={d} pos={d} order={s} lead_spans={d}/{d} reader={s} workers={d}\n", .{
+            g.prompt_rank.?, g.at, @tagName(stats.order), g.lead_spans, n_spans, @tagName(reader.method), reader.threads,
+        });
+        const refs = try a.alloc(u64, g.len * self.nc);
+        defer a.free(refs);
+        for (0..g.len) |tok| {
+            const ids = g.ids[(tok * self.tables.len + layer) * self.nc ..][0..self.nc];
+            for (ids, tok * self.nc..) |id, pos| refs[pos] = (@as(u64, id) << 32) | pos;
+        }
+        std.mem.sort(u64, refs, {}, std.sort.asc(u64));
+        if (reader.method != .off and !half) return self.readFirstTable(table, items, refs, width, reader, stats, started, g.lead_spans);
+        const deadlines = try a.alloc(std.ArrayList(u32), if (half) 2 else n_spans);
+        defer a.free(deadlines);
+        @memset(deadlines, .empty);
+        defer for (deadlines) |*d| d.deinit(a);
+        for (refs, 0..) |ref, i| {
+            if (i > 0 and refs[i - 1] >> 32 == ref >> 32) continue;
+            const first: u32 = @truncate(ref);
+            const span = first / width;
+            const batch = if (half) @intFromBool(span >= g.lead_spans) else span;
+            try deadlines[batch].append(a, @intCast(i));
+            stats.distinct += 1;
+        }
+        // Each read fills all future uses before publishing its first span.
+        for (items, 0..) |*item, k| item.raw = try table.allocRaw(a, @min(width, refs.len - k * width));
+        const cap = if (half) @max(deadlines[0].items.len, deadlines[1].items.len) else @min(width, refs.len);
+        const ids = try a.alloc(u32, cap);
+        defer a.free(ids);
+        const ok = try a.alloc(bool, cap);
+        defer a.free(ok);
+        if (self.trace) stats.prepare_ms = crt.monotonicMs() - started;
+        var published: usize = 0;
+        for (deadlines, 0..) |d, batch| {
+            if (self.stop.load(.acquire)) return error.Canceled;
+            for (d.items, 0..) |first, i| ids[i] = @intCast(refs[first] >> 32);
+            const n = d.items.len;
+            // Prompt misses stay local to the grid so they cannot evict decode rows.
+            const t0 = if (self.trace) crt.monotonicMs() else 0;
+            const u = try table.readSorted(a, ids[0..n], stats.threads, .{
+                .ok = ok[0..n], .hits = &stats.hits, .pooled = half or (g.first and layer == 0), .method = reader.method, .used = &stats.method,
+                .mapping = if (stats.order == .@"half-map") table.first_mapping else null,
+            });
+            if (self.trace) stats.lookup_ms += crt.monotonicMs() - t0;
+            defer u.deinit(a);
+            for (d.items, ids[0..n], 0..) |first, id, i| {
+                for (refs[first..]) |ref| {
+                    if (ref >> 32 != id) break;
+                    const pos: u32 = @truncate(ref);
+                    const dst = &items[pos / width];
+                    if (!ok[i]) {
+                        dst.bad_row = true;
+                        continue;
+                    }
+                    table.copyRow(dst.raw.?, pos % width, u, i);
+                }
+            }
+            const end = if (!half) batch + 1 else if (batch == 0) g.lead_spans else items.len;
+            for (items[published..end]) |*item| item.state.store(if (item.bad_row) failed else done, .release);
+            published = end;
+            if (end == g.lead_spans and self.trace) stats.lead_ready_ms = crt.monotonicMs();
+            if (half and batch == 0) stats.lead_distinct = n;
+        }
+    }
+
+    /// One dispatch per table. Publish in forward order so layer 1 can consume a span while the next is copied.
+    fn readFirstTable(self: *Prefetch, t: *const Table, items: []Item, refs: []const u64, width: usize, reader: eg_read.Options, stats: *Stats, started: i64, lead_spans: usize) !void {
+        const a = self.gpa;
+        const ids = try a.alloc(u32, refs.len);
+        defer a.free(ids);
+        const slots = try a.alloc(u32, refs.len);
+        defer a.free(slots);
+        var n: usize = 0;
+        for (refs) |ref| {
+            const id: u32 = @intCast(ref >> 32);
+            if (n == 0 or ids[n - 1] != id) {
+                ids[n] = id;
+                n += 1;
+            }
+            slots[@as(u32, @truncate(ref))] = @intCast(n - 1);
+        }
+        stats.distinct = n;
+        const ok = try a.alloc(bool, n);
+        defer a.free(ok);
+        if (self.stop.load(.acquire)) return error.Canceled;
+        const t0 = if (self.trace) crt.monotonicMs() else 0;
+        if (self.trace) stats.prepare_ms = t0 - started;
+        const u = try t.readSorted(a, ids[0..n], reader.threads, .{
+            .ok = ok, .hits = &stats.hits, .pooled = true, .method = reader.method, .used = &stats.method,
+        });
+        defer u.deinit(a);
+        if (self.trace) stats.lookup_ms = crt.monotonicMs() - t0;
+        for (items, 0..) |*item, k| {
+            if (self.stop.load(.acquire)) return error.Canceled;
+            const span_slots = slots[k * width .. @min((k + 1) * width, refs.len)];
+            const raw = try t.allocRaw(a, span_slots.len);
+            item.raw = raw;
+            for (span_slots, 0..) |slot, i| {
+                if (!ok[slot]) {
+                    item.bad_row = true;
+                    break;
+                }
+                t.copyRow(raw, i, u, slot);
+            }
+            item.state.store(if (item.bad_row) failed else done, .release);
+            if (k + 1 == lead_spans and self.trace) stats.lead_ready_ms = crt.monotonicMs();
+        }
     }
 
     /// The direct Engram reads: table `layer`'s rows of the whole grid: its ids sorted and made distinct, read once
@@ -938,7 +1321,7 @@ pub const Prefetch = struct {
             }
         }
         // the table on up to `GRID_THREADS` threads.
-        const u = table.readSorted(self.gpa, uniq[0..nu], GRID_THREADS) catch return failTable(g, layer, n_spans);
+        const u = table.readSorted(self.gpa, uniq[0..nu], GRID_THREADS, null) catch return failTable(g, layer, n_spans);
         defer u.deinit(self.gpa);
         for (0..n_spans) |k| {
             const lo = k * self.span;
@@ -951,18 +1334,15 @@ pub const Prefetch = struct {
         edec.keep(table.fd, table.wlen, table.slen, if (table.mode == .affine) table.slen else 0, uniq[0..nu], u.w, u.s, u.b);
     }
     fn failTable(g: *Grid, layer: usize, n_spans: usize) void {
-        for (0..n_spans) |k| g.items[layer * n_spans + k].state.store(failed, .release);
+        for (g.items[layer * n_spans ..][0..n_spans]) |*item| {
+            if (item.state.load(.acquire) == pending) item.state.store(failed, .release);
+        }
     }
     /// The rows of `ids` (each one of `uniq`, sorted) copied out of `u` (`uniq`'s rows in order): a new `Raw` the
     /// caller frees, laid out as `Table.read` lays out `ids`'s.
     fn spanRows(gpa: std.mem.Allocator, table: *const Table, uniq: []const u32, u: Table.Raw, ids: []const u32) !Table.Raw {
-        const n = ids.len;
-        const w = try gpa.alignedAlloc(u8, .@"4", n * table.wlen);
-        errdefer gpa.free(w);
-        const sc = try gpa.alignedAlloc(u8, .@"4", n * table.slen);
-        errdefer gpa.free(sc);
-        const bi = try gpa.alignedAlloc(u8, .@"4", if (table.mode == .affine) n * table.slen else 0);
-        errdefer gpa.free(bi);
+        const raw = try table.allocRaw(gpa, ids.len);
+        errdefer raw.deinit(gpa);
         for (ids, 0..) |id, i| {
             var lo: usize = 0;
             var hi: usize = uniq.len;
@@ -971,24 +1351,34 @@ pub const Prefetch = struct {
                 if (uniq[mid] < id) lo = mid + 1 else hi = mid;
             }
             if (lo == uniq.len or uniq[lo] != id) return error.EngramRead;
-            @memcpy(w[i * table.wlen ..][0..table.wlen], u.w[lo * table.wlen ..][0..table.wlen]);
-            @memcpy(sc[i * table.slen ..][0..table.slen], u.s[lo * table.slen ..][0..table.slen]);
-            if (bi.len > 0) @memcpy(bi[i * table.slen ..][0..table.slen], u.b[lo * table.slen ..][0..table.slen]);
+            table.copyRow(raw, i, u, lo);
         }
-        return .{ .w = w, .s = sc, .b = bi };
+        return raw;
     }
-    fn readSpan(self: *Prefetch, g: *const Grid, table: *const Table, layer: usize, k: usize) !Table.Raw {
+    fn readSpan(self: *Prefetch, g: *const Grid, table: *const Table, layer: usize, k: usize, hits: ?*usize) !Table.Raw {
         const lo = k * self.span;
         const hi = @min(g.len, lo + self.span);
         const mine = try self.gpa.alloc(u32, (hi - lo) * self.nc);
         defer self.gpa.free(mine);
         for (lo..hi) |t| @memcpy(mine[(t - lo) * self.nc ..][0..self.nc], g.ids[(t * self.tables.len + layer) * self.nc ..][0..self.nc]);
-        return table.read(self.gpa, mine);
+        return table.readCounted(self.gpa, mine, hits);
     }
 
-    /// Does a grid start at `at` and cover `len` tokens?
+    /// Does a grid start at `at` and cover `len` tokens? A position check only: `matches` decides what is handed over.
     pub fn covers(self: *const Prefetch, at: usize, len: usize) bool {
-        for (self.grids) |g| if (g.at == at and g.len >= len) return true;
+        for (self.grids) |*g| if (g.at == at and g.len >= len) return true;
+        return false;
+    }
+
+    /// Does the grid `take` reads at `at` begin with `rows` (`Hash.rows` of a chunk) in spans of `span`, and no more
+    /// than a span wider? Then each span hands over the rows a read of `rows` would; a position alone can carry another
+    /// history's ids.
+    pub fn matches(self: *const Prefetch, at: usize, rows: []const u32, span: usize) bool {
+        if (self.span != span) return false;
+        for (self.grids) |*g| if (g.at == at) {
+            const per_token = if (g.len == 0) 0 else g.ids.len / g.len;
+            return g.ids.len >= rows.len and g.ids.len - rows.len <= span * per_token and std.mem.eql(u32, g.ids[0..rows.len], rows);
+        };
         return false;
     }
 
@@ -999,20 +1389,50 @@ pub const Prefetch = struct {
             if (item.state.load(.acquire) == pending) {
                 const t0 = crt.monotonicMs();
                 while (item.state.load(.acquire) == pending) std.Thread.yield() catch {};
-                self.waited_ms += crt.monotonicMs() - t0;
+                const wait = crt.monotonicMs() - t0;
+                self.waited_ms += wait;
+                if (self.trace) g.stats[layer].wait_ms += wait;
             }
+            if (item.state.load(.acquire) == failed) return error.EngramRead;
             const raw = item.raw orelse return error.EngramRead;
             item.raw = null;
+            if (self.trace) g.stats[layer].taken += 1;
             return raw;
         };
         return error.EngramRead;
+    }
+
+    fn distinctRows(self: *const Prefetch, g: *const Grid, layer: usize) !usize {
+        var seen = std.AutoHashMap(u32, void).init(self.gpa);
+        defer seen.deinit();
+        for (0..g.len) |tok| {
+            for (g.ids[(tok * self.tables.len + layer) * self.nc ..][0..self.nc]) |id| try seen.put(id, {});
+        }
+        return seen.count();
+    }
+
+    fn report(self: *const Prefetch, g: *const Grid) void {
+        for (g.stats[0..self.tables.len], 0..) |st, layer| {
+            const ms = st.read_ms orelse continue;
+            const distinct = if (self.grid_reader) st.distinct else self.distinctRows(g, layer) catch continue;
+            log.info("[dsv41-engram-trace] rank={d} pos={d} rows={d} table={d} grid={d} refs={d} distinct={d} lru_hits={d} read_ms={d} take_wait_ms={d} taken={d}/{d} resident_scale_bytes={d} reader={s} worker_limit={d} ready_ms={d} prepare_ms={d} lookup_ms={d} order={s} lead_spans={d} lead_distinct={d} lead_ready_ms={d}\n", .{
+                g.prompt_rank.?, g.at, g.len, layer, @intFromBool(self.grid_reader), g.len * self.nc,
+                distinct, st.hits, ms, st.wait_ms, st.taken, g.items.len / self.tables.len, self.tables[layer].scales.len, @tagName(st.method),
+                if (st.threads > 0) st.threads else if (self.tables[layer].direct) @as(usize, GRID_THREADS) else PAR_THREADS,
+                st.finished_ms - self.read_t0_ms.load(.acquire), st.prepare_ms, st.lookup_ms, @tagName(st.order),
+                g.lead_spans, st.lead_distinct, if (st.lead_ready_ms != 0) st.lead_ready_ms - self.read_t0_ms.load(.acquire) else 0,
+            });
+        }
     }
 
     /// Stops the thread, frees what was never taken and the prefetch itself.
     pub fn finish(self: *Prefetch) void {
         self.stop.store(true, .release);
         if (self.thread) |t| t.join();
-        for (self.grids) |g| freeGrid(self.gpa, g);
+        for (self.grids) |*g| {
+            if (self.trace) self.report(g);
+            freeGrid(self.gpa, g.*);
+        }
         self.gpa.free(self.grids);
         self.gpa.free(self.tables);
         self.gpa.destroy(self);
@@ -1176,6 +1596,42 @@ test "dsv41 engram: a dead token (an image span's) makes every n-gram across it 
     try testing.expectEqualSlices(u32, want[0..48], got[0..48]);
 }
 
+test "dsv41 engram: a read-ahead matches only the ids hashed from its own history, not its position and tokens alone" {
+    const cfg = releaseConfig();
+    const h = try Hash.init(&cfg, 2);
+    const nc = h.cols();
+    const chunk = [_]u32{ 77, 5, 1024 };
+    var mine: [3 * 2 * 24]u32 = undefined;
+    h.rows(&.{ 3, 99091, 2 }, &chunk, &mine);
+    var other: [3 * 2 * 24]u32 = undefined;
+    h.rows(&.{ 3, 41, 9 }, &chunk, &other);
+    // Read ahead at 3 from the first history; a chunk of the same tokens at 3 after another history.
+    const pf = try Prefetch.start(testing.allocator, &.{}, &.{.{ .at = 3, .len = 3, .ids = &mine }}, nc, 2);
+    defer pf.finish();
+    try testing.expect(pf.covers(3, 3));
+    try testing.expect(!pf.matches(3, &other, 2));
+    try testing.expect(pf.matches(3, &mine, 2));
+    // A narrower chunk adopts the grid's first rows; another position or span partition does not.
+    try testing.expect(pf.matches(3, mine[0 .. 2 * 2 * nc], 2));
+    try testing.expect(!pf.matches(4, &mine, 2));
+    try testing.expect(!pf.matches(3, &mine, 4));
+}
+
+test "dsv41 engram: a chunk adopts a read-ahead at most one span wider than itself" {
+    const cfg = releaseConfig();
+    const h = try Hash.init(&cfg, 2);
+    const nc = h.cols();
+    var ids: [3 * 2 * 24]u32 = undefined;
+    h.rows(&.{ 3, 99091, 2 }, &.{ 77, 5, 1024 }, &ids);
+    // A grid of three tokens in spans of one.
+    const pf = try Prefetch.start(testing.allocator, &.{}, &.{.{ .at = 3, .len = 3, .ids = &ids }}, nc, 1);
+    defer pf.finish();
+    try testing.expect(pf.matches(3, &ids, 1));
+    try testing.expect(pf.matches(3, ids[0 .. 2 * 2 * nc], 1));
+    // One token would wait behind the reads of two spans it never takes.
+    try testing.expect(!pf.matches(3, ids[0 .. 2 * nc], 1));
+}
+
 /// An MLX pack's layer-1 table in one shard: 4 rows, head_dim 64, 8-bit g32
 /// (weight [4, 16] U32, scales/biases [4, 2] BF16 = 288 bytes); `prefix` nests
 /// its names (oMLX's packs: `language_model.`).
@@ -1205,7 +1661,7 @@ test "dsv41 engram: a table nested under language_model. (oMLX's packs) opens li
 }
 
 /// oMLX's lossless layout: 4 rows of head_dim 64 as raw e4m3 codes (1.0) with row r's first scale 2^r, its second 0.5.
-fn writeRawFp8Fixture(io: std.Io, dir: std.Io.Dir) !void {
+pub fn writeRawFp8Fixture(io: std.Io, dir: std.Io.Dir) !void {
     return writeRawFp8FixtureAt(io, dir, "engram/model-00002-of-00002.safetensors");
 }
 
@@ -1392,6 +1848,38 @@ test "dsv41 engram: rows asked of the kernel ahead read as a plain gather does; 
         try testing.expectEqual(@as(f32, @floatFromInt(@as(u32, 1) << @intCast(id))), v[i * 64]);
         try testing.expectEqual(@as(f32, 0.5), v[i * 64 + 63]);
     }
+}
+
+test "dsv41 engram: the page cache's hold on a table's rows is counted without reading them" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const wlen = 256;
+    const rows: u64 = 1 << 18;
+    // The first 64 KiB is written, so the cache holds its pages. The rest of the file is a hole nothing has read.
+    var head: [64 << 10]u8 = undefined;
+    @memset(&head, 0x38);
+    try td.dir.writeFile(io, .{ .sub_path = "codes", .data = &head });
+    const f = try td.dir.openFile(io, "codes", .{ .mode = .read_write });
+    defer f.close(io);
+    try testing.expectEqual(@as(c_int, 0), std.c.ftruncate(f.handle, @intCast(rows * wlen)));
+    var t: Table = .{ .fd = f.handle, .rows = rows, .head_dim = wlen, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = 0, .w_stride = wlen, .wlen = wlen, .s_off = rows * wlen, .s_stride = 1, .slen = 1 };
+    const written = [_]u32{ 0, 1, 63, 64, 255 };
+    const hole = [_]u32{ 1 << 17, (1 << 17) + 5000, (1 << 18) - 1 };
+    // A Linux guest's view of a host directory (virtiofs) keeps no page cache the kernel reports.
+    if (!builtin.os.tag.isDarwin() and t.cached(&written) == 0) return error.SkipZigTest;
+    try testing.expectEqual(@as(?usize, written.len), t.cached(&written));
+    try testing.expectEqual(@as(?usize, 0), t.cached(&hole));
+    try testing.expectEqual(@as(?usize, written.len), t.cached(&(written ++ hole)));
+    // An id past the table is not held.
+    try testing.expectEqual(@as(?usize, 0), t.cached(&.{1 << 18}));
+    // Records of 264 bytes: rows 15 and 62 lie across a 4 KiB and a 16 KiB page, both written. Row 248 ends in the hole.
+    const records: Table = .{ .fd = f.handle, .rows = 1 << 17, .head_dim = wlen, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = 0, .w_stride = 264, .wlen = wlen, .s_off = wlen, .s_stride = 264, .slen = 8 };
+    try testing.expectEqual(@as(?usize, 2), records.cached(&.{ 15, 62, 248 }));
+    // A table read past the cache holds none of its rows.
+    t.direct = true;
+    try testing.expectEqual(@as(?usize, 0), t.cached(&written));
 }
 
 test "dsv41 engram: a read split over threads lands every row where one thread puts it, and still refuses a bad id" {
@@ -1632,4 +2120,513 @@ test "dsv41 engram: 11-bit LSD radix sort matches std.mem.sort across edge cases
         std.mem.sort(u64, want64, {}, std.sort.asc(u64));
         try testing.expectEqualSlices(u64, want64, got64);
     }
+}
+
+test "dsv41 engram grid reader hands over the span reader's bytes on both tables, including a cached short read" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 521;
+    const wlen = 32;
+    const stride = wlen + 1;
+    var disk: [rows * stride]u8 = undefined;
+    for (&disk, 0..) |*b, i| b.* = @truncate(i * 19 + i / 13);
+    try td.dir.writeFile(io, .{ .sub_path = "split", .data = &disk });
+    try td.dir.writeFile(io, .{ .sub_path = "records", .data = &disk });
+    const split = try td.dir.openFile(io, "split", .{});
+    defer split.close(io);
+    const records = try td.dir.openFile(io, "records", .{ .mode = .read_write });
+    defer records.close(io);
+    const mb = edec.ps().lru_mb;
+    edec.ps().lru_mb = 1;
+    defer edec.ps().lru_mb = mb;
+    defer edec.forget(records.handle);
+    var tables = [_]Table{
+        .{ .fd = split.handle, .rows = rows, .head_dim = wlen, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = 0, .w_stride = wlen, .wlen = wlen, .s_off = rows * wlen, .s_stride = 1, .slen = 1 },
+        .{ .fd = records.handle, .rows = rows, .head_dim = wlen, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = 0, .w_stride = stride, .wlen = wlen, .s_off = wlen, .s_stride = stride, .slen = 1 },
+    };
+    tables[1].readDirect();
+    defer edir.unregister(records.handle);
+    const ts = [_]*const Table{ &tables[0], &tables[1] };
+    const width = rows;
+    const len = 2 * width + 5;
+    var ids: [len * ts.len]u32 = undefined;
+    for (0..len) |i| {
+        ids[i * 2] = @intCast((3 * i + 1) % rows);
+        ids[i * 2 + 1] = @intCast((rows - 1 + 7 * i) % rows);
+    }
+    ids[width * 2] = rows;
+    const specs = [_]Prefetch.Spec{.{ .at = 17, .len = len, .ids = &ids, .first = true, .prompt_rank = 1 }};
+    const trace = env.override(.MLX_SERVE_DIAG, "dsv41-engram-trace");
+    defer trace.restore();
+    const old = blk: {
+        const off = env.override(.MLX_SERVE_DSV41_ENGRAM_GRID, "0");
+        defer off.restore();
+        break :blk try Prefetch.start(a, &ts, &specs, 1, width);
+    };
+    defer old.finish();
+    old.thread.?.join();
+    old.thread = null;
+
+    // Only the LRU can supply the last record after truncation. All other misses still come from disk.
+    edec.forget(records.handle);
+    const last = disk[(rows - 1) * stride ..];
+    edec.keep(records.handle, wlen, 1, 0, &.{rows - 1}, last[0..wlen], last[wlen..], &.{});
+    try records.setLength(io, disk.len - 1);
+    const on = env.override(.MLX_SERVE_DSV41_ENGRAM_GRID, "1");
+    defer on.restore();
+    const pf = try Prefetch.start(a, &ts, &specs, 1, width);
+    defer pf.finish();
+    for (0..ts.len) |layer| for (0..3) |k| {
+        if (layer == 0 and k == 1) {
+            try testing.expectError(error.EngramRead, old.take(17, layer, k));
+            try testing.expectError(error.EngramRead, pf.take(17, layer, k));
+            continue;
+        }
+        const want = try old.take(17, layer, k);
+        defer want.deinit(a);
+        const got = try pf.take(17, layer, k);
+        defer got.deinit(a);
+        try testing.expectEqualSlices(u8, want.w, got.w);
+        try testing.expectEqualSlices(u8, want.s, got.s);
+        try testing.expectEqualSlices(u8, want.b, got.b);
+    };
+    for ([_]*Prefetch{ old, pf }) |reader| {
+        const stats = &reader.grids[0].stats;
+        try testing.expectEqual(@as(usize, 2), stats[0].taken);
+        try testing.expectEqual(@as(usize, 3), stats[1].taken);
+        try testing.expectEqual(reader.waited_ms, stats[0].wait_ms + stats[1].wait_ms);
+    }
+    try testing.expectEqual(@as(usize, rows + 1), pf.grids[0].stats[0].distinct);
+    try testing.expectEqual(@as(usize, rows), pf.grids[0].stats[1].distinct);
+    try testing.expectEqual(@as(usize, 0), pf.grids[0].stats[0].hits);
+    try testing.expectEqual(@as(usize, 1), pf.grids[0].stats[1].hits);
+    try testing.expectEqual(@as(u64, 1), edec.size().rows);
+}
+
+test "dsv41 engram grid reader preserves affine biases and packed IQ4_NL rows" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var data: [4 * 20]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @intCast(i);
+    try td.dir.writeFile(io, .{ .sub_path = "table", .data = &data });
+    const on = env.override(.MLX_SERVE_DSV41_ENGRAM_GRID, "1");
+    defer on.restore();
+    const mb = edec.ps().lru_mb;
+    edec.ps().lru_mb = 1;
+    defer edec.ps().lru_mb = mb;
+    for ([_]QuantMode{ .affine, .gguf }) |mode| {
+        const file = try td.dir.openFile(io, "table", .{});
+        const wlen: usize = if (mode == .affine) 16 else 18;
+        const slen: usize = if (mode == .affine) 2 else 0;
+        var t: Table = .{
+            .fd = file.handle, .rows = 4, .head_dim = 32, .mode = mode, .bits = 4, .group_size = 32,
+            .w_off = 0, .w_stride = wlen, .wlen = wlen, .s_off = 4 * wlen, .s_stride = slen, .slen = slen, .b_off = 4 * (wlen + slen),
+        };
+        defer t.close();
+        t.readDirect();
+        const ids = [_]u32{ 2, 0, 0, 1, 2, 3, 2, 3, 0, 1 };
+        const pf = try Prefetch.start(a, &.{&t}, &.{.{ .at = 0, .len = 5, .ids = &ids, .prompt_rank = 0 }}, 2, 2);
+        defer pf.finish();
+        for (0..3) |k| {
+            const got = try pf.take(0, 0, k);
+            defer got.deinit(a);
+            const mine = ids[k * 4 .. @min(ids.len, (k + 1) * 4)];
+            try testing.expectEqual(mine.len * slen, got.s.len);
+            try testing.expectEqual(mine.len * slen, got.b.len);
+            for (mine, 0..) |id, j| {
+                try testing.expectEqualSlices(u8, data[id * wlen ..][0..wlen], got.w[j * wlen ..][0..wlen]);
+                try testing.expectEqualSlices(u8, data[t.s_off + id * slen ..][0..slen], got.s[j * slen ..][0..slen]);
+                try testing.expectEqualSlices(u8, data[t.b_off + id * slen ..][0..slen], got.b[j * slen ..][0..slen]);
+            }
+        }
+    }
+}
+
+test "dsv41 engram resident scales give both prompt tables the file reader's bytes after removing the file scales" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 71;
+    const wlen = 64;
+    const slen = 2;
+    var tables: [2]Table = undefined;
+    var opened: usize = 0;
+    defer for (tables[0..opened]) |*t| t.close();
+    for (&tables, [_][]const u8{ "first", "second" }, 0..) |*t, name, layer| {
+        var data: [1 + rows * (wlen + slen)]u8 = undefined;
+        for (&data, 0..) |*b, i| b.* = @truncate(i * 19 + layer * 43);
+        try td.dir.writeFile(io, .{ .sub_path = name, .data = &data });
+        const f = try td.dir.openFile(io, name, .{ .mode = .read_write });
+        t.* = .{
+            .fd = f.handle, .rows = rows, .head_dim = wlen, .mode = .mxfp8, .bits = 8, .group_size = 32,
+            .w_off = 1, .w_stride = wlen, .wlen = wlen, .s_off = 1 + rows * wlen, .s_stride = slen, .slen = slen,
+        };
+        opened += 1;
+    }
+    const width = 64;
+    const len = 2 * width + 3;
+    var ids: [len * 2]u32 = undefined;
+    for (0..len) |i| {
+        ids[2 * i] = @intCast((3 * i + 6) % rows);
+        ids[2 * i + 1] = @intCast((5 * i + 2) % rows);
+    }
+    ids[2 * width] = rows;
+    const ts = [_]*const Table{ &tables[0], &tables[1] };
+    const specs = [_]Prefetch.Spec{.{ .at = 0, .len = len, .ids = &ids, .prompt_rank = 0 }};
+    const grid = env.override(.MLX_SERVE_DSV41_ENGRAM_GRID, "1");
+    defer grid.restore();
+    const old = try Prefetch.start(a, &ts, &specs, 1, width);
+    defer old.finish();
+    old.thread.?.join();
+    old.thread = null;
+
+    for (&tables) |*t| {
+        try t.keepScales();
+        const f: std.Io.File = .{ .handle = t.fd, .flags = .{ .nonblocking = false } };
+        try f.setLength(io, t.s_off);
+        try t.keepScales();
+    }
+    const pf = try Prefetch.start(a, &ts, &specs, 1, width);
+    defer pf.finish();
+    for (0..ts.len) |layer| for (0..3) |k| {
+        if (layer == 0 and k == 1) {
+            try testing.expectError(error.EngramRead, old.take(0, layer, k));
+            try testing.expectError(error.EngramRead, pf.take(0, layer, k));
+            continue;
+        }
+        const want = try old.take(0, layer, k);
+        defer want.deinit(a);
+        const got = try pf.take(0, layer, k);
+        defer got.deinit(a);
+        try testing.expectEqualSlices(u8, want.w, got.w);
+        try testing.expectEqualSlices(u8, want.s, got.s);
+    };
+}
+
+test "dsv41 engram resident scales install only a complete split tensor" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try td.dir.writeFile(testing.io, .{ .sub_path = "short", .data = "01234" });
+    const f = try td.dir.openFile(testing.io, "short", .{});
+    var t = Table.mxfp8Records(f.handle, 4, 64, 0);
+    defer t.close();
+    try testing.expectEqual(0, t.scaleBytes());
+    t.s_stride = t.slen;
+    t.s_off = 1;
+    t.w_stride = t.wlen;
+    try testing.expectEqual(8, t.scaleBytes());
+    try testing.expectError(error.EngramRead, t.keepScales());
+    try testing.expectEqual(0, t.scales.len);
+    for ([_]QuantMode{ .affine, .gguf }) |mode| {
+        t.mode = mode;
+        try testing.expectEqual(0, t.scaleBytes());
+    }
+
+    const GiB: u64 = 1 << 30;
+    try testing.expect(scaleCopyFits(6 * GiB, 38 * GiB, 256 * GiB));
+    try testing.expect(!scaleCopyFits(6 * GiB, 38 * GiB - 1, 256 * GiB));
+    try testing.expect(!scaleCopyFits(6 * GiB, 0, 256 * GiB));
+    try testing.expect(!scaleCopyFits(6 * GiB, 38 * GiB, 0));
+}
+
+test "dsv41 engram resident scales dequantize to the same Metal words as a gather" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRawFp8Fixture(testing.io, td.dir);
+    var buf: [512]u8 = undefined;
+    var t = try Table.open(a, buf[0..try td.dir.realPath(testing.io, &buf)], 0, 1, 4, 64);
+    defer t.close();
+    const ids = [_]u32{ 3, 1, 0, 3, 2 };
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const want = try t.gather(a, &ids, s);
+    defer _ = mlx.mlx_array_free(want);
+    try mlx.check(mlx.mlx_array_eval(want));
+    edec.forget(t.fd);
+    try t.keepScales();
+    const grid = env.override(.MLX_SERVE_DSV41_ENGRAM_GRID, "1");
+    defer grid.restore();
+    const pf = try Prefetch.start(a, &.{&t}, &.{.{ .at = 0, .len = ids.len, .ids = &ids, .prompt_rank = 0 }}, 1, ids.len);
+    defer pf.finish();
+    const raw = try pf.take(0, 0, 0);
+    defer raw.deinit(a);
+    const got = try t.dequant(raw, ids.len, s);
+    defer _ = mlx.mlx_array_free(got);
+    try mlx.check(mlx.mlx_array_eval(got));
+    const n = ids.len * t.head_dim;
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(mlx.mlx_array_data_float32(want).?[0..n]), std.mem.sliceAsBytes(mlx.mlx_array_data_float32(got).?[0..n]));
+}
+
+test "dsv41 engram pack bench reads the same 8192 prompt tokens twice" {
+    const dir = env.span(.DSV41_BENCH_ENGRAM) orelse return error.SkipZigTest;
+    const mode = env.span(.MLX_SERVE_DSV41_ENGRAM_RESIDENT_SCALES) orelse return error.SelectResidentScalesArm;
+    const resident = std.mem.eql(u8, mode, "1");
+    if (!resident and !std.mem.eql(u8, mode, "0")) return error.SelectResidentScalesArm;
+    const a = testing.allocator;
+    const cfg = releaseConfig();
+    const hash = try Hash.init(&cfg, 2);
+    var tables: [2]Table = undefined;
+    var opened: usize = 0;
+    defer for (tables[0..opened]) |*t| t.close();
+    for (&tables, 0..) |*t, k| {
+        t.* = try Table.open(a, dir, k, cfg.dsv41_engram_layers[k], cfg.dsv41_engram_rows[k], 256);
+        opened += 1;
+        if (t.scaleBytes() == 0) return error.ExpectedSplitMxfp8Table;
+        t.openCodes();
+    }
+    const start = crt.monotonicMs();
+    if (resident) for (&tables) |*t| try t.keepScales();
+    std.debug.print("resident_scale_bytes={d} scale_load_ms={d}\n", .{ tables[0].scales.len + tables[1].scales.len, crt.monotonicMs() - start });
+    const len = 8192;
+    const span = 256;
+    var prng = std.Random.DefaultPrng.init(41);
+    var tokens: [len]u32 = undefined;
+    for (&tokens) |*t| t.* = prng.random().uintLessThan(u32, cfg.dsv41_engram_compressed_vocab);
+    const ids = try a.alloc(u32, len * tables.len * hash.cols());
+    defer a.free(ids);
+    hash.rows(&.{}, &tokens, ids);
+    const grid = env.override(.MLX_SERVE_DSV41_ENGRAM_GRID, "1");
+    defer grid.restore();
+    for ([_][]const u8{ "first", "repeat" }) |pass| {
+        const t0 = crt.monotonicMs();
+        const pf = try Prefetch.start(a, &.{ &tables[0], &tables[1] }, &.{.{ .at = 0, .len = len, .ids = ids, .prompt_rank = 0 }}, hash.cols(), span);
+        defer pf.finish();
+        for (0..tables.len) |layer| for (0..len / span) |k| (try pf.take(0, layer, k)).deinit(a);
+        std.debug.print("pass={s} grid_ms={d}\n", .{ pass, crt.monotonicMs() - t0 });
+    }
+}
+
+test "dsv41 EG2 first grid returns identical span bytes for every reader" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 911;
+    var bytes: [17 + rows * 66]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @truncate(i * 19 + i / 13);
+    try td.dir.writeFile(testing.io, .{ .sub_path = "table", .data = &bytes });
+    const f = try td.dir.openFile(testing.io, "table", .{});
+    var split = Table{ .fd = f.handle, .rows = rows, .head_dim = 64, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = 17, .w_stride = 64, .wlen = 64, .s_off = 17 + rows * 64, .s_stride = 2, .slen = 2 };
+    defer split.close();
+    try split.keepScales();
+    const f2 = try td.dir.openFile(testing.io, "table", .{});
+    var records = Table.mxfp8Records(f2.handle, rows, 64, 17);
+    defer records.close();
+    const f3 = try td.dir.openFile(testing.io, "table", .{});
+    var affine = Table{ .fd = f3.handle, .rows = rows, .head_dim = 64, .mode = .affine, .bits = 4, .group_size = 32, .w_off = 17, .w_stride = 32, .wlen = 32, .s_off = 17 + rows * 32, .s_stride = 4, .slen = 4, .b_off = 17 + rows * 36 };
+    defer affine.close();
+    const f4 = try td.dir.openFile(testing.io, "table", .{});
+    var iq = Table{ .fd = f4.handle, .rows = rows, .head_dim = 64, .mode = .gguf, .bits = 4, .group_size = 32, .w_off = 17, .w_stride = 36, .wlen = 36, .s_off = 0, .s_stride = 0, .slen = 0 };
+    defer iq.close();
+    const layers = [_]*const Table{ &split, &records, &affine, &iq };
+    // Some guest filesystems expose no page residency, even for freshly written files.
+    if (!builtin.os.tag.isDarwin() and (split.cached(&.{0}) orelse 0) == 0) return error.SkipZigTest;
+    const tokens = 1031;
+    const span = 128;
+    var ids: [tokens * layers.len]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i * 43 + i / 7) % rows);
+    ids[129 * layers.len] = rows;
+    const grid = env.override(.MLX_SERVE_DSV41_ENGRAM_GRID, "1");
+    defer grid.restore();
+    for ([_][:0]const u8{ "layer/1", "mmap/8", "willneed/8", "pages/8" }) |arm| {
+        const setting = env.override(.MLX_SERVE_DSV41_EG_READ, arm);
+        defer setting.restore();
+        const pf = try Prefetch.start(a, &layers, &.{
+            .{ .at = 0, .len = tokens, .ids = &ids, .prompt_rank = 1, .first = true },
+            .{ .at = tokens, .len = 1, .ids = ids[0..layers.len], .prompt_rank = 1 },
+        }, 1, span);
+        defer pf.finish();
+        for (layers, 0..) |t, l| {
+            for (0..(tokens + span - 1) / span) |k| {
+                if (l == 0 and k == 1) {
+                    try testing.expectError(error.EngramRead, pf.take(0, l, k));
+                    continue;
+                }
+                const raw = try pf.take(0, l, k);
+                defer raw.deinit(a);
+                const start = k * span;
+                for (start..@min(tokens, start + span), 0..) |token, j| {
+                    const id = ids[layers.len * token + l];
+                    try testing.expectEqualSlices(u8, bytes[t.w_off + id * t.w_stride ..][0..t.wlen], raw.w[j * t.wlen ..][0..t.wlen]);
+                    try testing.expectEqualSlices(u8, bytes[t.s_off + id * t.s_stride ..][0..t.slen], raw.s[j * t.slen ..][0..t.slen]);
+                    if (t.mode == .affine) try testing.expectEqualSlices(u8, bytes[t.b_off + id * t.s_stride ..][0..t.slen], raw.b[j * t.slen ..][0..t.slen]);
+                }
+            }
+            try testing.expectEqual(eg_read.Options.parse(arm).method, pf.grids[0].stats[l].method);
+        }
+        for (0..layers.len) |l| {
+            (try pf.take(tokens, l, 0)).deinit(a);
+            try testing.expectEqual(eg_read.Method.off, pf.grids[1].stats[l].method);
+        }
+    }
+}
+
+test "dsv41 EG3 releases the first warm spans with exact rows and leaves later tables on their reader" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var bytes: [128][33]u8 = undefined;
+    for (&bytes, 0..) |*row, i| @memset(row, @intCast(i));
+    try td.dir.writeFile(testing.io, .{ .sub_path = "rows", .data = std.mem.asBytes(&bytes) });
+    const f = try td.dir.openFile(testing.io, "rows", .{});
+    var t = Table.mxfp8Records(f.handle, bytes.len, 32, 0);
+    defer t.close();
+    if (!builtin.os.tag.isDarwin() and (t.cached(&.{0}) orelse 0) == 0) return error.SkipZigTest;
+    for ([_]ReadOrder{ .half, .@"half-map", .@"half-map" }, 0..) |variant, i| {
+        if (i == 2) t.mapFirstCodes();
+        const order = env.override(.MLX_SERVE_DSV41_EG_ORDER, @tagName(variant));
+        defer order.restore();
+        const reader = env.override(.MLX_SERVE_DSV41_EG_READ, "off");
+        defer reader.restore();
+        const grid = env.override(.MLX_SERVE_DSV41_ENGRAM_GRID, "1");
+        defer grid.restore();
+        const span = 8;
+        var ids: [39 * 2]u32 = undefined;
+        for (&ids, 0..) |*id, pos| id.* = @intCast(pos % 23);
+        ids[11 * 2] = bytes.len;
+        const pf = try Prefetch.start(a, &.{ &t, &t }, &.{
+            .{ .at = 0, .len = 39, .ids = &ids, .prompt_rank = 1 },
+            .{ .at = 39, .len = 16, .ids = ids[0..32], .prompt_rank = 1 },
+        }, 1, span);
+        defer pf.finish();
+        for (0..2) |layer| for (0..5) |k| {
+            if (layer == 0 and k == 1) {
+                try testing.expectError(error.EngramRead, pf.take(0, layer, k));
+                continue;
+            }
+            const raw = try pf.take(0, layer, k);
+            defer raw.deinit(a);
+            for (k * span..@min((k + 1) * span, 39), 0..) |tok, j| {
+                const row = bytes[ids[2 * tok + layer]];
+                try testing.expectEqualSlices(u8, row[0..32], raw.w[j * 32 ..][0..32]);
+                try testing.expectEqual(row[32], raw.s[j]);
+            }
+        };
+        pf.thread.?.join();
+        pf.thread = null;
+        const st = pf.grids[0].stats[0];
+        try testing.expectEqual(@as(eg_read.Method, if (i == 2) .mmap else .layer), st.method);
+        try testing.expectEqual(if (i == 1) .half else variant, st.order);
+        try testing.expectEqual(8, st.lead_distinct);
+        try testing.expectEqual(24, st.distinct);
+        try testing.expectEqual(eg_read.Method.off, pf.grids[0].stats[1].method);
+        try testing.expectEqual(eg_read.Method.off, pf.grids[1].stats[0].method);
+    }
+}
+
+test "dsv41 EG warm: a first grid read through the descriptor leaves its first-table rows touched through the kept mapping" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var bytes: [128][33]u8 = undefined;
+    for (&bytes, 0..) |*row, i| @memset(row, @intCast(i));
+    try td.dir.writeFile(testing.io, .{ .sub_path = "rows", .data = std.mem.asBytes(&bytes) });
+    const f = try td.dir.openFile(testing.io, "rows", .{});
+    var t = Table.mxfp8Records(f.handle, bytes.len, 32, 0);
+    defer t.close();
+    // The mapped reader takes the first table only where the kernel reports its pages cached.
+    const mapped_reader = builtin.os.tag.isDarwin() or (t.cached(&.{0}) orelse 0) != 0;
+    t.mapFirstCodes();
+    try testing.expect(t.first_mapping != null);
+    const reader = env.override(.MLX_SERVE_DSV41_EG_READ, "off");
+    defer reader.restore();
+    const grid = env.override(.MLX_SERVE_DSV41_ENGRAM_GRID, "1");
+    defer grid.restore();
+    const span = 8;
+    var ids: [39 * 2]u32 = undefined;
+    for (&ids, 0..) |*id, pos| id.* = @intCast(pos % 23);
+    ids[11 * 2] = bytes.len;
+    // The switch, the read order, the reader it gives the first table, and the rows touched through the mapping: the
+    // first grid's 38 valid ones behind a descriptor read, none behind a read through the mapping or with the switch off.
+    const Case = struct { warm: ?[*:0]const u8, order: [*:0]const u8, method: eg_read.Method, warmed: usize };
+    for ([_]Case{
+        .{ .warm = null, .order = "off", .method = .off, .warmed = 0 },
+        .{ .warm = "1", .order = "off", .method = .off, .warmed = 38 },
+        .{ .warm = "1", .order = "half-map", .method = .mmap, .warmed = 0 },
+    }) |c| {
+        if (c.method == .mmap and !mapped_reader) continue;
+        const warm = env.override(.MLX_SERVE_DSV41_EG_WARM, c.warm);
+        defer warm.restore();
+        const order = env.override(.MLX_SERVE_DSV41_EG_ORDER, c.order);
+        defer order.restore();
+        const pf = try Prefetch.start(a, &.{ &t, &t }, &.{
+            .{ .at = 0, .len = 39, .ids = &ids, .prompt_rank = 1 },
+            .{ .at = 39, .len = 16, .ids = ids[0..32], .prompt_rank = 1 },
+        }, 1, span);
+        defer pf.finish();
+        // The rows handed over are the file's with the switch on or off.
+        for (0..2) |layer| for (0..5) |k| {
+            if (layer == 0 and k == 1) {
+                try testing.expectError(error.EngramRead, pf.take(0, layer, k));
+                continue;
+            }
+            const raw = try pf.take(0, layer, k);
+            defer raw.deinit(a);
+            for (k * span..@min((k + 1) * span, 39), 0..) |tok, j| {
+                const row = bytes[ids[2 * tok + layer]];
+                try testing.expectEqualSlices(u8, row[0..32], raw.w[j * 32 ..][0..32]);
+                try testing.expectEqual(row[32], raw.s[j]);
+            }
+        };
+        pf.thread.?.join();
+        pf.thread = null;
+        try testing.expectEqual(c.method, pf.grids[0].stats[0].method);
+        try testing.expectEqual(c.warmed, pf.grids[0].stats[0].warmed);
+        // Only the first grid's first table: a later chunk never reads through the mapping.
+        try testing.expectEqual(@as(usize, 0), pf.grids[0].stats[1].warmed);
+        try testing.expectEqual(@as(usize, 0), pf.grids[1].stats[0].warmed);
+    }
+}
+
+test "dsv41 EG2 a cold first table keeps the admission reader" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const f = try td.dir.createFile(testing.io, "cold", .{ .read = true });
+    const rows = 1 << 18;
+    try f.setLength(testing.io, rows * 32);
+    var t: Table = .{ .fd = f.handle, .rows = rows, .head_dim = 32, .mode = .gguf, .bits = 4, .group_size = 32, .w_off = 0, .w_stride = 32, .wlen = 32, .s_off = 0, .s_stride = 0, .slen = 0 };
+    defer t.close();
+    const order = env.override(.MLX_SERVE_DSV41_EG_ORDER, "half-map");
+    defer order.restore();
+    t.mapFirstCodes();
+    var ids: [64]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i * (rows / ids.len));
+    const grid = env.override(.MLX_SERVE_DSV41_ENGRAM_GRID, "1");
+    defer grid.restore();
+    const arm = env.override(.MLX_SERVE_DSV41_EG_READ, "mmap/8");
+    defer arm.restore();
+    const pf = try Prefetch.start(a, &.{&t}, &.{.{ .at = 0, .len = ids.len, .ids = &ids, .first = true, .prompt_rank = 0 }}, 1, 16);
+    defer pf.finish();
+    const zero: [16 * 32]u8 = @splat(0);
+    for (0..4) |k| {
+        const raw = try pf.take(0, 0, k);
+        defer raw.deinit(a);
+        try testing.expectEqualSlices(u8, &zero, raw.w);
+    }
+    try testing.expectEqual(eg_read.Method.off, pf.grids[0].stats[0].method);
+    try testing.expectEqual(ReadOrder.off, pf.grids[0].stats[0].order);
+}
+
+test "dsv41 EG2 real prompt reader bench" {
+    try @import("prompt/engram_read_bench.zig").run(false);
+}
+
+test "dsv41 EG3 real prompt first half reader bench" {
+    try @import("prompt/engram_read_bench.zig").run(true);
 }

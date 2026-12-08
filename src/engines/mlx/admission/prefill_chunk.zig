@@ -50,9 +50,9 @@ const dsv4PrefillMemoryNeeded = @import("../../../plugins/deepseek_v4/bill.zig")
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const PREFILL_RUNTIME_FLOOR_BYTES = @import("bills.zig").PREFILL_RUNTIME_FLOOR_BYTES;
 
-/// DeepSeek-V4.1's prompt pass (`deepseek_v41.prefillBytes`) over the engine's config.
-pub fn dsv41PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, chunk: u64) u64 {
-    return dsv41_mod.prefillBytes(config, config.kvBytesPerToken(), seq, chunk, PREFILL_RUNTIME_FLOOR_BYTES);
+/// DeepSeek-V4.1's prompt pass (`deepseek_v41.prefillBytes`) over the engine's config, its state at `kv_per_token`.
+pub fn dsv41PrefillMemoryNeeded(config: *const model_mod.ModelConfig, kv_per_token: u64, seq: u64, chunk: u64) u64 {
+    return dsv41_mod.prefillBytes(config, kv_per_token, seq, chunk, PREFILL_RUNTIME_FLOOR_BYTES);
 }
 const prefillStreamBytesPerToken = @import("bills.zig").prefillStreamBytesPerToken;
 const prefillDequantWeightBytes = @import("bills.zig").prefillDequantWeightBytes;
@@ -276,7 +276,7 @@ pub fn prefillNeededAtChunk(
     if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return 0;
     // A model that sizes its own prompt passes (`ModelTable.passes`) bills them.
     if (config.passPromptBill(seq, chunk, kv_bits)) |b| return b;
-    if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk);
+    if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, config.kvBytesPerToken(), seq, chunk);
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
@@ -360,7 +360,7 @@ pub fn requestPrefillChunkNow(
 ) u32 {
     const pin: u32 = config.pinned_prefill_chunk;
     const explicit: u32 = explicitPrefillChunk();
-    if (explicit > 0) return @intCast(config.cappedPrefillChunk(explicit));
+    if (explicit > 0) return @intCast(config.cappedPrefillChunk(explicit, true));
     if (!perRequestPrefillChunkEnabled(config)) return pin;
 
     const seq: u64 = @intCast(prompt_len);
@@ -477,7 +477,8 @@ pub fn prefillHeadroomFrom(ceiling: u64, active: u64, staged_host: u64) u64 {
 }
 
 /// Does a widen the pre-tick probe chose still fit after the interleave tick allocated for
-/// co-tenant slots? Same 1.25 bar, same estimator, same live KV.
+/// co-tenant slots? Same 1.25 bar, same estimator, same live KV. Also asked of a width that
+/// follows the streams decoding (`prefillWidthFollowsCompany`) before it widens.
 pub fn adaptivePrefillWidenStillFits(
     config: *const model_mod.ModelConfig,
     kv_bits: u64,
@@ -485,7 +486,7 @@ pub fn adaptivePrefillWidenStillFits(
     want: u32,
     staged_host: u64,
 ) bool {
-    if (!adaptivePrefillChunkEnabled(config)) return false;
+    if (!adaptivePrefillChunkEnabled(config) and !config.prefillWidthFollowsCompany()) return false;
     const headroom = prefillHeadroomNow(config, staged_host);
     const asked: u64 = prefillChunkCost(config, kv_bits, want, pos) *| 5 / 4;
     if (asked <= headroom) return true;
@@ -1611,6 +1612,35 @@ test "prefillHeadroomNow subtracts the SSD writer's staged HOST bytes" {
     try t.expectEqual(@as(u64, 0), prefillHeadroomFrom(120 * GiB, 119 * GiB, 8 * GiB));
 }
 
+test "chunk width: a DeepSeek-V4.1 widen is priced against the live headroom less staged bytes" {
+    const t = std.testing;
+    const cfg: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .legacy = .{ .caps = .{ .prefill_width_follows_company = true } },
+        .dist_shard = .{ .rank = 0, .size = 2 },
+    };
+    const asked = prefillChunkCost(&cfg, 16, 8192, 4096) *| 5 / 4;
+    const room = prefillHeadroomNow(&cfg, 0);
+    if (room < 2 * asked) return error.SkipZigTest;
+    try t.expect(adaptivePrefillWidenStillFits(&cfg, 16, 4096, 8192, 0));
+    // A writer staging what is left refuses it.
+    try t.expect(!adaptivePrefillWidenStillFits(&cfg, 16, 4096, 8192, room));
+}
+
+test "chunk width: a DeepSeek-V4.1 tensor pair's widen deep into a long prompt prices the state rows the chunk adds, not those already live" {
+    const t = std.testing;
+    var cfg = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
+    defer cfg.deinit(t.allocator);
+    // A pair's transient leaves its live state out (`prefillTransientReserveAtKv`); a single Mac's bills it, as main.
+    cfg.dist_shard = .{ .rank = 0, .size = 2 };
+    // The same pack with no state per token: the difference is all the widen prices of the state.
+    var flat = cfg;
+    flat.dsv41_kv_sources = 0;
+    try t.expectEqual(@as(u64, 0), flat.kvBytesPerToken());
+    const pos: u64 = 400_000;
+    try t.expectEqual(8192 * cfg.kvBytesPerToken(), prefillChunkCost(&cfg, 16, 8192, pos) - prefillChunkCost(&flat, 16, 8192, pos));
+}
+
 test "adaptivePrefillWidth: the widen prices the QSA sheet at the LIVE KV, not at one chunk" {
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();
@@ -1844,7 +1874,7 @@ test "prefill chunk: a model's own prompt passes set the pin, the cut and the bi
     // Without the hook: the engine's bill and its 8192-row cap.
     try t.expect(cfg.passPromptBill(4096, 4096, 16) == null);
     try t.expect(cfg.passPrefillChunk(40_000, 100_000) == null);
-    try t.expectEqual(@as(usize, 8192), cfg.cappedPrefillChunk(16_384));
+    try t.expectEqual(@as(usize, 8192), cfg.cappedPrefillChunk(16_384, true));
     cfg.plugin = &binding;
     // The model's bill at every width, here and at admission.
     try t.expectEqual(@as(u64, 4096 * 10 + 4096 * 1000), prefillTransientReserve(&cfg, 16, 4096));
@@ -1855,7 +1885,7 @@ test "prefill chunk: a model's own prompt passes set the pin, the cut and the bi
     try t.expectEqual(@as(u32, 0), cfg.passWidest(999, 1 << 20, 0, 8192));
     // Pinned, it runs past the cap, and a prompt is cut near-equal as the model says.
     cfg.pass_rows = 40_000;
-    try t.expectEqual(@as(usize, 40_000), cfg.cappedPrefillChunk(8192));
+    try t.expectEqual(@as(usize, 40_000), cfg.cappedPrefillChunk(8192, false));
     try t.expectEqual(@as(?usize, 33_334), cfg.passPrefillChunk(40_000, 100_000));
     try t.expect(cfg.passPrefillChunk(0, 100_000) == null);
     // A table from before the field plans nothing and bills nothing of its own.

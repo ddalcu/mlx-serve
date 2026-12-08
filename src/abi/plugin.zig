@@ -162,7 +162,12 @@ pub const Caps = packed struct(u64) {
     /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
     /// host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device.
     folds_prompt_tail: bool = false,
-    _: u28 = 0,
+    /// On a tensor pair: re-pick the prefill chunk width at every chunk boundary (`prefill_interleave.companyWidth`).
+    /// Set it when each chunk reads all experts, so narrow chunks cost almost as much as wide ones.
+    prefill_width_follows_company: bool = false,
+    /// On a tensor pair: successive prompt chunks reuse the same MLX allocation sizes, so the pool stays between them.
+    prefill_keep_pool: bool = false,
+    _: u26 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1475,9 +1480,16 @@ test "abi plugin: caps fit one word with the generic defaults" {
 // runs its chunks and the tail span), and no bit after it is a cap.
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "prefill_width_follows_company"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
     try testing.expect(older.lora and !older.folds_prompt_tail);
+}
+
+test "abi plugin: an older plugin's caps word ends at folds_prompt_tail, and reads the prefill width and pool caps unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "prefill_width_follows_company") + 1, @bitOffsetOf(Caps, "prefill_keep_pool"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "prefill_keep_pool") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "prefill_width_follows_company")) - 1);
+    try testing.expect(older.folds_prompt_tail and !older.prefill_width_follows_company and !older.prefill_keep_pool);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

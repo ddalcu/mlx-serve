@@ -2349,6 +2349,10 @@ const GqmmNax = struct {
     esc: u32 = 0,
     escv: [2][]f64 = .{ &.{}, &.{} },
     weighted: bool = false,
+    /// The pair's `f32` epilogue (`gqn.Act`): SwiGLU and weight in f32 on the rounded products, one rounding.
+    f32_act: bool = false,
+    /// A mapped launch's fragments run whole once each holds a row (`gqn.CanaryKey.whole`).
+    whole: bool = false,
     banks: [2]Bank,
     shape: Shape = undefined,
     m: usize = 0,
@@ -2417,6 +2421,8 @@ const GqmmNax = struct {
             g.int("EPI", if (self.kind == .paired) 1 + self.limit else 0);
             g.int("ESC", @as(c_int, @intCast(self.esc)));
             g.flag("WEIGHTED", self.weighted);
+            g.flag("F32ACT", self.f32_act);
+            g.flag("WHOLE", self.whole);
         }
         return g;
     }
@@ -2537,7 +2543,8 @@ const GqmmNax = struct {
     }
 
     /// The bf16 product, or for the pair MLX's SwiGLU on the two rounded products (each first times its expert's
-    /// scale, rounded again, then clamped under a limit), optionally weighted on the rounded activation.
+    /// scale, rounded again, then clamped under a limit), optionally weighted on the rounded activation; the `f32`
+    /// epilogue rounds none of its steps.
     fn epilogue(self: *const GqmmNax, dv: []const f64, want: []f64) void {
         if (self.kind != .paired) return @memcpy(want, dv[0..want.len]);
         const cnt = want.len;
@@ -2551,6 +2558,12 @@ const GqmmNax = struct {
             if (self.limit > 0) {
                 g = clampNaN(g, -std.math.inf(f64), lim);
                 u = clampNaN(u, -lim, lim);
+            }
+            if (self.f32_act) {
+                const sig = 1 / (1 + @exp(@abs(g)));
+                const silu = g * (if (g < 0) sig else 1 - sig) * u;
+                y.* = if (self.weighted) silu * self.row_wt[i / self.shape.n] else silu;
+                continue;
             }
             const act = host.rt(.bfloat16, g * self.table[spec.toBf16(@floatCast(g))]) * u;
             y.* = if (self.weighted) host.rt(.bfloat16, act) * self.row_wt[i / self.shape.n] else act;
@@ -2611,6 +2624,16 @@ const GqmmNax = struct {
         const ids = self.rig.ins.items[0].view;
         if (self.escv[0].len > 0) gate = try g.mul(gate, try g.reshape(try g.take(self.args[12], ids, 0), &.{ -1, 1, 1 }));
         if (self.escv[1].len > 0) up = try g.mul(up, try g.reshape(try g.take(self.args[13], ids, 0), &.{ -1, 1, 1 }));
+        if (self.f32_act) {
+            const g32 = try g.astype(gate, .float32);
+            const u32_ = try g.astype(up, .float32);
+            const swi = if (self.limit > 0)
+                try g.adopt(try activations.clampedSwiGLU(s, g32, u32_, @floatFromInt(self.limit)))
+            else
+                try g.mul(try g.mul(g32, try g.sigmoid(g32)), u32_);
+            const yw = if (self.weighted) try g.mul(swi, try g.reshape(self.args[14], &.{ @intCast(self.m), 1, 1 })) else swi;
+            return self.rig.bytesOf(&.{try g.astype(yw, .bfloat16)});
+        }
         const swi = if (self.limit > 0)
             try g.adopt(try activations.clampedSwiGLU(s, gate, up, @floatFromInt(self.limit)))
         else
@@ -2630,10 +2653,24 @@ const GqmmNax = struct {
         const up_bias = if (self.mx()) none else x[6];
         const bits = self.banks[0].aff.bits;
         const group: u32 = @intCast(self.banks[0].aff.gs);
+        // The f32 epilogue is the fused-bank entries' (gate rows, then up rows, an expert).
+        var fused: [3]mlx.mlx_array = @splat(none);
+        defer for (fused) |f| if (f.ctx != null) {
+            _ = mlx.mlx_array_free(f);
+        };
+        if (self.f32_act) for (&fused, [_][2]mlx.mlx_array{ .{ x[1], x[4] }, .{ x[2], x[5] }, .{ bias, up_bias } }) |*o, pair| {
+            if (pair[0].ctx == null) continue;
+            const v = mlx.mlx_vector_array_new_data(&pair, 2);
+            defer _ = mlx.mlx_vector_array_free(v);
+            o.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(o, v, 1, s));
+        };
         const y = switch (self.kind) {
             .mm => try gqn.sortedGather(x[0], x[1], x[2], bias, ids, bits, group, self.mx(), true, s),
-            .mapped => try gqn.sortedGatherMapped(x[0], x[11], x[1], x[2], bias, ids, bits, group, self.mx(), true, s),
-            .paired => if (self.weighted)
+            .mapped => try gqn.sortedGatherMappedWithTiles(x[0], x[11], x[1], x[2], bias, ids, null, self.whole, bits, group, self.mx(), true, false, s),
+            .paired => if (self.f32_act)
+                try gqn.sortedGateUpFusedWithTiles(x[0], x[11], fused[0], fused[1], fused[2], ids, null, self.whole, x[10], if (self.weighted) x[14] else null, self.limit, .f32, bits, group, self.mx(), true, s)
+            else if (self.weighted)
                 try gqn.sortedGateUpWeighted(x[0], x[11], x[1], x[2], bias, x[4], x[5], up_bias, ids, x[10], x[14], self.limit, bits, group, self.mx(), true, s)
             else try gqn.sortedGateUpScaled(x[0], x[11], x[1], x[2], bias, x[4], x[5], up_bias, ids, x[10], self.limit, .{
                 .gate = if (self.escv[0].len > 0) x[12] else null,
@@ -2669,6 +2706,10 @@ fn registerNax(set: *kc.Set) !void {
     // Mapped rows are tokens (four routed rows each): the plain plans' first two, then the paired plans: db 64,
     // seg 96 x 128 with 32 groups (K under 1024), seg 128 x 128 with the pad (K 1024).
     try set.add(GqmmNax, .init(a, .mapped, .affine, 4, 64, 32), .{ .name = "gather_qmm_nax mapped bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = "take (the row map) -> " ++ gather, .served = &.{ .{ .rows = 256, .n = 128, .k = 256 }, .{ .rows = 1024, .n = 128, .k = 512 } } }, null);
+    // DeepSeek-V4.1 tensor pair's mapped launches run whole fragments (`WHOLE`).
+    var whole = GqmmNax.init(a, .mapped, .affine, 4, 64, 32);
+    whole.whole = true;
+    try set.add(GqmmNax, whole, .{ .name = "gather_qmm_nax mapped bf16 (4-bit g64, whole fragments)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = "take (the row map) -> " ++ gather, .served = &.{ .{ .rows = 256, .n = 128, .k = 256 }, .{ .rows = 1024, .n = 128, .k = 512 } } }, null);
     const paired: []const Shape = &.{ .{ .rows = 512, .n = 128, .k = 512 }, .{ .rows = 960, .n = 128, .k = 512 }, .{ .rows = 1024, .n = 128, .k = 1024 } };
     const chain = "take (the row map) -> " ++ gather ++ " for gate and up -> sigmoid -> multiply -> multiply";
     try set.add(GqmmNax, .init(a, .paired, .affine, 4, 64, 32), .{ .name = "gather_qmm_nax paired bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = chain, .served = paired }, null);
@@ -2696,6 +2737,14 @@ fn registerNax(set: *kc.Set) !void {
     both.esc = 3;
     both.limit = 7;
     try set.add(GqmmNax, both, .{ .name = "gather_qmm_nax paired bf16 (NVFP4, gate and up scales, limit 7)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = "take (the row map) -> " ++ gather ++ " for gate and up -> take (the scales) -> multiply -> clampedSwiGLU", .served = paired[0..1] }, null);
+    // The f32 epilogue as DeepSeek-V4.1's MXFP4 banks take it: limit 10, weighted.
+    const f32_chain = "take (the row map) -> " ++ gather ++ " for gate and up -> astype f32 -> clampedSwiGLU -> weight multiply -> astype bf16";
+    var f4 = GqmmNax.init(a, .paired, .mxfp4, 4, 32, 32);
+    f4.limit = 10;
+    f4.weighted = true;
+    f4.f32_act = true;
+    f4.whole = true;
+    try set.add(GqmmNax, f4, .{ .name = "gather_qmm_nax paired weighted bf16 (MXFP4, limit 10, f32 activation)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = f32_chain, .served = paired }, null);
 }
 
 // ── the stream-read microbenchmark ──
@@ -3139,7 +3188,7 @@ test "kernel contract moe: each verify launch is its wrapper's bytes, the prefil
 test "kernel contract moe: the NAX scan chained into each NAX gather launch is the wrapper's bytes" {
     if (mlx.noGpuBackend() or !device_mod.naxAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const Case = struct { kind: NaxKind, f: Fmt = .affine, bits: u32 = 4, gs: usize = 64, shape: Shape };
+    const Case = struct { kind: NaxKind, f: Fmt = .affine, bits: u32 = 4, gs: usize = 64, shape: Shape, limit: u32 = 0, weighted: bool = false, f32_act: bool = false };
     const cases = [_]Case{
         .{ .kind = .mm, .shape = .{ .rows = 1024, .n = 128, .k = 256 } },
         .{ .kind = .mm, .shape = .{ .rows = 2048, .n = 96, .k = 256 } },
@@ -3147,10 +3196,14 @@ test "kernel contract moe: the NAX scan chained into each NAX gather launch is t
         .{ .kind = .mapped, .shape = .{ .rows = 1024, .n = 128, .k = 512 } },
         .{ .kind = .paired, .shape = .{ .rows = 960, .n = 128, .k = 512 } },
         .{ .kind = .paired, .f = .mxfp4, .gs = 32, .shape = .{ .rows = 1024, .n = 128, .k = 1024 } },
+        .{ .kind = .paired, .f = .mxfp4, .gs = 32, .shape = .{ .rows = 1024, .n = 128, .k = 1024 }, .limit = 10, .weighted = true, .f32_act = true },
     };
     for (cases) |c| {
         var t = GqmmNax.init(a, c.kind, c.f, c.bits, c.gs, 32);
         defer t.deinit();
+        t.limit = c.limit;
+        t.weighted = c.weighted;
+        t.f32_act = c.f32_act;
         try std.testing.expect(try t.prepare(c.shape, .random, 7));
         const scan = NaxScan.init(a, 32);
         const bm: usize = @intCast(t.planAt(c.shape).bm);

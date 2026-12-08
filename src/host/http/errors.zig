@@ -39,6 +39,7 @@ pub fn slotFailure(slot: *Stream) anyerror {
     }
     if (slot.errorIsMemory()) return error.GenerationOutOfMemory;
     if (slot.errorNameIs("DistWorkerLeft")) return error.DistWorkerLeft;
+    if (slot.errorNameIs("DistLinkBroken")) return error.DistLinkBroken;
     return error.GenerationFailed;
 }
 
@@ -145,6 +146,14 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .openai_type = "server_error",
             .anthropic_type = "overloaded_error",
             .message = "the cluster's worker Mac left during this request; the server restarts to pair again",
+        },
+        // A tensor send failed part-way: the group stays broken until every Mac restarts.
+        error.DistLinkBroken => .{
+            .status_line = "503 Service Unavailable",
+            .code = 503,
+            .openai_type = "server_error",
+            .anthropic_type = "overloaded_error",
+            .message = dist_link_broken_message,
         },
         error.Shutdown => .{
             .status_line = "503 Service Unavailable",
@@ -322,6 +331,7 @@ pub fn extractJsonField(body: []const u8, field: []const u8) ?[]const u8 {
     return null;
 }
 
+pub const dist_link_broken_message = "The link to this model's other Macs broke. Restart mlx-serve on every Mac in its group, then retry.";
 pub const gpu_context_lost_message =
     "The GPU context was lost (a CUDA kernel faulted, or Metal stopped taking this process's work after GPU errors) and every GPU call now fails. Restart the server; the server log names the first error.";
 
@@ -379,6 +389,7 @@ pub fn sendEnsureLoadedError(allocator: std.mem.Allocator, stream: *Conn, sched:
         error.LoadFailed => try sendLoadFailedResponse(allocator, stream, sched, id),
         error.Shutdown => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "shutting_down", "Server is shutting down", 503),
         error.DistWorkerNotJoined => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "worker_not_joined", "This model is served with a second Mac that has not joined: start `mlx-serve worker` there, then retry", 503),
+        error.DistLinkBroken => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "dist_link_broken", dist_link_broken_message, 503),
         error.GpuContextLost => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "gpu_context_lost", gpu_context_lost_message, 503),
         error.GpuTimeout => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "gpu_timeout", gpu_timeout_load_message, 503),
         // Other errors (CPU-side preload failures like FileNotFound on a
@@ -786,4 +797,28 @@ test "shutdown maps to a 503 anthropic overloaded_error" {
     const body = try buildAnthropicStreamError(t.allocator, w);
     defer t.allocator.free(body);
     try t.expectEqualStrings("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Server is shutting down\"}}", body);
+}
+
+test "a tensor link that broke mid-request is the restart 503 on the slot path, streamed or not" {
+    const t = std.testing;
+    const a = t.allocator;
+    const slot = try Stream.create(a, t.io);
+    defer slot.release();
+    slot.markError("DistLinkBroken");
+    const err = slotFailure(slot);
+    try t.expectEqual(error.DistLinkBroken, err);
+    var buf: [320]u8 = undefined;
+    const w = mapGenerationError(err, &buf);
+    try t.expectEqual(@as(u32, 503), w.code);
+    try t.expectEqualStrings("503 Service Unavailable", w.status_line);
+    try t.expectEqualStrings(dist_link_broken_message, w.message);
+
+    const body = try buildErrorResponseBody(a, w.openai_type, w.message, w.code, w.reason);
+    defer a.free(body);
+    try t.expect(std.mem.indexOf(u8, body, "\"code\":503") != null);
+    try t.expect(std.mem.indexOf(u8, body, dist_link_broken_message) != null);
+    const sse = try buildOpenAiStreamError(a, w);
+    defer a.free(sse);
+    try t.expect(std.mem.indexOf(u8, sse, "\"code\":503") != null);
+    try t.expect(std.mem.indexOf(u8, sse, dist_link_broken_message) != null);
 }

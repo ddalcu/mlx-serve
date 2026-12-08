@@ -15,6 +15,7 @@ const specTickMode = @import("spec/wiring.zig").specTickMode;
 const plugin_settle = @import("plugin/settle.zig");
 const plugin_driver = @import("plugin/driver.zig");
 const Transformer = @import("transformer.zig").Transformer;
+const holdsPool = @import("generate/init.zig").holdsPool;
 
 fn releasesPluginSlotAtFinish(xfm: *const Transformer) bool {
     return xfm.ownsModuleDecodeState() or plugin_driver.nativeDrafter(xfm) != null;
@@ -224,6 +225,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
         if (slot.prefix_cache) |p| p else null;
     const stream_opt: ?mlx.mlx_stream =
         if (slot.model.transformer) |x| x.s else null;
+    const holds_pool = if (slot.model.transformer) |x| holdsPool(&x.config) else false;
     // Record per-request metrics while slot fields are still live (before
     // markFinished broadcasts — the conn thread may complete()+free the slot
     // immediately after). Off the per-token path; a null sink (metrics off) is
@@ -247,7 +249,8 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
     // MLX parks freed buffers in a size-keyed pool rather than releasing them —
     // so without this a short turn hands everything it stranded to the next one
     // and the process footprint ratchets across a session (issue #110).
-    if (finishReturnsPool(sch)) _ = mlx.mlx_clear_cache();
+    // A held pool (`holdsPool`) stays for the next prompt.
+    if (finishReturnsPool(sch) and !holds_pool) _ = mlx.mlx_clear_cache();
 }
 
 /// The last finisher returns the pool: company still decoding would re-allocate it on its next tick.

@@ -24,9 +24,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   equivalence tests and the `DSV41_DEC_UBENCH` meters.
 - `prompt/`: the wide prompt layers' exact rewrites (each file's header names its change and gain): the gather's
   kernels (`attn_core`, `q_tail`, `scratch_attn` regions and ring), the hc and router fusions (`hc_fuse`, `gate_gemm`),
-  span grouping (`idx_group`), buffers kept or reused (`transient_keep`, `scratch_x1` on `scratch`),
-  Engram's direct read (`engram_direct`), the embedding pread and a plugin bank's own pieces (`wide_early`, `woa_rows`,
-  `flash_attn`: the lossy flash kernel, default on beside a plugin bank only).
+  span grouping (`idx_group`), a chunk's lead and half cut (`chunk_plan`), buffers kept or reused (`transient_keep`,
+  `scratch_x1` on `scratch`), Engram's direct read (`engram_direct`), the embedding pread and a plugin bank's own
+  pieces (`wide_early`, `woa_rows`, `flash_attn`: the lossy flash kernel, default on beside a plugin bank only).
 - `spec/markov.zig`: DSpark's Markov chain in B + 1 launches; `decode/engram_decode.zig` the Engram LRU,
   `decode/gemv_twin.zig` the batched GEMV twin of MLX's M=1 words.
 - `decode/moe_fp4.zig`: the MoE's two launches over mxfp4 routed experts (the Lossless pack), rows 1..6, built only
@@ -36,6 +36,11 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   hands off through its fences (`mlx/backend/metal/fence.cpp`): the GPU dispatches `input_coherent` and `fence_update`
   before the sum and spins in the one-thread `fence_wait` kernel until the CPU finishes it, so the collective's wait
   counts as GPU busy time. `DSV41_DEC_UBENCH` also times that hand-off without the network (decode.zig).
+- A collective takes its rows in its own evaluation (`seqGatherStart`, `seqSumCross`, `halfHop`), so the CPU stream
+  waits for them in MLX's fence. Rows an earlier evaluation committed make it wait on that evaluation's shared event,
+  and MLX orders a `fence_wait` spin behind earlier passes, not behind an event's signal: the GPU can then spin for
+  the stream that waits for it. Guard: `dsv41 fence race: no collective of a split prompt chunk takes rows an
+  evaluation had committed` (fixture.zig, `Loop`).
 - GGUF expert banks (`--mlx-gguf`, ISTA's GSQ-RCO sets) decode up to `region_rows` through `ffnDecodeGguf`
   (`moe_gu_gguf` + `moe_dn_gguf`, built per ggml type by `gguf.pluginKernel`) and prefill on the matrix units
   (`gguf.gatherNaxSwiGLU`), a K-quant bank a 32-weight slice at a time (`deq_<type>_s`); Q3_K decodes `routed`.
@@ -77,6 +82,15 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   ranks' caches are equal (`tpStream`), so the SSD tier writes rank 0's and a disk import sends its tensors (`tpLoad`).
 - Under `tp` rank 0 alone holds the vision tower: a chunk's image rows ride with its step (`tp_step` `images`), the
   worker splices them at offset 0, so a rank's splice must depend only on the chunk's own rows (`chunkImageRows`).
+- Under `tp` a switch that changes which collectives a rank issues, or their shapes, is rank 0's alone (`TpPlan`: the
+  sum mode, `idx_split`, `out_run`): the load plan's word carries it and a worker never reads its own environment for
+  it, or the ranks pair different collectives and wait on each other for good.
+- Under `tp` rank 0 alone decides a prompt chunk's passes (`canEncodeChunk`, `leadRows`, `cedTail`): its step header
+  carries `Want.encode`, whether the chunk replays its decoder tail (flag bit 6) and the width its read-ahead expects
+  next; the worker runs exactly those whatever its own CED settings, or the ranks' sums part.
+- A chunk reads the next one's Engram rows ahead from its state's armed prompt (`Armed`, by gen, freed in `tpFree`;
+  no other state's step takes or drops it) and adopts a grid only if it holds the chunk's own ids (`Prefetch.matches`).
+  Under `tp` rank 0 sends it with the gen before the state's step (`tpPrompt`); a worker hashes with rank 0's `vision`.
 - Thinking default ON; effort vocabulary `dsv41`; DSML tools on OUR byte-pinned template.
 - Metal only: a CPU host stream loads on this thread's GPU stream; no GPU = refused by name.
 
@@ -125,11 +139,25 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - A cut restore is as far from a cold prompt as another prefill chunk width is, never bit-equal past one window: its
   proof is the state (`proof_test`: a whole-prefix replay is the cold state bit for bit, the global rows are the
   snapshot's own), its quality a live pair of answers with logprobs.
+- On a tensor pair a prompt's chunk width is re-asked at every boundary (`Caps.prefill_width_follows_company`,
+  `companyWidth`): the decode share's width only while another stream decodes, the billed width once none does. Under
+  `tp` the worker runs rank 0's chunks.
+- A tensor pair's prompt levers default on: rank 0's plan (`TpPlan.forLeader(pair)`), each rank's load
+  (`InitOpts.pair_line`, `Dsv41Model.pair_line`), the Engram reads (`edec.ps().pair_line`) and the chunk loop
+  (`dsv41TensorPair`) read each with `env.onOr`, so `0` turns it off. A single Mac keeps main's paths and numerics key.
+- A tensor pair's load raises MLX's pool cap to 16 GiB (`mlx_state.pair_pool_bytes`) unless `MLX_SERVE_CACHE_LIMIT` is
+  set, and puts it back when it unloads; several cables split messages from 4 MB up (`MLX_JACCL_MULTI_WIRE_MIN_BYTES`,
+  alike on both Macs).
 - A prompt chunk of 4096 rows or more that nothing read ahead runs as its first half, then the rest (`extendCold`,
   `leadRows`; the lead is `Want.encode`: no decoder replay, which the rest makes): the drive reads the rest's Engram
   rows behind the lead. The log's `waited ... ms` is the meter.
+- A chunk's cut moves only where the chunk and its parts run the wide expert tiles (`planWhole`, `promptHalfCut`): a
+  MoE call under 3072 rows takes other tiles, which round apart.
 - Construct each MPP cooperative tensor from its owning op; copying one invokes incompatible Metal layout
   interfaces on some SDKs. Fill each operand's independent storage before running the matmul.
+- Joining spans for one linear is exact only for an mxfp8 weight (`piece_join`): its quantized matmul and the dense
+  GEMM sum a row alike at any row count (`dsv41 out run`, `dsv41 out piece`), while MLX runs an affine 4, 6 or 8-bit
+  weight on int8 activations from some row counts (`use_qmm_int_nax`).
 
 ## Streamed packs (`experts.bin`)
 - An `experts.bin` bank is an outside quant plugin's (`openBank`: `outside.Format.openBank`, the `abi.Bank` as the
@@ -154,6 +182,11 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   layers, while the stream opens slot rows for every one.
 - A run takes a heads region only when every span's gather serves (`runGathers`, decided at its first span): a span
   that wrote the region hands back no heads, so a run cannot fall back to the join halfway (unaligned second turns).
+- A tensor rank's 32 heads take the matrix-unit gather (`gatherServes`), whose words per head are a single Mac's
+  64-head launch's, so a pair's logprobs differ from main's pair, which ran them on the f16 core.
+  `MLX_SERVE_DSV41_GATHER32=0` (rank 0's plan, bit 27 set when off, in the numerics key) puts the f16 core back. A
+  prompt that ends under 512 rows past a multiple of 8192 still differs: the cold lead (`leadRows`) puts those rows in a
+  wide expert call, as on a single Mac.
 
 ## Known issues
 - Auxiliary snapshots persist through the disk tensor hooks as exact v10 module records; one-shot serialization
@@ -162,9 +195,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - Without NAX (M4 and older) `attn`, `idx_score` and the `wo_a` / `ffn_in` fusion behind them stay off: decode runs the
   pre-NAX split kernel and the compiled regions. The affine `moe_up` / `moe_down` stay off too (they lose to the
   compiled MoE there); `moe_fp4` is the non-NAX one.
-- Prefill is chunked at 8192 at most (`prefillChunkMax`, an explicit `--prefill-chunk` included), one MoE call per
-  chunk: each chunk still reads every expert bank once (the CED replay runs the decoder layers), so a narrower chunk
-  pays that read twice as often.
+- The prefill ladder stops at 8192. A tensor pair under the sequence split takes an explicit `--prefill-chunk` up to
+  65536 (`prefillChunkAskMax`, halves of up to 32768 rows, `halfMax`), 16384 with `MLX_SERVE_DSV41_HALF_WIDE=0`; its
+  wide chunks need `--prefill-chunk 32768` on rank 0. The plain split joins MoE groups of at most 8192 rows.
 - Past 0.95 x Metal's working set MLX's allocator evicts its buffer cache on every miss (two residency commits per
   allocation): DSpark at 8192 crosses it on a 256 GB Mac at the default `iogpu.wired_limit_mb`; raise it to bench.
 - DSpark on prose falls back to plain (acceptance 1.04/round): correct, prose runs ~54 tok/s.

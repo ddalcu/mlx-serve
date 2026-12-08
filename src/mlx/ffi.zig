@@ -376,6 +376,7 @@ pub extern "c" fn mlx_distributed_group_free(group: mlx_distributed_group) c_int
 pub extern "c" fn mlx_distributed_group_get_rank(res: *c_int, group: mlx_distributed_group) c_int;
 pub extern "c" fn mlx_distributed_group_get_size(res: *c_int, group: mlx_distributed_group) c_int;
 pub extern "c" fn mlx_distributed_all_sum(res: *mlx_array, x: mlx_array, group: mlx_distributed_group, s: mlx_stream) c_int;
+pub extern "c" fn mlx_distributed_sum_scatter(res: *mlx_array, x: mlx_array, group: mlx_distributed_group, s: mlx_stream) c_int;
 pub extern "c" fn mlx_distributed_all_gather(res: *mlx_array, x: mlx_array, group: mlx_distributed_group, s: mlx_stream) c_int;
 pub extern "c" fn mlx_distributed_send(res: *mlx_array, x: mlx_array, dst: c_int, group: mlx_distributed_group, s: mlx_stream) c_int;
 pub extern "c" fn mlx_distributed_recv(res: *mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, src: c_int, group: mlx_distributed_group, s: mlx_stream) c_int;

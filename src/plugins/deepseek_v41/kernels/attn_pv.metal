@@ -1,8 +1,8 @@
 // One threadgroup: query row l, output columns [128 x, 128 x + 128) of all H heads: the probabilities `p` [L, H, NK]
 // against the same keys `attn_qk` read (now as values), 32 keys a step staged in threadgroup memory a step ahead; four
-// simdgroups of H / 4 heads on the tensor units. Absent keys stage as zeros. GROUPED: the last RD channels leave
-// inverse-roped at position meta[6] + l (`rope_tail`'s rotation on the f32 sums) and the heads land as `attnOut`'s
-// grouped projection reads them, [G, L, H / G * D]; else [L, H, D] as summed.
+// simdgroups on the tensor units, each HS heads by 128 / NP of the columns (H = 4 HS / NP). Absent keys stage as zeros.
+// GROUPED: the last RD channels leave inverse-roped at position meta[6] + l (`rope_tail`'s rotation on the f32 sums)
+// and the heads land as `attnOut`'s grouped projection reads them, [G, L, H / G * D]; else [L, H, D] as summed.
 constexpr int KS = 32;
 constexpr int DT = 128;
 threadgroup T Vs[2][KS * DT];
@@ -14,6 +14,9 @@ const int D = meta[5];
 const int NK = W + K;
 const uint lid = thread_index_in_threadgroup;
 const uint sg = simdgroup_index_in_threadgroup;
+// The simdgroup's first head and first column of the tile: NP simdgroups share a head group.
+const int h0 = (NP > 1 ? int(sg) % (4 / NP) : int(sg)) * HS;
+const int n0 = NP > 1 ? int(sg) / (4 / NP) * (DT / NP) : 0;
 const int kk = int(lid >> 2);
 const int part = int(lid & 3);
 uint4 reg[4];
@@ -40,11 +43,11 @@ auto store = [&](int buf) {
   for (int i = 0; i < 4; i++) dst[i] = reg[i];
 };
 constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-    HS, DT, KS, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    HS, DT / NP, KS, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
 mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
 tensor<device PT, dextents<int, 2>, tensor_inline> P((device PT*)(p + size_t(l) * H * NK), dextents<int, 2>(NK, H));
-auto p0 = P.template slice<KS, HS>(0, int(sg) * HS);
-tensor<threadgroup T, dextents<int, 2>, tensor_inline> B0(Vs[0], dextents<int, 2>(DT, KS));
+auto p0 = P.template slice<KS, HS>(0, h0);
+tensor<threadgroup T, dextents<int, 2>, tensor_inline> B0(Vs[0] + n0, dextents<int, 2>(DT / NP, KS), array<int, 2>({1, DT}));
 auto cT = op.template get_destination_cooperative_tensor<decltype(p0), decltype(B0), float>();
 #pragma clang loop unroll(full)
 for (uint16_t i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
@@ -56,8 +59,8 @@ for (int ks = 0; ks < steps; ks++) {
   const int buf = ks & 1;
   const bool more = ks + 1 < steps;
   if (more) fetch(ks + 1);
-  auto pa = P.template slice<KS, HS>(ks * KS, int(sg) * HS);
-  tensor<threadgroup T, dextents<int, 2>, tensor_inline> Bt(Vs[buf], dextents<int, 2>(DT, KS));
+  auto pa = P.template slice<KS, HS>(ks * KS, h0);
+  tensor<threadgroup T, dextents<int, 2>, tensor_inline> Bt(Vs[buf] + n0, dextents<int, 2>(DT / NP, KS), array<int, 2>({1, DT}));
   op.run(pa, Bt, cT);
   if (more) store(buf ^ 1);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -70,8 +73,8 @@ if (GROUPED) {
 #pragma clang loop unroll(full)
   for (uint16_t i = 0; i < cT.get_capacity(); i += 2) {
     const auto ix = cT.get_multidimensional_index(i);
-    const int d = dt * DT + int(ix[0]);
-    const int h = int(sg) * HS + int(ix[1]);
+    const int d = dt * DT + n0 + int(ix[0]);
+    const int h = h0 + int(ix[1]);
     float a = cT[i], b = cT[i + 1];
     if (d >= head) {
       const float theta = pos * (1.0f / periods[(d - head) / 2]);
@@ -88,6 +91,6 @@ if (GROUPED) {
 #pragma clang loop unroll(full)
   for (uint16_t i = 0; i < cT.get_capacity(); ++i) oT[i] = OT(cT[i]);
   tensor<device OT, dextents<int, 2>, tensor_inline> O((device OT*)(o + size_t(l) * H * D), dextents<int, 2>(D, H));
-  auto oo = O.template slice<DT, HS>(dt * DT, int(sg) * HS);
+  auto oo = O.template slice<DT / NP, HS>(dt * DT + n0, h0);
   oT.store(oo);
 }

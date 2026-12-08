@@ -105,7 +105,7 @@ METAL_FUNC void map_rows(
   }
 }
 
-template <typename T, int EPI, int ESC, bool WEIGHTED = false, typename DTile>
+template <typename T, int EPI, int ESC, bool WEIGHTED = false, bool F32ACT = false, typename DTile>
 METAL_FUNC void store_act(thread DTile& D, device T* y, const int ld,
                           const int rows, const device T* sigtab,
                           const device T* gsc, const device T* usc,
@@ -126,7 +126,9 @@ template <
     int EPI = 0,
     bool MAP = false,
     int ESC = 0,
-    bool WEIGHTED = false>
+    bool WEIGHTED = false,
+    bool F32ACT = false,
+    bool WHOLE = false>
 METAL_FUNC void gather_mapped_seg(
     const device T* x,
     const device uint32_t* rmap,
@@ -197,7 +199,9 @@ METAL_FUNC void gather_mapped_seg(
   const device T* xn = MAP ? x : x + tm * K;
   const threadgroup WT* ws = Ws + tn * BKP;
 
-  dispatch_bool(sgp_sm == kSM, [&](auto kAlignedM) {
+  // WHOLE: a mapped row past the tile reads the tile's last row (map_rows) and is never stored, so both fragments run
+  // whole once each holds a row.
+  dispatch_bool((MAP && WHOLE) ? sgp_sm > 16 : sgp_sm == kSM, [&](auto kAlignedM) {
     for (int k = 0; k < K_it; k++) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (loads) {
@@ -253,7 +257,7 @@ METAL_FUNC void gather_mapped_seg(
 
     if constexpr (kPair) {
       if (sg_active) {
-        store_act<T, EPI, ESC, WEIGHTED>(
+        store_act<T, EPI, ESC, WEIGHTED, F32ACT>(
             Dtile, y + tm * ldy + tn / 2, ldy, int(sgp_sm), sigtab, gsc, usc,
             expert, WEIGHTED ? (row_wt + row_start + tm) : row_wt);
       }
@@ -262,7 +266,7 @@ METAL_FUNC void gather_mapped_seg(
         store_interleaved_softcap<T, WEIGHTED>(
             Dtile, y + tm * ldy + tn / 2, ldy, int(sgp_sm), expert, row_wt, caps);
       }
-    } else if (kAlignedM.value && sgp_sn == kSN) {
+    } else if (sgp_sm == kSM && sgp_sn == kSN) {
       Dtile.store(y + tm * N + tn, N);
     } else if (sg_active) {
       Dtile.store_safe(y + tm * N + tn, N, short2(sgp_sn, sgp_sm));
@@ -270,7 +274,7 @@ METAL_FUNC void gather_mapped_seg(
   });
 }
 
-template <typename T, typename Q, typename G, int EPI = 0, bool MAP = false, int ESC = 0, bool WEIGHTED = false>
+template <typename T, typename Q, typename G, int EPI = 0, bool MAP = false, int ESC = 0, bool WEIGHTED = false, bool F32ACT = false>
 METAL_FUNC void gather_mapped_db(
     const device T* x,
     const device uint32_t* rmap,
@@ -399,7 +403,7 @@ METAL_FUNC void gather_mapped_db(
 
   if constexpr (kPair) {
     if (rows > 0) {
-      store_act<T, EPI, ESC, WEIGHTED>(
+      store_act<T, EPI, ESC, WEIGHTED, F32ACT>(
           D,
           y + size_t(row_start + m0) * half_n + w_col + (kSN / 2) * (sgid % kWN),
           half_n,
@@ -439,11 +443,14 @@ METAL_FUNC void gather_mapped_db(
 // as the split path's multiply does (and the fp4 decode kernel's GSCALE / USCALE). WEIGHTED
 // adds the per-row routing weight `row_wt[r]` on the rounded activation, bit-identical to
 // a separate pass.
-template <typename T, int EPI, int ESC, bool WEIGHTED, typename DTile>
+// F32ACT: the clamp, SwiGLU and weight in f32 on the two rounded products, rounded once
+// (MLX's f32 ops on the two bf16 gathers, cast back at the end); it takes no expert scales.
+template <typename T, int EPI, int ESC, bool WEIGHTED, bool F32ACT, typename DTile>
 METAL_FUNC void store_act(
     thread DTile& D, device T* y, const int ld, const int rows,
     const device T* sigtab, const device T* gsc, const device T* usc,
     const uint expert, const device float* row_wt) {
+  static_assert(!F32ACT || ESC == 0, "the f32 epilogue takes no expert scales");
   T gs = T(1);
   T us = T(1);
   if constexpr ((ESC & 1) != 0) {
@@ -465,6 +472,19 @@ METAL_FUNC void store_act(
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 4; j++) {
           const short e = h * 4 + j;
+          if constexpr (F32ACT) {
+            float g = float(T(D.frag_at(i, 0)[e]));
+            float u = float(T(D.frag_at(i, 1)[e]));
+            if constexpr (EPI > 1) {
+              // MLX's Minimum / Clip keep a NaN, as the bf16 arm's.
+              g = g > float(EPI - 1) ? float(EPI - 1) : g;
+              u = u < float(1 - EPI) ? float(1 - EPI) : u;
+              u = u > float(EPI - 1) ? float(EPI - 1) : u;
+            }
+            const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+            v[j] = T(g * (g < 0.0f ? s : 1.0f - s) * u * wt);
+            continue;
+          }
           T g = T(D.frag_at(i, 0)[e]);
           T u = T(D.frag_at(i, 1)[e]);
           if constexpr ((ESC & 1) != 0) {

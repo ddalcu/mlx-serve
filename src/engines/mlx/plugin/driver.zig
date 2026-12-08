@@ -160,6 +160,7 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
+    if (config.dsv41TensorPair()) w.print("{s}\"tensor_pair\":true", .{if (w.end > 1) "," else ""}) catch unreachable;
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
         switch (st) {
@@ -236,7 +237,7 @@ fn streamRoomDecodeAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64
 }
 
 /// The chunk the engine runs for a `seq`-token prompt (generate/init.zig's, at the prompt's final KV length): an explicit
-/// `--prefill-chunk`, else the default, never past `prefillChunkMax`, narrowed so one layer's score sheet stays within
+/// `--prefill-chunk`, else the default, never past the arch's cap (`cappedPrefillChunk`), narrowed so one layer's score sheet stays within
 /// `PREFILL_SCORES_BUDGET_BYTES` (`boundedPrefillChunk`). A model that forms no score sheet keeps the base chunk.
 fn promptChunkAt(config: *const ModelConfig, seq: u64) u32 {
     return @intCast(config.cappedPrefillChunk(@import("../generate/prefill_chunk.zig").effectivePrefillChunk(
@@ -247,7 +248,7 @@ fn promptChunkAt(config: *const ModelConfig, seq: u64) u32 {
         config.isMoe(),
         config.longCtxGated(),
         config.pinned_prefill_chunk,
-    )));
+    ), @import("../generate.zig").prefillCli().explicit));
 }
 
 /// A streamed plugin's prompt bill for a `seq`-token request at `chunk`: its own term, plus the checkpoints a

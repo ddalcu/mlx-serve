@@ -139,6 +139,13 @@ int dsv41_alloc_alias(mlx_array* out, mlx_array base, uint64_t offset, const int
   }
 }
 
+// Whether an evaluation has taken the array: MLX hands such an array to another stream through its evaluation's event,
+// a lazy one through the fence of the evaluation that takes both.
+int dsv41_array_scheduled(mlx_array a) {
+  if (a.ctx == nullptr) return -1;
+  return mlx_array_get_(a).status() == mx::array::unscheduled ? 0 : 1;
+}
+
 // MLX's command-buffer split: every commit check (CommandEncoder::needs_commit) reads it through mlx::core::config,
 // over the device's default for its architecture.
 int dsv41_command_buffer_limits(int ops, int mb, int* prev_ops, int* prev_mb) {

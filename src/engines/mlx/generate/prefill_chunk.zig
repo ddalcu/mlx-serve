@@ -186,6 +186,11 @@ pub fn effectivePrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, slid
     return boundedPrefillChunk(base, head_dim, n_heads, total_ctx, sliding_band_arch, is_moe, long_ctx_gated);
 }
 
+/// The width a `seq`-token prompt pinned at `pinned` forwards at, the arch's cap included: the width admission bills.
+pub fn promptChunk(config: *const model_mod.ModelConfig, seq: usize, pinned: usize) usize {
+    return config.cappedPrefillChunk(effectivePrefillChunk(config.prefillScoreHeadDim(), config.num_attention_heads, seq, config.has_sliding_window, config.isMoe(), config.longCtxGated(), pinned), generate_mod.prefillCli().explicit);
+}
+
 /// A prefill width under the decode share's cap (0 = no cap).
 pub fn decodeShareCapped(width: usize, cap: usize) usize {
     return if (cap == 0) width else @min(width, cap);
@@ -220,6 +225,14 @@ pub fn tailMergeMax(default_chunk: usize) usize {
 /// flat constant everywhere else (chunk boundaries are not byte-stable).
 pub fn tailMergeMaxFor(default_chunk: usize, adaptive_width: bool) usize {
     return if (adaptive_width) tailMergeMax(default_chunk) else TAIL_MERGE_MAX;
+}
+
+/// `nextChunkEnd`'s `end` for `config`, whose last chunk may absorb a wider tail (`ModelConfig.prefillTailMerge`), and
+/// may stop before a tail that runs as a chunk of its own (`ModelConfig.prefillTailAlone`, `wide_tail.alone`).
+pub fn modelChunkEnd(config: *const model_mod.ModelConfig, pos: usize, prefix_len: usize, chunk: usize, end: usize) usize {
+    const wide_tail = @import("../../../sdk/config/wide_tail.zig");
+    const merged = wide_tail.end(pos, prefix_len, chunk, end, config.prefillTailMerge(pos, chunk));
+    return wide_tail.alone(config.prefillTailAlone(TAIL_MERGE_MAX), pos, prefix_len, merged);
 }
 
 pub fn nextChunkEnd(
@@ -966,6 +979,61 @@ test "boundedPrefillChunk: DeepSeek-V4.1 attends a window plus its index picks, 
     const cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .head_dim = 512, .num_attention_heads = 64 };
     try testing.expectEqual(@as(u32, 0), cfg.prefillScoreHeadDim());
     for ([_]usize{ 16384, 65536, 131_072, 1 << 20 }) |ctx| try testing.expectEqual(@as(usize, 2048), boundedPrefillChunk(2048, cfg.prefillScoreHeadDim(), 64, ctx, false, true, false));
+}
+
+test "modelChunkEnd: a DeepSeek-V4.1 pair under its tail switch stops a wide chunk before a tail that runs alone" {
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .hidden_size = 5120 };
+    cfg.dist_shard = .{ .rank = 0, .size = 2 };
+    const Case = struct { prefix: usize, ends: []const usize };
+    const walk = struct {
+        fn ends(config: *const model_mod.ModelConfig, c: Case) !void {
+            var pos: usize = 0;
+            for (c.ends) |want| {
+                pos = modelChunkEnd(config, pos, c.prefix, 32768, nextChunkEnd(pos, c.prefix, 32768, false, 0, 0, false, false));
+                try testing.expectEqual(want, pos);
+            }
+            try testing.expectEqual(c.prefix, pos);
+        }
+    }.ends;
+    for ([_]bool{ false, true }) |ride| {
+        const ride_env = env.override(.MLX_SERVE_DSV41_TAIL_RIDE, if (ride) "1" else "0");
+        defer ride_env.restore();
+        {
+            const no_tail = env.override(.MLX_SERVE_DSV41_TAIL_WIDE, "0");
+            defer no_tail.restore();
+            // 1000 rows past a multiple of 8192: the 8192-row chunks run them alone, and so does the wide chunk.
+            try walk(&cfg, .{ .prefix = 32768 + 8192 + 1000, .ends = if (ride) &.{ 32768, 40960, 41960 } else &.{ 32768, 41960 } });
+            try walk(&cfg, .{ .prefix = 8192 + 1000, .ends = if (ride) &.{ 8192, 9192 } else &.{9192} });
+            // A tail after a full chunk is a chunk of its own already. One the engine merges and one of 1707 rows stay.
+            try walk(&cfg, .{ .prefix = 32768 + 1000, .ends = &.{ 32768, 33768 } });
+            try walk(&cfg, .{ .prefix = 32768 + 50, .ends = &.{32818} });
+            try walk(&cfg, .{ .prefix = 32768 + 8192 + 1707, .ends = &.{ 32768, 42667 } });
+            // At 8192-row chunks nothing changes.
+            try testing.expectEqual(@as(usize, 8192), modelChunkEnd(&cfg, 0, 9192, 8192, nextChunkEnd(0, 9192, 8192, false, 0, 0, false, false)));
+            try testing.expectEqual(@as(usize, 9192), modelChunkEnd(&cfg, 8192, 9192, 8192, nextChunkEnd(8192, 9192, 8192, false, 0, 0, false, false)));
+        }
+        // A first chunk that absorbs a wide tail stops before the short one too.
+        const seq_env = env.override(.MLX_SERVE_DSV41_SEQ_SPLIT, "1");
+        defer seq_env.restore();
+        const halves_env = env.override(.MLX_SERVE_DSV41_SEQ_HALVES, "1");
+        defer halves_env.restore();
+        const wide_env = env.override(.MLX_SERVE_DSV41_HALF_WIDE, "1");
+        defer wide_env.restore();
+        const tail_env = env.override(.MLX_SERVE_DSV41_TAIL_WIDE, "first");
+        defer tail_env.restore();
+        try walk(&cfg, .{ .prefix = 32768 + 1000, .ends = if (ride) &.{ 32768, 33768 } else &.{33768} });
+        try walk(&cfg, .{ .prefix = 32768 + 8192 + 1000, .ends = if (ride) &.{ 40960, 41960 } else &.{41960} });
+        try walk(&cfg, .{ .prefix = 32768 + 11350, .ends = &.{44118} });
+    }
+    // Unset on a pair: the pair's line, the wide tail and the tail ride both on.
+    const unset = .{ env.override(.MLX_SERVE_DSV41_TAIL_RIDE, null), env.override(.MLX_SERVE_DSV41_TAIL_WIDE, null), env.override(.MLX_SERVE_DSV41_SEQ_SPLIT, null), env.override(.MLX_SERVE_DSV41_SEQ_HALVES, null), env.override(.MLX_SERVE_DSV41_HALF_WIDE, null) };
+    defer inline for (unset) |o| o.restore();
+    try walk(&cfg, .{ .prefix = 32768 + 8192 + 1000, .ends = &.{ 40960, 41960 } });
+    try walk(&cfg, .{ .prefix = 32768 + 1000, .ends = &.{ 32768, 33768 } });
+    try walk(&cfg, .{ .prefix = 32768 + 11350, .ends = &.{44118} });
+    // One Mac: neither.
+    cfg.dist_shard = null;
+    try walk(&cfg, .{ .prefix = 32768 + 8192 + 1000, .ends = &.{ 32768, 41960 } });
 }
 
 test "effectivePrefillChunk: an arch with no prefill score tensor defaults to the wide chunk, still under the pin and an explicit width" {

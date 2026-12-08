@@ -7,3 +7,4 @@ lib/mlx-src patches/mlx-metal-wire-user-buffers.patch
 lib/mlx-src patches/mlx-metal-wide-reserve.patch
 lib/mlx-src patches/mlx-jaccl-wide-rdma.patch
 lib/mlx-src patches/mlx-metal-fp4-block-loader.patch
+lib/mlx-src patches/mlx-jaccl-wire-min.patch

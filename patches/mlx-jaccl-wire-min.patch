@@ -1,0 +1,42 @@
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
+index 4a1ce70..cc9aafe 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
+@@ -262,7 +262,7 @@ void MeshGroup::barrier() {
+ 
+ template <typename Fn>
+ void MeshGroup::split_wires(size_t n_bytes, int64_t total, Fn&& fn) {
+-  int n_wires = n_bytes >= MESH_MULTI_WIRE_MIN_BYTES ? n_wires_ : 1;
++  int n_wires = n_bytes >= mesh_multi_wire_min_bytes() ? n_wires_ : 1;
+   int64_t per_wire = (total + n_wires - 1) / n_wires;
+   dispatch_wires(&pool_, n_wires, [&](int w) {
+     int64_t offset = std::min(total, w * per_wire);
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
+index 545f246..a2bed69 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
+@@ -3,6 +3,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <span>
+@@ -14,7 +15,15 @@
+ constexpr int MESH_MAX_PEERS = 8;
+ constexpr int MESH_PIPELINE = 2;
+ constexpr int64_t MAX_BUFFER_SIZE = FRAME_SIZE * (1 << (BUFFER_SIZES - 1));
+-constexpr size_t MESH_MULTI_WIRE_MIN_BYTES = 512 * 1024;
++// Messages this size and up are split across every cable to a peer. MLX_JACCL_MULTI_WIRE_MIN_BYTES moves the cut
++// (read once): mlx-serve keeps its 2.6 MB prompt span sums on one cable and splits the 84 MB MoE sums.
++inline size_t mesh_multi_wire_min_bytes() {
++  static const size_t v = [] {
++    const char* e = std::getenv("MLX_JACCL_MULTI_WIRE_MIN_BYTES");
++    return e && *e ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) : static_cast<size_t>(512 * 1024);
++  }();
++  return v;
++}
+ constexpr int WIDE_PIPELINE = 2;
+ constexpr size_t WIDE_CHUNK_BYTES = 1920 * 1024;
+ constexpr size_t WIDE_MIN_BYTES = 16 * 1024 * 1024;
