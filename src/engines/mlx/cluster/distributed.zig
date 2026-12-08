@@ -3123,6 +3123,7 @@ fn soakRing(io: std.Io, link: *const Link, max_iters: u64, max_secs: u64, s: mlx
 /// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain]`:
 /// joins the group and measures round trips, N-rank ring hops, ring soak, or all_sum.
 pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
+    preferFastSynch();
     const probe = try parseProbeArgs(args);
     var link = try Link.open(io, probe.cfg);
     defer link.deinit();
@@ -4186,6 +4187,18 @@ test "dist N-rank: chooseSplits partitions layers contiguously with non-empty sp
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(8, 4, &.{ 100, 100, 100, 100 }, null, &buf));
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(48, 4, &.{ 100, 100, 100, 100 }, 10, &buf));
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(48, 4, &.{ 100, 100, 100, 100 }, 40, &buf));
+}
+
+test "dist-probe sets MLX_METAL_FAST_SYNCH=1 unless the user set it" {
+    const ov = env.override(.MLX_METAL_FAST_SYNCH, null);
+    defer ov.restore();
+    // Refused flags end the probe before it opens the link.
+    const bad: []const []const u8 = &.{ "--chain", "--ring", "--rank", "0", "--coordinator", "10.0.0.1:5", "--device", "rdma_en1" };
+    try std.testing.expectError(error.InvalidArgs, cmdProbe(std.testing.io, bad));
+    try std.testing.expectEqualStrings("1", env.span(.MLX_METAL_FAST_SYNCH) orelse "unset");
+    env.set(.MLX_METAL_FAST_SYNCH, "0");
+    try std.testing.expectError(error.InvalidArgs, cmdProbe(std.testing.io, bad));
+    try std.testing.expectEqualStrings("0", env.span(.MLX_METAL_FAST_SYNCH) orelse "unset");
 }
 
 test "dist N-rank: dist-probe ring CLI parsing and plan generation for N = 2..8" {
