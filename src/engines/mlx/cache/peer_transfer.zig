@@ -723,7 +723,9 @@ fn importEnvelope(
     binding.variant = env.variant;
 
     if (member == .tail) {
-        if (hc.exactModuleBoundary(binding, env.ids, env.media, env.has_tools, env.quant_config) != null) {
+        if (hc.exactModuleBoundary(binding, env.ids, env.media, env.has_tools, env.quant_config) != null or
+            hc.hasSessionTail(env.session, member.tail.boundary.commit.seq))
+        {
             logRefusal(.stale, env.ids.len);
             return .{ .refused = .stale };
         }
@@ -734,7 +736,9 @@ fn importEnvelope(
         }
         if (member == .boundary and claim.entry_id != 0) {
             if (hc.sessionTipSeqForEntry(env.session, claim.entry_id)) |tip_seq| {
-                boundary_commit = .{ .n = claim.n, .entry_id = claim.entry_id, .seq = tip_seq };
+                if (!hc.hasSessionTail(env.session, tip_seq)) {
+                    boundary_commit = .{ .n = claim.n, .entry_id = claim.entry_id, .seq = tip_seq };
+                }
             }
         }
         logRefusal(.stale, env.ids.len);
@@ -985,6 +989,7 @@ const PeerBundleTest = struct {
     const Fake = struct {
         alloc: std.mem.Allocator,
         tail_peak: u64 = 64,
+        import_calls: usize = 0,
 
         fn get(m: *anyopaque) *Fake {
             return @ptrCast(@alignCast(m));
@@ -1027,6 +1032,7 @@ const PeerBundleTest = struct {
         }
         fn importArrays(m: *anyopaque, ids: plugin_abi.Span(u32), _: plugin_abi.Str, _: plugin_abi.Span(plugin_abi.AuxTensor), out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
             const self = get(m);
+            self.import_calls += 1;
             const s = self.alloc.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
             s.* = .{
                 .ids = self.alloc.dupe(u32, ids.slice()) catch {
@@ -1288,4 +1294,54 @@ test "peer import: retrying a bundle whose tail was refused for no_memory import
     try testing.expect(advance == .ok);
     const stale = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire);
     try testing.expectEqual(@as(requests.CacheImportOutcome, .{ .refused = .stale }), stale);
+}
+
+test "peer import: repeated bundle preserves existing tail and skips import even when continuations differ" {
+    const testing = std.testing;
+    const old_fits = PeerBundleTest.scheduler_mod.prefill_admission_fits;
+    defer PeerBundleTest.scheduler_mod.prefill_admission_fits = old_fits;
+    PeerBundleTest.scheduler_mod.prefill_admission_fits = null;
+
+    const limits = PeerBundleTest.memory_ceiling.overrides();
+    const prev_limits = limits.*;
+    defer limits.* = prev_limits;
+    limits.* = .{
+        .static_ceiling = 256 * 1024 * 1024,
+        .device_working_set = 256 * 1024 * 1024,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 256 * 1024 * 1024, .request = 256 * 1024 * 1024 },
+        .mlx = .{ .active = 0, .pool = 0 },
+    };
+
+    const h = try PeerBundleTest.Harness.init(testing.allocator, testing.io, 8);
+    defer h.deinit();
+
+    const b1 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4 }, 77, "base");
+    defer testing.allocator.free(b1);
+    const t1 = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4, 5, 6 }, 77, "tail");
+    defer testing.allocator.free(t1);
+    const wire = try PeerBundleTest.makeBundle(testing.allocator, b1, t1, 5);
+    defer testing.allocator.free(wire);
+
+    const first = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire);
+    try testing.expect(first == .ok);
+    try testing.expectEqual(@as(usize, 2), h.fake.import_calls);
+
+    // Identical replay must refuse as stale without reimporting arrays.
+    h.fake.import_calls = 0;
+    const replay = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire);
+    try testing.expectEqual(@as(requests.CacheImportOutcome, .{ .refused = .stale }), replay);
+    try testing.expectEqual(@as(usize, 0), h.fake.import_calls);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, h.hc.ramTailOfTip(h.hc.sessionTip(77).?, 77).?.tokens);
+
+    // Delayed bundle with a different continuation for the same prompt and sequence must also preserve the existing tail.
+    const t1_alt = try PeerBundleTest.makeEnvelope(testing.allocator, h.lm, &h.cfg, &h.xfm, h.pack_job.id, &.{ 1, 2, 3, 4, 5, 9 }, 77, "tail");
+    defer testing.allocator.free(t1_alt);
+    const wire_alt = try PeerBundleTest.makeBundle(testing.allocator, b1, t1_alt, 5);
+    defer testing.allocator.free(wire_alt);
+
+    const delayed = try importWireModule(testing.allocator, testing.io, &h.sch, h.lm, wire_alt);
+    try testing.expectEqual(@as(requests.CacheImportOutcome, .{ .refused = .stale }), delayed);
+    try testing.expectEqual(@as(usize, 0), h.fake.import_calls);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, h.hc.ramTailOfTip(h.hc.sessionTip(77).?, 77).?.tokens);
 }

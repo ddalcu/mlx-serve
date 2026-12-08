@@ -1947,6 +1947,15 @@ pub const HotPrefixCache = struct {
         return null;
     }
 
+    pub fn hasSessionTail(self: *const HotPrefixCache, session: u64, boundary_seq: u64) bool {
+        if (session == 0 or boundary_seq == 0) return false;
+        for (self.entries.items) |*e| {
+            const m = e.module orelse continue;
+            if (m.tail_from > 0 and m.session == session and m.boundary_seq == boundary_seq) return true;
+        }
+        return false;
+    }
+
     fn sessionCoversBoundary(self: *HotPrefixCache, session: u64, e: *const Entry) bool {
         const tip = self.sessionTip(session) orelse return false;
         if (tip.id == e.boundary) return true;
