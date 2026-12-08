@@ -1,4 +1,4 @@
-    // MLX_SERVE_DSV41_COMBINE_EPI (prompt/gate_gemm.zig `launchCombine`, appended to gate_gemm_nt.metal's body): the
+    // The MoE combine in the shared down GEMM (prompt/gate_gemm.zig `launchCombine`, appended to gate_gemm_nt.metal's body): the
     // prompt MoE's combine in the shared expert's down projection. Every simdgroup has stored its outputs in y as MLX
     // stores them (bf16). Each output then takes moe_combine.metal's statement, its TOPK routed rows (dn at the rows
     // `inv` names, in slot order) summed in fp32 from zero, plus the stored shared value widened back, rounded once.

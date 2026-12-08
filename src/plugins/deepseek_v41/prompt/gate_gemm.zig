@@ -30,8 +30,6 @@ pub const Tile = dense.Tile;
 
 /// hgf3u's pick (w-hgf3u-20261103-1359): the widening launch at this tile.
 pub const tile: Tile = .{ .bm = 64, .bn = 128, .bk = 256, .wm = 2, .wn = 4, .swz = 1 };
-// Both schedules assign a SIMD group 32 rows by 32 columns and advance K in the same 32-element steps.
-pub const route32 = dense.Variant.route32.tile().?;
 
 pub var engaged = std.EnumSet(dense.Variant).empty;
 
@@ -111,7 +109,7 @@ const planted_header: [:0]const u8 = sentinel("#define DSV41_ROUTER_MEM16 2\n" +
 /// The bf16 launches load fragments: the memory-fed calls take an f32 MMA only.
 pub const dense_header: [:0]const u8 = sentinel("#define DSV41_DENSE_BF16 1\n" ++ frag_header);
 pub const body: [:0]const u8 = sentinel(kernelSource("plugins/deepseek_v41/kernels/gate_gemm_nt.metal") ++ "\n#undef kernel\n");
-/// MLX_SERVE_DSV41_COMBINE_EPI: the dense launch's body with the prompt MoE's combine after its store
+/// `Dsv41Model.combine_epi`: the dense launch's body with the prompt MoE's combine after its store
 /// (kernels/combine_epi.metal), over `a`, `b`, the routed rows `dn` and their order `inv` (template `TOPK`).
 pub const combine_body: [:0]const u8 = sentinel(kernelSource("plugins/deepseek_v41/kernels/gate_gemm_nt.metal") ++ kernelSource("plugins/deepseek_v41/kernels/combine_epi.metal") ++ "\n#undef kernel\n");
 pub const combine_ins = [_][*:0]const u8{ "a", "b", "dn", "inv" };
@@ -173,18 +171,16 @@ pub fn launch(s: mlx.mlx_stream, a: A, b: A, mma: mlx.mlx_dtype, t: Tile, mnk: [
     return launchWith(s, try if (mma == .bfloat16) denseKernel(.dense) else kernel(.shipped), &.{ a, b }, mma, t, mnk, null);
 }
 
-/// MLX_SERVE_DSV41_COMBINE_EPI: the bf16 launch of `a` [M, K] by `b` [N, K] whose store then adds, to each output,
+/// `Dsv41Model.combine_epi`: the bf16 launch of `a` [M, K] by `b` [N, K] whose store then adds, to each output,
 /// the `topk` routed rows of `dn` [M topk, N] that `inv` [M topk] names, as moe_combine.metal adds them to the shared
 /// expert's output (kernels/combine_epi.metal): `[M, N]` bf16, the combine's words.
 pub fn launchCombine(s: mlx.mlx_stream, a: A, b: A, dn: A, inv: A, t: Tile, mnk: [3]u32, topk: u32) !A {
     return launchWith(s, try denseKernel(.combine), &.{ a, b, dn, inv }, .bfloat16, t, mnk, topk);
 }
 
-/// MLX_SERVE_DSV41_COMBINE_EPI's tile: the dense plan's where it serves (`shd1`, `shd2`), else MLX's own pick on the
-/// Ultra (`steel_matmul_regular_axpby_nax`: 64 x 128 rows by columns, 128 x 64 where N > M, K step 512). Words do not
-/// depend on it.
-pub fn combineTile(plan: ?dense.Variant, m: usize, n: usize, k: usize) Tile {
-    if (plan) |v| if (v.op() == .shared_down and v.serves(m, n, k)) return v.tile().?;
+/// The combine launch's tile: MLX's own pick on the Ultra (`steel_matmul_regular_axpby_nax`: 64 x 128 rows by
+/// columns, 128 x 64 where N > M, K step 512). Words do not depend on it.
+pub fn combineTile(m: usize, n: usize) Tile {
     return if (n > m) .{ .bm = 128, .bn = 64, .bk = 512, .wm = 4, .wn = 2, .swz = 2 } else .{ .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4, .swz = 0 };
 }
 
@@ -227,26 +223,15 @@ fn launchWith(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, ins: []const A
 /// f16 on the pack) as the launch (lazy, the caller owns them); null where it declines (no NAX, fewer rows than MLX's
 /// regular kernel takes, other shapes or types: the chain).
 pub fn router(s: mlx.mlx_stream, x: A, w: A, nax: bool) !?A {
-    return routerPlanned(s, x, w, nax, null);
+    return routerArm(s, x, w, nax, .shipped);
 }
 
 /// `router` on `arm`'s kernel.
 pub fn routerArm(s: mlx.mlx_stream, x: A, w: A, nax: bool, arm: Arm) !?A {
-    return routerOn(s, x, w, nax, null, arm);
-}
-
-pub fn routerPlanned(s: mlx.mlx_stream, x: A, w: A, nax: bool, plan: ?dense.Variant) !?A {
-    return routerOn(s, x, w, nax, plan, .shipped);
-}
-
-fn routerOn(s: mlx.mlx_stream, x: A, w: A, nax: bool, plan: ?dense.Variant, arm: Arm) !?A {
     if (!nax or !mlx.streamIsGpu(s)) return null;
     const mnk = shapeOf(x, w) orelse return null;
     if (!mlxRegular(mnk[0], mnk[1], mnk[2])) return null;
-    const v = if (mnk[0] >= 1707 and mnk[2] == 5120) plan else null;
-    const y = try launchWith(s, try kernel(arm), &.{ x, w }, .float32, if (v) |p| p.tile().? else tile, mnk, null);
-    if (v) |p| note(p, mnk[0], mnk[1], mnk[2]);
-    return y;
+    return try launchWith(s, try kernel(arm), &.{ x, w }, .float32, tile, mnk, null);
 }
 
 test "gate_gemm tiles: MLX's own and the pick are exact by construction; SN must be N pairs, BK whole steps" {
@@ -266,20 +251,8 @@ test "gate_gemm: MLX's regular kernel from 1,707 rows at K 5,120 and N 384; its 
     try std.testing.expect(!mlxRegular(128, 384, 5120));
 }
 
-test "dsv41 combine epi: the tile is the dense plan's where it serves, else MLX's Ultra pick, each exact by construction" {
-    try std.testing.expectEqualDeep(dense.Variant.shd1.tile().?, combineTile(.shd1, 16384, 5120, 1152));
-    try std.testing.expectEqualDeep(dense.Variant.shd2.tile().?, combineTile(.shd2, 16384, 5120, 1152));
-    try std.testing.expectEqual(@as(u16, 64), combineTile(null, 16384, 5120, 1152).bm);
-    try std.testing.expectEqual(@as(u16, 128), combineTile(null, 4096, 5120, 1152).bm);
-    // A plan for another projection, or a shape the plan does not serve, keeps MLX's pick.
-    try std.testing.expectEqualDeep(combineTile(null, 16384, 5120, 1152), combineTile(.wqb2, 16384, 5120, 1152));
-    try std.testing.expectEqualDeep(combineTile(null, 512, 5120, 1152), combineTile(.shd1, 512, 5120, 1152));
-    for ([_]usize{ 512, 4096, 16384 }) |m| try std.testing.expect(admitted(combineTile(null, m, 5120, 1152)));
-}
-
-test "dsv41 dense route32 increases threadgroup count with the same SIMD tile" {
-    try std.testing.expect(admitted(route32));
-    try std.testing.expectEqual(tile.bm / tile.wm, route32.bm / route32.wm);
-    try std.testing.expectEqual(tile.bn / tile.wn, route32.bn / route32.wn);
-    try std.testing.expectEqual(tile.bm * tile.bn, 4 * route32.bm * route32.bn);
+test "dsv41 combine epi: the tile is MLX's Ultra pick, exact by construction" {
+    try std.testing.expectEqual(@as(u16, 64), combineTile(16384, 5120).bm);
+    try std.testing.expectEqual(@as(u16, 128), combineTile(4096, 5120).bm);
+    for ([_]usize{ 512, 4096, 16384 }) |m| try std.testing.expect(admitted(combineTile(m, 5120)));
 }

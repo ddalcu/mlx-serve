@@ -22,8 +22,8 @@ const builtin = @import("builtin");
 /// This file's process state, one copy across `-Dunits` units.
 const State = struct {
     lru_mb: u32 = default_mb,
-    /// A tensor pair's load: the prompt's Engram reads take the pair's defaults unless the environment says otherwise
-    /// (engram.zig's `MLX_SERVE_DSV41_ENGRAM_GRID`, `_EG_ORDER`, `_EG_READ`, `_EG_WARM`).
+    /// A tensor pair's load: the prompt's Engram reads take the pair's grid reader and first-grid reads (engram.zig's
+    /// `Prefetch`).
     pair_line: bool = false,
     lru: Lru = .{},
     mutex: Lock = .{},

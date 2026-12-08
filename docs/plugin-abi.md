@@ -171,7 +171,7 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `batches_prefill` | `bool` | `false` | Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual. |
 | `glp` | `bool` | `false` | The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`) at `residual_stream_post_layer` and fails when it does not fit. Without it the host refuses a model that has a vector armed, by name, before reading a weight: never served bare. |
 | `prefill_width_follows_company` | `bool` | `false` | On a tensor pair: re-pick the prefill chunk width at every chunk boundary (`prefill_interleave.companyWidth`). Set it when each chunk reads all experts, so narrow chunks cost almost as much as wide ones. |
-| `prefill_keep_pool` | `bool` | `false` | On a tensor pair: successive prompt chunks reuse the same MLX allocation sizes, so the pool stays between them. |
+| `prefill_keep_pool` | `bool` | `false` | On a tensor pair: successive prompt chunks reuse the same MLX allocation sizes, so the pool stays between them and through the last-token step. |
 | `_` | `u24` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
