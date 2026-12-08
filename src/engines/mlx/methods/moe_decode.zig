@@ -345,6 +345,7 @@ pub fn moeDecodeGatherQmvRows(
         down_qp.bits,
         down_qp.group_size,
         down_qp.mode,
+        null,
     )) orelse return false;
     defer _ = mlx.mlx_array_free(sum_2d);
     const hidden = mlx.getShape(sum_2d)[1];

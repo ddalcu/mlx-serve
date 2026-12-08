@@ -720,7 +720,7 @@ fn gatherQmvRows(w: *const Moe.Weights, g: *Graph, out: *Array, x: Array, r: Rou
     const x2 = try g.reshape(x, &.{ B, D });
     const act = try g.adopt((try gather_qmv_rows.gatherQmvGateUpRowsScaled(g.s, x2, w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, ind, w.gate.qp.bits, w.gate.qp.group_size, w.gate.qp.mode, expertScales(w))) orelse return false);
     const sc = try g.reshape(r.scores, &.{ B, K });
-    const sum = (try down_reduce.gatherQmvDownReduceRows(g.s, act, w.down.w, w.down.s, w.down.b, ind, sc, w.down.qp.bits, w.down.qp.group_size, w.down.qp.mode)) orelse return false;
+    const sum = (try down_reduce.gatherQmvDownReduceRows(g.s, act, w.down.w, w.down.s, w.down.b, ind, sc, w.down.qp.bits, w.down.qp.group_size, w.down.qp.mode, null)) orelse return false;
     const hidden = ops.shape(sum)[1];
     _ = try put(g, out, sum, &.{ batch, seq, hidden });
     if (seq > 1 and !gather_qmv_rows.moe_verify_rows_logged) {

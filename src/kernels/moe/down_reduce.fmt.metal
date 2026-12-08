@@ -47,5 +47,14 @@ if (slot == 0 && lane < uint(ROWS)) {{
     T p = slot_vals[s2 * uint(ROWS) + lane] * scores[(size_t)row * (size_t)TOPK + s2];
     total = total + p;
   }}
-  y[(size_t)row * (size_t)N + (size_t)tile * (size_t)ROWS + (size_t)lane] = total;
+  size_t out_idx = (size_t)row * (size_t)N + (size_t)tile * (size_t)ROWS + (size_t)lane;
+  if (SHARED) {{
+    // Join the gated shared expert in the exact rounding order of MLX's Sigmoid + Multiply + Add.
+    const T gl = glog[row];
+    auto sy = 1 / (1 + metal::precise::exp(metal::abs(gl)));
+    const T sig = (gl < 0) ? sy : 1 - sy;
+    const T gated = T(float(sig) * float(sdown[out_idx]));
+    total = T(float(total) + float(gated));
+  }}
+  y[out_idx] = total;
 }}

@@ -61,8 +61,8 @@ const Kind = enum { qmv, gateup, gateup_rows, down, down_rows };
 
 const aff_in = [_][*:0]const u8{ "x", "w_q", "scales", "biases", "inds", "K_size", "N_size" };
 const nv_in = [_][*:0]const u8{ "x", "w_q", "scales", "inds", "K_size", "N_size" };
-const dr_aff_in = [_][*:0]const u8{ "x", "w_q", "scales", "biases", "inds", "scores", "K_size", "N_size" };
-const dr_nv_in = [_][*:0]const u8{ "x", "w_q", "scales", "inds", "scores", "K_size", "N_size" };
+const dr_aff_in = [_][*:0]const u8{ "x", "w_q", "scales", "biases", "inds", "scores", "K_size", "N_size", "sdown", "glog" };
+const dr_nv_in = [_][*:0]const u8{ "x", "w_q", "scales", "inds", "scores", "K_size", "N_size", "sdown", "glog" };
 
 fn dequantOf(f: Fmt) gq.Dequant {
     return if (f == .affine) .affine else .fp4;
@@ -236,6 +236,7 @@ const Gather = struct {
     limit: u32 = 0,
     gscale: bool = false,
     uscale: bool = false,
+    shared: bool = false,
     lpr: usize = 8,
     /// Experts in the bank.
     ne: usize = E,
@@ -245,6 +246,8 @@ const Gather = struct {
     x: []f64 = &.{},
     inds: []f64 = &.{},
     scores: []f64 = &.{},
+    sdown: []f64 = &.{},
+    glog: []f64 = &.{},
     gsc: []f64 = &.{},
     usc: []f64 = &.{},
     table: []f64 = &.{},
@@ -274,7 +277,7 @@ const Gather = struct {
         self.base.deinit();
         self.base_bytes.deinit(a);
         for (&self.banks) |*b| b.deinit(a);
-        for ([_][]f64{ self.x, self.inds, self.scores, self.gsc, self.usc, self.table, self.dv, self.dm }) |s| a.free(s);
+        for ([_][]f64{ self.x, self.inds, self.scores, self.sdown, self.glog, self.gsc, self.usc, self.table, self.dv, self.dm }) |s| a.free(s);
     }
 
     fn fmt(self: *const Gather) Fmt {
@@ -370,6 +373,7 @@ const Gather = struct {
                 g.int("LPR", self.lpr);
                 g.int("KP", kp);
                 g.flag("ONE_ROW", self.kind == .down);
+                g.flag("SHARED", self.shared);
             },
         }
         return g;
@@ -379,7 +383,7 @@ const Gather = struct {
         if (self.geometry(shape) == null) return false;
         const a = self.rig.a;
         self.shape = shape;
-        for ([_]*[]f64{ &self.x, &self.inds, &self.scores, &self.gsc, &self.usc, &self.dv, &self.dm }) |p| {
+        for ([_]*[]f64{ &self.x, &self.inds, &self.scores, &self.sdown, &self.glog, &self.gsc, &self.usc, &self.dv, &self.dm }) |p| {
             a.free(p.*);
             p.* = &.{};
         }
@@ -403,6 +407,13 @@ const Gather = struct {
         }
         self.scores = try a.alloc(f64, self.slots());
         for (self.scores) |*s| s.* = if (stress) 1 else host.rt(self.dt, 0.05 + 0.25 * rng.float(f64));
+        if (self.shared) {
+            const out_rows: usize = if (self.kind == .down_rows) shape.rows else 1;
+            self.sdown = try a.alloc(f64, out_rows * shape.n);
+            host.uniformInto(rng, self.sdown, -1, 1, self.dt);
+            self.glog = try a.alloc(f64, out_rows);
+            host.uniformInto(rng, self.glog, -3, 3, self.dt);
+        }
         self.gsc = try a.alloc(f64, self.ne);
         for (self.gsc) |*s| s.* = if (stress) 1 else host.rt(self.dt, 0.5 + 1.5 * rng.float(f64));
         self.usc = try a.alloc(f64, self.ne);
@@ -445,7 +456,7 @@ const Gather = struct {
         b.aff.biases[row[2] * groups] = -inf;
     }
 
-    const Args = struct { x: mlx.mlx_array, b: [2][3]mlx.mlx_array, inds: mlx.mlx_array, sig: mlx.mlx_array, scores: mlx.mlx_array, gsc: mlx.mlx_array, usc: mlx.mlx_array, kk: mlx.mlx_array, nn: mlx.mlx_array };
+    const Args = struct { x: mlx.mlx_array, b: [2][3]mlx.mlx_array, inds: mlx.mlx_array, sig: mlx.mlx_array, scores: mlx.mlx_array, sdown: mlx.mlx_array, glog: mlx.mlx_array, gsc: mlx.mlx_array, usc: mlx.mlx_array, kk: mlx.mlx_array, nn: mlx.mlx_array };
 
     fn bind(self: *Gather) !void {
         const rig = &self.rig;
@@ -465,7 +476,14 @@ const Gather = struct {
         if (self.twoBanks()) h.b[1] = try self.banks[1].bind(rig, self.dt, self.ne, n, self.shape.k);
         h.inds = try rig.input(.uint32, if (self.rowsKind()) &.{ @intCast(self.shape.rows), @intCast(TOPK) } else &.{ns}, self.inds);
         if (self.twoBanks()) h.sig = try rig.input(self.dt, &.{65536}, self.table);
-        if (self.kind == .down or self.kind == .down_rows) h.scores = try rig.input(self.dt, if (self.rowsKind()) &.{ @intCast(self.shape.rows), @intCast(TOPK) } else &.{ns}, self.scores);
+        if (self.kind == .down or self.kind == .down_rows) {
+            h.scores = try rig.input(self.dt, if (self.rowsKind()) &.{ @intCast(self.shape.rows), @intCast(TOPK) } else &.{ns}, self.scores);
+            if (self.shared) {
+                const out_rows: c_int = if (self.kind == .down_rows) @intCast(self.shape.rows) else 1;
+                h.sdown = try rig.input(self.dt, if (self.kind == .down_rows) &.{ out_rows, @intCast(n) } else &.{@intCast(n)}, self.sdown);
+                h.glog = try rig.input(self.dt, &.{out_rows}, self.glog);
+            }
+        }
         if (self.gscale) h.gsc = try rig.input(self.dt, &.{@intCast(self.ne)}, self.gsc);
         if (self.uscale) h.usc = try rig.input(self.dt, &.{@intCast(self.ne)}, self.usc);
         h.kk = try rig.input(.int32, &.{}, &.{@floatFromInt(self.shape.k)});
@@ -488,6 +506,10 @@ const Gather = struct {
         }
         list.appendAssumeCapacity(h.kk);
         list.appendAssumeCapacity(h.nn);
+        if (self.kind == .down or self.kind == .down_rows) {
+            list.appendAssumeCapacity(if (self.shared) h.sdown else h.x);
+            list.appendAssumeCapacity(if (self.shared) h.glog else h.scores);
+        }
         // An absent scale is never read; any array binds, as in the wrapper.
         if (self.twoBanks()) {
             list.appendAssumeCapacity(if (self.gscale) h.gsc else h.sig);
@@ -588,7 +610,15 @@ const Gather = struct {
                 }
                 y.* = sum;
                 // Each slot's rounding to T, its product, and the bf16 chain over the slots: perGroup + 2 roundings.
-                l.* = err * (1 + ut) + spec.gamma(@floatFromInt(self.perGroup() + 2), ut) * (big + err) + 0x1p-133 * @as(f64, @floatFromInt(self.perGroup()));
+                var allow_v = err * (1 + ut) + spec.gamma(@floatFromInt(self.perGroup() + 2), ut) * (big + err) + 0x1p-133 * @as(f64, @floatFromInt(self.perGroup()));
+                if (self.shared) {
+                    const gl = self.glog[row];
+                    const sig = 1.0 / (1.0 + @exp(-gl));
+                    const sh = sig * self.sdown[at];
+                    y.* += sh;
+                    allow_v += spec.gamma(4, ut) * (@abs(sum) + @abs(sh) + err) + 0x1p-133;
+                }
+                l.* = allow_v;
             },
         }
     }
@@ -675,10 +705,12 @@ const Gather = struct {
                 solo.kind = .down;
                 solo.shape.rows = TOPK;
                 const b = self.bankArgs(0);
-                const sc = try g.reshape(try g.sliceAxis(self.args[self.n_args - 3], 0, ri, ri + 1), &.{topk});
-                var list: [8]mlx.mlx_array = undefined;
+                const sc = try g.reshape(try g.sliceAxis(self.args[self.n_args - 5], 0, ri, ri + 1), &.{topk});
+                const sd = if (self.shared) try g.reshape(try g.sliceAxis(self.args[self.n_args - 2], 0, ri, ri + 1), &.{@intCast(self.shape.n)}) else xr;
+                const gl = if (self.shared) try g.sliceAxis(self.args[self.n_args - 1], 0, ri, ri + 1) else sc;
+                var list: [10]mlx.mlx_array = undefined;
                 var len: usize = 0;
-                for ([_]mlx.mlx_array{ try g.reshape(xr, &.{ topk, @intCast(self.shape.k) }), b[0], b[1], b[2], ir, sc, self.args[self.n_args - 2], self.args[self.n_args - 1] }, 0..) |v, i| {
+                for ([_]mlx.mlx_array{ try g.reshape(xr, &.{ topk, @intCast(self.shape.k) }), b[0], b[1], b[2], ir, sc, self.args[self.n_args - 4], self.args[self.n_args - 3], sd, gl }, 0..) |v, i| {
                     if (i == 3 and self.fmt() != .affine) continue;
                     list[len] = v;
                     len += 1;
@@ -730,8 +762,8 @@ const Gather = struct {
                 const b1 = self.bankArgs(1);
                 break :blk try gqr.gatherQmvGateUpRowsScaled(s, x, b0[0], b0[1], b0[2], b1[0], b1[1], b1[2], inds, nb, gsz, self.mode(), sc);
             },
-            .down => try dr.gatherQmvDownReduce(s, x, b0[0], b0[1], b0[2], inds, self.args[self.n_args - 3], nb, gsz, self.mode()),
-            .down_rows => try dr.gatherQmvDownReduceRows(s, x, b0[0], b0[1], b0[2], inds, self.args[self.n_args - 3], nb, gsz, self.mode()),
+            .down => try dr.gatherQmvDownReduce(s, x, b0[0], b0[1], b0[2], inds, self.args[self.n_args - 5], nb, gsz, self.mode()),
+            .down_rows => try dr.gatherQmvDownReduceRows(s, x, b0[0], b0[1], b0[2], inds, self.args[self.n_args - 5], nb, gsz, self.mode(), if (self.shared) .{ .down = self.args[self.n_args - 2], .logit = self.args[self.n_args - 1] } else null),
         } orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
         return self.rig.bytesOf(&.{y});
@@ -2880,10 +2912,18 @@ fn registerGathers(set: *kc.Set) !void {
             g = Gather.init(a, .down_rows, f[0], 4, f[1]);
             g.lpr = lpr;
             try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 ({s}, {d} lanes)", .{ f[2], lpr }), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
+            g = Gather.init(a, .down_rows, f[0], 4, f[1]);
+            g.lpr = lpr;
+            g.shared = true;
+            try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 ({s}, {d} lanes, gated shared)", .{ f[2], lpr }), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
         }
         g = Gather.init(a, .down_rows, .affine, 4, 64);
         g.lpr = lpr;
         try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (4-bit g64, {d} lanes)", .{lpr}), &.{ .{ .rows = 4, .n = 1024, .k = 512 }, .{ .rows = 8, .n = 256, .k = 768 } }, "down_reduce per row", null);
+        g = Gather.init(a, .down_rows, .affine, 4, 64);
+        g.lpr = lpr;
+        g.shared = true;
+        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (4-bit g64, {d} lanes, gated shared)", .{lpr}), &.{ .{ .rows = 4, .n = 1024, .k = 512 }, .{ .rows = 8, .n = 256, .k = 768 } }, "down_reduce per row", null);
         // GGUF Q5_1 down banks load as 5-bit g32 (sdk/quant/gguf/affine.zig).
         g = Gather.init(a, .down, .affine, 5, 32);
         g.lpr = lpr;
@@ -2891,15 +2931,31 @@ fn registerGathers(set: *kc.Set) !void {
         g = Gather.init(a, .down_rows, .affine, 5, 32);
         g.lpr = lpr;
         try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (5-bit g32, {d} lanes)", .{lpr}), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
+        g = Gather.init(a, .down_rows, .affine, 5, 32);
+        g.lpr = lpr;
+        g.shared = true;
+        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (5-bit g32, {d} lanes, gated shared)", .{lpr}), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
         g = Gather.init(a, .down_rows, .affine, 6, 64);
         g.lpr = lpr;
         try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (6-bit g64, {d} lanes)", .{lpr}), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
+        g = Gather.init(a, .down_rows, .affine, 6, 64);
+        g.lpr = lpr;
+        g.shared = true;
+        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (6-bit g64, {d} lanes, gated shared)", .{lpr}), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
         g = Gather.init(a, .down, .affine, 2, 64);
         g.lpr = lpr;
         try add(set, g, std.fmt.comptimePrint("down_reduce bf16 (2-bit g64, {d} lanes)", .{lpr}), down_served, null, null);
         g = Gather.init(a, .down_rows, .affine, 2, 64);
         g.lpr = lpr;
         try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (2-bit g64, {d} lanes)", .{lpr}), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
+        g = Gather.init(a, .down_rows, .affine, 2, 64);
+        g.lpr = lpr;
+        g.shared = true;
+        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (2-bit g64, {d} lanes, gated shared)", .{lpr}), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
+        g = Gather.init(a, .down_rows, .affine, 8, 64);
+        g.lpr = lpr;
+        g.shared = true;
+        try add(set, g, std.fmt.comptimePrint("down_reduce_rows bf16 (8-bit g64, {d} lanes, gated shared)", .{lpr}), &.{.{ .rows = 4, .n = 1024, .k = 512 }}, "down_reduce per row", null);
     }
     {
         var g = Gather.init(a, .down, .affine, 8, 64);

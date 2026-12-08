@@ -58,8 +58,8 @@ var gqmv_downred_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 fn getGatherQmvDownReduceKernel(d: Dequant) !mlx.mlx_fast_metal_kernel {
     const mi: usize = @intFromEnum(d);
     if (gqmv_downred_kernels[mi]) |k| return k;
-    const affine_inputs = [_][*:0]const u8{ "x", "w_q", "scales", "biases", "inds", "scores", "K_size", "N_size" };
-    const fp4_inputs = [_][*:0]const u8{ "x", "w_q", "scales", "inds", "scores", "K_size", "N_size" };
+    const affine_inputs = [_][*:0]const u8{ "x", "w_q", "scales", "biases", "inds", "scores", "K_size", "N_size", "sdown", "glog" };
+    const fp4_inputs = [_][*:0]const u8{ "x", "w_q", "scales", "inds", "scores", "K_size", "N_size", "sdown", "glog" };
     const input_names: []const [*:0]const u8 = if (d == .fp4) &fp4_inputs else &affine_inputs;
     const output_names = [_][*:0]const u8{"y"};
     const in_vec = mlx.mlx_vector_string_new_data(input_names.ptr, input_names.len);
@@ -92,13 +92,16 @@ pub fn downredLpr() c_int {
     return downredLanesFor(g.gen, g.phone);
 }
 
-const DownRedCfgKey = struct { nrows: c_int, topk: c_int, n: c_int, k: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, lpr: c_int, one_row: bool };
+/// Gated shared-expert payload folded into the down+reduce epilogue (`sigmoid(logit) * down + routed`).
+pub const Shared = struct { down: mlx.mlx_array, logit: mlx.mlx_array };
+
+const DownRedCfgKey = struct { nrows: c_int, topk: c_int, n: c_int, k: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, lpr: c_int, one_row: bool, shared: bool };
 const DownRedCfgSlot = struct {
     cfg: ?mlx.mlx_fast_metal_kernel_config = null,
     key: DownRedCfgKey = std.mem.zeroes(DownRedCfgKey),
 };
-/// One slot per layout (single-row decode, rows tick).
-var downred_cfg: [2]DownRedCfgSlot = .{ .{}, .{} };
+/// One slot per `(one_row, shared)` layout (single-row decode, rows tick, with/without shared epilogue).
+var downred_cfg: [2][2]DownRedCfgSlot = .{ .{ .{}, .{} }, .{ .{}, .{} } };
 pub var downred_engaged: bool = false;
 
 fn downReduceFusedEnabled() bool {
@@ -123,7 +126,7 @@ pub fn gatherQmvDownReduce(
     mode: QuantMode,
 ) !?mlx.mlx_array {
     if (!downReduceFusedEnabled()) return null;
-    return downReduceLaunch(s, x, w, sc, bi, inds, scores, bits, group_size, mode, true);
+    return downReduceLaunch(s, x, w, sc, bi, inds, scores, bits, group_size, mode, true, null);
 }
 
 /// Asked BEFORE the gate/up dispatch: a decline is static per geometry and
@@ -142,7 +145,8 @@ pub fn gatherQmvDownReduceRowsEligible(hidden_act: anytype, gate_qp: anytype, up
 
 /// Row-axis twin of `gatherQmvDownReduce`: the K-expert threadgroup reduction
 /// runs per row (grid.y = B) in the single-row order, never redistributed
-/// across rows, so each row is bit-identical to its solo call.
+/// across rows, so each row is bit-identical to its solo call. Optional
+/// `shared` folds `sigmoid(logit[row]) * down + routed` into the store epilogue.
 pub fn gatherQmvDownReduceRows(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -154,10 +158,11 @@ pub fn gatherQmvDownReduceRows(
     bits: u32,
     group_size: u32,
     mode: QuantMode,
+    shared: ?Shared,
 ) !?mlx.mlx_array {
     if (!downReduceFusedEnabled()) return null;
     if (!moeRowsFusedEnabled()) return null;
-    const y = (try downReduceLaunch(s, x, w, sc, bi, inds, scores, bits, group_size, mode, false)) orelse return null;
+    const y = (try downReduceLaunch(s, x, w, sc, bi, inds, scores, bits, group_size, mode, false, shared)) orelse return null;
     if (!downred_rows_engaged) {
         downred_rows_engaged = true;
         const ish = mlx.getShape(inds);
@@ -183,6 +188,7 @@ fn downReduceLaunch(
     group_size: u32,
     mode: QuantMode,
     one_row: bool,
+    shared: ?Shared,
 ) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
     const d = bankDequant(mode, bits, group_size, sc, bi) orelse return null;
@@ -218,9 +224,15 @@ fn downReduceLaunch(
     const lpr = downredLpr();
     const rows: c_int = @divExact(32, lpr);
     if (@rem(N, rows) != 0) return null;
+    if (shared) |sh| {
+        if (mlx.mlx_array_dtype(sh.down) != xd or mlx.mlx_array_dtype(sh.logit) != xd) return null;
+        if (mlx.mlx_array_size(sh.down) != @as(usize, @intCast(nrows)) * @as(usize, @intCast(N))) return null;
+        if (mlx.mlx_array_size(sh.logit) != @as(usize, @intCast(nrows))) return null;
+    }
 
-    const key = DownRedCfgKey{ .nrows = nrows, .topk = topk, .n = N, .k = K, .bits = bits, .gs = group_size, .dtype = xd, .lpr = lpr, .one_row = one_row };
-    const slot = &downred_cfg[@intFromBool(one_row)];
+    const has_shared = shared != null;
+    const key = DownRedCfgKey{ .nrows = nrows, .topk = topk, .n = N, .k = K, .bits = bits, .gs = group_size, .dtype = xd, .lpr = lpr, .one_row = one_row, .shared = has_shared };
+    const slot = &downred_cfg[@intFromBool(one_row)][@intFromBool(has_shared)];
     if (slot.cfg == null or !std.meta.eql(slot.key, key)) {
         if (slot.cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -241,13 +253,16 @@ fn downReduceLaunch(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "LPR", lpr));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KP", affineQmvPackUnits(K, bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "ONE_ROW", one_row));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "SHARED", has_shared));
         slot.* = .{ .cfg = cfg, .key = key };
     }
 
     const K_arr = cachedScalarInt(K);
     const N_arr = cachedScalarInt(N);
-    const affine_inputs = [_]mlx.mlx_array{ x, w, sc, bi, inds, scores, K_arr, N_arr };
-    const fp4_inputs = [_]mlx.mlx_array{ x, w, sc, inds, scores, K_arr, N_arr };
+    const sdown = if (shared) |sh| sh.down else x;
+    const glog = if (shared) |sh| sh.logit else scores;
+    const affine_inputs = [_]mlx.mlx_array{ x, w, sc, bi, inds, scores, K_arr, N_arr, sdown, glog };
+    const fp4_inputs = [_]mlx.mlx_array{ x, w, sc, inds, scores, K_arr, N_arr, sdown, glog };
     const inputs_arr: []const mlx.mlx_array = if (d == .fp4) &fp4_inputs else &affine_inputs;
     const inputs_vec = mlx.mlx_vector_array_new_data(inputs_arr.ptr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
