@@ -27,6 +27,10 @@ pub const KVCacheSnapshot = sdk_cache.KVCacheSnapshot;
 
 // ── Tests ──
 
+test {
+    _ = sdk_cache;
+}
+
 pub const testing = std.testing;
 
 // ── tests ──

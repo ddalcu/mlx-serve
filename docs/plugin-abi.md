@@ -711,6 +711,7 @@ One layer's keys and values as attention reads them: dense `[B, H, T, D]`, owned
 | `v_q` | `Array` | `.{}` |  |
 | `v_scales` | `Array` | `.{}` |  |
 | `v_biases` | `Array` | `.{}` |  |
+| `packed_verify` | `bool` | `false` | Packed reads on open draft verifies when `packed_reads` is false (auto mode below the host crossover on a plugin that declared a lower verify crossover). Read through `packedVerify`. |
 
 ### `StateSlot` (enum(u8))
 
@@ -757,6 +758,7 @@ The engine's calls on a slot's cache (`Handle`), handed in `Forward.cache_ops`: 
 | `set_state_rows` | `*const fn (caches: [*]const Handle, n: u32, layer: u32, slot: StateSlot, value: Array, s: Stream) callconv(.c) Verdict` |  | Replaces layer `layer`'s `slot` of `caches[0..n]` with the rows of `value` (the engine takes its own reference). A merged group keeps `value` whole and splits a row out only when that cache is read alone or leaves the group. |
 | `sdk_slots` | `bool` | `false` | Each handle is an SDK `cache_ops.Slot` (`sdk/kv/cache_ops.zig`), which an in-tree model may read directly. A flag, not the table's address: every compile unit holds its own copy of the table. |
 | `checkpoint` | `?*const fn (cache: Handle, pos: u64, states: Span(LayerState)) callconv(.c) Verdict` | `null` | A whole-prompt prefill's checkpoint: the named layers' states after `pos` tokens, `pos` the next position of `Forward.ssm_checkpoints`. The engine files its own copies; a layer not named keeps none. Null = not served. |
+| `append_spans` | `?*const fn (caches: [*]const Handle, n: u32, layer: u32, k: Array, v: Array, starts: [*]const u32, lens: [*]const u32, window: u32, ring: u32, s: Stream) callconv(.c) Verdict` | `null` | Appends variable-length slices of `k`/`v` `[1, H, T, D]` (`caches[i]` gets `lens[i]` rows from `starts[i]`) at `layer` (sliding ring when `ring > 0`): quantizes once across all lanes under affine KV. Null = not served. |
 
 ### `Round` (extern struct)
 
@@ -881,6 +883,7 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | `aux` | `?*const AuxHooks` | `null` |  |
 | `resume_prompt` | `?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64` | `null` | Module-owned conversation state (`Caps.owns_decode_state`): called before slot `slot`'s prefill with the whole prompt and its media rows (empty = none); returns the prompt tokens the slot's state already holds, from which the engine prefills and which it reports as cached. 0 = none held: the plugin has reset that state for a cold prefill. |
 | `state_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | Bytes that module-owned state holds now (the cache budget's resident figures). |
+| `kv_attn_auto_crossover` | `?*const fn (p: *const Parsed) callconv(.c) i32` | `null` | Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on open draft verifies on this machine (`-1` = the host's default crossover). Plain decode and non-verify reads keep the host's default crossover. Called once at load on the inference thread. Null = host default. Read through `kvAttnAutoCrossover`. |
 | `slot_arrays` | `?*const fn (m: *anyopaque, slot: u32, at: u32, out: [*]Array, cap: u32) callconv(.c) u32` | `null` | Allocation-free: the arrays the model keeps for `slot` beside the engine's caches (its own KV, state, drafter state), from the `at`-th, at most `cap` into `out` (borrowed); returns how many it wrote (a list shorter than `cap` ends it). With the host's accounts on, the engine moves their buffers into the slot's account after each forward. Read it through `slotArrays`, which answers null for a table that predates it. Null = none: the arrays stay counted where they were allocated. |
 
 ### `HeadHooks` (extern struct)

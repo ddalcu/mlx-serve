@@ -220,22 +220,14 @@ pub const Drafter = struct {
         return if (rows > dense_head_rows and device.naxAvailable()) trunk else own;
     }
 
-    /// `rows` `[B, r, hidden]` through `head`, `[B, r, out]`: on the tensor unit a quantized head reads at most
-    /// `head_rows` rows a call, MLX's few-row kernel (past it the tiled one, at the head's width, cost several times one
-    /// call). Other GPUs keep one call: their few-row kernels' reach is unmeasured.
+    /// `rows` `[B, r, hidden]` through `head`, `[B, r, out]`: on the tensor unit a quantized multi-lane batch is
+    /// flattened to `[1, B * r, hidden]` so MLX runs one contiguous NAX quantized matmul instead of looping over
+    /// non-contiguous batch slices or reading the head twice across 16-row chunks. Other GPUs keep one call unchanged.
     fn headLogits(g: *Graph, head: *const Linear, rows: Array) !Array {
         const sh = ops.shape(rows);
-        const total = sh[0] * sh[1];
-        if (head.s.ctx == null or total <= head_rows or !device.naxAvailable()) return project(g, head, rows);
-        const flat = try g.reshape(rows, &.{ 1, total, sh[2] });
-        var parts: [max_lanes * abi_max_round]Array = undefined;
-        var n: usize = 0;
-        var at: c_int = 0;
-        while (at < total) : (at += head_rows) {
-            parts[n] = try project(g, head, try g.sliceAxis(flat, 1, at, @min(total, at + head_rows)));
-            n += 1;
-        }
-        return g.reshape(try g.concat(parts[0..n], 1), &.{ sh[0], sh[1], -1 });
+        if (head.s.ctx == null or sh[0] <= 1 or !device.naxAvailable()) return project(g, head, rows);
+        const flat = try g.reshape(rows, &.{ 1, sh[0] * sh[1], sh[2] });
+        return g.reshape(try project(g, head, flat), &.{ sh[0], sh[1], -1 });
     }
 
     fn release(d: *Drafter) void {
@@ -949,8 +941,6 @@ pub fn attnParts(g: *Graph, q: Array, kb: Array, vb: Array, rings: []const Array
 
 /// The block rows past which a draft reads the trunk's dense head (`Drafter.headFor`).
 pub const dense_head_rows = 16;
-/// The rows one call through a quantized head takes (`Drafter.headLogits`).
-const head_rows = 16;
 
 // ── tests ──
 
@@ -964,6 +954,50 @@ test "inkling2 dflash2: many block rows read the trunk's dense head, a few the d
     try testing.expectEqual(if (device.naxAvailable()) &trunk else &d.head.?, d.headFor(&trunk, dense_head_rows + 1));
     d.head = null;
     try testing.expectEqual(&trunk, d.headFor(&trunk, 1));
+}
+
+test {
+    _ = @import("decode_nax.zig");
+}
+
+// Bar: flattened NAX headLogits matches per-lane project on non-contiguous multi-lane slices across 8-bit and 4-bit heads.
+test "inkling2 dflash2: flattened NAX headLogits matches per-lane projection on non-contiguous slices" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0xdf1a5422);
+    const rng = prng.random();
+    const w_f = try testing.allocator.alloc(f32, 256 * 128);
+    defer testing.allocator.free(w_f);
+    for (w_f) |*x| x.* = (rng.float(f32) * 2.0 - 1.0) * 0.25;
+    const w_dense = try g.astype(try g.fromSlice(f32, w_f, &.{ 256, 128 }), .bfloat16);
+    const x_f = try testing.allocator.alloc(f32, 6 * 8 * 128);
+    defer testing.allocator.free(x_f);
+    for (x_f) |*x| x.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+    const x_all = try g.astype(try g.fromSlice(f32, x_f, &.{ 6, 8, 128 }), .bfloat16);
+    // Non-contiguous slice matching draftTreeBatch's `sliceAxis(rows_all, 1, 1, 1 + r)`.
+    const rows = try g.sliceAxis(x_all, 1, 1, 6);
+
+    for ([_]u32{ 8, 4 }) |bits| {
+        const qhead = try quantized(&g, &.{ .w = w_dense }, bits);
+        const got = try g.astype(try Drafter.headLogits(&g, &qhead, rows), .float32);
+        var parts: [6]Array = undefined;
+        for (0..6) |j| {
+            const at: c_int = @intCast(j);
+            parts[j] = try project(&g, &qhead, try g.sliceAxis(rows, 0, at, at + 1));
+        }
+        const ref = try g.astype(try g.concat(&parts, 0), .float32);
+        try ops.evalMany(&.{ got, ref });
+        const gd = mlx.mlx_array_data_float32(got).?;
+        const rd = mlx.mlx_array_data_float32(ref).?;
+        const n = mlx.mlx_array_size(ref);
+        try testing.expectEqual(n, mlx.mlx_array_size(got));
+        var max_diff: f32 = 0.0;
+        for (0..n) |i| max_diff = @max(max_diff, @abs(gd[i] - rd[i]));
+        try testing.expect(max_diff <= 2e-2);
+    }
 }
 
 fn cpu() mlx.mlx_stream {

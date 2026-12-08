@@ -1,0 +1,9 @@
+const uint C = y_shape[1];
+const size_t n4 = (size_t)y_shape[0] * C / 4;
+const size_t i = thread_position_in_grid.x;
+if (i >= n4) return;
+const size_t e = i * 4;
+const int c = int(e % C);
+const float4 v = float4(*(const device vec<T, 4>*)(y + e)) + float4(*(const device vec<T, 4>*)(b + c));
+const float4 u = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+*(device vec<T, 4>*)(o + e) = vec<T, 4>(0.5f * v * (1.0f + precise::tanh(u)));
