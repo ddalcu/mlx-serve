@@ -54,28 +54,22 @@ pub const KVCacheEntry = struct {
     shared_view: bool = false,
     /// Rows the restored snapshot had written; only read while `shared_view`.
     shared_rows: usize = 0,
-    /// Cached storage buffer dimensions (`[buf_b, buf_h, buf_cap, k_dim/v_dim]`); 0 = unknown.
-    buf_cap: usize = 0,
-    buf_b: c_int = 0,
-    buf_h: c_int = 0,
-    k_dim: c_int = 0,
-    v_dim: c_int = 0,
 };
 
 pub fn newEmptyKVEntry() KVCacheEntry {
     return .{
-        .keys = .{},
-        .values = .{},
-        .keys_scales = .{},
-        .keys_biases = .{},
-        .values_scales = .{},
-        .values_biases = .{},
-        .key_view = .{},
-        .value_view = .{},
-        .key_scales_view = .{},
-        .key_biases_view = .{},
-        .value_scales_view = .{},
-        .value_biases_view = .{},
+        .keys = mlx.mlx_array_new(),
+        .values = mlx.mlx_array_new(),
+        .keys_scales = mlx.mlx_array_new(),
+        .keys_biases = mlx.mlx_array_new(),
+        .values_scales = mlx.mlx_array_new(),
+        .values_biases = mlx.mlx_array_new(),
+        .key_view = mlx.mlx_array_new(),
+        .value_view = mlx.mlx_array_new(),
+        .key_scales_view = mlx.mlx_array_new(),
+        .key_biases_view = mlx.mlx_array_new(),
+        .value_scales_view = mlx.mlx_array_new(),
+        .value_biases_view = mlx.mlx_array_new(),
         .offset = 0,
         .initialized = false,
     };
@@ -102,26 +96,6 @@ pub fn freeKVEntry(e: *KVCacheEntry) void {
     _ = mlx.mlx_array_free(e.key_biases_view);
     _ = mlx.mlx_array_free(e.value_scales_view);
     _ = mlx.mlx_array_free(e.value_biases_view);
-}
-
-fn copyEntryBufMeta(dst: *KVCacheEntry, src: *const KVCacheEntry) void {
-    dst.buf_cap = src.buf_cap;
-    dst.buf_b = src.buf_b;
-    dst.buf_h = src.buf_h;
-    dst.k_dim = src.k_dim;
-    dst.v_dim = src.v_dim;
-}
-
-fn populateBufMeta(entry: *KVCacheEntry) void {
-    const k_sh = mlx.getShape(entry.keys);
-    if (k_sh.len < 4) return;
-    const v_sh = mlx.getShape(entry.values);
-    if (v_sh.len < 4) return;
-    entry.buf_b = k_sh[0];
-    entry.buf_h = k_sh[1];
-    entry.buf_cap = @intCast(k_sh[2]);
-    entry.k_dim = k_sh[3];
-    entry.v_dim = v_sh[3];
 }
 
 pub const KVCache = struct {
@@ -213,7 +187,6 @@ pub const KVCache = struct {
                     try mlx.check(mlx.mlx_array_set(&out[i].values_scales, src.values_scales));
                     try mlx.check(mlx.mlx_array_set(&out[i].values_biases, src.values_biases));
                 }
-                copyEntryBufMeta(&out[i], &src);
             }
         }
         return .{ .entries = out, .step = self.step, .allocator = self.allocator, .config = self.config };
@@ -243,7 +216,6 @@ pub const KVCache = struct {
                 }
                 dst.shared_view = true;
                 dst.shared_rows = src.offset - src.base;
-                copyEntryBufMeta(dst, &src);
             }
         }
         self.step = snap.step;
@@ -281,12 +253,6 @@ pub const KVCache = struct {
                     _ = mlx.mlx_array_free(@field(dst.*, f));
                     @field(dst.*, f) = copy;
                 }
-            }
-            if (src.buf_cap > 0) {
-                copyEntryBufMeta(dst, &src);
-                dst.buf_cap = b - a;
-            } else {
-                populateBufMeta(dst);
             }
             rings += 1;
         }
@@ -329,7 +295,6 @@ pub const KVCache = struct {
             }
             dst.shared_view = true;
             dst.shared_rows = src.offset - src.base;
-            copyEntryBufMeta(dst, &src);
         }
     }
 
@@ -676,23 +641,24 @@ pub const KVCache = struct {
         max_seq: u32,
     ) !void {
         const entry = &self.entries[layer];
-        resetArray(&entry.key_view);
-        resetArray(&entry.value_view);
-        resetArray(&entry.key_scales_view);
-        resetArray(&entry.key_biases_view);
-        resetArray(&entry.value_scales_view);
-        resetArray(&entry.value_biases_view);
-
-        if (entry.initialized and entry.buf_cap == 0) {
-            populateBufMeta(entry);
-        }
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        _ = mlx.mlx_array_free(entry.key_scales_view);
+        _ = mlx.mlx_array_free(entry.key_biases_view);
+        _ = mlx.mlx_array_free(entry.value_scales_view);
+        _ = mlx.mlx_array_free(entry.value_biases_view);
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
+        entry.key_scales_view = mlx.mlx_array_new();
+        entry.key_biases_view = mlx.mlx_array_new();
+        entry.value_scales_view = mlx.mlx_array_new();
+        entry.value_biases_view = mlx.mlx_array_new();
 
         const q_shape = mlx.getShape(new_kq.q);
         const vq_shape = mlx.getShape(new_vq.q);
         const sc_shape = mlx.getShape(new_kq.scales);
         const vsc_shape = mlx.getShape(new_vq.scales);
-        const new_len_c: c_int = q_shape[2];
-        const new_len: usize = @intCast(new_len_c);
+        const new_len: usize = @intCast(q_shape[2]);
         const B = q_shape[0];
         const heads = q_shape[1];
         const q_last = q_shape[3];
@@ -719,25 +685,18 @@ pub const KVCache = struct {
             try growQuantBuf(s, &entry.keys_biases, g, B, heads, sc_last, ksc_dt);
             try growQuantBuf(s, &entry.values_scales, g, B, heads, vsc_last, vsc_dt);
             try growQuantBuf(s, &entry.values_biases, g, B, heads, vsc_last, vsc_dt);
-            entry.buf_cap = @intCast(g.cap);
-            entry.buf_b = B;
-            entry.buf_h = heads;
-            entry.k_dim = q_last;
-            entry.v_dim = vq_last;
             entry.base += g.drop;
             entry.initialized = true;
         }
 
-        const buf_cap = if (entry.buf_cap > 0) entry.buf_cap else bufferCapacity(entry.keys);
-
         // 5. slice_update each buffer at offset.
         const at = entry.offset - entry.base;
-        try writeAtOffsetKnown(s, &entry.keys, at, new_len_c, B, heads, q_last, new_kq.q);
-        try writeAtOffsetKnown(s, &entry.values, at, new_len_c, B, heads, vq_last, new_vq.q);
-        try writeAtOffsetKnown(s, &entry.keys_scales, at, new_len_c, B, heads, sc_last, new_kq.scales);
-        try writeAtOffsetKnown(s, &entry.keys_biases, at, new_len_c, B, heads, sc_last, new_kq.biases);
-        try writeAtOffsetKnown(s, &entry.values_scales, at, new_len_c, B, heads, vsc_last, new_vq.scales);
-        try writeAtOffsetKnown(s, &entry.values_biases, at, new_len_c, B, heads, vsc_last, new_vq.biases);
+        try writeAtOffset(s, &entry.keys, at, new_kq.q);
+        try writeAtOffset(s, &entry.values, at, new_vq.q);
+        try writeAtOffset(s, &entry.keys_scales, at, new_kq.scales);
+        try writeAtOffset(s, &entry.keys_biases, at, new_kq.biases);
+        try writeAtOffset(s, &entry.values_scales, at, new_vq.scales);
+        try writeAtOffset(s, &entry.values_biases, at, new_vq.biases);
 
         // 6. Update offset / step.
         entry.offset += new_len;
@@ -755,21 +714,19 @@ pub const KVCache = struct {
             total - @as(c_int, @intCast(max_seq))
         else
             0;
-        try buildSliceViewKnown(s, &entry.key_view, entry.keys, buf_cap, B, heads, q_last, total, view_start);
-        try buildSliceViewKnown(s, &entry.value_view, entry.values, buf_cap, B, heads, vq_last, total, view_start);
-        try buildSliceViewKnown(s, &entry.key_scales_view, entry.keys_scales, buf_cap, B, heads, sc_last, total, view_start);
-        try buildSliceViewKnown(s, &entry.key_biases_view, entry.keys_biases, buf_cap, B, heads, sc_last, total, view_start);
-        try buildSliceViewKnown(s, &entry.value_scales_view, entry.values_scales, buf_cap, B, heads, vsc_last, total, view_start);
-        try buildSliceViewKnown(s, &entry.value_biases_view, entry.values_biases, buf_cap, B, heads, vsc_last, total, view_start);
+        try buildSliceView(s, &entry.key_view, entry.keys, total, view_start);
+        try buildSliceView(s, &entry.value_view, entry.values, total, view_start);
+        try buildSliceView(s, &entry.key_scales_view, entry.keys_scales, total, view_start);
+        try buildSliceView(s, &entry.key_biases_view, entry.keys_biases, total, view_start);
+        try buildSliceView(s, &entry.value_scales_view, entry.values_scales, total, view_start);
+        try buildSliceView(s, &entry.value_biases_view, entry.values_biases, total, view_start);
     }
 
     /// `update` for a layer that attends only its last `window` keys: the buffer keeps the newest
     /// `keep` rows (>= window) and drops the rest on its next grow, so it stays near keep + one
     /// chunk however long the sequence runs. Positions stay absolute (`offset`, `step`).
     pub fn updateSliding(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32, window: u32, keep: u32) !DenseKVView {
-        if (std.debug.runtime_safety) {
-            std.debug.assert(keep >= window and max_seq <= keep + @as(u32, @intCast(mlx.getShape(new_k)[2])));
-        }
+        std.debug.assert(keep >= window and max_seq <= keep + @as(u32, @intCast(mlx.getShape(new_k)[2])));
         const e = &self.entries[layer];
         e.keep = keep;
         e.window = window;
@@ -790,11 +747,10 @@ pub const KVCache = struct {
     fn planGrow(self: *const KVCache, entry: *const KVCacheEntry, new_len: usize) ?Grow {
         const rows = entry.offset - entry.base;
         const oversized = self.restoredOversized(entry, new_len);
-        const cap_now = entryCapacity(entry);
-        if (entry.initialized and !oversized and rows + new_len <= cap_now) return null;
+        if (entry.initialized and !oversized and rows + new_len <= bufferCapacity(entry.keys)) return null;
         const drop: usize = if (entry.initialized and entry.keep > 0 and rows > entry.keep) (rows - entry.keep) / ring_drop_align * ring_drop_align else 0;
         const kept: usize = if (entry.initialized) rows - drop else 0;
-        const cur_cap = if (oversized) rows else cap_now;
+        const cur_cap = if (oversized) rows else if (entry.initialized) bufferCapacity(entry.keys) else 0;
         const cap = if (entry.keep > 0) nextCapacity(cur_cap, kept + new_len) else self.nextCapacityReserved(cur_cap, kept + new_len);
         return .{ .cap = @intCast(cap), .drop = drop, .kept = kept };
     }
@@ -829,23 +785,20 @@ pub const KVCache = struct {
         // 1. Free stale views — drops refcount on buffer → enables buffer donation.
         //    Reset the handles at once: a failing op below must not leave freed
         //    handles for `freeKVEntry` to free again.
-        resetArray(&entry.key_view);
-        resetArray(&entry.value_view);
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
 
-        // Sync cached metadata if an external loader (e.g. disk_tier) populated storage directly.
-        if (entry.initialized and entry.buf_cap == 0) {
-            populateBufMeta(entry);
-        }
-
-        // 2. Get shape info from new_k once: [B, heads, new_len, head_dim]. The V
+        // 2. Get shape info from new_k: [B, heads, new_len, head_dim]. The V
         //    head dim is read off new_v, NOT new_k: an MLA arch scores over
         //    nope+rope (192) but stores values at v_head_dim (128), and MLX's
         //    SDPA serves exactly that pair with a fused vector kernel. Every
         //    buffer below is sized from its own operand; the two are identical
         //    on every symmetric arch, so this is a strict generalization.
         const new_shape = mlx.getShape(new_k);
-        const new_len_c: c_int = new_shape[2];
-        const new_len: usize = @intCast(new_len_c);
+        const new_len: usize = @intCast(new_shape[2]);
+        const v_head_dim = mlx.getShape(new_v)[3];
 
         const grow = self.planGrow(entry, new_len);
         if (entry.shared_view) {
@@ -860,39 +813,19 @@ pub const KVCache = struct {
             entry.shared_view = false;
         }
 
-        // 3. Grow buffer if needed (read new_v's shape only on the first grow or an unknown record).
+        // 3. Grow buffer if needed
         if (grow) |g| {
-            const v_head_dim: c_int = if (entry.buf_cap > 0 and entry.v_dim > 0) entry.v_dim else mlx.getShape(new_v)[3];
             const dtype = mlx.mlx_array_dtype(new_k);
             kv_cap_buf_grows += 1;
             try growQuantBuf(s, &entry.keys, g, new_shape[0], new_shape[1], new_shape[3], dtype);
             try growQuantBuf(s, &entry.values, g, new_shape[0], new_shape[1], v_head_dim, dtype);
-            entry.buf_cap = @intCast(g.cap);
-            entry.buf_b = new_shape[0];
-            entry.buf_h = new_shape[1];
-            entry.k_dim = new_shape[3];
-            entry.v_dim = v_head_dim;
             entry.base += g.drop;
             entry.initialized = true;
         }
 
-        // The entry's recorded buffer dims: every grow, restore and ring tail sets them, and an outside loader's buffers
-        // are read once above. A record that is still unknown (0) reads the arrays.
-        const meta = entry.buf_cap > 0;
-        const buf_b = if (meta) entry.buf_b else new_shape[0];
-        const buf_h = if (meta) entry.buf_h else new_shape[1];
-        const k_dim = if (meta) entry.k_dim else new_shape[3];
-        const v_dim = if (meta and entry.v_dim > 0) entry.v_dim else mlx.getShape(new_v)[3];
-        const buf_cap = if (meta) entry.buf_cap else bufferCapacity(entry.keys);
-
-        if (std.debug.runtime_safety and meta) {
-            assertEntryBufMeta(entry);
-        }
-
         // 4. slice_update — write new_k/new_v into buffer at offset
-        const write_off = entry.offset - entry.base;
-        try writeAtOffsetKnown(s, &entry.keys, write_off, new_len_c, buf_b, buf_h, k_dim, new_k);
-        try writeAtOffsetKnown(s, &entry.values, write_off, new_len_c, buf_b, buf_h, v_dim, new_v);
+        try writeAtOffset(s, &entry.keys, entry.offset - entry.base, new_k);
+        try writeAtOffset(s, &entry.values, entry.offset - entry.base, new_v);
 
         // 5. Update offset and absolute step
         entry.offset += new_len;
@@ -913,11 +846,11 @@ pub const KVCache = struct {
         else
             0;
 
-        // buildSliceViewKnown takes the whole-buffer shortcut itself (mlx-lm's
-        // optimization: no slice when the view covers the buffer) and uses
-        // each buffer's own cached last dim, so K and V may differ in width.
-        try buildSliceViewKnown(s, &entry.key_view, entry.keys, buf_cap, buf_b, buf_h, k_dim, total, view_start);
-        try buildSliceViewKnown(s, &entry.value_view, entry.values, buf_cap, buf_b, buf_h, v_dim, total, view_start);
+        // buildSliceView takes the whole-buffer shortcut itself (mlx-lm's
+        // optimization: no slice when the view covers the buffer) and reads
+        // each buffer's own last dim, so K and V may differ in width.
+        try buildSliceView(s, &entry.key_view, entry.keys, total, view_start);
+        try buildSliceView(s, &entry.value_view, entry.values, total, view_start);
 
         return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = @intCast(bufferCapacity(entry.keys)) };
     }
@@ -962,33 +895,6 @@ pub const KVCache = struct {
         }
     }
 
-    fn resetArray(arr: *mlx.mlx_array) void {
-        if (arr.ctx != null) {
-            _ = mlx.mlx_array_free(arr.*);
-            arr.* = .{};
-        }
-    }
-
-    fn assertEntryBufMeta(entry: *const KVCacheEntry) void {
-        const k_sh = mlx.getShape(entry.keys);
-        const v_sh = mlx.getShape(entry.values);
-        std.debug.assert(k_sh.len >= 4 and v_sh.len >= 4);
-        std.debug.assert(entry.buf_b == k_sh[0] and entry.buf_h == k_sh[1]);
-        std.debug.assert(entry.buf_cap == @as(usize, @intCast(k_sh[2])));
-        std.debug.assert(entry.k_dim == k_sh[3] and entry.v_dim == v_sh[3]);
-    }
-
-    fn entryCapacity(entry: *const KVCacheEntry) usize {
-        if (!entry.initialized) return 0;
-        if (entry.buf_cap > 0) {
-            if (std.debug.runtime_safety) {
-                std.debug.assert(entry.buf_cap == bufferCapacity(entry.keys));
-            }
-            return entry.buf_cap;
-        }
-        return bufferCapacity(entry.keys);
-    }
-
     pub fn bufferCapacity(arr: mlx.mlx_array) usize {
         const shape = mlx.getShape(arr);
         if (shape.len < 3) return 0;
@@ -1021,7 +927,7 @@ pub const KVCache = struct {
     pub fn residentCapacityTokens(self: *const KVCache) usize {
         var fold = CapacityFold{};
         // A sliding ring is billed as a fixed per-slot term, never by its capacity.
-        for (self.entries) |*e| fold.add(if (e.initialized and e.keep == 0) entryCapacity(e) else null);
+        for (self.entries) |*e| fold.add(if (e.initialized and e.keep == 0) bufferCapacity(e.keys) else null);
         return fold.result();
     }
 
@@ -1063,46 +969,30 @@ pub const KVCache = struct {
         }
     }
 
-    fn writeAtOffsetKnown(
-        s: mlx.mlx_stream,
-        buf: *mlx.mlx_array,
-        offset: usize,
-        new_len: c_int,
-        b: c_int,
-        h: c_int,
-        dim: c_int,
-        new_chunk: mlx.mlx_array,
-    ) !void {
+    fn writeAtOffset(s: mlx.mlx_stream, buf: *mlx.mlx_array, offset: usize, new_chunk: mlx.mlx_array) !void {
+        const new_shape = mlx.getShape(new_chunk);
+        const new_len: c_int = new_shape[2];
+        const buf_shape = mlx.getShape(buf.*);
         const off: c_int = @intCast(offset);
         const off_end: c_int = off + new_len;
         const su_start = [_]c_int{ 0, 0, off, 0 };
-        const su_stop = [_]c_int{ b, h, off_end, dim };
+        const su_stop = [_]c_int{ buf_shape[0], buf_shape[1], off_end, buf_shape[3] };
         const su_strides = [_]c_int{ 1, 1, 1, 1 };
-        var updated: mlx.mlx_array = .{};
-        errdefer if (updated.ctx != null) {
-            _ = mlx.mlx_array_free(updated);
-        };
+        var updated = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(updated);
         try mlx.check(mlx.mlx_slice_update(&updated, buf.*, new_chunk, &su_start, 4, &su_stop, 4, &su_strides, 4, s));
         _ = mlx.mlx_array_free(buf.*);
         buf.* = updated;
     }
 
-    fn buildSliceViewKnown(
-        s: mlx.mlx_stream,
-        view: *mlx.mlx_array,
-        buf: mlx.mlx_array,
-        buf_cap: usize,
-        b: c_int,
-        h: c_int,
-        dim: c_int,
-        total: c_int,
-        view_start: c_int,
-    ) !void {
+    fn buildSliceView(s: mlx.mlx_stream, view: *mlx.mlx_array, buf: mlx.mlx_array, total: c_int, view_start: c_int) !void {
+        const buf_cap = bufferCapacity(buf);
         if (view_start == 0 and @as(usize, @intCast(total)) == buf_cap) {
             try mlx.check(mlx.mlx_array_set(view, buf));
         } else {
+            const cur_shape = mlx.getShape(buf);
             const v_start = [_]c_int{ 0, 0, view_start, 0 };
-            const v_stop = [_]c_int{ b, h, total, dim };
+            const v_stop = [_]c_int{ cur_shape[0], cur_shape[1], total, cur_shape[3] };
             const v_strides = [_]c_int{ 1, 1, 1, 1 };
             try mlx.check(mlx.mlx_slice(view, buf, &v_start, 4, &v_stop, 4, &v_strides, 4, s));
         }
@@ -1197,38 +1087,39 @@ pub const KVCache = struct {
             if (len >= entry.offset) continue;
 
             // Free stale views (all 6: dense + 4 quant scale/bias views)
-            resetArray(&entry.key_view);
-            resetArray(&entry.value_view);
+            _ = mlx.mlx_array_free(entry.key_view);
+            _ = mlx.mlx_array_free(entry.value_view);
+            entry.key_view = mlx.mlx_array_new();
+            entry.value_view = mlx.mlx_array_new();
             if (self.config.scheme != .off) {
-                resetArray(&entry.key_scales_view);
-                resetArray(&entry.key_biases_view);
-                resetArray(&entry.value_scales_view);
-                resetArray(&entry.value_biases_view);
+                _ = mlx.mlx_array_free(entry.key_scales_view);
+                _ = mlx.mlx_array_free(entry.key_biases_view);
+                _ = mlx.mlx_array_free(entry.value_scales_view);
+                _ = mlx.mlx_array_free(entry.value_biases_view);
+                entry.key_scales_view = mlx.mlx_array_new();
+                entry.key_biases_view = mlx.mlx_array_new();
+                entry.value_scales_view = mlx.mlx_array_new();
+                entry.value_biases_view = mlx.mlx_array_new();
             }
 
             if (len == 0) {
                 _ = mlx.mlx_array_free(entry.keys);
                 _ = mlx.mlx_array_free(entry.values);
-                entry.keys = .{};
-                entry.values = .{};
+                entry.keys = mlx.mlx_array_new();
+                entry.values = mlx.mlx_array_new();
                 if (self.config.scheme != .off) {
                     _ = mlx.mlx_array_free(entry.keys_scales);
                     _ = mlx.mlx_array_free(entry.keys_biases);
                     _ = mlx.mlx_array_free(entry.values_scales);
                     _ = mlx.mlx_array_free(entry.values_biases);
-                    entry.keys_scales = .{};
-                    entry.keys_biases = .{};
-                    entry.values_scales = .{};
-                    entry.values_biases = .{};
+                    entry.keys_scales = mlx.mlx_array_new();
+                    entry.keys_biases = mlx.mlx_array_new();
+                    entry.values_scales = mlx.mlx_array_new();
+                    entry.values_biases = mlx.mlx_array_new();
                 }
                 entry.initialized = false;
                 entry.offset = 0;
                 entry.base = 0;
-                entry.buf_cap = 0;
-                entry.buf_b = 0;
-                entry.buf_h = 0;
-                entry.k_dim = 0;
-                entry.v_dim = 0;
                 continue;
             }
 
@@ -1355,12 +1246,6 @@ pub const KVCacheSnapshot = struct {
                     out[i].keys_biases = try trimRowsOwned(src.keys_biases, keep, s);
                     out[i].values_scales = try trimRowsOwned(src.values_scales, keep, s);
                     out[i].values_biases = try trimRowsOwned(src.values_biases, keep, s);
-                }
-                if (src.buf_cap > 0) {
-                    copyEntryBufMeta(&out[i], &src);
-                    out[i].buf_cap = keep;
-                } else {
-                    populateBufMeta(&out[i]);
                 }
             }
         }

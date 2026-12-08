@@ -50,12 +50,6 @@ const intree = @import("plugin/intree.zig");
 /// The schedule line is logged once a process, at the first prompt that runs it.
 var conc_logged = false;
 
-/// Whether a prompt's sliding rings are snapshotted at its end (`KVCache.ringTail`): only a RAM hot-cache entry of the
-/// slot's own commits it. Everywhere else the snapshot's copies and its eval are thrown away at the request's end.
-pub fn shouldCaptureRingTail(has_cache: bool, ram_enabled: bool, max_entries: u32, has_module_binding: bool, cache_variant: u64) bool {
-    return has_cache and ram_enabled and max_entries > 0 and !has_module_binding and cache_variant == 0;
-}
-
 fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: usize) !void {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
     const capture = if (slot.prefix_cache) |hc| hc.ram_enabled and hc.max_entries > 0 else false;
@@ -693,11 +687,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             // before any post-init field write.
             .logprobs_n = slot.logprobs_n,
             .prompt_logprobs = if (slot.prompt_logprobs) slot.freshPromptLogprobs() else null,
-            // Only a RAM hot-cache entry of the slot's own commits the ring tail, so only then is it snapshotted.
-            .capture_ring_tail = if (slot.prefix_cache) |hc|
-                shouldCaptureRingTail(true, hc.ram_enabled, hc.max_entries, module_binding != null, slot.cache_variant)
-            else
-                false,
         },
     ) catch |err| {
         cancelled_prefill = err == error.Cancelled;
@@ -796,13 +785,4 @@ test "sumInflightGeneratedTokens sums active slots, excludes finished/cancelled/
     a.finished = true;
     b.finished = true;
     try testing.expectEqual(@as(u64, 0), sumInflightGeneratedTokens(active[0..]));
-}
-
-test "shouldCaptureRingTail: only a slot that commits to a RAM hot cache of its own snapshots its rings" {
-    try testing.expect(shouldCaptureRingTail(true, true, 4, false, 0));
-    try testing.expect(!shouldCaptureRingTail(false, true, 4, false, 0));
-    try testing.expect(!shouldCaptureRingTail(true, false, 4, false, 0));
-    try testing.expect(!shouldCaptureRingTail(true, true, 0, false, 0));
-    try testing.expect(!shouldCaptureRingTail(true, true, 4, true, 0));
-    try testing.expect(!shouldCaptureRingTail(true, true, 4, false, 1));
 }

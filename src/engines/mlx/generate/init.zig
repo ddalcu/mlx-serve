@@ -1020,7 +1020,7 @@ pub fn initWithOptions(
     var ring_tail: ?KVCacheSnapshot = null;
     errdefer if (ring_tail) |*t| t.deinit();
     const tail_at: ?usize = if (ssm_checkpoints.items.len > 0) ssm_checkpoints.items[ssm_checkpoints.items.len - 1].pos else if (ctx.ssm_entries != null) 0 else null;
-    if (options.capture_ring_tail and tail_at != 0) ring_tail = ctx.cache.ringTail(tail_at, xfm.s) catch |e| blk: {
+    if (tail_at != 0) ring_tail = ctx.cache.ringTail(tail_at, xfm.s) catch |e| blk: {
         log.debug("[hot-cache] no ring tail: {s}\n", .{@errorName(e)});
         break :blk null;
     };
