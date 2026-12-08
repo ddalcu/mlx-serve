@@ -35,38 +35,6 @@ fn half(b: []const u8, off: usize) f32 {
     return @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, b[off..][0..2], .little))));
 }
 
-const bit_mask16 = @Vector(16, u8){ 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
-
-/// Expands two bitmask bytes into 16 lanes of `0` or `16` (fifth bit of Q5_0/Q5_1 codes).
-inline fn expandHighBits16(b0: u8, b1: u8) @Vector(16, u8) {
-    const bytes: @Vector(16, u8) = .{ b0, b0, b0, b0, b0, b0, b0, b0, b1, b1, b1, b1, b1, b1, b1, b1 };
-    return @select(u8, (bytes & bit_mask16) != @as(@Vector(16, u8), @splat(0)), @as(@Vector(16, u8), @splat(16)), @as(@Vector(16, u8), @splat(0)));
-}
-
-/// Unpacks 16 bytes of 4 packed 2-bit codes each (LSB first) into 64 unsigned `0..3` codes.
-inline fn unpackQ2_0(src: *const [16]u8, dst: *[64]u8) void {
-    const V16 = @Vector(16, u8);
-    const v: V16 = src.*;
-    const mask3: V16 = @splat(3);
-    const p0 = v & mask3;
-    const p1 = (v >> @splat(@as(u3, 2))) & mask3;
-    const p2 = (v >> @splat(@as(u3, 4))) & mask3;
-    const p3 = v >> @splat(@as(u3, 6));
-    // Interleave (p0, p1) -> 32 bytes and (p2, p3) -> 32 bytes, then interleave 2-byte pairs.
-    const zip_lo = [16]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 2, ~@as(i32, 2), 3, ~@as(i32, 3), 4, ~@as(i32, 4), 5, ~@as(i32, 5), 6, ~@as(i32, 6), 7, ~@as(i32, 7) };
-    const zip_hi = [16]i32{ 8, ~@as(i32, 8), 9, ~@as(i32, 9), 10, ~@as(i32, 10), 11, ~@as(i32, 11), 12, ~@as(i32, 12), 13, ~@as(i32, 13), 14, ~@as(i32, 14), 15, ~@as(i32, 15) };
-    const e01_lo = @shuffle(u8, p0, p1, zip_lo);
-    const e01_hi = @shuffle(u8, p0, p1, zip_hi);
-    const e23_lo = @shuffle(u8, p2, p3, zip_lo);
-    const e23_hi = @shuffle(u8, p2, p3, zip_hi);
-    const pair_lo = [16]i32{ 0, 1, ~@as(i32, 0), ~@as(i32, 1), 2, 3, ~@as(i32, 2), ~@as(i32, 3), 4, 5, ~@as(i32, 4), ~@as(i32, 5), 6, 7, ~@as(i32, 6), ~@as(i32, 7) };
-    const pair_hi = [16]i32{ 8, 9, ~@as(i32, 8), ~@as(i32, 9), 10, 11, ~@as(i32, 10), ~@as(i32, 11), 12, 13, ~@as(i32, 12), ~@as(i32, 13), 14, 15, ~@as(i32, 14), ~@as(i32, 15) };
-    dst[0..16].* = @shuffle(u8, e01_lo, e23_lo, pair_lo);
-    dst[16..32].* = @shuffle(u8, e01_lo, e23_lo, pair_hi);
-    dst[32..48].* = @shuffle(u8, e01_hi, e23_hi, pair_lo);
-    dst[48..64].* = @shuffle(u8, e01_hi, e23_hi, pair_hi);
-}
-
 /// One row of whole GGUF blocks (`src`) as codes `q[in]` and one scale and bias per `groupOf(ty)` weights.
 pub fn decodeRow(ty: GgmlType, src: []const u8, q: []u8, scale: []f32, bias: []f32) void {
     const be = ty.blockElems();
@@ -79,7 +47,7 @@ pub fn decodeRow(ty: GgmlType, src: []const u8, q: []u8, scale: []f32, bias: []f
         switch (ty) {
             .q2_0 => {
                 const d = half(b, 0);
-                unpackQ2_0(b[2..18], qs[0..64]);
+                quants.unpackQ2_0(b[2..18], qs[0..64]);
                 scale[g] = d;
                 bias[g] = -d;
             },
@@ -96,8 +64,8 @@ pub fn decodeRow(ty: GgmlType, src: []const u8, q: []u8, scale: []f32, bias: []f
                 const d = half(b, 0);
                 const at: usize = if (ty == .q5_0) 6 else 8;
                 const v: @Vector(16, u8) = b[at..][0..16].*;
-                const h_lo = expandHighBits16(b[at - 4], b[at - 3]);
-                const h_hi = expandHighBits16(b[at - 2], b[at - 1]);
+                const h_lo = quants.expandHighBits16(b[at - 4], b[at - 3]);
+                const h_hi = quants.expandHighBits16(b[at - 2], b[at - 1]);
                 qs[0..16].* = (v & @as(@Vector(16, u8), @splat(0x0F))) | h_lo;
                 qs[16..32].* = (v >> @splat(@as(u3, 4))) | h_hi;
                 scale[g] = d;
@@ -117,20 +85,12 @@ pub fn decodeRow(ty: GgmlType, src: []const u8, q: []u8, scale: []f32, bias: []f
                 const scales = b[4..16];
                 const qh_v: @Vector(32, u8) = if (five) b[16..48].* else @splat(0);
                 const ql_all = if (five) b[48..176] else b[16..144];
-                const zero32: @Vector(32, u8) = @splat(0);
-                const sixteen32: @Vector(32, u8) = @splat(16);
-                const mask0f: @Vector(32, u8) = @splat(0x0F);
                 for (0..4) |j| {
                     const ql: @Vector(32, u8) = ql_all[32 * j ..][0..32].*;
                     inline for (0..2) |h| {
                         const sub = 2 * j + h;
                         const sm = scaleMinK4(sub, scales);
-                        var codes: @Vector(32, u8) = if (h == 0) ql & mask0f else ql >> @splat(@as(u3, 4));
-                        if (five) {
-                            const hbit: @Vector(32, u8) = @splat(@as(u8, 1) << @intCast(sub));
-                            codes |= @select(u8, (qh_v & hbit) != zero32, sixteen32, zero32);
-                        }
-                        qs[32 * sub ..][0..32].* = codes;
+                        qs[32 * sub ..][0..32].* = quants.unpackK45Sub(ql, qh_v, sub, h == 1, five);
                         scale[g + sub] = d * sm[0];
                         bias[g + sub] = -min * sm[1];
                     }

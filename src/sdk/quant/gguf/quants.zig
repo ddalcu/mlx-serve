@@ -135,12 +135,10 @@ pub fn dequantize(ty: GgmlType, src: []const u8, dst: []f32) Error!void {
     }
 }
 
-fn q2_0(b: []const u8, y: []f32) void {
+/// Unpacks 16 bytes of 4 packed 2-bit codes each (LSB first) into 64 unsigned `0..3` codes.
+pub inline fn unpackQ2_0(src: *const [16]u8, dst: *[64]u8) void {
     const V16 = @Vector(16, u8);
-    const V8F = @Vector(8, f32);
-    const vd: V8F = @splat(half(b, 0));
-    const one: V8F = @splat(1.0);
-    const v: V16 = b[2..18].*;
+    const v: V16 = src.*;
     const mask3: V16 = @splat(3);
     const p0 = v & mask3;
     const p1 = (v >> @splat(@as(u3, 2))) & mask3;
@@ -154,18 +152,21 @@ fn q2_0(b: []const u8, y: []f32) void {
     const e23_hi = @shuffle(u8, p2, p3, zip_hi);
     const pair_lo = [16]i32{ 0, 1, ~@as(i32, 0), ~@as(i32, 1), 2, 3, ~@as(i32, 2), ~@as(i32, 3), 4, 5, ~@as(i32, 4), ~@as(i32, 5), 6, 7, ~@as(i32, 6), ~@as(i32, 7) };
     const pair_hi = [16]i32{ 8, 9, ~@as(i32, 8), ~@as(i32, 9), 10, 11, ~@as(i32, 10), ~@as(i32, 11), 12, 13, ~@as(i32, 12), ~@as(i32, 13), 14, 15, ~@as(i32, 14), ~@as(i32, 15) };
-    const chunks = [4]V16{
-        @shuffle(u8, e01_lo, e23_lo, pair_lo),
-        @shuffle(u8, e01_lo, e23_lo, pair_hi),
-        @shuffle(u8, e01_hi, e23_hi, pair_lo),
-        @shuffle(u8, e01_hi, e23_hi, pair_hi),
-    };
-    inline for (0..4) |c| {
-        const arr: [16]u8 = chunks[c];
-        const lo8: V8F = @floatFromInt(@as(@Vector(8, u8), arr[0..8].*));
-        const hi8: V8F = @floatFromInt(@as(@Vector(8, u8), arr[8..16].*));
-        y[c * 16 ..][0..8].* = (lo8 - one) * vd;
-        y[c * 16 + 8 ..][0..8].* = (hi8 - one) * vd;
+    dst[0..16].* = @shuffle(u8, e01_lo, e23_lo, pair_lo);
+    dst[16..32].* = @shuffle(u8, e01_lo, e23_lo, pair_hi);
+    dst[32..48].* = @shuffle(u8, e01_hi, e23_hi, pair_lo);
+    dst[48..64].* = @shuffle(u8, e01_hi, e23_hi, pair_hi);
+}
+
+fn q2_0(b: []const u8, y: []f32) void {
+    const V8F = @Vector(8, f32);
+    const vd: V8F = @splat(half(b, 0));
+    const one: V8F = @splat(1.0);
+    var qs: [64]u8 = undefined;
+    unpackQ2_0(b[2..18], &qs);
+    inline for (0..8) |c| {
+        const qf: V8F = @floatFromInt(@as(@Vector(8, u8), qs[c * 8 ..][0..8].*));
+        y[c * 8 ..][0..8].* = (qf - one) * vd;
     }
 }
 
@@ -187,6 +188,24 @@ fn sign(bits: u8, j: usize) f32 {
 }
 
 const bit_mask16 = @Vector(16, u8){ 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+
+/// Expands two bitmask bytes into 16 lanes of `0` or `16` (fifth bit of Q5_0/Q5_1 codes).
+pub inline fn expandHighBits16(b0: u8, b1: u8) @Vector(16, u8) {
+    const V16 = @Vector(16, u8);
+    const bytes: V16 = .{ b0, b0, b0, b0, b0, b0, b0, b0, b1, b1, b1, b1, b1, b1, b1, b1 };
+    return @select(u8, (bytes & bit_mask16) != @as(V16, @splat(0)), @as(V16, @splat(16)), @as(V16, @splat(0)));
+}
+
+/// Unpacks one 32-weight sub-block of Q4_K (`five == false`) or Q5_K (`five == true`) into `0..15` / `0..31` codes.
+pub inline fn unpackK45Sub(ql: @Vector(32, u8), qh: @Vector(32, u8), sub: usize, comptime high_nibble: bool, five: bool) @Vector(32, u8) {
+    const V32 = @Vector(32, u8);
+    var codes: V32 = if (!high_nibble) ql & @as(V32, @splat(0x0F)) else ql >> @splat(@as(u3, 4));
+    if (five) {
+        const hbit: V32 = @splat(@as(u8, 1) << @intCast(sub));
+        codes |= @select(u8, (qh & hbit) != @as(V32, @splat(0)), @as(V32, @splat(16)), @as(V32, @splat(0)));
+    }
+    return codes;
+}
 
 /// Q4_0 / Q4_1: 16 nibble bytes at `qs`, low nibbles first; y = (q + off) * d + m.
 fn q4_0(b: []const u8, y: []f32, off: f32, m: f32, qs: usize) void {
@@ -214,18 +233,8 @@ fn q5_0(b: []const u8, y: []f32, off: f32, m: f32, qs: usize) void {
     const voff: V8F = @splat(off);
     const vm: V8F = @splat(m);
     const raw: V16 = b[qs..][0..16].*;
-    const b0 = b[qs - 4];
-    const b1 = b[qs - 3];
-    const b2 = b[qs - 2];
-    const b3 = b[qs - 1];
-    const zero16: V16 = @splat(0);
-    const sixteen16: V16 = @splat(16);
-    const hlo_b: V16 = .{ b0, b0, b0, b0, b0, b0, b0, b0, b1, b1, b1, b1, b1, b1, b1, b1 };
-    const hhi_b: V16 = .{ b2, b2, b2, b2, b2, b2, b2, b2, b3, b3, b3, b3, b3, b3, b3, b3 };
-    const hlo = @select(u8, (hlo_b & bit_mask16) != zero16, sixteen16, zero16);
-    const hhi = @select(u8, (hhi_b & bit_mask16) != zero16, sixteen16, zero16);
-    const lo: [16]u8 = (raw & @as(V16, @splat(0x0F))) | hlo;
-    const hi: [16]u8 = (raw >> @splat(@as(u3, 4))) | hhi;
+    const lo: [16]u8 = (raw & @as(V16, @splat(0x0F))) | expandHighBits16(b[qs - 4], b[qs - 3]);
+    const hi: [16]u8 = (raw >> @splat(@as(u3, 4))) | expandHighBits16(b[qs - 2], b[qs - 1]);
     inline for (0..2) |k| {
         const ql: V8F = @floatFromInt(@as(@Vector(8, u8), lo[k * 8 ..][0..8].*));
         const qh: V8F = @floatFromInt(@as(@Vector(8, u8), hi[k * 8 ..][0..8].*));
@@ -349,9 +358,6 @@ fn q45K(b: []const u8, y: []f32, comptime five: bool) void {
     const scales = b[4..16];
     const qh_v: V32 = if (five) b[16..48].* else @splat(0);
     const qs = if (five) b[48..176] else b[16..144];
-    const zero32: V32 = @splat(0);
-    const sixteen32: V32 = @splat(16);
-    const mask0f: V32 = @splat(0x0F);
     var yi: usize = 0;
     for (0..4) |j| {
         const ql: V32 = qs[32 * j ..][0..32].*;
@@ -360,12 +366,7 @@ fn q45K(b: []const u8, y: []f32, comptime five: bool) void {
             const sm = scaleMinK4(sub, scales);
             const dl: V8F = @splat(d * sm[0]);
             const ml: V8F = @splat(min * sm[1]);
-            var codes: V32 = if (h == 0) ql & mask0f else ql >> @splat(@as(u3, 4));
-            if (five) {
-                const hbit: V32 = @splat(@as(u8, 1) << @intCast(sub));
-                codes |= @select(u8, (qh_v & hbit) != zero32, sixteen32, zero32);
-            }
-            const arr: [32]u8 = codes;
+            const arr: [32]u8 = unpackK45Sub(ql, qh_v, sub, h == 1, five);
             inline for (0..4) |c| {
                 const qf: V8F = @floatFromInt(@as(@Vector(8, u8), arr[c * 8 ..][0..8].*));
                 y[yi + c * 8 ..][0..8].* = dl * qf - ml;
