@@ -510,10 +510,24 @@ pub const NgramTable = struct {
     }
 
     /// Only the inference thread may use the reader pool or update its measured policy.
-    fn refreshAfterWarm(self: *const NgramTable, rows: usize) void {
+    fn refreshAfterWarm(self: *const NgramTable, rows: usize, kv_len: u64) void {
         const p = self.pool orelse return;
         if (plePrefillPrefetchMode() != .kv_gated) return;
-        if (p.warm_finished.swap(false, .acq_rel)) self.calibrate(.warmed) else if (p.recheckDue(rows)) self.calibrate(.recheck);
+        const min_kv = plePrefillPrefetchMinKv();
+        const kv_step = pleKvRecheckStep(kv_len, min_kv);
+        if (kv_step == 0) p.kv_calib_step = 0;
+        if (p.warm_finished.swap(false, .acq_rel)) {
+            self.calibrate(.warmed);
+            p.kv_calib_step = kv_step;
+        } else if (kv_step > p.kv_calib_step and rows >= PREFILL_SAY_MIN_ROWS) {
+            // Re-measure at `min_kv` and every `PLE_KV_RECHECK_STEP` (64K) thereafter: resident
+            // hosts stay SERIAL (~10x faster than 131k preads), while a host that evicts PLE
+            // mid-band flips to POOLED within 8 chunks instead of waiting until the next 256K mark.
+            self.calibrate(.recheck);
+            if (p.calib.serial_ns > 0 and p.calib.pool_ns > 0) p.kv_calib_step = kv_step;
+        } else if (p.recheckDue(rows)) {
+            self.calibrate(.recheck);
+        }
     }
 
     fn calibrate(self: *const NgramTable, phase: CalibrationPhase) void {
@@ -707,11 +721,14 @@ pub const NgramTable = struct {
         // Raw BF16 arm rides no pool (single region, no dequant): serial walk.
         if (self.bits == 16) return self.gatherSerial(row_ids, out);
         const need: usize = self.partLen(0) + 2 * self.partLen(1);
-        // Avoid pool wakeups on resident tables unless calibration or long KV warrants them.
+        // Avoid pool wakeups on resident tables unless calibration or uncalibrated long KV warrants them.
         const wide = row_ids.len > PrefetchPool.MAX_ROWS;
-        if (wide) self.refreshAfterWarm(row_ids.len);
+        if (wide) self.refreshAfterWarm(row_ids.len, kv_len);
         const prefer_pool = if (self.pool) |p| p.prefer_pool else false;
-        const wide_ok = !wide or plePrefillPrefetchEnabled(kv_len, prefer_pool);
+        const min_kv = plePrefillPrefetchMinKv();
+        const kv_step = pleKvRecheckStep(kv_len, min_kv);
+        const kv_calibrated = if (self.pool) |p| (kv_step > 0 and p.kv_calib_step >= kv_step) else false;
+        const wide_ok = !wide or plePrefillPrefetchEnabled(kv_len, prefer_pool, kv_calibrated);
         // Announce the arm that actually runs, not the lever that permits it.
         const readable = self.fd >= 0 or self.embedded != null;
         const pooled = wide_ok and self.pool != null and readable and need <= PrefetchPool.ROW_BUF;
@@ -826,6 +843,8 @@ const PrefetchPool = struct {
     /// Re-measures of a POOLED warm verdict so far, and prefill-width gathers to the next (0 = none due).
     rechecks: u8 = 0,
     recheck_in: u32 = 0,
+    /// Highest `kv_len / min_kv` boundary already calibrated on this run (0 = below first boundary).
+    kv_calib_step: u64 = 0,
     mu: std.Io.Mutex = .init,
     cv: std.Io.Condition = .init,
     gen: u64 = 0,
@@ -953,8 +972,15 @@ fn notePrefillGatherArm(pooled: bool, rows: usize, prefer_pool: bool) void {
 pub var ple_prefill_prefetch_override: ?bool = null;
 pub var ple_prefill_min_kv_override: ?u64 = null;
 
-/// Long KV can evict a table that was resident at load. This gate supplements calibration.
+/// Long KV can evict a table that was resident at load. Past this threshold, re-measure
+/// SERIAL vs POOLED every `PLE_KV_RECHECK_STEP` tokens so mid-band eviction is caught promptly.
 pub const PREFILL_PREFETCH_MIN_KV: u64 = 262144;
+pub const PLE_KV_RECHECK_STEP: u64 = 65_536;
+
+pub fn pleKvRecheckStep(kv_len: u64, min_kv: u64) u64 {
+    if (min_kv == 0 or kv_len < min_kv) return 0;
+    return 1 + (kv_len - min_kv) / PLE_KV_RECHECK_STEP;
+}
 
 pub const PrefillPrefetchMode = enum { off, kv_gated, on };
 
@@ -998,11 +1024,11 @@ pub fn plePrefillPrefetchArm(serial_ns: u64, pool_ns: u64) bool {
     return @as(u128, pool_ns) * 100 < @as(u128, serial_ns) * 80;
 }
 
-pub fn plePrefillPrefetchWanted(mode: PrefillPrefetchMode, kv_len: u64, min_kv: u64, prefer_pool: bool) bool {
+pub fn plePrefillPrefetchWanted(mode: PrefillPrefetchMode, kv_len: u64, min_kv: u64, prefer_pool: bool, kv_calibrated: bool) bool {
     return switch (mode) {
         .off => false,
         .on => true,
-        .kv_gated => prefer_pool or kv_len >= min_kv,
+        .kv_gated => prefer_pool or (!kv_calibrated and kv_len >= min_kv),
     };
 }
 
@@ -1015,8 +1041,8 @@ fn plePrefillPrefetchMode() PrefillPrefetchMode {
     return if (v) .on else .off;
 }
 
-fn plePrefillPrefetchEnabled(kv_len: u64, prefer_pool: bool) bool {
-    return plePrefillPrefetchWanted(plePrefillPrefetchMode(), kv_len, plePrefillPrefetchMinKv(), prefer_pool);
+fn plePrefillPrefetchEnabled(kv_len: u64, prefer_pool: bool, kv_calibrated: bool) bool {
+    return plePrefillPrefetchWanted(plePrefillPrefetchMode(), kv_len, plePrefillPrefetchMinKv(), prefer_pool, kv_calibrated);
 }
 
 pub fn bf16ToF32(u: u16) f32 {
@@ -1355,18 +1381,22 @@ pub const Qwen4State = struct {
     }
 };
 
-test "ngram prefill prefetch is KV-GATED: a short prompt walks, a long one pools" {
+test "ngram prefill prefetch is KV-GATED: uncalibrated long KV pools, calibrated long KV trusts measurement" {
     const min = PREFILL_PREFETCH_MIN_KV;
-    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, 0, min, false));
+    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, 0, min, false, false));
     for ([_]u64{ 4096, 8192, 16_384, 65_536, 131_072, 262_143 }) |kv| {
-        try testing.expect(!plePrefillPrefetchWanted(.kv_gated, kv, min, false));
+        try testing.expect(!plePrefillPrefetchWanted(.kv_gated, kv, min, false, false));
     }
-    try testing.expect(plePrefillPrefetchWanted(.kv_gated, min, min, false));
-    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 355_000, min, false));
-    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 8192, 4096, false));
-    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, 8192, 131_072, false));
-    try testing.expect(!plePrefillPrefetchWanted(.off, 1_000_000, min, false));
-    try testing.expect(plePrefillPrefetchWanted(.on, 0, min, false));
+    // Uncalibrated long KV falls back to POOLED safely; once calibrated at that KV step, trusts prefer_pool.
+    try testing.expect(plePrefillPrefetchWanted(.kv_gated, min, min, false, false));
+    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 355_000, min, false, false));
+    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, min, min, false, true));
+    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, 1_000_000, min, false, true));
+    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 1_000_000, min, true, true));
+    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 8192, 4096, false, false));
+    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, 8192, 131_072, false, false));
+    try testing.expect(!plePrefillPrefetchWanted(.off, 1_000_000, min, false, false));
+    try testing.expect(plePrefillPrefetchWanted(.on, 0, min, false, false));
 }
 
 test "ngram prefill calibration: margin, invalid timers and explicit overrides" {
@@ -1376,9 +1406,9 @@ test "ngram prefill calibration: margin, invalid timers and explicit overrides" 
     }
     try testing.expect(!plePrefillPrefetchArm(0, 1000));
     try testing.expect(!plePrefillPrefetchArm(std.math.maxInt(u64), std.math.maxInt(u64)));
-    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 0, PREFILL_PREFETCH_MIN_KV, true));
-    try testing.expect(!plePrefillPrefetchWanted(.off, 1_000_000, 0, true));
-    try testing.expect(plePrefillPrefetchWanted(.on, 0, PREFILL_PREFETCH_MIN_KV, false));
+    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 0, PREFILL_PREFETCH_MIN_KV, true, false));
+    try testing.expect(!plePrefillPrefetchWanted(.off, 1_000_000, 0, true, false));
+    try testing.expect(plePrefillPrefetchWanted(.on, 0, PREFILL_PREFETCH_MIN_KV, false, false));
 }
 
 test "ngram prefill calibration: warm measurements replace the cold policy" {
@@ -1631,16 +1661,33 @@ test "ngram prefill gather: 4096 rows through the pool equal the direct mmap rea
     try testing.expect(!said(0, 0));
     try testing.expect(!said(1, 1) and !said(1, 0));
 
-    // Past the threshold the same gather rides the pool.
-    t.gather(ids, got, 131_072);
-    try testing.expectEqual(before + ROWS / PrefetchPool.MAX_ROWS, pool.runs.load(.monotonic));
+    // Past the threshold: crossing `min_kv` triggers calibration, and advancing another
+    // `PLE_KV_RECHECK_STEP` (64K) inside the band re-measures even after a SERIAL verdict.
+    t.gather(ids, got, 65_536);
+    const cal_rounds: u64 = PLE_CALIBRATION_TRIALS * PLE_CALIBRATION_ROWS / PrefetchPool.MAX_ROWS;
+    try testing.expectEqual(@as(u64, 1), pool.kv_calib_step);
+    const expected_after_kv1 = before + cal_rounds + if (pool.prefer_pool) ROWS / PrefetchPool.MAX_ROWS else 0;
+    try testing.expectEqual(expected_after_kv1, pool.runs.load(.monotonic));
+    try testing.expectEqualSlices(f32, ref, got);
+
+    pool.prefer_pool = false;
+    const before_kv2 = pool.runs.load(.monotonic);
+    t.gather(ids, got, 65_536 + PLE_KV_RECHECK_STEP);
+    try testing.expectEqual(@as(u64, 2), pool.kv_calib_step);
+    const expected_after_kv2 = before_kv2 + cal_rounds + if (pool.prefer_pool) ROWS / PrefetchPool.MAX_ROWS else 0;
+    try testing.expectEqual(expected_after_kv2, pool.runs.load(.monotonic));
+    try testing.expectEqualSlices(f32, ref, got);
+
+    // If calibration chose POOLED (or when prefer_pool is true), subsequent gathers at that KV step pool.
+    pool.prefer_pool = true;
+    const pooled_before = pool.runs.load(.monotonic);
+    t.gather(ids, got, 65_536 + PLE_KV_RECHECK_STEP);
+    try testing.expectEqual(pooled_before + ROWS / PrefetchPool.MAX_ROWS, pool.runs.load(.monotonic));
     try testing.expect(said(1, 1));
     try testing.expect(!said(1, 0));
-
     try testing.expectEqualSlices(f32, ref, got);
 
     // A measured pool win must engage below the KV gate without changing any row.
-    pool.prefer_pool = true;
     const calibrated_before = pool.runs.load(.monotonic);
     t.gather(ids, got, 8192);
     try testing.expectEqual(calibrated_before + ROWS / PrefetchPool.MAX_ROWS, pool.runs.load(.monotonic));
@@ -1682,6 +1729,7 @@ test "ngram prefill gather: 4096 rows through the pool equal the direct mmap rea
 
     // Warming must publish a refresh without borrowing the inference thread's reader pool.
     ple_prefill_prefetch_override = null;
+    const phase_before_warm = pool.calib.phase;
     warm_override = true;
     const before_warm = pool.runs.load(.monotonic);
     t.startWarm();
@@ -1689,7 +1737,7 @@ test "ngram prefill gather: 4096 rows through the pool equal the direct mmap rea
     t.warm_thread = null;
     try testing.expectEqual(before_warm, pool.runs.load(.monotonic));
     try testing.expect(pool.warm_finished.load(.acquire));
-    try testing.expectEqual(CalibrationPhase.load, pool.calib.phase);
+    try testing.expectEqual(phase_before_warm, pool.calib.phase);
 
     // Decode and explicit overrides leave refresh pending; automatic prefill consumes it once.
     t.gather(dec, d_got, 0);
