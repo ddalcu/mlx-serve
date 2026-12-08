@@ -4,6 +4,7 @@
 //! table has no hook for yet is refused by name, never served on a path that ignores it.
 
 const std = @import("std");
+const port = @import("../admission/port.zig");
 const abi = @import("../../../abi/plugin.zig");
 const quant_abi = @import("../../../abi/quant.zig");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -218,13 +219,13 @@ fn quantizeHead(w: *model.Weights, b: *const plugin_config.Binding, config: *con
 
 /// A streamed bank shares the ceiling with one prompt at 16K + 1K and the wired margin.
 fn streamRoom(config: *const ModelConfig) u64 {
-    return streamRoomAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(), @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
+    return streamRoomAt(config, port.reading(.stream_room, .static, config, 0), @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
 }
 
 /// The decode phase's room (`LoadCtx.stream_room_decode`): a built-in GLM's or Ling's decode bill in place of its prompt
 /// bill; 0 for every other model, whose decode room stays its prompt room (`LoadCtx.decodeRoom`).
 fn streamRoomDecode(config: *const ModelConfig) u64 {
-    return streamRoomDecodeAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(), @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
+    return streamRoomDecodeAt(config, port.reading(.stream_room, .static, config, 0), @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
 }
 
 fn streamRoomDecodeAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64 {
@@ -1138,7 +1139,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     // A placeholder only the tokenizer names (RADIO's `<image>`) comes from the engine config, which read it.
     if (b.parsed.caps.images and b.parsed.placeholder_ids.image == 0) b.parsed.placeholder_ids.image = config.image_token_id;
     var settings_buf: [256]u8 = undefined;
-    const ceiling = @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling();
+    const ceiling = port.reading(.stream_room, .static, config, 0);
     // A streamed bank's calibration applies only under this server's key; a key that cannot be read is none.
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
     defer if (fit_key) |k| a.free(k);

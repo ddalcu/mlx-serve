@@ -1,6 +1,8 @@
 //! prefix-cache and SSM checkpoint settings; hot-cache plan, SSD-first budgets, prefixCacheMemForLoad
 
 const std = @import("std");
+const port = @import("port.zig");
+const mlx = @import("../../../mlx/ffi.zig");
 const system = @import("../../../sdk/util/system.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -14,9 +16,6 @@ const manualServed = @import("context.zig").manualServed;
 const recordedContext = @import("context.zig").recordedContext;
 const autoContextFrom = @import("context.zig").autoContextFrom;
 const getEffectiveContextLength = @import("context.zig").getEffectiveContextLength;
-const staticGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling;
-const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
-const idleCacheGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").idleCacheGpuMemoryCeiling;
 const safeContextForBudget = @import("context.zig").safeContextForBudget;
 const defaultKvBits = @import("bills.zig").defaultKvBits;
 const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
@@ -311,7 +310,7 @@ fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, ac
     return resolvedContextForLoad(
         recordedContext(config),
         0,
-        currentGpuMemoryCeiling(config, active_mem),
+        port.reading(.cache_plan, .live, config, active_mem),
         active_mem,
         ctxSizingCacheReserve(config),
         prefillTransientReserve(config, kv_bits, chunk),
@@ -325,7 +324,7 @@ fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, ac
 pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, revise: scheduler_mod.BudgetRevise, idle_out: *u64) u64 {
     // RAM-first default: no idle allowance. Written first so every early return carries it.
     idle_out.* = 0;
-    var active_mem: usize = @intCast(system.memoryNow().active);
+    var active_mem: usize = @intCast(port.active(.cache_plan));
     active_mem -|= @as(usize, @intCast(@min(revise.exclude_bytes, std.math.maxInt(usize))));
     const kv_bits: u64 = defaultKvBits(config);
     // Arch gate: the budget resolver changed three inputs at once (static ceiling, the
@@ -337,7 +336,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
         const ctx_kv: u64 = (kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config)) *|
             getEffectiveContextLength(config) +| slotFixedKvBytes(config, kv_bits, chunk);
         const ask = ungatedHotCacheAsk(config, requested, http_server.launch().prefix_cache_mem_explicit, kv_bits, getEffectiveContextLength(config), chunk);
-        const idle_ceiling = idleCacheGpuMemoryCeiling(config, active_mem);
+        const idle_ceiling = port.reading(.cache_plan, .idle, config, active_mem);
         const transient = prefillTransientReserve(config, kv_bits, chunk);
         // An auto context was sized beside a cache share (`computeMemoryContext`): the cache keeps that share of what
         // nobody holds, though the context's KV, not yet allocated, takes every byte past it.
@@ -363,12 +362,12 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     // SSD-first takes the budget before the RAM-first plan: its resident entry IS the live KV.
     const ssd_chunk: u64 = pinPrefillChunk(config);
     // Not `getEffectiveContextLength`: on an auto boot it is still unpinned here.
-    const ssd_ctx_kv: u64 = ssdFirstSessionKvBytes(config, kv_bits, staticGpuMemoryCeiling(), active_mem, @intCast(ssd_chunk));
+    const ssd_ctx_kv: u64 = ssdFirstSessionKvBytes(config, kv_bits, port.reading(.cache_plan, .static, config, 0), active_mem, @intCast(ssd_chunk));
     // Static ceiling on both arms (the budget is a property of the machine), and the clamp
     // reserve at the same width `planHotCache` reserves for: the ladder floor on an arch that
     // re-bills per request. The session is billed at the pinned width, the budget at the floor.
     const ssd_clamp_reserve: u64 = prefillTransientReserve(config, kv_bits, clampReserveWidth(config, @intCast(ssd_chunk)));
-    if (ssdFirstBudgetForLoad(config, requested, staticGpuMemoryCeiling(), active_mem, ssd_ctx_kv, ssd_clamp_reserve, idle_out, revise.quiet)) |b| return b;
+    if (ssdFirstBudgetForLoad(config, requested, port.reading(.cache_plan, .static, config, 0), active_mem, ssd_ctx_kv, ssd_clamp_reserve, idle_out, revise.quiet)) |b| return b;
     // Pin first, then hand the pinned width in as the override.
     const pinned: u32 = pinPrefillChunk(config);
     // Not `getEffectiveContextLength`: still a placeholder on an auto boot.
@@ -378,7 +377,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     const plan = planHotCache(
         config,
         kv_bits,
-        staticGpuMemoryCeiling(),
+        port.reading(.cache_plan, .static, config, 0),
         active_mem,
         ctx_tokens,
         sizerCtxKvBytes(config, kv_bits),
@@ -388,8 +387,8 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     publishResolvedPrefixCacheMem(plan.budget);
     if (revise.quiet) return plan.budget;
     // Say so when the box is under external pressure right now, but do not shrink the budget for it.
-    const live_ceiling: u64 = currentGpuMemoryCeiling(config, active_mem);
-    if (live_ceiling < staticGpuMemoryCeiling()) {
+    const live_ceiling: u64 = port.reading(.cache_plan, .live, config, active_mem);
+    if (live_ceiling < port.reading(.cache_plan, .static, config, 0)) {
         const free_gb = @as(f64, @floatFromInt(live_ceiling -| active_mem)) / (1024.0 * 1024.0 * 1024.0);
         log.info("[hot-cache] budget {d} MB (static ceiling); free at load {d:.1} GB — live admission will evict as needed\n", .{ plan.budget >> 20, free_gb });
     }

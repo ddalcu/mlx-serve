@@ -19,6 +19,7 @@ const sdk = @import("../../sdk/root.zig");
 const fixture = @import("fixture.zig");
 const intree = @import("../../engines/mlx/plugin/intree.zig");
 const prefix_cache = @import("../../engines/mlx/cache/prefix_cache.zig");
+const admission_port = @import("../../engines/mlx/admission/port.zig");
 const verdict = @import("../../engines/mlx/batching/verdict.zig");
 const env = @import("../../env.zig");
 const Generator = @import("../../engines/mlx/generate/generator.zig").Generator;
@@ -412,8 +413,8 @@ const Requests = struct {
         const id = hc.entries.items[0].module.?.disk_id.?;
         try h.finishDisk();
         try testing.expect(hc.disk.?.entryWholeOnDisk(id));
-        hc.setBudget(1);
-        hc.setBudget(0);
+        hc.setBudget(admission_port.test_grant, 1);
+        hc.setBudget(admission_port.test_grant, 0);
         try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
         return id;
     }

@@ -44,8 +44,9 @@ const specInitWiring = @import("spec/wiring.zig").specInitWiring;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
+const port = @import("admission/port.zig");
 
-fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: usize) !void {
+fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: usize) error{PluginForwardFailed}!void {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
     const capture = if (slot.prefix_cache) |hc| hc.ram_enabled and hc.max_entries > 0 else false;
     const v = plugin_driver.auxBeginPrompt(binding.xfm, id, slot.full_prompt, slot.vision_embeddings, n, capture);
@@ -111,6 +112,28 @@ pub const ModuleImportProbe = struct {
         const staged = @import("cache/budget.zig").stagedHostBytes(self.sch) -| self.body_bytes;
         return self.peak <= @import("admission/prefill_chunk.zig").prefillHeadroomNow(self.cfg, staged);
     }
+
+    /// The port's claim on `hc`: `site` names the claim, and its hot-cache pass evicts LRU entries until the peak fits.
+    pub fn claimOn(self: *@This(), site: port.Site, hc: *prefix_cache_mod.HotPrefixCache, seq_tokens: u64, owner: port.Owner) bool {
+        const Claim = struct {
+            probe: *ModuleImportProbe,
+            hc: *prefix_cache_mod.HotPrefixCache,
+            seq_tokens: u64,
+            fn fitsNow(ctx: *anyopaque) bool {
+                const c: *@This() = @ptrCast(@alignCast(ctx));
+                return ModuleImportProbe.fits(c.probe);
+            }
+            fn evict(ctx: *anyopaque, g: port.Grant, _: bool) bool {
+                const c: *@This() = @ptrCast(@alignCast(ctx));
+                return c.hc.evictLruToAdmit(g, c.seq_tokens, c.probe, ModuleImportProbe.fits, false).admitted;
+            }
+        };
+        var claim: Claim = .{ .probe = self, .hc = hc, .seq_tokens = seq_tokens };
+        const admitted = port.claim(site, &.{ .ctx = &claim, .fits = Claim.fitsNow, .hooks = .{ .evict = Claim.evict }, .bytes = self.peak, .owner = owner }) == .admit;
+        // Residency is republished after every restore claim, evicted or not.
+        publishHotCacheResidency(self.sch);
+        return admitted;
+    }
 };
 
 /// Plan and admit before loading any part. Keep all inputs private until exact restore and prompt setup succeed.
@@ -127,9 +150,7 @@ fn restoreDiskModule(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Mod
     const inventory = d.moduleInventory(match.disk_id) orelse return false;
     peak = try moduleImportPeak(peak, inventory);
     var probe: ModuleImportProbe = .{ .sch = sch, .cfg = slot.model.config orelse return false, .peak = peak };
-    const admitted = hc.evictLruToAdmit(slot.full_prompt.len, &probe, ModuleImportProbe.fits, false).admitted;
-    publishHotCacheResidency(sch);
-    if (!admitted) {
+    if (!probe.claimOn(.module_restore, hc, slot.full_prompt.len, slot.admission)) {
         log.info("[disk-cache] module import id={d} skipped: peak {d} bytes does not fit\n", .{ match.disk_id, peak });
         return false;
     }
@@ -463,69 +484,125 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 .enable_mtp = slot.enable_mtp,
                 .fits = fits_fn,
             };
-            var fits = Probe.call(&probe);
-            // The encoder cache is the cheapest memory to give back: a miss costs one encode.
-            if (!fits) if (slot.model.vision_encoder) |ve| if (ve.emb_cache.bytes > 0) {
-                log.info("[scheduler] prefill does not fit: dropping {d}MB of cached media embeddings\n", .{ve.emb_cache.bytes / (1024 * 1024)});
-                ve.emb_cache.clear();
-                fits = Probe.call(&probe);
-            };
-            // A resident video pack is memory its next request can reload: give it back before refusing.
-            if (!fits) if (gen_mod.releaseMediaResidency() > 0) {
-                log.info("[scheduler] prefill does not fit: released the resident media cache\n", .{});
-                fits = Probe.call(&probe);
-            };
-            // A shared restore is billed a whole second copy; taking the entry over moves it instead.
-            if (!fits and !hot_checked_out and hot_matched > 0) if (slot.prefix_cache) |hc| {
-                if (hc.checkoutRestored(@intFromPtr(slot), slot.full_prompt.len)) {
-                    hot_checked_out = true;
-                    probe.warm_will_donate = true;
-                    fits = Probe.call(&probe);
+            // The prompt's give-back steps; the port's policy runs them in its order (`port.spec(.prompt)`).
+            const Prompt = struct {
+                sch: *Scheduler,
+                slot: *Slot,
+                cfg: *const model_mod.ModelConfig,
+                probe: *Probe,
+                module_binding: ?prefix_cache_mod.ModuleBinding,
+                hot_matched: *u32,
+                hot_checked_out: *bool,
+                prefill_tokens: *[]const u32,
+                admitted_prefill_chunk: *u32,
+                evicted_live_bytes: *u64,
+                err: ?error{PluginForwardFailed} = null,
+
+                fn of(ctx: *anyopaque) *@This() {
+                    return @ptrCast(@alignCast(ctx));
                 }
-            };
-            if (!fits) {
-                // The width admission was billed at, read before anything is evicted.
-                if (scheduler_mod.prefill_request_chunk) |pick_pre| {
-                    admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
+                fn fits(ctx: *anyopaque) bool {
+                    return Probe.call(of(ctx).probe);
                 }
-                // Per-model, off the slot: `sch.hot_prefix_cache` is whichever model loaded last.
-                // Captured by pointer: a `|hc|` capture would evict from a stack copy.
-                const report = if (slot.prefix_cache) |hc|
-                    // Never evict the entry this request restored from: its buffers are shared.
-                    hc.evictLruToAdmit(slot.full_prompt.len, &probe, Probe.call, true)
-                else
-                    prefix_cache_mod.EvictionReport{ .admitted = false };
-                publishHotCacheResidency(sch);
-                // What the allocator returned, not what the cache was billed for.
-                evicted_live_bytes = report.bytes;
-                fits = report.admitted;
-                if (!fits and hot_matched > 0) if (module_binding) |binding| {
-                    // The live state pins the buffers it shares with its entry. Drop it once.
-                    try beginModulePrompt(slot, binding, 0);
-                    hot_matched = 0;
-                    prefill_tokens = slot.full_prompt;
-                    slot.restored_entry = 0;
-                    probe.warm_matched = 0;
-                    probe.warm_capacity = 0;
-                    probe.warm_will_donate = false;
-                    publishHotCacheResidency(sch);
-                    // Dropping the restore can also unpin buffers shared with remaining entries.
-                    const cold_report = slot.prefix_cache.?.evictLruToAdmit(slot.full_prompt.len, &probe, Probe.call, false);
-                    evicted_live_bytes += cold_report.bytes;
-                    fits = cold_report.admitted;
-                    publishHotCacheResidency(sch);
-                };
-                if (!fits) {
-                    log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
-                    if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
-                        slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
+                fn media(ctx: *anyopaque, i: u8) ?bool {
+                    const p = of(ctx);
+                    switch (i) {
+                        // The encoder cache is the cheapest memory to give back: a miss costs one encode.
+                        0 => {
+                            const ve = p.slot.model.vision_encoder orelse return false;
+                            if (ve.emb_cache.bytes == 0) return false;
+                            log.info("[scheduler] prefill does not fit: dropping {d}MB of cached media embeddings\n", .{ve.emb_cache.bytes / (1024 * 1024)});
+                            ve.emb_cache.clear();
+                            return true;
+                        },
+                        // A resident video pack is memory its next request can reload.
+                        1 => {
+                            if (gen_mod.releaseMediaResidency() == 0) return false;
+                            log.info("[scheduler] prefill does not fit: released the resident media cache\n", .{});
+                            return true;
+                        },
+                        else => return null,
                     }
-                    // Not `error.OutOfMemory` (the MLX latch's name, a 503): this is a request the
-                    // machine cannot hold, a named 400.
-                    return error.PrefillDoesNotFit;
                 }
+                /// A shared restore is billed a whole second copy; taking the entry over moves it instead.
+                fn takeOver(ctx: *anyopaque) bool {
+                    const p = of(ctx);
+                    if (p.hot_checked_out.* or p.hot_matched.* == 0) return false;
+                    const hc = p.slot.prefix_cache orelse return false;
+                    if (!hc.checkoutRestored(@intFromPtr(p.slot), p.slot.full_prompt.len)) return false;
+                    p.hot_checked_out.* = true;
+                    p.probe.warm_will_donate = true;
+                    return true;
+                }
+                fn evict(ctx: *anyopaque, g: port.Grant, after_own: bool) bool {
+                    const p = of(ctx);
+                    const pr = p.probe;
+                    // The width admission was billed at, read before anything is evicted.
+                    if (!after_own) if (scheduler_mod.prefill_request_chunk) |pick_pre| {
+                        p.admitted_prefill_chunk.* = pick_pre(p.cfg, p.slot.full_prompt.len, p.slot.max_tokens, p.slot.cache.config, pr.warm_matched, pr.warm_capacity, pr.warm_will_donate, pr.enable_mtp);
+                    };
+                    // Per-model, off the slot: `sch.hot_prefix_cache` is whichever model loaded last. The first pass
+                    // never evicts the entry this request restored from: its buffers are shared.
+                    const report = if (p.slot.prefix_cache) |hc|
+                        hc.evictLruToAdmit(g, p.slot.full_prompt.len, pr, Probe.call, !after_own)
+                    else
+                        prefix_cache_mod.EvictionReport{ .admitted = false };
+                    publishHotCacheResidency(p.sch);
+                    // What the allocator returned, not what the cache was billed for.
+                    p.evicted_live_bytes.* += report.bytes;
+                    return report.admitted;
+                }
+                /// The live state pins the buffers it shares with its entry: drop the restore once.
+                fn own(ctx: *anyopaque) bool {
+                    const p = of(ctx);
+                    if (p.hot_matched.* == 0) return false;
+                    const binding = p.module_binding orelse return false;
+                    beginModulePrompt(p.slot, binding, 0) catch |err| {
+                        p.err = err;
+                        return false;
+                    };
+                    p.hot_matched.* = 0;
+                    p.prefill_tokens.* = p.slot.full_prompt;
+                    p.slot.restored_entry = 0;
+                    p.probe.warm_matched = 0;
+                    p.probe.warm_capacity = 0;
+                    p.probe.warm_will_donate = false;
+                    publishHotCacheResidency(p.sch);
+                    return true;
+                }
+            };
+            var prompt: Prompt = .{
+                .sch = sch,
+                .slot = slot,
+                .cfg = cfg,
+                .probe = &probe,
+                .module_binding = module_binding,
+                .hot_matched = &hot_matched,
+                .hot_checked_out = &hot_checked_out,
+                .prefill_tokens = &prefill_tokens,
+                .admitted_prefill_chunk = &admitted_prefill_chunk,
+                .evicted_live_bytes = &evicted_live_bytes,
+            };
+            const verdict = port.claim(.prompt, &.{
+                .ctx = &prompt,
+                .fits = Prompt.fits,
+                .hooks = .{ .media = Prompt.media, .take_over = Prompt.takeOver, .evict = Prompt.evict, .own = Prompt.own },
+                .owner = slot.admission,
+            });
+            if (prompt.err) |err| return err;
+            if (verdict != .admit) {
+                log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
+                if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
+                    slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
+                }
+                // Not `error.OutOfMemory` (the MLX latch's name, a 503): this is a request the
+                // machine cannot hold, a named 400.
+                return error.PrefillDoesNotFit;
             }
         }
+    } else {
+        // No bill installed (a harness): the port still decides, on the claim alone.
+        if (port.claim(.prompt, &.{ .ctx = slot, .owner = slot.admission }) != .admit) return error.PrefillDoesNotFit;
     }
 
     // The prefill width for this request, chosen after the admission pass evicted. Falls

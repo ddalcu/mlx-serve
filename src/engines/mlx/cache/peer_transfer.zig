@@ -22,6 +22,7 @@ const forceGpuFamilyFallback = @import("../../../mlx/device.zig").forceGpuFamily
 const publishHotCacheResidency = @import("budget.zig").publishHotCacheResidency;
 const stagedHostBytes = @import("budget.zig").stagedHostBytes;
 const prefillHeadroomNow = @import("../admission/prefill_chunk.zig").prefillHeadroomNow;
+const port = @import("../admission/port.zig");
 const module_record = @import("ssd/module_record.zig");
 const nowMsMonotonic = io_util.nowMsMonotonic;
 const requests = @import("../../../host/gpu_thread/requests.zig");
@@ -236,7 +237,9 @@ fn tipHit(
     var plan_peak: u64 = 0;
     if (!plugin_driver.auxImportPlan(binding.xfm, header, &plan_peak).isOk()) return .none;
     const peak = prefill_mod.moduleImportPeak(plan_peak, inventory) catch return .{ .refused = .no_memory };
-    if (peak > prefillHeadroomNow(cfg, stagedHostBytes(@constCast(sch)))) return .{ .refused = .no_memory };
+    var readback: PeakAsk = .{ .peak = peak, .cfg = cfg, .staged = stagedHostBytes(@constCast(sch)) };
+    const readback_ask = readback.ask();
+    if (port.claim(.peer_export_readback, &readback_ask) != .admit) return .{ .refused = .no_memory };
 
     var arrays = d.loadModuleParts(ref.id) catch return .none;
     defer d.freeNamed(&arrays);
@@ -354,6 +357,10 @@ fn exportWireModuleOnce(
         if (variant != 0 or pick == .tail) return .not_found;
         const hybrid = cfg.needsSsmEntries();
         const m = (if (session != 0) hc.kvSessionMatch(session, quant_config, hybrid) else hc.kvExportMatch(prompt_ids, has_tools, quant_config, hybrid, 1)) orelse return .not_found;
+        const copy_owner = port.open(.peer_export_copy);
+        defer port.finish(copy_owner);
+        if (port.claim(.peer_export_copy, &.{ .ctx = @constCast(m.entry), .bytes = m.entry.kv_bytes, .owner = copy_owner }) != .admit) return .no_memory;
+        port.pass(copy_owner);
         var enc = peer_kv.encode(allocator, m, xfm.s) catch |err| return if (err == error.UnsupportedState) .unsupported_model else err;
         defer enc.deinit();
         const in: peer_wire.EnvelopeInput = .{
@@ -406,6 +413,12 @@ fn exportWireModuleOnce(
 
     var plugin_import_peak: u64 = 0;
     if (admit_transfer_budget and !plugin_driver.auxImportPlan(binding.xfm, exp.header[0..exp.out.header_len], &plugin_import_peak).isOk()) return .no_memory;
+    var copy_bytes: u64 = 0;
+    for (inv) |t| copy_bytes +|= t.bytes;
+    const copy_owner = port.open(.peer_export_copy);
+    defer port.finish(copy_owner);
+    if (port.claim(.peer_export_copy, &.{ .ctx = exp, .bytes = copy_bytes, .owner = copy_owner }) != .admit) return .no_memory;
+    port.pass(copy_owner);
     try materializeExportTensors(exp.tensors[0..exp.out.tensor_len], xfm.s);
     const arrays = try allocator.alloc(mlx.mlx_array, exp.out.tensor_len);
     defer allocator.free(arrays);
@@ -455,7 +468,11 @@ fn writeExport(
         try std.math.add(u64, try prefill_mod.moduleImportPeak(plugin_import_peak, in.tensors), @intCast(total_len))
     else
         0;
-    if (admit_transfer_budget and planned_peak > prefillHeadroomNow(cfg, stagedHostBytes(@constCast(sch))) +| hc.residentBytes()) return .no_memory;
+    if (admit_transfer_budget) {
+        var receiver: PeakAsk = .{ .peak = planned_peak, .cfg = cfg, .staged = stagedHostBytes(@constCast(sch)), .resident = hc.residentBytes() };
+        const receiver_ask = receiver.ask();
+        if (!port.alone(.peer_export_receiver, &receiver_ask)) return .no_memory;
+    }
     if (admit_transfer_budget and !http_server.reserveCacheExportBytes(@intCast(total_len))) return .no_memory;
     var transfer_reserved = admit_transfer_budget;
     defer if (transfer_reserved) http_server.releaseCacheExportBytes(@intCast(total_len));
@@ -509,16 +526,66 @@ fn importArraysRefusal() requests.CacheImportRefusal {
 }
 
 /// Whether the import of `env` fits, evicting toward it first (a bundle's tail only asks: its boundary was admitted).
-fn admitImport(sch: *Scheduler, cfg: *const ModelConfig, hc: *prefix_cache_mod.HotPrefixCache, env: *const peer_wire.DecodedEnvelope, plan_peak: u64, body_len: usize, tail: bool) !bool {
+fn admitImport(sch: *Scheduler, cfg: *const ModelConfig, hc: *prefix_cache_mod.HotPrefixCache, env: *const peer_wire.DecodedEnvelope, plan_peak: u64, body_len: usize, tail: bool, owner: port.Owner) !bool {
     const body_bytes: u64 = @intCast(body_len);
     const peak = try std.math.add(u64, try prefill_mod.moduleImportPeak(plan_peak, env.tensors), body_bytes);
     var probe: prefill_mod.ModuleImportProbe = .{ .sch = sch, .cfg = cfg, .peak = peak, .body_bytes = body_bytes };
-    if (tail) return prefill_mod.ModuleImportProbe.fits(&probe);
-    if (peak > prefillHeadroomNow(cfg, stagedHostBytes(sch) -| body_bytes) +| hc.residentBytes()) return false;
-    const report = hc.evictLruToAdmit(@intCast(env.ids.len), &probe, prefill_mod.ModuleImportProbe.fits, false);
-    publishHotCacheResidency(sch);
-    return report.admitted;
+    const admitted = if (tail)
+        port.claim(.peer_import_tail, &.{ .ctx = &probe, .fits = ImportClaim.fits, .bytes = peak, .owner = owner }) == .admit
+    else blk: {
+        var c: ImportClaim = .{ .probe = &probe, .hc = hc, .seq_tokens = @intCast(env.ids.len) };
+        const ok = port.claim(.peer_import, &.{ .ctx = &c, .fits = ImportClaim.fitsNow, .fits_alone = ImportClaim.fitsAlone, .hooks = .{ .evict = ImportClaim.evict }, .bytes = peak, .owner = owner }) == .admit;
+        // Residency is republished once a claim got past its refuse-first check, evicted or not.
+        if (ok or c.alone_ok) publishHotCacheResidency(sch);
+        break :blk ok;
+    };
+    // The import runs as the owner's one pass; its caller finishes the owner when the import ends.
+    if (admitted) port.pass(owner);
+    return admitted;
 }
+
+/// An import's claim: its peak against the live room, alone against the room plus the whole hot cache.
+const ImportClaim = struct {
+    probe: *prefill_mod.ModuleImportProbe,
+    hc: *prefix_cache_mod.HotPrefixCache,
+    seq_tokens: u64,
+    /// The refuse-first check ran and passed.
+    alone_ok: bool = false,
+
+    fn fits(ctx: *anyopaque) bool {
+        return prefill_mod.ModuleImportProbe.fits(ctx);
+    }
+    fn fitsNow(ctx: *anyopaque) bool {
+        const c: *ImportClaim = @ptrCast(@alignCast(ctx));
+        return prefill_mod.ModuleImportProbe.fits(c.probe);
+    }
+    fn fitsAlone(ctx: *anyopaque) bool {
+        const c: *ImportClaim = @ptrCast(@alignCast(ctx));
+        const p = c.probe;
+        c.alone_ok = p.peak <= prefillHeadroomNow(p.cfg, stagedHostBytes(p.sch) -| p.body_bytes) +| c.hc.residentBytes();
+        return c.alone_ok;
+    }
+    fn evict(ctx: *anyopaque, g: port.Grant, _: bool) bool {
+        const c: *ImportClaim = @ptrCast(@alignCast(ctx));
+        return c.hc.evictLruToAdmit(g, c.seq_tokens, c.probe, prefill_mod.ModuleImportProbe.fits, false).admitted;
+    }
+};
+
+/// A peak against the live room (plus a resident hot cache the receiver may give back), for a claim that gives back nothing.
+const PeakAsk = struct {
+    peak: u64,
+    cfg: *const ModelConfig,
+    staged: u64,
+    resident: u64 = 0,
+
+    fn fits(ctx: *anyopaque) bool {
+        const a: *PeakAsk = @ptrCast(@alignCast(ctx));
+        return a.peak <= prefillHeadroomNow(a.cfg, a.staged) +| a.resident;
+    }
+    fn ask(a: *PeakAsk) port.Ask {
+        return .{ .ctx = a, .fits = fits };
+    }
+};
 
 /// Commits a `peer_kv` envelope, already checked against this model's layout, pack, settings and quant config.
 fn importKv(
@@ -541,7 +608,9 @@ fn importKv(
         logRefusal(r, n);
         return .{ .refused = r };
     }
-    if (!try admitImport(sch, cfg, hc, env, 0, body_len, false)) {
+    const owner = port.open(.peer_import);
+    defer port.finish(owner);
+    if (!try admitImport(sch, cfg, hc, env, 0, body_len, false, owner)) {
         logRefusal(.no_memory, n);
         return .{ .refused = .no_memory };
     }
@@ -751,7 +820,9 @@ fn importEnvelope(
         logRefusal(r, env.ids.len);
         return .{ .refused = r };
     }
-    if (!try admitImport(sch, cfg, hc, &env, plan.peak, body.len, member == .tail)) {
+    const owner = port.open(.peer_import);
+    defer port.finish(owner);
+    if (!try admitImport(sch, cfg, hc, &env, plan.peak, body.len, member == .tail, owner)) {
         logRefusal(.no_memory, env.ids.len);
         return .{ .refused = .no_memory };
     }

@@ -7,6 +7,7 @@ const KVQuantConfig = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuant
 const context = @import("admission/context.zig");
 const admit_mod = @import("admission/admit.zig");
 const resolvedPrefixCacheMem = @import("admission/hot_cache_plan.zig").resolvedPrefixCacheMem;
+const port = @import("admission/port.zig");
 
 pub const table: abi.Admission = .{
     .context = contextOf,
@@ -14,6 +15,9 @@ pub const table: abi.Admission = .{
     .max_safe_context = maxSafeContext,
     .cache_budget = cacheBudget,
     .admit = admit,
+    .import_fits = importFits,
+    .registry_gate = @import("admission/engine_hooks.zig").registryGate,
+    .job_room = @import("admission/engine_hooks.zig").jobRoom,
 };
 
 fn config(model: *const anyopaque) *const ModelConfig {
@@ -44,4 +48,23 @@ fn admit(model: *const anyopaque, keep: abi.Str, prompt: abi.Span(u32), max_toke
         else => .affine(kv_bits),
     };
     return admit_mod.admitPrompt(config(model), abi.items(u8, keep), abi.items(u32, prompt), max_tokens, kv, mtp, media_bytes, out);
+}
+
+/// The connection thread's pre-check of a peer import: alone, against the live room less other transfers, plus the hot
+/// cache the inference thread may give back.
+fn importFits(model: *const anyopaque, peak: u64, other_reserved: u64, reclaimable: u64) callconv(.c) bool {
+    const Upload = struct {
+        cfg: *const ModelConfig,
+        peak: u64,
+        other_reserved: u64,
+        reclaimable: u64,
+        fn fits(ctx: *anyopaque) bool {
+            const u: *@This() = @ptrCast(@alignCast(ctx));
+            const active = port.active(.chunk_room);
+            const headroom = port.reading(.chunk_room, .live, u.cfg, active) -| active -| u.other_reserved;
+            return u.peak <= headroom +| u.reclaimable;
+        }
+    };
+    var upload: Upload = .{ .cfg = config(model), .peak = peak, .other_reserved = other_reserved, .reclaimable = reclaimable };
+    return port.alone(.peer_import_upload, &.{ .ctx = &upload, .fits = Upload.fits });
 }

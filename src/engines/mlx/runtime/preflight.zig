@@ -15,6 +15,7 @@ const model_registry_mod = @import("../../../host/registry/registry.zig");
 const model_discovery = @import("../../../host/registry/discovery.zig");
 const mlx_gguf = @import("../../../sdk/quant/gguf/claim.zig");
 const status = @import("../../../host/status.zig");
+const port = @import("../admission/port.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 const streamed = @import("../../../sdk/weights/streamed.zig");
 const testing = std.testing;
@@ -262,14 +263,30 @@ pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig
 /// Memory a load of `need` bytes can use. A resident media cache is opportunistic, so a load that
 /// would be refused makes it let go first and the figure is read again.
 pub fn availForLoad(io: std.Io, need: u64) u64 {
-    var avail = loadAvail(io);
-    if (memInsufficientForLoad(need, avail)) {
-        const released = gen_mod.releaseMediaResidency();
-        if (released > 0) {
-            model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
-            avail = loadAvail(io);
+    const Preflight = struct {
+        io: std.Io,
+        need: u64,
+        avail: u64,
+        fn of(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
         }
-    }
+        fn fits(ctx: *anyopaque) bool {
+            const p = of(ctx);
+            return !memInsufficientForLoad(p.need, p.avail);
+        }
+        fn media(ctx: *anyopaque, i: u8) ?bool {
+            if (i > 0) return null;
+            const p = of(ctx);
+            const released = gen_mod.releaseMediaResidency();
+            if (released == 0) return false;
+            model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
+            p.avail = loadAvail(p.io);
+            return true;
+        }
+    };
+    var preflight: Preflight = .{ .io = io, .need = need, .avail = loadAvail(io) };
+    _ = port.claim(.load_preflight, &.{ .ctx = &preflight, .fits = Preflight.fits, .hooks = .{ .media = Preflight.media } });
+    const avail = preflight.avail;
     if (!waitForUnload(need, avail, model_registry_mod.generations().last_unload, model_registry_mod.monotonicMs())) return avail;
     return settledAvail(need, avail, io, loadAvail, pauseLoadAvail);
 }
@@ -284,16 +301,16 @@ fn waitForUnload(need: u64, avail: u64, mark: model_registry_mod.UnloadMark, now
 }
 
 fn loadAvail(_: std.Io) u64 {
-    return effectiveAvailableBytes(status.getLoadAvailableMemBytes(), status.getProcAvailableMemBytes(), loadGpuLimit());
+    return effectiveAvailableBytes(port.reading(.load_room, .load, null, 0), port.reading(.load_room, .proc, null, 0), loadGpuLimit());
 }
 
 /// RAM a load can still take beside everything resident (`getLoadRoomBytes`; iOS's per-process headroom
 /// already is what the process may take). Null when unreadable.
 pub fn loadRamRoom() ?u64 {
-    const proc = status.getProcAvailableMemBytes();
+    const proc = port.reading(.load_room, .proc, null, 0);
     if (proc > 0) return proc;
-    if (status.getLoadAvailableMemBytes() == 0) return null;
-    return status.getLoadRoomBytes();
+    if (port.reading(.load_room, .load, null, 0) == 0) return null;
+    return port.reading(.load_room, .load_room, null, 0);
 }
 
 fn pauseLoadAvail(io: std.Io) void {

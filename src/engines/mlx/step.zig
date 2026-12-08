@@ -41,6 +41,7 @@ const publishFirstToken = @import("spec/wiring.zig").publishFirstToken;
 const hasWorkPendingLocked = @import("runtime/loop.zig").hasWorkPendingLocked;
 const warm_requests = @import("warm_requests.zig");
 const drainSideQueues = @import("runtime/loop.zig").drainSideQueues;
+const port = @import("admission/port.zig");
 
 /// Caller holds queue_mu. Recheck arrivals under the lock before the short, wakeable retry wait.
 fn waitForDiskRetryLocked(sch: *Scheduler, ms: u32) void {
@@ -112,7 +113,11 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
         finishSlot(sch, slot, "cancelled");
         return .finished;
     }
+    if (slot.admission.isNone()) slot.admission = port.open(.prompt);
     if (slotHoldsForMemory(sch, slot)) return .held;
+    // The prompt pass: the owner is in it until this returns, whatever the outcome.
+    port.pass(slot.admission);
+    defer if (port.inPass(slot.admission)) port.end(slot.admission);
     var prefill_sw = io_util.Stopwatch.init(sch.io);
     var qsa_gap_retried = false;
     prefill: while (true) {
@@ -446,6 +451,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     };
 
     specYieldTick(active.items);
+    for (active.items) |s| port.pass(s.admission);
+    defer for (active.items) |s| if (port.inPass(s.admission)) port.end(s.admission);
 
     // 4. Decode tick. Charge the full wall-clock tick time to each
     //    participating slot — for batched ticks this matches the per-slot

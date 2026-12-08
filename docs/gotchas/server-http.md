@@ -785,7 +785,7 @@ unwires freed pages over one to two seconds. Fix: `settledAvail` re-reads every 
 
 ### An idle media model got an agent turn refused
 Defect: a 36.7k-token GLM turn 400'd with Krea idle beside it; pi ended the session. Fix: before refusing,
-`fitAfterUnloadingIdle` unloads idle resident models, least recently used first, never the request's own. Guard: `a
+the admission port's idle step (`prompt_precheck`) unloads idle resident models, least recently used first, never the request's own. Guard: `a
 prompt that does not fit unloads idle models, oldest first, until it fits`.
 
 ### An embedding model's load hid the chat model's warm cache (#854)

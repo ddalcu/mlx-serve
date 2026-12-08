@@ -220,12 +220,6 @@ pub fn slotSingleFlight(single_flight: bool, slot: *const Slot) bool {
     return single_flight or slotExclusiveDecode(slot);
 }
 
-/// A pending prefill that does not fit beside live requests waits for them to finish. Alone it
-/// proceeds: the connection thread already admitted it, and nobody would ever free memory for it.
-pub fn holdsForMemory(fits: bool, live_company: bool) bool {
-    return !fits and live_company;
-}
-
 /// Does a prefill needing `need` fit `avail` beside siblings' unallocated promises, a running
 /// media job's reserve, and the sibling margin? Metal OOM is uncatchable, so a media step's
 /// transients are billed before chat may take them.
@@ -247,17 +241,10 @@ pub fn liveDecodingCount(sch: *Scheduler) usize {
 
 // ── tests ──
 
-test "a prefill that does not fit waits only while another request is live" {
-    try testing.expect(holdsForMemory(false, true));
-    try testing.expect(!holdsForMemory(false, false)); // alone: never waits, or it waits forever
-    try testing.expect(!holdsForMemory(true, true));
-}
-
 test "a running media job's reserve is billed: a prefill that fits live memory alone holds" {
     const gb: u64 = 1 << 30;
     try testing.expect(admissionFits(10 * gb, 20 * gb, 0, 0, 0));
     try testing.expect(!admissionFits(10 * gb, 20 * gb, 0, 12 * gb, 0));
-    try testing.expect(holdsForMemory(admissionFits(10 * gb, 20 * gb, 0, 12 * gb, 0), 12 * gb > 0));
     try testing.expect(!admissionFits(10 * gb, 20 * gb, 4 * gb, 7 * gb, 0)); // promises and reserve add
     try testing.expect(admissionFits(17 * gb, 20 * gb, 0, 0, 1));
     try testing.expect(!admissionFits(19 * gb, 20 * gb, 0, 0, 1)); // a sibling keeps its margin

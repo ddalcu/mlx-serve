@@ -31,6 +31,9 @@ Loading + residency:
 - **One port, one server** (`listenExclusive`): std's `reuse_address` also sets SO_REUSEPORT (a second instance stole the port); macOS clears it after bind, Linux (which joins the reuseport group AT bind) never sets it (`listenExclusiveLinux`).
 
 Memory bills + admission:
+- **Every GPU-memory decision is ONE call to the admission port** (`admission/port.zig`: a `Site`, its kind and mode in `spec`,
+  main's order in `policy_main.zig`; live reads through its one `Reader`; evict, budget and unload primitives take a `Grant`
+  only the port makes): a decider outside it does not compile. A new decider adds a site. Guard: `port_test.zig`.
 - **KV is billed per CACHING LAYER at the arch's OWN K/V widths** (`kvBytesPerToken` ← `attnCacheLayerCount`; only `.attention` blocks of a `layer_block_types` hybrid; sliding rings in `slotFixedKvBytes`); STORED and SCORED widths are two parameters (`prefillScoreHeadDim`).
 - **The prefill working set includes the arch's OWN streams** (`prefillStreamBytesPerToken`: GDN q/k/v across cadence layers, MoE `top_k` replication) plus a RUNTIME floor (`PREFILL_RUNTIME_FLOOR_BYTES`); a lazily copied side-channel state must be NAMED in the cadence eval (`evalCadencePoint`, #366).
 - **The guard bills what the ARCH reads** (`prefillAttnKeys`, `prefillFfnWidth`, dsv4 own term); a bill follows its buffer (QSA ring once per slot, `qsaRingBytes`); qwen4 MTP head KV billed at its effective width (`--mtp-head-kv-quant` opt-in).
@@ -53,7 +56,7 @@ Memory bills + admission:
 - **A generation's growth is billed to the KV reserve's HEADROOM, never the auto budget** (`glm5PrefillMemoryNeeded`): an omitted `max_tokens` is the rest of a 1M window, and pricing that answer refused a 431-token prompt at 43 GB beside 36 GB free.
 - **Siblings are billed against un-allocated promises and the plan leaves the OS an eighth of RAM** (`PromiseLedger`, 2 GB `SIBLING_MARGIN_BYTES`; `osReserveBytes` 2..8 GB, `--os-reserve-gib 0` / app toggle).
 - **A long prefill EVICTS the hot cache to be admitted, on the inference thread** (#353, `evictLruToAdmit`); refusals by NAME (`PrefillDoesNotFit` → 400); warm prompts bill via `WarmPrefix`; ONE `[admission]` line.
-- **A prompt that does not fit UNLOADS idle resident models before it is refused** (`fitAfterUnloadingIdle`, LRU, never its own model): an image model idle beside GLM-5.3 held the memory an agent turn needed, and the 400 ended the agent's session. A load refused for memory does the same and retries (`loadAfterUnloadingIdle`): a plugin sizes its own caches from what is free, past the gate.
+- **A prompt that does not fit UNLOADS idle resident models before it is refused** (the port's idle step at `prompt_precheck`, LRU, never its own model): an image model idle beside GLM-5.3 held the memory an agent turn needed, and the 400 ended the agent's session. A load refused for memory does the same and retries (`load_retry`): a plugin sizes its own caches from what is free, past the gate.
 - **A hot cache a revise cut by over a quarter unloads ONE idle media model before its model's next prefill**
   (`reclaimSqueezedCache`, `squeezed_from`); a media job that grew active memory re-checks the budgets, since a media
   model's weights land at its first job, after its load's re-check. Idle ACE-Step held DeepSeek-V4.1's budget at 0.

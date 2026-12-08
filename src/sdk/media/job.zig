@@ -96,9 +96,18 @@ pub const Body = struct {
     }
 };
 
-/// What the GPU can still take: Metal's working set less live MLX memory.
-pub fn gpuHeadroom() u64 {
+/// What the GPU can still take for this job: the host's room (`Request.gpu_room`, the admission port's figure). A
+/// request from no host, or from a host before the field, reads Metal's working set less live MLX memory, as such a
+/// host did.
+pub fn gpuHeadroom(req: *const abi.Request) u64 {
+    if (req.roomOf()) |room| return room();
     return mlx.maxRecommendedWorkingSet() -| system.memoryNow().active;
+}
+
+/// Metal's working set as the host read it for this job (`Machine.gpu_working_set`); a request from no host reads it.
+pub fn gpuWorkingSet(req: *const abi.Request) u64 {
+    if (req.machine) |m| return m.gpu_working_set;
+    return mlx.maxRecommendedWorkingSet();
 }
 
 /// A failed job: `busy` when it ran out of memory (the machine's capacity, as chat's 503), else `failed`.

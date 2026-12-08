@@ -104,6 +104,15 @@ pub const Request = extern struct {
     machine: ?*const Machine = null,
     /// The pack, valid for the engine's lifetime (the job reads files by name instead of re-opening the path).
     dir: ?*const PackDir = null,
+    /// The GPU room the job may still take now, from the host's admission policy: the one room a plugin sizes its
+    /// canvas, tiles or plan against. Null outside the host, or from a host before this field.
+    gpu_room: ?*const fn () callconv(.c) u64 = null,
+
+    /// `gpu_room`, or null where the host gave none or predates it.
+    pub fn roomOf(self: *const Request) ?*const fn () callconv(.c) u64 {
+        if (self.size < @offsetOf(Request, "gpu_room") + @sizeOf(?*const anyopaque)) return null;
+        return self.gpu_room;
+    }
 
     /// A refusal whose text is composed now: formatted into the host's `message` (truncated to fit), with `fallback`
     /// as the static `why` for a host that gave no buffer.

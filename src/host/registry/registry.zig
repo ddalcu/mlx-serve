@@ -1230,41 +1230,68 @@ pub const ModelRegistry = struct {
     /// the registry is left untouched. Caller holds `mutex` and must drain each
     /// returned victim's refcount, then hand them to the load request to free.
     pub fn planEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, live_bytes: u64) ?usize {
-        var n: usize = 0;
-        var freed: u64 = 0;
+        var plan: CapsPlan = .{
+            .reg = self,
+            .exclude_id = exclude_id,
+            .out = out,
+            .live_bytes = live_bytes,
+            .loading_slot = if (self.entries.get(exclude_id)) |e| @intFromBool(takesSlot(e)) else 1,
+        };
+        // The caps are the admission port's to decide (the engine table's gate); the plan is this registry's.
+        const gate = mlx_engine.api().admission.registryGate() orelse @panic("an MLX engine table without the registry gate");
+        if (gate(&.{ .ctx = &plan, .fits = CapsPlan.fits, .unload_one = CapsPlan.unloadOne })) return plan.n;
+        // Can't satisfy the caps — roll back every marking we made.
+        for (out[0..plan.n]) |v| self.unmarkEvictingLocked(v);
+        return null;
+    }
+
+    /// A load's plan against the registry's caps: the victims marked so far and what they give back.
+    const CapsPlan = struct {
+        reg: *ModelRegistry,
+        exclude_id: []const u8,
+        out: []*LoadedModel,
+        live_bytes: u64,
+        loading_slot: u32,
+        n: usize = 0,
+        freed: u64 = 0,
         // Live bytes a victim gives back: its weights and its hot prefix cache.
-        var freed_live: u64 = 0;
-        var freed_slots: u32 = 0;
-        const loading_slot: u32 = if (self.entries.get(exclude_id)) |e| @intFromBool(takesSlot(e)) else 1;
-        while (true) {
+        freed_live: u64 = 0,
+        freed_slots: u32 = 0,
+        mem_ok: bool = false,
+
+        fn of(ctx: *anyopaque) *CapsPlan {
+            return @ptrCast(@alignCast(ctx));
+        }
+
+        fn fits(ctx: *anyopaque) callconv(.c) bool {
+            const p = of(ctx);
+            const self = p.reg;
             // Resident-after-plan = current minus what these victims free, plus
             // every in-flight reservation (including this load's own estimate).
-            const projected_mem = @max(self.current_resident_bytes -| freed, live_bytes -| freed_live) + self.reserved_bytes;
+            const projected_mem = @max(self.current_resident_bytes -| p.freed, p.live_bytes -| p.freed_live) + self.reserved_bytes;
             // Slots: .ready+.evicting now and every other load in flight, minus the
             // victims we'll drop, plus this load (currently `.loading`, becomes resident).
-            const projected_count = self.countSlotsLocked(exclude_id) - freed_slots + loading_slot;
-            const mem_ok = self.max_resident_mem == 0 or projected_mem <= self.max_resident_mem;
+            const projected_count = self.countSlotsLocked(p.exclude_id) - p.freed_slots + p.loading_slot;
+            p.mem_ok = self.max_resident_mem == 0 or projected_mem <= self.max_resident_mem;
             const count_ok = projected_count <= self.max_resident_models;
-            if (mem_ok and count_ok) return n;
-
-            // Over the model cap alone, only a model that takes a slot frees one.
-            const victim = self.pickLruEvictable(exclude_id, mem_ok) orelse {
-                // Can't satisfy the caps — roll back every marking we made.
-                for (out[0..n]) |v| self.unmarkEvictingLocked(v);
-                return null;
-            };
-            if (n >= out.len) {
-                for (out[0..n]) |v| self.unmarkEvictingLocked(v);
-                return null;
-            }
-            self.markEvictingLocked(victim); // now `.evicting` → pickLru won't repick
-            freed += victim.bytes_resident;
-            freed_live += liveBytesFreed(victim);
-            freed_slots += @intFromBool(takesSlot(victim));
-            out[n] = victim;
-            n += 1;
+            return p.mem_ok and count_ok;
         }
-    }
+
+        fn unloadOne(ctx: *anyopaque) callconv(.c) bool {
+            const p = of(ctx);
+            const self = p.reg;
+            // Over the model cap alone, only a model that takes a slot frees one.
+            const victim = self.pickLruEvictable(p.exclude_id, p.mem_ok) orelse return false;
+            if (p.n >= p.out.len) return false;
+            self.markEvictingLocked(victim); // now `.evicting` → pickLru won't repick
+            p.freed += victim.bytes_resident;
+            p.freed_live += liveBytesFreed(victim);
+            p.freed_slots += @intFromBool(takesSlot(victim));
+            p.out[p.n] = victim;
+            p.n += 1;
+            return true;
+        }
+    };
 
     /// `planEvictionsLocked`, but a plan that only fails for a model already on its way out waits for
     /// that unload to land and plans again, with `live_bytes` read afresh. An unload still draining a
@@ -1310,19 +1337,8 @@ pub const ModelRegistry = struct {
     pub fn planRamEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, room: u64, need: u64) usize {
         if (need <= room) return 0;
         var idle: [16]*LoadedModel = undefined;
-        var n_idle: usize = 0;
-        var reachable = room;
-        var it = self.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const e = entry_ptr.*;
-            if (e.state != .ready or e.refcount.load(.acquire) != 0 or std.mem.eql(u8, e.id, exclude_id)) continue;
-            if (e.servesGguf() or n_idle == idle.len) continue;
-            if (mlx_engine.api().holds_pair(e.path)) continue;
-            idle[n_idle] = e;
-            n_idle += 1;
-            reachable +|= e.bytes_resident;
-        }
-        if (reachable < need) return 0;
+        const n_idle = self.ramIdleLocked(exclude_id, &idle);
+        if (self.ramReachableLocked(exclude_id, room) < need) return 0;
         std.sort.pdq(*LoadedModel, idle[0..n_idle], {}, struct {
             fn older(_: void, a: *LoadedModel, b: *LoadedModel) bool {
                 return a.last_used_ns < b.last_used_ns;
@@ -1334,6 +1350,29 @@ pub const ModelRegistry = struct {
             self.markEvictingLocked(idle[n]);
             out[n] = idle[n];
             free +|= idle[n].bytes_resident;
+        }
+        return n;
+    }
+
+    /// RAM a load of everything but `exclude_id` could reach: `room` plus every idle model an unload may take.
+    pub fn ramReachableLocked(self: *ModelRegistry, exclude_id: []const u8, room: u64) u64 {
+        var idle: [16]*LoadedModel = undefined;
+        var reachable = room;
+        for (idle[0..self.ramIdleLocked(exclude_id, &idle)]) |e| reachable +|= e.bytes_resident;
+        return reachable;
+    }
+
+    /// The idle models a load may unload for RAM, at most `out.len`.
+    fn ramIdleLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel) usize {
+        var n: usize = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const e = entry_ptr.*;
+            if (e.state != .ready or e.refcount.load(.acquire) != 0 or std.mem.eql(u8, e.id, exclude_id)) continue;
+            if (e.servesGguf() or n == out.len) continue;
+            if (mlx_engine.api().holds_pair(e.path)) continue;
+            out[n] = e;
+            n += 1;
         }
         return n;
     }

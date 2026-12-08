@@ -41,7 +41,7 @@ src/engines/mlx/generate/init.zig	ctx.vision_splice_offset = vision_rows_consume
 src/engines/mlx/generate/init.zig	vision_rows_consumed += countSpliceRows(	the chunk loop advances the consumed vision-row count
 # Admission bills (were source-scan tests in admission/admit.zig and admission/prefill_chunk.zig).
 src/engines/mlx/admission/prefill_chunk.zig	dsv4PrefillMemoryNeeded(seq, layers, kv_heads * hdim, hidden, ffn, dsv4_mod.prefillSub(), config.prefillAttnKeys(seq))	the admission guard bills deepseek_v4 through its own estimator at the real sub-chunk
-src/engines/mlx/admission/admit.zig	const active_mem = system.memoryNow().active;	the admission bill reads MLX memory now, which already holds a restored hot-cache entry
+src/engines/mlx/admission/admit.zig	const active_mem = port.active(.prompt_bill);	the admission bill reads live MLX memory, which already holds a restored hot-cache entry
 src/engines/mlx/admission/admit.zig	resident_hot_cache_bytes.load(.monotonic)	the hot cache enters the bill once, as the published evictable bytes
 src/engines/mlx/admission/admit.zig	!largestEntryBytes	a restored hot-cache entry is never billed twice
 src/engines/mlx/admission/admit.zig	!.hot_prefix_cache.?	the bill reads the published hot-cache number, never the inference-thread pointer

@@ -83,7 +83,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const dims = config.bucket(j.req_w, j.req_h);
     if (dims.w != j.req_w or dims.h != j.req_h) log.info("[ming-image] asked {d}x{d} -> bucket {d}x{d}\n", .{ j.req_w, j.req_h, dims.w, dims.h });
     const need = config.genTransientBytes(dims.w, dims.h);
-    const room = job.gpuHeadroom();
+    const room = job.gpuHeadroom(req);
     if (need > room) log.info("[image] bill refused: {d}x{d} needs {d} MB, headroom {d} MB\n", .{ dims.w, dims.h, need >> 20, room >> 20 });
     if (image_request.canvasRefusal(req, dims.w, dims.h, need, room)) |v| return v;
     const img = e.m.generateImage(j.prompt, dims.w, dims.h, j.seed, j.steps, .{ .guidance_scale = j.guidance_scale }, job.progressOf(progress)) catch |err|
@@ -116,7 +116,7 @@ fn editJob(e: *Engine, req: *const abi.Request, j: *const image_request.Job, pro
     const sz = config.editSizes(src.w, src.h, config.EDIT_HIGHRES);
     // The reference rides as a second frame: the DiT's sequence doubles.
     const need = config.genTransientBytes(sz.canvas.w, sz.canvas.h * 2);
-    const room = job.gpuHeadroom();
+    const room = job.gpuHeadroom(req);
     if (image_request.canvasRefusal(req, sz.canvas.w, sz.canvas.h, need, room)) |v| return v;
     log.info("[ming-image] edit {d}x{d} -> canvas {d}x{d} -> {d}x{d}\n", .{ src.w, src.h, sz.canvas.w, sz.canvas.h, sz.out.w, sz.out.h });
     const img = e.m.editImage(j.prompt, src.pix, src.w, src.h, config.EDIT_HIGHRES, j.seed, j.steps, .{ .guidance_scale = j.guidance_scale }, job.progressOf(progress)) catch |err|

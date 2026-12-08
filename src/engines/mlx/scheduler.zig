@@ -70,6 +70,7 @@ const io_util = @import("../../sdk/util/io_util.zig");
 const status = @import("../../host/status.zig");
 const dsv41_mod = @import("../../plugins/deepseek_v41/deepseek_v41.zig");
 const sleep_inhibit = @import("runtime/sleep_inhibit.zig");
+const port = @import("admission/port.zig");
 
 const Transformer = transformer_mod.Transformer;
 const KVCache = transformer_mod.KVCache;
@@ -809,27 +810,24 @@ pub fn ensureLoaded(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     const Retry = struct {
         sch: *Scheduler,
         id: []const u8,
-        fn load(r: @This()) !*LoadedModel {
-            return ensureLoadedOnce(r.sch, r.id);
+        result: anyerror!*LoadedModel = error.InsufficientMemory,
+        fn load(ctx: *anyopaque) bool {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.result = ensureLoadedOnce(r.sch, r.id);
+            return if (r.result) |_| true else |err| err != error.InsufficientMemory;
         }
-        fn unloadOne(r: @This()) bool {
+        fn unloadOne(ctx: *anyopaque, g: port.Grant) bool {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
             const keep = (r.sch.registry.resolveEntry(r.id) catch return false).id;
-            const victim = idleModelToUnload(r.sch, keep) orelse return false;
+            const victim = idleModelToUnload(r.sch, g, keep) orelse return false;
             log.info("[registry] {s} does not fit — unloading idle model {s} first\n", .{ keep, victim });
             r.sch.unloadModelIfIdle(victim, 0) catch return false;
             return true;
         }
     };
-    return loadAfterUnloadingIdle(*LoadedModel, Retry{ .sch = self, .id = id_or_empty }, Retry.load, Retry.unloadOne);
-}
-
-fn loadAfterUnloadingIdle(comptime T: type, ctx: anytype, load: fn (@TypeOf(ctx)) anyerror!T, unloadOne: fn (@TypeOf(ctx)) bool) !T {
-    while (true) {
-        return load(ctx) catch |err| {
-            if (err != error.InsufficientMemory or !unloadOne(ctx)) return err;
-            continue;
-        };
-    }
+    var retry: Retry = .{ .sch = self, .id = id_or_empty };
+    _ = port.claim(.load_retry, &.{ .ctx = &retry, .fits = Retry.load, .hooks = .{ .unload_idle = Retry.unloadOne } });
+    return retry.result;
 }
 
 fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
@@ -1184,7 +1182,8 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
 
 /// The least recently used resident model nobody is holding, other than `keep`; its id
 /// outlives the unload (the entry stays registered as a stub).
-pub fn idleModelToUnload(self: *Scheduler, keep: []const u8) ?[]const u8 {
+/// The admission port's idle-model step, which alone holds a `Grant`.
+pub fn idleModelToUnload(self: *Scheduler, _: port.Grant, keep: []const u8) ?[]const u8 {
     self.registry.mutex.lockUncancelable(self.io);
     defer self.registry.mutex.unlock(self.io);
     const entry = self.registry.pickLruEvictable(keep, false) orelse return null;
@@ -1356,25 +1355,31 @@ test "a load refused for memory unloads idle models one at a time until it loads
         fits_after: usize, // unloads needed before the load fits
         idle: usize,
         unloaded: usize = 0,
-        fn load(f: *@This()) anyerror!u32 {
-            return if (f.unloaded >= f.fits_after) 7 else error.InsufficientMemory;
+        other: bool = false,
+        result: anyerror!u32 = error.InsufficientMemory,
+        fn load(ctx: *anyopaque) bool {
+            const f: *@This() = @ptrCast(@alignCast(ctx));
+            f.result = if (f.other) error.LoadFailed else if (f.unloaded >= f.fits_after) 7 else error.InsufficientMemory;
+            return if (f.result) |_| true else |err| err != error.InsufficientMemory;
         }
-        fn unloadOne(f: *@This()) bool {
+        fn unloadOne(ctx: *anyopaque, _: port.Grant) bool {
+            const f: *@This() = @ptrCast(@alignCast(ctx));
             if (f.unloaded == f.idle) return false;
             f.unloaded += 1;
             return true;
         }
-        fn failsOther(_: *@This()) anyerror!u32 {
-            return error.LoadFailed;
+        fn run(f: *@This()) anyerror!u32 {
+            _ = port.claim(.load_retry, &.{ .ctx = f, .fits = load, .hooks = .{ .unload_idle = unloadOne } });
+            return f.result;
         }
     };
     var a = Fake{ .fits_after = 2, .idle = 3 };
-    try t.expectEqual(@as(u32, 7), try loadAfterUnloadingIdle(u32, &a, Fake.load, Fake.unloadOne));
+    try t.expectEqual(@as(u32, 7), try a.run());
     try t.expectEqual(@as(usize, 2), a.unloaded);
     var b = Fake{ .fits_after = 2, .idle = 1 };
-    try t.expectError(error.InsufficientMemory, loadAfterUnloadingIdle(u32, &b, Fake.load, Fake.unloadOne));
-    var c = Fake{ .fits_after = 0, .idle = 3 };
-    try t.expectError(error.LoadFailed, loadAfterUnloadingIdle(u32, &c, Fake.failsOther, Fake.unloadOne));
+    try t.expectError(error.InsufficientMemory, b.run());
+    var c = Fake{ .fits_after = 0, .idle = 3, .other = true };
+    try t.expectError(error.LoadFailed, c.run());
     try t.expectEqual(@as(usize, 0), c.unloaded);
 }
 

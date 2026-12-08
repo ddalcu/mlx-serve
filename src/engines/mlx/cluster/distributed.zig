@@ -10,6 +10,7 @@ const io_util = @import("../../../sdk/util/io_util.zig");
 const log = @import("../../../sdk/util/log.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const status = @import("../../../host/status.zig");
+const admission_port = @import("../admission/port.zig");
 const Qwen4Trunk = @import("../../../plugins/qwen4_exp/trunk.zig").Trunk;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../kv/cache.zig").KVCache;
@@ -678,7 +679,7 @@ const Hello = struct {
     name_len: i32 = 0,
 
     fn here(name_len: usize) Hello {
-        return .{ .avail_mib = mib(status.getAvailableMemBytes()), .total_mib = mib(status.getTotalMemBytes()), .name_len = @intCast(name_len) };
+        return .{ .avail_mib = mib(admission_port.reading(.cluster_place, .host, null, 0)), .total_mib = mib(status.getTotalMemBytes()), .name_len = @intCast(name_len) };
     }
     fn msg(h: Hello) Msg {
         return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, 0, 0, 0 };
@@ -1306,7 +1307,7 @@ pub fn pipelineHostSpan(model_dir: []const u8, config: *const model_mod.ModelCon
     if (peer()) |p| if (p.planned) return p.span;
     if (g.size < 2 or g.size > max_ranks) return null;
     var avail: [max_ranks]u64 = @splat(0);
-    avail[0] = status.getAvailableMemBytes() >> 20;
+    avail[0] = admission_port.reading(.cluster_place, .host, null, 0) >> 20;
     for (1..g.size) |r| {
         avail[r] = cluster().free_mib[r].load(.acquire);
         if (avail[r] == 0) return null;
@@ -1324,7 +1325,7 @@ pub fn hostShare(model_dir: []const u8, config: *const model_mod.ModelConfig, wh
     if (peer()) |p| if (p.planned) return if (p.mode == .tensor) tensorShare(whole, g.size) else whole * p.span.len() / n;
     if (g.size < 2 or g.size > max_ranks) return whole;
     var avail: [max_ranks]u64 = @splat(0);
-    avail[0] = status.getAvailableMemBytes() >> 20;
+    avail[0] = admission_port.reading(.cluster_place, .host, null, 0) >> 20;
     for (1..g.size) |r| avail[r] = cluster().free_mib[r].load(.acquire);
     return shareForRanks(g, config, whole, avail[0..g.size]);
 }
@@ -1553,7 +1554,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
         .rows => return error.DistArchUnsupported,
         .pipeline => {
             var avail: [max_ranks]u64 = @splat(0);
-            avail[0] = status.getAvailableMemBytes() >> 20;
+            avail[0] = admission_port.reading(.cluster_place, .host, null, 0) >> 20;
             for (1..self.link.size) |r| {
                 if (self.remotes[r].hello.avail_mib <= 0) {
                     log.err("[dist] worker rank {d} reported {d} MiB free memory\n", .{ r, self.remotes[r].hello.avail_mib });
@@ -1610,7 +1611,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             return error.DistArchUnsupported;
         },
     }
-    const mine: u64 = status.getAvailableMemBytes() >> 20;
+    const mine: u64 = admission_port.reading(.cluster_place, .host, null, 0) >> 20;
     const r = dsv41_mod.pairRange(config, mine, @intCast(self.worker().hello.avail_mib)) orelse return error.DistSplitOffInterval;
     self.remote = .{ .start = @intCast(r[0]), .end = @intCast(r[1]), .total = n };
     self.span = .{ .start = 0, .end = @intCast(n - (r[1] - r[0])), .total = n };
@@ -2217,7 +2218,7 @@ fn answerModel(io: std.Io, allocator: std.mem.Allocator, link: *const Link, root
     const name = name_buf[0..len];
     try link.bells[0].readAll(name);
     var reply: [5]u8 = undefined;
-    std.mem.writeInt(u32, reply[1..5], @intCast(@min(status.getAvailableMemBytes() >> 20, std.math.maxInt(u32))), .little);
+    std.mem.writeInt(u32, reply[1..5], @intCast(@min(admission_port.reading(.cluster_place, .host, null, 0) >> 20, std.math.maxInt(u32))), .little);
     const found = findModel(io, allocator, roots, name, std.mem.readInt(u64, head[2..10], .little)) catch |err| switch (err) {
         error.DistModelMismatch => {
             log.err("[dist] worker: {s} here is not the host's copy (quantization or revision)\n", .{name});
@@ -4109,7 +4110,7 @@ test "dist N-rank: groupFits, hostShare, and /props scale across 2, 4, 8 pipelin
         defer cluster().group = null;
         cluster().joined.store(true, .release);
         defer cluster().joined.store(false, .release);
-        const mine: u64 = status.getAvailableMemBytes() >> 20;
+        const mine: u64 = admission_port.reading(.cluster_place, .host, null, 0) >> 20;
         const wmem: u32 = @intCast(@min(@max(mine, 1024), std.math.maxInt(u32)));
         for (1..4) |r| cluster().free_mib[r].store(wmem, .release);
         defer for (1..4) |r| cluster().free_mib[r].store(0, .release);

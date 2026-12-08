@@ -11,6 +11,7 @@ const model_mod = @import("../../sdk/config/model.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const metrics_mod = @import("../../host/metrics/metrics.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
+const admission_port = @import("admission/port.zig");
 const KVCache = transformer_mod.KVCache;
 const SSMCacheEntry = transformer_mod.SSMCacheEntry;
 const ForwardCtx = transformer_mod.ForwardCtx;
@@ -135,6 +136,8 @@ pub const Slot = struct {
     /// Since the first memory hold: past `HELD_DRAIN_AFTER_NS` nothing new prefills behind the slot.
     held_sw: ?@import("../../sdk/util/io_util.zig").Stopwatch = null,
     memory_promised: u64 = 0,
+    /// The request's owner record in the admission port (`port.open`), from its first admission pass to its cleanup.
+    admission: admission_port.Owner = .none,
     /// This tick decodes plain (batched) although the slot's MTP head is armed: the
     /// batched forward captures its hidden so the next solo tick can resume speculating.
     mtp_plain_tick: bool = false,

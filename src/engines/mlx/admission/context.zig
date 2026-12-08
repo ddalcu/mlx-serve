@@ -14,7 +14,7 @@ const http_server = @import("../../../host/http/server.zig");
 const owner = @import("../../../host/registry/served_context.zig");
 const contextCeiling = @import("../../../host/registry/memory_ceiling.zig").contextCeiling;
 const physicalMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").physicalMemoryCeiling;
-const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
+const port = @import("port.zig");
 const defaultKvBits = @import("bills.zig").defaultKvBits;
 const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
 const pinPrefillChunk = @import("prefill_chunk.zig").pinPrefillChunk;
@@ -113,7 +113,7 @@ fn memoryLimitAt(config: *const model_mod.ModelConfig, pinned_chunk: u32) u32 {
         config.longCtxGated(),
         pinned_chunk,
     )));
-    const ceiling = contextCeiling();
+    const ceiling = port.reading(.served_context, .context, config, 0);
     const resident = config.resident_bill;
     const transient = prefillTransientReserve(config, kv_bits, chunk);
     return safeAutoContext(safeContextForBudget(
@@ -203,10 +203,10 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
         config.pinned_prefill_chunk,
     )));
 
-    const active_mem = system_vars.memoryNow().active;
+    const active_mem = port.active(.memory_context);
 
     // Real reachable ceiling, so auto-context shrinks under external memory pressure (#64).
-    const ceiling = currentGpuMemoryCeiling(config, active_mem);
+    const ceiling = port.reading(.memory_context, .live, config, active_mem);
     const transient = prefillTransientReserve(config, kv_bits, chunk);
     return safeContextForBudget(
         ceiling,

@@ -6,8 +6,7 @@ const io_util = @import("../../sdk/util/io_util.zig");
 const nowMsMonotonic = io_util.nowMsMonotonic;
 const testing = std.testing;
 const http_server = @import("server.zig");
-const system = @import("../../sdk/util/system.zig");
-const memory_ceiling = @import("../registry/memory_ceiling.zig");
+const mlx_engine = @import("../engines/mlx.zig");
 
 const Conn = @import("conn.zig").Conn;
 const max_request_bytes = @import("router.zig").max_request_bytes;
@@ -282,8 +281,7 @@ pub fn cacheImportPeakFits(io: std.Io, peak: u64, already_reserved: u64, request
     if (import_headroom_override) |headroom| return peak <= headroom;
     const scheduler = http_server.launch().global_scheduler orelse return true;
     const reg = scheduler.registry;
-    const active_mem = system.memoryNow().active;
-    const ceiling: u64 = blk: {
+    const config = blk: {
         const entry = if (requested_model) |req_id|
             (reg.resolveEntry(req_id) catch null)
         else
@@ -292,13 +290,13 @@ pub fn cacheImportPeakFits(io: std.Io, peak: u64, already_reserved: u64, request
         defer reg.mutex.unlock(io);
         const model = entry orelse scheduler.current_model orelse return true;
         if (model.state != .ready) return true;
-        const config = model.config orelse return true;
-        break :blk memory_ceiling.currentGpuMemoryCeiling(config, active_mem);
+        break :blk model.config orelse return true;
     };
     const other_reserved = http_server.cacheTransferReservedBytes() -| already_reserved;
-    const headroom = ceiling -| active_mem -| other_reserved;
     const reclaimable = scheduler.resident_hot_cache_bytes.load(.monotonic);
-    return peak <= headroom +| reclaimable;
+    // The engine's admission port answers; an engine without the hook has nothing to refuse with.
+    const fits = mlx_engine.api().admission.importFits() orelse return true;
+    return fits(config, peak, other_reserved, reclaimable);
 }
 
 /// Closing with body bytes unread resets the connection, and the client can lose a refusal

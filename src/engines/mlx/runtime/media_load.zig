@@ -11,6 +11,7 @@ const Scheduler = @import("../scheduler.zig").Scheduler;
 const mediaBill = @import("preflight.zig").mediaBill;
 const genLoadResidentBytes = @import("preflight.zig").genLoadResidentBytes;
 const availForLoad = @import("preflight.zig").availForLoad;
+const port = @import("../admission/port.zig");
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("../scheduler.zig");
@@ -56,9 +57,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
             return error.InsufficientMemory;
         }
         if (bill.gpu > 0) {
-            var active: usize = 0;
-            _ = mlx.mlx_get_active_memory(&active);
-            const gpu_free = mlx.maxRecommendedWorkingSet() -| active;
+            const gpu_free = port.reading(.media_load_gpu, .job, null, 0);
             log.info("[preflight] media working set ~{d:.2} GB on the GPU, {d:.2} GB free\n", .{
                 @as(f64, @floatFromInt(bill.gpu)) / gb,
                 @as(f64, @floatFromInt(gpu_free)) / gb,
