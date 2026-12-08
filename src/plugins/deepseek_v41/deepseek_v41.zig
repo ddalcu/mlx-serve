@@ -12,7 +12,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const env = @import("../../env.zig");
-const kernelSource = @import("../../mlx/kernels.zig").source;
+const kernels = @import("../../mlx/kernels.zig");
+const kernelSource = kernels.source;
 const mlx = @import("../../mlx/ffi.zig");
 const resident = @import("../../sdk/weights/resident.zig");
 const weights_load = @import("../../sdk/weights/load.zig");
@@ -5171,13 +5172,11 @@ fn mlxRowReduceThreads(n: usize) usize {
 /// [L, (hc + 1) * D]: the three row sums in MLX's order (`mlxRowReduceThreads`: each thread its
 /// 4-wide blocks then its tail, simd sums, then the simdgroup partials), then every op of the
 /// chain in its order, uncontracted, so the bits are the chain's. cst = {1 / D, eps, 1 / sqrt(D)}.
-pub const ENGRAM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram.metal") ++ "\n#undef kernel\n";
-pub const ENGRAM_ABL_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram_abl.metal") ++ "\n#undef kernel\n";
-/// Both engram kernels run at `mlxRowReduceThreads` (1024 at D = 5120), the width their row sums copy MLX's order at.
-/// Their register-cached row raises register use, and M1/M2 then compile a plain pipeline below 1024 threads, so the
-/// launch fails there: the attribute makes the compiler fit 1024 on every family. Each source's last line undefines
-/// the macro, so MLX's explicit instantiation keeps its plain `[[kernel]]` (as `prompt/gate_gemm.zig`).
-pub const ENGRAM_HEADER = "#define kernel kernel, max_total_threads_per_threadgroup(1024)\n";
+pub const ENGRAM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram.metal") ++ kernels.tg1024_tail;
+pub const ENGRAM_ABL_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram_abl.metal") ++ kernels.tg1024_tail;
+/// Both engram kernels run at `mlxRowReduceThreads` (1024 at D = 5120), the width their row sums copy MLX's order at;
+/// their register-cached row needs the 1024-thread bound (`kernels.tg1024_header`).
+pub const ENGRAM_HEADER = kernels.tg1024_header;
 
 pub const ENGRAM_INS = [_][*:0]const u8{ "x", "kv", "qk", "cst" };
 pub const ENGRAM_ABL_INS = [_][*:0]const u8{ "x", "kv", "qk", "cst", "dir", "strength" };

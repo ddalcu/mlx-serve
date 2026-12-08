@@ -612,9 +612,14 @@ const Gather = struct {
                 // Each slot's rounding to T, its product, and the bf16 chain over the slots: perGroup + 2 roundings.
                 var allow_v = err * (1 + ut) + spec.gamma(@floatFromInt(self.perGroup() + 2), ut) * (big + err) + 0x1p-133 * @as(f64, @floatFromInt(self.perGroup()));
                 if (self.shared) {
+                    // The kernel's own chain for the shared term: an f32 sigmoid rounded to T, then its product
+                    // rounded to T (`down_reduce.fmt.metal`). Gate 4 holds the output to exact sums plus the last
+                    // rounding only, so the reference must carry these two, or a routed sum that cancels the
+                    // shared row leaves a correct kernel outside a bound scaled by the small result.
                     const gl = self.glog[row];
-                    const sig = 1.0 / (1.0 + @exp(-gl));
-                    const sh = sig * self.sdown[at];
+                    const sy: f64 = @as(f32, @floatCast(1.0 / (1.0 + @exp(@abs(gl)))));
+                    const sig = host.rt(self.dt, if (gl < 0) sy else @as(f32, @floatCast(1.0 - sy)));
+                    const sh = host.rt(self.dt, sig * self.sdown[at]);
                     y.* += sh;
                     allow_v += spec.gamma(4, ut) * (@abs(sum) + @abs(sh) + err) + 0x1p-133;
                 }
