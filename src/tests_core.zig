@@ -36,6 +36,7 @@ test {
     _ = @import("sdk/util/win_io.zig");
     _ = @import("version.zig");
     _ = @import("mlx/ops.zig");
+    _ = @import("mlx/own.zig");
     _ = @import("mlx/kernels.zig");
     _ = @import("mlx/pool.zig");
     _ = @import("sdk/bases/bases.zig");

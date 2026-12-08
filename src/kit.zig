@@ -36,6 +36,9 @@ pub const mlx = @import("mlx/ffi.zig");
 /// and the array helpers beside it (`materializedOwnedCopy`, the axis views and concatenations).
 pub const mlx_ops = @import("mlx/ops.zig");
 pub const mlx_array = @import("mlx/array.zig");
+/// One owner per `mlx_array` handle (`mlx/own.zig`): `take` moves a handle as a `Moved`, `drop` is the one guard, and
+/// `List` and `Slot` own handles in lists and record fields.
+pub const own = @import("mlx/own.zig");
 /// The server's leveled log: a plugin's lines go to stderr and the server's log file like the blocks' own.
 pub const log = @import("sdk/util/log.zig");
 /// Start-up work a plugin runs after its load (a background warm): `begin` before it, `end` once it stops, and

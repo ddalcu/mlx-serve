@@ -1,6 +1,6 @@
 //! Compiles every public function of `kit.blocks`, `kit.bases`, `kit.bill`, `kit.outside_model`, `kit.testing`,
-//! `kit.mlx_ops`, `kit.mlx_array`, `kit.log`, `kit.mlx_scope`, `kit.system`, `kit.mlx_device`, `kit.foreign` and
-//! `kit.streamed` into an object, and every MLX header `mlx_steel_sources` embeds, so a block that no longer builds
+//! `kit.mlx_ops`, `kit.mlx_array`, `kit.own`, `kit.log`, `kit.mlx_scope`, `kit.system`, `kit.mlx_device`, `kit.foreign`
+//! and `kit.streamed` into an object, and every MLX header `mlx_steel_sources` embeds, so a block that no longer builds
 //! from the staged kit (a file, header or module the kit lacks, a format a block still imports) fails here, not in a
 //! plugin author's build. Nothing links or runs it.
 
@@ -41,6 +41,7 @@ comptime {
     touch(kit.testing.kernel_contract, 1);
     touch(kit.mlx_ops, 2);
     touch(kit.mlx_array, 2);
+    touch(kit.own, 1);
     touch(kit.log, 2);
     touch(kit.mlx_scope, 2);
     touch(kit.system, 2);
