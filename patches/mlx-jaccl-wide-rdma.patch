@@ -1,5 +1,5 @@
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
-index cdc991f..4a1ce70 100644
+index cdc991f..4c2f918 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
 @@ -43,10 +43,33 @@ MeshGroup::MeshGroup(
@@ -51,25 +51,27 @@ index cdc991f..4a1ce70 100644
    });
  }
  
-@@ -252,7 +280,16 @@ void MeshGroup::all_reduce(
+@@ -252,7 +280,18 @@ void MeshGroup::all_reduce(
    auto out_ptr = static_cast<T*>(output);
    int64_t count = n_bytes / sizeof(T);
    split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
 -    if (size_ > 2 && n * sizeof(T) > 32 * 1024) {
 +    size_t wire_bytes = static_cast<size_t>(n) * sizeof(T);
-+    if (wire_bytes >= WIDE_MIN_BYTES && supports_large_rdma_buffers()) {
-+      if (size_ > 2) {
-+        meshes_[w].wide_all_reduce_scatter_gather(
-+            in_ptr + offset, out_ptr + offset, n, reduce_op);
-+      } else {
-+        meshes_[w].wide_all_reduce(
-+            in_ptr + offset, out_ptr + offset, n, reduce_op);
-+      }
++    if (size_ > 2 &&
++        wire_bytes / static_cast<size_t>(size_) >= WIDE_MIN_BYTES &&
++        supports_large_rdma_buffers()) {
++      meshes_[w].wide_all_reduce_scatter_gather(
++          in_ptr + offset, out_ptr + offset, n, reduce_op);
++    } else if (
++        size_ == 2 && wire_bytes >= WIDE_MIN_BYTES &&
++        supports_large_rdma_buffers()) {
++      meshes_[w].wide_all_reduce(
++          in_ptr + offset, out_ptr + offset, n, reduce_op);
 +    } else if (size_ > 2 && wire_bytes > 32 * 1024) {
        // Large messages are bandwidth bound so use the reduce scatter + all
        // gather path which moves size_x less data per link than the fully
        // connected all_reduce.
-@@ -278,8 +315,14 @@ void MeshGroup::reduce_scatter(
+@@ -278,8 +317,14 @@ void MeshGroup::reduce_scatter(
    auto out_ptr = static_cast<T*>(output);
    int64_t count = n_bytes / sizeof(T);
    split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
@@ -99,7 +101,7 @@ index aa19fdd..9b222e8 100644
    int rank() override {
      return rank_;
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
-index 7beed48..96d5bfc 100644
+index 7beed48..5a9df2b 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 @@ -2,15 +2,28 @@
@@ -157,7 +159,7 @@ index 7beed48..96d5bfc 100644
    template <typename T, typename ReduceOp>
    void all_reduce(const T* in, T* out, int64_t size, ReduceOp reduce_op) {
      // Fully connected all reduce with deterministic reduction order.
-@@ -455,6 +476,371 @@ class MeshImpl {
+@@ -455,6 +476,388 @@ class MeshImpl {
      }
    }
  
@@ -173,7 +175,8 @@ index 7beed48..96d5bfc 100644
 +      return;
 +    }
 +
-+    ensure_wide_resources(/*need_scatter=*/false, /*need_staging=*/false);
++    ensure_wide_resources(
++        /*need_scatter=*/false, /*need_staging=*/false, /*need_pool=*/false);
 +
 +    int64_t chunk_elems = static_cast<int64_t>(WIDE_CHUNK_BYTES / sizeof(T));
 +    int64_t total_chunks = (count + chunk_elems - 1) / chunk_elems;
@@ -207,8 +210,7 @@ index 7beed48..96d5bfc 100644
 +          static_cast<size_t>(chunk_actual_elems(next_send)) * sizeof(T);
 +      size_t wire_b = wide_wire_bytes(actual_b);
 +      char* sbuf = wide_send_buffer(slot).begin<char>();
-+      wide_pool_->parallel_copy(
-+          sbuf, reinterpret_cast<const char*>(in + off), actual_b);
++      std::memcpy(sbuf, in + off, actual_b);
 +      if (wire_b > actual_b) {
 +        std::memset(sbuf + actual_b, 0, wire_b - actual_b);
 +      }
@@ -235,7 +237,8 @@ index 7beed48..96d5bfc 100644
 +          wide_send_buffer(r_slot).begin<T>(),
 +          out + off,
 +          elems,
-+          reduce_op);
++          reduce_op,
++          /*use_pool=*/false);
 +
 +      reduce_done++;
 +      if (r + WIDE_PIPELINE < total_chunks) {
@@ -270,7 +273,9 @@ index 7beed48..96d5bfc 100644
 +              shard_out,
 +              static_cast<size_t>(shard_elems) * sizeof(T));
 +
-+      ensure_wide_resources(/*need_scatter=*/true, need_staging);
++      bool use_pool = (size_ > 2);
++      ensure_wide_resources(
++          /*need_scatter=*/true, need_staging, /*need_pool=*/use_pool);
 +
 +      int64_t chunk_elems = static_cast<int64_t>(WIDE_CHUNK_BYTES / sizeof(T));
 +      int64_t total_chunks = (shard_elems + chunk_elems - 1) / chunk_elems;
@@ -303,7 +308,8 @@ index 7beed48..96d5bfc 100644
 +          size_t actual_b =
 +              static_cast<size_t>(chunk_actual_elems(next_send)) * sizeof(T);
 +          size_t wire_b = wide_wire_bytes(actual_b);
-+          wide_stage_scatter_send(slot, in, shard_elems, off, actual_b, wire_b);
++          wide_stage_scatter_send(
++              slot, in, shard_elems, off, actual_b, wire_b, use_pool);
 +          wide_scatter_post_send_all(slot, wire_b);
 +        } else {
 +          int64_t ag_ci = next_send - total_chunks;
@@ -315,8 +321,12 @@ index 7beed48..96d5bfc 100644
 +              static_cast<size_t>(chunk_actual_elems(ag_ci)) * sizeof(T);
 +          size_t wire_b = wide_wire_bytes(actual_b);
 +          char* sbuf = wide_send_buffer(slot).begin<char>();
-+          wide_pool_->parallel_copy(
-+              sbuf, reinterpret_cast<const char*>(shard_out + off), actual_b);
++          if (use_pool) {
++            wide_pool_->parallel_copy(
++                sbuf, reinterpret_cast<const char*>(shard_out + off), actual_b);
++          } else {
++            std::memcpy(sbuf, shard_out + off, actual_b);
++          }
 +          if (wire_b > actual_b) {
 +            std::memset(sbuf + actual_b, 0, wire_b - actual_b);
 +          }
@@ -340,7 +350,7 @@ index 7beed48..96d5bfc 100644
 +          int64_t off = r * chunk_elems;
 +          size_t elems = static_cast<size_t>(chunk_actual_elems(r));
 +          wide_reduce_rank_ordered(
-+              r_slot, our_in + off, shard_out + off, elems, reduce_op);
++              r_slot, our_in + off, shard_out + off, elems, reduce_op, use_pool);
 +          reduce_done++;
 +        } else {
 +          int64_t ar = r - total_chunks;
@@ -352,7 +362,8 @@ index 7beed48..96d5bfc 100644
 +              reinterpret_cast<char*>(out),
 +              static_cast<int64_t>(shard_elems * sizeof(T)),
 +              static_cast<int64_t>(off * sizeof(T)),
-+              actual_b);
++              actual_b,
++              use_pool);
 +        }
 +
 +        if (r + WIDE_PIPELINE < total_rounds) {
@@ -390,7 +401,8 @@ index 7beed48..96d5bfc 100644
 +    bool need_staging =
 +        (size_ != 4) && (rank_ > 0) &&
 +        ptrs_overlap(our_in, out, static_cast<size_t>(count) * sizeof(T));
-+    ensure_wide_resources(/*need_scatter=*/true, need_staging);
++    ensure_wide_resources(
++        /*need_scatter=*/true, need_staging, /*need_pool=*/false);
 +
 +    int64_t chunk_elems = static_cast<int64_t>(WIDE_CHUNK_BYTES / sizeof(T));
 +    int64_t total_chunks = (count + chunk_elems - 1) / chunk_elems;
@@ -419,7 +431,8 @@ index 7beed48..96d5bfc 100644
 +      size_t actual_b =
 +          static_cast<size_t>(chunk_actual_elems(next_send)) * sizeof(T);
 +      size_t wire_b = wide_wire_bytes(actual_b);
-+      wide_stage_scatter_send(slot, in, stride, off, actual_b, wire_b);
++      wide_stage_scatter_send(
++          slot, in, stride, off, actual_b, wire_b, /*use_pool=*/false);
 +      wide_scatter_post_send_all(slot, wire_b);
 +      win.note_send(slot, num_peers);
 +      next_send++;
@@ -439,7 +452,7 @@ index 7beed48..96d5bfc 100644
 +      int64_t off = r * chunk_elems;
 +      size_t elems = static_cast<size_t>(chunk_actual_elems(r));
 +      wide_reduce_rank_ordered(
-+          r_slot, our_in + off, out + off, elems, reduce_op);
++          r_slot, our_in + off, out + off, elems, reduce_op, /*use_pool=*/false);
 +
 +      if (r + WIDE_PIPELINE < total_chunks) {
 +        wide_post_recv_all(r_slot, chunk_wire_bytes(r + WIDE_PIPELINE));
@@ -458,11 +471,12 @@ index 7beed48..96d5bfc 100644
 +    if (n_bytes <= 0) {
 +      return;
 +    }
-+    ensure_wide_resources(/*need_scatter=*/false, /*need_staging=*/false);
++    ensure_wide_resources(
++        /*need_scatter=*/false, /*need_staging=*/false, /*need_pool=*/false);
 +
 +    char* our_data = out_ptr + static_cast<int64_t>(rank_) * stride;
 +    if (in_ptr != our_data) {
-+      wide_pool_->parallel_copy(our_data, in_ptr, static_cast<size_t>(n_bytes));
++      std::memcpy(our_data, in_ptr, static_cast<size_t>(n_bytes));
 +    }
 +    if (size_ <= 1) {
 +      return;
@@ -494,7 +508,7 @@ index 7beed48..96d5bfc 100644
 +      size_t actual_b = chunk_actual_bytes(next_send);
 +      size_t wire_b = wide_wire_bytes(actual_b);
 +      char* sbuf = wide_send_buffer(slot).begin<char>();
-+      wide_pool_->parallel_copy(sbuf, our_data + off, actual_b);
++      std::memcpy(sbuf, our_data + off, actual_b);
 +      if (wire_b > actual_b) {
 +        std::memset(sbuf + actual_b, 0, wire_b - actual_b);
 +      }
@@ -515,7 +529,12 @@ index 7beed48..96d5bfc 100644
 +
 +      int r_slot = static_cast<int>(r % WIDE_PIPELINE);
 +      wide_unpack_gather_recv(
-+          r_slot, out_ptr, stride, r * chunk_b, chunk_actual_bytes(r));
++          r_slot,
++          out_ptr,
++          stride,
++          r * chunk_b,
++          chunk_actual_bytes(r),
++          /*use_pool=*/false);
 +
 +      if (r + WIDE_PIPELINE < total_chunks) {
 +        wide_post_recv_all(r_slot, chunk_wire_bytes(r + WIDE_PIPELINE));
@@ -529,7 +548,7 @@ index 7beed48..96d5bfc 100644
    void send(const char* in_ptr, int64_t n_bytes, int dst) {
      constexpr int PIPELINE = 2;
      constexpr int WC_NUM = PIPELINE;
-@@ -634,12 +1020,292 @@ class MeshImpl {
+@@ -634,12 +1037,326 @@ class MeshImpl {
      }
    }
  
@@ -601,7 +620,8 @@ index 7beed48..96d5bfc 100644
 +      int64_t stride_elems,
 +      int64_t off_elems,
 +      size_t actual_b,
-+      size_t wire_b) {
++      size_t wire_b,
++      bool use_pool) {
 +    char* dsts[MESH_MAX_PEERS];
 +    const char* srcs[MESH_MAX_PEERS];
 +    size_t n_cp = 0;
@@ -614,7 +634,13 @@ index 7beed48..96d5bfc 100644
 +          in + static_cast<int64_t>(p) * stride_elems + off_elems);
 +      n_cp++;
 +    }
-+    wide_pool_->parallel_copy_multi(dsts, srcs, n_cp, actual_b);
++    if (use_pool) {
++      wide_pool_->parallel_copy_multi(dsts, srcs, n_cp, actual_b);
++    } else {
++      for (size_t k = 0; k < n_cp; k++) {
++        std::memcpy(dsts[k], srcs[k], actual_b);
++      }
++    }
 +    if (wire_b > actual_b) {
 +      for (size_t k = 0; k < n_cp; k++) {
 +        std::memset(dsts[k] + actual_b, 0, wire_b - actual_b);
@@ -627,7 +653,8 @@ index 7beed48..96d5bfc 100644
 +      char* out_ptr,
 +      int64_t stride_bytes,
 +      int64_t off_bytes,
-+      size_t actual_b) {
++      size_t actual_b,
++      bool use_pool) {
 +    char* dsts[MESH_MAX_PEERS];
 +    const char* srcs[MESH_MAX_PEERS];
 +    size_t n_cp = 0;
@@ -639,7 +666,13 @@ index 7beed48..96d5bfc 100644
 +      srcs[n_cp] = wide_recv_buffer(slot, p).begin<char>();
 +      n_cp++;
 +    }
-+    wide_pool_->parallel_copy_multi(dsts, srcs, n_cp, actual_b);
++    if (use_pool) {
++      wide_pool_->parallel_copy_multi(dsts, srcs, n_cp, actual_b);
++    } else {
++      for (size_t k = 0; k < n_cp; k++) {
++        std::memcpy(dsts[k], srcs[k], actual_b);
++      }
++    }
 +  }
 +
 +  static size_t wide_wire_bytes(size_t actual_bytes) {
@@ -656,10 +689,13 @@ index 7beed48..96d5bfc 100644
 +    return (peer < rank_) ? peer : (peer - 1);
 +  }
 +
-+  // Lazily allocate and register 1920 KiB x 2 wide buffers and the worker pool
-+  // on first wide collective so decode-only groups pay zero memory or threads.
-+  void ensure_wide_resources(bool need_scatter, bool need_staging) {
-+    if (!wide_pool_) {
++  // Lazily allocate and register 1920 KiB x 2 wide buffers on first wide
++  // collective; only start the worker pool when fused multi-rank RS+AG needs it.
++  void ensure_wide_resources(
++      bool need_scatter,
++      bool need_staging,
++      bool need_pool) {
++    if (need_pool && !wide_pool_) {
 +      wide_pool_ =
 +          std::make_unique<WidePool>(WidePool::default_threads(n_wires_));
 +    }
@@ -760,14 +796,19 @@ index 7beed48..96d5bfc 100644
 +      const T* own_slice,
 +      T* dst,
 +      size_t elems,
-+      ReduceOp reduce_op) {
++      ReduceOp reduce_op,
++      bool use_pool) {
 +    if (size_ == 4) {
 +      const T* s[4];
 +      for (int p = 0; p < 4; p++) {
 +        s[p] = (p == rank_) ? own_slice : wide_recv_buffer(recv_slot, p).begin<T>();
 +      }
-+      wide_pool_->parallel_reduce4(
-+          s[0], s[1], s[2], s[3], dst, elems, reduce_op);
++      if (use_pool) {
++        wide_pool_->parallel_reduce4(
++            s[0], s[1], s[2], s[3], dst, elems, reduce_op);
++      } else {
++        reduce_op(s[0], s[1], s[2], s[3], dst, elems);
++      }
 +      return;
 +    }
 +
@@ -775,20 +816,26 @@ index 7beed48..96d5bfc 100644
 +    bool aliases_dst = ptrs_overlap(own_slice, dst, n_bytes);
 +    if (size_ == 2 && !aliases_dst) {
 +      const T* peer_ptr = wide_recv_buffer(recv_slot, 1 - rank_).begin<T>();
-+      if (rank_ == 0) {
-+        wide_pool_->parallel_reduce2(own_slice, peer_ptr, dst, elems, reduce_op);
++      const T* first = (rank_ == 0) ? own_slice : peer_ptr;
++      const T* second = (rank_ == 0) ? peer_ptr : own_slice;
++      if (use_pool) {
++        wide_pool_->parallel_reduce2(first, second, dst, elems, reduce_op);
 +      } else {
-+        wide_pool_->parallel_reduce2(peer_ptr, own_slice, dst, elems, reduce_op);
++        reduce_op(first, second, dst, elems);
 +      }
 +      return;
 +    }
 +
 +    const T* own_src = own_slice;
 +    if (aliases_dst && rank_ > 0) {
-+      wide_pool_->parallel_copy(
-+          wide_staging_.get(),
-+          reinterpret_cast<const char*>(own_slice),
-+          n_bytes);
++      if (use_pool) {
++        wide_pool_->parallel_copy(
++            wide_staging_.get(),
++            reinterpret_cast<const char*>(own_slice),
++            n_bytes);
++      } else {
++        std::memcpy(wide_staging_.get(), own_slice, n_bytes);
++      }
 +      own_src = reinterpret_cast<const T*>(wide_staging_.get());
 +    }
 +    for (int p = 0; p < size_; p++) {
@@ -796,13 +843,19 @@ index 7beed48..96d5bfc 100644
 +          (p == rank_) ? own_src : wide_recv_buffer(recv_slot, p).begin<T>();
 +      if (p == 0) {
 +        if (s != dst) {
-+          wide_pool_->parallel_copy(
-+              reinterpret_cast<char*>(dst),
-+              reinterpret_cast<const char*>(s),
-+              n_bytes);
++          if (use_pool) {
++            wide_pool_->parallel_copy(
++                reinterpret_cast<char*>(dst),
++                reinterpret_cast<const char*>(s),
++                n_bytes);
++          } else {
++            std::memcpy(dst, s, n_bytes);
++          }
 +        }
-+      } else {
++      } else if (use_pool) {
 +        wide_pool_->parallel_reduce_inplace(s, dst, elems, reduce_op);
++      } else {
++        reduce_op(s, dst, elems);
 +      }
 +    }
 +  }
@@ -1572,7 +1625,7 @@ index 5bc3e7a..e7752f7 100644
 +
  } // namespace jaccl
 diff --git a/tests/jaccl_tests.cpp b/tests/jaccl_tests.cpp
-index 5418715..96f64d1 100644
+index 5418715..b5bde0d 100644
 --- a/tests/jaccl_tests.cpp
 +++ b/tests/jaccl_tests.cpp
 @@ -25,8 +25,16 @@
@@ -1840,7 +1893,7 @@ index 5418715..96f64d1 100644
    std::atomic<UnplugMode> unplug_mode_{UnplugMode::None};
  
    std::mutex ag_mutex_;
-@@ -856,3 +942,292 @@ TEST_CASE("test jaccl treats a send queue error as dead") {
+@@ -856,3 +942,318 @@ TEST_CASE("test jaccl treats a send queue error as dead") {
  
    CHECK(contains(poll_error_for(c, std::chrono::seconds(5)), "error state"));
  }
@@ -1945,8 +1998,9 @@ index 5418715..96f64d1 100644
 +    auto groups = make_mesh_groups(fabric, size);
 +    int mrs_after_init = fabric.active_mrs.load();
 +
-+    // Collectives below WIDE_MIN_BYTES (including 4 MiB) stay on the legacy
-+    // path and must not allocate wide buffers.
++    // Below the wide threshold (4 MiB everywhere; and for size > 2, shards
++    // under WIDE_MIN_BYTES such as 16 MiB / 8 MiB-per-shard total), collectives
++    // stay on the legacy 512 KiB path and must not allocate wide buffers.
 +    for (size_t elems : {size_t{1024}, size_t{1024 * 1024}}) {
 +      std::vector<std::vector<float>> in(size, std::vector<float>(elems, 1.0f));
 +      std::vector<std::vector<float>> out(
@@ -1959,13 +2013,36 @@ index 5418715..96f64d1 100644
 +      CHECK_EQ(out[0][0], static_cast<float>(size));
 +      CHECK_EQ(out[0].back(), static_cast<float>(size));
 +    }
++    if (size > 2) {
++      // Legacy sum_scatter reduces in arrival order, so use exact integer values
++      // while verifying that 16 MiB total / 8 MiB-per-shard stays off wide buffers.
++      for (size_t elems : {size_t{8 * 1024 * 1024 + 3},
++                           static_cast<size_t>(size) * (4 * 1024 * 1024 + 17) + 5}) {
++        std::vector<std::vector<jaccl::bfloat16_t>> in(
++            size, std::vector<jaccl::bfloat16_t>(elems, jaccl::bfloat16_t(1.0f)));
++        std::vector<std::vector<jaccl::bfloat16_t>> out(
++            size, std::vector<jaccl::bfloat16_t>(elems, jaccl::bfloat16_t(0.0f)));
++        run_ranks(size, [&](int r) {
++          groups[r]->all_sum(
++              in[r].data(),
++              out[r].data(),
++              elems * sizeof(jaccl::bfloat16_t),
++              jaccl::BFloat16);
++        });
++        CHECK_EQ(fabric.active_mrs.load(), mrs_after_init);
++        CHECK_EQ(static_cast<float>(out[0].front()), static_cast<float>(size));
++        CHECK_EQ(static_cast<float>(out[0].back()), static_cast<float>(size));
++      }
++    }
 +
-+    // Wide bf16 all_sum: >= WIDE_MIN_BYTES (16 MiB), multiple chunks/shard,
-+    // odd non-divisible tails, out-of-place and in-place.
-+    check_wide_bf16_all_sum(groups, 8 * 1024 * 1024 + 3, false);
++    // Wide bf16 all_sum: >= WIDE_MIN_BYTES total for size == 2, >= WIDE_MIN_BYTES
++    // per shard for size > 2, with odd non-divisible tails, out-of-place and in-place.
++    size_t wide_bf16_count = (size == 2)
++        ? (8 * 1024 * 1024 + 3)
++        : (static_cast<size_t>(size) * (8 * 1024 * 1024 + 17) + 5);
++    check_wide_bf16_all_sum(groups, wide_bf16_count, false);
 +    CHECK_GT(fabric.active_mrs.load(), mrs_after_init);
-+    check_wide_bf16_all_sum(
-+        groups, static_cast<size_t>(size) * (4 * 1024 * 1024 + 17) + 5, true);
++    check_wide_bf16_all_sum(groups, wide_bf16_count + 2, true);
 +
 +    // Wide sum_scatter + all_gather (f32, >= WIDE_MIN_BYTES + non-64B tail).
 +    {
@@ -2026,9 +2103,11 @@ index 5418715..96f64d1 100644
 +    fabric.asymmetric_delay.store(true);
 +    auto groups = make_mesh_groups(fabric, size);
 +
-+    // >= WIDE_MIN_BYTES (16 MiB) with multiple 1920 KiB chunks + tail per shard.
-+    size_t bf16_count = static_cast<size_t>(size) * (4 * 1024 * 1024) +
-+        static_cast<size_t>(size) + 1;
++    // Wide threshold: >= 16 MiB total for size == 2, >= 16 MiB/shard for size > 2.
++    size_t bf16_count = (size == 2)
++        ? (8 * 1024 * 1024 + 3)
++        : (static_cast<size_t>(size) * (8 * 1024 * 1024) +
++           static_cast<size_t>(size) + 1);
 +    check_wide_bf16_all_sum(groups, bf16_count, false);
 +    check_wide_bf16_all_sum(groups, bf16_count, true);
 +
