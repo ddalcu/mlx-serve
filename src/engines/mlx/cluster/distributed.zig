@@ -690,6 +690,11 @@ const Hello = struct {
     }
 };
 
+/// The wire VERSION of a worker's hello when it is not this server's, for the refusal's log line.
+fn otherVersion(m: Msg) ?i32 {
+    return if (m[0] == MAGIC and m[1] != VERSION) m[1] else null;
+}
+
 /// What rank 0 asks a worker to load: the model by folder name, then its `modelIdentity`,
 /// checked against the worker's own copy, and its part of it.
 const Plan = struct {
@@ -1454,7 +1459,9 @@ fn join() !*Peer {
             // A worker sends its hello only once rung: JACCL's send polls until this recv is posted.
             try link.bells[k].ring();
             const r = &p.remotes[k];
-            r.hello = try Hello.parse(try recvMsg(link, @intCast(k)));
+            const m = try recvMsg(link, @intCast(k));
+            if (otherVersion(m)) |v| log.err("[dist] worker rank {d} speaks wire version {d} and this server {d}: run the same mlx-serve on every Mac\n", .{ k, v, VERSION });
+            r.hello = try Hello.parse(m);
             if (r.hello.name_len > 0) try recvBytes(link, r.name_buf[0..@intCast(r.hello.name_len)], @intCast(k));
             r.name_len = @intCast(r.hello.name_len);
             log.info("[dist] worker rank {d} {s}: {d} MiB free of {d}\n", .{ k, r.name(), r.hello.avail_mib, r.hello.total_mib });
@@ -3799,6 +3806,12 @@ test "dist N-rank: the join names every rank that has not joined, and refuses a 
     try std.testing.expectEqual(MISMATCH, r.code);
     // A rank that was never asked (no bell) is no refusal.
     try std.testing.expect(firstRefusal(&.{ 0, -1, 0, 0 }, 4) == null);
+}
+
+test "dist: a hello of another wire version names that version" {
+    try std.testing.expectEqual(@as(?i32, VERSION + 1), otherVersion(.{ MAGIC, VERSION + 1, 100, 128, 3, 0, 0, 0 }));
+    try std.testing.expectEqual(@as(?i32, null), otherVersion(.{ MAGIC, VERSION, 100, 128, 3, 0, 0, 0 }));
+    try std.testing.expectEqual(@as(?i32, null), otherVersion(.{ 0x2d74612d, 0x2d63616d, 0, 0, 0, 0, 0, 0 }));
 }
 
 test "dist N-rank: /props lists every worker of a four-Mac group" {
