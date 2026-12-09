@@ -2999,14 +2999,34 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
         try testing.expectError(error.Dsv41CacheHeader, dsv41.snapshotImportPlan(tp4_mdl, decoded.plugin_header));
     }
 
-    // Genuine mismatches still refuse on cross-TP target, including explicit incompatible DSV41_TP_SUM override.
+    // Matching explicit DSV41_TP_SUM overrides succeed across TP2 <-> TP4, while mismatched ones refuse with .settings.
     {
+        const tp2_mdl = dsv41_plugin.moduleOf(tp2.xfm.plugin.?.model);
+        const tp4_bf16 = try PeerHarness.openSharded(files, .{ .rank = 0, .size = 4 });
+        defer tp4_bf16.close();
+        const tp4_bf16_mdl = dsv41_plugin.moduleOf(tp4_bf16.xfm.plugin.?.model);
+        const orig_tp2_sum = tp2_mdl.tp_sum;
+        defer tp2_mdl.tp_sum = orig_tp2_sum;
+
+        tp2_mdl.tp_sum = .bf16;
+        tp4_bf16_mdl.tp_sum = .bf16;
+        const wire_tp2_bf16 = try exportFull(tp2, &full_prompt);
+        defer testing.allocator.free(wire_tp2_bf16);
+        try testing.expect(importWire(tp4_bf16, wire_tp2_bf16) == .ok);
+
+        tp2_mdl.tp_sum = .f32;
+        tp4_bf16_mdl.tp_sum = .f32;
+        try testing.expectEqual(
+            peer_transfer.modelSettingsKey(tp2.entry, &tp2.cfg, &tp2.xfm),
+            peer_transfer.modelSettingsKey(tp4_bf16.entry, &tp4_bf16.cfg, &tp4_bf16.xfm),
+        );
+
         const tp4_mdl = dsv41_plugin.moduleOf(tp4.xfm.plugin.?.model);
-        const orig_tp_sum = tp4_mdl.tp_sum;
+        const orig_tp4_sum = tp4_mdl.tp_sum;
+        defer tp4_mdl.tp_sum = orig_tp4_sum;
         tp4_mdl.tp_sum = .f32;
-        defer tp4_mdl.tp_sum = orig_tp_sum;
-        const out = try peer_transfer.importWireModule(testing.allocator, tp4.sch.io, &tp4.sch, tp4.entry, wire_tp1);
-        try testing.expectEqual(@as(@TypeOf(out), .{ .refused = .settings }), out);
+        try testing.expectEqual(@as(@TypeOf(importWire(tp4, wire_tp1)), .{ .refused = .settings }), importWire(tp4, wire_tp1));
+        try testing.expectEqual(@as(@TypeOf(importWire(tp4, wire_tp2_bf16)), .{ .refused = .settings }), importWire(tp4, wire_tp2_bf16));
     }
     {
         const bad_layout = try testing.allocator.dupe(u8, wire_tp1);
