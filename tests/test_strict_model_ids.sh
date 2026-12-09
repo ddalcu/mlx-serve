@@ -47,6 +47,8 @@ check "messages naming gpt-4o -> 404" "$(ask /v1/messages '"model":"gpt-4o",' ',
 check "  Anthropic error type" "$(jq -r .error.type "$BODY")" not_found_error
 check "/api/chat naming gpt-4o -> 404" "$(ask /api/chat '"model":"gpt-4o",' ',"stream":false')" 404
 check "  Ollama error is a string" "$(jq -r '.error | type' "$BODY")" string
+check "an unknown id on a route that does not exist -> 404" "$(ask /v1/load '"model":"gpt-4o",' ',"max_tokens":1')" 404
+check "  the route's 404, not the model's" "$(jq -r .error.type "$BODY")" not_found
 check "a path no model lives at is still 404" "$(ask /v1/chat/completions '"model":"/nowhere/model",' ',"max_tokens":1')" 404
 
 echo "=== Result: $PASS/$((PASS + FAIL)) passed ==="

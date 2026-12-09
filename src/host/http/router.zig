@@ -595,7 +595,7 @@ pub fn handleConnection(
         // Unknown name — fall back to the default model rather than 404, so
         // off-the-shelf SDK clients keep working, unless the operator opted out.
         .unknown_name => {
-            if (http_server.g_strict_model_ids) {
+            if (http_server.g_strict_model_ids and routeExists(path)) {
                 try sendUnknownModel(allocator, stream, path);
                 return;
             }
@@ -1339,6 +1339,9 @@ test "--strict-model-ids answers an unknown model id 404 in each API's error sha
         try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 404"));
         try std.testing.expect(std.mem.indexOf(u8, out, c[1]) != null);
     }
+    const no_route = try ask.reply("/v1/load", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, no_route, "HTTP/1.1 404"));
+    try std.testing.expect(std.mem.indexOf(u8, no_route, "Unknown endpoint") != null);
     try std.testing.expect(entry.state == .unloaded);
 
     // Off, the same request goes to the default (whose stub path then fails to load).
