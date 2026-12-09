@@ -83,11 +83,16 @@ pub fn defersHost(xfm: *const Transformer) bool {
 }
 
 /// The slot is gone: the plugin frees what it keeps for it unless `Bound.seqs` retained it for `adoptFor`.
+/// Under `--dist tensor`, notifies workers (`OP_PLUGIN_TP_FREE`) so worker slots never leak.
 pub fn release(xfm: *Transformer, ctx: *ForwardCtx) void {
     const b = xfm.plugin orelse return;
     if (ctx.plugin_slot == 0) return;
-    if (!b.isRetainedSlot(ctx.plugin_slot)) {
-        if (b.table.release_slot) |f| f(b.model, ctx.plugin_slot);
+    const slot_id = ctx.plugin_slot;
+    if (!b.isRetainedSlot(slot_id)) {
+        if (b.table.release_slot) |f| f(b.model, slot_id);
+        if (b.dist_peer) |peer| if (peer.mode == .tensor) {
+            @import("../cluster/distributed.zig").broadcastPluginTpFree(peer, slot_id);
+        };
     }
     ctx.plugin_slot = 0;
 }

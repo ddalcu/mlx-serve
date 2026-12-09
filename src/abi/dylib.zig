@@ -165,7 +165,7 @@ pub fn negotiate(m: *const Manifest, host_mlx: []const u8) Verdict {
             if (nullWord(t, "bill")) return Verdict.refuse(.failed, "model table has no bill: the host reads it where it binds the table");
             if (!sized(model_abi.CacheHooks, t.cache) or !sized(model_abi.WeightHooks, t.weights) or
                 !sized(model_abi.SpecHooks, t.spec) or !sized(model_abi.MediaHooks, t.media) or
-                !sized(model_abi.EmbedHooks, t.embed) or !sized(model_abi.DistHooks, t.dist) or
+                !sized(model_abi.EmbedHooks, t.embed) or (t.dist != null and t.dist.?.size < model_abi.DistHooks.min_size) or
                 !sized(model_abi.SpeechHooks, t.speech))
                 return Verdict.refuse(.unsupported, "a model hook table is older than this host's");
             if (t.spec) |s| if (!sized(model_abi.HeadHooks, s.head) or !sized(model_abi.NativeDrafter, s.native_drafter))
@@ -331,6 +331,24 @@ test "abi dylib: a model table with a hook table older than the host's is refuse
     const spec: model_abi.SpecHooks = .{ .size = 8 };
     t.spec = &spec;
     try testing.expect(!negotiate(&m, pin).isOk());
+    t.spec = null;
+
+    // An older DistHooks struct (`min_size`, before `supports_pipeline`) still loads and defaults pipeline to true;
+    // anything shorter than `min_size` is refused.
+    const FakeDist = struct {
+        fn plan(_: *const model_abi.Parsed, _: u32, _: [*]model_abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn serve(_: *anyopaque, _: *const model_abi.Forward, _: *model_abi.ForwardOut) callconv(.c) Verdict {
+            return .ok;
+        }
+    };
+    var dist: model_abi.DistHooks = .{ .size = model_abi.DistHooks.min_size, .plan = &FakeDist.plan, .serve = &FakeDist.serve };
+    t.dist = &dist;
+    try testing.expect(negotiate(&m, pin).isOk());
+    try testing.expect(dist.supportsPipeline(&.{}, 2));
+    dist.size = model_abi.DistHooks.min_size - 4;
+    try testing.expectEqualStrings("a model hook table is older than this host's", negotiate(&m, pin).why.slice());
 }
 
 test "abi dylib: a model table without its cache or weight hook table is refused by name, never read" {

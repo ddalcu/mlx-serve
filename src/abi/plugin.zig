@@ -694,8 +694,21 @@ test "abi plugin: LoadCtx.distOps and DistHooks.supportsTensor return null/false
     var dh: DistHooks = .{ .plan = &T.plan, .serve = &T.serve, .supports_tensor = &T.sup };
     try std.testing.expect(dh.supportsTensor(&parsed, 4));
     try std.testing.expect(!dh.supportsTensor(&parsed, 3));
+    try std.testing.expect(dh.supportsPipeline(&parsed, 4));
     dh.size = @offsetOf(DistHooks, "supports_tensor");
     try std.testing.expect(!dh.supportsTensor(&parsed, 4));
+    try std.testing.expect(dh.supportsPipeline(&parsed, 4));
+    try std.testing.expectEqual(@as(u32, @offsetOf(DistHooks, "serve") + @sizeOf(@FieldType(DistHooks, "serve"))), DistHooks.min_size);
+    const noPipe = struct {
+        fn f(_: *const Parsed, _: u32) callconv(.c) bool {
+            return false;
+        }
+    }.f;
+    dh.size = @sizeOf(DistHooks);
+    dh.supports_pipeline = &noPipe;
+    try std.testing.expect(!dh.supportsPipeline(&parsed, 2));
+    dh.size = @offsetOf(DistHooks, "supports_pipeline");
+    try std.testing.expect(dh.supportsPipeline(&parsed, 2));
 }
 
 pub const Mode = enum(u8) { prefill, decode, verify, batched_rows };
@@ -1357,6 +1370,10 @@ pub const DistOps = extern struct {
 };
 
 pub const DistHooks = extern struct {
+    /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
+    /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.
+    pub const min_size: u32 = @offsetOf(DistHooks, "serve") + @sizeOf(@FieldType(DistHooks, "serve"));
+
     size: u32 = @sizeOf(DistHooks),
     /// Optional plugin-side split advisory into `out`; the host currently partitions by free memory (`chooseSplits`).
     plan: *const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32,
@@ -1365,10 +1382,19 @@ pub const DistHooks = extern struct {
     /// Whether this parsed model can be tensor-sharded across `hosts` ranks (every sharded dim divides evenly).
     /// Null = pipeline-only plugin. Read through `supportsTensor`.
     supports_tensor: ?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool = null,
+    /// Whether this parsed model supports pipeline parallelism across `hosts` ranks.
+    /// Null or absent on older structs = true (legacy pipeline plugins). Read through `supportsPipeline`.
+    supports_pipeline: ?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool = null,
 
     pub fn supportsTensor(d: *const DistHooks, p: *const Parsed, hosts: u32) bool {
         if (d.size < @offsetOf(DistHooks, "supports_tensor") + @sizeOf(?*const fn (*const Parsed, u32) callconv(.c) bool)) return false;
         const f = d.supports_tensor orelse return false;
+        return f(p, hosts);
+    }
+
+    pub fn supportsPipeline(d: *const DistHooks, p: *const Parsed, hosts: u32) bool {
+        if (d.size < @offsetOf(DistHooks, "supports_pipeline") + @sizeOf(?*const fn (*const Parsed, u32) callconv(.c) bool)) return true;
+        const f = d.supports_pipeline orelse return true;
         return f(p, hosts);
     }
 };

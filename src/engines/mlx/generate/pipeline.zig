@@ -263,6 +263,8 @@ pub fn rollbackSsmFromCapture(self: *Generator, entries: []transformer_mod.SSMCa
     for (entries) |*entry| {
         try transformer_mod.ssmRollbackFromCapture(entry, accepted, verify_len, s);
     }
+    const target_pos = self.ctx.moe_seq_offset.* -| verify_len + (1 + @as(usize, accepted));
+    try @import("../plugin/driver.zig").rollbackDistTensor(self.xfm, &self.ctx, target_pos, accepted, verify_len);
 }
 
 /// Keep the recurrent state this pipelined step starts from, dropping the oldest. Solo slots

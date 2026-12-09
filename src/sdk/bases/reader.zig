@@ -13,6 +13,7 @@ const native = @import("../quant/native.zig");
 const gguf_format = @import("../quant/gguf/format.zig");
 const linear = @import("blocks/linear.zig");
 const moe = @import("blocks/moe.zig");
+const tp_mod = @import("tp.zig");
 const row_exact = @import("blocks/row_exact.zig");
 const fused_rows = @import("../blocks/linear/fused_rows.zig");
 const model = @import("../weights/load.zig");
@@ -55,10 +56,14 @@ pub const Reader = struct {
     s: mlx.mlx_stream,
     /// The source tensor each projection leaf shares, for `join` to free at the join.
     links: fused_rows.Links = .{},
+    /// Active tensor-parallel context (`world_size == 1` when standalone).
+    tp: tp_mod.Tp = .{},
 
     /// Opens the pack's quant format over `ctx.weights`; `close` when the load is done.
     pub fn open(ctx: *const abi.LoadCtx, block_json: []const u8, prefix: []const u8) !Reader {
         const src = ctx.weights orelse return error.NoWeightSource;
+        const tp = try tp_mod.Tp.fromLoadCtx(ctx);
+        if (tp.active()) try tp_mod.checkBlockJson(block_json);
         const fmt = (formats.claimant(block_json, "{}") catch null) orelse &native.affine;
         var r: Reader = .{
             .src = src,
@@ -66,6 +71,7 @@ pub const Reader = struct {
             .qctx = .{ .block_json = abi.Str.of(block_json), .source = src, .stream = ctx.stream },
             .prefix = prefix,
             .s = .{ .ctx = ctx.stream.ctx },
+            .tp = tp,
         };
         if (!fmt.open(&r.qctx).isOk()) return error.QuantFormatRefused;
         return r;
@@ -140,6 +146,27 @@ pub const Reader = struct {
         return w;
     }
 
+    /// `proj`, then orientation-aware TP slicing (`cut`) with exact-handle source release when `r.tp.active()`.
+    pub fn projCut(r: *Reader, base: []const u8, in_dim: u32, out_dim: u32, cut: tp_mod.Cut) !Linear {
+        var l = try r.proj(base, in_dim);
+        errdefer for ([_]Array{ l.w, l.s, l.b, l.bias }) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        try tp_mod.sliceLinear(&l, r.src, base, in_dim, out_dim, cut, r.tp, r.s);
+        return l;
+    }
+
+    /// Loads `<base>.bias` (optional) and applies TP bias slicing (`cut`) with exact-handle source release.
+    pub fn biasCut(r: *Reader, base: []const u8, cut: tp_mod.Cut) !Array {
+        var nb: [320]u8 = undefined;
+        var b = try r.share(try std.fmt.bufPrint(&nb, "{s}.bias", .{base}));
+        errdefer if (b.ctx != null) {
+            _ = mlx.mlx_array_free(b);
+        };
+        try tp_mod.sliceBias(&b, r.src, base, cut, r.tp, r.s);
+        return b;
+    }
+
     /// `proj`, or null when the pack has no `<base>.weight`.
     pub fn projOpt(r: *Reader, base: []const u8, in_dim: u32) !?Linear {
         var nb: [256]u8 = undefined;
@@ -192,6 +219,7 @@ pub fn bank(l: Linear, q: abi.Quant) moe.Bank {
 /// Joins quantized projections reading one input into one buffer (rows) when they share a packed geometry, rewriting
 /// each to a row view of it and freeing its own copy and the source's; empty when they do not.
 pub fn join(r: *Reader, o: *Owned, parts: []const *Linear) !linear.Joined {
+    if (r.tp.active()) return tp_mod.joinSliced(o, parts, r.s);
     var triples: [4][3]*Array = undefined;
     var originals: [4][3]Array = undefined;
     for (parts, 0..) |p, i| {

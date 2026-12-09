@@ -19,6 +19,7 @@ const Array = mlx.mlx_array;
 const Linear = bases.blocks.linear.Linear;
 const Joined = bases.blocks.linear.Joined;
 const Bank = bases.blocks.moe.Bank;
+const tp_mod = bases.tp;
 
 /// Every array handle a loaded model holds, freed together.
 pub const Owned = struct {
@@ -61,11 +62,15 @@ pub const Reader = struct {
     s: mlx.mlx_stream,
     /// The source tensor each projection leaf shares, for `join` to free at the join.
     links: fused_rows.Links = .{},
+    /// Active tensor-parallel context (`world_size == 1` when standalone).
+    tp: tp_mod.Tp = .{},
 
     /// Opens the pack's quant format over `ctx.weights` (`block_json` = the `quantization` block, "{}" = dense) and
     /// probes the weight prefix among `prefixes` by `<prefix>.<probe>`. Close with `close`.
     pub fn open(ctx: *const abi.LoadCtx, block_json: []const u8, prefixes: []const []const u8, probe: []const u8) !Reader {
         const src = ctx.weights orelse return error.NoWeightSource;
+        const tp = try tp_mod.Tp.fromLoadCtx(ctx);
+        if (tp.active()) try tp_mod.checkBlockJson(block_json);
         const fmt = (formats.claimant(block_json, "{}") catch null) orelse &native.affine;
         var r: Reader = .{
             .src = src,
@@ -73,6 +78,7 @@ pub const Reader = struct {
             .qctx = .{ .block_json = abi.Str.of(block_json), .source = src, .stream = ctx.stream },
             .prefix = probePrefix(src, prefixes, probe) orelse return error.MissingWeight,
             .s = .{ .ctx = ctx.stream.ctx },
+            .tp = tp,
         };
         if (!fmt.open(&r.qctx).isOk()) return error.QuantFormatRefused;
         return r;
@@ -115,12 +121,17 @@ pub const Reader = struct {
     }
 
     fn weight(r: *Reader, base: []const u8, in_dim: u32) !quant_abi.Weight {
+        if (r.tp.active() and r.isGguf()) return error.DistQuantUnsupported;
         var w: quant_abi.Weight = .{};
         const v = r.fmt.load_tensor(&r.qctx, abi.Str.of(base), in_dim, &w);
         if (!v.isOk()) return if (std.mem.eql(u8, v.why.slice(), "MissingWeight")) error.MissingWeight else error.QuantFormatRefused;
         if (w.layout == @backingInt(native.Layout.fp8_rows)) {
             r.fmt.release(&w);
-            return error.RowScaledFp8Unsupported;
+            return if (r.tp.active()) error.DistQuantUnsupported else error.RowScaledFp8Unsupported;
+        }
+        if (r.tp.active() and w.layout == @backingInt(native.Layout.fp8_block128)) {
+            r.fmt.release(&w);
+            return error.DistQuantUnsupported;
         }
         return w;
     }
@@ -129,6 +140,27 @@ pub const Reader = struct {
     pub fn proj(r: *Reader, base: []const u8, in_dim: u32) !Linear {
         const w = try r.weight(base, in_dim);
         return r.noted(base, .{ .w = arr(w.w), .s = arr(w.scales), .b = arr(w.biases), .bits = w.bits, .group_size = w.group_size, .mode = r.modeOf(&w) });
+    }
+
+    /// `proj` followed by orientation-aware TP slicing (`cut`) and exact-handle source release when `r.tp.active()`.
+    pub fn projCut(r: *Reader, base: []const u8, in_dim: u32, out_dim: u32, cut: tp_mod.Cut) !Linear {
+        var l = try r.proj(base, in_dim);
+        errdefer for ([_]Array{ l.w, l.s, l.b, l.bias }) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        try tp_mod.sliceLinear(&l, r.src, base, in_dim, out_dim, cut, r.tp, r.s);
+        return l;
+    }
+
+    /// Loads optional `<base>.bias` and applies TP bias slicing (`cut`) with exact-handle source release.
+    pub fn biasCut(r: *Reader, base: []const u8, cut: tp_mod.Cut) !Array {
+        var nb: [320]u8 = undefined;
+        var b = try r.share(try std.fmt.bufPrint(&nb, "{s}.bias", .{base}));
+        errdefer if (b.ctx != null) {
+            _ = mlx.mlx_array_free(b);
+        };
+        try tp_mod.sliceBias(&b, r.src, base, cut, r.tp, r.s);
+        return b;
     }
 
     /// `l`, its leaves noted against the source tensors they share (`links`).
@@ -179,6 +211,7 @@ pub fn arr(a: abi.Array) Array {
 /// Joins quantized projections reading one input into one buffer (rows) when they share a packed geometry, rewriting
 /// each to a row view of it and freeing its own copy and the source's; empty when they do not.
 pub fn join(r: *Reader, o: *Owned, parts: []const *Linear) !Joined {
+    if (r.tp.active()) return tp_mod.joinSliced(o, parts, r.s);
     var triples: [4][3]*Array = undefined;
     var originals: [4][3]Array = undefined;
     for (parts, 0..) |p, i| {
@@ -205,13 +238,18 @@ pub fn probePrefix(src: *const quant_abi.Source, prefixes: []const []const u8, p
 }
 
 /// The head as the engine finds it: under the decoder's own prefix (`language_model` for a nested trunk), then at the
-/// root, then the tied embedding.
+/// root, then the tied embedding. Under TP on worker ranks (`rank > 0`), untied heads stay unloaded and their source
+/// tensors are released.
 pub fn headOf(r: *Reader, o: *Owned, embed: Linear, hidden: u32, tied: bool) !Linear {
     var nb: [160]u8 = undefined;
     const nested = if (std.mem.eql(u8, r.prefix, "language_model.model")) "language_model" else r.prefix;
     for ([_][]const u8{ try std.fmt.bufPrint(&nb, "{s}.lm_head", .{nested}), "lm_head" }) |base| {
         var kb: [176]u8 = undefined;
         if (r.src.tensor(try std.fmt.bufPrint(&kb, "{s}.weight", .{base})).ctx == null) continue;
+        if (r.tp.active() and !tied and r.tp.rank > 0) {
+            _ = tp_mod.releaseProjectionSource(r.src, base);
+            return .{};
+        }
         const head = try r.tableAt(base, hidden);
         try o.linear(head);
         return head;
