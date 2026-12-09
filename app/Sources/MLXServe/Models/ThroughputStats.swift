@@ -25,6 +25,8 @@ struct ThroughputSnapshot: Equatable {
     var processStart: Int64 = 0
     /// Every model's share of the success counters since the process started, keyed by model id.
     var usage: [String: UsageCounters] = [:]
+    /// Model ids currently serving an active request (`sessions` with `phase != "cached"`).
+    var servingModels: Set<String> = []
 
     /// How much of the prefill in flight is done, 0...1. nil when none runs or the server did not say how long it is.
     var prefillProgress: Double? {
@@ -72,6 +74,12 @@ struct ThroughputSnapshot: Equatable {
         func sum(_ name: String) -> Double {
             ((hists[name] as? [String: Any])?["sum"] as? NSNumber)?.doubleValue ?? 0
         }
+        let sessions = json["sessions"] as? [[String: Any]] ?? []
+        let servingModels = Set(sessions.compactMap { s -> String? in
+            guard let phase = s["phase"] as? String, phase != "cached",
+                  let model = s["model"] as? String, !model.isEmpty else { return nil }
+            return model
+        })
         return ThroughputSnapshot(
             generatedTokens: int(counters, "generation_tokens_total"),
             prefillTokens: int(counters, "prefill_tokens_total"),
@@ -84,7 +92,8 @@ struct ThroughputSnapshot: Equatable {
             busy: int(gauges, "requests_running") + int(gauges, "requests_waiting") + int(gauges, "requests_prefilling") > 0,
             takenAt: now,
             processStart: int(gauges, "process_start_time_seconds"),
-            usage: usage(json["usage"] as? [[String: Any]] ?? [])
+            usage: usage(json["usage"] as? [[String: Any]] ?? []),
+            servingModels: servingModels
         )
     }
 

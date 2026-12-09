@@ -2,9 +2,9 @@ import Foundation
 
 /// A failed media generation, classified against the server's live resident models.
 ///
-/// When a generation refuses to start for lack of memory and another local model
-/// is currently loaded, the pane explains which model(s) hold memory and offers
-/// one-click unload + retry instead of a raw HTTP/server error.
+/// When a generation refuses to start for lack of memory and another idle local
+/// model is currently loaded, the pane explains which model(s) hold memory and
+/// offers one-click unload + retry instead of a raw HTTP/server error.
 struct MediaErrorNotice: Equatable {
 
     struct LoadedModel: Equatable {
@@ -13,16 +13,32 @@ struct MediaErrorNotice: Equatable {
         let bytesResident: UInt64
     }
 
+    enum UnloadOutcome: Equatable {
+        case completed
+        case cancelled
+        case skippedBusy([String])
+        case failed(failedIds: [String], detail: String)
+    }
+
     let rawMessage: String
-    /// Local resident models other than the requested one; empty unless memory
-    /// blocked a local run while at least one other model was loaded.
+    /// True whenever the failure was caused by a memory / GPU headroom shortage,
+    /// independent of whether another model is available to unload.
+    let isMemoryFailure: Bool
+    /// Idle local resident models other than the requested one that can be unloaded.
     let otherModels: [LoadedModel]
+    /// Other local resident models skipped because the server is currently serving them.
+    let busyModels: [LoadedModel]
 
     var canUnloadAndRetry: Bool { !otherModels.isEmpty }
     var otherModelIds: [String] { otherModels.map(\.id) }
 
     static func plain(_ message: String) -> MediaErrorNotice {
-        MediaErrorNotice(rawMessage: message, otherModels: [])
+        MediaErrorNotice(
+            rawMessage: message,
+            isMemoryFailure: isMemoryFailure(message),
+            otherModels: [],
+            busyModels: []
+        )
     }
 
     // MARK: - Classification
@@ -54,28 +70,43 @@ struct MediaErrorNotice: Equatable {
         return id == base || id.hasSuffix("/" + base)
     }
 
-    static func otherLoadedModels(
+    static func partitionLoadedModels(
         from models: [ModelInfo],
         requestedRepo: String,
         requestedDirBasename: String?,
-        loadedModelId: String?
-    ) -> [LoadedModel] {
-        models.compactMap { m -> LoadedModel? in
-            guard m.loaded, m.lanPeer == nil, m.provider == nil else { return nil }
-            if let loadedId = loadedModelId, m.name == loadedId { return nil }
-            if entryMatches(id: m.name, repo: requestedRepo, dirBasename: requestedDirBasename) { return nil }
-            return LoadedModel(
+        loadedModelId: String?,
+        servingModels: Set<String> = [],
+        serverBusy: Bool = false
+    ) -> (idle: [LoadedModel], busy: [LoadedModel]) {
+        var idle: [LoadedModel] = []
+        var busy: [LoadedModel] = []
+        for m in models {
+            guard m.loaded, m.lanPeer == nil, m.provider == nil else { continue }
+            if let loadedId = loadedModelId, m.name == loadedId { continue }
+            if entryMatches(id: m.name, repo: requestedRepo, dirBasename: requestedDirBasename) { continue }
+            let entry = LoadedModel(
                 id: m.name,
                 displayName: ModelDisplayName.pretty(m.name),
                 bytesResident: m.bytesResident
             )
+            // Servers with `/metrics.json` `sessions` name each serving model; older servers only report `busy`.
+            let isServing = servingModels.contains(m.name)
+                || (serverBusy && servingModels.isEmpty && m.servesChat)
+            if isServing {
+                busy.append(entry)
+            } else {
+                idle.append(entry)
+            }
         }
-        .sorted { lhs, rhs in
+        let bySizeThenName: (LoadedModel, LoadedModel) -> Bool = { lhs, rhs in
             if lhs.bytesResident != rhs.bytesResident {
                 return lhs.bytesResident > rhs.bytesResident
             }
             return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
         }
+        idle.sort(by: bySizeThenName)
+        busy.sort(by: bySizeThenName)
+        return (idle, busy)
     }
 
     static func resolve(
@@ -84,24 +115,39 @@ struct MediaErrorNotice: Equatable {
         requestedRepo: String,
         requestedDirBasename: String?,
         loadedModelId: String?,
-        isRemote: Bool
+        isRemote: Bool,
+        servingModels: Set<String> = [],
+        serverBusy: Bool = false
     ) -> MediaErrorNotice {
-        guard !isRemote, isMemoryFailure(message) else {
-            return .plain(message)
+        let memory = isMemoryFailure(message)
+        guard !isRemote, memory else {
+            return MediaErrorNotice(
+                rawMessage: message,
+                isMemoryFailure: memory,
+                otherModels: [],
+                busyModels: []
+            )
         }
-        let others = otherLoadedModels(
+        let (idle, busy) = partitionLoadedModels(
             from: models,
             requestedRepo: requestedRepo,
             requestedDirBasename: requestedDirBasename,
-            loadedModelId: loadedModelId
+            loadedModelId: loadedModelId,
+            servingModels: servingModels,
+            serverBusy: serverBusy
         )
-        return MediaErrorNotice(rawMessage: message, otherModels: others)
+        return MediaErrorNotice(
+            rawMessage: message,
+            isMemoryFailure: true,
+            otherModels: idle,
+            busyModels: busy
+        )
     }
 
     // MARK: - Live server helpers
 
-    /// Query `/v1/models` live on memory failures so we never act on stale rows
-    /// after a crash or external unload.
+    /// Query `/v1/models` and `/metrics.json` live on memory failures so we never
+    /// act on stale rows or offer to unload a model that is actively serving.
     @MainActor
     static func resolveLive(
         message: String,
@@ -110,10 +156,17 @@ struct MediaErrorNotice: Equatable {
         loadedModelId: String?,
         isRemote: Bool
     ) async -> MediaErrorNotice {
-        guard !isRemote, server.status == .running, isMemoryFailure(message) else {
-            return .plain(message)
+        let memory = isMemoryFailure(message)
+        guard !isRemote, server.status == .running, memory else {
+            return MediaErrorNotice(
+                rawMessage: message,
+                isMemoryFailure: memory,
+                otherModels: [],
+                busyModels: []
+            )
         }
         let live = (try? await server.api.fetchAllModels(port: server.port)) ?? []
+        let throughput = (try? await server.api.fetchThroughput(port: server.port)) ?? server.usage.live
         let dirBase = ServerManager.resolveModelDir(repo: requestedRepo)
             .map { URL(fileURLWithPath: $0).lastPathComponent }
         return resolve(
@@ -122,33 +175,122 @@ struct MediaErrorNotice: Equatable {
             requestedRepo: requestedRepo,
             requestedDirBasename: dirBase,
             loadedModelId: loadedModelId,
-            isRemote: false
+            isRemote: false,
+            servingModels: throughput?.servingModels ?? [],
+            serverBusy: throughput?.busy ?? false
         )
     }
 
-    /// Unload each model id in order; returns `false` if cancelled mid-way.
-    @MainActor
-    static func unloadModels(_ ids: [String], server: ServerManager) async -> Bool {
-        for id in ids {
-            if Task.isCancelled { return false }
-            try? await server.unloadModel(id: id)
+    /// Unload each model id in order, refusing upfront if any target started
+    /// serving a request and reporting every id that failed to unload.
+    static func unloadModels(
+        _ ids: [String],
+        serving: () async -> (busy: Bool, models: Set<String>) = { (false, []) },
+        unload: (String) async throws -> Void
+    ) async -> UnloadOutcome {
+        if Task.isCancelled { return .cancelled }
+        let active = await serving()
+        if Task.isCancelled { return .cancelled }
+
+        let busyIds: [String]
+        if !active.models.isEmpty {
+            busyIds = ids.filter { active.models.contains($0) }
+        } else if active.busy {
+            busyIds = ids
+        } else {
+            busyIds = []
         }
-        return !Task.isCancelled
+        if !busyIds.isEmpty {
+            return .skippedBusy(busyIds)
+        }
+
+        var failedIds: [String] = []
+        var firstDetail: String? = nil
+        for id in ids {
+            if Task.isCancelled { return .cancelled }
+            do {
+                try await unload(id)
+            } catch is CancellationError {
+                return .cancelled
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return .cancelled
+            } catch {
+                failedIds.append(id)
+                if firstDetail == nil { firstDetail = error.localizedDescription }
+            }
+        }
+        if Task.isCancelled { return .cancelled }
+        if !failedIds.isEmpty {
+            return .failed(failedIds: failedIds, detail: firstDetail ?? "")
+        }
+        return .completed
+    }
+
+    @MainActor
+    static func unloadModels(_ ids: [String], server: ServerManager) async -> UnloadOutcome {
+        await unloadModels(
+            ids,
+            serving: {
+                let live = (try? await server.api.fetchThroughput(port: server.port)) ?? server.usage.live
+                return (live?.busy ?? false, live?.servingModels ?? [])
+            },
+            unload: { id in
+                try await server.unloadModel(id: id)
+            }
+        )
     }
 
     // MARK: - Display copy
 
     var displayMessage: String {
-        guard !otherModels.isEmpty else { return rawMessage }
-        if otherModels.count == 1 {
+        if !otherModels.isEmpty {
+            if otherModels.count == 1 {
+                return L10n.format(
+                    "Not enough memory to start generation because %@ is currently loaded in memory. Unload it to free memory and retry.",
+                    Self.formattedLabel(for: otherModels[0])
+                )
+            }
+            let names = otherModels.map(Self.formattedLabel(for:)).joined(separator: ", ")
             return L10n.format(
-                "Not enough memory to start generation because %@ is currently loaded in memory. Unload it to free memory and retry.",
-                Self.formattedLabel(for: otherModels[0])
+                "Not enough memory to start generation because other models (%@) are currently loaded in memory. Unload them to free memory and retry.",
+                names
             )
         }
-        let names = otherModels.map(Self.formattedLabel(for:)).joined(separator: ", ")
+        if !busyModels.isEmpty {
+            if busyModels.count == 1 {
+                return L10n.format(
+                    "Not enough memory to start generation because %@ is currently serving a request. Wait for it to finish, then unload it and retry.",
+                    Self.formattedLabel(for: busyModels[0])
+                )
+            }
+            let names = busyModels.map(Self.formattedLabel(for:)).joined(separator: ", ")
+            return L10n.format(
+                "Not enough memory to start generation because other models (%@) are currently serving requests. Wait for them to finish, then unload them and retry.",
+                names
+            )
+        }
+        return rawMessage
+    }
+
+    static func unloadFailureMessage(failedIds: [String], detail: String) -> String {
+        let names = failedIds.map(ModelDisplayName.pretty).joined(separator: ", ")
+        let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return L10n.format("Couldn't unload %@.", names)
+        }
+        return L10n.format("Couldn't unload %@: %@", names, trimmed)
+    }
+
+    static func busyUnloadMessage(busyIds: [String]) -> String {
+        let names = busyIds.map(ModelDisplayName.pretty).joined(separator: ", ")
+        if busyIds.count == 1 {
+            return L10n.format(
+                "Skipped unloading %@ because it is currently serving a request. Wait for it to finish and retry.",
+                names
+            )
+        }
         return L10n.format(
-            "Not enough memory to start generation because other models (%@) are currently loaded in memory. Unload them to free memory and retry.",
+            "Skipped unloading %@ because they are currently serving requests. Wait for them to finish and retry.",
             names
         )
     }

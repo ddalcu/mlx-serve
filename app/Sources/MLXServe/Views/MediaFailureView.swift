@@ -8,7 +8,7 @@ struct MediaFailureView: View {
 
     var body: some View {
         ContentUnavailableView {
-            Label(notice.canUnloadAndRetry ? "Not enough memory" : "Failed",
+            Label(notice.isMemoryFailure ? "Not enough memory" : "Failed",
                   systemImage: "exclamationmark.triangle")
                 .font(.app(.body))
         } description: {

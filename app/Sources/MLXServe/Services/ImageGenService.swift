@@ -26,7 +26,7 @@ final class ImageGenService: ObservableObject {
     private var task: Task<Void, Never>?
     private let api = APIClient()
     private var generationSeq = 0
-    private var lastRequest: ImageGenRequest?
+    private(set) var lastRequest: ImageGenRequest?
 
     private func setPhase(_ p: Phase, for gen: Int) {
         guard gen == generationSeq else { return }
@@ -93,11 +93,19 @@ final class ImageGenService: ObservableObject {
             }
             do {
                 if !unloadFirst.isEmpty {
-                    guard await MediaErrorNotice.unloadModels(unloadFirst, server: server) else {
+                    switch await MediaErrorNotice.unloadModels(unloadFirst, server: server) {
+                    case .completed:
+                        setPhase(.running(step: 0, total: steps, message: L10n.text("Loading model…")), for: gen)
+                    case .cancelled:
                         setPhase(.idle, for: gen)
                         return
+                    case .skippedBusy(let busyIds):
+                        setPhase(.failed(.plain(MediaErrorNotice.busyUnloadMessage(busyIds: busyIds))), for: gen)
+                        return
+                    case .failed(let failedIds, let detail):
+                        setPhase(.failed(.plain(MediaErrorNotice.unloadFailureMessage(failedIds: failedIds, detail: detail))), for: gen)
+                        return
                     }
-                    setPhase(.running(step: 0, total: steps, message: L10n.text("Loading model…")), for: gen)
                 }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
                     lanModelId: request.lanModelId, repo: request.model.repo)
@@ -158,11 +166,19 @@ final class ImageGenService: ObservableObject {
         }
     }
 
-    func unloadOtherModelsAndRetry(server: ServerManager) {
+    nonisolated static func retryAction(
+        phase: Phase,
+        lastRequest: ImageGenRequest?
+    ) -> (request: ImageGenRequest, unloadIds: [String])? {
         guard case .failed(let notice) = phase,
               notice.canUnloadAndRetry,
-              let request = lastRequest else { return }
-        generate(request, server: server, unloadFirst: notice.otherModelIds)
+              let request = lastRequest else { return nil }
+        return (request, notice.otherModelIds)
+    }
+
+    func unloadOtherModelsAndRetry(server: ServerManager) {
+        guard let (request, ids) = Self.retryAction(phase: phase, lastRequest: lastRequest) else { return }
+        generate(request, server: server, unloadFirst: ids)
     }
 
     /// Errors surfaced by the awaitable agent path (`generateForAgent`).

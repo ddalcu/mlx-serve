@@ -41,7 +41,7 @@ final class VideoGenService: ObservableObject {
     @Published private(set) var log: [String] = []
     @Published private(set) var residency: Residency? = nil
 
-    private enum RetryTarget {
+    enum RetryTarget {
         case single(VideoGenRequest)
         case storyboard(VideoGenRequest, [(prompt: String, frames: Int, endFrame: String?, machine: String?)], [RenderDevice])
     }
@@ -52,7 +52,7 @@ final class VideoGenService: ObservableObject {
     /// dropped — cancel-then-regenerate used to race the old task's catch
     /// (setting .failed/.idle) against the new run's .running.
     private var generationSeq = 0
-    private var lastTarget: RetryTarget?
+    private(set) var lastTarget: RetryTarget?
 
     private func setPhase(_ p: Phase, for gen: Int) {
         guard gen == generationSeq else { return }
@@ -126,11 +126,7 @@ final class VideoGenService: ObservableObject {
             }
             do {
                 if !unloadFirst.isEmpty {
-                    guard await MediaErrorNotice.unloadModels(unloadFirst, server: server) else {
-                        setPhase(.cancelled, for: gen)
-                        return
-                    }
-                    setPhase(.running(step: 0, total: 3, message: L10n.text("Loading model…")), for: gen)
+                    guard await unloadBeforeRun(unloadFirst, server: server, gen: gen) else { return }
                 }
                 // Image-to-video: read the first-frame image file → base64 OFF the
                 // main actor (the file can be multi-MB; reading it synchronously in
@@ -378,11 +374,7 @@ final class VideoGenService: ObservableObject {
             var failedOnRemote = base.lanModelId != nil
             do {
                 if !unloadFirst.isEmpty {
-                    guard await MediaErrorNotice.unloadModels(unloadFirst, server: server) else {
-                        setPhase(.cancelled, for: gen)
-                        return
-                    }
-                    setPhase(.running(step: 0, total: 3, message: L10n.text("Loading model…")), for: gen)
+                    guard await unloadBeforeRun(unloadFirst, server: server, gen: gen) else { return }
                 }
                 try FileManager.default.createDirectory(at: shotsDir, withIntermediateDirectories: true)
                 // Each join's picture, cropped to the canvas once, before any shot: the
@@ -470,15 +462,40 @@ final class VideoGenService: ObservableObject {
         }
     }
 
-    func unloadOtherModelsAndRetry(server: ServerManager) {
+    private func unloadBeforeRun(_ ids: [String], server: ServerManager, gen: Int) async -> Bool {
+        switch await MediaErrorNotice.unloadModels(ids, server: server) {
+        case .completed:
+            setPhase(.running(step: 0, total: 3, message: L10n.text("Loading model…")), for: gen)
+            return true
+        case .cancelled:
+            setPhase(.cancelled, for: gen)
+            return false
+        case .skippedBusy(let busyIds):
+            setPhase(.failed(.plain(MediaErrorNotice.busyUnloadMessage(busyIds: busyIds))), for: gen)
+            return false
+        case .failed(let failedIds, let detail):
+            setPhase(.failed(.plain(MediaErrorNotice.unloadFailureMessage(failedIds: failedIds, detail: detail))), for: gen)
+            return false
+        }
+    }
+
+    nonisolated static func retryAction(
+        phase: Phase,
+        lastTarget: RetryTarget?
+    ) -> (target: RetryTarget, unloadIds: [String])? {
         guard case .failed(let notice) = phase,
               notice.canUnloadAndRetry,
-              let target = lastTarget else { return }
+              let target = lastTarget else { return nil }
+        return (target, notice.otherModelIds)
+    }
+
+    func unloadOtherModelsAndRetry(server: ServerManager) {
+        guard let (target, ids) = Self.retryAction(phase: phase, lastTarget: lastTarget) else { return }
         switch target {
         case .single(let request):
-            generate(request, server: server, unloadFirst: notice.otherModelIds)
+            generate(request, server: server, unloadFirst: ids)
         case .storyboard(let base, let shots, let peers):
-            generateStoryboard(base, shots: shots, peers: peers, server: server, unloadFirst: notice.otherModelIds)
+            generateStoryboard(base, shots: shots, peers: peers, server: server, unloadFirst: ids)
         }
     }
 
