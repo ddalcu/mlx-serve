@@ -183,10 +183,16 @@ fn drainsBeforeDecode(mode: ChatPassMode, n_prefill: usize, any_held: bool, stre
     return mode == .main and n_prefill > 0 and !any_held and streak < MAX_PREFILL_DRAIN_STREAK;
 }
 
-/// Caller holds `queue_mu`. Whether a pending slot would be admitted now: not cancelled, and not single-flight behind
-/// a live slot of its model; while a warm request lives, only it.
-fn hasAdmittablePendingLocked(sch: *Scheduler) bool {
-    if (sch.pending.items.len == 0) return false;
+/// Caller holds `queue_mu`. The pending slots a pass admits now: their indices into `pending`, in queue order, go to
+/// `out`; returns the count. `chatPass` admits them, and its drain check asks whether there are any.
+///
+/// Single-flight admission (the dsv4 class): a model with MODULE-OWNED decode state admits at most one live slot; so
+/// does `--no-batched-decode`, for every slot. Live exclusive-model slots are snapshot (same liveness predicate as the
+/// step-3 active list) and `admitPendingTick` decides. Held slots stay in `pending`: their conn threads keep flowing
+/// SSE keepalives while they wait, and the wait condition never blocks while `pending` is non-empty, so a held slot
+/// admits on the first pass after the active one is culled (step 5, same mutex). A cancelled slot admits like any
+/// other; its prefill ends it.
+fn pendingAdmissionsLocked(sch: *Scheduler, out: []usize) usize {
     var live_buf: [32]AdmitCand = undefined;
     var n_live: usize = 0;
     for (sch.decoding.items) |s| {
@@ -196,22 +202,21 @@ fn hasAdmittablePendingLocked(sch: *Scheduler) bool {
         live_buf[n_live] = .{ .model = @intFromPtr(s.model), .exclusive = true };
         n_live += 1;
     }
-    const blocked = struct {
-        fn by(live: []const AdmitCand, s: *Slot, single: bool) bool {
-            if (!single) return false;
-            for (live) |a| if (a.model == @intFromPtr(s.model)) return true;
-            return false;
-        }
-    }.by;
     if (warm_requests.liveSlot(sch)) |warm| {
-        if (warm.cancelled.load(.acquire) or std.mem.indexOfScalar(*Slot, sch.pending.items, warm) == null) return false;
-        return !blocked(live_buf[0..n_live], warm, slotSingleFlight(sch.no_batched_decode, warm));
+        // A warm request is the only candidate while it lives: admitted alone, and nothing joins it, so the
+        // others wait the moment it takes to end.
+        const i = std.mem.indexOfScalar(*Slot, sch.pending.items, warm) orelse return 0;
+        const alone = [_]AdmitCand{.{ .model = @intFromPtr(warm.model), .exclusive = slotSingleFlight(sch.no_batched_decode, warm) }};
+        const n = admitPendingTick(&alone, live_buf[0..n_live], out);
+        if (n > 0) out[0] = i;
+        return n;
     }
-    for (sch.pending.items) |s| {
-        if (s.cancelled.load(.acquire)) continue;
-        if (!blocked(live_buf[0..n_live], s, slotSingleFlight(sch.no_batched_decode, s))) return true;
+    var cand_buf: [32]AdmitCand = undefined;
+    const n_cands = @min(sch.pending.items.len, cand_buf.len);
+    for (sch.pending.items[0..n_cands], 0..) |s, i| {
+        cand_buf[i] = .{ .model = @intFromPtr(s.model), .exclusive = slotSingleFlight(sch.no_batched_decode, s) };
     }
-    return false;
+    return admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], out);
 }
 
 /// A slot held this long stops what would start beside it: the live set drains and it runs.
@@ -387,41 +392,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         // If only vision/embed/cleanup/load work is pending, loop back to drain it.
         if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) return if (ran) .ran else .idle;
 
-        // Single-flight admission (the dsv4 class): a model with
-        // MODULE-OWNED decode state admits at most one live slot; so does
-        // `--no-batched-decode`, for every slot.
-        // Snapshot live exclusive-model slots (same liveness predicate
-        // as the step-3 active list), let `admitPendingTick` decide,
-        // and leave held slots in `pending` — their conn threads keep
-        // flowing SSE keepalives while they wait, and the wait
-        // condition above never blocks while `pending` is non-empty,
-        // so a held slot admits on the first tick after the active one
-        // is culled (step 5, same mutex).
-        var live_buf: [32]AdmitCand = undefined;
-        var n_live: usize = 0;
-        for (sch.decoding.items) |s| {
-            if (s.cancelled.load(.acquire) or s.finished or s.error_code != null) continue;
-            if (!slotSingleFlight(sch.no_batched_decode, s)) continue;
-            if (n_live >= live_buf.len) break;
-            live_buf[n_live] = .{ .model = @intFromPtr(s.model), .exclusive = true };
-            n_live += 1;
-        }
-        var cand_buf: [32]AdmitCand = undefined;
-        const n_cands = @min(sch.pending.items.len, cand_buf.len);
-        for (sch.pending.items[0..n_cands], 0..) |s, i| {
-            cand_buf[i] = .{ .model = @intFromPtr(s.model), .exclusive = slotSingleFlight(sch.no_batched_decode, s) };
-        }
         var admit_idx: [to_prefill.len]usize = undefined;
-        var n_admit: usize = 0;
-        if (warm_requests.liveSlot(sch)) |warm| {
-            // A warm request is the only candidate while it lives: admitted alone, and nothing joins it, so the
-            // others wait the moment it takes to end.
-            if (std.mem.indexOfScalar(*Slot, sch.pending.items, warm)) |i| {
-                const alone = [_]AdmitCand{.{ .model = @intFromPtr(warm.model), .exclusive = slotSingleFlight(sch.no_batched_decode, warm) }};
-                n_admit = admitPendingTick(&alone, live_buf[0..n_live], &admit_idx);
-                admit_idx[0] = i;
-            }
-        } else n_admit = admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx);
+        const n_admit = pendingAdmissionsLocked(sch, &admit_idx);
         for (admit_idx[0..n_admit]) |idx| {
             to_prefill[n_prefill] = sch.pending.items[idx];
             _ = to_prefill[n_prefill].in_pass.fetchAdd(1, .acq_rel);
@@ -498,7 +470,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
-        if (conc.drain and drainsBeforeDecode(mode, n_prefill, any_held, sch.prefill_drain_streak) and hasAdmittablePendingLocked(sch)) {
+        var scratch: [to_prefill.len]usize = undefined;
+        if (conc.drain and drainsBeforeDecode(mode, n_prefill, any_held, sch.prefill_drain_streak) and pendingAdmissionsLocked(sch, &scratch) > 0) {
             sch.prefill_drain_streak += 1;
             draining = true;
             invalidateDecodeClocks(sch.decoding.items);
@@ -1052,22 +1025,21 @@ test "a slot held past the bound runs although small requests keep arriving" {
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
 }
 
-test "hasAdmittablePendingLocked: a cancelled slot, or a single-flight one behind its model's live slot, does not count" {
+test "pendingAdmissionsLocked: a cancelled single-flight slot at the head admits, so the drain check counts it; one behind its model's live slot does not" {
     const LoadedModel = @import("../../host/registry/registry.zig").LoadedModel;
     var m1: LoadedModel = undefined;
     var m2: LoadedModel = undefined;
-    var slots: [4]Slot = undefined;
+    var slots: [3]Slot = undefined;
     for (&slots) |*s| {
         s.cancelled = .init(false);
         s.finished = false;
         s.error_code = null;
     }
-    const live, const gone, const same, const other = .{ &slots[0], &slots[1], &slots[2], &slots[3] };
+    const live, const gone, const same = .{ &slots[0], &slots[1], &slots[2] };
     live.model = &m1;
     gone.model = &m2;
     gone.cancelled = .init(true);
     same.model = &m1;
-    other.model = &m2;
     var sch: Scheduler = undefined;
     sch.no_batched_decode = true;
     sch.pending = .empty;
@@ -1076,12 +1048,14 @@ test "hasAdmittablePendingLocked: a cancelled slot, or a single-flight one behin
     defer sch.decoding.deinit(testing.allocator);
     sch.warm_queue = .empty;
     try sch.decoding.append(testing.allocator, live);
+    var out: [16]usize = undefined;
 
-    try testing.expect(!hasAdmittablePendingLocked(&sch));
-    try sch.pending.appendSlice(testing.allocator, &.{ gone, same });
-    try testing.expect(!hasAdmittablePendingLocked(&sch));
-    try sch.pending.append(testing.allocator, other);
-    try testing.expect(hasAdmittablePendingLocked(&sch));
+    try testing.expectEqual(@as(usize, 0), pendingAdmissionsLocked(&sch, &out));
+    try sch.pending.append(testing.allocator, same);
+    try testing.expectEqual(@as(usize, 0), pendingAdmissionsLocked(&sch, &out));
+    try sch.pending.insert(testing.allocator, 0, gone);
+    try testing.expectEqual(@as(usize, 1), pendingAdmissionsLocked(&sch, &out));
+    try testing.expectEqual(@as(usize, 0), out[0]);
 }
 
 test "burstCarried: a main pass after a draining one carries the burst; a yield pass or a fresh pass does not" {
