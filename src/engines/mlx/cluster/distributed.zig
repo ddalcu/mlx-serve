@@ -728,13 +728,23 @@ pub fn hashFileFull(h: *std.crypto.hash.sha2.Sha256, path: []const u8) !void {
     @memcpy(pbuf[0..path.len], path);
     pbuf[path.len] = 0;
     const zpath = pbuf[0..path.len :0];
-    const fd: std.c.fd_t = if (comptime builtin.os.tag != .windows) blk: {
+    const fd: c_int = if (comptime builtin.os.tag != .windows) blk: {
         const f = std.c.open(zpath, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
         if (f < 0) return error.DistIdentityUnavailable;
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(f, &st) != 0 or (st.mode & std.c.S.IFMT) != std.c.S.IFREG or st.size <= 0) {
-            _ = std.c.close(f);
-            return error.DistIdentityUnavailable;
+        if (comptime builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            var sx: linux.Statx = undefined;
+            const rc = linux.statx(f, "", 0x1000, .{ .TYPE = true, .SIZE = true }, &sx); // AT_EMPTY_PATH
+            if (linux.errno(rc) != .SUCCESS or (sx.mode & std.c.S.IFMT) != std.c.S.IFREG or sx.size == 0) {
+                _ = std.c.close(f);
+                return error.DistIdentityUnavailable;
+            }
+        } else {
+            var st: std.c.Stat = undefined;
+            if (std.c.fstat(f, &st) != 0 or (st.mode & std.c.S.IFMT) != std.c.S.IFREG or st.size <= 0) {
+                _ = std.c.close(f);
+                return error.DistIdentityUnavailable;
+            }
         }
         break :blk f;
     } else blk: {
@@ -753,7 +763,9 @@ pub fn hashFileFull(h: *std.crypto.hash.sha2.Sha256, path: []const u8) !void {
         else
             crt.read(fd, &buf);
         if (got < 0) {
-            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            if (comptime builtin.os.tag != .windows) {
+                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            }
             return error.DistIdentityUnavailable;
         }
         if (got == 0) break;
