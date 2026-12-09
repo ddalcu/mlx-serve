@@ -1188,6 +1188,9 @@ pub const Peer = struct {
     ready: bool = false,
     /// A worker refused or failed its load: it has left, and nothing waits on it again.
     failed: bool = false,
+    /// Host aborted this TP group out-of-band after a post-dispatch failure: terminal for this peer so no
+    /// subsequent plan/forward/rollback ever enters a synchronous JACCL send or READY receive.
+    aborted: bool = false,
     /// Exchanges with the worker since the group formed (`/props` cluster).
     exchanges: u64 = 0,
     /// Tokens the worker's caches hold. Every forward must continue them or start over at 0.
@@ -1212,6 +1215,7 @@ pub const Peer = struct {
     /// final output stream. Every worker's TCP bell rings before its RDMA hop; rank 1's header + tensor
     /// are chained async ahead of rank 0's receive from the last rank (`prevRank`).
     pub fn hop(self: *Peer, h: mlx.mlx_array, offset: usize) !mlx.mlx_array {
+        if (self.aborted) return error.DistWorkerLeft;
         if (!self.ready) try self.awaitReady();
         const sh = mlx.getShape(h);
         log.debug("[dist] hop at {d}: {d}x{d} rows (worker holds {d})\n", .{ offset, sh[0], sh[1], self.peer_pos });
@@ -1274,6 +1278,7 @@ pub const Peer = struct {
 
     /// Every worker's READY, in rank order.
     fn awaitReady(self: *Peer) !void {
+        if (self.aborted) return error.DistWorkerLeft;
         if (self.failed) return error.DistWorkerLoadFailed;
         for (1..self.link.size) |k| {
             const m = try recvMsg(&self.link, @intCast(k));
@@ -1581,6 +1586,7 @@ pub const Part = union(enum) { span: LayerSpan, shard: Shard, remote: LayerSpan 
 pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Part {
     if (!serves(model_dir)) return null;
     const p = try join();
+    if (p.aborted) return error.DistWorkerLeft;
     if (p.planned) {
         try p.samePlannedCopy(model_dir);
         if (p.shard) |sh| if (config.isDsv41()) try samePlannedStages(sh, dsv41DraftShard(cluster().group.?.io, config, model_dir));
@@ -1880,10 +1886,7 @@ const LinkHandshake = struct {
         abortHandshakeBells(self.link);
     }
     fn closeHostBell(self: *LinkHandshake) void {
-        if (self.link.bells[0].open()) {
-            _ = std.c.close(self.link.bells[0].fd);
-            self.link.bells[0] = .{};
-        }
+        shutdownBell(self.link.bells[0]);
     }
 };
 
@@ -2057,6 +2060,7 @@ fn tensorPlanShard(config: *const model_mod.ModelConfig, size: u32) !Shard {
 }
 
 fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
+    if (self.aborted) return error.DistWorkerLeft;
     try groupFits(self.mode, config, cluster().group.?.size);
     if (config.isDsv41()) return planDsv41(self, config, model_dir);
     const can_pipe = self.mode == .pipeline and supportsPipelineFor(config, self.link.size);
@@ -2294,10 +2298,13 @@ fn sendAllChecked(link: *const Link, m: Msg) !void {
     for (1..link.size) |k| try sendMsg(link, m, @intCast(k));
 }
 
-/// Aborts an active TP group out-of-band after a post-dispatch host failure: clears readiness (so request cleanup
-/// never blocks sending `OP_PLUGIN_TP_FREE` to a stuck worker) and closes all worker bells after publishing
-/// `stopping=true, joined=false` so every worker's `watchHost` exits cleanly instead of hanging in `allSum`.
+/// Aborts an active TP group out-of-band after a post-dispatch host failure: marks the peer terminally
+/// aborted (so retries fail immediately with `DistWorkerLeft` without waiting on a READY receive, and slot
+/// cleanup never blocks sending `OP_PLUGIN_TP_FREE` to a stuck worker) and shuts down all worker bells after
+/// publishing `stopping=true, joined=false` so every worker's `watchHost` exits cleanly instead of hanging in `allSum`.
 pub fn abortHostTpGroup(self: *Peer) void {
+    self.aborted = true;
+    self.failed = true;
     self.ready = false;
     self.planned = false;
     abortHandshakeBells(&self.link);
@@ -3358,7 +3365,7 @@ pub const WorkerSlotTable = struct {
                 }
                 if (se.spec_state_seq.ctx != null) {
                     const sh = mlx.getShape(se.spec_state_seq);
-                    if (sh.len < 1 or acc_cint >= sh[0]) return error.DistBadMessage;
+                    if (sh.len != 5 or acc_cint >= sh[0]) return error.DistBadMessage;
                 }
             }
         };
@@ -3415,6 +3422,7 @@ pub fn validatePluginTpFrame(table: *const WorkerSlotTable, bounds: PluginTpBoun
 
 /// Host (rank 0): broadcasts one single-slot lockstep tensor-parallel plugin forward step to every worker (`1..size-1`).
 pub fn broadcastPluginTpStep(self: *Peer, mode: abi.Mode, slot_id: u32, pos: usize, tokens: []const u32, capture_spec: bool) !void {
+    if (self.aborted) return error.DistWorkerLeft;
     if (!self.ready) try self.awaitReady();
     if (slot_id == 0 or tokens.len == 0 or tokens.len > MAX_TP_ROWS) return error.DistBadMessage;
     const rows_i32 = std.math.cast(i32, tokens.len) orelse return error.DistBadMessage;
@@ -3442,6 +3450,7 @@ pub fn broadcastPluginTpStep(self: *Peer, mode: abi.Mode, slot_id: u32, pos: usi
 
 /// Host (rank 0): broadcasts a `batched_rows` multi-slot TP step (`slots` x `rows`) to every worker (`1..size-1`).
 pub fn broadcastPluginTpBatch(self: *Peer, slot_ids: []const u32, positions: []const u32, rows: u32, tokens: []const u32, capture_spec: bool) !void {
+    if (self.aborted) return error.DistWorkerLeft;
     if (!self.ready) try self.awaitReady();
     const slots = slot_ids.len;
     if (slots == 0 or slots > MAX_TP_SLOTS or positions.len != slots) return error.DistBadMessage;
@@ -3479,12 +3488,13 @@ pub fn broadcastPluginTpBatch(self: *Peer, slot_ids: []const u32, positions: []c
 
 /// Host (rank 0): tells every worker to release `slot_id`'s KV + SSM state (`OP_PLUGIN_TP_FREE`).
 pub fn broadcastPluginTpFree(self: *Peer, slot_id: u32) void {
-    if (!self.ready or slot_id == 0) return;
+    if (self.aborted or !self.ready or slot_id == 0) return;
     sendAll(&self.link, .{ OP_PLUGIN_TP_FREE, @bitCast(slot_id), 0, 0, 0, 0, 0, 0 });
 }
 
 /// Host (rank 0): tells every worker to truncate KV to `pos` and roll back SSM from verify capture (`OP_PLUGIN_TP_ROLLBACK`).
 pub fn broadcastPluginTpRollback(self: *Peer, slot_id: u32, pos: usize, accepted: u32, verify_len: u32) !void {
+    if (self.aborted) return error.DistWorkerLeft;
     if (!self.ready) try self.awaitReady();
     if (slot_id == 0) return error.DistBadMessage;
     errdefer abortHostTpGroup(self);

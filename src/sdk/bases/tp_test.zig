@@ -1021,7 +1021,11 @@ test "tp GatedMlp: TP2 parity and bypasses offloadMlp when TP is active" {
 }
 
 fn runMoeParity(n_ranks: u32, mode: WeightMode, routed_sharded: bool, shared_sharded: bool, rows: c_int, tol: f32) !void {
-    const s = mlx.mlx_default_cpu_stream_new();
+    return runMoeParityEx(n_ranks, mode, routed_sharded, shared_sharded, rows, tol, false, null);
+}
+
+fn runMoeParityEx(n_ranks: u32, mode: WeightMode, routed_sharded: bool, shared_sharded: bool, rows: c_int, tol: f32, use_gpu: bool, clamp: ?u32) !void {
+    const s = if (use_gpu) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const hidden: c_int = 128;
     const inter: c_int = if (routed_sharded) 256 else 128;
@@ -1059,6 +1063,7 @@ fn runMoeParity(n_ranks: u32, mode: WeightMode, routed_sharded: bool, shared_sha
         .shared = .{ .gate = se_gate, .up = se_up, .down = se_down },
         .top_k = 2,
         .experts = experts,
+        .clamp = clamp,
     };
     var g_ref = Graph.init(testing.allocator, s);
     defer g_ref.deinit();
@@ -1112,6 +1117,7 @@ fn runMoeParity(n_ranks: u32, mode: WeightMode, routed_sharded: bool, shared_sha
             .shared = .{ .gate = sg, .up = su, .down = sd, .tp_sharded = shared_sharded },
             .top_k = 2,
             .experts = experts,
+            .clamp = clamp,
             .tp_sharded = routed_sharded,
         };
         built += 1;
@@ -1121,10 +1127,10 @@ fn runMoeParity(n_ranks: u32, mode: WeightMode, routed_sharded: bool, shared_sha
     defer for (0..n_ranks) |r| freeArr(&outs[r]);
     var errs: [MockGroup.max_ranks]?anyerror = @splat(null);
     const Worker = struct {
-        fn run(g_ptr: *MockGroup, rank: u32, w: *const moe_mod.Moe.Weights, inp: Array, nrows: c_int, sh: *const bases.Shared, out_slot: *Array, err_slot: *?anyerror) void {
+        fn run(g_ptr: *MockGroup, rank: u32, w: *const moe_mod.Moe.Weights, inp: Array, nrows: c_int, sh: *const bases.Shared, gpu: bool, out_slot: *Array, err_slot: *?anyerror) void {
             if (!g_ptr.enter(rank)) return;
             defer g_ptr.leave(rank);
-            const ts = mlx.mlx_default_cpu_stream_new();
+            const ts = if (gpu) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
             defer _ = mlx.mlx_stream_free(ts);
             var gr = Graph.init(std.heap.c_allocator, ts);
             defer gr.deinit();
@@ -1147,7 +1153,7 @@ fn runMoeParity(n_ranks: u32, mode: WeightMode, routed_sharded: bool, shared_sha
     };
     var threads: [MockGroup.max_ranks]std.Thread = undefined;
     for (0..n_ranks) |r| {
-        threads[r] = try std.Thread.spawn(.{}, Worker.run, .{ &mg, @as(u32, @intCast(r)), &rw[r], x, rows, &shared_cfg, &outs[r], &errs[r] });
+        threads[r] = try std.Thread.spawn(.{}, Worker.run, .{ &mg, @as(u32, @intCast(r)), &rw[r], x, rows, &shared_cfg, use_gpu, &outs[r], &errs[r] });
     }
     for (0..n_ranks) |r| threads[r].join();
     for (0..n_ranks) |r| if (errs[r]) |e| return e;
@@ -1158,7 +1164,18 @@ fn runMoeParity(n_ranks: u32, mode: WeightMode, routed_sharded: bool, shared_sha
     for (0..n_ranks) |r| {
         const diff = try parity.maxAbsDiffF32(outs[r], y_ref, s);
         try testing.expect(diff <= tol);
+        if (r > 0) {
+            const rank_diff = try parity.maxAbsDiffF32(outs[r], outs[0], s);
+            try testing.expectEqual(@as(f32, 0.0), rank_diff);
+        }
     }
+}
+
+test "tp Moe: Metal GPU affine-4 decode mlpTpReplicatedRouted matches TP1 and agrees across ranks" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // inter=128 replicated, se_inter=256 sharded across TP2 (se_inter_local=128, se_inter_local % inter == 0),
+    // clamp=0 on Metal GPU exercises moe_affine4.decode and proves ungatedA4 refuses the mixed-sharding fusion.
+    try runMoeParityEx(2, .{ .affine = .{ .bits = 4, .group_size = 64 } }, false, true, 1, 2e-2, true, 0);
 }
 
 test "tp Moe: TP2 and TP4 parity for routed + sharded-shared (1 allSum), replicated-shared, and replicated-routed/sharded-shared across dense & affine Q4" {

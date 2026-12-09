@@ -690,7 +690,7 @@ fn shardedFastDecodeEligible(w: *const Moe.Weights) bool {
 fn ungatedA4(w: *const Moe.Weights, bits: u32, group_size: u32) ?moe_affine4.Ungated {
     if (bits != 3 and bits != 4) return null;
     const se = w.shared orelse return null;
-    if (w.tp_sharded and !se.tp_sharded) return null;
+    if (w.tp_sharded != se.tp_sharded) return null;
     if (se.gated() or se.gate.s.ctx == null) return null;
     for ([_]*const Linear{ &se.gate, &se.up, &se.down }) |l| {
         // The kernels read the raw weights: an adapted shared expert (`--lora`) takes `sharedDown`, which adds it.
