@@ -79,7 +79,7 @@ fn configsFor(key: Key) !Cfgs {
 /// selects (RATIO tokens each) plus the incomplete tail; `k`/`v` are the dense cache views
 /// `[1, Hk, kv, 256]`. Null when the geometry is outside the kernel's set (the caller keeps its arm).
 pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, blocks: mlx.mlx_array, ratio: c_int, attn_scale: f32) !?mlx.mlx_array {
-    return attendInner(s, q, k, v, blocks, ratio, attn_scale, null, 0, 0);
+    return attendInner(s, q, k, v, null, null, blocks, ratio, attn_scale, null, 0, 0);
 }
 
 /// Placed MTP-head twin of `attend`: excludes dead history rows `[live_end, dead_end)` from the
@@ -87,7 +87,14 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_
 /// `max_dead` bounds `dead_end - live_end` (e.g. `mtp.MAX_DEPTH`) so the split count covers the
 /// full tail `(ratio - 1) + max_dead + (kv - dead_end)` for any supported `ratio`.
 pub fn attendPlaced(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, blocks: mlx.mlx_array, ratio: c_int, attn_scale: f32, live_end: mlx.mlx_array, dead_end: c_int, max_dead: c_int) !?mlx.mlx_array {
-    return attendInner(s, q, k, v, blocks, ratio, attn_scale, live_end, dead_end, max_dead);
+    return attendInner(s, q, k, v, null, null, blocks, ratio, attn_scale, live_end, dead_end, max_dead);
+}
+
+/// Zero-copy draft-scratch placed twin: `k`/`v` stay read-only at `[0..dead_end)` (never copied
+/// by `mlx_slice_update` across draft steps), while the `1..MAX_PLACED_PAST_DEAD` draft K/V rows
+/// come from the tiny `dk`/`dv` scratch tensors `[1, hk, dL, 256]`.
+pub fn attendPlacedDraft(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, dk: mlx.mlx_array, dv: mlx.mlx_array, blocks: mlx.mlx_array, ratio: c_int, attn_scale: f32, live_end: mlx.mlx_array) !?mlx.mlx_array {
+    return attendInner(s, q, k, v, dk, dv, blocks, ratio, attn_scale, live_end, 0, 0);
 }
 
 /// Split count for placed decode with `kb` picks of `ratio` keys and up to `max_dead` dead rows.
@@ -96,7 +103,7 @@ pub fn placedSplits(kb: c_int, ratio: c_int, max_dead: c_int) c_int {
     return @divTrunc(kb * ratio + max_tail + CH - 1, CH);
 }
 
-fn attendInner(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, blocks: mlx.mlx_array, ratio: c_int, attn_scale: f32, live_end_opt: ?mlx.mlx_array, dead_end: c_int, max_dead: c_int) !?mlx.mlx_array {
+fn attendInner(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, dk_opt: ?mlx.mlx_array, dv_opt: ?mlx.mlx_array, blocks: mlx.mlx_array, ratio: c_int, attn_scale: f32, live_end_opt: ?mlx.mlx_array, dead_end: c_int, max_dead: c_int) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or q.ctx == null or k.ctx == null or v.ctx == null or blocks.ctx == null) return null;
     if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(k) != 4 or mlx.mlx_array_ndim(blocks) != 3) return null;
     if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(k) != .bfloat16 or mlx.mlx_array_dtype(v) != .bfloat16) return null;
@@ -111,6 +118,21 @@ fn attendInner(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx
     // An input under 8 elements binds in `constant` space, where the kernel's `device int*` fails to compile.
     if (hk <= 0 or ratio <= 0 or bs[2] < 8 or @rem(hq, hk) != 0 or @divTrunc(hq, hk) > 32 or @rem(CH, ratio) != 0) return null;
 
+    const use_draft = dk_opt != null;
+    var dk_arg: mlx.mlx_array = k;
+    var dv_arg: mlx.mlx_array = v;
+    if (use_draft) {
+        const dk = dk_opt.?;
+        const dv = dv_opt orelse return null;
+        if (dk.ctx == null or dv.ctx == null or mlx.mlx_array_ndim(dk) != 4 or mlx.mlx_array_ndim(dv) != 4) return null;
+        if (mlx.mlx_array_dtype(dk) != .bfloat16 or mlx.mlx_array_dtype(dv) != .bfloat16) return null;
+        const dks = mlx.getShape(dk);
+        if (!std.mem.eql(c_int, dks, mlx.getShape(dv))) return null;
+        if (dks[0] != 1 or dks[1] != hk or dks[2] <= 0 or dks[2] > MAX_PLACED_PAST_DEAD or dks[3] != BD) return null;
+        dk_arg = dk;
+        dv_arg = dv;
+    }
+
     var owned_place: ?mlx.mlx_array = null;
     defer if (owned_place) |arr| {
         _ = mlx.mlx_array_free(arr);
@@ -119,16 +141,21 @@ fn attendInner(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx
     var ns: c_int = @divTrunc(bs[2] * ratio + ratio - 1 + CH - 1, CH);
     var place_arg: mlx.mlx_array = undefined;
     if (live_end_opt) |le| {
-        if (le.ctx == null or dead_end <= 0 or dead_end > ks[2] or max_dead < 0) return null;
-        if (ks[2] - dead_end > MAX_PLACED_PAST_DEAD) return null;
-        ns = placedSplits(bs[2], ratio, max_dead);
+        if (le.ctx == null or max_dead < 0) return null;
+        if (use_draft) {
+            ns = placedSplits(bs[2], ratio, 0);
+        } else {
+            if (dead_end <= 0 or dead_end > ks[2]) return null;
+            if (ks[2] - dead_end > MAX_PLACED_PAST_DEAD) return null;
+            ns = placedSplits(bs[2], ratio, max_dead);
+        }
         var le1 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(le1);
         try mlx.check(mlx.mlx_reshape(&le1, le, &[_]c_int{1}, 1, s));
         var le_i32 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(le_i32);
         try mlx.check(mlx.mlx_astype(&le_i32, le1, .int32, s));
-        const de_data = [_]i32{@intCast(dead_end)};
+        const de_data = [_]i32{if (use_draft) 0 else @intCast(dead_end)};
         const de1 = mlx.mlx_array_new_data(&de_data, &[_]c_int{1}, 1, .int32);
         defer _ = mlx.mlx_array_free(de1);
         const parts_p = [_]mlx.mlx_array{ le_i32, de1 };
@@ -155,7 +182,7 @@ fn attendInner(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx
     try mlx.check(mlx.mlx_contiguous(&b_c, blocks, false, s));
 
     if (parts_kernel == null) {
-        parts_kernel = try newKernel("msv_qsa_dec_parts", &.{ "q", "scl", "blocks", "k", "v", "place" }, &.{ "pacc", "pml" }, PARTS_SOURCE);
+        parts_kernel = try newKernel("msv_qsa_dec_parts", &.{ "q", "scl", "blocks", "k", "v", "dk", "dv", "place" }, &.{ "pacc", "pml" }, PARTS_SOURCE);
         merge_kernel = try newKernel("msv_qsa_dec_merge", &.{ "pacc", "pml" }, &.{"out"}, MERGE_SOURCE);
     }
     const c = try configsFor(.{ .hq = hq, .hk = hk, .kb = bs[2], .ratio = ratio, .ns = ns, .placed = placed });
@@ -163,7 +190,7 @@ fn attendInner(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx
     const scl_data = [_]f32{attn_scale};
     const scl = mlx.mlx_array_new_data(&scl_data, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(scl);
-    const ins = [_]mlx.mlx_array{ q_c, scl, b_c, k, v, place_arg };
+    const ins = [_]mlx.mlx_array{ q_c, scl, b_c, k, v, dk_arg, dv_arg, place_arg };
     const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var parts = mlx.mlx_vector_array_new();

@@ -69,6 +69,7 @@ const reserveQsaHistoryWithHead = @import("qsa/history.zig").reserveQsaHistoryWi
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const truncatePooled = @import("qsa/history.zig").truncatePooled;
 const headPlaceRopePos = @import("qsa/head_place.zig").headPlaceRopePos;
+const qsaSelectKernelEnabled = @import("../../sdk/blocks/attention/sparse_block/select.zig").qsaSelectKernelEnabled;
 const qsaScoreFusedActive = @import("../../sdk/blocks/attention/sparse_block/score.zig").qsaScoreFusedActive;
 const qsaScoreFusedActiveFor = @import("../../sdk/blocks/attention/sparse_block/score.zig").qsaScoreFusedActiveFor;
 const qsaArraysAllEqual = @import("../../sdk/testing/parity.zig").qsaArraysAllEqual;
@@ -588,9 +589,27 @@ pub const HeadPlace = struct {
     /// 0-d int32 slot one past the last live history row.
     live_end: mlx.mlx_array,
     dead_end: c_int,
+    /// Draft K/V scratch rows `[1, hk, 0..m, 256]` (<= 6 KB) accumulated across
+    /// placed draft steps so draft steps keep `live.cache` read-only and avoid
+    /// MLX copy-on-write cloning of the 64–537 MB MTP head KV cache per step.
+    draft_k: mlx.mlx_array = .{ .ctx = null },
+    draft_v: mlx.mlx_array = .{ .ctx = null },
+    draft_len: c_int = 0,
+    scratch_active: bool = false,
+
+    pub fn deinit(self: *HeadPlace) void {
+        if (self.live_end.ctx != null) _ = mlx.mlx_array_free(self.live_end);
+        if (self.draft_k.ctx != null) _ = mlx.mlx_array_free(self.draft_k);
+        if (self.draft_v.ctx != null) _ = mlx.mlx_array_free(self.draft_v);
+        self.live_end = .{ .ctx = null };
+        self.draft_k = .{ .ctx = null };
+        self.draft_v = .{ .ctx = null };
+        self.draft_len = 0;
+        self.scratch_active = false;
+    }
 };
 
-pub fn qwen4MtpForwardPlaced(self: *Trunk, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, place: *const HeadPlace, project: Qwen4MtpProject) !Qwen4MtpOut {
+pub fn qwen4MtpForwardPlaced(self: *Trunk, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, place: *HeadPlace, project: Qwen4MtpProject) !Qwen4MtpOut {
     const m = &(self.qwen4_mtp orelse return error.NoMtpHead);
     var live = qwen4MtpLiveModule(m);
     return self.qwen4MtpForwardLive(m, &live, stream_prev, token_ids_in, 0, null, project, place);
@@ -934,7 +953,7 @@ pub fn qwen4MtpForwardBatched(
     return buf.abandon();
 }
 
-pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject, place: ?*const HeadPlace) !Qwen4MtpOut {
+pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject, place: ?*HeadPlace) !Qwen4MtpOut {
     qwen4_mtp_head_graphs += 1;
     self.fwd_gen +%= 1; // per-forward QSA scratch key
     const cfg = &self.config;
@@ -978,13 +997,24 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     errdefer _ = mlx.mlx_array_free(h);
     try mlx.check(mlx.mlx_reshape(&h, x4, &[_]c_int{ batch, seq_len, hc * hidden }, 3, self.s));
 
+    const li: u32 = cfg.num_hidden_layers;
     var ctx: ForwardCtx = .{ .cache = live.cache, .moe_seq_offset = live.seq_offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     defer if (ctx.head_rope_pos.ctx != null) {
         _ = mlx.mlx_array_free(ctx.head_rope_pos);
     };
+    const use_draft_scratch = if (place) |p|
+        !live.cache.config.isQuant() and seq_len == 1 and live.cache.entries[li].initialized and
+            @as(c_int, @intCast(live.seq_offset.*)) == p.dead_end and
+            p.dead_end >= @as(c_int, @intCast(cfg.indexer_budget)) + @as(c_int, @intCast(cfg.indexer_compress_ratio)) and
+            p.draft_len < @import("../../sdk/blocks/attention/sparse_block/decode.zig").MAX_PLACED_PAST_DEAD and
+            live.entry.qsa_pooled.ctx != null and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s)
+    else
+        false;
     if (place) |p| {
+        p.scratch_active = use_draft_scratch;
         ctx.head_place = p;
-        ctx.head_rope_pos = try headPlaceRopePos(self.s, p, live.pos_base.* + @as(c_int, @intCast(live.seq_offset.*)) - p.dead_end);
+        const rope_shift = if (use_draft_scratch) live.pos_base.* + p.draft_len else live.pos_base.* + @as(c_int, @intCast(live.seq_offset.*)) - p.dead_end;
+        ctx.head_rope_pos = try headPlaceRopePos(self.s, p, rope_shift);
     }
     if (mrope_ctx) |mc| {
         ctx.mrope_pos = mc.pos;
@@ -993,7 +1023,6 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     }
     try self.beginMropeChunk(&ctx, @intCast(live.pos_base.* + @as(c_int, @intCast(live.seq_offset.*))), @intCast(seq_len), mlx.mlx_array_dtype(h));
     defer endMropeChunk(&ctx);
-    const li: u32 = cfg.num_hidden_layers;
     const lw = &m.layer;
     var pre = try self.hcRead(h, &lw.hc_attn.?, batch, seq_len);
     defer pre.deinit();
@@ -1012,7 +1041,11 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
         .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
     };
     defer _ = mlx.mlx_array_free(mlp_out);
-    qwen4MtpAdvance(live.cache, live.seq_offset, seq_len);
+    if (use_draft_scratch) {
+        place.?.draft_len += seq_len;
+    } else {
+        qwen4MtpAdvance(live.cache, live.seq_offset, seq_len);
+    }
 
     // History append wants the stream and nothing else: the mixer read and
     // the vocab-wide projection are pure, so skipping them is free.
@@ -1482,7 +1515,7 @@ const Qwen4HeadRig = struct {
 
     /// `steps` placed draft rows chained like `mtpChainBuild`: each feeds the next its stream and argmax.
     /// Returns every step's logits, concatenated `[steps, V]`.
-    fn placedDrafts(rig: *Qwen4HeadRig, alloc: std.mem.Allocator, st: *Trunk.Qwen4MtpState, place: *const Trunk.HeadPlace, steps: usize) !mlx.mlx_array {
+    fn placedDrafts(rig: *Qwen4HeadRig, alloc: std.mem.Allocator, st: *Trunk.Qwen4MtpState, place: *Trunk.HeadPlace, steps: usize) !mlx.mlx_array {
         const s = rig.xfm.s;
         var h = try rig.stream(55, 1);
         defer _ = mlx.mlx_array_free(h);
@@ -1537,7 +1570,7 @@ test "qwen4 MTP head: placed draft rows ignore dead history rows, below and past
                 const hist0: c_int = @intCast(st.seq_offset);
                 try rig.paddedHistory(&st, m, a, dead_seed);
                 var place: Trunk.HeadPlace = .{ .live_end = mlx.mlx_array_new_int(hist0 + 1 + a), .dead_end = hist0 + 1 + m };
-                defer _ = mlx.mlx_array_free(place.live_end);
+                defer place.deinit();
                 outs[n_out] = try rig.placedDrafts(allocator, &st, &place, 3);
                 try mlx.check(mlx.mlx_array_eval(outs[n_out]));
                 n_out += 1;
@@ -1574,7 +1607,7 @@ test "qwen4 MTP head: truncating to the live end after placed drafts leaves the 
             const hist0: c_int = @intCast(st.seq_offset);
             try rig.paddedHistory(&st, m, a, 11);
             var place: Trunk.HeadPlace = .{ .live_end = mlx.mlx_array_new_int(hist0 + 1 + a), .dead_end = hist0 + 1 + m };
-            defer _ = mlx.mlx_array_free(place.live_end);
+            defer place.deinit();
             if (steps > 0) {
                 const d = try rig.placedDrafts(allocator, &st, &place, steps);
                 try mlx.check(mlx.mlx_array_eval(d));
@@ -1586,7 +1619,7 @@ test "qwen4 MTP head: truncating to the live end after placed drafts leaves the 
             try rig.paddedHistory(&st, m, m, 13);
             const end: c_int = @intCast(st.seq_offset);
             var place2: Trunk.HeadPlace = .{ .live_end = mlx.mlx_array_new_int(end), .dead_end = end };
-            defer _ = mlx.mlx_array_free(place2.live_end);
+            defer place2.deinit();
             next[n_next] = try rig.placedDrafts(allocator, &st, &place2, 2);
             try mlx.check(mlx.mlx_array_eval(next[n_next]));
             n_next += 1;
@@ -2107,7 +2140,7 @@ test "qwen4MtpResetOwned: a non-MTP request leaves the head untouched" {
     try t.expectEqual(@as(i32, 3), m.pos_base);
 }
 
-pub fn qwen4MtpForwardPlacedOn(self: *Trunk, st: *Qwen4MtpState, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, place: *const HeadPlace, project: Qwen4MtpProject) !Qwen4MtpOut {
+pub fn qwen4MtpForwardPlacedOn(self: *Trunk, st: *Qwen4MtpState, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, place: *HeadPlace, project: Qwen4MtpProject) !Qwen4MtpOut {
     const m = &(self.qwen4_mtp orelse return error.NoMtpHead);
     var live = qwen4MtpLiveState(st);
     return self.qwen4MtpForwardLive(m, &live, stream_prev, token_ids_in, 0, null, project, place);

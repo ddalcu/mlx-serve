@@ -481,13 +481,14 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     defer _ = mlx.mlx_array_free(k_raw);
     try mlx.check(mlx.mlx_slice(&k_raw, qk, &[_]c_int{ 0, 0, n_idx * idx_hd }, 3, &[_]c_int{ batch, seq_len, (n_idx + 1) * idx_hd }, 3, &strides3, 3, self.s));
 
-    const kv: c_int = offset + seq_len;
+    const scratch_placed = ctx.head_place != null and ctx.head_place.?.scratch_active;
+    const kv: c_int = if (scratch_placed) offset else offset + seq_len;
     entry.qsa_ratio = ratio;
     if (!qsaEntrySatisfiesForward(entry, offset)) return error.QsaHistoryGap;
     if (env.onCached(&prof_mod.qwen4_no_pooled_env, .QWEN4_NO_POOLED)) return error.QsaPooledRequired;
-    const nb: c_int = @divTrunc(kv, ratio);
     const nb_cached: c_int = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
-    if (nb > nb_cached) {
+    const nb: c_int = if (scratch_placed) nb_cached else @divTrunc(kv, ratio);
+    if (!scratch_placed and nb > nb_cached) {
         const leftover_n = offset - nb_cached * ratio;
         if (leftover_n < 0) return error.QsaHistoryGap;
         const held: c_int = if (entry.aux_state.ctx != null) mlx.getShape(entry.aux_state)[1] else 0;
@@ -524,7 +525,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         try self.qsaAppendPooled(entry, new3, nb_cached);
     }
 
-    try self.qsaAppendKeys(entry, k_raw, offset);
+    if (!scratch_placed) try self.qsaAppendKeys(entry, k_raw, offset);
     var keys = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(keys);
     try mlx.check(mlx.mlx_array_set(&keys, entry.aux_state));
