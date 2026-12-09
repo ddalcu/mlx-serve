@@ -28,7 +28,6 @@ const Resident = @import("../weights/resident.zig").Resident;
 const Weights = @import("../weights/resident.zig").Weights;
 const test_cache = @import("../testing/cache_ops.zig");
 const parity = @import("../testing/parity.zig");
-const native = @import("../quant/native.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -421,8 +420,6 @@ const CountingSource = struct {
     }
 };
 
-// ── 1. Pure TpPlacement billing & planning tests (no GPU required) ──
-
 test "tp placement: attention, misaligned o_proj, shared-KV consumers, 584 GiB MoE, hybrid mixers, and unknown fallback" {
     // Standard dense decoder (e.g. Llama 70B): both attention and MLP shard cleanly at TP4.
     const dense_p = tp_mod.TpPlacement.plan(.{
@@ -441,7 +438,7 @@ test "tp placement: attention, misaligned o_proj, shared-KV consumers, 584 GiB M
     try testing.expect(dense_p.canServe());
     try testing.expect(dense_p.layer(0).attn_sharded);
     try testing.expect(dense_p.layer(0).mlp_sharded);
-    try testing.expectEqual(@as(u32, 4), dense_p.kvHeadDiv(0));
+    try testing.expectEqual(@as(u32, 4), dense_p.layer(0).kv_head_div);
     try testing.expectEqual(@as(u32, 4), dense_p.uniformKvHeadDiv());
     try testing.expectEqual(@as(u64, 1024), dense_p.localKvBytesPerToken(4096));
     try testing.expect(dense_p.lm_head_rank0_only);
@@ -468,7 +465,7 @@ test "tp placement: attention, misaligned o_proj, shared-KV consumers, 584 GiB M
     try testing.expect(mis_attn.canServe());
     try testing.expect(!mis_attn.layer(0).attn_sharded);
     try testing.expect(mis_attn.layer(0).mlp_sharded);
-    try testing.expectEqual(@as(u32, 1), mis_attn.kvHeadDiv(0));
+    try testing.expectEqual(@as(u32, 1), mis_attn.layer(0).kv_head_div);
     try testing.expectEqual(@as(u64, 4096), mis_attn.localKvBytesPerToken(4096));
     try testing.expectEqual(mis_attn.rankBytes(8 * (1 << 30), 0), mis_attn.rankBytes(8 * (1 << 30), 1)); // tied head
 
@@ -491,7 +488,7 @@ test "tp placement: attention, misaligned o_proj, shared-KV consumers, 584 GiB M
     });
     for (0..3) |li| {
         try testing.expect(!shared_bad.layer(@intCast(li)).attn_sharded);
-        try testing.expectEqual(@as(u32, 1), shared_bad.kvHeadDiv(@intCast(li)));
+        try testing.expectEqual(@as(u32, 1), shared_bad.layer(@intCast(li)).kv_head_div);
     }
     // When source and all consumers agree (even with distinct valid global head counts 16 and 8), all shard!
     const shared_ok_layers = [_]tp_mod.LayerSpec{
@@ -508,8 +505,51 @@ test "tp placement: attention, misaligned o_proj, shared-KV consumers, 584 GiB M
         .world_size = 4,
     });
     try testing.expect(shared_ok.layer(0).attn_sharded and shared_ok.layer(1).attn_sharded);
-    try testing.expectEqual(@as(u32, 4), shared_ok.kvHeadDiv(0));
-    try testing.expectEqual(@as(u32, 4), shared_ok.kvHeadDiv(1));
+    try testing.expectEqual(@as(u32, 4), shared_ok.layer(0).kv_head_div);
+    try testing.expectEqual(@as(u32, 4), shared_ok.layer(1).kv_head_div);
+
+    // Chained 2-hop kv_source (L2 -> L1 -> L0): indivisible L2 must force L1 AND L0 to replicate too;
+    // head_dim mismatch and self-referencing kv_source must also refuse sharding across the group.
+    const chained_layers = [_]tp_mod.LayerSpec{
+        .{ .mixer = .attention, .heads = 16, .kv_heads = 4, .head_dim = 64, .mlp_intermediate = 2048 },
+        .{ .mixer = .attention, .heads = 16, .kv_heads = 4, .head_dim = 64, .kv_source = 0, .mlp_intermediate = 2048 },
+        .{ .mixer = .attention, .heads = 6, .kv_heads = 4, .head_dim = 64, .kv_source = 1, .mlp_intermediate = 2048 },
+    };
+    const chained = tp_mod.TpPlacement.plan(.{
+        .hidden_size = 1024,
+        .num_hidden_layers = 3,
+        .vocab_size = 4096,
+        .quant_bits = 4,
+        .quant_group_size = 64,
+        .layers = &chained_layers,
+        .world_size = 4,
+    });
+    for (0..3) |li| try testing.expect(!chained.layer(@intCast(li)).attn_sharded);
+
+    const hdim_mismatch_layers = [_]tp_mod.LayerSpec{
+        .{ .mixer = .attention, .heads = 16, .kv_heads = 4, .head_dim = 64, .mlp_intermediate = 2048 },
+        .{ .mixer = .attention, .heads = 16, .kv_heads = 4, .head_dim = 128, .kv_source = 0, .mlp_intermediate = 2048 },
+    };
+    const hdim_bad = tp_mod.TpPlacement.plan(.{
+        .hidden_size = 1024,
+        .num_hidden_layers = 2,
+        .vocab_size = 4096,
+        .layers = &hdim_mismatch_layers,
+        .world_size = 4,
+    });
+    try testing.expect(!hdim_bad.layer(0).attn_sharded and !hdim_bad.layer(1).attn_sharded);
+
+    const self_ref_layers = [_]tp_mod.LayerSpec{
+        .{ .mixer = .attention, .heads = 16, .kv_heads = 4, .head_dim = 64, .kv_source = 0, .mlp_intermediate = 2048 },
+    };
+    const self_ref = tp_mod.TpPlacement.plan(.{
+        .hidden_size = 1024,
+        .num_hidden_layers = 1,
+        .vocab_size = 4096,
+        .layers = &self_ref_layers,
+        .world_size = 4,
+    });
+    try testing.expect(!self_ref.layer(0).attn_sharded);
 
     // 584 GiB MoE pack across 4 ranks: experts shard cleanly; rank0 + untied head stays well below 200 GiB.
     const gib: u64 = 1 << 30;
@@ -564,24 +604,38 @@ test "tp placement: attention, misaligned o_proj, shared-KV consumers, 584 GiB M
     try testing.expectEqual(@as(u64, 100 * gib), unknown.rankBytes(100 * gib, 0));
     try testing.expectEqual(@as(u64, 100 * gib), unknown.rankBytes(100 * gib, 1));
     try testing.expectEqual(@as(u64, 4096), unknown.localKvBytesPerToken(4096));
+
+    // Extreme untrusted group_size (0x80000000) with world_size=2 must not overflow u32 or divide by zero.
+    const huge_gs = tp_mod.TpPlacement.plan(.{
+        .hidden_size = 4096,
+        .intermediate_size = 14336,
+        .num_hidden_layers = 4,
+        .num_attention_heads = 32,
+        .num_key_value_heads = 8,
+        .head_dim = 128,
+        .vocab_size = 32000,
+        .quant_bits = 4,
+        .quant_group_size = 0x8000_0000,
+        .world_size = 2,
+    });
+    try testing.expect(!huge_gs.canServe());
+    try testing.expectEqual(@as(u64, 40 * gib), huge_gs.rankBytes(40 * gib, 0));
 }
 
-// ── 2. Fail-closed quant and feature refusal tests ──
-
-test "tp guards: refuse fp8_block128, fp8_rows, gguf, outside/ext, rht, lora, format_banks, streamed, fused, and uneven dims" {
+test "tp guards: refuse fp8, gguf, unknown/malformed quant json, outside/ext, rht, lora, Moe format_banks/streamed/fused, and uneven dims" {
     try testing.expectError(error.DistQuantUnsupported, tp_mod.checkQuantMode(.gguf));
-    try testing.expectError(error.DistQuantUnsupported, tp_mod.checkQuantLayout(.fp8_block128));
-    try testing.expectError(error.DistQuantUnsupported, tp_mod.checkQuantLayout(.fp8_rows));
-    try tp_mod.checkQuantLayout(.dense);
-    try tp_mod.checkQuantLayout(.affine);
-    try tp_mod.checkQuantLayout(.nvfp4);
-    try tp_mod.checkQuantLayout(.mxfp8);
-
     try testing.expectError(error.DistQuantUnsupported, tp_mod.checkBlockJson("{\"mode\":\"gguf\"}"));
     try testing.expectError(error.DistQuantUnsupported, tp_mod.checkBlockJson("{\"mode\":\"fp8_block128\"}"));
     try testing.expectError(error.DistQuantUnsupported, tp_mod.checkBlockJson("{\"mode\":\"fp8_rows\"}"));
     try testing.expectError(error.DistQuantUnsupported, tp_mod.checkBlockJson("{\"layer0\":{\"mode\":\"fp8\"}}"));
+    try testing.expectError(error.DistQuantUnsupported, tp_mod.checkBlockJson("{\"quant_method\":\"fp8\",\"weight_block_size\":[128,128]}"));
+    try testing.expectError(error.DistQuantUnsupported, tp_mod.checkBlockJson("{\"mode\":\"exl3\"}"));
+    try testing.expectError(error.DistQuantUnsupported, tp_mod.checkBlockJson("{\"quant_method\":\"bitsandbytes\"}"));
+    try testing.expectError(error.DistQuantUnsupported, tp_mod.checkBlockJson("{\"mode\":123}"));
+    try testing.expectError(error.DistQuantUnsupported, tp_mod.checkBlockJson("{bad"));
+    try testing.expectError(error.DistQuantUnsupported, tp_mod.checkBlockJson("[]"));
     try tp_mod.checkBlockJson("{\"bits\":4,\"group_size\":64,\"mode\":\"affine\"}");
+    try tp_mod.checkBlockJson("{\"quant_method\":\"modelopt\",\"mode\":\"nvfp4\"}");
 
     // Feature checks on Linear
     var l_gguf: Linear = .{ .mode = .gguf };
@@ -594,10 +648,12 @@ test "tp guards: refuse fp8_block128, fp8_rows, gguf, outside/ext, rht, lora, fo
     var l_lora: Linear = .{ .lora_count = 1 };
     try testing.expectError(error.DistFeatureUnsupported, tp_mod.checkLinear(&l_lora));
 
-    // MoE feature checks (`format_banks`, `streamed`, `fused`)
+    // Production Moe.forward refusal for `format_banks`, `streamed`, and `fused` under active TP.
     const fb_dummy: moe_mod.FormatBanks = undefined;
     const st_dummy: moe_mod.Streamed = undefined;
     const fu_dummy: moe_mod.Fused = undefined;
+    const fake_ops: abi.DistOps = .{ .ctx = null, .rank = 0, .world_size = 4, .all_sum = undefined, .all_gather = undefined };
+    const tp4: Tp = .{ .rank = 0, .world_size = 4, .ops = fake_ops };
     const base_moe: moe_mod.Moe.Weights = .{
         .router = .{},
         .route = .softmax,
@@ -606,24 +662,31 @@ test "tp guards: refuse fp8_block128, fp8_rows, gguf, outside/ext, rht, lora, fo
         .down = .{ .w = .{}, .qp = .{ .bits = 0, .group_size = 64 } },
         .top_k = 2,
         .experts = 4,
+        .tp_sharded = true,
     };
+    const sh = bases.Shared.init(1e-5, 1e-5);
+    var dummy_g: Graph = undefined;
+    var moe_ctx: block.Ctx = .{ .g = &dummy_g, .shared = &sh, .mode = .decode, .rows = 1, .slots = 1, .positions = &.{0}, .tp = tp4 };
     var m1 = base_moe;
     m1.format_banks = fb_dummy;
-    try testing.expectError(error.DistFeatureUnsupported, tp_mod.checkMoe(&m1));
+    try testing.expectError(error.DistFeatureUnsupported, moe_mod.Moe.forward(&m1, &moe_ctx, .{}));
     var m2 = base_moe;
     m2.streamed = st_dummy;
-    try testing.expectError(error.DistFeatureUnsupported, tp_mod.checkMoe(&m2));
+    try testing.expectError(error.DistFeatureUnsupported, moe_mod.Moe.forward(&m2, &moe_ctx, .{}));
     var m3 = base_moe;
     m3.fused = fu_dummy;
-    try testing.expectError(error.DistFeatureUnsupported, tp_mod.checkMoe(&m3));
+    try testing.expectError(error.DistFeatureUnsupported, moe_mod.Moe.forward(&m3, &moe_ctx, .{}));
+    // Refusal must also fire when routed experts are replicated (`tp_sharded = false`) under active TP.
+    var m4 = base_moe;
+    m4.tp_sharded = false;
+    m4.format_banks = fb_dummy;
+    try testing.expectError(error.DistFeatureUnsupported, moe_mod.Moe.forward(&m4, &moe_ctx, .{}));
 
     // Uneven dims on dense and quantized linears
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var seed: u64 = 10;
-    const fake_ops: abi.DistOps = .{ .ctx = null, .rank = 0, .world_size = 4, .all_sum = undefined, .all_gather = undefined };
-    const tp4: Tp = .{ .rank = 0, .world_size = 4, .ops = fake_ops };
 
     // Dense [in=64, out=10]: out not divisible by 4 -> DistShardUneven
     var ld = try makeLinear(testing.allocator, &seed, 64, 10, 0.1, .dense_bf16, s);
@@ -635,8 +698,6 @@ test "tp guards: refuse fp8_block128, fp8_rows, gguf, outside/ext, rht, lora, fo
     defer freeLinear(&lq);
     try testing.expectError(error.DistShardUneven, tp_mod.sliceLinear(&lq, null, "x", 128, 64, .cols, tp4, s));
 }
-
-// ── 3. Orientation-aware slicing, exact-handle source release, and bias-once tests ──
 
 test "tp slicing: dense [in,out] vs quantized [out,in] orientation, exact-handle releaseTensor == true, and bias-once" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -745,8 +806,6 @@ test "tp slicing: dense [in,out] vs quantized [out,in] orientation, exact-handle
         try testing.expectEqual(@as(c_int, 16), mlx.getShape(b_rows)[0]);
     }
 }
-
-// ── 4. Multi-rank TP2 & TP4 parity for SwiGlu, GatedMlp (incl. bias-once & offload bypass) ──
 
 fn runSwiGluParity(n_ranks: u32, mode: WeightMode, with_bias: bool, tol: f32) !void {
     const s = mlx.mlx_default_cpu_stream_new();
@@ -961,13 +1020,11 @@ test "tp GatedMlp: TP2 parity and bypasses offloadMlp when TP is active" {
     try testing.expect((try parity.maxAbsDiffF32(outs[1], y_ref, s)) <= 1e-4);
 }
 
-// ── 5. Multi-rank TP2 & TP4 MoE tests (routed + sharded-shared 1-allSum, replicated-shared) ──
-
-fn runMoeParity(n_ranks: u32, mode: WeightMode, shared_sharded: bool, rows: c_int, tol: f32) !void {
+fn runMoeParity(n_ranks: u32, mode: WeightMode, routed_sharded: bool, shared_sharded: bool, rows: c_int, tol: f32) !void {
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const hidden: c_int = 128;
-    const inter: c_int = 256; // 256 / 4 = 64 -> exercises sharded align; 256 / 2 = 128
+    const inter: c_int = if (routed_sharded) 256 else 128;
     const se_inter: c_int = if (shared_sharded) 256 else 128;
     const experts: c_int = 4;
     var seed: u64 = 300 + n_ranks + @as(u64, @intCast(rows));
@@ -1030,9 +1087,12 @@ fn runMoeParity(n_ranks: u32, mode: WeightMode, shared_sharded: bool, rows: c_in
         var g_bk = try cloneBank(gate);
         var u_bk = try cloneBank(up);
         var d_bk = try cloneBank(down);
-        try tp_mod.sliceBank(&g_bk, null, "", hidden, inter, .rows, tp, s);
-        try tp_mod.sliceBank(&u_bk, null, "", hidden, inter, .rows, tp, s);
-        try tp_mod.sliceBank(&d_bk, null, "", inter, hidden, .cols, tp, s);
+        if (routed_sharded) {
+            const inter_u32: u32 = @intCast(inter);
+            try tp_mod.sliceBank(&g_bk, null, "", hidden, inter_u32, .rows, tp, s);
+            try tp_mod.sliceBank(&u_bk, null, "", hidden, inter_u32, .rows, tp, s);
+            try tp_mod.sliceBank(&d_bk, null, "", inter_u32, hidden, .cols, tp, s);
+        }
 
         var sg = try cloneLinear(se_gate);
         var su = try cloneLinear(se_up);
@@ -1052,7 +1112,7 @@ fn runMoeParity(n_ranks: u32, mode: WeightMode, shared_sharded: bool, rows: c_in
             .shared = .{ .gate = sg, .up = su, .down = sd, .tp_sharded = shared_sharded },
             .top_k = 2,
             .experts = experts,
-            .tp_sharded = true,
+            .tp_sharded = routed_sharded,
         };
         built += 1;
     }
@@ -1091,8 +1151,9 @@ fn runMoeParity(n_ranks: u32, mode: WeightMode, shared_sharded: bool, rows: c_in
     }
     for (0..n_ranks) |r| threads[r].join();
     for (0..n_ranks) |r| if (errs[r]) |e| return e;
-    // Exactly ONE allSum per MoE layer (routed + sharded shared summed locally first).
-    try testing.expectEqual(@as(u32, 1), mg.collectives.load(.acquire));
+    // Exactly ONE allSum per MoE layer when either routed or shared (or both) are sharded.
+    const want_collectives: u32 = if (routed_sharded or shared_sharded) 1 else 0;
+    try testing.expectEqual(want_collectives, mg.collectives.load(.acquire));
 
     for (0..n_ranks) |r| {
         const diff = try parity.maxAbsDiffF32(outs[r], y_ref, s);
@@ -1100,16 +1161,16 @@ fn runMoeParity(n_ranks: u32, mode: WeightMode, shared_sharded: bool, rows: c_in
     }
 }
 
-test "tp Moe: TP2 and TP4 parity for routed + sharded-shared (1 allSum) and replicated-shared across dense & affine Q4" {
+test "tp Moe: TP2 and TP4 parity for routed + sharded-shared (1 allSum), replicated-shared, and replicated-routed/sharded-shared across dense & affine Q4" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    try runMoeParity(2, .dense_f32, true, 1, 1e-4);
-    try runMoeParity(4, .dense_f32, true, 4, 1e-4);
-    try runMoeParity(4, .dense_f32, false, 1, 1e-4);
-    try runMoeParity(2, .{ .affine = .{ .bits = 4, .group_size = 64 } }, true, 1, 2e-2);
-    try runMoeParity(4, .{ .affine = .{ .bits = 4, .group_size = 64 } }, true, 3, 2e-2);
+    try runMoeParity(2, .dense_f32, true, true, 1, 1e-4);
+    try runMoeParity(4, .dense_f32, true, true, 4, 1e-4);
+    try runMoeParity(4, .dense_f32, true, false, 1, 1e-4);
+    try runMoeParity(4, .dense_f32, false, true, 2, 1e-4);
+    try runMoeParity(2, .{ .affine = .{ .bits = 4, .group_size = 64 } }, true, true, 1, 2e-2);
+    try runMoeParity(4, .{ .affine = .{ .bits = 4, .group_size = 64 } }, true, true, 3, 2e-2);
+    try runMoeParity(4, .{ .affine = .{ .bits = 4, .group_size = 64 } }, false, true, 1, 2e-2);
 }
-
-// ── 6. Multi-rank Attention tests: DecoderAttention (sharded, replicated fallback, shared-KV) & HybridAttention ──
 
 test "tp DecoderAttention: head-sharded TP2/TP4, replicated fallback, shared-KV kv_source consumer, and HybridAttention" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -1357,8 +1418,6 @@ test "tp DecoderAttention: head-sharded TP2/TP4, replicated fallback, shared-KV 
         try testing.expect((try parity.maxAbsDiffF32(outs[1], hy_ref, s)) <= 1e-4);
     }
 }
-
-// ── 7. Full bases.Decoder TP2 & TP4 parity (prefill, decode, batched_rows, verify, LmHead worker root) ──
 
 const TestDecoder = bases.Decoder(.{
     .embed = embed_mod.TableEmbed,

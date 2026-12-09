@@ -9,7 +9,6 @@ const quant_abi = @import("../../abi/quant.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
 const mlx_array = @import("../../mlx/array.zig");
-const native = @import("../quant/native.zig");
 const QuantMode = @import("../quant/params.zig").QuantMode;
 const linear = @import("blocks/linear.zig");
 const moe = @import("blocks/moe.zig");
@@ -45,15 +44,6 @@ pub const Tp = struct {
         if (!v.isOk() or out.ctx == null) return error.DistCollectiveFailed;
         return g.adopt(.{ .ctx = out.ctx });
     }
-
-    pub fn allGather(self: Tp, g: *Graph, x: Array) !Array {
-        if (!self.active()) return x;
-        const d = self.ops.?;
-        var out: abi.Array = .{};
-        const v = d.all_gather(d.ctx, .{ .ctx = x.ctx }, &out);
-        if (!v.isOk() or out.ctx == null) return error.DistCollectiveFailed;
-        return g.adopt(.{ .ctx = out.ctx });
-    }
 };
 
 /// Which logical projection axis to shard across ranks.
@@ -80,38 +70,38 @@ pub fn checkQuantMode(mode: QuantMode) !void {
     }
 }
 
-pub fn checkQuantLayout(layout: native.Layout) !void {
-    switch (layout) {
-        .dense, .affine, .nvfp4, .mxfp4, .mxfp8 => {},
-        .fp8_block128, .fp8_rows => return error.DistQuantUnsupported,
-    }
-}
-
-/// Refuses unsupported quantization modes in a `quantization` JSON block when TP is active.
+/// Fails closed on any unsupported quantization mode/method or malformed `quantization` JSON block under TP.
 pub fn checkBlockJson(block_json: []const u8) !void {
     if (block_json.len == 0 or std.mem.eql(u8, block_json, "{}")) return;
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
-    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), block_json, .{}) catch return;
-    if (doc != .object) return;
-    try checkModeField(doc.object);
-    var it = doc.object.iterator();
-    while (it.next()) |e| if (e.value_ptr.* == .object) {
-        try checkModeField(e.value_ptr.object);
-    };
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), block_json, .{}) catch return error.DistQuantUnsupported;
+    if (doc != .object) return error.DistQuantUnsupported;
+    try checkQuantObject(doc.object);
 }
 
-fn checkModeField(obj: std.json.ObjectMap) !void {
-    const m = obj.get("mode") orelse return;
-    if (m != .string) return;
-    const s = m.string;
-    if (std.mem.eql(u8, s, "gguf") or
-        std.mem.eql(u8, s, "fp8") or
-        std.mem.eql(u8, s, "fp8_block128") or
-        std.mem.eql(u8, s, "fp8_rows"))
-    {
-        return error.DistQuantUnsupported;
+fn checkQuantObject(obj: std.json.ObjectMap) !void {
+    if (obj.get("weight_block_size") != null) return error.DistQuantUnsupported;
+    if (obj.get("mode")) |m| {
+        if (m != .string) return error.DistQuantUnsupported;
+        const s = m.string;
+        if (!(std.mem.eql(u8, s, "affine") or
+            std.mem.eql(u8, s, "nvfp4") or
+            std.mem.eql(u8, s, "mxfp4") or
+            std.mem.eql(u8, s, "mxfp8")))
+        {
+            return error.DistQuantUnsupported;
+        }
     }
+    if (obj.get("quant_method")) |qm| {
+        if (qm != .string or !std.mem.eql(u8, qm.string, "modelopt")) {
+            return error.DistQuantUnsupported;
+        }
+    }
+    var it = obj.iterator();
+    while (it.next()) |e| if (e.value_ptr.* == .object) {
+        try checkQuantObject(e.value_ptr.object);
+    };
 }
 
 /// Refuses unsupported quantization formats or runtime projection features under TP.
@@ -130,21 +120,6 @@ pub fn checkBank(bk: *const moe.Bank) !void {
     try checkQuantMode(bk.qp.mode);
     if (bk.s.ctx != null) {
         if (bk.qp.bits == 0 or mlx.mlx_array_dtype(bk.s) == .bool_) return error.DistQuantUnsupported;
-    }
-}
-
-/// Refuses unsupported MoE execution arms (`format_banks`, `streamed`, `fused`) and weights under TP.
-pub fn checkMoe(w: *const moe.Moe.Weights) !void {
-    if (w.format_banks != null or w.streamed != null or w.fused != null) return error.DistFeatureUnsupported;
-    try checkLinear(&w.router);
-    try checkBank(&w.gate);
-    try checkBank(&w.up);
-    try checkBank(&w.down);
-    if (w.shared) |*se| {
-        try checkLinear(&se.gate);
-        try checkLinear(&se.up);
-        try checkLinear(&se.down);
-        if (se.gate_logit.w.ctx != null) try checkLinear(&se.gate_logit);
     }
 }
 
@@ -237,6 +212,7 @@ pub fn sliceLinear(
             .cols => 0, // axis -2 = in
             .none => unreachable,
         };
+        if (sh[ax] <= 0) return error.DistBadShape;
         if (@mod(sh[ax], n) != 0) return error.DistShardUneven;
         const part = @divExact(sh[ax], n);
         const nw = try sliceAxisMaterialized(l.w, ax, rank * part, (rank + 1) * part, s);
@@ -260,10 +236,13 @@ pub fn sliceLinear(
         };
         if (cut == .cols) {
             if (l.group_size == 0) return error.DistQuantUnsupported;
-            const eff_in: u32 = if (in_dim > 0) in_dim else @as(u32, @intCast(ssh[1])) * l.group_size;
-            if (eff_in != @as(u32, @intCast(ssh[1])) * l.group_size) return error.DistBadShape;
-            if (eff_in % (n_u32 * quantStride(l.group_size)) != 0) return error.DistShardUneven;
+            const packed_in = std.math.mul(u64, @intCast(ssh[1]), l.group_size) catch return error.DistBadShape;
+            const eff_in: u64 = if (in_dim > 0) in_dim else packed_in;
+            if (eff_in != packed_in) return error.DistBadShape;
+            const stride = std.math.mul(u64, n_u32, quantStride(l.group_size)) catch return error.DistShardUneven;
+            if (eff_in % stride != 0) return error.DistShardUneven;
         }
+        if (wsh[ax] <= 0 or ssh[ax] <= 0) return error.DistBadShape;
         if (@mod(wsh[ax], n) != 0 or @mod(ssh[ax], n) != 0) return error.DistShardUneven;
         const w_part = @divExact(wsh[ax], n);
         const s_part = @divExact(ssh[ax], n);
@@ -323,6 +302,7 @@ pub fn sliceBank(
             .cols => 1, // axis -2 = in
             .none => unreachable,
         };
+        if (sh[ax] <= 0) return error.DistBadShape;
         if (@mod(sh[ax], n) != 0) return error.DistShardUneven;
         const part = @divExact(sh[ax], n);
         const nw = try sliceAxisMaterialized(bk.w, ax, rank * part, (rank + 1) * part, s);
@@ -346,10 +326,13 @@ pub fn sliceBank(
         };
         if (cut == .cols) {
             if (bk.qp.group_size == 0) return error.DistQuantUnsupported;
-            const eff_in: u32 = if (in_dim > 0) in_dim else @as(u32, @intCast(ssh[2])) * bk.qp.group_size;
-            if (eff_in != @as(u32, @intCast(ssh[2])) * bk.qp.group_size) return error.DistBadShape;
-            if (eff_in % (n_u32 * quantStride(bk.qp.group_size)) != 0) return error.DistShardUneven;
+            const packed_in = std.math.mul(u64, @intCast(ssh[2]), bk.qp.group_size) catch return error.DistBadShape;
+            const eff_in: u64 = if (in_dim > 0) in_dim else packed_in;
+            if (eff_in != packed_in) return error.DistBadShape;
+            const stride = std.math.mul(u64, n_u32, quantStride(bk.qp.group_size)) catch return error.DistShardUneven;
+            if (eff_in % stride != 0) return error.DistShardUneven;
         }
+        if (wsh[ax] <= 0 or ssh[ax] <= 0) return error.DistBadShape;
         if (@mod(wsh[ax], n) != 0 or @mod(ssh[ax], n) != 0) return error.DistShardUneven;
         const w_part = @divExact(wsh[ax], n);
         const s_part = @divExact(ssh[ax], n);
@@ -526,7 +509,10 @@ pub const TpPlacement = struct {
         const n = spec.world_size;
         const n_layers = spec.num_hidden_layers;
         const quantized = spec.quant_bits > 0;
-        const col_quantum: u32 = if (quantized) n * quantStride(if (spec.quant_group_size > 0) spec.quant_group_size else 64) else n;
+        const col_quantum: u64 = if (quantized)
+            (std.math.mul(u64, n, quantStride(if (spec.quant_group_size > 0) spec.quant_group_size else 64)) catch return out)
+        else
+            n;
 
         var layer_specs: [max_layers]LayerSpec = undefined;
         for (0..n_layers) |i| {
@@ -556,23 +542,32 @@ pub const TpPlacement = struct {
             raw_attn[i] = true;
         }
 
-        // Pass 2: shared-KV source and ALL of its consumers must agree.
+        // Pass 2: shared-KV source and ALL transitive consumers must agree (fixpoint over chains, cycles, and head_dim/kv_heads).
         var group_attn = raw_attn;
-        for (0..n_layers) |i| {
-            const ls = layer_specs[i];
-            const src_idx = ls.kv_source orelse continue;
-            if (src_idx >= n_layers or layer_specs[src_idx].mixer != .attention) {
-                group_attn[i] = false;
-                continue;
-            }
-            // Source and consumer must both pass raw eligibility and agree on KV head geometry.
-            if (!raw_attn[i] or !raw_attn[src_idx] or ls.kv_heads != layer_specs[src_idx].kv_heads) {
-                group_attn[src_idx] = false;
-            }
-        }
-        for (0..n_layers) |i| {
-            if (layer_specs[i].kv_source) |src_idx| {
-                group_attn[i] = if (src_idx < n_layers) group_attn[src_idx] else false;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (0..n_layers) |i| {
+                const ls = layer_specs[i];
+                const src_idx = ls.kv_source orelse continue;
+                const valid_edge = src_idx < n_layers and src_idx != i and
+                    layer_specs[src_idx].mixer == .attention and
+                    ls.kv_heads == layer_specs[src_idx].kv_heads and
+                    ls.head_dim == layer_specs[src_idx].head_dim;
+                if (!valid_edge) {
+                    if (group_attn[i]) {
+                        group_attn[i] = false;
+                        changed = true;
+                    }
+                    if (src_idx < n_layers and group_attn[src_idx]) {
+                        group_attn[src_idx] = false;
+                        changed = true;
+                    }
+                } else if (group_attn[i] != group_attn[src_idx]) {
+                    group_attn[i] = false;
+                    group_attn[src_idx] = false;
+                    changed = true;
+                }
             }
         }
 
@@ -657,11 +652,6 @@ pub const TpPlacement = struct {
     pub fn layer(self: *const TpPlacement, idx: u32) LayerDecision {
         if (!self.valid or idx >= self.n_layers) return .{};
         return self.layers[idx];
-    }
-
-    /// Local KV head divisor for `layer` (`world_size` when attention is sharded, else 1).
-    pub fn kvHeadDiv(self: *const TpPlacement, idx: u32) u32 {
-        return self.layer(idx).kv_head_div;
     }
 
     /// Effective uniform KV head divisor across all KV-owning attention layers.

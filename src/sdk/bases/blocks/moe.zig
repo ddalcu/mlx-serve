@@ -143,11 +143,15 @@ pub const Moe = struct {
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
-        if (w.tp_sharded and c.tp.active()) {
+        if (c.tp.active()) {
             if (w.format_banks != null or w.streamed != null or w.fused != null) return error.DistFeatureUnsupported;
-            if (w.shared) |se| if (!se.tp_sharded) return mlpTpReplicatedShared(w, c, x);
-            const total = try mlp(w, c.g, x);
-            return c.tp.allSum(c.g, total);
+            const shared_sharded = if (w.shared) |se| se.tp_sharded else false;
+            if (w.tp_sharded) {
+                if (w.shared != null and !shared_sharded) return mlpTpReplicatedShared(w, c, x);
+                const total = try mlp(w, c.g, x);
+                return c.tp.allSum(c.g, total);
+            }
+            if (shared_sharded) return mlpTpReplicatedRouted(w, c, x);
         }
         return mlp(w, c.g, x);
     }
@@ -342,6 +346,26 @@ fn mlpTpReplicatedShared(w: *const Moe.Weights, c: *Ctx, x: Array) !Array {
     const y = try routedExperts(w, g, x, r, null, null, null);
     const routed_full = try c.tp.allSum(g, y.sum);
     return c.g.keep(try sharedFinish(w, g, x, routed_full, null, r.gate_logit));
+}
+
+/// Tensor-parallel MoE where routed experts are replicated whole while the shared expert is sharded across ranks:
+/// reduce only the sharded shared expert partial with one `allSum`, then add it to the replicated routed output.
+fn mlpTpReplicatedRouted(w: *const Moe.Weights, c: *Ctx, x: Array) !Array {
+    var t = c.g.scope();
+    defer t.deinit();
+    const g = &t;
+    var r = (try hookRouted(w, g, x)) orelse stock: {
+        const logits = try routerLogits(w, g, x);
+        break :stock try route(w, g, logits, null);
+    };
+    try routeWeights(w, g, &r, x);
+    const y = try routedExperts(w, g, x, r, null, null, null);
+    const se = w.shared.?;
+    const shared_partial = try sharedDown(w, g, &se, x, false);
+    const shared_full = try c.tp.allSum(g, shared_partial);
+    if (!se.gated()) return c.g.keep(try g.add(y.sum, shared_full));
+    const l = r.gate_logit orelse try se.gate_logit.forward(g, x);
+    return c.g.keep(try g.add(y.sum, try g.mul(try g.sigmoid(l), shared_full)));
 }
 
 /// Whether `mlp` builds a call's shared expert before its routed call and hands it to the streamed source as its hoist

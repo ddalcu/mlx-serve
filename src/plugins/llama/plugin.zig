@@ -325,6 +325,67 @@ test "llama dist hooks: TP-only (accepts tensor, refuses pipeline with DistArchU
     try testing.expect(!d.supportsTensor(&parsed, 2));
 }
 
+test "llama loader TP refusal: fp8_block128 and fp8_rows projections return DistQuantUnsupported under active TP" {
+    const testing = std.testing;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const Resident = @import("../../sdk/weights/resident.zig").Resident;
+    const Weights = @import("../../sdk/weights/resident.zig").Weights;
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var w = Weights.init(testing.allocator);
+    defer w.deinit();
+
+    // Probe key so Reader.open locates the "model" prefix.
+    var emb = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&emb, &[_]c_int{ 8, 128 }, 2, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(emb));
+    try w.map.put(try testing.allocator.dupe(u8, "model.embed_tokens.weight"), emb);
+
+    // fp8_block128 tensor: uint8 weight [128, 128] + float32 weight_scale_inv [ceil(128/64)=2, ceil(128/128)=1].
+    var b128_w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&b128_w, &[_]c_int{ 128, 128 }, 2, .uint8, s));
+    try mlx.check(mlx.mlx_array_eval(b128_w));
+    var b128_s = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&b128_s, &[_]c_int{ 2, 1 }, 2, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(b128_s));
+    try w.map.put(try testing.allocator.dupe(u8, "model.b128.weight"), b128_w);
+    try w.map.put(try testing.allocator.dupe(u8, "model.b128.weight_scale_inv"), b128_s);
+
+    // fp8_rows tensor: uint8 weight [128, 128] + float32 1-D scales [128].
+    var rows_w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&rows_w, &[_]c_int{ 128, 128 }, 2, .uint8, s));
+    try mlx.check(mlx.mlx_array_eval(rows_w));
+    var rows_s = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&rows_s, &[_]c_int{128}, 1, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(rows_s));
+    try w.map.put(try testing.allocator.dupe(u8, "model.frows.weight"), rows_w);
+    try w.map.put(try testing.allocator.dupe(u8, "model.frows.scales"), rows_s);
+
+    var res = Resident.adopt(w);
+    // Transfer ownership to Resident (w.deinit must not double-free).
+    w = Weights.init(testing.allocator);
+    defer res.deinit();
+    const src = res.source();
+    var mem: sdk.fixture.MemDir = .{ .files = &.{} };
+    const dir = mem.packDir();
+    var parsed: abi.Parsed = .{};
+    const dops: abi.DistOps = .{ .ctx = null, .rank = 0, .world_size = 2, .all_sum = undefined, .all_gather = undefined };
+    const lctx: abi.LoadCtx = .{
+        .model_dir = .of("/tmp/llama-fp8"),
+        .dir = &dir,
+        .parsed = &parsed,
+        .stream = .{ .ctx = s.ctx },
+        .stream_kind = .cpu,
+        .weights = &src,
+        .dist = &dops,
+    };
+    var r = try loader.Reader.open(&lctx, "{}", &prefixes, "embed_tokens.weight");
+    defer r.close();
+    try testing.expectError(error.DistQuantUnsupported, r.projCut("model.b128", 128, 128, .rows));
+    try testing.expectError(error.DistQuantUnsupported, r.projCut("model.frows", 128, 128, .rows));
+}
+
 test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode, batched_rows, verify, worker untied head release)" {
     const testing = std.testing;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
