@@ -53,6 +53,8 @@ pub const KvEffect = enum {
 pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "DSV41_TP_SUM", .key },
     .{ "DSV41_COPY_SIZE", .same },
+    .{ "DSV41_DSPARK_STOP_THRESH", .same },
+    .{ "DSV41_DSPARK_BLOCK_VERIFY", .same },
     .{ "MLX_SERVE_DSV41_ATTN_F16", .key },
     .{ "MLX_SERVE_DSV41_CED", .key },
     .{ "MLX_SERVE_DSV41_FLASH_ATTN", .key },

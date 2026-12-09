@@ -573,11 +573,8 @@ test "dspark_group: enter() drain on pending EOS records forwarded_stop_len=1" {
     try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
 }
 
-// ── tests ──
-
-const testing = std.testing;
-
 test "dspark_group stop-rule: honors per-slot stop-rule counts, pin_rows precedence, and MAX_GROUP_ROWS cap" {
+    const testing = std.testing;
     const sr = (try dspark.parseStopThresholds("0.2")).?;
     // Two stage slots fitting comfortably inside MAX_GROUP_ROWS=16:
     // Slot 0: zeros -> sigmoid 0.5 -> 0.5, 0.25 (2 drafts).
