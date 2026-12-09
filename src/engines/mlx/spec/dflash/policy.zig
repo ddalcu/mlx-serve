@@ -707,12 +707,18 @@ test "dspark group backoff: cold start keeping zero drafts on round 0 backs off 
     try testing.expectEqual(@as(u32, 1), d.owed);
     try testing.expectEqual(@as(u32, 2), d.period);
 
+    var own_g: [4]Drafting = @splat(.{});
     var group: Drafting = .{};
-    var own: [2]Drafting = @splat(.{});
-    const ptrs = [_]?*Drafting{ &own[0], &own[1] };
-    const stage = [_]bool{ true, true };
-    GroupBackoff.group.record(&group, &ptrs, &stage, &stage, &.{ 0, 0 }, &.{ 0, 0 }, 10, 4, 8);
-    try testing.expectApproxEqAbs(@as(f32, 8), group.wall, 1e-4);
-    try testing.expectEqual(@as(u32, 1), group.owed);
+    for (simulateGroup(.group, &group, &own_g, 200, 0, 0)) |n| try testing.expect(n <= 12);
+    try testing.expectEqual(Drafting.MAX_PERIOD, group.period);
+
+    var zero_accept: Drafting = .{};
+    for (simulateGroup(.group, &zero_accept, &own_g, 200, 3, 0)) |n| try testing.expect(n <= 12);
+    try testing.expectEqual(Drafting.MAX_PERIOD, zero_accept.period);
+
+    var own_s: [4]Drafting = @splat(.{});
+    var unused: Drafting = .{};
+    for (simulateGroup(.slot, &unused, &own_s, 200, 0, 0)) |n| try testing.expect(n <= 12);
+    for (own_s) |s| try testing.expectEqual(Drafting.MAX_PERIOD, s.period);
 }
 

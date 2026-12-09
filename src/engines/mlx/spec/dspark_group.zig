@@ -262,8 +262,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     try groupAcceptAndCap(gens, logits, chunks[0..n], best, kinds[0..n], caps[0..n], mdl.vocab, mdl.s, accepted[0..n], next[0..n]);
     cost.sample(n, rows, msOf(verify_watch.read()));
 
-    // Each slot keeps its prefix, and teaches its drafting backoff what drafting cost the round (its share of the draft,
-    // its rows) against what its accepted drafts saved (the group's plain step a token).
+    // Each slot keeps its prefix; the drafting backoff learns what drafting cost the round against its kept drafts.
     var done: usize = 0;
     errdefer for (out[0..done], allocs[0..done]) |r, a| a.free(r.tokens);
     for (gens, states[0..n], drafts[0..n], kinds[0..n], 0..) |gen, st, d, kind, k| {

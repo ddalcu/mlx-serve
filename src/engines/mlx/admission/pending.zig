@@ -18,7 +18,7 @@ const scheduler_mod = @import("../scheduler.zig");
 
 const NumbersFn = @TypeOf(scheduler_mod.prefill_admission_numbers.?);
 
-pub const HoldProbe = struct {
+const HoldProbe = struct {
     sch: *Scheduler,
     slot: *const Slot,
     cfg: *const model_mod.ModelConfig,
@@ -26,9 +26,10 @@ pub const HoldProbe = struct {
     live: usize,
     last_need: u64 = 0,
     last_active: u64 = 0,
+    last_evict_active: u64 = 0,
 
     /// `credit` stands in for memory an eviction could return: it only decides whether evicting is worth trying, never the verdict.
-    pub fn fitsWithCredit(self: *HoldProbe, credit: u64) bool {
+    fn fitsWithCredit(self: *HoldProbe, credit: u64) bool {
         const bill = self.numbers_fn(self.cfg, self.slot.full_prompt.len, self.slot.max_tokens, self.slot.cache.config, self.slot.enable_mtp);
         const active_now = system.memoryNow().active;
         self.last_need = bill[0];
@@ -36,8 +37,13 @@ pub const HoldProbe = struct {
         return admissionFits(bill[0], bill[1] +| credit, self.sch.promise_ledger.outstanding(active_now), self.sch.gen_reserve_bytes, self.live);
     }
 
-    pub fn fitsNow(ctx: ?*anyopaque) bool {
+    fn fitsNow(ctx: ?*anyopaque) bool {
         const self: *HoldProbe = @ptrCast(@alignCast(ctx.?));
+        const active_now = system.memoryNow().active;
+        if (active_now < self.last_evict_active) {
+            self.sch.promise_ledger.base_active -|= self.last_evict_active - active_now;
+            self.last_evict_active = active_now;
+        }
         return self.fitsWithCredit(0);
     }
 };
@@ -62,7 +68,7 @@ fn pinnedMatchLastUsed(hc: *const HotPrefixCache, prompt_tokens: []const u32) ?u
 /// With company and no room, evict LRU entries from the requesting model's hot cache (protecting the warm match
 /// `reclaimableBytesFor` pins, never a stale `last_restored_used` from an earlier request) and decide on the memory
 /// actually freed, never on credit.
-pub fn holdsAfterEviction(cache: ?*HotPrefixCache, prompt: []const u32, probe: *HoldProbe, evicted: *bool) bool {
+fn holdsAfterEviction(cache: ?*HotPrefixCache, prompt: []const u32, probe: *HoldProbe, evicted: *bool) bool {
     evicted.* = false;
     const has_company = probe.live > 0 or probe.sch.gen_reserve_bytes > 0;
     if (!holdsForMemory(probe.fitsWithCredit(0), has_company)) return false;
@@ -72,9 +78,10 @@ pub fn holdsAfterEviction(cache: ?*HotPrefixCache, prompt: []const u32, probe: *
     defer hc.last_restored_used = saved_restored;
     const pinned_used = pinnedMatchLastUsed(hc, prompt);
     hc.last_restored_used = pinned_used;
+    probe.last_evict_active = system.memoryNow().active;
     const report = hc.evictLruToAdmit(prompt.len, probe, HoldProbe.fitsNow, pinned_used != null);
     evicted.* = report.entries > 0;
-    return !probe.fitsWithCredit(0);
+    return !report.admitted;
 }
 
 /// Cold bill against live memory; the gated arch runs its own warm pass inside `runPrefill`.
@@ -299,13 +306,19 @@ test "holdsAfterEviction: evicts reclaimable hot cache to admit beside live requ
     const cfg: model_mod.ModelConfig = .{};
     var probe: HoldProbe = .{ .sch = &sch, .slot = &slot, .cfg = &cfg, .numbers_fn = &Fake.numbers, .live = 1 };
 
-    // Stale `last_restored_used` from an earlier finished request must not block eviction.
+    // Stale `last_restored_used` from an earlier finished request must not block eviction, and a populated
+    // `PromiseLedger` adjusts `base_active` downward as hot-cache bytes leave `active`.
+    const active_now = system.memoryNow().active;
+    sch.promise_ledger = .{ .base_active = active_now / 2, .promised = 1 << 15 };
+    const base_before = sch.promise_ledger.base_active;
     hc.last_restored_used = hc.entries.items[0].last_used;
     var evicted = false;
     try testing.expect(!holdsAfterEviction(&hc, slot.full_prompt, &probe, &evicted));
     try testing.expect(evicted);
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
+    try testing.expect(sch.promise_ledger.base_active <= base_before);
     // With an empty cache and no reclaimable bytes, a tight request still holds.
+    sch.promise_ledger = .{};
     Fake.avail = 0;
     const Tight = struct {
         fn numbers(_: *const model_mod.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
@@ -315,4 +328,63 @@ test "holdsAfterEviction: evicts reclaimable hot cache to admit beside live requ
     probe.numbers_fn = &Tight.numbers;
     try testing.expect(holdsAfterEviction(&hc, slot.full_prompt, &probe, &evicted));
     try testing.expect(!evicted);
+}
+
+test "holdsAfterEviction: protects warm-match entry for prompt instead of stale last_restored_used" {
+    const mlx = @import("../../../mlx/ffi.zig");
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const KVCache = @import("../transformer.zig").KVCache;
+    const KVQuantConfig = @import("../transformer.zig").KVQuantConfig;
+    const s = mlx.gpuStream();
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    var match_toks: [256]u32 = undefined;
+    var other_toks: [256]u32 = undefined;
+    for (&match_toks, &other_toks, 0..) |*m, *o, i| {
+        m.* = @intCast(i + 100);
+        o.* = @intCast(i + 1000);
+    }
+    for ([_][]const u32{ &match_toks, &other_toks }) |toks| {
+        var cache = try KVCache.init(testing.allocator, 1);
+        defer cache.deinit();
+        const shape = [_]c_int{ 1, 1, 256, 64 };
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        try mlx.check(mlx.mlx_ones(&k, &shape, 4, .float16, s));
+        var view = try cache.update(0, k, k, s, 0);
+        view.deinit();
+        try mlx.check(mlx.mlx_array_eval(cache.entries[0].keys));
+        try mlx.check(mlx.mlx_array_eval(cache.entries[0].values));
+        _ = try hc.commit(&cache, toks, false);
+    }
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+    // Stale `last_restored_used` points to `other_toks` (newer), while `prompt` matches `match_toks` (older).
+    hc.last_restored_used = hc.entries.items[1].last_used;
+
+    var sch: Scheduler = undefined;
+    sch.promise_ledger = .{};
+    sch.gen_reserve_bytes = 0;
+    var slot: Slot = undefined;
+    slot.full_prompt = &match_toks;
+    slot.max_tokens = 16;
+    slot.cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = KVQuantConfig.dense };
+    slot.enable_mtp = true;
+
+    const Fake = struct {
+        var hc_ptr: *HotPrefixCache = undefined;
+        fn numbers(_: *const model_mod.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
+            const freed: u64 = if (hc_ptr.entryCount() == 1) 1 << 30 else 0;
+            return .{ 1 << 20, (1 << 20) + @import("../scheduler/params.zig").SIBLING_MARGIN_BYTES - 1 + freed };
+        }
+    };
+    Fake.hc_ptr = &hc;
+    const cfg: model_mod.ModelConfig = .{};
+    var probe: HoldProbe = .{ .sch = &sch, .slot = &slot, .cfg = &cfg, .numbers_fn = &Fake.numbers, .live = 1 };
+    var evicted = false;
+    try testing.expect(!holdsAfterEviction(&hc, slot.full_prompt, &probe, &evicted));
+    try testing.expect(evicted);
+    // `other_toks` was evicted; `match_toks` survived.
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqualSlices(u32, &match_toks, hc.entries.items[0].tokens);
 }
