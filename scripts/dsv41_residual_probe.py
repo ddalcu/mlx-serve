@@ -570,6 +570,8 @@ def cmd_fit(args: argparse.Namespace) -> int:
         if args.hidden_size <= 0:
             raise ValueError("--hidden-size must be positive")
         cfg_hidden = int(args.hidden_size)
+    if args.config_digest and not args.config and cfg_hidden is None:
+        raise ValueError("--hidden-size is required when --config-digest is used without --config")
     if args.threshold is not None:
         t = float(args.threshold)
         if not math.isfinite(t) or not (0.0 <= t <= 1.0):
@@ -1177,11 +1179,15 @@ class ResidualProbeTests(unittest.TestCase):
                 cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=mismatch_cfg, config_digest=None, layers="0", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
 
             with self.assertRaises(ValueError):
-                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=None, config_digest="a" * 64, n_layers=None, layers="0", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
+                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=None, config_digest="a" * 64, n_layers=None, hidden_size=4, layers="0", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
             with self.assertRaises(ValueError):
-                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=None, config_digest="a" * 64, n_layers=1, layers="2", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
+                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=None, config_digest="a" * 64, n_layers=2, hidden_size=None, layers="0", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
+            with self.assertRaises(ValueError):
+                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=None, config_digest="a" * 64, n_layers=1, hidden_size=4, layers="2", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
+            with self.assertRaises(ValueError):
+                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=None, config_digest="a" * 64, n_layers=2, hidden_size=8, layers="2", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
             self.assertEqual(
-                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=None, config_digest="a" * 64, n_layers=2, layers="2", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out)),
+                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=None, config_digest="a" * 64, n_layers=2, hidden_size=4, layers="2", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out)),
                 0,
             )
 

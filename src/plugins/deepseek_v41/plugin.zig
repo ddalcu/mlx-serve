@@ -743,7 +743,7 @@ fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, ro
     return o;
 }
 
-pub fn probeLayerOnRemotePair(pr: dsv41.Pair, n_layers: usize, site: usize) bool {
+fn probeLayerOnRemotePair(pr: dsv41.Pair, n_layers: usize, site: usize) bool {
     return site >= pr.lo and (site < pr.hi or (site == n_layers and pr.hi == n_layers));
 }
 
