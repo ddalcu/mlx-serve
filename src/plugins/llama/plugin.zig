@@ -221,6 +221,7 @@ pub fn loadDense(comptime D: type, ctx: *const abi.LoadCtx, comptime normOf: any
         .final_norm = try normOf(o, final_norm, c, s),
         .head = try loader.headOf(&r, o, embed, hidden, c.tie_word_embeddings),
     };
+    if (r.tp.active()) try o.evalAll();
     return m;
 }
 
@@ -638,6 +639,144 @@ test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode,
             }
         }
     }
+}
+
+test "llama GPU TP2 lazy safetensors load does not deadlock across CPU collective fence" {
+    const testing = std.testing;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const test_cache = @import("../../sdk/testing/cache_ops.zig");
+    const Resident = @import("../../sdk/weights/resident.zig").Resident;
+    const Weights = @import("../../sdk/weights/resident.zig").Weights;
+
+    const s = mlx.gpuStream();
+    const cfg_json =
+        \\{"model_type":"llama","hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,"num_attention_heads":8,
+        \\ "num_key_value_heads":4,"head_dim":32,"vocab_size":64,"rms_norm_eps":1e-5,"rope_theta":10000.0,
+        \\ "max_position_embeddings":4096,"hidden_act":"silu","eos_token_id":2,"tie_word_embeddings":true}
+    ;
+    var parsed: abi.Parsed = .{};
+    var mem: sdk.fixture.MemDir = .{ .files = &.{} };
+    const dir = mem.packDir();
+    try testing.expect(table.parse(&dir, .of(cfg_json), .of(""), null, false, &parsed).isOk());
+    defer table.free_parsed(&parsed);
+
+    // Build a real safetensors file on disk and load it via `mlx_load_safetensors` on the CPU stream
+    // so replicated tensors (embed_tokens, norms) enter `table.load` as genuine lazy `Load` primitives.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tensors: std.ArrayList(sdk.fixture.Tensor) = .empty;
+    var seed: u64 = 1234;
+    const put = struct {
+        fn f(al: std.mem.Allocator, list: *std.ArrayList(sdk.fixture.Tensor), sd: *u64, name: []const u8, shape: []const u64, scale: f32) !void {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            sd.* += 1;
+            try list.append(al, .{ .name = name, .shape = shape, .data = try sdk.fixture.randomF32(al, sd.*, n, scale) });
+        }
+    }.f;
+    const ones = try aa.alloc(f32, 256);
+    @memset(ones, 1.0);
+    try put(aa, &tensors, &seed, "model.embed_tokens.weight", &.{ 64, 256 }, 0.1);
+    try tensors.append(aa, .{ .name = "model.norm.weight", .shape = &.{256}, .data = ones });
+    for (0..2) |li| {
+        try tensors.append(aa, .{ .name = try std.fmt.allocPrint(aa, "model.layers.{d}.input_layernorm.weight", .{li}), .shape = &.{256}, .data = ones });
+        try tensors.append(aa, .{ .name = try std.fmt.allocPrint(aa, "model.layers.{d}.post_attention_layernorm.weight", .{li}), .shape = &.{256}, .data = ones });
+        try put(aa, &tensors, &seed, try std.fmt.allocPrint(aa, "model.layers.{d}.self_attn.q_proj.weight", .{li}), &.{ 256, 256 }, 0.05);
+        try put(aa, &tensors, &seed, try std.fmt.allocPrint(aa, "model.layers.{d}.self_attn.k_proj.weight", .{li}), &.{ 128, 256 }, 0.05);
+        try put(aa, &tensors, &seed, try std.fmt.allocPrint(aa, "model.layers.{d}.self_attn.v_proj.weight", .{li}), &.{ 128, 256 }, 0.05);
+        try put(aa, &tensors, &seed, try std.fmt.allocPrint(aa, "model.layers.{d}.self_attn.o_proj.weight", .{li}), &.{ 256, 256 }, 0.05);
+        try put(aa, &tensors, &seed, try std.fmt.allocPrint(aa, "model.layers.{d}.mlp.gate_proj.weight", .{li}), &.{ 512, 256 }, 0.05);
+        try put(aa, &tensors, &seed, try std.fmt.allocPrint(aa, "model.layers.{d}.mlp.up_proj.weight", .{li}), &.{ 512, 256 }, 0.05);
+        try put(aa, &tensors, &seed, try std.fmt.allocPrint(aa, "model.layers.{d}.mlp.down_proj.weight", .{li}), &.{ 256, 512 }, 0.05);
+    }
+    const st_bytes = try sdk.fixture.safetensors(aa, tensors.items);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = st_bytes });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const tdir = pbuf[0..try tmp.dir.realPath(testing.io, &pbuf)];
+    const st_path = try std.fmt.allocPrintSentinel(aa, "{s}/model.safetensors", .{tdir}, 0);
+
+    const load_s = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(load_s);
+    var st_map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(st_map);
+    var st_meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(st_meta);
+    try mlx.check(mlx.mlx_load_safetensors(&st_map, &st_meta, st_path.ptr, load_s));
+
+    var w = Weights.init(testing.allocator);
+    const it = mlx.mlx_map_string_to_array_iterator_new(st_map);
+    defer _ = mlx.mlx_map_string_to_array_iterator_free(it);
+    var key_ptr: ?[*:0]const u8 = null;
+    var val_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(val_arr);
+    while (mlx.mlx_map_string_to_array_iterator_next(&key_ptr, &val_arr, it) == 0) {
+        var copy = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&copy, val_arr));
+        try w.map.put(try testing.allocator.dupe(u8, std.mem.span(key_ptr.?)), copy);
+    }
+    var res = Resident.adopt(w);
+    defer res.deinit();
+    const src = res.source();
+
+    const FakeCpuSum = struct {
+        fn sum(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            const cs = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(cs);
+            var r = mlx.mlx_array_new();
+            mlx.check(mlx.mlx_copy(&r, .{ .ctx = x.ctx }, cs)) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
+            out.* = .{ .ctx = r.ctx };
+            return .ok;
+        }
+        fn gather(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+    };
+    const dops: abi.DistOps = .{ .ctx = null, .rank = 0, .world_size = 2, .all_sum = &FakeCpuSum.sum, .all_gather = &FakeCpuSum.gather };
+    var why: Verdict = .{};
+    const mdl = table.load(&.{
+        .model_dir = .of("/tmp/llama-lazy-st"),
+        .dir = &dir,
+        .parsed = &parsed,
+        .stream = .{ .ctx = s.ctx },
+        .stream_kind = .gpu,
+        .weights = &src,
+        .dist = &dops,
+    }, &why) orelse return error.LoadFailed;
+    defer table.unload(mdl);
+
+    var cache = try test_cache.TestCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    const toks = [_]u32{0};
+    const sids = [_]u32{1};
+    const pos = [_]u32{0};
+    const caches = [_]abi.Handle{cache.handle()};
+    const fwd: abi.Forward = .{
+        .mode = .decode,
+        .logits = .last_row,
+        .want_hidden = true,
+        .rows = 1,
+        .tokens = .of(&toks),
+        .slots = .of(&sids),
+        .positions = .of(&pos),
+        .caches = .of(&caches),
+        .cache_ops = &test_cache.ops,
+    };
+    var out: abi.ForwardOut = .{};
+    try testing.expect(table.forward(mdl, &fwd, &out).isOk());
+    defer {
+        if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+        if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+    }
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = out.logits.ctx });
+    _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = out.hidden.ctx });
+    try mlx.check(mlx.mlx_eval(vec));
+    try testing.expectEqualSlices(c_int, &.{ 1, 64 }, mlx.getShape(.{ .ctx = out.logits.ctx }));
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, mlx.getShape(.{ .ctx = out.hidden.ctx }));
 }
 
 test {

@@ -174,6 +174,22 @@ pub fn releaseProjectionSource(src: *const quant_abi.Source, base: []const u8) u
     return n;
 }
 
+/// Evaluates all non-null arrays in `arrays` in one batch.
+/// Under active TP, replicated weights (embeddings, norms, untied heads, unsharded layers) must
+/// not remain lazy safetensors `Load` primitives on the CPU stream when the first collective
+/// forward runs: `patches/mlx-gpu-waits-for-reads.patch` synchronizes CPU `Load` streams before
+/// subsequent GPU ops, which deadlocks if a `Load` sits behind a GPU->CPU `allSum` fence whose
+/// GPU command buffer has not yet been finalized.
+pub fn materializeArrays(arrays: []const Array) !void {
+    if (arrays.len == 0) return;
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (arrays) |a| if (a.ctx != null) {
+        _ = mlx.mlx_vector_array_append_value(vec, a);
+    };
+    if (mlx.mlx_vector_array_size(vec) > 0) try mlx.check(mlx.mlx_eval(vec));
+}
+
 fn freeArray(a: Array) void {
     if (a.ctx != null) _ = mlx.mlx_array_free(a);
 }
@@ -196,7 +212,10 @@ pub fn sliceLinear(
 ) !void {
     if (!tp.active()) return;
     try checkLinear(l);
-    if (cut == .none) return;
+    if (cut == .none) {
+        try materializeArrays(&.{ l.w, l.s, l.b, l.bias });
+        return;
+    }
     const n_u32 = tp.world_size;
     const n: c_int = @intCast(n_u32);
     const rank: c_int = @intCast(tp.rank);
@@ -286,7 +305,10 @@ pub fn sliceBank(
 ) !void {
     if (!tp.active()) return;
     try checkBank(bk);
-    if (cut == .none) return;
+    if (cut == .none) {
+        try materializeArrays(&.{ bk.w, bk.s, bk.b });
+        return;
+    }
     const n_u32 = tp.world_size;
     const n: c_int = @intCast(n_u32);
     const rank: c_int = @intCast(tp.rank);
@@ -369,7 +391,11 @@ pub fn sliceBias(
     tp: Tp,
     s: mlx.mlx_stream,
 ) !void {
-    if (!tp.active() or bias.ctx == null or cut == .none) return;
+    if (!tp.active() or bias.ctx == null) return;
+    if (cut == .none) {
+        try materializeArrays(&.{bias.*});
+        return;
+    }
     const sh = mlx.getShape(bias.*);
     if (sh.len != 1) return error.DistBadShape;
     const n: c_int = @intCast(tp.world_size);

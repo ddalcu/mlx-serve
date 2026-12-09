@@ -47,6 +47,10 @@ pub const Owned = struct {
         };
     }
 
+    pub fn evalAll(o: *const Owned) !void {
+        try tp_mod.materializeArrays(o.list.items);
+    }
+
     pub fn release(o: *Owned) void {
         for (o.list.items) |a| _ = mlx.mlx_array_free(a);
         o.list.deinit(gpa);
