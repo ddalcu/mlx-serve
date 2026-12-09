@@ -1,6 +1,7 @@
 //! The decode tick: grouping, single-slot ticks.
 
 const std = @import("std");
+const keep_awake = @import("runtime/keep_awake.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
@@ -52,6 +53,7 @@ fn guardSpentTick(sch: *Scheduler, s: *Slot) !bool {
 }
 
 pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
+    keep_awake.tick(sch.io, active.len);
     if (active.len == 0) return;
 
     // Publish the in-flight generated-token aggregate for the gauge sampler.
@@ -454,6 +456,7 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     slot.cancelled = std.atomic.Value(bool).init(false);
     slot.completion_tokens = 0;
     var sch: Scheduler = undefined;
+    sch.io = testing.io;
     sch.force_batched = false;
     sch.inflight_generated_tokens = std.atomic.Value(u64).init(0);
     var active = [_]*Slot{&slot};
@@ -527,6 +530,7 @@ test "a batched row whose per-tick guard fails errors alone and the tick returns
     slot.out_cond = .init;
     slot.out_event = .unset;
     var sch: Scheduler = undefined;
+    sch.io = testing.io;
     sch.force_batched = true;
     sch.metrics = null;
     sch.inflight_generated_tokens = std.atomic.Value(u64).init(0);
@@ -623,6 +627,7 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
         a.* = slot;
     }
     var sch: Scheduler = undefined;
+    sch.io = testing.io;
     sch.allocator = testing.allocator;
     sch.force_batched = false;
     sch.metrics = null;

@@ -301,6 +301,7 @@ test {
     _ = @import("host/metrics/metrics.zig");
     _ = @import("sdk/util/system.zig");
     _ = @import("engines/mlx/runtime/sleep_inhibit.zig");
+    _ = @import("engines/mlx/runtime/keep_awake.zig");
     _ = @import("engines/mlx/cache/ssd/disk_tier.zig");
     _ = @import("engines/mlx/cache/ssd/writer.zig");
     _ = @import("engines/mlx/cache/ssd/session_index.zig");
