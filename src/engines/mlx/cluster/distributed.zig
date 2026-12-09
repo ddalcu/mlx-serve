@@ -582,6 +582,18 @@ const OP_DSV41_TP_DRAFT: i32 = 14;
 const OP_DSV41_TP_PIPE: i32 = 15;
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
 const OP_PLUGIN_TP: i32 = 17;
+/// Pipelined prefill session open (broadcast rank 0 -> 1..N-1 over bell+RDMA): { op, batch, hidden, dtype, off_lo, off_hi, 0, 0 }.
+const OP_PIPE_PREFILL: i32 = 18;
+/// In-band ring chunk during pipelined prefill (prevRank -> rank -> nextRank, no bell): { op, rows, off_lo, off_hi, flags, 0, 0, 0 }.
+const OP_PIPE_CHUNK: i32 = 19;
+/// In-band clean end of pipelined prefill (0 -> 1 -> ... -> N-1, acknowledged by OP_PIPE_ACK from N-1 -> 0).
+const OP_PIPE_END: i32 = 20;
+/// In-band ordered "drop slot" abort marker (0 -> 1 -> ... -> N-1, frees partial KV/SSM state on every rank, acked by N-1 -> 0).
+const OP_PIPE_ABORT: i32 = 21;
+/// Completion ack sent from rank N-1 -> rank 0 for OP_PIPE_END and OP_PIPE_ABORT: { op, acked_op, 0, ... }.
+const OP_PIPE_ACK: i32 = 22;
+/// Flag on OP_PIPE_CHUNK: rank N-1 returns this chunk's output hidden tensor to rank 0.
+const PIPE_CHUNK_RETURN: i32 = 1;
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 /// `link` as a plugin's split job talks over it (`sdk/util/wire.zig`).
@@ -664,6 +676,29 @@ fn recvMsg(link: *const Link, src: u32) !Msg {
     var m: Msg = undefined;
     @memcpy(&m, d[0..8]);
     if (link.rank != 0 and m[0] == OP_STOP) cluster().stopping.store(true, .release);
+    return m;
+}
+
+/// In-band ring control message (`rank -> dst`) during an active pipelined prefill session; no TCP bell.
+fn sendRingMsg(link: *const Link, m: Msg, dst: u32) !void {
+    const shape = [_]c_int{8};
+    const a = mlx.mlx_array_new_data(&m, &shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(a);
+    const r = try link.send(a, dst);
+    defer _ = mlx.mlx_array_free(r);
+    try evalOne(r);
+}
+
+/// In-band ring control message from `src` during an active pipelined prefill session; no TCP bell.
+fn recvRingMsg(link: *const Link, src: u32) !Msg {
+    _ = cluster().recvs.fetchAdd(1, .acq_rel);
+    defer _ = cluster().recvs.fetchSub(1, .acq_rel);
+    const r = try link.recv(&.{8}, .int32, src);
+    defer _ = mlx.mlx_array_free(r);
+    try evalOne(r);
+    const d = mlx.mlx_array_data_int32(r) orelse return error.DistBadMessage;
+    var m: Msg = undefined;
+    @memcpy(&m, d[0..8]);
     return m;
 }
 
@@ -848,6 +883,331 @@ pub fn chooseSplits(layers: u32, interval: u32, avail: []const u64, first_cut: ?
     return out[0..size];
 }
 
+const max_balanced_layers = 256;
+
+/// Compute and memory parameters for time-balanced pipeline stage cuts (`chooseBalancedSplits`).
+pub const SplitProfile = struct {
+    /// Rank 0's extra compute cost (embedding, final norm, lm_head) in layer-equivalent units.
+    rank0_overhead: f64 = 0,
+    /// Optional per-layer compute weights (length = layers); empty treats every layer as weight 1.0.
+    layer_weights: []const f64 = &.{},
+    /// Approximate resident weight MiB per transformer layer (0 = unknown; derive headroom from `avail` ratios).
+    layer_mem_mib: f64 = 0,
+    /// Approximate resident weight MiB held unsharded on rank 0 (embed + lm_head).
+    rank0_mem_overhead_mib: f64 = 0,
+
+    pub fn hasComputeInfo(self: SplitProfile) bool {
+        return self.rank0_overhead > 0 or self.layer_weights.len > 0 or self.layer_mem_mib > 0;
+    }
+};
+
+/// Derives a pure, deterministic `SplitProfile` from `config` alone so `plan()`, `pipelineHostSpanForRanks()`,
+/// and `shareForRanks()` always compute identical stage cuts. Returns an empty profile for minimal configs
+/// without geometry (`hidden_size == 0` or `vocab_size == 0`), preserving pure memory-proportional splits.
+pub fn splitProfileFor(config: *const model_mod.ModelConfig, layer_weights_buf: *[max_balanced_layers]f64) SplitProfile {
+    const n = config.num_hidden_layers;
+    if (n == 0 or config.hidden_size == 0 or config.vocab_size == 0) return .{};
+    const h: f64 = @floatFromInt(config.hidden_size);
+    const v: f64 = @floatFromInt(config.vocab_size);
+    const q_dim: f64 = if (config.num_attention_heads > 0 and config.head_dim > 0)
+        @floatFromInt(@as(u64, config.num_attention_heads) * config.head_dim)
+    else
+        h;
+    const kv_dim: f64 = if (config.num_key_value_heads > 0 and config.head_dim > 0)
+        @floatFromInt(@as(u64, config.num_key_value_heads) * config.head_dim)
+    else
+        q_dim;
+    const attn_params = 2.0 * h * q_dim + 2.0 * h * kv_dim;
+    const dense_inter: f64 = if (config.intermediate_size > 0) @floatFromInt(config.intermediate_size) else 4.0 * h;
+    const is_moe = config.num_experts > 0 and config.moe_intermediate_size > 0;
+    const shared_inter: f64 = @floatFromInt(config.shared_expert_intermediate_size);
+    const active_ffn: f64 = if (is_moe) blk: {
+        const top_k: f64 = @floatFromInt(@max(config.num_experts_per_tok, 1));
+        const moe_inter: f64 = @floatFromInt(config.moe_intermediate_size);
+        break :blk 3.0 * h * (top_k * moe_inter + shared_inter);
+    } else 3.0 * h * dense_inter;
+    const total_ffn: f64 = if (is_moe) blk: {
+        const experts: f64 = @floatFromInt(config.num_experts);
+        const moe_inter: f64 = @floatFromInt(config.moe_intermediate_size);
+        break :blk 3.0 * h * (experts * moe_inter + shared_inter);
+    } else active_ffn;
+
+    const active_layer_params = @max(attn_params + active_ffn, 1.0);
+    const total_layer_params = attn_params + total_ffn;
+    const head_params = v * h;
+    const rank0_overhead = std.math.clamp(head_params / active_layer_params, 0.5, 4.0);
+
+    const bits: f64 = if (config.quant_bits > 0) @floatFromInt(config.quant_bits) else 16.0;
+    const bytes_per_param: f64 = if (config.quant_bits > 0 and config.quant_bits < 16) (bits / 8.0) * 1.12 else bits / 8.0;
+    const mib_div: f64 = 1024.0 * 1024.0;
+    const layer_mem_mib = (total_layer_params * bytes_per_param) / mib_div;
+    const embed_head_mult: f64 = if (config.tie_word_embeddings) 1.0 else 2.0;
+    const rank0_mem_overhead_mib = (embed_head_mult * head_params * bytes_per_param) / mib_div;
+
+    var weights: []const f64 = &.{};
+    const has_non_uniform = config.has_sliding_window or config.full_attention_interval > 1 or (is_moe and config.first_k_dense_replace > 0);
+    if (has_non_uniform and n <= max_balanced_layers) {
+        const dense_ratio = if (is_moe and config.first_k_dense_replace > 0)
+            std.math.clamp((attn_params + 3.0 * h * dense_inter) / active_layer_params, 0.25, 4.0)
+        else
+            1.0;
+        var varies = false;
+        for (0..n) |i| {
+            const li: u32 = @intCast(i);
+            var w: f64 = 1.0;
+            if (config.has_sliding_window) {
+                if (config.isGlobalLayer(li)) w *= 1.35;
+            } else if (config.full_attention_interval > 1 and (li + 1) % config.full_attention_interval == 0) {
+                w *= 1.25;
+            }
+            if (is_moe and li < config.first_k_dense_replace) w *= dense_ratio;
+            layer_weights_buf[i] = w;
+            if (i > 0 and @abs(w - layer_weights_buf[0]) > 1e-6) varies = true;
+        }
+        if (varies) weights = layer_weights_buf[0..n];
+    }
+    return .{
+        .rank0_overhead = rank0_overhead,
+        .layer_weights = weights,
+        .layer_mem_mib = layer_mem_mib,
+        .rank0_mem_overhead_mib = rank0_mem_overhead_mib,
+    };
+}
+
+/// Computes per-rank maximum group counts that fit each host's memory headroom while guaranteeing `sum >= total_groups`.
+fn computeGroupCaps(
+    total_groups: u32,
+    layers: u32,
+    avail: []const u64,
+    profile: SplitProfile,
+    pinned_g0: ?u32,
+    caps: *[max_ranks]u32,
+) void {
+    const size = avail.len;
+    const start_r: usize = if (pinned_g0 != null) 1 else 0;
+    const rem_groups: u32 = if (pinned_g0) |g0| total_groups - g0 else total_groups;
+    if (pinned_g0) |g0| caps[0] = g0;
+
+    if (profile.layer_mem_mib > 0) {
+        const avg_group_mib = profile.layer_mem_mib * (@as(f64, @floatFromInt(layers)) / @as(f64, @floatFromInt(total_groups)));
+        // Leave 15% headroom for KV cache, prefill activations, and OS; relax to 100% only when the cluster is tight.
+        for ([_]f64{ 0.85, 1.0 }) |frac| {
+            var sum_caps: u32 = 0;
+            for (start_r..size) |r| {
+                const usable = @as(f64, @floatFromInt(avail[r])) * frac;
+                const overhead = if (r == 0) profile.rank0_mem_overhead_mib else 0.0;
+                const room = @max(usable - overhead, 0.0);
+                const fit: u32 = if (avg_group_mib > 0) @intFromFloat(@min(@floor(room / avg_group_mib), @as(f64, @floatFromInt(rem_groups)))) else rem_groups;
+                caps[r] = @max(@as(u32, 1), fit);
+                sum_caps +|= caps[r];
+            }
+            if (sum_caps >= rem_groups) return;
+        }
+        var eff_avail: [max_ranks]u64 = @splat(0);
+        for (start_r..size) |r| {
+            const oh: u64 = if (r == 0) @intFromFloat(@max(profile.rank0_mem_overhead_mib, 0.0)) else 0;
+            eff_avail[r] = @max(avail[r] -| oh, 1);
+        }
+        allocateUnits(rem_groups, eff_avail[start_r..size], caps[start_r..size]);
+        return;
+    }
+
+    // Unknown layer memory: allow unconstrained compute balancing on equal-memory hosts, and cap skewed hosts by memory share.
+    var min_a: u64 = std.math.maxInt(u64);
+    var max_a: u64 = 0;
+    var sum_a: f64 = 0;
+    for (avail[start_r..size]) |a| {
+        min_a = @min(min_a, a);
+        max_a = @max(max_a, a);
+        sum_a += @floatFromInt(a);
+    }
+    if (sum_a == 0 or max_a * 10 <= min_a * 11) {
+        for (start_r..size) |r| caps[r] = rem_groups;
+        return;
+    }
+    var sum_caps: u32 = 0;
+    for (start_r..size) |r| {
+        const share = @as(f64, @floatFromInt(rem_groups)) * (@as(f64, @floatFromInt(avail[r])) / sum_a);
+        const cap: u32 = @intFromFloat(@ceil(share));
+        caps[r] = @min(@max(@as(u32, 1), cap), rem_groups);
+        sum_caps +|= caps[r];
+    }
+    if (sum_caps < rem_groups) {
+        allocateUnits(rem_groups, avail[start_r..size], caps[start_r..size]);
+    }
+}
+
+/// Time-balanced minimax stage partition across `avail.len` ranks (`2..max_ranks`), accounting for rank 0's
+/// embedding + `lm_head` overhead and optional per-layer compute weights while respecting each host's memory headroom.
+/// Interior cuts land on `@max(interval, 1)` and every rank owns at least one group.
+pub fn chooseBalancedSplits(
+    layers: u32,
+    interval: u32,
+    avail: []const u64,
+    first_cut: ?u32,
+    profile: SplitProfile,
+    out: *[max_ranks]LayerSpan,
+) ![]const LayerSpan {
+    if (avail.len < 2 or avail.len > max_ranks) return error.InvalidArgs;
+    if (profile.rank0_overhead < 0 or std.math.isNan(profile.rank0_overhead)) return error.InvalidArgs;
+    if (profile.layer_weights.len > 0) {
+        if (profile.layer_weights.len != layers) return error.InvalidArgs;
+        for (profile.layer_weights) |w| if (w <= 0 or std.math.isNan(w) or std.math.isInf(w)) return error.InvalidArgs;
+    }
+    if (!profile.hasComputeInfo()) return chooseSplits(layers, interval, avail, first_cut, out);
+    const size: u32 = @intCast(avail.len);
+    if (!pipelineCanSplit(layers, interval, size)) return error.DistSplitOffInterval;
+    const g = @max(interval, 1);
+    const n_groups = (layers + g - 1) / g;
+
+    var pinned_g0: ?u32 = null;
+    if (first_cut) |k| {
+        if (k == 0 or k >= layers or (interval != 0 and k % interval != 0)) return error.DistSplitOffInterval;
+        const g0 = k / g;
+        if (g0 >= n_groups or n_groups - g0 < size - 1) return error.DistSplitOffInterval;
+        pinned_g0 = g0;
+    }
+
+    if (n_groups > max_balanced_layers) return chooseSplits(layers, interval, avail, first_cut, out);
+
+    // Prefix sum of compute weight over atomic layer groups 0..n_groups.
+    var pref: [max_balanced_layers + 1]f64 = undefined;
+    pref[0] = 0;
+    for (0..n_groups) |u| {
+        const l0 = @as(u32, @intCast(u)) * g;
+        const l1 = @min(l0 + g, layers);
+        var w: f64 = 0;
+        if (profile.layer_weights.len > 0) {
+            for (l0..l1) |li| w += profile.layer_weights[li];
+        } else {
+            w = @floatFromInt(l1 - l0);
+        }
+        pref[u + 1] = pref[u] + w;
+    }
+
+    var caps: [max_ranks]u32 = @splat(n_groups);
+    computeGroupCaps(n_groups, layers, avail, profile, pinned_g0, &caps);
+
+    const inf = std.math.inf(f64);
+    var dp_max: [max_ranks][max_balanced_layers + 1]f64 = undefined;
+    var dp_sq: [max_ranks][max_balanced_layers + 1]f64 = undefined;
+    var parent: [max_ranks][max_balanced_layers + 1]u16 = undefined;
+    for (0..size) |r| {
+        for (0..n_groups + 1) |j| {
+            dp_max[r][j] = inf;
+            dp_sq[r][j] = inf;
+            parent[r][j] = 0;
+        }
+    }
+
+    // Rank 0 base case.
+    if (pinned_g0) |g0| {
+        const c0 = profile.rank0_overhead + pref[g0];
+        dp_max[0][g0] = c0;
+        dp_sq[0][g0] = c0 * c0;
+    } else {
+        const max_j0 = @min(caps[0], n_groups - (size - 1));
+        for (1..max_j0 + 1) |j| {
+            const c0 = profile.rank0_overhead + pref[j];
+            dp_max[0][j] = c0;
+            dp_sq[0][j] = c0 * c0;
+        }
+    }
+
+    // Ranks 1..size-1 transitions: minimize max stage cost, tie-break by smaller sum of squares.
+    for (1..size) |r| {
+        const min_j = r + 1;
+        const max_j = n_groups - (size - 1 - r);
+        for (min_j..max_j + 1) |j| {
+            const lo_i: usize = @max(r, j -| caps[r]);
+            for (lo_i..j) |i| {
+                const prev_max = dp_max[r - 1][i];
+                if (std.math.isInf(prev_max)) continue;
+                const stage = pref[j] - pref[i];
+                const cand_max = @max(prev_max, stage);
+                const cand_sq = dp_sq[r - 1][i] + stage * stage;
+                const eps = 1e-9;
+                const better = (cand_max + eps < dp_max[r][j]) or
+                    (@abs(cand_max - dp_max[r][j]) <= eps and cand_sq + eps < dp_sq[r][j]);
+                if (better) {
+                    dp_max[r][j] = cand_max;
+                    dp_sq[r][j] = cand_sq;
+                    parent[r][j] = @intCast(i);
+                }
+            }
+        }
+    }
+
+    if (std.math.isInf(dp_max[size - 1][n_groups])) {
+        return chooseSplits(layers, interval, avail, first_cut, out);
+    }
+
+    var ends: [max_ranks]u32 = undefined;
+    var cur_j: u32 = n_groups;
+    var r_idx: usize = size;
+    while (r_idx > 0) {
+        r_idx -= 1;
+        ends[r_idx] = cur_j;
+        cur_j = parent[r_idx][cur_j];
+    }
+
+    var start_l: u32 = 0;
+    for (0..size) |r| {
+        const end_l = if (r + 1 == size) layers else @min(ends[r] *| g, layers);
+        if (end_l <= start_l) return error.DistSplitOffInterval;
+        out[r] = .{ .start = start_l, .end = end_l, .total = layers };
+        start_l = end_l;
+    }
+    return out[0..size];
+}
+
+/// Validates a plugin's `DistHooks.plan` advisory against `layers`, `interval`, and host memory headroom.
+fn pluginAdvisorySplits(
+    config: *const model_mod.ModelConfig,
+    avail: []const u64,
+    profile: SplitProfile,
+    out: *[max_ranks]LayerSpan,
+) ?[]const LayerSpan {
+    const binding = config.plugin orelse return null;
+    const dist = plugin_config.tableDist(binding.table) orelse return null;
+    const size: u32 = @intCast(avail.len);
+    const layers = config.num_hidden_layers;
+    var raw: [max_ranks]abi.LayerSpan = undefined;
+    const got = dist.plan(&binding.parsed, size, &raw, size);
+    if (got != size) return null;
+    var cur: u32 = 0;
+    for (0..size) |r| {
+        if (raw[r].count == 0 or raw[r].first != cur) return null;
+        if (r > 0 and config.full_attention_interval > 0 and cur % config.full_attention_interval != 0) return null;
+        const end = cur +| raw[r].count;
+        if (end > layers) return null;
+        if (profile.layer_mem_mib > 0) {
+            const need = @as(f64, @floatFromInt(raw[r].count)) * profile.layer_mem_mib + (if (r == 0) profile.rank0_mem_overhead_mib else 0.0);
+            if (need > @as(f64, @floatFromInt(avail[r])) * 0.90) return null;
+        }
+        out[r] = .{ .start = cur, .end = end, .total = layers };
+        cur = end;
+    }
+    if (cur != layers) return null;
+    return out[0..size];
+}
+
+/// Chooses pipeline spans for `config` across `avail`: uses a memory-feasible plugin advisory when offered,
+/// else time-balanced minimax cuts (`chooseBalancedSplits`), falling back to memory-proportional `chooseSplits`
+/// when `config` carries no model geometry.
+pub fn chooseSplitsForConfig(
+    config: *const model_mod.ModelConfig,
+    avail: []const u64,
+    first_cut: ?u32,
+    out: *[max_ranks]LayerSpan,
+) ![]const LayerSpan {
+    if (avail.len < 2 or avail.len > max_ranks) return error.InvalidArgs;
+    var wbuf: [max_balanced_layers]f64 = undefined;
+    const profile = splitProfileFor(config, &wbuf);
+    if (first_cut == null) if (pluginAdvisorySplits(config, avail, profile, out)) |adv| return adv;
+    return chooseBalancedSplits(config.num_hidden_layers, config.full_attention_interval, avail, first_cut, profile, out);
+}
+
 /// One worker as rank 0 knows it: its hello, its host name and what its load left resident (its READY message).
 const Remote = struct {
     hello: Hello = .{ .avail_mib = 0, .total_mib = 0 },
@@ -893,6 +1253,8 @@ pub const Peer = struct {
     link_bytes_per_us: f64 = 0,
     /// `link` as the rows job talks over it (`rowsPair`).
     split_link: wire.Link = undefined,
+    /// Active pipelined prefill session (`beginPrefillPipeline` .. `endPrefillPipeline`/`abortPrefillPipeline`).
+    pipe: ?PipeSession = null,
 
     /// A pair's worker (rank 1).
     fn worker(self: *const Peer) *const Remote {
@@ -903,10 +1265,48 @@ pub const Peer = struct {
         return self.worker().name();
     }
 
+    /// Arms a FIFO rendezvous pipelined prefill session; lazily broadcasts `OP_PIPE_PREFILL` on the first `hop`.
+    pub fn beginPrefillPipeline(self: *Peer) void {
+        self.pipe = .{};
+    }
+
+    /// Marks the next `hop` in an active pipelined prefill session to return the final-stage hidden tensor from rank N-1.
+    pub fn pipeReturnNext(self: *Peer) void {
+        if (self.pipe) |*ps| ps.return_next = true;
+    }
+
+    /// Ends an active pipelined prefill session cleanly: drains any pending returns, sends `OP_PIPE_END` down the ring,
+    /// and waits for `OP_PIPE_ACK` from rank N-1 so every worker is back in its idle loop.
+    pub fn endPrefillPipeline(self: *Peer) !void {
+        var ps = self.pipe orelse return;
+        self.pipe = null;
+        if (!ps.started) return;
+        const transport: LinkPipeTransport = .{ .link = &self.link };
+        try pipeHostEnd(mlx.mlx_array, &ps, self.link.size, transport);
+        log.debug("[dist] pipelined prefill complete: {d} chunks across {d} ranks (pos={d})\n", .{ ps.chunks_sent, self.link.size, self.peer_pos });
+    }
+
+    /// Aborts an active pipelined prefill session: drains any returning tensors, sends the ordered `OP_PIPE_ABORT`
+    /// ("drop slot") marker down the ring so every worker frees partial KV/SSM state and returns to idle, and waits
+    /// for `OP_PIPE_ACK` from rank N-1 before resetting `peer_pos = 0`.
+    pub fn abortPrefillPipeline(self: *Peer) void {
+        var ps = self.pipe orelse return;
+        self.pipe = null;
+        if (!ps.started) return;
+        const transport: LinkPipeTransport = .{ .link = &self.link };
+        pipeHostAbort(mlx.mlx_array, &ps, &self.peer_pos, self.link.size, transport) catch |err| {
+            log.warn("[dist] pipelined prefill abort failed after {d} chunk(s): {s}\n", .{ ps.chunks_sent, @errorName(err) });
+            self.peer_pos = 0;
+            return;
+        };
+        log.info("[dist] pipelined prefill aborted after {d} chunk(s): {d} ranks dropped partial state\n", .{ ps.chunks_sent, self.link.size });
+    }
+
     /// Hands the stream around the pipeline ring (`0 -> 1 -> ... -> size-1 -> 0`) and returns the
-    /// final output stream. Every worker's TCP bell rings before its RDMA hop; rank 1's header + tensor
-    /// are chained async ahead of rank 0's receive from the last rank (`prevRank`).
+    /// final output stream. During an active pipelined prefill session (`beginPrefillPipeline`),
+    /// uses strict per-rank FIFO rendezvous so rank 0 overlaps micro-chunks across all N stages.
     pub fn hop(self: *Peer, h: mlx.mlx_array, offset: usize) !mlx.mlx_array {
+        if (self.pipe != null) return self.pipeHop(h, offset);
         if (!self.ready) try self.awaitReady();
         const sh = mlx.getShape(h);
         log.debug("[dist] hop at {d}: {d}x{d} rows (worker holds {d})\n", .{ offset, sh[0], sh[1], self.peer_pos });
@@ -921,6 +1321,31 @@ pub const Peer = struct {
         self.peer_pos = offset + @as(usize, @intCast(sh[1]));
         self.exchanges += 1;
         return self.recvLike(h);
+    }
+
+    /// One micro-chunk inside an active pipelined prefill session: evaluates `h` before `sendNow`, sends
+    /// `OP_PIPE_CHUNK` + `h` to rank 1, and either returns immediately (cache-only chunk) or completes
+    /// `queuedRecv` from rank N-1 when `return_next` was requested.
+    fn pipeHop(self: *Peer, h: mlx.mlx_array, offset: usize) !mlx.mlx_array {
+        if (!self.ready) try self.awaitReady();
+        const sh = mlx.getShape(h);
+        if (sh.len != 3 or sh[0] <= 0 or sh[1] <= 0 or sh[2] <= 0) return error.DistBadMessage;
+        const shape = [3]c_int{ sh[0], sh[1], sh[2] };
+        const dtype = mlx.mlx_array_dtype(h);
+        const ps = &self.pipe.?;
+        const want_return = ps.return_next;
+        ps.return_next = false;
+        const transport: LinkPipeTransport = .{ .link = &self.link };
+        while (want_return and ps.pending_len >= self.link.size - 1) {
+            const stale = try pipeHostDrainOne(mlx.mlx_array, ps, self.link.size, transport);
+            transport.freePayload(stale);
+        }
+        try pipeHostSubmit(mlx.mlx_array, ps, &self.peer_pos, &self.exchanges, self.link.size, transport, h, shape, dtype, offset, want_return);
+        if (want_return) return pipeHostDrainOne(mlx.mlx_array, ps, self.link.size, transport);
+        var ret = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(ret);
+        try mlx.check(mlx.mlx_array_set(&ret, h));
+        return ret;
     }
 
     /// Tensor mode: one MoE layer's input and router logits to the worker.
@@ -997,6 +1422,245 @@ pub const Peer = struct {
         self.ready = true;
     }
 };
+
+/// Metadata of an in-flight chunk marked `PIPE_CHUNK_RETURN` whose output hidden tensor has not yet returned to rank 0.
+const PendingReturn = struct {
+    shape: [3]c_int,
+    dtype: mlx.mlx_dtype,
+    offset: usize,
+};
+
+/// Rank 0's FIFO rendezvous state during one pipelined prefill session.
+pub const PipeSession = struct {
+    started: bool = false,
+    batch: c_int = 0,
+    hidden: c_int = 0,
+    dtype: mlx.mlx_dtype = .bfloat16,
+    return_next: bool = false,
+    pending: [max_ranks]PendingReturn = undefined,
+    pending_head: usize = 0,
+    pending_len: usize = 0,
+    chunks_sent: u32 = 0,
+
+    fn pushPending(self: *PipeSession, item: PendingReturn) void {
+        std.debug.assert(self.pending_len < max_ranks);
+        self.pending[(self.pending_head + self.pending_len) % max_ranks] = item;
+        self.pending_len += 1;
+    }
+
+    fn popPending(self: *PipeSession) PendingReturn {
+        std.debug.assert(self.pending_len > 0);
+        const item = self.pending[self.pending_head];
+        self.pending_head = (self.pending_head + 1) % max_ranks;
+        self.pending_len -= 1;
+        return item;
+    }
+};
+
+/// Real JACCL RDMA transport for `pipeHost*` and `pipeWorkerLoop`.
+const LinkPipeTransport = struct {
+    link: *const Link,
+
+    fn sendControl(self: LinkPipeTransport, m: Msg, dst: u32) !void {
+        return sendMsg(self.link, m, dst);
+    }
+    fn sendRing(self: LinkPipeTransport, m: Msg, dst: u32) !void {
+        return sendRingMsg(self.link, m, dst);
+    }
+    fn recvRing(self: LinkPipeTransport, src: u32) !Msg {
+        return recvRingMsg(self.link, src);
+    }
+    fn evalPayload(_: LinkPipeTransport, x: mlx.mlx_array) !void {
+        return evalOne(x);
+    }
+    fn sendPayload(self: LinkPipeTransport, x: mlx.mlx_array, dst: u32) !void {
+        return sendNow(self.link, x, dst);
+    }
+    fn recvPayload(self: LinkPipeTransport, shape: [3]c_int, dtype: mlx.mlx_dtype, src: u32) !mlx.mlx_array {
+        return queuedRecv(self.link, &shape, dtype, src);
+    }
+    fn freePayload(_: LinkPipeTransport, x: mlx.mlx_array) void {
+        _ = mlx.mlx_array_free(x);
+    }
+};
+
+/// Submits one micro-chunk from rank 0 into the FIFO pipeline ring. Evaluates `payload` before `sendNow`
+/// and broadcasts `OP_PIPE_PREFILL` lazily on chunk 0. When `return_hidden` is true, caller must keep
+/// `session.pending_len < size - 1` (by draining the oldest returning chunk first) so the ring cannot deadlock.
+fn pipeHostSubmit(
+    comptime Payload: type,
+    session: *PipeSession,
+    peer_pos: *usize,
+    exchanges: *u64,
+    size: u32,
+    transport: anytype,
+    payload: Payload,
+    shape: [3]c_int,
+    dtype: mlx.mlx_dtype,
+    offset: usize,
+    return_hidden: bool,
+) !void {
+    if (shape[0] <= 0 or shape[1] <= 0 or shape[2] <= 0) return error.DistBadMessage;
+    if (offset != 0 and offset != peer_pos.*) {
+        log.err("[dist] pipelined forward at {d} but the worker holds {d} tokens: its caches cannot follow this reuse\n", .{ offset, peer_pos.* });
+        return error.DistPeerDiverged;
+    }
+    if (return_hidden and session.pending_len >= size - 1) return error.DistBadMessage;
+    try transport.evalPayload(payload);
+    if (!session.started) {
+        const open_hdr: Msg = .{
+            OP_PIPE_PREFILL,
+            shape[0],
+            shape[2],
+            @backingInt(dtype),
+            @intCast(offset & 0x7fffffff),
+            @intCast(offset >> 31),
+            0,
+            0,
+        };
+        for (1..size) |k| try transport.sendControl(open_hdr, @intCast(k));
+        session.started = true;
+        session.batch = shape[0];
+        session.hidden = shape[2];
+        session.dtype = dtype;
+    } else if (shape[0] != session.batch or shape[2] != session.hidden or dtype != session.dtype) {
+        return error.DistBadMessage;
+    }
+    const flags: i32 = if (return_hidden) PIPE_CHUNK_RETURN else 0;
+    const chunk_hdr: Msg = .{
+        OP_PIPE_CHUNK,
+        shape[1],
+        @intCast(offset & 0x7fffffff),
+        @intCast(offset >> 31),
+        flags,
+        0,
+        0,
+        0,
+    };
+    const next = ringNext(0, size);
+    try transport.sendRing(chunk_hdr, next);
+    try transport.sendPayload(payload, next);
+    peer_pos.* = offset + @as(usize, @intCast(shape[1]));
+    exchanges.* += 1;
+    session.chunks_sent += 1;
+    if (return_hidden) session.pushPending(.{ .shape = shape, .dtype = dtype, .offset = offset });
+}
+
+/// Drains the oldest in-flight returning chunk from rank `size - 1` in strict FIFO order.
+fn pipeHostDrainOne(comptime Payload: type, session: *PipeSession, size: u32, transport: anytype) !Payload {
+    const item = session.popPending();
+    return transport.recvPayload(item.shape, item.dtype, ringPrev(0, size));
+}
+
+/// Closes a pipelined prefill session cleanly and waits for rank `size - 1`'s `OP_PIPE_ACK`.
+fn pipeHostEnd(comptime Payload: type, session: *PipeSession, size: u32, transport: anytype) !void {
+    if (!session.started) return;
+    while (session.pending_len > 0) {
+        const p = try pipeHostDrainOne(Payload, session, size, transport);
+        transport.freePayload(p);
+    }
+    try transport.sendRing(.{ OP_PIPE_END, 0, 0, 0, 0, 0, 0, 0 }, ringNext(0, size));
+    const ack = try transport.recvRing(ringPrev(0, size));
+    if (ack[0] != OP_PIPE_ACK or ack[1] != OP_PIPE_END) return error.DistBadMessage;
+}
+
+/// Aborts an active pipelined prefill session: drains any returning tensors so rank `size - 1` cannot block
+/// in `sendPayload`, sends `OP_PIPE_ABORT` around the ring, and awaits `OP_PIPE_ACK` before clearing `peer_pos`.
+fn pipeHostAbort(comptime Payload: type, session: *PipeSession, peer_pos: *usize, size: u32, transport: anytype) !void {
+    if (!session.started) return;
+    while (session.pending_len > 0) {
+        const p = try pipeHostDrainOne(Payload, session, size, transport);
+        transport.freePayload(p);
+    }
+    try transport.sendRing(.{ OP_PIPE_ABORT, 0, 0, 0, 0, 0, 0, 0 }, ringNext(0, size));
+    const ack = try transport.recvRing(ringPrev(0, size));
+    if (ack[0] != OP_PIPE_ACK or ack[1] != OP_PIPE_ABORT) return error.DistBadMessage;
+    peer_pos.* = 0;
+}
+
+/// Worker-side FIFO rendezvous loop shared by `servePluginPipeline`, `servePlan`, and ring unit tests:
+/// strictly executes `recv(k) -> compute(k) -> send(k)` and handles in-band `OP_PIPE_END` and `OP_PIPE_ABORT`.
+fn pipeWorkerLoop(
+    rank: u32,
+    size: u32,
+    batch: c_int,
+    hidden: c_int,
+    dtype: mlx.mlx_dtype,
+    start_offset: usize,
+    transport: anytype,
+    stage: anytype,
+) !u64 {
+    if (batch <= 0 or hidden <= 0 or rank == 0 or rank >= size) return error.DistBadMessage;
+    try stage.begin(start_offset);
+    const prev = ringPrev(rank, size);
+    const next = ringNext(rank, size);
+    var chunks: u64 = 0;
+    while (true) {
+        const cmd = try transport.recvRing(prev);
+        switch (cmd[0]) {
+            OP_PIPE_CHUNK => {
+                if (cmd[1] <= 0 or cmd[2] < 0 or cmd[3] < 0) return error.DistBadMessage;
+                const rows: u32 = @intCast(cmd[1]);
+                const offset: usize = @as(usize, @intCast(cmd[2])) | (@as(usize, @intCast(cmd[3])) << 31);
+                if (offset != stage.offset()) {
+                    log.err("[dist] worker rank {d}: pipelined chunk at {d} but holds {d} tokens\n", .{ rank, offset, stage.offset() });
+                    return error.DistPeerDiverged;
+                }
+                const shape = [3]c_int{ batch, cmd[1], hidden };
+                const h_in = try transport.recvPayload(shape, dtype, prev);
+                defer transport.freePayload(h_in);
+                const h_out = try stage.forward(h_in, offset, rows);
+                defer transport.freePayload(h_out);
+                if (rank + 1 < size) {
+                    try transport.sendRing(cmd, next);
+                    try transport.sendPayload(h_out, next);
+                } else if ((cmd[4] & PIPE_CHUNK_RETURN) != 0) {
+                    try transport.sendPayload(h_out, 0);
+                }
+                stage.afterChunk(rows);
+                chunks += 1;
+            },
+            OP_PIPE_END => {
+                if (rank + 1 < size) {
+                    try transport.sendRing(cmd, next);
+                } else {
+                    try transport.sendRing(.{ OP_PIPE_ACK, OP_PIPE_END, 0, 0, 0, 0, 0, 0 }, 0);
+                }
+                break;
+            },
+            OP_PIPE_ABORT => {
+                try stage.dropSlot();
+                if (rank + 1 < size) {
+                    try transport.sendRing(cmd, next);
+                } else {
+                    try transport.sendRing(.{ OP_PIPE_ACK, OP_PIPE_ABORT, 0, 0, 0, 0, 0, 0 }, 0);
+                }
+                break;
+            },
+            else => return error.DistBadMessage,
+        }
+    }
+    return chunks;
+}
+
+/// Evaluates `out` alongside initialized KV and SSM entries so a worker's hidden state is complete before `sendNow`
+/// and rank N-1's cache-only chunks materialize and free their activation graphs per micro-chunk.
+fn evalWorkerChunk(out: mlx.mlx_array, cache: *const KVCache, ssm_entries: ?[]const SSMCacheEntry) !void {
+    const eval_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(eval_vec);
+    _ = mlx.mlx_vector_array_append_value(eval_vec, out);
+    for (cache.entries) |*entry| {
+        if (!entry.initialized) continue;
+        _ = mlx.mlx_vector_array_append_value(eval_vec, entry.keys);
+        _ = mlx.mlx_vector_array_append_value(eval_vec, entry.values);
+    }
+    if (ssm_entries) |entries| for (entries) |*e| {
+        if (!e.initialized) continue;
+        if (e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, e.conv_state);
+        if (e.ssm_state.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, e.ssm_state);
+    };
+    try mlx.check(mlx.mlx_eval(eval_vec));
+}
 
 /// A receive completed on the host before anything reads it. A lazy one lets a GPU command
 /// buffer wait on it, and MLX signals a buffer's events only when the whole buffer ends: the
@@ -1231,6 +1895,7 @@ pub fn release() void {
     p.shard = null;
     p.spans = @splat(.{ .start = 0, .end = 0, .total = 0 });
     p.peer_pos = 0;
+    p.pipe = null;
     const released = releaseEach(p.link.size, LinkRelease{ .link = &p.link });
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
 }
@@ -1290,7 +1955,7 @@ pub fn pipelineHostSpanForRanks(g: Group, config: *const model_mod.ModelConfig, 
     if (n == 0 or avail.len < 2 or avail.len > max_ranks or avail.len != g.size) return null;
     for (avail[1..]) |m| if (m == 0) return null;
     var spans_buf: [max_ranks]LayerSpan = undefined;
-    const spans = chooseSplits(n, config.full_attention_interval, avail, g.split, &spans_buf) catch return null;
+    const spans = chooseSplitsForConfig(config, avail, g.split, &spans_buf) catch return null;
     return spans[0];
 }
 
@@ -1368,7 +2033,7 @@ pub fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: u64,
         .pipeline => blk: {
             if (!supportsPipeline(config)) return whole;
             var spans_buf: [max_ranks]LayerSpan = undefined;
-            const spans = chooseSplits(@intCast(n), config.full_attention_interval, avail, g.split, &spans_buf) catch return whole;
+            const spans = chooseSplitsForConfig(config, avail, g.split, &spans_buf) catch return whole;
             break :blk @intCast(@as(u128, whole) * spans[0].len() / n);
         },
     };
@@ -1561,7 +2226,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
                 }
                 avail[r] = @intCast(self.remotes[r].hello.avail_mib);
             }
-            const spans = try chooseSplits(n, config.full_attention_interval, avail[0..self.link.size], self.split, &self.spans);
+            const spans = try chooseSplitsForConfig(config, avail[0..self.link.size], self.split, &self.spans);
             self.span = spans[0];
             for (0..self.link.size) |r| {
                 if (r == 0) {
@@ -2452,6 +3117,61 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
                 forwards += 1;
                 if (m[1] * m[2] > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: forward {d}: {d}x{d} rows, now at {d} tokens\n", .{ link.rank, forwards, m[1], m[2], xfm.off });
             },
+            OP_PIPE_PREFILL => {
+                if (m[1] <= 0 or m[2] <= 0 or m[4] < 0 or m[5] < 0) return error.DistBadMessage;
+                const dtype = std.enums.fromInt(mlx.mlx_dtype, m[3]) orelse return error.DistBadMessage;
+                const start_offset: usize = @as(usize, @intCast(m[4])) | (@as(usize, @intCast(m[5])) << 31);
+                const Qwen4Stage = struct {
+                    xfm: *Loaded,
+                    ctx: *ForwardCtx,
+                    dtype: mlx.mlx_dtype,
+
+                    fn begin(st: *@This(), off0: usize) !void {
+                        if (off0 == 0) {
+                            try st.xfm.reset();
+                        } else if (off0 != st.xfm.off) {
+                            log.err("[dist] pipelined prefill at {d} but this worker holds {d} tokens\n", .{ off0, st.xfm.off });
+                            return error.DistPeerDiverged;
+                        }
+                    }
+                    fn offset(st: *const @This()) usize {
+                        return st.xfm.off;
+                    }
+                    fn forward(st: *@This(), h: mlx.mlx_array, _: usize, _: u32) !mlx.mlx_array {
+                        const raw = try st.xfm.t.forwardQwen4Stream(st.ctx, h);
+                        if (!std.mem.eql(c_int, mlx.getShape(raw), mlx.getShape(h))) {
+                            _ = mlx.mlx_array_free(raw);
+                            return error.DistBadMessage;
+                        }
+                        var out = raw;
+                        if (mlx.mlx_array_dtype(raw) != st.dtype) {
+                            var cast = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(cast);
+                            mlx.check(mlx.mlx_astype(&cast, raw, st.dtype, st.xfm.t.s)) catch |err| {
+                                _ = mlx.mlx_array_free(raw);
+                                return err;
+                            };
+                            _ = mlx.mlx_array_free(raw);
+                            out = cast;
+                        }
+                        errdefer _ = mlx.mlx_array_free(out);
+                        try evalWorkerChunk(out, &st.xfm.cache, st.xfm.entries);
+                        return out;
+                    }
+                    fn afterChunk(_: *@This(), _: u32) void {
+                        _ = mlx.mlx_clear_cache();
+                    }
+                    fn dropSlot(st: *@This()) !void {
+                        try st.xfm.reset();
+                        _ = mlx.mlx_clear_cache();
+                    }
+                };
+                var stage: Qwen4Stage = .{ .xfm = &xfm, .ctx = &ctx, .dtype = dtype };
+                const transport: LinkPipeTransport = .{ .link = link };
+                const chunks = try pipeWorkerLoop(link.rank, link.size, m[1], m[2], dtype, start_offset, transport, &stage);
+                forwards += chunks;
+                log.info("[dist] worker rank {d}: pipelined prefill finished ({d} chunks, now at {d} tokens)\n", .{ link.rank, chunks, xfm.off });
+            },
             OP_MOE => {
                 const x = try queuedRecv(link, &.{ m[1], m[2], m[3] }, @fromBackingInt(@intCast(m[5])), 0);
                 defer _ = mlx.mlx_array_free(x);
@@ -2533,6 +3253,80 @@ fn servePluginPipeline(io: std.Io, allocator: std.mem.Allocator, link: *const Li
     try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, 0, 0 }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, layers {d}..{d})\n", .{ link.rank, active >> 20, pl.span.start, pl.span.end });
 
+    const resetState = struct {
+        fn run(x: anytype, layers: u32, cur_off: *usize) !void {
+            try x.cache.reinit(layers, x.cache.config);
+            if (x.ssm_entries) |entries| for (entries) |*e| {
+                Loaded.freeEntry(e);
+                e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+            };
+            cur_off.* = 0;
+        }
+    }.run;
+    const runStage = struct {
+        fn run(
+            x: anytype,
+            cfg: *const model_mod.ModelConfig,
+            bnd: anytype,
+            d: *const abi.DistHooks,
+            rank: u32,
+            h: mlx.mlx_array,
+            offset: usize,
+            rows: u32,
+            dtype: mlx.mlx_dtype,
+            stream: mlx.mlx_stream,
+        ) !mlx.mlx_array {
+            const pos_u32 = std.math.cast(u32, offset) orelse return error.DistBadMessage;
+            var slot: cache_ops.Slot = .{ .kv = &x.cache, .ssm = x.ssm_entries orelse &.{} };
+            const handles = [_]abi.Handle{slot.handle()};
+            const slot_ids = [_]u32{0};
+            const pos = [_]u32{pos_u32};
+            const f: abi.Forward = .{
+                .mode = if (rows == 1) .decode else .prefill,
+                .logits = .none,
+                .want_hidden = true,
+                .rows = rows,
+                .tokens = .{},
+                .slots = .of(&slot_ids),
+                .positions = .of(&pos),
+                .caches = .of(&handles),
+                .cache_ops = &cache_ops.ops,
+                .embeds = .{ .ctx = h.ctx },
+                .eval_every = plugin_driver.evalEvery(cfg, bnd.positions, rows, offset + rows, x.cache.config.scheme != .off),
+            };
+            var out: abi.ForwardOut = .{};
+            const v = d.serve(bnd.model, &f, &out);
+            if (!v.isOk()) {
+                if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+                if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+                if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+                log.err("[dist] worker rank {d}: dist.serve failed: {s}\n", .{ rank, v.why.slice() });
+                return error.PluginForwardFailed;
+            }
+            if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+            if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+            if (out.hidden.ctx == null) {
+                log.err("[dist] worker rank {d}: dist.serve returned no hidden rows\n", .{rank});
+                return error.PluginForwardFailed;
+            }
+            const raw: mlx.mlx_array = .{ .ctx = out.hidden.ctx };
+            // The next rank receives the exact byte count sent: JACCL sizes its buffers from the byte count.
+            if (!std.mem.eql(c_int, mlx.getShape(raw), mlx.getShape(h))) {
+                _ = mlx.mlx_array_free(raw);
+                return error.DistBadMessage;
+            }
+            if (mlx.mlx_array_dtype(raw) == dtype) return raw;
+            var cast = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(cast);
+            mlx.check(mlx.mlx_astype(&cast, raw, dtype, stream)) catch |err| {
+                _ = mlx.mlx_array_free(raw);
+                return err;
+            };
+            _ = mlx.mlx_array_free(raw);
+            return cast;
+        }
+    }.run;
+
     var off: usize = 0;
     var forwards: u64 = 0;
     while (true) {
@@ -2543,15 +3337,9 @@ fn servePluginPipeline(io: std.Io, allocator: std.mem.Allocator, link: *const Li
             OP_FORWARD => {
                 if (m[1] != 1 or m[2] <= 0 or m[3] < 0 or m[4] < 0 or m[5] <= 0) return error.DistBadMessage;
                 const offset: usize = @as(usize, @intCast(m[3])) | (@as(usize, @intCast(m[4])) << 31);
-                const pos_u32 = std.math.cast(u32, offset) orelse return error.DistBadMessage;
                 const dtype = std.enums.fromInt(mlx.mlx_dtype, m[6]) orelse return error.DistBadMessage;
                 if (offset == 0) {
-                    try xfm.cache.reinit(cache_layers, xfm.cache.config);
-                    if (xfm.ssm_entries) |entries| for (entries) |*e| {
-                        Loaded.freeEntry(e);
-                        e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
-                    };
-                    off = 0;
+                    try resetState(&xfm, cache_layers, &off);
                 } else if (offset != off) {
                     log.err("[dist] forward at {d} but this worker holds {d} tokens\n", .{ offset, off });
                     return error.DistPeerDiverged;
@@ -2560,59 +3348,71 @@ fn servePluginPipeline(io: std.Io, allocator: std.mem.Allocator, link: *const Li
                 const shape = [_]c_int{ m[1], m[2], m[5] };
                 const h = try queuedRecv(link, &shape, dtype, link.prevRank());
                 defer _ = mlx.mlx_array_free(h);
-
-                var slot: cache_ops.Slot = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} };
-                const handles = [_]abi.Handle{slot.handle()};
-                const slot_ids = [_]u32{0};
-                const pos = [_]u32{pos_u32};
-                const f: abi.Forward = .{
-                    .mode = if (rows == 1) .decode else .prefill,
-                    .logits = .none,
-                    .want_hidden = true,
-                    .rows = rows,
-                    .tokens = .{},
-                    .slots = .of(&slot_ids),
-                    .positions = .of(&pos),
-                    .caches = .of(&handles),
-                    .cache_ops = &cache_ops.ops,
-                    .embeds = .{ .ctx = h.ctx },
-                    .eval_every = plugin_driver.evalEvery(config, bound.positions, rows, offset + rows, xfm.cache.config.scheme != .off),
-                };
-                var out: abi.ForwardOut = .{};
-                const v = dist.serve(bound.model, &f, &out);
-                if (!v.isOk()) {
-                    if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-                    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
-                    if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
-                    log.err("[dist] worker rank {d}: dist.serve failed: {s}\n", .{ link.rank, v.why.slice() });
-                    return error.PluginForwardFailed;
-                }
-                if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-                if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
-                if (out.hidden.ctx == null) {
-                    log.err("[dist] worker rank {d}: dist.serve returned no hidden rows\n", .{link.rank});
-                    return error.PluginForwardFailed;
-                }
-                const raw: mlx.mlx_array = .{ .ctx = out.hidden.ctx };
-                defer _ = mlx.mlx_array_free(raw);
-                // The next rank receives the exact byte count sent: JACCL sizes its buffers from the byte count.
-                if (!std.mem.eql(c_int, mlx.getShape(raw), mlx.getShape(h))) return error.DistBadMessage;
-                var wire_out = raw;
-                defer if (wire_out.ctx != raw.ctx) {
-                    _ = mlx.mlx_array_free(wire_out);
-                };
-                if (mlx.mlx_array_dtype(raw) != dtype) {
-                    var cast = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(cast);
-                    try mlx.check(mlx.mlx_astype(&cast, raw, dtype, s));
-                    wire_out = cast;
-                }
+                const wire_out = try runStage(&xfm, config, bound, dist, link.rank, h, offset, rows, dtype, s);
+                defer _ = mlx.mlx_array_free(wire_out);
                 const sent = try link.send(wire_out, link.nextRank());
                 defer _ = mlx.mlx_array_free(sent);
                 try evalOne(sent);
                 off += rows;
                 forwards += 1;
                 if (m[1] * m[2] > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: forward {d}: {d}x{d} rows, now at {d} tokens\n", .{ link.rank, forwards, m[1], m[2], off });
+            },
+            OP_PIPE_PREFILL => {
+                if (m[1] != 1 or m[2] <= 0 or m[4] < 0 or m[5] < 0) return error.DistBadMessage;
+                const dtype = std.enums.fromInt(mlx.mlx_dtype, m[3]) orelse return error.DistBadMessage;
+                const start_offset: usize = @as(usize, @intCast(m[4])) | (@as(usize, @intCast(m[5])) << 31);
+                const PluginStage = struct {
+                    xfm: *@TypeOf(xfm),
+                    config: *const model_mod.ModelConfig,
+                    bound: @TypeOf(bound),
+                    dist: *const abi.DistHooks,
+                    rank: u32,
+                    cache_layers: u32,
+                    off: *usize,
+                    dtype: mlx.mlx_dtype,
+                    stream: mlx.mlx_stream,
+
+                    fn begin(st: *@This(), off0: usize) !void {
+                        if (off0 == 0) {
+                            try resetState(st.xfm, st.cache_layers, st.off);
+                        } else if (off0 != st.off.*) {
+                            log.err("[dist] worker rank {d}: pipelined prefill at {d} but holds {d} tokens\n", .{ st.rank, off0, st.off.* });
+                            return error.DistPeerDiverged;
+                        }
+                    }
+                    fn offset(st: *const @This()) usize {
+                        return st.off.*;
+                    }
+                    fn forward(st: *@This(), h: mlx.mlx_array, off_now: usize, rows: u32) !mlx.mlx_array {
+                        const wire_out = try runStage(st.xfm, st.config, st.bound, st.dist, st.rank, h, off_now, rows, st.dtype, st.stream);
+                        errdefer _ = mlx.mlx_array_free(wire_out);
+                        try evalWorkerChunk(wire_out, &st.xfm.cache, st.xfm.ssm_entries);
+                        return wire_out;
+                    }
+                    fn afterChunk(st: *@This(), rows: u32) void {
+                        st.off.* += rows;
+                        _ = mlx.mlx_clear_cache();
+                    }
+                    fn dropSlot(st: *@This()) !void {
+                        try resetState(st.xfm, st.cache_layers, st.off);
+                        _ = mlx.mlx_clear_cache();
+                    }
+                };
+                var stage: PluginStage = .{
+                    .xfm = &xfm,
+                    .config = config,
+                    .bound = bound,
+                    .dist = dist,
+                    .rank = link.rank,
+                    .cache_layers = cache_layers,
+                    .off = &off,
+                    .dtype = dtype,
+                    .stream = s,
+                };
+                const transport: LinkPipeTransport = .{ .link = link };
+                const chunks = try pipeWorkerLoop(link.rank, link.size, m[1], m[2], dtype, start_offset, transport, &stage);
+                forwards += chunks;
+                log.info("[dist] worker rank {d}: pipelined prefill finished ({d} chunks, now at {d} tokens)\n", .{ link.rank, chunks, off });
             },
             else => return error.DistBadMessage,
         }
@@ -4045,15 +4845,24 @@ test "dist N-rank: groupFits, hostShare, and /props scale across 2, 4, 8 pipelin
     const g2: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/Q", .split = null, .size = 2 };
     const g4: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/Q", .split = null, .size = 4 };
     const g8: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/Q", .split = null, .size = 8 };
+    var sb: [max_ranks]LayerSpan = undefined;
     try std.testing.expectEqual(@as(u64, 24 * gib), shareForRanks(g2, &q, whole, &.{ 64_000, 64_000 }));
     try std.testing.expectEqual(@as(u64, 12 * gib), shareForRanks(g4, &q, whole, &.{ 64_000, 64_000, 64_000, 64_000 }));
-    // 48 layers with interval 4 = 12 groups across 8 equal ranks: ranks 0..3 hold 2 groups (8 layers), ranks 4..7 hold 1 (4 layers).
-    try std.testing.expectEqual(@as(u64, 8 * gib), shareForRanks(g8, &q, whole, &.{ 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000 }));
+    // 48 layers with interval 4 = 12 groups across 8 equal ranks: rank 0 carries embed+lm_head overhead so it takes 1 group (4 layers).
+    try std.testing.expectEqual(@as(u64, 4 * gib), shareForRanks(g8, &q, whole, &.{ 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000 }));
     const u: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .num_hidden_layers = 64, .full_attention_interval = 0 };
-    try std.testing.expectEqual(@as(u64, 32 * gib), shareForRanks(g2, &u, 64 * gib, &.{ 64_000, 64_000 }));
-    try std.testing.expectEqual(@as(u64, 16 * gib), shareForRanks(g4, &u, 64 * gib, &.{ 64_000, 64_000, 64_000, 64_000 }));
-    try std.testing.expectEqual(@as(u64, 8 * gib), shareForRanks(g8, &u, 64 * gib, &.{ 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000 }));
-    try std.testing.expectEqual(@as(u64, 20 * gib), shareForRanks(g4, &q, whole, &.{ 256_000, 128_000, 128_000, 64_000 }));
+    for ([_]struct { g: Group, avail: []const u64 }{
+        .{ .g = g2, .avail = &.{ 64_000, 64_000 } },
+        .{ .g = g4, .avail = &.{ 64_000, 64_000, 64_000, 64_000 } },
+        .{ .g = g8, .avail = &.{ 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000 } },
+    }) |tc| {
+        const sp = try chooseSplitsForConfig(&u, tc.avail, null, &sb);
+        // Time-balanced cuts give rank 0 <= equal share to offset embed + lm_head overhead.
+        try std.testing.expect(sp[0].len() <= 64 / tc.g.size);
+        try std.testing.expectEqual(@as(u64, sp[0].len()) * gib, shareForRanks(tc.g, &u, 64 * gib, tc.avail));
+    }
+    const q_het = try chooseSplitsForConfig(&q, &.{ 256_000, 128_000, 128_000, 64_000 }, null, &sb);
+    try std.testing.expectEqual(@as(u64, q_het[0].len()) * gib, shareForRanks(g4, &q, whole, &.{ 256_000, 128_000, 128_000, 64_000 }));
 
     // Any worker with 0 free MiB, an unsupported arch, or mismatched/invalid size falls back to billing whole.
     try std.testing.expectEqual(whole, shareForRanks(g4, &q, whole, &.{ 64_000, 64_000, 64_000, 0 }));
@@ -4298,24 +5107,31 @@ test "dist N-rank: ModelTable.dist plugin supports pipeline across 2, 4, 8 Macs 
     tiny.num_hidden_layers = 7;
     try std.testing.expectError(error.DistSplitOffInterval, groupFits(.pipeline, &tiny, 8));
 
-    // Equal and heterogeneous memory-proportional splits across N = 2, 4, 8 Macs.
+    // Equal and heterogeneous time-balanced splits across N = 2, 4, 8 Macs.
     const gib: u64 = 1 << 30;
     const whole: u64 = 584 * gib;
     const g2: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/Dist64", .split = null, .size = 2 };
     const g4: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/Dist64", .split = null, .size = 4 };
     const g8: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/Dist64", .split = null, .size = 8 };
-    try std.testing.expectEqual(@as(u64, 292 * gib), shareForRanks(g2, &cfg, whole, &.{ 256_000, 256_000 }));
-    try std.testing.expectEqual(@as(u64, 146 * gib), shareForRanks(g4, &cfg, whole, &.{ 256_000, 256_000, 256_000, 256_000 }));
-    try std.testing.expectEqual(@as(u64, 73 * gib), shareForRanks(g8, &cfg, whole, &.{ 256_000, 256_000, 256_000, 256_000, 256_000, 256_000, 256_000, 256_000 }));
-
     var buf: [max_ranks]LayerSpan = undefined;
+    for ([_]struct { g: Group, avail: []const u64 }{
+        .{ .g = g2, .avail = &.{ 256_000, 256_000 } },
+        .{ .g = g4, .avail = &.{ 256_000, 256_000, 256_000, 256_000 } },
+        .{ .g = g8, .avail = &.{ 256_000, 256_000, 256_000, 256_000, 256_000, 256_000, 256_000, 256_000 } },
+    }) |tc| {
+        const sp = try chooseSplitsForConfig(&cfg, tc.avail, null, &buf);
+        try std.testing.expect(sp[0].len() < 64 / tc.g.size);
+        try std.testing.expectEqual(@as(u64, @intCast(@as(u128, whole) * sp[0].len() / 64)), shareForRanks(tc.g, &cfg, whole, tc.avail));
+    }
+
     const het_avail = [_]u64{ 512_000, 256_000, 256_000, 128_000 };
     const het_spans = try chooseSplits(64, 0, &het_avail, null, &buf);
     try std.testing.expectEqual(@as(usize, 4), het_spans.len);
     try std.testing.expectEqual(@as(u32, 0), het_spans[0].start);
     try std.testing.expectEqual(@as(u32, 64), het_spans[3].end);
     try std.testing.expect(het_spans[0].len() > het_spans[1].len() and het_spans[1].len() > het_spans[3].len());
-    try std.testing.expectEqual(@as(u64, @intCast(@as(u128, whole) * het_spans[0].len() / 64)), shareForRanks(g4, &cfg, whole, &het_avail));
+    const bal_het = try chooseSplitsForConfig(&cfg, &het_avail, null, &buf);
+    try std.testing.expectEqual(@as(u64, @intCast(@as(u128, whole) * bal_het[0].len() / 64)), shareForRanks(g4, &cfg, whole, &het_avail));
 
     // Tensor mode is not enabled by DistHooks alone; zero free MiB falls back to billing whole.
     const gt: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .tensor, .model = "/m/Dist64", .split = null, .size = 2 };
@@ -4333,4 +5149,639 @@ test "dist N-rank: ModelTable.dist plugin supports pipeline across 2, 4, 8 Macs 
     table.dist = null;
     try std.testing.expect(!pluginHasDist(&cfg) and !supportsPipeline(&cfg));
     try std.testing.expectEqual(whole, shareForRanks(g4, &cfg, whole, &.{ 256_000, 256_000, 256_000, 256_000 }));
+}
+
+/// Strict buffer-0 blocking rendezvous channel modeling MLX JACCL `send`/`recv` semantics in tests:
+/// `send` blocks until `recv` meets it (and vice versa), with a bounded watchdog timeout so any
+/// protocol ordering bug fails as `error.RendezvousDeadlock` instead of hanging the test suite.
+fn RendezvousChan(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        mu: std.atomic.Mutex = .unlocked,
+        has_val: std.atomic.Value(bool) = .init(false),
+        val: T = undefined,
+        taken: std.atomic.Value(bool) = .init(false),
+
+        fn lock(self: *Self) void {
+            while (!self.mu.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn send(self: *Self, item: T) !void {
+            var waited: u32 = 0;
+            while (self.has_val.load(.acquire)) : (waited += 1) {
+                if (waited >= 5000) return error.RendezvousDeadlock;
+                crt.sleepMs(1);
+            }
+            self.lock();
+            self.val = item;
+            self.taken.store(false, .release);
+            self.has_val.store(true, .release);
+            self.mu.unlock();
+            // Strict buffer-0 rendezvous: sender blocks until receiver consumes the item.
+            waited = 0;
+            while (!self.taken.load(.acquire)) : (waited += 1) {
+                if (waited >= 5000) return error.RendezvousDeadlock;
+                crt.sleepMs(1);
+            }
+        }
+
+        fn recv(self: *Self) !T {
+            var waited: u32 = 0;
+            while (!self.has_val.load(.acquire)) : (waited += 1) {
+                if (waited >= 5000) return error.RendezvousDeadlock;
+                crt.sleepMs(1);
+            }
+            self.lock();
+            const item = self.val;
+            self.has_val.store(false, .release);
+            self.taken.store(true, .release);
+            self.mu.unlock();
+            return item;
+        }
+    };
+}
+
+/// Test payload verifying shape, dtype, eval-before-send invariant, and exact cumulative layer transform.
+const MockPipePayload = struct {
+    rows: c_int,
+    hidden: c_int,
+    dtype: mlx.mlx_dtype,
+    evaluated: bool = false,
+    /// Deterministic running hash/value transformed by each stage's layers and KV state.
+    acc: u64,
+    first_offset: usize,
+};
+
+/// Multi-rank in-memory JACCL ring simulator backed by strict buffer-0 rendezvous channels.
+const MockPipeRing = struct {
+    size: u32,
+    ctrl: [max_ranks]RendezvousChan(Msg) = @splat(.{}),
+    ring_msg: [max_ranks]RendezvousChan(Msg) = @splat(.{}),
+    ring_data: [max_ranks]RendezvousChan(MockPipePayload) = @splat(.{}),
+    control_sent: std.atomic.Value(u32) = .init(0),
+    active_compute: std.atomic.Value(u32) = .init(0),
+    peak_compute: std.atomic.Value(u32) = .init(0),
+    stage_delay_ms: u32 = 0,
+
+    fn endpoint(self: *MockPipeRing, rank: u32) MockPipeEndpoint {
+        return .{ .ring = self, .rank = rank };
+    }
+
+    fn noteComputeEnter(self: *MockPipeRing) void {
+        const now = self.active_compute.fetchAdd(1, .acq_rel) + 1;
+        var prev = self.peak_compute.load(.acquire);
+        while (now > prev) {
+            if (self.peak_compute.cmpxchgWeak(prev, now, .acq_rel, .acquire)) |cur| {
+                prev = cur;
+            } else break;
+        }
+    }
+
+    fn noteComputeExit(self: *MockPipeRing) void {
+        _ = self.active_compute.fetchSub(1, .acq_rel);
+    }
+};
+
+const MockPipeEndpoint = struct {
+    ring: *MockPipeRing,
+    rank: u32,
+
+    fn sendControl(self: MockPipeEndpoint, m: Msg, dst: u32) !void {
+        _ = self.ring.control_sent.fetchAdd(1, .acq_rel);
+        return self.ring.ctrl[dst].send(m);
+    }
+    fn recvControl(self: MockPipeEndpoint) !Msg {
+        return self.ring.ctrl[self.rank].recv();
+    }
+    fn sendRing(self: MockPipeEndpoint, m: Msg, dst: u32) !void {
+        // Channel index is the destination rank for clockwise ring messages (dst == (rank + 1) % size).
+        if (dst != ringNext(self.rank, self.ring.size)) return error.DistBadMessage;
+        return self.ring.ring_msg[dst].send(m);
+    }
+    fn recvRing(self: MockPipeEndpoint, src: u32) !Msg {
+        if (src != ringPrev(self.rank, self.ring.size)) return error.DistBadMessage;
+        return self.ring.ring_msg[self.rank].recv();
+    }
+    fn evalPayload(_: MockPipeEndpoint, p: *MockPipePayload) !void {
+        p.evaluated = true;
+    }
+    fn sendPayload(self: MockPipeEndpoint, p: *MockPipePayload, dst: u32) !void {
+        if (!p.evaluated) return error.UnevaluatedSend;
+        if (dst != ringNext(self.rank, self.ring.size)) return error.DistBadMessage;
+        return self.ring.ring_data[dst].send(p.*);
+    }
+    fn recvPayload(self: MockPipeEndpoint, shape: [3]c_int, dtype: mlx.mlx_dtype, src: u32) !*MockPipePayload {
+        if (src != ringPrev(self.rank, self.ring.size)) return error.DistBadMessage;
+        const got = try self.ring.ring_data[self.rank].recv();
+        if (got.rows != shape[1] or got.hidden != shape[2] or got.dtype != dtype) return error.DistBadMessage;
+        const heap = try std.heap.page_allocator.create(MockPipePayload);
+        heap.* = got;
+        return heap;
+    }
+    fn freePayload(_: MockPipeEndpoint, p: *MockPipePayload) void {
+        std.heap.page_allocator.destroy(p);
+    }
+};
+
+/// Deterministic stage transform over `(acc, kv_state, rank, offset, rows)` used to assert bit-exact parity
+/// between synchronous 1-chunk hops and FIFO rendezvous pipelined prefill.
+fn mockStageTransform(acc: u64, kv_state: *u64, rank: u32, offset: usize, rows: u32) u64 {
+    const mix = acc *% 0x9e3779b97f4a7c15 ^ (@as(u64, rank + 1) *% 0xbf58476d1ce4e5b9) ^ (@as(u64, offset) << 17) ^ rows;
+    kv_state.* = (kv_state.* *% 0x94d049bb133111eb) ^ mix;
+    return mix ^ kv_state.*;
+}
+
+const MockWorkerState = struct {
+    ring: *MockPipeRing,
+    rank: u32,
+    off: usize = 0,
+    kv_state: u64 = 0,
+    drop_count: std.atomic.Value(u32) = .init(0),
+    sessions: std.atomic.Value(u32) = .init(0),
+    err: ?anyerror = null,
+
+    fn run(self: *MockWorkerState) void {
+        self.serve() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn serve(self: *MockWorkerState) !void {
+        const ep = self.ring.endpoint(self.rank);
+        const Stage = struct {
+            w: *MockWorkerState,
+
+            fn begin(st: *@This(), off0: usize) !void {
+                if (off0 == 0) {
+                    st.w.off = 0;
+                    st.w.kv_state = 0;
+                } else if (off0 != st.w.off) {
+                    return error.DistPeerDiverged;
+                }
+            }
+            fn offset(st: *const @This()) usize {
+                return st.w.off;
+            }
+            fn forward(st: *@This(), h_in: *MockPipePayload, off_now: usize, rows: u32) !*MockPipePayload {
+                st.w.ring.noteComputeEnter();
+                defer st.w.ring.noteComputeExit();
+                if (st.w.ring.stage_delay_ms > 0) crt.sleepMs(st.w.ring.stage_delay_ms);
+                const out = try std.heap.page_allocator.create(MockPipePayload);
+                out.* = .{
+                    .rows = h_in.rows,
+                    .hidden = h_in.hidden,
+                    .dtype = h_in.dtype,
+                    .evaluated = true,
+                    .acc = mockStageTransform(h_in.acc, &st.w.kv_state, st.w.rank, off_now, rows),
+                    .first_offset = h_in.first_offset,
+                };
+                return out;
+            }
+            fn afterChunk(st: *@This(), rows: u32) void {
+                st.w.off += rows;
+            }
+            fn dropSlot(st: *@This()) !void {
+                st.w.off = 0;
+                st.w.kv_state = 0;
+                _ = st.w.drop_count.fetchAdd(1, .acq_rel);
+            }
+        };
+
+        while (true) {
+            const m = try ep.recvControl();
+            switch (m[0]) {
+                OP_STOP => break,
+                OP_PIPE_PREFILL => {
+                    const dtype = std.enums.fromInt(mlx.mlx_dtype, m[3]) orelse return error.DistBadMessage;
+                    const start_off: usize = @as(usize, @intCast(m[4])) | (@as(usize, @intCast(m[5])) << 31);
+                    var st: Stage = .{ .w = self };
+                    _ = try pipeWorkerLoop(self.rank, self.ring.size, m[1], m[2], dtype, start_off, ep, &st);
+                    _ = self.sessions.fetchAdd(1, .acq_rel);
+                },
+                OP_FORWARD => {
+                    const off0: usize = @as(usize, @intCast(m[3])) | (@as(usize, @intCast(m[4])) << 31);
+                    if (off0 == 0) {
+                        self.off = 0;
+                        self.kv_state = 0;
+                    } else if (off0 != self.off) {
+                        return error.DistPeerDiverged;
+                    }
+                    const rows: u32 = @intCast(m[2]);
+                    const dtype = std.enums.fromInt(mlx.mlx_dtype, m[6]) orelse return error.DistBadMessage;
+                    const h_in = try ep.recvPayload(.{ m[1], m[2], m[5] }, dtype, ringPrev(self.rank, self.ring.size));
+                    defer ep.freePayload(h_in);
+                    var out: MockPipePayload = .{
+                        .rows = h_in.rows,
+                        .hidden = h_in.hidden,
+                        .dtype = h_in.dtype,
+                        .evaluated = true,
+                        .acc = mockStageTransform(h_in.acc, &self.kv_state, self.rank, off0, rows),
+                        .first_offset = h_in.first_offset,
+                    };
+                    self.off += rows;
+                    try ep.sendPayload(&out, ringNext(self.rank, self.ring.size));
+                },
+                else => return error.DistBadMessage,
+            }
+        }
+    }
+};
+
+fn syncReferenceTransform(size: u32, chunks: []const u32, final_rows: u32) struct { final_acc: u64, decode_acc: u64 } {
+    var kvs: [max_ranks]u64 = @splat(0);
+    var offset: usize = 0;
+    for (chunks) |rows| {
+        var acc: u64 = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + rows);
+        for (1..size) |r| acc = mockStageTransform(acc, &kvs[r], @intCast(r), offset, rows);
+        offset += rows;
+    }
+    var final_acc: u64 = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + final_rows);
+    for (1..size) |r| final_acc = mockStageTransform(final_acc, &kvs[r], @intCast(r), offset, final_rows);
+    offset += final_rows;
+    var decode_acc: u64 = 0xfeedfacecafebeef ^ offset;
+    for (1..size) |r| decode_acc = mockStageTransform(decode_acc, &kvs[r], @intCast(r), offset, 1);
+    return .{ .final_acc = final_acc, .decode_acc = decode_acc };
+}
+
+test "dist N-rank pipeline: FIFO rendezvous prefill matches synchronous hops across N = 2, 3, 4, 8 ranks" {
+    const chunk_sets = [_][]const u32{
+        &.{4},
+        &.{ 3, 5, 2, 6 },
+        &.{ 2, 2, 3, 4, 5, 1, 3, 2 },
+    };
+    for ([_]u32{ 2, 3, 4, 8 }) |size| {
+        var ring: MockPipeRing = .{ .size = size };
+        var workers: [max_ranks]MockWorkerState = undefined;
+        var threads: [max_ranks]std.Thread = undefined;
+        for (1..size) |r| {
+            workers[r] = .{ .ring = &ring, .rank = @intCast(r) };
+            threads[r] = try std.Thread.spawn(.{}, MockWorkerState.run, .{&workers[r]});
+        }
+        const host = ring.endpoint(0);
+
+        for (chunk_sets) |chunks| {
+            const want = syncReferenceTransform(size, chunks, 1);
+            var session: PipeSession = .{};
+            var peer_pos: usize = 0;
+            var exchanges: u64 = 0;
+            var offset: usize = 0;
+            // Cache-only prefill micro-chunks (no return traffic).
+            for (chunks) |rows| {
+                var p: MockPipePayload = .{
+                    .rows = @intCast(rows),
+                    .hidden = 64,
+                    .dtype = .bfloat16,
+                    .acc = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + rows),
+                    .first_offset = offset,
+                };
+                try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &p, .{ 1, @intCast(rows), 64 }, .bfloat16, offset, false);
+                offset += rows;
+            }
+            // Final logits span inside the same pipeline session with PIPE_CHUNK_RETURN.
+            var final_p: MockPipePayload = .{
+                .rows = 1,
+                .hidden = 64,
+                .dtype = .bfloat16,
+                .acc = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + 1),
+                .first_offset = offset,
+            };
+            try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &final_p, .{ 1, 1, 64 }, .bfloat16, offset, true);
+            const got_final = try pipeHostDrainOne(*MockPipePayload, &session, size, host);
+            defer host.freePayload(got_final);
+            try std.testing.expectEqual(want.final_acc, got_final.acc);
+            try pipeHostEnd(*MockPipePayload, &session, size, host);
+            offset += 1;
+            try std.testing.expectEqual(offset, peer_pos);
+            try std.testing.expectEqual(@as(u64, chunks.len + 1), exchanges);
+
+            // Follow-up synchronous decode step (OP_FORWARD) proves every worker exited back to idle at exact `offset`.
+            const dec_hdr: Msg = .{ OP_FORWARD, 1, 1, @intCast(offset & 0x7fffffff), @intCast(offset >> 31), 64, @backingInt(mlx.mlx_dtype.bfloat16), 0 };
+            for (1..size) |k| try host.sendControl(dec_hdr, @intCast(k));
+            var dec_p: MockPipePayload = .{
+                .rows = 1,
+                .hidden = 64,
+                .dtype = .bfloat16,
+                .evaluated = true,
+                .acc = 0xfeedfacecafebeef ^ offset,
+                .first_offset = offset,
+            };
+            try host.sendPayload(&dec_p, ringNext(0, size));
+            const got_dec = try host.recvPayload(.{ 1, 1, 64 }, .bfloat16, ringPrev(0, size));
+            defer host.freePayload(got_dec);
+            try std.testing.expectEqual(want.decode_acc, got_dec.acc);
+            for (1..size) |r| try std.testing.expectEqual(offset + 1, workers[r].off);
+        }
+
+        for (1..size) |k| try host.sendControl(.{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, @intCast(k));
+        for (1..size) |r| {
+            threads[r].join();
+            try std.testing.expect(workers[r].err == null);
+            try std.testing.expectEqual(@as(u32, chunk_sets.len), workers[r].sessions.load(.acquire));
+        }
+    }
+}
+
+test "dist N-rank pipeline: bounded N-1 returning window preserves FIFO order and overlaps stages concurrently" {
+    for ([_]u32{ 2, 4 }) |size| {
+        var ring: MockPipeRing = .{ .size = size, .stage_delay_ms = 4 };
+        var workers: [max_ranks]MockWorkerState = undefined;
+        var threads: [max_ranks]std.Thread = undefined;
+        for (1..size) |r| {
+            workers[r] = .{ .ring = &ring, .rank = @intCast(r) };
+            threads[r] = try std.Thread.spawn(.{}, MockWorkerState.run, .{&workers[r]});
+        }
+        const host = ring.endpoint(0);
+
+        const chunks = [_]u32{ 4, 3, 5, 2, 4, 6, 3, 2 };
+        var want_accs: [chunks.len]u64 = undefined;
+        var ref_kvs: [max_ranks]u64 = @splat(0);
+        var ref_off: usize = 0;
+        for (chunks, 0..) |rows, idx| {
+            var acc: u64 = 0xabcdef0123456789 ^ (@as(u64, idx) *% 17 + rows);
+            for (1..size) |r| acc = mockStageTransform(acc, &ref_kvs[r], @intCast(r), ref_off, rows);
+            want_accs[idx] = acc;
+            ref_off += rows;
+        }
+
+        var session: PipeSession = .{};
+        var peer_pos: usize = 0;
+        var exchanges: u64 = 0;
+        var offset: usize = 0;
+        var drained: usize = 0;
+        for (chunks, 0..) |rows, idx| {
+            // Rank 0 overlaps its own compute with workers before draining the oldest returning chunk.
+            ring.noteComputeEnter();
+            crt.sleepMs(ring.stage_delay_ms);
+            ring.noteComputeExit();
+
+            if (session.pending_len >= size - 1) {
+                const got = try pipeHostDrainOne(*MockPipePayload, &session, size, host);
+                defer host.freePayload(got);
+                try std.testing.expectEqual(want_accs[drained], got.acc);
+                drained += 1;
+            }
+            var p: MockPipePayload = .{
+                .rows = @intCast(rows),
+                .hidden = 32,
+                .dtype = .bfloat16,
+                .acc = 0xabcdef0123456789 ^ (@as(u64, idx) *% 17 + rows),
+                .first_offset = offset,
+            };
+            try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &p, .{ 1, @intCast(rows), 32 }, .bfloat16, offset, true);
+            offset += rows;
+        }
+        while (session.pending_len > 0) {
+            const got = try pipeHostDrainOne(*MockPipePayload, &session, size, host);
+            defer host.freePayload(got);
+            try std.testing.expectEqual(want_accs[drained], got.acc);
+            drained += 1;
+        }
+        try std.testing.expectEqual(chunks.len, drained);
+        try pipeHostEnd(*MockPipePayload, &session, size, host);
+
+        for (1..size) |k| try host.sendControl(.{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, @intCast(k));
+        for (1..size) |r| {
+            threads[r].join();
+            try std.testing.expect(workers[r].err == null);
+        }
+        // Multiple pipeline stages actually overlapped in parallel.
+        const min_overlap: u32 = if (size >= 4) 3 else 2;
+        try std.testing.expect(ring.peak_compute.load(.acquire) >= min_overlap);
+    }
+}
+
+test "dist N-rank pipeline: in-band OP_PIPE_ABORT drops partial state on every rank without hanging and next request succeeds" {
+    for ([_]u32{ 2, 3, 4, 8 }) |size| {
+        var ring: MockPipeRing = .{ .size = size };
+        var workers: [max_ranks]MockWorkerState = undefined;
+        var threads: [max_ranks]std.Thread = undefined;
+        for (1..size) |r| {
+            workers[r] = .{ .ring = &ring, .rank = @intCast(r) };
+            threads[r] = try std.Thread.spawn(.{}, MockWorkerState.run, .{&workers[r]});
+        }
+        const host = ring.endpoint(0);
+
+        // 1. Abort before chunk 0 (session armed, never started): zero wire traffic.
+        {
+            var session: PipeSession = .{};
+            var peer_pos: usize = 0;
+            const before = ring.control_sent.load(.acquire);
+            try pipeHostAbort(*MockPipePayload, &session, &peer_pos, size, host);
+            try std.testing.expectEqual(before, ring.control_sent.load(.acquire));
+        }
+
+        // 2. Abort mid-prefill with cache-only chunks saturating all N stages.
+        {
+            var session: PipeSession = .{};
+            var peer_pos: usize = 0;
+            var exchanges: u64 = 0;
+            var offset: usize = 0;
+            for (0..size + 1) |k| {
+                const rows: u32 = 3;
+                var p: MockPipePayload = .{ .rows = 3, .hidden = 64, .dtype = .bfloat16, .acc = 0x5555 ^ k, .first_offset = offset };
+                try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &p, .{ 1, 3, 64 }, .bfloat16, offset, false);
+                offset += rows;
+            }
+            try pipeHostAbort(*MockPipePayload, &session, &peer_pos, size, host);
+            try std.testing.expectEqual(@as(usize, 0), peer_pos);
+            for (1..size) |r| {
+                try std.testing.expectEqual(@as(usize, 0), workers[r].off);
+                try std.testing.expectEqual(@as(u64, 0), workers[r].kv_state);
+                try std.testing.expectEqual(@as(u32, 1), workers[r].drop_count.load(.acquire));
+            }
+        }
+
+        // 3. Abort mid-prefill while N-1 returning chunks are in flight (must drain before OP_PIPE_ABORT).
+        {
+            var session: PipeSession = .{};
+            var peer_pos: usize = 0;
+            var exchanges: u64 = 0;
+            var offset: usize = 0;
+            for (0..size - 1) |k| {
+                var p: MockPipePayload = .{ .rows = 2, .hidden = 64, .dtype = .bfloat16, .acc = 0x7777 ^ k, .first_offset = offset };
+                try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &p, .{ 1, 2, 64 }, .bfloat16, offset, true);
+                offset += 2;
+            }
+            try std.testing.expectEqual(@as(usize, size - 1), session.pending_len);
+            try pipeHostAbort(*MockPipePayload, &session, &peer_pos, size, host);
+            try std.testing.expectEqual(@as(usize, 0), peer_pos);
+            try std.testing.expectEqual(@as(usize, 0), session.pending_len);
+            for (1..size) |r| {
+                try std.testing.expectEqual(@as(usize, 0), workers[r].off);
+                try std.testing.expectEqual(@as(u32, 2), workers[r].drop_count.load(.acquire));
+            }
+        }
+
+        // 4. Subsequent full pipelined request succeeds cleanly with exact output parity.
+        {
+            const chunks = [_]u32{ 4, 5, 3 };
+            const want = syncReferenceTransform(size, &chunks, 1);
+            var session: PipeSession = .{};
+            var peer_pos: usize = 0;
+            var exchanges: u64 = 0;
+            var offset: usize = 0;
+            for (chunks) |rows| {
+                var p: MockPipePayload = .{
+                    .rows = @intCast(rows),
+                    .hidden = 64,
+                    .dtype = .bfloat16,
+                    .acc = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + rows),
+                    .first_offset = offset,
+                };
+                try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &p, .{ 1, @intCast(rows), 64 }, .bfloat16, offset, false);
+                offset += rows;
+            }
+            var final_p: MockPipePayload = .{
+                .rows = 1,
+                .hidden = 64,
+                .dtype = .bfloat16,
+                .acc = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + 1),
+                .first_offset = offset,
+            };
+            try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &final_p, .{ 1, 1, 64 }, .bfloat16, offset, true);
+            const got = try pipeHostDrainOne(*MockPipePayload, &session, size, host);
+            defer host.freePayload(got);
+            try std.testing.expectEqual(want.final_acc, got.acc);
+            try pipeHostEnd(*MockPipePayload, &session, size, host);
+        }
+
+        for (1..size) |k| try host.sendControl(.{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, @intCast(k));
+        for (1..size) |r| {
+            threads[r].join();
+            try std.testing.expect(workers[r].err == null);
+        }
+    }
+}
+
+test "dist N-rank: chooseBalancedSplits balances rank-0 overhead, unequal layer weights, and host memory headroom" {
+    var buf: [max_ranks]LayerSpan = undefined;
+
+    // 1. Equal memory + rank-0 embed/lm_head overhead: rank 0 takes fewer layers than workers, lowering bottleneck cost.
+    {
+        const spans = try chooseBalancedSplits(64, 0, &.{ 256_000, 256_000, 256_000, 256_000 }, null, .{
+            .rank0_overhead = 2.5,
+            .layer_mem_mib = 1000,
+            .rank0_mem_overhead_mib = 4000,
+        }, &buf);
+        try std.testing.expectEqual(@as(usize, 4), spans.len);
+        try std.testing.expect(spans[0].len() < 16);
+        try std.testing.expectEqual(@as(u32, 14), spans[0].len());
+        var max_cost: f64 = 0;
+        for (spans, 0..) |sp, r| {
+            const c = @as(f64, @floatFromInt(sp.len())) + (if (r == 0) @as(f64, 2.5) else 0.0);
+            max_cost = @max(max_cost, c);
+        }
+        try std.testing.expect(max_cost <= 17.0 + 1e-6); // vs 18.5 for naive [16,16,16,16]
+    }
+
+    // 2. Unequal per-layer compute weights (8 heavy dense layers of weight 2.0 + 24 light layers of weight 1.0 = total 40.0).
+    {
+        var weights: [32]f64 = undefined;
+        for (0..8) |i| weights[i] = 2.0;
+        for (8..32) |i| weights[i] = 1.0;
+        const spans = try chooseBalancedSplits(32, 0, &.{ 128_000, 128_000 }, null, .{
+            .rank0_overhead = 0,
+            .layer_weights = &weights,
+        }, &buf);
+        // Optimal cut at layer 12 gives weight 8*2 + 4*1 = 20 on rank 0 and 20*1 = 20 on rank 1.
+        try std.testing.expectEqual(@as(u32, 12), spans[0].len());
+        try std.testing.expectEqual(@as(u32, 20), spans[1].len());
+    }
+
+    // 3. Heterogeneous memory with ample RAM: balances time instead of skewing to the largest host.
+    {
+        const avail = [_]u64{ 400_000, 300_000, 300_000, 200_000 };
+        const spans = try chooseBalancedSplits(64, 0, &avail, null, .{
+            .rank0_overhead = 1.5,
+            .layer_mem_mib = 1800, // 64 * 1.8 GiB = ~115 GiB total; every host fits >= 17 layers
+            .rank0_mem_overhead_mib = 4000,
+        }, &buf);
+        try std.testing.expectEqual(@as(u32, 15), spans[0].len());
+        for (spans[1..]) |sp| try std.testing.expect(sp.len() >= 16 and sp.len() <= 17);
+    }
+
+    // 4. Heterogeneous memory with tight RAM on rank 3: caps rank 3 within 85% headroom while balancing ranks 0..2.
+    {
+        const avail = [_]u64{ 512_000, 256_000, 256_000, 96_000 };
+        const spans = try chooseBalancedSplits(64, 0, &avail, null, .{
+            .rank0_overhead = 1.5,
+            .layer_mem_mib = 6400, // ~400 GiB model; rank 3 (96 GiB * 0.85 = 81.6 GiB) fits at most 12 layers
+            .rank0_mem_overhead_mib = 12_000,
+        }, &buf);
+        try std.testing.expect(spans[3].len() <= 12);
+        try std.testing.expect(spans[0].len() <= 18); // vs 29 under raw memory-proportional
+        try std.testing.expectEqual(@as(u32, 64), spans[3].end);
+    }
+
+    // 5. Interval alignment and pinned --dist-split first_cut remain strictly respected.
+    {
+        const spans = try chooseBalancedSplits(48, 4, &.{ 256_000, 256_000, 256_000, 256_000 }, 16, .{
+            .rank0_overhead = 2.0,
+            .layer_mem_mib = 1000,
+        }, &buf);
+        try std.testing.expectEqual(@as(u32, 16), spans[0].end);
+        for (spans, 0..) |sp, r| {
+            if (r > 0) try std.testing.expectEqual(@as(u32, 0), sp.start % 4);
+            try std.testing.expect(sp.len() > 0);
+        }
+        var rem_sum: u32 = 0;
+        for (spans[1..]) |sp| {
+            try std.testing.expect(sp.len() == 8 or sp.len() == 12);
+            rem_sum += sp.len();
+        }
+        try std.testing.expectEqual(@as(u32, 32), rem_sum);
+    }
+
+    // 6. DistHooks.plan advisory is honored when memory-feasible and rejected when a rank would exceed headroom.
+    {
+        const Adv = struct {
+            fn planFn(_: *const abi.Parsed, hosts: u32, out: [*]abi.LayerSpan, cap: u32) callconv(.c) u32 {
+                if (hosts != 2 or cap < 2) return 0;
+                out[0] = .{ .first = 0, .count = 10 };
+                out[1] = .{ .first = 10, .count = 22 };
+                return 2;
+            }
+            fn serveFn(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+                return .ok;
+            }
+            const hooks: abi.DistHooks = .{ .plan = &planFn, .serve = &serveFn };
+            const cache: abi.CacheHooks = .{};
+            const weights: abi.WeightHooks = .{};
+            const table: abi.ModelTable = .{
+                .name = .of("toy_adv"),
+                .claims = undefined,
+                .parse = undefined,
+                .free_parsed = undefined,
+                .bill = undefined,
+                .load = undefined,
+                .unload = undefined,
+                .forward = undefined,
+                .cache = &cache,
+                .dist = &hooks,
+                .weights = &weights,
+            };
+        };
+        var binding: plugin_config.Binding = .{ .table = &Adv.table };
+        var cfg: model_mod.ModelConfig = .{
+            .model_type = "toy_adv",
+            .num_hidden_layers = 32,
+            .hidden_size = 8192,
+            .intermediate_size = 24576,
+            .vocab_size = 151936,
+            .quant_bits = 4,
+            .plugin = &binding,
+        };
+        const ample = try chooseSplitsForConfig(&cfg, &.{ 256_000, 256_000 }, null, &buf);
+        try std.testing.expectEqual(@as(u32, 10), ample[0].len());
+        try std.testing.expectEqual(@as(u32, 22), ample[1].len());
+        // Tight rank 1 cannot hold 22 advised layers (~10 GiB), so host falls back to memory-respecting balanced cuts.
+        const tight = try chooseSplitsForConfig(&cfg, &.{ 256_000, 4_000 }, null, &buf);
+        try std.testing.expect(tight[1].len() < 22);
+        try std.testing.expectEqual(@as(u32, 32), tight[1].end);
+    }
+
+    // 7. Rejects invalid layer_weights or negative/NaN rank0_overhead.
+    try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(8, 0, &.{ 100, 100 }, null, .{ .rank0_overhead = -1.0 }, &buf));
+    try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(8, 0, &.{ 100, 100 }, null, .{ .layer_weights = &.{ 1.0, 1.0 } }, &buf));
+    try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(2, 0, &.{ 100, 100 }, null, .{ .layer_weights = &.{ 1.0, 0.0 } }, &buf));
 }
