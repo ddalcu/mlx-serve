@@ -890,3 +890,75 @@ test "deepseek_v41 ablation forward: a DSpark draft of an ablated state leaves i
     defer own[0].deinit(testing.allocator);
     try expectProbe(mdl, own[0], true);
 }
+
+test "deepseek_v41 ablation: parseTapMode, parseTapLayers, and parseProbePath handle MLX_SERVE_DIAG tokens" {
+    try testing.expectEqual(ablation.TapMode.prompt, ablation.parseTapMode(""));
+    try testing.expectEqual(ablation.TapMode.decode, ablation.parseTapMode("dsv41-tap-dir=/tmp/t,dsv41-tap-mode=decode"));
+    try testing.expectEqual(ablation.TapMode.all, ablation.parseTapMode("dsv41-tap-mode=all,step-trace"));
+    try testing.expectEqual(ablation.TapMode.prompt, ablation.parseTapMode("dsv41-tap-mode=bogus"));
+
+    try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "dsv41-tap-mode=decode"));
+    try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "dsv41-tap-layers=all"));
+
+    const layers = (try ablation.parseTapLayers(testing.allocator, "dsv41-tap-dir=/tmp/t,dsv41-tap-layers=30,32,34,39,40,dsv41-tap-mode=decode")).?;
+    defer testing.allocator.free(layers);
+    try testing.expectEqualSlices(usize, &.{ 30, 32, 34, 39, 40 }, layers);
+
+    try testing.expectError(error.InvalidTapLayers, ablation.parseTapLayers(testing.allocator, "dsv41-tap-layers=abc"));
+    try testing.expectEqualStrings("/tmp/p.json", ablation.parseProbePath("dsv41-probe=/tmp/p.json,dsv41-tap-mode=decode").?);
+    try testing.expectEqual(@as(?[]const u8, null), ablation.parseProbePath("dsv41-probe=0"));
+}
+
+test "deepseek_v41 ablation forward: decode-mode StreamTap with layer subset writes phase=decode sidecar and filtered .npy" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.v41Files(arena.allocator(), 7), "");
+    defer t.close();
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const model: *v41.Model = @ptrCast(@alignCast(t.m));
+    const subset = [_]usize{ 1, 3, 5 };
+    var tap = try ablation.StreamTap.initLayers(testing.allocator, model.mdl.n_layers, 1, &subset);
+    defer tap.deinit();
+    model.mdl.stream_tap = &tap;
+    model.tap_dir = dir;
+    model.tap_mode = .decode;
+    defer {
+        model.mdl.stream_tap = null;
+        model.tap_dir = null;
+        model.tap_mode = .prompt;
+    }
+
+    // Prefill in decode-only mode must NOT dump a record.
+    testing.allocator.free(try forwardUnder(t, .prefill, &.{1}, &short_prompt, &.{0}, null));
+    const pre_sides = try tapNames(testing.allocator, dir, io, ".json");
+    defer freeNames(testing.allocator, pre_sides);
+    try testing.expectEqual(@as(usize, 0), pre_sides.len);
+
+    // Decode step (uses extendResumableGpu) MUST dump a 1-row, 3-site .npy with phase="decode".
+    testing.allocator.free(try forwardUnder(t, .decode, &.{1}, &.{44}, &.{short_prompt.len}, null));
+    const dec_sides = try tapNames(testing.allocator, dir, io, ".json");
+    defer freeNames(testing.allocator, dec_sides);
+    try testing.expectEqual(@as(usize, 1), dec_sides.len);
+
+    const side = try tmp.dir.readFileAlloc(io, dec_sides[0], testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(side);
+    try testing.expect(std.mem.indexOf(u8, side, "\"phase\":\"decode\"") != null);
+    try testing.expect(std.mem.indexOf(u8, side, "\"rows\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, side, "\"site_ranges\":[[1,2],[3,4],[5,6]]") != null);
+    try testing.expect(std.mem.indexOf(u8, side, "\"tail_ids\":[44]") != null);
+
+    const at = std.mem.indexOf(u8, side, "\"file\":\"") orelse return error.NoTapRecord;
+    const rest = side[at + "\"file\":\"".len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return error.NoTapRecord;
+    const npy_bytes = try tmp.dir.readFileAlloc(io, rest[0..end], testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(npy_bytes);
+    const hdr_len = 10 + @as(usize, std.mem.readInt(u16, npy_bytes[8..10], .little));
+    try testing.expectEqual(subset.len * 1 * model.cfg.hidden_size * 4, npy_bytes.len - hdr_len);
+}

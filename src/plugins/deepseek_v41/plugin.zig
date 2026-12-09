@@ -106,8 +106,10 @@ pub const Model = struct {
     idle: ?Kept = null,
     /// The last id a snapshot was given for the other tensor ranks (`Snap.tp_id`).
     tp_snaps: u64 = 0,
-    /// Calibration (`MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`): where each prompt forward's stream tap is written.
+    /// Calibration (`MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`): where each forward's stream tap is written.
     tap_dir: ?[]const u8 = null,
+    tap_mode: ablation.TapMode = .prompt,
+    probe: ?ablation.probe.LinearProbe = null,
 };
 
 /// A state off the module, with its identity (`Dsv41Model.state_gen`).
@@ -320,18 +322,29 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     m.parked = .empty;
     m.idle = null;
     m.tap_dir = null;
-    // Calibration (`MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`): every prompt forward's stream at each layer, written there owner-only.
+    m.tap_mode = .prompt;
+    m.probe = null;
+    // Calibration (`MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`): stream at configured layers, written owner-only.
     // A Thunderbolt pair's leader is fine: it records the layers it runs and the sidecar names their runs (the worker runs
     // the module directly and records nothing). A tensor split is not: it holds a shard of each layer's stream, which
     // is not the residual a direction is measured from.
     errdefer freeTap(m);
+    const diag = env.span(.MLX_SERVE_DIAG) orelse "";
+    m.tap_mode = ablation.parseTapMode(diag);
+    if (ablation.parseProbePath(diag)) |probe_path| {
+        const digest = ablation.probe.configDigestOfPackDir(gpa, ctx.dir) catch try ablation.probe.configDigestOfDir(gpa, ctx.model_dir.slice());
+        m.probe = try ablation.probe.LinearProbe.load(gpa, probe_path, &digest, m.mdl.n_layers, m.cfg.hidden_size);
+    }
     if (env.span(.DSV41_TAP_DIR)) |setting| {
         if (tapDir(setting)) |tap_dir| {
             if (m.mdl.tp != null)
                 std.log.warn("deepseek_v41: the calibration tap is off for this load: a tensor split holds a shard of each layer's stream", .{})
             else {
+                const layer_subset = try ablation.parseTapLayers(gpa, diag);
+                defer if (layer_subset) |ls| gpa.free(ls);
+                const keep_rows: usize = if (m.tap_mode == .decode) 1 else tap_rows;
                 const tap = try gpa.create(ablation.StreamTap);
-                tap.* = ablation.StreamTap.init(gpa, m.mdl.n_layers, tap_rows) catch |e| {
+                tap.* = ablation.StreamTap.initLayers(gpa, m.mdl.n_layers, keep_rows, layer_subset) catch |e| {
                     gpa.destroy(tap);
                     return e;
                 };
@@ -339,11 +352,19 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
                 // The diag buffer is one static slot per registration: a later load of this plugin rewrites it, so the
                 // model keeps its own copy rather than a path that can change under it.
                 m.tap_dir = try gpa.dupe(u8, tap_dir);
-                std.log.warn("deepseek_v41: the calibration tap is on: every prompt's per-layer stream and last ids go to {s} (owner-only files)", .{tap_dir});
+                std.log.warn("deepseek_v41: the calibration tap is on (mode={s}): stream and last ids go to {s} (owner-only files)", .{ @tagName(m.tap_mode), tap_dir });
             }
         } else if (setting.len > 0 and !std.mem.eql(u8, setting, "0"))
             std.log.warn("deepseek_v41: the calibration tap is off: MLX_SERVE_DIAG=dsv41-tap-dir needs `=<dir>` (the bare token reads 1, and a value at the buffer's width may be a cut path), so this setting names no directory", .{});
     }
+    if (m.probe) |*p| if (m.mdl.stream_tap == null and m.mdl.tp == null) {
+        const tap = try gpa.create(ablation.StreamTap);
+        tap.* = ablation.StreamTap.initLayers(gpa, m.mdl.n_layers, 1, p.layers) catch |e| {
+            gpa.destroy(tap);
+            return e;
+        };
+        m.mdl.stream_tap = tap;
+    };
     if (c.dsv41_streamed) {
         const dir = ctx.model_dir.slice();
         const ask = bankAsk(ctx);
@@ -365,6 +386,10 @@ const tap_rows = 5;
 
 /// Frees the calibration tap (`loadModel`) and its records.
 fn freeTap(m: *Model) void {
+    if (m.probe) |*p| {
+        p.deinit();
+        m.probe = null;
+    }
     if (m.tap_dir) |d| {
         gpa.free(d);
         m.tap_dir = null;
@@ -509,7 +534,10 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     if (m.bank != null and in.host.len > 1 and f.logits != .all_rows and pos + in.host.len > m.bank_context)
         return Verdict.refuse(.too_large, "deepseek_v41: the prompt is longer than the streamed bank's billed context");
     const rows: ?dsv41.VisionRows = if (f.media.ctx != null) .{ .rows = .{ .ctx = f.media.ctx }, .offset = f.media_offset } else null;
-    const logits = run(m, in.host, pos, f.logits, rows, in.dev, spec, ablation.prefillPhase(f)) catch |e| {
+    const is_prefill = ablation.prefillPhase(f);
+    const phase: ablation.TapPhase = if (is_prefill) .prompt else .decode;
+    const capture = m.tap_mode.captures(is_prefill) or (m.probe != null and !is_prefill);
+    const logits = run(m, in.host, pos, f.logits, rows, in.dev, spec, capture, phase) catch |e| {
         std.log.err("deepseek_v41: the forward failed: {s}", .{if (e == error.EngineFailed) @import("../../sdk/util/err_name.zig").last() else @errorName(e)});
         return Verdict.refuse(.failed, "deepseek_v41: the forward failed");
     };
@@ -549,7 +577,7 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
     for (specs[0..n], 0..) |*spec, k| if (slotAblation(m, f, k, spec)) |refused| return refused;
     var states: [max_batch]*dsv41.State = undefined;
     var gens: [max_batch]u64 = undefined;
-    var alone = m.mdl.pair != null or m.mdl.streamed != null;
+    var alone = m.mdl.pair != null or m.mdl.streamed != null or (m.mdl.stream_tap != null and (m.tap_mode.capturesDecode() or m.probe != null));
     for (f.slots.slice(), 0..) |slot, k| {
         if (f.positions.len == n and f.positions.slice()[k] == 0) {
             alone = true;
@@ -604,7 +632,8 @@ fn eachAlone(m: *Model, f: *const abi.Forward, specs: []const ?ablation.Spec) !m
     for (f.slots.slice(), f.tokens.slice(), 0..) |slot, t, k| {
         try activate(m, slot);
         const pos = if (f.positions.len == f.slots.len) f.positions.slice()[k] else if (m.mdl.dec_state) |st| st.n else 0;
-        rows[done] = try run(m, &.{t}, pos, .last_row, null, .{ .ctx = null }, specs[k], false);
+        const cap = m.tap_mode.captures(false) or m.probe != null;
+        rows[done] = try run(m, &.{t}, pos, .last_row, null, .{ .ctx = null }, specs[k], cap, .decode);
         done += 1;
     }
     var o = mlx.mlx_array_new();
@@ -619,7 +648,7 @@ fn eachAlone(m: *Model, f: *const abi.Forward, specs: []const ?ablation.Spec) !m
 /// `.last_row`, or `.none` (non-final prefill chunks eligible for decoder-skipping `Want.encode`). The
 /// slot's ablation `spec` is armed on the state the forward runs (`ablation.stateArm`): the DSpark rounds the engine
 /// runs on the module between forwards ablate under it too.
-fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, rows: ?dsv41.VisionRows, dev: mlx.mlx_array, spec: ?ablation.Spec, capture: bool) !mlx.mlx_array {
+fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, rows: ?dsv41.VisionRows, dev: mlx.mlx_array, spec: ?ablation.Spec, capture: bool, phase: ablation.TapPhase) !mlx.mlx_array {
     const mdl = m.mdl;
     const all = want_logits == .all_rows;
     var one: [1]u32 = undefined;
@@ -659,17 +688,22 @@ fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, ro
         _ = mlx.mlx_array_free(logits);
     };
     if (tap) |t| {
-        // The split prefill's final-token span is one row, so `Ids.of` leaves its id on the device (`host_ids` empty):
-        // read it back, or the sidecar names the prompt one position short and its `tail_ids` empty.
-        var span: [1]u32 = undefined;
-        var tap_ids: []const u32 = ids;
-        if (ids.len == 0 and dev.ctx != null) {
-            span[0] = try v4plugin.hostToken(dev);
-            tap_ids = span[0..];
-        }
-        _ = ablation.dumpTap(gpa, t, m.tap_dir.?, pos, tap_ids, m.s) catch |e| blk: {
-            std.log.err("deepseek_v41: the calibration tap's dump failed: {t}", .{e});
-            break :blk false;
+        if (m.probe) |*p| if (phase == .decode) scoreTapProbe(p, t, pos) catch |e| {
+            std.log.err("deepseek_v41: probe scoring failed: {t}", .{e});
+        };
+        if (m.tap_dir) |tap_dir| if (m.tap_mode.captures(phase == .prompt)) {
+            // The split prefill's final-token span is one row, so `Ids.of` leaves its id on the device (`host_ids` empty):
+            // read it back, or the sidecar names the prompt one position short and its `tail_ids` empty.
+            var span: [1]u32 = undefined;
+            var tap_ids: []const u32 = ids;
+            if (ids.len == 0 and dev.ctx != null) {
+                span[0] = try v4plugin.hostToken(dev);
+                tap_ids = span[0..];
+            }
+            _ = ablation.dumpTapPhase(gpa, t, tap_dir, pos, tap_ids, m.s, phase) catch |e| blk: {
+                std.log.err("deepseek_v41: the calibration tap's dump failed: {t}", .{e});
+                break :blk false;
+            };
         };
     }
     if (want_logits == .none) return .{ .ctx = null };
@@ -677,6 +711,22 @@ fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, ro
     errdefer _ = mlx.mlx_array_free(o);
     try mlx.check(mlx.mlx_reshape(&o, logits, &[_]c_int{ -1, @intCast(mdl.vocab) }, 2, m.s));
     return o;
+}
+
+fn scoreTapProbe(p: *const ablation.probe.LinearProbe, tap: *const ablation.StreamTap, pos: usize) !void {
+    const res = try gpa.alloc([]const f32, tap.sites.len);
+    defer gpa.free(res);
+    @memset(res, &.{});
+    for (p.layers) |li| {
+        if (li >= tap.sites.len or tap.sites[li].items.len == 0) return error.MissingLayerResidual;
+        const arr = tap.sites[li].items[tap.sites[li].items.len - 1];
+        try mlx.check(mlx.mlx_array_eval(arr));
+        const data = (mlx.mlx_array_data_float32(arr) orelse return error.TapNotF32)[0..mlx.mlx_array_size(arr)];
+        if (data.len < p.hidden_size) return error.ResidualShapeMismatch;
+        res[li] = data[data.len - p.hidden_size ..];
+    }
+    const sc = try p.score(res);
+    std.log.info("[dsv41-probe] pos={d} logit={d:.4} prob={d:.4} flagged={}", .{ pos, sc.logit, sc.prob, sc.flagged });
 }
 
 /// The rows of one prompt call: a plugin-streamed bank's up to `bill.stream_call_rows`; an MLX pack's the most whose pairs
@@ -1092,4 +1142,5 @@ test {
     _ = @import("contract.zig");
     _ = @import("decode/decode.zig");
     _ = @import("ablation_test.zig");
+    _ = ablation.probe;
 }

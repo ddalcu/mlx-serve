@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""Offline trainer and evaluator for DeepSeek-V4.1 linear residual-stream probes.
+
+Reads tap-*.json + tap-*.npy residual captures and JSONL rollout labels
+({id, correct, response_len}), fits L2-regularized logistic regression probes
+with stratified k-fold CV, compares ROC-AUC and simulated up-to-3x resample
+accuracy against plain and length-only baselines, and emits a config-digest-pinned
+JSON probe profile consumable by Zig's `LinearProbe.load`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+
+def sigmoid(z: np.ndarray) -> np.ndarray:
+    z = np.asarray(z, dtype=np.float64)
+    out = np.empty_like(z)
+    pos = z >= 0
+    out[pos] = 1.0 / (1.0 + np.exp(-z[pos]))
+    ez = np.exp(z[~pos])
+    out[~pos] = ez / (1.0 + ez)
+    return out
+
+
+def roc_auc_score(y_true: np.ndarray, y_score: np.ndarray) -> float:
+    """Exact trapezoidal / Mann-Whitney U ROC-AUC in pure numpy."""
+    y = np.asarray(y_true, dtype=np.int64)
+    s = np.asarray(y_score, dtype=np.float64)
+    n_pos = int(np.sum(y == 1))
+    n_neg = int(np.sum(y == 0))
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+    order = np.argsort(s, kind="mergesort")
+    s_sorted = s[order]
+    y_sorted = y[order]
+    ranks = np.empty(len(s), dtype=np.float64)
+    i = 0
+    while i < len(s_sorted):
+        j = i + 1
+        while j < len(s_sorted) and s_sorted[j] == s_sorted[i]:
+            j += 1
+        avg_rank = 0.5 * (i + 1 + j)
+        ranks[i:j] = avg_rank
+        i = j
+    pos_rank_sum = float(np.sum(ranks[y_sorted == 1]))
+    u = pos_rank_sum - n_pos * (n_pos + 1) / 2.0
+    return u / (n_pos * n_neg)
+
+
+def stratified_kfold_indices(
+    y: np.ndarray, k: int, seed: int = 42
+) -> List[Tuple[np.ndarray, np.ndarray]]:
+    rng = np.random.default_rng(seed)
+    pos_idx = np.where(y == 1)[0]
+    neg_idx = np.where(y == 0)[0]
+    rng.shuffle(pos_idx)
+    rng.shuffle(neg_idx)
+    k = max(2, min(k, len(pos_idx), len(neg_idx)))
+    pos_folds = np.array_split(pos_idx, k)
+    neg_folds = np.array_split(neg_idx, k)
+    splits: List[Tuple[np.ndarray, np.ndarray]] = []
+    all_idx = np.arange(len(y))
+    for fold in range(k):
+        val = np.concatenate([pos_folds[fold], neg_folds[fold]])
+        mask = np.ones(len(y), dtype=bool)
+        mask[val] = False
+        train = all_idx[mask]
+        splits.append((train, val))
+    return splits
+
+
+def fit_l2_logreg(
+    X: np.ndarray,
+    y: np.ndarray,
+    C: float = 1.0,
+    max_iter: int = 200,
+    tol: float = 1e-6,
+) -> Tuple[np.ndarray, float]:
+    """Pure-numpy L2-regularized logistic regression via two-loop L-BFGS.
+
+    Standardizes features internally and folds mean/std back into (w, b) so the
+    returned linear parameters operate directly on unscaled f32 residuals.
+    """
+    X64 = np.asarray(X, dtype=np.float64)
+    y64 = np.asarray(y, dtype=np.float64)
+    n, d = X64.shape
+    mu = np.mean(X64, axis=0)
+    sigma = np.std(X64, axis=0)
+    sigma[sigma < 1e-8] = 1.0
+    Xs = (X64 - mu) / sigma
+
+    lam = 1.0 / (max(C, 1e-8) * n)
+
+    def loss_and_grad(theta: np.ndarray) -> Tuple[float, np.ndarray]:
+        w = theta[:d]
+        b = theta[d]
+        z = Xs @ w + b
+        # Stable log(1 + exp(z)) - y * z
+        loss_vec = np.logaddexp(0.0, z) - y64 * z
+        p = sigmoid(z)
+        loss = float(np.mean(loss_vec) + 0.5 * lam * np.dot(w, w))
+        diff = (p - y64) / n
+        gw = Xs.T @ diff + lam * w
+        gb = float(np.sum(diff))
+        grad = np.empty(d + 1, dtype=np.float64)
+        grad[:d] = gw
+        grad[d] = gb
+        return loss, grad
+
+    theta = np.zeros(d + 1, dtype=np.float64)
+    m_hist = 10
+    s_list: List[np.ndarray] = []
+    y_list: List[np.ndarray] = []
+    rho_list: List[float] = []
+    loss, grad = loss_and_grad(theta)
+
+    for _ in range(max_iter):
+        gnorm = float(np.linalg.norm(grad, ord=np.inf))
+        if gnorm < tol:
+            break
+        q = grad.copy()
+        alphas: List[float] = []
+        for s_k, y_k, rho_k in zip(reversed(s_list), reversed(y_list), reversed(rho_list)):
+            a = rho_k * float(np.dot(s_k, q))
+            alphas.append(a)
+            q -= a * y_k
+        if s_list:
+            sy = float(np.dot(s_list[-1], y_list[-1]))
+            yy = float(np.dot(y_list[-1], y_list[-1]))
+            gamma = sy / yy if yy > 1e-16 else 1.0
+        else:
+            gamma = 1.0
+        r = gamma * q
+        for s_k, y_k, rho_k, a in zip(s_list, y_list, rho_list, reversed(alphas)):
+            beta = rho_k * float(np.dot(y_k, r))
+            r += s_k * (a - beta)
+        direction = -r
+        slope = float(np.dot(grad, direction))
+        if slope >= 0:
+            direction = -grad
+            slope = -float(np.dot(grad, grad))
+
+        step = 1.0
+        accepted = False
+        for _ in range(25):
+            cand = theta + step * direction
+            cand_loss, cand_grad = loss_and_grad(cand)
+            if cand_loss <= loss + 1e-4 * step * slope:
+                s_k = cand - theta
+                y_k = cand_grad - grad
+                sy = float(np.dot(s_k, y_k))
+                if sy > 1e-12:
+                    if len(s_list) == m_hist:
+                        s_list.pop(0)
+                        y_list.pop(0)
+                        rho_list.pop(0)
+                    s_list.append(s_k)
+                    y_list.append(y_k)
+                    rho_list.append(1.0 / sy)
+                theta = cand
+                loss = cand_loss
+                grad = cand_grad
+                accepted = True
+                break
+            step *= 0.5
+        if not accepted:
+            break
+
+    w_std = theta[:d]
+    b_std = float(theta[d])
+    w_raw = w_std / sigma
+    b_raw = float(b_std - np.sum(w_std * mu / sigma))
+    return w_raw.astype(np.float32), float(np.float32(b_raw))
+
+
+@dataclass
+class TapSample:
+    sample_id: str
+    correct: int
+    response_len: float
+    layers: List[int]
+    residuals_by_layer: Dict[int, np.ndarray]
+    problem_id: Optional[str] = None
+
+
+def expand_site_ranges(site_ranges: Sequence[Sequence[int]]) -> List[int]:
+    layers: List[int] = []
+    for a, b in site_ranges:
+        layers.extend(range(int(a), int(b)))
+    return layers
+
+
+def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
+    sidecars = sorted(glob.glob(os.path.join(tap_dir, "tap-*.json")))
+    if not sidecars:
+        raise ValueError(f"No tap-*.json sidecars found in {tap_dir}")
+
+    meta_by_stem: Dict[str, Tuple[dict, str]] = {}
+    ordered_meta: List[Tuple[str, dict, str]] = []
+    for sc_path in sidecars:
+        with open(sc_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        stem = os.path.splitext(os.path.basename(sc_path))[0]
+        npy_path = os.path.join(tap_dir, meta["file"])
+        meta_by_stem[stem] = (meta, npy_path)
+        meta_by_stem[os.path.basename(sc_path)] = (meta, npy_path)
+        meta_by_stem[meta["file"]] = (meta, npy_path)
+        ordered_meta.append((stem, meta, npy_path))
+
+    labels: List[dict] = []
+    with open(labels_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            labels.append(json.loads(line))
+    if not labels:
+        raise ValueError(f"No label rows found in {labels_path}")
+
+    samples: List[TapSample] = []
+    for idx, row in enumerate(labels):
+        sid = str(row["id"])
+        tap_key = str(row.get("tap_file", sid))
+        if tap_key in meta_by_stem:
+            meta, npy_path = meta_by_stem[tap_key]
+        elif sid in meta_by_stem:
+            meta, npy_path = meta_by_stem[sid]
+        elif len(labels) == len(ordered_meta):
+            _, meta, npy_path = ordered_meta[idx]
+        else:
+            raise KeyError(f"Could not match label id={sid!r} to any tap sidecar in {tap_dir}")
+
+        arr = np.load(npy_path)
+        if arr.ndim != 3:
+            raise ValueError(f"Expected 3D .npy in {npy_path}, got shape {arr.shape}")
+        layers = expand_site_ranges(meta["site_ranges"])
+        if arr.shape[0] != len(layers):
+            raise ValueError(
+                f"Site count mismatch in {npy_path}: shape[0]={arr.shape[0]} vs site_ranges={layers}"
+            )
+        last_rows = arr[:, -1, :].astype(np.float32, copy=False)
+        res_map = {layer_idx: last_rows[i] for i, layer_idx in enumerate(layers)}
+        samples.append(
+            TapSample(
+                sample_id=sid,
+                correct=1 if bool(row["correct"]) else 0,
+                response_len=float(row.get("response_len", meta.get("prompt_tokens", 0))),
+                layers=layers,
+                residuals_by_layer=res_map,
+                problem_id=str(row["problem_id"]) if "problem_id" in row else None,
+            )
+        )
+    return samples
+
+
+def build_feature_matrix(samples: Sequence[TapSample], layers: Sequence[int]) -> np.ndarray:
+    rows = []
+    for s in samples:
+        parts = [s.residuals_by_layer[li] for li in layers]
+        rows.append(np.concatenate(parts, axis=0))
+    return np.stack(rows, axis=0).astype(np.float32, copy=False)
+
+
+def simulate_3x_resample(
+    y_true: np.ndarray,
+    probs: np.ndarray,
+    threshold: float,
+    flag_above: bool = False,
+    problem_ids: Optional[Sequence[Optional[str]]] = None,
+) -> Dict[str, float]:
+    """Computes plain accuracy, reject rates, and simulated up-to-3x resample accuracy."""
+    flagged = probs >= threshold if flag_above else probs < threshold
+    y = np.asarray(y_true, dtype=np.float64)
+    plain_acc = float(np.mean(y))
+    n_pos = float(np.sum(y == 1))
+    n_neg = float(np.sum(y == 0))
+    trr = float(np.sum(flagged & (y == 0))) / n_neg if n_neg > 0 else 0.0
+    frr = float(np.sum(flagged & (y == 1))) / n_pos if n_pos > 0 else 0.0
+
+    # Grouped sequential up-to-3x simulation when problem_id is available.
+    if problem_ids is not None and any(p is not None for p in problem_ids):
+        groups: Dict[str, List[Tuple[float, bool]]] = {}
+        for yi, fi, pid in zip(y, flagged, problem_ids):
+            key = pid if pid is not None else "__none__"
+            groups.setdefault(key, []).append((float(yi), bool(fi)))
+        outcomes = []
+        for items in groups.values():
+            chosen = items[-1][0]
+            for yi, fi in items[:3]:
+                chosen = yi
+                if not fi:
+                    break
+            outcomes.append(chosen)
+        resample_acc = float(np.mean(outcomes))
+    else:
+        # Expected 3x-resample accuracy under i.i.d. draws from the empirical distribution.
+        p_flag = float(np.mean(flagged))
+        acc_accepted = float(np.mean(y[~flagged])) if np.any(~flagged) else plain_acc
+        resample_acc = (
+            (1.0 - p_flag) * acc_accepted
+            + p_flag * (1.0 - p_flag) * acc_accepted
+            + (p_flag**2) * plain_acc
+        )
+
+    return {
+        "plain_acc": plain_acc,
+        "resample_3x_acc": resample_acc,
+        "gain_vs_plain": resample_acc - plain_acc,
+        "true_reject_rate": trr,
+        "false_reject_rate": frr,
+        "flag_rate": float(np.mean(flagged)),
+    }
+
+
+def calibrate_threshold(y_true: np.ndarray, probs: np.ndarray, flag_above: bool = False) -> float:
+    """Selects threshold maximizing Youden's J (TPR - FPR) on CV out-of-fold probabilities."""
+    candidates = np.unique(np.quantile(probs, np.linspace(0.05, 0.95, 37)))
+    best_t = 0.5
+    best_score = -1.0
+    for t in candidates:
+        m = simulate_3x_resample(y_true, probs, float(t), flag_above=flag_above)
+        j = m["true_reject_rate"] - m["false_reject_rate"]
+        if j > best_score:
+            best_score = j
+            best_t = float(t)
+    return best_t
+
+
+def cv_evaluate(
+    X: np.ndarray,
+    y: np.ndarray,
+    folds: int,
+    C: float,
+) -> Tuple[np.ndarray, float]:
+    splits = stratified_kfold_indices(y, folds)
+    oof = np.zeros(len(y), dtype=np.float64)
+    for tr, va in splits:
+        w, b = fit_l2_logreg(X[tr], y[tr], C=C)
+        oof[va] = sigmoid(X[va].astype(np.float64) @ w.astype(np.float64) + b)
+    return oof, roc_auc_score(y, oof)
+
+
+def resolve_config_digest(config_path: Optional[str], config_digest: Optional[str]) -> str:
+    if config_digest:
+        if len(config_digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in config_digest):
+            raise ValueError("--config-digest must be a 64-char hex SHA-256")
+        return config_digest.lower()
+    if config_path:
+        with open(config_path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest().lower()
+    raise ValueError("Either --config or --config-digest is required to pin the probe")
+
+
+def cmd_fit(args: argparse.Namespace) -> int:
+    digest = resolve_config_digest(args.config, args.config_digest)
+    samples = load_dataset(args.tap_dir, args.labels)
+    common_layers = sorted(set.intersection(*(set(s.layers) for s in samples)))
+    if not common_layers:
+        raise ValueError("Samples share no common tapped layers")
+
+    y = np.array([s.correct for s in samples], dtype=np.int64)
+    pids = [s.problem_id for s in samples]
+    hidden_size = int(next(iter(samples[0].residuals_by_layer.values())).shape[0])
+
+    # Length-only baseline
+    X_len = np.array([[s.response_len] for s in samples], dtype=np.float32)
+    oof_len, auc_len = cv_evaluate(X_len, y, args.folds, C=args.c)
+    t_len = calibrate_threshold(y, oof_len)
+    m_len = simulate_3x_resample(y, oof_len, t_len, problem_ids=pids)
+
+    candidate_sets: List[List[int]] = []
+    if args.layers:
+        chosen = [int(x) for x in args.layers.split(",") if x.strip()]
+        for li in chosen:
+            if li not in common_layers:
+                raise ValueError(f"Requested layer {li} not present in all tap samples ({common_layers})")
+        candidate_sets.append(chosen)
+    elif args.layer_sets:
+        for spec in args.layer_sets.split(";"):
+            spec = spec.strip()
+            if not spec:
+                continue
+            if spec == "all":
+                candidate_sets.append(common_layers)
+            else:
+                candidate_sets.append([int(x) for x in spec.split(",") if x.strip()])
+    else:
+        for li in common_layers:
+            candidate_sets.append([li])
+        if len(common_layers) > 1:
+            candidate_sets.append(common_layers)
+
+    best_auc = -1.0
+    best_layers: List[int] = common_layers
+    best_oof = np.zeros(len(y), dtype=np.float64)
+    for lset in candidate_sets:
+        X = build_feature_matrix(samples, lset)
+        oof, auc = cv_evaluate(X, y, args.folds, C=args.c)
+        print(f"[fit] layers={lset} cv_auc={auc:.4f}", file=sys.stderr)
+        if auc > best_auc:
+            best_auc = auc
+            best_layers = lset
+            best_oof = oof
+
+    threshold = float(args.threshold) if args.threshold is not None else calibrate_threshold(y, best_oof)
+    m_probe = simulate_3x_resample(y, best_oof, threshold, problem_ids=pids)
+
+    X_best = build_feature_matrix(samples, best_layers)
+    w, b = fit_l2_logreg(X_best, y, C=args.c)
+
+    profile = {
+        "version": 1,
+        "config_digest": digest,
+        "hidden_size": hidden_size,
+        "layers": best_layers,
+        "weights": [float(v) for v in w.tolist()],
+        "bias": float(b),
+        "threshold": float(threshold),
+        "flag_above": False,
+        "metrics": {
+            "cv_roc_auc": best_auc,
+            "length_baseline_roc_auc": auc_len,
+            "plain_acc": m_probe["plain_acc"],
+            "probe_3x_acc": m_probe["resample_3x_acc"],
+            "length_3x_acc": m_len["resample_3x_acc"],
+            "gain_vs_plain": m_probe["gain_vs_plain"],
+            "gain_vs_length": m_probe["resample_3x_acc"] - m_len["resample_3x_acc"],
+        },
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as f:
+        json.dump(profile, f, indent=2)
+
+    print(
+        json.dumps(
+            {
+                "selected_layers": best_layers,
+                "cv_roc_auc": round(best_auc, 4),
+                "length_roc_auc": round(auc_len, 4),
+                "plain_acc": round(m_probe["plain_acc"], 4),
+                "probe_3x_acc": round(m_probe["resample_3x_acc"], 4),
+                "length_3x_acc": round(m_len["resample_3x_acc"], 4),
+                "gain_vs_plain": round(m_probe["gain_vs_plain"], 4),
+                "gain_vs_length": round(m_probe["resample_3x_acc"] - m_len["resample_3x_acc"], 4),
+                "out": args.out,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    with open(args.probe, "r", encoding="utf-8") as f:
+        profile = json.load(f)
+    if profile["version"] != 1:
+        raise ValueError(f"Unsupported probe version: {profile['version']}")
+    if args.config or args.config_digest:
+        expected = resolve_config_digest(args.config, args.config_digest)
+        if profile["config_digest"].lower() != expected:
+            raise ValueError("Probe config_digest mismatch")
+
+    samples = load_dataset(args.tap_dir, args.labels)
+    layers = [int(li) for li in profile["layers"]]
+    X = build_feature_matrix(samples, layers)
+    w = np.asarray(profile["weights"], dtype=np.float32)
+    b = float(profile["bias"])
+    if X.shape[1] != w.shape[0]:
+        raise ValueError(f"Feature dim {X.shape[1]} != weights len {w.shape[0]}")
+
+    logits = X.astype(np.float64) @ w.astype(np.float64) + b
+    probs = sigmoid(logits)
+    y = np.array([s.correct for s in samples], dtype=np.int64)
+    pids = [s.problem_id for s in samples]
+    auc = roc_auc_score(y, probs)
+    m_probe = simulate_3x_resample(
+        y, probs, float(profile["threshold"]), flag_above=bool(profile.get("flag_above", False)), problem_ids=pids
+    )
+
+    X_len = np.array([[s.response_len] for s in samples], dtype=np.float32)
+    oof_len, auc_len = cv_evaluate(X_len, y, folds=min(5, len(y)), C=1.0)
+    t_len = calibrate_threshold(y, oof_len)
+    m_len = simulate_3x_resample(y, oof_len, t_len, problem_ids=pids)
+
+    print(
+        json.dumps(
+            {
+                "roc_auc": round(auc, 4),
+                "true_reject_rate": round(m_probe["true_reject_rate"], 4),
+                "false_reject_rate": round(m_probe["false_reject_rate"], 4),
+                "plain_acc": round(m_probe["plain_acc"], 4),
+                "probe_3x_acc": round(m_probe["resample_3x_acc"], 4),
+                "length_roc_auc": round(auc_len, 4),
+                "length_3x_acc": round(m_len["resample_3x_acc"], 4),
+                "gain_vs_plain": round(m_probe["gain_vs_plain"], 4),
+                "gain_vs_length": round(m_probe["resample_3x_acc"] - m_len["resample_3x_acc"], 4),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+class ResidualProbeTests(unittest.TestCase):
+    def test_synthetic_fit_eval_roundtrip(self) -> None:
+        rng = np.random.default_rng(7)
+        hidden = 16
+        layers = [30, 32, 34]
+        n_train = 80
+        n_test = 40
+        cfg_bytes = b'{"model_type":"deepseek_v41","hidden_size":16}'
+        expected_digest = hashlib.sha256(cfg_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "config.json")
+            with open(cfg_path, "wb") as f:
+                f.write(cfg_bytes)
+
+            def make_split(split_name: str, count: int) -> Tuple[str, str]:
+                tap_dir = os.path.join(td, split_name)
+                os.makedirs(tap_dir, exist_ok=True)
+                labels_path = os.path.join(td, f"{split_name}.jsonl")
+                with open(labels_path, "w", encoding="utf-8") as lf:
+                    for i in range(count):
+                        correct = i % 2 == 0
+                        signal = 1.5 if correct else -1.5
+                        arr = rng.normal(0.0, 0.4, size=(len(layers), 1, hidden)).astype(np.float32)
+                        arr[1, 0, 0] += signal
+                        arr[2, 0, 3] -= 0.8 * signal
+                        stem = f"tap-{1000 + i:04d}"
+                        np.save(os.path.join(tap_dir, f"{stem}.npy"), arr)
+                        side = {
+                            "file": f"{stem}.npy",
+                            "phase": "decode",
+                            "position": 10 + i,
+                            "prompt_tokens": 11 + i,
+                            "rows": 1,
+                            "site_ranges": [[30, 31], [32, 33], [34, 35]],
+                            "tail_ids": [42],
+                        }
+                        with open(os.path.join(tap_dir, f"{stem}.json"), "w", encoding="utf-8") as sf:
+                            json.dump(side, sf)
+                        lf.write(
+                            json.dumps(
+                                {
+                                    "id": stem,
+                                    "correct": correct,
+                                    "response_len": int(100 + rng.integers(0, 50)),
+                                }
+                            )
+                            + "\n"
+                        )
+                return tap_dir, labels_path
+
+            tr_dir, tr_labels = make_split("train", n_train)
+            te_dir, te_labels = make_split("test", n_test)
+            probe_out = os.path.join(td, "probe.json")
+
+            fit_args = argparse.Namespace(
+                tap_dir=tr_dir,
+                labels=tr_labels,
+                config=cfg_path,
+                config_digest=None,
+                layers=None,
+                layer_sets=None,
+                folds=5,
+                c=1.0,
+                threshold=None,
+                out=probe_out,
+            )
+            self.assertEqual(cmd_fit(fit_args), 0)
+
+            with open(probe_out, "r", encoding="utf-8") as f:
+                prof = json.load(f)
+            self.assertEqual(prof["version"], 1)
+            self.assertEqual(prof["config_digest"], expected_digest)
+            self.assertEqual(prof["hidden_size"], hidden)
+            self.assertEqual(len(prof["weights"]), len(prof["layers"]) * hidden)
+            self.assertGreater(prof["metrics"]["cv_roc_auc"], 0.95)
+            self.assertGreater(prof["metrics"]["gain_vs_plain"], 0.1)
+
+            eval_args = argparse.Namespace(
+                probe=probe_out,
+                tap_dir=te_dir,
+                labels=te_labels,
+                config=cfg_path,
+                config_digest=None,
+            )
+            self.assertEqual(cmd_eval(eval_args), 0)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--selftest", action="store_true", help="Run built-in unit tests")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_fit = sub.add_parser("fit", help="Fit a linear residual probe from tap records and labels")
+    p_fit.add_argument("--tap-dir", required=True)
+    p_fit.add_argument("--labels", required=True)
+    p_fit.add_argument("--config", default=None)
+    p_fit.add_argument("--config-digest", default=None)
+    p_fit.add_argument("--layers", default=None, help="Comma-separated layer indices")
+    p_fit.add_argument("--layer-sets", default=None, help="Semicolon-separated layer sets to compare")
+    p_fit.add_argument("--folds", type=int, default=5)
+    p_fit.add_argument("--c", type=float, default=1.0)
+    p_fit.add_argument("--threshold", type=float, default=None)
+    p_fit.add_argument("--out", required=True)
+
+    p_eval = sub.add_parser("eval", help="Evaluate a saved probe on held-out tap records")
+    p_eval.add_argument("--probe", required=True)
+    p_eval.add_argument("--tap-dir", required=True)
+    p_eval.add_argument("--labels", required=True)
+    p_eval.add_argument("--config", default=None)
+    p_eval.add_argument("--config-digest", default=None)
+
+    args = parser.parse_args(argv)
+    if args.selftest:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(ResidualProbeTests)
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if result.wasSuccessful() else 1
+    if args.cmd == "fit":
+        return cmd_fit(args)
+    if args.cmd == "eval":
+        return cmd_eval(args)
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
