@@ -1668,7 +1668,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
 /// DeepSeek-V4.1 tensor: what rank 0 tells every worker, its choices for the group as its own load makes them.
 fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool, size: usize) !Plan {
     const n = config.num_hidden_layers;
-    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .tensor = try dsv41_mod.TpPlan.forLeader(size == 2), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .tensor = try dsv41_mod.TpPlan.forLeader(.here(size)), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
 }
 
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
@@ -2118,7 +2118,7 @@ fn noteRoundTrip(us: i64) void {
 
 /// What a worker loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group from its plan.
 fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8, size: usize) dsv41_mod.InitOpts {
-    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tensor = pl.tensor, .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null, .pair_line = pl.mode == .tensor and size == 2 };
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tensor = pl.tensor, .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null, .pair_line = pl.mode == .tensor and dsv41_mod.Line.here(size).pair };
 }
 
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of

@@ -808,6 +808,9 @@ test "deepseek_v41 CED encode interior: a tensor pair's ranks both run its inter
         worker.ced_min_skip = 2 * 4096;
         host.tp = .{ .rank = 0, .size = 2 };
         worker.tp = .{ .rank = 1, .size = 2 };
+        // The pair's line (`Line`): its chunks may run encoder-only.
+        host.pair_line = true;
+        worker.pair_line = true;
         var parked: dsv41.Parked = .init(testing.allocator);
         defer dsv41.dropParked(&parked);
         TpLink.join(worker, &parked);
@@ -815,6 +818,8 @@ test "deepseek_v41 CED encode interior: a tensor pair's ranks both run its inter
         defer {
             host.tp = null;
             worker.tp = null;
+            host.pair_line = false;
+            worker.pair_line = false;
         }
         try testing.expect(aux.begin_prompt(rk[0].m, 1, .of(&p), .{}, 0, true).isOk());
         for (chunks) |r| {
@@ -1295,6 +1300,9 @@ test "deepseek_v41 read-ahead: rank 0 sends a state's prompt once, with the gen 
     defer host.tp = null;
     worker.tp = .{ .rank = 1, .size = 2 };
     defer worker.tp = null;
+    // The pair's line (`Line`): rank 0 sends its prompt.
+    host.pair_line = true;
+    defer host.pair_line = false;
     var pa: [64]u32 = undefined;
     for (&pa, 0..) |*x, i| x.* = @intCast(3 + (i * 37 + i * i) % 90);
     try testing.expect(aux.begin_prompt(host_t.m, 1, .of(&pa), .{}, 0, false).isOk());
@@ -1347,6 +1355,9 @@ test "deepseek_v41 early Engram reads both ranks before the first forward and pr
         worker.span = host.span;
         host.tp = .{ .rank = 0, .size = 2 };
         worker.tp = .{ .rank = 1, .size = 2 };
+        // The pair's line (`Line`): rank 0 sends its prompt and leads the cold chunk.
+        host.pair_line = true;
+        worker.pair_line = true;
         var parked: dsv41.Parked = .init(testing.allocator);
         defer dsv41.dropParked(&parked);
         TpLink.join(worker, &parked);
