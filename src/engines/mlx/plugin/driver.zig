@@ -1595,8 +1595,9 @@ fn concatRowParts(parts: []const mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_arra
 }
 
 /// Executes rank 0's forward and output drain after workers have been committed to a TP step.
-/// Any error here aborts the TP group out-of-band (`abortHostTpGroup`) so workers never hang in `allSum`
-/// and subsequent slot cleanup (`OP_PLUGIN_TP_FREE`) or retries fail immediately without blocking.
+/// Any error here (forward verdict failure OR post-forward drain failure) frees and clears every output
+/// handle (preserving single ownership) and aborts the TP group out-of-band (`abortHostTpGroup`) so
+/// workers never hang in `allSum` and retries/cleanup fail immediately without blocking.
 fn runHostTpForward(
     table: *const abi.ModelTable,
     m: *anyopaque,
@@ -1605,14 +1606,32 @@ fn runHostTpForward(
     out: *abi.ForwardOut,
     captured: []abi.Array,
 ) !void {
-    errdefer distributed.abortHostTpGroup(peer);
+    return runHostTpForwardWith(drainTpOutputs, table, m, f_tp, peer, out, captured);
+}
+
+fn runHostTpForwardWith(
+    comptime drain_fn: fn (*const abi.ForwardOut, []const abi.Array) anyerror!void,
+    table: *const abi.ModelTable,
+    m: *anyopaque,
+    f_tp: *const abi.Forward,
+    peer: *distributed.Peer,
+    out: *abi.ForwardOut,
+    captured: []abi.Array,
+) !void {
+    errdefer {
+        freeOut(out, captured);
+        out.logits = .{};
+        out.hidden = .{};
+        out.draft_probs = .{};
+        @memset(captured, .{});
+        distributed.abortHostTpGroup(peer);
+    }
     const v = table.forward(m, f_tp, out);
     if (!v.isOk()) {
-        freeOut(out, captured);
         log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ table.name.slice(), v.why.slice() });
         return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
     }
-    try drainTpOutputs(out, captured);
+    try drain_fn(out, captured);
 }
 
 /// Rank 0 tensor-parallel forward: validates supported features BEFORE broadcast, splits single-slot
@@ -3958,6 +3977,66 @@ test "plugin dist tensor: rank-0 post-dispatch failure aborts terminally and rej
     try t.expectError(error.DistWorkerLeft, distributed.broadcastPluginTpStep(&peer, .decode, 7, 0, &.{42}, false));
     try t.expectError(error.DistWorkerLeft, distributed.broadcastPluginTpBatch(&peer, &.{7}, &.{0}, 1, &.{42}, false));
     try t.expectError(error.DistWorkerLeft, distributed.broadcastPluginTpRollback(&peer, 7, 0, 0, 0));
+
+    // Post-forward drain failure (`MlxError` after `table.forward` returns `ok` with live arrays) frees and
+    // clears every output/capture handle with single ownership and aborts the group out-of-band.
+    var drain_fds: [2]std.c.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &drain_fds));
+    defer {
+        _ = std.c.close(drain_fds[0]);
+        _ = std.c.close(drain_fds[1]);
+    }
+    var drain_peer: distributed.Peer = .{
+        .link = .{ .group = .{ .ctx = null }, .rank = 0, .size = 2 },
+        .mode = .tensor,
+        .model = "/m/Llama",
+        .split = null,
+        .planned = true,
+        .ready = true,
+    };
+    drain_peer.link.bells[1] = .{ .fd = drain_fds[0] };
+    const OkOutputsTable = struct {
+        fn forward(_: *anyopaque, _: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const vals = [_]f32{ 1.0, 2.0 };
+            const l = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 2 }, 2, .float32);
+            const h = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 1, 2 }, 3, .float32);
+            const c = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 1, 2 }, 3, .float32);
+            out.logits = .{ .ctx = l.ctx };
+            out.hidden = .{ .ctx = h.ctx };
+            out.captured.?[0] = .{ .ctx = c.ctx };
+            return abi.Verdict.ok;
+        }
+        fn failDrain(_: *const abi.ForwardOut, _: []const abi.Array) !void {
+            return error.MlxError;
+        }
+    };
+    const ok_tbl: abi.ModelTable = .{
+        .name = .of("tp_drain_fail"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = &OkOutputsTable.forward,
+        .cache = &ch,
+        .weights = &wh,
+    };
+    var drain_cap = [_]abi.Array{.{}};
+    var drain_out: abi.ForwardOut = .{ .captured = &drain_cap };
+    try t.expectError(
+        error.MlxError,
+        runHostTpForwardWith(OkOutputsTable.failDrain, &ok_tbl, &dummy, &f_in, &drain_peer, &drain_out, &drain_cap),
+    );
+    try t.expect(drain_out.logits.ctx == null);
+    try t.expect(drain_out.hidden.ctx == null);
+    try t.expect(drain_out.draft_probs.ctx == null);
+    try t.expect(drain_cap[0].ctx == null);
+    freeOut(&drain_out, &drain_cap); // idempotent no-op after single-owner cleanup
+    try t.expect(drain_peer.aborted and drain_peer.failed and !drain_peer.ready and !drain_peer.planned);
+    var dpfd = [_]std.posix.pollfd{.{ .fd = drain_fds[1], .events = std.posix.POLL.IN, .revents = 0 }};
+    try t.expect((try std.posix.poll(&dpfd, 500)) > 0);
+    try t.expectEqual(@as(isize, 0), std.c.read(drain_fds[1], &b, 1));
 
     // Pre-broadcast feature and bounds checks refuse unsupported features and over-context prompts locally.
     const clean: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .{} };
