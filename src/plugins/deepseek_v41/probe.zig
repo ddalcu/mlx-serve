@@ -368,6 +368,13 @@ test "deepseek_v41 probe: refuses config digest mismatch, bad version, NaN/Inf, 
 
 test "deepseek_v41 probe: fitter-emitted profile loads and scores across boundary in LinearProbe" {
     const io = std.Io.Threaded.global_single_threaded.io();
+    const dep_check = std.process.run(testing.allocator, io, .{
+        .argv = &.{ "python3", "-c", "import numpy" },
+    }) catch return error.SkipZigTest;
+    defer testing.allocator.free(dep_check.stdout);
+    defer testing.allocator.free(dep_check.stderr);
+    if (dep_check.term != .exited or dep_check.term.exited != 0) return error.SkipZigTest;
+
     const cfg_bytes = "{\"model_type\":\"deepseek_v41\",\"num_hidden_layers\":2,\"hidden_size\":4}";
     const digest = configDigestHex(cfg_bytes);
 

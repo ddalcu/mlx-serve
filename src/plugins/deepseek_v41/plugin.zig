@@ -313,7 +313,8 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     const diag = env.span(.MLX_SERVE_DIAG) orelse "";
     const tap_mode = try ablation.parseTapMode(diag);
     const probe_path = ablation.parseProbePath(diag);
-    const dspark_on = if (tap_mode.capturesDecode() or probe_path != null) false else dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice()));
+    const tap_dir_on = if (env.span(.DSV41_TAP_DIR)) |setting| tapDir(setting) != null else false;
+    const dspark_on = if ((tap_dir_on and tap_mode.capturesDecode()) or probe_path != null) false else dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice()));
     m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
@@ -371,10 +372,11 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
                 } else {
                     tap.* = try ablation.StreamTap.init(gpa, m.mdl.n_layers, keep_rows, layer_subset);
                 }
-                m.mdl.stream_tap = tap;
+                errdefer tap.deinit();
                 // The diag buffer is one static slot per registration: a later load of this plugin rewrites it, so the
                 // model keeps its own copy rather than a path that can change under it.
                 m.tap_dir = try gpa.dupe(u8, tap_dir);
+                m.mdl.stream_tap = tap;
                 std.log.warn("deepseek_v41: the calibration tap is on (mode={s}): stream and last ids go to {s} (owner-only files)", .{ @tagName(m.tap_mode), tap_dir });
             }
         } else if (setting.len > 0 and !std.mem.eql(u8, setting, "0"))

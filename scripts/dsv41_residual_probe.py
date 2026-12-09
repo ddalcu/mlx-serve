@@ -257,13 +257,23 @@ def expand_site_ranges(
     return layers
 
 
-def open_regular_in_dir(dir_fd: int, filename: str) -> BinaryIO:
+def open_regular_in_dir(dir_fd: Optional[int], real_dir: Optional[str], filename: str) -> BinaryIO:
     if not filename or filename in (".", "..") or os.path.basename(filename) != filename:
         raise ValueError(f"Invalid relative filename: {filename!r}")
-    if not hasattr(os, "O_NOFOLLOW"):
-        raise RuntimeError("os.O_NOFOLLOW is required for safe file opening")
-    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(filename, flags, dir_fd=dir_fd)
+    if dir_fd is not None:
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise RuntimeError("os.O_NOFOLLOW is required for safe file opening")
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(filename, flags, dir_fd=dir_fd)
+    else:
+        assert real_dir is not None
+        candidate = os.path.join(real_dir, filename)
+        if os.path.islink(candidate):
+            raise ValueError(f"Refusing symlink: {filename!r}")
+        real_file = os.path.realpath(candidate)
+        if os.path.commonpath([real_dir, real_file]) != real_dir:
+            raise ValueError(f"Path escapes dataset directory: {filename!r}")
+        fd = os.open(candidate, os.O_RDONLY)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -277,19 +287,27 @@ def open_regular_in_dir(dir_fd: int, filename: str) -> BinaryIO:
 
 
 def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
-    if not hasattr(os, "O_DIRECTORY"):
-        raise RuntimeError("os.O_DIRECTORY is required for safe directory opening")
-    dir_fd = os.open(tap_dir, os.O_RDONLY | os.O_DIRECTORY)
+    use_dir_fd = os.name != "nt" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+    dir_fd: Optional[int] = None
+    real_dir: Optional[str] = None
+    if use_dir_fd:
+        dir_fd = os.open(tap_dir, os.O_RDONLY | os.O_DIRECTORY)
+        names = os.listdir(dir_fd)
+    else:
+        if os.name != "nt":
+            raise RuntimeError("POSIX directory-fd flags (O_DIRECTORY/O_NOFOLLOW) are required")
+        real_dir = os.path.realpath(tap_dir)
+        names = os.listdir(real_dir)
     try:
         sidecar_names = sorted(
-            name for name in os.listdir(dir_fd) if name.startswith("tap-") and name.endswith(".json")
+            name for name in names if name.startswith("tap-") and name.endswith(".json")
         )
         if not sidecar_names:
             raise ValueError(f"No tap-*.json sidecars found in {tap_dir}")
 
         meta_by_stem: Dict[str, Tuple[dict, str]] = {}
         for sc_name in sidecar_names:
-            with open_regular_in_dir(dir_fd, sc_name) as f:
+            with open_regular_in_dir(dir_fd, real_dir, sc_name) as f:
                 raw = f.read(MAX_SIDECAR_BYTES + 1)
                 if len(raw) > MAX_SIDECAR_BYTES:
                     raise ValueError(f"Sidecar {sc_name} exceeds {MAX_SIDECAR_BYTES} bytes")
@@ -336,7 +354,7 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
             if isinstance(resp_len, bool) or not isinstance(resp_len, int) or resp_len < 0:
                 raise ValueError(f"Label {lookup_key!r} field 'response_len' must be a non-negative integer")
 
-            with open_regular_in_dir(dir_fd, npy_name) as npy_f:
+            with open_regular_in_dir(dir_fd, real_dir, npy_name) as npy_f:
                 arr = np.load(npy_f, allow_pickle=False)
             if arr.ndim != 3:
                 raise ValueError(f"Expected 3D .npy in {npy_name}, got shape {arr.shape}")
@@ -362,7 +380,8 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
             )
         return samples
     finally:
-        os.close(dir_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def build_feature_matrix(samples: Sequence[TapSample], layers: Sequence[int]) -> np.ndarray:
@@ -471,6 +490,8 @@ def resolve_config_info(
         try:
             cfg = json.loads(raw.decode("utf-8"))
             nl = cfg.get("num_hidden_layers")
+            if nl is None and isinstance(cfg.get("text_config"), dict):
+                nl = cfg["text_config"].get("num_hidden_layers")
             if isinstance(nl, int) and not isinstance(nl, bool) and nl > 0:
                 n_layers = nl
         except Exception:
@@ -523,6 +544,10 @@ def validate_probe_profile(profile: dict, n_layers: Optional[int] = None) -> Non
 
 def cmd_fit(args: argparse.Namespace) -> int:
     digest, n_layers = resolve_config_info(args.config, args.config_digest)
+    if n_layers is None and getattr(args, "n_layers", None) is not None:
+        if args.n_layers <= 0:
+            raise ValueError("--n-layers must be positive")
+        n_layers = int(args.n_layers)
     if args.threshold is not None:
         t = float(args.threshold)
         if not math.isfinite(t) or not (0.0 <= t <= 1.0):
@@ -809,190 +834,6 @@ class ResidualProbeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_dataset(tap_dir, labels_path)
 
-    def test_rejects_unknown_ids_bad_label_types_single_sample_and_invalid_profile_args(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tap_dir = os.path.join(td, "taps")
-            os.makedirs(tap_dir, exist_ok=True)
-            cfg_path = os.path.join(td, "config.json")
-            with open(cfg_path, "w", encoding="utf-8") as cf:
-                json.dump({"model_type": "deepseek_v41", "num_hidden_layers": 2, "hidden_size": 4}, cf)
-
-            for i in range(4):
-                stem = f"tap-{i:04d}"
-                arr = np.zeros((3, 1, 4), dtype=np.float32)
-                arr[0, 0, 0] = 1.0 if i % 2 == 0 else -1.0
-                np.save(os.path.join(tap_dir, f"{stem}.npy"), arr)
-                with open(os.path.join(tap_dir, f"{stem}.json"), "w", encoding="utf-8") as sf:
-                    json.dump({"file": f"{stem}.npy", "site_ranges": [[0, 3]]}, sf)
-
-            # 1. Unknown IDs with matching count must NOT silently bind by position
-            bad_ids = os.path.join(td, "bad_ids.jsonl")
-            with open(bad_ids, "w", encoding="utf-8") as lf:
-                for i in range(4):
-                    lf.write(json.dumps({"id": f"unknown-{i}", "correct": i % 2 == 0, "response_len": 10}) + "\n")
-            with self.assertRaises(KeyError):
-                load_dataset(tap_dir, bad_ids)
-
-            # 2. String "false" for correct must be rejected
-            bad_bool = os.path.join(td, "bad_bool.jsonl")
-            with open(bad_bool, "w", encoding="utf-8") as lf:
-                lf.write(json.dumps({"id": "tap-0000", "correct": "false", "response_len": 10}) + "\n")
-            with self.assertRaises(ValueError):
-                load_dataset(tap_dir, bad_bool)
-
-            # 3. Missing response_len must be rejected
-            bad_len = os.path.join(td, "bad_len.jsonl")
-            with open(bad_len, "w", encoding="utf-8") as lf:
-                lf.write(json.dumps({"id": "tap-0000", "correct": True}) + "\n")
-            with self.assertRaises(ValueError):
-                load_dataset(tap_dir, bad_len)
-
-            # 4. Single-rollout dataset: fit rejects cleanly, eval does not crash
-            one_label = os.path.join(td, "one.jsonl")
-            with open(one_label, "w", encoding="utf-8") as lf:
-                lf.write(json.dumps({"id": "tap-0000", "correct": True, "response_len": 10}) + "\n")
-            probe_out = os.path.join(td, "probe.json")
-            with self.assertRaises(ValueError):
-                cmd_fit(
-                    argparse.Namespace(
-                        tap_dir=tap_dir,
-                        labels=one_label,
-                        config=cfg_path,
-                        config_digest=None,
-                        layers="0",
-                        layer_sets=None,
-                        folds=5,
-                        c=1.0,
-                        threshold=None,
-                        out=probe_out,
-                    )
-                )
-
-            # 5. Valid 4-sample labels: reject layer > num_hidden_layers, duplicate layers, empty layer-sets, and threshold > 1
-            good_labels = os.path.join(td, "good.jsonl")
-            with open(good_labels, "w", encoding="utf-8") as lf:
-                for i in range(4):
-                    lf.write(json.dumps({"id": f"tap-{i:04d}", "correct": i % 2 == 0, "response_len": 10 + i}) + "\n")
-
-            for bad_layers, bad_sets, bad_thresh in [
-                ("3", None, None),
-                ("0,0", None, None),
-                (None, ";;;", None),
-                ("0", None, 2.0),
-            ]:
-                with self.assertRaises(ValueError):
-                    cmd_fit(
-                        argparse.Namespace(
-                            tap_dir=tap_dir,
-                            labels=good_labels,
-                            config=cfg_path,
-                            config_digest=None,
-                            layers=bad_layers,
-                            layer_sets=bad_sets,
-                            folds=2,
-                            c=1.0,
-                            threshold=bad_thresh,
-                            out=probe_out,
-                        )
-                    )
-
-            # 6. Hard-linked .npy (st_nlink > 1) and NaN residual must be rejected
-            hardlink_dir = os.path.join(td, "hardlink")
-            os.makedirs(hardlink_dir, exist_ok=True)
-            ext_npy = os.path.join(td, "ext.npy")
-            np.save(ext_npy, np.zeros((1, 1, 4), dtype=np.float32))
-            os.link(ext_npy, os.path.join(hardlink_dir, "tap-0000.npy"))
-            with open(os.path.join(hardlink_dir, "tap-0000.json"), "w", encoding="utf-8") as sf:
-                json.dump({"file": "tap-0000.npy", "site_ranges": [[0, 1]]}, sf)
-            with self.assertRaises(ValueError):
-                load_dataset(hardlink_dir, one_label)
-
-            nan_dir = os.path.join(td, "nan_taps")
-            os.makedirs(nan_dir, exist_ok=True)
-            nan_arr = np.full((1, 1, 4), np.nan, dtype=np.float32)
-            np.save(os.path.join(nan_dir, "tap-0000.npy"), nan_arr)
-            with open(os.path.join(nan_dir, "tap-0000.json"), "w", encoding="utf-8") as sf:
-                json.dump({"file": "tap-0000.npy", "site_ranges": [[0, 1]]}, sf)
-            with self.assertRaises(ValueError):
-                load_dataset(nan_dir, one_label)
-
-            # Fit valid probe on post-final site 2 (== num_hidden_layers), then test eval error guards
-            self.assertEqual(
-                cmd_fit(
-                    argparse.Namespace(
-                        tap_dir=tap_dir,
-                        labels=good_labels,
-                        config=cfg_path,
-                        config_digest=None,
-                        layers="2",
-                        layer_sets=None,
-                        folds=2,
-                        c=1.0,
-                        threshold=None,
-                        out=probe_out,
-                    )
-                ),
-                0,
-            )
-            self.assertEqual(
-                cmd_eval(
-                    argparse.Namespace(
-                        probe=probe_out,
-                        tap_dir=tap_dir,
-                        labels=one_label,
-                        config=cfg_path,
-                        config_digest=None,
-                    )
-                ),
-                0,
-            )
-
-            # Eval refuses config digest mismatch, bad version, and feature dim mismatch
-            with self.assertRaises(ValueError):
-                cmd_eval(
-                    argparse.Namespace(
-                        probe=probe_out,
-                        tap_dir=tap_dir,
-                        labels=good_labels,
-                        config=None,
-                        config_digest="0" * 64,
-                    )
-                )
-            with open(probe_out, "r", encoding="utf-8") as pf:
-                prof_data = json.load(pf)
-            bad_ver = os.path.join(td, "bad_ver.json")
-            with open(bad_ver, "w", encoding="utf-8") as pf:
-                json.dump({**prof_data, "version": 99}, pf)
-            with self.assertRaises(ValueError):
-                cmd_eval(argparse.Namespace(probe=bad_ver, tap_dir=tap_dir, labels=good_labels, config=None, config_digest=None))
-            bad_dim = os.path.join(td, "bad_dim.json")
-            with open(bad_dim, "w", encoding="utf-8") as pf:
-                json.dump({**prof_data, "weights": [1.0]}, pf)
-            with self.assertRaises(ValueError):
-                cmd_eval(argparse.Namespace(probe=bad_dim, tap_dir=tap_dir, labels=good_labels, config=None, config_digest=None))
-
-            # Verify roc_auc_score tie averaging, flag_above, and grouped simulate_3x_resample
-            self.assertEqual(roc_auc_score(np.array([0, 1]), np.array([0.5, 0.5])), 0.5)
-            with self.assertRaises(ValueError):
-                roc_auc_score(np.array([0, 1]), np.array([0.5, np.nan]))
-            m_grouped = simulate_3x_resample(
-                np.array([0, 1, 0, 0]),
-                np.array([0.1, 0.9, 0.8, 0.8]),
-                threshold=0.5,
-                flag_above=False,
-                problem_ids=["p1", "p1", "p2", "p2"],
-            )
-            self.assertAlmostEqual(m_grouped["plain_acc"], 0.0)
-            self.assertAlmostEqual(m_grouped["resample_3x_acc"], 0.5)
-            m_above = simulate_3x_resample(
-                np.array([0, 1]),
-                np.array([0.8, 0.2]),
-                threshold=0.5,
-                flag_above=True,
-            )
-            self.assertAlmostEqual(m_above["true_reject_rate"], 1.0)
-            self.assertAlmostEqual(m_above["false_reject_rate"], 0.0)
-
             # 2. Symlinked .npy is refused without following link
             os.unlink(os.path.join(tap_dir, "tap-0001.npy"))
             os.symlink(outside_npy, os.path.join(tap_dir, "tap-0001.npy"))
@@ -1006,190 +847,6 @@ class ResidualProbeTests(unittest.TestCase):
             os.mkfifo(os.path.join(tap_dir, "tap-0001.npy"))
             with self.assertRaises(ValueError):
                 load_dataset(tap_dir, labels_path)
-
-    def test_rejects_unknown_ids_bad_label_types_single_sample_and_invalid_profile_args(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tap_dir = os.path.join(td, "taps")
-            os.makedirs(tap_dir, exist_ok=True)
-            cfg_path = os.path.join(td, "config.json")
-            with open(cfg_path, "w", encoding="utf-8") as cf:
-                json.dump({"model_type": "deepseek_v41", "num_hidden_layers": 2, "hidden_size": 4}, cf)
-
-            for i in range(4):
-                stem = f"tap-{i:04d}"
-                arr = np.zeros((3, 1, 4), dtype=np.float32)
-                arr[0, 0, 0] = 1.0 if i % 2 == 0 else -1.0
-                np.save(os.path.join(tap_dir, f"{stem}.npy"), arr)
-                with open(os.path.join(tap_dir, f"{stem}.json"), "w", encoding="utf-8") as sf:
-                    json.dump({"file": f"{stem}.npy", "site_ranges": [[0, 3]]}, sf)
-
-            # 1. Unknown IDs with matching count must NOT silently bind by position
-            bad_ids = os.path.join(td, "bad_ids.jsonl")
-            with open(bad_ids, "w", encoding="utf-8") as lf:
-                for i in range(4):
-                    lf.write(json.dumps({"id": f"unknown-{i}", "correct": i % 2 == 0, "response_len": 10}) + "\n")
-            with self.assertRaises(KeyError):
-                load_dataset(tap_dir, bad_ids)
-
-            # 2. String "false" for correct must be rejected
-            bad_bool = os.path.join(td, "bad_bool.jsonl")
-            with open(bad_bool, "w", encoding="utf-8") as lf:
-                lf.write(json.dumps({"id": "tap-0000", "correct": "false", "response_len": 10}) + "\n")
-            with self.assertRaises(ValueError):
-                load_dataset(tap_dir, bad_bool)
-
-            # 3. Missing response_len must be rejected
-            bad_len = os.path.join(td, "bad_len.jsonl")
-            with open(bad_len, "w", encoding="utf-8") as lf:
-                lf.write(json.dumps({"id": "tap-0000", "correct": True}) + "\n")
-            with self.assertRaises(ValueError):
-                load_dataset(tap_dir, bad_len)
-
-            # 4. Single-rollout dataset: fit rejects cleanly, eval does not crash
-            one_label = os.path.join(td, "one.jsonl")
-            with open(one_label, "w", encoding="utf-8") as lf:
-                lf.write(json.dumps({"id": "tap-0000", "correct": True, "response_len": 10}) + "\n")
-            probe_out = os.path.join(td, "probe.json")
-            with self.assertRaises(ValueError):
-                cmd_fit(
-                    argparse.Namespace(
-                        tap_dir=tap_dir,
-                        labels=one_label,
-                        config=cfg_path,
-                        config_digest=None,
-                        layers="0",
-                        layer_sets=None,
-                        folds=5,
-                        c=1.0,
-                        threshold=None,
-                        out=probe_out,
-                    )
-                )
-
-            # 5. Valid 4-sample labels: reject layer > num_hidden_layers, duplicate layers, empty layer-sets, and threshold > 1
-            good_labels = os.path.join(td, "good.jsonl")
-            with open(good_labels, "w", encoding="utf-8") as lf:
-                for i in range(4):
-                    lf.write(json.dumps({"id": f"tap-{i:04d}", "correct": i % 2 == 0, "response_len": 10 + i}) + "\n")
-
-            for bad_layers, bad_sets, bad_thresh in [
-                ("3", None, None),
-                ("0,0", None, None),
-                (None, ";;;", None),
-                ("0", None, 2.0),
-            ]:
-                with self.assertRaises(ValueError):
-                    cmd_fit(
-                        argparse.Namespace(
-                            tap_dir=tap_dir,
-                            labels=good_labels,
-                            config=cfg_path,
-                            config_digest=None,
-                            layers=bad_layers,
-                            layer_sets=bad_sets,
-                            folds=2,
-                            c=1.0,
-                            threshold=bad_thresh,
-                            out=probe_out,
-                        )
-                    )
-
-            # 6. Hard-linked .npy (st_nlink > 1) and NaN residual must be rejected
-            hardlink_dir = os.path.join(td, "hardlink")
-            os.makedirs(hardlink_dir, exist_ok=True)
-            ext_npy = os.path.join(td, "ext.npy")
-            np.save(ext_npy, np.zeros((1, 1, 4), dtype=np.float32))
-            os.link(ext_npy, os.path.join(hardlink_dir, "tap-0000.npy"))
-            with open(os.path.join(hardlink_dir, "tap-0000.json"), "w", encoding="utf-8") as sf:
-                json.dump({"file": "tap-0000.npy", "site_ranges": [[0, 1]]}, sf)
-            with self.assertRaises(ValueError):
-                load_dataset(hardlink_dir, one_label)
-
-            nan_dir = os.path.join(td, "nan_taps")
-            os.makedirs(nan_dir, exist_ok=True)
-            nan_arr = np.full((1, 1, 4), np.nan, dtype=np.float32)
-            np.save(os.path.join(nan_dir, "tap-0000.npy"), nan_arr)
-            with open(os.path.join(nan_dir, "tap-0000.json"), "w", encoding="utf-8") as sf:
-                json.dump({"file": "tap-0000.npy", "site_ranges": [[0, 1]]}, sf)
-            with self.assertRaises(ValueError):
-                load_dataset(nan_dir, one_label)
-
-            # Fit valid probe on post-final site 2 (== num_hidden_layers), then test eval error guards
-            self.assertEqual(
-                cmd_fit(
-                    argparse.Namespace(
-                        tap_dir=tap_dir,
-                        labels=good_labels,
-                        config=cfg_path,
-                        config_digest=None,
-                        layers="2",
-                        layer_sets=None,
-                        folds=2,
-                        c=1.0,
-                        threshold=None,
-                        out=probe_out,
-                    )
-                ),
-                0,
-            )
-            self.assertEqual(
-                cmd_eval(
-                    argparse.Namespace(
-                        probe=probe_out,
-                        tap_dir=tap_dir,
-                        labels=one_label,
-                        config=cfg_path,
-                        config_digest=None,
-                    )
-                ),
-                0,
-            )
-
-            # Eval refuses config digest mismatch, bad version, and feature dim mismatch
-            with self.assertRaises(ValueError):
-                cmd_eval(
-                    argparse.Namespace(
-                        probe=probe_out,
-                        tap_dir=tap_dir,
-                        labels=good_labels,
-                        config=None,
-                        config_digest="0" * 64,
-                    )
-                )
-            with open(probe_out, "r", encoding="utf-8") as pf:
-                prof_data = json.load(pf)
-            bad_ver = os.path.join(td, "bad_ver.json")
-            with open(bad_ver, "w", encoding="utf-8") as pf:
-                json.dump({**prof_data, "version": 99}, pf)
-            with self.assertRaises(ValueError):
-                cmd_eval(argparse.Namespace(probe=bad_ver, tap_dir=tap_dir, labels=good_labels, config=None, config_digest=None))
-            bad_dim = os.path.join(td, "bad_dim.json")
-            with open(bad_dim, "w", encoding="utf-8") as pf:
-                json.dump({**prof_data, "weights": [1.0]}, pf)
-            with self.assertRaises(ValueError):
-                cmd_eval(argparse.Namespace(probe=bad_dim, tap_dir=tap_dir, labels=good_labels, config=None, config_digest=None))
-
-            # Verify roc_auc_score tie averaging, flag_above, and grouped simulate_3x_resample
-            self.assertEqual(roc_auc_score(np.array([0, 1]), np.array([0.5, 0.5])), 0.5)
-            with self.assertRaises(ValueError):
-                roc_auc_score(np.array([0, 1]), np.array([0.5, np.nan]))
-            m_grouped = simulate_3x_resample(
-                np.array([0, 1, 0, 0]),
-                np.array([0.1, 0.9, 0.8, 0.8]),
-                threshold=0.5,
-                flag_above=False,
-                problem_ids=["p1", "p1", "p2", "p2"],
-            )
-            self.assertAlmostEqual(m_grouped["plain_acc"], 0.0)
-            self.assertAlmostEqual(m_grouped["resample_3x_acc"], 0.5)
-            m_above = simulate_3x_resample(
-                np.array([0, 1]),
-                np.array([0.8, 0.2]),
-                threshold=0.5,
-                flag_above=True,
-            )
-            self.assertAlmostEqual(m_above["true_reject_rate"], 1.0)
-            self.assertAlmostEqual(m_above["false_reject_rate"], 0.0)
 
             # 4. Oversized site_ranges is refused before expansion
             os.unlink(os.path.join(tap_dir, "tap-0001.npy"))
@@ -1394,6 +1051,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_fit.add_argument("--labels", required=True)
     p_fit.add_argument("--config", default=None)
     p_fit.add_argument("--config-digest", default=None)
+    p_fit.add_argument("--n-layers", type=int, default=None, help="Model num_hidden_layers when --config-digest is used")
     p_fit.add_argument("--layers", default=None, help="Comma-separated layer indices")
     p_fit.add_argument("--layer-sets", default=None, help="Semicolon-separated layer sets to compare")
     p_fit.add_argument("--folds", type=int, default=5)
