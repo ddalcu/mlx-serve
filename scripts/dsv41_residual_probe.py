@@ -19,6 +19,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from dataclasses import dataclass
 from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple
 
@@ -77,19 +78,25 @@ def stratified_kfold_indices(
         for idx, pid in enumerate(problem_ids):
             key = pid if pid is not None else f"__row_{idx}"
             groups.setdefault(key, []).append(idx)
-        pos_groups = [g for g in groups.values() if np.mean(y[g]) >= 0.5]
-        neg_groups = [g for g in groups.values() if np.mean(y[g]) < 0.5]
-        if len(pos_groups) >= 2 and len(neg_groups) >= 2:
-            rng.shuffle(pos_groups)
-            rng.shuffle(neg_groups)
-            kf = max(2, min(k, len(pos_groups), len(neg_groups)))
-            pos_folds = [pos_groups[i::kf] for i in range(kf)]
-            neg_folds = [neg_groups[i::kf] for i in range(kf)]
+        if len(groups) >= 2:
+            pos_groups = [g for g in groups.values() if np.mean(y[g]) >= 0.5]
+            neg_groups = [g for g in groups.values() if np.mean(y[g]) < 0.5]
             all_idx = np.arange(len(y))
+            if len(pos_groups) >= 2 and len(neg_groups) >= 2:
+                rng.shuffle(pos_groups)
+                rng.shuffle(neg_groups)
+                kf = max(2, min(k, len(pos_groups), len(neg_groups)))
+                pos_folds = [pos_groups[i::kf] for i in range(kf)]
+                neg_folds = [neg_groups[i::kf] for i in range(kf)]
+                fold_groups = [pos_folds[f] + neg_folds[f] for f in range(kf)]
+            else:
+                all_groups = list(groups.values())
+                rng.shuffle(all_groups)
+                kf = max(2, min(k, len(all_groups)))
+                fold_groups = [all_groups[i::kf] for i in range(kf)]
             splits: List[Tuple[np.ndarray, np.ndarray]] = []
-            for fold in range(kf):
-                val_list = [idx for g in (pos_folds[fold] + neg_folds[fold]) for idx in g]
-                val = np.array(val_list, dtype=np.int64)
+            for fg in fold_groups:
+                val = np.array([idx for g in fg for idx in g], dtype=np.int64)
                 mask = np.ones(len(y), dtype=bool)
                 mask[val] = False
                 splits.append((all_idx[mask], val))
@@ -261,9 +268,9 @@ def open_regular_in_dir(dir_fd: Optional[int], real_dir: Optional[str], filename
     if not filename or filename in (".", "..") or os.path.basename(filename) != filename:
         raise ValueError(f"Invalid relative filename: {filename!r}")
     if dir_fd is not None:
-        if not hasattr(os, "O_NOFOLLOW"):
-            raise RuntimeError("os.O_NOFOLLOW is required for safe file opening")
-        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+            raise RuntimeError("os.O_NOFOLLOW and os.O_NONBLOCK are required for safe file opening")
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         fd = os.open(filename, flags, dir_fd=dir_fd)
     else:
         assert real_dir is not None
@@ -358,6 +365,8 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
                 arr = np.load(npy_f, allow_pickle=False)
             if arr.ndim != 3:
                 raise ValueError(f"Expected 3D .npy in {npy_name}, got shape {arr.shape}")
+            if arr.shape[1] == 0 or arr.shape[2] == 0:
+                raise ValueError(f"Empty rows/hidden dim in {npy_name}: shape {arr.shape}")
             if arr.shape[0] > MAX_SITES:
                 raise ValueError(f"Site count {arr.shape[0]} in {npy_name} exceeds limit {MAX_SITES}")
             if not np.all(np.isfinite(arr)):
@@ -672,8 +681,7 @@ def cmd_fit(args: argparse.Namespace) -> int:
 def cmd_eval(args: argparse.Namespace) -> int:
     with open(args.probe, "r", encoding="utf-8") as f:
         profile = json.load(f)
-    if profile["version"] != 1:
-        raise ValueError(f"Unsupported probe version: {profile['version']}")
+    validate_probe_profile(profile)
     if args.config or args.config_digest:
         expected, _ = resolve_config_info(args.config, args.config_digest)
         if profile["config_digest"].lower() != expected:
@@ -700,7 +708,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     if n_pos >= 2 and n_neg >= 2:
         X_len = np.array([[s.response_len] for s in samples], dtype=np.float32)
-        oof_len, auc_len_val = cv_evaluate(X_len, y, folds=min(5, len(y)), C=1.0)
+        oof_len, auc_len_val = cv_evaluate(X_len, y, folds=min(5, len(y)), C=1.0, problem_ids=pids)
         t_len = calibrate_threshold(y, oof_len)
         m_len = simulate_3x_resample(y, oof_len, t_len, problem_ids=pids)
         auc_len: Optional[float] = round(auc_len_val, 4)
@@ -853,6 +861,19 @@ class ResidualProbeTests(unittest.TestCase):
             np.save(os.path.join(tap_dir, "tap-0001.npy"), np.zeros((1, 1, 4), dtype=np.float32))
             with open(os.path.join(tap_dir, "tap-0001.json"), "w", encoding="utf-8") as sf:
                 json.dump({"file": "tap-0001.npy", "site_ranges": [[0, 1000000000]]}, sf)
+            with self.assertRaises(ValueError):
+                load_dataset(tap_dir, labels_path)
+
+            # 5. Missing os.O_NONBLOCK fails closed
+            with mock.patch.object(os, "O_NONBLOCK", None):
+                delattr(os, "O_NONBLOCK")
+                with self.assertRaises(RuntimeError):
+                    load_dataset(tap_dir, labels_path)
+
+            # 6. 0-row .npy is rejected cleanly
+            np.save(os.path.join(tap_dir, "tap-0001.npy"), np.zeros((1, 0, 4), dtype=np.float32))
+            with open(os.path.join(tap_dir, "tap-0001.json"), "w", encoding="utf-8") as sf:
+                json.dump({"file": "tap-0001.npy", "site_ranges": [[0, 1]]}, sf)
             with self.assertRaises(ValueError):
                 load_dataset(tap_dir, labels_path)
 
@@ -1039,6 +1060,21 @@ class ResidualProbeTests(unittest.TestCase):
             )
             self.assertAlmostEqual(m_above["true_reject_rate"], 1.0)
             self.assertAlmostEqual(m_above["false_reject_rate"], 0.0)
+
+            # Verify grouped CV never leaks problem_id even when all groups have mean >= 0.5
+            y_grp = np.array([1, 1, 0, 1, 1, 0, 1, 1, 0])
+            pids_grp = ["g1", "g1", "g1", "g2", "g2", "g2", "g3", "g3", "g3"]
+            for tr, va in stratified_kfold_indices(y_grp, 3, problem_ids=pids_grp):
+                tr_pids = {pids_grp[i] for i in tr}
+                va_pids = {pids_grp[i] for i in va}
+                self.assertEqual(tr_pids & va_pids, set())
+
+            # Eval rejects NaN / out-of-range threshold in profile even on 1-class set
+            bad_prof = os.path.join(td, "bad_prof.json")
+            with open(bad_prof, "w", encoding="utf-8") as pf:
+                json.dump({**prof_data, "threshold": 9.9}, pf)
+            with self.assertRaises(ValueError):
+                cmd_eval(argparse.Namespace(probe=bad_prof, tap_dir=tap_dir, labels=one_label, config=None, config_digest=None))
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

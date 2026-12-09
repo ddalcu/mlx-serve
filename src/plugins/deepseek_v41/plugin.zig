@@ -110,6 +110,7 @@ pub const Model = struct {
     tap_dir: ?[]const u8 = null,
     tap_mode: ablation.TapMode = .prompt,
     probe: ?ablation.probe.LinearProbe = null,
+    last_probe_score: ?ablation.probe.Score = null,
 };
 
 /// A state off the module, with its identity (`Dsv41Model.state_gen`).
@@ -329,6 +330,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     m.tap_dir = null;
     m.tap_mode = tap_mode;
     m.probe = null;
+    m.last_probe_score = null;
     // Calibration (`MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`): stream at configured layers, written owner-only.
     // A Thunderbolt pair's leader is fine: it records the layers it runs and the sidecar names their runs (the worker runs
     // the module directly and records nothing). A tensor split is not: it holds a shard of each layer's stream, which
@@ -713,8 +715,11 @@ fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, ro
         _ = mlx.mlx_array_free(logits);
     };
     if (tap) |t| {
-        if (m.probe) |*p| if (phase == .decode) scoreTapProbe(p, t, pos) catch |e| {
-            std.log.err("deepseek_v41: probe scoring failed: {t}", .{e});
+        if (m.probe) |*p| if (phase == .decode) {
+            m.last_probe_score = scoreTapProbe(p, t, pos) catch |e| blk: {
+                std.log.err("deepseek_v41: probe scoring failed: {t}", .{e});
+                break :blk null;
+            };
         };
         if (m.tap_dir) |tap_dir| if (m.tap_mode.captures(phase == .prompt)) {
             // The split prefill's final-token span is one row, so `Ids.of` leaves its id on the device (`host_ids` empty):
@@ -738,7 +743,7 @@ fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, ro
     return o;
 }
 
-fn scoreTapProbe(p: *const ablation.probe.LinearProbe, tap: *const ablation.StreamTap, pos: usize) !void {
+fn scoreTapProbe(p: *const ablation.probe.LinearProbe, tap: *const ablation.StreamTap, pos: usize) !ablation.probe.Score {
     const res = try gpa.alloc([]const f32, tap.sites.len);
     defer gpa.free(res);
     @memset(res, &.{});
@@ -752,6 +757,7 @@ fn scoreTapProbe(p: *const ablation.probe.LinearProbe, tap: *const ablation.Stre
     }
     const sc = try p.score(res);
     std.log.info("[dsv41-probe] pos={d} logit={d:.4} prob={d:.4} flagged={}", .{ pos, sc.logit, sc.prob, sc.flagged });
+    return sc;
 }
 
 /// The rows of one prompt call: a plugin-streamed bank's up to `bill.stream_call_rows`; an MLX pack's the most whose pairs

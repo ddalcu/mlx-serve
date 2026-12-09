@@ -367,10 +367,13 @@ test "deepseek_v41 probe: refuses config digest mismatch, bad version, NaN/Inf, 
 }
 
 test "deepseek_v41 probe: fitter-emitted profile loads and scores across boundary in LinearProbe" {
-    const io = std.Io.Threaded.global_single_threaded.io();
+    const io = std.testing.io;
     const dep_check = std.process.run(testing.allocator, io, .{
         .argv = &.{ "python3", "-c", "import numpy" },
-    }) catch return error.SkipZigTest;
+    }) catch |e| switch (e) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return e,
+    };
     defer testing.allocator.free(dep_check.stdout);
     defer testing.allocator.free(dep_check.stderr);
     if (dep_check.term != .exited or dep_check.term.exited != 0) return error.SkipZigTest;
@@ -432,7 +435,7 @@ test "deepseek_v41 probe: fitter-emitted profile loads and scores across boundar
     const probe_path = try std.fmt.allocPrint(testing.allocator, "{s}/probe.json", .{root});
     defer testing.allocator.free(probe_path);
 
-    const res = std.process.run(testing.allocator, io, .{
+    const res = try std.process.run(testing.allocator, io, .{
         .argv = &.{
             "python3",
             "scripts/dsv41_residual_probe.py",
@@ -450,7 +453,7 @@ test "deepseek_v41 probe: fitter-emitted profile loads and scores across boundar
             "--out",
             probe_path,
         },
-    }) catch return error.SkipZigTest;
+    });
     defer testing.allocator.free(res.stdout);
     defer testing.allocator.free(res.stderr);
     if (res.term != .exited or res.term.exited != 0) {

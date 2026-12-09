@@ -969,7 +969,7 @@ test "deepseek_v41 ablation forward: decode-mode StreamTap with layer subset wri
     try testing.expectEqual(subset.len * 1 * model.cfg.hidden_size * 4, npy_bytes.len - hdr_len);
 }
 
-test "deepseek_v41 ablation forward: armed LinearProbe scores decode steps without MissingLayerResidual" {
+test "deepseek_v41 ablation forward: armed LinearProbe scores decode steps and composes with tap dump_mask" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -977,36 +977,64 @@ test "deepseek_v41 ablation forward: armed LinearProbe scores decode steps witho
     const t = try Twin.open(files, "");
     defer t.close();
 
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
     const model: *v41.Model = @ptrCast(@alignCast(t.m));
     const dim = model.cfg.hidden_size;
     const n_sites = model.mdl.n_layers + 1;
-    const digest = ablation.probe.configDigestHex(files[0].bytes);
     const w = try testing.allocator.alloc(f32, dim);
     defer testing.allocator.free(w);
-    @memset(w, 0.1);
-    const layers = try testing.allocator.dupe(usize, &.{n_sites - 1});
+    @memset(w, 0.0);
     const probe_val: ablation.probe.LinearProbe = .{
         .gpa = testing.allocator,
         .hidden_size = dim,
-        .layers = layers,
+        .layers = try testing.allocator.dupe(usize, &.{n_sites - 1}),
         .weights = try testing.allocator.dupe(f32, w),
-        .bias = 0.0,
+        .bias = 1.0,
         .threshold = 0.5,
         .flag_above = false,
     };
-    var tap = try ablation.StreamTap.init(testing.allocator, model.mdl.n_layers, 1, probe_val.layers);
+    const combined = [_]usize{ 1, n_sites - 1 };
+    var tap = try ablation.StreamTap.init(testing.allocator, model.mdl.n_layers, 1, &combined);
     defer tap.deinit();
+    const dm = try testing.allocator.alloc(bool, n_sites);
+    @memset(dm, false);
+    dm[1] = true;
+    tap.dump_mask = dm;
+
     model.probe = probe_val;
     model.mdl.stream_tap = &tap;
+    model.tap_dir = dir;
+    model.tap_mode = .decode;
+    model.last_probe_score = null;
     defer {
         model.mdl.stream_tap = null;
+        model.tap_dir = null;
+        model.tap_mode = .prompt;
         if (model.probe) |*p| {
             p.deinit();
             model.probe = null;
         }
     }
-    _ = digest;
 
     testing.allocator.free(try forwardUnder(t, .prefill, &.{1}, &short_prompt, &.{0}, null));
+    try testing.expect(model.last_probe_score == null);
+
     testing.allocator.free(try forwardUnder(t, .decode, &.{1}, &.{44}, &.{short_prompt.len}, null));
+    const sc = model.last_probe_score orelse return error.ExpectedProbeScore;
+    try testing.expectApproxEqAbs(@as(f32, 1.0), sc.logit, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.7310586), sc.prob, 1e-5);
+    try testing.expect(!sc.flagged);
+
+    // File dump must contain only layer 1 (per dump_mask), while probe scored n_sites - 1.
+    const sides = try tapNames(testing.allocator, dir, io, ".json");
+    defer freeNames(testing.allocator, sides);
+    try testing.expectEqual(@as(usize, 1), sides.len);
+    const side = try tmp.dir.readFileAlloc(io, sides[0], testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(side);
+    try testing.expect(std.mem.indexOf(u8, side, "\"site_ranges\":[[1,2]]") != null);
 }
