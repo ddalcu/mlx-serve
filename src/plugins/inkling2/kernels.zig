@@ -111,6 +111,11 @@ fn preApple9() bool {
     const gen = @import("../../mlx/device.zig").deviceGeneration().gen;
     return gen != 0 and gen < 15;
 }
+/// One-row decode ranks the router once (`topK`) before `ups` on a GPU before Apple9: there every `ups` threadgroup
+/// ranking the same scores again costs more than the extra launch; Apple9+ keeps the ranking inside `ups`.
+fn ranksOnce() bool {
+    return preApple9();
+}
 fn rowsFor(want: c_int, n: c_int) c_int {
     return if (preApple9() and @rem(n, want) == 0) want else bank_rows;
 }
@@ -2624,8 +2629,9 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
     const fused_tkg = few and cfg.num_experts <= 128 and @rem(cfg.num_experts, 32) == 0 and (is_nax or (s <= 8 and groupTileWidth(n) == 4));
     const route_scale = if (consts != null and consts.?.route_scale.ctx != null) consts.?.route_scale else try g.fromSlice(f32, &.{cfg.route_scale}, &.{1});
     const tkg: ?[5]Array = if (fused_tkg) try topKGroup(g, m.scores, L.router_bias, route_scale, top_k, cfg.num_experts) else null;
-    const up = if (s == 1 and gu_fmt != null) try upsWithConsts(g, L, cfg, consts, m.x, .{ .scores = m.scores }) else null;
-    const picks: [2]Array = if (tkg) |tk| .{ tk[0], tk[1] } else if (up) |u| .{ u[1], u[2] } else try topK(g, m.scores, L.router_bias, route_scale, top_k);
+    const once: ?[2]Array = if (s == 1 and gu_fmt != null and ranksOnce()) try topK(g, m.scores, L.router_bias, route_scale, top_k) else null;
+    const up = if (s == 1 and gu_fmt != null) try upsWithConsts(g, L, cfg, consts, m.x, if (once) |o| .{ .picks = o[0] } else .{ .scores = m.scores }) else null;
+    const picks: [2]Array = if (tkg) |tk| .{ tk[0], tk[1] } else if (once) |o| o else if (up) |u| .{ u[1], u[2] } else try topK(g, m.scores, L.router_bias, route_scale, top_k);
     const weights = picks[1];
     const caps = if (consts != null and consts.?.caps.ctx != null) consts.?.caps else try g.fromSlice(f32, &.{ 1.0 / cfg.gate_softcap, cfg.gate_softcap, 1.0 / cfg.up_softcap, cfg.up_softcap }, &.{4});
     const conv_scale = if (consts != null and consts.?.conv_scale.ctx != null) consts.?.conv_scale else try g.fromSlice(f32, &.{1.0 / @sqrt(@as(f32, @floatFromInt(kt + 1)))}, &.{1});
@@ -2891,4 +2897,15 @@ test "inkling2 kernels: launchGrid caches configs across repeated launches" {
     const y2b = try launch(&g, &gated_kernel, &.{ x2, x2 }, 1, out2, n2, 64, targs);
     try ops.evalMany(&.{ y1c[0], y2b[0] });
     try std.testing.expectEqual(after_second, gated_kernel.cfg_cache.builds);
+}
+
+// Bar: a one-row visit ranks the router once (`topK`) on the GPUs before Apple9 and inside `ups` on Apple9+.
+test "inkling2 kernels: one row ranks the router once before Apple9, inside ups after" {
+    const device = @import("../../mlx/device.zig");
+    const saved = device.device_gen_override;
+    defer device.device_gen_override = saved;
+    for ([_]u32{ 13, 14, 15, 16, 17 }) |gen| {
+        device.device_gen_override = .{ .gen = gen, .phone = false };
+        try std.testing.expectEqual(gen < 15, ranksOnce());
+    }
 }
