@@ -493,6 +493,82 @@ test "qwen4_exp served: merged [N, S] row-axis verify (N=7, S=2) matches solo fo
     }
 }
 
+test "qwen4_exp served: merged [N, S] row-axis verify (N=2, S=3) matches solo forwardWithCaptureAll" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const p = try Pair.open(.q4, 43);
+    defer p.close();
+    const x = &p.served;
+    const trunk = x.qwen4Trunk().?;
+    const N = 2;
+
+    var solo_slots: [N]Slot = undefined;
+    var grp_slots: [N]Slot = undefined;
+    for (0..N) |i| {
+        try solo_slots[i].init(p.scfg.num_hidden_layers);
+        try grp_slots[i].init(p.scfg.num_hidden_layers);
+    }
+    defer for (0..N) |i| {
+        solo_slots[i].deinit(x);
+        grp_slots[i].deinit(x);
+    };
+
+    const prompts = [N][]const i32{
+        &.{ 4, 8, 15, 16, 23 },
+        &.{ 42, 101, 7, 1, 9, 10 },
+    };
+    for (0..N) |i| {
+        var g = ops.Graph.init(a, mlx.gpuStream());
+        defer g.deinit();
+        const tok = try tokens(&g, prompts[i]);
+        const ls = try g.adopt(try x.forwardWith(&solo_slots[i].ctx, tok));
+        const lg = try g.adopt(try x.forwardWith(&grp_slots[i].ctx, tok));
+        try mlx.check(mlx.mlx_array_eval(ls));
+        try mlx.check(mlx.mlx_array_eval(lg));
+        solo_slots[i].off = prompts[i].len;
+        grp_slots[i].off = prompts[i].len;
+    }
+
+    const verify_ids = [N][3]i32{
+        .{ 5, 6, 7 }, .{ 8, 9, 10 },
+    };
+    var g = ops.Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    var token_rows: [N]Array = undefined;
+    var ctxs: [N]*ForwardCtx = undefined;
+    for (0..N) |i| {
+        token_rows[i] = try tokens(&g, &verify_ids[i]);
+        ctxs[i] = &grp_slots[i].ctx;
+    }
+    var out_logits: [N]Array = undefined;
+    var out_last: [N]Array = undefined;
+    var out_all: [N]Array = undefined;
+    try trunk.forwardRowAxisVerify(&token_rows, &ctxs, &out_logits, &out_last, &out_all, null, null);
+    defer for (0..N) |i| {
+        _ = mlx.mlx_array_free(out_logits[i]);
+        _ = mlx.mlx_array_free(out_last[i]);
+        _ = mlx.mlx_array_free(out_all[i]);
+    };
+
+    for (0..N) |i| {
+        var s_last = mlx.mlx_array_new();
+        var s_all = mlx.mlx_array_new();
+        solo_slots[i].ctx.capture_ssm_seq = true;
+        solo_slots[i].ctx.spec_verify = true;
+        defer {
+            solo_slots[i].ctx.capture_ssm_seq = false;
+            solo_slots[i].ctx.spec_verify = false;
+        }
+        const s_logits = try g.adopt(try x.forwardWithCaptureAll(&solo_slots[i].ctx, token_rows[i], &s_last, &s_all));
+        _ = try g.adopt(s_last);
+        _ = try g.adopt(s_all);
+        try testing.expect((try maxDiff(s_logits, out_logits[i], mlx.gpuStream())) <= 0.125);
+        try testing.expect((try maxDiff(s_last, out_last[i], mlx.gpuStream())) <= 0.125);
+        try testing.expect((try maxDiff(s_all, out_all[i], mlx.gpuStream())) <= 0.125);
+    }
+}
+
 test "qwen4_exp served: row-axis batched MTP head (N=6, variable widths) matches solo qwen4MtpForwardOn" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;

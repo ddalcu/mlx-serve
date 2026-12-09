@@ -65,6 +65,14 @@ const verifyRoutePack = verify_kernels.verifyRoutePack;
 const MoeMlpWeights = @import("../../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
 const expert_sum_block = @import("../../../sdk/blocks/moe/expert_sum.zig");
 
+/// Qwen4's rows-arm selector: extends the SDK's single-axis rows check to merged `[N, S]`
+/// multi-slot verify shapes (`B >= 2, S >= 2, B * S <= 8`) without altering other MoE models.
+fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
+    if (moeDecodeDispatchArm(B, S, K, false, clamped) == .rows) return true;
+    return B >= 2 and S >= 2 and B * S <= 8 and gather_qmv_rows.moeRowsFusedEnabled() and
+        moeDecodeDispatchArm(1, B * S, K, false, clamped) == .rows;
+}
+
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
     return qmatmulBits(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
@@ -485,7 +493,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         moe_reduced = true;
         shared_fused = shared_down != null;
         cost_arm = 1;
-    } else if (moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows and
+    } else if (qwen4MoeRowsArm(B, S, K, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
         try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null))
     {
@@ -816,7 +824,12 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
 
     if (mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return expert_sum;
     defer _ = mlx.mlx_array_free(expert_sum);
-    if (shared_down) |sd| return self.moeSharedGateTail(expert_sum, routed.gate_logit, sd);
+    if (shared_down) |sd| {
+        var gl3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gl3);
+        try mlx.check(mlx.mlx_reshape(&gl3, routed.gate_logit, &.{ B, S, 1 }, 3, self.s));
+        return self.moeSharedGateTail(expert_sum, gl3, sd);
+    }
     return self.moeAddGatedShared(expert_sum, expert_x, mw, null);
 }
 
@@ -1315,4 +1328,25 @@ pub fn moeRoutingClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vect
     const out_arr = [_]mlx.mlx_array{ inds_norm.inds, inds_norm.norm_scores };
     res.* = mlx.mlx_vector_array_new_data(&out_arr, 2);
     return 0;
+}
+
+test "qwen4MoeRowsArm: accepts merged multi-slot verify shapes up to 8 rows" {
+    const t = std.testing;
+    const prev_rows = gather_qmv_rows.moe_rows_fused_override;
+    const prev_verify = gather_qmv_rows.moe_verify_rows_override;
+    defer {
+        gather_qmv_rows.moe_rows_fused_override = prev_rows;
+        gather_qmv_rows.moe_verify_rows_override = prev_verify;
+    }
+    gather_qmv_rows.moe_rows_fused_override = true;
+    gather_qmv_rows.moe_verify_rows_override = true;
+    try t.expect(qwen4MoeRowsArm(2, 2, 8, false));
+    try t.expect(qwen4MoeRowsArm(2, 3, 8, false));
+    try t.expect(qwen4MoeRowsArm(2, 4, 8, false));
+    try t.expect(qwen4MoeRowsArm(4, 2, 8, false));
+    try t.expect(!qwen4MoeRowsArm(3, 3, 8, false));
+    try t.expect(!qwen4MoeRowsArm(2, 5, 8, false));
+    try t.expect(!qwen4MoeRowsArm(2, 3, 8, true));
+    gather_qmv_rows.moe_rows_fused_override = false;
+    try t.expect(!qwen4MoeRowsArm(2, 3, 8, false));
 }
