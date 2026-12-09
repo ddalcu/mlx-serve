@@ -2792,7 +2792,7 @@ fn v41Tp4Files(a: std.mem.Allocator, seed: u64) ![]const sdk.fixture.File {
 
     var p = fixture.Pack.init(a, seed);
     try p.affine("embed", &.{vocab}, d, 8, 64);
-    try p.affine("head", &.{vocab}, d, 8, 64);
+    try p.peaked("head", vocab, d, 8, 64, 5, 7, 1.0);
     try p.norm("norm.weight", d);
     for (r41, 0..) |ratio, li| {
         var pfx_buf: [32]u8 = undefined;
@@ -2843,60 +2843,108 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const dsv41 = @import("deepseek_v41.zig");
     const dsv41_plugin = @import("plugin.zig");
+    const Group = @import("decode/fixture.zig").Group;
     const old_fits = scheduler.prefill_admission_fits;
     defer scheduler.prefill_admission_fits = old_fits;
     scheduler.prefill_admission_fits = null;
 
+    const Event = union(enum) {
+        step: struct { gen: u64, ids: []u32, p0: usize, snap: bool, all: bool, verify: bool },
+        snap: struct { op: dsv41.SnapOp, a: u64, b: u64 },
+        free: u64,
+    };
+
     const MockTp = struct {
-        var tp_size: usize = 2;
+        var events: std.ArrayList(Event) = .empty;
         var load_calls: usize = 0;
         var last_tensors: usize = 0;
         var last_ids_len: usize = 0;
-        var worker_mdl: ?*dsv41.Dsv41Model = null;
-        var worker_snaps: dsv41.Snaps = undefined;
-        fn sum(x: mlx.mlx_array) anyerror!mlx.mlx_array {
-            var out = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_array_set(&out, x));
-            return out;
+        var worker_mdls: []const *dsv41.Dsv41Model = &.{};
+        var worker_snaps: []dsv41.Snaps = &.{};
+
+        fn resetEvents() void {
+            for (events.items) |ev| switch (ev) {
+                .step => |s| testing.allocator.free(s.ids),
+                else => {},
+            };
+            events.clearRetainingCapacity();
         }
-        fn gather(x: mlx.mlx_array) anyerror!mlx.mlx_array {
-            var reps: [8]mlx.mlx_array = undefined;
-            for (reps[0..tp_size]) |*r| r.* = x;
-            const vec = mlx.mlx_vector_array_new_data(&reps, tp_size);
-            defer _ = mlx.mlx_vector_array_free(vec);
-            var out = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_stack_axis(&out, vec, 0, mlx.gpuStream()));
-            return out;
+        fn step(ids: []const u32, p0: usize, snap_end: bool, all: bool, verify: bool, gen: u64, _: ?mlx.mlx_array) anyerror!void {
+            try events.append(testing.allocator, .{ .step = .{
+                .gen = gen,
+                .ids = try testing.allocator.dupe(u32, ids),
+                .p0 = p0,
+                .snap = snap_end,
+                .all = all,
+                .verify = verify,
+            } });
         }
-        fn step(_: []const u32, _: usize, _: bool, _: bool, _: bool, _: u64, _: ?mlx.mlx_array) anyerror!void {}
         fn load(id: u64, ids: []const u32, tensors: []const mlx.mlx_array) anyerror!void {
             load_calls += 1;
             last_tensors = tensors.len;
             last_ids_len = ids.len;
-            if (worker_mdl) |wm| {
-                try dsv41.tpWorkerLoad(wm, testing.allocator, &worker_snaps, id, ids, tensors);
+            for (worker_mdls, worker_snaps) |wm, *ws| {
+                try dsv41.tpWorkerLoad(wm, testing.allocator, ws, id, ids, tensors);
             }
         }
-        fn snap(_: dsv41.SnapOp, _: u64, _: u64) void {}
-        fn free(_: u64) void {}
+        fn snap(op: dsv41.SnapOp, a: u64, b: u64) void {
+            events.append(testing.allocator, .{ .snap = .{ .op = op, .a = a, .b = b } }) catch @panic("oom");
+        }
+        fn free(gen: u64) void {
+            events.append(testing.allocator, .{ .free = gen }) catch @panic("oom");
+        }
     };
-    MockTp.tp_size = 2;
+    defer {
+        MockTp.resetEvents();
+        MockTp.events.deinit(testing.allocator);
+    }
     MockTp.load_calls = 0;
     MockTp.last_tensors = 0;
     MockTp.last_ids_len = 0;
-    MockTp.worker_mdl = null;
-    MockTp.worker_snaps = dsv41.Snaps.init(testing.allocator);
-    defer dsv41.dropSnaps(&MockTp.worker_snaps, testing.allocator);
-    dsv41.clusterHooks().* = .{
-        .tp_sum = &MockTp.sum,
-        .tp_gather = &MockTp.gather,
-        .tp_step = &MockTp.step,
-        .tp_load = &MockTp.load,
-        .tp_snap = &MockTp.snap,
-        .tp_free = &MockTp.free,
-    };
-    defer dsv41.clusterHooks().* = .{};
+    MockTp.worker_mdls = &.{};
+    MockTp.worker_snaps = &.{};
+
+    const runGroupGreedy = struct {
+        fn run(ranks: []const *PeerHarness, snaps: []dsv41.Snaps, prompt: []const u32, max_tokens: u32) !Greedy {
+            Group.join(ranks.len);
+            defer Group.leave();
+            dsv41.clusterHooks().tp_step = &MockTp.step;
+            dsv41.clusterHooks().tp_snap = &MockTp.snap;
+            dsv41.clusterHooks().tp_free = &MockTp.free;
+            defer {
+                dsv41.clusterHooks().tp_step = null;
+                dsv41.clusterHooks().tp_snap = null;
+                dsv41.clusterHooks().tp_free = null;
+            }
+            var res: ?Greedy = null;
+            errdefer if (res) |r| testing.allocator.free(r.tokens);
+            var pass: usize = 0;
+            while (true) : (pass += 1) {
+                if (pass == 300) return error.TestNoFixedPoint;
+                if (res) |r| {
+                    testing.allocator.free(r.tokens);
+                    res = null;
+                }
+                MockTp.resetEvents();
+                Group.begin(0);
+                res = try ranks[0].runGreedy(prompt, max_tokens, false);
+                for (ranks[1..], 0..) |worker_h, wi| {
+                    Group.begin(wi + 1);
+                    const wm = dsv41_plugin.moduleOf(worker_h.xfm.plugin.?.model);
+                    var parked = dsv41.Parked.init(testing.allocator);
+                    defer dsv41.dropParked(&parked);
+                    for (MockTp.events.items) |ev| switch (ev) {
+                        .step => |s| try dsv41.tpWorkerStep(wm, testing.allocator, &parked, s.gen, s.ids, s.p0, s.snap, if (s.all) .all else .last, s.verify, null),
+                        .snap => |sn| try dsv41.tpWorkerSnap(wm, testing.allocator, &parked, &snaps[wi], sn.op, sn.a, sn.b),
+                        .free => |gen| dsv41.tpWorkerFree(wm, &parked, gen),
+                    };
+                }
+                if (pass > 0 and try Group.settled()) break;
+            }
+            try Group.expectSettled();
+            return res.?;
+        }
+    }.run;
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2904,13 +2952,41 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
 
     const tp1 = try PeerHarness.open(files);
     defer tp1.close();
-    const tp2 = try PeerHarness.openSharded(files, .{ .rank = 0, .size = 2 });
-    defer tp2.close();
-    const tp2_r1 = try PeerHarness.openSharded(files, .{ .rank = 1, .size = 2 });
-    defer tp2_r1.close();
-    MockTp.worker_mdl = dsv41_plugin.moduleOf(tp2_r1.xfm.plugin.?.model);
-    const tp4 = try PeerHarness.openSharded(files, .{ .rank = 0, .size = 4 });
-    defer tp4.close();
+
+    var tp2_ranks: [2]*PeerHarness = undefined;
+    var tp2_snaps: [1]dsv41.Snaps = .{dsv41.Snaps.init(testing.allocator)};
+    defer dsv41.dropSnaps(&tp2_snaps[0], testing.allocator);
+    for (&tp2_ranks, 0..) |*h, r| h.* = try PeerHarness.openSharded(files, .{ .rank = @intCast(r), .size = 2 });
+    defer for (tp2_ranks) |h| h.close();
+    const tp2_worker_mdls = [_]*dsv41.Dsv41Model{dsv41_plugin.moduleOf(tp2_ranks[1].xfm.plugin.?.model)};
+
+    var tp2_cold_ranks: [2]*PeerHarness = undefined;
+    var tp2_cold_snaps: [1]dsv41.Snaps = .{dsv41.Snaps.init(testing.allocator)};
+    defer dsv41.dropSnaps(&tp2_cold_snaps[0], testing.allocator);
+    for (&tp2_cold_ranks, 0..) |*h, r| h.* = try PeerHarness.openSharded(files, .{ .rank = @intCast(r), .size = 2 });
+    defer for (tp2_cold_ranks) |h| h.close();
+
+    var tp4_ranks: [4]*PeerHarness = undefined;
+    var tp4_snaps: [3]dsv41.Snaps = undefined;
+    for (&tp4_snaps) |*s| s.* = dsv41.Snaps.init(testing.allocator);
+    defer for (&tp4_snaps) |*s| dsv41.dropSnaps(s, testing.allocator);
+    for (&tp4_ranks, 0..) |*h, r| h.* = try PeerHarness.openSharded(files, .{ .rank = @intCast(r), .size = 4 });
+    defer for (tp4_ranks) |h| h.close();
+    const tp4_worker_mdls = [_]*dsv41.Dsv41Model{
+        dsv41_plugin.moduleOf(tp4_ranks[1].xfm.plugin.?.model),
+        dsv41_plugin.moduleOf(tp4_ranks[2].xfm.plugin.?.model),
+        dsv41_plugin.moduleOf(tp4_ranks[3].xfm.plugin.?.model),
+    };
+
+    var tp4_cold_ranks: [4]*PeerHarness = undefined;
+    var tp4_cold_snaps: [3]dsv41.Snaps = undefined;
+    for (&tp4_cold_snaps) |*s| s.* = dsv41.Snaps.init(testing.allocator);
+    defer for (&tp4_cold_snaps) |*s| dsv41.dropSnaps(s, testing.allocator);
+    for (&tp4_cold_ranks, 0..) |*h, r| h.* = try PeerHarness.openSharded(files, .{ .rank = @intCast(r), .size = 4 });
+    defer for (tp4_cold_ranks) |h| h.close();
+
+    const tp2 = tp2_ranks[0];
+    const tp4 = tp4_ranks[0];
 
     try testing.expectEqual(
         peer_transfer.modelLayoutKey(&tp1.cfg, &tp1.xfm),
@@ -2922,9 +2998,14 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
     );
 
     const full_prompt = buildPrompt(33);
+    const cold_tp2 = try runGroupGreedy(&tp2_cold_ranks, &tp2_cold_snaps, &full_prompt, 3);
+    defer testing.allocator.free(cold_tp2.tokens);
+    const cold_tp4 = try runGroupGreedy(&tp4_cold_ranks, &tp4_cold_snaps, &full_prompt, 3);
+    defer testing.allocator.free(cold_tp4.tokens);
+
     const seed = try tp1.runGreedy(full_prompt[0..25], 2, true);
     defer testing.allocator.free(seed.tokens);
-    const warm_src = try tp1.runGreedy(&full_prompt, 4, false);
+    const warm_src = try tp1.runGreedy(&full_prompt, 3, false);
     defer testing.allocator.free(warm_src.tokens);
     try testing.expectEqual(@as(u32, 24), warm_src.cached);
 
@@ -2952,32 +3033,41 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
 
     const hops = [_]struct {
         src: *PeerHarness,
-        dst: *PeerHarness,
-        tp_size: usize,
+        dst_ranks: []const *PeerHarness,
+        dst_workers: []const *dsv41.Dsv41Model,
+        dst_snaps: []dsv41.Snaps,
+        cold_tokens: []const u32,
         load_calls: usize,
-        check_worker: bool,
     }{
-        .{ .src = tp1, .dst = tp2, .tp_size = 2, .load_calls = 1, .check_worker = true },
-        .{ .src = tp2, .dst = tp4, .tp_size = 4, .load_calls = 2, .check_worker = false },
-        .{ .src = tp4, .dst = tp1_recv, .tp_size = 1, .load_calls = 2, .check_worker = false },
+        .{ .src = tp1, .dst_ranks = &tp2_ranks, .dst_workers = &tp2_worker_mdls, .dst_snaps = &tp2_snaps, .cold_tokens = cold_tp2.tokens, .load_calls = 1 },
+        .{ .src = tp2, .dst_ranks = &tp4_ranks, .dst_workers = &tp4_worker_mdls, .dst_snaps = &tp4_snaps, .cold_tokens = cold_tp4.tokens, .load_calls = 2 },
+        .{ .src = tp4, .dst_ranks = &.{tp1_recv}, .dst_workers = &.{}, .dst_snaps = &.{}, .cold_tokens = warm_src.tokens, .load_calls = 2 },
     };
 
+    dsv41.clusterHooks().tp_load = &MockTp.load;
+    defer dsv41.clusterHooks().tp_load = null;
+
     for (hops) |hop| {
-        MockTp.tp_size = hop.tp_size;
-        if (!hop.check_worker) MockTp.worker_mdl = null;
+        MockTp.worker_mdls = hop.dst_workers;
+        MockTp.worker_snaps = hop.dst_snaps;
         const wire = try exportFull(hop.src, &full_prompt);
         defer testing.allocator.free(wire);
-        try testing.expect(importWire(hop.dst, wire) == .ok);
+        try testing.expect(importWire(hop.dst_ranks[0], wire) == .ok);
         try testing.expectEqual(hop.load_calls, MockTp.load_calls);
-        if (hop.tp_size > 1) {
+        if (hop.dst_ranks.len > 1) {
             try testing.expect(MockTp.last_tensors > 0);
             try testing.expectEqual(@as(usize, 24), MockTp.last_ids_len);
+            for (hop.dst_snaps) |ws| try testing.expectEqual(@as(usize, 1), ws.count());
+            const cont = try runGroupGreedy(hop.dst_ranks, hop.dst_snaps, &full_prompt, 3);
+            defer testing.allocator.free(cont.tokens);
+            try testing.expectEqual(@as(u32, 24), cont.cached);
+            try testing.expectEqualSlices(u32, hop.cold_tokens, cont.tokens);
+        } else {
+            const cont = try hop.dst_ranks[0].runGreedy(&full_prompt, 3, false);
+            defer testing.allocator.free(cont.tokens);
+            try testing.expectEqual(@as(u32, 24), cont.cached);
+            try testing.expectEqualSlices(u32, hop.cold_tokens, cont.tokens);
         }
-        if (hop.check_worker) try testing.expectEqual(@as(usize, 1), MockTp.worker_snaps.count());
-        const cont = try hop.dst.runGreedy(&full_prompt, 4, false);
-        defer testing.allocator.free(cont.tokens);
-        try testing.expectEqual(@as(u32, 24), cont.cached);
-        if (hop.dst == tp1_recv) try testing.expectEqualSlices(u32, warm_src.tokens, cont.tokens);
     }
 
     const wire_tp1 = try exportFull(tp1, &full_prompt);
@@ -3020,6 +3110,10 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
             peer_transfer.modelSettingsKey(tp2.entry, &tp2.cfg, &tp2.xfm),
             peer_transfer.modelSettingsKey(tp4_bf16.entry, &tp4_bf16.cfg, &tp4_bf16.xfm),
         );
+        const wire_tp2_f32 = try exportFull(tp2, &full_prompt);
+        defer testing.allocator.free(wire_tp2_f32);
+        tp4_bf16_mdl.tp_sum = .bf16;
+        try testing.expectEqual(@as(@TypeOf(importWire(tp4_bf16, wire_tp2_f32)), .{ .refused = .settings }), importWire(tp4_bf16, wire_tp2_f32));
 
         const tp4_mdl = dsv41_plugin.moduleOf(tp4.xfm.plugin.?.model);
         const orig_tp4_sum = tp4_mdl.tp_sum;
