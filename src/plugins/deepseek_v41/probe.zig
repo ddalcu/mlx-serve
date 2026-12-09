@@ -348,8 +348,8 @@ test "deepseek_v41 probe: refuses config digest mismatch, bad version, NaN/Inf, 
     defer tmp_lim.cleanup();
     const io = std.testing.io;
     var big_file = try tmp_lim.dir.createFile(io, "big.json", .{});
+    defer big_file.close(io);
     try big_file.setLength(io, max_file_bytes + 1);
-    big_file.close(io);
     var lbuf: [512]u8 = undefined;
     const ldir = lbuf[0..try tmp_lim.dir.realPath(io, &lbuf)];
     const lpath = try std.fmt.allocPrint(testing.allocator, "{s}/big.json", .{ldir});

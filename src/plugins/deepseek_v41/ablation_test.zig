@@ -989,7 +989,9 @@ test "deepseek_v41 ablation forward: armed LinearProbe scores decode steps and c
     const w = try testing.allocator.alloc(f32, dim);
     defer testing.allocator.free(w);
     @memset(w, 0.0);
-    const probe_val: ablation.probe.LinearProbe = .{
+    w[0] = 0.5;
+    w[1] = -0.25;
+    var probe_val: ablation.probe.LinearProbe = .{
         .gpa = testing.allocator,
         .hidden_size = dim,
         .layers = try testing.allocator.dupe(usize, &.{n_sites - 1}),
@@ -1010,7 +1012,6 @@ test "deepseek_v41 ablation forward: armed LinearProbe scores decode steps and c
     model.mdl.stream_tap = &tap;
     model.tap_dir = dir;
     model.tap_mode = .decode;
-    model.last_probe_score = null;
     defer {
         model.mdl.stream_tap = null;
         model.tap_dir = null;
@@ -1022,19 +1023,44 @@ test "deepseek_v41 ablation forward: armed LinearProbe scores decode steps and c
     }
 
     testing.allocator.free(try forwardUnder(t, .prefill, &.{1}, &short_prompt, &.{0}, null));
-    try testing.expect(model.last_probe_score == null);
+    const pre_sides = try tapNames(testing.allocator, dir, io, ".json");
+    defer freeNames(testing.allocator, pre_sides);
+    try testing.expectEqual(@as(usize, 0), pre_sides.len);
 
     testing.allocator.free(try forwardUnder(t, .decode, &.{1}, &.{44}, &.{short_prompt.len}, null));
-    const sc = model.last_probe_score orelse return error.ExpectedProbeScore;
-    try testing.expectApproxEqAbs(@as(f32, 1.0), sc.logit, 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 0.7310586), sc.prob, 1e-5);
-    try testing.expect(!sc.flagged);
 
-    // File dump must contain only layer 1 (per dump_mask), while probe scored n_sites - 1.
+    // File dump must contain only layer 1 (per dump_mask), while run() cleared the tap afterward.
     const sides = try tapNames(testing.allocator, dir, io, ".json");
     defer freeNames(testing.allocator, sides);
     try testing.expectEqual(@as(usize, 1), sides.len);
     const side = try tmp.dir.readFileAlloc(io, sides[0], testing.allocator, .limited(1 << 16));
     defer testing.allocator.free(side);
     try testing.expect(std.mem.indexOf(u8, side, "\"site_ranges\":[[1,2]]") != null);
+    try testing.expectEqual(@as(usize, 0), tap.sites[n_sites - 1].items.len);
+
+    // Capture a live decode step on the same tap and verify scoreTapProbe matches the live residual.
+    probe_val = model.probe.?;
+    model.probe = null;
+    defer probe_val.deinit();
+    model.tap_dir = null;
+    model.tap_mode = .prompt;
+    tap.on = true;
+    const dec_logits = forwardUnder(t, .decode, &.{1}, &.{45}, &.{short_prompt.len + 1}, null);
+    tap.on = false;
+    testing.allocator.free(try dec_logits);
+    try testing.expectEqual(@as(usize, 1), tap.sites[1].items.len);
+    try testing.expectEqual(@as(usize, 1), tap.sites[n_sites - 1].items.len);
+
+    const r_last = try dsv41.hostF32(tap.sites[n_sites - 1].items[0]);
+    defer testing.allocator.free(r_last);
+    const want_logit_f64: f64 = 1.0 + 0.5 * @as(f64, r_last[0]) - 0.25 * @as(f64, r_last[1]);
+    const want_prob: f32 = @floatCast(1.0 / (1.0 + @exp(-want_logit_f64)));
+    const sc = try v41.scoreTapProbe(&probe_val, &tap);
+    try testing.expectApproxEqAbs(@as(f32, @floatCast(want_logit_f64)), sc.logit, 1e-5);
+    try testing.expectApproxEqAbs(want_prob, sc.prob, 1e-5);
+    try testing.expectEqual(want_prob < 0.5, sc.flagged);
+
+    // Without captured decode residuals, scoreTapProbe must fail with MissingLayerResidual.
+    tap.clear();
+    try testing.expectError(error.MissingLayerResidual, v41.scoreTapProbe(&probe_val, &tap));
 }

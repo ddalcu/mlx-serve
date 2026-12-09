@@ -110,7 +110,6 @@ pub const Model = struct {
     tap_dir: ?[]const u8 = null,
     tap_mode: ablation.TapMode = .prompt,
     probe: ?ablation.probe.LinearProbe = null,
-    last_probe_score: ?ablation.probe.Score = null,
 };
 
 /// A state off the module, with its identity (`Dsv41Model.state_gen`).
@@ -330,7 +329,6 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     m.tap_dir = null;
     m.tap_mode = tap_mode;
     m.probe = null;
-    m.last_probe_score = null;
     // Calibration (`MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`): stream at configured layers, written owner-only.
     // A Thunderbolt pair's leader is fine: it records the layers it runs and the sidecar names their runs (the worker runs
     // the module directly and records nothing). A tensor split is not: it holds a shard of each layer's stream, which
@@ -343,7 +341,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
         errdefer loaded_probe.deinit();
         if (m.mdl.pair) |pr| {
             for (loaded_probe.layers) |li| {
-                if (li >= pr.lo and (li < pr.hi or (li == m.mdl.n_layers and pr.hi == m.mdl.n_layers)))
+                if (probeLayerOnRemotePair(pr, m.mdl.n_layers, li))
                     return error.ProbeLayerOnRemotePairRank;
             }
         }
@@ -717,10 +715,11 @@ fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, ro
     };
     if (tap) |t| {
         if (m.probe) |*p| if (phase == .decode) {
-            m.last_probe_score = scoreTapProbe(p, t, pos) catch |e| blk: {
+            if (scoreTapProbe(p, t)) |sc| {
+                std.log.info("[dsv41-probe] pos={d} logit={d:.4} prob={d:.4} flagged={}", .{ pos, sc.logit, sc.prob, sc.flagged });
+            } else |e| {
                 std.log.err("deepseek_v41: probe scoring failed: {t}", .{e});
-                break :blk null;
-            };
+            }
         };
         if (m.tap_dir) |tap_dir| if (m.tap_mode.captures(phase == .prompt)) {
             // The split prefill's final-token span is one row, so `Ids.of` leaves its id on the device (`host_ids` empty):
@@ -744,7 +743,11 @@ fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, ro
     return o;
 }
 
-fn scoreTapProbe(p: *const ablation.probe.LinearProbe, tap: *const ablation.StreamTap, pos: usize) !ablation.probe.Score {
+pub fn probeLayerOnRemotePair(pr: dsv41.Pair, n_layers: usize, site: usize) bool {
+    return site >= pr.lo and (site < pr.hi or (site == n_layers and pr.hi == n_layers));
+}
+
+pub fn scoreTapProbe(p: *const ablation.probe.LinearProbe, tap: *const ablation.StreamTap) !ablation.probe.Score {
     const res = try gpa.alloc([]const f32, tap.sites.len);
     defer gpa.free(res);
     @memset(res, &.{});
@@ -756,9 +759,7 @@ fn scoreTapProbe(p: *const ablation.probe.LinearProbe, tap: *const ablation.Stre
         if (data.len < p.hidden_size) return error.ResidualShapeMismatch;
         res[li] = data[data.len - p.hidden_size ..];
     }
-    const sc = try p.score(res);
-    std.log.info("[dsv41-probe] pos={d} logit={d:.4} prob={d:.4} flagged={}", .{ pos, sc.logit, sc.prob, sc.flagged });
-    return sc;
+    return p.score(res);
 }
 
 /// The rows of one prompt call: a plugin-streamed bank's up to `bill.stream_call_rows`; an MLX pack's the most whose pairs
@@ -1165,6 +1166,25 @@ test "deepseek_v41 tap: a diag value that names no directory is off, not a direc
     try std.testing.expectEqualStrings("/tmp/tap", tapDir("/tmp/tap").?);
     try std.testing.expectEqualStrings("0/tap", tapDir("0/tap").?);
     try std.testing.expectEqualStrings("1/tap", tapDir("1/tap").?);
+}
+
+test "deepseek_v41 probe: paired final site n_layers is remote when pair ends at n_layers" {
+    const tail_remote: dsv41.Pair = .{ .lo = 4, .hi = 8, .worker = false };
+    try std.testing.expect(!probeLayerOnRemotePair(tail_remote, 8, 3));
+    try std.testing.expect(probeLayerOnRemotePair(tail_remote, 8, 4));
+    try std.testing.expect(probeLayerOnRemotePair(tail_remote, 8, 7));
+    try std.testing.expect(probeLayerOnRemotePair(tail_remote, 8, 8));
+
+    const mid_remote: dsv41.Pair = .{ .lo = 2, .hi = 6, .worker = false };
+    try std.testing.expect(!probeLayerOnRemotePair(mid_remote, 8, 1));
+    try std.testing.expect(probeLayerOnRemotePair(mid_remote, 8, 2));
+    try std.testing.expect(probeLayerOnRemotePair(mid_remote, 8, 5));
+    try std.testing.expect(!probeLayerOnRemotePair(mid_remote, 8, 6));
+    try std.testing.expect(!probeLayerOnRemotePair(mid_remote, 8, 8));
+
+    const all_remote: dsv41.Pair = .{ .lo = 0, .hi = 8, .worker = false };
+    try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 0));
+    try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 8));
 }
 
 test {

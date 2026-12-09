@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
@@ -71,36 +72,37 @@ def stratified_kfold_indices(
     k: int,
     seed: int = 42,
     problem_ids: Optional[Sequence[Optional[str]]] = None,
-) -> List[Tuple[np.ndarray, np.ndarray]]:
+) -> Optional[List[Tuple[np.ndarray, np.ndarray]]]:
     rng = np.random.default_rng(seed)
     if problem_ids is not None and any(p is not None for p in problem_ids):
         groups: Dict[str, List[int]] = {}
         for idx, pid in enumerate(problem_ids):
             key = pid if pid is not None else f"__row_{idx}"
             groups.setdefault(key, []).append(idx)
-        if len(groups) >= 2:
-            pos_groups = [g for g in groups.values() if np.mean(y[g]) >= 0.5]
-            neg_groups = [g for g in groups.values() if np.mean(y[g]) < 0.5]
-            all_idx = np.arange(len(y))
-            if len(pos_groups) >= 2 and len(neg_groups) >= 2:
-                rng.shuffle(pos_groups)
-                rng.shuffle(neg_groups)
-                kf = max(2, min(k, len(pos_groups), len(neg_groups)))
-                pos_folds = [pos_groups[i::kf] for i in range(kf)]
-                neg_folds = [neg_groups[i::kf] for i in range(kf)]
-                fold_groups = [pos_folds[f] + neg_folds[f] for f in range(kf)]
-            else:
-                all_groups = list(groups.values())
-                rng.shuffle(all_groups)
-                kf = max(2, min(k, len(all_groups)))
-                fold_groups = [all_groups[i::kf] for i in range(kf)]
-            splits: List[Tuple[np.ndarray, np.ndarray]] = []
-            for fg in fold_groups:
-                val = np.array([idx for g in fg for idx in g], dtype=np.int64)
-                mask = np.ones(len(y), dtype=bool)
-                mask[val] = False
-                splits.append((all_idx[mask], val))
-            return splits
+        if len(groups) < 2:
+            return None
+        pos_groups = [g for g in groups.values() if np.mean(y[g]) >= 0.5]
+        neg_groups = [g for g in groups.values() if np.mean(y[g]) < 0.5]
+        all_idx = np.arange(len(y))
+        if len(pos_groups) >= 2 and len(neg_groups) >= 2:
+            rng.shuffle(pos_groups)
+            rng.shuffle(neg_groups)
+            kf = max(2, min(k, len(pos_groups), len(neg_groups)))
+            pos_folds = [pos_groups[i::kf] for i in range(kf)]
+            neg_folds = [neg_groups[i::kf] for i in range(kf)]
+            fold_groups = [pos_folds[f] + neg_folds[f] for f in range(kf)]
+        else:
+            all_groups = list(groups.values())
+            rng.shuffle(all_groups)
+            kf = max(2, min(k, len(all_groups)))
+            fold_groups = [all_groups[i::kf] for i in range(kf)]
+        splits: List[Tuple[np.ndarray, np.ndarray]] = []
+        for fg in fold_groups:
+            val = np.array([idx for g in fg for idx in g], dtype=np.int64)
+            mask = np.ones(len(y), dtype=bool)
+            mask[val] = False
+            splits.append((all_idx[mask], val))
+        return splits
 
     pos_idx = np.where(y == 1)[0]
     neg_idx = np.where(y == 0)[0]
@@ -152,7 +154,6 @@ def fit_l2_logreg(
         w = theta[:d]
         b = theta[d]
         z = Xs @ w + b
-        # Stable log(1 + exp(z)) - y * z
         loss_vec = np.logaddexp(0.0, z) - y64 * z
         p = sigmoid(z)
         loss = float(np.mean(loss_vec) + 0.5 * lam * np.dot(w, w))
@@ -264,23 +265,13 @@ def expand_site_ranges(
     return layers
 
 
-def open_regular_in_dir(dir_fd: Optional[int], real_dir: Optional[str], filename: str) -> BinaryIO:
+def open_regular_in_dir(dir_fd: int, filename: str) -> BinaryIO:
     if not filename or filename in (".", "..") or os.path.basename(filename) != filename:
         raise ValueError(f"Invalid relative filename: {filename!r}")
-    if dir_fd is not None:
-        if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
-            raise RuntimeError("os.O_NOFOLLOW and os.O_NONBLOCK are required for safe file opening")
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        fd = os.open(filename, flags, dir_fd=dir_fd)
-    else:
-        assert real_dir is not None
-        candidate = os.path.join(real_dir, filename)
-        if os.path.islink(candidate):
-            raise ValueError(f"Refusing symlink: {filename!r}")
-        real_file = os.path.realpath(candidate)
-        if os.path.commonpath([real_dir, real_file]) != real_dir:
-            raise ValueError(f"Path escapes dataset directory: {filename!r}")
-        fd = os.open(candidate, os.O_RDONLY)
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        raise RuntimeError("os.O_NOFOLLOW and os.O_NONBLOCK are required for safe file opening")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(filename, flags, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -294,17 +285,18 @@ def open_regular_in_dir(dir_fd: Optional[int], real_dir: Optional[str], filename
 
 
 def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
-    use_dir_fd = os.name != "nt" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
-    dir_fd: Optional[int] = None
-    real_dir: Optional[str] = None
-    if use_dir_fd:
-        dir_fd = os.open(tap_dir, os.O_RDONLY | os.O_DIRECTORY)
-    else:
-        if os.name != "nt":
-            raise RuntimeError("POSIX directory-fd flags (O_DIRECTORY/O_NOFOLLOW) are required")
-        real_dir = os.path.realpath(tap_dir)
+    if (
+        os.name == "nt"
+        or not hasattr(os, "O_DIRECTORY")
+        or not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_NONBLOCK")
+    ):
+        raise RuntimeError(
+            "Safe tap loading requires POSIX dir_fd support (O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK)"
+        )
+    dir_fd = os.open(tap_dir, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        names = os.listdir(dir_fd) if dir_fd is not None else os.listdir(real_dir)
+        names = os.listdir(dir_fd)
         sidecar_names = sorted(
             name for name in names if name.startswith("tap-") and name.endswith(".json")
         )
@@ -313,7 +305,7 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
 
         meta_by_stem: Dict[str, Tuple[dict, str]] = {}
         for sc_name in sidecar_names:
-            with open_regular_in_dir(dir_fd, real_dir, sc_name) as f:
+            with open_regular_in_dir(dir_fd, sc_name) as f:
                 raw = f.read(MAX_SIDECAR_BYTES + 1)
                 if len(raw) > MAX_SIDECAR_BYTES:
                     raise ValueError(f"Sidecar {sc_name} exceeds {MAX_SIDECAR_BYTES} bytes")
@@ -360,7 +352,7 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
             if isinstance(resp_len, bool) or not isinstance(resp_len, int) or resp_len < 0:
                 raise ValueError(f"Label {lookup_key!r} field 'response_len' must be a non-negative integer")
 
-            with open_regular_in_dir(dir_fd, real_dir, npy_name) as npy_f:
+            with open_regular_in_dir(dir_fd, npy_name) as npy_f:
                 arr = np.load(npy_f, allow_pickle=False)
             if arr.ndim != 3:
                 raise ValueError(f"Expected 3D .npy in {npy_name}, got shape {arr.shape}")
@@ -388,8 +380,7 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
             )
         return samples
     finally:
-        if dir_fd is not None:
-            os.close(dir_fd)
+        os.close(dir_fd)
 
 
 def build_feature_matrix(samples: Sequence[TapSample], layers: Sequence[int]) -> np.ndarray:
@@ -474,8 +465,10 @@ def cv_evaluate(
     folds: int,
     C: float,
     problem_ids: Optional[Sequence[Optional[str]]] = None,
-) -> Tuple[np.ndarray, float]:
+) -> Tuple[Optional[np.ndarray], Optional[float]]:
     splits = stratified_kfold_indices(y, folds, problem_ids=problem_ids)
+    if not splits:
+        return None, None
     oof = np.zeros(len(y), dtype=np.float64)
     for tr, va in splits:
         w, b = fit_l2_logreg(X[tr], y[tr], C=C)
@@ -489,29 +482,31 @@ def resolve_config_info(
     if config_digest:
         if len(config_digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in config_digest):
             raise ValueError("--config-digest must be a 64-char hex SHA-256")
-        return config_digest.lower(), None, None
     if config_path:
         with open(config_path, "rb") as f:
             raw = f.read()
         digest = hashlib.sha256(raw).hexdigest().lower()
+        if config_digest and digest != config_digest.lower():
+            raise ValueError("--config-digest does not match SHA-256 of --config")
+        cfg = json.loads(raw.decode("utf-8"))
+        if not isinstance(cfg, dict):
+            raise ValueError("config.json must be a JSON object")
         n_layers: Optional[int] = None
         hidden_size: Optional[int] = None
-        try:
-            cfg = json.loads(raw.decode("utf-8"))
-            src = cfg["text_config"] if isinstance(cfg.get("text_config"), dict) else cfg
-            nl = src.get("num_hidden_layers")
-            if nl is None and src is not cfg:
-                nl = cfg.get("num_hidden_layers")
-            if isinstance(nl, int) and not isinstance(nl, bool) and nl > 0:
-                n_layers = nl
-            hs = src.get("hidden_size")
-            if hs is None and src is not cfg:
-                hs = cfg.get("hidden_size")
-            if isinstance(hs, int) and not isinstance(hs, bool) and hs > 0:
-                hidden_size = hs
-        except Exception:
-            pass
+        src = cfg["text_config"] if isinstance(cfg.get("text_config"), dict) else cfg
+        nl = src.get("num_hidden_layers")
+        if nl is None and src is not cfg:
+            nl = cfg.get("num_hidden_layers")
+        if isinstance(nl, int) and not isinstance(nl, bool) and nl > 0:
+            n_layers = nl
+        hs = src.get("hidden_size")
+        if hs is None and src is not cfg:
+            hs = cfg.get("hidden_size")
+        if isinstance(hs, int) and not isinstance(hs, bool) and hs > 0:
+            hidden_size = hs
         return digest, n_layers, hidden_size
+    if config_digest:
+        return config_digest.lower(), None, None
     raise ValueError("Either --config or --config-digest is required to pin the probe")
 
 
@@ -569,6 +564,8 @@ def cmd_fit(args: argparse.Namespace) -> int:
         if args.n_layers <= 0:
             raise ValueError("--n-layers must be positive")
         n_layers = int(args.n_layers)
+    if args.config_digest and not args.config and n_layers is None:
+        raise ValueError("--n-layers is required when --config-digest is used without --config")
     if cfg_hidden is None and getattr(args, "hidden_size", None) is not None:
         if args.hidden_size <= 0:
             raise ValueError("--hidden-size must be positive")
@@ -594,13 +591,17 @@ def cmd_fit(args: argparse.Namespace) -> int:
         raise ValueError("Samples share no valid common tapped sites (<= num_hidden_layers)")
 
     pids = [s.problem_id for s in samples]
-    hidden_size = int(next(iter(samples[0].residuals_by_layer.values())).shape[0])
+    hidden_sizes = {int(vec.shape[0]) for s in samples for vec in s.residuals_by_layer.values()}
+    if len(hidden_sizes) != 1:
+        raise ValueError(f"Inconsistent residual hidden_size across samples: {sorted(hidden_sizes)}")
+    hidden_size = next(iter(hidden_sizes))
     if cfg_hidden is not None and hidden_size != cfg_hidden:
         raise ValueError(f"Capture hidden_size {hidden_size} != config hidden_size {cfg_hidden}")
 
-    # Length-only baseline
     X_len = np.array([[s.response_len] for s in samples], dtype=np.float32)
     oof_len, auc_len = cv_evaluate(X_len, y, args.folds, C=args.c, problem_ids=pids)
+    if oof_len is None or auc_len is None:
+        raise ValueError("Grouped CV is unavailable: fit requires at least 2 distinct problem_id groups")
     t_len = calibrate_threshold(y, oof_len)
     m_len = simulate_3x_resample(y, oof_len, t_len, problem_ids=pids)
 
@@ -641,6 +642,7 @@ def cmd_fit(args: argparse.Namespace) -> int:
     for lset in candidate_sets:
         X = build_feature_matrix(samples, lset)
         oof, auc = cv_evaluate(X, y, args.folds, C=args.c, problem_ids=pids)
+        assert oof is not None and auc is not None
         print(f"[fit] layers={lset} cv_auc={auc:.4f}", file=sys.stderr)
         if auc > best_auc:
             best_auc = auc
@@ -699,13 +701,14 @@ def cmd_fit(args: argparse.Namespace) -> int:
 def cmd_eval(args: argparse.Namespace) -> int:
     with open(args.probe, "r", encoding="utf-8") as f:
         profile = json.load(f)
-    validate_probe_profile(profile)
+    n_layers: Optional[int] = None
+    cfg_hidden: Optional[int] = None
+    expected: Optional[str] = None
     if args.config or args.config_digest:
-        expected, _, cfg_hidden = resolve_config_info(args.config, args.config_digest)
-        if profile["config_digest"].lower() != expected:
-            raise ValueError("Probe config_digest mismatch")
-        if cfg_hidden is not None and profile["hidden_size"] != cfg_hidden:
-            raise ValueError(f"Probe hidden_size {profile['hidden_size']} != config hidden_size {cfg_hidden}")
+        expected, n_layers, cfg_hidden = resolve_config_info(args.config, args.config_digest)
+    validate_probe_profile(profile, n_layers=n_layers, expected_hidden_size=cfg_hidden)
+    if expected is not None and profile["config_digest"].lower() != expected:
+        raise ValueError("Probe config_digest mismatch")
 
     samples = load_dataset(args.tap_dir, args.labels)
     layers = [int(li) for li in profile["layers"]]
@@ -726,18 +729,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
         y, probs, float(profile["threshold"]), flag_above=bool(profile.get("flag_above", False)), problem_ids=pids
     )
 
+    auc_len: Optional[float] = None
+    len_3x: Optional[float] = None
+    gain_vs_len: Optional[float] = None
     if n_pos >= 2 and n_neg >= 2:
         X_len = np.array([[s.response_len] for s in samples], dtype=np.float32)
         oof_len, auc_len_val = cv_evaluate(X_len, y, folds=min(5, len(y)), C=1.0, problem_ids=pids)
-        t_len = calibrate_threshold(y, oof_len)
-        m_len = simulate_3x_resample(y, oof_len, t_len, problem_ids=pids)
-        auc_len: Optional[float] = round(auc_len_val, 4)
-        len_3x: Optional[float] = round(m_len["resample_3x_acc"], 4)
-        gain_vs_len: Optional[float] = round(m_probe["resample_3x_acc"] - m_len["resample_3x_acc"], 4)
-    else:
-        auc_len = None
-        len_3x = None
-        gain_vs_len = None
+        if oof_len is not None and auc_len_val is not None:
+            t_len = calibrate_threshold(y, oof_len)
+            m_len = simulate_3x_resample(y, oof_len, t_len, problem_ids=pids)
+            auc_len = round(auc_len_val, 4)
+            len_3x = round(m_len["resample_3x_acc"], 4)
+            gain_vs_len = round(m_probe["resample_3x_acc"] - m_len["resample_3x_acc"], 4)
 
     print(
         json.dumps(
@@ -890,12 +893,30 @@ class ResidualProbeTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     load_dataset(tap_dir, labels_path)
 
-            # 6. 0-row .npy is rejected cleanly
             np.save(os.path.join(tap_dir, "tap-0001.npy"), np.zeros((1, 0, 4), dtype=np.float32))
             with open(os.path.join(tap_dir, "tap-0001.json"), "w", encoding="utf-8") as sf:
                 json.dump({"file": "tap-0001.npy", "site_ranges": [[0, 1]]}, sf)
             with self.assertRaises(ValueError):
                 load_dataset(tap_dir, labels_path)
+
+            with mock.patch.object(os, "name", "nt"), mock.patch.object(os, "listdir") as mock_listdir:
+                with self.assertRaises(RuntimeError):
+                    load_dataset(tap_dir, labels_path)
+                mock_listdir.assert_not_called()
+
+            closed_fds: List[int] = []
+            orig_close = os.close
+
+            def track_close(fd: int) -> None:
+                closed_fds.append(fd)
+                orig_close(fd)
+
+            with mock.patch.object(os, "listdir", side_effect=OSError("boom")), mock.patch.object(
+                os, "close", side_effect=track_close
+            ):
+                with self.assertRaises(OSError):
+                    load_dataset(tap_dir, labels_path)
+            self.assertEqual(len(closed_fds), 1)
 
     def test_rejects_unknown_ids_bad_label_types_single_sample_and_invalid_profile_args(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1081,22 +1102,69 @@ class ResidualProbeTests(unittest.TestCase):
             self.assertAlmostEqual(m_above["true_reject_rate"], 1.0)
             self.assertAlmostEqual(m_above["false_reject_rate"], 0.0)
 
-            # Verify grouped CV never leaks problem_id even when all groups have mean >= 0.5
             y_grp = np.array([1, 1, 0, 1, 1, 0, 1, 1, 0])
             pids_grp = ["g1", "g1", "g1", "g2", "g2", "g2", "g3", "g3", "g3"]
-            for tr, va in stratified_kfold_indices(y_grp, 3, problem_ids=pids_grp):
+            grp_splits = stratified_kfold_indices(y_grp, 3, problem_ids=pids_grp)
+            self.assertIsNotNone(grp_splits)
+            assert grp_splits is not None
+            for tr, va in grp_splits:
                 tr_pids = {pids_grp[i] for i in tr}
                 va_pids = {pids_grp[i] for i in va}
                 self.assertEqual(tr_pids & va_pids, set())
 
-            # Eval rejects NaN / out-of-range threshold in profile even on 1-class set
+            y_one_grp = np.array([1, 0, 1, 0])
+            pids_one_grp = ["only_p", "only_p", "only_p", "only_p"]
+            self.assertIsNone(stratified_kfold_indices(y_one_grp, 2, problem_ids=pids_one_grp))
+            self.assertEqual(
+                cv_evaluate(np.zeros((4, 1), dtype=np.float32), y_one_grp, 2, C=1.0, problem_ids=pids_one_grp),
+                (None, None),
+            )
+            one_grp_labels = os.path.join(td, "one_grp.jsonl")
+            with open(one_grp_labels, "w", encoding="utf-8") as lf:
+                for i in range(4):
+                    lf.write(
+                        json.dumps({"id": f"tap-{i:04d}", "correct": i % 2 == 0, "response_len": 10 + i, "problem_id": "only_p"})
+                        + "\n"
+                    )
+            with self.assertRaises(ValueError):
+                cmd_fit(
+                    argparse.Namespace(
+                        tap_dir=tap_dir,
+                        labels=one_grp_labels,
+                        config=cfg_path,
+                        config_digest=None,
+                        layers="0",
+                        layer_sets=None,
+                        folds=2,
+                        c=1.0,
+                        threshold=None,
+                        out=probe_out,
+                    )
+                )
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as eval_buf:
+                self.assertEqual(
+                    cmd_eval(
+                        argparse.Namespace(
+                            probe=probe_out,
+                            tap_dir=tap_dir,
+                            labels=one_grp_labels,
+                            config=cfg_path,
+                            config_digest=None,
+                        )
+                    ),
+                    0,
+                )
+            one_grp_eval = json.loads(eval_buf.getvalue())
+            self.assertIsNone(one_grp_eval["length_roc_auc"])
+            self.assertIsNone(one_grp_eval["length_3x_acc"])
+            self.assertIsNone(one_grp_eval["gain_vs_length"])
+
             bad_prof = os.path.join(td, "bad_prof.json")
             with open(bad_prof, "w", encoding="utf-8") as pf:
                 json.dump({**prof_data, "threshold": 9.9}, pf)
             with self.assertRaises(ValueError):
                 cmd_eval(argparse.Namespace(probe=bad_prof, tap_dir=tap_dir, labels=one_label, config=None, config_digest=None))
 
-            # text_config overrides outer num_hidden_layers and hidden_size mismatch is rejected
             nested_cfg = os.path.join(td, "nested_cfg.json")
             with open(nested_cfg, "w", encoding="utf-8") as cf:
                 json.dump({"num_hidden_layers": 5, "hidden_size": 8, "text_config": {"num_hidden_layers": 1, "hidden_size": 4}}, cf)
@@ -1107,6 +1175,15 @@ class ResidualProbeTests(unittest.TestCase):
                 json.dump({"num_hidden_layers": 2, "hidden_size": 8}, cf)
             with self.assertRaises(ValueError):
                 cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=mismatch_cfg, config_digest=None, layers="0", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
+
+            with self.assertRaises(ValueError):
+                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=None, config_digest="a" * 64, n_layers=None, layers="0", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
+            with self.assertRaises(ValueError):
+                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=None, config_digest="a" * 64, n_layers=1, layers="2", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
+            self.assertEqual(
+                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=None, config_digest="a" * 64, n_layers=2, layers="2", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out)),
+                0,
+            )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
