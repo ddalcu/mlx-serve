@@ -360,7 +360,7 @@ fn groupAcceptAndCap(
         } else if (gen.dspark_stochastic) {
             const rows_l = try rowsOf(logits, off, ch.len, vocab, s);
             defer _ = mlx.mlx_array_free(rows_l);
-            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy)), ch, gen.eos_token_ids);
+            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, vocab, caps[k], null, dspark.dsv41DraftRule(gen.dspark_typical, kinds[k] == .copy)), ch, gen.eos_token_ids);
             accepted[k] = v.accepted;
             next[k] = v.next_token;
         } else {
@@ -409,24 +409,16 @@ pub fn chooseGroupStopRows(slots: []const SlotStopInput, stop_rule: dspark.StopT
             .plain => limits[k] = 0,
             .stage => {
                 const conf = slot.confidence[0..@min(avail, slot.confidence.len)];
-                const lim = if (slot.pin_rows > 0)
-                    @min(conf.len, slot.pin_rows - 1)
-                else
-                    dspark.dsparkStopRuleDrafts(conf, stop_rule.slice());
-                limits[k] = @intCast(lim);
-                var cum: f64 = 1.0;
-                for (0..lim) |j| {
-                    const c = conf[j];
-                    const p: f64 = if (std.math.isNan(c))
-                        0.0
-                    else if (c == std.math.inf(f32))
-                        1.0
-                    else if (c == -std.math.inf(f32))
-                        0.0
-                    else
-                        1.0 / (1.0 + @exp(-@as(f64, c)));
-                    cum *= p;
-                    scores[k][j] = cum;
+                if (slot.pin_rows > 0) {
+                    const lim = @min(conf.len, slot.pin_rows - 1);
+                    limits[k] = @intCast(lim);
+                    var cum: f64 = 1.0;
+                    for (0..lim) |j| {
+                        cum *= dspark.sigmoid64(conf[j]);
+                        scores[k][j] = cum;
+                    }
+                } else {
+                    limits[k] = @intCast(dspark.dsparkStopRuleScores(conf, stop_rule.slice(), &scores[k]));
                 }
             },
             .copy => {

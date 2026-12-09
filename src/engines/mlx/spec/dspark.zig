@@ -71,11 +71,11 @@ pub fn dsparkArmFor(sampling: SamplingParams, logprobs_n: u32) DsparkArm {
 }
 
 /// A sampled round's accept rule. `exact` (the default, lossless): draft k kept with probability min(1, p_k / q_k), the
-/// output distribution serial sampling's. `typical` (opt-in, LOSSY: the request's `mtp_acceptance`, `--mtp-typical
-/// <delta>`, or a served drafter's `NativeDrafter.default_typical`): draft k kept iff
-/// p_k > min(eps, delta * e^-H(p)), Medusa's form, deterministic, the first reject drawn from p
-/// (`mtpBatchedTypicalGraph`, the MTP head's graph). Greedy requests never reach either (argmax equality).
-pub const Rule = union(enum) { exact, typical: mtp_acceptance.Typical };
+/// output distribution serial sampling's. `exact_block`: DeepSeek-V4.1 opt-in exact Sun et al. block verification
+/// (`DSV41_DSPARK_BLOCK_VERIFY=1`). `typical` (opt-in, LOSSY: the request's `mtp_acceptance`, `--mtp-typical <delta>`,
+/// or a served drafter's `NativeDrafter.default_typical`): draft k kept iff p_k > min(eps, delta * e^-H(p)), Medusa's
+/// form, deterministic, the first reject drawn from p (`mtpBatchedTypicalGraph`). Greedy requests never reach any.
+pub const Rule = union(enum) { exact, exact_block, typical: mtp_acceptance.Typical };
 
 /// The one owner of a sampled round's rule: typical only where the request asked for it (`typical` set) and the drafts
 /// are the model's own proposals. A draft copied from the context (a copy round, as a prompt lookup's) is a point mass
@@ -84,6 +84,12 @@ pub const Rule = union(enum) { exact, typical: mtp_acceptance.Typical };
 pub fn draftRule(typical: ?mtp_acceptance.Typical, context_draft: bool) Rule {
     if (context_draft) return .exact;
     return if (typical) |t| .{ .typical = t } else .exact;
+}
+
+/// DeepSeek-V4.1's sampled accept rule: upgrades `.exact` to `.exact_block` when `DSV41_DSPARK_BLOCK_VERIFY=1`.
+pub fn dsv41DraftRule(typical: ?mtp_acceptance.Typical, context_draft: bool) Rule {
+    const base = draftRule(typical, context_draft);
+    return if (base == .exact and env.one(.DSV41_DSPARK_BLOCK_VERIFY)) .exact_block else base;
 }
 
 /// The planted bug of the typical verdict's test: the floor's comparison inverted.
@@ -408,8 +414,8 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         if (alike) {
             const mine = try groupProbsRow(filtered, at, @intCast(ids.len), xfm.s);
             defer _ = mlx.mlx_array_free(mine);
-            pend[k] = try acceptStartProbs(gens[k], mine, gens[k].nextDraw(), ids, vocab, law, draftRule(gens[k].dspark_typical, plans[k].kind == .copy));
-        } else pend[k] = try acceptStart(gens[k], v.logits, ids, vocab, law, draftRule(gens[k].dspark_typical, plans[k].kind == .copy));
+            pend[k] = try acceptStartProbs(gens[k], mine, gens[k].nextDraw(), ids, vocab, law, draftRule(gens[k].dspark_typical, plans[k].kind == .copy), asks[k].cap);
+        } else pend[k] = try acceptStart(gens[k], v.logits, ids, vocab, law, draftRule(gens[k].dspark_typical, plans[k].kind == .copy), asks[k].cap);
     }
     // The greedy slots' rows pick as one block, the trunk's own argmax under the serial sampler's suppress mask.
     var picked: ?CommittedArgmax = null;
@@ -675,17 +681,7 @@ pub fn parseStopThresholds(raw_opt: ?[]const u8) error{InvalidStopThreshold}!?St
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return null;
 
-    if (std.mem.indexOfScalar(u8, trimmed, ',') == null) {
-        if (std.mem.startsWith(u8, trimmed, "-")) return error.InvalidStopThreshold;
-        const v = std.fmt.parseFloat(f32, trimmed) catch return error.InvalidStopThreshold;
-        if (!std.math.isFinite(v)) return error.InvalidStopThreshold;
-        if (v == 0.0) return null;
-        if (v < 0.0 or v > 1.0) return error.InvalidStopThreshold;
-        var out: StopThresholds = .{ .len = 1 };
-        out.values[0] = v;
-        return out;
-    }
-
+    const has_comma = std.mem.indexOfScalar(u8, trimmed, ',') != null;
     var out: StopThresholds = .{};
     var it = std.mem.splitScalar(u8, trimmed, ',');
     while (it.next()) |part| {
@@ -693,7 +689,9 @@ pub fn parseStopThresholds(raw_opt: ?[]const u8) error{InvalidStopThreshold}!?St
         if (tok.len == 0 or std.mem.startsWith(u8, tok, "-")) return error.InvalidStopThreshold;
         if (out.len >= dflash_policy.MAX_DRAFTS) return error.InvalidStopThreshold;
         const v = std.fmt.parseFloat(f32, tok) catch return error.InvalidStopThreshold;
-        if (!std.math.isFinite(v) or v <= 0.0 or v > 1.0) return error.InvalidStopThreshold;
+        if (!std.math.isFinite(v)) return error.InvalidStopThreshold;
+        if (!has_comma and v == 0.0) return null;
+        if (v <= 0.0 or v > 1.0) return error.InvalidStopThreshold;
         out.values[out.len] = v;
         out.len += 1;
     }
@@ -705,34 +703,39 @@ pub fn stopThresholdsFromEnv() ?StopThresholds {
     return parseStopThresholds(env.span(.DSV41_DSPARK_STOP_THRESH)) catch null;
 }
 
-/// Opt-in exact block verification (`DSV41_DSPARK_BLOCK_VERIFY=1`) for sampled DSpark rounds.
-pub fn blockVerifyEnabled() bool {
-    return env.one(.DSV41_DSPARK_BLOCK_VERIFY);
+/// Safe fp64 logistic sigmoid for a confidence logit: NaN and `-inf` map to `0.0`, `+inf` to `1.0`.
+pub fn sigmoid64(c: f32) f64 {
+    if (std.math.isNan(c) or c == -std.math.inf(f32)) return 0.0;
+    if (c == std.math.inf(f32)) return 1.0;
+    return 1.0 / (1.0 + @exp(-@as(f64, c)));
 }
 
-/// Drafts to verify under Baseten's cumulative-product confidence stop-rule:
-/// stop as soon as `prod_{i=0..k} sigmoid(conf_logits[i]) < thresholds[min(k, thresholds.len - 1)]`,
-/// capped at `dflash_policy.MAX_DRAFTS`. Empty inputs, NaN logits, or invalid thresholds fail closed.
-pub fn dsparkStopRuleDrafts(conf_logits: []const f32, thresholds: []const f32) usize {
+/// Baseten's cumulative-product confidence stop-rule: returns how many drafts clear `thresholds`, optionally
+/// writing each kept draft's cumulative probability into `scores_out`. Since `sigmoid(x) < 1` strictly for all
+/// finite `x`, a threshold of `1.0` accepts only `+inf` logits (avoiding f64 rounding of large finite logits to 1.0).
+pub fn dsparkStopRuleScores(conf_logits: []const f32, thresholds: []const f32, scores_out: ?[]f64) usize {
     if (conf_logits.len == 0 or thresholds.len == 0) return 0;
     const n: usize = @min(conf_logits.len, dflash_policy.MAX_DRAFTS);
     var cum: f64 = 1.0;
+    var all_pos_inf = true;
     var accepted: usize = 0;
     for (conf_logits[0..n], 0..) |c, k| {
         if (std.math.isNan(c)) break;
         const thresh = thresholds[@min(k, thresholds.len - 1)];
         if (!std.math.isFinite(thresh) or thresh <= 0.0 or thresh > 1.0) break;
-        const p: f64 = if (c == std.math.inf(f32))
-            1.0
-        else if (c == -std.math.inf(f32))
-            0.0
-        else
-            1.0 / (1.0 + @exp(-@as(f64, c)));
-        cum *= p;
+        if (c != std.math.inf(f32)) all_pos_inf = false;
+        if (thresh == 1.0 and !all_pos_inf) break;
+        cum *= sigmoid64(c);
         if (!(cum >= @as(f64, thresh))) break;
+        if (scores_out) |dst| dst[accepted] = cum;
         accepted += 1;
     }
     return accepted;
+}
+
+/// Drafts to verify under Baseten's cumulative-product confidence stop-rule.
+pub fn dsparkStopRuleDrafts(conf_logits: []const f32, thresholds: []const f32) usize {
+    return dsparkStopRuleScores(conf_logits, thresholds, null);
 }
 
 /// Drafts a DeepSeek-V4.1 stage round verifies: `pin_rows` takes precedence, then Baseten's stop-rule when active,
@@ -772,8 +775,8 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const t1 = self.next_token_id;
     var d = try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
     defer d.deinit(allocator);
-    d.len = selectDsparkVerifyDrafts(d.confidence[0..d.len], pol, stopThresholdsFromEnv(), dsv41_mod.maxVerifyDrafts(mdl));
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
+    d.len = @min(selectDsparkVerifyDrafts(d.confidence[0..d.len], pol, stopThresholdsFromEnv(), dsv41_mod.maxVerifyDrafts(mdl)), cap);
     const verify_watch = io_util.Stopwatch.init(self.timer.io);
     const round = if (self.dspark_stochastic)
         try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &d, .model)
@@ -845,7 +848,11 @@ pub fn nextDraw(self: *Generator) SamplingParams {
 pub fn dsparkStochasticRound(self: *Generator, allocator: std.mem.Allocator, comptime mod: type, mdl: anytype, t1: u32, accepted_cap: u32, copy: ?*const mod.DsparkDraft, source: DraftSource) !mod.DsparkRound {
     var pending = if (copy) |d| try mod.dsparkBeginWith(mdl, allocator, &mdl.dec_state.?, t1, d) else try mod.dsparkBegin(mdl, allocator, &mdl.dec_state.?, t1);
     defer pending.deinit();
-    const drawn = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, null, draftRule(self.dspark_typical, source == .context));
+    const rule = if (mod == dsv41_mod)
+        dsv41DraftRule(self.dspark_typical, source == .context)
+    else
+        draftRule(self.dspark_typical, source == .context);
+    const drawn = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, null, rule);
     const verdict = stopPending(drawn, pending.verify[0 .. pending.b + 1], self.eos_token_ids);
     pending.lapVerify(mdl);
 
@@ -875,19 +882,26 @@ pub fn stopPending(v: Verdict, ids: []const u32, stops: []const u32) Verdict {
 /// row's floor, no uniform drawn, and the first reject is a draw from p itself.
 pub fn stochasticVerdict(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, accepted_cap: u32, law: ?mlx.mlx_array, rule: Rule) !Verdict {
     if (env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling)) return serialVerdict(self, vl_g, verify, vocab, accepted_cap);
-    if (verify.len > 1) {
-        var p = try acceptStart(self, vl_g, verify, vocab, law, rule);
+    const eff_b: usize = @min(verify.len - 1, @as(usize, accepted_cap));
+    if (eff_b > 0) {
+        var p = try acceptStart(self, vl_g, verify, vocab, law, rule, accepted_cap);
         defer p.deinit();
         acceptKick(&p);
         return acceptRead(self, &p, accepted_cap);
     }
-    // The confidence gate submitted nothing: this round verifies t1 alone and row 0 IS the bonus row: sample the next
-    // trunk token from it directly.
+    // No drafts within budget (or confidence gate submitted nothing): row 0 IS the bonus row, sampled from target probs.
     const s = self.xfm.s;
+    var row0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row0);
+    if (verify.len > 1) {
+        try mlx.check(mlx.mlx_slice(&row0, vl_g, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, @intCast(vocab) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    } else {
+        try mlx.check(mlx.mlx_array_set(&row0, vl_g));
+    }
     const vshape = [_]c_int{ 1, 1, @intCast(vocab) };
     var vl3 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vl3);
-    try mlx.check(mlx.mlx_reshape(&vl3, vl_g, &vshape, 3, s));
+    try mlx.check(mlx.mlx_reshape(&vl3, row0, &vshape, 3, s));
     const sp = self.nextDraw();
     const probs_all = try probsAllPositions(vl3, sp, s);
     defer _ = mlx.mlx_array_free(probs_all);
@@ -908,10 +922,6 @@ pub fn stochasticVerdict(self: *Generator, vl_g: mlx.mlx_array, verify: []const 
     return .{ .accepted = 0, .next_token = @intCast(v) };
 }
 
-/// How an exact sampled accept verifies a block: token-by-token (`none`), one-hot block verification (`one_hot`),
-/// or general stochastic block verification with per-position residual masses (`general`).
-pub const BlockMode = enum { none, one_hot, general };
-
 /// A sampled accept of a block (one draft or more) built but not read: the accept probabilities and the pre-sampled
 /// corrections, with the verify graph beneath them, so several slots' accepts can be started before any is read.
 pub const PendingAccept = struct {
@@ -922,7 +932,6 @@ pub const PendingAccept = struct {
     n_q: usize = 0,
     b: u32,
     rule: Rule = .exact,
-    block_mode: BlockMode = .none,
     block_eta: mlx.mlx_array = .{ .ctx = null },
     block_t: mlx.mlx_array = .{ .ctx = null },
     block_s: mlx.mlx_array = .{ .ctx = null },
@@ -937,28 +946,52 @@ pub const PendingAccept = struct {
     }
 };
 
-/// `stochasticVerdict`'s accept graph for `verify` (`[t1, drafts...]`, two rows or more) over its logits `vl_g`, under
-/// `rule`.
-pub fn acceptStart(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, law: ?mlx.mlx_array, rule: Rule) !PendingAccept {
+/// `stochasticVerdict`'s accept graph for `verify` (`[t1, drafts...]`) over its logits `vl_g`, truncated to
+/// `accepted_cap` before building the block so the target distribution at the cap serves as the bonus row.
+pub fn acceptStart(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, law: ?mlx.mlx_array, rule: Rule, accepted_cap: u32) !PendingAccept {
     const s = self.xfm.s;
-    // Filtered target probs over every verify row: [b+1, V] -> [1, b+1, V].
-    const vshape = [_]c_int{ 1, @intCast(verify.len), @intCast(vocab) };
+    const eff_b: usize = @min(verify.len - 1, @as(usize, accepted_cap));
+    const eff_rows: c_int = @intCast(1 + eff_b);
+    var vl_eff = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(vl_eff);
+    if (1 + eff_b < verify.len) {
+        try mlx.check(mlx.mlx_slice(&vl_eff, vl_g, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ eff_rows, @intCast(vocab) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    } else {
+        try mlx.check(mlx.mlx_array_set(&vl_eff, vl_g));
+    }
+    // Filtered target probs over every active verify row: [eff_b+1, V] -> [1, eff_b+1, V].
+    const vshape = [_]c_int{ 1, eff_rows, @intCast(vocab) };
     var vl3 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vl3);
-    try mlx.check(mlx.mlx_reshape(&vl3, vl_g, &vshape, 3, s));
+    try mlx.check(mlx.mlx_reshape(&vl3, vl_eff, &vshape, 3, s));
     const sp = self.nextDraw();
     const probs_all = try probsAllPositions(vl3, sp, s);
     defer _ = mlx.mlx_array_free(probs_all);
-    return acceptStartProbs(self, probs_all, sp, verify, vocab, law, rule);
+    return acceptStartProbs(self, probs_all, sp, verify[0 .. 1 + eff_b], vocab, law, rule, accepted_cap);
 }
 
-/// `acceptStart` over the rows' filtered probs `probs_all` `[1, b+1, V]` (`probsAllPositions` under `sp`). `.exact` keeps
-/// draft k with min(1, p/q) (p for a point mass); `.typical` gives each draft's p and its row's floor
-/// min(eps, delta * e^-H), its corrections drawn from p.
-pub fn acceptStartProbs(self: *Generator, probs_all: mlx.mlx_array, sp: SamplingParams, verify: []const u32, vocab: usize, law: ?mlx.mlx_array, rule: Rule) !PendingAccept {
+/// `acceptStart` over the rows' filtered probs `probs_all` `[1, rows, V]` (`probsAllPositions` under `sp`),
+/// truncated to `accepted_cap` before constructing the accept graph so row `min(verify.len - 1, accepted_cap)` is the
+/// exact target bonus row. `.exact` keeps draft k with min(1, p/q) (p for a point mass); `.typical` gives each draft's
+/// p and its row's floor min(eps, delta * e^-H), its corrections drawn from p.
+pub fn acceptStartProbs(self: *Generator, probs_all: mlx.mlx_array, sp: SamplingParams, verify: []const u32, vocab: usize, law: ?mlx.mlx_array, rule: Rule, accepted_cap: u32) !PendingAccept {
     const s = self.xfm.s;
-    const b: u32 = @intCast(verify.len - 1);
-    const use_block = rule == .exact and blockVerifyEnabled();
+    const b: u32 = @intCast(@min(verify.len - 1, @as(usize, accepted_cap)));
+    if (b == 0) {
+        var row0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row0);
+        try mlx.check(mlx.mlx_slice(&row0, probs_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 1, @intCast(vocab) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        var row0_2d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row0_2d);
+        try mlx.check(mlx.mlx_reshape(&row0_2d, row0, &[_]c_int{ 1, @intCast(vocab) }, 2, s));
+        const corr_samples = try sampleRowsCategorical(row0_2d, sp, s);
+        return .{
+            .bg = .{ .corr_samples = corr_samples, .accept_p = mlx.mlx_array_new_float(0.0), .accept_q = .{ .ctx = null } },
+            .b = 0,
+            .rule = rule,
+        };
+    }
+    const use_block = rule == .exact_block;
     if ((law != null or use_block) and b > block_verify.MAX_BLOCK) return error.SpecDraftLawTooWide;
     var p: PendingAccept = .{ .bg = undefined, .b = b, .rule = rule };
     // The rounds the typical rule decided (`[spec-stats] dspark typical`): the proof it engaged, not only its setting.
@@ -985,16 +1018,10 @@ pub fn acceptStartProbs(self: *Generator, probs_all: mlx.mlx_array, sp: Sampling
     };
     const q_in: ?[]const mlx.mlx_array = if (law != null) p.q_rows[0..b] else null;
     if (use_block and q_in != null) {
-        const blk = try blockVerifyGeneralGraph(probs_all, p.draft_arrs[0..b], q_in.?, b, sp, s);
-        p.bg = blk.bg;
-        p.block_eta = blk.eta;
-        p.block_t = blk.t_mass;
-        p.block_s = blk.s_mass;
-        p.block_mode = .general;
+        try initBlockVerifyGeneral(&p, probs_all, p.draft_arrs[0..b], q_in.?, b, sp, s);
     } else {
-        p.block_mode = if (use_block) .one_hot else .none;
         p.bg = switch (rule) {
-            .exact => try mtpBatchedAcceptGraph(probs_all, p.draft_arrs[0..b], q_in, b, sp, s),
+            .exact, .exact_block => try mtpBatchedAcceptGraph(probs_all, p.draft_arrs[0..b], q_in, b, sp, s),
             // accept_p = p(draft), accept_q = the row's floor min(eps, delta * e^-H); the corrections draw from p.
             .typical => |t| try mtpBatchedTypicalGraph(probs_all, p.draft_arrs[0..b], q_in, b, mtp_acceptance.param(.{ .typical = t }), sp, s),
         };
@@ -1002,26 +1029,66 @@ pub fn acceptStartProbs(self: *Generator, probs_all: mlx.mlx_array, sp: Sampling
     return p;
 }
 
-const BlockGraphOut = struct {
-    bg: MtpBatchedGraph,
-    eta: mlx.mlx_array,
-    t_mass: mlx.mlx_array,
-    s_mass: mlx.mlx_array,
-};
+/// Elementwise `isfinite(x) & (x > 0)`. Caller owns returned bool array.
+fn finitePositiveMask(x: mlx.mlx_array, zero: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    var fin = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fin);
+    var pos = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pos);
+    try mlx.check(mlx.mlx_isfinite(&fin, x, s));
+    try mlx.check(mlx.mlx_greater(&pos, x, zero, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_logical_and(&out, fin, pos, s));
+    return out;
+}
+
+/// Elementwise `max(a - b, 0)` with non-finite entries zeroed. Caller owns returned array.
+fn cleanPositivePart(a: mlx.mlx_array, b: mlx.mlx_array, zero: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    var diff = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(diff);
+    var raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(raw);
+    var fin = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fin);
+    try mlx.check(mlx.mlx_subtract(&diff, a, b, s));
+    try mlx.check(mlx.mlx_maximum(&raw, diff, zero, s));
+    try mlx.check(mlx.mlx_isfinite(&fin, raw, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_where(&out, fin, raw, zero, s));
+    return out;
+}
+
+/// Batched categorical draw over probability rows `[R, V]`, returning `[R]` int32 token ids. Caller owns returned array.
+fn sampleRowsCategorical(prob_rows: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    var log_stack = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(log_stack);
+    try mlx.check(mlx.mlx_log(&log_stack, prob_rows, s));
+    const key = seedKey(sampling);
+    defer _ = mlx.mlx_array_free(key);
+    var sampled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sampled);
+    try mlx.check(mlx.mlx_random_categorical(&sampled, log_stack, -1, key, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, sampled, .int32, s));
+    return out;
+}
 
 /// Single-sync lazy MLX graph for exact general block verification (Sun et al., ICML 2024) with stochastic proposals:
 /// computes capped prefix ratios `eta[0..m+1]`, residual vectors `d_j = [eta_j * p_j - q_j]_+`, totals `t_mass`/`s_mass`,
 /// and pre-sampled correction + bonus tokens in one batched categorical.
-fn blockVerifyGeneralGraph(
+fn initBlockVerifyGeneral(
+    p: *PendingAccept,
     probs_all: mlx.mlx_array,
     draft_arrs: []const mlx.mlx_array,
     q_probs: []const mlx.mlx_array,
     m: u32,
     sampling: SamplingParams,
     s: mlx.mlx_stream,
-) !BlockGraphOut {
-    const shape = mlx.getShape(probs_all);
-    const vocab = shape[2];
+) !void {
+    const vocab = mlx.getShape(probs_all)[2];
     const mi: c_int = @intCast(m);
     const strides2 = [_]c_int{ 1, 1 };
 
@@ -1067,7 +1134,7 @@ fn blockVerifyGeneralGraph(
     }
 
     var accept_p = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(accept_p);
+    defer _ = mlx.mlx_array_free(accept_p);
     {
         var taken = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(taken);
@@ -1076,7 +1143,7 @@ fn blockVerifyGeneralGraph(
     }
 
     var accept_q = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(accept_q);
+    defer _ = mlx.mlx_array_free(accept_q);
     {
         var taken = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(taken);
@@ -1088,32 +1155,14 @@ fn blockVerifyGeneralGraph(
     defer _ = mlx.mlx_array_free(zero);
     const one = mlx.mlx_array_new_float(1.0);
     defer _ = mlx.mlx_array_free(one);
-    const eps = mlx.mlx_array_new_float(1e-12);
-    defer _ = mlx.mlx_array_free(eps);
 
     var ratio = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ratio);
     {
-        var p_fin = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(p_fin);
-        var p_pos = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(p_pos);
-        var p_ok = mlx.mlx_array_new();
+        const p_ok = try finitePositiveMask(accept_p, zero, s);
         defer _ = mlx.mlx_array_free(p_ok);
-        try mlx.check(mlx.mlx_isfinite(&p_fin, accept_p, s));
-        try mlx.check(mlx.mlx_greater(&p_pos, accept_p, zero, s));
-        try mlx.check(mlx.mlx_logical_and(&p_ok, p_fin, p_pos, s));
-
-        var q_fin = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_fin);
-        var q_pos = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_pos);
-        var q_ok = mlx.mlx_array_new();
+        const q_ok = try finitePositiveMask(accept_q, zero, s);
         defer _ = mlx.mlx_array_free(q_ok);
-        try mlx.check(mlx.mlx_isfinite(&q_fin, accept_q, s));
-        try mlx.check(mlx.mlx_greater(&q_pos, accept_q, zero, s));
-        try mlx.check(mlx.mlx_logical_and(&q_ok, q_fin, q_pos, s));
-
         var both_ok = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(both_ok);
         try mlx.check(mlx.mlx_logical_and(&both_ok, p_ok, q_ok, s));
@@ -1181,32 +1230,10 @@ fn blockVerifyGeneralGraph(
     defer _ = mlx.mlx_array_free(scaled_p);
     try mlx.check(mlx.mlx_multiply(&scaled_p, eta_col, p_rows, s));
 
-    var diff = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(diff);
-    try mlx.check(mlx.mlx_subtract(&diff, scaled_p, proposal, s));
-
-    var raw_pos = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(raw_pos);
-    try mlx.check(mlx.mlx_maximum(&raw_pos, diff, zero, s));
-    var pos_fin = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pos_fin);
-    try mlx.check(mlx.mlx_isfinite(&pos_fin, raw_pos, s));
-    var clean_pos = mlx.mlx_array_new();
+    const clean_pos = try cleanPositivePart(scaled_p, proposal, zero, s);
     defer _ = mlx.mlx_array_free(clean_pos);
-    try mlx.check(mlx.mlx_where(&clean_pos, pos_fin, raw_pos, zero, s));
-
-    var neg_diff = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(neg_diff);
-    try mlx.check(mlx.mlx_subtract(&neg_diff, proposal, scaled_p, s));
-    var raw_neg = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(raw_neg);
-    try mlx.check(mlx.mlx_maximum(&raw_neg, neg_diff, zero, s));
-    var neg_fin = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(neg_fin);
-    try mlx.check(mlx.mlx_isfinite(&neg_fin, raw_neg, s));
-    var clean_neg = mlx.mlx_array_new();
+    const clean_neg = try cleanPositivePart(proposal, scaled_p, zero, s);
     defer _ = mlx.mlx_array_free(clean_neg);
-    try mlx.check(mlx.mlx_where(&clean_neg, neg_fin, raw_neg, zero, s));
 
     var t_mass = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(t_mass);
@@ -1216,8 +1243,7 @@ fn blockVerifyGeneralGraph(
     errdefer _ = mlx.mlx_array_free(s_mass);
     try mlx.check(mlx.mlx_sum_axis(&s_mass, clean_neg, -1, false, s));
 
-    var corr_samples = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(corr_samples);
+    var corr_samples: mlx.mlx_array = undefined;
     {
         var q_fin = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q_fin);
@@ -1235,11 +1261,10 @@ fn blockVerifyGeneralGraph(
         var t_col = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(t_col);
         try mlx.check(mlx.mlx_reshape(&t_col, t_mass, &[_]c_int{ mi, 1 }, 2, s));
-        var sum_pos = mlx.mlx_array_new();
+        const sum_pos = try finitePositiveMask(t_col, zero, s);
         defer _ = mlx.mlx_array_free(sum_pos);
         var row_valid = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(row_valid);
-        try mlx.check(mlx.mlx_greater(&sum_pos, t_col, eps, s));
         try mlx.check(mlx.mlx_logical_and(&row_valid, sum_pos, row_q_ok, s));
 
         var residual = mlx.mlx_array_new();
@@ -1255,31 +1280,24 @@ fn blockVerifyGeneralGraph(
             _ = mlx.mlx_vector_array_append_value(vec, bonus);
             try mlx.check(mlx.mlx_concatenate_axis(&stack, vec, 0, s));
         }
-        var log_stack = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(log_stack);
-        try mlx.check(mlx.mlx_log(&log_stack, stack, s));
-        const key = seedKey(sampling);
-        defer _ = mlx.mlx_array_free(key);
-        var sampled = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sampled);
-        try mlx.check(mlx.mlx_random_categorical(&sampled, log_stack, -1, key, s));
-        try mlx.check(mlx.mlx_astype(&corr_samples, sampled, .int32, s));
+        corr_samples = try sampleRowsCategorical(stack, sampling, s);
     }
 
-    return .{
-        .bg = .{ .corr_samples = corr_samples, .accept_p = accept_p, .accept_q = accept_q },
-        .eta = eta_all,
-        .t_mass = t_mass,
-        .s_mass = s_mass,
-    };
+    p.bg = .{ .corr_samples = corr_samples, .accept_p = mlx.mlx_array_new_float(0.0), .accept_q = .{ .ctx = null } };
+    p.block_eta = eta_all;
+    p.block_t = t_mass;
+    p.block_s = s_mass;
 }
 
 fn appendPendingEval(ev: mlx.mlx_vector_array, x: *const PendingAccept) void {
-    _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_p);
-    if (x.bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_q);
-    if (x.block_eta.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.block_eta);
-    if (x.block_t.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.block_t);
-    if (x.block_s.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.block_s);
+    if (x.block_eta.ctx != null) {
+        _ = mlx.mlx_vector_array_append_value(ev, x.block_eta);
+        _ = mlx.mlx_vector_array_append_value(ev, x.block_t);
+        _ = mlx.mlx_vector_array_append_value(ev, x.block_s);
+    } else if (x.b > 0) {
+        _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_p);
+        if (x.bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_q);
+    }
     _ = mlx.mlx_vector_array_append_value(ev, x.bg.corr_samples);
 }
 
@@ -1295,48 +1313,41 @@ pub fn acceptKick(p: *const PendingAccept) void {
 /// the correction at the first reject (or the bonus draw on a full accept), cut at the request's token budget.
 pub fn acceptRead(self: *Generator, p: *PendingAccept, accepted_cap: u32) !Verdict {
     const bg = &p.bg;
-    try mlx.check(mlx.mlx_array_eval(bg.accept_p));
-    const p_data = mlx.mlx_array_data_float32(bg.accept_p) orelse return error.MlxArrayDataNull;
-    const q_data: ?[*]const f32 = if (bg.accept_q.ctx != null) blk: {
-        try mlx.check(mlx.mlx_array_eval(bg.accept_q));
-        break :blk mlx.mlx_array_data_float32(bg.accept_q) orelse return error.MlxArrayDataNull;
-    } else null;
+    if (p.b == 0) {
+        try mlx.check(mlx.mlx_array_eval(bg.corr_samples));
+        const corr = mlx.mlx_array_data_int32(bg.corr_samples) orelse return error.MlxArrayDataNull;
+        return .{ .accepted = 0, .next_token = @intCast(corr[0]) };
+    }
     var accepted: u32 = 0;
-    switch (p.rule) {
-        .exact => switch (p.block_mode) {
-            .none => while (accepted < p.b) {
+    if (p.rule == .exact_block and p.block_eta.ctx != null) {
+        try mlx.check(mlx.mlx_array_eval(p.block_eta));
+        try mlx.check(mlx.mlx_array_eval(p.block_t));
+        try mlx.check(mlx.mlx_array_eval(p.block_s));
+        const eta_f32 = mlx.mlx_array_data_float32(p.block_eta) orelse return error.MlxArrayDataNull;
+        const t_f32 = mlx.mlx_array_data_float32(p.block_t) orelse return error.MlxArrayDataNull;
+        const s_f32 = mlx.mlx_array_data_float32(p.block_s) orelse return error.MlxArrayDataNull;
+        accepted = block_verify.decideAcceptLenF32(eta_f32[0 .. p.b + 1], t_f32[0..p.b], s_f32[0..p.b], &self.prng);
+    } else {
+        try mlx.check(mlx.mlx_array_eval(bg.accept_p));
+        const p_data = mlx.mlx_array_data_float32(bg.accept_p) orelse return error.MlxArrayDataNull;
+        const q_data: ?[*]const f32 = if (bg.accept_q.ctx != null) blk: {
+            try mlx.check(mlx.mlx_array_eval(bg.accept_q));
+            break :blk mlx.mlx_array_data_float32(bg.accept_q) orelse return error.MlxArrayDataNull;
+        } else null;
+        switch (p.rule) {
+            .exact => while (accepted < p.b) {
                 const accept_prob = acceptProb(p_data[accepted], if (q_data) |q| q[accepted] else null);
                 const u: f32 = self.prng.random().float(f32);
                 if (u >= accept_prob) break;
                 accepted += 1;
             },
-            .one_hot => {
-                accepted = block_verify.decideAcceptLenOneHot(p_data[0..p.b], &self.prng);
+            .exact_block => accepted = block_verify.decideAcceptLenOneHot(p_data[0..p.b], &self.prng),
+            .typical => {
+                const floor = q_data orelse return error.MlxArrayDataNull;
+                while (accepted < p.b and mtp_acceptance.typicalAccept(p_data[accepted], floor[accepted]) != typical_plant) accepted += 1;
             },
-            .general => {
-                try mlx.check(mlx.mlx_array_eval(p.block_eta));
-                try mlx.check(mlx.mlx_array_eval(p.block_t));
-                try mlx.check(mlx.mlx_array_eval(p.block_s));
-                const eta_f32 = mlx.mlx_array_data_float32(p.block_eta) orelse return error.MlxArrayDataNull;
-                const t_f32 = mlx.mlx_array_data_float32(p.block_t) orelse return error.MlxArrayDataNull;
-                const s_f32 = mlx.mlx_array_data_float32(p.block_s) orelse return error.MlxArrayDataNull;
-                var eta64: [block_verify.MAX_BLOCK + 1]f64 = undefined;
-                var t64: [block_verify.MAX_BLOCK]f64 = undefined;
-                var s64: [block_verify.MAX_BLOCK]f64 = undefined;
-                for (0..p.b + 1) |i| eta64[i] = @as(f64, eta_f32[i]);
-                for (0..p.b) |i| {
-                    t64[i] = @as(f64, t_f32[i]);
-                    s64[i] = @as(f64, s_f32[i]);
-                }
-                accepted = block_verify.decideAcceptLen(eta64[0 .. p.b + 1], t64[0..p.b], s64[0..p.b], &self.prng);
-            },
-        },
-        .typical => {
-            const floor = q_data orelse return error.MlxArrayDataNull;
-            while (accepted < p.b and mtp_acceptance.typicalAccept(p_data[accepted], floor[accepted]) != typical_plant) accepted += 1;
-        },
+        }
     }
-    // Pick the correction at the request-budget boundary and let the model's state roll back to that same point.
     accepted = @min(accepted, accepted_cap);
     try mlx.check(mlx.mlx_array_eval(bg.corr_samples));
     const corr = mlx.mlx_array_data_int32(bg.corr_samples) orelse return error.MlxArrayDataNull;
@@ -1876,7 +1887,7 @@ test "dspark typical accept (GPU): the floor decides with no uniform, and every 
     const rule: Rule = .{ .typical = .{ .delta = 0.2, .eps = 1.0 } };
     var kept: [2]u32 = .{ 0, 0 };
     for ([_]u32{ 0, 2 }, 0..) |x, ci| for (0..50) |trial| {
-        var pa = try acceptStartProbs(&gen, probs, .{ .temperature = 1, .seed = @intCast(100 + trial) }, &.{ 0, x }, V, null, rule);
+        var pa = try acceptStartProbs(&gen, probs, .{ .temperature = 1, .seed = @intCast(100 + trial) }, &.{ 0, x }, V, null, rule, 1);
         defer pa.deinit();
         acceptKick(&pa);
         kept[ci] += (try acceptRead(&gen, &pa, 1)).accepted;
@@ -1887,7 +1898,7 @@ test "dspark typical accept (GPU): the floor decides with no uniform, and every 
     // Planted: the floor's comparison inverted drops the draft over the floor.
     typical_plant = true;
     defer typical_plant = false;
-    var planted = try acceptStartProbs(&gen, probs, .{ .temperature = 1, .seed = 1 }, &.{ 0, 0 }, V, null, rule);
+    var planted = try acceptStartProbs(&gen, probs, .{ .temperature = 1, .seed = 1 }, &.{ 0, 0 }, V, null, rule, 1);
     defer planted.deinit();
     acceptKick(&planted);
     try testing.expectEqual(@as(u32, 0), (try acceptRead(&gen, &planted, 1)).accepted);
@@ -2241,10 +2252,13 @@ test "dspark stop-rule: dsparkStopRuleDrafts evaluates cumulative sigmoid produc
     try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&zeros, &.{}));
 
     // NaN fails closed immediately; Inf handled safely (+inf -> p=1.0, -inf -> p=0.0).
+    // Threshold 1.0 rejects finite logits (even logit 40 where f32/f64 sigmoid rounds to 1.0) and accepts only +inf.
     const nan = std.math.nan(f32);
     const inf = std.math.inf(f32);
     try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&.{ nan, 9, 9 }, &.{0.3}));
     try testing.expectEqual(@as(usize, 2), dsparkStopRuleDrafts(&.{ 9, 9, nan, 9 }, &.{0.3}));
+    try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&.{40.0}, &.{1.0}));
+    try testing.expectEqual(@as(usize, 1), dsparkStopRuleDrafts(&.{ inf, 40.0 }, &.{1.0}));
     try testing.expectEqual(@as(usize, 3), dsparkStopRuleDrafts(&.{ inf, inf, inf }, &.{1.0}));
     try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&.{ -inf, 9, 9 }, &.{0.1}));
     try testing.expectEqual(@as(usize, 1), dsparkStopRuleDrafts(&.{ 9, -inf, 9 }, &.{0.1}));
@@ -2293,66 +2307,163 @@ test "dspark stop-rule: selectDsparkVerifyDrafts respects pin_rows, stop-rule, E
     }
 }
 
-test "dspark block-verify: env toggle defaults off and arms strictly on 1" {
+test "dspark block-verify: dsv41DraftRule scopes block verification to DSv4.1 exact rounds only" {
     const ov = env.override(.DSV41_DSPARK_BLOCK_VERIFY, null);
     defer ov.restore();
-    try testing.expect(!blockVerifyEnabled());
-    env.set(.DSV41_DSPARK_BLOCK_VERIFY, "0");
-    try testing.expect(!blockVerifyEnabled());
-    env.set(.DSV41_DSPARK_BLOCK_VERIFY, "true");
-    try testing.expect(!blockVerifyEnabled());
+    const typ: mtp_acceptance.Typical = .{ .delta = 0.2, .eps = 1.0 };
+
+    try testing.expectEqual(Rule.exact, dsv41DraftRule(null, false));
+    try testing.expectEqual(Rule.exact, dsv41DraftRule(null, true));
+    try testing.expectEqual(Rule{ .typical = typ }, dsv41DraftRule(typ, false));
+
     env.set(.DSV41_DSPARK_BLOCK_VERIFY, "1");
-    try testing.expect(blockVerifyEnabled());
+    // DSv4.1 exact (stage and copy) upgrades to .exact_block; typical stays .typical; DSv4/native draftRule stays .exact.
+    try testing.expectEqual(Rule.exact_block, dsv41DraftRule(null, false));
+    try testing.expectEqual(Rule.exact_block, dsv41DraftRule(null, true));
+    try testing.expectEqual(Rule.exact_block, dsv41DraftRule(typ, true));
+    try testing.expectEqual(Rule{ .typical = typ }, dsv41DraftRule(typ, false));
+    try testing.expectEqual(Rule.exact, draftRule(null, false));
+    try testing.expectEqual(Rule.exact, draftRule(null, true));
 }
 
-test "dspark block-verify (GPU): general and one-hot acceptStartProbs match exact block verification" {
+test "dspark block-verify (GPU): general partial acceptance, cap truncation, and tiny residual mass" {
     if (env.get(._GPU_WINDOW_LOCKED) == null) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-
-    const ov = env.override(.DSV41_DSPARK_BLOCK_VERIFY, "1");
-    defer ov.restore();
-
-    const V = 3;
-    // Target rows: p0=[0.2, 0.5, 0.3], p1=[0.7, 0.2, 0.1], bonus=[0, 0, 1].
-    // Proposal rows: q0=[0.5, 0.3, 0.2], q1=[0.2, 0.5, 0.3].
-    // Drafts (0, 0): eta=[1.0, 0.4, 1.0] -> exact block verify ALWAYS accepts both drafts and draws bonus=2.
-    const p_vals = [_]f32{ 0.2, 0.5, 0.3, 0.7, 0.2, 0.1, 0.0, 0.0, 1.0 };
-    const q_vals = [_]f32{ 0.5, 0.3, 0.2, 0.2, 0.5, 0.3 };
-    const probs = mlx.mlx_array_new_data(&p_vals, &[_]c_int{ 1, 3, V }, 3, .float32);
-    defer _ = mlx.mlx_array_free(probs);
-    const law = mlx.mlx_array_new_data(&q_vals, &[_]c_int{ 2, V }, 2, .float32);
-    defer _ = mlx.mlx_array_free(law);
 
     var xfm: Transformer = undefined;
     xfm.s = mlx.gpuStream();
     var gen: Generator = undefined;
     gen.xfm = &xfm;
     gen.prng = std.Random.DefaultPrng.init(17);
+    gen.sampling = .{ .temperature = 1.0, .seed = 1000, .draw = 0 };
     gen.dspark_typical_rounds = 0;
 
-    for (0..25) |trial| {
-        var pa = try acceptStartProbs(&gen, probs, .{ .temperature = 1.0, .seed = @intCast(10 + trial) }, &.{ 0, 0, 0 }, V, law, .exact);
-        defer pa.deinit();
-        try testing.expectEqual(BlockMode.general, pa.block_mode);
-        acceptKick(&pa);
-        const v = try acceptRead(&gen, &pa, 2);
-        try testing.expectEqual(Verdict{ .accepted = 2, .next_token = 2 }, v);
-    }
-
-    // Typical rule bypasses block verification even when env is 1.
+    // 1. General-law partial acceptance with nondegenerate correction through acceptRead:
+    // p0=[0.4,0.3,0.3], q0=[0.5,0.25,0.25] => eta1=0.8; p1=[0.05,0.45,0.50], q1=[0.50,0.25,0.25] => eta2=0.08.
+    // Exact general block verify: P(A=0)=0.40, P(A=1)=0.52 (mutant gives 0.72), P(A=2)=0.08;
+    // residual at A=1 is [0, 11/26, 15/26] and at A=0 is [0, 0.5, 0.5].
     {
-        var pa_typ = try acceptStartProbs(&gen, probs, .{ .temperature = 1.0, .seed = 99 }, &.{ 0, 0, 0 }, V, null, .{ .typical = .{ .delta = 0.2, .eps = 1.0 } });
+        const V = 3;
+        const p_vals = [_]f32{ 0.4, 0.3, 0.3, 0.05, 0.45, 0.50, 1.0, 0.0, 0.0 };
+        const q_vals = [_]f32{ 0.5, 0.25, 0.25, 0.50, 0.25, 0.25 };
+        const probs = mlx.mlx_array_new_data(&p_vals, &[_]c_int{ 1, 3, V }, 3, .float32);
+        defer _ = mlx.mlx_array_free(probs);
+        const law = mlx.mlx_array_new_data(&q_vals, &[_]c_int{ 2, V }, 2, .float32);
+        defer _ = mlx.mlx_array_free(law);
+
+        var acc_counts: [3]u32 = @splat(0);
+        var corr1_counts: [V]u32 = @splat(0);
+        var corr0_counts: [V]u32 = @splat(0);
+        const trials: usize = 400;
+        for (0..trials) |trial| {
+            var pa = try acceptStartProbs(&gen, probs, .{ .temperature = 1.0, .seed = @intCast(200 + trial) }, &.{ 0, 0, 0 }, V, law, .exact_block, 2);
+            defer pa.deinit();
+            try testing.expect(pa.block_eta.ctx != null);
+            acceptKick(&pa);
+            const v = try acceptRead(&gen, &pa, 2);
+            acc_counts[v.accepted] += 1;
+            if (v.accepted == 1) corr1_counts[v.next_token] += 1;
+            if (v.accepted == 0) corr0_counts[v.next_token] += 1;
+            if (v.accepted == 2) try testing.expectEqual(@as(u32, 0), v.next_token);
+        }
+        const f1 = @as(f64, @floatFromInt(acc_counts[1])) / @as(f64, @floatFromInt(trials));
+        const f0 = @as(f64, @floatFromInt(acc_counts[0])) / @as(f64, @floatFromInt(trials));
+        try testing.expectApproxEqAbs(@as(f64, 0.52), f1, 0.08);
+        try testing.expectApproxEqAbs(@as(f64, 0.40), f0, 0.08);
+        try testing.expectEqual(@as(u32, 0), corr1_counts[0]);
+        try testing.expect(corr1_counts[1] > 20 and corr1_counts[2] > 20);
+        try testing.expectEqual(@as(u32, 0), corr0_counts[0]);
+        try testing.expect(corr0_counts[1] > 20 and corr0_counts[2] > 20);
+
+        // Plain .exact and .typical never build block_eta even when DSV41_DSPARK_BLOCK_VERIFY=1.
+        const ov = env.override(.DSV41_DSPARK_BLOCK_VERIFY, "1");
+        defer ov.restore();
+        var pa_ex = try acceptStartProbs(&gen, probs, .{ .temperature = 1.0, .seed = 98 }, &.{ 0, 0, 0 }, V, law, .exact, 2);
+        defer pa_ex.deinit();
+        try testing.expect(pa_ex.block_eta.ctx == null);
+
+        var pa_typ = try acceptStartProbs(&gen, probs, .{ .temperature = 1.0, .seed = 99 }, &.{ 0, 0, 0 }, V, null, .{ .typical = .{ .delta = 0.2, .eps = 1.0 } }, 2);
         defer pa_typ.deinit();
-        try testing.expectEqual(BlockMode.none, pa_typ.block_mode);
+        try testing.expect(pa_typ.block_eta.ctx == null);
+
+        // One-hot .exact_block leaves block_eta null and returns valid verdicts.
+        var pa_oh = try acceptStartProbs(&gen, probs, .{ .temperature = 1.0, .seed = 101 }, &.{ 0, 0, 0 }, V, null, .exact_block, 2);
+        defer pa_oh.deinit();
+        try testing.expect(pa_oh.block_eta.ctx == null);
+        acceptKick(&pa_oh);
+        const v_oh = try acceptRead(&gen, &pa_oh, 2);
+        try testing.expect(v_oh.accepted <= 2 and v_oh.next_token < V);
     }
 
-    // One-hot mode sets BlockMode.one_hot and returns valid verdicts.
+    // 2. Cap truncation (caps 0 and 1): target at the cap is used as bonus, never residual corr[cap].
     {
-        var pa_oh = try acceptStartProbs(&gen, probs, .{ .temperature = 1.0, .seed = 101 }, &.{ 0, 0, 0 }, V, null, .exact);
-        defer pa_oh.deinit();
-        try testing.expectEqual(BlockMode.one_hot, pa_oh.block_mode);
-        acceptKick(&pa_oh);
-        const v = try acceptRead(&gen, &pa_oh, 2);
-        try testing.expect(v.accepted <= 2 and v.next_token < V);
+        const V = 2;
+        const logits_cap0 = [_]f32{ 0.0, 0.0, -20.0, 0.0 };
+        const vl0 = mlx.mlx_array_new_data(&logits_cap0, &[_]c_int{ 2, V }, 2, .float32);
+        defer _ = mlx.mlx_array_free(vl0);
+        var seen0: [V]u32 = @splat(0);
+        for (0..60) |_| {
+            var pa = try acceptStart(&gen, vl0, &.{ 0, 0 }, V, null, .exact_block, 0);
+            defer pa.deinit();
+            acceptKick(&pa);
+            const v = try acceptRead(&gen, &pa, 0);
+            try testing.expectEqual(@as(u32, 0), v.accepted);
+            seen0[v.next_token] += 1;
+        }
+        try testing.expect(seen0[0] >= 15 and seen0[1] >= 15);
+
+        const logits_cap1 = [_]f32{ 20.0, -20.0, 0.0, 0.0, -20.0, 20.0 };
+        const vl1 = mlx.mlx_array_new_data(&logits_cap1, &[_]c_int{ 3, V }, 2, .float32);
+        defer _ = mlx.mlx_array_free(vl1);
+        var seen1: [V]u32 = @splat(0);
+        for (0..60) |_| {
+            var pa = try acceptStart(&gen, vl1, &.{ 0, 0, 0 }, V, null, .exact_block, 1);
+            defer pa.deinit();
+            acceptKick(&pa);
+            const v = try acceptRead(&gen, &pa, 1);
+            try testing.expectEqual(@as(u32, 1), v.accepted);
+            seen1[v.next_token] += 1;
+        }
+        try testing.expect(seen1[0] >= 15 and seen1[1] >= 15);
+    }
+
+    // 3. Sub-1e-12 positive residual mass (both 3-token and 4-token exact f32 boundaries).
+    {
+        const p0 = 1.0 - std.math.ldexp(@as(f32, 1.0), -20);
+        const p12 = std.math.ldexp(@as(f32, 1.0), -21);
+        const d44 = std.math.ldexp(@as(f32, 1.0), -44);
+        const p_vals3 = [_]f32{ p0, p12, p12, 1.0, 0.0, 0.0 };
+        const q_vals3 = [_]f32{ p0, p12 - d44, p12 + d44 };
+        const probs3 = mlx.mlx_array_new_data(&p_vals3, &[_]c_int{ 1, 2, 3 }, 3, .float32);
+        defer _ = mlx.mlx_array_free(probs3);
+        const law3 = mlx.mlx_array_new_data(&q_vals3, &[_]c_int{ 1, 3 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(law3);
+
+        for (0..20) |trial| {
+            var pa = try acceptStartProbs(&gen, probs3, .{ .temperature = 1.0, .seed = @intCast(500 + trial) }, &.{ 0, 2 }, 3, law3, .exact_block, 1);
+            defer pa.deinit();
+            acceptKick(&pa);
+            try mlx.check(mlx.mlx_array_eval(pa.bg.corr_samples));
+            const corr = mlx.mlx_array_data_int32(pa.bg.corr_samples) orelse return error.MlxArrayDataNull;
+            try testing.expectEqual(@as(i32, 1), corr[0]);
+        }
+
+        const d41 = std.math.ldexp(@as(f32, 1.0), -41);
+        const p1_4 = std.math.ldexp(@as(f32, 1.0), -20) - d41;
+        const p_vals4 = [_]f32{ p0, p1_4, d41, 0.0, 1.0, 0.0, 0.0, 0.0 };
+        const q_vals4 = [_]f32{ p0, p1_4, 0.0, d41 };
+        const probs4 = mlx.mlx_array_new_data(&p_vals4, &[_]c_int{ 1, 2, 4 }, 3, .float32);
+        defer _ = mlx.mlx_array_free(probs4);
+        const law4 = mlx.mlx_array_new_data(&q_vals4, &[_]c_int{ 1, 4 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(law4);
+
+        for (0..20) |trial| {
+            var pa = try acceptStartProbs(&gen, probs4, .{ .temperature = 1.0, .seed = @intCast(600 + trial) }, &.{ 0, 3 }, 4, law4, .exact_block, 1);
+            defer pa.deinit();
+            acceptKick(&pa);
+            try mlx.check(mlx.mlx_array_eval(pa.bg.corr_samples));
+            const corr = mlx.mlx_array_data_int32(pa.bg.corr_samples) orelse return error.MlxArrayDataNull;
+            try testing.expectEqual(@as(i32, 2), corr[0]);
+        }
     }
 }
