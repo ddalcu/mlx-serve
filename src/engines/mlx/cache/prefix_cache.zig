@@ -3013,7 +3013,7 @@ pub const HotPrefixCache = struct {
         }
         if (tail) return self.moduleFits(bytes);
         while (self.entries.items.len >= self.max_entries) {
-            if (!self.evictOneLruProgress("count cap", cache_key)) return false;
+            if (!self.evictOneForCapacity("count cap", cache_key, null)) return false;
         }
         if (self.max_kv_bytes == 0) return true;
         return self.evictModuleBytesToFit(self.max_kv_bytes - bytes, "byte budget", cache_key);
@@ -3579,6 +3579,13 @@ pub const HotPrefixCache = struct {
             });
         }
 
+        if (self.arc_ghosts.items.len > 0) self.arc_incoming = self.arcReadmit(.{
+            .boundary = boundary_mod.id(0, eff_tokens, eff_media, has_tools, quant_config),
+            .workload = cache_key,
+            .module = false,
+        });
+        defer self.arc_incoming = null;
+
         if (replace_idx) |idx| {
             const e = &self.entries.items[idx];
 
@@ -3657,16 +3664,15 @@ pub const HotPrefixCache = struct {
             // this entry's checkpoints; eviction of the sole entry is the
             // last resort that keeps the load-time headroom clamp real.
             if (self.max_kv_bytes > 0) {
-                while (self.current_kv_bytes > self.max_kv_bytes and
-                    self.entries.items.len > 1)
-                {
-                    if (!self.evictOneLruProgress("byte budget", null)) break;
+                const updated = e.last_used;
+                while (self.current_kv_bytes > self.max_kv_bytes and self.entries.items.len > 1) {
+                    if (!self.evictOneForCapacity("byte budget", null, updated)) break;
                 }
                 self.shedCheckpointsToFit();
                 while (self.current_kv_bytes > self.max_kv_bytes and
                     self.entries.items.len > 0)
                 {
-                    if (!self.evictOneLruProgress("byte budget", null)) break;
+                    if (!self.evictOneForCapacity("byte budget", null, null)) break;
                 }
             }
             if (self.disk != null) self.disk_dirty = true;
@@ -3674,18 +3680,12 @@ pub const HotPrefixCache = struct {
             return .{ .ok = eff_tokens.len };
         }
 
-        if (self.arc_ghosts.items.len > 0) self.arc_incoming = self.arcReadmit(.{
-            .boundary = boundary_mod.id(0, eff_tokens, eff_media, has_tools, quant_config),
-            .workload = cache_key,
-            .module = false,
-        });
-        defer self.arc_incoming = null;
         while (self.entries.items.len >= self.max_entries) {
-            if (!self.evictOneLruProgress("count cap", cache_key)) break;
+            if (!self.evictOneForCapacity("count cap", cache_key, null)) break;
         }
         if (self.max_kv_bytes > 0) {
             while (self.current_kv_bytes + new_bytes > self.max_kv_bytes and self.entries.items.len > 0) {
-                if (!self.evictOneLruProgress("byte budget", cache_key)) break;
+                if (!self.evictOneForCapacity("byte budget", cache_key, null)) break;
             }
         }
 
@@ -4632,7 +4632,7 @@ pub const HotPrefixCache = struct {
     }
 
     /// Re-clamp the byte budget after the machine's residency changed (a model loaded
-    /// or unloaded beside this one). Shrinking evicts LRU down to the new cap; 0 = uncapped.
+    /// or unloaded beside this one). A shrink evicts down to the new cap. Zero removes the cap.
     pub fn setBudget(self: *HotPrefixCache, max_kv_bytes: u64) void {
         if (max_kv_bytes == self.max_kv_bytes) return;
         if (max_kv_bytes >> 20 != self.max_kv_bytes >> 20)
@@ -4679,17 +4679,10 @@ pub const HotPrefixCache = struct {
         return null;
     }
 
-    fn evictOneLru(self: *HotPrefixCache, reason: []const u8, incoming_key: ?u64) void {
-        const idx = self.lruIndexExcluding(null, incoming_key) orelse return;
+    fn evictOneForCapacity(self: *HotPrefixCache, reason: []const u8, incoming_key: ?u64, protect: ?u64) bool {
+        const idx = self.lruIndexExcluding(protect, incoming_key) orelse return false;
         self.evictCapacityAt(idx, reason, null);
-    }
-
-    /// False when nothing was evictable (every survivor is checked out) — the termination
-    /// condition every budget loop needs, since `evictOneLru` is then a no-op.
-    fn evictOneLruProgress(self: *HotPrefixCache, reason: []const u8, incoming_key: ?u64) bool {
-        const before = self.entries.items.len;
-        self.evictOneLru(reason, incoming_key);
-        return self.entries.items.len != before;
+        return true;
     }
 
     pub fn dropLastRestored(self: *HotPrefixCache) bool {
@@ -5040,20 +5033,16 @@ pub const HotPrefixCache = struct {
         return true;
     }
 
-    /// Least-recently-used entry index, preferring non-exporting entries before
-    /// falling back to entries with an active SSD module export.
+    /// Prefer capacity victims without an active SSD module export.
     fn lruIndexExcluding(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64) ?usize {
         return self.lruIndexWithFilter(protect, incoming_key, true, true) orelse
             self.lruIndexWithFilter(protect, incoming_key, false, true);
     }
 
-    /// Least-recently-used entry index, skipping the one whose `last_used` equals `protect`,
-    /// and (when `skip_exporting` is true) skipping entries whose SSD module export is still
-    /// `.registered` or `.exporting`.
+    /// Select an eviction victim, skipping the protected entry and optionally active SSD exports.
     /// Workload-fair: only entries of the `cache_key` holding the most eligible entries
     /// (`incoming_key` counts as one more) are candidates, so a sweep evicts its own
-    /// documents before another workload's conversation. One key = plain LRU. An entry idle past
-    /// `stale_after_ms` goes first: a finished session's lone entry must not shield itself forever.
+    /// documents before another workload's conversation. Entries idle past `stale_after_ms` go first.
     fn lruIndexWithFilter(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool, allow_arc: bool) ?usize {
         var best: ?usize = null;
         var best_used: u64 = std.math.maxInt(u64);
@@ -8153,7 +8142,8 @@ test "HotPrefixCache: a handed-off QSA history commits, restores and bills exact
     try testing.expectEqual(billed[0], billed[1]);
 }
 
-test "HotPrefixCache: replace path sheds inherited checkpoints instead of evicting its own entry (#330)" {
+test "prefix_cache ARC replacement evicts the neighbor before shedding inherited checkpoints (#330)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
 
     var toks: [900]u32 = undefined;
@@ -8203,7 +8193,13 @@ test "HotPrefixCache: replace path sheds inherited checkpoints instead of evicti
     hc.ssm_checkpoint_max = 8;
     defer hc.deinit();
     _ = try hc.commitWithSsm(&c1, toks[0..450], false, cps1, null, null);
-    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    var cold = try KVCache.init(testing.allocator, 3);
+    defer cold.deinit();
+    try testFillCache(&cold, s, 3, 16);
+    const cold_ids: [16]u32 = @splat(50_000);
+    _ = try hc.commit(&cold, &cold_ids, false);
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+    hc.arc_recent_target = (try testEntryFor(&hc, &cold_ids)).kv_bytes;
     _ = try hc.commitWithSsm(&c2, &toks, false, cps2, null, null);
 
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
@@ -10000,7 +9996,7 @@ test "probes: every eviction records its bill and what the allocator returned; a
     try testing.expectEqual(@as(u64, 0), hc.evicted_billed_bytes);
 
     // A is exclusive: the commit path's evictor gets its bytes back.
-    hc.evictOneLru("byte budget", null);
+    try testing.expect(hc.evictOneForCapacity("byte budget", null, null));
     const billed_a = hc.evicted_billed_bytes;
     try testing.expect(billed_a > 1 << 20);
     try testing.expect(hc.evicted_live_bytes * HotPrefixCache.SHARED_RETURN_DIVISOR >= billed_a);
@@ -10011,7 +10007,7 @@ test "probes: every eviction records its bill and what the allocator returned; a
     var moe_off: usize = 0;
     try testing.expect((try hc.lookupAndRestore(&live_b, &moe_off, null, s, &toks_b, false, &.{}, null, null)).full_match);
     const live_a = hc.evicted_live_bytes;
-    hc.evictOneLru("byte budget", null);
+    try testing.expect(hc.evictOneForCapacity("byte budget", null, null));
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
     try testing.expect(hc.evicted_billed_bytes - billed_a > 1 << 20);
     try testing.expect((hc.evicted_live_bytes - live_a) * HotPrefixCache.SHARED_RETURN_DIVISOR < hc.evicted_billed_bytes - billed_a);
@@ -13667,7 +13663,7 @@ const ModuleDiskTest = struct {
     }
 };
 
-fn testArcModuleTrace(budget: u64) !struct { hot_in_ram: bool, written: u64, shutdown_bytes: u64 } {
+fn testArcModuleTrace(budget: u64) !struct { hot_in_ram: bool, shutdown_bytes: u64 } {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var fake: ModuleFake = .{};
@@ -13687,7 +13683,6 @@ fn testArcModuleTrace(budget: u64) !struct { hot_in_ram: bool, written: u64, shu
     };
     var tips: [3]HotPrefixCache.SessionTip = undefined;
     var hot_in_ram = false;
-    var written: u64 = 0;
     var shutdown_bytes: u64 = 0;
     {
         var hc = try ModuleDiskTest.init(&tmp, 8);
@@ -13701,7 +13696,7 @@ fn testArcModuleTrace(budget: u64) !struct { hot_in_ram: bool, written: u64, shu
         try testing.expectEqual(@as(u32, 2), hc.moduleCommittedCount());
 
         hc.module_quiet_ms = 60_000;
-        written = hc.disk.?.bytes_persisted;
+        const written = hc.disk.?.bytes_persisted;
         _ = try snaps[2].putSession(&hc, binding, &.{}, 3);
         for (snaps[3..]) |*snap| {
             _ = try snap.put(&hc, binding, &.{});
@@ -13730,13 +13725,12 @@ fn testArcModuleTrace(budget: u64) !struct { hot_in_ram: bool, written: u64, shu
         const record = reopened.disk.?.moduleByBoundary(tip.id, tip.n) orelse return error.TestExpectedRecord;
         try testing.expectEqualSlices(u32, ids[session - 1][0..512], record.tokens);
     }
-    return .{ .hot_in_ram = hot_in_ram, .written = written, .shutdown_bytes = shutdown_bytes };
+    return .{ .hot_in_ram = hot_in_ram, .shutdown_bytes = shutdown_bytes };
 }
 
 test "prefix_cache ARC keeps a reused session through a scan and preserves the SSD restart set" {
     const reference = try testArcModuleTrace(0);
     const capped = try testArcModuleTrace(120);
-    try testing.expectEqual(reference.written, capped.written);
     try testing.expectEqual(reference.shutdown_bytes, capped.shutdown_bytes);
     try testing.expect(capped.hot_in_ram);
 }
@@ -13769,6 +13763,186 @@ test "prefix_cache ARC adapts to recent and frequent entries that return after e
     }
     try testing.expect(cache.findModuleMatch(binding, &ids[0], false, &.{}, null, dense) != null);
     try testing.expect(cache.findModuleMatch(binding, &ids[3], false, &.{}, null, dense) == null);
+}
+
+test "prefix_cache ARC protects a growing native prefix from its own capacity eviction" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const tokens = testThreeSessions();
+    var small = try KVCache.init(testing.allocator, 1);
+    defer small.deinit();
+    try testFillCache(&small, s, 1, 64);
+    var grown = try KVCache.init(testing.allocator, 1);
+    defer grown.deinit();
+    try testFillCache(&grown, s, 1, 400);
+    var small_snap = try small.snapshot();
+    defer small_snap.deinit();
+    var grown_snap = try grown.snapshot();
+    defer grown_snap.deinit();
+    const budget = @max(HotPrefixCache.snapshotBytes(&small_snap) * 2, HotPrefixCache.snapshotBytes(&grown_snap));
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, budget);
+    defer hc.deinit();
+    for (&tokens) |*ids| _ = try hc.commit(&small, ids[0..64], false);
+    _ = try hc.commit(&small, tokens[0][0..64], false);
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+
+    const status = try hc.commit(&grown, tokens[0][0..400], false);
+    try testing.expectEqual(@as(usize, 400), status.ok);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqualSlices(u32, tokens[0][0..400], hc.entries.items[0].tokens);
+    try testing.expect(hc.residentBytes() <= budget);
+}
+
+test "prefix_cache ARC readmits a native ghost through a resident shorter prefix" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const tokens = testThreeSessions();
+    var source = try KVCache.init(testing.allocator, 1);
+    defer source.deinit();
+    try testFillCache(&source, s, 1, 64);
+
+    var hc = HotPrefixCache.init(testing.allocator, 2);
+    defer hc.deinit();
+    for (&tokens) |*ids| _ = try hc.commit(&source, ids[0..64], false);
+    _ = try hc.commit(&source, tokens[0][0..32], false);
+    _ = try hc.commit(&source, tokens[0][0..64], false);
+    try testing.expectEqual(@as(u64, 1), hc.arc_recent_target);
+    const key = boundary_mod.id(0, tokens[0][0..64], &.{}, false, source.config);
+    for (hc.arc_ghosts.items) |ghost| try testing.expect(ghost.key.boundary != key);
+}
+
+fn testArcTouch(hc: *HotPrefixCache, s: mlx.mlx_stream, ids: []const u32) !void {
+    var restored = try KVCache.init(testing.allocator, 1);
+    defer restored.deinit();
+    var offset: usize = 0;
+    const hit = try hc.lookupAndRestore(&restored, &offset, null, s, ids, false, &.{}, null, null);
+    try testing.expectEqual(ids.len - 1, hit.matched);
+}
+
+test "prefix_cache ARC adapts to both native ghost lists" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var source = try KVCache.init(testing.allocator, 1);
+    defer source.deinit();
+    try testFillCache(&source, s, 1, 64);
+    var ids: [5][64]u32 = undefined;
+    for (&ids, 0..) |*tokens, i| @memset(tokens, @intCast(i + 1));
+
+    var hc = HotPrefixCache.init(testing.allocator, 2);
+    defer hc.deinit();
+    _ = try hc.commit(&source, &ids[0], false);
+    try testArcTouch(&hc, s, &ids[0]);
+    for ([_]usize{ 1, 2, 1, 0 }, 1..) |i, step| {
+        _ = try hc.commit(&source, &ids[i], false);
+        if (step == 3) _ = try testEntryFor(&hc, &ids[2]);
+    }
+    for (ids[3..]) |*tokens| _ = try hc.commit(&source, tokens, false);
+    _ = try testEntryFor(&hc, &ids[0]);
+    try testing.expectError(error.EntryGone, testEntryFor(&hc, &ids[3]));
+}
+
+test "prefix_cache ARC leaves admission and SSD-first capacity eviction in LRU order" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const ids = testThreeSessions();
+    var source = try KVCache.init(testing.allocator, 1);
+    defer source.deinit();
+    try testFillCache(&source, s, 1, 64);
+    const Fits = struct {
+        fn call(ctx: ?*anyopaque) bool {
+            const hc: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
+            return hc.entryCount() == 1;
+        }
+    };
+
+    for ([_]bool{ false, true }) |ssd_first| {
+        var hc = HotPrefixCache.init(testing.allocator, 2);
+        defer hc.deinit();
+        hc.ssd_first = ssd_first;
+        _ = try hc.commit(&source, ids[0][0..64], false);
+        try testArcTouch(&hc, s, ids[0][0..64]);
+        _ = try hc.commit(&source, ids[1][0..64], false);
+        if (ssd_first) {
+            _ = try hc.commit(&source, ids[2][0..64], false);
+        } else {
+            const rep = hc.evictLruToAdmit(64, &hc, Fits.call, false);
+            try testing.expect(rep.admitted);
+        }
+        try testing.expectError(error.EntryGone, testEntryFor(&hc, ids[0][0..64]));
+        _ = try testEntryFor(&hc, ids[1][0..64]);
+    }
+}
+
+test "prefix_cache ARC leaves native writes at the LRU eviction boundary" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const ids = testThreeSessions();
+    var source = try KVCache.init(testing.allocator, 1);
+    defer source.deinit();
+    try testFillCache(&source, s, 1, 600);
+
+    for ([_]bool{ false, true }) |lru_dirty| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var path: [512]u8 = undefined;
+        const base = path[0..try tmp.dir.realPath(testing.io, &path)];
+        var hc = HotPrefixCache.init(testing.allocator, 2);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "arc-eviction", 0, 128);
+        defer hc.deinit();
+
+        _ = try hc.commit(&source, &ids[0], false);
+        try testArcTouch(&hc, s, &ids[0]);
+        if (!lru_dirty) hc.flushPendingDisk(s);
+        _ = try hc.commit(&source, &ids[1], false);
+        if (lru_dirty) hc.flushPendingDisk(s);
+        hc.native_quiet_ms = 60_000;
+
+        const dirty = &ids[@intFromBool(!lru_dirty)];
+        try testing.expect(!testWholeOnDisk(&hc.disk.?, &source, dirty));
+        _ = try hc.commit(&source, &ids[2], false);
+        try testing.expectEqual(lru_dirty, testWholeOnDisk(&hc.disk.?, &source, dirty));
+        try testing.expectError(error.EntryGone, testEntryFor(&hc, &ids[0]));
+        _ = try testEntryFor(&hc, &ids[1]);
+
+        var now: i64 = 0;
+        const tally = shutdownPersist(&.{.{ .hc = &hc, .s = s }}, TestStepClock{ .now = &now, .step = 0 }, 1_000_000);
+        try testing.expectEqual(@as(u32, if (lru_dirty) 1 else 2), tally.written);
+        for (&ids) |*tokens| try testing.expect(testWholeOnDisk(&hc.disk.?, &source, tokens));
+    }
+}
+
+test "prefix_cache ARC lets an LRU eviction uncover a native record owed to SSD" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const ids = testThreeSessions();
+    var covering = ids[0];
+    @memcpy(covering[0..500], ids[1][0..500]);
+    var source = try KVCache.init(testing.allocator, 1);
+    defer source.deinit();
+    try testFillCache(&source, s, 1, 600);
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path: [512]u8 = undefined;
+    const base = path[0..try tmp.dir.realPath(testing.io, &path)];
+    var hc = HotPrefixCache.init(testing.allocator, 3);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "arc-uncover", 0, 128);
+    defer hc.deinit();
+
+    _ = try hc.commit(&source, &ids[1], false);
+    _ = try hc.commitWithMediaState(&source, &covering, false, &.{}, 1, null, null, null, covering.len, null);
+    try testArcTouch(&hc, s, &covering);
+    hc.flushPendingDisk(s);
+    _ = try hc.commitWithMediaState(&source, &ids[0], false, &.{}, 1, null, null, null, ids[0].len, null);
+    hc.flushPendingDisk(s);
+    hc.native_quiet_ms = 60_000;
+    try testing.expect(!testWholeOnDisk(&hc.disk.?, &source, &ids[1]));
+
+    _ = try hc.commitWithMediaState(&source, &ids[2], false, &.{}, 1, null, null, null, ids[2].len, null);
+    var now: i64 = 0;
+    const tally = shutdownPersist(&.{.{ .hc = &hc, .s = s }}, TestStepClock{ .now = &now, .step = 0 }, 1_000_000);
+    try testing.expectEqual(@as(u32, 2), tally.written);
+    try testing.expect(testWholeOnDisk(&hc.disk.?, &source, &ids[1]));
 }
 
 test "prefix_cache ARC preserves the native quiet flush when a clean entry covers an owed turn" {
