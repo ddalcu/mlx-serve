@@ -505,6 +505,85 @@ test "plugin forward: a module-owned model's prompt reads only the last row's lo
     try testing.expectEqual(@as(usize, 5), s[1].kv.step);
 }
 
+test "plugin forward_group: rows carry the solo Forward and settle as solo forwards do" {
+    const T = struct {
+        const Seen = struct { mode: abi.Mode, logits: abi.Logits, rows: u32, pos: u32, eval_every: u32, adapter: u64, prefill: bool };
+        var seen: [4]Seen = undefined;
+        var n_seen: usize = 0;
+        fn record(f: *const abi.Forward) void {
+            seen[n_seen] = .{
+                .mode = f.mode,
+                .logits = f.logits,
+                .rows = f.rows,
+                .pos = f.positions.slice()[0],
+                .eval_every = f.eval_every,
+                .adapter = f.adapter_id,
+                .prefill = f.prefill,
+            };
+            n_seen += 1;
+        }
+        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            record(f);
+            return llama.table.forward(m, f, out);
+        }
+        fn forwardGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            for (fs[0..n]) |*f| record(f);
+            for (fs[0..n], 0..) |*f, k| {
+                const v = llama.table.forward(m, f, &outs[k]);
+                if (!v.isOk()) return v;
+            }
+            return abi.Verdict.ok;
+        }
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.forward = &forward;
+            t.forward_group = &forwardGroup;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{ .quantized = true }, 0x61d2);
+    defer b.close();
+    b.xfm.plugin.?.table = &T.table;
+    b.xfm.config.plugin.?.parsed.caps.owns_decode_state = true;
+    var s: [3]Slot = undefined;
+    for (&s) |*x| try x.init(b.layers);
+    defer for (&s) |*x| x.deinit();
+    var g = ops.Graph.init(testing.allocator, fixture.stream());
+    defer g.deinit();
+    const ids0 = try fixture.tokens(&g, &.{ 7, 8, 9, 10, 11 });
+    const ids1 = try fixture.tokens(&g, &.{ 3, 1, 4, 1, 5, 9, 2, 6 });
+    // Solo baseline on slot 0 (its build is recorded), then the same span as group row 0 on slot 1.
+    _ = try g.adopt(try b.xfm.forwardWith(&s[0].ctx, ids0));
+    const solo_seen = T.seen[0];
+    T.n_seen = 0;
+    var cap0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cap0);
+    s[1].ctx.capture_hidden = &cap0;
+    var outs: [2]Array = undefined;
+    try driver.forwardPrefillGroup(&b.xfm, &.{ &s[1].ctx, &s[2].ctx }, &.{ ids0, ids1 }, &outs);
+    defer for (outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try testing.expectEqual(@as(usize, 2), T.n_seen);
+    // Row 0's Forward is the solo Forward for the same ctx start, field for field.
+    try testing.expectEqual(solo_seen.mode, T.seen[0].mode);
+    try testing.expectEqual(solo_seen.logits, T.seen[0].logits);
+    try testing.expectEqual(solo_seen.rows, T.seen[0].rows);
+    try testing.expectEqual(solo_seen.pos, T.seen[0].pos);
+    try testing.expectEqual(solo_seen.eval_every, T.seen[0].eval_every);
+    try testing.expectEqual(solo_seen.adapter, T.seen[0].adapter);
+    try testing.expectEqual(solo_seen.prefill, T.seen[0].prefill);
+    try testing.expectEqual(@as(u32, 8), T.seen[1].rows);
+    // Settle: last-row logits under owns_decode_state, steps advanced by the rows, capture filled.
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, ops.shape(outs[0]));
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, ops.shape(outs[1]));
+    try testing.expectEqual(@as(usize, 5), s[1].off);
+    try testing.expectEqual(@as(usize, 8), s[2].off);
+    try testing.expectEqual(@as(usize, 5), s[1].kv.step);
+    try testing.expect(cap0.ctx != null);
+}
+
 test "plugin forward: the host asks a prompt_last_row model for one row of a prompt read only there, and every row of a verify, a capture, an all-rows read or a model without the cap" {
     const T = struct {
         var asked: ?abi.Logits = null;

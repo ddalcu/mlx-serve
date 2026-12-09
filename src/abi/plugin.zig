@@ -630,6 +630,25 @@ test "abi plugin: the served context reads absent past an older host's LoadCtx, 
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(ContextGrant));
 }
 
+test "abi plugin: forward_group reads through forwardGroupOf, null past an older table's end" {
+    const Fn = *const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict;
+    const dummy: Fn = struct {
+        fn f(_: *anyopaque, _: [*]const Forward, _: [*]ForwardOut, _: u32) callconv(.c) Verdict {
+            return Verdict.refuse(.unsupported, "unused");
+        }
+    }.f;
+    var t: ModelTable = undefined;
+    t.size = @sizeOf(ModelTable);
+    t.forward_group = dummy;
+    try testing.expect(t.forwardGroupOf() != null);
+    // A table built before the field existed ends at `ready`: the hook reads as absent.
+    t.size = @offsetOf(ModelTable, "forward_group");
+    try testing.expect(t.forwardGroupOf() == null);
+    t.size = @sizeOf(ModelTable);
+    t.forward_group = null;
+    try testing.expect(t.forwardGroupOf() == null);
+}
+
 test "abi plugin: a Bill's flag word is one u32 at its offset, read past an older plugin's struct as absent" {
     try testing.expectEqual(@as(usize, 4), @sizeOf(BillFlags));
     try testing.expectEqual(@as(usize, 32), @bitSizeOf(BillFlags));
