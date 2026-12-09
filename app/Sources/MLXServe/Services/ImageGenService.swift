@@ -102,6 +102,9 @@ final class ImageGenService: ObservableObject {
                     case .skippedBusy(let busyIds):
                         setPhase(.failed(.plain(MediaErrorNotice.busyUnloadMessage(busyIds: busyIds))), for: gen)
                         return
+                    case .servingStatusUnknown:
+                        setPhase(.failed(.plain(MediaErrorNotice.unknownServingStatusMessage())), for: gen)
+                        return
                     case .failed(let failedIds, let detail):
                         setPhase(.failed(.plain(MediaErrorNotice.unloadFailureMessage(failedIds: failedIds, detail: detail))), for: gen)
                         return

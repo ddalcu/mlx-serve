@@ -473,6 +473,9 @@ final class VideoGenService: ObservableObject {
         case .skippedBusy(let busyIds):
             setPhase(.failed(.plain(MediaErrorNotice.busyUnloadMessage(busyIds: busyIds))), for: gen)
             return false
+        case .servingStatusUnknown:
+            setPhase(.failed(.plain(MediaErrorNotice.unknownServingStatusMessage())), for: gen)
+            return false
         case .failed(let failedIds, let detail):
             setPhase(.failed(.plain(MediaErrorNotice.unloadFailureMessage(failedIds: failedIds, detail: detail))), for: gen)
             return false
@@ -735,7 +738,9 @@ final class VideoGenService: ObservableObject {
     /// Registry ids are `org/model` for discovered dirs, or an absolute path /
     /// bare basename for path-registered models — match any of those shapes.
     nonisolated static func entryMatches(id: String, repo: String, dirBasename: String?) -> Bool {
-        MediaErrorNotice.entryMatches(id: id, repo: repo, dirBasename: dirBasename)
+        if id == repo { return true }
+        guard let base = dirBasename, !base.isEmpty else { return false }
+        return id == base || id.hasSuffix("/" + base)
     }
 
     // MARK: - Request body (pure so tests can pin the wire contract)

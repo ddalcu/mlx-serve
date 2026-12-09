@@ -249,8 +249,7 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
             isRemote: false,
-            servingModels: ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"],
-            serverBusy: true
+            servingStatus: .known(busy: true, models: ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
         )
 
         XCTAssertTrue(notice.isMemoryFailure)
@@ -271,13 +270,15 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
             isRemote: false,
-            servingModels: ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"],
-            serverBusy: true
+            servingStatus: .known(busy: true, models: ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
         )
 
         XCTAssertTrue(notice.canUnloadAndRetry)
         XCTAssertEqual(notice.otherModelIds, ["FLUX.2-klein-9B-4bit"])
         XCTAssertEqual(notice.busyModels.map(\.id), ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
+        XCTAssertTrue(notice.displayMessage.contains(ModelDisplayName.pretty(flux.name)), notice.displayMessage)
+        XCTAssertTrue(notice.displayMessage.contains(ModelDisplayName.pretty(chat.name)), notice.displayMessage)
+        XCTAssertTrue(notice.displayMessage.contains("will not be unloaded"), notice.displayMessage)
     }
 
     func testLegacyServerBusyWithoutSessionsSkipsChatModel() {
@@ -290,12 +291,41 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
             isRemote: false,
-            servingModels: [],
-            serverBusy: true
+            servingStatus: .known(busy: true, models: [])
         )
 
         XCTAssertFalse(notice.canUnloadAndRetry)
         XCTAssertEqual(notice.busyModels.map(\.id), ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
+    }
+
+    func testUnknownServingStatusFailsClosedInResolveAndUnload() async {
+        let raw = "HTTP 400 from mlx-serve: the canvas does not fit in memory"
+        let chat = makeModel(name: "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit", loaded: true, bytesResident: 39_055_081_177, capabilities: ["chat"])
+        let notice = MediaErrorNotice.resolve(
+            message: raw,
+            models: [chat],
+            requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
+            requestedDirBasename: "MiniMax-H3-Image-4bit",
+            loadedModelId: nil,
+            isRemote: false,
+            servingStatus: .unknown
+        )
+
+        XCTAssertTrue(notice.isMemoryFailure)
+        XCTAssertFalse(notice.canUnloadAndRetry)
+        XCTAssertTrue(notice.otherModels.isEmpty)
+        XCTAssertTrue(notice.busyModels.isEmpty)
+        XCTAssertEqual(notice.displayMessage, raw)
+
+        var attempted: [String] = []
+        let outcome = await MediaErrorNotice.unloadModels(
+            [chat.name],
+            serving: { .unknown },
+            unload: { id in attempted.append(id) }
+        )
+        XCTAssertEqual(outcome, .servingStatusUnknown)
+        XCTAssertTrue(attempted.isEmpty)
+        XCTAssertTrue(MediaErrorNotice.unknownServingStatusMessage().contains("Couldn't verify"))
     }
 
     func testThroughputSnapshotParsesActiveServingModelsAndIgnoresCached() {
@@ -373,7 +403,7 @@ final class MediaErrorNoticeTests: XCTestCase {
         var attempted: [String] = []
         let outcome = await MediaErrorNotice.unloadModels(
             ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit", "FLUX.2-klein-9B-4bit"],
-            serving: { (true, ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"]) },
+            serving: { .known(busy: true, models: ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"]) },
             unload: { id in attempted.append(id) }
         )
         XCTAssertEqual(outcome, .skippedBusy(["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"]))
@@ -383,10 +413,11 @@ final class MediaErrorNoticeTests: XCTestCase {
 
         let legacyOutcome = await MediaErrorNotice.unloadModels(
             ["m1", "m2"],
-            serving: { (true, []) },
+            serving: { .known(busy: true, models: []) },
             unload: { id in attempted.append(id) }
         )
         XCTAssertEqual(legacyOutcome, .skippedBusy(["m1", "m2"]))
+        XCTAssertTrue(attempted.isEmpty)
         let pluralMsg = MediaErrorNotice.busyUnloadMessage(busyIds: ["m1", "m2"])
         XCTAssertTrue(pluralMsg.contains("currently serving requests"), pluralMsg)
     }
@@ -397,7 +428,8 @@ final class MediaErrorNoticeTests: XCTestCase {
     func testVideoServiceRecordsAndReplaysSingleVsStoryboardTarget() {
         let service = VideoGenService()
         let server = ServerManager()
-        let model = VideoModelPreset.all.first!
+        var model = VideoModelPreset.all.first!
+        model.repo = "test-org/nonexistent-video-model"
         let req = VideoGenRequest(
             model: model,
             prompt: "",
@@ -464,8 +496,10 @@ final class MediaErrorNoticeTests: XCTestCase {
     func testImageServiceRecordsAndReplaysLastRequest() {
         let service = ImageGenService()
         let server = ServerManager()
+        var model = ImageModelPreset.all.first!
+        model.repo = "test-org/nonexistent-image-model"
         let req = ImageGenRequest(
-            model: ImageModelPreset.all.first!,
+            model: model,
             prompt: "",
             seed: 7,
             width: 1024,
@@ -508,6 +542,9 @@ final class MediaErrorNoticeTests: XCTestCase {
             "Not enough memory to start generation because other models (%@) are currently serving requests. Wait for them to finish, then unload them and retry.",
             "Skipped unloading %@ because it is currently serving a request. Wait for it to finish and retry.",
             "Skipped unloading %@ because they are currently serving requests. Wait for them to finish and retry.",
+            "Couldn't verify whether other models are currently serving requests. Unload them manually from the menu bar and retry.",
+            "%@ is currently serving a request and will not be unloaded.",
+            "%@ are currently serving requests and will not be unloaded.",
             "Couldn't unload %@.",
             "Couldn't unload %@: %@",
         ]

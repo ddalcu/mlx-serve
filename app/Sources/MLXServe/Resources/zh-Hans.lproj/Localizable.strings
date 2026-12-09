@@ -3114,3 +3114,6 @@
 "Couldn't unload %@." = "无法卸载 %@。";
 "Couldn't unload %@: %@" = "无法卸载 %@：%@";
 "Skipped unloading %@ because they are currently serving requests. Wait for them to finish and retry." = "已跳过卸载 %@，因为它们当前正在处理请求。请等待其完成后重试。";
+"Couldn't verify whether other models are currently serving requests. Unload them manually from the menu bar and retry." = "无法确认其他模型当前是否正在处理请求。请从菜单栏手动卸载它们后重试。";
+"%@ is currently serving a request and will not be unloaded." = "%@ 当前正在处理请求，不会被卸载。";
+"%@ are currently serving requests and will not be unloaded." = "%@ 当前正在处理请求，不会被卸载。";
