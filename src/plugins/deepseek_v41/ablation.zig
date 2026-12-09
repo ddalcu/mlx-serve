@@ -256,69 +256,39 @@ pub const TapPhase = enum {
     decode,
 };
 
-fn isAllDigits(s: []const u8) bool {
-    if (s.len == 0) return false;
-    for (s) |ch| if (ch < '0' or ch > '9') return false;
-    return true;
+/// Parses the value of `DSV41_TAP_MODE` (`MLX_SERVE_DIAG=dsv41-tap-mode=prompt|decode|all`).
+/// Unset defaults to `.prompt`; bare tokens (`"1"`), empty values, and unknown modes fail closed.
+pub fn parseTapMode(val: ?[]const u8) !TapMode {
+    const s = val orelse return .prompt;
+    if (std.mem.eql(u8, s, "prompt")) return .prompt;
+    if (std.mem.eql(u8, s, "decode")) return .decode;
+    if (std.mem.eql(u8, s, "all")) return .all;
+    return error.InvalidTapMode;
 }
 
-/// Parses `dsv41-tap-mode=prompt|decode|all` from a comma-separated `MLX_SERVE_DIAG` string.
-/// Rejects bare `dsv41-tap-mode`, empty `dsv41-tap-mode=`, and unknown values fail-closed.
-pub fn parseTapMode(diag: []const u8) !TapMode {
-    var it = std.mem.splitScalar(u8, diag, ',');
-    var mode: TapMode = .prompt;
-    while (it.next()) |item| {
-        if (std.mem.eql(u8, item, "dsv41-tap-mode")) return error.InvalidTapMode;
-        const prefix = "dsv41-tap-mode=";
-        if (!std.mem.startsWith(u8, item, prefix)) continue;
-        const val = item[prefix.len..];
-        if (std.mem.eql(u8, val, "prompt")) {
-            mode = .prompt;
-        } else if (std.mem.eql(u8, val, "decode")) {
-            mode = .decode;
-        } else if (std.mem.eql(u8, val, "all")) {
-            mode = .all;
-        } else {
-            return error.InvalidTapMode;
-        }
+/// Parses the value of `DSV41_TAP_LAYERS` (`MLX_SERVE_DIAG=dsv41-tap-layers=30:32:34`).
+/// Returns null when unset or `"all"`; rejects empty segments, bare tokens, and non-integers.
+pub fn parseTapLayers(gpa: std.mem.Allocator, val: ?[]const u8) !?[]usize {
+    const s = val orelse return null;
+    if (s.len == 0 or std.mem.eql(u8, s, "all")) return null;
+    var out: std.ArrayList(usize) = .empty;
+    errdefer out.deinit(gpa);
+    var it = std.mem.splitScalar(u8, s, ':');
+    while (it.next()) |part| {
+        if (part.len == 0) return error.InvalidTapLayers;
+        const v = std.fmt.parseInt(usize, part, 10) catch return error.InvalidTapLayers;
+        try out.append(gpa, v);
     }
-    return mode;
+    if (out.items.len == 0) return error.InvalidTapLayers;
+    return try out.toOwnedSlice(gpa);
 }
 
-/// Parses `dsv41-tap-layers=30,32,34,...` from `MLX_SERVE_DIAG` (comma-separated integers following the token
-/// until the next non-numeric diag token). Returns null when unset, empty, or `all`.
-pub fn parseTapLayers(gpa: std.mem.Allocator, diag: []const u8) !?[]usize {
-    var it = std.mem.splitScalar(u8, diag, ',');
-    const prefix = "dsv41-tap-layers=";
-    while (it.next()) |item| {
-        if (!std.mem.startsWith(u8, item, prefix)) continue;
-        const first = item[prefix.len..];
-        if (first.len == 0 or std.mem.eql(u8, first, "all")) return null;
-        var out: std.ArrayList(usize) = .empty;
-        errdefer out.deinit(gpa);
-        const v0 = std.fmt.parseInt(usize, first, 10) catch return error.InvalidTapLayers;
-        try out.append(gpa, v0);
-        while (it.next()) |next_item| {
-            if (!isAllDigits(next_item)) break;
-            const v = std.fmt.parseInt(usize, next_item, 10) catch return error.InvalidTapLayers;
-            try out.append(gpa, v);
-        }
-        return try out.toOwnedSlice(gpa);
-    }
-    return null;
-}
-
-/// Parses `dsv41-probe=<path>` from `MLX_SERVE_DIAG`.
-pub fn parseProbePath(diag: []const u8) ?[]const u8 {
-    var it = std.mem.splitScalar(u8, diag, ',');
-    const prefix = "dsv41-probe=";
-    while (it.next()) |item| {
-        if (!std.mem.startsWith(u8, item, prefix)) continue;
-        const val = item[prefix.len..];
-        if (val.len == 0 or std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "1")) return null;
-        return val;
-    }
-    return null;
+/// Parses the value of `DSV41_PROBE` (`MLX_SERVE_DIAG=dsv41-probe=<path>`).
+/// Returns null when unset, empty, `"0"`, or bare `"1"`.
+pub fn parseProbePath(val: ?[]const u8) ?[]const u8 {
+    const s = val orelse return null;
+    if (s.len == 0 or std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "1")) return null;
+    return s;
 }
 
 /// Calibration: per layer, the mean of the hyper-connection copies of the stream entering it (and, last, leaving the

@@ -891,28 +891,33 @@ test "deepseek_v41 ablation forward: a DSpark draft of an ablated state leaves i
     try expectProbe(mdl, own[0], true);
 }
 
-test "deepseek_v41 ablation: parseTapMode, parseTapLayers, and parseProbePath handle MLX_SERVE_DIAG tokens" {
-    try testing.expectEqual(ablation.TapMode.prompt, try ablation.parseTapMode(""));
-    try testing.expectEqual(ablation.TapMode.decode, try ablation.parseTapMode("dsv41-tap-dir=/tmp/t,dsv41-tap-mode=decode"));
-    try testing.expectEqual(ablation.TapMode.all, try ablation.parseTapMode("dsv41-tap-mode=all,step-trace"));
-    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode("dsv41-tap-mode=bogus"));
-    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode("dsv41-tap-mode="));
-    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode("dsv41-tap-mode"));
+test "deepseek_v41 ablation: parseTapMode, parseTapLayers, and parseProbePath handle env.zig diag values" {
+    try testing.expectEqual(ablation.TapMode.prompt, try ablation.parseTapMode(null));
+    try testing.expectEqual(ablation.TapMode.prompt, try ablation.parseTapMode("prompt"));
+    try testing.expectEqual(ablation.TapMode.decode, try ablation.parseTapMode("decode"));
+    try testing.expectEqual(ablation.TapMode.all, try ablation.parseTapMode("all"));
+    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode("bogus"));
+    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode(""));
+    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode("1"));
 
-    try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "dsv41-tap-mode=decode"));
-    try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "dsv41-tap-layers=all"));
+    try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, null));
+    try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "all"));
 
-    const zero_only = (try ablation.parseTapLayers(testing.allocator, "dsv41-tap-layers=0")).?;
+    const zero_only = (try ablation.parseTapLayers(testing.allocator, "0")).?;
     defer testing.allocator.free(zero_only);
     try testing.expectEqualSlices(usize, &.{0}, zero_only);
 
-    const layers = (try ablation.parseTapLayers(testing.allocator, "dsv41-tap-dir=/tmp/t,dsv41-tap-layers=30,32,34,39,40,dsv41-tap-mode=decode")).?;
+    const layers = (try ablation.parseTapLayers(testing.allocator, "30:32:34:39:40")).?;
     defer testing.allocator.free(layers);
     try testing.expectEqualSlices(usize, &.{ 30, 32, 34, 39, 40 }, layers);
 
-    try testing.expectError(error.InvalidTapLayers, ablation.parseTapLayers(testing.allocator, "dsv41-tap-layers=abc"));
-    try testing.expectEqualStrings("/tmp/p.json", ablation.parseProbePath("dsv41-probe=/tmp/p.json,dsv41-tap-mode=decode").?);
-    try testing.expectEqual(@as(?[]const u8, null), ablation.parseProbePath("dsv41-probe=0"));
+    try testing.expectError(error.InvalidTapLayers, ablation.parseTapLayers(testing.allocator, "abc"));
+    try testing.expectError(error.InvalidTapLayers, ablation.parseTapLayers(testing.allocator, "30,32"));
+    try testing.expectError(error.InvalidTapLayers, ablation.parseTapLayers(testing.allocator, "30::32"));
+    try testing.expectEqualStrings("/tmp/p.json", ablation.parseProbePath("/tmp/p.json").?);
+    try testing.expectEqual(@as(?[]const u8, null), ablation.parseProbePath(null));
+    try testing.expectEqual(@as(?[]const u8, null), ablation.parseProbePath("0"));
+    try testing.expectEqual(@as(?[]const u8, null), ablation.parseProbePath("1"));
 }
 
 test "deepseek_v41 ablation forward: decode-mode StreamTap with layer subset writes phase=decode sidecar and filtered .npy" {

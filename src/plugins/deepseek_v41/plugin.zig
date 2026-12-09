@@ -310,9 +310,8 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     defer if (quant) |q| q.close();
     // A pack an outside plugin reads has no tower reader here: its weights leave before the bank sizes its rows.
     if (quant != null) m.weights.dropPrefix("vision.");
-    const diag = env.span(.MLX_SERVE_DIAG) orelse "";
-    const tap_mode = try ablation.parseTapMode(diag);
-    const probe_path = ablation.parseProbePath(diag);
+    const tap_mode = try ablation.parseTapMode(env.span(.DSV41_TAP_MODE));
+    const probe_path = ablation.parseProbePath(env.span(.DSV41_PROBE));
     const tap_dir_on = if (env.span(.DSV41_TAP_DIR)) |setting| tapDir(setting) != null else false;
     const dspark_on = if ((tap_dir_on and tap_mode.capturesDecode()) or probe_path != null) false else dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice()));
     m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
@@ -352,7 +351,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
             if (m.mdl.tp != null)
                 std.log.warn("deepseek_v41: the calibration tap is off for this load: a tensor split holds a shard of each layer's stream", .{})
             else {
-                const layer_subset = try ablation.parseTapLayers(gpa, diag);
+                const layer_subset = try ablation.parseTapLayers(gpa, env.span(.DSV41_TAP_LAYERS));
                 defer if (layer_subset) |ls| gpa.free(ls);
                 const keep_rows: usize = if (m.tap_mode == .decode) 1 else tap_rows;
                 const tap = try gpa.create(ablation.StreamTap);
