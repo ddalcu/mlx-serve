@@ -94,8 +94,7 @@ pub fn parseServed(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, conf
 pub fn adapted(b: *Binding) ModelConfig {
     var cfg = modelConfig(&b.parsed);
     applyLayout(&cfg, b.table, &b.parsed);
-    // An outside plugin's images ride the host's patch-grid path (`host/media/plugin_media.zig`).
-    if (!b.outside) applyMedia(&cfg, b.table, &b.parsed);
+    applyMedia(&cfg, b.table, &b.parsed);
     cfg.plugin = b;
     return cfg;
 }
@@ -624,6 +623,15 @@ const ToyOutside = struct {
     const cache: abi.CacheHooks = .{};
     const table: abi.ModelTable = .{ .name = .of("toy_outside"), .claims = sdk_plugin.claimsByType(&.{ "glm5_next", "bailing_hybrid", "toy_outside_arch" }), .parse = &parse, .free_parsed = &freeParsed, .bill = &bill, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = undefined };
     const manifest: @import("../../../abi/dylib.zig").Manifest = .{ .name = .of("toy_outside"), .kind = .model, .mlx = .of(""), .table = &table, .fixture = undefined, .fixture_free = undefined };
+    /// The same plugin with media hooks (`with_media`).
+    const media: abi.MediaHooks = .{ .tower = undefined, .prepare = undefined };
+    const table_media: abi.ModelTable = blk: {
+        var t = table;
+        t.media = &media;
+        break :blk t;
+    };
+    const manifest_media: @import("../../../abi/dylib.zig").Manifest = .{ .name = .of("toy_outside"), .kind = .model, .mlx = .of(""), .table = &table_media, .fixture = undefined, .fixture_free = undefined };
+    var with_media = false;
 
     /// `model.parseConfig` of a pack whose config.json is `json`, with this plugin the process's one outside plugin
     /// and its parse asking for the engine's config when `ask`.
@@ -632,7 +640,7 @@ const ToyOutside = struct {
         const st = outside.process.get();
         const saved = st.*;
         defer st.* = saved;
-        const plugin: outside.Plugin = .{ .path = "toy.dylib", .manifest = &manifest, .sha256 = @splat('0') };
+        const plugin: outside.Plugin = .{ .path = "toy.dylib", .manifest = if (with_media) &manifest_media else &manifest, .sha256 = @splat('0') };
         var plugins: [1]outside.Plugin = undefined;
         var entries: [1]sdk_plugin.Entry = undefined;
         st.* = .{ .set = .{ .plugins = .initBuffer(&plugins), .entries = .initBuffer(&entries) } };
@@ -745,6 +753,24 @@ test "outside model plugin keeps the engine's config: asked, a type the engine c
     var c = try ToyOutside.parseConfig("{\"model_type\":\"toy_outside_arch\",\"hidden_size\":4096,\"num_hidden_layers\":45}", true);
     defer c.deinit(testing.allocator);
     try ToyOutside.expectAdapted(&c);
+}
+
+// Bar: an outside plugin's media hooks run where an in-tree plugin's do (`plugin_media`), whether its config is its
+// facts alone or the engine's parse it asked for; one without media hooks gets no media path.
+test "outside model plugin with media hooks takes the in-tree media path, asked or not" {
+    ToyOutside.with_media = true;
+    defer ToyOutside.with_media = false;
+    for ([_]struct { []const u8, bool }{ .{ "{\"model_type\":\"toy_outside_arch\"}", false }, .{ ling_stream_json, true } }) |case| {
+        var c = try ToyOutside.parseConfig(case[0], case[1]);
+        defer c.deinit(testing.allocator);
+        try testing.expect(c.plugin.?.outside);
+        try testing.expectEqual(@as(?*const abi.MediaHooks, &ToyOutside.media), c.plugin.?.table.media);
+        try testing.expect(c.plugin_media);
+    }
+    ToyOutside.with_media = false;
+    var plain = try ToyOutside.parseConfig("{\"model_type\":\"toy_outside_arch\"}", false);
+    defer plain.deinit(testing.allocator);
+    try testing.expect(!plain.plugin_media);
 }
 
 test "plugin config: the recipe the row advertises comes from the plugin's facts" {

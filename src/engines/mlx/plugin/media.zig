@@ -32,10 +32,9 @@ pub const PluginMedia = struct {
     /// The item's rows `[1, rows, hidden]` (caller owns); its run is kept under `key`.
     pub fn encode(pm: *PluginMedia, in: abi.MediaInput, key: u64, budget: u64, tok: ?*const Tokenizer) !mlx.mlx_array {
         var item: abi.MediaItem = .{};
+        defer release(&item);
         try check("prepare", pm.hooks.prepare(pm.parsed, &in, budget, &item));
-        defer if (item.pixels.ctx != null) {
-            _ = mlx.mlx_array_free(.{ .ctx = item.pixels.ctx });
-        };
+        try takeBytes(&item);
         var out: abi.Array = .{};
         try check("tower", pm.hooks.tower(pm.model, &item, &out));
         var rows: mlx.mlx_array = .{ .ctx = out.ctx };
@@ -67,6 +66,35 @@ pub const PluginMedia = struct {
         slot.value_ptr.* = r;
     }
 };
+
+/// Frees what a prepared item holds, once: its `pixels` array, and the plugin's host bytes through its `free`.
+fn release(item: *abi.MediaItem) void {
+    if (item.pixels.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = item.pixels.ctx });
+    item.pixels = .{};
+    if (item.free) |f| f(item);
+    item.free = null;
+}
+
+/// An item carries its pixels one way: an MLX array in `pixels`, or host bytes (float32 little-endian,
+/// `grid[1] * grid[2]` rows of equal width), which become the `pixels` array the tower reads. An item with both, with
+/// neither, or with bytes that are not whole rows is refused.
+fn takeBytes(item: *abi.MediaItem) !void {
+    const bytes = item.bytes.slice();
+    const has_array = item.pixels.ctx != null;
+    if (has_array == (bytes.len > 0)) {
+        log.err("[plugin] media prepare returned {s}\n", .{if (has_array) "both an array and host bytes" else "no pixels"});
+        return error.PluginMediaFailed;
+    }
+    if (has_array) return;
+    const rows = @as(usize, item.grid[1]) * item.grid[2];
+    if (rows == 0 or bytes.len % (rows * 4) != 0 or rows > std.math.maxInt(c_int) or bytes.len / (rows * 4) > std.math.maxInt(c_int)) {
+        log.err("[plugin] media prepare returned {d} bytes for a {d} x {d} grid: not float32 rows of equal width\n", .{ bytes.len, item.grid[1], item.grid[2] });
+        return error.PluginMediaFailed;
+    }
+    const shape = [_]c_int{ @intCast(rows), @intCast(bytes.len / (rows * 4)) };
+    // mlx_array_new_data copies: the plugin's buffer is released with the item.
+    item.pixels = .{ .ctx = mlx.mlx_array_new_data(bytes.ptr, &shape, 2, .float32).ctx };
+}
 
 fn check(comptime what: []const u8, v: abi.Verdict) !void {
     if (v.isOk()) return;
@@ -170,4 +198,73 @@ test "plugin media: a run is the plugin's, else rows of the kind's placeholder; 
     try testing.expectError(error.MediaPlaceholderMismatch, runOf(a, &hooks, &p, &item, 3, null));
     const audio: abi.MediaItem = .{ .kind = .audio, .rows = 1 };
     try testing.expectError(error.MediaPlaceholderMismatch, runOf(a, &hooks, &p, &audio, 1, null));
+}
+
+/// A plugin whose `prepare` answers by the input's width: host bytes, an array, both, neither, or a short buffer.
+const Carriers = struct {
+    var freed: usize = 0;
+    var seen_rows: c_int = 0;
+    var seen_feat: c_int = 0;
+    var seen_first: f32 = 0;
+    const px = [_]f32{ 1, 2, 3, 4, 5, 6 };
+
+    fn releaseBytes(item: *abi.MediaItem) callconv(.c) void {
+        freed += 1;
+        item.bytes = .{};
+    }
+    fn array() abi.Array {
+        return .{ .ctx = mlx.mlx_array_new_data(&px, &[_]c_int{ 2, 3 }, 2, .float32).ctx };
+    }
+    fn prepare(_: *const abi.Parsed, in: *const abi.MediaInput, _: u64, out: *abi.MediaItem) callconv(.c) abi.Verdict {
+        const bytes: abi.Span(u8) = .of(std.mem.sliceAsBytes(&px));
+        out.* = switch (in.width) {
+            'b' => .{ .grid = .{ 1, 2, 1 }, .bytes = bytes, .free = &releaseBytes },
+            'a' => .{ .grid = .{ 1, 2, 1 }, .pixels = array() },
+            '2' => .{ .grid = .{ 1, 2, 1 }, .pixels = array(), .bytes = bytes, .free = &releaseBytes },
+            'n' => .{ .grid = .{ 1, 2, 1 } },
+            's' => .{ .grid = .{ 1, 2, 1 }, .bytes = .of(std.mem.sliceAsBytes(px[0..5])), .free = &releaseBytes },
+            else => return abi.Verdict.refuse(.unsupported, "no such input"),
+        };
+        return .ok;
+    }
+    /// Records the pixels it was handed and answers one 2-D row per grid cell pair: `[1, 4]`.
+    fn tower(_: *anyopaque, item: *const abi.MediaItem, out: *abi.Array) callconv(.c) abi.Verdict {
+        const x: mlx.mlx_array = .{ .ctx = item.pixels.ctx };
+        if (x.ctx == null or mlx.mlx_array_ndim(x) != 2 or mlx.mlx_array_eval(x) != 0) return abi.Verdict.refuse(.failed, "no pixels");
+        seen_rows = mlx.mlx_array_shape(x)[0];
+        seen_feat = mlx.mlx_array_shape(x)[1];
+        seen_first = (mlx.mlx_array_data_float32(x) orelse return abi.Verdict.refuse(.failed, "no data"))[0];
+        const row = [_]f32{ 0, 0, 0, 0 };
+        out.* = .{ .ctx = mlx.mlx_array_new_data(&row, &[_]c_int{ 1, 4 }, 2, .float32).ctx };
+        return .ok;
+    }
+};
+
+test "plugin media: pixels as an array or as host bytes reach the tower the same; the bytes are released once; both, neither or ragged are refused" {
+    const hooks: abi.MediaHooks = .{ .tower = &Carriers.tower, .prepare = &Carriers.prepare };
+    var p: abi.Parsed = .{};
+    p.placeholder_ids.image = 5;
+    var model: u8 = 0;
+    var pm: PluginMedia = .{ .hooks = &hooks, .model = &model, .parsed = &p, .a = testing.allocator };
+    defer pm.deinit();
+    for ("ab", 0..) |w, k| {
+        Carriers.freed = 0;
+        Carriers.seen_rows = 0;
+        const rows = try pm.encode(.{ .kind = .image, .width = w }, k, 0, null);
+        defer _ = mlx.mlx_array_free(rows);
+        // A 2-D tower answer is the item's rows, `[1, rows, hidden]`, and its run holds that many placeholders.
+        try testing.expectEqual(@as(usize, 3), mlx.mlx_array_ndim(rows));
+        try testing.expectEqual(@as(c_int, 1), mlx.mlx_array_shape(rows)[1]);
+        try testing.expectEqualSlices(u32, &.{5}, pm.run(k).?);
+        try testing.expectEqual(@as(c_int, 2), Carriers.seen_rows);
+        try testing.expectEqual(@as(c_int, 3), Carriers.seen_feat);
+        try testing.expectEqual(@as(f32, 1), Carriers.seen_first);
+        try testing.expectEqual(@as(usize, if (w == 'b') 1 else 0), Carriers.freed);
+    }
+    for ("2ns") |w| {
+        Carriers.freed = 0;
+        try testing.expectError(error.PluginMediaFailed, pm.encode(.{ .kind = .image, .width = w }, 9, 0, null));
+        try testing.expectEqual(@as(usize, if (w == 'n') 0 else 1), Carriers.freed);
+    }
+    try testing.expectError(error.MediaUnsupported, pm.encode(.{ .kind = .image, .width = 'x' }, 9, 0, null));
 }
