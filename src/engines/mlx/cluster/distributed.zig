@@ -1601,7 +1601,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
 /// DeepSeek-V4.1 tensor: what rank 0 tells every worker, its choices for the group as its own load makes them.
 fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool) !Plan {
     const n = config.num_hidden_layers;
-    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = dsv41_mod.tp_moe_cap };
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
 }
 
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
@@ -3917,14 +3917,12 @@ test "dist: rank 0's DeepSeek-V4.1 tensor plan carries the fused MoE cap its own
     const t = std.testing;
     const c: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .hidden_size = 64, .num_experts = 4 };
     const pl = try dsv41TensorPlan(&c, true);
-    // A whole decode batch, whatever the GPU.
-    try t.expectEqual(@as(u8, dsv41_mod.region_rows), pl.moe_rows);
-    try t.expectEqual((dsv41_mod.InitOpts{}).tp_moe_rows, pl.moe_rows);
+    try t.expectEqual(@as(u8, @intCast(dsv41_mod.tpMoeRowsWanted())), pl.moe_rows);
     const id: u64 = 0x1234_5678_9abc_def0;
     var got = try Plan.parse(pl.msg(4));
     try t.expectEqual(id, try got.takeIdMsg(pl.idMsg(id)));
     try t.expect(got.moe_rows == pl.moe_rows and got.stages and got.sum == pl.sum and got.head8 == pl.head8);
-    try t.expectEqual(@as(usize, pl.moe_rows), dsv41WorkerOpts(&c, got, "/m/V41").tp_moe_rows);
+    try t.expectEqual(@as(usize, pl.moe_rows), dsv41WorkerOpts(&c, got, "/m/V41").tp_moe_rows.?);
 }
 
 test "dist: a worker runs rank 0's fused MoE cap over its own; a cap past its launches and an older peer are refused" {
@@ -3934,7 +3932,7 @@ test "dist: a worker runs rank 0's fused MoE cap over its own; a cap past its la
     pl.moe_rows = 8;
     var got = try Plan.parse(pl.msg(4));
     _ = try got.takeIdMsg(pl.idMsg(1));
-    try t.expectEqual(@as(usize, 8), dsv41WorkerOpts(&c, got, "/m/V41").tp_moe_rows);
+    try t.expectEqual(@as(usize, 8), dsv41WorkerOpts(&c, got, "/m/V41").tp_moe_rows.?);
     var past = pl.idMsg(1);
     for ([_]i32{ dsv41_mod.tp_moe_cap + 1, -1 }) |rows| {
         past[6] = rows;

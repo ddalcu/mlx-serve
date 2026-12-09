@@ -30,9 +30,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - `spec/markov.zig`: DSpark's Markov chain in B + 1 launches; `decode/engram_decode.zig` the Engram LRU,
   `decode/gemv_twin.zig` the batched GEMV twin of MLX's M=1 words.
 - `decode/moe_fp4.zig`: the MoE's two launches over mxfp4 routed experts (the Lossless pack), rows 1..6, and on a
-  tensor rank up to the cap rank 0's plan carries (`tp_moe_cap`, a whole decode batch: a per-rank choice would sum two
-  dtypes); `moe_up` / `moe_down` (NAX only) serve the affine 2/3-bit packs at group 64 or 128 (the expert-pruned packs
-  are 2-bit g128). Otherwise `routed` runs.
+  tensor rank up to the cap rank 0's plan carries (`tpMoeRowsWanted`: a whole decode batch with NAX, 8 rows without,
+  where the chain catches up; a per-rank choice would sum two dtypes); `moe_up` / `moe_down` (NAX only) serve the
+  affine 2/3-bit packs at group 64 or 128 (the expert-pruned packs are 2-bit g128). Otherwise `routed` runs.
 - Under `tp` each `tpSum` is a CPU-stream JACCL all_sum, two a layer. With `MLX_METAL_FAST_SYNCH` (on in a group) MLX
   hands off through its fences (`mlx/backend/metal/fence.cpp`): the GPU dispatches `input_coherent` and `fence_update`
   before the sum and spins in the one-thread `fence_wait` kernel until the CPU finishes it, so the collective's wait

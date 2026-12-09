@@ -843,7 +843,7 @@ test "dsv41 dec moe_fp4: a tensor rank takes the launches up to the cap its grou
     defer fx.deinit();
     const m = fx.m;
     const ly = fx.layer(20);
-    try testing.expectEqual(dsv41.tp_moe_cap, m.tp_moe_rows);
+    try testing.expectEqual(dsv41.tpMoeRowsWanted(), m.tp_moe_rows);
     var ids: [max_rows * 6]u32 = undefined;
     for (&ids, 0..) |*e, i| e.* = @intCast(i % 6);
     const ws: [max_rows * 6]f32 = @splat(0.1);

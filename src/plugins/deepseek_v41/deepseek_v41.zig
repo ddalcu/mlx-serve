@@ -1955,8 +1955,9 @@ pub const InitOpts = struct {
     tp: ?Shard = null,
     /// How the tensor sums carry their parts: rank 0's `tpSumWanted`, the same on every rank.
     tp_sum: TpSumMode = .auto,
-    /// The most rows a tensor rank's fused mxfp4 MoE takes: rank 0's `tp_moe_cap`, which its plan carries to the rest.
-    tp_moe_rows: usize = tp_moe_cap,
+    /// The most rows a tensor rank's fused mxfp4 MoE takes: a worker's from rank 0's plan, null for rank 0's own
+    /// `tpMoeRowsWanted`.
+    tp_moe_rows: ?usize = null,
     /// Tensor parallel: the weights hold this rank's slice of the DSpark stages too (`Shard.stages`), so every rank
     /// loads them and drafts with rank 0, summing each stage's attention and MoE; the Markov head splits by vocabulary
     /// rows as the LM head does, and each Markov step gathers every rank's best row (`vocabArgmax`).
@@ -2035,7 +2036,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.pair = opts.pair;
     m.tp = opts.tp;
     m.tp_sum = opts.tp_sum;
-    m.tp_moe_rows = opts.tp_moe_rows;
+    m.tp_moe_rows = opts.tp_moe_rows orelse tpMoeRowsWanted();
     m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
     m.streamed_experts = opts.streamed_experts;
     m.quant = opts.quant;
@@ -4897,9 +4898,24 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
 /// (JACCL accumulates in f32 and rounds once); `bf16` does so at any size; `f32` sums a wider part wider past a pair.
 pub const TpSumMode = enum(u8) { auto, bf16, f32 };
 
-/// Rank 0's cap on the rows a tensor rank's fused mxfp4 MoE takes (`moeFused`): a whole decode batch, on any GPU. Its
-/// plan carries the cap, so every rank takes the launches (bf16 parts) or the chain (f32 parts) at the same rows.
+/// The most rows a tensor rank's fused mxfp4 MoE takes (`moeFused`): a whole decode batch. A worker refuses a plan past it.
 pub const tp_moe_cap: usize = dkern.moe_fp4.max_rows;
+
+/// Rank 0's cap, which its plan carries so every rank takes the launches (bf16 parts) or the chain (f32 parts) at the
+/// same rows. Without NAX the routed chain catches the launches past 8 rows (an M1 Pro rank runs the chain 1.1x faster
+/// at 16), so those GPUs stop there.
+pub fn tpMoeRowsFor(nax: bool) usize {
+    return if (nax) tp_moe_cap else 8;
+}
+
+pub fn tpMoeRowsWanted() usize {
+    return tpMoeRowsFor(device.naxAvailable());
+}
+
+test "dsv41 tensor MoE cap: a whole decode batch with NAX, 8 rows without" {
+    try std.testing.expectEqual(tp_moe_cap, tpMoeRowsFor(true));
+    try std.testing.expectEqual(@as(usize, 8), tpMoeRowsFor(false));
+}
 
 /// Rank 0's `DSV41_TP_SUM`; its plan carries the mode to the workers, so every rank hands the collective one dtype.
 /// A value it does not know refuses the load, as a worker refuses a mode it does not know.
