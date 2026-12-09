@@ -17,7 +17,7 @@
 ~(engaged|_logged|logged_|\.logged$|_warned|warned|late_fold_mu$|_once$|once_|\.Once$|announced$|_said$|tried$|_hits$|_calls$|launches$|_dispatches$|_evals$|_graphs$|_seeds$|_appends$|_allocs$|_grows$|_read$|_used(_\w+)?$|unmaps$|syncs$)
 
 # test and diagnostic overrides (never set in a server)
-~(_override$|override$|_test_force$|disabled_for_test$|standin|qwen4_trace|Qwen4AttnProf|_prof_ns$|dsv4_trace|trace_\w+$|dtype_trace_seen$|_build_failed$|_state$|_obj$|decline_bits$|dump_\w+$)
+~(_override$|override$|_test_force$|disabled_for_test$|standin|qwen4_trace|Qwen4AttnProf|_prof_ns$|dsv4_trace|trace_\w+$|dtype_trace_seen$|_build_failed$|_obj$|decline_bits$|dump_\w+$)
 
 # A Shared global's pointer to the host's copy (its storage is never in a unit).
 ~^sdk\.util\.shared\.Shared\(.*\)\.cached$
@@ -40,6 +40,7 @@ mlx.ffi.no_gpu_backend_cache
 mlx.ffi.op_count
 mlx.ffi.virtual_gpu_cache
 plugins.deepseek_v4.deepseek_v4.dec_chain_cfg_cache
+plugins.deepseek_v4.deepseek_v4.dec_chain_state
 plugins.deepseek_v4.deepseek_v4.emit_cfg_cache
 plugins.glm5_next.glm5_next.hc_pre_probed
 plugins.glm5_next.glm5_next.hc_pre_tpg
@@ -71,7 +72,9 @@ plugins.qwen4_exp.qsa_mask.env_enabled
 plugins.qwen_image.qwen_image.band_budget_bytes
 sdk.ane.offload.chip_brand_buf
 sdk.ane.offload.chip_brand_len
+sdk.ane.offload.chip_brand_state
 sdk.blocks.attention.attn256.fused256_last_dispatch_count
+sdk.blocks.attention.sparse_block.decode.zero_place_arr
 sdk.blocks.attention.decode_attn_quant.attn_dq_requant_cached
 sdk.blocks.attention.lane_attn.chain_cache
 sdk.blocks.attention.sdpa.nax_sdpa_avail_cache
