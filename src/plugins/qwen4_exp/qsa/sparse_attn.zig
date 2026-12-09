@@ -42,6 +42,9 @@ const qsaGatherMinKv = qsa_gather.qsaGatherMinKv;
 const qsaHistoryShareEnabled = qsa_gather.qsaHistoryShareEnabled;
 const qsaPrefillGatherMinKv = qsa_gather.qsaPrefillGatherMinKv;
 const qsaMaskFromBlocks = @import("../../../sdk/blocks/attention/sparse_block/mask.zig").qsaMaskFromBlocks;
+const headPlaceVisibility = @import("head_place.zig").headPlaceVisibility;
+const HeadPlace = @import("../mtp.zig").HeadPlace;
+const MTP_MAX_DEPTH = @import("../../../sdk/spec/mtp/mtp.zig").MAX_DEPTH;
 const qsaMaskArm = @import("../../../sdk/blocks/attention/sparse_block/mask.zig").qsaMaskArm;
 const qsaScoreSheetBudget = @import("../../../sdk/blocks/attention/sparse_block/score.zig").qsaScoreSheetBudget;
 const qsaSelectKernelEnabled = @import("../../../sdk/blocks/attention/sparse_block/select.zig").qsaSelectKernelEnabled;
@@ -676,8 +679,39 @@ pub fn qsaSlotAttn(
     ratio: c_int,
     attn_scale: f32,
 ) !QsaSlotServed {
+    return qsaSlotAttnWithPlace(s, q_rope, kv_view, blocks, mask, arms, seq_len, ratio, attn_scale, null);
+}
+
+pub fn qsaSlotAttnWithPlace(
+    s: mlx.mlx_stream,
+    q_rope: mlx.mlx_array,
+    kv_view: *const DenseKVView,
+    blocks: mlx.mlx_array,
+    mask: *mlx.mlx_array,
+    arms: *QsaArmCounts,
+    seq_len: c_int,
+    ratio: c_int,
+    attn_scale: f32,
+    head_place: ?*const HeadPlace,
+) !QsaSlotServed {
     const standin_sdpa = qwen4Standin().attn_sdpa;
     const qsa_ok = blocks.ctx != null and mask.ctx == null and !standin_sdpa;
+    if (head_place) |hp| {
+        if (qsa_ok and seq_len == 1 and !kv_view.has_quant_triple) {
+            if (try qsa_decode.attendPlaced(s, q_rope, kv_view.k, kv_view.v, blocks, ratio, attn_scale, hp.live_end, hp.dead_end, @intCast(MTP_MAX_DEPTH))) |g| {
+                if (arms_mod.qsa_dec_engaged_bits.take(0)) log.info("[qsa-dec] engaged (kv={d})\n", .{mlx.getShape(kv_view.k)[2]});
+                return qsaSlotGathered(arms, seq_len, g, 2);
+            }
+        }
+        arms.note(.mask);
+        if (mask.ctx == null) {
+            const bm = try qsaMaskFromBlocks(s, blocks, mlx.getShape(kv_view.k)[2], ratio);
+            defer _ = mlx.mlx_array_free(bm);
+            mask.* = try headPlaceVisibility(s, bm, hp, ratio, mlx.getShape(kv_view.k)[2]);
+        }
+        if (standin_sdpa) return .{ .out = try standinRef(q_rope), .cost_bit = 16 };
+        return .{ .out = try qsaMaskArm(s, q_rope, kv_view.k, kv_view.v, attn_scale, mask.*), .cost_bit = 16 };
+    }
     const verify_w = seq_len >= 2 and seq_len < FUSED256_MIN_Q_LEN;
     // Three arms, three independent widths: `qsaAttnMinS` gates the fused kernel only
     // (gating the whole block on it dropped S=2..5 onto the dense mask).

@@ -22,7 +22,7 @@ const axisView = @import("../../../mlx/array.zig").axisView;
 const constTableAs = @import("../../../mlx/dtype.zig").constTableAs;
 const Qwen4AttnProf = @import("../prof.zig").Qwen4AttnProf;
 const noteQsaArmForSlots = @import("../qsa/arms.zig").noteQsaArmForSlots;
-const qsaSlotAttn = @import("../qsa/sparse_attn.zig").qsaSlotAttn;
+const qsaSlotAttnWithPlace = @import("../qsa/sparse_attn.zig").qsaSlotAttnWithPlace;
 const standinRef = @import("../../../sdk/diag/standin.zig").standinRef;
 const fusedQkNormRope = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").fusedQkNormRope;
 const fusedQkNormRope256 = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").fusedQkNormRope256;
@@ -356,7 +356,7 @@ pub fn gatedFullAttnProjected(
             Qwen4AttnProf.sync(full_v);
             Qwen4AttnProf.lap(q_rope, .proj);
         }
-        const served = try qsaSlotAttn(self.s, q_rope, &kv_view, ctx.qsa_blocks, &ctx.qsa_mask, &ctx.qsa_arms, seq_len, ratio, attn_scale);
+        const served = try qsaSlotAttnWithPlace(self.s, q_rope, &kv_view, ctx.qsa_blocks, &ctx.qsa_mask, &ctx.qsa_arms, seq_len, ratio, attn_scale, ctx.head_place);
         if (Qwen4AttnProf.active) Qwen4AttnProf.lap(served.out, .qsa);
         if (self.cost_trace_active) self.cost_attention |= served.cost_bit;
         _ = mlx.mlx_array_free(attn_out);

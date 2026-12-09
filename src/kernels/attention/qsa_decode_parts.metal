@@ -4,7 +4,9 @@ const int hk = int(threadgroup_position_in_grid.y);
 const ushort lane = ushort(thread_index_in_simdgroup);
 const int head = hk * GQA + int(simdgroup_index_in_threadgroup);
 
-const int nb = kL / RATIO;
+const int le = PLACED ? place[0] : kL;
+const int de = PLACED ? place[1] : kL;
+const int nb = le / RATIO;
 const int sel_len = metal::min(nb, KB) * RATIO;
 const int tail_start = nb * RATIO;
 const int L = sel_len + (kL - tail_start);
@@ -55,7 +57,10 @@ for (int bi = 0; bi < CH / 8; ++bi) {
       part[i] = a0 + a1;
     }
     const float total = msv_reduce8(part, lane);
-    const float y = (jb + int(lane >> 2) < j_hi) ? total : -INFINITY;
+    const int kj = jb + int(lane >> 2);
+    const int tpos = tail_start + (kj - sel_len);
+    const bool dead = PLACED && (kj >= sel_len) && (tpos >= le) && (tpos < de);
+    const float y = (kj < j_hi && !dead) ? total : -INFINITY;
     float bm = metal::max(y, simd_shuffle_xor(y, 4));
     bm = metal::max(bm, simd_shuffle_xor(bm, 8));
     bm = metal::max(bm, simd_shuffle_xor(bm, 16));
