@@ -21,7 +21,7 @@ final class VideoGenService: ObservableObject {
         case running(step: Int, total: Int, message: String)
         case completed(path: String)
         case cancelled
-        case failed(String)
+        case failed(MediaErrorNotice)
     }
 
     /// Live residency of the pane's model: is it loaded server-side, and how
@@ -41,12 +41,18 @@ final class VideoGenService: ObservableObject {
     @Published private(set) var log: [String] = []
     @Published private(set) var residency: Residency? = nil
 
+    private enum RetryTarget {
+        case single(VideoGenRequest)
+        case storyboard(VideoGenRequest, [(prompt: String, frames: Int, endFrame: String?, machine: String?)], [RenderDevice])
+    }
+
     private var task: Task<Void, Never>?
     private let api = APIClient()
     /// Monotonic generation id. Phase writes from a superseded task are
     /// dropped — cancel-then-regenerate used to race the old task's catch
     /// (setting .failed/.idle) against the new run's .running.
     private var generationSeq = 0
+    private var lastTarget: RetryTarget?
 
     private func setPhase(_ p: Phase, for gen: Int) {
         guard gen == generationSeq else { return }
@@ -82,13 +88,14 @@ final class VideoGenService: ObservableObject {
     /// Generate through the ONE main server: ensure running (headless if
     /// needed), load the LTX model on demand, stream `/v1/video/generations`,
     /// mux the returned frames to mp4, then unload unless "Keep loaded" is set.
-    func generate(_ request: VideoGenRequest, server: ServerManager) {
+    func generate(_ request: VideoGenRequest, server: ServerManager, unloadFirst: [String] = []) {
+        lastTarget = .single(request)
         guard !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            phase = .failed("Prompt is empty.")
+            phase = .failed(.plain("Prompt is empty."))
             return
         }
         guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil else {
-            phase = .failed("Model \(request.model.repo) is not downloaded. Download it first.")
+            phase = .failed(.plain("Model \(request.model.repo) is not downloaded. Download it first."))
             return
         }
 
@@ -97,7 +104,10 @@ final class VideoGenService: ObservableObject {
         let gen = generationSeq
         livePreview = nil
         startedAt = Date()
-        phase = .running(step: 0, total: 3, message: L10n.text("Loading model…"))
+        let initialMessage = unloadFirst.isEmpty
+            ? L10n.text("Loading model…")
+            : L10n.text("Unloading other models…")
+        phase = .running(step: 0, total: 3, message: initialMessage)
         log = []
 
         let outputPath = Self.makeOutputPath(prompt: request.prompt)
@@ -115,6 +125,13 @@ final class VideoGenService: ObservableObject {
                 if !keep, let id = loadedId { try? await server.unloadModel(id: id) }
             }
             do {
+                if !unloadFirst.isEmpty {
+                    guard await MediaErrorNotice.unloadModels(unloadFirst, server: server) else {
+                        setPhase(.cancelled, for: gen)
+                        return
+                    }
+                    setPhase(.running(step: 0, total: 3, message: L10n.text("Loading model…")), for: gen)
+                }
                 // Image-to-video: read the first-frame image file → base64 OFF the
                 // main actor (the file can be multi-MB; reading it synchronously in
                 // generate() blocked the UI). The server VAE-encodes it and pins it
@@ -141,7 +158,7 @@ final class VideoGenService: ObservableObject {
                     audioPath.flatMap { Self.audioFileToWavBase64(path: $0) }
                 }.value
                 if audioPath != nil, audioB64 == nil {
-                    setPhase(.failed("Couldn't read the audio clip. Pick a WAV, MP3, M4A, or AAC file."), for: gen)
+                    setPhase(.failed(.plain("Couldn't read the audio clip. Pick a WAV, MP3, M4A, or AAC file.")), for: gen)
                     return
                 }
                 // ref2va: reading 9 images and pulling frames out of 3 clips is
@@ -153,7 +170,7 @@ final class VideoGenService: ObservableObject {
                     await Self.refPayloads(for: request)
                 }.value
                 guard let refs = refPayloads else {
-                    setPhase(.failed("Couldn't read one of the reference files. Images must be PNG or JPEG, clips a QuickTime/MP4 movie of at least 5 frames, and audio a WAV, MP3, M4A or AAC file."), for: gen)
+                    setPhase(.failed(.plain("Couldn't read one of the reference files. Images must be PNG or JPEG, clips a QuickTime/MP4 movie of at least 5 frames, and audio a WAV, MP3, M4A or AAC file.")), for: gen)
                     return
                 }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
@@ -199,7 +216,11 @@ final class VideoGenService: ObservableObject {
                     return
                 }
                 await releaseIfNeeded()
-                setPhase(.failed(error.localizedDescription), for: gen)
+                let notice = await MediaErrorNotice.resolveLive(
+                    message: error.localizedDescription, server: server, requestedRepo: request.model.repo,
+                    loadedModelId: loadedId, isRemote: request.lanModelId != nil)
+                if Task.isCancelled { setPhase(.cancelled, for: gen); return }
+                setPhase(.failed(notice), for: gen)
             }
         }
     }
@@ -321,13 +342,14 @@ final class VideoGenService: ObservableObject {
     /// `peers` = LAN machines serving the same pack: with a picture at every
     /// join, shots render on them and this Mac at once (`renderAcross`).
     func generateStoryboard(_ base: VideoGenRequest, shots: [(prompt: String, frames: Int, endFrame: String?, machine: String?)],
-                            peers: [RenderDevice] = [], server: ServerManager) {
+                            peers: [RenderDevice] = [], server: ServerManager, unloadFirst: [String] = []) {
+        lastTarget = .storyboard(base, shots, peers)
         guard !shots.isEmpty, shots.allSatisfy({ !$0.prompt.isBlank }) else {
-            phase = .failed(L10n.text("Every shot needs a prompt."))
+            phase = .failed(.plain(L10n.text("Every shot needs a prompt.")))
             return
         }
         guard base.lanModelId != nil || ServerManager.resolveModelDir(repo: base.model.repo) != nil else {
-            phase = .failed("Model \(base.model.repo) is not downloaded. Download it first.")
+            phase = .failed(.plain("Model \(base.model.repo) is not downloaded. Download it first."))
             return
         }
 
@@ -336,7 +358,10 @@ final class VideoGenService: ObservableObject {
         let gen = generationSeq
         livePreview = nil
         startedAt = Date()
-        phase = .running(step: 0, total: 3, message: L10n.text("Loading model…"))
+        let initialMessage = unloadFirst.isEmpty
+            ? L10n.text("Loading model…")
+            : L10n.text("Unloading other models…")
+        phase = .running(step: 0, total: 3, message: initialMessage)
         log = []
 
         let outputPath = Self.makeOutputPath(prompt: base.prompt.isBlank ? shots[0].prompt : base.prompt)
@@ -350,7 +375,15 @@ final class VideoGenService: ObservableObject {
             }
             // The shot being worked on; nil once every shot is written.
             var shotIndex: Int? = 0
+            var failedOnRemote = base.lanModelId != nil
             do {
+                if !unloadFirst.isEmpty {
+                    guard await MediaErrorNotice.unloadModels(unloadFirst, server: server) else {
+                        setPhase(.cancelled, for: gen)
+                        return
+                    }
+                    setPhase(.running(step: 0, total: 3, message: L10n.text("Loading model…")), for: gen)
+                }
                 try FileManager.default.createDirectory(at: shotsDir, withIntermediateDirectories: true)
                 // Each join's picture, cropped to the canvas once, before any shot: the
                 // two shots meeting there read the same pixels whatever machine renders
@@ -380,13 +413,15 @@ final class VideoGenService: ObservableObject {
                 let devices = [RenderDevice(modelId: modelId, peer: nil)] + peers
                 if !peers.isEmpty, StoryboardCluster.joinsAnchored(endFrames) {
                     shotIndex = nil
+                    let pins = shots.map { StoryboardCluster.pin($0.machine, in: devices) }
+                    failedOnRemote = base.lanModelId != nil || pins.allSatisfy { ($0 ?? 0) != 0 }
                     let requests = shots.indices.map { i in
                         Storyboard.shotRequest(base: base, prompt: shots[i].prompt, frames: shots[i].frames,
                                                index: i, count: shots.count,
                                                previousLastFrame: i > 0 ? endFrames[i - 1] : nil, endFrame: endFrames[i])
                     }
                     shotURLs = try await renderAcross(devices, requests: requests,
-                                                      pins: shots.map { StoryboardCluster.pin($0.machine, in: devices) },
+                                                      pins: pins,
                                                       in: shotsDir, port: port, gen: gen)
                     settings = requests.indices.map { "--- shot \($0 + 1) ---\n" + Self.settingsText(requests[$0], modelId: modelId) }
                 } else {
@@ -399,6 +434,7 @@ final class VideoGenService: ObservableObject {
                                                          endFrame: endFrame)
                         // One after another, each on the machine chosen for it (this Mac by default).
                         let device = devices[StoryboardCluster.pin(shot.machine, in: devices) ?? 0]
+                        failedOnRemote = base.lanModelId != nil || device.peer != nil
                         let label = L10n.format("Shot %lld of %lld · ", Int64(i + 1), Int64(shots.count))
                             + (device.peer.map { L10n.format("on %@ · ", $0) } ?? "")
                         let out = try await renderShot(req, model: device.modelId, index: i, in: shotsDir, port: port,
@@ -409,6 +445,7 @@ final class VideoGenService: ObservableObject {
                     }
                 }
                 shotIndex = nil
+                failedOnRemote = base.lanModelId != nil
                 await releaseIfNeeded()
                 setPhase(.running(step: 1, total: 1, message: L10n.text("Joining shots…")), for: gen)
                 try await Self.stitchShots(shotURLs, to: URL(fileURLWithPath: outputPath))
@@ -424,8 +461,24 @@ final class VideoGenService: ObservableObject {
                 let message = shotIndex.map {
                     L10n.format("Shot %lld of %lld: %@", Int64($0 + 1), Int64(shots.count), error.localizedDescription)
                 } ?? error.localizedDescription
-                setPhase(.failed(message), for: gen)
+                let notice = await MediaErrorNotice.resolveLive(
+                    message: message, server: server, requestedRepo: base.model.repo,
+                    loadedModelId: loadedId, isRemote: failedOnRemote)
+                if Task.isCancelled { setPhase(.cancelled, for: gen); return }
+                setPhase(.failed(notice), for: gen)
             }
+        }
+    }
+
+    func unloadOtherModelsAndRetry(server: ServerManager) {
+        guard case .failed(let notice) = phase,
+              notice.canUnloadAndRetry,
+              let target = lastTarget else { return }
+        switch target {
+        case .single(let request):
+            generate(request, server: server, unloadFirst: notice.otherModelIds)
+        case .storyboard(let base, let shots, let peers):
+            generateStoryboard(base, shots: shots, peers: peers, server: server, unloadFirst: notice.otherModelIds)
         }
     }
 
@@ -665,9 +718,7 @@ final class VideoGenService: ObservableObject {
     /// Registry ids are `org/model` for discovered dirs, or an absolute path /
     /// bare basename for path-registered models — match any of those shapes.
     nonisolated static func entryMatches(id: String, repo: String, dirBasename: String?) -> Bool {
-        if id == repo { return true }
-        guard let base = dirBasename, !base.isEmpty else { return false }
-        return id == base || id.hasSuffix("/" + base)
+        MediaErrorNotice.entryMatches(id: id, repo: repo, dirBasename: dirBasename)
     }
 
     // MARK: - Request body (pure so tests can pin the wire contract)

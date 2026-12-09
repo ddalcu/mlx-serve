@@ -2518,3 +2518,7 @@
 "Speed: %lld" = "속도: %lld";
 "Quick Create" = "빠른 창작";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "외부 플러그인이 제공하는 의사결정 모델입니다. 채팅 모델이 아니며, 상태에 대한 유형이 지정된 질문에 보정된 확률과 함께 답합니다.";
+"Unload other models and retry" = "다른 모델 언로드 후 다시 시도";
+"Unloading other models…" = "다른 모델 언로드 중…";
+"Not enough memory to start generation because %@ is currently loaded in memory. Unload it to free memory and retry." = "현재 메모리에 %@ 모델이 로드되어 있어 생성을 시작할 메모리가 부족합니다. 해당 모델을 언로드하여 메모리를 확보한 뒤 다시 시도하세요.";
+"Not enough memory to start generation because other models (%@) are currently loaded in memory. Unload them to free memory and retry." = "현재 메모리에 다른 모델(%@)이 로드되어 있어 생성을 시작할 메모리가 부족합니다. 해당 모델들을 언로드하여 메모리를 확보한 뒤 다시 시도하세요.";

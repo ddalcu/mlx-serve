@@ -3104,3 +3104,7 @@
 "Intelligence: %lld" = "智能：%lld";
 "Speed: %lld" = "速度：%lld";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "由外部插件提供的决策模型。它不是聊天模型：它针对状态回答带类型的问题，并给出校准后的概率。";
+"Unload other models and retry" = "卸载其他模型并重试";
+"Unloading other models…" = "正在卸载其他模型…";
+"Not enough memory to start generation because %@ is currently loaded in memory. Unload it to free memory and retry." = "内存不足，无法开始生成，因为当前已加载 %@。请将其卸载以释放内存并重试。";
+"Not enough memory to start generation because other models (%@) are currently loaded in memory. Unload them to free memory and retry." = "内存不足，无法开始生成，因为当前已加载其他模型（%@）。请将其卸载以释放内存并重试。";

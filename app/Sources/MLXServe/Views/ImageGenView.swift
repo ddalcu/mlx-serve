@@ -968,15 +968,12 @@ struct ImageGenView: View {
                     }
                 case .completed(let path):
                     completedPreview(path: path)
-                case .failed(let msg):
-                    ContentUnavailableView {
-                        Label("Failed", systemImage: "exclamationmark.triangle").font(.app(.body))
-                    } description: {
-                        Text(msg)
-                    } actions: {
-                        Button { showLogWindow() } label: { Text("Show log")
-                            .font(.app(.body)) }
-                    }
+                case .failed(let notice):
+                    MediaFailureView(
+                        notice: notice,
+                        onUnloadAndRetry: { service.unloadOtherModelsAndRetry(server: server) },
+                        onShowLog: showLogWindow
+                    )
                 }
             }
         }
