@@ -42,6 +42,8 @@ def roc_auc_score(y_true: np.ndarray, y_score: np.ndarray) -> float:
     """Exact trapezoidal / Mann-Whitney U ROC-AUC in pure numpy."""
     y = np.asarray(y_true, dtype=np.int64)
     s = np.asarray(y_score, dtype=np.float64)
+    if not np.all(np.isfinite(s)):
+        raise ValueError("Non-finite score in roc_auc_score")
     n_pos = int(np.sum(y == 1))
     n_neg = int(np.sum(y == 0))
     if n_pos == 0 or n_neg == 0:
@@ -64,9 +66,35 @@ def roc_auc_score(y_true: np.ndarray, y_score: np.ndarray) -> float:
 
 
 def stratified_kfold_indices(
-    y: np.ndarray, k: int, seed: int = 42
+    y: np.ndarray,
+    k: int,
+    seed: int = 42,
+    problem_ids: Optional[Sequence[Optional[str]]] = None,
 ) -> List[Tuple[np.ndarray, np.ndarray]]:
     rng = np.random.default_rng(seed)
+    if problem_ids is not None and any(p is not None for p in problem_ids):
+        groups: Dict[str, List[int]] = {}
+        for idx, pid in enumerate(problem_ids):
+            key = pid if pid is not None else f"__row_{idx}"
+            groups.setdefault(key, []).append(idx)
+        pos_groups = [g for g in groups.values() if np.mean(y[g]) >= 0.5]
+        neg_groups = [g for g in groups.values() if np.mean(y[g]) < 0.5]
+        if len(pos_groups) >= 2 and len(neg_groups) >= 2:
+            rng.shuffle(pos_groups)
+            rng.shuffle(neg_groups)
+            kf = max(2, min(k, len(pos_groups), len(neg_groups)))
+            pos_folds = [pos_groups[i::kf] for i in range(kf)]
+            neg_folds = [neg_groups[i::kf] for i in range(kf)]
+            all_idx = np.arange(len(y))
+            splits: List[Tuple[np.ndarray, np.ndarray]] = []
+            for fold in range(kf):
+                val_list = [idx for g in (pos_folds[fold] + neg_folds[fold]) for idx in g]
+                val = np.array(val_list, dtype=np.int64)
+                mask = np.ones(len(y), dtype=bool)
+                mask[val] = False
+                splits.append((all_idx[mask], val))
+            return splits
+
     pos_idx = np.where(y == 1)[0]
     neg_idx = np.where(y == 0)[0]
     rng.shuffle(pos_idx)
@@ -74,7 +102,7 @@ def stratified_kfold_indices(
     k = max(2, min(k, len(pos_idx), len(neg_idx)))
     pos_folds = np.array_split(pos_idx, k)
     neg_folds = np.array_split(neg_idx, k)
-    splits: List[Tuple[np.ndarray, np.ndarray]] = []
+    splits = []
     all_idx = np.arange(len(y))
     for fold in range(k):
         val = np.concatenate([pos_folds[fold], neg_folds[fold]])
@@ -102,6 +130,10 @@ def fit_l2_logreg(
     n, d = X64.shape
     if n == 0:
         raise ValueError("Cannot fit logistic regression on an empty dataset")
+    if not np.all(np.isfinite(X64)):
+        raise ValueError("Non-finite feature value in training matrix")
+    if not math.isfinite(C) or C <= 0.0:
+        raise ValueError(f"Regularization parameter C must be finite and > 0, got {C}")
     mu = np.mean(X64, axis=0)
     sigma = np.std(X64, axis=0)
     sigma[sigma < 1e-8] = 1.0
@@ -228,12 +260,16 @@ def expand_site_ranges(
 def open_regular_in_dir(dir_fd: int, filename: str) -> BinaryIO:
     if not filename or filename in (".", "..") or os.path.basename(filename) != filename:
         raise ValueError(f"Invalid relative filename: {filename!r}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise RuntimeError("os.O_NOFOLLOW is required for safe file opening")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(filename, flags, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing non-regular file: {filename!r}")
+        if st.st_nlink != 1:
+            raise ValueError(f"Refusing multiply-linked file (st_nlink={st.st_nlink}): {filename!r}")
         return os.fdopen(fd, "rb")
     except Exception:
         os.close(fd)
@@ -241,8 +277,9 @@ def open_regular_in_dir(dir_fd: int, filename: str) -> BinaryIO:
 
 
 def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    dir_fd = os.open(tap_dir, dir_flags)
+    if not hasattr(os, "O_DIRECTORY"):
+        raise RuntimeError("os.O_DIRECTORY is required for safe directory opening")
+    dir_fd = os.open(tap_dir, os.O_RDONLY | os.O_DIRECTORY)
     try:
         sidecar_names = sorted(
             name for name in os.listdir(dir_fd) if name.startswith("tap-") and name.endswith(".json")
@@ -305,6 +342,8 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
                 raise ValueError(f"Expected 3D .npy in {npy_name}, got shape {arr.shape}")
             if arr.shape[0] > MAX_SITES:
                 raise ValueError(f"Site count {arr.shape[0]} in {npy_name} exceeds limit {MAX_SITES}")
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"Non-finite residual value in {npy_name}")
             layers = expand_site_ranges(meta["site_ranges"], max_sites=int(arr.shape[0]))
             if arr.shape[0] != len(layers):
                 raise ValueError(
@@ -356,14 +395,17 @@ def simulate_3x_resample(
         for yi, fi, pid in zip(y, flagged, problem_ids):
             key = pid if pid is not None else "__none__"
             groups.setdefault(key, []).append((float(yi), bool(fi)))
+        plain_outcomes = []
         outcomes = []
         for items in groups.values():
+            plain_outcomes.append(items[0][0])
             chosen = items[-1][0]
             for yi, fi in items[:3]:
                 chosen = yi
                 if not fi:
                     break
             outcomes.append(chosen)
+        plain_acc = float(np.mean(plain_outcomes))
         resample_acc = float(np.mean(outcomes))
     else:
         # Expected 3x-resample accuracy under i.i.d. draws from the empirical distribution.
@@ -404,8 +446,9 @@ def cv_evaluate(
     y: np.ndarray,
     folds: int,
     C: float,
+    problem_ids: Optional[Sequence[Optional[str]]] = None,
 ) -> Tuple[np.ndarray, float]:
-    splits = stratified_kfold_indices(y, folds)
+    splits = stratified_kfold_indices(y, folds, problem_ids=problem_ids)
     oof = np.zeros(len(y), dtype=np.float64)
     for tr, va in splits:
         w, b = fit_l2_logreg(X[tr], y[tr], C=C)
@@ -452,8 +495,8 @@ def validate_probe_profile(profile: dict, n_layers: Optional[int] = None) -> Non
     for li in layers:
         if isinstance(li, bool) or not isinstance(li, int) or li < 0:
             raise ValueError(f"Invalid layer index: {li!r}")
-        if n_layers is not None and li >= n_layers:
-            raise ValueError(f"Layer index {li} >= num_hidden_layers ({n_layers})")
+        if n_layers is not None and li > n_layers:
+            raise ValueError(f"Site index {li} > num_hidden_layers ({n_layers})")
         if li in seen:
             raise ValueError(f"Duplicate layer index: {li}")
         seen.add(li)
@@ -496,16 +539,16 @@ def cmd_fit(args: argparse.Namespace) -> int:
 
     common_layers = sorted(set.intersection(*(set(s.layers) for s in samples)))
     if n_layers is not None:
-        common_layers = [li for li in common_layers if li < n_layers]
+        common_layers = [li for li in common_layers if li <= n_layers]
     if not common_layers:
-        raise ValueError("Samples share no valid common tapped layers (< num_hidden_layers)")
+        raise ValueError("Samples share no valid common tapped sites (<= num_hidden_layers)")
 
     pids = [s.problem_id for s in samples]
     hidden_size = int(next(iter(samples[0].residuals_by_layer.values())).shape[0])
 
     # Length-only baseline
     X_len = np.array([[s.response_len] for s in samples], dtype=np.float32)
-    oof_len, auc_len = cv_evaluate(X_len, y, args.folds, C=args.c)
+    oof_len, auc_len = cv_evaluate(X_len, y, args.folds, C=args.c, problem_ids=pids)
     t_len = calibrate_threshold(y, oof_len)
     m_len = simulate_3x_resample(y, oof_len, t_len, problem_ids=pids)
 
@@ -537,13 +580,15 @@ def cmd_fit(args: argparse.Namespace) -> int:
             candidate_sets.append([li])
         if len(common_layers) > 1:
             candidate_sets.append(common_layers)
+    if not candidate_sets:
+        raise ValueError("No valid candidate layer sets to evaluate")
 
     best_auc = -1.0
     best_layers: List[int] = common_layers
     best_oof = np.zeros(len(y), dtype=np.float64)
     for lset in candidate_sets:
         X = build_feature_matrix(samples, lset)
-        oof, auc = cv_evaluate(X, y, args.folds, C=args.c)
+        oof, auc = cv_evaluate(X, y, args.folds, C=args.c, problem_ids=pids)
         print(f"[fit] layers={lset} cv_auc={auc:.4f}", file=sys.stderr)
         if auc > best_auc:
             best_auc = auc
@@ -578,7 +623,7 @@ def cmd_fit(args: argparse.Namespace) -> int:
     validate_probe_profile(profile, n_layers=n_layers)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(profile, f, indent=2)
+        json.dump(profile, f, indent=2, allow_nan=False)
 
     print(
         json.dumps(
@@ -823,13 +868,18 @@ class ResidualProbeTests(unittest.TestCase):
                     )
                 )
 
-            # 5. Valid 4-sample labels: reject layer == num_hidden_layers, duplicate layers, and threshold > 1
+            # 5. Valid 4-sample labels: reject layer > num_hidden_layers, duplicate layers, empty layer-sets, and threshold > 1
             good_labels = os.path.join(td, "good.jsonl")
             with open(good_labels, "w", encoding="utf-8") as lf:
                 for i in range(4):
                     lf.write(json.dumps({"id": f"tap-{i:04d}", "correct": i % 2 == 0, "response_len": 10 + i}) + "\n")
 
-            for bad_layers, bad_thresh in [("2", None), ("0,0", None), ("0", 2.0)]:
+            for bad_layers, bad_sets, bad_thresh in [
+                ("3", None, None),
+                ("0,0", None, None),
+                (None, ";;;", None),
+                ("0", None, 2.0),
+            ]:
                 with self.assertRaises(ValueError):
                     cmd_fit(
                         argparse.Namespace(
@@ -838,7 +888,7 @@ class ResidualProbeTests(unittest.TestCase):
                             config=cfg_path,
                             config_digest=None,
                             layers=bad_layers,
-                            layer_sets=None,
+                            layer_sets=bad_sets,
                             folds=2,
                             c=1.0,
                             threshold=bad_thresh,
@@ -846,7 +896,27 @@ class ResidualProbeTests(unittest.TestCase):
                         )
                     )
 
-            # Fit valid probe, then eval on 1-rollout dataset without crashing
+            # 6. Hard-linked .npy (st_nlink > 1) and NaN residual must be rejected
+            hardlink_dir = os.path.join(td, "hardlink")
+            os.makedirs(hardlink_dir, exist_ok=True)
+            ext_npy = os.path.join(td, "ext.npy")
+            np.save(ext_npy, np.zeros((1, 1, 4), dtype=np.float32))
+            os.link(ext_npy, os.path.join(hardlink_dir, "tap-0000.npy"))
+            with open(os.path.join(hardlink_dir, "tap-0000.json"), "w", encoding="utf-8") as sf:
+                json.dump({"file": "tap-0000.npy", "site_ranges": [[0, 1]]}, sf)
+            with self.assertRaises(ValueError):
+                load_dataset(hardlink_dir, one_label)
+
+            nan_dir = os.path.join(td, "nan_taps")
+            os.makedirs(nan_dir, exist_ok=True)
+            nan_arr = np.full((1, 1, 4), np.nan, dtype=np.float32)
+            np.save(os.path.join(nan_dir, "tap-0000.npy"), nan_arr)
+            with open(os.path.join(nan_dir, "tap-0000.json"), "w", encoding="utf-8") as sf:
+                json.dump({"file": "tap-0000.npy", "site_ranges": [[0, 1]]}, sf)
+            with self.assertRaises(ValueError):
+                load_dataset(nan_dir, one_label)
+
+            # Fit valid probe on post-final site 2 (== num_hidden_layers), then test eval error guards
             self.assertEqual(
                 cmd_fit(
                     argparse.Namespace(
@@ -854,7 +924,7 @@ class ResidualProbeTests(unittest.TestCase):
                         labels=good_labels,
                         config=cfg_path,
                         config_digest=None,
-                        layers="0",
+                        layers="2",
                         layer_sets=None,
                         folds=2,
                         c=1.0,
@@ -876,6 +946,52 @@ class ResidualProbeTests(unittest.TestCase):
                 ),
                 0,
             )
+
+            # Eval refuses config digest mismatch, bad version, and feature dim mismatch
+            with self.assertRaises(ValueError):
+                cmd_eval(
+                    argparse.Namespace(
+                        probe=probe_out,
+                        tap_dir=tap_dir,
+                        labels=good_labels,
+                        config=None,
+                        config_digest="0" * 64,
+                    )
+                )
+            with open(probe_out, "r", encoding="utf-8") as pf:
+                prof_data = json.load(pf)
+            bad_ver = os.path.join(td, "bad_ver.json")
+            with open(bad_ver, "w", encoding="utf-8") as pf:
+                json.dump({**prof_data, "version": 99}, pf)
+            with self.assertRaises(ValueError):
+                cmd_eval(argparse.Namespace(probe=bad_ver, tap_dir=tap_dir, labels=good_labels, config=None, config_digest=None))
+            bad_dim = os.path.join(td, "bad_dim.json")
+            with open(bad_dim, "w", encoding="utf-8") as pf:
+                json.dump({**prof_data, "weights": [1.0]}, pf)
+            with self.assertRaises(ValueError):
+                cmd_eval(argparse.Namespace(probe=bad_dim, tap_dir=tap_dir, labels=good_labels, config=None, config_digest=None))
+
+            # Verify roc_auc_score tie averaging, flag_above, and grouped simulate_3x_resample
+            self.assertEqual(roc_auc_score(np.array([0, 1]), np.array([0.5, 0.5])), 0.5)
+            with self.assertRaises(ValueError):
+                roc_auc_score(np.array([0, 1]), np.array([0.5, np.nan]))
+            m_grouped = simulate_3x_resample(
+                np.array([0, 1, 0, 0]),
+                np.array([0.1, 0.9, 0.8, 0.8]),
+                threshold=0.5,
+                flag_above=False,
+                problem_ids=["p1", "p1", "p2", "p2"],
+            )
+            self.assertAlmostEqual(m_grouped["plain_acc"], 0.0)
+            self.assertAlmostEqual(m_grouped["resample_3x_acc"], 0.5)
+            m_above = simulate_3x_resample(
+                np.array([0, 1]),
+                np.array([0.8, 0.2]),
+                threshold=0.5,
+                flag_above=True,
+            )
+            self.assertAlmostEqual(m_above["true_reject_rate"], 1.0)
+            self.assertAlmostEqual(m_above["false_reject_rate"], 0.0)
 
             # 2. Symlinked .npy is refused without following link
             os.unlink(os.path.join(tap_dir, "tap-0001.npy"))
@@ -950,13 +1066,18 @@ class ResidualProbeTests(unittest.TestCase):
                     )
                 )
 
-            # 5. Valid 4-sample labels: reject layer == num_hidden_layers, duplicate layers, and threshold > 1
+            # 5. Valid 4-sample labels: reject layer > num_hidden_layers, duplicate layers, empty layer-sets, and threshold > 1
             good_labels = os.path.join(td, "good.jsonl")
             with open(good_labels, "w", encoding="utf-8") as lf:
                 for i in range(4):
                     lf.write(json.dumps({"id": f"tap-{i:04d}", "correct": i % 2 == 0, "response_len": 10 + i}) + "\n")
 
-            for bad_layers, bad_thresh in [("2", None), ("0,0", None), ("0", 2.0)]:
+            for bad_layers, bad_sets, bad_thresh in [
+                ("3", None, None),
+                ("0,0", None, None),
+                (None, ";;;", None),
+                ("0", None, 2.0),
+            ]:
                 with self.assertRaises(ValueError):
                     cmd_fit(
                         argparse.Namespace(
@@ -965,7 +1086,7 @@ class ResidualProbeTests(unittest.TestCase):
                             config=cfg_path,
                             config_digest=None,
                             layers=bad_layers,
-                            layer_sets=None,
+                            layer_sets=bad_sets,
                             folds=2,
                             c=1.0,
                             threshold=bad_thresh,
@@ -973,7 +1094,27 @@ class ResidualProbeTests(unittest.TestCase):
                         )
                     )
 
-            # Fit valid probe, then eval on 1-rollout dataset without crashing
+            # 6. Hard-linked .npy (st_nlink > 1) and NaN residual must be rejected
+            hardlink_dir = os.path.join(td, "hardlink")
+            os.makedirs(hardlink_dir, exist_ok=True)
+            ext_npy = os.path.join(td, "ext.npy")
+            np.save(ext_npy, np.zeros((1, 1, 4), dtype=np.float32))
+            os.link(ext_npy, os.path.join(hardlink_dir, "tap-0000.npy"))
+            with open(os.path.join(hardlink_dir, "tap-0000.json"), "w", encoding="utf-8") as sf:
+                json.dump({"file": "tap-0000.npy", "site_ranges": [[0, 1]]}, sf)
+            with self.assertRaises(ValueError):
+                load_dataset(hardlink_dir, one_label)
+
+            nan_dir = os.path.join(td, "nan_taps")
+            os.makedirs(nan_dir, exist_ok=True)
+            nan_arr = np.full((1, 1, 4), np.nan, dtype=np.float32)
+            np.save(os.path.join(nan_dir, "tap-0000.npy"), nan_arr)
+            with open(os.path.join(nan_dir, "tap-0000.json"), "w", encoding="utf-8") as sf:
+                json.dump({"file": "tap-0000.npy", "site_ranges": [[0, 1]]}, sf)
+            with self.assertRaises(ValueError):
+                load_dataset(nan_dir, one_label)
+
+            # Fit valid probe on post-final site 2 (== num_hidden_layers), then test eval error guards
             self.assertEqual(
                 cmd_fit(
                     argparse.Namespace(
@@ -981,7 +1122,7 @@ class ResidualProbeTests(unittest.TestCase):
                         labels=good_labels,
                         config=cfg_path,
                         config_digest=None,
-                        layers="0",
+                        layers="2",
                         layer_sets=None,
                         folds=2,
                         c=1.0,
@@ -1003,6 +1144,52 @@ class ResidualProbeTests(unittest.TestCase):
                 ),
                 0,
             )
+
+            # Eval refuses config digest mismatch, bad version, and feature dim mismatch
+            with self.assertRaises(ValueError):
+                cmd_eval(
+                    argparse.Namespace(
+                        probe=probe_out,
+                        tap_dir=tap_dir,
+                        labels=good_labels,
+                        config=None,
+                        config_digest="0" * 64,
+                    )
+                )
+            with open(probe_out, "r", encoding="utf-8") as pf:
+                prof_data = json.load(pf)
+            bad_ver = os.path.join(td, "bad_ver.json")
+            with open(bad_ver, "w", encoding="utf-8") as pf:
+                json.dump({**prof_data, "version": 99}, pf)
+            with self.assertRaises(ValueError):
+                cmd_eval(argparse.Namespace(probe=bad_ver, tap_dir=tap_dir, labels=good_labels, config=None, config_digest=None))
+            bad_dim = os.path.join(td, "bad_dim.json")
+            with open(bad_dim, "w", encoding="utf-8") as pf:
+                json.dump({**prof_data, "weights": [1.0]}, pf)
+            with self.assertRaises(ValueError):
+                cmd_eval(argparse.Namespace(probe=bad_dim, tap_dir=tap_dir, labels=good_labels, config=None, config_digest=None))
+
+            # Verify roc_auc_score tie averaging, flag_above, and grouped simulate_3x_resample
+            self.assertEqual(roc_auc_score(np.array([0, 1]), np.array([0.5, 0.5])), 0.5)
+            with self.assertRaises(ValueError):
+                roc_auc_score(np.array([0, 1]), np.array([0.5, np.nan]))
+            m_grouped = simulate_3x_resample(
+                np.array([0, 1, 0, 0]),
+                np.array([0.1, 0.9, 0.8, 0.8]),
+                threshold=0.5,
+                flag_above=False,
+                problem_ids=["p1", "p1", "p2", "p2"],
+            )
+            self.assertAlmostEqual(m_grouped["plain_acc"], 0.0)
+            self.assertAlmostEqual(m_grouped["resample_3x_acc"], 0.5)
+            m_above = simulate_3x_resample(
+                np.array([0, 1]),
+                np.array([0.8, 0.2]),
+                threshold=0.5,
+                flag_above=True,
+            )
+            self.assertAlmostEqual(m_above["true_reject_rate"], 1.0)
+            self.assertAlmostEqual(m_above["false_reject_rate"], 0.0)
 
             # 4. Oversized site_ranges is refused before expansion
             os.unlink(os.path.join(tap_dir, "tap-0001.npy"))
@@ -1071,13 +1258,18 @@ class ResidualProbeTests(unittest.TestCase):
                     )
                 )
 
-            # 5. Valid 4-sample labels: reject layer == num_hidden_layers, duplicate layers, and threshold > 1
+            # 5. Valid 4-sample labels: reject layer > num_hidden_layers, duplicate layers, empty layer-sets, and threshold > 1
             good_labels = os.path.join(td, "good.jsonl")
             with open(good_labels, "w", encoding="utf-8") as lf:
                 for i in range(4):
                     lf.write(json.dumps({"id": f"tap-{i:04d}", "correct": i % 2 == 0, "response_len": 10 + i}) + "\n")
 
-            for bad_layers, bad_thresh in [("2", None), ("0,0", None), ("0", 2.0)]:
+            for bad_layers, bad_sets, bad_thresh in [
+                ("3", None, None),
+                ("0,0", None, None),
+                (None, ";;;", None),
+                ("0", None, 2.0),
+            ]:
                 with self.assertRaises(ValueError):
                     cmd_fit(
                         argparse.Namespace(
@@ -1086,7 +1278,7 @@ class ResidualProbeTests(unittest.TestCase):
                             config=cfg_path,
                             config_digest=None,
                             layers=bad_layers,
-                            layer_sets=None,
+                            layer_sets=bad_sets,
                             folds=2,
                             c=1.0,
                             threshold=bad_thresh,
@@ -1094,7 +1286,27 @@ class ResidualProbeTests(unittest.TestCase):
                         )
                     )
 
-            # Fit valid probe, then eval on 1-rollout dataset without crashing
+            # 6. Hard-linked .npy (st_nlink > 1) and NaN residual must be rejected
+            hardlink_dir = os.path.join(td, "hardlink")
+            os.makedirs(hardlink_dir, exist_ok=True)
+            ext_npy = os.path.join(td, "ext.npy")
+            np.save(ext_npy, np.zeros((1, 1, 4), dtype=np.float32))
+            os.link(ext_npy, os.path.join(hardlink_dir, "tap-0000.npy"))
+            with open(os.path.join(hardlink_dir, "tap-0000.json"), "w", encoding="utf-8") as sf:
+                json.dump({"file": "tap-0000.npy", "site_ranges": [[0, 1]]}, sf)
+            with self.assertRaises(ValueError):
+                load_dataset(hardlink_dir, one_label)
+
+            nan_dir = os.path.join(td, "nan_taps")
+            os.makedirs(nan_dir, exist_ok=True)
+            nan_arr = np.full((1, 1, 4), np.nan, dtype=np.float32)
+            np.save(os.path.join(nan_dir, "tap-0000.npy"), nan_arr)
+            with open(os.path.join(nan_dir, "tap-0000.json"), "w", encoding="utf-8") as sf:
+                json.dump({"file": "tap-0000.npy", "site_ranges": [[0, 1]]}, sf)
+            with self.assertRaises(ValueError):
+                load_dataset(nan_dir, one_label)
+
+            # Fit valid probe on post-final site 2 (== num_hidden_layers), then test eval error guards
             self.assertEqual(
                 cmd_fit(
                     argparse.Namespace(
@@ -1102,7 +1314,7 @@ class ResidualProbeTests(unittest.TestCase):
                         labels=good_labels,
                         config=cfg_path,
                         config_digest=None,
-                        layers="0",
+                        layers="2",
                         layer_sets=None,
                         folds=2,
                         c=1.0,
@@ -1124,6 +1336,52 @@ class ResidualProbeTests(unittest.TestCase):
                 ),
                 0,
             )
+
+            # Eval refuses config digest mismatch, bad version, and feature dim mismatch
+            with self.assertRaises(ValueError):
+                cmd_eval(
+                    argparse.Namespace(
+                        probe=probe_out,
+                        tap_dir=tap_dir,
+                        labels=good_labels,
+                        config=None,
+                        config_digest="0" * 64,
+                    )
+                )
+            with open(probe_out, "r", encoding="utf-8") as pf:
+                prof_data = json.load(pf)
+            bad_ver = os.path.join(td, "bad_ver.json")
+            with open(bad_ver, "w", encoding="utf-8") as pf:
+                json.dump({**prof_data, "version": 99}, pf)
+            with self.assertRaises(ValueError):
+                cmd_eval(argparse.Namespace(probe=bad_ver, tap_dir=tap_dir, labels=good_labels, config=None, config_digest=None))
+            bad_dim = os.path.join(td, "bad_dim.json")
+            with open(bad_dim, "w", encoding="utf-8") as pf:
+                json.dump({**prof_data, "weights": [1.0]}, pf)
+            with self.assertRaises(ValueError):
+                cmd_eval(argparse.Namespace(probe=bad_dim, tap_dir=tap_dir, labels=good_labels, config=None, config_digest=None))
+
+            # Verify roc_auc_score tie averaging, flag_above, and grouped simulate_3x_resample
+            self.assertEqual(roc_auc_score(np.array([0, 1]), np.array([0.5, 0.5])), 0.5)
+            with self.assertRaises(ValueError):
+                roc_auc_score(np.array([0, 1]), np.array([0.5, np.nan]))
+            m_grouped = simulate_3x_resample(
+                np.array([0, 1, 0, 0]),
+                np.array([0.1, 0.9, 0.8, 0.8]),
+                threshold=0.5,
+                flag_above=False,
+                problem_ids=["p1", "p1", "p2", "p2"],
+            )
+            self.assertAlmostEqual(m_grouped["plain_acc"], 0.0)
+            self.assertAlmostEqual(m_grouped["resample_3x_acc"], 0.5)
+            m_above = simulate_3x_resample(
+                np.array([0, 1]),
+                np.array([0.8, 0.2]),
+                threshold=0.5,
+                flag_above=True,
+            )
+            self.assertAlmostEqual(m_above["true_reject_rate"], 1.0)
+            self.assertAlmostEqual(m_above["false_reject_rate"], 0.0)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

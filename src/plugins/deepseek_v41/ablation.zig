@@ -263,15 +263,16 @@ fn isAllDigits(s: []const u8) bool {
 }
 
 /// Parses `dsv41-tap-mode=prompt|decode|all` from a comma-separated `MLX_SERVE_DIAG` string.
-/// Rejects explicit unknown modes fail-closed so a typo never arms the wrong capture phase.
+/// Rejects bare `dsv41-tap-mode`, empty `dsv41-tap-mode=`, and unknown values fail-closed.
 pub fn parseTapMode(diag: []const u8) !TapMode {
     var it = std.mem.splitScalar(u8, diag, ',');
     var mode: TapMode = .prompt;
     while (it.next()) |item| {
+        if (std.mem.eql(u8, item, "dsv41-tap-mode")) return error.InvalidTapMode;
         const prefix = "dsv41-tap-mode=";
         if (!std.mem.startsWith(u8, item, prefix)) continue;
         const val = item[prefix.len..];
-        if (std.mem.eql(u8, val, "prompt") or val.len == 0) {
+        if (std.mem.eql(u8, val, "prompt")) {
             mode = .prompt;
         } else if (std.mem.eql(u8, val, "decode")) {
             mode = .decode;

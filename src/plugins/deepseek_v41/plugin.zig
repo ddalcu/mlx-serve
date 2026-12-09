@@ -336,7 +336,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     if (probe_path) |pp| {
         if (m.mdl.tp != null) return error.ProbeUnsupportedWithTensorParallel;
         const digest = ablation.probe.configDigestOfPackDir(gpa, ctx.dir) catch try ablation.probe.configDigestOfDir(gpa, ctx.model_dir.slice());
-        var loaded_probe = try ablation.probe.LinearProbe.load(gpa, pp, &digest, m.mdl.n_layers, m.cfg.hidden_size);
+        var loaded_probe = try ablation.probe.LinearProbe.load(gpa, pp, &digest, m.mdl.n_layers + 1, m.cfg.hidden_size);
         errdefer loaded_probe.deinit();
         if (m.mdl.pair) |pr| {
             for (loaded_probe.layers) |li| {
@@ -559,7 +559,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     const rows: ?dsv41.VisionRows = if (f.media.ctx != null) .{ .rows = .{ .ctx = f.media.ctx }, .offset = f.media_offset } else null;
     const is_prefill = ablation.prefillPhase(f);
     const phase: ablation.TapPhase = if (is_prefill) .prompt else .decode;
-    const capture = m.tap_mode.captures(is_prefill) or (m.probe != null and !is_prefill);
+    const capture = (m.tap_mode.captures(is_prefill) or (m.probe != null and !is_prefill)) and (f.logits != .all_rows or is_prefill);
     const logits = run(m, in.host, pos, f.logits, rows, in.dev, spec, capture, phase) catch |e| {
         std.log.err("deepseek_v41: the forward failed: {s}", .{if (e == error.EngineFailed) @import("../../sdk/util/err_name.zig").last() else @errorName(e)});
         return Verdict.refuse(.failed, "deepseek_v41: the forward failed");

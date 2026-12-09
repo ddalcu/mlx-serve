@@ -896,6 +896,8 @@ test "deepseek_v41 ablation: parseTapMode, parseTapLayers, and parseProbePath ha
     try testing.expectEqual(ablation.TapMode.decode, try ablation.parseTapMode("dsv41-tap-dir=/tmp/t,dsv41-tap-mode=decode"));
     try testing.expectEqual(ablation.TapMode.all, try ablation.parseTapMode("dsv41-tap-mode=all,step-trace"));
     try testing.expectError(error.InvalidTapMode, ablation.parseTapMode("dsv41-tap-mode=bogus"));
+    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode("dsv41-tap-mode="));
+    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode("dsv41-tap-mode"));
 
     try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "dsv41-tap-mode=decode"));
     try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "dsv41-tap-layers=all"));
@@ -965,4 +967,46 @@ test "deepseek_v41 ablation forward: decode-mode StreamTap with layer subset wri
     defer testing.allocator.free(npy_bytes);
     const hdr_len = 10 + @as(usize, std.mem.readInt(u16, npy_bytes[8..10], .little));
     try testing.expectEqual(subset.len * 1 * model.cfg.hidden_size * 4, npy_bytes.len - hdr_len);
+}
+
+test "deepseek_v41 ablation forward: armed LinearProbe scores decode steps without MissingLayerResidual" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const t = try Twin.open(files, "");
+    defer t.close();
+
+    const model: *v41.Model = @ptrCast(@alignCast(t.m));
+    const dim = model.cfg.hidden_size;
+    const n_sites = model.mdl.n_layers + 1;
+    const digest = ablation.probe.configDigestHex(files[0].bytes);
+    const w = try testing.allocator.alloc(f32, dim);
+    defer testing.allocator.free(w);
+    @memset(w, 0.1);
+    const layers = try testing.allocator.dupe(usize, &.{n_sites - 1});
+    const probe_val: ablation.probe.LinearProbe = .{
+        .gpa = testing.allocator,
+        .hidden_size = dim,
+        .layers = layers,
+        .weights = try testing.allocator.dupe(f32, w),
+        .bias = 0.0,
+        .threshold = 0.5,
+        .flag_above = false,
+    };
+    var tap = try ablation.StreamTap.init(testing.allocator, model.mdl.n_layers, 1, probe_val.layers);
+    defer tap.deinit();
+    model.probe = probe_val;
+    model.mdl.stream_tap = &tap;
+    defer {
+        model.mdl.stream_tap = null;
+        if (model.probe) |*p| {
+            p.deinit();
+            model.probe = null;
+        }
+    }
+    _ = digest;
+
+    testing.allocator.free(try forwardUnder(t, .prefill, &.{1}, &short_prompt, &.{0}, null));
+    testing.allocator.free(try forwardUnder(t, .decode, &.{1}, &.{44}, &.{short_prompt.len}, null));
 }

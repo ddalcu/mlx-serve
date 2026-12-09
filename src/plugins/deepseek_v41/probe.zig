@@ -53,8 +53,19 @@ pub const LinearProbe = struct {
         gpa: std.mem.Allocator,
         path: []const u8,
         expected_config_digest: []const u8,
-        n_layers: usize,
+        n_sites: usize,
         hidden_size: usize,
+    ) !LinearProbe {
+        return loadWithLimit(gpa, path, expected_config_digest, n_sites, hidden_size, max_file_bytes);
+    }
+
+    pub fn loadWithLimit(
+        gpa: std.mem.Allocator,
+        path: []const u8,
+        expected_config_digest: []const u8,
+        n_sites: usize,
+        hidden_size: usize,
+        max_bytes: usize,
     ) !LinearProbe {
         if (!isHexDigest(expected_config_digest)) return error.InvalidConfigDigest;
         if (hidden_size == 0) return error.HiddenSizeMismatch;
@@ -63,21 +74,21 @@ pub const LinearProbe = struct {
         var file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
         const stat = try file.stat(io);
-        if (stat.size > max_file_bytes) return error.ProbeTooLarge;
+        if (stat.size > max_bytes) return error.ProbeTooLarge;
 
         const bytes = try gpa.alloc(u8, @intCast(stat.size));
         defer gpa.free(bytes);
         var reader = file.reader(io, &.{});
         try reader.interface.readSliceAll(bytes);
 
-        return loadFromBytes(gpa, bytes, expected_config_digest, n_layers, hidden_size);
+        return loadFromBytes(gpa, bytes, expected_config_digest, n_sites, hidden_size);
     }
 
     pub fn loadFromBytes(
         gpa: std.mem.Allocator,
         bytes: []const u8,
         expected_config_digest: []const u8,
-        n_layers: usize,
+        n_sites: usize,
         hidden_size: usize,
     ) !LinearProbe {
         if (!isHexDigest(expected_config_digest)) return error.InvalidConfigDigest;
@@ -96,11 +107,11 @@ pub const LinearProbe = struct {
         if (raw.hidden_size != hidden_size) return error.HiddenSizeMismatch;
         if (raw.layers.len == 0) return error.EmptyProbeLayers;
 
-        const seen = try gpa.alloc(bool, n_layers);
+        const seen = try gpa.alloc(bool, n_sites);
         defer gpa.free(seen);
         @memset(seen, false);
         for (raw.layers) |layer_idx| {
-            if (layer_idx >= n_layers) return error.LayerIndexOutOfBounds;
+            if (layer_idx >= n_sites) return error.LayerIndexOutOfBounds;
             if (seen[layer_idx]) return error.DuplicateProbeLayer;
             seen[layer_idx] = true;
         }
@@ -316,11 +327,48 @@ test "deepseek_v41 probe: refuses config digest mismatch, bad version, NaN/Inf, 
     defer p.deinit();
     const nan_res = [_]f32{ std.math.nan(f32), 1.0 };
     try testing.expectError(error.NonFiniteResidual, p.score(&.{&nan_res}));
+    try testing.expectError(error.MissingLayerResidual, p.score(&.{}));
+    const bad_res = [_]f32{1.0};
+    try testing.expectError(error.ResidualShapeMismatch, p.score(&.{&bad_res}));
+
+    const bad_hidden = try std.fmt.allocPrint(testing.allocator, "{{\"version\":1,\"config_digest\":\"{s}\",\"hidden_size\":3,\"layers\":[0],\"weights\":[1.0,2.0,3.0],\"bias\":0.0,\"threshold\":0.5}}", .{digest});
+    defer testing.allocator.free(bad_hidden);
+    try testing.expectError(error.HiddenSizeMismatch, LinearProbe.loadFromBytes(testing.allocator, bad_hidden, &digest, 4, 2));
+
+    const empty_layers = try std.fmt.allocPrint(testing.allocator, "{{\"version\":1,\"config_digest\":\"{s}\",\"hidden_size\":2,\"layers\":[],\"weights\":[],\"bias\":0.0,\"threshold\":0.5}}", .{digest});
+    defer testing.allocator.free(empty_layers);
+    try testing.expectError(error.EmptyProbeLayers, LinearProbe.loadFromBytes(testing.allocator, empty_layers, &digest, 4, 2));
+
+    const bad_thresh_hi = try std.fmt.allocPrint(testing.allocator, "{{\"version\":1,\"config_digest\":\"{s}\",\"hidden_size\":2,\"layers\":[0],\"weights\":[1.0,2.0],\"bias\":0.0,\"threshold\":1.5}}", .{digest});
+    defer testing.allocator.free(bad_thresh_hi);
+    try testing.expectError(error.InvalidThreshold, LinearProbe.loadFromBytes(testing.allocator, bad_thresh_hi, &digest, 4, 2));
+
+    const bad_thresh_lo = try std.fmt.allocPrint(testing.allocator, "{{\"version\":1,\"config_digest\":\"{s}\",\"hidden_size\":2,\"layers\":[0],\"weights\":[1.0,2.0],\"bias\":0.0,\"threshold\":-0.1}}", .{digest});
+    defer testing.allocator.free(bad_thresh_lo);
+    try testing.expectError(error.InvalidThreshold, LinearProbe.loadFromBytes(testing.allocator, bad_thresh_lo, &digest, 4, 2));
+
+    const inf_bias = try std.fmt.allocPrint(testing.allocator, "{{\"version\":1,\"config_digest\":\"{s}\",\"hidden_size\":2,\"layers\":[0],\"weights\":[1.0,2.0],\"bias\":1e999,\"threshold\":0.5}}", .{digest});
+    defer testing.allocator.free(inf_bias);
+    try testing.expectError(error.NonFiniteProbeValue, LinearProbe.loadFromBytes(testing.allocator, inf_bias, &digest, 4, 2));
+
+    const inf_thresh = try std.fmt.allocPrint(testing.allocator, "{{\"version\":1,\"config_digest\":\"{s}\",\"hidden_size\":2,\"layers\":[0],\"weights\":[1.0,2.0],\"bias\":0.0,\"threshold\":1e999}}", .{digest});
+    defer testing.allocator.free(inf_thresh);
+    try testing.expectError(error.NonFiniteProbeValue, LinearProbe.loadFromBytes(testing.allocator, inf_thresh, &digest, 4, 2));
+
+    var tmp_lim = testing.tmpDir(.{});
+    defer tmp_lim.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try tmp_lim.dir.writeFile(io, .{ .sub_path = "big.json", .data = valid_json });
+    var lbuf: [512]u8 = undefined;
+    const ldir = lbuf[0..try tmp_lim.dir.realPath(io, &lbuf)];
+    const lpath = try std.fmt.allocPrint(testing.allocator, "{s}/big.json", .{ldir});
+    defer testing.allocator.free(lpath);
+    try testing.expectError(error.ProbeTooLarge, LinearProbe.loadWithLimit(testing.allocator, lpath, &digest, 4, 2, 16));
 }
 
 test "deepseek_v41 probe: fitter-emitted profile loads and scores across boundary in LinearProbe" {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg_bytes = "{\"model_type\":\"deepseek_v41\",\"num_hidden_layers\":3,\"hidden_size\":4}";
+    const cfg_bytes = "{\"model_type\":\"deepseek_v41\",\"num_hidden_layers\":2,\"hidden_size\":4}";
     const digest = configDigestHex(cfg_bytes);
 
     var tmp = testing.tmpDir(.{});
@@ -330,16 +378,17 @@ test "deepseek_v41 probe: fitter-emitted profile loads and scores across boundar
     taps_dir.close(io);
 
     var hdr_buf: [128]u8 = undefined;
-    const npy_hdr = try @import("ablation.zig").npyHeader(&hdr_buf, 2, 1, 4);
+    const npy_hdr = try @import("ablation.zig").npyHeader(&hdr_buf, 3, 1, 4);
     var labels: std.Io.Writer.Allocating = .init(testing.allocator);
     defer labels.deinit();
 
-    // 8 synthetic rollouts: site 0..2 (layers 0, 1), dim 4. Layer 1 dim 0 separates correct (+2) vs wrong (-2).
+    // 8 synthetic rollouts: site 0..2 (layers 0, 1, and post-final site 2), dim 4. Site 2 dim 0 separates correct (+2) vs wrong (-2).
     for (0..8) |i| {
         const correct = (i % 2 == 0);
         const sig: f32 = if (correct) 2.0 else -2.0;
         const vals = [_]f32{
             0.1, 0.0, 0.0, 0.0,
+            0.0, 0.1, 0.0, 0.0,
             sig, 0.2, -0.1, 0.0,
         };
         const npy_bytes = try testing.allocator.alloc(u8, npy_hdr.len + vals.len * 4);
@@ -354,7 +403,7 @@ test "deepseek_v41 probe: fitter-emitted profile loads and scores across boundar
         var json_buf: [256]u8 = undefined;
         const side_json = try std.fmt.bufPrint(
             &json_buf,
-            "{{\"file\":\"tap-{d:0>4}.npy\",\"phase\":\"decode\",\"position\":1,\"prompt_tokens\":2,\"rows\":1,\"site_ranges\":[[0,2]],\"tail_ids\":[1]}}\n",
+            "{{\"file\":\"tap-{d:0>4}.npy\",\"phase\":\"decode\",\"position\":1,\"prompt_tokens\":2,\"rows\":1,\"site_ranges\":[[0,3]],\"tail_ids\":[1]}}\n",
             .{i},
         );
         var side_name_buf: [32]u8 = undefined;
@@ -388,7 +437,7 @@ test "deepseek_v41 probe: fitter-emitted profile loads and scores across boundar
             "--config",
             cfg_path,
             "--layers",
-            "1",
+            "2",
             "--folds",
             "2",
             "--out",
@@ -408,8 +457,8 @@ test "deepseek_v41 probe: fitter-emitted profile loads and scores across boundar
     const pos_r = [_]f32{ 2.0, 0.2, -0.1, 0.0 };
     const neg_r = [_]f32{ -2.0, 0.2, -0.1, 0.0 };
     const zero_r = [_]f32{ 0, 0, 0, 0 };
-    const pos_score = try loaded.score(&.{ &zero_r, &pos_r, &zero_r });
-    const neg_score = try loaded.score(&.{ &zero_r, &neg_r, &zero_r });
+    const pos_score = try loaded.score(&.{ &zero_r, &zero_r, &pos_r });
+    const neg_score = try loaded.score(&.{ &zero_r, &zero_r, &neg_r });
     try testing.expect(!pos_score.flagged);
     try testing.expect(neg_score.flagged);
     try testing.expect(pos_score.prob > neg_score.prob);
