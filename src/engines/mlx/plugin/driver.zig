@@ -1886,7 +1886,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .positions = .of(&pos),
         .caches = .of(&handles),
         .capture_layers = .of(ids),
-        .defer_host = ctx.ple_defer,
+        .defer_host = ctx.ple_defer and settle.defersHost(xfm),
         .media = .{ .ctx = if (ctx.vision_embeddings) |ve| ve.ctx else null },
         .media_offset = @intCast(ctx.vision_splice_offset),
         .mrope = .{ .ctx = angles.ctx },
