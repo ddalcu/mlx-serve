@@ -27,8 +27,12 @@ final class SystemLoadingCue: LoadingCue {
     private var timer: Timer?
     private var running = false
 
+    /// Settings ▸ Voice ▸ "Thinking sound". Read per call so the toggle works
+    /// mid-generation; an unset key means audible (the shipped default).
+    var muted: Bool { UserDefaults.standard.bool(forKey: InterfacePrefKey.muteThinkingCue) }
+
     func start() {
-        guard !running else { return }
+        guard !running, !muted else { return }
         running = true
         let (engine, player, _) = ensureEngine()
         do {
@@ -50,7 +54,7 @@ final class SystemLoadingCue: LoadingCue {
     }
 
     private func playOnce() {
-        guard running, let player, let buffer else { return }
+        guard running, !muted, let player, let buffer else { return }
         player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
     }
 

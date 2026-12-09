@@ -98,6 +98,16 @@ final class VoiceActivityTests: XCTestCase {
         XCTAssertNil(cue.engine)
     }
 
+    /// Settings ▸ Voice ▸ "Thinking sound" off → `start()` is a full no-op:
+    /// no engine, no CoreAudio bring-up, no sound.
+    func testLoadingCueMutedStartBuildsNoEngine() {
+        UserDefaults.standard.set(true, forKey: InterfacePrefKey.muteThinkingCue)
+        defer { UserDefaults.standard.removeObject(forKey: InterfacePrefKey.muteThinkingCue) }
+        let cue = SystemLoadingCue()
+        cue.start()
+        XCTAssertNil(cue.engine, "a muted cue must not build the audio stack at all")
+    }
+
     @MainActor
     func testSystemSynthesizerBuildsNoAVSpeechSynthesizerAtInit() {
         let synth = SystemSpeechSynthesizer()

@@ -172,6 +172,7 @@ struct SettingsView: View {
             subtitle: "Your wake phrase and voice for hands-free mode, and how meeting transcripts start, stop and get their notes."
         ) {
             WakePhraseSectionContent()
+            ThinkingCueSectionContent()
             VoiceCloneSectionContent()
             TranscribeSectionContent()
         }
@@ -3248,6 +3249,27 @@ private struct WakePhraseSectionContent: View {
                 Text(L10n.text(Self.explainer))
                     .font(.app(.caption2)).foregroundStyle(.secondary)
             }
+        }
+    }
+}
+
+// MARK: - Thinking sound
+
+/// Voice mode's "thinking" blip (`SystemLoadingCue`): a soft repeating beep
+/// while the model thinks, off when this row's switch is off. App-side like
+/// the wake phrase — `UserDefaults`, read per call, so the toggle works
+/// mid-generation and never asks for a restart.
+private struct ThinkingCueSectionContent: View {
+    /// Stored inverted (mute=on means silent) so an unset key keeps the
+    /// shipped default: audible.
+    @AppStorage(InterfacePrefKey.muteThinkingCue) private var muted = false
+
+    var body: some View {
+        SettingsRow(title: "Thinking sound",
+                    explainer: "A soft repeating beep that plays while the model thinks in voice mode.") {
+            Toggle("", isOn: Binding(get: { !muted }, set: { muted = !$0 }))
+                .labelsHidden()
+                .toggleStyle(.switch).font(.app(.body))
         }
     }
 }

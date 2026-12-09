@@ -42,6 +42,8 @@
 "Couldn't read video" = "비디오를 읽지 못했습니다";
 "Create an integration at notion.so/my-integrations and share pages with it." = "notion.so/my-integrations에서 통합을 만들고 해당 통합에 페이지를 공유하세요.";
 "Thinking · %@" = "생각 중 · %@";
+"Thinking sound" = "생각 중 알림음";
+"A soft repeating beep that plays while the model thinks in voice mode." = "음성 모드에서 모델이 생각하는 동안 재생되는 작은 반복 신호음.";
 "the sandbox guest has no ssh channel — turn on guest networking in Settings → Agent Sandbox" = "샌드박스 게스트에 ssh 채널이 없습니다 — 설정 → 에이전트 샌드박스에서 게스트 네트워크를 켜세요";
 "%lld token%@" = "%lld토큰";
 "View" = "보기";

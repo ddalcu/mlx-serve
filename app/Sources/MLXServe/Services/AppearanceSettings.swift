@@ -27,6 +27,8 @@ enum InterfacePrefKey {
     static let languageApplied = "interfaceLanguageApplied"
     /// How the Voice, Music and Sound tabs draw the player (`AudioPlayerStyle`).
     static let audioPlayerStyle = "audioPlayerStyle"
+    /// True silences voice mode's "thinking" blip (`SystemLoadingCue`).
+    static let muteThinkingCue = "muteThinkingCue"
 }
 
 /// The look of the player and the history in the Voice, Music and Sound tabs.

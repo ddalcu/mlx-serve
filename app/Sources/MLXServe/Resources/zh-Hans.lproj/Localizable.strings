@@ -1711,6 +1711,8 @@
 "Theme" = "主题";
 "Thinking" = "思考";
 "Thinking · %@" = "思考 · %@";
+"Thinking sound" = "思考提示音";
+"A soft repeating beep that plays while the model thinks in voice mode." = "模型在语音模式下思考时播放的轻柔提示音。";
 "Thinking…" = "正在思考…";
 "This Mac" = "这台 Mac";
 "This agent can't answer until %@ is on disk. Nothing is downloaded automatically." = "%@ 下载到磁盘之前，这个 Agent 无法作答。不会自动下载任何内容。";
