@@ -1579,6 +1579,9 @@ const RowBuild = struct {
     offload: ?abi.Offload = null,
     captured: [64]abi.Array = undefined,
     n_captured: usize = 0,
+    /// This row's own ablation table (group rows each carry one slot, so each needs a one-row
+    /// table — a shared multi-row table would misindex every member after the first).
+    ablated: Ablated = .{},
 };
 
 /// Builds `row`'s `Forward` for `ctx` over `token_ids` (shape `[1, rows]`, checked by the caller),
@@ -1769,12 +1772,10 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
     var builds: [max_prefill_group]RowBuild = @splat(.{});
     var fs: [max_prefill_group]abi.Forward = undefined;
     var outs: [max_prefill_group]abi.ForwardOut = @splat(.{});
-    var ablated: Ablated = .{};
-    defer ablated.deinit();
-    const ablation = try ablated.init(ctxs);
     var built: usize = 0;
     errdefer for (builds[0..built]) |*row| {
         if (row.angles.ctx != null) _ = mlx.mlx_array_free(row.angles);
+        row.ablated.deinit();
     };
     for (ctxs, token_ids, 0..) |ctx, ids, k| {
         const sh = mlx.getShape(ids);
@@ -1783,7 +1784,8 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
         if (ctx.capture_layers != null or ctx.mrope_pos != null or ctx.prefill_mask_add != null) return error.PluginForwardUnsupported;
         if (ctx.step_embeds != null or ctx.vision_embeddings != null or ctx.tree != null) return error.PluginForwardUnsupported;
         if (ctx.spec_verify or ctx.ple_defer or xfm.embedding_mode) return error.PluginForwardUnsupported;
-        try buildRow(xfm, b, ctx, ids, ablation, false, &builds[k]);
+        const row_ablation = try builds[k].ablated.init(&.{ctx});
+        try buildRow(xfm, b, ctx, ids, row_ablation, false, &builds[k]);
         fs[k] = builds[k].f;
         built = k + 1;
     }
@@ -1817,6 +1819,7 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
         };
     }
     for (results[0..n], 0..) |r, k| logits_out[k] = r;
+    for (builds[0..n]) |*row| row.ablated.deinit();
 }
 
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.

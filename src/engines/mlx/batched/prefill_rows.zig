@@ -44,7 +44,21 @@ pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
 fn pluginBatchesPrefill(xfm: *Transformer) bool {
     const pb = xfm.config.plugin orelse return false;
     if (!pb.parsed.caps.batches_prefill) return false;
+    // A distributed peer's forwards go through the dist paths, never the group call.
+    if (xfm.plugin) |b| if (b.dist_peer != null) return false;
     return pb.table.forwardGroupOf() != null;
+}
+
+/// Which machinery a joint forward uses for `xfm`: the plugin's `forward_group`, the in-tree
+/// trunk's rows forward, or neither (the group must not have formed). Factored out so the
+/// dispatch itself is unit-testable — an adapted built-in binding (qwen4_exp's shape: plugin
+/// config set, no group hook) must land on trunk, never on the plugin path.
+const GroupKind = enum { plugin, trunk, unsupported };
+
+fn groupKind(xfm: *Transformer) GroupKind {
+    if (pluginBatchesPrefill(xfm)) return .plugin;
+    if (intree.inner(xfm) != null) return .trunk;
+    return .unsupported;
 }
 
 /// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS`), then
@@ -170,9 +184,7 @@ pub const Group = struct {
     }
 
     fn joint(g: *Group) !void {
-        // The plugin path only for a table that actually serves groups: every plugin-served
-        // model (the in-tree qwen4_exp included) has `config.plugin` set, hook or not.
-        if (!pluginBatchesPrefill(g.xfm) and intree.inner(g.xfm) == null) return error.PrefillRowsUnsupported;
+        if (groupKind(g.xfm) == .unsupported) return error.PrefillRowsUnsupported;
         for (g.rows[0..g.n]) |*row| try g.xfm.ssmGroupRelease(row.ctx);
         const chunk_tokens = try g.forwardSpans(.chunk);
         // The snapshot a chunk loop takes at its end, before the tails move the state on.
@@ -223,11 +235,13 @@ pub const Group = struct {
         }
         if (m == 0) return 0;
         var out: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-        if (pluginBatchesPrefill(g.xfm)) {
-            try plugin_driver.forwardPrefillGroup(g.xfm, ctxs[0..m], tokens[0..m], out[0..m]);
-        } else {
-            const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
-            try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
+        switch (groupKind(g.xfm)) {
+            .plugin => try plugin_driver.forwardPrefillGroup(g.xfm, ctxs[0..m], tokens[0..m], out[0..m]),
+            .trunk => {
+                const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
+                try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
+            },
+            .unsupported => return error.PrefillRowsUnsupported,
         }
         for (spans[0..m], out[0..m]) |span, logits| span.logits = logits;
         return total;
@@ -252,9 +266,11 @@ test "pluginBatchesPrefill: cap and hook together, neither alone (the qwen4_exp 
     xfm.plugin = null;
     var with_group: abi.ModelTable = undefined;
     with_group.size = @sizeOf(abi.ModelTable);
+    with_group.name = abi.Str.of("toy");
     with_group.forward_group = &dummy.group;
     var without_group: abi.ModelTable = undefined;
     without_group.size = @sizeOf(abi.ModelTable);
+    without_group.name = abi.Str.of("toy");
     without_group.forward_group = null;
     var binding: plugin_config.Binding = .{ .table = &with_group, .parsed = .{} };
     xfm.config = .{ .plugin = &binding };
@@ -268,6 +284,40 @@ test "pluginBatchesPrefill: cap and hook together, neither alone (the qwen4_exp 
     try testing.expect(!pluginBatchesPrefill(&xfm));
     binding.table = &with_group;
     binding.parsed.caps.batches_prefill = false;
+    try testing.expect(!pluginBatchesPrefill(&xfm));
+}
+
+test "groupKind: an adapted binding without the hook is never dispatched to the plugin path" {
+    const dummy = struct {
+        fn group(_: *anyopaque, _: [*]const abi.Forward, _: [*]abi.ForwardOut, _: u32) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(.unsupported, "unused");
+        }
+    };
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+    var with_group: abi.ModelTable = undefined;
+    with_group.size = @sizeOf(abi.ModelTable);
+    with_group.name = abi.Str.of("toy");
+    with_group.forward_group = &dummy.group;
+    var without_group: abi.ModelTable = undefined;
+    without_group.size = @sizeOf(abi.ModelTable);
+    without_group.name = abi.Str.of("toy");
+    without_group.forward_group = null;
+    var binding: plugin_config.Binding = .{ .table = &without_group, .parsed = .{} };
+    xfm.config = .{ .plugin = &binding };
+    // qwen4_exp's shape on a transformer with no in-tree trunk wired in this fixture:
+    // dispatch must not choose the plugin path (and with no trunk it is unsupported, loudly).
+    try testing.expectEqual(GroupKind.unsupported, groupKind(&xfm));
+    try testing.expect(!pluginBatchesPrefill(&xfm));
+    binding.table = &with_group;
+    binding.parsed.caps.batches_prefill = true;
+    try testing.expectEqual(GroupKind.plugin, groupKind(&xfm));
+    // A distributed peer never groups, hook and cap notwithstanding.
+    var bound: plugin_driver.Bound = undefined;
+    bound.table = &with_group;
+    bound.dist_peer = @ptrFromInt(16);
+    xfm.plugin = &bound;
+    try testing.expectEqual(GroupKind.unsupported, groupKind(&xfm));
     try testing.expect(!pluginBatchesPrefill(&xfm));
 }
 
