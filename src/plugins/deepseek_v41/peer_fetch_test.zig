@@ -3089,14 +3089,28 @@ test "dsv41 peer fetch: cross-TP export -> import round-trip (TP1 -> TP2 -> TP4 
         try testing.expectError(error.Dsv41CacheHeader, dsv41.snapshotImportPlan(tp4_mdl, decoded.plugin_header));
     }
 
-    // Matching explicit DSV41_TP_SUM overrides succeed across TP2 <-> TP4, while mismatched ones refuse with .settings.
+    // Matching explicit DSV41_TP_SUM overrides succeed across TP1 <-> TP2 <-> TP4, while mismatched ones refuse with .settings.
     {
+        const tp1_mdl = dsv41_plugin.moduleOf(tp1.xfm.plugin.?.model);
         const tp2_mdl = dsv41_plugin.moduleOf(tp2.xfm.plugin.?.model);
+        const tp2_bf16 = try PeerHarness.openSharded(files, .{ .rank = 0, .size = 2 });
+        defer tp2_bf16.close();
+        const tp2_bf16_mdl = dsv41_plugin.moduleOf(tp2_bf16.xfm.plugin.?.model);
         const tp4_bf16 = try PeerHarness.openSharded(files, .{ .rank = 0, .size = 4 });
         defer tp4_bf16.close();
         const tp4_bf16_mdl = dsv41_plugin.moduleOf(tp4_bf16.xfm.plugin.?.model);
+        const orig_tp1_sum = tp1_mdl.tp_sum;
         const orig_tp2_sum = tp2_mdl.tp_sum;
-        defer tp2_mdl.tp_sum = orig_tp2_sum;
+        defer {
+            tp1_mdl.tp_sum = orig_tp1_sum;
+            tp2_mdl.tp_sum = orig_tp2_sum;
+        }
+
+        tp1_mdl.tp_sum = .bf16;
+        tp2_bf16_mdl.tp_sum = .bf16;
+        const wire_tp1_bf16 = try exportFull(tp1, &full_prompt);
+        defer testing.allocator.free(wire_tp1_bf16);
+        try testing.expect(importWire(tp2_bf16, wire_tp1_bf16) == .ok);
 
         tp2_mdl.tp_sum = .bf16;
         tp4_bf16_mdl.tp_sum = .bf16;

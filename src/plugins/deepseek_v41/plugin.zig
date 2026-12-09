@@ -763,11 +763,11 @@ const aux_hooks = abi.AuxHooks{
 
 fn auxSettingsKey(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
-    const tp_sum: numerics.TpSum = if (m.mdl.tp != null) switch (m.mdl.tp_sum) {
+    const tp_sum: numerics.TpSum = switch (m.mdl.tp_sum) {
         .auto => .none,
         .bf16 => .bf16,
         .f32 => .f32,
-    } else .none;
+    };
     return numerics.key(m.flash_mode, tp_sum);
 }
 
