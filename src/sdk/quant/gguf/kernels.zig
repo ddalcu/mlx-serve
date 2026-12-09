@@ -1966,12 +1966,18 @@ test "gatherSwiGLU equals two gathers and MLX's SwiGLU bit for bit, at the decod
     }
 }
 
-// Bar: fused down projection + weighted sum matches gatherLinear -> multiply -> sum_axis.
+// Bar: fused down projection + weighted sum matches gatherLinear -> multiply -> sum_axis to the chain's bf16 roundings.
 test "gatherDownReduce equals gatherLinear + weighted sum for IQ2/IQ3/K-quant banks" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var prng = std.Random.DefaultPrng.init(31);
+    // Keyed draws: the data must not depend on the tests that ran before this one in the process.
+    var keys = [_]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    defer for (keys) |k| {
+        _ = mlx.mlx_array_free(k);
+    };
+    for (&keys, 0..) |*k, i| try mlx.check(mlx.mlx_random_key(k, 31 + @as(u64, @intCast(i))));
     const k_exp: c_int = 8;
     const tokens: c_int = 2;
     inline for ([_]GgmlType{ .iq2_s, .iq3_xxs, .iq3_s, .q4_k }) |ty| {
@@ -1996,10 +2002,10 @@ test "gatherDownReduce equals gatherLinear + weighted sum for IQ2/IQ3/K-quant ba
 
         var x = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x);
-        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ 1, tokens, k_exp, in }, 4, .bfloat16, 0, 1, .{ .ctx = null }, s));
+        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ 1, tokens, k_exp, in }, 4, .bfloat16, 0, 1, keys[0], s));
         var wts = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wts);
-        try mlx.check(mlx.mlx_random_normal(&wts, &[_]c_int{ 1, tokens, k_exp }, 3, .bfloat16, 0.15, 0.05, .{ .ctx = null }, s));
+        try mlx.check(mlx.mlx_random_normal(&wts, &[_]c_int{ 1, tokens, k_exp }, 3, .bfloat16, 0.15, 0.05, keys[1], s));
         var raw_ids: [tokens * k_exp]u32 = undefined;
         for (&raw_ids) |*id| id.* = prng.random().uintLessThan(u32, 4);
         const ids = mlx.mlx_array_new_data(&raw_ids, &[_]c_int{ 1, tokens, k_exp }, 3, .uint32);
@@ -2030,21 +2036,25 @@ test "gatherDownReduce equals gatherLinear + weighted sum for IQ2/IQ3/K-quant ba
         defer std.testing.allocator.free(got_v);
         const ref_v = try testValues(ref, s);
         defer std.testing.allocator.free(ref_v);
-        var max_diff: f32 = 0;
-        var max_abs: f32 = 0;
-        for (got_v, ref_v) |a, b| {
-            max_diff = @max(max_diff, @abs(a - b));
-            max_abs = @max(max_abs, @abs(b));
-        }
-        try std.testing.expect(max_diff <= @max(@as(f32, 0.0625), max_abs * 0.01));
+        // Each output's own terms bound it: the chain rounds every expert's down output and its weighted product to bf16,
+        // and both sides round the sum (2^-8 each).
+        var abs_prod = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(abs_prod);
+        try mlx.check(mlx.mlx_abs(&abs_prod, prod, s));
+        var mag = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mag);
+        try mlx.check(mlx.mlx_sum_axis(&mag, abs_prod, -2, false, s));
+        const mag_v = try testValues(mag, s);
+        defer std.testing.allocator.free(mag_v);
+        for (got_v, ref_v, mag_v) |a, b, m| try std.testing.expect(@abs(a - b) <= 0x1p-7 * (m + @abs(b)));
 
         // Shared-expert tail arm: matches ref + sigmoid(logit) * shared_down.
         var sh_down = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sh_down);
-        try mlx.check(mlx.mlx_random_normal(&sh_down, &[_]c_int{ 1, tokens, @intCast(n_rows) }, 3, .bfloat16, 0, 0.5, .{ .ctx = null }, s));
+        try mlx.check(mlx.mlx_random_normal(&sh_down, &[_]c_int{ 1, tokens, @intCast(n_rows) }, 3, .bfloat16, 0, 0.5, keys[2], s));
         var logit = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(logit);
-        try mlx.check(mlx.mlx_random_normal(&logit, &[_]c_int{ 1, tokens, 1 }, 3, .bfloat16, 0, 1.0, .{ .ctx = null }, s));
+        try mlx.check(mlx.mlx_random_normal(&logit, &[_]c_int{ 1, tokens, 1 }, 3, .bfloat16, 0, 1.0, keys[3], s));
         const got_sh = (try gatherDownReduce(.{ .ty = ty }, x, bank, ids, wts, .{ .down = sh_down, .logit = logit }, s)).?;
         defer _ = mlx.mlx_array_free(got_sh);
         var sig_l = mlx.mlx_array_new();
@@ -2060,13 +2070,10 @@ test "gatherDownReduce equals gatherLinear + weighted sum for IQ2/IQ3/K-quant ba
         defer std.testing.allocator.free(gs_v);
         const rs_v = try testValues(ref_sh, s);
         defer std.testing.allocator.free(rs_v);
-        var sh_diff: f32 = 0;
-        var sh_abs: f32 = 0;
-        for (gs_v, rs_v) |a, b| {
-            sh_diff = @max(sh_diff, @abs(a - b));
-            sh_abs = @max(sh_abs, @abs(b));
-        }
-        try std.testing.expect(sh_diff <= @max(@as(f32, 0.0625), sh_abs * 0.01));
+        const sg_v = try testValues(sh_gated, s);
+        defer std.testing.allocator.free(sg_v);
+        // The gated shared term adds two roundings of itself (sigmoid, product) and one of the sum.
+        for (gs_v, rs_v, mag_v, ref_v, sg_v) |a, b, m, r, sh| try std.testing.expect(@abs(a - b) <= 0x1p-7 * (m + @abs(r) + @abs(sh) + @abs(b)));
     }
 }
 
