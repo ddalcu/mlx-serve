@@ -633,8 +633,8 @@ pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.Lay
     return n;
 }
 
-/// The bytes per token a slot's drafter keeps beside the KV (`Bill.state_per_token`): its full layers' context, billed
-/// wherever the head ships and the kernels are on, Apple9+ (`draftsOn`) or not.
+/// The bytes per token a slot's drafter keeps beside the KV (`Bill.state_per_token`): its full layers' context, for a
+/// head that ships with the kernels on. `bill` takes it only where the drafter loads (`draftsOn`).
 pub fn draftStatePerToken(p: *const abi.Parsed) u64 {
     const d = of(p).draft orelse return 0;
     return if (of(p).dflash2 == null and p.spec.native_stages > 0 and fusedOn()) d.fullBytesPerToken() else 0;
