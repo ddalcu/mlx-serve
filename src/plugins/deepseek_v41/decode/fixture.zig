@@ -527,8 +527,9 @@ test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no fur
             o.fused = true;
             const g = try tpStream(gpa, o, in, 2);
             defer gpa.free(g);
-            if (seed == 1) {
-                // The kernels ran: the ranks on the chain alone land elsewhere.
+            if (seed == 1 and rows <= dsv41.tpMoeRowsWanted()) {
+                // The kernels ran where the group's cap takes the rows (all of them with NAX, 8 without): the ranks on
+                // the chain alone land elsewhere.
                 const g_chain = try tpStream(gpa, base, in, 2);
                 defer gpa.free(g_chain);
                 try std.testing.expect(!std.mem.eql(f32, g, g_chain));
