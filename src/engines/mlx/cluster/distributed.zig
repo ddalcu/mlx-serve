@@ -1275,26 +1275,26 @@ pub const Peer = struct {
         if (self.pipe) |*ps| ps.return_next = true;
     }
 
-    /// Ends an active pipelined prefill session cleanly: drains any pending returns, sends `OP_PIPE_END` down the ring,
-    /// and waits for `OP_PIPE_ACK` from rank N-1 so every worker is back in its idle loop.
+    /// Ends an active pipelined prefill session cleanly: sends `OP_PIPE_END` down the ring and waits
+    /// for `OP_PIPE_ACK` from rank N-1 so every worker is back in its idle loop.
     pub fn endPrefillPipeline(self: *Peer) !void {
         var ps = self.pipe orelse return;
         self.pipe = null;
         if (!ps.started) return;
         const transport: LinkPipeTransport = .{ .link = &self.link };
-        try pipeHostEnd(mlx.mlx_array, &ps, self.link.size, transport);
+        try pipeHostClose(&ps, &self.peer_pos, self.link.size, OP_PIPE_END, transport);
         log.debug("[dist] pipelined prefill complete: {d} chunks across {d} ranks (pos={d})\n", .{ ps.chunks_sent, self.link.size, self.peer_pos });
     }
 
-    /// Aborts an active pipelined prefill session: drains any returning tensors, sends the ordered `OP_PIPE_ABORT`
-    /// ("drop slot") marker down the ring so every worker frees partial KV/SSM state and returns to idle, and waits
+    /// Aborts an active pipelined prefill session: sends the ordered `OP_PIPE_ABORT` ("drop slot")
+    /// marker down the ring so every worker frees partial KV/SSM state and returns to idle, and waits
     /// for `OP_PIPE_ACK` from rank N-1 before resetting `peer_pos = 0`.
     pub fn abortPrefillPipeline(self: *Peer) void {
         var ps = self.pipe orelse return;
         self.pipe = null;
         if (!ps.started) return;
         const transport: LinkPipeTransport = .{ .link = &self.link };
-        pipeHostAbort(mlx.mlx_array, &ps, &self.peer_pos, self.link.size, transport) catch |err| {
+        pipeHostClose(&ps, &self.peer_pos, self.link.size, OP_PIPE_ABORT, transport) catch |err| {
             log.warn("[dist] pipelined prefill abort failed after {d} chunk(s): {s}\n", .{ ps.chunks_sent, @errorName(err) });
             self.peer_pos = 0;
             return;
@@ -1336,12 +1336,8 @@ pub const Peer = struct {
         const want_return = ps.return_next;
         ps.return_next = false;
         const transport: LinkPipeTransport = .{ .link = &self.link };
-        while (want_return and ps.pending_len >= self.link.size - 1) {
-            const stale = try pipeHostDrainOne(mlx.mlx_array, ps, self.link.size, transport);
-            transport.freePayload(stale);
-        }
-        try pipeHostSubmit(mlx.mlx_array, ps, &self.peer_pos, &self.exchanges, self.link.size, transport, h, shape, dtype, offset, want_return);
-        if (want_return) return pipeHostDrainOne(mlx.mlx_array, ps, self.link.size, transport);
+        try pipeHostSubmit(ps, &self.peer_pos, &self.exchanges, self.link.size, transport, h, shape, dtype, offset, want_return);
+        if (want_return) return transport.recvPayload(shape, dtype, ringPrev(0, self.link.size));
         var ret = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(ret);
         try mlx.check(mlx.mlx_array_set(&ret, h));
@@ -1423,13 +1419,6 @@ pub const Peer = struct {
     }
 };
 
-/// Metadata of an in-flight chunk marked `PIPE_CHUNK_RETURN` whose output hidden tensor has not yet returned to rank 0.
-const PendingReturn = struct {
-    shape: [3]c_int,
-    dtype: mlx.mlx_dtype,
-    offset: usize,
-};
-
 /// Rank 0's FIFO rendezvous state during one pipelined prefill session.
 pub const PipeSession = struct {
     started: bool = false,
@@ -1437,24 +1426,7 @@ pub const PipeSession = struct {
     hidden: c_int = 0,
     dtype: mlx.mlx_dtype = .bfloat16,
     return_next: bool = false,
-    pending: [max_ranks]PendingReturn = undefined,
-    pending_head: usize = 0,
-    pending_len: usize = 0,
     chunks_sent: u32 = 0,
-
-    fn pushPending(self: *PipeSession, item: PendingReturn) void {
-        std.debug.assert(self.pending_len < max_ranks);
-        self.pending[(self.pending_head + self.pending_len) % max_ranks] = item;
-        self.pending_len += 1;
-    }
-
-    fn popPending(self: *PipeSession) PendingReturn {
-        std.debug.assert(self.pending_len > 0);
-        const item = self.pending[self.pending_head];
-        self.pending_head = (self.pending_head + 1) % max_ranks;
-        self.pending_len -= 1;
-        return item;
-    }
 };
 
 /// Real JACCL RDMA transport for `pipeHost*` and `pipeWorkerLoop`.
@@ -1485,16 +1457,14 @@ const LinkPipeTransport = struct {
 };
 
 /// Submits one micro-chunk from rank 0 into the FIFO pipeline ring. Evaluates `payload` before `sendNow`
-/// and broadcasts `OP_PIPE_PREFILL` lazily on chunk 0. When `return_hidden` is true, caller must keep
-/// `session.pending_len < size - 1` (by draining the oldest returning chunk first) so the ring cannot deadlock.
+/// and broadcasts `OP_PIPE_PREFILL` lazily on chunk 0.
 fn pipeHostSubmit(
-    comptime Payload: type,
     session: *PipeSession,
     peer_pos: *usize,
     exchanges: *u64,
     size: u32,
     transport: anytype,
-    payload: Payload,
+    payload: anytype,
     shape: [3]c_int,
     dtype: mlx.mlx_dtype,
     offset: usize,
@@ -1505,7 +1475,6 @@ fn pipeHostSubmit(
         log.err("[dist] pipelined forward at {d} but the worker holds {d} tokens: its caches cannot follow this reuse\n", .{ offset, peer_pos.* });
         return error.DistPeerDiverged;
     }
-    if (return_hidden and session.pending_len >= size - 1) return error.DistBadMessage;
     try transport.evalPayload(payload);
     if (!session.started) {
         const open_hdr: Msg = .{
@@ -1543,39 +1512,73 @@ fn pipeHostSubmit(
     peer_pos.* = offset + @as(usize, @intCast(shape[1]));
     exchanges.* += 1;
     session.chunks_sent += 1;
-    if (return_hidden) session.pushPending(.{ .shape = shape, .dtype = dtype, .offset = offset });
 }
 
-/// Drains the oldest in-flight returning chunk from rank `size - 1` in strict FIFO order.
-fn pipeHostDrainOne(comptime Payload: type, session: *PipeSession, size: u32, transport: anytype) !Payload {
-    const item = session.popPending();
-    return transport.recvPayload(item.shape, item.dtype, ringPrev(0, size));
-}
-
-/// Closes a pipelined prefill session cleanly and waits for rank `size - 1`'s `OP_PIPE_ACK`.
-fn pipeHostEnd(comptime Payload: type, session: *PipeSession, size: u32, transport: anytype) !void {
+/// Closes a pipelined prefill session with `OP_PIPE_END` or `OP_PIPE_ABORT` and waits for rank `size - 1`'s
+/// matching `OP_PIPE_ACK`. Resets `peer_pos` to 0 on abort.
+fn pipeHostClose(session: *PipeSession, peer_pos: *usize, size: u32, close_op: i32, transport: anytype) !void {
+    std.debug.assert(close_op == OP_PIPE_END or close_op == OP_PIPE_ABORT);
     if (!session.started) return;
-    while (session.pending_len > 0) {
-        const p = try pipeHostDrainOne(Payload, session, size, transport);
-        transport.freePayload(p);
-    }
-    try transport.sendRing(.{ OP_PIPE_END, 0, 0, 0, 0, 0, 0, 0 }, ringNext(0, size));
+    try transport.sendRing(.{ close_op, 0, 0, 0, 0, 0, 0, 0 }, ringNext(0, size));
     const ack = try transport.recvRing(ringPrev(0, size));
-    if (ack[0] != OP_PIPE_ACK or ack[1] != OP_PIPE_END) return error.DistBadMessage;
+    if (ack[0] != OP_PIPE_ACK or ack[1] != close_op) return error.DistBadMessage;
+    if (close_op == OP_PIPE_ABORT) peer_pos.* = 0;
 }
 
-/// Aborts an active pipelined prefill session: drains any returning tensors so rank `size - 1` cannot block
-/// in `sendPayload`, sends `OP_PIPE_ABORT` around the ring, and awaits `OP_PIPE_ACK` before clearing `peer_pos`.
-fn pipeHostAbort(comptime Payload: type, session: *PipeSession, peer_pos: *usize, size: u32, transport: anytype) !void {
-    if (!session.started) return;
-    while (session.pending_len > 0) {
-        const p = try pipeHostDrainOne(Payload, session, size, transport);
-        transport.freePayload(p);
-    }
-    try transport.sendRing(.{ OP_PIPE_ABORT, 0, 0, 0, 0, 0, 0, 0 }, ringNext(0, size));
-    const ack = try transport.recvRing(ringPrev(0, size));
-    if (ack[0] != OP_PIPE_ACK or ack[1] != OP_PIPE_ABORT) return error.DistBadMessage;
-    peer_pos.* = 0;
+/// Hard local upper bounds enforced by workers before allocating a pipelined prefill receive buffer.
+pub const PIPE_MAX_CHUNK_ROWS: u32 = 65_536;
+pub const PIPE_MAX_CHUNK_BYTES: u64 = 512 * 1024 * 1024;
+const PIPE_DEFAULT_MAX_CONTEXT: usize = 1024 * 1024;
+
+pub const PipeChunkLimits = struct {
+    max_rows: u32 = PIPE_MAX_CHUNK_ROWS,
+    max_context: usize = PIPE_DEFAULT_MAX_CONTEXT,
+    max_bytes: u64 = PIPE_MAX_CHUNK_BYTES,
+    expected_hidden: c_int = 0,
+};
+
+fn pipeDtypeBytes(dtype: mlx.mlx_dtype) u64 {
+    return switch (dtype) {
+        .bool_, .uint8, .int8 => 1,
+        .uint16, .int16, .float16, .bfloat16 => 2,
+        .uint32, .int32, .float32 => 4,
+        .uint64, .int64, .float64, .complex64 => 8,
+    };
+}
+
+fn workerPipeLimits(config: *const model_mod.ModelConfig, expected_hidden: c_int) PipeChunkLimits {
+    return .{
+        .max_rows = PIPE_MAX_CHUNK_ROWS,
+        .max_context = if (config.max_position_embeddings > 0) @intCast(config.max_position_embeddings) else PIPE_DEFAULT_MAX_CONTEXT,
+        .max_bytes = PIPE_MAX_CHUNK_BYTES,
+        .expected_hidden = expected_hidden,
+    };
+}
+
+/// Validates an incoming `OP_PIPE_CHUNK` against local row, remaining-context, and checked byte limits
+/// before any receive buffer is allocated on the worker.
+pub fn validatePipeChunk(
+    batch: c_int,
+    rows_i32: i32,
+    hidden: c_int,
+    dtype: mlx.mlx_dtype,
+    offset: usize,
+    flags: i32,
+    limits: PipeChunkLimits,
+) !u32 {
+    if (batch != 1 or rows_i32 <= 0 or hidden <= 0) return error.DistBadMessage;
+    if ((flags & ~PIPE_CHUNK_RETURN) != 0) return error.DistBadMessage;
+    if (limits.expected_hidden > 0 and hidden != limits.expected_hidden) return error.DistBadMessage;
+    const rows: u32 = @intCast(rows_i32);
+    if (rows > limits.max_rows) return error.DistBadMessage;
+    const end_offset = std.math.add(usize, offset, rows) catch return error.DistBadMessage;
+    if (end_offset > limits.max_context) return error.DistBadMessage;
+    const elem_bytes = pipeDtypeBytes(dtype);
+    const elems_br = std.math.mul(u64, @as(u64, @intCast(batch)), rows) catch return error.DistBadMessage;
+    const elems = std.math.mul(u64, elems_br, @as(u64, @intCast(hidden))) catch return error.DistBadMessage;
+    const total_bytes = std.math.mul(u64, elems, elem_bytes) catch return error.DistBadMessage;
+    if (total_bytes == 0 or total_bytes > limits.max_bytes) return error.DistBadMessage;
+    return rows;
 }
 
 /// Worker-side FIFO rendezvous loop shared by `servePluginPipeline`, `servePlan`, and ring unit tests:
@@ -1587,10 +1590,13 @@ fn pipeWorkerLoop(
     hidden: c_int,
     dtype: mlx.mlx_dtype,
     start_offset: usize,
+    limits: PipeChunkLimits,
     transport: anytype,
     stage: anytype,
 ) !u64 {
-    if (batch <= 0 or hidden <= 0 or rank == 0 or rank >= size) return error.DistBadMessage;
+    if (batch != 1 or hidden <= 0 or rank == 0 or rank >= size) return error.DistBadMessage;
+    if (limits.expected_hidden > 0 and hidden != limits.expected_hidden) return error.DistBadMessage;
+    if (start_offset > limits.max_context) return error.DistBadMessage;
     try stage.begin(start_offset);
     const prev = ringPrev(rank, size);
     const next = ringNext(rank, size);
@@ -1599,9 +1605,9 @@ fn pipeWorkerLoop(
         const cmd = try transport.recvRing(prev);
         switch (cmd[0]) {
             OP_PIPE_CHUNK => {
-                if (cmd[1] <= 0 or cmd[2] < 0 or cmd[3] < 0) return error.DistBadMessage;
-                const rows: u32 = @intCast(cmd[1]);
+                if (cmd[2] < 0 or cmd[3] < 0) return error.DistBadMessage;
                 const offset: usize = @as(usize, @intCast(cmd[2])) | (@as(usize, @intCast(cmd[3])) << 31);
+                const rows = try validatePipeChunk(batch, cmd[1], hidden, dtype, offset, cmd[4], limits);
                 if (offset != stage.offset()) {
                     log.err("[dist] worker rank {d}: pipelined chunk at {d} but holds {d} tokens\n", .{ rank, offset, stage.offset() });
                     return error.DistPeerDiverged;
@@ -1620,20 +1626,12 @@ fn pipeWorkerLoop(
                 stage.afterChunk(rows);
                 chunks += 1;
             },
-            OP_PIPE_END => {
+            OP_PIPE_END, OP_PIPE_ABORT => {
+                if (cmd[0] == OP_PIPE_ABORT) try stage.dropSlot();
                 if (rank + 1 < size) {
                     try transport.sendRing(cmd, next);
                 } else {
-                    try transport.sendRing(.{ OP_PIPE_ACK, OP_PIPE_END, 0, 0, 0, 0, 0, 0 }, 0);
-                }
-                break;
-            },
-            OP_PIPE_ABORT => {
-                try stage.dropSlot();
-                if (rank + 1 < size) {
-                    try transport.sendRing(cmd, next);
-                } else {
-                    try transport.sendRing(.{ OP_PIPE_ACK, OP_PIPE_ABORT, 0, 0, 0, 0, 0, 0 }, 0);
+                    try transport.sendRing(.{ OP_PIPE_ACK, cmd[0], 0, 0, 0, 0, 0, 0 }, 0);
                 }
                 break;
             },
@@ -3118,9 +3116,11 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
                 if (m[1] * m[2] > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: forward {d}: {d}x{d} rows, now at {d} tokens\n", .{ link.rank, forwards, m[1], m[2], xfm.off });
             },
             OP_PIPE_PREFILL => {
-                if (m[1] <= 0 or m[2] <= 0 or m[4] < 0 or m[5] < 0) return error.DistBadMessage;
+                if (m[1] != 1 or m[2] <= 0 or m[4] < 0 or m[5] < 0) return error.DistBadMessage;
                 const dtype = std.enums.fromInt(mlx.mlx_dtype, m[3]) orelse return error.DistBadMessage;
                 const start_offset: usize = @as(usize, @intCast(m[4])) | (@as(usize, @intCast(m[5])) << 31);
+                const expected_hidden = std.math.cast(c_int, @as(u64, config.hidden_size) * @max(config.hc_count, 1)) orelse return error.DistBadMessage;
+                const limits = workerPipeLimits(&config, expected_hidden);
                 const Qwen4Stage = struct {
                     xfm: *Loaded,
                     ctx: *ForwardCtx,
@@ -3168,7 +3168,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
                 };
                 var stage: Qwen4Stage = .{ .xfm = &xfm, .ctx = &ctx, .dtype = dtype };
                 const transport: LinkPipeTransport = .{ .link = link };
-                const chunks = try pipeWorkerLoop(link.rank, link.size, m[1], m[2], dtype, start_offset, transport, &stage);
+                const chunks = try pipeWorkerLoop(link.rank, link.size, m[1], m[2], dtype, start_offset, limits, transport, &stage);
                 forwards += chunks;
                 log.info("[dist] worker rank {d}: pipelined prefill finished ({d} chunks, now at {d} tokens)\n", .{ link.rank, chunks, xfm.off });
             },
@@ -3409,8 +3409,10 @@ fn servePluginPipeline(io: std.Io, allocator: std.mem.Allocator, link: *const Li
                     .dtype = dtype,
                     .stream = s,
                 };
+                const expected_hidden = std.math.cast(c_int, config.hidden_size) orelse return error.DistBadMessage;
+                const limits = workerPipeLimits(config, expected_hidden);
                 const transport: LinkPipeTransport = .{ .link = link };
-                const chunks = try pipeWorkerLoop(link.rank, link.size, m[1], m[2], dtype, start_offset, transport, &stage);
+                const chunks = try pipeWorkerLoop(link.rank, link.size, m[1], m[2], dtype, start_offset, limits, transport, &stage);
                 forwards += chunks;
                 log.info("[dist] worker rank {d}: pipelined prefill finished ({d} chunks, now at {d} tokens)\n", .{ link.rank, chunks, off });
             },
@@ -5209,7 +5211,6 @@ const MockPipePayload = struct {
     evaluated: bool = false,
     /// Deterministic running hash/value transformed by each stage's layers and KV state.
     acc: u64,
-    first_offset: usize,
 };
 
 /// Multi-rank in-memory JACCL ring simulator backed by strict buffer-0 rendezvous channels.
@@ -5333,7 +5334,6 @@ const MockWorkerState = struct {
                     .dtype = h_in.dtype,
                     .evaluated = true,
                     .acc = mockStageTransform(h_in.acc, &st.w.kv_state, st.w.rank, off_now, rows),
-                    .first_offset = h_in.first_offset,
                 };
                 return out;
             }
@@ -5355,7 +5355,7 @@ const MockWorkerState = struct {
                     const dtype = std.enums.fromInt(mlx.mlx_dtype, m[3]) orelse return error.DistBadMessage;
                     const start_off: usize = @as(usize, @intCast(m[4])) | (@as(usize, @intCast(m[5])) << 31);
                     var st: Stage = .{ .w = self };
-                    _ = try pipeWorkerLoop(self.rank, self.ring.size, m[1], m[2], dtype, start_off, ep, &st);
+                    _ = try pipeWorkerLoop(self.rank, self.ring.size, m[1], m[2], dtype, start_off, .{}, ep, &st);
                     _ = self.sessions.fetchAdd(1, .acq_rel);
                 },
                 OP_FORWARD => {
@@ -5376,7 +5376,6 @@ const MockWorkerState = struct {
                         .dtype = h_in.dtype,
                         .evaluated = true,
                         .acc = mockStageTransform(h_in.acc, &self.kv_state, self.rank, off0, rows),
-                        .first_offset = h_in.first_offset,
                     };
                     self.off += rows;
                     try ep.sendPayload(&out, ringNext(self.rank, self.ring.size));
@@ -5432,9 +5431,8 @@ test "dist N-rank pipeline: FIFO rendezvous prefill matches synchronous hops acr
                     .hidden = 64,
                     .dtype = .bfloat16,
                     .acc = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + rows),
-                    .first_offset = offset,
                 };
-                try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &p, .{ 1, @intCast(rows), 64 }, .bfloat16, offset, false);
+                try pipeHostSubmit(&session, &peer_pos, &exchanges, size, host, &p, .{ 1, @intCast(rows), 64 }, .bfloat16, offset, false);
                 offset += rows;
             }
             // Final logits span inside the same pipeline session with PIPE_CHUNK_RETURN.
@@ -5443,13 +5441,12 @@ test "dist N-rank pipeline: FIFO rendezvous prefill matches synchronous hops acr
                 .hidden = 64,
                 .dtype = .bfloat16,
                 .acc = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + 1),
-                .first_offset = offset,
             };
-            try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &final_p, .{ 1, 1, 64 }, .bfloat16, offset, true);
-            const got_final = try pipeHostDrainOne(*MockPipePayload, &session, size, host);
+            try pipeHostSubmit(&session, &peer_pos, &exchanges, size, host, &final_p, .{ 1, 1, 64 }, .bfloat16, offset, true);
+            const got_final = try host.recvPayload(.{ 1, 1, 64 }, .bfloat16, ringPrev(0, size));
             defer host.freePayload(got_final);
             try std.testing.expectEqual(want.final_acc, got_final.acc);
-            try pipeHostEnd(*MockPipePayload, &session, size, host);
+            try pipeHostClose(&session, &peer_pos, size, OP_PIPE_END, host);
             offset += 1;
             try std.testing.expectEqual(offset, peer_pos);
             try std.testing.expectEqual(@as(u64, chunks.len + 1), exchanges);
@@ -5463,7 +5460,6 @@ test "dist N-rank pipeline: FIFO rendezvous prefill matches synchronous hops acr
                 .dtype = .bfloat16,
                 .evaluated = true,
                 .acc = 0xfeedfacecafebeef ^ offset,
-                .first_offset = offset,
             };
             try host.sendPayload(&dec_p, ringNext(0, size));
             const got_dec = try host.recvPayload(.{ 1, 1, 64 }, .bfloat16, ringPrev(0, size));
@@ -5481,9 +5477,9 @@ test "dist N-rank pipeline: FIFO rendezvous prefill matches synchronous hops acr
     }
 }
 
-test "dist N-rank pipeline: bounded N-1 returning window preserves FIFO order and overlaps stages concurrently" {
+test "dist N-rank pipeline: cache-only micro-chunks overlap stages concurrently and match synchronous parity" {
     for ([_]u32{ 2, 4 }) |size| {
-        var ring: MockPipeRing = .{ .size = size, .stage_delay_ms = 4 };
+        var ring: MockPipeRing = .{ .size = size, .stage_delay_ms = 5 };
         var workers: [max_ranks]MockWorkerState = undefined;
         var threads: [max_ranks]std.Thread = undefined;
         for (1..size) |r| {
@@ -5493,51 +5489,40 @@ test "dist N-rank pipeline: bounded N-1 returning window preserves FIFO order an
         const host = ring.endpoint(0);
 
         const chunks = [_]u32{ 4, 3, 5, 2, 4, 6, 3, 2 };
-        var want_accs: [chunks.len]u64 = undefined;
-        var ref_kvs: [max_ranks]u64 = @splat(0);
-        var ref_off: usize = 0;
-        for (chunks, 0..) |rows, idx| {
-            var acc: u64 = 0xabcdef0123456789 ^ (@as(u64, idx) *% 17 + rows);
-            for (1..size) |r| acc = mockStageTransform(acc, &ref_kvs[r], @intCast(r), ref_off, rows);
-            want_accs[idx] = acc;
-            ref_off += rows;
-        }
+        const want = syncReferenceTransform(size, &chunks, 1);
 
         var session: PipeSession = .{};
         var peer_pos: usize = 0;
         var exchanges: u64 = 0;
         var offset: usize = 0;
-        var drained: usize = 0;
-        for (chunks, 0..) |rows, idx| {
-            // Rank 0 overlaps its own compute with workers before draining the oldest returning chunk.
+        for (chunks) |rows| {
+            // Rank 0 computes its local stage while downstream ranks process earlier cache-only micro-chunks.
             ring.noteComputeEnter();
             crt.sleepMs(ring.stage_delay_ms);
             ring.noteComputeExit();
 
-            if (session.pending_len >= size - 1) {
-                const got = try pipeHostDrainOne(*MockPipePayload, &session, size, host);
-                defer host.freePayload(got);
-                try std.testing.expectEqual(want_accs[drained], got.acc);
-                drained += 1;
-            }
             var p: MockPipePayload = .{
                 .rows = @intCast(rows),
                 .hidden = 32,
                 .dtype = .bfloat16,
-                .acc = 0xabcdef0123456789 ^ (@as(u64, idx) *% 17 + rows),
-                .first_offset = offset,
+                .acc = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + rows),
             };
-            try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &p, .{ 1, @intCast(rows), 32 }, .bfloat16, offset, true);
+            try pipeHostSubmit(&session, &peer_pos, &exchanges, size, host, &p, .{ 1, @intCast(rows), 32 }, .bfloat16, offset, false);
             offset += rows;
         }
-        while (session.pending_len > 0) {
-            const got = try pipeHostDrainOne(*MockPipePayload, &session, size, host);
-            defer host.freePayload(got);
-            try std.testing.expectEqual(want_accs[drained], got.acc);
-            drained += 1;
-        }
-        try std.testing.expectEqual(chunks.len, drained);
-        try pipeHostEnd(*MockPipePayload, &session, size, host);
+        var final_p: MockPipePayload = .{
+            .rows = 1,
+            .hidden = 32,
+            .dtype = .bfloat16,
+            .acc = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + 1),
+        };
+        try pipeHostSubmit(&session, &peer_pos, &exchanges, size, host, &final_p, .{ 1, 1, 32 }, .bfloat16, offset, true);
+        const got_final = try host.recvPayload(.{ 1, 1, 32 }, .bfloat16, ringPrev(0, size));
+        defer host.freePayload(got_final);
+        try std.testing.expectEqual(want.final_acc, got_final.acc);
+        try pipeHostClose(&session, &peer_pos, size, OP_PIPE_END, host);
+        try std.testing.expectEqual(offset + 1, peer_pos);
+        try std.testing.expectEqual(@as(u64, chunks.len + 1), exchanges);
 
         for (1..size) |k| try host.sendControl(.{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, @intCast(k));
         for (1..size) |r| {
@@ -5566,23 +5551,18 @@ test "dist N-rank pipeline: in-band OP_PIPE_ABORT drops partial state on every r
             var session: PipeSession = .{};
             var peer_pos: usize = 0;
             const before = ring.control_sent.load(.acquire);
-            try pipeHostAbort(*MockPipePayload, &session, &peer_pos, size, host);
+            try pipeHostClose(&session, &peer_pos, size, OP_PIPE_ABORT, host);
             try std.testing.expectEqual(before, ring.control_sent.load(.acquire));
         }
 
-        // 2. Abort mid-prefill with cache-only chunks saturating all N stages.
+        // 2. Abort after 1 cache-only chunk (before all stages fill).
         {
             var session: PipeSession = .{};
             var peer_pos: usize = 0;
             var exchanges: u64 = 0;
-            var offset: usize = 0;
-            for (0..size + 1) |k| {
-                const rows: u32 = 3;
-                var p: MockPipePayload = .{ .rows = 3, .hidden = 64, .dtype = .bfloat16, .acc = 0x5555 ^ k, .first_offset = offset };
-                try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &p, .{ 1, 3, 64 }, .bfloat16, offset, false);
-                offset += rows;
-            }
-            try pipeHostAbort(*MockPipePayload, &session, &peer_pos, size, host);
+            var p: MockPipePayload = .{ .rows = 2, .hidden = 64, .dtype = .bfloat16, .acc = 0x4444 };
+            try pipeHostSubmit(&session, &peer_pos, &exchanges, size, host, &p, .{ 1, 2, 64 }, .bfloat16, 0, false);
+            try pipeHostClose(&session, &peer_pos, size, OP_PIPE_ABORT, host);
             try std.testing.expectEqual(@as(usize, 0), peer_pos);
             for (1..size) |r| {
                 try std.testing.expectEqual(@as(usize, 0), workers[r].off);
@@ -5591,28 +5571,28 @@ test "dist N-rank pipeline: in-band OP_PIPE_ABORT drops partial state on every r
             }
         }
 
-        // 3. Abort mid-prefill while N-1 returning chunks are in flight (must drain before OP_PIPE_ABORT).
+        // 3. Abort mid-prefill with cache-only chunks saturating all N stages.
         {
             var session: PipeSession = .{};
             var peer_pos: usize = 0;
             var exchanges: u64 = 0;
             var offset: usize = 0;
-            for (0..size - 1) |k| {
-                var p: MockPipePayload = .{ .rows = 2, .hidden = 64, .dtype = .bfloat16, .acc = 0x7777 ^ k, .first_offset = offset };
-                try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &p, .{ 1, 2, 64 }, .bfloat16, offset, true);
-                offset += 2;
+            for (0..size + 1) |k| {
+                const rows: u32 = 3;
+                var p: MockPipePayload = .{ .rows = 3, .hidden = 64, .dtype = .bfloat16, .acc = 0x5555 ^ k };
+                try pipeHostSubmit(&session, &peer_pos, &exchanges, size, host, &p, .{ 1, 3, 64 }, .bfloat16, offset, false);
+                offset += rows;
             }
-            try std.testing.expectEqual(@as(usize, size - 1), session.pending_len);
-            try pipeHostAbort(*MockPipePayload, &session, &peer_pos, size, host);
+            try pipeHostClose(&session, &peer_pos, size, OP_PIPE_ABORT, host);
             try std.testing.expectEqual(@as(usize, 0), peer_pos);
-            try std.testing.expectEqual(@as(usize, 0), session.pending_len);
             for (1..size) |r| {
                 try std.testing.expectEqual(@as(usize, 0), workers[r].off);
+                try std.testing.expectEqual(@as(u64, 0), workers[r].kv_state);
                 try std.testing.expectEqual(@as(u32, 2), workers[r].drop_count.load(.acquire));
             }
         }
 
-        // 4. Subsequent full pipelined request succeeds cleanly with exact output parity.
+        // 4. Subsequent full pipelined request and follow-up synchronous decode succeed cleanly with exact parity.
         {
             const chunks = [_]u32{ 4, 5, 3 };
             const want = syncReferenceTransform(size, &chunks, 1);
@@ -5626,9 +5606,8 @@ test "dist N-rank pipeline: in-band OP_PIPE_ABORT drops partial state on every r
                     .hidden = 64,
                     .dtype = .bfloat16,
                     .acc = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + rows),
-                    .first_offset = offset,
                 };
-                try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &p, .{ 1, @intCast(rows), 64 }, .bfloat16, offset, false);
+                try pipeHostSubmit(&session, &peer_pos, &exchanges, size, host, &p, .{ 1, @intCast(rows), 64 }, .bfloat16, offset, false);
                 offset += rows;
             }
             var final_p: MockPipePayload = .{
@@ -5636,13 +5615,27 @@ test "dist N-rank pipeline: in-band OP_PIPE_ABORT drops partial state on every r
                 .hidden = 64,
                 .dtype = .bfloat16,
                 .acc = 0x123456789abcdef0 ^ (@as(u64, offset) *% 31 + 1),
-                .first_offset = offset,
             };
-            try pipeHostSubmit(*MockPipePayload, &session, &peer_pos, &exchanges, size, host, &final_p, .{ 1, 1, 64 }, .bfloat16, offset, true);
-            const got = try pipeHostDrainOne(*MockPipePayload, &session, size, host);
+            try pipeHostSubmit(&session, &peer_pos, &exchanges, size, host, &final_p, .{ 1, 1, 64 }, .bfloat16, offset, true);
+            const got = try host.recvPayload(.{ 1, 1, 64 }, .bfloat16, ringPrev(0, size));
             defer host.freePayload(got);
             try std.testing.expectEqual(want.final_acc, got.acc);
-            try pipeHostEnd(*MockPipePayload, &session, size, host);
+            try pipeHostClose(&session, &peer_pos, size, OP_PIPE_END, host);
+            offset += 1;
+
+            const dec_hdr: Msg = .{ OP_FORWARD, 1, 1, @intCast(offset & 0x7fffffff), @intCast(offset >> 31), 64, @backingInt(mlx.mlx_dtype.bfloat16), 0 };
+            for (1..size) |k| try host.sendControl(dec_hdr, @intCast(k));
+            var dec_p: MockPipePayload = .{
+                .rows = 1,
+                .hidden = 64,
+                .dtype = .bfloat16,
+                .evaluated = true,
+                .acc = 0xfeedfacecafebeef ^ offset,
+            };
+            try host.sendPayload(&dec_p, ringNext(0, size));
+            const got_dec = try host.recvPayload(.{ 1, 1, 64 }, .bfloat16, ringPrev(0, size));
+            defer host.freePayload(got_dec);
+            try std.testing.expectEqual(want.decode_acc, got_dec.acc);
         }
 
         for (1..size) |k| try host.sendControl(.{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, @intCast(k));
@@ -5784,4 +5777,103 @@ test "dist N-rank: chooseBalancedSplits balances rank-0 overhead, unequal layer 
     try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(8, 0, &.{ 100, 100 }, null, .{ .rank0_overhead = -1.0 }, &buf));
     try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(8, 0, &.{ 100, 100 }, null, .{ .layer_weights = &.{ 1.0, 1.0 } }, &buf));
     try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(2, 0, &.{ 100, 100 }, null, .{ .layer_weights = &.{ 1.0, 0.0 } }, &buf));
+}
+
+test "dist N-rank pipeline: pipeWorkerLoop rejects oversized rows, context overrun, byte overflow, and bad hidden before recvPayload" {
+    const RejectTransport = struct {
+        cmd: Msg,
+        recv_payload_calls: u32 = 0,
+        send_calls: u32 = 0,
+
+        fn recvRing(self: *@This(), _: u32) !Msg {
+            return self.cmd;
+        }
+        fn sendRing(self: *@This(), _: Msg, _: u32) !void {
+            self.send_calls += 1;
+        }
+        fn recvPayload(self: *@This(), _: [3]c_int, _: mlx.mlx_dtype, _: u32) !u8 {
+            self.recv_payload_calls += 1;
+            return 0;
+        }
+        fn sendPayload(self: *@This(), _: u8, _: u32) !void {
+            self.send_calls += 1;
+        }
+        fn freePayload(_: *@This(), _: u8) void {}
+    };
+    const NoopStage = struct {
+        off: usize = 0,
+        forward_calls: u32 = 0,
+
+        fn begin(self: *@This(), off0: usize) !void {
+            self.off = off0;
+        }
+        fn offset(self: *const @This()) usize {
+            return self.off;
+        }
+        fn forward(self: *@This(), _: u8, _: usize, _: u32) !u8 {
+            self.forward_calls += 1;
+            return 0;
+        }
+        fn afterChunk(self: *@This(), rows: u32) void {
+            self.off += rows;
+        }
+        fn dropSlot(self: *@This()) !void {
+            self.off = 0;
+        }
+    };
+
+    const limits: PipeChunkLimits = .{
+        .max_rows = 16,
+        .max_context = 32,
+        .max_bytes = 1024,
+        .expected_hidden = 64,
+    };
+
+    const Case = struct {
+        batch: c_int = 1,
+        hidden: c_int = 64,
+        dtype: mlx.mlx_dtype = .bfloat16,
+        start_off: usize = 0,
+        cmd: Msg,
+    };
+    const cases = [_]Case{
+        // Exceeds local max_rows (17 > 16) at valid current offset 0.
+        .{ .cmd = .{ OP_PIPE_CHUNK, 17, 0, 0, 0, 0, 0, 0 } },
+        // Exceeds remaining context (offset 24 + rows 10 = 34 > max_context 32).
+        .{ .start_off = 24, .cmd = .{ OP_PIPE_CHUNK, 10, 24, 0, 0, 0, 0, 0 } },
+        // Exceeds checked byte budget (1 * 12 * 64 * 2 = 1536 > 1024) even though rows <= max_rows and offset+rows <= max_context.
+        .{ .cmd = .{ OP_PIPE_CHUNK, 12, 0, 0, 0, 0, 0, 0 } },
+        // Unknown flag bits in cmd[4].
+        .{ .cmd = .{ OP_PIPE_CHUNK, 2, 0, 0, 0x10, 0, 0, 0 } },
+        // Hidden dim mismatch against local model expectation.
+        .{ .hidden = 128, .cmd = .{ OP_PIPE_CHUNK, 2, 0, 0, 0, 0, 0, 0 } },
+        // Start offset already past max_context.
+        .{ .start_off = 33, .cmd = .{ OP_PIPE_CHUNK, 1, 33, 0, 0, 0, 0, 0 } },
+        // Non-unit batch refused on single-slot v1 pipeline.
+        .{ .batch = 2, .cmd = .{ OP_PIPE_CHUNK, 2, 0, 0, 0, 0, 0, 0 } },
+    };
+
+    for (cases) |tc| {
+        var tr: RejectTransport = .{ .cmd = tc.cmd };
+        var st: NoopStage = .{};
+        try std.testing.expectError(
+            error.DistBadMessage,
+            pipeWorkerLoop(1, 4, tc.batch, tc.hidden, tc.dtype, tc.start_off, limits, &tr, &st),
+        );
+        try std.testing.expectEqual(@as(u32, 0), tr.recv_payload_calls);
+        try std.testing.expectEqual(@as(u32, 0), tr.send_calls);
+        try std.testing.expectEqual(@as(u32, 0), st.forward_calls);
+    }
+
+    // Checked arithmetic rejects huge byte counts and usize offset+rows overflow before any allocation.
+    try std.testing.expectError(error.DistBadMessage, validatePipeChunk(1, std.math.maxInt(i32), std.math.maxInt(c_int), .float64, 0, 0, .{
+        .max_rows = std.math.maxInt(u32),
+        .max_context = std.math.maxInt(usize),
+        .max_bytes = 512 * 1024 * 1024,
+    }));
+    try std.testing.expectError(error.DistBadMessage, validatePipeChunk(1, 8, 64, .bfloat16, std.math.maxInt(usize) - 2, 0, .{
+        .max_rows = 16,
+        .max_context = std.math.maxInt(usize),
+        .max_bytes = 512 * 1024 * 1024,
+    }));
 }

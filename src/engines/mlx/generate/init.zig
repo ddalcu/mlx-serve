@@ -80,6 +80,28 @@ pub fn pipelinePrefillEligible(has_pipe_peer: bool, prompt_logprobs: bool, mtp_a
     return has_pipe_peer and !prompt_logprobs and !mtp_active and loop_end > 0;
 }
 
+/// Closes an active pipelined prefill session after `raw_logits` has been produced, releasing `raw_logits`
+/// (and `captured_hidden` if present) if `endPrefillPipeline` fails (e.g. rejected `OP_PIPE_ACK`).
+fn finishPipelinePrefill(
+    raw_logits: *mlx.mlx_array,
+    captured_hidden: *mlx.mlx_array,
+    has_captured_hidden: *bool,
+    closer: anytype,
+) !void {
+    closer.endPrefillPipeline() catch |err| {
+        if (raw_logits.ctx != null) {
+            _ = mlx.mlx_array_free(raw_logits.*);
+            raw_logits.* = .{ .ctx = null };
+        }
+        if (has_captured_hidden.* and captured_hidden.ctx != null) {
+            _ = mlx.mlx_array_free(captured_hidden.*);
+            captured_hidden.* = .{ .ctx = null };
+            has_captured_hidden.* = false;
+        }
+        return err;
+    };
+}
+
 /// The most rows a spec round's verify writes past its last accepted token: an MTP chain at its deepest, or a DFlash
 /// block.
 pub const verify_rows_max: usize = @max(mtp_group_planner.MAX_DEPTH + 1, dflash_policy.MAX_ROWS);
@@ -423,10 +445,7 @@ pub fn initWithOptions(
         .width_max = @intCast(PREFILL_CHUNK),
     };
     var pipe_session_open = false;
-    errdefer if (pipe_session_open) {
-        pipe_peer.?.abortPrefillPipeline();
-        pipe_session_open = false;
-    };
+    errdefer if (pipe_session_open) pipe_peer.?.abortPrefillPipeline();
 
     if (final_start > 0) {
         const prefix_len = prompt_ids.len - 1;
@@ -927,7 +946,7 @@ pub fn initWithOptions(
             pipe_peer.?.pipeReturnNext();
         }
     }
-    const raw_logits = if (tail_mtp_capture) blk: {
+    var raw_logits = if (tail_mtp_capture) blk: {
         has_captured_hidden = true;
         break :blk try xfm.forwardWithCaptureAll(&ctx, last_input, &captured_hidden, &tail_hidden_all);
     } else if (need_capture) blk: {
@@ -936,7 +955,7 @@ pub fn initWithOptions(
     } else try xfm.forwardWith(&ctx, last_input);
     if (pipe_session_open) {
         pipe_session_open = false;
-        try pipe_peer.?.endPrefillPipeline();
+        try finishPipelinePrefill(&raw_logits, &captured_hidden, &has_captured_hidden, pipe_peer.?);
     }
     if (folded_at > 0 and want_ssm_cp and prompt_cps.next == 0)
         log.warn("[prefill] {s} filed no checkpoint at {d}: the next turn re-forwards past it\n", .{ xfm.config.model_type, fold_spans[0] });
@@ -1465,4 +1484,43 @@ test "initWithOptions: pipeline prefill eligibility, peer detection, and clean c
     try testing.expect(fake_peer.pipe == null);
     try testing.expectEqual(@as(usize, 0), sink.forwarded);
     try testing.expectEqual(@as(u32, 0), interleave_calls);
+}
+
+test "initWithOptions: finishPipelinePrefill frees raw_logits and captured_hidden when close fails" {
+    const FakeCloser = struct {
+        fail: bool,
+        calls: u32 = 0,
+        fn endPrefillPipeline(self: *@This()) !void {
+            self.calls += 1;
+            if (self.fail) return error.DistBadMessage;
+        }
+    };
+
+    // Failed close (e.g. rejected OP_PIPE_ACK) releases both arrays and clears their handles.
+    {
+        var raw_logits = mlx.mlx_array_new_float(1.0);
+        var captured = mlx.mlx_array_new_float(2.0);
+        var has_cap = true;
+        var closer: FakeCloser = .{ .fail = true };
+        try testing.expectError(error.DistBadMessage, finishPipelinePrefill(&raw_logits, &captured, &has_cap, &closer));
+        try testing.expectEqual(@as(u32, 1), closer.calls);
+        try testing.expect(raw_logits.ctx == null);
+        try testing.expect(captured.ctx == null);
+        try testing.expect(!has_cap);
+    }
+
+    // Successful close leaves ownership intact for downstream slicing/sampling.
+    {
+        var raw_logits = mlx.mlx_array_new_float(3.0);
+        defer _ = mlx.mlx_array_free(raw_logits);
+        var captured = mlx.mlx_array_new_float(4.0);
+        defer _ = mlx.mlx_array_free(captured);
+        var has_cap = true;
+        var closer: FakeCloser = .{ .fail = false };
+        try finishPipelinePrefill(&raw_logits, &captured, &has_cap, &closer);
+        try testing.expectEqual(@as(u32, 1), closer.calls);
+        try testing.expect(raw_logits.ctx != null);
+        try testing.expect(captured.ctx != null);
+        try testing.expect(has_cap);
+    }
 }
