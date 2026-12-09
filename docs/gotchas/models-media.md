@@ -234,11 +234,14 @@ Defect: every image sent to a model an outside plugin served (an Inkling 2 pack 
 own: `prepare` on the connection thread, its pixels as host bytes only (an array was refused as an undecodable image),
 a budget of 0, a tower read as `[1, rows, hidden]` only, and the host's own placeholder run. An in-tree plugin's ran on
 the inference thread with an array, the engine's pixel budget, a 2-D or 3-D tower and its own run. Code copied from an
-in-tree plugin compiled and failed only at serve; the same class was fixed plugin by plugin twice before. Fix: one
-contract. Every plugin with media hooks takes the in-tree path (`applyMedia`, `PluginMedia`), whichever process loaded
-it and whichever config it asked for; `PluginMedia.encode` takes either carrier `MediaItem` declares and releases it
-once; the outside-only path is gone. Guard: `plugin media: pixels as an array or as host bytes reach the tower the
-same; ...`, `outside model plugin with media hooks takes the in-tree media path, asked or not`.
+in-tree plugin compiled and failed only at serve; the same class was fixed plugin by plugin twice before. The in-tree
+side was broken too: DeepSeek-V4.1's `prepare` returns host bytes, which `PluginMedia.encode` never read, so its tower
+got no pixels on every image and the bytes leaked. Fix: one contract. Every plugin with media hooks takes the in-tree
+path (`applyMedia`, `PluginMedia`), whichever process loaded it and whichever config it asked for;
+`PluginMedia.encode` takes either carrier `MediaItem` declares and releases it once; the outside-only path is gone.
+Guard: `plugin media: pixels as an array or as host bytes reach the tower the same; ...`, `deepseek_v41 media: an
+image's host-byte pixels reach the tower through PluginMedia, ...`, `outside model plugin with media hooks takes the
+in-tree media path, asked or not`.
 
 ### Transparent images reached Inkling 2 on white, and a WebP's alpha was dropped
 Defect: the host composited a transparent PNG onto white for every model, while Inkling 2's reference (mlx-lm's
