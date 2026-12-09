@@ -44,6 +44,7 @@ const qsaPrefillGatherMinKv = qsa_gather.qsaPrefillGatherMinKv;
 const qsaMaskFromBlocks = @import("../../../sdk/blocks/attention/sparse_block/mask.zig").qsaMaskFromBlocks;
 const headPlaceVisibility = @import("head_place.zig").headPlaceVisibility;
 const HeadPlace = @import("../mtp.zig").HeadPlace;
+const MTP_MAX_DEPTH = @import("../../../sdk/spec/mtp/mtp.zig").MAX_DEPTH;
 const qsaMaskArm = @import("../../../sdk/blocks/attention/sparse_block/mask.zig").qsaMaskArm;
 const qsaScoreSheetBudget = @import("../../../sdk/blocks/attention/sparse_block/score.zig").qsaScoreSheetBudget;
 const qsaSelectKernelEnabled = @import("../../../sdk/blocks/attention/sparse_block/select.zig").qsaSelectKernelEnabled;
@@ -697,7 +698,7 @@ pub fn qsaSlotAttnWithPlace(
     const qsa_ok = blocks.ctx != null and mask.ctx == null and !standin_sdpa;
     if (head_place) |hp| {
         if (qsa_ok and seq_len == 1 and !kv_view.has_quant_triple) {
-            if (try qsa_decode.attendPlaced(s, q_rope, kv_view.k, kv_view.v, blocks, ratio, attn_scale, hp.live_end, hp.dead_end)) |g| {
+            if (try qsa_decode.attendPlaced(s, q_rope, kv_view.k, kv_view.v, blocks, ratio, attn_scale, hp.live_end, hp.dead_end, @intCast(MTP_MAX_DEPTH))) |g| {
                 if (arms_mod.qsa_dec_engaged_bits.take(0)) log.info("[qsa-dec] engaged (kv={d})\n", .{mlx.getShape(kv_view.k)[2]});
                 return qsaSlotGathered(arms, seq_len, g, 2);
             }

@@ -65,6 +65,9 @@ fn splits(kb: usize) usize {
 const Operands = struct {
     hq: usize = 0,
     kv: usize = 0,
+    placed: bool = false,
+    live_end: usize = 0,
+    dead_end: usize = 0,
     q: []f64 = &.{},
     k: []f64 = &.{},
     v: []f64 = &.{},
@@ -91,10 +94,13 @@ const Operands = struct {
     /// Random bf16 operands; under `.nonfinite` head 0's q holds a NaN, one visible key of kv head 1 a +Inf and one
     /// value of kv head 0 a -Inf. `.stress`: q 1 and K 0 (every score exactly 0, every weight 1), V mirrored integers
     /// down each split's 32 keys (big values a split's partial sums carry past fp16 and off bf16's grid).
-    fn fill(o: *Operands, a: std.mem.Allocator, hq: usize, kv: usize, fill_kind: spec.Fill, seed: u64) !void {
+    fn fill(o: *Operands, a: std.mem.Allocator, hq: usize, kv: usize, placed: bool, fill_kind: spec.Fill, seed: u64) !void {
         o.deinit(a);
         o.hq = hq;
         o.kv = kv;
+        o.placed = placed;
+        o.live_end = if (placed) kv - 6 else kv;
+        o.dead_end = if (placed) kv - 2 else kv;
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         o.q = try a.alloc(f64, hq * BD);
@@ -103,7 +109,7 @@ const Operands = struct {
         for (o.q) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
         for (o.k) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
         for (o.v) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
-        const nb = kv / RATIO;
+        const nb = o.live_end / RATIO;
         const pool = try a.alloc(usize, nb);
         defer a.free(pool);
         for (pool, 0..) |*p, i| p.* = i;
@@ -115,17 +121,23 @@ const Operands = struct {
             @memset(o.q, 1);
             @memset(o.k, 0);
             const L = o.visible();
+            var live_js: [CH]usize = undefined;
             for (0..HK) |g| for (0..BD) |d| {
                 var j: usize = 0;
                 while (j < L) : (j += CH) {
-                    const n: usize = if (L - j < CH) L - j else CH;
+                    const hi = @min(j + CH, L);
+                    var n: usize = 0;
+                    for (j..hi) |jj| if (!o.isDead(jj)) {
+                        live_js[n] = jj;
+                        n += 1;
+                    };
                     for (0..n / 2) |i| {
                         // Sixteen of these overflow fp16 together; they and an offset of 32 are on bf16's grid.
                         const big: f64 = @floatFromInt(32 * (128 + rng.uintLessThan(u32, 128)));
-                        o.v[(g * o.cap() + o.pos(j + i)) * BD + d] = big;
-                        o.v[(g * o.cap() + o.pos(j + n / 2 + i)) * BD + d] = -big + @as(f64, if (i % 5 == 0) 32 else 0);
+                        o.v[(g * o.cap() + o.pos(live_js[i])) * BD + d] = big;
+                        o.v[(g * o.cap() + o.pos(live_js[n / 2 + i])) * BD + d] = -big + @as(f64, if (i % 5 == 0) 32 else 0);
                     }
-                    if (n % 2 == 1) o.v[(g * o.cap() + o.pos(j + n - 1)) * BD + d] = 3;
+                    if (n % 2 == 1) o.v[(g * o.cap() + o.pos(live_js[n - 1])) * BD + d] = 3;
                 }
             };
         }
@@ -137,20 +149,30 @@ const Operands = struct {
     }
 
     fn selLen(o: *const Operands) usize {
-        const nb: usize = o.kv / RATIO;
+        const nb: usize = o.live_end / RATIO;
         return (if (nb < KB) nb else KB) * RATIO;
     }
 
-    /// Visible keys: the picks' blocks, then the incomplete tail.
-    fn visible(o: *const Operands) usize {
-        return o.selLen() + (o.kv - o.kv / RATIO * RATIO);
+    fn tailStart(o: *const Operands) usize {
+        return (o.live_end / RATIO) * RATIO;
     }
 
-    /// The cache row of visible key `j`.
+    /// Visible keys: the picks' blocks, then the tail from `tailStart` to `kv`.
+    fn visible(o: *const Operands) usize {
+        return o.selLen() + (o.kv - o.tailStart());
+    }
+
+    /// The cache row of key slot `j`.
     fn pos(o: *const Operands, j: usize) usize {
         const sl = o.selLen();
         if (j < sl) return @as(usize, @intFromFloat(o.picks[j / RATIO])) * RATIO + j % RATIO;
-        return o.kv / RATIO * RATIO + (j - sl);
+        return o.tailStart() + (j - sl);
+    }
+
+    fn isDead(o: *const Operands, j: usize) bool {
+        if (!o.placed or j < o.selLen()) return false;
+        const p = o.pos(j);
+        return p >= o.live_end and p < o.dead_end;
     }
 
     /// q, scl, blocks, K, V and place as `attend` binds them, the caches sliced to kv rows of their capacity.
@@ -160,7 +182,11 @@ const Operands = struct {
         const q = try rig.input(.bfloat16, &.{ 1, @intCast(o.hq), 1, BD }, o.q);
         const scl = try rig.input(.float32, &.{1}, &.{SCALE});
         const blocks = try rig.input(.int32, &.{ 1, 1, KB }, o.picks);
-        const place = try rig.input(.int32, &.{2}, &.{ 0, 0 });
+        const place_vals = [2]f64{
+            if (o.placed) @floatFromInt(o.live_end) else 0,
+            if (o.placed) @floatFromInt(o.dead_end) else 0,
+        };
+        const place = try rig.input(.int32, &.{2}, &place_vals);
         const full = [2]mlx.mlx_array{ try rig.input(.bfloat16, &.{ 1, HK, @intCast(o.cap()), BD }, o.k), try rig.input(.bfloat16, &.{ 1, HK, @intCast(o.cap()), BD }, o.v) };
         for (&o.views, full) |*view, f| {
             view.* = mlx.mlx_array_new();
@@ -182,6 +208,9 @@ const Operands = struct {
 pub const Parts = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &parts_launch,
+    placed: bool = false,
+    /// Planted control: launches `PLACED=0` against the placed reference so gate `.shapes` must fail.
+    control_drop_placed: bool = false,
     ops: Operands = .{},
     shape: Shape = undefined,
     args: [6]mlx.mlx_array = undefined,
@@ -191,15 +220,28 @@ pub const Parts = struct {
         return .{ .rig = metal.Rig.init(a) };
     }
 
+    fn initPlaced(a: std.mem.Allocator) Parts {
+        return .{ .rig = metal.Rig.init(a), .placed = true };
+    }
+
+    fn initPlacedControl(a: std.mem.Allocator) Parts {
+        return .{ .rig = metal.Rig.init(a), .placed = true, .control_drop_placed = true };
+    }
+
+    fn splitCount(self: *const Parts) usize {
+        return if (self.placed) @intCast(qsa_decode.placedSplits(KB, RATIO, 8)) else splits(KB);
+    }
+
     pub fn deinit(self: *Parts) void {
         self.ops.deinit(self.rig.a);
         self.rig.deinit();
     }
 
-    pub fn geometry(_: *const Parts, shape: Shape) ?metal.Geometry {
-        if (shape.rows < 1 or shape.rows > 32 or shape.k != BD or shape.n / RATIO < KB) return null;
+    pub fn geometry(self: *const Parts, shape: Shape) ?metal.Geometry {
+        const live_end = if (self.placed) shape.n -| 6 else shape.n;
+        if (shape.rows < 1 or shape.rows > 32 or shape.k != BD or live_end / RATIO < KB) return null;
         const gqa: c_int = @intCast(shape.rows);
-        const ns: c_int = @intCast(splits(KB));
+        const ns: c_int = @intCast(self.splitCount());
         const hq = gqa * HK;
         var g = metal.Geometry{ .grid = .{ ns * gqa * 32, HK, 1 }, .tg = .{ gqa * 32, 1, 1 } };
         g.out(&.{ hq, ns, BD }, .float32);
@@ -210,7 +252,7 @@ pub const Parts = struct {
         g.int("RATIO", RATIO);
         g.int("CH", CH);
         g.int("NS", ns);
-        g.int("PLACED", 0);
+        g.int("PLACED", @intFromBool(self.placed and !self.control_drop_placed));
         return g;
     }
 
@@ -218,7 +260,7 @@ pub const Parts = struct {
         if (self.geometry(shape) == null) return false;
         self.shape = shape;
         self.rig.reset();
-        try self.ops.fill(self.rig.a, shape.rows * HK, shape.n, fill, seed);
+        try self.ops.fill(self.rig.a, shape.rows * HK, shape.n, self.placed, fill, seed);
         self.args = try self.ops.bind(&self.rig);
         return true;
     }
@@ -228,7 +270,7 @@ pub const Parts = struct {
     }
 
     pub fn count(self: *const Parts) usize {
-        return self.ops.hq * splits(KB) * (BD + 2);
+        return self.ops.hq * self.splitCount() * (BD + 2);
     }
 
     /// The outputs with each split's max taken exactly and its sums run in `acc` (null: float64): gate 4, whose
@@ -236,30 +278,37 @@ pub const Parts = struct {
     fn exact(self: *Parts, acc: ?spec.Accum, order: spec.Order, out: []f64) !void {
         const a = self.rig.a;
         const o = &self.ops;
-        const ns = splits(KB);
+        const ns = self.splitCount();
         const n_acc = o.hq * ns * BD;
         const L = o.visible();
         const t = try a.alloc(f64, CH);
         defer a.free(t);
         const p = try a.alloc(f64, CH);
         defer a.free(p);
+        var live_js: [CH]usize = undefined;
         for (0..o.hq) |h| for (0..ns) |s| {
             const row = h * ns + s;
             const lo = s * CH;
             const hi = @min(lo + CH, L);
-            if (lo >= hi) {
+            var terms: usize = 0;
+            if (lo < hi) {
+                for (lo..hi) |j| if (!o.isDead(j)) {
+                    live_js[terms] = j;
+                    terms += 1;
+                };
+            }
+            if (terms == 0) {
                 @memset(out[row * BD ..][0..BD], 0);
                 out[n_acc + 2 * row] = EMPTY_M;
                 out[n_acc + 2 * row + 1] = 0;
                 continue;
             }
-            const terms = hi - lo;
             var m: f64 = -std.math.inf(f64);
-            for (lo..hi) |j| m = @max(m, o.score(h, j)[0]);
-            for (p[0..terms], lo..hi) |*x, j| x.* = std.math.exp2(o.score(h, j)[0] - m);
+            for (live_js[0..terms]) |j| m = @max(m, o.score(h, j)[0]);
+            for (p[0..terms], live_js[0..terms]) |*x, j| x.* = std.math.exp2(o.score(h, j)[0] - m);
             const g = (h / (o.hq / HK)) * o.cap();
             for (0..BD) |d| {
-                for (t[0..terms], p[0..terms], lo..hi) |*x, w, j| x.* = w * o.v[(g + o.pos(j)) * BD + d];
+                for (t[0..terms], p[0..terms], live_js[0..terms]) |*x, w, j| x.* = w * o.v[(g + o.pos(j)) * BD + d];
                 out[row * BD + d] = if (acc) |ac| spec.sumIn(ac, order, t[0..terms]) else host.sum(t[0..terms]);
             }
             out[n_acc + 2 * row] = m;
@@ -281,7 +330,7 @@ pub const Parts = struct {
     pub fn check(self: *Parts, at: spec.Gate) !?[]const u8 {
         const a = self.rig.a;
         const o = &self.ops;
-        const ns = splits(KB);
+        const ns = self.splitCount();
         const out = self.rig.outputBytes();
         const n_acc = o.hq * ns * BD;
         const L = o.visible();
@@ -291,6 +340,7 @@ pub const Parts = struct {
         defer a.free(want);
         const sc = try a.alloc(f64, 2 * CH);
         defer a.free(sc);
+        var live_js: [CH]usize = undefined;
         var planted: usize = 0;
         for (0..o.hq) |h| for (0..ns) |s| {
             const row = h * ns + s;
@@ -299,10 +349,17 @@ pub const Parts = struct {
             got[BD + 1] = spec.read(.f32, out, n_acc + 2 * row + 1);
             const lo = s * CH;
             const hi = @min(lo + CH, L);
+            var terms: usize = 0;
+            if (lo < hi) {
+                for (lo..hi) |j| if (!o.isDead(j)) {
+                    live_js[terms] = j;
+                    terms += 1;
+                };
+            }
             const w = want[0 .. BD + 2];
             const allow = want[BD + 2 .. 2 * (BD + 2)];
-            if (lo >= hi) {
-                // An empty split: no key, the skip flag.
+            if (terms == 0) {
+                // An empty split: no live key, the skip flag.
                 @memset(w, 0);
                 w[BD] = EMPTY_M;
                 @memset(allow, 0);
@@ -310,7 +367,7 @@ pub const Parts = struct {
                 var m: f64 = -std.math.inf(f64);
                 var dm: f64 = 0;
                 var nan = false;
-                for (lo..hi, 0..) |j, i| {
+                for (live_js[0..terms], 0..) |j, i| {
                     const x = o.score(h, j);
                     sc[2 * i] = x[0];
                     sc[2 * i + 1] = x[1];
@@ -321,7 +378,6 @@ pub const Parts = struct {
                 allow[BD] = dm;
                 const mk = got[BD];
                 const g = (h / (o.hq / HK)) * o.cap();
-                const terms = hi - lo;
                 var l: f64 = 0;
                 var lm: f64 = 0;
                 for (0..terms) |i| {
@@ -337,7 +393,7 @@ pub const Parts = struct {
                     var mag: f64 = 0;
                     for (0..terms) |i| {
                         const p = std.math.exp2(sc[2 * i] - mk);
-                        const v = o.v[(g + o.pos(lo + i)) * BD + d];
+                        const v = o.v[(g + o.pos(live_js[i])) * BD + d];
                         acc += p * v;
                         am += @abs(p * v) * (std.math.exp2(sc[2 * i + 1]) - 1 + 6 * EXP2_ERR);
                         mag += @abs(p * v);
@@ -552,6 +608,23 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 12, .n = 2052, .k = BD }, .{ .rows = 12, .n = 8079, .k = BD }, .{ .rows = 12, .n = 11000, .k = BD } },
         .known = nan_split,
     }, null);
+    try set.add(Parts, .initPlaced(set.a), .{
+        .name = "qsa_decode parts placed (one token, 512 picks of 4 keys, dead tail)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{ .{ .rows = 12, .n = 2060, .k = BD }, .{ .rows = 12, .n = 8079, .k = BD }, .{ .rows = 12, .n = 11000, .k = BD } },
+        .known = nan_split,
+    }, null);
+    try set.add(Parts, .initPlacedControl(set.a), .{
+        .name = "control: qsa_decode placed ignoring dead tail",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{.{ .rows = 12, .n = 8079, .k = BD }},
+    }, .shapes);
     try set.add(Merge, .init(set.a), .{
         .name = "qsa_decode merge (65 splits, one empty)",
         .accum = .f32,
@@ -586,7 +659,7 @@ test "kernel contract sparse_block: the qsa_decode placed launch matches attendP
     try std.testing.expect(try p.prepare(.{ .rows = 12, .n = kv, .k = BD }, .random, 9001));
     const live_end: c_int = @intCast(kv - 6);
     const dead_end: c_int = @intCast(kv - 2);
-    const ns_p: c_int = @divTrunc(KB * RATIO + 32 + CH - 1, CH);
+    const ns_p: c_int = qsa_decode.placedSplits(KB, RATIO, 8);
     const gqa: c_int = 12;
     const hq = gqa * HK;
     var g = metal.Geometry{ .grid = .{ ns_p * gqa * 32, HK, 1 }, .tg = .{ gqa * 32, 1, 1 } };
@@ -616,8 +689,21 @@ test "kernel contract sparse_block: the qsa_decode placed launch matches attendP
     defer a.free(ours);
     const le = mlx.mlx_array_new_int(live_end);
     defer _ = mlx.mlx_array_free(le);
-    const y = (try qsa_decode.attendPlaced(p.rig.stream(), args[0], args[3], args[4], args[2], RATIO, SCALE, le, dead_end)) orelse return error.Declined;
+    const y = (try qsa_decode.attendPlaced(p.rig.stream(), args[0], args[3], args[4], args[2], RATIO, SCALE, le, dead_end, 8)) orelse return error.Declined;
     defer _ = mlx.mlx_array_free(y);
     const want = try p.rig.bytesOf(&.{y});
     try std.testing.expectEqualSlices(u8, want, ours);
+}
+
+test "kernel contract sparse_block: qsa_decode placed passes all 4 device gates and its planted control fails" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var tally = kc.gates.Tally{};
+    try kc.gates.runAll(a, set.kernels.items, 0xD3C0DE, &tally);
+    try std.testing.expectEqual(@as(usize, 0), tally.failed);
+    try std.testing.expectEqual(tally.controls, tally.caught);
+    try std.testing.expect(tally.controls >= 1);
 }

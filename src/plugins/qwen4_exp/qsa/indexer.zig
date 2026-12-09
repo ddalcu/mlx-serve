@@ -557,8 +557,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     // A solo decode row on dense KV hands its picks to `qsa_decode` at every kv; the mask arm needs none.
     const dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place == null and !ctx.cache.config.isQuant();
     const placed_dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place != null and !ctx.cache.config.isQuant() and
-        nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s) and
-        (kv - ctx.head_place.?.dead_end) <= 16;
+        nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s);
     if (want_blocks or dec_row or placed_dec_row) {
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same
