@@ -566,7 +566,7 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 7;
+const VERSION: i32 = 9;
 pub const Msg = wire.Msg;
 const OP_FORWARD: i32 = 1;
 pub const OP_STOP = wire.OP_STOP;
@@ -591,7 +591,7 @@ const OP_DSV41_TP_PIPE: i32 = 15;
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
 const OP_PLUGIN_TP: i32 = 17;
 /// Tensor parallel: the prompt rank 0 armed on a state (`dsv41.holdPrompt`), its ids after the header (`tpPromptMsg`).
-const OP_DSV41_TP_PROMPT: i32 = 18;
+const OP_DSV41_TP_PROMPT: i32 = 23;
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 /// `link` as a plugin's split job talks over it (`sdk/util/wire.zig`).
