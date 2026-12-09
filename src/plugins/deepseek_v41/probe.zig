@@ -56,17 +56,6 @@ pub const LinearProbe = struct {
         n_sites: usize,
         hidden_size: usize,
     ) !LinearProbe {
-        return loadWithLimit(gpa, path, expected_config_digest, n_sites, hidden_size, max_file_bytes);
-    }
-
-    pub fn loadWithLimit(
-        gpa: std.mem.Allocator,
-        path: []const u8,
-        expected_config_digest: []const u8,
-        n_sites: usize,
-        hidden_size: usize,
-        max_bytes: usize,
-    ) !LinearProbe {
         if (!isHexDigest(expected_config_digest)) return error.InvalidConfigDigest;
         if (hidden_size == 0) return error.HiddenSizeMismatch;
 
@@ -74,7 +63,7 @@ pub const LinearProbe = struct {
         var file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
         const stat = try file.stat(io);
-        if (stat.size > max_bytes) return error.ProbeTooLarge;
+        if (stat.size > max_file_bytes) return error.ProbeTooLarge;
 
         const bytes = try gpa.alloc(u8, @intCast(stat.size));
         defer gpa.free(bytes);
@@ -357,13 +346,15 @@ test "deepseek_v41 probe: refuses config digest mismatch, bad version, NaN/Inf, 
 
     var tmp_lim = testing.tmpDir(.{});
     defer tmp_lim.cleanup();
-    const io = std.Io.Threaded.global_single_threaded.io();
-    try tmp_lim.dir.writeFile(io, .{ .sub_path = "big.json", .data = valid_json });
+    const io = std.testing.io;
+    var big_file = try tmp_lim.dir.createFile(io, "big.json", .{});
+    try big_file.setLength(io, max_file_bytes + 1);
+    big_file.close(io);
     var lbuf: [512]u8 = undefined;
     const ldir = lbuf[0..try tmp_lim.dir.realPath(io, &lbuf)];
     const lpath = try std.fmt.allocPrint(testing.allocator, "{s}/big.json", .{ldir});
     defer testing.allocator.free(lpath);
-    try testing.expectError(error.ProbeTooLarge, LinearProbe.loadWithLimit(testing.allocator, lpath, &digest, 4, 2, 16));
+    try testing.expectError(error.ProbeTooLarge, LinearProbe.load(testing.allocator, lpath, &digest, 4, 2));
 }
 
 test "deepseek_v41 probe: fitter-emitted profile loads and scores across boundary in LinearProbe" {

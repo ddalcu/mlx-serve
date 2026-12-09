@@ -343,7 +343,8 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
         errdefer loaded_probe.deinit();
         if (m.mdl.pair) |pr| {
             for (loaded_probe.layers) |li| {
-                if (li >= pr.lo and li < pr.hi) return error.ProbeLayerOnRemotePairRank;
+                if (li >= pr.lo and (li < pr.hi or (li == m.mdl.n_layers and pr.hi == m.mdl.n_layers)))
+                    return error.ProbeLayerOnRemotePairRank;
             }
         }
         m.probe = loaded_probe;

@@ -299,13 +299,12 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
     real_dir: Optional[str] = None
     if use_dir_fd:
         dir_fd = os.open(tap_dir, os.O_RDONLY | os.O_DIRECTORY)
-        names = os.listdir(dir_fd)
     else:
         if os.name != "nt":
             raise RuntimeError("POSIX directory-fd flags (O_DIRECTORY/O_NOFOLLOW) are required")
         real_dir = os.path.realpath(tap_dir)
-        names = os.listdir(real_dir)
     try:
+        names = os.listdir(dir_fd) if dir_fd is not None else os.listdir(real_dir)
         sidecar_names = sorted(
             name for name in names if name.startswith("tap-") and name.endswith(".json")
         )
@@ -486,30 +485,41 @@ def cv_evaluate(
 
 def resolve_config_info(
     config_path: Optional[str], config_digest: Optional[str]
-) -> Tuple[str, Optional[int]]:
+) -> Tuple[str, Optional[int], Optional[int]]:
     if config_digest:
         if len(config_digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in config_digest):
             raise ValueError("--config-digest must be a 64-char hex SHA-256")
-        return config_digest.lower(), None
+        return config_digest.lower(), None, None
     if config_path:
         with open(config_path, "rb") as f:
             raw = f.read()
         digest = hashlib.sha256(raw).hexdigest().lower()
         n_layers: Optional[int] = None
+        hidden_size: Optional[int] = None
         try:
             cfg = json.loads(raw.decode("utf-8"))
-            nl = cfg.get("num_hidden_layers")
-            if nl is None and isinstance(cfg.get("text_config"), dict):
-                nl = cfg["text_config"].get("num_hidden_layers")
+            src = cfg["text_config"] if isinstance(cfg.get("text_config"), dict) else cfg
+            nl = src.get("num_hidden_layers")
+            if nl is None and src is not cfg:
+                nl = cfg.get("num_hidden_layers")
             if isinstance(nl, int) and not isinstance(nl, bool) and nl > 0:
                 n_layers = nl
+            hs = src.get("hidden_size")
+            if hs is None and src is not cfg:
+                hs = cfg.get("hidden_size")
+            if isinstance(hs, int) and not isinstance(hs, bool) and hs > 0:
+                hidden_size = hs
         except Exception:
             pass
-        return digest, n_layers
+        return digest, n_layers, hidden_size
     raise ValueError("Either --config or --config-digest is required to pin the probe")
 
 
-def validate_probe_profile(profile: dict, n_layers: Optional[int] = None) -> None:
+def validate_probe_profile(
+    profile: dict,
+    n_layers: Optional[int] = None,
+    expected_hidden_size: Optional[int] = None,
+) -> None:
     if profile.get("version") != 1:
         raise ValueError("Probe version must be 1")
     digest = profile.get("config_digest", "")
@@ -518,6 +528,8 @@ def validate_probe_profile(profile: dict, n_layers: Optional[int] = None) -> Non
     hidden = profile.get("hidden_size")
     if not isinstance(hidden, int) or isinstance(hidden, bool) or hidden <= 0:
         raise ValueError("hidden_size must be a positive integer")
+    if expected_hidden_size is not None and hidden != expected_hidden_size:
+        raise ValueError(f"Capture hidden_size {hidden} != config hidden_size {expected_hidden_size}")
     layers = profile.get("layers")
     if not isinstance(layers, list) or not layers:
         raise ValueError("layers must be a non-empty list")
@@ -552,11 +564,15 @@ def validate_probe_profile(profile: dict, n_layers: Optional[int] = None) -> Non
 
 
 def cmd_fit(args: argparse.Namespace) -> int:
-    digest, n_layers = resolve_config_info(args.config, args.config_digest)
+    digest, n_layers, cfg_hidden = resolve_config_info(args.config, args.config_digest)
     if n_layers is None and getattr(args, "n_layers", None) is not None:
         if args.n_layers <= 0:
             raise ValueError("--n-layers must be positive")
         n_layers = int(args.n_layers)
+    if cfg_hidden is None and getattr(args, "hidden_size", None) is not None:
+        if args.hidden_size <= 0:
+            raise ValueError("--hidden-size must be positive")
+        cfg_hidden = int(args.hidden_size)
     if args.threshold is not None:
         t = float(args.threshold)
         if not math.isfinite(t) or not (0.0 <= t <= 1.0):
@@ -579,6 +595,8 @@ def cmd_fit(args: argparse.Namespace) -> int:
 
     pids = [s.problem_id for s in samples]
     hidden_size = int(next(iter(samples[0].residuals_by_layer.values())).shape[0])
+    if cfg_hidden is not None and hidden_size != cfg_hidden:
+        raise ValueError(f"Capture hidden_size {hidden_size} != config hidden_size {cfg_hidden}")
 
     # Length-only baseline
     X_len = np.array([[s.response_len] for s in samples], dtype=np.float32)
@@ -654,7 +672,7 @@ def cmd_fit(args: argparse.Namespace) -> int:
             "gain_vs_length": m_probe["resample_3x_acc"] - m_len["resample_3x_acc"],
         },
     }
-    validate_probe_profile(profile, n_layers=n_layers)
+    validate_probe_profile(profile, n_layers=n_layers, expected_hidden_size=cfg_hidden)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(profile, f, indent=2, allow_nan=False)
@@ -683,9 +701,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         profile = json.load(f)
     validate_probe_profile(profile)
     if args.config or args.config_digest:
-        expected, _ = resolve_config_info(args.config, args.config_digest)
+        expected, _, cfg_hidden = resolve_config_info(args.config, args.config_digest)
         if profile["config_digest"].lower() != expected:
             raise ValueError("Probe config_digest mismatch")
+        if cfg_hidden is not None and profile["hidden_size"] != cfg_hidden:
+            raise ValueError(f"Probe hidden_size {profile['hidden_size']} != config hidden_size {cfg_hidden}")
 
     samples = load_dataset(args.tap_dir, args.labels)
     layers = [int(li) for li in profile["layers"]]
@@ -1076,6 +1096,18 @@ class ResidualProbeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cmd_eval(argparse.Namespace(probe=bad_prof, tap_dir=tap_dir, labels=one_label, config=None, config_digest=None))
 
+            # text_config overrides outer num_hidden_layers and hidden_size mismatch is rejected
+            nested_cfg = os.path.join(td, "nested_cfg.json")
+            with open(nested_cfg, "w", encoding="utf-8") as cf:
+                json.dump({"num_hidden_layers": 5, "hidden_size": 8, "text_config": {"num_hidden_layers": 1, "hidden_size": 4}}, cf)
+            with self.assertRaises(ValueError):
+                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=nested_cfg, config_digest=None, layers="2", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
+            mismatch_cfg = os.path.join(td, "mismatch_cfg.json")
+            with open(mismatch_cfg, "w", encoding="utf-8") as cf:
+                json.dump({"num_hidden_layers": 2, "hidden_size": 8}, cf)
+            with self.assertRaises(ValueError):
+                cmd_fit(argparse.Namespace(tap_dir=tap_dir, labels=good_labels, config=mismatch_cfg, config_digest=None, layers="0", layer_sets=None, folds=2, c=1.0, threshold=None, out=probe_out))
+
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1088,6 +1120,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_fit.add_argument("--config", default=None)
     p_fit.add_argument("--config-digest", default=None)
     p_fit.add_argument("--n-layers", type=int, default=None, help="Model num_hidden_layers when --config-digest is used")
+    p_fit.add_argument("--hidden-size", type=int, default=None, help="Model hidden_size when --config-digest is used")
     p_fit.add_argument("--layers", default=None, help="Comma-separated layer indices")
     p_fit.add_argument("--layer-sets", default=None, help="Semicolon-separated layer sets to compare")
     p_fit.add_argument("--folds", type=int, default=5)
