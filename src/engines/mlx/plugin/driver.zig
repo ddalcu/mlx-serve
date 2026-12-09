@@ -1703,6 +1703,116 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     return shaped;
 }
 
+/// The slots one plugin prefill group carries: the engine's widest batch (`MAX_BATCH_ROWS`).
+pub const max_prefill_group = 32;
+
+/// Several slots' prompt spans as one plugin call (`Caps.batches_prefill`): each ctx's span is
+/// carried exactly as `forward` would carry it alone (same mode, logits ask, captures and adopt
+/// fields), and `ModelTable.forward_group` runs them together. `logits_out[k]` receives what
+/// `forward` returns for row k (the caller owns it); the ctx captures are filled in place.
+pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_ids: []const Array, logits_out: []Array) !void {
+    const b = xfm.plugin orelse return error.PluginForwardUnsupported;
+    const forward_group = b.table.forwardGroupOf() orelse return error.PluginForwardUnsupported;
+    const n = ctxs.len;
+    if (n == 0 or n > max_prefill_group or token_ids.len != n or logits_out.len != n) return error.PluginForwardUnsupported;
+    if (b.dist_peer != null) return error.PluginForwardUnsupported;
+    var fs: [max_prefill_group]abi.Forward = undefined;
+    var outs: [max_prefill_group]abi.ForwardOut = @splat(.{});
+    var slot_ids: [max_prefill_group][1]u32 = undefined;
+    var positions: [max_prefill_group][1]u32 = undefined;
+    var handles: [max_prefill_group][1]abi.Handle = undefined;
+    var rows_of: [max_prefill_group]u32 = undefined;
+    var heads: [max_prefill_group]bool = undefined;
+    var last_rows: [max_prefill_group]bool = undefined;
+    var drops: [max_prefill_group]bool = undefined;
+    const module = if (xfm.config.plugin) |pb| pb.parsed.caps.owns_decode_state else false;
+    for (ctxs, token_ids, 0..) |ctx, ids, k| {
+        const sh = mlx.getShape(ids);
+        if (sh.len != 2 or sh[0] != 1 or sh[1] <= 0) return error.PluginForwardUnsupported;
+        // What forward() reads per row that a group cannot carry: refuse before any work.
+        if (ctx.capture_layers != null or ctx.mrope_pos != null or ctx.prefill_mask_add != null) return error.PluginForwardUnsupported;
+        if (ctx.step_embeds != null or ctx.vision_embeddings != null or ctx.tree != null) return error.PluginForwardUnsupported;
+        if (ctx.spec_verify or ctx.ple_defer or xfm.embedding_mode) return error.PluginForwardUnsupported;
+        const rows: u32 = @intCast(sh[1]);
+        rows_of[k] = rows;
+        var slot = slotFor(xfm, ctx);
+        slot_ids[k] = .{settle.slotId(b, ctx)};
+        handles[k] = .{slot.handle()};
+        const base: usize = if (b.positions == .kv_step) ctx.cache.step else ctx.moe_seq_offset.*;
+        positions[k] = .{ropePosition(ctx, base, false)};
+        const head = !(ctx.skip_lm_head or xfm.embedding_mode);
+        heads[k] = head;
+        const last_row = module or (ctx.last_row_logits and (if (xfm.config.plugin) |pb| pb.parsed.caps.prompt_last_row else false));
+        last_rows[k] = last_row and !ctx.spec_verify;
+        drops[k] = head and ctx.no_logits and module and !ctx.spec_verify and
+            ctx.capture_hidden == null and ctx.capture_hidden_all == null;
+        fs[k] = .{
+            .mode = if (rows == 1) .decode else .prefill,
+            .logits = if (!head) .none else if (last_rows[k]) .last_row else .all_rows,
+            .want_hidden = ctx.capture_hidden != null or ctx.capture_hidden_all != null,
+            .rows = rows,
+            .tokens = .{},
+            .ids = .{ .ctx = ids.ctx },
+            .slots = .of(&slot_ids[k]),
+            .positions = .of(&positions[k]),
+            .caches = .of(&handles[k]),
+            .cache_ops = &cache_ops.ops,
+            .eval_every = evalEvery(&xfm.config, b.positions, rows, base + rows, ctx.cache.config.scheme != .off),
+            .prefill = ctx.prefill,
+            .adopt_slot = if (ctx.prefill) ctx.adopt_slot else 0,
+            .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
+            .adapter_id = ctx.adapter_id,
+        };
+    }
+    for (ctxs) |ctx| {
+        if (ctx.prefill) ctx.adopt_slot = 0;
+    }
+    intree.enterBatch(ctxs);
+    const v = forward_group(b.model, &fs, &outs, @intCast(n));
+    intree.leaveBatch();
+    if (!v.isOk()) {
+        for (outs[0..n]) |*o| freeOut(o, &.{});
+        log.err("[plugin] {s}: group forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+        return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+    }
+    for (ctxs, 0..) |ctx, k| {
+        const rows = rows_of[k];
+        ctx.moe_seq_offset.* += rows;
+        if (module) ctx.cache.step += rows;
+        const o = &outs[k];
+        const hidden: Array = .{ .ctx = o.hidden.ctx };
+        defer if (hidden.ctx != null) {
+            _ = mlx.mlx_array_free(hidden);
+        };
+        if (ctx.capture_hidden) |target| {
+            const hs = mlx.getShape(hidden);
+            var last = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&last, hidden, &[_]c_int{ 0, hs[1] - 1, 0 }, 3, &[_]c_int{ hs[0], hs[1], hs[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
+            _ = mlx.mlx_array_set(target, last);
+            _ = mlx.mlx_array_free(last);
+        }
+        if (ctx.capture_hidden_all) |target| _ = mlx.mlx_array_set(target, hidden);
+        if (!heads[k]) {
+            if (hidden.ctx == null) return error.PluginForwardUnsupported;
+            var h = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&h, hidden);
+            logits_out[k] = h;
+            continue;
+        }
+        if (drops[k]) {
+            if (o.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = o.logits.ctx });
+            logits_out[k] = mlx.mlx_array_new();
+            continue;
+        }
+        const logits: Array = .{ .ctx = o.logits.ctx };
+        defer _ = mlx.mlx_array_free(logits);
+        var shaped = mlx.mlx_array_new();
+        const out_rows: c_int = if (last_rows[k]) 1 else @intCast(rows);
+        try mlx.check(mlx.mlx_reshape(&shaped, logits, &[_]c_int{ 1, out_rows, -1 }, 3, xfm.s));
+        logits_out[k] = shaped;
+    }
+}
+
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
 pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const b = xfm.plugin orelse return null;

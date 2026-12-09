@@ -162,7 +162,11 @@ pub const Caps = packed struct(u64) {
     /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
     /// host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device.
     folds_prompt_tail: bool = false,
-    _: u28 = 0,
+    /// Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched
+    /// prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin
+    /// runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual.
+    batches_prefill: bool = false,
+    _: u27 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1434,6 +1438,12 @@ pub const ModelTable = extern struct {
     /// before the first one it serves. Read it through `readyOf`.
     ready: ?*const fn (m: *anyopaque) callconv(.c) void = null,
 
+    /// Several slots' prompt spans as one call (`Caps.batches_prefill`, the engine's batched prefill): `fs[k]` is slot
+    /// k's forward exactly as a single-slot prefill would carry it, and `outs[k]` receives its result (logits and hidden
+    /// rows over that slot's span). Every `fs[k]` names one slot and one position. The plugin may run them as one
+    /// batched trunk; it writes every `outs[k]`. Null = the plugin prefills one slot at a time.
+    forward_group: ?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict = null,
+
     /// `passes`, or null from a plugin whose table ends before it.
     pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
         if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
@@ -1445,6 +1455,12 @@ pub const ModelTable = extern struct {
     pub fn readyOf(t: *const ModelTable) ?*const fn (m: *anyopaque) callconv(.c) void {
         if (t.size < @offsetOf(ModelTable, "ready") + @sizeOf(@FieldType(ModelTable, "ready"))) return null;
         return t.ready;
+    }
+
+    /// `forward_group`, null on a table whose `size` ends before it.
+    pub fn forwardGroupOf(t: *const ModelTable) @FieldType(ModelTable, "forward_group") {
+        if (t.size < @offsetOf(ModelTable, "forward_group") + @sizeOf(@FieldType(ModelTable, "forward_group"))) return null;
+        return t.forward_group;
     }
 
     /// The smallest table the loader admits: one built before `ready`, which reads as absent.
@@ -1471,13 +1487,15 @@ test "abi plugin: caps fit one word with the generic defaults" {
     try testing.expect(c.prefix_cache and c.batch_per_slot_attn and c.batch_pads_kv and !c.batches_decode);
 }
 
-// Bar: `folds_prompt_tail` follows `lora`, so a caps word from a plugin built before it reads it unset (the engine then
-// runs its chunks and the tail span), and no bit after it is a cap.
+// Bar: `folds_prompt_tail` follows `lora` and `batches_prefill` follows it, so a caps word from a plugin built before
+// either reads them unset (the engine then runs its chunks and the tail span, and prefills one slot at a time), and no
+// bit after them is a cap.
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "batches_prefill"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
-    try testing.expect(older.lora and !older.folds_prompt_tail);
+    try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

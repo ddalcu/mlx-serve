@@ -9,6 +9,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const modules = @import("../modules/call.zig");
 const intree = @import("../plugin/intree.zig");
+const plugin_driver = @import("../plugin/driver.zig");
 const checkpoint = @import("../ssm/checkpoint.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Transformer = @import("../transformer.zig").Transformer;
@@ -24,14 +25,24 @@ pub const GROUP_MIN_ROWS: usize = 3;
 
 pub const Fact = struct { model: usize, eligible: bool };
 
-/// What the grouping reads off a slot: a text-only qwen4_exp prompt whose spec wiring forwards nothing of its own.
+/// What the grouping reads off a slot: a text-only prompt of a trunk that forwards several slots as
+/// one (an in-tree qwen4_exp, or a plugin declaring `Caps.batches_prefill`), whose spec wiring forwards
+/// nothing of its own.
 pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
     const xfm = slot.model.transformer orelse return .{ .model = 0, .eligible = false };
-    const eligible = !no_batched_decode and intree.inner(xfm) != null and !slot.warm and
+    const eligible = !no_batched_decode and (intree.inner(xfm) != null or pluginBatchesPrefill(xfm)) and !slot.warm and
         slot.vision_embeddings == null and slot.mrope_pos == null and slot.media.len == 0 and
         !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and
         !(slot.enable_drafter and slot.drafter != null) and slotUncachedTail(slot) <= GROUP_MAX_TAIL;
     return .{ .model = @intFromPtr(slot.model), .eligible = eligible };
+}
+
+/// Whether `xfm` serves several slots' prompt spans as one forward: a plugin that declares it
+/// (`Caps.batches_prefill`) and provides the call (`ModelTable.forward_group`).
+fn pluginBatchesPrefill(xfm: *Transformer) bool {
+    const pb = xfm.config.plugin orelse return false;
+    if (!pb.parsed.caps.batches_prefill) return false;
+    return pb.table.forwardGroupOf() != null;
 }
 
 /// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS`), then
@@ -157,21 +168,22 @@ pub const Group = struct {
     }
 
     fn joint(g: *Group) !void {
-        const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
+        const plugin = g.xfm.config.plugin != null;
+        if (!plugin and intree.inner(g.xfm) == null) return error.PrefillRowsUnsupported;
         for (g.rows[0..g.n]) |*row| try g.xfm.ssmGroupRelease(row.ctx);
-        const chunk_tokens = try g.forwardSpans(t, .chunk);
+        const chunk_tokens = try g.forwardSpans(.chunk);
         // The snapshot a chunk loop takes at its end, before the tails move the state on.
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
-        for (g.rows[0..g.n]) |*row| if (row.cp_pos != null) for (row.ctx.ssm_entries.?) |*e| {
+        for (g.rows[0..g.n]) |*row| if (row.cp_pos != null) if (row.ctx.ssm_entries) |entries| for (entries) |*e| {
             if (e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
             if (e.ssm_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.ssm_state);
         };
         try mlx.check(mlx.mlx_eval(vec));
-        for (g.rows[0..g.n]) |*row| if (row.cp_pos) |pos| {
-            row.checkpoint = try checkpoint.captureSsmCheckpoint(row.allocator, row.ctx.ssm_entries.?, pos, g.xfm.s);
+        for (g.rows[0..g.n]) |*row| if (row.cp_pos) |pos| if (row.ctx.ssm_entries) |entries| {
+            row.checkpoint = try checkpoint.captureSsmCheckpoint(row.allocator, entries, pos, g.xfm.s);
         };
-        const tail_tokens = try g.forwardSpans(t, .tail);
+        const tail_tokens = try g.forwardSpans(.tail);
         const Once = struct {
             var logged = false;
         };
@@ -181,7 +193,7 @@ pub const Group = struct {
     }
 
     /// One joint forward over every row's chunk (or tail) span; returns the tokens it forwarded.
-    fn forwardSpans(g: *Group, t: anytype, which: enum { chunk, tail }) !usize {
+    fn forwardSpans(g: *Group, which: enum { chunk, tail }) !usize {
         var tokens: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
         var ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
         var spans: [MAX_BATCH_ROWS]*Span = undefined;
@@ -208,7 +220,12 @@ pub const Group = struct {
         }
         if (m == 0) return 0;
         var out: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-        try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
+        if (g.xfm.config.plugin != null) {
+            try plugin_driver.forwardPrefillGroup(g.xfm, ctxs[0..m], tokens[0..m], out[0..m]);
+        } else {
+            const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
+            try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
+        }
         for (spans[0..m], out[0..m]) |span, logits| span.logits = logits;
         return total;
     }
