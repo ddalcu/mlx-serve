@@ -1242,27 +1242,39 @@ test "gatherQsa256: Qwen4's 16 heads pair two queries a stock threadgroup, no wo
     }
 }
 
-test "gatherQsa256 paired: a value row only the other query selected never reaches a query, even when not finite" {
+test "gatherQsa256 stock paired: unselected non-finite values stay masked" {
+    try expectPairedGatherMasksValues(false);
+}
+
+test "gatherQsa256 NAX paired: unselected non-finite values stay masked" {
+    try expectPairedGatherMasksValues(true);
+}
+
+fn expectPairedGatherMasksValues(comptime nax: bool) !void {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    transformer.qsa_gather_override = true;
-    defer transformer.qsa_gather_override = null;
+    if (nax and (!verifyQmmNaxAvailable() or !qsaNaxOsOk())) return error.SkipZigTest;
+    const saved_gather = transformer.qsa_gather_override;
     const saved_nax = qsa_nax_override;
     const saved_pair = qsa_pair_override;
+    const saved_probe = qsa_nax_probe_state.load(.acquire);
     defer {
+        transformer.qsa_gather_override = saved_gather;
         qsa_nax_override = saved_nax;
         qsa_pair_override = saved_pair;
+        qsa_nax_probe_state.store(saved_probe, .release);
     }
-    qsa_nax_override = false;
+    transformer.qsa_gather_override = true;
+    qsa_nax_override = nax;
     qsa_pair_override = true;
-    // Two queries at keys 2098 and 2099 over 524 and 525 complete blocks: query 0 selects blocks 0..511, query 1
-    // 12..523, so only query 0 sees key 1, where kv head 0's value row holds an infinity.
-    const qL = 2;
-    const kL = 2100;
-    var blocks: [qL * 512]i32 = undefined;
-    for (&blocks, 0..) |*b, i| b.* = @intCast(i % 512 + @as(usize, if (i < 512) 0 else 12));
-    const blk = mlx.mlx_array_new_data(&blocks, &[_]c_int{ 1, qL, 512 }, 3, .int32);
+    if (nax) qsaNaxProbeReset();
+    const qL = if (nax) 16 else 2;
+    const kL = if (nax) 2128 else 2100;
+    const topk: usize = @intCast(QSA_NAX_TOPK);
+    var blocks: [qL * topk]i32 = undefined;
+    for (&blocks, 0..) |*b, i| b.* = @intCast(i % topk + 12 * (i / topk % 2));
+    const blk = mlx.mlx_array_new_data(&blocks, &[_]c_int{ 1, qL, QSA_NAX_TOPK }, 3, .int32);
     defer _ = mlx.mlx_array_free(blk);
     var prng = std.Random.DefaultPrng.init(0x51c);
     const rnd = prng.random();
@@ -1273,7 +1285,12 @@ test "gatherQsa256 paired: a value row only the other query selected never reach
     const vh = try std.testing.allocator.alloc(f32, 2 * kL * 256);
     defer std.testing.allocator.free(vh);
     for (vh) |*x| x.* = rnd.float(f32) - 0.5;
-    vh[1 * 256 + 5] = std.math.inf(f32);
+    // Key 1 belongs to even queries; key 2094 belongs to odd queries.
+    const even_dim: usize = 5;
+    const odd_dim: usize = 133;
+    vh[1 * 256 + even_dim] = std.math.inf(f32);
+    vh[2094 * 256 + odd_dim] = std.math.nan(f32);
+    vh[(kL - 1) * 256 + 149] = std.math.nan(f32);
     const v32 = mlx.mlx_array_new_data(vh.ptr, &[_]c_int{ 1, 2, kL, 256 }, 4, .float32);
     defer _ = mlx.mlx_array_free(v32);
     var v = mlx.mlx_array_new();
@@ -1282,14 +1299,16 @@ test "gatherQsa256 paired: a value row only the other query selected never reach
     const out = (try gatherQsa256(s, q, k, v, 1.0 / 16.0, blk, 4)) orelse return error.GatherDeclined;
     defer _ = mlx.mlx_array_free(out);
     try std.testing.expect(qsa_gather_used_pair);
+    try std.testing.expectEqual(nax, qsa_gather_used_nax);
     var o32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(o32);
     try mlx.check(mlx.mlx_astype(&o32, out, .float32, s));
     try mlx.check(mlx.mlx_array_eval(o32));
     const o = mlx.mlx_array_data_float32(o32) orelse return error.InvalidDtype;
-    // Query 0's heads over kv head 0 carry the infinity at dim 5; every other output stays finite.
+    // Each non-finite value must reach only the queries that selected it.
     for (0..16) |h| for (0..qL) |t| for (0..256) |d| {
-        try std.testing.expect(std.math.isFinite(o[(h * qL + t) * 256 + d]) != (t == 0 and h < 8 and d == 5));
+        const selected = h < 8 and d == (if (t % 2 == 0) even_dim else odd_dim);
+        try std.testing.expectEqual(!selected, std.math.isFinite(o[(h * qL + t) * 256 + d]));
     };
 }
 

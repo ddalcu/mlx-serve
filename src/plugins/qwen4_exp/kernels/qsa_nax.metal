@@ -148,6 +148,25 @@
     auto vb_ct = pv_op.template get_right_input_cooperative_tensor<PT, bfloat, float>();
     using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
     using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
+    auto set_v = [&](const thread vec<bfloat, 8>& a, const thread vec<bfloat, 8>& b) {
+      UNROLL for (short j = 0; j < 4; ++j) {
+        vb_ct[j] = a[j];
+        vb_ct[4 + j] = b[j];
+        vb_ct[8 + j] = a[4 + j];
+        vb_ct[12 + j] = b[4 + j];
+        if (PV_K == 32) {
+          vb_ct[16 + j] = a[j];
+          vb_ct[20 + j] = b[j];
+          vb_ct[24 + j] = a[4 + j];
+          vb_ct[28 + j] = b[4 + j];
+        }
+      }
+    };
+    auto nonfinite_v = [](const thread vec<bfloat, 8>& x) -> bool {
+      constexpr uint exponent = 0x7F80u;
+      const uint4 bits = as_type<uint4>(x);
+      return any((bits & exponent) == exponent) || any(((bits >> 16) & exponent) == exponent);
+    };
     // O over this half of D: of<j> holds dim fragments (2 j, 2 j + 1).
     auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
     auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
@@ -165,13 +184,12 @@
     // Step metadata, prefetched one step ahead: the block of each key row this
     // lane loads (keys 16 (r / 2) + fm + 8 (r % 2) -> slot key / 4) and the
     // number of visible tokens of this lane's S column block (slot 4 f + fn / 4).
-    auto blk_at = [&](int u) -> int { return PAIR ? int(uni[u] & 0xFFFFFFu) : (u < nsel ? blk[u] : complete); };
-    int nrow_b[4];
+    uint nrow_b[4];
     int ncol_n[2][2];  // [fragment][row half]
     auto fetch = [&](int u0) {
       UNROLL for (short r = 0; r < 4; ++r) {
         const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
-        nrow_b[r] = u < U ? blk_at(u) : 0;
+        nrow_b[r] = u < U ? (PAIR ? uni[u] : uint(u < nsel ? blk[u] : complete)) : 0u;
       }
       UNROLL for (short f = 0; f < 2; ++f) {
         const int u = u0 + 4 * f + (fn >> 2);
@@ -197,12 +215,14 @@
 
     for (int step = 0; step < nsteps; ++step) {
 #endif
-      // The tail block can extend up to three rows past kL: those keys are
-      // masked, but P = 0 must never meet unwritten V (0 * NaN = NaN), so
-      // they re-read the last valid row instead.
+      const uint tok = uint(fm & 3);
       uint krow[4];
+      uint vlen[4];
       UNROLL for (short r = 0; r < 4; ++r) {
-        krow[r] = uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
+        const uint e = nrow_b[r];
+        const int block = int(PAIR ? e & 0xFFFFFFu : e);
+        krow[r] = uint(min(block * 4 + int(tok), kL - 1));
+        if (PAIR) vlen[r] = e >> 24;
       }
       int nvis[2][2];
       UNROLL for (short f = 0; f < 2; ++f) {
@@ -326,21 +346,16 @@
             }
           }
         }
+        const uint na = PAIR ? vlen[2 * f] : 0u;
+        const uint nb = PAIR ? vlen[2 * f + 1] : 0u;
+        const bool shared_a = tok < min(na & 7u, na >> 3);
+        const bool shared_b = tok < min(nb & 7u, nb >> 3);
         UNROLL for (short id = 0; id < TDH; id += 2) {
           const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id));
           const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id));
-          UNROLL for (short j = 0; j < 4; ++j) {
-            vb_ct[j] = ra[j];
-            vb_ct[4 + j] = rb[j];
-            vb_ct[8 + j] = ra[4 + j];
-            vb_ct[12 + j] = rb[4 + j];
-            if (PV_K == 32) {
-              vb_ct[16 + j] = ra[j];
-              vb_ct[20 + j] = rb[j];
-              vb_ct[24 + j] = ra[4 + j];
-              vb_ct[28 + j] = rb[4 + j];
-            }
-          }
+          thread auto& of = id == 0 ? of0 : id == 2 ? of1 : id == 4 ? of2 : of3;
+          const bool mask_v = PAIR && simd_any((!shared_a && nonfinite_v(ra)) || (!shared_b && nonfinite_v(rb)));
+          if (!mask_v) set_v(ra, rb);
           UNROLL for (short tt = 0; tt < PV_TERMS; tt += PV_K / 16) {
             UNROLL for (short i = 0; i < 8; ++i) {
               pa_ct[i] = pc[tt][i];
@@ -348,14 +363,24 @@
                 pa_ct[8 + i] = pc[tt + 1][i];
               }
             }
-            if (id == 0) {
-              pv_op.run(pa_ct, vb_ct, of0);
-            } else if (id == 2) {
-              pv_op.run(pa_ct, vb_ct, of1);
-            } else if (id == 4) {
-              pv_op.run(pa_ct, vb_ct, of2);
-            } else {
-              pv_op.run(pa_ct, vb_ct, of3);
+            if (!mask_v) {
+              pv_op.run(pa_ct, vb_ct, of);
+              continue;
+            }
+            // A zero probability cannot mask a non-finite V. Keep only the rows from each half's masked product.
+            auto masked = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+            UNROLL for (short half_idx = 0; half_idx < 2; ++half_idx) {
+              const short shift = 3 * half_idx;
+              set_v(tok < ((na >> shift) & 7u) ? ra : vec<bfloat, 8>(0),
+                    tok < ((nb >> shift) & 7u) ? rb : vec<bfloat, 8>(0));
+              UNROLL for (short i = 0; i < 16; ++i) {
+                masked[i] = of[i];
+              }
+              pv_op.run(pa_ct, vb_ct, masked);
+              UNROLL for (short j = 0; j < 4; ++j) {
+                of[4 * half_idx + j] = masked[4 * half_idx + j];
+                of[8 + 4 * half_idx + j] = masked[8 + 4 * half_idx + j];
+              }
             }
           }
         }
