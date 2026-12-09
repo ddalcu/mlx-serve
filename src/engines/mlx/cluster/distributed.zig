@@ -585,12 +585,12 @@ pub const OP_DSV41_TP_SNAP = wire.op("dsv41_tp_snap");
 pub const OP_DSV41_TP_LOAD = wire.op("dsv41_tp_load");
 /// Tensor parallel, a sharded DSpark draft: its states' gens, positions and first tokens (`dsv41.tpWorkerDraft`).
 pub const OP_DSV41_TP_DRAFT = wire.op("dsv41_tp_draft");
+/// Tensor parallel: the prompt rank 0 armed on a state (`dsv41.holdPrompt`), its ids after the header (`tpPromptMsg`).
+pub const OP_DSV41_TP_PROMPT = wire.op("dsv41_tp_prompt");
 /// Never sent: what a worker's `recvMsg` returns for a `Bell.pipe_byte` (`dsv41.tpWorkerPipe`).
 pub const OP_DSV41_TP_PIPE = wire.op("dsv41_tp_pipe");
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
 pub const OP_PLUGIN_TP = wire.op("plugin_tp");
-/// Tensor parallel: the prompt rank 0 armed on a state (`dsv41.holdPrompt`), its ids after the header (`tpPromptMsg`).
-pub const OP_DSV41_TP_PROMPT = wire.op("dsv41_tp_prompt");
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 comptime {
