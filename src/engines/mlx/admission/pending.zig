@@ -48,38 +48,42 @@ const HoldProbe = struct {
     }
 };
 
-fn pinnedMatchLastUsed(hc: *const HotPrefixCache, prompt_tokens: []const u32) ?u64 {
-    var best_bytes: u64 = 0;
-    var best_used: ?u64 = null;
+fn reclaimableFor(hc: *const HotPrefixCache, prompt_tokens: []const u32) struct { bytes: u64, pinned_used: ?u64 } {
+    var pinned_bytes: u64 = 0;
+    var pinned_used: ?u64 = null;
+    var checked_out: u64 = 0;
     for (hc.entries.items) |*e| {
-        if (e.checked_out_by != null) continue;
+        if (e.checked_out_by != null) {
+            checked_out += e.kv_bytes;
+            continue;
+        }
         const max_shared = @min(e.tokens.len, prompt_tokens.len);
         var shared: usize = 0;
         while (shared < max_shared and e.tokens[shared] == prompt_tokens[shared]) shared += 1;
         if (shared < prefix_cache_mod.MIN_CANCELLED_COMMIT_TOKENS) continue;
-        if (best_used == null or e.kv_bytes > best_bytes) {
-            best_bytes = e.kv_bytes;
-            best_used = e.last_used;
+        if (pinned_used == null or e.kv_bytes > pinned_bytes) {
+            pinned_bytes = e.kv_bytes;
+            pinned_used = e.last_used;
         }
     }
-    return best_used;
+    return .{ .bytes = hc.residentBytes() -| checked_out -| pinned_bytes, .pinned_used = pinned_used };
 }
 
 /// With company and no room, evict LRU entries from the requesting model's hot cache (protecting the warm match
-/// `reclaimableBytesFor` pins, never a stale `last_restored_used` from an earlier request) and decide on the memory
+/// `reclaimableFor` pins, never a stale `last_restored_used` from an earlier request) and decide on the memory
 /// actually freed, never on credit.
 fn holdsAfterEviction(cache: ?*HotPrefixCache, prompt: []const u32, probe: *HoldProbe, evicted: *bool) bool {
     evicted.* = false;
     const has_company = probe.live > 0 or probe.sch.gen_reserve_bytes > 0;
     if (!holdsForMemory(probe.fitsWithCredit(0), has_company)) return false;
     const hc = cache orelse return true;
-    if (!probe.fitsWithCredit(hc.reclaimableBytesFor(prompt))) return true;
+    const rec = reclaimableFor(hc, prompt);
+    if (!probe.fitsWithCredit(rec.bytes)) return true;
     const saved_restored = hc.last_restored_used;
     defer hc.last_restored_used = saved_restored;
-    const pinned_used = pinnedMatchLastUsed(hc, prompt);
-    hc.last_restored_used = pinned_used;
+    hc.last_restored_used = rec.pinned_used;
     probe.last_evict_active = system.memoryNow().active;
-    const report = hc.evictLruToAdmit(prompt.len, probe, HoldProbe.fitsNow, pinned_used != null);
+    const report = hc.evictLruToAdmit(prompt.len, probe, HoldProbe.fitsNow, rec.pinned_used != null);
     evicted.* = report.entries > 0;
     return !report.admitted;
 }
