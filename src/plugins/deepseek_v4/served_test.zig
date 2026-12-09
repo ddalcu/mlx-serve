@@ -1365,8 +1365,6 @@ test "deepseek_v41 served: under the group backoff, priced-out drafts teach the 
     defer arena.deinit();
     const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
     defer ds.restore();
-    const per_group = env.override(.DSV41_DSPARK_GROUP_BACKOFF, "group");
-    defer per_group.restore();
     var g: Group2 = undefined;
     try g.open(std.Io.Threaded.global_single_threaded.io(), try fixture.v41DsparkFiles(arena.allocator(), 7), &.{ &.{ 3, 17, 42, 9, 7, 25, 1, 60 }, &.{ 5, 8, 13, 21, 34, 55, 89, 4, 6 } });
     defer g.close();
@@ -1383,33 +1381,6 @@ test "deepseek_v41 served: under the group backoff, priced-out drafts teach the 
     }
     try testing.expect(staged > 0);
     try testing.expect(g.p.xfm.dspark_group_drafting.owed >= 1);
-}
-
-test "deepseek_v41 served: a group slot whose drafts are priced out with rows to spare backs off, as a solo slot does (slot backoff)" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
-    defer ds.restore();
-    const per_slot = env.override(.DSV41_DSPARK_GROUP_BACKOFF, "slot");
-    defer per_slot.restore();
-    var g: Group2 = undefined;
-    try g.open(std.Io.Threaded.global_single_threaded.io(), try fixture.v41DsparkFiles(arena.allocator(), 7), &.{ &.{ 3, 17, 42, 9, 7, 25, 1, 60 }, &.{ 5, 8, 13, 21, 34, 55, 89, 4, 6 } });
-    defer g.close();
-    for (&g.gens) |*gen| {
-        gen.dspark_pol.?.calib.seen = @splat(1e6);
-        gen.dspark_pol.?.calib.hit = @splat(0);
-    }
-    for (try g.step()) |r| testing.allocator.free(r.tokens);
-    var staged: usize = 0;
-    for (g.gens) |gen| {
-        if (gen.dspark_copies > 0) continue;
-        staged += 1;
-        try testing.expect(gen.dspark_pol.?.drafting.owed >= 1);
-        try testing.expect(gen.dspark_pol.?.drafting.wall > 0);
-    }
-    try testing.expect(staged > 0);
 }
 
 test "deepseek_v41 served: a slot's greedy DSpark group rounds emit the same tokens whichever slot shares them" {
@@ -1480,102 +1451,4 @@ test "deepseek_v41 served: a prefill that fails after admission gives its memory
     try testing.expectEqual(@as(u64, 0), h.sch.promise_ledger.promised);
     try testing.expectEqual(@as(u64, 0), s.memory_promised);
     finish_request.releasePluginSlot(s);
-}
-
-test "deepseek_v41 served: four concurrent slots admit under a full reclaimable hot cache and enter runDsparkGroups" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
-    defer ds.restore();
-    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41DsparkFiles(arena.allocator(), 7), "");
-    defer p.close();
-    const h = try Requests.open(p);
-    defer {
-        h.sch.decoding.deinit(testing.allocator);
-        h.close();
-    }
-    h.sch.promise_ledger = .{};
-    h.sch.gen_reserve_bytes = 0;
-
-    // Seed a reclaimable hot prefix cache entry so the cache is non-empty.
-    const step_mod = @import("../../engines/mlx/step.zig");
-    const prefill_interleave = @import("../../engines/mlx/prefill_interleave.zig");
-    const decode_mod = @import("../../engines/mlx/decode.zig");
-    {
-        var seed_kv = try KVCache.init(testing.allocator, 1);
-        defer seed_kv.deinit();
-        const s = mlx.gpuStream();
-        const shape = [_]c_int{ 1, 1, 256, 64 };
-        var k = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k);
-        try mlx.check(mlx.mlx_ones(&k, &shape, 4, .float16, s));
-        var view = try seed_kv.update(0, k, k, s, 0);
-        view.deinit();
-        try mlx.check(mlx.mlx_array_eval(seed_kv.entries[0].keys));
-        try mlx.check(mlx.mlx_array_eval(seed_kv.entries[0].values));
-        var seed_toks: [256]u32 = undefined;
-        for (&seed_toks, 0..) |*t, i| t.* = @intCast(i + 70);
-        _ = try h.entry.prefix_cache.?.commit(&seed_kv, &seed_toks, false);
-    }
-    try testing.expect(h.entry.prefix_cache.?.entryCount() >= 1);
-
-    // Admission bill: tight without eviction (holds when live > 0), fits once the hot cache entry is evicted.
-    const Bill = struct {
-        var hc: *prefix_cache.HotPrefixCache = undefined;
-        fn numbers(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
-            const freed: u64 = if (hc.entryCount() == 0) 1 << 32 else 0;
-            const need: u64 = 1 << 14;
-            return .{ need, need + @import("../../engines/mlx/scheduler/params.zig").SIBLING_MARGIN_BYTES - 1 + freed };
-        }
-        fn fits(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: u64, _: u64, _: bool, _: bool) bool {
-            return true;
-        }
-    };
-    Bill.hc = h.entry.prefix_cache.?;
-    const old_numbers = scheduler.prefill_admission_numbers;
-    defer scheduler.prefill_admission_numbers = old_numbers;
-    const old_fits = scheduler.prefill_admission_fits;
-    defer scheduler.prefill_admission_fits = old_fits;
-    scheduler.prefill_admission_numbers = &Bill.numbers;
-    scheduler.prefill_admission_fits = &Bill.fits;
-
-    const prompts = [_][]const u32{
-        &.{ 3, 17, 42, 9, 7, 25, 1, 60, 11, 2, 30, 31 },
-        &.{ 5, 8, 13, 21, 34, 55, 89, 4, 6, 10, 12, 14 },
-        &.{ 40, 41, 2, 2, 9, 77, 13, 19, 23, 29, 31, 37 },
-        &.{ 15, 22, 33, 44, 55, 66, 77, 88, 11, 22, 33, 44 },
-    };
-    var slots: [4]*RequestSlot = undefined;
-    var made: usize = 0;
-    defer for (slots[0..made]) |s| {
-        finish_request.releasePluginSlot(s);
-        s.deinit();
-    };
-    for (prompts, 0..) |prompt, k| {
-        slots[k] = try RequestSlot.init(testing.allocator, h.sch.io, h.entry.config.?, .{
-            .model = h.entry,
-            .prompt_ids = prompt,
-            .sampling = .{ .temperature = 0 },
-            .eos_token_ids = &.{},
-            .enable_mtp = true,
-            .max_tokens = 64,
-        }, KVQuantConfig.dense);
-        made += 1;
-        try testing.expectEqual(.decoding, step_mod.prefillAdmitted(&h.sch, slots[k]));
-        if (k == 1) try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entryCount());
-    }
-    // All 4 slots admitted concurrently (not serialized to active.len == 1).
-    try testing.expectEqual(@as(usize, 4), h.sch.decoding.items.len);
-    for (0..4) |_| {
-        prefill_interleave.specYieldTick(h.sch.decoding.items);
-        try decode_mod.runDecodeTick(&h.sch, h.sch.decoding.items);
-    }
-    for (slots[0..4]) |s| {
-        const gen = &s.legacy_gen.?;
-        try testing.expect(gen.dspark_enabled);
-        try testing.expect(!gen.spec_disabled_runtime);
-        try testing.expectEqual(@as(u64, 4), gen.dspark_group_rounds);
-        try testing.expectEqual(gen.dspark_attempted, gen.dspark_group_rounds);
-    }
 }

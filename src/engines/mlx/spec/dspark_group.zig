@@ -191,9 +191,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         drafts[k] = .{ .ids = ids_k, .len = copy, .logits = &.{}, .confidence = &.{} };
         made += 1;
     }
-    const backoff = groupBackoff();
     var stage: [MAX_SLOTS]bool = undefined;
-    backoff.choose(&xfm.dspark_group_drafting, own[0..n], eligible[0..n], stage[0..n]);
+    xfm.dspark_group_drafting.chooseGroup(own[0..n], eligible[0..n], stage[0..n]);
     var staged: [MAX_SLOTS]usize = undefined;
     var n_stage: usize = 0;
     for (stage[0..n], 0..) |s, k| if (s) {
@@ -294,12 +293,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     const token_ms = cost.ms(n, n) / @as(f32, @floatFromInt(n));
     var learn: [MAX_SLOTS]bool = undefined;
     for (stage[0..n], rows_k[0..n], learn[0..n]) |s, b, *l| l.* = s and (b > 0 or rows < dflash_policy.MAX_GROUP_ROWS);
-    backoff.record(&xfm.dspark_group_drafting, own[0..n], stage[0..n], learn[0..n], rows_k[0..n], accepted[0..n], token_ms, cost.rowMs(), draft_ms);
-}
-
-fn groupBackoff() dflash_policy.GroupBackoff {
-    const v = env.span(.DSV41_DSPARK_GROUP_BACKOFF) orelse return .group;
-    return std.meta.stringToEnum(dflash_policy.GroupBackoff, v) orelse .group;
+    xfm.dspark_group_drafting.recordGroup(own[0..n], learn[0..n], rows_k[0..n], accepted[0..n], token_ms, cost.rowMs(), draft_ms);
 }
 
 /// Rows [lo, lo + n) of `logits` `[R, V]` (caller frees).

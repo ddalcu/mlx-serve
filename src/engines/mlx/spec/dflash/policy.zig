@@ -137,45 +137,25 @@ pub const Drafting = struct {
     pub fn countFollowed(self: *Drafting, drafted: bool, probe: bool) void {
         if (!drafted) self.skipped += 1 else if (probe) self.probes += 1;
     }
-};
 
-/// Which backoff decides whether a DSpark group round's slots stage-draft (`DSV41_DSPARK_GROUP_BACKOFF`).
-pub const GroupBackoff = enum {
-    /// The model's one backoff: every eligible slot drafts on the same rounds, and a round is scored on its totals, so
-    /// the stage pass is paid once for all of them.
-    group,
-    /// Each slot's own backoff, charged its share of the stage pass and its own rows.
-    slot,
-
-    /// Writes whether each slot stage-drafts this round to `stage`. `eligible[k]`: slot k can (no copied draft, a row to
-    /// spare); `own[k]`: its backoff, null for a slot without a policy, which always drafts.
-    pub fn choose(self: GroupBackoff, group: *Drafting, own: []const ?*Drafting, eligible: []const bool, stage: []bool) void {
-        switch (self) {
-            .slot => for (own, eligible, stage) |d, e, *s| {
-                s.* = e and if (d) |x| x.shouldDraft() else true;
-            },
-            .group => {
-                var consulted = false;
-                for (own, eligible) |d, e| consulted = consulted or (e and d != null);
-                const probes = group.probes;
-                const draft = !consulted or group.shouldDraft();
-                const probe = group.probes > probes;
-                for (own, eligible, stage) |d, e, *s| {
-                    s.* = e and (d == null or draft);
-                    if (e) if (d) |x| x.countFollowed(draft, probe);
-                }
-            },
+    /// Writes whether each slot stage-drafts this group round to `stage`: every eligible slot drafts on the same
+    /// rounds so the batched stage pass is paid once for all of them. `own[k]` is null for a slot without a policy,
+    /// which always drafts.
+    pub fn chooseGroup(self: *Drafting, own: []const ?*Drafting, eligible: []const bool, stage: []bool) void {
+        var consulted = false;
+        for (own, eligible) |d, e| consulted = consulted or (e and d != null);
+        const probes = self.probes;
+        const draft = !consulted or self.shouldDraft();
+        const probe = self.probes > probes;
+        for (own, eligible, stage) |d, e, *s| {
+            s.* = e and (d == null or draft);
+            if (e) if (d) |x| x.countFollowed(draft, probe);
         }
     }
 
-    /// What a round teaches the backoff: each stage-drafted slot's kept drafts (`accepted`) at the group's plain step a
-    /// token (`token_ms`) against the stage pass (`draft_ms`) and its verify rows (`rows`, `row_ms` each). `learn[k]`: slot
-    /// k's round says something about its drafts (it bought a row, or the verify had one to give); a slot that a full
-    /// verify left no row adds to neither side. Under `group` a round whose learning slots bought no row still pays the
-    /// stage pass; under `slot` each learning slot pays its share of it.
-    pub fn record(self: GroupBackoff, group: *Drafting, own: []const ?*Drafting, stage: []const bool, learn: []const bool, rows: []const u32, accepted: []const u32, token_ms: f32, row_ms: f32, draft_ms: f32) void {
-        var n_stage: u32 = 0;
-        for (stage) |s| n_stage += @intFromBool(s);
+    /// Scores one DSpark group round on its totals: kept drafts across learning slots at the group's plain step per
+    /// token (`token_ms`) against the shared stage pass (`draft_ms`) plus verified draft rows (`row_ms` each).
+    pub fn recordGroup(self: *Drafting, own: []const ?*Drafting, learn: []const bool, rows: []const u32, accepted: []const u32, token_ms: f32, row_ms: f32, draft_ms: f32) void {
         var kept: u32 = 0;
         var bought: u32 = 0;
         var taught = false;
@@ -184,13 +164,7 @@ pub const GroupBackoff = enum {
             bought += b;
             taught = taught or d != null;
         };
-        switch (self) {
-            .group => if (taught) group.record(@as(f32, @floatFromInt(kept)) * token_ms, draft_ms + @as(f32, @floatFromInt(bought)) * row_ms),
-            .slot => for (own, learn, rows, accepted) |d, l, b, a| if (l) if (d) |x| {
-                const spent = draft_ms / @as(f32, @floatFromInt(n_stage)) + @as(f32, @floatFromInt(b)) * row_ms;
-                x.record(@as(f32, @floatFromInt(a)) * token_ms, spent);
-            },
-        }
+        if (taught) self.record(@as(f32, @floatFromInt(kept)) * token_ms, draft_ms + @as(f32, @floatFromInt(bought)) * row_ms);
     }
 };
 
@@ -609,7 +583,7 @@ test "GroupCost: rows and states cost more, and a slower machine's rounds scale 
 
 const WARM: f32 = 10;
 
-fn simulateGroup(mode: GroupBackoff, group: *Drafting, own: *[4]Drafting, ticks: usize, rows: u32, kept: u32) [4]u32 {
+fn simulateGroup(group: *Drafting, own: *[4]Drafting, ticks: usize, rows: u32, kept: u32) [4]u32 {
     const cost: GroupCost = .{};
     const token_ms = cost.ms(4, 4) / 4;
     var ptrs: [4]?*Drafting = undefined;
@@ -618,7 +592,7 @@ fn simulateGroup(mode: GroupBackoff, group: *Drafting, own: *[4]Drafting, ticks:
     var drafted: [4]u32 = @splat(0);
     for (0..ticks) |_| {
         var stage: [4]bool = undefined;
-        mode.choose(group, &ptrs, &eligible, &stage);
+        group.chooseGroup(&ptrs, &eligible, &stage);
         var b: [4]u32 = @splat(0);
         var a: [4]u32 = @splat(0);
         for (stage, &b, &a, &drafted) |s, *bk, *ak, *dk| if (s) {
@@ -626,59 +600,48 @@ fn simulateGroup(mode: GroupBackoff, group: *Drafting, own: *[4]Drafting, ticks:
             ak.* = kept;
             dk.* += 1;
         };
-        mode.record(group, &ptrs, &stage, &stage, &b, &a, token_ms, cost.rowMs(), 8);
+        group.recordGroup(&ptrs, &stage, &b, &a, token_ms, cost.rowMs(), 8);
     }
     return drafted;
 }
 
-test "dspark group backoff: four staggered slots keeping their drafts draft every round together, where alone each probe lost" {
+test "dspark group backoff: four staggered slots keeping their drafts draft every round together" {
     var own: [4]Drafting = undefined;
     for (&own, 0..) |*d, k| d.* = .{ .owed = @intCast(k), .period = 4 };
     var group: Drafting = .{};
-    try testing.expectEqual([4]u32{ 64, 64, 64, 64 }, simulateGroup(.group, &group, &own, 64, 4, 3));
+    try testing.expectEqual([4]u32{ 64, 64, 64, 64 }, simulateGroup(&group, &own, 64, 4, 3));
     try testing.expect(group.period <= 2 and group.owed == 0);
     for (own, 0..) |d, k| try testing.expect(d.owed == k and d.period == 4);
-    var unused: Drafting = .{};
-    for (simulateGroup(.slot, &unused, &own, 64, 4, 3)) |n| try testing.expect(n < 16);
 }
 
 test "dspark group backoff: a group whose drafts buy no row, or keep too few, backs off to the longest wait" {
     var own: [4]Drafting = @splat(.{});
     var group: Drafting = .{ .gain = WARM, .wall = WARM };
-    for (simulateGroup(.group, &group, &own, 200, 0, 0)) |n| try testing.expect(n <= 12);
+    for (simulateGroup(&group, &own, 200, 0, 0)) |n| try testing.expect(n <= 12);
     try testing.expectEqual(Drafting.MAX_PERIOD, group.period);
     for (own) |d| try testing.expect(d.skipped == group.skipped and d.probes == group.probes and d.skipped > 150);
     var poor: Drafting = .{ .gain = WARM, .wall = WARM };
-    for (simulateGroup(.group, &poor, &own, 200, 4, 1)) |n| try testing.expect(n <= 20);
+    for (simulateGroup(&poor, &own, 200, 4, 1)) |n| try testing.expect(n <= 20);
     try testing.expectEqual(Drafting.MAX_PERIOD, poor.period);
 }
 
-test "dspark group backoff: a slot bought no row adds no loss to the group's round; per slot it recorded one" {
+test "dspark group backoff: a slot bought no row adds no loss to the group's round and leaves slot debt untouched" {
     var group: Drafting = .{};
     var own: [2]Drafting = @splat(.{ .gain = WARM, .wall = WARM });
     const ptrs = [_]?*Drafting{ &own[0], &own[1] };
     const stage = [_]bool{ true, true };
-    GroupBackoff.group.record(&group, &ptrs, &stage, &stage, &.{ 2, 0 }, &.{ 2, 0 }, 10, 4, 6);
+    group.recordGroup(&ptrs, &stage, &.{ 2, 0 }, &.{ 2, 0 }, 10, 4, 6);
     try testing.expectApproxEqAbs(@as(f32, 20), group.gain, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 14), group.wall, 1e-4);
     try testing.expectEqual(@as(u32, 0), group.owed);
     try testing.expect(own[0].wall == WARM and own[1].wall == WARM);
-    GroupBackoff.slot.record(&group, &ptrs, &stage, &stage, &.{ 2, 0 }, &.{ 2, 0 }, 10, 4, 6);
-    try testing.expectApproxEqAbs(@as(f32, 10.3), own[0].wall, 1e-4);
-    try testing.expectEqual(@as(u32, 0), own[0].owed);
-    try testing.expectEqual(@as(u32, 1), own[1].owed);
 }
 
-test "dspark group backoff: a slot a full verify left no row says nothing, under either rule" {
+test "dspark group backoff: a full verify leaving no learning slots records nothing" {
     var group: Drafting = .{};
     var own: [2]Drafting = @splat(.{ .gain = WARM, .wall = WARM });
     const ptrs = [_]?*Drafting{ &own[0], &own[1] };
-    const stage = [_]bool{ true, true };
-    const learn = [_]bool{ true, false };
-    GroupBackoff.slot.record(&group, &ptrs, &stage, &learn, &.{ 2, 0 }, &.{ 2, 0 }, 10, 4, 6);
-    try testing.expectApproxEqAbs(@as(f32, 10.3), own[0].wall, 1e-4);
-    try testing.expect(own[1].wall == WARM and own[1].owed == 0 and own[1].gain == WARM);
-    GroupBackoff.group.record(&group, &ptrs, &stage, &[_]bool{ false, false }, &.{ 0, 0 }, &.{ 0, 0 }, 10, 4, 6);
+    group.recordGroup(&ptrs, &[_]bool{ false, false }, &.{ 0, 0 }, &.{ 0, 0 }, 10, 4, 6);
     try testing.expect(group.wall == 0 and group.gain == 0 and group.owed == 0);
 }
 
@@ -688,14 +651,14 @@ test "dspark group backoff: one decision for every eligible slot, counted in eac
     const ptrs = [_]?*Drafting{ &own[0], null, &own[1], &own[2] };
     const eligible = [_]bool{ true, true, true, false };
     var stage: [4]bool = undefined;
-    GroupBackoff.group.choose(&group, &ptrs, &eligible, &stage);
+    group.chooseGroup(&ptrs, &eligible, &stage);
     try testing.expectEqual([4]bool{ false, true, false, false }, stage);
     try testing.expect(own[0].skipped == 1 and own[1].skipped == 1 and own[2].skipped == 0);
-    GroupBackoff.group.choose(&group, &ptrs, &eligible, &stage);
+    group.chooseGroup(&ptrs, &eligible, &stage);
     try testing.expectEqual([4]bool{ true, true, true, false }, stage);
     try testing.expect(group.probes == 1 and own[0].probes == 1 and own[1].probes == 1 and own[2].probes == 0);
     group.owed = 2;
-    GroupBackoff.group.choose(&group, &ptrs, &[_]bool{ false, true, false, false }, &stage);
+    group.chooseGroup(&ptrs, &[_]bool{ false, true, false, false }, &stage);
     try testing.expectEqual([4]bool{ false, true, false, false }, stage);
     try testing.expectEqual(@as(u32, 2), group.owed);
 }
@@ -709,16 +672,11 @@ test "dspark group backoff: cold start keeping zero drafts on round 0 backs off 
 
     var own_g: [4]Drafting = @splat(.{});
     var group: Drafting = .{};
-    for (simulateGroup(.group, &group, &own_g, 200, 0, 0)) |n| try testing.expect(n <= 12);
+    for (simulateGroup(&group, &own_g, 200, 0, 0)) |n| try testing.expect(n <= 12);
     try testing.expectEqual(Drafting.MAX_PERIOD, group.period);
 
     var zero_accept: Drafting = .{};
-    for (simulateGroup(.group, &zero_accept, &own_g, 200, 3, 0)) |n| try testing.expect(n <= 12);
+    for (simulateGroup(&zero_accept, &own_g, 200, 3, 0)) |n| try testing.expect(n <= 12);
     try testing.expectEqual(Drafting.MAX_PERIOD, zero_accept.period);
-
-    var own_s: [4]Drafting = @splat(.{});
-    var unused: Drafting = .{};
-    for (simulateGroup(.slot, &unused, &own_s, 200, 0, 0)) |n| try testing.expect(n <= 12);
-    for (own_s) |s| try testing.expectEqual(Drafting.MAX_PERIOD, s.period);
 }
 
