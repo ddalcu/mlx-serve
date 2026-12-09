@@ -4902,8 +4902,7 @@ pub const TpSumMode = enum(u8) { auto, bf16, f32 };
 pub const tp_moe_cap: usize = dkern.moe_fp4.max_rows;
 
 /// Rank 0's cap, which its plan carries so every rank takes the launches (bf16 parts) or the chain (f32 parts) at the
-/// same rows. Without NAX the routed chain catches the launches past 8 rows (an M1 Pro rank runs the chain 1.1x faster
-/// at 16), so those GPUs stop there.
+/// same rows. Without NAX the routed chain catches the launches past 8 rows, so those GPUs stop there.
 pub fn tpMoeRowsFor(nax: bool) usize {
     return if (nax) tp_moe_cap else 8;
 }
