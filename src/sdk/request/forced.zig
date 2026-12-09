@@ -15,22 +15,76 @@ pub const ThinkBound = struct {
     closer_id: u32,
     forced: []const u32,
     in_think: bool,
+    /// A channel opener that also starts the answer (Gemma 4's `<|channel>`) opens the thought only when this
+    /// token follows it (`thought`); null = the opener alone opens it.
+    opener_next: ?u32 = null,
     count: u32 = 0,
     cursor: usize = 0,
     fired: bool = false,
+    opener_seen: bool = false,
+
+    const StepKind = enum { unchanged, opened, closed, pending_opener };
+
+    fn stepPhase(self: *const ThinkBound, in_think: *bool, opener_seen: *bool, id: u32) StepKind {
+        const after_opener = opener_seen.*;
+        opener_seen.* = false;
+        if (id == self.closer_id) {
+            in_think.* = false;
+            return .closed;
+        } else if (after_opener and id == self.opener_next.?) {
+            in_think.* = true;
+            return .opened;
+        } else if (self.opener_id != null and id == self.opener_id.?) {
+            if (self.opener_next == null) {
+                in_think.* = true;
+                return .opened;
+            }
+            opener_seen.* = true;
+            return .pending_opener;
+        }
+        return .unchanged;
+    }
 
     pub fn observe(self: *ThinkBound, ids: []const u32) void {
         while (self.cursor < ids.len) : (self.cursor += 1) {
-            const id = ids[self.cursor];
-            if (id == self.closer_id) {
-                self.in_think = false;
-            } else if (self.opener_id != null and id == self.opener_id.?) {
-                self.in_think = true;
-                self.count = 0;
-            } else if (self.in_think) {
-                self.count += 1;
+            switch (self.stepPhase(&self.in_think, &self.opener_seen, ids[self.cursor])) {
+                .opened => self.count = 0,
+                .unchanged => if (self.in_think) {
+                    self.count += 1;
+                },
+                .closed, .pending_opener => {},
             }
         }
+    }
+
+    /// Whether tokens predicted after `pending` (already chosen as the next input, not yet in `generated_ids`)
+    /// fall inside an open think block.
+    pub fn inThinkAfter(self: *const ThinkBound, pending: ?u32) bool {
+        var in_t = self.in_think;
+        var seen = self.opener_seen;
+        if (pending) |id| _ = self.stepPhase(&in_t, &seen, id);
+        return in_t;
+    }
+
+    /// First index in `drafts` that flips `in_think` relative to the phase after `pending`, or null.
+    pub fn phaseChangeIndex(self: *const ThinkBound, pending: ?u32, drafts: []const u32) ?usize {
+        var in_t = self.in_think;
+        var seen = self.opener_seen;
+        if (pending) |id| _ = self.stepPhase(&in_t, &seen, id);
+        const start_in = in_t;
+        for (drafts, 0..) |id, idx| {
+            _ = self.stepPhase(&in_t, &seen, id);
+            if (in_t != start_in) return idx;
+        }
+        return null;
+    }
+
+    /// Single token ID that flips `in_think` on the very next token, or null if no single token can.
+    pub fn flipTriggerId(self: *const ThinkBound) ?u32 {
+        if (self.in_think) return self.closer_id;
+        if (self.opener_seen) return self.opener_next;
+        if (self.opener_next == null) return self.opener_id;
+        return null;
     }
 
     pub fn due(self: *const ThinkBound) bool {
@@ -89,6 +143,26 @@ test "ToolForce: the opener after the thought closes, the closer too at the dead
     try testing.expectEqualSlices(u32, &[_]u32{ 40, 41 }, open.due(&[_]u32{}, 0, 100).?.tokens);
 }
 
+test "ThinkBound: a channel opener opens the thought only with its confirming token" {
+    const CH: u32 = 100;
+    const CLOSE: u32 = 101;
+    const THOUGHT: u32 = 45518;
+    const forced = [_]u32{ 30, CLOSE, 32 };
+    var tb = ThinkBound{ .budget = 3, .opener_id = CH, .opener_next = THOUGHT, .closer_id = CLOSE, .forced = &forced, .in_think = false };
+
+    // `<|channel>thought` opens it, and the budget counts from there.
+    tb.observe(&[_]u32{ CH, THOUGHT, 1, 2 });
+    try testing.expect(!tb.due());
+    tb.observe(&[_]u32{ CH, THOUGHT, 1, 2, 3 });
+    try testing.expect(tb.due());
+
+    // After the thought closed, the answer's own `<|channel>` header never reopens it.
+    var answer = ThinkBound{ .budget = 3, .opener_id = CH, .opener_next = THOUGHT, .closer_id = CLOSE, .forced = &forced, .in_think = false };
+    answer.observe(&[_]u32{ CH, THOUGHT, 1, CLOSE, CH, 10, 1, 2, 3, 4, 5, 6 });
+    try testing.expect(!answer.in_think);
+    try testing.expect(!answer.due());
+}
+
 test "ThinkBound: counts only tokens inside the think block and fires at the budget" {
     const OPEN: u32 = 10;
     const CLOSE: u32 = 11;
@@ -118,4 +192,33 @@ test "ThinkBound: counts only tokens inside the think block and fires at the bud
     po.observe(&[_]u32{ 6, 7, 30, 31, CLOSE, 32, 40 });
     try testing.expect(!po.in_think);
     try testing.expect(!po.due());
+}
+
+test "ThinkBound: inThinkAfter and phaseChangeIndex track bare and two-token phase transitions" {
+    const OPEN: u32 = 10;
+    const CLOSE: u32 = 11;
+    const forced = [_]u32{ CLOSE };
+    var bare = ThinkBound{ .budget = 100, .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = true };
+    try testing.expect(bare.inThinkAfter(null));
+    try testing.expect(bare.inThinkAfter(5));
+    try testing.expect(!bare.inThinkAfter(CLOSE));
+    try testing.expectEqual(@as(?usize, 1), bare.phaseChangeIndex(5, &.{ 6, CLOSE, 7, 8 }));
+    // Once `pending` itself closes thinking, answer drafts after it stay in the answer phase.
+    try testing.expectEqual(@as(?usize, null), bare.phaseChangeIndex(CLOSE, &.{ 7, 8 }));
+    try testing.expectEqual(@as(?usize, 0), bare.phaseChangeIndex(CLOSE, &.{ OPEN, 9 }));
+
+    const CH: u32 = 100;
+    const THOUGHT: u32 = 45518;
+    var gemma = ThinkBound{ .budget = 100, .opener_id = CH, .opener_next = THOUGHT, .closer_id = CLOSE, .forced = &forced, .in_think = false };
+    try testing.expectEqual(@as(?usize, 1), gemma.phaseChangeIndex(5, &.{ CH, THOUGHT, 7 }));
+    gemma.observe(&.{ 5, CH });
+    try testing.expect(!gemma.inThinkAfter(null));
+    try testing.expect(gemma.inThinkAfter(THOUGHT));
+    try testing.expect(!gemma.inThinkAfter(9));
+    try testing.expectEqual(@as(?u32, CLOSE), bare.flipTriggerId());
+    bare.in_think = false;
+    try testing.expectEqual(@as(?u32, OPEN), bare.flipTriggerId());
+    try testing.expectEqual(@as(?u32, THOUGHT), gemma.flipTriggerId());
+    gemma.opener_seen = false;
+    try testing.expectEqual(@as(?u32, null), gemma.flipTriggerId());
 }

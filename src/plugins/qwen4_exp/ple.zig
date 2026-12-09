@@ -5,7 +5,7 @@ const std = @import("std");
 const qwen4_mod = @import("qwen4_exp.zig");
 const ple_gpu = @import("ple_gpu.zig");
 const mlx = @import("../../mlx/ffi.zig");
-const exl3 = @import("../../sdk/quant/exl3/format.zig");
+const ops = @import("../../mlx/ops.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const log = @import("../../sdk/util/log.zig");
 const io_util_mod = @import("../../sdk/util/io_util.zig");
@@ -31,6 +31,9 @@ const Qwen4Trace = @import("mtp.zig").Qwen4Trace;
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const qsaArraysAllEqual = @import("../../sdk/testing/parity.zig").qsaArraysAllEqual;
 const PleWeights = @import("weights.zig").PleWeights;
+const applyClosure = @import("../../engines/mlx/compiled.zig").applyClosure;
+const closureIn = @import("../../engines/mlx/compiled.zig").closureIn;
+const closureOut = @import("../../engines/mlx/compiled.zig").closureOut;
 
 pub var verify_fault_after_ple_row: ?usize = null;
 
@@ -93,13 +96,6 @@ pub fn advancePlePrev(entry: *SSMCacheEntry, prev: [8]u32, ids: []const u32, ctx
 /// Test meter: device reads of a batched tick's deferred PLE ids (one per group flush).
 pub var deferred_ple_group_syncs: u64 = 0;
 
-/// A deferred PLE leaf is filled after the build, so a build that reads its
-/// routing on the host (the EXL3 prefill GEMM, past `DECODE_ROWS_MAX` rows)
-/// would evaluate it empty: those widths gather eagerly.
-pub fn pleDeferrable(cfg: *const ModelConfig, rows: usize) bool {
-    return cfg.exl3 == null or rows <= exl3.kernels.DECODE_ROWS_MAX;
-}
-
 /// Host-side n-gram gather: `[B, S, ple_embed_dim]` bf16 for this chunk's
 /// token ids, advancing the token history. Serial: `entry`'s history over
 /// `[1, S]`. Batched (`ctx.batch_slots`): `[N, 1]`, each row hashed
@@ -110,7 +106,7 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
     // A pipelined serial step on the GPU arm leaves its history settle to the next forward:
     // by now those ids are evaluated, so the read waits on nothing.
     if (ctx.ple_pending) |p| if (p.gpu) try self.flushDeferredPle(ctx);
-    const emb_dim: usize = st.table.dim * st.hash.n_heads;
+    const emb_dim: usize = st.table.?.dim * st.hash.n_heads;
     const n: usize = mlx.mlx_array_size(token_ids);
     const batch: c_int = @intCast(n / @as(usize, @intCast(seq_len)));
     const shape = [_]c_int{ batch, seq_len, @intCast(emb_dim) };
@@ -127,14 +123,14 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
         }
         break :blk self.pleClaimSpecCapture(entry, n);
     };
-    if (ctx.batch_slots == null and st.gpu != null and mlx.streamIsGpu(self.s)) {
+    if (st.gpu != null and mlx.streamIsGpu(self.s)) {
         return self.pleEmbeddingGpu(ctx, st.gpu.?, token_ids, entry, layer, seq_len, capture, &shape);
     }
     // Packed bf16 on the host (RNE) so the upload is one copy — no
     // mid-graph eval, no GPU sync inside the layer loop.
     const pk = try self.allocator.alloc(u16, n * emb_dim);
     defer self.allocator.free(pk);
-    if (ctx.ple_defer and pleDeferrable(&self.config, n)) {
+    if (ctx.ple_defer) {
         if (ctx.ple_pending != null) return error.PlePendingAlreadySet;
         @memset(pk, 0);
         const emb = mlx.mlx_array_new_data(pk.ptr, &shape, 3, .bfloat16);
@@ -152,20 +148,32 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
     return mlx.mlx_array_new_data(pk.ptr, &shape, 3, .bfloat16);
 }
 
-/// GPU arm of a serial forward: the kernel reads the ids itself, lazy or not, so the build
+/// GPU arm of a serial or batched forward: the kernel reads the ids itself, lazy or not, so the build
 /// needs no host read. The history moves now (eager) or when the caller flushes or settles
 /// the pending record (`ple_defer`), before anything reads the history again.
 pub fn pleEmbeddingGpu(self: *Trunk, ctx: *ForwardCtx, tbl: ple_gpu.Table, token_ids: mlx.mlx_array, entry: *SSMCacheEntry, layer: usize, seq_len: c_int, capture: bool, shape: []const c_int) !mlx.mlx_array {
     const st = self.qwen4.?;
     if (ctx.ple_defer and ctx.ple_pending != null) return error.PlePendingAlreadySet;
-    const prev = plePrevOf(entry, st.hash.eos);
-    const flat = try ple_gpu.embed(self.s, tbl, &st.hash, &st.table, token_ids, prev[0 .. st.hash.ngram_size - 1]);
+    const ctx_len: usize = st.hash.ngram_size - 1;
+    const flat = if (ctx.batch_slots) |slots| blk: {
+        var prev_buf: [MAX_BATCH_ROWS * qwen4_mod.MAX_NGRAM_SIZE]u32 = undefined;
+        if (slots.len > MAX_BATCH_ROWS) return error.PleGroupTooWide;
+        for (slots, 0..) |sc, i| {
+            const e = &sc.ssm_entries.?[layer];
+            std.debug.assert(e.ple_prev_valid); // batchedGdnReady
+            @memcpy(prev_buf[i * ctx_len .. (i + 1) * ctx_len], e.ple_prev[0..ctx_len]);
+        }
+        break :blk try ple_gpu.embedBatched(self.s, tbl, &st.hash, &st.table.?, token_ids, prev_buf[0 .. slots.len * ctx_len], slots.len, @intCast(seq_len));
+    } else blk: {
+        const prev = plePrevOf(entry, st.hash.eos);
+        break :blk try ple_gpu.embed(self.s, tbl, &st.hash, &st.table.?, token_ids, prev[0..ctx_len]);
+    };
     defer _ = mlx.mlx_array_free(flat);
     var emb = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(emb);
     try mlx.check(mlx.mlx_reshape(&emb, flat, shape.ptr, @intCast(shape.len), self.s));
     if (!ctx.ple_defer) {
-        try self.pleSettleFromArray(token_ids, entry, capture);
+        try pleSettleCtx(self, ctx, token_ids, entry, layer, seq_len, capture);
         return emb;
     }
     var ids_ref = mlx.mlx_array_new();
@@ -193,7 +201,7 @@ pub fn pleClaimSpecCapture(self: *Trunk, entry: *SSMCacheEntry, n: usize) bool {
 pub fn flushDeferredPle(self: *Trunk, ctx: *ForwardCtx) !void {
     const p = ctx.ple_pending orelse return;
     if (p.gpu) {
-        try self.pleSettleFromArray(p.token_ids, p.entry, p.capture);
+        try pleSettleCtx(self, ctx, p.token_ids, p.entry, p.layer, p.seq_len, p.capture);
     } else {
         const dst = mlx.mlx_array_data_bfloat16(p.emb) orelse return error.PleLeafUnreadable;
         const out: [*]u16 = @constCast(dst);
@@ -267,7 +275,7 @@ pub fn deferredPleOnGpu(ctx: *const ForwardCtx) bool {
 
 pub fn releasePlePending(p: PlePending) void {
     if (p.emb.ctx != null) _ = mlx.mlx_array_free(p.emb);
-    _ = mlx.mlx_array_free(p.token_ids);
+    if (p.token_ids.ctx != null) _ = mlx.mlx_array_free(p.token_ids);
 }
 
 /// Drop a pending leaf without filling it (the forward that built on it
@@ -292,6 +300,28 @@ pub fn pleGatherBf16(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, e
     const ids_c = try self.pleEvalIds(token_ids);
     defer _ = mlx.mlx_array_free(ids_c);
     return self.pleFillFromIds(ctx, ids_c, entry, layer, seq_len, pk, capture);
+}
+
+/// Advance every batched slot's PLE n-gram history from resolved host token IDs.
+fn pleSettleBatchedHost(st: *const qwen4_mod.Qwen4State, slots: []const *ForwardCtx, layer: usize, seq_len: usize, capture: bool, ids: []const u32) void {
+    std.debug.assert(ids.len == slots.len * seq_len);
+    for (slots, 0..) |sc, i| {
+        const e = &sc.ssm_entries.?[layer];
+        std.debug.assert(e.ple_prev_valid); // batchedGdnReady
+        _ = pleAdvanceSerial(st, e, ids[i * seq_len .. (i + 1) * seq_len], capture);
+    }
+}
+
+/// Settle a GPU PLE forward for either batched (`ctx.batch_slots`) or serial history.
+fn pleSettleCtx(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, entry: *SSMCacheEntry, layer: usize, seq_len: c_int, capture: bool) !void {
+    const slots = ctx.batch_slots orelse return self.pleSettleFromArray(token_ids, entry, capture);
+    const st = self.qwen4.?;
+    const S: usize = @intCast(seq_len);
+    const ids_c = try self.pleEvalIds(token_ids);
+    defer _ = mlx.mlx_array_free(ids_c);
+    const ids = try self.pleHostIds(ids_c);
+    defer self.allocator.free(ids);
+    pleSettleBatchedHost(st, slots, layer, S, capture, ids);
 }
 
 /// The GPU arm's host half: read the ids (the one sync), advance the history.
@@ -367,27 +397,21 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
         for (slots, 0..) |sc, i| {
             const e = &sc.ssm_entries.?[layer];
             std.debug.assert(e.ple_prev_valid); // batchedGdnReady
-            const prev = e.ple_prev;
             const ids_i = ids[i * S .. (i + 1) * S];
-            if (capture) {
-                std.debug.assert(ctx_len + S <= e.spec_ple_tokens.len);
-                fillPleSpecTokens(e, prev[0..ctx_len], ids_i);
-                e.spec_ple_len = @intCast(ctx_len + S);
-            } else e.spec_ple_len = 0;
+            const prev = pleAdvanceSerial(st, e, ids_i, capture);
             st.hash.rowIds(prev[0..ctx_len], ids_i, rows[i * S * nh ..][0 .. S * nh]);
-            advancePlePrev(e, prev, ids_i, ctx_len);
         }
     } else {
         const prev = pleAdvanceSerial(st, entry, ids, capture);
         st.hash.rowIds(prev[0..ctx_len], ids, rows);
     }
-    const emb_dim: usize = st.table.dim * nh;
+    const emb_dim: usize = st.table.?.dim * nh;
     const host = try self.allocator.alloc(f32, n * emb_dim);
     defer self.allocator.free(host);
     var gclk: ProfClock = if (prof.profileFwdOn()) ProfClock.init() else undefined;
     // The pool's arm is a kv-length question; `ctx.moe_seq_offset` is the pre-chunk
     // position (`cache.step` is 0 forever on a GDN trunk).
-    st.table.gather(rows, host, @intCast(ctx.moe_seq_offset.*));
+    st.table.?.gather(rows, host, @intCast(ctx.moe_seq_offset.*));
     if (prof.profileFwdOn()) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
     std.debug.assert(pk.len == host.len);
     for (host, pk) |v, *o| o.* = qwen4_mod.bf16Rne(v);
@@ -471,18 +495,27 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     var value4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(value4);
     try mlx.check(mlx.mlx_reshape(&value4, value, &v_shape, 4, self.s));
-    var gv4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gv4);
-    try mlx.check(mlx.mlx_multiply(&gv4, g_sig, value4, self.s)); // [B,S,hc,hidden]
     const flat_shape = [_]c_int{ batch, seq_len, hc * hidden };
+    // Prefill widths: compiled kernels norm the gated value and run the conv tail, so the gated value `gv`
+    // is never stored; decode and verify keep the op chain.
+    const fused = seq_len >= PLE_TAIL_FUSED_ROWS and self.compiled_ple_gvn != null and self.compiled_ple_tail != null;
     var gv = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gv);
-    try mlx.check(mlx.mlx_reshape(&gv, gv4, &flat_shape, 3, self.s));
-    const gvn4 = try self.hcGroupNorm(gv, pw.norm_conv, batch, seq_len);
-    defer _ = mlx.mlx_array_free(gvn4);
     var gvn = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gvn);
-    try mlx.check(mlx.mlx_reshape(&gvn, gvn4, &flat_shape, 3, self.s));
+    if (fused) {
+        const gvn4 = (try applyClosure(self.compiled_ple_gvn, &.{ value4, g_sig, pw.norm_conv, self.rms_eps_arr })) orelse return error.PleClosure;
+        defer _ = mlx.mlx_array_free(gvn4);
+        try mlx.check(mlx.mlx_reshape(&gvn, gvn4, &flat_shape, 3, self.s));
+    } else {
+        var gv4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gv4);
+        try mlx.check(mlx.mlx_multiply(&gv4, g_sig, value4, self.s)); // [B,S,hc,hidden]
+        try mlx.check(mlx.mlx_reshape(&gv, gv4, &flat_shape, 3, self.s));
+        const gvn4 = try self.hcGroupNorm(gv, pw.norm_conv, batch, seq_len);
+        defer _ = mlx.mlx_array_free(gvn4);
+        try mlx.check(mlx.mlx_reshape(&gvn, gvn4, &flat_shape, 3, self.s));
+    }
 
     // Dilated depthwise causal conv over [state | gvn].
     const dilation: c_int = @intCast(cfg.ngram_size);
@@ -501,11 +534,17 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     var cat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cat);
     try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, self.s));
-    var conv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(conv);
-    try mlx.check(mlx.mlx_conv1d(&conv, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
-    const conv_act = try self.silu(conv);
-    defer _ = mlx.mlx_array_free(conv_act);
+    const out = if (fused) (try applyClosure(self.compiled_ple_tail, &.{ cat, pw.conv_w, value4, g_sig })) orelse return error.PleClosure else blk: {
+        var conv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(conv);
+        try mlx.check(mlx.mlx_conv1d(&conv, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
+        const conv_act = try self.silu(conv);
+        defer _ = mlx.mlx_array_free(conv_act);
+        var sum = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_add(&sum, gv, conv_act, self.s));
+        break :blk sum;
+    };
+    errdefer _ = mlx.mlx_array_free(out);
     // New state = the last state_len rows of the concat (materialized —
     // a view outliving `cat` pins the whole buffer).
     {
@@ -525,13 +564,210 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
         entry.spec_ple_input = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
     }
-    var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_add(&out, gv, conv_act, self.s));
     if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.ple_out, out);
     return out;
 }
 
+/// Rows from which a PLE forward takes the compiled kernels; fewer (decode, verify) keep the op chain.
+pub const PLE_TAIL_FUSED_ROWS: c_int = 17;
+
+fn closureStream(payload: ?*anyopaque) mlx.mlx_stream {
+    return @as(*const mlx.mlx_stream, @ptrCast(@alignCast(payload.?))).*;
+}
+
+/// The conv input `rms_norm(g·v)·w` over each stream's `hidden`, from the value `[B,S,1,H]` and gate `[B,S,hc,1]`:
+/// the mean square is the gate's square times the value's, so only `[B,S]` is reduced and the gated value is
+/// never stored. f32 inside, one rounding. Payload: the `mlx_stream`.
+pub fn pleGvnCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+    const s = closureStream(payload);
+    var in: [4]mlx.mlx_array = undefined;
+    for (&in, 0..) |*a, i| a.* = closureIn(input, i) orelse return -1;
+    defer for (in) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const out = pleGvn(s, in[0], in[1], in[2], in[3]) catch return -1;
+    return closureOut(res, out);
+}
+
+fn pleGvn(s: mlx.mlx_stream, value4: mlx.mlx_array, gate: mlx.mlx_array, w: mlx.mlx_array, eps: mlx.mlx_array) !mlx.mlx_array {
+    var g = ops.Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const v = try g.astype(value4, .float32);
+    const ms = try g.mean(try g.mul(v, v), -1, true);
+    const gt = try g.astype(gate, .float32);
+    const r = try g.rsqrt(try g.add(try g.mul(try g.mul(gt, gt), ms), eps));
+    const y = try g.mul(try g.mul(try g.mul(gt, v), r), try g.astype(w, .float32));
+    return g.escape(try g.astype(y, mlx.mlx_array_dtype(value4)));
+}
+
+/// `g·v + silu(conv1d(cat, w))` for the depthwise causal conv, in `[B,S,hc,H]`: the K taps as shifted views of
+/// `cat`, summed in f32 as conv1d's accumulator, `g·v` rounded as the op chain rounds it. The dilation is `cat`'s
+/// state rows over K-1. Payload: the `mlx_stream`.
+pub fn pleTailCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+    const s = closureStream(payload);
+    var in: [4]mlx.mlx_array = undefined;
+    for (&in, 0..) |*a, i| a.* = closureIn(input, i) orelse return -1;
+    defer for (in) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const out = pleTail(s, in[0], in[1], in[2], in[3]) catch return -1;
+    return closureOut(res, out);
+}
+
+fn pleTail(s: mlx.mlx_stream, cat: mlx.mlx_array, w: mlx.mlx_array, value4: mlx.mlx_array, gate: mlx.mlx_array) !mlx.mlx_array {
+    const b = mlx.mlx_array_shape(gate)[0];
+    const n = mlx.mlx_array_shape(gate)[1];
+    const hc = mlx.mlx_array_shape(gate)[2];
+    const h = mlx.mlx_array_shape(value4)[3];
+    const rows = mlx.mlx_array_shape(cat)[1];
+    const taps = mlx.mlx_array_shape(w)[1];
+    const dilation = @divExact(rows - n, taps - 1);
+    var g = ops.Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const cat4 = try g.reshape(cat, &.{ b, rows, hc, h });
+    var acc: ?mlx.mlx_array = null;
+    for (0..@intCast(taps)) |ku| {
+        const k: c_int = @intCast(ku);
+        const view = try g.slice(cat4, &.{ 0, k * dilation, 0, 0 }, &.{ b, k * dilation + n, hc, h });
+        const tap = try g.reshape(try g.slice(w, &.{ 0, k, 0 }, &.{ hc * h, k + 1, 1 }), &.{ hc, h });
+        const prod = try g.mul(try g.astype(view, .float32), try g.astype(tap, .float32));
+        acc = if (acc) |a| try g.add(a, prod) else prod;
+    }
+    const conv = try g.astype(acc.?, mlx.mlx_array_dtype(cat));
+    const act = try g.mul(conv, try g.sigmoid(conv));
+    const out = try g.add(try g.mul(gate, value4), act);
+    return g.escape(try g.reshape(out, &.{ b, n, hc * h }));
+}
+
 // ── tests ──
+
+fn pleRandBf16(s: mlx.mlx_stream, rnd: std.Random, shape: []const c_int, scale: f32) !mlx.mlx_array {
+    var n: usize = 1;
+    for (shape) |d| n *= @intCast(d);
+    const host = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(host);
+    for (host) |*v| v.* = rnd.floatNorm(f32) * scale;
+    const f = mlx.mlx_array_new_data(host.ptr, shape.ptr, @intCast(shape.len), .float32);
+    defer _ = mlx.mlx_array_free(f);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&out, f, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+fn pleCompile(cb: anytype, s: *mlx.mlx_stream) !mlx.mlx_closure {
+    const raw = mlx.mlx_closure_new_func_payload(cb, @ptrCast(s), null);
+    defer _ = mlx.mlx_closure_free(raw);
+    var c = mlx.mlx_closure{ .ctx = null };
+    try mlx.check(mlx.mlx_compile(&c, raw, false));
+    return c;
+}
+
+fn pleCat(g: *ops.Graph, a: mlx.mlx_array, b: mlx.mlx_array) !mlx.mlx_array {
+    const vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ a, b }, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    return g.call(mlx.mlx_concatenate_axis, .{ vec, @as(c_int, 1) });
+}
+
+const PleErr = struct {
+    sum: f64 = 0,
+    max: f64 = 0,
+    fn add(e: *PleErr, got: f32, want: f64) void {
+        const d = @abs(got - want);
+        e.sum += d;
+        e.max = @max(e.max, d);
+    }
+    fn noWorse(e: PleErr, shipped: PleErr) !void {
+        try std.testing.expect(e.sum <= shipped.sum and e.max <= shipped.max);
+    }
+};
+
+test "PLE compiled kernels: the normed gated value and the conv tail no worse than the op chain vs f64" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var s = mlx.gpuStream();
+    const gvn_c = try pleCompile(&pleGvnCallback, &s);
+    defer _ = mlx.mlx_closure_free(gvn_c);
+    const tail_c = try pleCompile(&pleTailCallback, &s);
+    defer _ = mlx.mlx_closure_free(tail_c);
+    var prng = std.Random.DefaultPrng.init(0x91e7a);
+    const rnd = prng.random();
+    const hc: usize = 4;
+    const hd: usize = 128;
+    const ch = hc * hd;
+    const taps: usize = 4;
+    const dil: usize = 3;
+    const state: usize = (taps - 1) * dil;
+    const eps: f32 = 1e-6;
+    const eps_arr = mlx.mlx_array_new_float(eps);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const ones_h = try g.ones(&.{@intCast(hd)}, .bfloat16);
+    for ([_][2]usize{ .{ 1, 17 }, .{ 2, 37 }, .{ 1, 1001 } }) |bn| {
+        const b = bn[0];
+        const n = bn[1];
+        const bi: c_int = @intCast(b);
+        const ni: c_int = @intCast(n);
+        const value4 = try g.adopt(try pleRandBf16(s, rnd, &.{ bi, ni, 1, @intCast(hd) }, 1.0));
+        const gate = try g.sigmoid(try g.adopt(try pleRandBf16(s, rnd, &.{ bi, ni, @intCast(hc), 1 }, 2.0)));
+        const wn = try g.adopt(try pleRandBf16(s, rnd, &.{ @intCast(hc), @intCast(hd) }, 1.0));
+        const wc = try g.adopt(try pleRandBf16(s, rnd, &.{ @intCast(ch), @intCast(taps), 1 }, 0.5));
+        const st = try g.adopt(try pleRandBf16(s, rnd, &.{ bi, @intCast(state), @intCast(ch) }, 1.0));
+        const flat = [_]c_int{ bi, ni, @intCast(ch) };
+
+        const gv = try g.reshape(try g.mul(gate, value4), &flat);
+        const gvn_old = try g.reshape(try g.mul(try g.rmsNorm(try g.reshape(gv, &.{ bi, ni, @intCast(hc), @intCast(hd) }), ones_h, eps), wn), &flat);
+        const cat_old = try pleCat(&g, st, gvn_old);
+        const conv = try g.call(mlx.mlx_conv1d, .{ cat_old, wc, @as(c_int, 1), @as(c_int, 0), @as(c_int, @intCast(dil)), @as(c_int, @intCast(ch)) });
+        const out_old = try g.add(gv, try g.mul(conv, try g.sigmoid(conv)));
+
+        const gvn_new = try g.reshape(try g.adopt((try applyClosure(gvn_c, &.{ value4, gate, wn, eps_arr })).?), &flat);
+        const cat_new = try pleCat(&g, st, gvn_new);
+        const out_new = try g.adopt((try applyClosure(tail_c, &.{ cat_new, wc, value4, gate })).?);
+        try std.testing.expectEqual(mlx.mlx_array_dtype(out_old), mlx.mlx_array_dtype(out_new));
+
+        var host: [9][]f32 = undefined;
+        for (&host, [_]mlx.mlx_array{ value4, gate, wn, wc, st, gvn_old, gvn_new, out_old, out_new }) |*h, x| h.* = try qwen4ReadF32(a, x, s);
+        defer for (host) |h| a.free(h);
+        const v, const gt, const w_n, const w_c, const sv, const go, const gn, const oo, const on = host;
+        const ref_gvn = try a.alloc(f64, b * (state + n) * ch);
+        defer a.free(ref_gvn);
+        var e_gvn_old: PleErr = .{};
+        var e_gvn_new: PleErr = .{};
+        var e_out_old: PleErr = .{};
+        var e_out_new: PleErr = .{};
+        for (0..b) |bb| {
+            for (0..state) |i| for (0..ch) |c| {
+                ref_gvn[(bb * (state + n) + i) * ch + c] = sv[(bb * state + i) * ch + c];
+            };
+            for (0..n) |i| for (0..hc) |c| {
+                var ms: f64 = 0;
+                for (0..hd) |j| {
+                    const x = @as(f64, gt[(bb * n + i) * hc + c]) * v[(bb * n + i) * hd + j];
+                    ms += x * x;
+                }
+                const r = 1 / @sqrt(ms / @as(f64, @floatFromInt(hd)) + eps);
+                for (0..hd) |j| {
+                    const want = @as(f64, gt[(bb * n + i) * hc + c]) * v[(bb * n + i) * hd + j] * r * w_n[c * hd + j];
+                    ref_gvn[(bb * (state + n) + state + i) * ch + c * hd + j] = want;
+                    const at = (bb * n + i) * ch + c * hd + j;
+                    e_gvn_old.add(go[at], want);
+                    e_gvn_new.add(gn[at], want);
+                }
+            };
+            for (0..n) |i| for (0..ch) |c| {
+                var acc: f64 = 0;
+                for (0..taps) |k| acc += @as(f64, w_c[c * taps + k]) * ref_gvn[(bb * (state + n) + i + k * dil) * ch + c];
+                const want = @as(f64, gt[(bb * n + i) * hc + c / hd]) * v[(bb * n + i) * hd + c % hd] + acc / (1 + @exp(-acc));
+                e_out_old.add(oo[(bb * n + i) * ch + c], want);
+                e_out_new.add(on[(bb * n + i) * ch + c], want);
+            };
+        }
+        try e_gvn_new.noWorse(e_gvn_old);
+        try e_out_new.noWorse(e_out_old);
+    }
+}
 
 test "pleClaimSpecCapture: two S>1 entries keep their own prev ++ ids" {
     const t = std.testing;
@@ -981,7 +1217,7 @@ test "deferred PLE at N rows: every row's capacity is checked against its OWN wi
 // ── qwen4 PLE: the GPU arm against the host gather (synthetic table, no model) ──
 
 /// A zeroed Trunk carrying only what `pleEmbedding` reads, over a synthetic 4-bit table.
-/// With `gate` the table goes through `ple_gpu.load`, so the `--ple-gpu` switch is what is tested;
+/// With `gate` the table goes through `ple_gpu.load`, so the forced arm (`--ple-gpu` / `--no-ple-gpu`) is what is tested;
 /// without it the table is wrapped directly, because `load`'s working-set gate (table plus
 /// 16 GB headroom) rightly picks the host gather on a small CI runner, and these tests are
 /// about the arms, not the gate. `arm(false)` hides the table buffer to run the host gather.
@@ -996,7 +1232,7 @@ pub const PleArmFixture = struct {
     pub fn init(self: *PleArmFixture, gate: ?bool) !void {
         const hash = try qwen4_mod.NgramHash.init(1000, 3, 8, 500, 1, 1234, 0, 999);
         self.fx = try ple_gpu.writeFixture(4, hash.total_rows, 64, 32, 21);
-        self.gpu = if (gate) |on| ple_gpu.load(&self.fx.table, on, 0) else try ple_gpu.wrap(&self.fx.table);
+        self.gpu = if (gate) |on| ple_gpu.load(&self.fx.table, if (on) .on else .off, 0, 0) else try ple_gpu.wrap(&self.fx.table);
         self.st = .{ .hash = hash, .table = self.fx.table, .gpu = self.gpu };
         self.xfm_bytes = @splat(0);
         self.cache_bytes = @splat(0);
@@ -1154,12 +1390,26 @@ test "qwen4 PLE gpu arm: MTP rounds with partial accepts leave the host gather's
     try testing.expect(partial > 0);
 }
 
-test "qwen4 PLE gpu arm: batched slots keep the host gather, a serial forward dispatches the kernel" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+test "qwen4 PLE gpu arm: batched and serial forwards dispatch the kernel bit-equal to host gather" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var fx: PleArmFixture = undefined;
     try fx.init(null);
     defer fx.deinit();
-    try fx.arm(true);
+    var e0_h = [_]SSMCacheEntry{pleArmEntry()};
+    var e1_h = [_]SSMCacheEntry{pleArmEntry()};
+    e0_h[0].ple_prev = .{ 5, 6, 0, 0, 0, 0, 0, 0 };
+    e0_h[0].ple_prev_valid = true;
+    e1_h[0].ple_prev = .{ 7, 999, 0, 0, 0, 0, 0, 0 };
+    e1_h[0].ple_prev_valid = true;
+    var s0_h = fx.ctx();
+    s0_h.ssm_entries = &e0_h;
+    var s1_h = fx.ctx();
+    s1_h.ssm_entries = &e1_h;
+    const slots_h = [_]*ForwardCtx{ &s0_h, &s1_h };
+    var bctx_h = fx.ctx();
+    bctx_h.batch_slots = &slots_h;
+    var merged_h = pleArmEntry();
+
     var e0 = [_]SSMCacheEntry{pleArmEntry()};
     var e1 = [_]SSMCacheEntry{pleArmEntry()};
     e0[0].ple_prev = .{ 5, 6, 0, 0, 0, 0, 0, 0 };
@@ -1174,25 +1424,108 @@ test "qwen4 PLE gpu arm: batched slots keep the host gather, a serial forward di
     var bctx = fx.ctx();
     bctx.batch_slots = &slots;
     var merged = pleArmEntry();
-    const d0 = ple_gpu.dispatches;
+
     const both = pleArmIds(&[_]u32{ 11, 12 }, 2);
     defer _ = mlx.mlx_array_free(both);
+
+    try fx.arm(false);
+    const eh = try fx.xfm().pleEmbedding(&bctx_h, both, &merged_h, 0, 1);
+    defer _ = mlx.mlx_array_free(eh);
+    const want = try pleArmRead(eh);
+    defer testing.allocator.free(want);
+
+    try fx.arm(true);
+    const d0 = ple_gpu.dispatches;
     const eb = try fx.xfm().pleEmbedding(&bctx, both, &merged, 0, 1);
     defer _ = mlx.mlx_array_free(eb);
-    try testing.expectEqual(d0, ple_gpu.dispatches);
+    try testing.expectEqual(d0 + 1, ple_gpu.dispatches);
+    const got_b = try pleArmRead(eb);
+    defer testing.allocator.free(got_b);
+    try testing.expectEqualSlices(u16, want, got_b);
+    try expectPleHistoryEqual(&e0_h[0], &e0[0]);
+    try expectPleHistoryEqual(&e1_h[0], &e1[0]);
+
     var serial = fx.ctx();
     const got = try pleArmEmbed(&fx, &serial, &e0[0], &[_]u32{13}, true);
     defer testing.allocator.free(got);
-    try testing.expectEqual(d0 + 1, ple_gpu.dispatches);
+    try testing.expectEqual(d0 + 2, ple_gpu.dispatches);
 }
 
-test "qwen4 PLE gpu arm: without --ple-gpu the load wraps no table buffer and a forward never dispatches" {
+test "qwen4 PLE gpu arm: deferred batched forward settles history and spec capture bit-equal to host gather" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var fx: PleArmFixture = undefined;
+    try fx.init(null);
+    defer fx.deinit();
+    const x = fx.xfm();
+    x.spec_capture_ssm = true;
+
+    var e0_h = [_]SSMCacheEntry{pleArmEntry()};
+    var e1_h = [_]SSMCacheEntry{pleArmEntry()};
+    e0_h[0].ple_prev = .{ 5, 6, 0, 0, 0, 0, 0, 0 };
+    e0_h[0].ple_prev_valid = true;
+    e1_h[0].ple_prev = .{ 7, 999, 0, 0, 0, 0, 0, 0 };
+    e1_h[0].ple_prev_valid = true;
+    var s0_h = fx.ctx();
+    s0_h.ssm_entries = &e0_h;
+    var s1_h = fx.ctx();
+    s1_h.ssm_entries = &e1_h;
+    const slots_h = [_]*ForwardCtx{ &s0_h, &s1_h };
+    var bctx_h = fx.ctx();
+    bctx_h.batch_slots = &slots_h;
+    bctx_h.ple_defer = false;
+    var merged_h = pleArmEntry();
+
+    var e0 = [_]SSMCacheEntry{pleArmEntry()};
+    var e1 = [_]SSMCacheEntry{pleArmEntry()};
+    e0[0].ple_prev = .{ 5, 6, 0, 0, 0, 0, 0, 0 };
+    e0[0].ple_prev_valid = true;
+    e1[0].ple_prev = .{ 7, 999, 0, 0, 0, 0, 0, 0 };
+    e1[0].ple_prev_valid = true;
+    var s0 = fx.ctx();
+    s0.ssm_entries = &e0;
+    var s1 = fx.ctx();
+    s1.ssm_entries = &e1;
+    const slots = [_]*ForwardCtx{ &s0, &s1 };
+    var bctx = fx.ctx();
+    bctx.batch_slots = &slots;
+    bctx.ple_defer = true;
+    var merged = pleArmEntry();
+
+    const ids = pleArmIds(&[_]u32{ 11, 999, 12, 13 }, 2);
+    defer _ = mlx.mlx_array_free(ids);
+
+    try fx.arm(false);
+    const eh = try x.pleEmbedding(&bctx_h, ids, &merged_h, 0, 2);
+    defer _ = mlx.mlx_array_free(eh);
+    const want = try pleArmRead(eh);
+    defer testing.allocator.free(want);
+
+    try fx.arm(true);
+    const d0 = ple_gpu.dispatches;
+    const eb = try x.pleEmbedding(&bctx, ids, &merged, 0, 2);
+    defer _ = mlx.mlx_array_free(eb);
+    try testing.expect(bctx.ple_pending != null and bctx.ple_pending.?.gpu);
+    try testing.expectEqual(d0 + 1, ple_gpu.dispatches);
+    x.spec_capture_ssm = false;
+    try x.flushDeferredPle(&bctx);
+    try testing.expect(bctx.ple_pending == null);
+
+    const got = try pleArmRead(eb);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u16, want, got);
+    try expectPleHistoryEqual(&e0_h[0], &e0[0]);
+    try expectPleHistoryEqual(&e1_h[0], &e1[0]);
+    try testing.expect(e0[0].spec_ple_len > 0);
+    try testing.expect(e1[0].spec_ple_len > 0);
+}
+
+test "qwen4 PLE gpu arm: with --no-ple-gpu the load wraps no table buffer and a forward never dispatches" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     var off: PleArmFixture = undefined;
     try off.init(false);
     defer off.deinit();
     try testing.expect(off.gpu == null);
-    try testing.expect(!off.st.table.gpu_owns_map);
+    try testing.expect(!off.st.table.?.gpu_owns_map);
     var ctx = off.ctx();
     var e = pleArmEntry();
     const d0 = ple_gpu.dispatches;
@@ -1203,5 +1536,5 @@ test "qwen4 PLE gpu arm: without --ple-gpu the load wraps no table buffer and a 
     var on: PleArmFixture = undefined;
     try on.init(null);
     defer on.deinit();
-    try testing.expect(on.gpu != null and on.st.table.gpu_owns_map);
+    try testing.expect(on.gpu != null and on.st.table.?.gpu_owns_map);
 }

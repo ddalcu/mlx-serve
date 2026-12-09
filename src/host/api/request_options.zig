@@ -30,6 +30,19 @@ const StreamMode = @import("chat_stream.zig").StreamMode;
 /// "pure novel" (PLD overhead-only). Re-tune by sweeping `enable_pld` on/off
 /// across an echo-heavy vs novel-content prompt set and picking the threshold
 /// that maximizes (echo_speedup / novel_overhead).
+/// Recall's exemption from the spec gate, the ONE copy all three surfaces
+/// (chat-completions, Anthropic, Responses) call: a record for this
+/// tokenizer holds this request's prompt tail, AND the request's peer may
+/// touch the record at all — loopback, or --recall-shared. Keyed/LAN peers
+/// never exempt the gate: a record hit decodes measurably faster, which
+/// would let them probe what other clients' conversations held.
+pub fn recallGateExempts(stream: *const @import("../http/conn.zig").Conn, tok: ?*const @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer, prompt_ids: []const u32) bool {
+    const engine = @import("../engines/mlx.zig");
+    const auth = @import("../http/auth.zig");
+    const t = tok orelse return false;
+    return engine.recallExempts(t, prompt_ids, auth.peerIsLoopback(stream));
+}
+
 pub const spec_gate_threshold: f32 = 0.01;
 
 /// MTP-vs-PLD coexistence routing. When a model has BOTH a trained MTP head and
@@ -71,24 +84,42 @@ pub const KV_ATTN_AUTO_CROSSOVER_TOKENS: usize = 8192;
 
 /// Pure resolution core (unit-tested): explicit per-request choice >
 /// server mode; `auto` = fused iff the request's EFFECTIVE cache scheme is
-/// .affine and the prompt clears the crossover.
-pub fn resolveKvAttnFusedPure(mode: KvAttnMode, explicit: ?bool, prompt_len: usize, scheme: kv_quant_mod.Scheme) bool {
+/// .affine and the prompt clears `crossover`.
+pub fn resolveKvAttnFusedPureAt(mode: KvAttnMode, explicit: ?bool, prompt_len: usize, scheme: kv_quant_mod.Scheme, crossover: usize) bool {
     if (explicit) |e| return e;
     return switch (mode) {
         .dense => false,
         .fused => true,
-        .auto => scheme == .affine and prompt_len >= KV_ATTN_AUTO_CROSSOVER_TOKENS,
+        .auto => scheme == .affine and prompt_len >= crossover,
     };
 }
 
-/// Wrapper reading the live server config + scheduler default scheme.
-/// Exact decode (a DFlash drafter bound) reads every row through `row_attn`
-/// over the dense view: the packed kernels neither take a draft tree's mask
-/// nor give a serial step and a verify row the same bits.
-pub fn resolveKvAttnFused(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) bool {
-    if (config.rowExactDecode()) return false;
+pub fn resolveKvAttnFusedPure(mode: KvAttnMode, explicit: ?bool, prompt_len: usize, scheme: kv_quant_mod.Scheme) bool {
+    return resolveKvAttnFusedPureAt(mode, explicit, prompt_len, scheme, KV_ATTN_AUTO_CROSSOVER_TOKENS);
+}
+
+pub const KvAttnFlags = struct {
+    fused: bool,
+    verify_fused: bool,
+};
+
+/// Resolve both non-verify and open-verify packed KV read flags in one pass.
+/// Exact decode (a DFlash drafter bound) reads every row through `row_attn` over the dense view;
+/// otherwise `verify_fused` honors a plugin-declared `kv_attn_auto_crossover` in `auto` mode
+/// while `fused` stays at `KV_ATTN_AUTO_CROSSOVER_TOKENS`.
+pub fn resolveKvAttnFlags(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) KvAttnFlags {
+    if (config.rowExactDecode()) return .{ .fused = false, .verify_fused = false };
     const scheme: kv_quant_mod.Scheme = (kv_override orelse configuredKvQuantFor(config)).scheme;
-    return resolveKvAttnFusedPure(http_server.serverState().server_config.kv_attn_mode, explicit, prompt_len, scheme);
+    const mode = http_server.serverState().server_config.kv_attn_mode;
+    const verify_crossover = config.kv_attn_auto_crossover orelse KV_ATTN_AUTO_CROSSOVER_TOKENS;
+    return .{
+        .fused = resolveKvAttnFusedPureAt(mode, explicit, prompt_len, scheme, KV_ATTN_AUTO_CROSSOVER_TOKENS),
+        .verify_fused = resolveKvAttnFusedPureAt(mode, explicit, prompt_len, scheme, verify_crossover),
+    };
+}
+
+pub fn resolveKvAttnFused(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) bool {
+    return resolveKvAttnFlags(config, explicit, prompt_len, kv_override).fused;
 }
 
 /// Per-request `kv_attn_mode` body field: "fused" | "dense" force the read
@@ -219,7 +250,13 @@ pub fn requestEnableDrafter(explicit: ?std.json.Value, gemma_loaded: bool, dflas
     return !archBlocksAssistantSidecar(has_hybrid_layers, dflash_loaded);
 }
 
-pub const RequestSpec = struct { use_mtp: bool, use_drafter: bool, use_pld: bool };
+pub const RequestSpec = struct {
+    use_mtp: bool,
+    use_drafter: bool,
+    use_pld: bool,
+    /// Resident MTP head rides alongside DFlash for automatic mid-request handoff.
+    use_mtp_standby: bool = false,
+};
 
 /// Generation requests between the router and their response's end (`router.handleConnection`).
 pub var text_gen_live = std.atomic.Value(u32).init(0);
@@ -264,6 +301,7 @@ pub fn requestSpecModes(
         .use_mtp = use_mtp,
         .use_drafter = use_drafter,
         .use_pld = !use_mtp and !use_drafter and spec_ok and enable_pld,
+        .use_mtp_standby = use_dflash and enable_mtp and mtp_loaded,
     };
 }
 
@@ -425,6 +463,31 @@ test "resolveKvAttnFused: exact decode never reads packed KV, even when a reques
     try std.testing.expect(resolveKvAttnFused(&cfg, true, 8192, kv8));
 }
 
+test "resolveKvAttnFlags: plugin-declared crossover applies only to verify widths, keeping single-row at host default" {
+    const t = std.testing;
+    const prev = http_server.serverState().server_config.kv_attn_mode;
+    defer http_server.serverState().server_config.kv_attn_mode = prev;
+    http_server.serverState().server_config.kv_attn_mode = .auto;
+    const kv8 = kv_quant_mod.KVQuantConfig.affine(8);
+
+    var cfg = model_mod.ModelConfig{};
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, null, 32, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = true, .verify_fused = true }, resolveKvAttnFlags(&cfg, null, KV_ATTN_AUTO_CROSSOVER_TOKENS, kv8));
+
+    cfg.kv_attn_auto_crossover = 0;
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = true }, resolveKvAttnFlags(&cfg, null, 32, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, false, 32, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, null, 32, kv_quant_mod.KVQuantConfig.dense));
+    http_server.serverState().server_config.kv_attn_mode = .dense;
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, null, 32, kv8));
+    http_server.serverState().server_config.kv_attn_mode = .fused;
+    try t.expectEqual(KvAttnFlags{ .fused = true, .verify_fused = true }, resolveKvAttnFlags(&cfg, null, 32, kv8));
+    cfg.model_type = "qwen3_5";
+    cfg.row_exact_covered = true;
+    cfg.dflash_bound = true;
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, true, 8192, kv8));
+}
+
 test "resolveKvAttnFusedPure: explicit > mode; auto keys on scheme + crossover" {
     const t = std.testing;
     // Explicit per-request choice outranks every mode.
@@ -439,6 +502,10 @@ test "resolveKvAttnFusedPure: explicit > mode; auto keys on scheme + crossover" 
     try t.expect(!resolveKvAttnFusedPure(.auto, null, KV_ATTN_AUTO_CROSSOVER_TOKENS - 1, .affine));
     // Auto never engages off (no triples to consume).
     try t.expect(!resolveKvAttnFusedPure(.auto, null, 1 << 20, .off));
+    // Custom crossover (e.g. 0 declared by a plugin) honors mode and explicit opt-out.
+    try t.expect(resolveKvAttnFusedPureAt(.auto, null, 32, .affine, 0));
+    try t.expect(!resolveKvAttnFusedPureAt(.dense, null, 32, .affine, 0));
+    try t.expect(!resolveKvAttnFusedPureAt(.auto, false, 32, .affine, 0));
 }
 
 test "MTP drafts by default on Metal and CUDA, and only when asked elsewhere" {
@@ -472,4 +539,21 @@ test "requestHasCompany: a second generation request still before its submit is 
     try std.testing.expect(!requestHasCompany());
     text_gen_live.store(2, .monotonic);
     try std.testing.expect(requestHasCompany());
+}
+
+test "requestSpecModes: arms standby MTP alongside DFlash iff solo and enable_mtp is true" {
+    const both = requestSpecModes(false, true, true, false, true, true, false, 0, false);
+    try std.testing.expect(both.use_drafter and !both.use_mtp and both.use_mtp_standby);
+
+    // Explicit enable_mtp=false keeps DFlash pure with no standby MTP.
+    const no_mtp = requestSpecModes(false, true, false, false, true, true, false, 0, false);
+    try std.testing.expect(no_mtp.use_drafter and !no_mtp.use_mtp and !no_mtp.use_mtp_standby);
+
+    // Concurrent company yields DFlash to batched MTP directly (not standby).
+    const company = requestSpecModes(false, true, true, false, true, true, false, 0, true);
+    try std.testing.expect(!company.use_drafter and company.use_mtp and !company.use_mtp_standby);
+
+    // Gemma drafter (non-DFlash) does not arm standby MTP.
+    const gemma = requestSpecModes(false, true, true, true, false, true, false, 0, false);
+    try std.testing.expect(!gemma.use_mtp_standby);
 }

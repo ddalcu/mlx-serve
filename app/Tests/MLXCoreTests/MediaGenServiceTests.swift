@@ -752,11 +752,10 @@ final class MediaGenServiceTests: XCTestCase {
         let tmp = FileManager.default.temporaryDirectory
         let stem = UUID().uuidString
 
-        // A real clip WITH a soundtrack: 2 s so the ladder has room (5 frames
-        // needs ~0.21 s, the next rung 22 needs ~0.92 s).
-        let fps = 24, w = 32, h = 32, nf = 48
+        // A real clip WITH a soundtrack: 0.5 s so the 17k+5 ladder hits the 5-frame rung.
+        let fps = 24, w = 32, h = 32, nf = 12
         let rgb = Data(repeating: 90, count: nf * w * h * 3)
-        let sr = 16000, ch = 2, aFrames = sr * 2
+        let sr = 16000, ch = 2, aFrames = sr / 2
         var pcm = Data(count: aFrames * ch * 2)
         pcm.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: Int16.self)
@@ -1537,6 +1536,43 @@ final class MediaGenServiceTests: XCTestCase {
         // Editing is a trained FLUX.2 capability; Krea doesn't have it.
         XCTAssertTrue(ImageModelPreset.flux2Klein4B_Q4.supportsReferenceEdit)
         XCTAssertFalse(ImageModelPreset.krea2Turbo.supportsReferenceEdit)
+    }
+
+    func testImageLivePreviewIsOptInGatedByPresetAndDecodesProgressJpeg() {
+        XCTAssertFalse(ImageGenRequest(model: .flux2Klein4B_Q4, prompt: "p", width: 1024, height: 1024, steps: 4).livePreview)
+        XCTAssertFalse(ImageGenSettings().livePreview)
+        XCTAssertTrue(ImageModelPreset.flux2Klein4B_Q4.supportsLivePreview)
+        XCTAssertTrue(ImageModelPreset.krea2Turbo.supportsLivePreview)
+        XCTAssertFalse(ImageModelPreset.mageFlowTurbo.supportsLivePreview)
+        XCTAssertFalse(ImageModelPreset.mageFlowEditTurbo.supportsLivePreview)
+
+        var offReq = ImageGenRequest(model: .flux2Klein4B_Q4, prompt: "p", width: 1024, height: 1024, steps: 4)
+        offReq.livePreview = false
+        let offJson = ImageGenService.requestJson(for: offReq, modelName: "m", seed: 1)
+        XCTAssertNil(offJson["preview"])
+        XCTAssertNil(offJson["preview_max_side"])
+
+        var onReq = ImageGenRequest(model: .flux2Klein4B_Q4, prompt: "p", width: 1024, height: 1024, steps: 4)
+        onReq.livePreview = true
+        let onJson = ImageGenService.requestJson(for: onReq, modelName: "m", seed: 1)
+        XCTAssertEqual(onJson["preview"] as? Bool, true)
+        XCTAssertEqual(onJson["preview_max_side"] as? Int, 256)
+
+        var unsupportedReq = ImageGenRequest(model: .mageFlowTurbo, prompt: "p", width: 1024, height: 1024, steps: 4)
+        unsupportedReq.livePreview = true
+        let unsupportedJson = ImageGenService.requestJson(for: unsupportedReq, modelName: "m", seed: 1)
+        XCTAssertNil(unsupportedJson["preview"])
+        XCTAssertNil(unsupportedJson["preview_max_side"])
+
+        let bmp = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4,
+                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                   isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let jpg = bmp.representation(using: .jpeg, properties: [:])!
+        let ev: [String: Any] = ["type": "progress", "step": 1, "total": 4,
+                                 "preview": jpg.base64EncodedString(), "mime": "image/jpeg", "w": 4, "h": 4]
+        let decoded = MediaSSE.previewImage(ev)
+        XCTAssertNotNil(decoded)
+        XCTAssertNil(MediaSSE.previewImage(["type": "progress", "step": 1]))
     }
 }
 

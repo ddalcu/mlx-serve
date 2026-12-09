@@ -10,7 +10,8 @@ struct RdmaPort: Equatable {
     let device: String
     let active: Bool
     /// The network interface behind it: `rdma_en13` → `en13`.
-    var interface: String { device.hasPrefix("rdma_") ? String(device.dropFirst(5)) : device }
+    var interface: String { Self.interface(device) }
+    static func interface(_ device: String) -> String { device.hasPrefix("rdma_") ? String(device.dropFirst(5)) : device }
 }
 
 /// How the two Macs of a Thunderbolt cluster find each other. Each port needs an
@@ -21,8 +22,18 @@ enum ClusterSetup {
     static let port = 32323
     /// Model types a cluster serves: Flash Next by layers or experts, H3 by video steps.
     static let servableTypes: Set<String> = ["qwen4_exp", "deepseek_v41", "minimax_h3"]
-    static let linkSubnet = "10.254.77"
-    static func linkAddress(_ role: ClusterRole) -> String { "\(linkSubnet).\(role == .worker ? 2 : 1)" }
+    /// Cable k's subnet is 10.254.(77 + k).
+    static let linkNet = "10.254"
+    static let firstSubnet = 77
+    /// More cables than a Mac has Thunderbolt ports.
+    static let maxCables = 8
+    static func linkAddress(_ role: ClusterRole, cable: Int = 0) -> String {
+        "\(linkNet).\(firstSubnet + cable).\(role == .worker ? 2 : 1)"
+    }
+    /// Every address a pair can give a port, both roles on every cable.
+    static var linkAddresses: [String] {
+        (0..<maxCables).flatMap { [linkAddress(.host, cable: $0), linkAddress(.worker, cable: $0)] }
+    }
 
     /// `ibv_devinfo`'s ports, in its order.
     static func parsePorts(_ text: String) -> [RdmaPort] {
@@ -57,7 +68,7 @@ enum ClusterSetup {
     /// carries several (a self-assigned 169.254 one beside it).
     static func ipv4(on interface: String) -> String? {
         let all = ipv4s(on: interface)
-        return all.first { $0.hasPrefix(linkSubnet + ".") } ?? all.first
+        return all.first { linkAddresses.contains($0) } ?? all.first
     }
 
     private static func ipv4s(on interface: String) -> [String] {
@@ -78,9 +89,33 @@ enum ClusterSetup {
         return out
     }
 
-    /// The port this Mac uses: the chosen one, else the first that is up.
+    /// The ports a `+`-joined choice names, port k at the end of cable k.
+    static func chosen(_ device: String) -> [String] {
+        device.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// The ports this Mac uses: the chosen ones while each has a cable in, else none (one cable short would leave the
+    /// other Mac with more); the first port that is up when none were chosen.
+    static func devices(_ device: String, ports: () -> [RdmaPort]) -> [String] {
+        let all = ports(), c = chosen(device)
+        if c.isEmpty { return Array(all.filter(\.active).prefix(1).map(\.device)) }
+        return unplugged(device, ports: all).isEmpty ? c : []
+    }
+
+    /// The chosen ports with no cable in.
+    static func unplugged(_ device: String, ports: [RdmaPort]) -> [String] {
+        chosen(device).filter { d in !ports.contains { $0.device == d && $0.active } }
+    }
+
+    /// The ports as `--dist-device` takes them.
     static func device(_ options: ServerOptions, ports: () -> [RdmaPort]) -> String? {
-        options.clusterDevice.isEmpty ? ports().first(where: \.active)?.device : options.clusterDevice
+        let d = devices(options.clusterDevice, ports: ports)
+        return d.isEmpty ? nil : d.joined(separator: "+")
+    }
+
+    /// Whether every port in `devices` carries this Mac's address on its own cable.
+    static func addressed(_ role: ClusterRole, devices: [String], address: (String) -> String? = ClusterSetup.ipv4(on:)) -> Bool {
+        !devices.isEmpty && devices.enumerated().allSatisfy { k, d in address(RdmaPort.interface(d)) == linkAddress(role, cable: k) }
     }
 
     /// Where the worker dials the host: the typed address, else the host's end of
@@ -91,7 +126,7 @@ enum ClusterSetup {
         let typed = o.clusterCoordinator.trimmingCharacters(in: .whitespaces)
         if !typed.isEmpty { return typed.contains(":") ? typed : "\(typed):\(port)" }
         var host = linkAddress(.host)
-        if let dev = device(o, ports: ports), let ip = address(RdmaPort(device: dev, active: true).interface),
+        if let dev = devices(o.clusterDevice, ports: ports).first, let ip = address(RdmaPort.interface(dev)),
            !ip.hasPrefix("169.254.") {
             host = o.clusterRole == .worker ? ip.split(separator: ".").dropLast().joined(separator: ".") + ".1" : ip
         }
@@ -101,25 +136,68 @@ enum ClusterSetup {
     /// The host's launch flags; none unless this Mac hosts and has a model and a port.
     static func hostArgs(_ o: ServerOptions, ports: () -> [RdmaPort] = ClusterSetup.ports,
                          address: (String) -> String? = ClusterSetup.ipv4(on:)) -> [String] {
-        guard o.clusterRole == .host, !o.clusterModelPath.isEmpty, let dev = device(o, ports: ports) else { return [] }
-        return ["--dist", o.clusterMode.rawValue, "--dist-coordinator", coordinator(o, ports: { [RdmaPort(device: dev, active: true)] }, address: address),
+        guard o.clusterRole == .host, !o.clusterModelPath.isEmpty else { return [] }
+        let up = ports()
+        guard let dev = device(o, ports: { up }) else { return [] }
+        return ["--dist", o.clusterMode.rawValue, "--dist-coordinator", coordinator(o, ports: { up }, address: address),
                 "--dist-device", dev, "--dist-model", o.clusterModelPath]
     }
 
     /// `mlx-serve worker`'s arguments, or nil without a port.
     static func workerArgs(_ o: ServerOptions, modelDirs: [String], ports: () -> [RdmaPort] = ClusterSetup.ports,
                            address: (String) -> String? = ClusterSetup.ipv4(on:)) -> [String]? {
-        guard let dev = device(o, ports: ports) else { return nil }
-        return ["worker", "--coordinator", coordinator(o, ports: { [RdmaPort(device: dev, active: true)] }, address: address),
-                "--device", dev]
+        let up = ports()
+        guard let dev = device(o, ports: { up }) else { return nil }
+        return ["worker", "--coordinator", coordinator(o, ports: { up }, address: address), "--device", dev]
             + ServerOptions.modelDirArgs(modelDirs)
     }
 }
 
-/// What keeps the cable's address across restarts: a launchd job that runs as root and gives
-/// the Thunderbolt port with a cable this Mac's pair address (or takes it away), at boot, when
-/// the role file changes and every 30 s. One password prompt installs it; after that pairing
-/// only writes the role file, which holds nothing but host, worker or off.
+/// The Settings list of cables to the other Mac, one row per cable in cable order, saved as `clusterDevice`'s
+/// `+`-joined ports. A single Automatic row ("") is the empty choice: the first port with a cable in.
+enum CableList {
+    static func rows(_ device: String) -> [String] {
+        let chosen = ClusterSetup.chosen(device)
+        return chosen.isEmpty ? [""] : chosen
+    }
+
+    static func device(_ rows: [String]) -> String {
+        rows.filter { !$0.isEmpty }.joined(separator: "+")
+    }
+
+    /// The ports row `index` can show: its own and every port no other row has.
+    static func choices(row index: Int, rows: [String], ports: [RdmaPort]) -> [RdmaPort] {
+        let taken = Set(rows.indices.filter { $0 != index }.map { rows[$0] })
+        return ports.filter { !taken.contains($0.device) }
+    }
+
+    static func setting(_ rows: [String], at index: Int, to port: String) -> [String] {
+        var out = rows
+        out[index] = port
+        return out
+    }
+
+    static func removing(_ rows: [String], at index: Int) -> [String] {
+        var out = rows
+        out.remove(at: index)
+        return out.isEmpty ? [""] : out
+    }
+
+    /// `rows` with one more cable: the next port with a cable in that no row has, else the next free port. An
+    /// Automatic row first becomes the port it stands for. Nil when every port is in a row.
+    static func adding(_ rows: [String], ports: [RdmaPort]) -> [String]? {
+        var out = rows.filter { !$0.isEmpty }
+        if out.isEmpty, let first = ports.first(where: \.active) ?? ports.first { out = [first.device] }
+        let free = ports.filter { !out.contains($0.device) }
+        guard out.count < ClusterSetup.maxCables, let next = free.first(where: \.active) ?? free.first else { return nil }
+        return out + [next.device]
+    }
+}
+
+/// What keeps the cables' addresses across restarts: a launchd job that runs as root and gives
+/// each Thunderbolt port of the pair this Mac's address on its cable (or takes them away), at boot,
+/// when the role file changes and every 30 s. One password prompt installs it; after that pairing
+/// only writes the role file: host, worker or off, then the ports the app chose.
 enum ThunderboltAddressJob {
     static let label = "com.mlx-serve.thunderbolt-address"
     static let dir = "/Library/Application Support/MLX-Serve"
@@ -131,27 +209,45 @@ enum ThunderboltAddressJob {
         FileManager.default.fileExists(atPath: plistPath) && FileManager.default.isWritableFile(atPath: roleFile)
     }
 
-    static var script: String {
-        let host = ClusterSetup.linkAddress(.host), worker = ClusterSetup.linkAddress(.worker)
+    static var script: String { script(roleFile: roleFile) }
+
+    /// Port k the role file names that `ibv_devinfo` lists as up gets this Mac's address on cable k (the first port
+    /// up when it names none), and every other pair address on any interface goes. The role file is world-writable,
+    /// so only a name `ibv_devinfo` lists ever reaches `ifconfig`.
+    static func script(roleFile: String, ifconfig: String = "/sbin/ifconfig", ibvDevinfo: String = "/usr/bin/ibv_devinfo") -> String {
+        let net = ClusterSetup.linkNet, first = ClusterSetup.firstSubnet
         return """
         #!/bin/sh
-        # Installed by MLX Serve: gives the Thunderbolt port with a cable this Mac's pair address.
-        case "$(/bin/cat '\(roleFile)' 2>/dev/null)" in
-          host) mine=\(host) ;;
-          worker) mine=\(worker) ;;
-          *) mine= ;;
+        # Installed by MLX Serve: gives each Thunderbolt port of the pair this Mac's address on its cable.
+        set -f
+        role= ports=
+        { read -r role ports < '\(roleFile)'; } 2>/dev/null
+        case "$role" in
+          host) end=1 ;;
+          worker) end=2 ;;
+          *) end= ;;
         esac
-        port=$(/usr/bin/ibv_devinfo 2>/dev/null | /usr/bin/awk '/hca_id:/ {d=$2} /PORT_ACTIVE/ {print substr(d, 6); exit}')
-        for ifc in $(/sbin/ifconfig -l); do
-          for a in \(host) \(worker); do
-            if [ "$ifc/$a" != "$port/$mine" ] && /sbin/ifconfig "$ifc" | /usr/bin/grep -qF "inet $a "; then
-              /sbin/ifconfig "$ifc" inet "$a" -alias
-            fi
+        up=" $('\(ibvDevinfo)' 2>/dev/null | /usr/bin/awk '/hca_id:/ {d=$2} /PORT_ACTIVE/ {printf "%s ", d}')"
+        if [ -z "$ports" ]; then set -- $up; ports=${1-}; fi
+        want=
+        k=0
+        for p in $(printf '%s' "$ports" | /usr/bin/tr '+' ' '); do
+          case "$up" in
+            *" $p "*) [ -n "$end" ] && [ $k -lt \(ClusterSetup.maxCables) ] && want="$want ${p#rdma_}/\(net).$((\(first) + k)).$end" ;;
+          esac
+          k=$((k + 1))
+        done
+        for ifc in $('\(ifconfig)' -l); do
+          for a in $('\(ifconfig)' "$ifc" | /usr/bin/awk '$1 == "inet" {print $2}'); do
+            case " \(ClusterSetup.linkAddresses.joined(separator: " ")) " in
+              *" $a "*) case "$want " in *" $ifc/$a "*) ;; *) '\(ifconfig)' "$ifc" inet "$a" -alias ;; esac ;;
+            esac
           done
         done
-        if [ -n "$mine" ] && [ -n "$port" ] && ! /sbin/ifconfig "$port" | /usr/bin/grep -qF "inet $mine "; then
-          /sbin/ifconfig "$port" inet "$mine" netmask 255.255.255.0 alias
-        fi
+        for w in $want; do
+          ifc=${w%%/*} a=${w#*/}
+          '\(ifconfig)' "$ifc" | /usr/bin/grep -qF "inet $a " || '\(ifconfig)' "$ifc" inet "$a" netmask 255.255.255.0 alias
+        done
 
         """
     }
@@ -173,36 +269,59 @@ enum ThunderboltAddressJob {
         """
     }
 
-    /// The root shell line that installs the job with `role`. The files ride in base64, so
-    /// nothing in it needs quoting inside AppleScript.
-    static func installCommand(role: ClusterRole) -> String {
+    /// The root shell line that installs the job with `line` in its role file. The files ride in
+    /// base64, so nothing in it needs quoting inside AppleScript or the shell.
+    static func installCommand(line: String) -> String {
         let b64 = { (s: String) in Data(s.utf8).base64EncodedString() }
         return "/bin/mkdir -p '\(dir)'"
             + " && echo \(b64(script)) | /usr/bin/base64 -D > '\(scriptPath)' && /bin/chmod 755 '\(scriptPath)'"
             + " && echo \(b64(plist)) | /usr/bin/base64 -D > '\(plistPath)' && /bin/chmod 644 '\(plistPath)'"
-            + " && printf \(role.rawValue) > '\(roleFile)' && /bin/chmod 666 '\(roleFile)'"
+            + " && echo \(b64(line)) | /usr/bin/base64 -D > '\(roleFile)' && /bin/chmod 666 '\(roleFile)'"
             + " && (/bin/launchctl bootout system/\(label) 2>/dev/null; /bin/launchctl bootstrap system '\(plistPath)')"
     }
 
-    /// Puts the role file back in step with the app's role, when the job is in and they differ.
-    static func sync(_ role: ClusterRole) {
-        guard installed, (try? String(contentsOfFile: roleFile, encoding: .utf8)) != role.rawValue else { return }
-        _ = apply(role)
+    /// The role file's line: the role, then the chosen ports cable by cable. The role alone when none were chosen,
+    /// which is all a job an older app installed can read.
+    static func roleLine(_ role: ClusterRole, devices: [String]) -> String {
+        role == .off || devices.isEmpty ? role.rawValue : role.rawValue + " " + devices.joined(separator: "+")
     }
 
-    /// Sets this Mac's role on the cable: the role file once the job is in, else the one
-    /// password prompt that installs it. The error text, or nil.
-    static func apply(_ role: ClusterRole) -> String? {
-        if installed {
+    /// Whether the installed job runs this app's script.
+    static var current: Bool { FileManager.default.contents(atPath: scriptPath) == Data(script.utf8) }
+
+    enum Step: Equatable { case write, install, nothing }
+
+    /// What setting `role` with the role file's `line` takes: a write once a job that can read the line is in (an
+    /// older job reads the role alone), else the install behind the password prompt, where `prompt` allows one.
+    static func step(_ role: ClusterRole, line: String, installed: Bool, current: Bool, prompt: Bool) -> Step {
+        if installed, current || line == role.rawValue { return .write }
+        return prompt && role != .off ? .install : .nothing
+    }
+
+    /// The role file's line as it stands; nil without the job.
+    static var line: String? { try? String(contentsOfFile: roleFile, encoding: .utf8) }
+
+    /// Puts the role file back in step with the app's role and ports, never behind a prompt.
+    static func sync(_ role: ClusterRole, devices: [String]) {
+        guard line != roleLine(role, devices: devices) else { return }
+        _ = apply(role, devices: devices, prompt: false)
+    }
+
+    /// Sets this Mac's role and ports on the cables (`step`). The error text, or nil.
+    static func apply(_ role: ClusterRole, devices: [String] = [], prompt: Bool = true) -> String? {
+        let line = roleLine(role, devices: devices)
+        switch step(role, line: line, installed: installed, current: current, prompt: prompt) {
+        case .nothing: return nil
+        case .write:
             do {
-                try role.rawValue.write(toFile: roleFile, atomically: false, encoding: .utf8)
+                try line.write(toFile: roleFile, atomically: false, encoding: .utf8)
                 return nil
             } catch {
                 return error.localizedDescription
             }
+        case .install: break
         }
-        guard role != .off else { return nil }
-        let script = "do shell script \"\(installCommand(role: role))\" with administrator privileges"
+        let script = "do shell script \"\(installCommand(line: line))\" with administrator privileges"
         var error: NSDictionary?
         NSAppleScript(source: script)?.executeAndReturnError(&error)
         return error.map { ($0[NSAppleScript.errorMessage] as? String) ?? L10n.text("Could not set up the cable.") }
@@ -354,10 +473,11 @@ enum ThunderboltPair: Equatable {
     /// This Mac helps the Mac that leads.
     case helping
 
+    /// `unplugged`: the chosen ports with no cable in, which leave a paired Mac without its pair.
     static func of(ports: [RdmaPort], role: ClusterRole, hasAddress: Bool,
-                   cluster: ClusterInfo?, leader: String?) -> ThunderboltPair {
+                   cluster: ClusterInfo?, leader: String?, unplugged: [String] = []) -> ThunderboltPair {
         if ports.isEmpty { return role == .off ? .off : .reconnect(role) }
-        guard ports.contains(where: \.active) else { return .noCable }
+        guard ports.contains(where: \.active), role == .off || unplugged.isEmpty else { return .noCable }
         switch role {
         case .off: return .ready(leader: leader)
         case _ where !hasAddress: return .reconnect(role)

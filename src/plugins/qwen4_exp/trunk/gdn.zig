@@ -194,11 +194,29 @@ pub fn gatedDeltaNetProjected(
         try la.in.part(&a_proj, all, 2, self.s);
         try la.in.part(&b_proj, all, 3, self.s);
     } else {
-        const proj = try self.gdnProjGpu(x, la);
-        qkv = proj.qkv;
-        z_proj = proj.z;
-        a_proj = try self.qmatmul(x, la.a_w, la.a_s, la.a_b);
-        b_proj = try self.qmatmul(x, la.b_w, la.b_s, la.b_b);
+        if (la.in_qz.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
+            const qz = try self.qmatmul(x, la.in_qz.w, la.in_qz.s, la.in_qz.b);
+            defer _ = mlx.mlx_array_free(qz);
+            qkv = mlx.mlx_array_new();
+            z_proj = mlx.mlx_array_new();
+            try la.in_qz.part(&qkv, qz, 0, self.s);
+            try la.in_qz.part(&z_proj, qz, 1, self.s);
+        } else {
+            const proj = try self.gdnProjGpu(x, la);
+            qkv = proj.qkv;
+            z_proj = proj.z;
+        }
+        if (la.in_ab.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
+            const ab = try self.qmatmul(x, la.in_ab.w, la.in_ab.s, la.in_ab.b);
+            defer _ = mlx.mlx_array_free(ab);
+            a_proj = mlx.mlx_array_new();
+            b_proj = mlx.mlx_array_new();
+            try la.in_ab.part(&a_proj, ab, 0, self.s);
+            try la.in_ab.part(&b_proj, ab, 1, self.s);
+        } else {
+            a_proj = try self.qmatmul(x, la.a_w, la.a_s, la.a_b);
+            b_proj = try self.qmatmul(x, la.b_w, la.b_s, la.b_b);
+        }
     }
     // Scale scalars + the parameter-free rms_norm ones-weight (mlx-c
     // requires a non-empty weight) are cached on the Trunk — they
@@ -213,7 +231,7 @@ pub fn gatedDeltaNetProjected(
 
     // Other packs, plain decode: prework + recurrence in one dispatch, then
     // the norm-gate epilogue.
-    if (batch == 1 and seq_len == 1 and projected == null and
+    if (batch >= 1 and batch <= 16 and seq_len == 1 and projected == null and
         !self.spec_capture_ssm and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and gdnDecodeRecurEnabled())
     fast: {
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
@@ -234,7 +252,7 @@ pub fn gatedDeltaNetProjected(
             .signs = .{ .ctx = null },
         }, self.s)) orelse break :fast;
         defer _ = mlx.mlx_array_free(r.y);
-        const flat = (try gdnNormGateFused(self.s, r.y, z_proj, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, 1, 1)) orelse {
+        const flat = (try gdnNormGateFused(self.s, r.y, z_proj, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, batch, 1)) orelse {
             _ = mlx.mlx_array_free(r.conv_state);
             _ = mlx.mlx_array_free(r.ssm_state);
             break :fast;
@@ -254,7 +272,7 @@ pub fn gatedDeltaNetProjected(
     // MTP verify rows (spec capture, 2 <= S <= 8): the same kernel over S
     // tokens with the per-step state capture rollback reads, then the norm-gate.
     // A grouped verify's `projected` slices ride it too, or its rows round unlike a solo verify's.
-    if (batch == 1 and seq_len >= 1 and seq_len <= gdn_decode.MAX_SEQ and
+    if (batch >= 1 and batch <= 16 and seq_len >= 1 and seq_len <= gdn_decode.MAX_SEQ and
         self.spec_capture_ssm and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and gdnDecodeRecurEnabled())
     fast: {
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);

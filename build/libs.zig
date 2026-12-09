@@ -1,6 +1,6 @@
 //! What a graph compiles in and links: the vendored C/C++ sources, the embedded engines (ds4, llama.cpp, ANE), the
-//! staged mlx + mlx-c, the modules the engine imports by name (C headers, embedded sources, Sushi's EXL3), the expert
-//! stream's C sources.
+//! staged mlx + mlx-c, the modules the engine imports by name (C headers, embedded sources), the expert stream's C
+//! sources.
 
 const std = @import("std");
 
@@ -12,12 +12,15 @@ const std = @import("std");
 /// (`zig build test` is Debug and ran 6 crashed tests without it).
 pub const stb_write_flags: []const []const u8 = &.{ "-O2", "-fno-sanitize=undefined" };
 
-/// stb_image (JPEG/PNG decode) + stb_image_write (PNG encode), xatlas UV unwrapping + FQMS decimation (MIT, vendored)
-/// with C shims for the Hunyuan3D texture paint stage (lib/{xatlas,fqms}, src/sdk/mesh/uvwrap.zig): portable C/C++.
-pub fn addVendoredSources(b: *std.Build, mod: *std.Build.Module) void {
+/// stb_image (JPEG/PNG decode) + stb_image_write (PNG encode): portable C.
+pub fn addImageVendorSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
     mod.addCSourceFile(.{ .file = b.path("lib/stb_image_write_impl.c"), .flags = stb_write_flags });
     mod.addIncludePath(b.path("lib"));
+}
+
+/// xatlas UV unwrapping + FQMS decimation (MIT, vendored) with C shims for Hunyuan3D texture paint (`src/sdk/mesh/uvwrap.zig`).
+pub fn addMeshVendorSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addCSourceFile(.{ .file = b.path("lib/xatlas/xatlas.cpp"), .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" } });
     mod.addCSourceFile(.{ .file = b.path("lib/xatlas/xatlas_shim.cpp"), .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" } });
     mod.addIncludePath(b.path("lib/xatlas"));
@@ -25,48 +28,39 @@ pub fn addVendoredSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addIncludePath(b.path("lib/fqms"));
 }
 
-/// The embedded files the engine imports by name on every platform: MLX's steel NAX tile headers, the opencode2
-/// plugin and the agent skill.
+/// stb_image + stb_image_write + xatlas + FQMS.
+pub fn addVendoredSources(b: *std.Build, mod: *std.Build.Module) void {
+    addImageVendorSources(b, mod);
+    addMeshVendorSources(b, mod);
+}
+
+/// The embedded files the engine imports by name on every platform: MLX's steel NAX tile headers and the agent
+/// skill.
 pub const Embedded = struct {
     mlx_steel_sources: *std.Build.Module,
-    opencode2_plugin: *std.Build.Module,
     agent_skills: *std.Build.Module,
 
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) Embedded {
         return .{
             .mlx_steel_sources = b.createModule(.{ .root_source_file = b.path("lib/mlx_steel_sources.zig"), .target = target, .optimize = optimize }),
-            .opencode2_plugin = b.createModule(.{ .root_source_file = b.path("lib/opencode2_plugin.zig"), .target = target, .optimize = optimize }),
             .agent_skills = b.createModule(.{ .root_source_file = b.path("skills/agent_skills.zig"), .target = target, .optimize = optimize }),
         };
     }
 };
 
-/// Translates a single C header into an importable module (`@import("name")`
-/// at the call site) via `addTranslateC`, replacing an inline `@cImport` —
-/// removed as a language builtin in 0.17.0-dev.
-pub fn addCHeaderModule(
-    b: *std.Build,
-    header_path: std.Build.LazyPath,
-    include_dir: std.Build.LazyPath,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    ios_sdk: []const u8,
-) *std.Build.Module {
-    const translate = b.addTranslateC(.{
-        .root_source_file = header_path,
-        .target = target,
-        .optimize = optimize,
-    });
-    translate.addIncludePath(include_dir);
-    // iOS cross-compile: addTranslateC (0.17's @cImport replacement) does NOT
-    // inherit the parent module's SDK include search the way inline @cImport
-    // used to, so a header that pulls in <stdio.h>/<inttypes.h> can't find the
-    // Apple libc and translation fails. Wire the SDK's system include here.
-    // Host builds pass "" (their toolchain resolves the system headers).
-    if (ios_sdk.len > 0)
-        translate.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{ios_sdk}) });
-    return translate.createModule();
-}
+/// Static C extern modules (`@import("stb")`, `@import("webp")`),
+/// avoiding `addTranslateC` invocations on every graph.
+pub const CModules = struct {
+    stb: *std.Build.Module,
+    webp: *std.Build.Module,
+
+    pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) CModules {
+        return .{
+            .stb = b.createModule(.{ .root_source_file = b.path("src/ffi/stb.zig"), .target = target, .optimize = optimize }),
+            .webp = b.createModule(.{ .root_source_file = b.path("src/ffi/webp.zig"), .target = target, .optimize = optimize }),
+        };
+    }
+};
 
 pub fn addDs4Sources(b: *std.Build, module: *std.Build.Module) void {
     // Match ds4's Makefile flags (lib/ds4/Makefile lines 10–11). We drop
@@ -140,6 +134,17 @@ pub fn addAneSources(b: *std.Build, module: *std.Build.Module) void {
     module.addCSourceFile(.{ .file = b.path("lib/ane/ane_bridge.m"), .flags = objc_flags });
     module.addCSourceFile(.{ .file = b.path("lib/ane/ane_mlp.m"), .flags = objc_flags });
     module.addIncludePath(b.path("lib/ane"));
+}
+
+/// Dynamic ibverbs shim for macOS Thunderbolt 5 RDMA KV-cache transfer (`lib/rdma_shim`).
+/// Uses `dlopen("librdma.dylib")` at runtime so builds have zero link-time dependency on
+/// Thunderbolt RDMA and degrade cleanly on hosts without it.
+pub fn addRdmaShimSources(b: *std.Build, module: *std.Build.Module) void {
+    module.addCSourceFile(.{
+        .file = b.path("lib/rdma_shim/rdma_shim.c"),
+        .flags = &.{ "-O2", "-std=c11", "-Wall", "-Wextra" },
+    });
+    module.addIncludePath(b.path("lib/rdma_shim"));
 }
 
 pub fn addLlamaLib(b: *std.Build, module: *std.Build.Module) void {
@@ -217,20 +222,6 @@ pub fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
     // depths under the build root.
     module.addRPath(.{ .cwd_relative = "@loader_path/../../lib/mlx/lib" });
     module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
-}
-
-/// `src/sdk/quant/exl3/sushi/`: Sushi's EXL3 + STQ module (`sushi_exl3`), kept as upstream ships it. It reaches
-/// mlx, log and io_util through `mlx_host`, so the host root exposes them.
-pub fn addExl3Module(b: *std.Build, host: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
-    const exl3 = b.createModule(.{
-        .root_source_file = b.path("src/sdk/quant/exl3/sushi/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "mlx_host", .module = host }},
-    });
-    host.addImport("sushi_exl3", exl3);
-    return exl3;
 }
 
 /// The expert stream's C side (`src/sdk/weights/streamed/csrc/`, absorbed from davidtai/mlx-stream): the read pool

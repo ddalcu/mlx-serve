@@ -1,12 +1,30 @@
 const std = @import("std");
 const testing = std.testing;
 
+/// Typical acceptance: draft x is kept iff p(x) > min(eps, delta * e^-H(p)). The default eps 1 is no
+/// cap (the rule Qwen and MiMo were measured on, and what `--mtp-typical` and a model's setting give).
+/// An eps below 1 is Medusa's form (eps its posterior_threshold, delta its posterior_alpha; Medusa's
+/// standard pair is eps 0.09, delta 0.3); a served drafter's `NativeDrafter.default_typical` may name one.
+pub const Typical = struct { delta: f32, eps: f32 = 1.0 };
+
 /// Installed once before generation. Exact remains the default route.
 pub const Mode = union(enum) {
     exact,
-    typical: struct { delta: f32, eps: f32 = 1.0 },
+    typical: Typical,
     tokenv3: f32,
 };
+
+/// What an acceptance graph reads: `value` is typical's delta or TokenV3's alpha (exact reads
+/// nothing), `eps` typical's cap. Built from the Mode by `param`, the one place the pair is read.
+pub const Param = struct { value: f32 = 0, eps: f32 = 1.0 };
+
+pub fn param(mode: Mode) Param {
+    return switch (mode) {
+        .exact => .{},
+        .typical => |t| .{ .value = t.delta, .eps = t.eps },
+        .tokenv3 => |alpha| .{ .value = alpha },
+    };
+}
 
 pub fn parse(typical_raw: ?[]const u8, tokenv3_raw: ?[]const u8) !Mode {
     if (typical_raw != null and tokenv3_raw != null) return error.ConflictingAcceptanceModes;
@@ -53,7 +71,8 @@ pub fn typicalThreshold(p: []const f64, delta: f64, eps: f64) f64 {
 }
 
 pub fn typicalAccept(p_draft: f32, threshold: f32) bool {
-    return p_draft > threshold;
+    if (!std.math.isFinite(p_draft) or !std.math.isFinite(threshold)) return false;
+    return if (threshold >= 1.0) p_draft >= 1.0 else p_draft > threshold;
 }
 
 pub fn tokenV3Deferred(p_draft: f64, peak_p: f64, alpha: f64) bool {
@@ -77,6 +96,8 @@ pub fn tokenV3Target(p: []const f64, q: []const f64, alpha: f64, pi: []f64) !voi
 }
 
 pub fn specAcceptProb(p_draft: f32, q_draft: f32) f32 {
+    if (!std.math.isFinite(p_draft) or p_draft <= 0) return 0;
+    if (!std.math.isFinite(q_draft)) return 0;
     return @min(1.0, p_draft / @max(q_draft, 1e-12));
 }
 
@@ -148,6 +169,27 @@ test "acceptance launch settings are exclusive and bounded" {
     try testing.expectError(error.InvalidAcceptanceValue, parse(null, "1.1"));
 }
 
+test "the graph reads typical's pair from the mode, and nothing for exact" {
+    // The model setting and --mtp-typical alone keep the uncapped rule (eps 1).
+    try testing.expectEqual(Mode{ .typical = .{ .delta = 0.2, .eps = 1.0 } }, fromName("typical").?);
+    try testing.expectEqual(Param{ .value = 0.2, .eps = 1.0 }, param(fromName("typical").?));
+    try testing.expectEqual(Param{ .value = 0.3, .eps = 0.09 }, param(.{ .typical = .{ .delta = 0.3, .eps = 0.09 } }));
+    try testing.expectEqual(Param{ .value = 0.95, .eps = 1.0 }, param(.{ .tokenv3 = 0.95 }));
+    try testing.expectEqual(Param{}, param(.exact));
+}
+
+test "typical's eps caps the floor: a confident row's floor is eps, not delta" {
+    // H = 0: delta * e^0 = 0.3, capped at 0.09, so p 0.2 is kept under the cap and rejected without it.
+    const confident = [_]f64{ 1.0, 0.0 };
+    try testing.expectApproxEqAbs(@as(f64, 0.09), typicalThreshold(&confident, 0.3, 0.09), 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 0.3), typicalThreshold(&confident, 0.3, 1.0), 1e-12);
+    try testing.expect(typicalAccept(0.2, @floatCast(typicalThreshold(&confident, 0.3, 0.09))));
+    try testing.expect(!typicalAccept(0.2, @floatCast(typicalThreshold(&confident, 0.3, 1.0))));
+    // A flat row (H = log 4): delta * e^-H = 0.075 sits under the cap, which then does nothing.
+    const flat = [_]f64{ 0.25, 0.25, 0.25, 0.25 };
+    try testing.expectApproxEqAbs(@as(f64, 0.075), typicalThreshold(&flat, 0.3, 0.09), 1e-12);
+}
+
 test "typical and TokenV3 keep-path decisions consume no acceptance coin" {
     var baseline = std.Random.DefaultPrng.init(5512);
     var typical_rng = std.Random.DefaultPrng.init(5512);
@@ -163,4 +205,24 @@ test "TokenV3 deferred path uses pi over q and stops at first rejection" {
     var rng = std.Random.DefaultPrng.init(1);
     const accepted = tokenV3Prefix(&.{ 0.66, 0.007, 0.8 }, &.{ 0.1, 0.7, 0.1 }, &.{ false, true, false }, &rng);
     try testing.expectEqual(@as(u32, 1), accepted);
+}
+
+test "specAcceptProb and typicalAccept guard non-finite inputs and eps=1.0 boundary" {
+    const nan32 = std.math.nan(f32);
+    const inf32 = std.math.inf(f32);
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(nan32, 0.5));
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(0.5, nan32));
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(0.0, 0.5));
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(-0.1, 0.5));
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(inf32, 0.5));
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(0.5, inf32));
+
+    try testing.expect(!typicalAccept(nan32, 0.5));
+    try testing.expect(!typicalAccept(0.5, nan32));
+    try testing.expect(!typicalAccept(inf32, 0.5));
+    try testing.expect(!typicalAccept(0.5, inf32));
+    try testing.expect(typicalAccept(1.0, 1.0));
+    try testing.expect(!typicalAccept(0.9999, 1.0));
+    try testing.expect(!typicalAccept(0.5, 0.5));
+    try testing.expect(typicalAccept(0.5001, 0.5));
 }

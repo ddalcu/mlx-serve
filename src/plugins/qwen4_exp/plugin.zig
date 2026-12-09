@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
+const quant_abi = @import("../../abi/quant.zig");
 const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -42,21 +43,46 @@ pub const table = abi.ModelTable{
     .release_slot = &releaseSlot,
     .meters = &meters,
     .cache = &.{ .layout = &layout },
+    .spec = &.{ .trunk_weight = &trunkWeight },
     .weights = &.{ .resident_bytes = &residentBytes },
 };
+
+fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) abi.Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const t = &m.trunk;
+    const w = switch (which) {
+        .embed => t.emb_w,
+        .head => t.lm_head_w,
+    };
+    const sc = switch (which) {
+        .embed => t.emb_s,
+        .head => t.lm_head_s,
+    };
+    const bi = switch (which) {
+        .embed => t.emb_b,
+        .head => t.lm_head_b,
+    };
+    if (sc.ctx != null) {
+        const qp = t.quantParamsHinted(w, sc, t.config.hidden_size);
+        out.* = .{ .w = .{ .ctx = w.ctx }, .scales = .{ .ctx = sc.ctx }, .biases = .{ .ctx = bi.ctx }, .bits = @intCast(qp.bits), .group_size = qp.group_size };
+    } else {
+        out.* = .{ .w = .{ .ctx = w.ctx }, .scales = .{ .ctx = null }, .biases = .{ .ctx = null }, .bits = 0, .group_size = 0 };
+    }
+    return .ok;
+}
 
 /// P8 debt (`engines/mlx/plugin/intree.zig`): the engine's context of the serial forward in flight when the MLX
 /// engine serves this plugin in-tree; the slot's M-RoPE table rides it.
 pub fn engineCtx() *?*const ForwardCtx {
     return EngineCtx.get();
 }
-pub const EngineCtx = @import("../../sdk/util/shared.zig").SharedThreadLocal(?*const ForwardCtx, "qwen4_engine_ctx", null);
+pub const EngineCtx = @import("../../sdk/util/shared.zig").SharedThreadLocal(?*const ForwardCtx, "qwen4_engine_ctx", null, @This());
 
 /// Each slot's engine context of the batched forward in flight (`intree.enterBatch`), else empty.
 pub fn engineBatch() *[]const *const ForwardCtx {
     return EngineBatch.get();
 }
-pub const EngineBatch = @import("../../sdk/util/shared.zig").SharedThreadLocal([]const *const ForwardCtx, "qwen4_engine_batch", &.{});
+pub const EngineBatch = @import("../../sdk/util/shared.zig").SharedThreadLocal([]const *const ForwardCtx, "qwen4_engine_batch", &.{}, @This());
 
 /// Slot `i`'s cache position in a batched forward. An M-RoPE slot's `Forward.positions` entry carries its delta, so
 /// the slot's engine context gives the cache position back and lends its table to `ctx`; the trunk re-adds the delta
@@ -209,6 +235,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
         .ctx = ctx,
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
+        .expert_quant = config.of(ctx.parsed).expert_quant,
     });
     m.trunk.prepare();
     return m;
@@ -342,6 +369,9 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         r.arms.add(ctx.qsa_arms);
     }
     try m.trunk.ssmGroupRelease(&ctx);
+    const saved_dflash_bound = m.trunk.config.dflash_bound;
+    m.trunk.config.dflash_bound = f.row_exact;
+    defer m.trunk.config.dflash_bound = saved_dflash_bound;
     const res = m.trunk.forwardQwen4With(&ctx, ids) catch |e| {
         ple.discardDeferredPle(&m.trunk, &ctx);
         return e;
@@ -625,4 +655,34 @@ test "qwen4_exp batched forward: an M-RoPE slot runs at its cache position, its 
     engineBatch().* = &.{};
     var c: ForwardCtx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     try std.testing.expectEqual(@as(u32, 3800), batchedCachePos(&f, 0, &c));
+}
+
+test "qwen4_exp trunk_weight: a head quantized away from the model default resolves its own bits and group" {
+    const hidden: c_int = 256;
+    const vocab: c_int = 8;
+    var codes: [8 * 64]u32 = @splat(0);
+    var sc: [8 * 2]f32 = @splat(1);
+    const w = mlx.mlx_array_new_data(&codes, &[_]c_int{ vocab, @divExact(hidden, 4) }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(w);
+    const s = mlx.mlx_array_new_data(&sc, &[_]c_int{ vocab, @divExact(hidden, 128) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(s);
+
+    var m: Model = undefined;
+    m.trunk.bits_cache = .{};
+    m.trunk.config = std.mem.zeroes(@TypeOf(m.trunk.config));
+    m.trunk.config.quant_mode = .affine;
+    m.trunk.config.quant_bits = 8;
+    m.trunk.config.quant_group_size = 64;
+    m.trunk.config.hidden_size = hidden;
+    m.trunk.lm_head_w = w;
+    m.trunk.lm_head_s = s;
+    m.trunk.lm_head_b = .{ .ctx = null };
+
+    var out: quant_abi.Weight = .{};
+    try std.testing.expect(trunkWeight(&m, .head, &out).isOk());
+    try std.testing.expectEqual(@as(u8, 8), out.bits);
+    try std.testing.expectEqual(@as(u32, 128), out.group_size);
+    const later = m.trunk.quantParamsHinted(w, s, hidden);
+    try std.testing.expectEqual(@as(u32, 8), later.bits);
+    try std.testing.expectEqual(@as(u32, 128), later.group_size);
 }

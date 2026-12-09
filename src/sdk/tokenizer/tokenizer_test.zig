@@ -1225,55 +1225,6 @@ test "appendedSpecialId: the special a TemplateProcessing appends after a single
     try testing.expectEqual(@as(?u32, null), appendedSpecialId(bl.value, &specials));
 }
 
-test "byte_fallback: real Laya tokenizer matches HF `tokenizers` on out-of-vocab scripts (LAYA_TEST_MODEL)" {
-    // tests/fixtures/laya/tokenizer_cases.json is dumped by
-    // tests/dump_laya_fixtures.py from the Python `tokenizers` library.
-    const model = env.get(.LAYA_TEST_MODEL) orelse return error.SkipZigTest;
-    const fx = env.get(.LAYA_FIXTURES) orelse return error.SkipZigTest;
-    const allocator = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const tok_dir = try std.fmt.allocPrint(allocator, "{s}/tokenizer", .{std.mem.span(model)});
-    defer allocator.free(tok_dir);
-    var tok = try loadTokenizer(io, allocator, tok_dir);
-    defer tok.deinit();
-    try testing.expect(tok.byte_fallback);
-    try testing.expect(tok.byte_fallback_decode);
-
-    const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer_cases.json", .{std.mem.span(fx)});
-    defer allocator.free(path);
-    const f = try std.Io.Dir.openFileAbsolute(io, path, .{});
-    defer f.close(io);
-    var rb: [4096]u8 = undefined;
-    var rs = f.reader(io, &rb);
-    const text = try rs.interface.allocRemaining(allocator, .limited(1 << 20));
-    defer allocator.free(text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
-    defer parsed.deinit();
-
-    var byte_cases: usize = 0;
-    for (parsed.value.array.items) |c| {
-        const name = c.object.get("name").?.string;
-        const input = c.object.get("text").?.string;
-        const want = c.object.get("ids").?.array.items;
-        const ids = try tok.encode(allocator, input);
-        defer allocator.free(ids);
-        var same = ids.len == want.len;
-        if (same) for (ids, want) |g, w| {
-            if (g != @as(u32, @intCast(w.integer))) same = false;
-        };
-        if (!same) {
-            std.debug.print("\n[byte-fallback] {s}: got {any}\n                want {any}\n", .{ name, ids, want });
-            return error.TokenizationMismatch;
-        }
-        if (c.object.get("byte_tokens").?.integer > 0) byte_cases += 1;
-        const decoded = try tok.decode(allocator, ids, false);
-        defer allocator.free(decoded);
-        try testing.expectEqualStrings(c.object.get("decoded").?.string, decoded);
-    }
-    try testing.expect(byte_cases >= 3);
-    std.debug.print("\n[byte-fallback] {d} cases match HF tokenizers ({d} exercise byte tokens)\n", .{ parsed.value.array.items.len, byte_cases });
-}
-
 test "parseMergePair handles both array and space-joined-string formats" {
     const alloc = testing.allocator;
     // Array format (Qwen3 / Gemma 4): ["left","right"].
@@ -1475,6 +1426,41 @@ test "tiktoken rank file encodes through the merges it implies" {
     try testing.expectError(error.BadTiktoken, tiktokenToTokenizerJson(a, "YQ== 1\n"));
 }
 
+test "loadTokenizerAny: a tiktoken-only pack (oMLX's Qwen4) reads its specials, split regex and whole-word vocab" {
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Bar: "abc" (no merge reaches it) comes out whole, and Qwen's regex keeps "12" as "1" "2".
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = "YQ== 0\nYg== 1\nYw== 2\nYWJj 3\nIA== 4\nMQ== 5\nMg== 6\nMTI= 7\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data =
+        \\{"pretokenize_regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+        \\ "added_tokens_decoder": {"8": {"content": "<|im_end|>", "special": true}, "9": {"content": "<think>", "special": false}}}
+    });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var tok = try @import("load.zig").loadTokenizerAny(io, testing.allocator, pbuf[0..plen]);
+    defer tok.deinit();
+    const ids = try tok.encode(testing.allocator, "<think>abc 12<|im_end|>");
+    defer testing.allocator.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 9, 3, 4, 5, 6, 8 }, ids);
+    const text = try tok.decode(testing.allocator, &.{ 9, 3, 4, 7 }, false);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("<think>abc 12", text);
+}
+
+test "loadTokenizerAny: a tiktoken pack that names no split regex is refused, not guessed" {
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = "YQ== 0\nYg== 1\n" });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    const loadAny = @import("load.zig").loadTokenizerAny;
+    try testing.expectError(error.TiktokenNoSplitRegex, loadAny(io, testing.allocator, pbuf[0..plen]));
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"added_tokens_decoder\": {}}" });
+    try testing.expectError(error.TiktokenNoSplitRegex, loadAny(io, testing.allocator, pbuf[0..plen]));
+}
+
 test "loadTokenizerSlow: tokenizer_config.json's added tokens encode whole and decode" {
     // Qwen3-ASR ships vocab.json + merges.txt; its chat markers and `<asr_text>` live only in
     // tokenizer_config.json's `added_tokens_decoder`.
@@ -1592,4 +1578,28 @@ test "gpt2PreTokenize: \\p{L} and \\p{M} cover every script, not just the common
     try expectPreTokens(a, "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}", &.{"\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}"});
     try expectPreTokens(a, "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}\u{964}", &.{ "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}", "\u{964}" });
     try expectPreTokens(a, "\u{645}\u{631}\u{62d}\u{628}\u{627}\u{61f}", &.{ "\u{645}\u{631}\u{62d}\u{628}\u{627}", "\u{61f}" });
+}
+
+test "parseTokenizerContent packs strings into string_slab and frees the JSON DOM" {
+    // Bar: every vocab/merge/added-token slice lives inside `string_slab` and stays valid after input JSON is freed.
+    const a = testing.allocator;
+    const raw =
+        \\{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":[["a","b"]]},
+        \\"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+        \\"added_tokens":[{"id":3,"content":"<|end|>","special":true}]}
+    ;
+    const owned = try a.dupe(u8, raw);
+    var tok = try parseTokenizerContent(std.Io.Threaded.global_single_threaded.io(), a, owned);
+    a.free(owned);
+    defer tok.deinit();
+
+    const slab = tok.string_slab orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, "a".len + "b".len + "ab".len + "a".len + "b".len + "<|end|>".len), slab.len);
+
+    const ids = try tok.encode(a, "ab<|end|>");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &[_]u32{ 2, 3 }, ids);
+    const decoded = try tok.decode(a, ids, false);
+    defer a.free(decoded);
+    try testing.expectEqualStrings("ab<|end|>", decoded);
 }

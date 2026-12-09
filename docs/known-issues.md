@@ -32,17 +32,20 @@ Declared today:
   argmaxes
   flip): `qwen3_5` MoE and bf16 packs, `prism_hadamard_qwen35`, `qwen3_next`, `qwen4_exp` (MTP on by default; auto
   depth is not byte-reproducible), `qwen3`, `llama`, `gemma3`, `gemma4` (Gemma drafter, PLD), `laguna`, `flint`,
-  `kolibri1`, `deepseek_v4` / `deepseek_v41` (DSpark), `glm5_next`, `mimo_v2`, `lfm2` (DSpark/PLD: greedy equality is
-  asserted on an echo prompt only), `bailing_hybrid`, `hy_v3`, `muse_glimmer` (DFlash is byte-identical at 8 bits and
+  `deepseek_v4` / `deepseek_v41` (DSpark), `glm5_next`, `lfm2` (DSpark/PLD: greedy equality is
+  asserted on an echo prompt only), `bailing_hybrid`, `muse_glimmer` (DFlash is byte-identical at 8 bits and
   diverges at 4, `tests/test_dflash.sh` [5]), `spark2_5`, `k2_horizon`, `gpt_oss`.
+- **Resumed, order class** (`Caps.folds_prompt_tail`: the cold tail rides the last chunk, a restore forwards it as its
+  own span): no in-tree plugin sets it; an outside plugin that does (CommunityServe's `inkling2_fast`) states its own
+  bound.
 - **Resumed, unverified** (no known divergence, no guard runs a same-prompt resume): `prism_hadamard_qwen35`,
   `qwen4_exp` (QSA/PLE state; `tests/test_prefix_inherit_qsa.sh` compares only the first greedy tokens), `qwen3`,
-  `qwen3_asr`, `llama`, `gemma3`, `laguna`, `flint`, `kolibri1`, `deepseek_v41` (module-owned state resumes one
-  conversation), `glm5_next`, `mimo_v2`, `bailing_hybrid`, `hy_v3`, `inkling`, `muse_glimmer`, `spark2_5`,
+  `qwen3_asr`, `llama`, `gemma3`, `laguna`, `flint`, `deepseek_v41` (module-owned state resumes one
+  conversation), `glm5_next`, `bailing_hybrid`, `muse_glimmer`, `spark2_5`,
   `k2_horizon`, `gpt_oss`. `deepseek_v4` has no prefix cache.
 - **Concurrent**: archs that batch decode (B > 1) are not row-exact across batch widths; serial archs (`qwen3_next`,
-  `laguna`, `kolibri1`, `bailing_hybrid`, `hy_v3`, `inkling`, `gpt_oss`, `nemotron_h`, `lfm2`) and the single-flight
-  `deepseek_v4`/`deepseek_v41` are equal to solo by construction but no guard checks it.
+  `laguna`, `bailing_hybrid`, `gpt_oss`, `nemotron_h`, `lfm2`) and the single-flight
+  `deepseek_v4`/`deepseek_v41` are equal to solo by construction but no guard checks it. `--no-batched-decode` decodes one request at a time per model, deterministic on the MLX path (embedded engines keep their own session books); guard: the arm in `tests/test_batched_equivalence.sh`.
 - **Embedded engines** (`ds4`, `llama`, `ane`): every contract unverified. The adapters ignore `Request.no_drafts` and
   `CacheHint.cold`, and ds4 reports `Stats.drafted = 0`, so a drafted check could not see a draft.
 - Embedding, decision and media plugins have no token decode loop; their bar is seeded outputs identical.
@@ -55,17 +58,13 @@ Declared today:
 - **Mistral-7B-Instruct-v0.3**: the streamed reply starts with a space the non-streamed one trims (stream and
   non-stream must be the same bytes); tools render through the `default` template as injected text, not the pack's
   named `tool_use` template (`[AVAILABLE_TOOLS]`, which transformers picks but which drops the system turn).
-- **A bare `Infinity` in config.json** (`mlx-community/NVIDIA-Nemotron-Nano-9B-v2-4bits`, `time_step_limit`) is a JSON
-  syntax error, so the pack is refused; sanitize bare `Infinity`/`NaN` at the config read.
 - **`gpt_oss` YaRN `truncate: false`** is ignored; check against mlx-lm.
 - **A loop cut inside a buffered tool call delivers nothing** on a tools request (the cut lands before the call
   resolves).
 - **Streaming gate gaps**: a bare Hermes `<function=` opener with no `<tool_call>` can leak through the stream gate,
   and a re-opened `<|channel>thought` inside reasoning is not re-latched.
-- **Ollama sink**: SSE keepalive comments are dropped, and a LAN-tunnelled reply is not marked `length_framed`, so
-  its close waits for the peer.
 - **K2-Horizon** with a JSON schema keeps thinking off.
-- **A sliding ring drops rows past window + 2048** (`mimo_v2`, `laguna`, `flint`, `kolibri1`, `gpt_oss`, `gemma4`): a
+- **A sliding ring drops rows past window + 2048** (`laguna`, `flint`, `gpt_oss`, `gemma4`): a
   prefix-cache hit restores only where the entry still holds the window behind the match (`ringFloor`); on the SSD
   tier the ring layers persist from the first whole chunk the ring still holds, so a disk restore serves only matches
   past that chunk plus the window, and a session whose ring dropped rows writes its chunks instead of linking a donor's.
@@ -85,8 +84,7 @@ classes the composed chain treats differently):
 - `ltx` `ltx_na3d_*`: a +Inf score returns that key's value where a float64 softmax gives NaN.
 - `deepseek_v41` `moe_dn_gguf` at Q3_K: a planted infinite block scale gives +Inf on 4 of 1280 outputs where float64
   gives NaN (the gathers' Q3_K slice passes); Q3_K expert banks decode on `routed` until it is explained.
-- No registered contract (`src/sdk/testing/kernel_contract/REGISTERING.md`) for the 20 `glm5_next` kernels and sushi's
-  EXL3 kernels (`src/sdk/quant/exl3/`).
+- No registered contract (`src/sdk/testing/kernel_contract/REGISTERING.md`) for the 20 `glm5_next` kernels.
 - `msv_simd_qmm` 3-row 4-bit launches 256 threads where M1/M2 build 224 at K 4096, unprobed.
 - `add_norm` / `gate_norm_mod` looped-width probe hole and the Gemma 4 MoE seam's unprobed 1024-thread launch: confirm
   on M1/M2, then probe per arm and width.
@@ -114,7 +112,6 @@ classes the composed chain treats differently):
 
 ## Not served yet
 
-- The MiMo FP8 release (refused by name; `src/sdk/quant/fp8_block128.zig` exists but is not a registered format).
 - Quant blocks we ignore are not refused by name (bitsandbytes, compressed-tensors FP8, a modelopt_fp4 drafter).
 - ds4 reasoning budget on the plain path (refused by name).
 - EmbeddingGemma 2 audio; Muse's MoVA; the EigenLabs Nemotron-3.5-Bolt IQ2 pack (`iq2_xxs` is refused).
@@ -132,5 +129,7 @@ classes the composed chain treats differently):
 - Build times miss their targets: a one-line plugin edit rebuilds in ~55 s Debug under `-Dunits` (three units of
   ~40 s in parallel plus an 8 s link; target 30 s), a clean ReleaseFast takes ~3:40 at full parallelism (target 1:30),
   and the host unit is still the largest compile (~10 GB peak). `-Dunits` stays opt-in.
+- A multi-cable `--dist-device` (`rdma_en3+rdma_en4`) is checked on each Mac alone: a different cable count or order
+  on the other Mac passes startup and hangs the first message of 512 KB or more.
 - `clef` and `qwen4_exp` still import engine internals (`zig build unit-closure` lists them as exceptions): an edit
   there rebuilds the host.

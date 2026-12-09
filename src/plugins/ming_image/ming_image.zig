@@ -8,6 +8,8 @@ const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
 const log = @import("../../sdk/util/log.zig");
 const sse = @import("../../sdk/media/progress.zig");
+const preview = @import("../../sdk/media/preview.zig");
+const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
 const flow_match = @import("../../sdk/blocks/schedulers/flow_match.zig");
 const qwen_vae = @import("../../sdk/blocks/vae/qwen_image_vae.zig");
 const llm = @import("llm.zig");
@@ -236,7 +238,10 @@ pub const Engine = struct {
             try mlx.check(mlx.mlx_array_eval(next));
             g.drop(lat);
             lat = next;
-            if (progress) |p| p.emit("Generating", @intCast(i + 1), n_run);
+            if (progress) |p| {
+                const step_n: u32 = @intCast(i + 1);
+                preview_mlx.step(p, &st, lat, v, sigmas[i + 1], preview.ming_image, {}, preview_mlx.identity, "Generating", step_n, n_run);
+            }
         }
         const denoise_ms = stageMs(self.io, &t0);
 

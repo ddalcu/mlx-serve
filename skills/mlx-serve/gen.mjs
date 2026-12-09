@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { deflateSync, inflateSync } from "node:zlib";
 
 export const BASE = (process.env.MLX_SERVE_URL || "http://127.0.0.1:11234").replace(/\/+$/, "");
+export const AUTH = process.env.MLX_SERVE_API_KEY ? { authorization: `Bearer ${process.env.MLX_SERVE_API_KEY}` } : {};
 
 const HELP = `gen.mjs: mlx-serve asset generator and post-processor (server: ${BASE}, env MLX_SERVE_URL)
 
@@ -89,7 +90,7 @@ const MISSING = {
 let modelList = null;
 export async function listModels() {
   if (modelList) return modelList;
-  const res = await fetch(BASE + "/v1/models").catch((e) => {
+  const res = await fetch(BASE + "/v1/models", { headers: AUTH }).catch((e) => {
     throw new Error(`mlx-serve is not reachable at ${BASE} (${e.cause?.code || e.message}); start it or set MLX_SERVE_URL`);
   });
   if (!res.ok) throw new Error(`GET /v1/models: HTTP ${res.status}`);
@@ -111,7 +112,7 @@ export async function pickModel(kind, explicit, prefer = PREFER[kind]) {
 export async function generate(kind, body) {
   const res = await fetch(BASE + ENDPOINT[kind], {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...AUTH },
     body: JSON.stringify({ ...body, stream: true }),
   });
   if (!res.ok) {
@@ -153,7 +154,7 @@ export async function generate(kind, body) {
 async function generateVideo(body, file) {
   const res = await fetch(BASE + ENDPOINT.video, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...AUTH },
     body: JSON.stringify({ ...body, stream: true }),
   });
   if (!res.ok) {
@@ -269,7 +270,7 @@ async function use(model) {
 export async function unload(model) {
   await fetch(BASE + "/v1/unload-model", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...AUTH },
     body: JSON.stringify({ model }),
   }).catch(() => {});
 }

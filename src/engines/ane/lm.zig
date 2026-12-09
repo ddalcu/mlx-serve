@@ -42,9 +42,12 @@ pub const Error = error{
 pub fn loadBytes(arch: Arch, slots: u32) u64 {
     var attn: u64 = 0;
     for (0..arch.layers) |l| attn += @intFromBool(!arch.isLinear(@intCast(l)));
-    const top_ctx: u64 = std.mem.max(u32, (Options{}).ctxs);
+    const top_ctx: u64 = top_context;
     return q35.modelBytes(arch) + @as(u64, @max(slots, 1)) * attn * 2 * arch.nkv * arch.hd * 2 * top_ctx;
 }
+
+/// The ladder's top rung: the most context a default load holds (`Model.maxPositions`).
+pub const top_context: u32 = std.mem.max(u32, (Options{}).ctxs);
 
 /// The most engines one load holds: `Model.open` pins each slot's programs per lane (`hb`).
 pub const max_slots: u32 = 4;

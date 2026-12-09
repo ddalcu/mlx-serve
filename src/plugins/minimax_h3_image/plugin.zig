@@ -25,7 +25,7 @@ pub const table = abi.MediaTable{
     .name = abi.Str.of(plugin.name),
     .claims = config.claims,
     .required_file = abi.Str.of(config.required_file),
-    .modality = .image,
+    .modality = config.modality,
     .caps = &config.caps,
     .bill_load = &config.billLoad,
     .bill_request = &config.billRequest,
@@ -327,6 +327,14 @@ test "minimax_h3_image plugin: a smaller request is generated on the minimum-are
     // 32x64 at 4096 px: the canvas doubles to 64x128 and the PNG comes back at the requested size.
     const png = try okPng(&pack, "{\"prompt\":\"x\",\"size\":\"32x64\",\"seed\":1,\"min_generation_area\":8192}");
     try testing.expectEqual(image_pixels.Size{ .w = 32, .h = 64 }, image_pixels.nativeSize(png).?);
+}
+
+test "minimax_h3_image: live preview emits one JPEG per denoise step when opted in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    try pack.expectLivePreview(pack.fx.body);
 }
 
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());

@@ -36,7 +36,7 @@ pub const DenseKVView = struct {
     /// a pointer to it.
     bits: u8 = 0,
     group_size: u32 = 0,
-    /// Axis-2 capacity of the triples' parent buffers (all six row-contiguous, grown in lockstep); 0 = unknown.
+    /// Axis-2 capacity of the parent KV buffers (dense or quant triples, grown in lockstep); 0 = unknown.
     /// The slot kernel strides by it: a lazy view reports contiguous strides until evaluated.
     kv_cap: c_int = 0,
 

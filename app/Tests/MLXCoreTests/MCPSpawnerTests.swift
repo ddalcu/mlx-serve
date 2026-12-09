@@ -416,3 +416,37 @@ final class MCPGuestBridgeInteropTests: XCTestCase {
         XCTAssertEqual(String(decoding: tail, as: UTF8.self), "done\n")
     }
 }
+
+final class GuestMCPArgTranslationTests: XCTestCase {
+
+    func testWorkspacePathsMapIntoTheGuestAndOthersPassThrough() {
+        let root = "/Users/me/.mlx-serve/workspace"
+        let args = ["-y", "@modelcontextprotocol/server-filesystem", root, root + "/notes",
+                    "/Users/me/elsewhere", root + "2"]
+        XCTAssertEqual(AgentSandbox.guestArgs(args, sharedRoot: root),
+                       ["-y", "@modelcontextprotocol/server-filesystem", "/workspace", "/workspace/notes",
+                        "/Users/me/elsewhere", root + "2"])
+    }
+
+    func testArgsFollowTheMountedFolderNotTheDefaultWorkspace() {
+        // The chat switched to ~/code/proj, so the guest remounted /workspace there.
+        let mounted = "/Users/me/code/proj"
+        let args = ["/Users/me/.mlx-serve/workspace", mounted + "/src"]
+        XCTAssertEqual(AgentSandbox.guestArgs(args, sharedRoot: mounted),
+                       ["/Users/me/.mlx-serve/workspace", "/workspace/src"])
+    }
+
+    func testAPathTheGuestLacksIsAMacPathWhereverItLives() {
+        for path in ["/Users/me/mcp/.venv/bin/python", "/usr/local/bin/mcp-x", "/opt/tools/mcp", "~/bin/mcp"] {
+            guard case .hostPathInSandbox = MCPManager.missingCommandError(path, inGuest: true) else {
+                return XCTFail("\(path) in the guest should read as a Mac path")
+            }
+        }
+        guard case .commandNotFound = MCPManager.missingCommandError("npx", inGuest: true) else {
+            return XCTFail("a bare name missing from the guest is a missing install")
+        }
+        guard case .commandNotFound = MCPManager.missingCommandError("/Users/me/x", inGuest: false) else {
+            return XCTFail("on the host there is no guest to blame")
+        }
+    }
+}

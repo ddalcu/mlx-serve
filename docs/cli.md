@@ -19,7 +19,7 @@ Downloads come from Hugging Face. Behind a mirror, `HF_ENDPOINT=https://hf-mirro
 Outside plugins (dylibs built with the plugin kit, [plugins.md](plugins.md)) load from `~/.mlx-serve/plugins/` when
 `~/.mlx-serve/plugins.json` says `"enabled": true`; `--no-plugins` turns them off for one run.
 
-`launch` supports claude, pi, omp, opencode, opencode2, codex, hermes, and aider. It reads the running server's model list and real context window, writes the agent's config into a dedicated `~/.mlx-serve/<agent>/` folder (never your real agent config), and starts the agent; codex keeps its settings as `-c` overrides over your own Codex home and gets one written file, `~/.mlx-serve/codex/model-instructions.md`, a current tool-contract prompt for local models (`MLX_SERVE_CODEX_MODEL_INSTRUCTIONS=off` drops the override). If the server is down it starts the MLX Core app first. `--model <id>` picks a model, `--api-key <key>` (or `MLX_SERVE_API_KEY`) is the server's `--api-key`, sent on the model list and written into the agent's config, `--print` shows the launch script instead of running, and anything after `--` goes to the agent (`mlx-serve launch codex -- resume`). `launch opencode` detects the installed OpenCode's version (even `--print` runs `opencode --version` to route) and picks its v1 or v2 integration automatically; `launch opencode2` stays as a compatibility alias that forces the v2 integration, which also installs the mlx-serve monitor plugin and needs the server started with `--metrics`. Full per-agent detail in [integrations.md](integrations.md).
+`launch` supports claude, pi, omp, opencode, codex, hermes, and aider. It reads the running server's model list and real context window, writes the agent's config into a dedicated `~/.mlx-serve/<agent>/` folder (never your real agent config), and starts the agent; codex keeps its settings as `-c` overrides over your own Codex home and gets one written file, `~/.mlx-serve/codex/model-instructions.md`, a current tool-contract prompt for local models (`MLX_SERVE_CODEX_MODEL_INSTRUCTIONS=off` drops the override). If the server is down it starts the MLX Core app first. `--model <id>` picks a model, `--api-key <key>` (or `MLX_SERVE_API_KEY`) is the server's `--api-key`, sent on the model list and written into the agent's config, `--print` shows the launch script instead of running, and anything after `--` goes to the agent (`mlx-serve launch codex -- resume`). `launch opencode` detects the installed OpenCode's version (even `--print` runs `opencode --version` to route) and picks its v1 or v2 integration automatically; `launch opencode2` stays as a compatibility alias that forces the v2 integration. Full per-agent detail in [integrations.md](integrations.md).
 
 Short names, `org/repo` HuggingFace ids, and `name:tag` all work. Models land in a shared `~/.mlx-serve/models` store the MLX-Serve app uses too.
 
@@ -52,13 +52,17 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | Flag | Default | Description |
 |---|---|---|
 | `--model PATH` | required | Path to the model directory or a `.gguf` file |
+| `--api-key-file PATH` | none | Read the key from a file instead of argv or the environment (root/system daemons): the file must be a regular file owned by the server's user, mode 0600, non-empty and at most 4095 bytes after trimming; a bad file stops the launch. Give one of `--api-key`, `--api-key-env`, `--api-key-file` |
+| `--lora SPEC` | off | Apply a LoRA adapter to the model: a directory holding `adapter_config.json` beside `adapter_model.safetensors` (Hugging Face PEFT) or `adapters.safetensors` (mlx-lm), or the safetensors file itself. A trailing `:SCALE` overrides the adapter's own scale (PEFT `lora_alpha / r`, mlx-lm `lora_parameters.scale`). Served on Inkling 2 (`thinkingmachines/Inkling-2-Mini`), dense `qwen3_5` packs (affine, `mxfp4`/`nvfp4`/`mxfp8`, bf16, Prism) and resident Ling 3.0 (`bailing_hybrid`) packs, where routed experts and the router are not targets; any other pack is refused by name before a weight is read. Inkling 2 folds a dense bf16 target at load (no decode cost; a quantized target must come through `--lora-module`); `qwen3_5` and `bailing_hybrid` serve it unfused, so a 2-bit pack keeps a delta smaller than its step, and an adapted model makes no row-exact claim (speculative decoding stays greedy-correct, not byte-equal to serial decode). A module no projection of the pack takes fails the load |
+| `--lora-module ALIAS=SPEC` | off (repeatable) | Serve an adapter as its own model named `ALIAS` beside the base — one resident base model, each alias its own request-time adapter (vLLM-style). Request `"model": "ALIAS"`; aliases appear in `/v1/models`. Same `SPEC[:SCALE]` shape as `--lora`. Adapter requests skip the KV prefix cache and speculative decoding |
 | `--serve` | on unless `--prompt` | Start the HTTP server (implied; kept for older scripts) |
-| `--host ADDR` | `0.0.0.0` | Bind address (all interfaces — set `127.0.0.1` for strictly local) |
+| `--host ADDR` | `0.0.0.0` | Bind address: an IPv4 address or `localhost` (`0.0.0.0` = all interfaces, `127.0.0.1` = strictly local) |
 | `--port N` | `11234` | Port for the HTTP server |
 | `--prompt TEXT` | `"Hello"` | Prompt for interactive mode |
 | `--max-tokens N` | `100` | Maximum tokens to generate |
 | `--temp F` | `0.0` | Sampling temperature (0 = greedy) |
-| `--ctx-size N` | auto | Context window size (auto = computed from GPU memory) |
+| `--thinking-temp F` | none | Serve-mode sampling temperature inside thinking blocks (`--temp` / `temperature` applies to the answer; `[0, 2]`) |
+| `--ctx-size N` | auto | Context window size, prompt + reply (auto = the largest the model serves under the GPU ceiling, `--gpu-ceiling-gib` / `--memory-preset` included, less the OS reserve). Above a model's limit it is clamped with a warning naming both numbers; a per-model `ctx_size` above it refuses that load. `/v1/models` shows each model's served context, and a longer prompt is a 400 before any prefill |
 | `--embedding-max-length N` | auto | Per-input token ceiling for `/v1/embeddings` (auto = the model's declared window; over-limit inputs get a 400, never silent truncation) |
 | `--timeout N` | `300` | Stall timeout — seconds *without a new token* (a request that keeps producing never times out) |
 | `--reasoning-budget N` | `-1` | Thinking token budget (`-1` = unlimited, `0` = no thinking) |
@@ -68,12 +72,13 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--pld-key-len N` | `3` | N-gram match key length for PLD |
 | `--drafter DIR` | none | Speculative-decoding drafter checkpoint: a Gemma 4 assistant or a DFlash draft companion. Models that ship a `drafter/` subdir (Muse-Glimmer builds) load theirs automatically |
 | `--no-drafter` | off | Never load a drafter, including one shipped inside the checkpoint |
+| `--no-batched-decode` | off | Decode one request at a time per model, each on the serial single-slot path: greedy output is deterministic however many clients arrive together (throughput trades away) |
 | `--draft-block-size N` | auto | Drafts per round for the drafter (auto-sized to what this Mac's verify path can use) |
 | `--no-mtp` / `--mtp` | on when a head is loaded (Metal, CUDA) | Disable the native MTP head; `--mtp` turns it on where it is off by default (Vulkan). Dense and MoE alike |
 | `--mtp-min-depth N` | `1` | Minimum MTP draft depth (1..8); lifts the automatic cap if needed |
 | `--mtp-max-depth N` | auto | Maximum MTP draft depth (1..8); every planner choice stays within the bounds. Equal min/max pins the depth. `--mtp-depth` is the old spelling of this flag. Native head count and remaining tokens can shorten a round. |
 | `--mtp-greedy-tail` | off | Sampled requests draft only the first MTP token by sampling, later ones by argmax; pairs with `--mtp-typical`. A model's `mtp_greedy_tail` in `model-settings.json` outranks it |
-| `--mtp-history-window N` | `0` (full) | Prompts past 16K tokens only build MTP head history for the last N tokens (windowing costs acceptance on stock Qwen heads) |
+| `--mtp-history-window N` | full; `8192` past 128K on QSA models (Qwen4) | Prompts past 16K tokens only build MTP head history for the last N tokens; `0` forces full history (windowing costs acceptance on stock Qwen heads) |
 | `--dspark` | off | DeepSeek V4's own block-parallel draft stages (~11 GB on top of the model). DeepSeek-V4.1 runs the stages its pack ships unless `--no-mtp` |
 | `--ssd-streaming` | off | ds4 / DeepSeek-V4-Flash GGUF only: stream expert weights from SSD instead of holding the whole model in RAM |
 | `--ane` | off | Serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine instead of the GPU, contexts up to 64K (a model's `"ane"` in `model-settings.json` wins); the first load on a Mac compiles its programs (minutes, then cached) |
@@ -94,20 +99,24 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--max-concurrent N` | `1` | Sizes the request queue (N + 32 wait before a new one blocks) and caps how many decoders a long prefill admits a newcomer beside; concurrent requests batch-decode either way |
 | `--prefill-decode-share S` | `0.25` | Wall-time fraction (0..0.9) decoding streams keep during another request's prefill; the prefill runs 1024-token chunks meanwhile and admits small newcomers at its chunk boundaries (`X-MLX-Priority: high` requests from this machine up to 8192 uncached tokens). `0` = the old schedule. |
 | `--prefix-cache-entries N` | auto | Shared-prefix KV cache entry cap |
-| `--prefix-cache-mem N{KB,MB,GB}` | `2 GB`, or one session at the working context on hybrid (Qwen3.5+, GLM-5.3-Flash, Nemotron-H, LFM2, Ling), sliding-ring (MiMo) and qwen4_exp models when larger | Shared-prefix KV cache memory cap |
+| `--prefix-cache-mem N{KB,MB,GB}` | `2 GB`, or one session at the working context on hybrid (Qwen3.5+, GLM-5.3-Flash, Nemotron-H, LFM2, Ling), sliding-ring (Laguna, gpt-oss, Gemma 4) and qwen4_exp models when larger | Shared-prefix KV cache memory cap |
 | `--prefix-cache-disk N{MB,GB}` | off | SSD tier: prefixes survive restarts (11K-token restart TTFT 5.9 s → 0.7 s) |
+| `--cache-transfer` | off | Opt-in peer KV-cache export/import over HTTP and macOS Thunderbolt 5 RDMA ([api.md](api.md#kv-cache-transfer)) for loopback peers only; respects `--api-key-strict` |
+| `--cache-transfer-key-file PATH` | off | Opt-in peer KV-cache transfer from any IP via `Authorization: Bearer <key>` ([api.md](api.md#kv-cache-transfer)). Same file rules as `--ablation-key-file` (owner, mode 0600, at least 32 bytes), must differ from `--api-key`, never loopback-exempt |
 | `--shutdown-persist-secs N` | `45` | On SIGTERM, finish writing the SSD-tier slices not yet on disk for at most N seconds, then exit; 0 disables. Under launchd, set `ExitTimeOut` above it |
 | `--metrics` | off | Prometheus `/metrics` + live dashboard panel on `/` |
 | `--api-key KEY` | none | Require a key for non-localhost requests (localhost stays open) |
 | `--lan-share <all\|id,...>` | off | Share the listed models (or all) with your local network over Bonjour — only inference is exposed, model management stays host-local |
 | `--lan-discover` | off | Discover models other Macs share: they appear in `/v1/models` as `model@peer` and requests proxy to that Mac |
 | `--lan-name NAME` | hostname | The Bonjour name other Macs see |
-| `--dist pipeline\|tensor` | off | Serve `--dist-model` across this Mac and a second one over Thunderbolt 5 RDMA: `pipeline` gives each Mac a run of layers (Qwen3.8-Flash-Next, DeepSeek-V4.1), `tensor` gives each half of every MoE expert (Flash Next; DeepSeek-V4.1 its attention heads too); with a MiniMax-H3 pack each video step's rows are split instead, when that is faster. The other Mac runs `mlx-serve worker --coordinator IP:PORT --device rdma_enX` and finds the same model in its own library |
+| `--dist pipeline\|tensor` | off | Serve `--dist-model` across this Mac and a second one over Thunderbolt 5 RDMA: `pipeline` gives each Mac a run of layers (Qwen3.8-Flash-Next, DeepSeek-V4.1), `tensor` gives each half of every MoE expert (Flash Next; DeepSeek-V4.1 its attention heads too); with a MiniMax-H3 pack each video step's rows are split instead, when that is faster. The other Mac runs `mlx-serve worker --coordinator IP:PORT --device rdma_enX` and finds the same model in its own library. On macOS the worker needs Local Network access (Privacy & Security): a worker started from an ssh shell can run for hours before macOS re-checks the connection and drops it, so start it from launchd or the app |
 | `--dist-model PATH` | `--model` | The model the two Macs serve together |
 | `--dist-coordinator IP:PORT` | none | This Mac's address the worker dials |
-| `--dist-device rdma_enX` | none | The RDMA port facing the worker (`ibv_devinfo`) |
+| `--dist-device rdma_enX` | none | The RDMA port facing the worker (`ibv_devinfo`); `rdma_en3+rdma_en4` uses two cables to it (messages from 512 KB up are split across them). Port k on each Mac is one end of cable k, every Mac names the same number of cables (the worker's `--device` too), and each port needs an IPv4 address on a subnet of its own. This is not checked across Macs: a different count or cable order on the other Mac hangs the first message of 512 KB or more |
 | `--dist-split N` | by free memory | Pipeline: layers kept on this Mac, on a full-attention boundary |
 | `--model-dir PATH` | none | Discover and serve every model in a folder (LRU resident set). Repeatable — folders merge first-wins |
+| `--gpu-ceiling-gib N` | the machine's | Plan every memory bill (load, context, a streamed expert bank) as if the GPU's working set were N GiB, 4 to 4096: serve as a smaller Mac would. Never above this Mac's own Metal working set: a larger value plans with the Mac's, with one warning naming both numbers. It wins over `MLX_SERVE_GPU_CEILING_MB` |
+| `--memory-preset m5-96\|m5-128\|m5-256` | none | `--gpu-ceiling-gib` for a named Mac, its RAM less 16 GiB: `m5-96` = 80, `m5-128` = 112, `m5-256` = 240. Give it or `--gpu-ceiling-gib`, not both. It sets the ceiling only, never the model: any model runs under any preset |
 | `--max-resident-mem N{MB,GB}` | auto | Summed memory cap across loaded models; decides whether a model may load at all (auto = the GPU working-set limit, `0` disables) |
 | `--max-resident-models N` | `3` | How many models stay loaded at once (LRU-evicted) |
 | `--idle-evict-secs N` | off | Unload models nobody is using after this many idle seconds |
@@ -117,3 +126,19 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--no-tool-autocorrect` | off | Turn off schema-driven repair of model-emitted tool arguments |
 | `--log-level` | `info` | Log level (error, warn, info, debug) |
 | `--log-file PATH` | `~/.mlx-serve/logs/` | Where the server log goes |
+
+### DeepSeek-V4.1 EXL3 pack per memory preset
+
+Recommendations, not requirements: any pack runs under any preset. Each is the highest-bpw branch of
+`OpensourceWTF/DeepSeek-V4.1-Flash-1017-streaming-repack-exl3` that serves a 1,048,576-token context
+(`--ctx-size 1048576`) under the preset's ceiling at a usable decode speed. Without `--ctx-size` the streamed bank
+serves the context it was sized for (262,144 tokens when the ceiling holds it).
+
+| Preset | Recommended pack | Why |
+|---|---|---|
+| `m5-256` | 2.68bpw | Serves 1M (220 GB peak) and decodes 84 tok/s. 2.81bpw also fits (228 GB) at the same speed |
+| `m5-128` | 2.25bpw | Serves 1M (156 / 212 slot rows, prompt / decode; 99.6 GB peak) and decodes 43.88 tok/s. 1.68bpw decodes 45.70 at more than twice the KLD; no pack reaches 50 tok/s here |
+| `m5-96` | 1.68bpw | Serves 1M (61 GB peak) at 53 tok/s. 2.25bpw also fits but decodes 31 tok/s |
+
+Decode is the standard 16K cell, greedy, the mean of three prompts. The `m5-128` numbers are the M5 Max 128 GB's own;
+`m5-96` and `m5-256` were measured on an M5 Ultra under the preset's ceiling.

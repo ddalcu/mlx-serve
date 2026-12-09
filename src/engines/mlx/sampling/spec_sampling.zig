@@ -55,7 +55,8 @@ pub fn probsAllPositions(logits_3d: mlx.mlx_array, sampling: SamplingParams, s: 
     }
     if (sampling.top_k > 0 or sampling.top_p < 1.0) {
         var masked = mlx.mlx_array_new();
-        filterTopKTopP(&masked, current, sampling.top_p, sampling.top_k, s) catch {};
+        errdefer _ = mlx.mlx_array_free(masked);
+        try filterTopKTopP(&masked, current, sampling.top_p, sampling.top_k, s);
         _ = mlx.mlx_array_free(current);
         current = masked;
     }
@@ -218,7 +219,8 @@ fn filteredProbsRows(owned_rows: mlx.mlx_array, sampling: SamplingParams, s: mlx
     }
     if (sampling.top_k > 0 or sampling.top_p < 1.0) {
         var masked = mlx.mlx_array_new();
-        filterTopKTopP(&masked, current, sampling.top_p, sampling.top_k, s) catch {};
+        errdefer _ = mlx.mlx_array_free(masked);
+        try filterTopKTopP(&masked, current, sampling.top_p, sampling.top_k, s);
         _ = mlx.mlx_array_free(current);
         current = masked;
     }
@@ -571,17 +573,70 @@ fn lazyOneHotRow(id: mlx.mlx_array, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_ar
 /// preserves the target distribution (per Leviathan et al. speculative
 /// decoding paper).
 pub fn sampleResidual(target_probs: mlx.mlx_array, draft_probs: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !u32 {
-    var diff = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(diff);
-    try mlx.check(mlx.mlx_subtract(&diff, target_probs, draft_probs, s));
+    const residual = try guardedResidualRows(target_probs, draft_probs, s);
+    defer _ = mlx.mlx_array_free(residual);
+    return sampleFromProbs(residual, sampling, s);
+}
 
+/// A residual row whose mass is at or below this is empty: f32 rounding can leave q(t) == 1.0 on a one-hot target
+/// while the rejected draft kept q(d) > 0, so max(p - q, 0) sums to zero and `log(0)` makes the categorical draw
+/// token 0 on every lane.
+const residual_floor: f32 = 1e-12;
+
+/// `max(target_rows - proposal, 0)` per row, or `target_rows` itself where that mass is at or below
+/// `residual_floor` or the proposal row holds a non-finite value. With a one-hot target the normalized residual
+/// IS the target, so the fallback draws the token the exact residual would.
+pub fn guardedResidualRows(target_rows: mlx.mlx_array, proposal: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     const zero = mlx.mlx_array_new_float(0.0);
     defer _ = mlx.mlx_array_free(zero);
-    var residual = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(residual);
-    try mlx.check(mlx.mlx_maximum(&residual, diff, zero, s));
+    const eps = mlx.mlx_array_new_float(residual_floor);
+    defer _ = mlx.mlx_array_free(eps);
 
-    return sampleFromProbs(residual, sampling, s);
+    // Reject any proposal row with a non-finite entry so a corrupted proposal
+    // falls back to `target_rows` as a whole.
+    var q_fin = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_fin);
+    try mlx.check(mlx.mlx_isfinite(&q_fin, proposal, s));
+    var q_bad = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_bad);
+    try mlx.check(mlx.mlx_logical_not(&q_bad, q_fin, s));
+    const last_axis = [_]c_int{-1};
+    var row_q_bad = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row_q_bad);
+    try mlx.check(mlx.mlx_any_axes(&row_q_bad, q_bad, &last_axis, 1, true, s));
+    var row_q_ok = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row_q_ok);
+    try mlx.check(mlx.mlx_logical_not(&row_q_ok, row_q_bad, s));
+
+    var diff = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(diff);
+    try mlx.check(mlx.mlx_subtract(&diff, target_rows, proposal, s));
+    var raw_res = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(raw_res);
+    try mlx.check(mlx.mlx_maximum(&raw_res, diff, zero, s));
+
+    var res_fin = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(res_fin);
+    try mlx.check(mlx.mlx_isfinite(&res_fin, raw_res, s));
+    var clean_res = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean_res);
+    try mlx.check(mlx.mlx_where(&clean_res, res_fin, raw_res, zero, s));
+
+    var res_sum = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(res_sum);
+    try mlx.check(mlx.mlx_sum_axis(&res_sum, clean_res, -1, true, s));
+
+    var sum_pos = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_pos);
+    try mlx.check(mlx.mlx_greater(&sum_pos, res_sum, eps, s));
+    var row_valid = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row_valid);
+    try mlx.check(mlx.mlx_logical_and(&row_valid, sum_pos, row_q_ok, s));
+
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_where(&out, row_valid, clean_res, target_rows, s));
+    return out;
 }
 
 // ── tests ──
@@ -739,7 +794,7 @@ test "a sampled chain whose coarse head retires mid-chain verifies: the argmax f
         _ = mlx.mlx_array_free(fallback.q);
     }
     for ([_]Generator.MtpGraphFn{ Generator.mtpBatchedExactGraph, Generator.mtpBatchedTypicalGraph }) |graph| {
-        var g = try graph(probs, &.{ d0, fallback.id }, &.{ q0, fallback.q }, 2, 0.2, .{}, s);
+        var g = try graph(probs, &.{ d0, fallback.id }, &.{ q0, fallback.q }, 2, .{ .value = 0.2 }, .{}, s);
         defer g.deinit();
         try mlx.check(mlx.mlx_array_eval(g.accept_p));
         const p = mlx.mlx_array_data_float32(g.accept_p) orelse return error.InvalidDtype;
@@ -946,4 +1001,19 @@ test "spec sampling exactness: a SHORTLIST proposal (q zero off the top-k) still
     }
     // The residual is the ONLY route to a token the shortlist missed.
     for (off_shortlist) |i| try testing.expect(counts[i] > 0);
+}
+
+test "sampleResidual: an empty residual (one-hot target, q rounded to 1 on it) draws the target, never token 0" {
+    const s = mlx.gpuStream();
+    const p_data = [_]f32{ 0, 0, 1.0, 0 };
+    const q_data = [_]f32{ 0, 1e-8, 1.0, 0 };
+    const shape = [_]c_int{ 1, 4 };
+    const p = mlx.mlx_array_new_data(&p_data, &shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(p);
+    const q = mlx.mlx_array_new_data(&q_data, &shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q);
+    for (0..8) |d| {
+        const sp: SamplingParams = .{ .seed = 7, .draw = d };
+        try testing.expectEqual(@as(u32, 2), try sampleResidual(p, q, sp, s));
+    }
 }

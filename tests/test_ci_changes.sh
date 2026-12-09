@@ -21,7 +21,7 @@ check "plugin config"       "true true false"   src/plugins/llama/config.zig
 check "ci workflow"         "true true false"   .github/workflows/ci.yml
 check "script"              "true true false"   scripts/build-mlx.sh
 check "build graph"         "true false false"   build/macos.zig
-check "lib"                 "true false false"  lib/jinja_cpp/jinja.cpp
+check "lib"                 "true false false"  lib/stb_image_impl.c
 check "app + zig"           "true true false"   app/Package.swift src/main.zig
 check "empty list runs all" "true true true"    ""
 

@@ -23,6 +23,7 @@ const http_server = @import("../http/server.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
 const spec_gate_threshold = @import("request_options.zig").spec_gate_threshold;
+const recallGateExempts = @import("request_options.zig").recallGateExempts;
 const parseKvAttnExplicit = @import("request_options.zig").parseKvAttnExplicit;
 const resolveSampling = @import("sampling.zig").resolveSampling;
 const parseSuppressCjk = @import("sampling.zig").parseSuppressCjk;
@@ -234,6 +235,12 @@ fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Arra
     return try buf.toOwnedSlice(allocator);
 }
 
+/// What this surface refuses in a body before it reads the model; the router answers it with no model loaded.
+pub fn messagesRejectReason(root: std.json.ObjectMap) ?[]const u8 {
+    const v = root.get("messages") orelse return "'messages' is required";
+    return if (v != .array) "'messages' must be an array" else null;
+}
+
 pub fn handleAnthropicMessages(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -281,14 +288,11 @@ pub fn handleAnthropicMessages(
     }
 
     // Parse messages array (required)
-    const messages_val = root.get("messages") orelse {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "'messages' is required", 400);
-        return;
-    };
-    if (messages_val != .array) {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "'messages' must be an array", 400);
+    if (messagesRejectReason(root)) |reason| {
+        try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
         return;
     }
+    const messages_val = root.get("messages").?;
 
     var messages = std.ArrayList(chat_mod.Message).empty;
     var image_decode_failed = false;
@@ -762,7 +766,13 @@ pub fn handleAnthropicMessages(
     if ((enable_pld and !pld_explicit_in_json) or (enable_drafter and !drafter_explicit_in_json)) {
         const score = pld_index.ngramRepeatScore(allocator, prompt_ids, 3) catch 1.0;
         if (score < spec_gate_threshold) {
-            if (enable_pld and !pld_explicit_in_json) {
+            // Recall exemption — same rule as the other surfaces: the record
+            // can draft what earlier requests wrote, invisible to the prompt's
+            // score; realized acceptance (yield gate + landing rates) governs, and only
+            // requests whose prompt tail the record actually holds are exempted
+            // (promptMayDraft): arming PLD otherwise pays its mode overhead for nothing.
+            const recall_armed = recallGateExempts(stream, lm.tokenizer, prompt_ids);
+            if (enable_pld and !pld_explicit_in_json and !recall_armed) {
                 log.info("  pld=disabled (ngram-score={d:.3} < gate threshold {d:.3})\n", .{ score, spec_gate_threshold });
                 enable_pld = false;
             }
@@ -786,7 +796,7 @@ pub fn handleAnthropicMessages(
     if (prompt_ids.len > effective_ctx) {
         log.warn("POST /v1/messages -> 400 (prompt {d} tokens exceeds ctx_size {d})\n", .{ prompt_ids.len, effective_ctx });
         countRejected();
-        var ovf_buf: [160]u8 = undefined;
+        var ovf_buf: @import("../http/errors.zig").OverflowBuf = undefined;
         try sendAnthropicError(allocator, stream, "invalid_request_error", contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx), 400);
         return;
     }
@@ -803,6 +813,7 @@ pub fn handleAnthropicMessages(
     const eos_slice = config.eosTokenSlice();
     var sampling = request_mod.SamplingParams{
         .temperature = temperature,
+        .thinking_temperature = sampled.thinking_temperature,
         .top_p = top_p,
         .top_k = top_k,
         .min_p = min_p,
@@ -847,6 +858,7 @@ pub fn handleAnthropicMessages(
     defer if (think_bound) |tb| allocator.free(tb.forced);
     const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
     if (think_bound) |*tb| sampling.think_bound = tb;
+    if (sampled.thinking_temperature) |tt| if (think_bound != null) log.info("  thinking_temp={d:.2} (answer={d:.2})\n", .{ tt, temperature });
 
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
     defer if (tool_force) |tf| allocator.free(tf.forced);
@@ -925,7 +937,7 @@ fn handleAnthropicNonStreaming(
     // Speculative decoding dispatch — same `requestSpecModes` as
     // chat-completions (DFlash > MTP > drafter > PLD).
     const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
-    const use_mtp = spec.use_mtp;
+    const use_mtp = spec.use_mtp or spec.use_mtp_standby;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
 

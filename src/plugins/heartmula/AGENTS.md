@@ -33,8 +33,15 @@ Euler, default 10), `seed`. `bpm`, `keyscale`, `timesignature`, `vocal_language`
   instrument .25, scene .2, region .125, topic .1): a long tag list or several genres is off-distribution and the
   style stops following it. The app's templates and Enhance write that shape.
 
+- The AR loop is bound by CPU graph building (~49 layer evals a frame): GPU-side fusion that does not cut graph nodes
+  (joined q|k|v and gate|up, add+norm, swiglu, a qkv+RoPE kernel, reshape-only L=1 heads) measured no gain.
+- The codec DiT runs int8 on NAX through the shared `--w8a8` flag (joined q|k|v, interleaved gate|up, `gateNormMod` for
+  the adaLN seam); `billLoad` re-bills its linears (`w8a8_bill.converted()` knows `flow_matching.estimator.*`).
+- The scalar decoder runs f16 (f32 only as the oracle arm: `Scalar.dt`), one eval a stage, the stride-2 upsample as one
+  matmul plus overlap-add (not `convTranspose1d`), k=1 convs as matmuls. Bar vs f32: cos > 0.999, rms within 1%.
+
 ## Levers
-None.
+None (the codec's int8 follows `--w8a8` / `--no-w8a8`).
 
 ## Fixtures
 - `conformanceFixture`: one layer per stage at 32 over a byte tokenizer, a 4-bit text table and codebook-0 head, a

@@ -21,10 +21,35 @@ import Foundation
 /// * **Right-click** — the same actions, where people look for them.
 enum ModelRowActions {
 
+    /// Which "Use" action a My Models row offers. Downloading or broken folders
+    /// cannot be loaded, so they hide Use (keeping the progress bar and transfer
+    /// controls from being squeezed inside `localActionsWidth`).
+    enum UseKind: Equatable {
+        case chat
+        case decision
+        case media(MediaModality)
+    }
+
+    static func useKind(for model: LocalModel, rows: [ModelInfo]) -> UseKind? {
+        if model.isChatPickable { return .chat }
+        guard model.isUsable else { return nil }
+        if model.isDecisionPack { return .decision }
+        if let modality = MediaModality.of(modelType: model.mediaModelType, path: model.path, rows: rows) {
+            return .media(modality)
+        }
+        return nil
+    }
+
     /// True when the trash is offered right now. A broken folder never needs
     /// unlocking: it is junk, not somebody's model (see `ModelDefect`).
     static func showsTrash(_ model: LocalModel, unlocked: Bool) -> Bool {
         !model.isDownloading && (model.isDeletable || unlocked)
+    }
+
+    /// True when the row offers Resume: an unfinished download in a folder we write to.
+    static func showsResume(_ model: LocalModel) -> Bool {
+        !model.isDownloading && [.interruptedDownload, .missingShards].contains(model.defect)
+            && [.mlxServe, .custom].contains(model.source)
     }
 
     /// The live transfer filling this row's folder, keyed the way the pill
@@ -96,5 +121,23 @@ enum ModelRowActions {
     /// especially those, since opening the folder is how you confirm it is junk.
     static func revealHelp(_ model: LocalModel) -> String {
         model.quantFile != nil ? "Show this quant in Finder" : "Show in Finder"
+    }
+
+    /// Actions offered in the right-click menu of a row whose model may not be
+    /// on this Mac yet (Recommended, Discover, Media): no local-folder items.
+    enum RemoteAction: Hashable {
+        case modelDetails(ModelCardRequest)
+        case openOnHuggingFace(URL)
+        case copyModelId(String)
+    }
+
+    static func remoteActions(for card: ModelCardRequest,
+                              pageURL: (String) -> URL? = ModelCard.pageURL) -> [RemoteAction] {
+        var actions: [RemoteAction] = [.modelDetails(card)]
+        if let url = pageURL(card.repoId) {
+            actions.append(.openOnHuggingFace(url))
+        }
+        actions.append(.copyModelId(card.repoId))
+        return actions
     }
 }

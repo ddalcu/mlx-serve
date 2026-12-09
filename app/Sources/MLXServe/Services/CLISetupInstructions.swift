@@ -73,30 +73,11 @@ enum CLISetupInstructions {
             // config, so their own settings and plugins keep working.
             Tab(id: "opencode",
                 title: "OpenCode",
-                installHint: "Manual setup for OpenCode 1.x only; for 2.x+, use the OpenCode 2 tab.",
+                installHint: "Requires the opencode CLI: curl -fsSL https://opencode.ai/install | bash",
                 command: """
-                # OpenCode 1.x (the v1 integration). OpenCode 2.x+ ships under the
-                # same name — `mlx-serve launch opencode` detects the version and
-                # routes itself; this block is the manual v1 setup.
+                # No root --model flag: the model is pinned in the config.
                 export OPENCODE_CONFIG_CONTENT=\(CLIInstaller.shellQuote(AgentConfigs.opencodeJSON(baseURL: baseURL, model: servedModelId, budget: budget, apiKey: apiKey)))
-                opencode --model \(AgentConfigs.shellArg("mlx/" + servedModelId))
-                """),
-            Tab(id: "opencode2",
-                title: "OpenCode 2",
-                installHint: "Requires opencode 2.x+: curl -fsSL https://opencode.ai/install | bash",
-                command: """
-                # The v2 integration, for OpenCode 2.x+ — `launch opencode` routes
-                # here automatically and `launch opencode2` forces it. Newer
-                # OpenCode ships as `opencode`, so the v2 binary is resolved by
-                # version below; the `opencode2` name is the legacy fallback.
-                mkdir -p ~/.mlx-serve/opencode2/opencode/plugins
-                [ -d ~/.mlx-serve/opencode2/opencode/plugins/mlx-serve ] || git clone https://github.com/beamivalice/opencode2-mlx-serve ~/.mlx-serve/opencode2/opencode/plugins/mlx-serve
-                cat > ~/.mlx-serve/opencode2/opencode/cli.json <<'EOF'
-                \(AgentConfigs.opencode2CliJSON(existing: "{}", baseURL: baseURL, apiKey: apiKey))
-                EOF
-                export XDG_CONFIG_HOME="$HOME/.mlx-serve/opencode2"
-                export OPENCODE_CONFIG_CONTENT=\(CLIInstaller.shellQuote(AgentConfigs.opencodeJSON(baseURL: baseURL, defaultModel: servedModelId, entries: [AgentModelEntry(id: servedModelId, budget: budget, vision: false)], pinModel: true, compaction: true, apiKey: apiKey)))
-                \(opencodeV2BinResolver)
+                opencode --standalone
                 """),
             // codex settings ride `-c` overrides; nothing is written into their Codex
             // home. The resolver also finds the desktop app's bundled CLI. Local

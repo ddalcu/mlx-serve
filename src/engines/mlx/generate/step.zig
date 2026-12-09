@@ -127,11 +127,18 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     // ── Phase 2: Slow path (first token, last token, logprobs, or pipeline miss) ──
     try self.resolvePendingToken();
 
-    if (try self.checkStop()) return null;
+    if (try self.checkStop()) {
+        if (self.has_pending_logits and (self.ssmWrittenInPlace() or self.xfm.ownsModuleDecodeState())) {
+            self.forwarded_stop = .{ self.next_token_id, 0 };
+            self.forwarded_stop_len = 1;
+        }
+        return null;
+    }
 
     const token = self.next_token_id;
     self.advanceStep(1);
     try self.generated_ids.append(allocator, token);
+    self.syncThinkingTemperatureCommitted();
 
     const step_logits = if (self.has_pending_logits) blk: {
         const logits = self.pending_logits;
@@ -701,4 +708,96 @@ pub fn lazyForward(xfm: *Transformer, ctx: *ForwardCtx, lazy_token: mlx.mlx_arra
     };
     StepTrace.lap(&sw, .flush);
     return logits;
+}
+
+test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending_logits is live" {
+    const testing = std.testing;
+    const plugin_cfg = @import("../plugin/config.zig");
+    const plugin_drv = @import("../plugin/driver.zig");
+    const plugin_abi = @import("../../../abi/plugin.zig");
+    const table: plugin_abi.ModelTable = .{
+        .name = .of("step_fake"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = undefined,
+        .weights = undefined,
+    };
+    var binding = plugin_cfg.Binding{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    var bound: plugin_drv.Bound = .{ .table = &table, .model = undefined, .dist_peer = null };
+    var xfm: Transformer = undefined;
+    inline for (@import("../dispatch.zig").module_owned_state_fields) |f| @field(xfm, f) = null;
+    xfm.ssm_entries = null;
+    xfm.moe_seq_offset = 0;
+    xfm.vision_embeddings = null;
+    xfm.plugin = &bound;
+    xfm.config = .{ .plugin = &binding };
+
+    const eos = [_]u32{2};
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = xfm.defaultCtx();
+    gen.done = false;
+    gen.sampling = .{};
+    gen.logprobs_n = 0;
+    gen.step = 2;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.timer = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+    gen.generated_ids = .empty;
+    gen.eos_token_ids = &eos;
+    gen.consecutive_pad = 0;
+    gen.has_pending_token = false;
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+
+    // [stop] in Phase 2 with pending_logits live (pending token was forwarded, no lookahead): records 1 stop token.
+    gen.max_tokens = 3;
+    gen.next_token_id = 2;
+    gen.has_pending_logits = true;
+    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
+    try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
+
+    // [length] at max_tokens with no pending_logits: leaves forwarded_stop_len at 0.
+    gen.done = false;
+    gen.step = 2;
+    gen.max_tokens = 2;
+    gen.next_token_id = 7;
+    gen.has_pending_logits = false;
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(u32, 0), gen.forwarded_stop_len);
+
+    // [stop] on plain KV cache (not owns_decode_state, not in-place SSM): leaves forwarded_stop_len at 0.
+    binding.parsed.caps.owns_decode_state = false;
+    gen.done = false;
+    gen.step = 2;
+    gen.max_tokens = 3;
+    gen.next_token_id = 2;
+    gen.has_pending_logits = true;
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(u32, 0), gen.forwarded_stop_len);
+
+    // [stop] on in-place SSM (not owns_decode_state): records forwarded_stop_len=1.
+    var dummy_ssm: [1]transformer_mod.SSMCacheEntry = undefined;
+    gen.ctx.ssm_entries = &dummy_ssm;
+    binding.parsed.cache.ssm_state.snapshot_policy = .in_place;
+    gen.done = false;
+    gen.step = 2;
+    gen.max_tokens = 3;
+    gen.next_token_id = 2;
+    gen.has_pending_logits = true;
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
+    try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
 }

@@ -461,6 +461,117 @@ pub fn mtpLazyVerdict(s: mlx.mlx_stream, am: mlx.mlx_array, drafts: []const mlx.
     return .{ .a = a, .t1 = t1, .h_prev = h_prev };
 }
 
+/// Stochastic exact Leviathan-Chen verdict on the GPU using pre-drawn uniforms `u_host` [m]
+/// from a snapshot of the generator's PRNG: exact match to `mtp_acceptance.exactPrefix`.
+pub fn mtpLazyVerdictStochastic(
+    s: mlx.mlx_stream,
+    accept_p: mlx.mlx_array,
+    accept_q: mlx.mlx_array,
+    corr_batch: mlx.mlx_array,
+    u_host: []const f32,
+    verify_hidden_all: mlx.mlx_array,
+) !MtpLazyVerdict {
+    const m: c_int = @intCast(u_host.len);
+    var p_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p_flat);
+    try mlx.check(mlx.mlx_reshape(&p_flat, accept_p, &[_]c_int{m}, 1, s));
+    var p32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p32);
+    try mlx.check(mlx.mlx_astype(&p32, p_flat, .float32, s));
+
+    const zero = mlx.mlx_array_new_float(0.0);
+    defer _ = mlx.mlx_array_free(zero);
+    const one = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(one);
+
+    var fin_p = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fin_p);
+    try mlx.check(mlx.mlx_isfinite(&fin_p, p32, s));
+    var pos_p = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pos_p);
+    try mlx.check(mlx.mlx_greater(&pos_p, p32, zero, s));
+    var valid = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(valid);
+    try mlx.check(mlx.mlx_logical_and(&valid, fin_p, pos_p, s));
+
+    var prob = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(prob);
+    if (accept_q.ctx != null) {
+        var q_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_flat);
+        try mlx.check(mlx.mlx_reshape(&q_flat, accept_q, &[_]c_int{m}, 1, s));
+        var q32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q32);
+        try mlx.check(mlx.mlx_astype(&q32, q_flat, .float32, s));
+        var fin_q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(fin_q);
+        try mlx.check(mlx.mlx_isfinite(&fin_q, q32, s));
+        var valid2 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_logical_and(&valid2, valid, fin_q, s));
+        _ = mlx.mlx_array_free(valid);
+        valid = valid2;
+
+        const eps = mlx.mlx_array_new_float(1e-12);
+        defer _ = mlx.mlx_array_free(eps);
+        var q_safe = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_safe);
+        try mlx.check(mlx.mlx_maximum(&q_safe, q32, eps, s));
+        var ratio = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ratio);
+        try mlx.check(mlx.mlx_divide(&ratio, p32, q_safe, s));
+        try mlx.check(mlx.mlx_minimum(&prob, one, ratio, s));
+    } else {
+        try mlx.check(mlx.mlx_minimum(&prob, one, p32, s));
+    }
+
+    const u_arr = mlx.mlx_array_new_data(u_host.ptr, &[_]c_int{m}, 1, .float32);
+    defer _ = mlx.mlx_array_free(u_arr);
+    var lt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lt);
+    try mlx.check(mlx.mlx_less(&lt, u_arr, prob, s));
+    var keep = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(keep);
+    try mlx.check(mlx.mlx_logical_and(&keep, valid, lt, s));
+    var miss = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(miss);
+    try mlx.check(mlx.mlx_logical_not(&miss, keep, s));
+
+    const tail = mlx.mlx_array_new_data(&[_]bool{true}, &[_]c_int{1}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(tail);
+    var miss_ext = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(miss_ext);
+    const parts = [_]mlx.mlx_array{ miss, tail };
+    const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_concatenate_axis(&miss_ext, vec, 0, s));
+    var miss_i = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(miss_i);
+    try mlx.check(mlx.mlx_astype(&miss_i, miss_ext, .int32, s));
+    var a_u = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_u);
+    try mlx.check(mlx.mlx_argmax_axis(&a_u, miss_i, 0, false, s));
+
+    var a = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(a);
+    try mlx.check(mlx.mlx_astype(&a, a_u, .int32, s));
+    var a1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a1);
+    try mlx.check(mlx.mlx_reshape(&a1, a, &[_]c_int{1}, 1, s));
+
+    var corr_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(corr_flat);
+    try mlx.check(mlx.mlx_reshape(&corr_flat, corr_batch, &[_]c_int{-1}, 1, s));
+    var corr_i32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(corr_i32);
+    try mlx.check(mlx.mlx_astype(&corr_i32, corr_flat, .int32, s));
+    var t1 = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(t1);
+    try mlx.check(mlx.mlx_take(&t1, corr_i32, a1, s));
+    var h_prev = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_take_axis(&h_prev, verify_hidden_all, a1, 1, s));
+    return .{ .a = a, .t1 = t1, .h_prev = h_prev };
+}
+
 /// `[n]` int32 ids from n one-element lazy ids of any rank and integer dtype.
 /// Draft producers disagree on rank ([1] from the head, [1,1] from a sampler).
 pub fn concatIds(out: *mlx.mlx_array, ids: []const mlx.mlx_array, s: mlx.mlx_stream) !void {
@@ -524,12 +635,46 @@ pub fn mtpLazyGate(self: *const Generator, st: *const MtpRoundState, greedy: boo
 /// one round later than on the tail path. Drawing it again after the read would advance the
 /// planner's probes and trials twice per round, so the lag is kept.
 pub fn mtpLazyPreDraft(self: *Generator, allocator: std.mem.Allocator, chain: *const MtpPreDraft, am: mlx.mlx_array, verify_hidden_all: mlx.mlx_array) !?MtpPreDraft {
-    const s = self.xfm.s;
-    const m = chain.m;
     const plan = self.mtpRoundPlan();
     if (self.spec_disabled_runtime or self.mtp_serial_left > 0) return null;
-    var v = try mtpLazyVerdict(s, am, chain.draft_arrs[0..m], verify_hidden_all);
+    var v = try mtpLazyVerdict(self.xfm.s, am, chain.draft_arrs[0..chain.m], verify_hidden_all);
     defer v.deinit();
+    return mtpLazyPreDraftWithVerdict(self, allocator, chain, plan, &v, verify_hidden_all);
+}
+
+/// Stochastic exact twin of `mtpLazyPreDraft`: pre-draws `m` uniforms from a snapshot of
+/// `self.prng` (leaving `self.prng` untouched for the host check) so round N+1's padded
+/// history append and chunk-A chain queue behind round N's verify without a host sync.
+pub fn mtpLazyPreDraftStochastic(
+    self: *Generator,
+    allocator: std.mem.Allocator,
+    chain: *const MtpPreDraft,
+    accept_p: mlx.mlx_array,
+    accept_q: mlx.mlx_array,
+    corr_batch: mlx.mlx_array,
+    verify_hidden_all: mlx.mlx_array,
+) !?MtpPreDraft {
+    const plan = self.mtpRoundPlan();
+    if (self.spec_disabled_runtime or self.mtp_serial_left > 0) return null;
+    var tmp_prng = self.prng;
+    var u_buf: [mtp_mod.MAX_DEPTH]f32 = undefined;
+    const u_slice = u_buf[0..chain.m];
+    for (u_slice) |*u| u.* = tmp_prng.random().float(f32);
+    var v = try mtpLazyVerdictStochastic(self.xfm.s, accept_p, accept_q, corr_batch, u_slice, verify_hidden_all);
+    defer v.deinit();
+    return mtpLazyPreDraftWithVerdict(self, allocator, chain, plan, &v, verify_hidden_all);
+}
+
+fn mtpLazyPreDraftWithVerdict(
+    self: *Generator,
+    allocator: std.mem.Allocator,
+    chain: *const MtpPreDraft,
+    plan: MtpRoundPlan,
+    v: *const MtpLazyVerdict,
+    verify_hidden_all: mlx.mlx_array,
+) !?MtpPreDraft {
+    const s = self.xfm.s;
+    const m = chain.m;
     var upcoming = try self.mtpChainInit(allocator, plan, 0);
     errdefer upcoming.deinit(allocator);
     try mlx.check(mlx.mlx_array_set(&upcoming.t1_arr, v.t1));
@@ -696,6 +841,57 @@ test "lazy predraft: the lazy verdict matches the host greedy verdict at zero, p
         try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 1, 2 }, mlx.getShape(h));
         const row: usize = want.accepted;
         try testing.expectEqualSlices(f32, vh_host[row * 2 .. row * 2 + 2], mlx.mlx_array_data_float32(h).?[0..2]);
+    }
+}
+
+test "lazy predraft: the stochastic lazy verdict matches exactPrefix across zero, partial, full accepts and non-finite edge cases" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const corr_host = [_]i32{ 101, 102, 103, 104 };
+    const corr = mlx.mlx_array_new_data(&corr_host, &[_]c_int{4}, 1, .int32);
+    defer _ = mlx.mlx_array_free(corr);
+    var vh_host: [4 * 2]f32 = undefined;
+    for (&vh_host, 0..) |*v, i| v.* = @floatFromInt(20 + i);
+    const vh = mlx.mlx_array_new_data(&vh_host, &[_]c_int{ 1, 4, 2 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(vh);
+
+    const Case = struct { p: [3]f32, q: ?[3]f32 };
+    const cases = [_]Case{
+        .{ .p = .{ 0.0, 0.9, 0.9 }, .q = null },
+        .{ .p = .{ 0.99, 0.05, 0.99 }, .q = .{ 0.5, 0.8, 0.5 } },
+        .{ .p = .{ 0.9, 0.8, 0.7 }, .q = .{ 0.5, 0.5, 0.5 } },
+        .{ .p = .{ std.math.nan(f32), 0.9, 0.9 }, .q = .{ 0.5, 0.5, 0.5 } },
+        .{ .p = .{ 0.9, 0.9, 0.9 }, .q = .{ 0.5, std.math.inf(f32), 0.5 } },
+        .{ .p = .{ 0.4, 0.3, 0.2 }, .q = null },
+    };
+    for (cases, 0..) |c, ci| {
+        const p_arr = mlx.mlx_array_new_data(&c.p, &[_]c_int{3}, 1, .float32);
+        defer _ = mlx.mlx_array_free(p_arr);
+        var q_arr: mlx.mlx_array = .{ .ctx = null };
+        if (c.q) |qv| q_arr = mlx.mlx_array_new_data(&qv, &[_]c_int{3}, 1, .float32);
+        defer if (q_arr.ctx != null) {
+            _ = mlx.mlx_array_free(q_arr);
+        };
+        for (0..16) |seed| {
+            var prng = std.Random.DefaultPrng.init(0x5A00 + ci * 100 + seed);
+            var snap = prng;
+            var u_host: [3]f32 = undefined;
+            for (&u_host) |*u| u.* = snap.random().float(f32);
+            const want = mtp_acceptance.exactPrefix(&c.p, if (c.q) |*qv| qv[0..] else null, null, &prng);
+            var got = try Generator.mtpLazyVerdictStochastic(s, p_arr, q_arr, corr, &u_host, vh);
+            defer got.deinit();
+            var a: i32 = -1;
+            try mlx.check(mlx.mlx_array_eval(got.a));
+            try mlx.check(mlx.mlx_array_item_int32(&a, got.a));
+            try testing.expectEqual(@as(i32, @intCast(want)), a);
+            try mlx.check(mlx.mlx_array_eval(got.t1));
+            try testing.expectEqual(corr_host[want], mlx.mlx_array_data_int32(got.t1).?[0]);
+            var h = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(h);
+            try mlx.check(mlx.mlx_contiguous(&h, got.h_prev, false, s));
+            try mlx.check(mlx.mlx_array_eval(h));
+            try testing.expectEqualSlices(f32, vh_host[want * 2 .. want * 2 + 2], mlx.mlx_array_data_float32(h).?[0..2]);
+        }
     }
 }
 

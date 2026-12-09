@@ -54,9 +54,14 @@ const Setup = struct {
 
     /// The pack, on the CPU's stream or the GPU's, and the whole prompt's rows from one forward.
     fn init(a: std.mem.Allocator, gpu: bool) !Setup {
+        return initWith(a, gpu, "");
+    }
+
+    /// `init` under the model settings `settings` (the parse's and the load's).
+    fn initWith(a: std.mem.Allocator, gpu: bool, settings: []const u8) !Setup {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
-        var pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, try plugin.conformanceFixture(arena.allocator()), .{ .gpu = gpu });
+        var pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, try plugin.conformanceFixture(arena.allocator()), .{ .gpu = gpu, .settings = settings });
         errdefer pack.close();
         var cache = try test_cache.TestCache.init(a, pack.parsed.shell.num_hidden_layers);
         defer cache.deinit();
@@ -333,10 +338,15 @@ fn quantizedPack(a: std.mem.Allocator, tensors: []const fixture.Tensor) ![]u8 {
 
 /// The whole prompt's rows from the fixture with `weights` (safetensors bytes) in place of its own.
 fn wholeRows(a: std.mem.Allocator, gpu: bool, weights: []const u8) ![]f32 {
+    return wholeRowsAs(a, gpu, plugin.config.fixture_config, weights);
+}
+
+fn wholeRowsAs(a: std.mem.Allocator, gpu: bool, cfg: []const u8, weights: []const u8) ![]f32 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var fx = try plugin.conformanceFixture(arena.allocator());
     const files = try arena.allocator().dupe(fixture.File, fx.files);
+    files[0].bytes = cfg;
     files[1].bytes = weights;
     fx.files = files;
     var pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, fx, .{ .gpu = gpu });
@@ -366,6 +376,124 @@ test "inkling2 proof: oMLX's oQ layout serves the mlx-lm layout's rows, bit for 
         defer a.free(got);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
     };
+}
+
+/// The fixture as `--mlx-gguf` loads a GGUF (`sdk/quant/gguf/arch/inkling2.zig`), and the same weights dense: k as
+/// Q4_0 blocks and v as Q8_0 (row widths that cannot share a buffer), the other attention projections and both banks
+/// as Q8_0 (the expert width widened to `gguf_mi`, a whole block), a per-expert multiplier on each bank's output,
+/// folded into the dense pack's rows.
+fn ggufPacks(a: std.mem.Allocator, tensors: []const fixture.Tensor) !struct { gguf: []u8, dense: []u8 } {
+    const quants = @import("../../sdk/quant/gguf/quants.zig");
+    const gk = @import("../../sdk/quant/gguf/kernels.zig");
+    var g = Tensors.init(a, 0);
+    var d = Tensors.init(a, 0);
+    var prng = std.Random.DefaultPrng.init(0x1a2b);
+    const rng = prng.random();
+    for (tensors) |t0| {
+        var x = t0;
+        const n = x.name;
+        const bank = std.mem.indexOf(u8, n, "mlp.experts.") != null;
+        if (bank) {
+            const up = std.mem.endsWith(u8, n, "gate_up_proj.weight");
+            const sh = try a.dupe(u64, x.shape);
+            if (up) sh[1] = 2 * gguf_mi else sh[2] = gguf_mi;
+            const data = try a.alloc(f32, @intCast(sh[0] * sh[1] * sh[2]));
+            for (data) |*v| v.* = 0.1 * rng.floatNorm(f32);
+            x = .{ .name = n, .shape = sh, .data = data };
+        }
+        const ty: ?quants.GgmlType = if (std.mem.endsWith(u8, n, "self_attn.k_proj.weight"))
+            .q4_0
+        else if (std.mem.endsWith(u8, n, "_proj.weight") and std.mem.indexOf(u8, n, "self_attn.") != null and std.mem.indexOf(u8, n, "sconv") == null or bank)
+            .q8_0
+        else
+            null;
+        const experts: usize = if (bank) @intCast(x.shape[0]) else 1;
+        const mult = try a.alloc(f32, experts);
+        for (mult) |*m| m.* = 0.5 + rng.float(f32);
+        const per = x.data.len / experts;
+        const dense = try a.dupe(f32, x.data);
+        if (ty) |t| {
+            const in: usize = @intCast(x.shape[x.shape.len - 1]);
+            const rows = x.data.len / in;
+            const raw = try a.alloc(u8, rows * in / t.blockElems() * t.blockBytes());
+            rng.bytes(raw);
+            var b: usize = 0;
+            while (b < raw.len) : (b += t.blockBytes()) std.mem.writeInt(u16, raw[b..][0..2], @bitCast(@as(f16, @floatCast(0.002 + 0.01 * rng.float(f32)))), .little);
+            try quants.dequantize(t, raw, dense);
+            const rb = gk.rowBytes(t, in);
+            const rows_packed = try a.alloc(u8, rows * rb);
+            if (gk.isSplit(t, in)) gk.packRows(t, in, rows_packed, raw) else @memcpy(rows_packed, raw);
+            const base = n[0 .. n.len - ".weight".len];
+            var sh = try a.dupe(u64, x.shape);
+            sh[sh.len - 1] = rb;
+            try g.put("{s}.weight", .{base}, .U8, sh, rows_packed);
+            const sentinel = try a.alloc(u8, @backingInt(t) + 1);
+            @memset(sentinel, 0);
+            try g.put("{s}.scales", .{base}, .BOOL, &.{sentinel.len}, sentinel);
+        } else try g.values("{s}", .{n}, x.shape, .F32, x.data);
+        if (bank) {
+            const base = n[0 .. n.len - ".weight".len];
+            try g.values("{s}.expert_scale", .{base}, &.{experts}, .F32, mult);
+            for (0..experts) |e| for (dense[e * per ..][0..per]) |*v| {
+                v.* *= mult[e];
+            };
+        }
+        try d.values("{s}", .{n}, x.shape, .F32, dense);
+    }
+    return .{ .gguf = try g.bytes(), .dense = try d.bytes() };
+}
+
+const gguf_mi = 32;
+
+// Bar: a GGUF pack (mixed ggml block types, per-expert multipliers on its banks) serves its dequantized weights' rows:
+// the greedy token of each of its first 16 rows, and logits within 3% of the peak.
+test "inkling2 proof: a --mlx-gguf pack serves the rows of its dequantized weights" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const packs = try ggufPacks(ar, try plugin.fixtureTensors(ar));
+    const dense_cfg = try std.mem.replaceOwned(u8, ar, plugin.config.fixture_config, "\"intermediate_size\":24", std.fmt.comptimePrint("\"intermediate_size\":{d}", .{gguf_mi}));
+    const cfg = try std.mem.replaceOwned(u8, ar, dense_cfg, "\"eos_token_id\":2,", "\"eos_token_id\":2,\"quantization\":{\"group_size\":32,\"bits\":4,\"mode\":\"gguf\"},");
+    const want = try wholeRowsAs(a, true, dense_cfg, packs.dense);
+    defer a.free(want);
+    const got = try wholeRowsAs(a, true, cfg, packs.gguf);
+    defer a.free(got);
+    const V = want.len / prompt.len;
+    var peak: f32 = 0;
+    for (want) |x| peak = @max(peak, @abs(x));
+    // GGUF matmuls round the activations to 8 bits (as llama.cpp's do), so past the first 16 rows a near-tie of the
+    // random router flips an expert and the rows part.
+    for (0..16) |r| {
+        const w = want[r * V ..][0..V];
+        const o = got[r * V ..][0..V];
+        try testing.expectEqual(argmaxOf(w), argmaxOf(o));
+        for (w, o) |x, y| try testing.expect(@abs(x - y) <= 0.03 * peak);
+    }
+}
+
+// Bar: the `mtp_config` a GGUF set writes for its DSpark file (sdk/quant/gguf/arch/inkling2.zig) parses as this
+// plugin's bundled drafter, its stages declared with no `mtp.safetensors` beside it.
+test "inkling2 proof: a GGUF set's DSpark mtp_config parses as the bundled drafter, its weights in the pack" {
+    const ink = @import("../../sdk/quant/gguf/arch/inkling2.zig");
+    const a = testing.allocator;
+    const ds: ink.Dspark = .{ .hidden = 64, .layers = 3, .heads = 4, .kv_heads = 2, .head_dim = 16, .ffn = 128, .eps = 1e-6, .theta = 1e6, .window = 6, .sliding = 0b101, .block = 8, .rank = 8, .taps = .{ 2, 5, 10, 16, 0, 0, 0, 0 }, .tap_count = 4 };
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(a);
+    try json.appendSlice(a, "{\"model_type\":\"inkling2_loop\",\"eos_token_id\":2,");
+    try ds.mtpConfig(a, &json);
+    try json.appendSlice(a, plugin.config.fixture_text ++ "}");
+    const files = [_]fixture.File{.{ .name = "config.json", .bytes = json.items }};
+    const mem: fixture.MemDir = .{ .files = &files };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try testing.expect(plugin.table.parse(&dir, abi.Str.of(json.items), .{}, null, false, &p).isOk());
+    defer plugin.table.free_parsed(&p);
+    try testing.expectEqual(@as(u32, 3), p.spec.native_stages);
+    try testing.expectEqual(@as(u32, 8), p.spec.native_block);
+    const d = plugin.config.of(&p).draft.?;
+    try testing.expect(d.in_pack and d.window == 6 and d.rank == 8 and d.local.? == 0b101 and d.tap_count == 4 and d.taps[3] == 16);
 }
 
 /// The release parsed and loaded through the plugin table (its defaults), for the tests that run it.
@@ -1618,6 +1746,12 @@ const affine_formats = blk: {
     for (affine_bits, 0..) |bits, i| all[i] = .{ .mode = .affine, .bits = bits, .group = 32 };
     break :blk all;
 };
+/// Each width at one scale group as wide as the fixture's stream.
+const affine_formats_g64 = blk: {
+    var all: [affine_bits.len]ExpertFormat = undefined;
+    for (affine_bits, 0..) |bits, i| all[i] = .{ .mode = .affine, .bits = bits, .group = 64 };
+    break :blk all;
+};
 
 // Bar: the tail's launches against `layers.tail` from the router's own picks, with the new conv state (the old rows
 // behind the rows' k, v and output projections and the MLP's output): on the fixture's dense bank and on each packed
@@ -1674,6 +1808,74 @@ test "inkling2 kernels: the expert tail kernels serve the stream and the conv st
         const fed = try g.concat(&.{ try g.sliceAxis(st, 2, 0, 2 * kv_dim + hidden), try g.astype(try g.concat(&.{ kp, vp, op }, 2), .float32) }, 1);
         const left = try g.sliceAxis(fed, 1, rows, rows + taps - 1);
         try expectClose(got.state, try g.concat(&.{ left, want.mlp_state }, 2), tol, "conv state");
+    };
+}
+
+// Bar: one row's bank launches (`ups`, `downs`) and output projection serve the same bytes at the row widths and the
+// 3-bit word path a GPU before Apple9 takes (generation pinned to an M1's) as at Apple9+'s one row, bit for bit: every
+// packed and affine bank layout, f32 and bf16 rows, with and without per-expert scales, every attention width.
+test "inkling2 kernels: the bank and output projection launches serve the same bytes at every row width" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var s = try Stage.init(a);
+    defer s.deinit();
+    const saved = device.device_gen_override;
+    defer device.device_gen_override = saved;
+    const wide: device.DeviceGen = .{ .gen = 13, .phone = false };
+    const one: device.DeviceGen = .{ .gen = 17, .phone = false };
+    var body = s.body.*;
+    const hidden: c_int = @intCast(body.cfg.hidden_size);
+    const experts: c_int = @intCast(body.cfg.num_experts);
+    const kv_dim: c_int = @intCast(body.cfg.kvDim());
+    const taps: c_int = @intCast(body.cfg.sconv_kernel);
+    var seed: u64 = 17000;
+    var label: [96]u8 = undefined;
+    for ([_]ExpertFormat{ .{ .mode = .nvfp4, .bits = 4, .group = 16 }, .{ .mode = .mxfp4, .bits = 4, .group = 32 }, .{ .mode = .mxfp8, .bits = 8, .group = 32 } } ++ affine_formats ++ affine_formats_g64) |f| for ([_]ops.Dtype{ .float32, .bfloat16 }) |dt| for ([_]bool{ true, false }) |scaled| {
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        seed += 20;
+        var L = body.layers[3];
+        body.cfg.moe_intermediate_size = 64;
+        L.gate_up = try packedBank(&g, a, seed, &.{ experts, 128, hidden }, f.bits, f.group, f.mode.?);
+        L.down = try packedBank(&g, a, seed + 1, &.{ experts, hidden, 64 }, f.bits, f.group, f.mode.?);
+        if (scaled) {
+            L.gate_up_scale = try g.addScalar(try randomRow(&g, a, seed + 2, &.{experts}, 0.3, .float32), 1.5);
+            L.down_scale = try g.addScalar(try randomRow(&g, a, seed + 3, &.{experts}, 0.3, .float32), 1.5);
+        }
+        const x = try randomRow(&g, a, seed + 4, &.{ 1, 1, hidden }, 1.0, dt);
+        const residual = try randomRow(&g, a, seed + 5, &.{ 1, 1, hidden }, 1.0, .float32);
+        const st = try randomRow(&g, a, seed + 6, &.{ 1, taps - 1, 2 * kv_dim + 2 * hidden }, 1.0, .float32);
+        const kp = try randomRow(&g, a, seed + 7, &.{ 1, 1, kv_dim }, 1.0, dt);
+        const vp = try randomRow(&g, a, seed + 8, &.{ 1, 1, kv_dim }, 1.0, dt);
+        const op = try randomRow(&g, a, seed + 9, &.{ 1, 1, hidden }, 1.0, dt);
+        const scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
+        const m: kernels.Middle = .{ .x = x, .scores = scores, .residual = residual, .blocks = null, .op = op };
+        device.device_gen_override = one;
+        const base = try kernels.experts(&g, &L, &body.cfg, &m, kp, vp, st, null);
+        device.device_gen_override = wide;
+        const got = try kernels.experts(&g, &L, &body.cfg, &m, kp, vp, st, null);
+        const what = .{ @tagName(f.mode.?), f.bits, f.group, @tagName(dt), scaled };
+        try expectClose(got.h, base.h, 0, try std.fmt.bufPrint(&label, "stream ({s} {d} bits g{d}, {s}, scaled {})", what));
+        try expectClose(got.state, base.state, 0, try std.fmt.bufPrint(&label, "conv state ({s} {d} bits g{d}, {s}, scaled {})", what));
+    };
+    const heads: c_int = 24;
+    const hd: c_int = 128;
+    for ([_]?u32{ null, 2, 3, 4, 5, 6, 8 }) |bits| for (affine_groups) |group| for ([_]c_int{ 256, 258 }) |n| {
+        if (bits == null and group != 64) continue;
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        seed += 10;
+        var o: layers.Linear = .{ .w = try randomRow(&g, a, seed, &.{ n, heads * hd }, 0.02, .bfloat16) };
+        if (bits) |b| {
+            const q = try packedBank(&g, a, seed, &.{ 1, n, heads * hd }, b, group, .affine);
+            o = .{ .w = try g.reshape(q.w, &.{ n, -1 }), .s = try g.reshape(q.s, &.{ n, -1 }), .b = try g.reshape(q.b, &.{ n, -1 }), .bits = b, .group_size = group };
+        }
+        const att = try randomRow(&g, a, seed + 1, &.{ 1, heads, 1, hd }, 1.0, .bfloat16);
+        const gate = try g.sigmoid(try randomRow(&g, a, seed + 2, &.{heads * hd}, 2.0, .float32));
+        device.device_gen_override = one;
+        const base = try kernels.oGated(&g, &o, att, gate);
+        device.device_gen_override = wide;
+        try expectClose(try kernels.oGated(&g, &o, att, gate), base, 0, try std.fmt.bufPrint(&label, "output projection ({?d} bits, g{d}, {d} rows)", .{ bits, group, n }));
     };
 }
 
@@ -1862,7 +2064,7 @@ test "inkling2 experts: the fp16 gather of a bf16 call reads its scales and bias
         const picks = try g.fromSlice(u32, &.{ 0, 3, 3, 5, 5, 7 }, &.{6});
         const served = try layers.gather(&g, x, &bank, picks, sorted);
         var y = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_gather_qmm(&y, try g.astype(x, .float16), bank.w, try g.astype(bank.s, .float16), try g.astype(bank.b, .float16), .{ .ctx = null }, picks, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", sorted, g.s));
+        try mlx.check(mlx.mlx_gather_qmm(&y, try g.astype(x, .float16), bank.w, try g.astype(bank.s, .float16), try g.astype(bank.b, .float16), .{ .ctx = null }, picks, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{ .ctx = null }, sorted, g.s));
         const want = try g.astype(try g.adopt(y), .bfloat16);
         var label: [48]u8 = undefined;
         try expectClose(try g.astype(served, .float32), try g.astype(want, .float32), 0.0, try std.fmt.bufPrint(&label, "affine {d} bits, sorted {}", .{ bits, sorted }));
@@ -2534,17 +2736,20 @@ test "inkling2 kernels: the router kernel's rows are the matmul's" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
-    for ([_]c_int{ 2, 7 }) |rows| {
-        var g = ops.Graph.init(a, fx_stream);
-        defer g.deinit();
-        const x = try randomRow(&g, a, 71, &.{ 1, rows, 192 }, 1.0, .float32);
-        const router = try randomRow(&g, a, 72, &.{ 24, 192 }, 0.2, .float32);
-        var each: [7]ops.Array = undefined;
-        for (each[0..@intCast(rows)], 0..) |*r, i| {
-            const at: c_int = @intCast(i);
-            r.* = try g.reshape(try g.matmul(try g.sliceAxis(x, 1, at, at + 1), try g.transpose(router, &.{ 1, 0 })), &.{ 1, 24 });
+    for ([_]ops.Dtype{ .float32, .bfloat16 }) |dt| {
+        for ([_]c_int{ 1, 2, 7, 16, 35 }) |rows| {
+            var g = ops.Graph.init(a, fx_stream);
+            defer g.deinit();
+            const x = try randomRow(&g, a, 71 + @as(u64, @intCast(rows)), &.{ 1, rows, 192 }, 1.0, dt);
+            const router = try randomRow(&g, a, 72, &.{ 24, 192 }, 0.2, .float32);
+            const x32 = if (dt == .float32) x else try g.astype(x, .float32);
+            var each: [35]ops.Array = undefined;
+            for (each[0..@intCast(rows)], 0..) |*r, i| {
+                const at: c_int = @intCast(i);
+                r.* = try g.reshape(try g.matmul(try g.sliceAxis(x32, 1, at, at + 1), try g.transpose(router, &.{ 1, 0 })), &.{ 1, 24 });
+            }
+            try expectClose(try kernels.routerRows(&g, x, router), try g.concat(each[0..@intCast(rows)], 0), 1e-5, "router rows");
         }
-        try expectClose(try kernels.routerRows(&g, x, router), try g.concat(each[0..@intCast(rows)], 0), 1e-5, "router rows");
     }
 }
 
@@ -3137,6 +3342,230 @@ test "inkling2 kernels: sampleAndAcceptTree greedy, filtering, and exact multi-c
     }
 }
 
+fn modInvU64(a_in: u64) u64 {
+    var inv: u64 = 1;
+    for (0..6) |_| inv = inv *% (2 -% a_in *% inv);
+    return inv;
+}
+
+fn invMix64(h_in: u64) u64 {
+    const inv2 = comptime modInvU64(0x94d049bb133111eb);
+    const inv1 = comptime modInvU64(0xbf58476d1ce4e5b9);
+    var v = h_in ^ (h_in >> 31) ^ (h_in >> 62);
+    v = v *% inv2;
+    v = v ^ (v >> 27) ^ (v >> 54);
+    v = v *% inv1;
+    return v ^ (v >> 30) ^ (v >> 60);
+}
+
+fn seedForUniform(u_target: f32, row: u32, tag: u32) u64 {
+    const clamped = std.math.clamp(u_target, 0.5 * 0x1p-23, 1.0 - 0.5 * 0x1p-23);
+    const q: u64 = @intFromFloat(@max(0.0, @floor(clamped * 8388608.0 - 0.5)));
+    const h = q << 41;
+    return invMix64(h) ^ (0x9e3779b97f4a7c15 *% @as(u64, row * 8 + tag + 1));
+}
+
+// Bar: `sample_tree_search` keeps top-p histogram mass accurate across 200k small-mass logits, and `sample_tree_draw`
+// avoids returning a zero-residual `sh_cands[0]` or dropping admitted outside tokens across 200k-vocab coalesced scans.
+test "inkling2 kernels: sample_tree_search top_p accuracy and sample_tree_draw residual fallback + coalesced scan" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    fx_stream = mlx.gpuStream();
+    var gr = ops.Graph.init(alloc, fx_stream);
+    defer gr.deinit();
+
+    // Part 1: sample_tree_search top_p boundary accuracy across 200k-vocab distributions.
+    {
+        const vocab: usize = 200_000;
+        const vocab_i: c_int = @intCast(vocab);
+        const shards: c_int = 16;
+        const logits_host = try alloc.alloc(f32, vocab);
+        defer alloc.free(logits_host);
+        const mask_arr = try gr.zeros(&.{1}, .bool_);
+        const sc_dummy = try gr.fromSlice(f32, &.{ 1.0, 1.0 }, &.{2});
+        const sf_dummy = try gr.fromSlice(i32, &.{-1}, &.{1});
+
+        // 1A: 100k tokens at -13.0 (true cum_mass ~= 0.899426 < 0.90) + 99,999 tokens at -13.5.
+        logits_host[0] = 0.0;
+        for (1..100_001) |idx| logits_host[idx] = -13.0;
+        for (100_001..vocab) |idx| logits_host[idx] = -13.5;
+
+        const logits_1a = try gr.fromSlice(f32, logits_host, &.{ 1, vocab_i });
+        const lp_1a = try gr.fromSlice(f32, &.{ 1.0, 0.0, 0.90, 0.0 }, &.{ 1, 4 });
+        const pm_1a = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ logits_1a, mask_arr, lp_1a, sc_dummy }, 3, .{ .{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }, kernels.unused, .{ .shape = &.{1}, .dtype = .int32 } }, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } }, .{ "GREEDY", .{ .int = 0 } }, .{ "TOPK_CAP", .{ .int = 0 } },
+        }))[0];
+        const vr_1a = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ logits_1a, mask_arr, lp_1a, pm_1a, sc_dummy, sf_dummy }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } },
+        }))[0];
+        try ops.evalMany(&.{ pm_1a, vr_1a });
+        const vr1a = (mlx.mlx_array_data_float32(vr_1a) orelse return error.MlxOpFailed)[0..4];
+        const cut_l_1a = vr1a[1];
+        const cut_id_1a: i32 = @bitCast(vr1a[2]);
+        const kept_1a = vr1a[3];
+
+        var rsum_1a: f64 = 0.0;
+        var cpu_kept_1a: f64 = 0.0;
+        for (logits_host, 0..) |v, col_idx| {
+            const w = @exp(@as(f64, v));
+            rsum_1a += w;
+            if (v > cut_l_1a or (v == cut_l_1a and @as(i32, @intCast(col_idx)) <= cut_id_1a)) cpu_kept_1a += w;
+        }
+        try testing.expect(cut_l_1a < -13.25);
+        try testing.expect(@as(f64, kept_1a) >= 0.90 * rsum_1a - 1e-5);
+        try testing.expectApproxEqAbs(@as(f64, kept_1a), cpu_kept_1a, 1e-4 * cpu_kept_1a);
+
+        // 1B: Flat uniform 200k logits with top_p=0.90 and top_p=1.0.
+        @memset(logits_host, 0.0);
+        const logits_flat = try gr.fromSlice(f32, logits_host, &.{ 1, vocab_i });
+        for ([_]f32{ 0.90, 1.0 }) |tp| {
+            const lp_f = try gr.fromSlice(f32, &.{ 1.0, 0.0, tp, 0.0 }, &.{ 1, 4 });
+            const pm_f = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ logits_flat, mask_arr, lp_f, sc_dummy }, 3, .{ .{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }, kernels.unused, .{ .shape = &.{1}, .dtype = .int32 } }, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+                .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } }, .{ "GREEDY", .{ .int = 0 } }, .{ "TOPK_CAP", .{ .int = 0 } },
+            }))[0];
+            const vr_f = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ logits_flat, mask_arr, lp_f, pm_f, sc_dummy, sf_dummy }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+                .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } },
+            }))[0];
+            try ops.eval(vr_f);
+            const vrf = (mlx.mlx_array_data_float32(vr_f) orelse return error.MlxOpFailed)[0..4];
+            try testing.expectApproxEqAbs(@as(f32, 200_000.0), vrf[3], 10.0);
+        }
+
+        // 1C: Tiny mf (< 0.5 -> mq == 0) in bin 498, handled via cb = NBINS - 1u.
+        for (0..10) |idx| logits_host[idx] = 0.0;
+        for (10..vocab) |idx| logits_host[idx] = -19.5;
+        const logits_tiny = try gr.fromSlice(f32, logits_host, &.{ 1, vocab_i });
+        const lp_tiny = try gr.fromSlice(f32, &.{ 1.0, 0.0, 0.99999, 0.0 }, &.{ 1, 4 });
+        const pm_tiny = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ logits_tiny, mask_arr, lp_tiny, sc_dummy }, 3, .{ .{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }, kernels.unused, .{ .shape = &.{1}, .dtype = .int32 } }, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } }, .{ "GREEDY", .{ .int = 0 } }, .{ "TOPK_CAP", .{ .int = 0 } },
+        }))[0];
+        const vr_tiny = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ logits_tiny, mask_arr, lp_tiny, pm_tiny, sc_dummy, sf_dummy }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } },
+        }))[0];
+        try ops.eval(vr_tiny);
+        const vrt = (mlx.mlx_array_data_float32(vr_tiny) orelse return error.MlxOpFailed)[0..4];
+        var cpu_tiny: f64 = 0.0;
+        for (logits_host) |v| cpu_tiny += @exp(@as(f64, v));
+        try testing.expectApproxEqAbs(@as(f64, vrt[3]), cpu_tiny, 1e-4 * cpu_tiny);
+    }
+
+    // Part 2: sample_tree_draw zero-residual sh_cands[0] fallback + cand_res == 0 fallback + coalesced 200k scan.
+    {
+        const vocab: usize = 4096;
+        const vocab_i: c_int = @intCast(vocab);
+        const shards: c_int = 16;
+        const k_cands: usize = 16;
+        const logits_host = try alloc.alloc(f32, vocab);
+        defer alloc.free(logits_host);
+        @memset(logits_host, -100.0);
+        logits_host[10] = 5.0;
+        logits_host[11] = 0.0;
+        for (12..26) |idx| logits_host[idx] = -15.5;
+        logits_host[100] = 0.0;
+
+        const mask_host = try alloc.alloc(bool, vocab);
+        defer alloc.free(mask_host);
+        @memset(mask_host, false);
+        mask_host[10] = true; // suppresses sh_cands[0]
+
+        const logits_arr = try gr.fromSlice(f32, logits_host, &.{ 1, vocab_i });
+        const mask_arr = try gr.fromSlice(bool, mask_host, &.{vocab_i});
+        const lp_arr = try gr.fromSlice(f32, &.{ 1.0, 0.0, 1.0, 0.0 }, &.{ 1, 4 });
+        const sc_dummy = try gr.fromSlice(f32, &.{ 1.0, 1.0 }, &.{2});
+        const sf_dummy = try gr.fromSlice(i32, &.{-1}, &.{1});
+
+        const pmass = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ logits_arr, mask_arr, lp_arr, sc_dummy }, 3, .{ .{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }, kernels.unused, .{ .shape = &.{1}, .dtype = .int32 } }, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } }, .{ "GREEDY", .{ .int = 0 } }, .{ "TOPK_CAP", .{ .int = 0 } },
+        }))[0];
+        const vrow = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ logits_arr, mask_arr, lp_arr, pmass, sc_dummy, sf_dummy }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } },
+        }))[0];
+        try ops.eval(vrow);
+        const kept_mass = (mlx.mlx_array_data_float32(vrow) orelse return error.MlxOpFailed)[3];
+
+        var cands_host: [k_cands]i32 = undefined;
+        var next_q_host: [k_cands]f32 = @splat(0.0);
+        for (0..k_cands) |i| cands_host[i] = @intCast(10 + i);
+        next_q_host[0] = 1.0;
+
+        const tmeta_arr = try gr.fromSlice(i32, &.{ 0, 0 }, &.{ 1, 2 });
+        const cands_arr = try gr.fromSlice(i32, &cands_host, &.{ 1, 1, @intCast(k_cands) });
+        const next_q_arr = try gr.fromSlice(f32, &next_q_host, &.{ 1, 1, @intCast(k_cands) });
+        const draws_arr = try gr.astype(try gr.fromSlice(i32, &.{ 0, 255, 255, 255 }, &.{ 1, 4 }), .uint8);
+
+        const cand_res: f32 = (1.0 + 14.0 * @exp(-15.5)) / kept_mass;
+        for ([_]f32{ 1e-7, 2e-7 }) |d| {
+            const u_res = cand_res - d;
+            const seed = seedForUniform(u_res, 0, 5);
+            const seed_arr = try gr.fromSlice(u32, &.{ @truncate(seed), @truncate(seed >> 32) }, &.{ 1, 2 });
+            const sel = (try kernels.launchGrid(&gr, &kernels.sample_draw_kernel, &.{ logits_arr, mask_arr, lp_arr, vrow, seed_arr, tmeta_arr, cands_arr, next_q_arr, draws_arr, sc_dummy, sf_dummy }, 1, .{.{ .shape = &.{1}, .dtype = .int32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+                .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } }, .{ "TREE", .{ .int = 1 } }, .{ "R", .{ .int = 1 } }, .{ "K", .{ .int = @intCast(k_cands) } },
+            }))[0];
+            try ops.eval(sel);
+            const tok = (mlx.mlx_array_data_int32(sel) orelse return error.MlxOpFailed)[0];
+            try testing.expect(tok != 10);
+            try testing.expect(tok >= 11 and tok <= 25);
+        }
+
+        // 2B: cand_res == 0 and outside_mass == 0: sh_cands[0]=10 suppressed, only cut_id=77 admitted -> returns 77.
+        @memset(logits_host, -100.0);
+        logits_host[10] = 5.0;
+        logits_host[77] = 2.0;
+        const logits_2b = try gr.fromSlice(f32, logits_host, &.{ 1, vocab_i });
+        const pm_2b = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ logits_2b, mask_arr, lp_arr, sc_dummy }, 3, .{ .{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }, kernels.unused, .{ .shape = &.{1}, .dtype = .int32 } }, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } }, .{ "GREEDY", .{ .int = 0 } }, .{ "TOPK_CAP", .{ .int = 0 } },
+        }))[0];
+        const vr_2b = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ logits_2b, mask_arr, lp_arr, pm_2b, sc_dummy, sf_dummy }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } },
+        }))[0];
+        var cands_2b: [k_cands]i32 = @splat(-1);
+        cands_2b[0] = 10;
+        const cands_2b_arr = try gr.fromSlice(i32, &cands_2b, &.{ 1, 1, @intCast(k_cands) });
+        const seed_2b = seedForUniform(0.25, 0, 5);
+        const seed_2b_arr = try gr.fromSlice(u32, &.{ @truncate(seed_2b), @truncate(seed_2b >> 32) }, &.{ 1, 2 });
+        const sel_2b = (try kernels.launchGrid(&gr, &kernels.sample_draw_kernel, &.{ logits_2b, mask_arr, lp_arr, vr_2b, seed_2b_arr, tmeta_arr, cands_2b_arr, next_q_arr, draws_arr, sc_dummy, sf_dummy }, 1, .{.{ .shape = &.{1}, .dtype = .int32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } }, .{ "TREE", .{ .int = 1 } }, .{ "R", .{ .int = 1 } }, .{ "K", .{ .int = @intCast(k_cands) } },
+        }))[0];
+        try ops.eval(sel_2b);
+        const tok_2b = (mlx.mlx_array_data_int32(sel_2b) orelse return error.MlxOpFailed)[0];
+        try testing.expectEqual(@as(i32, 77), tok_2b);
+
+        // 2C: Coalesced full-vocab outside draw over 200k vocab (u_res > cand_res).
+        const v200: usize = 200_000;
+        const v200_i: c_int = @intCast(v200);
+        const l200_host = try alloc.alloc(f32, v200);
+        defer alloc.free(l200_host);
+        for (0..v200) |idx| l200_host[idx] = -2.0 + @as(f32, @floatFromInt(idx % 64)) * 0.03;
+        const m200_host = try alloc.alloc(bool, v200);
+        defer alloc.free(m200_host);
+        @memset(m200_host, false);
+        m200_host[10] = true;
+        const l200_arr = try gr.fromSlice(f32, l200_host, &.{ 1, v200_i });
+        const m200_arr = try gr.fromSlice(bool, m200_host, &.{v200_i});
+        const lp200_arr = try gr.fromSlice(f32, &.{ 1.0, 0.0, 0.9, 0.0 }, &.{ 1, 4 });
+        const pm200 = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ l200_arr, m200_arr, lp200_arr, sc_dummy }, 3, .{ .{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }, kernels.unused, .{ .shape = &.{1}, .dtype = .int32 } }, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = v200_i } }, .{ "STRIDE", .{ .int = v200_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } }, .{ "GREEDY", .{ .int = 0 } }, .{ "TOPK_CAP", .{ .int = 0 } },
+        }))[0];
+        const vr200 = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ l200_arr, m200_arr, lp200_arr, pm200, sc_dummy, sf_dummy }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = v200_i } }, .{ "STRIDE", .{ .int = v200_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } },
+        }))[0];
+        const seed_2c = seedForUniform(0.95, 0, 5);
+        const seed_2c_arr = try gr.fromSlice(u32, &.{ @truncate(seed_2c), @truncate(seed_2c >> 32) }, &.{ 1, 2 });
+        const sel_2c = (try kernels.launchGrid(&gr, &kernels.sample_draw_kernel, &.{ l200_arr, m200_arr, lp200_arr, vr200, seed_2c_arr, tmeta_arr, cands_arr, next_q_arr, draws_arr, sc_dummy, sf_dummy }, 1, .{.{ .shape = &.{1}, .dtype = .int32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = v200_i } }, .{ "STRIDE", .{ .int = v200_i } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "SCAP", .{ .int = 0 } }, .{ "FAST", .{ .int = 0 } }, .{ "TREE", .{ .int = 1 } }, .{ "R", .{ .int = 1 } }, .{ "K", .{ .int = @intCast(k_cands) } },
+        }))[0];
+        try ops.evalMany(&.{ vr200, sel_2c });
+        const vr200_data = (mlx.mlx_array_data_float32(vr200) orelse return error.MlxOpFailed)[0..4];
+        const tok_2c = (mlx.mlx_array_data_int32(sel_2c) orelse return error.MlxOpFailed)[0];
+        try testing.expect(tok_2c >= 0 and tok_2c < v200_i);
+        try testing.expect(tok_2c < 10 or tok_2c > 25);
+        const v_tok = l200_host[@intCast(tok_2c)];
+        const cut_l_200 = vr200_data[1];
+        const cut_id_200: i32 = @bitCast(vr200_data[2]);
+        try testing.expect(v_tok > cut_l_200 or (v_tok == cut_l_200 and tok_2c <= cut_id_200));
+    }
+}
+
 // Bar: the bundled head's groups run up to 8 slots on NAX (2 elsewhere); DFlash2's run to the GPU's width.
 test "inkling2 plugin: a group of the bundled head's slots is 8 wide on NAX (2 elsewhere), of DFlash2's the GPU's" {
     try testing.expectEqual(@as(u32, 8), plugin.groupWidth(false, true));
@@ -3151,10 +3580,12 @@ test "inkling2 plugin: a lane's tree rows follow the device, the lanes and the s
     try testing.expectEqual(@as(u32, if (nax) 8 else 5), plugin.treeWidth(2, false));
     try testing.expectEqual(@as(u32, if (nax) 6 else 5), plugin.treeWidth(3, false));
     try testing.expectEqual(@as(u32, if (nax) 6 else 5), plugin.treeWidth(4, false));
+    try testing.expectEqual(@as(u32, if (nax) 6 else 4), plugin.treeWidth(6, false));
     try testing.expectEqual(@as(u32, 4), plugin.treeWidth(8, false));
     try testing.expectEqual(@as(u32, if (nax) 6 else 4), plugin.treeWidth(16, false));
     try testing.expectEqual(@as(u32, if (nax) 6 else 8), plugin.treeWidth(1, true));
     try testing.expectEqual(@as(u32, 5), plugin.treeWidth(4, true));
+    try testing.expectEqual(@as(u32, 4), plugin.treeWidth(6, true));
     try testing.expectEqual(@as(u32, 4), plugin.treeWidth(8, true));
     try testing.expectEqual(@as(u32, if (nax) 6 else 4), plugin.treeWidth(16, true));
 }
@@ -3599,6 +4030,76 @@ test "inkling2 draft: stepGroupBundled matches plain decode on the release pack"
         }
     }
     try testing.expect(s_accepted >= 4);
+
+    // Copy drafts (mixed copy+drafter and all-copy) and per-lane `accept_cap == 0` stay on `stepGroupBundled`
+    // and match plain greedy decode's `tokens`, `next_token`, and `position` across every lane.
+    const expectMatchesPlain = struct {
+        fn check(got: u32, want: u32, lg: []const f32) !void {
+            if (got == want) return;
+            const gap = lg[want] - lg[got];
+            try testing.expect(gap <= 0.01 * @abs(lg[want]));
+        }
+    }.check;
+    for ([_]bool{ false, true }, 0..) |all_copy, mode_i| {
+        var copy_bufs: [B][3]u32 = undefined;
+        for (0..B) |i| {
+            caches[i].deinit();
+            caches[i] = try test_cache.TestCache.init(std.heap.c_allocator, n_layers);
+            cur_pos[i] = @intCast(prompts[i].len);
+            scur_tok[i] = first_toks[i];
+            copy_bufs[i] = .{ want_toks[i][1], want_toks[i][2], if (want_toks[i][3] == 1) 2 else 1 };
+            var h = [_]abi.Handle{caches[i].handle()};
+            var out: abi.ForwardOut = .{};
+            try testing.expect(plugin.table.forward(rel.m, &.{ .mode = .prefill, .logits = .last_row, .rows = @intCast(prompts[i].len), .tokens = .of(prompts[i]), .slots = .of(&[_]u32{@intCast(400 + mode_i * 10 + i)}), .positions = .of(&[_]u32{0}), .caches = .of(&h), .cache_ops = &test_cache.ops }, &out).isOk());
+            try ops.eval(.{ .ctx = out.logits.ctx });
+            _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+        }
+        var off: [B]usize = @splat(0);
+        var exact: [B]bool = @splat(true);
+        for (0..2) |round_i| {
+            var fs: [B]abi.Forward = undefined;
+            var outs: [B]abi.ForwardOut = @splat(.{});
+            var h_arr: [B]abi.Handle = undefined;
+            var s_arr: [B]u32 = undefined;
+            for (0..B) |i| {
+                h_arr[i] = caches[i].handle();
+                s_arr[i] = @intCast(400 + mode_i * 10 + i);
+                const rem: u32 = @intCast(gen_n - 1 - off[i]);
+                fs[i] = .{
+                    .mode = .verify, .logits = .all_rows, .rows = 1, .cache_ops = &test_cache.ops,
+                    .tokens = .of(scur_tok[i .. i + 1]), .slots = .of(s_arr[i .. i + 1]),
+                    .positions = .of(cur_pos[i .. i + 1]), .caches = .of(h_arr[i .. i + 1]),
+                    .accept_cap = if (round_i == 0 and i == 0) 0 else @min(@as(u32, 7), rem),
+                    .draft_ids = if (round_i == 0 and (all_copy or i == 1)) .of(&copy_bufs[i]) else .{},
+                };
+            }
+            try testing.expect(step_group(rel.m, &fs, &outs, B).isOk());
+            if (round_i == 0) {
+                try testing.expectEqual(@as(u32, 0), outs[0].round.accepted);
+                try testing.expectEqual(@as(u32, 1), outs[0].round.n);
+                try testing.expect(outs[1].round.accepted <= 3);
+            }
+            for (0..B) |i| {
+                const rd = outs[i].round;
+                try testing.expect(rd.n >= 1);
+                try testing.expectEqual(@as(u64, cur_pos[i]) + @as(u64, rd.n), rd.position);
+                try testing.expectEqual(scur_tok[i], rd.tokens[0]);
+                for (0..rd.n) |j| {
+                    if (exact[i] and off[i] + j < gen_n and rd.tokens[j] != want_toks[i][off[i] + j]) {
+                        try expectMatchesPlain(rd.tokens[j], want_toks[i][off[i] + j], step_logits[i][off[i] + j]);
+                        exact[i] = false;
+                    }
+                }
+                if (exact[i] and off[i] + rd.n < gen_n) {
+                    try expectMatchesPlain(rd.next_token, want_toks[i][off[i] + rd.n], step_logits[i][off[i] + rd.n]);
+                    if (rd.next_token != want_toks[i][off[i] + rd.n]) exact[i] = false;
+                }
+                off[i] += rd.n;
+                scur_tok[i] = rd.next_token;
+                cur_pos[i] = @intCast(rd.position);
+            }
+        }
+    }
 }
 
 // Bar: when the host provides `Host.kernel` + `HostGpu.launch`, `kernels.launchGrid` builds the kernel once via the
@@ -3805,33 +4306,40 @@ test "inkling2 kernels: topKGroup matches topK + groupPicks bit-for-bit" {
     var g = ops.Graph.init(a, s);
     defer g.deinit();
 
-    const E: c_int = 128;
     const KSEL: c_int = 8;
-    const rb = try randomRow(&g, a, 7500, &.{E}, 0.1, .float32);
     const rs = try g.fromSlice(f32, &.{1.25}, &.{1});
-    for ([_]c_int{ 2, 3, 4, 8 }) |rows| {
-        const scores = try randomRow(&g, a, 7510 + @as(u64, @intCast(rows)), &.{ rows, E }, 1.0, .float32);
-        const ref_tk = try kernels.topK(&g, scores, rb, rs, KSEL);
-        const ref_gr = try kernels.groupPicks(&g, try g.reshape(ref_tk[0], &.{rows * KSEL}), @intCast(E));
-        const got = try kernels.topKGroup(&g, scores, rb, rs, KSEL, @intCast(E));
-        for ([_][2]ops.Array{
-            .{ ref_tk[0], got[0] }, .{ ref_tk[1], got[1] }, .{ ref_gr[0], got[2] }, .{ ref_gr[1], got[3] },
-        }) |pair| {
-            const rv = try hostValues(a, &g, pair[0]);
-            defer a.free(rv);
-            const gv = try hostValues(a, &g, pair[1]);
-            defer a.free(gv);
-            try testing.expectEqualSlices(f32, rv, gv);
-        }
-        const tcnt = try hostValues(a, &g, got[3]);
-        defer a.free(tcnt);
-        const rpick = try hostValues(a, &g, ref_gr[2]);
-        defer a.free(rpick);
-        const gpick = try hostValues(a, &g, got[4]);
-        defer a.free(gpick);
-        for (tcnt, 0..) |cnt_f, tile| {
-            const cnt: usize = @intFromFloat(cnt_f);
-            try testing.expectEqualSlices(f32, rpick[tile * 4 ..][0..cnt], gpick[tile * 4 ..][0..cnt]);
+    const rows_list: []const c_int = if (@import("../../mlx/device.zig").naxAvailable())
+        &.{ 2, 3, 4, 8, 12, 16, 24, 32, 48 }
+    else
+        &.{ 2, 3, 4, 8 };
+    for ([_]c_int{ 32, 128 }) |E| {
+        const rb = try randomRow(&g, a, 7500 + @as(u64, @intCast(E)), &.{E}, 0.1, .float32);
+        for (rows_list) |rows| {
+            const scores = try randomRow(&g, a, 7510 + @as(u64, @intCast(E * 100 + rows)), &.{ rows, E }, 1.0, .float32);
+            const n = rows * KSEL;
+            const bm: usize = @intCast(kernels.groupTileWidth(n));
+            const ref_tk = try kernels.topK(&g, scores, rb, rs, KSEL);
+            const ref_gr = try kernels.groupPicks(&g, try g.reshape(ref_tk[0], &.{n}), @intCast(E));
+            const got = try kernels.topKGroup(&g, scores, rb, rs, KSEL, @intCast(E));
+            for ([_][2]ops.Array{
+                .{ ref_tk[0], got[0] }, .{ ref_tk[1], got[1] }, .{ ref_gr[0], got[2] }, .{ ref_gr[1], got[3] },
+            }) |pair| {
+                const rv = try hostValues(a, &g, pair[0]);
+                defer a.free(rv);
+                const gv = try hostValues(a, &g, pair[1]);
+                defer a.free(gv);
+                try testing.expectEqualSlices(f32, rv, gv);
+            }
+            const tcnt = try hostValues(a, &g, got[3]);
+            defer a.free(tcnt);
+            const rpick = try hostValues(a, &g, ref_gr[2]);
+            defer a.free(rpick);
+            const gpick = try hostValues(a, &g, got[4]);
+            defer a.free(gpick);
+            for (tcnt, 0..) |cnt_f, tile| {
+                const cnt: usize = @intFromFloat(cnt_f);
+                try testing.expectEqualSlices(f32, rpick[tile * bm ..][0..cnt], gpick[tile * bm ..][0..cnt]);
+            }
         }
     }
 }
@@ -3990,6 +4498,281 @@ test "inkling2 kernels: fused LAW=1 sampled Markov chain returns valid law and c
     }
 }
 
+test "inkling2 kernels: sampled Q8 fold keeps Gumbel scores finite" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const rank = 64;
+    const vocab = 16;
+    const p = try g.zeros(&.{3 * rank}, .float32);
+    const fq = try g.zeros(&.{ rank, vocab }, .uint8);
+    const fs = try g.ones(&.{ 1, vocab }, .float16);
+    const fqb = try g.zeros(&.{ 1, vocab }, .float16);
+    const fb = try g.zeros(&.{vocab}, .float16);
+    var logits: [vocab]f32 = @splat(0);
+    logits[0] = 32;
+    const base = try g.fromSlice(f32, &logits, &.{ 1, 1, vocab });
+    const at = try g.fromSlice(i32, &.{0}, &.{1});
+    const cap = try g.fromSlice(f32, &.{0}, &.{1});
+    const state = try g.zeros(&.{ 1, 1, rank }, .float16);
+    // These seeds hash to 0 and maxInt(u64) for step 0, token 1.
+    for ([_]u64{ 13787848793156543929, 8125131182100662393 }) |seed| {
+        const params = try g.fromSlice(u32, &.{ @bitCast(@as(f32, 1)), @truncate(seed), @truncate(seed >> 32), 0 }, &.{4});
+        const part = try kernels.markovFoldQ8Law(&g, p, fq, fs, fqb, fb, base, at, vocab, cap, params, .float16);
+        const scores = try hostValues(testing.allocator, &g, part[3]);
+        defer testing.allocator.free(scores);
+        for (scores) |score| try testing.expect(std.math.isFinite(score));
+        const picked = try kernels.markovPickRnnLaw(&g, .{ part[0], part[1], part[2], part[3] }, p, state, cap, state, state, state, state, state, at, false);
+        try mlx.check(mlx.mlx_array_eval(picked[0]));
+        try testing.expectEqual(@as(i32, 0), mlx.mlx_array_data_int32(picked[0]).?[0]);
+    }
+}
+
+/// The tiny looped fixture's whole-prompt logits under the model settings `settings`.
+fn runLoopCdWhole(a: std.mem.Allocator, settings: []const u8, gpu: bool) ![]f32 {
+    var s = try Setup.initWith(a, gpu, settings);
+    defer s.deinit(a);
+    return a.dupe(f32, s.whole);
+}
+
+/// The fixture's whole-prompt logits as a checkpoint of one pass, its weights unchanged: `z_1`.
+fn onePassWhole(a: std.mem.Allocator) ![]f32 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const files = try ar.dupe(fixture.File, (try plugin.conformanceFixture(ar)).files);
+    files[0].bytes = try std.mem.replaceOwned(u8, ar, files[0].bytes, "\"num_passes\":3", "\"num_passes\":1");
+    var pack = try conformance.Loaded.openWith(testing.io, ar, plugin.plugin.name, &plugin.table, .{ .files = files }, .{});
+    defer pack.close();
+    try testing.expectEqual(@as(u32, 8), pack.parsed.shell.num_hidden_layers);
+    var cache = try test_cache.TestCache.init(a, pack.parsed.shell.num_hidden_layers);
+    defer cache.deinit();
+    return step(a, &pack, &cache, &prompt, 0, .all_rows);
+}
+
+// Bar: LoopCD-Logits (fixed Eq. 3 and adaptive Eq. 4) on the 3-pass fixture with ref_pass=1 matches the exact
+// closed-form combination of independent 3-pass (`z_R`) and 1-pass (`z_1`) forwards on every row, and whole ==
+// chunked == stepwise holds for every LoopCD mode (hidden, logits, adaptive).
+test "inkling2 loopcd: logits and adaptive match the exact reference-pass oracle; whole == chunked == stepwise" {
+    const a = testing.allocator;
+    const z_strong = try runLoopCdWhole(a, "", false);
+    defer a.free(z_strong);
+    const z_weak = try onePassWhole(a);
+    defer a.free(z_weak);
+
+    // Fixed LoopCD-Logits (Eq. 3): z' = z_R + omega * (z_R - z_1).
+    {
+        const omega: f32 = 0.5;
+        const got = try runLoopCdWhole(a, "{\"loopcd\":{\"mode\":\"logits\",\"omega\":0.5,\"ref_pass\":1}}", false);
+        defer a.free(got);
+        var max_diff: f32 = 0;
+        var changed: f32 = 0;
+        for (got, z_strong, z_weak) |g_val, zs, zw| {
+            const want = zs + omega * (zs - zw);
+            max_diff = @max(max_diff, @abs(g_val - want));
+            changed = @max(changed, @abs(g_val - zs));
+        }
+        try testing.expect(changed > 1e-2);
+        try testing.expect(max_diff < 1e-4);
+    }
+
+    // Adaptive LoopCD-Logits (Eq. 4): omega = omega_max * (1 - (p_(1) - p_(2))).
+    {
+        const omega_max: f64 = 0.6;
+        const got = try runLoopCdWhole(a, "{\"loopcd\":{\"mode\":\"adaptive\",\"omega\":0.6,\"ref_pass\":1}}", false);
+        defer a.free(got);
+        const rows = prompt.len;
+        var max_diff: f64 = 0;
+        for (0..rows) |r| {
+            const zs = z_strong[r * VOCAB ..][0..VOCAB];
+            const zw = z_weak[r * VOCAB ..][0..VOCAB];
+            const gr = got[r * VOCAB ..][0..VOCAB];
+            var mx: f64 = -std.math.inf(f64);
+            for (zs) |v| mx = @max(mx, @as(f64, v));
+            var sum_exp: f64 = 0;
+            for (zs) |v| sum_exp += @exp(@as(f64, v) - mx);
+            var p1: f64 = 0;
+            var p2: f64 = 0;
+            for (zs) |v| {
+                const p = @exp(@as(f64, v) - mx) / sum_exp;
+                if (p > p1) {
+                    p2 = p1;
+                    p1 = p;
+                } else if (p > p2) {
+                    p2 = p;
+                }
+            }
+            const w_eff = omega_max * @max(0.0, 1.0 - (p1 - p2));
+            for (0..VOCAB) |j| {
+                const want = @as(f64, zs[j]) + w_eff * (@as(f64, zs[j]) - @as(f64, zw[j]));
+                max_diff = @max(max_diff, @abs(@as(f64, gr[j]) - want));
+            }
+        }
+        try testing.expect(max_diff < 1e-4);
+    }
+
+    // LoopCD-Hidden: omega=0 reproduces baseline; omega=0.5 differs and stays finite.
+    {
+        const hid0 = try runLoopCdWhole(a, "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0,\"ref_pass\":1}}", false);
+        defer a.free(hid0);
+        try expectRows(hid0, z_strong);
+
+        const hid5 = try runLoopCdWhole(a, "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0.5,\"ref_pass\":1}}", false);
+        defer a.free(hid5);
+        var max_shift: f32 = 0;
+        for (hid5, z_strong) |h_val, s_val| {
+            try testing.expect(std.math.isFinite(h_val));
+            max_shift = @max(max_shift, @abs(h_val - s_val));
+        }
+        try testing.expect(max_shift > 1e-2);
+    }
+
+    // Whole == chunked == stepwise on CPU for hidden, logits and adaptive.
+    for ([_][]const u8{
+        "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0.4,\"ref_pass\":1}}",
+        "{\"loopcd\":{\"mode\":\"logits\",\"omega\":0.4,\"ref_pass\":1}}",
+        "{\"loopcd\":{\"mode\":\"adaptive\",\"omega\":0.6,\"ref_pass\":2}}",
+    }) |spec| {
+        var s = try Setup.initWith(a, false, spec);
+        defer s.deinit(a);
+        var cache = try test_cache.TestCache.init(a, s.pack.parsed.shell.num_hidden_layers);
+        defer cache.deinit();
+        var at: usize = 0;
+        for ([_]usize{ 5, 7 }) |n| {
+            const rows = try step(a, &s.pack, &cache, prompt[at .. at + n], at, .all_rows);
+            defer a.free(rows);
+            try expectRows(rows, s.whole[at * VOCAB .. (at + n) * VOCAB]);
+            at += n;
+        }
+        while (at < prompt.len) : (at += 1) {
+            const row = try step(a, &s.pack, &cache, prompt[at .. at + 1], at, .last_row);
+            defer a.free(row);
+            try expectRows(row, s.whole[at * VOCAB .. (at + 1) * VOCAB]);
+        }
+    }
+}
+
+// Bar: batched decode under LoopCD (hidden, logits, adaptive) matches each slot decoded alone.
+test "inkling2 loopcd: batched decode matches solo decode across every mode" {
+    const a = testing.allocator;
+    for ([_][]const u8{
+        "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0.4,\"ref_pass\":1}}",
+        "{\"loopcd\":{\"mode\":\"logits\",\"omega\":0.4,\"ref_pass\":1}}",
+        "{\"loopcd\":{\"mode\":\"adaptive\",\"omega\":0.6,\"ref_pass\":1}}",
+    }) |spec| {
+        for (streams()) |gpu| {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, try plugin.conformanceFixture(arena.allocator()), .{ .gpu = gpu, .settings = spec });
+            defer pack.close();
+            const n_layers = pack.parsed.shell.num_hidden_layers;
+            const p0 = prompt[0..8];
+            const p1 = prompt[4..15];
+            var c0 = try test_cache.TestCache.init(a, n_layers);
+            defer c0.deinit();
+            var c1 = try test_cache.TestCache.init(a, n_layers);
+            defer c1.deinit();
+            a.free(try step(a, &pack, &c0, p0, 0, .last_row));
+            a.free(try step(a, &pack, &c1, p1, 0, .last_row));
+
+            // Solo decode references on fresh copies of the same prompts.
+            var s0 = try test_cache.TestCache.init(a, n_layers);
+            defer s0.deinit();
+            var s1 = try test_cache.TestCache.init(a, n_layers);
+            defer s1.deinit();
+            a.free(try step(a, &pack, &s0, p0, 0, .last_row));
+            a.free(try step(a, &pack, &s1, p1, 0, .last_row));
+            const next_toks = [_]u32{ prompt[8], prompt[15] };
+            const want0 = try step(a, &pack, &s0, next_toks[0..1], p0.len, .last_row);
+            defer a.free(want0);
+            const want1 = try step(a, &pack, &s1, next_toks[1..2], p1.len, .last_row);
+            defer a.free(want1);
+
+            // Batched 2-slot tick.
+            var handles = [_]abi.Handle{ c0.handle(), c1.handle() };
+            const slot_ids = [_]u32{ 0, 1 };
+            const positions = [_]u32{ @intCast(p0.len), @intCast(p1.len) };
+            var out: abi.ForwardOut = .{};
+            const v = pack.table.forward(pack.model, &.{
+                .mode = .batched_rows,
+                .logits = .last_row,
+                .rows = 1,
+                .tokens = .of(&next_toks),
+                .slots = .of(&slot_ids),
+                .positions = .of(&positions),
+                .caches = .of(&handles),
+                .cache_ops = &test_cache.ops,
+            }, &out);
+            try testing.expect(v.isOk());
+            if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+            const got = try conformance.consumeF32(a, out.logits);
+            defer a.free(got);
+            try expectRows(got[0..VOCAB], want0);
+            try expectRows(got[VOCAB .. 2 * VOCAB], want1);
+        }
+    }
+}
+
+// Bar: a draft round's open verify + commit under LoopCD (hidden and logits, where logits adds reference coda cache
+// entries) leaves every cache entry (main + ref coda) identical to forwarding the kept rows directly.
+test "inkling2 loopcd: verified block commit preserves main and reference coda caches" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const run_mod = @import("../../sdk/bases/run.zig");
+    for ([_][]const u8{
+        "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0.4,\"ref_pass\":1}}",
+        "{\"loopcd\":{\"mode\":\"logits\",\"omega\":0.4,\"ref_pass\":1}}",
+    }) |spec| {
+        var s = try Setup.initWith(a, true, spec);
+        defer s.deinit(a);
+        const m: *plugin.Loaded = @ptrCast(@alignCast(s.pack.model));
+        const n_entries = s.pack.parsed.shell.num_hidden_layers;
+        const split = 9;
+        const width = 5;
+        const kept = 3;
+
+        var serial = try test_cache.TestCache.init(a, n_entries);
+        defer serial.deinit();
+        a.free(try step(a, &s.pack, &serial, prompt[0..split], 0, .last_row));
+        a.free(try step(a, &s.pack, &serial, prompt[split .. split + kept], split, .last_row));
+        const want = try step(a, &s.pack, &serial, prompt[split + kept .. split + kept + 1], split + kept, .last_row);
+        defer a.free(want);
+
+        var cache = try test_cache.TestCache.init(a, n_entries);
+        defer cache.deinit();
+        a.free(try step(a, &s.pack, &cache, prompt[0..split], 0, .last_row));
+        var g = ops.Graph.init(a, m.base.s);
+        defer g.deinit();
+        const opens = try a.alloc(kernels.Open, n_entries);
+        defer a.free(opens);
+        @memset(opens, .{ .g = &g });
+        var sp: plugin.Spec = .{ .visits = &.{}, .keep = 4 };
+        defer {
+            m.base.weights.spec = null;
+            for ([_]mlx.mlx_array{ sp.ring, sp.held }) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+        }
+        m.base.weights.spec = &sp;
+        sp.opens = opens;
+        a.free(try step(a, &s.pack, &cache, prompt[split .. split + width], split, .all_rows));
+        sp.opens = null;
+        try testing.expectEqual(@as(u64, split), test_cache.ops.len(cache.handle(), 0));
+        try testing.expectEqual(@as(u64, split), test_cache.ops.len(cache.handle(), n_entries - 1));
+        var h = [_]abi.Handle{cache.handle()};
+        const pos = [_]u32{split};
+        const r: run_mod.Run = .{ .mode = .verify, .rows = @intCast(kept), .positions = &pos, .caches = &h, .cache_ops = &test_cache.ops };
+        var c = r.ctx(&g, &m.base.shared);
+        try kernels.commitPaths(&c, &m.base.weights.body.cfg, opens, &.{&[_]u32{ 0, 1, 2 }});
+        try testing.expectEqual(@as(u64, split + kept), test_cache.ops.len(cache.handle(), n_entries - 1));
+        const got = try step(a, &s.pack, &cache, prompt[split + kept .. split + kept + 1], split + kept, .last_row);
+        defer a.free(got);
+        try testing.expect(parity.qwen4CompareRows(got, want, 1, VOCAB).min_cos > 0.999);
+    }
+}
+
 // Bar: quantized in-place attention (`relsplit_nax.metal` on NAX, `relsplit_lanes.metal` elsewhere, `BITS = 4|8`) over real
 // strided `KVCache` affine triples matches the dense read (`BITS = 0`) of the same kernel family on dequantized K/V across sliding and global layers, direct (1 split) and
 // multi-split, `own` verify and non-open (`own == null`), `TREE=1`, and multi-slot (1..3 lanes, exercising 2-lane
@@ -4144,4 +4927,1016 @@ test "inkling2 kernels: quantized split read matches dense over strided 4-bit an
             try expectClose(got_no, want_no, 2e-2, "relsplit_nax_q own=null");
         }
     }
+}
+
+// ── the launch's PEFT adapters (`--lora` folded at load, `--lora-module` at runtime) ──
+
+const lora_stack = @import("../../sdk/weights/lora.zig");
+
+/// The fixture's attention projections' shapes, in canonical-slot order (q, gate, r, sink, k, v, o).
+const slot_shapes = [_][2]usize{
+    .{ 64, 64 }, // q   [out, in]
+    .{ 64, 64 }, // gate
+    .{ 16, 64 }, // r
+    .{ 4, 64 }, //  sink
+    .{ 32, 64 }, // k
+    .{ 32, 64 }, // v
+    .{ 64, 64 }, // o
+};
+const slot_leaves = [_][]const u8{ "q_proj", "gate_proj", "r_proj", "sink_proj", "k_proj", "v_proj", "o_proj" };
+
+/// A rank-1 PEFT adapter on every attention projection of every layer, under `adapter/` in `tmp`:
+/// PEFT's own key spelling, config alpha 2 over r 1. Deterministic, non-zero, small.
+fn writeAdapter(a: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir) !void {
+    const fx = fixture;
+    try tmp.dir.createDirPath(io, "adapter");
+    var tensors: std.ArrayList(fx.Tensor) = .empty;
+    var seed: u64 = 77;
+    for (0..8) |l| for (slot_leaves, slot_shapes) |leaf, sh| {
+        const r: usize = 1;
+        const av = try fx.randomF32(a, seed, r * sh[1], 0.03);
+        seed += 1;
+        const bv = try fx.randomF32(a, seed, sh[0] * r, 0.03);
+        seed += 1;
+        const aname = try std.fmt.allocPrint(a, "base_model.model.layers.{d}.self_attn.{s}.lora_A.weight", .{ l, leaf });
+        const bname = try std.fmt.allocPrint(a, "base_model.model.layers.{d}.self_attn.{s}.lora_B.weight", .{ l, leaf });
+        const ashape = try a.dupe(u64, &.{ r, sh[1] });
+        const bshape = try a.dupe(u64, &.{ sh[0], r });
+        try tensors.append(a, .{ .name = aname, .shape = ashape, .data = av });
+        try tensors.append(a, .{ .name = bname, .shape = bshape, .data = bv });
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter/adapter_model.safetensors", .data = try fx.safetensors(a, tensors.items) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter/adapter_config.json", .data =
+        \\{"peft_type":"LORA","r":1,"lora_alpha":2.0,"target_modules":["q_proj","gate_proj","r_proj","sink_proj","k_proj","v_proj","o_proj"]}
+    });
+}
+
+/// The fixture staged in `tmp` (files written by the caller), loaded through the plugin table with the
+/// tmp dir as its `model_dir` — where a launch's adapters key. `closeStaged` unloads it. Mirrors
+/// `conformance.Loaded.openWith`, but over a caller-staged dir instead of a fresh fixture copy. On the CPU
+/// stream: on NAX, MLX's f32 matmul past one row is TF32, and on the random fixture that flips expert picks,
+/// so two GPU forwards of different arithmetic (a folded weight against a delta added after) are not comparable.
+fn openStaged(a: std.mem.Allocator, dir_path: []const u8) !conformance.Loaded {
+    const io = testing.io;
+    var stale: [512]u8 = undefined;
+    if (mlx.takeError(&stale)) |why| std.debug.print("[inkling2 lora] dropped an earlier test's MLX error ({s})\n", .{why});
+    var pack: conformance.Loaded = .{
+        .name = plugin.plugin.name,
+        .table = &plugin.table,
+        .staged = undefined,
+        .stream = mlx.mlx_default_cpu_stream_new(),
+    };
+    errdefer _ = mlx.mlx_stream_free(pack.stream);
+    const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/config.json", .{dir_path}), a, .limited(1 << 20));
+    const files = try a.alloc(fixture.File, 1);
+    files[0] = .{ .name = "config.json", .bytes = cfg_json };
+    const mem = try a.create(fixture.MemDir);
+    mem.* = .{ .files = files };
+    pack.staged = .{ .io = io, .path = try a.dupe(u8, dir_path), .dir = mem.packDir() };
+    if (!plugin.table.parse(&pack.staged.dir, .of(cfg_json), .{}, null, false, &pack.parsed).isOk()) return error.ParseRefused;
+    const caps = pack.parsed.caps;
+    const Resident = @import("../../sdk/weights/resident.zig").Resident;
+    const loadWeightsOpt = @import("../../sdk/weights/load.zig").loadWeightsOpt;
+    var weights = Resident.adopt(try loadWeightsOpt(io, std.heap.c_allocator, dir_path, .{ .vision = caps.images or caps.video or caps.audio, .audio_tower = caps.audio }));
+    defer weights.deinit();
+    const src = weights.source();
+    var why: abi.Verdict = .{};
+    pack.model = plugin.table.load(&.{ .model_dir = .of(pack.staged.path), .dir = &pack.staged.dir, .parsed = &pack.parsed, .stream = .{ .ctx = pack.stream.ctx }, .weights = &src }, &why) orelse {
+        std.debug.print("[inkling2 lora] load refused: {s}\n", .{why.why.slice()});
+        return error.LoadRefused;
+    };
+    return pack;
+}
+
+fn closeStaged(pack: *conformance.Loaded) void {
+    _ = mlx.mlx_synchronize(pack.stream);
+    plugin.table.unload(pack.model);
+    plugin.table.free_parsed(&pack.parsed);
+    _ = mlx.mlx_stream_free(pack.stream);
+}
+
+/// `step` with the request's adapter id (`--lora-module` alias), the engine's `Forward.adapter_id`.
+fn stepAdapter(a: std.mem.Allocator, pack: *conformance.Loaded, cache: *test_cache.TestCache, tokens: []const u32, pos: usize, adapter_id: u64) ![]f32 {
+    var h = [_]abi.Handle{cache.handle()};
+    const slot = [_]u32{0};
+    const positions = [_]u32{@intCast(pos)};
+    var out: abi.ForwardOut = .{};
+    const v = pack.table.forward(pack.model, &.{ .mode = .prefill, .logits = .all_rows, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&slot), .positions = .of(&positions), .caches = .of(&h), .cache_ops = &test_cache.ops, .adapter_id = adapter_id }, &out);
+    try testing.expect(v.isOk());
+    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+    return conformance.consumeF32(a, out.logits);
+}
+
+fn maxAbsDiff(x: []const f32, y: []const f32) f32 {
+    var m: f32 = 0;
+    for (x, y) |xv, yv| m = @max(m, @abs(xv - yv));
+    return m;
+}
+
+// Bar: the launch's single `--lora` folds into the dense attention weights before the joins and changes
+// the served rows; the same adapter through a `--lora-module` alias's runtime refs (a per-request
+// `Forward.adapter_id`) serves the fold's rows — within 2^-12 of the logit scale at f32, the fold's
+// argmax off the base's, the alias's argmax equal to the fold's row by row; an unknown adapter id refuses.
+test "inkling2 lora: the launch's fold and its alias's runtime refs serve the same rows" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx = try plugin.conformanceFixture(ar);
+    for (fx.files) |f| {
+        if (std.fs.path.dirname(f.name)) |d| try tmp.dir.createDirPath(io, d);
+        try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    }
+    try writeAdapter(ar, io, &tmp);
+    var pbuf: [1024]u8 = undefined;
+    const path = try ar.dupe(u8, pbuf[0..try tmp.dir.realPath(io, &pbuf)]);
+    const adapter_dir = try std.fmt.allocPrint(ar, "{s}/adapter", .{path});
+    defer lora_stack.setLaunch("", null, &.{});
+
+    const logitRows = struct {
+        fn one(an: std.mem.Allocator, pack: *conformance.Loaded, adapter_id: u64) ![]f32 {
+            var cache = try test_cache.TestCache.init(an, pack.parsed.shell.num_hidden_layers);
+            defer cache.deinit();
+            return if (adapter_id == 0) step(an, pack, &cache, &prompt, 0, .all_rows) else stepAdapter(an, pack, &cache, &prompt, 0, adapter_id);
+        }
+    }.one;
+
+    // The attention weights' dtype, read off the loaded model: the fixture ships F32 safetensors with
+    // no quantization, so every arm's matmuls run f32 end to end.
+    const weightsF32 = struct {
+        fn check(pack: *conformance.Loaded) !void {
+            const m: *plugin.Loaded = @ptrCast(@alignCast(pack.model));
+            for (m.layers) |*lay| {
+                if (ops.dtype(lay.q.w) != .float32) return error.NotF32;
+            }
+        }
+    }.check;
+
+    lora_stack.setLaunch(path, null, &.{});
+    var base = try openStaged(ar, path);
+    defer closeStaged(&base);
+    const logits0 = try logitRows(a, &base, 0);
+    defer a.free(logits0);
+
+    // The fold: `--lora` with the CLI's `:0.5` override.
+    lora_stack.setLaunch(path, .{ .path = adapter_dir, .scale = 0.5 }, &.{});
+    var folded = try openStaged(ar, path);
+    defer closeStaged(&folded);
+    const logits1 = try logitRows(a, &folded, 0);
+    defer a.free(logits1);
+
+    // The alias: the same adapter at runtime, selected per request by `Forward.adapter_id`.
+    lora_stack.setLaunch(path, null, &.{.{ .alias = "pi", .path = adapter_dir, .scale = 0.5, .id = 42 }});
+    var rt = try openStaged(ar, path);
+    defer closeStaged(&rt);
+    const logits2 = try logitRows(a, &rt, 42);
+    defer a.free(logits2);
+
+    try weightsF32(&folded);
+    try weightsF32(&rt);
+    // W + s·(B@A) against y + s·(x@A)@B: the same sum in another order, so f32 rounding apart
+    // (measured ~1e-5 of the scale); a dropped, doubled or misplaced delta moves the logits by the
+    // fold's whole size, far past 2^-12 of the scale.
+    var logit_scale: f32 = 0;
+    for (logits1) |x| logit_scale = @max(logit_scale, @abs(x));
+    const d_rt_fold = maxAbsDiff(logits2, logits1);
+    try testing.expect(d_rt_fold <= logit_scale / 4096.0);
+    // The fold moves the answer off the base's, and the alias serves the fold's rows (per row:
+    // the argmax matches, and where the fold moved it off the base's, so does the alias's).
+    const d_fold = maxAbsDiff(logits1, logits0);
+    try testing.expect(d_fold > 1e-3);
+    const vocab = base.parsed.shell.vocab_size;
+    var moved: usize = 0;
+    var r: usize = 0;
+    while (r * vocab < logits0.len) : (r += 1) {
+        const off = r * vocab;
+        const base_arg = argmaxOf(logits0[off..][0..vocab]);
+        const fold_arg = argmaxOf(logits1[off..][0..vocab]);
+        const rt_arg = argmaxOf(logits2[off..][0..vocab]);
+        try testing.expectEqual(fold_arg, rt_arg);
+        if (fold_arg != base_arg) {
+            moved += 1;
+            try testing.expect(rt_arg != base_arg);
+        }
+    }
+    try testing.expect(moved > 0);
+
+    // An adapter id no launch module answers to refuses the forward.
+    lora_stack.setLaunch(path, null, &.{.{ .alias = "pi", .path = adapter_dir, .scale = 0.5, .id = 42 }});
+    var rt2 = try openStaged(ar, path);
+    defer closeStaged(&rt2);
+    var cache3 = try test_cache.TestCache.init(a, rt2.parsed.shell.num_hidden_layers);
+    defer cache3.deinit();
+    const slot = [_]u32{0};
+    const positions = [_]u32{0};
+    var h = [_]abi.Handle{cache3.handle()};
+    var out: abi.ForwardOut = .{};
+    const v = plugin.table.forward(rt2.model, &.{ .mode = .prefill, .logits = .all_rows, .rows = @intCast(prompt.len), .tokens = .of(&prompt), .slots = .of(&slot), .positions = .of(&positions), .caches = .of(&h), .cache_ops = &test_cache.ops, .adapter_id = 7 }, &out);
+    try testing.expect(!v.isOk());
+    try testing.expectEqualStrings("Inkling2LoraUnknownAdapter", v.why.slice());
+}
+
+// Bar: `slotKps` keeps `splits == 1` (DIRECT) for short contexts and `splits <= 128` (keeping `relcomb.metal` on its `sw[128]` fast path) out to 512K.
+test "inkling2 kernels: slotKps bounds splits and enables DIRECT on short contexts" {
+    for ([_]usize{ 1, 2, 4, 8 }) |here| {
+        const k_short = kernels.slotKps(256, here);
+        try testing.expectEqual(@as(c_int, 1), @divTrunc(256 + k_short - 1, k_short));
+        for ([_]c_int{ 1024, 4096, 32768, 131072, 524288 }) |most| {
+            const kps = kernels.slotKps(most, here);
+            try testing.expect(kps >= 256 and @rem(kps, 32) == 0);
+            const splits = @divTrunc(most + kps - 1, kps);
+            try testing.expect(splits >= 1 and splits <= 128);
+        }
+    }
+}
+
+// Bar: NAX `relslots_nax.metal` (`BITS = 0|4|8`, `GS = 32|64|128`, `D = 128` & `D = 64`, bf16 & f16,
+// `DIRECT = 0|1` & mixed-chunk, sliding `max_seq` offset, 1..5 slots) over real strided `KVCache` affine triples
+// matches untouched dense `slotsRead` (`relslots.metal`) on dequantized K/V; declines invalid views/geometries.
+test "inkling2 kernels: quantized relslots matches dense over strided 4-bit and 8-bit KVCache" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
+    const KVQuantConfig = @import("../../engines/mlx/cache/kv_quant.zig").KVQuantConfig;
+    const cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const saved = fx_stream;
+    fx_stream = s;
+    defer fx_stream = saved;
+
+    const heads: c_int = 24;
+    const kv_heads: c_int = 8;
+    const hd: c_int = 128;
+    const r_ext: c_int = 1024;
+    var cfg = std.mem.zeroes(plugin.config.Config);
+    cfg.hidden_size = 2304;
+    cfg.num_attention_heads = @intCast(heads);
+    cfg.num_key_value_heads = @intCast(kv_heads);
+    cfg.head_dim = @intCast(hd);
+    cfg.sliding_window = 1024;
+
+    var seed: u64 = 98000;
+    const widths = [_]struct { bits: u8, gs: u32, dt: ops.Dtype }{
+        .{ .bits = 4, .gs = 32, .dt = .bfloat16 },
+        .{ .bits = 4, .gs = 64, .dt = .bfloat16 },
+        .{ .bits = 4, .gs = 128, .dt = .bfloat16 },
+        .{ .bits = 8, .gs = 32, .dt = .bfloat16 },
+        .{ .bits = 8, .gs = 64, .dt = .bfloat16 },
+        .{ .bits = 8, .gs = 128, .dt = .bfloat16 },
+        .{ .bits = 4, .gs = 64, .dt = .float16 },
+    };
+    const cases = [_]struct { lens: []const c_int, window: c_int }{
+        // Single slot (n=1, DIRECT=1), 2-slot DIRECT=1, mixed DIRECT=1 + DIRECT=0 chunks (n=3), sliding with non-zero offset, and 5-slot multi-chunk.
+        .{ .lens = &.{64}, .window = 0 },
+        .{ .lens = &.{ 48, 180, 1400 }, .window = 0 },
+        .{ .lens = &.{ 120, 600, 1400 }, .window = 1024 },
+        .{ .lens = &.{ 32, 300, 700, 1100, 1600 }, .window = 0 },
+    };
+    for (widths) |w| for (cases, 0..) |tc, ci| {
+        if ((w.gs != 64 or w.dt != .bfloat16) and ci >= 2) continue;
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        seed += 40;
+        const n = tc.lens.len;
+        var kvcs: [5]KVCache = undefined;
+        var slots: [5]cache_ops.Slot = undefined;
+        var views: [5]abi.KvView = undefined;
+        var dks: [5]ops.Array = undefined;
+        var dvs: [5]ops.Array = undefined;
+        var made: usize = 0;
+        defer for (0..made) |i| {
+            cache_ops.ops.release(&views[i]);
+            kvcs[i].deinit();
+        };
+        const qcfg: KVQuantConfig = .{ .scheme = .affine, .bits = w.bits, .group_size = w.gs };
+        for (tc.lens, 0..) |clen, i| {
+            kvcs[i] = try KVCache.initWithConfig(a, 1, qcfg);
+            slots[i] = .{ .kv = &kvcs[i], .packed_reads = true };
+            const rk = try randomRow(&g, a, seed + i * 2, &.{ 1, kv_heads, clen, hd }, 0.6, w.dt);
+            const rv = try randomRow(&g, a, seed + i * 2 + 1, &.{ 1, kv_heads, clen, hd }, 1.0, w.dt);
+            views[i] = .{};
+            // Exercise non-zero `data_offset` sliding slice when `window > 0` and `clen > window`.
+            const keep: u32 = if (tc.window > 0) @intCast(tc.window) else 0;
+            try testing.expect(cache_ops.ops.append(slots[i].handle(), 0, .{ .ctx = rk.ctx }, .{ .ctx = rv.ctx }, keep, .{ .ctx = s.ctx }, &views[i]).isOk());
+            dks[i] = .{ .ctx = views[i].k.ctx };
+            dvs[i] = .{ .ctx = views[i].v.ctx };
+            made += 1;
+        }
+        const ns: c_int = @intCast(n);
+        const q = try randomRow(&g, a, seed + 20, &.{ 1, ns, heads, hd }, 0.6, w.dt);
+        const bias = try randomRow(&g, a, seed + 21, &.{ 1, ns, heads, r_ext }, 1.0, w.dt);
+        const sinks = try randomRow(&g, a, seed + 22, &.{ 1, ns, heads }, 1.0, .float32);
+        const gate = try g.sigmoid(try randomRow(&g, a, seed + 23, &.{ns * heads * hd}, 2.0, .float32));
+
+        try testing.expect(kernels.slotsQuantRuns(&g, &cfg, w.dt, views[0..n]));
+        const before = kernels.slots_quant_calls;
+        const got = try kernels.slotsReadQuant(&g, q, views[0..n], bias, sinks, tc.window, gate);
+        try testing.expect(kernels.slots_quant_calls > before);
+        const want = try kernels.slotsRead(&g, q, dks[0..n], dvs[0..n], bias, sinks, tc.window, gate);
+        try expectClose(got, want, 2e-2, "relslots_nax quant vs dense");
+        if (w.bits == 4 and w.gs == 64 and w.dt == .bfloat16) {
+            const got_nax_dense = try kernels.slotsReadNax(&g, q, dks[0..n], dvs[0..n], bias, sinks, tc.window, gate);
+            try expectClose(got_nax_dense, want, 1e-2, "relslots_nax dense vs dense");
+        }
+
+        // Guard checks on first production case.
+        if (w.bits == 4 and w.gs == 64 and w.dt == .bfloat16 and ci == 1) {
+            try testing.expect(!kernels.slotsQuantRuns(&g, &cfg, w.dt, &.{}));
+            var bad: [3]abi.KvView = undefined;
+            @memcpy(&bad, views[0..3]);
+            bad[0].packed_reads = false;
+            try testing.expect(!kernels.slotsQuantRuns(&g, &cfg, w.dt, &bad));
+            bad[0].packed_reads = true;
+            bad[1].bits = 8;
+            try testing.expect(!kernels.slotsQuantRuns(&g, &cfg, w.dt, &bad));
+            var oob_cfg = cfg;
+            oob_cfg.num_attention_heads = 64; // G=8, D=128 -> 33,280 B > 32 KiB TG limit.
+            try testing.expect(!kernels.slotsQuantRuns(&g, &oob_cfg, w.dt, views[0..3]));
+            try testing.expect(!kernels.slotsRuns(&g, &oob_cfg, w.dt, dks[0..3], dvs[0..3]));
+        }
+    };
+
+    // Exercise the `BITS > 0, D != 128` fallback path (`D = 64`, `g32` and `g64`, 4-bit and 8-bit) and `< 8` elements guard.
+    var cfg64 = cfg;
+    cfg64.num_attention_heads = 8;
+    cfg64.num_key_value_heads = 2;
+    cfg64.head_dim = 64;
+    for ([_]struct { bits: u8, gs: u32 }{ .{ .bits = 4, .gs = 32 }, .{ .bits = 8, .gs = 64 } }) |w| {
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        seed += 40;
+        const lens = [_]c_int{ 60, 320 };
+        var kvcs: [2]KVCache = undefined;
+        var slots: [2]cache_ops.Slot = undefined;
+        var views: [2]abi.KvView = undefined;
+        var dks: [2]ops.Array = undefined;
+        var dvs: [2]ops.Array = undefined;
+        var made: usize = 0;
+        defer for (0..made) |i| {
+            cache_ops.ops.release(&views[i]);
+            kvcs[i].deinit();
+        };
+        const qcfg: KVQuantConfig = .{ .scheme = .affine, .bits = w.bits, .group_size = w.gs };
+        for (lens, 0..) |clen, i| {
+            kvcs[i] = try KVCache.initWithConfig(a, 1, qcfg);
+            slots[i] = .{ .kv = &kvcs[i], .packed_reads = true };
+            const rk = try randomRow(&g, a, seed + i * 2, &.{ 1, 2, clen, 64 }, 0.6, .bfloat16);
+            const rv = try randomRow(&g, a, seed + i * 2 + 1, &.{ 1, 2, clen, 64 }, 1.0, .bfloat16);
+            views[i] = .{};
+            try testing.expect(cache_ops.ops.append(slots[i].handle(), 0, .{ .ctx = rk.ctx }, .{ .ctx = rv.ctx }, 0, .{ .ctx = s.ctx }, &views[i]).isOk());
+            dks[i] = .{ .ctx = views[i].k.ctx };
+            dvs[i] = .{ .ctx = views[i].v.ctx };
+            made += 1;
+        }
+        const q = try randomRow(&g, a, seed + 20, &.{ 1, 2, 8, 64 }, 0.6, .bfloat16);
+        const bias = try randomRow(&g, a, seed + 21, &.{ 1, 2, 8, 256 }, 1.0, .bfloat16);
+        const sinks = try randomRow(&g, a, seed + 22, &.{ 1, 2, 8 }, 1.0, .float32);
+        const gate = try g.sigmoid(try randomRow(&g, a, seed + 23, &.{2 * 8 * 64}, 2.0, .float32));
+        try testing.expect(kernels.slotsQuantRuns(&g, &cfg64, .bfloat16, &views));
+        const got = try kernels.slotsReadQuant(&g, q, &views, bias, sinks, 0, gate);
+        const want = try kernels.slotsRead(&g, q, &dks, &dvs, bias, sinks, 0, gate);
+        try expectClose(got, want, 2e-2, "relslots quant D=64 vs dense");
+        // Tiny cache (`1 * 2 * 1 = 2 < 8` scale elements) must decline to avoid `constant` address-space cast.
+        if (w.gs == 64) {
+            var tiny = try KVCache.initWithConfig(a, 1, qcfg);
+            defer tiny.deinit();
+            var tslot: cache_ops.Slot = .{ .kv = &tiny, .packed_reads = true };
+            var tview: abi.KvView = .{};
+            const tk = try randomRow(&g, a, seed + 30, &.{ 1, 2, 1, 64 }, 0.5, .bfloat16);
+            const tv = try randomRow(&g, a, seed + 31, &.{ 1, 2, 1, 64 }, 0.5, .bfloat16);
+            try testing.expect(cache_ops.ops.append(tslot.handle(), 0, .{ .ctx = tk.ctx }, .{ .ctx = tv.ctx }, 0, .{ .ctx = s.ctx }, &tview).isOk());
+            defer cache_ops.ops.release(&tview);
+            try testing.expect(!kernels.slotsQuantRuns(&g, &cfg64, .bfloat16, &.{tview}));
+        }
+    }
+}
+
+// Bar: NAX prefill `sortInv` + `moeNaxUp` matches `layers.gather` + `activation` bit-for-bit across NVFP4, MXFP4 and affine widths.
+test "inkling2 kernels: moeNaxUp and sortInv match gather + activation across quant widths" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    const E: c_int = 8;
+    const S: c_int = 96;
+    const top_k: c_int = 4;
+    const M: c_int = S * top_k;
+    const K: c_int = 128;
+    const I: c_int = 64;
+    const x = try randomRow(&g, a, 7400, &.{ 1, S, K }, 0.5, .bfloat16);
+    var prng = std.Random.DefaultPrng.init(7401);
+    const rng = prng.random();
+    const picks_host = try a.alloc(u32, @intCast(M));
+    defer a.free(picks_host);
+    for (picks_host) |*p| p.* = rng.uintLessThan(u32, @intCast(E));
+    const flat = try g.fromSlice(u32, picks_host, &.{M});
+    const si = try kernels.sortInv(&g, flat, top_k);
+    const sel = si[0];
+    const rmap = si[1];
+    const inv = si[2];
+
+    const order = try g.argsort(flat, 0);
+    const ref_sel = try hostValues(a, &g, try g.take(flat, order, 0));
+    defer a.free(ref_sel);
+    const got_sel = try hostValues(a, &g, sel);
+    defer a.free(got_sel);
+    try testing.expectEqualSlices(f32, ref_sel, got_sel);
+    const ref_inv = try hostValues(a, &g, try g.argsort(order, 0));
+    defer a.free(ref_inv);
+    const got_inv = try hostValues(a, &g, inv);
+    defer a.free(got_inv);
+    try testing.expectEqualSlices(f32, ref_inv, got_inv);
+
+    const x_rows = try g.reshape(x, &.{ S, 1, K });
+    const x_sorted = try g.reshape(try g.take(try g.reshape(x, &.{ S, K }), rmap, 0), &.{ M, 1, K });
+    const caps = try g.fromSlice(f32, &.{ 1.0 / 4.0, 4.0, 1.0 / 25.0, 25.0 }, &.{4});
+    const gu_scale = try randomRow(&g, a, 7402, &.{E}, 0.5, .float32);
+
+    const formats = [_]struct { mode: QuantMode, bits: u32, group: u32, scaled: bool }{
+        .{ .mode = .nvfp4, .bits = 4, .group = 16, .scaled = true },
+        .{ .mode = .mxfp4, .bits = 4, .group = 32, .scaled = false },
+        .{ .mode = .affine, .bits = 2, .group = 64, .scaled = false },
+        .{ .mode = .affine, .bits = 3, .group = 64, .scaled = false },
+        .{ .mode = .affine, .bits = 4, .group = 64, .scaled = false },
+        .{ .mode = .affine, .bits = 8, .group = 64, .scaled = true },
+    };
+    const p = gather_qmm_nax.plan(M, E, K, 2 * I, false);
+    const raw_tiles = try gather_qmm_nax.scanTiles(sel, M, E, p.bm, s);
+    errdefer _ = mlx.mlx_array_free(raw_tiles.count);
+    const tiles: gather_qmm_nax.Tiles = .{ .tiles = try g.adopt(raw_tiles.tiles), .count = try g.adopt(raw_tiles.count), .max_tiles = raw_tiles.max_tiles };
+    for (formats, 0..) |f, fi| {
+        var gu = try packedBank(&g, a, 7410 + fi, &.{ E, 2 * I, K }, f.bits, f.group, f.mode);
+        if (f.mode == .affine) {
+            gu.s = try g.astype(gu.s, .bfloat16);
+            gu.b = try g.astype(gu.b, .bfloat16);
+        }
+        const gu_ref = try layers.gather(&g, x_sorted, &gu, sel, true);
+        const act_ref = try hostValues(a, &g, try kernels.activation(&g, gu_ref, sel, if (f.scaled) gu_scale else caps, caps, f.scaled));
+        defer a.free(act_ref);
+        const act_got_arr = try kernels.moeNaxUp(&g, x_rows, rmap, &gu, if (f.scaled) gu_scale else .{}, sel, caps, tiles, p);
+        const act_got = try hostValues(a, &g, act_got_arr);
+        defer a.free(act_got);
+        try testing.expectEqualSlices(f32, act_ref, act_got);
+        if (fi == 0) {
+            // Also verify `sortedGatherPromptWithTiles` reuse (matching `pre_bm`) and fallback (mismatched `pre_bm`).
+            var dn = try packedBank(&g, a, 7450, &.{ E, K, I }, 4, 16, .nvfp4);
+            const dn_ref = try hostValues(a, &g, try layers.gather(&g, act_got_arr, &dn, sel, true));
+            defer a.free(dn_ref);
+            const dn_hit = try g.adopt((try gather_qmm_nax.sortedGatherPromptWithTiles(act_got_arr, dn.w, dn.s, dn.b, sel, tiles, p.bm, 4, 16, true, true, s)).?);
+            const dn_miss = try g.adopt((try gather_qmm_nax.sortedGatherPromptWithTiles(act_got_arr, dn.w, dn.s, dn.b, sel, tiles, p.bm + 1, 4, 16, true, true, s)).?);
+            const h_hit = try hostValues(a, &g, dn_hit);
+            defer a.free(h_hit);
+            const h_miss = try hostValues(a, &g, dn_miss);
+            defer a.free(h_miss);
+            try testing.expectEqualSlices(f32, dn_ref, h_hit);
+            try testing.expectEqualSlices(f32, dn_ref, h_miss);
+        }
+    }
+    // Exercise `SCHED=0` (`gather_mapped_seg` `kInter` arm) with non-multiple-of-64 K (`K=96`).
+    const x96 = try randomRow(&g, a, 7460, &.{ 1, S, 96 }, 0.5, .bfloat16);
+    const gu96 = try packedBank(&g, a, 7461, &.{ E, 2 * I, 96 }, 4, 16, .nvfp4);
+    const p96 = gather_qmm_nax.plan(M, E, 96, 2 * I, false);
+    const raw96 = try gather_qmm_nax.scanTiles(sel, M, E, p96.bm, s);
+    errdefer _ = mlx.mlx_array_free(raw96.count);
+    const t96: gather_qmm_nax.Tiles = .{ .tiles = try g.adopt(raw96.tiles), .count = try g.adopt(raw96.count), .max_tiles = raw96.max_tiles };
+    const ref96 = try hostValues(a, &g, try kernels.activation(&g, try layers.gather(&g, try g.reshape(try g.take(try g.reshape(x96, &.{ S, 96 }), rmap, 0), &.{ M, 1, 96 }), &gu96, sel, true), sel, gu_scale, caps, true));
+    defer a.free(ref96);
+    const got96 = try hostValues(a, &g, try kernels.moeNaxUp(&g, try g.reshape(x96, &.{ S, 1, 96 }), rmap, &gu96, gu_scale, sel, caps, t96, p96));
+    defer a.free(got96);
+    try testing.expectEqualSlices(f32, ref96, got96);
+}
+
+// Bar: `pickSumState` (`STRIP=1`, `STATE=1`, strided KP/VP) matches `pickSumWith` + `convState` bit-for-bit across ragged lengths.
+test "inkling2 kernels: pickSumState strip and fused state match pickSumWith + convState bit-for-bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    const D: c_int = 256;
+    const C: c_int = 128;
+    const K: c_int = 8;
+    const KT: c_int = 4;
+    const E: c_int = 16;
+    const SW: c_int = 2 * C + 2 * D;
+    const conv_scale = try g.fromSlice(f32, &.{1.0 / @sqrt(@as(f32, @floatFromInt(KT + 1)))}, &.{1});
+    const mw = try randomRow(&g, a, 7500, &.{ D, KT, 1 }, 0.3, .bfloat16);
+    const sc = try randomRow(&g, a, 7501, &.{E}, 0.5, .float32);
+
+    // Covers both STRIP=0 (S=1, 2, 5) and STRIP=1 (S=12, 37), bf16+scaled and f32+unscaled.
+    for ([_]struct { dt: ops.Dtype, scaled: bool }{ .{ .dt = .bfloat16, .scaled = true }, .{ .dt = .float32, .scaled = false } }, 0..) |tc, tci| {
+        const mw_t = try g.astype(mw, tc.dt);
+        for ([_]c_int{ 1, 2, 5, 12, 37 }, 0..) |S, si_i| {
+            const N = S * K;
+            const dn = try randomRow(&g, a, 7510 + tci * 100 + si_i * 10, &.{ N, 1, D }, 0.4, tc.dt);
+            const wts = try randomRow(&g, a, 7511 + tci * 100 + si_i * 10, &.{ 1, S, K }, 0.2, .float32);
+            const res = try randomRow(&g, a, 7512 + tci * 100 + si_i * 10, &.{ 1, S, D }, 1.0, .float32);
+            const st = try randomRow(&g, a, 7513 + tci * 100 + si_i * 10, &.{ 1, KT - 1, SW }, 0.3, .float32);
+            const joined = try randomRow(&g, a, 7514 + tci * 100 + si_i * 10, &.{ 1, S, 2 * C + D }, 0.3, tc.dt);
+            // Strided slices along axis 2 exercise `.contiguous = false` on `sum_kernel` and `state_kernel`.
+            const kp = try g.sliceAxis(joined, 2, 0, C);
+            const vp = try g.sliceAxis(joined, 2, C, 2 * C);
+            const op = try randomRow(&g, a, 7515 + tci * 100 + si_i * 10, &.{ 1, S, D }, 0.3, tc.dt);
+            var prng = std.Random.DefaultPrng.init(7520 + tci * 100 + si_i);
+            const rng = prng.random();
+            const picks_h = try a.alloc(u32, @intCast(N));
+            defer a.free(picks_h);
+            for (picks_h) |*v| v.* = rng.uintLessThan(u32, @intCast(E));
+            const sort = try kernels.sortInv(&g, try g.fromSlice(u32, picks_h, &.{N}), K);
+            const ref = try kernels.pickSumWith(&g, dn, sort[0], sort[2], sc, wts, res, st, mw_t, conv_scale, K, tc.scaled, null);
+            const ref_st = try kernels.convState(&g, st, kp, vp, op, ref[1]);
+            const got = try kernels.pickSumState(&g, null, dn, sort[0], sort[2], sc, wts, res, st, mw_t, kp, vp, op, K, tc.scaled);
+            const ref_h = try hostValues(a, &g, ref[0]);
+            defer a.free(ref_h);
+            const got_h = try hostValues(a, &g, got.h);
+            defer a.free(got_h);
+            try testing.expectEqualSlices(f32, ref_h, got_h);
+            const ref_s = try hostValues(a, &g, ref_st);
+            defer a.free(ref_s);
+            const got_s = try hostValues(a, &g, got.state);
+            defer a.free(got_s);
+            try testing.expectEqualSlices(f32, ref_s, got_s);
+        }
+    }
+}
+
+// Bar: `relativeWith` inline global log-scaling (straddling `log_n_floor`), strided `sinks`, and fused gate matches `layers.wideRead` + `gated`.
+test "inkling2 kernels: relattn_nax inline tau matches masked chain past log_n_floor" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    var cfg = std.mem.zeroes(@import("config.zig").Config);
+    cfg.vocab_size = 64;
+    cfg.hidden_size = 256;
+    cfg.num_hidden_layers = 2;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 64;
+    cfg.sliding_window = 128;
+    cfg.log_n_floor = 64;
+    cfg.log_alpha = 0.1;
+    const S: c_int = 96;
+    const offset: c_int = 32;
+    const q = try randomRow(&g, a, 7600, &.{ 1, S, 4, 64 }, 0.3, .bfloat16);
+    const k = try randomRow(&g, a, 7601, &.{ 1, 2, offset + S, 64 }, 0.3, .bfloat16);
+    const v = try randomRow(&g, a, 7602, &.{ 1, 2, offset + S, 64 }, 0.3, .bfloat16);
+    const rel_states = try randomRow(&g, a, 7603, &.{ 1, S, 4, 16 }, 0.2, .bfloat16);
+    const sinks_wide = try randomRow(&g, a, 7604, &.{ 1, S, 12 }, 0.2, .bfloat16);
+    const sinks = try g.sliceAxis(sinks_wide, 2, 4, 8);
+    const gate = try g.sigmoid(try randomRow(&g, a, 7605, &.{S * 4 * 64}, 1.0, .float32));
+    var L: layers.Layer = undefined;
+    L.global = true;
+    L.rel_proj = try randomRow(&g, a, 7606, &.{ 16, 64 }, 0.1, .float32);
+    L.rel_proj_t = .{};
+
+    const got = try kernels.relativeWith(&g, &L, &cfg, q, rel_states, sinks, k, v, offset, false, gate);
+    const p: layers.Pre = .{ .q = q, .k = q, .v = q, .rel = rel_states, .gate = q, .sinks = sinks, .k_state = q, .v_state = q, .stream = q, .normed = q };
+    const ref = try kernels.gated(&g, try layers.wideRead(&g, &L, &cfg, &p, k, v, offset), gate, S);
+    try testing.expect((try parity.maxAbsDiffF32(got, ref, s)) <= 5e-2);
+}
+
+// Bar: quantized Q8 batched Markov (`markovFoldBatchQ8` + `markovPickRnnBatch` with native bf16 `BASE`) matches
+// solo Q8 `d.markov` across B=2, 4, 6 lanes (greedy) and produces normalized top-K sparse proposals (sampled).
+test "inkling2 kernels: quantized markovFoldBatchQ8 and markovPickRnnBatch match solo markov across lanes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    const R: c_int = 128;
+    const H: c_int = 128;
+    const V: c_int = 2048;
+    const vocab: c_int = 2000;
+    const steps: c_int = 5;
+    var d: draft.Drafter = .{
+        .cfg = .{ .layers = 0, .heads = 1, .kv_heads = 1, .head_dim = 64, .intermediate = 1, .window = 4, .block = steps + 1, .rank = R, .tap_count = 1 },
+        .hidden = H,
+        .s = s,
+        .norm = try randomRow(&g, a, 21000, &.{H}, 0.5, .bfloat16),
+        .prev_rows = try randomRow(&g, a, 21001, &.{ V, R }, 0.3, .bfloat16),
+        .rnn = .{ .w = try randomRow(&g, a, 21002, &.{ 3 * R, 2 * R + 2 * H }, 0.08, .bfloat16) },
+        .rnn_bias = try randomRow(&g, a, 21003, &.{3 * R}, 0.05, .bfloat16),
+        .fold = try randomRow(&g, a, 21004, &.{ R, V }, 0.15, .bfloat16),
+        .fold_bias = try randomRow(&g, a, 21005, &.{ 1, 1, V }, 0.1, .bfloat16),
+    };
+    const qf = try draft.quantizeFold(&g, d.fold, 64);
+    d.fold_q = qf[0];
+    d.fold_s = qf[1];
+    d.fold_qb = qf[2];
+    for ([_]usize{ 2, 4, 6 }) |B| {
+        const bi: c_int = @intCast(B);
+        var t1_buf: [6]i32 = undefined;
+        for (0..B) |j| t1_buf[j] = @intCast(7 + j * 31);
+        const t1 = try g.fromSlice(i32, t1_buf[0..B], &.{bi});
+        const rows = try randomRow(&g, a, 21010 + B, &.{ bi, steps, H }, 0.5, .bfloat16);
+        const newest = try randomRow(&g, a, 21020 + B, &.{ bi, 1, H }, 0.5, .bfloat16);
+        const base = try randomRow(&g, a, 21030 + B, &.{ bi, steps, V }, 3.0, .bfloat16);
+        const got = try d.markovBatch(&g, t1, rows, newest, base, vocab, 30.0, true, null);
+        try ops.evalMany(&.{ got.tokens, got.confidence });
+        const gt = mlx.mlx_array_data_int32(got.tokens).?;
+        const gc = mlx.mlx_array_data_float32(got.confidence).?;
+        for (0..B) |j| {
+            const at_j: c_int = @intCast(j);
+            const solo_t1 = try g.sliceAxis(t1, 0, at_j, at_j + 1);
+            const solo_r = try g.sliceAxis(rows, 0, at_j, at_j + 1);
+            const solo_n = try g.sliceAxis(newest, 0, at_j, at_j + 1);
+            const solo_b = try g.sliceAxis(base, 0, at_j, at_j + 1);
+            const want = try d.markov(&g, solo_t1, solo_r, solo_n, solo_b, vocab, 30.0, true, null);
+            try ops.evalMany(&.{ want.tokens, want.confidence });
+            const wt = mlx.mlx_array_data_int32(want.tokens).?;
+            const wc = mlx.mlx_array_data_float32(want.confidence).?;
+            for (0..@intCast(steps)) |k| {
+                try testing.expectEqual(wt[k], gt[j * @as(usize, @intCast(steps)) + k]);
+                try testing.expectApproxEqAbs(wc[k], gc[j * @as(usize, @intCast(steps)) + k], 5e-2);
+            }
+        }
+        // Sampled Q8 (`SG_OUT=1, Q8=1`): emits valid top-K candidates with normalized probabilities.
+        var lp_buf: [6 * 4]f32 = undefined;
+        var sd_buf: [6 * 2]u32 = undefined;
+        for (0..B) |j| {
+            lp_buf[j * 4 ..][0..4].* = .{ 0.8, 16.0, 0.95, 0.0 };
+            sd_buf[j * 2 ..][0..2].* = .{ @intCast(100 + j), 0 };
+        }
+        const sm = try kernels.markovStepBatchSampledQ8(
+            &g, d.rnn.w, d.rnn_bias, try g.zeros(&.{ bi, 1, R }, .bfloat16), d.prev_rows, rows, newest, t1,
+            d.fold_q, d.fold_s, d.fold_qb, d.fold_bias, base, 0, vocab, try g.fromSlice(f32, &.{30.0}, &.{1}),
+            try g.fromSlice(f32, lp_buf[0 .. B * 4], &.{ bi, 4 }), try g.fromSlice(u32, sd_buf[0 .. B * 2], &.{ bi, 2 }), .bfloat16,
+        );
+        try ops.evalMany(&.{ sm.token, sm.probs });
+        const stoks = mlx.mlx_array_data_int32(sm.token).?;
+        const sprobs = mlx.mlx_array_data_float32(sm.probs).?;
+        const K: usize = @intCast(kernels.markov_sample_k);
+        for (0..B) |j| {
+            try testing.expect(stoks[j] >= 0 and stoks[j] < vocab);
+            var sum_p: f32 = 0;
+            for (sprobs[j * K .. (j + 1) * K]) |pr| {
+                try testing.expect(!std.math.isNan(pr) and pr >= 0);
+                sum_p += pr;
+            }
+            try testing.expectApproxEqAbs(@as(f32, 1.0), sum_p, 1e-3);
+        }
+    }
+}
+
+// Bar: `appendFullBatch` matches per-lane `appendFull` across multiple lanes (initial append + continuation).
+test "inkling2 draft: appendFullBatch matches per-lane appendFull across lanes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    const H: c_int = 64;
+    const TAPS: u32 = 2;
+    const z = try g.zeros(&.{1}, .bfloat16);
+    var lay = [_]draft.Layer{.{
+        .in_norm = z, .post_norm = z, .q_norm = z, .k_norm = z, .o = .{ .w = z }, .down = .{ .w = z },
+        .mix_norm = try randomRow(&g, a, 23003, &.{H}, 0.5, .float32),
+        .k_ctx = .{ .w = try randomRow(&g, a, 23008, &.{ H, H }, 0.1, .bfloat16) },
+        .v_ctx = .{ .w = try randomRow(&g, a, 23009, &.{ H, H }, 0.1, .bfloat16) },
+        .k_norm_ctx = try randomRow(&g, a, 23012, &.{H}, 0.5, .bfloat16),
+    }};
+    var d: draft.Drafter = .{
+        .cfg = .{ .layers = 1, .heads = 1, .kv_heads = 1, .head_dim = H, .intermediate = H, .window = 16, .block = 5, .rank = 64, .tap_count = TAPS, .local = 0 },
+        .hidden = H, .s = s, .layers = &lay,
+        .norm = try randomRow(&g, a, 23016, &.{H}, 0.5, .bfloat16),
+        .alpha = try randomRow(&g, a, 23018, &.{ 2, TAPS, 1 }, 0.5, .float32),
+    };
+    var cc_b: [3]draft.ContextKv = .{ .{}, .{}, .{} };
+    var cc_s: [3]draft.ContextKv = .{ .{}, .{}, .{} };
+    defer for (&cc_b, &cc_s) |*cb, *cs| { cb.release(); cs.release(); };
+    const firsts = [3]u64{ 0, 5, 12 };
+    const lens0 = [3]c_int{ 4, 6, 3 };
+    const lens1 = [3]c_int{ 5, 2, 7 };
+    var lanes0: [3]draft.Drafter.FullLane = undefined;
+    var lanes1: [3]draft.Drafter.FullLane = undefined;
+    for (0..3) |i| {
+        const t0 = try randomRow(&g, a, 23100 + i, &.{ 1, lens0[i], @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+        const t1 = try randomRow(&g, a, 23200 + i, &.{ 1, lens1[i], @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+        lanes0[i] = .{ .cc = &cc_b[i], .taps = t0, .first = firsts[i] };
+        lanes1[i] = .{ .cc = &cc_b[i], .taps = t1, .first = firsts[i] + @as(u64, @intCast(lens0[i])) };
+        try d.appendFull(&g, &cc_s[i], &.{t0}, firsts[i]);
+        try d.appendFull(&g, &cc_s[i], &.{t1}, firsts[i] + @as(u64, @intCast(lens0[i])));
+    }
+    var held: [16]ops.Array = undefined;
+    const c0 = try d.appendFullBatch(&g, &lanes0, &held);
+    try ops.asyncMany(held[0..c0]);
+    const c1 = try d.appendFullBatch(&g, &lanes1, &held);
+    try ops.asyncMany(held[0..c1]);
+    for (0..3) |i| {
+        const tot: c_int = lens0[i] + lens1[i];
+        try testing.expectEqual(cc_s[i].full_from, cc_b[i].full_from);
+        try testing.expectEqual(cc_s[i].full_end, cc_b[i].full_end);
+        try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc_b[i].fk[0], 2, 0, tot), try g.sliceAxis(cc_s[i].fk[0], 2, 0, tot), s)) <= 1e-2);
+        try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc_b[i].fv[0], 2, 0, tot), try g.sliceAxis(cc_s[i].fv[0], 2, 0, tot), s)) <= 1e-2);
+    }
+    // Solo `appendFullBatch` (1 lane) is bit-identical to `appendFull`.
+    var solo_b: draft.ContextKv = .{};
+    var solo_s: draft.ContextKv = .{};
+    defer { solo_b.release(); solo_s.release(); }
+    const st0 = try randomRow(&g, a, 23300, &.{ 1, 5, @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+    const st1 = try randomRow(&g, a, 23301, &.{ 1, 3, @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+    try d.appendFull(&g, &solo_s, &.{st0}, 0);
+    try d.appendFull(&g, &solo_s, &.{st1}, 5);
+    const sc0 = try d.appendFullBatch(&g, &.{.{ .cc = &solo_b, .taps = st0, .first = 0 }}, &held);
+    try ops.asyncMany(held[0..sc0]);
+    const sc1 = try d.appendFullBatch(&g, &.{.{ .cc = &solo_b, .taps = st1, .first = 5 }}, &held);
+    try ops.asyncMany(held[0..sc1]);
+    try testing.expectEqual(@as(f32, 0.0), try parity.maxAbsDiffF32(try g.sliceAxis(solo_b.fk[0], 2, 0, 8), try g.sliceAxis(solo_s.fk[0], 2, 0, 8), s));
+    try testing.expectEqual(@as(f32, 0.0), try parity.maxAbsDiffF32(try g.sliceAxis(solo_b.fv[0], 2, 0, 8), try g.sliceAxis(solo_s.fv[0], 2, 0, 8), s));
+}
+
+// Bar: repeated 2*chunk appends into ContextKv full layers grow proportionally (sublinear grow count, not every chunk)
+// and preserve exact row values against a single-shot append.
+test "inkling2 draft: ContextKv full buffers do not reallocate on every 2*chunk append" {
+    const a = testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var g = ops.Graph.init(a, cpu);
+    defer g.deinit();
+
+    const H: c_int = 16;
+    const TAPS: u32 = 2;
+    const z = try g.zeros(&.{1}, .float32);
+    var lay = [_]draft.Layer{.{
+        .in_norm = z, .post_norm = z, .q_norm = z, .k_norm = z, .o = .{ .w = z }, .down = .{ .w = z },
+        .mix_norm = try randomRow(&g, a, 24001, &.{H}, 0.5, .float32),
+        .k_ctx = .{ .w = try randomRow(&g, a, 24002, &.{ H, H }, 0.1, .float32) },
+        .v_ctx = .{ .w = try randomRow(&g, a, 24003, &.{ H, H }, 0.1, .float32) },
+        .k_norm_ctx = try randomRow(&g, a, 24004, &.{H}, 0.5, .float32),
+    }};
+    var d: draft.Drafter = .{
+        .cfg = .{ .layers = 1, .heads = 1, .kv_heads = 1, .head_dim = H, .intermediate = H, .window = 16, .block = 8, .rank = 8, .tap_count = TAPS, .local = 0 },
+        .hidden = H, .s = cpu, .layers = &lay,
+        .norm = try randomRow(&g, a, 24005, &.{H}, 0.5, .float32),
+        .alpha = try randomRow(&g, a, 24006, &.{ 2, TAPS, 1 }, 0.5, .float32),
+    };
+
+    const chunk: c_int = 8;
+    const stride: c_int = 16; // 2 * chunk, mirroring 8192-token prefill chunks with chunk = 4096
+    const n_chunks: usize = 32;
+    const total: c_int = stride * @as(c_int, @intCast(n_chunks));
+    const all = try randomRow(&g, a, 24010, &.{ 1, total, @as(c_int, TAPS) * H }, 0.5, .float32);
+
+    var ref: draft.ContextKv = .{ .chunk = chunk };
+    defer ref.release();
+    try d.appendFull(&g, &ref, &.{all}, 0);
+
+    // Unreserved proportional growth (<= 16 grows) and reserved walk (1 grow) both match the single-shot reference.
+    for ([_]struct { reserve: c_int, max_grows: usize }{ .{ .reserve = 0, .max_grows = 16 }, .{ .reserve = total, .max_grows = 1 } }) |case| {
+        var cc: draft.ContextKv = .{ .chunk = chunk };
+        defer cc.release();
+        var grows: usize = 0;
+        var prev_cap: c_int = 0;
+        for (0..n_chunks) |ci| {
+            const first: c_int = @as(c_int, @intCast(ci)) * stride;
+            const part = try g.sliceAxis(all, 1, first, first + stride);
+            if (case.reserve > 0) try d.appendFullReserved(&g, &cc, &.{part}, @intCast(first), case.reserve) else try d.appendFull(&g, &cc, &.{part}, @intCast(first));
+            const cap = ops.shape(cc.fk[0])[2];
+            if (cap > prev_cap) {
+                grows += 1;
+                prev_cap = cap;
+            }
+        }
+        try testing.expect(grows <= case.max_grows);
+        try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc.fk[0], 2, 0, total), try g.sliceAxis(ref.fk[0], 2, 0, total), cpu)) <= 1e-5);
+        try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc.fv[0], 2, 0, total), try g.sliceAxis(ref.fv[0], 2, 0, total), cpu)) <= 1e-5);
+    }
+}
+
+// Bar: solo Q8 Markov with native bf16 `base` produces bit-identical tokens and confidence to f32-cast `base`.
+test "inkling2 draft: solo Q8 markov with native bf16 base is bit-identical to f32 base" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    const R: c_int = 128;
+    const H: c_int = 128;
+    const V: c_int = 2048;
+    const vocab: c_int = 2000;
+    const steps: c_int = 7;
+    var d: draft.Drafter = .{
+        .cfg = .{ .layers = 0, .heads = 1, .kv_heads = 1, .head_dim = 64, .intermediate = 1, .window = 4, .block = steps + 1, .rank = R, .tap_count = 1 },
+        .hidden = H, .s = s,
+        .norm = try randomRow(&g, a, 24000, &.{H}, 0.5, .bfloat16),
+        .prev_rows = try randomRow(&g, a, 24001, &.{ V, R }, 0.3, .bfloat16),
+        .rnn = .{ .w = try randomRow(&g, a, 24002, &.{ 3 * R, 2 * R + 2 * H }, 0.08, .bfloat16) },
+        .rnn_bias = try randomRow(&g, a, 24003, &.{3 * R}, 0.05, .bfloat16),
+        .fold = try randomRow(&g, a, 24004, &.{ R, V }, 0.15, .bfloat16),
+        .fold_bias = try randomRow(&g, a, 24005, &.{ 1, 1, V }, 0.1, .bfloat16),
+    };
+    const qf = try draft.quantizeFold(&g, d.fold, 64);
+    d.fold_q = qf[0];
+    d.fold_s = qf[1];
+    d.fold_qb = qf[2];
+    const t1 = try g.fromSlice(i32, &.{42}, &.{1});
+    const rows = try randomRow(&g, a, 24010, &.{ 1, steps, H }, 0.5, .bfloat16);
+    const newest = try randomRow(&g, a, 24020, &.{ 1, 1, H }, 0.5, .bfloat16);
+    const base_bf16 = try randomRow(&g, a, 24030, &.{ 1, steps, V }, 3.0, .bfloat16);
+    const base_f32 = try g.astype(base_bf16, .float32);
+
+    const got = try d.markov(&g, t1, rows, newest, base_bf16, vocab, 30.0, true, null);
+    const want = try d.markov(&g, t1, rows, newest, base_f32, vocab, 30.0, true, null);
+    try ops.evalMany(&.{ got.tokens, got.confidence, want.tokens, want.confidence });
+    const n: usize = @intCast(steps);
+    try testing.expectEqualSlices(i32, mlx.mlx_array_data_int32(want.tokens).?[0..n], mlx.mlx_array_data_int32(got.tokens).?[0..n]);
+    try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want.confidence).?[0..n], mlx.mlx_array_data_float32(got.confidence).?[0..n]);
+}
+
+// Bar: wide-prefill `streams` (`VEC4=1, WRITE_NORM=0, A_COMPACT=1`) + `normGated` (`VEC4=1`) matches the op-chain
+// reference on all GPUs, `prep` (`STRIP=32`) matches `layers.prepare`, and `HEAD_MAJOR=1, WRITE_GATE=0` -> `relattn_nax (GATED=2)` matches `relativeWith` on NAX.
+test "inkling2 kernels: wide-prefill streams/norm/prep/raw-gate parity" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    var cfg = std.mem.zeroes(@import("config.zig").Config);
+    cfg.hidden_size = 256;
+    cfg.num_attention_heads = 6;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.d_rel = 16;
+    cfg.sconv_kernel = 4;
+    cfg.sliding_window = 64;
+    cfg.qk_clip = 22.627417;
+    cfg.rel_clip = 8.0;
+    cfg.rms_norm_eps = 1e-6;
+    const S: c_int = 70;
+
+    // 1) streams (`VEC4=1`, compact A, `MSG=1`) -> `normGated` (`VEC4=1`) vs float op-chain reference.
+    const h = try randomRow(&g, a, 7700, &.{ 1, S, 256 }, 0.5, .bfloat16);
+    const blk = try randomRow(&g, a, 7701, &.{ 1, S, 2, 256 }, 0.5, .float32);
+    const qy = try randomRow(&g, a, 7702, &.{ 256, 1 }, 0.1, .float32);
+    const nw = [3]ops.Array{
+        try randomRow(&g, a, 7703, &.{256}, 0.5, .bfloat16),
+        try randomRow(&g, a, 7704, &.{256}, 0.5, .bfloat16),
+        try randomRow(&g, a, 7705, &.{256}, 0.5, .bfloat16),
+    };
+    const bank = try randomRow(&g, a, 7706, &.{ 1, S, 2, 256 }, 0.5, .float32);
+    const bpart = try randomRow(&g, a, 7707, &.{ 1, S, 256 }, 0.5, .float32);
+    const mq = try randomRow(&g, a, 7708, &.{ 256, 4 }, 0.1, .float32);
+    const f_g = try randomRow(&g, a, 7709, &.{ 3, S, 256 }, 0.5, .float32);
+    const g_g = try randomRow(&g, a, 7710, &.{ 3, S, 256 }, 0.5, .float32);
+    const cmp = try kernels.streams(&g, &cfg, null, h, blk, qy, nw, 3, .{ .bank = bank, .partial = bpart, .query = mq, .gt = .bfloat16 }, false, true);
+    const vec_x = try kernels.normGated(&g, &cfg, null, cmp[2], cmp[3], f_g, g_g, nw, 3, .bfloat16);
+    // Op-chain reference via `g.rmsNorm` + softmax depth/message mix + `norm`.
+    const h32 = try g.astype(h, .float32);
+    const hn = try g.rmsNorm(h32, .{}, 1e-6);
+    const a_stack = try g.concat(&.{ blk, try g.expandDims(hn, 2) }, 2);
+    const aw = try g.softmax(try g.matmul(a_stack, qy), 2, true);
+    const a1 = try g.reshape(try g.sum(try g.mul(a_stack, aw), 2, false), &.{ 1, S, 256 });
+    const a_ref = try g.concat(&.{ a1, a1, a1 }, 0);
+    const m_stack = try g.concat(&.{ bank, try g.expandDims(bpart, 2) }, 2);
+    const mw = try g.softmax(try g.matmul(m_stack, mq), 2, true);
+    const m_ref = try g.reshape(try g.transpose(try g.sum(try g.mul(try g.expandDims(m_stack, 4), try g.expandDims(mw, 3)), 2, false), &.{ 0, 3, 1, 2 }), &.{ 4, S, 256 });
+    const m3 = try g.sliceAxis(m_ref, 0, 0, 3);
+    const y_ref = try g.add(try g.mul(try g.sub(try g.scalar(1.0, .float32), try g.tanh(f_g)), a_ref), try g.mul(try g.tanh(g_g), m3));
+    const ref_x = (try kernels.norm(&g, &cfg, y_ref, nw, 3, .bfloat16, null))[0];
+    try testing.expect((try parity.maxAbsDiffF32(vec_x, ref_x, s)) <= 2e-2);
+
+    // 2) prepWithConsts (`STRIP=32`) vs op-chain `layers.prepare`, plus `HEAD_MAJOR=1, WRITE_GATE=0` -> `relattn_nax (GATED=2)` on NAX.
+    const qd: c_int = 6 * 128;
+    const cdim: c_int = 2 * 128;
+    const rdim: c_int = 6 * 16;
+    const joined = try randomRow(&g, a, 7720, &.{ 1, S, 2 * qd + rdim + 6 + 2 * cdim }, 0.4, .bfloat16);
+    const proj = [6]ops.Array{
+        try g.sliceAxis(joined, 2, 0, qd),
+        try g.sliceAxis(joined, 2, qd, 2 * qd),
+        try g.sliceAxis(joined, 2, 2 * qd, 2 * qd + rdim),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim, 2 * qd + rdim + 6),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim + 6, 2 * qd + rdim + 6 + cdim),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim + 6 + cdim, 2 * qd + rdim + 6 + 2 * cdim),
+    };
+    const st = try randomRow(&g, a, 7721, &.{ 1, 3, 2 * cdim + 256 }, 0.3, .float32);
+    var L: layers.Layer = undefined;
+    L.global = false;
+    L.q_scale = try randomRow(&g, a, 7722, &.{ 6, 128 }, 0.5, .bfloat16);
+    L.rel_scale = try randomRow(&g, a, 7723, &.{ 6, 16 }, 0.5, .bfloat16);
+    L.k_conv = .{ .static = try randomRow(&g, a, 7724, &.{ cdim, 4, 1 }, 0.2, .bfloat16) };
+    L.v_conv = .{ .static = try randomRow(&g, a, 7725, &.{ cdim, 4, 1 }, 0.2, .bfloat16) };
+    L.rel_proj = try randomRow(&g, a, 7726, &.{ 16, 64 }, 0.1, .float32);
+    L.rel_proj_rev = L.rel_proj;
+    L.rel_proj_t = try g.contiguous(try g.astype(try g.transpose(L.rel_proj, &.{ 1, 0 }), .bfloat16));
+    const pr = (try kernels.prep(&g, &L, &cfg, &proj, null, st, 1.0, 0)).?;
+    try testing.expect(!pr.q_head_major and !pr.gate_raw);
+    var body = std.mem.zeroes(layers.Body);
+    body.cfg = cfg;
+    body.ones_head = try g.ones(&.{128}, .float32);
+    const projs: layers.Projected = .{ .proj = proj, .dyn = null, .stream = h, .normed = h };
+    const want = try layers.prepare(&g, &L, &body, &projs, st);
+    try testing.expect((try parity.maxAbsDiffF32(pr.q, want.q, s)) <= 5e-2);
+    try testing.expect((try parity.maxAbsDiffF32(pr.k, try g.contiguous(want.k), s)) <= 5e-2);
+    try testing.expect((try parity.maxAbsDiffF32(pr.v, try g.contiguous(want.v), s)) <= 5e-2);
+    try testing.expect((try parity.maxAbsDiffF32(pr.gate, try g.reshape(want.gate, &.{-1}), s)) <= 5e-2);
+    try testing.expect((try parity.maxAbsDiffF32(pr.rel, want.rel, s)) <= 5e-2);
+    if (device.naxAvailable()) {
+        const pn = (try kernels.prepWithConsts(&g, &L, &cfg, null, &proj, null, st, 1.0, 0, null, true)).?;
+        try testing.expect(pn.q_head_major and pn.gate_raw);
+        const out_nax = try kernels.naxReadFullMode(&g, null, pn.q, pn.k, pn.v, pn.rel, L.rel_proj_t, proj[3], pn.gate, true, 64, false, 0, 0, 0.0);
+        const out_ref = try kernels.relativeWith(&g, &L, &cfg, pr.q, pr.rel, proj[3], pr.k, pr.v, 0, false, pr.gate);
+        try testing.expect((try parity.maxAbsDiffF32(out_nax, out_ref, s)) <= 2e-2);
+    }
+}
+
+// Bar: non-NAX `splitParts`/`slotParts` cap splits to <= 128 via `splitKps`/`slotKps`.
+test "inkling2 kernels: bounded non-NAX split counts" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    // Split caps stay <= 128 even at 1M keys for both solo split and 8-slot batched reads.
+    const kps_1m = kernels.splitKps(1_048_576, 1);
+    try testing.expect(@divTrunc(1_048_576 + kps_1m - 1, kps_1m) <= 128);
+    const skps_1m = kernels.slotKps(1_048_576, 8);
+    try testing.expect(@divTrunc(1_048_576 + skps_1m - 1, skps_1m) * 8 <= 128);
+    // Non-NAX `splitParts` / `slotParts` smoke parity at 200 keys (multiple splits, runtime kps).
+    const q1 = try randomRow(&g, a, 9910, &.{ 1, 6, 4, 128 }, 0.3, .bfloat16);
+    const k1 = try randomRow(&g, a, 9911, &.{ 1, 2, 200, 128 }, 0.3, .bfloat16);
+    const v1 = try randomRow(&g, a, 9912, &.{ 1, 2, 200, 128 }, 0.3, .bfloat16);
+    const rel_b = try randomRow(&g, a, 9913, &.{ 1, 4, 6, 32 }, 0.2, .bfloat16);
+    const sink_r = try randomRow(&g, a, 9914, &.{ 1, 4, 6 }, 0.5, .float32);
+    const sp = try kernels.splitParts(&g, q1, k1, v1, null, rel_b, sink_r, 0);
+    try ops.eval(sp[0]);
+    try testing.expect(ops.shape(sp[0])[0] <= 128);
+}
+
+// Bar: single-row long-context NAX decode (`prepWithConsts(..., keys=0)` + `tau` + compact-bias `slotsReadNax`) matches
+// the standard single-row path (`prepWithConsts(..., keys=S)` + full-bias `sdpaSinks("array") + gated`).
+test "inkling2 kernels: compact-bias single-row slotsReadNax matches dense bias sdpaSinks" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!device.naxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const HQ: c_int = 24;
+    const HKV: c_int = 8;
+    const D: c_int = 128;
+    const R: c_int = 64;
+    const S: c_int = 2048;
+    const qd: c_int = HQ * D;
+    const cdim: c_int = HKV * D;
+    const rdim: c_int = HQ * 16;
+    var cfg = std.mem.zeroes(@import("config.zig").Config);
+    cfg.hidden_size = 256; cfg.num_attention_heads = HQ; cfg.num_key_value_heads = HKV; cfg.head_dim = D; cfg.d_rel = 16;
+    cfg.sconv_kernel = 4; cfg.qk_clip = 22.627417; cfg.rel_clip = 8.0; cfg.rms_norm_eps = 1e-6; cfg.log_n_floor = 16; cfg.log_alpha = 0.1;
+    const joined = try randomRow(&g, a, 9940, &.{ 1, 1, 2 * qd + rdim + HQ + 2 * cdim }, 0.4, .bfloat16);
+    const proj = [6]ops.Array{
+        try g.sliceAxis(joined, 2, 0, qd), try g.sliceAxis(joined, 2, qd, 2 * qd), try g.sliceAxis(joined, 2, 2 * qd, 2 * qd + rdim),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim, 2 * qd + rdim + HQ), try g.sliceAxis(joined, 2, 2 * qd + rdim + HQ, 2 * qd + rdim + HQ + cdim),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim + HQ + cdim, 2 * qd + rdim + HQ + 2 * cdim),
+    };
+    const st = try randomRow(&g, a, 9941, &.{ 1, 3, 2 * cdim + 256 }, 0.3, .float32);
+    var L: layers.Layer = undefined;
+    L.global = true;
+    L.q_scale = try randomRow(&g, a, 9942, &.{ HQ, D }, 0.5, .bfloat16);
+    L.rel_scale = try randomRow(&g, a, 9943, &.{ HQ, 16 }, 0.5, .bfloat16);
+    L.k_conv = .{ .static = try randomRow(&g, a, 9944, &.{ cdim, 4, 1 }, 0.2, .bfloat16) };
+    L.v_conv = .{ .static = try randomRow(&g, a, 9945, &.{ cdim, 4, 1 }, 0.2, .bfloat16) };
+    L.rel_proj = try randomRow(&g, a, 9946, &.{ 16, R }, 0.2, .bfloat16);
+    var rev_idx: [R]i32 = undefined;
+    for (0..R) |i| rev_idx[i] = @intCast(R - 1 - i);
+    L.rel_proj_rev = try g.contiguous(try g.take(L.rel_proj, try g.fromSlice(i32, &rev_idx, &.{R}), 1));
+    const tau = layers.stepTau(&cfg, S);
+    const p_std = (try kernels.prepWithConsts(&g, &L, &cfg, null, &proj, null, st, tau, S, null, false)).?;
+    const p_long = (try kernels.prepWithConsts(&g, &L, &cfg, null, &proj, null, st, 1.0, 0, null, false)).?;
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, HQ, D }, ops.shape(p_long.q));
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, HQ, 16 }, ops.shape(p_long.rel));
+    const k = try randomRow(&g, a, 9947, &.{ 1, HKV, S, D }, 0.4, .bfloat16);
+    const v = try randomRow(&g, a, 9948, &.{ 1, HKV, S, D }, 0.4, .bfloat16);
+    const sinks_1d = try g.reshape(proj[3], &.{HQ});
+    const sinks_f32 = try g.contiguous(try g.astype(proj[3], .float32));
+    const scale: f32 = 1.0 / @sqrt(@as(f32, D));
+    const decoder_attn = @import("../../sdk/bases/blocks/decoder_attention.zig");
+    const ref = try kernels.gated(&g, try decoder_attn.sdpaSinks(&g, p_std.q, k, v, scale, "array", p_std.bias, sinks_1d, false), p_std.gate, 1);
+    const tau_s = try g.fromSlice(f32, &.{tau}, &.{ 1, 1, 1, 1 });
+    const q_scaled = try g.astype(try g.mul(try g.astype(p_long.q, .float32), tau_s), .bfloat16);
+    const rel_scaled = try g.astype(try g.mul(try g.astype(p_long.rel, .float32), tau_s), .bfloat16);
+    const bias_r = try g.matmul(rel_scaled, L.rel_proj);
+    const ours = try kernels.slotsReadNax(&g, q_scaled, &.{k}, &.{v}, bias_r, sinks_f32, 0, p_long.gate);
+    try testing.expect((try parity.maxAbsDiffF32(ours, ref, s)) <= 2e-2);
 }

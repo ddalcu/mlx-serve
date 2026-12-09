@@ -55,9 +55,15 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_
     const hq = qs[1];
     const hk = ks[1];
     if (hk <= 0 or ratio <= 0 or bs[2] < 1 or @rem(hq, hk) != 0 or @divTrunc(hq, hk) > 32 or @rem(CH, ratio) != 0) return null;
-    if (mlx.mlx_array_strides(q)[3] != 1 or mlx.mlx_array_strides(k)[3] != 1 or mlx.mlx_array_strides(v)[3] != 1 or mlx.mlx_array_strides(blocks)[2] != 1) return null;
     const gqa = @divExact(hq, hk);
     const kb = bs[2];
+
+    var q_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_c);
+    try mlx.check(mlx.mlx_contiguous(&q_c, q, false, s));
+    var b_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_c);
+    try mlx.check(mlx.mlx_contiguous(&b_c, blocks, false, s));
 
     if (parts_kernel == null) {
         parts_kernel = try newKernel("msv_qsa_dec_parts", &.{ "q", "scl", "blocks", "k", "v" }, &.{ "pacc", "pml" }, PARTS_SOURCE);
@@ -77,7 +83,7 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_
     const scl_data = [_]f32{attn_scale};
     const scl = mlx.mlx_array_new_data(&scl_data, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(scl);
-    const ins = [_]mlx.mlx_array{ q, scl, blocks, k, v };
+    const ins = [_]mlx.mlx_array{ q_c, scl, b_c, k, v };
     const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var parts = mlx.mlx_vector_array_new();

@@ -38,8 +38,8 @@ Connection: close
 Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a music generator; POST /v1/audio/music-generations"}}
-== music 0 1920164 bbb4468f42672aa771b0f65fbff010ad8b96205020ab44460f342c3476fe56cd
-== music 1 2561068 9a48df4c95185d0c7012d54f79d4d6922aaffc52394a5a4e1542281b2a3d8d25
+== music 0 1920164 5728438b5c74ba9896214fe126a3a0b2f67c15fbb3e0725ac19a4c961da292a0
+== music 1 2561068 66111f99d0398ef2e463b0e53e41a499fde1956ea6e4b3fc2af6b83e93ee7cf7
 == music 2 196 ad086416f060ead7d264aa75bccdfb19d0c4ea58b1e362d2619b10bc986f01c4
 HTTP/1.1 400 Error
 Content-Type: application/json
@@ -56,7 +56,7 @@ Connection: close
 Access-Control-Allow-Origin: *
 
 {"error":{"message":"'instrumental' is true but 'lyrics' is non-empty — send one or the other"}}
-== music 4 11520165 63ee53bf63ee48b025eaad1c6b67696686c432f8846ed48dce8490b9c4663bc1
+== music 4 11520165 78303cf761c6a679b291269321f1ec6793afea70fc0e8e1a4eb89b4a111fcca1
 == sound 0 222 f4f4fd78dfbc8ae43fc66a58dd941794410cc1b5cce327f31da94a333322529e
 HTTP/1.1 400 Error
 Content-Type: application/json

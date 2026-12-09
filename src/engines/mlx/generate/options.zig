@@ -58,6 +58,10 @@ pub const InitOptions = struct {
     /// (no-match) steps. The prompt-time gate disables PLD on novel content
     /// where cold-path dominates.
     pld_enabled: bool = false,
+    /// Recall lane: this request's peer is loopback (trusted with the shared
+    /// record). False = the request never reads or writes the record unless
+    /// --recall-shared is set; the safe default for keyed and LAN peers.
+    recall_loopback: bool = false,
     /// The machine-sized prefill chunk frozen at load
     /// (`ModelConfig.pinned_prefill_chunk`, resolved by
     /// `server.resolvePrefillChunk`). 0 = unpinned, keep the launch width.
@@ -227,6 +231,8 @@ pub const InitOptions = struct {
     /// chunk-forward instead of its whole duration. Null = the prefill
     /// runs atomically.
     interleave_hook: ?InterleaveHook = null,
+    /// The batched prefill this prompt may join (`batched/prefill_rows.zig`): a one-chunk prefill arrives there.
+    prefill_rows: ?*@import("../batched/prefill_rows.zig").Group = null,
     /// SSD-first write-through (qwen4_exp only; see `WriteThroughHook`).
     write_through_hook: ?WriteThroughHook = null,
     /// The per-chunk prefill width, asked at every chunk boundary after that chunk's

@@ -10,6 +10,7 @@ const std = @import("std");
 const mlx = @import("../../../../mlx/ffi.zig");
 const kc = @import("../../../testing/kernel_contract/root.zig");
 const select = @import("select.zig");
+const naxAvailable = @import("../../../../mlx/device.zig").naxAvailable;
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -24,8 +25,10 @@ const SLICE_TG = 512;
 
 const Mode = enum { single, local, merge };
 
-/// The radix histogram at 11-bit digits (2048 atomic bins), two per-simdgroup sums at 32 simdgroups, four words.
-const TG_BYTES = 2048 * 4 + 2 * 32 * 4 + 4 * 4;
+/// Worst-case threadgroup footprint at 11-bit prefill digits: unioned scratch (2048 candidate
+/// (ord, idx) pairs = 16 KiB, overlaying the 2048-bin histogram), 256-bin in-TG histogram
+/// (1 KiB), two per-simdgroup sums at 32 simdgroups, and four control words.
+const TG_BYTES = 2048 * 8 + 256 * 4 + 2 * 32 * 4 + 4 * 4;
 
 const launches = [_]metal.Launch{
     .{ .name = "msv_qsa_select", .inputs = &.{ "scores", "bounds" }, .outputs = &.{"ids"}, .source = select.QSA_SELECT_KERNEL_SOURCE, .header = select.QSA_SELECT_KERNEL_HEADER, .tg_bytes = TG_BYTES, .m1 = 1024, .m2 = 1024 },
@@ -68,9 +71,11 @@ const Select = struct {
     pub fn geometry(self: *const Select, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.k < 1 or shape.k > shape.n) return null;
         const rows: c_int = @intCast(shape.rows);
+        const nb: c_int = @intCast(shape.n);
         const k: c_int = @intCast(shape.k);
+        const nax = naxAvailable();
         const tg: c_int = switch (self.mode) {
-            .single => select.qsaSelectTgFor(rows),
+            .single => select.qsaSelectTgForSheet(rows, nb, nax),
             .local => SLICE_TG,
             .merge => select.QSA_SELECT_TG_DEFAULT,
         };
@@ -80,6 +85,7 @@ const Select = struct {
         g.int("TGS", tg);
         g.int("K", k);
         g.int("DIGITS", select.qsaSelectDigitBits(rows));
+        g.int("COMPACT", if (self.mode == .single) select.qsaSelectCompactFor(rows, nb, nax) else 0);
         return g;
     }
 
@@ -225,8 +231,9 @@ pub fn register(set: *kc.Set) !void {
         .nan = .{ .stated = rule },
         // rows: the 8/11-bit digit switch at 16; n: the 1024-thread walk; k: up to the budget.
         .tiles = .{ .{ .size = 16 }, .{ .size = 1024, .min = KB + 1 }, .{ .size = KB } },
-        // Decode just past the budget and below the split floor, a verify step, the 512- and 256-thread prefill.
-        .served = &.{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 1, .n = 20000, .k = KB }, .{ .rows = 8, .n = 4096, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB }, .{ .rows = 512, .n = 2048, .k = KB } },
+        // Decode just past the budget and below the split floor, a verify step, standard 11-bit
+        // prefill (COMPACT=0), and long-context prefill (nb >= 40960, COMPACT=1 at both 512 and 256 threads).
+        .served = &.{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 1, .n = 20000, .k = KB }, .{ .rows = 8, .n = 4096, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB }, .{ .rows = 256, .n = 40960, .k = KB }, .{ .rows = 1024, .n = 40960, .k = KB } },
     }, null);
     // The split pair at decode widths past `QSA_SELECT_SPLIT_MIN_NB`.
     const split: []const Shape = &.{ .{ .rows = 1, .n = 24576, .k = KB }, .{ .rows = 15, .n = 65536, .k = KB } };
@@ -249,11 +256,11 @@ fn wrapper(k: *Select, split: bool) ![]const u8 {
 }
 
 test "kernel contract sparse_block: qsa_select's declared launches, chained, are the shipped wrapper's bytes" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var single = Select.init(a, .single);
     defer single.deinit();
-    for ([_]Shape{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB } }) |shape| {
+    for ([_]Shape{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB }, .{ .rows = 256, .n = 40960, .k = KB } }) |shape| {
         try std.testing.expect(try single.prepare(shape, .random, 5));
         try single.run();
         const ours = try a.dupe(u8, single.rig.outputBytes());

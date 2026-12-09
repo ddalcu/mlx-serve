@@ -46,12 +46,8 @@ ARCHES=(
     "laguna|yes|poolside/Laguna-XS-2.1-NVFP4-mlx"
     "gguf_llama|yes|unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-IQ4_XS.gguf|gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-Q4_K_M.gguf|unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-IQ2_XXS.gguf|unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-IQ4_NL.gguf"
     "qwen4_exp|yes|ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit|ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-3.3bpw|ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw"
-    "qwen4_exp_sushi|yes|beamster/Qwen3.8-Flash-Next-Sushi-2bpw"
     "bailing_hybrid|yes|rapid-mlx/Ling-3.0-tiny-MLX-4bit"
-    "mimo_v2|yes|ddalcu/MiMo-V2.6-Flash-MLX-Serve-MXFP4-Q8"
-    "mimo_v2_sushi|yes|beamster/MiMo-V2.6-Flash-Sushi-2.3bpw"
     "glm5_next|yes|ddalcu/GLM-5.3-Flash-MLX-Serve-iQ-MLX-5.1bpw"
-    "glm5_next_sushi|yes|beamster/GLM-5.3-Flash-Sushi-2bpw"
     "inkling2|yes|mlx-community/Inkling-2-Mini-4bit|ddalcu/Inkling-2-Mini-MLX-8bit"
 )
 CONFIGS="${SMOKE_CONFIGS:-default,kv4,kv8,mtp,nospec,drafter,drafter_kv8}"
@@ -329,7 +325,8 @@ for entry in "${ARCHES[@]}"; do
             check "mtp: engaged in the log" "$(grep -q 'spec-stats\] mode=mtp' "$OUT/$CELL.server.log" && echo 0 || echo 1)"
         fi
         if [[ "$cfg" == drafter* ]]; then
-            check "drafter: engaged in the log" "$(grep -q 'spec-stats\] mode=dflash' "$OUT/$CELL.server.log" && echo 0 || echo 1)"
+            # A plugin that reads the pack's drafter/ itself (inkling2's DFlash2) reports its rounds as dspark.
+            check "drafter: engaged in the log" "$(grep -qE 'spec-stats\] mode=(dflash|dspark)' "$OUT/$CELL.server.log" && echo 0 || echo 1)"
             # Past 2k KV tokens, with packed-KV reads forced: drafted bytes == serial bytes on one load.
             long=$(python3 -c "print(open('src/sdk/blocks/qmm/rowqmv.zig').read()[:12000])" | python3 -c 'import sys,json; print(json.dumps("Here is a file:\n"+sys.stdin.read()+"\nList its public functions."))')
             a=$(post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":$long}],\"max_tokens\":160,\"temperature\":0,\"enable_thinking\":false,\"kv_attn_mode\":\"fused\",\"enable_drafter\":false,\"enable_mtp\":false,\"enable_pld\":false}" | J '(d["choices"][0]["message"].get("reasoning_content") or "") + (d["choices"][0]["message"]["content"] or "")')

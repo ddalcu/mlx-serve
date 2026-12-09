@@ -286,6 +286,21 @@ test "gemma4 plugin: a 26B-A4B-shaped bf16 pack is bit-equal to the legacy forwa
     try b.expectDone();
 }
 
+test "gemma4 plugin: a 26B-A4B-shaped pack's batched row depends on its own slot alone and meets its solo decode" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // 4-bit and bf16 experts.
+    for ([_]?Quant{ .{}, null }, [_]u64{ 0x9e4e, 0x9e4f }) |q, seed| {
+        var p = fixture.Pack.init(seed);
+        defer p.deinit();
+        try writeGemma4Moe(&p, q, "language_model.model", false);
+        const json = if (q == null) try std.mem.replaceOwned(u8, testing.allocator, a4b, ",\"quantization\":{\"group_size\":64,\"bits\":4}", "") else try testing.allocator.dupe(u8, a4b);
+        defer testing.allocator.free(json);
+        var b = try proof.Both.openAs(&gemma4.table, &p, json, .none);
+        defer b.close();
+        try proof.expectBatchedAsSolo(&b);
+    }
+}
+
 test "gemma4 plugin: the parse equals the legacy parse on the proof packs" {
     for ([_][]const u8{ e_series, dense31b, a4b }) |json|
         try proof.expectParseEqual(gemma4.config.Config, &gemma4.table, json, &proof.flip_waived);
@@ -333,7 +348,7 @@ test "gemma4 plugin: sliding layers keep a ring of window + slack rows, and a ri
     try writeGemma4Moe(&p, .{}, "language_model.model", false);
     var b = try proof.Both.openAs(&gemma4.table, &p, a4b, .none);
     defer b.close();
-    try expectRing(&b, 4, false);
+    try expectRing(&b, 4, true);
 }
 
 // ── the Gemma 4 assistant drafter on the served trunk ──
@@ -597,7 +612,7 @@ test "gemma4 plugin: an NVIDIA ModelOpt NVFP4 pack is declined, and the legacy l
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = json });
     var buf: [512]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-    const out = try plugin_config.resolve(io, a, dir, json);
+    const out = try plugin_config.resolve(io, a, dir, json, null);
     try testing.expectEqualStrings("gemma: a quantization_config naming a quant_method", out.declined);
 }
 

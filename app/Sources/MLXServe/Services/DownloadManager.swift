@@ -47,7 +47,7 @@ class DownloadManager: ObservableObject {
         var bytesPerSecond: Double = 0
 
         enum Status: Equatable {
-            case idle, downloading, completed, failed
+            case idle, downloading, paused, completed, failed
         }
 
         var speedFormatted: String {
@@ -77,17 +77,22 @@ class DownloadManager: ObservableObject {
     /// a test driving the download loop against a temp dir must not be steered
     /// by whatever the developer happens to have configured.
     private let pinnedRoot: String?
+    private let retryBaseDelay: TimeInterval
+    private let availableDiskSpace: (String) -> Int64?
 
     /// `modelsRoot` exists so the download loop can be driven against a temp
     /// dir in tests; the app takes the configured destination. Kept in sync
     /// with the Zig resolver via `ModelRoots`, which is the single source of
     /// truth for both this and what the server is told to scan.
-    init(modelsRoot: String? = nil) {
+    init(modelsRoot: String? = nil, retryBaseDelay: TimeInterval = 2.0,
+         availableDiskSpace: @escaping (String) -> Int64? = VolumeCapacity.available(atPath:)) {
         if modelsRoot == nil { Self.reactivateDownloadFolderAccess() }
         let root = modelsRoot ?? ModelRoots().downloadRoot
         try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         modelsDir = root
         pinnedRoot = modelsRoot
+        self.retryBaseDelay = retryBaseDelay
+        self.availableDiskSpace = availableDiskSpace
     }
 
     /// Security-scoped bookmark for the chosen download folder, re-armed at the
@@ -391,20 +396,10 @@ class DownloadManager: ObservableObject {
         return fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker))
     }
 
-    /// Laya typed-decision checkpoints ship no root config.json; these two
-    /// files identify one. Twin of the laya plugin's `claims`.
-    nonisolated static let layaMarkers = ["rl_agent_config.json", "encoder/config.json"]
-
-    /// The model_type a marker file decides, or nil. Laya has no root config.json;
-    /// a Kev pack's names its Qwen trunk, so `kev_config.json` wins. Twin of
-    /// the kev plugin's `claims`.
+    /// The model_type a marker file decides, or nil (a pack whose config.json names a trunk it is not served as).
     nonisolated static func markerModelType(inDir dir: String) -> String? {
         let fm = FileManager.default
         if fm.fileExists(atPath: (dir as NSString).appendingPathComponent("joint_head_config.json")) { return "clef" }
-        if layaMarkers.allSatisfy({ fm.fileExists(atPath: (dir as NSString).appendingPathComponent($0)) }) {
-            return "laya"
-        }
-        if fm.fileExists(atPath: (dir as NSString).appendingPathComponent("kev_config.json")) { return "kev" }
         if isD1Config(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "d1" }
         if isStableAudio3Config(atPath: (dir as NSString).appendingPathComponent("model_config.json")) { return "stable_audio3" }
         if isIdolConfig(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "idol" }
@@ -414,13 +409,14 @@ class DownloadManager: ObservableObject {
         return nil
     }
 
-    /// A D1 decision checkpoint (LiquidAI/d1-3B): its LFM2-VL config's `auto_map` names the card's own class,
-    /// which is what tells it from a chat LFM2.5-VL. Twin of the d1 plugin's `claims`.
+    /// A d1 decision checkpoint (D1-3B, d1-2B, d1-Omni-2B): its config's `auto_map` names one of the cards' own
+    /// classes, which is what tells it from the chat LFM2.5-VL / LFM3 it is built on. Twin of the d1 plugin's `claims`.
     nonisolated static func isD1Config(atPath path: String) -> Bool {
         guard let data = FileManager.default.contents(atPath: path),
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let map = cfg["auto_map"] as? [String: Any] else { return false }
-        return map["AutoModel"] as? String == "modeling_d1.D1Model"
+        return ["modeling_d1.D1Model", "modeling_d1_lfm3_vl.D1Model", "modeling_d1_lfm3_omni.D1Model"]
+            .contains(map["AutoModel"] as? String ?? "")
     }
 
     /// speridlabs' Idol release: its config.json has no `model_type`, its denoiser's class name tells it. Twin of the
@@ -531,6 +527,22 @@ class DownloadManager: ObservableObject {
             }
         }
         return out.sorted()
+    }
+
+    /// Quants a download left unfinished: a `.gguf.partial` at the top level or in a quant subfolder, or a
+    /// split quant missing shards. Grouped with their committed shards, so each is one row.
+    nonisolated static func unfinishedGgufQuants(inDir dir: String, committed: [String]) -> [GgufQuant] {
+        let fm = FileManager.default
+        let top = (try? fm.contentsOfDirectory(atPath: dir)) ?? []
+        var partials = top.filter { $0.hasSuffix(".gguf.partial") }
+        for sub in top where !sub.hasPrefix(".") {
+            let names = (try? fm.contentsOfDirectory(atPath: (dir as NSString).appendingPathComponent(sub))) ?? []
+            partials += names.filter { $0.hasSuffix(".gguf.partial") }.map { (sub as NSString).appendingPathComponent($0) }
+        }
+        let pending = Set(partials.map { String($0.dropLast(".partial".count)) })
+        return GgufQuant.groupQuants(committed + pending).filter { q in
+            !q.isComplete || q.allFiles.contains { pending.contains($0) }
+        }
     }
 
     /// If `dir` is a pure quant subfolder — non-empty and every entry a servable
@@ -854,15 +866,21 @@ class DownloadManager: ObservableObject {
                 ])
             }
             try FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true)
+            // Written first, so an interrupted folder still names what it is a download of.
+            if destDirOverride == nil { PackSource(repo: repoId, subfolder: selection.subfolder).write(dir: destDir) }
 
             let totalSize = neededFiles.reduce(Int64(0)) { $0 + $1.1 }
+            let remainingSize = Self.remainingBytesToDownload(
+                files: neededFiles.map { (selection.localPath(forRemote: $0.0), $0.1) },
+                in: destDir
+            )
             var downloadedSize: Int64 = 0
 
-            // Pre-check disk space
-            if let available = VolumeCapacity.available(atPath: destDir),
-               available < totalSize {
+            // Pre-check disk space against only what is left to write
+            if let available = availableDiskSpace(destDir),
+               remainingSize > 0, available < remainingSize {
                 throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError, userInfo: [
-                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(totalSize)) but only \(formatBytes(Int64(available))) available."
+                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(remainingSize)) but only \(formatBytes(available)) available."
                 ])
             }
 
@@ -933,7 +951,7 @@ class DownloadManager: ObservableObject {
                         // Partial file stays on disk — next attempt resumes from it
                         if attempt < maxRetries - 1 {
                             let isStall = error is DownloadStallError
-                            let delay = isStall ? 2.0 : Double(attempt + 1) * 2.0
+                            let delay = isStall ? retryBaseDelay : Double(attempt + 1) * retryBaseDelay
                             let reason = isStall ? "Download stalled" : "Connection lost"
                             downloads[repoId]?.statusText = "\(reason), retrying in \(Int(delay))s... (\(attempt + 2)/\(maxRetries))"
                             try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -947,7 +965,6 @@ class DownloadManager: ObservableObject {
                 downloads[repoId]?.progress = totalSize > 0 ? Double(downloadedSize) / Double(totalSize) : 0
             }
 
-            if destDirOverride == nil { PackSource(repo: repoId, subfolder: selection.subfolder).write(dir: destDir) }
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete",
                                                fileIndex: neededFiles.count, fileCount: neededFiles.count)
         } catch {
@@ -999,8 +1016,31 @@ class DownloadManager: ObservableObject {
     /// What a repo's last transfer was started for, so Resume or Retry on its row asks for the same files: a
     /// GGUF repo's quant, an MLX shelf's variant, a bundle's component selection. The whole-repo request finds
     /// nothing in a shelf.
-    enum TransferRequest { case repo, gguf(GgufQuant), mlxVariant(MlxVariant), bundle(MediaBundle) }
+    enum TransferRequest { case repo, gguf(GgufQuant), mlxVariant(MlxVariant), bundle(MediaBundle), update(UpdateCheck) }
     private var lastRequest: [String: TransferRequest] = [:]
+
+    /// Keys (repo or bundle id) whose task is being stopped by `pause`: its cancel cleanup keeps the files.
+    private var pausing: Set<String> = []
+
+    /// Stop a transfer and keep what has arrived; `retry` (or a My Models row's Resume) picks it up.
+    func pause(_ key: String) {
+        guard activeTasks[key] != nil else { return }
+        pausing.insert(key)
+        activeTasks[key]?.cancel()
+    }
+
+    func pauseBundle(_ bundle: MediaBundle) { pause(bundle.id) }
+
+    /// A cancelled transfer that was paused: its row says so and nothing is removed.
+    private func endPaused(_ key: String, repos: [String]) -> Bool {
+        guard pausing.remove(key) != nil else { return false }
+        for repo in repos where downloads[repo]?.status == .downloading {
+            downloads[repo]?.status = .paused
+            downloads[repo]?.bytesPerSecond = 0
+            downloads[repo]?.statusText = "Paused"
+        }
+        return true
+    }
 
     /// Start `repoId` again the way it was last started (`lastRequest`); a repo never started here takes the
     /// whole-repo request.
@@ -1009,6 +1049,7 @@ class DownloadManager: ObservableObject {
         case .gguf(let quant): startGguf(repoId: repoId, quant: quant, onFinish: onFinish)
         case .mlxVariant(let variant): startMlxVariant(repoId: repoId, variant: variant, onFinish: onFinish)
         case .bundle(let bundle): startBundle(bundle, onFinish: onFinish)
+        case .update(let check): startUpdate(check, onFinish: onFinish)
         case .repo, nil: start(repoId: repoId, onFinish: onFinish)
         }
     }
@@ -1227,6 +1268,7 @@ class DownloadManager: ObservableObject {
     func startUpdate(_ check: UpdateCheck, onFinish: @escaping @MainActor () -> Void) {
         let repo = check.repo, dir = check.dir
         guard activeTasks[repo] == nil else { return }
+        lastRequest[repo] = .update(check)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             switch check.selection {
@@ -1239,7 +1281,7 @@ class DownloadManager: ObservableObject {
                     if Task.isCancelled || self.downloads[repo]?.status != .completed { break }
                 }
             }
-            if Task.isCancelled {
+            if Task.isCancelled, !self.endPaused(repo, repos: [repo]) {
                 self.downloads.removeValue(forKey: repo)
                 Self.removePartials(under: dir)
             }
@@ -1348,6 +1390,7 @@ class DownloadManager: ObservableObject {
                 if Task.isCancelled { break }
                 if self.downloads[comp.repo]?.status == .failed { break }
             }
+            _ = self.endPaused(bundle.id, repos: bundle.components.map(\.repo))
             self.activeTasks.removeValue(forKey: bundle.id)
             onFinish()
         }
@@ -1396,7 +1439,7 @@ class DownloadManager: ObservableObject {
         for marker in comp.readyMarkers {
             guard fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker)) else { return false }
         }
-        // A pack that names its weight index as a marker (Kev) is ready only
+        // A pack that names its weight index as a marker is ready only
         // with every shard the index declares; its head alone is a .safetensors.
         if comp.readyMarkers.contains("model.safetensors.index.json"), missingIndexedShards(inDir: dir) != false {
             return false
@@ -1417,7 +1460,7 @@ class DownloadManager: ObservableObject {
     /// bundle is idle or fully ready.
     func activeBundleComponent(_ bundle: MediaBundle) -> (repo: String, index: Int, count: Int, state: DownloadState)? {
         for (i, comp) in bundle.components.enumerated() {
-            if let st = downloads[comp.repo], st.status == .downloading || st.status == .failed {
+            if let st = downloads[comp.repo], [.downloading, .paused, .failed].contains(st.status) {
                 return (comp.repo, i + 1, bundle.components.count, st)
             }
         }
@@ -1516,7 +1559,7 @@ class DownloadManager: ObservableObject {
     /// Post-await cleanup for `startMlxVariant` — wipes the VARIANT's dir, not
     /// the repo's, so a cancelled 8-bit never takes a finished 4-bit with it.
     private func finalizeIfCancelledVariant(repoId: String, dest: String) {
-        guard Task.isCancelled else { return }
+        guard Task.isCancelled, !endPaused(repoId, repos: [repoId]) else { return }
         downloads.removeValue(forKey: repoId)
         Self.removeModelFiles(at: newLayoutDir(for: dest), roots: [modelsDir])
     }
@@ -1536,7 +1579,7 @@ class DownloadManager: ObservableObject {
     /// takes the whole subfolder), taking the repo folder down only when nothing
     /// servable is left — never a sibling quant.
     private func finalizeIfCancelledGguf(repoId: String, shards: [String]) {
-        guard Task.isCancelled else { return }
+        guard Task.isCancelled, !endPaused(repoId, repos: [repoId]) else { return }
         downloads.removeValue(forKey: repoId)
         guard let primary = shards.first else { return }
         // Destination-scoped: a cancel cleans up what THIS transfer wrote
@@ -1582,7 +1625,7 @@ class DownloadManager: ObservableObject {
     /// dir. Runs after `download()` has fully returned, so the file handle is
     /// closed and it's safe to delete. On normal completion this is a no-op.
     private func finalizeIfCancelled(repoId: String) {
-        guard Task.isCancelled else { return }
+        guard Task.isCancelled, !endPaused(repoId, repos: [repoId]) else { return }
         downloads.removeValue(forKey: repoId)
         wipeDownloadDir(repoId)
     }
@@ -1716,6 +1759,7 @@ class DownloadManager: ObservableObject {
 
         do {
             try FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true)
+            if destDirOverride == nil { PackSource(repo: repoId).write(dir: destDir) }
 
             // HEAD every shard up front so progress + the disk-space precheck see
             // the WHOLE quant, not just the first shard.
@@ -1734,11 +1778,15 @@ class DownloadManager: ObservableObject {
                 sizes.append(sz)
             }
             let totalSize = max(sizes.reduce(Int64(0), +), 1)
+            let remainingSize = Self.remainingBytesToDownload(
+                files: zip(shards, sizes).map { ($0, $1) },
+                in: destDir
+            )
 
-            if let available = VolumeCapacity.available(atPath: destDir),
-               totalSize > 1, available < totalSize {
+            if let available = availableDiskSpace(destDir),
+               remainingSize > 0, available < remainingSize {
                 throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError, userInfo: [
-                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(totalSize)) but only \(formatBytes(Int64(available))) available."
+                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(remainingSize)) but only \(formatBytes(available)) available."
                 ])
             }
 
@@ -1796,7 +1844,7 @@ class DownloadManager: ObservableObject {
                         if Self.isCancellation(error) { throw CancellationError() }
                         if attempt < maxRetries - 1 {
                             let isStall = error is DownloadStallError
-                            let delay = isStall ? 2.0 : Double(attempt + 1) * 2.0
+                            let delay = isStall ? retryBaseDelay : Double(attempt + 1) * retryBaseDelay
                             let reason = isStall ? "Download stalled" : "Connection lost"
                             downloads[repoId]?.statusText = "\(reason), retrying in \(Int(delay))s... (\(attempt + 2)/\(maxRetries))"
                             try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -1810,7 +1858,6 @@ class DownloadManager: ObservableObject {
                 downloads[repoId]?.progress = Double(baseDownloaded) / Double(totalSize)
             }
 
-            if destDirOverride == nil { PackSource(repo: repoId).write(dir: destDir) }
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete", fileIndex: shards.count, fileCount: shards.count)
         } catch {
             if Task.isCancelled { return }
@@ -1833,7 +1880,7 @@ class DownloadManager: ObservableObject {
         return Self.hubURL("/\(repoId)/resolve/main/\(encoded)")!
     }
 
-    private func presentFailureAlert(repoId: String, message: String) {
+    func presentFailureAlert(repoId: String, message: String) {
         let modelName = repoId.components(separatedBy: "/").last ?? repoId
         let alert = NSAlert()
         alert.messageText = L10n.format("Download Failed: %@", modelName)
@@ -1935,18 +1982,24 @@ class DownloadManager: ObservableObject {
         // it instead of merging sibling repos. Only COMPLETE quants (every shard
         // present) become models — an interrupted split stays a resumable partial.
         let quantPaths = ggufQuantPathsForModelDir(resolved)
-        if !quantPaths.isEmpty {
-            let complete = GgufQuant.groupQuants(quantPaths).filter { $0.isComplete }
-            return complete.compactMap { quant -> LocalModel? in
+        let unfinished = unfinishedGgufQuants(inDir: resolved, committed: quantPaths)
+        if !quantPaths.isEmpty || !unfinished.isEmpty {
+            let complete = GgufQuant.groupQuants(quantPaths).filter { q in
+                q.isComplete && !unfinished.contains { $0.filename == q.filename }
+            }
+            return (complete + unfinished).compactMap { quant -> LocalModel? in
                 let primaryBase = (quant.filename as NSString).lastPathComponent
                 guard let modelType = ggufModelType(forBasename: primaryBase) else { return nil }
                 let primaryPath = (resolved as NSString).appendingPathComponent(quant.filename)
-                // Size = the whole quant (sum across every shard on disk).
-                // resolvedFileSize follows symlinks so an HF-cached quant reports
-                // its blob size, not the ~76 B link size.
+                // Size = the whole quant (sum across every shard on disk, an
+                // unfinished one's `.partial` included). resolvedFileSize follows
+                // symlinks so an HF-cached quant reports its blob size, not the
+                // ~76 B link size.
                 let size = quant.allFiles.reduce(UInt64(0)) { acc, rel in
-                    acc + resolvedFileSize((resolved as NSString).appendingPathComponent(rel))
+                    let p = (resolved as NSString).appendingPathComponent(rel)
+                    return acc + max(resolvedFileSize(p), resolvedFileSize(p + ".partial"))
                 }
+                let isUnfinished = unfinished.contains { $0.filename == quant.filename }
                 return LocalModel(
                     // The primary shard, not the folder — two quants of one repo
                     // must not collide on id or SwiftUI collapses them into one row.
@@ -1959,7 +2012,8 @@ class DownloadManager: ObservableObject {
                     kind: .base,
                     quantFile: primaryBase,
                     quantLabel: quant.label,
-                    sizeBytes: Int64(size)
+                    sizeBytes: Int64(size),
+                    defect: isUnfinished ? .interruptedDownload : nil
                 )
             }
         }
@@ -2606,6 +2660,31 @@ class DownloadManager: ObservableObject {
         var request = URLRequest(url: url)
         for (key, value) in hfHeaders(for: url) { request.setValue(value, forHTTPHeaderField: key) }
         return request
+    }
+
+    /// Bytes still needed on disk for `files` under `destDir`, excluding files
+    /// already complete at their expected size and resumable `.partial` bytes.
+    nonisolated static func remainingBytesToDownload(
+        files: [(localPath: String, size: Int64)],
+        in destDir: String
+    ) -> Int64 {
+        let fm = FileManager.default
+        var remaining: Int64 = 0
+        for (localPath, fileSize) in files where fileSize > 0 {
+            let destPath = (destDir as NSString).appendingPathComponent(localPath)
+            if let attrs = try? fm.attributesOfItem(atPath: destPath),
+               let existingSize = attrs[.size] as? Int64,
+               existingSize == fileSize {
+                continue
+            }
+            let partialPath = destPath + ".partial"
+            let banked = min(
+                max(ChunkedFileDownloader.resumableBytes(partialPath: partialPath, fileSize: fileSize), 0),
+                fileSize
+            )
+            remaining += fileSize - banked
+        }
+        return remaining
     }
 
     private func formatBytes(_ bytes: Int64) -> String {

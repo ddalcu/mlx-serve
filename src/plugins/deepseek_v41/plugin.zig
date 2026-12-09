@@ -25,6 +25,7 @@ const env = @import("../../env.zig");
 const engram_decode = @import("decode/engram_decode.zig");
 const flash_attn = @import("prompt/flash_attn.zig");
 const scratch_attn = @import("prompt/scratch_attn.zig");
+const numerics = @import("numerics.zig");
 const ablation = @import("ablation.zig");
 pub const config = @import("config.zig");
 
@@ -85,6 +86,7 @@ pub const Model = struct {
     cfg: config.Config,
     weights: Weights,
     mdl: *dsv41.Dsv41Model,
+    flash_mode: flash_attn.Mode = .off,
     tower: ?vision.Dsv41Vision,
     /// the pack whose vision tower the media hook reads for each image (`tower`
     /// then null).
@@ -313,6 +315,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     if (m.mdl.dspark) |*w| if (!m.mdl.draft_shard) try @import("spec/markov.zig").warm(m.mdl.s, w.markov_embed, w.markov_head, w.conf, m.mdl.act, m.mdl.ds_block, m.mdl.cfg.hidden_size, true);
     m.bank = null;
     m.bank_streams = false;
+    m.flash_mode = flash_attn.ps().mode;
     m.owner = 0;
     m.parked = .empty;
     m.idle = null;
@@ -343,7 +346,11 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     }
     if (c.dsv41_streamed) {
         const dir = ctx.model_dir.slice();
-        if (c.dsv41_exl3_bank) try openBank(m, quant, ctxSetting(ctx.settings_json.slice()), ctx.wired_margin_bytes, start) else try openPackBank(m, dir, ctxSetting(ctx.settings_json.slice()), ctx.settings_json.slice());
+        const ask = bankAsk(ctx);
+        if (c.dsv41_exl3_bank) try openBank(m, quant, ask, ctx.wired_margin_bytes, ctx.gpuCeiling(), start) else try openPackBank(m, dir, ask, ctx.settings_json.slice());
+        // The context the bank was billed for is the context this load serves: the host advertises it, and refuses a
+        // longer prompt before any prefill.
+        ctx.reportGrant(m.bank_context, "deepseek_v41: the context its streamed bank was billed for");
     }
     errdefer closeBank(m);
     m.vision_dir = if (lazy_tower) try gpa.dupeSentinel(u8, ctx.model_dir.slice(), 0) else null;
@@ -368,10 +375,22 @@ fn freeTap(m: *Model) void {
     m.mdl.stream_tap = null;
 }
 
+/// What the host asks the bank to serve (`LoadCtx.servedContext`); an older host's is the `ctx_size` setting.
+pub const BankAsk = struct { exact: ?u64 = null, at_most: ?u64 = null, bound: u64 = 0 };
+
+pub fn bankAsk(ctx: *const abi.LoadCtx) BankAsk {
+    const s = ctx.servedContext() orelse return .{ .exact = ctxSetting(ctx.settings_json.slice()) };
+    return switch (s.ask) {
+        .exact => .{ .exact = s.tokens },
+        .at_most => .{ .at_most = s.tokens },
+        .auto => .{ .bound = s.tokens },
+    };
+}
+
 /// The pack's bank, streamed by the outside quant plugin that claims it, at the slot rows the box holds beside the
-/// residents and a request of the model's `ctx_size`, else of the largest `bill.stream_context_rungs` rung that keeps
-/// `bill.stream_min_rows` rows, else of `bill.stream_context`.
-fn openBank(m: *Model, quant: ?*const outside.Format, ctx_size: ?u64, wired_margin: u64, start: outside_model.Reading) !void {
+/// residents and a request of the context the host asks (`BankAsk`), else of the largest `bill.stream_context_rungs`
+/// rung under the host's bound that keeps `bill.stream_min_rows` rows, else of `bill.stream_context`.
+fn openBank(m: *Model, quant: ?*const outside.Format, ask: BankAsk, wired_margin: u64, ceiling: u64, start: outside_model.Reading) !void {
     if (comptime !streamed.built) return error.StreamedWeightsUnsupported;
     const q = quant orelse return error.StreamedBankUnclaimed;
     const mdl = m.mdl;
@@ -383,18 +402,19 @@ fn openBank(m: *Model, quant: ?*const outside.Format, ctx_size: ?u64, wired_marg
     const B = struct {
         c: *const config.Config,
         margin: u64,
+        ceiling: u64,
         start: outside_model.Reading,
         fn at(p: *const anyopaque, context: u64) quant_abi.BankBudget {
             const self: *const @This() = @ptrCast(@alignCast(p));
             const now = bill_mod.reading();
             const in_use = bill_mod.inUseAt(now, self.start, mlx.weightsInDeviceMemory());
             if (in_use != now.in_use) std.log.info("deepseek_v41: the open read in use {d} MiB, settled to {d} MiB (outside the server at the load's start {d} MiB, server footprint {d} MiB)", .{ now.in_use >> 20, in_use >> 20, (self.start.in_use -| self.start.footprint) >> 20, now.footprint >> 20 });
-            const b = bill_mod.streamBudget(self.c, context, self.margin, in_use);
+            const b = bill_mod.streamBudget(self.c, context, self.margin, in_use, self.ceiling);
             return .{ .prompt = b.prompt, .decode = b.decode };
         }
     };
-    const by: B = .{ .c = c, .margin = wired_margin, .start = start };
-    const o = try outside_model.openBank(q, geo, .{ .rungs = .{ .ctx = &by, .at = &B.at, .ctx_size = ctx_size, .rungs = &bill_mod.stream_context_rungs, .min_rows = bill_mod.stream_min_rows, .fallback = bill_mod.stream_context } }, m.s);
+    const by: B = .{ .c = c, .margin = wired_margin, .ceiling = ceiling, .start = start };
+    const o = try outside_model.openBank(q, geo, .{ .rungs = .{ .ctx = &by, .at = &B.at, .ctx_size = ask.exact, .at_most = ask.at_most, .bound = ask.bound, .rungs = &bill_mod.stream_context_rungs, .min_rows = bill_mod.stream_min_rows, .fallback = bill_mod.stream_context } }, m.s);
     std.log.info("deepseek_v41: streamed experts, {s} for a {d}-token context", .{ o.bank.b.about.slice(), o.context });
     m.bank = .{ .outside = o.bank };
     m.bank_context = o.context;
@@ -403,14 +423,14 @@ fn openBank(m: *Model, quant: ?*const outside.Format, ctx_size: ?u64, wired_marg
 }
 
 /// A standard MLX pack's routed experts streamed as downloaded, at the slot rows the `stream_experts` setting names.
-fn openPackBank(m: *Model, dir: []const u8, ctx_size: ?u64, settings_json: []const u8) !void {
+fn openPackBank(m: *Model, dir: []const u8, ask: BankAsk, settings_json: []const u8) !void {
     if (comptime !streamed.built) return error.StreamedWeightsUnsupported;
     const rows = (streamed.Setting.parse(settings_json) orelse return error.StreamedWeightsUnsupported).slotRows(m.cfg.num_experts);
     _ = mlx.mlx_synchronize(m.s);
     var st = try streamed.Streamed.openPack(gpa, dir, m.s, rows);
     errdefer st.close();
     m.bank = .{ .pack = st };
-    m.bank_context = ctx_size orelse bill_mod.stream_context_rungs[0];
+    m.bank_context = packBankContext(ask);
     m.bank_streams = bankStreams(rows, rows, m.cfg.num_experts);
     m.mdl.streamed = m.bank.?.pack.routedSource();
     std.log.info("deepseek_v41: streamed MLX pack experts, {d} slot rows per layer", .{rows});
@@ -437,6 +457,14 @@ pub fn bankDecoding(m: *const Model) bool {
         .pack => false,
     };
 }
+/// A plain pack's bank holds fixed slot rows: the asked context, else its top rung under the host's bound.
+pub fn packBankContext(ask: BankAsk) u64 {
+    if (ask.exact) |n| return n;
+    const top = bill_mod.stream_context_rungs[0];
+    const cap = ask.at_most orelse ask.bound;
+    return if (cap > 0) @min(cap, top) else top;
+}
+
 /// The per-model `ctx_size` setting: the prompt positions a streamed bank bills.
 fn ctxSetting(settings_json: []const u8) ?u64 {
     if (settings_json.len == 0) return null;
@@ -479,7 +507,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     if (pos != 0 and !ablation.fits(pos, m.mdl.dec_state.?.variant, spec)) return variantRefused();
     for (in.host) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "deepseek_v41: token id past the vocabulary");
     if (m.bank != null and in.host.len > 1 and f.logits != .all_rows and pos + in.host.len > m.bank_context)
-        return Verdict.refuse(.failed, "deepseek_v41: the prompt is longer than the streamed bank's billed context (ctx_size)");
+        return Verdict.refuse(.too_large, "deepseek_v41: the prompt is longer than the streamed bank's billed context");
     const rows: ?dsv41.VisionRows = if (f.media.ctx != null) .{ .rows = .{ .ctx = f.media.ctx }, .offset = f.media_offset } else null;
     const logits = run(m, in.host, pos, f.logits, rows, in.dev, spec, ablation.prefillPhase(f)) catch |e| {
         std.log.err("deepseek_v41: the forward failed: {s}", .{if (e == error.EngineFailed) @import("../../sdk/util/err_name.zig").last() else @errorName(e)});
@@ -719,6 +747,7 @@ const aux_hooks = abi.AuxHooks{
     .prefix_key = &auxPrefixKey,
     .begin_prompt = &auxBeginPrompt,
     .import_plan = &auxImportPlan,
+    .import_plan_details = &auxImportPlanDetails,
     .export_arrays = &auxExportArrays,
     .import_arrays = &auxImportArrays,
     .reserve = &auxReserve,
@@ -729,7 +758,14 @@ const aux_hooks = abi.AuxHooks{
     .handoff = &auxHandoff,
     .free = &auxFree,
     .bytes = &auxBytes,
+    .settings_key = &auxSettingsKey,
 };
+
+fn auxSettingsKey(mp: *anyopaque) callconv(.c) u64 {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const tp_size: usize = if (m.mdl.tp) |tp| tp.size else 0;
+    return numerics.key(m.flash_mode, numerics.tpSumFor(tp_size, m.mdl.tp_sum));
+}
 
 fn auxEnabled(mp: *anyopaque) callconv(.c) bool {
     const m: *Model = @ptrCast(@alignCast(mp));
@@ -888,7 +924,18 @@ fn auxImportPlan(mp: *anyopaque, header: abi.Str, out: *u64) callconv(.c) Verdic
     out.* = 0;
     if (!auxEnabled(mp)) return Verdict.refuse(.unsupported, "deepseek_v41: auxiliary cache requires an unpaired instance");
     const m: *Model = @ptrCast(@alignCast(mp));
-    out.* = dsv41.snapshotImportPlan(m.mdl, header.slice()) catch |e| return Verdict.named(.failed, @errorName(e));
+    out.* = (dsv41.snapshotImportPlan(m.mdl, header.slice()) catch |e| return Verdict.named(.failed, @errorName(e))).peak;
+    return .ok;
+}
+
+fn auxImportPlanDetails(mp: *anyopaque, header: abi.Str, out: *abi.AuxImportPlan) callconv(.c) Verdict {
+    out.* = .{};
+    if (!auxEnabled(mp)) return Verdict.refuse(.unsupported, "deepseek_v41: auxiliary cache requires an unpaired instance");
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const plan = dsv41.snapshotImportPlan(m.mdl, header.slice()) catch |e| return Verdict.named(.failed, @errorName(e));
+    out.peak = plan.peak;
+    out.loaded = plan.loaded;
+    out.destination = plan.destination;
     return .ok;
 }
 
@@ -950,6 +997,27 @@ fn engramResident(dir: []const u8, settings_json: []const u8, shards: u64) !u64 
     const v = residentBytes(&.{ .private = &c }, .of(dir), .of(settings_json), shards, &out);
     if (!v.isOk()) return error.Refused;
     return out;
+}
+
+test "deepseek_v41 bank: the host's ask reaches the bank; an older host's is the ctx_size setting" {
+    const dir: abi.PackDir = undefined;
+    const parsed: abi.Parsed = .{};
+    var ctx: abi.LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed, .settings_json = .of("{\"ctx_size\":65536}"), .served_context = 1_048_576, .served_ask = .auto };
+    try std.testing.expectEqual(@as(u64, 1_048_576), bankAsk(&ctx).bound);
+    try std.testing.expect(bankAsk(&ctx).exact == null);
+    ctx.served_ask = .exact;
+    ctx.served_context = 131_072;
+    try std.testing.expectEqual(@as(?u64, 131_072), bankAsk(&ctx).exact);
+    ctx.size = @offsetOf(abi.LoadCtx, "served_context");
+    try std.testing.expectEqual(@as(?u64, 65_536), bankAsk(&ctx).exact);
+}
+
+test "deepseek_v41 bank: a plain pack's bank serves the asked context or its top rung under the host's bound, never past it" {
+    // The plain pack's bank used to bill 262144 whatever the host advertised (1048576).
+    try std.testing.expectEqual(@as(u64, 262_144), packBankContext(.{ .bound = 1_048_576 }));
+    try std.testing.expectEqual(@as(u64, 131_072), packBankContext(.{ .bound = 131_072 }));
+    try std.testing.expectEqual(@as(u64, 100_000), packBankContext(.{ .at_most = 100_000 }));
+    try std.testing.expectEqual(@as(u64, 500_000), packBankContext(.{ .exact = 500_000 }));
 }
 
 test "deepseek_v41 resident bill: a --mlx-gguf set (a file, not a pack dir) bills what its loader keeps" {

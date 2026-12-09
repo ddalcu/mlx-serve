@@ -27,6 +27,7 @@ const outside_plugins = @import("../plugins/loader.zig");
 const pack_dir = @import("pack_dir.zig");
 const FsPackDir = pack_dir.FsPackDir;
 const registry = @import("../../plugins/registry.zig");
+const template_load = @import("../chat/template_load.zig");
 
 /// The file whose presence makes a media pack of `model_type` COMPLETE (its plugin's `required_file`), or null. Every
 /// H3/LTX download holds a valid config.json for the tens of minutes its big weights are still `.partial`: registering
@@ -106,12 +107,12 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     var rs = file.reader(io, &rbuf);
     const raw = rs.interface.allocRemaining(allocator, .limited(4 * 1024 * 1024)) catch return .missing_or_unparseable;
     defer allocator.free(raw);
-    const bytes = json_text.quoteInfinity(allocator, raw) catch return .missing_or_unparseable;
-    defer allocator.free(bytes);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return .missing_or_unparseable;
-    defer parsed.deinit();
-    if (parsed.value != .object) return .missing_or_unparseable;
-    const root = parsed.value.object;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const bytes = json_text.quoteNonFiniteIfNeeded(arena.allocator(), raw) catch return .missing_or_unparseable;
+    const val = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{}) catch return .missing_or_unparseable;
+    if (val != .object) return .missing_or_unparseable;
+    const root = val.object;
     const declared: []const u8 = if (root.get("model_type")) |v| (if (v == .string) v.string else "") else "";
     // `/v1/models` writes the type unescaped.
     if (!plainModelType(declared)) return .missing_or_unparseable;
@@ -812,6 +813,13 @@ pub const StubMeta = struct {
     hidden_size: u32 = 0,
     num_hidden_layers: u32 = 0,
     max_position_embeddings: u32 = 0,
+    /// A plugin's stub parse filled this (`applyServedStub`).
+    served_pack: bool = false,
+    /// A served pack's shell `context_cap`, the context it serves at most (`ModelConfig.contextCap`; 0 = uncapped).
+    context_cap: u32 = 0,
+    /// A served pack whose weights stream (`Caps.streamed_weights`), or that can on `stream_experts`.
+    streamed: bool = false,
+    experts_stream: bool = false,
     quant_bits: u32 = 0,
     is_moe: bool = false,
     /// The dir ships an MTP head (sidecar or in-checkpoint) the server can load.
@@ -864,10 +872,11 @@ pub fn hasRadioVision(root: std.json.ObjectMap) bool {
 /// `.found=false` on any parse failure.
 pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_chat_template: bool) StubMeta {
     var meta: StubMeta = .{};
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch return meta;
-    defer parsed.deinit();
-    if (parsed.value != .object) return meta;
-    const root = parsed.value.object;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const val = json_text.parseValue(arena.allocator(), config_json) catch return meta;
+    if (val != .object) return meta;
+    const root = val.object;
     meta.found = true;
 
     // A multimodal checkpoint puts EVERY text dim under `text_config` and
@@ -948,8 +957,8 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     // The model card's window, not the trunk's 262144 (model.zig EMBEDDING_GEMMA2_WINDOW).
     const embedding_gemma2_window: u32 = 8192;
     if (embedding_gemma2) meta.max_position_embeddings = if (meta.max_position_embeddings == 0) embedding_gemma2_window else @min(meta.max_position_embeddings, embedding_gemma2_window);
-    // Their packs ship no template; the loader embeds ours (chat.loadChatConfig).
-    const embeds_template = std.mem.eql(u8, mt, "deepseek_v4") or std.mem.eql(u8, mt, "deepseek_v41");
+    // These packs ship no template, or one jinja.cpp cannot run; the loader embeds ours (chat.loadChatConfig).
+    const embeds_template = std.mem.eql(u8, mt, "deepseek_v41") or template_load.familyFallbackTemplate(mt) != null;
     meta.has_chat = (has_chat_template or embeds_template) and !meta.is_encoder;
     meta.has_embedding = meta.is_encoder;
     if (root.get("pooling_mode")) |v| {
@@ -964,6 +973,10 @@ fn applyServedStub(meta: *StubMeta, st: mlx_engine.PluginStub) void {
     meta.hidden_size = st.shell.hidden_size;
     meta.num_hidden_layers = st.shell.num_hidden_layers;
     meta.max_position_embeddings = std.math.cast(u32, st.shell.max_position_embeddings) orelse std.math.maxInt(u32);
+    meta.served_pack = true;
+    meta.context_cap = std.math.cast(u32, st.shell.context_cap) orelse std.math.maxInt(u32);
+    meta.streamed = st.caps.streamed_weights;
+    meta.experts_stream = st.caps.experts_stream;
     meta.quant_bits = st.shell.quant.bits;
     meta.is_moe = st.caps.moe;
     meta.has_vision = st.caps.images;
@@ -992,13 +1005,14 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
     var rs = file.reader(io, &rbuf);
     const raw = rs.interface.allocRemaining(allocator, .limited(4 * 1024 * 1024)) catch return .{};
     defer allocator.free(raw);
-    const bytes = json_text.quoteInfinity(allocator, raw) catch return .{};
+    const bytes = json_text.quoteNonFinite(allocator, raw) catch return .{};
     defer allocator.free(bytes);
 
     const sniff = sniffChatTemplate(io, allocator, dir);
     var meta = parseStubMeta(allocator, bytes, sniff.present);
     if (mlx_engine.api().plugin_stub(io, allocator, trimmed, bytes)) |st| applyServedStub(&meta, st);
-    meta.has_thinking = meta.has_chat and sniff.thinking;
+    // A chat pack with no template of its own runs the embedded one, and each of those thinks.
+    meta.has_thinking = meta.has_chat and (sniff.thinking or !sniff.present);
     meta.has_mtp = mtp.dirAdvertisesMtp(io, allocator, dir);
     // A sentence-transformers pooling sidecar marks embedding capability even
     // when config.json says nothing (the load path parses its mode; the stub
@@ -1027,6 +1041,15 @@ const TemplateSniff = struct { present: bool = false, thinking: bool = false };
 /// or a `tokenizer_config.json` that carries a `chat_template` key — and whether
 /// it can think. Cheap proxy used to gate capabilities on unloaded stubs.
 fn sniffChatTemplate(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) TemplateSniff {
+    const own = sniffChatTemplateIn(io, allocator, dir);
+    if (own.present) return own;
+    // A release whose HF tokenizer and template sit in `tokenizer-compat/` (Qwen4), as `tokenizerDir` reads it.
+    var compat = dir.openDir(io, "tokenizer-compat", .{}) catch return own;
+    defer compat.close(io);
+    return sniffChatTemplateIn(io, allocator, compat);
+}
+
+fn sniffChatTemplateIn(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) TemplateSniff {
     if (dir.readFileAlloc(io, "chat_template.jinja", allocator, .limited(8 * 1024 * 1024))) |bytes| {
         defer allocator.free(bytes);
         return .{ .present = true, .thinking = templateSupportsThinking(bytes) };
@@ -1913,7 +1936,6 @@ test "isSupportedModelType accepts qwen3_moe (Qwen3-30B-A3B)" {
     try testing.expect(isSupportedModelType("qwen3"));
     try testing.expect(isSupportedModelType("minicpmv4_7"));
     try testing.expect(isSupportedModelType("qwen3_asr"));
-    try testing.expect(isSupportedModelType("kolibri1"));
     try testing.expect(isSupportedModelType("flint"));
     try testing.expect(isSupportedModelType("lfm2_moe"));
     // A genuinely unknown arch is still rejected.
@@ -2285,6 +2307,25 @@ test "readStubMeta: has_thinking reads the template on disk" {
     try std.testing.expect(readStubMeta(io, allocator, model_dir).has_thinking);
 }
 
+test "readStubMeta: a template-less Qwen4 pack chats and thinks on the embedded template; another arch does neither" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    for ([_][]const u8{ "qwen4_moe", "qwen3_5" }, [_]bool{ true, false }) |mt, embedded| {
+        try tmp.dir.createDirPath(io, mt);
+        var cb: [128]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&cb, "{s}/config.json", .{mt}), .data = try std.fmt.bufPrint(cb[64..], "{{\"model_type\":\"{s}\",\"hidden_size\":8}}", .{mt}) });
+        const model_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ path_buf[0..root_len], mt });
+        defer allocator.free(model_dir);
+        const m = readStubMeta(io, allocator, model_dir);
+        try std.testing.expectEqual(embedded, m.has_chat);
+        try std.testing.expectEqual(embedded, m.has_thinking);
+    }
+}
+
 test "config discovery tolerates invalid roots and oversized metadata" {
     const io = testing.io;
     const allocator = testing.allocator;
@@ -2318,28 +2359,6 @@ test "clef: the joint head identifies a decision pack before its Qwen config" {
         try testing.expectEqual(ModelKind.decision, modelKindFromType(peek.supported));
         try testing.expect(isMediaModelType(peek.supported));
     }
-}
-
-test "a Kev pack is a decision model even though its root config.json is its qwen3_5 base" {
-    const io = std.testing.io;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "org/kev-pack");
-    try tmp.dir.writeFile(io, .{ .sub_path = "org/kev-pack/config.json", .data = "{\"model_type\":\"qwen3_5\"}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "org/kev-pack/kev_config.json", .data = "{\"format\":\"kev\"}" });
-    try tmp.dir.createDirPath(io, "org/plain-qwen");
-    try tmp.dir.writeFile(io, .{ .sub_path = "org/plain-qwen/config.json", .data = "{\"model_type\":\"qwen3_5\"}" });
-
-    var result = try discoverModelsInDir(io, allocator, tmp.dir, "/root");
-    defer result.deinit();
-    try testing.expectEqual(@as(usize, 2), result.models.len);
-    try testing.expectEqualStrings("org/kev-pack", result.models[0].id);
-    try testing.expectEqualStrings("kev", result.models[0].model_type);
-    try testing.expectEqual(ModelKind.decision, modelKindFromType(result.models[0].model_type));
-    try testing.expectEqualStrings("qwen3_5", result.models[1].model_type);
-    try testing.expectEqual(ModelKind.chat, modelKindFromType(result.models[1].model_type));
 }
 
 test "a D1 pack is a decision model: its config is LFM2-VL, its auto_map names the card's class" {

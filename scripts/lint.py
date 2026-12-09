@@ -15,21 +15,23 @@ import census  # noqa: E402
 # reach only sdk/, mlx/, abi/. Moves to src/abi/media.zig's registry once plugins register (P3).
 MEDIA_PLUGINS = {"flux2", "krea", "mage_flow", "qwen_image", "moss_image", "ltx", "minimax_h3", "hunyuan3d",
                  "trellis2", "pixal3d", "idol", "acestep", "music3", "stable_audio3", "yue2", "heartmula", "qwen3_tts", "kokoro",
-                 "laya", "kev", "d1", "clef", "nemotron_diarization"}
+                 "d1", "clef", "nemotron_diarization"}
 
 SRC = "src"
 SOFT_CAP = census.SOFT_CAP
 DETAIL_CAP = 20
 PINS = "scripts/lint_pins.txt"
+FULL_TEST_ROOT = "src/tests.zig"
+SPLIT_TEST_ROOTS = ("src/tests_core.zig", "src/tests_llm.zig", "src/tests_media.zig", "src/tests_contracts.zig")
 ENFORCED = "scripts/lint_enforced.txt"
 
 # Spellings of a plugin's model in code besides its folder name (compared as lowercase word runs).
 PLUGIN_ALIASES = {"qwen4_exp": ["qwen4"], "glm5_next": ["glm5", "glm"], "deepseek_v41": ["dsv41", "deepseek41"],
-                  "deepseek_v4": ["dsv4", "deepseek"], "mimo_v2": ["mimo"], "nemotron_h": ["nemotron"],
+                  "deepseek_v4": ["dsv4", "deepseek"], "nemotron_h": ["nemotron"],
                   "minimax_h3": ["h3"], "prism_hadamard_qwen35": ["prism", "bonsai"], "muse_glimmer": ["muse"],
                   "flux2": ["flux"], "moss_image": ["moss"]}
 # Model names with no plugin folder yet: they still make an `is<Model>()` call a model-identity check.
-EXTRA_MODELS = ["inkling", "embeddinggemma", "embeddinggemma2", "gemma3", "qwen3", "laguna", "kolibri1", "flint",
+EXTRA_MODELS = ["inkling", "embeddinggemma", "embeddinggemma2", "gemma3", "qwen3", "laguna", "kolibri1", "mimo", "flint",
                 "spark25", "k2horizon", "hyv3", "bailing", "minicpm", "gptoss", "mistral"]
 
 RULES = [
@@ -50,6 +52,7 @@ RULES = [
     ("source-scan-test", "a test that @embedFile's a .zig file, directly or through a const"),
     ("graph-scope", "a fn taking *Graph and returning an Array without a scope()"),
     ("pin-unmatched", "a scripts/lint_pins.txt line no file matches (a `!` line: one some file holds)"),
+    ("test-root-split", "a test file src/tests.zig imports that no -Dunits root (src/tests_<suite>.zig) imports"),
     ("file-over-cap", f"a file over {SOFT_CAP} production lines"),
 ]
 RULE_IDS = [r for r, _ in RULES]
@@ -430,6 +433,18 @@ def check_pins(pins, files):
             yield n, f"{pat}: {needle!r} not found ({rule or 'no rule'})"
 
 
+def split_root_gaps(files):
+    """(line index, message) per file src/tests.zig imports inside a test block that no split test root imports: macOS
+    builds with -Dunits by default, which compiles only the split roots."""
+    if FULL_TEST_ROOT not in files:
+        return
+    covered = {p for r in SPLIT_TEST_ROOTS if r in files for _, _, p in Src(r, files[r]).imports}
+    full = Src(FULL_TEST_ROOT, files[FULL_TEST_ROOT])
+    for i, _, p in full.imports:
+        if full.is_test[i] and p not in covered:
+            yield i, f"{p} runs only under -Dunits=false: import it from a src/tests_<suite>.zig root too"
+
+
 def read_text(p):
     with open(p, errors="replace") as f:
         return f.read()
@@ -493,6 +508,8 @@ def run(files, pins_text, enforced):
             fork_list.append((path, i, src))
     for n, msg in check_pins(read_pins(pins_text), {**files, **pin_files(pins_text, files)}):
         viol["pin-unmatched"].append((PINS, n - 1, msg, False))
+    for i, msg in split_root_gaps(files):
+        viol["test-root-split"].append((FULL_TEST_ROOT, i, msg, True))
     return {"viol": viol, "prod_by_folder": prod_by_folder, "forks": fork_list, "enforced": enforced,
             "files": len(files)}
 

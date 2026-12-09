@@ -632,7 +632,7 @@ test "qsa batched gather S=1: N=1 is byte-identical to solo, N=2 matches per-slo
 }
 
 test "qsa batched gather S=1: two or more slots take the fused kernel exactly as solo fused launches; one slot keeps the decode gather" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     try std.testing.expectEqual(@as(c_int, 2), qsaAttnMinS());

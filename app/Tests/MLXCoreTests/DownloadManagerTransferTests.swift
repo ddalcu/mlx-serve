@@ -37,6 +37,7 @@ final class DownloadManagerTransferTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        DownloadSession.shared.invalidateAndCancel()
         DownloadSession.shared = savedSession
         HuggingFaceStubProtocol.reset()
         try? FileManager.default.removeItem(atPath: tempRoot)
@@ -113,7 +114,7 @@ final class DownloadManagerTransferTests: XCTestCase {
         let files = Self.fixtureFiles()
         // Every chunk of the shard dies once, then the origin behaves.
         HuggingFaceStubProtocol.serve(repo: repoId, files: files, failFirstNShardChunks: 4)
-        let manager = DownloadManager(modelsRoot: tempRoot)
+        let manager = DownloadManager(modelsRoot: tempRoot, retryBaseDelay: 0.005)
 
         await manager.download(repoId: repoId)
 
@@ -141,12 +142,15 @@ final class DownloadManagerTransferTests: XCTestCase {
     // MARK: - Cancel
 
     func testCancelDuringATransferLeavesNoFootprint() async throws {
-        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles(), throttle: true)
+        let firstChunk = expectation(description: "first data chunk sent")
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles(), throttle: true) {
+            firstChunk.fulfill()
+        }
         let manager = DownloadManager(modelsRoot: tempRoot)
 
         let finished = expectation(description: "download settled")
         manager.start(repoId: repoId) { finished.fulfill() }
-        try await Task.sleep(nanoseconds: 150_000_000)
+        await fulfillment(of: [firstChunk], timeout: 10)
         manager.cancel(repoId)
         await fulfillment(of: [finished], timeout: 30)
 
@@ -165,15 +169,18 @@ final class DownloadManagerTransferTests: XCTestCase {
     /// submenu lists COMPLETE quants only).
     func testCancellingAGgufQuantLeavesNoPartialBehind() async throws {
         let gguf = "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-chat-v2.gguf"
+        let firstChunk = expectation(description: "first data chunk sent")
         HuggingFaceStubProtocol.serve(repo: repoId,
-                                      files: [(gguf, Self.pseudoRandom(bytes: 40 << 20))],
-                                      throttle: true)
+                                      files: [(gguf, Self.pseudoRandom(bytes: 17 << 20))],
+                                      throttle: true) {
+            firstChunk.fulfill()
+        }
         let manager = DownloadManager(modelsRoot: tempRoot)
 
         let finished = expectation(description: "download settled")
         manager.startGguf(repoId: repoId,
                           quant: GgufQuant(filename: gguf, label: "IQ2XXS")) { finished.fulfill() }
-        try await Task.sleep(nanoseconds: 300_000_000)
+        await fulfillment(of: [firstChunk], timeout: 10)
         manager.cancel(repoId)
         await fulfillment(of: [finished], timeout: 30)
 
@@ -189,11 +196,14 @@ final class DownloadManagerTransferTests: XCTestCase {
     func testRetryFetchesTheGgufQuantTheTransferWasStartedFor() async throws {
         let quant = GgufQuant(filename: "m-Q4_K_M.gguf", label: "Q4_K_M")
         let files = [(quant.filename, Self.pseudoRandom(bytes: 1 << 20)), ("m-Q8_0.gguf", Self.pseudoRandom(bytes: 1 << 20))]
-        HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true)
-        let manager = DownloadManager(modelsRoot: tempRoot)
+        let firstChunk = expectation(description: "first data chunk sent")
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true) {
+            firstChunk.fulfill()
+        }
+        let manager = DownloadManager(modelsRoot: tempRoot, retryBaseDelay: 0.005)
         let stopped = expectation(description: "first try settled")
         manager.startGguf(repoId: repoId, quant: quant) { stopped.fulfill() }
-        try await Task.sleep(nanoseconds: 300_000_000)
+        await fulfillment(of: [firstChunk], timeout: 10)
         manager.cancel(repoId)
         await fulfillment(of: [stopped], timeout: 30)
 
@@ -214,15 +224,18 @@ final class DownloadManagerTransferTests: XCTestCase {
     func testCancellingAShardedGgufQuantLeavesNoPartialBehind() async throws {
         let shards = ["Hy3-IQ1_M/Hy3-IQ1_M-00001-of-00002.gguf",
                       "Hy3-IQ1_M/Hy3-IQ1_M-00002-of-00002.gguf"]
+        let firstChunk = expectation(description: "first data chunk sent")
         HuggingFaceStubProtocol.serve(repo: repoId,
-                                      files: shards.map { ($0, Self.pseudoRandom(bytes: 20 << 20)) },
-                                      throttle: true)
+                                      files: shards.map { ($0, Self.pseudoRandom(bytes: 9 << 20)) },
+                                      throttle: true) {
+            firstChunk.fulfill()
+        }
         let manager = DownloadManager(modelsRoot: tempRoot)
 
         let finished = expectation(description: "download settled")
         manager.startGguf(repoId: repoId,
                           quant: GgufQuant(filename: shards[0], label: "IQ1_M", shards: shards)) { finished.fulfill() }
-        try await Task.sleep(nanoseconds: 300_000_000)
+        await fulfillment(of: [firstChunk], timeout: 10)
         manager.cancel(repoId)
         await fulfillment(of: [finished], timeout: 30)
 
@@ -230,6 +243,106 @@ final class DownloadManagerTransferTests: XCTestCase {
         let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
         XCTAssertFalse(FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent("Hy3-IQ1_M")),
                        "the quant subfolder — partials and all — goes with the cancel")
+    }
+
+    // MARK: - Pause
+
+    func testPauseKeepsTheBytesAndResumeFinishesTheDownload() async throws {
+        let files = Self.fixtureFiles()
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.start(repoId: repoId) { paused.fulfill() }
+        try await waitForPartial(under: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId))
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 30)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .paused)
+        XCTAssertTrue(manager.hasPartialDownload(repoId), "a pause keeps what has arrived")
+
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
+        let resumed = expectation(description: "resumed")
+        manager.retry(repoId: repoId) { resumed.fulfill() }
+        await fulfillment(of: [resumed], timeout: 60)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed, manager.downloads[repoId]?.error ?? "")
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        for (name, body) in files {
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name))), body)
+        }
+        XCTAssertTrue(Self.strays(in: dir).isEmpty, "left behind: \(Self.strays(in: dir))")
+    }
+
+    func testPausingAGgufQuantKeepsItsPartial() async throws {
+        let quant = GgufQuant(filename: "m-Q4_K_M.gguf", label: "Q4_K_M")
+        let files = [(quant.filename, Self.pseudoRandom(bytes: 17 << 20))]
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.startGguf(repoId: repoId, quant: quant) { paused.fulfill() }
+        try await waitForPartial(under: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId), of: quant.filename)
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 30)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .paused)
+        XCTAssertTrue(manager.hasPartialDownload(repoId))
+    }
+
+    /// After a relaunch nothing remembers the transfer: the folder's own marker names the repo and the
+    /// variant, so its My Models row resumes into the same folder.
+    func testAVariantPausedBeforeARelaunchResumesFromItsMyModelsRow() async throws {
+        let files = Self.fixtureFiles().map { ("4bit/" + $0.0, $0.1) }
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.startMlxVariant(repoId: repoId, variant: MlxVariant(folder: "4bit", label: "4-bit", sizeBytes: 0)) { paused.fulfill() }
+        try await waitForPartial(under: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId + "-4bit"))
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 30)
+
+        let relaunched = DownloadManager(modelsRoot: tempRoot)
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId + "-4bit")
+        let row = try XCTUnwrap(DownloadManager.makeLocalModels(atDir: dir, displayName: repoId + "-4bit",
+                                                                idKey: repoId + "-4bit", source: .mlxServe).first)
+        XCTAssertEqual(row.defect, .interruptedDownload)
+        XCTAssertTrue(ModelRowActions.showsResume(row))
+
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
+        let resumed = expectation(description: "resumed")
+        relaunched.resume(row) { resumed.fulfill() }
+        await fulfillment(of: [resumed], timeout: 60)
+
+        XCTAssertEqual(relaunched.downloads[repoId]?.status, .completed, relaunched.downloads[repoId]?.error ?? "")
+        for (name, body) in files {
+            let local = (dir as NSString).appendingPathComponent(String(name.dropFirst("4bit/".count)))
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: local)), body)
+        }
+        XCTAssertTrue(Self.strays(in: dir).isEmpty, "left behind: \(Self.strays(in: dir))")
+    }
+
+    /// A quant that never committed is only a `.partial`: it is listed, so it can be resumed or deleted.
+    func testAnInterruptedGgufQuantIsListedBesideTheCompleteOnes() throws {
+        let dir = (tempRoot as NSString).appendingPathComponent("acme/m-GGUF")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try Data(count: 2 << 20).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("m-Q8_0.gguf")))
+        try Data(count: 1 << 20).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("m-Q4_K_M.gguf.partial")))
+
+        let rows = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/m-GGUF", idKey: "acme/m-GGUF", source: .mlxServe)
+
+        XCTAssertEqual(Set(rows.map { $0.quantFile ?? "" }), ["m-Q8_0.gguf", "m-Q4_K_M.gguf"])
+        let orphan = try XCTUnwrap(rows.first { $0.quantFile == "m-Q4_K_M.gguf" })
+        XCTAssertEqual(orphan.defect, .interruptedDownload)
+        XCTAssertTrue(ModelRowActions.showsResume(orphan))
+        XCTAssertNil(rows.first { $0.quantFile == "m-Q8_0.gguf" }?.defect)
+    }
+
+    /// Until the big file's bytes are landing, so a pause has something to keep.
+    private func waitForPartial(under dir: String, of file: String = "model.safetensors") async throws {
+        for _ in 0..<2000 {
+            if FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent(file + ".partial")) { return }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTFail("no .partial appeared under \(dir)")
     }
 
     // MARK: - Every entry point uses the same transport
@@ -286,6 +399,151 @@ final class DownloadManagerTransferTests: XCTestCase {
         sourcesRoot.appendingPathComponent("Services/DownloadManager.swift")
     }
 
+    // MARK: - Resume disk-space pre-check
+
+    func testResumeDiskSpacePrecheckCountsOnlyRemainingBytes() async throws {
+        // Bar: resuming a partially downloaded model must succeed when free
+        // space covers the remaining bytes, even if free space is smaller than
+        // the model's full size.
+        let shard1 = Self.pseudoRandom(bytes: 6 << 20)
+        let shard2 = Self.pseudoRandom(bytes: 4 << 20)
+        let files: [(String, Data)] = [
+            ("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
+            ("tokenizer.json", Data(#"{"version":"1.0"}"#.utf8)),
+            ("model-00001-of-00002.safetensors", shard1),
+            ("model-00002-of-00002.safetensors", shard2),
+        ]
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
+
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        // Shard 1 already complete; shard 2 half-written via chunked sidecar.
+        let shard1Path = (dir as NSString).appendingPathComponent("model-00001-of-00002.safetensors")
+        try shard1.write(to: URL(fileURLWithPath: shard1Path))
+
+        let shard2Partial = (dir as NSString).appendingPathComponent("model-00002-of-00002.safetensors.partial")
+        let half = shard2.count / 2
+        try shard2.prefix(half).write(to: URL(fileURLWithPath: shard2Partial))
+        let state = ChunkedResumeState(
+            fileSize: Int64(shard2.count),
+            chunks: [
+                .init(start: 0, end: Int64(half - 1), done: Int64(half)),
+                .init(start: Int64(half), end: Int64(shard2.count - 1), done: 0),
+            ]
+        )
+        state.save(forPartial: shard2Partial)
+
+        // Total is ~10 MB; ~2 MB remains; 5 MB is free.
+        let manager = DownloadManager(modelsRoot: tempRoot, availableDiskSpace: { _ in 5 << 20 })
+        await manager.download(repoId: repoId, alertOnFailure: false)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed,
+                       "error: \(manager.downloads[repoId]?.error ?? "-")")
+        for (name, body) in files {
+            let landed = try Data(contentsOf: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
+            XCTAssertEqual(landed, body, "\(name) mismatch after resumed download")
+        }
+    }
+
+    func testResumeDiskSpacePrecheckRejectsWhenRemainingExceedsFreeSpace() async throws {
+        // Bar: when free space is below the remaining bytes, pre-check still
+        // fails and reports the remaining need rather than the full model size.
+        let shard1 = Self.pseudoRandom(bytes: 6 << 20)
+        let shard2 = Self.pseudoRandom(bytes: 4 << 20)
+        let files: [(String, Data)] = [
+            ("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
+            ("model-00001-of-00002.safetensors", shard1),
+            ("model-00002-of-00002.safetensors", shard2),
+        ]
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
+
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try shard1.write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("model-00001-of-00002.safetensors")))
+
+        let shard2Partial = (dir as NSString).appendingPathComponent("model-00002-of-00002.safetensors.partial")
+        let half = shard2.count / 2
+        try shard2.prefix(half).write(to: URL(fileURLWithPath: shard2Partial))
+
+        let manager = DownloadManager(modelsRoot: tempRoot, availableDiskSpace: { _ in 1 << 20 })
+        await manager.download(repoId: repoId, alertOnFailure: false)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .failed)
+        let msg = try XCTUnwrap(manager.downloads[repoId]?.error)
+        XCTAssertTrue(msg.contains("Not enough disk space"), "unexpected error: \(msg)")
+        XCTAssertTrue(msg.contains("Need 2 MB"),
+                      "error should report remaining ~2 MB rather than full ~10 MB, got: \(msg)")
+    }
+
+    func testGgufResumeDiskSpacePrecheckCountsOnlyRemainingBytes() async throws {
+        // Bar: sharded GGUF resume uses remaining bytes for its pre-check too.
+        let shard1 = Self.pseudoRandom(bytes: 6 << 20)
+        let shard2 = Self.pseudoRandom(bytes: 4 << 20)
+        let s1 = "q4/model-00001-of-00002.gguf"
+        let s2 = "q4/model-00002-of-00002.gguf"
+        HuggingFaceStubProtocol.serve(repo: repoId, files: [(s1, shard1), (s2, shard2)])
+
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        let sub = (dir as NSString).appendingPathComponent("q4")
+        try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
+        try shard1.write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(s1)))
+        try shard2.prefix(shard2.count / 2).write(
+            to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(s2 + ".partial"))
+        )
+
+        // Total is 10 MB; 2 MB remains; 5 MB is free.
+        let manager = DownloadManager(modelsRoot: tempRoot, availableDiskSpace: { _ in 5 << 20 })
+        await manager.downloadGguf(repoId: repoId, files: [s1, s2])
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed,
+                       "error: \(manager.downloads[repoId]?.error ?? "-")")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(s1))), shard1)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(s2))), shard2)
+    }
+
+    func testRemainingBytesToDownloadEdgeCases() throws {
+        // Bar: completed exact-size files contribute 0; mismatched files,
+        // corrupt sidecars, and missing files count full size; valid partials
+        // deduct banked bytes and clamp at 0.
+        let dir = (tempRoot as NSString).appendingPathComponent("remaining-edge")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+
+        // Complete exact-size file -> 0 remaining
+        try Data(count: 100).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("done.bin")))
+        // Mismatched-size existing file -> full 200 remaining (will be overwritten)
+        try Data(count: 50).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("stale.bin")))
+        // Valid chunked sidecar -> 300 - 120 = 180 remaining
+        let chunkedPartial = (dir as NSString).appendingPathComponent("chunked.bin.partial")
+        try Data(count: 300).write(to: URL(fileURLWithPath: chunkedPartial))
+        ChunkedResumeState(
+            fileSize: 300,
+            chunks: [
+                .init(start: 0, end: 149, done: 120),
+                .init(start: 150, end: 299, done: 0),
+            ]
+        ).save(forPartial: chunkedPartial)
+        // Corrupt sidecar -> full 400 remaining (resolvePlan wipes .partial)
+        let badPartial = (dir as NSString).appendingPathComponent("bad.bin.partial")
+        try Data(count: 250).write(to: URL(fileURLWithPath: badPartial))
+        try Data("not-json".utf8).write(to: URL(fileURLWithPath: ChunkedResumeState.sidecarPath(forPartial: badPartial)))
+        // Plain single-stream partial larger than expected -> clamped to 0
+        try Data(count: 90).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("over.bin.partial")))
+
+        let remaining = DownloadManager.remainingBytesToDownload(
+            files: [
+                ("done.bin", 100),
+                ("stale.bin", 200),
+                ("chunked.bin", 300),
+                ("bad.bin", 400),
+                ("over.bin", 80),
+                ("fresh.bin", 50),
+                ("unknown.bin", 0),
+            ],
+            in: dir
+        )
+        XCTAssertEqual(remaining, 200 + 180 + 400 + 50)
+    }
+
     // MARK: - Helpers
 
     /// A repo shaped like a real one: small metadata files plus one shard big
@@ -294,13 +552,13 @@ final class DownloadManagerTransferTests: XCTestCase {
         [
             ("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
             ("tokenizer.json", Data(#"{"version":"1.0"}"#.utf8)),
-            ("model.safetensors", pseudoRandom(bytes: 40 << 20)),
+            ("model.safetensors", pseudoRandom(bytes: 17 << 20)),
         ]
     }
 
     /// Built once per process: the tests only need SOME incompressible bytes,
-    /// and regenerating 40 MB per test is most of this class's wall time.
-    private static let noise = makeNoise(bytes: 40 << 20)
+    /// and regenerating them per test is most of this class's wall time.
+    private static let noise = makeNoise(bytes: 17 << 20)
 
     /// Anything that isn't a committed file — a stranded `.partial`, an orphan
     /// chunk sidecar.
@@ -340,24 +598,32 @@ final class HuggingFaceStubProtocol: URLProtocol {
     private static var throttle = false
     private static var shardChunkFailuresLeft = 0
     private static var recorded: [Recorded] = []
+    private static var onFirstData: (@Sendable () -> Void)?
+    private static var generation: UInt64 = 0
+    private static let streamQueue = DispatchQueue(label: "hf.stub.stream", qos: .userInitiated)
 
     static func serve(repo: String, files: [(String, Data)], throttle: Bool = false,
-                      failFirstNShardChunks: Int = 0) {
+                      failFirstNShardChunks: Int = 0,
+                      onFirstData: (@Sendable () -> Void)? = nil) {
         lock.lock(); defer { lock.unlock() }
+        self.generation &+= 1
         self.repos = repo.isEmpty ? [:] : [repo: files]
         self.throttle = throttle
         self.shardChunkFailuresLeft = failFirstNShardChunks
         self.recorded = []
+        self.onFirstData = onFirstData
     }
 
     /// Several repos at once — for a download that pulls a companion (a Gemma 4
     /// model and its assistant drafter).
     static func serve(repos: [String: [(String, Data)]]) {
         lock.lock(); defer { lock.unlock() }
+        self.generation &+= 1
         self.repos = repos
         self.throttle = false
         self.shardChunkFailuresLeft = 0
         self.recorded = []
+        self.onFirstData = nil
     }
 
     static func reset() { serve(repo: "", files: []) }
@@ -375,8 +641,12 @@ final class HuggingFaceStubProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "huggingface.co" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
+    private let stopLock = NSLock()
     private var stopped = false
-    override func stopLoading() { stopped = true }
+    private var isStopped: Bool { stopLock.withLock { stopped } }
+    override func stopLoading() {
+        stopLock.withLock { stopped = true }
+    }
 
     override func startLoading() {
         guard let url = request.url else { return }
@@ -386,6 +656,7 @@ final class HuggingFaceStubProtocol: URLProtocol {
         Self.recorded.append(Recorded(path: path, range: range))
         let repos = Self.repos
         let throttle = Self.throttle
+        let gen = Self.generation
         Self.lock.unlock()
 
         if path.hasPrefix("/api/models/") {
@@ -434,27 +705,59 @@ final class HuggingFaceStubProtocol: URLProtocol {
             headers["Content-Range"] = "bytes \(start)-\(end)/\(body.count)"
         }
         headers["Content-Length"] = "\(slice.count)"
-        send(status: status, body: slice, headers: headers, throttle: throttle)
+        send(status: status, body: slice, headers: headers, throttle: throttle, generation: gen)
     }
 
     private func send(status: Int, body: Data, headers: [String: String],
-                      bodyless: Bool = false, throttle: Bool = false) {
+                      bodyless: Bool = false, throttle: Bool = false, generation: UInt64 = 0) {
         guard let url = request.url,
               let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
                                              headerFields: headers) else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        if !bodyless {
+        if bodyless || body.isEmpty {
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        let notifyOnData = url.path.contains("/resolve/")
+        if !throttle {
             var i = 0
             let step = 64 << 10
             while i < body.count {
-                if stopped { return }
+                if isStopped { return }
                 let j = min(i + step, body.count)
                 client?.urlProtocol(self, didLoad: body.subdata(in: i..<j))
+                if notifyOnData { fireFirstDataIfMatching(generation: generation) }
                 i = j
-                if throttle { Thread.sleep(forTimeInterval: 0.02) }
             }
+            client?.urlProtocolDidFinishLoading(self)
+            return
         }
-        client?.urlProtocolDidFinishLoading(self)
+        deliverThrottledChunk(body: body, offset: 0, notifyOnData: notifyOnData, generation: generation)
+    }
+
+    private func deliverThrottledChunk(body: Data, offset: Int, notifyOnData: Bool, generation: UInt64) {
+        if isStopped { return }
+        let step = 64 << 10
+        let next = min(offset + step, body.count)
+        client?.urlProtocol(self, didLoad: body.subdata(in: offset..<next))
+        if notifyOnData { fireFirstDataIfMatching(generation: generation) }
+        if next >= body.count {
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        Self.streamQueue.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            self?.deliverThrottledChunk(body: body, offset: next, notifyOnData: notifyOnData, generation: generation)
+        }
+    }
+
+    private func fireFirstDataIfMatching(generation: UInt64) {
+        let cb: (@Sendable () -> Void)? = Self.lock.withLock {
+            guard Self.generation == generation else { return nil }
+            let f = Self.onFirstData
+            Self.onFirstData = nil
+            return f
+        }
+        cb?()
     }
 
     private static func parseRange(_ header: String, size: Int) -> (Int, Int)? {

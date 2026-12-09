@@ -5,6 +5,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
 const gen_mod = @import("../../host/media_jobs/gen.zig");
+const repro = @import("repro.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const restore_dump = @import("cache/restore_dump.zig");
@@ -99,14 +100,15 @@ fn restoreModuleMatch(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Mo
     return if (restored) match.n else 0;
 }
 
-const ModuleImportProbe = struct {
+pub const ModuleImportProbe = struct {
     sch: *Scheduler,
     cfg: *const model_mod.ModelConfig,
     peak: u64,
+    body_bytes: u64 = 0,
 
-    fn fits(ctx: ?*anyopaque) bool {
+    pub fn fits(ctx: ?*anyopaque) bool {
         const self: *@This() = @ptrCast(@alignCast(ctx.?));
-        const staged = @import("cache/budget.zig").stagedHostBytes(self.sch);
+        const staged = @import("cache/budget.zig").stagedHostBytes(self.sch) -| self.body_bytes;
         return self.peak <= @import("admission/prefill_chunk.zig").prefillHeadroomNow(self.cfg, staged);
     }
 };
@@ -137,7 +139,7 @@ fn restoreDiskModule(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Mod
 
 /// A matching inventory uses the planner's full peak; a mismatching one must be rejected
 /// before destination allocation. Bound its loader overlap, maps and header/name copies too.
-fn moduleImportPeak(planned: u64, inventory: []const kv_disk_cache.module_record.Tensor) !u64 {
+pub fn moduleImportPeak(planned: u64, inventory: []const kv_disk_cache.module_record.Tensor) !u64 {
     var loaded: u64 = 0;
     for (inventory) |tensor| loaded = try std.math.add(u64, loaded, tensor.bytes);
     const host = try std.math.add(u64, 4 * kv_disk_cache.module_record.MAX_ENVELOPE_BYTES, try std.math.mul(u64, inventory.len, 4096));
@@ -224,6 +226,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     slot.ctx.mrope_delta = slot.mrope_delta;
     slot.ctx.capture_hidden = null;
     slot.ctx.kv_attn_fused = slot.kv_attn_fused;
+    slot.ctx.kv_attn_verify_fused = slot.kv_attn_verify_fused;
     if (slot.model.transformer) |xfm| try xfm.ssmGroupRelease(&slot.ctx);
 
     // deepseek_v4: PLD/drafter/qwen-MTP verify passes through forwardWith
@@ -262,6 +265,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const use_mtp = wiring.use_mtp;
     const use_drafter = wiring.use_drafter;
     const use_dflash = wiring.use_dflash;
+    // Resident MTP head for lazy fallback inside DFlashPol when both are loaded.
+    // Gated on M5 NAX (measured silicon) so non-NAX default behaviour stays unchanged;
+    // no MTP prefill runs up front (mtp_cache initializes lazily only if DFlash falls back).
+    const dflash_policy_on = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?);
+    const dflash_mtp_standby = dflash_policy_on and transformer_mod.verifyQmmNaxAvailable() and slot.dflash != null and slot.mtp != null and slot.dflash.?.lilicorr == null and slot.dflash.?.markov == null;
     const use_pld = wiring.use_pld;
     const dsv4_spec_intent = wiring.native_intent;
     log.debug("[spec-wiring] mtp={} dflash={} drafter={} pld={} (slot: drafter_flag={} dflash_handle={} drafter_handle={})\n", .{
@@ -554,6 +562,16 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // out of prefill_ns below (the decoding slots got the time).
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
+    // What this request's numerics read, and where live memory or another request moved its width off the pin.
+    if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
+        .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
+        .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
+        .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
+        .repeats = slot.sampling.repeats(),
+        .seed = slot.sampling.seed,
+        .spec = if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
+        .solo_rounds = @import("batching/verdict.zig").slotSingleFlight(sch.no_batched_decode, slot),
+    });
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
     var width_ctx = ChunkWidthCtx{
         .sch = sch,
@@ -588,6 +606,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.eos_token_ids,
         .{
             .pld_enabled = use_pld,
+            .recall_loopback = slot.recall_loopback,
             .drafter_enabled = use_drafter,
             .drafter = if (use_drafter) slot.drafter else null,
             .drafter_block_size = slot.drafter_block_size,
@@ -606,7 +625,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .mtp_enabled = use_mtp or dsv4_spec_intent,
             .mtp_acceptance = slot.model.config.?.mtpAcceptance(generate_mod.mtp_acceptance_default),
             .mtp_greedy_tail = generate_mod.mtpGreedyTailFor(slot.model.config.?.mtp_greedy_tail_override),
-            .mtp = if (use_mtp) slot.mtp else null,
+            .mtp = if (use_mtp or dflash_mtp_standby) slot.mtp else null,
             // The model's head before this request's opt-out (`entry.mtp` already ANDs `--no-mtp`).
             .model_has_mtp = slot.mtp != null,
             .mtp_depth = slot.mtp_depth,
@@ -645,6 +664,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .prefill_progress = if (publish_progress) &sch.inflight_prefill_tokens else null,
             .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
+            .prefill_rows = @import("batched/prefill_rows.zig").forSlot(slot),
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }
             else

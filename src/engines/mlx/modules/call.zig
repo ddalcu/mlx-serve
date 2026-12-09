@@ -17,9 +17,7 @@ pub const fns = struct {
     pub const dsv41_vision_deinit = Dsv41Vision.deinit;
     // the Thunderbolt cluster's worker (`mlx-serve dist-worker`): whole models served for rank 0
     pub const cluster_worker = @import("../cluster/distributed.zig").cmdWorker;
-    // Sushi packs' EXL3 routed experts
-    pub const exl3_routed = @import("../../../sdk/quant/exl3/format.zig").routed;
-    // qwen4_exp's MTP head and grouped verify on the plugin's trunk
+    // qwen4_exp's MTP head, grouped verify and batched prefill on the plugin's trunk
     pub const qwen4_mtp_forward = Trunk.qwen4MtpForward;
     pub const qwen4_mtp_forward_placed = Trunk.qwen4MtpForwardPlaced;
     pub const qwen4_mtp_forward_batched = Trunk.qwen4MtpForwardBatched;
@@ -29,6 +27,7 @@ pub const fns = struct {
     pub const qwen4_draft_shortlists_batched = Trunk.qwen4DraftShortlistsBatched;
     pub const qwen4_build_draft_rerank = Trunk.qwen4BuildDraftRerank;
     pub const qwen4_row_axis_verify = Trunk.forwardRowAxisVerify;
+    pub const qwen4_prefill_rows = Trunk.forwardQwen4PrefillRows;
     pub const qwen4_warmup_spec_verify = Trunk.warmupSpecVerify;
 };
 

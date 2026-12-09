@@ -8,9 +8,18 @@ const BARE_THINK_OPENER = @import("muse.zig").BARE_THINK_OPENER;
 const INKLING_THINKING_TAG = @import("inkling.zig").INKLING_THINKING_TAG;
 const splitThinkBlock = @import("split.zig").splitThinkBlock;
 const nextThinkOpen = @import("split.zig").nextThinkOpen;
+const INKLING_MODEL_TAG = @import("inkling.zig").INKLING_MODEL_TAG;
+const INKLING_TEXT_TAG = @import("inkling.zig").INKLING_TEXT_TAG;
+const INKLING_END_TAG = @import("inkling.zig").INKLING_END_TAG;
 
-/// The FIRST unclosed think/thought opener: the earliest `<|channel>thought`
-/// or `<think>` in `text` with no matching close tag anywhere after it.
+pub const CTRL_THINK_OPEN = "<ctrl1>";
+pub const CTRL_THINK_CLOSE = "<ctrl2>";
+pub const CTRL_TOOL_OPEN = "<ctrl3>";
+pub const CTRL_TOOL_CLOSE = "<ctrl4>";
+pub const CTRL_TURN_END = "<ctrl100>";
+
+/// The FIRST unclosed think/thought opener: the earliest `<|channel>thought`,
+/// `<think>`, or `<ctrl1>` in `text` with no matching close tag anywhere after it.
 /// Gemma 4 opens a NEW thought channel at the very end of a prose turn (its
 /// channel-thought tail behavior) — and sometimes SEVERAL in a row, none of
 /// them closed (seen live from the 26B GGUF via pi). Everything from the
@@ -24,12 +33,17 @@ const TrailingThinkOpen = struct { pos: usize, after: usize };
 pub fn lastUnclosedThinkOpen(text: []const u8) ?TrailingThinkOpen {
     var from: usize = 0;
     while (nextThinkOpen(text, from)) |o| {
-        const close = if (o.is_think_style)
-            indexOfThinkCloseTag(text, o.after)
-        else if (std.mem.indexOfPos(u8, text, o.after, "<channel|>")) |p|
-            TagAt{ .pos = p, .len = "<channel|>".len }
-        else
-            null;
+        const close: ?TagAt = switch (o.style) {
+            .think => indexOfThinkCloseTag(text, o.after),
+            .channel => if (std.mem.indexOfPos(u8, text, o.after, "<channel|>")) |p|
+                TagAt{ .pos = p, .len = "<channel|>".len }
+            else
+                null,
+            .ctrl => if (std.mem.indexOfPos(u8, text, o.after, CTRL_THINK_CLOSE)) |p|
+                TagAt{ .pos = p, .len = CTRL_THINK_CLOSE.len }
+            else
+                null,
+        };
         if (close) |c| {
             // This block IS closed — keep scanning past its close.
             from = c.pos + c.len;
@@ -87,31 +101,55 @@ pub fn isPartialSuffixedTag(text: []const u8, comptime base: []const u8) bool {
 }
 
 pub fn thinkOpenTagLenAt(text: []const u8) ?usize {
-    return suffixedTagLenAt(text, "<think");
+    if (suffixedTagLenAt(text, "<think")) |l| return l;
+    if (std.mem.startsWith(u8, text, CTRL_THINK_OPEN)) return CTRL_THINK_OPEN.len;
+    return null;
 }
 
 pub fn thinkCloseTagLenAt(text: []const u8) ?usize {
-    return suffixedTagLenAt(text, "</think");
+    if (suffixedTagLenAt(text, "</think")) |l| return l;
+    if (std.mem.startsWith(u8, text, CTRL_THINK_CLOSE)) return CTRL_THINK_CLOSE.len;
+    return null;
 }
 
 pub fn indexOfThinkOpenTag(text: []const u8, from: usize) ?TagAt {
+    var best: ?TagAt = null;
     var i = from;
     while (std.mem.indexOfPos(u8, text, i, "<think")) |p| {
-        if (thinkOpenTagLenAt(text[p..])) |l| return .{ .pos = p, .len = l };
+        if (suffixedTagLenAt(text[p..], "<think")) |l| {
+            best = .{ .pos = p, .len = l };
+            break;
+        }
         i = p + "<think".len;
     }
-    return null;
+    if (std.mem.indexOfPos(u8, text, from, CTRL_THINK_OPEN)) |p| {
+        if (best == null or p < best.?.pos) best = .{ .pos = p, .len = CTRL_THINK_OPEN.len };
+    }
+    return best;
 }
 
 pub fn indexOfThinkCloseTag(text: []const u8, from: usize) ?TagAt {
+    var best: ?TagAt = null;
     var i = from;
     while (std.mem.indexOfPos(u8, text, i, "</think")) |p| {
-        if (thinkCloseTagLenAt(text[p..])) |l| {
-            if (!thinkCloseIsToolCallPayload(text, p)) return .{ .pos = p, .len = l };
+        if (suffixedTagLenAt(text[p..], "</think")) |l| {
+            if (!thinkCloseIsToolCallPayload(text, p)) {
+                best = .{ .pos = p, .len = l };
+                break;
+            }
         }
         i = p + "</think".len;
     }
-    return null;
+    var j = from;
+    while (std.mem.indexOfPos(u8, text, j, CTRL_THINK_CLOSE)) |p| {
+        if (best != null and p >= best.?.pos) break;
+        if (!thinkCloseIsToolCallPayload(text, p)) {
+            best = .{ .pos = p, .len = CTRL_THINK_CLOSE.len };
+            break;
+        }
+        j = p + CTRL_THINK_CLOSE.len;
+    }
+    return best;
 }
 
 pub fn indexOfChannelCloseTag(text: []const u8, from: usize) ?usize {
@@ -142,31 +180,34 @@ pub fn indexOfChannelCloseTag(text: []const u8, from: usize) ?usize {
 fn thinkCloseIsToolCallPayload(text: []const u8, pos: usize) bool {
     // `streamThinkGate2` calls the close scan once per TOKEN on a growing
     // buffer, so the common case — text with no tool markup at all — must cost
-    // one substring scan, not a walk per opener spelling. Both spellings share
-    // this needle.
-    if (std.mem.indexOf(u8, text[0..pos], "tool_call") == null) return false;
-    // Nearest `<tool_call`-family opener before `pos`. Only this family is
-    // considered: it is the one whose bodies carry free-form argument text.
-    var open: ?usize = null;
-    for ([_][]const u8{ "<tool_call", "<|tool_call" }) |m| {
-        var i: usize = 0;
-        while (std.mem.indexOfPos(u8, text, i, m)) |p| {
-            if (p >= pos) break;
-            if (open == null or p > open.?) open = p;
-            i = p + 1;
+    // cheap substring checks, not a walk per opener spelling.
+    if (std.mem.indexOf(u8, text[0..pos], "tool_call") != null) {
+        var open: ?usize = null;
+        for ([_][]const u8{ "<tool_call", "<|tool_call" }) |m| {
+            var i: usize = 0;
+            while (std.mem.indexOfPos(u8, text, i, m)) |p| {
+                if (p >= pos) break;
+                if (open == null or p > open.?) open = p;
+                i = p + 1;
+            }
+        }
+        if (open) |o| {
+            if (std.mem.indexOfPos(u8, text, o, "</tool_call")) |c| {
+                if (c >= pos) return true;
+            }
         }
     }
-    const o = open orelse return false;
-    if (std.mem.indexOfPos(u8, text, o, "</tool_call")) |c| {
-        if (c < pos) return false; // that call already closed — a real block close
-        return true;
+    if (std.mem.lastIndexOf(u8, text[0..pos], CTRL_TOOL_OPEN)) |o| {
+        if (std.mem.indexOfPos(u8, text, o + CTRL_TOOL_OPEN.len, CTRL_TOOL_CLOSE)) |c| {
+            if (c >= pos) return true;
+        }
     }
-    return false; // never closes — treat as leaked markup, not payload
+    return false;
 }
 
 /// Length of the trailing bytes of `buf` that could still GROW into a think
-/// close tag with more streamed bytes — either family: `</think>`, the
-/// Hy3-suffixed `</think:opensource>`, or Gemma's `<channel|>`. Streaming
+/// close tag with more streamed bytes — `</think>`, the Hy3-suffixed
+/// `</think:opensource>`, Gemma's `<channel|>`, or `<ctrl2>`. Streaming
 /// reasoning flushes must hold this suffix back: flushing half a close tag
 /// splits it across the flush boundary, so the retained remainder never
 /// matches and the stream stays "inside thinking" forever (tag bytes leak
@@ -181,6 +222,7 @@ pub fn partialThinkCloseSuffixLen(buf: []const u8) usize {
         const tail = buf[i..];
         if (isPartialSuffixedTag(tail, "</think")) return tail.len;
         if (tail.len < "<channel|>".len and std.mem.startsWith(u8, "<channel|>", tail)) return tail.len;
+        if (tail.len < CTRL_THINK_CLOSE.len and std.mem.startsWith(u8, CTRL_THINK_CLOSE, tail)) return tail.len;
     }
     return 0;
 }
@@ -219,6 +261,10 @@ pub fn trimTrailingThinkClosers(content: []const u8) []const u8 {
             s = t[0 .. t.len - "<channel|>".len];
         } else if (std.mem.endsWith(u8, t, "<tool_call|>")) {
             s = t[0 .. t.len - "<tool_call|>".len];
+        } else if (std.mem.endsWith(u8, t, CTRL_TURN_END)) {
+            s = t[0 .. t.len - CTRL_TURN_END.len];
+        } else if (std.mem.endsWith(u8, t, CTRL_TOOL_CLOSE)) {
+            s = t[0 .. t.len - CTRL_TOOL_CLOSE.len];
         } else if (endsWithThinkCloseTag(t)) |l| {
             s = t[0 .. t.len - l];
         } else {
@@ -242,12 +288,14 @@ pub const ThinkSplit = struct {
     content: []const u8,
 };
 
-/// A think block the MODEL opens when the template did not: a bare `<think>` token, Inkling's
-/// `<|content_thinking|>`, or Gemma 4's TWO tokens, the `<|channel>` marker (dropped from visible
-/// deltas) then the word `thought`. `channel_armed` = the previous delta was that marker and
-/// nothing visible has been emitted. Returns the opener to seed `think_buf` with.
+/// A think block the MODEL opens when the template did not: a bare `<think>` token, `<ctrl1>`,
+/// Inkling's `<|content_thinking|>`, or Gemma 4's TWO tokens, the `<|channel>` marker (dropped
+/// from visible deltas) then the word `thought`. `channel_armed` = the previous delta was that
+/// marker and nothing visible has been emitted. Returns the opener to seed `think_buf` with.
 pub fn modelThinkOpener(channel_armed: bool, token_text: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, std.mem.trimEnd(u8, token_text, "\n"), "<think>")) return "<think>";
+    const trimmed = std.mem.trimEnd(u8, token_text, "\n");
+    if (std.mem.eql(u8, trimmed, "<think>")) return "<think>";
+    if (std.mem.eql(u8, trimmed, CTRL_THINK_OPEN)) return CTRL_THINK_OPEN;
     if (std.mem.eql(u8, token_text, INKLING_THINKING_TAG)) return INKLING_THINKING_TAG;
     if (channel_armed and std.mem.eql(u8, token_text, "thought")) return "<|channel>thought";
     return null;
@@ -290,6 +338,7 @@ pub fn promptTailOpensBareThink(tail: []const u8) bool {
 pub const ThinkTailClass = union(enum) {
     bare,
     suffixed: []const u8,
+    ctrl,
     none,
 };
 
@@ -298,6 +347,7 @@ pub fn promptThinkTailClass(tail: []const u8) ThinkTailClass {
     if (endsWithThinkOpenTag(trimmed_tail)) |l| {
         const tag = trimmed_tail[trimmed_tail.len - l ..];
         if (std.mem.eql(u8, tag, BARE_THINK_OPENER)) return .bare;
+        if (std.mem.eql(u8, tag, CTRL_THINK_OPEN)) return .ctrl;
         return .{ .suffixed = tag["<think:".len .. tag.len - 1] };
     }
     return .none;
@@ -311,6 +361,8 @@ pub fn promptThinkTailClass(tail: []const u8) ThinkTailClass {
 ///     the header (` to=user<|message|>`, byte-exactly what the template
 ///     renders for history content turns) makes `to=self` unreachable. Never
 ///     with tools — a tool call is a `to=<fn>` header.
+///   • Inkling: effort 0 is only a hint, so commit `<|message_model|><|content_text|>`. Never
+///     with tools — a tool call is a `<|message_model|>NAME` message.
 ///   • Unconditional think opener (LFM2.5 class): close the block the
 ///     template opened. Thinking-off Qwen-style renders end CLOSED and never
 ///     match; no tools gate — tool calls ride outside the think block.
@@ -340,12 +392,19 @@ pub fn contentChannelTail(tpl: []const u8, rendered: []const u8, allow_channel_c
     {
         return " to=user<|message|>";
     }
+    // Inkling: commit the model's text message, byte-exactly as the template renders a history
+    // answer. Inkling Small's template ends at `<|message_model|>`, Inkling 2's after the last turn.
+    if (allow_channel_commit and std.mem.indexOf(u8, tpl, "Thinking effort level") != null) {
+        if (std.mem.endsWith(u8, rendered, INKLING_MODEL_TAG)) return INKLING_TEXT_TAG;
+        if (std.mem.endsWith(u8, rendered, INKLING_END_TAG)) return INKLING_MODEL_TAG ++ INKLING_TEXT_TAG;
+    }
     const tail = std.mem.trimEnd(u8, rendered[rendered.len -| 64 ..], "\n\r\t ");
     if (k2ThinkOpenerAt(tail)) |opener| {
         inline for (k2_think_openers) |o| {
             if (std.mem.eql(u8, opener, o)) return "</" ++ o[1..];
         }
     }
+    if (std.mem.endsWith(u8, tail, CTRL_THINK_OPEN)) return CTRL_THINK_CLOSE;
     if (promptTailOpensThink(tail)) return "</think>";
     return "";
 }

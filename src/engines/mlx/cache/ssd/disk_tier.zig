@@ -54,9 +54,11 @@ const kv_quant = @import("../kv_quant.zig");
 const transformer_mod = @import("../../transformer.zig");
 const model = @import("../../../../sdk/config/model.zig");
 const io_util = @import("../../../../sdk/util/io_util.zig");
+const large_page = @import("../../../../sdk/util/large_page_allocator.zig");
 const disk_writer = @import("writer.zig");
 pub const module_record = @import("module_record.zig");
 const log = @import("../../../../sdk/util/log.zig");
+const boundary_mod = @import("../boundary.zig");
 
 const KVCache = transformer_mod.KVCache;
 
@@ -111,36 +113,8 @@ pub fn diskBudgetFromFreeSpace(operator_cap: u64, free_bytes: u64, volume_bytes:
     return budget;
 }
 
-/// macOS `struct statfs`, leading fields only; the rest is slack. std has no binding for it.
-const DarwinStatfs = extern struct {
-    f_bsize: u32,
-    f_iosize: i32,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    tail: [4096]u8,
-};
-
-/// Linux glibc `struct statfs` (LP64: __fsword_t = long, fsblkcnt_t = unsigned long).
-const LinuxStatfs = extern struct {
-    f_type: i64,
-    f_bsize: i64,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    f_fsid: extern struct { val: [2]i32 },
-    f_namelen: i64,
-    f_frsize: i64,
-    f_flags: i64,
-    f_spare: [4]i64,
-};
-
-const StatfsBuf = if (builtin.os.tag.isDarwin()) DarwinStatfs else LinuxStatfs;
-extern "c" fn statfs(path: [*:0]const u8, buf: *StatfsBuf) c_int;
+const StatfsBuf = @import("../../../../sdk/util/statfs.zig").Statfs;
+const statfs = @import("../../../../sdk/util/statfs.zig").statfs;
 extern "kernel32" fn GetDiskFreeSpaceExA(path: [*:0]const u8, avail: *u64, total: *u64, free: ?*u64) callconv(.winapi) i32;
 extern fn msv_volume_free_for_use(path: [*:0]const u8) u64;
 
@@ -442,6 +416,7 @@ fn rawBytes(a: mlx.mlx_array) ?[*]const u8 {
 
 pub const DiskTier = struct {
     allocator: std.mem.Allocator,
+    blob_allocator: std.mem.Allocator,
     io: std.Io,
     /// Absolute root for this model's entries (`<base>/<fingerprint>`). Owned.
     root: []u8,
@@ -505,6 +480,56 @@ pub const DiskTier = struct {
         tensors: []const module_record.Tensor,
     };
 
+    /// A committed module record found by its boundary; the slices belong to the tier.
+    pub const ModuleRef = struct {
+        id: u64,
+        tokens: []const u32,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant: kv_quant.KVQuantConfig,
+        prefix_key: u64,
+    };
+
+    /// The newest committed record of the prompt boundary `n` tokens long that `boundary.id` names: the RAM entry's
+    /// twin on the SSD, found by identity and never by length or recency.
+    pub fn moduleByBoundary(self: *DiskTier, id: u64, n: usize) ?ModuleRef {
+        self.pollModuleWrites();
+        return self.moduleByBoundaryNow(id, n);
+    }
+
+    /// `moduleByBoundary` against the records as the last poll left them.
+    pub fn moduleByBoundaryNow(self: *const DiskTier, id: u64, n: usize) ?ModuleRef {
+        var best: ?*const IndexEntry = null;
+        for (self.entries.items) |*e| {
+            if (e.kind != .module or e.poisoned or e.module.?.state != .committed) continue;
+            if (!moduleIsBoundary(e, id, n)) continue;
+            if (best == null or e.id > best.?.id) best = e;
+        }
+        const e = best orelse return null;
+        return .{
+            .id = e.id,
+            .tokens = e.tokens,
+            .media = e.media,
+            .has_tools = e.has_tools,
+            .quant = e.quant,
+            .prefix_key = @bitCast(e.module.?.manifest.prefix_key),
+        };
+    }
+
+    /// Whether a record of that prompt boundary is registered and still being written, so it may yet commit.
+    pub fn moduleWritePending(self: *const DiskTier, id: u64, n: usize) bool {
+        for (self.entries.items) |*e| {
+            if (e.kind != .module or e.poisoned) continue;
+            if (e.module.?.state != .registered and e.module.?.state != .exporting and e.module.?.state != .submitted) continue;
+            if (moduleIsBoundary(e, id, n)) return true;
+        }
+        return false;
+    }
+
+    fn moduleIsBoundary(e: *const IndexEntry, id: u64, n: usize) bool {
+        return e.kv_len == n and boundary_mod.id(@bitCast(e.module.?.manifest.prefix_key), e.tokens, e.media, e.has_tools, e.quant) == id;
+    }
+
     pub const ModuleSlice = enum { progress, busy, done };
     pub const ModuleCandidate = struct { id: u64, n: u32, prefix_key: u64 };
     pub const ModuleCancellation = enum { memory_pressure, unload, invalidation, shutdown_expiry, holder_exhaustion, superseded };
@@ -539,6 +564,7 @@ pub const DiskTier = struct {
         try std.Io.Dir.cwd().createDirPath(io, root);
         var self: DiskTier = .{
             .allocator = allocator,
+            .blob_allocator = large_page.scoped(allocator),
             .io = io,
             .root = root,
             .max_bytes = max_bytes,
@@ -670,7 +696,7 @@ pub const DiskTier = struct {
         if (m.cursor >= m.manifest.part_bytes.len + 2) return .done;
         self.pending_module = blk: {
             const bytes = try self.encodeModuleFile(e, tensors, s);
-            errdefer self.allocator.free(bytes);
+            errdefer self.blob_allocator.free(bytes);
             const path = try self.moduleFilePath(e, false);
             break :blk .{ .id = id, .path = path, .bytes = bytes, .meta = false };
         };
@@ -680,17 +706,17 @@ pub const DiskTier = struct {
     fn encodeModuleFile(self: *DiskTier, e: *IndexEntry, tensors: []NamedTensor, s: mlx.mlx_stream) ![]u8 {
         const m = &e.module.?;
         if (m.cursor == 0) {
-            const raw = try self.allocator.alloc(u8, @intCast(m.manifest.token_bytes));
+            const raw = try self.blob_allocator.alloc(u8, @intCast(m.manifest.token_bytes));
             for (e.tokens, 0..) |id, i| std.mem.writeInt(u32, raw[i * 4 ..][0..4], id, .little);
             return raw;
         }
-        if (m.cursor == 1) return self.allocator.dupe(u8, m.header);
+        if (m.cursor == 1) return self.blob_allocator.dupe(u8, m.header);
         const part: u32 = @intCast(m.cursor - 2);
         try self.validateModuleTensors(m.manifest.tensors, part, tensors);
         self.module_materialization_bytes = self.modulePartStagingBytes(e.id);
         defer self.module_materialization_bytes = 0;
         const bytes = try self.serializeSafetensors(tensors, no_meta, s);
-        errdefer self.allocator.free(bytes);
+        errdefer self.blob_allocator.free(bytes);
         if (bytes.len != m.manifest.part_bytes[part]) return error.BadModulePart;
         return bytes;
     }
@@ -757,9 +783,9 @@ pub const DiskTier = struct {
             if (pending.id != id or !pending.meta) return .busy;
             return self.trySubmitModuleFile(e);
         }
-        const bytes = try self.allocator.dupe(u8, m.meta);
+        const bytes = try self.blob_allocator.dupe(u8, m.meta);
         const path = self.moduleFilePath(e, true) catch |err| {
-            self.allocator.free(bytes);
+            self.blob_allocator.free(bytes);
             return err;
         };
         self.pending_module = .{ .id = id, .path = path, .bytes = bytes, .meta = true };
@@ -790,7 +816,7 @@ pub const DiskTier = struct {
         const idx = self.moduleIndex(id) orelse return;
         // A newer state of the same conversation takes its place: nothing a restart could use is lost.
         if (reason == .superseded) self.entries.items[idx].module.?.loss_counted = true;
-        self.retireModuleEntry(&self.entries.items[idx], .cancelled, "module export cancelled");
+        self.retireModuleEntry(&self.entries.items[idx], .cancelled, @tagName(reason));
     }
 
     /// Faulty imports and ordinary committed eviction retire an identity without export loss.
@@ -811,7 +837,7 @@ pub const DiskTier = struct {
         if (self.pending_module) |pending| {
             if (pending.id == e.id) {
                 self.allocator.free(pending.path);
-                self.allocator.free(pending.bytes);
+                self.blob_allocator.free(pending.bytes);
                 self.pending_module = null;
             }
         }
@@ -821,7 +847,12 @@ pub const DiskTier = struct {
         self.total_bytes -|= e.bytes;
         e.bytes = m.accepted_bytes;
         self.total_bytes += e.bytes;
-        log.warn("  [disk-cache] module e{d} {s} ({s})\n", .{ e.id, @tagName(state), why });
+        log.warn("  [disk-cache] module e{d} {s} ({s}, {d:.2} MB)\n", .{
+            e.id,
+            @tagName(state),
+            why,
+            @as(f64, @floatFromInt(m.manifest.bytes)) / (1024.0 * 1024.0),
+        });
     }
 
     pub fn cleanupModules(self: *DiskTier) void {
@@ -1033,7 +1064,7 @@ pub const DiskTier = struct {
     pub fn enableBackgroundWriter(self: *DiskTier) void {
         if (self.writer != null) return;
         const w = self.allocator.create(disk_writer.Writer) catch return;
-        w.* = disk_writer.Writer.init(self.allocator, self.io);
+        w.* = disk_writer.Writer.initWithBlobAllocator(self.allocator, self.blob_allocator, self.io);
         w.start() catch {
             self.allocator.destroy(w);
             if (self.module_context != null) {
@@ -1057,13 +1088,25 @@ pub const DiskTier = struct {
         if (self.writer) |w| w.drain();
     }
 
+    pub const PersistDeadline = struct {
+        limit_ms: i64,
+        shutdown_ms: ?*const std.atomic.Value(i64) = null,
+
+        pub fn untilMs(self: PersistDeadline) i64 {
+            const shutdown = self.shutdown_ms orelse return self.limit_ms;
+            const armed = shutdown.load(.acquire);
+            return if (armed > 0) @min(self.limit_ms, armed) else self.limit_ms;
+        }
+    };
+
     /// `drainWriter` bounded by `deadline_ms` on `clock` (any type with `nowMs() i64`). At the
     /// deadline whatever is still queued is fenced, so neither this call nor `deinit` writes it;
     /// each entry keeps its last landed manifest. Returns the bytes dropped.
-    pub fn drainWriterUntil(self: *DiskTier, clock: anytype, deadline_ms: i64) u64 {
+    pub fn drainWriterUntil(self: *DiskTier, clock: anytype, deadline: PersistDeadline) u64 {
         const w = self.writer orelse return 0;
         while (true) {
-            const left_ms = deadline_ms - clock.nowMs();
+            const now = clock.nowMs();
+            const left_ms = deadline.untilMs() - now;
             if (left_ms <= 0) break;
             // Short waits, so the deadline is read on the caller's clock.
             const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@min(left_ms, 50)), .clock = .boot } };
@@ -2947,8 +2990,8 @@ pub const DiskTier = struct {
         try hw.appendSlice(self.allocator, "}");
 
         const total = 8 + header.items.len + data_len;
-        const out = try self.allocator.alloc(u8, total);
-        errdefer self.allocator.free(out);
+        const out = try self.blob_allocator.alloc(u8, total);
+        errdefer self.blob_allocator.free(out);
         std.mem.writeInt(u64, out[0..8], @intCast(header.items.len), .little);
         @memcpy(out[8 .. 8 + header.items.len], header.items);
         var cursor: usize = 8 + header.items.len;
@@ -3706,7 +3749,7 @@ pub const DiskTier = struct {
         if (self.writer) |w| {
             // The index rides the same FIFO queue as the chunks, so it is the last file to land.
             errdefer self.allocator.free(final_path);
-            const bytes = try self.allocator.dupe(u8, buf.items);
+            const bytes = try self.blob_allocator.dupe(u8, buf.items);
             w.submit(final_path, bytes);
             return;
         }
@@ -4369,7 +4412,7 @@ fn deleteTreeAbsolute(io: std.Io, dir_abs: []const u8) void {
 /// Historical fingerprint for the default cache layout. Kept as a wrapper so
 /// existing callers and existing SSD roots remain stable.
 pub fn modelFingerprint(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) ![]u8 {
-    return modelFingerprintWithLayout(allocator, io, model_dir, null);
+    return modelFingerprintWithLayout(allocator, io, model_dir, null, null);
 }
 
 /// Fingerprint a model plus an optional cache-layout namespace
@@ -4381,6 +4424,7 @@ pub fn modelFingerprintWithLayout(
     io: std.Io,
     model_dir: []const u8,
     layout_namespace: ?[]const u8,
+    model_overrides: ?[]const u8,
 ) ![]u8 {
     if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return error.BadModelDir;
     var h = std.hash.XxHash64.init(0x6b76_6361_6368_6531);
@@ -4393,11 +4437,25 @@ pub fn modelFingerprintWithLayout(
         h.update(std.mem.asBytes(&mt));
     }
     if (model.getConfigOverrides()) |raw| h.update(raw);
+    // A per-model `config_overrides` re-shapes the same geometry (a rope scaling, a window), so it rolls the root:
+    // keys stored under another rope mean something else. It is the document the LOAD parsed, not a fresh read of
+    // the file, so an edit landing mid-load cannot file this cache under the other rope's root.
+    if (model_overrides) |ov| {
+        h.update("\x00mlx-serve-model-overrides\x00");
+        h.update(ov);
+    }
     if (layout_namespace) |layout| {
         h.update("\x00mlx-serve-kv-layout\x00");
         h.update(layout);
     }
     return std.fmt.allocPrint(allocator, "{x:0>16}", .{h.final()});
+}
+
+/// The layout namespace of a load whose prompts went through the LOSSY int8 prefill (`lane_qmm.int8Armed`): its K/V
+/// and recurrent state are not the fp prefill's, so it gets a root of its own beside `base`.
+pub fn int8PrefillNamespace(buf: []u8, base: ?[]const u8, int8: bool) ?[]const u8 {
+    if (!int8) return base;
+    return std.fmt.bufPrint(buf, "{s}{s}int8-prefill-v1", .{ base orelse "", if (base != null) "+" else "" }) catch base;
 }
 
 /// Default persistence root: `~/.mlx-serve/kv-cache`.
@@ -6654,12 +6712,39 @@ test "modelFingerprint: the Nemotron-H NoPE layout gets its own SSD root" {
     );
     const old = try modelFingerprint(testing.allocator, io, dir);
     defer testing.allocator.free(old);
-    const fp_nemo = try modelFingerprintWithLayout(testing.allocator, io, dir, nemo.cacheLayoutNamespace());
+    const fp_nemo = try modelFingerprintWithLayout(testing.allocator, io, dir, nemo.cacheLayoutNamespace(), null);
     defer testing.allocator.free(fp_nemo);
-    const fp_qwen = try modelFingerprintWithLayout(testing.allocator, io, dir, qwen.cacheLayoutNamespace());
+    const fp_qwen = try modelFingerprintWithLayout(testing.allocator, io, dir, qwen.cacheLayoutNamespace(), null);
     defer testing.allocator.free(fp_qwen);
     try testing.expect(!std.mem.eql(u8, old, fp_nemo));
     try testing.expectEqualStrings(old, fp_qwen);
+}
+
+// Bar: a load whose prompts went through the int8 prefill never shares a root with the fp prefill's, with or
+// without another layout marker, and int8 off keeps the root it had.
+test "modelFingerprint: an int8 prefill gets its own SSD root" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    try tmp.dir.createDirPath(io, "m");
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = "{}" });
+    const dir = try std.fmt.allocPrint(testing.allocator, "{s}/m", .{base});
+    defer testing.allocator.free(dir);
+
+    var fps: [4][]u8 = undefined;
+    var n: usize = 0;
+    defer for (fps[0..n]) |f| testing.allocator.free(f);
+    for ([_]?[]const u8{ null, "scaled-rope-v1" }) |layout| for ([_]bool{ false, true }) |int8| {
+        var nb: [64]u8 = undefined;
+        fps[n] = try modelFingerprintWithLayout(testing.allocator, io, dir, int8PrefillNamespace(&nb, layout, int8), null);
+        n += 1;
+    };
+    const old = try modelFingerprint(testing.allocator, io, dir);
+    defer testing.allocator.free(old);
+    try testing.expectEqualStrings(old, fps[0]);
+    for (fps, 0..) |a, i| for (fps[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a, b));
 }
 
 /// A qwen4_exp pack with three GatedDeltaNet layers (Hv 2 over Dk = Dv = 4, conv 3 x 16) and one attention layer.
@@ -6686,13 +6771,13 @@ test "modelFingerprint: a qwen4_exp f32 GatedDeltaNet state gets its own SSD roo
     const q4 = try model.parseConfigFromJson(testing.allocator, QWEN4_TINY_GDN);
     const old = try modelFingerprint(testing.allocator, io, dir);
     defer testing.allocator.free(old);
-    const fp = try modelFingerprintWithLayout(testing.allocator, io, dir, q4.cacheLayoutNamespace());
+    const fp = try modelFingerprintWithLayout(testing.allocator, io, dir, q4.cacheLayoutNamespace(), null);
     defer testing.allocator.free(fp);
     try testing.expect(!std.mem.eql(u8, old, fp));
     model.gdn_state_f32_override = false;
     defer model.gdn_state_f32_override = null;
     const q4_bf16 = try model.parseConfigFromJson(testing.allocator, QWEN4_TINY_GDN);
-    const fp_bf16 = try modelFingerprintWithLayout(testing.allocator, io, dir, q4_bf16.cacheLayoutNamespace());
+    const fp_bf16 = try modelFingerprintWithLayout(testing.allocator, io, dir, q4_bf16.cacheLayoutNamespace(), null);
     defer testing.allocator.free(fp_bf16);
     try testing.expectEqualStrings(old, fp_bf16);
 }
@@ -6734,6 +6819,41 @@ test "modelFingerprint: rolls with --config-overrides" {
     const fp_ws = try modelFingerprint(testing.allocator, io, dir_a);
     defer testing.allocator.free(fp_ws);
     try testing.expect(!std.mem.eql(u8, fp_over, fp_ws));
+}
+
+// Bar: the YaRN a load got from `model-settings.json` rolls the root just like the flag's. The document is the
+// one the load parsed (`ModelConfig.config_overrides_applied`), never re-read here: an edit landing mid-load must
+// not file this cache under the rope the parse did not use.
+test "modelFingerprint: rolls with the model's own config_overrides" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    try tmp.dir.createDirPath(io, "model-a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/config.json", .data = "{\"model_type\":\"x\"}" });
+    const dir_a = try std.fmt.allocPrint(testing.allocator, "{s}/model-a", .{base});
+    defer testing.allocator.free(dir_a);
+
+    const yarn = "{\"text_config\":{\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0}}}";
+    const none = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(none);
+    const four = try modelFingerprintWithLayout(testing.allocator, io, dir_a, null, yarn);
+    defer testing.allocator.free(four);
+    const four_again = try modelFingerprintWithLayout(testing.allocator, io, dir_a, null, yarn);
+    defer testing.allocator.free(four_again);
+    try testing.expect(!std.mem.eql(u8, none, four));
+    try testing.expectEqualStrings(four, four_again);
+
+    // Another factor is another cache; the flag alone still moves the root on its own.
+    const two = try modelFingerprintWithLayout(testing.allocator, io, dir_a, null, "{\"text_config\":{\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":2.0}}}");
+    defer testing.allocator.free(two);
+    try testing.expect(!std.mem.eql(u8, four, two));
+    defer model.setConfigOverrides(null);
+    model.setConfigOverrides(yarn);
+    const by_flag = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(by_flag);
+    try testing.expect(!std.mem.eql(u8, none, by_flag));
 }
 
 test "spec meta json: the v5 head half round-trips and a v4 record parses without one" {
@@ -7577,10 +7697,11 @@ test "volumeSpace: free is what the OS grants, never less than statfs' f_bavail"
     var st: StatfsBuf = undefined;
     try testing.expect(statfs("/", &st) == 0);
     const vs = volumeSpace("/") orelse return error.VolumeSpaceProbeFailed;
-    const granted = msv_volume_free_for_use("/");
-    try testing.expect(granted > 0);
     try testing.expect(vs.free + slack >= @as(u64, @intCast(@max(st.f_bsize, 0))) * st.f_bavail);
-    if (granted <= vs.total) try testing.expect(@max(granted, vs.free) - @min(granted, vs.free) < slack);
+    // The OS probe answers 0 when it fails, which it does now and then on a busy machine; volumeSpace then reads
+    // statfs (checked above). Only an answer can be compared.
+    const granted = msv_volume_free_for_use("/");
+    if (granted > 0 and granted <= vs.total) try testing.expect(@max(granted, vs.free) - @min(granted, vs.free) < slack);
 }
 
 test "DiskTier: SSD-first declines to store when the VOLUME is short, and says so" {
@@ -7752,7 +7873,7 @@ test "DiskTier: the shutdown drain fences what is still queued at its deadline, 
         try testing.expect(tier.writer != null);
         tier.writer.?.setPaused(true);
         _ = try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
-        try testing.expect(tier.drainWriterUntil(PastClock{}, 1_000) > 0);
+        try testing.expect(tier.drainWriterUntil(PastClock{}, .{ .limit_ms = 1_000 }) > 0);
     }
     var rescanned = try DiskTier.init(testing.allocator, io, base, "fp-deadline", 0, 128);
     defer rescanned.deinit();

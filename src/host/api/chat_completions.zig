@@ -24,6 +24,7 @@ const http_server = @import("../http/server.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
 const spec_gate_threshold = @import("request_options.zig").spec_gate_threshold;
+const recallGateExempts = @import("request_options.zig").recallGateExempts;
 const parseKvAttnExplicit = @import("request_options.zig").parseKvAttnExplicit;
 const resolveSampling = @import("sampling.zig").resolveSampling;
 const parseLogitBias = @import("sampling.zig").parseLogitBias;
@@ -52,6 +53,7 @@ const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinis
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const finishDetailsField = @import("../chat/tools/pipeline.zig").finishDetailsField;
 const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const toolParseText = @import("../chat/tools/pipeline.zig").toolParseText;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const logStreamError = @import("../http/errors.zig").logStreamError;
 const sendGenerationError = @import("../http/errors.zig").sendGenerationError;
@@ -90,6 +92,7 @@ const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const cachedFormatChat = @import("format.zig").cachedFormatChat;
 const speech_stream = @import("speech_stream.zig");
 const speech_api = @import("speech.zig");
+const cache_transfer = @import("cache_transfer.zig");
 const formatChatUsage = @import("format.zig").formatChatUsage;
 const formatChatUsageWithReasoning = @import("format.zig").formatChatUsageWithReasoning;
 const formatTimingsObject = @import("format.zig").formatTimingsObject;
@@ -118,11 +121,19 @@ const emitResponsesReasoningDelta = @import("responses/envelope.zig").emitRespon
 const emitResponsesMessageStart = @import("responses/envelope.zig").emitResponsesMessageStart;
 const emitResponsesMessageDelta = @import("responses/envelope.zig").emitResponsesMessageDelta;
 
+/// What this surface refuses in a body before it reads the model; the router answers it with no model loaded.
+pub fn messagesRejectReason(root: std.json.ObjectMap) ?[]const u8 {
+    const v = root.get("messages") orelse return "'messages' is a required field";
+    // A non-array `messages` (e.g. a string) would panic on the `.array` access in the handler.
+    return if (v != .array) "'messages' must be an array" else null;
+}
+
 pub fn handleChatCompletions(
     allocator: std.mem.Allocator,
     stream: *Conn,
     body: []const u8,
     lm: *LoadedModel,
+    export_mode: bool,
 ) !void {
     // NOTE: no `lm.transformer.?` here — this handler also serves engine-backed
     // models (GGUF/llama, ds4) whose `transformer` is null. The only MLX-specific
@@ -166,20 +177,12 @@ pub fn handleChatCompletions(
         return;
     }
 
-    // Extract messages
-    const messages_val = root.get("messages") orelse {
-        log.warn("POST /v1/chat/completions -> 400 (missing messages)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'messages' is a required field", 400);
-        return;
-    };
-
-    // `messages` present but not an array (e.g. a string) would panic on the
-    // `.array` access below. Reject rather than crash.
-    if (messages_val != .array) {
-        log.warn("POST /v1/chat/completions -> 400 (messages is not an array)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'messages' must be an array", 400);
+    if (messagesRejectReason(root)) |reason| {
+        log.warn("POST /v1/chat/completions -> 400 ({s})\n", .{reason});
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
         return;
     }
+    const messages_val = root.get("messages").?;
 
     var messages = std.ArrayList(chat_mod.Message).empty;
     var image_decode_failed = false;
@@ -230,6 +233,10 @@ pub fn handleChatCompletions(
                     if (part != .object) continue;
                     const ptype = part.object.get("type") orelse continue;
                     if (ptype != .string) continue;
+                    if (export_mode and (std.mem.eql(u8, ptype.string, "image_url") or std.mem.eql(u8, ptype.string, "video_url") or std.mem.eql(u8, ptype.string, "input_audio"))) {
+                        try sendErrorResponse(allocator, stream, "422 Unprocessable Entity", "invalid_request_error", "Cache export does not support media content", 422);
+                        return;
+                    }
                     if (std.mem.eql(u8, ptype.string, "image_url")) {
                         const url = imageUrlOfPart(part.object) orelse {
                             image_decode_failed = true;
@@ -331,6 +338,10 @@ pub fn handleChatCompletions(
         // A spoken reply comes back as its id (OpenAI's history shape): it replays as its transcript.
         var spoken = content;
         if (content.len == 0 and std.mem.eql(u8, role_val.string, "assistant")) if (obj.get("audio")) |au| if (au == .object) if (au.object.get("id")) |aid| {
+            if (export_mode) {
+                try sendErrorResponse(allocator, stream, "422 Unprocessable Entity", "invalid_request_error", "Cache export does not support audio history", 422);
+                return;
+            }
             const text = if (aid == .string) try speech_api.store.get(stream.io, allocator, aid.string, nowSecs(stream.io)) else null;
             if (text) |t| {
                 try content_allocs.append(allocator, t);
@@ -387,6 +398,10 @@ pub fn handleChatCompletions(
     const max_tokens_origin = maxTokensOrigin(requested_max_tokens, launchMaxTokensDefault());
 
     const is_stream = if (root.get("stream")) |v| v == .bool and v.bool else false;
+    if (export_mode and cache_transfer.speechAsked(root)) {
+        try sendErrorResponse(allocator, stream, "422 Unprocessable Entity", "invalid_request_error", "Cache export does not support speech output", 422);
+        return;
+    }
     const speech_ask: ?speech_api.Ask = switch (speech_api.parse(root, config.speech() != null, is_stream)) {
         .none => null,
         .ask => |ask| ask,
@@ -778,6 +793,20 @@ pub fn handleChatCompletions(
     log.info("  > \"{s}{s}\"\n", .{ last_msg.content[0..preview_len], if (last_msg.content.len > 80) "..." else "" });
 
     const cache_key = requestCacheKey(root);
+    if (export_mode) {
+        defer allocator.free(prompt_ids_raw);
+        return cache_transfer.handleCacheExport(
+            allocator,
+            stream,
+            lm,
+            prompt_ids_raw,
+            has_tools,
+            kv_quant_override,
+            if (stream.ablation) |a| a.key else 0,
+            cache_key,
+            stream.cache_deadline_ms,
+        );
+    }
     var mm: MultimodalPrompt = .{};
     defer mm.deinit(allocator);
     if (lm.vision_encoder != null) {
@@ -798,7 +827,7 @@ pub fn handleChatCompletions(
     if (prompt_ids.len > effective_ctx) {
         log.warn("POST /v1/chat/completions -> 400 (prompt {d} tokens exceeds ctx_size {d})\n", .{ prompt_ids.len, effective_ctx });
         countRejected();
-        var ovf_buf: [160]u8 = undefined;
+        var ovf_buf: @import("../http/errors.zig").OverflowBuf = undefined;
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx), 400);
         return;
     }
@@ -830,7 +859,14 @@ pub fn handleChatCompletions(
         const score = pld_index.ngramRepeatScore(allocator, prompt_ids, 3) catch 1.0; // on error, don't gate
         log.info("  spec-gate: ngram-score={d:.3} (threshold={d:.3})\n", .{ score, spec_gate_threshold });
         if (score < spec_gate_threshold) {
-            if (enable_pld and !pld_explicit_in_json) {
+            // Recall exemption: a record for this tokenizer makes PLD's miss path
+            // able to draft from what earlier requests wrote, which the prompt's
+            // own score cannot see — the yield gate + Recall's landing-rate
+            // pricing disable on REALIZED acceptance, the same evidence that
+            // exempts the DFlash drafter below. Without this, a novel prompt
+            // (a re-sent question whose reply the record holds) never drafts.
+            const recall_armed = recallGateExempts(stream, lm.tokenizer, prompt_ids);
+            if (enable_pld and !pld_explicit_in_json and !recall_armed) {
                 log.info("  pld=disabled (ngram-score={d:.3} < gate threshold {d:.3})\n", .{ score, spec_gate_threshold });
                 enable_pld = false;
             }
@@ -863,6 +899,7 @@ pub fn handleChatCompletions(
 
     var sampling = request_mod.SamplingParams{
         .temperature = temperature,
+        .thinking_temperature = sampled.thinking_temperature,
         .top_p = top_p,
         .top_k = top_k,
         .min_p = min_p,
@@ -911,6 +948,7 @@ pub fn handleChatCompletions(
     defer if (think_bound) |tb| allocator.free(tb.forced);
     const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
     if (think_bound) |*tb| sampling.think_bound = tb;
+    if (sampled.thinking_temperature) |tt| if (think_bound != null) log.info("  thinking_temp={d:.2} (answer={d:.2})\n", .{ tt, temperature });
 
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
     defer if (tool_force) |tf| allocator.free(tf.forced);
@@ -966,10 +1004,10 @@ pub fn emitConstrainedChat(a: std.mem.Allocator, stream: *Conn, id: i64, model: 
 pub fn emitConstrainedAnthropic(a: std.mem.Allocator, stream: *Conn, index: *u32, thinking_open: *bool, text_open: *bool, d: *rp_mod.Delivery) !void {
     if (d.reasoning.items.len > 0) {
         if (!thinking_open.*) {
-            const data = try std.fmt.allocPrint(a,
+            var buf: [128]u8 = undefined;
+            const data = std.fmt.bufPrint(&buf,
                 \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"thinking","thinking":"","signature":""}}}}
-            , .{index.*});
-            defer a.free(data);
+            , .{index.*}) catch unreachable;
             try sendAnthropicEvent(stream, "content_block_start", data);
             thinking_open.* = true;
         }
@@ -982,10 +1020,10 @@ pub fn emitConstrainedAnthropic(a: std.mem.Allocator, stream: *Conn, index: *u32
             index.* += 1;
         }
         if (!text_open.*) {
-            const data = try std.fmt.allocPrint(a,
+            var buf: [128]u8 = undefined;
+            const data = std.fmt.bufPrint(&buf,
                 \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-            , .{index.*});
-            defer a.free(data);
+            , .{index.*}) catch unreachable;
             try sendAnthropicEvent(stream, "content_block_start", data);
             text_open.* = true;
         }
@@ -1084,7 +1122,7 @@ fn handleNonStreamingGeneration(
     //      (constrained decode requires per-token state advancement).
     //   3. Otherwise the regular pipeline.
     const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
-    const use_mtp = spec.use_mtp;
+    const use_mtp = spec.use_mtp or spec.use_mtp_standby;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
 
@@ -1160,7 +1198,7 @@ fn handleNonStreamingGeneration(
     // Check for tool calls in the output
     if (has_tools and shouldParseToolCalls(result.finish_details)) {
         log.debug("  checking {d} bytes of generated text for tool calls\n", .{final_text.len});
-        const found_calls = try parseToolCallsForRequest(allocator, final_text, tools_json, allow_parallel_tools);
+        const found_calls = try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), tools_json, allow_parallel_tools);
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {

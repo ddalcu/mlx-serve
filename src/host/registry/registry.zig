@@ -38,7 +38,7 @@ const mlx_engine = @import("../engines/mlx.zig");
 pub const Generations = struct { load: std.atomic.Value(u64) = .init(0), last_unload: UnloadMark = .{} };
 /// Load bookkeeping one copy for every compile unit (`Shared`): the generation bumped every time a model becomes
 /// `.ready`, and the last unload.
-pub const generations_shared = @import("../../sdk/util/shared.zig").Shared(Generations, "registry_generations", .{});
+pub const generations_shared = @import("../../sdk/util/shared.zig").Shared(Generations, "registry_generations", .{}, @This());
 pub inline fn generations() *Generations {
     return generations_shared.get();
 }
@@ -171,6 +171,8 @@ pub const LoadedModel = struct {
     /// once, by the first ablated request. `config_digest_state` 0 = not taken, 1 = being taken, 2 = ready.
     config_digest: [64]u8 = undefined,
     config_digest_state: std.atomic.Value(u8) = .init(0),
+    /// This load's `cache/pack_identity.zig` job, started when the load completes (`doLoadOnInferenceThread`).
+    pack_identity: ?*@import("../../engines/mlx/cache/pack_identity.zig").Job = null,
     /// Approximate weight bytes on disk (sum of *.safetensors). Used for
     /// pre-load eviction estimates so we don't oversubscribe wired memory.
     bytes_on_disk: ?u64,
@@ -250,8 +252,9 @@ pub const LoadedModel = struct {
     /// Whether src/sdk/quant/gguf would claim this (unloaded) entry; answered
     /// once, on the first `/v1/models` render.
     mlx_gguf_claim: ?bool = null,
-    /// Trained GGUF context, independent of MLX architecture support; 0 when unavailable.
-    gguf_ctx_cap: ?u32 = null,
+    /// The served context (`served_context.zig`, its one writer): decided at load, kept across eviction so a reload
+    /// under the same key serves the same number.
+    served: @import("../../sdk/config/served_context.zig").ServedContext = .{},
     /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits); answered once, like the claim.
     engines: ?u8 = null,
 
@@ -399,22 +402,7 @@ pub const LoadedModel = struct {
         }
         self.gen_busy = false;
         mlx_engine.api().free_model_state(self);
-        if (self.token_bytes) |*tb| {
-            // Decoded from `tokenizer`'s vocabulary — same lifetime, freed
-            // first so the table never outlives the ids it describes.
-            tb.deinit();
-            self.token_bytes = null;
-        }
-        for (self.reasoning_markers.items) |marker| {
-            marker.arena.deinit();
-            self.allocator.destroy(marker);
-        }
-        self.reasoning_markers.deinit(self.allocator);
-        if (self.tokenizer) |tok| {
-            tok.deinit();
-            self.allocator.destroy(tok);
-            self.tokenizer = null;
-        }
+        self.releaseTokenizerState();
         if (self.chat_config) |cc| {
             cc.deinit();
             self.allocator.destroy(cc);
@@ -425,10 +413,6 @@ pub const LoadedModel = struct {
             self.allocator.destroy(c);
             self.config = null;
         }
-        if (self.tokenize_cache) |*tc| {
-            tc.deinit();
-            self.tokenize_cache = null;
-        }
         if (self.error_name) |n| self.allocator.free(n);
         if (self.drafter_path.len > 0) self.allocator.free(self.drafter_path);
         if (self.arch_hint.len > 0) self.allocator.free(self.arch_hint);
@@ -437,22 +421,41 @@ pub const LoadedModel = struct {
         if (self.real_path.len > 0) self.allocator.free(self.real_path);
     }
 
-    /// Free the CPU-only state `unloadResident` deliberately RETAINS —
-    /// `token_bytes`, `tokenizer`, `chat_config`, `config`, `tokenize_cache`. A
-    /// reload installs a fresh set over the retained one, so every install site
-    /// calls this first or the previous generation is orphaned. Idempotent.
+    /// Free tokenizer-dependent CPU state (`token_bytes`, `reasoning_markers`,
+    /// `tokenizer`, `tokenize_cache`). Called on unload (refcount == 0, no
+    /// `.unloaded` reader touches these) as well as reload and teardown.
+    pub fn releaseTokenizerState(self: *LoadedModel) void {
+        if (self.token_bytes) |*tb| {
+            // Decoded from `tokenizer`'s vocabulary — same lifetime, freed
+            // first so the table never outlives the ids it describes.
+            tb.deinit();
+            self.token_bytes = null;
+        }
+        for (self.reasoning_markers.items) |marker| {
+            marker.arena.deinit();
+            self.allocator.destroy(marker);
+        }
+        self.reasoning_markers.clearAndFree(self.allocator);
+        if (self.tokenizer) |tok| {
+            tok.deinit();
+            self.allocator.destroy(tok);
+            self.tokenizer = null;
+        }
+        if (self.tokenize_cache) |*tc| {
+            tc.deinit();
+            self.tokenize_cache = null;
+        }
+    }
+
+    /// Free the CPU-only state `unloadResident` retains (`chat_config`, `config`)
+    /// plus any tokenizer state still attached. A reload installs a fresh set
+    /// over the retained one, so every install site calls this first. Idempotent.
     ///
     /// READER CONTRACT: this runs on the inference thread, OFF the registry
     /// mutex, with the entry `.loading`. So the mutex alone does not make a
-    /// read of these five fields safe — a reader holding no refcount must take
-    /// the mutex AND skip them while `.loading`.
-    ///
-    /// Order matches `deinit`: `token_bytes` is decoded from the tokenizer's
-    /// vocabulary, so it must never outlive the ids it describes. What
-    /// serialises this against `grammarTokenBytes` and the tokenize cache is
-    /// the REFCOUNT, not their own mutexes — a reload cannot begin until every
-    /// borrower has released.
-    /// Free only the MLX-allocating state, leaving CPU-only fields (config/tokenizer/chat_config) and the
+    /// read of `config`/`chat_config` safe — a reader holding no refcount must
+    /// take the mutex AND skip them while `.loading`.
+    /// Free MLX-allocating state plus tokenizer state, leaving `config`, `chat_config`, and the
     /// discovery stub intact: eviction keeps the entry `.unloaded` for later listing and reload. Inference thread.
     pub fn unloadResident(self: *LoadedModel) void {
         mlx_engine.api().unload_resident(self);
@@ -466,15 +469,7 @@ pub const LoadedModel = struct {
         // `.loading` would make every guarded reader a use-after-free, so fail
         // loudly here rather than silently there.
         std.debug.assert(self.state == .loading or self.config == null);
-        if (self.token_bytes) |*tb| {
-            tb.deinit();
-            self.token_bytes = null;
-        }
-        if (self.tokenizer) |tok| {
-            tok.deinit();
-            self.allocator.destroy(tok);
-            self.tokenizer = null;
-        }
+        self.releaseTokenizerState();
         if (self.chat_config) |cc| {
             cc.deinit();
             self.allocator.destroy(cc);
@@ -484,10 +479,6 @@ pub const LoadedModel = struct {
             c.deinit(self.allocator);
             self.allocator.destroy(c);
             self.config = null;
-        }
-        if (self.tokenize_cache) |*tc| {
-            tc.deinit();
-            self.tokenize_cache = null;
         }
     }
 
@@ -1765,15 +1756,17 @@ test "LoadedModel: a reload frees the CPU state the previous load left behind" {
     entry.config.?.* = std.mem.zeroes(model_mod.ModelConfig);
     entry.config.?.ngram_table_path = try testing.allocator.dupe(u8, "/m/ngram_table.bin");
 
-    // Unload retains it by contract.
-    entry.unloadResident();
-    try testing.expect(entry.tokenizer != null);
-    try testing.expect(entry.config != null);
-
     // `token_bytes` is decoded from the tokenizer's vocabulary, so order matters.
     _ = try entry.grammarTokenBytes(testing.allocator, reg.io);
     entry.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(testing.allocator, 4);
     try testing.expect(entry.token_bytes != null);
+
+    // Unload frees tokenizer-dependent CPU state immediately while retaining config for listing.
+    entry.unloadResident();
+    try testing.expect(entry.tokenizer == null);
+    try testing.expect(entry.token_bytes == null);
+    try testing.expect(entry.tokenize_cache == null);
+    try testing.expect(entry.config != null);
 
     // Reload: `.loading` is the precondition the reader contract rests on, so
     // the test claims it the way `tryBeginLoadLocked` does.
@@ -1956,28 +1949,22 @@ test "ModelRegistry: ensureLoaded + release refcount math" {
     try testing.expectEqual(@as(u32, 0), lm.refcount.load(.acquire));
 }
 
-test "unloadResident resets the prefill-chunk pin but never the context pin" {
-    // The chunk is pinned from LIVE memory (server.pinPrefillChunk), so a
-    // model loaded while a bigger one was resident pins narrow — and the pin
-    // is idempotent, so without this reset it stays narrow for the rest of
-    // the session even after the pressure is gone. Widening a RESIDENT
-    // model's pin would let a prefill run wider than a bill the admission
-    // guard already issued, so the re-resolve rides the reload instead:
-    // eviction clears the pin and the next load re-pins from then-current
-    // memory. `pinned_context` is the number clients budget against for the
-    // whole session — that one stays frozen.
+test "unloadResident keeps the served context: a reload under the same key serves the same number" {
     var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 3, 0, null);
     defer reg.deinit();
     const lm = try makeReadyStub(reg, "foo", 1024);
     const cfg = try testing.allocator.create(ModelConfig);
     cfg.* = .{};
-    cfg.pinned_prefill_chunk = 512;
-    cfg.pinned_context = 8192;
     lm.config = cfg;
-
+    const served_context = @import("served_context.zig");
+    const in: served_context.Inputs = .{ .model_max = 262_144, .memory_limit = 100_000, .key = 42 };
+    lm.served = served_context.begin(&lm.served, in);
+    cfg.served = &lm.served;
     lm.unloadResident();
-    try testing.expectEqual(@as(u32, 0), cfg.pinned_prefill_chunk);
-    try testing.expectEqual(@as(u32, 8192), cfg.pinned_context);
+    // Another model holds memory now; the reload's own reading is not an input the record takes.
+    var busy = in;
+    busy.memory_limit = 20_000;
+    try testing.expectEqual(@as(u32, 100_000), served_context.begin(&lm.served, busy).tokens);
 }
 
 test "ModelRegistry: an unloading model stays evicting until finalizeEvictionLocked, so no load claims it early" {

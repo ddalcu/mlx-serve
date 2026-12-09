@@ -335,6 +335,23 @@ final class H3PlanningTests: XCTestCase {
         XCTAssertEqual(H3TimeEstimate.duration(0), "unknown")
     }
 
+    /// One formatter, two exits: `duration()` hedges, `span()` does not. The
+    /// English key is the displayed text, so every branch is pinned.
+    func testDurationAndSpanPinEveryBranch() {
+        XCTAssertEqual(H3TimeEstimate.duration(45), "about 45 sec")
+        XCTAssertEqual(H3TimeEstimate.duration(90), "about 2 min")
+        XCTAssertEqual(H3TimeEstimate.duration(1_800), "about 30 min")
+        XCTAssertEqual(H3TimeEstimate.duration(3_600), "about 1 h")
+        XCTAssertEqual(H3TimeEstimate.duration(5_400), "about 1 h 30 min")
+        XCTAssertEqual(H3TimeEstimate.duration(.nan), "unknown")
+
+        XCTAssertEqual(H3TimeEstimate.span(45), "45 sec")
+        XCTAssertEqual(H3TimeEstimate.span(1_800), "30 min")
+        XCTAssertEqual(H3TimeEstimate.span(3_600), "1 h")
+        XCTAssertEqual(H3TimeEstimate.span(5_400), "1 h 30 min")
+        XCTAssertEqual(H3TimeEstimate.span(0), "unknown")
+    }
+
     /// After a real run the estimate should stop being someone else's
     /// measurement. One scalar is fitted — the machine factor — because the
     /// SHAPE of the curve is already known and a per-geometry table would need

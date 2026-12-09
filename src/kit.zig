@@ -25,6 +25,8 @@ pub const wav = @import("sdk/media/wav.zig");
 /// The Neural Engine's MIL builder: its text and weight blob are what `Host.ane().program_create` compiles.
 pub const ane = struct {
     pub const mil = @import("sdk/ane/mil.zig");
+    /// The machine as the Neural Engine offload reads it (`chipBrand`, `totalMemBytes`).
+    pub const offload = @import("sdk/ane/offload.zig");
 };
 
 /// The MLX bindings `blocks` are written on: their `mlx_array` and `mlx_stream` are `{ ctx }` like mlx-c's, so a
@@ -36,6 +38,9 @@ pub const mlx_ops = @import("mlx/ops.zig");
 pub const mlx_array = @import("mlx/array.zig");
 /// The server's leveled log: a plugin's lines go to stderr and the server's log file like the blocks' own.
 pub const log = @import("sdk/util/log.zig");
+/// Start-up work a plugin runs after its load (a background warm): `begin` before it, `end` once it stops, and
+/// `/health` answers `warming` in between (`sdk/util/startup_work.zig`).
+pub const startup_work = @import("sdk/util/startup_work.zig");
 /// The op scope over mlx-c (`mlx/scope.zig`): a forward's intermediates kept in the scope and freed together.
 pub const mlx_scope = @import("mlx/scope.zig");
 /// What the machine has and how loaded it is (`sdk/util/system.zig`): memory, memory pressure, CPU and GPU load, GPU
@@ -58,6 +63,10 @@ pub const foreign = @import("sdk/quant/foreign.zig");
 /// KDA-hybrid base (`kda_hybrid`: GLM-5.3-Flash's and Ling 3.0's trunk, KDA layer, slots and table glue).
 pub const bases = struct {
     pub const run = @import("sdk/bases/run.zig");
+    pub const block = @import("sdk/bases/block.zig");
+    pub const kv = @import("sdk/bases/kv.zig");
+    /// Another model plugin's trunk run by this plugin (`Trunk.parseVia`: the host's table for the pack).
+    pub const trunk = @import("sdk/bases/trunk.zig");
     pub const kda_hybrid = @import("sdk/bases/kda_hybrid/kda_hybrid.zig");
     pub const blocks = struct {
         pub const compiled = @import("sdk/bases/blocks/compiled.zig");
@@ -65,6 +74,12 @@ pub const bases = struct {
         pub const gdn = @import("sdk/bases/blocks/gdn.zig");
         pub const moe = @import("sdk/bases/blocks/moe.zig");
         pub const state = @import("sdk/bases/blocks/state.zig");
+        pub const decoder_attention = @import("sdk/bases/blocks/decoder_attention.zig");
+        pub const embed = @import("sdk/bases/blocks/embed.zig");
+        pub const head = @import("sdk/bases/blocks/head.zig");
+        pub const linear = @import("sdk/bases/blocks/linear.zig");
+        pub const row_exact = @import("sdk/bases/blocks/row_exact.zig");
+        pub const sliding = @import("sdk/bases/blocks/sliding.zig");
     };
 };
 /// The prompt pass's memory bill a model plugin reports in `Bill.prefill_bytes`.
@@ -73,10 +88,64 @@ pub const bill = struct {
 };
 /// A model plugin's side of an outside quant plugin's pack: its stored projections, resident experts and the bank's fit.
 pub const outside_model = @import("sdk/quant/outside_model.zig");
+
+/// The rest of the SDK a model runner that left the tree still calls (CommunityServe's inkling2_fast, Inkling 2's
+/// runner, and nvfp4_ds41, DeepSeek-V4.1's runner): the kernel texts and MLX's process state, the util, quant, weight,
+/// config, tokenizer, spec and vision modules the in-tree runners import. Each is the server's own file, so a fix lands
+/// once; none reaches the engine or the host. A pack's quant format is the host's (`Host.format_claimant`), in the
+/// server and in a plugin's own test executable alike.
+pub const mlx_kernels = @import("mlx/kernels.zig");
+pub const mlx_state = @import("mlx/state.zig");
+pub const util = struct {
+    pub const shared = @import("sdk/util/shared.zig");
+    pub const io_util = @import("sdk/util/io_util.zig");
+    pub const crt = @import("sdk/util/crt.zig");
+    pub const err_name = @import("sdk/util/err_name.zig");
+};
+pub const quant = struct {
+    pub const params = @import("sdk/quant/params.zig");
+    /// The weight layouts (`Weight.layout`).
+    pub const layout = @import("sdk/quant/layout.zig");
+    pub const outside = @import("sdk/quant/outside.zig");
+    pub const gguf = struct {
+        pub const root = @import("sdk/quant/gguf/root.zig");
+        pub const kernels = @import("sdk/quant/gguf/kernels.zig");
+        pub const quants = @import("sdk/quant/gguf/quants.zig");
+        pub const claim = @import("sdk/quant/gguf/claim.zig");
+        pub const contract = @import("sdk/quant/gguf/contract.zig");
+        pub const deepseek41 = @import("sdk/quant/gguf/arch/deepseek41.zig");
+    };
+};
+pub const weights = struct {
+    pub const resident = @import("sdk/weights/resident.zig");
+    pub const load = @import("sdk/weights/load.zig");
+    pub const lora = @import("sdk/weights/lora.zig");
+    pub const shard = @import("sdk/weights/shard.zig");
+};
+/// A pack's config.json readers.
+pub const config = struct {
+    pub const json = @import("sdk/config/json.zig");
+    pub const quantization_config = @import("sdk/config/quantization_config.zig");
+    pub const rope_scaling = @import("sdk/config/rope_scaling.zig");
+    pub const sliding_ring = @import("sdk/config/sliding_ring.zig");
+};
+pub const tokenizer = @import("sdk/tokenizer/tokenizer.zig");
+pub const spec = struct {
+    pub const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
+    /// A drafter's round widths (`Calibration`, `chooseRows`, `Costs`): a native drafter that cuts its own block.
+    pub const rounds = @import("sdk/spec/rounds.zig");
+};
+pub const vision = struct {
+    pub const qwen_vision = @import("sdk/vision/qwen_vision.zig");
+};
 /// The kernel contract (`sdk/testing/kernel_contract/REGISTERING.md`): a plugin registers its own kernels' specs and runs
 /// the gates in its own test step.
 pub const testing = struct {
     pub const kernel_contract = @import("sdk/testing/kernel_contract/root.zig");
+    /// The reference comparisons the blocks' and plugins' parity tests share.
+    pub const parity = @import("sdk/testing/parity.zig");
+    /// A pack's `config.json` through a plugin's own parse, for a test that runs a module on a pack from disk.
+    pub const pack_config = @import("sdk/testing/pack_config.zig");
 };
 
 /// Layer blocks the server's own plugins are built from, for a plugin that would rather call them than write the layer
@@ -102,6 +171,7 @@ pub const blocks = struct {
     };
     pub const vae = struct {
         pub const conv = @import("sdk/blocks/vae/conv.zig");
+        pub const oobleck = @import("sdk/blocks/vae/oobleck.zig");
         pub const qwen_image_vae = @import("sdk/blocks/vae/qwen_image_vae.zig");
         pub const resnet = @import("sdk/blocks/vae/resnet.zig");
         pub const snake = @import("sdk/blocks/vae/snake.zig");
@@ -163,10 +233,13 @@ pub const blocks = struct {
         pub const nax_attention = @import("sdk/blocks/attention/nax_attention.zig");
         pub const row_attn = @import("sdk/blocks/attention/row_attn.zig");
         pub const sdpa = @import("sdk/blocks/attention/sdpa.zig");
+        /// The attention kernels' contract helpers, for a plugin that registers its own attention kernels.
+        pub const contract = @import("sdk/blocks/attention/contract.zig");
     };
     pub const moe = struct {
         pub const decode = @import("sdk/blocks/moe/decode.zig");
         pub const down_reduce = @import("sdk/blocks/moe/down_reduce.zig");
+        pub const expert_sum = @import("sdk/blocks/moe/expert_sum.zig");
         pub const experts = @import("sdk/blocks/moe/experts.zig");
         pub const gather_qmm_nax = @import("sdk/blocks/moe/gather_qmm_nax.zig");
         pub const gather_qmv = @import("sdk/blocks/moe/gather_qmv.zig");

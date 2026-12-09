@@ -28,6 +28,7 @@ const params = @import("../../quant/params.zig");
 const fp8_claim = @import("../../quant/fp8_block128_claim.zig");
 const fused_rows = @import("../../blocks/linear/fused_rows.zig");
 const qmatmulBits = @import("../../blocks/linear/qmatmul.zig").qmatmulBits;
+const lora_stack = @import("../../weights/lora.zig");
 const fused_act = @import("../../blocks/mlp/fused_activations.zig");
 const clampedSwiGLU = @import("../../blocks/mlp/activations.zig").clampedSwiGLU;
 const add_norm = @import("../../blocks/norms/add_norm.zig");
@@ -230,9 +231,12 @@ pub const Model = struct {
         }
     };
 
+    /// Plus the projection's runtime LoRA refs (`--lora`): the quantized matmul here bypasses `Linear.forward`.
     fn mmAll(m: *const Model, l: *const Linear, x: Array) !Array {
-        if (l.ext) |*e| return e.matmul(x, m.s);
-        return qmatmulBits(x, l.w, l.s, l.b, l.bits, l.group_size, l.mode, m.s);
+        const y = if (l.ext) |*e| try e.matmul(x, m.s) else try qmatmulBits(x, l.w, l.s, l.b, l.bits, l.group_size, l.mode, m.s);
+        if (l.lora_count == 0) return y;
+        defer _ = mlx.mlx_array_free(y);
+        return lora_stack.addTo(y, x, l.lora_refs[0..l.lora_count], m.s);
     }
 
     pub fn rmsNorm(m: *const Model, x: Array, w: Array) !Array {
@@ -419,8 +423,6 @@ fn fpFromGeometry(c: *const Config, w_cols: u32, s_cols: u32, in_dim: u32) ?Quan
 /// The pack formats and the model's own kernels the trunk calls but does not import (a base imports no format), given
 /// at load (`load`). Null fields: the trunk's own arms; a pack that needs a missing one is refused by name.
 pub const Hooks = struct {
-    /// A Sushi pack's EXL3 routed experts (`expert_quant`).
-    exl3: ?*const Exl3 = null,
     /// The model's own one-kernel routed decode: each routed layer's `fused` arm, up to `rows` rows (GLM's).
     fused_decode: ?FusedDecode = null,
 
@@ -435,37 +437,21 @@ pub const Hooks = struct {
 
     pub const FusedDecode = struct { rows: c_int, run: @FieldType(moe.Fused, "run") };
     pub const Router = struct { ctx: ?*anyopaque = null, fill: *const fn (ctx: ?*anyopaque, stored: Array) anyerror!?moe.RouterHook };
-
-    /// EXL3 routed experts through their format, which the trunk never names: the spec rides inline in `Spec`, written
-    /// and read by the hook alone.
-    pub const Exl3 = struct {
-        pub const spec_bytes = 64;
-        pub const Spec = struct { bytes: [spec_bytes]u8 align(16) = undefined };
-        /// The pack's `expert_quant` block (JSON) for `top_k` routed experts, once per load.
-        parse: *const fn (gpa: std.mem.Allocator, expert_quant_json: []const u8, top_k: u32, out: *Spec) anyerror!void,
-        /// One bank (its trellis, suh, svh) checked against the spec at its geometry.
-        admit: *const fn (spec: *const Spec, trellis: Array, suh: Array, svh: Array, experts: u32, in_dim: u32, out_dim: u32) anyerror!void,
-        /// The bank as the format's table loads one.
-        wrap: *const fn (spec: *const Spec, trellis: Array, suh: Array, svh: Array) quant_abi.Weight,
-        /// The format's table the banks run through.
-        table: *const quant_abi.QuantTable,
-    };
 };
-
-/// The pack's EXL3 spec from its `expert_quant` block (empty: none); a pack that declares one without the format's
-/// hook is refused by name.
-pub fn exl3Spec(hooks: Hooks, expert_quant_json: []const u8, top_k: u32) !?Hooks.Exl3.Spec {
-    if (expert_quant_json.len == 0) return null;
-    const x = hooks.exl3 orelse return error.Exl3ExpertsNeedTheBuiltinFormat;
-    var sp: Hooks.Exl3.Spec = .{};
-    try x.parse(gpa, expert_quant_json, top_k, &sp);
-    return sp;
-}
 
 /// A weight triple as stored (`<base>.{weight,scales,biases}`), scales and biases absent on a dense weight; or a
 /// projection the pack's outside quant plugin loaded (`ext`, `w` its first array). `stored`: the `w` a view replaced
 /// (`Loader.transposed`).
 const Triple = struct { w: Array, s: Array = .{}, b: Array = .{}, ext: ?outside.Weight = null, stored: Array = .{} };
+
+/// Leaf `which` of `t`: 0 weight, 1 scales, 2 biases.
+fn leafOf(t: Triple, which: usize) Array {
+    return switch (which) {
+        0 => t.w,
+        1 => t.s,
+        else => t.b,
+    };
+}
 
 const Loader = struct {
     src: *const quant_abi.Source,
@@ -473,7 +459,6 @@ const Loader = struct {
     s: mlx.mlx_stream,
     prefix: []const u8,
     owned: *std.ArrayList(Array),
-    exl3: ?Hooks.Exl3.Spec,
     hooks: Hooks = .{},
     experts: ?*streamed.Streamed = null,
     /// The outside quant plugin claiming the pack (`format` null: none).
@@ -591,6 +576,27 @@ const Loader = struct {
         l.f16_sources.clearRetainingCapacity();
     }
 
+    /// Hands the source a row view of `joined` (from row `start`) in place of each of `held`, each its own rows; a
+    /// copy this load made that the source does not hold goes too. Returns the source's new handles.
+    fn release(l: *Loader, held: []const Array, start: c_int, joined: Array) ![4]Array {
+        var widths: [4]c_int = @splat(0);
+        for (held, 0..) |h, i| if (h.ctx != null) {
+            widths[i] = mlx.getShape(h)[0];
+        };
+        const got = try fused_rows.releaseToRows(l.src, held, widths[0..held.len], start, joined, l.s);
+        for (held, got[0..held.len]) |h, g| if (g.ctx == null) l.dropOwned(h);
+        return got;
+    }
+
+    /// Frees `a` when this load owns it.
+    fn dropOwned(l: *Loader, a: Array) void {
+        if (a.ctx == null) return;
+        for (l.owned.items, 0..) |o, j| if (o.ctx == a.ctx) {
+            _ = mlx.mlx_array_free(l.owned.orderedRemove(j));
+            return;
+        };
+    }
+
     /// `<base>` as a projection over `in_dim` inputs (a dense one pre-transposed).
     fn proj(l: *Loader, base: []const u8, in_dim: ?u32) !Linear {
         var t = try l.triple(base);
@@ -689,11 +695,19 @@ const Loader = struct {
         };
         var qkv: Triple = fused_qkv orelse .{ .w = .{} };
         var qkv_parts: [3]Triple = @splat(.{ .w = .{} });
+        // The source's q, k and v leaves (weight, scales, biases) once they are row views of the concat.
+        var qkv_held: [3][3]Array = @splat(@splat(.{}));
         if (joinable) {
             qkv.w = try l.own(try array.concatRows(&.{ parts[0].w, parts[1].w, parts[2].w }, l.s));
             if (any_scales) {
                 qkv.s = try l.own(try array.concatRows(&.{ parts[0].s, parts[1].s, parts[2].s }, l.s));
                 if (parts[0].b.ctx != null) qkv.b = try l.own(try array.concatRows(&.{ parts[0].b, parts[1].b, parts[2].b }, l.s));
+            }
+            // q, k and v are freed now: the source keeps row views of the concat.
+            for ([_]Array{ qkv.w, qkv.s, qkv.b }, 0..) |j, which| {
+                if (j.ctx == null) continue;
+                const got = try l.release(&.{ leafOf(parts[0], which), leafOf(parts[1], which), leafOf(parts[2], which) }, 0, j);
+                for (0..3) |n| qkv_held[which][n] = got[n];
             }
         } else if (fused_qkv == null) qkv_parts = parts;
         var joined_conv = if (fused_conv.ctx != null) fused_conv else try l.own(try array.concatRows(&conv_w, l.s));
@@ -751,11 +765,21 @@ const Loader = struct {
         // Decode reads q|k|v and the first gate stages as one row-joined matmul; the parts become views of it.
         if (glm and qkv.s.ctx != null) {
             const group = [_][3]*Array{ .{ &qkv.w, &qkv.s, &qkv.b }, .{ &z.w, &z.s, &z.b }, .{ &a.w, &a.s, &a.b }, .{ &b.w, &b.s, &b.b } };
+            const concat = [_]Array{ qkv.w, qkv.s, qkv.b };
+            const zab = [_][3]Array{ .{ z.w, z.s, z.b }, .{ a.w, a.s, a.b }, .{ b.w, b.s, b.b } };
             if (try fused_rows.fuseRowGroup(&group, l.s)) |f| {
                 for ([_]Array{ f.w, f.s, f.b }) |x| _ = try l.own(x);
                 for (group) |g| for (g) |x| {
                     _ = try l.own(x.*);
                 };
+                // The source's q, k and v views move onto the joined buffer, z, a and b's buffers go, and so does the
+                // concat: the join holds every row of it.
+                for ([_]Array{ f.w, f.s, f.b }, 0..) |j, which| {
+                    if (j.ctx == null) continue;
+                    _ = try l.release(&qkv_held[which], 0, j);
+                    _ = try l.release(&.{ zab[0][which], zab[1][which], zab[2][which] }, f.widths[0], j);
+                    l.dropOwned(concat[which]);
+                }
                 w.in = .{ .lin = try l.lin(.{ .w = f.w, .s = f.s, .b = f.b }, c.hidden_size), .widths = f.widths };
             }
         }
@@ -799,11 +823,15 @@ const Loader = struct {
         var gu: linear.Joined = .{};
         if (g.s.ctx != null) {
             const group = [_][3]*Array{ .{ &g.w, &g.s, &g.b }, .{ &u.w, &u.s, &u.b } };
+            const orig = [_][3]Array{ .{ g.w, g.s, g.b }, .{ u.w, u.s, u.b } };
             if (try fused_rows.fuseRowGroup(&group, l.s)) |f| {
                 for ([_]Array{ f.w, f.s, f.b }) |x| _ = try l.own(x);
                 for (group) |p| for (p) |x| {
                     _ = try l.own(x.*);
                 };
+                for ([_]Array{ f.w, f.s, f.b }, 0..) |j, which| {
+                    if (j.ctx != null) _ = try l.release(&.{ orig[0][which], orig[1][which] }, 0, j);
+                }
                 gu = .{ .lin = try l.lin(.{ .w = f.w, .s = f.s, .b = f.b }, c.hidden_size), .widths = f.widths };
             }
         }
@@ -811,8 +839,8 @@ const Loader = struct {
     }
 
     /// The routed MoE under `<base>.mlp` (a trunk layer, or the MTP head's block) as the shared block reads it: the
-    /// sigmoid router with its selection bias, the ungated shared expert, ModelOpt's per-expert scales, a Sushi
-    /// pack's EXL3 banks through the format table, GLM's one-kernel decode as the `fused` arm.
+    /// sigmoid router with its selection bias, the ungated shared expert, ModelOpt's per-expert scales, GLM's
+    /// one-kernel decode as the `fused` arm.
     /// `banked`: the layer's experts are the streaming pack's bank's, bound after the load (`bindBank`).
     fn routed(l: *Loader, base: []const u8, banked: bool, trunk_layer: bool) !moe.Moe.Weights {
         const c = l.c;
@@ -821,8 +849,7 @@ const Loader = struct {
         // mlx-lm quantizes the router under its module (`mlp.gate.gate_proj`); the reference keeps `mlp.gate`.
         const rt = if (!l.has(try std.fmt.bufPrint(&nb, "{s}.mlp.gate.weight", .{base})) and l.has(try std.fmt.bufPrint(&nb, "{s}.mlp.gate.gate_proj.weight", .{base}))) "mlp.gate.gate_proj" else "mlp.gate";
         const ex = if (l.has(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_proj.weight", .{base}))) "mlp.experts" else "mlp.switch_mlp";
-        const spec: ?Hooks.Exl3.Spec = if (glm) l.exl3 else null;
-        const lf: [3][]const u8 = if (spec != null) .{ "trellis", "suh", "svh" } else .{ "weight", "scales", "biases" };
+        const lf: [3][]const u8 = .{ "weight", "scales", "biases" };
         var banks: [3]Triple = @splat(.{ .w = .{} });
         // An outside plugin's resident experts (a streaming pack's head) run as the block's format banks.
         const outside_banks: ?moe.FormatBanks = if (banked or l.has(try std.fmt.bufPrint(&nb, "{s}.{s}.gate_proj.weight", .{ base, ex }))) null else try l.quant.experts(try std.fmt.bufPrint(&nb, "{s}.mlp.experts", .{base}), c.hidden_size, c.moe_intermediate_size);
@@ -869,8 +896,6 @@ const Loader = struct {
             t.* = try l.kept(t.*);
         };
         for (&shared) |*t| try l.transposed(t);
-        if (spec) |sp| for (banks, [_][2]u32{ .{ c.hidden_size, c.moe_intermediate_size }, .{ c.hidden_size, c.moe_intermediate_size }, .{ c.moe_intermediate_size, c.hidden_size } }) |t, io|
-            try l.hooks.exl3.?.admit(&sp, t.w, t.s, t.b, c.num_experts, io[0], io[1]);
 
         const inter: ?u32 = if (c.moe_intermediate_size > 0) c.moe_intermediate_size else null;
         const shared_inter: ?u32 = if (c.shared_expert_intermediate_size > 0) c.shared_expert_intermediate_size else null;
@@ -903,9 +928,6 @@ const Loader = struct {
             w.format_banks = fb;
         } else if (banked) {
             // Bound to the bank after the load.
-        } else if (spec) |sp| {
-            const x = l.hooks.exl3.?;
-            w.format_banks = .{ .table = x.table, .gate = x.wrap(&sp, banks[0].w, banks[0].s, banks[0].b), .up = x.wrap(&sp, banks[1].w, banks[1].s, banks[1].b), .down = x.wrap(&sp, banks[2].w, banks[2].s, banks[2].b) };
         } else if (glm) {
             if (l.hooks.fused_decode) |fd| w.fused = .{ .rows = fd.rows, .limit = c.swiglu_limit, .run = fd.run };
         }
@@ -1062,11 +1084,10 @@ pub fn load(ctx: *const abi.LoadCtx, hooks: Hooks) !*Model {
     // The table is the load's: the weights it loaded stay the model's.
     defer m.quant.close();
     if (c.streamed_bank and m.quant.format == null) return error.StreamedBankUnclaimed;
-    var l: Loader = .{ .src = src, .c = c, .s = s, .prefix = prefix, .owned = &m.owned, .exl3 = null, .hooks = hooks, .quant = &m.quant };
+    var l: Loader = .{ .src = src, .c = c, .s = s, .prefix = prefix, .owned = &m.owned, .hooks = hooks, .quant = &m.quant };
     defer l.f16_sources.deinit(gpa);
     if (c.num_experts > 0 and !c.streamed_bank) m.experts = try streamed.Streamed.forLoad(gpa, ctx, c.num_experts, s);
     if (m.experts) |*x| l.experts = x;
-    l.exl3 = try exl3Spec(hooks, c.expert_quant_json, c.num_experts_per_tok);
     var nb: [256]u8 = undefined;
     m.rms_eps = mlx.mlx_array_new_float(c.rms_norm_eps);
     m.kda.gate_fn = gdn_base.compileGate(m.ssmStateDtype(), s);

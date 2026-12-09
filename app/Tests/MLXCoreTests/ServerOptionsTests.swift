@@ -59,6 +59,7 @@ final class ServerOptionsTests: XCTestCase {
         XCTAssertEqual(d.llamaCacheEntries, 4)        // scheduler.zig LlamaSettings.seqs
         XCTAssertEqual(d.llamaMtpDrafts, 2)           // scheduler.zig LlamaSettings.mtp_drafts
         XCTAssertEqual(d.llamaUbatch, 0)              // scheduler.zig LlamaSettings.ubatch (libllama default)
+        XCTAssertEqual(d.prefillChunk, 0)             // main.zig: no --prefill-chunk = machine-sized width
         XCTAssertEqual(d.skipMemPreflight, false)     // scheduler.zig skip_mem_preflight
         XCTAssertEqual(d.ssdStreaming, false)         // main.zig ds4_ssd_streaming
         // Deliberate divergence from main.zig's metrics_enabled=false: the tray
@@ -233,6 +234,16 @@ final class ServerOptionsTests: XCTestCase {
         XCTAssertTrue(contains(opts.toCLIArgs(), flag: "--llama-ubatch", value: "2048"))
     }
 
+    func testPrefillChunkEmitsOnlyAPositiveWidth() {
+        XCTAssertFalse(ServerOptions().toCLIArgs().contains("--prefill-chunk"))
+        var opts = ServerOptions()
+        opts.prefillChunk = 16384
+        XCTAssertTrue(contains(opts.toCLIArgs(), flag: "--prefill-chunk", value: "16384"))
+        XCTAssertFalse(opts.serverLaunchEquals(ServerOptions()), "a new width asks for a restart")
+        opts.prefillChunk = -1   // a hand-edited settings file: automatic, never a bad flag
+        XCTAssertFalse(opts.toCLIArgs().contains("--prefill-chunk"))
+    }
+
     func testTokenizeCacheEntriesOmittedAtDefault() {
         let args = ServerOptions().toCLIArgs()
         XCTAssertFalse(args.contains("--tokenize-cache-entries"),
@@ -257,12 +268,23 @@ final class ServerOptionsTests: XCTestCase {
                                flag: "--prefix-cache-mem", value: "2GB"))
     }
 
-    /// The n-gram table stays on disk unless the user opts in, matching the server default.
-    func testPleGpuIsOptIn() {
+    /// The n-gram gather is auto by default (the server picks by RAM); the app only emits
+    /// `--no-ple-gpu` when the user forces the disk read, and never emits `--ple-gpu`.
+    func testPleGpuAutoDefaultEmitsNoFlag() {
         var opts = ServerOptions()
+        XCTAssertFalse(opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB).contains("--no-ple-gpu"))
         XCTAssertFalse(opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB).contains("--ple-gpu"))
-        opts.pleGpu = true
-        XCTAssertTrue(opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB).contains("--ple-gpu"))
+        opts.pleGpuHostRead = true
+        XCTAssertTrue(opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB).contains("--no-ple-gpu"))
+    }
+
+    /// Old blobs stored `pleGpu` as an opt-in Bool; both stored values meant "the default", which is now auto.
+    func testPleGpuLegacyKeyDecodesToDefault() throws {
+        for legacy in ["false", "true"] {
+            let blob = Data("{\"pleGpu\":\(legacy)}".utf8)
+            let opts = try JSONDecoder().decode(ServerOptions.self, from: blob)
+            XCTAssertFalse(opts.pleGpuHostRead)
+        }
     }
 
     /// A blob saved while "2GB" was the default migrates to Auto once; a later "2GB" stays.
@@ -558,6 +580,7 @@ extension ServerOptionsTests {
         o.llamaCacheEntries = 2   // off the default (4) so the round-trip moves it
         o.llamaMtpDrafts = 4
         o.llamaUbatch = 1024
+        o.prefillChunk = 2048
         o.tokenizeCacheEntries = 16
         o.idleEvictSecs = 1800
         o.defaultMaxTokens = 8192
@@ -575,6 +598,7 @@ extension ServerOptionsTests {
         o.sandbox = .init(enabled: true, network: false)
         o.toolsOnlyWhenAsked = true
         o.quitKeepsRunning = true
+        o.restartOnCrash = true
 
         XCTAssertNotEqual(o, ServerOptions(), "sanity: every field moved off its default")
         let decoded = try JSONDecoder().decode(ServerOptions.self, from: try JSONEncoder().encode(o))

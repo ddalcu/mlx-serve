@@ -60,9 +60,9 @@ if constexpr (LAW) {
     const ulong seed = (ulong(LPARAMS[2]) << 32) | ulong(LPARAMS[1]);
     const ulong step_mix = seed ^ (ulong(at) * 0x9E3779B97F4A7C15ul);
     if (v0 < VOCAB) {
-        const device float4* bp = (const device float4*)(BASE + at * V + v0);
+        const device vec<BT, 4>* bp = (const device vec<BT, 4>*)(BASE + at * V + v0);
         const device vec<T, 4>* fbp = (const device vec<T, 4>*)(FB + v0);
-        const float4 b0 = bp[0], b1 = bp[1];
+        const float4 b0 = float4(bp[0]), b1 = float4(bp[1]);
         const vec<T, 4> fb0 = fbp[0], fb1 = fbp[1];
         const float bv[8] = { b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w };
         const T fbv[8] = { fb0[0], fb0[1], fb0[2], fb0[3], fb1[0], fb1[1], fb1[2], fb1[3] };
@@ -78,7 +78,7 @@ if constexpr (LAW) {
                 k = (k ^ (k >> 30)) * 0xBF58476D1CE4E5B9ul;
                 k = (k ^ (k >> 27)) * 0x94D049BB133111EBul;
                 k ^= (k >> 31);
-                const float u = (float(uint(k >> 40)) + 0.5f) * (1.0f / 16777216.0f);
+                const float u = (float(uint(k >> 41)) + 0.5f) * (1.0f / 8388608.0f);
                 const float gval = sc - metal::log(-metal::log(u));
                 if (mi == NONE || msv_ink2_better(gval, v, gm, mi)) {
                     gm = gval;
@@ -137,9 +137,9 @@ if constexpr (LAW) {
 }
 
 if (v0 < VOCAB) {
-    const device float4* bp = (const device float4*)(BASE + at * V + v0);
+    const device vec<BT, 4>* bp = (const device vec<BT, 4>*)(BASE + at * V + v0);
     const device vec<T, 4>* fbp = (const device vec<T, 4>*)(FB + v0);
-    const float4 b0 = bp[0], b1 = bp[1];
+    const float4 b0 = float4(bp[0]), b1 = float4(bp[1]);
     const vec<T, 4> fb0 = fbp[0], fb1 = fbp[1];
     const float bv[8] = { b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w };
     const T fbv[8] = { fb0[0], fb0[1], fb0[2], fb0[3], fb1[0], fb1[1], fb1[2], fb1[3] };

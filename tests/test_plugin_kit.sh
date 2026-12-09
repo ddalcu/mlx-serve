@@ -3,9 +3,12 @@
 # copy of it) and `_example_engine` as dylibs with no checkout of the server; `mlx-serve plugin check|fixture|install` take them; and the
 # built binary, with plugins switched on in a scratch HOME, loads `_example` and serves its tiny model (the
 # plugin's own fixture written as a pack) on /v1/models and /v1/chat/completions. With `--no-plugins` discovery
-# skips the pack. No model download: the pack is the plugin's. Scratch under ~/claude-tmp.
+# skips the pack. No model download: the pack is the plugin's. And the kit's probe, built in the server's optimize mode
+# ($OPTIMIZE), binds only to host cells the binary exports, and it exports every one; its own test executable reaches
+# the server's facilities through the process's Host table; a plugin's copy of a kit file that declares a server cell
+# does not build. Scratch under ~/claude-tmp.
 #
-# Usage: ./tests/test_plugin_kit.sh [port]   (build first: zig build -Doptimize=ReleaseFast)
+# Usage: [OPTIMIZE=<mode>] ./tests/test_plugin_kit.sh [port]   (build first: zig build -Doptimize=ReleaseFast)
 set -uo pipefail
 source "$(dirname "$0")/lib/server.sh"
 PORT="${1:-11391}"
@@ -45,7 +48,8 @@ KIT="$SCRATCH/kit"
 (cd "$KIT/examples/_example" && "$ZIG" build --prefix "$SCRATCH/out/_example" --cache-dir "$SCRATCH/zig-cache") >"$SCRATCH/build.log" 2>&1
 DYLIB="$SCRATCH/out/_example/lib/lib_example.dylib"
 check "_example builds from the kit alone" "$([ -f "$DYLIB" ] && echo 1 || echo 0)"
-check "the dylib links no MLX of its own" "$(otool -L "$DYLIB" | grep -q mlx && echo 0 || echo 1)"
+LINKS="$(otool -L "$DYLIB")"
+check "the dylib links no MLX of its own" "$(grep -q mlx <<<"$LINKS" && echo 0 || echo 1)"
 
 echo "[2] plugin new | check | fixture | install"
 mlxs plugin new toy --kit "$KIT" --dir "$SCRATCH" >/dev/null 2>&1
@@ -55,8 +59,8 @@ check "plugin check passes the new plugin" "$(mlxs plugin check "$SCRATCH/toy" >
 PACK="$SCRATCH/models/t/example"
 mlxs plugin fixture "$DYLIB" "$PACK" >/dev/null 2>&1
 check "plugin fixture writes a pack" "$([ -f "$PACK/config.json" ] && [ -f "$PACK/tokenizer.json" ] && echo 1 || echo 0)"
-OUT="$(mlxs plugin check "$DYLIB" --model "$PACK" 2>&1)"
-check "plugin check --model: conformant, claims and parses the pack" "$(echo "$OUT" | grep -q 'claims and parses' && echo 1 || echo 0)"
+mlxs plugin check "$DYLIB" --model "$PACK" >"$SCRATCH/check.log" 2>&1
+check "plugin check --model into a file: conformant, claims and parses the pack" "$(grep -q 'passes the conformance suite' "$SCRATCH/check.log" && grep -q 'claims and parses' "$SCRATCH/check.log" && echo 1 || echo 0)"
 mlxs plugin install "$DYLIB" >/dev/null 2>&1
 RECEIPT="$FAKE_HOME/.mlx-serve/plugins/_example.json"
 SHA="$(shasum -a 256 "$FAKE_HOME/.mlx-serve/plugins/_example.dylib" 2>/dev/null | cut -d' ' -f1)"
@@ -156,6 +160,40 @@ if srv_wait_health "$URL" 120 0.5 "$SRV"; then
 else
     check "server with plugins off became healthy" 0
 fi
+srv_stop "$SRV"; SRV=""
+
+echo "[6] the kit's probe binds to host cells, and the binary exports every one"
+(cd "$KIT/checks/outside_probe" && "$ZIG" build -Doptimize="${OPTIMIZE:-ReleaseFast}" --prefix "$SCRATCH/out/_outside_probe" --cache-dir "$SCRATCH/zig-cache") >>"$SCRATCH/build.log" 2>&1
+PROBE="$SCRATCH/out/_outside_probe/lib/lib_outside_probe.dylib"
+CELL='^_mlx_serve_(shared_[A-Za-z0-9_]+|kernels_resolve)$'
+WANT="$(nm -u "$PROBE" 2>/dev/null | grep -E "$CELL" | sort -u)"
+OWN="$(nm -gU "$PROBE" 2>/dev/null | awk '{print $3}' | grep -E "$CELL")"
+HAVE="$(dyld_info -exports "$BIN" | awk '{print $2}' | grep -E "$CELL" | sort -u)"
+MISSING="$(comm -23 <(echo "$WANT") <(echo "$HAVE"))"
+# Every server cell (src/sdk/util/shared_cells.zig), whatever its layout hash.
+UNEXPORTED="$(comm -23 <(sed -n 's/^ *\.{ "\([a-z0-9_]*\)", .*/\1/p' "$ROOT/src/sdk/util/shared_cells.zig" | sort -u) \
+    <(echo "$HAVE" | sed -E 's/^_mlx_serve_shared_(tls_)?//; s/_[0-9a-f]{8}$//' | sort -u))"
+check "the probe imports host cells ($(echo "$WANT" | grep -c .)) and defines none of its own" "$([ -n "$WANT" ] && [ -z "$OWN" ] && echo 1 || echo 0)"
+check "the binary exports every cell the probe imports${MISSING:+ (missing: $(echo $MISSING))}" "$([ -n "$WANT" ] && [ -z "$MISSING" ] && echo 1 || echo 0)"
+check "the binary exports every server cell${UNEXPORTED:+ (missing: $(echo $UNEXPORTED))}" "$([ -n "$HAVE" ] && [ -z "$UNEXPORTED" ] && echo 1 || echo 0)"
+
+echo "[7] the probe's own test process reaches the server's facilities through Host; the binary keeps dsv41_row_qmv"
+(cd "$KIT/checks/outside_probe" && "$ZIG" build gpu-test -Doptimize="${OPTIMIZE:-ReleaseFast}" -Dmlx-lib="$ROOT/lib/mlx/lib" --cache-dir "$SCRATCH/zig-cache") >>"$SCRATCH/build.log" 2>&1
+GPU_RC=$?
+check "the probe's gpu-test passes: an event, an allocation and row_qmv through the process's Host" "$([ $GPU_RC = 0 ] && echo 1 || echo 0)"
+EXPORTS="$(dyld_info -exports "$BIN" | awk '{print $2}')"
+check "the binary exports dsv41_row_qmv, which a dylib built before HostGpu.row_qmv binds" "$(grep -qx '_dsv41_row_qmv' <<<"$EXPORTS" && echo 1 || echo 0)"
+
+echo "[8] a plugin's copy of a kit file that declares a server cell does not build, naming the cell and the copy"
+# The copy keeps the server cell's name and layout (err_name_last, a []const u8): built, it would bind to the server's.
+cp -R "$KIT/checks/outside_probe" "$KIT/checks/vendored_cell"
+sed 's|@import("shared.zig")|@import("mlx_serve").util.shared|' "$KIT/src/sdk/util/err_name.zig" >"$KIT/checks/vendored_cell/err_name_copy.zig"
+printf '\nexport fn _vendored_err_name() usize {\n    return @intFromPtr(@import("err_name_copy.zig").last_tls.get());\n}\n' >>"$KIT/checks/vendored_cell/plugin.zig"
+(cd "$KIT/checks/vendored_cell" && "$ZIG" build --prefix "$SCRATCH/out/vendored_cell" --cache-dir "$SCRATCH/zig-cache") >"$SCRATCH/vendored.log" 2>&1
+VBUILT=$?
+[ "$VBUILT" = 0 ] && echo "    built; it binds: $(nm -u "$SCRATCH/out/vendored_cell/lib/lib_outside_probe.dylib" 2>/dev/null | grep -E "$CELL" | grep err_name)"
+check "the copy does not build" "$([ "$VBUILT" != 0 ] && echo 1 || echo 0)"
+check "the error names the cell, the copy and the server's file" "$(grep -qE '"err_name_last" is declared in ([a-z_0-9]+\.)?err_name_copy, not in the server.s sdk/util/err_name.zig' "$SCRATCH/vendored.log" && echo 1 || echo 0)"
 
 echo
 echo "plugin kit: $PASS passed, $FAIL failed"

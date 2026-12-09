@@ -26,6 +26,8 @@ const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudge
 const dsparkCopyLen = @import("verify.zig").dsparkCopyLen;
 const mtp_lookup = @import("mtp_lookup.zig");
 const mtpBatchedAcceptGraph = @import("mtp/batched_graph.zig").mtpBatchedAcceptGraph;
+const mtpBatchedTypicalGraph = @import("mtp/batched_graph.zig").mtpBatchedTypicalGraph;
+const mtp_acceptance = @import("../../../sdk/spec/mtp_acceptance.zig");
 const MtpBatchedGraph = @import("mtp/batched_graph.zig").MtpBatchedGraph;
 const mtpSerialOneToken = @import("mtp/serial.zig").mtpSerialOneToken;
 const probsAllPositions = @import("../sampling/spec_sampling.zig").probsAllPositions;
@@ -58,9 +60,35 @@ pub fn dsparkArmFor(sampling: SamplingParams, logprobs_n: u32) DsparkArm {
         logprobs_n == 0;
     if (!clean) return .off;
     const greedy = sampling.temperature < 0.01 or sampling.top_k == 1;
+    // DSpark latches greedy vs stochastic once at init, so an armed phase temp that crosses 0.01 stays serial.
+    if (sampling.think_bound != null) if (sampling.thinking_temperature) |tt| {
+        if (sampling.top_k != 1 and (tt < 0.01) != (sampling.temperature < 0.01)) return .off;
+    };
     if (greedy) return .greedy;
     return .stochastic;
 }
+
+/// A sampled round's accept rule. `exact` (the default, lossless): draft k kept with probability min(1, p_k / q_k), the
+/// output distribution serial sampling's. `typical` (opt-in, LOSSY: the request's `mtp_acceptance`, `--mtp-typical
+/// <delta>`, or a served drafter's `NativeDrafter.default_typical`): draft k kept iff
+/// p_k > min(eps, delta * e^-H(p)), Medusa's form, deterministic, the first reject drawn from p
+/// (`mtpBatchedTypicalGraph`, the MTP head's graph). Greedy requests never reach either (argmax equality).
+pub const Rule = union(enum) { exact, typical: mtp_acceptance.Typical };
+
+/// The one owner of a sampled round's rule: typical only where the request asked for it (`typical` set) and the drafts
+/// are the model's own proposals. A draft copied from the context (a copy round, as a prompt lookup's) is a point mass
+/// the model did not propose: typical acceptance keeps it whenever the target clears its floor, so an echo of the
+/// context would feed itself; it keeps the exact rule.
+pub fn draftRule(typical: ?mtp_acceptance.Typical, context_draft: bool) Rule {
+    if (context_draft) return .exact;
+    return if (typical) |t| .{ .typical = t } else .exact;
+}
+
+/// The planted bug of the typical verdict's test: the floor's comparison inverted.
+pub var typical_plant = false;
+
+/// Where a sampled round's drafts came from: the model's stages (`model`), or the context (`context`, a copy round).
+pub const DraftSource = enum { model, context };
 
 /// Shared by dispatch and /props; this disables drafting, not resident stages.
 pub fn dsparkEnabled() bool {
@@ -112,11 +140,7 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         }
         if (try staysPlain(self, pol, allocator)) return try self.dsparkPlainPipelined(allocator);
         pol.plain_watch = null;
-        if (self.has_pending_logits or self.has_pending_token) switch (try self.drainPipelineForSpec(allocator)) {
-            .drained => |tok| return try mtpSerialOneToken(allocator, tok),
-            .stopped => return null,
-            .already_clean, .stay_disabled => return error.PipelineHalfState,
-        };
+        if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
     }
     if (try self.checkStop()) return null; // t1 is this block's first emit: stop before drafting
     if (plugin_driver.nativeDrafter(self.xfm) != null) return nativeRound(self, allocator);
@@ -234,7 +258,7 @@ fn nativeSampledRound(self: *Generator, allocator: std.mem.Allocator, plan: Nati
     errdefer if (!closed) {
         _ = plugin_driver.nativeFinish(self.xfm, &self.ctx, 0) catch 0;
     };
-    const drawn = try stochasticVerdict(self, v.logits, ids, self.xfm.config.vocab_size, ask.cap, if (v.law.ctx != null) v.law else null);
+    const drawn = try stochasticVerdict(self, v.logits, ids, self.xfm.config.vocab_size, ask.cap, if (v.law.ctx != null) v.law else null, draftRule(self.dspark_typical, plan.kind == .copy));
     const verdict = stopPending(drawn, ids, ask.stops);
     closed = true;
     const position = try plugin_driver.nativeFinish(self.xfm, &self.ctx, verdict.accepted);
@@ -286,8 +310,11 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         asks[i] = ask;
     }
     const xfm = gens[0].xfm;
+    // The plugin's fused round accepts by the exact rule: a slot under the typical rule takes the split round.
+    var typical = false;
+    for (gens) |gen| typical = typical or (gen.dspark_stochastic and gen.dspark_typical != null);
     // Fused GPU-side draft tree + sampling + accept path (zero host-side dense prob scatter or mid-round sync).
-    if (plugin_driver.nativeStepGroupAvail(xfm)) {
+    if (!typical and plugin_driver.nativeStepGroupAvail(xfm)) {
         var step_asks = asks;
         var copy_slices: [max][]const u32 = @splat(&.{});
         for (gens, allocs, 0..) |gen, alloc, i| {
@@ -379,8 +406,8 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         if (alike) {
             const mine = try groupProbsRow(filtered, at, @intCast(ids.len), xfm.s);
             defer _ = mlx.mlx_array_free(mine);
-            pend[k] = try acceptStartProbs(gens[k], mine, gens[k].nextDraw(), ids, vocab, law);
-        } else pend[k] = try acceptStart(gens[k], v.logits, ids, vocab, law);
+            pend[k] = try acceptStartProbs(gens[k], mine, gens[k].nextDraw(), ids, vocab, law, draftRule(gens[k].dspark_typical, plans[k].kind == .copy));
+        } else pend[k] = try acceptStart(gens[k], v.logits, ids, vocab, law, draftRule(gens[k].dspark_typical, plans[k].kind == .copy));
     }
     // The greedy slots' rows pick as one block, the trunk's own argmax under the serial sampler's suppress mask.
     var picked: ?CommittedArgmax = null;
@@ -402,6 +429,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         defer _ = mlx.mlx_vector_array_free(ev);
         for (pend[0..m]) |*p| if (p.*) |*x| {
             _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_p);
+            if (x.bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_q);
             _ = mlx.mlx_vector_array_append_value(ev, x.bg.corr_samples);
         };
         if (picked) |p| _ = mlx.mlx_vector_array_append_value(ev, p.lazy());
@@ -418,11 +446,11 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     for (gens, verified[0..m], pend[0..m], 0..) |gen, v, *p, k| {
         const ids = v.round.tokens[0..v.round.n];
         if (gen.dspark_stochastic) {
-            drawn[k] = if (p.*) |*x| try acceptRead(gen, x, asks[k].cap) else try stochasticVerdict(gen, v.logits, ids, vocab, asks[k].cap, null);
+            drawn[k] = if (p.*) |*x| try acceptRead(gen, x, asks[k].cap) else try stochasticVerdict(gen, v.logits, ids, vocab, asks[k].cap, null, .exact);
             verdicts[k] = stopPending(drawn[k], ids, asks[k].stops);
         } else {
             drawn[k] = greedyVerdict(ids, picks[row .. row + ids.len]);
-            verdicts[k] = drawn[k];
+            verdicts[k] = stopPending(drawn[k], ids, asks[k].stops);
             row += ids.len;
         }
         accepted[k] = verdicts[k].accepted;
@@ -441,7 +469,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
 
 /// What a greedy slot's round keeps: the drafts (`ids[1..]`) that are the trunk's pick for their row (`want[k]` follows
 /// `ids[k]`), and the pick after them.
-fn greedyVerdict(ids: []const u32, want: []const i32) Verdict {
+pub fn greedyVerdict(ids: []const u32, want: []const i32) Verdict {
     var a: u32 = 0;
     while (a + 1 < ids.len and want[a] == @as(i32, @intCast(ids[1 + a]))) a += 1;
     return .{ .accepted = a, .next_token = @intCast(want[a]) };
@@ -461,16 +489,26 @@ fn stackRows(logits: []const mlx.mlx_array, vocab: usize, s: mlx.mlx_stream) !ml
     return out;
 }
 
+fn drainDsparkPipeline(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    switch (try self.drainPipelineForSpec(allocator)) {
+        .drained => |tok| return try mtpSerialOneToken(allocator, tok),
+        .stopped => {
+            if (self.ssmWrittenInPlace() or self.xfm.ownsModuleDecodeState()) {
+                self.forwarded_stop = .{ self.next_token_id, 0 };
+                self.forwarded_stop_len = 1;
+            }
+            return null;
+        },
+        .already_clean, .stay_disabled => return error.PipelineHalfState,
+    }
+}
+
 /// One round of the served plugin's own drafter (`NativeDrafter.step`): its tokens and the trunk token after them.
 fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
     try plugin_settle.activate(self.xfm, &self.ctx);
     // A forced commit (`commitForcedTokens`) leaves its last token in the model's state, whatever `dspark_pol` is:
     // publish it and sample `t1` from its logits, so the drafter never takes it a second time.
-    if (self.has_pending_logits or self.has_pending_token) switch (try self.drainPipelineForSpec(allocator)) {
-        .drained => |tok| return try mtpSerialOneToken(allocator, tok),
-        .stopped => return null,
-        .already_clean, .stay_disabled => return error.PipelineHalfState,
-    };
+    if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
     const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens), abi.max_round_tokens - 1);
     var garbage: [spec_rounds.MAX_DRAFTS]u32 = undefined;
     const plan = try nativePlan(self, allocator, budget, &garbage);
@@ -486,7 +524,9 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     // Fused GPU-side draft tree + accept path for solo greedy & sampled requests (bypassed for load timing and keyed serial).
     const is_timing = if (self.dspark_pol) |*p| p.timing != null else false;
     const is_keyed = self.dspark_stochastic and env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling);
-    if (!is_timing and !is_keyed and plugin_driver.nativeStepGroupAvail(self.xfm)) {
+    // The plugin's fused round accepts by the exact rule: a request under the typical rule takes the split round.
+    const is_typical = self.dspark_stochastic and self.dspark_typical != null;
+    if (!is_timing and !is_keyed and !is_typical and plugin_driver.nativeStepGroupAvail(self.xfm)) {
         var copy_slice = plan.copy;
         if (copy_slice.len == 0) {
             if ((try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget))) |match| {
@@ -558,9 +598,9 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     const st = &mdl.dec_state.?;
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
     const round = if (self.dspark_stochastic)
-        try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &copy)
+        try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &copy, .context)
     else
-        try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &copy, cap);
+        try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &copy, cap, self.eos_token_ids);
     self.noteCopy(n, round.accepted);
     if (self.dspark_pol) |*pol| pol.copy.observe(found.?.suffix, @intCast(n), round.accepted);
     return self.commitDsparkRound(allocator, round, st.n);
@@ -589,9 +629,9 @@ pub fn dsparkStep(self: *Generator, allocator: std.mem.Allocator, comptime mod: 
         self.max_tokens,
     );
     const round = if (self.dspark_stochastic)
-        try self.dsparkStochasticRound(allocator, mod, mdl, t1, accepted_cap, null)
+        try self.dsparkStochasticRound(allocator, mod, mdl, t1, accepted_cap, null, .model)
     else
-        try mod.dsparkRound(mdl, allocator, &mdl.dec_state.?, t1, accepted_cap);
+        try mod.dsparkRound(mdl, allocator, &mdl.dec_state.?, t1, accepted_cap, self.eos_token_ids);
     return self.commitDsparkRound(allocator, round, mdl.dec_state.?.n);
 }
 
@@ -641,9 +681,9 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
     const verify_watch = io_util.Stopwatch.init(self.timer.io);
     const round = if (self.dspark_stochastic)
-        try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &d)
+        try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &d, .model)
     else
-        try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap);
+        try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap, self.eos_token_ids);
     const verify_ms = msSince(&verify_watch);
     if (d.len == 0) samplePlainMs(self, verify_ms);
     for (d.confidence[0..d.len], 0..) |c, k| {
@@ -705,11 +745,13 @@ pub fn nextDraw(self: *Generator) SamplingParams {
 /// (the toy-vocab exactness test's invariant), and the correction always
 /// derives from the ORIGINAL verify logits at the acceptance point — the
 /// house partial-accept invariant in sampled form.
-/// `copy`, when set, is the draft instead of the stages' (a one-hot proposal too).
-pub fn dsparkStochasticRound(self: *Generator, allocator: std.mem.Allocator, comptime mod: type, mdl: anytype, t1: u32, accepted_cap: u32, copy: ?*const mod.DsparkDraft) !mod.DsparkRound {
+/// `copy`, when set, is the draft instead of the stages' (a one-hot proposal too): the policy step's own stage draft, or
+/// the copy step's draft from the context. `source` says which, for the accept rule (`draftRule`).
+pub fn dsparkStochasticRound(self: *Generator, allocator: std.mem.Allocator, comptime mod: type, mdl: anytype, t1: u32, accepted_cap: u32, copy: ?*const mod.DsparkDraft, source: DraftSource) !mod.DsparkRound {
     var pending = if (copy) |d| try mod.dsparkBeginWith(mdl, allocator, &mdl.dec_state.?, t1, d) else try mod.dsparkBegin(mdl, allocator, &mdl.dec_state.?, t1);
     defer pending.deinit();
-    const verdict = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, null);
+    const drawn = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, null, draftRule(self.dspark_typical, source == .context));
+    const verdict = stopPending(drawn, pending.verify[0 .. pending.b + 1], self.eos_token_ids);
     pending.lapVerify(mdl);
 
     const round = try mod.dsparkFinish(mdl, allocator, &mdl.dec_state.?, &pending, verdict.accepted, verdict.next_token);
@@ -722,7 +764,7 @@ pub const Verdict = struct { accepted: u32, next_token: u32 };
 
 /// A drawn block ends on its stop id (`ids` = `t1`, then the drafts): accepted, the stop is the token pending after
 /// the drafts before it, so its row is never committed and the turn ends as often as the trunk ends it.
-fn stopPending(v: Verdict, ids: []const u32, stops: []const u32) Verdict {
+pub fn stopPending(v: Verdict, ids: []const u32, stops: []const u32) Verdict {
     for (ids[1 .. 1 + v.accepted], 0..) |id, k| {
         if (std.mem.indexOfScalar(u32, stops, id) != null) return .{ .accepted = @intCast(k), .next_token = id };
     }
@@ -734,11 +776,12 @@ fn stopPending(v: Verdict, ids: []const u32, stops: []const u32) Verdict {
 /// prefix is the residual sample at the first reject, or the bonus draw from the last row on a full accept. With
 /// MLX_SERVE_KEYED_SAMPLING a keyed request takes the serial verdict instead.
 /// `law`: the drafts' law `[drafts, vocab]` when the drafter drew them (accepted with min(1, p/q), the residual
-/// max(p - q, 0)); null = point masses (accepted with p).
-pub fn stochasticVerdict(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, accepted_cap: u32, law: ?mlx.mlx_array) !Verdict {
+/// max(p - q, 0)); null = point masses (accepted with p). Under `rule` `.typical` a draft is kept iff its p clears its
+/// row's floor, no uniform drawn, and the first reject is a draw from p itself.
+pub fn stochasticVerdict(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, accepted_cap: u32, law: ?mlx.mlx_array, rule: Rule) !Verdict {
     if (env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling)) return serialVerdict(self, vl_g, verify, vocab, accepted_cap);
     if (verify.len > 1) {
-        var p = try acceptStart(self, vl_g, verify, vocab, law);
+        var p = try acceptStart(self, vl_g, verify, vocab, law, rule);
         defer p.deinit();
         acceptKick(&p);
         return acceptRead(self, &p, accepted_cap);
@@ -779,6 +822,7 @@ pub const PendingAccept = struct {
     q_rows: [16]mlx.mlx_array = undefined,
     n_q: usize = 0,
     b: u32,
+    rule: Rule = .exact,
 
     pub fn deinit(p: *PendingAccept) void {
         p.bg.deinit();
@@ -787,8 +831,9 @@ pub const PendingAccept = struct {
     }
 };
 
-/// `stochasticVerdict`'s accept graph for `verify` (`[t1, drafts...]`, two rows or more) over its logits `vl_g`.
-pub fn acceptStart(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, law: ?mlx.mlx_array) !PendingAccept {
+/// `stochasticVerdict`'s accept graph for `verify` (`[t1, drafts...]`, two rows or more) over its logits `vl_g`, under
+/// `rule`.
+pub fn acceptStart(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, law: ?mlx.mlx_array, rule: Rule) !PendingAccept {
     const s = self.xfm.s;
     // Filtered target probs over every verify row: [b+1, V] -> [1, b+1, V].
     const vshape = [_]c_int{ 1, @intCast(verify.len), @intCast(vocab) };
@@ -798,15 +843,19 @@ pub fn acceptStart(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, v
     const sp = self.nextDraw();
     const probs_all = try probsAllPositions(vl3, sp, s);
     defer _ = mlx.mlx_array_free(probs_all);
-    return acceptStartProbs(self, probs_all, sp, verify, vocab, law);
+    return acceptStartProbs(self, probs_all, sp, verify, vocab, law, rule);
 }
 
-/// `acceptStart` over the rows' filtered probs `probs_all` `[1, b+1, V]` (`probsAllPositions` under `sp`).
-pub fn acceptStartProbs(self: *Generator, probs_all: mlx.mlx_array, sp: SamplingParams, verify: []const u32, vocab: usize, law: ?mlx.mlx_array) !PendingAccept {
+/// `acceptStart` over the rows' filtered probs `probs_all` `[1, b+1, V]` (`probsAllPositions` under `sp`). `.exact` keeps
+/// draft k with min(1, p/q) (p for a point mass); `.typical` gives each draft's p and its row's floor
+/// min(eps, delta * e^-H), its corrections drawn from p.
+pub fn acceptStartProbs(self: *Generator, probs_all: mlx.mlx_array, sp: SamplingParams, verify: []const u32, vocab: usize, law: ?mlx.mlx_array, rule: Rule) !PendingAccept {
     const s = self.xfm.s;
     const b: u32 = @intCast(verify.len - 1);
     if (law != null and b > 16) return error.SpecDraftLawTooWide;
-    var p: PendingAccept = .{ .bg = undefined, .b = b };
+    var p: PendingAccept = .{ .bg = undefined, .b = b, .rule = rule };
+    // The rounds the typical rule decided (`[spec-stats] dspark typical`): the proof it engaged, not only its setting.
+    if (rule == .typical) self.dspark_typical_rounds += 1;
     errdefer {
         for (p.draft_arrs[0..p.n_arrs]) |a| _ = mlx.mlx_array_free(a);
         for (p.q_rows[0..p.n_q]) |a| _ = mlx.mlx_array_free(a);
@@ -824,7 +873,12 @@ pub fn acceptStartProbs(self: *Generator, probs_all: mlx.mlx_array, sp: Sampling
         p.n_q += 1;
         try mlx.check(mlx.mlx_slice(&p.q_rows[k], q, &[_]c_int{ ki, 0 }, 2, &[_]c_int{ ki + 1, @intCast(vocab) }, 2, &[_]c_int{ 1, 1 }, 2, s));
     };
-    p.bg = try mtpBatchedAcceptGraph(probs_all, p.draft_arrs[0..b], if (law != null) p.q_rows[0..b] else null, b, sp, s);
+    const q_in: ?[]const mlx.mlx_array = if (law != null) p.q_rows[0..b] else null;
+    p.bg = switch (rule) {
+        .exact => try mtpBatchedAcceptGraph(probs_all, p.draft_arrs[0..b], q_in, b, sp, s),
+        // accept_p = p(draft), accept_q = the row's floor min(eps, delta * e^-H); the corrections draw from p.
+        .typical => |t| try mtpBatchedTypicalGraph(probs_all, p.draft_arrs[0..b], q_in, b, mtp_acceptance.param(.{ .typical = t }), sp, s),
+    };
     return p;
 }
 
@@ -833,6 +887,7 @@ pub fn acceptKick(p: *const PendingAccept) void {
     const ev = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ev);
     _ = mlx.mlx_vector_array_append_value(ev, p.bg.accept_p);
+    if (p.bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, p.bg.accept_q);
     _ = mlx.mlx_vector_array_append_value(ev, p.bg.corr_samples);
     _ = mlx.mlx_async_eval(ev);
 }
@@ -848,11 +903,17 @@ pub fn acceptRead(self: *Generator, p: *PendingAccept, accepted_cap: u32) !Verdi
         break :blk mlx.mlx_array_data_float32(bg.accept_q) orelse return error.MlxArrayDataNull;
     } else null;
     var accepted: u32 = 0;
-    while (accepted < p.b) {
-        const accept_prob = acceptProb(p_data[accepted], if (q_data) |q| q[accepted] else null);
-        const u: f32 = self.prng.random().float(f32);
-        if (u >= accept_prob) break;
-        accepted += 1;
+    switch (p.rule) {
+        .exact => while (accepted < p.b) {
+            const accept_prob = acceptProb(p_data[accepted], if (q_data) |q| q[accepted] else null);
+            const u: f32 = self.prng.random().float(f32);
+            if (u >= accept_prob) break;
+            accepted += 1;
+        },
+        .typical => {
+            const floor = q_data orelse return error.MlxArrayDataNull;
+            while (accepted < p.b and mtp_acceptance.typicalAccept(p_data[accepted], floor[accepted]) != typical_plant) accepted += 1;
+        },
     }
     // Pick the correction at the request-budget boundary and let the model's state roll back to that same point.
     accepted = @min(accepted, accepted_cap);
@@ -863,8 +924,9 @@ pub fn acceptRead(self: *Generator, p: *PendingAccept, accepted_cap: u32) !Verdi
 
 /// A draft's acceptance: min(1, p/q) for one drawn from law q (0 where q gave it none), p for a point mass.
 pub fn acceptProb(p: f32, q: ?f32) f32 {
-    const law = q orelse return @min(1.0, p);
-    return if (law > 0) @min(1.0, p / law) else 0;
+    const law = q orelse return mtp_acceptance.specAcceptProb(p, 1.0);
+    if (law <= 0) return 0;
+    return mtp_acceptance.specAcceptProb(p, law);
 }
 
 /// Whether a sampled request's rounds accept serially: its draws are keyed (`sampling.keyed`, its seed set), as
@@ -1230,6 +1292,14 @@ test "dsparkArmFor: greedy and stochastic arms gate on clean sampling" {
     try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6 }, 5));
     var c: Constraint = undefined;
     try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6, .constraint = &c }, 0));
+    // Phase temperature stays stochastic when both phases are sampled, falls back serial if armed and crossing 0.01,
+    // and leaves greedy requests unaffected when no think bound is armed.
+    const forced = [_]u32{11};
+    var tb = @import("../../../sdk/request/forced.zig").ThinkBound{ .budget = 100, .opener_id = 10, .closer_id = 11, .forced = &forced, .in_think = true };
+    try testing.expectEqual(Generator.DsparkArm.stochastic, Generator.dsparkArmFor(.{ .temperature = 0.6, .thinking_temperature = 0.9, .think_bound = &tb }, 0));
+    try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6, .thinking_temperature = 0.0, .think_bound = &tb }, 0));
+    try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.0, .thinking_temperature = 0.9, .think_bound = &tb }, 0));
+    try testing.expectEqual(Generator.DsparkArm.greedy, Generator.dsparkArmFor(.{ .temperature = 0.0, .thinking_temperature = 0.9 }, 0));
 }
 
 test "dsv4: stochastic dspark engages at sampled temperature and keeps the exit invariant (DSV4_MINI)" {
@@ -1355,6 +1425,53 @@ test "dspark drafting backoff: prose rounds that lose to the plain step are skip
     try testing.expect(echo.shouldDraft());
 }
 
+test "draftRule: typical only where the request asked for it and the drafts are the model's; a copied draft stays exact" {
+    const t: mtp_acceptance.Typical = .{ .delta = 0.3, .eps = 0.09 };
+    try testing.expectEqual(Rule.exact, draftRule(null, false));
+    try testing.expectEqual(Rule.exact, draftRule(null, true));
+    try testing.expectEqual(Rule{ .typical = t }, draftRule(t, false));
+    try testing.expectEqual(Rule.exact, draftRule(t, true));
+}
+
+// Bar: under the typical rule a draft whose p clears its row's floor min(eps, delta * e^-H) is always kept and one under
+// it never (exact keeps them 70% and 5% of the time), and each such round is counted; an inverted floor fails.
+test "dspark typical accept (GPU): the floor decides with no uniform, and every typical round is counted" {
+    if (env.get(._GPU_WINDOW_LOCKED) == null) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const V = 4;
+    // The draft's row and the bonus row, both p: H(p) = 0.871 nats, so delta 0.2 floors at 0.0837.
+    const row = [V]f32{ 0.7, 0.2, 0.05, 0.05 };
+    var pv: [2 * V]f32 = undefined;
+    @memcpy(pv[0..V], &row);
+    @memcpy(pv[V..], &row);
+    const probs = mlx.mlx_array_new_data(&pv, &[_]c_int{ 1, 2, V }, 3, .float32);
+    defer _ = mlx.mlx_array_free(probs);
+    var xfm: Transformer = undefined;
+    xfm.s = mlx.gpuStream();
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.prng = std.Random.DefaultPrng.init(7);
+    gen.dspark_typical_rounds = 0;
+    const rule: Rule = .{ .typical = .{ .delta = 0.2, .eps = 1.0 } };
+    var kept: [2]u32 = .{ 0, 0 };
+    for ([_]u32{ 0, 2 }, 0..) |x, ci| for (0..50) |trial| {
+        var pa = try acceptStartProbs(&gen, probs, .{ .temperature = 1, .seed = @intCast(100 + trial) }, &.{ 0, x }, V, null, rule);
+        defer pa.deinit();
+        acceptKick(&pa);
+        kept[ci] += (try acceptRead(&gen, &pa, 1)).accepted;
+    };
+    try testing.expectEqual(@as(u32, 50), kept[0]);
+    try testing.expectEqual(@as(u32, 0), kept[1]);
+    try testing.expectEqual(@as(u64, 100), gen.dspark_typical_rounds);
+    // Planted: the floor's comparison inverted drops the draft over the floor.
+    typical_plant = true;
+    defer typical_plant = false;
+    var planted = try acceptStartProbs(&gen, probs, .{ .temperature = 1, .seed = 1 }, &.{ 0, 0 }, V, null, rule);
+    defer planted.deinit();
+    acceptKick(&planted);
+    try testing.expectEqual(@as(u32, 0), (try acceptRead(&gen, &planted, 1)).accepted);
+}
+
 test "an accepted stop id is the pending token, and the drafts before it are what the round keeps" {
     const ids = [_]u32{ 11, 5, 9, 2 };
     const whole: Verdict = .{ .accepted = 3, .next_token = 40 };
@@ -1373,6 +1490,15 @@ test "a drawn draft is accepted with min(1, p/q), a point mass with p" {
     try testing.expectApproxEqAbs(@as(f32, 0.5), acceptProb(0.2, 0.4), 1e-7);
     try testing.expectEqual(@as(f32, 1), acceptProb(0.4, 0.2));
     try testing.expectEqual(@as(f32, 0), acceptProb(0.4, 0));
+    // Non-finite or negative densities reject (0).
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    try testing.expectEqual(@as(f32, 0), acceptProb(nan, null));
+    try testing.expectEqual(@as(f32, 0), acceptProb(nan, 0.5));
+    try testing.expectEqual(@as(f32, 0), acceptProb(0.5, nan));
+    try testing.expectEqual(@as(f32, 0), acceptProb(inf, 0.5));
+    try testing.expectEqual(@as(f32, 0), acceptProb(0.5, inf));
+    try testing.expectEqual(@as(f32, 0), acceptProb(-0.1, null));
 }
 
 // Bar: a greedy slot keeps the drafts that are the trunk's picks, and the pick after them is its next token.
@@ -1441,4 +1567,184 @@ test "samplePlainMs: concurrent requests share model plain-step learning without
     samplePlainMs(&b, 400);
     try testing.expect(xfm.dspark_plain.ms < 33.5);
     try testing.expectEqual(xfm.dspark_plain.ms, b.dspark_pol.?.plain.ms);
+}
+
+test "dsparkStep forwards stop ids to module dsparkRound and dsparkStochasticRound stops before first EOS" {
+    const FakeMod = struct {
+        const DsparkDraft = struct { ids: []const u32 };
+        const DsparkPhases = dsv4_mod.DsparkPhases;
+        const DsparkRound = dsv4_mod.DsparkRound;
+        const DsparkPending = struct {
+            vl_g: mlx.mlx_array,
+            verify: []const u32,
+            b: usize,
+            pub fn deinit(self: *@This()) void {
+                _ = mlx.mlx_array_free(self.vl_g);
+            }
+            pub fn lapVerify(_: *@This(), _: anytype) void {}
+        };
+        const DecState = struct { n: usize = 10 };
+        const Mdl = struct {
+            vocab: usize = 8,
+            s: mlx.mlx_stream,
+            ds_draft_ns: u64 = 0,
+            dec_state: ?DecState = DecState{},
+            seen_stops: []const u32 = &.{},
+        };
+
+        pub fn dsparkRound(m: *Mdl, a: std.mem.Allocator, st: *DecState, t1: u32, accepted_cap: usize, stops: []const u32) !DsparkRound {
+            m.seen_stops = stops;
+            const ids = [_]u32{ t1, 5, 2, 7 };
+            const want = [_]i32{ 5, 2, 7, 6 };
+            const cap_len = @min(ids.len, accepted_cap +| 1);
+            const v = stopPending(greedyVerdict(ids[0..cap_len], want[0..cap_len]), &ids, stops);
+            st.n += v.accepted + 1;
+            const tokens = try a.dupe(u32, ids[0 .. v.accepted + 1]);
+            return .{ .tokens = tokens, .next_token = v.next_token, .accepted = v.accepted };
+        }
+        pub fn dsparkBeginWith(m: *Mdl, _: std.mem.Allocator, _: *DecState, _: u32, d: *const DsparkDraft) !DsparkPending {
+            // 4 rows x 8 vocab: argmaxes match d.ids[1..4] = {5, 2(EOS), 7}, then 6.
+            var logits: [32]f32 = @splat(0);
+            logits[0 * 8 + 5] = 100;
+            logits[1 * 8 + 2] = 100;
+            logits[2 * 8 + 7] = 100;
+            logits[3 * 8 + 6] = 100;
+            const shape = [_]c_int{ 4, 8 };
+            const arr = mlx.mlx_array_new_data(&logits, &shape, 2, .float32);
+            errdefer _ = mlx.mlx_array_free(arr);
+            var out = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&out, arr));
+            _ = mlx.mlx_array_free(arr);
+            _ = m;
+            return .{ .vl_g = out, .verify = d.ids, .b = 3 };
+        }
+        pub fn dsparkBegin(_: *Mdl, _: std.mem.Allocator, _: *DecState, _: u32) !DsparkPending {
+            unreachable;
+        }
+        pub fn dsparkFinish(_: *Mdl, a: std.mem.Allocator, st: *DecState, pending: *DsparkPending, accepted: usize, next_token: u32) !DsparkRound {
+            st.n += accepted + 1;
+            const tokens = try a.dupe(u32, pending.verify[0 .. accepted + 1]);
+            return .{ .tokens = tokens, .next_token = next_token, .accepted = @intCast(accepted) };
+        }
+        pub fn dsparkObserve(_: *Mdl, _: DsparkPhases) void {}
+    };
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const ids = [_]u32{ 1, 5, 2, 7 }; // t1=1, drafts=[5, EOS=2, 7]
+    const draft: FakeMod.DsparkDraft = .{ .ids = &ids };
+    const eos = [_]u32{2};
+
+    var xfm: Transformer = undefined;
+    xfm.s = s;
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.eos_token_ids = &eos;
+    gen.dspark_typical = null;
+    gen.dspark_typical_rounds = 0;
+    gen.dspark_stochastic = false;
+    gen.dspark_attempted = 0;
+    gen.dspark_accepted_tokens = 0;
+    gen.next_token_id = 1;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 16;
+    gen.step = 10;
+    gen.last_cache_clear_step = 10;
+    var cache: @TypeOf(gen.ctx.cache.*) = undefined;
+    cache.step = 10;
+    gen.ctx = undefined;
+    gen.ctx.cache = &cache;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.prng = std.Random.DefaultPrng.init(42);
+
+    // 1. Greedy dsparkStep delegates to FakeMod.dsparkRound with gen.eos_token_ids: keeps [1, 5], next=2, state +2.
+    {
+        var mdl: FakeMod.Mdl = .{ .s = s };
+        gen.sampling = .{ .temperature = 0 };
+        const step_res = (try dsparkStep(&gen, testing.allocator, FakeMod, &mdl)).?;
+        defer testing.allocator.free(step_res.tokens);
+        try testing.expectEqualSlices(u32, &eos, mdl.seen_stops);
+        try testing.expectEqualSlices(u32, &.{ 1, 5 }, step_res.tokens);
+        try testing.expectEqual(@as(u32, 2), gen.next_token_id);
+        try testing.expectEqual(@as(usize, 12), mdl.dec_state.?.n);
+    }
+
+    // 2. Stochastic round cuts before EOS=2: keeps [1, 5], next_token=2, state advances by 2 (not 4).
+    {
+        var mdl: FakeMod.Mdl = .{ .s = s };
+        gen.sampling = .{ .temperature = 0.7, .seed = 42, .draw = 0 };
+        var r = try dsparkStochasticRound(&gen, testing.allocator, FakeMod, &mdl, 1, 10, &draft, .model);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqualSlices(u32, &.{ 1, 5 }, r.tokens);
+        try testing.expectEqual(@as(u32, 2), r.next_token);
+        try testing.expectEqual(@as(usize, 12), mdl.dec_state.?.n);
+    }
+}
+
+test "dspark plain-to-draft drain on pending EOS records forwarded_stop_len=1" {
+    const plugin_cfg = @import("../plugin/config.zig");
+    const plugin_drv = @import("../plugin/driver.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const table: abi.ModelTable = .{
+        .name = .of("dspark_fake"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = undefined,
+        .weights = undefined,
+        .spec = null,
+    };
+    var binding = plugin_cfg.Binding{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    var bound: plugin_drv.Bound = .{ .table = &table, .model = undefined };
+    var xfm: Transformer = undefined;
+    xfm.s = s;
+    xfm.plugin = &bound;
+    xfm.config = .{ .plugin = &binding };
+    xfm.ssm_entries = null;
+    xfm.moe_seq_offset = 0;
+    xfm.vision_embeddings = null;
+
+    const eos = [_]u32{2};
+    const tok_i32: i32 = 2;
+    const shape = [_]c_int{1};
+    const logits_shape = [_]c_int{ 1, 1, 4 };
+    var logits_buf = [_]f32{ 0, 0, 1, 0 };
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = xfm.defaultCtx();
+    gen.done = false;
+    gen.dspark_enabled = true;
+    gen.dspark_pol = .{};
+    gen.sampling = .{};
+    gen.logprobs_n = 0;
+    gen.step = 1;
+    gen.max_tokens = 10;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    const clock = @import("../../../sdk/testing/clock.zig");
+    var clk = clock.Frozen.init(std.testing.io);
+    gen.timer = io_util.Stopwatch.init(clk.io());
+    gen.generated_ids = .empty;
+    gen.eos_token_ids = &eos;
+    gen.consecutive_pad = 0;
+    gen.has_pending_token = true;
+    gen.pending_token = mlx.mlx_array_new_data(&tok_i32, &shape, 1, .int32);
+    gen.has_pending_logits = true;
+    gen.pending_logits = mlx.mlx_array_new_data(&logits_buf, &logits_shape, 3, .float32);
+    defer if (gen.has_pending_logits) {
+        _ = mlx.mlx_array_free(gen.pending_logits);
+    };
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+
+    try testing.expectEqual(@as(?DrafterStepResult, null), try nextDspark(&gen, testing.allocator));
+    try testing.expect(gen.done);
+    try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
+    try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
 }

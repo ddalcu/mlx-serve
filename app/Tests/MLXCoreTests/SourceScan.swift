@@ -22,34 +22,51 @@ enum SourceScan {
     /// failing for a reason that has nothing to do with what it checks, look
     /// here first.
     static func strippingComments(_ source: String) -> String {
-        var out = ""
-        out.reserveCapacity(source.count)
-        let chars = Array(source)
+        var bytes = Array(source.utf8)
+        let n = bytes.count
         var i = 0
         var inString = false, inLine = false, inBlock = false
-        while i < chars.count {
-            let c = chars[i]
-            let next: Character? = i + 1 < chars.count ? chars[i + 1] : nil
+        let quote: UInt8 = 0x22
+        let slash: UInt8 = 0x2F
+        let star: UInt8 = 0x2A
+        let backslash: UInt8 = 0x5C
+        let newline: UInt8 = 0x0A
+        let space: UInt8 = 0x20
+        while i < n {
+            let c = bytes[i]
+            let next: UInt8 = i + 1 < n ? bytes[i + 1] : 0
             if inLine {
-                if c == "\n" { inLine = false; out.append(c) } else { out.append(" ") }
+                if c == newline { inLine = false } else { bytes[i] = space }
             } else if inBlock {
-                if c == "*", next == "/" { inBlock = false; out += "  "; i += 2; continue }
-                out.append(c == "\n" ? c : " ")
+                if c == star && next == slash {
+                    inBlock = false
+                    bytes[i] = space
+                    bytes[i + 1] = space
+                    i += 2
+                    continue
+                }
+                if c != newline { bytes[i] = space }
             } else if inString {
-                out.append(c)
-                if c == "\\", let n = next { out.append(n); i += 2; continue }
-                if c == "\"" { inString = false }
-            } else if c == "/", next == "/" {
-                inLine = true; out += "  "; i += 2; continue
-            } else if c == "/", next == "*" {
-                inBlock = true; out += "  "; i += 2; continue
-            } else {
-                if c == "\"" { inString = true }
-                out.append(c)
+                if c == backslash && i + 1 < n { i += 2; continue }
+                if c == quote { inString = false }
+            } else if c == slash && next == slash {
+                inLine = true
+                bytes[i] = space
+                bytes[i + 1] = space
+                i += 2
+                continue
+            } else if c == slash && next == star {
+                inBlock = true
+                bytes[i] = space
+                bytes[i + 1] = space
+                i += 2
+                continue
+            } else if c == quote {
+                inString = true
             }
             i += 1
         }
-        return out
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// How many times `needle` occurs.

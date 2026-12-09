@@ -252,9 +252,7 @@ pub fn linearWith(s: mlx.mlx_stream, x: A, w: A, v: Variant) !?A {
     if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(w) != dt) return null;
     // a loaded (evaluated) row-major weight, its strides (K, 1): a view would be copied whole every call (the kernel takes
     // its arrays row contiguous), and an unevaluated array's strides are not its layout yet
-    var w_ok = false;
-    if (mlx._mlx_array_is_available(&w_ok, w) != 0 or !w_ok) return null;
-    const wst = mlx.mlx_array_strides(w);
+    const wst = mlx.arrayStridesIfAvailable(w) orelse return null;
     if (wst[1] != 1 or (wst[0] != @as(usize, @intCast(ws[1])) and ws[0] != 1)) return null;
     const sh = (try shapeFor(@intCast(ws[0]), @intCast(xs[1]), dt, v)) orelse return null;
     const cfg = try configFor(sh, rows);

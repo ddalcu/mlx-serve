@@ -40,22 +40,53 @@ pub fn int8Resident(dir: *const PackDir, rel: []const u8) ?u64 {
     return w8a8_bill.residentFromHeader(a, hdr[0..len], eligible);
 }
 
-/// The DiT's shards (`transformer/*.safetensors`, else the top-level ones `isDitShardName` names): their file
-/// bytes, or resident under `w8a8`.
-pub fn ditBytes(dir: *const PackDir, w8a8: bool) u64 {
+/// The DiT's shards: `transformer/*.safetensors`, else the top-level ones `isDitShardName` names.
+const DitShards = struct {
+    folder: []const u8,
+    it: @import("../../abi/common.zig").Entries,
+    pbuf: [1024]u8 = undefined,
+
+    fn next(self: *DitShards) ?[]const u8 {
+        while (self.it.next()) |e| {
+            if (!isShard(e) or (self.folder.len == 0 and !isDitShardName(e))) continue;
+            return join(&self.pbuf, self.folder, e) orelse continue;
+        }
+        return null;
+    }
+};
+
+fn ditShards(dir: *const PackDir, buf: []u8) ?DitShards {
     const folder: []const u8 = if (dir.has("transformer")) "transformer" else "";
+    return .{ .folder = folder, .it = dir.entries(folder, buf) orelse return null };
+}
+
+/// The DiT's shards' file bytes, or resident under `w8a8`.
+pub fn ditBytes(dir: *const PackDir, w8a8: bool) u64 {
     var buf: [list_cap]u8 = undefined;
-    var it = dir.entries(folder, &buf) orelse return 0;
+    var shards = ditShards(dir, &buf) orelse return 0;
     var total: u64 = 0;
-    var pbuf: [1024]u8 = undefined;
-    while (it.next()) |e| {
-        if (!isShard(e) or (folder.len == 0 and !isDitShardName(e))) continue;
-        const rel = join(&pbuf, folder, e) orelse continue;
+    while (shards.next()) |rel| {
         const size = dir.fileBytes(rel);
         if (size == 0) continue;
         total += if (w8a8) int8Resident(dir, rel) orelse size else size;
     }
     return total;
+}
+
+/// Whether the DiT ships affine-quantized (its projections carry `.scales`). An ANE seam reads only a packed DiT,
+/// so a backend keeps the packed weights for it only then; a bf16 DiT converts under `--w8a8` as without it.
+pub fn ditQuantized(dir: *const PackDir) bool {
+    var buf: [list_cap]u8 = undefined;
+    var shards = ditShards(dir, &buf) orelse return false;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const hdr = arena.allocator().alloc(u8, 64 << 20) catch return false;
+    while (shards.next()) |rel| {
+        var len: usize = 0;
+        if (!dir.safetensors_header(dir.ctx, .of(rel), hdr.ptr, hdr.len, &len).isOk()) continue;
+        if (std.mem.indexOf(u8, hdr[0..len], ".scales\"") != null) return true;
+    }
+    return false;
 }
 
 /// The pack's weights (`bill.safetensorsIn`) as a backend whose DiT loaders convert under `--w8a8` holds them
@@ -98,4 +129,21 @@ test "pack bytes: a converted DiT bills its int8 copy, the rest of the pack its 
     // The 64x256 bf16 projection (32 KiB) becomes 64x256 int8 + 4 bytes per row.
     try testing.expectEqual(files - 64 * 256 * 2 + 64 * 256 + 4 * 64, residentWeights(&dir, &on, true));
     try testing.expectEqual(files, residentWeights(&dir, &on, false));
+    try testing.expect(!ditQuantized(&dir));
+}
+
+test "pack bytes: a DiT whose projections carry scales is quantized, a bf16 one is not" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dit = tensors.Tensors.init(a, 1);
+    try dit.words("blocks.0.mlp.gate.weight", .{}, &.{ 64, 32 });
+    try dit.rand("blocks.0.mlp.gate.scales", .{}, &.{ 64, 4 }, .BF16, 1);
+    try dit.rand("blocks.0.mlp.gate.biases", .{}, &.{ 64, 4 }, .BF16, 1);
+    const mem: fixture.MemDir = .{ .files = &.{
+        .{ .name = "transformer_mixed_4_8.safetensors", .bytes = try dit.bytes() },
+        .{ .name = "config.json", .bytes = "{}" },
+    } };
+    const dir = mem.packDir();
+    try testing.expect(ditQuantized(&dir));
 }

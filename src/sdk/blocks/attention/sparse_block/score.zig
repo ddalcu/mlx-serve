@@ -100,7 +100,9 @@ pub fn qsaPooledRowContiguous(pooled: mlx.mlx_array) bool {
     if (mlx.mlx_array_ndim(pooled) != 3) return false;
     const ps = mlx.getShape(pooled);
     if (ps[0] != 1 or ps[2] != 128) return false;
-    const st = mlx.mlx_array_strides(pooled);
+    // `msv_qsa_score` has `ensure_row_contiguous = true`, so an unevaluated `pooled` is safe;
+    // only decline when an evaluated `pooled` is known non-contiguous.
+    const st = mlx.arrayStridesIfAvailable(pooled) orelse return true;
     return st[2] == 1 and st[1] == 128;
 }
 
@@ -117,20 +119,24 @@ pub fn qsaScoreRowsPerTg(layout: QsaScoreLayout, nsg: c_int) c_int {
     return nsg * (if (layout == .h4) @as(c_int, 16) else 4);
 }
 
-pub fn qsaScoreNsh(nslab: u32, ngrp: u32, layout: QsaScoreLayout) u32 {
-    const slabs_per: u32 = if (layout == .h4) 32 else 1;
-    var nsh: u32 = @max(@as(u32, 1), nslab / slabs_per);
-    const min_nsh: u32 = @max(@as(u32, 1), (256 + ngrp - 1) / ngrp);
-    if (nsh < min_nsh) nsh = min_nsh;
-    if (nsh > nslab) nsh = nslab;
-    return nsh;
+pub const QSA_SCORE_SLAB_BLOCKS: c_int = 64;
+
+pub fn qsaScoreNslab(nb: c_int) u32 {
+    return @intCast(@divTrunc(nb + QSA_SCORE_SLAB_BLOCKS - 1, QSA_SCORE_SLAB_BLOCKS));
+}
+
+/// One threadgroup per (row-group, slab): direct-tensor cooperative matmul2d holds no
+/// persistent Q register tile across slabs, so exposing every slab to the GPU scheduler
+/// gives full occupancy with zero threadgroup memory.
+pub fn qsaScoreNsh(nslab: u32) u32 {
+    return @max(@as(u32, 1), nslab);
 }
 
 pub const QSA_SCORE_KERNEL_HEADER = @import("../kv_quant_attn.zig").QSA_SCORE_KERNEL_HEADER;
 
-// The lane -> (row, col) map (`fm`/`fn`) is the matmul2d cooperative-fragment layout,
-// hand-derived from the SDK; every A, B and C fragment must use it. K stays 8 ascending
-// 16-deep `op.run` calls: that is the stock tf32 GEMM's order and the bit-identity contract.
+// Cooperative MPP matmul2d over direct Q and POOL tensor views (zero threadgroup memory,
+// zero barriers). K stays 8 ascending 16-deep `op.run` calls: that is the stock tf32
+// GEMM's order and the bit-identity contract.
 pub const QSA_SCORE_KERNEL_SOURCE = kernelSource("kernels/attention/qsa_score.metal");
 
 const QsaScoreCfgKey = struct { nsg: c_int, rows: c_int, nb: c_int, layout: u8 };
@@ -202,6 +208,7 @@ fn qsaScoreFusedFillConfig(config: mlx.mlx_fast_metal_kernel_config, rows: c_int
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, nsg * 32, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSGVAL", nsg));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "USEH4VAL", if (layout == .h4) 1 else 0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SLABVAL", QSA_SCORE_SLAB_BLOCKS));
 }
 
 fn qsaScoreFusedDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array) !mlx.mlx_array {
@@ -213,8 +220,8 @@ fn qsaScoreFusedDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_ar
     const nsg = qsaScoreNsg(layout);
     const r_tg = qsaScoreRowsPerTg(layout, nsg);
     const ngrp: c_int = @divTrunc(rows + r_tg - 1, r_tg);
-    const nslab: u32 = @intCast(@divTrunc(nb + 31, 32));
-    const nsh: c_int = @intCast(qsaScoreNsh(nslab, @intCast(ngrp), layout));
+    const nslab: u32 = qsaScoreNslab(nb);
+    const nsh: c_int = @intCast(qsaScoreNsh(nslab));
     const kernel = try getQsaScoreKernel();
     const key = QsaScoreCfgKey{
         .nsg = nsg,
@@ -730,8 +737,8 @@ test "qsa score fused: sizing policy" {
     try testing.expectEqual(@as(c_int, 8), qsaScoreNsg(.h4));
     try testing.expectEqual(@as(c_int, 16), qsaScoreRowsPerTg(.base, 4));
     try testing.expectEqual(@as(c_int, 128), qsaScoreRowsPerTg(.h4, 8));
-    try testing.expectEqual(@as(u32, 64), qsaScoreNsh(64, 1, .base));
-    try testing.expectEqual(@as(u32, 32), qsaScoreNsh(1024, 8, .h4));
+    try testing.expectEqual(@as(u32, 64), qsaScoreNsh(64));
+    try testing.expectEqual(@as(u32, 1024), qsaScoreNsh(1024));
     const saved_fused = qsa_score_fused_override;
     const saved_nax = verify_qmm_nax_vars.vqmm_nax_probe_override;
     const saved_sheet = qsa_score_sheet_mb_override;
@@ -786,3 +793,7 @@ test "qsa score fused: the argpartition decline arm consumes the fused sheet" {
     defer _ = mlx.mlx_array_free(ids_a);
     try testing.expect(try qsaArraysAllEqual(ids_k, ids_a, s));
 }
+
+
+
+

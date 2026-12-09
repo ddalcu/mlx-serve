@@ -57,11 +57,9 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
         .imports = &.{
             .{ .name = "build_options", .module = ios_options.createModule() },
             .{ .name = "mlx_steel_sources", .module = embedded.mlx_steel_sources },
-            .{ .name = "opencode2_plugin", .module = embedded.opencode2_plugin },
             .{ .name = "agent_skills", .module = embedded.agent_skills },
         },
     });
-    _ = libs.addExl3Module(b, mod, ios_target, .ReleaseFast);
 
     // Apple cross-compiles don't auto-resolve the SDK's libc/frameworks from
     // --sysroot alone, so wire them explicitly (resolved per slice via xcrun).
@@ -82,14 +80,10 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
     mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{ios_sdk}) });
     mod.addFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{ios_sdk}) });
 
-    // Headers for the @import("jinja_c")/@import("stb") sites (jinja_wrapper.h,
-    // stb_image.h, webp/decode.h). The matching static archives are linked by
-    // Xcode at final app-link time.
-    mod.addIncludePath(b.path("lib/jinja_cpp"));
+    const c_modules: libs.CModules = .init(b, ios_target, .ReleaseFast);
     mod.addIncludePath(.{ .cwd_relative = ios_include });
-    mod.addImport("jinja_c", libs.addCHeaderModule(b, b.path("lib/jinja_cpp/jinja_wrapper.h"), b.path("lib/jinja_cpp"), ios_target, .ReleaseFast, ios_sdk));
-    mod.addImport("stb", libs.addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), ios_target, .ReleaseFast, ios_sdk));
-    mod.addImport("webp", libs.addCHeaderModule(b, .{ .cwd_relative = b.fmt("{s}/webp/decode.h", .{ios_include}) }, .{ .cwd_relative = ios_include }, ios_target, .ReleaseFast, ios_sdk));
+    mod.addImport("stb", c_modules.stb);
+    mod.addImport("webp", c_modules.webp);
     libs.addVendoredSources(b, mod);
 
     const lib = b.addLibrary(.{

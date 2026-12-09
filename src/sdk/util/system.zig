@@ -234,16 +234,13 @@ pub const ReturnLag = struct {
 };
 
 const ReturnLagState = struct { mtx: os_mutex.Mutex = .{}, lag: ReturnLag = .{} };
-pub const return_lag_shared = @import("shared.zig").Shared(ReturnLagState, "mem_return_lag", .{});
+pub const return_lag_shared = @import("shared.zig").Shared(ReturnLagState, "mem_return_lag", .{}, @This());
 
 fn returnedNotShown(os_free: u64) u64 {
     if (comptime !is_macos) return 0;
     if (os_free == 0) return 0;
-    var active: usize = 0;
-    var pool: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
-    _ = mlx.mlx_get_cache_memory(&pool);
-    var footprint: u64 = @as(u64, active) +| pool;
+    const m = memoryNow();
+    var footprint: u64 = m.active +| m.pool;
     var now_ms = crt.monotonicMs();
     if (reading_override) |r| {
         footprint = r.footprint;
@@ -258,18 +255,84 @@ fn returnedNotShown(os_free: u64) u64 {
 /// Test seam: the kernel's counts, MLX's footprint and the clock, read in place of the machine's.
 pub var reading_override: ?struct { vm: DarwinVm, footprint: u64, now_ms: i64 } = null;
 
+/// Test seam for the two free-RAM readings `memory_ceiling.freeFor` takes from the machine.
+pub const MachineFree = struct { idle: u64, request: u64 };
+
+/// Operator and test overrides of the machine's memory limits, shared across `-Dunits` so
+/// `mlx.applyWiredPolicy` (called from plugins too) honors `--gpu-ceiling-gib`, `--memory-preset`,
+/// and `MLX_SERVE_GPU_CEILING_MB`.
+pub const MemoryOverrides = struct {
+    wired_limit_mb: ?u64 = null,
+    static_ceiling: ?u64 = null,
+    machine_free: ?MachineFree = null,
+    device_working_set: ?u64 = null,
+    mlx: ?MlxMemory = null,
+    load_available: ?u64 = null,
+};
+pub const memory_overrides_shared = @import("shared.zig").Shared(MemoryOverrides, "memory_overrides", .{}, @This());
+pub inline fn memoryOverrides() *MemoryOverrides {
+    return memory_overrides_shared.get();
+}
+
+/// MLX's own memory: bytes live arrays hold (`active`) and freed buffers its pool keeps for reuse (`pool`).
+pub const MlxMemory = struct { active: u64, pool: u64 };
+
+/// THE reading of MLX's memory every admission, ceiling and bill takes, or a test's planted one
+/// (`MemoryOverrides.mlx`): a test that read the live figure itself raced every free still in flight.
+pub fn memoryNow() MlxMemory {
+    if (memoryOverrides().mlx) |m| return m;
+    var active: usize = 0;
+    var pool: usize = 0;
+    _ = mlx.mlx_get_active_memory(&active);
+    _ = mlx.mlx_get_cache_memory(&pool);
+    return .{ .active = active, .pool = pool };
+}
+
+/// Metal's recommended working set, or a test's stand-in for it (`MemoryOverrides.device_working_set`).
+pub fn metalWorkingSet() u64 {
+    return memoryOverrides().device_working_set orelse mlx.maxRecommendedWorkingSet();
+}
+
+/// PURE: the working set a forced ceiling leaves on a device reporting `device` (0 = unknown: CI, no GPU, where the
+/// forced value stands in).
+pub fn workingSetFor(forced: ?u64, device: u64) u64 {
+    const f = forced orelse return device;
+    return if (device > 0) @min(f, device) else f;
+}
+
+/// THE working-set limit every bill reads: Metal's recommended working set, lowered to the operator's forced ceiling
+/// (`--gpu-ceiling-gib`, `--memory-preset`, `MLX_SERVE_GPU_CEILING_MB`) when one is set; 0 when neither is known.
+/// A forced ceiling plans a big Mac as a smaller one, never past what Metal grants. A bill that reads
+/// `mlx.maxRecommendedWorkingSet()` itself escapes the forced ceiling.
+pub fn deviceWorkingSet() u64 {
+    return workingSetFor(memoryOverrides().static_ceiling, metalWorkingSet());
+}
+
 /// `getAvailableMemBytes` for a model load (`computeLoadAvailableBytes`). Other hosts' readings
 /// already count what their OS reclaims (Linux `MemAvailable`, Windows `ullAvailPhys`).
 pub fn getLoadAvailableMemBytes() u64 {
+    if (memoryOverrides().load_available) |v| return v;
     return memoryPool(mlx.weightsInDeviceMemory(), mlx.freeDeviceMemory(), hostLoadAvailableMemBytes());
 }
 
 /// RAM a new wiring or allocation can take beside everything resident: `getLoadAvailableMemBytes` less the
 /// OS reserve, which macOS's figure already leaves out.
 pub fn getLoadRoomBytes() u64 {
-    const avail = getLoadAvailableMemBytes();
-    if (comptime builtin.os.tag == .macos) return avail;
-    return avail -| osReserveBytes(getTotalMemBytes(), mlx.weightsInDeviceMemory());
+    return tryGetLoadRoomBytes() orelse 0;
+}
+
+/// Same as `getLoadRoomBytes`, returning `null` only when the OS memory query fails (distinct from 0 bytes
+/// of remaining headroom on a tight box).
+pub fn tryGetLoadRoomBytes() ?u64 {
+    if (mlx.weightsInDeviceMemory()) {
+        const free = mlx.freeDeviceMemory();
+        if (free == 0) return null;
+        return free -| osReserveBytes(mlx.maxRecommendedWorkingSet(), true);
+    }
+    if (comptime builtin.os.tag == .macos) return darwinLoadRoomBytes();
+    const total = hostTotalMemBytes();
+    if (total == 0) return null;
+    return hostAvailableMemBytes() -| osReserveBytes(total, false);
 }
 
 pub fn parsePressureOverride(raw: []const u8) ?u32 {
@@ -326,7 +389,7 @@ pub fn osReserveBytes(total_ram: u64, device_pool: bool) u64 {
 
 /// `--os-reserve-gib N` in bytes; 0 turns the reserve off. Null = the automatic eighth.
 /// Shared: the host parses the flag, the engine's admission reads it.
-pub const os_reserve_shared = @import("shared.zig").Shared(?u64, "os_reserve_override", null);
+pub const os_reserve_shared = @import("shared.zig").Shared(?u64, "os_reserve_override", null, @This());
 pub inline fn osReserveOverride() *?u64 {
     return os_reserve_shared.get();
 }
@@ -347,13 +410,18 @@ fn darwinFree(v: DarwinVm) u64 {
     return computeAvailableBytes(v.total, v.vm.free_count, v.vm.speculative_count, v.vm.external_page_count, v.vm.purgeable_count, v.vm.wire_count, v.vm.compressor_page_count, v.page);
 }
 
-fn hostLoadAvailableMemBytes() u64 {
-    if (comptime builtin.os.tag != .macos) return hostAvailableMemBytes();
-    const v = darwinVm() orelse return 0;
+fn darwinLoadRoomBytes() ?u64 {
+    const v = darwinVm() orelse return null;
+    if (v.total == 0) return null;
     const room = computeLoadAvailableBytes(v.total, v.vm.wire_count, v.vm.compressor_page_count, v.page, osReserveBytes(v.total, false));
     // MLX's buffers are wired, so this figure shows a return as late as the free one. The credit follows the free
     // figure from every reader: fed this one here and the free one elsewhere, each reading would wipe the other's.
     return room +| returnedNotShown(darwinFree(v));
+}
+
+fn hostLoadAvailableMemBytes() u64 {
+    if (comptime builtin.os.tag != .macos) return hostAvailableMemBytes();
+    return darwinLoadRoomBytes() orelse 0;
 }
 
 const DarwinVm = struct { total: u64, page: u64, vm: VmStats64 };

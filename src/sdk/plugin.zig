@@ -8,6 +8,7 @@ const media_abi = @import("../abi/media.zig");
 const quant_abi = @import("../abi/quant.zig");
 const engine_abi = @import("../abi/engine.zig");
 const dylib_abi = @import("../abi/dylib.zig");
+const json_text = @import("util/json_text.zig");
 
 const Str = common.Str;
 const Claim = common.Claim;
@@ -171,6 +172,75 @@ pub fn exportAll(comptime mods: []const type) void {
     inline for (mods) |M| @export(&M.table, .{ .name = common.exportName(M.plugin.name, tableVersion(M.plugin.kind)) });
 }
 
+fn stubMediaLoad(_: *const media_abi.LoadCtx, out: *common.Verdict) callconv(.c) ?*anyopaque {
+    out.* = common.Verdict.refuse(.unsupported, "config-only test stub");
+    return null;
+}
+fn stubMediaUnload(_: *anyopaque) callconv(.c) void {}
+fn stubMediaStep(_: *anyopaque, _: *const media_abi.Request, _: *const media_abi.Progress) callconv(.c) common.Verdict {
+    return common.Verdict.refuse(.unsupported, "config-only test stub");
+}
+fn stubMediaEncode(_: *anyopaque, _: *common.Str) callconv(.c) common.Verdict {
+    return common.Verdict.refuse(.unsupported, "config-only test stub");
+}
+
+/// Exports config-only `MediaTable`s (`claims`, `caps`, `bill_*`, `modality`, `required_file` from `config.zig`;
+/// load/step/encode stubbed) so a split test binary resolves `externEntries` without compiling those plugins' bodies.
+pub fn exportMediaConfigStubs(comptime configs: []const type) void {
+    inline for (configs) |C| {
+        const S = struct {
+            const table: media_abi.MediaTable = .{
+                .name = common.Str.of(C.plugin.name),
+                .claims = C.claims,
+                .required_file = common.Str.of(C.required_file),
+                .modality = C.modality,
+                .caps = &C.caps,
+                .bill_load = &C.billLoad,
+                .bill_request = &C.billRequest,
+                .load = &stubMediaLoad,
+                .unload = &stubMediaUnload,
+                .step = &stubMediaStep,
+                .encode = &stubMediaEncode,
+            };
+        };
+        @export(&S.table, .{ .name = common.exportName(C.plugin.name, media_abi.version) });
+    }
+}
+
+fn stubModelBill(_: *const model_abi.Parsed, _: *const model_abi.Shape, out: *model_abi.Bill) callconv(.c) void {
+    out.* = .{};
+}
+fn stubModelLoad(_: *const model_abi.LoadCtx, out: *common.Verdict) callconv(.c) ?*anyopaque {
+    out.* = common.Verdict.refuse(.unsupported, "config-only test stub");
+    return null;
+}
+fn stubModelUnload(_: *anyopaque) callconv(.c) void {}
+fn stubModelForward(_: *anyopaque, _: *const model_abi.Forward, _: *model_abi.ForwardOut) callconv(.c) common.Verdict {
+    return common.Verdict.refuse(.unsupported, "config-only test stub");
+}
+
+/// Exports config-only `ModelTable`s (`claims`, `parse`, `free_parsed` from `config.zig`; load/forward stubbed)
+/// so a media-only split test binary resolves `externEntries` without compiling LLM plugin bodies.
+pub fn exportModelConfigStubs(comptime configs: []const type) void {
+    inline for (configs) |C| {
+        const S = struct {
+            const table: model_abi.ModelTable = .{
+                .name = common.Str.of(C.plugin.name),
+                .claims = C.claims,
+                .parse = &C.parse,
+                .free_parsed = &C.freeParsed,
+                .bill = &stubModelBill,
+                .load = &stubModelLoad,
+                .unload = &stubModelUnload,
+                .forward = &stubModelForward,
+                .cache = &.{},
+                .weights = &.{},
+            };
+        };
+        @export(&S.table, .{ .name = common.exportName(C.plugin.name, model_abi.version) });
+    }
+}
+
 /// Each entry's claim on one pack, into `out` (one per entry). Quant plugins claim no packs.
 pub fn claimsOf(list: []const Entry, model_type: []const u8, config_json: []const u8, dir: *const PackDir, out: []Claim) []Claim {
     for (list, out[0..list.len]) |e, *c| c.* = if (e.model) |t|
@@ -185,7 +255,8 @@ pub fn claimsOf(list: []const Entry, model_type: []const u8, config_json: []cons
 /// The root `model_type` of a config.json; empty when it has none or is not JSON.
 pub fn modelTypeOf(a: std.mem.Allocator, config_json: []const u8) ![]const u8 {
     const C = struct { model_type: []const u8 = "" };
-    const parsed = std.json.parseFromSliceLeaky(C, a, config_json, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+    const clean = try json_text.quoteNonFiniteIfNeeded(a, config_json);
+    const parsed = std.json.parseFromSliceLeaky(C, a, clean, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
         error.OutOfMemory => return e,
         else => return "",
     };
@@ -210,6 +281,7 @@ test "sdk plugin: the root model_type of a config, empty for none or for a broke
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("laguna", try modelTypeOf(arena.allocator(), "{\"model_type\":\"laguna\",\"x\":[1]}"));
+    try testing.expectEqualStrings("nemotron_h", try modelTypeOf(arena.allocator(), "{\"time_step_limit\":[0.0,Infinity],\"x\":NaN,\"model_type\":\"nemotron_h\"}"));
     try testing.expectEqualStrings("", try modelTypeOf(arena.allocator(), "{\"text_config\":{\"model_type\":\"q\"}}"));
     try testing.expectEqualStrings("", try modelTypeOf(arena.allocator(), "{"));
 }

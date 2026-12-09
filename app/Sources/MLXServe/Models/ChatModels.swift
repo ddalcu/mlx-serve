@@ -325,6 +325,7 @@ struct ChatVideo: Identifiable, Codable, Equatable {
 }
 
 struct ChatMessage: Identifiable, Codable, Equatable {
+    var contextCheckpoint: ContextCheckpoint? = nil
     let id: UUID
     var role: Role
     var content: String
@@ -374,6 +375,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     /// reader keep reading `content` and never learn this field exists.
     var revisions: [MessageRevision] = []
     var activeRevision: Int = 0
+    var isLegacyFailure: Bool { role == .assistant && content.contains("couldn't generate a response") }
 
     enum Role: String, Codable {
         case system, user, assistant
@@ -393,6 +395,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, role, content, reasoningContent, isStreaming, timestamp
+        case contextCheckpoint
         case agentPlan, toolResults, isAgentSummary
         case promptTokens, completionTokens, tokensPerSecond, thinkingSeconds
         case toolCallId, toolName, toolCalls, images, videos, audio, failedRetry, processHandles
@@ -403,6 +406,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         role = try c.decode(Role.self, forKey: .role)
+        contextCheckpoint = try c.decodeIfPresent(ContextCheckpoint.self, forKey: .contextCheckpoint)
         content = try c.decode(String.self, forKey: .content)
         reasoningContent = try c.decodeIfPresent(String.self, forKey: .reasoningContent)
         isStreaming = try c.decode(Bool.self, forKey: .isStreaming)
@@ -447,6 +451,11 @@ struct ModelInfo {
     /// only by what the architecture supports. Stable across server restarts;
     /// use this for UI like the "Model max" pill in Settings.
     var modelMaxTokens: Int
+    /// The rope recipe the serving plugin advertises for this model (`meta.yarn`): the JSON document to merge as
+    /// the model's `config_overrides`, and the context it resolves to. Only a loaded model carries it, and only
+    /// the plugin knows which arch scales and how far — the app renders it and invents nothing.
+    var yarnOverrides: String? = nil
+    var yarnWindow: Int = 0
     /// `model_type` from config.json — "gemma4", "qwen3_5_moe", "llama", etc.
     /// Empty string when talking to a pre-drafter-UX server build.
     var architecture: String = ""
@@ -616,7 +625,6 @@ struct ModelInfo {
     var engineBadge: String {
         switch engineName {
         case "ane": return "ANE"
-        case "sushi": return "Sushi"
         case "plugin": return "Plugin"
         default: break
         }
@@ -1082,6 +1090,12 @@ struct LocalModel: Identifiable, Hashable {
     var isDownloading: Bool = false
     /// Its config declares a marker-claimed media type (`mediaTypeMarkers`) without the markers.
     var lacksMediaMarkers: Bool = false
+    /// What the running server serves this pack as (its row's `modality`; nil for a language model). An outside
+    /// plugin's decision pack names only the trunk it rides in config.json, so the scan alone reads it as chat.
+    var servedModality: String? = nil
+
+    /// A typed-decision pack: a built-in family by its type, or one the server serves as `decisions`.
+    var isDecisionPack: Bool { isDecisionModelType(modelType) || servedModality == "decisions" }
 
     /// The type the media tables classify: empty for a pack that lacks its type's markers.
     var mediaModelType: String { lacksMediaMarkers ? "" : modelType }
@@ -1130,10 +1144,22 @@ struct LocalModel: Identifiable, Hashable {
     /// tray's primary model. The Model Browser's Downloaded tab still lists
     /// them (size + delete) and, since they ARE supported architectures,
     /// no longer flags them "Unsupported".
+    /// True when the folder is complete on disk and not currently downloading.
+    var isUsable: Bool { defect == nil && !isDownloading }
+
     var isChatPickable: Bool {
-        guard defect == nil, !isDownloading else { return false }
+        guard isUsable else { return false }
         return kind == .base && isSupportedArchitecture && modelType != "bert" && modelType != "embedding_gemma2" && modelType != "qwen3_asr" && modelType != "qwen3_forced_aligner" && !isMediaModelType(modelType)
-            && !OutsidePlugins.served.media.contains(modelType)
+            && !OutsidePlugins.served.media.contains(modelType) && servedModality == nil
+    }
+
+    /// `models` with what the server serves each one as, from its rows.
+    static func withServedModalities(_ models: [LocalModel], rows: [ModelInfo]) -> [LocalModel] {
+        models.map { m in
+            var m = m
+            m.servedModality = ModelSettingsApply.row(for: m.path, in: rows)?.modality
+            return m
+        }
     }
 
     /// Likely tool/function-calling support (name heuristic, shared with the

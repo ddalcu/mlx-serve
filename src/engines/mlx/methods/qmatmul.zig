@@ -4,7 +4,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const qmv2 = @import("../../../sdk/blocks/qmm/qmv2.zig");
 const mlx_gguf = @import("../../../sdk/quant/gguf/root.zig");
-const sushi_pack = @import("../../../sdk/quant/exl3/sushi_pack.zig");
+const fp8_rows = @import("../../../sdk/quant/fp8_rows.zig");
 const qmv_nax2 = @import("../../../sdk/blocks/qmm/qmv_nax2.zig");
 const qmm_int8 = @import("../../../sdk/blocks/qmm/qmm_int8.zig");
 const lastDim = @import("../../../mlx/array.zig").lastDim;
@@ -19,7 +19,7 @@ const rowExactQmm = @import("../../../sdk/blocks/linear/qmatmul.zig").rowExactQm
 
 pub inline fn qmatmul(self: *const Transformer, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
     if (mlx_gguf.kernels.infoOf(w, sc)) |info| return mlx_gguf.kernels.linear(info, x, w, self.s);
-    if (sushi_pack.isRowScaledFp8(w, sc)) return sushi_pack.fp8Linear(x, w, sc, self.s);
+    if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, self.s);
     // Resolve (bits, group_size, mode) per weight. Most weights inherit the
     // global config; per-weight overrides (mixed-precision checkpoints, e.g.
     // affine 8-bit shared MLP inside an nvfp4 QAT model) are detected on

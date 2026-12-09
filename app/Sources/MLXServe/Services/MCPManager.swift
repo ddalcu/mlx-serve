@@ -174,9 +174,18 @@ final class MCPManager: ObservableObject, MCPToolRouting {
     /// All tools across all connected servers, namespaced as `<serverID>__<toolName>` for the model.
     /// Returns nil when no MCP tools are available so callers can decide whether to splice or skip.
     func toolDefinitionsJSON() -> String? {
-        let entries = sessions.values.flatMap { session -> [String] in
-            session.tools.compactMap { tool in
-                Self.encodeTool(tool, namespacedAs: Self.namespacedName(server: session.id, tool: tool.name))
+        Self.toolDefinitionsJSON(servers: sessions.map { (id: $0.key, tools: $0.value.tools) })
+    }
+
+    /// The tool list is byte-identical from launch to launch: servers sorted by
+    /// id, tools in the server's own order, schema keys sorted. It sits near the
+    /// top of every prompt, so any reshuffle (a Dictionary's per-process order,
+    /// unsorted JSON object keys) made the server's prefix cache miss and
+    /// re-read tens of thousands of tokens at the start of every new chat.
+    nonisolated static func toolDefinitionsJSON(servers: [(id: String, tools: [Tool])]) -> String? {
+        let entries = servers.sorted { $0.id < $1.id }.flatMap { server -> [String] in
+            server.tools.compactMap { tool in
+                encodeTool(tool, namespacedAs: namespacedName(server: server.id, tool: tool.name))
             }
         }
         guard !entries.isEmpty else { return nil }
@@ -367,6 +376,15 @@ final class MCPManager: ObservableObject, MCPToolRouting {
         return Session(id: id, client: client, tools: listed)
     }
 
+    /// A command not found where it runs. In the guest, a path names a file on the Mac (a venv, a
+    /// node_modules bin, an app bundle) the guest can't see; anything else is a missing install.
+    nonisolated static func missingCommandError(_ command: String, inGuest: Bool) -> MCPSpawnError {
+        if inGuest, command.hasPrefix("/") || command.hasPrefix("~/") {
+            return .hostPathInSandbox(command: command)
+        }
+        return .commandNotFound(command: command, hint: installHint(for: command))
+    }
+
     /// Spawn one server, connect over stdio, perform handshake, list tools.
     ///
     /// WHERE it spawns is decided by `MCPSpawnerRouter`: on the host when the
@@ -379,13 +397,14 @@ final class MCPManager: ObservableObject, MCPToolRouting {
             throw MCPSpawnError.malformedEntry
         }
         let args = entry.args ?? []
-        let spawner = MCPSpawnerRouter.spawner(sandboxEnabled: AgentSandbox.shared.isEnabled)
+        let sandboxed = AgentSandbox.shared.isEnabled
+        let spawner = MCPSpawnerRouter.spawner(sandboxEnabled: sandboxed)
 
         // Pre-flight: confirm the command exists WHERE IT WILL RUN. Cheaper and clearer than letting
         // the shell fail with `command not found` and waiting 30s for the MCP handshake to time out.
-        let exists = await spawner.commandExists(command)
-        if !exists {
-            throw MCPSpawnError.commandNotFound(command: command, hint: Self.installHint(for: command))
+        if !(await spawner.commandExists(command)) {
+            throw Self.missingCommandError(command,
+                                           inGuest: MCPSpawnerRouter.destination(sandboxEnabled: sandboxed) == .guest)
         }
 
         // cwd resolution order: per-entry `cwd` in mcp.json > the active chat session's working dir
@@ -496,7 +515,7 @@ final class MCPManager: ObservableObject, MCPToolRouting {
                         }
                         return
                     }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    try? await Task.sleep(nanoseconds: 25_000_000)
                 }
             }
             // Belt-and-suspenders: hard cap in case neither path fires (process is alive but
@@ -572,8 +591,10 @@ final class MCPManager: ObservableObject, MCPToolRouting {
     nonisolated private static func encodeTool(_ tool: Tool, namespacedAs name: String) -> String? {
         // Encode the inputSchema (a Value) and the description into a {type:function, function:{...}} envelope.
         let encoder = JSONEncoder()
-        // Stable key order is nice for debugging but not required by the API.
-        encoder.outputFormatting = []
+        // Sorted keys: the schema's object keys otherwise come out in a
+        // per-process order, which changes the prompt text and defeats the
+        // server's prefix cache (see `toolDefinitionsJSON(servers:)`).
+        encoder.outputFormatting = [.sortedKeys]
         guard let schemaData = try? encoder.encode(tool.inputSchema),
               let schemaStr = String(data: schemaData, encoding: .utf8) else {
             return nil
@@ -664,6 +685,8 @@ enum MCPManagerError: Error, LocalizedError {
 /// UI can render an actionable hint (install Node, start Docker, etc.) instead of a wall of text.
 enum MCPSpawnError: LocalizedError {
     case commandNotFound(command: String, hint: String)
+    /// Sandbox on, but the command is a path on the Mac.
+    case hostPathInSandbox(command: String)
     case serverExitedEarly(status: Int32, stderr: String)
     case serverFailedToList(detail: String)
     case httpConnectFailed(url: String, detail: String)
@@ -676,6 +699,8 @@ enum MCPSpawnError: LocalizedError {
         switch self {
         case .commandNotFound(let command, let hint):
             return "'\(command)' not found on PATH. \(hint)"
+        case .hostPathInSandbox(let command):
+            return "'\(command)' is a path on your Mac, but the Agent Sandbox is on, so MCP servers run inside the Linux sandbox where it doesn't exist. Turn off Settings → Agent Sandbox to run this server on your Mac, or use an HTTP MCP server (\"url\" entry in mcp.json)."
         case .notPrebaked(let command):
             return "This build runs MCP servers from the bundled sandbox image; '\(command)' isn't in it. Use a server from the marketplace (Filesystem, GitHub) or an HTTP MCP server (\"url\" entry in mcp.json)."
         case .serverExitedEarly(let status, let stderr):

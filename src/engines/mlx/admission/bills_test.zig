@@ -480,20 +480,6 @@ test "auto-context never sizes past the ceiling as weights grow" {
     try t.expectEqual(@as(u32, 1024), safeContextForBudget(ceiling, ceiling, reserve, per_tok, 262144));
 }
 
-test "slotFixedKvBytes: a MiMo slot bills its sliding rings at keep + one chunk of rows, and the window it keeps at the prompt's end" {
-    const t = std.testing;
-    // Layer 3 global (4 KV heads), layers 0-2 sliding (8 KV heads).
-    const mimo: model_mod.ModelConfig = .{ .model_type = "mimo_v2", .num_hidden_layers = 4, .head_dim = 192, .v_head_dim = 128, .num_key_value_heads = 8, .num_global_key_value_heads = 4, .sliding_window = 128, .sliding_window_pattern = 4 };
-    const rows: u64 = 128 + model_mod.ModelConfig.SLIDING_RING_SLACK + 8192 + @import("../../../sdk/config/sliding_ring.zig").tailRows(128);
-    try t.expectEqual(3 * 8 * (192 + 128) * 2 * rows, slotFixedKvBytes(&mimo, 16, 8192));
-    try t.expectEqual(kvBytesPerTokenAtBits(3 * 8 * (192 + 128) * 2, 8) * rows, slotFixedKvBytes(&mimo, 8, 8192));
-    // The admission guard bills them on an ungated arch too.
-    try t.expectEqual(slotFixedKvBytes(&mimo, 16, 8192), prefillRequestTerms(&mimo, 50_000, 1024, 16, 8192, .{}).slot_fixed_kv_bytes);
-    // Every other arch keeps its old fixed term.
-    const llama: model_mod.ModelConfig = .{ .model_type = "llama" };
-    try t.expectEqual(llama.qsaRingBytes(), slotFixedKvBytes(&llama, 16, 8192));
-}
-
 test "sliding layers keep a ring: released laguna, gpt_oss and gemma4 configs bill their full layers per token, the rings per slot" {
     const t = std.testing;
     const both = @import("../plugin/both.zig");
@@ -1099,9 +1085,8 @@ pub fn qwen4ExpOomConfig() model_mod.ModelConfig {
     cfg.indexer_budget = 512;
     cfg.indexer_head_dim = 128;
     cfg.indexer_compress_ratio = 4;
-    // Pinned: with nothing pinned `getEffectiveContextLength` reads live GPU memory and every
-    // expectation below depends on the box.
-    cfg.pinned_context = 1_048_576;
+    // Decided: an undecided config sizes against the box, and every expectation below would depend on it.
+    cfg.served = &served_1m;
     return cfg;
 }
 
@@ -1592,9 +1577,13 @@ test "prefillAdmissionBill: every arch carries the evict-to-admit credits (#492)
 
 /// The live 364k agent session: `qwen4ExpOomConfig` plus the deployed pack's indexer budget 2048,
 /// four indexer heads, affine-4 weights and `--ctx-size 786432`; reproduces the incident's bills to the MB.
+const ServedContext = @import("../../../sdk/config/served_context.zig").ServedContext;
+var served_1m: ServedContext = .{ .tokens = 1_048_576, .state = .decided };
+var served_786k: ServedContext = .{ .tokens = 786_432, .state = .decided };
+
 pub fn qwen4ExpLive364kConfig() model_mod.ModelConfig {
     var cfg = qwen4ExpOomConfig();
-    cfg.pinned_context = 786_432;
+    cfg.served = &served_786k;
     cfg.indexer_budget = 2048;
     cfg.indexer_n_heads = 4;
     cfg.quant_bits = 4;
@@ -1714,6 +1703,7 @@ test "a plugin's state per token joins the session and admission bills" {
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Own.bill;
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table };
     binding.readBillTerms();

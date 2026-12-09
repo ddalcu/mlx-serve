@@ -1,15 +1,17 @@
 //! prefix-cache and SSM checkpoint settings; hot-cache plan, SSD-first budgets, prefixCacheMemForLoad
 
 const std = @import("std");
-const mlx = @import("../../../mlx/ffi.zig");
+const system = @import("../../../sdk/util/system.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const log = @import("../../../sdk/util/log.zig");
+const shared = @import("../../../sdk/util/shared.zig");
 const prefix_cache_mod = @import("../cache/prefix_cache.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const testing = std.testing;
 const http_server = @import("../../../host/http/server.zig");
 
-const manualContext = @import("../../../host/http/server.zig").manualContext;
+const manualServed = @import("context.zig").manualServed;
+const recordedContext = @import("context.zig").recordedContext;
 const autoContextFrom = @import("context.zig").autoContextFrom;
 const getEffectiveContextLength = @import("context.zig").getEffectiveContextLength;
 const staticGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling;
@@ -59,23 +61,23 @@ pub fn defaultPrefixCacheAsk(requested: u64, explicit: bool, session_kv: u64) u6
 /// not 0 (`--prefix-cache-mem 0` under SSD-first publishes a real zero).
 const HOT_CACHE_MEM_UNRESOLVED: u64 = std.math.maxInt(u64);
 
-var hot_cache_mem_resolved = std.atomic.Value(u64).init(HOT_CACHE_MEM_UNRESOLVED);
+pub const hotCacheMem_shared = shared.Shared(std.atomic.Value(u64), "hot_cache_mem_resolved", std.atomic.Value(u64).init(HOT_CACHE_MEM_UNRESOLVED), @This());
 
 /// The hot-cache byte budget every post-load reserve must bill: the clamp's answer once loaded, the raw ask before.
 pub fn resolvedPrefixCacheMem() u64 {
     if (http_server.launch().prefix_cache_capacity == 0 or !http_server.launch().prefix_cache_ram_enabled) return 0;
-    const v = hot_cache_mem_resolved.load(.monotonic);
+    const v = hotCacheMem_shared.get().load(.monotonic);
     return if (v != HOT_CACHE_MEM_UNRESOLVED) v else http_server.launch().prefix_cache_mem_bytes;
 }
 
 /// Publish the clamp's answer (inference thread, end of a load); `clearResolvedPrefixCacheMem`
 /// resets it on unload so the next model does not inherit this one's budget.
 pub fn publishResolvedPrefixCacheMem(v: u64) void {
-    hot_cache_mem_resolved.store(v, .monotonic);
+    hotCacheMem_shared.get().store(v, .monotonic);
 }
 
 pub fn clearResolvedPrefixCacheMem() void {
-    hot_cache_mem_resolved.store(HOT_CACHE_MEM_UNRESOLVED, .monotonic);
+    hotCacheMem_shared.get().store(HOT_CACHE_MEM_UNRESOLVED, .monotonic);
 }
 
 /// SSM checkpoints feed reusable prefix tiers; zero capacity disables all reuse.
@@ -182,7 +184,7 @@ pub fn ctxCacheShare(cache_reserve: u64, ceiling: u64, active_mem: u64, transien
     return @min(cache_reserve, (ceiling -| (active_mem +| transient_reserve)) / 2);
 }
 
-/// The context a load-time bill must use, before `pinAutoContext` has run: on an auto boot
+/// The context a load-time bill must use, before the served context is decided: on an auto boot
 /// `getEffectiveContextLength` re-derives through `computeMemoryContext`, which reserves the
 /// very ask being resolved and answered a 1024-token placeholder. `cache_reserve` is
 /// `CTX_SIZING_CACHE_RESERVE` on both arms so the billed session is the advertised one; it
@@ -214,8 +216,8 @@ pub fn resolvedContextForLoad(
 /// configured KV width (billing at bf16 on a `--kv-quant 8` boot was the 22,464-vs-13,824 MB defect).
 pub fn ssdFirstSessionTokensNow(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u32) u32 {
     return resolvedContextForLoad(
-        manualContext(config),
-        config.pinned_context,
+        recordedContext(config),
+        0,
         ceiling,
         active_mem,
         ctxSizingCacheReserve(config),
@@ -307,8 +309,8 @@ pub fn legacyPrefixCacheAsk() u64 {
 /// The context the RAM-first clamp bills, through the one shared pure resolver.
 fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, active_mem: u64, chunk: u32) u32 {
     return resolvedContextForLoad(
-        manualContext(config),
-        config.pinned_context,
+        recordedContext(config),
+        0,
         currentGpuMemoryCeiling(config, active_mem),
         active_mem,
         ctxSizingCacheReserve(config),
@@ -323,8 +325,7 @@ fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, ac
 pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, revise: scheduler_mod.BudgetRevise, idle_out: *u64) u64 {
     // RAM-first default: no idle allowance. Written first so every early return carries it.
     idle_out.* = 0;
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
+    var active_mem: usize = @intCast(system.memoryNow().active);
     active_mem -|= @as(usize, @intCast(@min(revise.exclude_bytes, std.math.maxInt(usize))));
     const kv_bits: u64 = defaultKvBits(config);
     // Arch gate: the budget resolver changed three inputs at once (static ceiling, the
@@ -340,7 +341,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
         const transient = prefillTransientReserve(config, kv_bits, chunk);
         // An auto context was sized beside a cache share (`computeMemoryContext`): the cache keeps that share of what
         // nobody holds, though the context's KV, not yet allocated, takes every byte past it.
-        const share: u64 = if (manualContext(config) > 0) 0 else ctxCacheShare(ctxSizingCacheReserve(config), idle_ceiling, active_mem, transient);
+        const share: u64 = if (manualServed(config) > 0) 0 else ctxCacheShare(ctxSizingCacheReserve(config), idle_ceiling, active_mem, transient);
         const clamped = @max(
             clampedPrefixCacheMem(ask, idle_ceiling, active_mem, ctx_kv, transient),
             if (ask == 0) share else @min(ask, share),
@@ -441,12 +442,13 @@ test "prefix cache default capacity covers interleaved agent flows" {
 
 test "ungatedHotCacheAsk: a sliding-ring or hybrid arch asks for one whole session, every other arch keeps its ask" {
     const t = std.testing;
-    const mimo: model_mod.ModelConfig = .{ .model_type = "mimo_v2", .num_hidden_layers = 4, .head_dim = 192, .v_head_dim = 128, .num_key_value_heads = 8, .num_global_key_value_heads = 4, .sliding_window = 128, .sliding_window_pattern = 4 };
-    const session = oneSessionEntryBytes(&mimo, 16, 1_000_000, 8192);
-    try t.expect(session > PREFIX_CACHE_MEM_DEFAULT);
-    try t.expectEqual(session, ungatedHotCacheAsk(&mimo, PREFIX_CACHE_MEM_DEFAULT, false, 16, 1_000_000, 8192));
-    // An operator's number stands.
-    try t.expectEqual(@as(u64, 1 << 30), ungatedHotCacheAsk(&mimo, 1 << 30, true, 16, 100_000, 8192));
+    // A sliding-ring entry restores only above its ring, so it asks for one whole session too.
+    var ring = try @import("../plugin/both.zig").servedUnderOverrides(@embedFile("../plugin/fixtures/mlx_lm/mlx-community_gpt-oss-20b-MXFP4-Q8.json"));
+    defer ring.deinit(t.allocator);
+    try t.expect(ring.slidingRing());
+    const ring_session = oneSessionEntryBytes(&ring, 16, 1_000_000, 8192);
+    try t.expect(ring_session > PREFIX_CACHE_MEM_DEFAULT);
+    try t.expectEqual(ring_session, ungatedHotCacheAsk(&ring, PREFIX_CACHE_MEM_DEFAULT, false, 16, 1_000_000, 8192));
     const llama: model_mod.ModelConfig = .{ .model_type = "llama" };
     try t.expectEqual(PREFIX_CACHE_MEM_DEFAULT, ungatedHotCacheAsk(&llama, PREFIX_CACHE_MEM_DEFAULT, false, 16, 100_000, 8192));
     // A hybrid entry restores only at a checkpoint, so a budget under one session keeps a stale prefix.
@@ -454,6 +456,8 @@ test "ungatedHotCacheAsk: a sliding-ring or hybrid arch asks for one whole sessi
     const qwen_session = oneSessionEntryBytes(&qwen, 16, 262_144, 8192);
     try t.expect(qwen_session > PREFIX_CACHE_MEM_DEFAULT);
     try t.expectEqual(qwen_session, ungatedHotCacheAsk(&qwen, PREFIX_CACHE_MEM_DEFAULT, false, 16, 262_144, 8192));
+    // An operator's number stands.
+    try t.expectEqual(@as(u64, 1 << 30), ungatedHotCacheAsk(&qwen, 1 << 30, true, 16, 100_000, 8192));
 }
 
 test "ssdFirstPrefixCacheMem: the active session's KV is billed ONCE and is the floor" {
@@ -635,6 +639,8 @@ test "the hot cache is sized against memory nobody holds, while requests may cou
     http_server.serverState().server_config.max_context_size = 8192;
     defer clearResolvedPrefixCacheMem();
     memory_ceiling.overrides().static_ceiling = 400 * GB;
+    memory_ceiling.overrides().device_working_set = 400 * GB;
+    memory_ceiling.overrides().mlx = .{ .active = 0, .pool = 0 };
 
     var idle: u64 = 0;
     memory_ceiling.overrides().machine_free = .{ .idle = 80 * GB, .request = 80 * GB };
@@ -670,9 +676,15 @@ test "an auto context leaves its hot cache the share it was sized beside" {
     const orig_ctx = http_server.serverState().server_config.max_context_size;
     defer http_server.serverState().server_config.max_context_size = orig_ctx;
     defer clearResolvedPrefixCacheMem();
-    memory_ceiling.overrides().static_ceiling = 30 * GB;
+    // The context is sized under the static ceiling (no OS reserve here): the box the request ceiling describes.
+    const orig_reserve = system.osReserveOverride().*;
+    defer system.osReserveOverride().* = orig_reserve;
+    system.osReserveOverride().* = 0;
+    memory_ceiling.overrides().static_ceiling = 16 * GB;
+    memory_ceiling.overrides().device_working_set = 16 * GB;
     memory_ceiling.overrides().wired_limit_mb = 0;
     memory_ceiling.overrides().machine_free = .{ .idle = 5 * GB, .request = 16 * GB };
+    memory_ceiling.overrides().mlx = .{ .active = 0, .pool = 0 };
 
     var idle: u64 = 0;
     http_server.serverState().server_config.max_context_size = 0;
@@ -708,6 +720,7 @@ test "ungatedHotCacheAsk: a streamed bank's GLM or Ling asks no more than the ho
     const t = std.testing;
     const term = @import("glm5_bill.zig").GLM5_HOT_CACHE_BYTES;
     var table: StreamedProbe.abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &StreamedProbe.empty;
     table.cache = &.{};
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
@@ -746,6 +759,7 @@ test "ungatedHotCacheAsk: a streamed plugin that prices its own prompt is held t
     const t = std.testing;
     const term = @import("glm5_bill.zig").GLM5_HOT_CACHE_BYTES;
     var table: StreamedProbe.abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &StreamedProbe.priced;
     table.cache = &.{};
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
@@ -789,6 +803,7 @@ test "ungatedHotCacheAsk: a streamed plugin that prices its own prompt is held t
 test "ungatedHotCacheAsk: an unstreamed GLM or Ling keeps one session" {
     const t = std.testing;
     var table: StreamedProbe.abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &StreamedProbe.empty;
     table.cache = &.{};
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table };
@@ -818,9 +833,12 @@ test "a streamed GLM's load-time hot-cache budget fits the bill's hot-cache term
     defer memory_ceiling.overrides().* = saved;
     defer clearResolvedPrefixCacheMem();
     memory_ceiling.overrides().static_ceiling = 400 * GB;
+    memory_ceiling.overrides().device_working_set = 400 * GB;
     memory_ceiling.overrides().machine_free = .{ .idle = 300 * GB, .request = 300 * GB };
 
     var table: StreamedProbe.abi.ModelTable = undefined;
+
+    table.passes = null;
     table.bill = &StreamedProbe.empty;
     table.cache = &.{};
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
@@ -856,6 +874,7 @@ test "hot-cache plan: outside plugin bill kv_per_token, fixed_slot_bytes, and pr
         }
     };
     var table: StreamedProbe.abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Outside.bill;
     table.cache = @import("../../../plugins/deepseek_v41/plugin.zig").table.cache;
     var binding: @import("../plugin/config.zig").Binding = .{
@@ -887,6 +906,7 @@ test "hot-cache plan: outside plugin bill kv_per_token, fixed_slot_bytes, and pr
     defer memory_ceiling.overrides().* = saved;
     defer clearResolvedPrefixCacheMem();
     memory_ceiling.overrides().static_ceiling = 225 * GiB;
+    memory_ceiling.overrides().device_working_set = 225 * GiB;
     memory_ceiling.overrides().machine_free = .{ .idle = 78 * GiB, .request = 78 * GiB };
     cfg.ctx_override = 262_144;
     var idle: u64 = 0;

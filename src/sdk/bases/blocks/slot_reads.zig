@@ -6,44 +6,22 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
 const da = @import("decoder_attention.zig");
-const attn256 = @import("../../blocks/attention/attn256.zig");
-const sdpa = @import("../../blocks/attention/sdpa.zig");
-const kvq = @import("../../blocks/attention/kv_quant_attn.zig");
+const batched = @import("../../blocks/attention/batched.zig");
 const DenseKVView = @import("../../blocks/attention/kv_view.zig").DenseKVView;
 
 const Array = ops.Array;
 const Graph = ops.Graph;
-const own = da.own;
 const sdpaRaw = da.sdpaRaw;
 
 /// Slots a batched forward takes (the engine's `MAX_BATCH_ROWS`).
 pub const MAX_SLOTS = 32;
 
-/// Each slot's query rows attend its own view: no pad, no stack, no mask (`perSlotBatchedAttn`).
+/// Each slot's query rows attend its own view: descriptor multi-slot dispatch where eligible, per-slot fallback elsewhere.
 pub fn perSlot(parent: *Graph, q: Array, views: []const DenseKVView, packed_reads: []const bool, seq: c_int, scale: f32) !Array {
     var t = parent.scope();
     defer t.deinit();
     const g = &t;
-    var outs: [MAX_SLOTS]Array = undefined;
-    const none = Array{};
-    for (views, 0..) |*dv, i| {
-        const q_i = try g.adopt(try @import("../../../mlx/array.zig").axisView(g.s, q, 0, i));
-        const mode: [:0]const u8 = if (seq > 1) "causal" else "";
-        var out: ?Array = null;
-        if (packed_reads[i] and kvq.kvAttnFusedEligible(dv, seq)) {
-            out = try own(g, try kvq.qkvAttnDecodeKernel(g.s, q_i, dv, scale, mode, none));
-            if (out != null) kvq.logKvAttnFusedEngaged(dv, q_i, seq);
-        } else if (packed_reads[i] and kvq.kvAttnVerifyEligible(dv, seq)) {
-            out = try own(g, try kvq.qkvAttnVerifyKernel(g.s, q_i, dv, scale, mode));
-        }
-        if (out == null and seq > 1) {
-            out = try own(g, try attn256.fusedSdpa256Prefill(g.s, q_i, dv.k, dv.v, scale, 0));
-            if (out == null) out = try own(g, try sdpa.splitCausalSdpa(g.s, q_i, dv.k, dv.v, scale));
-        }
-        if (out == null) out = try sdpaRaw(g, q_i, dv.k, dv.v, scale, mode.ptr, none, seq > 1 and sdpa.sdpaForceFused(q_i, dv.k));
-        outs[i] = out.?;
-    }
-    return parent.keep(try g.concat(outs[0..views.len], 0));
+    return parent.keep(try g.adopt(try batched.perSlotAttn(g.s, .{ .ctx = q.ctx }, views, packed_reads, seq, scale)));
 }
 
 /// Every slot's view padded to the longest and stacked, one array-masked read (`stackedBatchedAttn`).

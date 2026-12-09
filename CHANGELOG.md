@@ -1,5 +1,79 @@
 # Changelog
 
+## Unreleased
+
+- **Qwen3.8-Flash-Next long replies get faster when your Mac can spare the room.** The n-gram table is now gathered on the GPU automatically when RAM comfortably covers its ~30 GB plus a full 256k-token context — about 9–10% more decoded tokens a second from 50k-token contexts; Macs without that room keep the memory-light host read, and `--no-ple-gpu` (an app toggle) keeps it everywhere.
+
+---
+
+## v26.12.3 — d1-2B Decisions
+
+### Highlights
+
+- **LiquidAI d1-2B and d1-Omni-2B on `/v1/decisions`.** They read up to 16 questions in one pass, return calibrated probabilities, add multiple-choice and number-estimate questions, and d1-2B reads pictures too (`demo/d1-webcam.html` reads your webcam); D1-3B keeps working as before.
+
+### Removed
+
+- **Hunyuan 3, MiMo-V2.6-Flash, Kolibri-1, Inkling Small, Laya and Kev are no longer supported.** Newer models replace them: Qwen4 and GLM-5.3-Flash for chat, Inkling 2 Mini for Inkling, and d1 or Clef for typed decisions. Hunyuan 3 GGUFs still run through llama.cpp.
+- **Sushi's EXL3 packs for Qwen3.8-Flash-Next and GLM-5.3-Flash are refused by name.** Both models' MLX and ModelOpt packs, and Qwen's EXL3 packs an outside plugin serves, still load.
+- **One OpenCode.** `mlx-serve launch opencode`, the app and the web console start OpenCode 2 or newer standalone, with the model pinned in its inline config; the `opencode2` agent, OpenCode 1.x support and the OpenCode 2 monitor plugin (sidebar stats, footer turn meter) are gone.
+
+---
+
+## v26.12.2 — Faster Qwen4
+
+### Highlights
+
+- **Qwen4-35B-A3B gets faster.** It reads prompts 10% faster, eight users at once decode 27% faster, and its first token now lands sooner than on oMLX. On M5 its prompt reading and draft checks run on the NAX kernels, and past 128K tokens its draft head reads a recent 8K window so long chats keep their speed (thanks @cowboycoderhq).
+
+- **Qwen4 GGUFs on the MLX path.** unsloth's Qwen4-35B-A3B GGUF sets load with `--mlx-gguf`.
+
+- **ACE-Step songs come 1.5-1.65x faster**, from fused audio-decoder and DiT kernels and a faster sliding-window attention (thanks @ivanfioravanti).
+
+- **Tensor parallelism for outside model plugins.** `--dist tensor` spreads an outside plugin's model across 2 or more Macs, with headless drafters, and EXL3 packs keep their full-precision scales (thanks @STRML).
+
+### Fixes
+
+- **Models load from external and network drives.** A slow disk no longer makes macOS cut the GPU off in a model's first seconds, and weights still load only as they are needed (thanks @minitechnik, @altoption, @Rdx-ai-art).
+- **Hermes installs in the Agent Sandbox.** The sandbox's Linux files now live on a hidden case-sensitive volume, so packages whose file names differ only in case install intact; an existing sandbox moves over on its own (thanks @Rastafabisch).
+- **Leaner memory.** Freed memory goes back to macOS, an unloaded model drops its tokenizer, and a resumed download checks free disk first (thanks @zjinh).
+- **Answers and APIs come out right.** Hunyuan3D's half-precision path is fixed (thanks @brandondyal), `/v1/models` is valid JSON again for YaRN models (thanks @remydlc, @dmumber), and a launch LoRA's prompt cache no longer mixes adapter scales (thanks @h9q2cyxvgm-ui).
+- **A steadier server and app.** The SSD cache writes a conversation once it goes quiet, a redirected log keeps every line, and the Chinese UI is complete (thanks @zjinh).
+
+### Thank you
+
+Everyone below helped make this release with code, fixes or bug reports. Thank you!
+
+@altoption, @brandondyal, @cowboycoderhq, @davidtai, @dmumber, @h9q2cyxvgm-ui, @ivanfioravanti, @minitechnik, @Rastafabisch, @Rdx-ai-art, @remydlc, @STRML, @zjinh
+
+---
+
+## v26.12.1 — Qwen4, LoRA Adapters, Ming-Image, HeartMuLa Songs, Multi-Mac Pipelines
+
+- **Qwen4 is here.** Qwen4-35B-A3B and the rest of the Qwen4 family run straight from Qwen's BF16 release, mlx-community's 3, 4 and 6-bit packs, oMLX's oQ packs with their MTP draft head, or our 8-bit pack, with image and video input, a 1M-token context, tool calls and Qwen4's reasoning efforts (xhigh, high, low, off). Its n-gram table is read from disk instead of loaded, so the 4-bit pack fits a 32 GB Mac and the app recommends the 8-bit pack on 64 GB (thanks @STRML).
+
+- **LoRA adapters for text models.** `--lora <adapter>[:scale]` loads a Hugging Face PEFT or mlx-lm adapter into Inkling 2, Qwen3.5/3.8 and Bonsai packs, applied at runtime so even a 2-bit pack keeps the adapter's effect, and repeatable `--lora-module <alias>=<adapter>` serves several adapters as their own model names beside one resident base (thanks @akol1, @h9q2cyxvgm-ui).
+
+- **Two new media models, and video from video.** Ming-Image-0.2-Design makes pictures with a transparent background from text and edits a picture from an instruction, and HeartMuLa-oss-3B writes whole songs in 48 kHz stereo from tags and lyrics, in the server, the app and the web console. MiniMax-H3 can start from an existing clip and its soundtrack instead of noise (thanks @hancheng-ai).
+
+- **Qwen3.5 and 3.8 read prompts up to a third faster on M5.** With a DFlash drafter, dense Qwen3.5/3.8 packs read prompts with int8 activations: Qwen3.8-27B reads 27% faster at 4-bit and 34% faster at 8-bit and answers its first token 19-27% sooner, with decode speed level and no measurable change in its answers. Model Settings ▸ Int8 prefill turns it off.
+
+- **Inkling 2 Mini.** LoopCD contrastive decoding is a Model Settings choice (Off, Hidden, Logits or Adaptive; thanks @beamivalice), several users drafting at once run faster rounds and up to 32 of them stay batched, and a quantized KV cache is read in place while drafts are checked, on every Mac (thanks @CerebralCoding). It decodes up to 20% faster on M1 and M2 Macs (thanks @chrisvil), Unsloth's Inkling 2 GGUFs run on llama.cpp and on the MLX engine, and a long agent session no longer breaks when the model writes an image placeholder into its reasoning.
+
+- **One model across up to 8 Macs.** `--dist pipeline` now spans a Thunderbolt 5 ring of 2 to 8 Macs, and out-of-tree model plugins can use it too. Opt-in peer KV-cache transfer moves a warm session's prompt cache between servers over HTTP or Thunderbolt 5 RDMA, so the next server answers without re-reading it. DeepSeek-V4.1 sizes its DSpark rounds for your Mac, from the plain decode step it measures there (thanks @STRML).
+
+- **A steadier server.** Settings can require the API key from this Mac too, every agent the app launches carries it, and `--api-key-file` reads the key from a private file. `--gpu-ceiling-gib` and `--memory-preset` cap the GPU memory every bill plans against (thanks @davidtai), `--no-batched-decode` makes concurrent greedy replies deterministic (thanks @akol1), and a model's YaRN context extension is one click in Model Settings (thanks @Cianidos). Amazon Ergo's chat template and tool calls work out of the box. An idle media model gives a squeezed prompt cache its room back: beside a music model, DeepSeek-V4.1 had re-read a 277k-token agent context on every turn. Long reasoning streams no longer slow down as they grow (thanks @STRML), a cancelled sandbox command stops everything it started (thanks @davidtai), Settings names the hub downloads come from (thanks @lborloz), and the server runs on MLX 0.33 (thanks @pumano). Engine plugins have their own guide.
+
+- **A smoother app.** Long local chats summarize their older history instead of running out of context, and the full transcript stays on disk (thanks @zjinh). Downloads pause and resume, even after a relaunch; MCP chats start fast, a new chat keeps the switches of the last message, the composer shows which model the next message goes to (thanks @trigger2k20), model rows get a right-click menu (thanks @zjinh), Server settings sets the prefill chunk (thanks @lborloz), MCP servers in the Agent Sandbox see your workspace paths (thanks @trigger2k20), and the app speaks Simplified Chinese throughout (thanks @zjinh).
+
+- **Fixes.** Gemma 4 keeps to `--reasoning-budget` while it streams (thanks @natefriedman). One request waiting for memory no longer holds up the rest of its batch (thanks @brandondyal). The Metal wired limit stays within what macOS can spare (thanks @STRML). Sampled and speculative decode never draw an infinite score (thanks @neon-sunset). A tool call written inside unfinished thinking is no longer run (thanks @dmumber), and a stray thinking closer before a tool call no longer repeats the reply as reasoning. A `--dist tensor` pair whose worker dies exits instead of hanging (thanks @dellathefella). A bf16 Krea pack keeps its int8 speed-up under `--ane-image` (thanks @fearless-holdings). The web console's voice chat plays its replies again (thanks @wireddude, @altoption), and `localhost` works wherever the server takes an address (thanks @viktortnk).
+
+### Thank you
+
+@abe238, @akol1, @altoption, @beamivalice, @bitworks-io, @brandondyal, @CerebralCoding, @chrisvil, @Cianidos, @davidtai, @dellathefella, @dmumber, @fearless-holdings, @h9q2cyxvgm-ui, @hancheng-ai, @infinitr0us, @jegork, @JJJ-M, @lborloz, @Legorobotdude, @matpcoelho, @mp-tyzhao, @natefriedman, @neon-sunset, @Ninthkitten, @nulearnmaster, @nunez, @omerkonan, @perrynzhou, @poporacchi, @pumano, @somefunprojects, @STRML, @Teejer, @trigger2k20, @viktortnk, @wireddude, @zjinh
+
+---
+
 ## v26.11.4 — Inkling 2 Mini
 
 - **Inkling 2 Mini.** Thinking Machines' looped 26B model runs straight from its released checkpoint, an mlx-lm pack or an oMLX oQ pack: it reads images, drafts ahead with the head it ships, and serves several chats at once, checking their drafts together on the GPU. With a DFlash2 drafter in the pack, each round checks a small tree of candidate continuations in one pass (thanks @CerebralCoding, @davidtai, @JaySNL).

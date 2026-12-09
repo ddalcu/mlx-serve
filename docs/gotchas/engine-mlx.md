@@ -110,6 +110,15 @@ write it, and a commit cancels the unwritten export of what it extends or replac
 crash loses the cached state of a conversation that never paused: it prefills once. Guard: `a module tip is written
 once it has gone quiet`, `a turn's commit drops the unwritten export of the state it supersedes`.
 
+### The #1124 quiet period covered module records only; native KV + SSM records still wrote every turn (#1439)
+Defect: ~720 GB a day of SSD writes on Qwen3.8 Flash Next, after the #1124 fix. Cause: the quiet gate read
+`e.module != null`, and a native record was written twice per turn anyway: by the finish path (`flushPendingDisk`)
+and by the idle loop; each turn re-renders the previous answer, so every turn kept its own record. Fix:
+`native_quiet_ms` (the server sets 60 s): the finish path leaves native records to the idle loop, which writes one
+only once its conversation has been quiet that long and never one a newer record covers to within a chunk
+(`supersededNative`); an eviction writes a fresh one on its way out of RAM; a shutdown writes the rest. Guard: `a
+native record is written once its conversation goes quiet or leaves RAM`.
+
 ### A warm turn that could not share its prefix was refused (PR #518)
 Defect: a 46k-of-47.7k-warm agent turn on a 64 GB Mac got `PrefillDoesNotFit`. Cause: off SSD-first a restore shares
 buffers and the first append copies the whole prefix; the bill was honest. Fix: a full-entry hit that cannot share
@@ -178,6 +187,30 @@ inside one request, with `active_bytes` flat. Cause: freed buffers return to MLX
 size later; chunked prefills free a different size every chunk. Fix: `mlx_clear_cache()` once per prefill chunk and
 once per emitted block, un-skippable. The repro must vary the shape that drives allocation size, and sample the
 footprint during the request (`vmmap -summary`, `Physical footprint (peak)`).
+
+### A wrapped table left the wired set, and every prompt paged it back in
+Defect: on MLX 0.33 DeepSeek-V4.1 NVFP4 read its prompt about 17% slower (TTFT +0.67 s) with the same decode and text.
+The GPU memory trace showed ~105 GB leaving residency about 2 s after each request and returning during the next prompt.
+Cause: the runner holds its two Engram tables (104.5 GB) as no-copy buffers, and MLX 0.33 (upstream #4883) stopped
+adding no-copy buffers to its residency set. Nothing compared what MLX tracks with what it wires, so only prefill time
+showed it; a capped wired limit (#1447) had hit the same class before.
+Fix: `patches/mlx-metal-wire-user-buffers.patch` wires every no-copy wrap for its life again and exports
+`mlx_metal_residency_stats`; every `applyWiredPolicy` logs `wired W of T MB tracked` and warns when W < T.
+Guards: the `wired residency` tests in `src/mlx/ffi.zig`; the patch inverts upstream's "user buffer is not wired" test.
+
+### A start-up call built MLX's device first, and the residency refresh latched off
+Defect: with the allocator accounts on, DeepSeek-V4.1 NVFP4 read its prompt 43% slower (TTFT +2.4 s) with the same
+decode and text. The GPU memory trace showed all ~447 GB leaving residency about 2 s after the GPU idled, while
+`[wired]` still said every byte was wired.
+Cause: macOS drops a residency set's standing request after GPU idle; MLX re-requests it only when
+`MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS` is above 0, read once when the device is built. mlx-serve exported 1000 from
+`main` with a "must run before MLX builds its device" comment; the accounts' enable built the device above it, so MLX
+latched 0. The `[wired]` check compares MLX's bookkeeping with itself and could not see it.
+Fix: `patches/mlx-metal-wire-user-buffers.patch` makes 1000 MLX's own default on macOS (a user's 0 still opts out),
+reports the interval the sets read as `mlx_metal_residency_stats`' fourth field, and `[wired]` warns when it is 0. The
+same patch lets an apply at an unchanged limit wire buffers that did not fit at their allocation.
+Guards: the `wired residency` tests in `src/mlx/ffi.zig` (the refresh read after the test process built the device
+first, and an equal-limit apply that must wire a buffer made while cached buffers filled the set).
 
 ### SSM state init, the parameter-free norm, Nemotron's dt limit
 Defect: three load-time traps on hybrid trunks. Fix: init checks `ssm_state.ctx == null` (`initialized` is set after
@@ -340,6 +373,13 @@ Defect: two-chunk plans paid a mid-pipeline sync the cost surface could not see,
 extension horizon forever. Fix: an extension dry-spell gate fed by realized extensions; one extension position stays
 reachable while the base pays. Refit costs only on saturated sweeps whose realized `m_avg` equals the depth; thermal
 soak lies (same-session ratios only).
+
+### A DSpark tape left the recording when the GPU was busy
+Defect: the V4.1 DSpark tape test failed once in the deepseek_v41 filter (round 2 `[5, 0, 5, 15]` for `[5, 0, 7, 14]`).
+Cause: the drafting backoff learns from each round's wall time; a round slowed by the parallel test steps owed a plain
+round. Pinning the learned plain cost did not help: the clock fed it. Fix: tape tests decode on `clock.Frozen`
+(`sdk/testing/clock.zig`), and spec decisions time rounds on the generator's `timer.io` only. Guard: the slow-machine
+DSpark test; lint pins on `spec/`.
 
 ## Allocator, dtypes, kernel arguments
 
@@ -1027,7 +1067,19 @@ padded 59k rows per tick. Fix: `KVCache.kvLenForBatching` reads the first attent
 ### PLE prefill measures table reads, never infers residency
 Defect: a cold 29.8 GiB n-gram table gave 1.6-3.0 s TTFT after startup though the KV was short; one slow sample later
 put a warm table on the slower pool (#821). Fix: `NgramTable.calibrateArm` measures both read arms on the inference
-thread before and after warming, median of 5 trials; explicit overrides win.
+thread before and after warming, median of 5 trials; explicit overrides win. A warm verdict could still hold a boot on
+the slower pool (#1392): the serial arm sampled the table's first half and the pool its second, which the page cache
+can hold unequally. Fix: the arms sample alternate stripes of the whole table, and a POOLED warm verdict is re-measured
+on fresh rows (6 times at most) until one reads SERIAL. Guard: `ngram prefill calibration: both arms sample the whole
+table ...`, `... a POOLED warm verdict is re-measured ...`.
+
+### `ngram_warm` counted bytes read, and a dashboard read it as bytes resident
+Defect: `/props` `ngram_warm {bytes, total}` sat at 32.0/32.0 GB for a week while the table's pages came and went;
+an ops dashboard summed it as evictable RAM (#1244). Cause: `bytes` is the warm pass's progress and stays at `total`
+once the pass ends; completion says nothing about what the page cache kept. Fix: the object carries `resident`, a
+`mincore` sample over the table's regions, taken when the warm ends and refreshed by `/props` at most once a minute.
+Guard: `ngram table warm: touches the whole file in the background; close() joins mid-warm` (resident equals the file
+after the pass, zero after close).
 
 ### A contaminated round-cost cell that no trial could re-measure
 Defect: the 27B pack benched 51 tok/s on a day it did 66: a persisted w2 cell read 3x w1, so the plan never left width
@@ -1185,7 +1237,7 @@ rope tables (queries are rotated, cached keys carry positions), so M-RoPE slots 
 Defect: MiMo segfaulted on a garbage `vision_embeddings` handle. Cause: the MTP stash held `MAX_DEPTH + 1` ids, prompt
 lookup committed up to 14, and ReleaseFast wrote past it into `ForwardCtx`. Fix: `MAX_ROUND_DRAFTS` = the max over
 every round producer. Tell: a segfault on a field nothing writes at a small-integer address: rebuild ReleaseSafe and
-replay. Guard: `tests/test_mimo_v2.sh` [9].
+replay. Guard: `MAX_ROUND_DRAFTS` sized from every round producer.
 
 ### A full-buffer sliding layer caches every token it never reads
 Defect: 87% of MiMo's 222 KB/token KV was sliding rows attention never reads; at the app's 1M context the bill left no
@@ -1728,6 +1780,17 @@ checkpoint), the entry holds it while its own rings cannot restore there (`Entry
 binds it (`restoreRingTail`). Guards: `HotPrefixCache: a prompt that leaves a long answer early restores the rings' rows
 kept at its prompt end`, `... a plain-attention ring restores at the prompt's end after a long answer moved it`.
 
+### The advertised context was not the context the load served (13 one-path fixes)
+Defect: a DeepSeek-V4.1 EXL3 streamed pack advertised 1,048,576 while its bank was billed for 262,144; a 300K prompt
+prefilled 32 chunks, then failed with a 500 that named neither number. Other rows: a llama.cpp stub at the trained
+length the load never opened, an outside engine under `--ctx-size`, a reload re-pinned from the memory of that moment.
+Cause: ten places picked a context from their own inputs; the host advertised its pick before the runtime made its own,
+and a plugin bank had no way to report back (#1131 deleted the one that existed). Fix: one owner
+(`host/registry/served_context.zig`) decides one record per entry from static inputs, asks engines (`context_for`) and
+plugins (`LoadCtx.reportGrant`), confirms before ready; every reader reads it. A plugin built before the grant still
+loads: it serves the context it was asked for, and the host warns that it should report. Rule: no code but the owner computes,
+clamps or writes a context. Guards: the `decide`/`confirm`/`begin` tests, `dsv41 bank: the host's ask reaches the bank`.
+
 ### A music model loaded beside DeepSeek-V4.1 made every agent turn re-read 277k tokens
 Defect: after an agent generated one ACE-Step clip, each DeepSeek-V4.1 turn prefilled its whole ~277k-token context
 cold (1:14 a turn, from ~1 s). Cause: the load re-clamped the hot cache against free memory (`budget revised 2048 -> 0
@@ -1736,3 +1799,153 @@ media model held the room until something unloaded it. Fix: a prefill whose cach
 first unloads the least recently used idle media model, one per cut, then re-clamps grow-only (`reclaimSqueezedCache`,
 `squeezed_from`); a media job that grew active memory re-checks the budgets, since the weights land at the first job.
 Guard: `a squeezed hot cache takes its room back from an idle media model, never a held one or a chat model`.
+
+### Concurrent greedy requests answered differently from a solo run
+Defect: two identical temperature=0 requests gave different answers from each other and from one request alone.
+Cause: concurrent requests batch-decode, and a batched group is not row-exact across batch widths — the batched
+attention arm reduces in a different order than the solo arm (~1e-4), so a near-tie argmax flips; a slot that joins
+mid-generation also sits at a different decode position than a solo run ever visits. Fix: `--no-batched-decode` holds
+every slot single-flight, one request decoding at a time per model on the serial path. Rule: `--max-concurrent` sizes
+the queue and boundary admission, never the decode path; determinism is the flag's job. Guards: the `slotSingleFlight`
+test + the `--no-batched-decode` arm of `tests/test_batched_equivalence.sh`.
+
+### One request held for memory stalled every request admitted beside it (#1399)
+Defect: with many live agent requests, a small request waited minutes behind a large one while memory sat free and
+nothing prefilled. Cause: an admitted batch prefills smallest uncached tail first, but the live-memory hold bills the
+cold prompt; a warm long conversation (tiny tail, large bill) led the batch, was held, and the prefill loop put it and
+every slot behind it back in `pending` unevaluated, every tick, until a live request ended. Fix: a held slot alone goes
+back to `pending` (ahead of what was queued, in batch order, its index clamped since a held slot can leave mid-batch)
+and the loop tries the rest (`prefillBatch`). Skipping it unbounded starves it under steady traffic (newcomers keep the
+live set busy), so after `HELD_DRAIN_AFTER_NS` (10 s) held, the rest go back with it and the live set drains.
+Guards: the three `prefillBatch` tests in `step.zig`, `tests/test_admission_held_batch.sh`.
+
+### A drafter's rejected rows stayed in the engine's cache
+Defect: a plugin drafter that verifies on the engine's cache (Hy4's DFly2) failed its second round
+(`Hy4fDflyHistoryLength`); plain ticks after a round read the rejected drafts as context, and a reply that ended there
+stored a shifted prefix entry. Cause: two rules for one fact. The drafter appended every verified row and expected the
+host to drop the rejected ones; the host had moved to "the plugin commits through the caches" (Inkling 2 appends only
+the kept rows) and only copied the round's position into `cache.step` and `moe_seq_offset`. `CacheOps` has no truncate,
+and nothing told the plugin which rule held. Fix: one owner, `settleNativeRound`, ends every greedy and sampled round:
+the position must be the start plus the tokens committed, no layer may hold fewer rows, the rows past it are dropped,
+and both counters follow. Group rounds (`step_group`, `verify_group` and `finish_group`) settle each slot through the
+same step. The rule is on `NativeDrafter`; `Forward.settles_round` says the host keeps it. Guards: `plugin native
+drafter: a drafter on the engine's cache verifies several rows and the rejected ones leave the cache`, `... the cache a
+drafted request leaves restores to the plain stream`, `... a sampled round's finish leaves the committed rows only`,
+`... a round that appends less than it commits fails`, `... a fused group round leaves each slot's layers and counters
+at its round's position`, `... a split group round leaves each slot's layers and counters at its round's position`,
+`plugin driver: a native round that reports a position other than its start plus its tokens fails`.
+
+### A one-launch kernel that spins on another threadgroup hung an M1
+Defect: the Qwen4 hc read fused its norm/down and up/mix launches into one grid; up/mix threadgroups spun on a device
+counter until every down partial landed. Roles came from an arrival ticket, so every producer had started before any
+waiter spun, and it passed on an M5 Ultra (bit-equal, two concurrent launches covered). On a 7-core M1 its multi-row
+test never returned: the process sat in `Event::wait` at 0% CPU. Cause: the forward-progress argument assumes running
+threadgroups always finish and device writes become visible to spinning reads; Metal guarantees neither. It was also
+flat on the Ultra. Fix: dropped; the two launches stay. Rule in `src/engines/mlx/AGENTS.md`.
+
+### A CPU f16 addmm read past its output
+Defect: an f16 `addmm` on the CPU stream could fault with SIGBUS when its output ended just before an unreadable page.
+Cause: MLX's CPU `AddMM` fills the output with C and then calls Accelerate's BNNS GEMM with beta=1. With beta=1 and B
+transposed, BNNS reads C up to 32 bytes past its last element at some shapes (M 33, 200, 673, N 2 or 3), when C
+does not start on a 64-byte boundary. A donated slice of a buffer's last rows is such a C. Fix: one MLX patch
+(`patches/mlx-cpu-bnns-accumulate-copy.patch`): with beta != 0, BNNS accumulates into a copy of C with 256 bytes after
+it, and the output takes the result; the GEMM and its bits are unchanged. Guard: `a CPU f16 addmm reads nothing past
+its output: C ends flush against a PROT_NONE page`.
+
+### The MLX GGUF path declined every file on CUDA, and its own types declined it back
+Defect: `--mlx-gguf` was Metal-only, so on CUDA a GGUF fell back to llama.cpp and mlx-serve's own engine (prefix-cache
+ladder, SSD streaming, batched decode) was unreachable for a whole file format. Cause: `sdk/quant/gguf/kernels.zig` is
+`mlx_fast_metal_kernel` MSL throughout. Fix: `cuda.zig` builds the same decoders through `mlx_fast_cuda_kernel` behind
+`cuda/common_header.cu`, a dialect shim, so `metal/blocks/*.h` serves both backends; `dequant` plus the existing
+`dequantMatmul` fallback is enough to serve a dense pack. Two traps on the way: the availability predicate first
+refused `f32` (a plain dtype reaches no kernel) and then every transcoded type (`q4_k` goes to MLX's own affine
+layout), so it must ask `Arch.needsRawKernel`, not just "do I have a decoder". Guard: `GPU dequant equals the CPU
+reference for every type this backend serves` + the `linear` arm, both now running on whichever backend is present.
+
+### A GGUF kernel that owns a whole unit per thread strides the warp across sectors
+Defect: on CUDA the ported GGUF kernels ran at a fraction of the card's bandwidth — the q8_0 decode
+matvec at 40% of it, and `dequantize` at ~66 GB/s of traffic (1.01 ms for a 23.4 MB weight), which
+every prefill pays through `dequantMatmul`. Cause: the Metal shape gives each thread one whole unit,
+so a warp's accesses sit UNIT bytes apart and each instruction touches 32 sectors instead of four
+128-byte lines — fine on Metal, ruinous on CUDA. Fix: the matvec reads its unit in 16-byte loads and
+stages the activations once for all its rows (40% -> ~95% of ceiling); `dequant` stages the block in
+shared memory and streams it out with consecutive lanes on consecutive addresses (4x). Two shapes
+that LOOK like the same fix are measured losses and were deleted: one warp per row (re-reads x per
+row) and staging weight bytes in shared memory (staging pays only when the bytes are reused, and a
+weight row is read once). Guard: `GPU dequant equals the CPU reference for every type this backend
+serves` + `linear equals a CPU dot product`, both now running on whichever backend is present.
+
+## A lossy lever behind an exact kernel is a lever that never runs
+
+`MLX_SERVE_GGUF_INT8_ACT` turns on q8_1 activations and `__dp4a` for the six GGUF types that have a
+dp4a kernel. On CUDA it read as a 2-4% end-to-end win and iq4_nl packs sat at 78% of llama.cpp, which
+looked like the codebook being the cost. It was dispatch order: `cuda.matvec` checked the exact
+per-type kernels first, so for every type that had BOTH an exact multi-row kernel and a dp4a one
+(q8_0, iq4_nl, iq4_xs) the lever could never fire. iq4_nl's dp4a kernel had never run outside its own
+ubench, where the kernel is forced.
+
+Checking the lever first took iq4_nl from 23 to 188 GB/s at 8 rows, 221 to ~300 at one row, and the
+pack from 92.7 to 116.8 tok/s — 94% of llama.cpp against 78%. q8_0 is excluded from the lever
+instead, being bandwidth-bound at the ceiling where dp4a is both lossy and slower (430 vs 459 GB/s).
+
+No correctness test could see this: every arm computes the same answer, just slower or less exactly.
+The guard is a test over the PURE pick (`cuda.pick`, no GPU) asserting the lever is reachable for
+every type that has a dp4a kernel and that nothing lossy is picked when it is off.
+
+## Every MoE GGUF crashed at load on CUDA, in the kernel WARM-UP
+
+`--mlx-gguf` served dense GGUFs on CUDA for a while before any MoE pack was tried. The first one
+(LFM2-8B-A1B, 32 experts, top-4) died with `[mlx] [metal_kernel] No Metal back-end` and
+`model load failed: MlxError`, with no hint of which kernel — and the obvious suspects (the MoE router
+and gather_qmv block kernels) were all correctly gated on `streamIsGpu`. A gdb breakpoint on
+`mlx_fast_metal_kernel_new` named it in one shot: `gguf_gather_q4_k`, from
+`sdk.quant.gguf.weights.warmKernels`, which runs one decode and one prefill call per distinct
+(type, shape) at LOAD so Metal compiles them outside the first request. So the crash was not in a
+forward at all.
+
+`gatherLinear`'s per-pair arm was Metal-only; its prefill arm (`dequantize` + `mlx_gather_mm`) already
+worked on CUDA. The fix needed no new kernel: a gather IS the matvec body with the bank base offset by
+`ids[z]` and the activation base by `z / XDIV`, which is how the Metal side builds it too, so the CUDA
+arm is one macro prelude over `matvec.cu`. Two neighbours had the same latent bug and now decline
+instead: `gatherSwiGLU` (no backend test at all) and `gatherLinear`'s tile arm.
+
+Then the gather must use the PER-TYPE decoder. Pointed at the generic byte-load body it ran at
+77.7 tok/s; over the per-type bodies (one `switch` on the type, the same files the matvec uses) it
+runs at 165.5, against llama.cpp's 324. What is left is launch-bound, not kernel-bound: three gathers
+per MoE layer over four-row slices.
+
+## A 9-second JIT compile that looked like a 5x regression
+
+A new int8 mma GEMM measured 136 tok/s against 735 for the path it replaced on a 16-slot batched
+run — a 5.4x regression, reported as decisive. It did not reproduce: the next two rounds were 727 and
+660 against 683 and 659, identical within noise. The first run had paid nvrtc's ~9 s JIT of the new
+kernel INSIDE the timed trial (12.08 s against 2.49 s for the same 1800 tokens), because the warm-up
+request was 4 tokens long and went through the matvec, never touching the GEMM.
+
+**Cause:** `mlx_fast_cuda_kernel` compiles on first use, per kernel, and a warm-up only warms the
+kernels it actually dispatches to.
+
+**Fix/guard:** warm the EXACT kernel under test, not just the model — a warm-up whose width and type
+reach the same dispatch arm — and never report a single-trial arm. The ubenches call `rampClocks`
+and run best-of-N for the same reason.
+
+## A GEMM that wins 4x in the ubench and nothing end-to-end
+
+The same kernel wins 2-4x at 16-128 rows on the ubench's 2048x10752 gate and is neutral end-to-end on
+a 0.8B pack. Both numbers are real: a 1B model's linears are ~1024x3072, where the win is 1.1-1.4x,
+and the q8_1 quantize pass the kernel needs per call eats that at those sizes.
+
+**Cause:** a ubench with one big shape measures the shape a 30B model dispatches, not the shape under
+test end-to-end.
+
+**Fix/guard:** `gguf-prefill-ubench` carries a small shape (`q8_0 small`) next to the big one, and a
+kernel's gate is set from the width where it wins, not from where it exists.
+
+### A model on a slow disk lost the GPU in its first forward
+Defect: a pack on an external HDD or a slow SSD loaded, then warmup hit `kIOGPUCommandBufferCallbackErrorTimeout` and
+every request after it failed (`gpu_context_lost`, #1398, #1219). Cause: weights load lazily, the file read is a CPU
+`Load`, and MLX encodes the GPU op that consumes it as a wait inside a committed command buffer; a read longer than
+Metal's ~5 s watchdog kills the buffer and Metal then ignores the process. Fix: one MLX patch
+(`patches/mlx-gpu-waits-for-reads.patch`): before it encodes GPU work, `eval` waits on the host for the reads it has
+issued, so no command buffer waits on a disk. Reads stay lazy and parallel, decode issues none. Guard: `a GPU op on a
+tensor read slower than Metal's ~5 s watchdog waits for the read on the host` (`-Dslow-tests`).

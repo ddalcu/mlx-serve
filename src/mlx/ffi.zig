@@ -8,6 +8,7 @@ const crt = @import("../sdk/util/crt.zig");
 const os_mutex = @import("../sdk/util/os_mutex.zig");
 const builtin = @import("builtin");
 const log = @import("../sdk/util/log.zig");
+const system = @import("../sdk/util/system.zig");
 const kernels = @import("kernels.zig");
 
 // ── Opaque handle types ──
@@ -175,14 +176,6 @@ pub fn exportPtxCacheDir(stamp: []const u8) void {
     if (ptxCacheDir(&buf, tmp, stampId(&id_buf, stamp))) |dir| env.set(.MLX_PTX_CACHE_DIR, dir.ptr);
 }
 
-/// macOS drops Metal residency ~2 s after the GPU idles and MLX requests it once per set, so
-/// between requests a near-RAM model is compressed until the machine panics. Must run before
-/// MLX builds its device.
-pub fn exportResidencyRefresh() void {
-    if (comptime builtin.os.tag != .macos) return;
-    if (env.get(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS) == null) env.set(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS, "1000");
-}
-
 var cuda_cache: ?bool = null;
 
 /// The stream weight files load on. A CPU-stream load allocates host memory: on a discrete
@@ -342,6 +335,18 @@ pub extern "c" fn mlx_array_tostring(str: *mlx_string, arr: mlx_array) c_int;
 pub extern "c" fn mlx_array_ndim(arr: mlx_array) usize;
 pub extern "c" fn mlx_array_shape(arr: mlx_array) [*]const c_int;
 pub extern "c" fn mlx_array_strides(arr: mlx_array) [*]const usize;
+
+pub fn arrayIsAvailable(arr: mlx_array) bool {
+    var avail = false;
+    return _mlx_array_is_available(&avail, arr) == 0 and avail;
+}
+
+/// Returns `arr`'s strides only when `arr` is evaluated (`arrayIsAvailable`); an
+/// unevaluated view reports default row-contiguous strides until eval.
+pub fn arrayStridesIfAvailable(arr: mlx_array) ?[*]const usize {
+    if (!arrayIsAvailable(arr)) return null;
+    return mlx_array_strides(arr);
+}
 pub extern "c" fn mlx_array_size(arr: mlx_array) usize;
 pub extern "c" fn mlx_array_dtype(arr: mlx_array) mlx_dtype;
 pub extern "c" fn mlx_array_eval(arr: mlx_array) c_int;
@@ -358,6 +363,8 @@ pub extern "c" fn mlx_array_data_float16(arr: mlx_array) ?[*]const f16;
 pub extern "c" fn mlx_array_data_bfloat16(arr: mlx_array) ?[*]const u16;
 pub extern "c" fn mlx_array_data_int32(arr: mlx_array) ?[*]const i32;
 pub extern "c" fn mlx_array_data_uint32(arr: mlx_array) ?[*]const u32;
+pub extern "c" fn mlx_array_data_uint16(arr: mlx_array) ?[*]const u16;
+pub extern "c" fn mlx_array_data_uint64(arr: mlx_array) ?[*]const u64;
 pub extern "c" fn mlx_array_data_uint8(arr: mlx_array) ?[*]const u8;
 
 // Distributed (mlx-c distributed.h / distributed_group.h); JACCL = RDMA over Thunderbolt 5
@@ -366,8 +373,8 @@ pub extern "c" fn mlx_distributed_group_new() mlx_distributed_group;
 pub extern "c" fn mlx_distributed_is_available(bk: ?[*:0]const u8) bool;
 pub extern "c" fn mlx_distributed_init(res: *mlx_distributed_group, strict: bool, bk: ?[*:0]const u8) c_int;
 pub extern "c" fn mlx_distributed_group_free(group: mlx_distributed_group) c_int;
-pub extern "c" fn mlx_distributed_group_rank(group: mlx_distributed_group) c_int;
-pub extern "c" fn mlx_distributed_group_size(group: mlx_distributed_group) c_int;
+pub extern "c" fn mlx_distributed_group_get_rank(res: *c_int, group: mlx_distributed_group) c_int;
+pub extern "c" fn mlx_distributed_group_get_size(res: *c_int, group: mlx_distributed_group) c_int;
 pub extern "c" fn mlx_distributed_all_sum(res: *mlx_array, x: mlx_array, group: mlx_distributed_group, s: mlx_stream) c_int;
 pub extern "c" fn mlx_distributed_all_gather(res: *mlx_array, x: mlx_array, group: mlx_distributed_group, s: mlx_stream) c_int;
 pub extern "c" fn mlx_distributed_send(res: *mlx_array, x: mlx_array, dst: c_int, group: mlx_distributed_group, s: mlx_stream) c_int;
@@ -397,7 +404,8 @@ pub extern "c" fn mlx_closure_new_func_payload(
 pub extern "c" fn mlx_closure_free(cls: mlx_closure) c_int;
 pub extern "c" fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_vector_array) c_int;
 pub extern "c" fn mlx_compile(res: *mlx_closure, fun: mlx_closure, shapeless: bool) c_int;
-pub extern "c" fn mlx_detail_compile_clear_cache() c_int;
+pub const mlx_compile_cache = extern struct { ctx: ?*anyopaque = null };
+pub extern "c" fn mlx_detail_compile_clear_cache(cache: mlx_compile_cache) c_int;
 
 // Map string -> array
 pub extern "c" fn mlx_map_string_to_array_new() mlx_map_string_to_array;
@@ -424,10 +432,10 @@ pub const mlx_io_vtable = extern struct {
     is_open: *const fn (?*anyopaque) callconv(.c) bool,
     good: *const fn (?*anyopaque) callconv(.c) bool,
     tell: *const fn (?*anyopaque) callconv(.c) usize,
-    seek: *const fn (?*anyopaque, i64, c_int) callconv(.c) void,
-    read: *const fn (?*anyopaque, [*]u8, usize) callconv(.c) void,
-    read_at_offset: *const fn (?*anyopaque, [*]u8, usize, usize) callconv(.c) void,
-    write: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void,
+    seek: *const fn (?*anyopaque, i64, c_int) callconv(.c) c_int,
+    read: *const fn (?*anyopaque, [*]u8, usize) callconv(.c) usize,
+    read_at_offset: *const fn (?*anyopaque, [*]u8, usize, usize) callconv(.c) usize,
+    write: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) usize,
     label: *const fn (?*anyopaque) callconv(.c) [*:0]const u8,
     free: *const fn (?*anyopaque) callconv(.c) void,
 };
@@ -498,7 +506,7 @@ pub extern "c" fn mlx_sort_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: m
 pub extern "c" fn mlx_argsort_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) c_int;
 pub extern "c" fn mlx_topk(res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) c_int;
 pub extern "c" fn mlx_topk_axis(res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: mlx_stream) c_int;
-pub extern "c" fn mlx_cumsum(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) c_int;
+pub extern "c" fn mlx_cumsum_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, s: mlx_stream) c_int;
 
 pub extern "c" fn mlx_mean_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) c_int;
 // Variance along one axis — the InstanceNorm1d half of Kokoro's AdaIN1d
@@ -517,6 +525,7 @@ pub extern "c" fn mlx_right_shift(res: *mlx_array, a: mlx_array, b: mlx_array, s
 
 pub extern "c" fn mlx_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_array_equal(res: *mlx_array, a: mlx_array, b: mlx_array, equal_nan: bool, s: mlx_stream) c_int;
+pub extern "c" fn mlx_bitwise_xor(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_remainder(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_array, s: mlx_stream) c_int;
 
@@ -541,7 +550,7 @@ pub extern "c" fn mlx_less_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s:
 pub extern "c" fn mlx_quantized_matmul(res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, s: mlx_stream) c_int;
 
 // Gathered quantized matmul (for MoE expert dispatch)
-pub extern "c" fn mlx_gather_qmm(res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, sorted_indices: bool, s: mlx_stream) c_int;
+pub extern "c" fn mlx_gather_qmm(res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, global_scale: mlx_array, sorted_indices: bool, s: mlx_stream) c_int;
 // Dense gathered matmul — the unquantized analog of gather_qmm, used for bf16
 // MoE expert dispatch. No transpose flag: `b` must already be [..., in, out].
 pub extern "c" fn mlx_gather_mm(res: *mlx_array, a: mlx_array, b: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, sorted_indices: bool, s: mlx_stream) c_int;
@@ -594,6 +603,10 @@ pub extern "c" fn mlx_split(res: *mlx_vector_array, a: mlx_array, num_splits: c_
 pub const mlx_optional_dtype = extern struct {
     value: mlx_dtype = .float32,
     has_value: bool = false,
+
+    pub fn none() mlx_optional_dtype {
+        return .{ .has_value = false };
+    }
 };
 
 // ── Fast ops ──
@@ -626,9 +639,14 @@ pub extern "c" fn mlx_fast_metal_kernel_config_add_template_arg_bool(cls: mlx_fa
 pub extern "c" fn mlx_fast_metal_kernel_config_set_verbose(cls: mlx_fast_metal_kernel_config, verbose: bool) c_int;
 
 pub const mlx_fast_metal_kernel = extern struct { ctx: ?*anyopaque = null };
-/// Every Metal kernel's source and header pass through `kernels.resolve` (the `MLX_SERVE_KERNEL_DIR` override).
+/// Every Metal kernel's source and header pass through `kernels.resolve` (the `MLX_SERVE_KERNEL_DIR` override), and its
+/// name takes the digest of those texts (`kernels.textName`: MLX caches a kernel's library by name).
 pub fn mlx_fast_metal_kernel_new(name: [*:0]const u8, input_names: mlx_vector_string, output_names: mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx_fast_metal_kernel {
-    return c_metal_kernel_new(name, input_names, output_names, kernels.resolve(source), kernels.resolve(header), ensure_row_contiguous, atomic_outputs);
+    const src = kernels.resolve(source);
+    const hdr = kernels.resolve(header);
+    const named = kernels.textName(name, src, hdr) orelse return .{ .ctx = null };
+    defer std.heap.c_allocator.free(named);
+    return c_metal_kernel_new(named.ptr, input_names, output_names, src, hdr, ensure_row_contiguous, atomic_outputs);
 }
 const c_metal_kernel_new = @extern(*const fn ([*:0]const u8, mlx_vector_string, mlx_vector_string, [*:0]const u8, [*:0]const u8, bool, bool) callconv(.c) mlx_fast_metal_kernel, .{ .name = "mlx_fast_metal_kernel_new" });
 pub extern "c" fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel) c_int;
@@ -647,7 +665,7 @@ pub extern "c" fn mlx_random_bits(res: *mlx_array, shape: [*]const c_int, shape_
 pub extern "c" fn mlx_random_randint(res: *mlx_array, low: mlx_array, high: mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) c_int;
 
 // ── Sampler ops ──
-pub extern "c" fn mlx_cummax(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) c_int;
+pub extern "c" fn mlx_cummax_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) c_int;
 pub extern "c" fn mlx_logsumexp_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) c_int;
 pub extern "c" fn mlx_all(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) c_int;
 pub extern "c" fn mlx_isfinite(res: *mlx_array, a: mlx_array, s: mlx_stream) c_int;
@@ -955,6 +973,13 @@ pub fn check(ret: c_int) !void {
 // headroom: weights migrate into the set in one resize commit, and every later
 // transient FAILS the fit test and stays on the commit-free unwired path.
 // Re-applied after every load/unload so the capacity tracks the live set.
+// Every apply reports the bytes MLX's residency sets hold wired of the bytes they
+// track (`wired W of T MB tracked`) and warns when W < T: a buffer the GPU reads
+// outside every set is paged back in on use, which only prefill time shows. A
+// no-copy wrap is tracked and wired for its whole life, an apply at an unchanged
+// limit still wires what fits, and on macOS MLX re-requests the sets' residency
+// every 1000 ms unless MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=0, which the
+// report warns (patches/mlx-metal-wire-user-buffers.patch).
 
 pub const WiredMode = enum {
     off, // wire nothing (MLX default behavior)
@@ -983,7 +1008,95 @@ pub fn wiredFitTarget(active_bytes: usize, slack_bytes: usize, max_rec: usize) ?
     return @min(target, cap);
 }
 
-pub const WiredPolicyResult = struct { mode: WiredMode, target: ?usize };
+/// Upper bound on Metal wired residency: the smaller of `device_working_set` and
+/// `@min(prev_wired_limit, active_bytes) + load_room_bytes`. Unwired MLX buffers sit in
+/// anonymous pages already counted in `load_room_bytes`, so only bytes that could already be
+/// wired under `prev_wired_limit` are added back. `null` load room falls back to
+/// `device_working_set`; `0` working set returns `null`.
+pub fn wiredCap(device_working_set: u64, active_bytes: u64, prev_wired_limit: u64, load_room_bytes: ?u64) ?usize {
+    if (device_working_set == 0) return null;
+    const already_wired = @min(prev_wired_limit, active_bytes);
+    const cap = if (load_room_bytes) |room| @min(device_working_set, already_wired +| room) else device_working_set;
+    return @intCast(@min(cap, std.math.maxInt(usize)));
+}
+
+pub const WiredPolicyResult = struct { mode: WiredMode, target: ?usize, residency: ?WiredResidency = null };
+
+/// MLX's residency sets after an apply: every tracked buffer's bytes, the bytes placed in a set, the limit, and the
+/// interval at which MLX re-requests the sets' residency (null on a libmlx that does not report it).
+pub const WiredResidency = struct {
+    tracked: usize,
+    wired: usize,
+    limit: usize,
+    refresh_ms: ?usize = null,
+
+    /// Tracked bytes outside every set: the GPU's reads of them page back in after idle.
+    pub fn unwired(self: WiredResidency) usize {
+        return self.tracked -| self.wired;
+    }
+
+    /// True on macOS when MLX reports its residency refresh off: macOS then drops the sets' residency ~2 s after
+    /// the GPU idles, and the next request pages them back in.
+    pub fn refreshOff(self: WiredResidency) bool {
+        return builtin.os.tag == .macos and self.refresh_ms == 0;
+    }
+};
+
+/// `mlx_metal_residency_stats` (patches/mlx-metal-wire-user-buffers.patch); null off Metal or on a libmlx without it.
+pub fn wiredResidency() ?WiredResidency {
+    if (comptime !builtin.os.tag.isDarwin()) return null;
+    const self = std.c.dlopen(null, .{ .LAZY = true }) orelse return null;
+    const sym = std.c.dlsym(self, "mlx_metal_residency_stats") orelse return null;
+    const stats: *const fn ([*]usize, usize) callconv(.c) void = @ptrCast(@alignCast(sym));
+    const unreported = std.math.maxInt(usize);
+    var v = [4]usize{ 0, 0, 0, unreported };
+    stats(&v, v.len);
+    return .{ .tracked = v[0], .wired = v[1], .limit = v[2], .refresh_ms = if (v[3] == unreported) null else v[3] };
+}
+
+/// A `[wired]` line's figures, in MB (`limit`, `wired`, `tracked`; the last two 0 on a libmlx without residency stats).
+pub const WiredLine = struct {
+    mode: WiredMode,
+    limit: usize,
+    wired: usize,
+    tracked: usize,
+
+    /// True when `next` earns a line after `self`: another mode, or a figure that moved by more than 1%.
+    pub fn moved(self: WiredLine, next: WiredLine) bool {
+        if (self.mode != next.mode) return true;
+        for ([_]usize{ self.limit, self.wired, self.tracked }, [_]usize{ next.limit, next.wired, next.tracked }) |p, q|
+            if ((@max(p, q) - @min(p, q)) *| 100 > p) return true;
+        return false;
+    }
+};
+
+/// The last `[wired]` line printed (one per process: a plugin's applies and the server's share it).
+pub const wired_line_shared = @import("../sdk/util/shared.zig").Shared(?WiredLine, "mlx_wired_line", null, @This());
+
+/// The `[wired]` line after an apply, printed only when it `moved` from the last one printed, with a warning when
+/// MLX's residency refresh is off; a shortfall (wired below tracked) is always warned by name. Returns the unwired
+/// bytes.
+pub fn logWired(r: WiredPolicyResult) usize {
+    const MB = 1024 * 1024;
+    const t = r.target orelse {
+        log.debug("[wired] mode={s} declined (no gpu / empty live set)\n", .{@tagName(r.mode)});
+        return 0;
+    };
+    const res = r.residency orelse WiredResidency{ .tracked = 0, .wired = 0, .limit = t };
+    const line = WiredLine{ .mode = r.mode, .limit = t / MB, .wired = res.wired / MB, .tracked = res.tracked / MB };
+    const last = wired_line_shared.get();
+    if (if (last.*) |prev| prev.moved(line) else true) {
+        last.* = line;
+        if (r.residency == null)
+            log.info("[wired] mode={s} limit={d} MB (this libmlx reports no residency)\n", .{ @tagName(r.mode), line.limit })
+        else
+            log.info("[wired] mode={s} limit={d} MB, wired {d} of {d} MB tracked\n", .{ @tagName(r.mode), line.limit, line.wired, line.tracked });
+        if (res.refreshOff()) log.warn("[wired] residency refresh off (MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=0): macOS drops the wired sets' residency ~2 s after the GPU idles, and the next request pages them back in\n", .{});
+    }
+    const short = res.unwired();
+    if (short > 0) log.warn("[wired] residency shortfall: {d} MB tracked are not wired (mode={s}, limit {d} MB); the GPU pages them back in on use\n", .{ short / MB, @tagName(r.mode), res.limit / MB });
+    return short;
+}
 
 pub fn maxRecommendedWorkingSet() usize {
     const v = defaultDeviceInfoSize("max_recommended_working_set_size");
@@ -1021,44 +1134,416 @@ fn defaultDeviceInfoSize(key: [*:0]const u8) usize {
 /// Headroom the wired fit leaves above active memory for scratch.
 const WIRED_SLACK_BYTES: usize = 64 << 20;
 
-/// Apply the wired-residency policy. Call on the inference thread AFTER a
-/// model load or unload completes (and from the offline run path after load)
-/// so `fit` capacity tracks the live set. The caller logs the result.
-pub fn applyWiredPolicy() WiredPolicyResult {
-    const mode = WiredMode.fromEnv(env.span(.MLX_SERVE_WIRED));
-    if (noGpuBackend()) return .{ .mode = mode, .target = null };
+/// Last wired limit accepted by `mlx_set_wired_limit` (MLX starts at 0 and has no getter).
+pub const wired_limit_shared = @import("../sdk/util/shared.zig").Shared(
+    std.atomic.Value(usize),
+    "mlx_wired_limit",
+    std.atomic.Value(usize).init(0),
+    @This(),
+);
+
+fn setWiredLimit(limit: usize) usize {
     var prev: usize = 0;
+    if (mlx_set_wired_limit(&prev, limit) == 0) {
+        wired_limit_shared.get().store(limit, .release);
+    }
+    return prev;
+}
+
+fn wiredLimitCap(active: usize) ?usize {
+    const max_rec = maxRecommendedWorkingSet();
+    if (max_rec == 0) return null;
+    // Clamp against the hardware's `max_rec` (never a test's `device_working_set`) so
+    // `mlx_set_wired_limit` cannot exceed the device's recommended working set.
+    const device_ws = system.workingSetFor(system.memoryOverrides().static_ceiling, max_rec);
+    const prev_wired = wired_limit_shared.get().load(.acquire);
+    return wiredCap(device_ws, @as(u64, active), @as(u64, prev_wired), system.tryGetLoadRoomBytes());
+}
+
+/// Apply the wired-residency policy, clamping `.max` and `.fit` targets to `wiredCap`, then report it (`logWired`).
+/// Call on the inference thread after a model load or unload completes (and mid-load from
+/// `wireLoaded` / offline) so residency tracks the live set without starving the OS reserve.
+pub fn applyWiredPolicy() WiredPolicyResult {
+    var r = setWiredPolicy(WiredMode.fromEnv(env.span(.MLX_SERVE_WIRED)));
+    if (r.target != null) r.residency = wiredResidency();
+    _ = logWired(r);
+    return r;
+}
+
+fn setWiredPolicy(mode: WiredMode) WiredPolicyResult {
+    if (noGpuBackend()) return .{ .mode = mode, .target = null };
     switch (mode) {
         .off => {
-            _ = mlx_set_wired_limit(&prev, 0);
+            _ = setWiredLimit(0);
             return .{ .mode = mode, .target = 0 };
         },
         .max => {
-            const max_rec = maxRecommendedWorkingSet();
-            if (max_rec == 0) return .{ .mode = mode, .target = null };
-            _ = mlx_set_wired_limit(&prev, max_rec);
-            return .{ .mode = mode, .target = max_rec };
+            const active: usize = @intCast(system.memoryNow().active);
+            const target = wiredLimitCap(active) orelse return .{ .mode = mode, .target = null };
+            _ = setWiredLimit(target);
+            return .{ .mode = mode, .target = target };
         },
         .fit => {
             // Drop cached (free) buffers first so the resize walk wires only
             // live weights and the capacity leaves no headroom for scratch.
             _ = mlx_clear_cache();
-            const max_rec = maxRecommendedWorkingSet();
-            var active: usize = 0;
-            _ = mlx_get_active_memory(&active);
-            const target = wiredFitTarget(active, WIRED_SLACK_BYTES, max_rec) orelse
+            const active: usize = @intCast(system.memoryNow().active);
+            const cap = wiredLimitCap(active) orelse return .{ .mode = mode, .target = null };
+            const target = wiredFitTarget(active, WIRED_SLACK_BYTES, cap) orelse
                 return .{ .mode = mode, .target = null };
             // Shrink-then-grow forces ResidencySet::resize to re-walk, pulling
             // buffers allocated since the last apply out of the unwired set.
-            _ = mlx_set_wired_limit(&prev, 0);
-            _ = mlx_set_wired_limit(&prev, target);
+            _ = setWiredLimit(0);
+            _ = setWiredLimit(target);
             return .{ .mode = mode, .target = target };
         },
     }
 }
 
+test "wiredCap clamps wired residency to already-wired bytes plus load room and the effective GPU ceiling" {
+    // Bar: unwired active bytes are never double-counted with load room, already-wired bytes are credited up to the prior limit, and only a failed OS query (null) falls back.
+    const GiB: u64 = 1 << 30;
+    try std.testing.expectEqual(@as(?usize, @intCast(200 * GiB)), wiredCap(240 * GiB, 180 * GiB, 0, 200 * GiB));
+    try std.testing.expectEqual(@as(?usize, 0), wiredCap(240 * GiB, 196 * GiB, 0, 0));
+    try std.testing.expectEqual(@as(?usize, @intCast(206 * GiB)), wiredCap(240 * GiB, 196 * GiB, 206 * GiB, 10 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(160 * GiB)), wiredCap(240 * GiB, 196 * GiB, 150 * GiB, 10 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(232 * GiB)), wiredCap(240 * GiB, 100 * GiB, 200 * GiB, 132 * GiB));
+    const ceil_190: u64 = 190_000 << 20;
+    try std.testing.expectEqual(@as(?usize, @intCast(ceil_190)), wiredCap(ceil_190, 100 * GiB, 200 * GiB, 132 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(8 * GiB)), wiredCap(11 * GiB, 6 * GiB, 8 * GiB, 2 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(196 * GiB)), wiredCap(240 * GiB, 196 * GiB, 206 * GiB, 0));
+    try std.testing.expectEqual(@as(?usize, @intCast(240 * GiB)), wiredCap(240 * GiB, 100 * GiB, 0, null));
+    try std.testing.expectEqual(@as(?usize, null), wiredCap(0, 100 * GiB, 0, 10 * GiB));
+}
+
+test "applyWiredPolicy reads load room, honors os-reserve and gpu-ceiling overrides, and ignores file cache" {
+    // Bar: applyWiredPolicy excludes unwired allocations on first apply, credits already-wired bytes on re-apply, stays invariant across file-cache swings, and honors overrides.
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const GiB: u64 = 1 << 30;
+    const page: u64 = 16384;
+    const max_rec = maxRecommendedWorkingSet();
+
+    const saved_env = env.override(.MLX_SERVE_WIRED, "max");
+    defer saved_env.restore();
+    const saved_ov = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved_ov;
+    const saved_res = system.osReserveOverride().*;
+    defer system.osReserveOverride().* = saved_res;
+    const lag_st = system.return_lag_shared.get();
+    const saved_lag = lag_st.lag;
+    defer {
+        system.reading_override = null;
+        lag_st.lag = saved_lag;
+    }
+    const saved_limit = setWiredLimit(0);
+    defer _ = setWiredLimit(saved_limit);
+
+    if (max_rec <= 3 * GiB) return error.SkipZigTest;
+
+    system.memoryOverrides().static_ceiling = null;
+    system.memoryOverrides().mlx = .{ .active = 1 * GiB, .pool = 0 };
+    system.osReserveOverride().* = null;
+    lag_st.lag = .{};
+
+    system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 117 * GiB, .anonymous = 2 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 1 * GiB });
+    const low_file = applyWiredPolicy();
+    try std.testing.expectEqual(@as(?usize, @intCast(2 * GiB)), low_file.target);
+    try std.testing.expect(low_file.target.? < max_rec);
+
+    const reapplied = applyWiredPolicy();
+    const expected_reapplied: usize = @intCast(@min(@as(u64, low_file.target.?), 1 * GiB) + 2 * GiB);
+    try std.testing.expectEqual(@as(?usize, expected_reapplied), reapplied.target);
+    try std.testing.expect(reapplied.target.? > low_file.target.?);
+
+    _ = setWiredLimit(0);
+    system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 117 * GiB, .anonymous = 2 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 7 * GiB });
+    const high_file = applyWiredPolicy();
+    try std.testing.expectEqual(low_file.target, high_file.target);
+
+    _ = setWiredLimit(0);
+    system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 121 * GiB, .anonymous = 1 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 1 * GiB });
+    const tight = applyWiredPolicy();
+    try std.testing.expect(tight.target.? < low_file.target.?);
+
+    _ = setWiredLimit(0);
+    system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 117 * GiB, .anonymous = 2 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 1 * GiB });
+    system.osReserveOverride().* = 1 * GiB;
+    const smaller_reserve = applyWiredPolicy();
+    try std.testing.expect(smaller_reserve.target.? > low_file.target.?);
+
+    const ceil: u64 = 512 << 20;
+    system.memoryOverrides().static_ceiling = ceil;
+    const capped = applyWiredPolicy();
+    try std.testing.expectEqual(@as(?usize, @intCast(ceil)), capped.target);
+}
+
+fn keepCallerMemory(_: ?*anyopaque) callconv(.c) void {}
+
+test "wired residency: a no-copy wrap is wired for its whole life" {
+    // Bar: a no-copy wrap's bytes join MLX's tracked and wired bytes at the wrap and leave both at its release.
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const start = wiredResidency() orelse return error.NoResidencyStats;
+    const saved_limit = setWiredLimit(start.tracked + (256 << 20));
+    defer _ = setWiredLimit(saved_limit);
+    const before = wiredResidency().?;
+
+    const len: usize = 4 << 20;
+    const mem = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(mem);
+    @memset(mem, 0);
+    const shape = [_]c_int{@intCast(len / 4)};
+    const a = mlx_array_new_data_managed_payload(mem.ptr, &shape, 1, .float32, null, keepCallerMemory);
+    const in_place = @intFromPtr(mlx_array_data_float32(a)) == @intFromPtr(mem.ptr);
+    const wrapped = wiredResidency().?;
+    _ = mlx_array_free(a);
+    const released = wiredResidency().?;
+
+    try std.testing.expect(in_place);
+    try std.testing.expectEqual(before.tracked + len, wrapped.tracked);
+    try std.testing.expectEqual(before.wired + len, wrapped.wired);
+    try std.testing.expectEqual(before.tracked, released.tracked);
+    try std.testing.expectEqual(before.wired, released.wired);
+}
+
+test "wired residency: an apply whose limit is below the tracked bytes reports the shortfall" {
+    // Bar: a wired limit under what MLX tracks leaves bytes unwired, and the apply's [wired] report warns with them.
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const saved_env = env.override(.MLX_SERVE_WIRED, "max");
+    defer saved_env.restore();
+    const saved_ov = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved_ov;
+    const saved_limit = setWiredLimit(0);
+    defer _ = setWiredLimit(saved_limit);
+
+    var probe = mlx_array_new();
+    defer _ = mlx_array_free(probe);
+    try check(mlx_arange(&probe, 0, 32 << 20, 1, .float32, gpuStream()));
+    try check(mlx_array_eval(probe));
+    const limit: usize = 64 << 20;
+    system.memoryOverrides().static_ceiling = limit;
+    const r = applyWiredPolicy();
+
+    try std.testing.expectEqual(@as(?usize, limit), r.target);
+    const res = r.residency orelse return error.NoResidencyStats;
+    try std.testing.expect(res.tracked >= 128 << 20);
+    try std.testing.expect(res.wired <= limit);
+    try std.testing.expectEqual(res.tracked - res.wired, logWired(r));
+}
+
+test "wired residency: MLX re-requests residency every 1000 ms on macOS, whoever built the device first" {
+    // Bar: the test process builds MLX's device before any test (test_process.zig) and exports nothing, yet the sets
+    // report the user's MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS, else 1000 ms; a 0 (the opt-out) is warned.
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const want: usize = if (env.span(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS)) |v|
+        @intCast(@max(std.fmt.parseInt(i64, v, 10) catch return error.SkipZigTest, 0))
+    else
+        1000;
+    const res = wiredResidency() orelse return error.NoResidencyStats;
+    try std.testing.expectEqual(@as(?usize, want), res.refresh_ms);
+    try std.testing.expectEqual(want == 0, res.refreshOff());
+    try std.testing.expect(!(WiredResidency{ .tracked = 1, .wired = 1, .limit = 1, .refresh_ms = 1000 }).refreshOff());
+    try std.testing.expect((WiredResidency{ .tracked = 1, .wired = 1, .limit = 1, .refresh_ms = 0 }).refreshOff());
+    try std.testing.expect(!(WiredResidency{ .tracked = 1, .wired = 1, .limit = 1 }).refreshOff());
+}
+
+test "wired residency: an apply at an unchanged limit wires a buffer made while cached buffers filled the set" {
+    // Bar: a buffer allocated while cached buffers fill the set stays unwired; once the cache is cleared, re-applying
+    // the SAME limit wires it, so every apply wires what fits since the last one.
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    try check(mlx_clear_cache());
+    const start = wiredResidency() orelse return error.NoResidencyStats;
+    const big: usize = 32 << 20;
+    const limit = start.tracked + big + (1 << 20);
+    const saved_limit = setWiredLimit(0);
+    defer _ = setWiredLimit(saved_limit);
+    _ = setWiredLimit(limit);
+
+    var a = mlx_array_new();
+    try check(mlx_arange(&a, 0, @floatFromInt(big / 4), 1, .float32, gpuStream()));
+    try check(mlx_array_eval(a));
+    _ = mlx_array_free(a);
+    const cached = wiredResidency().?;
+    var b = mlx_array_new();
+    defer _ = mlx_array_free(b);
+    try check(mlx_arange(&b, 0, @floatFromInt(big / 8), 1, .float32, gpuStream()));
+    try check(mlx_array_eval(b));
+    const full = wiredResidency().?;
+    try check(mlx_clear_cache());
+    _ = setWiredLimit(limit);
+    const reapplied = wiredResidency().?;
+
+    try std.testing.expect(cached.tracked >= start.tracked + big); // the freed buffer stayed in MLX's cache
+    try std.testing.expect(full.unwired() >= big / 2); // the new buffer did not fit beside it
+    try std.testing.expectEqual(reapplied.tracked, reapplied.wired);
+}
+
+test "wired residency: a [wired] line prints only for another mode or a figure moved by more than 1%" {
+    // Bar: a load's per-layer applies (each ~100 MB more of ~310 GB) print no line; a new mode, a 1%+ move or an unload does.
+    const a = WiredLine{ .mode = .max, .limit = 499642, .wired = 309370, .tracked = 309370 };
+    try std.testing.expect(!a.moved(a));
+    try std.testing.expect(!a.moved(.{ .mode = .max, .limit = 499643, .wired = 309473, .tracked = 309473 }));
+    try std.testing.expect(a.moved(.{ .mode = .fit, .limit = 499642, .wired = 309370, .tracked = 309370 }));
+    try std.testing.expect(a.moved(.{ .mode = .max, .limit = 499219, .wired = 418702, .tracked = 418702 }));
+    try std.testing.expect(a.moved(.{ .mode = .max, .limit = 499642, .wired = 0, .tracked = 0 }));
+    const off = WiredLine{ .mode = .off, .limit = 0, .wired = 0, .tracked = 0 };
+    try std.testing.expect(!off.moved(off));
+}
+
+/// patches/mlx-metal-wide-reserve.patch's C entry points, looked up by name as `wiredResidency` looks up its own.
+const WideReserve = struct {
+    arm: *const fn (usize, ?[*]const usize, usize) callconv(.c) c_int,
+    read: *const fn ([*]usize, usize) callconv(.c) void,
+    plant: *const fn (c_int) callconv(.c) void,
+
+    const Stats = struct { floor: usize, buffers: usize, bytes: usize, idle: usize, hits: usize, misses: usize, miss_bytes: usize };
+
+    fn lookup() ?WideReserve {
+        if (comptime !builtin.os.tag.isDarwin()) return null;
+        const self = std.c.dlopen(null, .{ .LAZY = true }) orelse return null;
+        return .{
+            .arm = @ptrCast(@alignCast(std.c.dlsym(self, "mlx_metal_wide_reserve") orelse return null)),
+            .read = @ptrCast(@alignCast(std.c.dlsym(self, "mlx_metal_wide_reserve_stats") orelse return null)),
+            .plant = @ptrCast(@alignCast(std.c.dlsym(self, "mlx_metal_wide_reserve_plant") orelse return null)),
+        };
+    }
+
+    fn stats(self: WideReserve) Stats {
+        var v: [7]usize = @splat(0);
+        self.read(&v, v.len);
+        return .{ .floor = v[0], .buffers = v[1], .bytes = v[2], .idle = v[3], .hits = v[4], .misses = v[5], .miss_bytes = v[6] };
+    }
+};
+
+fn activeBytes() !usize {
+    var v: usize = 0;
+    try check(mlx_get_active_memory(&v));
+    return v;
+}
+
+/// An evaluated float32 arange of `bytes` bytes: one MLX allocation of exactly that size.
+fn evaluatedBytes(bytes: usize) !mlx_array {
+    var a = mlx_array_new();
+    errdefer _ = mlx_array_free(a);
+    try check(mlx_arange(&a, 0, @floatFromInt(bytes / 4), 1, .float32, gpuStream()));
+    try check(mlx_array_eval(a));
+    try check(mlx_synchronize(gpuStream())); // the command buffer done, so a free returns the buffer at once
+    return a;
+}
+
+/// The reserve's round trip; `plant` arms the patch's planted aliasing bug (every hit shares the largest buffer)
+/// right after the arming, and the round trip must then fail.
+fn wideReserveRoundTrip(w: WideReserve, plant: bool) !void {
+    const MiB: usize = 1 << 20;
+    const floor = 16 * MiB;
+    const sizes = [_]usize{ 16 * MiB, 32 * MiB };
+    const reserve = sizes[0] + sizes[1];
+    defer w.plant(0);
+    defer _ = w.arm(0, null, 0);
+    try check(mlx_clear_cache()); // a cached buffer of the size would serve the request before the reserve
+    const unarmed = try activeBytes();
+
+    if (w.arm(floor, &sizes, sizes.len) != 0) return error.WideReserveArmFailed;
+    if (plant) w.plant(1);
+    const armed = w.stats();
+    try std.testing.expectEqual(WideReserve.Stats{ .floor = floor, .buffers = 2, .bytes = reserve, .idle = reserve, .hits = 0, .misses = 0, .miss_bytes = 0 }, armed);
+    try std.testing.expectEqual(unarmed + reserve, try activeBytes()); // active from the arming on, idle or in use
+
+    {
+        // At the floor: the 16 MiB buffer. Above it: 24 MiB takes the smallest idle buffer at least its size, 32 MiB.
+        const at = try evaluatedBytes(16 * MiB);
+        defer _ = mlx_array_free(at);
+        const above = try evaluatedBytes(24 * MiB);
+        defer _ = mlx_array_free(above);
+        const both = w.stats();
+        if (@intFromPtr(mlx_array_data_float32(at).?) == @intFromPtr(mlx_array_data_float32(above).?)) return error.WideReserveAliased;
+        try std.testing.expectEqual(@as(usize, 2), both.hits);
+        try std.testing.expectEqual(@as(usize, 0), both.idle);
+        try std.testing.expectEqual(unarmed + reserve, try activeBytes());
+
+        // Below the floor: never the reserve. At the floor with the reserve empty: a miss, served by MLX.
+        const below = try evaluatedBytes(8 * MiB);
+        _ = mlx_array_free(below);
+        const empty = try evaluatedBytes(16 * MiB);
+        _ = mlx_array_free(empty);
+        const after = w.stats();
+        try std.testing.expectEqual(@as(usize, 2), after.hits);
+        try std.testing.expectEqual(@as(usize, 1), after.misses);
+        try std.testing.expectEqual(16 * MiB, after.miss_bytes);
+    }
+    // Their frees put both buffers back: idle again, still active.
+    const freed = w.stats();
+    try std.testing.expectEqual(reserve, freed.idle);
+    try std.testing.expectEqual(@as(usize, 2), freed.hits);
+    try std.testing.expectEqual(unarmed + reserve, try activeBytes());
+
+    // Re-arming starts from a fresh reserve of the same bytes; disarming releases the idle buffers from active memory.
+    if (w.arm(floor, &sizes, sizes.len) != 0) return error.WideReserveArmFailed;
+    try std.testing.expectEqual(WideReserve.Stats{ .floor = floor, .buffers = 2, .bytes = reserve, .idle = reserve, .hits = 0, .misses = 0, .miss_bytes = 0 }, w.stats());
+    try std.testing.expectEqual(unarmed + reserve, try activeBytes());
+    try std.testing.expectEqual(@as(c_int, 0), w.arm(0, null, 0));
+    try std.testing.expectEqual(WideReserve.Stats{ .floor = 0, .buffers = 0, .bytes = 0, .idle = 0, .hits = 0, .misses = 0, .miss_bytes = 0 }, w.stats());
+    try std.testing.expectEqual(unarmed, try activeBytes());
+}
+
+test "wired residency: the wide reserve serves an allocation at or above its floor, takes it back at its free and releases it disarmed" {
+    // Bar: live allocations at and above the floor take distinct reserve buffers, frees return them, disarming frees the bytes.
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const w = WideReserve.lookup() orelse return error.NoWideReserve;
+    try wideReserveRoundTrip(w, false);
+}
+
+test "wired residency: the wide reserve round trip fails with the patch's planted aliasing bug" {
+    // Bar: with mlx_metal_wide_reserve_plant(1) every hit shares one buffer, and the round trip above catches it.
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const w = WideReserve.lookup() orelse return error.NoWideReserve;
+    try std.testing.expectError(error.WideReserveAliased, wideReserveRoundTrip(w, true));
+}
+
 test "custom Metal kernels run on the Metal backend only" {
     try std.testing.expectEqual(builtin.os.tag.isDarwin(), metalKernelsAvailable());
+}
+
+test "two Metal kernels under one name with different texts each run their own text" {
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const s = gpuStream();
+    const ins = [_][*:0]const u8{"x"};
+    const outs = [_][*:0]const u8{"y"};
+    const iv = mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx_vector_string_free(iv);
+    const ov = mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx_vector_string_free(ov);
+    const x = mlx_array_new_data(&[_]f32{0}, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx_array_free(x);
+    var got: [2]f32 = undefined;
+    for ([_][*:0]const u8{ "y[0] = x[0] + 1.0f;", "y[0] = x[0] + 2.0f;" }, &got) |src, *g| {
+        const k = mlx_fast_metal_kernel_new("msv_test_one_name_two_texts", iv, ov, src, "", true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        defer _ = mlx_fast_metal_kernel_free(k);
+        const cfg = mlx_fast_metal_kernel_config_new();
+        defer _ = mlx_fast_metal_kernel_config_free(cfg);
+        try check(mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .float32));
+        try check(mlx_fast_metal_kernel_config_set_grid(cfg, 1, 1, 1));
+        try check(mlx_fast_metal_kernel_config_set_thread_group(cfg, 1, 1, 1));
+        const in_vec = mlx_vector_array_new_data(&[_]mlx_array{x}, 1);
+        defer _ = mlx_vector_array_free(in_vec);
+        var out_vec = mlx_vector_array_new();
+        defer _ = mlx_vector_array_free(out_vec);
+        try check(mlx_fast_metal_kernel_apply(&out_vec, k, in_vec, cfg, s));
+        var y = mlx_array_new();
+        defer _ = mlx_array_free(y);
+        try check(mlx_vector_array_get(&y, out_vec, 0));
+        try check(mlx_array_eval(y));
+        try check(mlx_array_item_float32(g, y));
+    }
+    try std.testing.expectEqual(@as(f32, 1), got[0]);
+    try std.testing.expectEqual(@as(f32, 2), got[1]);
 }
 
 /// Evaluates every array reachable through `value`'s fields (structs, optionals, arrays, slices),
@@ -1130,22 +1615,28 @@ test "evalFields evaluates the arrays nested in structs, optionals, arrays and s
     }
 }
 
+test "arrayStridesIfAvailable: returns null on unevaluated view and real strides after eval" {
+    if (noGpuBackend()) return error.SkipZigTest;
+    const s = gpuStream();
+    var big = mlx_array_new();
+    defer _ = mlx_array_free(big);
+    try check(mlx_zeros(&big, &[_]c_int{ 4, 192 }, 2, .float32, s));
+    try check(mlx_array_eval(big));
+    var view = mlx_array_new();
+    defer _ = mlx_array_free(view);
+    try check(mlx_slice(&view, big, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 4, 64 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try std.testing.expect(arrayStridesIfAvailable(view) == null);
+    try check(mlx_array_eval(view));
+    const st = arrayStridesIfAvailable(view) orelse return error.MissingStrides;
+    try std.testing.expectEqual(@as(usize, 192), st[0]);
+    try std.testing.expectEqual(@as(usize, 1), st[1]);
+}
+
 test "cudaHomeDefault: export /opt/cuda only when nothing else names a toolkit" {
     try std.testing.expectEqualStrings("/opt/cuda", cudaHomeDefault(false, false, true).?);
     try std.testing.expect(cudaHomeDefault(true, false, true) == null);
     try std.testing.expect(cudaHomeDefault(false, true, true) == null);
     try std.testing.expect(cudaHomeDefault(false, false, false) == null);
-}
-
-test "exportResidencyRefresh: defaults to 1000 ms on macOS, keeps a value the user set (0 opts out)" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    const saved = env.override(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS, null);
-    defer saved.restore();
-    exportResidencyRefresh();
-    try std.testing.expectEqualStrings("1000", env.span(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS).?);
-    env.set(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS, "0");
-    exportResidencyRefresh();
-    try std.testing.expectEqualStrings("0", env.span(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS).?);
 }
 
 test "ptxCacheDir: each staged MLX build compiles into its own kernel cache" {
@@ -1310,7 +1801,7 @@ const LatchState = struct {
     mlx_error_mtx: os_mutex.Mutex = .{},
     gpu_context_lost: std.atomic.Value(bool) = .init(false),
 };
-pub const latch_shared = @import("../sdk/util/shared.zig").Shared(LatchState, "mlx_error_latch", .{});
+pub const latch_shared = @import("../sdk/util/shared.zig").Shared(LatchState, "mlx_error_latch", .{}, @This());
 inline fn latch() *LatchState {
     return latch_shared.get();
 }
@@ -1506,8 +1997,8 @@ fn FaultSite(comptime name: @EnumLiteral()) type {
 
 /// Process-wide under `-Dunits` (sdk/util/shared.zig): the host's plugin table and the engine count one checkpoint
 /// sequence.
-pub const fault_chunk = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_CHUNK), "mlx_fault_chunk", .{ .msg = FAULT_CHUNK_MSG });
-pub const fault_step = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_STEP), "mlx_fault_step", .{ .msg = FAULT_STEP_MSG });
+pub const fault_chunk = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_CHUNK), "mlx_fault_chunk", .{ .msg = FAULT_CHUNK_MSG }, @This());
+pub const fault_step = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_STEP), "mlx_fault_step", .{ .msg = FAULT_STEP_MSG }, @This());
 
 /// Consume a latched failure: `error.OutOfMemory` for the memory class, else `error.MlxFailure`.
 fn consumeLatch() !void {

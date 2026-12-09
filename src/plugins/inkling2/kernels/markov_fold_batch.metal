@@ -1,9 +1,12 @@
 // Inkling 2's drafter, batched Markov step for B lanes: reads FOLD [R, V] ONCE per NB lanes.
-// P [B, 3 R] f32, FOLD [R, V] (T), FB [V] (T), BASE [B, steps, V] f32, AT [1] int32, CAP [1] f32.
+// P [B, 3 R] f32, FOLD [R, V] (T when Q8=0, uint8 when Q8=1), FB [V] (T), BASE [B, steps, V] (BT), AT [1] int32,
+// CAP [1] f32, FS [R/GS, V] half (Q8=1), FQB [R/GS, V] half (Q8=1).
 // grid (groups * TG, ceil(B / NB), 1), threadgroup (TG, 1, 1), VPT columns per thread.
-// SG_OUT == 0: PM, PI, PS [B, groups] (threadgroup top-1 + exp sum for greedy markov_pick_batch).
+// SG_OUT == 0: PM, PI, PS [B, groups] (threadgroup top-1 + exp sum for greedy markov_pick_batch / markov_pick_rnn).
 // SG_OUT != 0: PM, PI [B, groups * (TG / 32) * 4] (exact top-4 per simdgroup for sampled markov_pick_sample).
+constexpr uint NG = (Q8 != 0) ? (R / GS) : 1u;
 threadgroup float lat[NB][R];
+threadgroup float lsum[NB][NG];
 threadgroup float rm[TG / 32];
 threadgroup uint ri[TG / 32];
 threadgroup float rs[TG / 32];
@@ -26,6 +29,17 @@ for (uint lb = 0u; lb < nb; ++lb) {
     for (uint r = t; r < R; r += TG) lat[lb][r] = float(T(metal::precise::tanh(P[pbase + r])));
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
+if constexpr (Q8 != 0) {
+    if (t < nb * NG) {
+        const uint lb = t / NG;
+        const uint g = t % NG;
+        float s = 0.0f;
+        const uint base = g * uint(GS);
+        for (uint k = 0u; k < uint(GS); ++k) s += lat[lb][base + k];
+        lsum[lb][g] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
 
 const uint v0 = (tg * TG + t) * VPT;
 float acc[NB][VPT];
@@ -35,14 +49,47 @@ for (uint lb = 0u; lb < uint(NB); ++lb) {
     for (uint j = 0u; j < uint(VPT); ++j) acc[lb][j] = 0.0f;
 }
 if (v0 < VOCAB) {
-    for (uint r = 0u; r < R; ++r) {
-        const vec<T, VPT> f = *(const device vec<T, VPT>*)(FOLD + size_t(r) * V + v0);
-        #pragma unroll
-        for (uint lb = 0u; lb < uint(NB); ++lb) {
-            if (lb < nb) {
-                const float lr = lat[lb][r];
+    if constexpr (Q8 != 0) {
+        for (uint g = 0u; g < NG; ++g) {
+            float gacc[NB][VPT];
+            #pragma unroll
+            for (uint lb = 0u; lb < uint(NB); ++lb) {
                 #pragma unroll
-                for (uint j = 0u; j < uint(VPT); ++j) acc[lb][j] += lr * float(f[j]);
+                for (uint j = 0u; j < uint(VPT); ++j) gacc[lb][j] = 0.0f;
+            }
+            const uint rbase = g * uint(GS);
+            for (uint k = 0u; k < uint(GS); ++k) {
+                const vec<uchar, VPT> qv = *(const device vec<uchar, VPT>*)(FOLD + size_t(rbase + k) * V + v0);
+                #pragma unroll
+                for (uint lb = 0u; lb < uint(NB); ++lb) {
+                    if (lb < nb) {
+                        const float lr = lat[lb][rbase + k];
+                        #pragma unroll
+                        for (uint j = 0u; j < uint(VPT); ++j) gacc[lb][j] = fma(float(qv[j]), lr, gacc[lb][j]);
+                    }
+                }
+            }
+            const vec<half, VPT> sv = *(const device vec<half, VPT>*)(FS + size_t(g) * V + v0);
+            const vec<half, VPT> bv = *(const device vec<half, VPT>*)(FQB + size_t(g) * V + v0);
+            #pragma unroll
+            for (uint lb = 0u; lb < uint(NB); ++lb) {
+                if (lb < nb) {
+                    const float ls = lsum[lb][g];
+                    #pragma unroll
+                    for (uint j = 0u; j < uint(VPT); ++j) acc[lb][j] = fma(gacc[lb][j], float(sv[j]), fma(float(bv[j]), ls, acc[lb][j]));
+                }
+            }
+        }
+    } else {
+        for (uint r = 0u; r < R; ++r) {
+            const vec<T, VPT> f = *(const device vec<T, VPT>*)(FOLD + size_t(r) * V + v0);
+            #pragma unroll
+            for (uint lb = 0u; lb < uint(NB); ++lb) {
+                if (lb < nb) {
+                    const float lr = lat[lb][r];
+                    #pragma unroll
+                    for (uint j = 0u; j < uint(VPT); ++j) acc[lb][j] += lr * float(f[j]);
+                }
             }
         }
     }
@@ -73,7 +120,7 @@ for (uint lb = 0u; lb < nb; ++lb) {
     #pragma unroll
     for (uint j = 0u; j < uint(VPT); ++j) {
         const uint v = v0 + j;
-        lg[j] = v < VOCAB ? BASE[base_off + v] + float(T(T(lane_acc[j]) + T(fbv[j]))) : -INFINITY;
+        lg[j] = v < VOCAB ? float(BASE[base_off + v]) + float(T(T(lane_acc[j]) + T(fbv[j]))) : -INFINITY;
     }
 
     if constexpr (SG_OUT != 0) {
@@ -147,7 +194,10 @@ for (uint lb = 0u; lb < nb; ++lb) {
     float s = 0.0f;
     #pragma unroll
     for (uint j = 0u; j < uint(VPT); ++j) {
-        if (v0 + j < VOCAB) s += metal::precise::exp((cap > 0 ? cap * metal::precise::tanh(lg[j] / cap) : lg[j]) - ctop);
+        if (v0 + j < VOCAB) {
+            const float c = cap > 0 ? cap * metal::precise::tanh(lg[j] / cap) : lg[j];
+            s += metal::precise::exp(c - ctop);
+        }
     }
     s = simd_sum(s);
     if (lane == 0u) rs[sg] = s;

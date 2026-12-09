@@ -18,6 +18,7 @@ const row_exact = @import("../../sdk/bases/blocks/row_exact.zig");
 const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
 const qmm_int8 = @import("../../sdk/blocks/qmm/qmm_int8.zig");
 const rht = @import("../../sdk/quant/hadamard/rht.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const rope_scaling = @import("../../sdk/config/rope_scaling.zig");
 const scaled = @import("../../sdk/blocks/rope/scaled.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
@@ -129,6 +130,8 @@ pub const Loaded = struct {
     rope_mscale: Array = .{ .ctx = null },
     /// The routed experts streamed from the pack as downloaded (the `stream_experts` setting).
     experts: ?streamed.Streamed = null,
+    /// The LOSSY `int8_prefill` setting.
+    int8_prefill: bool = false,
 
     fn release(m: *Loaded) void {
         lane_qmm.release(@intFromPtr(m));
@@ -153,12 +156,13 @@ pub const Loaded = struct {
     }
 };
 
-/// The LOSSY `int8_prefill` load setting (a Prism pack's rotated projections only).
-fn int8Prefill(settings_json: []const u8) bool {
+/// The LOSSY `int8_prefill` load setting: opt-in on a Prism pack's rotated projections, default on for a dense trunk
+/// tiled for the lanes.
+fn int8Prefill(settings_json: []const u8, default: bool) bool {
     const S = struct { int8_prefill: ?bool = null };
-    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return false;
+    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return default;
     defer parsed.deinit();
-    return parsed.value.int8_prefill orelse false;
+    return parsed.value.int8_prefill orelse default;
 }
 
 pub fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
@@ -197,11 +201,12 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         .ones = .{ .ctx = null },
     } };
     errdefer m.release();
+    m.int8_prefill = int8Prefill(ctx.settings_json.slice(), !rotated) and mlx.metalKernelsAvailable();
     if (rotated) {
         const reg = try gpa.create(rht.Registry);
         reg.* = .init(gpa, c.hadamard_block);
         m.rht = reg;
-        if (int8Prefill(ctx.settings_json.slice()) and mlx.metalKernelsAvailable()) {
+        if (m.int8_prefill) {
             reg.int8 = try gpa.create(qmm_int8.Cache);
             reg.int8.?.* = .{};
         }
@@ -241,29 +246,84 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         const d = &m.body.prism;
         for (d.layers, 0..) |*L, i| {
             try layerCommon(Prism, m, &r, c, L, @intCast(i), s);
-            L.mlp = try denseMlp(m, &r, c, i, s);
+            L.mlp = try denseMlp(m, &r, c, i);
         }
         d.base.weights = try trunk(Prism, m, &r, c, d.layers);
         try bindRotations(m.rht.?, &d.base.weights, d.layers, r.neg_scale, s);
+        if (lora.launchFor(ctx.model_dir.slice()).any()) try attachLora(Prism, m, d.layers, ctx.model_dir.slice(), act, s);
     } else {
         m.body = .{ .dense = .{ .base = .{ .weights = undefined, .shared = shared, .a = gpa, .s = s, .placeholders = ctx.parsed.placeholder_ids }, .layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers) } };
         const d = &m.body.dense;
         for (d.layers, 0..) |*L, i| {
             try layerCommon(Dense, m, &r, c, L, @intCast(i), s);
-            L.mlp = try denseMlp(m, &r, c, i, s);
+            L.mlp = try denseMlp(m, &r, c, i);
         }
         d.base.weights = try trunk(Dense, m, &r, c, d.layers);
-        d.base.row_exact = rowLane(d.layers, &d.base.weights.head);
+        // `caps.lora` holds only for a dense pack (config.zig), so the host has refused the adapter on any other.
+        const adapted = lora.launchFor(ctx.model_dir.slice()).any();
+        if (adapted) try attachLora(Dense, m, d.layers, ctx.model_dir.slice(), act, s);
+        // An adapted trunk takes no row lane: its deltas are not row-exact, and the lane tiles weights in place.
+        d.base.row_exact = if (adapted) .off else rowLane(d.layers, &d.base.weights.head);
     }
     return m;
 }
 
-fn denseMlp(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: usize, s: mlx.mlx_stream) !b.mlp.GatedMlp.Weights {
+/// The launch's `--lora` adapter over a dense trunk, plain (`Dense`: affine, fp-quant or bf16) or Prism, served unfused
+/// (`lora.LaunchAttach`); on a Prism pack A is rotated into the projection's basis. Joined groups carry their parts'
+/// refs block-diagonal, and an attention projection's decode side copy takes the same adapter.
+fn attachLora(comptime Base: type, m: *Loaded, layers: []Base.Layer, model_dir: []const u8, act: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
+    var at = (try lora.LaunchAttach.open(model_dir, .qwen3_5, act, s)) orelse return;
+    defer at.deinit();
+    const block: c_int = if (m.rht) |reg| reg.block else 0;
+    const o = &m.owned;
+    for (layers, 0..) |*L, i| {
+        switch (L.mixer) {
+            .first => |*g| {
+                if (g.combined) return error.LoraUnsupportedLayout;
+                if (g.qkv.w.ctx == null) return error.LoraUnsupportedLayout; // q/k/v at separate widths
+                try at.one(o, i, "linear_attn.in_proj_qkv", &g.qkv, block);
+                try at.one(o, i, "linear_attn.in_proj_z", &g.z, block);
+                try at.one(o, i, "linear_attn.in_proj_a", &g.a, block);
+                try at.one(o, i, "linear_attn.in_proj_b", &g.b, block);
+                try at.one(o, i, "linear_attn.out_proj", &g.out, block);
+            },
+            .second => |*a| {
+                try at.one(o, i, "self_attn.q_proj", &a.q.lin, block);
+                try at.one(o, i, "self_attn.k_proj", &a.k.lin, block);
+                try at.one(o, i, "self_attn.v_proj", &a.v.lin, block);
+                try at.one(o, i, "self_attn.o_proj", &a.o.lin, block);
+            },
+        }
+        try at.one(o, i, "mlp.gate_proj", &L.mlp.gate, block);
+        try at.one(o, i, "mlp.up_proj", &L.mlp.up, block);
+        try at.one(o, i, "mlp.down_proj", &L.mlp.down, block);
+        const ref = lora.refOf;
+        switch (L.mixer) {
+            .first => |*g| if (g.in.built()) {
+                if (try lora.joinRefs(&.{ ref(&g.qkv), ref(&g.z), ref(&g.a), ref(&g.b) }, &g.in.widths, s)) |j| try at.set(o, &g.in.lin, j);
+            },
+            .second => |*a| {
+                if (a.qkv.built()) if (try lora.joinRefs(&.{ ref(&a.q.lin), ref(&a.k.lin), ref(&a.v.lin) }, a.qkv.widths[0..3], s)) |j| try at.set(o, &a.qkv.lin, j);
+                // The decode side copy is the same projection requantized: it carries the same adapter.
+                for ([_]*@TypeOf(a.q){ &a.q, &a.k, &a.v, &a.o }) |p| if (p.dq.w.ctx != null) {
+                    p.dq.lora_refs = p.lin.lora_refs;
+                    p.dq.lora_count = p.lin.lora_count;
+                };
+            },
+        }
+        if (L.mlp.gu.built()) {
+            if (try lora.joinRefs(&.{ ref(&L.mlp.gate), ref(&L.mlp.up) }, L.mlp.gu.widths[0..2], s)) |j| try at.set(o, &L.mlp.gu.lin, j);
+        }
+    }
+    try at.finish(model_dir);
+}
+
+fn denseMlp(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: usize) !b.mlp.GatedMlp.Weights {
     var nb: [256]u8 = undefined;
     var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), c.hidden_size);
     var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), c.hidden_size);
     const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
-    const gu = if (gate.s.ctx != null) try ld.join(&m.owned, &.{ &gate, &up }, s) else b.linear.Joined{};
+    const gu = if (gate.s.ctx != null) try ld.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
     for ([_]Linear{ gate, up, down }) |l| try m.owned.linear(l);
     return .{ .gate = gate, .up = up, .down = down, .gu = gu };
 }
@@ -367,6 +427,7 @@ fn tileLanes(mp: *anyopaque, lane: u32) callconv(.c) Verdict {
         bytes += t.layer(L) catch |e| return ld.failed(e);
     }
     if (bytes > 0) log.info("[lane] trunk projections tiled in place ({d:.1} GB, no copy)\n", .{@as(f64, @floatFromInt(bytes)) / (1 << 30)});
+    lane_qmm.setInt8Prefill(t.owner, m.int8_prefill);
     return .ok;
 }
 
@@ -415,10 +476,10 @@ fn layerCommon(comptime D: type, m: *Loaded, r: *ld.Reader, c: *const config.Con
     // A GDN layer's a/b projections read its input unrotated; the MLP after attention only through rotated weights.
     L.input_norm = normOf(D, m, try norm(m, r, "input_layernorm.weight", i), c.linear(i));
     L.post_norm = normOf(D, m, try norm(m, r, "post_attention_layernorm.weight", i), false);
-    L.mixer = if (c.linear(i)) .{ .first = try gdnLayer(m, r, c, i, s) } else .{ .second = try attnLayer(m, r, c, i, s) };
+    L.mixer = if (c.linear(i)) .{ .first = try gdnLayer(m, r, c, i) } else .{ .second = try attnLayer(m, r, c, i, s) };
 }
 
-fn gdnLayer(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: u32, s: mlx.mlx_stream) !gdn.Gdn.Weights {
+fn gdnLayer(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: u32) !gdn.Gdn.Weights {
     const hidden = c.hidden_size;
     var nb: [256]u8 = undefined;
     if (c.next) {
@@ -443,7 +504,7 @@ fn gdnLayer(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: u32, s: mlx.m
     var a = try r.proj(try r.name(&nb, "layers.{d}.linear_attn.in_proj_a", .{i}), hidden);
     var bb = try r.proj(try r.name(&nb, "layers.{d}.linear_attn.in_proj_b", .{i}), hidden);
     const out = try r.proj(try r.name(&nb, "layers.{d}.linear_attn.out_proj", .{i}), c.linear_num_value_heads * c.linear_value_head_dim);
-    const in = if (qkv.s.ctx != null) try ld.join(&m.owned, &.{ &qkv, &z, &a, &bb }, s) else b.linear.Joined{};
+    const in = if (qkv.s.ctx != null) try ld.join(r, &m.owned, &.{ &qkv, &z, &a, &bb }) else b.linear.Joined{};
     for ([_]Linear{ qkv, z, a, bb, out }) |l| try m.owned.linear(l);
     return .{
         .qkv = qkv,
@@ -471,7 +532,7 @@ fn attnLayer(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: u32, s: mlx.
     // Row-exact trunks on NAX join q|k|v (one lane matmul at every width), as the engine's loader does. A rotated
     // projection takes no join and no side copy (a copy would bypass its rotation).
     const rotated = c.hadamard_block > 0;
-    const qkv = if (!c.next and !c.moe() and !rotated and naxAvailable() and q.s.ctx != null) try ld.join(&m.owned, &.{ &q, &k, &v }, s) else b.linear.Joined{};
+    const qkv = if (!c.next and !c.moe() and !rotated and naxAvailable() and q.s.ctx != null) try ld.join(r, &m.owned, &.{ &q, &k, &v }) else b.linear.Joined{};
     for ([_]Linear{ q, k, v, o }) |l| try m.owned.linear(l);
     return .{
         .q = .{ .lin = q, .dq = if (rotated) .{} else try ld.sideCopy(&m.owned, q, i, n, s) },
@@ -610,6 +671,8 @@ pub fn layerWeight(mp: *anyopaque, layer: u32, which: abi.LayerWeight, out: *qua
         },
     };
     if (l.w.ctx == null) return none;
+    // An adapted projection is never lent: a reader of the bare weight would drop its delta.
+    if (l.lora_count > 0) return none;
     return ld.trunkWeight(l, out);
 }
 
@@ -761,4 +824,11 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
 test {
     _ = config;
+}
+
+test "qwen3_5: int8_prefill is on by default for a tiled dense trunk, opt-in on Prism, and the setting wins" {
+    try std.testing.expect(int8Prefill("{}", true));
+    try std.testing.expect(!int8Prefill("{}", false));
+    try std.testing.expect(!int8Prefill("{\"int8_prefill\":false}", true));
+    try std.testing.expect(int8Prefill("{\"int8_prefill\":true}", false));
 }

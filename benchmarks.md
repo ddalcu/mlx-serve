@@ -15,27 +15,21 @@
 | Gemma 4 26B-A4B 4b | 126 pld | · | 128 pld | · | 128 pld | 128 pld | +2% |
 | Qwen3.6 35B-A3B 4b (MTP) | 238 mtp | · | 239 mtp | · | 236 mtp | · | -1% |
 | Qwen3.8 27B 4b (ddalcu) | 92 dflash | 109 dflash | 106 dflash | · | 103 dflash | · | +12% |
-| Qwen3.8 27B iQ-MLX 3.8bpw | · | · | 62 mtp | 60 mtp | · | · | -3% |
-| Qwen3.8 Flash-Next mixed 4-8b | 88 mtp | 91 mtp | · | · | · | · | +3% |
 | Qwen3.8 Flash-Next iQ-MLX 4.7bpw | · | · | · | 89 mtp | 88 mtp | 86 mtp | -3% |
 
 ## Decode tok/s by release — Apple M5 Ultra 80c 256 GB
 
-| Model | 26.10.2 | 26.10.3 | 26.11.1 | 26.11.2 | 26.11.3 | 26.11.4 |
+| Model | 26.10.3 | 26.11.1 | 26.11.2 | 26.11.3 | 26.11.4 | 26.12.2 |
 |---|---|---|---|---|---|---|
-| Gemma 4 E4B 4b | 196 pld | 199 pld | 200 pld | 199 pld | 197 pld | 197 pld |
-| Gemma 4 26B-A4B 4b | 187 pld | 186 pld | 184 pld | 189 pld | 184 pld | 186 pld |
-| Qwen3.6 35B-A3B 4b (MTP) | 416 mtp | 424 mtp | 421 mtp | 439 mtp | 439 mtp | 436 mtp |
-| Qwen3.8 27B 4b (ddalcu) | 242 dflash | 242 dflash | 243 dflash | 243 dflash | 244 dflash | 250 dflash |
-| Qwen3.8 27B iQ-MLX 3.8bpw | 134 mtp | 136 mtp | · | · | · | · |
-| Qwen3.8 Flash-Next mixed 4-8b | · | 129 mtp | · | · | · | · |
-| Qwen3.8 Flash-Next iQ-MLX 4.7bpw | 169 mtp | 175 mtp | 180 mtp | 168 mtp | 168 mtp | 164 mtp |
-| MiMo-V2.6-Flash MXFP4-Q8 | 94 mtp | · | · | · | · | · |
-| GLM-5.3-Flash oQ4-MTP | 82 mtp | · | · | · | · | · |
+| Gemma 4 E4B 4b | 199 pld | 200 pld | 199 pld | 197 pld | 197 pld | 199 pld |
+| Gemma 4 26B-A4B 4b | 186 pld | 184 pld | 189 pld | 184 pld | 186 pld | 188 pld |
+| Qwen3.6 35B-A3B 4b (MTP) | 424 mtp | 421 mtp | 439 mtp | 439 mtp | 436 mtp | 457 mtp |
+| Qwen4 35B-A3B 8b (MTP) | · | · | · | · | · | 236 mtp |
+| Qwen3.8 27B 4b (ddalcu) | 242 dflash | 243 dflash | 243 dflash | 244 dflash | 250 dflash | 252 dflash |
+| Qwen3.8 Flash-Next iQ-MLX 4.7bpw | 175 mtp | 180 mtp | 168 mtp | 168 mtp | 164 mtp | 155 mtp |
 
 ## Decode tok/s by release — x86 Linux, RTX 5060 Ti 16 GB (CUDA 13), i5-12600K, 31 GB RAM
 
 | Model | 26.10.2 | 26.10.3 |
 |---|---|---|
 | Gemma 4 E4B 4b | 105 pld | 108 pld |
-| Qwen3.8 27B iQ-MLX 3.8bpw | 24 pld | 27 mtp |

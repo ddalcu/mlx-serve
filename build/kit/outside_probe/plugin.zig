@@ -1,7 +1,7 @@
 //! A kit check, not an example (`checks/outside_probe`): a model plugin built from the staged kit whose load opens its
-//! pack through the outside quant table that claims it (`kit.outside_model`) and closes it again. Like every model
-//! dylib it holds its own copy of the SDK's quant table list, empty, so `host/plugins/kit_test.zig` shows the claim
-//! arriving through the host (`Host.quant_claimant`). It serves nothing.
+//! pack through the outside quant table that claims it (`kit.outside_model`) and closes it again, and arms the int8
+//! prefill for its handle until it unloads. Both read and write the server's own state (the quant table list, the int8
+//! owners), which `host/plugins/kit_test.zig` checks from the host's side. It serves nothing.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -31,6 +31,7 @@ pub const table = abi.ModelTable{
 };
 
 const gpa = std.heap.c_allocator;
+const lane_qmm = kit.blocks.qmm.lane_qmm;
 
 fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     out.* = .{};
@@ -53,13 +54,16 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
         out.* = abi.Verdict.refuse(.unsupported, "_outside_probe: no outside quant table claims the pack");
         return null;
     }
-    return gpa.create(u8) catch {
+    const h = gpa.create(u8) catch {
         out.* = abi.Verdict.refuse(.failed, "_outside_probe: out of memory");
         return null;
     };
+    lane_qmm.setInt8Prefill(@intFromPtr(h), true);
+    return h;
 }
 
 fn unload(h: *anyopaque) callconv(.c) void {
+    lane_qmm.setInt8Prefill(@intFromPtr(h), false);
     gpa.destroy(@as(*u8, @ptrCast(h)));
 }
 

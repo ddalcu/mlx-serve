@@ -64,6 +64,13 @@ pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, s
                 return;
             }
         };
+        if (sorted and lhs_idx.ctx == null and mode == .affine and bi.ctx != null) {
+            if (try prefill_cuda.sortedGatherAffine(s, x, w, sc, bi, rhs_idx, bits, group_size)) |out| {
+                _ = mlx.mlx_array_free(res.*);
+                res.* = out;
+                return;
+            }
+        }
         // MLX_SERVE_F16_PREFILL (see prefill_dq_gemm.zig): a sorted affine gather of a bf16 activation
         // multiplies in fp16 and casts back.
         const xd = mlx.mlx_array_dtype(x);
@@ -81,7 +88,7 @@ pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, s
             try mlx.check(mlx.mlx_astype(&bic, bi, cd, s));
             pdg.f16_prefill_engaged += 1;
         }
-        try mlx.check(mlx.mlx_gather_qmm(res, if (cast) xc else x, w, if (cast) scc else sc, if (cast) bic else bi, lhs_idx, rhs_idx, true, mlx.mlx_optional_int.some(@intCast(group_size)), mlx.mlx_optional_int.some(@intCast(bits)), mode.cstr(), sorted, s));
+        try mlx.check(mlx.mlx_gather_qmm(res, if (cast) xc else x, w, if (cast) scc else sc, if (cast) bic else bi, lhs_idx, rhs_idx, true, mlx.mlx_optional_int.some(@intCast(group_size)), mlx.mlx_optional_int.some(@intCast(bits)), mode.cstr(), .{ .ctx = null }, sorted, s));
         if (cast) {
             var back = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(back);

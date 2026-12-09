@@ -9,17 +9,25 @@ const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const qwen4 = @import("qwen4_exp.zig");
 const qwen4_ple = @import("ple_table.zig");
+const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
+const system = @import("../../sdk/util/system.zig");
 
 /// Why the loader picked its arm. Everything but `.gpu` serves the host gather.
-pub const Arm = enum { gpu, off, bits, misaligned, too_large, low_memory };
+pub const Arm = enum { gpu, off, bits, misaligned, too_large, low_memory, auto_tight };
+
+/// The launch's choice for the n-gram table read: `--ple-gpu`, `--no-ple-gpu`, or the auto default.
+pub const Mode = enum { auto, on, off };
+
+/// The context length the auto arm insists on leaving room for, on top of the table.
+pub const AUTO_CTX_TOKENS: u64 = 256 * 1024;
 
 /// Process-wide under `-Dunits` (sdk/util/shared.zig): one copy in the host.
 const PleGpuState = struct {
-    /// `--ple-gpu`, set once in `main()`. Off by default: the first GPU forward makes the whole
-    /// table resident beside the weights, and the host gather faults in only the rows it reads.
-    enabled: bool = false,
+    /// Set once by `configure.apply`. Auto enables the GPU gather only when RAM covers the
+    /// weights, the table, headroom and the auto context; the first GPU forward makes it resident.
+    mode: Mode = .auto,
 };
-pub const pleGpu_shared = @import("../../sdk/util/shared.zig").Shared(PleGpuState, "ple_gpu", .{});
+pub const pleGpu_shared = @import("../../sdk/util/shared.zig").Shared(PleGpuState, "ple_gpu", .{}, @This());
 pub inline fn pleGpu() *PleGpuState {
     return pleGpu_shared.get();
 }
@@ -29,6 +37,10 @@ pub const Budget = struct {
     max_buffer: u64,
     working_set: u64,
     model_bytes: u64,
+    /// Physical RAM; the auto arm's room test reads it.
+    ram_total: u64,
+    /// KV bytes the auto arm must leave free for its context (`autoCtxRoom`).
+    ctx_room: u64,
 };
 
 /// Room the working set keeps past weights + table for KV, transients and the buffer pool.
@@ -39,15 +51,33 @@ pub var dispatches: u64 = 0;
 /// Mappings unmapped by MLX dropping their buffer (MLX may drop it off the inference thread).
 pub var unmaps = std.atomic.Value(u64).init(0);
 
-pub fn chooseArm(on: bool, bits: u32, base: usize, len: usize, b: Budget) Arm {
-    if (!on) return .off;
+pub fn chooseArm(mode: Mode, bits: u32, base: usize, len: usize, b: Budget) Arm {
+    if (mode == .off) return .off;
     if (!kernelBits(bits)) return .bits;
     // MLX falls back to a malloc + copy of the WHOLE table when Metal refuses the no-copy buffer.
     if (b.page == 0 or base % b.page != 0) return .misaligned;
     const bytes = std.mem.alignForward(u64, len, b.page);
     if (bytes > b.max_buffer) return .too_large;
     if (b.model_bytes +| bytes +| HEADROOM > b.working_set) return .low_memory;
+    if (mode == .auto and !autoFits(b.ram_total, b.model_bytes, bytes, b.ctx_room)) return .auto_tight;
     return .gpu;
+}
+
+/// The auto arm's host-RAM test: weights + the table + headroom + one full context fit in RAM.
+fn autoFits(ram: u64, model_bytes: u64, table_bytes: u64, ctx_room: u64) bool {
+    return model_bytes +| table_bytes +| HEADROOM +| ctx_room <= ram;
+}
+
+/// The KV bytes the auto arm must leave free: the model's own context, at most `AUTO_CTX_TOKENS`.
+pub fn autoCtxRoom(config: *const @import("../../sdk/config/model.zig").ModelConfig) u64 {
+    const ctx: u64 = @min(config.contextCap(), AUTO_CTX_TOKENS);
+    return config.kvBytesPerToken() *| ctx;
+}
+
+/// The auto arm's host-RAM room test alone (no GPU gates), so the load-time bill can predict
+/// what `load` will choose before the Metal numbers are in hand.
+pub fn autoWouldEnable(model_bytes: u64, table_bytes: u64, ctx_room: u64) bool {
+    return autoFits(system.getTotalMemBytes(), model_bytes, table_bytes, ctx_room);
 }
 
 fn kernelBits(bits: u32) bool {
@@ -119,6 +149,7 @@ fn wrapEmbedded(src: *const qwen4_ple.EmbeddedTable) !Table {
 /// `map` as one no-copy uint8 `[pages, 4096]` array (no dim past int32). The caller has
 /// checked the base and length (`chooseArm`); on success MLX owns the munmap.
 fn wrapMap(map: []const u8) !mlx.mlx_array {
+    if (comptime @import("builtin").os.tag == .windows) return error.PleGpuUnsupportedOnWindows;
     const page = std.heap.pageSize();
     if (@intFromPtr(map.ptr) % page != 0) return error.PleMapMisaligned;
     const len = std.mem.alignForward(usize, map.len, page);
@@ -141,10 +172,11 @@ fn gb(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / 1073741824.0;
 }
 
-/// Load-time arm choice for `table`; logs one line naming the arm. `on` is `--ple-gpu`,
+/// Load-time arm choice for `table`; logs one line naming the arm. `mode` is the launch's
+/// `--ple-gpu` choice; auto adds the host-RAM room test (`ctx_room` = KV to keep free).
 /// `model_bytes` the weights already resident. Null = the host gather. An embedded pack's
 /// shards are copied into one buffer, so the gate runs before anything is allocated.
-pub fn load(table: *qwen4.NgramTable, on: bool, model_bytes: u64) ?Table {
+pub fn load(table: *qwen4.NgramTable, mode: Mode, model_bytes: u64, ctx_room: u64) ?Table {
     if (mlx.noGpuBackend() or !mlx.metalKernelsAvailable()) {
         log.info("[qwen4] ple gather: cpu (no Metal kernels: the GPU gather is one)\n", .{});
         return null;
@@ -154,6 +186,8 @@ pub fn load(table: *qwen4.NgramTable, on: bool, model_bytes: u64) ?Table {
         .max_buffer = mlx.maxBufferLength(),
         .working_set = mlx.maxRecommendedWorkingSet(),
         .model_bytes = model_bytes,
+        .ram_total = system.getTotalMemBytes(),
+        .ctx_room = ctx_room,
     };
     // The GPU gather's kernel reads affine and bf16 rows, not trellis rings.
     if (table.fmt == .trellis) {
@@ -164,9 +198,13 @@ pub fn load(table: *qwen4.NgramTable, on: bool, model_bytes: u64) ?Table {
     // A fresh anonymous mapping is page-aligned by construction.
     const base: usize = if (src != null) 0 else @intFromPtr(table.map.ptr);
     const len: usize = if (src) |e| @intCast(e.repackedLen()) else if (table.fmt == .ggml) table.rows * table.row_bytes else table.map.len;
-    const arm = chooseArm(on, table.bits, base, len, b);
+    const arm = chooseArm(mode, table.bits, base, len, b);
     if (arm == .off) {
-        log.info("[qwen4] ple gather: cpu (--ple-gpu keeps the {d:.1} GB table resident for the GPU gather)\n", .{gb(len)});
+        log.info("[qwen4] ple gather: cpu (--no-ple-gpu; the GPU gather keeps the {d:.1} GB table resident)\n", .{gb(len)});
+        return null;
+    }
+    if (arm == .auto_tight) {
+        log.info("[qwen4] ple gather: cpu (auto: weights {d:.1} GB + table {d:.1} GB + headroom {d:.0} GB + {d}k-token context {d:.1} GB vs RAM {d:.1} GB; --ple-gpu forces it)\n", .{ gb(model_bytes), gb(len), gb(HEADROOM), AUTO_CTX_TOKENS / 1024, gb(b.ctx_room), gb(b.ram_total) });
         return null;
     }
     if (arm != .gpu) {
@@ -180,14 +218,14 @@ pub fn load(table: *qwen4.NgramTable, on: bool, model_bytes: u64) ?Table {
         return null;
     };
     if (src != null) log.info("[qwen4] ple gather: embedded shards repacked into one buffer in {d:.1} s\n", .{@as(f64, @floatFromInt(t0.untilNow(io, .boot).nanoseconds)) / 1e9});
-    log.info("[qwen4] ple gather: gpu (no-copy {d:.1} GB table buffer, weights {d:.1} GB, working set {d:.1} GB)\n", .{ gb(len), gb(model_bytes), gb(b.working_set) });
+    log.info("[qwen4] ple gather: gpu ({s}no-copy {d:.1} GB table buffer, weights {d:.1} GB, working set {d:.1} GB)\n", .{ if (mode == .auto) "auto, " else "", gb(len), gb(model_bytes), gb(b.working_set) });
     return tbl;
 }
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 pub const SOURCE = kernelSource("plugins/qwen4_exp/kernels/ple_gather.metal");
-pub const HEADER = kernelSource("plugins/qwen4_exp/kernels/ple_gather_header.metal");
+pub const HEADER = @import("../../sdk/quant/fp4.zig").SCALE_HEADER ++ kernelSource("plugins/qwen4_exp/kernels/ple_gather_header.metal");
 
 fn getKernel() !mlx.mlx_fast_metal_kernel {
     if (kernel) |k| return k;
@@ -209,42 +247,55 @@ const P_VOCAB = P_MULT + qwen4.MAX_NGRAM_SIZE;
 const P_OFFSETS = P_VOCAB + qwen4.MAX_HEADS;
 const P_SCALE = P_OFFSETS + qwen4.MAX_HEADS;
 const P_NVFP4 = P_SCALE + 1;
-pub const P_LEN = P_NVFP4 + 1;
+const P_BATCH = P_NVFP4 + 1;
+pub const P_LEN = P_BATCH + 1;
 comptime {
     // ple_gather.metal reads these slots by literal.
-    std.debug.assert(P_VOCAB == 21 and P_OFFSETS == 53 and P_SCALE == 85 and P_NVFP4 == 86);
+    std.debug.assert(P_VOCAB == 21 and P_OFFSETS == 53 and P_SCALE == 85 and P_NVFP4 == 86 and P_BATCH == 87);
 }
 
-/// The kernel's `params` for `n` ids.
-pub fn params(tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, n: usize) [P_LEN]i64 {
+/// The kernel's `params` for `batch` slots x `seq_len` ids per slot.
+pub fn paramsBatched(tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, batch: usize, seq_len: usize) [P_LEN]i64 {
     var p: [P_LEN]i64 = @splat(0);
-    const head = [_]i64{ @intCast(n), h.n_heads, h.heads_per_ngram, h.ngram_size, h.eos, t.dim, t.bits, t.group_size, t.wcols, t.scols, @intCast(tbl.w_off), @intCast(tbl.s_off), @intCast(tbl.b_off) };
+    const head = [_]i64{ @intCast(seq_len), h.n_heads, h.heads_per_ngram, h.ngram_size, h.eos, t.dim, t.bits, t.group_size, t.wcols, t.scols, @intCast(tbl.w_off), @intCast(tbl.s_off), @intCast(tbl.b_off) };
     @memcpy(p[0..P_MULT], &head);
     @memcpy(p[P_MULT..P_VOCAB], &h.multipliers);
     @memcpy(p[P_VOCAB..P_OFFSETS], &h.vocab);
     @memcpy(p[P_OFFSETS..P_SCALE], &h.offsets);
     p[P_SCALE] = @as(u32, @bitCast(tbl.scale));
     p[P_NVFP4] = @intFromBool(t.fmt == .nvfp4);
+    p[P_BATCH] = @intCast(batch);
     return p;
 }
 
-/// bf16 `[S, n_heads * dim]` for the `S` ids of `ids` (any integer dtype, may be lazy),
-/// hashed against `prev` (the `ngram_size - 1` tokens before them). GPU stream only.
-pub fn embed(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, ids: mlx.mlx_array, prev: []const u32) !mlx.mlx_array {
-    std.debug.assert(prev.len == h.ngram_size - 1);
+/// The kernel's `params` for `n` serial ids (`batch = 1`).
+pub fn params(tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, n: usize) [P_LEN]i64 {
+    return paramsBatched(tbl, h, t, 1, n);
+}
+
+/// bf16 `[B * S, n_heads * dim]` for `batch` slots x `seq_len` ids of `ids` (any integer dtype,
+/// may be lazy), hashed against each slot's `ngram_size - 1` prefix tokens in `prev`. GPU stream only.
+pub fn embedBatched(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, ids: mlx.mlx_array, prev: []const u32, batch: usize, seq_len: usize) !mlx.mlx_array {
+    const ctx_len: usize = h.ngram_size - 1;
+    std.debug.assert(batch >= 1 and prev.len == batch * ctx_len);
     const n: usize = mlx.mlx_array_size(ids);
+    std.debug.assert(n == batch * seq_len);
     const width: usize = @as(usize, h.n_heads) * t.dim;
     if (n * width > std.math.maxInt(c_int)) return error.PleChunkTooWide;
-    const p = params(tbl, h, t, n);
+    const p = paramsBatched(tbl, h, t, batch, seq_len);
     const params_arr = mlx.mlx_array_new_data(&p, &[_]c_int{P_LEN}, 1, .int64);
     defer _ = mlx.mlx_array_free(params_arr);
-    var prev_i: [qwen4.MAX_NGRAM_SIZE]i32 = undefined;
-    for (prev, 0..) |v, k| prev_i[k] = @intCast(v);
-    const prev_arr = mlx.mlx_array_new_data(&prev_i, &[_]c_int{@intCast(prev.len)}, 1, .int32);
+    var prev_buf: [MAX_BATCH_ROWS * qwen4.MAX_NGRAM_SIZE]i32 = undefined;
+    if (prev.len > prev_buf.len) return error.PleGroupTooWide;
+    for (prev, 0..) |v, k| prev_buf[k] = @intCast(v);
+    const prev_arr = mlx.mlx_array_new_data(&prev_buf, &[_]c_int{@intCast(prev.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(prev_arr);
     var ids_i = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids_i);
     try mlx.check(mlx.mlx_astype(&ids_i, ids, .int32, s));
+    var ids_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids_c);
+    try mlx.check(mlx.mlx_contiguous(&ids_c, ids_i, false, s));
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -252,7 +303,7 @@ pub fn embed(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t: *const
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 2, .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n * width), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    const ins = mlx.mlx_vector_array_new_data(&.{ tbl.arr, ids_i, prev_arr, params_arr }, 4);
+    const ins = mlx.mlx_vector_array_new_data(&.{ tbl.arr, ids_c, prev_arr, params_arr }, 4);
     defer _ = mlx.mlx_vector_array_free(ins);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
@@ -262,6 +313,12 @@ pub fn embed(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t: *const
     try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
     dispatches += 1;
     return out;
+}
+
+/// bf16 `[S, n_heads * dim]` for the `S` ids of `ids` (any integer dtype, may be lazy),
+/// hashed against `prev` (the `ngram_size - 1` tokens before them). GPU stream only.
+pub fn embed(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, ids: mlx.mlx_array, prev: []const u32) !mlx.mlx_array {
+    return embedBatched(s, tbl, h, t, ids, prev, 1, mlx.mlx_array_size(ids));
 }
 
 // ── tests ──
@@ -379,7 +436,7 @@ fn randIds(r: std.Random, out: []u32) void {
 }
 
 test "ple gpu: 10k random ids embed bit-identical to the CPU gather on every head" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     var fx = try writeFixture(4, h.total_rows, 64, 32, 1);
     defer fx.deinit();
@@ -394,7 +451,7 @@ test "ple gpu: 10k random ids embed bit-identical to the CPU gather on every hea
 }
 
 test "ple gpu: an eos at every chunk position and inside prev hashes like rowIds" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(4, 4);
     var fx = try writeFixture(4, h.total_rows, 64, 32, 2);
     defer fx.deinit();
@@ -420,7 +477,7 @@ test "ple gpu: an eos at every chunk position and inside prev hashes like rowIds
 }
 
 test "ple gpu: every shipped width dequantizes like the CPU gather" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     var prng = std.Random.DefaultPrng.init(9);
     var ids: [512]u32 = undefined;
@@ -437,7 +494,7 @@ test "ple gpu: every shipped width dequantizes like the CPU gather" {
 }
 
 test "ple gpu: an 8192-token chunk that reaches the last table row matches the CPU gather" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     var fx = try writeFixture(4, h.total_rows, 64, 32, 3);
     defer fx.deinit();
@@ -468,7 +525,7 @@ fn openEmbeddedFixture(td: *std.testing.TmpDir, variant: qwen4_ple.FixtureVarian
 }
 
 test "ple gpu: an embedded sharded table, weight scale included, embeds like the host gather" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     // Two heads of primes 2 and 3 over a 6-row table: every shard is read.
     const h = try qwen4.NgramHash.init(TEST_VOCAB, 3, 1, 2, 6, 1234, 0, TEST_EOS);
     try testing.expectEqual(@as(u64, 6), h.total_rows);
@@ -488,7 +545,7 @@ test "ple gpu: an embedded sharded table, weight scale included, embeds like the
 }
 
 test "ple gpu: a ModelOpt NVFP4 table embeds like the host gather" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try qwen4.NgramHash.init(TEST_VOCAB, 2, 1, 2, 3, 1234, 0, TEST_EOS);
     try testing.expectEqual(@as(u64, 3), h.total_rows);
     var prng = std.Random.DefaultPrng.init(13);
@@ -508,7 +565,7 @@ test "ple gpu: a ModelOpt NVFP4 table embeds like the host gather" {
 }
 
 test "ple gpu: an embedded affine table embeds like the host gather at every width" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try qwen4.NgramHash.init(TEST_VOCAB, 2, 1, 2, 2, 1234, 0, TEST_EOS);
     try testing.expectEqual(@as(u64, 2), h.total_rows);
     var prng = std.Random.DefaultPrng.init(14);
@@ -534,29 +591,37 @@ test "ple gpu: a declined embedded table keeps the host gather" {
     defer td.cleanup();
     var table = try openEmbeddedFixture(&td, .valid);
     defer table.close();
-    try testing.expect(load(&table, false, 0) == null);
-    try testing.expect(load(&table, true, std.math.maxInt(u64)) == null);
+    try testing.expect(load(&table, .off, 0, 0) == null);
+    try testing.expect(load(&table, .on, std.math.maxInt(u64), 0) == null);
 }
 
-test "ple gpu arm gate: off unless --ple-gpu, a width the kernel lacks, a misaligned base, an over-long buffer, a tight working set" {
+test "ple gpu arm gate: --no-ple-gpu, a width the kernel lacks, a misaligned base, an over-long buffer, a tight working set" {
     const GB: u64 = 1 << 30;
-    const b: Budget = .{ .page = 16384, .max_buffer = 64 * GB, .working_set = 200 * GB, .model_bytes = 70 * GB };
+    const b: Budget = .{ .page = 16384, .max_buffer = 64 * GB, .working_set = 200 * GB, .model_bytes = 70 * GB, .ram_total = 512 * GB, .ctx_room = 28 * GB };
     const len: usize = 32 * GB;
-    try testing.expectEqual(Arm.gpu, chooseArm(true, 4, 16384 * 7, len, b));
-    try testing.expectEqual(Arm.gpu, chooseArm(true, 16, 16384 * 7, len, b));
-    try testing.expectEqual(Arm.off, chooseArm(false, 4, 16384 * 7, len, b));
-    try testing.expectEqual(Arm.bits, chooseArm(true, 7, 16384 * 7, len, b));
-    try testing.expectEqual(Arm.misaligned, chooseArm(true, 4, 16384 * 7 + 4096, len, b));
-    try testing.expectEqual(Arm.too_large, chooseArm(true, 4, 16384 * 7, 65 * GB, b));
+    try testing.expectEqual(Arm.gpu, chooseArm(.on, 4, 16384 * 7, len, b));
+    try testing.expectEqual(Arm.gpu, chooseArm(.on, 16, 16384 * 7, len, b));
+    try testing.expectEqual(Arm.off, chooseArm(.off, 4, 16384 * 7, len, b));
+    try testing.expectEqual(Arm.bits, chooseArm(.on, 7, 16384 * 7, len, b));
+    try testing.expectEqual(Arm.misaligned, chooseArm(.on, 4, 16384 * 7 + 4096, len, b));
+    try testing.expectEqual(Arm.too_large, chooseArm(.on, 4, 16384 * 7, 65 * GB, b));
     // The length rounds up to the page before the maxBufferLength check.
-    try testing.expectEqual(Arm.too_large, chooseArm(true, 4, 16384 * 7, 64 * GB - 1, .{ .page = 16384, .max_buffer = 64 * GB - 1, .working_set = 200 * GB, .model_bytes = 0 }));
+    try testing.expectEqual(Arm.too_large, chooseArm(.on, 4, 16384 * 7, 64 * GB - 1, .{ .page = 16384, .max_buffer = 64 * GB - 1, .working_set = 200 * GB, .model_bytes = 0, .ram_total = 512 * GB, .ctx_room = 0 }));
     var tight = b;
     tight.working_set = 70 * GB + 32 * GB + HEADROOM - 1;
-    try testing.expectEqual(Arm.low_memory, chooseArm(true, 4, 16384 * 7, len, tight));
+    try testing.expectEqual(Arm.low_memory, chooseArm(.on, 4, 16384 * 7, len, tight));
     tight.working_set += 1;
-    try testing.expectEqual(Arm.gpu, chooseArm(true, 4, 16384 * 7, len, tight));
+    try testing.expectEqual(Arm.gpu, chooseArm(.on, 4, 16384 * 7, len, tight));
     tight.working_set = 0; // an unknown working set never pins 32 GB
-    try testing.expectEqual(Arm.low_memory, chooseArm(true, 4, 16384 * 7, len, tight));
+    try testing.expectEqual(Arm.low_memory, chooseArm(.on, 4, 16384 * 7, len, tight));
+    // Auto takes the table only when RAM also leaves the context room; on forces it.
+    try testing.expectEqual(Arm.gpu, chooseArm(.auto, 4, 16384 * 7, len, b));
+    var ram_tight = b;
+    ram_tight.ram_total = 70 * GB + 32 * GB + HEADROOM + 28 * GB - 1;
+    try testing.expectEqual(Arm.auto_tight, chooseArm(.auto, 4, 16384 * 7, len, ram_tight));
+    try testing.expectEqual(Arm.gpu, chooseArm(.on, 4, 16384 * 7, len, ram_tight));
+    ram_tight.ram_total += 1;
+    try testing.expectEqual(Arm.gpu, chooseArm(.auto, 4, 16384 * 7, len, ram_tight));
 }
 
 test "ple gpu wrap: the buffer IS the mapping, and a misaligned base never reaches MLX" {
@@ -589,7 +654,7 @@ test "ple gpu wrap: the mapping outlives the table until MLX drops its last refe
 
 test "ple gpu: the real ngram table embeds bit-identical to the CPU gather past 4 GB offsets (QWEN4_TEST_MODEL)" {
     const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const model_mod = @import("../../sdk/config/model.zig");
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -619,4 +684,44 @@ test "ple gpu: the real ngram table embeds bit-identical to the CPU gather past 
     try testing.expect(std.mem.max(i64, rows) * @as(i64, @intCast(row_bytes)) > 1 << 32);
     try expectArmsEqual(tbl, &h, &table, prev[0 .. h.ngram_size - 1], ids);
     try expectArmsEqual(tbl, &h, &table, prev[0 .. h.ngram_size - 1], ids[0..8192]);
+}
+
+test "ple gpu: batched embed matches per-slot CPU gather across heterogeneous histories" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const h = try testHash(4, 6);
+    var fx = try writeFixture(8, h.total_rows, 64, 32, 3);
+    defer fx.deinit();
+    const tbl = try wrap(&fx.table);
+    defer tbl.release();
+    const prev_slots = [_][3]u32{
+        .{ 11, 22, 33 },
+        .{ 44, TEST_EOS, 55 },
+        .{ TEST_EOS, TEST_EOS, 77 },
+    };
+    const ids_slots = [_][2]u32{
+        .{ 101, 102 },
+        .{ 201, TEST_EOS },
+        .{ 301, 302 },
+    };
+    var prev_flat: [9]u32 = undefined;
+    var ids_flat_i32: [6]i32 = undefined;
+    var want = try testing.allocator.alloc(u16, 6 * h.n_heads * fx.table.dim);
+    defer testing.allocator.free(want);
+    const stride = 2 * h.n_heads * fx.table.dim;
+    for (0..3) |b| {
+        @memcpy(prev_flat[b * 3 ..][0..3], &prev_slots[b]);
+        ids_flat_i32[b * 2] = @intCast(ids_slots[b][0]);
+        ids_flat_i32[b * 2 + 1] = @intCast(ids_slots[b][1]);
+        const slot_want = try cpuRows(&h, &fx.table, &prev_slots[b], &ids_slots[b]);
+        defer testing.allocator.free(slot_want);
+        @memcpy(want[b * stride ..][0..stride], slot_want);
+    }
+    const ishape = [_]c_int{ 3, 2 };
+    const ids_arr = mlx.mlx_array_new_data(&ids_flat_i32, &ishape, 2, .int32);
+    defer _ = mlx.mlx_array_free(ids_arr);
+    const out = try embedBatched(mlx.gpuStream(), tbl, &h, &fx.table, ids_arr, &prev_flat, 3, 2);
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    const got_d = mlx.mlx_array_data_bfloat16(out) orelse return error.MlxArrayDataNull;
+    try testing.expectEqualSlices(u16, want, got_d[0..want.len]);
 }

@@ -9,11 +9,12 @@ const Host = @import("../../abi/host.zig").Host;
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
 const routed_mod = @import("../weights/routed.zig");
+const json_text = @import("../util/json_text.zig");
 
 const max_tables = 16;
 const Tables = struct { items: [max_tables]*const abi.QuantTable = undefined, n: usize = 0 };
 /// Set once at startup by the host's plugin loader, before any load; read-only after.
-pub const tables = @import("../util/shared.zig").Shared(Tables, "outside_quant_tables", .{});
+pub const tables = @import("../util/shared.zig").Shared(Tables, "outside_quant_tables", .{}, @This());
 
 pub fn register(t: *const abi.QuantTable) void {
     const s = tables.get();
@@ -68,7 +69,8 @@ fn claimed(a: std.mem.Allocator, config_json: []const u8, host: ?*const Host) !?
     if (!reaches(host)) return null;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), config_json, .{}) catch return null;
+    const aa = arena.allocator();
+    const root = json_text.parseValue(aa, config_json) catch return null;
     if (root != .object) return null;
     for ([_][]const u8{ "quantization_config", "quantization" }) |key| {
         const block = try std.json.Stringify.valueAlloc(a, root.object.get(key) orelse continue, .{});

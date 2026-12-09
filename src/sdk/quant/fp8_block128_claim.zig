@@ -8,8 +8,8 @@ const plan = @import("fp8_block128_gemv.zig");
 pub const block_rows: u32 = plan.scale_rows;
 pub const block_cols: u32 = plan.scale_cols;
 
-/// U8 e4m3 codes `[out, in]` beside an F32 scale grid `[ceil(out / 64), ceil(in / 128)]` (Sushi's row-scaled e4m3 has
-/// one scale row per code row).
+/// U8 e4m3 codes `[out, in]` beside an F32 scale grid `[ceil(out / 64), ceil(in / 128)]` (row-scaled e4m3 has one scale
+/// row per code row).
 pub fn isBlockScaled(w: mlx.mlx_array, sc: mlx.mlx_array) bool {
     if (w.ctx == null or sc.ctx == null) return false;
     if (mlx.mlx_array_dtype(w) != .uint8 or mlx.mlx_array_dtype(sc) != .float32) return false;

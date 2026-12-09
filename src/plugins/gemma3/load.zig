@@ -12,7 +12,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const bases = @import("../../sdk/bases/bases.zig");
 const formats = @import("../../sdk/quant/formats.zig");
 const native = @import("../../sdk/quant/native.zig");
-const fuseRowGroup = @import("../../sdk/blocks/linear/fused_rows.zig").fuseRowGroup;
+const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const qk_rope = @import("../../sdk/bases/blocks/qk_rope.zig");
 const config = @import("config.zig");
 
@@ -66,6 +66,8 @@ pub const Reader = struct {
     qctx: quant_abi.LoadCtx,
     prefix: []const u8,
     s: mlx.mlx_stream,
+    /// The source tensor each projection leaf shares, for `join` to free at the join.
+    links: fused_rows.Links = .{},
 
     /// Opens the pack's quant format over the engine's tensors; `close` when done.
     pub fn open(ctx: *const abi.LoadCtx, c: *const Config) !Reader {
@@ -94,6 +96,7 @@ pub const Reader = struct {
     }
 
     pub fn close(r: *Reader) void {
+        r.links.deinit();
         r.fmt.close(&r.qctx);
     }
 
@@ -130,7 +133,13 @@ pub const Reader = struct {
             r.fmt.release(&w);
             return error.RowScaledFp8Unsupported;
         }
-        return .{ .w = ctxArr(w.w), .s = ctxArr(w.scales), .b = ctxArr(w.biases), .bits = w.bits, .group_size = w.group_size, .mode = native.modeOf(&w) };
+        return r.noted(base, .{ .w = ctxArr(w.w), .s = ctxArr(w.scales), .b = ctxArr(w.biases), .bits = w.bits, .group_size = w.group_size, .mode = native.modeOf(&w) });
+    }
+
+    /// `l`, its leaves noted against the source tensors they share (`links`).
+    fn noted(r: *Reader, base: []const u8, l: Linear) Linear {
+        r.links.note(r.src, base, .{ l.w, l.s, l.b });
+        return l;
     }
 
     /// A table kept in its checkpoint layout `[out, in]` (the embedding, the head): dense by its dtype, else through
@@ -189,15 +198,15 @@ pub fn ones(o: *Owned, n: u32, s: mlx.mlx_stream) !Array {
 }
 
 /// Joins quantized projections reading one input into one buffer (rows) when they share a packed geometry, rewriting
-/// each to a row view of it and freeing its own copy; empty when they do not.
-pub fn join(o: *Owned, parts: []const *Linear, s: mlx.mlx_stream) !Joined {
+/// each to a row view of it and freeing its own copy and the source's; empty when they do not.
+pub fn join(r: *Reader, o: *Owned, parts: []const *Linear) !Joined {
     var triples: [4][3]*Array = undefined;
     var originals: [4][3]Array = undefined;
     for (parts, 0..) |p, i| {
         triples[i] = .{ &p.w, &p.s, &p.b };
         originals[i] = .{ p.w, p.s, p.b };
     }
-    const fused = (try fuseRowGroup(triples[0..parts.len], s)) orelse return .{};
+    const fused = (try fused_rows.joinAndRelease(r.src, &r.links, triples[0..parts.len], r.s)) orelse return .{};
     for (originals[0..parts.len]) |orig| for (orig) |a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
     };
@@ -313,7 +322,7 @@ pub fn attentionAt(r: *Reader, o: *Owned, c: *const Config, sh: *const AttnShare
         if (!k_eq_v) v = try r.proj(try r.name(&nb, "layers.{d}.self_attn.v_proj", .{li}), hidden);
     }
     const o_proj = try r.proj(try r.name(&nb, "layers.{d}.self_attn.o_proj", .{li}), @intCast(geo.heads * geo.head_dim));
-    const qkv = if (q.s.ctx != null and src == null and !k_eq_v) try join(o, &.{ &q, &k, &v }, r.s) else Joined{};
+    const qkv = if (q.s.ctx != null and src == null and !k_eq_v) try join(r, o, &.{ &q, &k, &v }) else Joined{};
     for ([_]Linear{ q, k, v, o_proj }) |l| try o.linear(l);
     const q_norm = try r.norm(o, try r.name(&nb, "layers.{d}.self_attn.q_norm.weight", .{li}), c.norm_has_offset);
     const k_norm = if (src == null) try r.norm(o, try r.name(&nb, "layers.{d}.self_attn.k_norm.weight", .{li}), c.norm_has_offset) else Array{};
@@ -347,7 +356,7 @@ pub fn mlpAt(r: *Reader, o: *Owned, c: *const Config, li: u32, rows_joined: bool
     var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{li}), hidden);
     var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{li}), hidden);
     const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{li}), inter);
-    const gu = if (gate.s.ctx != null) try join(o, &.{ &gate, &up }, r.s) else Joined{};
+    const gu = if (gate.s.ctx != null) try join(r, o, &.{ &gate, &up }) else Joined{};
     for ([_]Linear{ gate, up, down }) |l| try o.linear(l);
     return .{
         .gate = gate,

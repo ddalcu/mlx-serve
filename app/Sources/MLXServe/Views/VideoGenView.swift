@@ -349,7 +349,7 @@ struct VideoGenView: View {
         .font(.app(.caption))
         .foregroundStyle(.orange)
         .hoverReveal(placement: .pointerClamped(width: bubbleWidth, container: promptRow)) {
-            RefTiles.hoverBubble(L10n.text(hint))
+            RefTiles.hoverBubble(hint)
         }
     }
 
@@ -745,7 +745,7 @@ struct VideoGenView: View {
 
     private func clipMenuLabel(_ title: String) -> some View {
         HStack(spacing: 5) {
-            Text(title).font(.app(.body))
+            Text(L10n.text(title)).font(.app(.body))
             Image(systemName: "chevron.down")
         }
         // Body, not caption: this sits beside the size fields rather than
@@ -757,16 +757,16 @@ struct VideoGenView: View {
 
     private func orientationName(_ o: ResolutionOption.Orientation) -> String {
         switch o {
-        case .landscape: return "Landscape"
-        case .square:    return "Square"
-        case .portrait:  return "Portrait"
+        case .landscape: return L10n.text("orientation.landscape", fallback: L10n.text("Landscape"))
+        case .square:    return L10n.text("Square")
+        case .portrait:  return L10n.text("Portrait")
         }
     }
 
     private func presetLabel(_ r: ResolutionOption) -> String {
         var out = "\(r.width) × \(r.height)"
-        if let ratio = r.ratio { out += " (\(ratio))" }
-        if let note = r.note { out += " - \(note)" }
+        if let ratio = r.ratio { out += " (\(L10n.text(ratio)))" }
+        if let note = r.note { out += " - \(L10n.text(note))" }
         return out
     }
 
@@ -1317,15 +1317,17 @@ struct VideoGenView: View {
         let gib = 1024.0 * 1024.0 * 1024.0
         let need = Double(H3Plan.peakBytes(model: model, width: effectiveSize.width, height: effectiveSize.height,
                                            frames: numFrames, fast: effectiveFast, turbo: turboEngaged)) / gib
-        var out = String(format: "Needs about %.0f GB at this size and length; your Mac has %d GB. ", need, total)
+        var out = L10n.format("Needs about %.0f GB at this size and length; your Mac has %d GB. ", need, total)
         let floorFits = H3Plan.fits(model: model, width: effectiveSize.width, height: effectiveSize.height,
                                     frames: cap, fast: effectiveFast, turbo: turboEngaged, availableGB: total)
-        out += floorFits && cap < numFrames ? "About \(cap) frames fits here" : "Try a smaller resolution"
+        out += floorFits && cap < numFrames
+            ? L10n.format("About %lld frames fits here", Int64(cap))
+            : L10n.text("Try a smaller resolution")
         if effectiveFast {
             let slow = Double(H3Plan.peakBytes(model: model, width: effectiveSize.width, height: effectiveSize.height,
                                                frames: numFrames, fast: false)) / gib
             if slow < need - 2 {
-                out += String(format: ", or turn on Max quality to drop the step cache (%.0f GB, but several times slower)", slow)
+                out += L10n.format(", or turn on Max quality to drop the step cache (%.0f GB, but several times slower)", slow)
             }
         }
         return out + "."

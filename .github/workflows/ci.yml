@@ -54,6 +54,18 @@ jobs:
       - name: Scope rules still cover what the Swift tests read
         run: bash tests/test_ci_changes.sh
 
+  # Needed by no job: a red `changes` would run every job, slow tests included.
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Release, build-mode and cache gates
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml; }
+          bash tests/test_release_workflow_gates.sh
+
   # The Zig graph and the Swift app share nothing on disk (app/ never reads
   # zig-out), so they run as two jobs on two runners instead of one after the
   # other (#639). The Zig build and `zig build test` share no output either, so
@@ -81,18 +93,28 @@ jobs:
         id: zigkey
         run: echo "key=zig-cache-build-${{ hashFiles('scripts/fetch-zig.sh', 'build.zig', 'build.zig.zon') }}-${{ steps.stage.outputs.submodules }}-${{ steps.stage.outputs.xcode }}-$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
 
+      - name: Restore Zig global cache
+        id: zigglobal
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-global-macos-arm64-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.stage.outputs.xcode }}
+
       - name: Restore Zig build artifacts
         id: zigcache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            .zig-cache
-            ~/.cache/zig
+          path: .zig-cache
           key: ${{ steps.zigkey.outputs.key }}
 
-      - name: Build mlx-serve (Zig, ReleaseFast)
+      # A PR's binary only runs the checks below, so it builds Debug with two SDK-affinity packed plugin units
+      # (5 units total at -j4); push and dispatch keep the shipped one-unit ReleaseFast shape (matching release.yml).
+      - name: Build mlx-serve (Zig)
         id: build
-        run: zig build -Doptimize=ReleaseFast -Dstrip
+        env:
+          OPTIMIZE: ${{ github.event_name == 'pull_request' && 'Debug' || 'ReleaseFast' }}
+          UNITS_ARGS: ${{ github.event_name == 'pull_request' && '-Dunits=true -Dunit-groups=2' || '' }}
+        run: zig build -Doptimize="$OPTIMIZE" -Dstrip $UNITS_ARGS -j4 --summary all
 
       - name: Build vz-agent guest binary
         run: zig build vz-agent
@@ -107,18 +129,26 @@ jobs:
       - name: Verify staged mlx (NAX kernels + minos)
         run: bash tests/test_mlx_staged_nax.sh
 
-      # The kit builds its example from itself, `plugin new|check|fixture|install` work, and the binary above serves a
-      # kit-built dylib's pack (CPU-light: the fixture pack is 2 layers at width 16).
+      # The kit builds its example from itself, `plugin new|check|fixture|install` work, the binary above serves a
+      # kit-built dylib's pack (CPU-light: the fixture pack is 2 layers at width 16) and exports every host cell a
+      # dylib built in its optimize mode binds to.
       - name: Plugin kit end to end
+        env:
+          OPTIMIZE: ${{ github.event_name == 'pull_request' && 'Debug' || 'ReleaseFast' }}
         run: bash tests/test_plugin_kit.sh
+
+      - name: Save Zig global cache
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && github.ref == 'refs/heads/main' && steps.zigglobal.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-global-macos-arm64-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.stage.outputs.xcode }}
 
       - name: Save Zig build artifacts
         if: ${{ !cancelled() && steps.build.outcome == 'success' && github.ref == 'refs/heads/main' && steps.zigcache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
-          path: |
-            .zig-cache
-            ~/.cache/zig
+          path: .zig-cache
           key: ${{ steps.zigkey.outputs.key }}
 
   zig-test:
@@ -126,6 +156,10 @@ jobs:
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.zig == 'true') }}
     runs-on: macos-26
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [core, llm, media-contracts]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -137,15 +171,20 @@ jobs:
 
       - name: Zig cache key
         id: zigkey
-        run: echo "key=zig-cache-test-${{ hashFiles('scripts/fetch-zig.sh', 'build.zig', 'build.zig.zon') }}-${{ steps.stage.outputs.submodules }}-${{ steps.stage.outputs.xcode }}-$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+        run: echo "key=zig-cache-test-${{ matrix.slice }}-${{ hashFiles('scripts/fetch-zig.sh', 'build.zig', 'build.zig.zon') }}-${{ steps.stage.outputs.submodules }}-${{ steps.stage.outputs.xcode }}-$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Zig global cache
+        id: zigglobal
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-global-macos-arm64-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.stage.outputs.xcode }}
 
       - name: Restore Zig build artifacts
         id: zigcache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            .zig-cache
-            ~/.cache/zig
+          path: .zig-cache
           key: ${{ steps.zigkey.outputs.key }}
 
       # PRs skip the slow corpus replay and benchmarks unless the diff touches
@@ -153,17 +192,23 @@ jobs:
       # is the only guard for the "hard invariants (replay-pinned)" in CLAUDE.md.
       # Pushes to main always run them.
       - name: Run Zig tests
-        # 4 shards: the default sizes them by RAM. Not every GPU test skips on this virtual GPU, and at 8 they ran it
-        # out of memory (a different kernel test exited 255 on each run).
-        run: zig build test --summary all -Dtest-shards=4 ${{ (needs.changes.result != 'success' || needs.changes.outputs.slow == 'true') && '-Dslow-tests' || '' }}
+        # Three balanced slices (`core`, `llm`, `media-contracts`) keep peak concurrent macOS jobs at 5 (`zig` +
+        # `swift-app` + 3 test legs) while eliminating `core` vs `llm` compile/run contention.
+        # -Dstrip on a PR keeps the test compile's memory down; a panic there prints no stack, so rerun it without.
+        run: zig build test-${{ matrix.slice }} -j4 --summary all -Dtest-shards=4 ${{ (needs.changes.result != 'success' || needs.changes.outputs.slow == 'true') && '-Dslow-tests' || '' }} ${{ github.event_name == 'pull_request' && '-Dstrip' || '' }}
+
+      - name: Save Zig global cache
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.zigglobal.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-global-macos-arm64-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.stage.outputs.xcode }}
 
       - name: Save Zig build artifacts
         if: ${{ success() && github.ref == 'refs/heads/main' && steps.zigcache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
-          path: |
-            .zig-cache
-            ~/.cache/zig
+          path: .zig-cache
           key: ${{ steps.zigkey.outputs.key }}
 
   swift-app:
@@ -181,14 +226,16 @@ jobs:
 
       - name: Compute Xcode cache key
         id: xcode
-        run: echo "xcode=$(xcodebuild -version | tr ' \n' '--')" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "ver=$(xcodebuild -version | tr ' \n' '--')" >> "$GITHUB_OUTPUT"
+          echo "sdk=$(xcrun --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
 
       # Dependencies (NIO, MCP, SwiftTerm, SwaTex) are most of a cold Swift
-      # build and only change with Package.resolved. Our own sources get fresh
-      # mtimes from checkout, so MLXCore always recompiles.
+      # build and only change with Package.resolved / Package.swift. Our own
+      # sources get fresh mtimes from checkout, so MLXCore always recompiles.
       - name: SwiftPM cache key
         id: swiftkey
-        run: echo "key=swiftpm-ci-${{ hashFiles('app/Package.resolved', 'scripts/patch-swatex-font-lookup.sh') }}-${{ steps.xcode.outputs.xcode }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=swiftpm-ci-${{ hashFiles('app/Package.resolved', 'scripts/patch-swatex-font-lookup.sh') }}-${{ steps.xcode.outputs.ver }}-${{ steps.xcode.outputs.sdk }}-${{ hashFiles('app/Package.swift') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore SwiftPM build
         id: swiftpm
@@ -196,6 +243,8 @@ jobs:
         with:
           path: app/.build
           key: ${{ steps.swiftkey.outputs.key }}
+          restore-keys: |
+            swiftpm-ci-${{ hashFiles('app/Package.resolved', 'scripts/patch-swatex-font-lookup.sh') }}-${{ steps.xcode.outputs.ver }}
 
       # Do not force one Swift language mode through the dependency graph.
       # Each package's manifest owns its mode (SwaTex requires Swift 6.1).
@@ -203,12 +252,26 @@ jobs:
       - name: Build Swift app and tests
         id: compile
         working-directory: app
+        env:
+          CACHE_MATCHED: ${{ steps.swiftpm.outputs.cache-matched-key }}
         run: |
           # Catch a drifted SwaTex font-lookup patch here rather than at release
           # time (issue #233). Mirrors app/build.sh.
-          swift package resolve
+          RESOLVED_OK=false
+          if [ -n "$CACHE_MATCHED" ] && python3 ../scripts/swiftpm_checkouts_match.py; then
+            RESOLVED_OK=true
+          fi
+          if [ "$RESOLVED_OK" = "true" ]; then
+            echo "SwiftPM checkouts match Package.resolved; skipping swift package resolve"
+          else
+            swift package resolve
+          fi
           bash ../scripts/patch-swatex-font-lookup.sh .build/checkouts/SwaTex
-          swift build --build-tests
+          if [ "$RESOLVED_OK" = "true" ]; then
+            swift build --build-tests --skip-update
+          else
+            swift build --build-tests
+          fi
 
       - name: Test Swift app
         working-directory: app

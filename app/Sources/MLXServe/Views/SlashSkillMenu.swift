@@ -31,12 +31,10 @@ struct SlashSkillMenu: View {
             }
         }
         .padding(.vertical, 4)
-        .background(Color(nsColor: .textBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Color.secondary.opacity(0.25), lineWidth: 0.5)
-        )
+        // Glass is a backdrop, not a clip: the selected row's square highlight
+        // would otherwise poke past the rounded corner.
+        .clipShape(.rect(cornerRadius: 12))
+        .glassEffect(.regular, in: .rect(cornerRadius: 12))
     }
 }
 

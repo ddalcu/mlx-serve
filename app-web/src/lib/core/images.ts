@@ -4,7 +4,7 @@ import { Client, StudioError } from "./client";
 import { imageData, mediaPayload, pngBlob } from "./media";
 import type { MediaOptions } from "./media";
 import type { MediaResult } from "./media";
-export type ImageRequest = Record<string, unknown> & { model?: string; prompt: string; size?: string; steps?: number; transparent?: boolean; };
+export type ImageRequest = Record<string, unknown> & { model?: string; prompt: string; size?: string; steps?: number; transparent?: boolean; preview?: boolean; preview_max_side?: number; };
 
 async function generateImage(client: Client, request: ImageRequest, options: MediaOptions = {}): Promise<MediaResult> {
   const stream = options.stream ?? true;

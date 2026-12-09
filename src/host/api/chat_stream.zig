@@ -1,5 +1,6 @@
 //! StreamMode, StreamingTokenStream; handleStreamingGeneration
 
+const auth = @import("../http/auth.zig");
 const std = @import("std");
 const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
@@ -7,12 +8,15 @@ const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const generate_mod = @import("../../sdk/request/request.zig");
 const chat_mod = @import("../chat/chat.zig");
+const nextThinkOpen = @import("../chat/reasoning/split.zig").nextThinkOpen;
 const rp_mod = @import("../../sdk/grammar/protocol.zig");
 const log = @import("../../sdk/util/log.zig");
 const responses_mod = @import("responses/model.zig");
 const MediaSpan = @import("../../sdk/kv/media_span.zig").MediaSpan;
 const mlx_engine = @import("../engines/mlx.zig");
 const Stream = @import("../engines/stream.zig").Stream;
+const abi = @import("../../abi/engine.zig");
+const crt = @import("../../sdk/util/crt.zig");
 const model_registry_mod = @import("../registry/registry.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -23,10 +27,10 @@ const http_server = @import("../http/server.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
 const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
-const resolveKvAttnFused = @import("request_options.zig").resolveKvAttnFused;
+const resolveKvAttnFlags = @import("request_options.zig").resolveKvAttnFlags;
 const mtpCapable = @import("request_options.zig").mtpCapable;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
-const decodeTokens = @import("tokenize.zig").decodeTokens;
+const decodeTokenAppend = @import("tokenize.zig").decodeTokenAppend;
 const countTextTokens = @import("tokenize.zig").countTextTokens;
 const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
 const promptOpensMuseHeader = @import("../chat/reasoning/request.zig").promptOpensMuseHeader;
@@ -36,6 +40,7 @@ const streamToolCallDelta = @import("../chat/tools/pipeline.zig").streamToolCall
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const appendRawToolDump = @import("../chat/tools/pipeline.zig").appendRawToolDump;
 const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const toolParseText = @import("../chat/tools/pipeline.zig").toolParseText;
 const slotFailure = @import("../http/errors.zig").slotFailure;
 const StopStream = @import("../chat/stops.zig").StopStream;
 const emitConstrainedChat = @import("chat_completions.zig").emitConstrainedChat;
@@ -72,6 +77,10 @@ const beatStreamKeepalive = @import("../http/sse.zig").beatStreamKeepalive;
 /// Caller must `deinit`.
 pub const StreamMode = enum { regular, pld, drafter, mtp };
 
+/// How long a cancelled stream's numbers wait for the engine to stop: a decode round, or a prompt chunk, then the
+/// request's log line goes out with what it has.
+const CANCEL_STATS_WAIT_MS: i64 = 2000;
+
 /// The streamed tokens of one request, read from its `Stream` one at a time. Post-generation stats are copied in by
 /// `finalize()`.
 pub const StreamingTokenStream = struct {
@@ -100,6 +109,9 @@ pub const StreamingTokenStream = struct {
     /// Copies the request's numbers out of the stream; idempotent.
     pub fn finalize(self: *StreamingTokenStream) void {
         const s = self.stream;
+        // A client that left cancels the stream, which reads as done before the engine stops: its numbers come with
+        // the engine's `finished`, and read before it the request logged 0.0 tok/s after thousands of tokens.
+        if (s.cancelled.load(.acquire)) _ = s.awaitFinished(CANCEL_STATS_WAIT_MS);
         self.prompt_tokens = s.prompt_tokens;
         self.cached_tokens = s.cached_tokens;
         self.completion_tokens = s.completion_tokens;
@@ -228,6 +240,7 @@ pub fn handleStreamingGeneration(
     const slot_ve_s = ve_local;
     ve_local = null;
     const sch = http_server.launch().global_scheduler.?;
+    const kv_attn = resolveKvAttnFlags(config, kv_attn_explicit, prompt_ids.len, kv_quant_override);
     running = try mlx_engine.Running.submit(sch, .{
         .model = lm,
         .prompt_ids = prompt_ids,
@@ -240,24 +253,28 @@ pub fn handleStreamingGeneration(
         .max_tokens = max_tokens,
         .timeout_ns = getTimeoutNs(),
         .enable_pld = stream_mode == .pld,
+        .recall_loopback = auth.peerIsLoopback(stream),
         .enable_drafter = stream_mode == .drafter,
         .drafter = if (stream_mode == .drafter) lm.drafter else null,
         .dflash = if (stream_mode == .drafter) lm.dflash else null,
         .drafter_block_size = lm.drafter_block_size,
         .allow_batch_mtp = allow_batch_mtp,
         .enable_mtp = stream_mode == .mtp,
-        .mtp = if (stream_mode == .mtp) lm.mtp else null,
+        .mtp = if (stream_mode == .mtp or (stream_mode == .drafter and enable_mtp and lm.dflash != null)) lm.mtp else null,
         .mtp_depth = lm.mtp_depth,
         .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
         .pld_key_len = http_server.serverState().server_config.default_pld_key_len,
-        .kv_attn_fused = resolveKvAttnFused(config, kv_attn_explicit, prompt_ids.len, kv_quant_override),
+        .kv_attn_fused = kv_attn.fused,
+        .kv_attn_verify_fused = kv_attn.verify_fused,
         .logprobs_n = logprobs_n,
         .vision_embeddings = slot_ve_s,
         .media = media,
         .cache_key = cache_key,
+        .session = if (@import("../http/auth.zig").sessionTagAllowed(stream)) stream.session_key else 0,
         .client = stream.client,
         .priority = stream.priority,
         .ablation = stream.ablation,
+        .adapter_id = stream.adapter_id,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,
@@ -289,16 +306,19 @@ pub fn handleStreamingGeneration(
     var stop_stream: StopStream = .{};
     defer stop_stream.deinit(allocator);
     defer text_buf.deinit(allocator);
+    var raw_buf = std.ArrayList(u8).empty;
+    defer raw_buf.deinit(allocator);
+    var tok_buf = std.ArrayList(u8).empty;
+    defer tok_buf.deinit(allocator);
     // Memoized marker scan for the think gate. Owned BESIDE text_buf and reset
     // with it — the gate is otherwise O(buffer) per token for as long as a
     // think block is open and unclosed (47.99 us/token at 113 KB).
     var think_scan: chat_mod.ThinkScan = .{};
-    // When tools are present, buffer individual token texts for deferred streaming
-    var token_texts = std.ArrayList([]const u8).empty;
-    defer {
-        for (token_texts.items) |t| allocator.free(t);
-        token_texts.deinit(allocator);
-    }
+    // When tools are present, buffer individual token texts in a flat slab for deferred streaming.
+    var token_slab = std.ArrayList(u8).empty;
+    defer token_slab.deinit(allocator);
+    var token_lens = std.ArrayList(usize).empty;
+    defer token_lens.deinit(allocator);
     var stopped = false;
     var client_gone = false;
 
@@ -394,61 +414,38 @@ pub fn handleStreamingGeneration(
         }
         // Prepend any carried-over bytes from a previous incomplete UTF-8 sequence,
         // then strip any new trailing incomplete bytes into the carry buffer.
-        var token_text = if (next_id) |token_id| blk: {
+        var token_text: []const u8 = if (next_id) |token_id| blk: {
             try lps.note(token_id);
-            const strip = tok.tok_type == .sentencepiece_bpe;
-            const raw_decoded = try decodeTokens(allocator, lm, tok, &[_]u32{token_id}, strip and false);
-            if (delivery) |*d| d.noteToken(raw_decoded.len, running.?.stream.constraintPayloadStart());
-            // Step 1: prepend carry-over from previous token
-            const with_carry = if (utf8_carry_len > 0) cc: {
-                const combined = try allocator.alloc(u8, utf8_carry_len + raw_decoded.len);
-                @memcpy(combined[0..utf8_carry_len], utf8_carry[0..utf8_carry_len]);
-                @memcpy(combined[utf8_carry_len..], raw_decoded);
-                allocator.free(raw_decoded);
+            raw_buf.clearRetainingCapacity();
+            if (utf8_carry_len > 0) {
+                try raw_buf.appendSlice(allocator, utf8_carry[0..utf8_carry_len]);
                 utf8_carry_len = 0;
-                break :cc combined;
-            } else raw_decoded;
-
-            // Step 2: check for trailing incomplete UTF-8 sequence
-            const tail = utf8TrailingIncomplete(with_carry);
+            }
+            const raw_start = raw_buf.items.len;
+            try decodeTokenAppend(allocator, lm, tok, token_id, &raw_buf);
+            if (delivery) |*d| d.noteToken(raw_buf.items.len - raw_start, running.?.stream.constraintPayloadStart());
+            const tail = utf8TrailingIncomplete(raw_buf.items);
             if (tail > 0) {
-                @memcpy(utf8_carry[0..tail], with_carry[with_carry.len - tail ..]);
+                @memcpy(utf8_carry[0..tail], raw_buf.items[raw_buf.items.len - tail ..]);
                 utf8_carry_len = @intCast(tail);
+                raw_buf.shrinkRetainingCapacity(raw_buf.items.len - tail);
             }
-
-            // Step 3: if everything was incomplete, skip this iteration
-            if (with_carry.len == tail) {
-                allocator.free(with_carry);
-                continue;
-            }
-
-            // Step 4: if we trimmed trailing bytes, reallocate to the complete prefix
-            if (tail > 0) {
-                const trimmed = try allocator.dupe(u8, with_carry[0 .. with_carry.len - tail]);
-                allocator.free(with_carry);
-                break :blk trimmed;
-            }
-
-            break :blk with_carry;
-        } else try stop_stream.takeHeld(allocator);
+            if (raw_buf.items.len == 0) continue;
+            break :blk raw_buf.items;
+        } else try stop_stream.takeHeldInto(allocator, &raw_buf);
 
         // Accumulate for stop sequence and tool call detection
 
         // The stop cut is an INDEX, not a token boundary: bytes before the match still go out.
         if (stop_sequences.len > 0) {
-            const fed = try stop_stream.feed(allocator, &text_buf, token_text, stop_sequences, prompt_opened_think and !constrained_proto and !think_closed);
-            allocator.free(token_text);
+            const fed = try stop_stream.feedInto(allocator, &text_buf, token_text, stop_sequences, prompt_opened_think and !constrained_proto and !think_closed, &tok_buf);
             token_text = fed.send;
             if (fed.stop != null) stopped = true;
-            if (token_text.len == 0) {
-                allocator.free(token_text);
-                continue;
-            }
+            if (token_text.len == 0) continue;
         } else if (gated_stream) try text_buf.appendSlice(allocator, token_text);
         lps.sent(token_text.len, utf8_carry_len);
 
         if (delivery) |*d| {
-            defer allocator.free(token_text);
             try d.feed(allocator, token_text);
             if (d.reasoning.items.len > 0) think_tokens += 1;
             try emitConstrainedChat(allocator, stream, chat_id, model_name, &lps, d);
@@ -465,7 +462,8 @@ pub fn handleStreamingGeneration(
             // coverage, a `<tool` single-BPE-token leaks as visible content
             // (the bug surfaced on DSV4 where the model emits `<tool` then
             // gets stuck looping the partial).
-            try token_texts.append(allocator, token_text);
+            try token_slab.appendSlice(allocator, token_text);
+            try token_lens.append(allocator, token_text.len);
             // text_buf already updated above
 
             const buf = text_buf.items;
@@ -526,8 +524,8 @@ pub fn handleStreamingGeneration(
                         // and leaving it pending hands it to the NEXT chunk
                         // (measured: 42 entries on a 1-char delta).
                         if (split.content.len > 0) lps.skipToContent(buf, split.content) else lps.dropPending();
-                        for (token_texts.items) |tt| allocator.free(tt);
-                        token_texts.clearRetainingCapacity();
+                        token_slab.clearRetainingCapacity();
+                        token_lens.clearRetainingCapacity();
                         text_buf.clearRetainingCapacity();
                         think_scan.reset();
                         think_closed = true;
@@ -552,13 +550,14 @@ pub fn handleStreamingGeneration(
                         }
                     },
                     .flush_text => {
-                        // Freed here, not per item: a failed send returns mid-loop, and the
-                        // handler's own defer would free the already-sent items a second time.
                         defer {
-                            for (token_texts.items) |tt| allocator.free(tt);
-                            token_texts.clearRetainingCapacity();
+                            token_slab.clearRetainingCapacity();
+                            token_lens.clearRetainingCapacity();
                         }
-                        for (token_texts.items) |tt| {
+                        var off: usize = 0;
+                        for (token_lens.items) |tlen| {
+                            const tt = token_slab.items[off .. off + tlen];
+                            off += tlen;
                             // Skip bare channel/think tags that leak without a full block
                             if (chat_mod.isChannelMarkerToken(tt)) {
                                 continue;
@@ -582,10 +581,8 @@ pub fn handleStreamingGeneration(
             // Inside <think> block — stream as reasoning_content with </think>
             // detection. Also covers thinking-off + template-opened (LFM2.5
             // renders `…assistant\n<think>` unconditionally, live):
-            // the block used to be buffered and DROPPED there; now it streams
-            // as reasoning_content like any other thought — generated tokens
-            // are always delivered.
-            defer allocator.free(token_text);
+            // the block streams as reasoning_content like any other thought —
+            // generated tokens are always delivered.
             try think_buf.appendSlice(allocator, token_text);
             think_tokens += 1;
 
@@ -600,10 +597,7 @@ pub fn handleStreamingGeneration(
                     saw_think_open = true;
                     var skip: usize = olen;
                     while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, skip);
                     skipped_think_open = true;
                 } else if (std.mem.startsWith(u8, think_buf.items, "<|content_thinking|>")) {
                     // Inkling thinking message (opener is ONE special token) —
@@ -612,10 +606,7 @@ pub fn handleStreamingGeneration(
                     think_close_tag = "<|end_message|>";
                     var skip: usize = "<|content_thinking|>".len;
                     while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, skip);
                     skipped_think_open = true;
                 } else if (chat_mod.harmonyThinkOpenerAt(think_buf.items) == .analysis) {
                     // gpt_oss: `[<|start|>assistant]<|channel|>analysis<|message|>`
@@ -630,10 +621,7 @@ pub fn handleStreamingGeneration(
                     think_close_tag = "<|end|>";
                     var skip2 = skip;
                     while (skip2 < think_buf.items.len and think_buf.items[skip2] == '\n') skip2 += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip2..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, skip2);
                     skipped_think_open = true;
                 } else if (chat_mod.harmonyThinkOpenerAt(think_buf.items) == .growing) {
                     // Harmony header still arriving — wait, or `<|channel|>anal`
@@ -652,10 +640,7 @@ pub fn handleStreamingGeneration(
                     think_close_tag = "<|eom|>";
                     var skip2 = skip;
                     while (skip2 < think_buf.items.len and think_buf.items[skip2] == '\n') skip2 += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip2..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, skip2);
                     skipped_think_open = true;
                 } else if (chat_mod.museThinkOpenerAt(think_buf.items) == .growing) {
                     // Muse header still arriving token by token — wait before
@@ -666,10 +651,7 @@ pub fn handleStreamingGeneration(
                     think_close_tag = "<channel|>";
                     var skip: usize = 17; // len of "<|channel>thought"
                     while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, skip);
                     skipped_think_open = true;
                 } else if (think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
                     // Buffer is still a partial prefix of `<|channel>thought` —
@@ -781,6 +763,7 @@ pub fn handleStreamingGeneration(
                     content_after = "";
                 }
                 if (std.mem.indexOf(u8, content_after, "<|eot|>")) |et| content_after = content_after[0..et];
+                if (std.mem.indexOf(u8, content_after, chat_mod.CTRL_TURN_END)) |ce| content_after = content_after[0..ce];
                 content_after = std.mem.trimStart(u8, content_after, "\n ");
                 if (content_after.len > 0) {
                     // The reasoning above this point never reaches the client,
@@ -810,14 +793,10 @@ pub fn handleStreamingGeneration(
                     if (!budget_exhausted) {
                         try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = think_buf.items[0..safe_len] }, null, null, null, .{});
                     }
-                    const remaining = try allocator.dupe(u8, think_buf.items[safe_len..]);
-                    think_buf.clearRetainingCapacity();
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
+                    consumePrefix(&think_buf, safe_len);
                 }
             }
         } else {
-            defer allocator.free(token_text);
             // Muse segment-header skip: everything between <|start|> and
             // <|message|> is the role+recipient header, never content.
             const was_skipping = muse_skip_header;
@@ -925,7 +904,7 @@ pub fn handleStreamingGeneration(
         const norm_owned = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, text_buf.items);
         defer if (norm_owned) |n| allocator.free(n);
         const gen_text: []const u8 = norm_owned orelse text_buf.items;
-        const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details)) try parseToolCallsForRequest(allocator, gen_text, tools_json, allow_parallel_tools) else null;
+        const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details)) try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools) else null;
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {
@@ -939,8 +918,7 @@ pub fn handleStreamingGeneration(
             // generated is delivered, thinking flag or not.
             {
                 const think_split = chat_mod.splitThinkBlock(gen_text, true, opens_think and !think_closed);
-                // `budget_exhausted` means the cap was already streamed in full.
-                if (chat_mod.unstreamedReasoning(if (budget_exhausted) "" else think_split.reasoning_content orelse "", reasoning_streamed)) |reasoning| {
+                if (chat_mod.unstreamedReasoning(endReasoning(gen_text, think_split.reasoning_content, budget_exhausted, think_closed), reasoning_streamed)) |reasoning| {
                     reasoning_tokens_sent += countTextTokens(allocator, lm, tok, reasoning);
                     // Apply reasoning budget truncation if set
                     const final_reasoning = if (reasoning_budget >= 0) blk: {
@@ -979,15 +957,10 @@ pub fn handleStreamingGeneration(
             // across tokens — live, DSV4 `<` then `｜DSML｜`) is
             // still cut once, at the end.
             {
-                // Concatenate all buffered tokens and split thinking from content
-                var full_text = std.ArrayList(u8).empty;
-                defer full_text.deinit(allocator);
-                for (token_texts.items) |t| {
-                    try full_text.appendSlice(allocator, t);
-                }
-                const flush_norm = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, full_text.items);
+                // Flush buffered tokens, splitting thinking from content.
+                const flush_norm = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, token_slab.items);
                 defer if (flush_norm) |n| allocator.free(n);
-                const flush_text: []const u8 = flush_norm orelse full_text.items;
+                const flush_text: []const u8 = flush_norm orelse token_slab.items;
                 const think_split = chat_mod.splitThinkBlock(flush_text, true, opens_think and !think_closed);
                 // `budget_exhausted` means the cap was already streamed in full.
                 if (chat_mod.unstreamedReasoning(if (budget_exhausted) "" else think_split.reasoning_content orelse "", reasoning_streamed)) |reasoning| {
@@ -1015,7 +988,7 @@ pub fn handleStreamingGeneration(
                     // normalized rewrite. If the content cannot be found there
                     // (normalization moved it) nothing is skipped, which is the
                     // old behaviour rather than a wrong boundary.
-                    lps.skipToContent(full_text.items, think_split.content);
+                    lps.skipToContent(token_slab.items, think_split.content);
                     try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = think_split.content }, null, null, null, .{ .logprobs_json = try lps.take() });
                 } else {
                     // All reasoning, no content: those entries describe text the
@@ -1045,7 +1018,32 @@ pub fn handleStreamingGeneration(
     });
 }
 
+fn consumePrefix(buf: *std.ArrayList(u8), n: usize) void {
+    const rem = buf.items.len - n;
+    if (rem > 0) std.mem.copyForwards(u8, buf.items[0..rem], buf.items[n..]);
+    buf.shrinkRetainingCapacity(rem);
+}
+
 const StreamUsage = struct { prompt: u32, completion: u32, cached: u32, reasoning: u32 };
+
+/// The reasoning the split before a tool call may still send. Past the cap it was streamed in full. Past a thought
+/// the stream already closed, the buffer holds what followed it, streamed as content, unless a thought re-opened
+/// there and is still held: a closer with no opener before it is stray (Gemma 4 planning on after a forced close,
+/// then `<channel|>` before its call), and splitting on it handed the content back as reasoning, so the client got
+/// the plan twice.
+fn endReasoning(text: []const u8, split: ?[]const u8, budget_exhausted: bool, think_closed: bool) []const u8 {
+    if (budget_exhausted or (think_closed and nextThinkOpen(text, 0) == null)) return "";
+    return split orelse "";
+}
+
+test "endReasoning: what followed a closed thought is never resent as reasoning" {
+    const plan = "1. call the tool<channel|><|tool_call>call:f{}<tool_call|>";
+    try std.testing.expectEqualStrings("", endReasoning(plan, "1. call the tool", false, true));
+    const reopened = "ok <|channel>thought\nmore<|tool_call>call:f{}<tool_call|>";
+    try std.testing.expectEqualStrings("more", endReasoning(reopened, "more", false, true));
+    try std.testing.expectEqualStrings("", endReasoning("x", "past the cap", true, false));
+    try std.testing.expectEqualStrings("still thinking", endReasoning("still thinking", "still thinking", false, false));
+}
 
 /// The stream's end: the finish_reason chunk, the usage chunk when `usage` is set, then `[DONE]`.
 /// Timings ship once: on the usage chunk when one follows, else on the finish chunk (llama.cpp's
@@ -1130,4 +1128,27 @@ test "a chat stream's usage chunk reports its reasoning tokens" {
     try testing.expectEqual(@as(usize, 2), events.len);
     const usage = events[1].object.get("usage").?.object;
     try testing.expectEqual(@as(?i64, 40), if (usage.get("completion_tokens_details")) |d| d.object.get("reasoning_tokens").?.integer else null);
+}
+
+test "StreamingTokenStream.finalize: a cancelled stream reports the timings the engine's finished brings" {
+    const s = try Stream.create(testing.allocator, testing.io);
+    defer s.release();
+    s.engineHolds();
+    var ts = StreamingTokenStream.initFromStream(s, .regular, &.{});
+    s.pushToken(7);
+    try testing.expectEqual(StreamingTokenStream.NextOrIdle{ .token = 7 }, try ts.nextOrIdle(testing.allocator, 1000));
+    s.cancel();
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(st: *Stream) void {
+            crt.sleepMs(20);
+            const stats: abi.Stats = .{ .prefill_ns = 5_000_000, .decode_ns = 40_000_000 };
+            const sk = st.sink();
+            _ = sk.event(sk.ctx, 0, &abi.Event{ .kind = .finished, .reason = .cancelled, .stats = &stats });
+        }
+    }.run, .{s});
+    defer t.join();
+    ts.finalize();
+    try testing.expectEqual(@as(u64, 40_000_000), ts.decode_ns);
+    try testing.expectEqual(@as(u64, 5_000_000), ts.prefill_ns);
+    try testing.expectEqual(@as(u32, 1), ts.completion_tokens);
 }

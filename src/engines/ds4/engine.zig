@@ -68,7 +68,14 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             .token_bytes = tokenBytes,
             .chat_template = null,
             .render = render,
+            .context_for = contextFor,
         };
+
+        /// The session `open` asks for `o` (`askedContext`), before any open: the GGUF's header, no GPU.
+        fn contextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
+            out.* = askedContext(o, ggufMeta(abi.items(u8, o.model_dir)).trained);
+            return .{};
+        }
 
         const State = struct {
             book: Book,

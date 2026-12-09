@@ -98,11 +98,18 @@ fn plannerInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape) 
     return std.meta.eql(aa, bb);
 }
 
+/// Whether a tick's wall may price its shape: a row's first decode step also evaluates its prefill's lazy tail (the
+/// head history of its last span, its checkpoint copies), so a tick a row enters fresh prices nothing.
+pub fn tickPriceable(rows: []const *Slot) bool {
+    for (rows) |slot| if (slot.legacy_gen) |*gen| if (gen.completion_tokens == 0) return false;
+    return true;
+}
+
 fn plannerPriceTransition(previous: u8, width: u8, pending: bool) bool {
     return width > 0 and (pending or previous != width);
 }
 
-fn plannerRecurringInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape) bool {
+fn plannerRecurringInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape, allow_cold_key: bool) bool {
     if (a.n != b.n or a.width() == 0 or b.width() == 0) return false;
     inline for (.{ @as(u6, 24), @as(u6, 32) }) |shift| {
         var a_max: u8 = 0;
@@ -117,7 +124,7 @@ fn plannerRecurringInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.Gro
     var bb = b;
     const recurring_mask = ~((@as(u64, 0xff) << 24) | (@as(u64, 0xff) << 32) | (@as(u64, 0xff) << 40));
     for (aa.rows[0..aa.n], bb.rows[0..bb.n]) |*arow, *brow| {
-        if (group_cost_mod.GroupShape.part(arow.*, 40) < 2 or group_cost_mod.GroupShape.part(brow.*, 40) < 2) return false;
+        if ((!allow_cold_key and group_cost_mod.GroupShape.part(arow.*, 40) < 2) or group_cost_mod.GroupShape.part(brow.*, 40) < 2) return false;
         arow.* &= recurring_mask;
         brow.* &= recurring_mask;
     }
@@ -183,13 +190,19 @@ const PlannerPrices = struct {
         }
         if (plain) return null;
 
+        return self.samplePool(slots, widths, trusted, false);
+    }
+
+    fn samplePool(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8, trusted: bool, allow_cold_key: bool) ?Planner.Price {
+        const key = self.keyFor(slots, widths);
+        const table = &slots[0].model.transformer.?.mtp_group_cost;
         var pooled_n: u32 = 0;
         var sum: f64 = 0;
         var sum_sq: f64 = 0;
         var mean_sum_sq: f64 = 0;
-        max_gap = 0;
+        var max_gap: f32 = 0;
         for (table.shapes) |entry| {
-            if (entry.cell.n == 0 or !plannerRecurringInputSame(key, entry.shape)) continue;
+            if (entry.cell.n == 0 or !plannerRecurringInputSame(key, entry.shape, allow_cold_key)) continue;
             const n: f64 = @floatFromInt(entry.cell.n);
             const mean: f64 = entry.cell.ms;
             pooled_n +|= entry.cell.n;
@@ -231,20 +244,24 @@ const PlannerPrices = struct {
         return .{ .ms = plain.ms + spec.ms, .variance = deviation * deviation, .samples = @min(plain.samples, spec.samples), .max_gap_ms = @max(plain.max_gap_ms, spec.max_gap_ms), .mean_upper_ms = if (spec.mean_upper_ms) |bound| plain.ms + 2 * @sqrt(plain.variance) + bound else null, .mean_lower_ms = if (pn == 0) plain.mean_lower_ms else null };
     }
 
+    fn sampleForProbe(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8) ?Planner.Price {
+        return self.sample(slots, widths, false) orelse self.samplePool(slots, widths, false, true);
+    }
+
     fn probeEstimate(self: *PlannerPrices, widths: []const u8, plain: Planner.Price) f32 {
-        if (self.sample(self.slots, widths, false)) |value| return value.ms + 2 * @sqrt(value.variance);
+        if (self.sampleForProbe(self.slots, widths)) |value| return value.ms + 2 * @sqrt(value.variance);
         var widest: u8 = 0;
         for (widths) |width| widest = @max(widest, width);
         var lower: [Planner.MAX_ROWS]u8 = undefined;
         for ([_]u8{ 2, 1 }) |cap| {
             if (cap >= widest) continue;
             for (widths, 0..) |width, i| lower[i] = @min(width, cap);
-            if (self.sample(self.slots, lower[0..widths.len], false)) |value| return scaledProbeEstimate(value, widest, cap);
+            if (self.sampleForProbe(self.slots, lower[0..widths.len])) |value| return scaledProbeEstimate(value, widest, cap);
         }
         if (self.slots.len >= 4 and self.slots.len % 2 == 0) {
             const half = self.slots.len / 2;
-            if (self.sample(self.slots[0..half], widths[0..half], false)) |a| {
-                if (self.sample(self.slots[half..], widths[half..], false)) |b| return a.ms + b.ms + 2 * (@sqrt(a.variance) + @sqrt(b.variance));
+            if (self.sampleForProbe(self.slots[0..half], widths[0..half])) |a| {
+                if (self.sampleForProbe(self.slots[half..], widths[half..])) |b| return a.ms + b.ms + 2 * (@sqrt(a.variance) + @sqrt(b.variance));
             }
         }
         return self.probeFallbackEstimate(widths, plain);
@@ -308,6 +325,16 @@ fn planProbe(
     return true;
 }
 
+/// The planner takes a request over once, starting it from the model's calibration.
+fn plannerOwn(xfm: *Transformer, gen: *Generator) void {
+    if (!gen.mtp_planner_owned) {
+        const seed = xfm.mtp_group_calibration.seed();
+        gen.mtp_planner_history = seed.history;
+        gen.mtp_planner_probes = seed.probes;
+    }
+    gen.mtp_planner_owned = true;
+}
+
 pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     if (!Planner.enabled() or active.len == 0 or active.len > Planner.MAX_ROWS) return false;
     const xfm = active[0].model.transformer orelse return false;
@@ -348,7 +375,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         for (active, rows[0..active.len]) |slot, row| {
             const gen = &slot.legacy_gen.?;
             if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
-            if (row.cap > 0) gen.mtp_planner_owned = true;
+            if (row.cap > 0) plannerOwn(xfm, gen);
             slot.planner_plain_transition = true;
             slot.mtp_plain_tick = row.cap > 0;
         }
@@ -374,7 +401,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         return true;
     }
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
-        slot.legacy_gen.?.mtp_planner_owned = true;
+        plannerOwn(xfm, &slot.legacy_gen.?);
     };
     var prices = PlannerPrices.init(active);
     var decision = Planner.choose(rows[0..active.len], &prices);
@@ -419,10 +446,11 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     const pn = execution.speculative_n;
     const zn = execution.plain_n;
     var changed = false;
+    const priceable = tickPriceable(active);
     for (active, decision.widths[0..active.len]) |slot, width| {
         const row_changed = slot.planner_last_width != width;
         changed = changed or row_changed;
-        slot.planner_price_transition = plannerPriceTransition(slot.planner_last_width, width, slot.planner_price_transition);
+        slot.planner_price_transition = plannerPriceTransition(slot.planner_last_width, width, slot.planner_price_transition) or !priceable;
         slot.planner_last_width = width;
     }
     for (execution.plain[0..zn], 0..) |row, i| {
@@ -501,7 +529,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     defer for (group) |slot| {
         if (slot.legacy_gen) |*gen| gen.mtp_batch_head = false;
     };
-    var tick_sw = io_util.Stopwatch.init(group[0].io);
+    var tick_sw = io_util.Stopwatch.init(group[0].legacy_gen.?.timer.io);
     var gens: [MAX_BATCH_GROUP]*generate_mod.Generator = undefined;
     var chains: [MAX_BATCH_GROUP]generate_mod.Generator.MtpPreDraft = undefined;
     var opens: [MAX_BATCH_GROUP]generate_mod.Generator.MtpRoundOpen = undefined;
@@ -565,7 +593,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
         n_chain = i + 1;
     }
 
-    const chain_lap = generate_mod.Generator.SubLap.start(generate_mod.Generator.mtpTraceOn(), live[0].io);
+    const chain_lap = generate_mod.Generator.SubLap.start(generate_mod.Generator.mtpTraceOn(), gens[0].timer.io);
     generate_mod.Generator.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth) catch |e| {
         for (live[0..n]) |slot| slot.markError(@errorName(e));
         return;
@@ -801,7 +829,7 @@ fn runBatchedMtpTickInner(sch: *Scheduler, group: []*Slot) !void {
             chains[i] = o.chain;
             depth = @max(depth, o.chain.m);
         }
-        const chain_lap = Generator.SubLap.start(Generator.mtpTraceOn(), open_slots[0].io);
+        const chain_lap = Generator.SubLap.start(Generator.mtpTraceOn(), gens[0].timer.io);
         const built = Generator.mtpChainBuildBatched(gens[0..open_n], chains[0..open_n], 0, depth);
         for (opens[0..open_n], chains[0..open_n]) |*o, c| o.chain = c;
         const dispatched = if (built) |_| Generator.mtpChainDispatchBatched(chains[0..open_n]) else |e| e;
@@ -1128,6 +1156,45 @@ test "scheduler prices each shared execution once and preserves row sampling geo
     try testing.expectEqual(@as(u64, 0), plain_b.head_format);
 }
 
+test "a row's first decode step prices nothing: the model's plain price keeps its clean samples" {
+    var xfm: Transformer = undefined;
+    xfm.rht = null;
+    xfm.round_cost = .{ .layout = .long };
+    xfm.mtp_group_cost = .{};
+    var model: LoadedModel = undefined;
+    model.transformer = &xfm;
+    var a: Slot = undefined;
+    var b: Slot = undefined;
+    a.model = &model;
+    b.model = &model;
+    a.legacy_gen = @as(Generator, undefined);
+    b.legacy_gen = @as(Generator, undefined);
+    a.legacy_gen.?.completion_tokens = 5;
+    b.legacy_gen.?.completion_tokens = 7;
+    const slots = [_]*Slot{ &a, &b };
+    var geometry = group_cost_mod.GroupShape{ .n = 2, .kv_format = 8, .head_format = 8 };
+    geometry.rows[0] = group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 3, 1);
+    geometry.rows[1] = group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 3, 1);
+    var prices = PlannerPrices{ .slots = &slots, .geometry = geometry };
+    const plain = prices.keyFor(&slots, &.{ 0, 0 });
+    const tick = struct {
+        fn run(table: *group_cost_mod.Table, rows: []const *Slot, key: group_cost_mod.GroupShape, ms: f32) void {
+            if (tickPriceable(rows)) _ = table.observeShape(key, ms, &.{ 1, 1 }, &.{ ms, ms }, .round);
+        }
+    }.run;
+    for (0..4) |_| tick(&xfm.mtp_group_cost, &slots, plain, 8);
+    const clean = prices.price(&.{ 0, 0 }).?;
+    // A pair fresh from one batched prefill: its first tick carries both prefills' tails.
+    b.legacy_gen.?.completion_tokens = 0;
+    tick(&xfm.mtp_group_cost, &slots, plain, 28);
+    const after = prices.price(&.{ 0, 0 }).?;
+    try testing.expectEqual(clean.ms, after.ms);
+    try testing.expectEqual(clean.samples, after.samples);
+    try testing.expectEqual(clean.mean_lower_ms, after.mean_lower_ms);
+    b.legacy_gen.?.completion_tokens = 1;
+    try testing.expect(tickPriceable(&slots));
+}
+
 test "planner pools recurring head histories without mixing the cold first history" {
     var xfm: Transformer = undefined;
     xfm.rht = null;
@@ -1248,4 +1315,28 @@ test "transition pricing skips the first realized round after prime or width cha
     try testing.expect(!plannerPriceTransition(1, 1, false));
     try testing.expect(plannerPriceTransition(1, 2, false));
     try testing.expect(!plannerPriceTransition(2, 0, true));
+}
+
+test "probeEstimate reuses recurring width-1 price when plain ticks reset history to 1" {
+    var xfm: Transformer = undefined;
+    xfm.rht = null;
+    xfm.round_cost = .{ .layout = .long };
+    xfm.mtp_group_cost = .{};
+    var model: LoadedModel = undefined;
+    model.transformer = &xfm;
+    var slots_storage: [4]Slot = undefined;
+    var slots: [4]*Slot = undefined;
+    for (&slots_storage, 0..) |*slot, i| {
+        slot.model = &model;
+        slots[i] = slot;
+    }
+    var geometry = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(geometry.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 2, 1));
+    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(geometry, 75, &.{ 1, 1, 1, 1 }, &.{ 75, 75, 75, 75 }, .round);
+
+    var cold_geometry = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(cold_geometry.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 1, 1));
+    var prices = PlannerPrices{ .slots = &slots, .geometry = cold_geometry };
+    const plain = Planner.Price{ .ms = 27, .variance = 1, .samples = 10 };
+    try testing.expect(prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain) > 100);
 }

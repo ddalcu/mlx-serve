@@ -65,10 +65,7 @@ fn runOrErr(o: *const host.Offline) !void {
     if (xfm.qwen4Trunk()) |t| try t.qwen4MtpApplyKvQuant(transformer_mod.Transformer.qwen4MtpHeadKvConfig(kv_quant_config));
 
     // JIT-compile + wire memory limits (policy: mlx.applyWiredPolicy).
-    {
-        const wired = mlx.applyWiredPolicy();
-        if (wired.target) |t| log.debug("[wired] mode={s} limit={d} MB\n", .{ @tagName(wired.mode), t / (1024 * 1024) });
-    }
+    _ = mlx.applyWiredPolicy();
     if (config.hidden_act == .gelu_approx) {
         xfm.compileGelu();
         xfm.compileGeglu();
@@ -118,7 +115,7 @@ fn runOrErr(o: *const host.Offline) !void {
     const sampling = generate_mod.SamplingParams{ .temperature = temperature };
 
     var stdout_buf: [16 * 1024]u8 = undefined;
-    var stdout_w_state = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout_w_state = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout_w = &stdout_w_state.interface;
     defer stdout_w.flush() catch {};
 

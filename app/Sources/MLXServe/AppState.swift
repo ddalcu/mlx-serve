@@ -20,6 +20,8 @@ class AppState: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     @Published var downloads = DownloadManager()
     @Published var localModels: [LocalModel] = []
+    /// The last scan, before the server's rows mark what it serves each pack as (`withServedModalities`).
+    private var scannedModels: [LocalModel] = []
 
     private let libraryRefresher = ModelLibraryRefresher()
     /// Chat is answered by Apple's on-device model rather than the server.
@@ -457,7 +459,7 @@ class AppState: ObservableObject {
         pendingChatOpenTick += 1
     }
 
-    /// The checkpoint dir the Laya Decisions window shows.
+    /// The checkpoint dir the Decisions window shows.
     @Published var decisionsModelPath: String?
 
     /// Show a sandbox terminal — the one way in, same shape as `showTasks()`.
@@ -656,6 +658,16 @@ class AppState: ObservableObject {
         server.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        // An outside plugin's decision pack is told apart only by the server's row for it.
+        server.$allModels
+            .sink { [weak self] rows in
+                guard let self else { return }
+                let marked = LocalModel.withServedModalities(self.scannedModels, rows: rows)
+                guard marked != self.localModels else { return }
+                self.localModels = marked
+                self.repairModelSelection()
+            }
+            .store(in: &cancellables)
         // Same forwarding for the agent store: the chat chip and the tray picker
         // observe AppState, not the store, so a newly created or renamed agent
         // has to reach them without waiting for an unrelated publish.
@@ -765,6 +777,13 @@ class AppState: ObservableObject {
         case .headless:
             server.startHeadless(modelsDir: ServerManager.modelsRoot, options: serverOptions)
         case .load(let path):
+            // Before the start: the server is still stopped, so the pick's
+            // didSet only records it (`.leaveStopped`) and loads nothing.
+            if let pick = StartupModelChoice.chatPickAfterLaunch(plan: launchPlan,
+                                                                lanChatModelId: server.lanChatModelId,
+                                                                apple: useAppleModel) {
+                selectedModelPath = pick
+            }
             server.start(modelPath: path, options: serverOptions)
         }
         // LAN sharing/discovery lives in the server process — with either
@@ -854,17 +873,22 @@ class AppState: ObservableObject {
     }
 
     private func adoptDiscoveredModels(_ models: [LocalModel]) {
-        localModels = models
-        // Auto-select a base model if none selected or the current selection is
-        // invalid. Drafters and media / non-chat models never get auto-picked —
-        // they aren't loadable as the primary chat model (must match the tray
-        // picker's filter, or the selection points at a hidden row).
+        scannedModels = models
+        localModels = LocalModel.withServedModalities(models, rows: server.allModels)
+        repairModelSelection()
+        migrateGlobalDrafter()
+        Task { await downloads.checkPackUpdates(models: models) }
+    }
+
+    /// Auto-select a base model if none selected or the current selection is
+    /// invalid. Drafters and media / non-chat models never get auto-picked —
+    /// they aren't loadable as the primary chat model (must match the tray
+    /// picker's filter, or the selection points at a hidden row).
+    private func repairModelSelection() {
         let baseModels = localModels.filter { $0.isChatPickable }
         let repaired = reconciledModelSelection(current: selectedModelPath,
                                                 pickablePaths: baseModels.map(\.path))
         if repaired != selectedModelPath { selectedModelPath = repaired }
-        migrateGlobalDrafter()
-        Task { await downloads.checkPackUpdates(models: models) }
     }
 
     // MARK: - Drafter migration
@@ -956,11 +980,13 @@ class AppState: ObservableObject {
         // named after — the sidebar lists it under Agents, where "New Chat"
         // would describe the wrong thing.
         var session = ChatSession(title: ChatSessionTitle.placeholder(hasAgent: agentId != nil))
-        // Seed the new tab's MCP toggle from the global default so a user who
-        // generally runs with MCP on keeps it; Think/Tools start off. Each tab
-        // then remembers its own choice (ChatSession.useMCP/enableThinking).
-        session.useMCP = mcpMode
+        // Seed the new tab's Think/Tools/MCP from the switches the last message
+        // was sent with (`NewChatToggles`); before any is recorded, MCP follows
+        // the global default and Think/Tools start off. Each tab then remembers
+        // its own choice (ChatSession.mode/useMCP/enableThinking).
         session.agentId = agentId
+        NewChatToggles.seed(&session, last: NewChatToggles.last(), globalMCP: mcpMode,
+                            toolsOnlyWhenAsked: serverOptions.toolsOnlyWhenAsked)
         session.groupId = group
         chatSessions.insert(session, at: 0)
         activeChatId = session.id
@@ -1288,6 +1314,16 @@ class AppState: ObservableObject {
            let title = ChatSessionTitle.derived(fromFirstMessage: message.content) {
             chatSessions[idx].title = title
         }
+    }
+
+    /// Remove a transient message (the reply placeholder shown while a turn
+    /// prepares) without the delete path's bookkeeping: it owns no files and
+    /// was never part of the conversation.
+    func discardTransientMessage(in sessionId: UUID, messageId: UUID) {
+        guard let sIdx = chatSessions.firstIndex(where: { $0.id == sessionId }),
+              let mIdx = chatSessions[sIdx].messages.firstIndex(where: { $0.id == messageId })
+        else { return }
+        chatSessions[sIdx].messages.remove(at: mIdx)
     }
 
     /// Drop one message from a conversation.

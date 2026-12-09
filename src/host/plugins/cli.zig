@@ -72,6 +72,8 @@ pub fn cmdPlugin(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
                 model = args[i];
             } else return fail("plugin check: unknown argument '{s}'\n{s}", .{ args[i], usage });
         }
+        // The installed plugins, as a served process loads them: a pack that needs an outside quant table is claimed.
+        loader.loadAtStartup(io, a, &.{}, false, hostMlx());
         const p = try opened(io, a, "check", args[1]);
         if (checkPlugin(io, a, p)) |_| {
             try out(io, "{s} ({t}) passes the conformance suite\n", .{ p.name(), p.manifest.kind });
@@ -118,7 +120,7 @@ fn fail(comptime fmt: []const u8, args: anytype) error{PluginCommand} {
 
 fn out(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
     var buf: [1024]u8 = undefined;
-    var w = std.Io.File.stdout().writer(io, &buf);
+    var w = std.Io.File.stdout().writerStreaming(io, &buf);
     try w.interface.print(fmt, args);
     try w.interface.flush();
 }

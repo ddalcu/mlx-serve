@@ -10,6 +10,7 @@ const attn256MaxDiff = @import("../attn256.zig").attn256MaxDiff;
 const OneShotBits = @import("one_shot.zig").OneShotBits;
 const qsaWidthBucket = @import("one_shot.zig").widthBucket;
 const Blocks = @import("params.zig").Blocks;
+const naxAvailable = @import("../../../../mlx/device.zig").naxAvailable;
 const ops = @import("../../../../mlx/ops.zig");
 const Graph = ops.Graph;
 const testing = std.testing;
@@ -68,6 +69,14 @@ pub fn qsaSelectTgFor(rows: c_int) c_int {
     return QSA_SELECT_TG_DEFAULT;
 }
 
+/// Long-context NAX compact sheets (nb >= QSA_SELECT_COMPACT_MIN_NB, 64..1023 rows) use 512
+/// threads so DRAM walks stay saturated; shorter contexts and non-NAX chips keep `qsaSelectTgFor`.
+pub fn qsaSelectTgForSheet(rows: c_int, nb: c_int, nax: bool) c_int {
+    if (qsa_select_tg_override) |forced| return forced;
+    if (qsaSelectCompactFor(rows, nb, nax) != 0 and rows >= 64 and rows < 1024) return 512;
+    return qsaSelectTgFor(rows);
+}
+
 var qsa_select_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 
 fn getQsaSelectKernel() !mlx.mlx_fast_metal_kernel {
@@ -92,9 +101,17 @@ fn getQsaSelectKernel() !mlx.mlx_fast_metal_kernel {
     return kernel;
 }
 
+/// Minimum pooled block count where early threadgroup compaction engages on NAX 11-bit
+/// prefill sheets (~160K context at block size 4, where the f32 score sheet spills L2).
+pub const QSA_SELECT_COMPACT_MIN_NB: c_int = 40960;
+
+pub fn qsaSelectCompactFor(rows: c_int, nb: c_int, nax: bool) c_int {
+    return if (nax and qsaSelectDigitBits(rows) != 8 and nb >= QSA_SELECT_COMPACT_MIN_NB) 1 else 0;
+}
+
 /// Keyed on what the config reads: output `[1, rows, kb]`, grid `(tg, rows, 1)`, templates
-/// TGS and K. `nb` is a runtime shape (it advances every `ratio` decode tokens).
-const QsaSelectCfgKey = struct { rows: c_int, k: c_int, tg: c_int, digits: c_int };
+/// TGS, K, DIGITS, and COMPACT. `nb` is a runtime shape (it advances every `ratio` decode tokens).
+const QsaSelectCfgKey = struct { rows: c_int, k: c_int, tg: c_int, digits: c_int, compact: c_int };
 var qsa_select_cfgs = QsaCfgCache(QsaSelectCfgKey, 1){};
 
 var qsa_select_engaged_bits: OneShotBits = .{};
@@ -136,9 +153,11 @@ pub fn qsaSelectTopBlocks(
     }
 
     const kernel = getQsaSelectKernel() catch return null;
-    const tg = qsaSelectTgFor(rows);
+    const nax = naxAvailable();
+    const tg = qsaSelectTgForSheet(rows, nb, nax);
     const digits = qsaSelectDigitBits(rows);
-    const key = QsaSelectCfgKey{ .rows = rows, .k = kb, .tg = tg, .digits = digits };
+    const compact = qsaSelectCompactFor(rows, nb, nax);
+    const key = QsaSelectCfgKey{ .rows = rows, .k = kb, .tg = tg, .digits = digits, .compact = compact };
     const sel_cfgs: [1]mlx.mlx_fast_metal_kernel_config = qsa_select_cfgs.get(key) orelse blk: {
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -149,6 +168,7 @@ pub fn qsaSelectTopBlocks(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TGS", tg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "K", kb));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DIGITS", digits));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "COMPACT", compact));
         qsa_select_cfgs.put(key, .{config});
         break :blk .{config};
     };
@@ -401,6 +421,7 @@ fn qsaSelectTopBlocksSplit(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(local_cfg, "TGS", slice_tg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(local_cfg, "K", kb));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(local_cfg, "DIGITS", digits));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(local_cfg, "COMPACT", 0));
         const merge_cfg = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(merge_cfg);
         const o_shape = [_]c_int{ 1, rows, kb };
@@ -410,6 +431,7 @@ fn qsaSelectTopBlocksSplit(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge_cfg, "TGS", merge_tg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge_cfg, "K", kb));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge_cfg, "DIGITS", digits));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge_cfg, "COMPACT", 0));
         qsa_select_split_cfgs.put(key, .{ local_cfg, merge_cfg });
         break :blk .{ local_cfg, merge_cfg };
     };
@@ -638,7 +660,7 @@ test "qsa select kernel: past the bias's f32 resolution the chain's tie rule is 
     const big: f32 = 625.0;
     try testing.expectEqual(big - 1369 * eps, big - 1370 * eps);
 
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const ratio: c_int = 4;
@@ -707,7 +729,7 @@ test "qsa select kernel: past the bias's f32 resolution the chain's tie rule is 
 test "qsa select kernel: on a near-tie the exact rule and the bias trick DISAGREE, and the kernel takes the exact one" {
     // The bias is exact only on exact ties: at nb = 262144 it spans 0.026, so a genuinely higher
     // score loses to a lower-indexed rival. torch.topk and the kernel take the higher score.
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const nb: c_int = 262144;
@@ -758,7 +780,7 @@ test "qsa select kernel: on a near-tie the exact rule and the bias trick DISAGRE
 }
 
 test "qsa select kernel: the config is cached per FULL shape and rebuilt when rows or nb change" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const k: c_int = 8;
@@ -922,7 +944,7 @@ test "qsa select split: declines above the width floor and below the nb floor" {
     try testing.expect(qsaSelectSplitServes(15, 65536, k));
     try testing.expect(qsaSelectSplitServes(7, 215000, k));
 
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -1016,7 +1038,7 @@ test "qsa select split: the fused radix-select IS the exact top-k" {
 }
 
 test "qsa select split: kill switch off uses the single-threadgroup kernel" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -1051,7 +1073,7 @@ test "qsa select split: kill switch off uses the single-threadgroup kernel" {
 }
 
 test "qsa select split: the config is cached per FULL shape and rebuilt when rows change" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -1259,6 +1281,17 @@ test "qsa select tg policy: a pure function of rows, forced width wins" {
     try testing.expectEqual(@as(c_int, 256), qsaSelectTgFor(256));
     try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(255));
     try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(64));
+    // Compact mode and 512-thread long-context width require both NAX and nb >= 40960.
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, 40959, true));
+    try testing.expectEqual(@as(c_int, 1), qsaSelectCompactFor(256, 40960, true));
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, 40960, false));
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(8, 65536, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, 40959, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(512, 40959, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(256, 40960, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(512, 40960, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(1024, 40960, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, 40960, false));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(63));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(16));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(1));

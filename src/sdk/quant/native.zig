@@ -7,7 +7,7 @@ const abi = @import("../../abi/quant.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const block = @import("block.zig");
 const params = @import("params.zig");
-const sushi_pack = @import("exl3/sushi_pack.zig");
+const fp8_rows = @import("fp8_rows.zig");
 const modelopt_pack = @import("nvfp4/modelopt_pack.zig");
 const fp8_block128 = @import("fp8_block128.zig");
 const qmatmulBits = @import("../blocks/linear/qmatmul.zig").qmatmulBits;
@@ -118,7 +118,7 @@ pub fn loadInto(ctx: *const abi.LoadCtx, base: []const u8, in_dim: u32, out: *ab
     out.w = wrap(try share(w));
     out.scales = wrap(try share(sc));
     out.biases = wrap(try share(bi));
-    if (sushi_pack.isRowScaledFp8(w, sc)) {
+    if (fp8_rows.isRowScaledFp8(w, sc)) {
         out.layout = @intFromEnum(Layout.fp8_rows);
         out.bits = 8;
         return;
@@ -383,7 +383,9 @@ test "quant nvfp4: ModelOpt's weight_scale_2 reaches MLX as amax / (448 * 6)" {
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    try modelopt_pack.writeMiniPack(a, testing.io, tmp.dir, .{ .layers = 1, .experts = 1 });
+    // No expert layers: building banks reads the machine's memory pressure, and an 8 GB Mac
+    // under a test run pages, so the load would stop by name before this linear is checked.
+    try modelopt_pack.writeMiniPack(a, testing.io, tmp.dir, .{ .layers = 0, .experts = 0 });
 
     const w = try randW(prng.random(), &.{ N, K }, s);
     defer _ = mlx.mlx_array_free(w);
@@ -398,7 +400,10 @@ test "quant nvfp4: ModelOpt's weight_scale_2 reaches MLX as amax / (448 * 6)" {
     try weights.put(base ++ ".weight", bytes);
     try weights.put(base ++ ".weight_scale", try share(q.sc));
     try weights.put(base ++ ".weight_scale_2", mlx.mlx_array_new_data(&s2, &[_]c_int{1}, 1, .float32));
-    try modelopt_pack.adapt(&weights, dir, null, false, null, null);
+    modelopt_pack.adapt(&weights, dir, null, false, null, null) catch |err| {
+        weights.deinit();
+        return err;
+    };
     var r = resident.Resident.adopt(weights);
     defer r.deinit();
 
@@ -415,7 +420,7 @@ test "quant nvfp4: ModelOpt's weight_scale_2 reaches MLX as amax / (448 * 6)" {
     try expectParity(&nvfp4, &r, "{\"quant_method\":\"modelopt\"}", &.{.{ .base = base, .layout = .dense }}, K, s);
 }
 
-/// A row-scaled e4m3 weight as Sushi's adaptation leaves a QKV part: codes `[n, k]` (finite, both signs) and one f32
+/// A row-scaled e4m3 QKV part: codes `[n, k]` (finite, both signs) and one f32
 /// scale row per code row.
 fn rowScaledFp8(rnd: std.Random, n: c_int, k: c_int) !Triple {
     const codes = try testing.allocator.alloc(u8, @intCast(n * k));
@@ -430,7 +435,7 @@ fn rowScaledFp8(rnd: std.Random, n: c_int, k: c_int) !Triple {
     };
 }
 
-// Bar: Sushi's row-scaled e4m3 QKV parts load as fp8 rows and multiply bit-equal to the direct path at GEMV widths
+// Bar: row-scaled e4m3 QKV parts load as fp8 rows and multiply bit-equal to the direct path at GEMV widths
 // and past them, beside the layer-0 MLP the adaptation decoded dense.
 test "quant fp8: row-scaled e4m3 weights load and multiply bit-equal to the direct path" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;

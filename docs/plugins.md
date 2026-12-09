@@ -1,8 +1,8 @@
 # Plugins
 
 Every model family and media backend is a plugin: a folder under `src/plugins/<name>/` compiled into the server, or a
-dylib built from the plugin kit and installed at runtime. Two vendored modules (GGUF, sushi's EXL3) predate the plugin
-table and plug in at seams below it; their sections close this page. mlx-stream's expert streamer is SDK code now
+dylib built from the plugin kit and installed at runtime. A vendored module (GGUF) predates the plugin table and plugs
+in at a seam below it; its section closes this page. mlx-stream's expert streamer is SDK code now
 (`src/sdk/weights/streamed/`, `kit.streamed`).
 
 ## In-tree plugins
@@ -13,7 +13,8 @@ table and plug in at seams below it; their sections close this page. mlx-stream'
   and an `AGENTS.md` (what it owns, its rules, its known issues). The table's contract is `src/abi/plugin.zig`;
   `Caps` declares what the engine may assume (batching, MoE, the exactness contracts in `docs/known-issues.md`).
 - **Registration is a scan.** `build/plugins.zig` scans `src/plugins/*/plugin.zig` at configure time and writes the
-  git-ignored `src/plugins/registry.zig`. A folder starting with `_` is a template (`_template`, `_template_media`,
+  git-ignored `src/plugins/registry_full.zig` (every plugin) and `src/plugins/registry.zig` (under `-Dunits`, only
+  each `config.zig`, so a plugin edit never rebuilds the host). A folder starting with `_` is a template (`_template`, `_template_media`,
   `_template_quant`): compiled and tested, never registered. Copy one to start a family.
 - **Blocks come from the SDK.** `src/sdk/` holds the bases, blocks, quant formats, weight sources, spec heads and test
   harnesses a plugin builds on; a plugin never imports another plugin (shared code moves into the SDK).
@@ -65,17 +66,17 @@ and field: [plugin-abi.md](plugin-abi.md) (generated from `src/abi/`).
   then refuses gets the shell's values back), and `/props` reports what it set, the values to a loopback client only.
   A change applies at the next start (the app offers the restart). One value per plugin, not per model.
 
-## Vendored modules: `mlx_host`, the one import
+## `mlx_host`, the one import
 
-`mlx_host` is the host's root module (`src/main.zig`, `src/tests.zig`, `src/ios_lib.zig`); `build.zig` passes it to
-the vendored module (`sushi_exl3`). It reads only the declarations those roots re-export:
+`mlx_host` is the host's root module (`src/main.zig`, `src/tests.zig`, `src/ios_lib.zig`). A plugin reads only the
+declarations those roots re-export:
 
-| Declaration | What | Used by |
-|---|---|---|
-| `mlx_host.mlx` | the mlx-c FFI (`src/mlx/ffi.zig`), with our error latch | the in-tree EXL3 module (`sushi_exl3`) |
-| `mlx_host.log` | leveled logging and the log file | `sushi_exl3` |
-| `mlx_host.io_util` | timers and the I/O helpers | `sushi_exl3` |
-| `mlx_host.env` | the registered environment (`src/env.zig`) | `sushi_exl3` |
+| Declaration | What |
+|---|---|
+| `mlx_host.mlx` | the mlx-c FFI (`src/mlx/ffi.zig`), with our error latch |
+| `mlx_host.log` | leveled logging and the log file |
+| `mlx_host.io_util` | timers and the I/O helpers |
+| `mlx_host.env` | the registered environment (`src/env.zig`) |
 
 - There is one instance of each per binary. Plugin and host share MLX handles, the error latch and the log file.
 - **The host is the hub.** When two plugins need the same code, it lives in the host (or in a module the host
@@ -110,12 +111,13 @@ The deeper the seam, the less of our stack the model gets for free. Use the shal
 | Seam | The plugin supplies | The host keeps | Example |
 |---|---|---|---|
 | Format | detection, the JSON a model directory would hold, the tensor map, kernels for its encodings | the arch, KV cache, batching, spec decode, prefix cache | GGUF (`src/sdk/quant/gguf/`) |
-| Weight encoding | config parse and load checks, the matmul over its weights | the arch and everything above it | EXL3 (`src/sdk/quant/exl3/`, from sushi) |
+| Weight encoding | config parse and load checks, the matmul over its weights | the arch and everything above it | an outside quant plugin (`abi/quant.zig`, [plugin-quant.md](plugin-quant.md)) |
 | Arch | a model's forward, its kernels and decode state, its weight loading and memory bill | HTTP, the template, tool calls, sampling, stops, scheduling, admission | every model plugin's table (`abi/plugin.zig`) |
 | Media towers (`abi.MediaHooks`) | `prepare` (a decoded item, RGB8 frames or 16 kHz samples, as its processor lays it out), the tower, the item's placeholder run (text through the tokenizer callback) | decoding, the encoder cache, placeholder expansion, the splice, prefix-cache media keys | LFM3-VL (`src/plugins/lfm3/media.zig`) |
+| A built-in trunk (`Host.model_claimant`, `kit.bases.trunk`) | what it asks of the trunk and how it reads the answer (a decision readout, an embedding pool), its own requests; `Trunk.parseVia` takes the model table the host serves the pack with, `Forward.bidirectional` reads a prompt both ways | the arch, its weights, kernels and caches | `_trunk_probe` (`build/kit/trunk_probe/`) |
 | Speech output (`abi.SpeechHooks`, `Parsed.speech`) | a frame of codes from the trunk's last hidden row, a frame's input rows (`Forward.embeds`), a streaming codec | the text/speech/interleaved slot machine (`engines/mlx/generate/speech.zig`), sampling windows, `.audio` events, OpenAI `modalities`, `/v1/audio/speech` + transcriptions | LFM3-Audio, Omni (`src/plugins/lfm3/speech.zig`) |
 
-Deepest of all, an **engine plugin** (`--engine`, the kit's `_example_engine`) is a whole engine of its own behind
+Deepest of all, an **engine plugin** (`plugin new --engine`, the kit's `_example_engine`, [plugin-engine.md](plugin-engine.md)) is a whole engine of its own behind
 `abi/engine.zig`, the table ds4 (raw Metal), llama.cpp and the Neural Engine sit behind: it owns the weights, KV,
 batching, sampling and its GPU runtime, and never calls MLX (its MLX pin is not read). The host keeps HTTP and every API
 surface, the template, tool calls, reasoning and stops (unless the engine declares `owns_tokenizer` / `owns_template`),
@@ -148,21 +150,6 @@ file stands in for a model directory.
 - **Free from the host.** The native `qwen3_5` / `qwen3_5_moe` / `gemma4` forward, batching, prefix cache and PLD.
 - Detail: `docs/reference.md` "MLX GGUF engine".
 
-## Example: EXL3 experts from sushi (weight-encoding seam)
-
-[sushi](https://github.com/beamivalice/sushi) is a fork of mlx-serve that added EXL3 routed experts. Only the EXL3
-code came in: Sushi 1.3.0's `src/exl3` in `src/sdk/quant/exl3/sushi/`, module `sushi_exl3`, reaching `mlx`, `log`
-and `io_util` through `mlx_host`; `src/sdk/quant/exl3/format.zig` is its quant table. The rest of the fork stayed out.
-
-- **Parse.** `parseExpertQuant(quantization_config.expert_quant)` gives `ModelConfig.exl3` (rate, codebook, window),
-  then `admitTopK`.
-- **Load.** `checkExl3Bank` asks `trellisAdmitted` for each bank's geometry and refuses by name.
-- **Forward.** `exl3.routed(s, x, bank, inds, scores, spec, opts)` replaces the routed-expert matmul in qwen4_exp's
-  MoE layer.
-- **Free from the host.** The whole qwen4_exp trunk, MTP and batching.
-
-A streamed EXL3 bank is not in the tree: a quant plugin serves one (`QuantTable.open_bank`, below).
-
 ## Example: streamed experts (weight seam)
 
 A streamed load keeps its routed experts on the SSD and reads them into per-layer slot rows; the plugin's own trunk
@@ -176,14 +163,14 @@ in `csrc/`) serves a source's fetches behind `Moe.Weights.streamed` (a `Routed` 
   `Streamed.forLoad(gpa, ctx, n_experts, s)` at load (null when the setting is off) and `moe.bindStreamed(&w, &x,
   "<prefix>.layers.<i>.mlp")` per trunk layer, and declares `Caps.experts_stream` (without it the setting is refused
   by name). The conformance suite then checks the streamed logits against the in-memory ones. In-tree: qwen3_moe,
-  qwen3_5/qwen3_next, lfm2_moe, laguna, kolibri1, flint, hy_v3, glm5_next, bailing_hybrid, and deepseek_v41 (its own
+  qwen3_5/qwen3_next, lfm2_moe, laguna, flint, glm5_next, bailing_hybrid, and deepseek_v41 (its own
   trunk).
 - `deepseek_v41`: V4.1's EXL3 repack, through the bank its outside quant plugin opens (`QuantTable.open_bank`, an
   `abi.Bank` wrapped as the trunk's `Routed` by `sdk/quant/outside.zig`). `turboexl3_ds41` streams its EXL3 records
   over the kit's stream (`kit.streamed.expert.stream.StreamOf` over its own bank; the kit's `build.zig`
   `streamSources` compiles the read pool into the plugin).
 
-A pack whose config declares `expert_streaming` (MiMo's and GLM-5.3-Flash's `experts.bin` banks) is refused by name:
+A pack whose config declares `expert_streaming` (GLM-5.3-Flash's `experts.bin` bank) is refused by name:
 its bank format streams through a plugin. The stream is macOS only; Linux and iOS refuse a streamed load by name.
 
 ## Rules for plugin code
@@ -193,7 +180,14 @@ its bank format streams through a plugin. The stream is macOS only; Linux and iO
 - **Refuse by name.** An unsupported config, layout or platform is a named error plus a `log.err` line. It never
   falls back to another arch.
 - **No new CLI flags or env levers for one plugin.** Use what the host already has: the GPU ceiling
-  (`MLX_SERVE_GPU_CEILING_MB` for diagnostics), the OS reserve, `--wired-margin-gib`, the per-model `ctx_size`. A diagnostic is a `MLX_SERVE_DIAG` token (absent or `0` = off).
+  (`--gpu-ceiling-gib`, `--memory-preset`, `MLX_SERVE_GPU_CEILING_MB`; a bill reads it as `LoadCtx.gpuCeiling()` or `memory_ceiling.deviceWorkingSet()`, never the device's own), the OS reserve, `--wired-margin-gib`, the per-model `ctx_size`. A diagnostic is a `MLX_SERVE_DIAG` token (absent or `0` = off).
+- **Serve the context the host asks, and report it.** A load reads `LoadCtx.servedContext()` (the number and how it
+  is asked), declares `Caps.served_context`, and reports what it serves with `LoadCtx.reportGrant`; the host
+  advertises that and refuses a longer prompt before prefill. A streamed plugin that does not report still loads
+  (it serves the asked context, and the host warns).
+- **Run on the stream kind the host states.** A load that picks its paths by device reads `LoadCtx.streamKind()`
+  (the kind of the stream it is handed: `plugin check` loads on the CPU stream, the server on the GPU's), never a
+  process-wide guess such as `noGpuBackend()`. Null means a host older than the field.
 - **Bill what you allocate.** Memory the plugin allocates is billed by the plugin (`loadBytes`, `promptBytes`), and
   each term is an upper bound it has measured.
 - **No duplicated host code.** If the plugin needs something the host has, the host exposes it through `mlx_host`.

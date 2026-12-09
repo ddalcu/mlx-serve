@@ -23,7 +23,7 @@ const launchAgents = [
   ["claude", "Claude Code"],
   ["pi", "pi"],
   ["omp", "omp"],
-  ["opencode2", "OpenCode 2"],
+  ["opencode", "OpenCode"],
   ["grok", "Grok"],
 ] as const;
 /** Run on the agent's machine: the server writes the agent's config for itself and starts it.
@@ -141,7 +141,7 @@ const apiReference = [
     method: "POST",
     path: "/v1/decisions",
     description: N(
-      "Laya, Kev and Clef typed decisions \u00b7 choice / score / noul questions over a JSON state",
+      "d1 and Clef typed decisions \u00b7 choice / score / noul questions over a JSON state",
     ),
   },
   {
@@ -249,6 +249,18 @@ const apiReference = [
   },
   {
     method: "GET",
+    path: "/v1/recall",
+    description: N(
+      "Persistent token-id record that drafts repeated text (enable with --recall): ids held, landing rates, read-only state",
+    ),
+  },
+  {
+    method: "DELETE",
+    path: "/v1/recall",
+    description: N("Empty the record: every stored prompt and reply, as token ids (a read-only or held record refuses)"),
+  },
+  {
+    method: "GET",
     path: "/v1/models",
     description: N(
       "OpenAI models list (id, capabilities, context length) \u2014 this console's model picker",
@@ -260,6 +272,16 @@ const apiReference = [
     description: N("llama.cpp-style server props (chat template, memory)"),
   },
   {
+    method: "POST",
+    path: "/v1/cache/export",
+    description: N("Export a prefix-cache snapshot to a peer (opt-in)"),
+  },
+  {
+    method: "POST",
+    path: "/v1/cache/import",
+    description: N("Import a peer's prefix-cache snapshot (opt-in)"),
+  },
+  {
     method: "GET",
     path: "/health",
     description: N("Liveness probe"),
@@ -267,7 +289,7 @@ const apiReference = [
   {
     method: "GET",
     path: "/launch",
-    description: N("Shell script that configures a coding agent for this server and starts it (?agent=claude|pi|omp|opencode2|grok&model=<id>&base=<url>)"),
+    description: N("Shell script that configures a coding agent for this server and starts it (?agent=claude|pi|omp|opencode|grok&model=<id>&base=<url>)"),
   },
   {
     method: "GET",

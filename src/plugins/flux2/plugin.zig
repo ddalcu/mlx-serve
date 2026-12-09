@@ -22,7 +22,7 @@ pub const table = abi.MediaTable{
     .name = abi.Str.of(plugin.name),
     .claims = config.claims,
     .required_file = abi.Str.of(config.required_file),
-    .modality = .image,
+    .modality = config.modality,
     .caps = &config.caps,
     .bill_load = &config.billLoad,
     .bill_request = &config.billRequest,
@@ -397,4 +397,12 @@ test "flux2: the tiny pack's pipeline (CFG, cond rebalance, an edit) is bit-equa
     defer _ = mlx.mlx_array_free(variation);
     try mlx.check(mlx.mlx_array_eval(t2i));
     try golden.expect("flux2_pipeline", &.{ .{ .name = "t2i", .array = t2i }, .{ .name = "edit", .array = edit }, .{ .name = "variation", .array = variation } });
+}
+
+test "flux2: live preview emits one JPEG per denoise step when opted in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLivePreview(pack.fx.body);
 }

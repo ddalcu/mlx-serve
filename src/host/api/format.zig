@@ -4,6 +4,7 @@ const std = @import("std");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const request_mod = @import("../../sdk/request/request.zig");
 const chat_mod = @import("../chat/chat.zig");
+const json_text = @import("../../sdk/util/json_text.zig");
 const log = @import("../../sdk/util/log.zig");
 const responses_mod = @import("responses/model.zig");
 const tokenize_cache_mod = @import("../tokenizer/cache.zig");
@@ -209,37 +210,10 @@ pub fn formatPerfBracket(
 /// somewhere and a token is a BPE fragment, so invalid UTF-8 is sanitized INSIDE the
 /// escaper (one U+FFFD per bad sequence); valid input passes through byte for byte.
 pub fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    if (std.unicode.utf8ValidateSlice(input)) return jsonEscapeValid(allocator, input);
-    const clean = try chat_mod.utf8Sanitize(allocator, input);
-    defer allocator.free(clean);
-    return jsonEscapeValid(allocator, clean);
-}
-
-fn jsonEscapeValid(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    var result = std.ArrayList(u8).empty;
-    errdefer result.deinit(allocator);
-
-    try result.append(allocator, '"');
-    for (input) |c| {
-        switch (c) {
-            '"' => try result.appendSlice(allocator, "\\\""),
-            '\\' => try result.appendSlice(allocator, "\\\\"),
-            '\n' => try result.appendSlice(allocator, "\\n"),
-            '\r' => try result.appendSlice(allocator, "\\r"),
-            '\t' => try result.appendSlice(allocator, "\\t"),
-            else => {
-                if (c < 0x20) {
-                    var esc_buf: [6]u8 = undefined;
-                    const s = std.fmt.bufPrint(&esc_buf, "\\u{x:0>4}", .{c}) catch unreachable;
-                    try result.appendSlice(allocator, s);
-                } else {
-                    try result.append(allocator, c);
-                }
-            },
-        }
-    }
-    try result.append(allocator, '"');
-    return result.toOwnedSlice(allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(allocator, std.math.add(usize, input.len, 2) catch return error.OutOfMemory);
+    errdefer out.deinit();
+    json_text.write(&out.writer, input) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 // ── tests ──

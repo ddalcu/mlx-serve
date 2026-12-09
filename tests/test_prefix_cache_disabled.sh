@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tests/_lib_models.sh
-model="${1:-$(find_model mlx-community/Qwen3.5-0.8B-MLX-4bit)}"
+model="${1:-$(find_model mlx-community/Qwen3.5-0.8B-MLX-4bit || true)}"
 [ -n "$model" ] || { echo "SKIP test_prefix_cache_disabled: no model (pass <model-dir>)"; exit 0; }
 port="${2:-19286}"
 shift "$(( $# >= 2 ? 2 : $# ))"

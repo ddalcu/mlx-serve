@@ -1,5 +1,6 @@
 //! nonStreamingViaScheduler
 
+const auth = @import("../http/auth.zig");
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
@@ -15,7 +16,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const http_server = @import("../http/server.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
-const resolveKvAttnFused = @import("request_options.zig").resolveKvAttnFused;
+const resolveKvAttnFlags = @import("request_options.zig").resolveKvAttnFlags;
 const mtpCapable = @import("request_options.zig").mtpCapable;
 const decodeTokens = @import("tokenize.zig").decodeTokens;
 const loopTrimmedIds = @import("../chat/tools/pipeline.zig").loopTrimmedIds;
@@ -67,6 +68,7 @@ pub fn nonStreamingViaScheduler(
     /// instead of grinding out a ghost generation nobody will read.
     conn: ?*Conn,
 ) !request_mod.GenerationResult {
+    const kv_attn = resolveKvAttnFlags(lm.config.?, kv_attn_explicit, prompt_ids.len, kv_quant_override);
     const running = try mlx_engine.Running.submit(sch, .{
         .model = lm,
         .prompt_ids = prompt_ids,
@@ -79,6 +81,7 @@ pub fn nonStreamingViaScheduler(
         .max_tokens = max_tokens,
         .timeout_ns = timeout_ns,
         .enable_pld = enable_pld,
+        .recall_loopback = if (conn) |c| auth.peerIsLoopback(c) else false,
         .enable_drafter = enable_drafter and (lm.drafter != null or lm.dflash != null),
         .drafter = if (enable_drafter) lm.drafter else null,
         .dflash = if (enable_drafter) lm.dflash else null,
@@ -89,13 +92,16 @@ pub fn nonStreamingViaScheduler(
         .mtp_depth = lm.mtp_depth,
         .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
         .pld_key_len = http_server.serverState().server_config.default_pld_key_len,
-        .kv_attn_fused = resolveKvAttnFused(lm.config.?, kv_attn_explicit, prompt_ids.len, kv_quant_override),
+        .kv_attn_fused = kv_attn.fused,
+        .kv_attn_verify_fused = kv_attn.verify_fused,
         .vision_embeddings = vision_embeddings,
         .media = media,
         .cache_key = cache_key,
+        .session = if (conn) |c| (if (@import("../http/auth.zig").sessionTagAllowed(c)) c.session_key else 0) else 0,
         .client = if (conn) |c| c.client else .other,
         .priority = if (conn) |c| c.priority else false,
         .ablation = if (conn) |c| c.ablation else null,
+        .adapter_id = if (conn) |c| c.adapter_id else 0,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,

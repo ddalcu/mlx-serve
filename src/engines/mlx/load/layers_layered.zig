@@ -11,12 +11,10 @@ const Weights = @import("../../../sdk/config/model.zig").Weights;
 const concatRows = @import("../../../mlx/array.zig").concatRows;
 const materializedOwnedCopy = @import("../../../mlx/array.zig").materializedOwnedCopy;
 const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
-const hy3ExpertContainer = @import("../../../plugins/hy_v3/load.zig").hy3ExpertContainer;
 const loadHcWeights = @import("../../../plugins/qwen4_exp/load.zig").loadHcWeights;
 const loadPleWeights = @import("../../../plugins/qwen4_exp/load.zig").loadPleWeights;
 const fuseRowsInPlace = @import("../../../sdk/blocks/linear/fused_rows.zig").fuseRowsInPlace;
 const joinableCols = @import("../../../sdk/blocks/linear/fused_rows.zig").joinableCols;
-const checkExl3Bank = @import("exl3_bank.zig").checkExl3Bank;
 const MoeLayerWeights = @import("../layer_weights.zig").MoeLayerWeights;
 const QW = @import("../layer_weights.zig").QW;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
@@ -39,14 +37,15 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
     log.info("Precomputing MoE layer weights...\n", .{});
     const prefix = config.weight_prefix;
     const moe_layers = try allocator.alloc(MoeLayerWeights, config.num_hidden_layers);
+    errdefer allocator.free(moe_layers);
     const ssm_entries = try allocator.alloc(SSMCacheEntry, config.num_hidden_layers);
+    errdefer allocator.free(ssm_entries);
     var owned_bf16: std.ArrayList(mlx.mlx_array) = .empty;
     errdefer {
         for (owned_bf16.items) |a| _ = mlx.mlx_array_free(a);
         owned_bf16.deinit(allocator);
     }
     const is_gemma4 = config.isGemma4Layers();
-    const is_hy3 = std.mem.eql(u8, config.model_type, "hy_v3");
     const is_qwen4 = config.isQwen4();
     // Attention projections that may ship dense bf16 beside quantized experts.
     const probe_attn_scales = config.modelopt;
@@ -187,6 +186,16 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                     var parts = [_][3]*mlx.mlx_array{ .{ &la.qkv_w, &la.qkv_s, &la.qkv_b }, .{ &la.z_w, &la.z_s, &la.z_b }, .{ &la.a_w, &la.a_s, &la.a_b }, .{ &la.b_w, &la.b_s, &la.b_b } };
                     const names = [_][]const u8{ "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_a", "linear_attn.in_proj_b" };
                     la.in = try fuseRowsInPlace(&parts, 0, &names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
+                    if (la.in.w.ctx == null) {
+                        var qz_parts = [_][3]*mlx.mlx_array{ .{ &la.qkv_w, &la.qkv_s, &la.qkv_b }, .{ &la.z_w, &la.z_s, &la.z_b } };
+                        const qz_names = [_][]const u8{ "linear_attn.in_proj_qkv", "linear_attn.in_proj_z" };
+                        la.in_qz = try fuseRowsInPlace(&qz_parts, 0, &qz_names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
+                        if (la.a_s.ctx != null) {
+                            var ab_parts = [_][3]*mlx.mlx_array{ .{ &la.a_w, &la.a_s, &la.a_b }, .{ &la.b_w, &la.b_s, &la.b_b } };
+                            const ab_names = [_][]const u8{ "linear_attn.in_proj_a", "linear_attn.in_proj_b" };
+                            la.in_ab = try fuseRowsInPlace(&ab_parts, 0, &ab_names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
+                        }
+                    }
                 }
             }
         } else {
@@ -267,7 +276,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 // Row-exact archs on NAX: one lane matmul serves q|k|v at every
                 // width (a column's bits follow the joined shape, the same at 1 row and 16).
                 const lane_join = naxAvailable() and config.rowExactArch();
-                if ((is_gemma4 or lane_join) and !v_aliases_k and fa.q_s.ctx != null) {
+                if ((is_gemma4 or is_qwen4 or lane_join) and !v_aliases_k and fa.q_s.ctx != null) {
                     var parts = [_][3]*mlx.mlx_array{ .{ &fa.q_w, &fa.q_s, &fa.q_b }, .{ &fa.k_w, &fa.k_s, &fa.k_b }, .{ &fa.v_w, &fa.v_s, &fa.v_b } };
                     const names = [_][]const u8{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" };
                     fa.qkv = try fuseRowsInPlace(&parts, 0, &names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
@@ -275,9 +284,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             }
         }
 
-        // hy_v3: layers [0, first_k_dense_replace) are DENSE (layer 0 on the
-        // 295B) — they take the dense binding arm below. Every established
-        // arch has first_k_dense_replace == 0, so layer_is_moe == isMoe() there.
+        // Layers [0, first_k_dense_replace) are DENSE: they take the dense binding arm below.
         const layer_is_moe = config.isMoe() and li >= config.first_k_dense_replace;
         if (layer_is_moe and is_gemma4) {
             // Gemma 4 MoE: different weight naming, Sigma-MoE routing, no shared expert gate.
@@ -391,69 +398,6 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 try owned_bf16.append(allocator, folded);
                 lw.mlp.moe.router_scale = folded;
             }
-        } else if (layer_is_moe and is_hy3) {
-            // Hy3 (hy_v3): stacked experts (already [E, out, packed] in MLX
-            // conversions — never per-expert), the QUANTIZED router under
-            // mlp.router.gate.* (8-bit on shipped checkpoints; scales optional
-            // for a bf16 build — mlx-community oQ2e ships a bf16 router), the
-            // f32 selection bias mlp.expert_bias, and an UNGATED shared expert
-            // under mlp.shared_mlp.* (absent on 0-shared configs — binds empty
-            // and moeMLP skips the branch). route_norm and router_scaling_factor
-            // ride on the weights struct so moeMLP2 needs no config re-derivation
-            // per call. The expert container name varies by converter
-            // (`mlp.experts.*` in ox-ox builds, `mlp.switch_mlp.*` in mlx-lm
-            // builds) — probe once and thread the resolved name through.
-            const ex = hy3ExpertContainer(weights, name_buf, prefix, li);
-            var exbuf: [64]u8 = undefined;
-            lw.mlp = .{
-                .moe = .{
-                    .router_w = try getLayerWeight(weights, name_buf, prefix, li, "mlp.router.gate.weight"),
-                    .router_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.router.gate.scales") orelse mlx.mlx_array_new(),
-                    .router_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.router.gate.biases") orelse mlx.mlx_array_new(),
-                    .switch_gate_w = try getLayerWeight(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "gate_proj.weight")),
-                    .switch_gate_s = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "gate_proj.scales")) orelse mlx.mlx_array_new(),
-                    .switch_gate_b = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "gate_proj.biases")) orelse mlx.mlx_array_new(),
-                    .switch_up_w = try getLayerWeight(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "up_proj.weight")),
-                    .switch_up_s = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "up_proj.scales")) orelse mlx.mlx_array_new(),
-                    .switch_up_b = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "up_proj.biases")) orelse mlx.mlx_array_new(),
-                    .switch_down_w = try getLayerWeight(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "down_proj.weight")),
-                    .switch_down_s = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "down_proj.scales")) orelse mlx.mlx_array_new(),
-                    .switch_down_b = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "down_proj.biases")) orelse mlx.mlx_array_new(),
-                    .shared_gate_w = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.gate_proj.weight") orelse mlx.mlx_array_new(),
-                    .shared_gate_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.gate_proj.scales") orelse mlx.mlx_array_new(),
-                    .shared_gate_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.gate_proj.biases") orelse mlx.mlx_array_new(),
-                    .shared_up_w = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.up_proj.weight") orelse mlx.mlx_array_new(),
-                    .shared_up_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.up_proj.scales") orelse mlx.mlx_array_new(),
-                    .shared_up_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.up_proj.biases") orelse mlx.mlx_array_new(),
-                    .shared_down_w = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.down_proj.weight") orelse mlx.mlx_array_new(),
-                    .shared_down_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.down_proj.scales") orelse mlx.mlx_array_new(),
-                    .shared_down_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.down_proj.biases") orelse mlx.mlx_array_new(),
-                    .expert_bias = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.expert_bias") orelse blk: {
-                        // moe_router_enable_expert_bias=false checkpoints ship no
-                        // bias tensor; the reference keeps zeros — selection
-                        // reduces to plain sigmoid top-k. Non-null keeps moeMLP2
-                        // on the sigmoid chain (null would fall back to softmax).
-                        var zeros = mlx.mlx_array_new();
-                        const zshape = [_]c_int{@intCast(config.num_experts)};
-                        try mlx.check(mlx.mlx_zeros(&zeros, &zshape, 1, .float32, s));
-                        try owned_bf16.append(allocator, zeros);
-                        break :blk zeros;
-                    },
-                    .route_norm = config.moe_route_norm,
-                    .route_scale = config.router_scaling_factor,
-                    .shared_ungated = true,
-                },
-            };
-            {
-                const mw = &lw.mlp.moe;
-                try maybeTransposeForBf16(&mw.router_w, mw.router_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.switch_gate_w, mw.switch_gate_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.switch_up_w, mw.switch_up_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.switch_down_w, mw.switch_down_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.shared_gate_w, mw.shared_gate_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.shared_up_w, mw.shared_up_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.shared_down_w, mw.shared_down_s, &owned_bf16, allocator, s);
-            }
         } else if (layer_is_moe) {
             // Qwen3.5 MoE — also serves Qwen3-30B-A3B (`qwen3_moe`), which shares
             // this exact router/switch_mlp layout. Each `*_s`/`*_b` is loaded
@@ -469,8 +413,8 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             // `maybeTransposeForBf16` calls below pre-transpose bf16 weights from
             // `[out, in]` → `[in, out]` so `qmatmulBits` can dispatch to plain
             // `mlx_matmul`; they no-op on already-quantized AND on empty handles.
-            // An EXL3 pack (src/sdk/quant/exl3) binds trellis/suh/svh in the same slots.
-            const leaf: [3][]const u8 = if (config.exl3 != null) .{ "trellis", "suh", "svh" } else .{ "weight", "scales", "biases" };
+            // An `expert_quant` pack binds its EXL3 leaves in the same slots, for the outside plugin's banks.
+            const leaf: [3][]const u8 = if (config.expert_quant) .{ "trellis", "suh", "svh" } else .{ "weight", "scales", "biases" };
             var exbuf: [64]u8 = undefined;
             lw.mlp = .{ .moe = .{
                 .router_w = try getLayerWeight(weights, name_buf, prefix, li, "mlp.gate.weight"),
@@ -501,7 +445,6 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 .gate_expert_scale = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.switch_mlp.gate_proj.expert_scale") orelse .{ .ctx = null },
                 .up_expert_scale = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.switch_mlp.up_proj.expert_scale") orelse .{ .ctx = null },
             } };
-            if (config.exl3) |spec| try checkExl3Bank(&lw.mlp.moe, config, spec);
             {
                 const mw = &lw.mlp.moe;
                 try maybeTransposeForBf16(&mw.router_w, mw.router_s, &owned_bf16, allocator, s);
@@ -511,6 +454,11 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 try maybeTransposeForBf16(&mw.shared_gate_w, mw.shared_gate_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.shared_up_w, mw.shared_up_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.shared_down_w, mw.shared_down_s, &owned_bf16, allocator, s);
+                if (!config.expert_quant and mw.shared_gate_w.ctx != null and mw.shared_gate_s.ctx != null and mw.shared_up_w.ctx != null and mw.shared_up_s.ctx != null) {
+                    var parts = [_][3]*mlx.mlx_array{ .{ &mw.shared_gate_w, &mw.shared_gate_s, &mw.shared_gate_b }, .{ &mw.shared_up_w, &mw.shared_up_s, &mw.shared_up_b } };
+                    const names = [_][]const u8{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj" };
+                    mw.shared_gu = try fuseRowsInPlace(&parts, 0, &names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
+                }
                 if (mw.shared_expert_gate_w) |*seg_w_ptr| {
                     try dequantizeSmall(seg_w_ptr, &mw.shared_expert_gate_s.?, &mw.shared_expert_gate_b.?, config.hidden_size, &owned_bf16, allocator, s);
                     try maybeTransposeForBf16(seg_w_ptr, mw.shared_expert_gate_s.?, &owned_bf16, allocator, s);
@@ -561,11 +509,12 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
     }
 
     // The PLE is placed by exact equality inside the loop above and nothing downstream notices
-    // its absence; a silently PLE-less qwen4 emits plausible text.
+    // its absence; a silently PLE-less qwen4 emits plausible text. A layer whose shards carry PLE
+    // weights counts too: a config that names no PLE layer (dense Qwen4's shape) cannot hide one.
     if (config.isQwen4()) {
         const has_ple = try allocator.alloc(bool, moe_layers.len);
         defer allocator.free(has_ple);
-        for (moe_layers, 0..) |*lw, i| has_ple[i] = lw.ple != null;
+        for (moe_layers, 0..) |*lw, i| has_ple[i] = lw.ple != null or getLayerWeightOpt(weights, name_buf, prefix, @intCast(i), "ple.key_proj.weight") != null;
         if (!model_mod.qwen4PleInstalledAt(has_ple, if (config.pleLocalLayer()) |l| @intCast(l) else -1)) {
             log.err("[qwen4] the PLE was not installed at layer {d} ({d} layers carry PLE weights)\n", .{ config.ple_layer_idx, std.mem.count(bool, has_ple, &.{true}) });
             return error.Qwen4PleNotInstalled;

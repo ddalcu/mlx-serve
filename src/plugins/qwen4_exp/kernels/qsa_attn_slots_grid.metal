@@ -15,8 +15,8 @@ const device auto* kbi = bb == 1 ? kbi1 : bb == 2 ? kbi2 : bb == 3 ? kbi3 : kbi0
 const device auto* vq = bb == 1 ? vq1 : bb == 2 ? vq2 : bb == 3 ? vq3 : vq0;
 const device auto* vsc = bb == 1 ? vsc1 : bb == 2 ? vsc2 : bb == 3 ? vsc3 : vsc0;
 const device auto* vbi = bb == 1 ? vbi1 : bb == 2 ? vbi2 : bb == 3 ? vbi3 : vbi0;
-const long qS[3] = {(long)Hq * qL * BD, (long)qL * BD, BD};
-const long blS[2] = {(long)qL * KB, KB};
+const long qS[4] = {(long)Hq * qL * BD, (long)qL * BD, BD, 1};
+const long blS[3] = {(long)qL * KB, KB, 1};
 const long kqS[3] = {0, cap * (BD / VPW), BD / VPW};
 const long kscS[3] = {0, cap * (BD / GS), BD / GS};
 const long kbiS[3] = {0, cap * (BD / GS), BD / GS};

@@ -202,7 +202,7 @@ fn expectGenericFieldsEqual(served: *const model.ModelConfig, legacy: *const mod
             const y = @field(legacy, name);
             const same = switch (@typeInfo(@FieldType(model.ModelConfig, name))) {
                 .pointer => std.mem.eql(u8, x, y),
-                .optional => |o| if (@typeInfo(o.child) == .pointer) (x == null) == (y == null) and (x == null or std.mem.eql(u8, x.?, y.?)) else std.meta.eql(x, y),
+                .optional => |o| if (@typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size == .slice) (x == null) == (y == null) and (x == null or std.mem.eql(u8, x.?, y.?)) else std.meta.eql(x, y),
                 else => std.meta.eql(x, y),
             };
             if (!same) {
@@ -276,9 +276,9 @@ test "plugin config: a shape its plugin declines is refused by name; a drafter s
         var path_buf: [512]u8 = undefined;
         const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
         if (c.refused) {
-            try testing.expectError(error.PluginDeclinedNoLegacy, plugin_config.parseServed(io, a, dir, c.json));
+            try testing.expectError(error.PluginDeclinedNoLegacy, plugin_config.parseServed(io, a, dir, c.json, null));
         } else {
-            var got = (try plugin_config.parseServed(io, a, dir, c.json)) orelse return error.TestExpectedPluginParse;
+            var got = (try plugin_config.parseServed(io, a, dir, c.json, null)) orelse return error.TestExpectedPluginParse;
             got.deinit(a);
         }
     }
@@ -290,7 +290,7 @@ test "plugin config: a shape its plugin declines is refused by name; a drafter s
     // The overrides reach the plugin's parse as they reach the legacy one.
     model.setConfigOverrides("{\"max_position_embeddings\":8192}");
     defer model.setConfigOverrides(null);
-    var got = (try plugin_config.parseServed(io, a, dir, q4)) orelse return error.TestExpectedPluginParse;
+    var got = (try plugin_config.parseServed(io, a, dir, q4, null)) orelse return error.TestExpectedPluginParse;
     defer got.deinit(a);
     try testing.expectEqual(@as(u32, 8192), got.max_position_embeddings);
     // A served load (an outside plugin's too: both bind in `resolve`) reads its bill's terms once, where it binds.
@@ -394,6 +394,47 @@ test "plugin load: a table that keeps none of the pack's tensors reads its own, 
     defer b.cfg.plugin.?.table = llama_table;
     try testing.expectError(error.PluginLoadFailed, driver.load(io, testing.allocator, &b.cfg, b.dir, fixture.stream()));
     try testing.expectEqual(@as(?bool, false), T.lent);
+}
+
+test "plugin driver: a load is handed the kind of the stream it loads on (LoadCtx.stream_kind), GPU and CPU" {
+    const T = struct {
+        var kind: ?abi.StreamKind = null;
+        fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
+            return false;
+        }
+        fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
+            kind = ctx.streamKind();
+            out.* = abi.Verdict.refuse(.failed, "the fixture reads only its load context");
+            return null;
+        }
+        const hooks: abi.WeightHooks = .{ .keep_key = &keepNone };
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.weights = &hooks;
+            t.load = &load;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5c1d);
+    defer b.close();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try b.tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"model.norm.weight\":\"model.safetensors\"}}" });
+    const llama_table = b.cfg.plugin.?.table;
+    b.cfg.plugin.?.table = &T.table;
+    defer b.cfg.plugin.?.table = llama_table;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try testing.expectError(error.PluginLoadFailed, driver.load(io, testing.allocator, &b.cfg, b.dir, cpu));
+    try testing.expectEqual(@as(?abi.StreamKind, .cpu), T.kind);
+    // The GPU half needs a GPU stream that runs Metal kernels.
+    if (mlx.noGpuBackend()) return;
+    const gpu = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(gpu);
+    if (!mlx.streamIsGpu(gpu)) return;
+    T.kind = null;
+    try testing.expectError(error.PluginLoadFailed, driver.load(io, testing.allocator, &b.cfg, b.dir, gpu));
+    try testing.expectEqual(@as(?abi.StreamKind, .gpu), T.kind);
 }
 
 test "plugin cache: a module-owned state's resume point and resident bytes come from the table" {
@@ -767,6 +808,78 @@ test "plugin forward: a whole-prompt prefill's spans reach the plugin, and its g
     try testing.expect(gen.ctx.cp_sink == null);
 }
 
+// Bar: a model that folds its prompt tail (`Caps.folds_prompt_tail`) forwards the chunk loop's last chunk and the final
+// span as one forward on NAX; without the cap, or off NAX, the final span is a forward of its own.
+test "plugin forward: a model that folds its prompt tail forwards the last chunk and the final span as one forward" {
+    const T = struct {
+        var rows: [8]u32 = @splat(0);
+        var n: usize = 0;
+        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            if (n < rows.len) rows[n] = f.rows;
+            n += 1;
+            return llama.table.forward(m, f, out);
+        }
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.forward = &forward;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5a19);
+    defer b.close();
+    b.xfm.plugin.?.table = &T.table;
+    var tok: Tokenizer = undefined; // never read by the Generator
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    for ([_]bool{ false, true }) |fold| {
+        b.xfm.config.plugin.?.parsed.caps.folds_prompt_tail = fold;
+        // The engine honours the cap only on NAX (`dispatch.foldsPromptTail`); elsewhere it runs its own span.
+        const folds = fold and @import("../transformer.zig").verifyQmmNaxAvailable();
+        try testing.expectEqual(folds, b.xfm.foldsPromptTail());
+        try b.xfm.resetCache();
+        T.n = 0;
+        var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), testing.allocator, &b.xfm, &tok, &prompt, 2, .{ .temperature = 0.0 }, &.{}, .{ .skip_lazy_preforward = true });
+        defer gen.deinit(testing.allocator);
+        const want: []const u32 = if (folds) &.{prompt.len} else &.{ prompt.len - 1, 1 };
+        try testing.expectEqualSlices(u32, want, T.rows[0..T.n]);
+    }
+}
+
+// Bar: the load tells a model with a ready hook once (`driver.ready`), with its own model pointer; a table built before
+// the hook, or without one, is never called.
+test "plugin load: the ready hook reaches the model once, and a table without it is skipped" {
+    const T = struct {
+        var calls: u32 = 0;
+        var seen: ?*anyopaque = null;
+        fn ready(m: *anyopaque) callconv(.c) void {
+            calls += 1;
+            seen = m;
+        }
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.ready = &ready;
+            break :blk t;
+        };
+        const older: abi.ModelTable = blk: {
+            var t = table;
+            t.size = abi.ModelTable.min_size;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5a1b);
+    defer b.close();
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 0), T.calls);
+    b.xfm.plugin.?.table = &T.table;
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 1), T.calls);
+    try testing.expect(T.seen.? == b.xfm.plugin.?.model);
+    b.xfm.plugin.?.table = &T.older;
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 1), T.calls);
+}
+
 test "plugin forward: an ablated request hands every forward and draft round its direction, a plain one none, a plugin without the cap refuses" {
     const T = struct {
         var seen: ?struct { rows: c_int, cols: c_int, strength: f32, key: u64, first: f32 } = null;
@@ -786,8 +899,13 @@ test "plugin forward: an ablated request hands every forward and draft round its
             note(f);
             return llama.table.forward(m, f, out);
         }
-        fn step(_: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        fn step(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             note(f);
+            // `t1` alone, forwarded on the slot's cache: the round commits the one row it appended.
+            var o: abi.ForwardOut = .{};
+            const v = llama.table.forward(m, f, &o);
+            if (o.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = o.logits.ctx });
+            if (!v.isOk()) return v;
             out.round = .{ .n = 1, .rows = 1, .position = f.positions.slice()[0] + 1 };
             out.round.tokens[0] = f.tokens.slice()[0];
             return .ok;
@@ -866,5 +984,6 @@ test {
     _ = @import("media.zig");
     _ = @import("intree.zig");
     _ = plugin_config;
+    _ = driver;
 }
 

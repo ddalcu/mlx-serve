@@ -83,7 +83,13 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_
     const hk = ks[1];
     // An input under 8 elements binds in `constant` space, where the kernel's `device int*` fails to compile.
     if (hk <= 0 or ratio <= 0 or bs[2] < 8 or @rem(hq, hk) != 0 or @divTrunc(hq, hk) > 32 or @rem(CH, ratio) != 0) return null;
-    if (mlx.mlx_array_strides(q)[3] != 1 or mlx.mlx_array_strides(blocks)[2] != 1) return null;
+
+    var q_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_c);
+    try mlx.check(mlx.mlx_contiguous(&q_c, q, false, s));
+    var b_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_c);
+    try mlx.check(mlx.mlx_contiguous(&b_c, blocks, false, s));
 
     if (parts_kernel == null) {
         parts_kernel = try newKernel("msv_qsa_dec_parts", &.{ "q", "scl", "blocks", "k", "v" }, &.{ "pacc", "pml" }, PARTS_SOURCE);
@@ -95,7 +101,7 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_
     const scl_data = [_]f32{attn_scale};
     const scl = mlx.mlx_array_new_data(&scl_data, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(scl);
-    const ins = [_]mlx.mlx_array{ q, scl, blocks, k, v };
+    const ins = [_]mlx.mlx_array{ q_c, scl, b_c, k, v };
     const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var parts = mlx.mlx_vector_array_new();
@@ -147,6 +153,7 @@ fn hostF32(s: mlx.mlx_stream, a: mlx.mlx_array) !struct { arr: mlx.mlx_array, da
 }
 
 test "qsa decode: the one-token kernel is no worse than the masked SDPA against the f64 truth" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const mask_mod = @import("mask.zig");
     const s = mlx.gpuStream();
     const hq: usize = 24;
@@ -252,4 +259,56 @@ test "qsa decode: the one-token kernel is no worse than the masked SDPA against 
         try testing.expect(rms_got <= rms_stock * 1.15);
         try testing.expect(rms_got < rms_truth * 0.02);
     }
+}
+
+test "qsa decode: lazy strided q and blocks views match contiguous reference" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const hq: usize = 24;
+    const hk: usize = 2;
+    const kv: usize = 128;
+    const ratio: usize = 4;
+    const kb: usize = 16;
+    const scale: f32 = 1.0 / 16.0;
+
+    // Transposed q [1, hq, 256, 1] -> [1, hq, 1, 256] (unevaluated: strides[-1] != 1 after eval)
+    // and strided blocks [1, 1, kb * 2] :: 2 -> [1, 1, kb] (unevaluated).
+    const q_src = try randomBf16(s, &[_]c_int{ 1, @intCast(hq), BD, 1 }, 101);
+    defer _ = mlx.mlx_array_free(q_src);
+    var q_lazy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_lazy);
+    try mlx.check(mlx.mlx_transpose_axes(&q_lazy, q_src, &[_]c_int{ 0, 1, 3, 2 }, 4, s));
+
+    const k = try randomBf16(s, &[_]c_int{ 1, @intCast(hk), @intCast(kv), BD }, 202);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try randomBf16(s, &[_]c_int{ 1, @intCast(hk), @intCast(kv), BD }, 303);
+    defer _ = mlx.mlx_array_free(v);
+
+    var b_raw: [kb * 2]i32 = undefined;
+    for (0..kb) |i| {
+        b_raw[2 * i] = @intCast(i * 2);
+        b_raw[2 * i + 1] = 9999;
+    }
+    const b_src = mlx.mlx_array_new_data(&b_raw, &[_]c_int{ 1, 1, @intCast(kb * 2) }, 3, .int32);
+    defer _ = mlx.mlx_array_free(b_src);
+    var b_lazy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_lazy);
+    try mlx.check(mlx.mlx_slice(&b_lazy, b_src, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 1, @intCast(kb * 2) }, 3, &[_]c_int{ 1, 1, 2 }, 3, s));
+
+    const got = (try attend(s, q_lazy, k, v, b_lazy, @intCast(ratio), scale)) orelse return error.KernelDeclined;
+    defer _ = mlx.mlx_array_free(got);
+    var q_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_c);
+    try mlx.check(mlx.mlx_contiguous(&q_c, q_lazy, false, s));
+    var b_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_c);
+    try mlx.check(mlx.mlx_contiguous(&b_c, b_lazy, false, s));
+    const want = (try attend(s, q_c, k, v, b_c, @intCast(ratio), scale)) orelse return error.KernelDeclined;
+    defer _ = mlx.mlx_array_free(want);
+
+    const gh = try hostF32(s, got);
+    defer _ = mlx.mlx_array_free(gh.arr);
+    const wh = try hostF32(s, want);
+    defer _ = mlx.mlx_array_free(wh.arr);
+    for (gh.data, wh.data) |g_val, w_val| try testing.expectEqual(w_val, g_val);
 }

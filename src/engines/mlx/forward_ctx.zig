@@ -66,6 +66,8 @@ pub const ForwardCtx = struct {
     /// hybrid path (both fields) hands over the residual BEFORE the final
     /// norm: that is what the Nemotron-H head reads.
     capture_hidden_all: ?*mlx.mlx_array = null,
+    /// A batched prefill's rows for this prompt (`batched/prefill_rows.zig`): `forwardWith` reads them in place of forwarding.
+    prefilled: ?*@import("batched/prefill_rows.zig").Row = null,
     /// qwen4_exp: receives the PRE-mixer hyper-connection stream `[B, L,
     /// hc*hidden]` (all positions) — what the MTP head consumes.
     capture_stream_all: ?*mlx.mlx_array = null,
@@ -130,6 +132,9 @@ pub const ForwardCtx = struct {
     cp_sink: ?*const CheckpointSink = null,
     /// The caches a native drafter's open verify commits through at its finish (`NativeDrafter.verify`).
     native_slot: CacheSlot = undefined,
+    /// The position the open verify started from: its finish settles the caches from it, not from `cache.step`, which
+    /// the verify's own appends moved.
+    native_p0: u64 = 0,
     /// Qwen3-VL interleaved M-RoPE. `mrope_pos` is the server-computed flat
     /// [3 × mrope_total] i32 position-id table (axis-major: t,h,w rows), borrowed
     /// from the slot. `mrope_delta` shifts the scalar decode RoPE (decode tokens
@@ -166,8 +171,13 @@ pub const ForwardCtx = struct {
     /// the cache scheme is .affine (.off has no quant triple to consume).
     /// Default false → unchanged dense SDPA path.
     kv_attn_fused: bool = false,
+    /// Packed KV reads on open draft verifies when `kv_attn_fused` is false.
+    kv_attn_verify_fused: bool = false,
     /// The request's directional ablation (`abi.Forward.ablation`); null = none.
     ablation: ?@import("../../sdk/request/ablation.zig").Request = null,
+    /// The request's LoRA adapter (`--lora-module` alias, `SubmitParams.adapter_id`); the plugin forward
+    /// stamps it onto `abi.Forward.adapter_id`. 0 = the base model as loaded.
+    adapter_id: u64 = 0,
     /// Batched-embeddings: additive key-padding mask [B, 1, 1, T] consumed
     /// by the BERT encoder forward so padded positions never attend. Null
     /// (the default) keeps the unmasked single-sequence path.

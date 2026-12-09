@@ -19,7 +19,6 @@ const lane_attn = @import("../../sdk/blocks/attention/lane_attn.zig");
 const simd_qmm = @import("../../sdk/blocks/qmm/simd_qmm.zig");
 const row_attn = @import("../../sdk/blocks/attention/row_attn.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
-const sushi_pack = @import("../../sdk/quant/exl3/sushi_pack.zig");
 const qmv_nax2 = @import("../../sdk/blocks/qmm/qmv_nax2.zig");
 const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const qmm_int8 = @import("../../sdk/blocks/qmm/qmm_int8.zig");
@@ -325,7 +324,7 @@ const CliState = struct {
     /// `--mtp-head-kv-quant`.
     mtp_head_kv_quant: bool = false,
 };
-pub const cli_shared = @import("../../sdk/util/shared.zig").Shared(CliState, "transformer_cli", .{});
+pub const cli_shared = @import("../../sdk/util/shared.zig").Shared(CliState, "transformer_cli", .{}, @This());
 pub inline fn cli() *CliState {
     return cli_shared.get();
 }
@@ -415,6 +414,8 @@ pub const Transformer = struct {
     /// spans only its own max_tokens. Inference thread only.
     round_cost: round_cost_mod.Table = .{},
     mtp_group_cost: group_cost_mod.Table = .{},
+    /// The group planner's acceptance and probe progress, pooled over requests. Inference thread only.
+    mtp_group_calibration: @import("spec/mtp_group_planner.zig").Calibration = .{},
     /// What a DSpark group round's verify costs on this model (`spec/dspark_group.zig`). Inference thread only.
     dspark_group_cost: @import("spec/dflash/policy.zig").GroupCost = .{},
     /// What a plain DSpark step costs on this model, carried from request to request. Inference thread only.
@@ -712,6 +713,7 @@ pub const Transformer = struct {
     pub const sharesModuleReadonlyState = @import("dispatch.zig").sharesModuleReadonlyState;
     pub const moduleSpecWiring = @import("dispatch.zig").moduleSpecWiring;
     pub const prefillsWholePrompt = @import("dispatch.zig").prefillsWholePrompt;
+    pub const foldsPromptTail = @import("dispatch.zig").foldsPromptTail;
     pub const dsparkStages = @import("dispatch.zig").dsparkStages;
     pub const moduleStateSpecRollback = @import("dispatch.zig").moduleStateSpecRollback;
     pub const forward = @import("dispatch.zig").forward;
@@ -1015,9 +1017,7 @@ test {
     _ = @import("methods/gated_full_attn.zig");
     _ = @import("methods/attn_proj.zig");
     _ = @import("../../plugins/laguna/ubench_test.zig");
-    _ = @import("../../plugins/inkling/attention.zig");
     _ = @import("verify/joined_rows.zig");
-    _ = @import("../../plugins/inkling/moe.zig");
     _ = @import("methods/moe.zig");
     _ = @import("../../sdk/blocks/moe/decode.zig");
     _ = @import("../../sdk/blocks/attention/masks.zig");
@@ -1041,9 +1041,6 @@ test {
     _ = @import("../../sdk/blocks/linear/qmv_rows.zig");
     _ = @import("../../sdk/blocks/linear/prefill_dq_gemm.zig");
     _ = @import("../../sdk/blocks/moe/verify_kernels.zig");
-    _ = @import("load/exl3_bank.zig");
-    _ = @import("../../plugins/hy_v3/load.zig");
     _ = @import("modules/shell.zig");
-    _ = @import("../../plugins/mimo_v2/fixtures.zig");
     _ = @import("../../plugins/flint/fixtures.zig");
 }

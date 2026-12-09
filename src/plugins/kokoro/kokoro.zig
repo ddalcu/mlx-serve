@@ -1441,7 +1441,7 @@ fn harmonicSource(
     // reference's pre-multiplication by the same factor.
     var phase = blk: {
         var cs = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_cumsum(&cs, rad, 1, false, true, s));
+        try mlx.check(mlx.mlx_cumsum_axis(&cs, rad, 1, false, true, mlx.mlx_optional_dtype.none(), s));
         defer _ = mlx.mlx_array_free(cs);
         break :blk try mulS(cs, 2.0 * std.math.pi * @as(f32, @floatFromInt(upsample)), s);
     };

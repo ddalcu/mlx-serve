@@ -4,6 +4,7 @@
 const std = @import("std");
 const abi = @import("../../abi/media.zig");
 const bill = @import("../../sdk/media/bill.zig");
+const w8a8_bill = @import("../../sdk/blocks/dit/w8a8_bill.zig");
 
 pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .name = "stable_audio3",
@@ -11,6 +12,9 @@ pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .claims = &model_types,
     .gate_models = &.{"stabilityai/stable-audio-3-small"},
 };
+
+pub const modality: abi.Modality = .audio;
+pub const required_file = "t5gemma-b-b-ul2/model.safetensors";
 
 pub const model_types = [_][]const u8{"stable_audio3"};
 
@@ -56,10 +60,53 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     out.* = .{ .routes = .{ .sound = true } };
 }
 
-/// Everything stays resident and nothing converts: the safetensors at the root and one folder down.
+/// The DiT linears `--w8a8` converts, under `model.model.transformer.layers.N.` (the engine's `Lin` order).
+pub const w8a8_linears = [_][]const u8{ "self_attn.to_qkv", "self_attn.to_out", "cross_attn.to_q", "cross_attn.to_out", "ff.ff.0.proj", "ff.ff.2" };
+const dit_layers = "model.model.transformer.layers.";
+const dit_shard = "model.safetensors";
+
+fn isConverted(key: []const u8) bool {
+    if (!std.mem.startsWith(u8, key, dit_layers)) return false;
+    var rest = key[dit_layers.len..];
+    const digits = std.mem.indexOfNone(u8, rest, "0123456789") orelse return false;
+    if (digits == 0 or rest[digits] != '.') return false;
+    rest = rest[digits + 1 ..];
+    inline for (w8a8_linears) |lin| if (std.mem.eql(u8, rest, lin ++ ".weight")) return true;
+    return false;
+}
+
+/// Bytes `--w8a8` takes off a shard (its JSON `header`): a converted linear [n, k] is int8 plus one f32 scale per row.
+pub fn w8a8Saving(a: std.mem.Allocator, header: []const u8) u64 {
+    const h = std.json.parseFromSliceLeaky(std.json.Value, a, header, .{}) catch return 0;
+    if (h != .object) return 0;
+    var saved: u64 = 0;
+    var it = h.object.iterator();
+    while (it.next()) |e| {
+        if (!isConverted(e.key_ptr.*) or e.value_ptr.* != .object) continue;
+        const o = e.value_ptr.object;
+        const dt = o.get("dtype") orelse continue;
+        const sh = o.get("shape") orelse continue;
+        if (dt != .string or sh != .array or sh.array.items.len != 2) continue;
+        const width: u64 = if (std.mem.eql(u8, dt.string, "F32")) 4 else if (std.mem.eql(u8, dt.string, "BF16") or std.mem.eql(u8, dt.string, "F16")) 2 else continue;
+        if (sh.array.items[0] != .integer or sh.array.items[1] != .integer) continue;
+        const n: u64 = @intCast(sh.array.items[0].integer);
+        const k: u64 = @intCast(sh.array.items[1].integer);
+        if (!w8a8_bill.shapeEligible(@intCast(k), @intCast(n))) continue;
+        saved += n * k * width - (n * k + 4 * n);
+    }
+    return saved;
+}
+
+/// The safetensors at the root and one folder down, the DiT's linears at their int8 copies under `--w8a8`.
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
-    _ = m;
-    return bill.safetensorsIn(dir, "");
+    const sum = bill.safetensorsIn(dir, "");
+    if (!m.w8a8) return sum;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const hdr = arena.allocator().alloc(u8, 16 << 20) catch return sum;
+    var len: usize = 0;
+    if (!dir.safetensors_header(dir.ctx, .of(dit_shard), hdr.ptr, hdr.len, &len).isOk()) return sum;
+    return sum -| w8a8Saving(arena.allocator(), hdr[0..len]);
 }
 
 /// A request holds no more than the load's working set.
@@ -186,14 +233,29 @@ test "stable_audio3 body: defaults, real JSON numbers, and every bad field refus
     const n = Body.parse(a, "{\"prompt\":\"r\",\"duration_seconds\":1.5e1,\"steps\":8.0,\"seed\":7}").ok;
     try testing.expect(n.seconds == 15 and n.steps == 8 and n.seed == 7);
     const cases = [_][2][]const u8{
-        .{ "{}", "missing 'prompt'" },                               .{ "not json", "missing 'prompt'" },
-        .{ "{\"prompt\":", "missing 'prompt'" },                     .{ "{\"prompt\":\"r\",}", "JSON" },                                 .{ "{\"prompt\":\"\"}", "empty 'prompt'" },
-        .{ "{\"prompt\":\"r\",\"duration_seconds\":0}", "duration_seconds" }, .{ "{\"prompt\":\"r\",\"duration_seconds\":\"10\"}", "duration_seconds" },
-        .{ "{\"prompt\":\"r\",\"steps\":51}", "steps" },               .{ "{\"prompt\":\"r\",\"steps\":4.9}", "steps" },
-        .{ "{\"prompt\":\"r\",\"seed\":-1}", "seed" },
+        .{ "{}", "missing 'prompt'" },                                             .{ "not json", "missing 'prompt'" },
+        .{ "{\"prompt\":", "missing 'prompt'" },                                   .{ "{\"prompt\":\"r\",}", "JSON" },
+        .{ "{\"prompt\":\"\"}", "empty 'prompt'" },                                .{ "{\"prompt\":\"r\",\"duration_seconds\":0}", "duration_seconds" },
+        .{ "{\"prompt\":\"r\",\"duration_seconds\":\"10\"}", "duration_seconds" }, .{ "{\"prompt\":\"r\",\"steps\":51}", "steps" },
+        .{ "{\"prompt\":\"r\",\"steps\":4.9}", "steps" },                          .{ "{\"prompt\":\"r\",\"seed\":-1}", "seed" },
     };
     for (cases) |c| {
         const v = Body.parse(a, c[0]).bad;
         try testing.expect(v.code == .unsupported and std.mem.indexOf(u8, v.why.slice(), c[1]) != null);
     }
+}
+
+test "stable_audio3 bill: --w8a8 takes the converted DiT linears from f32 to int8 plus a scale per row, nothing else" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const hdr =
+        \\{"model.model.transformer.layers.3.self_attn.to_qkv.weight":{"dtype":"F32","shape":[3072,1024],"data_offsets":[0,1]},
+        \\"model.model.transformer.layers.12.ff.ff.2.weight":{"dtype":"BF16","shape":[1024,4096],"data_offsets":[0,1]},
+        \\"model.model.transformer.layers.3.cross_attn.to_kv.weight":{"dtype":"F32","shape":[2048,1024],"data_offsets":[0,1]},
+        \\"model.model.transformer.layers.3.ff.ff.0.proj.bias":{"dtype":"F32","shape":[8192],"data_offsets":[0,1]},
+        \\"model.model.transformer.layers.3.cross_attn.to_q.weight":{"dtype":"F32","shape":[1000,1024],"data_offsets":[0,1]},
+        \\"pretransform.model.decoder.layers.3.transformers.0.self_attn.to_qkv.weight":{"dtype":"F32","shape":[3840,768],"data_offsets":[0,1]}}
+    ;
+    const want = (3072 * 1024 * 4 - (3072 * 1024 + 4 * 3072)) + (1024 * 4096 * 2 - (1024 * 4096 + 4 * 1024));
+    try testing.expectEqual(@as(u64, want), w8a8Saving(arena.allocator(), hdr));
 }

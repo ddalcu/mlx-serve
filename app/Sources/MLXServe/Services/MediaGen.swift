@@ -159,6 +159,7 @@ enum FluxVariant: String, Hashable, Codable {
                           // real CFG (guidance_scale + negative prompt) over 30-50 steps instead
                           // of the 4-step guidance-baked-in distilled schedule.
     case krea2Turbo       // Krea-2-Turbo single-stream MMDiT — served by the krea image backend
+    case krea2Raw         // Krea 2 Raw — Turbo's undistilled base, same backend: real CFG over ~52 steps
     case mageFlowTurbo    // Microsoft Mage-Flow-Turbo double-stream flow DiT — served by the mage_flow backend
     case mageFlowEditTurbo // Microsoft Mage-Flow-Edit-Turbo — same arch, edit-trained; multi-reference in-context editor
     case qwenImage21      // Qwen-Image-2.1 block-causal DiT — served by the qwen_image backend; undistilled (40 steps, optional real CFG)
@@ -340,6 +341,30 @@ struct ImageModelPreset: Identifiable, Hashable {
         ],
         defaultQuality: .good,
         description: "A larger, high-fidelity image model tuned for photorealistic results in just a few steps — best when quality matters more than download size."
+    )
+
+    /// Krea 2 Raw — the undistilled base Turbo was distilled from, on the same backend
+    /// (config `krea2_raw`): real classifier-free guidance (`supportsGuidance`, the
+    /// server's 4.5 = Krea's own cfg 3.5) over Krea's 52 steps. No mlx-serve pack is
+    /// published, so it is not in `all`: a Raw pack on disk rides it as a custom model.
+    static let krea2Raw = ImageModelPreset(
+        id: "krea/krea-2-raw",
+        name: "Krea 2 Raw (~36 GB)",
+        variant: .krea2Raw,
+        configName: "krea2_raw",
+        repo: "krea/Krea-2-Raw",
+        approxDownloadGB: 36,
+        approxRAMGB: 40,
+        resolutions: kreaResolutions,
+        defaultResolution: kreaResolutions[0],
+        qualityProfiles: [
+            .fast:         .init(steps: 28),
+            .good:         .init(steps: 52),
+            .quality:      .init(steps: 64),
+            .superQuality: .init(steps: 80),
+        ],
+        defaultQuality: .good,
+        description: "Krea 2's undistilled base — more varied than Turbo, with real guidance and negative prompts, at many more steps."
     )
 
     /// Mage-Flow is genuinely native-resolution: the model card claims 512-2048
@@ -2537,6 +2562,9 @@ struct ImageGenRequest {
     /// What to steer AWAY from — only meaningful alongside `guidanceScale`
     /// != 1.0. Empty = the server's own unconditioning (empty-string prompt).
     var negativePrompt: String = ""
+    /// Per-step latent previews (`preview`). Off by default so clients that never
+    /// opt in pay no per-step x0 solve or host copy.
+    var livePreview: Bool = false
 }
 
 extension ImageModelPreset {
@@ -2546,7 +2574,7 @@ extension ImageModelPreset {
     /// gen.zig `condWeightCount` == 0, so the rebalance UI hides).
     var condWeightCount: Int {
         switch variant {
-        case .krea2Turbo: return 12
+        case .krea2Turbo, .krea2Raw: return 12
         case .mageFlowTurbo, .mageFlowEditTurbo, .qwenImage21, .qwenImage21Turbo, .mossImage, .minimaxH3Image, .mingImage: return 0
         default: return 3
         }
@@ -2559,7 +2587,7 @@ extension ImageModelPreset {
         switch variant {
         // `clampKreaDim` — VAE ×8 + DiT patch ×2. Mage-Flow is native-resolution
         // with a ×16 VAE downsample and shares the same clamp server-side.
-        case .krea2Turbo, .mageFlowTurbo, .mageFlowEditTurbo, .qwenImage21, .qwenImage21Turbo, .mossImage:
+        case .krea2Turbo, .krea2Raw, .mageFlowTurbo, .mageFlowEditTurbo, .qwenImage21, .qwenImage21Turbo, .mossImage:
             return ResolutionGrid(alignment: 16, minDim: 256, maxDim: 2048)
         // `clampFluxDim` — klein's /32 crop granularity, 1536 covering the
         // widest preset edge.
@@ -2583,7 +2611,7 @@ extension ImageModelPreset {
         case .flux2Klein4B, .flux2Klein9B, .flux2Klein9BBase, .mageFlowEditTurbo, .qwenImage21, .qwenImage21Turbo,
              .minimaxH3Image, .mingImage:
             return true
-        case .krea2Turbo, .mageFlowTurbo, .mossImage:
+        case .krea2Turbo, .krea2Raw, .mageFlowTurbo, .mossImage:
             return false
         }
     }
@@ -2608,12 +2636,18 @@ extension ImageModelPreset {
     /// Qwen-Image-2.1 is undistilled too: 1.0 (its recommended default) runs
     /// one forward per step, anything else two.
     var supportsGuidance: Bool {
-        variant == .flux2Klein9BBase || variant == .qwenImage21 || variant == .mossImage
+        variant == .flux2Klein9BBase || variant == .qwenImage21 || variant == .mossImage || variant == .krea2Raw
     }
 
     /// The server's `guidance_scale` when the request omits it
-    /// (`gen.ImageEngine.defaultGuidance`): MOSS-Image's authors run CFG 3.
-    var defaultGuidance: Double { variant == .mossImage ? 3.0 : 1.0 }
+    /// (`gen.ImageEngine.defaultGuidance`): MOSS-Image's authors run CFG 3, Krea 2 Raw Krea's cfg 3.5 (4.5 here).
+    var defaultGuidance: Double {
+        switch variant {
+        case .mossImage: return 3.0
+        case .krea2Raw: return 4.5
+        default: return 1.0
+        }
+    }
 
     /// The negative tags MOSS-Image's guide recommends; the pane pre-fills them
     /// and chat generations send them.
@@ -2659,8 +2693,19 @@ extension ImageModelPreset {
     /// `steps` field would be a control that does nothing.
     var stepsSetByCheckpoint: Bool { variant == .qwenImage21Turbo || variant == .minimaxH3Image }
 
+    /// The Steps control's top: Krea 2 Raw's own tiers run past 50 (the server takes up to 100).
+    var maxSteps: Int { variant == .krea2Raw ? 100 : 50 }
+
     /// An edit is sized from the picture (Ming-Image: its aspect at about 1 MP); the server refuses a `size`.
     var editSizedBySource: Bool { variant == .mingImage }
+
+    /// Per-step Latent2RGB previews during sampling (all families except Mage-Flow).
+    var supportsLivePreview: Bool {
+        switch variant {
+        case .mageFlowTurbo, .mageFlowEditTurbo: return false
+        default: return true
+        }
+    }
 
     /// The fixed step count for a distilled preset (its `.good` profile).
     var fixedSteps: Int { settings(.good).steps }

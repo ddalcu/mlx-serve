@@ -3,11 +3,13 @@
 const std = @import("std");
 const registry = @import("../../../host/registry/registry.zig");
 const distributed = @import("../cluster/distributed.zig");
+const pack_identity = @import("../cache/pack_identity.zig");
 const LoadedModel = registry.LoadedModel;
 
 /// Frees the entry's MLX objects (MTP head, drafters, vision tower, transformer, weights, prefix cache), in
 /// dependency order. Null fields are skipped.
 pub fn freeMlx(self: *LoadedModel) void {
+    pack_identity.drop(&self.pack_identity);
     // Cache snapshots call into their plugin binding, which the transformer owns.
     if (self.prefix_cache) |hc| {
         hc.deinit();
@@ -59,12 +61,11 @@ pub fn freeMlx(self: *LoadedModel) void {
     }
 }
 
-/// Free only the mlx-allocating state (weights/transformer/vision/
-/// drafter/prefix_cache), leaving CPU-only fields (config/tokenizer/
-/// chat_config) AND the discovery stub (id/path/bytes_on_disk) intact.
-/// Used by eviction so the registry keeps the entry around as
-/// `.unloaded` for later listing/reload, AND by `Scheduler.deinit` so
-/// mlx frees happen on the inference thread.
+/// Free MLX-allocating state (weights/transformer/vision/drafter/prefix_cache)
+/// plus tokenizer-dependent CPU state (tokenizer/token_bytes/tokenize_cache),
+/// leaving listing metadata (config/chat_config) and the discovery stub intact.
+/// Used by eviction so the registry keeps the entry around as `.unloaded` for
+/// later listing/reload, and by `Scheduler.deinit`.
 pub fn unloadResident(self: *LoadedModel) void {
     // A Thunderbolt pair's model unloads on both Macs; its next load plans again.
     if (distributed.serves(self.path)) distributed.release();
@@ -75,6 +76,7 @@ pub fn unloadResident(self: *LoadedModel) void {
     }
     self.gen_busy = false;
     freeMlx(self);
+    self.releaseTokenizerState();
     if (self.drafter_path.len > 0) {
         self.allocator.free(self.drafter_path);
         self.drafter_path = "";
@@ -83,12 +85,4 @@ pub fn unloadResident(self: *LoadedModel) void {
     if (self.bytes_resident > 0) registry.generations().last_unload.record(registry.monotonicMs(), self.bytes_resident);
     self.bytes_resident = 0;
     self.bytes_live = 0;
-    // The prefill-chunk pin was resolved from LIVE memory at load, so it
-    // can be stale-narrow (pinned while a since-evicted model was
-    // resident). Widening a RESIDENT model's pin would let a prefill run
-    // wider than a bill the guard already issued, so the re-resolve rides
-    // the reload: clear it here and the next load's `server.pinPrefillChunk`
-    // re-pins from then-current memory. `pinned_context` stays — clients
-    // budget against it for the whole session.
-    if (self.config) |c| c.pinned_prefill_chunk = 0;
 }

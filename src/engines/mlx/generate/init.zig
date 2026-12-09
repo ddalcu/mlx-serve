@@ -37,7 +37,7 @@ const decodeShareCapped = @import("prefill_chunk.zig").decodeShareCapped;
 const dsparkArmFor = @import("../spec/dspark.zig").dsparkArmFor;
 const dsparkEnabled = @import("../spec/dspark.zig").dsparkEnabled;
 const dsparkPolicy = @import("../spec/dspark.zig").dsparkPolicy;
-const effectiveMtpHistoryWindow = @import("prefill_chunk.zig").effectiveMtpHistoryWindow;
+const effectiveMtpHistoryWindowFor = @import("prefill_chunk.zig").effectiveMtpHistoryWindowFor;
 const effectivePrefillChunk = @import("prefill_chunk.zig").effectivePrefillChunk;
 const effectiveSsmCheckpointStride = @import("prefill_chunk.zig").effectiveSsmCheckpointStride;
 const firstTokenLogprobs = @import("../sampling/logprobs.zig").firstTokenLogprobs;
@@ -64,10 +64,22 @@ const fileCheckpoint = @import("../ssm/checkpoint.zig").fileCheckpoint;
 const CheckpointSink = @import("../kv/cache_ops.zig").CheckpointSink;
 const intree = @import("../plugin/intree.zig");
 const plugin_driver = @import("../plugin/driver.zig");
+const plugin_settle = @import("../plugin/settle.zig");
 
 /// The most rows a spec round's verify writes past its last accepted token: an MTP chain at its deepest, or a DFlash
 /// block.
 pub const verify_rows_max: usize = @max(mtp_group_planner.MAX_DEPTH + 1, dflash_policy.MAX_ROWS);
+
+/// The ONE home of per-request fields that are identical for every
+/// spec-dispatch arm: each arm builds its own `Generator` literal and returns
+/// through here, so a new field rides every arm or none — the recall lane
+/// once landed in one of five, silently disabling the feature for every
+/// served request while the suite stayed green.
+fn finishGen(gen: Generator, options: InitOptions) Generator {
+    var g = gen;
+    g.recall_loopback = options.recall_loopback;
+    return g;
+}
 
 pub fn initWithOptions(
     io: std.Io,
@@ -86,6 +98,8 @@ pub fn initWithOptions(
     // stochastic-verify filters, batched decode via `gen.sampling`)
     // inherits the model's mask without per-site wiring.
     var sampling = sampling_in;
+    const answer_temperature = sampling_in.temperature;
+    sampling.temperature = SamplingParams.phaseTemperature(answer_temperature, sampling.thinking_temperature, sampling.think_bound);
     sampling.suppress_mask = if (sampling_in.suppress_cjk)
         xfm.suppress_mask_cjk orelse return error.SuppressCjkUnavailable
     else
@@ -96,7 +110,8 @@ pub fn initWithOptions(
     sampling.position_base = pickLookupPromptSource(prompt_ids, options_in.lookup_prompt).len;
     // Spec drafts and verify rows share the serial sampler's keys, so an
     // unseeded sampled request gets its own random seed.
-    if (sampling.keyed and sampling.seed == null and sampling.temperature > 0.01) {
+    const think_stochastic = sampling.think_bound != null and (sampling.thinking_temperature orelse 0) > 0.01;
+    if (sampling.keyed and sampling.seed == null and (sampling.temperature > 0.01 or answer_temperature > 0.01 or think_stochastic)) {
         var prng = std.Random.DefaultPrng.init(@truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).toNanoseconds())) ^ @intFromPtr(xfm)));
         sampling.seed = prng.random().int(u64);
     }
@@ -112,6 +127,7 @@ pub fn initWithOptions(
     var options = options_in;
     var dspark_active = false;
     var dspark_stochastic = false;
+    var dspark_typical: ?mtp_acceptance.Typical = null;
     if ((intree.dsv4(xfm) != null or intree.dsv41(xfm) != null or plugin_driver.nativeDrafter(xfm) != null) and (options.pld_enabled or options.drafter_enabled or options.mtp_enabled or options.dflash_enabled)) {
         // DSpark lift: dsv4's OWN draft mode (block-parallel stages +
         // snapshot rollback inside deepseek_v4.zig) may engage when the
@@ -130,13 +146,28 @@ pub fn initWithOptions(
         // A plugin whose drafter cannot hand the verify back accepts greedily: a sampled request runs serial.
         const arm = if (!options.mtp_enabled or xfm.config.mtp_override == false)
             DsparkArm.off
-        else if (native and !plugin_driver.nativeSplit(xfm) and dsparkArmFor(sampling, options.logprobs_n) == .stochastic)
+        else if (native and !plugin_driver.nativeSplit(xfm) and dsparkArmFor(sampling_in, options.logprobs_n) == .stochastic)
             DsparkArm.off
         else
-            dsparkArmFor(sampling, options.logprobs_n);
+            dsparkArmFor(sampling_in, options.logprobs_n);
         if (xfm.dsparkStages() > 0 and !dspark_env_off and arm != .off) {
             dspark_active = true;
             dspark_stochastic = arm == .stochastic;
+            // A sampled request whose acceptance nothing set (exact, no model setting, no process flag) takes its
+            // served drafter's default typical pair, which a plugin offers only under a lossy setting of its own.
+            if (dspark_stochastic and std.meta.activeTag(options.mtp_acceptance) == .exact and xfm.config.mtp_acceptance_override == null and
+                std.meta.activeTag(generate_mod.mtp_acceptance_default) == .exact)
+                if (plugin_driver.nativeDefaultTypical(xfm)) |t| {
+                    options.mtp_acceptance = .{ .typical = t };
+                };
+            // The sampled arm takes the request's acceptance mode: typical (LOSSY) where it asks for it, else exact.
+            if (dspark_stochastic) switch (options.mtp_acceptance) {
+                .typical => |cfg| {
+                    dspark_typical = cfg;
+                    log.info("  [dspark-accept] typical delta={d:.3} eps={d:.3} NOT distribution-exact (copied drafts exact)\n", .{ cfg.delta, cfg.eps });
+                },
+                .exact, .tokenv3 => {},
+            };
             if (dspark_stochastic) {
                 log.info("  spec=dspark (stochastic; {s} native draft stages, block={d})\n", .{ xfm.config.model_type, ds_block });
             } else {
@@ -160,6 +191,9 @@ pub fn initWithOptions(
     // `&ctx` to every forward call below; the cache/moe/ssm fields
     // mutate in-place through their pointers.
     var ctx: ForwardCtx = options.ctx orelse xfm.defaultCtx();
+    // Release only a plugin slot this call allocated; caller-owned module slots stay alive for cancelled-prefill commit.
+    const caller_plugin_slot = ctx.plugin_slot;
+    errdefer if (ctx.plugin_slot != caller_plugin_slot) plugin_settle.release(xfm, &ctx);
     // Only an echo of prompt logprobs reads a prompt forward's logits before its last row.
     ctx.last_row_logits = options.prompt_logprobs == null;
     // What plugins read as `Forward.prefill`: the chunk loop and the final-token span are prompt forwards, the decode
@@ -187,7 +221,7 @@ pub fn initWithOptions(
     errdefer allocator.free(prompt_owned);
     // A native drafter's state continues the finished slot whose sequence this prompt repeats furthest
     // (`SamplingParams.repeats`: not for a request that must answer the same twice).
-    if (!sampling.repeats()) if (plugin_driver.adoptFor(xfm, prompt_owned)) |a| {
+    if (!sampling.repeats()) if (plugin_driver.adoptRetainedFor(xfm, prompt_owned)) |a| {
         ctx.adopt_slot = a.slot;
         ctx.adopt_len = a.len;
     };
@@ -214,15 +248,18 @@ pub fn initWithOptions(
     // start at ssm_checkpoint_pos_offset, so the final KV length is that
     // offset plus everything we're about to forward.
     const total_ctx_for_chunk = options.ssm_checkpoint_pos_offset + prompt_ids.len;
-    const PREFILL_CHUNK: usize = decodeShareCapped(xfm.config.cappedPrefillChunk(effectivePrefillChunk(
-        xfm.config.prefillScoreHeadDim(),
-        xfm.config.num_attention_heads,
-        total_ctx_for_chunk,
-        xfm.config.has_sliding_window,
-        xfm.config.isMoe(),
-        xfm.config.longCtxGated(),
-        options.pinned_prefill_chunk,
-    )), options.decode_share_width_cap);
+    // A model that sizes its own prompt passes cuts the chunk loop's rows (the prompt less its logits row) at the width the
+    // request was admitted at (`ModelTable.passes`).
+    const PREFILL_CHUNK: usize = xfm.config.passPrefillChunk(decodeShareCapped(options.pinned_prefill_chunk, options.decode_share_width_cap), prompt_ids.len -| 1) orelse
+        decodeShareCapped(xfm.config.cappedPrefillChunk(effectivePrefillChunk(
+            xfm.config.prefillScoreHeadDim(),
+            xfm.config.num_attention_heads,
+            total_ctx_for_chunk,
+            xfm.config.has_sliding_window,
+            xfm.config.isMoe(),
+            xfm.config.longCtxGated(),
+            options.pinned_prefill_chunk,
+        )), options.decode_share_width_cap);
     // Phase-level prefill instrumentation. Enabled at debug level OR via
     // diag prefill-trace (which forces the trace line at info).
     // Phase 0 of plan 04 — gives us a decomposed view of where cold prefill
@@ -292,12 +329,12 @@ pub fn initWithOptions(
     const AcceptRoute = struct {
         graph: MtpGraphFn,
         prefix: mtp_acceptance.PrefixFn,
-        param: f32,
+        param: mtp_acceptance.Param,
     };
     const accept_route: AcceptRoute = switch (options.mtp_acceptance) {
-        .exact => .{ .graph = mtpBatchedExactGraph, .prefix = mtp_acceptance.exactPrefix, .param = 0 },
-        .typical => |cfg| .{ .graph = mtpBatchedTypicalGraph, .prefix = mtp_acceptance.typicalPrefix, .param = cfg.delta },
-        .tokenv3 => |alpha| .{ .graph = mtpBatchedTokenV3Graph, .prefix = mtp_acceptance.tokenV3Prefix, .param = alpha },
+        .exact => .{ .graph = mtpBatchedExactGraph, .prefix = mtp_acceptance.exactPrefix, .param = mtp_acceptance.param(options.mtp_acceptance) },
+        .typical => .{ .graph = mtpBatchedTypicalGraph, .prefix = mtp_acceptance.typicalPrefix, .param = mtp_acceptance.param(options.mtp_acceptance) },
+        .tokenv3 => .{ .graph = mtpBatchedTokenV3Graph, .prefix = mtp_acceptance.tokenV3Prefix, .param = mtp_acceptance.param(options.mtp_acceptance) },
     };
     if (mtp_active and std.meta.activeTag(options.mtp_acceptance) != .exact) {
         switch (options.mtp_acceptance) {
@@ -356,6 +393,11 @@ pub fn initWithOptions(
     // ssmSnapshotBackoff), and the final forward covers the held-back
     // tail + the last token in the same weight sweep.
     var final_start: usize = if (xfm.prefillsWholePrompt()) 0 else prompt_ids.len - 1;
+    // A `Caps.folds_prompt_tail` model forwards the loop's last chunk with the final span, and files the backoff
+    // checkpoint from inside that forward.
+    const fold_tail = xfm.foldsPromptTail();
+    // Where the folded loop stopped (the loop's end); 0 = not folded.
+    var folded_at: usize = 0;
     // Chunked vision prefill (issue #197): placeholder rows consumed by
     // completed chunks, fed to ctx.vision_splice_offset per forward
     // (chunk loop AND final-span forward).
@@ -391,7 +433,7 @@ pub fn initWithOptions(
         // Last-window MTP history: chunks entirely before the window skip
         // the full-hidden capture AND the head forward (see
         // mtp.SUGGESTED_HISTORY_WINDOW). 0 = capture every chunk.
-        const mtp_hist_window = effectiveMtpHistoryWindow(prefix_len, generate_mod.mtp_history_window_override);
+        const mtp_hist_window = effectiveMtpHistoryWindowFor(prefix_len, generate_mod.mtp_history_window_override, xfm.config.indexer_budget > 0);
 
         // Reserve the whole request's cache capacity before the first chunk writes: a grow
         // is not in place, so a long prefill's peak carried a second copy of everything so
@@ -412,6 +454,11 @@ pub fn initWithOptions(
             if (xfm.qwen4Trunk()) |t| if (t.qwen4_mtp) |*m| &m.entry else null else null,
             @intCast(reserved_tokens),
         );
+
+        // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
+        if (options.prefill_rows) |group| if (options.write_through_hook == null and
+            (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
+            try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null);
 
         var pos: usize = 0;
         if (options.prefill_expected) |e| e.store(@intCast(loop_end), .monotonic);
@@ -459,6 +506,10 @@ pub fn initWithOptions(
             // (pos + offset), so the saved snapshot list is correct for
             // the full prompt, not the truncated tail.
             const end = nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid);
+            if (fold_tail and end == loop_end) {
+                folded_at = loop_end;
+                break;
+            }
             if (has_vision) ctx.vision_splice_offset = vision_rows_consumed;
             const chunk_len: c_int = @intCast(end - pos);
             const chunk_shape = [_]c_int{ 1, chunk_len };
@@ -470,15 +521,25 @@ pub fn initWithOptions(
             const mtp_capture = mtp_active and chunkNeedsMtpHistory(pos, end, prefix_len, mtp_hist_window);
             var chunk_hidden_all = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(chunk_hidden_all);
-            if (dflash_active) {
+            // Sliding-only DFlash drafters (every layer is sliding_attention with window W) never attend
+            // context earlier than `prefix_len - W`: skip layer capture and appendContext before the window.
+            const dflash_win_start: usize = if (dflash_active) blk_dw: {
+                const dcfg = &options.dflash.?.config;
+                if (dcfg.sliding_window == 0 or options.dflash.?.lilicorr != null) break :blk_dw 0;
+                for (dcfg.layer_types) |lt| if (lt != .sliding_attention) break :blk_dw 0;
+                const keep: usize = @as(usize, dcfg.sliding_window);
+                break :blk_dw if (prefix_len > keep) prefix_len - keep else 0;
+            } else 0;
+            const dflash_capture = dflash_active and (dflash_ctx.?.cache.step > 0 or end > dflash_win_start);
+            if (dflash_capture) {
                 for (dfl_out_buf) |*a| a.* = mlx.mlx_array_new();
                 ctx.capture_layers = &dfl_cl;
             }
-            errdefer if (dflash_active) {
+            errdefer if (dflash_capture) {
                 for (dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
             };
             errdefer ctx.no_logits = false;
-            ctx.no_logits = options.prompt_logprobs == null and !mtp_capture and !dflash_active and end < loop_end;
+            ctx.no_logits = options.prompt_logprobs == null and !mtp_capture and end < loop_end;
             const chunk_logits = if (mtp_capture) blk: {
                 var last_unused = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(last_unused);
@@ -490,13 +551,29 @@ pub fn initWithOptions(
                 return err;
             };
             _ = mlx.mlx_array_free(chunk_logits);
-            if (dflash_active) {
+            if (dflash_capture) {
                 ctx.capture_layers = null;
-                try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + pos);
+                if (dflash_ctx.?.cache.step == 0 and pos < dflash_win_start) {
+                    const skip: c_int = @intCast(dflash_win_start - pos);
+                    const clen: c_int = @intCast(end - pos);
+                    for (dfl_out_buf) |*a| {
+                        const sh = mlx.getShape(a.*);
+                        var sl = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_slice(&sl, a.*, &.{ 0, skip, 0 }, 3, &.{ sh[0], clen, sh[2] }, 3, &.{ 1, 1, 1 }, 3, xfm.s));
+                        _ = mlx.mlx_array_free(a.*);
+                        a.* = sl;
+                    }
+                    dflash_ctx.?.base_pos = ssm_cp_offset + dflash_win_start;
+                    try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + dflash_win_start);
+                } else {
+                    try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + pos);
+                }
                 for (dfl_out_buf) |*a| {
                     _ = mlx.mlx_array_free(a.*);
                     a.* = .{ .ctx = null };
                 }
+            } else if (dflash_active) {
+                dflash_ctx.?.base_pos = ssm_cp_offset + end;
             }
             if (trace_enabled) chunked_ns += prefill_sw.read() - chunk_start_ns;
 
@@ -581,7 +658,7 @@ pub fn initWithOptions(
             // already-resident state.
             const abs_end_for_cp2 = end + ssm_cp_offset;
             if (want_ssm_cp and ssmCapturePos(ssm_cp_stride, abs_end_for_cp2, dense_low_grid)) {
-                const cp = try captureSsmCheckpoint(allocator, ctx.ssm_entries.?, abs_end_for_cp2, xfm.s);
+                const cp = try snapshotAt(allocator, &ctx, abs_end_for_cp2, xfm.s);
                 fileCheckpoint(allocator, &ssm_checkpoints, cp, options.ssm_checkpoint_max, cp_thin, options.ssm_low_anchors) catch |e| {
                     var doomed = cp;
                     doomed.deinit(allocator);
@@ -651,6 +728,7 @@ pub fn initWithOptions(
             }
         }
         try mlx.checkError();
+        if (folded_at > 0) final_start = pos;
         // One line per request when the width moved.
         if (adapt_state.transitions > 0) {
             log.info("[prefill] adaptive: {d} chunks, width {d}..{d}, {d} change(s)\n", .{
@@ -672,7 +750,7 @@ pub fn initWithOptions(
         // With it, the cache restores to position 749 (~99% of the
         // prompt) and only the last token + new tail re-forwards.
         // Skipped on `prompt_ids.len == 1` (no prefill chunks ran).
-        if (want_ssm_cp and loop_end > 0) {
+        if (want_ssm_cp and loop_end > 0 and folded_at == 0) {
             // The snapshot sits at the chunk loop's end — snapshot_backoff
             // tokens BEFORE the prompt end, where the next turn's prefix
             // match can actually reach it (the template's generation
@@ -690,7 +768,7 @@ pub fn initWithOptions(
                 // may have been a stride-aligned one (already evaluated)
                 // or a partial tail (also evaluated). The snapshot is a
                 // cheap refcount-share.
-                const cp = try captureSsmCheckpoint(allocator, ctx.ssm_entries.?, final_abs, xfm.s);
+                const cp = try snapshotAt(allocator, &ctx, final_abs, xfm.s);
                 fileCheckpoint(allocator, &ssm_checkpoints, cp, options.ssm_checkpoint_max, cp_thin, options.ssm_low_anchors) catch |e| {
                     var doomed = cp;
                     doomed.deinit(allocator);
@@ -760,7 +838,7 @@ pub fn initWithOptions(
         for (dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
     };
     // A whole-prompt prefill chunks inside this one forward, so the model reports its own progress.
-    if (final_start == 0 and tail_len > 1) {
+    if (final_start == 0 and tail_len > 1 and folded_at == 0) {
         if (options.prefill_expected) |e| e.store(@intCast(tail_len), .monotonic);
         ctx.prefill_progress = options.prefill_progress;
     }
@@ -771,7 +849,27 @@ pub fn initWithOptions(
     defer if (whole_plan) |*wp| wp.deinit(allocator);
     var prompt_cps: PromptCheckpoints = undefined;
     var prompt_cp_sink: CheckpointSink = undefined;
-    if (final_start == 0 and tail_len > 1) {
+    // A folded tail's forward ends a span at the loop's end and files the backoff checkpoint there.
+    var fold_spans: [2]u64 = undefined;
+    if (folded_at > 0) {
+        fold_spans = .{ folded_at + ssm_cp_offset, prompt_ids.len + ssm_cp_offset };
+        ctx.prompt_spans = &fold_spans;
+        if (want_ssm_cp) {
+            prompt_cps = .{
+                .allocator = allocator,
+                .list = &ssm_checkpoints,
+                .positions = fold_spans[0..1],
+                .layers = ctx.ssm_entries.?.len,
+                .s = xfm.s,
+                .max = options.ssm_checkpoint_max,
+                .thin = cp_thin,
+                .low_anchors = options.ssm_low_anchors,
+            };
+            prompt_cp_sink = prompt_cps.sink();
+            ctx.ssm_cp_positions = fold_spans[0..1];
+            ctx.cp_sink = &prompt_cp_sink;
+        }
+    } else if (final_start == 0 and tail_len > 1) {
         whole_plan = try wholePromptPlan(allocator, prompt_ids.len, PREFILL_CHUNK, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, options.adaptive_chunk_width, dense_low_grid, .{
             .max = options.ssm_checkpoint_max,
             .thin = cp_thin,
@@ -803,6 +901,10 @@ pub fn initWithOptions(
         has_captured_hidden = true;
         break :blk try xfm.forwardWithCapture(&ctx, last_input, &captured_hidden);
     } else try xfm.forwardWith(&ctx, last_input);
+    if (folded_at > 0 and want_ssm_cp and prompt_cps.next == 0)
+        log.warn("[prefill] {s} filed no checkpoint at {d}: the next turn re-forwards past it\n", .{ xfm.config.model_type, fold_spans[0] });
+    // The progress the chunk loop publishes at its end.
+    if (folded_at > 0) if (options.prefill_progress) |p| p.store(@intCast(folded_at), .monotonic);
     // The plan, the sink and the last-row read are the prompt's: the generator below keeps a copy of `ctx`.
     ctx.prompt_spans = &.{};
     ctx.ssm_cp_positions = &.{};
@@ -822,7 +924,7 @@ pub fn initWithOptions(
     if (tail_mtp_capture) {
         const prefix_len = prompt_ids.len - 1;
         const ends: []const u64 = if (whole_plan) |wp| wp.spans else &.{};
-        const hist_window = effectiveMtpHistoryWindow(prefix_len, generate_mod.mtp_history_window_override);
+        const hist_window = effectiveMtpHistoryWindowFor(prefix_len, generate_mod.mtp_history_window_override, xfm.config.indexer_budget > 0);
         var lo: usize = final_start;
         var k: usize = 0;
         while (lo < prefix_len) : (k += 1) {
@@ -896,7 +998,7 @@ pub fn initWithOptions(
         const total_ns = prefill_sw.read();
         const ms = std.time.ns_per_ms;
         std.debug.print(
-            "  [prefill-trace] tokens={d} chunks={d} chunk_size={d} chunk_widths={d}..{d} chunked={d}ms eval={d}ms last_token={d}ms total={d}ms{s}{s}\n",
+            "  [prefill-trace] tokens={d} chunks={d} chunk_size={d} chunk_widths={d}..{d} chunked={d}ms eval={d}ms last_token={d}ms total={d}ms{s}{s}{s}\n",
             .{
                 prompt_ids.len,
                 n_chunks,
@@ -909,6 +1011,7 @@ pub fn initWithOptions(
                 total_ns / ms,
                 if (need_capture) " [capture-hidden]" else "",
                 if (pld_active) " [pld]" else "",
+                if (folded_at > 0) " [tail-folded]" else "",
             },
         );
     }
@@ -963,6 +1066,7 @@ pub fn initWithOptions(
             .step = 0,
             .max_tokens = max_tokens,
             .sampling = sampling,
+            .answer_temperature = answer_temperature,
             .prompt_tokens = @intCast(prompt_ids.len),
             .completion_tokens = 0,
             .finish_reason = "length",
@@ -979,7 +1083,7 @@ pub fn initWithOptions(
         gen.pending_logits = logits;
         gen.has_pending_logits = true;
         attachCp(&gen, &ssm_checkpoints, &ring_tail, allocator);
-        return gen;
+        return finishGen(gen, options);
     }
 
     if (dspark_active) if (intree.dsv41(xfm)) |m41| {
@@ -999,7 +1103,8 @@ pub fn initWithOptions(
         try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
         _ = mlx.mlx_array_free(sample_lazy);
 
-        const mtp_cost_profile: mtp_mod.MtpCostProfile = if (mtp_active)
+        const mtp_fallback_on = !mtp_active and dflash_active and options.dflash_policy and options.mtp != null and options.dflash.?.lilicorr == null and options.dflash.?.markov == null;
+        const mtp_cost_profile: mtp_mod.MtpCostProfile = if (mtp_active or mtp_fallback_on)
             options.mtp.?.costProfile(xfm, ctx.cache.config)
         else
             .generic;
@@ -1023,6 +1128,7 @@ pub fn initWithOptions(
                 sp.draw = 1; // t1 above was draw 0
                 break :blk sp;
             },
+            .answer_temperature = answer_temperature,
             .prompt_tokens = @intCast(prompt_ids.len),
             .completion_tokens = 0,
             .finish_reason = "length",
@@ -1039,9 +1145,11 @@ pub fn initWithOptions(
             .pld_enabled = pld_active,
             .dspark_enabled = dspark_active,
             .dspark_stochastic = dspark_stochastic,
+            .dspark_typical = dspark_typical,
             // A streamed EXL3 bank verifies the whole block on a greedy request: its verify costs about a plain tick.
-            // A plugin's drafter runs the rounds its load's ladder prices; a load not timed yet decodes plainly.
-            .dspark_pol = if (!dspark_active) null else if (intree.dsv41(xfm)) |dm| dsparkPolicy(xfm.dspark_plain, if (!dspark_stochastic and dm.cfg.dsv41_exl3_bank) std.math.maxInt(u32) else 0) else if (plugin_driver.nativeDrafter(xfm) != null) .{
+            // A plugin's drafter runs the rounds its load's ladder prices; a load not timed yet decodes plainly. One that
+            // drafts every round (`NativeDrafter.every_round`) gets no policy: it runs the drafter's block each round.
+            .dspark_pol = if (!dspark_active) null else if (intree.dsv41(xfm)) |dm| dsparkPolicy(xfm.dspark_plain, if (!dspark_stochastic and dm.cfg.dsv41_exl3_bank) std.math.maxInt(u32) else 0) else if (plugin_driver.nativeDrafter(xfm) != null and !plugin_driver.nativeEveryRound(xfm)) .{
                 .rounds = if (xfm.plugin.?.ladder) |l| .{ .ladder = l, .acc = .{ .prior = if (dspark_stochastic) spec_rounds.Acceptance.SAMPLED else spec_rounds.Acceptance.GREEDY } } else null,
             } else null,
             .drafter = if (drafter_active) options.drafter else null,
@@ -1049,14 +1157,14 @@ pub fn initWithOptions(
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
             .dflash_block_size = dflash_bs,
-            .dflash_pol = if (dflash_active and options.dflash_policy) .{} else null,
+            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
-            .mtp = if (mtp_active) options.mtp else null,
+            .mtp = if (mtp_active or mtp_fallback_on) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,
             .mtp_accept_prefix = accept_route.prefix,
             .mtp_accept_param = accept_route.param,
             .mtp_greedy_tail = options.mtp_greedy_tail,
-            .mtp_serial_accept = mtp_active and xfm.config.rowExactDecode() and std.meta.activeTag(options.mtp_acceptance) == .exact,
+            .mtp_serial_accept = (mtp_active or mtp_fallback_on) and xfm.config.rowExactDecode() and std.meta.activeTag(options.mtp_acceptance) == .exact,
             .mtp_cache = mtp_cache,
             .mtp_position_base = mtp_position_base,
             .mtp_depth = mtp_cap,
@@ -1073,7 +1181,7 @@ pub fn initWithOptions(
         // skipped under PLD / drafter / MTP. The speculative `next*` paths
         // drive every subsequent step with predictable cache offset.
         attachCp(&gen, &ssm_checkpoints, &ring_tail, allocator);
-        return gen;
+        return finishGen(gen, options);
     }
 
     // Phase 2: scheduler-managed slots ask init to sample t1 synchronously
@@ -1096,6 +1204,7 @@ pub fn initWithOptions(
             .step = 0,
             .max_tokens = max_tokens,
             .sampling = sampling,
+            .answer_temperature = answer_temperature,
             .prompt_tokens = @intCast(prompt_ids.len),
             .completion_tokens = 0,
             .finish_reason = "length",
@@ -1114,7 +1223,7 @@ pub fn initWithOptions(
         gen.pending_logits = logits;
         gen.has_pending_logits = true;
         attachCp(&gen, &ssm_checkpoints, &ring_tail, allocator);
-        return gen;
+        return finishGen(gen, options);
     }
     if (options.skip_lazy_preforward) {
         const sample_lazy = sampleTokenLazy(logits, sampling, s);
@@ -1142,6 +1251,7 @@ pub fn initWithOptions(
                 sp.draw = 1; // t1 above was draw 0
                 break :blk sp;
             },
+            .answer_temperature = answer_temperature,
             .prompt_tokens = @intCast(prompt_ids.len),
             .completion_tokens = 0,
             .finish_reason = "length",
@@ -1157,7 +1267,7 @@ pub fn initWithOptions(
             .prompt_ids_alloc = allocator,
         };
         attachCp(&gen, &ssm_checkpoints, &ring_tail, allocator);
-        return gen;
+        return finishGen(gen, options);
     }
 
     // Regular path: sample first token lazily, then build the next forward pass
@@ -1199,6 +1309,7 @@ pub fn initWithOptions(
             sp.draw = 1; // t1 above was draw 0
             break :blk sp;
         },
+        .answer_temperature = answer_temperature,
         .prompt_tokens = @intCast(prompt_ids.len),
         .completion_tokens = 0,
         .finish_reason = "length",
@@ -1218,7 +1329,13 @@ pub fn initWithOptions(
     gen.has_pending_logits = true;
 
     attachCp(&gen, &ssm_checkpoints, &ring_tail, allocator);
-    return gen;
+    return finishGen(gen, options);
+}
+
+/// The SSM snapshot at `pos`: a batched prefill's, taken before its tails ran, else the live state's.
+fn snapshotAt(allocator: std.mem.Allocator, ctx: *ForwardCtx, pos: usize, s: mlx.mlx_stream) !SSMCheckpoint {
+    if (ctx.prefilled) |row| if (row.takeCheckpoint(pos)) |cp| return cp;
+    return captureSsmCheckpoint(allocator, ctx.ssm_entries.?, pos, s);
 }
 
 // ── tests ──

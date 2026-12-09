@@ -361,20 +361,6 @@ cp "$SWIFT_BIN" "$CONTENTS/MacOS/MLXCore"
 # App resources (tray icon etc.)
 cp -R "$SCRIPT_DIR/Sources/MLXServe/Resources/"* "$CONTENTS/Resources/" 2>/dev/null || true
 
-PLUGIN_SRC="$PROJECT_ROOT/lib/opencode2-mlx-serve"
-PLUGIN_DST="$CONTENTS/Resources/opencode2-mlx-serve"
-if [ -d "$PLUGIN_SRC" ]; then
-    mkdir -p "$PLUGIN_DST"
-    for f in LICENSE package.json tui.tsx; do
-        [ -f "$PLUGIN_SRC/$f" ] && cp "$PLUGIN_SRC/$f" "$PLUGIN_DST/"
-    done
-    for f in "$PLUGIN_SRC"/*.ts; do
-        [ -f "$f" ] || continue
-        case "$(basename "$f")" in *.test.ts) continue ;; esac
-        cp "$f" "$PLUGIN_DST/"
-    done
-fi
-
 # The mlx-serve agent skill (AgentSkills.sourceDir); the CLI embeds the same files.
 mkdir -p "$CONTENTS/Resources/agent-skills"
 cp -R "$PROJECT_ROOT/skills/mlx-serve" "$CONTENTS/Resources/agent-skills/"
@@ -388,7 +374,7 @@ cp "$PROJECT_ROOT/src/assets/codex_model_instructions.md" "$CONTENTS/Resources/c
 cp -R "$SWATEX_RESOURCE_BUNDLE" "$CONTENTS/Resources/"
 
 # License + third-party attributions. The bundled mlx-serve binary links
-# Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels, jinja.cpp) whose section 4
+# Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels) whose section 4
 # wants the license text and NOTICE attributions to travel with the binary, not
 # just live in the git repo. Mirrors release.yml.
 cp "$PROJECT_ROOT/LICENSE" "$PROJECT_ROOT/LICENSE-APACHE-2.0" "$PROJECT_ROOT/NOTICE" "$CONTENTS/Resources/"

@@ -19,7 +19,7 @@ pub const table = abi.MediaTable{
     .name = abi.Str.of(plugin.name),
     .claims = config.claims,
     .required_file = abi.Str.of(config.required_file),
-    .modality = .image,
+    .modality = config.modality,
     .caps = &config.caps,
     .bill_load = &config.billLoad,
     .bill_request = &config.billRequest,
@@ -279,4 +279,12 @@ test "moss_image: the tiny pack's pipeline (CFG with a skipped block) is bit-equ
     defer _ = mlx.mlx_array_free(img);
     try mlx.check(mlx.mlx_array_eval(img));
     try golden.expect("moss_image_pipeline", &.{.{ .name = "image", .array = img }});
+}
+
+test "moss_image: live preview emits one JPEG per denoise step when opted in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLivePreview(pack.fx.body);
 }

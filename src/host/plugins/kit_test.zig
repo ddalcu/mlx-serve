@@ -11,6 +11,12 @@ const test_cache = @import("../../sdk/testing/cache_ops.zig");
 const sdk_dylib = @import("../../sdk/dylib.zig");
 const dylib_abi = @import("../../abi/dylib.zig");
 const model_abi = @import("../../abi/plugin.zig");
+const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
+const media_abi = @import("../../abi/media.zig");
+const host_abi = @import("../../abi/host.zig");
+const host_process = @import("../../sdk/host_process.zig");
+const mlx = @import("../../mlx/ffi.zig");
+const Trunk = @import("../../sdk/bases/trunk.zig").Trunk;
 /// In the loader's order (file names sorted).
 const examples = [_][]const u8{ "_example", "_example_engine", "_example_media", "_example_quant" };
 
@@ -186,6 +192,197 @@ fn noFixture(_: *dylib_abi.Fixture) callconv(.c) dylib_abi.Verdict {
     return dylib_abi.Verdict.refuse(.unsupported, "no tiny form");
 }
 
+test "kit examples: a model's fixture load gets a Host table in a test process and under plugin check, as served" {
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const a = inst.arena.allocator();
+    const p = inst.set.plugins.items[0];
+    // The model example behind a load that refuses to run without a table.
+    HostProbe.inner = @ptrCast(@alignCast(p.manifest.table));
+    HostProbe.table = HostProbe.inner.*;
+    HostProbe.table.load = &HostProbe.load;
+    var m = p.manifest.*;
+    m.table = &HostProbe.table;
+    var probe = p;
+    probe.manifest = &m;
+    var f: dylib_abi.Fixture = .{};
+    try testing.expect(m.fixture(&f).isOk());
+    defer m.fixture_free(&f);
+    var pack = try conformance.Loaded.open(testing.io, a, p.name(), &HostProbe.table, try sdk_dylib.filesOf(a, &f));
+    pack.close();
+    try cli.checkPlugin(testing.io, testing.allocator, probe);
+}
+
+/// The model example behind a load that refuses to run without a `Host` table; `seen` is the last load's.
+const HostProbe = struct {
+    var inner: *const model_abi.ModelTable = undefined;
+    var table: model_abi.ModelTable = undefined;
+    var seen: ?*const host_abi.Host = null;
+
+    fn load(ctx: *const model_abi.LoadCtx, out: *model_abi.Verdict) callconv(.c) ?*anyopaque {
+        seen = ctx.host;
+        _ = @import("../../sdk/host.zig").Host.of(ctx.host) catch {
+            out.* = model_abi.Verdict.refuse(.failed, "host probe: no Host table");
+            return null;
+        };
+        return inner.load(ctx, out);
+    }
+};
+
+// Bar: the table the server publishes (`plugin_host_impl.options`, built by `host_process`) answers `format_claimant`
+// where a kit dylib reads it (`host_process.process()`), and a model fixture load that reads its pack's format through
+// it passes conformance and `plugin check`. Red where `host_process.Builtin` leaves `format_claimant` out.
+test "kit examples: plugin check hands a model's fixture load the process's Host table, so a load that reads its pack through format_claimant passes" {
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const a = inst.arena.allocator();
+    const p = inst.set.plugins.items[0];
+    // The model example, its load first asking the host for the format of its pack's block (an outside runner's way).
+    FormatProbe.inner = @ptrCast(@alignCast(p.manifest.table));
+    FormatProbe.table = FormatProbe.inner.*;
+    FormatProbe.table.load = &FormatProbe.load;
+    var m = p.manifest.*;
+    m.table = &FormatProbe.table;
+    var probe = p;
+    probe.manifest = &m;
+    // The server's table published, as `main.zig` publishes it before `plugin check` runs (`processHost`).
+    var published: PublishedHost = .{};
+    published.initWith(@import("../plugin_host_impl.zig").options(testing.allocator, null));
+    defer published.deinit();
+    const h = try host_process.process();
+    try testing.expectEqual(published.b.host(), h);
+    try testing.expect(host_abi.formatClaimantOf(h) != null);
+
+    var f: dylib_abi.Fixture = .{};
+    try testing.expect(m.fixture(&f).isOk());
+    defer m.fixture_free(&f);
+    // A conformance load handed no Host gets the process's table.
+    FormatProbe.seen = null;
+    try conformance.expectSubject(testing.io, a, .{ .name = p.name(), .table = .{ .model = &FormatProbe.table }, .fixture = try sdk_dylib.filesOf(a, &f) });
+    try testing.expectEqual(@as(?*const host_abi.Host, h), FormatProbe.seen);
+    // `plugin check` hands it the process's own table, as a served load gets it.
+    FormatProbe.seen = null;
+    try cli.checkPlugin(testing.io, testing.allocator, probe);
+    try testing.expectEqual(@as(?*const host_abi.Host, h), FormatProbe.seen);
+}
+
+/// The model example behind a load that reads its pack's format through `Host.format_claimant`; `seen` is the last
+/// load's table.
+const FormatProbe = struct {
+    var inner: *const model_abi.ModelTable = undefined;
+    var table: model_abi.ModelTable = undefined;
+    var seen: ?*const host_abi.Host = null;
+
+    fn load(ctx: *const model_abi.LoadCtx, out: *model_abi.Verdict) callconv(.c) ?*anyopaque {
+        seen = ctx.host;
+        const host = ctx.host orelse {
+            out.* = model_abi.Verdict.refuse(.failed, "format probe: no Host table");
+            return null;
+        };
+        const claimant = host_abi.formatClaimantOf(host) orelse {
+            out.* = model_abi.Verdict.refuse(.failed, "format probe: the Host has no format_claimant");
+            return null;
+        };
+        if (claimant(host.ctx, .of("{}"), .of("{}")) == null) {
+            out.* = model_abi.Verdict.refuse(.failed, "format probe: no format for the pack");
+            return null;
+        }
+        return inner.load(ctx, out);
+    }
+};
+
+/// The media example behind a load that refuses to run without a `Host` table; `seen` is the last load's.
+const MediaHostProbe = struct {
+    var inner: *const media_abi.MediaTable = undefined;
+    var table: media_abi.MediaTable = undefined;
+    var seen: ?*const host_abi.Host = null;
+
+    fn load(ctx: *const media_abi.LoadCtx, out: *media_abi.Verdict) callconv(.c) ?*anyopaque {
+        seen = ctx.host;
+        _ = @import("../../sdk/host.zig").Host.of(ctx.host) catch {
+            out.* = media_abi.Verdict.refuse(.failed, "host probe: no Host table");
+            return null;
+        };
+        return inner.load(ctx, out);
+    }
+};
+
+/// A table the test builds, published as the process's until `deinit`.
+const PublishedHost = struct {
+    b: host_process.Builtin = undefined,
+    saved: ?*const host_abi.Host = null,
+
+    fn init(self: *PublishedHost) void {
+        self.initWith(.{ .allocator = testing.allocator });
+    }
+    /// Built from `opts`: the server's (`plugin_host_impl.options`) for what only the server's table answers.
+    fn initWith(self: *PublishedHost, opts: host_process.Options) void {
+        self.b.init(opts);
+        self.saved = host_process.published.get().host;
+        host_process.published.get().host = self.b.host();
+    }
+    fn deinit(self: *PublishedHost) void {
+        host_process.published.get().host = self.saved;
+        self.b.deinit();
+    }
+};
+
+// Bar: a media fixture load in a test host that names no table, and under `plugin check`, gets the process's table.
+test "kit examples: a media fixture load gets the process's Host table in a test process and under plugin check, as served" {
+    // A virtual GPU stops the media suite before its load.
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const a = inst.arena.allocator();
+    const p = inst.set.plugins.items[2];
+    try testing.expectEqualStrings("_example_media", p.name());
+    MediaHostProbe.inner = @ptrCast(@alignCast(p.manifest.table));
+    MediaHostProbe.table = MediaHostProbe.inner.*;
+    MediaHostProbe.table.load = &MediaHostProbe.load;
+    var m = p.manifest.*;
+    m.table = &MediaHostProbe.table;
+    var probe = p;
+    probe.manifest = &m;
+    var f: dylib_abi.Fixture = .{};
+    try testing.expect(m.fixture(&f).isOk());
+    defer m.fixture_free(&f);
+    var published: PublishedHost = .{};
+    published.init();
+    defer published.deinit();
+
+    MediaHostProbe.seen = null;
+    try conformance.expectSubject(testing.io, a, .{ .name = p.name(), .table = .{ .media = &MediaHostProbe.table }, .fixture = try sdk_dylib.filesOf(a, &f) });
+    try testing.expectEqual(@as(?*const host_abi.Host, published.b.host()), MediaHostProbe.seen);
+    MediaHostProbe.seen = null;
+    try cli.checkPlugin(testing.io, testing.allocator, probe);
+    try testing.expectEqual(@as(?*const host_abi.Host, published.b.host()), MediaHostProbe.seen);
+}
+
+// Bar: the model load a plugin's trunk runs (`Trunk.load`) gets the process's table.
+test "kit examples: a trunk another plugin runs (Trunk.load) gets the process's Host table, as a served load does" {
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const a = inst.arena.allocator();
+    const p = inst.set.plugins.items[0];
+    HostProbe.inner = @ptrCast(@alignCast(p.manifest.table));
+    HostProbe.table = HostProbe.inner.*;
+    HostProbe.table.load = &HostProbe.load;
+    const pack = try inst.path("pack");
+    try cli.writeFixture(testing.io, a, p, pack);
+    var published: PublishedHost = .{};
+    published.init();
+    defer published.deinit();
+
+    HostProbe.seen = null;
+    var t = try Trunk.parse(testing.io, a, pack, &.{&HostProbe.table}, "{}");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const loaded = if (t.load(testing.io, a, pack, s, null)) true else |_| false;
+    defer t.close(loaded);
+    try testing.expectEqual(@as(?*const host_abi.Host, published.b.host()), HostProbe.seen);
+    try testing.expect(loaded);
+}
+
 test "kit examples: the model plugin's fixture pack tokenizes and renders its chat template as the server will" {
     var inst = try Installed.init();
     defer inst.deinit();
@@ -265,6 +462,86 @@ test "kit: the module names the sdk files the Ling and GLM runners import, each 
     try testing.expectEqual(@as(usize, 0), missing);
 }
 
+test "kit: the module names the core files the Inkling 2 runner imports, each as that file" {
+    // (the name, its path from `kit`, the file inkling2 and the files it copies import from outside its folder:
+    // CommunityServe's inkling2_fast runs that runner as an outside plugin)
+    const want = .{
+        .{ "ane.offload", .{ "ane", "offload" }, @import("../../sdk/ane/offload.zig") },
+        .{ "bases.block", .{ "bases", "block" }, @import("../../sdk/bases/block.zig") },
+        .{ "bases.kv", .{ "bases", "kv" }, @import("../../sdk/bases/kv.zig") },
+        .{ "bases.blocks.decoder_attention", .{ "bases", "blocks", "decoder_attention" }, @import("../../sdk/bases/blocks/decoder_attention.zig") },
+        .{ "bases.blocks.embed", .{ "bases", "blocks", "embed" }, @import("../../sdk/bases/blocks/embed.zig") },
+        .{ "bases.blocks.head", .{ "bases", "blocks", "head" }, @import("../../sdk/bases/blocks/head.zig") },
+        .{ "bases.blocks.linear", .{ "bases", "blocks", "linear" }, @import("../../sdk/bases/blocks/linear.zig") },
+        .{ "bases.blocks.row_exact", .{ "bases", "blocks", "row_exact" }, @import("../../sdk/bases/blocks/row_exact.zig") },
+        .{ "bases.blocks.sliding", .{ "bases", "blocks", "sliding" }, @import("../../sdk/bases/blocks/sliding.zig") },
+        .{ "blocks.attention.contract", .{ "blocks", "attention", "contract" }, @import("../../sdk/blocks/attention/contract.zig") },
+        .{ "config.json", .{ "config", "json" }, @import("../../sdk/config/json.zig") },
+        .{ "config.quantization_config", .{ "config", "quantization_config" }, @import("../../sdk/config/quantization_config.zig") },
+        .{ "config.rope_scaling", .{ "config", "rope_scaling" }, @import("../../sdk/config/rope_scaling.zig") },
+        .{ "config.sliding_ring", .{ "config", "sliding_ring" }, @import("../../sdk/config/sliding_ring.zig") },
+        .{ "quant.params", .{ "quant", "params" }, @import("../../sdk/quant/params.zig") },
+        .{ "quant.layout", .{ "quant", "layout" }, @import("../../sdk/quant/layout.zig") },
+        .{ "spec.rounds", .{ "spec", "rounds" }, @import("../../sdk/spec/rounds.zig") },
+        .{ "testing.parity", .{ "testing", "parity" }, @import("../../sdk/testing/parity.zig") },
+        .{ "util.shared", .{ "util", "shared" }, @import("../../sdk/util/shared.zig") },
+        .{ "util.io_util", .{ "util", "io_util" }, @import("../../sdk/util/io_util.zig") },
+        .{ "vision.qwen_vision", .{ "vision", "qwen_vision" }, @import("../../sdk/vision/qwen_vision.zig") },
+        .{ "weights.resident", .{ "weights", "resident" }, @import("../../sdk/weights/resident.zig") },
+        .{ "weights.load", .{ "weights", "load" }, @import("../../sdk/weights/load.zig") },
+        .{ "weights.lora", .{ "weights", "lora" }, @import("../../sdk/weights/lora.zig") },
+    };
+    var missing: usize = 0;
+    inline for (want) |w| {
+        const ok = if (comptime named(w[1])) |T| T == w[2] else false;
+        if (!ok) {
+            std.debug.print("kit.{s} does not name the file the Inkling 2 runner imports\n", .{w[0]});
+            missing += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), missing);
+}
+
+test "kit: the module names the core files the DeepSeek-V4.1 runner imports, each as that file" {
+    // (the name, its path from `kit`, the file deepseek_v41 imports from outside its folder: CommunityServe's
+    // nvfp4_ds41 runs that runner as an outside plugin)
+    const want = .{
+        .{ "mlx_kernels", .{"mlx_kernels"}, @import("../../mlx/kernels.zig") },
+        .{ "mlx_state", .{"mlx_state"}, @import("../../mlx/state.zig") },
+        .{ "util.shared", .{ "util", "shared" }, @import("../../sdk/util/shared.zig") },
+        .{ "util.io_util", .{ "util", "io_util" }, @import("../../sdk/util/io_util.zig") },
+        .{ "util.crt", .{ "util", "crt" }, @import("../../sdk/util/crt.zig") },
+        .{ "util.err_name", .{ "util", "err_name" }, @import("../../sdk/util/err_name.zig") },
+        .{ "quant.params", .{ "quant", "params" }, @import("../../sdk/quant/params.zig") },
+        .{ "quant.layout", .{ "quant", "layout" }, @import("../../sdk/quant/layout.zig") },
+        .{ "quant.outside", .{ "quant", "outside" }, @import("../../sdk/quant/outside.zig") },
+        .{ "quant.gguf.root", .{ "quant", "gguf", "root" }, @import("../../sdk/quant/gguf/root.zig") },
+        .{ "quant.gguf.kernels", .{ "quant", "gguf", "kernels" }, @import("../../sdk/quant/gguf/kernels.zig") },
+        .{ "quant.gguf.quants", .{ "quant", "gguf", "quants" }, @import("../../sdk/quant/gguf/quants.zig") },
+        .{ "quant.gguf.claim", .{ "quant", "gguf", "claim" }, @import("../../sdk/quant/gguf/claim.zig") },
+        .{ "quant.gguf.contract", .{ "quant", "gguf", "contract" }, @import("../../sdk/quant/gguf/contract.zig") },
+        .{ "quant.gguf.deepseek41", .{ "quant", "gguf", "deepseek41" }, @import("../../sdk/quant/gguf/arch/deepseek41.zig") },
+        .{ "weights.resident", .{ "weights", "resident" }, @import("../../sdk/weights/resident.zig") },
+        .{ "weights.load", .{ "weights", "load" }, @import("../../sdk/weights/load.zig") },
+        .{ "weights.shard", .{ "weights", "shard" }, @import("../../sdk/weights/shard.zig") },
+        .{ "tokenizer", .{"tokenizer"}, @import("../../sdk/tokenizer/tokenizer.zig") },
+        .{ "spec.mtp_acceptance", .{ "spec", "mtp_acceptance" }, @import("../../sdk/spec/mtp_acceptance.zig") },
+        .{ "spec.rounds", .{ "spec", "rounds" }, @import("../../sdk/spec/rounds.zig") },
+        .{ "vision.qwen_vision", .{ "vision", "qwen_vision" }, @import("../../sdk/vision/qwen_vision.zig") },
+        .{ "blocks.attention.contract", .{ "blocks", "attention", "contract" }, @import("../../sdk/blocks/attention/contract.zig") },
+        .{ "testing.pack_config", .{ "testing", "pack_config" }, @import("../../sdk/testing/pack_config.zig") },
+    };
+    var missing: usize = 0;
+    inline for (want) |w| {
+        const ok = if (comptime named(w[1])) |T| T == w[2] else false;
+        if (!ok) {
+            std.debug.print("kit.{s} does not name the file the DeepSeek-V4.1 runner imports\n", .{w[0]});
+            missing += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), missing);
+}
+
 /// The declaration a plugin reaches as `kit.<path[0]>.<path[1]>...`, where each step is a type; null where the kit has
 /// no such name.
 fn named(comptime path: anytype) ?type {
@@ -330,10 +607,10 @@ const OutsideToy = struct {
     const table: quant.QuantTable = .{ .name = .of("_outside_toy"), .claims = &claims, .validate = &validate, .bill = &bill, .open = &open, .close = &close, .load_tensor = &load, .load_bank = &load, .release = &release, .matmul = &matmul, .moe = &moe };
 };
 
-test "kit outside quant: a kit-built model dylib, its own quant tables empty, opens its pack through the host's quant_claimant; with the member null nothing claims it" {
+test "kit shared state: a kit-built model dylib reads and writes the server's own cells (its quant tables, its int8 owners)" {
     const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
     const outside = @import("../../sdk/quant/outside.zig");
-    const host_impl = @import("../plugin_host_impl.zig");
+    const host_impl = @import("../../sdk/host_process.zig");
     const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -358,7 +635,7 @@ test "kit outside quant: a kit-built model dylib, its own quant tables empty, op
     try testing.expectEqual(@as(usize, 1), set.plugins.items.len);
     const model = set.plugins.items[0].entry().model.?;
 
-    // A pack the toy claims, and the toy registered with the host (the probe's own list stays empty).
+    // A pack the toy claims, and the toy registered with the host only.
     try tmp.dir.createDirPath(testing.io, "pack");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "pack/config.json", .data = "{\"model_type\":\"_outside_probe\",\"quantization_config\":{\"quant_method\":\"_outside_toy\"}}" });
     const pack = try std.fs.path.join(a, &.{ root, "pack" });
@@ -372,26 +649,116 @@ test "kit outside quant: a kit-built model dylib, its own quant tables empty, op
     OutsideToy.opens = 0;
     OutsideToy.closes = 0;
 
+    // A host whose `quant_claimant` is null: the probe finds the toy in the server's own list.
     var b: host_impl.Builtin = undefined;
     b.init(.{ .allocator = testing.allocator });
     defer b.deinit();
+    var bare = b.table;
+    bare.quant_claimant = null;
     var parsed: model_abi.Parsed = .{};
-    var ctx: model_abi.LoadCtx = .{ .model_dir = .of(pack), .dir = &pd, .parsed = &parsed, .host = b.host() };
+    var ctx: model_abi.LoadCtx = .{ .model_dir = .of(pack), .dir = &pd, .parsed = &parsed, .host = &bare };
     var v: model_abi.Verdict = .{};
     const h = model.load(&ctx, &v) orelse {
         std.debug.print("_outside_probe load: {s}\n", .{v.why.slice()});
         return error.ProbeRefused;
     };
+    // The probe's load armed the int8 prefill for its handle; its unload disarms it.
+    try testing.expect(lane_qmm.int8Armed(@intFromPtr(h)));
     model.unload(h);
+    try testing.expect(!lane_qmm.int8Armed(@intFromPtr(h)));
     try testing.expectEqual(@as(u32, 1), OutsideToy.opens);
     try testing.expectEqual(@as(u32, 1), OutsideToy.closes);
+}
 
-    // The same host with its member null: the probe's own empty list is all it has.
+test "kit shared state: a dylib whose cell layout the server lacks is refused at load, naming the cell" {
+    const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The probe built in the other optimize mode: its int8 owner set has another layout (a hash map's safety lock).
+    const path = try std.fmt.allocPrint(a, "{s}/_outside_probe_other_mode/lib/lib_outside_probe.dylib", .{built});
+    switch (try loader.open(a, path, @splat('0'), @import("mlx_stamp").bytes)) {
+        .refused => |why| {
+            try testing.expect(std.mem.startsWith(u8, why, "does not load: "));
+            try testing.expect(std.mem.indexOf(u8, why, "_mlx_serve_shared_lane_qmm_int8_owners_") != null);
+        },
+        else => return error.ExpectedRefused,
+    }
+}
+
+test "kit shared state: the server exports every cell an image may bind to, and only those, each from its listed file" {
+    const listed = @import("../../sdk/util/shared_cells.zig");
+    const cells = @import("../../shared_all.zig").cells;
+    try testing.expectEqual(listed.cells.len, cells.len);
+    inline for (cells) |c| {
+        const file = comptime listed.file(c.cell_name) orelse "not_in_shared_cells.zig";
+        try testing.expectEqualStrings(@import("../../sdk/util/shared.zig").fileType(file), @typeName(c.cell_owner));
+    }
+}
+
+// Bar: a kit-built dylib with no model table of its own runs this trunk through `Host.model_claimant` and sees a late
+// token at row 0; with the member null it is refused by name.
+test "kit trunk probe: a kit-built plugin runs the built-in qwen3_5 trunk the host names, both ways; with the member null it is refused by name" {
+    const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
+    const sdk = @import("../../sdk/root.zig");
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const host_impl = @import("../plugin_host_impl.zig");
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const plugins_dir = try std.fs.path.join(a, &.{ root, "plugins" });
+    const src = try std.fmt.allocPrint(a, "{s}/_trunk_probe/lib/lib_trunk_probe.dylib", .{built});
+    switch (try cli.install(io, a, src, plugins_dir, &Installed.yes)) {
+        .ok => {},
+        .refused => |why| {
+            std.debug.print("install _trunk_probe: {s}\n", .{why});
+            return error.Refused;
+        },
+    }
+    var set = try loader.loadDir(io, testing.allocator, plugins_dir, .{ .enabled = true }, @import("mlx_stamp").bytes);
+    defer set.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), set.plugins.items.len);
+    const probe = set.plugins.items[0].entry().media.?;
+
+    var t = sdk.tensors.Tensors.init(a, 92);
+    try sdk.tiny_qwen35.weights(&t);
+    try tmp.dir.createDirPath(io, "pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/config.json", .data = sdk.tiny_qwen35.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model.safetensors", .data = try t.bytes() });
+    const pack = try std.fs.path.join(a, &.{ root, "pack" });
+    var fs = try @import("../../sdk/util/pack_dir.zig").FsPackDir.open(io, pack);
+    defer fs.close();
+    const pd = fs.packDir();
+
+    const st = loader.process.get();
+    const saved = st.builtins;
+    defer st.builtins = saved;
+    // The real qwen3_5 table: the core test binary's registry holds config-only stubs.
+    const qwen3_5 = @import("../../plugins/qwen3_5/plugin.zig");
+    st.builtins = &.{.{ .plugin = qwen3_5.plugin, .model = &qwen3_5.table }};
+
+    var b: host_process.Builtin = undefined;
+    b.init(host_impl.options(testing.allocator, null));
+    defer b.deinit();
+    const s = mlx.gpuStream();
+    var ctx: media_abi.LoadCtx = .{ .model_dir = .of(pack), .dir = &pd, .stream = .{ .ctx = s.ctx }, .host = b.host() };
+    var v: media_abi.Verdict = .{};
+    const h = probe.load(&ctx, &v) orelse {
+        std.debug.print("_trunk_probe load: {s}\n", .{v.why.slice()});
+        return error.ProbeRefused;
+    };
+    probe.unload(h);
+
     var bare = b.table;
-    bare.quant_claimant = null;
+    bare.model_claimant = null;
     ctx.host = &bare;
     v = .{};
-    try testing.expect(model.load(&ctx, &v) == null);
-    try testing.expectEqualStrings("_outside_probe: no outside quant table claims the pack", v.why.slice());
-    try testing.expectEqual(@as(u32, 1), OutsideToy.opens);
+    try testing.expect(probe.load(&ctx, &v) == null);
+    try testing.expectEqualStrings("HostHasNoModelClaimant", v.why.slice());
 }

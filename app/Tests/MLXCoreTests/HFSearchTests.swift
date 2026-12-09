@@ -59,16 +59,8 @@ private struct TestHFModel: Identifiable, Codable {
     var estimatedSizeBytes: Int64 {
         HFModel.estimateWeightBytes(parameters: safetensors?.parameters, id: id) ?? 0
     }
-    var modelSize: String {
-        let name = modelName
-        let pattern = #"(?:^|[-_])[Ee]?(\d+(?:\.\d+)?[BbMm])(?![Ii])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
-              let range = Range(match.range(at: 1), in: name) else {
-            return "\u{2014}"
-        }
-        return String(name[range]).uppercased()
-    }
+    // Delegates to the real parser so this replica can't drift from it.
+    var modelSize: String { HFModel.paramSizeLabel(forName: modelName) ?? "\u{2014}" }
     var lastModifiedDate: Date? {
         guard let lastModified else { return nil }
         let formatter = ISO8601DateFormatter()
@@ -238,6 +230,9 @@ final class HFModelTests: XCTestCase {
     func testModelSize_DoesNotMatchQuantBits() {
         // "8bit" should NOT be parsed as "8B"
         XCTAssertEqual(TestHFModel.make(id: "x/Qwen3-Coder-Next-8bit").modelSize, "\u{2014}")
+        // A bits-per-weight tag is not a parameter count.
+        XCTAssertEqual(TestHFModel.make(id: "x/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw").modelSize, "\u{2014}")
+        XCTAssertEqual(TestHFModel.make(id: "x/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-Pruned192-2.25bpw").modelSize, "\u{2014}")
         XCTAssertEqual(TestHFModel.make(id: "x/GLM-4.7-Flash-MLX-8bit").modelSize, "\u{2014}")
     }
 
@@ -362,6 +357,15 @@ private extension TestHFModel {
 
 final class HFFallbackSizeTests: XCTestCase {
     private typealias Entry = HFSearchService.TreeFileEntry
+
+    func testSafetensorsSum_leavesOutTheEngramTablesThatStayOnDisk() {
+        let files: [Entry] = [
+            .init(path: "model-00001-of-00002.safetensors", size: 2_000_000_000),
+            .init(path: "model-00002-of-00002.safetensors", size: 3_000_000_000),
+            .init(path: "engram/model-00003-of-00003.safetensors", size: 100_000_000_000),
+        ]
+        XCTAssertEqual(HFSearchService.parseFallbackSize(files: files), .safetensorsSum(5_000_000_000))
+    }
 
     func testSafetensorsSum_winsWhenPresent() {
         let files: [Entry] = [
@@ -518,6 +522,18 @@ final class HFFallbackFetchGateTests: XCTestCase {
         XCTAssertFalse(HFSearchService.needsFallbackFetch(mlxWithParams(id: "mlx-community/has-params")))
     }
 
+    /// Packed weights are priced from the width in the id, a guess (Inkling 2 Mini 8-bit read 8.5 GB for
+    /// 19.7 GB of files): the row fetches its tree, and the tree's exact size replaces the guess.
+    func testQuantizedRow_isFetchedAndTheTreeSizeWins() {
+        let st = HFSafetensors(parameters: ["U32": 5_139_578_880, "BF16": 333_660_672, "U8": 1_401_421_824], total: nil)
+        var m = HFModel(id: "ddalcu/Inkling-2-Mini-MLX-8bit", downloads: 100, likes: 10, lastModified: nil,
+                        tags: ["mlx"], safetensors: st, pipelineTag: "text-generation")
+        XCTAssertTrue(HFSearchService.needsFallbackFetch(m))
+        m.fallbackSizeBytes = 19_720_000_000
+        XCTAssertEqual(m.estimatedSizeBytes, 19_720_000_000)
+        XCTAssertFalse(HFSearchService.needsFallbackFetch(m))
+    }
+
     func testIncompatibleRow_isSkipped() {
         // `text-to-image` and similar pipeline tags aren't loadable by
         // mlx-serve — burning a tree-API request on them just wastes a
@@ -617,28 +633,10 @@ final class HFModelQuantGateTests: XCTestCase {
         XCTAssertEqual(m.incompatibleReason, "Unsupported architecture")
     }
 
-    func testHunyuan3IsSupportedArchitecture() {
-        // Tencent Hunyuan 3 (config.json model_type=hy_v3) is served by the MLX
-        // engine since the HY3 release — the search/recommended rows must not
-        // flag the real repo "Unsupported architecture". Its HF tags carry no
-        // gemma/qwen/llama family prefix, only hunyuan/hy_v3/hy3 (verified live
-        // against the shipped default mlx-community/Hy3-oQ2e), so the tag gate
-        // has to know them.
-        let m = mlx(id: "mlx-community/Hy3-oQ2e",
-                    tags: ["mlx", "safetensors", "hy_v3", "oq", "oqe", "imatrix",
-                           "quantized", "moe", "hunyuan", "text-generation", "conversational"])
-        XCTAssertTrue(m.isSupportedArchitecture,
-                      "hy_v3 is served (supportedModelTypes + Zig supported_model_types) — the HF tag gate must accept it")
-        XCTAssertNil(m.incompatibleReason)
-        // Keep the tag gate in lockstep with the model_type gate the local
-        // (downloaded) rows use — both must agree hy_v3 is supported.
-        XCTAssertTrue(supportedModelTypes.contains("hy_v3"))
-    }
-
     func testLagunaIsSupportedArchitecture() {
         // poolside Laguna S 2.1 (config.json model_type=laguna) is served by the
         // MLX engine — Discover rows must not flag it "Unsupported architecture".
-        // Same class as hy_v3: the HF tag gate never learned the family. Tags
+        // The HF tag gate has to know the family. Tags
         // verified live 2026-07-29: poolside/Laguna-S-2.1 carries
         // ["laguna", "laguna-s-2.1", ...], the mlx-community oQ quants carry
         // ["laguna", ...] — no gemma/qwen/llama prefix anywhere.
@@ -668,7 +666,7 @@ final class HFModelQuantGateTests: XCTestCase {
 
     func testMuseGlimmerIsSupportedArchitecture() {
         // meta-models Muse-Glimmer-30B (config.json model_type=muse_glimmer) is
-        // served by the MLX engine — same class as hy_v3/laguna: the model_type
+        // served by the MLX engine — same class as laguna: the model_type
         // gate learned it, the HF tag gate never did. Tags verified live
         // 2026-08-11: our 8-bit mirror carries ["mlx", "muse_glimmer", ...] and
         // upstream carries ["transformers", "muse_glimmer", ...] — no
@@ -743,17 +741,6 @@ final class HFModelQuantGateTests: XCTestCase {
         // GLM-5 (glm_moe_dsa) and GLM-4 MoE are not served.
         XCTAssertFalse(mlx(id: "mlx-community/GLM-5-4bit", tags: ["mlx", "safetensors", "glm_moe_dsa", "glm"]).isSupportedArchitecture)
         XCTAssertFalse(mlx(id: "mlx-community/GLM-4.6-4bit", tags: ["mlx", "safetensors", "glm4_moe", "glm"]).isSupportedArchitecture)
-    }
-
-    func testMimoV2IsSupportedButMimoV1IsNot() {
-        // MiMo-V2.6-Flash packs carry model_type mimo_v2 (TensorFold/Vontra: mimo_v2_flash).
-        for type in ["mimo_v2", "mimo_v2_flash"] {
-            XCTAssertTrue(supportedModelTypes.contains(type))
-            XCTAssertTrue(mlx(id: "mlx-community/MiMo-V2.6-Flash-mxfp4-q8",
-                              tags: ["mlx", "safetensors", type, "text-generation"]).isSupportedArchitecture)
-        }
-        // The MiMo-7B family (model_type mimo) is a different architecture we do not serve.
-        XCTAssertFalse(mlx(id: "XiaomiMiMo/MiMo-7B-RL", tags: ["safetensors", "mimo", "text-generation"]).isSupportedArchitecture)
     }
 
     /// HF tags a repo with its config.json model_type, so a served model_type

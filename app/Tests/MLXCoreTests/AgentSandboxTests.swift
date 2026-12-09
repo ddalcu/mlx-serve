@@ -200,15 +200,20 @@ final class AgentSandboxTests: XCTestCase {
         sandbox._testInstallGuest(VzGuest())
         XCTAssertTrue(sandbox._testHasGuest)
 
+        let shutdownStarted = DispatchSemaphore(value: 0)
+        let allowShutdownFinish = DispatchSemaphore(value: 0)
         let shutdownRan = expectation(description: "blocking shutdown ran off-thread")
         let start = Date()
         sandbox.teardown(shutdownBlocking: { _ in
-            Thread.sleep(forTimeInterval: 2) // simulate the VZ stop wait
+            shutdownStarted.signal()
+            _ = allowShutdownFinish.wait(timeout: .now() + 5)
             shutdownRan.fulfill()
         })
         let elapsed = Date().timeIntervalSince(start)
         XCTAssertLessThan(elapsed, 1.0, "teardown blocked the caller for \(elapsed)s")
         XCTAssertFalse(sandbox._testHasGuest, "guest must be detached synchronously so a fresh boot is safe")
+        XCTAssertEqual(shutdownStarted.wait(timeout: .now() + 2), .success, "shutdown must run on background queue")
+        allowShutdownFinish.signal()
         wait(for: [shutdownRan], timeout: 5)
     }
 
@@ -231,11 +236,11 @@ final class AgentSandboxTests: XCTestCase {
         DispatchQueue.global().async {
             sandbox.repullBaseImage(
                 shutdownBlocking: { _ in
-                    Thread.sleep(forTimeInterval: 0.3) // simulate the VZ stop wait
+                    Thread.sleep(forTimeInterval: 0.03) // simulate the VZ stop wait
                     lock.lock(); events.append("stopped"); lock.unlock()
                     stopped.fulfill()
                 },
-                deleteImageDir: { _ in
+                deleteImage: { _ in
                     lock.lock(); events.append("deleted"); lock.unlock()
                 })
             returned.fulfill()

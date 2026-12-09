@@ -20,7 +20,7 @@ cd "$(dirname "$0")/.."
 source tests/_lib_models.sh
 source tests/lib/server.sh
 
-MODEL="${LFM3_MODEL:-$(find_model LiquidAI/LFM3-Omni-2B-MLX-8bit LiquidAI/LFM3-Audio-2B-MLX-8bit LiquidAI/LFM3-VL-2B-MLX-8bit LiquidAI/LFM3-1.7B-MLX-8bit)}"
+MODEL="${LFM3_MODEL:-$(find_model LiquidAI/LFM3-Omni-2B-MLX-8bit LiquidAI/LFM3-Audio-2B-MLX-8bit LiquidAI/LFM3-VL-2B-MLX-8bit LiquidAI/LFM3-1.7B-MLX-8bit || true)}"
 if [ -z "$MODEL" ]; then echo "SKIP: no LFM3 pack on disk (set LFM3_MODEL)"; exit 0; fi
 model_fits "$MODEL" || { echo "SKIP: $(model_gb "$MODEL") GB > $(max_model_gb) GB"; exit 0; }
 

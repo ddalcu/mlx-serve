@@ -7,7 +7,6 @@ const err_name = @import("sdk/util/err_name.zig");
 pub const env = @import("env.zig");
 const crt = @import("sdk/util/crt.zig");
 const build_options = @import("build_options");
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
 const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
@@ -27,6 +26,7 @@ const drafter_mod = @import("plugins/gemma4/assistant_drafter.zig");
 const mtp_mod = @import("sdk/spec/mtp/mtp.zig");
 const chat_mod = @import("host/chat/chat.zig");
 const server_mod = @import("host/http/server.zig");
+const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 const ablation_api = @import("host/api/ablation.zig");
 const launchSsmCheckpointStride = @import("engines/mlx/admission/hot_cache_plan.zig").launchSsmCheckpointStride;
 const scheduler_mod = @import("engines/mlx/scheduler.zig");
@@ -42,6 +42,8 @@ const llama_load = @import("engines/llama/load.zig");
 const llama_policy = @import("engines/llama/policy.zig");
 const gen_mod = @import("host/media_jobs/gen.zig");
 const cli_mod = @import("host/cli/cli.zig");
+const keyfile = @import("host/keyfile.zig");
+const lora_stack = @import("sdk/weights/lora.zig");
 
 // codesign names an executable after its embedded Info.plist; without one it makes up a new name for
 // every build, and the Neural Engine keeps compiled programs per signing name: each app update
@@ -104,15 +106,16 @@ var ds4_dspark: bool = false;
 // lossy int8/fp16). File-level like ds4_dspark so the headless serve path
 // reads the same flag (the runHeadlessServe flag-eater class).
 var ane_prefill: bool = false;
-// `--ane`: serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine; `--ane-slots`: requests each such
-// model runs at once. File-level for the same reason.
-var ane_serve: bool = false;
+// `--ane-slots`: requests each model on the Neural Engine runs at once (`--ane` is `server_mod.launch().ane`).
 var ane_slots: u32 = 1;
 // Pre-fault weights and pre-compile kernels at load: on by default, `--no-warmup-eager` opts out (minimal-footprint
 // deployments). `--warmup-full`: a build's first load of a model serves its whole warm plan before it reports ready.
 // File-level for the same reason.
 var warmup_eager: bool = true;
 var warmup_full: bool = false;
+// `--no-batched-decode`: one request decodes at a time per model. File-level
+// for the same reason (`withLaunchFlags` hands it to every load).
+var no_batched_decode: bool = false;
 // `--ane-image/--ane-video/--ane-audio` + `--ane-split`: the media DiTs' MLP
 // offload, published as ONE value (`ane.media_offload`) after the parse.
 var ane_media: ane_mod.MediaOffload = .{};
@@ -132,7 +135,7 @@ fn replThreadMain(allocator: std.mem.Allocator, io: std.Io, port: u16) void {
 
 fn printUsage(io: std.Io) void {
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     stdout_w.interface.writeAll(
         \\mlx-serve — MLX inference server for Apple Silicon
         \\
@@ -150,10 +153,14 @@ fn printUsage(io: std.Io) void {
         \\  worker              Lend this Mac to another Mac's --dist host:
         \\                      --coordinator <ip:port> --device <rdma_enX>
         \\                      [--rank k --size n] (default 1 of 2; past a pair
-        \\                      --device lists the port facing each rank, own `-`)
+        \\                      --device lists the port facing each rank, own `-`).
+        \\                      Ports joined by + are cables to one Mac: port k
+        \\                      on each Mac is one end of cable k, and every Mac
+        \\                      names the same number (not checked across Macs)
         \\                      [--model-dir <dir>]... (default ~/.mlx-serve/models)
-        \\  dist-probe          Measure the RDMA link: --rank 0|1 --coordinator
-        \\                      <ip:port> --device <rdma_enX> [--soak N]
+        \\  dist-probe          Measure the RDMA link: --rank R [--size N]
+        \\                      --coordinator <ip:port> --device <rdma_enX>
+        \\                      [--ring] [--soak N | --soak-secs S] [--chain]
         \\  launch <agent>      Configure + launch a coding agent CLI against the
         \\                      local server (claude, pi, omp, opencode, codex,
         \\                      hermes, aider, zcode); starts the MLX-Serve app if the
@@ -165,9 +172,17 @@ fn printUsage(io: std.Io) void {
         \\
         \\Options:
         \\  --model <dir>       Path to MLX model directory
+        \\  --lora <spec>       Apply a LoRA adapter (PEFT or mlx-lm) to the model: a
+        \\                      directory with adapter_config.json, or a safetensors
+        \\                      file; optional trailing :<scale> overrides its scale
+        \\  --lora-module <a>=<spec>[:<scale>]
+        \\                      Serve an adapter as its own model named <alias>
+        \\                      beside the base (one resident base, repeatable;
+        \\                      request model "<alias>")
         \\  --serve             Start HTTP server mode (the default unless --prompt)
-        \\  --host <ip>         Bind address (default: 0.0.0.0 — open to the local
-        \\                      network; a future version will default to 127.0.0.1)
+        \\  --host <ip>         IPv4 bind address or localhost (default: 0.0.0.0 —
+        \\                      open to the local network; a future version will
+        \\                      default to 127.0.0.1)
         \\  --port <n>          Bind port (default: 11234)
         \\  --ctx-size <n>      Maximum context length (default: model max)
         \\  --config-overrides <json>   JSON object deep-merged into EVERY
@@ -179,6 +194,9 @@ fn printUsage(io: std.Io) void {
         \\                      e.g. '{"text_config":{"rope_parameters":{"rope_type":
         \\                      "yarn","factor":4.0,"original_max_position_embeddings":
         \\                      262144},"max_position_embeddings":1048576}}'
+        \\                      A model's "config_overrides" in model-settings.json
+        \\                      is the per-model form of this flag; this flag wins a
+        \\                      key both name.
         \\  --embedding-max-length <n>  Per-input token ceiling for /v1/embeddings
         \\                      (default auto = the model's declared window; over-limit
         \\                      inputs get a 400 naming index/count/limit, never truncation)
@@ -189,6 +207,9 @@ fn printUsage(io: std.Io) void {
         \\  --temp <f>          Temperature. Offline: sampling temp (default 0.0).
         \\                      Serve: default for requests that omit `temperature`
         \\                      (otherwise the model's generation_config.json, then 1.0)
+        \\  --thinking-temp <f> Serve-mode default thinking_temperature inside
+        \\                      thinking blocks (`--temp` / `temperature` applies
+        \\                      to the answer)
         \\  --top-p <f>         Serve-mode default top_p for requests that omit it
         \\                      (otherwise generation_config.json, then 1.0 = off)
         \\  --top-k <n>         Serve-mode default top_k for requests that omit it
@@ -229,6 +250,10 @@ fn printUsage(io: std.Io) void {
         \\                        auto-disables it on novel content. Pass
         \\                        --no-pld to force-disable.
         \\  --no-pld            Force-disable Prompt Lookup Decoding.
+        \\  --no-batched-decode Decode one request at a time per model, each on
+        \\                        the serial single-slot path: greedy output is
+        \\                        deterministic however many clients arrive
+        \\                        together (throughput trades away).
         \\  --max-concurrent <n>  Sizes the request queue (n + 32 wait before a new
         \\                        one blocks) and caps how many decoders a long
         \\                        prefill admits a newcomer beside (default: 1).
@@ -255,10 +280,13 @@ fn printUsage(io: std.Io) void {
         \\  --no-mtp            Disable the Qwen native MTP head (auto-loaded
         \\                        when the model dir ships mtp/weights.safetensors;
         \\                        priority: MTP > drafter > PLD).
-        \\  --ple-gpu           Qwen3.8-Flash-Next: gather the n-gram table on the
-        \\                        GPU. Keeps the whole ~30 GB table resident beside
-        \\                        the weights for a few % faster prefill/decode;
-        \\                        off = rows read from the mmapped file on demand.
+        \\  --ple-gpu           Qwen3.8-Flash-Next: force the n-gram table's GPU gather
+        \\                        (~30 GB resident copy beside the weights). The
+        \\                        default is auto: the GPU gather only when RAM
+        \\                        covers the table, headroom and a 256k-token
+        \\                        context; declines log the numbers by name.
+        \\  --no-ple-gpu        Qwen3.8-Flash-Next: read the n-gram table's rows from
+        \\                        the mmapped file on demand; never the resident copy.
         \\  --ane-prefill       Offload a share of each prefill chunk's dense
         \\                        MLP rows to the Neural Engine (qwen3_5-family
         \\                        only; int8/fp16, lossy; needs >= 96 GB RAM).
@@ -359,8 +387,8 @@ fn printUsage(io: std.Io) void {
         \\  --mtp-history-window <n>
         \\                      MTP prefill-history window: prompts forwarding
         \\                        more than 16384 tokens only build head history
-        \\                        for the last <n> (default: 0 = full history;
-        \\                        windowing costs acceptance on stock Qwen heads).
+        \\                        for the last <n> (default: 0 = full history, or
+        \\                        8192 past 128K on QSA models; pass 0 to force full).
         \\  --kv-quant <mode>   KV-cache quantization scheme:
         \\                        off (default), 4, 8     — affine group quant.
         \\                          Per-request override via the `kv_quant`
@@ -368,6 +396,12 @@ fn printUsage(io: std.Io) void {
         \\  --ablation-profiles <dir> --ablation-key-file <path>
         \\                      Per-request directional ablation (docs/api.md);
         \\                        the key file is 0600, at least 32 bytes.
+        \\  --cache-transfer    Enable HTTP KV-cache transfer (`POST /v1/cache/export`
+        \\                        and `POST /v1/cache/import`) for loopback peers.
+        \\  --cache-transfer-key-file <path>
+        \\                      Enable HTTP KV-cache transfer from any peer with
+        \\                        `Authorization: Bearer <key>` (0600 file, at least
+        \\                        32 bytes, distinct from `--api-key`).
         \\  --kv-attn-mode {{auto|dense|fused}}
         \\                      Decode read path for quantized KV. `dense`
         \\                        dequantizes K/V before SDPA; `fused` reads
@@ -410,6 +444,31 @@ fn printUsage(io: std.Io) void {
         \\                        evictions instead of recomputed. Can use many
         \\                        GB of disk, so it's opt-in; e.g. 10GB. 0/off
         \\                        disables.
+        \\  --recall             Draft from a persistent record of the token ids
+        \\                        the server has read and written, so repeated
+        \\                        text (a re-sent prompt, a regenerated reply,
+        \\                        re-copied code) verifies in one round.
+        \\                        THE RECORD STORES EVERY PROMPT AND REPLY, as
+        \\                        token ids that the model's tokenizer turns
+        \\                        back into their exact text; treat the record
+        \\                        directory as you would those conversations.
+        \\                        With an API key active the record serves
+        \\                        loopback requests only by default (a hit
+        \\                        decodes measurably faster, which would let
+        \\                        any other client probe what was said);
+        \\                        --recall-shared opts keyed and LAN clients
+        \\                        into it. Replies are byte-identical with it
+        \\                        on, off or read-only. All --recall-* flags
+        \\                        imply --recall.
+        \\  --recall-dir <dir>   Where the records live (default:
+        \\                        ~/.cache/mlx-serve/recall).
+        \\  --recall-gib <n>    Record disk per tokenizer in GiB (default
+        \\                        0.0625 = 64 MiB); the oldest ids go first.
+        \\  --recall-shared     Keyed and LAN clients share the record too
+        \\                        (single-user deployments); without it they
+        \\                        never read or write the record.
+        \\  --recall-read-only  Draft from the record and add nothing (also the
+        \\                        behavior when another server holds the record).
         \\  --shutdown-persist-secs <n>
         \\                      On SIGTERM, finish writing the SSD-tier slices not
         \\                        yet on disk, for at most <n> seconds, then exit
@@ -436,6 +495,24 @@ fn printUsage(io: std.Io) void {
         \\  --wired-margin-gib <n>
         \\                      How far under iogpu.wired_limit_mb a plan may
         \\                        reach (default: 8, integers 2..32).
+        \\  --gpu-ceiling-gib <n>
+        \\                      Plan every memory bill (load, context, a
+        \\                        streamed expert bank) as if the GPU's
+        \\                        working set were <n> GiB (integers 4..4096;
+        \\                        default: the machine's). Never above this
+        \\                        Mac's own Metal working set: above it, the
+        \\                        server warns and plans with the Mac's. Wins
+        \\                        over MLX_SERVE_GPU_CEILING_MB.
+        \\  --memory-preset <name>
+        \\                      --gpu-ceiling-gib for a named Mac: its RAM
+        \\                        less 16 GiB:
+    ++ " " ++ memory_ceiling.memory_preset_list ++ ".\n" ++
+        \\                        Give it or --gpu-ceiling-gib, not both. A preset
+        \\                        sets the ceiling only: any model runs under
+        \\                        any preset (what does not fit streams from
+        \\                        the SSD or is refused at load, named).
+        \\
+    ++
         \\  --tokenize-cache-entries <n>
         \\                      Per-model LRU cache of chat-template render +
         \\                        tokenize results (default: 4). Skips re-
@@ -522,10 +599,19 @@ fn printUsage(io: std.Io) void {
         \\  --api-key-strict    Require the key from loopback too (localhost is
         \\                        exempt by default). For embedders that want
         \\                        "only the key holder drives inference" on a
-        \\                        shared machine. No effect without --api-key.
+        \\                        shared machine. No effect without a key.
         \\  --api-key-env <VAR> Read the key from environment variable VAR
         \\                        instead of argv (the process table is
         \\                        world-readable). Unset/empty VAR = no auth.
+        \\  --api-key-file <path>
+        \\                      Read the key from a file: for root/system
+        \\                        daemons the secret then lives in neither
+        \\                        argv nor the environment. The file must be
+        \\                        a regular file the server's user owns, mode
+        \\                        0600, non-empty and at most 4095 bytes
+        \\                        after trimming whitespace; a bad file stops
+        \\                        the launch. Give one of --api-key,
+        \\                        --api-key-env, --api-key-file.
         \\  --lan-share <all|id,...>
         \\                      Share models with the local network: advertise
         \\                        this server over Bonjour and let LAN clients
@@ -547,10 +633,13 @@ fn printUsage(io: std.Io) void {
         \\                        worker runs `mlx-serve worker`.
         \\  --dist-model <dir>  The model the two Macs serve (default: --model)
         \\  --dist-coordinator <ip:port>  This Mac's address the worker dials
-        \\  --dist-device <rdma_enX>  The RDMA port facing the worker (`ibv_devinfo`)
+        \\  --dist-device <rdma_enX>  The RDMA port facing the worker (`ibv_devinfo`);
+        \\                        `rdma_en3+rdma_en4` uses two cables to it: port k
+        \\                        on each Mac is one end of cable k, and the worker
+        \\                        names the same number (not checked across Macs)
         \\  --dist-split <n>    Pipeline: layers kept here (default: by free memory)
         \\  --dist-size <n>     Macs in the group, this one included (default 2).
-        \\                        Past 2: DeepSeek-V4.1 with --dist tensor only;
+        \\                        Past 2: --dist pipeline or DeepSeek-V4.1 --dist tensor;
         \\                        --dist-device lists the port facing each rank
         \\                        in rank order, this Mac's own `-` (rank 0), and
         \\                        each worker runs `worker --rank k --size n`
@@ -568,11 +657,41 @@ fn printUsage(io: std.Io) void {
     stdout_w.interface.flush() catch {};
 }
 
+/// A CLI adapter path is absolute like `--model` has to be: a relative spec resolves against the
+/// process's cwd ONCE, at launch — the server cwd a client can never see never names an adapter.
+fn loraAbs(io: std.Io, allocator: std.mem.Allocator, path: []const u8) []const u8 {
+    if (std.fs.path.isAbsolute(path)) return path;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.Io.Dir.cwd().realPathFile(io, path, &buf) catch |e| loraRefuse(e, path);
+    return allocator.dupe(u8, buf[0..n]) catch @panic("out of memory");
+}
+
+/// The launch's adapter-path check: a spec counts as found only when it RESOLVES to a readable
+/// weights file — a PEFT directory layout included (`validatePath` alone refuses directories).
+fn loraAdmit(io: std.Io, allocator: std.mem.Allocator, spec: []const u8) !void {
+    const weights = lora_stack.resolveAdapterWeights(io, allocator, spec) catch |e| return e;
+    allocator.free(weights);
+}
+
+/// An alias that names a real model id can never select its adapter — the registry id wins at
+/// resolve time — so a colliding alias refuses the launch instead of letting the flag lie.
+fn loraRefuseShadow(alias: []const u8) noreturn {
+    log.err("--lora-module alias '{s}' shadows a model id; rename the alias\n", .{alias});
+    std.process.exit(1);
+}
+
+fn loraRefuse(e: anyerror, path: []const u8) noreturn {
+    log.err("adapter not found ({s}): '{s}'\n", .{ @errorName(e), path });
+    std.process.exit(1);
+}
+
 pub fn main(init: std.process.Init) !void {
     crt.exportHomeDefault();
     env.init();
     // Referenced, or the linker strips the unreferenced section.
     if (@import("builtin").os.tag == .macos) std.mem.doNotOptimizeAway(&info_plist);
+    // The server owns every `Shared`'s storage; `-Dunits` objects and outside plugins bind to it.
+    @import("shared_all.zig").keep();
     const allocator = init.gpa;
     const io = init.io;
 
@@ -581,14 +700,16 @@ pub fn main(init: std.process.Init) !void {
     // `runHeadlessServe` (the mode the app always launches) silently ate the
     // --pld* flags. See server.mlxCacheLimitBytes for why MLX's own default
     // (~121 GB on a 128 GB Mac) is no defense.
-    mlx.exportResidencyRefresh();
     server_mod.applyMlxCacheLimit();
     server_mod.applyGpuCeilingEnv();
     mlx.exportCudaHome();
     mlx.exportPtxCacheDir(@import("mlx_stamp").bytes);
+    // v0.33 routes a large affine qmm to an int8 MMA path; pin to fp until the contract proves it.
+    server_mod.applyMlxInt8Pin();
 
-    // mlx-c's default handler exits the process; latch MLX failures instead (#353).
-    mlx.installErrorHandler();
+    // The process's Host table, before any subcommand runs plugin code; building it latches MLX failures (mlx-c's
+    // default handler exits the process).
+    _ = @import("host/plugin_host_impl.zig").processHost();
 
     // Materialize CLI args from the iterator API into a flat slice
     var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
@@ -658,12 +779,15 @@ pub fn main(init: std.process.Init) !void {
             arg_start = 2;
             use_default_models_root = true;
         } else if (std.mem.eql(u8, cmd, "worker")) {
+            @import("host/plugins/loader.zig").loadAtStartup(io, allocator, &@import("plugins/registry.zig").entries, false, @import("mlx_stamp").bytes);
             if (mlx_engine.api().cluster_worker(io, allocator, args[2..]) != null) std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "dist-probe")) {
             if (mlx_engine.api().cluster_probe(io, args[2..]) != null) std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "plugin")) {
+            // `plugin check` hands a media plugin the host table, whose model claimant asks the built-ins.
+            @import("host/plugins/loader.zig").process.get().builtins = &@import("plugins/registry.zig").entries;
             @import("host/plugins/cli.zig").cmdPlugin(allocator, io, args[2..]) catch std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "launch")) {
@@ -681,6 +805,12 @@ pub fn main(init: std.process.Init) !void {
 
     var model_dir: []const u8 = DEFAULT_MODEL_DIR;
     var models_root: ?[]const u8 = null; // --model-dir for plan 05 discovery
+    // The launch's PEFT adapters (`--lora`, `--lora-module`), applied to the model the launch
+    // resolves; read by every load through `sdk/weights/lora.zig`.
+    var lora_single: ?lora_stack.LaunchSingle = null;
+    var lora_modules: [lora_stack.MAX_LORAS]lora_stack.LaunchModule = undefined;
+    var lora_module_n: usize = 0;
+    var model_explicit = false;
     // Additional `--model-dir` folders, scanned after the first. Fixed-size:
     // a handful of library folders is the shape this serves, and a bound the
     // parser enforces beats an allocation the arg loop has to unwind.
@@ -696,6 +826,9 @@ pub fn main(init: std.process.Init) !void {
     var stream_mode = false;
     // The engine's own launch settings, applied once after parsing (`mlx_engine.Flags`).
     var engine_flags: mlx_engine.Flags = .{};
+    // Recall flags parse into the engine's launch flags (applied once at
+    // configure, alongside every other engine-wide setting).
+    var recall_gib: f64 = 0;
     var prompt: ?[]const u8 = null;
     var max_tokens: u32 = 100;
     var temperature: f32 = 0.0;
@@ -704,6 +837,7 @@ pub fn main(init: std.process.Init) !void {
     // doubles as the offline --prompt sampling temp, so track whether it was
     // explicitly given — only then does it become the serve default.
     var temp_explicit = false;
+    var thinking_temp_flag: ?f32 = null;
     var top_p_flag: ?f32 = null;
     var top_k_flag: ?u32 = null;
     var ctx_size: u32 = 0; // 0 = use model default
@@ -737,6 +871,11 @@ pub fn main(init: std.process.Init) !void {
     var kv_attn_mode: server_mod.KvAttnMode = .auto;
     var ablation_profiles: ?[]const u8 = null;
     var ablation_key_file: ?[]const u8 = null;
+    var api_key_file: ?[]const u8 = null;
+    var api_key_given = false;
+    var api_key_env_given = false;
+    var cache_transfer_loopback = false;
+    var cache_transfer_key_file: ?[]const u8 = null;
     // Plan 05 Phase D: multi-model caps. Defaults aim for "comfortable on
     // 32–64 GB systems running Gemma 4 E4B-class models". Override via the
     // CLI flags below; the Swift app exposes them under Advanced settings.
@@ -751,6 +890,8 @@ pub fn main(init: std.process.Init) !void {
     var engine_override: ?gguf_meta.Engine = null;
     var log_level_explicit = false;
     var decode_share_flag: ?[]const u8 = null;
+    var gpu_ceiling_gib: ?u64 = null;
+    var memory_preset: ?u64 = null;
     var i: usize = arg_start;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--version")) {
@@ -774,7 +915,7 @@ pub fn main(init: std.process.Init) !void {
                 .ds4_commit = build_options.ds4_commit,
             };
             var ver_buf: [512]u8 = undefined;
-            var ver_w = std.Io.File.stdout().writer(io, &ver_buf);
+            var ver_w = std.Io.File.stdout().writerStreaming(io, &ver_buf);
             version_mod.writeReport(&ver_w.interface, info) catch {};
             ver_w.interface.flush() catch {};
             return;
@@ -784,6 +925,30 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
             i += 1;
             model_dir = args[i];
+            model_explicit = true;
+        } else if (std.mem.eql(u8, args[i], "--lora") and i + 1 < args.len) {
+            i += 1;
+            const spec = lora_stack.parseSpec(args[i]) catch |e| {
+                log.err("--lora takes <adapter dir or safetensors>[:<scale>] ({s}): '{s}'\n", .{ @errorName(e), args[i] });
+                std.process.exit(1);
+            };
+            lora_single = .{ .path = spec.path, .scale = spec.scale };
+        } else if (std.mem.eql(u8, args[i], "--lora-module") and i + 1 < args.len) {
+            i += 1;
+            const eq = std.mem.indexOfScalar(u8, args[i], '=') orelse {
+                log.err("--lora-module takes <alias>=<adapter dir or safetensors>[:<scale>], got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            const spec = lora_stack.parseSpec(args[i][eq + 1 ..]) catch |e| {
+                log.err("--lora-module takes <alias>=<adapter dir or safetensors>[:<scale>] ({s}): '{s}'\n", .{ @errorName(e), args[i] });
+                std.process.exit(1);
+            };
+            if (lora_module_n == lora_stack.MAX_LORAS) {
+                log.err("--lora-module is given at most {d} times\n", .{lora_stack.MAX_LORAS});
+                std.process.exit(1);
+            }
+            lora_modules[lora_module_n] = .{ .alias = args[i][0..eq], .path = spec.path, .scale = spec.scale, .id = lora_stack.aliasId(args[i][0..eq]) };
+            lora_module_n += 1;
         } else if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
             i += 1;
             port = try std.fmt.parseInt(u16, args[i], 10);
@@ -791,6 +956,10 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             host = args[i];
             host_explicit = true;
+            if (server_mod.parseIp4(host) == null) {
+                log.err("--host takes an IPv4 address or localhost, got '{s}'\n", .{host});
+                std.process.exit(1);
+            }
         } else if (std.mem.eql(u8, args[i], "--serve")) {
             serve_mode = true;
         } else if (std.mem.eql(u8, args[i], "--stream")) {
@@ -806,6 +975,11 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             temperature = try std.fmt.parseFloat(f32, args[i]);
             temp_explicit = true;
+        } else if (std.mem.eql(u8, args[i], "--thinking-temp") and i + 1 < args.len) {
+            i += 1;
+            const v = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(v) or v < 0.0 or v > 2.0) return error.InvalidThinkingTemperature;
+            thinking_temp_flag = v;
         } else if (std.mem.eql(u8, args[i], "--top-p") and i + 1 < args.len) {
             i += 1;
             top_p_flag = try std.fmt.parseFloat(f32, args[i]);
@@ -883,6 +1057,8 @@ pub fn main(init: std.process.Init) !void {
             server_mod.g_tool_autocorrect = false;
         } else if (std.mem.eql(u8, args[i], "--no-pld")) {
             enable_pld = false;
+        } else if (std.mem.eql(u8, args[i], "--no-batched-decode")) {
+            no_batched_decode = true;
         } else if (std.mem.eql(u8, args[i], "--pld-draft-len") and i + 1 < args.len) {
             i += 1;
             pld_draft_len = try std.fmt.parseInt(u32, args[i], 10);
@@ -900,12 +1076,14 @@ pub fn main(init: std.process.Init) !void {
             metrics_enabled = true;
         } else if (std.mem.eql(u8, args[i], "--api-key") and i + 1 < args.len) {
             i += 1;
+            api_key_given = true;
             // Borrowed from argv (lives for the process). Empty ⇒ leave open.
             if (args[i].len > 0) server_mod.g_api_key = args[i];
         } else if (std.mem.eql(u8, args[i], "--api-key-strict")) {
             server_mod.g_api_key_strict = true;
         } else if (std.mem.eql(u8, args[i], "--api-key-env") and i + 1 < args.len) {
             i += 1;
+            api_key_env_given = true;
             // The key read from a named environment variable instead of argv:
             // the process table is world-readable, argv with it. Same
             // borrow-for-the-process lifetime as --api-key; empty/unset
@@ -920,6 +1098,9 @@ pub fn main(init: std.process.Init) !void {
                     if (key.len > 0) server_mod.g_api_key = key;
                 }
             }
+        } else if (std.mem.eql(u8, args[i], "--api-key-file") and i + 1 < args.len) {
+            i += 1;
+            api_key_file = args[i];
         } else if (std.mem.eql(u8, args[i], "--lan-share") and i + 1 < args.len) {
             i += 1;
             // Borrowed from argv, like --api-key. serve() starts the LAN
@@ -943,14 +1124,16 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--mtp-head-kv-quant")) {
             mtp_head_kv_quant = true;
         } else if (std.mem.eql(u8, args[i], "--ple-gpu")) {
-            engine_flags.ple_gpu = true;
+            engine_flags.ple_gpu = .on;
+        } else if (std.mem.eql(u8, args[i], "--no-ple-gpu")) {
+            engine_flags.ple_gpu = .off;
         } else if (std.mem.eql(u8, args[i], "--ane-prefill")) {
             // ANE prefill-MLP offload (perf-plan-aug-17 P5): opt-in, lossy
             // by design (int8 fp16 datapath). Eligibility + machine gates
             // are named [ane] log lines at load.
             ane_prefill = true;
         } else if (std.mem.eql(u8, args[i], "--ane")) {
-            ane_serve = true;
+            server_mod.launch().ane = true;
         } else if (std.mem.eql(u8, args[i], "--ane-slots") and i + 1 < args.len) {
             i += 1;
             ane_slots = ane_lm.parseSlots(args[i]) catch {
@@ -1075,6 +1258,29 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--prefix-cache-disk: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
+        } else if (std.mem.eql(u8, args[i], "--recall")) {
+            engine_flags.recall = true;
+        } else if (std.mem.eql(u8, args[i], "--recall-shared")) {
+            engine_flags.recall_shared = true;
+            engine_flags.recall = true;
+        } else if (std.mem.eql(u8, args[i], "--recall-read-only")) {
+            engine_flags.recall_read_only = true;
+            engine_flags.recall = true;
+        } else if (std.mem.eql(u8, args[i], "--recall-dir") and i + 1 < args.len) {
+            i += 1;
+            engine_flags.recall_dir = args[i];
+            engine_flags.recall = true;
+        } else if (std.mem.eql(u8, args[i], "--recall-gib") and i + 1 < args.len) {
+            i += 1;
+            recall_gib = std.fmt.parseFloat(f64, args[i]) catch {
+                log.err("--recall-gib: expected a number of GiB, e.g. 0.5 or 2; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            if (!std.math.isFinite(recall_gib) or recall_gib <= 0) {
+                log.err("--recall-gib: expected a positive number of GiB; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            }
+            engine_flags.recall = true;
         } else if (std.mem.eql(u8, args[i], "--shutdown-persist-secs") and i + 1 < args.len) {
             i += 1;
             server_mod.shutdown_persist_secs = std.fmt.parseInt(u32, args[i], 10) catch {
@@ -1096,6 +1302,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--llama-ubatch") and i + 1 < args.len) {
             i += 1;
             server_mod.llama_settings.ubatch = parseLlamaInt(args[i], "--llama-ubatch", 0, 8192);
+
         } else if (std.mem.eql(u8, args[i], "--ssm-checkpoint-stride") and i + 1 < args.len) {
             // Phase 1 (perf-plan): per-position SSM/conv state snapshots during
             // chunked prefill enable multi-turn warm reuse on hybrid SSM
@@ -1110,6 +1317,18 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             @import("sdk/util/system.zig").osReserveOverride().* = status.parseOsReserveGib(args[i]) catch {
                 log.err("--os-reserve-gib: expected an integer 0..64, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--gpu-ceiling-gib") and i + 1 < args.len) {
+            i += 1;
+            gpu_ceiling_gib = memory_ceiling.parseGpuCeilingGib(args[i]) catch {
+                log.err("--gpu-ceiling-gib: expected an integer {d}..{d}, got '{s}'\n", .{ memory_ceiling.min_ceiling_gib, memory_ceiling.max_ceiling_gib, args[i] });
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--memory-preset") and i + 1 < args.len) {
+            i += 1;
+            memory_preset = memory_ceiling.parseMemoryPreset(args[i]) catch {
+                log.err("--memory-preset: expected one of {s}, got '{s}'\n", .{ memory_ceiling.memory_preset_list, args[i] });
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--wired-margin-gib") and i + 1 < args.len) {
@@ -1216,6 +1435,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--ablation-key-file") and i + 1 < args.len) {
             i += 1;
             ablation_key_file = args[i];
+        } else if (std.mem.eql(u8, args[i], "--cache-transfer")) {
+            cache_transfer_loopback = true;
+        } else if (std.mem.eql(u8, args[i], "--cache-transfer-key-file") and i + 1 < args.len) {
+            i += 1;
+            cache_transfer_key_file = args[i];
         } else if (std.mem.eql(u8, args[i], "--kv-attn-mode") and i + 1 < args.len) {
             i += 1;
             if (std.mem.eql(u8, args[i], "dense")) {
@@ -1240,6 +1464,42 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         }
     }
+    if (memory_ceiling.ceilingFlag(gpu_ceiling_gib, memory_preset) catch {
+        log.err("--gpu-ceiling-gib and --memory-preset both set the GPU ceiling: give one\n", .{});
+        std.process.exit(1);
+    }) |c| memory_ceiling.forceGpuCeiling(c.bytes, c.flag);
+
+    // The key has one source: a launch line naming two of the three silently
+    // picks whichever arm runs last, which is not what was asked for.
+    {
+        var sources: usize = 0;
+        if (api_key_given) sources += 1;
+        if (api_key_env_given) sources += 1;
+        if (api_key_file != null) sources += 1;
+        if (sources > 1) {
+            log.err("--api-key, --api-key-env and --api-key-file all set the API key: give one\n", .{});
+            std.process.exit(1);
+        }
+    }
+    // Fail closed: an explicitly requested key file that cannot be loaded
+    // stops the launch, it never falls back to an open server. The error
+    // names the path and the reason, never the key itself.
+    if (api_key_file) |path| {
+        if (path.len == 0) {
+            log.err("--api-key-file refused: the path is empty\n", .{});
+            std.process.exit(1);
+        }
+        const key = keyfile.readTrimmedKey(allocator, path) catch |e| {
+            log.err("--api-key-file {s} refused: {s}\n", .{ path, keyfile.reason(e) });
+            std.process.exit(1);
+        };
+        if (key.len == 0) {
+            log.err("--api-key-file {s} refused: the file is empty (or only whitespace)\n", .{path});
+            std.process.exit(1);
+        }
+        // Allocated for the process, like the argv borrow --api-key uses.
+        server_mod.g_api_key = key;
+    }
     if (!server_mod.mtpAllowedByDefault(mtp_forced, mlx.metalKernelsAvailable(), mlx.cudaAvailable())) enable_mtp = false;
 
     // One value for the three media seams (they run under gen.zig with no
@@ -1261,6 +1521,8 @@ pub fn main(init: std.process.Init) !void {
         log.err("--mtp-min-depth {d} is above --mtp-max-depth {d}\n", .{ engine_flags.mtp_depth_min, engine_flags.mtp_depth_max });
         std.process.exit(1);
     };
+    engine_flags.recall_gib = recall_gib;
+    engine_flags.recall_io = io;
     mlx_engine.api().configure(&engine_flags);
 
     // Subcommand plumbing: `run <model>` supplies the model dir + serve
@@ -1271,6 +1533,43 @@ pub fn main(init: std.process.Init) !void {
     if (run_model_dir) |d| {
         model_dir = d;
         serve_mode = true;
+    }
+    // The MLX plugin seam (FsPackDir) is absolute-only while the embedded GGUF
+    // engines take a relative path: resolve --model once so every engine serves
+    // the one name and a refusal names the absolute path it looked for.
+    // std.c.getcwd has no Windows import library, so Windows keeps the name as
+    // given (its behavior is unchanged).
+    var model_dir_abs: ?[]u8 = null;
+    defer if (model_dir_abs) |p| allocator.free(p);
+    if (model_dir.len > 0 and !std.fs.path.isAbsolute(model_dir) and
+        @import("builtin").os.tag != .windows)
+    {
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd_ptr = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return error.NoCwd;
+        const cwd = std.mem.span(@as([*:0]const u8, @ptrCast(cwd_ptr)));
+        model_dir_abs = try cli_mod.absolutizeModelPath(allocator, cwd, model_dir);
+        model_dir = model_dir_abs.?;
+    }
+    // An adapter needs a model to adapt: the launch keys on the resolved `--model` dir (a `run <model>`
+    // subcommand's dir included), read by every load of that model.
+    if (lora_single != null or lora_module_n > 0) {
+        if (!model_explicit and run_model_dir == null) {
+            log.err("--lora / --lora-module need --model <dir> to adapt\n", .{});
+            std.process.exit(1);
+        }
+        // Paths are checked here, not while parsing: an adapter under no --model is the louder
+        // refusal, and a bad path is on our side of the load — an exit-1 launch refusal, never a
+        // load failure after the model is billed. A spec is absolute before it resolves (a PEFT
+        // dir to its weights file): validatePath alone refuses the directory layout.
+        if (lora_single) |*l| l.path = loraAbs(io, allocator, l.path);
+        for (lora_modules[0..lora_module_n]) |*m| m.path = loraAbs(io, allocator, m.path);
+        const primary_id = dirBasename(model_dir);
+        for (lora_modules[0..lora_module_n]) |m| {
+            if (lora_stack.aliasShadows(m.alias, primary_id, &.{})) loraRefuseShadow(m.alias);
+        }
+        if (lora_single) |l| loraAdmit(io, allocator, l.path) catch |e| loraRefuse(e, l.path);
+        for (lora_modules[0..lora_module_n]) |m| loraAdmit(io, allocator, m.path) catch |e| loraRefuse(e, m.path);
+        lora_stack.setLaunch(model_dir, lora_single, lora_modules[0..lora_module_n]);
     }
     if (use_default_models_root) serve_mode = true;
     // Offline mode is one --prompt; without one, serving is the default (--serve stays accepted).
@@ -1361,6 +1660,11 @@ pub fn main(init: std.process.Init) !void {
             // serve block below handles this.
         }
     }
+    if (discovery_storage) |*d| for (lora_modules[0..lora_module_n]) |m| {
+        for (d.models) |dm| {
+            if (lora_stack.aliasShadows(m.alias, dm.id, &.{})) loraRefuseShadow(m.alias);
+        }
+    };
     // In serve mode, check if the port is already in use before loading the model
     // (model loading takes seconds — fail fast instead of wasting time)
     if (serve_mode) {
@@ -1404,6 +1708,8 @@ pub fn main(init: std.process.Init) !void {
         server_mod.g_metrics = m;
     }
     defer server_mod.g_metrics = null;
+    server_mod.g_cache_transfer = @import("host/http/auth.zig").launchCacheTransfer(allocator, cache_transfer_loopback, cache_transfer_key_file, server_mod.g_api_key) catch std.process.exit(1);
+    defer server_mod.g_cache_transfer = .disabled;
 
     // ── GGUF early-branch: route to an embedded engine ──
     //
@@ -1415,10 +1721,10 @@ pub fn main(init: std.process.Init) !void {
     // containing one) bypasses the MLX safetensors path entirely. Both offline
     // (`--prompt`) and serve (`--serve`) modes are wired; serve constructs a stub
     // LoadedModel whose request handlers route through the engine.
-    // Its kernels are Metal-only; on CUDA llama.cpp serves the same files faster.
-    if (mlx_gguf_enabled and !mlx.metalKernelsAvailable())
-        log.warn("[gguf] --mlx-gguf needs Metal kernels; GGUFs go to llama.cpp/ds4 on this backend\n", .{});
-    mlx_gguf.claimState().enabled = mlx_gguf_enabled and engine_override == null and mlx.metalKernelsAvailable();
+    // Metal has a kernel for every ggml type; CUDA has the ported decoders and declines the rest by name.
+    if (mlx_gguf_enabled and !mlx_gguf.kernels.backendHasKernels())
+        log.warn("[gguf] --mlx-gguf needs Metal or CUDA kernels; GGUFs go to llama.cpp/ds4 on this backend\n", .{});
+    mlx_gguf.claimState().enabled = mlx_gguf_enabled and engine_override == null and mlx_gguf.kernels.backendHasKernels();
     // The model's engine setting outranks `--engine`, as every per-model setting outranks its flag.
     const gguf_setting = model_settings_mod.ggufEngineFor(allocator, io, model_dir);
     const mlx_gguf_path = if (gguf_setting == null) mlx_gguf.servablePath(io, allocator, model_dir) else null;
@@ -1443,7 +1749,7 @@ pub fn main(init: std.process.Init) !void {
         if (serve_mode) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
-            try runGgufServe(io, allocator, model_dir, chosen, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, if (temp_explicit) temperature else null, top_p_flag, top_k_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
+            try runGgufServe(io, allocator, model_dir, chosen, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, if (temp_explicit) temperature else null, thinking_temp_flag, top_p_flag, top_k_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
             return;
         }
         // Offline mode only runs with --prompt.
@@ -1515,7 +1821,7 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         };
         log.info("[dist] cluster host at {s}: the worker can join any time\n", .{coordinator});
-        try err_name.check(mlx_engine.api().cluster_connect(io, allocator, coordinator, device, @intFromEnum(mode), group_model, dist_split, dist_size, dist_join_timeout));
+        try err_name.check(mlx_engine.api().cluster_connect(io, allocator, coordinator, device, @backingInt(mode), group_model, dist_split, dist_size, dist_join_timeout));
     }
 
     if (serve_mode) {
@@ -1526,7 +1832,7 @@ pub fn main(init: std.process.Init) !void {
         if (model_dir.len == 0) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
-            try runHeadlessServe(io, allocator, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
+            try runHeadlessServe(io, allocator, discovery_for_registry, dist_model orelse "", drafter_dir orelse "", host, port, ctx_size, timeout, reasoning_budget, thinking_temp_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
             return;
         }
 
@@ -1702,6 +2008,7 @@ pub fn main(init: std.process.Init) !void {
             .default_reasoning_budget = reasoning_budget,
             .default_max_tokens = serve_default_max_tokens,
             .default_temperature = if (temp_explicit) temperature else null,
+            .default_thinking_temperature = thinking_temp_flag,
             .default_top_p = top_p_flag,
             .default_top_k = top_k_flag,
             .default_enable_pld = cli_pld.enable,
@@ -1748,7 +2055,7 @@ const logResolveGgufError = model_discovery.logResolveGgufError;
 /// Registry resident-memory cap: the user's explicit value, or Metal's working-set limit.
 /// 0 = query failed → unlimited (the count cap still applies).
 fn autoResidentMemBytes(explicit: bool, val: u64) u64 {
-    return model_registry_mod.ModelRegistry.residentMemCap(explicit, val, mlx.maxRecommendedWorkingSet());
+    return model_registry_mod.ModelRegistry.residentMemCap(explicit, val, memory_ceiling.deviceWorkingSet());
 }
 
 fn dirBasename(path: []const u8) []const u8 {
@@ -1882,8 +2189,10 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.tokenize_cache_entries = server_mod.tokenize_cache_entries;
     p.launch_warmup_eager = warmup_eager;
     p.warmup_full = warmup_full;
+    p.no_batched_decode = no_batched_decode;
+    p.cache_transfer = server_mod.g_cache_transfer.enabled();
     p.ane_prefill = ane_prefill;
-    p.ane = ane_serve;
+    p.ane = server_mod.launch().ane;
     p.ane_slots = ane_slots;
     p.ane_resolvers = true;
     p.ds4_mtp = ds4_mtp;
@@ -1901,11 +2210,14 @@ fn runHeadlessServe(
     io: std.Io,
     allocator: std.mem.Allocator,
     discovery: ?model_discovery.DiscoveryResult,
+    dist_model: []const u8,
+    drafter_dir: []const u8,
     host: []const u8,
     port: u16,
     ctx_size: u32,
     timeout: u32,
     reasoning_budget: i32,
+    default_thinking_temperature: ?f32,
     max_resident_models: u32,
     max_resident_mem: u64,
     max_resident_mem_explicit: bool,
@@ -1972,8 +2284,9 @@ fn runHeadlessServe(
         .config = stub.config,
         .tok = stub.tok,
         .chat_config = stub.chat_config,
-        .model_dir = "",
+        .model_dir = dist_model,
         .ctx_size = ctx_size,
+        .drafter_dir = drafter_dir,
         .no_initial_load = true,
         .load_vision = false,
         .warmup_eager = false,
@@ -1985,6 +2298,7 @@ fn runHeadlessServe(
         .default_reasoning_budget = reasoning_budget,
         .default_max_tokens = serve_default_max_tokens,
         .default_temperature = null,
+        .default_thinking_temperature = default_thinking_temperature,
         .default_top_p = null,
         .default_top_k = null,
         // Honor the whole --pld/--pld-draft-len/--pld-key-len trio in headless
@@ -2025,6 +2339,7 @@ fn runGgufServe(
     timeout: u32,
     reasoning_budget: i32,
     default_temperature: ?f32,
+    default_thinking_temperature: ?f32,
     default_top_p: ?f32,
     default_top_k: ?u32,
     max_resident_models: u32,
@@ -2108,6 +2423,7 @@ fn runGgufServe(
         .default_reasoning_budget = reasoning_budget,
         .default_max_tokens = serve_default_max_tokens,
         .default_temperature = default_temperature,
+        .default_thinking_temperature = default_thinking_temperature,
         .default_top_p = default_top_p,
         .default_top_k = default_top_k,
         .default_enable_pld = pld.enable,
@@ -2174,7 +2490,7 @@ fn runGgufOffline(
         }
     };
     var stdout_buf: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     try stdout.interface.writeAll("\n");
     var out: Out = .{ .s = s, .w = &stdout.interface };
     const v = s.table.submit(s.handle, 1, &.{

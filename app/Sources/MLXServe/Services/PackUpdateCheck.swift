@@ -104,7 +104,7 @@ enum PackUpdateCheck {
         guard let repo = marker?.repo ?? ModelCard.repoId(localName: m.name) else { return .skipped("no Hugging Face name") }
         if let quant = m.quantFile { return .check(repo: repo, selection: .gguf(quant)) }
         if let sub = marker?.subfolder { return .check(repo: repo, selection: .variant(sub)) }
-        if isMediaModelType(m.mediaModelType) || m.modelType == "laya",
+        if isMediaModelType(m.mediaModelType),
            let bundle = CustomMediaModels.bundle(arch: m.modelType, repoId: repo) {
             let comp = bundle.components.first { $0.repo == repo } ?? bundle.components[0]
             return .check(repo: repo, selection: .media(comp.selection))
@@ -144,9 +144,13 @@ enum PackUpdateCheck {
         let lines = items.map { item -> String in
             guard case .update(let u) = item.check.result else { return item.model.name }
             replacing += u.replaces > 0 ? 1 : 0
-            return "\(item.model.name): \(u.files) \(u.files == 1 ? "file" : "files"), \(SystemMemoryInfo.preciseGB(Double(u.bytes) / 1e9))"
+            return L10n.format(u.files == 1 ? "%@: %lld file, %@" : "%@: %lld files, %@",
+                               item.model.name, Int64(u.files),
+                               SystemMemoryInfo.preciseGB(Double(u.bytes) / 1e9))
         }
-        let note = replacing == 0 ? "" : "\n\n\(replacing == 1 ? "One update replaces" : "\(replacing) updates replace") files you already have."
+        let note = replacing == 0 ? "" : "\n\n" + (replacing == 1
+            ? L10n.text("One update replaces files you already have.")
+            : L10n.format("%lld updates replace files you already have.", Int64(replacing)))
         return lines.joined(separator: "\n") + note
     }
 
@@ -162,9 +166,12 @@ enum PackUpdateCheck {
             case .upToDate: break
             }
         }
-        let words = [("update", "updates"), ("local copy", "local copies"), ("skipped", "skipped"), ("failed", "failed")]
-        let parts = zip(counts, words).filter { $0.0 > 0 }.map { "\($0.0) \($0.0 == 1 ? $0.1.0 : $0.1.1)" }
-        return parts.isEmpty ? "All up to date" : parts.joined(separator: ", ")
+        var parts: [String] = []
+        if counts[0] > 0 { parts.append(L10n.format(counts[0] == 1 ? "%lld update" : "%lld updates", Int64(counts[0]))) }
+        if counts[1] > 0 { parts.append(L10n.format(counts[1] == 1 ? "%lld local copy" : "%lld local copies", Int64(counts[1]))) }
+        if counts[2] > 0 { parts.append(L10n.format("%lld skipped", Int64(counts[2]))) }
+        if counts[3] > 0 { parts.append(L10n.format("%lld failed", Int64(counts[3]))) }
+        return parts.isEmpty ? L10n.text("All up to date") : parts.joined(separator: ", ")
     }
 
     /// A listing's HTTP status and the wanted files, judged against `dir`.
@@ -211,6 +218,23 @@ extension DownloadManager {
             updateChecks[m.id] = await checkForUpdate(m, drafterOff: settings.override(for: m.path)?.drafter == "off")
         }
         updateSweep = nil
+    }
+
+    /// Finish an unfinished download from its My Models row, after a relaunch too: the folder's marker (or
+    /// its name) says which repo and files it is, and only what is missing or partial is fetched into it.
+    func resume(_ m: LocalModel, onFinish: @escaping @MainActor () -> Void) {
+        Task { @MainActor in
+            let check = await checkForUpdate(m, drafterOff: ModelSettingsFile.load().override(for: m.path)?.drafter == "off")
+            let why: String
+            switch check.result {
+            case .update: return startUpdate(check, onFinish: onFinish)
+            case .skipped(let reason): why = "Cannot resume: \(reason)."
+            case .failed: why = "Could not reach Hugging Face."
+            case .upToDate, .localCopy: why = "Nothing to resume: Hugging Face has no missing files for this folder."
+            }
+            presentFailureAlert(repoId: check.repo.isEmpty ? m.name : check.repo, message: why)
+            onFinish()
+        }
     }
 
     private func checkForUpdate(_ m: LocalModel, drafterOff: Bool) async -> UpdateCheck {

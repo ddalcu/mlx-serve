@@ -30,6 +30,10 @@ const EmbedRequest = requests.EmbedRequest;
 const LoadRequest = requests.LoadRequest;
 const GenRequest = requests.GenRequest;
 const UnloadRequest = requests.UnloadRequest;
+const CacheExportRequest = requests.CacheExportRequest;
+const CacheExportOutcome = requests.CacheExportOutcome;
+const CacheImportRequest = requests.CacheImportRequest;
+const CacheImportOutcome = requests.CacheImportOutcome;
 
 /// Most slots one batched decode tick advances.
 pub const MAX_BATCH_GROUP = 32;
@@ -47,6 +51,8 @@ pub const BatchVerdict = enum {
     pad_waste,
     /// A spoken reply: one row a slot, its frames drawn between forwards.
     speech,
+    /// The request names a `--lora-module` adapter: one forward serves one adapter, so it decodes alone.
+    adapter,
 };
 
 /// Options for re-clamping the hot-cache budgets after residency changed.
@@ -204,7 +210,7 @@ pub const Scheduler = struct {
     /// started probing `<model_dir>/drafter` at load: without it here, a server
     /// launched with speculation off re-enabled it on every model switched to.
     /// `drafter_dir` is the launch `--drafter` path and `primary_model_dir` the
-    /// `--model` it belongs to — see `coldLoadDrafterDir` for why it is not
+    /// `--model` (or headless `--dist-model`) it belongs to — see `coldLoadDrafterDir` for why it is not
     /// simply copied across.
     no_drafter: bool,
     drafter_dir: []const u8,
@@ -271,6 +277,10 @@ pub const Scheduler = struct {
     digest_mu: std.Io.Mutex = .init,
 
     max_concurrent: u32,
+    /// The launch's `--no-batched-decode` (`LoadParams`), read by admission.
+    no_batched_decode: bool,
+    /// The launch's cache transfer (`LoadParams.cache_transfer`): a load then hashes its pack for peers.
+    cache_transfer: bool = false,
     /// Phase A7 test hook: when true, `runDecodeTick` forces the batched
     /// kernel even at `active.len == 1`. Set via the `MLX_SERVE_FORCE_BATCHED`
     /// environment variable (`=1` to enable). Test-only — production uses
@@ -296,6 +306,8 @@ pub const Scheduler = struct {
     /// Pending embedding requests (encoder-only models). Same shape as
     /// vision_queue; serviced inline between decode ticks.
     embed_queue: std.ArrayList(*EmbedRequest),
+    cache_export_queue: std.ArrayList(*CacheExportRequest) = .empty,
+    cache_import_queue: std.ArrayList(*CacheImportRequest) = .empty,
     /// Phase D: pending cold-load requests. Conn threads post here via
     /// `scheduler.ensureLoaded`; the inference thread drains between ticks
     /// (load runs after cleanup + vision/embed, before prefill). Multiple
@@ -435,6 +447,14 @@ pub const Scheduler = struct {
 
     pub fn encodeVision(self: *Scheduler, req: *VisionEncodeRequest) !mlx.mlx_array {
         return mlx_engine.encodeVision(self, req);
+    }
+
+    pub fn exportCache(self: *Scheduler, req: *CacheExportRequest) !CacheExportOutcome {
+        return mlx_engine.exportCache(self, req);
+    }
+
+    pub fn importCache(self: *Scheduler, req: *CacheImportRequest) !CacheImportOutcome {
+        return mlx_engine.importCache(self, req);
     }
 };
 

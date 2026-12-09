@@ -10,6 +10,8 @@ run by the engine). `qwen3_next` reuses this plugin's load and forward (`plugins
   batched driver (two slots: decode, verify rows, decode). `served_test.zig` proves the table through the engine's
   plugin driver over the legacy ModelConfig: steps, partial-accept rollbacks, the lookup loop, batched ticks and a
   batched verify, an image prompt on the M-RoPE table across a chunk boundary.
+- `Forward.bidirectional`: a prompt from an empty cache whose gated-attention layers read every row (GDN stays causal),
+  for decision readouts an outside plugin runs through `Host.model_claimant` (`bidirectional_test.zig`, kit `_trunk_probe`).
 - Image towers (Qwen3-VL, MiniCPM-V): the engine runs the tower and builds the position table; the plugin declares
   `placeholder_ids` and `mrope` (interleaved sections, rope dims, the theta spectrum) and splices the rows.
 - Load binds what the engine's loader binds: q|k|v|z|a|b joined (quantized), q|k|v joined on NAX for dense trunks
@@ -33,6 +35,14 @@ run by the engine). `qwen3_next` reuses this plugin's load and forward (`plugins
   projections in place when a drafter binds (`SpecHooks.tile_lanes`). Both proven against the legacy trunk (and
   serial decode along each row's ancestors) in `served_test.zig`. bf16 and MoE
   trunks take DFlash without `exact_drafted` (a bf16 matmul's bits follow its row count; legacy claimed them).
+- `--lora` (`sdk/weights/lora.zig`: PEFT or mlx-lm, the `qwen3_5` module table, `textRef`): `attachLora(Base, ...)`
+  serves the launch's one adapter unfused on a dense trunk (affine, mxfp4/nvfp4/mxfp8, bf16, or Prism) in the trunk's
+  activation dtype; `--lora-module` is refused by name (these refs are fixed at load). `Caps.lora` is set for dense
+  packs only, so the host refuses MoE before reading a weight. An adapted
+  attention projection's decode side copy takes the same adapter; an adapted plain trunk takes no row lane (`row_exact = .off`) and
+  the driver drops `row_exact_covered`, so the `.mma` lane never tiles weights under projections that read MLX's
+  layout. `served_test.zig` proves, per quant mode, zero-B bit-equal to bare and a projection's delta equal to
+  `scale·(x·A)·B`, plus a bound drafter's adapted bits equal to unbound; `tests/test_text_lora.sh` over HTTP.
 - Parse declines: an image tower without M-RoPE sections, rope scaling, no output gate,
   `mlp_only_layers`, pooling, `quantization_config.quant_method` / `expert_quant` / `modules` (ModelOpt, EXL3; Hadamard
   outside `prism_hadamard_qwen35`),
@@ -40,7 +50,8 @@ run by the engine). `qwen3_next` reuses this plugin's load and forward (`plugins
 - ANE prefill (`Caps.ane_prefill`, not Qwen3-Next or Prism): `WeightHooks.layer_weight` lends each dense MLP and
   joined q|k|v / z to the engine's build; a prompt chunk's `Forward.offload` takes them at the legacy seams
   (`GatedMlp`, the GDN projections). `ane_test.zig` proves the build's inputs and the seam against the legacy shell.
-- Not carried by the blocks (so not declared): grouped-verify `projected` slices, int8 prefill.
+- Not carried by the blocks (so not declared): grouped-verify `projected` slices. The `int8_prefill` setting (LOSSY, default on here)
+  reaches a tiled dense trunk through `lane_qmm.setInt8Prefill` (4/6/8-bit; 5-bit declines by name, widths off a multiple of 64 take the fp prefill).
 - Prism packs (`plugins/prism_hadamard_qwen35`) are this plugin's dense trunk with `Config.hadamard_block`: the `.prism`
   body (`Prism` base), one `rht.Registry` per model, f16 activations, an f32 GDN state.
 

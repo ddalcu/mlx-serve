@@ -14,6 +14,8 @@ const ops = @import("../../mlx/ops.zig");
 const log = @import("../../sdk/util/log.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const sse = @import("../../sdk/media/progress.zig");
+const preview = @import("../../sdk/media/preview.zig");
+const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
 const png = @import("../../sdk/media/png.zig");
 const tok_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
@@ -1186,7 +1188,8 @@ pub fn loadDit(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []cons
             .attn = try Attention.load(&w, allocator, attnk, feat, cfg.heads, cfg.kvheads, hd, s),
             .mlp = try SwiGLU.load(&w, allocator, mlpk, feat, mlpdim, s),
         };
-        if (!ane.aneState().media_offload.image) { // the ANE seam reads the packed weights
+        // The ANE seam reads the packed weights, and takes only a quantized DiT: a bf16 one converts as without it.
+        if (!ane.aneState().media_offload.image or !b.mlp.gate.quantized) {
             inline for (.{ &b.attn.wq, &b.attn.wk, &b.attn.wv, &b.attn.gate, &b.attn.wo, &b.mlp.gate, &b.mlp.up }) |l| try l.toW8a8(s);
             try b.mlp.down.toW8a8(s);
             try b.attn.fuseW8a8(s);
@@ -1472,7 +1475,12 @@ pub const GenOpts = struct {
     /// Conditioning rebalance: global gain + per-tapped-layer weights (len 12).
     cond_gain: f32 = 1.0,
     cond_weights: ?[]const f32 = null,
+    /// Real CFG, `uncond + scale·(cond − uncond)` against `negative_prompt`; 1.0 runs one forward per step.
+    guidance_scale: f32 = 1.0,
+    negative_prompt: []const u8 = "",
 };
+
+const TextCond = struct { fused: Array, cos: Array, sin: Array, mask: ?Array };
 
 pub const Engine = struct {
     allocator: std.mem.Allocator,
@@ -1548,6 +1556,34 @@ pub const Engine = struct {
         return .{ .ids = ids, .mask = mask };
     }
 
+    /// One prompt's DiT inputs over [text, image]: the fused text stream, its RoPE, and the mask when pad rows stay.
+    fn textCond(self: *Engine, g: *Graph, allocator: std.mem.Allocator, ids: []const i32, mask: []const i32, opts: GenOpts, h_: u32, w_: u32) !TextCond {
+        var ctx = try self.te.encode(g, ids, mask);
+        if (opts.cond_gain != 1.0 or opts.cond_weights != null) ctx = try applyCondRebalance(g, ctx, opts.cond_gain, opts.cond_weights);
+        // Pad text rows only ever meet a -1e9 mask, so dropping them is exact and
+        // leaves every row valid (no mask); an all-pad prompt keeps the masked layout.
+        const txt_valid = mask[PREFIX_START_IDX..][0..@intCast(ops.shape(ctx)[1])];
+        const kept = try keptRows(allocator, txt_valid);
+        defer allocator.free(kept);
+        const trim = kept.len > 0;
+        if (trim) ctx = try g.take(ctx, try g.fromSlice(i32, kept, &.{@intCast(kept.len)}), 1);
+        const txtlen: usize = @intCast(ops.shape(ctx)[1]);
+        const pos = try buildPositions(allocator, txtlen, h_, w_);
+        defer allocator.free(pos);
+        const valid = try allocator.alloc(i32, txtlen + h_ * w_);
+        defer allocator.free(valid);
+        @memset(valid, 1);
+        if (!trim) @memcpy(valid[0..txtlen], txt_valid);
+        const rope = try buildRope(g, allocator, pos, valid.len, self.dit.cfg.theta);
+        const txt_mask: ?Array = if (trim) null else try outerMask(g, valid[0..txtlen]);
+        return .{
+            .fused = try self.dit.textFusion(g, ctx, txt_mask),
+            .cos = rope.cos,
+            .sin = rope.sin,
+            .mask = if (trim) null else try outerMask(g, valid),
+        };
+    }
+
     /// Full pipeline. ids/mask are the templated 546-length sequence. Returns
     /// [1,3,H,W] f32 in [0,1] (owned mlx array; caller frees).
     pub fn generate(self: *Engine, allocator: std.mem.Allocator, ids: []const i32, mask: []const i32, seed: u64, steps: u32, width: u32, height: u32, progress: ?sse.Progress) !mlx.mlx_array {
@@ -1567,18 +1603,18 @@ pub const Engine = struct {
         const w_ = lat_w / cfg.patch;
         const img_len = h_ * w_;
 
-        // 1. text encode → context [1,512,12,txtdim], validity [512]
+        // 1. the prompt's (and with CFG the negative prompt's) text stream, RoPE and mask
         var stage_t0 = std.Io.Timestamp.now(self.dit.io, .awake);
-        var ctx = try self.te.encode(&g, ids, mask);
-        if (opts.cond_gain != 1.0 or opts.cond_weights != null) ctx = try applyCondRebalance(&g, ctx, opts.cond_gain, opts.cond_weights);
-        // Pad text rows only ever meet a -1e9 mask, so dropping them is exact and
-        // leaves every row valid (no mask); an all-pad prompt keeps the masked layout.
-        const txt_valid = mask[PREFIX_START_IDX..][0..@intCast(ops.shape(ctx)[1])];
-        const kept = try keptRows(allocator, txt_valid);
-        defer allocator.free(kept);
-        const trim = kept.len > 0;
-        if (trim) ctx = try g.take(ctx, try g.fromSlice(i32, kept, &.{@intCast(kept.len)}), 1);
-        const txtlen: usize = @intCast(ops.shape(ctx)[1]);
+        const cond = try self.textCond(&g, allocator, ids, mask, opts, h_, w_);
+        const uncond: ?TextCond = if (opts.guidance_scale != 1.0) blk: {
+            const neg = try self.buildPromptIds(allocator, opts.negative_prompt);
+            defer allocator.free(neg.ids);
+            defer allocator.free(neg.mask);
+            break :blk try self.textCond(&g, allocator, neg.ids, neg.mask, opts, h_, w_);
+        } else null;
+        try ops.eval(cond.fused);
+        if (uncond) |u| try ops.eval(u.fused);
+        const prompt_ms = stageMs(self.dit.io, &stage_t0);
 
         // 2. init noise [1,16,lat_h,lat_w] → patchify [1,img_len,64]
         const key = try g.call(mlx.mlx_random_key, .{seed});
@@ -1586,22 +1622,7 @@ pub const Engine = struct {
         const noise = try g.call(mlx.mlx_random_normal, .{ &nsh, nsh.len, .float32, 0.0, 1.0, key });
         var img = try patchify(&g, try g.astype(noise, .bfloat16), @intCast(cfg.patch));
 
-        // 3. positions, validity, rope, masks (constant across steps)
-        const pos = try buildPositions(allocator, txtlen, h_, w_);
-        defer allocator.free(pos);
-        const valid = try allocator.alloc(i32, txtlen + img_len);
-        defer allocator.free(valid);
-        @memset(valid, 1);
-        if (!trim) @memcpy(valid[0..txtlen], txt_valid);
-
-        const rope = try buildRope(&g, allocator, pos, valid.len, cfg.theta);
-        const full_mask: ?Array = if (trim) null else try outerMask(&g, valid);
-        const txt_mask: ?Array = if (trim) null else try outerMask(&g, valid[0..txtlen]);
-        const fused = try self.dit.textFusion(&g, ctx, txt_mask);
-        try ops.eval(fused);
-        const prompt_ms = stageMs(self.dit.io, &stage_t0);
-
-        // 4. schedule + denoise
+        // 3. schedule + denoise
         const ts = try computeTimesteps(allocator, img_len, steps);
         defer allocator.free(ts);
         const start_step: u32 = @min(opts.start_step, steps - 1);
@@ -1623,25 +1644,59 @@ pub const Engine = struct {
             defer sg.deinit();
             const tc: f32 = @floatCast(ts[i]);
             const tp: f32 = @floatCast(ts[i + 1]);
-            const v = try self.dit.forwardPrebuilt(&sg, img, fused, tc, rope.cos, rope.sin, full_mask);
+            var v = try self.dit.forwardPrebuilt(&sg, img, cond.fused, tc, cond.cos, cond.sin, cond.mask);
+            if (uncond) |u| v = try flow_match.cfgBlend(&sg, v, try self.dit.forwardPrebuilt(&sg, img, u.fused, tc, u.cos, u.sin, u.mask), opts.guidance_scale);
             const next = try g.keep(try flow_match.eulerStep(&sg, img, v, tp - tc, .float32));
             g.drop(img);
             img = next;
             try ops.eval(img);
-            if (progress) |p| p.emit("Generating", @intCast(i + 1 - start_step), run_steps);
+            if (progress) |p| {
+                const step_n: u32 = @intCast(i + 1 - start_step);
+                preview_mlx.step(
+                    p,
+                    &sg,
+                    img,
+                    v,
+                    tp,
+                    preview.wan21,
+                    KreaPreviewCtx{
+                        .patch = @intCast(cfg.patch),
+                        .h = @intCast(h_),
+                        .w = @intCast(w_),
+                        .ch = @intCast(cfg.channels),
+                    },
+                    unpackKreaPreview,
+                    "Generating",
+                    step_n,
+                    run_steps,
+                );
+            }
         }
         const denoise_ms = stageMs(self.dit.io, &stage_t0);
         if (progress) |p| p.emit("Decoding image", steps, steps);
 
-        // 5. unpatchify → [1,16,lat_h,lat_w] → VAE decode → [-1,1] → [0,1]
+        // 4. unpatchify → [1,16,lat_h,lat_w] → VAE decode → [-1,1] → [0,1]
         const latent = try unpatchify(&g, img, @intCast(cfg.patch), @intCast(h_), @intCast(w_), @intCast(cfg.channels));
         const decoded = try self.vae.decode(&g, try g.astype(latent, .float32));
         try ops.eval(decoded);
-        log.info("[krea] stages: prompt {d} ms, denoise {d} ms ({d} steps), vae decode {d} ms\n", .{ prompt_ms, denoise_ms, run_steps, stageMs(self.dit.io, &stage_t0) });
+        log.info("[krea] stages: prompt {d} ms, denoise {d} ms ({d} steps, cfg {d:.2}), vae decode {d} ms\n", .{
+            prompt_ms, denoise_ms, run_steps, if (uncond != null) opts.guidance_scale else 1.0, stageMs(self.dit.io, &stage_t0),
+        });
         // clip(decoded,-1,1)*0.5+0.5
         const clipped = try g.minimum(try g.maximum(decoded, try g.scalar(-1.0, .float32)), try g.scalar(1.0, .float32));
         const half = try g.scalar(0.5, .float32);
         return g.escape(try g.add(try g.mul(clipped, half), half));
+    }
+
+    const KreaPreviewCtx = struct {
+        patch: c_int,
+        h: c_int,
+        w: c_int,
+        ch: c_int,
+    };
+
+    fn unpackKreaPreview(pg: *Graph, x0: Array, ctx: KreaPreviewCtx) !Array {
+        return unpatchify(pg, x0, ctx.patch, ctx.h, ctx.w, ctx.ch);
     }
 
     /// Tokenize + run the pipeline → image [1,3,H,W] f32 [0,1] (owned mlx array;
@@ -2281,8 +2336,8 @@ test "RGBA tensor PNG roundtrip preserves transparent and half-transparent pixel
     var width: c_int = 0;
     var height: c_int = 0;
     var channels: c_int = 0;
-    const decoded = stb.stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &width, &height, &channels, 4);
-    try testing.expect(decoded != null);
+    const decoded = stb.stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &width, &height, &channels, 4) orelse
+        return error.TestUnexpectedResult;
     defer stb.stbi_image_free(decoded);
     try testing.expectEqual(@as(c_int, 4), channels);
     try testing.expectEqual(@as(c_int, 3), width);

@@ -27,6 +27,7 @@ const group_cost = @import("../spec/mtp_group_cost.zig");
 const group_planner = @import("../spec/mtp_group_planner.zig");
 const ane_mod = @import("../../../sdk/ane/offload.zig");
 const scheduler_mod = @import("../scheduler.zig");
+const recall_mod = @import("../spec/recall.zig");
 
 const Transformer = transformer_mod.Transformer;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -78,6 +79,8 @@ pub const Generator = struct {
     last_cache_clear_step: u32 = 0,
     max_tokens: u32,
     sampling: SamplingParams,
+    /// Answer-phase temperature saved at init so `sampling.temperature` can switch at think boundaries.
+    answer_temperature: f32 = 1.0,
     prompt_tokens: u32,
     completion_tokens: u32,
     finish_reason: []const u8,
@@ -148,6 +151,17 @@ pub const Generator = struct {
     /// PLD's counterpart of the `gen.mtp != null` / `gen.drafter != null`
     /// conjuncts; PLD has no model handle, so the bit has to be explicit.
     pld_enabled: bool = false,
+    // ── Recall (sdk/recall) state ──
+    // Per-stream reader over the persistent token-id record, armed on the
+    // first PLD step that misses an in-context lookup; freed in `deinit`, which
+    // also records the request's prompt delta + reply into the record.
+    recall: ?recall_mod.Reader = null,
+    /// Monotonic step counter feeding the reader's quiet-round arithmetic.
+    recall_round: u64 = 0,
+    /// This request's peer is loopback: the record's trust lane. Keyed/LAN
+    /// peers keep it false, so they never read or write the shared record
+    /// unless the operator started the server with --recall-shared.
+    recall_loopback: bool = false,
     /// Stats for PLD benchmark logging. `pld_attempted` counts every step
     /// where lookup found a candidate (so a verify forward ran);
     /// `pld_accepted_tokens` is the cumulative number of *drafted* tokens
@@ -164,6 +178,12 @@ pub const Generator = struct {
     /// chokepoint when the request samples (temp ≥ 0.01, top_k ≠ 1) and the
     /// stochastic arm isn't env-killed; meaningless unless `dspark_enabled`.
     dspark_stochastic: bool = false,
+    /// The stochastic arm's typical pair (`dspark.Rule.typical`, LOSSY: the request's `mtp_acceptance`, or a served
+    /// drafter's `default_typical`), null for the exact rule. Copied drafts keep the exact rule whatever it is
+    /// (`dspark.draftRule`).
+    dspark_typical: ?mtp_acceptance.Typical = null,
+    /// Sampled rounds the typical rule decided (`dspark.stochasticVerdict`), for `[spec-stats] dspark typical`.
+    dspark_typical_rounds: u64 = 0,
     dspark_attempted: u64 = 0,
     dspark_accepted_tokens: u64 = 0,
     /// Rounds whose drafts were copied from the context (`dsparkCopyStep`), included in `dspark_attempted`.
@@ -215,6 +235,8 @@ pub const Generator = struct {
     dflash_pol: ?DflashPol = null,
     /// Stats: rounds drafted from the context (no assistant forward), the tokens they proposed and the ones kept.
     dflash_copies: u64 = 0,
+    /// Recall grafts: copy rounds whose draft came from the persistent record.
+    dflash_recalls: u64 = 0,
     dflash_copy_drafted: u64 = 0,
     dflash_copy_accepted: u64 = 0,
     /// Stats: rounds that verified one row (no drafts), whether or not the assistant drafted for them.
@@ -229,6 +251,10 @@ pub const Generator = struct {
     dflash_pending_rounds: u32 = 0,
     /// Positions those parked captures cover (a forced commit parks several rows at once).
     dflash_pending_rows: u32 = 0,
+    /// Rounds served by the resident MTP head during a DFlash request (`[spec-stats]`).
+    dflash_mtp_rounds: u64 = 0,
+    /// Rounds elapsed in the current MTP fallback stretch (lets MTP's depth planner settle before sampling).
+    dflash_mtp_stretch_rounds: u32 = 0,
     /// Tree rounds that verified a context copy: consecutive ones that kept
     /// none of it, and rounds left without copies after four of those.
     dflash_copy_misses: u8 = 0,
@@ -266,7 +292,7 @@ pub const Generator = struct {
     /// Installed verifier route; selected once at init, not checked per token.
     mtp_accept_graph: MtpGraphFn = mtpBatchedExactGraph,
     mtp_accept_prefix: mtp_acceptance.PrefixFn = mtp_acceptance.exactPrefix,
-    mtp_accept_param: f32 = 0,
+    mtp_accept_param: mtp_acceptance.Param = .{},
     /// A sampled request drafts only depth 0 from the draft sampler, every later depth by argmax.
     mtp_greedy_tail: bool = false,
     /// A row-exact trunk verifies sampled rounds with the serial sampler itself:
@@ -576,6 +602,35 @@ pub const Generator = struct {
         return 0;
     }
 
+    /// Whether this request may touch the record at all: its peer is
+    /// loopback, or the operator passed --recall-shared.
+    pub fn recallLaneOk(self: *const Generator) bool {
+        return self.recall_loopback or recall_mod.shared_state.get().shared;
+    }
+
+    /// Recall: arm the per-stream reader on first use from any spec path
+    /// (PLD arms in nextPld; the DFlash rounds arm here). Null when Recall
+    /// is off, the request's peer is outside the record's trust lane, or the
+    /// tokenizer has no record.
+    pub fn recallArm(self: *Generator) ?*recall_mod.Reader {
+        if (!self.recallLaneOk()) return null;
+        if (self.recall == null and recall_mod.shared_state.get().enabled) {
+            self.recall = recall_mod.armReader(self.tok);
+        }
+        return if (self.recall) |*rd| rd else null;
+    }
+
+    /// Recall: the one record-ask helper every spec path shares (PLD's miss
+    /// path, the DFlash tree round, the DFlash copy round). `window` is the
+    /// trailing committed context — tailWindow for the DFlash paths, the
+    /// committed slice for PLD. Owned by the reader until the next ask.
+    pub fn recallAsk(self: *Generator, window: []const u32, most: usize) ?[]const u32 {
+        const rd = self.recallArm() orelse return null;
+        self.recall_round += 1;
+        const copy = rd.propose(window, most, self.recall_round);
+        return if (copy.len >= 2) copy else null;
+    }
+
     pub fn deinit(self: *Generator, allocator: std.mem.Allocator) void {
         // A GPU-arm PLE settle still owed dies with the slot's history (the finish settled it first when the cache kept it).
         self.xfm.discardDeferredPle(&self.ctx);
@@ -604,6 +659,20 @@ pub const Generator = struct {
             st.deinit();
             st.a.destroy(st);
             self.speech = null;
+        }
+        // Recall (sdk/recall): what this request read and wrote goes into
+        // the persistent record — every spec mode ends here, so MTP/drafter/
+        // plain requests record too. Must run BEFORE `prompt_ids_owned` is
+        // freed. A null store (recall off, or an unopenable record) is a
+        // no-op.
+        if (self.recall) |*rd| {
+            rd.deinit();
+            self.recall = null;
+        }
+        if (self.recallLaneOk()) {
+            // Off the inference thread: the worker owns the dedup walk and
+            // the writes; this only copies the ids out.
+            _ = recall_mod.finishRequestAsync(self.tok, self.prompt_ids_owned, self.generated_ids.items);
         }
         if (self.prompt_ids_alloc) |a| {
             a.free(self.prompt_ids_owned);
@@ -732,6 +801,8 @@ pub const Generator = struct {
     pub const dflashContextLen = @import("../spec/dflash.zig").dflashContextLen;
     pub const dflashSettle = @import("../spec/dflash.zig").dflashSettle;
     pub const dflashRecordDrafted = @import("../spec/dflash.zig").dflashRecordDrafted;
+    pub const dflashMtpFallbackActive = @import("../spec/dflash.zig").dflashMtpFallbackActive;
+    pub const dflashDrainMtpToDflash = @import("../spec/dflash.zig").dflashDrainMtpToDflash;
     pub const dflashPlainMs = @import("../spec/dflash.zig").dflashPlainMs;
     pub const dflashRowsFor = @import("../spec/dflash.zig").dflashRowsFor;
     pub const dflashPolicyRows = @import("../spec/dflash.zig").dflashPolicyRows;
@@ -769,12 +840,14 @@ pub const Generator = struct {
     pub const mtpLookupChain = @import("../spec/mtp/chain.zig").mtpLookupChain;
     pub const MtpLazyVerdict = @import("../spec/mtp/chain.zig").MtpLazyVerdict;
     pub const mtpLazyVerdict = @import("../spec/mtp/chain.zig").mtpLazyVerdict;
+    pub const mtpLazyVerdictStochastic = @import("../spec/mtp/chain.zig").mtpLazyVerdictStochastic;
     const concatIds = @import("../spec/mtp/chain.zig").concatIds;
     pub const LazyGate = @import("../spec/mtp/chain.zig").LazyGate;
     pub const mtpLazyPredraftAllowedFor = @import("../spec/mtp/chain.zig").mtpLazyPredraftAllowedFor;
     const mtpLazyPredraftEnabled = @import("../spec/mtp/chain.zig").mtpLazyPredraftEnabled;
     pub const mtpLazyGate = @import("../spec/mtp/chain.zig").mtpLazyGate;
     pub const mtpLazyPreDraft = @import("../spec/mtp/chain.zig").mtpLazyPreDraft;
+    pub const mtpLazyPreDraftStochastic = @import("../spec/mtp/chain.zig").mtpLazyPreDraftStochastic;
     pub const mtpLazyKeeps = @import("../spec/mtp/chain.zig").mtpLazyKeeps;
     pub const mtpPreDraftResolve = @import("../spec/mtp/chain.zig").mtpPreDraftResolve;
     const mtpPaddedHeadEnabled = @import("../spec/mtp/chain.zig").mtpPaddedHeadEnabled;
@@ -1008,7 +1081,86 @@ pub const Generator = struct {
     pub const nextConstrainedToken = @import("step.zig").nextConstrainedToken;
     pub const checkStop = @import("step.zig").checkStop;
     pub const startAsyncForward = @import("step.zig").startAsyncForward;
+
+    /// Keep `sampling.temperature` aligned with `think_bound` (including a materialized `next_token_id`).
+    pub fn syncThinkingTemperature(self: *Generator) void {
+        const pending: ?u32 = if (!self.has_pending_token) self.next_token_id else null;
+        self.syncThinkingTemperatureWithPending(pending);
+    }
+
+    /// Keep `sampling.temperature` aligned with `think_bound` right after `next_token_id` was appended to `generated_ids`.
+    pub fn syncThinkingTemperatureCommitted(self: *Generator) void {
+        self.syncThinkingTemperatureWithPending(null);
+    }
+
+    fn syncThinkingTemperatureWithPending(self: *Generator, pending: ?u32) void {
+        const tt = self.sampling.thinking_temperature orelse return;
+        const tb = self.sampling.think_bound orelse return;
+        tb.observe(self.generated_ids.items);
+        self.sampling.temperature = if (tb.inThinkAfter(pending)) tt else self.answer_temperature;
+    }
+
+    pub const PipelinedPhaseSplit = struct { trigger_id: u32, alt_temp: f32 };
+
+    /// Trigger token and alternate temperature for the pipelined GPU `where`, or null when inactive.
+    pub fn pipelinedPhaseSplit(self: *const Generator) ?PipelinedPhaseSplit {
+        const tt = self.sampling.thinking_temperature orelse return null;
+        if (tt == self.answer_temperature) return null;
+        const tb = self.sampling.think_bound orelse return null;
+        const trigger_id = tb.flipTriggerId() orelse return null;
+        return .{ .trigger_id = trigger_id, .alt_temp = if (tb.in_think) self.answer_temperature else tt };
+    }
+
+    /// First index in `drafts` that crosses a thinking-temperature phase boundary, or null.
+    pub fn thinkingTempBoundary(self: *const Generator, pending: u32, drafts: []const u32) ?usize {
+        const tt = self.sampling.thinking_temperature orelse return null;
+        if (tt == self.answer_temperature) return null;
+        const tb = self.sampling.think_bound orelse return null;
+        return tb.phaseChangeIndex(pending, drafts);
+    }
+
+    /// Whether `pending` flips `in_think` under an active split thinking temperature.
+    pub fn thinkingTempChangesOn(self: *const Generator, pending: u32) bool {
+        const tt = self.sampling.thinking_temperature orelse return false;
+        if (tt == self.answer_temperature) return false;
+        const tb = self.sampling.think_bound orelse return false;
+        return tb.inThinkAfter(pending) != tb.in_think;
+    }
 };
 
 // ── tests ──
+
+test "Generator: syncThinkingTemperature switches temperature on think close and thinkingTempBoundary clamps crossing drafts" {
+    const CLOSE: u32 = 11;
+    const OPEN: u32 = 10;
+    const forced = [_]u32{CLOSE};
+    var tb = @import("../../../sdk/request/forced.zig").ThinkBound{
+        .budget = std.math.maxInt(u32),
+        .opener_id = OPEN,
+        .closer_id = CLOSE,
+        .forced = &forced,
+        .in_think = true,
+    };
+    var gen: Generator = undefined;
+    gen.sampling = .{ .temperature = 0.9, .thinking_temperature = 0.9, .think_bound = &tb };
+    gen.answer_temperature = 0.6;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.has_pending_token = false;
+    gen.next_token_id = 5;
+
+    // Still thinking: stays at 0.9 and flags drafts that cross `</think>`.
+    gen.syncThinkingTemperature();
+    try testing.expectApproxEqAbs(@as(f32, 0.9), gen.sampling.temperature, 1e-6);
+    try testing.expectEqual(@as(?usize, 1), gen.thinkingTempBoundary(5, &.{ 6, CLOSE, 7, 8 }));
+    try testing.expect(!gen.thinkingTempChangesOn(5));
+    try testing.expect(gen.thinkingTempChangesOn(CLOSE));
+
+    // Once `next_token_id` is `</think>`, temperature flips to 0.6 before the next round drafts.
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 5, 6 });
+    gen.next_token_id = CLOSE;
+    gen.syncThinkingTemperature();
+    try testing.expectApproxEqAbs(@as(f32, 0.6), gen.sampling.temperature, 1e-6);
+    try testing.expectEqual(@as(?usize, null), gen.thinkingTempBoundary(CLOSE, &.{ 7, 8 }));
+}
 

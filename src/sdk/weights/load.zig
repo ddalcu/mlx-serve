@@ -24,14 +24,24 @@ pub fn loadWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
 /// `dsv41` also reads past the page cache (`nocache_reader`): its weights all load at init, and a pack near the
 /// RAM size would have them compressed under the file cache.
 /// `skip`: a tensor it names never enters the map (qwen4's embedded n-gram table, read from disk per lookup).
+/// Optional per-tensor key predicate passed by a plugin (`WeightHooks.keep_key`). When an index maps
+/// keys to shards, shards with zero kept keys are skipped before opening; boundary shards drop unkept
+/// keys before narrowing or inserting into the weight map.
+pub const KeepKey = struct {
+    ctx: *const anyopaque,
+    keep: *const fn (ctx: *const anyopaque, key: []const u8) bool,
+};
+
 pub const LoadOpts = struct {
     vision: bool = false,
     modelopt: bool = false,
     audio_tower: bool = false,
     keep_f16: bool = false,
     skip: ?*const fn (key: []const u8) bool = null,
+    keep_key: ?KeepKey = null,
     defer_qwen4_norms: bool = false,
     dsv41: bool = false,
+    nocache: bool = false,
     shard: []const u8 = "",
     owners: ?*const Owners = null,
     carriers: ?*const Carriers = null,
@@ -176,6 +186,15 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
     var scan_arena = std.heap.ArenaAllocator.init(allocator);
     defer scan_arena.deinit();
     var owners: ?Owners = indexOwners(io, scan_arena.allocator(), dir);
+    var kept_shards: ?std.StringHashMapUnmanaged(void) = null;
+    if (opts.keep_key) |kk| if (owners) |o| {
+        var ks: std.StringHashMapUnmanaged(void) = .empty;
+        var oit = o.iterator();
+        while (oit.next()) |e| {
+            if (kk.keep(kk.ctx, e.key_ptr.*)) try ks.put(scan_arena.allocator(), e.value_ptr.*, {});
+        }
+        kept_shards = ks;
+    };
     var carriers: Carriers = .empty;
     var hbuf: []u8 = &.{};
     if (owners) |_| hbuf = scan_arena.allocator().alloc(u8, 1 << 20) catch hbuf;
@@ -191,6 +210,7 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
             if (entry.kind != .file and entry.kind != .sym_link) continue;
             if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
             if (referenced) |r| if (!r.contains(entry.name)) continue;
+            if (kept_shards) |ks| if (!ks.contains(entry.name)) continue;
             var hlen: usize = 0;
             if (hbuf.len > 0 and pack.packDir().safetensors_header(pack.packDir().ctx, .of(entry.name), hbuf.ptr, hbuf.len, &hlen).isOk()) {
                 for (headerWeights(scan_arena.allocator(), hbuf[0..hlen])) |e| {
@@ -212,6 +232,7 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
             log.warn("skipping {s}: not named by model.safetensors.index.json\n", .{entry.name});
             continue;
         };
+        if (kept_shards) |ks| if (!ks.contains(entry.name)) continue;
 
         const path_slice = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, entry.name });
         defer allocator.free(path_slice);
@@ -233,6 +254,7 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
         var kit = r.keyIterator();
         while (kit.next()) |name| {
             if (std.mem.indexOfScalar(u8, name.*, '/') == null or std.mem.indexOf(u8, name.*, "..") != null) continue;
+            if (kept_shards) |ks| if (!ks.contains(name.*)) continue;
             const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ model_dir, name.* }, 0);
             defer allocator.free(path);
             log.info("Loading {s}...\n", .{name.*});
@@ -315,6 +337,7 @@ pub fn viewByteAffineWeights(weights: *Weights, s: mlx.mlx_stream) !void {
 /// below any quant noise floor.
 pub fn narrowsLoadedF16(key: []const u8, ndim: usize, dtype: mlx.mlx_dtype) bool {
     if (dtype != .float16) return false;
+    if (std.mem.endsWith(u8, key, ".suh") or std.mem.endsWith(u8, key, ".svh")) return false;
     if (std.mem.endsWith(u8, key, ".scales") or std.mem.endsWith(u8, key, ".biases")) return true;
     return ndim == 1;
 }
@@ -363,7 +386,7 @@ pub fn loadSafetensorsFile(
     var meta_map = mlx.mlx_map_string_to_string_new();
     defer _ = mlx.mlx_map_string_to_string_free(meta_map);
 
-    if (opts.dsv41 and comptime builtin.os.tag.isDarwin())
+    if ((opts.dsv41 or opts.nocache) and comptime builtin.os.tag.isDarwin())
         try @import("nocache_reader.zig").loadSafetensors(&tensor_map, &meta_map, path, s)
     else
         try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path, s));
@@ -422,6 +445,7 @@ pub fn loadSafetensorsFile(
             continue;
         }
         if (!keepsTensor(key_str, opts) or (if (opts.skip) |skip| skip(key_str) else false) or
+            (if (opts.keep_key) |kk| !kk.keep(kk.ctx, key_str) else false) or
             (opts.dsv41 and dsv41DropsKey(key_str, opts.vision)))
         {
             _ = mlx.mlx_array_free(value);
@@ -615,4 +639,48 @@ pub fn dequantizeSmall(w: *mlx.mlx_array, sc: *mlx.mlx_array, bi: *mlx.mlx_array
     w.* = d;
     sc.* = mlx.mlx_array_new();
     bi.* = mlx.mlx_array_new();
+}
+
+test "weights load: keep_key skips unowned shards before open and filters boundary shards per tensor" {
+    const testing = std.testing;
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const header = "{\"layers.15.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"layers.16.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}";
+    var shard_buf: [8 + header.len + 8]u8 = undefined;
+    std.mem.writeInt(u64, shard_buf[0..8], header.len, .little);
+    @memcpy(shard_buf[8..][0..header.len], header);
+    std.mem.writeInt(u32, shard_buf[8 + header.len ..][0..4], @bitCast(@as(f32, 1.5)), .little);
+    std.mem.writeInt(u32, shard_buf[8 + header.len + 4 ..][0..4], @bitCast(@as(f32, 2.5)), .little);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard-kept.safetensors", .data = &shard_buf });
+    // Corrupt bytes prove the loader never opens a shard whose keys are all rejected by keep_key.
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard-unkept.safetensors", .data = "NOT-SAFETENSORS" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"layers.0.w\":\"shard-unkept.safetensors\",\"layers.15.w\":\"shard-kept.safetensors\",\"layers.16.w\":\"shard-kept.safetensors\"}}",
+    });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const Filter = struct {
+        start: u32,
+        fn keep(ctx: *const anyopaque, key: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            if (!std.mem.startsWith(u8, key, "layers.")) return false;
+            const dot = std.mem.indexOfScalarPos(u8, key, 7, '.') orelse return false;
+            const idx = std.fmt.parseInt(u32, key[7..dot], 10) catch return false;
+            return idx >= self.start;
+        }
+    };
+    const filter: Filter = .{ .start = 16 };
+    var w = try loadWeightsOpt(io, a, dir_path, .{ .keep_key = .{ .ctx = &filter, .keep = &Filter.keep } });
+    defer w.deinit();
+    try testing.expectEqual(@as(u32, 1), w.count());
+    try testing.expect(w.get("layers.16.w") != null);
+    try testing.expect(w.get("layers.15.w") == null);
+    try testing.expect(w.get("layers.0.w") == null);
 }

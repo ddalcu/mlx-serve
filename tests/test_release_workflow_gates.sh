@@ -7,8 +7,10 @@
 # Store-only block is staged by release.yml too, and FAST_DEV (default 0, Debug Swift only under its gate, one
 # ReleaseFast default, `-Doptimize=Debug` only under the ZIG_DEBUG gate, which is FAST_DEV-only and refused by name,
 # signing skipped only with the staging that invalidates it, the FAST_DEV exit after signing and before notarizing).
+# ci.yml, linux.yml, windows.yml and the two one-shot build scripts: only a pull request builds below ReleaseFast or
+# strips the test binary, and only main saves Actions caches (the MLX and ds4 stages aside).
 #
-#   ./tests/test_release_workflow_gates.sh   # hermetic: PyYAML parse, no runners
+#   ./tests/test_release_workflow_gates.sh   # hermetic: PyYAML parse, no runners (ci.yml's `gates` job runs it)
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,7 +19,7 @@ PY=python3
 [ -x venv/bin/python3 ] && PY=venv/bin/python3
 
 "$PY" - <<'EOF'
-import re, sys, yaml
+import glob, re, sys, yaml
 
 FAIL = 0
 def check(cond, msg):
@@ -205,7 +207,7 @@ check(tz_pin(wf_text) == tz_pin(build_sh),
       "release.yml and app/build.sh compute CalVer in the SAME timezone")
 
 # ── Third-party attribution must travel WITH the binaries. The shipped binary
-# links Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels, jinja.cpp), and
+# links Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels), and
 # section 4 conditions redistribution on the recipient getting the license text
 # and the NOTICE attributions. Nothing pinned that those files leave the repo,
 # and for months they did not: every packaging path shipped the binary alone.
@@ -437,5 +439,148 @@ formula = open("Formula/mlx-serve.rb").read()
 check(re.search(r'"@rpath/libmlx\.dylib",\s*"#\{libexec\}/libmlx\.dylib",\s*"#\{bin\}/mlx-serve"', formula),
       "formula repoints the binary's @rpath/libmlx.dylib into libexec")
 
+# ── Only a pull request may build below ReleaseFast: linux-assets and windows-assets attach what the push and
+# dispatch runs built.
+DEBUG_ON_PR = "${{ github.event_name == 'pull_request' && 'Debug' || 'ReleaseFast' }}"
+STRIP_ON_PR = "${{ github.event_name == 'pull_request' && '-Dstrip' || '' }}"
+
+def code_of(path):
+    return "\n".join(l for l in open(path).read().splitlines() if not l.lstrip().startswith("#"))
+
+workflows = {n: yaml.safe_load(open(f".github/workflows/{n}")) for n in ("ci.yml", "linux.yml", "windows.yml")}
+
+release_modes = re.findall(r"-Doptimize=(\w+)", code_of(".github/workflows/release.yml"))
+check(release_modes and set(release_modes) == {"ReleaseFast"}, "every release.yml build is ReleaseFast")
+
+linux = workflows["linux.yml"]
+# `-Dunits` and `-Dstrip` too: push and dispatch build the shipped binary as one unit, with debug info.
+ARGS_ON_PR = r"\$\{\{ github\.event_name == 'pull_request' && '[^']*' \|\| '' \}\}"
+for name in ("linux.yml", "windows.yml"):
+    cwf, cuda = workflows[name], workflows[name]["jobs"]["cuda"]
+    check(cuda["env"].get("ZIG_OPTIMIZE") == DEBUG_ON_PR,
+          f"{name} builds Debug on pull requests and ReleaseFast otherwise")
+    args = str(cuda["env"].get("ZIG_BUILD_ARGS", ""))
+    check(args == "" or re.fullmatch(ARGS_ON_PR, args),
+          f"{name} passes extra zig build arguments on pull requests only")
+    elsewhere = str(cwf.get("env", {})) + str(cuda["steps"])
+    for var in ("ZIG_OPTIMIZE", "ZIG_BUILD_ARGS"):
+        check(var not in elsewhere, f"no other {name} scope or step overrides {var}")
+    check("-Doptimize" not in args, f"{name} sets no optimize mode through ZIG_BUILD_ARGS")
+
+check(re.findall(r'-Doptimize=("[^"]*"|\S+)', code_of("scripts/build-linux.sh"))
+      == ['"${ZIG_OPTIMIZE:-ReleaseFast}"'],
+      "build-linux.sh defaults to ReleaseFast, in exactly one place")
+ps1 = code_of("scripts/build-windows.ps1")
+check(re.findall(r"^\$optimize = .*$", ps1, re.M)
+      == ['$optimize = if ($env:ZIG_OPTIMIZE) { $env:ZIG_OPTIMIZE } else { "ReleaseFast" }']
+      and re.findall(r"-Doptimize=[^\s\"]+", ps1) == ["-Doptimize=$optimize"],
+      "build-windows.ps1 defaults to ReleaseFast, in exactly one place")
+
+ci_jobs = workflows["ci.yml"]["jobs"]
+server = [s for s in ci_jobs["zig"]["steps"]
+          if re.search(r"^\s*zig build(\s+-|\s*$)", str(s.get("run", "")), re.M)]
+
+def builds_release_off_pr(step):
+    if "-Doptimize=ReleaseFast" in step["run"]:
+        return True
+    return '-Doptimize="$OPTIMIZE"' in step["run"] and step.get("env", {}).get("OPTIMIZE") == DEBUG_ON_PR
+
+check(len(server) == 1 and builds_release_off_pr(server[0]),
+      "ci.yml's zig job builds ReleaseFast outside pull requests")
+check(len(server) == 1 and "-Dstrip" in server[0]["run"].split(),
+      "ci.yml's zig job build stays stripped")
+test_runs = [str(s.get("run", "")) for s in ci_jobs["zig-test"]["steps"]
+             if "zig build test" in str(s.get("run", ""))]
+check(len(test_runs) == 1 and STRIP_ON_PR in test_runs[0]
+      and "-Dstrip" not in test_runs[0].replace(STRIP_ON_PR, ""),
+      "ci.yml strips the test binary on pull requests only")
+
+# ── The 10 GB Actions cache cap: only main saves. The MLX and ds4 stages take an hour to rebuild, so a pull request
+# that changes their inputs keeps its own copy.
+PR_MAY_SAVE = {"Cache MLX stage", "Cache ds4 stage", "Save MLX stage"}
+MAIN_ONLY = "github.ref == 'refs/heads/main'"
+for name, cwf in workflows.items():
+    cache_steps = [s for j in cwf["jobs"].values() for s in j["steps"]
+                   if str(s.get("uses", "")).startswith(("actions/cache@", "actions/cache/save@"))
+                   and s.get("name") not in PR_MAY_SAVE]
+    check(all(s["uses"].startswith("actions/cache/save@") for s in cache_steps),
+          f"{name} saves caches only through actions/cache/save steps, MLX and ds4 stages aside")
+    for s in cache_steps:
+        cond = str(s.get("if", ""))
+        check(MAIN_ONLY in cond and "||" not in cond, f"{name}: '{s.get('name')}' saves from main only")
+
+# ── Cross-platform CI caches: global Zig caches, stage skips, warm Linux CUDA skip, Windows speedups, --summary all.
+def cache_steps(job_dict):
+    return {s.get("name", ""): s for s in job_dict.get("steps", [])}
+
+cwf = workflows["ci.yml"]
+for jname in ("zig", "zig-test"):
+    csteps = cache_steps(cwf["jobs"][jname])
+    r_art = csteps.get("Restore Zig build artifacts", {})
+    s_art = csteps.get("Save Zig build artifacts", {})
+    r_glb = csteps.get("Restore Zig global cache", {})
+    s_glb = csteps.get("Save Zig global cache", {})
+    check(r_art.get("with", {}).get("path", "").strip() == ".zig-cache"
+          and s_art.get("with", {}).get("path", "").strip() == ".zig-cache",
+          f"ci.yml {jname}: .zig-cache does not bundle ~/.cache/zig")
+    check(r_glb.get("with", {}).get("path", "").strip() == "~/.cache/zig"
+          and s_glb.get("with", {}).get("path", "").strip() == "~/.cache/zig",
+          f"ci.yml {jname}: Zig global cache targets ~/.cache/zig")
+    gk = r_glb.get("with", {}).get("key", "")
+    check(gk.startswith("zig-global-macos-arm64-")
+          and "hashFiles('scripts/fetch-zig.sh')" in gk
+          and "steps.stage.outputs.xcode" in gk
+          and s_glb.get("with", {}).get("key", "") == gk,
+          f"ci.yml {jname}: Zig global cache key hashes fetch-zig.sh + xcode")
+    check("steps.zigglobal.outputs.cache-hit != 'true'" in str(s_glb.get("if", "")),
+          f"ci.yml {jname}: Zig global cache skips save on cache hit")
+
+ci_build_run = str(cache_steps(cwf["jobs"]["zig"]).get("Build mlx-serve (Zig)", {}).get("run", ""))
+check("--summary all" in ci_build_run, "ci.yml zig build passes --summary all")
+
+zig_stage = yaml.safe_load(open(".github/actions/zig-stage/action.yml"))
+zsteps = {s.get("name", ""): s for s in zig_stage["runs"]["steps"]}
+check("steps.mlxcache.outputs.cache-hit != 'true'" in str(zsteps.get("Build mlx + mlx-c (NAX-enabled)", {}).get("if", "")),
+      "zig-stage skips redundant xcrun/build-mlx.sh on mlx-stage cache hit")
+
+lsteps = cache_steps(linux["jobs"]["cuda"])
+l_r_glb = lsteps.get("Restore Zig global cache", {})
+l_s_glb = lsteps.get("Save Zig global cache", {})
+l_gk = l_r_glb.get("with", {}).get("key", "")
+check(l_r_glb.get("with", {}).get("path", "").strip() == "~/.cache/zig"
+      and l_s_glb.get("with", {}).get("path", "").strip() == "~/.cache/zig",
+      "linux.yml: Zig global cache targets ~/.cache/zig")
+check(l_gk.startswith("zig-global-") and "runner.os" in l_gk and "runner.arch" in l_gk
+      and "hashFiles('scripts/fetch-zig.sh')" in l_gk and l_s_glb.get("with", {}).get("key", "") == l_gk,
+      "linux.yml: Zig global cache key hashes OS/arch + fetch-zig.sh")
+l_apt_run = str(lsteps.get("Install CUDA 13, cuDNN and build dependencies", {}).get("run", ""))
+check('if [ "$WARM" = true ]; then' in l_apt_run and "skipping CUDA 13" in l_apt_run,
+      "linux.yml: warm runs skip CUDA 13 + cuDNN apt install")
+l_dep_run = str(lsteps.get("Check every library resolves (libcuda.so.1 comes with the driver)", {}).get("run", ""))
+check("readelf -d" in l_dep_run and "(NEEDED)" in l_dep_run,
+      "linux.yml: verifies direct DT_NEEDED entries via readelf -d")
+
+wwf = workflows["windows.yml"]
+wsteps = cache_steps(wwf["jobs"]["cuda"])
+w_r_glb = wsteps.get("Restore Zig global cache", {})
+w_s_glb = wsteps.get("Save Zig global cache", {})
+w_gk = w_r_glb.get("with", {}).get("key", "")
+check(w_r_glb.get("with", {}).get("path", "").strip() == "~/AppData/Local/zig"
+      and w_s_glb.get("with", {}).get("path", "").strip() == "~/AppData/Local/zig",
+      "windows.yml: Zig global cache targets %LOCALAPPDATA%\\zig")
+check(w_gk.startswith("zig-global-") and "runner.os" in w_gk and "runner.arch" in w_gk
+      and "hashFiles('scripts/fetch-zig.sh')" in w_gk and w_s_glb.get("with", {}).get("key", "") == w_gk,
+      "windows.yml: Zig global cache key hashes OS/arch + fetch-zig.sh")
+w_def = str(wsteps.get("Exclude workspace and Zig cache from Windows Defender", {}).get("run", ""))
+check("Add-MpPreference" in w_def and "GITHUB_WORKSPACE" in w_def and "LOCALAPPDATA" in w_def,
+      "windows.yml: best-effort Defender exclusions on workspace and LOCALAPPDATA\\zig")
+
+check("--summary all" in code_of("scripts/build-linux.sh"),
+      "scripts/build-linux.sh passes --summary all")
+check("--summary all" in ps1,
+      "scripts/build-windows.ps1 passes --summary all")
+
 sys.exit(FAIL)
 EOF
+
+python3 scripts/swiftpm_checkouts_match_test.py

@@ -1,5 +1,6 @@
 //! extractResponseId, extractCompletedStatus; get/delete/compact, handleResponsesInner
 
+const auth = @import("../../http/auth.zig");
 const std = @import("std");
 const ablation = @import("../ablation.zig");
 const schema_check = @import("../schema_check.zig");
@@ -20,7 +21,8 @@ const http_server = @import("../../http/server.zig");
 
 const Conn = @import("../../http/conn.zig").Conn;
 const spec_gate_threshold = @import("../request_options.zig").spec_gate_threshold;
-const resolveKvAttnFused = @import("../request_options.zig").resolveKvAttnFused;
+const recallGateExempts = @import("../request_options.zig").recallGateExempts;
+const resolveKvAttnFlags = @import("../request_options.zig").resolveKvAttnFlags;
 const parseKvAttnExplicit = @import("../request_options.zig").parseKvAttnExplicit;
 const resolveSampling = @import("../sampling.zig").resolveSampling;
 const parseSuppressCjk = @import("../sampling.zig").parseSuppressCjk;
@@ -31,7 +33,7 @@ const dsv4DraftStages = @import("../request_options.zig").dsv4DraftStages;
 const mtpCapable = @import("../request_options.zig").mtpCapable;
 const admitMtpForCtx = @import("../request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../../http/server.zig").getTimeoutNs;
-const decodeTokens = @import("../tokenize.zig").decodeTokens;
+const decodeTokenAppend = @import("../tokenize.zig").decodeTokenAppend;
 const promptOpensThink = @import("../../chat/reasoning/request.zig").promptOpensThink;
 const armThinkBound = @import("../../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../../chat/reasoning/request.zig").armToolForce;
@@ -43,6 +45,7 @@ const parseRequestSeed = @import("../sampling.zig").parseRequestSeed;
 const clampJsonI32 = @import("../sampling.zig").clampJsonI32;
 const shouldParseToolCalls = @import("../../chat/tools/pipeline.zig").shouldParseToolCalls;
 const parseToolCallsForRequest = @import("../../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const toolParseText = @import("../../chat/tools/pipeline.zig").toolParseText;
 const getOrInitResponseStore = @import("store.zig").getOrInitResponseStore;
 const getEffectiveContextLength = @import("../admission.zig").getEffectiveContextLength;
 const sendGenerationError = @import("../../http/errors.zig").sendGenerationError;
@@ -682,7 +685,7 @@ fn handleResponsesInner(
     const effective_ctx = getEffectiveContextLength(config);
     if (prompt_ids.len > effective_ctx) {
         countRejected();
-        var ovf_buf: [160]u8 = undefined;
+        var ovf_buf: @import("../../http/errors.zig").OverflowBuf = undefined;
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx), 400);
         return;
     }
@@ -706,6 +709,7 @@ fn handleResponsesInner(
     // ── sampling ──
     var sampling = request_mod.SamplingParams{
         .temperature = temperature,
+        .thinking_temperature = sampled.thinking_temperature,
         .top_p = top_p,
         .top_k = top_k,
         .min_p = min_p,
@@ -747,6 +751,7 @@ fn handleResponsesInner(
     var think_bound = armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget);
     defer if (think_bound) |tb| allocator.free(tb.forced);
     if (think_bound) |*tb| sampling.think_bound = tb;
+    if (sampled.thinking_temperature) |tt| if (think_bound != null) log.info("  thinking_temp={d:.2} (answer={d:.2})\n", .{ tt, temperature });
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, if (active_has_tools) tool_choice.forced else null);
     defer if (tool_force) |tf| allocator.free(tf.forced);
     if (tool_force) |*tf| sampling.tool_force = tf;
@@ -871,7 +876,13 @@ fn handleResponsesInner(
     if ((enable_pld_resp and !pld_explicit_in_json) or (enable_drafter_resp and !drafter_explicit_in_json)) {
         const score = pld_index.ngramRepeatScore(allocator, prompt_ids, 3) catch 1.0;
         if (score < spec_gate_threshold) {
-            if (enable_pld_resp and !pld_explicit_in_json) {
+            // Recall exemption — same rule as the other surfaces: the record
+            // can draft what earlier requests wrote, invisible to the prompt's
+            // score; realized acceptance (yield gate + landing rates) governs, and only
+            // requests whose prompt tail the record actually holds are exempted
+            // (promptMayDraft): arming PLD otherwise pays its mode overhead for nothing.
+            const recall_armed = recallGateExempts(stream, lm.tokenizer, prompt_ids);
+            if (enable_pld_resp and !pld_explicit_in_json and !recall_armed) {
                 log.info("  pld=disabled (ngram-score={d:.3} < gate threshold {d:.3})\n", .{ score, spec_gate_threshold });
                 enable_pld_resp = false;
             }
@@ -908,6 +919,7 @@ fn handleResponsesInner(
         const slot_mrope = mm.mrope;
         mm.mrope = .{};
         const sch = http_server.launch().global_scheduler.?;
+        const kv_attn = resolveKvAttnFlags(config, kv_attn_explicit, prompt_ids.len, kv_quant_override);
         running = try mlx_engine.Running.submit(sch, .{
             .model = lm,
             .prompt_ids = prompt_ids,
@@ -920,13 +932,14 @@ fn handleResponsesInner(
             .max_tokens = effective_max_tokens,
             .timeout_ns = getTimeoutNs(),
             .enable_pld = stream_mode == .pld,
+            .recall_loopback = auth.peerIsLoopback(stream),
             .enable_drafter = stream_mode == .drafter,
             .drafter = if (stream_mode == .drafter) lm.drafter else null,
             .dflash = if (stream_mode == .drafter) lm.dflash else null,
             .drafter_block_size = lm.drafter_block_size,
             .allow_batch_mtp = allow_batch_mtp,
             .enable_mtp = stream_mode == .mtp,
-            .mtp = if (stream_mode == .mtp) lm.mtp else null,
+            .mtp = if (stream_mode == .mtp or (stream_mode == .drafter and enable_mtp_resp and lm.dflash != null)) lm.mtp else null,
             .mtp_depth = lm.mtp_depth,
             .vision_embeddings = slot_ve_resp,
             .media = mm.media,
@@ -938,7 +951,8 @@ fn handleResponsesInner(
             .mrope_delta = slot_mrope.delta,
             .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
             .pld_key_len = http_server.serverState().server_config.default_pld_key_len,
-            .kv_attn_fused = resolveKvAttnFused(config, kv_attn_explicit, prompt_ids.len, kv_quant_override),
+            .kv_attn_fused = kv_attn.fused,
+            .kv_attn_verify_fused = kv_attn.verify_fused,
             .logprobs_n = 0,
             .kv_quant_config = kv_quant_override,
         });
@@ -949,6 +963,10 @@ fn handleResponsesInner(
         var stop_stream: StopStream = .{};
         defer stop_stream.deinit(allocator);
         defer raw_buf.deinit(allocator);
+        var decode_buf = std.ArrayList(u8).empty;
+        defer decode_buf.deinit(allocator);
+        var tok_buf = std.ArrayList(u8).empty;
+        defer tok_buf.deinit(allocator);
         var token_ids_buf = std.ArrayList(u32).empty;
         defer token_ids_buf.deinit(allocator);
 
@@ -1007,39 +1025,28 @@ fn handleResponsesInner(
                 break;
             }
             // UTF-8 carry across BPE-token boundaries (matches chat-completion).
-            var token_text = if (next_id) |token_id| blk: {
+            var token_text: []const u8 = if (next_id) |token_id| blk: {
                 try token_ids_buf.append(allocator, token_id);
-                const raw_decoded = try decodeTokens(allocator, lm, tok, &[_]u32{token_id}, false);
-                if (delivery) |*d| d.noteToken(raw_decoded.len, running.?.stream.constraintPayloadStart());
-                const with_carry = if (utf8_carry_len > 0) cc: {
-                    const combined = try allocator.alloc(u8, utf8_carry_len + raw_decoded.len);
-                    @memcpy(combined[0..utf8_carry_len], utf8_carry[0..utf8_carry_len]);
-                    @memcpy(combined[utf8_carry_len..], raw_decoded);
-                    allocator.free(raw_decoded);
+                decode_buf.clearRetainingCapacity();
+                if (utf8_carry_len > 0) {
+                    try decode_buf.appendSlice(allocator, utf8_carry[0..utf8_carry_len]);
                     utf8_carry_len = 0;
-                    break :cc combined;
-                } else raw_decoded;
-                const tail = utf8TrailingIncomplete(with_carry);
+                }
+                const raw_start = decode_buf.items.len;
+                try decodeTokenAppend(allocator, lm, tok, token_id, &decode_buf);
+                if (delivery) |*d| d.noteToken(decode_buf.items.len - raw_start, running.?.stream.constraintPayloadStart());
+                const tail = utf8TrailingIncomplete(decode_buf.items);
                 if (tail > 0) {
-                    @memcpy(utf8_carry[0..tail], with_carry[with_carry.len - tail ..]);
+                    @memcpy(utf8_carry[0..tail], decode_buf.items[decode_buf.items.len - tail ..]);
                     utf8_carry_len = @intCast(tail);
+                    decode_buf.shrinkRetainingCapacity(decode_buf.items.len - tail);
                 }
-                if (with_carry.len == tail) {
-                    allocator.free(with_carry);
-                    continue;
-                }
-                if (tail > 0) {
-                    const trimmed = try allocator.dupe(u8, with_carry[0 .. with_carry.len - tail]);
-                    allocator.free(with_carry);
-                    break :blk trimmed;
-                }
-                break :blk with_carry;
-            } else try stop_stream.takeHeld(allocator);
-            defer allocator.free(token_text);
+                if (decode_buf.items.len == 0) continue;
+                break :blk decode_buf.items;
+            } else try stop_stream.takeHeldInto(allocator, &decode_buf);
 
             if (stop_sequences.items.len > 0) {
-                const fed = try stop_stream.feed(allocator, &raw_buf, token_text, stop_sequences.items, opens_think and !constrained_proto);
-                allocator.free(token_text);
+                const fed = try stop_stream.feedInto(allocator, &raw_buf, token_text, stop_sequences.items, opens_think and !constrained_proto, &tok_buf);
                 token_text = fed.send;
                 if (fed.stop != null) stopped = true;
                 if (token_text.len == 0) continue;
@@ -1091,31 +1098,22 @@ fn handleResponsesInner(
 
                 // Skip a literal think opener if the template did not pre-inject one.
                 if (!skipped_think_open and (think_buf.items.len >= 7 or chat_mod.cannotOpenThink(think_buf.items))) {
-                    if (std.mem.startsWith(u8, think_buf.items, "<think>")) {
-                        var skip: usize = 7;
+                    if (chat_mod.thinkOpenTagLenAt(think_buf.items)) |olen| {
+                        var skip: usize = olen;
                         while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                        const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                        think_buf.clearAndFree(allocator);
-                        try think_buf.appendSlice(allocator, remaining);
-                        allocator.free(remaining);
+                        consumePrefix(&think_buf, skip);
                         skipped_think_open = true;
                     } else if (std.mem.startsWith(u8, think_buf.items, "<|content_thinking|>")) {
                         // Inkling thinking message — closes at <|end_message|>.
                         var skip: usize = "<|content_thinking|>".len;
                         while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                        const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                        think_buf.clearAndFree(allocator);
-                        try think_buf.appendSlice(allocator, remaining);
-                        allocator.free(remaining);
+                        consumePrefix(&think_buf, skip);
                         skipped_think_open = true;
                         inkling_think = true;
                     } else if (think_buf.items.len >= 17 and std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) {
                         var skip: usize = 17;
                         while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                        const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                        think_buf.clearAndFree(allocator);
-                        try think_buf.appendSlice(allocator, remaining);
-                        allocator.free(remaining);
+                        consumePrefix(&think_buf, skip);
                         skipped_think_open = true;
                     } else if (think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
                         // partial prefix of channel-thought tag; wait for more
@@ -1124,21 +1122,21 @@ fn handleResponsesInner(
                     }
                 }
 
-                // Detect close tag (</think>, <channel|>, or Inkling's
+                // Detect close tag (</think>, <ctrl2>, <channel|>, or Inkling's
                 // <|end_message|>; a leading <|content_text|> is a DIRECT
                 // Inkling answer — close immediately with empty reasoning).
-                const tp = std.mem.indexOf(u8, think_buf.items, "</think>");
+                const tp = chat_mod.indexOfThinkCloseTag(think_buf.items, 0);
                 const cp = std.mem.indexOf(u8, think_buf.items, "<channel|>");
-                const close_match: ?struct { pos: usize, tag: []const u8 } = blk: {
-                    if (std.mem.startsWith(u8, think_buf.items, "<|content_text|>")) break :blk .{ .pos = 0, .tag = "<|content_text|>" };
+                const close_match: ?struct { pos: usize, len: usize } = blk: {
+                    if (std.mem.startsWith(u8, think_buf.items, "<|content_text|>")) break :blk .{ .pos = 0, .len = "<|content_text|>".len };
                     if (inkling_think) {
-                        if (std.mem.indexOf(u8, think_buf.items, "<|end_message|>")) |p| break :blk .{ .pos = p, .tag = "<|end_message|>" };
+                        if (std.mem.indexOf(u8, think_buf.items, "<|end_message|>")) |p| break :blk .{ .pos = p, .len = "<|end_message|>".len };
                     }
                     if (tp == null and cp == null) break :blk null;
-                    if (tp == null) break :blk .{ .pos = cp.?, .tag = "<channel|>" };
-                    if (cp == null) break :blk .{ .pos = tp.?, .tag = "</think>" };
-                    if (tp.? <= cp.?) break :blk .{ .pos = tp.?, .tag = "</think>" };
-                    break :blk .{ .pos = cp.?, .tag = "<channel|>" };
+                    if (tp == null) break :blk .{ .pos = cp.?, .len = "<channel|>".len };
+                    if (cp == null) break :blk .{ .pos = tp.?.pos, .len = tp.?.len };
+                    if (tp.?.pos <= cp.?) break :blk .{ .pos = tp.?.pos, .len = tp.?.len };
+                    break :blk .{ .pos = cp.?, .len = "<channel|>".len };
                 };
 
                 if (close_match) |m| {
@@ -1154,7 +1152,7 @@ fn handleResponsesInner(
                     }
                     if (streamed_reasoning_started) live_output_index += 1;
 
-                    const after = m.pos + m.tag.len;
+                    const after = m.pos + m.len;
                     var content_after = std.mem.trimStart(u8, think_buf.items[after..], "\n ");
                     if (std.mem.startsWith(u8, content_after, "<|channel>\n")) {
                         content_after = content_after[11..];
@@ -1164,6 +1162,7 @@ fn handleResponsesInner(
                     if (std.mem.startsWith(u8, content_after, "<|message_model|>")) content_after = content_after["<|message_model|>".len..];
                     if (std.mem.startsWith(u8, content_after, "<|content_text|>")) content_after = content_after["<|content_text|>".len..];
                     if (std.mem.indexOf(u8, content_after, "<|end_message|>")) |em| content_after = content_after[0..em];
+                    if (std.mem.indexOf(u8, content_after, chat_mod.CTRL_TURN_END)) |ce| content_after = content_after[0..ce];
                     content_after = std.mem.trimStart(u8, content_after, "\n ");
                     if (content_after.len > 0) {
                         if (!streamed_message_started) {
@@ -1186,10 +1185,7 @@ fn handleResponsesInner(
                             streamed_reasoning_started = true;
                         }
                         try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, think_buf.items[0..safe_len]);
-                        const remaining = try allocator.dupe(u8, think_buf.items[safe_len..]);
-                        think_buf.clearRetainingCapacity();
-                        try think_buf.appendSlice(allocator, remaining);
-                        allocator.free(remaining);
+                        consumePrefix(&think_buf, safe_len);
                     }
                 }
             } else {
@@ -1256,7 +1252,7 @@ fn handleResponsesInner(
         // Non-streaming Responses: `requestSpecModes` (DFlash > MTP > drafter
         // > PLD) so /v1/responses gets the same speedup as /v1/chat/completions.
         const spec = requestSpecModes(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
-        const use_mtp = spec.use_mtp;
+        const use_mtp = spec.use_mtp or spec.use_mtp_standby;
         const use_drafter = spec.use_drafter;
         const use_pld = spec.use_pld;
         // Transfer vision ownership into the slot.
@@ -1305,7 +1301,7 @@ fn handleResponsesInner(
 
     var tool_calls: ?[]chat_mod.ParsedToolCall = null;
     if (active_has_tools and shouldParseToolCalls(result.finish_details)) {
-        tool_calls = try parseToolCallsForRequest(allocator, final_text, active_tools_json, parallel_tool_calls_echo);
+        tool_calls = try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), active_tools_json, parallel_tool_calls_echo);
     }
     defer if (tool_calls) |tcs| {
         for (tcs) |tc| {
@@ -1474,6 +1470,12 @@ fn handleResponsesInner(
 /// The `response.completed` SSE payload. A non-empty `timings` object (the
 /// one the envelope nests under `response`) is repeated at the top level,
 /// where rate-metering proxies read it; with none, the key is left out.
+fn consumePrefix(buf: *std.ArrayList(u8), n: usize) void {
+    const rem = buf.items.len - n;
+    if (rem > 0) std.mem.copyForwards(u8, buf.items[0..rem], buf.items[n..]);
+    buf.shrinkRetainingCapacity(rem);
+}
+
 fn completedEventPayload(allocator: std.mem.Allocator, envelope: []const u8, timings: []const u8) ![]u8 {
     if (timings.len == 0) return std.fmt.allocPrint(allocator, "{{\"type\":\"response.completed\",\"response\":{s}}}", .{envelope});
     return std.fmt.allocPrint(allocator, "{{\"type\":\"response.completed\",\"response\":{s},\"timings\":{s}}}", .{ envelope, timings });

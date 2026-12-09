@@ -124,8 +124,6 @@ pub const Config = struct {
     glmv_min_image_tokens: u32 = 16,
     glmv_max_image_tokens: u32 = 8000,
 
-    /// A Sushi pack's `expert_quant` block as JSON (EXL3 routed experts); empty = none. Read by the engine side.
-    expert_quant_json: []const u8 = "",
     /// A streaming pack (`expert_streaming` beside `experts.bin`): the routed experts stream from the bank of the outside
     /// quant plugin that claims the pack, which also runs the projections it stores (`sdk/quant/outside_model.zig`).
     /// A family's arm may set it for a pack it knows by other keys (bailing_hybrid: an EXL3 `quantization_config`).
@@ -430,11 +428,7 @@ pub fn parseWith(
     readCommon(&c, o) catch |e| return refusal(name, e);
     arm(&c, o) catch |e| return refusal(name, e);
     if (c.streamed_bank and !dir.has("experts.bin")) return abi.Verdict.refuse(.unsupported, name ++ ": a streaming pack without its experts.bin bank");
-    if (field(root, "expert_quant")) |eq| {
-        var w: std.Io.Writer.Allocating = .init(gpa);
-        std.json.Stringify.value(eq, .{}, &w.writer) catch return abi.Verdict.refuse(.failed, name ++ ": out of memory");
-        c.expert_quant_json = w.toOwnedSlice() catch return abi.Verdict.refuse(.failed, name ++ ": out of memory");
-    }
+    if (field(root, "expert_quant") != null) return abi.Verdict.refuse(.unsupported, name ++ ": EXL3 experts (expert_quant), which no built-in format serves");
     // Discovery's stub parse stops at config.json, as the engine's `parseConfigFromJson` does.
     if (c.glm_vision and !stub) readProcessor(&c, dir);
 
@@ -466,15 +460,10 @@ pub fn parseWith(
     c.gen = s.gen;
     facts(&c, &p);
     // A family serves a bank only where its facts stream it.
-    if (c.streamed_bank and !p.caps.streamed_weights) {
-        if (c.expert_quant_json.len > 0) gpa.free(c.expert_quant_json);
+    if (c.streamed_bank and !p.caps.streamed_weights)
         return abi.Verdict.refuse(.unsupported, name ++ ": a streaming pack (expert_streaming): its experts.bin bank is not streamed by this plugin");
-    }
 
-    const cp = gpa.create(Config) catch {
-        if (c.expert_quant_json.len > 0) gpa.free(c.expert_quant_json);
-        return abi.Verdict.refuse(.failed, name ++ ": out of memory");
-    };
+    const cp = gpa.create(Config) catch return abi.Verdict.refuse(.failed, name ++ ": out of memory");
     cp.* = c;
     p.private = cp;
     out.* = p;
@@ -492,6 +481,8 @@ fn refusal(comptime name: []const u8, e: ParseError) abi.Verdict {
 /// request decodes at a time (the bank's decode lane takes a few rows a call), and no vision tower is read.
 pub fn bankFacts(p: *abi.Parsed) void {
     p.caps.streamed_weights = true;
+    // The bank bills its rows to the host's context (`LoadCtx.stream_grow_*`): no limit of its own to report.
+    p.caps.served_context = true;
     p.caps.batches_decode = false;
     p.caps.images = false;
 }
@@ -499,7 +490,6 @@ pub fn bankFacts(p: *abi.Parsed) void {
 pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
     if (p.private) |ptr| {
         const c: *Config = @ptrCast(@alignCast(ptr));
-        if (c.expert_quant_json.len > 0) gpa.free(c.expert_quant_json);
         gpa.destroy(c);
     }
     p.private = null;

@@ -198,7 +198,7 @@ enum GenerationDefaultsFile {
 }
 
 enum GenerationField: String, CaseIterable, Identifiable {
-    case temperature, topP = "top_p", topK = "top_k", minP = "min_p", repeatPenalty = "repeat_penalty"
+    case temperature, thinkingTemperature = "thinking_temperature", topP = "top_p", topK = "top_k", minP = "min_p", repeatPenalty = "repeat_penalty"
     case presencePenalty = "presence_penalty", frequencyPenalty = "frequency_penalty"
     case maxTokens = "max_tokens", thinking = "enable_thinking", effort = "reasoning_effort"
     case budget = "reasoning_budget"
@@ -218,7 +218,7 @@ enum GenerationField: String, CaseIterable, Identifiable {
     }
     var guidance: (low: String, high: String)? {
         switch self {
-        case .temperature: ("Focused", "Creative")
+        case .temperature, .thinkingTemperature: ("Focused", "Creative")
         case .topP: ("Focused", "Varied")
         case .topK: ("Off", "Wide")
         case .minP: ("Off", "Selective")
@@ -249,6 +249,7 @@ enum GenerationField: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .temperature: "Temperature"
+        case .thinkingTemperature: "Thinking temperature"
         case .topP: "Top-p"
         case .topK: "Top-k"
         case .minP: "Min-p"
@@ -264,6 +265,7 @@ enum GenerationField: String, CaseIterable, Identifiable {
     var defaultValue: GenerationDefaults.Value {
         switch self {
         case .temperature: .number(0.8)
+        case .thinkingTemperature: .number(0.8)
         case .topP: .number(0.95)
         case .topK, .minP: .number(0)
         case .repeatPenalty: .number(1)
@@ -296,6 +298,7 @@ enum GenerationField: String, CaseIterable, Identifiable {
         case .thinking: description = "Explicit client thinking or effort wins unless locked."
         case .effort: description = "Mapped to the model's template vocabulary. Numeric thinking budget is a separate control."
         case .temperature: description = "Lower values favor predictable replies; higher values add variety. 0 is greedy."
+        case .thinkingTemperature: description = "Temperature used while inside a thinking block; Temperature applies to the answer. 0 is greedy."
         case .topP: description = "Keep the smallest token pool covering this probability. 1 keeps all tokens."
         case .presencePenalty: description = "Discourage tokens already used, regardless of how often they appeared. 0 disables the penalty."
         }

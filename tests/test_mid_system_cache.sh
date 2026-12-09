@@ -11,7 +11,7 @@
 set -euo pipefail
 source "$(dirname "$0")/_lib_models.sh"
 # A byte-pinned Qwen3.8 template renders a late system turn in place (`qwenLateSystemTemplate`).
-MODEL="${1:-$(find_fitting_model ddalcu/Qwen3.8-27B-MLX-Serve-4bit)}"
+MODEL="${1:-$(find_fitting_model ddalcu/Qwen3.8-27B-MLX-Serve-4bit || true)}"
 [ -n "$MODEL" ] || { echo "SKIP: no Qwen3.8 pack on this box (pass <model_dir>)"; exit 0; }
 PORT="${2:-11368}"
 BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/mlx-serve}"

@@ -8,15 +8,16 @@ const json_text = @import("../util/json_text.zig");
 const plugin_config = @import("../../engines/mlx/plugin/config.zig");
 const abi = @import("../../abi/plugin.zig");
 const mlx_gguf = @import("../quant/gguf/claim.zig");
-const exl3 = @import("../quant/exl3/format.zig");
-const sushi_pack = @import("../../engines/mlx/load/sushi_adapt.zig");
+const glm_adapt = @import("../../engines/mlx/load/glm_adapt.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
 const model_discovery = @import("../../host/registry/discovery.zig");
+const model_settings = @import("../../host/registry/model_settings.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
 const transcription = @import("../../host/api/audio/transcription.zig");
 const qwen4_exp = @import("../../plugins/qwen4_exp/qwen4_exp.zig");
 const distributed = @import("../../engines/mlx/cluster/distributed.zig");
 const qwen4_ple = @import("../../plugins/qwen4_exp/ple_table.zig");
+const qwen4_config = @import("../../plugins/qwen4_exp/config.zig");
 const kv_quant_mod = @import("../blocks/attention/kv_quant.zig");
 const mtp_acceptance_mod = @import("../spec/mtp_acceptance.zig");
 const weights_load = @import("../weights/load.zig");
@@ -222,17 +223,16 @@ pub const ModelConfig = struct {
     /// 0 means the uniform trunk (no fc1/fc2_latent_proj).
     moe_latent_size: u32 = 0,
     shared_expert_intermediate_size: u32 = 0,
-    // DeepSeek-V3-style sigmoid routing (hy_v3): scores = sigmoid(logits) in
+    // DeepSeek-V3-style sigmoid routing: scores = sigmoid(logits) in
     // f32; top-k SELECTED on scores + expert_bias but WEIGHTED by the unbiased
     // scores; optional renorm (/(sum+1e-20)) then × router_scaling_factor.
     moe_sigmoid_router: bool = false,
-    // kolibri1: top-k SELECTED on logits + expert_bias (no sigmoid before the
+    // Logit-select routing: top-k SELECTED on logits + expert_bias (no sigmoid before the
     // bias), WEIGHTED by sigmoid(logits) of the picks; requires moe_sigmoid_router.
     moe_logit_select: bool = false,
     moe_route_norm: bool = true,
     router_scaling_factor: f32 = 1.0,
-    // Layers [0, first_k_dense_replace) use a dense MLP instead of MoE
-    // (hy_v3: layer 0 dense at intermediate_size, the rest MoE).
+    // Layers [0, first_k_dense_replace) use a dense MLP instead of MoE.
     first_k_dense_replace: u32 = 0,
     // Laguna: MoE router logit soft-capping (tanh). 0 = off (the shipped
     // Laguna-S-2.1 checkpoint sets moe_router_logit_softcapping: 0.0).
@@ -332,14 +332,14 @@ pub const ModelConfig = struct {
     indexer_head_dim: u32 = 0,
     indexer_budget: u32 = 0,
     indexer_compress_ratio: u32 = 0,
-    /// Routed experts in EXL3 (Sushi packs, `expert_quant` in config.json),
-    /// served by src/sdk/quant/exl3; null = the pack's own affine banks.
-    exl3: ?exl3.Spec = null,
     /// An NVIDIA ModelOpt checkpoint served as published (`modelopt_pack`).
     modelopt: bool = false,
     /// A GLM streaming pack (`expert_streaming`): the release's tensor names beside a bank its outside quant plugin
-    /// streams, the trunk moved as a Sushi pack's (`sushi_adapt.adapt`). Set by `parseConfig`.
+    /// streams, the trunk moved as ModelOpt's (`glm_adapt.adapt`). Set by `parseConfig`.
     expert_bank: bool = false,
+    /// The pack names `expert_quant`: its routed experts are EXL3 `trellis`/`suh`/`svh` leaves, which only the outside
+    /// quant plugin claiming the pack reads (its banks are keyed by the bound arrays).
+    expert_quant: bool = false,
     /// The TEXT config's own eos (its first entry): the n-gram hash's segment
     /// reset token, independent of the generation-time stop set.
     ngram_eos: u32 = 0,
@@ -394,20 +394,6 @@ pub const ModelConfig = struct {
     /// whole dims. Only the flat-`rope_parameters` readers set it.
     yarn_truncate: bool = true,
 
-    // Inkling (inkling_mm_model, Thinking Machines Inkling Small). NO RoPE:
-    // position = the RelativeLogits bias (per-layer wr_du → [heads, d_rel]
-    // relative states × a learned [d_rel, extent] profile bank → additive bias
-    // over backward distances) + four depthwise causal short-convolutions per
-    // layer + log-scaling on global layers past inkling_log_n_floor tokens.
-    inkling_d_rel: u32 = 0, // 0 = not an inkling arch
-    inkling_rel_extent: u32 = 0, // global-layer bias extent; sliding layers use their window
-    inkling_log_n_floor: u32 = 0, // 0 = log-scaling off (exact no-op below the floor)
-    inkling_log_alpha: f32 = 0.1,
-    inkling_sconv_kernel: u32 = 0, // 0 = no short convolutions
-    // Router-gated stacked shared experts (the routing "sink": their weights
-    // come from the same softmax as the routed top-k). Distinct from qwen/hy3
-    // shared experts (ungated always-added).
-    inkling_n_shared_experts: u32 = 0,
     // muP logit scaling: hidden /= this before the unembed matmul (1 = off).
     logits_mup_width_multiplier: f32 = 1.0,
     // Slice logits to the first N rows (vocab padding; 0 = full vocab).
@@ -511,16 +497,14 @@ pub const ModelConfig = struct {
     // Context length from config.json (0 = unknown)
     max_position_embeddings: u32 = 0,
 
-    /// Auto-context, FROZEN at model-load time (`server.pinAutoContext`).
-    /// 0 = not pinned yet.
-    ///
-    /// Without `--ctx-size` the effective context used to be recomputed from
-    /// LIVE memory on every request, so the number the server advertised drifted
-    /// as other processes took RAM (measured: 92,387–94,883 across one session).
-    /// Agent CLIs budget their own `max_tokens` against that advertised value,
-    /// so it has to hold still for the model's whole residency. Explicit
-    /// `--ctx-size` still wins over this.
-    pinned_context: u32 = 0,
+    /// The served context on this model's registry entry (`host/registry/served_context.zig` decides and writes it);
+    /// null for a config no load decided (tests, the offline run).
+    served: ?*@import("served_context.zig").ServedContext = null,
+    /// The bytes this model's load bills as resident (`committedTextBytes`): what the static sizers price beside the
+    /// ceiling, never a live reading. Stamped at load.
+    resident_bill: u64 = 0,
+    /// A hash of the model's whole `model-settings.json` entry (`applyModelSettings`): part of its load key.
+    settings_key: u64 = 0,
 
     /// Per-model settings from `model-settings.json`, set at the load
     /// construction site. `ctx_override` 0 = the process `--ctx-size`/auto;
@@ -535,6 +519,8 @@ pub const ModelConfig = struct {
     mtp_greedy_tail_override: ?bool = null,
     /// null = off (the route changes numerics).
     int8_prefill_override: ?bool = null,
+    /// The load declined its plugin's accelerators, which did not fit (`"accel":false` in the load settings).
+    accel_declined: bool = false,
     /// LOSSY MXFP8 copy of a dense head; null = `--lm-head-mxfp8`, else the integrated-CUDA default.
     lm_head_mxfp8_override: ?bool = null,
     /// The model's `ane` setting: serve it on the Neural Engine; null follows `--ane`.
@@ -545,6 +531,9 @@ pub const ModelConfig = struct {
     drafter_ctx_bytes_per_token: u64 = 0,
     /// `drafter` setting: null or "auto" = the in-dir probe, "off", or a path. Owned.
     drafter_override: ?[]const u8 = null,
+    /// The pack's `config_overrides` document that was deep-merged into the bytes this config was parsed
+    /// from. The SSD KV root hashes THIS, so a stored cache is never filed under a rope the load did not use. Owned.
+    config_overrides_applied: ?[]const u8 = null,
     /// The plugin serving this pack and its parse (`engines/mlx/plugin/config.zig`); null = the legacy path.
     plugin: ?*plugin_config.Binding = null,
     /// The facts the legacy parse declares for its family; a served config reads its plugin's (`caps`,
@@ -568,6 +557,15 @@ pub const ModelConfig = struct {
     /// `generate.effectivePrefillChunk` all read THIS field, so the bill and the
     /// forward can never disagree. Explicit `--prefill-chunk` still wins.
     pinned_prefill_chunk: u32 = 0,
+    /// The widest prompt pass a model that sizes its own passes pinned (`ModelTable.passes`, `passWidest`), from the same
+    /// share as `pinned_prefill_chunk` (which it then is); `cappedPrefillChunk` returns it uncapped and each prompt is
+    /// cut as the model says (`passPrefillChunk`). 0 = the engine's ladder and its cap.
+    pass_rows: u32 = 0,
+    /// R's boot terms (`engines/mlx/repro.inputsDigest`), hashed once a load for the per-request `[repro]` line.
+    repro_inputs: u64 = 0,
+    /// Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on verify widths (`rows > 1`),
+    /// declared by the serving plugin at load (`CacheHooks.kv_attn_auto_crossover`); null = host default.
+    kv_attn_auto_crossover: ?usize = null,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),
@@ -1025,10 +1023,46 @@ pub const ModelConfig = struct {
         return if (self.isDsv41()) 8192 else 0;
     }
 
-    /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included.
+    /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included. A model that sizes its own
+    /// passes (`pass_rows`) runs its pinned pass.
     pub fn cappedPrefillChunk(self: *const ModelConfig, width: usize) usize {
+        if (self.pass_rows > 0) return self.pass_rows;
         const max = self.prefillChunkMax();
         return if (max == 0) width else @min(width, max);
+    }
+
+    /// The plugin's own prompt passes (`ModelTable.passes`), null for a model that leaves them to the engine.
+    pub fn passHooks(self: *const ModelConfig) ?*const abi.PassHooks {
+        const b = self.plugin orelse return null;
+        return b.table.passHooks();
+    }
+
+    /// At load, under `passHooks`: the widest pass the model takes within `budget` bytes for a `context`-token context,
+    /// `explicit` the launch's `--prefill-chunk` (0 = none) and `ladder` the engine's pin; 0 = the ladder stands.
+    pub fn passWidest(self: *const ModelConfig, budget: u64, context: u64, explicit: u32, ladder: u32) u32 {
+        const h = self.passHooks() orelse return 0;
+        return h.widest(&self.plugin.?.parsed, budget, context, explicit, ladder);
+    }
+
+    /// The chunk a prefill of `rows` prompt rows runs at under the pass the request was admitted at (`pinned`): the
+    /// model's cut where it sizes its own passes, else null (the engine's chunk). The pass comes in as the request's
+    /// width (its admitted pin), not from this config.
+    pub fn passPrefillChunk(self: *const ModelConfig, pinned: usize, rows: usize) ?usize {
+        const h = self.passHooks() orelse return null;
+        if (pinned == 0) return null;
+        const c = h.chunk(&self.plugin.?.parsed, rows, std.math.cast(u32, pinned) orelse std.math.maxInt(u32));
+        return if (c == 0) null else @as(usize, c);
+    }
+
+    /// The prompt bill of a model that sizes its own passes: its `Bill.prefill_bytes` at `chunk` for a `seq`-token
+    /// prompt; null for every other model (and one whose bill prices no prompt).
+    pub fn passPromptBill(self: *const ModelConfig, seq: u64, chunk: u64, kv_bits: u64) ?u64 {
+        if (self.passHooks() == null) return null;
+        const b = self.plugin.?;
+        var bill: abi.Bill = .{};
+        b.table.bill(&b.parsed, &.{ .context = seq }, &bill);
+        const f = bill.prefill_bytes orelse return null;
+        return f(&b.parsed, seq, std.math.cast(u32, chunk) orelse std.math.maxInt(u32), std.math.cast(u8, kv_bits) orelse 16, 0);
     }
 
     /// Rows a sliding layer keeps past its window on an arch that caches only the window
@@ -1043,8 +1077,8 @@ pub const ModelConfig = struct {
     /// Sliding layers cache a bounded ring of rows, as mlx-lm's `RotatingKVCache`, not every token:
     /// the plugin declares it (`CacheFacts.sliding_ring`).
     pub fn slidingRing(self: *const ModelConfig) bool {
-        if (self.plugin) |b| return b.parsed.cache.sliding_ring > 0;
-        return self.isMimo();
+        const b = self.plugin orelse return false;
+        return b.parsed.cache.sliding_ring > 0;
     }
 
     pub fn slidingKeepRows(self: *const ModelConfig) u32 {
@@ -1263,10 +1297,6 @@ pub const ModelConfig = struct {
         return std.mem.eql(u8, self.model_type, "deepseek_v41");
     }
 
-    pub fn isMimo(self: *const ModelConfig) bool {
-        return std.mem.eql(u8, self.model_type, "mimo_v2");
-    }
-
     pub fn isMoe(self: *const ModelConfig) bool {
         return self.caps().moe or self.num_experts > 0;
     }
@@ -1475,15 +1505,6 @@ pub const ModelConfig = struct {
         return 1.0 / @sqrt(@as(f32, @floatFromInt(self.query_pre_attn_scalar)));
     }
 
-    /// Hy3 (hy_v3) family terminator: <｜hy_eos:opensource｜> = 120025. Real
-    /// MLX conversions (ox-ox 2-bit) ship NO eos in config.json and NO
-    /// generation_config.json, so without this merge generation never halts.
-    /// Additive + dedup-guarded like ensureGemmaTerminators — never gate a
-    /// known chat-terminator on "config provided no eos".
-    pub fn ensureHy3Terminators(self: *ModelConfig) void {
-        if (!self.isEosToken(120025)) self.addEosToken(120025);
-    }
-
     /// gpt_oss / harmony terminators, merged ADDITIVELY onto whatever the
     /// config declared. A harmony assistant turn can end two ways and the
     /// config names only one of them:
@@ -1507,10 +1528,8 @@ pub const ModelConfig = struct {
     /// an arch under the `<= 128` "fused SDPA covers it" early-out, so the
     /// score budget that exists for exactly this materializing path never
     /// applies. A new arch scoring wider than it stores adds its arm here.
-    /// 0 = no score tensor at all: MiMo's prefill attention is always a fused
-    /// kernel (`fusedSinkAttnPrefill`), whatever its width.
+    /// 0 = no score tensor at all.
     pub fn prefillScoreHeadDim(self: *const ModelConfig) u32 {
-        if (self.isMimo()) return 0;
         // GLM-5-Next: the sparse rows never form a score matrix (indexed kernel), and the
         // dense ones end at the indexer budget (~2k), whatever the chunk.
         if (self.isGlm5()) return 0;
@@ -1574,14 +1593,6 @@ pub const ModelConfig = struct {
             if (self.gen_top_p == null) self.gen_top_p = 0.95;
         } else if (is_gemma) {
             if (self.gen_top_k == null) self.gen_top_k = 64;
-            if (self.gen_top_p == null) self.gen_top_p = 0.95;
-        } else if (std.mem.eql(u8, t, "inkling_mm_model")) {
-            // Thinking Machines publishes NO recommendation (no
-            // generation_config.json in any Inkling repo; their bundled
-            // tooling samples greedily), so top_p 0.95 is OUR choice to cut
-            // the untruncated tail — the first real pi agent session
-            // ran the hardcoded 1.0/1.0/off and degenerated
-            // into duplicated tool calls.
             if (self.gen_top_p == null) self.gen_top_p = 0.95;
         }
     }
@@ -1690,6 +1701,15 @@ pub const ModelConfig = struct {
         });
     }
 
+    /// The rope recipe the serving plugin advertises for this pack (the `config_overrides` document that
+    /// scales it, and the window that resolves to); null when no plugin answers. Owned by the parse.
+    pub fn scalingRecipe(self: *const ModelConfig) ?abi.ScalingFacts {
+        const b = self.plugin orelse return null;
+        const sc = b.parsed.scalingOf();
+        if (sc.window == 0 or sc.overrides.len == 0) return null;
+        return sc;
+    }
+
     /// Free the allocator-owned fields (`ngram_table_path`, allocPrint'd by
     /// `parseConfig`, and `drafter_override`); everything else is plain data or a borrowed slice. Every
     /// `destroy` of a parsed config pairs with this, or a qwen4 load leaks the
@@ -1701,6 +1721,8 @@ pub const ModelConfig = struct {
         self.pack_dir = null;
         if (self.drafter_override) |p| allocator.free(p);
         self.drafter_override = null;
+        if (self.config_overrides_applied) |p| allocator.free(p);
+        self.config_overrides_applied = null;
         if (self.plugin) |b| b.destroy(allocator);
         self.plugin = null;
     }
@@ -1736,36 +1758,44 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         break :blk try reader_state.interface.allocRemaining(allocator, .limited(10 * 1024 * 1024));
     };
     defer allocator.free(raw);
-    const content = try json_text.quoteInfinity(allocator, raw);
+    const content = try json_text.quoteNonFinite(allocator, raw);
     defer allocator.free(content);
+
+    // The pack's per-model `config_overrides` land before both parses, so the window the plugin's rope builds, the
+    // window the engine bills and the window the row advertises are one window. The launch's `--config-overrides`
+    // is merged by the two parses below and wins a key both layers name.
+    var per_model = model_settings.configOverridesFor(allocator, io, model_dir);
+    defer if (per_model) |p| allocator.free(p);
+    const scoped = try plugin_config.mergeOverrides(allocator, content, per_model, null);
+    defer if (scoped.ptr != content.ptr) allocator.free(scoped);
 
     // A served pack's engine config is the legacy parse with the plugin's binding attached, so every engine read
     // (bills, cache sizing, batching, sampling and thinking defaults) stays as it was; the plugin's facts alone
     // only for a type the legacy parse cannot read. An outside plugin's binding takes the legacy parse only when its
     // parse asks for it (`Parsed.engine_config`); otherwise its facts alone.
-    const binding = if (served) try plugin_config.bindServed(io, allocator, model_dir, content) else null;
+    const binding = if (served) try plugin_config.bindServed(io, allocator, model_dir, scoped, null) else null;
     errdefer if (binding) |b| b.destroy(allocator);
-    if (binding) |b| if (b.outside and !b.parsed.wantsEngineConfig()) return plugin_config.adapted(b);
-    var config = parseConfigFromJson(allocator, content) catch |e| {
+    if (binding) |b| if (b.outside and !b.parsed.wantsEngineConfig()) return stamped(plugin_config.adapted(b), &per_model);
+    var config = parseConfigFromJson(allocator, scoped) catch |e| {
         const b = binding orelse return e;
         log.info("[plugin] {s}: the legacy parse refused {s} ({s}); the engine config is the plugin's facts\n", .{ b.table.name.slice(), b.parsed.shell.model_type.slice(), @errorName(e) });
-        return plugin_config.adapted(b);
+        return stamped(plugin_config.adapted(b), &per_model);
     };
     // A type the legacy parse knows only as a llama guess is the plugin's facts alone (the layout, the recurrent
     // states), never a full-attention llama.
     if (binding) |b| if (std.mem.eql(u8, config.model_type, "unknown")) {
         config.deinit(allocator);
-        return plugin_config.adapted(b);
+        return stamped(plugin_config.adapted(b), &per_model);
     };
     errdefer config.deinit(allocator);
     if (config.isDsv41()) config.pack_dir = try allocator.dupe(u8, model_dir);
     // Its outside plugin reads no vision tower.
-    if (config.isGlm5() and declaresExpertStreaming(allocator, content)) {
+    if (config.isGlm5() and declaresExpertStreaming(allocator, scoped)) {
         config.expert_bank = true;
         config.has_vision = false;
     }
     // A GGUF's table is inside the file (the qwen4_exp plugin finds it there).
-    if (config.isQwen4() and !std.mem.endsWith(u8, model_dir, ".gguf")) {
+    if (config.isQwen4() and config.ple_layer_idx >= 0 and !std.mem.endsWith(u8, model_dir, ".gguf")) {
         config.ngram_table_path = try std.fmt.allocPrint(allocator, "{s}/ngram_table.bin", .{model_dir});
         if (try qwen4_exp.inspectEmbedded(model_dir, try qwen4EmbeddedSpec(&config))) |info| {
             config.embedded_ple_payload_bytes = info.payload_bytes;
@@ -1905,8 +1935,19 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         log.info("[vision] EmbeddingGemma 2 processors: {d} soft tokens per image, {d} per video frame, at most {d} frames\n", .{ config.gv_image_tokens, config.gv_video_tokens, config.gv_video_frames });
     }
 
+    // An outside plugin that asks for the legacy parse still runs its own towers, as every plugin with media hooks does.
+    if (binding) |b| if (b.outside) plugin_config.applyMedia(&config, b.table, &b.parsed);
     config.plugin = binding;
-    return config;
+    return stamped(config, &per_model);
+}
+
+/// Moves the `config_overrides` document that was merged into these bytes onto the config they produced, so the
+/// SSD KV root hashes what the load actually parsed. Takes it once: the caller's `defer` frees what is left.
+fn stamped(c: ModelConfig, pm: *?[]const u8) ModelConfig {
+    var out = c;
+    out.config_overrides_applied = pm.*;
+    pm.* = null;
+    return out;
 }
 
 /// Sampling recommendations parsed out of a model's generation_config.json.
@@ -2122,6 +2163,13 @@ fn gdnStateF32Enabled() bool {
 /// Range-check every qwen4_exp bound the forward indexes a fixed array with or divides by.
 /// Names travel to the client as "Model load failed: <name>".
 fn validateQwen4Config(config: *const ModelConfig) !void {
+    // The forward divides kv by the ratio and selects `budget / ratio` blocks.
+    if (config.indexer_n_heads > 0) {
+        if (config.indexer_head_dim == 0) return error.InvalidQwen4Indexer;
+        if (config.indexer_compress_ratio == 0) return error.InvalidQwen4Indexer;
+        if (config.indexer_budget < config.indexer_compress_ratio) return error.InvalidQwen4Indexer;
+    }
+    if (config.ple_layer_idx < 0) return; // no PLE (dense Qwen4): the n-gram keys are never read
     // `NgramHash.multipliers` is [MAX_NGRAM_SIZE]i64; `ple_prev` is written ngram_size-1 deep.
     if (config.ngram_size < 2 or config.ngram_size > qwen4_exp.MAX_NGRAM_SIZE) {
         return error.InvalidQwen4NgramSize;
@@ -2137,14 +2185,8 @@ fn validateQwen4Config(config: *const ModelConfig) !void {
     if (config.ple_embed_dim == 0 or config.ple_embed_dim % ((config.ngram_size - 1) * config.heads_per_ngram) != 0 or config.split_ngram_parts == 0) {
         return error.InvalidQwen4PleGeometry;
     }
-    // The forward divides kv by the ratio and selects `budget / ratio` blocks.
-    if (config.indexer_n_heads > 0) {
-        if (config.indexer_head_dim == 0) return error.InvalidQwen4Indexer;
-        if (config.indexer_compress_ratio == 0) return error.InvalidQwen4Indexer;
-        if (config.indexer_budget < config.indexer_compress_ratio) return error.InvalidQwen4Indexer;
-    }
     const layers: i64 = if (config.dist_span) |sp| sp.total else config.num_hidden_layers;
-    if (config.ple_layer_idx < 0 or config.ple_layer_idx >= layers) {
+    if (config.ple_layer_idx >= layers) {
         return error.InvalidQwen4PleLayer;
     }
 }
@@ -2153,7 +2195,9 @@ pub fn qwen4EmbeddedSpec(config: *const ModelConfig) !qwen4_exp.EmbeddedSpec {
     const hash = try qwen4_exp.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, config.ngram_eos);
     if (config.ple_embed_dim == 0 or config.ple_embed_dim % hash.n_heads != 0) return error.InvalidQwen4PleGeometry;
     if (config.ple_layer_idx < 0) return error.InvalidQwen4PleLayer;
-    return .{ .rows = hash.total_rows, .dim = config.ple_embed_dim / hash.n_heads, .shards = config.split_ngram_parts, .layer_index = @intCast(config.ple_layer_idx) };
+    var spec: qwen4_exp.EmbeddedSpec = .{ .rows = hash.total_rows, .dim = config.ple_embed_dim / hash.n_heads, .shards = config.split_ngram_parts, .layer_index = @intCast(config.ple_layer_idx), .n_heads = hash.n_heads };
+    for (hash.vocab[0..hash.n_heads], spec.head_rows[0..hash.n_heads]) |v, *r| r.* = @intCast(v);
+    return spec;
 }
 
 /// True when the layer loop installed the PLE on exactly the layer the config names. A negative
@@ -2374,7 +2418,7 @@ const ModelCliState = struct {
     /// therefore the way to A/B a scaling experiment on identical weights.
     config_overrides: ?[]const u8 = null,
 };
-pub const modelCli_shared = @import("../util/shared.zig").Shared(ModelCliState, "model_cli", .{});
+pub const modelCli_shared = @import("../util/shared.zig").Shared(ModelCliState, "model_cli", .{}, @This());
 inline fn modelCli() *ModelCliState {
     return modelCli_shared.get();
 }
@@ -2421,35 +2465,20 @@ fn parseEmbeddingGemma2Geometry(cfg_obj: std.json.ObjectMap, config: *ModelConfi
     }
 }
 
-/// The MiMo release (FP8 trunk, per-expert MXFP4 bytes) is not a pack; mlx packs
-/// carry an mlx-style quantization_config with no `quant_method`.
-fn refuseUnconvertedMimo(cfg_obj: std.json.ObjectMap) !void {
-    const qc = jsonField(cfg_obj, "quantization_config") orelse return;
-    if (qc == .object and jsonField(qc.object, "quant_method") != null) {
-        log.err("mimo_v2: this is the original release; convert it first with tests/convert_mimo_v2.py\n", .{});
-        return error.UnconvertedMimoCheckpoint;
-    }
-}
-
-/// A Sushi pack's `expert_quant` makes its routed experts EXL3 banks.
-fn parseSushiExperts(root: std.json.ObjectMap, config: *ModelConfig) !void {
-    if (jsonField(root, "expert_quant") == null) return;
-    config.exl3 = try exl3.parse(root, config.num_experts_per_tok);
-}
-
 pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !ModelConfig {
     // The launch-time overrides apply to EVERY parse (primary load, on-demand
     // load, discovery stubs), so the advertised context and the loaded model
     // can never disagree about what window the checkpoint has.
     const merged: ?[]const u8 = if (modelCli().config_overrides) |ov| blk: {
-        break :blk try mergeConfigJson(allocator, content, ov);
+        break :blk try mergeConfigJson(allocator, content, ov, "server-wide --config-overrides");
     } else null;
     defer if (merged) |m| allocator.free(m);
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, merged orelse content, .{});
-    defer parsed.deinit();
+    var parse_arena = std.heap.ArenaAllocator.init(allocator);
+    defer parse_arena.deinit();
+    const val = try json_text.parseValue(parse_arena.allocator(), merged orelse content);
 
-    const outer = try jsonValue(.object, parsed.value);
+    const outer = try jsonValue(.object, val);
     const root = qwenAsrThinker(outer) orelse outer;
     var config = ModelConfig{};
 
@@ -3064,9 +3093,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             config.qwen_vision = false;
             try parseMiniCpmVision(&config, root);
         }
-    } else if (std.mem.eql(u8, model_type, "qwen4_exp") or
-        std.mem.eql(u8, model_type, "qwen4_exp_text"))
-    {
+    } else if (qwen4_config.isModelType(model_type)) {
+        // Qwen4 and Qwen4-MoE are qwen4_exp's trunk (dense Qwen4: no PLE, a dense MLP).
         config.model_type = "qwen4_exp";
         config.legacy.caps.long_ctx = true;
         config.weight_prefix = "language_model.model";
@@ -3101,14 +3129,14 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
         // Read strictly; range-checked in `validateQwen4Config` once every field is in.
         if (try qwen4ConfigU32(cfg_obj, "hc_count")) |v| config.hc_count = v;
         if (try qwen4ConfigU32(cfg_obj, "hc_lowrank")) |v| config.hc_lowrank = v;
-        {
-            const v = jsonField(cfg_obj, "ple_layer_ids") orelse return error.InvalidQwen4PleLayer;
-            if (v != .array or v.array.items.len != 1 or v.array.items[0] != .integer) {
-                return error.InvalidQwen4PleLayer;
-            }
-            const id = v.array.items[0].integer;
-            if (id < 1 or id > @as(i64, config.num_hidden_layers)) return error.InvalidQwen4PleLayer;
-            config.ple_layer_idx = std.math.cast(i32, id - 1) orelse return error.InvalidQwen4PleLayer;
+        try qwen4_config.checkServed(cfg_obj);
+        config.full_attention_interval = try qwen4_config.attentionInterval(cfg_obj, config.num_hidden_layers, config.full_attention_interval);
+        config.ple_layer_idx = try qwen4_config.pleLayerIndex(cfg_obj, config.num_hidden_layers);
+        if (qwen4_config.qsaDefaults(model_type)) |d| {
+            config.indexer_n_heads = d.n_heads;
+            config.indexer_head_dim = d.head_dim;
+            config.indexer_budget = d.budget;
+            config.indexer_compress_ratio = d.ratio;
         }
         if (try qwen4ConfigU32(cfg_obj, "ple_embed_dim")) |v| config.ple_embed_dim = v;
         if (try qwen4ConfigU32(cfg_obj, "ple_conv_kernel_size")) |v| config.ple_conv_kernel = v;
@@ -3133,9 +3161,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             if (config.num_eos_tokens == 0) config.addEosToken(config.ngram_eos);
         }
         try validateQwen4Config(&config);
-        if (jsonField(root, "expert_quant") != null) {
-            config.exl3 = try exl3.parse(root, config.num_experts_per_tok);
-        }
+        config.expert_quant = jsonField(root, "expert_quant") != null;
     } else if (std.mem.eql(u8, model_type, "qwen3_moe") or
         std.mem.eql(u8, model_type, "qwen3_moe_text"))
     {
@@ -3386,140 +3412,6 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
                 config.qv_patch == 0 or config.qv_merge == 0 or config.qv_temporal_patch == 0 or
                 config.qv_out_hidden != config.hidden_size) return error.InvalidConfigField;
         }
-        try parseSushiExperts(root, &config);
-    } else if (std.mem.eql(u8, model_type, "mimo_v2") or std.mem.eql(u8, model_type, "mimo_v2_flash")) {
-        // Xiaomi MiMo-V2.6-Flash (309B-A15B) in the mlx-lm layout (tests/convert_mimo_v2.py,
-        // the community packs); `mimo_v2_flash` is MiMo-V2-Flash and TensorFold's V2.6 label.
-        // gpt_oss-shaped attention (learned sinks, 128-token sliding window) with
-        // per-layer-type geometry: global layers 4 KV heads at theta 1e7, sliding
-        // layers 8 KV heads at theta 1e4 with sinks; K 192 / V 128, RoPE on the
-        // first int(192 * 0.334) = 64 channels. Experts: laguna's sigmoid routing
-        // with a selection-only bias and no shared expert; dense layers lead.
-        // A Sushi pack's `quant_method: fp8` describes its trunk; its experts are EXL3.
-        if (jsonField(root, "expert_quant") == null) try refuseUnconvertedMimo(cfg_obj);
-        config.model_type = "mimo_v2";
-        config.legacy.thinking = .on;
-        config.legacy.caps.verify_truncates = true;
-        config.weight_prefix = "model";
-        config.norm_has_offset = false;
-        config.scale_embeddings = false;
-        config.has_pre_ff_norm = false;
-        config.has_qk_norm = false;
-        config.hidden_act = .silu;
-        config.has_attn_sinks = true;
-        config.moe_sigmoid_router = true;
-        if (jsonField(cfg_obj, "layernorm_epsilon")) |v| config.rms_norm_eps = try jsonFloat(v);
-        if (jsonField(cfg_obj, "attention_value_scale")) |v| {
-            if (v != .null) config.attention_value_scale = try jsonFloat(v);
-        }
-        if (jsonField(cfg_obj, "n_routed_experts")) |v| config.num_experts = try jsonU32(v);
-        if (jsonField(cfg_obj, "norm_topk_prob")) |v| {
-            if (v == .bool) config.moe_route_norm = v.bool;
-        }
-        if (jsonField(cfg_obj, "routed_scaling_factor")) |v| {
-            if (v != .null) config.router_scaling_factor = try jsonFloat(v);
-        }
-        if (jsonField(cfg_obj, "n_group")) |v| config.moe_n_group = try jsonU32(v);
-        if (jsonField(cfg_obj, "topk_group")) |v| config.moe_topk_group = try jsonU32(v);
-        if (jsonField(cfg_obj, "n_shared_experts")) |v| {
-            if (v == .integer and v.integer != 0) {
-                log.err("mimo_v2: n_shared_experts {d} not supported\n", .{v.integer});
-                return error.UnsupportedMimoConfig;
-            }
-        }
-
-        // Pattern 0 = global, 1 = sliding; the dense MLP layers lead the stack.
-        const pattern = try jsonValue(.array, jsonField(cfg_obj, "hybrid_layer_pattern") orelse return error.UnsupportedMimoConfig);
-        const freq = try jsonValue(.array, jsonField(cfg_obj, "moe_layer_freq") orelse return error.UnsupportedMimoConfig);
-        if (pattern.items.len != config.num_hidden_layers or freq.items.len != config.num_hidden_layers or config.num_hidden_layers > 128) {
-            log.err("mimo_v2: hybrid_layer_pattern/moe_layer_freq must list all {d} layers\n", .{config.num_hidden_layers});
-            return error.UnsupportedMimoConfig;
-        }
-        config.has_explicit_layer_types = true;
-        for (pattern.items, freq.items, 0..) |p, f, i| {
-            config.layer_is_global[i] = (try jsonU32(p)) == 0;
-            const moe = (try jsonU32(f)) != 0;
-            if (!moe and config.first_k_dense_replace != i) {
-                log.err("mimo_v2: dense layer {d} after a MoE layer is not supported\n", .{i});
-                return error.UnsupportedMimoConfig;
-            }
-            if (!moe) config.first_k_dense_replace += 1;
-        }
-
-        // Root KV heads / theta are the GLOBAL layers'; `swa_*` the sliding ones.
-        config.num_global_key_value_heads = config.num_key_value_heads;
-        if (jsonField(cfg_obj, "swa_num_key_value_heads")) |v| config.num_key_value_heads = try jsonU32(v);
-        if (jsonField(cfg_obj, "swa_rope_theta")) |v| config.rope_local_base_freq = try jsonFloat(v);
-        if (jsonField(cfg_obj, "v_head_dim")) |v| config.v_head_dim = try jsonU32(v);
-        const same = .{ .{ "swa_head_dim", config.head_dim }, .{ "swa_v_head_dim", config.v_head_dim }, .{ "swa_num_attention_heads", config.num_attention_heads } };
-        inline for (same) |kv| {
-            if (jsonField(cfg_obj, kv[0])) |v| {
-                if ((try jsonU32(v)) != kv[1]) {
-                    log.err("mimo_v2: {s} differs from the global layers' (not supported)\n", .{kv[0]});
-                    return error.UnsupportedMimoConfig;
-                }
-            }
-        }
-        config.partial_rotary_factor_global = config.partial_rotary_factor;
-        config.query_pre_attn_scalar = config.head_dim;
-        config.rope_scaling_factor = 1.0;
-        // The MiMo-ViT tower is not wired: the generic vision_config block must not arm SigLIP.
-        config.has_vision = false;
-        try parseSushiExperts(root, &config);
-    } else if (std.mem.eql(u8, model_type, "hy_v3")) {
-        // Tencent Hunyuan 3 (Hy3, 295B-A21B MoE; July 2026). Pure
-        // full-attention MoE that rides the qwen3_moe forward arms: GQA with
-        // per-head QK RMS-norm, full rotary, scale = head_dim^-0.5, no output
-        // gate, plain "model" prefix. Family-specific pieces handled
-        // explicitly: DeepSeek-V3-style SIGMOID router with expert bias
-        // (mlp.expert_bias, f32) + top-k renorm + router_scaling_factor, an
-        // UNGATED always-added shared expert (mlp.shared_mlp.*), and
-        // first_k_dense_replace dense bottom layers. Reference: mlx-lm PR
-        // #1211 (converted repos ship hy_v3.py alongside the weights).
-        // NOTE: tencent's generation_config documents temp 0.9 / top_k -1 /
-        // top_p 1 — untruncated by design, so applyFamilySamplingDefaults
-        // deliberately has no hy_v3 fill.
-        config.model_type = "hy_v3";
-        config.weight_prefix = "model";
-        config.norm_has_offset = false;
-        config.scale_embeddings = false;
-        config.has_pre_ff_norm = false;
-        config.has_qk_norm = true;
-        config.hidden_act = .silu;
-        config.has_sliding_window = false;
-        config.rope_scaling_factor = 1.0;
-        config.rope_local_base_freq = config.rope_theta;
-        config.moe_sigmoid_router = true;
-        // qk_norm / route_norm default TRUE when absent (mlx-lm ModelArgs
-        // defaults) but an explicit false must win.
-        if (jsonField(cfg_obj, "qk_norm")) |v| {
-            if (v == .bool) config.has_qk_norm = v.bool;
-        }
-        if (jsonField(cfg_obj, "route_norm")) |v| {
-            if (v == .bool) config.moe_route_norm = v.bool;
-        }
-        if (jsonField(cfg_obj, "router_scaling_factor")) |v| config.router_scaling_factor = try jsonFloat(v);
-        if (jsonField(cfg_obj, "first_k_dense_replace")) |v| {
-            if (v == .integer) config.first_k_dense_replace = try jsonU32(v);
-        }
-        // Expert width may ride as expert_hidden_dim when moe_intermediate_size
-        // is absent (both = 1536 on the 295B).
-        if (config.moe_intermediate_size == 0) {
-            if (jsonField(cfg_obj, "expert_hidden_dim")) |v| {
-                if (v == .integer) config.moe_intermediate_size = try jsonU32(v);
-            }
-        }
-        // No explicit shared_expert_intermediate_size key in hy_v3 configs:
-        // derive num_shared_experts × expert width. 0 shared experts leaves it
-        // 0 and the binder/forward skip the shared branch.
-        if (jsonField(cfg_obj, "num_shared_experts")) |v| {
-            if (v == .integer) config.shared_expert_intermediate_size =
-                std.math.mul(u32, try jsonU32(v), config.moe_intermediate_size) catch return error.InvalidConfigField;
-        }
-        if (jsonField(cfg_obj, "query_pre_attn_scalar") == null) {
-            config.query_pre_attn_scalar = config.head_dim;
-        }
-        config.ensureHy3Terminators();
     } else if (std.mem.eql(u8, model_type, "bailing_hybrid")) {
         // inclusionAI Ling 3.0 (bailing_hybrid; BailingMoeV3ForCausalLM). A
         // KDA + MLA hybrid MoE: three Kimi-Delta-Attention linear layers for
@@ -3841,35 +3733,6 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
         }
         // eos [2, 24] (〈|EOS|〉, </assistant>) parsed generically from
         // eos_token_id above; no additive terminator merge needed.
-    } else if (std.mem.eql(u8, model_type, "kolibri1")) {
-        // Aleph Alpha Kolibri-1: the laguna attention arm minus the output gate, with NoPE
-        // full-attention layers, sandwich norms and an ungated shared expert on every layer.
-        // Reference: Aleph-Alpha/aleph-alpha-inference kolibri1.py.
-        config.model_type = "kolibri1";
-        config.weight_prefix = "model";
-        config.norm_has_offset = false;
-        config.scale_embeddings = false;
-        config.has_pre_ff_norm = false;
-        config.has_qk_norm = true;
-        config.hidden_act = .silu;
-        config.moe_sigmoid_router = true;
-        config.moe_logit_select = true;
-        config.moe_route_norm = false;
-        config.router_scaling_factor = 1.0;
-        config.rope_scaling_factor = 1.0;
-        config.query_pre_attn_scalar = config.head_dim;
-        // Sliding layers rotate at rope_theta (the config has no local base).
-        config.rope_local_base_freq = config.rope_theta;
-        if (jsonField(cfg_obj, "norm_topk_prob")) |v| {
-            if (v == .bool and v.bool) {
-                log.err("kolibri1: norm_topk_prob=true not supported\n", .{});
-                return error.UnsupportedKolibriConfig;
-            }
-        }
-        // Full-attention layers carry no positional encoding.
-        if (config.has_explicit_layer_types) {
-            for (0..@min(config.num_hidden_layers, 128)) |i| config.layer_no_rope[i] = config.layer_is_global[i];
-        }
     } else if (std.mem.eql(u8, model_type, "flint")) {
         // Recursive Flint: the laguna attention arm without the output gate, plus learned
         // per-head sinks (`self_attn.softmax_offset`); laguna's MoE (sigmoid top-k, renormed,
@@ -3893,115 +3756,6 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
                 const i = try jsonU32(item);
                 if (i < 128) config.layer_no_rope[i] = true;
             };
-        }
-    } else if (std.mem.eql(u8, model_type, "inkling_mm_model")) {
-        // Thinking Machines Inkling Small (276B-A12B MoE, natively multimodal;
-        // REAP builds prune n_routed_experts). NO RoPE anywhere: position =
-        // RelativeLogits bias + 4 short convs/layer + log-scaling on global
-        // layers. Per-head q/k RMSNorm with scale 1/head_dim; hybrid
-        // sliding(512)/global from local_layer_ids; dense SwiGLU bottom layers
-        // then sigmoid-routed MoE whose selected+shared logits share one
-        // logsigmoid-softmax (the shared-expert "sink"); untied quantized
-        // embed/unembed with muP logit scaling and a padded vocab. Reference:
-        // the checkpoint's bundled inkling_mlx/ (Apache-2.0, parity-validated).
-        config.model_type = "inkling_mm_model";
-        config.weight_prefix = "model.llm";
-        config.norm_has_offset = false;
-        config.scale_embeddings = false;
-        config.has_pre_ff_norm = false;
-        config.has_qk_norm = true;
-        config.hidden_act = .silu;
-        config.rope_scaling_factor = 1.0;
-        // q/k are per-head RMS-normalized → scale = 1/head_dim, expressed via
-        // the shared 1/sqrt(query_pre_attn_scalar) convention.
-        config.query_pre_attn_scalar = std.math.mul(u32, config.head_dim, config.head_dim) catch return error.InvalidConfigField;
-        // The checkpoint labels the MoE expert width `intermediate_size` (read
-        // by the generic block above) and the dense bottom-layer width
-        // `dense_intermediate_size` — opposite of our field meanings. Swap.
-        config.moe_intermediate_size = config.intermediate_size;
-        if (jsonField(cfg_obj, "dense_intermediate_size")) |v| {
-            if (v == .integer) {
-                config.intermediate_size = try jsonU32(v);
-                config.intermediate_size_declared = true;
-            }
-        }
-        if (jsonField(cfg_obj, "dense_mlp_idx")) |v| {
-            if (v == .integer) config.first_k_dense_replace = try jsonU32(v);
-        }
-        if (jsonField(cfg_obj, "n_routed_experts")) |v| {
-            if (v == .integer) config.num_experts = try jsonU32(v);
-        }
-        if (jsonField(cfg_obj, "n_shared_experts")) |v| {
-            if (v == .integer) config.inkling_n_shared_experts = try jsonU32(v);
-        }
-        if (jsonField(cfg_obj, "route_scale")) |v| config.router_scaling_factor = try jsonFloat(v);
-        // Position machinery.
-        if (jsonField(cfg_obj, "d_rel")) |v| {
-            if (v == .integer) config.inkling_d_rel = try jsonU32(v);
-        }
-        if (jsonField(cfg_obj, "rel_extent")) |v| {
-            if (v == .integer) config.inkling_rel_extent = try jsonU32(v);
-        }
-        if (jsonField(cfg_obj, "log_scaling_n_floor")) |v| {
-            if (v == .integer) config.inkling_log_n_floor = try jsonU32(v);
-        }
-        if (jsonField(cfg_obj, "log_scaling_alpha")) |v| config.inkling_log_alpha = try jsonFloat(v);
-        if (jsonField(cfg_obj, "sconv_kernel_size")) |v| {
-            if (v == .integer) config.inkling_sconv_kernel = try jsonU32(v);
-        }
-        if (jsonField(cfg_obj, "use_sconv")) |v| {
-            if (v == .bool and !v.bool) config.inkling_sconv_kernel = 0;
-        }
-        // Embedding norm (use_embed_norm, default true for this family).
-        config.has_embedding_norm = true;
-        if (jsonField(cfg_obj, "use_embed_norm")) |v| {
-            if (v == .bool) config.has_embedding_norm = v.bool;
-        }
-        // Hybrid sliding/global: the config names LOCAL (sliding) layers and
-        // uses `sliding_window_size` (the generic block reads `sliding_window`).
-        if (jsonField(cfg_obj, "sliding_window_size")) |v| {
-            if (v == .integer) {
-                config.sliding_window = try jsonU32(v);
-                config.has_sliding_window = true;
-            }
-        }
-        if (jsonField(cfg_obj, "local_layer_ids")) |v| {
-            if (v == .array) {
-                config.has_explicit_layer_types = true;
-                for (config.layer_is_global[0..@min(config.num_hidden_layers, 128)]) |*g| g.* = true;
-                for (v.array.items) |item| {
-                    if (item == .integer and item.integer >= 0 and item.integer < 128) {
-                        config.layer_is_global[@intCast(item.integer)] = false;
-                    }
-                }
-            }
-        }
-        // muP logits + padded vocab.
-        if (jsonField(cfg_obj, "logits_mup_width_multiplier")) |v| config.logits_mup_width_multiplier = try jsonFloat(v);
-        if (jsonField(cfg_obj, "unpadded_vocab_size")) |v| {
-            if (v == .integer) config.unpadded_vocab_size = try jsonU32(v);
-        }
-        if (jsonField(cfg_obj, "model_max_length")) |v| {
-            if (v == .integer) config.max_position_embeddings = try jsonU32(v);
-        }
-        // v1 is text-only: the hMLP vision_config must not arm the SigLIP path
-        // (the generic vision_config block above set has_vision = true).
-        config.has_vision = false;
-        // Honest rejects: the forward implements exactly the shipped geometry
-        // and router formula. A checkpoint that diverges must refuse to load,
-        // not run silently wrong.
-        const swa_heads: u32 = if (jsonField(cfg_obj, "swa_num_attention_heads")) |v| try jsonU32(v) else config.num_attention_heads;
-        const swa_kv: u32 = if (jsonField(cfg_obj, "swa_num_key_value_heads")) |v| try jsonU32(v) else config.num_key_value_heads;
-        const swa_hd: u32 = if (jsonField(cfg_obj, "swa_head_dim")) |v| try jsonU32(v) else config.head_dim;
-        if (swa_heads != config.num_attention_heads or swa_kv != config.num_key_value_heads or swa_hd != config.head_dim) {
-            log.err("inkling: sliding-attention geometry {d}/{d}/{d} differs from global {d}/{d}/{d} — not supported\n", .{ swa_heads, swa_kv, swa_hd, config.num_attention_heads, config.num_key_value_heads, config.head_dim });
-            return error.UnsupportedInklingConfig;
-        }
-        if (jsonField(cfg_obj, "gate_activation")) |v| {
-            if (v == .string and !std.mem.eql(u8, v.string, "sigmoid")) {
-                log.err("inkling: gate_activation '{s}' not supported (sigmoid only)\n", .{v.string});
-                return error.UnsupportedInklingConfig;
-            }
         }
     } else if (std.mem.eql(u8, model_type, "deepseek_v4") or std.mem.eql(u8, model_type, "deepseek_v41")) {
         // DeepSeek V4 Flash (284B-A13B, 1M ctx). See the dsv4_* field block
@@ -4872,14 +4626,6 @@ pub const Owners = weights_load.Owners;
 
 pub const indexOwners = weights_load.indexOwners;
 
-/// Sushi's EXL3 expert banks run on its Metal kernels only: without them (CUDA) the pack is
-/// refused by name before any weight loads.
-fn admitExl3Backend(config: *const ModelConfig, metal: bool) !void {
-    if (config.exl3 == null or metal) return;
-    log.err("this Sushi pack's EXL3 experts run on Metal kernels only; this backend cannot serve it\n", .{});
-    return error.Exl3NeedsMetal;
-}
-
 /// A tensor worker never runs the MTP head or the towers, but holds its slice of DeepSeek-V4.1's DSpark stages when
 /// they split (`Shard.stages`).
 const TensorWorker = struct {
@@ -4918,6 +4664,7 @@ test "a V4.1 pair serves one request at a time: no per-slot state, no batched de
 
 test "isNemoSpeech names the Transcribe plugin, not any Nemotron-H trunk that hears" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.name = abi.Str.of("nemotron_h");
     var b: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .audio = true } } };
     const c: ModelConfig = .{ .plugin = &b, .plugin_media = true, .model_type = "nemotron_h" };
@@ -5085,9 +4832,28 @@ test "shardExperts cuts DeepSeek-V4.1's experts (gate/up rows, down columns) and
     }
 }
 
+fn applyPlannedPart(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *ModelConfig, part: distributed.Part) !void {
+    switch (part) {
+        .span => |sp| if (plugin_config.hasDist(config))
+            try plugin_config.reparseWithSpan(io, allocator, model_dir, config, sp)
+        else
+            try config.applyLayerSpan(sp),
+        .shard => |sh| if (plugin_config.hasDist(config)) {
+            config.dist_shard = sh;
+        } else try config.applyShard(sh),
+        .remote => |r| config.pairDsv41(.{ .lo = r.start, .hi = r.end, .worker = false }),
+    }
+}
+
+/// Tensor-capable `ModelTable.dist` plugins read large multi-shard packs across ranks without duplicating them in OS
+/// page cache (`F_NOCACHE`), leaving in-tree tensor loads on their existing reader.
+fn pluginTensorNocache(config: *const ModelConfig) bool {
+    const sh = config.dist_shard orelse return false;
+    return plugin_config.supportsTensor(config, sh.size);
+}
+
 /// The text model's weights for `config`.
 pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *ModelConfig, load_vision: bool) !Weights {
-    try admitExl3Backend(config, mlx.metalKernelsAvailable());
     var gguf_weights = Weights.init(allocator);
     errdefer gguf_weights.deinit();
     if (try mlx_gguf.loadWeights(io, allocator, model_dir, &gguf_weights.map)) {
@@ -5098,21 +4864,39 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
         const info = (try qwen4_exp.inspectEmbedded(model_dir, try qwen4EmbeddedSpec(config))) orelse return error.MissingEmbeddedNgramTable;
         if (info.payload_bytes != config.embedded_ple_payload_bytes.?) return error.EmbeddedNgramTableChanged;
     }
-    if (config.dist_span == null and config.dist_shard == null and config.dist_dsv41 == null) if (try distributed.planFor(model_dir, config)) |part| switch (part) {
-        .span => |sp| try config.applyLayerSpan(sp),
-        .shard => |sh| try config.applyShard(sh),
-        .remote => |r| config.pairDsv41(.{ .lo = r.start, .hi = r.end, .worker = false }),
+    if (config.dist_span == null and config.dist_shard == null and config.dist_dsv41 == null) if (try distributed.planFor(model_dir, config)) |part| {
+        try applyPlannedPart(io, allocator, model_dir, config, part);
     };
+    const PluginKeep = struct {
+        b: *const plugin_config.Binding,
+        keep_vision_tower: bool,
+        is_dsv41: bool,
+        fn call(ctx: *const anyopaque, key: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            if (self.keep_vision_tower and (!weights_load.shouldKeepWeightKey(key, false) or (self.is_dsv41 and dsv41VisionKey(key)))) return true;
+            const f = plugin_config.tableKeepKey(self.b.table) orelse return true;
+            return f(&self.b.parsed, abi.Str.of(key));
+        }
+    };
+    var pk_ctx: PluginKeep = undefined;
+    const plugin_keep: ?weights_load.KeepKey = if (config.plugin) |b| blk: {
+        if (plugin_config.tableKeepKey(b.table) == null) break :blk null;
+        pk_ctx = .{ .b = b, .keep_vision_tower = load_vision and !config.plugin_media, .is_dsv41 = config.isDsv41() };
+        break :blk .{ .ctx = &pk_ctx, .keep = &PluginKeep.call };
+    } else null;
     // A pack an outside quant plugin reads keeps its tensors as stored: the plugin reads its own dtypes.
     const keep_f16 = config.actDtype() == .float16 or @import("../quant/outside.zig").claimsPack(io, allocator, model_dir);
-    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .modelopt = config.modelopt });
+    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt });
     errdefer weights.deinit();
     // Still lazy here, so the other ranks' tensors are dropped before any byte is read.
-    if (config.dist_span) |sp| try retainPart(&weights, sp);
+    // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering,
+    // and slices its own tensor-parallel shards at `ModelTable.load`.
+    const plugin_dist = plugin_config.hasDist(config);
+    if (config.dist_span) |sp| if (!plugin_dist) try retainPart(&weights, sp);
     if (config.dist_dsv41) |p| try retainPart(&weights, Dsv41Keep{ .pair = p });
-    if (config.dist_shard) |sh| if (sh.rank != 0) try retainPart(&weights, TensorWorker{ .stages = sh.stages });
+    if (config.dist_shard) |sh| if (!plugin_dist and sh.rank != 0) try retainPart(&weights, TensorWorker{ .stages = sh.stages });
     if (config.modelopt) try modelopt_pack.adapt(&weights, model_dir, if (config.dist_span) |sp| sp.total else config.num_hidden_layers, config.swiglu_limit > 0.0, config.dist_span, config.dist_shard);
-    if (config.dist_shard) |sh| try shardExperts(&weights, sh, config.modelopt);
+    if (config.dist_shard) |sh| if (!plugin_dist) try shardExperts(&weights, sh, config.modelopt);
     if (config.isDsv41() and !(if (config.dist_dsv41) |p| p.worker else false)) try loadDsv41Residents(io, allocator, &weights, model_dir);
     if (config.isQwen4()) {
         defer reportF16Narrowing();
@@ -5121,20 +4905,18 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
         defer _ = mlx.mlx_stream_free(s);
         try resolveAndFoldQwen4Norms(config, &weights, s, model_dir);
     }
-    if (config.exl3 != null or config.modelopt or config.expert_bank) {
+    if (config.modelopt or config.expert_bank) {
         const s = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(s);
-        try sushi_pack.adapt(config, &weights, s);
+        try glm_adapt.adapt(config, &weights, s);
     } else if (config.plugin) |b| {
-        // A served pack carries the Sushi and ModelOpt marks in its plugin's
-        // facts, not the engine config the driver hands this function; GLM's
-        // pack ships HF names the trunk cannot read without the adapter.
-        const layout = b.parsed.weights.quant_layout.slice();
-        if (std.mem.eql(u8, layout, "exl3") or std.mem.eql(u8, layout, "modelopt")) {
-            if (std.mem.eql(u8, layout, "modelopt")) config.modelopt = true;
+        // A served pack carries the ModelOpt mark in its plugin's facts, not the engine config the driver hands this
+        // function; GLM's pack ships HF names the trunk cannot read without the adapter.
+        if (std.mem.eql(u8, b.parsed.weights.quant_layout.slice(), "modelopt")) {
+            config.modelopt = true;
             const s = mlx.mlx_default_cpu_stream_new();
             defer _ = mlx.mlx_stream_free(s);
-            try sushi_pack.adapt(config, &weights, s);
+            try glm_adapt.adapt(config, &weights, s);
         }
     }
     return weights;
@@ -5225,7 +5007,8 @@ fn inferLoadedQwen4Norms(config: *const ModelConfig, weights: *const Weights, s:
                 sum += number;
             }
             const mean: f32 = @floatCast(sum / @as(f64, @floatFromInt(config.indexer_head_dim)));
-            const current: Qwen4NormConvention = if (mean >= -0.2 and mean <= 0.2) .delta else if (mean >= 0.8 and mean <= 1.2) .folded else return error.AmbiguousQwen4NormConvention;
+            // The conventions sit 1.0 apart; a trained norm drifts up to ~0.3 from its centre, the middle is refused.
+            const current: Qwen4NormConvention = if (@abs(mean) <= 0.4) .delta else if (@abs(mean - 1) <= 0.4) .folded else return error.AmbiguousQwen4NormConvention;
             if (inferred) |prior| {
                 if (prior != current) return error.AmbiguousQwen4NormConvention;
             } else inferred = current;
@@ -5234,9 +5017,15 @@ fn inferLoadedQwen4Norms(config: *const ModelConfig, weights: *const Weights, s:
     return inferred orelse error.InvalidQwen4NormAnchor;
 }
 
+/// An unmarked pack with its n-gram table in the shards, or with no table (dense Qwen4), is the release's or
+/// mlx-vlm's layout: its convention is read off the indexer norms. An unmarked external table is our converter's, folded.
+fn infersQwen4Norms(config: *const ModelConfig) bool {
+    return config.qwen4_norm_convention == null and (config.embedded_ple_payload_bytes != null or config.ple_layer_idx < 0);
+}
+
 fn resolveAndFoldQwen4Norms(config: *ModelConfig, weights: *Weights, s: mlx.mlx_stream, model_dir: []const u8) !void {
     const marked = config.qwen4_norm_convention != null;
-    const inferred = config.qwen4_norm_convention == null and config.embedded_ple_payload_bytes != null;
+    const inferred = infersQwen4Norms(config);
     const convention = if (config.qwen4_norm_convention) |marker| marker else if (inferred)
         inferLoadedQwen4Norms(config, weights, s) catch |err| {
             log.err("[qwen4] cannot infer norm convention for {s}: {s}; set qwen4_norm_convention to delta or folded in this checkpoint's config.json.\n", .{ model_dir, @errorName(err) });
@@ -5336,7 +5125,7 @@ test "Qwen4 norm convention and embedded table layout are independent" {
     var converted = Weights.init(allocator);
     defer converted.deinit();
     try loadSafetensorsFile(allocator, &converted, path, s, .{ .defer_qwen4_norms = true });
-    var external_folded_config = ModelConfig{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } } };
+    var external_folded_config = ModelConfig{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .ple_layer_idx = 1 };
     try resolveAndFoldQwen4Norms(&external_folded_config, &converted, s, "fixture");
     try testing.expect(converted.get(shard) != null);
     try testing.expect(converted.get(scale) != null);
@@ -5388,6 +5177,30 @@ fn addQwen4NormTestArray(weights: *Weights, name: []const u8, values: []const f3
     try weights.map.put(key, value);
 }
 
+test "Qwen4 norms: an unmarked pack with no PLE (dense Qwen4 from mlx-vlm) reads its zero-centered norms as delta" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const shape = [_]c_int{4};
+    const values = [_]f32{ 0.05, 0.05, 0.05, 0.05 };
+    var weights = Weights.init(testing.allocator);
+    defer weights.deinit();
+    for ([_][]const u8{ "q_layernorm", "k_layernorm" }) |n| {
+        var buf: [96]u8 = undefined;
+        try addQwen4NormTestArray(&weights, try std.fmt.bufPrint(&buf, "language_model.model.layers.0.self_attn.indexer.{s}.weight", .{n}), &values, &shape, .bfloat16, s);
+    }
+    var config = ModelConfig{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .num_hidden_layers = 1, .full_attention_interval = 1, .indexer_head_dim = 4 };
+    try resolveAndFoldQwen4Norms(&config, &weights, s, "fixture");
+    try testing.expectEqual(Qwen4NormConvention.delta, config.qwen4_norm_convention.?);
+    // The fold made the stored delta the multiplier the forward reads.
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, weights.get("language_model.model.layers.0.self_attn.indexer.q_layernorm.weight").?, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(f));
+    try testing.expectApproxEqAbs(@as(f32, 1.05), mlx.mlx_array_data_float32(f).?[0], 1e-2);
+    // An unmarked external-table pack keeps the converter's folded default.
+    try testing.expect(!infersQwen4Norms(&.{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .ple_layer_idx = 1 }));
+}
+
 test "Qwen4 loaded indexer norms infer only unanimous finite full-attention anchors" {
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -5402,6 +5215,9 @@ test "Qwen4 loaded indexer norms infer only unanimous finite full-attention anch
         .{ .value = 0.05, .dtype = .float32, .expected = .delta },
         .{ .value = 0.05, .dtype = .float16, .expected = .delta },
         .{ .value = 0.95, .dtype = .bfloat16, .expected = .folded },
+        // Qwen4-35B-A3B's trained indexer norms reach 1.30 folded (0.30 zero-centered).
+        .{ .value = 1.30, .dtype = .bfloat16, .expected = .folded },
+        .{ .value = 0.30, .dtype = .bfloat16, .expected = .delta },
     }) |case| {
         var weights = Weights.init(testing.allocator);
         defer weights.deinit();
@@ -5495,7 +5311,7 @@ test "Qwen4 folded f16 keeps generic narrowing after convention resolution" {
         var weights = Weights.init(testing.allocator);
         defer weights.deinit();
         try addQwen4NormTestArray(&weights, name, &values, &shape, .float16, s);
-        var config = ModelConfig{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .qwen4_norm_convention = marker };
+        var config = ModelConfig{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .qwen4_norm_convention = marker, .ple_layer_idx = 1 };
         try resolveAndFoldQwen4Norms(&config, &weights, s, "fixture");
         try testing.expectEqual(Qwen4NormConvention.folded, config.qwen4_norm_convention.?);
         try testing.expectEqual(if (narrow1dEnabled()) mlx.mlx_dtype.bfloat16 else mlx.mlx_dtype.float16, mlx.mlx_array_dtype(weights.get(name).?));
@@ -5811,7 +5627,7 @@ test "loadWeights sheds a retired quant pair the index adopted, in both director
         // (a modelopt NVFP4 pack does): the named pair stays; the packed
         // shard's unnamed leaves retire.
         .{ .packed_shard = "model-aaa.safetensors", .dense = "model-dense.safetensors", .owner = "model-dense.safetensors", .keep_pair = true, .keep_dtype = .bfloat16, .index_pair = true, .dense_pair = true },
-        // The PACKED shard owns the key (a Sushi stale bf16 twin): the packed
+        // The PACKED shard owns the key (a stale bf16 twin): the packed
         // copy wins and keeps its pair; the dense copy is the foreign one.
         .{ .packed_shard = "model-dense.safetensors", .dense = "model-aaa.safetensors", .owner = "model-dense.safetensors", .keep_pair = true, .keep_dtype = .uint32 },
     };
@@ -5850,11 +5666,11 @@ test "loadWeights sheds a retired quant pair the index adopted, in both director
     }
 }
 
-test "loadWeights keeps a retired pair whose adopted copy is packed (a Sushi stale bf16 twin)" {
+test "loadWeights keeps a retired pair whose adopted copy is packed (a stale bf16 twin)" {
     if (std.fs.path.sep == '\\') return error.SkipZigTest; // the dir path below is POSIX
-    // The inverse of the GLM fork (MiMo-V2.6-Flash-Sushi): the source shard
-    // still carries a bf16 copy beside the affine triple, and the index names
-    // the AFFINE shard. The packed replacement wins the key and keeps its pair.
+    // The source shard still carries a bf16 copy beside the affine triple, and
+    // the index names the AFFINE shard. The packed replacement wins the key and
+    // keeps its pair.
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -5906,7 +5722,7 @@ test "loadWeights keeps a key an out-of-place index entry names, when only one s
 
 test "loadWeights places an index-named weight over a packed copy with different shapes" {
     if (std.fs.path.sep == '\\') return error.SkipZigTest; // the dir path below is POSIX
-    // GLM-5.3-Flash-Sushi-2bpw: the index names an EXPANDED o_proj (4096x16384
+    // The index names an EXPANDED o_proj (4096x16384
     // BF16) in its own shard while the trunk still carries the packed one
     // (4096x2560) with unnamed scales. The load opens shards in directory order,
     // so the packed copy may place first; the naming shard's copy must win —
@@ -6174,16 +5990,6 @@ test "applyFamilySamplingDefaults: qwen family gets top_k 20 / top_p 0.95 when t
     llama.applyFamilySamplingDefaults();
     try testing.expectEqual(@as(?u32, null), llama.gen_top_k);
     try testing.expectEqual(@as(?f32, null), llama.gen_top_p);
-
-    // Inkling ships no generation_config.json anywhere and TM publishes no
-    // sampling recommendation (their own tooling is greedy-only), so top_p
-    // 0.95 is OUR tail cut — the first real pi agent session ran
-    // wild-sampled at 1.0/1.0/off and degenerated into duplicate calls.
-    var inkling = ModelConfig{ .model_type = "inkling_mm_model" };
-    inkling.applyFamilySamplingDefaults();
-    try testing.expectEqual(@as(?u32, null), inkling.gen_top_k);
-    try testing.expectEqual(@as(?f32, 0.95), inkling.gen_top_p);
-    try testing.expectEqual(@as(?f32, null), inkling.gen_temperature);
 }
 
 test "applyFamilySamplingDefaults never overrides explicit generation_config values" {
@@ -6206,14 +6012,14 @@ test "applyFamilySamplingDefaults never overrides explicit generation_config val
 }
 
 test "defaultEnableThinking: the family default, its plugin's over the legacy parse's" {
-    // Unset and off never think; muse_glimmer thinks only with tools; the reasoners (gpt_oss, Ling, MiMo, K2,
+    // Unset and off never think; muse_glimmer thinks only with tools; the reasoners (gpt_oss, Ling, K2,
     // GLM-5.3, DeepSeek-V4.1) always.
     try testing.expect(!(ModelConfig{}).defaultEnableThinking(true));
     const muse: ModelConfig = .{ .legacy = .{ .thinking = .on_with_tools } };
     try testing.expect(!muse.defaultEnableThinking(false) and muse.defaultEnableThinking(true));
     const k2_off: ModelConfig = .{ .legacy = .{ .thinking = .on }, .gen_enable_thinking = false };
     try testing.expect(!k2_off.defaultEnableThinking(true));
-    for ([_][]const u8{ mimo_v2_pack_json, glm5_next_pack_json, dsv41_release_config }) |json| {
+    for ([_][]const u8{ glm5_next_pack_json, dsv41_release_config }) |json| {
         var c = try parseConfigFromJson(testing.allocator, json);
         defer c.deinit(testing.allocator);
         try testing.expect(c.defaultEnableThinking(false) and c.defaultEnableThinking(true));
@@ -6654,47 +6460,6 @@ test "ModelConfig parses gemma4_unified text_config" {
     try testing.expect(config.is_gemma4_unified);
 }
 
-test "ModelConfig parses kolibri1: logit-bias routing, NoPE on full layers, sandwich-norm MoE" {
-    // Trimmed copy of Kolibri-1's config.json: 4 layers keep the full/sliding mix.
-    const json =
-        \\{
-        \\  "model_type": "kolibri1",
-        \\  "hidden_size": 2560,
-        \\  "num_hidden_layers": 4,
-        \\  "num_attention_heads": 48,
-        \\  "num_key_value_heads": 4,
-        \\  "head_dim": 128,
-        \\  "rms_norm_eps": 1e-06,
-        \\  "vocab_size": 128000,
-        \\  "max_position_embeddings": 262144,
-        \\  "rope_theta": 10000.0,
-        \\  "tie_word_embeddings": false,
-        \\  "use_sliding_window": true,
-        \\  "sliding_window": 513,
-        \\  "num_experts": 384,
-        \\  "num_experts_per_tok": 6,
-        \\  "moe_intermediate_size": 512,
-        \\  "shared_expert_intermediate_size": 512,
-        \\  "norm_topk_prob": false,
-        \\  "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
-        \\  "quantization": {"group_size": 64, "bits": 3, "mode": "affine"}
-        \\}
-    ;
-    const config = try parseConfigFromJson(testing.allocator, json);
-    try testing.expectEqualStrings("kolibri1", config.model_type);
-    try testing.expect(config.moe_sigmoid_router and config.moe_logit_select);
-    try testing.expect(!config.moe_route_norm);
-    try testing.expectEqual(@as(u32, 384), config.num_experts);
-    try testing.expectEqual(@as(u32, 6), config.num_experts_per_tok);
-    try testing.expectEqual(@as(u32, 513), config.sliding_window);
-    // Only the full-attention layer is NoPE; sliding layers rotate at rope_theta.
-    try testing.expect(!config.layerSkipsRope(0));
-    try testing.expect(config.layerSkipsRope(3));
-    try testing.expect(config.isGlobalLayer(3) and !config.isGlobalLayer(0));
-    try testing.expectApproxEqAbs(@as(f32, 10000.0), config.rope_local_base_freq, 1e-3);
-    try testing.expectEqual(@as(u32, 128), config.query_pre_attn_scalar);
-}
-
 test "ModelConfig parses flint: sinks, NoPE from no_rope_layer_indices, sigmoid MoE with renorm" {
     // Trimmed copy of RecursiveSI/flint-int4's config.json: 6 layers keep both dense layers and the full/sliding mix.
     const json =
@@ -6838,67 +6603,6 @@ test "ModelConfig parses laguna (poolside Laguna-S-2.1): per-layer heads, softpl
     try testing.expectEqual(@as(u32, 24), eos[1]);
 }
 
-/// MiMo-V2.6-Flash in the mlx-lm layout (`tests/convert_mimo_v2.py`, mlx-community's
-/// mxfp4-q8), layers trimmed to 6.
-const mimo_v2_pack_json =
-    \\{
-    \\  "model_type": "mimo_v2",
-    \\  "add_full_attention_sink_bias": false, "add_swa_attention_sink_bias": true,
-    \\  "attention_projection_layout": "fused_qkv", "attention_value_scale": 0.707,
-    \\  "eos_token_id": 151645, "head_dim": 192, "hidden_size": 4096,
-    \\  "hybrid_layer_pattern": [0, 1, 1, 1, 1, 0],
-    \\  "intermediate_size": 16384, "layernorm_epsilon": 1e-06,
-    \\  "max_position_embeddings": 1048576, "moe_intermediate_size": 2048,
-    \\  "moe_layer_freq": [0, 1, 1, 1, 1, 1],
-    \\  "n_group": 1, "n_routed_experts": 256, "n_shared_experts": null, "norm_topk_prob": true,
-    \\  "num_attention_heads": 64, "num_experts_per_tok": 8, "num_hidden_layers": 6,
-    \\  "num_key_value_heads": 4, "num_nextn_predict_layers": 3, "partial_rotary_factor": 0.334,
-    \\  "rope_parameters": {"partial_rotary_factor": 0.334, "rope_theta": 10000000.0, "rope_type": "default"},
-    \\  "rope_theta": 10000000.0, "routed_scaling_factor": null, "scoring_func": "sigmoid",
-    \\  "sliding_window": 128, "swa_head_dim": 192, "swa_num_attention_heads": 64,
-    \\  "swa_num_key_value_heads": 8, "swa_rope_theta": 10000.0, "swa_v_head_dim": 128,
-    \\  "tie_word_embeddings": false, "topk_group": 1, "topk_method": "noaux_tc",
-    \\  "v_head_dim": 128, "vocab_size": 152576,
-    \\  "quantization": {"group_size": 32, "bits": 4, "mode": "mxfp4"},
-    \\  "quantization_config": {"group_size": 32, "bits": 4, "mode": "mxfp4"}
-    \\}
-;
-
-test "ModelConfig: mimo_v2 pack config parse" {
-    const config = try parseConfigFromJson(testing.allocator, mimo_v2_pack_json);
-    try testing.expectEqualStrings("mimo_v2", config.model_type);
-    try testing.expectEqualStrings("model", config.weight_prefix);
-    try testing.expect(!config.norm_has_offset and !config.scale_embeddings and !config.has_pre_ff_norm and !config.has_qk_norm);
-    try testing.expectEqual(QuantMode.mxfp4, config.quant_mode);
-    // Experts: sigmoid scores, selection-only bias, renormalized top-8; layer 0 dense.
-    try testing.expectEqual(@as(u32, 256), config.num_experts);
-    try testing.expectEqual(@as(u32, 8), config.num_experts_per_tok);
-    try testing.expectEqual(@as(u32, 2048), config.moe_intermediate_size);
-    try testing.expectEqual(@as(u32, 1), config.first_k_dense_replace);
-    try testing.expect(config.moe_sigmoid_router and config.moe_route_norm);
-    try testing.expectEqual(@as(f32, 1.0), config.router_scaling_factor);
-    // Pattern 0 = global (4 KV heads, theta 1e7), 1 = sliding (8 KV heads, theta 1e4, sinks).
-    try testing.expect(config.isGlobalLayer(0) and !config.isGlobalLayer(1) and config.isGlobalLayer(5));
-    try testing.expectEqual(@as(u32, 4), config.layerKVHeads(0));
-    try testing.expectEqual(@as(u32, 8), config.layerKVHeads(1));
-    try testing.expectEqual(@as(u32, 128), config.sliding_window);
-    try testing.expect(config.has_attn_sinks);
-    try testing.expectEqual(@as(f32, 1e7), config.rope_theta);
-    try testing.expectEqual(@as(f32, 1e4), config.rope_local_base_freq);
-    // K 192 / V 128; rope covers int(192 * 0.334) = 64 dims; scale on the 192-wide key.
-    try testing.expectEqual(@as(u32, 192), config.layerHeadDim(1));
-    try testing.expectEqual(@as(u32, 128), config.layerVHeadDim(1));
-    try testing.expectEqual(@as(u32, 64), config.layerRopeDims(0));
-    try testing.expectEqual(@as(u32, 64), config.layerRopeDims(1));
-    try testing.expectEqual(@as(u32, 192), config.query_pre_attn_scalar);
-    // V is scaled before caching, at runtime, as mlx-lm does.
-    try testing.expectEqual(@as(f32, 0.707), config.attention_value_scale);
-    // KV per token: the global layers only; a sliding layer holds a bounded ring of rows.
-    try testing.expectEqual(@as(u64, 2 * 4 * (192 + 128) * 2), config.kvBytesPerToken());
-    try testing.expectEqual(@as(u64, 4 * 8 * (192 + 128) * 2), config.slidingRowBytes());
-    try testing.expectEqual(@as(u32, 128 + ModelConfig.SLIDING_RING_SLACK), config.slidingKeepRows());
-}
-
 /// GLM-5.3-Flash (TensorFold's MLX packs), layers trimmed to 8.
 const glm5_next_pack_json =
     \\{
@@ -6996,49 +6700,6 @@ test "ModelConfig: glm5_next refuses what it does not serve, by name" {
     try testing.expectError(error.UnsupportedGlm5Config, parseConfigFromJson(testing.allocator, "{\"model_type\": \"glm5_next_text\", \"num_hidden_layers\": 2, \"kv_lora_rank\": 64, \"qk_rope_head_dim\": 64}"));
 }
 
-test "ModelConfig: mimo_v2 source release is refused with the converter's name" {
-    // The release stores FP8 + per-expert MXFP4 (`quant_method: fp8`); mlx packs
-    // carry an mlx-style quantization_config and load.
-    const src = try std.mem.replaceOwned(u8, testing.allocator, mimo_v2_pack_json,
-        \\"quantization_config": {"group_size": 32, "bits": 4, "mode": "mxfp4"}
-    ,
-        \\"quantization_config": {"quant_method": "fp8", "store_dtype": "mxfp4"}
-    );
-    defer testing.allocator.free(src);
-    try testing.expectError(error.UnconvertedMimoCheckpoint, parseConfigFromJson(testing.allocator, src));
-}
-
-test "admitExl3Backend: a Sushi EXL3 pack is refused by name where Metal kernels are missing" {
-    const eq = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"mcg\",\"window\":14},";
-    const sushi = try parseConfigFromJson(testing.allocator, eq ++ glm5_next_pack_json[1..]);
-    const plain = try parseConfigFromJson(testing.allocator, glm5_next_pack_json);
-    try testing.expectError(error.Exl3NeedsMetal, admitExl3Backend(&sushi, false));
-    try admitExl3Backend(&sushi, true);
-    try admitExl3Backend(&plain, false);
-}
-
-test "ModelConfig: a Sushi pack's expert_quant selects EXL3 experts on mimo_v2 and glm5_next" {
-    const eq = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"mcg\",\"window\":14},";
-    const glm = try parseConfigFromJson(testing.allocator, eq ++ glm5_next_pack_json[1..]);
-    try testing.expectEqual(@as(u32, 40), glm.exl3.?.rate.n);
-    try testing.expectEqual(exl3.Window.w14, glm.exl3.?.window);
-    try testing.expect((try parseConfigFromJson(testing.allocator, glm5_next_pack_json)).exl3 == null);
-
-    // The pack's `quant_method: fp8` names its trunk, so the release refusal does not fire.
-    const fp8 = try std.mem.replaceOwned(u8, testing.allocator, mimo_v2_pack_json,
-        \\"quantization_config": {"group_size": 32, "bits": 4, "mode": "mxfp4"}
-    ,
-        \\"quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
-    );
-    defer testing.allocator.free(fp8);
-    const with_eq = try std.mem.concat(testing.allocator, u8, &.{ eq, fp8[1..] });
-    defer testing.allocator.free(with_eq);
-    const mimo = try parseConfigFromJson(testing.allocator, with_eq);
-    try testing.expect(mimo.isMimo());
-    try testing.expectEqual(exl3.Codebook.mcg, mimo.exl3.?.codebook);
-    try testing.expectError(error.UnconvertedMimoCheckpoint, parseConfigFromJson(testing.allocator, fp8));
-}
-
 test "indexOwners: the index names the shard a duplicated tensor loads from, an absent shard claims nothing" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -7050,18 +6711,6 @@ test "indexOwners: the index names the shard a duplicated tensor loads from, an 
     const owners = indexOwners(io, arena.allocator(), tmp.dir).?;
     try testing.expectEqualStrings("affine.safetensors", owners.get("lm_head.weight").?);
     try testing.expect(owners.get("x.weight") == null);
-}
-
-test "ModelConfig: mimo_v2_flash (MiMo-V2-Flash, TensorFold/Vontra V2.6 packs) parses as mimo_v2" {
-    const flash = try std.mem.replaceOwned(u8, testing.allocator, mimo_v2_pack_json, "\"model_type\": \"mimo_v2\"", "\"model_type\": \"mimo_v2_flash\"");
-    defer testing.allocator.free(flash);
-    const config = try parseConfigFromJson(testing.allocator, flash);
-    try testing.expect(config.isMimo());
-    try testing.expectEqual(@as(f32, 0.707), config.attention_value_scale);
-    // MiMo-V2-Flash itself declares no V scale.
-    const v2 = try std.mem.replaceOwned(u8, testing.allocator, flash, "\"attention_value_scale\": 0.707,", "");
-    defer testing.allocator.free(v2);
-    try testing.expectEqual(@as(f32, 1.0), (try parseConfigFromJson(testing.allocator, v2)).attention_value_scale);
 }
 
 test "ModelConfig: gpt_oss (OpenAI gpt-oss-20b) config parse" {
@@ -7420,111 +7069,6 @@ test "ModelConfig muse_glimmer_text flat sibling collapses onto muse_glimmer wit
     const config = try parseConfigFromJson(testing.allocator, json);
     try testing.expectEqualStrings("muse_glimmer", config.model_type);
     try testing.expectEqualStrings("model", config.weight_prefix);
-}
-
-test "ModelConfig parses inkling_mm_model (Thinking Machines Inkling Small REAP25)" {
-    // Real shape of pipenetwork/Inkling-Small-MLX-REAP25-4bit's config.json
-    // (REAP-pruned 192/256 routed experts; the full builds differ only in
-    // n_routed_experts). NO RoPE anywhere — position comes from the
-    // relative-logits bias + per-layer short convolutions + log-scaling; the
-    // checkpoint labels the MoE expert width `intermediate_size` and the dense
-    // bottom-layer width `dense_intermediate_size` (opposite of our field
-    // meanings, swapped in the arm). Scale is 1/head_dim (per-head q/k RMSNorm),
-    // not 1/sqrt(head_dim).
-    const json =
-        \\{
-        \\  "architectures": ["InklingForConditionalGeneration"],
-        \\  "model_type": "inkling_mm_model",
-        \\  "eos_token_id": 200006,
-        \\  "text_config": {
-        \\    "model_max_length": 1048576,
-        \\    "hidden_size": 4096,
-        \\    "num_hidden_layers": 42,
-        \\    "vocab_size": 201024,
-        \\    "num_attention_heads": 32,
-        \\    "num_key_value_heads": 8,
-        \\    "head_dim": 128,
-        \\    "d_rel": 16,
-        \\    "rel_extent": 1024,
-        \\    "log_scaling_n_floor": 128000,
-        \\    "log_scaling_alpha": 0.1,
-        \\    "rms_norm_eps": 1e-06,
-        \\    "use_embed_norm": true,
-        \\    "local_layer_ids": [0,1,2,3,4,6,7,8,9,10,12,13,14,15,16,18,19,20,21,22,24,25,26,27,28,30,31,32,33,34,36,37,38,39,40],
-        \\    "dense_mlp_idx": 2,
-        \\    "use_sconv": true,
-        \\    "sconv_kernel_size": 4,
-        \\    "unpadded_vocab_size": 200058,
-        \\    "logits_mup_width_multiplier": 16.0,
-        \\    "swa_head_dim": 128,
-        \\    "swa_num_attention_heads": 32,
-        \\    "swa_num_key_value_heads": 8,
-        \\    "sliding_window_size": 512,
-        \\    "n_routed_experts": 192,
-        \\    "num_experts_per_tok": 6,
-        \\    "n_shared_experts": 2,
-        \\    "shared_expert_sink": true,
-        \\    "dense_intermediate_size": 16384,
-        \\    "intermediate_size": 2048,
-        \\    "route_scale": 8.0,
-        \\    "use_gate_bias": true,
-        \\    "gate_activation": "sigmoid",
-        \\    "norm_after_topk": true,
-        \\    "use_global_scale": true
-        \\  },
-        \\  "audio_config": {"n_mel_bins": 80, "mel_vocab_size": 16},
-        \\  "vision_config": {"vision_encoder_type": "hmlp", "patch_size": 40, "n_layers": 4},
-        \\  "mtp_config": {"num_nextn_predict_layers": 8},
-        \\  "quantization": {"group_size": 64, "bits": 4, "recipe": "uniform"},
-        \\  "reap": {"kept_experts": 192}
-        \\}
-    ;
-    const config = try parseConfigFromJson(testing.allocator, json);
-    try testing.expectEqualStrings("inkling_mm_model", config.model_type);
-    try testing.expectEqualStrings("model.llm", config.weight_prefix);
-    try testing.expectEqual(@as(u32, 201024), config.vocab_size);
-    try testing.expectEqual(@as(u32, 200058), config.unpadded_vocab_size);
-    try testing.expectEqual(@as(u32, 4096), config.hidden_size);
-    try testing.expectEqual(@as(u32, 42), config.num_hidden_layers);
-    try testing.expectEqual(@as(u32, 32), config.num_attention_heads);
-    try testing.expectEqual(@as(u32, 8), config.num_key_value_heads);
-    try testing.expectEqual(@as(u32, 128), config.head_dim);
-    try testing.expectEqual(@as(u32, 1048576), config.max_position_embeddings);
-    // scale = 1/head_dim, expressed through 1/sqrt(query_pre_attn_scalar)
-    try testing.expectEqual(@as(u32, 128 * 128), config.query_pre_attn_scalar);
-    // Hybrid sliding/global from local_layer_ids: every 6th layer global.
-    try testing.expect(config.has_sliding_window);
-    try testing.expectEqual(@as(u32, 512), config.sliding_window);
-    try testing.expect(config.has_explicit_layer_types);
-    try testing.expect(config.isGlobalLayer(5));
-    try testing.expect(config.isGlobalLayer(41));
-    try testing.expect(!config.isGlobalLayer(0));
-    try testing.expect(!config.isGlobalLayer(40));
-    // Dense bottom layers vs MoE: widths swapped from the checkpoint labels.
-    try testing.expectEqual(@as(u32, 2), config.first_k_dense_replace);
-    try testing.expectEqual(@as(u32, 16384), config.intermediate_size);
-    try testing.expectEqual(@as(u32, 2048), config.moe_intermediate_size);
-    try testing.expectEqual(@as(u32, 192), config.num_experts);
-    try testing.expectEqual(@as(u32, 6), config.num_experts_per_tok);
-    try testing.expectEqual(@as(u32, 2), config.inkling_n_shared_experts);
-    try testing.expectApproxEqAbs(@as(f32, 8.0), config.router_scaling_factor, 1e-6);
-    // Position machinery: rel-logits bias + short conv + log-scaling.
-    try testing.expectEqual(@as(u32, 16), config.inkling_d_rel);
-    try testing.expectEqual(@as(u32, 1024), config.inkling_rel_extent);
-    try testing.expectEqual(@as(u32, 128000), config.inkling_log_n_floor);
-    try testing.expectApproxEqAbs(@as(f32, 0.1), config.inkling_log_alpha, 1e-6);
-    try testing.expectEqual(@as(u32, 4), config.inkling_sconv_kernel);
-    try testing.expect(config.has_embedding_norm);
-    try testing.expect(config.has_qk_norm);
-    try testing.expectEqual(HiddenAct.silu, config.hidden_act);
-    try testing.expectApproxEqAbs(@as(f32, 16.0), config.logits_mup_width_multiplier, 1e-6);
-    // v1 is text-only: the hMLP vision_config must NOT arm the SigLIP path.
-    try testing.expect(!config.has_vision);
-    try testing.expectEqual(@as(u32, 4), config.quant_bits);
-    try testing.expectEqual(@as(u32, 64), config.quant_group_size);
-    const eos = config.eosTokenSlice();
-    try testing.expectEqual(@as(usize, 1), eos.len);
-    try testing.expectEqual(@as(u32, 200006), eos[0]);
 }
 
 test "ModelConfig parses deepseek_v4 (DeepSeek-V4-Flash-0731 mirror)" {
@@ -7911,26 +7455,6 @@ test "ModelConfig deepseek_v4 rejects unsupported scoring/shared-expert shapes" 
         \\ "scoring_func": "sqrtsoftplus", "topk_method": "noaux_tc"}
     ;
     try testing.expectError(error.UnsupportedDsv4Config, parseConfigFromJson(testing.allocator, bad_shared));
-}
-
-test "ModelConfig inkling_mm_model rejects a sliding-attention geometry that differs from global" {
-    // The config carries separate swa_* head fields; the shipped checkpoints
-    // are uniform (32/8/128 both classes) and the forward implements exactly
-    // that. A future checkpoint that diverges must be an honest reject, not a
-    // silently wrong forward.
-    const json =
-        \\{
-        \\  "model_type": "inkling_mm_model",
-        \\  "text_config": {
-        \\    "hidden_size": 4096, "num_hidden_layers": 42, "vocab_size": 201024,
-        \\    "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
-        \\    "swa_head_dim": 128, "swa_num_attention_heads": 32, "swa_num_key_value_heads": 16,
-        \\    "sliding_window_size": 512, "sconv_kernel_size": 4,
-        \\    "d_rel": 16, "rel_extent": 1024
-        \\  }
-        \\}
-    ;
-    try testing.expectError(error.UnsupportedInklingConfig, parseConfigFromJson(testing.allocator, json));
 }
 
 test "ModelConfig: use_bidirectional_attention marks an embedding encoder (EmbeddingGemma, issue #79)" {
@@ -9102,111 +8626,6 @@ test "parseConfigFromJson qwen3_moe (Qwen3-30B-A3B) → MoE, no shared expert, n
     try testing.expectEqual(@as(u32, 8), config.quant_bits);
 }
 
-test "parseConfigFromJson hy_v3 (Tencent Hunyuan 3 295B-A21B) → sigmoid-router MoE, first-k dense, shared expert" {
-    // tencent/Hy3 (July 2026): pure full-attention MoE, GQA 64/8 hd-128 with
-    // QK-norm, 192 experts top-8 + 1 ungated shared expert, DeepSeek-V3-style
-    // sigmoid router with expert bias + top-k renorm + scaling factor, and
-    // layer 0 dense (first_k_dense_replace). Real checkpoints (ox-ox MLX
-    // conversion) ship NO eos/bos in config.json and NO generation_config.json
-    // — the eos (<｜hy_eos:opensource｜> = 120025) must be filled by the arm or
-    // generation never stops. qk_norm/route_norm are ABSENT in the real config
-    // and default true (mlx-lm hy_v3 ModelArgs defaults).
-    const json =
-        \\{
-        \\  "model_type": "hy_v3",
-        \\  "vocab_size": 120832,
-        \\  "hidden_size": 4096,
-        \\  "intermediate_size": 13312,
-        \\  "num_hidden_layers": 80,
-        \\  "num_attention_heads": 64,
-        \\  "num_key_value_heads": 8,
-        \\  "head_dim": 128,
-        \\  "max_position_embeddings": 262144,
-        \\  "rms_norm_eps": 1e-05,
-        \\  "rope_theta": 11158840.0,
-        \\  "tie_word_embeddings": false,
-        \\  "num_experts": 192,
-        \\  "num_experts_per_tok": 8,
-        \\  "moe_intermediate_size": 1536,
-        \\  "num_shared_experts": 1,
-        \\  "first_k_dense_replace": 1,
-        \\  "router_scaling_factor": 2.826,
-        \\  "moe_router_use_sigmoid": true,
-        \\  "moe_router_enable_expert_bias": true,
-        \\  "num_nextn_predict_layers": 1,
-        \\  "expert_hidden_dim": 1536,
-        \\  "quantization": {"bits": 2, "group_size": 64}
-        \\}
-    ;
-    const config = try parseConfigFromJson(testing.allocator, json);
-    try testing.expectEqualStrings("hy_v3", config.model_type);
-    try testing.expectEqualStrings("model", config.weight_prefix);
-    try testing.expect(config.isMoe());
-    try testing.expectEqual(@as(u32, 192), config.num_experts);
-    try testing.expectEqual(@as(u32, 8), config.num_experts_per_tok);
-    try testing.expectEqual(@as(u32, 1536), config.moe_intermediate_size);
-    // 1 shared expert × expert_hidden_dim — there is no explicit
-    // shared_expert_intermediate_size key in hy_v3 configs.
-    try testing.expectEqual(@as(u32, 1536), config.shared_expert_intermediate_size);
-    try testing.expectEqual(@as(u32, 1), config.first_k_dense_replace);
-    // Sigmoid router + bias + renorm + scaling factor.
-    try testing.expect(config.moe_sigmoid_router);
-    try testing.expect(config.moe_route_norm);
-    try testing.expectApproxEqAbs(@as(f32, 2.826), config.router_scaling_factor, 1e-6);
-    // Attention: qwen3-shaped — QK-norm (default-true when key absent), no
-    // output gate, full rotary, scale = head_dim^-0.5.
-    try testing.expect(config.has_qk_norm);
-    try testing.expect(!config.attn_output_gate);
-    try testing.expect(!config.has_sliding_window);
-    try testing.expect(!config.has_hybrid_layers);
-    try testing.expect(!config.isLinearLayer(0));
-    try testing.expectEqual(@as(u32, 128), config.head_dim);
-    try testing.expectEqual(@as(u32, 128), config.query_pre_attn_scalar);
-    try testing.expectApproxEqAbs(@as(f32, 1.0), config.partial_rotary_factor, 1e-6);
-    try testing.expectEqual(HiddenAct.silu, config.hidden_act);
-    try testing.expect(!config.scale_embeddings);
-    try testing.expect(!config.tie_word_embeddings);
-    // eos fallback: config carries none; the arm must add 120025 or generation
-    // never halts (same class as ensureGemmaTerminators).
-    try testing.expect(config.isEosToken(120025));
-    try testing.expectEqual(@as(u32, 2), config.quant_bits);
-    try testing.expectEqual(@as(u32, 262144), config.max_position_embeddings);
-}
-
-test "parseConfigFromJson hy_v3 explicit route_norm/qk_norm false are honored" {
-    // The arm defaults route_norm/qk_norm TRUE when absent; explicit false in a
-    // future checkpoint must win (never bake the default over a declared value).
-    const json =
-        \\{
-        \\  "model_type": "hy_v3",
-        \\  "hidden_size": 1024,
-        \\  "num_hidden_layers": 4,
-        \\  "num_attention_heads": 8,
-        \\  "num_key_value_heads": 2,
-        \\  "head_dim": 128,
-        \\  "num_experts": 16,
-        \\  "num_experts_per_tok": 2,
-        \\  "moe_intermediate_size": 256,
-        \\  "num_shared_experts": 2,
-        \\  "route_norm": false,
-        \\  "qk_norm": false,
-        \\  "eos_token_id": [7, 9]
-        \\}
-    ;
-    const config = try parseConfigFromJson(testing.allocator, json);
-    try testing.expect(!config.moe_route_norm);
-    try testing.expect(!config.has_qk_norm);
-    try testing.expect(config.moe_sigmoid_router);
-    // 2 shared experts × 256.
-    try testing.expectEqual(@as(u32, 512), config.shared_expert_intermediate_size);
-    // Declared eos survives; the 120025 merge is additive, never a replace.
-    try testing.expect(config.isEosToken(7));
-    try testing.expect(config.isEosToken(9));
-    try testing.expect(config.isEosToken(120025));
-    // router_scaling_factor absent → neutral 1.0.
-    try testing.expectApproxEqAbs(@as(f32, 1.0), config.router_scaling_factor, 1e-6);
-}
-
 test "parseConfigFromJson qwen2 (Qwen2.5) → dense, no QK-norm, silu" {
     // Qwen2.5-Coder / Qwen2.5-Instruct ship model_type "qwen2": a dense
     // full-attention Llama-family arch that, unlike qwen3, has NO QK-norm and
@@ -9260,6 +8679,12 @@ test "narrowsLoadedF16 catches per-channel tables, not matmul operands" {
     // not this rule's business — it stays per-site.
     try testing.expect(!narrowsLoadedF16("vision_tower.blocks.0.attn.qkv.weight", 2, .float16));
     try testing.expect(!narrowsLoadedF16("language_model.model.layers.0.linear_attn.conv1d.weight", 3, .float16));
+
+    // EXL3 1-D Hadamard scale vectors stay f16 (narrowing to bf16 drops 3 mantissa bits on every tile).
+    try testing.expect(!narrowsLoadedF16("layers.0.attention.wqkv.suh", 1, .float16));
+    try testing.expect(!narrowsLoadedF16("layers.0.attention.wqkv.svh", 1, .float16));
+    try testing.expect(!narrowsLoadedF16("output.suh", 1, .float16));
+    try testing.expect(!narrowsLoadedF16("output.svh", 1, .float16));
 
     // Everything already in the engine's dtype, and packed weights, are left
     // alone.
@@ -9680,6 +9105,11 @@ test "parseConfig: a config.json with Python's bare Infinity (mlx-lm's Nemotron-
     try testing.expectEqual(std.math.inf(f32), cfg.time_step_max);
 }
 
+test "parseConfigFromJson: sanitizes bare Infinity and NaN" {
+    const cfg = try parseConfigFromJson(testing.allocator, "{\"model_type\":\"nemotron_h\",\"time_step_limit\":[0.0,Infinity],\"extra\":NaN}");
+    try testing.expectEqual(std.math.inf(f32), cfg.time_step_max);
+}
+
 test "nemotron_h: time_step_limit accepts only numeric bounds and positive infinity" {
     const prefix = "{\"model_type\":\"nemotron_h\",\"time_step_limit\":[0,";
     inline for (.{ "{\"__float__\":\"Infinity\"}", "\"Infinity\"" }) |bound| {
@@ -9913,17 +9343,6 @@ test "parseConfigFromJson: qwen4_exp YaRN rope_parameters extends 262144 to 1048
     // 12 layers × 2 kv heads × (K+V) × 256 dims × 2 bytes = 24 KiB per token.
     try testing.expectEqual(@as(u32, 12), c.attnCacheLayerCount());
     try testing.expectEqual(@as(u64, 24_576), c.kvBytesPerToken());
-}
-
-test "parseConfigFromJson: a Sushi qwen4_exp pack's expert_quant selects EXL3 banks" {
-    const eq = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":15},";
-    const c = try parseConfigFromJson(testing.allocator, eq ++ QWEN4_SHIPPED[1..]);
-    try testing.expect(c.exl3 != null);
-    try testing.expectEqual(@as(u32, 32), c.exl3.?.rate.n);
-    try testing.expectEqual(exl3.Codebook.mcg, c.exl3.?.codebook);
-    try testing.expect((try parseConfigFromJson(testing.allocator, QWEN4_SHIPPED)).exl3 == null);
-    const bad = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mul2\"},";
-    try testing.expectError(error.ExpertLayoutUnsupported, parseConfigFromJson(testing.allocator, bad ++ QWEN4_SHIPPED[1..]));
 }
 
 test "parseConfigFromJson: the shipped (unscaled) qwen4_exp config is untouched" {
@@ -10398,11 +9817,14 @@ test "qwen4_exp config: an armed QSA indexer must carry a usable budget and rati
     try testing.expectEqual(@as(u32, 0), dense.indexer_compress_ratio);
 }
 
-test "qwen4_exp config: the PLE layer id must name exactly one layer that exists" {
-    try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
-        testing.allocator,
-        qwen4CaseJson("\"ngram_size\":3"),
-    ));
+test "qwen4_exp config: the PLE layer id must name exactly one layer that exists; none means no PLE" {
+    // Absent or empty is dense Qwen4's shape: no PLE, the n-gram keys unread.
+    for ([_][]const u8{ qwen4CaseJson("\"ngram_size\":3"), qwen4CaseJson("\"ple_layer_ids\":[]") }) |json| {
+        var none = try parseConfigFromJson(testing.allocator, json);
+        defer none.deinit(testing.allocator);
+        try testing.expectEqual(@as(i32, -1), none.ple_layer_idx);
+        try testing.expect(none.isQwen4());
+    }
     try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[0]"),
@@ -10414,10 +9836,6 @@ test "qwen4_exp config: the PLE layer id must name exactly one layer that exists
     try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2,5]"),
-    ));
-    try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
-        testing.allocator,
-        qwen4CaseJson("\"ple_layer_ids\":[]"),
     ));
     try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
         testing.allocator,
@@ -10513,8 +9931,6 @@ test "parseConfigFromJson rejects invalid field types and ranges" {
         "{\"model_type\":\"prism_hadamard_qwen35\",\"modules\":{}}",
         "{\"model_type\":\"prism_hadamard_qwen35\",\"modules\":[{\"block\":4294967296}]}",
         "{\"model_type\":\"llama\",\"num_attention_heads\":0}",
-        "{\"model_type\":\"inkling_mm_model\",\"head_dim\":65536}",
-        "{\"model_type\":\"hy_v3\",\"num_shared_experts\":4294967295,\"moe_intermediate_size\":2}",
         "{\"text_config\":{\"linear_num_key_heads\":-1}}",
         "{\"model_type\":\"qwen3_5\",\"linear_num_key_heads\":0}",
         "{\"model_type\":\"qwen3_5\",\"text_config\":{\"linear_num_key_heads\":3,\"linear_num_value_heads\":8}}",
@@ -10701,3 +10117,128 @@ test "applyLayerSpan: the PLE stays at its absolute layer and is local only to t
     try std.testing.expectError(error.DistSplitOffInterval, c.applyLayerSpan(.{ .start = 30, .end = 48, .total = 48 }));
 }
 
+test "loadModelWeights: ModelTable.dist plugin keeps global layer keys via keep_key and skips unowned shards" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const header = "{\"layers.16.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"layers.17.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}";
+    var shard_buf: [8 + header.len + 8]u8 = undefined;
+    std.mem.writeInt(u64, shard_buf[0..8], header.len, .little);
+    @memcpy(shard_buf[8..][0..header.len], header);
+    std.mem.writeInt(u32, shard_buf[8 + header.len ..][0..4], @bitCast(@as(f32, 3.0)), .little);
+    std.mem.writeInt(u32, shard_buf[8 + header.len + 4 ..][0..4], @bitCast(@as(f32, 4.0)), .little);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard-1.safetensors", .data = &shard_buf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard-0.safetensors", .data = "UNOWNED-CORRUPT" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"tok_embeddings.weight\":\"shard-0.safetensors\",\"layers.0.w\":\"shard-0.safetensors\",\"layers.16.w\":\"shard-1.safetensors\",\"layers.17.w\":\"shard-1.safetensors\"}}",
+    });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const DistFake = struct {
+        fn plan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn serve(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn keepKey(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+            return std.mem.startsWith(u8, key.slice(), "layers.16.");
+        }
+        const dist_hooks: abi.DistHooks = .{ .plan = &plan, .serve = &serve };
+        const weight_hooks: abi.WeightHooks = .{ .keep_key = &keepKey };
+        const cache_hooks: abi.CacheHooks = .{};
+        const table: abi.ModelTable = .{
+            .name = .of("toy_dist_weights"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .dist = &dist_hooks,
+            .weights = &weight_hooks,
+        };
+    };
+
+    var binding: plugin_config.Binding = .{ .table = &DistFake.table };
+    var cfg: ModelConfig = .{
+        .model_type = "toy_dist",
+        .num_hidden_layers = 16,
+        .dist_span = .{ .start = 16, .end = 32, .total = 64 },
+        .plugin = &binding,
+    };
+    var w = try loadModelWeights(io, a, dir_path, &cfg, false);
+    defer w.deinit();
+    // Kept under its original global key (NOT renumbered to layers.0.w), and shard-0 was never opened.
+    try std.testing.expectEqual(@as(u32, 1), w.count());
+    try std.testing.expect(w.get("layers.16.w") != null);
+    try std.testing.expect(w.get("layers.0.w") == null);
+    try std.testing.expect(w.get("layers.17.w") == null);
+}
+
+test "loadModelWeights: .shard skips applyShard and enables nocache only for tensor-capable dist plugins" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const TensorFake = struct {
+        fn plan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn serve(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn supportsTensor(_: *const abi.Parsed, hosts: u32) callconv(.c) bool {
+            return hosts == 2 or hosts == 4;
+        }
+        const dist_hooks: abi.DistHooks = .{ .plan = &plan, .serve = &serve, .supports_tensor = &supportsTensor };
+        const cache_hooks: abi.CacheHooks = .{};
+        const weight_hooks: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{
+            .name = .of("toy_tensor_dist"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .dist = &dist_hooks,
+            .weights = &weight_hooks,
+        };
+    };
+
+    var binding: plugin_config.Binding = .{ .table = &TensorFake.table };
+    var pcfg: ModelConfig = .{
+        .model_type = "toy_tensor",
+        .num_hidden_layers = 4,
+        .num_experts = 8,
+        .moe_intermediate_size = 512,
+        .plugin = &binding,
+    };
+    try std.testing.expect(!pluginTensorNocache(&pcfg));
+    try applyPlannedPart(io, a, "", &pcfg, .{ .shard = .{ .rank = 1, .size = 4 } });
+    // Dist plugin keeps its unhalved config geometry and records `dist_shard` directly without calling `applyShard`.
+    try std.testing.expectEqual(@as(?distributed.Shard, .{ .rank = 1, .size = 4 }), pcfg.dist_shard);
+    try std.testing.expectEqual(@as(u32, 512), pcfg.moe_intermediate_size);
+    try std.testing.expect(pluginTensorNocache(&pcfg));
+
+    // In-tree tensor path still calls `applyShard` and does NOT trigger plugin nocache.
+    var qcfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 4,
+        .num_experts = 8,
+        .moe_intermediate_size = 512,
+    };
+    try applyPlannedPart(io, a, "", &qcfg, .{ .shard = .{ .rank = 0, .size = 2 } });
+    try std.testing.expectEqual(@as(?distributed.Shard, .{ .rank = 0, .size = 2 }), qcfg.dist_shard);
+    try std.testing.expectEqual(@as(u32, 256), qcfg.moe_intermediate_size);
+    try std.testing.expect(!pluginTensorNocache(&qcfg));
+}
