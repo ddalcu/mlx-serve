@@ -260,8 +260,10 @@ test "promptLogprobs: no vocab-wide array outlives its use, so the top-k sort is
         out.deinit(allocator);
     }
 
-    // Every earlier command buffer done, so their completion handlers' frees are not inside the measured window.
+    // Every earlier command buffer done, so their completion handlers' frees are not inside the measured window, and
+    // earlier tests' cached buffers returned, so the allocator is not under pressure from them mid-measurement.
     try mlx.check(mlx.mlx_synchronize(s));
+    try mlx.check(mlx.mlx_clear_cache());
     var base: usize = 0;
     try mlx.check(mlx.mlx_get_active_memory(&base));
     _ = mlx.mlx_reset_peak_memory();
@@ -271,8 +273,9 @@ test "promptLogprobs: no vocab-wide array outlives its use, so the top-k sort is
     // Bar: the sort's six [rows, vocab] 4-byte arrays (its f32 input, its output, four scratch) and 1 MiB for its small
     // arrays above what was live before; one more vocab-wide array kept alive is 15 MiB over it.
     const bar: usize = 6 * rows * vocab * 4 + (1 << 20);
-    std.debug.print("promptLogprobs peak - base {d} B, bar {d} B\n", .{ peak - base, bar });
-    try testing.expect(peak - base <= bar);
+    const used = peak -| base;
+    std.debug.print("promptLogprobs peak - base {d} B, bar {d} B\n", .{ used, bar });
+    try testing.expect(used <= bar);
     try testing.expectEqual(@as(usize, rows), out.items.len);
 }
 
