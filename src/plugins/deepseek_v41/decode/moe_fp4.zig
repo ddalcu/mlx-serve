@@ -583,6 +583,7 @@ pub fn register(set: *kc.Set) !void {
 
 const testing = std.testing;
 const fixture = @import("fixture.zig");
+const device = @import("../../../mlx/device.zig");
 const none: A = .{ .ctx = null };
 
 /// A fixture layer whose routed experts are mxfp4, at the release's widths.
@@ -1150,6 +1151,29 @@ test "dsv41 dec moe_fp4: ubench, one row at widths 2304 1152 576, hc 4 and 1 (DS
         const up_floor = b.upBytes() / decode.stream_bytes_per_us;
         std.debug.print("[dec-ubench] moe_fp4 w={d} hc={d} R=1 (dependency op {d:.1} us taken off, first calls {d:.0} ms): up {d:.1} us ({d:.0}% of floor {d:.1}), down {d:.1} us ({d:.0}% of floor {d:.1})\n", .{ w, hc, dep_us, first_ms, up_us, 100 * up_floor / up_us, up_floor, down_us, 50 * up_floor / down_us, up_floor / 2 });
     };
+}
+
+test "dsv41 dec moe_fp4: a load takes the plan's row cap, so a NAX rank told 8 leaves 9 rows to the chain" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    // This GPU's own cap takes 9 rows; a non-NAX rank 0's plan of 8 must win, or the ranks sum two dtypes.
+    try testing.expect(dsv41.tpMoeRowsWanted() >= 9);
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 8, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 }, .tp_moe_rows = 8 });
+    defer fx.deinit();
+    try testing.expectEqual(@as(usize, 8), fx.m.tp_moe_rows);
+    var prng = std.Random.DefaultPrng.init(3);
+    for ([_]usize{ 8, 9 }) |rows| {
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        var ids: [max_rows * TOPK]u32 = undefined;
+        var ws: [max_rows * TOPK]f32 = undefined;
+        moe_up.route(prng.random(), .random, rows, TOPK, 8, &ids, &ws);
+        const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), TOPK }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), TOPK }, 2, .float32));
+        const h = try sc.keep(try fx.normal(&.{ ci(rows), ci(fx.m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        const y = try dsv41.moeFused(&sc, fx.m, fx.layer(20), h, idx, wts);
+        try testing.expectEqual(rows <= 8, y != null);
+    }
 }
 
 /// One rank's MoE over `rows` rows as `tpFfn` runs it: the launches (`moeFused`), the routed and shared chain

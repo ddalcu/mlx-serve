@@ -34,6 +34,8 @@ pub const Opts = struct {
     /// Every routed projection affine at this width over groups of 128 (the expert-pruned packs) instead of the iQ
     /// pack's plan (gate/up 2 or 3 bits, down 3, groups of 64).
     experts_affine: ?u32 = null,
+    /// The tensor MoE row cap rank 0's plan hands a worker (`InitOpts.tp_moe_rows`); null, this GPU's own.
+    tp_moe_rows: ?usize = null,
 };
 
 pub const DraftOpts = struct {
@@ -65,7 +67,7 @@ pub const Fixture = struct {
         errdefer fx.w.deinit();
         for (opts.lo..opts.hi) |li| try fx.putLayer(&cfg, "layers.{d}.", li, opts.experts, opts.experts_fp4, opts.experts_affine);
         if (opts.tp) |t| try fx.sliceShard(t);
-        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp });
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tp_moe_rows = opts.tp_moe_rows });
         errdefer fx.m.deinit();
         if (!opts.fused) fx.m.dec.deinit();
         var p0: usize = 0;
