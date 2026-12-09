@@ -984,6 +984,7 @@ pub const Generator = struct {
     pub const MtpDepthPolicy = @import("../spec/mtp/ev_plan.zig").MtpDepthPolicy;
     pub const MTP_ACCEPT_MAX_KV = @import("../spec/mtp/ev_plan.zig").MTP_ACCEPT_MAX_KV;
     pub const mtpDepthPolicyFor = @import("../spec/mtp/ev_plan.zig").mtpDepthPolicyFor;
+    pub const mtpDepthPolicyForModel = @import("../spec/mtp/ev_plan.zig").mtpDepthPolicyForModel;
     pub const mtpDepthPolicy = @import("../spec/mtp/ev_plan.zig").mtpDepthPolicy;
     pub const mtpBasePlan = @import("../spec/mtp/ev_plan.zig").mtpBasePlan;
     pub const mtpEvPlanSrc = @import("../spec/mtp/ev_plan.zig").mtpEvPlanSrc;

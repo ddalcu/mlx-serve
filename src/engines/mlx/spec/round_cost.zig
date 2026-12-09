@@ -58,6 +58,14 @@ pub fn layoutFor(config: anytype) Layout {
     return if (config.longCtxGated()) .long else .legacy;
 }
 
+/// Sparse long-context `.accept` planning (keeping `.accept` past 8K, monotone lower
+/// envelope, 1-round warm probes, and skipping post-lookup width trials) applies only
+/// on `.long` tables running on NAX hardware where verify has a flat width knee.
+/// Dense `.legacy` packs and non-NAX Macs keep main's planning unchanged.
+pub fn longCtxAcceptFor(layout: Layout, has_nax: bool) bool {
+    return layout == .long and has_nax;
+}
+
 /// Buckets the layout uses; cells past it are never written and never active.
 pub fn nBuckets(layout: Layout) usize {
     return switch (layout) {
@@ -568,6 +576,20 @@ pub const Table = struct {
         return m0 + t * (m1 - m0);
     }
 
+    /// Probe block length for a width trial on `target` in `bucket`: once a NAX `.long`
+    /// (sparse long-context) table already trusts `target`'s `round_ms` and saw it within
+    /// `RESEED_GAP`, 1 round refreshes acceptance EMAs without paying 3-round block drag;
+    /// dense (`.legacy`) tables, non-NAX devices, and unmeasured/stale widths keep `EXPLORE_BLOCK`.
+    pub fn probeBlockFor(self: *const Table, target: u32, bucket: usize, allow_short: bool) u32 {
+        if (allow_short and target <= MAX_WIDTH and bucket < nBuckets(self.layout) and
+            self.measuredMs(target, bucket) != null and
+            self.seq -| self.cells[target][bucket].last_seen < RESEED_GAP)
+        {
+            return 1;
+        }
+        return EXPLORE_BLOCK;
+    }
+
     /// `w3:12.10/5,w4:11.80/2` — ms per emitted token per width in the
     /// bucket, with the sample count (a cell under MIN_SAMPLES is shown but
     /// does not count), for `[spec-stats]`. Empty when nothing was folded.
@@ -639,6 +661,10 @@ pub const TrialSchedule = struct {
     last_force: bool = false,
 
     pub fn force(t: *TrialSchedule, round_idx: u32, period: u32, reread: bool) bool {
+        return t.forceBlock(round_idx, period, EXPLORE_BLOCK, reread);
+    }
+
+    pub fn forceBlock(t: *TrialSchedule, round_idx: u32, period: u32, block: u32, reread: bool) bool {
         if (t.last_idx == round_idx) return t.last_force;
         t.last_idx = round_idx;
         t.last_force = blk: {
@@ -651,7 +677,7 @@ pub const TrialSchedule = struct {
             if (reread) t.next_trial = @min(t.next_trial, t.armed_at + period);
             if (round_idx >= t.next_trial) {
                 t.trials += 1;
-                t.trial_end = round_idx + EXPLORE_BLOCK;
+                t.trial_end = round_idx + @max(@as(u32, 1), block);
                 t.armed_at = t.trial_end;
                 t.next_trial = t.trial_end + period;
                 break :blk true;
