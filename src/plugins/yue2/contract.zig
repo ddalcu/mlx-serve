@@ -158,9 +158,9 @@ const QkvRope = struct {
                         want[dst + d] = lo * cs - hi * sn;
                         want[dst + 64 + d] = hi * cs + lo * sn;
                         if (mag) |m| {
-                            // The angle's one f32 rounding and the fast trig (2^-16, deepseek_v41's TRIG), in the
-                            // depth-128 sums' units: at position 311+ they outgrow that allowance on M1-M4.
-                            const rope = (@abs(ang) * kc.host.U + 0x1p-16) / spec.gamma(128, kc.host.U);
+                            // The angle's one f32 rounding and the fast trig, in the depth-128 sums' units: at
+                            // position 311+ they outgrow that allowance on M1-M4.
+                            const rope = (@abs(ang) * kc.host.U + kc.host.TRIG) / spec.gamma(128, kc.host.U);
                             const bound = (@abs(lo) + @abs(hi)) * (1 + rope);
                             m[dst + d] = bound;
                             m[dst + 64 + d] = bound;

@@ -73,6 +73,9 @@ pub const Val = struct {
 /// f32 unit roundoff.
 pub const U = 0x1p-24;
 
+/// Metal's fast cos and sin: their error on an angle, beside the angle's own f32 roundings.
+pub const TRIG = 0x1p-16;
+
 /// `x` rounded to `dt` where the device holds it within `x.e` of `x.v` before it rounds: the value float64 rounds to,
 /// and the farthest any value in that interval rounds to from it (0 unless the interval straddles a rounding point).
 pub fn round(dt: mlx.mlx_dtype, x: Val) Val {
