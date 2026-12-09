@@ -282,6 +282,7 @@ For Claude Code and Anthropic SDK clients with local models.
 - `thinking` → `enable_thinking` + `reasoning_budget`; thinking blocks emit fake `signature`
 - Stop reasons: `stop`→`end_turn`, `length`→`max_tokens`, `tool_calls`→`tool_use`
 - SSE events: `message_start`, `content_block_{start,delta,stop}` (with `text_delta`/`thinking_delta`/`signature_delta`/`input_json_delta`), `message_{delta,stop}` — explicit start/stop lifecycle per indexed block
+- `MLX_SERVE_TOOL_HEADER_EARLY=1` (opt-in): a `tool_use` block's `content_block_start` emits as soon as the streamed call's name is stable instead of waiting out the argument generation; the `input_json_delta` still carries the whole repaired arguments at the end. Off keeps the one-delta contract
 
 **Claude Code launcher**: app sets `ANTHROPIC_BASE_URL`, dummy `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_DEFAULT_*_MODEL=mlx-serve`, `CLAUDE_CODE_SUBAGENT_MODEL=mlx-serve`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS` + `CLAUDE_CODE_MAX_CONTEXT_TOKENS` from the ADVERTISED `context_length` (Claude Code assumes 200k and auto-compacts there for any model outside its own catalog; the context export is omitted when the server advertises nothing). Zig `launch.scriptFor(.claude, …)` and Swift `AgentConfigs.claudeCodeExports` are twins.
 

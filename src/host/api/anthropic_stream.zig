@@ -215,6 +215,13 @@ pub fn handleAnthropicStreaming(
     var think_tokens: i32 = 0;
     var budget_exhausted = false;
 
+    // Opt-in early tool_use header: once the buffered stream's first call
+    // parses with a delimiter-stable name, its content_block_start emits and
+    // the wait for a long call's arguments shows as an open block instead of
+    // silence. The arguments still ship whole, repaired, at the end.
+    const tool_header_early = env.on(.MLX_SERVE_TOOL_HEADER_EARLY);
+    var tool_header_sent = false;
+
     var text_buf = std.ArrayList(u8).empty;
     var stop_stream: StopStream = .{};
     defer stop_stream.deinit(allocator);
@@ -397,6 +404,32 @@ pub fn handleAnthropicStreaming(
                             try emitAnthropicTextDelta(allocator, stream, block_index, vis);
                         }
                     },
+                }
+            } else if (tool_header_early and !tool_header_sent and nameDelimiterToken(token_text)) {
+                // Buffered for tool detection. The one chokepoint parses the
+                // partial buffer — a call it returns exists, so its header can
+                // emit once the name reads delimiter-stable. Later calls in
+                // the same reply keep the end-of-stream emit.
+                if (try parseToolCallsForRequest(allocator, toolParseText(text_buf.items, opens_think and !think_closed), tools_json, allow_parallel_tools)) |calls| {
+                    defer {
+                        for (calls) |tc| {
+                            allocator.free(tc.name);
+                            allocator.free(tc.arguments);
+                        }
+                        allocator.free(calls);
+                    }
+                    if (calls.len > 0 and toolCallNameStable(text_buf.items, calls[0].name)) {
+                        if (text_block_open) {
+                            try sendBlockStop(stream, block_index);
+                            text_block_open = false;
+                            block_index += 1;
+                        }
+                        try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
+                        const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
+                        defer allocator.free(tc_id);
+                        try sendToolUseStart(allocator, stream, block_index, tc_id, calls[0].name);
+                        tool_header_sent = true;
+                    }
                 }
             }
         } else if (in_think_block) {
@@ -734,7 +767,15 @@ pub fn handleAnthropicStreaming(
                 try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
             }
 
-            for (tool_calls) |tc| {
+            for (tool_calls, 0..) |tc, ci| {
+                if (tool_header_sent and ci == 0) {
+                    // The header shipped mid-generation; the opened block takes
+                    // its arguments whole here, repaired like any call.
+                    try sendInputJsonDelta(allocator, stream, block_index, tc.arguments);
+                    try sendBlockStop(stream, block_index);
+                    block_index += 1;
+                    continue;
+                }
                 const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
                 defer allocator.free(tc_id);
                 try sendToolUseStart(allocator, stream, block_index, tc_id, tc.name);
@@ -742,8 +783,23 @@ pub fn handleAnthropicStreaming(
                 try sendBlockStop(stream, block_index);
                 block_index += 1;
             }
+            if (tool_header_sent and tool_calls.len == 0) {
+                // The mid-stream parse saw a call the final parse disconfirmed
+                // — close the block it opened so the stream ends balanced.
+                try sendInputJsonDelta(allocator, stream, block_index, "{}");
+                try sendBlockStop(stream, block_index);
+                block_index += 1;
+            }
             finish_reason = toolCallFinishReason(finish_reason);
         } else {
+            if (tool_header_sent) {
+                // Same disconfirm, no calls at all: close the opened block
+                // with empty arguments before the text flush reuses the index.
+                try sendInputJsonDelta(allocator, stream, block_index, "{}");
+                try sendBlockStop(stream, block_index);
+                block_index += 1;
+                finish_reason = toolCallFinishReason(finish_reason);
+            }
             // No tool calls — flush buffered tokens, splitting thinking from
             // content regardless of the request's thinking flag (split.content
             // passes trimLeakedToolMarkup, so the unparsed-markup cut the old
@@ -1147,4 +1203,42 @@ test "Anthropic SSE emitters: zero heap allocations on normal tokens, bit-exact 
         defer a.free(want_big);
         try testing.expectEqualStrings(want_big, raw_big);
     }
+}
+
+/// A tool-call NAME only completes at a structural delimiter, so the
+/// mid-stream parse is only worth a token that carries one.
+fn nameDelimiterToken(token: []const u8) bool {
+    return std.mem.indexOfAny(u8, token, "\"'>}=,: \t\n\r") != null;
+}
+
+/// A name the parser read mid-stream is safe to ship once the byte after its
+/// last occurrence is a structural delimiter — a truncated `{"name":"Wri`
+/// reads no name at all, but a bare `<function=Wri` reads one that would
+/// change when the rest arrives.
+fn toolCallNameStable(buf: []const u8, name: []const u8) bool {
+    const idx = std.mem.lastIndexOf(u8, buf, name) orelse return false;
+    const after = idx + name.len;
+    if (after >= buf.len) return false;
+    return switch (buf[after]) {
+        '"', '\'', '>', '<', ',', '}', ']', ':', ' ', '\t', '\n', '\r' => true,
+        else => false,
+    };
+}
+
+test "toolCallNameStable: a name is shippable only behind a delimiter" {
+    try std.testing.expect(!toolCallNameStable("<function=Wri", "Wri"));
+    try std.testing.expect(toolCallNameStable("<function=Write>", "Write"));
+    try std.testing.expect(toolCallNameStable("<function=Write content=", "Write"));
+    try std.testing.expect(toolCallNameStable("{\"name\":\"Write\",\"arguments\":{", "Write"));
+    try std.testing.expect(!toolCallNameStable("{\"name\":\"Wri", "Wri"));
+    try std.testing.expect(toolCallNameStable("<invoke name=\"Write\">", "Write"));
+    // A name that appears nowhere is never stable.
+    try std.testing.expect(!toolCallNameStable("<tool_call>{}", "Write"));
+}
+
+test "nameDelimiterToken: only delimiter-bearing tokens can complete a name" {
+    try std.testing.expect(nameDelimiterToken("\">"));
+    try std.testing.expect(nameDelimiterToken("Write>"));
+    try std.testing.expect(!nameDelimiterToken("rite"));
+    try std.testing.expect(nameDelimiterToken("\""));
 }
