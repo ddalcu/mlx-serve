@@ -892,10 +892,10 @@ test "deepseek_v41 ablation forward: a DSpark draft of an ablated state leaves i
 }
 
 test "deepseek_v41 ablation: parseTapMode, parseTapLayers, and parseProbePath handle MLX_SERVE_DIAG tokens" {
-    try testing.expectEqual(ablation.TapMode.prompt, ablation.parseTapMode(""));
-    try testing.expectEqual(ablation.TapMode.decode, ablation.parseTapMode("dsv41-tap-dir=/tmp/t,dsv41-tap-mode=decode"));
-    try testing.expectEqual(ablation.TapMode.all, ablation.parseTapMode("dsv41-tap-mode=all,step-trace"));
-    try testing.expectEqual(ablation.TapMode.prompt, ablation.parseTapMode("dsv41-tap-mode=bogus"));
+    try testing.expectEqual(ablation.TapMode.prompt, try ablation.parseTapMode(""));
+    try testing.expectEqual(ablation.TapMode.decode, try ablation.parseTapMode("dsv41-tap-dir=/tmp/t,dsv41-tap-mode=decode"));
+    try testing.expectEqual(ablation.TapMode.all, try ablation.parseTapMode("dsv41-tap-mode=all,step-trace"));
+    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode("dsv41-tap-mode=bogus"));
 
     try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "dsv41-tap-mode=decode"));
     try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "dsv41-tap-layers=all"));

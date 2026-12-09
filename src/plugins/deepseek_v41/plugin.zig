@@ -330,7 +330,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     // is not the residual a direction is measured from.
     errdefer freeTap(m);
     const diag = env.span(.MLX_SERVE_DIAG) orelse "";
-    m.tap_mode = ablation.parseTapMode(diag);
+    m.tap_mode = try ablation.parseTapMode(diag);
     if (ablation.parseProbePath(diag)) |probe_path| {
         const digest = ablation.probe.configDigestOfPackDir(gpa, ctx.dir) catch try ablation.probe.configDigestOfDir(gpa, ctx.model_dir.slice());
         m.probe = try ablation.probe.LinearProbe.load(gpa, probe_path, &digest, m.mdl.n_layers, m.cfg.hidden_size);

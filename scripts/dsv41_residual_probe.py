@@ -11,17 +11,20 @@ JSON probe profile consumable by Zig's `LinearProbe.load`.
 from __future__ import annotations
 
 import argparse
-import glob
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+MAX_SITES = 4096
+MAX_SIDECAR_BYTES = 1024 * 1024
 
 
 def sigmoid(z: np.ndarray) -> np.ndarray:
@@ -195,74 +198,124 @@ class TapSample:
     problem_id: Optional[str] = None
 
 
-def expand_site_ranges(site_ranges: Sequence[Sequence[int]]) -> List[int]:
+def expand_site_ranges(
+    site_ranges: Sequence[Sequence[int]], max_sites: int = MAX_SITES
+) -> List[int]:
+    if max_sites < 0 or max_sites > MAX_SITES:
+        raise ValueError(f"max_sites {max_sites} exceeds supported limit {MAX_SITES}")
+    validated: List[Tuple[int, int]] = []
+    total = 0
+    for pair in site_ranges:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError(f"Invalid site range entry: {pair!r}")
+        a, b = pair
+        if isinstance(a, bool) or isinstance(b, bool) or not isinstance(a, int) or not isinstance(b, int):
+            raise ValueError(f"Non-integer site range bounds: {pair!r}")
+        if a < 0 or b < a:
+            raise ValueError(f"Invalid site range [{a}, {b}]")
+        total += b - a
+        if total > max_sites:
+            raise ValueError(f"Site range total {total} exceeds available/supported limit {max_sites}")
+        validated.append((a, b))
     layers: List[int] = []
-    for a, b in site_ranges:
-        layers.extend(range(int(a), int(b)))
+    for a, b in validated:
+        layers.extend(range(a, b))
     return layers
 
 
+def open_regular_in_dir(dir_fd: int, filename: str) -> BinaryIO:
+    if not filename or filename in (".", "..") or os.path.basename(filename) != filename:
+        raise ValueError(f"Invalid relative filename: {filename!r}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(filename, flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file: {filename!r}")
+        return os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
-    sidecars = sorted(glob.glob(os.path.join(tap_dir, "tap-*.json")))
-    if not sidecars:
-        raise ValueError(f"No tap-*.json sidecars found in {tap_dir}")
-
-    meta_by_stem: Dict[str, Tuple[dict, str]] = {}
-    ordered_meta: List[Tuple[str, dict, str]] = []
-    for sc_path in sidecars:
-        with open(sc_path, "r", encoding="utf-8") as f:
-            meta = json.load(f)
-        stem = os.path.splitext(os.path.basename(sc_path))[0]
-        npy_path = os.path.join(tap_dir, meta["file"])
-        meta_by_stem[stem] = (meta, npy_path)
-        meta_by_stem[os.path.basename(sc_path)] = (meta, npy_path)
-        meta_by_stem[meta["file"]] = (meta, npy_path)
-        ordered_meta.append((stem, meta, npy_path))
-
-    labels: List[dict] = []
-    with open(labels_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            labels.append(json.loads(line))
-    if not labels:
-        raise ValueError(f"No label rows found in {labels_path}")
-
-    samples: List[TapSample] = []
-    for idx, row in enumerate(labels):
-        sid = str(row["id"])
-        tap_key = str(row.get("tap_file", sid))
-        if tap_key in meta_by_stem:
-            meta, npy_path = meta_by_stem[tap_key]
-        elif sid in meta_by_stem:
-            meta, npy_path = meta_by_stem[sid]
-        elif len(labels) == len(ordered_meta):
-            _, meta, npy_path = ordered_meta[idx]
-        else:
-            raise KeyError(f"Could not match label id={sid!r} to any tap sidecar in {tap_dir}")
-
-        arr = np.load(npy_path)
-        if arr.ndim != 3:
-            raise ValueError(f"Expected 3D .npy in {npy_path}, got shape {arr.shape}")
-        layers = expand_site_ranges(meta["site_ranges"])
-        if arr.shape[0] != len(layers):
-            raise ValueError(
-                f"Site count mismatch in {npy_path}: shape[0]={arr.shape[0]} vs site_ranges={layers}"
-            )
-        last_rows = arr[:, -1, :].astype(np.float32, copy=False)
-        res_map = {layer_idx: last_rows[i] for i, layer_idx in enumerate(layers)}
-        samples.append(
-            TapSample(
-                sample_id=sid,
-                correct=1 if bool(row["correct"]) else 0,
-                response_len=float(row.get("response_len", meta.get("prompt_tokens", 0))),
-                layers=layers,
-                residuals_by_layer=res_map,
-                problem_id=str(row["problem_id"]) if "problem_id" in row else None,
-            )
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(tap_dir, dir_flags)
+    try:
+        sidecar_names = sorted(
+            name for name in os.listdir(dir_fd) if name.startswith("tap-") and name.endswith(".json")
         )
-    return samples
+        if not sidecar_names:
+            raise ValueError(f"No tap-*.json sidecars found in {tap_dir}")
+
+        meta_by_stem: Dict[str, Tuple[dict, str]] = {}
+        ordered_meta: List[Tuple[str, dict, str]] = []
+        for sc_name in sidecar_names:
+            with open_regular_in_dir(dir_fd, sc_name) as f:
+                raw = f.read(MAX_SIDECAR_BYTES + 1)
+                if len(raw) > MAX_SIDECAR_BYTES:
+                    raise ValueError(f"Sidecar {sc_name} exceeds {MAX_SIDECAR_BYTES} bytes")
+                meta = json.loads(raw.decode("utf-8"))
+            stem = sc_name[:-5]
+            npy_name = f"{stem}.npy"
+            if "file" in meta and meta["file"] != npy_name:
+                raise ValueError(
+                    f"Sidecar {sc_name} file field {meta['file']!r} does not match expected {npy_name!r}"
+                )
+            meta_by_stem[stem] = (meta, npy_name)
+            meta_by_stem[sc_name] = (meta, npy_name)
+            meta_by_stem[npy_name] = (meta, npy_name)
+            ordered_meta.append((stem, meta, npy_name))
+
+        labels: List[dict] = []
+        with open(labels_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                labels.append(json.loads(line))
+        if not labels:
+            raise ValueError(f"No label rows found in {labels_path}")
+
+        samples: List[TapSample] = []
+        for idx, row in enumerate(labels):
+            sid = str(row["id"])
+            tap_key = str(row.get("tap_file", sid))
+            if tap_key in meta_by_stem:
+                meta, npy_name = meta_by_stem[tap_key]
+            elif sid in meta_by_stem:
+                meta, npy_name = meta_by_stem[sid]
+            elif len(labels) == len(ordered_meta):
+                _, meta, npy_name = ordered_meta[idx]
+            else:
+                raise KeyError(f"Could not match label id={sid!r} to any tap sidecar in {tap_dir}")
+
+            with open_regular_in_dir(dir_fd, npy_name) as npy_f:
+                arr = np.load(npy_f, allow_pickle=False)
+            if arr.ndim != 3:
+                raise ValueError(f"Expected 3D .npy in {npy_name}, got shape {arr.shape}")
+            if arr.shape[0] > MAX_SITES:
+                raise ValueError(f"Site count {arr.shape[0]} in {npy_name} exceeds limit {MAX_SITES}")
+            layers = expand_site_ranges(meta["site_ranges"], max_sites=int(arr.shape[0]))
+            if arr.shape[0] != len(layers):
+                raise ValueError(
+                    f"Site count mismatch in {npy_name}: shape[0]={arr.shape[0]} vs site_ranges={layers}"
+                )
+            last_rows = arr[:, -1, :].astype(np.float32, copy=False)
+            res_map = {layer_idx: last_rows[i] for i, layer_idx in enumerate(layers)}
+            samples.append(
+                TapSample(
+                    sample_id=sid,
+                    correct=1 if bool(row["correct"]) else 0,
+                    response_len=float(row.get("response_len", meta.get("prompt_tokens", 0))),
+                    layers=layers,
+                    residuals_by_layer=res_map,
+                    problem_id=str(row["problem_id"]) if "problem_id" in row else None,
+                )
+            )
+        return samples
+    finally:
+        os.close(dir_fd)
 
 
 def build_feature_matrix(samples: Sequence[TapSample], layers: Sequence[int]) -> np.ndarray:
@@ -599,6 +652,45 @@ class ResidualProbeTests(unittest.TestCase):
                 config_digest=None,
             )
             self.assertEqual(cmd_eval(eval_args), 0)
+
+    def test_rejects_path_traversal_symlink_fifo_and_oversized_ranges(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tap_dir = os.path.join(td, "taps")
+            os.makedirs(tap_dir, exist_ok=True)
+            outside_npy = os.path.join(td, "outside.npy")
+            np.save(outside_npy, np.zeros((1, 1, 4), dtype=np.float32))
+            labels_path = os.path.join(td, "labels.jsonl")
+            with open(labels_path, "w", encoding="utf-8") as lf:
+                lf.write(json.dumps({"id": "tap-0001", "correct": True, "response_len": 10}) + "\n")
+
+            # 1. Path traversal in sidecar "file" field is refused
+            with open(os.path.join(tap_dir, "tap-0001.json"), "w", encoding="utf-8") as sf:
+                json.dump({"file": "../outside.npy", "site_ranges": [[0, 1]]}, sf)
+            np.save(os.path.join(tap_dir, "tap-0001.npy"), np.zeros((1, 1, 4), dtype=np.float32))
+            with self.assertRaises(ValueError):
+                load_dataset(tap_dir, labels_path)
+
+            # 2. Symlinked .npy is refused without following link
+            os.unlink(os.path.join(tap_dir, "tap-0001.npy"))
+            os.symlink(outside_npy, os.path.join(tap_dir, "tap-0001.npy"))
+            with open(os.path.join(tap_dir, "tap-0001.json"), "w", encoding="utf-8") as sf:
+                json.dump({"file": "tap-0001.npy", "site_ranges": [[0, 1]]}, sf)
+            with self.assertRaises((OSError, ValueError)):
+                load_dataset(tap_dir, labels_path)
+
+            # 3. Special file (FIFO) is refused without blocking
+            os.unlink(os.path.join(tap_dir, "tap-0001.npy"))
+            os.mkfifo(os.path.join(tap_dir, "tap-0001.npy"))
+            with self.assertRaises(ValueError):
+                load_dataset(tap_dir, labels_path)
+
+            # 4. Oversized site_ranges is refused before expansion
+            os.unlink(os.path.join(tap_dir, "tap-0001.npy"))
+            np.save(os.path.join(tap_dir, "tap-0001.npy"), np.zeros((1, 1, 4), dtype=np.float32))
+            with open(os.path.join(tap_dir, "tap-0001.json"), "w", encoding="utf-8") as sf:
+                json.dump({"file": "tap-0001.npy", "site_ranges": [[0, 1000000000]]}, sf)
+            with self.assertRaises(ValueError):
+                load_dataset(tap_dir, labels_path)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
