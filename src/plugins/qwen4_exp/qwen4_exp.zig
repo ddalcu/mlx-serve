@@ -770,7 +770,7 @@ pub const NgramTable = struct {
         if (self.group_size % 8 == 0) {
             const complete = switch (self.bits) {
                 inline 2, 3, 4, 5, 6, 8 => |bits| dequantAffineGroups(bits, self.group_size, words, scales, biases, ws, out),
-                else => unreachable,
+                else => false,
             };
             if (complete) return;
         }
@@ -851,7 +851,11 @@ fn dequantAffineGroups(comptime bits: u32, group_size: usize, words: []const u8,
     const Packed = @Int(.unsigned, bits * 8);
     const blocks = group_size / 8;
     const group_bytes = blocks * bits;
-    for (0..scales.len / 2) |group| {
+    // A pack may pad its scale columns: only the groups `out` covers belong to this row.
+    if (out.len % group_size != 0) return false;
+    const groups = out.len / group_size;
+    if (scales.len / 2 != groups or biases.len / 2 != groups or words.len < groups * group_bytes) return false;
+    for (0..groups) |group| {
         const scale = bf16ToF32(std.mem.readInt(u16, scales[group * 2 ..][0..2], .little));
         const bias = bf16ToF32(std.mem.readInt(u16, biases[group * 2 ..][0..2], .little));
         // The scalar and vector instructions can select different NaN payloads.
@@ -1320,6 +1324,15 @@ test "ngram affine CPU gather preserves the bits across quantization groups" {
             try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[0..dim]), std.mem.sliceAsBytes(actual[0..dim]));
         }
     }
+}
+
+test "ngram affine SIMD refuses scale columns that do not match the row width" {
+    const words: [64]u8 = @splat(0);
+    const scales: [16]u8 = @splat(0);
+    const biases: [16]u8 = @splat(0);
+    var out: [32]f32 = undefined;
+    // 32 values at 4 bits is one group; the metadata here carries two.
+    try testing.expect(!dequantAffineGroups(4, 32, &words, &scales, &biases, 1.0, &out));
 }
 
 test "ngram affine SIMD defers nonfinite metadata to scalar dequantization" {
