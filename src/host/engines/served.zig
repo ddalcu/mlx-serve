@@ -163,6 +163,13 @@ pub const Served = struct {
         return s.info.caps;
     }
 
+    /// The engine's complete image atom, borrowed for the opened model's lifetime.
+    pub fn imagePlaceholder(s: *const Served) ?[]const u8 {
+        if (!s.caps().images) return null;
+        const atom = s.table.imagePlaceholder(s.handle).slice();
+        return if (atom.len != 0) atom else null;
+    }
+
     /// What the engine holds now (its weights, KV and caches; outside MLX's counters).
     pub fn residentBytes(s: *const Served) u64 {
         var m: abi.Memory = .{};
@@ -261,6 +268,21 @@ fn hostProgress(ctx: *anyopaque, what: abi.Progress, n: i64) callconv(.c) void {
 // ── tests ──
 
 const testing = std.testing;
+
+test "engine image transport imagePlaceholder is borrowed only for an image-capable opened model" {
+    const fake = @import("../../testing/fake_engine.zig");
+    var engine_table = fake.own_thread_images;
+    var handle: u8 = 0;
+    var engine: Served = undefined;
+    engine.table = &engine_table;
+    engine.handle = &handle;
+    engine.info = std.mem.zeroInit(abi.Info, .{});
+    try testing.expect(engine.imagePlaceholder() == null);
+    engine.info.caps.images = true;
+    try testing.expectEqualStrings(fake.image_atom, engine.imagePlaceholder().?);
+    engine_table.size = @offsetOf(abi.Engine, "image_placeholder");
+    try testing.expect(engine.imagePlaceholder() == null);
+}
 
 /// A GGUF header file `name` in `tmp` with `kvs`; returns its absolute path in `buf`.
 fn writeGguf(tmp: *std.testing.TmpDir, buf: []u8, name: []const u8, kvs: []const engine_pick.KV) ![]const u8 {

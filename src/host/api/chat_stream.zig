@@ -186,6 +186,7 @@ pub fn handleStreamingGeneration(
     allow_batch_mtp: bool,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     cache_key: u64,
     mrope: MropeData,
     /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
@@ -269,6 +270,7 @@ pub fn handleStreamingGeneration(
         .logprobs_n = logprobs_n,
         .vision_embeddings = slot_ve_s,
         .media = media,
+        .engine_media = engine_media,
         .cache_key = cache_key,
         .session = if (@import("../http/auth.zig").sessionTagAllowed(stream)) stream.session_key else 0,
         .client = stream.client,
