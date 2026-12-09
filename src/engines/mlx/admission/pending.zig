@@ -264,21 +264,42 @@ test "holdsAfterEviction: evicts reclaimable hot cache to admit beside live requ
     const KVQuantConfig = @import("../transformer.zig").KVQuantConfig;
     const s = mlx.gpuStream();
 
+    var sibling_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sibling_k);
+    {
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_arange(&flat, 0, 6144 * 512, 1.0, .float16, s));
+        try mlx.check(mlx.mlx_reshape(&sibling_k, flat, &[_]c_int{ 1, 1, 6144, 512 }, 4, s));
+        try mlx.check(mlx.mlx_array_eval(sibling_k));
+    }
+
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer hc.deinit();
-    var cache = try KVCache.init(testing.allocator, 1);
-    defer cache.deinit();
-    const shape = [_]c_int{ 1, 1, 256, 64 };
-    var k = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k);
-    try mlx.check(mlx.mlx_ones(&k, &shape, 4, .float16, s));
-    var view = try cache.update(0, k, k, s, 0);
-    view.deinit();
-    try mlx.check(mlx.mlx_array_eval(cache.entries[0].keys));
-    try mlx.check(mlx.mlx_array_eval(cache.entries[0].values));
-    var cached_toks: [256]u32 = undefined;
-    for (&cached_toks, 0..) |*t, i| t.* = @intCast(i + 10);
-    _ = try hc.commit(&cache, &cached_toks, false);
+    {
+        var cache = try KVCache.init(testing.allocator, 1);
+        defer cache.deinit();
+        const shape = [_]c_int{ 1, 1, 4096, 256 };
+        var fk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(fk);
+        var fv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(fv);
+        try mlx.check(mlx.mlx_arange(&fk, 0, 4096 * 256, 1.0, .float16, s));
+        try mlx.check(mlx.mlx_arange(&fv, 1, 4096 * 256 + 1, 1.0, .float16, s));
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        var v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v);
+        try mlx.check(mlx.mlx_reshape(&k, fk, &shape, 4, s));
+        try mlx.check(mlx.mlx_reshape(&v, fv, &shape, 4, s));
+        var view = try cache.update(0, k, v, s, 0);
+        view.deinit();
+        try mlx.check(mlx.mlx_array_eval(cache.entries[0].keys));
+        try mlx.check(mlx.mlx_array_eval(cache.entries[0].values));
+        var cached_toks: [256]u32 = undefined;
+        for (&cached_toks, 0..) |*t, i| t.* = @intCast(i + 10);
+        _ = try hc.commit(&cache, &cached_toks, false);
+    }
     const reclaimable = hc.reclaimableBytesFor(&.{ 99, 98, 97, 96 });
     try testing.expect(reclaimable > 0);
 
@@ -293,33 +314,30 @@ test "holdsAfterEviction: evicts reclaimable hot cache to admit beside live requ
     slot.enable_mtp = true;
 
     const Fake = struct {
-        var avail: u64 = 0;
-        var hc_ptr: *HotPrefixCache = undefined;
+        var active_before: u64 = 0;
         fn numbers(_: *const model_mod.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
-            // Once the hot cache entry is evicted, its freed memory makes the request fit.
-            const freed: u64 = if (hc_ptr.entryCount() == 0) 1 << 30 else 0;
-            return .{ 1 << 20, avail + freed };
+            // `avail` rises only by the actual live MLX bytes freed from `active`.
+            const freed = active_before -| system.memoryNow().active;
+            return .{ 1 << 20, (1 << 20) + @import("../scheduler/params.zig").SIBLING_MARGIN_BYTES - 1 + freed };
         }
     };
-    Fake.hc_ptr = &hc;
-    Fake.avail = (1 << 20) + @import("../scheduler/params.zig").SIBLING_MARGIN_BYTES - 1; // 1 B short beside live > 0 without eviction
+    const active_before = system.memoryNow().active;
+    Fake.active_before = active_before;
     const cfg: model_mod.ModelConfig = .{};
     var probe: HoldProbe = .{ .sch = &sch, .slot = &slot, .cfg = &cfg, .numbers_fn = &Fake.numbers, .live = 1 };
 
     // Stale `last_restored_used` from an earlier finished request must not block eviction, and a populated
     // `PromiseLedger` adjusts `base_active` downward as hot-cache bytes leave `active`.
-    const active_now = system.memoryNow().active;
-    sch.promise_ledger = .{ .base_active = active_now / 2, .promised = 1 << 15 };
+    sch.promise_ledger = .{ .base_active = active_before -| reclaimable, .promised = reclaimable };
     const base_before = sch.promise_ledger.base_active;
     hc.last_restored_used = hc.entries.items[0].last_used;
     var evicted = false;
     try testing.expect(!holdsAfterEviction(&hc, slot.full_prompt, &probe, &evicted));
     try testing.expect(evicted);
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
-    try testing.expect(sch.promise_ledger.base_active <= base_before);
+    try testing.expect(sch.promise_ledger.base_active < base_before);
     // With an empty cache and no reclaimable bytes, a tight request still holds.
     sch.promise_ledger = .{};
-    Fake.avail = 0;
     const Tight = struct {
         fn numbers(_: *const model_mod.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
             return .{ 1 << 20, 0 };
@@ -336,6 +354,16 @@ test "holdsAfterEviction: protects warm-match entry for prompt instead of stale 
     const KVCache = @import("../transformer.zig").KVCache;
     const KVQuantConfig = @import("../transformer.zig").KVQuantConfig;
     const s = mlx.gpuStream();
+
+    var sibling_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sibling_k);
+    {
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_arange(&flat, 0, 6144 * 512, 1.0, .float16, s));
+        try mlx.check(mlx.mlx_reshape(&sibling_k, flat, &[_]c_int{ 1, 1, 6144, 512 }, 4, s));
+        try mlx.check(mlx.mlx_array_eval(sibling_k));
+    }
 
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer hc.deinit();
