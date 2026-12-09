@@ -334,6 +334,8 @@ pub const vars = struct {
 
     // ── kill switches and opt-in arms ──
     pub const DSV41_COPY_SIZE: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "engines/mlx/spec", .since = "26.11.3", .doc = "DeepSeek-V4.1 single-stream copy rounds verify the drafts their measured survival pays for (=0: every copied draft, as many as the match holds)" };
+    pub const DSV41_DSPARK_BLOCK_VERIFY: Var = .{ .kind = .kill, .type = .flag, .default = "off (token-level rejection)", .owner = "engines/mlx/spec", .since = "unreleased", .doc = "DeepSeek-V4.1 DSpark sampled rounds accept via exact Sun et al. block verification (=1: on)" };
+    pub const DSV41_DSPARK_STOP_THRESH: Var = .{ .kind = .kill, .type = .text, .default = "off (calibrated EV rule)", .owner = "engines/mlx/spec", .since = "unreleased", .doc = "DeepSeek-V4.1 DSpark cumulative-product confidence stop threshold(s) in (0, 1], scalar or comma-separated per position (=0 or unset: off)" };
     pub const DSV41_TP_SUM: Var = .{ .kind = .kill, .type = .text, .default = "auto", .owner = "plugins/deepseek_v41", .since = "26.11.3", .doc = "DeepSeek-V4.1 tensor group sums: auto (activation dtype past a pair, a pair's rule otherwise), bf16 (at any size), f32 (a wider payload past a pair); any other value refuses the load; rank 0's value reaches the workers in its plan" };
     pub const MINIMAX_H3_GLUE_FUSED: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/minimax_h3", .since = "26.10.2", .doc = "H3 fused glue kernels (=0: the op chain)" };
     pub const MINIMAX_H3_VSA: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/minimax_h3", .since = "26.10.3", .doc = "H3 trained VSA sparse attention (=0: dense attention, no gate branch)" };

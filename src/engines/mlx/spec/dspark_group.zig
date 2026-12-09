@@ -213,23 +213,39 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         }
     }
 
-    // The rows the group buys: each slot's drafts priced by its acceptance (the confidence head's through the slot's
-    // calibration, a copy's survival), never past its token budget.
-    var probs: [MAX_SLOTS][dflash_policy.MAX_DRAFTS]f32 = undefined;
-    var p: [MAX_SLOTS][]const f32 = undefined;
-    for (gens, drafts[0..n], kinds[0..n], 0..) |gen, d, kind, k| {
-        const avail = @min(d.len, caps[k], dflash_policy.MAX_DRAFTS);
-        for (probs[k][0..avail], 0..) |*o, j| o.* = switch (kind) {
-            .stage => if (gen.dspark_pol) |*pol| pol.calib.probability(dspark.sigmoid(d.confidence[j])) else 1,
-            .copy => if (gen.dspark_pol) |*pol| pol.copy.probability(suffix[k]) else 1,
-            .plain => unreachable,
-        };
-        p[k] = probs[k][0..avail];
-    }
     const cost = &xfm.dspark_group_cost;
-    const costs = cost.costs(n);
     var rows_k: [MAX_SLOTS]u32 = undefined;
-    _ = dflash_policy.chooseGroupRows(p[0..n], &costs, rows_k[0..n]);
+    if (dspark.stopThresholdsFromEnv()) |sr| {
+        var stop_inputs: [MAX_SLOTS]SlotStopInput = undefined;
+        const max_verify = dsv41_mod.maxVerifyDrafts(mdl);
+        for (gens, drafts[0..n], kinds[0..n], 0..) |gen, d, kind, k| {
+            const avail: usize = @min(d.len, caps[k], max_verify, dflash_policy.MAX_DRAFTS);
+            stop_inputs[k] = .{
+                .kind = kind,
+                .avail = avail,
+                .pin_rows = if (gen.dspark_pol) |*pol| pol.pin_rows else 0,
+                .confidence = if (kind == .stage) d.confidence[0..avail] else &.{},
+                .copy_prob = if (kind == .copy) (if (gen.dspark_pol) |*pol| pol.copy.probability(suffix[k]) else 1.0) else 0.0,
+            };
+        }
+        chooseGroupStopRows(stop_inputs[0..n], sr, rows_k[0..n]);
+    } else {
+        // The rows the group buys: each slot's drafts priced by its acceptance (the confidence head's through the slot's
+        // calibration, a copy's survival), never past its token budget.
+        var probs: [MAX_SLOTS][dflash_policy.MAX_DRAFTS]f32 = undefined;
+        var p: [MAX_SLOTS][]const f32 = undefined;
+        for (gens, drafts[0..n], kinds[0..n], 0..) |gen, d, kind, k| {
+            const avail = @min(d.len, caps[k], dflash_policy.MAX_DRAFTS);
+            for (probs[k][0..avail], 0..) |*o, j| o.* = switch (kind) {
+                .stage => if (gen.dspark_pol) |*pol| pol.calib.probability(dspark.sigmoid(d.confidence[j])) else 1,
+                .copy => if (gen.dspark_pol) |*pol| pol.copy.probability(suffix[k]) else 1,
+                .plain => unreachable,
+            };
+            p[k] = probs[k][0..avail];
+        }
+        const costs = cost.costs(n);
+        _ = dflash_policy.chooseGroupRows(p[0..n], &costs, rows_k[0..n]);
+    }
     var chunks: [MAX_SLOTS][]const u32 = undefined;
     var rows: usize = 0;
     for (drafts[0..n], rows_k[0..n], chunks[0..n]) |*d, b, *ch| {
@@ -368,6 +384,83 @@ fn greedySlotVerdict(ch: []const u32, best: []const i32, cap: u32, stops: []cons
     return dspark.stopPending(dspark.greedyVerdict(ch[0..cap_len], best[0..cap_len]), ch, stops);
 }
 
+/// Per-slot inputs for stop-rule group row selection (pure, testable without Generator/Dsv41Model).
+pub const SlotStopInput = struct {
+    kind: Kind,
+    avail: usize,
+    pin_rows: u32 = 0,
+    confidence: []const f32 = &.{},
+    copy_prob: f32 = 0,
+};
+
+/// Select drafts per slot in a DSpark group round when `DSV41_DSPARK_STOP_THRESH` is active.
+/// Each `.stage` slot takes its stop-rule prefix (`pin_rows` takes precedence); `.copy` slots contribute by survival.
+/// When total rows exceed `MAX_GROUP_ROWS`, allocates the shared row budget greedily by cumulative survival probability.
+pub fn chooseGroupStopRows(slots: []const SlotStopInput, stop_rule: dspark.StopThresholds, drafts_out: []u32) void {
+    const n = slots.len;
+    std.debug.assert(n >= 1 and n <= MAX_SLOTS and drafts_out.len == n);
+
+    var limits: [MAX_SLOTS]u32 = @splat(0);
+    var scores: [MAX_SLOTS][dflash_policy.MAX_DRAFTS]f64 = undefined;
+
+    for (slots, 0..) |slot, k| {
+        const avail: usize = @min(slot.avail, dflash_policy.MAX_DRAFTS);
+        switch (slot.kind) {
+            .plain => limits[k] = 0,
+            .stage => {
+                const conf = slot.confidence[0..@min(avail, slot.confidence.len)];
+                const lim = if (slot.pin_rows > 0)
+                    @min(conf.len, slot.pin_rows - 1)
+                else
+                    dspark.dsparkStopRuleDrafts(conf, stop_rule.slice());
+                limits[k] = @intCast(lim);
+                var cum: f64 = 1.0;
+                for (0..lim) |j| {
+                    const c = conf[j];
+                    const p: f64 = if (std.math.isNan(c))
+                        0.0
+                    else if (c == std.math.inf(f32))
+                        1.0
+                    else if (c == -std.math.inf(f32))
+                        0.0
+                    else
+                        1.0 / (1.0 + @exp(-@as(f64, c)));
+                    cum *= p;
+                    scores[k][j] = cum;
+                }
+            },
+            .copy => {
+                const cp: f64 = if (std.math.isFinite(slot.copy_prob) and slot.copy_prob > 0) @min(@as(f64, slot.copy_prob), 1.0) else 0.0;
+                limits[k] = if (cp > 0.0) @intCast(avail) else 0;
+                var cum: f64 = 1.0;
+                for (0..limits[k]) |j| {
+                    cum *= cp;
+                    scores[k][j] = cum;
+                }
+            },
+        }
+    }
+
+    @memset(drafts_out, 0);
+    var total_rows: usize = n;
+    while (total_rows < dflash_policy.MAX_GROUP_ROWS) {
+        var best_k: ?usize = null;
+        var best_score: f64 = -1.0;
+        for (0..n) |k| {
+            const cur = drafts_out[k];
+            if (cur >= limits[k]) continue;
+            const sc = scores[k][cur];
+            if (sc > best_score) {
+                best_score = sc;
+                best_k = k;
+            }
+        }
+        const pick = best_k orelse break;
+        drafts_out[pick] += 1;
+        total_rows += 1;
+    }
+}
+
 fn msOf(ns: u64) f32 {
     return @as(f32, @floatFromInt(ns)) / std.time.ns_per_ms;
 }
@@ -486,4 +579,49 @@ test "dspark_group: enter() drain on pending EOS records forwarded_stop_len=1" {
     try testing.expect(gen.done);
     try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
     try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
+}
+
+// ── tests ──
+
+const testing = std.testing;
+
+test "dspark_group stop-rule: honors per-slot stop-rule counts, pin_rows precedence, and MAX_GROUP_ROWS cap" {
+    const sr = (try dspark.parseStopThresholds("0.2")).?;
+    // Two stage slots fitting comfortably inside MAX_GROUP_ROWS=16:
+    // Slot 0: zeros -> sigmoid 0.5 -> 0.5, 0.25 (2 drafts).
+    // Slot 1: high conf -> all 5 drafts.
+    const zeros = [_]f32{ 0, 0, 0, 0, 0 };
+    const sure = [_]f32{ 8, 8, 8, 8, 8 };
+    var out2: [2]u32 = undefined;
+    chooseGroupStopRows(&.{
+        .{ .kind = .stage, .avail = 5, .confidence = &zeros },
+        .{ .kind = .stage, .avail = 5, .confidence = &sure },
+    }, sr, &out2);
+    try testing.expectEqual([2]u32{ 2, 5 }, out2);
+
+    // pin_rows takes precedence over stop-rule on the pinned slot.
+    chooseGroupStopRows(&.{
+        .{ .kind = .stage, .avail = 5, .pin_rows = 5, .confidence = &zeros },
+        .{ .kind = .plain, .avail = 0 },
+    }, sr, &out2);
+    try testing.expectEqual([2]u32{ 4, 0 }, out2);
+
+    // Four confident slots (4 * (1 + 6) = 28 > 16): total rows never exceeds MAX_GROUP_ROWS,
+    // and higher-confidence slots get priority.
+    const high = [_]f32{ 9, 9, 9, 9, 9, 9 };
+    const med = [_]f32{ 2, 2, 2, 2, 2, 2 }; // sigmoid(2) ~ 0.88 -> 6 drafts >= 0.46 >= 0.2
+    var out4: [4]u32 = undefined;
+    chooseGroupStopRows(&.{
+        .{ .kind = .stage, .avail = 6, .confidence = &high },
+        .{ .kind = .stage, .avail = 6, .confidence = &med },
+        .{ .kind = .stage, .avail = 6, .confidence = &high },
+        .{ .kind = .stage, .avail = 6, .confidence = &med },
+    }, sr, &out4);
+    var total: u32 = 4;
+    for (out4) |d| total += d;
+    try testing.expectEqual(@as(u32, dflash_policy.MAX_GROUP_ROWS), total);
+    try testing.expectEqual(@as(u32, 6), out4[0]);
+    try testing.expectEqual(@as(u32, 6), out4[2]);
+    try testing.expectEqual(@as(u32, 0), out4[1]);
+    try testing.expectEqual(@as(u32, 0), out4[3]);
 }

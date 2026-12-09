@@ -33,6 +33,8 @@ const mtpSerialOneToken = @import("mtp/serial.zig").mtpSerialOneToken;
 const probsAllPositions = @import("../sampling/spec_sampling.zig").probsAllPositions;
 const groupProbsBlock = @import("../sampling/spec_sampling.zig").groupProbsBlock;
 const groupProbsRow = @import("../sampling/spec_sampling.zig").groupProbsRow;
+const verifyRows2d = @import("../sampling/spec_sampling.zig").verifyRows2d;
+const block_verify = @import("block_verify.zig");
 const sampleRowsHomogeneous = @import("../sampling/lazy.zig").sampleRowsHomogeneous;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
 const seedKey = @import("../sampling/lazy.zig").seedKey;
@@ -427,11 +429,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     {
         const ev = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(ev);
-        for (pend[0..m]) |*p| if (p.*) |*x| {
-            _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_p);
-            if (x.bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_q);
-            _ = mlx.mlx_vector_array_append_value(ev, x.bg.corr_samples);
-        };
+        for (pend[0..m]) |*p| if (p.*) |*x| appendPendingEval(ev, x);
         if (picked) |p| _ = mlx.mlx_vector_array_append_value(ev, p.lazy());
         try mlx.check(mlx.mlx_async_eval(ev));
     }
@@ -652,7 +650,106 @@ pub fn dsparkPlainPipelined(self: *Generator, allocator: std.mem.Allocator) !?Dr
 /// A DSpark request's round policy: `plain` is the model's own `dspark_plain`, seeded from this machine's first
 /// steps (`PlainCost.seeded`).
 pub fn dsparkPolicy(plain: dflash_policy.PlainCost, pin_rows: u32) DflashPol {
+    if (env.span(.DSV41_DSPARK_STOP_THRESH)) |raw| {
+        _ = parseStopThresholds(raw) catch {
+            log.warn("[dspark] invalid DSV41_DSPARK_STOP_THRESH={s}; falling back to calibrated EV rule\n", .{raw});
+        };
+    }
     return .{ .calib = .{ .head = true }, .plain = plain, .pin_rows = pin_rows };
+}
+
+/// Parsed per-position cumulative-product confidence thresholds from `DSV41_DSPARK_STOP_THRESH`.
+pub const StopThresholds = struct {
+    values: [dflash_policy.MAX_DRAFTS]f32 = undefined,
+    len: u8 = 0,
+
+    pub fn slice(self: *const StopThresholds) []const f32 {
+        return self.values[0..self.len];
+    }
+};
+
+/// Parse `DSV41_DSPARK_STOP_THRESH`: unset, empty, or scalar `0` returns `null` (rule off); a scalar or
+/// comma-separated list of values in `(0.0, 1.0]` returns active thresholds; anything else returns an error.
+pub fn parseStopThresholds(raw_opt: ?[]const u8) error{InvalidStopThreshold}!?StopThresholds {
+    const raw = raw_opt orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+
+    if (std.mem.indexOfScalar(u8, trimmed, ',') == null) {
+        if (std.mem.startsWith(u8, trimmed, "-")) return error.InvalidStopThreshold;
+        const v = std.fmt.parseFloat(f32, trimmed) catch return error.InvalidStopThreshold;
+        if (!std.math.isFinite(v)) return error.InvalidStopThreshold;
+        if (v == 0.0) return null;
+        if (v < 0.0 or v > 1.0) return error.InvalidStopThreshold;
+        var out: StopThresholds = .{ .len = 1 };
+        out.values[0] = v;
+        return out;
+    }
+
+    var out: StopThresholds = .{};
+    var it = std.mem.splitScalar(u8, trimmed, ',');
+    while (it.next()) |part| {
+        const tok = std.mem.trim(u8, part, " \t\r\n");
+        if (tok.len == 0 or std.mem.startsWith(u8, tok, "-")) return error.InvalidStopThreshold;
+        if (out.len >= dflash_policy.MAX_DRAFTS) return error.InvalidStopThreshold;
+        const v = std.fmt.parseFloat(f32, tok) catch return error.InvalidStopThreshold;
+        if (!std.math.isFinite(v) or v <= 0.0 or v > 1.0) return error.InvalidStopThreshold;
+        out.values[out.len] = v;
+        out.len += 1;
+    }
+    return if (out.len > 0) out else error.InvalidStopThreshold;
+}
+
+/// Active `DSV41_DSPARK_STOP_THRESH` thresholds, or `null` when unset, `0`, or invalid (fail safe to off).
+pub fn stopThresholdsFromEnv() ?StopThresholds {
+    return parseStopThresholds(env.span(.DSV41_DSPARK_STOP_THRESH)) catch null;
+}
+
+/// Opt-in exact block verification (`DSV41_DSPARK_BLOCK_VERIFY=1`) for sampled DSpark rounds.
+pub fn blockVerifyEnabled() bool {
+    return env.one(.DSV41_DSPARK_BLOCK_VERIFY);
+}
+
+/// Drafts to verify under Baseten's cumulative-product confidence stop-rule:
+/// stop as soon as `prod_{i=0..k} sigmoid(conf_logits[i]) < thresholds[min(k, thresholds.len - 1)]`,
+/// capped at `dflash_policy.MAX_DRAFTS`. Empty inputs, NaN logits, or invalid thresholds fail closed.
+pub fn dsparkStopRuleDrafts(conf_logits: []const f32, thresholds: []const f32) usize {
+    if (conf_logits.len == 0 or thresholds.len == 0) return 0;
+    const n: usize = @min(conf_logits.len, dflash_policy.MAX_DRAFTS);
+    var cum: f64 = 1.0;
+    var accepted: usize = 0;
+    for (conf_logits[0..n], 0..) |c, k| {
+        if (std.math.isNan(c)) break;
+        const thresh = thresholds[@min(k, thresholds.len - 1)];
+        if (!std.math.isFinite(thresh) or thresh <= 0.0 or thresh > 1.0) break;
+        const p: f64 = if (c == std.math.inf(f32))
+            1.0
+        else if (c == -std.math.inf(f32))
+            0.0
+        else
+            1.0 / (1.0 + @exp(-@as(f64, c)));
+        cum *= p;
+        if (!(cum >= @as(f64, thresh))) break;
+        accepted += 1;
+    }
+    return accepted;
+}
+
+/// Drafts a DeepSeek-V4.1 stage round verifies: `pin_rows` takes precedence, then Baseten's stop-rule when active,
+/// else the calibrated EV rule; always clamped to `max_verify_drafts`.
+pub fn selectDsparkVerifyDrafts(
+    conf_logits: []const f32,
+    pol: *const DflashPol,
+    stop_rule: ?StopThresholds,
+    max_verify_drafts: usize,
+) usize {
+    const chosen = if (pol.pin_rows > 0)
+        @min(conf_logits.len, pol.pin_rows - 1)
+    else if (stop_rule) |sr|
+        dsparkStopRuleDrafts(conf_logits, sr.slice())
+    else
+        dsparkVerifyDrafts(conf_logits, &pol.calib, pol.plain.ms);
+    return @min(chosen, max_verify_drafts);
 }
 
 /// A plain step's cost, learned per model: the next request starts from it instead of the prior.
@@ -675,9 +772,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const t1 = self.next_token_id;
     var d = try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
     defer d.deinit(allocator);
-    d.len = if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, pol.plain.ms);
-    // An exact verify stays within the decode-width rows (`maxVerifyDrafts`; the block itself otherwise).
-    d.len = @min(d.len, dsv41_mod.maxVerifyDrafts(mdl));
+    d.len = selectDsparkVerifyDrafts(d.confidence[0..d.len], pol, stopThresholdsFromEnv(), dsv41_mod.maxVerifyDrafts(mdl));
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
     const verify_watch = io_util.Stopwatch.init(self.timer.io);
     const round = if (self.dspark_stochastic)
@@ -813,6 +908,10 @@ pub fn stochasticVerdict(self: *Generator, vl_g: mlx.mlx_array, verify: []const 
     return .{ .accepted = 0, .next_token = @intCast(v) };
 }
 
+/// How an exact sampled accept verifies a block: token-by-token (`none`), one-hot block verification (`one_hot`),
+/// or general stochastic block verification with per-position residual masses (`general`).
+pub const BlockMode = enum { none, one_hot, general };
+
 /// A sampled accept of a block (one draft or more) built but not read: the accept probabilities and the pre-sampled
 /// corrections, with the verify graph beneath them, so several slots' accepts can be started before any is read.
 pub const PendingAccept = struct {
@@ -823,11 +922,18 @@ pub const PendingAccept = struct {
     n_q: usize = 0,
     b: u32,
     rule: Rule = .exact,
+    block_mode: BlockMode = .none,
+    block_eta: mlx.mlx_array = .{ .ctx = null },
+    block_t: mlx.mlx_array = .{ .ctx = null },
+    block_s: mlx.mlx_array = .{ .ctx = null },
 
     pub fn deinit(p: *PendingAccept) void {
         p.bg.deinit();
         for (p.draft_arrs[0..p.n_arrs]) |a| _ = mlx.mlx_array_free(a);
         for (p.q_rows[0..p.n_q]) |a| _ = mlx.mlx_array_free(a);
+        if (p.block_eta.ctx != null) _ = mlx.mlx_array_free(p.block_eta);
+        if (p.block_t.ctx != null) _ = mlx.mlx_array_free(p.block_t);
+        if (p.block_s.ctx != null) _ = mlx.mlx_array_free(p.block_s);
     }
 };
 
@@ -852,13 +958,17 @@ pub fn acceptStart(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, v
 pub fn acceptStartProbs(self: *Generator, probs_all: mlx.mlx_array, sp: SamplingParams, verify: []const u32, vocab: usize, law: ?mlx.mlx_array, rule: Rule) !PendingAccept {
     const s = self.xfm.s;
     const b: u32 = @intCast(verify.len - 1);
-    if (law != null and b > 16) return error.SpecDraftLawTooWide;
+    const use_block = rule == .exact and blockVerifyEnabled();
+    if ((law != null or use_block) and b > block_verify.MAX_BLOCK) return error.SpecDraftLawTooWide;
     var p: PendingAccept = .{ .bg = undefined, .b = b, .rule = rule };
     // The rounds the typical rule decided (`[spec-stats] dspark typical`): the proof it engaged, not only its setting.
     if (rule == .typical) self.dspark_typical_rounds += 1;
     errdefer {
         for (p.draft_arrs[0..p.n_arrs]) |a| _ = mlx.mlx_array_free(a);
         for (p.q_rows[0..p.n_q]) |a| _ = mlx.mlx_array_free(a);
+        if (p.block_eta.ctx != null) _ = mlx.mlx_array_free(p.block_eta);
+        if (p.block_t.ctx != null) _ = mlx.mlx_array_free(p.block_t);
+        if (p.block_s.ctx != null) _ = mlx.mlx_array_free(p.block_s);
     }
     // [1] int32 arrays of the draft ids, realized host values.
     const idshape = [_]c_int{1};
@@ -874,21 +984,310 @@ pub fn acceptStartProbs(self: *Generator, probs_all: mlx.mlx_array, sp: Sampling
         try mlx.check(mlx.mlx_slice(&p.q_rows[k], q, &[_]c_int{ ki, 0 }, 2, &[_]c_int{ ki + 1, @intCast(vocab) }, 2, &[_]c_int{ 1, 1 }, 2, s));
     };
     const q_in: ?[]const mlx.mlx_array = if (law != null) p.q_rows[0..b] else null;
-    p.bg = switch (rule) {
-        .exact => try mtpBatchedAcceptGraph(probs_all, p.draft_arrs[0..b], q_in, b, sp, s),
-        // accept_p = p(draft), accept_q = the row's floor min(eps, delta * e^-H); the corrections draw from p.
-        .typical => |t| try mtpBatchedTypicalGraph(probs_all, p.draft_arrs[0..b], q_in, b, mtp_acceptance.param(.{ .typical = t }), sp, s),
-    };
+    if (use_block and q_in != null) {
+        const blk = try blockVerifyGeneralGraph(probs_all, p.draft_arrs[0..b], q_in.?, b, sp, s);
+        p.bg = blk.bg;
+        p.block_eta = blk.eta;
+        p.block_t = blk.t_mass;
+        p.block_s = blk.s_mass;
+        p.block_mode = .general;
+    } else {
+        p.block_mode = if (use_block) .one_hot else .none;
+        p.bg = switch (rule) {
+            .exact => try mtpBatchedAcceptGraph(probs_all, p.draft_arrs[0..b], q_in, b, sp, s),
+            // accept_p = p(draft), accept_q = the row's floor min(eps, delta * e^-H); the corrections draw from p.
+            .typical => |t| try mtpBatchedTypicalGraph(probs_all, p.draft_arrs[0..b], q_in, b, mtp_acceptance.param(.{ .typical = t }), sp, s),
+        };
+    }
     return p;
+}
+
+const BlockGraphOut = struct {
+    bg: MtpBatchedGraph,
+    eta: mlx.mlx_array,
+    t_mass: mlx.mlx_array,
+    s_mass: mlx.mlx_array,
+};
+
+/// Single-sync lazy MLX graph for exact general block verification (Sun et al., ICML 2024) with stochastic proposals:
+/// computes capped prefix ratios `eta[0..m+1]`, residual vectors `d_j = [eta_j * p_j - q_j]_+`, totals `t_mass`/`s_mass`,
+/// and pre-sampled correction + bonus tokens in one batched categorical.
+fn blockVerifyGeneralGraph(
+    probs_all: mlx.mlx_array,
+    draft_arrs: []const mlx.mlx_array,
+    q_probs: []const mlx.mlx_array,
+    m: u32,
+    sampling: SamplingParams,
+    s: mlx.mlx_stream,
+) !BlockGraphOut {
+    const shape = mlx.getShape(probs_all);
+    const vocab = shape[2];
+    const mi: c_int = @intCast(m);
+    const strides2 = [_]c_int{ 1, 1 };
+
+    const p2d = try verifyRows2d(probs_all, m, s);
+    defer _ = mlx.mlx_array_free(p2d);
+
+    var p_rows_raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p_rows_raw);
+    var bonus_raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bonus_raw);
+    try mlx.check(mlx.mlx_slice(&p_rows_raw, p2d, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ mi, vocab }, 2, &strides2, 2, s));
+    try mlx.check(mlx.mlx_slice(&bonus_raw, p2d, &[_]c_int{ mi, 0 }, 2, &[_]c_int{ mi + 1, vocab }, 2, &strides2, 2, s));
+
+    var p_rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p_rows);
+    try mlx.check(mlx.mlx_astype(&p_rows, p_rows_raw, .float32, s));
+    var bonus = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bonus);
+    try mlx.check(mlx.mlx_astype(&bonus, bonus_raw, .float32, s));
+
+    var ids_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids_2d);
+    {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (draft_arrs[0..m]) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_concatenate_axis(&flat, vec, 0, s));
+        try mlx.check(mlx.mlx_reshape(&ids_2d, flat, &[_]c_int{ mi, 1 }, 2, s));
+    }
+
+    var proposal = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(proposal);
+    {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (q_probs[0..m]) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
+        var cat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cat);
+        try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
+        try mlx.check(mlx.mlx_astype(&proposal, cat, .float32, s));
+    }
+
+    var accept_p = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(accept_p);
+    {
+        var taken = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(taken);
+        try mlx.check(mlx.mlx_take_along_axis(&taken, p_rows, ids_2d, -1, s));
+        try mlx.check(mlx.mlx_reshape(&accept_p, taken, &[_]c_int{mi}, 1, s));
+    }
+
+    var accept_q = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(accept_q);
+    {
+        var taken = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(taken);
+        try mlx.check(mlx.mlx_take_along_axis(&taken, proposal, ids_2d, -1, s));
+        try mlx.check(mlx.mlx_reshape(&accept_q, taken, &[_]c_int{mi}, 1, s));
+    }
+
+    const zero = mlx.mlx_array_new_float(0.0);
+    defer _ = mlx.mlx_array_free(zero);
+    const one = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(one);
+    const eps = mlx.mlx_array_new_float(1e-12);
+    defer _ = mlx.mlx_array_free(eps);
+
+    var ratio = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ratio);
+    {
+        var p_fin = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(p_fin);
+        var p_pos = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(p_pos);
+        var p_ok = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(p_ok);
+        try mlx.check(mlx.mlx_isfinite(&p_fin, accept_p, s));
+        try mlx.check(mlx.mlx_greater(&p_pos, accept_p, zero, s));
+        try mlx.check(mlx.mlx_logical_and(&p_ok, p_fin, p_pos, s));
+
+        var q_fin = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_fin);
+        var q_pos = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_pos);
+        var q_ok = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_ok);
+        try mlx.check(mlx.mlx_isfinite(&q_fin, accept_q, s));
+        try mlx.check(mlx.mlx_greater(&q_pos, accept_q, zero, s));
+        try mlx.check(mlx.mlx_logical_and(&q_ok, q_fin, q_pos, s));
+
+        var both_ok = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(both_ok);
+        try mlx.check(mlx.mlx_logical_and(&both_ok, p_ok, q_ok, s));
+
+        var safe_q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(safe_q);
+        try mlx.check(mlx.mlx_where(&safe_q, q_ok, accept_q, one, s));
+
+        var raw_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(raw_r);
+        try mlx.check(mlx.mlx_divide(&raw_r, accept_p, safe_q, s));
+
+        var r_fin = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(r_fin);
+        var r_ok = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(r_ok);
+        try mlx.check(mlx.mlx_isfinite(&r_fin, raw_r, s));
+        try mlx.check(mlx.mlx_logical_and(&r_ok, both_ok, r_fin, s));
+        try mlx.check(mlx.mlx_where(&ratio, r_ok, raw_r, zero, s));
+    }
+
+    // Build eta[0..m+1] lazily: eta[0] = 1, eta[k+1] = min(1, eta[k] * ratio[k]).
+    var eta_all = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(eta_all);
+    {
+        const one_v = [_]f32{1.0};
+        const one_1d = mlx.mlx_array_new_data(&one_v, &[_]c_int{1}, 1, .float32);
+        defer _ = mlx.mlx_array_free(one_1d);
+
+        var chain: [block_verify.MAX_BLOCK + 1]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (&chain) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        chain[0] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&chain[0], one_1d));
+
+        for (0..m) |k| {
+            const kc: c_int = @intCast(k);
+            var rk = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rk);
+            try mlx.check(mlx.mlx_slice(&rk, ratio, &[_]c_int{kc}, 1, &[_]c_int{kc + 1}, 1, &[_]c_int{1}, 1, s));
+            var prod = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(prod);
+            try mlx.check(mlx.mlx_multiply(&prod, chain[k], rk, s));
+            chain[k + 1] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_minimum(&chain[k + 1], one_1d, prod, s));
+        }
+
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (0..m + 1) |k| _ = mlx.mlx_vector_array_append_value(vec, chain[k]);
+        try mlx.check(mlx.mlx_concatenate_axis(&eta_all, vec, 0, s));
+    }
+
+    var eta_col = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eta_col);
+    {
+        var eta_pref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eta_pref);
+        try mlx.check(mlx.mlx_slice(&eta_pref, eta_all, &[_]c_int{0}, 1, &[_]c_int{mi}, 1, &[_]c_int{1}, 1, s));
+        try mlx.check(mlx.mlx_reshape(&eta_col, eta_pref, &[_]c_int{ mi, 1 }, 2, s));
+    }
+
+    var scaled_p = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scaled_p);
+    try mlx.check(mlx.mlx_multiply(&scaled_p, eta_col, p_rows, s));
+
+    var diff = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(diff);
+    try mlx.check(mlx.mlx_subtract(&diff, scaled_p, proposal, s));
+
+    var raw_pos = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(raw_pos);
+    try mlx.check(mlx.mlx_maximum(&raw_pos, diff, zero, s));
+    var pos_fin = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pos_fin);
+    try mlx.check(mlx.mlx_isfinite(&pos_fin, raw_pos, s));
+    var clean_pos = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean_pos);
+    try mlx.check(mlx.mlx_where(&clean_pos, pos_fin, raw_pos, zero, s));
+
+    var neg_diff = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(neg_diff);
+    try mlx.check(mlx.mlx_subtract(&neg_diff, proposal, scaled_p, s));
+    var raw_neg = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(raw_neg);
+    try mlx.check(mlx.mlx_maximum(&raw_neg, neg_diff, zero, s));
+    var neg_fin = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(neg_fin);
+    try mlx.check(mlx.mlx_isfinite(&neg_fin, raw_neg, s));
+    var clean_neg = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean_neg);
+    try mlx.check(mlx.mlx_where(&clean_neg, neg_fin, raw_neg, zero, s));
+
+    var t_mass = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(t_mass);
+    try mlx.check(mlx.mlx_sum_axis(&t_mass, clean_pos, -1, false, s));
+
+    var s_mass = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(s_mass);
+    try mlx.check(mlx.mlx_sum_axis(&s_mass, clean_neg, -1, false, s));
+
+    var corr_samples = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(corr_samples);
+    {
+        var q_fin = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_fin);
+        var q_bad = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_bad);
+        var row_q_bad = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row_q_bad);
+        var row_q_ok = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row_q_ok);
+        try mlx.check(mlx.mlx_isfinite(&q_fin, proposal, s));
+        try mlx.check(mlx.mlx_logical_not(&q_bad, q_fin, s));
+        try mlx.check(mlx.mlx_any_axes(&row_q_bad, q_bad, &[_]c_int{-1}, 1, true, s));
+        try mlx.check(mlx.mlx_logical_not(&row_q_ok, row_q_bad, s));
+
+        var t_col = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(t_col);
+        try mlx.check(mlx.mlx_reshape(&t_col, t_mass, &[_]c_int{ mi, 1 }, 2, s));
+        var sum_pos = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sum_pos);
+        var row_valid = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row_valid);
+        try mlx.check(mlx.mlx_greater(&sum_pos, t_col, eps, s));
+        try mlx.check(mlx.mlx_logical_and(&row_valid, sum_pos, row_q_ok, s));
+
+        var residual = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(residual);
+        try mlx.check(mlx.mlx_where(&residual, row_valid, clean_pos, p_rows, s));
+
+        var stack = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(stack);
+        {
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            _ = mlx.mlx_vector_array_append_value(vec, residual);
+            _ = mlx.mlx_vector_array_append_value(vec, bonus);
+            try mlx.check(mlx.mlx_concatenate_axis(&stack, vec, 0, s));
+        }
+        var log_stack = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(log_stack);
+        try mlx.check(mlx.mlx_log(&log_stack, stack, s));
+        const key = seedKey(sampling);
+        defer _ = mlx.mlx_array_free(key);
+        var sampled = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sampled);
+        try mlx.check(mlx.mlx_random_categorical(&sampled, log_stack, -1, key, s));
+        try mlx.check(mlx.mlx_astype(&corr_samples, sampled, .int32, s));
+    }
+
+    return .{
+        .bg = .{ .corr_samples = corr_samples, .accept_p = accept_p, .accept_q = accept_q },
+        .eta = eta_all,
+        .t_mass = t_mass,
+        .s_mass = s_mass,
+    };
+}
+
+fn appendPendingEval(ev: mlx.mlx_vector_array, x: *const PendingAccept) void {
+    _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_p);
+    if (x.bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_q);
+    if (x.block_eta.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.block_eta);
+    if (x.block_t.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.block_t);
+    if (x.block_s.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.block_s);
+    _ = mlx.mlx_vector_array_append_value(ev, x.bg.corr_samples);
 }
 
 /// Starts `p`'s accept on the GPU: the accept vector and pre-sampled corrections, and the whole verify graph beneath them.
 pub fn acceptKick(p: *const PendingAccept) void {
     const ev = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ev);
-    _ = mlx.mlx_vector_array_append_value(ev, p.bg.accept_p);
-    if (p.bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, p.bg.accept_q);
-    _ = mlx.mlx_vector_array_append_value(ev, p.bg.corr_samples);
+    appendPendingEval(ev, p);
     _ = mlx.mlx_async_eval(ev);
 }
 
@@ -904,11 +1303,33 @@ pub fn acceptRead(self: *Generator, p: *PendingAccept, accepted_cap: u32) !Verdi
     } else null;
     var accepted: u32 = 0;
     switch (p.rule) {
-        .exact => while (accepted < p.b) {
-            const accept_prob = acceptProb(p_data[accepted], if (q_data) |q| q[accepted] else null);
-            const u: f32 = self.prng.random().float(f32);
-            if (u >= accept_prob) break;
-            accepted += 1;
+        .exact => switch (p.block_mode) {
+            .none => while (accepted < p.b) {
+                const accept_prob = acceptProb(p_data[accepted], if (q_data) |q| q[accepted] else null);
+                const u: f32 = self.prng.random().float(f32);
+                if (u >= accept_prob) break;
+                accepted += 1;
+            },
+            .one_hot => {
+                accepted = block_verify.decideAcceptLenOneHot(p_data[0..p.b], &self.prng);
+            },
+            .general => {
+                try mlx.check(mlx.mlx_array_eval(p.block_eta));
+                try mlx.check(mlx.mlx_array_eval(p.block_t));
+                try mlx.check(mlx.mlx_array_eval(p.block_s));
+                const eta_f32 = mlx.mlx_array_data_float32(p.block_eta) orelse return error.MlxArrayDataNull;
+                const t_f32 = mlx.mlx_array_data_float32(p.block_t) orelse return error.MlxArrayDataNull;
+                const s_f32 = mlx.mlx_array_data_float32(p.block_s) orelse return error.MlxArrayDataNull;
+                var eta64: [block_verify.MAX_BLOCK + 1]f64 = undefined;
+                var t64: [block_verify.MAX_BLOCK]f64 = undefined;
+                var s64: [block_verify.MAX_BLOCK]f64 = undefined;
+                for (0..p.b + 1) |i| eta64[i] = @as(f64, eta_f32[i]);
+                for (0..p.b) |i| {
+                    t64[i] = @as(f64, t_f32[i]);
+                    s64[i] = @as(f64, s_f32[i]);
+                }
+                accepted = block_verify.decideAcceptLen(eta64[0 .. p.b + 1], t64[0..p.b], s64[0..p.b], &self.prng);
+            },
         },
         .typical => {
             const floor = q_data orelse return error.MlxArrayDataNull;
@@ -1747,4 +2168,191 @@ test "dspark plain-to-draft drain on pending EOS records forwarded_stop_len=1" {
     try testing.expect(gen.done);
     try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
     try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
+}
+
+test {
+    _ = @import("block_verify.zig");
+    _ = @import("dspark_group.zig");
+}
+
+test "dspark stop-rule: parseStopThresholds accepts valid scalar/list, disables on unset/0, rejects invalid" {
+    try testing.expectEqual(@as(?StopThresholds, null), try parseStopThresholds(null));
+    try testing.expectEqual(@as(?StopThresholds, null), try parseStopThresholds(""));
+    try testing.expectEqual(@as(?StopThresholds, null), try parseStopThresholds("   "));
+    try testing.expectEqual(@as(?StopThresholds, null), try parseStopThresholds("0"));
+    try testing.expectEqual(@as(?StopThresholds, null), try parseStopThresholds("0.0"));
+
+    const s1 = (try parseStopThresholds("0.3")).?;
+    try testing.expectEqual(@as(u8, 1), s1.len);
+    try testing.expectApproxEqAbs(@as(f32, 0.3), s1.values[0], 1e-6);
+
+    const s_one = (try parseStopThresholds("1.0")).?;
+    try testing.expectEqual(@as(u8, 1), s_one.len);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), s_one.values[0], 1e-6);
+
+    const list = (try parseStopThresholds("0.5, 0.35, 0.25, 0.2")).?;
+    try testing.expectEqual(@as(u8, 4), list.len);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), list.values[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.35), list.values[1], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), list.values[2], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.2), list.values[3], 1e-6);
+
+    for ([_][]const u8{
+        "nan",
+        "NaN",
+        "inf",
+        "-inf",
+        "-0.1",
+        "-0",
+        "1.01",
+        "2.0",
+        "abc",
+        "0.3,",
+        ",0.3",
+        "0.3,,0.2",
+        "0.3,0",
+        "0.3,nan",
+        "0.3,1.5",
+        "0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1",
+    }) |bad| {
+        try testing.expectError(error.InvalidStopThreshold, parseStopThresholds(bad));
+    }
+}
+
+test "dspark stop-rule: dsparkStopRuleDrafts evaluates cumulative sigmoid product with fail-closed edge cases" {
+    // sigmoid(0) = 0.5 -> products: 0.5, 0.25, 0.125, ...
+    const zeros = [_]f32{ 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqual(@as(usize, 1), dsparkStopRuleDrafts(&zeros, &.{0.3}));
+    try testing.expectEqual(@as(usize, 2), dsparkStopRuleDrafts(&zeros, &.{0.2}));
+    try testing.expectEqual(@as(usize, 1), dsparkStopRuleDrafts(&zeros, &.{0.5}));
+    try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&zeros, &.{0.51}));
+
+    // High confidence clears entire block; capped at MAX_DRAFTS.
+    var many: [20]f32 = @splat(10.0);
+    try testing.expectEqual(@as(usize, dflash_policy.MAX_DRAFTS), dsparkStopRuleDrafts(&many, &.{0.3}));
+
+    // Per-position thresholds: position 0 needs >= 0.4, position 1 >= 0.25, position 2+ >= 0.1.
+    try testing.expectEqual(@as(usize, 3), dsparkStopRuleDrafts(&zeros, &.{ 0.4, 0.25, 0.1 }));
+    // Per-position tightening stops immediately at position 1.
+    try testing.expectEqual(@as(usize, 1), dsparkStopRuleDrafts(&zeros, &.{ 0.4, 0.3, 0.1 }));
+
+    // Empty inputs fail closed to 0.
+    try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&.{}, &.{0.3}));
+    try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&zeros, &.{}));
+
+    // NaN fails closed immediately; Inf handled safely (+inf -> p=1.0, -inf -> p=0.0).
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&.{ nan, 9, 9 }, &.{0.3}));
+    try testing.expectEqual(@as(usize, 2), dsparkStopRuleDrafts(&.{ 9, 9, nan, 9 }, &.{0.3}));
+    try testing.expectEqual(@as(usize, 3), dsparkStopRuleDrafts(&.{ inf, inf, inf }, &.{1.0}));
+    try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&.{ -inf, 9, 9 }, &.{0.1}));
+    try testing.expectEqual(@as(usize, 1), dsparkStopRuleDrafts(&.{ 9, -inf, 9 }, &.{0.1}));
+
+    // Invalid threshold passed directly fails closed.
+    try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&.{ 9, 9 }, &.{nan}));
+    try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&.{ 9, 9 }, &.{0.0}));
+    try testing.expectEqual(@as(usize, 0), dsparkStopRuleDrafts(&.{ 9, 9 }, &.{1.5}));
+}
+
+test "dspark stop-rule: selectDsparkVerifyDrafts respects pin_rows, stop-rule, EV fallback, and max_verify_drafts" {
+    const conf = [_]f32{ 0, 0, 0, 0, 0, 0 }; // sigmoid = 0.5 -> stop(0.2) chooses 2
+    var pol = dsparkPolicy(dflash_policy.PlainCost.seeded, 0);
+    const sr = (try parseStopThresholds("0.2")).?;
+
+    // Default (stop_rule == null) matches dsparkVerifyDrafts verbatim.
+    const ev_choice = dsparkVerifyDrafts(&conf, &pol.calib, pol.plain.ms);
+    try testing.expectEqual(ev_choice, selectDsparkVerifyDrafts(&conf, &pol, null, 6));
+    try testing.expect(ev_choice != 2);
+    // Stop rule active: chooses 2 drafts (0.5 >= 0.2, 0.25 >= 0.2, 0.125 < 0.2).
+    try testing.expectEqual(@as(usize, 2), selectDsparkVerifyDrafts(&conf, &pol, sr, 6));
+    // Clamped to max_verify_drafts.
+    try testing.expectEqual(@as(usize, 1), selectDsparkVerifyDrafts(&conf, &pol, sr, 1));
+    // pin_rows takes precedence over stop_rule and EV, still clamped to max_verify_drafts.
+    pol.pin_rows = 5;
+    try testing.expectEqual(@as(usize, 4), selectDsparkVerifyDrafts(&conf, &pol, sr, 6));
+    try testing.expectEqual(@as(usize, 3), selectDsparkVerifyDrafts(&conf, &pol, sr, 3));
+
+    // Env integration: unset/0/invalid fail safe to null; valid value enables rule.
+    {
+        const ov = env.override(.DSV41_DSPARK_STOP_THRESH, null);
+        defer ov.restore();
+        try testing.expectEqual(@as(?StopThresholds, null), stopThresholdsFromEnv());
+    }
+    {
+        const ov = env.override(.DSV41_DSPARK_STOP_THRESH, "invalid_nan");
+        defer ov.restore();
+        try testing.expectEqual(@as(?StopThresholds, null), stopThresholdsFromEnv());
+    }
+    {
+        const ov = env.override(.DSV41_DSPARK_STOP_THRESH, "0.3");
+        defer ov.restore();
+        const got = stopThresholdsFromEnv().?;
+        try testing.expectEqual(@as(u8, 1), got.len);
+        try testing.expectApproxEqAbs(@as(f32, 0.3), got.values[0], 1e-6);
+    }
+}
+
+test "dspark block-verify: env toggle defaults off and arms strictly on 1" {
+    const ov = env.override(.DSV41_DSPARK_BLOCK_VERIFY, null);
+    defer ov.restore();
+    try testing.expect(!blockVerifyEnabled());
+    env.set(.DSV41_DSPARK_BLOCK_VERIFY, "0");
+    try testing.expect(!blockVerifyEnabled());
+    env.set(.DSV41_DSPARK_BLOCK_VERIFY, "true");
+    try testing.expect(!blockVerifyEnabled());
+    env.set(.DSV41_DSPARK_BLOCK_VERIFY, "1");
+    try testing.expect(blockVerifyEnabled());
+}
+
+test "dspark block-verify (GPU): general and one-hot acceptStartProbs match exact block verification" {
+    if (env.get(._GPU_WINDOW_LOCKED) == null) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+
+    const ov = env.override(.DSV41_DSPARK_BLOCK_VERIFY, "1");
+    defer ov.restore();
+
+    const V = 3;
+    // Target rows: p0=[0.2, 0.5, 0.3], p1=[0.7, 0.2, 0.1], bonus=[0, 0, 1].
+    // Proposal rows: q0=[0.5, 0.3, 0.2], q1=[0.2, 0.5, 0.3].
+    // Drafts (0, 0): eta=[1.0, 0.4, 1.0] -> exact block verify ALWAYS accepts both drafts and draws bonus=2.
+    const p_vals = [_]f32{ 0.2, 0.5, 0.3, 0.7, 0.2, 0.1, 0.0, 0.0, 1.0 };
+    const q_vals = [_]f32{ 0.5, 0.3, 0.2, 0.2, 0.5, 0.3 };
+    const probs = mlx.mlx_array_new_data(&p_vals, &[_]c_int{ 1, 3, V }, 3, .float32);
+    defer _ = mlx.mlx_array_free(probs);
+    const law = mlx.mlx_array_new_data(&q_vals, &[_]c_int{ 2, V }, 2, .float32);
+    defer _ = mlx.mlx_array_free(law);
+
+    var xfm: Transformer = undefined;
+    xfm.s = mlx.gpuStream();
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.prng = std.Random.DefaultPrng.init(17);
+    gen.dspark_typical_rounds = 0;
+
+    for (0..25) |trial| {
+        var pa = try acceptStartProbs(&gen, probs, .{ .temperature = 1.0, .seed = @intCast(10 + trial) }, &.{ 0, 0, 0 }, V, law, .exact);
+        defer pa.deinit();
+        try testing.expectEqual(BlockMode.general, pa.block_mode);
+        acceptKick(&pa);
+        const v = try acceptRead(&gen, &pa, 2);
+        try testing.expectEqual(Verdict{ .accepted = 2, .next_token = 2 }, v);
+    }
+
+    // Typical rule bypasses block verification even when env is 1.
+    {
+        var pa_typ = try acceptStartProbs(&gen, probs, .{ .temperature = 1.0, .seed = 99 }, &.{ 0, 0, 0 }, V, null, .{ .typical = .{ .delta = 0.2, .eps = 1.0 } });
+        defer pa_typ.deinit();
+        try testing.expectEqual(BlockMode.none, pa_typ.block_mode);
+    }
+
+    // One-hot mode sets BlockMode.one_hot and returns valid verdicts.
+    {
+        var pa_oh = try acceptStartProbs(&gen, probs, .{ .temperature = 1.0, .seed = 101 }, &.{ 0, 0, 0 }, V, null, .exact);
+        defer pa_oh.deinit();
+        try testing.expectEqual(BlockMode.one_hot, pa_oh.block_mode);
+        acceptKick(&pa_oh);
+        const v = try acceptRead(&gen, &pa_oh, 2);
+        try testing.expect(v.accepted <= 2 and v.next_token < V);
+    }
 }
