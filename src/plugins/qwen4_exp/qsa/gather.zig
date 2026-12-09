@@ -1242,6 +1242,57 @@ test "gatherQsa256: Qwen4's 16 heads pair two queries a stock threadgroup, no wo
     }
 }
 
+test "gatherQsa256 paired: a value row only the other query selected never reaches a query, even when not finite" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    transformer.qsa_gather_override = true;
+    defer transformer.qsa_gather_override = null;
+    const saved_nax = qsa_nax_override;
+    const saved_pair = qsa_pair_override;
+    defer {
+        qsa_nax_override = saved_nax;
+        qsa_pair_override = saved_pair;
+    }
+    qsa_nax_override = false;
+    qsa_pair_override = true;
+    // Two queries at keys 2098 and 2099 over 524 and 525 complete blocks: query 0 selects blocks 0..511, query 1
+    // 12..523, so only query 0 sees key 1, where kv head 0's value row holds an infinity.
+    const qL = 2;
+    const kL = 2100;
+    var blocks: [qL * 512]i32 = undefined;
+    for (&blocks, 0..) |*b, i| b.* = @intCast(i % 512 + @as(usize, if (i < 512) 0 else 12));
+    const blk = mlx.mlx_array_new_data(&blocks, &[_]c_int{ 1, qL, 512 }, 3, .int32);
+    defer _ = mlx.mlx_array_free(blk);
+    var prng = std.Random.DefaultPrng.init(0x51c);
+    const rnd = prng.random();
+    const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, qL, 256 }, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+    defer _ = mlx.mlx_array_free(k);
+    const vh = try std.testing.allocator.alloc(f32, 2 * kL * 256);
+    defer std.testing.allocator.free(vh);
+    for (vh) |*x| x.* = rnd.float(f32) - 0.5;
+    vh[1 * 256 + 5] = std.math.inf(f32);
+    const v32 = mlx.mlx_array_new_data(vh.ptr, &[_]c_int{ 1, 2, kL, 256 }, 4, .float32);
+    defer _ = mlx.mlx_array_free(v32);
+    var v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v);
+    try mlx.check(mlx.mlx_astype(&v, v32, .bfloat16, s));
+    const out = (try gatherQsa256(s, q, k, v, 1.0 / 16.0, blk, 4)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(out);
+    try std.testing.expect(qsa_gather_used_pair);
+    var o32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(o32);
+    try mlx.check(mlx.mlx_astype(&o32, out, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(o32));
+    const o = mlx.mlx_array_data_float32(o32) orelse return error.InvalidDtype;
+    // Query 0's heads over kv head 0 carry the infinity at dim 5; every other output stays finite.
+    for (0..16) |h| for (0..qL) |t| for (0..256) |d| {
+        try std.testing.expect(std.math.isFinite(o[(h * qL + t) * 256 + d]) != (t == 0 and h < 8 and d == 5));
+    };
+}
+
 test "gatherQsa256 NAX: probe failure latches stock gather bit-identical to the stock arm" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
