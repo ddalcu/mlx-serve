@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import stat
 import sys
@@ -99,6 +100,8 @@ def fit_l2_logreg(
     X64 = np.asarray(X, dtype=np.float64)
     y64 = np.asarray(y, dtype=np.float64)
     n, d = X64.shape
+    if n == 0:
+        raise ValueError("Cannot fit logistic regression on an empty dataset")
     mu = np.mean(X64, axis=0)
     sigma = np.std(X64, axis=0)
     sigma[sigma < 1e-8] = 1.0
@@ -190,7 +193,6 @@ def fit_l2_logreg(
 
 @dataclass
 class TapSample:
-    sample_id: str
     correct: int
     response_len: float
     layers: List[int]
@@ -249,7 +251,6 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
             raise ValueError(f"No tap-*.json sidecars found in {tap_dir}")
 
         meta_by_stem: Dict[str, Tuple[dict, str]] = {}
-        ordered_meta: List[Tuple[str, dict, str]] = []
         for sc_name in sidecar_names:
             with open_regular_in_dir(dir_fd, sc_name) as f:
                 raw = f.read(MAX_SIDECAR_BYTES + 1)
@@ -265,7 +266,6 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
             meta_by_stem[stem] = (meta, npy_name)
             meta_by_stem[sc_name] = (meta, npy_name)
             meta_by_stem[npy_name] = (meta, npy_name)
-            ordered_meta.append((stem, meta, npy_name))
 
         labels: List[dict] = []
         with open(labels_path, "r", encoding="utf-8") as f:
@@ -278,17 +278,26 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
             raise ValueError(f"No label rows found in {labels_path}")
 
         samples: List[TapSample] = []
-        for idx, row in enumerate(labels):
-            sid = str(row["id"])
-            tap_key = str(row.get("tap_file", sid))
-            if tap_key in meta_by_stem:
-                meta, npy_name = meta_by_stem[tap_key]
-            elif sid in meta_by_stem:
-                meta, npy_name = meta_by_stem[sid]
-            elif len(labels) == len(ordered_meta):
-                _, meta, npy_name = ordered_meta[idx]
+        for row in labels:
+            if "tap_file" in row and row["tap_file"] is not None:
+                if not isinstance(row["tap_file"], str):
+                    raise ValueError(f"Label tap_file must be a string, got {type(row['tap_file']).__name__}")
+                lookup_key = row["tap_file"]
             else:
-                raise KeyError(f"Could not match label id={sid!r} to any tap sidecar in {tap_dir}")
+                if "id" not in row or row["id"] is None:
+                    raise ValueError("Label row missing 'id' and 'tap_file'")
+                lookup_key = str(row["id"])
+
+            if lookup_key not in meta_by_stem:
+                raise KeyError(f"Label key {lookup_key!r} does not match any tap sidecar in {tap_dir}")
+            meta, npy_name = meta_by_stem[lookup_key]
+
+            correct_val = row.get("correct")
+            if not isinstance(correct_val, bool):
+                raise ValueError(f"Label {lookup_key!r} field 'correct' must be a JSON boolean")
+            resp_len = row.get("response_len")
+            if isinstance(resp_len, bool) or not isinstance(resp_len, int) or resp_len < 0:
+                raise ValueError(f"Label {lookup_key!r} field 'response_len' must be a non-negative integer")
 
             with open_regular_in_dir(dir_fd, npy_name) as npy_f:
                 arr = np.load(npy_f, allow_pickle=False)
@@ -305,9 +314,8 @@ def load_dataset(tap_dir: str, labels_path: str) -> List[TapSample]:
             res_map = {layer_idx: last_rows[i] for i, layer_idx in enumerate(layers)}
             samples.append(
                 TapSample(
-                    sample_id=sid,
-                    correct=1 if bool(row["correct"]) else 0,
-                    response_len=float(row.get("response_len", meta.get("prompt_tokens", 0))),
+                    correct=1 if correct_val else 0,
+                    response_len=float(resp_len),
                     layers=layers,
                     residuals_by_layer=res_map,
                     problem_id=str(row["problem_id"]) if "problem_id" in row else None,
@@ -405,25 +413,93 @@ def cv_evaluate(
     return oof, roc_auc_score(y, oof)
 
 
-def resolve_config_digest(config_path: Optional[str], config_digest: Optional[str]) -> str:
+def resolve_config_info(
+    config_path: Optional[str], config_digest: Optional[str]
+) -> Tuple[str, Optional[int]]:
     if config_digest:
         if len(config_digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in config_digest):
             raise ValueError("--config-digest must be a 64-char hex SHA-256")
-        return config_digest.lower()
+        return config_digest.lower(), None
     if config_path:
         with open(config_path, "rb") as f:
-            return hashlib.sha256(f.read()).hexdigest().lower()
+            raw = f.read()
+        digest = hashlib.sha256(raw).hexdigest().lower()
+        n_layers: Optional[int] = None
+        try:
+            cfg = json.loads(raw.decode("utf-8"))
+            nl = cfg.get("num_hidden_layers")
+            if isinstance(nl, int) and not isinstance(nl, bool) and nl > 0:
+                n_layers = nl
+        except Exception:
+            pass
+        return digest, n_layers
     raise ValueError("Either --config or --config-digest is required to pin the probe")
 
 
-def cmd_fit(args: argparse.Namespace) -> int:
-    digest = resolve_config_digest(args.config, args.config_digest)
-    samples = load_dataset(args.tap_dir, args.labels)
-    common_layers = sorted(set.intersection(*(set(s.layers) for s in samples)))
-    if not common_layers:
-        raise ValueError("Samples share no common tapped layers")
+def validate_probe_profile(profile: dict, n_layers: Optional[int] = None) -> None:
+    if profile.get("version") != 1:
+        raise ValueError("Probe version must be 1")
+    digest = profile.get("config_digest", "")
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest):
+        raise ValueError("Invalid config_digest")
+    hidden = profile.get("hidden_size")
+    if not isinstance(hidden, int) or isinstance(hidden, bool) or hidden <= 0:
+        raise ValueError("hidden_size must be a positive integer")
+    layers = profile.get("layers")
+    if not isinstance(layers, list) or not layers:
+        raise ValueError("layers must be a non-empty list")
+    seen = set()
+    for li in layers:
+        if isinstance(li, bool) or not isinstance(li, int) or li < 0:
+            raise ValueError(f"Invalid layer index: {li!r}")
+        if n_layers is not None and li >= n_layers:
+            raise ValueError(f"Layer index {li} >= num_hidden_layers ({n_layers})")
+        if li in seen:
+            raise ValueError(f"Duplicate layer index: {li}")
+        seen.add(li)
+    weights = profile.get("weights")
+    if not isinstance(weights, list) or len(weights) != len(layers) * hidden:
+        raise ValueError("weights length must equal len(layers) * hidden_size")
+    for w in weights:
+        if not isinstance(w, (int, float)) or isinstance(w, bool) or not math.isfinite(float(w)):
+            raise ValueError("Non-finite weight")
+    bias = profile.get("bias")
+    threshold = profile.get("threshold")
+    if not isinstance(bias, (int, float)) or isinstance(bias, bool) or not math.isfinite(float(bias)):
+        raise ValueError("Non-finite bias")
+    if (
+        not isinstance(threshold, (int, float))
+        or isinstance(threshold, bool)
+        or not math.isfinite(float(threshold))
+        or not (0.0 <= float(threshold) <= 1.0)
+    ):
+        raise ValueError(f"threshold must be finite and in [0, 1], got {threshold!r}")
+    if not isinstance(profile.get("flag_above"), bool):
+        raise ValueError("flag_above must be a boolean")
 
+
+def cmd_fit(args: argparse.Namespace) -> int:
+    digest, n_layers = resolve_config_info(args.config, args.config_digest)
+    if args.threshold is not None:
+        t = float(args.threshold)
+        if not math.isfinite(t) or not (0.0 <= t <= 1.0):
+            raise ValueError(f"--threshold must be finite and in [0, 1], got {args.threshold}")
+
+    samples = load_dataset(args.tap_dir, args.labels)
     y = np.array([s.correct for s in samples], dtype=np.int64)
+    n_pos = int(np.sum(y == 1))
+    n_neg = int(np.sum(y == 0))
+    if n_pos < 2 or n_neg < 2:
+        raise ValueError(
+            f"fit requires at least 2 positive and 2 negative labeled rollouts for stratified CV (got pos={n_pos}, neg={n_neg})"
+        )
+
+    common_layers = sorted(set.intersection(*(set(s.layers) for s in samples)))
+    if n_layers is not None:
+        common_layers = [li for li in common_layers if li < n_layers]
+    if not common_layers:
+        raise ValueError("Samples share no valid common tapped layers (< num_hidden_layers)")
+
     pids = [s.problem_id for s in samples]
     hidden_size = int(next(iter(samples[0].residuals_by_layer.values())).shape[0])
 
@@ -433,13 +509,20 @@ def cmd_fit(args: argparse.Namespace) -> int:
     t_len = calibrate_threshold(y, oof_len)
     m_len = simulate_3x_resample(y, oof_len, t_len, problem_ids=pids)
 
-    candidate_sets: List[List[int]] = []
-    if args.layers:
-        chosen = [int(x) for x in args.layers.split(",") if x.strip()]
+    def parse_layer_list(spec: str) -> List[int]:
+        chosen = [int(x) for x in spec.split(",") if x.strip()]
+        if not chosen:
+            raise ValueError("Empty layer list")
+        if len(set(chosen)) != len(chosen):
+            raise ValueError(f"Duplicate layer indices in {chosen}")
         for li in chosen:
             if li not in common_layers:
-                raise ValueError(f"Requested layer {li} not present in all tap samples ({common_layers})")
-        candidate_sets.append(chosen)
+                raise ValueError(f"Requested layer {li} not valid/present in all tap samples ({common_layers})")
+        return chosen
+
+    candidate_sets: List[List[int]] = []
+    if args.layers:
+        candidate_sets.append(parse_layer_list(args.layers))
     elif args.layer_sets:
         for spec in args.layer_sets.split(";"):
             spec = spec.strip()
@@ -448,7 +531,7 @@ def cmd_fit(args: argparse.Namespace) -> int:
             if spec == "all":
                 candidate_sets.append(common_layers)
             else:
-                candidate_sets.append([int(x) for x in spec.split(",") if x.strip()])
+                candidate_sets.append(parse_layer_list(spec))
     else:
         for li in common_layers:
             candidate_sets.append([li])
@@ -492,6 +575,7 @@ def cmd_fit(args: argparse.Namespace) -> int:
             "gain_vs_length": m_probe["resample_3x_acc"] - m_len["resample_3x_acc"],
         },
     }
+    validate_probe_profile(profile, n_layers=n_layers)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(profile, f, indent=2)
@@ -521,7 +605,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if profile["version"] != 1:
         raise ValueError(f"Unsupported probe version: {profile['version']}")
     if args.config or args.config_digest:
-        expected = resolve_config_digest(args.config, args.config_digest)
+        expected, _ = resolve_config_info(args.config, args.config_digest)
         if profile["config_digest"].lower() != expected:
             raise ValueError("Probe config_digest mismatch")
 
@@ -537,28 +621,38 @@ def cmd_eval(args: argparse.Namespace) -> int:
     probs = sigmoid(logits)
     y = np.array([s.correct for s in samples], dtype=np.int64)
     pids = [s.problem_id for s in samples]
-    auc = roc_auc_score(y, probs)
+    n_pos = int(np.sum(y == 1))
+    n_neg = int(np.sum(y == 0))
+    auc = roc_auc_score(y, probs) if (n_pos > 0 and n_neg > 0) else None
     m_probe = simulate_3x_resample(
         y, probs, float(profile["threshold"]), flag_above=bool(profile.get("flag_above", False)), problem_ids=pids
     )
 
-    X_len = np.array([[s.response_len] for s in samples], dtype=np.float32)
-    oof_len, auc_len = cv_evaluate(X_len, y, folds=min(5, len(y)), C=1.0)
-    t_len = calibrate_threshold(y, oof_len)
-    m_len = simulate_3x_resample(y, oof_len, t_len, problem_ids=pids)
+    if n_pos >= 2 and n_neg >= 2:
+        X_len = np.array([[s.response_len] for s in samples], dtype=np.float32)
+        oof_len, auc_len_val = cv_evaluate(X_len, y, folds=min(5, len(y)), C=1.0)
+        t_len = calibrate_threshold(y, oof_len)
+        m_len = simulate_3x_resample(y, oof_len, t_len, problem_ids=pids)
+        auc_len: Optional[float] = round(auc_len_val, 4)
+        len_3x: Optional[float] = round(m_len["resample_3x_acc"], 4)
+        gain_vs_len: Optional[float] = round(m_probe["resample_3x_acc"] - m_len["resample_3x_acc"], 4)
+    else:
+        auc_len = None
+        len_3x = None
+        gain_vs_len = None
 
     print(
         json.dumps(
             {
-                "roc_auc": round(auc, 4),
+                "roc_auc": round(auc, 4) if auc is not None else None,
                 "true_reject_rate": round(m_probe["true_reject_rate"], 4),
                 "false_reject_rate": round(m_probe["false_reject_rate"], 4),
                 "plain_acc": round(m_probe["plain_acc"], 4),
                 "probe_3x_acc": round(m_probe["resample_3x_acc"], 4),
-                "length_roc_auc": round(auc_len, 4),
-                "length_3x_acc": round(m_len["resample_3x_acc"], 4),
+                "length_roc_auc": auc_len,
+                "length_3x_acc": len_3x,
                 "gain_vs_plain": round(m_probe["gain_vs_plain"], 4),
-                "gain_vs_length": round(m_probe["resample_3x_acc"] - m_len["resample_3x_acc"], 4),
+                "gain_vs_length": gain_vs_len,
             },
             indent=2,
         )
@@ -670,6 +764,119 @@ class ResidualProbeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_dataset(tap_dir, labels_path)
 
+    def test_rejects_unknown_ids_bad_label_types_single_sample_and_invalid_profile_args(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tap_dir = os.path.join(td, "taps")
+            os.makedirs(tap_dir, exist_ok=True)
+            cfg_path = os.path.join(td, "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as cf:
+                json.dump({"model_type": "deepseek_v41", "num_hidden_layers": 2, "hidden_size": 4}, cf)
+
+            for i in range(4):
+                stem = f"tap-{i:04d}"
+                arr = np.zeros((3, 1, 4), dtype=np.float32)
+                arr[0, 0, 0] = 1.0 if i % 2 == 0 else -1.0
+                np.save(os.path.join(tap_dir, f"{stem}.npy"), arr)
+                with open(os.path.join(tap_dir, f"{stem}.json"), "w", encoding="utf-8") as sf:
+                    json.dump({"file": f"{stem}.npy", "site_ranges": [[0, 3]]}, sf)
+
+            # 1. Unknown IDs with matching count must NOT silently bind by position
+            bad_ids = os.path.join(td, "bad_ids.jsonl")
+            with open(bad_ids, "w", encoding="utf-8") as lf:
+                for i in range(4):
+                    lf.write(json.dumps({"id": f"unknown-{i}", "correct": i % 2 == 0, "response_len": 10}) + "\n")
+            with self.assertRaises(KeyError):
+                load_dataset(tap_dir, bad_ids)
+
+            # 2. String "false" for correct must be rejected
+            bad_bool = os.path.join(td, "bad_bool.jsonl")
+            with open(bad_bool, "w", encoding="utf-8") as lf:
+                lf.write(json.dumps({"id": "tap-0000", "correct": "false", "response_len": 10}) + "\n")
+            with self.assertRaises(ValueError):
+                load_dataset(tap_dir, bad_bool)
+
+            # 3. Missing response_len must be rejected
+            bad_len = os.path.join(td, "bad_len.jsonl")
+            with open(bad_len, "w", encoding="utf-8") as lf:
+                lf.write(json.dumps({"id": "tap-0000", "correct": True}) + "\n")
+            with self.assertRaises(ValueError):
+                load_dataset(tap_dir, bad_len)
+
+            # 4. Single-rollout dataset: fit rejects cleanly, eval does not crash
+            one_label = os.path.join(td, "one.jsonl")
+            with open(one_label, "w", encoding="utf-8") as lf:
+                lf.write(json.dumps({"id": "tap-0000", "correct": True, "response_len": 10}) + "\n")
+            probe_out = os.path.join(td, "probe.json")
+            with self.assertRaises(ValueError):
+                cmd_fit(
+                    argparse.Namespace(
+                        tap_dir=tap_dir,
+                        labels=one_label,
+                        config=cfg_path,
+                        config_digest=None,
+                        layers="0",
+                        layer_sets=None,
+                        folds=5,
+                        c=1.0,
+                        threshold=None,
+                        out=probe_out,
+                    )
+                )
+
+            # 5. Valid 4-sample labels: reject layer == num_hidden_layers, duplicate layers, and threshold > 1
+            good_labels = os.path.join(td, "good.jsonl")
+            with open(good_labels, "w", encoding="utf-8") as lf:
+                for i in range(4):
+                    lf.write(json.dumps({"id": f"tap-{i:04d}", "correct": i % 2 == 0, "response_len": 10 + i}) + "\n")
+
+            for bad_layers, bad_thresh in [("2", None), ("0,0", None), ("0", 2.0)]:
+                with self.assertRaises(ValueError):
+                    cmd_fit(
+                        argparse.Namespace(
+                            tap_dir=tap_dir,
+                            labels=good_labels,
+                            config=cfg_path,
+                            config_digest=None,
+                            layers=bad_layers,
+                            layer_sets=None,
+                            folds=2,
+                            c=1.0,
+                            threshold=bad_thresh,
+                            out=probe_out,
+                        )
+                    )
+
+            # Fit valid probe, then eval on 1-rollout dataset without crashing
+            self.assertEqual(
+                cmd_fit(
+                    argparse.Namespace(
+                        tap_dir=tap_dir,
+                        labels=good_labels,
+                        config=cfg_path,
+                        config_digest=None,
+                        layers="0",
+                        layer_sets=None,
+                        folds=2,
+                        c=1.0,
+                        threshold=None,
+                        out=probe_out,
+                    )
+                ),
+                0,
+            )
+            self.assertEqual(
+                cmd_eval(
+                    argparse.Namespace(
+                        probe=probe_out,
+                        tap_dir=tap_dir,
+                        labels=one_label,
+                        config=cfg_path,
+                        config_digest=None,
+                    )
+                ),
+                0,
+            )
+
             # 2. Symlinked .npy is refused without following link
             os.unlink(os.path.join(tap_dir, "tap-0001.npy"))
             os.symlink(outside_npy, os.path.join(tap_dir, "tap-0001.npy"))
@@ -684,6 +891,119 @@ class ResidualProbeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_dataset(tap_dir, labels_path)
 
+    def test_rejects_unknown_ids_bad_label_types_single_sample_and_invalid_profile_args(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tap_dir = os.path.join(td, "taps")
+            os.makedirs(tap_dir, exist_ok=True)
+            cfg_path = os.path.join(td, "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as cf:
+                json.dump({"model_type": "deepseek_v41", "num_hidden_layers": 2, "hidden_size": 4}, cf)
+
+            for i in range(4):
+                stem = f"tap-{i:04d}"
+                arr = np.zeros((3, 1, 4), dtype=np.float32)
+                arr[0, 0, 0] = 1.0 if i % 2 == 0 else -1.0
+                np.save(os.path.join(tap_dir, f"{stem}.npy"), arr)
+                with open(os.path.join(tap_dir, f"{stem}.json"), "w", encoding="utf-8") as sf:
+                    json.dump({"file": f"{stem}.npy", "site_ranges": [[0, 3]]}, sf)
+
+            # 1. Unknown IDs with matching count must NOT silently bind by position
+            bad_ids = os.path.join(td, "bad_ids.jsonl")
+            with open(bad_ids, "w", encoding="utf-8") as lf:
+                for i in range(4):
+                    lf.write(json.dumps({"id": f"unknown-{i}", "correct": i % 2 == 0, "response_len": 10}) + "\n")
+            with self.assertRaises(KeyError):
+                load_dataset(tap_dir, bad_ids)
+
+            # 2. String "false" for correct must be rejected
+            bad_bool = os.path.join(td, "bad_bool.jsonl")
+            with open(bad_bool, "w", encoding="utf-8") as lf:
+                lf.write(json.dumps({"id": "tap-0000", "correct": "false", "response_len": 10}) + "\n")
+            with self.assertRaises(ValueError):
+                load_dataset(tap_dir, bad_bool)
+
+            # 3. Missing response_len must be rejected
+            bad_len = os.path.join(td, "bad_len.jsonl")
+            with open(bad_len, "w", encoding="utf-8") as lf:
+                lf.write(json.dumps({"id": "tap-0000", "correct": True}) + "\n")
+            with self.assertRaises(ValueError):
+                load_dataset(tap_dir, bad_len)
+
+            # 4. Single-rollout dataset: fit rejects cleanly, eval does not crash
+            one_label = os.path.join(td, "one.jsonl")
+            with open(one_label, "w", encoding="utf-8") as lf:
+                lf.write(json.dumps({"id": "tap-0000", "correct": True, "response_len": 10}) + "\n")
+            probe_out = os.path.join(td, "probe.json")
+            with self.assertRaises(ValueError):
+                cmd_fit(
+                    argparse.Namespace(
+                        tap_dir=tap_dir,
+                        labels=one_label,
+                        config=cfg_path,
+                        config_digest=None,
+                        layers="0",
+                        layer_sets=None,
+                        folds=5,
+                        c=1.0,
+                        threshold=None,
+                        out=probe_out,
+                    )
+                )
+
+            # 5. Valid 4-sample labels: reject layer == num_hidden_layers, duplicate layers, and threshold > 1
+            good_labels = os.path.join(td, "good.jsonl")
+            with open(good_labels, "w", encoding="utf-8") as lf:
+                for i in range(4):
+                    lf.write(json.dumps({"id": f"tap-{i:04d}", "correct": i % 2 == 0, "response_len": 10 + i}) + "\n")
+
+            for bad_layers, bad_thresh in [("2", None), ("0,0", None), ("0", 2.0)]:
+                with self.assertRaises(ValueError):
+                    cmd_fit(
+                        argparse.Namespace(
+                            tap_dir=tap_dir,
+                            labels=good_labels,
+                            config=cfg_path,
+                            config_digest=None,
+                            layers=bad_layers,
+                            layer_sets=None,
+                            folds=2,
+                            c=1.0,
+                            threshold=bad_thresh,
+                            out=probe_out,
+                        )
+                    )
+
+            # Fit valid probe, then eval on 1-rollout dataset without crashing
+            self.assertEqual(
+                cmd_fit(
+                    argparse.Namespace(
+                        tap_dir=tap_dir,
+                        labels=good_labels,
+                        config=cfg_path,
+                        config_digest=None,
+                        layers="0",
+                        layer_sets=None,
+                        folds=2,
+                        c=1.0,
+                        threshold=None,
+                        out=probe_out,
+                    )
+                ),
+                0,
+            )
+            self.assertEqual(
+                cmd_eval(
+                    argparse.Namespace(
+                        probe=probe_out,
+                        tap_dir=tap_dir,
+                        labels=one_label,
+                        config=cfg_path,
+                        config_digest=None,
+                    )
+                ),
+                0,
+            )
+
             # 4. Oversized site_ranges is refused before expansion
             os.unlink(os.path.join(tap_dir, "tap-0001.npy"))
             np.save(os.path.join(tap_dir, "tap-0001.npy"), np.zeros((1, 1, 4), dtype=np.float32))
@@ -691,6 +1011,119 @@ class ResidualProbeTests(unittest.TestCase):
                 json.dump({"file": "tap-0001.npy", "site_ranges": [[0, 1000000000]]}, sf)
             with self.assertRaises(ValueError):
                 load_dataset(tap_dir, labels_path)
+
+    def test_rejects_unknown_ids_bad_label_types_single_sample_and_invalid_profile_args(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tap_dir = os.path.join(td, "taps")
+            os.makedirs(tap_dir, exist_ok=True)
+            cfg_path = os.path.join(td, "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as cf:
+                json.dump({"model_type": "deepseek_v41", "num_hidden_layers": 2, "hidden_size": 4}, cf)
+
+            for i in range(4):
+                stem = f"tap-{i:04d}"
+                arr = np.zeros((3, 1, 4), dtype=np.float32)
+                arr[0, 0, 0] = 1.0 if i % 2 == 0 else -1.0
+                np.save(os.path.join(tap_dir, f"{stem}.npy"), arr)
+                with open(os.path.join(tap_dir, f"{stem}.json"), "w", encoding="utf-8") as sf:
+                    json.dump({"file": f"{stem}.npy", "site_ranges": [[0, 3]]}, sf)
+
+            # 1. Unknown IDs with matching count must NOT silently bind by position
+            bad_ids = os.path.join(td, "bad_ids.jsonl")
+            with open(bad_ids, "w", encoding="utf-8") as lf:
+                for i in range(4):
+                    lf.write(json.dumps({"id": f"unknown-{i}", "correct": i % 2 == 0, "response_len": 10}) + "\n")
+            with self.assertRaises(KeyError):
+                load_dataset(tap_dir, bad_ids)
+
+            # 2. String "false" for correct must be rejected
+            bad_bool = os.path.join(td, "bad_bool.jsonl")
+            with open(bad_bool, "w", encoding="utf-8") as lf:
+                lf.write(json.dumps({"id": "tap-0000", "correct": "false", "response_len": 10}) + "\n")
+            with self.assertRaises(ValueError):
+                load_dataset(tap_dir, bad_bool)
+
+            # 3. Missing response_len must be rejected
+            bad_len = os.path.join(td, "bad_len.jsonl")
+            with open(bad_len, "w", encoding="utf-8") as lf:
+                lf.write(json.dumps({"id": "tap-0000", "correct": True}) + "\n")
+            with self.assertRaises(ValueError):
+                load_dataset(tap_dir, bad_len)
+
+            # 4. Single-rollout dataset: fit rejects cleanly, eval does not crash
+            one_label = os.path.join(td, "one.jsonl")
+            with open(one_label, "w", encoding="utf-8") as lf:
+                lf.write(json.dumps({"id": "tap-0000", "correct": True, "response_len": 10}) + "\n")
+            probe_out = os.path.join(td, "probe.json")
+            with self.assertRaises(ValueError):
+                cmd_fit(
+                    argparse.Namespace(
+                        tap_dir=tap_dir,
+                        labels=one_label,
+                        config=cfg_path,
+                        config_digest=None,
+                        layers="0",
+                        layer_sets=None,
+                        folds=5,
+                        c=1.0,
+                        threshold=None,
+                        out=probe_out,
+                    )
+                )
+
+            # 5. Valid 4-sample labels: reject layer == num_hidden_layers, duplicate layers, and threshold > 1
+            good_labels = os.path.join(td, "good.jsonl")
+            with open(good_labels, "w", encoding="utf-8") as lf:
+                for i in range(4):
+                    lf.write(json.dumps({"id": f"tap-{i:04d}", "correct": i % 2 == 0, "response_len": 10 + i}) + "\n")
+
+            for bad_layers, bad_thresh in [("2", None), ("0,0", None), ("0", 2.0)]:
+                with self.assertRaises(ValueError):
+                    cmd_fit(
+                        argparse.Namespace(
+                            tap_dir=tap_dir,
+                            labels=good_labels,
+                            config=cfg_path,
+                            config_digest=None,
+                            layers=bad_layers,
+                            layer_sets=None,
+                            folds=2,
+                            c=1.0,
+                            threshold=bad_thresh,
+                            out=probe_out,
+                        )
+                    )
+
+            # Fit valid probe, then eval on 1-rollout dataset without crashing
+            self.assertEqual(
+                cmd_fit(
+                    argparse.Namespace(
+                        tap_dir=tap_dir,
+                        labels=good_labels,
+                        config=cfg_path,
+                        config_digest=None,
+                        layers="0",
+                        layer_sets=None,
+                        folds=2,
+                        c=1.0,
+                        threshold=None,
+                        out=probe_out,
+                    )
+                ),
+                0,
+            )
+            self.assertEqual(
+                cmd_eval(
+                    argparse.Namespace(
+                        probe=probe_out,
+                        tap_dir=tap_dir,
+                        labels=one_label,
+                        config=cfg_path,
+                        config_digest=None,
+                    )
+                ),
+                0,
+            )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

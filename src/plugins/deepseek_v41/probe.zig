@@ -17,21 +17,6 @@ pub const format_version: u32 = 1;
 pub const max_file_bytes: usize = 64 * 1024 * 1024;
 const max_config_bytes: usize = 4 * 1024 * 1024;
 
-pub const LoadError = error{
-    ProbeTooLarge,
-    InvalidProbeJson,
-    UnsupportedProbeVersion,
-    InvalidConfigDigest,
-    ConfigDigestMismatch,
-    HiddenSizeMismatch,
-    EmptyProbeLayers,
-    LayerIndexOutOfBounds,
-    DuplicateProbeLayer,
-    WeightShapeMismatch,
-    NonFiniteProbeValue,
-    InvalidThreshold,
-};
-
 pub const ScoreError = error{
     MissingLayerResidual,
     ResidualShapeMismatch,
@@ -57,7 +42,6 @@ const RawProbe = struct {
 
 pub const LinearProbe = struct {
     gpa: std.mem.Allocator,
-    config_digest: [64]u8,
     hidden_size: usize,
     layers: []usize,
     weights: []f32,
@@ -135,12 +119,8 @@ pub const LinearProbe = struct {
         const weights = try gpa.dupe(f32, raw.weights);
         errdefer gpa.free(weights);
 
-        var digest_buf: [64]u8 = undefined;
-        for (raw.config_digest, 0..) |ch, i| digest_buf[i] = std.ascii.toLower(ch);
-
         return .{
             .gpa = gpa,
-            .config_digest = digest_buf,
             .hidden_size = hidden_size,
             .layers = layers,
             .weights = weights,
@@ -336,4 +316,101 @@ test "deepseek_v41 probe: refuses config digest mismatch, bad version, NaN/Inf, 
     defer p.deinit();
     const nan_res = [_]f32{ std.math.nan(f32), 1.0 };
     try testing.expectError(error.NonFiniteResidual, p.score(&.{&nan_res}));
+}
+
+test "deepseek_v41 probe: fitter-emitted profile loads and scores across boundary in LinearProbe" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cfg_bytes = "{\"model_type\":\"deepseek_v41\",\"num_hidden_layers\":3,\"hidden_size\":4}";
+    const digest = configDigestHex(cfg_bytes);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_bytes });
+    var taps_dir = try tmp.dir.createDirPathOpen(io, "taps", .{});
+    taps_dir.close(io);
+
+    var hdr_buf: [128]u8 = undefined;
+    const npy_hdr = try @import("ablation.zig").npyHeader(&hdr_buf, 2, 1, 4);
+    var labels: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer labels.deinit();
+
+    // 8 synthetic rollouts: site 0..2 (layers 0, 1), dim 4. Layer 1 dim 0 separates correct (+2) vs wrong (-2).
+    for (0..8) |i| {
+        const correct = (i % 2 == 0);
+        const sig: f32 = if (correct) 2.0 else -2.0;
+        const vals = [_]f32{
+            0.1, 0.0, 0.0, 0.0,
+            sig, 0.2, -0.1, 0.0,
+        };
+        const npy_bytes = try testing.allocator.alloc(u8, npy_hdr.len + vals.len * 4);
+        defer testing.allocator.free(npy_bytes);
+        @memcpy(npy_bytes[0..npy_hdr.len], npy_hdr);
+        @memcpy(npy_bytes[npy_hdr.len..], std.mem.sliceAsBytes(&vals));
+
+        var npy_name_buf: [32]u8 = undefined;
+        const npy_name = try std.fmt.bufPrint(&npy_name_buf, "taps/tap-{d:0>4}.npy", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = npy_name, .data = npy_bytes });
+
+        var json_buf: [256]u8 = undefined;
+        const side_json = try std.fmt.bufPrint(
+            &json_buf,
+            "{{\"file\":\"tap-{d:0>4}.npy\",\"phase\":\"decode\",\"position\":1,\"prompt_tokens\":2,\"rows\":1,\"site_ranges\":[[0,2]],\"tail_ids\":[1]}}\n",
+            .{i},
+        );
+        var side_name_buf: [32]u8 = undefined;
+        const side_name = try std.fmt.bufPrint(&side_name_buf, "taps/tap-{d:0>4}.json", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = side_name, .data = side_json });
+
+        try labels.writer.print("{{\"id\":\"tap-{d:0>4}\",\"correct\":{},\"response_len\":{d}}}\n", .{ i, correct, 20 + i });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "labels.jsonl", .data = labels.written() });
+
+    var root_buf: [512]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const taps_path = try std.fmt.allocPrint(testing.allocator, "{s}/taps", .{root});
+    defer testing.allocator.free(taps_path);
+    const labels_path = try std.fmt.allocPrint(testing.allocator, "{s}/labels.jsonl", .{root});
+    defer testing.allocator.free(labels_path);
+    const cfg_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{root});
+    defer testing.allocator.free(cfg_path);
+    const probe_path = try std.fmt.allocPrint(testing.allocator, "{s}/probe.json", .{root});
+    defer testing.allocator.free(probe_path);
+
+    const res = std.process.run(testing.allocator, io, .{
+        .argv = &.{
+            "python3",
+            "scripts/dsv41_residual_probe.py",
+            "fit",
+            "--tap-dir",
+            taps_path,
+            "--labels",
+            labels_path,
+            "--config",
+            cfg_path,
+            "--layers",
+            "1",
+            "--folds",
+            "2",
+            "--out",
+            probe_path,
+        },
+    }) catch return error.SkipZigTest;
+    defer testing.allocator.free(res.stdout);
+    defer testing.allocator.free(res.stderr);
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("python fit stderr: {s}\n", .{res.stderr});
+        return error.PythonFitFailed;
+    }
+
+    var loaded = try LinearProbe.load(testing.allocator, probe_path, &digest, 3, 4);
+    defer loaded.deinit();
+
+    const pos_r = [_]f32{ 2.0, 0.2, -0.1, 0.0 };
+    const neg_r = [_]f32{ -2.0, 0.2, -0.1, 0.0 };
+    const zero_r = [_]f32{ 0, 0, 0, 0 };
+    const pos_score = try loaded.score(&.{ &zero_r, &pos_r, &zero_r });
+    const neg_score = try loaded.score(&.{ &zero_r, &neg_r, &zero_r });
+    try testing.expect(!pos_score.flagged);
+    try testing.expect(neg_score.flagged);
+    try testing.expect(pos_score.prob > neg_score.prob);
 }

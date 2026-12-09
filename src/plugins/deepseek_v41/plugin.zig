@@ -310,7 +310,11 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     defer if (quant) |q| q.close();
     // A pack an outside plugin reads has no tower reader here: its weights leave before the bank sizes its rows.
     if (quant != null) m.weights.dropPrefix("vision.");
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    const diag = env.span(.MLX_SERVE_DIAG) orelse "";
+    const tap_mode = try ablation.parseTapMode(diag);
+    const probe_path = ablation.parseProbePath(diag);
+    const dspark_on = if (tap_mode.capturesDecode() or probe_path != null) false else dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice()));
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain.
@@ -322,18 +326,24 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     m.parked = .empty;
     m.idle = null;
     m.tap_dir = null;
-    m.tap_mode = .prompt;
+    m.tap_mode = tap_mode;
     m.probe = null;
     // Calibration (`MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`): stream at configured layers, written owner-only.
     // A Thunderbolt pair's leader is fine: it records the layers it runs and the sidecar names their runs (the worker runs
     // the module directly and records nothing). A tensor split is not: it holds a shard of each layer's stream, which
     // is not the residual a direction is measured from.
     errdefer freeTap(m);
-    const diag = env.span(.MLX_SERVE_DIAG) orelse "";
-    m.tap_mode = try ablation.parseTapMode(diag);
-    if (ablation.parseProbePath(diag)) |probe_path| {
+    if (probe_path) |pp| {
+        if (m.mdl.tp != null) return error.ProbeUnsupportedWithTensorParallel;
         const digest = ablation.probe.configDigestOfPackDir(gpa, ctx.dir) catch try ablation.probe.configDigestOfDir(gpa, ctx.model_dir.slice());
-        m.probe = try ablation.probe.LinearProbe.load(gpa, probe_path, &digest, m.mdl.n_layers, m.cfg.hidden_size);
+        var loaded_probe = try ablation.probe.LinearProbe.load(gpa, pp, &digest, m.mdl.n_layers, m.cfg.hidden_size);
+        errdefer loaded_probe.deinit();
+        if (m.mdl.pair) |pr| {
+            for (loaded_probe.layers) |li| {
+                if (li >= pr.lo and li < pr.hi) return error.ProbeLayerOnRemotePairRank;
+            }
+        }
+        m.probe = loaded_probe;
     }
     if (env.span(.DSV41_TAP_DIR)) |setting| {
         if (tapDir(setting)) |tap_dir| {
@@ -344,10 +354,23 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
                 defer if (layer_subset) |ls| gpa.free(ls);
                 const keep_rows: usize = if (m.tap_mode == .decode) 1 else tap_rows;
                 const tap = try gpa.create(ablation.StreamTap);
-                tap.* = ablation.StreamTap.initLayers(gpa, m.mdl.n_layers, keep_rows, layer_subset) catch |e| {
-                    gpa.destroy(tap);
-                    return e;
-                };
+                errdefer gpa.destroy(tap);
+                if (layer_subset != null and m.probe != null) {
+                    const ls = layer_subset.?;
+                    const p_layers = m.probe.?.layers;
+                    const combined = try gpa.alloc(usize, ls.len + p_layers.len);
+                    defer gpa.free(combined);
+                    @memcpy(combined[0..ls.len], ls);
+                    @memcpy(combined[ls.len..], p_layers);
+                    tap.* = try ablation.StreamTap.init(gpa, m.mdl.n_layers, keep_rows, combined);
+                    errdefer tap.deinit();
+                    const dm = try gpa.alloc(bool, m.mdl.n_layers + 1);
+                    @memset(dm, false);
+                    for (ls) |idx| dm[idx] = true;
+                    tap.dump_mask = dm;
+                } else {
+                    tap.* = try ablation.StreamTap.init(gpa, m.mdl.n_layers, keep_rows, layer_subset);
+                }
                 m.mdl.stream_tap = tap;
                 // The diag buffer is one static slot per registration: a later load of this plugin rewrites it, so the
                 // model keeps its own copy rather than a path that can change under it.
@@ -357,9 +380,9 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
         } else if (setting.len > 0 and !std.mem.eql(u8, setting, "0"))
             std.log.warn("deepseek_v41: the calibration tap is off: MLX_SERVE_DIAG=dsv41-tap-dir needs `=<dir>` (the bare token reads 1, and a value at the buffer's width may be a cut path), so this setting names no directory", .{});
     }
-    if (m.probe) |*p| if (m.mdl.stream_tap == null and m.mdl.tp == null) {
+    if (m.probe) |*p| if (m.mdl.stream_tap == null) {
         const tap = try gpa.create(ablation.StreamTap);
-        tap.* = ablation.StreamTap.initLayers(gpa, m.mdl.n_layers, 1, p.layers) catch |e| {
+        tap.* = ablation.StreamTap.init(gpa, m.mdl.n_layers, 1, p.layers) catch |e| {
             gpa.destroy(tap);
             return e;
         };
@@ -700,7 +723,7 @@ fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, ro
                 span[0] = try v4plugin.hostToken(dev);
                 tap_ids = span[0..];
             }
-            _ = ablation.dumpTapPhase(gpa, t, tap_dir, pos, tap_ids, m.s, phase) catch |e| blk: {
+            _ = ablation.dumpTap(gpa, t, tap_dir, pos, tap_ids, m.s, phase) catch |e| blk: {
                 std.log.err("deepseek_v41: the calibration tap's dump failed: {t}", .{e});
                 break :blk false;
             };

@@ -263,8 +263,8 @@ test "deepseek_v41 ablation: two tap records in one directory take distinct name
     var path_buf: [512]u8 = undefined;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = path_buf[0..try td.dir.realPath(io, &path_buf)];
-    try ablation.writeTapRecord(testing.allocator, dir, "first", 0, &.{ 7, 8 }, 1, &.{.{ 0, 1 }});
-    try ablation.writeTapRecord(testing.allocator, dir, "second", 9, &.{10}, 1, &.{.{ 0, 1 }});
+    try ablation.writeTapRecord(testing.allocator, dir, "first", 0, &.{ 7, 8 }, 1, &.{.{ 0, 1 }}, .prompt);
+    try ablation.writeTapRecord(testing.allocator, dir, "second", 9, &.{10}, 1, &.{.{ 0, 1 }}, .prompt);
     const sides = try tapNames(testing.allocator, dir, io, ".json");
     defer freeNames(testing.allocator, sides);
     try testing.expectEqual(@as(usize, 2), sides.len);
@@ -293,7 +293,7 @@ test "deepseek_v41 ablation: a torn sidecar temporary is ignored, and the record
     const dir = path_buf[0..try td.dir.realPath(io, &path_buf)];
     // A crash's half-written sidecar: a name no glob matches, and JSON no reader can parse.
     try td.dir.writeFile(io, .{ .sub_path = "tap-1-2-3.json.tmp", .data = "{\"file\":\"tap-1-2-3.npy\",\"pos" });
-    try ablation.writeTapRecord(testing.allocator, dir, "whole", 0, &.{5}, 1, &.{.{ 0, 1 }});
+    try ablation.writeTapRecord(testing.allocator, dir, "whole", 0, &.{5}, 1, &.{.{ 0, 1 }}, .prompt);
     const sides = try tapNames(testing.allocator, dir, io, ".json");
     defer freeNames(testing.allocator, sides);
     try testing.expectEqual(@as(usize, 1), sides.len);
@@ -318,7 +318,7 @@ test "deepseek_v41 ablation: two writers in one tap directory take distinct name
         tag: []const u8,
         failed: ?anyerror = null,
         fn run(w: *@This()) void {
-            for (0..8) |i| ablation.writeTapRecord(testing.allocator, w.dir, w.tag, i * 4, &.{ 10, 11, 12 }, 2, &.{.{ 0, 2 }}) catch |e| {
+            for (0..8) |i| ablation.writeTapRecord(testing.allocator, w.dir, w.tag, i * 4, &.{ 10, 11, 12 }, 2, &.{.{ 0, 2 }}, .prompt) catch |e| {
                 w.failed = e;
                 return;
             };
@@ -368,7 +368,7 @@ test "deepseek_v41 ablation: a partial tap dump writes the sites it recorded and
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var sc = Scope.init(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
-    var tap = try ablation.StreamTap.init(testing.allocator, 3, 2); // sites 0..3, one more than layers
+    var tap = try ablation.StreamTap.init(testing.allocator, 3, 2, null); // sites 0..3, one more than layers
     defer tap.deinit();
     tap.on = true;
     const row = [_]f32{ 1, 2, 3, 4 }; // [rows, hc, dim]
@@ -382,7 +382,7 @@ test "deepseek_v41 ablation: a partial tap dump writes the sites it recorded and
     // The middle layers only, as a pair's worker records them: the dump holds those sites and names the run.
     try tap.record(sc.s, 1, &.{span});
     try tap.record(sc.s, 2, &.{span});
-    try testing.expect(try ablation.dumpTap(testing.allocator, &tap, dir, 0, &.{ 7, 8 }, sc.s));
+    try testing.expect(try ablation.dumpTap(testing.allocator, &tap, dir, 0, &.{ 7, 8 }, sc.s, .prompt));
     const npy = try tapNames(testing.allocator, dir, io, ".npy");
     defer freeNames(testing.allocator, npy);
     try testing.expectEqual(@as(usize, 1), npy.len);
@@ -399,7 +399,7 @@ test "deepseek_v41 ablation: a partial tap dump writes the sites it recorded and
     // The outer layers only, as a pair's leader records them: two runs, named in order.
     try tap.record(sc.s, 0, &.{span});
     try tap.record(sc.s, 3, &.{span});
-    try testing.expect(try ablation.dumpTap(testing.allocator, &tap, dir, 2, &.{9}, sc.s));
+    try testing.expect(try ablation.dumpTap(testing.allocator, &tap, dir, 2, &.{9}, sc.s, .prompt));
     const outer = try tapNames(testing.allocator, dir, io, ".json");
     defer freeNames(testing.allocator, outer);
     try testing.expectEqual(@as(usize, 2), outer.len);
@@ -468,7 +468,7 @@ test "deepseek_v41 ablation: the stream tap keeps the hc mean of a pass's last r
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var sc = Scope.init(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
-    var tap = try ablation.StreamTap.init(testing.allocator, 1, 3);
+    var tap = try ablation.StreamTap.init(testing.allocator, 1, 3, null);
     defer tap.deinit();
     // A pass of two spans, [2, hc = 2, dim = 2] and [1, 2, 2]: its last three rows, each row's copies averaged.
     const a = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -610,7 +610,7 @@ const Tapped = struct {
         errdefer self.tmp.cleanup();
         self.len = try self.tmp.dir.realPath(io, &self.path);
         const dir = self.path[0..self.len];
-        self.tap = try ablation.StreamTap.init(testing.allocator, self.model.mdl.n_layers, keep);
+        self.tap = try ablation.StreamTap.init(testing.allocator, self.model.mdl.n_layers, keep, null);
         self.model.tap_dir = dir;
         self.model.mdl.stream_tap = &self.tap;
     }
@@ -900,6 +900,10 @@ test "deepseek_v41 ablation: parseTapMode, parseTapLayers, and parseProbePath ha
     try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "dsv41-tap-mode=decode"));
     try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "dsv41-tap-layers=all"));
 
+    const zero_only = (try ablation.parseTapLayers(testing.allocator, "dsv41-tap-layers=0")).?;
+    defer testing.allocator.free(zero_only);
+    try testing.expectEqualSlices(usize, &.{0}, zero_only);
+
     const layers = (try ablation.parseTapLayers(testing.allocator, "dsv41-tap-dir=/tmp/t,dsv41-tap-layers=30,32,34,39,40,dsv41-tap-mode=decode")).?;
     defer testing.allocator.free(layers);
     try testing.expectEqualSlices(usize, &.{ 30, 32, 34, 39, 40 }, layers);
@@ -924,7 +928,7 @@ test "deepseek_v41 ablation forward: decode-mode StreamTap with layer subset wri
 
     const model: *v41.Model = @ptrCast(@alignCast(t.m));
     const subset = [_]usize{ 1, 3, 5 };
-    var tap = try ablation.StreamTap.initLayers(testing.allocator, model.mdl.n_layers, 1, &subset);
+    var tap = try ablation.StreamTap.init(testing.allocator, model.mdl.n_layers, 1, &subset);
     defer tap.deinit();
     model.mdl.stream_tap = &tap;
     model.tap_dir = dir;
