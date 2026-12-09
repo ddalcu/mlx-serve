@@ -299,7 +299,7 @@ pub fn expectBatched(b: *Both) !void {
 
 /// `expectBatched` where no tape recorded batched rows. A slot's batched row depends on its own state alone: slot A
 /// stepped beside B and its copy beside C (other tokens, same length) give bit-equal rows. Each batched row, the padded
-/// companions' too, holds to 2^-5 of the top logit of its twin decoding alone (four bf16 steps of it): one row and two
+/// companions' too, holds to 2^-6 of the top logit of its twin decoding alone (two bf16 steps of it): one row and two
 /// rows take different matmul kernels, so not to the bit, and the logits are bf16, so one rounding apart is a step.
 pub fn expectBatchedAsSolo(b: *Both) !void {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
@@ -357,7 +357,7 @@ pub fn expectBatchedAsSolo(b: *Both) !void {
                 top = @max(top, @abs(w));
                 diff = @max(diff, @abs(w - x));
             }
-            if (!(diff <= 0x1p-5 * @max(1, top))) {
+            if (!(diff <= 0x1p-6 * @max(1, top))) {
                 std.debug.print("batched row {d} differs from its solo decode by {d} (largest logit {d})\n", .{ pair[0], diff, top });
                 return error.TestBatchedRowDiffers;
             }
