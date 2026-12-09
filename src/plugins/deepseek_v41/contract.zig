@@ -1143,12 +1143,9 @@ pub fn qatPoint(q: Qk, v: []f64) void {
     for (v) |*x| x.* = if (std.math.isNan(amax)) nan else q.apply(x.*, s, 0);
 }
 
-/// The fast trig's error on an angle, beside the angle's own f32 roundings (3 ulps of it).
-const TRIG = 0x1p-16;
-
 /// One adjacent rope pair (traditional) at angle `theta`: the even or odd output's interval from the pair's.
 pub fn ropeIv(x1: Iv, x2: Iv, theta: f64, even: bool) Iv {
-    const d = @abs(theta) * 3 * u + TRIG;
+    const d = @abs(theta) * 3 * u + kc.host.TRIG;
     const cs = Iv.of(@cos(theta), d);
     const sn = Iv.of(@sin(theta), d);
     const r = if (even) x1.mul(cs).add(x2.mul(sn).neg()) else x1.mul(sn).add(x2.mul(cs));
@@ -1769,7 +1766,7 @@ const AttnFlash = struct {
                 const x1 = o[d + 1];
                 out[base + d] = x0 * @cos(th) - x1 * @sin(th);
                 out[base + d + 1] = x0 * @sin(th) + x1 * @cos(th);
-                const e = eo[d] + eo[d + 1] + (@abs(x0) + @abs(x1)) * (@abs(th) * 3 * u + TRIG + 2 * u);
+                const e = eo[d] + eo[d + 1] + (@abs(x0) + @abs(x1)) * (@abs(th) * 3 * u + kc.host.TRIG + 2 * u);
                 mag[base + d] = kc.host.allowance(e);
                 mag[base + d + 1] = kc.host.allowance(e);
             }
