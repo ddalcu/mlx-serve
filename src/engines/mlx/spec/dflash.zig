@@ -31,6 +31,8 @@ const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
 const dflashTreeNodes = @import("dflash_tree.zig").dflashTreeNodes;
 const filteredProbsBlock = @import("../sampling/spec_sampling.zig").filteredProbsBlock;
 const mtp_acceptance = @import("../../../sdk/spec/mtp_acceptance.zig");
+const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
+const generate_mod = @import("../generate.zig");
 const mtpBatchedAcceptGraph = @import("mtp/batched_graph.zig").mtpBatchedAcceptGraph;
 const MtpBatchedGraph = @import("mtp/batched_graph.zig").MtpBatchedGraph;
 const mtpDepthPolicy = @import("mtp/ev_plan.zig").mtpDepthPolicy;
@@ -78,6 +80,10 @@ pub const DflashPol = struct {
     /// The shared round-cost table is no source: its plain cell folds transition ticks and, once stale,
     /// takes one outlier at half weight.
     plain: dflash_policy.PlainCost = .{},
+    /// Realized MTP `ms/token` ratio-of-EMAs (`mtp_wall / mtp_tok`) measured during fallback
+    /// stretches on this request (avoids `@min` bias when MTP emits 1..3 tokens/round).
+    mtp_wall: f32 = 0,
+    mtp_tok: f32 = 0,
     /// Measured wall time of the assistant draft + head + selector (sunk before verify width R is chosen).
     draft: dflash_policy.PlainCost = .{ .ms = 0, .seed = 3, .replace_prior = true },
     /// How copied continuations have fared.
@@ -129,21 +135,24 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // forward, one KV read, shared across the block's rows), so a DFlash
     // round is an observation for it too — and on a DFlash-only server
     // it is the ONLY source.
-    const dflash_kv_watch = io_util.Stopwatch.init(self.timer.io);
+    var dflash_kv_watch = io_util.Stopwatch.init(self.timer.io);
     // The round-cost table sees the same round: drafts = block - 1, or
     // 0 when the runtime gate fell back to serial (a serial sample is
     // the "no spec" candidate a width chooser needs).
     const dflash_gen_before = self.generated_ids.items.len;
     self.dflash_round_width = 0;
-    self.dflash_unobserved = false;
+    // DFlash with `dflash_pol` never reads `round_cost`; when the model also has a resident
+    // MTP head, keep DFlash's distinct cost curve out of MTP's shared `round_cost` table.
+    self.dflash_unobserved = self.model_has_mtp and self.dflash_pol != null;
     const dflash_rounds_before: u64 = self.dflash_attempted + self.dflash_plain;
-    defer {
+    var ran_mtp_handoff = false;
+    defer if (!ran_mtp_handoff and !self.dflash_unobserved) {
         const ms = @as(f32, @floatFromInt(dflash_kv_watch.read())) / @as(f32, std.time.ns_per_ms);
         const emitted = self.generated_ids.items.len - dflash_gen_before;
         const post_warmup = dflash_rounds_before >= DFLASH_GATE_WARMUP;
         const wall = if (post_warmup) self.mtpRegimeWallMs(ms) else ms;
-        self.specObserveRound(self.dflash_round_width, wall, @floatFromInt(emitted), post_warmup and emitted > 0 and !self.dflash_unobserved, false);
-    }
+        self.specObserveRound(self.dflash_round_width, wall, @floatFromInt(emitted), post_warmup and emitted > 0, false);
+    };
     if (self.done) return null;
     std.debug.assert(self.dflash != null);
     std.debug.assert(self.dflash_ctx != null);
@@ -163,13 +172,60 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
     }
 
-    // The round policy: a plain tick runs on the serial pipeline; every other round starts from the drained state.
+    // The round policy: a plain tick runs on the serial pipeline (or via the resident MTP head
+    // on multi-round fallback stretches); every drafted round starts from the drained state.
+    const mtp_fallback = self.dflashMtpFallbackActive();
     var policy_draft = true;
+    var mtp_seed_round = false;
     if (self.dflash_pol) |*pol| {
         policy_draft = pol.drafting.shouldDraft();
-        if (!policy_draft and self.dflashCanPipeline()) return try self.dflashPlainPipelined(allocator);
-        pol.plain_watch = null;
-        if (self.has_pending_logits or self.has_pending_token) return try self.dflashLeavePipeline(allocator);
+        if (policy_draft and self.has_last_hidden and mtp_fallback) {
+            // Returning from an MTP fallback stretch to a DFlash probe: drain MTP state and drop
+            // `last_hidden` so normal DFlash runs with zero MTP capture overhead.
+            try self.dflashDrainMtpToDflash(allocator);
+            pol.acc = .{ .prior = DFLASH_LAZY_PRIOR };
+            pol.full_streak = 0;
+            pol.probe_m = 0;
+        }
+        // Only engage MTP on sustained fallback stretches (>= 8 rounds, leaving >= 7 rounds after
+        // decrement) so transient 1..4-round dips stay on plain serial without paying the 1-round
+        // seed + cold MTP warmup cost or poisoning `pol.mtp_wall` on winning DFlash requests.
+        const MTP_MIN_FALLBACK_REMAINING: u32 = 7;
+        if (!policy_draft and mtp_fallback and (pol.drafting.owed >= MTP_MIN_FALLBACK_REMAINING or (self.has_last_hidden and self.mtp_cache != null))) {
+            // Round 1 of a fallback stretch runs `dflashPlainRound` below with `capture_mtp = true`
+            // to seed `last_hidden` and an empty `mtp_cache`; remaining rounds serve via `nextMtp`.
+            if (self.has_last_hidden and self.mtp_cache != null) {
+                if (try self.checkStop()) return null;
+                const mtp_watch = io_util.Stopwatch.init(self.timer.io);
+                const res = try self.nextMtp(allocator);
+                if (res) |r| {
+                    const ms = @as(f32, @floatFromInt(mtp_watch.read())) / @as(f32, std.time.ns_per_ms);
+                    self.dflash_mtp_rounds += 1;
+                    self.dflash_mtp_stretch_rounds += 1;
+                    if (self.dflash_mtp_stretch_rounds > 2 and r.tokens.len > 0 and std.math.isFinite(ms) and ms > 0) {
+                        const tok_f: f32 = @floatFromInt(r.tokens.len);
+                        const clamped = if (pol.mtp_wall > 0) @min(ms, 2.0 * pol.mtp_wall) else ms;
+                        if (pol.mtp_tok <= 0) {
+                            pol.mtp_wall = clamped;
+                            pol.mtp_tok = tok_f;
+                        } else {
+                            pol.mtp_wall += 0.3 * (clamped - pol.mtp_wall);
+                            pol.mtp_tok += 0.3 * (tok_f - pol.mtp_tok);
+                        }
+                    }
+                }
+                // Skip DFlash's defer observer: `nextMtp` already observed this round into `round_cost`.
+                ran_mtp_handoff = true;
+                return res;
+            }
+            mtp_seed_round = true;
+            pol.plain_watch = null;
+            if (self.has_pending_logits or self.has_pending_token) return try self.dflashLeavePipeline(allocator);
+        } else {
+            if (!policy_draft and self.dflashCanPipeline()) return try self.dflashPlainPipelined(allocator);
+            pol.plain_watch = null;
+            if (self.has_pending_logits or self.has_pending_token) return try self.dflashLeavePipeline(allocator);
+        }
     } else if (self.has_pending_logits or self.has_pending_token) {
         return try self.dflashLeavePipeline(allocator);
     }
@@ -209,8 +265,10 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const hybrid_path = plugin_driver.positionsOf(self.xfm) == .hybrid;
     const anchor_pos: usize = if (moe_path or hybrid_path) self.ctx.moe_seq_offset.* else self.ctx.cache.step;
     const kv_step_snap = self.ctx.cache.step;
-    // A drafted round reads the whole context: whatever the plain rounds parked joins it first.
+    // A drafted round reads the whole context: whatever the plain/MTP rounds parked joins it first.
+    const had_pending = self.dflash_pending_rounds > 0;
     if (m_draft > 0) try self.dflashFlushPending(allocator);
+    if (had_pending) dflash_kv_watch = io_util.Stopwatch.init(self.timer.io);
     std.debug.assert(dctx.absLen() + self.dflash_pending_rows == anchor_pos);
 
     const tracing = dflashTraceEnabled();
@@ -235,7 +293,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // Prefix snapshots keep assistant K/V without the LiLiCorr anchor.
     // A plain round supplies a fresh committed row for the next draft.
     if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null))
-        return try self.dflashPlainRound(allocator, t1, serial, stochastic);
+        return try self.dflashPlainRound(allocator, t1, serial, stochastic, mtp_seed_round);
     if (self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
     // DFlash2 path selector: when the sidecar ships one, drafts come from
     // the pairwise-scored path trace instead of per-position argmax /
@@ -534,7 +592,12 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             self.dflash_round_width = m;
             if (m == 0) {
                 self.dflash_unobserved = true;
-                const plain = try self.dflashPlainRound(allocator, t1, serial, stochastic);
+                const plain_watch = io_util.Stopwatch.init(self.timer.io);
+                const plain = try self.dflashPlainRound(allocator, t1, serial, stochastic, false);
+                // Measure the plain 1-row step itself so `pol.plain` learns the real machine speed
+                // instead of staying stuck at the seeded prior while discarding every draft block.
+                const plain_ms = @as(f32, @floatFromInt(plain_watch.read())) / @as(f32, std.time.ns_per_ms);
+                pol.plain.sample(plain_ms);
                 self.dflashRecordDrafted(1, dflash_kv_watch.read());
                 return plain;
             }
@@ -1034,7 +1097,7 @@ pub const DFLASH_PENDING_MAX: u32 = 32;
 
 /// A plain DFlash round: t1 through the trunk alone, the verify forward at one row. Its captures
 /// are parked in `dflash_pending` and join the assistant context with the next drafted round's append.
-pub fn dflashPlainRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, serial: bool, stochastic: bool) !DrafterStepResult {
+pub fn dflashPlainRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, serial: bool, stochastic: bool, capture_mtp: bool) !DrafterStepResult {
     const xfm = self.xfm;
     const s = xfm.s;
     const model = self.dflash.?;
@@ -1052,7 +1115,22 @@ pub fn dflashPlainRound(self: *Generator, allocator: std.mem.Allocator, t1: u32,
     var cl = transformer_mod.CaptureLayers{ .ids = model.config.captureIds(), .out = caps };
     self.ctx.capture_layers = &cl;
     self.ctx.capture_ssm_seq = false; // one row never rolls back
-    const forward = xfm.forwardWith(&self.ctx, t1_arr);
+    var plain_streams: mlx.mlx_array = .{ .ctx = null };
+    defer if (plain_streams.ctx != null) {
+        _ = mlx.mlx_array_free(plain_streams);
+    };
+    var plain_last: mlx.mlx_array = .{ .ctx = null };
+    defer if (plain_last.ctx != null) {
+        _ = mlx.mlx_array_free(plain_last);
+    };
+    if (capture_mtp) {
+        plain_streams = mlx.mlx_array_new();
+        plain_last = mlx.mlx_array_new();
+    }
+    const forward = if (capture_mtp)
+        xfm.forwardWithCaptureAll(&self.ctx, t1_arr, &plain_last, &plain_streams)
+    else
+        xfm.forwardWith(&self.ctx, t1_arr);
     self.ctx.capture_layers = null;
     const logits = try forward;
     defer _ = mlx.mlx_array_free(logits);
@@ -1062,6 +1140,7 @@ pub fn dflashPlainRound(self: *Generator, allocator: std.mem.Allocator, t1: u32,
     const eval_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(eval_vec);
     for (caps) |c| _ = mlx.mlx_vector_array_append_value(eval_vec, c);
+    if (plain_streams.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, plain_streams);
     var picked: CommittedArgmax = .{};
     defer picked.deinit();
     const next_pending: u32 = blk: {
@@ -1080,6 +1159,35 @@ pub fn dflashPlainRound(self: *Generator, allocator: std.mem.Allocator, t1: u32,
     if (serial) self.sampling.draw = self.generated_ids.items.len + 2;
 
     try self.dflashPark(allocator, caps, 1);
+    if (capture_mtp and plain_streams.ctx != null) {
+        // Seed `last_hidden` and an empty lazy `mtp_cache` anchored at `anchor_pos` (zero prefill cost).
+        const moe_p = plugin_driver.positionsOf(xfm) == .gdn;
+        const hyb_p = plugin_driver.positionsOf(xfm) == .hybrid;
+        const anchor_pos: usize = (if (moe_p or hyb_p) self.ctx.moe_seq_offset.* else self.ctx.cache.step) - 1;
+        if (self.has_last_hidden) _ = mlx.mlx_array_free(self.last_hidden);
+        self.last_hidden = plain_streams;
+        plain_streams = .{ .ctx = null };
+        self.has_last_hidden = true;
+        if (self.mtp_hist_stash) |*st| {
+            st.deinit();
+            self.mtp_hist_stash = null;
+        }
+        if (self.mtp_pre_draft) |*pd| {
+            pd.deinit(allocator);
+            self.mtp_pre_draft = null;
+        }
+        if (self.mtp_cache) |*mc| {
+            try mc.truncate(0, s);
+        } else {
+            self.mtp_cache = try self.mtp.?.makeCache(allocator);
+        }
+        self.mtp_position_base = anchor_pos;
+        self.dflash_mtp_stretch_rounds = 0;
+        // Never charge the preceding DFlash / plain-seed rounds to the first MTP round's cost.
+        self.mtp_regime_clock = null;
+        self.spec_round_prev_width = null;
+        self.spec_round_prev_width2 = null;
+    }
 
     const tokens = try allocator.alloc(u32, 1);
     errdefer allocator.free(tokens);
@@ -1215,11 +1323,57 @@ pub fn dflashSettle(self: *Generator, allocator: std.mem.Allocator, covers: usiz
     if (dctx.absLen() > covers and covers >= dctx.base_pos) try dctx.cache.truncate(covers - dctx.base_pos, self.xfm.s);
 }
 
-/// Tell the drafting backoff what a drafted round bought: the plain rounds its tokens would have cost, and what it took.
+pub fn dflashMtpFallbackActive(self: *const Generator) bool {
+    return self.dflash_pol != null and self.mtp != null and self.dflash != null and
+        self.dflash.?.lilicorr == null and self.dflash.?.markov == null and
+        mtp_mod.mtpCtxWithinLimit(generate_mod.max_mtp_ctx, self.mtpKvLen());
+}
+
+/// Transition cleanly from an MTP fallback stretch back to DFlash: discard any speculative
+/// pre-draft and pending MTP history stash, and drop `last_hidden` so normal DFlash runs with
+/// zero MTP capture overhead.
+pub fn dflashDrainMtpToDflash(self: *Generator, allocator: std.mem.Allocator) !void {
+    const s = self.xfm.s;
+    if (self.mtp_pre_draft) |*pd| {
+        const off0 = pd.off0;
+        pd.deinit(allocator);
+        self.mtp_pre_draft = null;
+        if (self.mtp_cache) |*mc| {
+            if (mc.step() > off0) try mc.truncate(off0, s);
+        }
+    }
+    if (self.mtp_hist_stash) |*st| {
+        const off0 = st.off0;
+        st.deinit();
+        self.mtp_hist_stash = null;
+        if (self.mtp_cache) |*mc| {
+            if (mc.step() > off0) try mc.truncate(off0, s);
+        }
+    }
+    if (self.has_last_hidden) {
+        _ = mlx.mlx_array_free(self.last_hidden);
+        self.last_hidden = .{ .ctx = null };
+        self.has_last_hidden = false;
+    }
+    self.mtp_regime_clock = null;
+    self.spec_round_prev_width = null;
+    self.spec_round_prev_width2 = null;
+}
+
+/// Tell the drafting backoff what a drafted round bought: the fallback rounds its tokens would
+/// have cost, and what it took.
 pub fn dflashRecordDrafted(self: *Generator, tokens: usize, wall_ns: u64) void {
     const pol = if (self.dflash_pol) |*p| p else return;
     const wall_ms = @as(f32, @floatFromInt(wall_ns)) / @as(f32, std.time.ns_per_ms);
-    pol.drafting.record(@as(f32, @floatFromInt(tokens)) * self.dflashPlainMs(), wall_ms);
+    const tok: f32 = @floatFromInt(tokens);
+    // Use the exact same plain-round exit as `origin/main` so DFlash never yields while it is
+    // beating plain serial decode. Once an MTP fallback stretch has run on this request, compare
+    // DFlash probes against MTP's measured ratio-of-EMAs `ms/tok`.
+    const ref_ms: f32 = if (self.dflashMtpFallbackActive() and pol.mtp_tok > 0)
+        pol.mtp_wall / pol.mtp_tok
+    else
+        self.dflashPlainMs();
+    pol.drafting.record(tok * ref_ms, wall_ms);
 }
 
 /// ms of a plain round for this request (policy rounds only).
@@ -1899,3 +2053,152 @@ test "dflash: pre-append plus truncate rollback leaves assistant cache bit-ident
     const bp = mlx.mlx_array_data_float32(b32).?[0..n_el];
     for (ap, bp) |av, bv| try testing.expectEqual(bv, av);
 }
+
+fn writeTinyMtpForTrunk(io: std.Io, dir: std.Io.Dir, dir_path: []const u8, s: mlx.mlx_stream) !void {
+    _ = io;
+    _ = dir;
+    const TF = dflash_mod.TinyFix;
+    const map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    const q_out = TF.N_HEADS * TF.HEAD_DIM;
+    const kv_out = TF.N_KV * TF.HEAD_DIM;
+    try TF.putW(map, "mtp.fc.weight", TF.HIDDEN, 2 * TF.HIDDEN, 101, s);
+    try TF.putNorm(map, "mtp.pre_fc_norm_embedding.weight", TF.HIDDEN, s);
+    try TF.putNorm(map, "mtp.pre_fc_norm_hidden.weight", TF.HIDDEN, s);
+    try TF.putNorm(map, "mtp.norm.weight", TF.HIDDEN, s);
+    try TF.putNorm(map, "mtp.layers.0.input_layernorm.weight", TF.HIDDEN, s);
+    try TF.putNorm(map, "mtp.layers.0.post_attention_layernorm.weight", TF.HIDDEN, s);
+    try TF.putNorm(map, "mtp.layers.0.self_attn.q_norm.weight", TF.HEAD_DIM, s);
+    try TF.putNorm(map, "mtp.layers.0.self_attn.k_norm.weight", TF.HEAD_DIM, s);
+    try TF.putW(map, "mtp.layers.0.self_attn.q_proj.weight", 2 * q_out, TF.HIDDEN, 102, s);
+    try TF.putW(map, "mtp.layers.0.self_attn.k_proj.weight", kv_out, TF.HIDDEN, 103, s);
+    try TF.putW(map, "mtp.layers.0.self_attn.v_proj.weight", kv_out, TF.HIDDEN, 104, s);
+    try TF.putW(map, "mtp.layers.0.self_attn.o_proj.weight", TF.HIDDEN, q_out, 105, s);
+    try TF.putW(map, "mtp.layers.0.mlp.gate_proj.weight", TF.INTER, TF.HIDDEN, 106, s);
+    try TF.putW(map, "mtp.layers.0.mlp.up_proj.weight", TF.INTER, TF.HIDDEN, 107, s);
+    try TF.putW(map, "mtp.layers.0.mlp.down_proj.weight", TF.HIDDEN, TF.INTER, 108, s);
+    const path = try std.fs.path.joinZ(testing.allocator, &.{ dir_path, "model-mtp.safetensors" });
+    defer testing.allocator.free(path);
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    try mlx.check(mlx.mlx_save_safetensors(path.ptr, map, meta));
+}
+
+test "dflash: lazy MTP fallback inside DFlashPol preserves both cache cursors and serial greedy output" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp_trunk = testing.tmpDir(.{});
+    defer tmp_trunk.cleanup();
+    var trunk_buf: [512]u8 = undefined;
+    const trunk_path = trunk_buf[0..try tmp_trunk.dir.realPath(io, &trunk_buf)];
+    try dflash_mod.TinyFix.writeTrunk(io, tmp_trunk.dir, trunk_path, s);
+
+    var tmp_asst = testing.tmpDir(.{});
+    defer tmp_asst.cleanup();
+    var asst_buf: [512]u8 = undefined;
+    const asst_path = asst_buf[0..try tmp_asst.dir.realPath(io, &asst_buf)];
+    try dflash_mod.TinyFix.writeAssistant(io, tmp_asst.dir, asst_path, s);
+
+    var tmp_mtp = testing.tmpDir(.{});
+    defer tmp_mtp.cleanup();
+    var mtp_buf: [512]u8 = undefined;
+    const mtp_path = mtp_buf[0..try tmp_mtp.dir.realPath(io, &mtp_buf)];
+    try writeTinyMtpForTrunk(io, tmp_mtp.dir, mtp_path, s);
+
+    var config = try model_mod.parseConfig(io, allocator, trunk_path);
+    defer config.deinit(allocator);
+
+    var tok_dummy: Tokenizer = undefined;
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22 };
+    const greedy = SamplingParams{ .temperature = 0.0 };
+    const want: usize = 16;
+
+    // Serial greedy baseline (each `load` owns and frees its stream handle on `deinit`).
+    var serial: [want]u32 = undefined;
+    {
+        var xfm = try plugin_driver.load(io, allocator, &config, trunk_path, mlx.gpuStream());
+        defer xfm.deinit();
+        var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, @intCast(want), greedy, &.{}, .{
+            .skip_lazy_preforward = true,
+        });
+        defer gen.deinit(allocator);
+        var n: usize = 0;
+        while (n < want) : (n += 1) serial[n] = (try gen.next(allocator)).?;
+    }
+
+    // Co-resident DFlash + lazy MTP fallback: zero MTP prefill (mtp_cache == null at init),
+    // DFlash rounds -> Drafting exit (1 plain seed + MTP rounds) -> Drafting probe back to DFlash.
+    var xfm = try plugin_driver.load(io, allocator, &config, trunk_path, mlx.gpuStream());
+    defer xfm.deinit();
+    var dm = try dflash_mod.loadDflash(io, allocator, mlx.gpuStream(), asst_path);
+    defer dm.deinit();
+    try dm.bind(&xfm);
+    var mm = try mtp_mod.loadMtp(io, allocator, mlx.gpuStream(), mtp_path);
+    defer mm.deinit();
+    xfm.config.attn_output_gate = true;
+    try mm.bind(&xfm);
+    xfm.config.attn_output_gate = false;
+
+    var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, @intCast(want), greedy, &.{}, .{
+        .dflash_enabled = true,
+        .dflash = &dm,
+        .dflash_policy = true,
+        .dflash_min_accepted_per_round = 0,
+        .mtp_enabled = false,
+        .mtp = .{ .qwen = &mm },
+    });
+    defer gen.deinit(allocator);
+    // Zero-overhead prefill invariant: no MTP cache or last_hidden created until fallback triggers.
+    try testing.expect(gen.mtp_cache == null);
+    try testing.expect(!gen.has_last_hidden);
+
+    var got: [want]u32 = undefined;
+    var emitted: usize = 0;
+    var round: usize = 0;
+    while (emitted < want) : (round += 1) {
+        const pol = &gen.dflash_pol.?;
+        // Script transitions via Drafting.owed: round 0..1 DFlash -> round 2 plain seed ->
+        // round 3..4 MTP -> round 5+ DFlash probe.
+        if (round == 0 or round == 1) {
+            pol.drafting.owed = 0;
+        } else if (round == 2) {
+            pol.drafting.owed = 8; // >= 8 rounds arms MTP: 1 plain seed + 2 MTP rounds before probe at round 5
+        } else if (round >= 5) {
+            pol.drafting.owed = 0;
+        }
+        const res = (try gen.nextDflash(allocator)) orelse break;
+        defer allocator.free(res.tokens);
+        for (res.tokens) |t| {
+            got[emitted] = t;
+            emitted += 1;
+        }
+        const trunk_pos = gen.ctx.cache.step;
+        if (emitted < want) {
+            try testing.expectEqual(prompt.len + emitted, trunk_pos);
+            try testing.expectEqual(trunk_pos, gen.dflashContextLen());
+            if (round <= 1) {
+                // Normal DFlash rounds incur zero MTP capture overhead.
+                try testing.expect(gen.mtp_cache == null and !gen.has_last_hidden);
+            } else if (round == 2) {
+                // Plain seed initialized lazy empty mtp_cache anchored at trunk_pos - 1.
+                try testing.expect(gen.mtp_cache != null and gen.has_last_hidden);
+                try testing.expectEqual(trunk_pos - 1, gen.mtp_position_base + gen.mtpCommittedHistoryLen());
+            } else if (round == 3 or round == 4) {
+                // MTP rounds keep both cursors aligned and preserve spec_round_prev_width.
+                const mtp_stash_n: usize = if (gen.mtp_hist_stash) |st| st.n else 0;
+                try testing.expectEqual(trunk_pos - 1, gen.mtp_position_base + gen.mtpCommittedHistoryLen() + mtp_stash_n);
+                try testing.expect(gen.spec_round_prev_width != null and gen.spec_round_prev_width.? > 0);
+            } else if (round == 5) {
+                // Returning to DFlash dropped last_hidden so DFlash resumes with zero MTP overhead.
+                try testing.expect(!gen.has_last_hidden);
+            }
+        }
+    }
+    try testing.expectEqual(want, emitted);
+    try testing.expect(gen.dflash_attempted >= 3 and gen.dflash_plain >= 1 and gen.dflash_mtp_rounds >= 2);
+    try testing.expectEqualSlices(u32, &serial, &got);
+}
+

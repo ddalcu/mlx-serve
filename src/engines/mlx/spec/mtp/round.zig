@@ -79,6 +79,9 @@ pub const MtpRoundState = struct {
     verify_logits: mlx.mlx_array = .{ .ctx = null },
     new_hidden: mlx.mlx_array = .{ .ctx = null },
     verify_hidden_all: mlx.mlx_array = .{ .ctx = null },
+    /// Standby DFlash layer captures riding a solo MTP verify during DFlash <-> MTP handoff.
+    dflash_caps: [16]mlx.mlx_array = @splat(.{ .ctx = null }),
+    dflash_caps_len: u8 = 0,
     /// The group's joined `[1, Σ(1+m_i), V]` verify block, held by the FIRST
     /// row's state; the accept side filters it once for every sampled row.
     group_logits: mlx.mlx_array = .{ .ctx = null },
@@ -100,6 +103,9 @@ pub const MtpRoundState = struct {
         self.releasePreparedAccept();
         if (self.new_hidden.ctx != null) _ = mlx.mlx_array_free(self.new_hidden);
         if (self.verify_hidden_all.ctx != null) _ = mlx.mlx_array_free(self.verify_hidden_all);
+        for (self.dflash_caps[0..self.dflash_caps_len]) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
         if (self.verify_ctx) |ctx| {
             if (ctx.ssm_entries) |entries| for (entries) |*entry| transformer_mod.ssmFreeSpecCapture(entry);
         }
@@ -494,6 +500,19 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     defer self.ctx.pipeline_build = 0;
     self.ctx.spec_verify = true;
     defer self.ctx.spec_verify = false;
+    // Standby DFlash tap capture: reuses the trunk forward's pre-computed layer mixes so
+    // an MTP stretch can probe back to DFlash without missing context rows.
+    var dfl_cl: transformer_mod.CaptureLayers = undefined;
+    if (self.dflash != null and self.dflash_ctx != null) {
+        const cap_ids = self.dflash.?.config.captureIds();
+        if (cap_ids.len <= st.dflash_caps.len) {
+            st.dflash_caps_len = @intCast(cap_ids.len);
+            for (st.dflash_caps[0..cap_ids.len]) |*a| a.* = mlx.mlx_array_new();
+            dfl_cl = .{ .ids = cap_ids, .out = st.dflash_caps[0..cap_ids.len] };
+            self.ctx.capture_layers = &dfl_cl;
+        }
+    }
+    defer self.ctx.capture_layers = null;
     const verify_logits = xfm.forwardWithCaptureAll(&self.ctx, st.verify_input, &new_hidden, &verify_hidden_all) catch |e| {
         self.ctx.ple_defer = false;
         self.ctx.capture_ssm_seq = false;
@@ -503,6 +522,7 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     errdefer _ = mlx.mlx_array_free(verify_logits);
     self.ctx.ple_defer = false;
     self.ctx.capture_ssm_seq = false;
+    self.ctx.capture_layers = null;
     xfm.verifyLaps().ple_sync_ns = 0;
     if (tracing) {
         const build_ns = st.ph.read();

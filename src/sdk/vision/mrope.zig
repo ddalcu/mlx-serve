@@ -74,6 +74,72 @@ pub fn interleavedSelector(sel: []u8, mrope_section: [3]u32) void {
     }
 }
 
+/// Lanes per vector row write and token scan.
+const LANES = 16;
+const lane_offsets: @Vector(LANES, i32) = std.simd.iota(i32, LANES);
+
+/// Append `n` ids `base + 0 .. base + n` to `row`: reserved once, then written 16 lanes at a time.
+fn pushRun(a: std.mem.Allocator, row: *std.ArrayList(i32), base: i32, n: usize) !void {
+    if (n == 0) return;
+    try row.ensureUnusedCapacity(a, n);
+    const dst = row.unusedCapacitySlice();
+    const bv: @Vector(LANES, i32) = @splat(base);
+    var i: usize = 0;
+    while (i + LANES <= n) : (i += LANES) {
+        const off: @Vector(LANES, i32) = @splat(@as(i32, @intCast(i)));
+        dst[i..][0..LANES].* = bv + off + lane_offsets;
+    }
+    while (i < n) : (i += 1) dst[i] = base + @as(i32, @intCast(i));
+    row.items.len += n;
+}
+
+/// Append `n` copies of `value` to `row`.
+fn pushSplat(a: std.mem.Allocator, row: *std.ArrayList(i32), value: i32, n: usize) !void {
+    if (n == 0) return;
+    try row.ensureUnusedCapacity(a, n);
+    const dst = row.unusedCapacitySlice();
+    const sv: @Vector(LANES, i32) = @splat(value);
+    var i: usize = 0;
+    while (i + LANES <= n) : (i += LANES) dst[i..][0..LANES].* = sv;
+    while (i < n) : (i += 1) dst[i] = value;
+    row.items.len += n;
+}
+
+/// Append `reps` copies of the run `base + 0 .. base + len` to `row`.
+fn pushRunRepeated(a: std.mem.Allocator, row: *std.ArrayList(i32), base: i32, len: usize, reps: usize) !void {
+    if (len == 0 or reps == 0) return;
+    const total = std.math.mul(usize, len, reps) catch return error.OutOfMemory;
+    try row.ensureUnusedCapacity(a, total);
+    const dst = row.unusedCapacitySlice();
+    const bv: @Vector(LANES, i32) = @splat(base);
+    var r: usize = 0;
+    while (r < reps) : (r += 1) {
+        const at = r * len;
+        var i: usize = 0;
+        while (i + LANES <= len) : (i += LANES) {
+            const off: @Vector(LANES, i32) = @splat(@as(i32, @intCast(i)));
+            dst[at + i ..][0..LANES].* = bv + off + lane_offsets;
+        }
+        while (i < len) : (i += 1) dst[at + i] = base + @as(i32, @intCast(i));
+    }
+    row.items.len += total;
+}
+
+fn indexOfToken(tokens: []const u32, start: usize, target: u32) ?usize {
+    if (start >= tokens.len) return null;
+    const V = @Vector(LANES, u32);
+    const tv: V = @splat(target);
+    var i = start;
+    while (i + LANES <= tokens.len) : (i += LANES) {
+        const v: V = tokens[i..][0..LANES].*;
+        if (std.simd.firstTrue(v == tv)) |lane| return i + lane;
+    }
+    while (i < tokens.len) : (i += 1) {
+        if (tokens[i] == target) return i;
+    }
+    return null;
+}
+
 /// Faithful single-sequence, full-attention-mask port of `get_rope_index` for
 /// IMAGE and VIDEO inputs. `tokens` is the POST-EXPANSION id sequence (each
 /// image/video's pad run already expanded to its merged-grid token count).
@@ -97,6 +163,7 @@ pub fn getRopeIndex(
     const seq = tokens.len;
     var rows: [3]std.ArrayList(i32) = .{ .empty, .empty, .empty };
     errdefer for (&rows) |*r| r.deinit(allocator);
+    inline for (0..3) |axis| try rows[axis].ensureTotalCapacity(allocator, seq);
 
     // Running max position across all emitted segments. Because each new segment
     // starts at (previous max + 1) and only increases, this equals the reference's
@@ -110,25 +177,14 @@ pub fn getRopeIndex(
     // modality's pad token.
     var image_nums: usize = 0;
     var video_nums: usize = 0;
-    {
+    if (seq >= 2) {
         var i: usize = 0;
-        while (i + 1 < seq) : (i += 1) {
-            if (tokens[i] == vision_start_token_id) {
-                if (tokens[i + 1] == image_token_id) image_nums += 1;
-                if (tokens[i + 1] == video_token_id) video_nums += 1;
-            }
+        while (indexOfToken(tokens[0 .. seq - 1], i, vision_start_token_id)) |hit| {
+            if (tokens[hit + 1] == image_token_id) image_nums += 1;
+            if (tokens[hit + 1] == video_token_id) video_nums += 1;
+            i = hit + 1;
         }
     }
-
-    const appendText = struct {
-        fn f(rs: *[3]std.ArrayList(i32), a: std.mem.Allocator, st_idx: i32, text_len: usize) !void {
-            var k: usize = 0;
-            while (k < text_len) : (k += 1) {
-                const p = st_idx + @as(i32, @intCast(k));
-                inline for (0..3) |axis| try rs[axis].append(a, p);
-            }
-        }
-    }.f;
 
     var remain_images = image_nums;
     var remain_videos = video_nums;
@@ -137,18 +193,8 @@ pub fn getRopeIndex(
         // First occurrence at/after st of each remaining modality's pad token;
         // a modality with nothing left (or nothing found) sentinels past `seq`
         // so it is never picked by the `<` comparison below.
-        var ed_image: usize = seq + 1;
-        if (remain_images > 0) {
-            var k = st;
-            while (k < seq and tokens[k] != image_token_id) : (k += 1) {}
-            if (k < seq) ed_image = k;
-        }
-        var ed_video: usize = seq + 1;
-        if (remain_videos > 0) {
-            var k = st;
-            while (k < seq and tokens[k] != video_token_id) : (k += 1) {}
-            if (k < seq) ed_video = k;
-        }
+        const ed_image: usize = if (remain_images > 0) (indexOfToken(tokens, st, image_token_id) orelse seq + 1) else seq + 1;
+        const ed_video: usize = if (remain_videos > 0) (indexOfToken(tokens, st, video_token_id) orelse seq + 1) else seq + 1;
         const use_image = ed_image < ed_video;
         const ed = if (use_image) ed_image else ed_video;
         if (ed > seq) return error.MalformedVisionSequence;
@@ -173,23 +219,21 @@ pub fn getRopeIndex(
 
         const text_len = ed - st;
         const st_idx: i32 = last_max + 1;
-        try appendText(&rows, allocator, st_idx, text_len);
+        inline for (0..3) |axis| try pushRun(allocator, &rows[axis], st_idx, text_len);
         if (text_len > 0) last_max = st_idx + @as(i32, @intCast(text_len)) - 1;
 
         // Vision block: t = base+frame, h = base+row, w = base+col.
         const base: i32 = @as(i32, @intCast(text_len)) + st_idx;
+        const cells = llm_h * llm_w;
         var ti: usize = 0;
         while (ti < llm_t) : (ti += 1) {
+            try pushSplat(allocator, &rows[0], base + @as(i32, @intCast(ti)), cells);
             var hi: usize = 0;
             while (hi < llm_h) : (hi += 1) {
-                var wi: usize = 0;
-                while (wi < llm_w) : (wi += 1) {
-                    try rows[0].append(allocator, base + @as(i32, @intCast(ti)));
-                    try rows[1].append(allocator, base + @as(i32, @intCast(hi)));
-                    try rows[2].append(allocator, base + @as(i32, @intCast(wi)));
-                }
+                try pushSplat(allocator, &rows[1], base + @as(i32, @intCast(hi)), llm_w);
             }
         }
+        try pushRunRepeated(allocator, &rows[2], base, llm_w, llm_t * llm_h);
         const span = @max(@max(llm_t, llm_h), llm_w);
         const img_max = base + @as(i32, @intCast(span)) - 1;
         if (img_max > last_max) last_max = img_max;
@@ -201,7 +245,7 @@ pub fn getRopeIndex(
     if (st < seq) {
         const st_idx: i32 = last_max + 1;
         const text_len = seq - st;
-        try appendText(&rows, allocator, st_idx, text_len);
+        inline for (0..3) |axis| try pushRun(allocator, &rows[axis], st_idx, text_len);
         last_max = st_idx + @as(i32, @intCast(text_len)) - 1;
     }
 
@@ -859,4 +903,55 @@ test "qwen4 yarn parity vs HF and vLLM (QWEN4_YARN_FIXTURES)" {
     std.debug.print("[qwen4-yarn] {d} freqs + {d} position rows (through {d}) match HF/vLLM\n", .{
         got.len, rows_seen, fx.get("extended_max_position_embeddings").?.integer,
     });
+}
+
+test "mrope vectorized row writers and getRopeIndex match scalar across 16-lane boundaries" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 65 }) |n| {
+        var run = std.ArrayList(i32).empty;
+        defer run.deinit(a);
+        var splat = std.ArrayList(i32).empty;
+        defer splat.deinit(a);
+        var rep = std.ArrayList(i32).empty;
+        defer rep.deinit(a);
+        try pushRun(a, &run, 5, n);
+        try pushSplat(a, &splat, -7, n);
+        try pushRunRepeated(a, &rep, 11, n, 3);
+        try std.testing.expectEqual(n, run.items.len);
+        try std.testing.expectEqual(n, splat.items.len);
+        try std.testing.expectEqual(n * 3, rep.items.len);
+        for (0..n) |k| {
+            try std.testing.expectEqual(@as(i32, 5 + @as(i32, @intCast(k))), run.items[k]);
+            try std.testing.expectEqual(@as(i32, -7), splat.items[k]);
+            try std.testing.expectEqual(@as(i32, 11 + @as(i32, @intCast(k))), rep.items[2 * n + k]);
+        }
+    }
+
+    const IMG = 248056;
+    const VID = 248057;
+    const VS = 248053;
+    for ([_]usize{ 0, 15, 16, 17, 33 }) |text_len| {
+        const grid = ImageGrid{ .t = 2, .h = 16, .w = 32 };
+        const cells: usize = 2 * 8 * 16;
+        const tokens = try a.alloc(u32, text_len + 1 + cells + 1);
+        defer a.free(tokens);
+        @memset(tokens[0..text_len], 7);
+        tokens[text_len] = VS;
+        @memset(tokens[text_len + 1 ..][0..cells], IMG);
+        tokens[text_len + 1 + cells] = 9;
+
+        var ri = try getRopeIndex(a, tokens, &.{grid}, &.{}, IMG, VID, VS, 2);
+        defer ri.deinit();
+        const base: i32 = @intCast(text_len + 1);
+        for (0..text_len + 1) |i| {
+            inline for (0..3) |axis| try std.testing.expectEqual(@as(i32, @intCast(i)), ri.pos[axis][i]);
+        }
+        for (0..2) |ti| for (0..8) |hi| for (0..16) |wi| {
+            const idx = text_len + 1 + (ti * 8 + hi) * 16 + wi;
+            try std.testing.expectEqual(base + @as(i32, @intCast(ti)), ri.pos[0][idx]);
+            try std.testing.expectEqual(base + @as(i32, @intCast(hi)), ri.pos[1][idx]);
+            try std.testing.expectEqual(base + @as(i32, @intCast(wi)), ri.pos[2][idx]);
+        };
+        inline for (0..3) |axis| try std.testing.expectEqual(base + 16, ri.pos[axis][tokens.len - 1]);
+    }
 }

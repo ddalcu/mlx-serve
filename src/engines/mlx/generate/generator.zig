@@ -251,6 +251,10 @@ pub const Generator = struct {
     dflash_pending_rounds: u32 = 0,
     /// Positions those parked captures cover (a forced commit parks several rows at once).
     dflash_pending_rows: u32 = 0,
+    /// Rounds served by the resident MTP head during a DFlash request (`[spec-stats]`).
+    dflash_mtp_rounds: u64 = 0,
+    /// Rounds elapsed in the current MTP fallback stretch (lets MTP's depth planner settle before sampling).
+    dflash_mtp_stretch_rounds: u32 = 0,
     /// Tree rounds that verified a context copy: consecutive ones that kept
     /// none of it, and rounds left without copies after four of those.
     dflash_copy_misses: u8 = 0,
@@ -797,6 +801,8 @@ pub const Generator = struct {
     pub const dflashContextLen = @import("../spec/dflash.zig").dflashContextLen;
     pub const dflashSettle = @import("../spec/dflash.zig").dflashSettle;
     pub const dflashRecordDrafted = @import("../spec/dflash.zig").dflashRecordDrafted;
+    pub const dflashMtpFallbackActive = @import("../spec/dflash.zig").dflashMtpFallbackActive;
+    pub const dflashDrainMtpToDflash = @import("../spec/dflash.zig").dflashDrainMtpToDflash;
     pub const dflashPlainMs = @import("../spec/dflash.zig").dflashPlainMs;
     pub const dflashRowsFor = @import("../spec/dflash.zig").dflashRowsFor;
     pub const dflashPolicyRows = @import("../spec/dflash.zig").dflashPolicyRows;
@@ -834,12 +840,14 @@ pub const Generator = struct {
     pub const mtpLookupChain = @import("../spec/mtp/chain.zig").mtpLookupChain;
     pub const MtpLazyVerdict = @import("../spec/mtp/chain.zig").MtpLazyVerdict;
     pub const mtpLazyVerdict = @import("../spec/mtp/chain.zig").mtpLazyVerdict;
+    pub const mtpLazyVerdictStochastic = @import("../spec/mtp/chain.zig").mtpLazyVerdictStochastic;
     const concatIds = @import("../spec/mtp/chain.zig").concatIds;
     pub const LazyGate = @import("../spec/mtp/chain.zig").LazyGate;
     pub const mtpLazyPredraftAllowedFor = @import("../spec/mtp/chain.zig").mtpLazyPredraftAllowedFor;
     const mtpLazyPredraftEnabled = @import("../spec/mtp/chain.zig").mtpLazyPredraftEnabled;
     pub const mtpLazyGate = @import("../spec/mtp/chain.zig").mtpLazyGate;
     pub const mtpLazyPreDraft = @import("../spec/mtp/chain.zig").mtpLazyPreDraft;
+    pub const mtpLazyPreDraftStochastic = @import("../spec/mtp/chain.zig").mtpLazyPreDraftStochastic;
     pub const mtpLazyKeeps = @import("../spec/mtp/chain.zig").mtpLazyKeeps;
     pub const mtpPreDraftResolve = @import("../spec/mtp/chain.zig").mtpPreDraftResolve;
     const mtpPaddedHeadEnabled = @import("../spec/mtp/chain.zig").mtpPaddedHeadEnabled;

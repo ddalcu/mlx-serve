@@ -71,19 +71,118 @@ pub fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8, composi
     return fromRgba(allocator, decoded[0 .. @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4], @intCast(w), @intCast(h), composite_alpha);
 }
 
+const media_lanes = 16;
+
+/// Exact u16 `/ 255` by shift-add for `x` in `[0, 65025]`, covering the
+/// composite numerator `a * c + (255 - a) * 255 <= 255 * 255`.
+inline fn div255(x: u16) u16 {
+    return (x + 1 + (x >> 8)) >> 8;
+}
+
+inline fn div255v(x: @Vector(media_lanes, u16)) @Vector(media_lanes, u16) {
+    const one: @Vector(media_lanes, u16) = @splat(1);
+    const eight: @Vector(media_lanes, u4) = @splat(8);
+    return (x + one + (x >> eight)) >> eight;
+}
+
+// Deinterleave masks over one 64-byte block of 16 RGBA pixels.
+const rgba_r: [media_lanes]i32 = .{ 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60 };
+const rgba_g: [media_lanes]i32 = .{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61 };
+const rgba_b: [media_lanes]i32 = .{ 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62 };
+const rgba_a: [media_lanes]i32 = .{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63 };
+
+const rgba_rg: [2 * media_lanes]i32 = blk: {
+    var m: [2 * media_lanes]i32 = undefined;
+    for (0..media_lanes) |i| {
+        m[2 * i] = @intCast(i);
+        m[2 * i + 1] = ~@as(i32, @intCast(i));
+    }
+    break :blk m;
+};
+
+const rgba_out: [3 * media_lanes]i32 = blk: {
+    var m: [3 * media_lanes]i32 = undefined;
+    for (0..media_lanes) |i| {
+        m[3 * i] = @intCast(2 * i);
+        m[3 * i + 1] = @intCast(2 * i + 1);
+        m[3 * i + 2] = ~@as(i32, @intCast(i));
+    }
+    break :blk m;
+};
+
+const rgba_drop_a: [3 * media_lanes]i32 = blk: {
+    var m: [3 * media_lanes]i32 = undefined;
+    for (0..media_lanes) |i| {
+        m[3 * i] = @intCast(4 * i);
+        m[3 * i + 1] = @intCast(4 * i + 1);
+        m[3 * i + 2] = @intCast(4 * i + 2);
+    }
+    break :blk m;
+};
+
+/// Convert `total_px` RGBA8 pixels into packed RGB8 (composited onto white when
+/// `composite_alpha` is true, or alpha-dropped otherwise) and return whether
+/// every pixel had alpha == 255.
+fn rgbaToRgb(rgb: []u8, rgba: []const u8, total_px: usize, composite_alpha: bool) bool {
+    const V16u8 = @Vector(media_lanes, u8);
+    const V16u16 = @Vector(media_lanes, u16);
+    const V32u8 = @Vector(2 * media_lanes, u8);
+    const V48u8 = @Vector(3 * media_lanes, u8);
+    var alpha_and: V16u8 = @splat(255);
+    var i: usize = 0;
+    if (composite_alpha) {
+        const c255: V16u16 = @splat(255);
+        while (i + media_lanes <= total_px) : (i += media_lanes) {
+            const block: @Vector(4 * media_lanes, u8) = rgba[i * 4 ..][0 .. 4 * media_lanes].*;
+            const r: V16u16 = @shuffle(u8, block, undefined, rgba_r);
+            const g: V16u16 = @shuffle(u8, block, undefined, rgba_g);
+            const b: V16u16 = @shuffle(u8, block, undefined, rgba_b);
+            const a_u8: V16u8 = @shuffle(u8, block, undefined, rgba_a);
+            alpha_and &= a_u8;
+            const a: V16u16 = a_u8;
+            const white = (c255 - a) * c255;
+            const ro: V16u8 = @intCast(div255v(a * r + white));
+            const go: V16u8 = @intCast(div255v(a * g + white));
+            const bo: V16u8 = @intCast(div255v(a * b + white));
+            const rg: V32u8 = @shuffle(u8, ro, go, rgba_rg);
+            const out: V48u8 = @shuffle(u8, rg, bo, rgba_out);
+            rgb[i * 3 ..][0 .. 3 * media_lanes].* = out;
+        }
+        var opaque_all = @reduce(.And, alpha_and) == 255;
+        while (i < total_px) : (i += 1) {
+            const a_byte = rgba[i * 4 + 3];
+            opaque_all = opaque_all and a_byte == 255;
+            const a: u16 = a_byte;
+            const inv_a = 255 - a;
+            rgb[i * 3 + 0] = @intCast(div255(a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255));
+            rgb[i * 3 + 1] = @intCast(div255(a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255));
+            rgb[i * 3 + 2] = @intCast(div255(a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255));
+        }
+        return opaque_all;
+    } else {
+        while (i + media_lanes <= total_px) : (i += media_lanes) {
+            const block: @Vector(4 * media_lanes, u8) = rgba[i * 4 ..][0 .. 4 * media_lanes].*;
+            const a_u8: V16u8 = @shuffle(u8, block, undefined, rgba_a);
+            alpha_and &= a_u8;
+            const out: V48u8 = @shuffle(u8, block, undefined, rgba_drop_a);
+            rgb[i * 3 ..][0 .. 3 * media_lanes].* = out;
+        }
+        var opaque_all = @reduce(.And, alpha_and) == 255;
+        while (i < total_px) : (i += 1) {
+            opaque_all = opaque_all and rgba[i * 4 + 3] == 255;
+            rgb[i * 3 + 0] = rgba[i * 4 + 0];
+            rgb[i * 3 + 1] = rgba[i * 4 + 1];
+            rgb[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+        return opaque_all;
+    }
+}
+
 /// RGB composited onto white (or alpha dropped), keeping the RGBA when any pixel is not opaque.
 fn fromRgba(allocator: std.mem.Allocator, rgba: []const u8, w: u32, h: u32, composite_alpha: bool) ?DecodedRgb {
     const total_px = @as(usize, w) * h;
     const rgb = allocator.alloc(u8, total_px * 3) catch return null;
-    var opaque_all = true;
-    for (0..total_px) |i| {
-        opaque_all = opaque_all and rgba[i * 4 + 3] == 255;
-        const a: u16 = if (composite_alpha) rgba[i * 4 + 3] else 255;
-        const inv_a = 255 - a;
-        rgb[i * 3 + 0] = @intCast((a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255) / 255);
-        rgb[i * 3 + 1] = @intCast((a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255) / 255);
-        rgb[i * 3 + 2] = @intCast((a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255) / 255);
-    }
+    const opaque_all = rgbaToRgb(rgb, rgba, total_px, composite_alpha);
     if (opaque_all) return .{ .rgb = rgb, .w = w, .h = h };
     const kept = allocator.dupe(u8, rgba) catch {
         allocator.free(rgb);
@@ -558,4 +657,42 @@ test "radio video frames share frame 0's patch grid" {
     try testing.expectEqual(@as(usize, 2 * 3 * 576 * 448 * 4), vid.pixels.len);
     const broken = [_][]const u8{ url, "data:image/png;base64,AAAA" };
     try testing.expect(decodeVideoUrlContent(a, &broken, vp) == null);
+}
+
+test "rgbaToRgb and div255 match scalar across 0..65025, edge lengths, and per-lane non-opaque" {
+    const a = testing.allocator;
+    for (0..65026) |x| try testing.expectEqual(@as(u16, @intCast(x / 255)), div255(@intCast(x)));
+
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 65 }) |n| {
+        const rgba = try a.alloc(u8, n * 4);
+        defer a.free(rgba);
+        const want = try a.alloc(u8, n * 3);
+        defer a.free(want);
+        const got = try a.alloc(u8, n * 3);
+        defer a.free(got);
+        for (rgba, 0..) |*p, idx| p.* = @truncate(idx *% 37 +% (idx % 5) *% 63);
+        for ([_]bool{ true, false }) |composite| {
+            var want_opaque = true;
+            for (0..n) |i| {
+                want_opaque = want_opaque and rgba[i * 4 + 3] == 255;
+                const al: u16 = if (composite) rgba[i * 4 + 3] else 255;
+                for (0..3) |c| want[i * 3 + c] = @intCast((al * rgba[i * 4 + c] + (255 - al) * 255) / 255);
+            }
+            try testing.expectEqual(want_opaque, rgbaToRgb(got, rgba, n, composite));
+            try testing.expectEqualSlices(u8, want, got);
+        }
+    }
+
+    // Per-lane non-opaque detection across 2 full 16-px blocks + 3-px tail.
+    var rgba: [35 * 4]u8 = @splat(255);
+    const all_op = fromRgba(a, &rgba, 35, 1, true) orelse return error.TestUnexpectedResult;
+    defer all_op.deinit(a);
+    try testing.expectEqual(@as(usize, 0), all_op.rgba.len);
+    for (0..35) |pos| {
+        rgba[pos * 4 + 3] = 254;
+        defer rgba[pos * 4 + 3] = 255;
+        const d = fromRgba(a, &rgba, 35, 1, true) orelse return error.TestUnexpectedResult;
+        defer d.deinit(a);
+        try testing.expectEqualSlices(u8, &rgba, d.rgba);
+    }
 }

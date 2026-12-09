@@ -29,6 +29,18 @@ pub fn decodeTokens(
     return tok.decode(allocator, ids, strip_leading_space);
 }
 
+/// Append a single decoded token's bytes into caller-owned `out` (reusing its capacity).
+pub fn decodeTokenAppend(
+    allocator: std.mem.Allocator,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    id: u32,
+    out: *std.ArrayList(u8),
+) !void {
+    if (lm.engine) |e| if (e.caps().owns_tokenizer) return e.decodeAppend(allocator, id, out);
+    return tok.decodeAppend(allocator, id, out);
+}
+
 /// Text -> ids through the model's own vocabulary: an embedded engine's GGUF
 /// vocab, else the loaded BPE tokenizer (an engine model's `tok` is an empty stub).
 /// `add_special` reaches llama.cpp only.

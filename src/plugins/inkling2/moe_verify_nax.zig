@@ -222,7 +222,6 @@ pub fn forward(
     const top_k: c_int = @intCast(cfg.top_k);
     const inter: c_int = @intCast(cfg.moe_intermediate_size);
     const hidden: c_int = @intCast(cfg.hidden_size);
-    const kt: c_int = @intCast(cfg.sconv_kernel);
     const n = s * top_k;
 
     const route_scale = if (consts != null and consts.?.route_scale.ctx != null) consts.?.route_scale else try g.fromSlice(f32, &.{cfg.route_scale}, &.{1});
@@ -232,9 +231,7 @@ pub fn forward(
     const grp: [3]Array = .{ tkg[2], tkg[3], tkg[4] };
 
     const caps = if (consts != null and consts.?.caps.ctx != null) consts.?.caps else try g.fromSlice(f32, &.{ 1.0 / cfg.gate_softcap, cfg.gate_softcap, 1.0 / cfg.up_softcap, cfg.up_softcap }, &.{4});
-    const conv_scale = if (consts != null and consts.?.conv_scale.ctx != null) consts.?.conv_scale else try g.fromSlice(f32, &.{1.0 / @sqrt(@as(f32, @floatFromInt(kt + 1)))}, &.{1});
     const gu_scale = if (L.gate_up_scale.ctx != null) L.gate_up_scale else caps;
-    const dn_scale = if (L.down_scale.ctx != null) L.down_scale else weights;
 
     const act = try upNax(g, m.x, &L.gate_up, gu_scale, caps, grp, n, inter, hidden, top_k, fmts.gu_fmt, L.gate_up_scale.ctx != null);
     const dn = try downNax(g, act, &L.down, grp, n, inter, hidden, fmts.dn_fmt);
@@ -244,34 +241,7 @@ pub fn forward(
         log.info("[moe-nax] inkling2 vmoe_nax engaged: gu_fmt={d} dn_fmt={d} S={d} K={d} I={d} BM={d}\n", .{ fmts.gu_fmt, fmts.dn_fmt, s, hidden, inter, tile_bm });
     }
 
-    const sw = ops.shape(st)[2];
-    const nslot = ops.shape(st)[0];
-    const rps = @divExact(s, nslot);
-    const is_open = open != null;
-    const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
-    const par = tree_parent orelse (if (consts != null and consts.?.zero_i32.ctx != null) consts.?.zero_i32 else try g.zeros(&.{1}, .int32));
-    const off = sw - hidden;
-    const total_threads = hidden + if (is_open) nslot * (kt - 1) * sw + s * off else nslot * (kt - 1) * off;
-    const tail_out: [2]kernels.Out = .{ .{ .shape = &.{ 1, s, hidden }, .dtype = dt }, .{ .shape = &.{ 1, s, hidden }, .dtype = dt } };
-    const ft = try kernels.launch(g, &kernels.few_tail_kernel, &.{ dn, sel, dn_scale, weights, m.residual, st, L.mlp_conv, conv_scale, kp, vp, m.op, par }, 3, .{
-        tail_out[0],
-        tail_out[1],
-        if (is_open) .{ .shape = &.{ nslot, kt - 1 + rps, sw }, .dtype = .float32 } else .{ .shape = &.{ nslot, kt - 1, sw }, .dtype = .float32 },
-    }, total_threads, 64, &.{
-        .{ "T", .{ .dtype = dt } },
-        .{ "WT", .{ .dtype = ops.dtype(L.mlp_conv) } },
-        .{ "KSEL", .{ .int = top_k } },
-        .{ "KT", .{ .int = kt } },
-        .{ "SCALED", .{ .int = @intFromBool(L.down_scale.ctx != null) } },
-        .{ "OPEN", .{ .int = @intFromBool(is_open) } },
-        .{ "STATE", .{ .int = @intFromBool(!is_open) } },
-        .{ "TREE", .{ .int = @intFromBool(tree_parent != null) } },
-    });
-    if (open) |v| {
-        v.window = try v.g.keep(ft[2]);
-        return .{ .h = ft[0], .state = st };
-    }
-    return .{ .h = ft[0], .state = ft[2] };
+    return try kernels.fewTail(g, L, cfg, consts, m, dn, sel, weights, kp, vp, st, open);
 }
 
 // ── tests ──

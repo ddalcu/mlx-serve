@@ -11,6 +11,7 @@ const shouldParseToolCalls = @import("../../chat/tools/pipeline.zig").shouldPars
 const getOrInitResponseStore = @import("store.zig").getOrInitResponseStore;
 const formatTimingsObject = @import("../format.zig").formatTimingsObject;
 const jsonEscape = @import("../format.zig").jsonEscape;
+const writeJsonString = @import("../../../sdk/util/json_text.zig").write;
 const sendResponsesEvent = @import("events.zig").sendResponsesEvent;
 
 pub fn renderResponsesToolsEcho(allocator: std.mem.Allocator, tools_val: ?std.json.Value) ![]const u8 {
@@ -378,6 +379,39 @@ pub fn buildResponsesEnvelope(
     return try buf.toOwnedSlice(allocator);
 }
 
+fn writeResponsesDeltaPayload(
+    w: *std.Io.Writer,
+    comptime event_type: []const u8,
+    item_id: []const u8,
+    output_index: u32,
+    comptime mid_fields: []const u8,
+    delta_text: []const u8,
+) std.Io.Writer.Error!void {
+    try w.writeAll("{\"type\":\"" ++ event_type ++ "\",\"item_id\":");
+    try writeJsonString(w, item_id);
+    try w.print(",\"output_index\":{d}" ++ mid_fields ++ ",\"delta\":", .{output_index});
+    try writeJsonString(w, delta_text);
+    try w.writeByte('}');
+}
+
+fn sendResponsesDeltaEvent(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    seq: *u64,
+    comptime event_type: []const u8,
+    item_id: []const u8,
+    output_index: u32,
+    comptime mid_fields: []const u8,
+    delta_text: []const u8,
+) !void {
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+    writeResponsesDeltaPayload(&out.writer, event_type, item_id, output_index, mid_fields, delta_text) catch return error.OutOfMemory;
+    try sendResponsesEvent(allocator, stream, seq, event_type, out.written());
+}
+
 /// Emit output_item.added (type=reasoning) + reasoning_summary_part.added.
 /// Pair with `emitResponsesReasoningEnd` after deltas are streamed.
 pub fn emitResponsesReasoningStart(
@@ -387,22 +421,28 @@ pub fn emitResponsesReasoningStart(
     output_index: u32,
     item_id: []const u8,
 ) !void {
-    const esc_id = try jsonEscape(allocator, item_id);
-    defer allocator.free(esc_id);
-    {
-        const item_added = try std.fmt.allocPrint(allocator,
-            \\{{"type":"response.output_item.added","output_index":{d},"item":{{"type":"reasoning","id":{s},"summary":[]}}}}
-        , .{ output_index, esc_id });
-        defer allocator.free(item_added);
-        try sendResponsesEvent(allocator, stream, seq, "response.output_item.added", item_added);
-    }
-    {
-        const part_added = try std.fmt.allocPrint(allocator,
-            \\{{"type":"response.reasoning_summary_part.added","item_id":{s},"output_index":{d},"summary_index":0,"part":{{"type":"summary_text","text":""}}}}
-        , .{ esc_id, output_index });
-        defer allocator.free(part_added);
-        try sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_part.added", part_added);
-    }
+    var stack_buf: [1024]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+    (struct {
+        fn write(w: *std.Io.Writer, idx: u32, id: []const u8) std.Io.Writer.Error!void {
+            try w.print("{{\"type\":\"response.output_item.added\",\"output_index\":{d},\"item\":{{\"type\":\"reasoning\",\"id\":", .{idx});
+            try writeJsonString(w, id);
+            try w.writeAll(",\"summary\":[]}}");
+        }
+    }).write(&out.writer, output_index, item_id) catch return error.OutOfMemory;
+    try sendResponsesEvent(allocator, stream, seq, "response.output_item.added", out.written());
+
+    out.clearRetainingCapacity();
+    (struct {
+        fn write(w: *std.Io.Writer, idx: u32, id: []const u8) std.Io.Writer.Error!void {
+            try w.writeAll("{\"type\":\"response.reasoning_summary_part.added\",\"item_id\":");
+            try writeJsonString(w, id);
+            try w.print(",\"output_index\":{d},\"summary_index\":0,\"part\":{{\"type\":\"summary_text\",\"text\":\"\"}}}}", .{idx});
+        }
+    }).write(&out.writer, output_index, item_id) catch return error.OutOfMemory;
+    try sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_part.added", out.written());
 }
 
 /// Emit a single reasoning_summary_text.delta event with the given chunk.
@@ -415,15 +455,16 @@ pub fn emitResponsesReasoningDelta(
     delta_text: []const u8,
 ) !void {
     if (delta_text.len == 0) return;
-    const esc_id = try jsonEscape(allocator, item_id);
-    defer allocator.free(esc_id);
-    const esc_delta = try jsonEscape(allocator, delta_text);
-    defer allocator.free(esc_delta);
-    const delta = try std.fmt.allocPrint(allocator,
-        \\{{"type":"response.reasoning_summary_text.delta","item_id":{s},"output_index":{d},"summary_index":0,"delta":{s}}}
-    , .{ esc_id, output_index, esc_delta });
-    defer allocator.free(delta);
-    try sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_text.delta", delta);
+    try sendResponsesDeltaEvent(
+        allocator,
+        stream,
+        seq,
+        "response.reasoning_summary_text.delta",
+        item_id,
+        output_index,
+        ",\"summary_index\":0",
+        delta_text,
+    );
 }
 
 /// Emit reasoning_summary_text.done + reasoning_summary_part.done + output_item.done.
@@ -549,22 +590,28 @@ pub fn emitResponsesMessageStart(
     output_index: u32,
     item_id: []const u8,
 ) !void {
-    const esc_id = try jsonEscape(allocator, item_id);
-    defer allocator.free(esc_id);
-    {
-        const item_added = try std.fmt.allocPrint(allocator,
-            \\{{"type":"response.output_item.added","output_index":{d},"item":{{"type":"message","id":{s},"role":"assistant","status":"in_progress","content":[]}}}}
-        , .{ output_index, esc_id });
-        defer allocator.free(item_added);
-        try sendResponsesEvent(allocator, stream, seq, "response.output_item.added", item_added);
-    }
-    {
-        const part_added = try std.fmt.allocPrint(allocator,
-            \\{{"type":"response.content_part.added","item_id":{s},"output_index":{d},"content_index":0,"part":{{"type":"output_text","text":"","annotations":[]}}}}
-        , .{ esc_id, output_index });
-        defer allocator.free(part_added);
-        try sendResponsesEvent(allocator, stream, seq, "response.content_part.added", part_added);
-    }
+    var stack_buf: [1024]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+    (struct {
+        fn write(w: *std.Io.Writer, idx: u32, id: []const u8) std.Io.Writer.Error!void {
+            try w.print("{{\"type\":\"response.output_item.added\",\"output_index\":{d},\"item\":{{\"type\":\"message\",\"id\":", .{idx});
+            try writeJsonString(w, id);
+            try w.writeAll(",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}");
+        }
+    }).write(&out.writer, output_index, item_id) catch return error.OutOfMemory;
+    try sendResponsesEvent(allocator, stream, seq, "response.output_item.added", out.written());
+
+    out.clearRetainingCapacity();
+    (struct {
+        fn write(w: *std.Io.Writer, idx: u32, id: []const u8) std.Io.Writer.Error!void {
+            try w.writeAll("{\"type\":\"response.content_part.added\",\"item_id\":");
+            try writeJsonString(w, id);
+            try w.print(",\"output_index\":{d},\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}}}", .{idx});
+        }
+    }).write(&out.writer, output_index, item_id) catch return error.OutOfMemory;
+    try sendResponsesEvent(allocator, stream, seq, "response.content_part.added", out.written());
 }
 
 /// Emit a single output_text.delta event for an in-progress message.
@@ -577,15 +624,16 @@ pub fn emitResponsesMessageDelta(
     delta_text: []const u8,
 ) !void {
     if (delta_text.len == 0) return;
-    const esc_id = try jsonEscape(allocator, item_id);
-    defer allocator.free(esc_id);
-    const esc_delta = try jsonEscape(allocator, delta_text);
-    defer allocator.free(esc_delta);
-    const delta = try std.fmt.allocPrint(allocator,
-        \\{{"type":"response.output_text.delta","item_id":{s},"output_index":{d},"content_index":0,"delta":{s}}}
-    , .{ esc_id, output_index, esc_delta });
-    defer allocator.free(delta);
-    try sendResponsesEvent(allocator, stream, seq, "response.output_text.delta", delta);
+    try sendResponsesDeltaEvent(
+        allocator,
+        stream,
+        seq,
+        "response.output_text.delta",
+        item_id,
+        output_index,
+        ",\"content_index\":0",
+        delta_text,
+    );
 }
 
 /// Emit output_text.done + content_part.done + output_item.done.
@@ -733,3 +781,78 @@ pub fn storeResponse(
 }
 
 // ── Tests ──
+
+test "Responses SSE start and delta emitters: zero heap allocations on normal tokens, bit-exact wire format, and >4 KiB heap fallback" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const capture = @import("../../media_jobs/plugin/test_conn.zig").capture;
+
+    const special = "hi \"q\"\\b\n\r\t\x00\x1b héllo \u{4e2d}\u{6587} \u{1F600}";
+    const esc_special = try jsonEscape(a, special);
+    defer a.free(esc_special);
+
+    // 1. Reasoning & message start + delta events perform 0 heap allocations.
+    {
+        var seq: u64 = 10;
+        const raw = try capture(a, struct {
+            fn run(conn: *Conn, s: *u64, sp: []const u8) !void {
+                try emitResponsesReasoningStart(testing.failing_allocator, conn, s, 0, "rs_1");
+                try emitResponsesReasoningDelta(testing.failing_allocator, conn, s, 0, "rs_1", sp);
+                try emitResponsesMessageStart(testing.failing_allocator, conn, s, 1, "msg_1");
+                try emitResponsesMessageDelta(testing.failing_allocator, conn, s, 1, "msg_1", sp);
+            }
+        }.run, .{ &seq, special });
+        defer a.free(raw);
+        try testing.expectEqual(@as(u64, 16), seq);
+
+        const want = try std.fmt.allocPrint(a,
+            \\event: response.output_item.added
+            \\data: {{"type":"response.output_item.added","output_index":0,"item":{{"type":"reasoning","id":"rs_1","summary":[]}},"sequence_number":10}}
+            \\
+            \\event: response.reasoning_summary_part.added
+            \\data: {{"type":"response.reasoning_summary_part.added","item_id":"rs_1","output_index":0,"summary_index":0,"part":{{"type":"summary_text","text":""}},"sequence_number":11}}
+            \\
+            \\event: response.reasoning_summary_text.delta
+            \\data: {{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":{s},"sequence_number":12}}
+            \\
+            \\event: response.output_item.added
+            \\data: {{"type":"response.output_item.added","output_index":1,"item":{{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}},"sequence_number":13}}
+            \\
+            \\event: response.content_part.added
+            \\data: {{"type":"response.content_part.added","item_id":"msg_1","output_index":1,"content_index":0,"part":{{"type":"output_text","text":"","annotations":[]}},"sequence_number":14}}
+            \\
+            \\event: response.output_text.delta
+            \\data: {{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":{s},"sequence_number":15}}
+            \\
+            \\
+        , .{ esc_special, esc_special });
+        defer a.free(want);
+        try testing.expectEqualStrings(want, raw);
+    }
+
+    // 2. Payload > 4 KiB triggers heap fallback cleanly in both delta formatter and sendResponsesEvent.
+    {
+        var big: [5000]u8 = @splat('C');
+        big[0] = '"';
+        big[2500] = '\n';
+        big[4999] = '\\';
+        const esc_big = try jsonEscape(a, &big);
+        defer a.free(esc_big);
+
+        var seq: u64 = 20;
+        const raw = try capture(a, struct {
+            fn run(conn: *Conn, al: std.mem.Allocator, s: *u64, payload: []const u8) !void {
+                try emitResponsesMessageDelta(al, conn, s, 1, "msg_1", payload);
+            }
+        }.run, .{ a, &seq, &big });
+        defer a.free(raw);
+        const want = try std.fmt.allocPrint(a,
+            \\event: response.output_text.delta
+            \\data: {{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":{s},"sequence_number":20}}
+            \\
+            \\
+        , .{esc_big});
+        defer a.free(want);
+        try testing.expectEqualStrings(want, raw);
+    }
+}

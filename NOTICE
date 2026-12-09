@@ -351,6 +351,18 @@ Sushi v1.2.3 (commit 2c602b9e).
 The MUL1 trellis decode in `src/plugins/qwen4_exp/qwen4_exp.zig` is adapted from Sushi v1.3.0's
 `src/exl3` (commit 8e4c0af1), which re-implements turboderp/exllamav3's EXL3 format (MIT) from
 that reference. No exllamav3 code is shipped.
+The zero-allocation SSE framing, SIMD JSON string escaper, and reusable per-token decode and
+stop-gate scratch paths in `src/sdk/util/json_text.zig`, `src/host/http/sse.zig`,
+`src/host/chat/stops.zig`, `src/host/engines/served.zig`,
+`src/host/api/{format,chat_stream,chat_completions,completions,anthropic_stream}.zig`, and
+`src/host/api/responses/{envelope,events,handler}.zig` are adapted from Sushi commits
+463e5946 and e13b522c. The vectorized pre-tokenizer and byte-level encode/decode paths in
+`src/sdk/tokenizer/{pretokenize,tokenizer}.zig` and `src/host/api/tokenize.zig` are adapted
+from Sushi commit 908cf679. The `TokenBytes` SoA and contiguous `probe_bytes` layout in
+`src/sdk/grammar/{token_mask,protocol}.zig` is adapted from Sushi commits 0e1c0c5c and
+f6ec4c46. The vectorized RGBA composite, placeholder scan, and M-RoPE row fills in
+`src/host/media/{decode,encode,placeholders}.zig` and `src/sdk/vision/mrope.zig` are adapted
+from Sushi commit 9fd0c37b.
 
 --------------------------------------------------------------------------------
 mlx-stream

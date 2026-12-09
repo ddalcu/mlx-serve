@@ -12,7 +12,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const env = @import("../../env.zig");
-const kernelSource = @import("../../mlx/kernels.zig").source;
+const kernels = @import("../../mlx/kernels.zig");
+const kernelSource = kernels.source;
 const mlx = @import("../../mlx/ffi.zig");
 const resident = @import("../../sdk/weights/resident.zig");
 const weights_load = @import("../../sdk/weights/load.zig");
@@ -528,6 +529,7 @@ pub const Dsv41Model = struct {
     rope_tail_only_kernel: mlx.mlx_fast_metal_kernel,
     kv_row_kernel: mlx.mlx_fast_metal_kernel,
     engram_kernel: mlx.mlx_fast_metal_kernel,
+    engram_abl_kernel: mlx.mlx_fast_metal_kernel,
     moe_gu_kernel: mlx.mlx_fast_metal_kernel,
     moe_dn_kernel: mlx.mlx_fast_metal_kernel,
     moe_act_kernel: mlx.mlx_fast_metal_kernel,
@@ -635,6 +637,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(self.engram_abl_kernel);
         self.dec.deinit();
         gtwin.deinit();
         self.freeQuant();
@@ -2019,7 +2022,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .rope_kernel = try buildKernel("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER),
         .rope_tail_only_kernel = try buildKernel("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, ""),
         .kv_row_kernel = try buildKernel("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROW_SOURCE, FP8_HEADER),
-        .engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ""),
+        .engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ENGRAM_HEADER),
+        .engram_abl_kernel = try buildKernel("dsv41_engram_abl", &ENGRAM_ABL_INS, &.{"out"}, ENGRAM_ABL_SOURCE, ENGRAM_HEADER),
         .moe_gu_kernel = try buildKernel("dsv41_moe_gu", &MOE_GU_INS, &.{"out"}, MOE_GU_SOURCE, MOE_HEADER),
         .moe_dn_kernel = try buildKernel("dsv41_moe_dn", &MOE_DN_INS, &.{"out"}, MOE_DN_SOURCE, MOE_HEADER),
         .moe_act_kernel = try buildKernel("dsv41_moe_act", &MOE_ACT_INS, &.{"out"}, MOE_ACT_SOURCE, ""),
@@ -2068,6 +2072,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.kv_row_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(m.engram_abl_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_gu_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
@@ -5040,9 +5045,12 @@ fn routedOutside(sc: *Scope, m: *const Dsv41Model, e: *const [3]outside.Weight, 
 /// sigmoid of the signed sqrt of a per-copy normalized stream-key dot.
 /// Under an ablation the value loses the pass's direction first (`abl.ablateValue`).
 pub fn engramApply(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, x: A, rows: A) !A {
-    const kv = try abl.ablateValue(sc, m, try engramWkv(sc, e, try sc.astype(rows, m.act)));
-    if (mlx.streamIsGpu(sc.s)) return engramGate(sc, m, e.qk, x, kv);
-    return engramGateOps(sc, m, e.qk, x, kv);
+    const kv = try engramWkv(sc, e, try sc.astype(rows, m.act));
+    if (mlx.streamIsGpu(sc.s)) {
+        if (m.ablation) |ab| return engramGateAbl(sc, m, e.qk, x, kv, ab);
+        return engramGate(sc, m, e.qk, x, kv);
+    }
+    return engramGateOps(sc, m, e.qk, x, try abl.ablateValue(sc, m, kv));
 }
 
 /// `engramApply` over each row on its own, as the plain step at the row's position projects it (`Exact.engram`).
@@ -5096,13 +5104,28 @@ pub fn engramGateOps(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
     return sc.astype(out, mlx.mlx_array_dtype(x));
 }
 
-/// `engramGateOps` as one kernel (`ENGRAM_SOURCE`), a threadgroup a (row, copy).
-pub fn engramGate(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
+fn engramCst(sc: *Scope, m: *const Dsv41Model) !A {
     const c = &m.cfg;
     const d = c.hidden_size;
-    const tg = mlxRowReduceThreads(d);
     const cst_v = [_]f32{ @floatCast(1.0 / @as(f64, @floatFromInt(d))), c.rms_norm_eps, 1.0 / @sqrt(@as(f32, @floatFromInt(d))) };
-    const cst = try sc.keep(mlx.mlx_array_new_data(&cst_v, &[_]c_int{cst_v.len}, 1, .float32));
+    return sc.keep(mlx.mlx_array_new_data(&cst_v, &[_]c_int{cst_v.len}, 1, .float32));
+}
+
+/// Elements per thread cached in registers (`h_buf` in `engram.metal` and `engram_abl.metal`);
+/// wider rows fall back to re-reading `x`. At M1/M2's 928-thread cap, 928 * 8 = 7424 still covers D = 5120.
+const ENGRAM_CACHE_ELEMS_PER_THREAD: usize = 8;
+
+/// Whether `engram.metal` and `engram_abl.metal` hold `d` in per-thread registers at `tg` threads.
+fn engramCachedInRegs(d: usize, tg: usize) bool {
+    return d <= tg * ENGRAM_CACHE_ELEMS_PER_THREAD;
+}
+
+fn engramGateLaunchTg(sc: *Scope, m: *const Dsv41Model, kernel: mlx.mlx_fast_metal_kernel, inputs: []const A, x: A, tg: usize) !A {
+    const c = &m.cfg;
+    const d = c.hidden_size;
+    // Reduction assumes `tg` is 1 or a simdgroup multiple <= 1024; kernels guard register caching on `engramCachedInRegs`.
+    std.debug.assert(tg == 1 or (tg % 32 == 0 and tg <= 1024));
+    std.debug.assert(d == dim(x, -1));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const sh = mlx.getShape(x);
@@ -5111,13 +5134,29 @@ pub fn engramGate(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(tg), ci(c.dsv4_hc_mult), ci(dim(x, 0))));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", dt));
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, kv, qk, cst }, 4);
+    const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.engram_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+fn engramGateLaunch(sc: *Scope, m: *const Dsv41Model, kernel: mlx.mlx_fast_metal_kernel, inputs: []const A, x: A) !A {
+    return engramGateLaunchTg(sc, m, kernel, inputs, x, mlxRowReduceThreads(m.cfg.hidden_size));
+}
+
+/// `engramGateOps` as one kernel (`ENGRAM_SOURCE`), a threadgroup a (row, copy).
+pub fn engramGate(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
+    const cst = try engramCst(sc, m);
+    return engramGateLaunch(sc, m, m.engram_kernel, &.{ x, kv, qk, cst }, x);
+}
+
+/// Fused ablated `engramGate` (`ENGRAM_ABL_SOURCE`): projects `ab.r` out of `kv`'s value slice in f32 before gating.
+pub fn engramGateAbl(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A, ab: abl.Ablation) !A {
+    const cst = try engramCst(sc, m);
+    return engramGateLaunch(sc, m, m.engram_abl_kernel, &.{ x, kv, qk, cst, ab.r, ab.s }, x);
 }
 
 /// The threads MLX's sum gives a contiguous row of `n` floats (`threadgroup_size_from_row_size`);
@@ -5133,9 +5172,14 @@ fn mlxRowReduceThreads(n: usize) usize {
 /// [L, (hc + 1) * D]: the three row sums in MLX's order (`mlxRowReduceThreads`: each thread its
 /// 4-wide blocks then its tail, simd sums, then the simdgroup partials), then every op of the
 /// chain in its order, uncontracted, so the bits are the chain's. cst = {1 / D, eps, 1 / sqrt(D)}.
-pub const ENGRAM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram.metal");
+pub const ENGRAM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram.metal") ++ kernels.tg1024_tail;
+pub const ENGRAM_ABL_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram_abl.metal") ++ kernels.tg1024_tail;
+/// Both engram kernels run at `mlxRowReduceThreads` (1024 at D = 5120), the width their row sums copy MLX's order at;
+/// their register-cached row needs the 1024-thread bound (`kernels.tg1024_header`).
+pub const ENGRAM_HEADER = kernels.tg1024_header;
 
 pub const ENGRAM_INS = [_][*:0]const u8{ "x", "kv", "qk", "cst" };
+pub const ENGRAM_ABL_INS = [_][*:0]const u8{ "x", "kv", "qk", "cst", "dir", "strength" };
 
 // ── the forward ──────────────────────────────────────────────────────────
 
@@ -8361,16 +8405,29 @@ pub fn dsparkObserve(m: *Dsv41Model, ph: DsparkPhases) void {
     }
 }
 
+const GreedyCap = struct { accepted: usize, next_token: u32 };
+
+/// Cuts an accepted greedy draft prefix before the first id in `stops` so the stop token stays
+/// pending as `next_token` and neither it nor any draft past it is committed into module state.
+fn capAcceptedOnStop(draft_ids: []const u32, accepted: usize, next_token: u32, stops: []const u32) GreedyCap {
+    for (draft_ids[1 .. 1 + accepted], 0..) |id, k| {
+        if (std.mem.indexOfScalar(u32, stops, id) != null) {
+            return .{ .accepted = k, .next_token = id };
+        }
+    }
+    return .{ .accepted = accepted, .next_token = next_token };
+}
+
 /// One greedy round: draft, verify, keep the longest prefix the trunk's own
-/// argmax agrees with, and the trunk's token after it.
-pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, accepted_cap: usize) !DsparkRound {
+/// argmax agrees with before any id in `stops`, and the trunk's token after it.
+pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, accepted_cap: usize, stops: []const u32) !DsparkRound {
     var d = try dsparkDraft(m, gpa, st, t1);
     defer d.deinit(gpa);
-    return dsparkRoundWith(m, gpa, st, t1, &d, accepted_cap);
+    return dsparkRoundWith(m, gpa, st, t1, &d, accepted_cap, stops);
 }
 
 /// `dsparkRound` over a given draft (a copied continuation).
-pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize) !DsparkRound {
+pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize, stops: []const u32) !DsparkRound {
     var pending = try dsparkBeginWith(m, gpa, st, t1, d);
     defer pending.deinit();
     var am = mlx.mlx_array_new();
@@ -8394,7 +8451,8 @@ pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     var accepted: usize = 0;
     while (accepted < pending.b and @as(u32, @intCast(best[accepted])) == d.ids[accepted + 1]) accepted += 1;
     accepted = @min(accepted, accepted_cap);
-    var r = try dsparkFinish(m, gpa, st, &pending, accepted, @intCast(best[accepted]));
+    const capped = capAcceptedOnStop(d.ids, accepted, @intCast(best[accepted]), stops);
+    var r = try dsparkFinish(m, gpa, st, &pending, capped.accepted, capped.next_token);
     r.phases.draft_ns = m.ds_draft_ns;
     dsparkObserve(m, r.phases);
     return r;
@@ -8747,7 +8805,7 @@ test "dsv41 fixture: DSpark rounds emit serial greedy; rollback and full accept 
     var partial: usize = 0;
     var emitted: [N]u32 = undefined;
     while (got < N) {
-        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1);
+        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1, &.{});
         defer r.deinit(gpa);
         @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
         got += r.tokens.len;
@@ -8825,7 +8883,7 @@ test "dsv41 fixture: full-width copy rounds emit serial greedy and leave serial 
         if (good < W) ids_c[good + 1] = (ids_c[good + 1] + 1) % @as(u32, @intCast(m.vocab));
         var copy: DsparkDraft = .{ .ids = ids_c, .len = W, .logits = &.{}, .confidence = &.{} };
         defer copy.deinit(gpa);
-        var r = try dsparkRoundWith(m, gpa, &st_d, tok, &copy, N);
+        var r = try dsparkRoundWith(m, gpa, &st_d, tok, &copy, N, &.{});
         defer r.deinit(gpa);
         try testing.expectEqual(@as(u32, @intCast(good)), r.accepted);
         @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
@@ -8833,7 +8891,7 @@ test "dsv41 fixture: full-width copy rounds emit serial greedy and leave serial 
         tok = r.next_token;
     }
     while (got < N) {
-        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1);
+        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1, &.{});
         defer r.deinit(gpa);
         @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
         got += r.tokens.len;
@@ -8847,6 +8905,35 @@ test "dsv41 fixture: full-width copy rounds emit serial greedy and leave serial 
     var dd = try draftRows(m, gpa, &st_d, tok, true);
     defer dd.deinit(gpa);
     try expectRowsClose("draft after copy rounds", dd.logits, ds.logits, m.vocab);
+
+    // Stop-id cap: an accepted stop token becomes pending next_token without committing itself or later drafts.
+    var st_stop = try initState(m, gpa);
+    defer st_stop.deinit();
+    const first_stop = try logitsHost(m, &st_stop, prompt, .last);
+    const tok_stop = argmaxRow(first_stop);
+    gpa.free(first_stop);
+    const stop_entry = st_stop.n;
+    const ids_stop = try gpa.alloc(u32, W + 1);
+    ids_stop[0] = tok_stop;
+    @memcpy(ids_stop[1..], serial[1 .. W + 1]);
+    var copy_stop: DsparkDraft = .{ .ids = ids_stop, .len = W, .logits = &.{}, .confidence = &.{} };
+    defer copy_stop.deinit(gpa);
+    const stop_ids = [_]u32{serial[2]};
+    var r_stop = try dsparkRoundWith(m, gpa, &st_stop, tok_stop, &copy_stop, W, &stop_ids);
+    defer r_stop.deinit(gpa);
+    try testing.expectEqual(@as(u32, 1), r_stop.accepted);
+    try testing.expectEqualSlices(u32, serial[0..2], r_stop.tokens);
+    try testing.expectEqual(serial[2], r_stop.next_token);
+    try testing.expectEqual(stop_entry + 2, st_stop.n);
+}
+
+test "dsv41: capAcceptedOnStop stops before first EOS and leaves post-EOS drafts uncommitted" {
+    const ids = [_]u32{ 1, 5, 2, 7 };
+    const stops = [_]u32{2};
+    try testing.expectEqual(GreedyCap{ .accepted = 1, .next_token = 2 }, capAcceptedOnStop(&ids, 3, 6, &stops));
+    try testing.expectEqual(GreedyCap{ .accepted = 0, .next_token = 5 }, capAcceptedOnStop(&ids, 3, 6, &.{5}));
+    try testing.expectEqual(GreedyCap{ .accepted = 3, .next_token = 6 }, capAcceptedOnStop(&ids, 3, 6, &.{9}));
+    try testing.expectEqual(GreedyCap{ .accepted = 0, .next_token = 2 }, capAcceptedOnStop(&ids, 0, 2, &stops));
 }
 
 test "dsv41 fixture: verifies cut to any prefix, plain steps between rounds, emit serial greedy (DSV41_TINY)" {
@@ -8881,7 +8968,7 @@ test "dsv41 fixture: verifies cut to any prefix, plain steps between rounds, emi
             defer d.deinit(gpa);
             for (d.confidence) |c| try testing.expect(std.math.isFinite(c));
             d.len = @min(drafts, d.len);
-            var r = try dsparkRoundWith(m, gpa, &st_d, tok, &d, N - got - 1);
+            var r = try dsparkRoundWith(m, gpa, &st_d, tok, &d, N - got - 1, &.{});
             defer r.deinit(gpa);
             @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
             got += r.tokens.len;
@@ -9913,6 +10000,7 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
         .rope_tail_only_kernel = .{ .ctx = null },
         .kv_row_kernel = .{ .ctx = null },
         .engram_kernel = .{ .ctx = null },
+        .engram_abl_kernel = .{ .ctx = null },
         .moe_gu_kernel = .{ .ctx = null },
         .moe_dn_kernel = .{ .ctx = null },
         .moe_act_kernel = .{ .ctx = null },
@@ -10344,7 +10432,7 @@ test "dsv41 engram: the kernel writes the op chain's stream bit for bit, decode 
     var m: Dsv41Model = undefined;
     m.cfg = .{};
     m.cfg.dsv4_hc_mult = 4;
-    m.engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, "");
+    m.engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ENGRAM_HEADER);
     defer _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
@@ -10365,6 +10453,52 @@ test "dsv41 engram: the kernel writes the op chain's stream bit for bit, decode 
         defer gpa.free(got);
         for (want, got) |a, b| try testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
     };
+}
+
+test "dsv41 engram: 928-thread group covers D=5120 in registers for both engram and engram_abl" {
+    try testing.expect(engramCachedInRegs(5120, 928));
+    try testing.expect(!engramCachedInRegs(7425, 928));
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    m.cfg = .{};
+    m.cfg.dsv4_hc_mult = 4;
+    m.cfg.hidden_size = 5120;
+    m.act = .bfloat16;
+    m.engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ENGRAM_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
+    m.engram_abl_kernel = try buildKernel("dsv41_engram_abl", &ENGRAM_ABL_INS, &.{"out"}, ENGRAM_ABL_SOURCE, ENGRAM_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.engram_abl_kernel);
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 19));
+    const L: usize = 4;
+    const d: usize = 5120;
+    var t: [4]A = undefined;
+    for ([_][]const c_int{ &.{ ci(L), 4, ci(d) }, &.{ ci(L), ci(5 * d) }, &.{ 4, ci(d) }, &.{ci(d)} }, [_]mlx.mlx_dtype{ .bfloat16, .bfloat16, .float32, .float32 }, &t) |sh, dt, *o| {
+        var r = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&r, sh.ptr, sh.len, dt, 0, 1, key, sc.s));
+        o.* = try sc.keep(r);
+    }
+    const cst = try engramCst(&sc, &m);
+    const want = try hostF32(try engramGateOps(&sc, &m, t[2], t[0], t[1]));
+    defer gpa.free(want);
+    const got = try hostF32(try engramGateLaunchTg(&sc, &m, m.engram_kernel, &.{ t[0], t[1], t[2], cst }, t[0], 928));
+    defer gpa.free(got);
+    for (want, got) |a, b| try testing.expectApproxEqAbs(a, b, 2e-2);
+
+    const dir_norm = try sc.op1(mlx.mlx_sqrt, try sc.sum(try sc.op1(mlx.mlx_square, t[3]), -1, true));
+    const dir = try sc.div(t[3], dir_norm);
+    const ab: abl.Ablation = .{ .r = dir, .col = try sc.reshape(dir, &.{ ci(d), 1 }), .s = try sc.f(0.75) };
+    m.ablation = ab;
+    const want_abl = try hostF32(try engramGateOps(&sc, &m, t[2], t[0], try abl.ablateValue(&sc, &m, t[1])));
+    defer gpa.free(want_abl);
+    const got_abl = try hostF32(try engramGateLaunchTg(&sc, &m, m.engram_abl_kernel, &.{ t[0], t[1], t[2], cst, ab.r, ab.s }, t[0], 928));
+    defer gpa.free(got_abl);
+    for (want_abl, got_abl) |a, b| try testing.expectApproxEqAbs(a, b, 2e-2);
 }
 
 test "dsv41 wide attention: the f16 core and the matrix-unit core give the f32 chain's heads at the release's span shape" {
@@ -11719,7 +11853,7 @@ test "dsv41 pair: DSpark on the host drafts what the whole model drafts, rollbac
         gpa.free(first);
         var got: usize = 0;
         while (got < N) {
-            var r = try dsparkRound(m, gpa, &st, tok, N - got - 1);
+            var r = try dsparkRound(m, gpa, &st, tok, N - got - 1, &.{});
             defer r.deinit(gpa);
             @memcpy(emitted[which][got .. got + r.tokens.len], r.tokens);
             got += r.tokens.len;

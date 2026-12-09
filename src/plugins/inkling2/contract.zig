@@ -4170,111 +4170,117 @@ const router_launch = metal.Launch{ .name = "msv_inkling2_router", .inputs = &.{
 /// The widest stream a router row reads here.
 const ROUTER_MAX_D = 4096;
 
-/// A few rows' router logits: rows x experts x hidden, f32 throughout (`kernels.routerRows`).
-const Router = struct {
-    rig: metal.Rig,
-    launch: *const metal.Launch = &router_launch,
-    arena: std.heap.ArenaAllocator,
-    shape: Shape = undefined,
-    /// `x` `[S, D]`, `rt` `[E, D]`.
-    x: []f64 = &.{},
-    rt: []f64 = &.{},
-    args: [2]mlx.mlx_array = undefined,
+/// A few rows' router logits: rows x experts x hidden (`kernels.routerRows`), untiled (`TILED = 0`, M1–M4) or 8-row-tiled (`TILED = 1`, NAX).
+fn Router(comptime tiled: bool, comptime dt: mlx.mlx_dtype) type {
+    return struct {
+        const Self = @This();
+        rig: metal.Rig,
+        launch: *const metal.Launch = &router_launch,
+        arena: std.heap.ArenaAllocator,
+        shape: Shape = undefined,
+        /// `x` `[S, D]`, `rt` `[E, D]`.
+        x: []f64 = &.{},
+        rt: []f64 = &.{},
+        args: [2]mlx.mlx_array = undefined,
 
-    fn init(al: std.mem.Allocator) Router {
-        return .{ .rig = metal.Rig.init(al), .arena = .init(al) };
-    }
-
-    pub fn deinit(self: *Router) void {
-        self.rig.deinit();
-        self.arena.deinit();
-    }
-
-    pub fn geometry(_: *const Router, shape: Shape) ?metal.Geometry {
-        if (shape.rows == 0 or shape.n == 0 or shape.k == 0 or shape.k > ROUTER_MAX_D) return null;
-        var geo = metal.Geometry{ .grid = .{ @intCast(32 * shape.n), @intCast(shape.rows), 1 }, .tg = .{ 32, 1, 1 } };
-        geo.out(&.{ @intCast(shape.rows), @intCast(shape.n) }, .float32);
-        geo.int("D", shape.k);
-        geo.int("E", shape.n);
-        return geo;
-    }
-
-    pub fn prepare(self: *Router, shape: Shape, fill: spec.Fill, seed: u64) !bool {
-        if (self.geometry(shape) == null) return false;
-        self.shape = shape;
-        _ = self.arena.reset(.retain_capacity);
-        const al = self.arena.allocator();
-        var prng = std.Random.DefaultPrng.init(seed);
-        const rng = prng.random();
-        const d = shape.k;
-        self.x = try spread(al, rng, shape.rows * d, .f32);
-        self.rt = try spread(al, rng, shape.n * d, .f32);
-        switch (fill) {
-            .random => {},
-            // In the router's rows, which every row of the stream reads.
-            .nonfinite => plant(self.rt, d),
-            // Gate 4: a stream of ones over rows of 1, then 2^-12s, then -1: fp32 adds every small one, a half or
-            // bf16 sum drops those it meets beside the 1.
-            .stress => {
-                @memset(self.x, 1);
-                for (self.rt, 0..) |*v, i| v.* = if (i % d == 0) 1 else if (i % d == d - 1) -1 else 0x1p-12;
-            },
+        fn init(al: std.mem.Allocator) Self {
+            return .{ .rig = metal.Rig.init(al), .arena = .init(al) };
         }
-        self.rig.reset();
-        self.args = .{
-            try self.rig.input(.float32, &.{ 1, @intCast(shape.rows), @intCast(d) }, self.x),
-            try self.rig.input(.float32, &.{ @intCast(shape.n), @intCast(d) }, self.rt),
-        };
-        return true;
-    }
 
-    pub fn run(self: *Router) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
-    }
+        pub fn deinit(self: *Self) void {
+            self.rig.deinit();
+            self.arena.deinit();
+        }
 
-    pub fn count(self: *const Router) usize {
-        return self.shape.rows * self.shape.n;
-    }
+        pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
+            if (shape.rows == 0 or shape.n == 0 or shape.k == 0 or shape.k > ROUTER_MAX_D) return null;
+            const gy: c_int = if (tiled) @divTrunc(@as(c_int, @intCast(shape.rows)) + 7, 8) else @intCast(shape.rows);
+            var geo = metal.Geometry{ .grid = .{ @intCast(32 * shape.n), gy, 1 }, .tg = .{ 32, 1, 1 } };
+            geo.out(&.{ @intCast(shape.rows), @intCast(shape.n) }, .float32);
+            geo.dtype("T", dt);
+            geo.int("D", shape.k);
+            geo.int("E", shape.n);
+            geo.int("TILED", @as(c_int, @intFromBool(tiled)));
+            return geo;
+        }
 
-    /// Output `o`'s products, row by expert.
-    fn products(self: *const Router, o: usize, out: []f64) void {
-        const d = self.shape.k;
-        const xr = self.x[(o / self.shape.n) * d ..][0..d];
-        const wr = self.rt[(o % self.shape.n) * d ..][0..d];
-        for (out, xr, wr) |*t, p, q| t.* = p * q;
-    }
-
-    pub fn reference(self: *const Router, want: []f64, mag: []f64) !void {
-        var t: [ROUTER_MAX_D]f64 = undefined;
-        const terms = t[0..self.shape.k];
-        for (want, mag, 0..) |*w, *m, o| {
-            self.products(o, terms);
-            var sum: f64 = 0;
-            var abs: f64 = 0;
-            for (terms) |v| {
-                sum += v;
-                abs += @abs(v);
+        pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+            if (self.geometry(shape) == null) return false;
+            self.shape = shape;
+            _ = self.arena.reset(.retain_capacity);
+            const al = self.arena.allocator();
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rng = prng.random();
+            const d = shape.k;
+            self.x = try spread(al, rng, shape.rows * d, elemOf(dt));
+            self.rt = try spread(al, rng, shape.n * d, .f32);
+            switch (fill) {
+                .random => {},
+                // In the router's rows, which every row of the stream reads.
+                .nonfinite => plant(self.rt, d),
+                // Gate 4: a stream of ones over rows of 1, then 2^-12s, then -1: fp32 adds every small one, a half or
+                // bf16 sum drops those it meets beside the 1.
+                .stress => {
+                    @memset(self.x, 1);
+                    for (self.rt, 0..) |*v, i| v.* = if (i % d == 0) 1 else if (i % d == d - 1) -1 else 0x1p-12;
+                },
             }
-            w.* = sum;
-            m.* = if (std.math.isFinite(abs)) abs else 0;
+            self.rig.reset();
+            self.args = .{
+                try self.rig.input(dt, &.{ 1, @intCast(shape.rows), @intCast(d) }, self.x),
+                try self.rig.input(.float32, &.{ @intCast(shape.n), @intCast(d) }, self.rt),
+            };
+            return true;
         }
-    }
 
-    pub fn simulate(self: *const Router, acc: spec.Accum, order: spec.Order, out: []f64) !void {
-        var t: [ROUTER_MAX_D]f64 = undefined;
-        const terms = t[0..self.shape.k];
-        for (out, 0..) |*o, i| {
-            self.products(i, terms);
-            o.* = spec.sumIn(acc, order, terms);
+        pub fn run(self: *Self) !void {
+            try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
         }
-    }
 
-    fn wrapper(self: *Router) ![]const u8 {
-        var g = ops.Graph.init(self.rig.a, self.rig.stream());
-        defer g.deinit();
-        return self.rig.bytesOf(&.{try kernels.routerRows(&g, self.args[0], self.args[1])});
-    }
-};
+        pub fn count(self: *const Self) usize {
+            return self.shape.rows * self.shape.n;
+        }
+
+        /// Output `o`'s products, row by expert.
+        fn products(self: *const Self, o: usize, out: []f64) void {
+            const d = self.shape.k;
+            const xr = self.x[(o / self.shape.n) * d ..][0..d];
+            const wr = self.rt[(o % self.shape.n) * d ..][0..d];
+            for (out, xr, wr) |*t, p, q| t.* = p * q;
+        }
+
+        pub fn reference(self: *const Self, want: []f64, mag: []f64) !void {
+            var t: [ROUTER_MAX_D]f64 = undefined;
+            const terms = t[0..self.shape.k];
+            for (want, mag, 0..) |*w, *m, o| {
+                self.products(o, terms);
+                var sum: f64 = 0;
+                var abs: f64 = 0;
+                for (terms) |v| {
+                    sum += v;
+                    abs += @abs(v);
+                }
+                w.* = sum;
+                m.* = if (std.math.isFinite(abs)) abs else 0;
+            }
+        }
+
+        pub fn simulate(self: *const Self, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+            var t: [ROUTER_MAX_D]f64 = undefined;
+            const terms = t[0..self.shape.k];
+            for (out, 0..) |*o, i| {
+                self.products(i, terms);
+                o.* = spec.sumIn(acc, order, terms);
+            }
+        }
+
+        fn wrapper(self: *Self) ![]const u8 {
+            var g = ops.Graph.init(self.rig.a, self.rig.stream());
+            defer g.deinit();
+            return self.rig.bytesOf(&.{try kernels.routerRows(&g, self.args[0], self.args[1])});
+        }
+    };
+}
 
 fn routerDepth(shape: Shape) usize {
     return shape.k;
@@ -5304,16 +5310,24 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 3, .n = 1, .k = 2304 }, .{ .rows = 1, .n = 1, .k = 2304 } },
         .sums = .{ .f16 = 16, .exact = false, .why = "a half sum drops only the few small terms it meets beside the one" },
     }, null);
-    try set.add(Router, .init(set.a), .{
-        .name = "inkling2 router (few rows, f32)",
-        .accum = .f32,
-        .depth = routerDepth,
-        // Each product.
-        .ops = 1,
-        .out = .f32,
-        // A draft verify's rows, two rows and `small_rows`, over the model's experts.
-        .served = &.{ .{ .rows = 8, .n = EXPERTS, .k = 2304 }, .{ .rows = 2, .n = EXPERTS, .k = 2304 }, .{ .rows = kernels.small_rows, .n = EXPERTS, .k = 2304 } },
-    }, null);
+    const router_served = [_]Shape{ .{ .rows = 8, .n = EXPERTS, .k = 2304 }, .{ .rows = 2, .n = EXPERTS, .k = 2304 }, .{ .rows = kernels.small_rows, .n = EXPERTS, .k = 2304 } };
+    inline for (.{
+        .{ false, mlx.mlx_dtype.float32, "inkling2 router (few rows, f32)", false },
+        .{ true, mlx.mlx_dtype.float32, "inkling2 router tiled (few rows, f32)", true },
+        .{ true, mlx.mlx_dtype.bfloat16, "inkling2 router tiled (few rows, bf16)", true },
+    }) |r| {
+        try set.add(Router(r[0], r[1]), .init(set.a), .{
+            .name = r[2],
+            .accum = .f32,
+            .depth = routerDepth,
+            // Each product.
+            .ops = 1,
+            .out = .f32,
+            .nax = r[3],
+            // A draft verify's rows, two rows and `small_rows`, over the model's experts.
+            .served = &router_served,
+        }, null);
+    }
     inline for (dtypes) |dt| {
         try set.add(Norm(dt, false, false, 3), .init(set.a), .{
             .name = name("inkling2 norm (three streams)", dt),
@@ -5561,11 +5575,12 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
     };
-    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2, false, .float32), MarkovFoldBatch(4, false, .float32), MarkovFoldBatch(9, false, .float32), MarkovFoldBatch(2, true, .bfloat16), MarkovFoldBatch(4, true, .bfloat16), MarkovFoldBatch(6, true, .bfloat16), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false, false, 3), Norm(.bfloat16, true, false, 1), Norm(.bfloat16, false, true, 3), Norm(.bfloat16, false, true, 1), Norm(.float32, false, false, 3), Norm(.float32, true, false, 1), Norm(.float32, false, true, 3), Norm(.float32, false, true, 1), NormEx(.bfloat16, false, true, 3, false, true), NormEx(.bfloat16, false, true, 3, true, true), NormEx(.bfloat16, false, true, 3, true, false), NormEx(.float16, false, true, 3, true, true), NormEx(.float32, false, true, 3, true, false) }) |T| {
+    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2, false, .float32), MarkovFoldBatch(4, false, .float32), MarkovFoldBatch(9, false, .float32), MarkovFoldBatch(2, true, .bfloat16), MarkovFoldBatch(4, true, .bfloat16), MarkovFoldBatch(6, true, .bfloat16), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router(false, .float32), Router(true, .float32), Router(true, .bfloat16), Norm(.bfloat16, false, false, 3), Norm(.bfloat16, true, false, 1), Norm(.bfloat16, false, true, 3), Norm(.bfloat16, false, true, 1), Norm(.float32, false, false, 3), Norm(.float32, true, false, 1), Norm(.float32, false, true, 3), Norm(.float32, false, true, 1), NormEx(.bfloat16, false, true, 3, false, true), NormEx(.bfloat16, false, true, 3, true, true), NormEx(.bfloat16, false, true, 3, true, false), NormEx(.float16, false, true, 3, true, true), NormEx(.float32, false, true, 3, true, false) }) |T| {
         const k = set.kernels.items[at];
         at += 1;
-        // Off NAX the tensor-unit and NAX kernels are not dispatched.
-        const served = !k.spec.nax or @import("../../mlx/device.zig").naxAvailable();
+        const nax_now = @import("../../mlx/device.zig").naxAvailable();
+        // Off NAX the tensor-unit and tiled router paths are not dispatched; on NAX untiled router is not dispatched.
+        const served = if (T == Router(true, .float32) or T == Router(true, .bfloat16)) nax_now else if (T == Router(false, .float32)) !nax_now else (!k.spec.nax or nax_now);
         const p: *T = @ptrCast(@alignCast(k.ctx));
         if (served) for (k.spec.served) |shape| {
             try std.testing.expect(try p.prepare(shape, .random, 7));

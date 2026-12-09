@@ -59,13 +59,102 @@ pub fn placeholderKindOf(token: u32, mt: MediaTokens) ?std.meta.Tag(MediaItem) {
 
 pub const MEDIA_PLACEHOLDER_REJECT = "the rendered prompt does not carry one media placeholder per attached item: the chat template failed to render (see the server log), cannot place media in this message, or the text contains a literal media token";
 
+const scan_lanes = 16;
+
+/// 16-lane matcher for every non-zero placeholder id active in `MediaTokens`.
+const PlaceholderMatcher = struct {
+    const V = @Vector(scan_lanes, u32);
+    const M = @Vector(scan_lanes, u1);
+    const MB = @Vector(scan_lanes, bool);
+
+    img_id: u32,
+    vid_s_id: u32,
+    vid_id: u32,
+    aud_id: u32,
+    img_v: V,
+    vid_s_v: V,
+    vid_v: V,
+    aud_v: V,
+
+    fn init(mt: MediaTokens) PlaceholderMatcher {
+        return .{
+            .img_id = mt.config.image_token_id,
+            .vid_s_id = mt.video_sentinel,
+            .vid_id = mt.config.video_token_id,
+            .aud_id = mt.config.audio_token_id,
+            .img_v = @splat(mt.config.image_token_id),
+            .vid_s_v = @splat(mt.video_sentinel),
+            .vid_v = @splat(mt.config.video_token_id),
+            .aud_v = @splat(mt.config.audio_token_id),
+        };
+    }
+
+    inline fn anySet(self: PlaceholderMatcher) bool {
+        return self.img_id != 0 or self.vid_s_id != 0 or self.vid_id != 0 or self.aud_id != 0;
+    }
+
+    inline fn maskBlock(self: PlaceholderMatcher, v: V) M {
+        var m: M = @splat(0);
+        if (self.img_id != 0) m |= @bitCast(v == self.img_v);
+        if (self.vid_s_id != 0) m |= @bitCast(v == self.vid_s_v);
+        if (self.vid_id != 0) m |= @bitCast(v == self.vid_v);
+        if (self.aud_id != 0) m |= @bitCast(v == self.aud_v);
+        return m;
+    }
+
+    inline fn matchesScalar(self: PlaceholderMatcher, t: u32) bool {
+        if (t == 0) return false;
+        return (self.img_id != 0 and t == self.img_id) or
+            (self.vid_s_id != 0 and t == self.vid_s_id) or
+            (self.vid_id != 0 and t == self.vid_id) or
+            (self.aud_id != 0 and t == self.aud_id);
+    }
+
+    /// First placeholder index at or after `start`, or `ids.len` when none exists.
+    fn next(self: PlaceholderMatcher, ids: []const u32, start: usize) usize {
+        if (!self.anySet() or start >= ids.len) return ids.len;
+        var i = start;
+        while (i + scan_lanes <= ids.len) : (i += scan_lanes) {
+            const v: V = ids[i..][0..scan_lanes].*;
+            const mb: MB = @bitCast(self.maskBlock(v));
+            if (std.simd.firstTrue(mb)) |lane| return i + lane;
+        }
+        while (i < ids.len) : (i += 1) {
+            if (self.matchesScalar(ids[i])) return i;
+        }
+        return ids.len;
+    }
+};
+
+/// Count tokens in `prompt_ids` that match any active media placeholder id in `mt`.
+pub fn countPlaceholdersOf(prompt_ids: []const u32, mt: MediaTokens) usize {
+    const matcher = PlaceholderMatcher.init(mt);
+    if (!matcher.anySet()) return 0;
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i + scan_lanes <= prompt_ids.len) : (i += scan_lanes) {
+        const v: PlaceholderMatcher.V = prompt_ids[i..][0..scan_lanes].*;
+        count += @popCount(@as(u16, @bitCast(matcher.maskBlock(v))));
+    }
+    while (i < prompt_ids.len) : (i += 1) {
+        if (matcher.matchesScalar(prompt_ids[i])) count += 1;
+    }
+    return count;
+}
+
 /// The k-th placeholder the template rendered must be item k, by kind.
 pub fn placeholdersMatchOf(prompt_ids: []const u32, items: []const MediaItem, mt: MediaTokens) bool {
+    const matcher = PlaceholderMatcher.init(mt);
+    if (!matcher.anySet()) return items.len == 0;
     var k: usize = 0;
-    for (prompt_ids) |t| {
-        const kind = placeholderKindOf(t, mt) orelse continue;
+    var i: usize = 0;
+    while (i < prompt_ids.len) {
+        const hit = matcher.next(prompt_ids, i);
+        if (hit >= prompt_ids.len) break;
+        const kind = placeholderKindOf(prompt_ids[hit], mt).?;
         if (k == items.len or std.meta.activeTag(items[k]) != kind) return false;
         k += 1;
+        i = hit + 1;
     }
     return k == items.len;
 }
@@ -104,15 +193,17 @@ pub fn expandMedia(
     if (!placeholdersMatchOf(prompt_ids, items, mt)) return error.MediaPlaceholderMismatch;
     var ids = std.ArrayList(u32).empty;
     errdefer ids.deinit(allocator);
+    try ids.ensureTotalCapacity(allocator, prompt_ids.len);
     const media = try allocator.alloc(MediaSpan, items.len);
     errdefer allocator.free(media);
+    const matcher = PlaceholderMatcher.init(mt);
     var k: usize = 0;
     var images_before: usize = 0;
-    for (prompt_ids) |t| {
-        if (placeholderKindOf(t, mt) == null) {
-            try ids.append(allocator, t);
-            continue;
-        }
+    var run: usize = 0;
+    while (run < prompt_ids.len) {
+        const hit = matcher.next(prompt_ids, run);
+        if (hit > run) try ids.appendSlice(allocator, prompt_ids[run..hit]);
+        if (hit >= prompt_ids.len) break;
         const run_start = ids.items.len;
         if (items[k] == .video and mt.config.radio_vision) {
             const mask: ?[]const bool = if (k < item_keep.len) item_keep[k] else null;
@@ -121,10 +212,10 @@ pub fn expandMedia(
             try appendMediaRun(allocator, &ids, items[k], item_tokens[k], images_before, mt.config);
         }
         images_before += @intFromBool(items[k] == .image);
-        var first = run_start;
-        while (first < ids.items.len and placeholderKindOf(ids.items[first], mt) == null) first += 1;
+        const first = matcher.next(ids.items, run_start);
         media[k] = .{ .start = @intCast(first), .key = item_keys[k] };
         k += 1;
+        run = hit + 1;
     }
     return .{ .ids = try ids.toOwnedSlice(allocator), .media = media };
 }
@@ -133,22 +224,25 @@ pub fn expandMedia(
 /// the splice fills); the item's span starts at the run's first placeholder.
 pub fn expandRuns(allocator: std.mem.Allocator, prompt_ids: []const u32, items: []const MediaItem, runs: []const []const u32, item_keys: []const u64, mt: MediaTokens) !ExpandedPrompt {
     if (runs.len != items.len or !placeholdersMatchOf(prompt_ids, items, mt)) return error.MediaPlaceholderMismatch;
-    var ids = std.ArrayList(u32).empty;
+    var total_len: usize = prompt_ids.len - items.len;
+    for (runs) |r| total_len = std.math.add(usize, total_len, r.len) catch return error.OutOfMemory;
+    var ids = try std.ArrayList(u32).initCapacity(allocator, total_len);
     errdefer ids.deinit(allocator);
     const media = try allocator.alloc(MediaSpan, items.len);
     errdefer allocator.free(media);
+    const matcher = PlaceholderMatcher.init(mt);
     var k: usize = 0;
-    for (prompt_ids) |t| {
-        if (placeholderKindOf(t, mt) == null) {
-            try ids.append(allocator, t);
-            continue;
-        }
+    var run: usize = 0;
+    while (run < prompt_ids.len) {
+        const hit = matcher.next(prompt_ids, run);
+        if (hit > run) try ids.appendSlice(allocator, prompt_ids[run..hit]);
+        if (hit >= prompt_ids.len) break;
         const run_start = ids.items.len;
         try ids.appendSlice(allocator, runs[k]);
-        var first = run_start;
-        while (first < ids.items.len and placeholderKindOf(ids.items[first], mt) == null) first += 1;
+        const first = matcher.next(ids.items, run_start);
         media[k] = .{ .start = @intCast(first), .key = item_keys[k] };
         k += 1;
+        run = hit + 1;
     }
     return .{ .ids = try ids.toOwnedSlice(allocator), .media = media };
 }
@@ -425,4 +519,44 @@ test "mediaRunTokens: the length check before the tower is the length the expans
     defer testing.allocator.free(out.ids);
     defer testing.allocator.free(out.media);
     try testing.expectEqual(out.ids.len, prompt.len - items.len + mediaRunTokens(&items, &config));
+}
+
+test "vectorized placeholder count, match, and expand agree with scalar across 16-lane boundaries" {
+    const a = testing.allocator;
+    var cfg = model_mod.ModelConfig{};
+    cfg.qwen_vision = true;
+    cfg.image_token_id = 9;
+    cfg.video_token_id = 8;
+    cfg.audio_token_id = 6;
+    const mt = MediaTokens{ .config = &cfg, .video_sentinel = 12 };
+    const img_a = [_]chat_mod.ImageData{.{ .pixels = "a", .width = 1, .height = 1 }};
+    const one_img = [_]MediaItem{.{ .image = &img_a }};
+
+    // Unset ids count 0 even on all-zero prompts; shared ids count once per token.
+    const zeros: [35]u32 = @splat(0);
+    const empty_cfg = model_mod.ModelConfig{};
+    try testing.expectEqual(@as(usize, 0), countPlaceholdersOf(&zeros, .{ .config = &empty_cfg }));
+    var shared_cfg = model_mod.ModelConfig{};
+    shared_cfg.image_token_id = 9;
+    shared_cfg.video_token_id = 9;
+    const nines: [35]u32 = @splat(9);
+    try testing.expectEqual(@as(usize, 35), countPlaceholdersOf(&nines, .{ .config = &shared_cfg, .video_sentinel = 9 }));
+
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 65 }) |text_len| {
+        const ids = try a.alloc(u32, text_len * 2 + 1);
+        defer a.free(ids);
+        @memset(ids[0..text_len], 7);
+        ids[text_len] = 9;
+        @memset(ids[text_len + 1 ..], 5);
+
+        try testing.expectEqual(@as(usize, 1), countPlaceholdersOf(ids, mt));
+        try testing.expect(placeholdersMatchOf(ids, &one_img, mt));
+
+        const out = try expandMediaPlaceholders(a, ids, &one_img, &.{4}, &.{11}, &cfg);
+        defer a.free(out.ids);
+        defer a.free(out.media);
+        try testing.expectEqual(text_len * 2 + 4, out.ids.len);
+        try testing.expectEqual(@as(u32, @intCast(text_len)), out.media[0].start);
+        try testing.expectEqualSlices(u32, &.{ 9, 9, 9, 9 }, out.ids[text_len..][0..4]);
+    }
 }

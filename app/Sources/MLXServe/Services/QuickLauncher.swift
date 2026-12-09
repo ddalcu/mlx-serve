@@ -154,19 +154,22 @@ enum QuickLauncherLogic {
         return !existing.contains(current)
     }
 
-    /// Launcher turns are plain chat: no tools, no MCP, no thinking, no voice
-    /// styling — a quick question deserves a fast, clean answer.
-    ///
-    /// The app-level agent's PERSONA and sampling do apply (that's what picking
-    /// one means), but its tool loop deliberately does not: this panel has no
-    /// tool-call cards and no approval surface, so a loop here would run blind.
-    /// "Open in chat" is one keystroke away, and that window has both.
+    /// Forward the resolved agent settings (including tools and MCP) so
+    /// capabilities advertised to the model match what the launcher can run.
     static func turnConfig(resolved: ResolvedAgentSettings = ResolvedAgentSettings()) -> ChatTurnEngine.TurnConfig {
-        var config = ChatTurnEngine.TurnConfig.from(resolved)
-        config.agentMode = false
-        config.mcpMode = false
-        config.tools = []
-        return config
+        ChatTurnEngine.TurnConfig.from(resolved)
+    }
+
+    /// Quick Launcher has no interactive approval UI: auto-approve only what
+    /// `ApprovalPolicy` treats as read-only and reject everything else.
+    static func isToolApproved(_ toolName: String) -> Bool {
+        ApprovalPolicy.decide(
+            tool: toolName,
+            autonomy: .readOnly,
+            arguments: [:],
+            rawArguments: "",
+            workingDirectory: nil
+        ) == .allow
     }
 
     // MARK: Geometry
@@ -413,7 +416,7 @@ final class QuickLauncherController: NSObject, ObservableObject, NSWindowDelegat
         let resolved = appState.resolvedAgentSettings(agentId: appState.defaultAgentId)
         appState.chatEngine.runTurn(sessionId: sid, userText: text, images: nil, videos: nil, audio: nil,
                                     config: QuickLauncherLogic.turnConfig(resolved: resolved),
-                                    approval: { _ in false })
+                                    approval: { tc in QuickLauncherLogic.isToolApproved(tc.name) })
         updatePanelFrame(keepTopEdge: true)
     }
 

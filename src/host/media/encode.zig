@@ -18,7 +18,7 @@ const http_server = @import("../http/server.zig");
 const loadedSupportsVideo = @import("../api/models.zig").loadedSupportsVideo;
 const MediaItem = @import("placeholders.zig").MediaItem;
 const collectMediaItems = @import("placeholders.zig").collectMediaItems;
-const placeholderKindOf = @import("placeholders.zig").placeholderKindOf;
+const countPlaceholdersOf = @import("placeholders.zig").countPlaceholdersOf;
 const MEDIA_PLACEHOLDER_REJECT = @import("placeholders.zig").MEDIA_PLACEHOLDER_REJECT;
 const placeholdersMatchOf = @import("placeholders.zig").placeholdersMatchOf;
 const expandMedia = @import("placeholders.zig").expandMedia;
@@ -206,8 +206,7 @@ pub fn prepareMultimodalItems(allocator: std.mem.Allocator, lm: *LoadedModel, co
     }
     // Before the encode: a mismatch is the client's, and cheap to refuse.
     if (!placeholdersMatchOf(prompt_ids.*, items, mt)) {
-        var rendered: usize = 0;
-        for (prompt_ids.*) |t| rendered += @intFromBool(placeholderKindOf(t, mt) != null);
+        const rendered = countPlaceholdersOf(prompt_ids.*, mt);
         log.warn("  media: the prompt renders {d} placeholder(s) for {d} item(s); a `jinja render failed` line above means the generic fallback rendered none\n", .{ rendered, items.len });
         return error.MediaPlaceholderMismatch;
     }

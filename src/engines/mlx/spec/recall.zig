@@ -1082,37 +1082,13 @@ fn readAt(fd: c_int, dest: []u8, at: u64) bool {
     return true;
 }
 
+const StatfsBuf = @import("../../../sdk/util/statfs.zig").Statfs;
+const statfs = @import("../../../sdk/util/statfs.zig").statfs;
+
 /// The volume over `path` holds at least `want` bytes free, or Recall's writes pause.
 /// Plain `statfs` f_bavail — conservative on purpose: the purgeable-aware probe
 /// lives in the engine unit (`engines/mlx/cache/ssd/disk_tier.zig`), and the sdk
 /// must not reach into it. Pausing early only leaves a shorter record.
-/// macOS `struct statfs`, leading fields only; the rest is slack. Mirrors the
-/// engine unit's probe (`engines/mlx/cache/ssd/disk_tier.zig`) without reaching
-/// into it — the sdk must not import engine code.
-const StatfsBuf = if (builtin.os.tag.isDarwin())
-    extern struct {
-        f_bsize: u32,
-        f_iosize: i32,
-        f_blocks: u64,
-        f_bfree: u64,
-        f_bavail: u64,
-        f_files: u64,
-        f_ffree: u64,
-        tail: [4096]u8,
-    }
-else
-    extern struct {
-        f_type: i64,
-        f_bsize: i64,
-        f_blocks: u64,
-        f_bfree: u64,
-        f_bavail: u64,
-        f_files: u64,
-        f_ffree: u64,
-        tail: [512]u8,
-    };
-extern "c" fn statfs(path: [*:0]const u8, buf: *StatfsBuf) c_int;
-
 fn diskHasRoom(path: []const u8, want: u64) bool {
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     if (path.len >= buf.len) return false;

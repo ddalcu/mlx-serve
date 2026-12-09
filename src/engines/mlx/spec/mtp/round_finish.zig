@@ -5,6 +5,7 @@ const transformer_mod = @import("../../transformer.zig");
 const log = @import("../../../../sdk/util/log.zig");
 const io_util = @import("../../../../sdk/util/io_util.zig");
 const group_planner = @import("../mtp_group_planner.zig");
+const mtp_acceptance = @import("../../../../sdk/spec/mtp_acceptance.zig");
 const Transformer = transformer_mod.Transformer;
 const chain_mod = @import("chain.zig");
 const DrafterStepResult = @import("../drafter.zig").DrafterStepResult;
@@ -329,6 +330,9 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         }
         _ = mlx.mlx_vector_array_append_value(eval_vec, new_hidden);
         _ = mlx.mlx_vector_array_append_value(eval_vec, verify_hidden_all);
+        for (st.dflash_caps[0..st.dflash_caps_len]) |c| if (c.ctx != null) {
+            _ = mlx.mlx_vector_array_append_value(eval_vec, c);
+        };
         try mlx.check(mlx.mlx_async_eval(eval_vec));
     }
     dispatch_lap.stop(&self.mtp_trace, .dispatch);
@@ -339,10 +343,14 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         c.deinit(allocator);
         self.mtp_cache.?.truncate(mtp_off0, s) catch {};
     };
-    if (mtpLazyPredraftAllowedFor(self.mtpLazyGate(st, !stochastic, group_argmax or prepared))) {
+    const stochastic_lazy_ok = stochastic and corr_batch.ctx != null and accept_defer_vec.ctx == null and self.acceptPrefixFor(chain.lookup) == mtp_acceptance.exactPrefix;
+    if (mtpLazyPredraftAllowedFor(self.mtpLazyGate(st, !stochastic or stochastic_lazy_ok, group_argmax or prepared))) {
         const lazy_lap = SubLap.start(tracing, self.timer.io);
         lazy_planned = true;
-        lazy = try self.mtpLazyPreDraft(allocator, chain, verify_argmax.lazy(), verify_hidden_all);
+        lazy = if (stochastic)
+            try self.mtpLazyPreDraftStochastic(allocator, chain, accept_p_vec, accept_q_vec, corr_batch, verify_hidden_all)
+        else
+            try self.mtpLazyPreDraft(allocator, chain, verify_argmax.lazy(), verify_hidden_all);
         lazy_lap.stop(&self.mtp_trace, .chain);
         if (chain_mod.mtp_lazy_fail_after_dispatch and lazy != null) return error.MtpLazyInjected;
     }
@@ -395,6 +403,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             defer_data = defer_ptr[0..m];
         }
         accepted = self.acceptPrefixFor(chain.lookup)(p_data[0..m], q_data, defer_data, &self.prng);
+        greedy_raw = accepted;
         accepted = capAcceptedForTokenBudget(
             accepted,
             self.completion_tokens,
@@ -502,6 +511,24 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
 
     // ── Phase 5b: commit / rollback the trunk ──
     st.retained = mtpRetained(accepted);
+    if (st.dflash_caps_len > 0) {
+        const caps = st.dflash_caps[0..st.dflash_caps_len];
+        const n_commit: u32 = 1 + accepted;
+        if (n_commit == st.verify_len) {
+            try self.dflashPark(allocator, caps, n_commit);
+        } else {
+            var sliced: [16]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (sliced[0..caps.len]) |a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a);
+            };
+            for (caps, sliced[0..caps.len]) |full, *out| {
+                out.* = mlx.mlx_array_new();
+                const fsh = mlx.getShape(full);
+                try mlx.check(mlx.mlx_slice(out, full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(n_commit), fsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            }
+            try self.dflashPark(allocator, sliced[0..caps.len], n_commit);
+        }
+    }
     if (mtpFullAccept(accepted, m, st.verify_len)) {
         const tokens = try allocator.alloc(u32, 1 + m);
         tokens[0] = t1;

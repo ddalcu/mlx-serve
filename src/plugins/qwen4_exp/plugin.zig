@@ -63,7 +63,7 @@ fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) c
         .head => t.lm_head_b,
     };
     if (sc.ctx != null) {
-        const qp = t.quantParamsFor(w, sc);
+        const qp = t.quantParamsHinted(w, sc, t.config.hidden_size);
         out.* = .{ .w = .{ .ctx = w.ctx }, .scales = .{ .ctx = sc.ctx }, .biases = .{ .ctx = bi.ctx }, .bits = @intCast(qp.bits), .group_size = qp.group_size };
     } else {
         out.* = .{ .w = .{ .ctx = w.ctx }, .scales = .{ .ctx = null }, .biases = .{ .ctx = null }, .bits = 0, .group_size = 0 };
@@ -655,4 +655,34 @@ test "qwen4_exp batched forward: an M-RoPE slot runs at its cache position, its 
     engineBatch().* = &.{};
     var c: ForwardCtx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     try std.testing.expectEqual(@as(u32, 3800), batchedCachePos(&f, 0, &c));
+}
+
+test "qwen4_exp trunk_weight: a head quantized away from the model default resolves its own bits and group" {
+    const hidden: c_int = 256;
+    const vocab: c_int = 8;
+    var codes: [8 * 64]u32 = @splat(0);
+    var sc: [8 * 2]f32 = @splat(1);
+    const w = mlx.mlx_array_new_data(&codes, &[_]c_int{ vocab, @divExact(hidden, 4) }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(w);
+    const s = mlx.mlx_array_new_data(&sc, &[_]c_int{ vocab, @divExact(hidden, 128) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(s);
+
+    var m: Model = undefined;
+    m.trunk.bits_cache = .{};
+    m.trunk.config = std.mem.zeroes(@TypeOf(m.trunk.config));
+    m.trunk.config.quant_mode = .affine;
+    m.trunk.config.quant_bits = 8;
+    m.trunk.config.quant_group_size = 64;
+    m.trunk.config.hidden_size = hidden;
+    m.trunk.lm_head_w = w;
+    m.trunk.lm_head_s = s;
+    m.trunk.lm_head_b = .{ .ctx = null };
+
+    var out: quant_abi.Weight = .{};
+    try std.testing.expect(trunkWeight(&m, .head, &out).isOk());
+    try std.testing.expectEqual(@as(u8, 8), out.bits);
+    try std.testing.expectEqual(@as(u32, 128), out.group_size);
+    const later = m.trunk.quantParamsHinted(w, s, hidden);
+    try std.testing.expectEqual(@as(u32, 8), later.bits);
+    try std.testing.expectEqual(@as(u32, 128), later.group_size);
 }

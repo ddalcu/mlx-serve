@@ -766,8 +766,9 @@ pub fn applyReasoningMask(
     std.debug.assert(mask.len == tb.bytes.len);
     var n: usize = 0;
     const rest = p.closerText()[state.close_match..];
-    const partial = if (state.close_match > 0) tb.by_first[rest[0]] else &.{};
-    for ([_][]const u32{ p.closer_span_candidates, partial }) |candidates| {
+    const partial_single: []const u32 = if (state.close_match > 0) tb.by_first_single[rest[0]] else &.{};
+    const partial_multi: []const u32 = if (state.close_match > 0) tb.by_first_multi[rest[0]].items(.id) else &.{};
+    for ([_][]const u32{ p.closer_span_candidates, partial_single, partial_multi }) |candidates| {
         for (candidates) |id| {
             if (id >= mask.len or (n > 0 and !mask[id])) continue;
             const bytes = tb.bytes[id] orelse continue;
