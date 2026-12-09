@@ -3939,9 +3939,9 @@ test "dist: a worker runs rank 0's fused MoE cap over its own; a cap past its la
         try t.expectError(error.DistBadMessage, got.takeIdMsg(past));
     }
     try t.expectEqual(@as(u8, 8), got.moe_rows);
-    // A peer of an older version fixed its cap at build time.
+    // A version 6 peer fixed its cap at build time.
     var old = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
-    old[1] = VERSION - 1;
+    old[1] = 6;
     try t.expectError(error.DistProtocolMismatch, Hello.parse(old));
 }
 
