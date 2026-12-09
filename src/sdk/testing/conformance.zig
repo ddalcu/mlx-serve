@@ -66,7 +66,8 @@ pub const Subject = struct {
     claims: []const []const u8 = &.{},
     table: Table,
     fixture: fixture.Fixture,
-    /// The `Host` table a media load is handed (`LoadCtx.host`); null = none, as a test host has.
+    /// The `Host` table its model and media loads are handed (`LoadCtx.host`); null = the process's, as a served load
+    /// gets it.
     host: ?*const @import("../../abi/host.zig").Host = null,
 
     pub const Table = union(sdk_plugin.Kind) {
@@ -231,7 +232,7 @@ pub const Loaded = struct {
         zero_experts: bool = false,
         /// On the GPU stream (the stream's reads land behind Metal events), not the CPU's.
         gpu: bool = false,
-        /// The `Host` table the load is handed (`LoadCtx.host`); null = none, as a test host has.
+        /// The `Host` table the load is handed (`LoadCtx.host`); null = the process's, as a served load gets it.
         host: ?*const @import("../../abi/host.zig").Host = null,
     };
 
@@ -268,7 +269,7 @@ pub const Loaded = struct {
         }
         const src = weights.source();
         var why: Verdict = .{};
-        self.model = table.load(&.{ .model_dir = .of(self.staged.path), .dir = &self.staged.dir, .parsed = &self.parsed, .settings_json = .of(opts.settings), .stream = .{ .ctx = self.stream.ctx }, .stream_kind = .of(mlx.streamIsGpu(self.stream)), .weights = &src, .host = opts.host }, &why) orelse {
+        self.model = table.load(&.{ .model_dir = .of(self.staged.path), .dir = &self.staged.dir, .parsed = &self.parsed, .settings_json = .of(opts.settings), .stream = .{ .ctx = self.stream.ctx }, .stream_kind = .of(mlx.streamIsGpu(self.stream)), .weights = &src, .host = opts.host orelse (@import("../host_process.zig").process() catch null) }, &why) orelse {
             // A plugin whose kernels this device cannot run says so by name; the suite has nothing to check here.
             if (why.code == .unsupported) return error.UnsupportedOnThisDevice;
             return fail(name, "load of its fixture", why.why);
@@ -408,7 +409,7 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     const v = t.parse(&dir, .of("{"), .{}, null, true, &bad);
     if (v.isOk() or v.why.len == 0 or bad.private != null) return fail(name, "a broken config.json is not refused by name", .{});
 
-    var pack = Loaded.open(io, a, name, t, fx) catch |e| if (e == error.UnsupportedOnThisDevice) return else return e;
+    var pack = Loaded.openWith(io, a, name, t, fx, .{ .host = s.host }) catch |e| if (e == error.UnsupportedOnThisDevice) return else return e;
     defer pack.close();
     try expectParsed(name, &pack.parsed);
 
@@ -434,21 +435,21 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     if (attention == 0 and b1.kv_per_token != 0) return fail(name, "bills KV with no attention layer", .{});
 
     inline for (@typeInfo(model_abi.Mode).@"enum".field_names) |f| try expectForward(a, &pack, @field(model_abi.Mode, f));
-    if (pack.parsed.caps.experts_stream) try expectStreamedExperts(io, a, name, t, fx);
+    if (pack.parsed.caps.experts_stream) try expectStreamedExperts(io, a, name, t, fx, s.host);
 }
 
 /// A plugin that streams its experts (`Caps.experts_stream`) serves the same logits streamed as in memory, over its
 /// fixture with the routed experts affine 8-bit (what the stream reads). The streamed load's map holds them zeroed, so
-/// only a load that reads them from the pack matches.
-pub fn expectStreamedExperts(io: std.Io, a: Allocator, name: []const u8, t: *const model_abi.ModelTable, fx: fixture.Fixture) !void {
+/// only a load that reads them from the pack matches. `host` is each load's `LoadCtx.host` (`Subject.host`).
+pub fn expectStreamedExperts(io: std.Io, a: Allocator, name: []const u8, t: *const model_abi.ModelTable, fx: fixture.Fixture, host: ?*const @import("../../abi/host.zig").Host) !void {
     // Said, not skipped: the registry runs every plugin in one test, and a skip would end it at the first.
     if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) {
         std.debug.print("conformance: plugin {s}: streamed experts unchecked here (no expert streamer or no real GPU)\n", .{name});
         return;
     }
-    var resident = try Loaded.openWith(io, a, name, t, fx, .{ .quantize_experts = true, .gpu = true });
+    var resident = try Loaded.openWith(io, a, name, t, fx, .{ .quantize_experts = true, .gpu = true, .host = host });
     defer resident.close();
-    var live = try Loaded.openWith(io, a, name, t, fx, .{ .quantize_experts = true, .zero_experts = true, .gpu = true, .settings = "{\"stream_experts\":true}" });
+    var live = try Loaded.openWith(io, a, name, t, fx, .{ .quantize_experts = true, .zero_experts = true, .gpu = true, .settings = "{\"stream_experts\":true}", .host = host });
     defer live.close();
     try expectSameLogits(name, try promptThenStep(a, &resident), try promptThenStep(a, &live), "streamed experts serve other logits than the same experts in memory");
     // A batched decode over two row groups of 8 (GLM's) serves streamed what it serves in memory; a streamed load may
@@ -654,7 +655,7 @@ fn expectMedia(io: std.Io, a: Allocator, subject: Subject, t: *const media_abi.M
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var why: Verdict = .{};
-    const e = t.load(&.{ .model_dir = .of(staged.path), .dir = dir, .stream = .{ .ctx = s.ctx }, .host = subject.host }, &why) orelse return fail(name, "load of its fixture", why.why);
+    const e = t.load(&.{ .model_dir = .of(staged.path), .dir = dir, .stream = .{ .ctx = s.ctx }, .host = subject.host orelse (@import("../host_process.zig").process() catch null) }, &why) orelse return fail(name, "load of its fixture", why.why);
     defer t.unload(e);
     if (t.set_loras) |f| try expectOk(name, "clearing the LoRA stack", f(e, .{}));
 

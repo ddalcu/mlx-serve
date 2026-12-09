@@ -9,6 +9,7 @@ in, `vae_config.json`, `qwen.tiktoken` via `tokenizer.loadTiktoken`); ours: `dda
 - `plugin.zig`: the media table (the music job, WAV out) and the tiny conformance pack.
 - `config.zig`: claims (`model_type: yue2`, complete once `vae.safetensors` lands), music route, bills.
 - `yue2.zig`: engine, prompt protocol, sampler, AR/NAR forwards, decoder; verbatim Scope oracle at the bottom.
+- `kernels.zig`, `contract.zig`, `kernels/`: batched/offset QKV+norm+RoPE and 2-stage parallel GPU sampler.
 
 ## Request contract
 `prompt` (style tags), `lyrics` (structure tags on their own lines), `cot` (`full` | `melody` | `off`), `abc` (an
@@ -25,7 +26,7 @@ refused before any forward.
 - The decode tile size never moves the audio (halo covers the receptive field).
 
 ## Shared blocks
-- `sdk/blocks/vae/snake.snakeBetaLog` (the decoder's Snake). Before/after on the tiny pack: bit-equal WAV.
+- `sdk/blocks/vae/snake.snakeBetaLog` and `sdk/blocks/vae/oobleck` (fused Snake/res+Snake and odd/even polyphase `conv_transpose1d`).
 
 ## Known issues
 - The planned ABC score rides the streamed `complete` event in the legacy path; the media `encode` carries the WAV

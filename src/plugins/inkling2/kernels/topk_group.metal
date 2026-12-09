@@ -1,9 +1,11 @@
 // Inkling 2, a few rows: fused topK router selection + expert tile grouping in one launch (bit-identical to
 // topk.metal + group.metal). Ranks up to RPAR = TG / E rows in parallel, then groups all N = S * KSEL picks into
-// tiles of at most 4 picks of one expert. grid (TG, 1, 1), threadgroup (TG, 1, 1) with TG = RPAR * E.
-// Outputs: IDX [1, S, KSEL] u32, WTS [1, S, KSEL] f32, TEXP [N] u32, TCNT [N] u32, TPICK [N * 4] u32.
+// tiles of at most BM (4 or 8) picks of one expert. grid (TG, 1, 1), threadgroup (TG, 1, 1) with TG = RPAR * E.
+// Outputs: IDX [1, S, KSEL] u32, WTS [1, S, KSEL] f32, TEXP [max_tiles] u32, TCNT [max_tiles] u32, TPICK [max_tiles * BM] u32.
 constexpr uint NSG = TG / 32;
 constexpr uint RPAR = TG / E;
+constexpr uint BM_SHIFT = (BM == 8) ? 3u : 2u;
+constexpr uint BM_MASK = uint(BM) - 1u;
 threadgroup float key[RPAR * E];
 threadgroup float raw[RPAR * KSEL];
 threadgroup uint sel_r[RPAR * KSEL];
@@ -14,6 +16,7 @@ const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint S = SC_shape[0];
 const uint N = S * KSEL;
+const uint max_tiles = min(N, uint(E) + (N - 1u) / uint(BM));
 const uint slot_r = tid / E;
 const uint e = tid % E;
 const float rb_e = RB[e];
@@ -48,7 +51,7 @@ uint cnt = 0;
 if (tid < E) {
     for (uint p = 0; p < N; ++p) cnt += (idx_s[p] == tid) ? 1u : 0u;
 }
-const uint my_tiles = (cnt + 3u) >> 2;
+const uint my_tiles = (cnt + BM_MASK) >> BM_SHIFT;
 const uint sg_off = simd_prefix_exclusive_sum(my_tiles);
 const uint sg_tot = simd_sum(my_tiles);
 if (lane == 0) sg_sums[sg] = sg_tot;
@@ -62,17 +65,17 @@ if (tid < E && cnt > 0u) {
     const uint base = sg_base + sg_off;
     for (uint t = 0; t < my_tiles; ++t) {
         TEXP[base + t] = tid;
-        TCNT[base + t] = min(4u, cnt - (t << 2));
+        TCNT[base + t] = min(uint(BM), cnt - (t << BM_SHIFT));
     }
     uint k = 0;
     for (uint p = 0; p < N; ++p) {
         if (idx_s[p] == tid) {
-            TPICK[((base + (k >> 2)) << 2) + (k & 3u)] = p;
+            TPICK[((base + (k >> BM_SHIFT)) << BM_SHIFT) + (k & BM_MASK)] = p;
             ++k;
         }
     }
 }
-for (uint t = tot + tid; t < N; t += TG) {
+for (uint t = tot + tid; t < max_tiles; t += TG) {
     TEXP[t] = 0xFFFFFFFFu;
     TCNT[t] = 0u;
 }

@@ -6,7 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpat
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BASE, encodePng, generate, listModels, pickModel, runFfmpeg, unload } from "./gen.mjs";
+import { AUTH, BASE, encodePng, generate, listModels, pickModel, runFfmpeg, unload } from "./gen.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REMOTION = "4.0.535";
@@ -38,7 +38,7 @@ async function transcribe(file, model) {
   form.append("response_format", "verbose_json");
   form.append("timestamp_granularities[]", "word");
   form.append("timestamp_granularities[]", "segment");
-  const res = await fetch(BASE + "/v1/audio/transcriptions", { method: "POST", body: form });
+  const res = await fetch(BASE + "/v1/audio/transcriptions", { method: "POST", headers: AUTH, body: form });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`/v1/audio/transcriptions: HTTP ${res.status}: ${await res.text()}`);
   return transcriptWords(await res.json());

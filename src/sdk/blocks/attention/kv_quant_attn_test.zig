@@ -283,6 +283,26 @@ test "qkv decode simdgroup-matrix kernel: a NAX GPU serves the read under a bias
     try testing.expect(kv_quant_attn.qkv_dec_mma_calls > before);
 }
 
+test "qkv decode simdgroup-matrix kernel: alternating split counts reuse cached decode and merge configs" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const was = kv_quant_attn.qkv_dec_mma_override;
+    defer kv_quant_attn.qkv_dec_mma_override = was;
+    kv_quant_attn.qkv_dec_mma_override = true;
+    // Bar: distinct split counts each build once and hit on every alternating repeat.
+    try qkvDecParityBias(24, 8, 128, 8, 512, .heads_sinks);
+    try qkvDecParityBias(24, 8, 128, 8, 2600, .heads_sinks);
+    const dec_before = kv_quant_attn.qkv_dec_mma_cfg_cache.builds;
+    const merge_before = kv_quant_attn.qkv_merge_cfg_cache.builds;
+    try qkvDecParityBias(24, 8, 128, 8, 192, .heads_sinks);
+    try testing.expectEqual(dec_before + 1, kv_quant_attn.qkv_dec_mma_cfg_cache.builds);
+    try testing.expectEqual(merge_before + 1, kv_quant_attn.qkv_merge_cfg_cache.builds);
+    try qkvDecParityBias(24, 8, 128, 8, 512, .heads_sinks);
+    try qkvDecParityBias(24, 8, 128, 8, 2600, .heads_sinks);
+    try qkvDecParityBias(24, 8, 128, 8, 192, .heads_sinks);
+    try testing.expectEqual(dec_before + 1, kv_quant_attn.qkv_dec_mma_cfg_cache.builds);
+    try testing.expectEqual(merge_before + 1, kv_quant_attn.qkv_merge_cfg_cache.builds);
+}
+
 fn qkvVerParityCase(h_q: c_int, h_kv: c_int, d: c_int, bits: u8, t_prefill: usize, t_q: c_int) !void {
     return qkvVerParityCaseWith(h_q, h_kv, d, bits, t_prefill, t_q, false);
 }

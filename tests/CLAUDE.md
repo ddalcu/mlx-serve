@@ -65,7 +65,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_index_page.sh` **H** console at GET / · `test_route_404_no_load.sh` unknown path loads nothing
 - `test_headless_spec_flags.sh` **H** headless honours spec flags, 404 before resolution
 - `test_providers.sh` **H** upstream providers via stubs · `test_launch_cmd.sh` `mlx-serve launch <agent>`
-- `test_launch_script.sh` **H** GET /launch · `test_website_agent_install.sh` **H** website/agent.sh · `test_opencode_probe.sh` **H**
+- `test_launch_script.sh` **H** GET /launch · `test_website_agent_install.sh` **H** website/agent.sh
 - `test_run_quiet.sh` **H** REPL greeting has no discovery noise · `test_partial_download.sh` **H** interrupted pull resumes
 - `test_hf_endpoint.sh` **H** `pull` through `HF_ENDPOINT` (a stub hub): files land, the token rides to it, a non-URL is ignored
 - `test_pull_registers_org_id.sh` **H** `/api/pull org/name` id · `test_lan_share.sh`, `test_lan_peer_key.sh` two servers over LAN
@@ -141,7 +141,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_plugin_kit.sh` **H** the kit builds `_example` and `_example_engine` from itself; `plugin new|check|fixture|install`; a kit-built dylib serves its pack, the engine its named folder
 
 **Architectures (live)**
-- `test_qwen4_exp.sh` **E** Flash Next (external PLE or embedded `shards.N` / `shard_N`) · `test_qwen4_mtp_{padded_head,head_persist}.sh` **E** its MTP head
+- `test_qwen4_head_quant.sh` **E** a gs 128 head in a gs 64 Qwen4 pack boots and answers · `test_qwen4_exp.sh` **E** Flash Next (external PLE or embedded `shards.N` / `shard_N`) · `test_qwen4_mtp_{padded_head,head_persist}.sh` **E** its MTP head
 - `test_qsa_nax_prefill.py` **R** QSA NAX prefill · `qsa_nax_precision.py` float64 QSA kernel oracle
 - `test_dsv4.sh` **E**, `test_dsv41.sh` **E** DeepSeek V4/V4.1 · `test_bailing_hybrid.sh` **E** Ling 3.0
 - `test_text_lora.sh` **E** LoRA on a text model (Inkling 2: `--lora` fold, `--lora-module` alias, cold reload, quantized refusal; qwen3_5: an mlx-lm adapter unfused, zero-B bit-equal, stray and MoE refusals)

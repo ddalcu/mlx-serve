@@ -1,0 +1,2135 @@
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
+index cdc991f..4a1ce70 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
+@@ -43,10 +43,33 @@ MeshGroup::MeshGroup(
+   // Create the mesh implementation objects
+   for (int w = 0; w < n_wires_; w++) {
+     meshes_.emplace_back(
+-        rank_, size_, connections_[w], buffers_[w], scatter_buffers_[w]);
++        rank_,
++        size_,
++        connections_[w],
++        buffers_[w],
++        scatter_buffers_[w],
++        n_wires_);
+   }
+ }
+ 
++MeshGroup::~MeshGroup() {
++  // Stop wide reduction workers before tearing down any RDMA resources.
++  for (auto& mesh : meshes_) {
++    mesh.stop_workers();
++  }
++  // Destroy QPs and CQs before deregistering MRs so no QP still references a
++  // freed memory region; connections_'s destructor then deallocates PDs and
++  // closes devices after all buffers have deregistered.
++  for (auto& wire : connections_) {
++    for (auto& conn : wire) {
++      conn.destroy_queues();
++    }
++  }
++  meshes_.clear();
++  scatter_buffers_.clear();
++  buffers_.clear();
++}
++
+ void MeshGroup::initialize() {
+   // Create the queue pairs
+   for (auto& wire : connections_) {
+@@ -198,7 +221,12 @@ void MeshGroup::all_gather(const void* input, void* output, size_t n_bytes) {
+   auto in_ptr = static_cast<const char*>(input);
+   auto out_ptr = static_cast<char*>(output);
+   split_wires(n_bytes, n_bytes, [&](int w, int64_t offset, int64_t n) {
+-    meshes_[w].all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
++    if (static_cast<size_t>(n) >= WIDE_MIN_BYTES &&
++        supports_large_rdma_buffers()) {
++      meshes_[w].wide_all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
++    } else {
++      meshes_[w].all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
++    }
+   });
+ }
+ 
+@@ -252,7 +280,16 @@ void MeshGroup::all_reduce(
+   auto out_ptr = static_cast<T*>(output);
+   int64_t count = n_bytes / sizeof(T);
+   split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
+-    if (size_ > 2 && n * sizeof(T) > 32 * 1024) {
++    size_t wire_bytes = static_cast<size_t>(n) * sizeof(T);
++    if (wire_bytes >= WIDE_MIN_BYTES && supports_large_rdma_buffers()) {
++      if (size_ > 2) {
++        meshes_[w].wide_all_reduce_scatter_gather(
++            in_ptr + offset, out_ptr + offset, n, reduce_op);
++      } else {
++        meshes_[w].wide_all_reduce(
++            in_ptr + offset, out_ptr + offset, n, reduce_op);
++      }
++    } else if (size_ > 2 && wire_bytes > 32 * 1024) {
+       // Large messages are bandwidth bound so use the reduce scatter + all
+       // gather path which moves size_x less data per link than the fully
+       // connected all_reduce.
+@@ -278,8 +315,14 @@ void MeshGroup::reduce_scatter(
+   auto out_ptr = static_cast<T*>(output);
+   int64_t count = n_bytes / sizeof(T);
+   split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
+-    meshes_[w].sum_scatter(
+-        in_ptr + offset, out_ptr + offset, n, count, reduce_op);
++    if (static_cast<size_t>(n) * sizeof(T) >= WIDE_MIN_BYTES &&
++        supports_large_rdma_buffers()) {
++      meshes_[w].wide_sum_scatter(
++          in_ptr + offset, out_ptr + offset, n, count, reduce_op);
++    } else {
++      meshes_[w].sum_scatter(
++          in_ptr + offset, out_ptr + offset, n, count, reduce_op);
++    }
+   });
+ }
+ 
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.h b/mlx/distributed/jaccl/lib/jaccl/mesh.h
+index aa19fdd..9b222e8 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh.h
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh.h
+@@ -24,6 +24,7 @@ class MeshGroup : public Group {
+       int rank,
+       const std::vector<std::vector<std::string>>& device_names,
+       SideChannel sc);
++  ~MeshGroup();
+ 
+   int rank() override {
+     return rank_;
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
+index 7beed48..96d5bfc 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
+@@ -2,15 +2,28 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
++#include <cstring>
+ #include <memory>
+ #include <span>
++#include <vector>
+ 
+ #include "jaccl/rdma.h"
++#include "jaccl/threadpool.h"
+ 
+ constexpr int MESH_MAX_PEERS = 8;
+ constexpr int MESH_PIPELINE = 2;
+ constexpr int64_t MAX_BUFFER_SIZE = FRAME_SIZE * (1 << (BUFFER_SIZES - 1));
+ constexpr size_t MESH_MULTI_WIRE_MIN_BYTES = 512 * 1024;
++constexpr int WIDE_PIPELINE = 2;
++constexpr size_t WIDE_CHUNK_BYTES = 1920 * 1024;
++constexpr size_t WIDE_MIN_BYTES = 16 * 1024 * 1024;
++constexpr size_t TB5_MAX_POSTED_RECV_BYTES = 4 * 1024 * 1024;
++constexpr size_t WIDE_WIRE_ALIGN = 64;
++
++static_assert(
++    WIDE_PIPELINE * WIDE_CHUNK_BYTES < TB5_MAX_POSTED_RECV_BYTES,
++    "Wide sliding window must stay below macOS TB5 4 MiB posted-RX limit");
+ 
+ namespace jaccl {
+ 
+@@ -21,9 +34,11 @@ class MeshImpl {
+       int size,
+       std::vector<Connection>& conns,
+       std::vector<SharedBuffer>& buffers,
+-      std::vector<SharedBuffer>& scatter_buffers)
++      std::vector<SharedBuffer>& scatter_buffers,
++      int n_wires = 1)
+       : rank_(rank),
+         size_(size),
++        n_wires_(n_wires),
+         connections_(conns),
+         buffers_(buffers),
+         scatter_buffers_(scatter_buffers),
+@@ -32,6 +47,12 @@ class MeshImpl {
+ 
+   MeshImpl() : rank_(0), size_(1) {}
+ 
++  void stop_workers() {
++    if (wide_pool_) {
++      wide_pool_->stop();
++    }
++  }
++
+   template <typename T, typename ReduceOp>
+   void all_reduce(const T* in, T* out, int64_t size, ReduceOp reduce_op) {
+     // Fully connected all reduce with deterministic reduction order.
+@@ -455,6 +476,371 @@ class MeshImpl {
+     }
+   }
+ 
++  template <typename T, typename ReduceOp>
++  void wide_all_reduce(const T* in, T* out, int64_t count, ReduceOp reduce_op) {
++    if (count <= 0) {
++      return;
++    }
++    if (size_ <= 1) {
++      if (in != out) {
++        std::memcpy(out, in, static_cast<size_t>(count) * sizeof(T));
++      }
++      return;
++    }
++
++    ensure_wide_resources(/*need_scatter=*/false, /*need_staging=*/false);
++
++    int64_t chunk_elems = static_cast<int64_t>(WIDE_CHUNK_BYTES / sizeof(T));
++    int64_t total_chunks = (count + chunk_elems - 1) / chunk_elems;
++    int num_peers = size_ - 1;
++
++    auto chunk_actual_elems = [&](int64_t c) -> int64_t {
++      return std::min(chunk_elems, count - c * chunk_elems);
++    };
++    auto chunk_wire_bytes = [&](int64_t c) -> size_t {
++      return wide_wire_bytes(
++          static_cast<size_t>(chunk_actual_elems(c)) * sizeof(T));
++    };
++
++    WideWindow win(connections_, rank_, size_);
++    int64_t next_send = 0;
++    int64_t reduce_done = 0;
++
++    auto try_launch_send = [&]() -> bool {
++      // Keep wide_send_buffer(slot) intact until its chunk has been reduced
++      // (it holds our own rank's copy for in-place safety).
++      if (next_send >= total_chunks ||
++          next_send >= reduce_done + WIDE_PIPELINE) {
++        return false;
++      }
++      int slot = static_cast<int>(next_send % WIDE_PIPELINE);
++      if (win.send_inflight[slot] != 0) {
++        return false;
++      }
++      int64_t off = next_send * chunk_elems;
++      size_t actual_b =
++          static_cast<size_t>(chunk_actual_elems(next_send)) * sizeof(T);
++      size_t wire_b = wide_wire_bytes(actual_b);
++      char* sbuf = wide_send_buffer(slot).begin<char>();
++      wide_pool_->parallel_copy(
++          sbuf, reinterpret_cast<const char*>(in + off), actual_b);
++      if (wire_b > actual_b) {
++        std::memset(sbuf + actual_b, 0, wire_b - actual_b);
++      }
++      wide_post_send_all(slot, wire_b);
++      win.note_send(slot, num_peers);
++      next_send++;
++      return true;
++    };
++
++    for (int64_t c = 0; c < std::min<int64_t>(WIDE_PIPELINE, total_chunks);
++         c++) {
++      wide_post_recv_all(static_cast<int>(c), chunk_wire_bytes(c));
++      win.in_flight += num_peers;
++    }
++
++    for (int64_t r = 0; r < total_chunks; r++) {
++      win.wait_round(r, next_send, try_launch_send);
++
++      int r_slot = static_cast<int>(r % WIDE_PIPELINE);
++      int64_t off = r * chunk_elems;
++      size_t elems = static_cast<size_t>(chunk_actual_elems(r));
++      wide_reduce_rank_ordered(
++          r_slot,
++          wide_send_buffer(r_slot).begin<T>(),
++          out + off,
++          elems,
++          reduce_op);
++
++      reduce_done++;
++      if (r + WIDE_PIPELINE < total_chunks) {
++        wide_post_recv_all(r_slot, chunk_wire_bytes(r + WIDE_PIPELINE));
++        win.in_flight += num_peers;
++      }
++    }
++
++    win.drain();
++  }
++
++  template <typename T, typename ReduceOp>
++  void wide_all_reduce_scatter_gather(
++      const T* in,
++      T* out,
++      int64_t count,
++      ReduceOp reduce_op) {
++    // Fused continuous 2-deep sliding-window reduce-scatter + all-gather for
++    // wide tensors (>= WIDE_MIN_BYTES, size > 2). Eliminates the inter-phase
++    // drain and cold all-gather restart while keeping deterministic rank
++    // 0..N-1 order.
++    int64_t shard_elems = count / size_;
++    int64_t base = shard_elems * size_;
++
++    if (shard_elems > 0) {
++      const T* our_in = in + static_cast<int64_t>(rank_) * shard_elems;
++      T* shard_out = out + static_cast<int64_t>(rank_) * shard_elems;
++      bool need_staging =
++          (size_ != 4) && (rank_ > 0) &&
++          ptrs_overlap(
++              our_in,
++              shard_out,
++              static_cast<size_t>(shard_elems) * sizeof(T));
++
++      ensure_wide_resources(/*need_scatter=*/true, need_staging);
++
++      int64_t chunk_elems = static_cast<int64_t>(WIDE_CHUNK_BYTES / sizeof(T));
++      int64_t total_chunks = (shard_elems + chunk_elems - 1) / chunk_elems;
++      int64_t total_rounds = 2 * total_chunks;
++      int num_peers = size_ - 1;
++
++      auto chunk_actual_elems = [&](int64_t ci) -> int64_t {
++        return std::min(chunk_elems, shard_elems - ci * chunk_elems);
++      };
++      auto round_wire_bytes = [&](int64_t k) -> size_t {
++        int64_t ci = (k < total_chunks) ? k : (k - total_chunks);
++        return wide_wire_bytes(
++            static_cast<size_t>(chunk_actual_elems(ci)) * sizeof(T));
++      };
++
++      WideWindow win(connections_, rank_, size_);
++      int64_t next_send = 0;
++      int64_t reduce_done = 0;
++
++      auto try_launch_send = [&]() -> bool {
++        if (next_send >= total_rounds) {
++          return false;
++        }
++        int slot = static_cast<int>(next_send % WIDE_PIPELINE);
++        if (win.send_inflight[slot] != 0) {
++          return false;
++        }
++        if (next_send < total_chunks) {
++          int64_t off = next_send * chunk_elems;
++          size_t actual_b =
++              static_cast<size_t>(chunk_actual_elems(next_send)) * sizeof(T);
++          size_t wire_b = wide_wire_bytes(actual_b);
++          wide_stage_scatter_send(slot, in, shard_elems, off, actual_b, wire_b);
++          wide_scatter_post_send_all(slot, wire_b);
++        } else {
++          int64_t ag_ci = next_send - total_chunks;
++          if (reduce_done <= ag_ci) {
++            return false;
++          }
++          int64_t off = ag_ci * chunk_elems;
++          size_t actual_b =
++              static_cast<size_t>(chunk_actual_elems(ag_ci)) * sizeof(T);
++          size_t wire_b = wide_wire_bytes(actual_b);
++          char* sbuf = wide_send_buffer(slot).begin<char>();
++          wide_pool_->parallel_copy(
++              sbuf, reinterpret_cast<const char*>(shard_out + off), actual_b);
++          if (wire_b > actual_b) {
++            std::memset(sbuf + actual_b, 0, wire_b - actual_b);
++          }
++          wide_post_send_all(slot, wire_b);
++        }
++        win.note_send(slot, num_peers);
++        next_send++;
++        return true;
++      };
++
++      // Prefill 2 recvs (total_rounds >= 2 always); wait_round launches sends.
++      wide_post_recv_all(0, round_wire_bytes(0));
++      wide_post_recv_all(1, round_wire_bytes(1));
++      win.in_flight += 2 * num_peers;
++
++      for (int64_t r = 0; r < total_rounds; r++) {
++        win.wait_round(r, next_send, try_launch_send);
++
++        int r_slot = static_cast<int>(r % WIDE_PIPELINE);
++        if (r < total_chunks) {
++          int64_t off = r * chunk_elems;
++          size_t elems = static_cast<size_t>(chunk_actual_elems(r));
++          wide_reduce_rank_ordered(
++              r_slot, our_in + off, shard_out + off, elems, reduce_op);
++          reduce_done++;
++        } else {
++          int64_t ar = r - total_chunks;
++          int64_t off = ar * chunk_elems;
++          size_t actual_b =
++              static_cast<size_t>(chunk_actual_elems(ar)) * sizeof(T);
++          wide_unpack_gather_recv(
++              r_slot,
++              reinterpret_cast<char*>(out),
++              static_cast<int64_t>(shard_elems * sizeof(T)),
++              static_cast<int64_t>(off * sizeof(T)),
++              actual_b);
++        }
++
++        if (r + WIDE_PIPELINE < total_rounds) {
++          wide_post_recv_all(r_slot, round_wire_bytes(r + WIDE_PIPELINE));
++          win.in_flight += num_peers;
++        }
++      }
++
++      win.drain();
++    }
++
++    if (base < count) {
++      all_reduce(in + base, out + base, count - base, reduce_op);
++    }
++  }
++
++  template <typename T, typename ReduceOp>
++  void wide_sum_scatter(
++      const T* in,
++      T* out,
++      int64_t count,
++      int64_t stride,
++      ReduceOp reduce_op) {
++    if (count <= 0) {
++      return;
++    }
++    const T* our_in = in + static_cast<int64_t>(rank_) * stride;
++    if (size_ <= 1) {
++      if (our_in != out) {
++        std::memcpy(out, our_in, static_cast<size_t>(count) * sizeof(T));
++      }
++      return;
++    }
++
++    bool need_staging =
++        (size_ != 4) && (rank_ > 0) &&
++        ptrs_overlap(our_in, out, static_cast<size_t>(count) * sizeof(T));
++    ensure_wide_resources(/*need_scatter=*/true, need_staging);
++
++    int64_t chunk_elems = static_cast<int64_t>(WIDE_CHUNK_BYTES / sizeof(T));
++    int64_t total_chunks = (count + chunk_elems - 1) / chunk_elems;
++    int num_peers = size_ - 1;
++
++    auto chunk_actual_elems = [&](int64_t c) -> int64_t {
++      return std::min(chunk_elems, count - c * chunk_elems);
++    };
++    auto chunk_wire_bytes = [&](int64_t c) -> size_t {
++      return wide_wire_bytes(
++          static_cast<size_t>(chunk_actual_elems(c)) * sizeof(T));
++    };
++
++    WideWindow win(connections_, rank_, size_);
++    int64_t next_send = 0;
++
++    auto try_launch_send = [&]() -> bool {
++      if (next_send >= total_chunks) {
++        return false;
++      }
++      int slot = static_cast<int>(next_send % WIDE_PIPELINE);
++      if (win.send_inflight[slot] != 0) {
++        return false;
++      }
++      int64_t off = next_send * chunk_elems;
++      size_t actual_b =
++          static_cast<size_t>(chunk_actual_elems(next_send)) * sizeof(T);
++      size_t wire_b = wide_wire_bytes(actual_b);
++      wide_stage_scatter_send(slot, in, stride, off, actual_b, wire_b);
++      wide_scatter_post_send_all(slot, wire_b);
++      win.note_send(slot, num_peers);
++      next_send++;
++      return true;
++    };
++
++    for (int64_t c = 0; c < std::min<int64_t>(WIDE_PIPELINE, total_chunks);
++         c++) {
++      wide_post_recv_all(static_cast<int>(c), chunk_wire_bytes(c));
++      win.in_flight += num_peers;
++    }
++
++    for (int64_t r = 0; r < total_chunks; r++) {
++      win.wait_round(r, next_send, try_launch_send);
++
++      int r_slot = static_cast<int>(r % WIDE_PIPELINE);
++      int64_t off = r * chunk_elems;
++      size_t elems = static_cast<size_t>(chunk_actual_elems(r));
++      wide_reduce_rank_ordered(
++          r_slot, our_in + off, out + off, elems, reduce_op);
++
++      if (r + WIDE_PIPELINE < total_chunks) {
++        wide_post_recv_all(r_slot, chunk_wire_bytes(r + WIDE_PIPELINE));
++        win.in_flight += num_peers;
++      }
++    }
++
++    win.drain();
++  }
++
++  void wide_all_gather(
++      const char* in_ptr,
++      char* out_ptr,
++      int64_t n_bytes,
++      int64_t stride) {
++    if (n_bytes <= 0) {
++      return;
++    }
++    ensure_wide_resources(/*need_scatter=*/false, /*need_staging=*/false);
++
++    char* our_data = out_ptr + static_cast<int64_t>(rank_) * stride;
++    if (in_ptr != our_data) {
++      wide_pool_->parallel_copy(our_data, in_ptr, static_cast<size_t>(n_bytes));
++    }
++    if (size_ <= 1) {
++      return;
++    }
++
++    int64_t chunk_b = static_cast<int64_t>(WIDE_CHUNK_BYTES);
++    int64_t total_chunks = (n_bytes + chunk_b - 1) / chunk_b;
++    int num_peers = size_ - 1;
++
++    auto chunk_actual_bytes = [&](int64_t c) -> size_t {
++      return static_cast<size_t>(std::min(chunk_b, n_bytes - c * chunk_b));
++    };
++    auto chunk_wire_bytes = [&](int64_t c) -> size_t {
++      return wide_wire_bytes(chunk_actual_bytes(c));
++    };
++
++    WideWindow win(connections_, rank_, size_);
++    int64_t next_send = 0;
++
++    auto try_launch_send = [&]() -> bool {
++      if (next_send >= total_chunks) {
++        return false;
++      }
++      int slot = static_cast<int>(next_send % WIDE_PIPELINE);
++      if (win.send_inflight[slot] != 0) {
++        return false;
++      }
++      int64_t off = next_send * chunk_b;
++      size_t actual_b = chunk_actual_bytes(next_send);
++      size_t wire_b = wide_wire_bytes(actual_b);
++      char* sbuf = wide_send_buffer(slot).begin<char>();
++      wide_pool_->parallel_copy(sbuf, our_data + off, actual_b);
++      if (wire_b > actual_b) {
++        std::memset(sbuf + actual_b, 0, wire_b - actual_b);
++      }
++      wide_post_send_all(slot, wire_b);
++      win.note_send(slot, num_peers);
++      next_send++;
++      return true;
++    };
++
++    for (int64_t c = 0; c < std::min<int64_t>(WIDE_PIPELINE, total_chunks);
++         c++) {
++      wide_post_recv_all(static_cast<int>(c), chunk_wire_bytes(c));
++      win.in_flight += num_peers;
++    }
++
++    for (int64_t r = 0; r < total_chunks; r++) {
++      win.wait_round(r, next_send, try_launch_send);
++
++      int r_slot = static_cast<int>(r % WIDE_PIPELINE);
++      wide_unpack_gather_recv(
++          r_slot, out_ptr, stride, r * chunk_b, chunk_actual_bytes(r));
++
++      if (r + WIDE_PIPELINE < total_chunks) {
++        wide_post_recv_all(r_slot, chunk_wire_bytes(r + WIDE_PIPELINE));
++        win.in_flight += num_peers;
++      }
++    }
++
++    win.drain();
++  }
++
+   void send(const char* in_ptr, int64_t n_bytes, int dst) {
+     constexpr int PIPELINE = 2;
+     constexpr int WC_NUM = PIPELINE;
+@@ -634,12 +1020,292 @@ class MeshImpl {
+     }
+   }
+ 
++  struct WideWindow {
++    static constexpr int WC_NUM = WIDE_PIPELINE * MESH_MAX_PEERS * 2;
++    std::span<Connection> conns;
++    int rank;
++    int size;
++    int in_flight{0};
++    int send_inflight[WIDE_PIPELINE]{0};
++    int64_t recv_end[MESH_MAX_PEERS]{0};
++
++    WideWindow(std::span<Connection> c, int r, int s)
++        : conns(c), rank(r), size(s) {}
++
++    void note_send(int slot, int num_peers) {
++      send_inflight[slot] = num_peers;
++      in_flight += num_peers;
++    }
++
++    void poll_once() {
++      ibv_wc wc[WC_NUM];
++      int n = poll(conns, WC_NUM, wc);
++      for (int i = 0; i < n; i++) {
++        int work_type = static_cast<int>(wc[i].wr_id >> 16);
++        int buff = static_cast<int>((wc[i].wr_id >> 8) & 0xff);
++        int peer = static_cast<int>(wc[i].wr_id & 0xff);
++        in_flight--;
++        if (work_type == SEND_WR) {
++          send_inflight[buff]--;
++        } else if (work_type == RECV_WR) {
++          recv_end[peer]++;
++        }
++      }
++    }
++
++    template <typename LaunchFn>
++    void wait_round(
++        int64_t r,
++        const int64_t& next_send,
++        LaunchFn&& try_launch_send) {
++      while (true) {
++        while (try_launch_send()) {
++        }
++        bool ready = (next_send > r);
++        for (int p = 0; ready && p < size; p++) {
++          if (p != rank && recv_end[p] <= r) {
++            ready = false;
++          }
++        }
++        if (ready) {
++          return;
++        }
++        poll_once();
++      }
++    }
++
++    void drain() {
++      while (in_flight > 0) {
++        poll_once();
++      }
++    }
++  };
++
++  template <typename T>
++  void wide_stage_scatter_send(
++      int slot,
++      const T* in,
++      int64_t stride_elems,
++      int64_t off_elems,
++      size_t actual_b,
++      size_t wire_b) {
++    char* dsts[MESH_MAX_PEERS];
++    const char* srcs[MESH_MAX_PEERS];
++    size_t n_cp = 0;
++    for (int p = 0; p < size_; p++) {
++      if (p == rank_) {
++        continue;
++      }
++      dsts[n_cp] = wide_scatter_send_buffer(slot, p).begin<char>();
++      srcs[n_cp] = reinterpret_cast<const char*>(
++          in + static_cast<int64_t>(p) * stride_elems + off_elems);
++      n_cp++;
++    }
++    wide_pool_->parallel_copy_multi(dsts, srcs, n_cp, actual_b);
++    if (wire_b > actual_b) {
++      for (size_t k = 0; k < n_cp; k++) {
++        std::memset(dsts[k] + actual_b, 0, wire_b - actual_b);
++      }
++    }
++  }
++
++  void wide_unpack_gather_recv(
++      int slot,
++      char* out_ptr,
++      int64_t stride_bytes,
++      int64_t off_bytes,
++      size_t actual_b) {
++    char* dsts[MESH_MAX_PEERS];
++    const char* srcs[MESH_MAX_PEERS];
++    size_t n_cp = 0;
++    for (int p = 0; p < size_; p++) {
++      if (p == rank_) {
++        continue;
++      }
++      dsts[n_cp] = out_ptr + static_cast<int64_t>(p) * stride_bytes + off_bytes;
++      srcs[n_cp] = wide_recv_buffer(slot, p).begin<char>();
++      n_cp++;
++    }
++    wide_pool_->parallel_copy_multi(dsts, srcs, n_cp, actual_b);
++  }
++
++  static size_t wide_wire_bytes(size_t actual_bytes) {
++    return (actual_bytes + WIDE_WIRE_ALIGN - 1) & ~(WIDE_WIRE_ALIGN - 1);
++  }
++
++  static bool ptrs_overlap(const void* a, const void* b, size_t n_bytes) {
++    auto pa = reinterpret_cast<uintptr_t>(a);
++    auto pb = reinterpret_cast<uintptr_t>(b);
++    return (pa < pb + n_bytes) && (pb < pa + n_bytes);
++  }
++
++  int peer_index(int peer) const {
++    return (peer < rank_) ? peer : (peer - 1);
++  }
++
++  // Lazily allocate and register 1920 KiB x 2 wide buffers and the worker pool
++  // on first wide collective so decode-only groups pay zero memory or threads.
++  void ensure_wide_resources(bool need_scatter, bool need_staging) {
++    if (!wide_pool_) {
++      wide_pool_ =
++          std::make_unique<WidePool>(WidePool::default_threads(n_wires_));
++    }
++    int num_peers = size_ - 1;
++    if (num_peers > 0 && wide_send_buffers_.empty()) {
++      std::vector<SharedBuffer> sends;
++      sends.reserve(WIDE_PIPELINE);
++      for (int s = 0; s < WIDE_PIPELINE; s++) {
++        sends.emplace_back(WIDE_CHUNK_BYTES);
++        for (int p = 0; p < size_; p++) {
++          if (p != rank_) {
++            sends.back().register_to_protection_domain(
++                connections_[p].protection_domain);
++          }
++        }
++      }
++      std::vector<SharedBuffer> recvs;
++      recvs.reserve(static_cast<size_t>(WIDE_PIPELINE * num_peers));
++      for (int s = 0; s < WIDE_PIPELINE; s++) {
++        for (int p = 0; p < size_; p++) {
++          if (p != rank_) {
++            recvs.emplace_back(WIDE_CHUNK_BYTES);
++            recvs.back().register_to_protection_domain(
++                connections_[p].protection_domain);
++          }
++        }
++      }
++      wide_send_buffers_ = std::move(sends);
++      wide_recv_buffers_ = std::move(recvs);
++    }
++    if (need_scatter && num_peers > 0 && wide_scatter_send_buffers_.empty()) {
++      std::vector<SharedBuffer> sc_sends;
++      sc_sends.reserve(static_cast<size_t>(WIDE_PIPELINE * num_peers));
++      for (int s = 0; s < WIDE_PIPELINE; s++) {
++        for (int p = 0; p < size_; p++) {
++          if (p != rank_) {
++            sc_sends.emplace_back(WIDE_CHUNK_BYTES);
++            sc_sends.back().register_to_protection_domain(
++                connections_[p].protection_domain);
++          }
++        }
++      }
++      wide_scatter_send_buffers_ = std::move(sc_sends);
++    }
++    if (need_staging && !wide_staging_) {
++      wide_staging_ = std::make_unique<char[]>(WIDE_CHUNK_BYTES);
++    }
++  }
++
++  SharedBuffer& wide_send_buffer(int slot) {
++    return wide_send_buffers_[slot];
++  }
++
++  SharedBuffer& wide_recv_buffer(int slot, int peer) {
++    return wide_recv_buffers_[slot * (size_ - 1) + peer_index(peer)];
++  }
++
++  SharedBuffer& wide_scatter_send_buffer(int slot, int peer) {
++    return wide_scatter_send_buffers_[slot * (size_ - 1) + peer_index(peer)];
++  }
++
++  void wide_post_send_all(int slot, size_t wire_bytes) {
++    auto& b = wide_send_buffer(slot);
++    uint64_t wr_base = (static_cast<uint64_t>(SEND_WR) << 16) |
++        (static_cast<uint64_t>(slot) << 8);
++    for (int p = 0; p < size_; p++) {
++      if (p != rank_) {
++        connections_[p].post_send(b, wire_bytes, wr_base | p);
++      }
++    }
++  }
++
++  void wide_scatter_post_send_all(int slot, size_t wire_bytes) {
++    uint64_t wr_base = (static_cast<uint64_t>(SEND_WR) << 16) |
++        (static_cast<uint64_t>(slot) << 8);
++    for (int p = 0; p < size_; p++) {
++      if (p != rank_) {
++        connections_[p].post_send(
++            wide_scatter_send_buffer(slot, p), wire_bytes, wr_base | p);
++      }
++    }
++  }
++
++  void wide_post_recv_all(int slot, size_t wire_bytes) {
++    uint64_t wr_base = (static_cast<uint64_t>(RECV_WR) << 16) |
++        (static_cast<uint64_t>(slot) << 8);
++    for (int p = 0; p < size_; p++) {
++      if (p != rank_) {
++        connections_[p].post_recv(
++            wide_recv_buffer(slot, p), wire_bytes, wr_base | p);
++      }
++    }
++  }
++
++  template <typename T, typename ReduceOp>
++  void wide_reduce_rank_ordered(
++      int recv_slot,
++      const T* own_slice,
++      T* dst,
++      size_t elems,
++      ReduceOp reduce_op) {
++    if (size_ == 4) {
++      const T* s[4];
++      for (int p = 0; p < 4; p++) {
++        s[p] = (p == rank_) ? own_slice : wide_recv_buffer(recv_slot, p).begin<T>();
++      }
++      wide_pool_->parallel_reduce4(
++          s[0], s[1], s[2], s[3], dst, elems, reduce_op);
++      return;
++    }
++
++    size_t n_bytes = elems * sizeof(T);
++    bool aliases_dst = ptrs_overlap(own_slice, dst, n_bytes);
++    if (size_ == 2 && !aliases_dst) {
++      const T* peer_ptr = wide_recv_buffer(recv_slot, 1 - rank_).begin<T>();
++      if (rank_ == 0) {
++        wide_pool_->parallel_reduce2(own_slice, peer_ptr, dst, elems, reduce_op);
++      } else {
++        wide_pool_->parallel_reduce2(peer_ptr, own_slice, dst, elems, reduce_op);
++      }
++      return;
++    }
++
++    const T* own_src = own_slice;
++    if (aliases_dst && rank_ > 0) {
++      wide_pool_->parallel_copy(
++          wide_staging_.get(),
++          reinterpret_cast<const char*>(own_slice),
++          n_bytes);
++      own_src = reinterpret_cast<const T*>(wide_staging_.get());
++    }
++    for (int p = 0; p < size_; p++) {
++      const T* s =
++          (p == rank_) ? own_src : wide_recv_buffer(recv_slot, p).begin<T>();
++      if (p == 0) {
++        if (s != dst) {
++          wide_pool_->parallel_copy(
++              reinterpret_cast<char*>(dst),
++              reinterpret_cast<const char*>(s),
++              n_bytes);
++        }
++      } else {
++        wide_pool_->parallel_reduce_inplace(s, dst, elems, reduce_op);
++      }
++    }
++  }
++
+   int rank_;
+   int size_;
++  int n_wires_{1};
+   std::span<Connection> connections_;
+   std::span<SharedBuffer> buffers_;
+   std::span<SharedBuffer> scatter_buffers_;
+   std::unique_ptr<char[]> staging_mem_;
++  std::unique_ptr<WidePool> wide_pool_;
++  std::vector<SharedBuffer> wide_send_buffers_;
++  std::vector<SharedBuffer> wide_recv_buffers_;
++  std::vector<SharedBuffer> wide_scatter_send_buffers_;
++  std::unique_ptr<char[]> wide_staging_;
+ };
+ 
+ } // namespace jaccl
+diff --git a/mlx/distributed/jaccl/lib/jaccl/rdma.cpp b/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
+index 8fbf82f..4924d43 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
++++ b/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
+@@ -130,13 +130,19 @@ Connection::Connection(Connection&& c) : Connection(nullptr) {
+   std::swap(last_query_, c.last_query_);
+ }
+ 
+-Connection::~Connection() {
++void Connection::destroy_queues() {
+   if (queue_pair != nullptr) {
+     ibv().destroy_qp(queue_pair);
++    queue_pair = nullptr;
+   }
+   if (completion_queue != nullptr) {
+     ibv().destroy_cq(completion_queue);
++    completion_queue = nullptr;
+   }
++}
++
++Connection::~Connection() {
++  destroy_queues();
+   if (protection_domain != nullptr) {
+     ibv().dealloc_pd(protection_domain);
+   }
+diff --git a/mlx/distributed/jaccl/lib/jaccl/rdma.h b/mlx/distributed/jaccl/lib/jaccl/rdma.h
+index 950b151..3edcd75 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/rdma.h
++++ b/mlx/distributed/jaccl/lib/jaccl/rdma.h
+@@ -53,6 +53,13 @@ inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
+   return {0, FRAME_SIZE};
+ }
+ 
++inline bool supports_large_rdma_buffers() {
++  if (__builtin_available(macOS 26.3, iOS 26.3, tvOS 26.3, visionOS 26.3, *)) {
++    return true;
++  }
++  return false;
++}
++
+ } // namespace
+ 
+ namespace jaccl {
+@@ -135,6 +142,19 @@ class SharedBuffer {
+     return entry;
+   }
+ 
++  ibv_sge to_scatter_gather_entry(
++      ibv_pd* protection_domain,
++      size_t n_bytes) const {
++    if (n_bytes > num_bytes_) {
++      throw std::runtime_error("[jaccl] Transfer length exceeds buffer size");
++    }
++    ibv_sge entry;
++    entry.addr = reinterpret_cast<uintptr_t>(data_);
++    entry.length = static_cast<uint32_t>(n_bytes);
++    entry.lkey = local_key(protection_domain);
++    return entry;
++  }
++
+   template <typename T>
+   T* data() {
+     return static_cast<T*>(data_);
+@@ -184,6 +204,7 @@ struct Connection {
+   Connection& operator=(Connection&) = delete;
+ 
+   ~Connection();
++  void destroy_queues();
+   void allocate_protection_domain();
+   void create_completion_queue(int num_entries);
+   void create_queue_pair();
+@@ -217,6 +238,29 @@ struct Connection {
+     }
+   }
+ 
++  void post_send(
++      const SharedBuffer& buff,
++      size_t n_bytes,
++      uint64_t work_request_id) {
++    throw_if_failed();
++
++    ibv_send_wr work_request, *bad_work_request;
++
++    auto entry = buff.to_scatter_gather_entry(protection_domain, n_bytes);
++    work_request.wr_id = work_request_id;
++    work_request.sg_list = &entry;
++    work_request.num_sge = 1;
++    work_request.opcode = IBV_WR_SEND;
++    work_request.send_flags = IBV_SEND_SIGNALED;
++    work_request.next = nullptr;
++
++    if (int status =
++            ibv_post_send(queue_pair, &work_request, &bad_work_request);
++        status != 0) {
++      fail("Send failed with error code " + std::to_string(status));
++    }
++  }
++
+   void post_recv(const SharedBuffer& buff, uint64_t work_request_id) {
+     throw_if_failed();
+ 
+@@ -235,6 +279,27 @@ struct Connection {
+     }
+   }
+ 
++  void post_recv(
++      const SharedBuffer& buff,
++      size_t n_bytes,
++      uint64_t work_request_id) {
++    throw_if_failed();
++
++    ibv_recv_wr work_request, *bad_work_request;
++
++    auto entry = buff.to_scatter_gather_entry(protection_domain, n_bytes);
++    work_request.wr_id = work_request_id;
++    work_request.sg_list = &entry;
++    work_request.num_sge = 1;
++    work_request.next = nullptr;
++
++    if (int status =
++            ibv_post_recv(queue_pair, &work_request, &bad_work_request);
++        status != 0) {
++      fail("Recv failed with error code " + std::to_string(status));
++    }
++  }
++
+   int poll(int num_completions, ibv_wc* work_completions) const {
+     int n = ibv_poll_cq(completion_queue, num_completions, work_completions);
+     if (n > 0) {
+diff --git a/mlx/distributed/jaccl/lib/jaccl/reduction_ops.h b/mlx/distributed/jaccl/lib/jaccl/reduction_ops.h
+index 4dd3955..18bde88 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/reduction_ops.h
++++ b/mlx/distributed/jaccl/lib/jaccl/reduction_ops.h
+@@ -3,9 +3,14 @@
+ #pragma once
+ 
+ #include <cstddef>
++#include <cstdint>
+ 
+ #include "jaccl/types.h"
+ 
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
+ namespace jaccl {
+ 
+ // Each reduction op has an in place form out[i] OP= in[i] and an out of place
+@@ -28,6 +33,21 @@ struct SumOp {
+       output[i] = a[i] + b[i];
+     }
+   }
++  // Deterministic 4-way rank-ordered sum: (((a + b) + c) + d).
++  // Reads all 4 inputs per element/lane before storing so output may alias any input.
++  void operator()(
++      const T* a,
++      const T* b,
++      const T* c,
++      const T* d,
++      T* output,
++      size_t N) const {
++    for (size_t i = 0; i < N; i++) {
++      T ab = a[i] + b[i];
++      T abc = ab + c[i];
++      output[i] = abc + d[i];
++    }
++  }
+ };
+ 
+ template <typename T>
+@@ -46,6 +66,19 @@ struct MaxOp {
+       output[i] = (a[i] > b[i]) ? a[i] : b[i];
+     }
+   }
++  void operator()(
++      const T* a,
++      const T* b,
++      const T* c,
++      const T* d,
++      T* output,
++      size_t N) const {
++    for (size_t i = 0; i < N; i++) {
++      T ab = (a[i] > b[i]) ? a[i] : b[i];
++      T abc = (ab > c[i]) ? ab : c[i];
++      output[i] = (abc > d[i]) ? abc : d[i];
++    }
++  }
+ };
+ 
+ template <typename T>
+@@ -64,6 +97,19 @@ struct MinOp {
+       output[i] = (a[i] < b[i]) ? a[i] : b[i];
+     }
+   }
++  void operator()(
++      const T* a,
++      const T* b,
++      const T* c,
++      const T* d,
++      T* output,
++      size_t N) const {
++    for (size_t i = 0; i < N; i++) {
++      T ab = (a[i] < b[i]) ? a[i] : b[i];
++      T abc = (ab < c[i]) ? ab : c[i];
++      output[i] = (abc < d[i]) ? abc : d[i];
++    }
++  }
+ };
+ 
+ //
+@@ -114,6 +160,62 @@ native_bf16_sum(const void* a, const void* b, void* output, size_t N) {
+   }
+ }
+ 
++__attribute__((target("arch=armv8.6-a"))) inline void native_bf16_sum4(
++    const void* a,
++    const void* b,
++    const void* c,
++    const void* d,
++    void* output,
++    size_t N) {
++  auto pa = reinterpret_cast<const uint16_t*>(a);
++  auto pb = reinterpret_cast<const uint16_t*>(b);
++  auto pc = reinterpret_cast<const uint16_t*>(c);
++  auto pd = reinterpret_cast<const uint16_t*>(d);
++  auto out = reinterpret_cast<uint16_t*>(output);
++  size_t i = 0;
++  for (; i + 8 <= N; i += 8) {
++    uint16x8_t va = vld1q_u16(pa + i);
++    uint16x8_t vb = vld1q_u16(pb + i);
++    uint16x8_t vc = vld1q_u16(pc + i);
++    uint16x8_t vd = vld1q_u16(pd + i);
++    float32x4_t a_lo = vcvt_f32_bf16(vreinterpret_bf16_u16(vget_low_u16(va)));
++    float32x4_t b_lo = vcvt_f32_bf16(vreinterpret_bf16_u16(vget_low_u16(vb)));
++    float32x4_t c_lo = vcvt_f32_bf16(vreinterpret_bf16_u16(vget_low_u16(vc)));
++    float32x4_t d_lo = vcvt_f32_bf16(vreinterpret_bf16_u16(vget_low_u16(vd)));
++    float32x4_t a_hi = vcvt_f32_bf16(vreinterpret_bf16_u16(vget_high_u16(va)));
++    float32x4_t b_hi = vcvt_f32_bf16(vreinterpret_bf16_u16(vget_high_u16(vb)));
++    float32x4_t c_hi = vcvt_f32_bf16(vreinterpret_bf16_u16(vget_high_u16(vc)));
++    float32x4_t d_hi = vcvt_f32_bf16(vreinterpret_bf16_u16(vget_high_u16(vd)));
++    bfloat16x4_t ab_lo = vcvt_bf16_f32(vaddq_f32(a_lo, b_lo));
++    bfloat16x4_t ab_hi = vcvt_bf16_f32(vaddq_f32(a_hi, b_hi));
++    bfloat16x4_t abc_lo = vcvt_bf16_f32(vaddq_f32(vcvt_f32_bf16(ab_lo), c_lo));
++    bfloat16x4_t abc_hi = vcvt_bf16_f32(vaddq_f32(vcvt_f32_bf16(ab_hi), c_hi));
++    bfloat16x4_t abcd_lo =
++        vcvt_bf16_f32(vaddq_f32(vcvt_f32_bf16(abc_lo), d_lo));
++    bfloat16x4_t abcd_hi =
++        vcvt_bf16_f32(vaddq_f32(vcvt_f32_bf16(abc_hi), d_hi));
++    vst1q_u16(out + i, vreinterpretq_u16_bf16(vcombine_bf16(abcd_lo, abcd_hi)));
++  }
++  for (; i + 4 <= N; i += 4) {
++    float32x4_t x = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(pa + i)));
++    float32x4_t y = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(pb + i)));
++    float32x4_t z = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(pc + i)));
++    float32x4_t t = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(pd + i)));
++    bfloat16x4_t xy = vcvt_bf16_f32(vaddq_f32(x, y));
++    bfloat16x4_t xyz = vcvt_bf16_f32(vaddq_f32(vcvt_f32_bf16(xy), z));
++    vst1_u16(
++        out + i,
++        vreinterpret_u16_bf16(vcvt_bf16_f32(vaddq_f32(vcvt_f32_bf16(xyz), t))));
++  }
++  for (; i < N; i++) {
++    __bf16 xy = reinterpret_cast<const __bf16*>(a)[i] +
++        reinterpret_cast<const __bf16*>(b)[i];
++    __bf16 xyz = xy + reinterpret_cast<const __bf16*>(c)[i];
++    reinterpret_cast<__bf16*>(output)[i] =
++        xyz + reinterpret_cast<const __bf16*>(d)[i];
++  }
++}
++
+ __attribute__((target("arch=armv8.6-a"))) inline void
+ native_bf16_max(const void* a, const void* b, void* output, size_t N) {
+   auto pa = reinterpret_cast<const __bf16* __restrict>(a);
+@@ -124,6 +226,25 @@ native_bf16_max(const void* a, const void* b, void* output, size_t N) {
+   }
+ }
+ 
++__attribute__((target("arch=armv8.6-a"))) inline void native_bf16_max4(
++    const void* a,
++    const void* b,
++    const void* c,
++    const void* d,
++    void* output,
++    size_t N) {
++  auto pa = reinterpret_cast<const __bf16*>(a);
++  auto pb = reinterpret_cast<const __bf16*>(b);
++  auto pc = reinterpret_cast<const __bf16*>(c);
++  auto pd = reinterpret_cast<const __bf16*>(d);
++  auto out = reinterpret_cast<__bf16*>(output);
++  for (size_t i = 0; i < N; i++) {
++    __bf16 ab = (pa[i] > pb[i]) ? pa[i] : pb[i];
++    __bf16 abc = (ab > pc[i]) ? ab : pc[i];
++    out[i] = (abc > pd[i]) ? abc : pd[i];
++  }
++}
++
+ __attribute__((target("arch=armv8.6-a"))) inline void
+ native_bf16_min(const void* a, const void* b, void* output, size_t N) {
+   auto pa = reinterpret_cast<const __bf16* __restrict>(a);
+@@ -134,6 +255,25 @@ native_bf16_min(const void* a, const void* b, void* output, size_t N) {
+   }
+ }
+ 
++__attribute__((target("arch=armv8.6-a"))) inline void native_bf16_min4(
++    const void* a,
++    const void* b,
++    const void* c,
++    const void* d,
++    void* output,
++    size_t N) {
++  auto pa = reinterpret_cast<const __bf16*>(a);
++  auto pb = reinterpret_cast<const __bf16*>(b);
++  auto pc = reinterpret_cast<const __bf16*>(c);
++  auto pd = reinterpret_cast<const __bf16*>(d);
++  auto out = reinterpret_cast<__bf16*>(output);
++  for (size_t i = 0; i < N; i++) {
++    __bf16 ab = (pa[i] < pb[i]) ? pa[i] : pb[i];
++    __bf16 abc = (ab < pc[i]) ? ab : pc[i];
++    out[i] = (abc < pd[i]) ? abc : pd[i];
++  }
++}
++
+ template <>
+ struct SumOp<bfloat16_t> {
+   void operator()(const bfloat16_t* input, bfloat16_t* output, size_t N) const {
+@@ -158,6 +298,23 @@ struct SumOp<bfloat16_t> {
+       }
+     }
+   }
++  void operator()(
++      const bfloat16_t* a,
++      const bfloat16_t* b,
++      const bfloat16_t* c,
++      const bfloat16_t* d,
++      bfloat16_t* output,
++      size_t N) const {
++    if (has_native_bf16_support()) {
++      native_bf16_sum4(a, b, c, d, output, N);
++    } else {
++      for (size_t i = 0; i < N; i++) {
++        bfloat16_t ab = static_cast<float>(a[i]) + static_cast<float>(b[i]);
++        bfloat16_t abc = static_cast<float>(ab) + static_cast<float>(c[i]);
++        output[i] = static_cast<float>(abc) + static_cast<float>(d[i]);
++      }
++    }
++  }
+ };
+ 
+ template <>
+@@ -184,6 +341,26 @@ struct MaxOp<bfloat16_t> {
+       }
+     }
+   }
++  void operator()(
++      const bfloat16_t* a,
++      const bfloat16_t* b,
++      const bfloat16_t* c,
++      const bfloat16_t* d,
++      bfloat16_t* output,
++      size_t N) const {
++    if (has_native_bf16_support()) {
++      native_bf16_max4(a, b, c, d, output, N);
++    } else {
++      for (size_t i = 0; i < N; i++) {
++        bfloat16_t ab =
++            (static_cast<float>(a[i]) > static_cast<float>(b[i])) ? a[i] : b[i];
++        bfloat16_t abc =
++            (static_cast<float>(ab) > static_cast<float>(c[i])) ? ab : c[i];
++        output[i] =
++            (static_cast<float>(abc) > static_cast<float>(d[i])) ? abc : d[i];
++      }
++    }
++  }
+ };
+ 
+ template <>
+@@ -210,8 +387,29 @@ struct MinOp<bfloat16_t> {
+       }
+     }
+   }
++  void operator()(
++      const bfloat16_t* a,
++      const bfloat16_t* b,
++      const bfloat16_t* c,
++      const bfloat16_t* d,
++      bfloat16_t* output,
++      size_t N) const {
++    if (has_native_bf16_support()) {
++      native_bf16_min4(a, b, c, d, output, N);
++    } else {
++      for (size_t i = 0; i < N; i++) {
++        bfloat16_t ab =
++            (static_cast<float>(a[i]) < static_cast<float>(b[i])) ? a[i] : b[i];
++        bfloat16_t abc =
++            (static_cast<float>(ab) < static_cast<float>(c[i])) ? ab : c[i];
++        output[i] =
++            (static_cast<float>(abc) < static_cast<float>(d[i])) ? abc : d[i];
++      }
++    }
++  }
+ };
+ 
++
+ #endif // defined(__aarch64__)
+ 
+ } // namespace jaccl
+diff --git a/mlx/distributed/jaccl/lib/jaccl/threadpool.h b/mlx/distributed/jaccl/lib/jaccl/threadpool.h
+index 5bc3e7a..e7752f7 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/threadpool.h
++++ b/mlx/distributed/jaccl/lib/jaccl/threadpool.h
+@@ -22,9 +22,11 @@
+ //    distribution.
+ #pragma once
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <concepts>
+ #include <condition_variable>
++#include <cstring>
+ #include <exception>
+ #include <functional>
+ #include <future>
+@@ -33,8 +35,14 @@
+ #include <queue>
+ #include <stdexcept>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
++#if defined(__APPLE__)
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
++
+ namespace jaccl {
+ 
+ class ThreadPool {
+@@ -175,4 +183,311 @@ void dispatch_wires(ThreadPool* pool, int n_wires, Fn&& fn) {
+   }
+ }
+ 
++/**
++ * Lazily-started fork-join worker pool for wide memcpy and NEON reductions.
++ *
++ * Caller runs slice 0 inline; helper threads spawn on the first wide dispatch,
++ * pin themselves to QOS_CLASS_USER_INTERACTIVE on macOS so XNU keeps them on
++ * P-cores during sustained prefills, and sleep on condition variables with
++ * zero spinning between dispatches.
++ */
++class WidePool {
++ public:
++  static constexpr size_t MAX_WORKERS = 12;
++  static constexpr size_t MIN_PARALLEL_BYTES = 256 * 1024;
++  static constexpr size_t MIN_BYTES_PER_WORKER = 64 * 1024;
++
++  explicit WidePool(size_t max_threads)
++      : max_threads_(std::clamp<size_t>(max_threads, 1, MAX_WORKERS)) {}
++
++  WidePool(const WidePool&) = delete;
++  WidePool& operator=(const WidePool&) = delete;
++
++  ~WidePool() {
++    stop();
++  }
++
++  static size_t default_threads(int n_wires = 1) {
++    size_t hw = std::thread::hardware_concurrency();
++    if (hw == 0) {
++      hw = 4;
++    }
++    size_t wires = static_cast<size_t>(std::max(1, n_wires));
++    size_t per_wire = hw / (4 * wires);
++    size_t min_threads = (wires > 1) ? 2 : 4;
++    return std::clamp<size_t>(per_wire, min_threads, MAX_WORKERS);
++  }
++
++  void stop() {
++    if (workers_.empty()) {
++      return;
++    }
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      stop_ = true;
++    }
++    cv_work_.notify_all();
++    for (auto& w : workers_) {
++      if (w.joinable()) {
++        w.join();
++      }
++    }
++    workers_.clear();
++    num_helpers_ = 0;
++  }
++
++  static std::pair<size_t, size_t>
++  worker_range(size_t total, size_t gran, size_t wid, size_t nw) {
++    size_t groups = (total + gran - 1) / gran;
++    size_t g0 = (groups * wid) / nw;
++    size_t g1 = (groups * (wid + 1)) / nw;
++    size_t start = std::min(g0 * gran, total);
++    size_t end = (wid + 1 == nw) ? total : std::min(g1 * gran, total);
++    return {start, end};
++  }
++
++  void parallel_copy(char* dst, const char* src, size_t n_bytes) {
++    if (n_bytes == 0 || dst == src) {
++      return;
++    }
++    struct Ctx {
++      char* dst;
++      const char* src;
++      size_t len;
++      static void run(const void* raw, size_t wid, size_t nw) noexcept {
++        auto* c = static_cast<const Ctx*>(raw);
++        auto [start, end] = worker_range(c->len, 64, wid, nw);
++        if (start < end) {
++          std::memcpy(c->dst + start, c->src + start, end - start);
++        }
++      }
++    };
++    Ctx ctx{dst, src, n_bytes};
++    dispatch(n_bytes, &Ctx::run, &ctx);
++  }
++
++  void parallel_copy_multi(
++      char* const* dsts,
++      const char* const* srcs,
++      size_t count,
++      size_t slice_bytes) {
++    if (slice_bytes == 0 || count == 0) {
++      return;
++    }
++    struct Ctx {
++      char* const* dsts;
++      const char* const* srcs;
++      size_t count;
++      size_t slice_bytes;
++      static void run(const void* raw, size_t wid, size_t nw) noexcept {
++        auto* c = static_cast<const Ctx*>(raw);
++        auto [start, end] = worker_range(c->slice_bytes, 64, wid, nw);
++        if (start < end) {
++          size_t len = end - start;
++          for (size_t k = 0; k < c->count; k++) {
++            std::memcpy(c->dsts[k] + start, c->srcs[k] + start, len);
++          }
++        }
++      }
++    };
++    Ctx ctx{dsts, srcs, count, slice_bytes};
++    dispatch(slice_bytes * count, &Ctx::run, &ctx);
++  }
++
++  template <typename T, typename ReduceOp>
++  void parallel_reduce_inplace(
++      const T* src,
++      T* dst,
++      size_t n_elems,
++      ReduceOp op) {
++    if (n_elems == 0) {
++      return;
++    }
++    struct Ctx {
++      const T* src;
++      T* dst;
++      size_t n_elems;
++      ReduceOp op;
++      static void run(const void* raw, size_t wid, size_t nw) noexcept {
++        auto* c = static_cast<const Ctx*>(raw);
++        constexpr size_t gran = (64 / sizeof(T)) > 0 ? (64 / sizeof(T)) : 1;
++        auto [start, end] = worker_range(c->n_elems, gran, wid, nw);
++        if (start < end) {
++          c->op(c->src + start, c->dst + start, end - start);
++        }
++      }
++    };
++    Ctx ctx{src, dst, n_elems, op};
++    dispatch(n_elems * sizeof(T), &Ctx::run, &ctx);
++  }
++
++  template <typename T, typename ReduceOp>
++  void parallel_reduce2(
++      const T* a,
++      const T* b,
++      T* dst,
++      size_t n_elems,
++      ReduceOp op) {
++    if (n_elems == 0) {
++      return;
++    }
++    struct Ctx {
++      const T* a;
++      const T* b;
++      T* dst;
++      size_t n_elems;
++      ReduceOp op;
++      static void run(const void* raw, size_t wid, size_t nw) noexcept {
++        auto* c = static_cast<const Ctx*>(raw);
++        constexpr size_t gran = (64 / sizeof(T)) > 0 ? (64 / sizeof(T)) : 1;
++        auto [start, end] = worker_range(c->n_elems, gran, wid, nw);
++        if (start < end) {
++          c->op(c->a + start, c->b + start, c->dst + start, end - start);
++        }
++      }
++    };
++    Ctx ctx{a, b, dst, n_elems, op};
++    dispatch(n_elems * sizeof(T), &Ctx::run, &ctx);
++  }
++
++  template <typename T, typename ReduceOp>
++  void parallel_reduce4(
++      const T* a,
++      const T* b,
++      const T* c,
++      const T* d,
++      T* dst,
++      size_t n_elems,
++      ReduceOp op) {
++    if (n_elems == 0) {
++      return;
++    }
++    struct Ctx {
++      const T* a;
++      const T* b;
++      const T* c;
++      const T* d;
++      T* dst;
++      size_t n_elems;
++      ReduceOp op;
++      static void run(const void* raw, size_t wid, size_t nw) noexcept {
++        auto* ctx = static_cast<const Ctx*>(raw);
++        constexpr size_t gran = (64 / sizeof(T)) > 0 ? (64 / sizeof(T)) : 1;
++        auto [start, end] = worker_range(ctx->n_elems, gran, wid, nw);
++        if (start < end) {
++          ctx->op(
++              ctx->a + start,
++              ctx->b + start,
++              ctx->c + start,
++              ctx->d + start,
++              ctx->dst + start,
++              end - start);
++        }
++      }
++    };
++    Ctx ctx{a, b, c, d, dst, n_elems, op};
++    dispatch(n_elems * sizeof(T), &Ctx::run, &ctx);
++  }
++
++ private:
++  using TaskFn = void (*)(const void*, size_t, size_t) noexcept;
++
++  void ensure_started() {
++    if (started_) {
++      return;
++    }
++    started_ = true;
++    size_t want = max_threads_ - 1;
++    workers_.reserve(want);
++    for (size_t i = 0; i < want; i++) {
++      size_t worker_id = i + 1;
++      try {
++        workers_.emplace_back([this, worker_id] { helper_loop(worker_id); });
++      } catch (...) {
++        break;
++      }
++    }
++    num_helpers_ = workers_.size();
++  }
++
++  void helper_loop(size_t worker_id) {
++#if defined(__APPLE__)
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
++    uint64_t seen_gen = 0;
++    for (;;) {
++      TaskFn func = nullptr;
++      const void* ctx = nullptr;
++      size_t nw = 1;
++      {
++        std::unique_lock<std::mutex> lock(mu_);
++        cv_work_.wait(lock, [this, seen_gen] {
++          return gen_ != seen_gen || stop_;
++        });
++        if (stop_) {
++          return;
++        }
++        seen_gen = gen_;
++        func = task_fn_;
++        ctx = task_ctx_;
++        nw = active_workers_;
++      }
++      if (worker_id < nw) {
++        func(ctx, worker_id, nw);
++      }
++      {
++        std::lock_guard<std::mutex> lock(mu_);
++        if (--remaining_ == 0) {
++          cv_done_.notify_one();
++        }
++      }
++    }
++  }
++
++  void dispatch(size_t total_bytes, TaskFn func, const void* ctx) {
++    if (max_threads_ <= 1 || total_bytes < MIN_PARALLEL_BYTES) {
++      func(ctx, 0, 1);
++      return;
++    }
++    ensure_started();
++    size_t avail = 1 + num_helpers_;
++    if (avail <= 1) {
++      func(ctx, 0, 1);
++      return;
++    }
++    size_t nw = std::min(avail, total_bytes / MIN_BYTES_PER_WORKER);
++
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      task_fn_ = func;
++      task_ctx_ = ctx;
++      active_workers_ = nw;
++      remaining_ = num_helpers_;
++      gen_++;
++    }
++    cv_work_.notify_all();
++
++    func(ctx, 0, nw);
++
++    {
++      std::unique_lock<std::mutex> lock(mu_);
++      cv_done_.wait(lock, [this] { return remaining_ == 0; });
++    }
++  }
++
++  size_t max_threads_;
++  size_t num_helpers_{0};
++  bool started_{false};
++  std::vector<std::thread> workers_;
++  std::mutex mu_;
++  std::condition_variable cv_work_;
++  std::condition_variable cv_done_;
++  uint64_t gen_{0};
++  size_t remaining_{0};
++  bool stop_{false};
++  TaskFn task_fn_{nullptr};
++  const void* task_ctx_{nullptr};
++  size_t active_workers_{1};
++};
++
+ } // namespace jaccl
+diff --git a/tests/jaccl_tests.cpp b/tests/jaccl_tests.cpp
+index 5418715..96f64d1 100644
+--- a/tests/jaccl_tests.cpp
++++ b/tests/jaccl_tests.cpp
+@@ -25,8 +25,16 @@
+ #include <vector>
+ 
+ #include <jaccl/jaccl.h>
++#include <jaccl/mesh_impl.h>
+ #include <jaccl/rdma.h>
++#include <jaccl/reduction_ops.h>
+ #include <jaccl/threadpool.h>
++#include <jaccl/types.h>
++
++#if defined(__APPLE__)
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
+ 
+ namespace {
+ 
+@@ -40,6 +48,7 @@ struct FakeCQ {
+   ibv_cq cq{};
+   std::mutex mutex;
+   std::deque<ibv_wc> completions;
++  std::deque<ibv_wc> delayed_sends;
+ };
+ 
+ struct PostedRecv {
+@@ -65,6 +74,7 @@ struct FakeQP {
+   std::mutex mutex;
+   std::deque<PostedRecv> recv_queue;
+   std::deque<PendingSend> pending_sends;
++  size_t posted_rx_bytes{0};
+ };
+ 
+ FakeQP* fake_qp(ibv_qp* qp) {
+@@ -155,7 +165,7 @@ class FakeRDMAFabric {
+     instance_ = this;
+ 
+     std::ranges::transform(
+-        std::views::iota(0, 4), std::back_inserter(devices_), [](int i) {
++        std::views::iota(0, 16), std::back_inserter(devices_), [](int i) {
+           auto dev = std::make_unique<ibv_device>();
+           std::snprintf(dev->name, sizeof(dev->name), "fake_rdma_%d", i);
+           return dev;
+@@ -232,6 +242,16 @@ class FakeRDMAFabric {
+   std::atomic<int> mmio_faults{};
+   std::atomic<int> query_qp_calls{};
+   std::atomic<int> query_qp_rc{};
++  std::atomic<size_t> max_posted_rx_bytes{};
++  std::atomic<int> size_mismatches{};
++  std::atomic<int> active_qps{};
++  std::atomic<int> active_cqs{};
++  std::atomic<int> active_mrs{};
++  std::atomic<int> dereg_while_qp_alive{};
++  std::atomic<int> dealloc_pd_while_mr_alive{};
++  std::atomic<int> unaligned_posts{};
++  std::atomic<bool> delay_send_cqe{false};
++  std::atomic<bool> asymmetric_delay{false};
+ 
+  private:
+   struct AllGatherSlot {
+@@ -279,6 +299,15 @@ class FakeRDMAFabric {
+   }
+ 
+   static int dealloc_pd(ibv_pd* pd) {
++    auto* self = instance_;
++    {
++      std::lock_guard lock(self->mutex_);
++      if (self->pd_mrs_[pd] > 0 || self->pd_qps_[pd] > 0) {
++        self->dealloc_pd_while_mr_alive.fetch_add(1);
++      }
++      self->pd_mrs_.erase(pd);
++      self->pd_qps_.erase(pd);
++    }
+     delete pd;
+     return 0;
+   }
+@@ -290,10 +319,12 @@ class FakeRDMAFabric {
+     fcq->cq.cq_context = fcq;
+     fcq->cq.cqe = cqe;
+     fcq->cq.channel = channel;
++    instance_->active_cqs.fetch_add(1);
+     return &fcq->cq;
+   }
+ 
+   static int destroy_cq(ibv_cq* cq) {
++    instance_->active_cqs.fetch_sub(1);
+     delete fake_cq(cq);
+     return 0;
+   }
+@@ -314,13 +345,17 @@ class FakeRDMAFabric {
+     fqp->send_cq = fake_cq(init_attr->send_cq);
+     fqp->recv_cq = fake_cq(init_attr->recv_cq);
+     auto& stored = self->qps_[qpn] = std::move(fqp);
++    self->pd_qps_[pd]++;
++    self->active_qps.fetch_add(1);
+     return &stored->qp;
+   }
+ 
+   static int destroy_qp(ibv_qp* qp) {
+     auto* self = instance_;
+     std::lock_guard lock(self->mutex_);
++    self->pd_qps_[qp->pd]--;
+     self->qps_.erase(qp->qp_num);
++    self->active_qps.fetch_sub(1);
+     return 0;
+   }
+ 
+@@ -363,6 +398,7 @@ class FakeRDMAFabric {
+   }
+ 
+   static ibv_mr* reg_mr(ibv_pd* pd, void* addr, size_t length, int) {
++    auto* self = instance_;
+     auto* mr = new ibv_mr{};
+     mr->context = pd->context;
+     mr->pd = pd;
+@@ -370,10 +406,24 @@ class FakeRDMAFabric {
+     mr->length = length;
+     mr->lkey = 1;
+     mr->rkey = 1;
++    {
++      std::lock_guard lock(self->mutex_);
++      self->pd_mrs_[pd]++;
++    }
++    self->active_mrs.fetch_add(1);
+     return mr;
+   }
+ 
+   static int dereg_mr(ibv_mr* mr) {
++    auto* self = instance_;
++    {
++      std::lock_guard lock(self->mutex_);
++      if (self->pd_qps_[mr->pd] > 0) {
++        self->dereg_while_qp_alive.fetch_add(1);
++      }
++      self->pd_mrs_[mr->pd]--;
++    }
++    self->active_mrs.fetch_sub(1);
+     delete mr;
+     return 0;
+   }
+@@ -384,10 +434,16 @@ class FakeRDMAFabric {
+         std::min(std::ssize(peer->recv_queue), std::ssize(peer->pending_sends));
+     auto recvs = std::views::counted(peer->recv_queue.begin(), n);
+     auto sends = std::views::counted(peer->pending_sends.begin(), n);
++    bool delay_send = instance_->delay_send_cqe.load();
+     std::ranges::for_each(
+-        std::views::iota(std::ptrdiff_t{}, n), [&recvs, &sends, peer](auto i) {
++        std::views::iota(std::ptrdiff_t{}, n),
++        [&recvs, &sends, peer, delay_send](auto i) {
+           auto& recv = recvs[i];
+           auto& send = sends[i];
++          peer->posted_rx_bytes -= recv.length;
++          if (send.data.size() != recv.length) {
++            instance_->size_mismatches.fetch_add(1);
++          }
+           auto len = std::min<uint32_t>(send.data.size(), recv.length);
+           std::copy_n(send.data.begin(), len, recv.addr);
+           {
+@@ -395,9 +451,14 @@ class FakeRDMAFabric {
+             peer->recv_cq->completions.push_back(make_wc(
+                 recv.wr_id, IBV_WC_SUCCESS, IBV_WC_RECV, peer->qp.qp_num, len));
+           }
++          auto send_wc = make_wc(
++              send.wr_id, IBV_WC_SUCCESS, IBV_WC_SEND, send.qp_num, len);
+           std::lock_guard lock(send.send_cq->mutex);
+-          send.send_cq->completions.push_back(make_wc(
+-              send.wr_id, IBV_WC_SUCCESS, IBV_WC_SEND, send.qp_num, len));
++          if (delay_send) {
++            send.send_cq->delayed_sends.push_back(send_wc);
++          } else {
++            send.send_cq->completions.push_back(send_wc);
++          }
+         });
+     peer->recv_queue.erase(peer->recv_queue.begin(), recvs.end());
+     peer->pending_sends.erase(peer->pending_sends.begin(), sends.end());
+@@ -423,15 +484,21 @@ class FakeRDMAFabric {
+     }
+ 
+     std::lock_guard lock(fqp->mutex);
+-    std::ranges::transform(
+-        WorkRequests(wr),
+-        std::back_inserter(fqp->recv_queue),
+-        [](const ibv_recv_wr& cur) {
+-          return PostedRecv{
+-              cur.wr_id,
+-              reinterpret_cast<std::byte*>(cur.sg_list[0].addr),
+-              cur.sg_list[0].length};
+-        });
++    for (const auto& cur : WorkRequests(wr)) {
++      if (cur.sg_list[0].length % 64 != 0) {
++        instance_->unaligned_posts.fetch_add(1);
++      }
++      fqp->recv_queue.push_back(PostedRecv{
++          cur.wr_id,
++          reinterpret_cast<std::byte*>(cur.sg_list[0].addr),
++          cur.sg_list[0].length});
++      fqp->posted_rx_bytes += cur.sg_list[0].length;
++      size_t prev = instance_->max_posted_rx_bytes.load();
++      while (fqp->posted_rx_bytes > prev &&
++             !instance_->max_posted_rx_bytes.compare_exchange_weak(
++                 prev, fqp->posted_rx_bytes)) {
++      }
++    }
+     deliver(fqp);
+     return 0;
+   }
+@@ -459,11 +526,18 @@ class FakeRDMAFabric {
+       return 0;
+     }
+ 
++    if (self->asymmetric_delay.load() && (fqp->qp.qp_num & 1)) {
++      std::this_thread::sleep_for(std::chrono::microseconds(250));
++    }
++
+     std::lock_guard lock(peer->mutex);
+     std::ranges::transform(
+         WorkRequests(wr),
+         std::back_inserter(peer->pending_sends),
+         [fqp](const ibv_send_wr& cur) {
++          if (cur.sg_list[0].length % 64 != 0) {
++            instance_->unaligned_posts.fetch_add(1);
++          }
+           auto* src = reinterpret_cast<const std::byte*>(cur.sg_list[0].addr);
+           return PendingSend{
+               cur.wr_id,
+@@ -493,8 +567,10 @@ class FakeRDMAFabric {
+     } else if (mode == UnplugMode::SilentKernelError) {
+       fcq.completions.clear();
+     }
++    fcq.delayed_sends.clear();
+     fqp.recv_queue.clear();
+     fqp.pending_sends.clear();
++    fqp.posted_rx_bytes = 0;
+   }
+ 
+   static int poll_cq(ibv_cq* cq, int num_entries, ibv_wc* wc) {
+@@ -514,9 +590,17 @@ class FakeRDMAFabric {
+     std::lock_guard lock(fcq->mutex);
+     auto& completions = fcq->completions;
+     auto n = std::min<std::ptrdiff_t>(num_entries, std::ssize(completions));
+-    std::ranges::copy_n(completions.begin(), n, wc);
+-    completions.erase(completions.begin(), completions.begin() + n);
+-    return static_cast<int>(n);
++    if (n > 0) {
++      std::ranges::copy_n(completions.begin(), n, wc);
++      completions.erase(completions.begin(), completions.begin() + n);
++      return static_cast<int>(n);
++    }
++    if (!fcq->delayed_sends.empty() && num_entries > 0) {
++      wc[0] = fcq->delayed_sends.front();
++      fcq->delayed_sends.pop_front();
++      return 1;
++    }
++    return 0;
+   }
+ 
+   static inline FakeRDMAFabric* instance_{};
+@@ -525,6 +609,8 @@ class FakeRDMAFabric {
+   std::mutex mutex_;
+   uint32_t next_qpn_{1};
+   std::unordered_map<uint32_t, std::unique_ptr<FakeQP>> qps_;
++  std::unordered_map<ibv_pd*, int> pd_qps_;
++  std::unordered_map<ibv_pd*, int> pd_mrs_;
+   std::atomic<UnplugMode> unplug_mode_{UnplugMode::None};
+ 
+   std::mutex ag_mutex_;
+@@ -856,3 +942,292 @@ TEST_CASE("test jaccl treats a send queue error as dead") {
+ 
+   CHECK(contains(poll_error_for(c, std::chrono::seconds(5)), "error state"));
+ }
++
++namespace {
++
++std::vector<std::shared_ptr<jaccl::Group>> make_mesh_groups(
++    FakeRDMAFabric& fabric,
++    int size) {
++  std::vector<std::vector<std::vector<std::string>>> devices(
++      size, std::vector<std::vector<std::string>>(size));
++  int dev_id = 0;
++  for (int i = 0; i < size; i++) {
++    for (int j = 0; j < size; j++) {
++      if (i != j) {
++        devices[i][j].push_back("fake_rdma_" + std::to_string(dev_id++));
++      }
++    }
++  }
++  auto factory = fabric.make_all_gather_factory();
++  std::vector<std::shared_ptr<jaccl::Group>> groups(size);
++  std::vector<std::thread> threads;
++  threads.reserve(size);
++  for (int r = 0; r < size; r++) {
++    threads.emplace_back([&, r] {
++      groups[r] = jaccl::init(
++          jaccl::Config()
++              .set_rank(r)
++              .set_devices(devices)
++              .set_all_gather(factory(r, size)),
++          true);
++    });
++  }
++  for (auto& t : threads) {
++    t.join();
++  }
++  return groups;
++}
++
++template <typename Fn>
++void run_ranks(int size, Fn&& fn) {
++  std::vector<std::thread> threads;
++  threads.reserve(size);
++  for (int r = 0; r < size; r++) {
++    threads.emplace_back([&, r] { fn(r); });
++  }
++  for (auto& t : threads) {
++    t.join();
++  }
++}
++
++uint16_t bf16_add_ref(uint16_t a, uint16_t b) {
++  jaccl::bfloat16_t fa(0.0f);
++  jaccl::bfloat16_t fb(0.0f);
++  fa.bits_ = a;
++  fb.bits_ = b;
++  jaccl::bfloat16_t res = static_cast<float>(fa) + static_cast<float>(fb);
++  return res.bits_;
++}
++
++void check_wide_bf16_all_sum(
++    std::vector<std::shared_ptr<jaccl::Group>>& groups,
++    size_t count,
++    bool in_place) {
++  int size = static_cast<int>(groups.size());
++  std::vector<std::vector<jaccl::bfloat16_t>> in(
++      size, std::vector<jaccl::bfloat16_t>(count, jaccl::bfloat16_t(0.0f)));
++  std::vector<std::vector<jaccl::bfloat16_t>> out(
++      size, std::vector<jaccl::bfloat16_t>(count, jaccl::bfloat16_t(0.0f)));
++  for (int r = 0; r < size; r++) {
++    for (size_t i = 0; i < count; i++) {
++      // Non-associative values across ranks catch wrong reduction order.
++      float base = (r == 0) ? 1000.0f : (r == 1) ? -1000.0f : float(r + 1);
++      float delta = static_cast<float>((i * 13 + r * 7) % 19) * 0.125f;
++      in[r][i] = jaccl::bfloat16_t(base + delta);
++    }
++    if (in_place) {
++      out[r] = in[r];
++    }
++  }
++  size_t n_bytes = count * sizeof(jaccl::bfloat16_t);
++  run_ranks(size, [&](int r) {
++    const void* src = in_place ? out[r].data() : in[r].data();
++    groups[r]->all_sum(src, out[r].data(), n_bytes, jaccl::BFloat16);
++  });
++  for (size_t i = 0; i < count; i++) {
++    uint16_t expected = in[0][i].bits_;
++    for (int r = 1; r < size; r++) {
++      expected = bf16_add_ref(expected, in[r][i].bits_);
++    }
++    for (int r = 0; r < size; r++) {
++      REQUIRE_EQ(out[r][i].bits_, expected);
++    }
++  }
++}
++
++} // namespace
++
++TEST_CASE("test jaccl wide mesh collectives bit-exactness, limits, and teardown") {
++  for (int size : {2, 3, 4}) {
++    FakeRDMAFabric fabric;
++    auto groups = make_mesh_groups(fabric, size);
++    int mrs_after_init = fabric.active_mrs.load();
++
++    // Collectives below WIDE_MIN_BYTES (including 4 MiB) stay on the legacy
++    // path and must not allocate wide buffers.
++    for (size_t elems : {size_t{1024}, size_t{1024 * 1024}}) {
++      std::vector<std::vector<float>> in(size, std::vector<float>(elems, 1.0f));
++      std::vector<std::vector<float>> out(
++          size, std::vector<float>(elems, 0.0f));
++      run_ranks(size, [&](int r) {
++        groups[r]->all_sum(
++            in[r].data(), out[r].data(), elems * sizeof(float), jaccl::Float32);
++      });
++      CHECK_EQ(fabric.active_mrs.load(), mrs_after_init);
++      CHECK_EQ(out[0][0], static_cast<float>(size));
++      CHECK_EQ(out[0].back(), static_cast<float>(size));
++    }
++
++    // Wide bf16 all_sum: >= WIDE_MIN_BYTES (16 MiB), multiple chunks/shard,
++    // odd non-divisible tails, out-of-place and in-place.
++    check_wide_bf16_all_sum(groups, 8 * 1024 * 1024 + 3, false);
++    CHECK_GT(fabric.active_mrs.load(), mrs_after_init);
++    check_wide_bf16_all_sum(
++        groups, static_cast<size_t>(size) * (4 * 1024 * 1024 + 17) + 5, true);
++
++    // Wide sum_scatter + all_gather (f32, >= WIDE_MIN_BYTES + non-64B tail).
++    {
++      size_t shard_elems = 4 * 1024 * 1024 + 13;
++      size_t total = shard_elems * size;
++      std::vector<std::vector<float>> in(size, std::vector<float>(total));
++      std::vector<std::vector<float>> sc(
++          size, std::vector<float>(shard_elems, 0.0f));
++      std::vector<std::vector<float>> ag(size, std::vector<float>(total, 0.0f));
++      for (int r = 0; r < size; r++) {
++        for (size_t i = 0; i < total; i++) {
++          in[r][i] = static_cast<float>((r + 1) * 10 + (i % 97));
++        }
++      }
++      run_ranks(size, [&](int r) {
++        groups[r]->sum_scatter(
++            in[r].data(),
++            sc[r].data(),
++            shard_elems * sizeof(float),
++            jaccl::Float32);
++      });
++      run_ranks(size, [&](int r) {
++        groups[r]->all_gather(
++            sc[r].data(), ag[r].data(), shard_elems * sizeof(float));
++      });
++      for (int r = 0; r < size; r++) {
++        for (size_t i = 0; i < total; i++) {
++          float exp = 0.0f;
++          for (int p = 0; p < size; p++) {
++            exp += in[p][i];
++          }
++          REQUIRE_EQ(ag[r][i], exp);
++        }
++      }
++    }
++
++    CHECK_LT(fabric.max_posted_rx_bytes.load(), TB5_MAX_POSTED_RECV_BYTES);
++    CHECK_EQ(fabric.size_mismatches.load(), 0);
++    CHECK_EQ(fabric.unaligned_posts.load(), 0);
++
++    // Verify clean destructor order: QPs/CQs destroyed before MRs deregistered
++    // before PDs deallocated.
++    groups.clear();
++    CHECK_EQ(fabric.active_qps.load(), 0);
++    CHECK_EQ(fabric.active_cqs.load(), 0);
++    CHECK_EQ(fabric.active_mrs.load(), 0);
++    CHECK_EQ(fabric.dereg_while_qp_alive.load(), 0);
++    CHECK_EQ(fabric.dealloc_pd_while_mr_alive.load(), 0);
++  }
++}
++
++TEST_CASE("test jaccl wide collectives launch own send before advancing or draining") {
++  // Delay SEND CQEs behind inbound RECV CQEs and slow odd directed links so
++  // rounds receive peer data before their own send slot frees.
++  for (int size : {2, 3, 4}) {
++    FakeRDMAFabric fabric;
++    fabric.delay_send_cqe.store(true);
++    fabric.asymmetric_delay.store(true);
++    auto groups = make_mesh_groups(fabric, size);
++
++    // >= WIDE_MIN_BYTES (16 MiB) with multiple 1920 KiB chunks + tail per shard.
++    size_t bf16_count = static_cast<size_t>(size) * (4 * 1024 * 1024) +
++        static_cast<size_t>(size) + 1;
++    check_wide_bf16_all_sum(groups, bf16_count, false);
++    check_wide_bf16_all_sum(groups, bf16_count, true);
++
++    // Wide all_gather (>= WIDE_MIN_BYTES + odd byte tail).
++    {
++      size_t n_bytes = 16 * 1024 * 1024 + 63;
++      std::vector<std::vector<char>> in(size, std::vector<char>(n_bytes));
++      std::vector<std::vector<char>> out(
++          size, std::vector<char>(n_bytes * size, 0));
++      for (int r = 0; r < size; r++) {
++        std::fill(in[r].begin(), in[r].end(), static_cast<char>('A' + r));
++      }
++      run_ranks(size, [&](int r) {
++        groups[r]->all_gather(in[r].data(), out[r].data(), n_bytes);
++      });
++      for (int r = 0; r < size; r++) {
++        for (int p = 0; p < size; p++) {
++          CHECK_EQ(out[r][p * n_bytes], static_cast<char>('A' + p));
++          CHECK_EQ(out[r][(p + 1) * n_bytes - 1], static_cast<char>('A' + p));
++        }
++      }
++    }
++
++    // Wide sum_scatter (>= WIDE_MIN_BYTES + odd tail).
++    {
++      size_t shard_elems = 4 * 1024 * 1024 + 11;
++      std::vector<std::vector<float>> in(
++          size, std::vector<float>(shard_elems * size));
++      std::vector<std::vector<float>> out(
++          size, std::vector<float>(shard_elems, 0.0f));
++      for (int r = 0; r < size; r++) {
++        std::fill(in[r].begin(), in[r].end(), static_cast<float>(r + 1));
++      }
++      run_ranks(size, [&](int r) {
++        groups[r]->sum_scatter(
++            in[r].data(),
++            out[r].data(),
++            shard_elems * sizeof(float),
++            jaccl::Float32);
++      });
++      float exp = static_cast<float>(size * (size + 1) / 2);
++      for (int r = 0; r < size; r++) {
++        CHECK_EQ(out[r].front(), exp);
++        CHECK_EQ(out[r].back(), exp);
++      }
++    }
++
++    CHECK_EQ(fabric.size_mismatches.load(), 0);
++    CHECK_EQ(fabric.unaligned_posts.load(), 0);
++    CHECK_LT(fabric.max_posted_rx_bytes.load(), TB5_MAX_POSTED_RECV_BYTES);
++  }
++}
++
++TEST_CASE("test jaccl wide pool QoS and NEON sum4 rank order") {
++  // Non-associative 4-way rank order + output aliasing.
++  {
++    constexpr size_t n = 131;
++    std::vector<float> a(n, 1e8f), b(n, -1e8f), c(n, 1.0f), d(n, 1.0f),
++        out(n, 0.0f);
++    jaccl::SumOp<float>{}(a.data(), b.data(), c.data(), d.data(), out.data(), n);
++    for (float v : out) {
++      CHECK_EQ(v, 2.0f);
++    }
++    jaccl::SumOp<float>{}(a.data(), b.data(), c.data(), d.data(), c.data(), n);
++    for (float v : c) {
++      CHECK_EQ(v, 2.0f);
++    }
++  }
++
++#if defined(__APPLE__)
++  jaccl::WidePool pool(4);
++  std::atomic<int> bad_qos{0};
++  std::atomic<int> helper_hits{0};
++  struct QosOp {
++    std::atomic<int>* bad_qos;
++    std::atomic<int>* helper_hits;
++    pthread_t main_tid;
++    void operator()(const float* src, float* dst, size_t len) const {
++      if (!pthread_equal(pthread_self(), main_tid)) {
++        qos_class_t q = QOS_CLASS_UNSPECIFIED;
++        int rel = 0;
++        pthread_get_qos_class_np(pthread_self(), &q, &rel);
++        if (q != QOS_CLASS_USER_INTERACTIVE) {
++          bad_qos->fetch_add(1);
++        }
++        helper_hits->fetch_add(1);
++      }
++      for (size_t i = 0; i < len; i++) {
++        dst[i] += src[i];
++      }
++    }
++  };
++  std::vector<float> fa(256 * 1024, 1.0f), fb(256 * 1024, 2.0f);
++  pool.parallel_reduce_inplace(
++      fa.data(),
++      fb.data(),
++      fa.size(),
++      QosOp{&bad_qos, &helper_hits, pthread_self()});
++  CHECK_EQ(bad_qos.load(), 0);
++  CHECK_GE(helper_hits.load(), 1);
++  CHECK_EQ(fb.front(), 3.0f);
++  CHECK_EQ(fb.back(), 3.0f);
++#endif
++}

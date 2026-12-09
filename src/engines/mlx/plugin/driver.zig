@@ -50,8 +50,9 @@ const Transformer = transformer_mod.Transformer;
 const ModelConfig = model.ModelConfig;
 const Array = mlx.mlx_array;
 
-/// A finished slot's sequence (`Bound.seqs`).
-pub const Seq = struct { slot: u32 = 0, tokens: std.ArrayList(u32) = .empty, at: u64 = 0 };
+/// A finished slot's sequence (`Bound.seqs`). `retained` is true while the plugin still holds GPU state for `slot`
+/// awaiting adoption (`Forward.adopt_slot`); eviction or adoption transfers/releases it.
+pub const Seq = struct { slot: u32 = 0, tokens: std.ArrayList(u32) = .empty, at: u64 = 0, retained: bool = false };
 
 /// A loaded plugin model behind a `Transformer` shell (`Transformer.plugin`).
 pub const Bound = struct {
@@ -76,6 +77,21 @@ pub const Bound = struct {
     kinds: [128]abi.LayerKind = @splat(.full),
     /// Pipeline-parallel rank 0's handle on its workers (`ModelTable.dist`); null when standalone or on a worker.
     dist_peer: ?*distributed.Peer = null,
+
+    /// True while `slot`'s plugin GPU state is retained in `seqs` for `adoptFor`.
+    pub fn isRetainedSlot(b: *const Bound, slot: u32) bool {
+        if (slot == 0) return false;
+        for (b.seqs) |q| if (q.retained and q.slot == slot) return true;
+        return false;
+    }
+
+    /// Marks `slot` as no longer owned by `seqs` once another slot adopts its GPU state.
+    pub fn clearRetainedSlot(b: *Bound, slot: u32) void {
+        if (slot == 0) return;
+        for (&b.seqs) |*q| if (q.slot == slot) {
+            q.retained = false;
+        };
+    }
 
     /// A layer holding recurrent state a batched tick merges.
     pub fn recurrentAt(b: *const Bound, layer: usize) bool {
@@ -136,13 +152,14 @@ fn headMxfp8Setting(config: *const ModelConfig) ?bool {
 }
 
 /// `LoadCtx.settings_json`: the load settings stated for this model (a plugin that serves them reads them): the lossy
-/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts` and the model's `ctx_size`. `buf` holds 128 bytes.
+/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts`, the model's `ctx_size` and a declined accelerator. `buf` holds 256 bytes.
 pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     w.writeByte('{') catch unreachable;
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
+    if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
         switch (st) {
@@ -1120,7 +1137,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     var why: abi.Verdict = .{};
     // A placeholder only the tokenizer names (RADIO's `<image>`) comes from the engine config, which read it.
     if (b.parsed.caps.images and b.parsed.placeholder_ids.image == 0) b.parsed.placeholder_ids.image = config.image_token_id;
-    var settings_buf: [128]u8 = undefined;
+    var settings_buf: [256]u8 = undefined;
     const ceiling = @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling();
     // A streamed bank's calibration applies only under this server's key; a key that cannot be read is none.
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
@@ -1144,7 +1161,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .span = if (config.dist_span != null) &abi_span else null,
         .stream = .{ .ctx = s.ctx },
         .stream_kind = .of(mlx.streamIsGpu(s)),
-        .host = @import("../../../host/host_table.zig").get(),
+        .host = @import("../../../sdk/host_process.zig").process() catch null,
         .weights = if (lend) &src else null,
         .stream_room = streamRoom(config),
         .stream_room_decode = streamRoomDecode(config),
@@ -1179,6 +1196,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
             return error.ContextUnservable;
         }
     }
+    config.kv_attn_auto_crossover = b.table.cache.kvAttnAutoCrossover(&b.parsed);
     var xfm = try moduleShell(a, config.*, s);
     errdefer xfm.deinit();
     xfm.cache.deinit();
@@ -1343,7 +1361,7 @@ pub fn evalEvery(cfg: *const ModelConfig, positions: Positions, rows: u32, total
 }
 
 fn slotFor(xfm: *const Transformer, ctx: *const ForwardCtx) cache_ops.Slot {
-    return .{ .kv = ctx.cache, .ssm = ctx.ssm_entries orelse &.{}, .packed_reads = ctx.kv_attn_fused, .batched_append = xfm.batched_kv_append_override orelse true, .checkpoints = ctx.cp_sink };
+    return .{ .kv = ctx.cache, .ssm = ctx.ssm_entries orelse &.{}, .packed_reads = ctx.kv_attn_fused, .packed_verify = ctx.kv_attn_verify_fused, .batched_append = xfm.batched_kv_append_override orelse true, .checkpoints = ctx.cp_sink };
 }
 
 fn freeOut(out: *const abi.ForwardOut, captured: []const abi.Array) void {
@@ -1618,6 +1636,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
     };
+    const adopted: u32 = if (ctx.prefill) ctx.adopt_slot else 0;
     if (ctx.prefill) ctx.adopt_slot = 0;
     var out: abi.ForwardOut = .{ .captured = &captured };
     if (b.dist_peer) |peer| {
@@ -1641,6 +1660,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
             return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
         }
     }
+    if (adopted != 0) b.clearRetainedSlot(adopted);
     // A `.kv_step` slot advances it too, as the legacy layered forward did: MiMo's MTP rollback truncates from it.
     ctx.moe_seq_offset.* += rows;
     if (module) ctx.cache.step += rows;
@@ -1689,6 +1709,12 @@ pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const spec = b.table.spec orelse return null;
     if (spec.size < @offsetOf(abi.SpecHooks, "native_drafter") + @sizeOf(?*const abi.NativeDrafter)) return null;
     return spec.native_drafter;
+}
+
+/// Tells the served model its load is ready (`ModelTable.ready`): after the load's own requests, before it serves.
+pub fn ready(xfm: *const Transformer) void {
+    const b = xfm.plugin orelse return;
+    if (b.table.readyOf()) |f| f(b.model);
 }
 
 /// The draft stages of the served model's native drafter (`SpecFacts.native_stages`); 0 without one.
@@ -1767,6 +1793,12 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
 /// A finished slot's sequence (its prompt, then what it generated), kept for a native drafter: the next request that
 /// repeats it can continue the drafter's state (`adoptFor`). The oldest record goes first.
 pub fn noteSequence(xfm: *Transformer, slot: u32, prompt: []const u32, generated: []const u32) void {
+    noteSequenceWith(xfm, slot, prompt, generated, true);
+}
+
+/// `noteSequence` with explicit `retain_slot` control: when false (deterministic requests whose drafter GPU state is
+/// never adopted), the token sequence is still kept for copy-drafting while `settle.release` frees the slot's GPU state.
+pub fn noteSequenceWith(xfm: *Transformer, slot: u32, prompt: []const u32, generated: []const u32, retain_slot: bool) void {
     if (slot == 0 or nativeDrafter(xfm) == null) return;
     const b = xfm.plugin.?;
     var to: usize = 0;
@@ -1778,13 +1810,18 @@ pub fn noteSequence(xfm: *Transformer, slot: u32, prompt: []const u32, generated
         if (q.at < b.seqs[to].at) to = i;
     }
     const q = &b.seqs[to];
+    if (q.retained and q.slot != 0 and q.slot != slot) {
+        if (b.table.release_slot) |f| f(b.model, q.slot);
+    }
     q.tokens.clearRetainingCapacity();
     q.slot = 0;
+    q.retained = false;
     q.tokens.appendSlice(std.heap.c_allocator, prompt) catch return;
     q.tokens.appendSlice(std.heap.c_allocator, generated) catch return;
     b.clock += 1;
     q.slot = slot;
     q.at = b.clock;
+    q.retained = retain_slot;
 }
 
 /// A recorded slot and the positions its sequence shares with a prompt. `tail`: the record past them (a repeated
@@ -1795,10 +1832,19 @@ pub const Adopt = struct { slot: u32, len: u64, tail: []const u32 = &.{} };
 /// went to the request that repeated it. Null unless they agree over half of `prompt`: one that shares a template's
 /// first ids with a record would take its state and leave the conversation that owns it none.
 pub fn adoptFor(xfm: *const Transformer, prompt: []const u32) ?Adopt {
+    return adoptSearch(xfm, prompt, false);
+}
+
+/// Like `adoptFor`, restricted to slots whose GPU drafter state is still retained (skips released greedy or already-adopted slots).
+pub fn adoptRetainedFor(xfm: *const Transformer, prompt: []const u32) ?Adopt {
+    return adoptSearch(xfm, prompt, true);
+}
+
+fn adoptSearch(xfm: *const Transformer, prompt: []const u32, retained_only: bool) ?Adopt {
     if (nativeDrafter(xfm) == null) return null;
     var best: ?Adopt = null;
     var newest: u64 = 0;
-    for (xfm.plugin.?.seqs) |q| if (q.slot != 0) {
+    for (xfm.plugin.?.seqs) |q| if (q.slot != 0 and (!retained_only or q.retained)) {
         const n = std.mem.indexOfDiff(u32, q.tokens.items, prompt) orelse @min(q.tokens.items.len, prompt.len);
         if (n == 0 or n * 2 < prompt.len) continue;
         if (best == null or n > best.?.len or (n == best.?.len and q.at > newest)) {
@@ -2521,6 +2567,17 @@ test "plugin driver: the load settings carry the model's lm_head_mxfp8 and mtp" 
     try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"mtp\":false,\"ctx_size\":262144}", loadSettings(&buf, &c));
 }
 
+test "plugin driver: the load settings decline a plugin's accelerators only where the load declined them" {
+    var buf: [256]u8 = undefined;
+    var c: ModelConfig = .{};
+    try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
+    c.accel_declined = true;
+    try std.testing.expectEqualStrings("{\"accel\":false}", loadSettings(&buf, &c));
+    // Every setting at once fits the buffers the load and the preflight hand it.
+    c = .{ .lm_head_mxfp8_override = false, .mtp_override = false, .int8_prefill_override = false, .stream_experts_override = .{ .rows = std.math.maxInt(u32) }, .ctx_override = std.math.maxInt(u32), .accel_declined = true };
+    try std.testing.expect(std.mem.indexOf(u8, loadSettings(&buf, &c), "\"accel\":false") != null);
+}
+
 test "driver: a DeepSeek-V4.1 pack's vision, aligner and image rows move to the tower; its trunk stays" {
     var c: ModelConfig = .{ .model_type = "deepseek_v41" };
     for ([_][]const u8{ "vision.patch_embed.proj.weight", "aligner.w1.weight", "image_newline" }) |k| try std.testing.expect(towerKey(&c, k));
@@ -3197,6 +3254,61 @@ test "plugin driver: a prompt names the finished slot whose sequence it repeats"
     x.plugin = &plain_bound;
     noteSequence(&x, 9, &.{ 1, 2 }, &.{});
     try t.expect(adoptFor(&x, &.{ 1, 2 }) == null);
+}
+
+// Bar: unretained slots release immediately on settle.release; retained slots defer release until evicted from seqs[4].
+test "plugin driver: noteSequenceWith releases unretained slots immediately and evicted retained slots on overwrite" {
+    const t = std.testing;
+    const Fake = struct {
+        var released: [8]u32 = @splat(0);
+        var n_released: usize = 0;
+        fn step(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn releaseSlot(_: *anyopaque, slot: u32) callconv(.c) void {
+            if (n_released < released.len) {
+                released[n_released] = slot;
+                n_released += 1;
+            }
+        }
+        const drafter: abi.NativeDrafter = .{ .step = &step };
+        const spec: abi.SpecHooks = .{ .native_drafter = &drafter };
+        const table: abi.ModelTable = .{ .name = .of("native_release"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .release_slot = &releaseSlot, .cache = &.{}, .spec = &spec, .weights = &.{} };
+    };
+    Fake.n_released = 0;
+    var m: u8 = 0;
+    var bound: Bound = .{ .table = &Fake.table, .model = &m };
+    defer for (&bound.seqs) |*q| q.tokens.deinit(std.heap.c_allocator);
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+
+    // Unretained slot (greedy): noted for copy-drafting, released immediately by settle.release.
+    noteSequenceWith(&x, 1, &.{ 10, 20 }, &.{30}, false);
+    var c1: ForwardCtx = undefined;
+    c1.plugin_slot = 1;
+    settle.release(&x, &c1);
+    try t.expectEqual(@as(usize, 1), Fake.n_released);
+    try t.expectEqual(@as(u32, 1), Fake.released[0]);
+    try t.expectEqualSlices(u32, &.{30}, adoptFor(&x, &.{ 10, 20 }).?.tail);
+    try t.expect(adoptRetainedFor(&x, &.{ 10, 20 }) == null);
+
+    // Retained slots (sampled): settle.release defers release while in seqs[4]; a 5th entry evicts the oldest retained slot.
+    for ([_]u32{ 2, 3, 4, 5 }) |id| {
+        noteSequenceWith(&x, id, &.{id}, &.{}, true);
+        var c: ForwardCtx = undefined;
+        c.plugin_slot = id;
+        settle.release(&x, &c);
+    }
+    try t.expectEqual(@as(u32, 2), adoptRetainedFor(&x, &.{2}).?.slot);
+    try t.expectEqual(@as(usize, 1), Fake.n_released);
+    // Evicting slot 2 triggers release_slot(2).
+    noteSequenceWith(&x, 6, &.{6}, &.{}, true);
+    try t.expectEqual(@as(usize, 2), Fake.n_released);
+    try t.expectEqual(@as(u32, 2), Fake.released[1]);
+    // Adopting slot 3 clears its retained bit so subsequent eviction does not double-release it.
+    bound.clearRetainedSlot(3);
+    noteSequenceWith(&x, 7, &.{7}, &.{}, false);
+    try t.expectEqual(@as(usize, 2), Fake.n_released);
 }
 
 // Bar: a round's reported position is the start plus the tokens it committed, exactly: one reaching past it (the

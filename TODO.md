@@ -11,5 +11,4 @@
 * Settings UI for `--prefill-decode-share` (PR #568) in `app/Sources/MLXServe/Views/SettingsView.swift` + `ServerOptions` field/`toCLIArgs` emit, once merged
 * DeepSeek-V4.1 MLX packs (REAP50, Jundot oQ3e) run on plain MLX ops: decode speed vs oMLX on the same pack, then the hot stages (CSA attention, hc mixing, routed experts) one kernel at a time, each with its own A/B. Cold Engram rows cost most on an external SSD (REAP50 ~15 tok/s cold vs ~31 warm): a decode lookup preads its 24 rows a layer on one thread (`Table.gather` parallelizes from 512 rows).
 * Prefix reuse for DeepSeek-V4 / V4.1: today V4.1 resumes one conversation (`resumePrompt`, the plugin's `restorePrefix`), V4 none.
-* sushi: `trellisAdmitted` checks widths in multiples of 16, the kernels rotate whole 128-wide Hadamard blocks (`format.HAD_DIM`): a bank narrower than a block decodes to garbage. Require multiples of `HAD_DIM` in our fork and upstream.
 * `zig build ios-lib` fails on main (`.default_kv_attn_fused`, a `std.Io` call).

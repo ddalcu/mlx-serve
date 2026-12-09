@@ -228,14 +228,28 @@ unset means off; the release's template (and the HF launch post) default to high
 `p.chat.thinking_default = .on`; an explicit `"none"` or `enable_thinking: false` still turns it off. Guard:
 `inkling2 served: a request that names no effort thinks, with or without tools`.
 
+### An outside plugin's images were refused as undecodable
+Defect: every image sent to a model an outside plugin served (an Inkling 2 pack on a CommunityServe plugin) answered
+400 "image could not be decoded" although the host decoded it. An outside plugin's media hooks had a contract of their
+own: `prepare` on the connection thread, its pixels as host bytes only (an array was refused as an undecodable image),
+a budget of 0, a tower read as `[1, rows, hidden]` only, and the host's own placeholder run. An in-tree plugin's ran on
+the inference thread with an array, the engine's pixel budget, a 2-D or 3-D tower and its own run. Code copied from an
+in-tree plugin compiled and failed only at serve; the same class was fixed plugin by plugin twice before. The in-tree
+side was broken too: DeepSeek-V4.1's `prepare` returns host bytes, which `PluginMedia.encode` never read, so its tower
+got no pixels on every image and the bytes leaked. Fix: one contract. Every plugin with media hooks takes the in-tree
+path (`applyMedia`, `PluginMedia`), whichever process loaded it and whichever config it asked for;
+`PluginMedia.encode` takes either carrier `MediaItem` declares and releases it once; the outside-only path is gone.
+Guard: `plugin media: pixels as an array or as host bytes reach the tower the same; ...`, `deepseek_v41 media: an
+image's host-byte pixels reach the tower through PluginMedia, ...`, `outside model plugin with media hooks takes the
+in-tree media path, asked or not`.
+
 ### Transparent images reached Inkling 2 on white, and a WebP's alpha was dropped
 Defect: the host composited a transparent PNG onto white for every model, while Inkling 2's reference (mlx-lm's
 `_composite_alpha`) composites onto a 204/153 checkerboard of 8-pixel squares; a WebP decoded as RGB, its alpha
 dropped with no composite at all. Fix: `decodeRgbOwned` reads every format as RGBA, composites one way, and keeps the
 RGBA of an image that has transparency (`DecodedRgb.rgba`); it reaches the plugin as `MediaInput.rgba` (appended,
-`size`-checked): an outside plugin's through `plugin_media`, an in-tree one's behind the RGB in `ImageData.pixels`, split
-by `pluginInput` (unit tests of the outside path alone passed while Inkling, in-tree, still saw white: a live run caught
-it). inkling2's `opaqueRgb` composites as the reference does. Guard: `decode: transparency composites onto white from a
+`size`-checked) behind the RGB in `ImageData.pixels`, split by `pluginInput` (unit tests of a since-removed outside-only
+path passed while Inkling, in-tree, still saw white: a live run caught it). inkling2's `opaqueRgb` composites as the reference does. Guard: `decode: transparency composites onto white from a
 PNG and a WebP alike`, `decode: a plugin's transparent image carries its RGBA behind its RGB`, `pluginInput: an image's
 RGBA behind its RGB reaches the plugin as rgba`, `inkling2 media: an image with transparency is composited onto the
 reference's 8-pixel checkerboard`.
@@ -895,3 +909,6 @@ layer's 256 per-expert tensors into one bank through transposed views it built i
 the map dropped the originals, but a view shares its source's buffer, so every expert stayed resident beside its
 bank. Fix: the views live in a child scope and only the stacked bank is kept. Guard: `ming_image llm: a stacked
 expert bank holds no reference to the per-expert tensors` (active memory flat across the stack and drop).
+
+### Qwen4-35B-A3B oQ8e answered every request with a 500
+Defect: binding a separately quantized output head through `trunk_weight` broke warmup and plain or speculative generation. Cause: the oQ8e head uses 8 bits and group size 128 in a group-64 pack. Without the input width the resolver cached 16 bits and group size 64, so the next projection failed in `quantized_matmul`. Fix: pass `hidden_size` when binding the head. Guard: `qwen4_exp trunk_weight: a head quantized away from the model default resolves its own bits and group`, `tests/test_qwen4_head_quant.sh`.

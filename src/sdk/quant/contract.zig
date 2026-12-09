@@ -1,5 +1,5 @@
 //! The quant area's kernel contract: Prism's block Hadamard rotation (both sides, every shipped block), its fused
-//! add + RMS norm + rotation, and the row-scaled e4m3 GEMV of Sushi / ModelOpt packs. Listed in
+//! add + RMS norm + rotation, and the row-scaled e4m3 GEMV. Listed in
 //! `kernel_contract/registry.zig`. e4m3's NaN codes (0x7f, 0xff) decode as +-480 in the GEMV; packs never store them,
 //! so they are not drawn. Served widths are the engine's (rows, K); the GEMV's N (MiMo's QKV rows, a runtime argument)
 //! runs at 512, its tail covered by the N edges, so the float64 reference fits a Debug build. Known issues: rot_bf16_m1 (gate 5: the bf16 rotation-only norm
@@ -9,7 +9,7 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const kc = @import("../testing/kernel_contract/root.zig");
 const rht = @import("hadamard/rht.zig");
-const sushi = @import("exl3/sushi_pack.zig");
+const fp8_rows = @import("fp8_rows.zig");
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -28,7 +28,7 @@ const norm_rotate_rot_bf16_launch = blk: {
     break :blk l;
 };
 const rot_bf16_m1: spec.Known = .{ .gate = .limits, .finding = "M1/M2 compile the bf16 rotation-only instantiation at hidden 4096 (NB 4) for 96 threads a group and normRotate launches 128 without probing: on M1/M2 that dispatch exceeds the pipeline's limit" };
-const fp8_launch = metal.Launch{ .name = "msv_fp8_gemv", .inputs = &.{ "x", "w", "scales" }, .outputs = &.{"y"}, .source = sushi.GEMV_SOURCE, .header = sushi.GEMV_HEADER, .tg_bytes = 0, .m1 = 512, .m2 = 512 };
+const fp8_launch = metal.Launch{ .name = "msv_fp8_gemv", .inputs = &.{ "x", "w", "scales" }, .outputs = &.{"y"}, .source = fp8_rows.GEMV_SOURCE, .header = fp8_rows.GEMV_HEADER, .tg_bytes = 0, .m1 = 512, .m2 = 512 };
 
 fn gamma(d: f64) f64 {
     return spec.gamma(d, 0x1p-24);
@@ -617,7 +617,7 @@ const Fp8 = struct {
     }
 
     fn wrapper(self: *Fp8) ![]const u8 {
-        const y = try sushi.fp8Linear(self.args[0], self.args[1], self.args[2], self.rig.stream());
+        const y = try fp8_rows.fp8Linear(self.args[0], self.args[1], self.args[2], self.rig.stream());
         defer _ = mlx.mlx_array_free(y);
         return self.rig.bytesOf(&.{y});
     }

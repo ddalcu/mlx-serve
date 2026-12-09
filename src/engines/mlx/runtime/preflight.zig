@@ -82,14 +82,20 @@ pub fn mlxActiveBytes() u64 {
     return system.memoryNow().active;
 }
 
-/// The n-gram table is resident, wired, only on the `--ple-gpu` arm, and sits outside the
-/// `.safetensors` sum; the host gather only faults in the rows it reads.
-pub fn pleTableBill(io: std.Io, config: *const model_mod.ModelConfig) u64 {
-    if (!ple_gpu.pleGpu().enabled) return 0;
-    if (config.embedded_ple_payload_bytes) |bytes| return bytes;
-    const p = config.ngram_table_path orelse return 0;
-    const st = std.Io.Dir.cwd().statFile(io, p, .{}) catch return 0;
-    return @intCast(st.size);
+/// The n-gram table is resident, wired, only on the GPU-gather arm (`--ple-gpu`, or the auto
+/// default when RAM covers weights + table + headroom + a 256k-token context), and sits outside
+/// the `.safetensors` sum; the host gather only faults in the rows it reads. The auto arm is
+/// predicted by the same RAM test `ple_gpu.load` applies.
+pub fn pleTableBill(io: std.Io, config: *const model_mod.ModelConfig, model_bytes: u64) u64 {
+    const mode = ple_gpu.pleGpu().mode;
+    if (mode == .off) return 0;
+    const bytes: u64 = if (config.embedded_ple_payload_bytes) |embedded| embedded else blk: {
+        const p = config.ngram_table_path orelse return 0;
+        const st = std.Io.Dir.cwd().statFile(io, p, .{}) catch return 0;
+        break :blk @intCast(st.size);
+    };
+    if (mode == .auto and !ple_gpu.autoWouldEnable(model_bytes, bytes, ple_gpu.autoCtxRoom(config))) return 0;
+    return bytes;
 }
 
 /// Sum of `*.safetensors` bytes in `model_dir` — the MLX weight footprint used
@@ -154,7 +160,7 @@ fn residentModelDiskBytesCore(
         if (config.plugin) |b| if (b.table.weights.resident_bytes != null and dist.pluginHasDist(config)) {
             if (pipeline_span) |span| {
                 const raw_shards = try baseShardBytes(allocator, io, model_dir, config);
-                var settings: [128]u8 = undefined;
+                var settings: [256]u8 = undefined;
                 if (try @import("../plugin/config.zig").spannedResidentBytes(
                     io,
                     allocator,
@@ -194,7 +200,7 @@ fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []con
     const shards = try baseShardBytes(allocator, io, model_dir, config);
     const b = config.plugin orelse return shards;
     const f = b.table.weights.resident_bytes orelse return shards;
-    var settings: [128]u8 = undefined;
+    var settings: [256]u8 = undefined;
     var out = shards;
     const v = f(&b.parsed, .of(model_dir), .of(plugin_driver.loadSettings(&settings, config)), shards, &out);
     if (!v.isOk()) {
@@ -202,6 +208,30 @@ fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []con
         return error.ResidentBytesRefused;
     }
     return out;
+}
+
+/// The weight bill of a load that declines its plugin's accelerators, which `billed` holds and which do not fit: its
+/// `resident_bytes` under `"accel":false` (`config.accel_declined`), logged by name. Null, nothing declined, where
+/// the plugin bills no less without them: the caller keeps `billed`.
+pub fn declineAccel(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *model_mod.ModelConfig, billed: u64) !?u64 {
+    const b = config.plugin orelse return null;
+    if (config.accel_declined or b.table.weights.resident_bytes == null) return null;
+    config.accel_declined = true;
+    const lean = residentModelDiskBytes(allocator, io, model_dir, config) catch |e| {
+        config.accel_declined = false;
+        return e;
+    };
+    if (lean >= billed) {
+        config.accel_declined = false;
+        return null;
+    }
+    const gb = 1024.0 * 1024.0 * 1024.0;
+    log.warn("[preflight] {s}: its accelerators (~{d:.1} GB beside {d:.1} GB of weights) do not fit; declined, the load serves without them\n", .{
+        b.table.name.slice(),
+        @as(f64, @floatFromInt(billed - lean)) / gb,
+        @as(f64, @floatFromInt(lean)) / gb,
+    });
+    return lean;
 }
 
 pub fn ggufGateBytes(discovered: ?u64, disk_only: u64) ?u64 {
@@ -332,7 +362,10 @@ pub fn mtpSidecarDiskBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: 
 /// facts declare one (`SpecFacts.mtp_layout`), a legacy model whose pack ships one.
 pub fn mtpCoarseBytes(config: *const model_mod.ModelConfig, legacy_head: bool) u64 {
     const head = if (config.plugin) |b| b.parsed.spec.mtp_layout != .none else legacy_head;
-    return if (head) mtp_mod.rerankCoarseBytes(@intCast(config.vocab_size), @intCast(config.hidden_size), mtp_mod.DRAFT_HEAD_BITS) else 0;
+    if (!head) return 0;
+    const declared: u32 = if (config.plugin) |b| b.parsed.mtpCoarseBitsOf() else 0;
+    const bits: u32 = if (declared != 0) declared else mtp_mod.DRAFT_HEAD_BITS;
+    return mtp_mod.rerankCoarseBytes(@intCast(config.vocab_size), @intCast(config.hidden_size), bits);
 }
 
 /// Resident bytes a sidecar takes once loaded: `bits` per weight plus a bf16
@@ -379,7 +412,7 @@ pub fn wiredLimitAdviceMb(need: u64, gpu_limit: u64, ram_avail: u64, total_ram: 
 
 // ── tests ──
 
-test "pleTableBill: the GPU arm bills the n-gram table, embedded shards included; the host gather bills nothing" {
+test "pleTableBill: the GPU arm bills the n-gram table, embedded shards included; the host gather bills nothing; auto bills what the RAM test will allow" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -390,18 +423,23 @@ test "pleTableBill: the GPU arm bills the n-gram table, embedded shards included
     const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/.zig-cache/tmp/{s}/ngram_table.bin", .{ cwd, tmp.sub_path });
     defer std.testing.allocator.free(path);
 
-    const was = ple_gpu.pleGpu().enabled;
-    defer ple_gpu.pleGpu().enabled = was;
+    const was = ple_gpu.pleGpu().mode;
+    defer ple_gpu.pleGpu().mode = was;
     var config: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .ngram_table_path = path };
-    ple_gpu.pleGpu().enabled = false;
-    try std.testing.expectEqual(@as(u64, 0), pleTableBill(io, &config));
-    ple_gpu.pleGpu().enabled = true;
-    try std.testing.expectEqual(@as(u64, 10), pleTableBill(io, &config));
+    ple_gpu.pleGpu().mode = .off;
+    try std.testing.expectEqual(@as(u64, 0), pleTableBill(io, &config, 0));
+    ple_gpu.pleGpu().mode = .on;
+    try std.testing.expectEqual(@as(u64, 10), pleTableBill(io, &config, 0));
     // An embedded pack bills its shards' payload; its `ngram_table.bin` path names no file.
     config.embedded_ple_payload_bytes = 120;
-    try std.testing.expectEqual(@as(u64, 120), pleTableBill(io, &config));
+    try std.testing.expectEqual(@as(u64, 120), pleTableBill(io, &config, 0));
+    // Auto predicts `load`: RAM that cannot hold weights + table + headroom + context bills nothing.
+    ple_gpu.pleGpu().mode = .auto;
+    try std.testing.expectEqual(@as(u64, 0), pleTableBill(io, &config, std.math.maxInt(u64)));
+    ple_gpu.pleGpu().mode = .on;
+    try std.testing.expectEqual(@as(u64, 120), pleTableBill(io, &config, std.math.maxInt(u64)));
     config = .{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } } };
-    try std.testing.expectEqual(@as(u64, 0), pleTableBill(io, &config));
+    try std.testing.expectEqual(@as(u64, 0), pleTableBill(io, &config, 0));
 }
 
 test "residentModelDiskBytes: a ModelOpt pack is billed its decoded expert banks" {
@@ -473,6 +511,50 @@ test "residentModelDiskBytes: a served pack is billed by its plugin's resident_b
     try std.testing.expectEqual(snapshot + snapshot / 10, gateEstimateBytes(0, snapshot, config.num_hidden_layers, config.hidden_size));
     config.mtp_override = false;
     try std.testing.expectError(error.ResidentBytesRefused, residentModelDiskBytes(std.testing.allocator, io, dir, &config));
+}
+
+test "declineAccel: a plugin's resident_bytes bills its accelerators, and a load that declines them bills it without" {
+    const T = struct {
+        fn accel(_: *const abi.Parsed, _: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
+            out.* = if (std.mem.indexOf(u8, settings_json.slice(), "\"accel\":false") != null) shards else shards + 5;
+            return .ok;
+        }
+        fn none(_: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
+            out.* = shards;
+            return .ok;
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "0123456789" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const a = std.testing.allocator;
+    const hooks = [_]abi.WeightHooks{ .{ .resident_bytes = &T.accel }, .{ .resident_bytes = &T.none } };
+    var tables: [2]abi.ModelTable = undefined;
+    for (&tables, &hooks) |*t, *h|
+        t.* = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = h };
+    // Declared: billed with the pack, and without them once declined, the decline in the load settings.
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = &tables[0] };
+    var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &binding };
+    const billed = try residentModelDiskBytes(a, io, dir, &config);
+    try std.testing.expectEqual(@as(u64, 15), billed);
+    try std.testing.expectEqual(@as(?u64, 10), try declineAccel(a, io, dir, &config, billed));
+    try std.testing.expect(config.accel_declined);
+    try std.testing.expectEqual(@as(u64, 10), try residentModelDiskBytes(a, io, dir, &config));
+    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, billed));
+    // None declared, or no hook: the bill is the pack's, and nothing is declined.
+    var plain: @import("../plugin/config.zig").Binding = .{ .table = &tables[1] };
+    config = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &plain };
+    try std.testing.expectEqual(@as(u64, 10), try residentModelDiskBytes(a, io, dir, &config));
+    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, 10));
+    try std.testing.expect(!config.accel_declined);
+    const bare: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &.{} };
+    var hookless: @import("../plugin/config.zig").Binding = .{ .table = &bare };
+    config = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &hookless };
+    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, 10));
+    try std.testing.expect(!config.accel_declined);
 }
 
 test "modelDiskBytes follows HF-cache symlinks (a snapshot dir measured ZERO)" {
@@ -842,6 +924,14 @@ test "the preflight bills the MTP bind's coarse head where the load carries a he
     try std.testing.expectEqual(@as(u64, 281_673_728), mtpCoarseBytes(&c, false));
     binding.parsed.spec.mtp_layout = .none;
     try std.testing.expectEqual(@as(u64, 0), mtpCoarseBytes(&c, true));
+
+    // A plugin declaring `Parsed.mtp_coarse_bits` is billed at that exact width; an older
+    // plugin whose `Parsed.size` predates the field falls back to `DRAFT_HEAD_BITS`.
+    binding.parsed.spec.mtp_layout = .in_checkpoint;
+    binding.parsed.mtp_coarse_bits = 2;
+    try std.testing.expectEqual(mtp_mod.rerankCoarseBytes(157_184, 4096, 2), mtpCoarseBytes(&c, false));
+    binding.parsed.size = @offsetOf(abi.Parsed, "mtp_coarse_bits");
+    try std.testing.expectEqual(mtp_mod.rerankCoarseBytes(157_184, 4096, mtp_mod.DRAFT_HEAD_BITS), mtpCoarseBytes(&c, false));
 }
 
 test "residentModelDiskBytes: spanned billing runs only for plugins with ModelTable.dist, leaving legacy Qwen4 on hostShare" {

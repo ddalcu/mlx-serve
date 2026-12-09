@@ -3,7 +3,6 @@
 
 const distributed_mod = @import("../cluster/distributed.zig");
 const mlx = @import("../../../mlx/ffi.zig");
-const exl3 = @import("../../../sdk/quant/exl3/format.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
 const log = @import("../../../sdk/util/log.zig");
 const moe_affine4 = @import("../../../sdk/blocks/moe/moe_affine4.zig");
@@ -30,6 +29,7 @@ const useGatherQmvDecode = @import("moe_decode.zig").useGatherQmvDecode;
 const gatherExpertMm = @import("../../../sdk/blocks/moe/experts.zig").gatherExpertMm;
 const moeCudaFormat = @import("../../../sdk/blocks/moe/gather_qmv_rows.zig").moeCudaFormat;
 const moeDecodeDispatchArm = @import("../../../sdk/blocks/moe/gather_qmv_rows.zig").moeDecodeDispatchArm;
+const rowsDeclineClamp = @import("../../../sdk/blocks/moe/gather_qmv_rows.zig").rowsDeclineClamp;
 const RouterGate = @import("../../../sdk/blocks/moe/router_kernel.zig").RouterGate;
 const moeRouterFusedEnabled = @import("../../../sdk/blocks/moe/router_kernel.zig").moeRouterFusedEnabled;
 const moePrefillExpertReduce = @import("../../../sdk/blocks/moe/verify_kernels.zig").moePrefillExpertReduce;
@@ -319,22 +319,6 @@ pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_i
         norm_scores = scaled_scores;
     }
 
-    if (cfg.exl3) |spec| {
-        const bank: exl3.Bank = .{
-            .gate = .{ .trellis = mw.switch_gate_w, .suh = mw.switch_gate_s, .svh = mw.switch_gate_b },
-            .up = .{ .trellis = mw.switch_up_w, .suh = mw.switch_up_s, .svh = mw.switch_up_b },
-            .down = .{ .trellis = mw.switch_down_w, .suh = mw.switch_down_s, .svh = mw.switch_down_b },
-        };
-        const clamp = swigluClampLimit(cfg.swiglu_limit, cfg.swiglu_clamp) orelse return error.Exl3SwigluLimitUnsupported;
-        const opts: exl3.Routed = .{ .limit = @intCast(clamp), .verify_rows = skip_shared and router_override != null };
-        const y = try @import("../modules/call.zig").call("exl3_routed", .{ self.s, expert_x, bank, inds, norm_scores, spec, opts });
-        if (skip_shared) return y;
-        if (mw.shared_ungated) return self.moeAddUngatedShared(y, expert_x, mw);
-        if (mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return y;
-        defer _ = mlx.mlx_array_free(y);
-        return self.moeAddGatedShared(y, expert_x, mw, null);
-    }
-
     // Expert computation. Two paths:
     //
     //   Decode (S=1): per-expert gather_qmm with `rhs_indices=inds` shape
@@ -396,7 +380,7 @@ pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_i
         moe_reduced = true;
         shared_fused = shared_down != null or ungated_a4 != null;
         cost_arm = 1;
-    } else if (moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows and
+    } else if (moeDecodeDispatchArm(B, S, K, false, rowsDeclineClamp(swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp))) == .rows and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
         try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
     {
@@ -491,11 +475,14 @@ pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_i
             try mlx.check(mlx.mlx_astype(&row_map, lhs_idx, .uint32, self.s));
             const clamp = swigluClampLimit(cfg.swiglu_limit, cfg.swiglu_clamp);
             if (self.compiled_geglu == null and swigluFusedEnabled() and cfg.hidden_act == .silu and clamp != null and
-                mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null and
                 gate_qp.bits == up_qp.bits and gate_qp.group_size == up_qp.group_size)
             {
                 const sigtab = try @import("../../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(self.s);
-                if (try gather_qmm_nax.sortedGateUp(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, sigtab, clamp.?, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s)) |act3| {
+                const esc: gather_qmm_nax.ExpertScales = .{
+                    .gate = if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null,
+                    .up = if (mw.up_expert_scale.ctx != null) mw.up_expert_scale else null,
+                };
+                if (try gather_qmm_nax.sortedGateUpScaled(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, sigtab, clamp.?, esc, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s)) |act3| {
                     // The kernel writes [M, 1, n]; the down gather below takes [M, n] like the squeezed stock path.
                     defer _ = mlx.mlx_array_free(act3);
                     var act = mlx.mlx_array_new();
@@ -714,6 +701,11 @@ pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_i
     // Gemma 4: shared expert is handled separately in forwardMoe, just return expert_sum
     if (mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return expert_sum;
     defer _ = mlx.mlx_array_free(expert_sum);
-    if (shared_down) |sd| return self.moeSharedGateTail(expert_sum, routed.gate_logit, sd);
+    if (shared_down) |sd| {
+        var gl3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gl3);
+        try mlx.check(mlx.mlx_reshape(&gl3, routed.gate_logit, &.{ B, S, 1 }, 3, self.s));
+        return self.moeSharedGateTail(expert_sum, gl3, sd);
+    }
     return self.moeAddGatedShared(expert_sum, expert_x, mw, null);
 }

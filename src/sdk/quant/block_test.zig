@@ -33,8 +33,6 @@ test "quant block: each fixture config's quantization block is claimed by one bu
         .{ .file = "glm5_next-mlx-community-4bit.json", .key = "quantization", .format = "affine" },
         .{ .file = "glm5_next-mlx-community-4bit.json", .key = "quantization_config", .format = "affine" },
         .{ .file = "glm5_next-nvidia-fp4-local.json", .key = "quantization_config", .format = "nvfp4" },
-        .{ .file = "glm5_next-sushi-2.4bpw.json", .key = "quantization", .format = "affine" },
-        .{ .file = "glm5_next-sushi-2.4bpw.json", .key = "expert_quant", .format = "exl3" },
         .{ .file = "bailing_hybrid-ling-3.0-flash-oq4e-mtp.json", .key = "quantization", .format = "affine" },
         .{ .file = "bailing_hybrid-ling-3.0-flash-oq4e-mtp.json", .key = "quantization_config", .format = "affine" },
         .{ .file = "bailing_hybrid-ling-3.0-tiny-4bit.json", .key = "quantization", .format = "affine" },
@@ -90,8 +88,7 @@ test "quant block: every shipped block shape has one claimant" {
     try expectClaimant("fp8", "{\"quant_method\":\"fp8\",\"weight_block_size\":[128,128]}", none);
     const prism = "{\"model_type\":\"prism_hadamard_qwen35\",\"modules\":[{\"path\":\"lm_head\",\"block\":1024}]}";
     try expectClaimant("hadamard", "{\"bits\":2,\"group_size\":128,\"mode\":\"affine\"}", prism);
-    try expectClaimant("exl3", "{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"mcg\",\"window\":14}", none);
-    try expectClaimant("exl3", "{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"std1\",\"window\":15,\"codebook_table\":\"std1\",\"codebook_digest\":\"c5dba171\"}", none);
+    try expectClaimant(null, "{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"mcg\",\"window\":14}", none);
     try expectClaimant("gguf", "{\"group_size\":32,\"bits\":4,\"mode\":\"gguf\"}", none);
     try expectClaimant(null, "{\"quant_method\":\"bitsandbytes\",\"load_in_4bit\":true}", none);
     try expectClaimant(null, "{\"group_size\":64}", none);

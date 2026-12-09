@@ -12,6 +12,7 @@ const sse = @import("../sse.zig");
 const media_progress = @import("../../../sdk/media/progress.zig");
 const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
+const wav_mod = @import("../../../sdk/media/wav.zig");
 const server_mod = @import("../../http/server.zig");
 const engine = @import("engine.zig");
 const Engine = engine.Engine;
@@ -22,6 +23,8 @@ const Conn = server_mod.Conn;
 pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, route: gen.GenRoute, model_id: []const u8) !void {
     const t = e.table;
     if (routeHint(e, route)) |hint| return gen.sendError(conn, 400, hint);
+    const pcm = route == .speech and wantsPcm(allocator, body);
+    if (pcm and sse.bodyWantsTrue(body, "stream")) return gen.sendError(conn, 400, "a streamed answer is WAV: 'response_format' must be \"wav\"");
 
     var path_bufs: [lora_mod.MAX_LORAS][]u8 = undefined;
     var scales: [lora_mod.MAX_LORAS]f32 = undefined;
@@ -55,6 +58,7 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     job.wire();
     job.req.inputs = .of(spans);
     job.req.dir = &e.pack;
+    job.pcm = pcm;
     const had_error = mlx.errorPending();
     const v = t.step(e.handle, &job.req, &job.sink.progress());
     if (!v.isOk() and job.sink.left) {
@@ -71,6 +75,15 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     var extra: abi.Str = .{};
     if (t.extras) |x| x(e.handle, &extra);
     return job.send(t.modality, out.slice(), extra.slice());
+}
+
+/// `response_format: "pcm"`, which a speech job answers as its WAV's samples with no header.
+fn wantsPcm(a: std.mem.Allocator, body: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const f = parsed.value.object.get("response_format") orelse return false;
+    return f == .string and std.mem.eql(u8, f.string, "pcm");
 }
 
 /// One queued request of a merged decision pass.
@@ -207,6 +220,7 @@ const Job = struct {
     msg_len: usize = 0,
     mach: abi.Machine = .{},
     started: io_util.Stopwatch,
+    pcm: bool = false,
 
     /// `streams`: the modality answers `"stream": true` with SSE (decisions never do).
     fn init(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, model_id: []const u8, streams: bool) Job {
@@ -252,8 +266,10 @@ const Job = struct {
         try self.sink.begin();
         const conn = self.sink.sctx.conn;
         const stream = self.sink.sctx.stream;
+        // Taken before the switch: a result that is not a WAV is a 500, never a served job.
+        const samples = if (self.pcm) wav_mod.dataChunk(bytes) catch return gen.sendError(conn, 500, "the model's audio is not a WAV") else null;
         try switch (modality) {
-            .audio => gen.sendWavWith(self.allocator, conn, bytes, stream, extra),
+            .audio => if (samples) |pcm| gen.sendPcm(self.allocator, conn, pcm) else gen.sendWavWith(self.allocator, conn, bytes, stream, extra),
             .image => gen.sendPngResult(self.allocator, conn, bytes, stream),
             .mesh => gen.sendGlbResult(self.allocator, conn, bytes, stream),
             .video => gen.sendJsonMembers(self.allocator, conn, bytes, stream),
@@ -561,8 +577,42 @@ test "plugin arm: a served job counts once in its model's usage row and the medi
     try testing.expectEqual(@as(i64, 1), media.get("count").?.integer);
 }
 
+fn imageRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {
+    return handle(a, conn, body, e, .image, "img");
+}
+
+test "plugin arm: an image job forwards SSE preview frames when preview:true and omits them otherwise" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.image, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    Fake.result = "png-bytes";
+
+    const enc = std.base64.standard.Encoder;
+    const b64_jpg = try a.alloc(u8, enc.calcSize(Fake.jpeg.len));
+    defer a.free(b64_jpg);
+    _ = enc.encode(b64_jpg, Fake.jpeg);
+    const preview_needle = try std.fmt.allocPrint(a, "\"preview\":\"{s}\"", .{b64_jpg});
+    defer a.free(preview_needle);
+
+    const with_prev = try capture(a, imageRoute, .{ a, "{\"stream\":true,\"preview\":true,\"preview_max_side\":256}", e });
+    defer a.free(with_prev);
+    try testing.expect(std.mem.indexOf(u8, with_prev, preview_needle) != null);
+    try testing.expect(std.mem.indexOf(u8, with_prev, "\"mime\":\"image/jpeg\"") != null);
+
+    const no_prev = try capture(a, imageRoute, .{ a, "{\"stream\":true}", e });
+    defer a.free(no_prev);
+    try testing.expect(std.mem.indexOf(u8, no_prev, "\"preview\":") == null);
+    try testing.expect(std.mem.indexOf(u8, no_prev, "\"stage\":\"denoise\"") != null);
+}
+
 fn audioRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {
     return handle(a, conn, body, e, .speech, "w");
+}
+fn musicRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {
+    return handle(a, conn, body, e, .music, "w");
 }
 fn legacyWav(conn: *Conn, a: std.mem.Allocator, body: []const u8, wav: []const u8, extra: []const u8) !void {
     const stream = sse.bodyWantsTrue(body, "stream");
@@ -595,6 +645,72 @@ test "plugin arm: an audio result's extras ride the streamed complete event besi
         defer a.free(want);
         try testing.expectEqualStrings(want, got);
     }
+}
+
+test "plugin arm: response_format pcm answers the WAV's samples with no header on speech only; a pcm stream is a named 400" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.audio, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    const wav = try wav_mod.encodePcm16Mono(a, &.{ 0, 0.5, -0.5 }, 24000);
+    defer a.free(wav);
+    Fake.result = wav;
+
+    const pcm = try capture(a, audioRoute, .{ a, "{\"response_format\":\"pcm\"}", e });
+    defer a.free(pcm);
+    try testing.expect(std.mem.indexOf(u8, pcm, "Content-Type: audio/pcm\r\n") != null);
+    try testing.expect(std.mem.endsWith(u8, pcm, "\r\n\r\n" ++ "\x00\x00\x00\x40\x00\xc0"));
+
+    const streamed = try capture(a, audioRoute, .{ a, "{\"response_format\":\"pcm\",\"stream\":true}", e });
+    defer a.free(streamed);
+    const refused = try capture(a, sendErr, .{ 400, "a streamed answer is WAV: 'response_format' must be \"wav\"" });
+    defer a.free(refused);
+    try testing.expectEqualStrings(refused, streamed);
+
+    const body = "{\"response_format\":\"wav\"}";
+    const got = try capture(a, audioRoute, .{ a, body, e });
+    defer a.free(got);
+    const want = try capture(a, legacyWav, .{ a, body, wav, "" });
+    defer a.free(want);
+    try testing.expectEqualStrings(want, got);
+
+    e.caps.routes.music = true;
+    const music_body = "{\"response_format\":\"pcm\",\"stream\":true}";
+    const music = try capture(a, musicRoute, .{ a, music_body, e });
+    defer a.free(music);
+    const music_want = try capture(a, legacyWav, .{ a, music_body, wav, "" });
+    defer a.free(music_want);
+    try testing.expectEqualStrings(music_want, music);
+}
+
+test "plugin arm: a pcm answer from a result that is not a WAV is a named 500 and counts as no served job" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.audio, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    Fake.result = "not a wav";
+    var m = metrics_mod.Metrics.init();
+    server_mod.g_metrics = &m;
+    defer server_mod.g_metrics = null;
+
+    const got = try capture(a, audioRoute, .{ a, "{\"response_format\":\"pcm\"}", e });
+    defer a.free(got);
+    const want = try capture(a, sendErr, .{ 500, "the model's audio is not a WAV" });
+    defer a.free(want);
+    try testing.expectEqualStrings(want, got);
+
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try metrics_mod.renderJson(&m, &.{}, &w);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, buf[0..w.end], .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 0), parsed.value.object.get("usage").?.array.items.len);
 }
 
 test "plugin arm: a refused load keeps the plugin's own error name; a diarizer returns its speakers and probabilities" {

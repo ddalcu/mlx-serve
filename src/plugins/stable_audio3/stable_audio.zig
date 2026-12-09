@@ -14,7 +14,8 @@
 //!     the second half midpoint-shifted) → unpatch 256 → 44.1 kHz stereo.
 //!
 //! Every activation is f32: the decoder's differential attention cancels
-//! catastrophically in f16. Weights stay in their stored dtype.
+//! catastrophically in f16. Weights stay in their stored dtype, except the DiT's
+//! block linears under `--w8a8` (int8 GEMMs, f32 in and out).
 //! Parity: env-gated `SA3_*` oracles fed by tests/dump_stable_audio_fixtures.py.
 
 const std = @import("std");
@@ -24,6 +25,9 @@ const model_mod = @import("../../sdk/weights/load.zig");
 const tok_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const wav_mod = @import("../../sdk/media/wav.zig");
 const sse = @import("../../sdk/media/progress.zig");
+const iou = @import("../../sdk/util/io_util.zig");
+const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const config = @import("config.zig");
 
 const S = mlx.mlx_stream;
 const A = mlx.mlx_array;
@@ -211,6 +215,66 @@ const DitLayer = struct {
     /// to_local_embed(0): inpaint conditioning is zeros for text-to-audio, so
     /// the MLP collapses to one [embed] vector (load-time, owned).
     local: A,
+    /// The int8 copies of `Lin`'s linears under `--w8a8`; each REPLACES its f32 array above (set to null).
+    w8: [config.w8a8_linears.len]?w8a8.Weight,
+};
+
+/// A DiT linear that can run as int8, in the order of `config.w8a8_linears`.
+const Lin = enum { qkv, out, cross_q, cross_out, ff_in, ff_out };
+
+/// The DiT's elementwise chains, each one kernel as a shapeless `mlx_compile` closure on a GPU stream.
+const Fuse = enum {
+    /// `x * scale + shift`
+    modulate,
+    /// `h + a * gate`
+    res_gate,
+    /// `h + (a + bias) * gate`
+    res_gate_bias,
+    /// `h + c + mask * local`
+    cross_res,
+    /// `(x0 + b0) * silu(x1 + b1)` over the two halves of a GLU projection
+    glu,
+
+    fn body(comptime f: Fuse) fn (*Graph, []const A) anyerror!A {
+        return struct {
+            fn run(g: *Graph, x: []const A) anyerror!A {
+                return switch (f) {
+                    .modulate => g.add(try g.mul(x[0], x[1]), x[2]),
+                    .res_gate => g.add(x[0], try g.mul(x[1], x[2])),
+                    .res_gate_bias => g.add(x[0], try g.mul(try g.add(x[1], x[2]), x[3])),
+                    .cross_res => g.add(try g.add(x[0], x[1]), try g.mul(x[2], x[3])),
+                    .glu => g.mul(try g.add(x[0], x[2]), try g.silu(try g.add(x[1], x[3]))),
+                };
+            }
+        }.run;
+    }
+
+    /// The traced closure over `body`; `s` must outlive it.
+    fn compile(comptime f: Fuse, s: *const S) !mlx.mlx_closure {
+        const Trace = struct {
+            fn run(res: *mlx.mlx_vector_array, in: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+                const stream: *const S = @ptrCast(@alignCast(payload.?));
+                var g = Graph.init(std.heap.c_allocator, stream.*);
+                defer g.deinit();
+                var xs: [4]A = undefined;
+                const n = mlx.mlx_vector_array_size(in);
+                if (n > xs.len) return -1;
+                for (xs[0..n], 0..) |*x, i| {
+                    x.* = mlx.mlx_array_new();
+                    if (mlx.mlx_vector_array_get(x, in, i) != 0) return -1;
+                    _ = g.adopt(x.*) catch return -1;
+                }
+                const out = f.body()(&g, xs[0..n]) catch return -1;
+                res.* = mlx.mlx_vector_array_new_value(out);
+                return 0;
+            }
+        };
+        const raw = mlx.mlx_closure_new_func_payload(&Trace.run, @constCast(s), null);
+        defer _ = mlx.mlx_closure_free(raw);
+        var out = mlx.mlx_closure{ .ctx = null };
+        try mlx.check(mlx.mlx_compile(&out, raw, true));
+        return out;
+    }
 };
 
 const DyT = struct { alpha: A, gamma: A, beta: A };
@@ -240,6 +304,10 @@ pub const Engine = struct {
     dit: []DitLayer,
     pre_conv: A,
     post_conv: A,
+    /// Every layer's `to_scale_shift_gate` stacked [depth, 6e]: one modulation per step, not one per layer.
+    ssg_all: A,
+    /// `Fuse` closures; empty (null) off a GPU stream, where the plain ops run.
+    fused: [std.enums.values(Fuse).len]mlx.mlx_closure,
     dec: [DEC_BLOCKS]DecBlock,
     dec_map: A,
 
@@ -269,11 +337,17 @@ pub const Engine = struct {
         self.dit = try allocator.alloc(DitLayer, self.cfg.depth);
         errdefer allocator.free(self.dit);
         try self.resolve();
-        log.info("[sa3] engine ready ({d} + {d} tensors, DiT {d}x{d})\n", .{ self.w.count(), self.t5w.count(), self.cfg.depth, self.cfg.embed });
+        try self.compileFused();
+        const converted = try self.convertW8();
+        log.info("[sa3] engine ready ({d} + {d} tensors, DiT {d}x{d}, w8a8 {d} linears)\n", .{ self.w.count(), self.t5w.count(), self.cfg.depth, self.cfg.embed, converted });
         return self;
     }
 
     pub fn deinit(self: *Engine) void {
+        for (self.dit) |*l| for (&l.w8) |*q| if (q.*) |*w| w.deinit();
+        for (self.fused) |f| if (f.ctx != null) {
+            _ = mlx.mlx_closure_free(f);
+        };
         self.owned.deinit();
         self.allocator.free(self.dit);
         self.w.deinit();
@@ -296,6 +370,45 @@ pub const Engine = struct {
         const o = try self.owned.contiguous(x);
         try ops.eval(o);
         return o;
+    }
+
+    fn compileFused(self: *Engine) !void {
+        self.fused = @splat(.{ .ctx = null });
+        if (!mlx.streamIsGpu(self.s)) return;
+        inline for (std.enums.values(Fuse), 0..) |f, i| self.fused[i] = try Fuse.compile(f, &self.s);
+    }
+
+    /// `which` over `args`: the compiled kernel on a GPU stream, else the same chain of ops.
+    fn fuse(self: *const Engine, g: *Graph, comptime which: Fuse, args: []const A) !A {
+        const f = self.fused[@backingInt(which)];
+        if (f.ctx == null) return which.body()(g, args);
+        const in = mlx.mlx_vector_array_new_data(args.ptr, args.len);
+        defer _ = mlx.mlx_vector_array_free(in);
+        var out = mlx.mlx_vector_array{ .ctx = null };
+        defer _ = mlx.mlx_vector_array_free(out);
+        try mlx.check(mlx.mlx_closure_apply(&out, f, in));
+        var r = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&r, out, 0));
+        return g.adopt(r);
+    }
+
+    /// `--w8a8` on NAX: the DiT's block linears become int8 copies that REPLACE their f32 arrays. Returns how many.
+    fn convertW8(self: *Engine) !u32 {
+        if (!(mlx.streamIsGpu(self.s) and w8a8.w8a8State().enabled and w8a8.nax())) return 0;
+        var n: u32 = 0;
+        for (self.dit, 0..) |*l, i| {
+            const dense = [_]*A{ &l.qkv, &l.self_out, &l.cross_q, &l.cross_out, &l.ff_in, &l.ff_out };
+            for (config.w8a8_linears, dense, &l.w8) |name, d, *q| {
+                const sh = ops.shape(d.*);
+                if (!w8a8.eligible(@intCast(sh[1]), @intCast(sh[0]))) continue;
+                q.* = try w8a8.Weight.fromDense(d.*, self.s);
+                var buf: [160]u8 = undefined;
+                self.w.remove(try std.fmt.bufPrint(&buf, "model.model.transformer.layers.{d}.{s}.weight", .{ i, name }));
+                d.* = .{ .ctx = null };
+                n += 1;
+            }
+        }
+        return n;
     }
 
     fn resolve(self: *Engine) !void {
@@ -344,9 +457,14 @@ pub const Engine = struct {
             l.ff_out = try get(w, p ++ "ff.ff.2.weight", .{i});
             l.ff_out_b = try get(w, p ++ "ff.ff.2.bias", .{i});
             l.ssg = try get(w, p ++ "to_scale_shift_gate", .{i});
+            l.w8 = @splat(null);
             const b0 = try get(w, p ++ "to_local_embed.0.bias", .{i});
             l.local = try self.own(try g.linear(try g.silu(b0), try get(w, p ++ "to_local_embed.2.weight", .{i}), try get(w, p ++ "to_local_embed.2.bias", .{i})));
         }
+        const rows = try self.allocator.alloc(A, self.dit.len);
+        defer self.allocator.free(rows);
+        for (rows, self.dit) |*r, l| r.* = try g.reshape(l.ssg, &.{ 1, -1 });
+        self.ssg_all = try self.own(try g.concat(rows, 0));
         const c = LATENT;
         self.pre_conv = try self.own(try g.reshape(try get(w, "model.model.preprocess_conv.weight", .{}), &.{ c, c }));
         self.post_conv = try self.own(try g.reshape(try get(w, "model.model.postprocess_conv.weight", .{}), &.{ c, c }));
@@ -483,6 +601,19 @@ pub const Engine = struct {
         return .{ .k = k, .v = v, .global = global, .local_mask = mask };
     }
 
+    /// `x @ W^T` of layer `l`'s linear `which`: the int8 copy when `--w8a8` made one, else the f32 weight.
+    fn proj(g: *Graph, l: *const DitLayer, which: Lin, x: A) !A {
+        if (l.w8[@backingInt(which)]) |*q| return g.adopt(try w8a8.forward(x, q, g.s));
+        return g.linear(x, switch (which) {
+            .qkv => l.qkv,
+            .out => l.self_out,
+            .cross_q => l.cross_q,
+            .cross_out => l.cross_out,
+            .ff_in => l.ff_in,
+            .ff_out => l.ff_out,
+        }, null);
+    }
+
     /// Velocity at noise level `t` for latents x [1, T, 256] (channels last).
     fn ditForward(self: *Engine, parent: *Graph, prep: Prep, x: A, t: f32) !A {
         var g = parent.scope();
@@ -502,33 +633,44 @@ pub const Engine = struct {
         const mem = try g.reshape(try get(w, tp ++ "memory_tokens", .{}), &.{ 1, self.cfg.memory, e });
         var h = try g.concat(&.{ mem, try g.linear(xp, try get(w, tp ++ "project_in.weight", .{}), null) }, 1);
 
+        // Every layer's modulation at once: [depth, 1, e] per role, a layer takes its row.
+        const depth: c_int = @intCast(self.dit.len);
+        const ss = try g.reshape(try g.add(self.ssg_all, cg), &.{ depth, 6, e });
+        const one = try g.scalar(1, .float32);
+        const mods = [6]A{
+            try g.addScalar(try g.sliceAxis(ss, 1, 0, 1), 1),
+            try g.sliceAxis(ss, 1, 1, 2),
+            try g.sigmoid(try g.sub(one, try g.sliceAxis(ss, 1, 2, 3))),
+            try g.addScalar(try g.sliceAxis(ss, 1, 3, 4), 1),
+            try g.sliceAxis(ss, 1, 4, 5),
+            try g.sigmoid(try g.sub(one, try g.sliceAxis(ss, 1, 5, 6))),
+        };
+
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
         for (self.dit, 0..) |*l, i| {
-            const ss = try g.reshape(try g.add(l.ssg, cg), &.{ 1, 6, e });
-            const scale_self = try g.addScalar(try g.sliceAxis(ss, 1, 0, 1), 1);
-            const shift_self = try g.sliceAxis(ss, 1, 1, 2);
-            const gate_self = try g.sigmoid(try g.sub(try g.scalar(1, .float32), try g.sliceAxis(ss, 1, 2, 3)));
-            const scale_ff = try g.addScalar(try g.sliceAxis(ss, 1, 3, 4), 1);
-            const shift_ff = try g.sliceAxis(ss, 1, 4, 5);
-            const gate_ff = try g.sigmoid(try g.sub(try g.scalar(1, .float32), try g.sliceAxis(ss, 1, 5, 6)));
+            const li: c_int = @intCast(i);
+            const scale_self, const shift_self, const gate_self, const scale_ff, const shift_ff, const gate_ff = blk: {
+                var m: [6]A = undefined;
+                for (&m, mods) |*o, all| o.* = try g.sliceAxis(all, 0, li, li + 1);
+                break :blk m;
+            };
 
-            var a = try g.add(try g.mul(try g.rmsNorm(h, l.pre_norm, 1e-5), scale_self), shift_self);
-            const qkv = try g.linear(a, l.qkv, null);
+            var a = try self.fuse(&g, .modulate, &.{ try g.rmsNorm(h, l.pre_norm, 1e-5), scale_self, shift_self });
+            const qkv = try proj(&g, l, .qkv, a);
             const q = try g.rope(try g.rmsNorm(try g.splitHeads(try g.sliceAxis(qkv, 2, 0, e), self.cfg.heads, hd), l.self_qn, 1e-6), ROPE_DIMS, 10000, 0);
             const k = try g.rope(try g.rmsNorm(try g.splitHeads(try g.sliceAxis(qkv, 2, e, 2 * e), self.cfg.heads, hd), l.self_kn, 1e-6), ROPE_DIMS, 10000, 0);
             const v = try g.splitHeads(try g.sliceAxis(qkv, 2, 2 * e, 3 * e), self.cfg.heads, hd);
-            a = try g.linear(try g.mergeHeads(try g.sdpa(q, k, v, attn_scale, .none)), l.self_out, null);
-            h = try g.add(h, try g.mul(a, gate_self));
+            a = try proj(&g, l, .out, try g.mergeHeads(try g.sdpa(q, k, v, attn_scale, .none)));
+            h = try self.fuse(&g, .res_gate, &.{ h, a, gate_self });
 
-            const cq = try g.rmsNorm(try g.splitHeads(try g.linear(try g.rmsNorm(h, l.cross_norm, 1e-5), l.cross_q, null), self.cfg.heads, hd), l.cross_qn, 1e-6);
-            h = try g.add(h, try g.linear(try g.mergeHeads(try g.sdpa(cq, prep.k[i], prep.v[i], attn_scale, .none)), l.cross_out, null));
-            h = try g.add(h, try g.mul(prep.local_mask, l.local));
+            const cq = try g.rmsNorm(try g.splitHeads(try proj(&g, l, .cross_q, try g.rmsNorm(h, l.cross_norm, 1e-5)), self.cfg.heads, hd), l.cross_qn, 1e-6);
+            h = try self.fuse(&g, .cross_res, &.{ h, try proj(&g, l, .cross_out, try g.mergeHeads(try g.sdpa(cq, prep.k[i], prep.v[i], attn_scale, .none))), prep.local_mask, l.local });
 
-            a = try g.add(try g.mul(try g.rmsNorm(h, l.ff_norm, 1e-5), scale_ff), shift_ff);
-            const ff = try g.linear(a, l.ff_in, l.ff_in_b);
+            a = try self.fuse(&g, .modulate, &.{ try g.rmsNorm(h, l.ff_norm, 1e-5), scale_ff, shift_ff });
+            const ff = try proj(&g, l, .ff_in, a);
             const inner = @divExact(ops.shape(ff)[2], 2);
-            a = try g.linear(try g.mul(try g.sliceAxis(ff, 2, 0, inner), try g.silu(try g.sliceAxis(ff, 2, inner, 2 * inner))), l.ff_out, l.ff_out_b);
-            h = try g.add(h, try g.mul(a, gate_ff));
+            a = try self.fuse(&g, .glu, &.{ try g.sliceAxis(ff, 2, 0, inner), try g.sliceAxis(ff, 2, inner, 2 * inner), try g.sliceAxis(l.ff_in_b, 0, 0, inner), try g.sliceAxis(l.ff_in_b, 0, inner, 2 * inner) });
+            h = try self.fuse(&g, .res_gate_bias, &.{ h, try proj(&g, l, .ff_out, a), l.ff_out_b, gate_ff });
         }
         const hl = ops.shape(h)[1];
         const o = try g.linear(try g.sliceAxis(h, 1, self.cfg.memory, hl), try get(w, tp ++ "project_out.weight", .{}), null);
@@ -549,10 +691,9 @@ pub const Engine = struct {
 
         var x = try self.noise(&g, try g.call(mlx.mlx_random_key, .{seed}), t_lat);
         var key = try g.call(mlx.mlx_random_key, .{seed +% 1});
+        // Step i+1 is built while the GPU runs step i; progress and cancel trail by one step.
         for (0..steps) |i| {
-            // The step's intermediates are released BEFORE the eval: a live
-            // handle pins its buffer, so the whole step would stay resident.
-            x = blk: {
+            const next = blk: {
                 var step = g.scope();
                 defer step.deinit();
                 const v = try self.ditForward(&step, prep, x, sigmas[i]);
@@ -563,13 +704,22 @@ pub const Engine = struct {
                 key = keys[0];
                 break :blk try g.keep(try step.add(try step.mulScalar(den, 1 - tn), try step.mulScalar(try self.noise(&step, keys[1], t_lat), tn)));
             };
-            try ops.eval(x);
-            if (progress) |p| {
-                p.emit("diffuse", @intCast(i + 1), steps);
-                if (p.boundary()) return error.Cancelled;
-            }
+            try ops.asyncMany(&.{next});
+            if (i > 0) try finished(x, i, steps, progress);
+            x = next;
         }
+        try ops.eval(x);
+        if (progress) |p| p.emit("diffuse", steps, steps);
         return parent.keep(x);
+    }
+
+    /// Wait for `x`, the output of step `done`, report it, and honour a cancel.
+    fn finished(x: A, done: usize, steps: u32, progress: ?sse.Progress) !void {
+        try ops.eval(x);
+        if (progress) |p| {
+            p.emit("diffuse", @intCast(done), steps);
+            if (p.boundary()) return error.Cancelled;
+        }
     }
 
     fn noise(_: *Engine, parent: *Graph, key: A, t_lat: u32) !A {
@@ -606,30 +756,36 @@ pub const Engine = struct {
         return parent.keep(try g.add(y, try g.linear(try g.mul(try g.sliceAxis(ff, 2, 0, inner), try g.silu(try g.sliceAxis(ff, 2, inner, 2 * inner))), b.po, b.po_b)));
     }
 
-    /// One decoder call: latents [1, n, 256] (n even) → patches [1, n·16, 512].
-    fn decodeWindow(self: *Engine, parent: *Graph, lat: A) !A {
+    /// One decoder call over `W` equal windows: latents [W, n, 256] (n even) → patches [W, n·16, 512].
+    /// Windows ride the chunk batch axis, so the op count does not grow with the clip.
+    fn decodeWindows(self: *Engine, parent: *Graph, lat: A) !A {
         var g = parent.scope();
         defer g.deinit();
         const w = &self.w;
         const dp = "pretransform.model.decoder.layers.";
+        const nw = ops.shape(lat)[0];
         const n = ops.shape(lat)[1];
         const rows = n * DEC_SUB;
+        const half = @divExact(DEC_CHUNK, 2);
         var x = try g.mul(lat, try get(w, "pretransform.model.bottleneck.running_std", .{}));
         x = try g.linear(x, try get(w, dp ++ "1.weight", .{}), try get(w, dp ++ "1.bias", .{}));
-        const nt = try g.broadcast(try g.reshape(try get(w, dp ++ "3.new_tokens", .{}), &.{ 1, 1, 1, DEC_DIM }), &.{ 1, n, DEC_STRIDE, DEC_DIM });
-        x = try g.reshape(try g.concat(&.{ try g.reshape(x, &.{ 1, n, 1, DEC_DIM }), nt }, 2), &.{ @divExact(rows, DEC_CHUNK), DEC_CHUNK, DEC_DIM });
+        const nt = try g.broadcast(try g.reshape(try get(w, dp ++ "3.new_tokens", .{}), &.{ 1, 1, 1, DEC_DIM }), &.{ nw, n, DEC_STRIDE, DEC_DIM });
+        x = try g.reshape(try g.concat(&.{ try g.reshape(x, &.{ nw, n, 1, DEC_DIM }), nt }, 2), &.{ nw * @divExact(rows, DEC_CHUNK), DEC_CHUNK, DEC_DIM });
         for (self.dec[0..3]) |*b| x = try decBlock(&g, x, b);
         // Second half: shifted by half a chunk, edges padded with their own rows.
-        x = try g.reshape(x, &.{ 1, rows, DEC_DIM });
-        const half = @divExact(DEC_CHUNK, 2);
+        x = try g.reshape(x, &.{ nw, rows, DEC_DIM });
         x = try g.concat(&.{ try g.sliceAxis(x, 1, 0, half), x, try g.sliceAxis(x, 1, rows - half, rows) }, 1);
-        x = try g.reshape(x, &.{ @divExact(rows + DEC_CHUNK, DEC_CHUNK), DEC_CHUNK, DEC_DIM });
+        x = try g.reshape(x, &.{ nw * @divExact(rows + DEC_CHUNK, DEC_CHUNK), DEC_CHUNK, DEC_DIM });
         for (self.dec[3..]) |*b| x = try decBlock(&g, x, b);
-        x = try g.sliceAxis(try g.reshape(x, &.{ 1, rows + DEC_CHUNK, DEC_DIM }), 1, half, half + rows);
-        x = try g.sliceAxis(try g.reshape(x, &.{ n, DEC_SUB, DEC_DIM }), 1, 1, DEC_SUB);
-        x = try g.reshape(x, &.{ 1, n * DEC_STRIDE, DEC_DIM });
+        x = try g.sliceAxis(try g.reshape(x, &.{ nw, rows + DEC_CHUNK, DEC_DIM }), 1, half, half + rows);
+        x = try g.sliceAxis(try g.reshape(x, &.{ nw * n, DEC_SUB, DEC_DIM }), 1, 1, DEC_SUB);
+        x = try g.reshape(x, &.{ nw, n * DEC_STRIDE, DEC_DIM });
         return parent.keep(try g.add(try g.conv1d(x, self.dec_map, 1, 1, 1, 1), try get(w, dp ++ "3.mapping.bias", .{})));
     }
+
+    /// Windows per decoder call: its working set is that many windows' activations (the f32 GEMMs are the bound
+    /// from 4 up, so more only costs memory).
+    const DEC_BATCH: usize = 4;
 
     /// latents [1, T, 256] → patches [1, T·16, 512] through the reference's
     /// window plan (`decodePlan`).
@@ -639,18 +795,35 @@ pub const Engine = struct {
         defer g.deinit();
         const plan = try decodePlan(g.a, t_lat);
         defer g.a.free(plan);
-        const pieces = try g.a.alloc(A, plan.len);
+        // Every window of the overlapped plan is `len` real latents; only a short clip pads one.
+        const len: u32 = plan[0].len + @intFromBool(plan[0].pad_last);
+        std.debug.assert(for (plan) |win| {
+            if (win.len + @intFromBool(win.pad_last) != len) break false;
+        } else true);
+        const stride: u32 = @intCast(DEC_STRIDE);
+        const groups = (plan.len + DEC_BATCH - 1) / DEC_BATCH;
+        const pieces = try g.a.alloc(A, groups);
         defer g.a.free(pieces);
-        for (plan, pieces) |win, *piece| {
-            piece.* = blk: {
-                var ws = g.scope();
-                defer ws.deinit();
-                var lat = try ws.sliceAxis(latents, 1, @intCast(win.start), @intCast(win.start + win.len));
-                if (win.pad_last) lat = try ws.concat(&.{ lat, try ws.sliceAxis(lat, 1, @intCast(win.len - 1), @intCast(win.len)) }, 1);
-                const p = try self.decodeWindow(&ws, lat);
-                break :blk try g.keep(try ws.sliceAxis(p, 1, @intCast(win.keep_from * 16), @intCast((win.keep_from + win.keep_len) * 16)));
-            };
-            try ops.eval(piece.*);
+        for (pieces, 0..) |*piece, gi| {
+            const wins = plan[gi * DEC_BATCH ..][0..@min(DEC_BATCH, plan.len - gi * DEC_BATCH)];
+            var gs = g.scope();
+            defer gs.deinit();
+            // Latent rows of each window (a pad repeats the last), then the rows each keeps of its patches.
+            const take = try g.a.alloc(i32, wins.len * len);
+            defer g.a.free(take);
+            var keep: std.ArrayList(i32) = .empty;
+            defer keep.deinit(g.a);
+            for (wins, 0..) |win, wi| {
+                for (0..len) |j| take[wi * len + j] = @intCast(win.start + @min(@as(u32, @intCast(j)), win.len - 1));
+                for (win.keep_from * stride..(win.keep_from + win.keep_len) * stride) |r| try keep.append(g.a, @intCast(wi * len * stride + r));
+            }
+            const lat = try gs.reshape(try gs.take(latents, try gs.fromSlice(i32, take, &.{@intCast(take.len)}), 1), &.{ @intCast(wins.len), @intCast(len), LATENT });
+            const p = try self.decodeWindows(&gs, lat);
+            const flat = try gs.reshape(p, &.{ @intCast(wins.len * len * stride), 2 * DEC_PATCH });
+            piece.* = try g.keep(try gs.reshape(try gs.take(flat, try gs.fromSlice(i32, keep.items, &.{@intCast(keep.items.len)}), 0), &.{ 1, @intCast(keep.items.len), 2 * DEC_PATCH }));
+            // One call in flight behind the one being built: encoding ahead would allocate every call's buffers at once.
+            try ops.asyncMany(piece[0..1]);
+            if (gi > 0) try ops.eval(pieces[gi - 1]);
         }
         return parent.keep(try g.concat(pieces, 1));
     }
@@ -663,6 +836,8 @@ pub const Engine = struct {
         defer allocator.free(ids);
         log.info("[sa3] {d:.2}s -> {d} latents, {d} prompt tokens, steps={d}, seed={d}\n", .{ req.seconds, t_lat, ids.len, req.steps, req.seed });
 
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var clock = iou.Stopwatch.init(io);
         var g = Graph.init(self.allocator, self.s);
         defer g.deinit();
         // The text encoder's intermediates go before sampling starts.
@@ -674,14 +849,18 @@ pub const Engine = struct {
         };
         try ops.evalMany(&.{ cond.cross, cond.global });
         if (progress) |p| p.emit("encode", 1, 1);
+        const t_enc = clock.read();
 
         const lat = try self.sample(&g, cond, t_lat, req.steps, req.seed, progress);
+        const t_dit = clock.read();
         if (progress) |p| p.emit("decode", 0, 1);
         const patches = try self.decode(&g, lat);
         const samples: usize = @intFromFloat(@round(@as(f64, req.seconds) * SAMPLE_RATE));
         const pcm = try unpatch(self.allocator, self.s, patches, samples);
         defer self.allocator.free(pcm);
         if (progress) |p| p.emit("decode", 1, 1);
+        const t_dec = clock.read();
+        log.info("[sa3] encode {d} ms, diffuse {d} ms ({d} steps), decode {d} ms\n", .{ t_enc / 1_000_000, (t_dit - t_enc) / 1_000_000, req.steps, (t_dec - t_dit) / 1_000_000 });
         return wav_mod.encodePcm16(allocator, pcm, SAMPLE_RATE, 2);
     }
 };
@@ -887,7 +1066,7 @@ test "sa3 oracle: prompt tokens, T5Gemma rows and conditioning match the referen
     try testing.expect(c_glob > 0.99999);
 }
 
-test "sa3: a 30 s sample + decode holds no more than one step's working set" {
+test "sa3: a 30 s sample + decode holds no more than two steps' working set" {
     var e = try testEngine();
     defer e.deinit();
     const a = testing.allocator;
@@ -905,7 +1084,7 @@ test "sa3: a 30 s sample + decode holds no more than one step's working set" {
     var peak: usize = 0;
     _ = mlx.mlx_get_peak_memory(&peak);
     std.debug.print("[sa3] 30 s working set {d} MB\n", .{(peak -| base) >> 20});
-    try testing.expect(peak -| base < 1 << 30);
+    try testing.expect(peak -| base < 5 << 28); // 1.25 GiB: two steps in flight
 }
 
 /// The reference's channels-first [1, 256, T] as our [1, T, 256].
@@ -950,6 +1129,66 @@ test "sa3 oracle: one DiT velocity, the seeded 8-step sample and the SAME-S deco
     try testing.expect(c_dit > 0.999);
     try testing.expect(c_lat > 0.99);
     try testing.expect(c_dec > 0.999);
+}
+
+/// One DiT velocity on seeded noise and a random condition; `resident` = the MLX bytes the loaded engine holds.
+fn ditProbe(io: std.Io, a: std.mem.Allocator, dir: []const u8, resident: *usize) !A {
+    w8a8.dropMemo(); // an earlier test's activation memo is not this engine's
+    var before: usize = 0;
+    _ = mlx.mlx_get_active_memory(&before);
+    const e = try Engine.load(io, a, dir);
+    defer e.deinit();
+    var g = Graph.init(a, e.s);
+    defer g.deinit();
+    const cond = Engine.Cond{ .cross = try g.adopt(try w8a8.randn(&.{ 1, 257, COND }, 1, .float32, e.s)), .global = try g.adopt(try w8a8.randn(&.{ 1, COND }, 2, .float32, e.s)) };
+    const prep = try e.prepare(&g, cond, 96);
+    defer a.free(prep.k);
+    defer a.free(prep.v);
+    const x = try g.adopt(try w8a8.randn(&.{ 1, 96, LATENT }, 3, .float32, e.s));
+    const v = try e.ditForward(&g, prep, x, 0.7);
+    try ops.eval(v);
+    w8a8.dropMemo(); // job-end state: the last activation is not weights
+    var after: usize = 0;
+    _ = mlx.mlx_get_active_memory(&after);
+    resident.* = after -| before;
+    return g.escape(v);
+}
+
+// The lossy int8 route against the same pack's f32 forward. SA3_TEST_MODEL.
+test "sa3 DiT: the w8a8 route stays within its bar of the f32 forward and its resident bill" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("SA3_TEST_MODEL") orelse return error.SkipZigTest);
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const prev = w8a8.w8a8State().enabled;
+    defer w8a8.w8a8State().enabled = prev;
+    w8a8.w8a8State().enabled = false;
+    var packed_bytes: usize = 0;
+    // The first probe absorbs what earlier tests left live (freed during it) and one-time allocations.
+    _ = mlx.mlx_array_free(try ditProbe(io, a, dir, &packed_bytes));
+    const want = try ditProbe(io, a, dir, &packed_bytes);
+    defer _ = mlx.mlx_array_free(want);
+    w8a8.w8a8State().enabled = true;
+    var int8_bytes: usize = 0;
+    const got = try ditProbe(io, a, dir, &int8_bytes);
+    defer _ = mlx.mlx_array_free(got);
+    const s = mlx.mlx_default_gpu_stream_new();
+    const ag = try w8a8.agreement(got, want, s);
+    std.debug.print("[sa3 dit w8a8] cos={d:.6} rms_ratio={d:.6} resident f32={d} int8={d}\n", .{ ag.cos, ag.rms_ratio, packed_bytes, int8_bytes });
+    try testing.expect(ag.cos < 0.99999); // the route engaged: f32 numerics would be identical
+    try testing.expect(ag.cos > 0.997);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), ag.rms_ratio, 0.02);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const path = try std.fmt.allocPrint(arena.allocator(), "{s}/model.safetensors", .{dir});
+    const f = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    defer f.close(io);
+    var rb: [4096]u8 = undefined;
+    var rs = f.reader(io, &rb);
+    const hdr = try arena.allocator().alloc(u8, try rs.interface.takeInt(u64, .little));
+    try rs.interface.readSliceAll(hdr);
+    try w8a8.expectBilled(packed_bytes, int8_bytes, -@as(i64, @intCast(config.w8a8Saving(arena.allocator(), hdr))));
 }
 
 // The Scope forwards the Graph port must equal bit for bit (they go when Scope does).
@@ -1271,6 +1510,7 @@ const Fixture = struct {
         e.w = Weights.init(a);
         e.t5w = Weights.init(a);
         e.owned = .init(a, s);
+        e.fused = @splat(.{ .ctx = null });
         e.dit = try a.alloc(DitLayer, e.cfg.depth);
         var fx = Fixture{ .e = e, .src = .init(a, s) };
         try fx.fill();
@@ -1449,9 +1689,14 @@ test "sa3 Graph port: load-time derivations and every forward are bit-identical 
     const lat_old = try sc.keep(try legacy.sample(e, cond, @intCast(t_lat), 3, 11));
     try expectBitEqual(lat, lat_old);
 
-    // 3 latents pad the last one; 14 run the overlapped multi-window plan.
-    for ([_]c_int{ 3, 14 }) |n| {
+    // 3 latents pad the last one; 14 run the overlapped multi-window plan, 40 more than one batch of windows. Windows
+    // share one batched call, so the matmul tiles differ from the per-window ones: agreement, not bits.
+    for ([_]c_int{ 3, 14, 40 }) |n| {
         const z = try fx.rand(&.{ 1, n, LATENT }, .float32, 1);
-        try expectBitEqual(try e.decode(&g, z), try sc.keep(try legacy.decode(e, z)));
+        const got = try e.decode(&g, z);
+        const want = try sc.keep(try legacy.decode(e, z));
+        try testing.expectEqualSlices(c_int, ops.shape(want), ops.shape(got));
+        const ag = try w8a8.agreement(got, want, e.s);
+        try testing.expect(ag.cos > 0.999999 and @abs(ag.rms_ratio - 1) < 1e-5);
     }
 }

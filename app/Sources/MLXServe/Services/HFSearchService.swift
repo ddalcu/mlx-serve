@@ -19,7 +19,7 @@ enum ModelFormat: String, CaseIterable, Identifiable, Sendable {
     }
 
     /// HF API `filter` tags to query, each its own request, merged.
-    /// Sushi's EXL3 packs are served on the MLX path but tagged `sushi`, not `mlx`.
+    /// Sushi's DeepSeek packs are served on the MLX path (the `sushi_ds41` plugin) but tagged `sushi`, not `mlx`.
     var filterTags: [String] {
         switch self {
         case .mlx: return ["mlx", "sushi"]

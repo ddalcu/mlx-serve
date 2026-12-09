@@ -5,6 +5,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const sleep_inhibit = @import("sleep_inhibit.zig");
+const keep_awake = @import("keep_awake.zig");
 const testing = std.testing;
 
 const reviseHotCacheBudgets = @import("../scheduler.zig").reviseHotCacheBudgets;
@@ -60,6 +61,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     defer sch.inference_done.store(true, .release);
     // Covers shutdown and startup-load failure.
     defer sleep_inhibit.release();
+    defer keep_awake.park(sch.io);
 
     // ── Phase A1 → Plan 05: load runs on this thread (mlx GPU stream
     //    binding). On failure, mark the entry `.error_state` in the

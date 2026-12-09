@@ -392,7 +392,7 @@ struct MLXCoreApp: App {
                 // one door, `AppState.showCreate`.
                 ForEach(ChatEmptyState.mediaItems) { item in
                     if case .create(let experiment) = item.action {
-                        Button { appState.showCreate(experiment) } label: { Text("\(item.title)…")
+                        Button { appState.showCreate(experiment) } label: { Text(verbatim: "\(L10n.text(item.title))…")
                             .font(.app(.body)) }
                     }
                 }

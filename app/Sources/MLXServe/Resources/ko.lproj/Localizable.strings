@@ -162,6 +162,7 @@
 "Modern" = "모던";
 "Mono" = "모노";
 "Next" = "다음";
+"templates.next" = "다음";
 "Playlist" = "재생 목록";
 "Previous" = "이전";
 "Radio" = "라디오";
@@ -639,7 +640,6 @@
 "quantum-leaping" = "생각을 도약하는 중";
 "Be the first to share a result." = "처음으로 결과를 공유해 보세요.";
 "Guidance strength — how closely the video follows your prompt. 1.0 = off: fastest and most natural-looking. Higher sticks to the prompt more strictly but is slower and can look over-saturated. LTX default is 3.0." = "가이던스 강도 — 비디오가 프롬프트를 얼마나 충실히 따를지 정합니다. 1.0 = 끔: 가장 빠르고 가장 자연스럽습니다. 값이 높을수록 프롬프트를 더 엄격히 따르지만 느려지고 채도가 과해 보일 수 있습니다. LTX 기본값은 3.0입니다.";
-"Requires the opencode2 CLI: npm install -g @opencode/cli" = "opencode2 CLI 필요: npm install -g @opencode/cli";
 "View Releases ↗" = "릴리스 보기 ↗";
 "synthesizing" = "종합 중";
 "Text-to-music, with optional lyrics." = "텍스트로 음악 생성, 가사 추가 가능.";
@@ -1681,6 +1681,7 @@
 "Download v%lld, install, and relaunch" = "v%lld 다운로드, 설치 및 다시 실행";
 "Download Models" = "모델 다운로드";
 "On: each denoising step sends a small still built by projecting the latent straight to RGB — enough to see the shot taking form, but flat and soft compared with the finished clip, which is decoded by the VAE. Off (default): no preview. It is not free — every step solves for the clean latent and copies the previewed frame to the CPU." = "켬: 각 디노이징 스텝마다 잠재 표현을 RGB로 바로 투영한 작은 정지 이미지를 보냅니다 — 장면이 형태를 갖춰 가는 모습을 보기에는 충분하지만, VAE로 디코딩되는 완성 클립에 비해 밋밋하고 흐릿합니다. 끔(기본값): 미리보기 없음. 비용이 없는 것은 아닙니다 — 매 스텝마다 깨끗한 잠재 표현을 계산하고 미리보기 프레임을 CPU로 복사합니다.";
+"On: each denoising step sends a small still built by projecting the latent straight to RGB — enough to see the image taking form, but flat and soft compared with the finished image, which is decoded by the VAE. Off (default): no preview." = "켬: 각 디노이징 스텝마다 잠재 표현을 RGB로 바로 투영한 작은 정지 이미지를 보냅니다 — 이미지가 형태를 갖춰 가는 모습을 보기에는 충분하지만, VAE로 디코딩되는 완성 이미지에 비해 밋밋하고 흐릿합니다. 끔(기본값): 미리보기 없음.";
 "No settings match “%@”" = "“%@”과(와) 일치하는 설정 없음";
 "Tool-call auto-correct" = "도구 호출 자동 수정";
 "Getting your model ready" = "모델 준비 중";
@@ -1998,6 +1999,8 @@
 "Force" = "강제";
 "Selective" = "선별적";
 "Lower values favor predictable replies; higher values add variety. 0 is greedy." = "값이 낮을수록 응답이 예측 가능해지고, 높을수록 다양해집니다. 0은 그리디입니다.";
+"Thinking temperature" = "생각 온도";
+"Temperature used while inside a thinking block; Temperature applies to the answer. 0 is greedy." = "생각 블록 안에서 사용하는 온도입니다. 응답에는 온도가 적용됩니다. 0은 그리디입니다.";
 "Keep the smallest token pool covering this probability. 1 keeps all tokens." = "이 확률을 채우는 가장 작은 토큰 집합만 남깁니다. 1이면 모든 토큰을 유지합니다.";
 "Discourage tokens already used, regardless of how often they appeared. 0 disables the penalty." = "등장 횟수와 관계없이 이미 사용된 토큰을 덜 고르게 합니다. 0이면 페널티를 끕니다.";
 "Min-p" = "Min-p";
@@ -2049,7 +2052,8 @@
 "The source image does not fit this model." = "원본 이미지가 이 모델에 맞지 않습니다.";
 "optional" = "선택 사항";
 "Continuous batching, decode attention requant, and the SSD prefix cache. Server-launch flags — restart to apply." = "연속 배치, 디코딩 어텐션 재양자화, SSD 접두사 캐시 설정입니다. 서버 실행 설정이므로 적용하려면 다시 시작하세요.";
-"Keep n-gram table in memory (Qwen3.8-Flash-Next)" = "n-gram 표를 메모리에 유지(Qwen3.8-Flash-Next)";
+"Read n-gram table from disk (Qwen3.8-Flash-Next)" = "디스크에서 n-gram 표 읽기(Qwen3.8-Flash-Next)";
+"Saves about 30 GB while Qwen3.8 Flash Next is loaded. Off means automatic: the server keeps the table on the GPU only when your Mac has room for it and a full-length conversation." = "Qwen3.8 Flash Next를 로드하는 동안 약 30GB를 절약합니다. 끄면 자동입니다: Mac에 이 표와 전체 길이 대화를 위한 여유가 있을 때만 서버가 표를 GPU에 유지합니다.";
 "Memory: about 30 GB more while Qwen3.8-Flash-Next is loaded." = "메모리: Qwen3.8-Flash-Next가 로드된 동안 약 30GB를 더 사용합니다.";
 "Check for Updates" = "업데이트 확인";
 "Compare every model with its Hugging Face repo" = "모든 모델을 Hugging Face 저장소와 비교";
@@ -2185,7 +2189,6 @@
 "Keep recent conversations in memory so follow-ups start faster." = "최근 대화를 메모리에 두어 이어지는 답변이 더 빨리 시작됩니다.";
 "How many conversations to keep in memory." = "메모리에 둘 대화 수입니다.";
 "The most memory the conversation cache may use; leave blank to choose automatically." = "대화 캐시가 쓸 수 있는 최대 메모리이며, 비워 두면 자동으로 정합니다.";
-"Faster long-context Qwen3.8 Flash Next replies for about 30 GB of extra memory." = "메모리를 약 30 GB 더 써서 긴 대화에서 Qwen3.8 Flash Next가 더 빨리 답하게 합니다.";
 "Save conversations to disk so they pick up quickly after a restart." = "대화를 디스크에 저장해 다시 시작한 뒤에도 빨리 이어 갑니다.";
 "The most disk space the SSD cache may use." = "SSD 캐시가 쓸 수 있는 최대 디스크 공간입니다.";
 "The most memory loaded models may use before one is unloaded." = "불러온 모델이 쓸 수 있는 최대 메모리로, 넘으면 모델 하나를 내립니다.";
@@ -2312,6 +2315,13 @@
 "Rendered whole by this machine, over your network." = "네트워크를 통해 이 컴퓨터가 전체를 렌더링합니다.";
 "Rendered by this Mac." = "이 Mac이 렌더링합니다.";
 "Machines for this storyboard" = "이 스토리보드의 컴퓨터";
+"Another pairing is still waiting for its cable address. Try again when it is done." = "다른 페어링이 아직 케이블 주소를 기다리고 있습니다. 끝난 뒤 다시 시도하세요.";
+"No cable in %@." = "%@에 케이블이 연결되어 있지 않습니다.";
+"Thunderbolt cables" = "Thunderbolt 케이블";
+"Cable %d" = "케이블 %d";
+"Add cable" = "케이블 추가";
+"Remove this cable" = "이 케이블 제거";
+"The ports the cables to the other Mac are in, one row per cable. Cable 1 here is cable 1 on the other Mac, so list the cables in the same order on both Macs." = "다른 Mac으로 가는 케이블이 꽂힌 포트입니다. 케이블마다 한 줄입니다. 이 Mac의 케이블 1은 다른 Mac의 케이블 1이므로, 두 Mac에서 같은 순서로 케이블을 나열하세요.";
 "Connect the Thunderbolt cable first." = "먼저 Thunderbolt 케이블을 연결하세요.";
 "Linux PC" = "Linux PC";
 "Windows PC" = "Windows PC";
@@ -2504,4 +2514,7 @@
 "Off (Default)" = "끔(기본값)";
 "Custom (kept)" = "사용자 지정(유지됨)";
 "d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused." = "d1은 채팅 모델이 아닙니다. LiquidAI의 의사결정 모델로, 답변 위치의 다음 토큰 분포로 각 질문의 선택지에 점수를 매기며 출력 토큰은 생성하지 않습니다. d1-2B는 한 번의 패스로 최대 16개 질문을 읽고 다중 선택과 수치 추정에도 답합니다. D1-3B는 질문을 하나씩 읽습니다. d1-2B는 이미지도 읽으며 오디오는 거부됩니다.";
+"Intelligence: %lld" = "지능: %lld";
+"Speed: %lld" = "속도: %lld";
+"Quick Create" = "빠른 창작";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "외부 플러그인이 제공하는 의사결정 모델입니다. 채팅 모델이 아니며, 상태에 대한 유형이 지정된 질문에 보정된 확률과 함께 답합니다.";

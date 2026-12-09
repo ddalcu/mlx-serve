@@ -1,8 +1,6 @@
-//! Refusing stand-ins for lib/expert_io's C ABI (the read pool, the event shim) on graphs built
-//! without those sources (every target but macOS: Linux, iOS): shared code type-checks there; the pool and the
-//! event gate refuse at start.
+//! Refusing stand-ins for lib/expert_io's C ABI (the read pool) on graphs built without those sources (every target
+//! but macOS: Linux, iOS): shared code type-checks there; the pool refuses at start.
 
-const mlx = @import("../../../../mlx/ffi.zig");
 const io = @import("io.zig");
 
 /// `q3ld_*`: `q3ld_abi` answers 0, so `expert_io`'s start refuses before any read.
@@ -65,6 +63,7 @@ pub const q3ld = struct {
     pub fn q3ld_pre_state(_: *[io.pre_state_w * io.max_pre]i64) i32 {
         return -1;
     }
+    pub fn q3ld_ev_signal_fn(_: *const fn (?*anyopaque, ?*anyopaque, u64) callconv(.c) void, _: ?*anyopaque) void {}
     pub fn q3ld_ev_config(_: i32, _: u64, _: i64, _: u64) c_int {
         return -1;
     }
@@ -111,31 +110,5 @@ pub const q3ld = struct {
     pub fn q3ld_test_delay(_: u64, _: i64) void {}
     pub fn q3ld_test_ev_log(_: ?[*]i64, _: i64) i64 {
         return 0;
-    }
-};
-
-/// `dsv41ev_*`: every event creation refuses.
-pub const ev = struct {
-    pub fn dsv41ev_abi() i32 {
-        return 0;
-    }
-    pub fn dsv41ev_create_metal(_: u64, _: *u64) i32 {
-        return -1;
-    }
-    pub fn dsv41ev_create_host(_: *i64, _: i64) i32 {
-        return -1;
-    }
-    pub fn dsv41ev_wait(_: [*]const mlx.mlx_array, _: usize, _: i32, _: u64, _: ?[*]const mlx.mlx_array, _: usize, _: bool, _: mlx.mlx_stream, _: [*]mlx.mlx_array) c_int {
-        return -1;
-    }
-    pub fn dsv41ev_signal(_: [*]const mlx.mlx_array, _: usize, _: i32, _: u64, _: mlx.mlx_stream, _: [*]mlx.mlx_array) c_int {
-        return -1;
-    }
-    pub fn dsv41ev_value(_: i32) u64 {
-        return 0;
-    }
-    pub fn dsv41ev_stats(_: *[8]i64) void {}
-    pub fn dsv41ev_last_error() [*:0]const u8 {
-        return "expert_io: not built for this target";
     }
 };

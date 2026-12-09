@@ -1,6 +1,5 @@
 //! Split unit-test root: host, engines, non-contract SDK and ABI.
 
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
@@ -59,6 +58,7 @@ test {
     _ = @import("host/api/request_options.zig");
     _ = @import("host/api/schema_check.zig");
     _ = @import("sdk/util/err_name.zig");
+    _ = @import("sdk/util/startup_work.zig");
     _ = @import("sdk/request/request.zig");
     _ = @import("sdk/spec/dflash_contract.zig");
     _ = @import("host/engines/prompt.zig");
@@ -73,6 +73,7 @@ test {
     _ = @import("engines/mlx/admission/bills.zig");
     _ = @import("engines/mlx/admission/bills_test.zig");
     _ = @import("engines/mlx/admission/context.zig");
+    _ = @import("engines/mlx/admission/pending.zig");
     _ = @import("engines/mlx/admission/glm5_bill.zig");
     _ = @import("engines/mlx/admission/hot_cache_plan.zig");
     _ = @import("engines/mlx/admission/prefill_chunk.zig");
@@ -89,7 +90,7 @@ test {
     _ = @import("sdk/vision/mrope.zig");
     _ = @import("engines/ane/engine.zig");
     _ = @import("engines/mlx/plugin/fit_key.zig");
-    _ = @import("engines/mlx/load/sushi_adapt.zig");
+    _ = @import("engines/mlx/load/glm_adapt.zig");
     _ = @import("engines/mlx/sampling/keyed_sample.zig");
     _ = @import("sdk/tokenizer/regex.zig");
     _ = @import("sdk/grammar/json_schema.zig");
@@ -108,8 +109,10 @@ test {
     _ = @import("sdk/spec/mtp/mtp.zig");
     _ = @import("engines/mlx/spec/mtp_test.zig");
     _ = @import("engines/mlx/spec/round_cost.zig");
+    _ = @import("engines/mlx/repro.zig");
     _ = @import("engines/mlx/spec/mtp_group_planner.zig");
     _ = @import("sdk/bases/kda_hybrid/cuts_test.zig");
+    _ = @import("sdk/bases/kda_hybrid/host.zig");
     _ = @import("sdk/tokenizer/tokenizer.zig");
     _ = @import("engines/mlx/cache/prefix_cache.zig");
     _ = @import("engines/mlx/cache/peer_wire.zig");
@@ -123,6 +126,7 @@ test {
     _ = @import("host/metrics/metrics.zig");
     _ = @import("sdk/util/system.zig");
     _ = @import("engines/mlx/runtime/sleep_inhibit.zig");
+    _ = @import("engines/mlx/runtime/keep_awake.zig");
     _ = @import("engines/mlx/cache/ssd/disk_tier.zig");
     _ = @import("engines/mlx/cache/ssd/writer.zig");
     _ = @import("host/registry/discovery.zig");

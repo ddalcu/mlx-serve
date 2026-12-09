@@ -39,6 +39,11 @@ const sse = @import("../../sdk/media/progress.zig");
 const config_fields = @import("../../sdk/media/config_fields.zig");
 const ops = @import("../../mlx/ops.zig");
 const snake_block = @import("../../sdk/blocks/vae/snake.zig");
+const oobleck = @import("../../sdk/blocks/vae/oobleck.zig");
+const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
+const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
+const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
+const qk_rope = @import("../../sdk/blocks/rope/qk_norm_rope.zig");
 
 const S = mlx.mlx_stream;
 const Weights = model_mod.Weights;
@@ -783,6 +788,12 @@ fn materialize(x: mlx.mlx_array, s: S) !mlx.mlx_array {
 fn evalA(x: mlx.mlx_array) void {
     _ = mlx.mlx_array_eval(x);
 }
+/// Queues `xs` on the GPU and returns; the first read of any of them waits for it.
+fn asyncEval(xs: []const mlx.mlx_array) void {
+    const v = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
+    defer _ = mlx.mlx_vector_array_free(v);
+    _ = mlx.mlx_async_eval(v);
+}
 fn readScalarI32(arr: mlx.mlx_array) !i32 {
     evalA(arr);
     var v: i32 = 0;
@@ -928,6 +939,9 @@ const LmLayerW = struct {
     gate: QLin,
     up: QLin,
     down: QLin,
+    /// q|k|v and gate|up as one matmul each (null: the weights do not join).
+    qkv: ?QLin = null,
+    gu: ?QLin = null,
 };
 
 const DepthLayerW = struct {
@@ -940,6 +954,8 @@ const DepthLayerW = struct {
     gate: QLin,
     up: QLin,
     down: QLin,
+    qkv: ?QLin = null,
+    gu: ?QLin = null,
 };
 
 const DitBlockW = struct {
@@ -947,20 +963,25 @@ const DitBlockW = struct {
     n1b: mlx.mlx_array,
     n2w: mlx.mlx_array,
     n2b: mlx.mlx_array,
-    q: QLin,
-    k: QLin,
-    v: QLin,
+    /// q|k|v rows as one matmul.
+    qkv: QLin,
     o: QLin,
+    /// [gate | value]: the checkpoint's halves swapped at load, so the fused SwiGLU applies.
     ff_in: QLin,
     ff_out: QLin,
 };
 
-fn conv1dW(w: *const Weights, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, stride: c_int, padding: c_int, dilation: c_int, s: S) !mlx.mlx_array {
+fn conv1dRaw(w: *const Weights, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, stride: c_int, padding: c_int, dilation: c_int, s: S) !mlx.mlx_array {
     const wk = try std.fmt.allocPrint(a, "{s}.weight", .{prefix});
     defer a.free(wk);
     const weight = try getW(w, wk);
     var o = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_conv1d(&o, x, weight, stride, padding, dilation, 1, s));
+    return o;
+}
+
+fn conv1dW(w: *const Weights, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, stride: c_int, padding: c_int, dilation: c_int, s: S) !mlx.mlx_array {
+    var o = try conv1dRaw(w, a, x, prefix, stride, padding, dilation, s);
     const bk = try std.fmt.allocPrint(a, "{s}.bias", .{prefix});
     defer a.free(bk);
     if (w.get(bk)) |b| {
@@ -1087,6 +1108,111 @@ const LmKv = struct {
     }
 };
 
+/// Sibling projections of one input joined into one matmul (`fuse_rows`): the parts' map entries become row views
+/// of one buffer, which the map also holds under `<key>.weight|scales|biases`. Null where they cannot join
+/// (dense, a bias, mixed geometry).
+fn joinQLins(w: *Weights, a: std.mem.Allocator, prefixes: []const []const u8, key: []const u8, parts: []const *const QLin, s: S) !?QLin {
+    var trip: [3][3]*mlx.mlx_array = undefined;
+    var none = mlx.mlx_array{ .ctx = null };
+    for (prefixes, 0..) |pfx, i| {
+        if (parts[i].sc.ctx == null or parts[i].bias.ctx != null or parts[i].w8 != null) return null;
+        inline for (.{ "weight", "scales", "biases" }, 0..) |leaf, j| {
+            const k = try std.fmt.allocPrint(a, "{s}.{s}", .{ pfx, leaf });
+            trip[i][j] = w.map.getPtr(k) orelse &none;
+        }
+    }
+    const f = (try fused_rows.fuseRowGroup(trip[0..prefixes.len], s)) orelse return null;
+    var q = QLin{ .w = f.w, .sc = f.s, .bi = f.b, .bits = parts[0].bits, .gs = parts[0].gs };
+    inline for (.{ .{ "weight", f.w }, .{ "scales", f.s }, .{ "biases", f.b } }) |lv| {
+        if (lv[1].ctx != null) try putWeight(w, try std.fmt.allocPrint(a, "{s}.{s}", .{ key, lv[0] }), lv[1]);
+    }
+    q.w = w.get(try std.fmt.allocPrint(a, "{s}.weight", .{key})).?;
+    return q;
+}
+
+/// q|k|v and gate|up of one layer joined where the weights allow; the parts are re-resolved as the row views the
+/// join left in the map. `sfx` = q, k, v, gate, up names under `pfx`.
+fn joinLayer(w: *Weights, a: std.mem.Allocator, pfx: []const u8, sfx: [5][]const u8, lw: anytype, hid: u32, s: S) !void {
+    var names: [5][]const u8 = undefined;
+    for (sfx, 0..) |n, i| names[i] = try std.fmt.allocPrint(a, "{s}.{s}", .{ pfx, n });
+    lw.qkv = try joinQLins(w, a, names[0..3], try std.fmt.allocPrint(a, "{s}.qkv", .{pfx}), &.{ &lw.q, &lw.k, &lw.v }, s);
+    lw.gu = try joinQLins(w, a, names[3..5], try std.fmt.allocPrint(a, "{s}.gate_up", .{pfx}), &.{ &lw.gate, &lw.up }, s);
+    if (lw.qkv != null) {
+        lw.q = try resolveQLin(w, a, names[0], hid);
+        lw.k = try resolveQLin(w, a, names[1], hid);
+        lw.v = try resolveQLin(w, a, names[2], hid);
+    }
+    if (lw.gu != null) {
+        lw.gate = try resolveQLin(w, a, names[3], hid);
+        lw.up = try resolveQLin(w, a, names[4], hid);
+    }
+}
+
+/// `y[..., start..stop]` of a [B,T,N] projection.
+fn sliceCols(y: mlx.mlx_array, start: c_int, stop: c_int, s: S) !mlx.mlx_array {
+    const sh = mlx.getShape(y);
+    return sliceA(y, &[_]c_int{ 0, 0, start }, &[_]c_int{ sh[0], sh[1], stop }, s);
+}
+
+const Qkv = struct {
+    q: mlx.mlx_array,
+    k: mlx.mlx_array,
+    v: mlx.mlx_array,
+    fn deinit(self: *Qkv) void {
+        _ = mlx.mlx_array_free(self.q);
+        _ = mlx.mlx_array_free(self.k);
+        _ = mlx.mlx_array_free(self.v);
+    }
+};
+
+/// q, k, v of one attention layer: one matmul when the weights joined, three otherwise.
+fn projectQkv(fused: ?QLin, q: QLin, k: QLin, v: QLin, x: mlx.mlx_array, s: S) !Qkv {
+    if (fused) |*f| {
+        const y = try f.forward(x, s);
+        defer _ = mlx.mlx_array_free(y);
+        const qd: c_int = @intCast(q.rows());
+        const kd: c_int = @intCast(k.rows());
+        var r = Qkv{ .q = try sliceCols(y, 0, qd, s), .k = .{ .ctx = null }, .v = .{ .ctx = null } };
+        errdefer r.deinit();
+        r.k = try sliceCols(y, qd, qd + kd, s);
+        r.v = try sliceCols(y, qd + kd, qd + kd + @as(c_int, @intCast(v.rows())), s);
+        return r;
+    }
+    var r = Qkv{ .q = try q.forward(x, s), .k = .{ .ctx = null }, .v = .{ .ctx = null } };
+    errdefer r.deinit();
+    r.k = try k.forward(x, s);
+    r.v = try v.forward(x, s);
+    return r;
+}
+
+/// `down(silu(gate) * up)` of x, fused gate|up and SwiGLU kernel where they apply.
+fn swigluMlp(fused: ?QLin, gate: QLin, up: QLin, down: QLin, x: mlx.mlx_array, s: S) !mlx.mlx_array {
+    if (fused) |*f| {
+        const both = try f.forward(x, s);
+        defer _ = mlx.mlx_array_free(both);
+        const act = try swiglu(both, s);
+        defer _ = mlx.mlx_array_free(act);
+        return down.forward(act, s);
+    }
+    const g = try gate.forward(x, s);
+    defer _ = mlx.mlx_array_free(g);
+    const u = try up.forward(x, s);
+    defer _ = mlx.mlx_array_free(u);
+    const gact = try silu(g, s);
+    defer _ = mlx.mlx_array_free(gact);
+    const gu = try mulA(gact, u, s);
+    defer _ = mlx.mlx_array_free(gu);
+    return down.forward(gu, s);
+}
+
+/// `h + x` and its RMSNorm by `w`, in one dispatch where the fused kernel serves.
+fn addNormPair(h: mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, eps_arr: mlx.mlx_array, eps: f32, s: S) !add_norm.Out {
+    if (try add_norm.addNorm(h, x, w, eps_arr, s)) |o| return o;
+    const sum = try addA(h, x, s);
+    errdefer _ = mlx.mlx_array_free(sum);
+    return .{ .h = sum, .normed = try rmsNorm(sum, w, eps, s) };
+}
+
 /// Forward [2,T,4096] embeddings through the 36 layers, appending to the KV
 /// cache; returns the LAST position's post-norm hidden [2,4096] bf16
 /// (= HF last_hidden_state[:, -1]).
@@ -1100,35 +1226,60 @@ fn lmForward(e: *const Engine, embeds: mlx.mlx_array, kv: *LmKv) !mlx.mlx_array 
     const hd: c_int = @intCast(cfg.lm_head_dim);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.lm_head_dim)));
     const prefill = t_len > 1;
+    const eps_a = mlx.mlx_array_new_float(cfg.eps);
+    defer _ = mlx.mlx_array_free(eps_a);
+    // One decode position serves both CFG rows and every layer: the fused QK-norm + RoPE reads its cos|sin row.
+    const angles: ?mlx.mlx_array = if (!prefill and qk_rope.qkNormRopeFusedWanted() and mlx.streamIsGpu(s))
+        try qk_rope.ropeAngleRow(s, hd, mlx.mlx_optional_float.some(cfg.lm_rope_theta), .{ .ctx = null }, kv.len, e.allocator)
+    else
+        null;
+    defer if (angles) |ang| {
+        _ = mlx.mlx_array_free(ang);
+    };
 
     var h = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_array_set(&h, embeds));
+    var x = try rmsNorm(h, e.lm_lw[0].in_ln, cfg.eps, s);
     for (e.lm_lw, 0..) |*lw, li| {
-        const x = try rmsNorm(h, lw.in_ln, cfg.eps, s);
-        defer _ = mlx.mlx_array_free(x);
+        var p = try projectQkv(lw.qkv, lw.q, lw.k, lw.v, x, s);
+        defer p.deinit();
+        _ = mlx.mlx_array_free(x);
 
-        const q = try lw.q.forward(x, s);
-        defer _ = mlx.mlx_array_free(q);
-        const k = try lw.k.forward(x, s);
-        defer _ = mlx.mlx_array_free(k);
-        const v = try lw.v.forward(x, s);
-        defer _ = mlx.mlx_array_free(v);
-        const qh = try splitHeads(q, nh, hd, s);
-        defer _ = mlx.mlx_array_free(qh);
-        const kh = try splitHeads(k, nkv, hd, s);
-        defer _ = mlx.mlx_array_free(kh);
-        const vh = try splitHeads(v, nkv, hd, s);
-        defer _ = mlx.mlx_array_free(vh);
-
-        const qn = try rmsNorm(qh, lw.q_norm, cfg.eps, s);
-        defer _ = mlx.mlx_array_free(qn);
-        const kn = try rmsNorm(kh, lw.k_norm, cfg.eps, s);
-        defer _ = mlx.mlx_array_free(kn);
-
-        const qr = try ropeAt(qn, hd, cfg.lm_rope_theta, kv.len, s);
+        var qr = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(qr);
-        const kr = try ropeAt(kn, hd, cfg.lm_rope_theta, kv.len, s);
+        var kr = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(kr);
+        const vh = try splitHeads(p.v, nkv, hd, s);
+        defer _ = mlx.mlx_array_free(vh);
+        const fused: ?[2]mlx.mlx_array = if (angles) |ang| blk: {
+            const qf = try reshape(p.q, &[_]c_int{ 1, 1, 2 * nh * hd }, s);
+            defer _ = mlx.mlx_array_free(qf);
+            const kf = try reshape(p.k, &[_]c_int{ 1, 1, 2 * nkv * hd }, s);
+            defer _ = mlx.mlx_array_free(kf);
+            break :blk try qk_rope.fusedQkNormRope(s, qf, kf, lw.q_norm, lw.k_norm, ang, null, eps_a, 2 * nh, 2 * nkv, hd);
+        } else null;
+        if (fused) |f| {
+            defer for (f) |arr| {
+                _ = mlx.mlx_array_free(arr);
+            };
+            _ = mlx.mlx_array_free(qr);
+            qr = try reshape(f[0], &[_]c_int{ 2, nh, 1, hd }, s);
+            _ = mlx.mlx_array_free(kr);
+            kr = try reshape(f[1], &[_]c_int{ 2, nkv, 1, hd }, s);
+        } else {
+            const qh = try splitHeads(p.q, nh, hd, s);
+            defer _ = mlx.mlx_array_free(qh);
+            const kh = try splitHeads(p.k, nkv, hd, s);
+            defer _ = mlx.mlx_array_free(kh);
+            const qn = try rmsNorm(qh, lw.q_norm, cfg.eps, s);
+            defer _ = mlx.mlx_array_free(qn);
+            const kn = try rmsNorm(kh, lw.k_norm, cfg.eps, s);
+            defer _ = mlx.mlx_array_free(kn);
+            _ = mlx.mlx_array_free(qr);
+            qr = try ropeAt(qn, hd, cfg.lm_rope_theta, kv.len, s);
+            _ = mlx.mlx_array_free(kr);
+            kr = try ropeAt(kn, hd, cfg.lm_rope_theta, kv.len, s);
+        }
 
         try kv.append(li, true, kr, s);
         try kv.append(li, false, vh, s);
@@ -1143,35 +1294,27 @@ fn lmForward(e: *const Engine, embeds: mlx.mlx_array, kv: *LmKv) !mlx.mlx_array 
         defer _ = mlx.mlx_array_free(merged);
         const o = try lw.o.forward(merged, s);
         defer _ = mlx.mlx_array_free(o);
-        const h1 = try addA(h, o, s);
+        const an = try addNormPair(h, o, lw.pa_ln, eps_a, cfg.eps, s);
+        defer _ = mlx.mlx_array_free(an.normed);
         _ = mlx.mlx_array_free(h);
 
-        const xm = try rmsNorm(h1, lw.pa_ln, cfg.eps, s);
-        defer _ = mlx.mlx_array_free(xm);
-        const gate = try lw.gate.forward(xm, s);
-        defer _ = mlx.mlx_array_free(gate);
-        const up = try lw.up.forward(xm, s);
-        defer _ = mlx.mlx_array_free(up);
-        const gact = try silu(gate, s);
-        defer _ = mlx.mlx_array_free(gact);
-        const gu = try mulA(gact, up, s);
-        defer _ = mlx.mlx_array_free(gu);
-        const down = try lw.down.forward(gu, s);
+        const down = try swigluMlp(lw.gu, lw.gate, lw.up, lw.down, an.normed, s);
         defer _ = mlx.mlx_array_free(down);
-        h = try addA(h1, down, s);
-        _ = mlx.mlx_array_free(h1);
+        const next_w = if (li + 1 < e.lm_lw.len) e.lm_lw[li + 1].in_ln else try getW(&e.lm_w, "model.norm.weight");
+        const nx = try addNormPair(an.h, down, next_w, eps_a, cfg.eps, s);
+        _ = mlx.mlx_array_free(an.h);
+        h = nx.h;
+        x = nx.normed;
 
         if (prefill) evalA(h);
     }
+    _ = mlx.mlx_array_free(h);
     kv.len += t_len;
 
-    const last = try sliceA(h, &[_]c_int{ 0, t_len - 1, 0 }, &[_]c_int{ 2, t_len, @intCast(cfg.lm_hidden) }, s);
-    _ = mlx.mlx_array_free(h);
+    defer _ = mlx.mlx_array_free(x);
+    const last = try sliceA(x, &[_]c_int{ 0, t_len - 1, 0 }, &[_]c_int{ 2, t_len, @intCast(cfg.lm_hidden) }, s);
     defer _ = mlx.mlx_array_free(last);
-    const norm_w = try getW(&e.lm_w, "model.norm.weight");
-    const normed = try rmsNorm(last, norm_w, cfg.eps, s);
-    defer _ = mlx.mlx_array_free(normed);
-    return reshape(normed, &[_]c_int{ 2, @intCast(cfg.lm_hidden) }, s);
+    return reshape(last, &[_]c_int{ 2, @intCast(cfg.lm_hidden) }, s);
 }
 
 /// lm_head(last_hidden) as f32 [2,V] (full vocab — the parity-oracle path;
@@ -1182,6 +1325,11 @@ fn lmHeadLogits(e: *const Engine, allocator: std.mem.Allocator, last_hidden: mlx
     const logits = try lin(&e.lm_w, arena_inst.allocator(), last_hidden, "lm_head", e.s);
     defer _ = mlx.mlx_array_free(logits);
     return astype(logits, .float32, e.s);
+}
+
+/// Frame f > 0 wrote row f - 1; a frame that sampled <|audio_end|>, and the ones queued behind it, wrote none that count.
+fn emittedFrames(built: u32, end_frame: ?u32) u32 {
+    return if (end_frame) |ef| ef -| 1 else built -| 1;
 }
 
 /// Pruned-head row index → vocab id. Rows are the allowed-output set in
@@ -1330,22 +1478,20 @@ fn depthForward(e: *const Engine, seq: mlx.mlx_array, kv: ?*LmKv) !mlx.mlx_array
     const pos_table = try getW(&e.dd_w, "pos_embedding.weight");
     const pos = try sliceA(pos_table, &[_]c_int{ pos_off, 0 }, &[_]c_int{ pos_off + n, dim }, s);
     defer _ = mlx.mlx_array_free(pos);
+    const eps_a = mlx.mlx_array_new_float(cfg.eps);
+    defer _ = mlx.mlx_array_free(eps_a);
     var h = try addA(seq, pos, s);
+    var x = try rmsNorm(h, e.dd_lw[0].in_ln, cfg.eps, s);
 
     for (e.dd_lw, 0..) |*lw, li| {
-        const x = try rmsNorm(h, lw.in_ln, cfg.eps, s);
-        defer _ = mlx.mlx_array_free(x);
-        const q = try lw.q.forward(x, s);
-        defer _ = mlx.mlx_array_free(q);
-        const k = try lw.k.forward(x, s);
-        defer _ = mlx.mlx_array_free(k);
-        const v = try lw.v.forward(x, s);
-        defer _ = mlx.mlx_array_free(v);
-        const qh = try splitHeads(q, nh, hd, s);
+        var p = try projectQkv(lw.qkv, lw.q, lw.k, lw.v, x, s);
+        defer p.deinit();
+        _ = mlx.mlx_array_free(x);
+        const qh = try splitHeads(p.q, nh, hd, s);
         defer _ = mlx.mlx_array_free(qh);
-        const kh = try splitHeads(k, nh, hd, s);
+        const kh = try splitHeads(p.k, nh, hd, s);
         defer _ = mlx.mlx_array_free(kh);
-        const vh = try splitHeads(v, nh, hd, s);
+        const vh = try splitHeads(p.v, nh, hd, s);
         defer _ = mlx.mlx_array_free(vh);
         const attn = blk: {
             if (kv) |c| {
@@ -1364,33 +1510,25 @@ fn depthForward(e: *const Engine, seq: mlx.mlx_array, kv: ?*LmKv) !mlx.mlx_array
         defer _ = mlx.mlx_array_free(merged);
         const o = try lw.o.forward(merged, s);
         defer _ = mlx.mlx_array_free(o);
-        const h1 = try addA(h, o, s);
+        const an = try addNormPair(h, o, lw.pa_ln, eps_a, cfg.eps, s);
+        defer _ = mlx.mlx_array_free(an.normed);
         _ = mlx.mlx_array_free(h);
 
-        const xm = try rmsNorm(h1, lw.pa_ln, cfg.eps, s);
-        defer _ = mlx.mlx_array_free(xm);
-        const gate = try lw.gate.forward(xm, s);
-        defer _ = mlx.mlx_array_free(gate);
-        const up = try lw.up.forward(xm, s);
-        defer _ = mlx.mlx_array_free(up);
-        const gact = try silu(gate, s);
-        defer _ = mlx.mlx_array_free(gact);
-        const gu = try mulA(gact, up, s);
-        defer _ = mlx.mlx_array_free(gu);
-        const down = try lw.down.forward(gu, s);
+        const down = try swigluMlp(lw.gu, lw.gate, lw.up, lw.down, an.normed, s);
         defer _ = mlx.mlx_array_free(down);
-        h = try addA(h1, down, s);
-        _ = mlx.mlx_array_free(h1);
+        const next_w = if (li + 1 < e.dd_lw.len) e.dd_lw[li + 1].in_ln else try getW(&e.dd_w, "norm.weight");
+        const nx = try addNormPair(an.h, down, next_w, eps_a, cfg.eps, s);
+        _ = mlx.mlx_array_free(an.h);
+        h = nx.h;
+        x = nx.normed;
     }
+    _ = mlx.mlx_array_free(h);
+    defer _ = mlx.mlx_array_free(x);
     if (kv) |c| c.len += n;
 
-    const last = try sliceA(h, &[_]c_int{ 0, n - 1, 0 }, &[_]c_int{ 2, n, dim }, s);
-    _ = mlx.mlx_array_free(h);
+    const last = try sliceA(x, &[_]c_int{ 0, n - 1, 0 }, &[_]c_int{ 2, n, dim }, s);
     defer _ = mlx.mlx_array_free(last);
-    const norm_w = try getW(&e.dd_w, "norm.weight");
-    const normed = try rmsNorm(last, norm_w, cfg.eps, s);
-    defer _ = mlx.mlx_array_free(normed);
-    return reshape(normed, &[_]c_int{ 2, dim }, s);
+    return reshape(last, &[_]c_int{ 2, dim }, s);
 }
 
 /// projection() over rows [1|2, 4096] → [2,1,4096] (broadcast when needed).
@@ -1591,6 +1729,20 @@ fn condEncode(e: *const Engine, allocator: std.mem.Allocator, hiddens: mlx.mlx_a
 
 /// Batch-agnostic DiT forward: latents [B,L,128] f32 + condition [B,L,2048]
 /// f32 at flow time `t` → velocity [B,L,128] f32.
+/// `silu(gate) * value` for `both` = [gate | value] on the last axis.
+fn swiglu(both: mlx.mlx_array, s: S) !mlx.mlx_array {
+    if (try fused_act.swigluJoined(s, both)) |y| return y;
+    const sh = mlx.getShape(both);
+    const f = @divExact(sh[sh.len - 1], 2);
+    const gate = try sliceCols(both, 0, f, s);
+    defer _ = mlx.mlx_array_free(gate);
+    const value = try sliceCols(both, f, 2 * f, s);
+    defer _ = mlx.mlx_array_free(value);
+    const act = try silu(gate, s);
+    defer _ = mlx.mlx_array_free(act);
+    return mulA(value, act, s);
+}
+
 fn ditForward(e: *const Engine, allocator: std.mem.Allocator, lats: mlx.mlx_array, t: f32, conds: mlx.mlx_array) !mlx.mlx_array {
     const cfg = e.cfg;
     const s = e.s;
@@ -1649,15 +1801,16 @@ fn ditForward(e: *const Engine, allocator: std.mem.Allocator, lats: mlx.mlx_arra
     const nh: c_int = @intCast(cfg.dit_heads);
     const hd: c_int = @intCast(cfg.dit_head_dim);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.dit_head_dim)));
-    for (e.dit_bw, 0..) |*bw, li| {
-        const ff: c_int = @intCast(bw.ff_in.rows() / 2);
+    for (e.dit_bw) |*bw| {
         const n1 = try layerNorm(h, bw.n1w, bw.n1b, 1e-5, s);
         defer _ = mlx.mlx_array_free(n1);
-        const q = try bw.q.forward(n1, s);
+        const qkv = try bw.qkv.forward(n1, s);
+        defer _ = mlx.mlx_array_free(qkv);
+        const q = try sliceCols(qkv, 0, dim, s);
         defer _ = mlx.mlx_array_free(q);
-        const k = try bw.k.forward(n1, s);
+        const k = try sliceCols(qkv, dim, 2 * dim, s);
         defer _ = mlx.mlx_array_free(k);
-        const v = try bw.v.forward(n1, s);
+        const v = try sliceCols(qkv, 2 * dim, 3 * dim, s);
         defer _ = mlx.mlx_array_free(v);
         const qh = try splitHeads(q, nh, hd, s);
         defer _ = mlx.mlx_array_free(qh);
@@ -1682,23 +1835,13 @@ fn ditForward(e: *const Engine, allocator: std.mem.Allocator, lats: mlx.mlx_arra
         defer _ = mlx.mlx_array_free(n2);
         const ffin = try bw.ff_in.forward(n2, s); // [B,L+1,16384]
         defer _ = mlx.mlx_array_free(ffin);
-        const t_all: c_int = mlx.getShape(ffin)[1];
-        // REVERSED SwiGLU: first chunk = value states, second chunk = gate.
-        const gate_states = try sliceA(ffin, &[_]c_int{ 0, 0, 0 }, &[_]c_int{ batch, t_all, ff }, s);
-        defer _ = mlx.mlx_array_free(gate_states);
-        const gate = try sliceA(ffin, &[_]c_int{ 0, 0, ff }, &[_]c_int{ batch, t_all, 2 * ff }, s);
-        defer _ = mlx.mlx_array_free(gate);
-        const gact = try silu(gate, s);
-        defer _ = mlx.mlx_array_free(gact);
-        const prod = try mulA(gate_states, gact, s);
+        const prod = try swiglu(ffin, s);
         defer _ = mlx.mlx_array_free(prod);
         const ffout = try bw.ff_out.forward(prod, s);
         defer _ = mlx.mlx_array_free(ffout);
         const h2 = try addA(h1, ffout, s);
         _ = mlx.mlx_array_free(h1);
         h = h2;
-
-        if (li % 8 == 7) evalA(h);
     }
     defer _ = mlx.mlx_array_free(h);
 
@@ -1747,22 +1890,22 @@ fn ditVelocity(e: *const Engine, allocator: std.mem.Allocator, latents: mlx.mlx_
 // ════════════════════════════════════════════════════════════════════════
 
 /// sdk's alpha-only `snake` (epsilon in α's dtype), alpha [C] over NLC channels-last.
-fn snakeA(e: *const Engine, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, s: S) !mlx.mlx_array {
-    const alpha = try getW(&e.voc_w, try std.fmt.allocPrint(a, "{s}.alpha", .{prefix}));
+fn snakeA(w: *const Weights, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, s: S) !mlx.mlx_array {
+    const alpha = try getW(w, try std.fmt.allocPrint(a, "{s}.alpha", .{prefix}));
     var g = ops.Graph.init(a, s);
     defer g.deinit();
     return g.escape(try snake_block.snake(&g, x, alpha, mlx.mlx_array_dtype(alpha)));
 }
 
-fn vocResUnit(e: *const Engine, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, dilation: c_int, s: S) !mlx.mlx_array {
+fn vocResUnit(w: *const Weights, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, dilation: c_int, s: S) !mlx.mlx_array {
     const pad = @divTrunc((7 - 1) * dilation, 2);
-    const s1 = try snakeA(e, a, x, try std.fmt.allocPrint(a, "{s}.snake1", .{prefix}), s);
+    const s1 = try snakeA(w, a, x, try std.fmt.allocPrint(a, "{s}.snake1", .{prefix}), s);
     defer _ = mlx.mlx_array_free(s1);
-    const c1 = try conv1dW(&e.voc_w, a, s1, try std.fmt.allocPrint(a, "{s}.conv1", .{prefix}), 1, pad, dilation, s);
+    const c1 = try conv1dW(w, a, s1, try std.fmt.allocPrint(a, "{s}.conv1", .{prefix}), 1, pad, dilation, s);
     defer _ = mlx.mlx_array_free(c1);
-    const s2 = try snakeA(e, a, c1, try std.fmt.allocPrint(a, "{s}.snake2", .{prefix}), s);
+    const s2 = try snakeA(w, a, c1, try std.fmt.allocPrint(a, "{s}.snake2", .{prefix}), s);
     defer _ = mlx.mlx_array_free(s2);
-    const c2 = try conv1dW(&e.voc_w, a, s2, try std.fmt.allocPrint(a, "{s}.conv2", .{prefix}), 1, 0, 1, s);
+    const c2 = try conv1dW(w, a, s2, try std.fmt.allocPrint(a, "{s}.conv2", .{prefix}), 1, 0, 1, s);
     defer _ = mlx.mlx_array_free(c2);
     return addA(x, c2, s);
 }
@@ -1771,8 +1914,7 @@ const VOC_STRIDES = [_]c_int{ 8, 8, 4, 2 };
 
 /// latents [1,L,128] f32 → stereo wave [2, L*512, 1] f32 (row 0 = left).
 /// The 128 channels FOLD into two 64-channel streams decoded as a batch.
-fn vocodeWindow(e: *const Engine, allocator: std.mem.Allocator, latents: mlx.mlx_array) !mlx.mlx_array {
-    const s = e.s;
+fn vocodeWindow(allocator: std.mem.Allocator, s: S, w: *const Weights, latents: mlx.mlx_array) !mlx.mlx_array {
     var arena_inst = std.heap.ArenaAllocator.init(allocator);
     defer arena_inst.deinit();
     const a = arena_inst.allocator();
@@ -1785,36 +1927,228 @@ fn vocodeWindow(e: *const Engine, allocator: std.mem.Allocator, latents: mlx.mlx
     const folded = try concat2(ch_a, ch_b, 0, s); // [2,L,64]
     defer _ = mlx.mlx_array_free(folded);
 
-    const pin = try conv1dW(&e.voc_w, a, folded, "dec_in_proj", 1, 0, 1, s);
+    const pin = try conv1dW(w, a, folded, "dec_in_proj", 1, 0, 1, s);
     defer _ = mlx.mlx_array_free(pin);
-    var h = try conv1dW(&e.voc_w, a, pin, "conv_in", 1, 3, 1, s);
+    var h = try conv1dW(w, a, pin, "conv_in", 1, 3, 1, s);
 
     for (VOC_STRIDES, 0..) |stride, bi| {
         const pfx = try std.fmt.allocPrint(a, "blocks.{d}", .{bi});
-        const sn = try snakeA(e, a, h, try std.fmt.allocPrint(a, "{s}.snake1", .{pfx}), s);
+        const sn = try snakeA(w, a, h, try std.fmt.allocPrint(a, "{s}.snake1", .{pfx}), s);
         _ = mlx.mlx_array_free(h);
         const pad = @divTrunc(stride, 2) + @mod(stride, 2); // ceil(stride/2)
-        const up = try convT1dW(&e.voc_w, a, sn, try std.fmt.allocPrint(a, "{s}.conv_t1", .{pfx}), stride, pad, s);
+        const up = try convT1dW(w, a, sn, try std.fmt.allocPrint(a, "{s}.conv_t1", .{pfx}), stride, pad, s);
         _ = mlx.mlx_array_free(sn);
-        const r1 = try vocResUnit(e, a, up, try std.fmt.allocPrint(a, "{s}.res_unit1", .{pfx}), 1, s);
+        const r1 = try vocResUnit(w, a, up, try std.fmt.allocPrint(a, "{s}.res_unit1", .{pfx}), 1, s);
         _ = mlx.mlx_array_free(up);
-        const r2 = try vocResUnit(e, a, r1, try std.fmt.allocPrint(a, "{s}.res_unit2", .{pfx}), 3, s);
+        const r2 = try vocResUnit(w, a, r1, try std.fmt.allocPrint(a, "{s}.res_unit2", .{pfx}), 3, s);
         _ = mlx.mlx_array_free(r1);
-        const r3 = try vocResUnit(e, a, r2, try std.fmt.allocPrint(a, "{s}.res_unit3", .{pfx}), 9, s);
+        const r3 = try vocResUnit(w, a, r2, try std.fmt.allocPrint(a, "{s}.res_unit3", .{pfx}), 9, s);
         _ = mlx.mlx_array_free(r2);
         h = r3;
         evalA(h);
         _ = arena_inst.reset(.retain_capacity);
     }
 
-    const sn_out = try snakeA(e, a, h, "snake_out", s);
+    const sn_out = try snakeA(w, a, h, "snake_out", s);
     _ = mlx.mlx_array_free(h);
     defer _ = mlx.mlx_array_free(sn_out);
-    const conv_out = try conv1dW(&e.voc_w, a, sn_out, "conv_out", 1, 3, 1, s);
+    const conv_out = try conv1dW(w, a, sn_out, "conv_out", 1, 3, 1, s);
     defer _ = mlx.mlx_array_free(conv_out);
     var wave = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_tanh(&wave, conv_out, s));
     return wave;
+}
+
+/// The fused vocoder's load-time state: `half` runs the convs in f16.
+const VocFast = struct { half: bool };
+
+/// Rewrites a fused vocoder for `vocodeFast`: the Snake kernels take log-stored parameters, and
+/// `x + sin(x*e^a)^2 / (e^b + 1e-9)` with a = b = ln|alpha| is the alpha-only Snake for alpha > 0. A trained alpha can
+/// be <= 0 (the published vocoder has some): `<alpha>_sign` marks those channels, whose Snake term flips sign. Null
+/// (map untouched) off the GPU or when a width is not a multiple of 4.
+fn prepareVocoder(w: *Weights, s: S, half: bool) !?VocFast {
+    if (!mlx.streamIsGpu(s)) return null;
+    var alphas: std.ArrayList([]u8) = .empty;
+    defer {
+        for (alphas.items) |k| w.allocator.free(k);
+        alphas.deinit(w.allocator);
+    }
+    var it = w.map.keyIterator();
+    while (it.next()) |kp| {
+        if (std.mem.endsWith(u8, kp.*, ".alpha")) try alphas.append(w.allocator, try w.allocator.dupe(u8, kp.*));
+    }
+    var logs = try w.allocator.alloc(f32, 4096);
+    defer w.allocator.free(logs);
+    var signs = try w.allocator.alloc(f32, 4096);
+    defer w.allocator.free(signs);
+    for (alphas.items) |k| {
+        const c: usize = @intCast(mlx.getShape(try getW(w, k))[0]);
+        if (c % 4 != 0 or c > logs.len) return null;
+    }
+    for (alphas.items) |k| {
+        const c: usize = @intCast(mlx.getShape(try getW(w, k))[0]);
+        try readF32Data(try getW(w, k), logs[0..c]);
+        var flips = false;
+        for (logs[0..c], signs[0..c]) |*v, *sg| {
+            sg.* = if (v.* < 0) -1 else 1;
+            flips = flips or v.* <= 0;
+            v.* = @log(@abs(v.*));
+        }
+        const sh = [_]c_int{@intCast(c)};
+        var buf: [256]u8 = undefined;
+        try putWeight(w, try std.fmt.bufPrint(&buf, "{s}_log", .{k}), mlx.mlx_array_new_data(logs.ptr, &sh, 1, .float32));
+        if (flips) try putWeight(w, try std.fmt.bufPrint(&buf, "{s}_sign", .{k}), mlx.mlx_array_new_data(signs.ptr, &sh, 1, .float32));
+    }
+    for (VOC_STRIDES, 0..) |_, bi| {
+        var kb: [64]u8 = undefined;
+        const wk = try std.fmt.bufPrint(&kb, "blocks.{d}.conv_t1.weight", .{bi});
+        if (@rem(mlx.getShape(try getW(w, wk))[0], 4) != 0) return null;
+        var poly = try oobleck.repackConvT1Weight(try getW(w, wk), s);
+        if (half) {
+            const h = try astype(poly, .float16, s);
+            _ = mlx.mlx_array_free(poly);
+            poly = try materialize(h, s);
+            _ = mlx.mlx_array_free(h);
+        }
+        var pb: [64]u8 = undefined;
+        try putWeight(w, try std.fmt.bufPrint(&pb, "blocks.{d}.conv_t1.poly", .{bi}), poly);
+    }
+    if (half) {
+        var narrow: std.ArrayList([]u8) = .empty;
+        defer {
+            for (narrow.items) |k| w.allocator.free(k);
+            narrow.deinit(w.allocator);
+        }
+        var it2 = w.map.keyIterator();
+        while (it2.next()) |kp| {
+            const k = kp.*;
+            const conv = std.mem.endsWith(u8, k, ".weight") and std.mem.indexOf(u8, k, "conv_t1") == null;
+            if (conv or std.mem.endsWith(u8, k, ".bias")) try narrow.append(w.allocator, try w.allocator.dupe(u8, k));
+        }
+        for (narrow.items) |k| {
+            const h = try astype(try getW(w, k), .float16, s);
+            defer _ = mlx.mlx_array_free(h);
+            try putWeight(w, k, try materialize(h, s));
+        }
+    }
+    return .{ .half = half };
+}
+
+fn vocKey(a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) ![]const u8 {
+    return std.fmt.allocPrint(a, fmt, args);
+}
+
+/// A channel with alpha < 0 has its Snake term negated: y = base + sign * (y - base). Frees `y` when it rewrites it.
+fn flipNegative(w: *const Weights, a: std.mem.Allocator, prefix: []const u8, base: mlx.mlx_array, y: mlx.mlx_array, s: S) !mlx.mlx_array {
+    const sg = w.get(try vocKey(a, "{s}.alpha_sign", .{prefix})) orelse return y;
+    defer _ = mlx.mlx_array_free(y);
+    const sd = try astype(sg, mlx.mlx_array_dtype(y), s);
+    defer _ = mlx.mlx_array_free(sd);
+    const d = try subA(y, base, s);
+    defer _ = mlx.mlx_array_free(d);
+    const m = try mulA(d, sd, s);
+    defer _ = mlx.mlx_array_free(m);
+    return addA(base, m, s);
+}
+
+/// `snake(x + bias)` through the fused kernel, alpha from `<prefix>.alpha_log`.
+fn snakeFused(w: *const Weights, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, bias: ?mlx.mlx_array, s: S) !mlx.mlx_array {
+    const la = try getW(w, try vocKey(a, "{s}.alpha_log", .{prefix}));
+    const y = (try oobleck.snakeBetaLog(x, la, la, bias, s)) orelse return error.VocoderFusedDeclined;
+    if (w.get(try vocKey(a, "{s}.alpha_sign", .{prefix})) == null) return y;
+    if (bias) |b| {
+        const xb = try addA(x, b, s);
+        defer _ = mlx.mlx_array_free(xb);
+        return flipNegative(w, a, prefix, xb, y, s);
+    }
+    return flipNegative(w, a, prefix, x, y, s);
+}
+
+fn biasOf(w: *const Weights, a: std.mem.Allocator, prefix: []const u8) !mlx.mlx_array {
+    return getW(w, try vocKey(a, "{s}.bias", .{prefix}));
+}
+
+/// `vocodeWindow` with the Snake + residual chains fused (conv bias folded into the Snake that follows it, the
+/// residual add into the next Snake) and each `conv_t1` as a polyphase GEMM. The two 64-channel streams run apart:
+/// the fused kernels take one row.
+fn vocodeFast(allocator: std.mem.Allocator, s: S, w: *const Weights, fast: VocFast, latents: mlx.mlx_array) !mlx.mlx_array {
+    var arena_inst = std.heap.ArenaAllocator.init(allocator);
+    defer arena_inst.deinit();
+    const a = arena_inst.allocator();
+    const l_len: c_int = mlx.getShape(latents)[1];
+    const dt: mlx.mlx_dtype = if (fast.half) .float16 else .float32;
+    var waves: [2]mlx.mlx_array = undefined;
+    var made: usize = 0;
+    defer for (waves[0..made]) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+
+    for (0..2) |half_idx| {
+        const lo: c_int = @intCast(half_idx * 64);
+        const part = try sliceA(latents, &[_]c_int{ 0, 0, lo }, &[_]c_int{ 1, l_len, lo + 64 }, s);
+        defer _ = mlx.mlx_array_free(part);
+        const x = try astype(part, dt, s);
+        defer _ = mlx.mlx_array_free(x);
+        const pin = try conv1dW(w, a, x, "dec_in_proj", 1, 0, 1, s);
+        defer _ = mlx.mlx_array_free(pin);
+        const cin = try conv1dRaw(w, a, pin, "conv_in", 1, 3, 1, s);
+        var act = blk: {
+            defer _ = mlx.mlx_array_free(cin);
+            break :blk try snakeFused(w, a, cin, "blocks.0.snake1", try biasOf(w, a, "conv_in"), s);
+        };
+        for (VOC_STRIDES, 0..) |stride, bi| {
+            const pfx = try vocKey(a, "blocks.{d}", .{bi});
+            const x2 = try reshape(act, &[_]c_int{ mlx.getShape(act)[1], mlx.getShape(act)[2] }, s);
+            _ = mlx.mlx_array_free(act);
+            var poly = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_matmul(&poly, x2, try getW(w, try vocKey(a, "{s}.conv_t1.poly", .{pfx})), s));
+            _ = mlx.mlx_array_free(x2);
+            const c_out: c_int = mlx.getShape(try getW(w, try vocKey(a, "{s}.conv_t1.weight", .{pfx})))[0];
+            var r = blk: {
+                defer _ = mlx.mlx_array_free(poly);
+                break :blk (try oobleck.convT1Overlap(poly, try biasOf(w, a, try vocKey(a, "{s}.conv_t1", .{pfx})), stride, c_out, s)) orelse return error.VocoderFusedDeclined;
+            };
+            var s1 = try snakeFused(w, a, r, try vocKey(a, "{s}.res_unit1.snake1", .{pfx}), null, s);
+            const dilations = [_]c_int{ 1, 3, 9 };
+            for (dilations, 1..) |dil, u| {
+                const up = try vocKey(a, "{s}.res_unit{d}", .{ pfx, u });
+                const c1 = try conv1dRaw(w, a, s1, try vocKey(a, "{s}.conv1", .{up}), 1, @divTrunc(6 * dil, 2), dil, s);
+                _ = mlx.mlx_array_free(s1);
+                const s2 = blk: {
+                    defer _ = mlx.mlx_array_free(c1);
+                    break :blk try snakeFused(w, a, c1, try vocKey(a, "{s}.snake2", .{up}), try biasOf(w, a, try vocKey(a, "{s}.conv1", .{up})), s);
+                };
+                const c2 = try conv1dRaw(w, a, s2, try vocKey(a, "{s}.conv2", .{up}), 1, 0, 1, s);
+                _ = mlx.mlx_array_free(s2);
+                const next = if (u < 3)
+                    try vocKey(a, "{s}.res_unit{d}.snake1", .{ pfx, u + 1 })
+                else if (bi + 1 < VOC_STRIDES.len)
+                    try vocKey(a, "blocks.{d}.snake1", .{bi + 1})
+                else
+                    "snake_out";
+                const la = try getW(w, try vocKey(a, "{s}.alpha_log", .{next}));
+                var out = (try oobleck.snakeResBetaLog(r, c2, try biasOf(w, a, try vocKey(a, "{s}.conv2", .{up})), la, la, s)) orelse return error.VocoderFusedDeclined;
+                out.y = try flipNegative(w, a, next, out.sum, out.y, s);
+                _ = mlx.mlx_array_free(r);
+                _ = mlx.mlx_array_free(c2);
+                r = out.sum;
+                s1 = out.y;
+            }
+            _ = mlx.mlx_array_free(r);
+            act = s1;
+            evalA(act);
+            _ = arena_inst.reset(.retain_capacity);
+        }
+        const conv_out = try conv1dW(w, a, act, "conv_out", 1, 3, 1, s);
+        _ = mlx.mlx_array_free(act);
+        defer _ = mlx.mlx_array_free(conv_out);
+        var t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(t);
+        try mlx.check(mlx.mlx_tanh(&t, conv_out, s));
+        waves[half_idx] = try astype(t, .float32, s);
+        made += 1;
+    }
+    return concat2(waves[0], waves[1], 0, s);
 }
 
 // ════════════════════════════════════════════════════════════════════════
@@ -1863,6 +2197,8 @@ pub const Engine = struct {
     dit_w: Weights,
     ce_w: Weights,
     voc_w: Weights,
+    /// The fused vocoder, null where it declines (CPU stream, a channel count not a multiple of 4).
+    voc_fast: ?VocFast,
     tok: tok_mod.Tokenizer,
     /// softmax(layer_weight_logits) × layer_scale, [1,1,8,1] f32 (load-time).
     mix: mlx.mlx_array,
@@ -1904,12 +2240,13 @@ pub const Engine = struct {
 
         try fixupDit(&self.dit_w, self.s);
         try fuseVocoder(&self.voc_w, self.s);
+        self.voc_fast = try prepareVocoder(&self.voc_w, self.s, true);
         try swapConvAxes(&self.ce_w, "proj.weight", self.s);
         self.mix = try buildMix(&self.ce_w, self.s);
         errdefer _ = mlx.mlx_array_free(self.mix);
         try readFourier(&self.dit_w, &self.fourier_w);
         if (w8a8.w8a8State().enabled) {
-            const n = try self.dit_w.w8.convert(allocator, &self.dit_w.map, .{ .base = "transformer_blocks.0.attn.to_q", .in_features = self.cfg.dit_hidden }, self.s);
+            const n = try self.dit_w.w8.convert(allocator, &self.dit_w.map, .{ .base = "transformer_blocks.0.attn.to_qkv", .in_features = self.cfg.dit_hidden }, self.s);
             log.info("[music3] int8: {d} DiT linears\n", .{n});
         }
         self.pruned_head = try buildPrunedHead(self.cfg, &self.lm_w, self.s);
@@ -1945,6 +2282,12 @@ pub const Engine = struct {
         self.allocator.destroy(self);
     }
 
+    /// latents [1,L,128] f32 → stereo wave [2, L*512, 1] f32.
+    fn vocode(self: *const Engine, allocator: std.mem.Allocator, latents: mlx.mlx_array) !mlx.mlx_array {
+        if (self.voc_fast) |f| return vocodeFast(allocator, self.s, &self.voc_w, f, latents);
+        return vocodeWindow(allocator, self.s, &self.voc_w, latents);
+    }
+
     /// Resolve every hot-path linear/norm handle once (key strings live in a
     /// throwaway arena; the handles are borrowed from the maps).
     fn buildResolved(self: *Engine) !void {
@@ -1969,6 +2312,7 @@ pub const Engine = struct {
             lw.gate = try resolveQLin(&self.lm_w, a, try std.fmt.allocPrint(a, "{s}.mlp.gate_proj", .{pfx}), hid);
             lw.up = try resolveQLin(&self.lm_w, a, try std.fmt.allocPrint(a, "{s}.mlp.up_proj", .{pfx}), hid);
             lw.down = try resolveQLin(&self.lm_w, a, try std.fmt.allocPrint(a, "{s}.mlp.down_proj", .{pfx}), rowsOf(lw.up.w));
+            try joinLayer(&self.lm_w, a, pfx, .{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "mlp.gate_proj", "mlp.up_proj" }, lw, hid, self.s);
         }
 
         self.dd_lw = try self.allocator.alloc(DepthLayerW, cfg.dd_layers);
@@ -1984,6 +2328,7 @@ pub const Engine = struct {
             lw.gate = try resolveQLin(&self.dd_w, a, try std.fmt.allocPrint(a, "{s}.gate_proj", .{pfx}), hid);
             lw.up = try resolveQLin(&self.dd_w, a, try std.fmt.allocPrint(a, "{s}.up_proj", .{pfx}), hid);
             lw.down = try resolveQLin(&self.dd_w, a, try std.fmt.allocPrint(a, "{s}.down_proj", .{pfx}), rowsOf(lw.up.w));
+            try joinLayer(&self.dd_w, a, pfx, .{ "attn.to_q", "attn.to_k", "attn.to_v", "gate_proj", "up_proj" }, lw, hid, self.s);
         }
         for (&self.dd_heads, 0..) |*hq, i| {
             hq.* = try resolveQLin(&self.dd_w, a, try std.fmt.allocPrint(a, "audio_heads.{d}", .{i}), hid);
@@ -1998,9 +2343,7 @@ pub const Engine = struct {
             bw.n1b = try getW(&self.dit_w, try std.fmt.allocPrint(a, "{s}.norm1.bias", .{pfx}));
             bw.n2w = try getW(&self.dit_w, try std.fmt.allocPrint(a, "{s}.norm2.weight", .{pfx}));
             bw.n2b = try getW(&self.dit_w, try std.fmt.allocPrint(a, "{s}.norm2.bias", .{pfx}));
-            bw.q = try resolveQLin(&self.dit_w, a, try std.fmt.allocPrint(a, "{s}.attn.to_q", .{pfx}), cfg.dit_hidden);
-            bw.k = try resolveQLin(&self.dit_w, a, try std.fmt.allocPrint(a, "{s}.attn.to_k", .{pfx}), cfg.dit_hidden);
-            bw.v = try resolveQLin(&self.dit_w, a, try std.fmt.allocPrint(a, "{s}.attn.to_v", .{pfx}), cfg.dit_hidden);
+            bw.qkv = try resolveQLin(&self.dit_w, a, try std.fmt.allocPrint(a, "{s}.attn.to_qkv", .{pfx}), cfg.dit_hidden);
             bw.o = try resolveQLin(&self.dit_w, a, try std.fmt.allocPrint(a, "{s}.attn.to_out.0", .{pfx}), cfg.dit_heads * cfg.dit_head_dim);
             bw.ff_in = try resolveQLin(&self.dit_w, a, try std.fmt.allocPrint(a, "{s}.ff_in", .{pfx}), cfg.dit_hidden);
             bw.ff_out = try resolveQLin(&self.dit_w, a, try std.fmt.allocPrint(a, "{s}.ff_out", .{pfx}), bw.ff_in.rows() / 2);
@@ -2127,10 +2470,24 @@ pub const Engine = struct {
         var greedy_smp = Sampler{ .seed = smp.seed, .greedy = true };
         if (opts.greedy) frame_smp = &greedy_smp;
 
+        // A frame's token is read one frame late: frame k+1 is queued before k's token is read, so the GPU never
+        // waits on the host. `built` frames ran; the token of `pending` (its frame index beside it) is unread.
+        const sem_c = i32Arr(&[_]i32{@intCast(cfg.semantic_vocab)});
+        defer _ = mlx.mlx_array_free(sem_c);
+        const off_c = i32Arr(&[_]i32{CODE_OFFSET});
+        defer _ = mlx.mlx_array_free(off_c);
+        const end_c = i32Arr(&[_]i32{AUDIO_END});
+        defer _ = mlx.mlx_array_free(end_c);
+        var pending: ?mlx.mlx_array = null;
+        defer if (pending) |pv| {
+            _ = mlx.mlx_array_free(pv);
+        };
+        var built: u32 = 0;
+        var end_frame: ?u32 = null;
         while (frame <= opts.max_frames) : (frame += 1) {
             if (progress) |p| {
                 if (p.boundary()) return error.Cancelled;
-                if (frame % 25 == 0) p.emit("frames", result.emitted, opts.max_frames);
+                if (frame % 25 == 0) p.emit("frames", frame -| 1, opts.max_frames);
             }
             if (probe) _ = pclk.lapUs();
             const logits = if (self.pruned_head) |*ph|
@@ -2141,31 +2498,40 @@ pub const Engine = struct {
             const guided = try guidedSemanticLogits(self, logits, mask);
             defer _ = mlx.mlx_array_free(guided);
 
-            var sem_val: i32 = undefined;
             var force_frame: ?[]const i32 = null;
             if (opts.force_codes) |fc| {
                 if ((frame + 1) * 8 <= fc.len) force_frame = fc[frame * 8 .. frame * 8 + 8];
             }
-            {
+            const sem_arr = blk: {
                 const pick = try sampleTopK(guided, frame_smp, s);
                 defer _ = mlx.mlx_array_free(pick);
-                var picked = try readScalarI32(pick);
-                if (self.pruned_head != null) picked = prunedRowToVocab(picked, @intCast(cfg.semantic_vocab));
                 if (force_frame) |f| {
                     result.forced_total += 1;
+                    var picked = try readScalarI32(pick);
+                    if (self.pruned_head != null) picked = prunedRowToVocab(picked, @intCast(cfg.semantic_vocab));
                     if (picked == f[0] + CODE_OFFSET) result.agree += 1;
-                    sem_val = f[0] + CODE_OFFSET;
-                } else {
-                    sem_val = picked;
+                    break :blk i32Arr(&[_]i32{f[0] + CODE_OFFSET});
                 }
-            }
-            if (probe) prof[0] += pclk.lapUs();
-            if (sem_val == AUDIO_END) {
-                log.info("[music3] <|audio_end|> at frame {d}\n", .{frame});
-                break;
-            }
-            const sem_arr = i32Arr(&[_]i32{sem_val});
+                if (self.pruned_head == null) {
+                    var same = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_array_set(&same, pick));
+                    break :blk same;
+                }
+                // pruned row -> vocabulary id: the last row is <|audio_end|>
+                var is_code = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(is_code);
+                try mlx.check(mlx.mlx_less(&is_code, pick, sem_c, s));
+                const shifted = try addA(pick, off_c, s);
+                defer _ = mlx.mlx_array_free(shifted);
+                var id = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_where(&id, is_code, shifted, end_c, s));
+                break :blk id;
+            };
             defer _ = mlx.mlx_array_free(sem_arr);
+            if (probe) {
+                evalA(sem_arr);
+                prof[0] += pclk.lapUs();
+            }
 
             var agree_ptr: ?*u32 = null;
             if (force_frame != null) {
@@ -2180,6 +2546,7 @@ pub const Engine = struct {
                 prof[1] += pclk.lapUs();
             }
 
+            var flush_buf = false;
             if (frame > 0) {
                 const dim: c_int = @intCast(cfg.lm_hidden);
                 const cond_h = try sliceA(last_hidden, &[_]c_int{ 0, 0 }, &[_]c_int{ 1, dim }, s);
@@ -2188,34 +2555,56 @@ pub const Engine = struct {
                 defer _ = mlx.mlx_array_free(row);
                 const row_bf = try astype(row, .bfloat16, s);
                 defer _ = mlx.mlx_array_free(row_bf);
-                const at: c_int = @intCast(result.emitted);
+                const at: c_int = @intCast(frame - 1);
                 const updated = try sliceUpdateA(frame_buf, row_bf, &[_]c_int{ at, 0 }, &[_]c_int{ at + 1, hidden_w }, s);
                 _ = mlx.mlx_array_free(frame_buf);
                 frame_buf = updated;
                 result.frame_buf = frame_buf;
-                // A per-frame blocking eval here was a SECOND sync after the
-                // token read; every 32 frames bounds the lazy slice_update
-                // chain (shapes are constant, the pool stays flat).
-                if (result.emitted % 32 == 31) evalA(frame_buf);
-                result.emitted += 1;
-                if (result.emitted >= opts.max_frames) break;
+                // Bounds the lazy slice_update chain (shapes are constant, the pool stays flat).
+                flush_buf = frame % 32 == 0;
             }
 
-            const feedback = try embedAudioFrame(self, sem_arr, &depth.codes);
-            defer _ = mlx.mlx_array_free(feedback);
-            if (probe) {
-                evalA(feedback);
-                prof[2] += pclk.lapUs();
+            const final = frame == opts.max_frames;
+            if (!final) {
+                const feedback = try embedAudioFrame(self, sem_arr, &depth.codes);
+                defer _ = mlx.mlx_array_free(feedback);
+                if (probe) {
+                    evalA(feedback);
+                    prof[2] += pclk.lapUs();
+                }
+                const next_hidden = try lmForward(self, feedback, &kv);
+                _ = mlx.mlx_array_free(last_hidden);
+                last_hidden = next_hidden;
             }
-            const next_hidden = try lmForward(self, feedback, &kv);
-            _ = mlx.mlx_array_free(last_hidden);
-            last_hidden = next_hidden;
+            if (flush_buf) asyncEval(&.{ last_hidden, sem_arr, frame_buf }) else asyncEval(&.{ last_hidden, sem_arr });
+            built += 1;
             if (probe) {
                 evalA(last_hidden);
                 prof[3] += pclk.lapUs();
                 prof_iters += 1;
             }
+
+            if (pending) |pv| {
+                const prev = try readScalarI32(pv);
+                _ = mlx.mlx_array_free(pv);
+                pending = null;
+                if (prev == AUDIO_END) {
+                    log.info("[music3] <|audio_end|> at frame {d}\n", .{frame - 1});
+                    end_frame = frame - 1;
+                    break;
+                }
+            }
+            var kept = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&kept, sem_arr));
+            pending = kept;
         }
+        if (end_frame == null) if (pending) |pv| {
+            if (try readScalarI32(pv) == AUDIO_END) {
+                log.info("[music3] <|audio_end|> at frame {d}\n", .{built - 1});
+                end_frame = built - 1;
+            }
+        };
+        result.emitted = emittedFrames(built, end_frame);
         evalA(frame_buf);
         if (result.emitted > 0) {
             const total_ms = @as(u64, @intCast(clk.untilNow(self.io, .boot).nanoseconds)) / 1_000_000;
@@ -2260,7 +2649,6 @@ pub const Engine = struct {
         var samples: std.ArrayList(f32) = .empty;
         errdefer samples.deinit(allocator);
 
-        const probe = costProbeEnabled();
         var pclk = LapClock.init(self.io);
         var prev_latent: ?mlx.mlx_array = null; // [1, ≤172, 128] f32
         var prev_cond: ?mlx.mlx_array = null;
@@ -2274,7 +2662,7 @@ pub const Engine = struct {
         for (starts, 0..) |start, k| {
             const end = @min(start + CHUNK_FRAMES, frames);
             log.info("[music3] denoise window {d}/{d}: frames {d}..{d}\n", .{ k + 1, n_chunks, start, end });
-            if (probe) _ = pclk.lapUs();
+            _ = pclk.lapUs();
             const win = try sliceA(frame_buf, &[_]c_int{ @intCast(start), 0 }, &[_]c_int{ @intCast(end), hidden_w }, s);
             defer _ = mlx.mlx_array_free(win);
             var cond = try condEncode(self, allocator, win); // [1,L,2048] f32
@@ -2336,9 +2724,10 @@ pub const Engine = struct {
                 const next = try addA(latents, dv, s);
                 _ = mlx.mlx_array_free(latents);
                 latents = next;
-                evalA(latents);
+                asyncEval(&.{latents}); // the next step's graph builds while this one runs
             }
-            if (probe) log.info("[music3-prof] window {d}: denoise {d} ms ({d} steps)\n", .{ k + 1, pclk.lapUs() / 1000, steps });
+            evalA(latents);
+            log.info("[music3] window {d}: denoise {d} ms ({d} steps)\n", .{ k + 1, pclk.lapUs() / 1000, steps });
 
             if (overlap > 0) {
                 const pl_slice = try sliceA(prev_latent.?, &[_]c_int{ 0, 0, 0 }, &[_]c_int{ 1, overlap, 128 }, s);
@@ -2369,13 +2758,13 @@ pub const Engine = struct {
                 if (p.boundary()) return error.Cancelled;
                 p.emit("decode", @intCast(k), n_chunks);
             }
-            const wave = try vocodeWindow(self, allocator, latents); // [2,N,1] f32
+            const wave = try self.vocode(allocator, latents); // [2,N,1] f32
             defer _ = mlx.mlx_array_free(wave);
             var wc = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(wc);
             try mlx.check(mlx.mlx_contiguous(&wc, wave, false, s));
             try mlx.check(mlx.mlx_array_eval(wc));
-            if (probe) log.info("[music3-prof] window {d}: vocode {d} ms\n", .{ k + 1, pclk.lapUs() / 1000 });
+            log.info("[music3] window {d}: vocode {d} ms\n", .{ k + 1, pclk.lapUs() / 1000 });
             const n_samp: usize = @intCast(mlx.getShape(wc)[1]);
             const data = mlx.mlx_array_data_float32(wc) orelse return error.NoData;
             const left_crop: usize = if (k == 0) 0 else @as(usize, CROP_LEFT_LATENT) * VOC_HOP;
@@ -2454,6 +2843,47 @@ fn fixupDit(w: *Weights, s: S) !void {
         defer _ = mlx.mlx_array_free(bf);
         const m = try materialize(bf, s);
         try putWeight(w, key, m);
+    }
+    try joinDitRows(w, s);
+}
+
+/// Per block: `to_q|to_k|to_v` rows become one `to_qkv` matrix and `ff_in`'s halves swap to [gate | value] (the
+/// checkpoint's reversed SwiGLU), each exact on packed rows; the originals are freed.
+fn joinDitRows(w: *Weights, s: S) !void {
+    var buf: [2][96]u8 = undefined;
+    var li: usize = 0;
+    while (true) : (li += 1) {
+        const pfx = try std.fmt.bufPrint(&buf[0], "transformer_blocks.{d}.", .{li});
+        if (w.get(try std.fmt.bufPrint(&buf[1], "{s}attn.to_q.weight", .{pfx})) == null) return;
+        for ([_][]const u8{ "weight", "scales", "biases" }) |leaf| {
+            var keys: [3][96]u8 = undefined;
+            var parts: [3]mlx.mlx_array = undefined;
+            for (&parts, [_][]const u8{ "to_q", "to_k", "to_v" }, 0..) |*part, n, i| {
+                const k = try std.fmt.bufPrint(&keys[i], "{s}attn.{s}.{s}", .{ pfx, n, leaf });
+                part.* = w.get(k) orelse break;
+            } else {
+                const joined = try concatN(&parts, 0, s);
+                defer _ = mlx.mlx_array_free(joined);
+                const key = try std.fmt.bufPrint(&buf[1], "{s}attn.to_qkv.{s}", .{ pfx, leaf });
+                try putWeight(w, key, try materialize(joined, s));
+                for (0..3) |i| removeWeight(w, std.mem.sliceTo(&keys[i], 0));
+            }
+        }
+        for ([_][]const u8{ "weight", "scales", "biases", "bias" }) |leaf| {
+            const key = try std.fmt.bufPrint(&buf[1], "{s}ff_in.{s}", .{ pfx, leaf });
+            const orig = w.get(key) orelse continue;
+            const sh = mlx.getShape(orig);
+            const half = @divExact(sh[0], 2);
+            const cols: c_int = if (sh.len == 2) sh[1] else 0;
+            const nd = sh.len;
+            const lo = try sliceA(orig, ([_]c_int{ 0, 0 })[0..nd], ([_]c_int{ half, cols })[0..nd], s);
+            defer _ = mlx.mlx_array_free(lo);
+            const hi = try sliceA(orig, ([_]c_int{ half, 0 })[0..nd], ([_]c_int{ sh[0], cols })[0..nd], s);
+            defer _ = mlx.mlx_array_free(hi);
+            const swapped = try concat2(hi, lo, 0, s);
+            defer _ = mlx.mlx_array_free(swapped);
+            try putWeight(w, key, try materialize(swapped, s));
+        }
     }
 }
 
@@ -2967,7 +3397,7 @@ test "music3 oracle: vocoder waveform matches reference" {
     defer _ = mlx.mlx_array_free(lat0);
     const lat = try transpose(lat0, &[_]c_int{ 0, 2, 1 }, e.s);
     defer _ = mlx.mlx_array_free(lat);
-    const wave = try vocodeWindow(e, a, lat); // [2,N,1]
+    const wave = try e.vocode(a, lat); // [2,N,1]
     defer _ = mlx.mlx_array_free(wave);
     const n: c_int = mlx.getShape(wave)[1];
     const flat = try reshape(wave, &[_]c_int{ 1, 2, n }, e.s);
@@ -3190,4 +3620,207 @@ test "music3 config: the published config.json is the default geometry; a fixed 
     try testing.expectEqualDeep(Cfg{}, try parseCfg(a, published));
     try testing.expectError(error.BadPackConfig, parseCfg(a, "{\"num_codebooks\":4}"));
     try testing.expectError(error.BadPackConfig, parseCfg(a, "{\"transformer\":{\"in_channels\":64}}"));
+}
+
+/// A seeded vocoder in the fused layout (what `fuseVocoder` leaves) over widths `chs`, strides 8, 8, 4, 2.
+fn randomVocoder(a: std.mem.Allocator, s: S, chs: *const [5]c_int, alpha_floor: f32) !Weights {
+    var w = Weights.init(a);
+    errdefer w.deinit();
+    var seed: u64 = 100;
+    const Put = struct {
+        fn rnd(w2: *Weights, s2: S, sd: *u64, key: []const u8, shape: []const c_int, std_dev: f32) !void {
+            sd.* += 1;
+            const x = try w8a8.randn(shape, sd.*, .float32, s2);
+            defer _ = mlx.mlx_array_free(x);
+            try putWeight(w2, key, try mulScalar(x, std_dev, s2));
+        }
+        fn alpha(w2: *Weights, s2: S, sd: *u64, key: []const u8, c: c_int, floor: f32) !void {
+            sd.* += 1;
+            const x = try w8a8.randn(&.{c}, sd.*, .float32, s2);
+            defer _ = mlx.mlx_array_free(x);
+            var ab = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ab);
+            try mlx.check(mlx.mlx_abs(&ab, x, s2));
+            const f = try scalarLike(ab, floor, s2);
+            defer _ = mlx.mlx_array_free(f);
+            try putWeight(w2, key, try addA(ab, f, s2));
+        }
+    };
+    var kb: [96]u8 = undefined;
+    try Put.rnd(&w, s, &seed, "dec_in_proj.weight", &.{ chs[0], 1, 64 }, 0.1);
+    try Put.rnd(&w, s, &seed, "dec_in_proj.bias", &.{chs[0]}, 0.1);
+    try Put.rnd(&w, s, &seed, "conv_in.weight", &.{ chs[0], 7, chs[0] }, 0.3 / @sqrt(7.0 * @as(f32, @floatFromInt(chs[0]))));
+    try Put.rnd(&w, s, &seed, "conv_in.bias", &.{chs[0]}, 0.1);
+    for (VOC_STRIDES, 0..) |stride, bi| {
+        const cin = chs[bi];
+        const cout = chs[bi + 1];
+        try Put.alpha(&w, s, &seed, try std.fmt.bufPrint(&kb, "blocks.{d}.snake1.alpha", .{bi}), cin, alpha_floor);
+        try Put.rnd(&w, s, &seed, try std.fmt.bufPrint(&kb, "blocks.{d}.conv_t1.weight", .{bi}), &.{ cout, 2 * stride, cin }, 0.3 / @sqrt(2.0 * @as(f32, @floatFromInt(cin))));
+        try Put.rnd(&w, s, &seed, try std.fmt.bufPrint(&kb, "blocks.{d}.conv_t1.bias", .{bi}), &.{cout}, 0.1);
+        for (1..4) |u| {
+            try Put.alpha(&w, s, &seed, try std.fmt.bufPrint(&kb, "blocks.{d}.res_unit{d}.snake1.alpha", .{ bi, u }), cout, alpha_floor);
+            try Put.alpha(&w, s, &seed, try std.fmt.bufPrint(&kb, "blocks.{d}.res_unit{d}.snake2.alpha", .{ bi, u }), cout, alpha_floor);
+            try Put.rnd(&w, s, &seed, try std.fmt.bufPrint(&kb, "blocks.{d}.res_unit{d}.conv1.weight", .{ bi, u }), &.{ cout, 7, cout }, 0.3 / @sqrt(7.0 * @as(f32, @floatFromInt(cout))));
+            try Put.rnd(&w, s, &seed, try std.fmt.bufPrint(&kb, "blocks.{d}.res_unit{d}.conv1.bias", .{ bi, u }), &.{cout}, 0.1);
+            try Put.rnd(&w, s, &seed, try std.fmt.bufPrint(&kb, "blocks.{d}.res_unit{d}.conv2.weight", .{ bi, u }), &.{ cout, 1, cout }, 0.3 / @sqrt(@as(f32, @floatFromInt(cout))));
+            try Put.rnd(&w, s, &seed, try std.fmt.bufPrint(&kb, "blocks.{d}.res_unit{d}.conv2.bias", .{ bi, u }), &.{cout}, 0.1);
+        }
+    }
+    try Put.alpha(&w, s, &seed, "snake_out.alpha", chs[4], alpha_floor);
+    try Put.rnd(&w, s, &seed, "conv_out.weight", &.{ 1, 7, chs[4] }, 0.3 / @sqrt(7.0 * @as(f32, @floatFromInt(chs[4]))));
+    try Put.rnd(&w, s, &seed, "conv_out.bias", &.{1}, 0.1);
+    return w;
+}
+
+/// Waveform agreement of the fused vocoder (f32 or f16 convs) with the unfused f32 one on seeded weights.
+fn vocoderAgreement(half: bool, alpha_floor: f32) !w8a8.Agreement {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var w = try randomVocoder(a, s, &.{ 64, 32, 16, 16, 8 }, alpha_floor);
+    defer w.deinit();
+    const lat = try w8a8.randn(&.{ 1, 48, 128 }, 9, .float32, s);
+    defer _ = mlx.mlx_array_free(lat);
+    const want = try vocodeWindow(a, s, &w, lat);
+    defer _ = mlx.mlx_array_free(want);
+    const fast = (try prepareVocoder(&w, s, half)) orelse return error.TestUnexpectedResult;
+    const got = try vocodeFast(a, s, &w, fast, lat);
+    defer _ = mlx.mlx_array_free(got);
+    try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+    return w8a8.agreement(got, want, s);
+}
+
+test "music3 vocoder: the fused Snake + polyphase path matches the unfused one" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const g = try vocoderAgreement(false, 0.5);
+    try testing.expect(g.cos > 0.99999);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 1e-3);
+}
+
+test "music3 vocoder: f16 convs stay within their bar of the f32 vocoder" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const g = try vocoderAgreement(true, 0.5);
+    try testing.expect(g.cos > 0.999);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 0.01);
+}
+
+test "music3 vocoder: alphas that are not positive keep the exact Snake" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const g = try vocoderAgreement(false, -0.5);
+    try testing.expect(g.cos > 0.99999);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 1e-3);
+}
+
+test "music3 AR: rows counted are the frames before <|audio_end|>, minus the frame that only primes" {
+    try testing.expectEqual(@as(u32, 0), emittedFrames(1, null));
+    try testing.expectEqual(@as(u32, 4), emittedFrames(5, null));
+    try testing.expectEqual(@as(u32, 0), emittedFrames(3, 0));
+    try testing.expectEqual(@as(u32, 0), emittedFrames(3, 1));
+    try testing.expectEqual(@as(u32, 2), emittedFrames(6, 3));
+}
+
+/// The LM and depth stacks without the joined projections or the fused QK-norm + RoPE (restored by `restore`).
+const Unfused = struct {
+    lm: []LmLayerW,
+    dd: []DepthLayerW,
+    fn off(e: *Engine, a: std.mem.Allocator) !Unfused {
+        const u = Unfused{ .lm = try a.dupe(LmLayerW, e.lm_lw), .dd = try a.dupe(DepthLayerW, e.dd_lw) };
+        for (e.lm_lw) |*l| {
+            l.qkv = null;
+            l.gu = null;
+        }
+        for (e.dd_lw) |*l| {
+            l.qkv = null;
+            l.gu = null;
+        }
+        qk_rope.qk_fused_override = false;
+        return u;
+    }
+    fn restore(u: Unfused, e: *Engine, a: std.mem.Allocator) void {
+        @memcpy(e.lm_lw, u.lm);
+        @memcpy(e.dd_lw, u.dd);
+        qk_rope.qk_fused_override = null;
+        a.free(u.lm);
+        a.free(u.dd);
+    }
+};
+
+// A prefill then a decode step through the LM, and a 3-row depth pass: joined q|k|v and gate|up, the fused QK-norm
+// + RoPE and the fused add + norm against the plain op chain. MUSIC3_TEST_MODEL (the random pack is enough).
+test "music3 AR: the fused LM and depth forwards match the unfused ones" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const e = try testEngine(io, a);
+    defer e.deinit();
+    const dim: c_int = @intCast(e.cfg.lm_hidden);
+    const pre = try w8a8.randn(&.{ 2, 6, dim }, 21, .bfloat16, e.s);
+    defer _ = mlx.mlx_array_free(pre);
+    const step = try w8a8.randn(&.{ 2, 1, dim }, 22, .bfloat16, e.s);
+    defer _ = mlx.mlx_array_free(step);
+    const seq = try w8a8.randn(&.{ 2, 3, dim }, 23, .bfloat16, e.s);
+    defer _ = mlx.mlx_array_free(seq);
+
+    var out: [2][3]mlx.mlx_array = undefined;
+    defer for (out) |arm| for (arm) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    for (0..2) |arm| {
+        const saved = if (arm == 1) try Unfused.off(e, a) else null;
+        defer if (saved) |u| u.restore(e, a);
+        var kv = try LmKv.init(a, e.cfg, 16, e.s);
+        defer kv.deinit(a);
+        const h0 = try lmForward(e, pre, &kv);
+        defer _ = mlx.mlx_array_free(h0);
+        out[arm][0] = try astype(h0, .float32, e.s);
+        const h1 = try lmForward(e, step, &kv);
+        defer _ = mlx.mlx_array_free(h1);
+        out[arm][1] = try astype(h1, .float32, e.s);
+        var dkv = try LmKv.initShape(a, e.cfg.dd_layers, e.cfg.dd_heads, e.cfg.num_codebooks, @divExact(e.cfg.lm_hidden, e.cfg.dd_heads), e.s);
+        defer dkv.deinit(a);
+        const d = try depthForward(e, seq, &dkv);
+        defer _ = mlx.mlx_array_free(d);
+        out[arm][2] = try astype(d, .float32, e.s);
+        for (out[arm]) |x| evalA(x);
+    }
+    for (0..3) |i| {
+        const g = try w8a8.agreement(out[0][i], out[1][i], e.s);
+        std.debug.print("[music3 ar fused] stage {d}: cos={d:.6} rms_ratio={d:.5}\n", .{ i, g.cos, g.rms_ratio });
+        try testing.expect(g.cos > 0.9995);
+        try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 0.01);
+    }
+}
+
+// The published vocoder on seeded latents: the fused path (f32, f16) against the unfused f32 one. MUSIC3_TEST_MODEL.
+test "music3 vocoder: the published weights agree with the unfused f32 path" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const dir = std.mem.span(env.get(.MUSIC3_TEST_MODEL) orelse return error.SkipZigTest);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const lat = try w8a8.randn(&.{ 1, 64, 200 }, 9, .float32, s);
+    defer _ = mlx.mlx_array_free(lat);
+    var want: ?mlx.mlx_array = null;
+    defer if (want) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    for ([_]?bool{ null, false, true }) |half| {
+        var w = try loadFileWeights(a, dir, "vocoder.safetensors");
+        defer w.deinit();
+        try fuseVocoder(&w, s);
+        const got = if (half) |h| blk: {
+            const fast = (try prepareVocoder(&w, s, h)) orelse return error.TestUnexpectedResult;
+            break :blk try vocodeFast(a, s, &w, fast, lat);
+        } else try vocodeWindow(a, s, &w, lat);
+        defer _ = mlx.mlx_array_free(got);
+        if (half == null) {
+            want = try astype(got, .float32, s);
+            evalA(want.?);
+            continue;
+        }
+        const g = try w8a8.agreement(got, want.?, s);
+        std.debug.print("[music3 real vocoder] f16={} cos={d:.7} rms_ratio={d:.5}\n", .{ half.?, g.cos, g.rms_ratio });
+        try testing.expect(g.cos > if (half.?) @as(f64, 0.999) else 0.99999);
+        try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, if (half.?) @as(f64, 0.01) else 1e-3);
+    }
 }

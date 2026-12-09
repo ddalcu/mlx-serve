@@ -47,7 +47,8 @@ pub const Trunk = struct {
     }
 
     /// The pack at `dir` parsed by the model table the host serves it with (`Host.model_claimant`): an outside
-    /// plugin runs a built-in trunk through it. `error.HostHasNoModelClaimant` on a host older than that member.
+    /// plugin runs a built-in trunk through it. `error.HostHasNoModelClaimant` on a host older than that member or a
+    /// process with no server (a plugin's own test executable).
     pub fn parseVia(io: std.Io, a: std.mem.Allocator, dir: []const u8, host: *const host_abi.Host, overrides: []const u8) !Trunk {
         const Pick = struct {
             host: *const host_abi.Host,
@@ -81,7 +82,7 @@ pub const Trunk = struct {
     }
 
     /// Loads the parsed pack on `s` from `weights` (handed over: the caller's renames of the pack's tensors), else
-    /// from the pack's own tensors, as the driver loads a served pack.
+    /// from the pack's own tensors, as the driver loads a served pack: the load is handed the process's `Host` table.
     pub fn load(self: *Trunk, io: std.Io, a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, weights: ?resident.Weights) !void {
         var res = resident.Resident.adopt(weights orelse try weights_load.loadWeightsOpt(io, a, dir, .{ .keep_f16 = self.parsed.shell.act_dtype == .f16 }));
         // The model holds its own references: the map's go once the plugin has read it.
@@ -98,6 +99,7 @@ pub const Trunk = struct {
             .settings_json = .of(self.settings_json),
             .stream = .{ .ctx = s.ctx },
             .weights = &src,
+            .host = @import("../host_process.zig").process() catch null,
         }, &why) orelse return if (std.mem.eql(u8, why.why.slice(), "MissingWeight")) error.MissingWeight else error.TrunkLoadFailed;
         self.s = s;
     }

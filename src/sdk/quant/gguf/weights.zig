@@ -552,7 +552,7 @@ fn dequantized(allocator: std.mem.Allocator, t: gguf.Tensor) !mlx.mlx_array {
     try @import("quants.zig").dequantize(t.ty, t.data, f);
     const h = try allocator.alloc(u16, n);
     defer allocator.free(h);
-    for (f, h) |v, *o| o.* = affine.bf16(v);
+    affine.bf16Slice(f, h);
     var shape: [4]c_int = undefined;
     for (0..t.n_dims) |i| shape[i] = @intCast(t.dims[t.n_dims - 1 - i]);
     return mlx.mlx_array_new_data(h.ptr, &shape, @intCast(t.n_dims), .bfloat16);
@@ -723,14 +723,7 @@ fn loadMxfp4(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapp
     const sc = try allocator.alloc(u8, n_blocks);
     defer allocator.free(sc);
     const codes = std.mem.sliceAsBytes(w);
-    for (0..n_blocks) |b| {
-        const blk = t.data[b * 17 ..][0..17];
-        sc[b] = blk[0];
-        for (0..8) |k| {
-            codes[b * 16 + k] = (blk[1 + 2 * k] & 0xF) | (blk[2 + 2 * k] & 0xF) << 4;
-            codes[b * 16 + 8 + k] = blk[1 + 2 * k] >> 4 | (blk[2 + 2 * k] >> 4) << 4;
-        }
-    }
+    affine.repackMxfp4(t.data[0 .. n_blocks * 17], codes, sc);
     var shape: [3]c_int = undefined;
     const nd: usize = t.n_dims;
     for (0..nd) |i| shape[i] = @intCast(t.dims[nd - 1 - i]);
@@ -786,10 +779,8 @@ const AffineJob = struct {
                 bias = b2;
             }
             affine.packCodes(self.bits, q, self.w[r * words ..][0..words]);
-            for (scale, bias, self.sc[r * n_groups ..][0..n_groups], self.bi[r * n_groups ..][0..n_groups]) |sv, bv, *so, *bo| {
-                so.* = affine.bf16(sv);
-                bo.* = affine.bf16(bv);
-            }
+            affine.bf16Slice(scale, self.sc[r * n_groups ..][0..n_groups]);
+            affine.bf16Slice(bias, self.bi[r * n_groups ..][0..n_groups]);
         }
     }
 };
