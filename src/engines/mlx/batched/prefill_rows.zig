@@ -10,6 +10,8 @@ const log = @import("../../../sdk/util/log.zig");
 const modules = @import("../modules/call.zig");
 const intree = @import("../plugin/intree.zig");
 const plugin_driver = @import("../plugin/driver.zig");
+const plugin_config = @import("../plugin/config.zig");
+const abi = @import("../../../abi/plugin.zig");
 const checkpoint = @import("../ssm/checkpoint.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Transformer = @import("../transformer.zig").Transformer;
@@ -168,8 +170,9 @@ pub const Group = struct {
     }
 
     fn joint(g: *Group) !void {
-        const plugin = g.xfm.config.plugin != null;
-        if (!plugin and intree.inner(g.xfm) == null) return error.PrefillRowsUnsupported;
+        // The plugin path only for a table that actually serves groups: every plugin-served
+        // model (the in-tree qwen4_exp included) has `config.plugin` set, hook or not.
+        if (!pluginBatchesPrefill(g.xfm) and intree.inner(g.xfm) == null) return error.PrefillRowsUnsupported;
         for (g.rows[0..g.n]) |*row| try g.xfm.ssmGroupRelease(row.ctx);
         const chunk_tokens = try g.forwardSpans(.chunk);
         // The snapshot a chunk loop takes at its end, before the tails move the state on.
@@ -220,7 +223,7 @@ pub const Group = struct {
         }
         if (m == 0) return 0;
         var out: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-        if (g.xfm.config.plugin != null) {
+        if (pluginBatchesPrefill(g.xfm)) {
             try plugin_driver.forwardPrefillGroup(g.xfm, ctxs[0..m], tokens[0..m], out[0..m]);
         } else {
             const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
@@ -238,6 +241,35 @@ pub const Group = struct {
 // ── tests ──
 
 const testing = std.testing;
+
+test "pluginBatchesPrefill: cap and hook together, neither alone (the qwen4_exp routing regression)" {
+    const dummy = struct {
+        fn group(_: *anyopaque, _: [*]const abi.Forward, _: [*]abi.ForwardOut, _: u32) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(.unsupported, "unused");
+        }
+    };
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+    var with_group: abi.ModelTable = undefined;
+    with_group.size = @sizeOf(abi.ModelTable);
+    with_group.forward_group = &dummy.group;
+    var without_group: abi.ModelTable = undefined;
+    without_group.size = @sizeOf(abi.ModelTable);
+    without_group.forward_group = null;
+    var binding: plugin_config.Binding = .{ .table = &with_group, .parsed = .{} };
+    xfm.config = .{ .plugin = &binding };
+    // Hook without the cap: no.
+    try testing.expect(!pluginBatchesPrefill(&xfm));
+    binding.parsed.caps.batches_prefill = true;
+    try testing.expect(pluginBatchesPrefill(&xfm));
+    // Cap without the hook (an adapted built-in table, qwen4_exp's shape): no — its rows must
+    // take the in-tree trunk path in forwardSpans, never forwardPrefillGroup.
+    binding.table = &without_group;
+    try testing.expect(!pluginBatchesPrefill(&xfm));
+    binding.table = &with_group;
+    binding.parsed.caps.batches_prefill = false;
+    try testing.expect(!pluginBatchesPrefill(&xfm));
+}
 
 test "groupOrder: the first eligible slot's model leads, others keep their order, a lone eligible slot leads alone" {
     var order: [6]usize = undefined;
