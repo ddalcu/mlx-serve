@@ -369,7 +369,18 @@ pub const GdnIn = struct {
 };
 
 /// What one layer offers the ANE programs, borrowed: a dense MLP, separate GDN projections, both or neither.
-pub const AneLayer = struct { mlp: ?DenseMlpWeights = null, gdn: ?GdnIn = null };
+pub const AneLayer = struct {
+    mlp: ?DenseMlpWeights = null,
+    /// The lent MLP's own width — a MoE shared expert's differs from cfg.intermediate_size.
+    mlp_ffn: u32 = 0,
+    gdn: ?GdnIn = null,
+};
+
+/// The width of a lent MLP: its gate weight's output dim.
+fn mlpFfn(m: *const DenseMlpWeights) u32 {
+    const sh = mlx.getShape(m.gate_w);
+    return if (sh.len > 0 and sh[0] > 0) @intCast(sh[0]) else 0;
+}
 
 /// Every layer's `AneLayer` (caller frees the slice): the legacy layer list, or a plugin trunk that declares
 /// `Caps.ane_prefill` through its `layer_weight` hook; null = neither serves one.
@@ -382,6 +393,7 @@ pub fn aneLayers(self: *const Transformer, a: std.mem.Allocator) !?[]AneLayer {
                 .dense => |dw| o.mlp = dw,
                 .moe => {},
             }
+            if (o.mlp) |*m| o.mlp_ffn = mlpFfn(m);
             switch (lw.attn) {
                 .linear => |*la| if (la.aneGdnServes()) {
                     o.gdn = .{ .qkv_w = la.qkv_w, .qkv_s = la.qkv_s, .qkv_b = la.qkv_b, .z_w = la.z_w, .z_s = la.z_s, .z_b = la.z_b };
@@ -419,6 +431,7 @@ pub fn aneLayers(self: *const Transformer, a: std.mem.Allocator) !?[]AneLayer {
             .down_s = arr(w[2].scales),
             .down_b = arr(w[2].biases),
         };
+        if (o.mlp) |*m| o.mlp_ffn = mlpFfn(m);
         if (have[3] and have[4]) o.gdn = .{ .qkv_w = arr(w[3].w), .qkv_s = arr(w[3].scales), .qkv_b = arr(w[3].biases), .z_w = arr(w[4].w), .z_s = arr(w[4].scales), .z_b = arr(w[4].biases) };
     }
     return out;
@@ -429,6 +442,10 @@ pub fn aneLayers(self: *const Transformer, a: std.mem.Allocator) !?[]AneLayer {
 pub const AnePlan = struct {
     dense_layers: u64 = 0,
     gdn_layers: u64 = 0,
+    /// Layers that get a program — a lent width under the slice floor stays GPU.
+    mlp_slices: u64 = 0,
+    /// Sum of the covered layers' per-unit slice widths (the int8 bill).
+    mlp_k_sum: u64 = 0,
     eng_ffn: u32 = 0,
     eng_qkv: u32 = 0,
     eng_z: u32 = 0,
@@ -451,16 +468,20 @@ pub fn anePlan(cfg: *const model_mod.ModelConfig, layers: []const AneLayer, shar
         .z_out = gdn_z_out,
     };
     for (layers) |*l| {
-        if (l.mlp != null) p.dense_layers += 1;
+        if (l.mlp) |*dw| {
+            p.dense_layers += 1;
+            const k = ane_offload.channelSliceWidthUnits(l.mlp_ffn, share, units);
+            if (k == 0) continue;
+            p.mlp_slices += 1;
+            p.mlp_k_sum += k;
+            const down_bytes = mlx.mlx_array_size(dw.down_w) * mlx.mlx_array_itemsize(dw.down_w) +
+                mlx.mlx_array_size(dw.down_s) * mlx.mlx_array_itemsize(dw.down_s) +
+                (if (dw.down_b.ctx != null) mlx.mlx_array_size(dw.down_b) * mlx.mlx_array_itemsize(dw.down_b) else 0);
+            p.rest_bytes += down_bytes * (l.mlp_ffn - units * k) / l.mlp_ffn;
+        }
         if (l.gdn != null and gdn_qkv_out > 0 and gdn_z_out > 0) p.gdn_layers += 1;
     }
     if (p.eng_qkv == 0 or p.eng_z == 0) p.gdn_layers = 0;
-    if (p.eng_ffn > 0) for (layers) |*l| if (l.mlp) |*dw| {
-        const down_bytes = mlx.mlx_array_size(dw.down_w) * mlx.mlx_array_itemsize(dw.down_w) +
-            mlx.mlx_array_size(dw.down_s) * mlx.mlx_array_itemsize(dw.down_s) +
-            (if (dw.down_b.ctx != null) mlx.mlx_array_size(dw.down_b) * mlx.mlx_array_itemsize(dw.down_b) else 0);
-        p.rest_bytes += down_bytes * (ffn - units * p.eng_ffn) / ffn;
-    };
     return p;
 }
 
@@ -515,7 +536,7 @@ pub fn buildAnePrefill(
     const eng_z = plan.eng_z;
     const gdn_qkv_out = plan.qkv_out;
     const gdn_z_out = plan.z_out;
-    if (eng_ffn == 0 and dense_layer_count > 0) {
+    if (plan.mlp_slices == 0 and dense_layer_count > 0) {
         log.warn("[ane] --ane-prefill: share {d:.2} of ffn {d} over {d} unit(s) leaves no usable channel slice — disabled\n", .{ share, ffn, units });
         return;
     }
@@ -529,7 +550,7 @@ pub fn buildAnePrefill(
     // small one.
     {
         const chan_rest_bytes = plan.rest_bytes;
-        const bill = ane_offload.engineBillBytes(dense_layer_count, gdn_target_layers, hidden, eng_ffn, eng_qkv, eng_z, rows, units) + chan_rest_bytes;
+        const bill = ane_offload.engineBillBytes(plan.mlp_slices, gdn_target_layers, hidden, plan.mlp_k_sum, eng_qkv, eng_z, rows, units) + chan_rest_bytes;
         const total_mem = totalMemBytes();
         var resident: usize = 0;
         _ = mlx.mlx_get_active_memory(&resident);
@@ -540,7 +561,7 @@ pub fn buildAnePrefill(
         if (!ane_offload.gateAllows(total_mem, resident, bill, headroom)) {
             const gib = 1024 * 1024 * 1024;
             log.warn("[ane] --ane-prefill: the offload bills ~{d:.1} GB (int8 copies + I/O planes{s}) on top of {d:.1} GB resident + {d:.1} GB headroom (KV for {d} tokens + the chunk-{d} prefill envelope + baseline), exceeding {d} GB total RAM — disabled\n", .{
-                                @as(f64, @floatFromInt(bill)) / gib,
+                @as(f64, @floatFromInt(bill)) / gib,
                 " + GPU rest slices",
                 @as(f64, @floatFromInt(resident)) / gib,
                 @as(f64, @floatFromInt(headroom)) / gib,
@@ -568,7 +589,7 @@ pub fn buildAnePrefill(
             return;
         }
         ane_offload.setCacheLineage("prefill", cfg.num_hidden_layers, hidden, ffn, share);
-        const cold_budget: u64 = @as(u64, cfg.num_hidden_layers) * 3 * hidden * eng_ffn * units;
+        const cold_budget: u64 = plan.mlp_k_sum * 3 * @as(u64, hidden) * units;
         if (free_disk > 0 and free_disk < cold_budget) {
             log.info("[ane] internal free disk {d:.1} GB is under a fully-cold build's ~{d:.1} GB compiler-scratch budget — a cold build will converge across boots (warm cache entries are unaffected)\n", .{
                 @as(f64, @floatFromInt(free_disk)) / gib,
@@ -599,24 +620,26 @@ pub fn buildAnePrefill(
         for (layers, 0..) |*al, i| {
             if (al.mlp) |*dw| {
                 if (eng.mlpReady(i)) continue;
-                const gate = self.dequantToHostF32(self.allocator, dw.gate_w, dw.gate_s, dw.gate_b, hidden, ffn) catch |err| {
+                const lffn = al.mlp_ffn;
+                const k = ane_offload.channelSliceWidthUnits(lffn, share, units);
+                if (k == 0) continue;
+                const gate = self.dequantToHostF32(self.allocator, dw.gate_w, dw.gate_s, dw.gate_b, hidden, lffn) catch |err| {
                     log.warn("[ane] layer {d} gate dequant failed ({s}) — layer stays on GPU\n", .{ i, @errorName(err) });
                     continue;
                 };
                 defer self.allocator.free(gate);
-                const up = self.dequantToHostF32(self.allocator, dw.up_w, dw.up_s, dw.up_b, hidden, ffn) catch |err| {
+                const up = self.dequantToHostF32(self.allocator, dw.up_w, dw.up_s, dw.up_b, hidden, lffn) catch |err| {
                     log.warn("[ane] layer {d} up dequant failed ({s}) — layer stays on GPU\n", .{ i, @errorName(err) });
                     continue;
                 };
                 defer self.allocator.free(up);
-                const down = self.dequantToHostF32(self.allocator, dw.down_w, dw.down_s, dw.down_b, ffn, hidden) catch |err| {
+                const down = self.dequantToHostF32(self.allocator, dw.down_w, dw.down_s, dw.down_b, lffn, hidden) catch |err| {
                     log.warn("[ane] layer {d} down dequant failed ({s}) — layer stays on GPU\n", .{ i, @errorName(err) });
                     continue;
                 };
                 defer self.allocator.free(down);
-                const k = eng_ffn;
                 if (self.ane_chan.?[i].mlp == null) {
-                    self.ane_chan.?[i].mlp = self.aneBuildMlpRest(dw, k * units, ffn) catch |err| {
+                    self.ane_chan.?[i].mlp = self.aneBuildMlpRest(dw, k * units, lffn) catch |err| {
                         log.warn("[ane] layer {d} channel rest slicing failed ({s}) — layer stays on GPU\n", .{ i, @errorName(err) });
                         continue;
                     };
@@ -630,8 +653,8 @@ pub fn buildAnePrefill(
                 defer self.allocator.free(down_slice);
                 for (0..units) |u| {
                     const c0: usize = u * @as(usize, k);
-                    for (0..hidden) |r| @memcpy(down_slice[r * k ..][0..k], down[r * ffn + c0 ..][0..k]);
-                    eng.addMlpLayer(u, i, gate[u * kh ..][0..kh], up[u * kh ..][0..kh], down_slice) catch |err| {
+                    for (0..hidden) |r| @memcpy(down_slice[r * k ..][0..k], down[r * lffn + c0 ..][0..k]);
+                    eng.addMlpLayer(u, i, k, gate[u * kh ..][0..kh], up[u * kh ..][0..kh], down_slice) catch |err| {
                         log.warn("[ane] layer {d} unit {d} mlp enqueue failed ({s})\n", .{ i, u, @errorName(err) });
                         break;
                     };
@@ -696,7 +719,12 @@ pub fn buildAnePrefill(
         if (r.mlp != null and !eng.mlpReady(i)) r.deinitMlp();
         if (r.gdn_qkv_w.ctx != null and !eng.gdnReady(i)) r.deinitGdn();
     }
-    const int8_bytes: u64 = (@as(u64, built) * 3 * hidden * eng_ffn + @as(u64, gdn_built) * (@as(u64, eng_qkv) + eng_z) * hidden) * units;
+    var mlp_int8: u64 = 0;
+    for (layers, 0..) |*al, i| {
+        if (al.mlp != null and eng.mlpReady(i))
+            mlp_int8 += 3 * @as(u64, hidden) * ane_offload.channelSliceWidthUnits(al.mlp_ffn, share, units);
+    }
+    const int8_bytes: u64 = (mlp_int8 + @as(u64, gdn_built) * (@as(u64, eng_qkv) + eng_z) * hidden) * units;
     const secs: f64 = @as(f64, @floatFromInt(@as(u64, @intCast(build_start.untilNow(io, .awake).nanoseconds)))) / 1e9;
     eng.publishLive(share, int8_bytes);
     self.ane_prefill = eng;
@@ -844,4 +872,71 @@ test "ane channel-split GPU complement: axis-0 slice VIEW of a packed weight thr
     std.debug.print("[ane-chan] qmm slice: copy_err={d} view_err={d}\n", .{ copy_err, view_err });
     try std.testing.expectEqual(@as(f32, 0), copy_err);
     try std.testing.expectEqual(@as(f32, 0), view_err);
+}
+
+test "anePlan: each lent MLP plans at its own width, not cfg.intermediate_size" {
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x5EED);
+    const rnd = prng.random();
+    const hidden: c_int = 64;
+    // The nominal MLP, a narrower shared expert, and one under the slice floor.
+    const widths = [_]c_int{ 512, 256, 128 };
+    var layers: [3]AneLayer = undefined;
+    var keep: [6]mlx.mlx_array = undefined;
+    var n_keep: usize = 0;
+    defer for (keep[0..n_keep]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (&layers, widths) |*l, w| {
+        const dw = try attn256RandBf16(rnd, &.{ hidden, w }, s);
+        keep[n_keep] = dw;
+        n_keep += 1;
+        const ds = try attn256RandBf16(rnd, &.{@divExact(w, 64)}, s);
+        keep[n_keep] = ds;
+        n_keep += 1;
+        l.* = .{
+            .mlp = .{
+                .gate_w = .{ .ctx = null },
+                .gate_s = .{ .ctx = null },
+                .gate_b = .{ .ctx = null },
+                .up_w = .{ .ctx = null },
+                .up_s = .{ .ctx = null },
+                .up_b = .{ .ctx = null },
+                .down_w = dw,
+                .down_s = ds,
+                .down_b = .{ .ctx = null },
+            },
+            .mlp_ffn = @intCast(w),
+        };
+    }
+    const cfg: model_mod.ModelConfig = .{ .hidden_size = 64, .intermediate_size = 512 };
+    const p = anePlan(&cfg, &layers, 0.5, 1);
+    try std.testing.expectEqual(@as(u64, 3), p.dense_layers);
+    // The 128-wide layer is under the slice floor — it stays GPU.
+    try std.testing.expectEqual(@as(u64, 2), p.mlp_slices);
+    try std.testing.expectEqual(@as(u64, 384), p.mlp_k_sum);
+    // Half the 512-wide down plus half the 256-wide down stays on the GPU.
+    try std.testing.expectEqual(@as(u64, 32776 + 16388), p.rest_bytes);
+
+    // The lent width itself is the packed gate's output dim.
+    const gw = try attn256RandBf16(rnd, &.{ 512, 64 }, s);
+    defer _ = mlx.mlx_array_free(gw);
+    var packed_gate = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(packed_gate);
+    try mlx.check(mlx.mlx_quantize(&packed_gate, gw, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
+    var gwq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gwq);
+    try mlx.check(mlx.mlx_vector_array_get(&gwq, packed_gate, 0));
+    var m: DenseMlpWeights = .{
+        .gate_w = gwq,
+        .gate_s = .{ .ctx = null },
+        .gate_b = .{ .ctx = null },
+        .up_w = .{ .ctx = null },
+        .up_s = .{ .ctx = null },
+        .up_b = .{ .ctx = null },
+        .down_w = .{ .ctx = null },
+        .down_s = .{ .ctx = null },
+        .down_b = .{ .ctx = null },
+    };
+    try std.testing.expectEqual(@as(u32, 512), mlpFfn(&m));
 }
