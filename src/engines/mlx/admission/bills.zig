@@ -56,7 +56,7 @@ pub fn prefillTransientReserveAtKv(
     // model that sizes its own passes by its own bill, DeepSeek-V4.1 in-tree by the engine's; a tensor pair's with its KV
     // term zeroed as below.
     if (config.passPromptBill(seq, chunk, kv_bits)) |b| return b;
-    if (config.isDsv41()) return @import("prefill_chunk.zig").dsv41PrefillMemoryNeeded(config, if (config.tensorPair()) 0 else config.kvBytesPerToken(), seq, chunk);
+    if (config.isDsv41()) return @import("prefill_chunk.zig").dsv41PrefillMemoryNeeded(config, if (config.dsv41TensorPair()) 0 else config.kvBytesPerToken(), seq, chunk);
     return prefillMemoryNeeded(
         seq,
         config.num_attention_heads,

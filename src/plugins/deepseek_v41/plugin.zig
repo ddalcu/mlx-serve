@@ -322,7 +322,8 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     const probe_path = ablation.parseProbePath(env.span(.DSV41_PROBE));
     const tap_dir_on = if (env.span(.DSV41_TAP_DIR)) |setting| tapDir(setting) != null else false;
     const dspark_on = if ((tap_dir_on and tap_mode.capturesDecode()) or probe_path != null) false else dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice()));
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tensor = try dsv41.TpPlan.forLeader(ctx.tp_size == 2), .pair_line = ctx.tp_size == 2, .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    const line = dsv41.Line.here(ctx.tp_size);
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tensor = try dsv41.TpPlan.forLeader(line), .pair_line = line.pair, .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain.

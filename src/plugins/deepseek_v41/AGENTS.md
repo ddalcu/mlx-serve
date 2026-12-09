@@ -142,10 +142,10 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - On a tensor pair a prompt's chunk width is re-asked at every boundary (`Caps.prefill_width_follows_company`,
   `companyWidth`): the decode share's width only while another stream decodes, the billed width once none does. Under
   `tp` the worker runs rank 0's chunks.
-- A tensor pair takes its prompt paths with no switch: rank 0's plan (`TpPlan.forLeader(pair)`), each rank's load
-  (`InitOpts.pair_line`, `Dsv41Model.pair_line`), the Engram reads (`edec.ps().pair_line`) and the chunk loop
-  (`dsv41TensorPair`). A single Mac keeps main's paths and numerics key.
-- A tensor pair's load raises MLX's pool cap to 16 GiB (`mlx_state.pair_pool_bytes`) unless `MLX_SERVE_CACHE_LIMIT` is
+- A tensor pair with NAX takes its prompt paths with no switch, as `Line` decides: rank 0's plan (`TpPlan.forLeader`),
+  each rank's load (`pair_line`: Engram reads, and a single Mac's encode-only chunks, cold lead and read-ahead prompt,
+  `tpPromptLine`) and the chunk loop (`dsv41TensorPair`). A group without NAX (unmeasured there) keeps main's paths.
+- A NAX pair's load raises MLX's pool cap to 16 GiB (`mlx_state.pair_pool_bytes`) unless `MLX_SERVE_CACHE_LIMIT` is
   set, and puts it back when it unloads; several cables split messages from 4 MB up
   (`patches/mlx-jaccl-wire-min.patch`).
 - A prompt chunk of 4096 rows or more that nothing read ahead runs as its first half, then the rest (`extendCold`,

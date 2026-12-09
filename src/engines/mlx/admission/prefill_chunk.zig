@@ -1614,6 +1614,10 @@ test "prefillHeadroomNow subtracts the SSD writer's staged HOST bytes" {
 
 test "chunk width: a DeepSeek-V4.1 widen is priced against the live headroom less staged bytes" {
     const t = std.testing;
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .nax = true };
     const cfg: model_mod.ModelConfig = .{
         .model_type = "deepseek_v41",
         .legacy = .{ .caps = .{ .prefill_width_follows_company = true } },
@@ -1631,14 +1635,22 @@ test "chunk width: a DeepSeek-V4.1 tensor pair's widen deep into a long prompt p
     const t = std.testing;
     var cfg = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
     defer cfg.deinit(t.allocator);
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .nax = true };
+    const pos: u64 = 400_000;
+    const single = prefillChunkCost(&cfg, 16, 8192, pos);
     // A pair's transient leaves its live state out (`prefillTransientReserveAtKv`); a single Mac's bills it, as main.
     cfg.dist_shard = .{ .rank = 0, .size = 2 };
     // The same pack with no state per token: the difference is all the widen prices of the state.
     var flat = cfg;
     flat.dsv41_kv_sources = 0;
     try t.expectEqual(@as(u64, 0), flat.kvBytesPerToken());
-    const pos: u64 = 400_000;
     try t.expectEqual(8192 * cfg.kvBytesPerToken(), prefillChunkCost(&cfg, 16, 8192, pos) - prefillChunkCost(&flat, 16, 8192, pos));
+    // A pair without NAX bills it as a single Mac does.
+    device.device_override = .{ .nax = false };
+    try t.expectEqual(single, prefillChunkCost(&cfg, 16, 8192, pos));
 }
 
 test "adaptivePrefillWidth: the widen prices the QSA sheet at the LIVE KV, not at one chunk" {

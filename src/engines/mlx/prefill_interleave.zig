@@ -1123,6 +1123,15 @@ fn decodingScheduler(sch: *Scheduler, slots: []*Slot, reg: *ModelRegistry) void 
     }
 }
 
+const device = @import("../../mlx/device.zig");
+
+/// `follows_cfg` takes the pair's paths on NAX only (`ModelConfig.dsv41TensorPair`): its tests pin a NAX device.
+fn pinNax() ?device.Device {
+    const was = device.device_override;
+    device.device_override = .{ .nax = true };
+    return was;
+}
+
 /// A tensor pair's config with `prefill_width_follows_company` set.
 const follows_cfg: model_mod.ModelConfig = .{
     .model_type = "deepseek_v41",
@@ -1139,6 +1148,8 @@ const TestHeadroom = struct {
 };
 
 test "chunk width: a DeepSeek-V4.1 prompt begun beside a decoder takes its billed width at the first boundary nobody decodes at" {
+    const nax_was = pinNax();
+    defer device.device_override = nax_was;
     const share_was = scheduler_mod.prefill_decode_share;
     defer scheduler_mod.prefill_decode_share = share_was;
     scheduler_mod.prefill_decode_share = DEFAULT_DECODE_SHARE;
@@ -1227,6 +1238,8 @@ const LoopRows = struct {
 };
 
 test "chunk width: the prefill loop forwards a DeepSeek-V4.1 prompt at its billed width once nobody decodes" {
+    const nax_was = pinNax();
+    defer device.device_override = nax_was;
     // Its decoder finished inside the first chunk: no stream decodes at the first boundary.
     var none = [_]*Slot{};
     var sch: Scheduler = undefined;
@@ -1248,6 +1261,8 @@ test "chunk width: the prefill loop forwards a DeepSeek-V4.1 prompt at its bille
 }
 
 test "chunk width: a DeepSeek-V4.1 prompt's next chunk follows the streams its boundary's tick admits and finishes" {
+    const nax_was = pinNax();
+    defer device.device_override = nax_was;
     var decoder: Slot = undefined;
     var slots = [_]*Slot{&decoder};
     var sch: Scheduler = undefined;

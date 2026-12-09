@@ -5509,6 +5509,26 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
 /// (JACCL accumulates in f32 and rounds once); `bf16` does so at any size; `f32` sums a wider part wider past a pair.
 pub const TpSumMode = enum(u8) { auto, bf16, f32 };
 
+/// Which of this plugin's tensor-group prompt paths a group takes. They were measured on Macs with NAX (M5) only, so a
+/// group without NAX keeps main's paths. Every gate of them reads this: rank 0's plan (`TpPlan.forLeader`), each rank's
+/// load (`InitOpts.pair_line`) and the engine's chunk loop (`ModelConfig.dsv41TensorPair`).
+pub const Line = struct {
+    /// Each rank scores its own rows of an index span (`TpPlan.idx_split`).
+    group: bool = false,
+    /// A tensor pair's prompt paths.
+    pair: bool = false,
+
+    /// `tp_size`: the group's ranks (0 or 1: a single Mac). `dev`: this Mac (`device.device()`).
+    pub fn of(tp_size: usize, dev: device.Device) Line {
+        return .{ .group = tp_size >= 2 and dev.nax, .pair = tp_size == 2 and dev.nax };
+    }
+
+    /// `of` on this Mac.
+    pub fn here(tp_size: usize) Line {
+        return of(tp_size, device.device());
+    }
+};
+
 /// What rank 0 decides for every rank of a tensor group, read from its own environment (`forLeader`) and carried to
 /// the workers as one word: each choice sets which collectives a rank issues or their shapes, or the words it computes.
 pub const TpPlan = struct {
@@ -5540,12 +5560,13 @@ pub const TpPlan = struct {
     /// The word's bits; the unnamed ones are 0.
     const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, _unused: u6 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u3 = 0, tail_ride: bool = false, _high: u5 = 0 };
 
-    /// Only the leader resolves these settings, the sum mode from its environment. `pair`: the group is a tensor pair,
-    /// which runs the sequence split and its prompt paths.
-    pub fn forLeader(pair: bool) !TpPlan {
+    /// Only the leader resolves these settings: the sum mode from its environment, the paths from its `Line`. A tensor
+    /// pair with NAX runs the sequence split and its prompt paths; a group without NAX sends the sum mode alone.
+    pub fn forLeader(line: Line) !TpPlan {
+        const pair = line.pair;
         return .{
             .sum = try tpSumWanted(),
-            .idx_split = true,
+            .idx_split = line.group,
             .seq_split = pair,
             .seq_halves = pair,
             .plan = pair,
@@ -9807,6 +9828,7 @@ pub fn workerHoldPrompt(m: *Dsv41Model, gen: u64, prompt: []const u32, first: Fi
 /// Rank 0, before a step on the state `gen`: the other ranks hold its armed prompt too, sent once, so their chunks read
 /// ahead as this rank's do.
 fn tpPrompt(m: *Dsv41Model, gen: u64, first: FirstRead) !void {
+    if (!tpPromptLine(m)) return;
     const a = m.armed.getPtr(gen) orelse return;
     if (a.sent) return;
     const send = clusterHooks().tp_prompt orelse return;
@@ -9954,8 +9976,14 @@ pub fn snapshotStateAtChunk(m: *const Dsv41Model, st: *State, gen: u64) !void {
 }
 
 /// Under `tp` rank 0 alone asks; its step header carries the answer (`Want.encode`).
+/// A tensor rank takes a single Mac's prompt passes (encode-only chunks, the cold lead, the workers' read-ahead prompt)
+/// only on the pair's line (`Line`): without it each chunk runs whole through the decoder, and no worker reads ahead.
+fn tpPromptLine(m: *const Dsv41Model) bool {
+    return m.tp == null or m.pair_line;
+}
+
 fn canEncodeChunk(m: *const Dsv41Model, st: *const State, ids: []const u32, vision: ?VisionRows, rem_hint: ?usize) bool {
-    if (m.ced_split == null or m.pair != null) return false;
+    if (m.ced_split == null or m.pair != null or !tpPromptLine(m)) return false;
     if (st.verify != null or m.trace != null or vision != null or !cedEnabled()) return false;
     const min_chunk = m.cfg.sliding_window + m.ced_min_skip;
     if (ids.len < min_chunk) return false;
@@ -10011,7 +10039,7 @@ fn coldLead(m: *const Dsv41Model, st: *const State, ids: []const u32, images: bo
         if (st.n == 0 and a.first_outer != 0 and a.first_outer == ids.len and a.first.vision == images and std.mem.eql(u32, a.prompt[0..ids.len], ids))
             return if (a.first.rows == ids.len) 0 else a.first.rows;
     }
-    const whole = m.engrams.len == 0 or m.pair != null or m.streamed != null or m.trace != null or
+    const whole = m.engrams.len == 0 or m.pair != null or !tpPromptLine(m) or m.streamed != null or m.trace != null or
         m.ced_split == null or st.verify != null or !cedEnabled();
     const cold = if (whole) 0 else leadRows(ids.len, if (armedOf(m, st)) |a| a.covers(st.n, ids.len) else false);
     // chunk_plan.zig: with its Engram rows in the page cache the chunk has nothing to read behind a lead.
@@ -15279,10 +15307,42 @@ test "dsv41 pair: a host and a worker split at a valid cut give the unsplit mode
     try expectRowsClose("pair vs whole", got[1], got[0], t.cfg.vocab_size);
 }
 
+test "dsv41 tensor parallel: a rank off the pair's line runs no encode-only chunk and no cold lead; on it, as a single Mac" {
+    const ced = env.override(.MLX_SERVE_DSV41_CED, null);
+    defer ced.restore();
+    resetCedEnvForTest();
+    defer resetCedEnvForTest();
+    var tables = [_]EngramLayer{undefined};
+    var m: Dsv41Model = undefined;
+    m.dec_state = null;
+    m.pair = null;
+    m.trace = null;
+    m.streamed = null;
+    m.plan = false;
+    m.ced_split = 20;
+    m.ced_min_skip = CED_MIN_SKIP;
+    m.cfg.sliding_window = 128;
+    m.engrams = &tables;
+    const st: State = .{ .gpa = testing.allocator, .layers = &.{} };
+    const ids: [8192]u32 = @splat(0);
+    const Case = struct { tp: ?Shard, line: bool, on: bool };
+    for ([_]Case{
+        .{ .tp = null, .line = false, .on = true },
+        .{ .tp = .{ .rank = 0, .size = 2 }, .line = true, .on = true },
+        .{ .tp = .{ .rank = 0, .size = 2 }, .line = false, .on = false },
+    }) |c| {
+        m.tp = c.tp;
+        m.pair_line = c.line;
+        try testing.expectEqual(c.on, canEncodeChunk(&m, &st, &ids, null, ids.len));
+        try testing.expectEqual(if (c.on) leadRows(ids.len, false) else 0, coldLead(&m, &st, &ids, false));
+    }
+}
+
 test "dsv41 tensor parallel: read-ahead prompts are held per state gen; rank 0 sends one once before a step, a worker keys it by that gen" {
     const gpa = testing.allocator;
     var host: Dsv41Model = undefined;
     host.tp = .{ .rank = 0, .size = 2 };
+    host.pair_line = true;
     host.gpa = gpa;
     host.armed = .empty;
     host.state_gen = 3;
@@ -15315,6 +15375,11 @@ test "dsv41 tensor parallel: read-ahead prompts are held per state gen; rank 0 s
     for (&p, 0..) |*t, k| t.* = @intCast(5 + k);
     try armPrompt(&host, &p, null, false);
     try testing.expectEqual(@as(u32, 0), Link.sent);
+    // Off the pair's line rank 0 sends none.
+    host.pair_line = false;
+    try tpPrompt(&host, 3, .{});
+    try testing.expectEqual(@as(u32, 0), Link.sent);
+    host.pair_line = true;
     try tpPrompt(&host, 3, .{});
     try tpPrompt(&host, 3, .{});
     try testing.expectEqual(@as(u32, 1), Link.sent);
@@ -16247,14 +16312,30 @@ test "dsv41 tensor plan: the chunk plan uses bit six, with or without the split"
     }
 }
 
-test "dsv41 tensor plan: rank 0 takes the sum mode, and a tensor pair the sequence split and its prompt paths" {
+test "dsv41 tensor plan: rank 0 takes the sum mode, and a tensor pair with NAX the sequence split and its prompt paths" {
     const sum_env = env.override(.DSV41_TP_SUM, "f32");
     defer sum_env.restore();
+    const m5 = device.deviceFrom(.{ .arch = "applegpu_g17d", .os_ver = "26.2", .nax = true });
     const line: TpPlan = .{ .sum = .f32, .idx_split = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .plan = true, .seq_hide = true, .seq_ced = true, .tail_hide = true, .half_wide = true, .picks_hide = true, .tail_ride = true, .seq_sum_run = 2 };
-    try testing.expectEqual(line, try TpPlan.forLeader(true));
+    try testing.expectEqual(line, try TpPlan.forLeader(.of(2, m5)));
     try testing.expectEqual(line, try TpPlan.parse(line.word()));
-    // Elsewhere a group scores split index spans and runs none of the pair's paths.
-    try testing.expectEqual(TpPlan{ .sum = .f32, .idx_split = true }, try TpPlan.forLeader(false));
+    // A larger group scores split index spans and runs none of the pair's paths.
+    try testing.expectEqual(TpPlan{ .sum = .f32, .idx_split = true }, try TpPlan.forLeader(.of(4, m5)));
+}
+
+test "dsv41 tensor plan: a group without NAX sends the sum mode alone, and its ranks load without the pair's paths" {
+    const sum_env = env.override(.DSV41_TP_SUM, "f32");
+    defer sum_env.restore();
+    const m4 = device.deviceFrom(.{ .arch = "applegpu_g16d", .os_ver = "26.2" });
+    for ([_]usize{ 2, 4 }) |n| {
+        try testing.expectEqual(Line{}, Line.of(n, m4));
+        const plan = try TpPlan.forLeader(.of(n, m4));
+        try testing.expectEqual(TpPlan{ .sum = .f32 }, plan);
+        // The word main's load plan sent: the sum mode, no other bit.
+        try testing.expectEqual(@as(i32, @intFromEnum(TpSumMode.f32)), plan.word());
+    }
+    // A single Mac takes none either, NAX or not.
+    try testing.expectEqual(Line{}, Line.of(0, device.deviceFrom(.{ .arch = "applegpu_g17d", .os_ver = "26.2", .nax = true })));
 }
 
 test "dsv41 tensor plan: a rank loads with the plan's split" {

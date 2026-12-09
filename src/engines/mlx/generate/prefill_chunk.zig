@@ -981,7 +981,11 @@ test "boundedPrefillChunk: DeepSeek-V4.1 attends a window plus its index picks, 
     for ([_]usize{ 16384, 65536, 131_072, 1 << 20 }) |ctx| try testing.expectEqual(@as(usize, 2048), boundedPrefillChunk(2048, cfg.prefillScoreHeadDim(), 64, ctx, false, true, false));
 }
 
-test "modelChunkEnd: a DeepSeek-V4.1 pair stops a wide chunk before a tail that runs alone" {
+test "modelChunkEnd: a DeepSeek-V4.1 pair with NAX stops a wide chunk before a tail that runs alone" {
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .nax = true };
     var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .hidden_size = 5120 };
     cfg.dist_shard = .{ .rank = 0, .size = 2 };
     const Case = struct { prefix: usize, ends: []const usize };
@@ -1008,6 +1012,10 @@ test "modelChunkEnd: a DeepSeek-V4.1 pair stops a wide chunk before a tail that 
     try testing.expectEqual(@as(usize, 9192), modelChunkEnd(&cfg, 8192, 9192, 8192, nextChunkEnd(8192, 9192, 8192, false, 0, 0, false, false)));
     // One Mac: neither.
     cfg.dist_shard = null;
+    try walk(&cfg, .{ .prefix = 32768 + 8192 + 1000, .ends = &.{ 32768, 41960 } });
+    // A pair without NAX ends its chunks where a single Mac does.
+    cfg.dist_shard = .{ .rank = 0, .size = 2 };
+    device.device_override = .{ .nax = false };
     try walk(&cfg, .{ .prefix = 32768 + 8192 + 1000, .ends = &.{ 32768, 41960 } });
 }
 
