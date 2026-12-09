@@ -105,6 +105,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--cache-transfer-key-file PATH` | off | Opt-in peer KV-cache transfer from any IP via `Authorization: Bearer <key>` ([api.md](api.md#kv-cache-transfer)). Same file rules as `--ablation-key-file` (owner, mode 0600, at least 32 bytes), must differ from `--api-key`, never loopback-exempt |
 | `--shutdown-persist-secs N` | `45` | On SIGTERM, finish writing the SSD-tier slices not yet on disk for at most N seconds, then exit; 0 disables. Under launchd, set `ExitTimeOut` above it |
 | `--metrics` | off | Prometheus `/metrics` + live dashboard panel on `/` |
+| `--strict-model-ids` | off | A `model` this server does not serve is a 404 `model_not_found` (Anthropic `not_found_error` on `/v1/messages`, Ollama `{"error"}` on `/api/`) instead of the default model's answer; an omitted `model`, `"mlx-serve"` and Model Settings aliases still mean the default |
 | `--api-key KEY` | none | Require a key for non-localhost requests (localhost stays open) |
 | `--lan-share <all\|id,...>` | off | Share the listed models (or all) with your local network over Bonjour — only inference is exposed, model management stays host-local |
 | `--lan-discover` | off | Discover models other Macs share: they appear in `/v1/models` as `model@peer` and requests proxy to that Mac |
