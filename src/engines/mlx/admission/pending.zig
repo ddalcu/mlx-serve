@@ -9,7 +9,8 @@ const testing = std.testing;
 const holdsForMemory = @import("../batching/verdict.zig").holdsForMemory;
 const admissionFits = @import("../batching/verdict.zig").admissionFits;
 const liveDecodingCount = @import("../batching/verdict.zig").liveDecodingCount;
-const HotPrefixCache = @import("../cache/prefix_cache.zig").HotPrefixCache;
+const prefix_cache_mod = @import("../cache/prefix_cache.zig");
+const HotPrefixCache = prefix_cache_mod.HotPrefixCache;
 const model_mod = @import("../../../sdk/config/model.zig");
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
@@ -41,14 +42,38 @@ pub const HoldProbe = struct {
     }
 };
 
-/// With company and no room, evict LRU entries from the requesting model's hot cache (never a checked-out one,
-/// never the last restored one) and decide on the memory actually freed, never on credit.
-pub fn holdsAfterEviction(cache: ?*HotPrefixCache, prompt: []const u32, probe: *HoldProbe) bool {
+fn pinnedMatchLastUsed(hc: *const HotPrefixCache, prompt_tokens: []const u32) ?u64 {
+    var best_bytes: u64 = 0;
+    var best_used: ?u64 = null;
+    for (hc.entries.items) |*e| {
+        if (e.checked_out_by != null) continue;
+        const max_shared = @min(e.tokens.len, prompt_tokens.len);
+        var shared: usize = 0;
+        while (shared < max_shared and e.tokens[shared] == prompt_tokens[shared]) shared += 1;
+        if (shared < prefix_cache_mod.MIN_CANCELLED_COMMIT_TOKENS) continue;
+        if (best_used == null or e.kv_bytes > best_bytes) {
+            best_bytes = e.kv_bytes;
+            best_used = e.last_used;
+        }
+    }
+    return best_used;
+}
+
+/// With company and no room, evict LRU entries from the requesting model's hot cache (protecting the warm match
+/// `reclaimableBytesFor` pins, never a stale `last_restored_used` from an earlier request) and decide on the memory
+/// actually freed, never on credit.
+pub fn holdsAfterEviction(cache: ?*HotPrefixCache, prompt: []const u32, probe: *HoldProbe, evicted: *bool) bool {
+    evicted.* = false;
     const has_company = probe.live > 0 or probe.sch.gen_reserve_bytes > 0;
     if (!holdsForMemory(probe.fitsWithCredit(0), has_company)) return false;
     const hc = cache orelse return true;
     if (!probe.fitsWithCredit(hc.reclaimableBytesFor(prompt))) return true;
-    _ = hc.evictLruToAdmit(prompt.len, probe, HoldProbe.fitsNow, true);
+    const saved_restored = hc.last_restored_used;
+    defer hc.last_restored_used = saved_restored;
+    const pinned_used = pinnedMatchLastUsed(hc, prompt);
+    hc.last_restored_used = pinned_used;
+    const report = hc.evictLruToAdmit(prompt.len, probe, HoldProbe.fitsNow, pinned_used != null);
+    evicted.* = report.entries > 0;
     return !probe.fitsWithCredit(0);
 }
 
@@ -68,7 +93,10 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
         .numbers_fn = numbers_fn,
         .live = live,
     };
-    if (!holdsAfterEviction(slot.model.prefix_cache, slot.full_prompt, &probe)) {
+    var evicted = false;
+    const held = holdsAfterEviction(slot.model.prefix_cache, slot.full_prompt, &probe, &evicted);
+    if (evicted) scheduler_mod.publishHotCacheResidency(sch);
+    if (!held) {
         if (slot.memory_promised == 0) {
             slot.memory_promised = probe.last_need;
             sch.promise_ledger.admit(probe.last_need, probe.last_active);
@@ -271,7 +299,11 @@ test "holdsAfterEviction: evicts reclaimable hot cache to admit beside live requ
     const cfg: model_mod.ModelConfig = .{};
     var probe: HoldProbe = .{ .sch = &sch, .slot = &slot, .cfg = &cfg, .numbers_fn = &Fake.numbers, .live = 1 };
 
-    try testing.expect(!holdsAfterEviction(&hc, slot.full_prompt, &probe));
+    // Stale `last_restored_used` from an earlier finished request must not block eviction.
+    hc.last_restored_used = hc.entries.items[0].last_used;
+    var evicted = false;
+    try testing.expect(!holdsAfterEviction(&hc, slot.full_prompt, &probe, &evicted));
+    try testing.expect(evicted);
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
     // With an empty cache and no reclaimable bytes, a tight request still holds.
     Fake.avail = 0;
@@ -281,5 +313,6 @@ test "holdsAfterEviction: evicts reclaimable hot cache to admit beside live requ
         }
     };
     probe.numbers_fn = &Tight.numbers;
-    try testing.expect(holdsAfterEviction(&hc, slot.full_prompt, &probe));
+    try testing.expect(holdsAfterEviction(&hc, slot.full_prompt, &probe, &evicted));
+    try testing.expect(!evicted);
 }

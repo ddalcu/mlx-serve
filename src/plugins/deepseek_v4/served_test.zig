@@ -1400,7 +1400,6 @@ test "deepseek_v41 served: under the group backoff, priced-out drafts teach the 
     var g: GroupN(2) = undefined;
     try g.open(try fixture.v41DsparkFiles(arena.allocator(), 7), &.{ &.{ 3, 17, 42, 9, 7, 25, 1, 60 }, &.{ 5, 8, 13, 21, 34, 55, 89, 4, 6 } });
     defer g.close();
-    g.p.xfm.dspark_group_drafting = .{ .gain = 10, .wall = 10 };
     for (&g.gens) |*gen| {
         gen.dspark_pol.?.calib.seen = @splat(1e6);
         gen.dspark_pol.?.calib.hit = @splat(0);
@@ -1432,7 +1431,6 @@ test "deepseek_v41 served: a group slot whose drafts are priced out with rows to
     try g.open(try fixture.v41DsparkFiles(arena.allocator(), 7), &.{ &.{ 3, 17, 42, 9, 7, 25, 1, 60 }, &.{ 5, 8, 13, 21, 34, 55, 89, 4, 6 } });
     defer g.close();
     for (&g.gens) |*gen| {
-        gen.dspark_pol.?.drafting = .{ .gain = 10, .wall = 10 };
         gen.dspark_pol.?.calib.seen = @splat(1e6);
         gen.dspark_pol.?.calib.hit = @splat(0);
     }

@@ -116,7 +116,7 @@ pub const Drafting = struct {
     /// A drafted round: `gain` = the ms of plain rounds its tokens would have cost, `took` = what it took. A stall (a
     /// kernel's first compile, a foreign GPU job) is not what a round costs, as for `PlainCost`.
     pub fn record(self: *Drafting, gain: f32, took: f32) void {
-        const wall = @min(took, STALL * if (self.wall > 0) self.wall else gain);
+        const wall = @min(took, STALL * if (self.wall > 0) self.wall else if (gain > 0) gain else PRIOR_PLAIN_MS);
         if (self.wall <= 0) {
             self.gain = gain;
             self.wall = wall;
@@ -698,5 +698,21 @@ test "dspark group backoff: one decision for every eligible slot, counted in eac
     GroupBackoff.group.choose(&group, &ptrs, &[_]bool{ false, true, false, false }, &stage);
     try testing.expectEqual([4]bool{ false, true, false, false }, stage);
     try testing.expectEqual(@as(u32, 2), group.owed);
+}
+
+test "dspark group backoff: cold start keeping zero drafts on round 0 backs off immediately" {
+    var d: Drafting = .{};
+    d.record(0, 8);
+    try testing.expectApproxEqAbs(@as(f32, 8), d.wall, 1e-4);
+    try testing.expectEqual(@as(u32, 1), d.owed);
+    try testing.expectEqual(@as(u32, 2), d.period);
+
+    var group: Drafting = .{};
+    var own: [2]Drafting = @splat(.{});
+    const ptrs = [_]?*Drafting{ &own[0], &own[1] };
+    const stage = [_]bool{ true, true };
+    GroupBackoff.group.record(&group, &ptrs, &stage, &stage, &.{ 0, 0 }, &.{ 0, 0 }, 10, 4, 8);
+    try testing.expectApproxEqAbs(@as(f32, 8), group.wall, 1e-4);
+    try testing.expectEqual(@as(u32, 1), group.owed);
 }
 
