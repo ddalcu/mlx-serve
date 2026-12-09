@@ -643,11 +643,33 @@ pub fn recvOp(link: *const Link) !Msg {
     return recvMsg(link, 1 - link.rank);
 }
 
-/// `x` sent and complete before this returns.
-pub fn sendNow(link: *const Link, x: mlx.mlx_array, dst: u32) !void {
+/// Counts a blocking JACCL send or receive on the inference thread so `watchWorker` unblocks
+/// and exits promptly if a 2-Mac pipeline/rows peer dies while rank 0 is blocked in `MeshGroup`.
+const LinkWait = struct {
+    fn enter() LinkWait {
+        _ = cluster().recvs.fetchAdd(1, .acq_rel);
+        return .{};
+    }
+    fn exit(_: LinkWait) void {
+        _ = cluster().recvs.fetchSub(1, .acq_rel);
+    }
+    fn anyActive() bool {
+        return cluster().recvs.load(.acquire) > 0;
+    }
+};
+
+/// Evaluates a blocking JACCL send under `LinkWait` accounting.
+fn sendBlocking(link: *const Link, x: mlx.mlx_array, dst: u32) !void {
+    const wait = LinkWait.enter();
+    defer wait.exit();
     const r = try link.send(x, dst);
     defer _ = mlx.mlx_array_free(r);
     try evalOne(r);
+}
+
+/// `x` sent and complete before this returns.
+pub fn sendNow(link: *const Link, x: mlx.mlx_array, dst: u32) !void {
+    return sendBlocking(link, x, dst);
 }
 
 pub fn recvNow(link: *const Link, shape: []const c_int, dtype: mlx.mlx_dtype, src: u32) !mlx.mlx_array {
@@ -662,9 +684,7 @@ fn sendMsg(link: *const Link, m: Msg, dst: u32) !void {
     const shape = [_]c_int{8};
     const a = mlx.mlx_array_new_data(&m, &shape, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
-    const r = try link.send(a, dst);
-    defer _ = mlx.mlx_array_free(r);
-    try evalOne(r);
+    return sendBlocking(link, a, dst);
 }
 
 fn recvMsg(link: *const Link, src: u32) !Msg {
@@ -684,15 +704,13 @@ fn sendRingMsg(link: *const Link, m: Msg, dst: u32) !void {
     const shape = [_]c_int{8};
     const a = mlx.mlx_array_new_data(&m, &shape, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
-    const r = try link.send(a, dst);
-    defer _ = mlx.mlx_array_free(r);
-    try evalOne(r);
+    return sendBlocking(link, a, dst);
 }
 
 /// In-band ring control message from `src` during an active pipelined prefill session; no TCP bell.
 fn recvRingMsg(link: *const Link, src: u32) !Msg {
-    _ = cluster().recvs.fetchAdd(1, .acq_rel);
-    defer _ = cluster().recvs.fetchSub(1, .acq_rel);
+    const wait = LinkWait.enter();
+    defer wait.exit();
     const r = try link.recv(&.{8}, .int32, src);
     defer _ = mlx.mlx_array_free(r);
     try evalOne(r);
@@ -920,8 +938,11 @@ pub fn splitProfileFor(config: *const model_mod.ModelConfig, layer_weights_buf: 
     const attn_params = 2.0 * h * q_dim + 2.0 * h * kv_dim;
     const dense_inter: f64 = if (config.intermediate_size > 0) @floatFromInt(config.intermediate_size) else 4.0 * h;
     const is_moe = config.num_experts > 0 and config.moe_intermediate_size > 0;
+    // Outside `ModelTable.dist` MoE plugins (`abi.Shell`) expose top-k and `moe_intermediate_size`
+    // without total `num_experts`, so total per-layer weight memory is unknown.
+    const moe_unknown_experts = config.num_experts == 0 and (config.moe_intermediate_size > 0 or config.num_experts_per_tok > 0);
     const shared_inter: f64 = @floatFromInt(config.shared_expert_intermediate_size);
-    const active_ffn: f64 = if (is_moe) blk: {
+    const active_ffn: f64 = if (is_moe or (moe_unknown_experts and config.moe_intermediate_size > 0)) blk: {
         const top_k: f64 = @floatFromInt(@max(config.num_experts_per_tok, 1));
         const moe_inter: f64 = @floatFromInt(config.moe_intermediate_size);
         break :blk 3.0 * h * (top_k * moe_inter + shared_inter);
@@ -940,9 +961,9 @@ pub fn splitProfileFor(config: *const model_mod.ModelConfig, layer_weights_buf: 
     const bits: f64 = if (config.quant_bits > 0) @floatFromInt(config.quant_bits) else 16.0;
     const bytes_per_param: f64 = if (config.quant_bits > 0 and config.quant_bits < 16) (bits / 8.0) * 1.12 else bits / 8.0;
     const mib_div: f64 = 1024.0 * 1024.0;
-    const layer_mem_mib = (total_layer_params * bytes_per_param) / mib_div;
+    const layer_mem_mib = if (moe_unknown_experts) 0.0 else (total_layer_params * bytes_per_param) / mib_div;
     const embed_head_mult: f64 = if (config.tie_word_embeddings) 1.0 else 2.0;
-    const rank0_mem_overhead_mib = (embed_head_mult * head_params * bytes_per_param) / mib_div;
+    const rank0_mem_overhead_mib = if (moe_unknown_experts) 0.0 else (embed_head_mult * head_params * bytes_per_param) / mib_div;
 
     var weights: []const f64 = &.{};
     const has_non_uniform = config.has_sliding_window or config.full_attention_interval > 1 or (is_moe and config.first_k_dense_replace > 0);
@@ -956,7 +977,9 @@ pub fn splitProfileFor(config: *const model_mod.ModelConfig, layer_weights_buf: 
             const li: u32 = @intCast(i);
             var w: f64 = 1.0;
             if (config.has_sliding_window) {
-                if (config.isGlobalLayer(li)) w *= 1.35;
+                if ((config.has_explicit_layer_types and li < 128) or config.sliding_window_pattern > 0) {
+                    if (config.isGlobalLayer(li)) w *= 1.35;
+                }
             } else if (config.full_attention_interval > 1 and (li + 1) % config.full_attention_interval == 0) {
                 w *= 1.25;
             }
@@ -972,6 +995,25 @@ pub fn splitProfileFor(config: *const model_mod.ModelConfig, layer_weights_buf: 
         .layer_mem_mib = layer_mem_mib,
         .rank0_mem_overhead_mib = rank0_mem_overhead_mib,
     };
+}
+
+/// Whether every host in `avail` is within 10% of the smallest host's memory (overflow-safe `u128`).
+fn hostsMemoryBalanced(avail: []const u64) bool {
+    var min_a: u64 = std.math.maxInt(u64);
+    var max_a: u64 = 0;
+    for (avail) |a| {
+        min_a = @min(min_a, a);
+        max_a = @max(max_a, a);
+    }
+    return max_a == 0 or @as(u128, max_a) * 10 <= @as(u128, min_a) * 11;
+}
+
+/// Upper bound on units a rank may own under unknown layer memory on skewed hosts.
+fn memoryShareCap(total_units: u32, rank_avail: u64, sum_avail: f64) u32 {
+    if (sum_avail <= 0) return total_units;
+    const share = @as(f64, @floatFromInt(total_units)) * (@as(f64, @floatFromInt(rank_avail)) / sum_avail);
+    const cap: u32 = @intFromFloat(@ceil(share));
+    return @min(@max(@as(u32, 1), cap), total_units);
 }
 
 /// Computes per-rank maximum group counts that fit each host's memory headroom while guaranteeing `sum >= total_groups`.
@@ -1005,7 +1047,11 @@ fn computeGroupCaps(
         }
         var eff_avail: [max_ranks]u64 = @splat(0);
         for (start_r..size) |r| {
-            const oh: u64 = if (r == 0) @intFromFloat(@max(profile.rank0_mem_overhead_mib, 0.0)) else 0;
+            const oh: u64 = if (r == 0) blk: {
+                const v = @max(profile.rank0_mem_overhead_mib, 0.0);
+                if (v >= @as(f64, @floatFromInt(avail[r]))) break :blk avail[r];
+                break :blk @intFromFloat(v);
+            } else 0;
             eff_avail[r] = @max(avail[r] -| oh, 1);
         }
         allocateUnits(rem_groups, eff_avail[start_r..size], caps[start_r..size]);
@@ -1013,23 +1059,15 @@ fn computeGroupCaps(
     }
 
     // Unknown layer memory: allow unconstrained compute balancing on equal-memory hosts, and cap skewed hosts by memory share.
-    var min_a: u64 = std.math.maxInt(u64);
-    var max_a: u64 = 0;
-    var sum_a: f64 = 0;
-    for (avail[start_r..size]) |a| {
-        min_a = @min(min_a, a);
-        max_a = @max(max_a, a);
-        sum_a += @floatFromInt(a);
-    }
-    if (sum_a == 0 or max_a * 10 <= min_a * 11) {
+    if (hostsMemoryBalanced(avail[start_r..size])) {
         for (start_r..size) |r| caps[r] = rem_groups;
         return;
     }
+    var sum_a: f64 = 0;
+    for (avail[start_r..size]) |a| sum_a += @floatFromInt(a);
     var sum_caps: u32 = 0;
     for (start_r..size) |r| {
-        const share = @as(f64, @floatFromInt(rem_groups)) * (@as(f64, @floatFromInt(avail[r])) / sum_a);
-        const cap: u32 = @intFromFloat(@ceil(share));
-        caps[r] = @min(@max(@as(u32, 1), cap), rem_groups);
+        caps[r] = memoryShareCap(rem_groups, avail[r], sum_a);
         sum_caps +|= caps[r];
     }
     if (sum_caps < rem_groups) {
@@ -1049,7 +1087,9 @@ pub fn chooseBalancedSplits(
     out: *[max_ranks]LayerSpan,
 ) ![]const LayerSpan {
     if (avail.len < 2 or avail.len > max_ranks) return error.InvalidArgs;
-    if (profile.rank0_overhead < 0 or std.math.isNan(profile.rank0_overhead)) return error.InvalidArgs;
+    if (profile.rank0_overhead < 0 or std.math.isNan(profile.rank0_overhead) or std.math.isInf(profile.rank0_overhead)) return error.InvalidArgs;
+    if (profile.layer_mem_mib < 0 or std.math.isNan(profile.layer_mem_mib) or std.math.isInf(profile.layer_mem_mib)) return error.InvalidArgs;
+    if (profile.rank0_mem_overhead_mib < 0 or std.math.isNan(profile.rank0_mem_overhead_mib) or std.math.isInf(profile.rank0_mem_overhead_mib)) return error.InvalidArgs;
     if (profile.layer_weights.len > 0) {
         if (profile.layer_weights.len != layers) return error.InvalidArgs;
         for (profile.layer_weights) |w| if (w <= 0 or std.math.isNan(w) or std.math.isInf(w)) return error.InvalidArgs;
@@ -1175,6 +1215,11 @@ fn pluginAdvisorySplits(
     var raw: [max_ranks]abi.LayerSpan = undefined;
     const got = dist.plan(&binding.parsed, size, &raw, size);
     if (got != size) return null;
+    const skewed_unknown = profile.layer_mem_mib <= 0 and !hostsMemoryBalanced(avail);
+    var sum_a: f64 = 0;
+    if (skewed_unknown) for (avail) |a| {
+        sum_a += @floatFromInt(a);
+    };
     var cur: u32 = 0;
     for (0..size) |r| {
         if (raw[r].count == 0 or raw[r].first != cur) return null;
@@ -1184,6 +1229,8 @@ fn pluginAdvisorySplits(
         if (profile.layer_mem_mib > 0) {
             const need = @as(f64, @floatFromInt(raw[r].count)) * profile.layer_mem_mib + (if (r == 0) profile.rank0_mem_overhead_mib else 0.0);
             if (need > @as(f64, @floatFromInt(avail[r])) * 0.90) return null;
+        } else if (skewed_unknown) {
+            if (raw[r].count > memoryShareCap(layers, avail[r], sum_a)) return null;
         }
         out[r] = .{ .start = cur, .end = end, .total = layers };
         cur = end;
@@ -1471,7 +1518,7 @@ fn pipeHostSubmit(
     return_hidden: bool,
 ) !void {
     if (shape[0] <= 0 or shape[1] <= 0 or shape[2] <= 0) return error.DistBadMessage;
-    if (offset != 0 and offset != peer_pos.*) {
+    if ((session.started or offset != 0) and offset != peer_pos.*) {
         log.err("[dist] pipelined forward at {d} but the worker holds {d} tokens: its caches cannot follow this reuse\n", .{ offset, peer_pos.* });
         return error.DistPeerDiverged;
     }
@@ -1574,10 +1621,9 @@ pub fn validatePipeChunk(
     const end_offset = std.math.add(usize, offset, rows) catch return error.DistBadMessage;
     if (end_offset > limits.max_context) return error.DistBadMessage;
     const elem_bytes = pipeDtypeBytes(dtype);
-    const elems_br = std.math.mul(u64, @as(u64, @intCast(batch)), rows) catch return error.DistBadMessage;
-    const elems = std.math.mul(u64, elems_br, @as(u64, @intCast(hidden))) catch return error.DistBadMessage;
+    const elems = std.math.mul(u64, rows, @as(u64, @intCast(hidden))) catch return error.DistBadMessage;
     const total_bytes = std.math.mul(u64, elems, elem_bytes) catch return error.DistBadMessage;
-    if (total_bytes == 0 or total_bytes > limits.max_bytes) return error.DistBadMessage;
+    if (total_bytes > limits.max_bytes) return error.DistBadMessage;
     return rows;
 }
 
@@ -1666,8 +1712,8 @@ fn evalWorkerChunk(out: mlx.mlx_array, cache: *const KVCache, ssm_entries: ?[]co
 /// deadlocks until Metal's watchdog kills it. Done here, the receive also pairs with the
 /// peer's send even when nobody reads it (a warmup that drops its output).
 fn queuedRecv(link: *const Link, shape: []const c_int, dtype: mlx.mlx_dtype, src: u32) !mlx.mlx_array {
-    _ = cluster().recvs.fetchAdd(1, .acq_rel);
-    defer _ = cluster().recvs.fetchSub(1, .acq_rel);
+    const wait = LinkWait.enter();
+    defer wait.exit();
     const r = try link.recv(shape, dtype, src);
     errdefer _ = mlx.mlx_array_free(r);
     try evalOne(r);
@@ -2839,7 +2885,7 @@ fn watchWorker(link: *const Link) void {
     log.warn("[dist] worker rank {d} left; this server restarts to form the group again\n", .{lost});
     // A receive from the worker, in progress or started later, never returns, and the inference thread with it: its
     // requests end by name and the process exits for the app (or a supervisor) to pair again.
-    if (exitWaitsForRecv(link.size, if (cluster().group) |g| g.mode else .pipeline)) while (cluster().recvs.load(.acquire) == 0) crt.sleepMs(100);
+    if (exitWaitsForRecv(link.size, if (cluster().group) |g| g.mode else .pipeline)) while (!LinkWait.anyActive()) crt.sleepMs(100);
     log.err("[dist] a step waits on worker rank {d}, which left; its requests end and this server exits\n", .{lost});
     if (@import("../../../host/http/server.zig").launch().global_scheduler) |sch| @import("../scheduler.zig").failInFlight(sch, "DistWorkerLeft");
     crt.sleepMs(2000);
@@ -5773,10 +5819,185 @@ test "dist N-rank: chooseBalancedSplits balances rank-0 overhead, unequal layer 
         try std.testing.expectEqual(@as(u32, 32), tight[1].end);
     }
 
-    // 7. Rejects invalid layer_weights or negative/NaN rank0_overhead.
+    // 7. Rejects invalid profile floats and layer_weights without panicking.
     try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(8, 0, &.{ 100, 100 }, null, .{ .rank0_overhead = -1.0 }, &buf));
+    try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(8, 0, &.{ 100, 100 }, null, .{ .rank0_overhead = std.math.inf(f64) }, &buf));
+    try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(8, 0, &.{ 100, 100 }, null, .{ .layer_mem_mib = -1.0 }, &buf));
+    try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(8, 0, &.{ 100, 100 }, null, .{ .layer_mem_mib = std.math.inf(f64) }, &buf));
+    try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(8, 0, &.{ 100, 100 }, null, .{ .rank0_mem_overhead_mib = std.math.inf(f64) }, &buf));
+    try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(8, 0, &.{ 100, 100 }, null, .{ .rank0_mem_overhead_mib = std.math.nan(f64) }, &buf));
     try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(8, 0, &.{ 100, 100 }, null, .{ .layer_weights = &.{ 1.0, 1.0 } }, &buf));
     try std.testing.expectError(error.InvalidArgs, chooseBalancedSplits(2, 0, &.{ 100, 100 }, null, .{ .layer_weights = &.{ 1.0, 0.0 } }, &buf));
+
+    // 8. Huge finite rank0_mem_overhead_mib (>= 2^64) and huge avail values (> maxInt(u64)/11) never panic.
+    {
+        const spans = try chooseBalancedSplits(16, 0, &.{ 10_000, 10_000 }, null, .{
+            .rank0_overhead = 1.0,
+            .layer_mem_mib = 5_000.0,
+            .rank0_mem_overhead_mib = 1.0e30,
+        }, &buf);
+        try std.testing.expectEqual(@as(u32, 16), spans[1].end);
+
+        const huge_spans = try chooseBalancedSplits(16, 0, &.{ std.math.maxInt(u64), std.math.maxInt(u64) / 2 }, null, .{
+            .rank0_overhead = 1.0,
+            .layer_mem_mib = 0,
+        }, &buf);
+        try std.testing.expectEqual(@as(u32, 16), huge_spans[1].end);
+    }
+
+    // 9. Sliding-window config with sliding_window_pattern == 0 does not divide by zero in splitProfileFor.
+    {
+        var wbuf: [max_balanced_layers]f64 = undefined;
+        const sw_cfg: model_mod.ModelConfig = .{
+            .num_hidden_layers = 8,
+            .hidden_size = 1024,
+            .vocab_size = 32000,
+            .has_sliding_window = true,
+            .has_explicit_layer_types = false,
+            .sliding_window_pattern = 0,
+        };
+        const prof = splitProfileFor(&sw_cfg, &wbuf);
+        try std.testing.expect(prof.rank0_overhead >= 0.5);
+    }
+
+    // 10. Outside ModelTable.dist MoE plugin via plugin_config.modelConfig() (num_experts == 0) caps skewed hosts
+    //     by memory share instead of underestimating layer memory, and rejects an OOM-inducing DistHooks.plan advisory.
+    {
+        const MoeAdv = struct {
+            fn planFn(_: *const abi.Parsed, hosts: u32, out: [*]abi.LayerSpan, cap: u32) callconv(.c) u32 {
+                if (hosts != 4 or cap < 4) return 0;
+                out[0] = .{ .first = 0, .count = 15 };
+                out[1] = .{ .first = 15, .count = 16 };
+                out[2] = .{ .first = 31, .count = 16 };
+                out[3] = .{ .first = 47, .count = 17 };
+                return 4;
+            }
+            fn serveFn(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+                return .ok;
+            }
+            const hooks: abi.DistHooks = .{ .plan = &planFn, .serve = &serveFn };
+            const cache: abi.CacheHooks = .{};
+            const weights: abi.WeightHooks = .{};
+            const table: abi.ModelTable = .{
+                .name = .of("outside_moe"),
+                .claims = undefined,
+                .parse = undefined,
+                .free_parsed = undefined,
+                .bill = undefined,
+                .load = undefined,
+                .unload = undefined,
+                .forward = undefined,
+                .cache = &cache,
+                .dist = &hooks,
+                .weights = &weights,
+            };
+        };
+        var parsed: abi.Parsed = .{};
+        parsed.shell.model_type = .of("outside_moe");
+        parsed.shell.num_hidden_layers = 64;
+        parsed.shell.hidden_size = 7168;
+        parsed.shell.intermediate_size = 0;
+        parsed.shell.moe_intermediate_size = 2048;
+        parsed.shell.num_experts_per_tok = 8;
+        parsed.shell.vocab_size = 129280;
+        parsed.shell.quant = .{ .bits = 4, .group_size = 64, .mode = .affine };
+        var binding: plugin_config.Binding = .{ .table = &MoeAdv.table, .parsed = parsed };
+        var cfg = plugin_config.modelConfig(&parsed);
+        cfg.plugin = &binding;
+
+        var wbuf: [max_balanced_layers]f64 = undefined;
+        const prof = splitProfileFor(&cfg, &wbuf);
+        try std.testing.expectEqual(@as(f64, 0.0), prof.layer_mem_mib);
+        try std.testing.expect(prof.rank0_overhead >= 0.5);
+
+        const avail = [_]u64{ 512_000, 256_000, 256_000, 96_000 };
+        const spans = try chooseSplitsForConfig(&cfg, &avail, null, &buf);
+        try std.testing.expectEqual(@as(usize, 4), spans.len);
+        // Advisory assigning 17 layers to 96 GiB rank 3 is rejected; memory-share cap keeps rank 3 <= 6 layers.
+        try std.testing.expect(spans[3].len() <= 6);
+        try std.testing.expectEqual(@as(u32, 64), spans[3].end);
+    }
+}
+
+test "dist N-rank pipeline: pipeHostSubmit rejects mid-session offset 0 without poisoning workers and LinkWait unblocks watchWorker" {
+    // 1. Mid-session offset == 0 is refused before wire send, and OP_PIPE_ABORT still recovers all ranks cleanly.
+    {
+        var ring: MockPipeRing = .{ .size = 4 };
+        var workers: [max_ranks]MockWorkerState = undefined;
+        var threads: [max_ranks]std.Thread = undefined;
+        for (1..4) |r| {
+            workers[r] = .{ .ring = &ring, .rank = @intCast(r) };
+            threads[r] = try std.Thread.spawn(.{}, MockWorkerState.run, .{&workers[r]});
+        }
+        const host = ring.endpoint(0);
+
+        var session: PipeSession = .{};
+        var peer_pos: usize = 0;
+        var exchanges: u64 = 0;
+        var p0: MockPipePayload = .{ .rows = 4, .hidden = 64, .dtype = .bfloat16, .acc = 0x1111 };
+        try pipeHostSubmit(&session, &peer_pos, &exchanges, 4, host, &p0, .{ 1, 4, 64 }, .bfloat16, 0, false);
+
+        var p_bad: MockPipePayload = .{ .rows = 2, .hidden = 64, .dtype = .bfloat16, .acc = 0x2222 };
+        try std.testing.expectError(
+            error.DistPeerDiverged,
+            pipeHostSubmit(&session, &peer_pos, &exchanges, 4, host, &p_bad, .{ 1, 2, 64 }, .bfloat16, 0, false),
+        );
+        try std.testing.expectEqual(@as(usize, 4), peer_pos);
+        try std.testing.expectEqual(@as(u64, 1), exchanges);
+
+        try pipeHostClose(&session, &peer_pos, 4, OP_PIPE_ABORT, host);
+        try std.testing.expectEqual(@as(usize, 0), peer_pos);
+        for (1..4) |k| try host.sendControl(.{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, @intCast(k));
+        for (1..4) |r| {
+            threads[r].join();
+            try std.testing.expect(workers[r].err == null);
+            try std.testing.expectEqual(@as(u32, 1), workers[r].drop_count.load(.acquire));
+        }
+    }
+
+    // 2. Rejected OP_PIPE_ACK (wrong opcode or mismatched close op) fails pipeHostClose cleanly.
+    {
+        const BadAckTransport = struct {
+            ack: Msg,
+            fn sendRing(_: @This(), _: Msg, _: u32) !void {}
+            fn recvRing(self: @This(), _: u32) !Msg {
+                return self.ack;
+            }
+        };
+        var session: PipeSession = .{ .started = true };
+        var peer_pos: usize = 8;
+        try std.testing.expectError(
+            error.DistBadMessage,
+            pipeHostClose(&session, &peer_pos, 4, OP_PIPE_END, BadAckTransport{ .ack = .{ OP_PIPE_ACK, OP_PIPE_ABORT, 0, 0, 0, 0, 0, 0 } }),
+        );
+        try std.testing.expectError(
+            error.DistBadMessage,
+            pipeHostClose(&session, &peer_pos, 4, OP_PIPE_ABORT, BadAckTransport{ .ack = .{ OP_STOP, OP_PIPE_ABORT, 0, 0, 0, 0, 0, 0 } }),
+        );
+    }
+
+    // 3. LinkWait (used by sendBlocking/sendNow/sendRingMsg/recvRingMsg/queuedRecv) unblocks a 2-Mac pipeline watcher.
+    {
+        try std.testing.expect(exitWaitsForRecv(2, .pipeline));
+        try std.testing.expect(!LinkWait.anyActive());
+        var unblocked = std.atomic.Value(bool).init(false);
+        const Watcher = struct {
+            fn run(flag: *std.atomic.Value(bool)) void {
+                while (exitWaitsForRecv(2, .pipeline) and !LinkWait.anyActive()) crt.sleepMs(1);
+                flag.store(true, .release);
+            }
+        };
+        const th = try std.Thread.spawn(.{}, Watcher.run, .{&unblocked});
+        crt.sleepMs(5);
+        try std.testing.expect(!unblocked.load(.acquire));
+        {
+            const wait = LinkWait.enter();
+            defer wait.exit();
+            th.join();
+        }
+        try std.testing.expect(unblocked.load(.acquire));
+        try std.testing.expect(!LinkWait.anyActive());
+    }
 }
 
 test "dist N-rank pipeline: pipeWorkerLoop rejects oversized rows, context overrun, byte overflow, and bad hidden before recvPayload" {

@@ -80,26 +80,15 @@ pub fn pipelinePrefillEligible(has_pipe_peer: bool, prompt_logprobs: bool, mtp_a
     return has_pipe_peer and !prompt_logprobs and !mtp_active and loop_end > 0;
 }
 
-/// Closes an active pipelined prefill session after `raw_logits` has been produced, releasing `raw_logits`
-/// (and `captured_hidden` if present) if `endPrefillPipeline` fails (e.g. rejected `OP_PIPE_ACK`).
-fn finishPipelinePrefill(
-    raw_logits: *mlx.mlx_array,
-    captured_hidden: *mlx.mlx_array,
-    has_captured_hidden: *bool,
-    closer: anytype,
-) !void {
-    closer.endPrefillPipeline() catch |err| {
-        if (raw_logits.ctx != null) {
-            _ = mlx.mlx_array_free(raw_logits.*);
-            raw_logits.* = .{ .ctx = null };
-        }
-        if (has_captured_hidden.* and captured_hidden.ctx != null) {
-            _ = mlx.mlx_array_free(captured_hidden.*);
-            captured_hidden.* = .{ .ctx = null };
-            has_captured_hidden.* = false;
-        }
-        return err;
-    };
+/// Enforces v1 pipeline scope exclusions at one chokepoint: single-slot only, no prefix-cache
+/// checkpointing/write-through/salvage, no batched prefill rows, and no decode interleave.
+fn applyPipelineScopeLimits(options: *InitOptions, is_pipeline: bool) void {
+    if (!is_pipeline) return;
+    options.ssm_checkpoint_stride = 0;
+    options.prefill_rows = null;
+    options.cancelled_checkpoint_sink = null;
+    options.write_through_hook = null;
+    options.interleave_hook = null;
 }
 
 /// The most rows a spec round's verify writes past its last accepted token: an MTP chain at its deepest, or a DFlash
@@ -321,9 +310,9 @@ pub fn initWithOptions(
         ssm_checkpoints.deinit(allocator);
     }
     const pipe_peer = pipelinePeer(xfm);
+    applyPipelineScopeLimits(&options, pipe_peer != null);
     const has_vision = ctx.vision_embeddings != null;
-    // v1 pipeline scope: no prefix-cache checkpointing or snapshots while remote ranks hold live state.
-    const want_ssm_cp = pipe_peer == null and shouldCheckpointSsmPrefill(
+    const want_ssm_cp = shouldCheckpointSsmPrefill(
         options.ssm_checkpoint_stride,
         ctx.ssm_entries != null and ctx.ssm_entries.?.len > 0,
     );
@@ -496,7 +485,7 @@ pub fn initWithOptions(
         );
 
         // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
-        if (pipe_peer == null) if (options.prefill_rows) |group| if (options.write_through_hook == null and
+        if (options.prefill_rows) |group| if (options.write_through_hook == null and
             (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
             try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null);
 
@@ -513,9 +502,8 @@ pub fn initWithOptions(
             // the KV built so far is freed with the slot.
             if (options.cancel_flag) |cf| {
                 if (cf.load(.acquire)) {
-                    // Salvage the chunk loop's progress unless running under pipeline (where
-                    // errdefer sends OP_PIPE_ABORT and every rank drops partial state).
-                    if (pipe_peer == null) if (options.cancelled_checkpoint_sink) |sink| {
+                    // Salvage the chunk loop's progress so the caller can commit a partial prefix.
+                    if (options.cancelled_checkpoint_sink) |sink| {
                         sink.forwarded = ssm_cp_offset + pos;
                         if (ssm_checkpoints.items.len > 0) {
                             if (ctx.ssm_entries) |ents| {
@@ -526,7 +514,7 @@ pub fn initWithOptions(
                                 sink.alloc = allocator;
                             } else |_| {}
                         }
-                    };
+                    }
                     return error.Cancelled;
                 }
             }
@@ -580,7 +568,6 @@ pub fn initWithOptions(
             ctx.no_logits = options.prompt_logprobs == null and !mtp_capture and end < loop_end;
             const saved_skip_lm_head = ctx.skip_lm_head;
             if (pipe_session_open) ctx.skip_lm_head = true;
-            errdefer ctx.skip_lm_head = saved_skip_lm_head;
             const chunk_logits = if (mtp_capture) blk: {
                 var last_unused = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(last_unused);
@@ -730,9 +717,9 @@ pub fn initWithOptions(
             // `inflight_generated_tokens` (once per decode tick), never per token.
             if (options.prefill_progress) |p| p.store(@intCast(pos), .monotonic);
             // Persist this chunk now: the KV bytes for [0, pos) are final.
-            if (pipe_peer == null) if (options.write_through_hook) |wt| {
+            if (options.write_through_hook) |wt| {
                 wt.call(wt.ctx, pos + ssm_cp_offset, ssm_checkpoints.items);
-            };
+            }
             // The next chunk's width, re-priced at this boundary: after the `mlx_clear_cache`
             // (steady state) and before the interleave tick (a co-tenant's decode is not this
             // prefill's pressure). A step-down commits here; a widen is re-priced after the tick.
@@ -754,8 +741,8 @@ pub fn initWithOptions(
                 }
             }
             // Yield to the scheduler between chunks — never after the
-            // last (the post-prefill decode tick covers that boundary), and never under pipeline.
-            if (pos < loop_end and pipe_peer == null) {
+            // last (the post-prefill decode tick covers that boundary).
+            if (pos < loop_end) {
                 if (options.interleave_hook) |hk| hk.call(hk.ctx);
             }
             // The tick allocated for co-tenant slots; re-price the widen against what is left.
@@ -946,16 +933,20 @@ pub fn initWithOptions(
             pipe_peer.?.pipeReturnNext();
         }
     }
-    var raw_logits = if (tail_mtp_capture) blk: {
+    const raw_logits = if (tail_mtp_capture) blk: {
         has_captured_hidden = true;
         break :blk try xfm.forwardWithCaptureAll(&ctx, last_input, &captured_hidden, &tail_hidden_all);
     } else if (need_capture) blk: {
         has_captured_hidden = true;
         break :blk try xfm.forwardWithCapture(&ctx, last_input, &captured_hidden);
     } else try xfm.forwardWith(&ctx, last_input);
+    errdefer if (has_captured_hidden) {
+        _ = mlx.mlx_array_free(captured_hidden);
+    };
     if (pipe_session_open) {
         pipe_session_open = false;
-        try finishPipelinePrefill(&raw_logits, &captured_hidden, &has_captured_hidden, pipe_peer.?);
+        errdefer _ = mlx.mlx_array_free(raw_logits);
+        try pipe_peer.?.endPrefillPipeline();
     }
     if (folded_at > 0 and want_ssm_cp and prompt_cps.next == 0)
         log.warn("[prefill] {s} filed no checkpoint at {d}: the next turn re-forwards past it\n", .{ xfm.config.model_type, fold_spans[0] });
@@ -1071,10 +1062,6 @@ pub fn initWithOptions(
             },
         );
     }
-    errdefer if (has_captured_hidden) {
-        _ = mlx.mlx_array_free(captured_hidden);
-    };
-
     // The rows a restore at the prompt's end reads from the sliding rings: decode moves the rings past them. A hybrid
     // restores at a checkpoint, so its rows end at the last one.
     var ring_tail: ?KVCacheSnapshot = null;
@@ -1461,14 +1448,19 @@ test "initWithOptions: pipeline prefill eligibility, peer detection, and clean c
     fake_peer.mode = .pipeline;
     try testing.expect(pipelinePeer(&xfm) == &fake_peer);
 
-    // Pre-chunk cancel arms and cleanly drops the unstarted pipeline session via errdefer
-    // without triggering wire traffic, interleave, write-through, or checkpoint salvage.
+    // 1. Pre-chunk cancel with non-zero ssm_checkpoint_pos_offset proves cancelled_checkpoint_sink is suppressed
+    //    (deleting the scope guard would write sink.forwarded == 16 instead of 0).
     var cancelled = std.atomic.Value(bool).init(true);
     var sink: @import("options.zig").CancelledCheckpointSink = .{ .forwarded = 0 };
     defer sink.deinit();
     var interleave_calls: u32 = 0;
+    var wt_calls: u32 = 0;
     const Hooks = struct {
         fn interleave(ctx_ptr: *anyopaque) void {
+            const p: *u32 = @ptrCast(@alignCast(ctx_ptr));
+            p.* += 1;
+        }
+        fn writeThrough(ctx_ptr: *anyopaque, _: usize, _: []const SSMCheckpoint) void {
             const p: *u32 = @ptrCast(@alignCast(ctx_ptr));
             p.* += 1;
         }
@@ -1477,50 +1469,102 @@ test "initWithOptions: pipeline prefill eligibility, peer detection, and clean c
     const prompt = [_]u32{ 3, 7, 1, 5, 2, 9 };
     try testing.expectError(error.Cancelled, initWithOptions(io, a, &xfm, &tok, &prompt, 4, .{ .temperature = 0 }, &.{}, .{
         .skip_lazy_preforward = true,
+        .ssm_checkpoint_pos_offset = 16,
         .cancel_flag = &cancelled,
         .cancelled_checkpoint_sink = &sink,
+        .write_through_hook = .{ .ctx = &wt_calls, .call = Hooks.writeThrough },
         .interleave_hook = .{ .ctx = &interleave_calls, .call = Hooks.interleave },
     }));
     try testing.expect(fake_peer.pipe == null);
     try testing.expectEqual(@as(usize, 0), sink.forwarded);
+    try testing.expectEqual(@as(u32, 0), wt_calls);
     try testing.expectEqual(@as(u32, 0), interleave_calls);
-}
 
-test "initWithOptions: finishPipelinePrefill frees raw_logits and captured_hidden when close fails" {
-    const FakeCloser = struct {
-        fail: bool,
-        calls: u32 = 0,
-        fn endPrefillPipeline(self: *@This()) !void {
-            self.calls += 1;
-            if (self.fail) return error.DistBadMessage;
-        }
-    };
-
-    // Failed close (e.g. rejected OP_PIPE_ACK) releases both arrays and clears their handles.
+    // 2. Entering chunk 0 through DistHooks.serve proves beginPrefillPipeline() opens fake_peer.pipe,
+    //    cache-only chunk sets ctx.skip_lm_head = true (f.logits == .none, f.want_hidden == true even on
+    //    the final cache-only chunk where ctx.no_logits == false), and errdefer aborts the session on error.
     {
-        var raw_logits = mlx.mlx_array_new_float(1.0);
-        var captured = mlx.mlx_array_new_float(2.0);
-        var has_cap = true;
-        var closer: FakeCloser = .{ .fail = true };
-        try testing.expectError(error.DistBadMessage, finishPipelinePrefill(&raw_logits, &captured, &has_cap, &closer));
-        try testing.expectEqual(@as(u32, 1), closer.calls);
-        try testing.expect(raw_logits.ctx == null);
-        try testing.expect(captured.ctx == null);
-        try testing.expect(!has_cap);
+        const abi = @import("../../../abi/plugin.zig");
+        const RouteModel = struct {
+            peer: *distributed_mod.Peer,
+            dist_calls: u32 = 0,
+            saw_pipe_open: bool = false,
+            saw_logits: abi.Logits = .all_rows,
+            saw_want_hidden: bool = false,
+
+            fn get(m: *anyopaque) *@This() {
+                return @ptrCast(@alignCast(m));
+            }
+            fn plan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+                return 0;
+            }
+            fn distServe(m: *anyopaque, f: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+                const self = get(m);
+                self.dist_calls += 1;
+                self.saw_pipe_open = self.peer.pipe != null;
+                self.saw_logits = f.logits;
+                self.saw_want_hidden = f.want_hidden;
+                return abi.Verdict.refuse(.failed, "stop before RDMA hop");
+            }
+            const dist_hooks: abi.DistHooks = .{ .plan = &plan, .serve = &distServe };
+            const cache_hooks: abi.CacheHooks = .{};
+            const weight_hooks: abi.WeightHooks = .{};
+            const table: abi.ModelTable = .{
+                .name = .of("pipe_init_fixture"),
+                .claims = undefined,
+                .parse = undefined,
+                .free_parsed = undefined,
+                .bill = undefined,
+                .load = undefined,
+                .unload = undefined,
+                .forward = undefined,
+                .cache = &cache_hooks,
+                .dist = &dist_hooks,
+                .weights = &weight_hooks,
+            };
+        };
+        var rm: RouteModel = .{ .peer = &fake_peer };
+        const prev_table = xfm.plugin.?.table;
+        const prev_model = xfm.plugin.?.model;
+        defer {
+            xfm.plugin.?.table = prev_table;
+            xfm.plugin.?.model = prev_model;
+        }
+        xfm.plugin.?.table = &RouteModel.table;
+        xfm.plugin.?.model = &rm;
+
+        try testing.expectError(error.PluginForwardFailed, initWithOptions(io, a, &xfm, &tok, &prompt, 4, .{ .temperature = 0 }, &.{}, .{
+            .skip_lazy_preforward = true,
+        }));
+        try testing.expectEqual(@as(u32, 1), rm.dist_calls);
+        try testing.expect(rm.saw_pipe_open);
+        try testing.expectEqual(abi.Logits.none, rm.saw_logits);
+        try testing.expect(rm.saw_want_hidden);
+        try testing.expect(fake_peer.pipe == null);
     }
 
-    // Successful close leaves ownership intact for downstream slicing/sampling.
+    // 3. applyPipelineScopeLimits clears all five v1 scope exclusions under pipeline and preserves them otherwise.
     {
-        var raw_logits = mlx.mlx_array_new_float(3.0);
-        defer _ = mlx.mlx_array_free(raw_logits);
-        var captured = mlx.mlx_array_new_float(4.0);
-        defer _ = mlx.mlx_array_free(captured);
-        var has_cap = true;
-        var closer: FakeCloser = .{ .fail = false };
-        try finishPipelinePrefill(&raw_logits, &captured, &has_cap, &closer);
-        try testing.expectEqual(@as(u32, 1), closer.calls);
-        try testing.expect(raw_logits.ctx != null);
-        try testing.expect(captured.ctx != null);
-        try testing.expect(has_cap);
+        var row_group: @import("../batched/prefill_rows.zig").Group = undefined;
+        var opts: InitOptions = .{
+            .ssm_checkpoint_stride = 2048,
+            .prefill_rows = &row_group,
+            .cancelled_checkpoint_sink = &sink,
+            .write_through_hook = .{ .ctx = &wt_calls, .call = Hooks.writeThrough },
+            .interleave_hook = .{ .ctx = &interleave_calls, .call = Hooks.interleave },
+        };
+        applyPipelineScopeLimits(&opts, false);
+        try testing.expectEqual(@as(u32, 2048), opts.ssm_checkpoint_stride);
+        try testing.expect(opts.prefill_rows != null);
+        try testing.expect(opts.cancelled_checkpoint_sink != null);
+        try testing.expect(opts.write_through_hook != null);
+        try testing.expect(opts.interleave_hook != null);
+
+        applyPipelineScopeLimits(&opts, true);
+        try testing.expectEqual(@as(u32, 0), opts.ssm_checkpoint_stride);
+        try testing.expect(opts.prefill_rows == null);
+        try testing.expect(opts.cancelled_checkpoint_sink == null);
+        try testing.expect(opts.write_through_hook == null);
+        try testing.expect(opts.interleave_hook == null);
     }
 }
