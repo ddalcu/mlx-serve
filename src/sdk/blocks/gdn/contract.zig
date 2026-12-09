@@ -1353,7 +1353,8 @@ fn decDrift(t: *Dec, name: []const u8, shape: Shape) !void {
             for (theirs, 0..) |x, i| try expectSame(name, i, t.rig.output(i), x, if (i == 3) PLANE * mlx.mlx_array_itemsize(x) else 0, s);
         },
         .fold => {
-            try runAll(t, shape);
+            // A GPU that caps this pipeline below the launch (M1/M2) never runs it: the wrapper declines there too.
+            runAll(t, shape) catch |e| if (e == error.ThreadgroupCap) return else return e;
             const r = (try dec.recurSeqFold(geo_dec, S, decInputs(t, .{ .ctx = null }), c.swish, s)) orelse return error.WrapperDeclined;
             const theirs = [_]mlx.mlx_array{ r.gated, r.conv_state, r.ssm_state, r.state_seq, r.conv_input };
             defer freeAll(&theirs);
