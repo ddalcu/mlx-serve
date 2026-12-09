@@ -135,6 +135,7 @@ pub const Metrics = struct {
     requests_cancelled_total: Counter,
     requests_failed_total: Counter,
     requests_rejected_total: Counter,
+    model_fallback_total: Counter,
     prefix_cache_queries_total: Counter,
     prefix_cache_hits_total: Counter,
     embedding_tokens_total: Counter,
@@ -227,6 +228,7 @@ pub const Metrics = struct {
             .requests_cancelled_total = Counter.init(),
             .requests_failed_total = Counter.init(),
             .requests_rejected_total = Counter.init(),
+            .model_fallback_total = Counter.init(),
             .prefix_cache_queries_total = Counter.init(),
             .prefix_cache_hits_total = Counter.init(),
             .embedding_tokens_total = Counter.init(),
@@ -447,6 +449,7 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeCounter(w, "vllm:request_cancelled_total", "Requests cancelled by client disconnect", m.requests_cancelled_total.load());
     try writeCounter(w, "mlx_serve:request_failed_total", "Requests that ended in a generation error", m.requests_failed_total.load());
     try writeCounter(w, "mlx_serve:request_rejected_total", "Requests refused before a slot existed (context overflow, memory preflight)", m.requests_rejected_total.load());
+    try writeCounter(w, "mlx_serve:model_fallback_total", "Requests naming an unknown model id that the default model served", m.model_fallback_total.load());
     try writeCounter(w, "vllm:prefix_cache_queries_total", "Prefix cache lookup count", m.prefix_cache_queries_total.load());
     try writeCounter(w, "vllm:prefix_cache_hits_total", "Prefix cache hit count", m.prefix_cache_hits_total.load());
     try writeCounter(w, "mlx_serve:embedding_tokens_total", "Input tokens of the embedding requests answered", m.embedding_tokens_total.load());
@@ -599,6 +602,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             "\"requests_cancelled_total\":{d}," ++
             "\"requests_failed_total\":{d}," ++
             "\"requests_rejected_total\":{d}," ++
+            "\"model_fallback_total\":{d}," ++
             "\"prefix_cache_queries_total\":{d}," ++
             "\"prefix_cache_hits_total\":{d}," ++
             "\"embedding_tokens_total\":{d}" ++
@@ -626,6 +630,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             m.requests_cancelled_total.load(),
             m.requests_failed_total.load(),
             m.requests_rejected_total.load(),
+            m.model_fallback_total.load(),
             m.prefix_cache_queries_total.load(),
             m.prefix_cache_hits_total.load(),
             m.embedding_tokens_total.load(),
