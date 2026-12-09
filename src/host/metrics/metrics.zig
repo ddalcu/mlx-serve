@@ -449,7 +449,7 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeCounter(w, "vllm:request_cancelled_total", "Requests cancelled by client disconnect", m.requests_cancelled_total.load());
     try writeCounter(w, "mlx_serve:request_failed_total", "Requests that ended in a generation error", m.requests_failed_total.load());
     try writeCounter(w, "mlx_serve:request_rejected_total", "Requests refused before a slot existed (context overflow, memory preflight)", m.requests_rejected_total.load());
-    try writeCounter(w, "mlx_serve:model_fallback_total", "Requests naming an unknown model id that the default model served", m.model_fallback_total.load());
+    try writeCounter(w, "mlx_serve:model_fallback_total", "Requests naming an unknown model id, routed to the default model", m.model_fallback_total.load());
     try writeCounter(w, "vllm:prefix_cache_queries_total", "Prefix cache lookup count", m.prefix_cache_queries_total.load());
     try writeCounter(w, "vllm:prefix_cache_hits_total", "Prefix cache hit count", m.prefix_cache_hits_total.load());
     try writeCounter(w, "mlx_serve:embedding_tokens_total", "Input tokens of the embedding requests answered", m.embedding_tokens_total.load());
