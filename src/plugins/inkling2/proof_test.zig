@@ -1811,8 +1811,8 @@ test "inkling2 kernels: the expert tail kernels serve the stream and the conv st
     };
 }
 
-// Bar: one row's bank launches (`ups`, `downs`) and output projection serve the same bytes at the row widths and the
-// 3-bit word path a GPU before Apple9 takes (generation pinned to an M1's) as at Apple9+'s one row, bit for bit: every
+// Bar: one row's `ups`, `downs` and output projection serve the same bytes at the row widths, 3-bit word path and
+// single ranking launch a GPU before Apple9 takes (generation pinned to an M1's) as at Apple9+'s, bit for bit: every
 // packed and affine bank layout, f32 and bf16 rows, with and without per-expert scales, every attention width.
 test "inkling2 kernels: the bank and output projection launches serve the same bytes at every row width" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
