@@ -1576,6 +1576,9 @@ const RowBuild = struct {
     slot_ids: [1]u32 = undefined,
     positions: [1]u32 = undefined,
     handles: [1]abi.Handle = undefined,
+    /// The cache slot itself: its handle is `@ptrCast(self)`, so it must live in the row
+    /// (a buildRow local would dangle by the time the table reads it).
+    slot: cache_ops.Slot = undefined,
     offload: ?abi.Offload = null,
     captured: [64]abi.Array = undefined,
     n_captured: usize = 0,
@@ -1595,8 +1598,8 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     }
     const sh = mlx.getShape(token_ids);
     const rows: u32 = @intCast(sh[1]);
-    var slot = slotFor(xfm, ctx);
-    row.handles = .{slot.handle()};
+    row.slot = slotFor(xfm, ctx);
+    row.handles = .{row.slot.handle()};
     row.slot_ids = .{settle.slotId(b, ctx)};
     const base: usize = if (b.positions == .kv_step) ctx.cache.step else ctx.moe_seq_offset.*;
     row.angles = try mropeAngles(xfm, ctx, base, rows);
@@ -1757,7 +1760,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
 }
 
 /// The slots one plugin prefill group carries: the engine's widest batch (`MAX_BATCH_ROWS`).
-pub const max_prefill_group = 32;
+pub const max_prefill_group = MAX_BATCH_ROWS;
 
 /// Several slots' prompt spans as one plugin call (`Caps.batches_prefill`): each ctx's span is
 /// carried exactly as `forward` would carry it alone (the shared `buildRow`/`settleRow`), and
@@ -1785,6 +1788,7 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
         if (ctx.step_embeds != null or ctx.vision_embeddings != null or ctx.tree != null) return error.PluginForwardUnsupported;
         if (ctx.spec_verify or ctx.ple_defer or xfm.embedding_mode) return error.PluginForwardUnsupported;
         const row_ablation = try builds[k].ablated.init(&.{ctx});
+        errdefer builds[k].ablated.deinit();
         try buildRow(xfm, b, ctx, ids, row_ablation, false, &builds[k]);
         fs[k] = builds[k].f;
         built = k + 1;

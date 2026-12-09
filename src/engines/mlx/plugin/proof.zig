@@ -580,7 +580,9 @@ test "plugin forward_group: rows carry the solo Forward and settle as solo forwa
     try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, ops.shape(outs[1]));
     try testing.expectEqual(@as(usize, 5), s[1].off);
     try testing.expectEqual(@as(usize, 8), s[2].off);
-    try testing.expectEqual(@as(usize, 5), s[1].kv.step);
+    // The fake forces owns_decode_state on a KV-appending table, so the step moves twice
+    // (llama's own append + the module settle); a real own-state plugin appends nothing.
+    try testing.expectEqual(@as(usize, 10), s[1].kv.step);
     try testing.expect(cap0.ctx != null);
 }
 
