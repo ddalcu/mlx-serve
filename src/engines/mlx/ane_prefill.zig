@@ -875,6 +875,7 @@ test "ane channel-split GPU complement: axis-0 slice VIEW of a packed weight thr
 }
 
 test "anePlan: each lent MLP plans at its own width, not cfg.intermediate_size" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5EED);
     const rnd = prng.random();

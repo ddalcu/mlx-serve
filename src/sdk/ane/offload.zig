@@ -449,11 +449,15 @@ pub fn planMediaOffload(io: std.Io, s: mlx.mlx_stream, what: []const u8, layers:
     return .{ .share = share, .units = units, .k = k };
 }
 
+fn mediaBillBytes(layers: usize, hidden: u32, k: u32, rows: u32, units: u32) u64 {
+    return engineBillBytes(layers, 0, hidden, @as(u64, layers) * k, 0, 0, rows, units);
+}
+
 /// Whether a `k`-wide build fits memory and the disk floor; a refusal is one
 /// named line ending in `fallback`.
 fn mediaFits(what: []const u8, layers: usize, hidden: u32, ffn: u32, k: u32, rows: u32, units: u32, fallback: []const u8) bool {
     const gib = 1024 * 1024 * 1024;
-    const bill = engineBillBytes(layers, 0, hidden, k, 0, 0, rows, units);
+    const bill = mediaBillBytes(layers, hidden, k, rows, units);
     const peak = buildPeakBytes(hidden, ffn);
     var resident: usize = 0;
     _ = mlx.mlx_get_active_memory(&resident);
@@ -735,9 +739,8 @@ pub fn quantizeRowsInt8(allocator: std.mem.Allocator, w: []const f32, n: usize, 
     return .{ .q = q, .s = s };
 }
 
-/// Where one layer's slice lives: which compiled bank, and which procedure
-/// inside it.
-pub const ProgramRef = struct { bank: *MsvAneMlp, proc: u32 };
+/// A compiled procedure and its per-unit MLP width (zero for GDN).
+pub const ProgramRef = struct { bank: *MsvAneMlp, proc: u32, ffn: u32 = 0 };
 
 /// One program awaiting banking: the quantized payloads stay owned here
 /// until a bank is assembled, so a failed bank can be rebuilt at a smaller
@@ -976,7 +979,7 @@ pub const Unit = struct {
             return false;
         };
         for (self.pending.items[start..][0..n], 0..) |*p, i| {
-            const ref = ProgramRef{ .bank = compiled, .proc = @intCast(i) };
+            const ref = ProgramRef{ .bank = compiled, .proc = @intCast(i), .ffn = p.ffn };
             if (p.gdn) self.gdn_layers[p.layer] = ref else self.layers[p.layer] = ref;
         }
         return true;
@@ -1055,9 +1058,7 @@ pub const AnePrefill = struct {
     units: []Unit,
     units_cap: usize,
     hidden: u32,
-    /// The NOMINAL per-unit MLP output-channel slice width in channel mode
-    /// (the slice a cfg.intermediate_size layer gets — a program's own
-    /// width rides on Pending.ffn); the full intermediate size in row mode.
+    /// Nominal per-unit MLP width; compiled layers can have other widths.
     ffn: u32,
     /// PER-UNIT GDN projection output widths the compiled programs are
     /// built at (0 = no GDN offload). The seam reads these to slice the
@@ -1264,18 +1265,27 @@ pub const AnePrefill = struct {
         log.info("[ane] gdn offload engaged: units={d} {d} layers, rows={d}/{d}\n", .{ self.units.len, self.coveredGdnLayers(), self.rows, self.chunk_rows });
     }
 
-    /// The dual-ANE proof line: which instances the units were pinned to
-    /// and how wide a slice each computes. A silently IGNORED affinity hint
-    /// cannot be detected in-process — both units' evals succeed and both
-    /// land on one die — so this line is the pointer to the out-of-process
-    /// check (`macpow --dump | grep ANE0_` must move BOTH counters).
+    /// Successful evals alone cannot verify affinity. Check that both
+    /// ANE0_ counters move in `macpow --dump`.
     pub fn logDualReady(self: *AnePrefill) void {
         if (self.units.len < 2) return;
-        log.info("[ane] dual engaged: {d} units pinned to instances {d}..{d}, {d} channels each of mlp / {d}+{d} of gdn (verify BOTH IOReport ANE0_ counters move)\n", .{
+        var min_ffn: u32 = std.math.maxInt(u32);
+        var max_ffn: u32 = 0;
+        for (self.units[0].layers, 0..) |_, i| {
+            if (!self.mlpReady(i)) continue;
+            for (self.units) |*u| {
+                const ffn = u.layers[i].?.ffn;
+                min_ffn = @min(min_ffn, ffn);
+                max_ffn = @max(max_ffn, ffn);
+            }
+        }
+        log.info("[ane] dual engaged: {d} units pinned to instances {d}..{d}, " ++
+            "mlp channels/unit={d}..{d}, gdn={d}+{d} (verify BOTH IOReport ANE0_ counters move)\n", .{
             self.units.len,
             self.units[0].instance,
             self.units[self.units.len - 1].instance,
-            self.ffn,
+            if (max_ffn == 0) 0 else min_ffn,
+            max_ffn,
             self.gdn_qkv_out,
             self.gdn_z_out,
         });
@@ -1920,6 +1930,11 @@ test "mediaGateRefusal: total-RAM bill, then the build peak against a swap floor
     try testing.expectEqual(@as(?GateRefusal, .swap_floor), mediaGateRefusal(32 * gib, 10 * gib, 15 * gib, 7 * gib, 2 * gib));
     // Unknown available (probe failed) is no information.
     try testing.expectEqual(@as(?GateRefusal, null), mediaGateRefusal(32 * gib, 0, 15 * gib, 7 * gib, 2 * gib));
+    const total = GATE_BASELINE_BYTES + 64 * 1024;
+    const one_layer_bill = mediaBillBytes(1, 64, 128, 1, 1);
+    const three_layer_bill = mediaBillBytes(3, 64, 128, 1, 1);
+    try testing.expectEqual(@as(?GateRefusal, null), mediaGateRefusal(total, 0, 0, one_layer_bill, 0));
+    try testing.expectEqual(@as(?GateRefusal, .total_ram), mediaGateRefusal(total, 0, 0, three_layer_bill, 0));
 }
 
 test "buildPeakBytes: three host f32 copies plus the MLX dequant transient" {
