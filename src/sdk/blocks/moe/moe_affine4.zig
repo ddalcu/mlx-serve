@@ -40,14 +40,14 @@ fn makeKernel(name: [*:0]const u8, ins: []const [*:0]const u8, source: [*:0]cons
     return k;
 }
 
-fn apply(kernel: mlx.mlx_fast_metal_kernel, inputs: []const mlx.mlx_array, out_shape: []const c_int, dt: mlx.mlx_dtype, grid: [3]c_int, tmpl: []const struct { [*:0]const u8, c_int }, s: mlx.mlx_stream) !mlx.mlx_array {
+fn apply(kernel: mlx.mlx_fast_metal_kernel, inputs: []const mlx.mlx_array, out_shape: []const c_int, dt: mlx.mlx_dtype, grid: [3]c_int, row_tile: c_int, tmpl: []const struct { [*:0]const u8, c_int }, s: mlx.mlx_stream) !mlx.mlx_array {
     const c = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, out_shape.ptr, out_shape.len, dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid[0], grid[1], grid[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, SGS, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROWS", ROWS));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROWS", row_tile));
     for (tmpl) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, t[0], t[1]));
     const v = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(v);
@@ -167,15 +167,51 @@ pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
     // Without a shared expert its operands are never read; any array of the right type binds.
     const ug = ungated orelse Ungated{ .gate = bound.gate, .up = bound.up, .down = bound.down };
     const se = @divExact(si, inter);
-    const act = try apply(gateup_kernel.?, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, ug.gate.w, ug.gate.s, ug.gate.b, ug.up.w, ug.up.s, ug.up.b }, &.{ topk + se, inter }, dt, .{ 32, @divExact(inter, ROWS), topk + se }, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "BITS", bits } }, s);
+    const act = try apply(gateup_kernel.?, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, ug.gate.w, ug.gate.s, ug.gate.b, ug.up.w, ug.up.s, ug.up.b }, &.{ topk + se, inter }, dt, .{ 32, @divExact(inter, ROWS), topk + se }, ROWS, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", se }, .{ "BITS", bits } }, s);
     defer _ = mlx.mlx_array_free(act);
     const sh = shared orelse Shared{ .down = scores, .logit = scores };
-    const y = try apply(downred_kernel.?, &.{ act, bound.down.w, bound.down.s, bound.down.b, inds, scores, sh.down, sh.logit, ug.down.w, ug.down.s, ug.down.b }, &.{hidden}, dt, .{ 32, @divExact(hidden, ROWS), 1 }, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SHARED", @intFromBool(shared != null) }, .{ "SI", si }, .{ "BITS", bits } }, s);
+    const y = try apply(downred_kernel.?, &.{ act, bound.down.w, bound.down.s, bound.down.b, inds, scores, sh.down, sh.logit, ug.down.w, ug.down.s, ug.down.b }, &.{hidden}, dt, .{ 32, @divExact(hidden, ROWS), 1 }, ROWS, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SHARED", @intFromBool(shared != null) }, .{ "SI", si }, .{ "BITS", bits } }, s);
     if (!engaged) {
         engaged = true;
         log.info("[moe] affine-{d} decode kernels engaged: topk={d} inter={d} hidden={d} gs={d} ungated_shared={d}\n", .{ bits, topk, inter, hidden, gs, si });
     }
     return y;
+}
+
+/// Multi-row gate+up+SwiGLU over affine expert banks (`1 <= B <= 8` tokens, `[B, hidden]` -> `[B, topk, inter]`):
+/// reuses `moe_affine4_gateup.metal`'s 8-byte coalesced dot16 loads while pairing with `down_reduce`'s parallel
+/// multi-simdgroup reduction for verify and batched-decode widths. Null outside the kernel's set.
+pub fn gateupRows(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, views: ?Views, inds: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return null;
+    if (group_size < 16 or group_size % 16 != 0) return null;
+    const dt = mlx.mlx_array_dtype(x);
+    if (dt != .bfloat16 and dt != .float16) return null;
+    if (mlx.mlx_array_dtype(inds) != .uint32) return null;
+    inline for (.{ gate, up }) |bk| {
+        if (bk.s.ctx == null or bk.b.ctx == null or mlx.mlx_array_dtype(bk.s) != dt or mlx.mlx_array_dtype(bk.b) != dt or mlx.mlx_array_dtype(bk.w) != .uint32) return null;
+    }
+    const gsh = mlx.getShape(gate.w);
+    if (gsh.len != 3 or !std.mem.eql(c_int, gsh, mlx.getShape(up.w))) return null;
+    const inter = gsh[1];
+    const xsh = mlx.getShape(x);
+    if (xsh.len != 2) return null;
+    const rows = xsh[0];
+    const hidden = xsh[1];
+    const gs: c_int = @intCast(group_size);
+    if (rows <= 0 or rows > 8 or hidden <= 0 or inter <= 0 or @rem(gsh[2] * 32, hidden) != 0) return null;
+    const bits: c_int = @divExact(gsh[2] * 32, hidden);
+    const row_tile: c_int = if (rows >= 3 and @rem(inter, 2 * SGS) == 0) 2 else ROWS;
+    if (!servesBits(bits) or @rem(hidden, gs) != 0 or @rem(inter, row_tile * SGS) != 0 or @rem(hidden, 16) != 0) return null;
+    const ish = mlx.getShape(inds);
+    if (ish.len != 2 or ish[0] != rows or ish[1] <= 0) return null;
+    const topk = ish[1];
+    if (gateup_kernel == null) {
+        const ins = [_][*:0]const u8{ "x", "wg_q", "g_scales", "g_biases", "wu_q", "u_scales", "u_biases", "inds", "sigtab", "sg_q", "sg_scales", "sg_biases", "su_q", "su_scales", "su_biases" };
+        gateup_kernel = try makeKernel("mlxserve_moe_a4_gateup", &ins, GATEUP_SOURCE);
+    }
+    const gbind = if (views) |v| v.gate else gate;
+    const ubind = if (views) |v| v.up else up;
+    return try apply(gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", 0 }, .{ "BITS", bits } }, s);
 }
 
 const testing = std.testing;

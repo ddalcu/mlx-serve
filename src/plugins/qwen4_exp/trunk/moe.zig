@@ -1051,21 +1051,35 @@ pub fn moeDecodeGatherQmvRows(
     const dshape = [_]c_int{ B, D };
     try mlx.check(mlx.mlx_reshape(&x_2d, expert_x, &dshape, 2, self.s));
 
-    const act_3d = (try gatherQmvGateUpRows(
-        self.s,
-        x_2d,
-        mw.switch_gate_w,
-        mw.switch_gate_s,
-        mw.switch_gate_b,
-        mw.switch_up_w,
-        mw.switch_up_s,
-        mw.switch_up_b,
-        inds_u32,
-        gate_qp.bits,
-        gate_qp.group_size,
-        gate_qp.mode,
-        if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null,
-    )) orelse return false;
+    const act_3d = blk: {
+        if (gate_qp.mode == .affine and up_qp.mode == .affine and gate_qp.bits == up_qp.bits and
+            gate_qp.group_size == up_qp.group_size and mw.gate_expert_scale.ctx == null and
+            mw.up_expert_scale.ctx == null and (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) == 0 and
+            self.config.hidden_act == .silu and moe_affine4.servesBits(@intCast(gate_qp.bits)))
+        {
+            const xd = mlx.mlx_array_dtype(x_2d);
+            if (xd == .bfloat16 or xd == .float16) {
+                const sigtab = try swigluSigTable(self.s, xd, std.heap.c_allocator);
+                const Bank = moe_affine4.Bank;
+                if (try moe_affine4.gateupRows(self.s, x_2d, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, mw.bank_views, inds_u32, sigtab, gate_qp.group_size)) |a| break :blk a;
+            }
+        }
+        break :blk (try gatherQmvGateUpRows(
+            self.s,
+            x_2d,
+            mw.switch_gate_w,
+            mw.switch_gate_s,
+            mw.switch_gate_b,
+            mw.switch_up_w,
+            mw.switch_up_s,
+            mw.switch_up_b,
+            inds_u32,
+            gate_qp.bits,
+            gate_qp.group_size,
+            gate_qp.mode,
+            if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null,
+        )) orelse return false;
+    };
     defer _ = mlx.mlx_array_free(act_3d);
     var scores_2d = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(scores_2d);

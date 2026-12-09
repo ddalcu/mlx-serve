@@ -26,6 +26,24 @@ const launches = [2]metal.Launch{
     .{ .name = "mlxserve_moe_a4_gateup", .inputs = &gateup_in, .outputs = &.{"y"}, .source = moe_affine4.GATEUP_SOURCE, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "mlxserve_moe_a4_downred", .inputs = &downred_in, .outputs = &.{"y"}, .source = moe_affine4.DOWNRED_SOURCE, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 },
 };
+// Planted control: drops `tok = combo / SLOTS` to 0, leaving tokens >= 1 reading token 0's activations/routing.
+const bad_tok_gateup_source: [:0]const u8 = blk: {
+    const src = moe_affine4.GATEUP_SOURCE;
+    const needle = "const uint tok = combo / SLOTS;";
+    const repl = "const uint tok = 0;";
+    const idx = std.mem.indexOf(u8, src, needle) orelse @compileError("needle missing in moe_affine4_gateup.metal");
+    break :blk src[0..idx] ++ repl ++ src[idx + needle.len ..];
+};
+const bad_tok_launch: metal.Launch = .{
+    .name = "mlxserve_moe_a4_gateup_bad_tok",
+    .inputs = &gateup_in,
+    .outputs = &.{"y"},
+    .source = bad_tok_gateup_source,
+    .header = moe_affine4.DOT16,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
 
 pub const Part = enum { gateup, downred };
 /// The layer's shared expert: none, gated (a down row and a logit the down kernel adds) or ungated (one more slice of
@@ -38,6 +56,8 @@ pub const Affine4 = struct {
     part: Part,
     shared: Shared,
     bits: u32 = 4,
+    tokens: usize = 1,
+    row_tile: usize = 1,
     /// Fill both dispatches' inputs (the drift guard chains them).
     both: bool = false,
     sp: spec.Spec = undefined,
@@ -97,30 +117,38 @@ pub const Affine4 = struct {
         return if (part == .gateup) shape.n else shape.k;
     }
 
-    /// The wrapper's dispatch: a simdgroup a row, two a group; gate+up's z the slots, down's one.
+    /// The wrapper's dispatch: a simdgroup a row (or row_tile rows), two a group; gate+up's z the token*slot combos, down's one.
     fn geometryOf(self: *const Affine4, part: Part, shape: Shape) ?metal.Geometry {
         const h = hiddenOf(part, shape);
         const i = interOf(part, shape);
-        if (shape.rows == 0 or h % 16 != 0 or i % 16 != 0 or h % GS != 0 or i % GS != 0 or h % 2 != 0 or i % 2 != 0) return null;
+        const rt = if (part == .gateup) self.row_tile else 1;
+        if (shape.rows == 0 or h % 16 != 0 or i % 16 != 0 or h % GS != 0 or i % GS != 0 or h % 2 != 0 or i % (2 * rt) != 0) return null;
         const topk: c_int = @intCast(shape.rows);
         const ch: c_int = @intCast(h);
         const ci: c_int = @intCast(i);
+        const crt: c_int = @intCast(rt);
         const s: c_int = @intCast(self.se());
+        const toks: c_int = @intCast(self.tokens);
         var g: metal.Geometry = undefined;
         if (part == .gateup) {
-            g = .{ .grid = .{ 32, ci, topk + s }, .tg = .{ 32, 2, 1 } };
-            g.out(&.{ topk + s, ci }, DT);
+            g = .{ .grid = .{ 32, @divExact(ci, crt), toks * (topk + s) }, .tg = .{ 32, 2, 1 } };
+            if (self.tokens > 1) {
+                g.out(&.{ toks, topk + s, ci }, DT);
+            } else {
+                g.out(&.{ topk + s, ci }, DT);
+            }
         } else {
             g = .{ .grid = .{ 32, ch, 1 }, .tg = .{ 32, 2, 1 } };
             g.out(&.{ch}, DT);
         }
         g.dtype("T", DT);
-        g.int("ROWS", 1);
+        g.int("ROWS", crt);
         if (part == .gateup) {
             g.int("K", ch);
             g.int("N", ci);
             g.int("GS", GS);
             g.int("TOPK", topk);
+            g.int("SE", s);
             g.int("BITS", self.bits);
         } else {
             g.int("I", ci);
@@ -138,8 +166,12 @@ pub const Affine4 = struct {
         return self.geometryOf(self.part, shape);
     }
 
-    fn slots(self: *const Affine4) usize {
+    fn slotsPerToken(self: *const Affine4) usize {
         return self.shape.rows + self.se();
+    }
+
+    fn slots(self: *const Affine4) usize {
+        return self.tokens * self.slotsPerToken();
     }
 
     pub fn prepare(self: *Affine4, shape: Shape, fill: spec.Fill, seed: u64) !bool {
@@ -162,7 +194,7 @@ pub const Affine4 = struct {
             if (up) for (self.banks[3..5]) |*b| try b.fill(a, rng, i, h, DT, stress);
             if (down) try self.banks[5].fill(a, rng, h, i, DT, stress);
         }
-        self.x = try a.alloc(f64, h);
+        self.x = try a.alloc(f64, self.tokens * h);
         self.act = try a.alloc(f64, self.slots() * i);
         if (stress) {
             stressX(rng, self.x, h);
@@ -174,9 +206,12 @@ pub const Affine4 = struct {
             host.uniformInto(rng, self.x, lo, 2, DT);
             host.uniformInto(rng, self.act, lo, 2, DT);
         }
-        self.inds = try a.alloc(f64, topk);
-        for (self.inds, 0..) |*v, j| v.* = @floatFromInt(j);
-        rng.shuffle(f64, self.inds);
+        self.inds = try a.alloc(f64, self.tokens * topk);
+        for (0..self.tokens) |t| {
+            const slice = self.inds[t * topk ..][0..topk];
+            for (slice, 0..) |*v, j| v.* = @floatFromInt(j);
+            rng.shuffle(f64, slice);
+        }
         self.scores = try a.alloc(f64, topk);
         for (self.scores) |*v| v.* = if (stress) 1 else host.rt(DT, 0.05 + 0.25 * rng.float(f64));
         self.sdown = try a.alloc(f64, h);
@@ -228,13 +263,20 @@ pub const Affine4 = struct {
         const h = hiddenOf(self.part, self.shape);
         const i = interOf(self.part, self.shape);
         const ci: c_int = @intCast(i);
-        const ind = try rig.input(.uint32, &.{@intCast(topk)}, self.inds);
+        const ind = if (self.tokens > 1)
+            try rig.input(.uint32, &.{ @intCast(self.tokens), @intCast(topk) }, self.inds)
+        else
+            try rig.input(.uint32, &.{@intCast(topk)}, self.inds);
         if (self.part == .gateup or self.both) {
             const g = try bank3(rig, &self.banks[0], topk, i, h);
             const u = try bank3(rig, &self.banks[1], topk, i, h);
             const sg = if (self.shared == .ungated) try bank3(rig, &self.banks[3], null, i, h) else g;
             const su = if (self.shared == .ungated) try bank3(rig, &self.banks[4], null, i, h) else u;
-            self.gu = .{ try rig.input(DT, &.{@intCast(h)}, self.x), g[0], g[1], g[2], u[0], u[1], u[2], ind, try rig.input(DT, &.{65536}, self.table), sg[0], sg[1], sg[2], su[0], su[1], su[2] };
+            const x_arr = if (self.tokens > 1)
+                try rig.input(DT, &.{ @intCast(self.tokens), @intCast(h) }, self.x)
+            else
+                try rig.input(DT, &.{@intCast(h)}, self.x);
+            self.gu = .{ x_arr, g[0], g[1], g[2], u[0], u[1], u[2], ind, try rig.input(DT, &.{65536}, self.table), sg[0], sg[1], sg[2], su[0], su[1], su[2] };
         }
         if (self.part == .downred or self.both) {
             const d = try bank3(rig, &self.banks[2], topk, h, i);
@@ -294,11 +336,14 @@ pub const Affine4 = struct {
         const nb: usize = if (self.part == .gateup) 2 else 1;
         self.dv = try a.alloc(f64, nb * self.slots() * n);
         self.dm = try a.alloc(f64, nb * self.slots() * n);
-        for (0..nb) |bi| for (0..self.slots()) |s| for (0..n) |j| {
+        const spt = self.slotsPerToken();
+        for (0..nb) |bi| for (0..self.slots()) |combo| for (0..n) |j| {
+            const tok = combo / spt;
+            const s = combo % spt;
             const sh = s >= topk;
-            const at = (bi * self.slots() + s) * n + j;
+            const at = (bi * self.slots() + combo) * n + j;
             const d = if (self.part == .gateup)
-                rowDot(&self.banks[bi + @as(usize, if (sh) 3 else 0)], if (sh) j else self.expert(s) * n + j, self.x)
+                rowDot(&self.banks[bi + @as(usize, if (sh) 3 else 0)], if (sh) j else self.expert(tok * topk + s) * n + j, self.x[tok * k ..][0..k])
             else
                 rowDot(&self.banks[if (sh) 5 else 2], if (sh) j else self.expert(s) * n + j, self.act[s * k ..][0..k]);
             self.dv[at] = d[0];
@@ -398,16 +443,19 @@ pub const Affine4 = struct {
         const t = try a.alloc(f64, k);
         defer a.free(t);
         const nb: usize = if (self.part == .gateup) 2 else 1;
-        for (0..nb) |bi| for (0..self.slots()) |s| for (0..n) |j| {
+        const spt = self.slotsPerToken();
+        for (0..nb) |bi| for (0..self.slots()) |combo| for (0..n) |j| {
+            const tok = combo / spt;
+            const s = combo % spt;
             const sh = s >= topk;
             const b = &self.banks[if (self.part == .gateup) bi + @as(usize, if (sh) 3 else 0) else if (sh) 5 else 2];
-            const r = if (sh) j else self.expert(s) * n + j;
-            const xr = if (self.part == .gateup) self.x else self.act[s * k ..][0..k];
+            const r = if (sh) j else self.expert(tok * topk + s) * n + j;
+            const xr = if (self.part == .gateup) self.x[tok * k ..][0..k] else self.act[s * k ..][0..k];
             for (t, xr, 0..) |*o, v, i| {
                 const q: f64 = @floatFromInt(b.codes[r * k + i]);
                 o.* = v * (q * b.scales[(r * k + i) / GS] + b.biases[(r * k + i) / GS]);
             }
-            dv[(bi * self.slots() + s) * n + j] = spec.sumIn(acc, order, t);
+            dv[(bi * self.slots() + combo) * n + j] = spec.sumIn(acc, order, t);
         };
         self.epilogue(dv, self.dm, false, out, scratch);
     }
@@ -485,10 +533,26 @@ fn add(set: *kc.Set, comptime name: []const u8, part: Part, shared: Shared, bits
     try set.add(Affine4, k, k.sp, null);
 }
 
+fn addRows(set: *kc.Set, comptime name: []const u8, bits: u32, tokens: usize, row_tile: usize, served: []const Shape, bad_control: bool) !void {
+    var k = Affine4.init(set.a, .gateup, .none, bits);
+    k.tokens = tokens;
+    k.row_tile = row_tile;
+    k.sp = specOf(name, served);
+    if (bad_control) {
+        k.launch = &bad_tok_launch;
+        try set.add(Affine4, k, k.sp, .shapes);
+    } else {
+        try set.add(Affine4, k, k.sp, null);
+    }
+}
+
 /// Flash Next: top-10 of 640-wide experts over hidden 2560, a gated shared expert; the ungated arm (Flint) on a
 /// smaller layer; 3-bit affine on Qwen3-Coder-30B-A3B (top-8 of 768-wide experts over hidden 2048).
 pub fn register(set: *kc.Set) !void {
     try add(set, "moe_affine4 gate+up bf16 (top-10, 640 x 2560)", .gateup, .none, 4, &.{.{ .rows = 10, .n = 640, .k = 2560 }});
+    try addRows(set, "moe_affine4 gate+up bf16 multi-row (B=2, ROWS=1, top-8, 512 x 2048)", 4, 2, 1, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, false);
+    try addRows(set, "moe_affine4 gate+up bf16 multi-row (B=5, ROWS=2, top-8, 512 x 2048)", 4, 5, 2, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, false);
+    try addRows(set, "moe_affine4 gate+up bf16 multi-row control (tok=0)", 4, 2, 1, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, true);
     try add(set, "moe_affine4 gate+up bf16 (top-6 + an ungated shared slice)", .gateup, .ungated, 4, &.{.{ .rows = 6, .n = 256, .k = 1024 }});
     try add(set, "moe_affine4 down+reduce bf16 (top-10, a gated shared expert)", .downred, .gated, 4, &.{.{ .rows = 10, .n = 2560, .k = 640 }});
     try add(set, "moe_affine4 down+reduce bf16 (top-10, no shared expert)", .downred, .none, 4, &.{.{ .rows = 10, .n = 2560, .k = 640 }});
@@ -507,6 +571,43 @@ pub fn register(set: *kc.Set) !void {
 }
 
 // ── tests ──
+
+test "kernel contract qwen4_exp: multi-row gateup passes gates 1-4 and catches tok=0 control" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try addRows(&set, "moe_affine4 gate+up bf16 multi-row (B=2, ROWS=1, top-8, 512 x 2048)", 4, 2, 1, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, false);
+    try addRows(&set, "moe_affine4 gate+up bf16 multi-row (B=5, ROWS=2, top-8, 512 x 2048)", 4, 5, 2, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, false);
+    try addRows(&set, "moe_affine4 gate+up bf16 multi-row control (tok=0)", 4, 2, 1, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, true);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    try std.testing.expectEqual(@as(usize, 2), t.passed);
+    try std.testing.expectEqual(@as(usize, 1), t.caught);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+test "kernel contract qwen4_exp: gateupRows matches the multi-row launch bytes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const B = moe_affine4.Bank;
+    for ([_][2]usize{ .{ 2, 1 }, .{ 5, 2 } }) |cfg| {
+        var k = Affine4.init(a, .gateup, .none, 4);
+        defer k.deinit();
+        k.tokens = cfg[0];
+        k.row_tile = cfg[1];
+        k.sp = specOf("t", &.{.{ .rows = 8, .n = 512, .k = 2048 }});
+        try std.testing.expect(try k.prepare(.{ .rows = 8, .n = 512, .k = 2048 }, .random, 41 + cfg[0]));
+        try k.run();
+        const ours = try a.dupe(u8, k.rig.outputBytes());
+        defer a.free(ours);
+        const gu = k.gu;
+        const y = (try moe_affine4.gateupRows(k.rig.stream(), gu[0], B{ .w = gu[1], .s = gu[2], .b = gu[3] }, B{ .w = gu[4], .s = gu[5], .b = gu[6] }, null, gu[7], gu[8], GS)) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(y);
+        const got = try k.rig.bytesOf(&.{y});
+        try std.testing.expectEqualSlices(u8, got, ours);
+    }
+}
 
 test "kernel contract qwen4_exp: the affine-4 launches, chained, are moe_affine4.decode's bytes" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
