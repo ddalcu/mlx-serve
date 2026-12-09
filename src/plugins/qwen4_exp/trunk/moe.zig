@@ -485,9 +485,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         moe_reduced = true;
         shared_fused = fp4_shared != null;
         cost_arm = 1;
-    } else if (B * S == 1 and (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) == 0 and cfg.hidden_act == .silu and
-        gate_qp.mode == .affine and up_qp.mode == .affine and down_qp.mode == .affine and
-        moe_affine4.servesBits(@intCast(gate_qp.bits)) and gate_qp.bits == up_qp.bits and gate_qp.bits == down_qp.bits and gate_qp.group_size == up_qp.group_size and gate_qp.group_size == down_qp.group_size and
+    } else if (B * S == 1 and affine4Eligible(self.config, gate_qp, up_qp, down_qp) and
         try self.moeAffine4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null, null))
     {
         moe_reduced = true;
@@ -1015,6 +1013,20 @@ pub fn moeCudaDecode(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_array,
     return true;
 }
 
+/// Shared quant/activation gate for both single-token `moe_affine4.decode` (with `down_qp`)
+/// and multi-row `moe_affine4.gateupRows` (`down_qp == null`).
+fn affine4Eligible(cfg: anytype, gate_qp: anytype, up_qp: anytype, down_qp: anytype) bool {
+    if ((swigluClampLimit(cfg.swiglu_limit, cfg.swiglu_clamp) orelse 1) != 0) return false;
+    if (cfg.hidden_act != .silu) return false;
+    if (gate_qp.mode != .affine or up_qp.mode != .affine) return false;
+    if (!moe_affine4.servesBits(@intCast(gate_qp.bits))) return false;
+    if (gate_qp.bits != up_qp.bits or gate_qp.group_size != up_qp.group_size) return false;
+    if (@TypeOf(down_qp) != @TypeOf(null)) {
+        if (down_qp.mode != .affine or down_qp.bits != gate_qp.bits or down_qp.group_size != gate_qp.group_size) return false;
+    }
+    return true;
+}
+
 /// The fused-rows MoE arm at decode (B >= 2). It runs ahead of the sorted
 /// chain, which stays the fallback whenever this declines: a decline is never
 /// a wrong answer, only the sorted chain's extra dispatches.
@@ -1052,10 +1064,8 @@ pub fn moeDecodeGatherQmvRows(
     try mlx.check(mlx.mlx_reshape(&x_2d, expert_x, &dshape, 2, self.s));
 
     const act_3d = blk: {
-        if (gate_qp.mode == .affine and up_qp.mode == .affine and gate_qp.bits == up_qp.bits and
-            gate_qp.group_size == up_qp.group_size and mw.gate_expert_scale.ctx == null and
-            mw.up_expert_scale.ctx == null and (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) == 0 and
-            self.config.hidden_act == .silu and moe_affine4.servesBits(@intCast(gate_qp.bits)))
+        if (affine4Eligible(self.config, gate_qp, up_qp, null) and
+            mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null)
         {
             const xd = mlx.mlx_array_dtype(x_2d);
             if (xd == .bfloat16 or xd == .float16) {

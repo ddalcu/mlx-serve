@@ -12,6 +12,9 @@ const log = @import("../../util/log.zig");
 /// One output row a simdgroup: more rows share the x registers but their live state cuts occupancy.
 const ROWS: c_int = 1;
 const SGS: c_int = 2;
+/// Caller multi-row MoE cap (`rows <= 8`, matching `gather_qmv_rows` / `down_reduce`) and the
+/// tuned `grid.z = rows * topk` ceiling before sorted-GEMM prefill takes over.
+pub const GATEUP_ROWS_MAX: c_int = 8;
 
 pub const DOT16 = kernelSource("kernels/moe/moe_affine4_dot16.metal");
 
@@ -198,7 +201,7 @@ pub fn gateupRows(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, vie
     const rows = xsh[0];
     const hidden = xsh[1];
     const gs: c_int = @intCast(group_size);
-    if (rows <= 0 or rows > 8 or hidden <= 0 or inter <= 0 or @rem(gsh[2] * 32, hidden) != 0) return null;
+    if (rows <= 0 or rows > GATEUP_ROWS_MAX or hidden <= 0 or inter <= 0 or @rem(gsh[2] * 32, hidden) != 0) return null;
     const bits: c_int = @divExact(gsh[2] * 32, hidden);
     const row_tile: c_int = if (rows >= 3 and @rem(inter, 2 * SGS) == 0) 2 else ROWS;
     if (!servesBits(bits) or @rem(hidden, gs) != 0 or @rem(inter, row_tile * SGS) != 0 or @rem(hidden, 16) != 0) return null;
