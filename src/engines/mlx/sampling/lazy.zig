@@ -2,6 +2,7 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const keyed_sample = @import("keyed_sample.zig");
+const gumbel_reject = @import("gumbel_reject.zig");
 const log = @import("../../../sdk/util/log.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const testing = std.testing;
@@ -13,6 +14,7 @@ const evalLazyToken = @import("params.zig").evalLazyToken;
 const filterTopKTopP = @import("filters.zig").filterTopKTopP;
 const pldOneHotRow = @import("spec_sampling.zig").pldOneHotRow;
 const sampleFromProbs = @import("spec_sampling.zig").sampleFromProbs;
+extern "c" fn arc4random() u32;
 const sampleResidual = @import("spec_sampling.zig").sampleResidual;
 
 
@@ -95,6 +97,15 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
         const p: keyed_sample.Params = .{ .seed = sampling.seed.?, .temperature = sampling.temperature, .top_p = sampling.top_p, .top_k = sampling.top_k, .min_p = sampling.min_p orelse 0 };
         const pos = [_]u32{@intCast(sampling.position_base + sampling.draw)};
         return keyed_sample.sample(current, p, &pos, s) catch mlx.mlx_array_new();
+    }
+    if (sampling.seed == null and mlx.metalKernelsAvailable() and !mlx.virtualGpu()) {
+        // Unseeded 1-row draw: single-kernel GPU Gumbel-Max replaces multi-op divide/filter/categorical.
+        const k0 = arc4random();
+        const k1 = arc4random();
+        if (gumbel_reject.sample1Row(current, sampling, k0, k1, s)) |tok| {
+            _ = mlx.mlx_array_free(current);
+            return tok;
+        } else |_| {}
     }
 
     // Scale by 1/temperature
