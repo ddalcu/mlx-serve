@@ -37,6 +37,7 @@ pub var qsa_score_layout_override: ?QsaScoreLayout = null;
 pub var qsa_score_tf32_override: ?bool = null;
 var qsa_score_tf32_env: ?bool = null;
 var qsa_score_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+var qsa_score_narrow_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_score_kernel_builds: usize = 0;
 
 /// Test seam: false keeps the composed chain.
@@ -138,10 +139,21 @@ pub const QSA_SCORE_KERNEL_HEADER = @import("../kv_quant_attn.zig").QSA_SCORE_KE
 // zero barriers). K stays 8 ascending 16-deep `op.run` calls: that is the stock tf32
 // GEMM's order and the bit-identity contract.
 pub const QSA_SCORE_KERNEL_SOURCE = kernelSource("kernels/attention/qsa_score.metal");
+pub const QSA_SCORE_NARROW_SOURCE = kernelSource("kernels/attention/qsa_score_narrow.metal");
+/// Max query rows served by `qsaScoreNarrow` (all Apple Silicon Macs, incl. M1-M4 verify widths).
+pub const QSA_SCORE_NARROW_MAX_ROWS: c_int = 8;
+/// Max query rows where pure-SIMD narrow scoring beats NAX matmul2d on M5+.
+pub const QSA_SCORE_NARROW_NAX_MAX_ROWS: c_int = 4;
+pub const QSA_SCORE_NARROW_NSG: c_int = 4;
+pub const QSA_SCORE_NARROW_BPS: c_int = 8;
+/// Minimum pooled blocks where pure-SIMD narrow scoring beats NAX matmul2d on M5+ (~64K ctx);
+/// non-NAX Macs take the SIMD kernel at every block count past the budget.
+pub const QSA_SCORE_NARROW_NAX_MIN_NB: c_int = 16384;
 
 const QsaScoreCfgKey = struct { nsg: c_int, rows: c_int, nb: c_int, layout: u8 };
 var qsa_score_cfgs = QsaCfgCache(QsaScoreCfgKey, 1){};
 var qsa_score_engaged_bits: OneShotBits = .{};
+var qsa_score_narrow_logged: bool = false;
 
 fn getQsaScoreKernel() !mlx.mlx_fast_metal_kernel {
     if (!verifyQmmNaxAvailable()) return error.NaxUnavailable;
@@ -305,7 +317,85 @@ pub fn qsaScoreFused(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array)
     return try qsaScoreFusedDispatch(s, q, pooled);
 }
 
+fn getQsaScoreNarrowKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_score_narrow_kernel_cached) |kk| return kk;
+    const input_names = [_][*:0]const u8{ "Q", "POOL" };
+    const output_names = [_][*:0]const u8{"OUT"};
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "msv_qsa_score_narrow",
+        in_vec,
+        out_vec,
+        QSA_SCORE_NARROW_SOURCE,
+        "",
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_score_narrow_kernel_cached = kernel;
+    return kernel;
+}
+
+/// Pure-SIMD narrow score sheet (1 <= S <= 4, 4 heads, D = 128, bf16): reads POOL once per
+/// block with Q held in bfloat4 registers, reaching ~92% DRAM bandwidth on M5+ and running
+/// without NAX on M1-M4. Null outside its eligible shapes.
+pub fn qsaScoreNarrow(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array) !?mlx.mlx_array {
+    if (!qsaScoreFusedEnabled() or !mlx.streamIsGpu(s)) return null;
+    if (q.ctx == null or pooled.ctx == null) return null;
+    if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(pooled) != 3) return null;
+    if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(pooled) != .bfloat16) return null;
+    const qs = mlx.getShape(q);
+    const ps = mlx.getShape(pooled);
+    if (qs[0] != 1 or qs[1] != 4 or qs[2] < 1 or qs[2] > QSA_SCORE_NARROW_MAX_ROWS or qs[3] != 128) return null;
+    if (ps[0] != 1 or ps[1] <= 0 or ps[2] != 128) return null;
+    if (!qsaPooledRowContiguous(pooled)) return null;
+    const rows = qs[2];
+    const nb = ps[1];
+    const blocks_per_tg = QSA_SCORE_NARROW_NSG * 2 * QSA_SCORE_NARROW_BPS;
+    const ntg = @divTrunc(nb + blocks_per_tg - 1, blocks_per_tg);
+    const kernel = try getQsaScoreNarrowKernel();
+    const config = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+    const o_shape = [_]c_int{ 1, rows, nb };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, ntg * QSA_SCORE_NARROW_NSG * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, QSA_SCORE_NARROW_NSG * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", QSA_SCORE_NARROW_NSG));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SVAL", rows));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BPS", QSA_SCORE_NARROW_BPS));
+    const inputs_arr = [_]mlx.mlx_array{ q, pooled };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, config, s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
+    if (!qsa_score_narrow_logged) {
+        qsa_score_narrow_logged = true;
+        log.info("[qsa-score-narrow] engaged (S={d} nb={d} nsg={d} bps={d})\n", .{ rows, nb, QSA_SCORE_NARROW_NSG, QSA_SCORE_NARROW_BPS });
+    }
+    return out;
+}
+
 pub fn qsaScoreSheet(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array, k32t: mlx.mlx_array, fused: bool) !mlx.mlx_array {
+    if (qsa_score_layout_override == null and q.ctx != null and pooled.ctx != null and
+        mlx.mlx_array_ndim(q) == 4 and mlx.mlx_array_ndim(pooled) == 3)
+    {
+        const rows = mlx.getShape(q)[2];
+        const nb = mlx.getShape(pooled)[1];
+        const narrow_ok = if (fused)
+            rows >= 1 and rows <= QSA_SCORE_NARROW_NAX_MAX_ROWS and nb >= QSA_SCORE_NARROW_NAX_MIN_NB
+        else
+            rows >= 1 and rows <= QSA_SCORE_NARROW_MAX_ROWS;
+        if (narrow_ok) {
+            if (try qsaScoreNarrow(s, q, pooled)) |narrow| return narrow;
+        }
+    }
     if (fused) {
         return (try qsaScoreFused(s, q, pooled)) orelse error.QsaScoreFusedDeclined;
     }

@@ -28,9 +28,41 @@ const launch: metal.Launch = .{
     .min_gen = 17,
 };
 
+const narrow_launch: metal.Launch = .{
+    .name = "msv_qsa_score_narrow",
+    .inputs = &.{ "Q", "POOL" },
+    .outputs = &.{"OUT"},
+    .source = score.QSA_SCORE_NARROW_SOURCE,
+    .header = "",
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+// Planted control: drops head 3 from the sum so gate `.shapes` must fail.
+const narrow_bad_source: [:0]const u8 = blk: {
+    const src = score.QSA_SCORE_NARROW_SOURCE;
+    const needle = "OUT[(long)r * nb + blk] = (r0 + r1) + (r2 + r3);";
+    const repl = "OUT[(long)r * nb + blk] = (r0 + r1) + r2;";
+    const idx = std.mem.indexOf(u8, src, needle) orelse @compileError("needle missing in qsa_score_narrow.metal");
+    break :blk src[0..idx] ++ repl ++ src[idx + needle.len ..];
+};
+
+const narrow_bad_launch: metal.Launch = .{
+    .name = "msv_qsa_score_narrow_bad_h3",
+    .inputs = &.{ "Q", "POOL" },
+    .outputs = &.{"OUT"},
+    .source = narrow_bad_source,
+    .header = "",
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
 pub const Score = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &launch,
+    narrow: bool = false,
     shape: Shape = undefined,
     q: []f64 = &.{},
     pool: []f64 = &.{},
@@ -38,6 +70,14 @@ pub const Score = struct {
 
     fn init(a: std.mem.Allocator) Score {
         return .{ .rig = metal.Rig.init(a) };
+    }
+
+    fn initNarrow(a: std.mem.Allocator) Score {
+        return .{ .rig = metal.Rig.init(a), .launch = &narrow_launch, .narrow = true };
+    }
+
+    fn initNarrowControl(a: std.mem.Allocator) Score {
+        return .{ .rig = metal.Rig.init(a), .launch = &narrow_bad_launch, .narrow = true };
     }
 
     pub fn deinit(self: *Score) void {
@@ -48,10 +88,24 @@ pub const Score = struct {
 
     /// The wrapper's dispatch: the base layout below 128 rows (4 simdgroups, 4 rows each over the heads), h4 from
     /// 128 (8 simdgroups of 16 rows); slab-strided groups along the blocks.
-    pub fn geometry(_: *const Score, shape: Shape) ?metal.Geometry {
+    pub fn geometry(self: *const Score, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.n < 1 or shape.k != D) return null;
         const rows: c_int = @intCast(shape.rows);
         const nb: c_int = @intCast(shape.n);
+        if (self.narrow) {
+            if (rows > score.QSA_SCORE_NARROW_MAX_ROWS) return null;
+            const blocks_per_tg = score.QSA_SCORE_NARROW_NSG * 2 * score.QSA_SCORE_NARROW_BPS;
+            const ntg = @divTrunc(nb + blocks_per_tg - 1, blocks_per_tg);
+            var g = metal.Geometry{
+                .grid = .{ ntg * score.QSA_SCORE_NARROW_NSG * 32, 1, 1 },
+                .tg = .{ score.QSA_SCORE_NARROW_NSG * 32, 1, 1 },
+            };
+            g.out(&.{ 1, rows, nb }, .float32);
+            g.int("NSG", score.QSA_SCORE_NARROW_NSG);
+            g.int("SVAL", rows);
+            g.int("BPS", score.QSA_SCORE_NARROW_BPS);
+            return g;
+        }
         const layout = score.qsaScoreLayoutFor(rows);
         const nsg = score.qsaScoreNsg(layout);
         const r_tg = score.qsaScoreRowsPerTg(layout, nsg);
@@ -149,7 +203,10 @@ pub const Score = struct {
 
     /// The shipped wrapper on the same operands (null where its probe or eligibility declines).
     fn wrapper(self: *Score) !?[]const u8 {
-        const out = (try score.qsaScoreFused(self.rig.stream(), self.args[0], self.args[1])) orelse return null;
+        const out = if (self.narrow)
+            (try score.qsaScoreNarrow(self.rig.stream(), self.args[0], self.args[1])) orelse return null
+        else
+            (try score.qsaScoreFused(self.rig.stream(), self.args[0], self.args[1])) orelse return null;
         defer _ = mlx.mlx_array_free(out);
         return try self.rig.bytesOf(&.{out});
     }
@@ -177,9 +234,66 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 1, .n = 513, .k = D }, .{ .rows = 8, .n = 2048, .k = D }, .{ .rows = 127, .n = 700, .k = D }, .{ .rows = 128, .n = 700, .k = D }, .{ .rows = 2048, .n = 2048, .k = D } },
         .known = relu_drops_nan,
     }, null);
+    try set.add(Score, .initNarrow(set.a), .{
+        .name = "qsa_score narrow f32 (1..4 rows, 4 heads, relu, summed; SIMD)",
+        .accum = .f32,
+        .depth = depth,
+        .out = .f32,
+        .nan = .propagate,
+        .tiles = .{ .{}, .{ .size = 64, .step = 1, .min = 513 }, .{} },
+        .served = &.{ .{ .rows = 1, .n = 513, .k = D }, .{ .rows = 2, .n = 2048, .k = D }, .{ .rows = 3, .n = 4097, .k = D }, .{ .rows = 4, .n = 16384, .k = D } },
+    }, null);
+    try set.add(Score, .initNarrowControl(set.a), .{
+        .name = "control: qsa_score narrow dropping head 3",
+        .accum = .f32,
+        .depth = depth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{.{ .rows = 2, .n = 2048, .k = D }},
+    }, .shapes);
 }
 
 // ── tests ──
+
+test "kernel contract sparse_block: qsa_score narrow passes all 4 device gates, catches control, matches wrapper" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try set.add(Score, .initNarrow(a), .{
+        .name = "qsa_score narrow f32 (1..4 rows, 4 heads, relu, summed; SIMD)",
+        .accum = .f32,
+        .depth = depth,
+        .out = .f32,
+        .nan = .propagate,
+        .tiles = .{ .{}, .{ .size = 64, .step = 1, .min = 513 }, .{} },
+        .served = &.{ .{ .rows = 1, .n = 513, .k = D }, .{ .rows = 2, .n = 2048, .k = D }, .{ .rows = 3, .n = 4097, .k = D }, .{ .rows = 4, .n = 16384, .k = D } },
+    }, null);
+    try set.add(Score, .initNarrowControl(a), .{
+        .name = "control: qsa_score narrow dropping head 3",
+        .accum = .f32,
+        .depth = depth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{.{ .rows = 2, .n = 2048, .k = D }},
+    }, .shapes);
+    var tally = kc.gates.Tally{};
+    try kc.gates.runAll(a, set.kernels.items, 0x5C04E, &tally);
+    try std.testing.expectEqual(@as(usize, 1), tally.passed);
+    try std.testing.expectEqual(@as(usize, 1), tally.caught);
+    try std.testing.expectEqual(@as(usize, 0), tally.problems());
+
+    var k = Score.initNarrow(a);
+    defer k.deinit();
+    for ([_]Shape{ .{ .rows = 1, .n = 513, .k = D }, .{ .rows = 3, .n = 4097, .k = D }, .{ .rows = 4, .n = 16384, .k = D } }) |shape| {
+        try std.testing.expect(try k.prepare(shape, .random, 7));
+        try k.run();
+        const ours = try a.dupe(u8, k.rig.outputBytes());
+        defer a.free(ours);
+        const theirs = (try k.wrapper()) orelse return error.Declined;
+        try std.testing.expectEqualSlices(u8, theirs, ours);
+    }
+}
 
 test "kernel contract sparse_block: the declared qsa_score launch is the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
