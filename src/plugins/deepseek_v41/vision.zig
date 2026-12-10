@@ -242,7 +242,10 @@ pub const Dsv41Vision = struct {
         };
         // Resident now, so the load is billed for the tower rather than the first image.
         self.external = try owned.toOwnedSlice(allocator);
-        errdefer self.deinit();
+        errdefer {
+            for (self.external) |*ext| ext.deinit();
+            allocator.free(self.external);
+        }
         try self.evalWeights();
         log.info("Vision encoder: DeepSeek-V4.1 ViT (depth={d}, hidden={d}, heads={d}, patch={d}, downsample={d})\n", .{
             config.vision_num_layers, hidden, self.heads, config.vision_patch_size, self.ds,

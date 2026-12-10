@@ -39,10 +39,6 @@ const LinearWeight = struct {
 // ── Vision Layer Weights ──
 
 /// DeepSeek-V4.1's tower (`modules.call`, the module archs' unit under `-Dunits`).
-pub fn initDsv41Tower(allocator: std.mem.Allocator, config: *const ModelConfig, weights: *const Weights) !dsv41_vision.Dsv41Vision {
-    return dsv41_vision.Dsv41Vision.init(allocator, config.*, weights);
-}
-
 pub fn initDsv41TowerQuant(allocator: std.mem.Allocator, config: *const ModelConfig, weights: *const Weights, quant: ?*@import("../../sdk/quant/outside.zig").Format) !dsv41_vision.Dsv41Vision {
     return dsv41_vision.Dsv41Vision.initWithQuant(allocator, config.*, weights, quant);
 }
