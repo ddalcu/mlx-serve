@@ -294,6 +294,7 @@ fn planProbe(
     active: []*Slot,
     rows: []const Planner.Row,
     decision: *Planner.Decision,
+    group_probes: u8,
     comptime source: ProbeSource,
 ) bool {
     const zero_widths: [Planner.MAX_ROWS]u8 = @splat(0);
@@ -301,8 +302,8 @@ fn planProbe(
     for (active, rows, 0..) |slot, row, i| {
         const gen = &slot.legacy_gen.?;
         candidate[i] = switch (source) {
-            .calibrate => Planner.probeWidth(gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
-            .recovery => gen.mtp_planner_recovery.width(gen.completion_tokens, gen.max_tokens -| gen.completion_tokens, row.cap, gen.mtp_planner_probes),
+            .calibrate => Planner.probeWidth(group_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
+            .recovery => gen.mtp_planner_recovery.width(gen.completion_tokens, gen.max_tokens -| gen.completion_tokens, row.cap, group_probes),
         } orelse return false;
     }
     const plain = prices.price(zero_widths[0..active.len]) orelse return false;
@@ -325,32 +326,13 @@ fn planProbe(
     return true;
 }
 
-/// Whether this group size already has a priced speculative candidate (`{1..1}` or `{2..2}`):
-/// model-wide calibration seeds acceptance history across group sizes, but wall-clock prices
-/// are per group size — an unpriced group size must still run its own calibration probes.
-fn groupSpecPriced(prices: *PlannerPrices, rows: []const Planner.Row) bool {
-    for ([_]u8{ 1, 2 }) |w| {
-        var widths: [Planner.MAX_ROWS]u8 = @splat(0);
-        var any = false;
-        for (rows, 0..) |row, i| {
-            widths[i] = @min(w, row.cap);
-            any = any or widths[i] > 0;
-        }
-        if (any and prices.price(widths[0..rows.len]) != null) return true;
-    }
-    return false;
-}
-
-pub fn seedProbesForGroup(seed_probes: u8, spec_priced: bool) u8 {
-    return if (spec_priced) seed_probes else 0;
-}
-
-/// The planner takes a request over once, starting it from the model's calibration.
-fn plannerOwn(xfm: *Transformer, gen: *Generator, spec_priced: bool) void {
+/// The planner takes a request over once, starting it from the model's pooled acceptance history.
+/// Calibration probe counts are tracked per group size on `xfm.mtp_group_calibration.probes_by_size`.
+fn plannerOwn(xfm: *Transformer, gen: *Generator, group_size: usize) void {
     if (!gen.mtp_planner_owned) {
         const seed = xfm.mtp_group_calibration.seed();
         gen.mtp_planner_history = seed.history;
-        gen.mtp_planner_probes = seedProbesForGroup(seed.probes, spec_priced);
+        gen.mtp_planner_probes = xfm.mtp_group_calibration.probesFor(group_size);
     }
     gen.mtp_planner_owned = true;
 }
@@ -392,12 +374,10 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         return false;
     }
     if (entry == .drain) {
-        var drain_prices = PlannerPrices.init(active);
-        const drain_priced = groupSpecPriced(&drain_prices, rows[0..active.len]);
         for (active, rows[0..active.len]) |slot, row| {
             const gen = &slot.legacy_gen.?;
             if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
-            if (row.cap > 0) plannerOwn(xfm, gen, drain_priced);
+            if (row.cap > 0) plannerOwn(xfm, gen, active.len);
             slot.planner_plain_transition = true;
             slot.mtp_plain_tick = row.cap > 0;
         }
@@ -423,17 +403,13 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         return true;
     }
     var prices = PlannerPrices.init(active);
-    const spec_priced = groupSpecPriced(&prices, rows[0..active.len]);
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
-        plannerOwn(xfm, &slot.legacy_gen.?, spec_priced);
+        plannerOwn(xfm, &slot.legacy_gen.?, active.len);
     };
     var decision = Planner.choose(rows[0..active.len], &prices);
     var probe = false;
     var recovering = false;
-    var probe_rounds: u8 = std.math.maxInt(u8);
-    for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
-        probe_rounds = @min(probe_rounds, slot.legacy_gen.?.mtp_planner_probes);
-    };
+    const probe_rounds = xfm.mtp_group_calibration.probesFor(active.len);
     if (!planner_depth_two_reject_logged and probe_rounds >= 12 and Planner.shouldProbe(decision, probe_rounds)) {
         var depth_two: [Planner.MAX_ROWS]u8 = @splat(0);
         var expected: f32 = 0;
@@ -445,9 +421,9 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         log.info("[mtp-planner] depth-two rejected price={any} expected_tokens={d:.2} plain_rate={d:.1}\n", .{ prices.price(depth_two[0..active.len]), expected, decision.plain_rate });
     }
     if (Planner.shouldProbe(decision, probe_rounds)) {
-        probe = planProbe(&prices, active, rows[0..active.len], &decision, .calibrate);
+        probe = planProbe(&prices, active, rows[0..active.len], &decision, probe_rounds, .calibrate);
     }
-    if (!probe and Planner.shouldProbe(decision, probe_rounds) and planProbe(&prices, active, rows[0..active.len], &decision, .recovery)) {
+    if (!probe and Planner.shouldProbe(decision, probe_rounds) and planProbe(&prices, active, rows[0..active.len], &decision, probe_rounds, .recovery)) {
         probe = true;
         recovering = true;
     }
@@ -498,6 +474,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     }
     if (changed or prime or probe) log.info("[mtp-planner] rows={d} widths={any} action={s} predicted_ms={d:.2} rate={d:.1} plain={d:.1}\n", .{ active.len, decision.widths[0..active.len], if (prime) "prime" else if (recovering) "recover" else if (probe) "calibrate" else "choose", decision.upper_ms, decision.rate, decision.plain_rate });
     if (pn > 0) {
+        if (probe and !recovering and !prime) xfm.mtp_group_calibration.recordProbeFor(active.len);
         try runBatchedMtpHeadTick(sch, positives[0..pn]);
     }
     if (zn > 0) try runBatchedDecodeTick(sch, plains[0..zn]);
@@ -1364,31 +1341,59 @@ test "probeEstimate reuses recurring width-1 price when plain ticks reset histor
     try testing.expect(prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain) > 100);
 }
 
-test "unpriced group size resets seeded probe count so new concurrency widths calibrate" {
+test "per-size probe counts calibrate mixed and shrinking groups without re-probing priced sizes" {
     var xfm: Transformer = undefined;
     xfm.round_cost = .{ .layout = .long };
     xfm.mtp_group_cost = .{};
+    xfm.mtp_group_calibration = .{};
     var model: LoadedModel = undefined;
     model.transformer = &xfm;
     var slots_storage: [4]Slot = undefined;
     var slots: [4]*Slot = undefined;
     for (&slots_storage, 0..) |*slot, i| {
         slot.model = &model;
+        slot.legacy_gen = .{
+            .max_tokens = 256,
+            .completion_tokens = 10,
+            .mtp_planner_owned = i == 0,
+            .mtp_planner_probes = if (i == 0) Planner.PROBES_DONE else 0,
+        };
         slots[i] = slot;
     }
-    var g2 = group_cost_mod.GroupShape{ .n = 2, .kv_format = 8, .head_format = 8 };
-    @memset(g2.rows[0..2], group_cost_mod.GroupShape.row(1, 1, 1, 0, 0, 2, 1));
-    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(g2, 18, &.{ 1, 1 }, &.{ 18, 18 }, .round);
+    // Size 2 already finished calibration; sizes 3 and 4 have not.
+    for (0..Planner.PROBES_DONE) |_| xfm.mtp_group_calibration.recordProbeFor(2);
+    try testing.expectEqual(Planner.PROBES_DONE, xfm.mtp_group_calibration.probesFor(2));
+    try testing.expectEqual(@as(u8, 0), xfm.mtp_group_calibration.probesFor(4));
+    try testing.expectEqual(@as(u8, 0), xfm.mtp_group_calibration.probesFor(3));
 
-    var g4 = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
-    @memset(g4.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 0, 0, 2, 1));
     const hist: Planner.History = .{};
-    const rows2 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist } };
-    const rows4 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist } };
-    var p2 = PlannerPrices{ .slots = slots[0..2], .geometry = g2 };
+    // Mixed group (size 4: owned slot 0 at PROBES_DONE + 3 fresh slots): plain priced, spec unpriced.
+    var g4 = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(g4.rows[0..4], group_cost_mod.GroupShape.row(0, 0, 0, 0, 0, 0, 0));
+    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(g4, 14, &.{ 1, 1, 1, 1 }, &.{ 14, 14, 14, 14 }, .round);
     var p4 = PlannerPrices{ .slots = slots[0..4], .geometry = g4 };
-    try testing.expect(groupSpecPriced(&p2, &rows2));
-    try testing.expect(!groupSpecPriced(&p4, &rows4));
-    try testing.expectEqual(Planner.PROBES_DONE, seedProbesForGroup(Planner.PROBES_DONE, true));
-    try testing.expectEqual(@as(u8, 0), seedProbesForGroup(Planner.PROBES_DONE, false));
+    const rows4 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist } };
+    var dec4 = Planner.choose(&rows4, &p4);
+    try testing.expect(planProbe(&p4, slots[0..4], &rows4, &dec4, xfm.mtp_group_calibration.probesFor(4), .calibrate));
+    try testing.expectEqual(@as(u8, 1), dec4.widths[0]);
+
+    // Shrinking group (size 4 finished calibrating, then drops to unpriced size 3): still calibrates size 3.
+    for (0..Planner.PROBES_DONE) |_| xfm.mtp_group_calibration.recordProbeFor(4);
+    var g3 = group_cost_mod.GroupShape{ .n = 3, .kv_format = 8, .head_format = 8 };
+    @memset(g3.rows[0..3], group_cost_mod.GroupShape.row(0, 0, 0, 0, 0, 0, 0));
+    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(g3, 12, &.{ 1, 1, 1 }, &.{ 12, 12, 12 }, .round);
+    var p3 = PlannerPrices{ .slots = slots[0..3], .geometry = g3 };
+    const rows3 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist } };
+    var dec3 = Planner.choose(&rows3, &p3);
+    try testing.expect(planProbe(&p3, slots[0..3], &rows3, &dec3, xfm.mtp_group_calibration.probesFor(3), .calibrate));
+    try testing.expectEqual(@as(u8, 1), dec3.widths[0]);
+
+    // Already-calibrated size 2 does not re-probe.
+    var g2 = group_cost_mod.GroupShape{ .n = 2, .kv_format = 8, .head_format = 8 };
+    @memset(g2.rows[0..2], group_cost_mod.GroupShape.row(0, 0, 0, 0, 0, 0, 0));
+    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(g2, 10, &.{ 1, 1 }, &.{ 10, 10 }, .round);
+    var p2 = PlannerPrices{ .slots = slots[0..2], .geometry = g2 };
+    const rows2 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist } };
+    var dec2 = Planner.choose(&rows2, &p2);
+    try testing.expect(!planProbe(&p2, slots[0..2], &rows2, &dec2, xfm.mtp_group_calibration.probesFor(2), .calibrate));
 }

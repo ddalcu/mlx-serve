@@ -52,12 +52,24 @@ pub const PRIOR_TRIALS: u16 = 8;
 pub const Calibration = struct {
     history: History = .{},
     probes: u8 = 0,
+    probes_by_size: [MAX_ROWS + 1]u8 = @splat(0),
 
     pub const Seed = struct { history: History, probes: u8 };
 
     pub fn observe(self: *Calibration, drafted: u32, retained: u32, probes: u8) void {
         self.history.observe(drafted, retained);
         self.probes = @max(self.probes, probes);
+    }
+
+    pub fn probesFor(self: Calibration, group_size: usize) u8 {
+        if (group_size == 0 or group_size >= self.probes_by_size.len) return PROBES_DONE;
+        return self.probes_by_size[group_size];
+    }
+
+    pub fn recordProbeFor(self: *Calibration, group_size: usize) void {
+        if (group_size > 0 and group_size < self.probes_by_size.len) {
+            self.probes_by_size[group_size] +|= 1;
+        }
     }
 
     pub fn seed(self: Calibration) Seed {
