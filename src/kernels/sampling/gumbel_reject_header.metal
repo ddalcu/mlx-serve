@@ -31,12 +31,12 @@ static inline float msv_filter_prob(float raw_logit, uint id, float inv_t, float
 }
 static inline uint msv_draw_bin(float m, float v) { return uint(metal::min(m - v, 31.0f)); }
 #define SD_CAP uint(TG)
-#define SD_VAL(j) msv_draw_val(float(x[j]) * inv_t)
+#define SD_VAL(j) msv_draw_val(float(use_d ? d_logits[base + (j)] : v_logits[base + (j)]) * inv_t)
 #define SD_INK ((!do_k) || k > kth || (k == kth && (base_k + ko++) < tk))
 #define SD_BARRIER threadgroup_barrier(metal::mem_flags::mem_threadgroup)
 #define SD_SHIFT(r) ((r) < 6u ? 27u - 5u * (r) : 0u)
 #define SD_BINS(r) ((r) < 6u ? 32u : 4u)
 #define SD_UP(r) ((r) < 6u ? 32u - 5u * (r) : 2u)
-#define SD_BASE(out_v, expr, with_ink) { uint c_ = 0u; uint ko = 0u; for (uint j = 0u; j < n; ++j) { const uint k = msv_float_key(SD_VAL(j)); const bool ink = with_ink && SD_INK; c_ += (expr) ? 1u : 0u; } \
+#define SD_BASE(out_v, expr, with_ink) { uint c_ = 0u; uint ko = 0u; for (uint j = 0u; j < n; ++j) { const uint k = msv_float_key(SD_VAL(j)); const bool ink = with_ink && SD_INK; (void)ink; c_ += (expr) ? 1u : 0u; } \
   const uint pre_ = metal::simd_prefix_exclusive_sum(c_); const uint tot_ = metal::simd_sum(c_); if (lane == 0u) pu[0][sg] = tot_; SD_BARRIER; \
   uint b_ = pre_; for (uint g = 0u; g < sg; ++g) b_ += pu[0][g]; out_v = b_; SD_BARRIER; }

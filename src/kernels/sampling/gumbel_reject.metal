@@ -15,8 +15,7 @@ const uint total_rows = uparams[3];
 const bool do_k = top_k > 0u && top_k < uint(V);
 const bool do_p = top_p < 1.0f;
 const bool is_stoch = row < draft_q_rows;
-const device T* vx = v_logits + size_t(row) * V + i0;
-const device T* dx = is_stoch ? (d_logits + size_t(row) * V + i0) : vx;
+const size_t base = size_t(row) * V + i0;
 const uint d_id = draft_ids[row];
 const uint ak0 = keys[row * 6u + 0u], ak1 = keys[row * 6u + 1u];
 const uint rk0 = keys[row * 6u + 2u], rk1 = keys[row * 6u + 3u];
@@ -37,7 +36,7 @@ uint last_k_q = 0u, last_i_q = 0u;
 
 const uint n_sides = is_stoch ? 2u : 1u;
 for (uint side = 0u; side < n_sides; ++side) {
-  const device T* x = (side == 0u) ? vx : dx;
+  const bool use_d = (side != 0u);
   float m = -INFINITY;
   uint max_i = 0u;
   {
@@ -299,7 +298,7 @@ if (!is_stoch) {
   if (m_p > -INFINITY) {
     for (uint j = 0u; j < n; ++j) {
       const uint id = i0 + j;
-      const float v = msv_draw_val(float(vx[j]) * inv_t);
+      const float v = msv_draw_val(float(v_logits[base + j]) * inv_t);
       if (v > -INFINITY) {
         const uint k = msv_float_key(v);
         if (k > last_k_p || (k == last_k_p && id <= last_i_p)) {
@@ -351,10 +350,10 @@ float best_p = -INFINITY;
 uint bi_p = 0xFFFFFFFFu;
 for (uint j = 0u; j < n; ++j) {
   const uint id = i0 + j;
-  const float vp_raw = float(vx[j]);
+  const float vp_raw = float(v_logits[base + j]);
   const float p_i = msv_filter_prob(vp_raw, id, inv_t, m_p, inv_z_p, last_k_p, last_i_p);
   if (p_i > 0.0f) {
-    const float q_i = msv_filter_prob(float(dx[j]), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q);
+    const float q_i = msv_filter_prob(float(d_logits[base + j]), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q);
     const float w = p_i - q_i;
     if (w > 0.0f) {
       const float sr = metal::precise::log(w) + msv_draw_gumbel(id, rk0, rk1);
