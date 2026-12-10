@@ -102,7 +102,7 @@ pub const GdnPrework = struct {
     beta: mlx.mlx_array, // [B, S, Hv] sigmoid(b)
 };
 /// Rows (batch*seq) the decode-width GDN fusions serve.
-pub const GDN_FUSED_MAX_ROWS: c_int = 64;
+pub const GDN_FUSED_MAX_ROWS: c_int = 16;
 
 pub var gdn_prefill_fused_override: ?bool = null;
 pub var gdn_prefill_engaged = false;
@@ -386,7 +386,8 @@ fn normGate(
     if (dv != 128 or !mlx.streamOnGpuDevice(s)) return null;
     const prefill = promptRows(prompt, seq, batch) or gdnPrefillFusedFor(seq, batch);
     if (!prefill and !gdnDecodeFusedEnabled()) return null;
-    if (!prefill and (seq < 1 or seq > GDN_FUSED_MAX_ROWS or batch < 1 or batch * seq > GDN_FUSED_MAX_ROWS)) return null;
+    const batch_decode = seq == 1 and batch >= 1 and batch <= 64;
+    if (!prefill and !batch_decode and (seq < 1 or seq > GDN_FUSED_MAX_ROWS or batch < 1 or batch * seq > GDN_FUSED_MAX_ROWS)) return null;
     const dt = mlx.mlx_array_dtype(y);
     inline for (.{ y, z, norm_w }, 0..) |arr, i| {
         if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(arr) != dt) {
