@@ -43,6 +43,8 @@ pub var mtp_verify_attn_output_calls: u64 = 0;
 pub var mtp_verify_lmhead_rows_calls: u64 = 0;
 
 pub const SharedProjKind = enum { qmatmul, mtp_rows, verify_rows };
+/// Joined-row attention/GDN/lm_head verify ceiling; above it, wide groups take merged [N, S].
+pub const VERIFY_JOINED_MAX_ROWS: c_int = 12;
 
 pub fn sharedGateRowsEligible(widths: []const c_int) bool {
     if (widths.len < 2 or widths.len > 8) return false;
@@ -277,7 +279,7 @@ fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array,
             mixedNaxShapeEnabled(qp.bits, qp.group_size, n, width) and width >= naxMinMForBits(qp.bits) and @mod(k, 256) == 0) return null;
         total += width;
     }
-    if (total != xs[1] or total > (if (wide) @as(c_int, 12) else 24)) return null;
+    if (total != xs[1] or total > (if (wide) VERIFY_JOINED_MAX_ROWS else 24)) return null;
     if (total == 12 and n >= 2048 and qp.bits == 8 and qp.group_size == 64) {
         if (try verifyWideProjection(s, x, w, sc, bi, 6)) |value| {
             mtp_verify_kernel_calls[0] +%= 1;

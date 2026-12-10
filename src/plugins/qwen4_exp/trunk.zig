@@ -191,7 +191,6 @@ pub const Trunk = struct {
     pub const advancePlePrev = @import("ple.zig").advancePlePrev;
     pub const pleAdvanceSerial = @import("ple.zig").pleAdvanceSerial;
     pub const pleClaimSpecCapture = @import("ple.zig").pleClaimSpecCapture;
-    pub const pleDeferrable = @import("ple.zig").pleDeferrable;
     pub const pleEmbedding = @import("ple.zig").pleEmbedding;
     pub const pleEmbeddingGpu = @import("ple.zig").pleEmbeddingGpu;
     pub const pleEvalIds = @import("ple.zig").pleEvalIds;
@@ -231,7 +230,6 @@ pub const Trunk = struct {
     // trunk/linear.zig
     pub const qmatmul = @import("trunk/linear.zig").qmatmul;
     pub const lmHeadProject = @import("trunk/linear.zig").lmHeadProject;
-    pub const quantParamsFor = @import("trunk/linear.zig").quantParamsFor;
     pub const quantParamsHinted = @import("trunk/linear.zig").quantParamsHinted;
     pub const mtpProjectionRows = @import("trunk/linear.zig").mtpProjectionRows;
     pub const verifyFeatureEnabled = @import("trunk/linear.zig").verifyFeatureEnabled;

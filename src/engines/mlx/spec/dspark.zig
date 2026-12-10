@@ -60,6 +60,10 @@ pub fn dsparkArmFor(sampling: SamplingParams, logprobs_n: u32) DsparkArm {
         logprobs_n == 0;
     if (!clean) return .off;
     const greedy = sampling.temperature < 0.01 or sampling.top_k == 1;
+    // DSpark latches greedy vs stochastic once at init, so an armed phase temp that crosses 0.01 stays serial.
+    if (sampling.think_bound != null) if (sampling.thinking_temperature) |tt| {
+        if (sampling.top_k != 1 and (tt < 0.01) != (sampling.temperature < 0.01)) return .off;
+    };
     if (greedy) return .greedy;
     return .stochastic;
 }
@@ -136,11 +140,7 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         }
         if (try staysPlain(self, pol, allocator)) return try self.dsparkPlainPipelined(allocator);
         pol.plain_watch = null;
-        if (self.has_pending_logits or self.has_pending_token) switch (try self.drainPipelineForSpec(allocator)) {
-            .drained => |tok| return try mtpSerialOneToken(allocator, tok),
-            .stopped => return null,
-            .already_clean, .stay_disabled => return error.PipelineHalfState,
-        };
+        if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
     }
     if (try self.checkStop()) return null; // t1 is this block's first emit: stop before drafting
     if (plugin_driver.nativeDrafter(self.xfm) != null) return nativeRound(self, allocator);
@@ -450,7 +450,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             verdicts[k] = stopPending(drawn[k], ids, asks[k].stops);
         } else {
             drawn[k] = greedyVerdict(ids, picks[row .. row + ids.len]);
-            verdicts[k] = drawn[k];
+            verdicts[k] = stopPending(drawn[k], ids, asks[k].stops);
             row += ids.len;
         }
         accepted[k] = verdicts[k].accepted;
@@ -469,7 +469,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
 
 /// What a greedy slot's round keeps: the drafts (`ids[1..]`) that are the trunk's pick for their row (`want[k]` follows
 /// `ids[k]`), and the pick after them.
-fn greedyVerdict(ids: []const u32, want: []const i32) Verdict {
+pub fn greedyVerdict(ids: []const u32, want: []const i32) Verdict {
     var a: u32 = 0;
     while (a + 1 < ids.len and want[a] == @as(i32, @intCast(ids[1 + a]))) a += 1;
     return .{ .accepted = a, .next_token = @intCast(want[a]) };
@@ -489,16 +489,26 @@ fn stackRows(logits: []const mlx.mlx_array, vocab: usize, s: mlx.mlx_stream) !ml
     return out;
 }
 
+fn drainDsparkPipeline(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    switch (try self.drainPipelineForSpec(allocator)) {
+        .drained => |tok| return try mtpSerialOneToken(allocator, tok),
+        .stopped => {
+            if (self.ssmWrittenInPlace() or self.xfm.ownsModuleDecodeState()) {
+                self.forwarded_stop = .{ self.next_token_id, 0 };
+                self.forwarded_stop_len = 1;
+            }
+            return null;
+        },
+        .already_clean, .stay_disabled => return error.PipelineHalfState,
+    }
+}
+
 /// One round of the served plugin's own drafter (`NativeDrafter.step`): its tokens and the trunk token after them.
 fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
     try plugin_settle.activate(self.xfm, &self.ctx);
     // A forced commit (`commitForcedTokens`) leaves its last token in the model's state, whatever `dspark_pol` is:
     // publish it and sample `t1` from its logits, so the drafter never takes it a second time.
-    if (self.has_pending_logits or self.has_pending_token) switch (try self.drainPipelineForSpec(allocator)) {
-        .drained => |tok| return try mtpSerialOneToken(allocator, tok),
-        .stopped => return null,
-        .already_clean, .stay_disabled => return error.PipelineHalfState,
-    };
+    if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
     const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens), abi.max_round_tokens - 1);
     var garbage: [spec_rounds.MAX_DRAFTS]u32 = undefined;
     const plan = try nativePlan(self, allocator, budget, &garbage);
@@ -590,7 +600,7 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     const round = if (self.dspark_stochastic)
         try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &copy, .context)
     else
-        try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &copy, cap);
+        try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &copy, cap, self.eos_token_ids);
     self.noteCopy(n, round.accepted);
     if (self.dspark_pol) |*pol| pol.copy.observe(found.?.suffix, @intCast(n), round.accepted);
     return self.commitDsparkRound(allocator, round, st.n);
@@ -621,7 +631,7 @@ pub fn dsparkStep(self: *Generator, allocator: std.mem.Allocator, comptime mod: 
     const round = if (self.dspark_stochastic)
         try self.dsparkStochasticRound(allocator, mod, mdl, t1, accepted_cap, null, .model)
     else
-        try mod.dsparkRound(mdl, allocator, &mdl.dec_state.?, t1, accepted_cap);
+        try mod.dsparkRound(mdl, allocator, &mdl.dec_state.?, t1, accepted_cap, self.eos_token_ids);
     return self.commitDsparkRound(allocator, round, mdl.dec_state.?.n);
 }
 
@@ -673,7 +683,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const round = if (self.dspark_stochastic)
         try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &d, .model)
     else
-        try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap);
+        try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap, self.eos_token_ids);
     const verify_ms = msSince(&verify_watch);
     if (d.len == 0) samplePlainMs(self, verify_ms);
     for (d.confidence[0..d.len], 0..) |c, k| {
@@ -740,7 +750,8 @@ pub fn nextDraw(self: *Generator) SamplingParams {
 pub fn dsparkStochasticRound(self: *Generator, allocator: std.mem.Allocator, comptime mod: type, mdl: anytype, t1: u32, accepted_cap: u32, copy: ?*const mod.DsparkDraft, source: DraftSource) !mod.DsparkRound {
     var pending = if (copy) |d| try mod.dsparkBeginWith(mdl, allocator, &mdl.dec_state.?, t1, d) else try mod.dsparkBegin(mdl, allocator, &mdl.dec_state.?, t1);
     defer pending.deinit();
-    const verdict = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, null, draftRule(self.dspark_typical, source == .context));
+    const drawn = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, null, draftRule(self.dspark_typical, source == .context));
+    const verdict = stopPending(drawn, pending.verify[0 .. pending.b + 1], self.eos_token_ids);
     pending.lapVerify(mdl);
 
     const round = try mod.dsparkFinish(mdl, allocator, &mdl.dec_state.?, &pending, verdict.accepted, verdict.next_token);
@@ -753,7 +764,7 @@ pub const Verdict = struct { accepted: u32, next_token: u32 };
 
 /// A drawn block ends on its stop id (`ids` = `t1`, then the drafts): accepted, the stop is the token pending after
 /// the drafts before it, so its row is never committed and the turn ends as often as the trunk ends it.
-fn stopPending(v: Verdict, ids: []const u32, stops: []const u32) Verdict {
+pub fn stopPending(v: Verdict, ids: []const u32, stops: []const u32) Verdict {
     for (ids[1 .. 1 + v.accepted], 0..) |id, k| {
         if (std.mem.indexOfScalar(u32, stops, id) != null) return .{ .accepted = @intCast(k), .next_token = id };
     }
@@ -1281,6 +1292,14 @@ test "dsparkArmFor: greedy and stochastic arms gate on clean sampling" {
     try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6 }, 5));
     var c: Constraint = undefined;
     try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6, .constraint = &c }, 0));
+    // Phase temperature stays stochastic when both phases are sampled, falls back serial if armed and crossing 0.01,
+    // and leaves greedy requests unaffected when no think bound is armed.
+    const forced = [_]u32{11};
+    var tb = @import("../../../sdk/request/forced.zig").ThinkBound{ .budget = 100, .opener_id = 10, .closer_id = 11, .forced = &forced, .in_think = true };
+    try testing.expectEqual(Generator.DsparkArm.stochastic, Generator.dsparkArmFor(.{ .temperature = 0.6, .thinking_temperature = 0.9, .think_bound = &tb }, 0));
+    try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6, .thinking_temperature = 0.0, .think_bound = &tb }, 0));
+    try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.0, .thinking_temperature = 0.9, .think_bound = &tb }, 0));
+    try testing.expectEqual(Generator.DsparkArm.greedy, Generator.dsparkArmFor(.{ .temperature = 0.0, .thinking_temperature = 0.9 }, 0));
 }
 
 test "dsv4: stochastic dspark engages at sampled temperature and keeps the exit invariant (DSV4_MINI)" {
@@ -1548,4 +1567,184 @@ test "samplePlainMs: concurrent requests share model plain-step learning without
     samplePlainMs(&b, 400);
     try testing.expect(xfm.dspark_plain.ms < 33.5);
     try testing.expectEqual(xfm.dspark_plain.ms, b.dspark_pol.?.plain.ms);
+}
+
+test "dsparkStep forwards stop ids to module dsparkRound and dsparkStochasticRound stops before first EOS" {
+    const FakeMod = struct {
+        const DsparkDraft = struct { ids: []const u32 };
+        const DsparkPhases = dsv4_mod.DsparkPhases;
+        const DsparkRound = dsv4_mod.DsparkRound;
+        const DsparkPending = struct {
+            vl_g: mlx.mlx_array,
+            verify: []const u32,
+            b: usize,
+            pub fn deinit(self: *@This()) void {
+                _ = mlx.mlx_array_free(self.vl_g);
+            }
+            pub fn lapVerify(_: *@This(), _: anytype) void {}
+        };
+        const DecState = struct { n: usize = 10 };
+        const Mdl = struct {
+            vocab: usize = 8,
+            s: mlx.mlx_stream,
+            ds_draft_ns: u64 = 0,
+            dec_state: ?DecState = DecState{},
+            seen_stops: []const u32 = &.{},
+        };
+
+        pub fn dsparkRound(m: *Mdl, a: std.mem.Allocator, st: *DecState, t1: u32, accepted_cap: usize, stops: []const u32) !DsparkRound {
+            m.seen_stops = stops;
+            const ids = [_]u32{ t1, 5, 2, 7 };
+            const want = [_]i32{ 5, 2, 7, 6 };
+            const cap_len = @min(ids.len, accepted_cap +| 1);
+            const v = stopPending(greedyVerdict(ids[0..cap_len], want[0..cap_len]), &ids, stops);
+            st.n += v.accepted + 1;
+            const tokens = try a.dupe(u32, ids[0 .. v.accepted + 1]);
+            return .{ .tokens = tokens, .next_token = v.next_token, .accepted = v.accepted };
+        }
+        pub fn dsparkBeginWith(m: *Mdl, _: std.mem.Allocator, _: *DecState, _: u32, d: *const DsparkDraft) !DsparkPending {
+            // 4 rows x 8 vocab: argmaxes match d.ids[1..4] = {5, 2(EOS), 7}, then 6.
+            var logits: [32]f32 = @splat(0);
+            logits[0 * 8 + 5] = 100;
+            logits[1 * 8 + 2] = 100;
+            logits[2 * 8 + 7] = 100;
+            logits[3 * 8 + 6] = 100;
+            const shape = [_]c_int{ 4, 8 };
+            const arr = mlx.mlx_array_new_data(&logits, &shape, 2, .float32);
+            errdefer _ = mlx.mlx_array_free(arr);
+            var out = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&out, arr));
+            _ = mlx.mlx_array_free(arr);
+            _ = m;
+            return .{ .vl_g = out, .verify = d.ids, .b = 3 };
+        }
+        pub fn dsparkBegin(_: *Mdl, _: std.mem.Allocator, _: *DecState, _: u32) !DsparkPending {
+            unreachable;
+        }
+        pub fn dsparkFinish(_: *Mdl, a: std.mem.Allocator, st: *DecState, pending: *DsparkPending, accepted: usize, next_token: u32) !DsparkRound {
+            st.n += accepted + 1;
+            const tokens = try a.dupe(u32, pending.verify[0 .. accepted + 1]);
+            return .{ .tokens = tokens, .next_token = next_token, .accepted = @intCast(accepted) };
+        }
+        pub fn dsparkObserve(_: *Mdl, _: DsparkPhases) void {}
+    };
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const ids = [_]u32{ 1, 5, 2, 7 }; // t1=1, drafts=[5, EOS=2, 7]
+    const draft: FakeMod.DsparkDraft = .{ .ids = &ids };
+    const eos = [_]u32{2};
+
+    var xfm: Transformer = undefined;
+    xfm.s = s;
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.eos_token_ids = &eos;
+    gen.dspark_typical = null;
+    gen.dspark_typical_rounds = 0;
+    gen.dspark_stochastic = false;
+    gen.dspark_attempted = 0;
+    gen.dspark_accepted_tokens = 0;
+    gen.next_token_id = 1;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 16;
+    gen.step = 10;
+    gen.last_cache_clear_step = 10;
+    var cache: @TypeOf(gen.ctx.cache.*) = undefined;
+    cache.step = 10;
+    gen.ctx = undefined;
+    gen.ctx.cache = &cache;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.prng = std.Random.DefaultPrng.init(42);
+
+    // 1. Greedy dsparkStep delegates to FakeMod.dsparkRound with gen.eos_token_ids: keeps [1, 5], next=2, state +2.
+    {
+        var mdl: FakeMod.Mdl = .{ .s = s };
+        gen.sampling = .{ .temperature = 0 };
+        const step_res = (try dsparkStep(&gen, testing.allocator, FakeMod, &mdl)).?;
+        defer testing.allocator.free(step_res.tokens);
+        try testing.expectEqualSlices(u32, &eos, mdl.seen_stops);
+        try testing.expectEqualSlices(u32, &.{ 1, 5 }, step_res.tokens);
+        try testing.expectEqual(@as(u32, 2), gen.next_token_id);
+        try testing.expectEqual(@as(usize, 12), mdl.dec_state.?.n);
+    }
+
+    // 2. Stochastic round cuts before EOS=2: keeps [1, 5], next_token=2, state advances by 2 (not 4).
+    {
+        var mdl: FakeMod.Mdl = .{ .s = s };
+        gen.sampling = .{ .temperature = 0.7, .seed = 42, .draw = 0 };
+        var r = try dsparkStochasticRound(&gen, testing.allocator, FakeMod, &mdl, 1, 10, &draft, .model);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqualSlices(u32, &.{ 1, 5 }, r.tokens);
+        try testing.expectEqual(@as(u32, 2), r.next_token);
+        try testing.expectEqual(@as(usize, 12), mdl.dec_state.?.n);
+    }
+}
+
+test "dspark plain-to-draft drain on pending EOS records forwarded_stop_len=1" {
+    const plugin_cfg = @import("../plugin/config.zig");
+    const plugin_drv = @import("../plugin/driver.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const table: abi.ModelTable = .{
+        .name = .of("dspark_fake"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = undefined,
+        .weights = undefined,
+        .spec = null,
+    };
+    var binding = plugin_cfg.Binding{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    var bound: plugin_drv.Bound = .{ .table = &table, .model = undefined };
+    var xfm: Transformer = undefined;
+    xfm.s = s;
+    xfm.plugin = &bound;
+    xfm.config = .{ .plugin = &binding };
+    xfm.ssm_entries = null;
+    xfm.moe_seq_offset = 0;
+    xfm.vision_embeddings = null;
+
+    const eos = [_]u32{2};
+    const tok_i32: i32 = 2;
+    const shape = [_]c_int{1};
+    const logits_shape = [_]c_int{ 1, 1, 4 };
+    var logits_buf = [_]f32{ 0, 0, 1, 0 };
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = xfm.defaultCtx();
+    gen.done = false;
+    gen.dspark_enabled = true;
+    gen.dspark_pol = .{};
+    gen.sampling = .{};
+    gen.logprobs_n = 0;
+    gen.step = 1;
+    gen.max_tokens = 10;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    const clock = @import("../../../sdk/testing/clock.zig");
+    var clk = clock.Frozen.init(std.testing.io);
+    gen.timer = io_util.Stopwatch.init(clk.io());
+    gen.generated_ids = .empty;
+    gen.eos_token_ids = &eos;
+    gen.consecutive_pad = 0;
+    gen.has_pending_token = true;
+    gen.pending_token = mlx.mlx_array_new_data(&tok_i32, &shape, 1, .int32);
+    gen.has_pending_logits = true;
+    gen.pending_logits = mlx.mlx_array_new_data(&logits_buf, &logits_shape, 3, .float32);
+    defer if (gen.has_pending_logits) {
+        _ = mlx.mlx_array_free(gen.pending_logits);
+    };
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+
+    try testing.expectEqual(@as(?DrafterStepResult, null), try nextDspark(&gen, testing.allocator));
+    try testing.expect(gen.done);
+    try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
+    try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
 }

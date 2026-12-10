@@ -30,17 +30,22 @@ const areas = .{
     @import("../../../plugins/ltx/contract.zig"),
     @import("../../../plugins/ming_tts/contract.zig"),
     @import("../../quant/gguf/contract.zig"),
-    @import("../../quant/exl3/contract.zig"),
     @import("../../blocks/mlp/contract.zig"),
     @import("../../quant/contract.zig"),
     @import("../../blocks/dit/contract.zig"),
     @import("../../blocks/linear/contract.zig"),
     @import("../../blocks/moe/contract.zig"),
+    @import("../../../plugins/inkling2/moe_verify_nax/contract.zig"),
+    @import("../../../plugins/inkling2/vsample/contract.zig"),
     @import("../../../plugins/deepseek_v4/contract.zig"),
     @import("../../../plugins/deepseek_v41/contract.zig"),
     @import("../../../plugins/idol/contract.zig"),
     @import("../../../plugins/inkling2/contract.zig"),
+    @import("../../../plugins/inkling2/decode_nax/contract.zig"),
     @import("../../../plugins/acestep/contract.zig"),
+    @import("../../blocks/vae/contract.zig"),
+    @import("../../../plugins/yue2/contract.zig"),
+    @import("../../../plugins/trellis2/contract.zig"),
 };
 
 pub const Set = @import("set.zig").Set;

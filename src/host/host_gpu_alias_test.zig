@@ -8,7 +8,7 @@ const std = @import("std");
 const abi = @import("../abi/host.zig");
 const env = @import("../env.zig");
 const mlx = @import("../mlx/ffi.zig");
-const impl = @import("plugin_host_impl.zig");
+const impl = @import("../sdk/host_process.zig");
 
 const testing = std.testing;
 const has_shims = @import("builtin").os.tag == .macos;

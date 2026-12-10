@@ -13,6 +13,8 @@
 "Force" = "强制";
 "Selective" = "严格筛选";
 "Lower values favor predictable replies; higher values add variety. 0 is greedy." = "较低值使回复更可预测；较高值增加多样性。0 使用贪心采样。";
+"Thinking temperature" = "思考温度";
+"Temperature used while inside a thinking block; Temperature applies to the answer. 0 is greedy." = "思考块内使用的温度；回复使用温度设置。0 使用贪心采样。";
 "Keep the smallest token pool covering this probability. 1 keeps all tokens." = "保留覆盖该概率的最小 token 集合。1 保留所有 token。";
 "Discourage tokens already used, regardless of how often they appeared. 0 disables the penalty." = "降低已使用 token 的概率，不考虑出现次数。0 禁用惩罚。";
 "Min-p" = "最低相对概率（Min-p）";
@@ -1172,6 +1174,7 @@
 "On your network" = "在你的网络上";
 "On-Device" = "设备端";
 "On: each denoising step sends a small still built by projecting the latent straight to RGB — enough to see the shot taking form, but flat and soft compared with the finished clip, which is decoded by the VAE. Off (default): no preview. It is not free — every step solves for the clean latent and copies the previewed frame to the CPU." = "开：每个去噪步都会发送一张小尺寸静帧，由潜变量直接投影到 RGB 得到 —— 足以看清画面逐渐成形，但相比由 VAE 解码的成片，它更平、更软。关（默认）：不显示预览。预览并非没有代价 —— 每一步都要解出干净的潜变量，并把预览帧复制到 CPU。";
+"On: each denoising step sends a small still built by projecting the latent straight to RGB — enough to see the image taking form, but flat and soft compared with the finished image, which is decoded by the VAE. Off (default): no preview." = "开：每个去噪步都会发送一张小尺寸静帧，由潜变量直接投影到 RGB 得到 —— 足以看清画面逐渐成形，但相比由 VAE 解码的成图，它更平、更软。关（默认）：不显示预览。";
 "On: the model stays resident so the next generation is instant. Off (default): it's unloaded to free GPU memory." = "开启：模型常驻内存，下一次生成即刻开始。关闭（默认）：卸载模型以释放 GPU 内存。";
 "One of the most capable models this app can run — excellent at coding and at multi-step “agent” tasks like using tools and following a plan, and it reads images too. It also ships with a built-in speed trick that lets it draft and double-check several words at once, so it feels noticeably faster than a plain model this size." = "本应用能运行的最强模型之一 —— 擅长编码，也擅长使用工具、按计划执行这类多步“Agent”任务，而且还能读图。它还内置了一项加速技巧，可以一次草拟并复核多个词，因此体感上明显比同规模的普通模型更快。";
 "One of the strongest models here" = "这里最强的模型之一";
@@ -1382,7 +1385,6 @@
 "Requires the hermes CLI: curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash" = "需要 hermes CLI：curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash";
 "Requires the omp CLI: curl -fsSL https://omp.sh/install | sh" = "需要 omp CLI：curl -fsSL https://omp.sh/install | sh";
 "Requires the opencode CLI: curl -fsSL https://opencode.ai/install | bash" = "需要 opencode CLI：curl -fsSL https://opencode.ai/install | bash";
-"Requires the opencode2 CLI: npm install -g @opencode/cli" = "需要 opencode2 CLI：npm install -g @opencode/cli";
 "Requires the pi CLI (pi.dev): curl -fsSL https://pi.dev/install.sh | sh" = "需要 pi CLI（pi.dev）：curl -fsSL https://pi.dev/install.sh | sh";
 "Researcher" = "研究员";
 "Reset" = "重置";
@@ -2073,7 +2075,8 @@
 "KV cache %@" = "KV 缓存 %@";
 "Working %@" = "运行中 %@";
 "Continuous batching, decode attention requant, and the SSD prefix cache. Server-launch flags — restart to apply." = "连续批处理、解码注意力重量化，以及 SSD 前缀缓存。属服务器启动参数 —— 需重启生效。";
-"Keep n-gram table in memory (Qwen3.8-Flash-Next)" = "将 n-gram 表保留在内存中（Qwen3.8-Flash-Next）";
+"Read n-gram table from disk (Qwen3.8-Flash-Next)" = "从磁盘读取 n-gram 表（Qwen3.8-Flash-Next）";
+"Saves about 30 GB while Qwen3.8 Flash Next is loaded. Off means automatic: the server keeps the table on the GPU only when your Mac has room for it and a full-length conversation." = "加载 Qwen3.8 Flash Next 期间节省约 30 GB 内存。关闭表示自动：只有当您的 Mac 有足够内存同时容纳该表和完整长度的对话时，服务器才会把该表保留在 GPU 上。";
 "Memory: about 30 GB more while Qwen3.8-Flash-Next is loaded." = "内存：加载 Qwen3.8-Flash-Next 时多占约 30 GB。";
 "Check for Updates" = "检查更新";
 "Compare every model with its Hugging Face repo" = "将每个模型与其 Hugging Face 仓库比对";
@@ -2209,7 +2212,6 @@
 "Keep recent conversations in memory so follow-ups start faster." = "把最近的对话保留在内存中，后续回复更快开始。";
 "How many conversations to keep in memory." = "保留在内存中的对话数量。";
 "The most memory the conversation cache may use; leave blank to choose automatically." = "对话缓存可用的最大内存，留空则自动设置。";
-"Faster long-context Qwen3.8 Flash Next replies for about 30 GB of extra memory." = "多占用约 30 GB 内存，让 Qwen3.8 Flash Next 在长对话中更快回复。";
 "Save conversations to disk so they pick up quickly after a restart." = "把对话保存到磁盘，重启后也能快速继续。";
 "The most disk space the SSD cache may use." = "SSD 缓存可用的最大磁盘空间。";
 "The most memory loaded models may use before one is unloaded." = "已加载模型可用的最大内存，超出时会卸载一个模型。";
@@ -2229,6 +2231,7 @@
 "A star helps other people find mlx-serve." = "点个星标能帮助更多人发现 mlx-serve。";
 "News, benchmarks and plans, with questions and bug reports welcome." = "新闻、基准测试和计划，也欢迎提问和报告问题。";
 "Next" = "下一首";
+"templates.next" = "下一步";
 "Web UI" = "网页界面";
 "Open the web UI in your browser" = "在浏览器中打开网页界面";
 "Language" = "语言";
@@ -2335,6 +2338,7 @@
 "Rendered whole by this machine, over your network." = "由这台机器通过你的网络完整渲染。";
 "Rendered by this Mac." = "由这台 Mac 渲染。";
 "Machines for this storyboard" = "此分镜使用的机器";
+"Another pairing is still waiting for its cable address. Try again when it is done." = "另一次配对仍在等待线缆获得地址，请在它完成后再试。";
 "Connect the Thunderbolt cable first." = "请先连接 Thunderbolt 线缆。";
 "Linux PC" = "Linux 电脑";
 "Windows PC" = "Windows 电脑";
@@ -2524,6 +2528,10 @@
 "Quit MLX-Serve" = "退出 MLX-Serve";
 "Keep running when I press ⌘Q" = "按 ⌘Q 时保持运行";
 "⌘Q closes the window and the server keeps running. Quit in the menu bar still stops both." = "⌘Q 关闭窗口，服务器继续运行。菜单栏中的“退出”仍会同时停止两者。";
+"Restart the server if it exits on its own" = "服务器自行退出时重新启动";
+"Starts it again with the same settings, up to five times, before showing the crash report." = "在显示崩溃报告之前，以相同设置重新启动，最多五次。";
+"Restarting after a crash (try %lld of %lld): %@" = "崩溃后正在重新启动（第 %lld 次，共 %lld 次）：%@";
+"Restarting it: %@" = "正在重新启动：%@";
 
 /* MiniMax-H3-Image */
 "MiniMax's H3 image model — photoreal detail and sharp in-image text from 4 to 16 megapixels, and edits that combine up to 16 pictures, in six steps. MiniMax-H3-Image Community License (not for use in the EU, UK, South Korea or the US)." = "MiniMax 的 H3 图像模型——400 万到 1600 万像素下的写实细节与清晰的图中文字，编辑时最多可组合 16 张图片，只需六步。MiniMax-H3-Image 社区许可（不可在欧盟、英国、韩国或美国使用）。";
@@ -2754,8 +2762,12 @@
 "Host runs one model across this Mac and another over Thunderbolt; worker lends this Mac to another Mac's host." = "主机通过雷雳连接在本机与另一台 Mac 之间共同运行同一模型；工作节点则将本机算力借给另一台主机使用。";
 "By layers: each Mac runs its own layers in turn, fast with little traffic. By experts: both Macs work on every layer at once." = "按层拆分：每台 Mac 依次运行各自负责的层，通信量小、速度快。按专家拆分：两台 Mac 同时处理每一层。";
 "The model both Macs serve together; the other Mac needs the same model in its library." = "两台 Mac 共同运行的模型；另一台 Mac 的模型库中也需要有相同模型。";
-"Thunderbolt port" = "雷雳端口";
-"The port the cable to the other Mac is in." = "连接另一台 Mac 线缆所插入的端口。";
+"Thunderbolt cables" = "雷雳线缆";
+"Cable %d" = "线缆 %d";
+"Add cable" = "添加线缆";
+"Remove this cable" = "移除这条线缆";
+"No cable in %@." = "%@ 未插入线缆。";
+"The ports the cables to the other Mac are in, one row per cable. Cable 1 here is cable 1 on the other Mac, so list the cables in the same order on both Macs." = "连接另一台 Mac 的线缆所插入的端口，每条线缆一行。这台 Mac 上的线缆 1 就是另一台 Mac 上的线缆 1，因此请在两台 Mac 上按相同顺序列出线缆。";
 "Host address" = "主机地址";
 "Where the worker finds the host; leave blank to use the Thunderbolt link." = "工作节点连接主机的地址；留空则直接使用雷雳链路。";
 "Hot prefix cache" = "热前缀缓存";
@@ -2863,8 +2875,6 @@
 "Our smartest model, for 256 GB" = "旗舰级最强模型，面向 256 GB 内存";
 "DeepSeek's newest frontier model, running natively on Apple Silicon through MLX, for top-tier reasoning, coding and agent work. It wakes only a fraction of itself per word (mixture of experts), holds around a million words of context, and reads images. This is our own iQ-MLX conversion at 3 bits per weight: about 224 GB that stays in memory plus a 203 GB lookup table read from disk as it runs, so it wants a Mac with 256 GB of memory and the 427 GB download on a fast SSD (raise the GPU wired limit and close other apps to fit a useful context)." = "DeepSeek 最新前沿模型，通过 MLX 在 Apple Silicon 上原生运行，适用于顶级推理、编程和 Agent 任务。每词元仅激活一小部分参数（混合专家），支持约百万词上下文并支持识图。此版本为我们的 iQ-MLX 3-bit 量化转换版：约 224 GB 常驻内存，另有 203 GB 查找表在运行时从磁盘读取，因此建议配备 256 GB 内存的 Mac 及高速 SSD（约 427 GB 下载体积；请提高 GPU wired limit 并关闭其他应用以腾出充足上下文空间）。";
 "Qwen's largest model here — 125 billion parameters, of which it wakes only about 6 billion per word (mixture of experts), so it answers at a pace closer to a mid-size model than to one this big. Reasoning, coding and agent work at the same level as DeepSeek-V4-Flash, it reads images, and it ships with a built-in speed trick that drafts and double-checks several words at once. This is our own calibrated build at 4.7 bits per weight, about 100 GB on disk, of which a 32 GB lookup table stays on disk while it runs, so it fits a Mac with 96 GB of memory." = "这里体积最大的 Qwen 模型 —— 1250 亿参数，每词元仅激活约 60 亿（混合专家），因此响应速度接近中型模型。推理、编程与 Agent 能力与 DeepSeek-V4-Flash 同级，支持识图，并自带多词元并行草稿与校验加速。此版本为我们的 4.7-bit 校准量化版，磁盘占用约 100 GB，其中 32 GB 查找表在运行时保留于磁盘，因此可在 96 GB 内存的 Mac 上运行。";
-"EXL3 Variant for 64 GB Macs" = "面向 64 GB Mac 的 EXL3 变体";
-"The same 125 billion parameter Qwen 3.8 Flash-Next, packed by the Sushi project to about 2 bits per weight so it fits a Mac with 64 GB of memory. Fewer bits means a smaller download and less memory, at a small cost in answer quality. Part of the download is a lookup table that stays on disk while it runs." = "同款 1250 亿参数 Qwen 3.8 Flash-Next，由 Sushi 项目压缩至约 2-bit 每权重，使其可在 64 GB 内存的 Mac 上运行。更低位数意味着下载更小、内存占用更低，但回答质量略有取舍。部分下载内容为运行时保留在磁盘的查找表。";
 "Our smartest model: deep reasoning, coding and agent work." = "旗舰级最强模型：深度推理、编程与 Agent 任务。";
 "MTP head (built in)" = "MTP 预测头（内置）";
 "DFlash2 drafter" = "DFlash2 草稿模型";
@@ -3091,3 +3101,6 @@
 "1.8x slower" = "慢 1.8 倍";
 "2.9x slower" = "慢 2.9 倍";
 "d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused." = "d1 不是聊天模型。它是 LiquidAI 的决策模型：根据答案位置的下一个 Token 分布为每个问题的选项打分，不生成任何输出 Token。d1-2B 一次前向最多读取 16 个问题，还能回答多选与数值估计；D1-3B 一次读取一个问题。d1-2B 还能读取图片；音频会被拒绝。";
+"Intelligence: %lld" = "智能：%lld";
+"Speed: %lld" = "速度：%lld";
+"A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "由外部插件提供的决策模型。它不是聊天模型：它针对状态回答带类型的问题，并给出校准后的概率。";

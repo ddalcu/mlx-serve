@@ -185,7 +185,7 @@ async function mockServer(models, routes) {
     req.on("data", (c) => chunks.push(c));
     req.on("end", async () => {
       const body = Buffer.concat(chunks);
-      calls.push({ method: req.method, url: req.url, body });
+      calls.push({ method: req.method, url: req.url, body, auth: req.headers.authorization });
       if (req.url === "/v1/models") return res.end(JSON.stringify({ data: models }));
       if (req.url === "/v1/unload-model") return res.end("{}");
       const route = routes[req.url];
@@ -240,8 +240,9 @@ test("film.mjs song sings takes with YuE2, keeps the one that sang the lyrics an
   try {
     const dir = tmp(), lyrics = join(dir, "lyrics.txt");
     writeFileSync(lyrics, LYRICS);
-    const env = { ...process.env, MLX_SERVE_URL: srv.url };
+    const env = { ...process.env, MLX_SERVE_URL: srv.url, MLX_SERVE_API_KEY: "k" };
     const { stdout } = await run("node", [join(SKILL, "film.mjs"), "song", join(dir, "film"), "--lyrics", lyrics, "--style", "pop", "--takes", "2", "--max", "30"], { env });
+    assert.deepEqual([...new Set(srv.calls.map((c) => c.auth))], ["Bearer k"]);
     const music = srv.calls.filter((c) => c.url === "/v1/audio/music-generations").map((c) => JSON.parse(c.body));
     assert.deepEqual(music.map((m) => [m.model, m.seed, m.duration_seconds]), [["ddalcu/YuE2-3B-MLX-Serve-8bit", 7, 30], ["ddalcu/YuE2-3B-MLX-Serve-8bit", 108, 30]]);
     assert.deepEqual(srv.calls.filter((c) => c.url === "/v1/unload-model").map((c) => JSON.parse(c.body).model), ["ddalcu/YuE2-3B-MLX-Serve-8bit", "org/whisper"]);

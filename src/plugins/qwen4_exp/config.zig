@@ -13,6 +13,10 @@ const mrope = @import("../../sdk/vision/mrope.zig");
 
 pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" };
 
+/// Coarse readout width for Qwen4's MTP draft rerank: exact top-32 trunk rescoring makes the
+/// shortlist width-insensitive, so 2-bit preserves acceptance while cutting coarse head reads.
+pub const QWEN4_DRAFT_HEAD_BITS: u8 = 2;
+
 pub fn isModelType(t: []const u8) bool {
     for (model_types) |m| if (std.mem.eql(u8, t, m)) return true;
     return false;
@@ -67,7 +71,8 @@ pub const Config = struct {
 
     num_experts: u32 = 0,
     num_experts_per_tok: u32 = 0,
-    /// A Sushi pack: routed experts in EXL3 (`expert_quant`, read by `toModelConfig`).
+    /// The pack names `expert_quant`: its routed experts are in a format only the outside quant plugin claiming the
+    /// pack reads (`outside.zig`).
     expert_quant: bool = false,
     /// The pack names `trunk_quant`: its trunk linears are in a format only the outside quant plugin claiming the
     /// pack reads (`outside.zig`).
@@ -875,6 +880,7 @@ pub fn facts(c: *Config) abi.Parsed {
         // the target's own temperature.
         .policy = .{ .drafter_ok = false, .mtp_group_solo = true, .draft_temperature = 1.0 },
     };
+    p.mtp_coarse_bits = QWEN4_DRAFT_HEAD_BITS;
     p.placeholder_ids = .{
         .image = c.image_token_id,
         .video = c.video_token_id,

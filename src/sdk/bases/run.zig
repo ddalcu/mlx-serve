@@ -36,6 +36,8 @@ pub const Run = struct {
     mask_add: Array = .{},
     /// `Ctx.mask_add_global_only`.
     mask_add_global_only: bool = false,
+    /// `Ctx.bidirectional` (`Forward.bidirectional`).
+    bidirectional: bool = false,
     /// Evaluate the residual after every this many layers and after the last (0 = never; `Forward.eval_every`).
     eval_every: u32 = 0,
     /// `Ctx.capture_spec`.
@@ -59,9 +61,12 @@ pub const Run = struct {
     embeds: Array = .{},
     /// `Ctx.offload` (`Forward.offload`).
     offload: ?*const abi.Offload = null,
+    /// `Forward.ssm_checkpoints`: absolute positions after which a prompt forward files its recurrent state through
+    /// `CacheOps.checkpoint`. Read by the model that serves it (`Caps.folds_prompt_tail`).
+    prompt_checkpoints: []const u64 = &.{},
 
     pub fn ctx(r: *const Run, g: *Graph, shared: *const block.Shared) Ctx {
-        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree };
+        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree };
     }
 
     /// The embedded rows `h` with the media rows at their placeholders (a prompt chunk only, as the engine splices).
@@ -132,6 +137,12 @@ pub const head_tail_rows: c_int = 32;
 const qmm_rows_min: c_int = 16;
 comptime {
     if (head_tail_rows < qmm_rows_min) @compileError("head_tail_rows under qmm_rows_min: the last row's bits would move");
+}
+
+/// `f.ssm_checkpoints`, or none from a host whose `Forward` ends before it.
+pub fn promptCheckpoints(f: *const abi.Forward) []const u64 {
+    if (f.size < @offsetOf(abi.Forward, "ssm_checkpoints") + @sizeOf(@FieldType(abi.Forward, "ssm_checkpoints"))) return &.{};
+    return f.ssm_checkpoints.slice();
 }
 
 /// A forward's results, owned by its graph: logits `[slots, vocab]` (last row) or `[slots * rows, vocab]`, and the
@@ -206,6 +217,11 @@ fn mropeHalf(g: *Graph, x: Array, i: c_int) !Array {
 }
 
 fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.ForwardOut, slots: usize) !void {
+    const bidirectional = f.size >= @offsetOf(abi.Forward, "bidirectional") + @sizeOf(bool) and f.bidirectional;
+    if (bidirectional) {
+        if (!(@hasDecl(Base, "serves_bidirectional") and Base.serves_bidirectional)) return error.BidirectionalUnsupported;
+        if (slots != 1 or f.positions.slice()[0] != 0 or f.mode == .verify or f.row_exact) return error.BidirectionalNeedsWholePrompt;
+    }
     var g = Graph.init(m.a, m.s);
     defer g.deinit();
     const ids = try tokenIds(&g, m.a, f, slots);
@@ -233,6 +249,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
         .mask = if (f.key_mask.ctx != null) try g.reshape(.{ .ctx = f.key_mask.ctx }, &.{ @intCast(slots), 1, 1, @intCast(f.rows) }) else .{},
         .mask_add = .{ .ctx = f.mask_add.ctx },
         .mask_add_global_only = f.maskAddGlobalOnly(),
+        .bidirectional = bidirectional,
         .media_offset = f.media_offset,
         .placeholders = m.placeholders,
         .embeds = .{ .ctx = f.embeds.ctx },
@@ -243,6 +260,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
             .attn = .{ .depth = .{ .ctx = f.tree.depth.ctx }, .path = .{ .ctx = f.tree.path.ctx }, .max_depth = f.tree.max_depth },
         },
         .pipeline_every = f.pipeline_every,
+        .prompt_checkpoints = promptCheckpoints(f),
     };
     const res = try Base.forward(&m.weights, &m.shared, &g, ids, r);
     if (caps.len > 0) {
@@ -350,4 +368,15 @@ test "run: a head_tail last-row head reads the final's last rows only" {
         try std.testing.expectEqual(k.reads, H.rows);
         if (k.logits == .last_row) try std.testing.expectEqual(@as(c_int, 1), ops.shape(out.logits)[0]);
     }
+}
+
+// Bar: a prompt forward's checkpoint positions reach the base's run as the host sent them, and a host whose `Forward`
+// ends before them sends none.
+test "run: a prompt forward's checkpoints are the Forward's, none from an older host" {
+    const at = [_]u64{ 4097, 8193 };
+    var f: abi.Forward = .{ .mode = .prefill, .rows = 8, .tokens = .{} };
+    f.ssm_checkpoints = .of(&at);
+    try std.testing.expectEqualSlices(u64, &at, promptCheckpoints(&f));
+    f.size = @offsetOf(abi.Forward, "ssm_checkpoints");
+    try std.testing.expectEqual(@as(usize, 0), promptCheckpoints(&f).len);
 }

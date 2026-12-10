@@ -2,7 +2,10 @@
 //! kernel, then the mix, or on NAX the up projection with the mix in its epilogue (`upMix`).
 const std = @import("std");
 const env = @import("../../../env.zig");
-const kernelSource = @import("../../../mlx/kernels.zig").source;
+const kernel_text = @import("../../../mlx/kernels.zig");
+const kernelSource = kernel_text.source;
+/// The norm runs a thread per 4 hidden values, 1024 a group at hidden 4096: it takes the 1024-thread bound.
+pub const norm_source = kernelSource("kernels/hc/hc_prefill_norm.metal") ++ kernel_text.tg1024_tail;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 
@@ -47,7 +50,7 @@ fn getKernel(which: usize) !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(ins);
     const outs = if (which == 0) mlx.mlx_vector_string_new_data(&no, no.len) else mlx.mlx_vector_string_new_data(&mo, mo.len);
     defer _ = mlx.mlx_vector_string_free(outs);
-    const k = mlx.mlx_fast_metal_kernel_new(if (which == 0) "msv_hc_prefill_norm" else "msv_hc_prefill_mix", ins, outs, if (which == 0) kernelSource("kernels/hc/hc_prefill_norm.metal") else kernelSource("kernels/hc/hc_prefill_mix.metal"), "", true, false);
+    const k = mlx.mlx_fast_metal_kernel_new(if (which == 0) "msv_hc_prefill_norm" else "msv_hc_prefill_mix", ins, outs, if (which == 0) norm_source else kernelSource("kernels/hc/hc_prefill_mix.metal"), if (which == 0) kernel_text.tg1024_header else "", true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
     kernels[which] = k;
     return k;

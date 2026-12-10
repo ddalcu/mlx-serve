@@ -99,7 +99,7 @@ pub fn blocksFor(comptime ty: GgmlType) [:0]const u8 {
 
 /// The emitters and helpers of the Metal dialect, in front of the type's own decoders.
 pub fn headerFor(comptime ty: GgmlType) [:0]const u8 {
-    return @embedFile("metal/blocks/common.h") ++ blocksFor(ty);
+    return @embedFile("metal/blocks/common.h") ++ (if (ty == .mxfp4) @import("../fp4.zig").SCALE_HEADER else "") ++ blocksFor(ty);
 }
 
 /// The matrix units' tensor ops, for `gather_nax`.
@@ -1127,6 +1127,59 @@ test "GPU dequant equals the CPU reference for every type this backend serves" {
     }
 }
 
+test "GPU dequant of MXFP4 on every e8m0 scale code and every e2m1 code is MLX's mxfp4 dequant bit for bit (0xff NaN, -0)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const ty: GgmlType = .mxfp4;
+    // 4 rows of 64 blocks: block b has scale code b and nibble bytes cycling every e2m1 code in both halves.
+    const rows: usize = 4;
+    const in: usize = 64 * 32;
+    var blocks: [256 * 17]u8 = undefined;
+    for (0..256) |b| {
+        blocks[b * 17] = @intCast(b);
+        for (0..16) |j| blocks[b * 17 + 1 + j] = @intCast((b + j * 17) % 256);
+    }
+    const rb = rowBytes(ty, @intCast(in));
+    const packed_rows = try std.testing.allocator.alloc(u8, rows * rb);
+    defer std.testing.allocator.free(packed_rows);
+    if (isSplit(ty, @intCast(in))) packRows(ty, @intCast(in), packed_rows, &blocks) else @memcpy(packed_rows, blocks[0..packed_rows.len]);
+    const w = mlx.mlx_array_new_data(packed_rows.ptr, &[_]c_int{ @intCast(rows), @intCast(rb) }, 2, .uint8);
+    defer _ = mlx.mlx_array_free(w);
+    const got = try dequantize(ty, w, .float32, s);
+    defer _ = mlx.mlx_array_free(got);
+    // The same codes in MLX's mxfp4 layout: element e of a block in nibble e (low first), ggml's element j the low
+    // nibble of byte j and j + 16 its high nibble.
+    var words: [256 * 4]u32 = @splat(0);
+    var scales: [256]u8 = undefined;
+    for (0..256) |b| {
+        scales[b] = @intCast(b);
+        for (0..32) |e| {
+            const q = blocks[b * 17 + 1 + (e % 16)];
+            const code: u32 = if (e < 16) q & 0xF else q >> 4;
+            words[b * 4 + e / 8] |= code << @intCast(4 * (e % 8));
+        }
+    }
+    const mw = mlx.mlx_array_new_data(&words, &[_]c_int{ @intCast(rows), @intCast(in / 8) }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(mw);
+    const ms = mlx.mlx_array_new_data(&scales, &[_]c_int{ @intCast(rows), @intCast(in / 32) }, 2, .uint8);
+    defer _ = mlx.mlx_array_free(ms);
+    var want = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(want);
+    try mlx.check(mlx.mlx_dequantize(&want, mw, ms, .{ .ctx = null }, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(4), "mxfp4", .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
+    const g = try readF32(got, rows * in);
+    const m = try readF32(want, rows * in);
+    var differ: usize = 0;
+    for (g, m, 0..) |a, b, i| {
+        const same = if (std.math.isNan(b)) std.math.isNan(a) else @as(u32, @bitCast(a)) == @as(u32, @bitCast(b));
+        if (!same) {
+            if (differ < 8) std.debug.print("mxfp4 element {d} (scale code {d}): gguf {e}, MLX {e}\n", .{ i, i / 32, a, b });
+            differ += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), differ);
+}
+
 test "linear equals a CPU dot product on the matvec (1 and several rows) and the 2-row fallback path" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
@@ -1913,12 +1966,18 @@ test "gatherSwiGLU equals two gathers and MLX's SwiGLU bit for bit, at the decod
     }
 }
 
-// Bar: fused down projection + weighted sum matches gatherLinear -> multiply -> sum_axis.
+// Bar: fused down projection + weighted sum matches gatherLinear -> multiply -> sum_axis to the chain's bf16 roundings.
 test "gatherDownReduce equals gatherLinear + weighted sum for IQ2/IQ3/K-quant banks" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var prng = std.Random.DefaultPrng.init(31);
+    // Keyed draws: the data must not depend on the tests that ran before this one in the process.
+    var keys = [_]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    defer for (keys) |k| {
+        _ = mlx.mlx_array_free(k);
+    };
+    for (&keys, 0..) |*k, i| try mlx.check(mlx.mlx_random_key(k, 31 + @as(u64, @intCast(i))));
     const k_exp: c_int = 8;
     const tokens: c_int = 2;
     inline for ([_]GgmlType{ .iq2_s, .iq3_xxs, .iq3_s, .q4_k }) |ty| {
@@ -1943,10 +2002,10 @@ test "gatherDownReduce equals gatherLinear + weighted sum for IQ2/IQ3/K-quant ba
 
         var x = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x);
-        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ 1, tokens, k_exp, in }, 4, .bfloat16, 0, 1, .{ .ctx = null }, s));
+        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ 1, tokens, k_exp, in }, 4, .bfloat16, 0, 1, keys[0], s));
         var wts = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wts);
-        try mlx.check(mlx.mlx_random_normal(&wts, &[_]c_int{ 1, tokens, k_exp }, 3, .bfloat16, 0.15, 0.05, .{ .ctx = null }, s));
+        try mlx.check(mlx.mlx_random_normal(&wts, &[_]c_int{ 1, tokens, k_exp }, 3, .bfloat16, 0.15, 0.05, keys[1], s));
         var raw_ids: [tokens * k_exp]u32 = undefined;
         for (&raw_ids) |*id| id.* = prng.random().uintLessThan(u32, 4);
         const ids = mlx.mlx_array_new_data(&raw_ids, &[_]c_int{ 1, tokens, k_exp }, 3, .uint32);
@@ -1977,21 +2036,25 @@ test "gatherDownReduce equals gatherLinear + weighted sum for IQ2/IQ3/K-quant ba
         defer std.testing.allocator.free(got_v);
         const ref_v = try testValues(ref, s);
         defer std.testing.allocator.free(ref_v);
-        var max_diff: f32 = 0;
-        var max_abs: f32 = 0;
-        for (got_v, ref_v) |a, b| {
-            max_diff = @max(max_diff, @abs(a - b));
-            max_abs = @max(max_abs, @abs(b));
-        }
-        try std.testing.expect(max_diff <= @max(@as(f32, 0.0625), max_abs * 0.01));
+        // Each output's own terms bound it: the chain rounds every expert's down output and its weighted product to bf16,
+        // and both sides round the sum (2^-8 each).
+        var abs_prod = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(abs_prod);
+        try mlx.check(mlx.mlx_abs(&abs_prod, prod, s));
+        var mag = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mag);
+        try mlx.check(mlx.mlx_sum_axis(&mag, abs_prod, -2, false, s));
+        const mag_v = try testValues(mag, s);
+        defer std.testing.allocator.free(mag_v);
+        for (got_v, ref_v, mag_v) |a, b, m| try std.testing.expect(@abs(a - b) <= 0x1p-7 * (m + @abs(b)));
 
         // Shared-expert tail arm: matches ref + sigmoid(logit) * shared_down.
         var sh_down = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sh_down);
-        try mlx.check(mlx.mlx_random_normal(&sh_down, &[_]c_int{ 1, tokens, @intCast(n_rows) }, 3, .bfloat16, 0, 0.5, .{ .ctx = null }, s));
+        try mlx.check(mlx.mlx_random_normal(&sh_down, &[_]c_int{ 1, tokens, @intCast(n_rows) }, 3, .bfloat16, 0, 0.5, keys[2], s));
         var logit = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(logit);
-        try mlx.check(mlx.mlx_random_normal(&logit, &[_]c_int{ 1, tokens, 1 }, 3, .bfloat16, 0, 1.0, .{ .ctx = null }, s));
+        try mlx.check(mlx.mlx_random_normal(&logit, &[_]c_int{ 1, tokens, 1 }, 3, .bfloat16, 0, 1.0, keys[3], s));
         const got_sh = (try gatherDownReduce(.{ .ty = ty }, x, bank, ids, wts, .{ .down = sh_down, .logit = logit }, s)).?;
         defer _ = mlx.mlx_array_free(got_sh);
         var sig_l = mlx.mlx_array_new();
@@ -2007,13 +2070,10 @@ test "gatherDownReduce equals gatherLinear + weighted sum for IQ2/IQ3/K-quant ba
         defer std.testing.allocator.free(gs_v);
         const rs_v = try testValues(ref_sh, s);
         defer std.testing.allocator.free(rs_v);
-        var sh_diff: f32 = 0;
-        var sh_abs: f32 = 0;
-        for (gs_v, rs_v) |a, b| {
-            sh_diff = @max(sh_diff, @abs(a - b));
-            sh_abs = @max(sh_abs, @abs(b));
-        }
-        try std.testing.expect(sh_diff <= @max(@as(f32, 0.0625), sh_abs * 0.01));
+        const sg_v = try testValues(sh_gated, s);
+        defer std.testing.allocator.free(sg_v);
+        // The gated shared term adds two roundings of itself (sigmoid, product) and one of the sum.
+        for (gs_v, rs_v, mag_v, ref_v, sg_v) |a, b, m, r, sh| try std.testing.expect(@abs(a - b) <= 0x1p-7 * (m + @abs(r) + @abs(sh) + @abs(b)));
     }
 }
 

@@ -10,6 +10,8 @@ const log = @import("../../sdk/util/log.zig");
 const crt = @import("../../sdk/util/crt.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const gen_sse = @import("../../sdk/media/progress.zig");
+const preview = @import("../../sdk/media/preview.zig");
+const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
 const tok_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const mage_flow = @import("../mage_flow/mage_flow.zig");
 const h3 = @import("../minimax_h3/h3.zig");
@@ -173,7 +175,20 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
             _ = mlx.mlx_clear_cache();
             if (progress) |p| {
                 if (p.boundary()) return error.Cancelled;
-                p.emit("Generating", @intCast(i + 1), steps);
+                const step_n: u32 = @intCast(i + 1);
+                preview_mlx.step(
+                    p,
+                    &sg,
+                    x,
+                    out.video,
+                    @floatCast(sigmas[i + 1]),
+                    preview.minimax_h3,
+                    H3PreviewCtx{ .lat_h = lat_h, .lat_w = lat_w },
+                    unpackH3Preview,
+                    "Generating",
+                    step_n,
+                    steps,
+                );
             }
             log.info("[minimax-h3-image] step {d}/{d} sigma {d:.4} ({d} ms)\n", .{ i + 1, steps, sigmas[i], clock.lap() });
         }
@@ -209,6 +224,15 @@ const Lap = struct {
         return now - self.t;
     }
 };
+
+const H3PreviewCtx = struct {
+    lat_h: u32,
+    lat_w: u32,
+};
+
+fn unpackH3Preview(pg: *ops.Graph, x0: A, ctx: H3PreviewCtx) !A {
+    return pg.adopt(try h3.unpatchifyVideoRows(x0, 1, ctx.lat_h, ctx.lat_w, pg.s));
+}
 
 /// Raw ids, no special tokens and no chat template, kept to `MAX_PROMPT_TOKENS`. Caller owns.
 fn encodeIds(a: std.mem.Allocator, tok: *tok_mod.Tokenizer, text: []const u8) ![]i32 {
@@ -313,5 +337,81 @@ test "minimax_h3_image: the image VAE reconstructs a smooth picture through its 
     for (out, px) |o, p| err += @abs(o - p);
     err /= px.len;
     try std.testing.expect(err < 0.05);
+}
+
+test "minimax_h3_image live: the Latent2RGB preview resembles the decoded image (MINIMAX_H3_IMAGE_MODEL)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const raw = std.c.getenv("MINIMAX_H3_IMAGE_MODEL") orelse return error.SkipZigTest;
+    const dir = std.mem.sliceTo(raw, 0);
+    if (dir.len == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const cfg_path = try std.fs.path.join(a, &.{ dir, "config.json" });
+    defer a.free(cfg_path);
+    const cfg_json = try std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), cfg_path, a, .limited(1 << 20));
+    defer a.free(cfg_json);
+    const g = try config.geometry(a, cfg_json);
+    const vae_path = try std.fs.path.join(a, &.{ dir, "image_vae.safetensors" });
+    defer a.free(vae_path);
+    var vw = try model_mod.loadWeightsSingleFile(a, vae_path);
+    defer vw.deinit();
+    var enc = try vae.Encoder.load(a, &vw, s);
+    defer enc.deinit();
+    var dec = try vae.Decoder.load(a, &vw, g.h3.vae, mlx.mlx_dtype.float32, s);
+    defer dec.deinit();
+
+    const px_side: u32 = 256;
+    const buf = try preview.perceptualTestFrame(a, px_side, vae.VAE_RATIO);
+    defer a.free(buf);
+    var og = ops.Graph.init(a, s);
+    defer og.deinit();
+    const img = try og.fromSlice(f32, buf, &.{ 1, 3, 1, px_side, px_side });
+    const moments = try og.adopt(try enc.imageMoments(img, a, s));
+    const lat = try og.contiguous(try og.adopt(try enc.normalize(try og.sliceAxis(moments, 1, 0, 24), s)));
+    try ops.eval(lat);
+    const lshp = mlx.getShape(lat);
+    const lc: u32 = @intCast(lshp[1]);
+    const lh: u32 = @intCast(lshp[3]);
+    const lw: u32 = @intCast(lshp[4]);
+    try std.testing.expectEqual(preview.minimax_h3.channels(), lc);
+    const ldata = mlx.mlx_array_data_float32(lat) orelse return error.NoPixelData;
+    const lat_host = ldata[0 .. @as(usize, lc) * lh * lw];
+
+    const fit = try a.alloc(u8, @as(usize, lh) * lw * 3);
+    defer a.free(fit);
+    preview.latentSliceToRgb(preview.minimax_h3, lat_host, 1, lh, lw, 0, fit);
+    const ctrl_map = preview.goldenAngleControlMap(24);
+    const ctrl = try a.alloc(u8, @as(usize, lh) * lw * 3);
+    defer a.free(ctrl);
+    preview.latentSliceToRgb(ctrl_map, lat_host, 1, lh, lw, 0, ctrl);
+
+    const dec_raw = try og.contiguous(try og.adopt(try vae.decodeImage(&dec, lat, a, s)));
+    try ops.eval(dec_raw);
+    const pshp = mlx.getShape(dec_raw);
+    const oh: usize = @intCast(pshp[2]);
+    const ow: usize = @intCast(pshp[3]);
+    const pdata = mlx.mlx_array_data_float32(dec_raw) orelse return error.NoPixelData;
+    const decoded = try a.alloc(u8, oh * ow * 3);
+    defer a.free(decoded);
+    for (0..oh) |y| for (0..ow) |x| for (0..3) |c| {
+        const u = pdata[c * oh * ow + y * ow + x] * 255.0;
+        decoded[(y * ow + x) * 3 + c] = @intFromFloat(@min(255.0, @max(0.0, u)));
+    };
+    const decoded_small = try preview.boxDownsampleRgb(a, decoded, @intCast(ow), @intCast(oh), lw, lh);
+    defer a.free(decoded_small);
+
+    const corr_fit = preview.rgbCorrelation(fit, decoded_small);
+    const corr_ctrl = preview.rgbCorrelation(ctrl, decoded_small);
+    const chroma_fit = preview.rgbChromaCorrelation(fit, decoded_small);
+    const chroma_ctrl = preview.rgbChromaCorrelation(ctrl, decoded_small);
+    std.debug.print(
+        "[h3-image-preview] latent={d}x{d}x{d} decode={d}x{d} corr_fit={d:.4} corr_huewheel={d:.4} chroma_fit={d:.4} chroma_huewheel={d:.4}\n",
+        .{ lc, lh, lw, oh, ow, corr_fit, corr_ctrl, chroma_fit, chroma_ctrl },
+    );
+    try std.testing.expect(corr_fit > 0.6);
+    try std.testing.expect(corr_fit > corr_ctrl + 0.3);
+    try std.testing.expect(chroma_fit > 0.7);
+    try std.testing.expect(chroma_fit > chroma_ctrl + 0.3);
 }
 

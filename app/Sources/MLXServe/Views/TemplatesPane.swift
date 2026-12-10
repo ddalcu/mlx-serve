@@ -870,7 +870,9 @@ private struct WriteStep: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Button { run.writeLines(app: appState) } label: {
-                    Text(template.writesOwnLines ? "Next" : template.kind == .audio ? "Write the lyrics" : "Write the lines")
+                    Text(verbatim: template.writesOwnLines
+                         ? L10n.text("templates.next", fallback: "Next")
+                         : L10n.text(template.kind == .audio ? "Write the lyrics" : "Write the lines"))
                         .font(.app(.value, weight: .semibold))
                 }
                 .buttonStyle(.borderedProminent)

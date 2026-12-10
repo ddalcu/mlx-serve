@@ -113,36 +113,8 @@ pub fn diskBudgetFromFreeSpace(operator_cap: u64, free_bytes: u64, volume_bytes:
     return budget;
 }
 
-/// macOS `struct statfs`, leading fields only; the rest is slack. std has no binding for it.
-const DarwinStatfs = extern struct {
-    f_bsize: u32,
-    f_iosize: i32,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    tail: [4096]u8,
-};
-
-/// Linux glibc `struct statfs` (LP64: __fsword_t = long, fsblkcnt_t = unsigned long).
-const LinuxStatfs = extern struct {
-    f_type: i64,
-    f_bsize: i64,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    f_fsid: extern struct { val: [2]i32 },
-    f_namelen: i64,
-    f_frsize: i64,
-    f_flags: i64,
-    f_spare: [4]i64,
-};
-
-const StatfsBuf = if (builtin.os.tag.isDarwin()) DarwinStatfs else LinuxStatfs;
-extern "c" fn statfs(path: [*:0]const u8, buf: *StatfsBuf) c_int;
+const StatfsBuf = @import("../../../../sdk/util/statfs.zig").Statfs;
+const statfs = @import("../../../../sdk/util/statfs.zig").statfs;
 extern "kernel32" fn GetDiskFreeSpaceExA(path: [*:0]const u8, avail: *u64, total: *u64, free: ?*u64) callconv(.winapi) i32;
 extern fn msv_volume_free_for_use(path: [*:0]const u8) u64;
 
@@ -1116,13 +1088,25 @@ pub const DiskTier = struct {
         if (self.writer) |w| w.drain();
     }
 
+    pub const PersistDeadline = struct {
+        limit_ms: i64,
+        shutdown_ms: ?*const std.atomic.Value(i64) = null,
+
+        pub fn untilMs(self: PersistDeadline) i64 {
+            const shutdown = self.shutdown_ms orelse return self.limit_ms;
+            const armed = shutdown.load(.acquire);
+            return if (armed > 0) @min(self.limit_ms, armed) else self.limit_ms;
+        }
+    };
+
     /// `drainWriter` bounded by `deadline_ms` on `clock` (any type with `nowMs() i64`). At the
     /// deadline whatever is still queued is fenced, so neither this call nor `deinit` writes it;
     /// each entry keeps its last landed manifest. Returns the bytes dropped.
-    pub fn drainWriterUntil(self: *DiskTier, clock: anytype, deadline_ms: i64) u64 {
+    pub fn drainWriterUntil(self: *DiskTier, clock: anytype, deadline: PersistDeadline) u64 {
         const w = self.writer orelse return 0;
         while (true) {
-            const left_ms = deadline_ms - clock.nowMs();
+            const now = clock.nowMs();
+            const left_ms = deadline.untilMs() - now;
             if (left_ms <= 0) break;
             // Short waits, so the deadline is read on the caller's clock.
             const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@min(left_ms, 50)), .clock = .boot } };
@@ -7889,7 +7873,7 @@ test "DiskTier: the shutdown drain fences what is still queued at its deadline, 
         try testing.expect(tier.writer != null);
         tier.writer.?.setPaused(true);
         _ = try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
-        try testing.expect(tier.drainWriterUntil(PastClock{}, 1_000) > 0);
+        try testing.expect(tier.drainWriterUntil(PastClock{}, .{ .limit_ms = 1_000 }) > 0);
     }
     var rescanned = try DiskTier.init(testing.allocator, io, base, "fp-deadline", 0, 128);
     defer rescanned.deinit();

@@ -348,14 +348,12 @@ private struct MiniCapability: View {
     private var tip: some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(CapabilityTip.lines(for: pick), id: \.self) { line in
-                Text(L10n.text(line)).font(.app(.caption))
+                Text(verbatim: line).font(.app(.caption))
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
-        .shadow(radius: 4, y: 2)
+        .glassEffect(.regular, in: .rect(cornerRadius: 6))
         .allowsHitTesting(false)
     }
 
@@ -2190,15 +2188,16 @@ private struct LocalModelRow: View {
             // replaced by an In-use badge rather than merely greyed out, so the
             // click produces visible feedback.
             HStack(spacing: 6) {
-                if model.isChatPickable {
+                switch ModelRowActions.useKind(for: model, rows: appState.server.allModels) {
+                case .chat:
                     if useState == .idle {
                         UseModelButton(path: model.path, name: model.name)
                     } else {
                         ModelUseBadge(state: useState)
                     }
-                } else if isDecisionModelType(model.modelType) {
+                case .decision:
                     UseDecisionModelButton(path: model.path, name: model.name)
-                } else if let modality = MediaModality.of(modelType: model.mediaModelType, path: model.path, rows: appState.server.allModels) {
+                case .media(let modality):
                     // A media checkpoint is a real, loadable, servable model —
                     // it just is not a CHAT model, and until now that meant the
                     // only verb the browser offered for it was Delete. This
@@ -2208,8 +2207,10 @@ private struct LocalModelRow: View {
                     // opens the pane that owns the model instead, and lets the
                     // pane load it the way it always has.
                     UseMediaModelButton(modality: modality, name: model.name)
+                case nil:
+                    EmptyView()
                 }
-                if let check = updateCheck, case .update(let update) = check.result {
+                if !model.isDownloading, let check = updateCheck, case .update(let update) = check.result {
                     Button {
                         if update.replaces > 0 { confirmReplace = check } else { applyUpdate(check) }
                     } label: {
@@ -2245,6 +2246,8 @@ private struct LocalModelRow: View {
                         Text(verbatim: live.state.percentFormatted)
                             .font(.app(.caption).monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         TransferControls(paused: false,
                                          onPause: { downloads.pause(live.repoId) },
                                          onResume: {},

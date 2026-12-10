@@ -26,8 +26,8 @@ pub fn prepare(p: *const abi.Parsed, in: *const abi.MediaInput, budget: u64, out
     const c = config.of(p);
     const px = vision.preprocess(gpa, in.rgb.slice(), in.height, in.width, c.vision_patch_size, c.dv_downsample, c.dv_max_image_tokens, c.dv_min_pixels, c.dv_max_wh_ratio) catch
         return Verdict.refuse(.failed, "deepseek_v41: the image's dimensions have no grid");
-    // An outside plugin's prepare runs on a connection thread, which never calls MLX: the pixels go back as host bytes
-    // (float32, a row per grid cell), which the host copies, then frees through `freeBytes`.
+    // The pixels go back as host bytes (float32, a row per grid cell): the engine copies them into the array the tower
+    // reads, on the inference thread, then frees them through `freeBytes`.
     out.* = .{
         .kind = .image,
         .rows = @intCast(spanRows(c, px.grid_h, px.grid_w)),

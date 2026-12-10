@@ -66,6 +66,48 @@ pub fn MediaPack(comptime M: type) type {
 
         pub const Outcome = union(enum) { ok: []const u8, refused: media_abi.Verdict };
 
+        pub const PreviewCapture = struct {
+            a: std.mem.Allocator,
+            count: u32 = 0,
+            plain_count: u32 = 0,
+            last_w: u32 = 0,
+            last_h: u32 = 0,
+            last_step: u32 = 0,
+            last_total: u32 = 0,
+            last_mime: []u8 = &.{},
+            last_jpeg: []u8 = &.{},
+
+            pub fn deinit(self: *@This()) void {
+                self.a.free(self.last_mime);
+                self.a.free(self.last_jpeg);
+                self.* = .{ .a = self.a };
+            }
+
+            fn report(ctx: ?*anyopaque, stage: media_abi.Str, _: u32, _: u32) callconv(.c) void {
+                if (std.mem.eql(u8, stage.slice(), "Generating")) {
+                    const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                    self.plain_count += 1;
+                }
+            }
+
+            fn boundary(_: ?*anyopaque) callconv(.c) bool {
+                return false;
+            }
+
+            fn preview(ctx: ?*anyopaque, _: media_abi.Str, step: u32, total: u32, frame: *const media_abi.PreviewFrame) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                self.count += 1;
+                self.last_w = frame.w;
+                self.last_h = frame.h;
+                self.last_step = step;
+                self.last_total = total;
+                self.a.free(self.last_mime);
+                self.last_mime = self.a.dupe(u8, frame.mime.slice()) catch &.{};
+                self.a.free(self.last_jpeg);
+                self.last_jpeg = self.a.dupe(u8, frame.bytes.slice()) catch &.{};
+            }
+        };
+
         /// A job with uploads (`media.Request.inputs`).
         pub fn runInputs(self: *@This(), body: []const u8, inputs: []const media_abi.Str) !Outcome {
             const Quiet = struct {
@@ -75,9 +117,43 @@ pub fn MediaPack(comptime M: type) type {
                 }
             };
             const progress: media_abi.Progress = .{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary };
+            return self.runWithProgress(body, inputs, &progress);
+        }
+
+        /// A job with uploads and per-step preview capture enabled.
+        pub fn runInputsWithPreview(self: *@This(), body: []const u8, inputs: []const media_abi.Str, opts: media_abi.PreviewOpts, capture: *PreviewCapture) !Outcome {
+            const progress: media_abi.Progress = .{
+                .ctx = capture,
+                .report = PreviewCapture.report,
+                .boundary = PreviewCapture.boundary,
+                .preview_opts = opts,
+                .preview = PreviewCapture.preview,
+            };
+            return self.runWithProgress(body, inputs, &progress);
+        }
+
+        /// Opt-in per-step preview contract: enabled produces valid JPEGs on every Generating step; disabled emits none.
+        pub fn expectLivePreview(self: *@This(), body: []const u8) !void {
+            var cap_on = PreviewCapture{ .a = testing.allocator };
+            defer cap_on.deinit();
+            _ = (try self.runInputsWithPreview(body, &.{}, .{ .enabled = true, .max_side = 128 }, &cap_on)).ok;
+            try testing.expect(cap_on.count > 0);
+            try testing.expectEqual(@as(u32, 0), cap_on.plain_count);
+            try testing.expect(cap_on.last_jpeg.len > 2 and cap_on.last_jpeg[0] == 0xFF and cap_on.last_jpeg[1] == 0xD8);
+            try testing.expectEqualStrings("image/jpeg", cap_on.last_mime);
+            try testing.expect(cap_on.last_w > 0 and cap_on.last_h > 0 and @max(cap_on.last_w, cap_on.last_h) <= 128);
+
+            var cap_off = PreviewCapture{ .a = testing.allocator };
+            defer cap_off.deinit();
+            _ = (try self.runInputsWithPreview(body, &.{}, .{ .enabled = false, .max_side = 128 }, &cap_off)).ok;
+            try testing.expectEqual(@as(u32, 0), cap_off.count);
+            try testing.expectEqual(cap_on.count, cap_off.plain_count);
+        }
+
+        fn runWithProgress(self: *@This(), body: []const u8, inputs: []const media_abi.Str, progress: *const media_abi.Progress) !Outcome {
             const dir = self.mem.packDir();
             const req: media_abi.Request = .{ .body = .of(body), .inputs = .{ .ptr = inputs.ptr, .len = inputs.len }, .dir = &dir };
-            const v = M.table.step(self.engine, &req, &progress);
+            const v = M.table.step(self.engine, &req, progress);
             if (!v.isOk()) return .{ .refused = v };
             var out: media_abi.Str = .{};
             const e = M.table.encode(self.engine, &out);

@@ -625,7 +625,6 @@ struct ModelInfo {
     var engineBadge: String {
         switch engineName {
         case "ane": return "ANE"
-        case "sushi": return "Sushi"
         case "plugin": return "Plugin"
         default: break
         }
@@ -1091,6 +1090,12 @@ struct LocalModel: Identifiable, Hashable {
     var isDownloading: Bool = false
     /// Its config declares a marker-claimed media type (`mediaTypeMarkers`) without the markers.
     var lacksMediaMarkers: Bool = false
+    /// What the running server serves this pack as (its row's `modality`; nil for a language model). An outside
+    /// plugin's decision pack names only the trunk it rides in config.json, so the scan alone reads it as chat.
+    var servedModality: String? = nil
+
+    /// A typed-decision pack: a built-in family by its type, or one the server serves as `decisions`.
+    var isDecisionPack: Bool { isDecisionModelType(modelType) || servedModality == "decisions" }
 
     /// The type the media tables classify: empty for a pack that lacks its type's markers.
     var mediaModelType: String { lacksMediaMarkers ? "" : modelType }
@@ -1139,10 +1144,22 @@ struct LocalModel: Identifiable, Hashable {
     /// tray's primary model. The Model Browser's Downloaded tab still lists
     /// them (size + delete) and, since they ARE supported architectures,
     /// no longer flags them "Unsupported".
+    /// True when the folder is complete on disk and not currently downloading.
+    var isUsable: Bool { defect == nil && !isDownloading }
+
     var isChatPickable: Bool {
-        guard defect == nil, !isDownloading else { return false }
+        guard isUsable else { return false }
         return kind == .base && isSupportedArchitecture && modelType != "bert" && modelType != "embedding_gemma2" && modelType != "qwen3_asr" && modelType != "qwen3_forced_aligner" && !isMediaModelType(modelType)
-            && !OutsidePlugins.served.media.contains(modelType)
+            && !OutsidePlugins.served.media.contains(modelType) && servedModality == nil
+    }
+
+    /// `models` with what the server serves each one as, from its rows.
+    static func withServedModalities(_ models: [LocalModel], rows: [ModelInfo]) -> [LocalModel] {
+        models.map { m in
+            var m = m
+            m.servedModality = ModelSettingsApply.row(for: m.path, in: rows)?.modality
+            return m
+        }
     }
 
     /// Likely tool/function-calling support (name heuristic, shared with the

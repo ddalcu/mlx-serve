@@ -109,7 +109,7 @@ fn plannerPriceTransition(previous: u8, width: u8, pending: bool) bool {
     return width > 0 and (pending or previous != width);
 }
 
-fn plannerRecurringInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape) bool {
+fn plannerRecurringInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape, allow_cold_key: bool) bool {
     if (a.n != b.n or a.width() == 0 or b.width() == 0) return false;
     inline for (.{ @as(u6, 24), @as(u6, 32) }) |shift| {
         var a_max: u8 = 0;
@@ -124,7 +124,7 @@ fn plannerRecurringInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.Gro
     var bb = b;
     const recurring_mask = ~((@as(u64, 0xff) << 24) | (@as(u64, 0xff) << 32) | (@as(u64, 0xff) << 40));
     for (aa.rows[0..aa.n], bb.rows[0..bb.n]) |*arow, *brow| {
-        if (group_cost_mod.GroupShape.part(arow.*, 40) < 2 or group_cost_mod.GroupShape.part(brow.*, 40) < 2) return false;
+        if ((!allow_cold_key and group_cost_mod.GroupShape.part(arow.*, 40) < 2) or group_cost_mod.GroupShape.part(brow.*, 40) < 2) return false;
         arow.* &= recurring_mask;
         brow.* &= recurring_mask;
     }
@@ -190,13 +190,19 @@ const PlannerPrices = struct {
         }
         if (plain) return null;
 
+        return self.samplePool(slots, widths, trusted, false);
+    }
+
+    fn samplePool(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8, trusted: bool, allow_cold_key: bool) ?Planner.Price {
+        const key = self.keyFor(slots, widths);
+        const table = &slots[0].model.transformer.?.mtp_group_cost;
         var pooled_n: u32 = 0;
         var sum: f64 = 0;
         var sum_sq: f64 = 0;
         var mean_sum_sq: f64 = 0;
-        max_gap = 0;
+        var max_gap: f32 = 0;
         for (table.shapes) |entry| {
-            if (entry.cell.n == 0 or !plannerRecurringInputSame(key, entry.shape)) continue;
+            if (entry.cell.n == 0 or !plannerRecurringInputSame(key, entry.shape, allow_cold_key)) continue;
             const n: f64 = @floatFromInt(entry.cell.n);
             const mean: f64 = entry.cell.ms;
             pooled_n +|= entry.cell.n;
@@ -238,20 +244,24 @@ const PlannerPrices = struct {
         return .{ .ms = plain.ms + spec.ms, .variance = deviation * deviation, .samples = @min(plain.samples, spec.samples), .max_gap_ms = @max(plain.max_gap_ms, spec.max_gap_ms), .mean_upper_ms = if (spec.mean_upper_ms) |bound| plain.ms + 2 * @sqrt(plain.variance) + bound else null, .mean_lower_ms = if (pn == 0) plain.mean_lower_ms else null };
     }
 
+    fn sampleForProbe(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8) ?Planner.Price {
+        return self.sample(slots, widths, false) orelse self.samplePool(slots, widths, false, true);
+    }
+
     fn probeEstimate(self: *PlannerPrices, widths: []const u8, plain: Planner.Price) f32 {
-        if (self.sample(self.slots, widths, false)) |value| return value.ms + 2 * @sqrt(value.variance);
+        if (self.sampleForProbe(self.slots, widths)) |value| return value.ms + 2 * @sqrt(value.variance);
         var widest: u8 = 0;
         for (widths) |width| widest = @max(widest, width);
         var lower: [Planner.MAX_ROWS]u8 = undefined;
         for ([_]u8{ 2, 1 }) |cap| {
             if (cap >= widest) continue;
             for (widths, 0..) |width, i| lower[i] = @min(width, cap);
-            if (self.sample(self.slots, lower[0..widths.len], false)) |value| return scaledProbeEstimate(value, widest, cap);
+            if (self.sampleForProbe(self.slots, lower[0..widths.len])) |value| return scaledProbeEstimate(value, widest, cap);
         }
         if (self.slots.len >= 4 and self.slots.len % 2 == 0) {
             const half = self.slots.len / 2;
-            if (self.sample(self.slots[0..half], widths[0..half], false)) |a| {
-                if (self.sample(self.slots[half..], widths[half..], false)) |b| return a.ms + b.ms + 2 * (@sqrt(a.variance) + @sqrt(b.variance));
+            if (self.sampleForProbe(self.slots[0..half], widths[0..half])) |a| {
+                if (self.sampleForProbe(self.slots[half..], widths[half..])) |b| return a.ms + b.ms + 2 * (@sqrt(a.variance) + @sqrt(b.variance));
             }
         }
         return self.probeFallbackEstimate(widths, plain);
@@ -1305,4 +1315,28 @@ test "transition pricing skips the first realized round after prime or width cha
     try testing.expect(!plannerPriceTransition(1, 1, false));
     try testing.expect(plannerPriceTransition(1, 2, false));
     try testing.expect(!plannerPriceTransition(2, 0, true));
+}
+
+test "probeEstimate reuses recurring width-1 price when plain ticks reset history to 1" {
+    var xfm: Transformer = undefined;
+    xfm.rht = null;
+    xfm.round_cost = .{ .layout = .long };
+    xfm.mtp_group_cost = .{};
+    var model: LoadedModel = undefined;
+    model.transformer = &xfm;
+    var slots_storage: [4]Slot = undefined;
+    var slots: [4]*Slot = undefined;
+    for (&slots_storage, 0..) |*slot, i| {
+        slot.model = &model;
+        slots[i] = slot;
+    }
+    var geometry = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(geometry.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 2, 1));
+    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(geometry, 75, &.{ 1, 1, 1, 1 }, &.{ 75, 75, 75, 75 }, .round);
+
+    var cold_geometry = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(cold_geometry.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 1, 1));
+    var prices = PlannerPrices{ .slots = &slots, .geometry = cold_geometry };
+    const plain = Planner.Price{ .ms = 27, .variance = 1, .samples = 10 };
+    try testing.expect(prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain) > 100);
 }

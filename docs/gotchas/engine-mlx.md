@@ -188,6 +188,30 @@ size later; chunked prefills free a different size every chunk. Fix: `mlx_clear_
 once per emitted block, un-skippable. The repro must vary the shape that drives allocation size, and sample the
 footprint during the request (`vmmap -summary`, `Physical footprint (peak)`).
 
+### A wrapped table left the wired set, and every prompt paged it back in
+Defect: on MLX 0.33 DeepSeek-V4.1 NVFP4 read its prompt about 17% slower (TTFT +0.67 s) with the same decode and text.
+The GPU memory trace showed ~105 GB leaving residency about 2 s after each request and returning during the next prompt.
+Cause: the runner holds its two Engram tables (104.5 GB) as no-copy buffers, and MLX 0.33 (upstream #4883) stopped
+adding no-copy buffers to its residency set. Nothing compared what MLX tracks with what it wires, so only prefill time
+showed it; a capped wired limit (#1447) had hit the same class before.
+Fix: `patches/mlx-metal-wire-user-buffers.patch` wires every no-copy wrap for its life again and exports
+`mlx_metal_residency_stats`; every `applyWiredPolicy` logs `wired W of T MB tracked` and warns when W < T.
+Guards: the `wired residency` tests in `src/mlx/ffi.zig`; the patch inverts upstream's "user buffer is not wired" test.
+
+### A start-up call built MLX's device first, and the residency refresh latched off
+Defect: with the allocator accounts on, DeepSeek-V4.1 NVFP4 read its prompt 43% slower (TTFT +2.4 s) with the same
+decode and text. The GPU memory trace showed all ~447 GB leaving residency about 2 s after the GPU idled, while
+`[wired]` still said every byte was wired.
+Cause: macOS drops a residency set's standing request after GPU idle; MLX re-requests it only when
+`MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS` is above 0, read once when the device is built. mlx-serve exported 1000 from
+`main` with a "must run before MLX builds its device" comment; the accounts' enable built the device above it, so MLX
+latched 0. The `[wired]` check compares MLX's bookkeeping with itself and could not see it.
+Fix: `patches/mlx-metal-wire-user-buffers.patch` makes 1000 MLX's own default on macOS (a user's 0 still opts out),
+reports the interval the sets read as `mlx_metal_residency_stats`' fourth field, and `[wired]` warns when it is 0. The
+same patch lets an apply at an unchanged limit wire buffers that did not fit at their allocation.
+Guards: the `wired residency` tests in `src/mlx/ffi.zig` (the refresh read after the test process built the device
+first, and an equal-limit apply that must wire a buffer made while cached buffers filled the set).
+
 ### SSM state init, the parameter-free norm, Nemotron's dt limit
 Defect: three load-time traps on hybrid trunks. Fix: init checks `ssm_state.ctx == null` (`initialized` is set after
 the conv update, before the recurrence exists); a parameter-free RMS norm passes `ones([dim])` (mlx-c crashes on a
@@ -1048,6 +1072,14 @@ the slower pool (#1392): the serial arm sampled the table's first half and the p
 can hold unequally. Fix: the arms sample alternate stripes of the whole table, and a POOLED warm verdict is re-measured
 on fresh rows (6 times at most) until one reads SERIAL. Guard: `ngram prefill calibration: both arms sample the whole
 table ...`, `... a POOLED warm verdict is re-measured ...`.
+
+### `ngram_warm` counted bytes read, and a dashboard read it as bytes resident
+Defect: `/props` `ngram_warm {bytes, total}` sat at 32.0/32.0 GB for a week while the table's pages came and went;
+an ops dashboard summed it as evictable RAM (#1244). Cause: `bytes` is the warm pass's progress and stays at `total`
+once the pass ends; completion says nothing about what the page cache kept. Fix: the object carries `resident`, a
+`mincore` sample over the table's regions, taken when the warm ends and refreshed by `/props` at most once a minute.
+Guard: `ngram table warm: touches the whole file in the background; close() joins mid-warm` (resident equals the file
+after the pass, zero after close).
 
 ### A contaminated round-cost cell that no trial could re-measure
 Defect: the 27B pack benched 51 tok/s on a day it did 66: a persisted w2 cell read 3x w1, so the plan never left width

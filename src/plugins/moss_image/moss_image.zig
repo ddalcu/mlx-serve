@@ -23,6 +23,8 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const sse = @import("../../sdk/media/progress.zig");
+const preview = @import("../../sdk/media/preview.zig");
+const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
 const weights_load = @import("../../sdk/weights/load.zig");
 const tok_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const qwen3_5 = @import("../qwen3_5/plugin.zig");
@@ -957,7 +959,22 @@ pub const Engine = struct {
             _ = mlx.mlx_array_free(lat);
             lat = next;
             try mlx.check(mlx.mlx_array_eval(lat));
-            if (progress) |p| p.emit("Generating", @intCast(i + 1), n_steps);
+            if (progress) |p| {
+                const step_n: u32 = @intCast(i + 1);
+                preview_mlx.step(
+                    p,
+                    &g,
+                    lat,
+                    v,
+                    @floatCast(sigmas[i + 1]),
+                    preview.flux2,
+                    MossPreviewCtx{ .lat_h = lat_h, .lat_w = lat_w },
+                    unpackMossPreview,
+                    "Generating",
+                    step_n,
+                    n_steps,
+                );
+            }
         }
         const denoise_ms = stageMs(self.io, &t0);
 
@@ -972,6 +989,17 @@ pub const Engine = struct {
         return img;
     }
 };
+
+const MossPreviewCtx = struct {
+    lat_h: usize,
+    lat_w: usize,
+};
+
+fn unpackMossPreview(pg: *ops.Graph, x0: ops.Array, ctx: MossPreviewCtx) !ops.Array {
+    const unp0 = try pg.reshape(x0, &.{ 1, @intCast(ctx.lat_h), @intCast(ctx.lat_w), 32, 2, 2 });
+    const unp1 = try pg.transpose(unp0, &.{ 0, 3, 1, 4, 2, 5 });
+    return pg.reshape(unp1, &.{ 1, 32, @intCast(ctx.lat_h * 2), @intCast(ctx.lat_w * 2) });
+}
 
 // ── tests ──
 

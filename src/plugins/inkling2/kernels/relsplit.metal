@@ -1,11 +1,11 @@
 // Inkling 2, up to 8 rows behind a cache: relattn.metal's read split over the keys, the G = HQ / HKV query heads of a
 // KV head sharing each K/V tile (MLX's attention reads the keys once per row and head). grid (splits * 32 G, HKV, 1),
-// threadgroup (32 G, 1, 1): a threadgroup takes keys [first + split * KPS, + KPS) of one KV head, SIMD group g its
+// threadgroup (32 G, 1, 1): a threadgroup takes keys [first + split * kps, + kps) of one KV head, SIMD group g its
 // query head kv * G + g, the rows as one 8-row fragment. q [1, HQ, L, D] and the keys and values (T, any strides over
 // a unit last axis), the rows at the last L of the S keys: k, v [1, HKV, ., D] hold the first SC keys and kb, vb the
 // ones after them (a verify's own rows, behind a cache it does not append to; SC = S reads k, v alone). rel
 // [1, L, HQ, R] (T) each row's bias at the distances below R; sinks [1, L, HQ] f32, the first split starting each
-// row from its sink; sizes = { L, S, first, SC }. WINDOW > 0 keeps the keys fewer than WINDOW behind a row.
+// row from its sink; sizes = { L, S, first, SC, kps }. WINDOW > 0 keeps the keys fewer than WINDOW behind a row.
 // PART [splits, L, HQ, D] f32 = the unnormalised sums, ML [splits, L, HQ, 2] f32 = each row's running max (log2
 // units) and sum.
 constexpr float LOG2E = 1.4426950408889634f;
@@ -27,8 +27,9 @@ const short fm = ((lane / 4) & 4) + (lane / 2) % 4;
 const short fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
 const bool row_ok = fm < L;
 const int diag = S - L + fm;
-const int kbeg = sizes[2] + split * KPS;
-const int kend = min(S, kbeg + KPS);
+const int kps = sizes[4];
+const int kbeg = sizes[2] + split * kps;
+const int kend = min(S, kbeg + kps);
 
 threadgroup half Ks[D * LDK];
 threadgroup half Vs[BK * LDV];

@@ -17,8 +17,6 @@ pub const fns = struct {
     pub const dsv41_vision_deinit = Dsv41Vision.deinit;
     // the Thunderbolt cluster's worker (`mlx-serve dist-worker`): whole models served for rank 0
     pub const cluster_worker = @import("../cluster/distributed.zig").cmdWorker;
-    // Sushi packs' EXL3 routed experts
-    pub const exl3_routed = @import("../../../sdk/quant/exl3/format.zig").routed;
     // qwen4_exp's MTP head, grouped verify and batched prefill on the plugin's trunk
     pub const qwen4_mtp_forward = Trunk.qwen4MtpForward;
     pub const qwen4_mtp_forward_placed = Trunk.qwen4MtpForwardPlaced;

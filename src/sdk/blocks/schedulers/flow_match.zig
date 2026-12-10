@@ -1,8 +1,8 @@
 //! Flow-matching sampler pieces shared by the media backends: the two time-shift transforms,
-//! the resolution-dependent mu, the two sigma grids, the terminal stretch, and the Euler
-//! step. Each backend's schedule is a composition of these in its own precision (the tests
+//! the resolution-dependent mu, the two sigma grids, the terminal stretch, the Euler
+//! step and the CFG blend. Each backend's schedule is a composition of these in its own precision (the tests
 //! rebuild FLUX.2, Krea, Qwen-Image, LTX, mage_flow, TRELLIS.2, MOSS-Image and ACE-Step
-//! schedules from them bit for bit). Host math, except `eulerStep`.
+//! schedules from them bit for bit). Host math, except `eulerStep` and `cfgBlend`.
 
 const std = @import("std");
 const ops = @import("../../../mlx/ops.zig");
@@ -50,6 +50,13 @@ pub fn eulerStep(parent: *Graph, x: Array, v: Array, dt: f32, sdt: Dtype) !Array
     var g = parent.scope();
     defer g.deinit();
     return parent.keep(try g.add(x, try g.mul(v, try g.scalar(dt, sdt))));
+}
+
+/// Real CFG: uncond + scale · (cond − uncond), the scale an f32 scalar (1.0 is `cond`, so a caller skips `uncond`).
+pub fn cfgBlend(parent: *Graph, cond: Array, uncond: Array, scale: f32) !Array {
+    var g = parent.scope();
+    defer g.deinit();
+    return parent.keep(try g.add(uncond, try g.mul(try g.sub(cond, uncond), try g.scalar(scale, .float32))));
 }
 
 // ── tests ──
@@ -259,4 +266,25 @@ test "media blocks: eulerStep is bit-equal to FLUX.2's and Qwen-Image's step" {
         // qwen_image.zig: `mulScalar(v, dt)` (v's dtype) then `addA(img, dv)`.
         try ops.expectBitEqual(try eulerStep(&g, x, v, dtv, dt), try g.add(x, try g.mulScalar(v, dtv)));
     }
+}
+
+test "cfgBlend is uncond + guidance_scale * (cond - uncond)" {
+    const mlx = @import("../../../mlx/ffi.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const cond_v = [_]f32{ 1, 2, 3, 4 };
+    const uncond_v = [_]f32{ 0, 0, 1, 2 };
+    const cond = try g.fromSlice(f32, &cond_v, &.{ 1, 1, 4 });
+    const uncond = try g.fromSlice(f32, &uncond_v, &.{ 1, 1, 4 });
+    const blended = try cfgBlend(&g, cond, uncond, 3.5);
+    try ops.eval(blended);
+    const d = mlx.mlx_array_data_float32(blended) orelse return error.NoData;
+    for (cond_v, uncond_v, 0..) |c, u, i| try testing.expectApproxEqAbs(u + 3.5 * (c - u), d[i], 1e-5);
+    // guidance_scale 1.0 collapses the blend to `cond`: the identity that lets CFG-off skip the second forward.
+    const one = try cfgBlend(&g, cond, uncond, 1.0);
+    try ops.eval(one);
+    const d1 = mlx.mlx_array_data_float32(one) orelse return error.NoData;
+    for (cond_v, 0..) |c, i| try testing.expectApproxEqAbs(c, d1[i], 1e-5);
 }

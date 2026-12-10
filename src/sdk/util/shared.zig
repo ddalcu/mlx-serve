@@ -24,7 +24,7 @@ pub fn Shared(comptime T: type, comptime name: []const u8, comptime init: T, com
         pub const cell_owner = owner;
 
         pub fn addr() callconv(.c) *anyopaque {
-            return &storage;
+            return @ptrCast(&storage);
         }
 
         comptime {
@@ -143,4 +143,15 @@ test "Shared: a cell's symbol follows its layout: size, alignment and field offs
 test "Shared: a cell's declaring file is the type name its `@This()` has" {
     try std.testing.expectEqualStrings(@typeName(@import("err_name.zig")), fileType("sdk/util/err_name.zig"));
     try std.testing.expectEqualStrings(@typeName(@This()), fileType("sdk/util/shared.zig"));
+}
+
+// Bar: a `Shared` whose type is itself a pointer (a load's opened state, null until one opens) compiles and keeps
+// what is stored, as `SharedThreadLocal` already does.
+test "Shared: a pointer type's storage compiles and keeps what is stored" {
+    var x: u32 = 5;
+    const S = Shared(?*u32, "test_shared_pointer", null, @This());
+    try std.testing.expect(S.get().* == null);
+    S.get().* = &x;
+    try std.testing.expectEqual(@as(u32, 5), S.get().*.?.*);
+    S.get().* = null;
 }

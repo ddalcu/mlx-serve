@@ -551,11 +551,14 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     // the selection too: `qsaVerifyGatherAttn` reads the UNION of the
     // rows' selections instead of the whole cache. Its own kv floor is
     // higher than the prefill/decode one — the union is fixed-size.
-    // A placed draft row takes the mask arm: its dead rows are masked, which no gatherer reads.
+    // A placed draft row past the block budget takes `qsa_select` + `qsa_decode.attendPlaced`
+    // over dense KV (top-k blocks below `floor(live_end / ratio)`), avoiding a full-KV mask and SDPA.
     const want_blocks = qsaWantsBlocks(batch, kv, seq_len, ctx.cache.config.scheme == .affine) and ctx.head_place == null;
     // A solo decode row on dense KV hands its picks to `qsa_decode` at every kv; the mask arm needs none.
     const dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place == null and !ctx.cache.config.isQuant();
-    if (want_blocks or dec_row) {
+    const placed_dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place != null and !ctx.cache.config.isQuant() and
+        nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s);
+    if (want_blocks or dec_row or placed_dec_row) {
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same
         // single-row selection for the decode gatherer.
@@ -568,16 +571,40 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         // Free before assign: a `defer` registered below a fallible call leaked a handle per tick.
         if (ctx.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.qsa_blocks);
         ctx.qsa_blocks = .{ .ctx = null };
-        ctx.qsa_blocks = try self.qsaSelectBlocks(q_rope, k32, entry.qsa_pooled, offset, seq_len, nb, block_topk, fused);
-        if (ctx.qsa_blocks.ctx != null) {
-            const kb_dim: c_int = if (mlx.mlx_array_ndim(ctx.qsa_blocks) == 3) mlx.getShape(ctx.qsa_blocks)[2] else block_topk;
-            qsaDumpQsaBlocks(layer, offset, seq_len, kb_dim, ctx.qsa_blocks);
+        if (placed_dec_row) {
+            const sheet = try qsaScoreSheet(self.s, q_rope, entry.qsa_pooled, k32, fused);
+            defer _ = mlx.mlx_array_free(sheet);
+            const ratio_v = mlx.mlx_array_new_int(ratio);
+            defer _ = mlx.mlx_array_free(ratio_v);
+            var elig = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(elig);
+            try mlx.check(mlx.mlx_floor_divide(&elig, ctx.head_place.?.live_end, ratio_v, self.s));
+            var bounds = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bounds);
+            try mlx.check(mlx.mlx_reshape(&bounds, elig, &[_]c_int{1}, 1, self.s));
+            var bounds_i32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bounds_i32);
+            try mlx.check(mlx.mlx_astype(&bounds_i32, bounds, .int32, self.s));
+            if (try qsaSelectTopBlocks(self.s, sheet, bounds_i32, block_topk)) |picked| {
+                ctx.qsa_blocks = picked;
+                if (prof) {
+                    try mlx.check(mlx.mlx_array_eval(ctx.qsa_blocks));
+                    log.info("[qsa-prof] select placed S=1 nb={d}: {d:.2} ms\n", .{ nb, @as(f64, @floatFromInt(clk.lap())) / 1e6 });
+                }
+                return mlx.mlx_array_new();
+            }
+        } else {
+            ctx.qsa_blocks = try self.qsaSelectBlocks(q_rope, k32, entry.qsa_pooled, offset, seq_len, nb, block_topk, fused);
+            if (ctx.qsa_blocks.ctx != null) {
+                const kb_dim: c_int = if (mlx.mlx_array_ndim(ctx.qsa_blocks) == 3) mlx.getShape(ctx.qsa_blocks)[2] else block_topk;
+                qsaDumpQsaBlocks(layer, offset, seq_len, kb_dim, ctx.qsa_blocks);
+            }
+            if (prof) {
+                try mlx.check(mlx.mlx_array_eval(ctx.qsa_blocks));
+                log.info("[qsa-prof] select S={d} nb={d}: {d:.2} ms\n", .{ seq_len, nb, @as(f64, @floatFromInt(clk.lap())) / 1e6 });
+            }
+            return mlx.mlx_array_new();
         }
-        if (prof) {
-            try mlx.check(mlx.mlx_array_eval(ctx.qsa_blocks));
-            log.info("[qsa-prof] select S={d} nb={d}: {d:.2} ms\n", .{ seq_len, nb, @as(f64, @floatFromInt(clk.lap())) / 1e6 });
-        }
-        return mlx.mlx_array_new();
     }
 
     const sheet = try qsaScoreSheet(self.s, q_rope, entry.qsa_pooled, k32, fused);

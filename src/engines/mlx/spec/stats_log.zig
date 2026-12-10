@@ -6,7 +6,7 @@ const round_cost = @import("round_cost.zig");
 const Generator = @import("../generate/generator.zig").Generator;
 const StepTrace = @import("../generate/step.zig").StepTrace;
 const mtpDepthPolicy = @import("mtp/ev_plan.zig").mtpDepthPolicy;
-const mtpDepthPolicyFor = @import("mtp/ev_plan.zig").mtpDepthPolicyFor;
+const mtpDepthPolicyForModel = @import("mtp/ev_plan.zig").mtpDepthPolicyForModel;
 
 
 /// Emit a stable, easy-to-grep one-line summary of spec-decode acceptance
@@ -58,8 +58,8 @@ pub fn logSpecStats(self: *const Generator) void {
         const avg_per_round: f64 = @as(f64, @floatFromInt(self.dspark_accepted_tokens)) /
             @as(f64, @floatFromInt(self.dspark_attempted));
         log.info(
-            "  [spec-stats] mode=dspark attempts={d} accepts={d} avg_per_round={d:.2} stage_rounds={d} copy_rounds={d} copy_drafted={d} copy_accepted={d} group_rounds={d}\n",
-            .{ self.dspark_attempted, self.dspark_accepted_tokens, avg_per_round, self.dspark_attempted - self.dspark_copies, self.dspark_copies, self.dspark_copy_drafted, self.dspark_copy_accepted, self.dspark_group_rounds },
+            "  [spec-stats] mode=dspark attempts={d} accepts={d} avg_per_round={d:.2} stage_rounds={d} copy_rounds={d} copy_drafted={d} copy_accepted={d} group_rounds={d} group_plain={d}\n",
+            .{ self.dspark_attempted, self.dspark_accepted_tokens, avg_per_round, self.dspark_attempted -| self.dspark_copies -| self.dspark_group_plain, self.dspark_copies, self.dspark_copy_drafted, self.dspark_copy_accepted, self.dspark_group_rounds, self.dspark_group_plain },
         );
         if (self.dspark_typical) |t| log.info(
             "  [spec-stats] dspark typical: delta={d:.3} eps={d:.3} rounds={d} of {d} (copied drafts exact)\n",
@@ -119,7 +119,7 @@ pub fn logSpecStats(self: *const Generator) void {
                 self.xfm.round_cost.serial_dropped_transition,
                 self.xfm.round_cost.serial_dropped_contended,
                 self.xfm.round_cost.serial_dropped_bad,
-                @tagName(mtpDepthPolicyFor(mtpDepthPolicy(), self.mtpKvLen())),
+                @tagName(mtpDepthPolicyForModel(mtpDepthPolicy(), self.mtpKvLen(), @import("mtp/ev_plan.zig").mtpLongCtxAccept(self.xfm.round_cost.layout))),
                 self.mtp_lookup_rounds,
                 self.mtp_lookup_drafted,
                 self.mtp_lookup_accepted,
@@ -130,7 +130,7 @@ pub fn logSpecStats(self: *const Generator) void {
             round_cost.bucketName(self.xfm.round_cost.layout, table_bucket),
             self.xfm.round_cost.formatLookupBucket(table_bucket, &lookup_buf),
         });
-        return;
+        if (self.dflash == null or self.dflash_attempted + self.dflash_plain == 0) return;
     }
     if (self.dflash != null and self.dflash_attempted + self.dflash_plain > 0) {
         const avg_per_round: f64 = @as(f64, @floatFromInt(self.dflash_accepted_tokens)) /
@@ -143,7 +143,7 @@ pub fn logSpecStats(self: *const Generator) void {
         else
             0.0;
         log.info(
-            "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={d:.2} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} plain={d} skipped={d} probes={d} copies={d}/{d}/{d} acc_pos={s} rows_hist={s}\n",
+            "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={d:.2} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} plain={d} skipped={d} probes={d} copies={d}/{d}/{d} mtp_rounds={d} acc_pos={s} rows_hist={s}\n",
             .{
                 self.dflash_attempted,
                 self.dflash_accepted_tokens,
@@ -165,6 +165,7 @@ pub fn logSpecStats(self: *const Generator) void {
                 self.dflash_copies,
                 self.dflash_copy_drafted,
                 self.dflash_copy_accepted,
+                self.dflash_mtp_rounds,
                 self.dflash_stats.formatAcc(&acc_buf),
                 self.dflash_stats.formatRows(&rows_buf),
             },

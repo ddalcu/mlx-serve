@@ -474,6 +474,84 @@ pub const Tokenizer = struct {
         };
     }
 
+    /// Single-token counterpart to `decode(allocator, &.{id}, false)` that appends directly into
+    /// caller-owned `out` (reusing its capacity), avoiding per-token heap allocations once warmed.
+    pub fn decodeAppend(self: *const Tokenizer, allocator: std.mem.Allocator, id: u32, out: *std.ArrayList(u8)) !void {
+        switch (self.tok_type) {
+            .sentencepiece_bpe => {
+                const token = self.id_to_token.get(id) orelse return;
+                if (self.byte_fallback_decode) {
+                    if (byteTokenValue(token)) |b| {
+                        return if (b < 0x80) out.append(allocator, b) else out.appendSlice(allocator, "\xef\xbf\xbd");
+                    }
+                }
+                try appendSentencePieceBytes(allocator, out, token);
+            },
+            .byte_level_bpe => {
+                const token = if (self.marker_aliases) |aliases| aliases.get(id) orelse (self.id_to_token.get(id) orelse return) else (self.id_to_token.get(id) orelse return);
+                try self.appendByteLevelDecoded(allocator, out, token);
+            },
+            .wordpiece => {
+                const token = self.id_to_token.get(id) orelse return;
+                if (token.len > 0 and token[0] == '[') return;
+                try out.appendSlice(allocator, if (std.mem.startsWith(u8, token, "##")) token[2..] else token);
+            },
+        }
+    }
+
+    fn appendSentencePieceBytes(allocator: std.mem.Allocator, out: *std.ArrayList(u8), raw: []const u8) !void {
+        try out.ensureUnusedCapacity(allocator, raw.len);
+        var i: usize = 0;
+        while (i < raw.len) {
+            if (i + 2 < raw.len and raw[i] == 0xE2 and raw[i + 1] == 0x96 and raw[i + 2] == 0x81) {
+                out.appendAssumeCapacity(' ');
+                i += 3;
+            } else {
+                out.appendAssumeCapacity(raw[i]);
+                i += 1;
+            }
+        }
+    }
+
+    fn appendByteLevelDecoded(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u8), raw: []const u8) !void {
+        try out.ensureUnusedCapacity(allocator, raw.len);
+        var i: usize = 0;
+        while (i < raw.len) {
+            // Printable ASCII (0x21..0x7E) is its own reverse-map decode: append runs whole.
+            if (i + 16 <= raw.len) {
+                const pm = printableMask(raw[i..][0..16].*);
+                if (pm == 0xFFFF) {
+                    out.appendSliceAssumeCapacity(raw[i..][0..16]);
+                    i += 16;
+                    continue;
+                }
+                if ((pm & 1) != 0) {
+                    const run: usize = @ctz(~pm);
+                    out.appendSliceAssumeCapacity(raw[i .. i + run]);
+                    i += run;
+                }
+            }
+            if (raw[i] < 0x80) {
+                out.appendAssumeCapacity(self.unicode_to_byte.get(raw[i]) orelse raw[i]);
+                i += 1;
+                continue;
+            }
+            const cp_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch 1;
+            const end = @min(i + cp_len, raw.len);
+            const cp = std.unicode.utf8Decode(raw[i..end]) catch {
+                out.appendAssumeCapacity(raw[i]);
+                i += 1;
+                continue;
+            };
+            if (self.unicode_to_byte.get(cp)) |byte| {
+                out.appendAssumeCapacity(byte);
+            } else {
+                out.appendSliceAssumeCapacity(raw[i..end]);
+            }
+            i = end;
+        }
+    }
+
     /// A token's vocabulary text, null for an added token or a `<0xNN>` byte token (its text is not what it decodes
     /// to): two runs of the remaining tokens with equal spellings decode alike.
     pub fn tokenSpelling(self: *const Tokenizer, id: u32) ?[]const u8 {
@@ -622,29 +700,11 @@ pub const Tokenizer = struct {
         try flushByteRun(allocator, &result, &pending);
 
         // Replace ▁ (0xE2 0x96 0x81) with space
-        var output = try allocator.alloc(u8, result.items.len);
-        var out_len: usize = 0;
-        var i: usize = 0;
-        while (i < result.items.len) {
-            if (i + 2 < result.items.len and
-                result.items[i] == 0xE2 and
-                result.items[i + 1] == 0x96 and
-                result.items[i + 2] == 0x81)
-            {
-                output[out_len] = ' ';
-                out_len += 1;
-                i += 3;
-            } else {
-                output[out_len] = result.items[i];
-                out_len += 1;
-                i += 1;
-            }
-        }
-
-        const start: usize = if (strip_leading_space and out_len > 0 and output[0] == ' ') 1 else 0;
-        const final_out = try allocator.dupe(u8, output[start..out_len]);
-        allocator.free(output);
-        return final_out;
+        var output: std.ArrayList(u8) = .empty;
+        defer output.deinit(allocator);
+        try appendSentencePieceBytes(allocator, &output, result.items);
+        const start: usize = if (strip_leading_space and output.items.len > 0 and output.items[0] == ' ') 1 else 0;
+        return allocator.dupe(u8, output.items[start..]);
     }
 
     // ── Byte-level BPE (GPT-2/Qwen3-style) ──
@@ -662,17 +722,14 @@ pub const Tokenizer = struct {
         var all_ids = std.ArrayList(u32).empty;
         errdefer all_ids.deinit(allocator);
 
-        for (words.items) |word| {
-            // Map each byte to its unicode character
-            var unicode_str = std.ArrayList(u8).empty;
-            defer unicode_str.deinit(allocator);
+        var unicode_str = std.ArrayList(u8).empty;
+        defer unicode_str.deinit(allocator);
 
-            for (word) |byte| {
-                const cp = self.byte_to_unicode[byte];
-                var utf8_buf: [4]u8 = undefined;
-                const len = std.unicode.utf8Encode(cp, &utf8_buf) catch 1;
-                try unicode_str.appendSlice(allocator, utf8_buf[0..len]);
-            }
+        for (words.items) |word| {
+            unicode_str.clearRetainingCapacity();
+            try unicode_str.ensureTotalCapacity(allocator, word.len * 2);
+            const out_len = expandByteLevelWord(unicode_str.allocatedSlice(), word);
+            unicode_str.items.len = out_len;
 
             // BPE merge on the unicode string
             const ids = try self.bpeMerge(allocator, unicode_str.items);
@@ -681,6 +738,35 @@ pub const Tokenizer = struct {
         }
 
         return all_ids.toOwnedSlice(allocator);
+    }
+
+    /// Writes the GPT-2 byte-level expansion of `word` into `dst` (which must hold `word.len * 2`
+    /// bytes: every entry of `byte_to_utf8` is 1 or 2 bytes) and returns the bytes written.
+    fn expandByteLevelWord(dst: []u8, word: []const u8) usize {
+        var out_len: usize = 0;
+        var wi: usize = 0;
+        // Printable ASCII (0x21..0x7E) maps to itself in byte_to_unicode, so copy 16-byte blocks whole.
+        while (wi + 16 <= word.len) {
+            const v: Vec16 = word[wi..][0..16].*;
+            if (isPrintableBlock(v)) {
+                dst[out_len..][0..16].* = word[wi..][0..16].*;
+                out_len += 16;
+                wi += 16;
+                continue;
+            }
+            const block_end = wi + 16;
+            while (wi < block_end) : (wi += 1) {
+                const entry = byte_to_utf8[word[wi]];
+                dst[out_len..][0..2].* = entry.buf;
+                out_len += entry.len;
+            }
+        }
+        while (wi < word.len) : (wi += 1) {
+            const entry = byte_to_utf8[word[wi]];
+            dst[out_len..][0..2].* = entry.buf;
+            out_len += entry.len;
+        }
+        return out_len;
     }
 
     fn decodeByteLevel(self: *const Tokenizer, allocator: std.mem.Allocator, ids: []const u32) ![]u8 {
@@ -703,25 +789,7 @@ pub const Tokenizer = struct {
         // Reverse byte-to-unicode mapping: for each unicode char, map back to the original byte
         var output = std.ArrayList(u8).empty;
         defer output.deinit(allocator);
-
-        var i: usize = 0;
-        while (i < token_str.items.len) {
-            const cp_len = std.unicode.utf8ByteSequenceLength(token_str.items[i]) catch 1;
-            const end = @min(i + cp_len, token_str.items.len);
-            const cp = std.unicode.utf8Decode(token_str.items[i..end]) catch {
-                try output.append(allocator, token_str.items[i]);
-                i += 1;
-                continue;
-            };
-            if (self.unicode_to_byte.get(cp)) |byte| {
-                try output.append(allocator, byte);
-            } else {
-                // Not in mapping — output the raw UTF-8 bytes
-                try output.appendSlice(allocator, token_str.items[i..end]);
-            }
-            i = end;
-        }
-
+        try self.appendByteLevelDecoded(allocator, &output, token_str.items);
         return output.toOwnedSlice(allocator);
     }
 
@@ -941,10 +1009,8 @@ pub const Tokenizer = struct {
             } else {
                 // Unknown token — try to encode individual bytes
                 for (sym) |byte| {
-                    var utf8_buf: [4]u8 = undefined;
-                    const cp = self.byte_to_unicode[byte];
-                    const len = std.unicode.utf8Encode(cp, &utf8_buf) catch 1;
-                    if (self.vocab.get(utf8_buf[0..len])) |id| {
+                    const entry = byte_to_utf8[byte];
+                    if (self.vocab.get(entry.slice())) |id| {
                         try ids.append(allocator, id);
                     }
                 }
@@ -978,6 +1044,177 @@ pub const Tokenizer = struct {
         try ids.append(allocator, unk);
     }
 };
+
+test "Tokenizer.decodeAppend matches decode bit-for-bit across all tokenizer types with zero steady-state allocations" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    const addTok = struct {
+        fn put(tok: *Tokenizer, al: std.mem.Allocator, id: u32, text: []const u8) !void {
+            const dup = try al.dupe(u8, text);
+            try tok.id_to_token.put(id, dup);
+            try tok.vocab.put(dup, id);
+        }
+    }.put;
+
+    // 1. Byte-level BPE (ASCII, mapped Ġ/Ċ, marker alias, missing id) + 0 steady-state allocs.
+    {
+        var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+        defer tok.deinit();
+        for (tok.byte_to_unicode, 0..) |cp, byte| try tok.unicode_to_byte.put(cp, @intCast(byte));
+        try addTok(&tok, a, 1, "hello_long_printable_token");
+        try addTok(&tok, a, 2, "\xc4\xa0world");
+        try addTok(&tok, a, 3, "\xc4\x8a");
+        try addTok(&tok, a, 4, "<ifm|think>");
+        try tok.special_tokens.put(try a.dupe(u8, "<ifm|think>"), 4);
+        try testing.expect(tok.installMarkerAliases());
+
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.ensureTotalCapacity(a, 64);
+        for ([_]u32{ 1, 2, 3, 4, 999 }) |id| {
+            const expected = try tok.decode(a, &.{id}, false);
+            defer a.free(expected);
+            buf.clearRetainingCapacity();
+            try tok.decodeAppend(testing.failing_allocator, id, &buf);
+            try testing.expectEqualStrings(expected, buf.items);
+        }
+    }
+
+    // 2. SentencePiece BPE and WordPiece parity.
+    {
+        var tok = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
+        defer tok.deinit();
+        tok.byte_fallback_decode = true;
+        try addTok(&tok, a, 1, "\xe2\x96\x81hello\xe2\x96\x81");
+        try addTok(&tok, a, 2, "<0x41>");
+        try addTok(&tok, a, 3, "<0xF0>");
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        for ([_]u32{ 1, 2, 3, 999 }) |id| {
+            const expected = try tok.decode(a, &.{id}, false);
+            defer a.free(expected);
+            buf.clearRetainingCapacity();
+            try tok.decodeAppend(a, id, &buf);
+            try testing.expectEqualStrings(expected, buf.items);
+        }
+    }
+    {
+        var tok = Tokenizer.initEmptyForTests(a, .wordpiece);
+        defer tok.deinit();
+        try addTok(&tok, a, 1, "play");
+        try addTok(&tok, a, 2, "##ing");
+        try addTok(&tok, a, 3, "[CLS]");
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        for ([_]u32{ 1, 2, 3, 999 }) |id| {
+            const expected = try tok.decode(a, &.{id}, false);
+            defer a.free(expected);
+            buf.clearRetainingCapacity();
+            try tok.decodeAppend(a, id, &buf);
+            try testing.expectEqualStrings(expected, buf.items);
+        }
+    }
+}
+
+const Vec16 = @Vector(16, u8);
+/// 16-lane comparison mask (lane `k` is bit `k`); folded to `u16` before bitwise ops.
+const Mask16 = u16;
+
+inline fn maskOf(v: @Vector(16, bool)) Mask16 {
+    return @bitCast(v);
+}
+
+/// Printable ASCII (0x21..0x7E): the identity range of `byte_to_unicode`.
+inline fn printableMask(v: Vec16) Mask16 {
+    return maskOf(v >= @as(Vec16, @splat('!'))) & maskOf(v <= @as(Vec16, @splat('~')));
+}
+
+inline fn isPrintableBlock(v: Vec16) bool {
+    return printableMask(v) == 0xFFFF;
+}
+
+/// Pre-encoded UTF-8 sequence for one GPT-2 byte-to-unicode mapping entry (always 1 or 2 bytes).
+const ByteUtf8 = struct {
+    buf: [2]u8,
+    len: u2,
+
+    inline fn slice(self: *const ByteUtf8) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+const byte_to_utf8: [256]ByteUtf8 = blk: {
+    @setEvalBranchQuota(4000);
+    const cp_table = buildBytesToUnicode();
+    var table: [256]ByteUtf8 = undefined;
+    for (0..256) |b| {
+        var tmp: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp_table[b], &tmp) catch unreachable;
+        if (n != 1 and n != 2) @compileError("GPT-2 byte_to_unicode codepoint must encode to 1 or 2 UTF-8 bytes");
+        table[b] = .{
+            .buf = .{ tmp[0], if (n == 2) tmp[1] else 0 },
+            .len = @intCast(n),
+        };
+    }
+    break :blk table;
+};
+
+test "Tokenizer: byte-level 16-byte printable-ASCII encode and decode round-trip across edge lengths" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    for (0..256) |b| {
+        try tok.unicode_to_byte.put(tok.byte_to_unicode[b], @intCast(b));
+        try tok.id_to_token.put(@intCast(b), try arena.dupe(u8, byte_to_utf8[b].slice()));
+    }
+    try tok.id_to_token.put(1000, "\xe4\xb8\xad\xe6\x96\x87");
+    try tok.id_to_token.put(1001, "\xff\xfe");
+
+    // 1. expandByteLevelWord + decodeByteLevel round-trip across 0..65 and every non-printable tail byte.
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 65 }) |n| {
+        const word = try a.alloc(u8, n);
+        defer a.free(word);
+        const dst = try a.alloc(u8, n * 2);
+        defer a.free(dst);
+        const ids = try a.alloc(u32, n);
+        defer a.free(ids);
+
+        for (0..n) |k| {
+            word[k] = @intCast((k * 37 + n) % 256);
+            ids[k] = word[k];
+        }
+        const out_len = Tokenizer.expandByteLevelWord(dst, word);
+        var dec: std.ArrayList(u8) = .empty;
+        defer dec.deinit(a);
+        try tok.appendByteLevelDecoded(a, &dec, dst[0..out_len]);
+        try testing.expectEqualSlices(u8, word, dec.items);
+
+        const via_decode = try tok.decode(a, ids, false);
+        defer a.free(via_decode);
+        try testing.expectEqualSlices(u8, word, via_decode);
+
+        if (n > 0) {
+            for ([_]u8{ 'q', '!', '~', ' ', '\n', 0x00, 0x7f, 0x80, 0xff }) |tail| {
+                @memset(word, 'q');
+                word[n - 1] = tail;
+                const elen = Tokenizer.expandByteLevelWord(dst, word);
+                dec.clearRetainingCapacity();
+                try tok.appendByteLevelDecoded(a, &dec, dst[0..elen]);
+                try testing.expectEqualSlices(u8, word, dec.items);
+            }
+        }
+    }
+    // 2. Unmapped UTF-8 and invalid bytes pass through verbatim.
+    const raw_pass = try tok.decode(a, &.{ 1000, 1001 }, false);
+    defer a.free(raw_pass);
+    try testing.expectEqualStrings("\xe4\xb8\xad\xe6\x96\x87\xff\xfe", raw_pass);
+}
 
 test {
     _ = @import("load.zig");

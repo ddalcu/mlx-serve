@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Qwen3.8-Flash-Next long replies get faster when your Mac can spare the room.** The n-gram table is now gathered on the GPU automatically when RAM comfortably covers its ~30 GB plus a full 256k-token context — about 9–10% more decoded tokens a second from 50k-token contexts; Macs without that room keep the memory-light host read, and `--no-ple-gpu` (an app toggle) keeps it everywhere.
+
+---
+
 ## v26.12.3 — d1-2B Decisions
 
 ### Highlights
@@ -9,6 +15,8 @@
 ### Removed
 
 - **Hunyuan 3, MiMo-V2.6-Flash, Kolibri-1, Inkling Small, Laya and Kev are no longer supported.** Newer models replace them: Qwen4 and GLM-5.3-Flash for chat, Inkling 2 Mini for Inkling, and d1 or Clef for typed decisions. Hunyuan 3 GGUFs still run through llama.cpp.
+- **Sushi's EXL3 packs for Qwen3.8-Flash-Next and GLM-5.3-Flash are refused by name.** Both models' MLX and ModelOpt packs, and Qwen's EXL3 packs an outside plugin serves, still load.
+- **One OpenCode.** `mlx-serve launch opencode`, the app and the web console start OpenCode 2 or newer standalone, with the model pinned in its inline config; the `opencode2` agent, OpenCode 1.x support and the OpenCode 2 monitor plugin (sidebar stats, footer turn meter) are gone.
 
 ---
 

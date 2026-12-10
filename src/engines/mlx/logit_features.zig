@@ -15,6 +15,7 @@ const Slot = @import("slot.zig").Slot;
 pub fn thinkBoundTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     const tb = gen.sampling.think_bound orelse return false;
     tb.observe(gen.generated_ids.items);
+    gen.syncThinkingTemperature();
     if (!tb.due()) return false;
     tb.fired = true;
     if (!generate_mod.forcedBoundaryCanContinue(gen.completion_tokens, gen.max_tokens, tb.forced.len + 1)) {

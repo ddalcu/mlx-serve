@@ -9,6 +9,7 @@ const device = @import("../../mlx/device.zig");
 const kit = @import("../deepseek_v4/contract_kit.zig");
 const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const v41 = @import("deepseek_v41.zig");
+const abl = @import("ablation.zig");
 const qtail = @import("prompt/q_tail.zig");
 const hcf = @import("prompt/hc_fuse.zig");
 const sx1 = @import("prompt/scratch_x1.zig");
@@ -905,6 +906,119 @@ const IdxNax = struct {
     }
 };
 
+fn idxFillWide(k: anytype, f: Fill, rng: std.Random, it: usize) !void {
+    const L = k.shape.rows;
+    const nb = k.shape.n;
+    const ih = k.p.ih;
+    const ihd = k.shape.k;
+    const q = try k.add(.bfloat16, &.{ L, ih, ihd });
+    const keys = try k.add(.bfloat16, &.{ nb, ihd });
+    const w = try k.add(act, &.{ L, ih });
+    const meta = try k.add(.int32, &.{3});
+    const wsc = try k.add(.float32, &.{1});
+    kit.uniform(rng, q, -2, 2);
+    kit.uniform(rng, keys, -2, 2);
+    kit.uniform(rng, w, -1, 1);
+    meta[1] = 1;
+    meta[0] = @floatFromInt(nb -| L -| 3);
+    meta[2] = @floatFromInt(it);
+    wsc[0] = 1 / @sqrt(@as(f64, @floatFromInt(ihd * ih)));
+    switch (f) {
+        .random => {},
+        .nonfinite => kit.plantRows(keys, nb, ihd),
+        .stress => {
+            @memset(w, 1);
+            wsc[0] = 1;
+            @memset(q, 0);
+            @memset(keys, 0);
+            const xs = try k.scratch().alloc(f64, ihd);
+            defer k.scratch().free(xs);
+            try stressDot(rng, xs, keys, nb, ihd, 256, 256, k.scratch());
+            for (keys) |*v| v.* = -v.*;
+            for (0..L) |l| @memcpy(q[l * ih * ihd ..][0..ihd], xs);
+        },
+    }
+}
+
+const IdxNaxWide = struct {
+    pub const Params = struct { ih: usize = IH };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or p.ih != IH or s.k != IHD) return null;
+        const geom = v41.idxNaxWideGeom(s.rows, s.n);
+        var g = metal.Geometry{ .grid = .{ ci(geom.gx), ci(geom.gy), 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        try idxFillWide(k, f, rng, v41.idxNaxWideGeom(k.shape.rows, k.shape.n).it);
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        try idxCompute(k, out, mag, sum);
+    }
+};
+
+const IdxNaxWideGather = struct {
+    pub const Params = struct { ih: usize = IH };
+    const bs: usize = 8;
+    const nblk: usize = 32;
+    const nc: usize = nblk * bs;
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or p.ih != IH or s.k != IHD) return null;
+        const geom = v41.idxNaxWideGatherGeom(s.rows, nc);
+        var g = metal.Geometry{ .grid = .{ ci(geom.gx), ci(geom.gy), 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(nc) }, .float32);
+        g.int("BS", bs);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        try idxFillWide(k, f, rng, v41.idxNaxWideGatherGeom(k.shape.rows, nc).it);
+        const blocks = try k.add(.int32, &.{ k.shape.rows, nblk });
+        const total = (k.shape.n + bs - 1) / bs;
+        const want = @min(nblk - 3, total);
+        for (0..k.shape.rows) |r| {
+            var n: usize = 0;
+            if (want > 0) {
+                blocks[r * nblk] = 0;
+                n = 1;
+            }
+            var b: usize = 1;
+            while (b < total and n < want) : (b += 1) if (rng.uintLessThan(usize, total - b) < want - n) {
+                blocks[r * nblk + n] = @floatFromInt(b);
+                n += 1;
+            };
+            @memset(blocks[r * nblk + n ..][0 .. nblk - n], -1);
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * nc;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const L = k.shape.rows;
+        const nb = k.shape.n;
+        const all = try k.scratch().alloc(f64, 2 * L * nb);
+        defer k.scratch().free(all);
+        @memset(all[L * nb ..], 0);
+        try idxCompute(k, all[0 .. L * nb], all[L * nb ..], sum);
+        for (0..L) |l| for (0..nc) |s| {
+            const b = k.in(5)[l * nblk + s / bs];
+            const at = if (b < 0) nb else @as(usize, @intFromFloat(b)) * bs + s % bs;
+            out[l * nc + s] = if (at < nb) all[l * nb + at] else -inf;
+            mag[l * nc + s] = if (at < nb) all[L * nb + l * nb + at] else 0;
+        };
+    }
+};
+
 // ── the V4.1 quantizers (`FP8_HEADER`): e4m3 round trips, ue8m0 / e4m3 scales, e2m1 codes ──
 
 /// e4m3fn round-to-nearest-even, saturating at 448 (the kernel sends 464 and above, NaN included, to 448).
@@ -1029,12 +1143,9 @@ pub fn qatPoint(q: Qk, v: []f64) void {
     for (v) |*x| x.* = if (std.math.isNan(amax)) nan else q.apply(x.*, s, 0);
 }
 
-/// The fast trig's error on an angle, beside the angle's own f32 roundings (3 ulps of it).
-const TRIG = 0x1p-16;
-
 /// One adjacent rope pair (traditional) at angle `theta`: the even or odd output's interval from the pair's.
 pub fn ropeIv(x1: Iv, x2: Iv, theta: f64, even: bool) Iv {
-    const d = @abs(theta) * 3 * u + TRIG;
+    const d = @abs(theta) * 3 * u + kc.host.TRIG;
     const cs = Iv.of(@cos(theta), d);
     const sn = Iv.of(@sin(theta), d);
     const r = if (even) x1.mul(cs).add(x2.mul(sn).neg()) else x1.mul(sn).add(x2.mul(cs));
@@ -1655,7 +1766,7 @@ const AttnFlash = struct {
                 const x1 = o[d + 1];
                 out[base + d] = x0 * @cos(th) - x1 * @sin(th);
                 out[base + d + 1] = x0 * @sin(th) + x1 * @cos(th);
-                const e = eo[d] + eo[d + 1] + (@abs(x0) + @abs(x1)) * (@abs(th) * 3 * u + TRIG + 2 * u);
+                const e = eo[d] + eo[d + 1] + (@abs(x0) + @abs(x1)) * (@abs(th) * 3 * u + kc.host.TRIG + 2 * u);
                 mag[base + d] = kc.host.allowance(e);
                 mag[base + d + 1] = kc.host.allowance(e);
             }
@@ -2510,6 +2621,29 @@ fn rowThreads(n: usize) usize {
     return @min(1024, ((n + 3) / 4 + 31) / 32 * 32);
 }
 
+fn engramGateStep(h: []const f64, key: []const f64, qk: []const f64, cst: []const f64, t: []f64, sum: Sum) struct { g: f64, s: f64, rel: f64 } {
+    const D = h.len;
+    var dm: f64 = 0;
+    for (0..D) |c| {
+        t[c] = h[c] * h[c];
+        t[D + c] = key[c] * key[c];
+        t[2 * D + c] = spec.roundTo(.f32, h[c] * qk[c]) * key[c];
+        dm += @abs(t[2 * D + c]);
+    }
+    const sh = sum.of(t[0..D]);
+    const sk = sum.of(t[D .. 2 * D]);
+    const sd = sum.of(t[2 * D .. 3 * D]);
+    const dot = sd * (1 / @sqrt(sh * cst[0] + cst[1])) * (1 / @sqrt(sk * cst[0] + cst[1])) * cst[2];
+    const ad = @abs(dot);
+    const mg = @sqrt(if (std.math.isNan(ad) or ad > 1e-6) ad else 1e-6);
+    const s = if (dot < 0) -mg else mg;
+    const y = 1 / (1 + @exp(@abs(s)));
+    const g = if (s < 0) y else 1 - y;
+    // The gate's slope times the dot's relative error (its terms over its value, the norms' halves).
+    const rel = if (@abs(sd) > 0) @min(dm / @abs(sd) + 2, 1e6) else 1e6;
+    return .{ .g = g, .s = s, .rel = rel };
+}
+
 const Engram = struct {
     pub const Params = struct { xdt: mlx.mlx_dtype = act };
 
@@ -2553,28 +2687,11 @@ const Engram = struct {
             const h = k.in(0)[(l * HC + j) * D ..][0..D];
             const key = k.in(1)[l * (HC + 1) * D + j * D ..][0..D];
             const v = k.in(1)[l * (HC + 1) * D + HC * D ..][0..D];
-            var dm: f64 = 0;
-            for (0..D) |c| {
-                t[c] = h[c] * h[c];
-                t[D + c] = key[c] * key[c];
-                t[2 * D + c] = spec.roundTo(.f32, h[c] * k.in(2)[j * D + c]) * key[c];
-                dm += @abs(t[2 * D + c]);
-            }
-            const sh = sum.of(t[0..D]);
-            const sk = sum.of(t[D .. 2 * D]);
-            const sd = sum.of(t[2 * D ..]);
-            const dot = sd * (1 / @sqrt(sh * cst[0] + cst[1])) * (1 / @sqrt(sk * cst[0] + cst[1])) * cst[2];
-            const ad = @abs(dot);
-            const mg = @sqrt(if (std.math.isNan(ad) or ad > 1e-6) ad else 1e-6);
-            const s = if (dot < 0) -mg else mg;
-            const y = 1 / (1 + @exp(@abs(s)));
-            const g = if (s < 0) y else 1 - y;
-            // The gate's slope times the dot's relative error (its terms over its value, the norms' halves).
-            const rel = if (@abs(sd) > 0) @min(dm / @abs(sd) + 2, 1e6) else 1e6;
+            const gs = engramGateStep(h, key, k.in(2)[j * D ..][0..D], cst, t, sum);
             for (0..D) |c| {
                 const i = (l * HC + j) * D + c;
-                out[i] = h[c] + g * v[c];
-                mag[i] = @abs(v[c]) * g * (1 - g) * @abs(s) * rel + @abs(g * v[c]) * 16 * u / spec.gamma(@floatFromInt(D), u);
+                out[i] = h[c] + gs.g * v[c];
+                mag[i] = @abs(v[c]) * gs.g * (1 - gs.g) * @abs(gs.s) * gs.rel + @abs(gs.g * v[c]) * 16 * u / spec.gamma(@floatFromInt(D), u);
             }
         };
     }
@@ -2590,6 +2707,62 @@ const Engram = struct {
         m.cfg.rms_norm_eps = EPS_RMS;
         const o = try v41.engramGateOps(&sc, &m, k.args[2], k.args[0], k.args[1]);
         return k.rig.bytesOf(&.{o});
+    }
+};
+
+const EngramAbl = struct {
+    pub const Params = struct { xdt: mlx.mlx_dtype = act };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        return Engram.geometry(.{ .xdt = p.xdt }, s);
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        try Engram.fill(k, f, rng);
+        const dir = try k.add(.float32, &.{k.shape.k});
+        const s = try k.add(.float32, &.{});
+        kit.uniform(rng, dir, -0.1, 0.1);
+        s[0] = 0.75;
+    }
+
+    pub fn count(p: Params, s: Shape) usize {
+        return Engram.count(.{ .xdt = p.xdt }, s);
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const D = k.shape.k;
+        const a = k.scratch();
+        const t = try a.alloc(f64, 4 * D);
+        defer a.free(t);
+        const cst = k.in(3);
+        const dir = k.in(4);
+        const strength = k.in(5)[0];
+        for (0..k.shape.rows) |l| {
+            const v = k.in(1)[l * (HC + 1) * D + HC * D ..][0..D];
+            var vm: f64 = 0;
+            for (0..D) |c| {
+                t[3 * D + c] = v[c] * dir[c];
+                vm += @abs(t[3 * D + c]);
+            }
+            const ds = sum.of(t[3 * D .. 4 * D]) * strength;
+            for (0..HC) |j| {
+                const h = k.in(0)[(l * HC + j) * D ..][0..D];
+                const key = k.in(1)[l * (HC + 1) * D + j * D ..][0..D];
+                const gs = engramGateStep(h, key, k.in(2)[j * D ..][0..D], cst, t[0 .. 3 * D], sum);
+                for (0..D) |c| {
+                    const pre = v[c] - ds * dir[c];
+                    const vp = bf(pre);
+                    const i = (l * HC + j) * D + c;
+                    out[i] = h[c] + gs.g * vp;
+                    const g_err = @abs(vp) * gs.g * (1 - gs.g) * @abs(gs.s) * gs.rel;
+                    const abl_err = @abs(gs.g) * (vm * @abs(strength) * @abs(dir[c]) + @abs(vp)) * 16 * u / spec.gamma(@floatFromInt(D), u);
+                    const pre_err = spec.gamma(@floatFromInt(D), u) * vm * @abs(strength) * @abs(dir[c]) + 4 * u * (@abs(v[c]) + @abs(ds * dir[c]));
+                    const iv = Iv.of(pre, pre_err).round(act);
+                    const bf_flip = if (iv.lo != iv.hi) @abs(gs.g * vp) * 0x1p-7 / spec.gamma(@floatFromInt(D), u) else 0;
+                    mag[i] = g_err + abl_err + bf_flip;
+                }
+            }
+        }
     }
 };
 
@@ -4118,6 +4291,8 @@ const stage_x_l = launch("dsv41_hc_stage_x", hc_stage_x_ins, &.{ "h_out", "z", "
 const idx_l = launch("dsv41_index_scores", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, v41.IDX_SCORE_SOURCE, "", 4 * IH * IHD, 416, false);
 const tile_l = launch("dsv41_index_tile", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, v41.IDX_TILE_SOURCE, "", 2 * IdxTile.KT * IHD + 4 * IH + 4 * 4 * 64, 1024, false);
 const idx_nax_l = metal.Launch{ .name = "dsv41_index_nax", .inputs = &.{ "q", "keys", "w", "meta", "wsc" }, .outputs = &.{"scores"}, .source = v41.IDX_NAX_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = v41.idxNaxGeom(1, 1, IHD).bn * IHD * 2, .offline = false, .min_gen = 17 };
+const idx_nax_wide_l = metal.Launch{ .name = "dsv41_index_nax_wide", .inputs = &v41.IDX_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 2 * 32 * IHD * 2, .offline = false, .min_gen = 17 };
+const idx_nax_wide_gather_l = metal.Launch{ .name = "dsv41_index_nax_wide_gather", .inputs = &v41.IDX_GATHER_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_GATHER_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 pub const rope_l = launch("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, v41.ROPE_TAIL_SOURCE, v41.FP8_HEADER, 0, 1024, false);
 const expand_into_l = launch("dsv41_hc_expand_into", &.{ "x", "res", "post", "comb", "dst", "after" }, &.{"carrier"}, sx1.expand_into_source, "", 0, 704, false);
 const expand_norm_l = launch("dsv41_hc_expand_norm", &.{ "y", "res", "post", "comb", "cpre", "w", "eps" }, &.{ "h_out", "x1" }, hcf.expand_norm_source, hcf.expand_norm_fresh_header, 4 * 32, 1024, true);
@@ -4131,7 +4306,8 @@ const qk_t_l = metal.Launch{ .name = "dsv41_attn_qk_t", .inputs = &.{ "q", "kw",
 const mix_norm_l = launch("dsv41_hc_mix_norm", &.{ "x", "fn", "scale", "base", "eps", "cpre", "w", "w2" }, &.{ "z", "h_out", "h2" }, hcf.mix_norm_source, "", 4 * (4 * 6 + 4) * 32, 1024, true);
 const rope_only_l = launch("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, "", 0, 1024, false);
 const kv_l = launch("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, v41.KV_ROW_SOURCE, v41.FP8_HEADER, 4 * (32 + 1024), 1024, false);
-const engram_l = launch("dsv41_engram", &.{ "x", "kv", "qk", "cst" }, &.{"out"}, v41.ENGRAM_SOURCE, "", 4 * (3 * 32 + 1), 928, false);
+const engram_l = launch("dsv41_engram", &.{ "x", "kv", "qk", "cst" }, &.{"out"}, v41.ENGRAM_SOURCE, v41.ENGRAM_HEADER, 4 * (3 * 32 + 1), 1024, false);
+const engram_abl_l = launch("dsv41_engram_abl", &v41.ENGRAM_ABL_INS, &.{"out"}, v41.ENGRAM_ABL_SOURCE, v41.ENGRAM_HEADER, 4 * (4 * 32 + 2), 1024, false);
 const dec_l = launch("dsv41_attn_decode", attn_ins ++ &[_][*:0]const u8{"periods"}, &.{"out"}, v41.ATTN_DEC_SOURCE, v41.UNROPE_HEADER, 4 * (AttnDec.NSG * HD + 2 * AttnDec.NSG), 768, false);
 const split_attn_l = launch("dsv41_attn_split", attn_ins, &.{ "pacc", "pm", "pl" }, v41.ATTN_SPLIT_SOURCE, "", 4 * (AttnSplit.NSG * HD + 2 * AttnSplit.NSG), 768, false);
 const merge_l = launch("dsv41_attn_merge", &.{ "pacc", "pm", "pl", "sink", "meta", "periods" }, &.{"out"}, v41.ATTN_MERGE_SOURCE, v41.UNROPE_HEADER, 0, 928, false);
@@ -4278,6 +4454,24 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 33, .n = 200, .k = IHD }, .{ .rows = 18, .n = 128, .k = 64 } },
         .nax = true,
     });
+    try kit.add(set, IdxNaxWide, &idx_nax_wide_l, .{}, .{
+        .name = "dsv41 idx_nax_wide (wide indexer, NAX 32x32x128)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{ .size = 24, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 1 }, .{} },
+        .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 24, .n = 256, .k = IHD }, .{ .rows = 25, .n = 33, .k = IHD }, .{ .rows = 48, .n = 200, .k = IHD } },
+        .nax = true,
+    });
+    try kit.add(set, IdxNaxWideGather, &idx_nax_wide_gather_l, .{}, .{
+        .name = "dsv41 idx_nax_wide_gather (wide candidate-block gather, NAX 16x32x32)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{ .size = 8, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 8 }, .{} },
+        .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 24, .n = 200, .k = IHD }, .{ .rows = 9, .n = 65, .k = IHD } },
+        .nax = true,
+    });
     const rope_served: []const Shape = &.{ .{ .rows = 1, .n = 8, .k = HD }, .{ .rows = REGION, .n = 8, .k = HD } };
     try kit.add(set, RopeTail, &rope_l, .{ .qk = .none, .off = 3001 }, .{
         .name = "dsv41 rope_tail q",
@@ -4332,17 +4526,42 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 1, .n = 1, .k = HD }, .{ .rows = 64, .n = 1, .k = HD } },
         .sums = squares,
     });
-    try kit.add(set, Engram, &engram_l, .{}, .{
-        .name = "dsv41 engram (gated write)",
-        .accum = .f32,
-        .depth = depthK,
-        .ops = 16,
-        .out = .bf16,
-        .replaces = "engramGateOps (the op chain)",
-        .known = .{ .gate = .limits, .finding = "at the release's 5120 wide rows it launches MLX's row-sum thread count, 1024, and M1/M2 compile it for 928 with no probe: a decode-width Engram write fails on M1/M2 (the op chain past region_rows does not)" },
-        .served = &.{ .{ .rows = 1, .n = HC, .k = DIM }, .{ .rows = REGION, .n = HC, .k = DIM } },
-        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "bit-equal to the op chain's MLX row sums (gate 3); random rows, not a stress" },
-    });
+    const engram_served: []const Shape = &.{
+        .{ .rows = 1, .n = HC, .k = DIM },
+        .{ .rows = REGION, .n = HC, .k = DIM },
+        .{ .rows = 2, .n = HC, .k = 1024 },
+        .{ .rows = 2, .n = HC, .k = 512 },
+        .{ .rows = 2, .n = HC, .k = 68 },
+        .{ .rows = 2, .n = HC, .k = 65 },
+        .{ .rows = 2, .n = HC, .k = 259 },
+    };
+    inline for (.{ .{ mlx.mlx_dtype.bfloat16, spec.Elem.bf16, "bf16" }, .{ mlx.mlx_dtype.float32, spec.Elem.f32, "f32" } }) |arm| {
+        try kit.add(set, Engram, &engram_l, .{ .xdt = arm[0] }, .{
+            .name = "dsv41 engram (gated write, " ++ arm[2] ++ ")",
+            .accum = .f32,
+            .depth = depthK,
+            .ops = 16,
+            .out = arm[1],
+            .replaces = if (arm[0] == .bfloat16) "engramGateOps (the op chain)" else null,
+            .served = engram_served,
+            .sums = .{
+                .f16 = 0,
+                .bf16 = 0,
+                .exact = false,
+                .why = if (arm[0] == .bfloat16) "bit-equal to the op chain's MLX row sums (gate 3); random rows, not a stress" else "simd_sum over 32-lane strided reductions",
+            },
+        });
+        try kit.add(set, EngramAbl, &engram_abl_l, .{ .xdt = arm[0] }, .{
+            .name = "dsv41 engram_abl (gated write + value ablation, " ++ arm[2] ++ ")",
+            .accum = .f32,
+            .depth = depthK,
+            .ops = 20,
+            .mids = 1,
+            .out = arm[1],
+            .served = engram_served,
+            .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "simd_sum over 32-lane strided reductions" },
+        });
+    }
     const attn_nan: spec.Nan = .{ .stated = "classes as float64 gives them; outputs within the intervals of the online softmax's roundings" };
     const split_nan: spec.Nan = .{ .stated = "a split whose weights go NaN reports max -inf and sum 0 (Metal's max and den > 0 drop the NaN) and a NaN partial output, which the merge propagates; else classes as float64 gives them" };
     try kit.add(set, AttnDec, &dec_l, .{ .rd = RD }, .{
@@ -4543,20 +4762,25 @@ const Shell = struct {
         m.rope_kernel = try b("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, v41.ROPE_TAIL_SOURCE, v41.FP8_HEADER);
         m.rope_tail_only_kernel = try b("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, "");
         m.kv_row_kernel = try b("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, v41.KV_ROW_SOURCE, v41.FP8_HEADER);
-        m.engram_kernel = try b("dsv41_engram", &v41.ENGRAM_INS, &.{"out"}, v41.ENGRAM_SOURCE, "");
+        m.engram_kernel = try b("dsv41_engram", &v41.ENGRAM_INS, &.{"out"}, v41.ENGRAM_SOURCE, v41.ENGRAM_HEADER);
+        m.engram_abl_kernel = try b("dsv41_engram_abl", &v41.ENGRAM_ABL_INS, &.{"out"}, v41.ENGRAM_ABL_SOURCE, v41.ENGRAM_HEADER);
         m.moe_gu_kernel = try b("dsv41_moe_gu", &v41.MOE_GU_INS, &.{"out"}, v41.MOE_GU_SOURCE, v41.MOE_HEADER);
         m.moe_dn_kernel = try b("dsv41_moe_dn", &v41.MOE_DN_INS, &.{"out"}, v41.MOE_DN_SOURCE, v41.MOE_HEADER);
         m.moe_act_kernel = try b("dsv41_moe_act", &v41.MOE_ACT_INS, &.{"out"}, v41.MOE_ACT_SOURCE, "");
         m.moe_combine_kernel = try b("dsv41_moe_combine", &v41.MOE_COMBINE_INS, &.{"out"}, v41.MOE_COMBINE_SOURCE, "");
         const use_nax = device.naxAvailable();
         m.idx_nax_kernel = if (use_nax) try v41.buildIdxNaxKernel() else null;
+        m.idx_nax_wide_kernel = if (use_nax) try v41.buildIdxNaxWideKernel() else null;
+        m.idx_nax_wide_gather_kernel = if (use_nax) try v41.buildIdxNaxWideGatherKernel() else null;
         return .{ .m = m };
     }
 
     fn deinit(self: *Shell) void {
         const m = &self.m;
         if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
-        for ([_]mlx.mlx_fast_metal_kernel{ m.attn_dec_kernel, m.attn_split_kernel, m.attn_merge_kernel, m.idx_score_kernel, m.idx_tile_kernel, m.gate_kernel, m.topk_kernel, m.dense_f32x_kernel, m.route_kernel, m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel, m.rope_kernel, m.rope_tail_only_kernel, m.kv_row_kernel, m.engram_kernel, m.moe_gu_kernel, m.moe_dn_kernel, m.moe_act_kernel, m.moe_combine_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ m.attn_dec_kernel, m.attn_split_kernel, m.attn_merge_kernel, m.idx_score_kernel, m.idx_tile_kernel, m.gate_kernel, m.topk_kernel, m.dense_f32x_kernel, m.route_kernel, m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel, m.rope_kernel, m.rope_tail_only_kernel, m.kv_row_kernel, m.engram_kernel, m.engram_abl_kernel, m.moe_gu_kernel, m.moe_dn_kernel, m.moe_act_kernel, m.moe_combine_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
 
@@ -4609,14 +4833,14 @@ fn registerStreamed(set: *kc.Set) !void {
     // The twin's served launches (`gemv_twin.choices`) on the indexer's weights_proj (32 x 5120) and wk (128 x 512);
     // Engram's wkv (25600 x 6144) by its plan's class at 4096 x 1024 (the same MLX tiling: bm 8, bn 1).
     const twins = .{
-        .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 4, .bm = 1 }, &[_]Shape{ .{ .rows = 2, .n = 32, .k = 5120 }, .{ .rows = 5, .n = 32, .k = 5120 } } , 1024 },
-        .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 1 }, &[_]Shape{.{ .rows = 6, .n = 32, .k = 5120 }} , 1024 },
+        .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 4, .bm = 1 }, &[_]Shape{ .{ .rows = 2, .n = 32, .k = 5120 }, .{ .rows = 5, .n = 32, .k = 5120 } }, 1024 },
+        .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 1 }, &[_]Shape{.{ .rows = 6, .n = 32, .k = 5120 }}, 1024 },
         .{ 128, 512, gtwin.Variant{ .nr = 1, .tm = 4, .bm = 4 }, &[_]Shape{ .{ .rows = 2, .n = 128, .k = 512 }, .{ .rows = 5, .n = 128, .k = 512 } }, 928 },
-        .{ 128, 512, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 4 }, &[_]Shape{.{ .rows = 6, .n = 128, .k = 512 }} , 1024 },
-        .{ 4096, 1024, gtwin.Variant{ .nr = 2, .tm = 1, .bm = 8 }, &[_]Shape{.{ .rows = 2, .n = 4096, .k = 1024 }} , 1024 },
-        .{ 4096, 1024, gtwin.Variant{ .nr = 3, .tm = 1, .bm = 4 }, &[_]Shape{.{ .rows = 3, .n = 4096, .k = 1024 }} , 1024 },
-        .{ 4096, 1024, gtwin.Variant{ .nr = 4, .tm = 1, .bm = 8 }, &[_]Shape{.{ .rows = 4, .n = 4096, .k = 1024 }} , 1024 },
-        .{ 4096, 1024, gtwin.Variant{ .nr = 3, .tm = 2, .bm = 8, .ilv = true }, &[_]Shape{ .{ .rows = 5, .n = 4096, .k = 1024 }, .{ .rows = 6, .n = 4096, .k = 1024 } } , 1024 },
+        .{ 128, 512, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 4 }, &[_]Shape{.{ .rows = 6, .n = 128, .k = 512 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 2, .tm = 1, .bm = 8 }, &[_]Shape{.{ .rows = 2, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 3, .tm = 1, .bm = 4 }, &[_]Shape{.{ .rows = 3, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 4, .tm = 1, .bm = 8 }, &[_]Shape{.{ .rows = 4, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 3, .tm = 2, .bm = 8, .ilv = true }, &[_]Shape{ .{ .rows = 5, .n = 4096, .k = 1024 }, .{ .rows = 6, .n = 4096, .k = 1024 } }, 1024 },
     };
     inline for (twins) |tw| {
         const l = comptime twinLaunch(tw[0], tw[1], tw[2], tw[4]);
@@ -4980,9 +5204,24 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const r = try ours(IdxNax, a, &idx_nax_l, .{}, .{ .rows = 18, .n = 200, .k = IHD });
         try Expect.same(r.c, r.bytes, &.{try v41.indexScoresNax(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]))});
     }
+    if (m.idx_nax_wide_kernel != null) {
+        const r = try ours(IdxNaxWide, a, &idx_nax_wide_l, .{}, .{ .rows = 25, .n = 200, .k = IHD });
+        try Expect.same(r.c, r.bytes, &.{try v41.indexScoresWideNax(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]))});
+    }
+    if (m.idx_nax_wide_gather_kernel != null) {
+        const r = try ours(IdxNaxWideGather, a, &idx_nax_wide_gather_l, .{}, .{ .rows = 18, .n = 300, .k = IHD });
+        try Expect.same(r.c, r.bytes, &.{try v41.indexScoresWideGatherNax(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]), r.c.args[5], IdxNaxWideGather.bs)});
+    }
     {
         const r = try ours(Engram, a, &engram_l, .{}, .{ .rows = 2, .n = HC, .k = DIM });
         try Expect.same(r.c, r.bytes, &.{try v41.engramGate(&sc, m, r.c.args[2], r.c.args[0], r.c.args[1])});
+    }
+    {
+        const r = try ours(EngramAbl, a, &engram_abl_l, .{}, .{ .rows = 2, .n = HC, .k = DIM });
+        const s_arr = mlx.mlx_array_new_float(@floatCast(r.c.in(5)[0]));
+        defer _ = mlx.mlx_array_free(s_arr);
+        const ab: abl.Ablation = .{ .r = r.c.args[4], .col = none, .s = s_arr };
+        try Expect.same(r.c, r.bytes, &.{try v41.engramGateAbl(&sc, m, r.c.args[2], r.c.args[0], r.c.args[1], ab)});
     }
     inline for (.{ 0, 150 }) |K| {
         const g: AttnGeo = .{};

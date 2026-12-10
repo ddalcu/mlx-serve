@@ -280,3 +280,11 @@ test "moss_image: the tiny pack's pipeline (CFG with a skipped block) is bit-equ
     try mlx.check(mlx.mlx_array_eval(img));
     try golden.expect("moss_image_pipeline", &.{.{ .name = "image", .array = img }});
 }
+
+test "moss_image: live preview emits one JPEG per denoise step when opted in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLivePreview(pack.fx.body);
+}

@@ -14,8 +14,9 @@ pub const examples = [_][]const u8{ "_example", "_example_media", "_example_quan
 
 /// The kit's own check plugins (`build/kit/<folder>/`, shipped as `checks/<folder>`): built from the staged kit for the
 /// unit tests beside the examples, never copied by `plugin new`. `_outside_probe` opens its pack through the outside
-/// quant table the host names (`host/plugins/kit_test.zig`).
-const check_plugins = [_]struct { folder: []const u8, name: []const u8 }{.{ .folder = "outside_probe", .name = "_outside_probe" }};
+/// quant table the host names (`host/plugins/kit_test.zig`); `_trunk_probe` runs a built-in trunk through the model
+/// table the host names (`plugins/qwen3_5/bidirectional_test.zig`).
+const check_plugins = [_]struct { folder: []const u8, name: []const u8 }{ .{ .folder = "outside_probe", .name = "_outside_probe" }, .{ .folder = "trunk_probe", .name = "_trunk_probe" } };
 
 /// `optimize`: the unit tests'; the kit-built dylibs they load are built in its safety mode (a `Shared` cell's layout
 /// follows it, `sdk/util/shared.zig`), and the outside probe once more in the other, which the tests see refused.
@@ -118,8 +119,11 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
     _ = wf.add(b.fmt("{s}/{s}", .{ name, embeds.digests }), staged.digests);
     _ = wf.addCopyFile(b.path("build/kit/build.zig"), b.fmt("{s}/build.zig", .{name}));
     // `kit.streamed`'s read pool, which a streaming plugin compiles in (`build.zig` `streamSources`), and the server's
-    // `dsv41_row_qmv` (`rowQmvSource`).
-    for ([_][]const u8{ "q3_lookahead4_exl3.c", "q3_lookahead4.h", "dsv41_row_qmv.cpp", "dsv41_row_qmv.inc" }) |f|
+    // MLX shims, which a plugin's own test executable compiles in (`testHost`).
+    for ([_][]const u8{
+        "q3_lookahead4_exl3.c", "q3_lookahead4.h",     "mlx_alloc_shim.cpp",  "mlx_alloc_shim.h",     "mlx_event_shim.cpp",
+        "mlx_event_shim.h",     "mlx_launch_cache.inc", "mimo_gpu_address.inc", "dsv41_row_qmv.inc", "q3_event_shim.mm",
+    }) |f|
         _ = wf.addCopyFile(b.path(b.fmt("src/sdk/weights/streamed/csrc/{s}", .{f})), b.fmt("{s}/src/sdk/weights/streamed/csrc/{s}", .{ name, f }));
     _ = wf.add(b.fmt("{s}/build.zig.zon", .{name}), b.fmt(
         \\.{{
@@ -142,8 +146,8 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
         _ = wf.addCopyFile(b.path(h.path), b.fmt("{s}/{s}", .{ name, h.path }));
     }
     _ = wf.addCopyFile(b.path("lib/mlx-src/LICENSE"), b.fmt("{s}/lib/mlx-src/LICENSE", .{name}));
-    // mlx-c's headers, and for the server's `dsv41_row_qmv` shim (`build.zig` `rowQmvSource`) MLX's own, metal-cpp's and
-    // mlx-c's private bridge to MLX, all at the pinned MLX.
+    // mlx-c's headers, and for the server's MLX shims (`build.zig` `testHost`) MLX's own, metal-cpp's and mlx-c's
+    // private bridge to MLX, all at the pinned MLX.
     _ = wf.addCopyDirectory(b.path("lib/mlx/include/mlx"), b.fmt("{s}/include/mlx", .{name}), .{ .include_extensions = &.{".h"} });
     _ = wf.addCopyDirectory(b.path("lib/mlx/include/metal_cpp"), b.fmt("{s}/include/metal_cpp", .{name}), .{ .include_extensions = &.{".hpp"} });
     _ = wf.addCopyDirectory(b.path("lib/mlxc-src/mlx/c/private"), b.fmt("{s}/include/mlx/c/private", .{name}), .{ .include_extensions = &.{".h"} });
@@ -360,8 +364,6 @@ test "build kit: the kit stages the blocks, bills and kernels the Ling and GLM r
         }
     }
     for (staged.files) |f| try testing.expect(std.mem.startsWith(u8, f, "src/") and !kitDenied(f));
-    // The KDA-hybrid base ships without its Sushi format hook, which reaches the `sushi_exl3` module.
-    for (staged.files) |f| try testing.expect(!std.mem.eql(u8, f, "src/sdk/bases/kda_hybrid/builtin_formats.zig"));
     // A staged kernel ships with its digest line (`mlx/kernels.zig` embeds every file the list names).
     try testing.expect(std.mem.indexOf(u8, staged.digests, "  kernels/kda/qmv_header.metal\n") != null);
     // The GGUF kernels embed their block headers by a computed name: their folder ships whole, with its digest lines.
@@ -389,10 +391,9 @@ test "build kit: a source that reaches the plugins, the engine, the host or a mo
         "src/kit.zig -> src/engines/mlx/plugin/driver.zig: the kit must not reach the engine, the host or the plugins",
         try refusalOf(try kitClosure(a, engine, "src/kit.zig")),
     );
-    // `sdk/quant/exl3/format.zig` is such a source: Sushi is a module the kit does not ship.
-    const module: plugins.MapReader = .{ .files = &.{.{ "src/kit.zig", "pub const sushi = @import(\"sushi_exl3\");" }} };
+    const module: plugins.MapReader = .{ .files = &.{.{ "src/kit.zig", "pub const m = @import(\"some_module\");" }} };
     try testing.expectEqualStrings(
-        "src/kit.zig imports the module \"sushi_exl3\"; the kit's module reaches src/ files only",
+        "src/kit.zig imports the module \"some_module\"; the kit's module reaches src/ files only",
         try refusalOf(try kitClosure(a, module, "src/kit.zig")),
     );
     const outside: plugins.MapReader = .{ .files = &.{.{ "src/kit.zig", "const x = @import(\"../lib/x.zig\");" }} };

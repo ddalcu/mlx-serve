@@ -107,7 +107,7 @@ if constexpr (ONE_TG) {
         } else {
             const XT x = XT(mine[k] * metal::precise::rsqrt(ss + PR[1]) * float(PN[i]));
             X[ro + i] = x;
-            X32[ro + i] = float(x);
+            if constexpr (WANT_X32) X32[ro + i] = float(x);
         }
     }
 } else {
@@ -119,6 +119,6 @@ if constexpr (ONE_TG) {
     } else {
         const XT x = XT(mine[0] * metal::precise::rsqrt(ss + PR[1]) * float(PN[e]));
         X[ro + e] = x;
-        X32[ro + e] = float(x);
+        if constexpr (WANT_X32) X32[ro + e] = float(x);
     }
 }

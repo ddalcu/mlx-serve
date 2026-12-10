@@ -11,11 +11,11 @@ const float4 c4 = float4(caps[0], caps[1], caps[2], caps[3]);
 Q q{scales, biases};
 Q uq{scales, biases};
 if constexpr (SCHED == 1) {
-  omlx_gqmm::gather_mapped_db<T, Q, G, -1, true, SCALED != 0>(
+  omlx_gqmm::gather_mapped_db<T, Q, G, -1, true, 0, SCALED != 0>(
       x, rmap, (const device uint8_t*)w, (const device uint8_t*)w, q, uq, desc, y_col, y, params[0], params[1],
-      Ws, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, biases, esc, 0, c4);
+      Ws, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, biases, 0, nullptr, nullptr, esc, c4);
 } else {
-  omlx_gqmm::gather_mapped_seg<T, Q, G, ALIGN_N != 0, ALIGN_K != 0, -1, true, SCALED != 0>(
+  omlx_gqmm::gather_mapped_seg<T, Q, G, ALIGN_N != 0, ALIGN_K != 0, -1, true, 0, SCALED != 0>(
       x, rmap, (const device uint8_t*)w, (const device uint8_t*)w, q, uq, desc, y_col, y, params[0], params[1],
-      Ws, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, biases, esc, 0, c4);
+      Ws, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, biases, 0, nullptr, nullptr, esc, c4);
 }

@@ -3569,7 +3569,7 @@ test "dsv4: dsparkRound greedy-equivalence with serial decode (DSV4_MINI)" {
             var t: u32 = argmaxOf(pl);
             while (n_spec < T) {
                 const n_before = st.n;
-                var round = try dsparkRound(&mdl, allocator, &st, t, std.math.maxInt(usize));
+                var round = try dsparkRound(&mdl, allocator, &st, t, std.math.maxInt(usize), &.{});
                 defer round.deinit(allocator);
                 try testing.expectEqual(t, round.tokens[0]);
                 try testing.expect(round.accepted <= mdl.ds_block);
@@ -3698,7 +3698,7 @@ test "dsv4: the confidence gate truncates the block without changing tokens (DSV
     defer emitted.deinit(allocator);
     var guard: usize = 0;
     while (emitted.items.len < T and guard < 32) : (guard += 1) {
-        var round = try dsparkRound(&mdl, allocator, &st, t, std.math.maxInt(usize));
+        var round = try dsparkRound(&mdl, allocator, &st, t, std.math.maxInt(usize), &.{});
         defer round.deinit(allocator);
         try testing.expectEqual(@as(u32, 0), round.accepted); // gate shut
         try emitted.appendSlice(allocator, round.tokens);
@@ -3886,7 +3886,7 @@ test "dsv4: dsparkRound FULL-ACCEPT commits the block and leaves serial state (D
     @memset(rigged.logits, 0);
     @memset(rigged.confidence, 0);
     defer rigged.deinit(allocator);
-    var round = try dsparkRoundWith(&mdl, allocator, &st, chain[0], &rigged, B);
+    var round = try dsparkRoundWith(&mdl, allocator, &st, chain[0], &rigged, B, &.{});
     defer round.deinit(allocator);
     try testing.expectEqual(@as(u32, @intCast(B)), round.accepted); // FULL accept
     try testing.expectEqual(@as(usize, B + 1), round.tokens.len);
@@ -3911,12 +3911,26 @@ test "dsv4: dsparkRound FULL-ACCEPT commits the block and leaves serial state (D
     const capped_pl = try prefillIntoState(&mdl, allocator, &capped_st, &prefix);
     defer allocator.free(capped_pl);
     const capped_entry = capped_st.n;
-    var capped = try dsparkRoundWith(&mdl, allocator, &capped_st, chain[0], &rigged, 2);
+    var capped = try dsparkRoundWith(&mdl, allocator, &capped_st, chain[0], &rigged, 2, &.{});
     defer capped.deinit(allocator);
     try testing.expectEqual(@as(u32, 2), capped.accepted);
     try testing.expectEqualSlices(u32, chain[0..3], capped.tokens);
     try testing.expectEqual(chain[3], capped.next_token);
     try testing.expectEqual(capped_entry + 3, capped_st.n);
+
+    // Stop-id cap: an accepted stop token becomes pending next_token without committing itself or later drafts.
+    var stop_st = try initDecodeState(&mdl, allocator);
+    defer deinitDecodeState(&stop_st);
+    const stop_pl = try prefillIntoState(&mdl, allocator, &stop_st, &prefix);
+    defer allocator.free(stop_pl);
+    const stop_entry = stop_st.n;
+    const stop_ids = [_]u32{chain[2]};
+    var stopped = try dsparkRoundWith(&mdl, allocator, &stop_st, chain[0], &rigged, B, &stop_ids);
+    defer stopped.deinit(allocator);
+    try testing.expectEqual(@as(u32, 1), stopped.accepted);
+    try testing.expectEqualSlices(u32, chain[0..2], stopped.tokens);
+    try testing.expectEqual(chain[2], stopped.next_token);
+    try testing.expectEqual(stop_entry + 2, stop_st.n);
 }
 
 // ── incremental decode ─────────────────────────────────────────────────
@@ -8092,13 +8106,13 @@ pub fn dsparkObserve(m: *Dsv4Model, ph: DsparkPhases) void {
 /// pending rings are overwritten in place, so partial-position rollback has
 /// no anchor short of the snapshot). Exit: st = entry + tokens.len positions,
 /// next_token not in state — the entry invariant again.
-pub fn dsparkRound(m: *Dsv4Model, gpa: std.mem.Allocator, st: *Dsv4DecodeState, t1: u32, accepted_cap: usize) !DsparkRound {
+pub fn dsparkRound(m: *Dsv4Model, gpa: std.mem.Allocator, st: *Dsv4DecodeState, t1: u32, accepted_cap: usize, stops: []const u32) !DsparkRound {
     const prof_on = m.ds_prof != null;
     var clk: DsparkClock = if (prof_on) DsparkClock.init() else undefined;
     var draft = try dsparkDraft(m, gpa, st, t1);
     defer draft.deinit(gpa);
     const draft_ns: u64 = if (prof_on) clk.lap() else 0;
-    const round = try dsparkRoundWith(m, gpa, st, t1, &draft, accepted_cap);
+    const round = try dsparkRoundWith(m, gpa, st, t1, &draft, accepted_cap, stops);
     if (m.ds_prof != null) {
         var ph = round.phases;
         ph.draft_ns = draft_ns;
@@ -8113,7 +8127,7 @@ pub fn dsparkRound(m: *Dsv4Model, gpa: std.mem.Allocator, st: *Dsv4DecodeState, 
 /// only this entry can exercise the no-rollback branch hermetically). Built
 /// ON TOP of the begin/finish split so the greedy and stochastic arms share
 /// one verify seam: begin → host read → argmax accept loop → finish.
-fn dsparkRoundWith(m: *Dsv4Model, gpa: std.mem.Allocator, st: *Dsv4DecodeState, t1: u32, draft: *const DsparkDraft, accepted_cap: usize) !DsparkRound {
+fn dsparkRoundWith(m: *Dsv4Model, gpa: std.mem.Allocator, st: *Dsv4DecodeState, t1: u32, draft: *const DsparkDraft, accepted_cap: usize, stops: []const u32) !DsparkRound {
     var pending = try dsparkBeginWith(m, gpa, st, t1, draft);
     defer pending.deinit();
     const B = pending.b;
@@ -8140,6 +8154,14 @@ fn dsparkRoundWith(m: *Dsv4Model, gpa: std.mem.Allocator, st: *Dsv4DecodeState, 
     for (nrow, 0..) |v, j| {
         if (v > nrow[next_am]) next_am = j;
     }
+    var next_token: u32 = @intCast(next_am);
+    for (draft.ids[1 .. 1 + accepted], 0..) |id, k| {
+        if (std.mem.indexOfScalar(u32, stops, id) != null) {
+            accepted = k;
+            next_token = id;
+            break;
+        }
+    }
     if (env.on(.DSPARK_TRACE)) {
         var vam: [16]u32 = undefined;
         for (0..B) |k| {
@@ -8159,12 +8181,12 @@ fn dsparkRoundWith(m: *Dsv4Model, gpa: std.mem.Allocator, st: *Dsv4DecodeState, 
             if (!std.math.isFinite(v)) d_nan += 1;
         }
         log.info("[dspark-trace] n={d} t1={d} draft={any} verify_am={any} accepted={d} next={d} conf={any} nan(verify)={d}/{d} nan(draft)={d}/{d}\n", .{
-            st.n - (B + 1),  t1,         draft.ids[1 .. B + 1], vam[0..B], accepted, next_am, draft.confidence,
+            st.n - (B + 1),  t1,         draft.ids[1 .. B + 1], vam[0..B], accepted, next_token, draft.confidence,
             v_nan,           vl.len,     d_nan,                 draft.logits.len,
         });
     }
 
-    return dsparkFinish(m, gpa, st, &pending, accepted, @intCast(next_am));
+    return dsparkFinish(m, gpa, st, &pending, accepted, next_token);
 }
 
 // ── GPU-side QAT sims + rope (consolidation round) ─────────────────────

@@ -157,7 +157,12 @@ pub const Caps = packed struct(u64) {
     /// `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by
     /// name, before reading a weight: never served bare.
     lora: bool = false,
-    _: u29 = 0,
+    /// The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward,
+    /// which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt
+    /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
+    /// host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device.
+    folds_prompt_tail: bool = false,
+    _: u28 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -370,6 +375,8 @@ pub const Parsed = extern struct {
     engine_config: bool = false,
     /// The rope scaling this pack can be booted into, for a client that offers it. Read through `scalingOf`.
     scaling: ScalingFacts = .{},
+    /// Coarse readout width for MTP draft rerank (0 = engine default `DRAFT_HEAD_BITS`). Read through `mtpCoarseBitsOf`.
+    mtp_coarse_bits: u8 = 0,
 
     /// `engine_config`; false for a plugin built before it (its `size` ends before the field).
     pub fn wantsEngineConfig(p: *const Parsed) bool {
@@ -380,6 +387,12 @@ pub const Parsed = extern struct {
     pub fn scalingOf(p: *const Parsed) ScalingFacts {
         if (p.size < @offsetOf(Parsed, "scaling") + @sizeOf(ScalingFacts)) return .{};
         return p.scaling;
+    }
+
+    /// `mtp_coarse_bits`; 0 for a plugin built before it (its `size` ends before the field).
+    pub fn mtpCoarseBitsOf(p: *const Parsed) u8 {
+        if (p.size < @offsetOf(Parsed, "mtp_coarse_bits") + @sizeOf(u8)) return 0;
+        return p.mtp_coarse_bits;
     }
 };
 
@@ -458,7 +471,7 @@ pub const LoadCtx = extern struct {
     settings_json: Str = .{},
     span: ?*const LayerSpan = null,
     stream: Stream = .{},
-    /// The process's host table (`host/plugin_host_impl.zig`); null outside a server.
+    /// The process's host table (`sdk/host_process.zig`).
     host: ?*const Host = null,
     /// The pack's tensors as the engine loaded them (`sdk/weights/resident.zig`); null = the plugin reads its own.
     weights: ?*const Source = null,
@@ -805,6 +818,10 @@ pub const Forward = extern struct {
     /// `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set
     /// attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it.
     mask_add_global_only: bool = false,
+    /// A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's
+    /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
+    /// older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it.
+    bidirectional: bool align(8) = false,
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
@@ -872,7 +889,7 @@ pub const KvView = extern struct {
     /// 0 = dense storage, else the quantized width of the triples below.
     bits: u8 = 0,
     group_size: u32 = 0,
-    /// Axis-2 capacity of the triples' buffers (the packed kernels stride by it); 0 = unknown.
+    /// Axis-2 capacity of the backing KV buffers (dense or quant triples; packed kernels stride by it); 0 = unknown.
     capacity: u32 = 0,
     k_q: Array = .{},
     k_scales: Array = .{},
@@ -880,6 +897,14 @@ pub const KvView = extern struct {
     v_q: Array = .{},
     v_scales: Array = .{},
     v_biases: Array = .{},
+    /// Packed reads on open draft verifies when `packed_reads` is false (auto mode below the host crossover on a
+    /// plugin that declared a lower verify crossover). Read through `packedVerify`.
+    packed_verify: bool = false,
+
+    pub fn packedVerify(v: *const KvView) bool {
+        if (v.packed_reads) return true;
+        return v.size >= @offsetOf(KvView, "packed_verify") + @sizeOf(bool) and v.packed_verify;
+    }
 };
 
 /// A recurrent layer's states: the convolution window and the scan state, and what a verify forward leaves for the
@@ -932,6 +957,9 @@ pub const CacheOps = extern struct {
     /// A whole-prompt prefill's checkpoint: the named layers' states after `pos` tokens, `pos` the next position of
     /// `Forward.ssm_checkpoints`. The engine files its own copies; a layer not named keeps none. Null = not served.
     checkpoint: ?*const fn (cache: Handle, pos: u64, states: Span(LayerState)) callconv(.c) Verdict = null,
+    /// Appends variable-length slices of `k`/`v` `[1, H, T, D]` (`caches[i]` gets `lens[i]` rows from `starts[i]`) at
+    /// `layer` (sliding ring when `ring > 0`): quantizes once across all lanes under affine KV. Null = not served.
+    append_spans: ?*const fn (caches: [*]const Handle, n: u32, layer: u32, k: Array, v: Array, starts: [*]const u32, lens: [*]const u32, window: u32, ring: u32, s: Stream) callconv(.c) Verdict = null,
 
     pub fn sdkSlots(self: *const CacheOps) bool {
         return self.size >= @sizeOf(CacheOps) and self.sdk_slots;
@@ -940,6 +968,11 @@ pub const CacheOps = extern struct {
     /// `checkpoint`, or null from a host whose table ends before it.
     pub fn checkpointOp(self: *const CacheOps) @FieldType(CacheOps, "checkpoint") {
         return if (self.size >= @offsetOf(CacheOps, "checkpoint") + @sizeOf(@FieldType(CacheOps, "checkpoint"))) self.checkpoint else null;
+    }
+
+    /// `append_spans`, or null from a host whose table ends before it.
+    pub fn appendSpansOp(self: *const CacheOps) @FieldType(CacheOps, "append_spans") {
+        return if (self.size >= @offsetOf(CacheOps, "append_spans") + @sizeOf(@FieldType(CacheOps, "append_spans"))) self.append_spans else null;
     }
 };
 
@@ -1087,6 +1120,18 @@ pub const CacheHooks = extern struct {
     resume_prompt: ?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64 = null,
     /// Bytes that module-owned state holds now (the cache budget's resident figures).
     state_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+    /// Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on open draft verifies
+    /// on this machine (`-1` = the host's default crossover). Plain decode and non-verify reads keep the host's
+    /// default crossover. Called once at load on the inference thread. Null = host default. Read through
+    /// `kvAttnAutoCrossover`.
+    kv_attn_auto_crossover: ?*const fn (p: *const Parsed) callconv(.c) i32 = null,
+
+    pub fn kvAttnAutoCrossover(c: *const CacheHooks, p: *const Parsed) ?usize {
+        if (c.size < @offsetOf(CacheHooks, "kv_attn_auto_crossover") + @sizeOf(@FieldType(CacheHooks, "kv_attn_auto_crossover"))) return null;
+        const f = c.kv_attn_auto_crossover orelse return null;
+        const v = f(p);
+        return if (v < 0) null else @intCast(v);
+    }
 };
 
 /// An MTP head's calls. `forward` takes the head's token rows (`ids` or `tokens`), the trunk's hidden rows in
@@ -1226,9 +1271,9 @@ pub const MediaItem = extern struct {
     /// Encoder calls the item takes (crops plus a thumbnail); 1 = a single pass.
     tiles: u32 = 1,
     pixels: Array = .{},
-    /// The pixels as host memory instead of `pixels`: float32 little-endian, `grid[1] * grid[2]` rows of equal width.
-    /// Plugin-owned until the host has copied it and called `free`. `prepare` runs on a connection thread, which never
-    /// calls MLX, so an outside plugin returns its pixels this way.
+    /// The pixels as host memory instead of `pixels` (one or the other): float32 little-endian, `grid[1] * grid[2]`
+    /// rows of equal width. Plugin-owned until the host has copied them into the array the tower reads and called
+    /// `free`, once.
     bytes: Span(u8) = .{},
     free: ?*const fn (item: *MediaItem) callconv(.c) void = null,
     /// A video's frame rate as prepared and its frames before any padding (its run's timestamps); 0 elsewhere.
@@ -1246,7 +1291,7 @@ pub const TextTokens = extern struct {
 /// Every hook runs on the inference thread, `tower` in the same encode as the `prepare` that made its item.
 pub const MediaHooks = extern struct {
     size: u32 = @sizeOf(MediaHooks),
-    /// The tower forward: the item's rows `[rows, hidden]`.
+    /// The tower forward: the item's rows `[rows, hidden]` (or `[1, rows, hidden]`).
     tower: *const fn (m: *anyopaque, item: *const MediaItem, out: *Array) callconv(.c) Verdict,
     /// Resizes and lays out one decoded input as the model's processor does, within `budget` pixels a frame.
     prepare: *const fn (p: *const Parsed, in: *const MediaInput, budget: u64, out: *MediaItem) callconv(.c) Verdict,
@@ -1384,12 +1429,26 @@ pub const ModelTable = extern struct {
     /// it (`passHooks`).
     passes: ?*const PassHooks = null,
 
+    /// The load's own warm-up has run and the model serves requests from now on: work the plugin does only while it
+    /// warms stops here. Once per load, on the inference thread, after the load's own requests (`--warmup-full`) and
+    /// before the first one it serves. Read it through `readyOf`.
+    ready: ?*const fn (m: *anyopaque) callconv(.c) void = null,
+
     /// `passes`, or null from a plugin whose table ends before it.
     pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
         if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
         const h = t.passes orelse return null;
         return if (h.size >= @sizeOf(PassHooks)) h else null;
     }
+
+    /// `ready`, null on a table whose `size` ends before it.
+    pub fn readyOf(t: *const ModelTable) ?*const fn (m: *anyopaque) callconv(.c) void {
+        if (t.size < @offsetOf(ModelTable, "ready") + @sizeOf(@FieldType(ModelTable, "ready"))) return null;
+        return t.ready;
+    }
+
+    /// The smallest table the loader admits: one built before `ready`, which reads as absent.
+    pub const min_size: u32 = @offsetOf(ModelTable, "ready");
 };
 
 /// The modes a model serves: prefill, decode and verify always; the rest as its caps declare. An encoder (`embed`)
@@ -1412,10 +1471,25 @@ test "abi plugin: caps fit one word with the generic defaults" {
     try testing.expect(c.prefix_cache and c.batch_per_slot_attn and c.batch_pads_kv and !c.batches_decode);
 }
 
+// Bar: `folds_prompt_tail` follows `lora`, so a caps word from a plugin built before it reads it unset (the engine then
+// runs its chunks and the tail span), and no bit after it is a cap.
+test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
+    try testing.expect(older.lora and !older.folds_prompt_tail);
+}
+
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "ablation") + 1, @bitOffsetOf(Caps, "prompt_last_row"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "prompt_last_row")) - 1);
     try testing.expect(older.ablation and !older.prompt_last_row);
+}
+
+test "abi plugin: a Forward of an older size ends before bidirectional, which it reads unset" {
+    // An older host's Forward ends at mask_add_global_only's padded end; the new field must lie past it.
+    const older = std.mem.alignForward(usize, @offsetOf(Forward, "mask_add_global_only") + 1, @alignOf(Forward));
+    try testing.expect(@offsetOf(Forward, "bidirectional") >= older);
 }
 
 test "abi plugin: a Parsed of an older size ends before engine_config, which it reads unset" {
@@ -1491,6 +1565,16 @@ test "abi plugin: a table that ends before passes, or leaves it null, plans no p
     try testing.expect(t.passHooks() == null);
 }
 
+test "abi plugin: a model table built before `ready` reads it as absent" {
+    // Bar: a table whose size ends at `min_size` has no ready hook; a full one has the hook it set.
+    var t: ModelTable = .{ .name = .of("toy"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = undefined, .ready = &struct {
+        fn f(_: *anyopaque) callconv(.c) void {}
+    }.f };
+    try testing.expect(t.readyOf() != null);
+    t.size = ModelTable.min_size;
+    try testing.expect(t.readyOf() == null);
+}
+
 test "abi plugin: unset generation defaults read as unset" {
     const g: GenDefaults = .{};
     try testing.expect(std.math.isNan(g.temperature) and std.math.isNan(g.top_p) and g.top_k == -1);
@@ -1500,4 +1584,36 @@ test "abi plugin: prefill, decode and verify are always declared; batched rows f
     try testing.expect(declaresMode(.{}, .verify) and !declaresMode(.{}, .batched_rows));
     try testing.expect(declaresMode(.{ .batches_decode = true }, .batched_rows));
     try testing.expect(declaresMode(.{ .embed = true }, .prefill) and !declaresMode(.{ .embed = true }, .decode));
+}
+
+test "abi plugin: CacheHooks.kvAttnAutoCrossover honours size gate, null, negative default, and non-negative value" {
+    const H = struct {
+        fn zero(_: *const Parsed) callconv(.c) i32 {
+            return 0;
+        }
+        fn fallback(_: *const Parsed) callconv(.c) i32 {
+            return -1;
+        }
+    };
+    const p: Parsed = .{};
+    var c: CacheHooks = .{ .kv_attn_auto_crossover = &H.zero };
+    try testing.expectEqual(@as(?usize, 0), c.kvAttnAutoCrossover(&p));
+    c.kv_attn_auto_crossover = &H.fallback;
+    try testing.expectEqual(@as(?usize, null), c.kvAttnAutoCrossover(&p));
+    c.kv_attn_auto_crossover = null;
+    try testing.expectEqual(@as(?usize, null), c.kvAttnAutoCrossover(&p));
+    c.kv_attn_auto_crossover = &H.zero;
+    c.size = @offsetOf(CacheHooks, "kv_attn_auto_crossover");
+    try testing.expectEqual(@as(?usize, null), c.kvAttnAutoCrossover(&p));
+}
+
+test "abi plugin: KvView.packedVerify honours packed_reads, packed_verify, and the size gate" {
+    var v: KvView = .{};
+    try testing.expect(!v.packedVerify());
+    v.packed_verify = true;
+    try testing.expect(v.packedVerify());
+    v.size = @offsetOf(KvView, "packed_verify");
+    try testing.expect(!v.packedVerify());
+    v.packed_reads = true;
+    try testing.expect(v.packedVerify());
 }

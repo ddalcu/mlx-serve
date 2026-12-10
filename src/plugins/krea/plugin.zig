@@ -1,5 +1,6 @@
-//! Krea-2-Turbo on the media table: text to image and variation (SDEdit renoise at `strength`) over its Qwen3-VL
-//! encoder (12 tapped layers), single-stream DiT and the Qwen-Image VAE. A job is one prompt; the result is a PNG.
+//! Krea 2 on the media table: text to image and variation (SDEdit renoise at `strength`) over its Qwen3-VL encoder
+//! (12 tapped layers), single-stream DiT and the Qwen-Image VAE; Raw adds real CFG. A job is one prompt; the result
+//! is a PNG.
 
 const std = @import("std");
 const abi = @import("../../abi/media.zig");
@@ -35,6 +36,7 @@ const Verdict = abi.Verdict;
 
 const Engine = struct {
     k: *krea.Engine,
+    raw: bool,
     loras: LoraSet = .{},
     png: []u8 = &.{},
 
@@ -65,7 +67,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         out.* = Verdict.refuse(.failed, "krea: out of memory");
         return null;
     };
-    e.* = .{ .k = k };
+    e.* = .{ .k = k, .raw = config.isRaw(ctx.dir) };
     return e;
 }
 
@@ -89,7 +91,13 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     defer body.deinit();
     var inputs: [1][]const u8 = undefined;
     const in = req.inputs.slice();
-    const spec: image_request.Spec = .{ .img2img = e.k.vae_enc != null, .cond_weights = config.cond_weight_count };
+    const d = config.defaults(e.raw);
+    const spec: image_request.Spec = .{
+        .img2img = e.k.vae_enc != null,
+        .cond_weights = config.cond_weight_count,
+        .guidance = e.raw,
+        .default_guidance = d.guidance,
+    };
     if (in.len > inputs.len) return Verdict.named(.unsupported, spec.too_many_refs);
     for (in, 0..) |s, i| inputs[i] = s.slice();
     const j = switch (image_request.parse(.{ .obj = body.parsed.value.object }, inputs[0..in.len], spec)) {
@@ -98,8 +106,13 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     };
     const w = image_request.clamp16(j.req_w);
     const h = image_request.clamp16(j.req_h);
-    const steps = if (j.steps == 0) config.default_steps else j.steps;
-    var opts: krea.GenOpts = .{ .cond_gain = j.cond_gain, .cond_weights = j.condWeights() };
+    const steps = if (j.steps != 0) j.steps else d.steps;
+    var opts: krea.GenOpts = .{
+        .cond_gain = j.cond_gain,
+        .cond_weights = j.condWeights(),
+        .guidance_scale = j.guidance_scale,
+        .negative_prompt = j.negative_prompt,
+    };
     // Variation shares the output's latent grid: the source is cover-cropped to it, never stretched.
     const init = if (j.mode == .variation)
         image_pixels.decodeVariation(gpa, j.image.?, h, w, j.strength) orelse return Verdict.refuse(.unsupported, "could not decode 'image' (PNG/JPEG supported)")
@@ -271,6 +284,8 @@ const testing = std.testing;
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack;
 const golden = @import("../../sdk/testing/golden.zig");
 const png_mod = @import("../../sdk/media/png.zig");
+const ops = @import("../../mlx/ops.zig");
+const parity = @import("../../sdk/testing/parity.zig");
 
 fn gradientPng(a: std.mem.Allocator) ![]u8 {
     const w = 64;
@@ -311,4 +326,86 @@ test "krea: the tiny pack's pipeline (rebalanced text, a variation) is bit-equal
     const variation = try e.k.generateImageOpts(a, "a cat", 256, 256, 7, 3, .{ .init_image = init, .start_step = 1 }, null);
     defer _ = mlx.mlx_array_free(variation);
     try golden.expect("krea_pipeline", &.{ .{ .name = "t2i", .array = t2i }, .{ .name = "variation", .array = variation } });
+}
+
+/// The tiny pack as Krea 2 Raw.
+fn rawFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+    var fx = try conformanceFixture(a);
+    const files = try a.dupe(sdk.fixture.File, fx.files);
+    for (files) |*f| if (std.mem.eql(u8, f.name, "config.json")) {
+        f.bytes = "{\"model_type\":\"krea2_raw\"}";
+    };
+    fx.files = files;
+    return fx;
+}
+
+test "krea: Raw takes guidance_scale and negative_prompt, Turbo refuses guidance by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var turbo = try MediaPack(@This()).open(a);
+    defer turbo.close();
+    try testing.expect((try turbo.run("{\"prompt\":\"a\",\"guidance_scale\":3}")).refused.code == .unsupported);
+    var raw = try MediaPack(@This()).openFixture(a, try rawFixture(a));
+    defer raw.close();
+    const out = try raw.run("{\"prompt\":\"a red cat\",\"size\":\"256x256\",\"steps\":2,\"seed\":3,\"guidance_scale\":3,\"negative_prompt\":\"blurry\"}");
+    try testing.expect(out == .ok);
+    const png = out.ok;
+    try testing.expectEqual(image_pixels.Size{ .w = 256, .h = 256 }, image_pixels.nativeSize(png).?);
+}
+
+test "krea: a Raw job runs CFG against its negative prompt by default, and Raw's step count when the request names none" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var raw = try MediaPack(@This()).openFixture(a, try rawFixture(a));
+    defer raw.close();
+    const base = "{\"prompt\":\"a red cat\",\"size\":\"256x256\",\"seed\":3";
+    const bodies = [_][]const u8{
+        base ++ ",\"steps\":2}",
+        base ++ ",\"steps\":2,\"negative_prompt\":\"blurry\"}",
+        base ++ "}",
+        base ++ ",\"steps\":52}",
+    };
+    var png: [bodies.len][]const u8 = undefined;
+    for (bodies, &png) |b, *o| {
+        const out = try raw.run(b);
+        if (out != .ok) return error.TestUnexpectedRefusal;
+        o.* = try a.dupe(u8, out.ok);
+    }
+    try testing.expect(!std.mem.eql(u8, png[0], png[1]));
+    try testing.expectEqualSlices(u8, png[3], png[2]);
+}
+
+test "krea CFG: scale 1 is the prompt's own run, scale 0 the negative prompt's" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack(@This()).openFixture(a, try rawFixture(a));
+    defer pack.close();
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    var out: [5]mlx.mlx_array = undefined;
+    const runs = [_]struct { prompt: []const u8, opts: krea.GenOpts }{
+        .{ .prompt = "a red cat", .opts = .{} },
+        .{ .prompt = "blurry", .opts = .{} },
+        .{ .prompt = "a red cat", .opts = .{ .guidance_scale = 1, .negative_prompt = "blurry" } },
+        .{ .prompt = "a red cat", .opts = .{ .guidance_scale = 0, .negative_prompt = "blurry" } },
+        .{ .prompt = "a red cat", .opts = .{ .guidance_scale = 4.5, .negative_prompt = "blurry" } },
+    };
+    for (runs, &out) |r, *o| o.* = try e.k.generateImageOpts(a, r.prompt, 256, 256, 3, 2, r.opts, null);
+    defer for (out) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try ops.expectBitEqual(out[2], out[0]);
+    try ops.expectBitEqual(out[3], out[1]);
+    try testing.expect(try parity.maxAbsDiffF32(out[4], out[0], pack.stream) > 1e-3);
+    try testing.expect(try parity.maxAbsDiffF32(out[4], out[1], pack.stream) > 1e-3);
+}
+
+test "krea: live preview emits one JPEG per denoise step when opted in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLivePreview(pack.fx.body);
 }

@@ -178,9 +178,10 @@ struct ServerOptions: Codable, Equatable {
     /// disables the byte cap (count cap still applies). Empty = server default
     /// (2GB, or one session at the working context on qwen4_exp when larger).
     var prefixCacheMem: String = ""
-    /// `--ple-gpu`: Qwen3.8-Flash-Next keeps its ~30 GB n-gram table resident for the GPU
-    /// gather. OFF matches the server: rows are read from the mmapped file on demand.
-    var pleGpu: Bool = false
+    /// `--no-ple-gpu`: Qwen3.8-Flash-Next reads its ~30 GB n-gram table's rows from the mmapped
+    /// file. OFF matches the server default (auto: the GPU gather only when the Mac has room
+    /// for the table plus a 256k-token context).
+    var pleGpuHostRead: Bool = false
     /// SSD tier for the prefix cache. OFF by default because it can persist
     /// gigabytes of KV under ~/.mlx-serve/kv-cache. When on, seen prefixes
     /// survive restarts + RAM evictions (turns a cold 30-50 s long-context
@@ -319,6 +320,10 @@ struct ServerOptions: Codable, Equatable {
     /// ON = ⌘Q closes the app's windows and keeps the app and the server
     /// running in the menu bar (`QuitCommand`). App-level, like `sandbox`.
     var quitKeepsRunning: Bool = false
+
+    /// ON = a server that exits on its own while serving is relaunched with its own arguments, with backoff
+    /// (`CrashRestartPolicy`), before the crash alert shows. App-level, like `quitKeepsRunning`.
+    var restartOnCrash: Bool = false
 
     // MARK: Voice clone (app-level — NOT a server-launch flag, NOT per-request)
     /// Absolute path to the normalized voice-clone reference clip (24 kHz mono
@@ -586,7 +591,7 @@ struct ServerOptions: Codable, Equatable {
         hotPrefixCacheEnabled == other.hotPrefixCacheEnabled &&
         prefixCacheEntries == other.prefixCacheEntries &&
         prefixCacheMem == other.prefixCacheMem &&
-        pleGpu == other.pleGpu &&
+        pleGpuHostRead == other.pleGpuHostRead &&
         enablePrefixCacheDisk == other.enablePrefixCacheDisk &&
         prefixCacheDisk == other.prefixCacheDisk &&
         maxResidentMemGB == other.maxResidentMemGB &&
@@ -785,7 +790,7 @@ struct ServerOptions: Codable, Equatable {
         if !trimmedPrefixMem.isEmpty {
             args += ["--prefix-cache-mem", trimmedPrefixMem]
         }
-        if pleGpu { args += ["--ple-gpu"] }
+        if pleGpuHostRead { args += ["--no-ple-gpu"] }
         // ALWAYS emit — the SSD tier can persist gigabytes of KV, so the app is
         // authoritative: `off` when the toggle is off (regardless of any server
         // default), the chosen size when on. Mirrors the prefix-cache-entries
@@ -996,7 +1001,7 @@ extension ServerOptions {
         }
         if let v = storedPrefixEntries { prefixCacheEntries = max(v, 1) }
         if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheMem) { prefixCacheMem = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .pleGpu) { pleGpu = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .pleGpuHostRead) { pleGpuHostRead = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enablePrefixCacheDisk) { enablePrefixCacheDisk = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheDisk) { prefixCacheDisk = v }
         if !c.contains(.hotPrefixCacheEnabled) && storedPrefixEntries == 0 { enablePrefixCacheDisk = false }
@@ -1033,6 +1038,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(SandboxConfig.self, forKey: .sandbox) { sandbox = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .toolsOnlyWhenAsked) { toolsOnlyWhenAsked = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .quitKeepsRunning) { quitKeepsRunning = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .restartOnCrash) { restartOnCrash = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .voiceClonePath) { voiceClonePath = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .voiceCloneEnabled) { voiceCloneEnabled = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .voiceCloneLabel) { voiceCloneLabel = v }
@@ -1188,8 +1194,8 @@ extension ServerOptions {
             explainer: "The model both Macs serve together; the other Mac needs the same model in its library.",
             needsRestart: true),
         "clusterDevice": .init(
-            title: "Thunderbolt port",
-            explainer: "The port the cable to the other Mac is in.",
+            title: "Thunderbolt cables",
+            explainer: "The ports the cables to the other Mac are in, one row per cable. Cable 1 here is cable 1 on the other Mac, so list the cables in the same order on both Macs.",
             needsRestart: true),
         "clusterCoordinator": .init(
             title: "Host address",
@@ -1279,9 +1285,9 @@ extension ServerOptions {
             title: "Prefix cache memory cap",
             explainer: "The most memory the conversation cache may use; leave blank to choose automatically.",
             needsRestart: true),
-        "pleGpu": .init(
-            title: "Keep n-gram table in memory (Qwen3.8-Flash-Next)",
-            explainer: "Faster long-context Qwen3.8 Flash Next replies for about 30 GB of extra memory.",
+        "pleGpuHostRead": .init(
+            title: "Read n-gram table from disk (Qwen3.8-Flash-Next)",
+            explainer: "Saves about 30 GB while Qwen3.8 Flash Next is loaded. Off means automatic: the server keeps the table on the GPU only when your Mac has room for it and a full-length conversation.",
             needsRestart: true,
             cost: "Memory: about 30 GB more while Qwen3.8-Flash-Next is loaded."),
         "enablePrefixCacheDisk": .init(

@@ -17,10 +17,10 @@ const std = @import("std");
 const crt = @import("../../sdk/util/crt.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const log = @import("../../sdk/util/log.zig");
+const startup_work = @import("../../sdk/util/startup_work.zig");
 const ple_gpu = @import("ple_gpu.zig");
 const embedded_ple = @import("ple_table.zig");
 const gguf = @import("../../sdk/quant/gguf/core.zig");
-const exl3_codebook = @import("../../sdk/quant/exl3/format.zig").sushi.format;
 pub const EmbeddedSpec = embedded_ple.EmbeddedSpec;
 pub const EmbeddedInfo = embedded_ple.EmbeddedInfo;
 pub const inspectEmbedded = embedded_ple.inspectEmbedded;
@@ -165,10 +165,36 @@ const WarmState = struct {
     /// by the warm thread, read lock-free by metrics and `/props`; zero when nothing is warming.
     live_warm_bytes: std.atomic.Value(u64) = .init(0),
     live_warm_total: std.atomic.Value(u64) = .init(0),
+    /// Table bytes the page cache holds right now (`mincore`), sampled when the warm ends and at
+    /// most once a minute after that: the warm's completion says nothing about what stayed.
+    live_resident_bytes: std.atomic.Value(u64) = .init(0),
+    resident_at_ns: std.atomic.Value(u64) = .init(0),
+    /// The open table a probe reads, under `probe_mu` so `close` cannot unmap beneath it.
+    probe_mu: std.Io.Mutex = .init,
+    table: ?*const NgramTable = null,
 };
 pub const warm_shared = @import("../../sdk/util/shared.zig").Shared(WarmState, "qwen4_warm", .{}, @This());
 pub inline fn warmBytes() *WarmState {
     return warm_shared.get();
+}
+
+const RESIDENT_REFRESH_NS: u64 = 60 * std.time.ns_per_s;
+
+fn bootNs(io: std.Io) u64 {
+    return @intCast(std.Io.Timestamp.now(io, .boot).nanoseconds);
+}
+
+/// Re-samples `live_resident_bytes` when the last sample is a minute old; `/props` calls it.
+pub fn refreshResident() void {
+    const w = warmBytes();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const now = bootNs(io);
+    if (now - w.resident_at_ns.load(.acquire) < RESIDENT_REFRESH_NS) return;
+    w.probe_mu.lockUncancelable(io);
+    defer w.probe_mu.unlock(io);
+    const t = w.table orelse return;
+    w.live_resident_bytes.store(t.residentBytes(), .release);
+    w.resident_at_ns.store(now, .release);
 }
 const empty_embedded_map: [0]u8 align(std.heap.page_size_min) = .{};
 
@@ -493,6 +519,14 @@ pub const NgramTable = struct {
         }
         warmBytes().live_warm_bytes.store(0, .release);
         warmBytes().live_warm_total.store(0, .release);
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            warmBytes().probe_mu.lockUncancelable(io);
+            defer warmBytes().probe_mu.unlock(io);
+            if (warmBytes().table == self) warmBytes().table = null;
+            warmBytes().live_resident_bytes.store(0, .release);
+            warmBytes().resident_at_ns.store(0, .release);
+        }
         if (self.pool) |p| p.destroy();
         self.pool = null;
         if (self.fd >= 0) crt.close(self.fd);
@@ -510,10 +544,24 @@ pub const NgramTable = struct {
     }
 
     /// Only the inference thread may use the reader pool or update its measured policy.
-    fn refreshAfterWarm(self: *const NgramTable, rows: usize) void {
+    fn refreshAfterWarm(self: *const NgramTable, rows: usize, kv_len: u64) void {
         const p = self.pool orelse return;
         if (plePrefillPrefetchMode() != .kv_gated) return;
-        if (p.warm_finished.swap(false, .acq_rel)) self.calibrate(.warmed) else if (p.recheckDue(rows)) self.calibrate(.recheck);
+        const min_kv = plePrefillPrefetchMinKv();
+        const kv_step = pleKvRecheckStep(kv_len, min_kv);
+        if (kv_step == 0) p.kv_calib_step = 0;
+        if (p.warm_finished.swap(false, .acq_rel)) {
+            self.calibrate(.warmed);
+            p.kv_calib_step = kv_step;
+        } else if (kv_step > p.kv_calib_step and rows >= PREFILL_SAY_MIN_ROWS) {
+            // Re-measure at `min_kv` and every `PLE_KV_RECHECK_STEP` (64K) thereafter: resident
+            // hosts stay SERIAL (~10x faster than 131k preads), while a host that evicts PLE
+            // mid-band flips to POOLED within 8 chunks instead of waiting until the next 256K mark.
+            self.calibrate(.recheck);
+            if (p.calib.serial_ns > 0 and p.calib.pool_ns > 0) p.kv_calib_step = kv_step;
+        } else if (p.recheckDue(rows)) {
+            self.calibrate(.recheck);
+        }
     }
 
     fn calibrate(self: *const NgramTable, phase: CalibrationPhase) void {
@@ -606,11 +654,23 @@ pub const NgramTable = struct {
         self.warm_bytes.store(0, .release);
         warmBytes().live_warm_bytes.store(0, .release);
         warmBytes().live_warm_total.store(total, .release);
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            warmBytes().probe_mu.lockUncancelable(io);
+            defer warmBytes().probe_mu.unlock(io);
+            warmBytes().table = self;
+        }
         log.info("[qwen4] ngram table warm: started, {d:.1} GB in the background (page cache)\n", .{asGb(total)});
-        self.warm_thread = std.Thread.spawn(.{}, warmMain, .{ self, total }) catch null;
+        // A prompt beside the warm reads the table off the SSD: `/health` answers `warming` until it ends.
+        startup_work.begin();
+        self.warm_thread = std.Thread.spawn(.{}, warmMain, .{ self, total }) catch blk: {
+            startup_work.end();
+            break :blk null;
+        };
     }
 
     fn warmMain(self: *NgramTable, total: u64) void {
+        defer startup_work.end();
         var scratch: [WARM_CHUNK]u8 align(16) = undefined;
         const wio = std.Io.Threaded.global_single_threaded.io();
         const t0 = std.Io.Timestamp.now(wio, .boot);
@@ -637,7 +697,36 @@ pub const NgramTable = struct {
         // Publish a request; recalibration must not race the inference thread's pool use.
         if (self.pool) |p| p.warm_finished.store(true, .release);
         const secs: f64 = @as(f64, @floatFromInt(t0.untilNow(wio, .boot).nanoseconds)) / 1e9;
-        log.info("[qwen4] ngram table warm: done, {d:.1} GB in {d:.1} s (page cache)\n", .{ asGb(total), secs });
+        warmBytes().live_resident_bytes.store(self.residentBytes(), .release);
+        warmBytes().resident_at_ns.store(bootNs(wio), .release);
+        log.info("[qwen4] ngram table warm: done, {d:.1} GB in {d:.1} s, {d:.1} GB resident (page cache)\n", .{ asGb(total), secs, asGb(warmBytes().live_resident_bytes.load(.acquire)) });
+    }
+
+    /// Table bytes the page cache holds: `mincore` over a fresh mapping of every region, in
+    /// 256 MB windows so the vector stays on the stack. Zero where the probe cannot run.
+    pub fn residentBytes(self: *const NgramTable) u64 {
+        if (comptime @import("builtin").os.tag == .windows) return 0;
+        const page = std.heap.pageSize();
+        const window: usize = 256 << 20;
+        var vec: [(256 << 20) / std.heap.page_size_min]u8 = undefined;
+        var resident: u64 = 0;
+        var total: u64 = 0;
+        var i: usize = 0;
+        while (self.warmRegion(i)) |r| : (i += 1) {
+            total += r.len;
+            const head = r.off % page;
+            const len: usize = @intCast(r.len + head);
+            const map = std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, r.fd, @intCast(r.off - head)) catch continue;
+            defer std.posix.munmap(map);
+            var off: usize = 0;
+            while (off < len) : (off += window) {
+                const n = @min(window, len - off);
+                if (std.c.mincore(@ptrCast(@alignCast(map.ptr + off)), n, &vec) != 0) break;
+                const pages = (n + page - 1) / page;
+                for (vec[0..pages]) |v| resident += @as(u64, v & 1);
+            }
+        }
+        return @min(resident * page, total);
     }
 
     /// Dequantize one row into `out[0..dim]` (mx.quantize packing: element i
@@ -701,11 +790,14 @@ pub const NgramTable = struct {
         // Raw BF16 arm rides no pool (single region, no dequant): serial walk.
         if (self.bits == 16) return self.gatherSerial(row_ids, out);
         const need: usize = self.partLen(0) + 2 * self.partLen(1);
-        // Avoid pool wakeups on resident tables unless calibration or long KV warrants them.
+        // Avoid pool wakeups on resident tables unless calibration or uncalibrated long KV warrants them.
         const wide = row_ids.len > PrefetchPool.MAX_ROWS;
-        if (wide) self.refreshAfterWarm(row_ids.len);
+        if (wide) self.refreshAfterWarm(row_ids.len, kv_len);
         const prefer_pool = if (self.pool) |p| p.prefer_pool else false;
-        const wide_ok = !wide or plePrefillPrefetchEnabled(kv_len, prefer_pool);
+        const min_kv = plePrefillPrefetchMinKv();
+        const kv_step = pleKvRecheckStep(kv_len, min_kv);
+        const kv_calibrated = if (self.pool) |p| (kv_step > 0 and p.kv_calib_step >= kv_step) else false;
+        const wide_ok = !wide or plePrefillPrefetchEnabled(kv_len, prefer_pool, kv_calibrated);
         // Announce the arm that actually runs, not the lever that permits it.
         const readable = self.fd >= 0 or self.embedded != null;
         const pooled = wide_ok and self.pool != null and readable and need <= PrefetchPool.ROW_BUF;
@@ -749,7 +841,7 @@ const max_trellis_dim = 1024;
 /// bit 0 and cut to 16 bits.
 fn trellisRow(raw: []const u8, k: u32, out: []f32) void {
     const dim = out.len;
-    const scale: f32 = exl3_codebook.f16BitsToF32(std.mem.readInt(u16, raw[0..2], .little));
+    const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, raw[0..2], .little)));
     const stream = raw[2..][0 .. dim * k / 8];
     const mask: u32 = (@as(u32, 1) << @intCast(k)) - 1;
     var syms: [max_trellis_dim]u32 = undefined;
@@ -764,8 +856,18 @@ fn trellisRow(raw: []const u8, k: u32, out: []f32) void {
     for (out, 0..) |*o, i| {
         var state: u32 = 0;
         for (0..stack) |j| state |= syms[(i + dim * stack - j) % dim] << @intCast(j * k);
-        o.* = exl3_codebook.f16BitsToF32(exl3_codebook.decodeMul1(@truncate(state))) * scale;
+        o.* = mul1(@truncate(state)) * scale;
     }
+}
+
+/// EXL3's MUL1 codebook: a 16-bit trellis state as the f16 value it decodes to.
+fn mul1(state: u16) f32 {
+    var byte_sum: u16 = 0;
+    for (std.mem.toBytes(@as(u32, state) *% 0x83DCD12D)) |b| byte_sum += b;
+    const h: f32 = @as(f16, @bitCast(0x6400 + byte_sum));
+    const inverse: f32 = @as(f16, @bitCast(@as(u16, 0x1EEE)));
+    const bias: f32 = @as(f16, @bitCast(@as(u16, 0xC931)));
+    return @as(f16, @floatCast(@mulAdd(f32, h, inverse, bias)));
 }
 
 const E2M1 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
@@ -810,6 +912,8 @@ const PrefetchPool = struct {
     /// Re-measures of a POOLED warm verdict so far, and prefill-width gathers to the next (0 = none due).
     rechecks: u8 = 0,
     recheck_in: u32 = 0,
+    /// Highest `kv_len / min_kv` boundary already calibrated on this run (0 = below first boundary).
+    kv_calib_step: u64 = 0,
     mu: std.Io.Mutex = .init,
     cv: std.Io.Condition = .init,
     gen: u64 = 0,
@@ -937,8 +1041,15 @@ fn notePrefillGatherArm(pooled: bool, rows: usize, prefer_pool: bool) void {
 pub var ple_prefill_prefetch_override: ?bool = null;
 pub var ple_prefill_min_kv_override: ?u64 = null;
 
-/// Long KV can evict a table that was resident at load. This gate supplements calibration.
+/// Long KV can evict a table that was resident at load. Past this threshold, re-measure
+/// SERIAL vs POOLED every `PLE_KV_RECHECK_STEP` tokens so mid-band eviction is caught promptly.
 pub const PREFILL_PREFETCH_MIN_KV: u64 = 262144;
+pub const PLE_KV_RECHECK_STEP: u64 = 65_536;
+
+pub fn pleKvRecheckStep(kv_len: u64, min_kv: u64) u64 {
+    if (min_kv == 0 or kv_len < min_kv) return 0;
+    return 1 + (kv_len - min_kv) / PLE_KV_RECHECK_STEP;
+}
 
 pub const PrefillPrefetchMode = enum { off, kv_gated, on };
 
@@ -982,11 +1093,11 @@ pub fn plePrefillPrefetchArm(serial_ns: u64, pool_ns: u64) bool {
     return @as(u128, pool_ns) * 100 < @as(u128, serial_ns) * 80;
 }
 
-pub fn plePrefillPrefetchWanted(mode: PrefillPrefetchMode, kv_len: u64, min_kv: u64, prefer_pool: bool) bool {
+pub fn plePrefillPrefetchWanted(mode: PrefillPrefetchMode, kv_len: u64, min_kv: u64, prefer_pool: bool, kv_calibrated: bool) bool {
     return switch (mode) {
         .off => false,
         .on => true,
-        .kv_gated => prefer_pool or kv_len >= min_kv,
+        .kv_gated => prefer_pool or (!kv_calibrated and kv_len >= min_kv),
     };
 }
 
@@ -999,8 +1110,8 @@ fn plePrefillPrefetchMode() PrefillPrefetchMode {
     return if (v) .on else .off;
 }
 
-fn plePrefillPrefetchEnabled(kv_len: u64, prefer_pool: bool) bool {
-    return plePrefillPrefetchWanted(plePrefillPrefetchMode(), kv_len, plePrefillPrefetchMinKv(), prefer_pool);
+fn plePrefillPrefetchEnabled(kv_len: u64, prefer_pool: bool, kv_calibrated: bool) bool {
+    return plePrefillPrefetchWanted(plePrefillPrefetchMode(), kv_len, plePrefillPrefetchMinKv(), prefer_pool, kv_calibrated);
 }
 
 pub fn bf16ToF32(u: u16) f32 {
@@ -1339,18 +1450,22 @@ pub const Qwen4State = struct {
     }
 };
 
-test "ngram prefill prefetch is KV-GATED: a short prompt walks, a long one pools" {
+test "ngram prefill prefetch is KV-GATED: uncalibrated long KV pools, calibrated long KV trusts measurement" {
     const min = PREFILL_PREFETCH_MIN_KV;
-    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, 0, min, false));
+    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, 0, min, false, false));
     for ([_]u64{ 4096, 8192, 16_384, 65_536, 131_072, 262_143 }) |kv| {
-        try testing.expect(!plePrefillPrefetchWanted(.kv_gated, kv, min, false));
+        try testing.expect(!plePrefillPrefetchWanted(.kv_gated, kv, min, false, false));
     }
-    try testing.expect(plePrefillPrefetchWanted(.kv_gated, min, min, false));
-    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 355_000, min, false));
-    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 8192, 4096, false));
-    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, 8192, 131_072, false));
-    try testing.expect(!plePrefillPrefetchWanted(.off, 1_000_000, min, false));
-    try testing.expect(plePrefillPrefetchWanted(.on, 0, min, false));
+    // Uncalibrated long KV falls back to POOLED safely; once calibrated at that KV step, trusts prefer_pool.
+    try testing.expect(plePrefillPrefetchWanted(.kv_gated, min, min, false, false));
+    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 355_000, min, false, false));
+    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, min, min, false, true));
+    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, 1_000_000, min, false, true));
+    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 1_000_000, min, true, true));
+    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 8192, 4096, false, false));
+    try testing.expect(!plePrefillPrefetchWanted(.kv_gated, 8192, 131_072, false, false));
+    try testing.expect(!plePrefillPrefetchWanted(.off, 1_000_000, min, false, false));
+    try testing.expect(plePrefillPrefetchWanted(.on, 0, min, false, false));
 }
 
 test "ngram prefill calibration: margin, invalid timers and explicit overrides" {
@@ -1360,9 +1475,9 @@ test "ngram prefill calibration: margin, invalid timers and explicit overrides" 
     }
     try testing.expect(!plePrefillPrefetchArm(0, 1000));
     try testing.expect(!plePrefillPrefetchArm(std.math.maxInt(u64), std.math.maxInt(u64)));
-    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 0, PREFILL_PREFETCH_MIN_KV, true));
-    try testing.expect(!plePrefillPrefetchWanted(.off, 1_000_000, 0, true));
-    try testing.expect(plePrefillPrefetchWanted(.on, 0, PREFILL_PREFETCH_MIN_KV, false));
+    try testing.expect(plePrefillPrefetchWanted(.kv_gated, 0, PREFILL_PREFETCH_MIN_KV, true, false));
+    try testing.expect(!plePrefillPrefetchWanted(.off, 1_000_000, 0, true, false));
+    try testing.expect(plePrefillPrefetchWanted(.on, 0, PREFILL_PREFETCH_MIN_KV, false, false));
 }
 
 test "ngram prefill calibration: warm measurements replace the cold policy" {
@@ -1615,16 +1730,33 @@ test "ngram prefill gather: 4096 rows through the pool equal the direct mmap rea
     try testing.expect(!said(0, 0));
     try testing.expect(!said(1, 1) and !said(1, 0));
 
-    // Past the threshold the same gather rides the pool.
-    t.gather(ids, got, 131_072);
-    try testing.expectEqual(before + ROWS / PrefetchPool.MAX_ROWS, pool.runs.load(.monotonic));
+    // Past the threshold: crossing `min_kv` triggers calibration, and advancing another
+    // `PLE_KV_RECHECK_STEP` (64K) inside the band re-measures even after a SERIAL verdict.
+    t.gather(ids, got, 65_536);
+    const cal_rounds: u64 = PLE_CALIBRATION_TRIALS * PLE_CALIBRATION_ROWS / PrefetchPool.MAX_ROWS;
+    try testing.expectEqual(@as(u64, 1), pool.kv_calib_step);
+    const expected_after_kv1 = before + cal_rounds + if (pool.prefer_pool) ROWS / PrefetchPool.MAX_ROWS else 0;
+    try testing.expectEqual(expected_after_kv1, pool.runs.load(.monotonic));
+    try testing.expectEqualSlices(f32, ref, got);
+
+    pool.prefer_pool = false;
+    const before_kv2 = pool.runs.load(.monotonic);
+    t.gather(ids, got, 65_536 + PLE_KV_RECHECK_STEP);
+    try testing.expectEqual(@as(u64, 2), pool.kv_calib_step);
+    const expected_after_kv2 = before_kv2 + cal_rounds + if (pool.prefer_pool) ROWS / PrefetchPool.MAX_ROWS else 0;
+    try testing.expectEqual(expected_after_kv2, pool.runs.load(.monotonic));
+    try testing.expectEqualSlices(f32, ref, got);
+
+    // If calibration chose POOLED (or when prefer_pool is true), subsequent gathers at that KV step pool.
+    pool.prefer_pool = true;
+    const pooled_before = pool.runs.load(.monotonic);
+    t.gather(ids, got, 65_536 + PLE_KV_RECHECK_STEP);
+    try testing.expectEqual(pooled_before + ROWS / PrefetchPool.MAX_ROWS, pool.runs.load(.monotonic));
     try testing.expect(said(1, 1));
     try testing.expect(!said(1, 0));
-
     try testing.expectEqualSlices(f32, ref, got);
 
     // A measured pool win must engage below the KV gate without changing any row.
-    pool.prefer_pool = true;
     const calibrated_before = pool.runs.load(.monotonic);
     t.gather(ids, got, 8192);
     try testing.expectEqual(calibrated_before + ROWS / PrefetchPool.MAX_ROWS, pool.runs.load(.monotonic));
@@ -1666,6 +1798,7 @@ test "ngram prefill gather: 4096 rows through the pool equal the direct mmap rea
 
     // Warming must publish a refresh without borrowing the inference thread's reader pool.
     ple_prefill_prefetch_override = null;
+    const phase_before_warm = pool.calib.phase;
     warm_override = true;
     const before_warm = pool.runs.load(.monotonic);
     t.startWarm();
@@ -1673,7 +1806,7 @@ test "ngram prefill gather: 4096 rows through the pool equal the direct mmap rea
     t.warm_thread = null;
     try testing.expectEqual(before_warm, pool.runs.load(.monotonic));
     try testing.expect(pool.warm_finished.load(.acquire));
-    try testing.expectEqual(CalibrationPhase.load, pool.calib.phase);
+    try testing.expectEqual(phase_before_warm, pool.calib.phase);
 
     // Decode and explicit overrides leave refresh pending; automatic prefill consumes it once.
     t.gather(dec, d_got, 0);
@@ -1732,6 +1865,7 @@ test "ngram table warm: touches the whole file in the background; close() joins 
 
     warm_override = true;
     defer warm_override = null;
+    const owed = startup_work.pending();
     var t = try NgramTable.open(path);
     t.startWarm();
     try testing.expect(t.warm_thread != null);
@@ -1742,12 +1876,24 @@ test "ngram table warm: touches the whole file in the background; close() joins 
         _ = std.c.nanosleep(&ts, null);
     }
     try testing.expectEqual(@as(u64, buf.len), t.warm_bytes.load(.acquire));
+    // The pass just read every byte, so the page cache holds the whole file; `/props` sees it
+    // through the published sample, and close() takes the number away with the table.
+    try testing.expectEqual(@as(u64, buf.len), t.residentBytes());
+    while (warmBytes().live_resident_bytes.load(.acquire) != buf.len) : (spins += 1) {
+        if (spins > 20_000) return error.ResidentNeverSampled;
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
     t.close();
+    try testing.expectEqual(@as(u64, 0), warmBytes().live_resident_bytes.load(.acquire));
+    try testing.expect(warmBytes().table == null);
 
     // close() during the warm joins instead of racing the fd/munmap.
     var t2 = try NgramTable.open(path);
     t2.startWarm();
     t2.close();
+    // The warm holds `/health` at warming only while it runs, cut short or not.
+    try testing.expectEqual(owed, startup_work.pending());
 
     // An embedded pack warms every shard part through its own file.
     var etd = std.testing.tmpDir(.{});
@@ -1809,7 +1955,7 @@ fn trellisTestTable(comptime k: u32, comptime dim: u32, rows: []const struct { s
 }
 
 fn mul1Value(state: u32) f32 {
-    return exl3_codebook.f16BitsToF32(exl3_codebook.decodeMul1(@truncate(state)));
+    return mul1(@truncate(state));
 }
 
 test "ngram trellis table: each value is MUL1 of the ring's stacked symbols times the row scale, plus its head's bias" {

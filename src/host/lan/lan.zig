@@ -1086,6 +1086,8 @@ const fd_t = std.c.fd_t;
 
 /// Non-blocking connect with a real deadline: a blocking connect to a
 /// powered-off host can hang for the kernel's full SYN-retry budget (~75 s).
+/// `HostUnreachable` names the kernel's own refusal (macOS Local Network
+/// denies with EHOSTUNREACH); every other failure is `PeerUnreachable`.
 pub fn connectTimeout(ip4: [4]u8, port: u16, timeout_ms: i32) !fd_t {
     const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
     if (fd < 0) return error.PeerUnreachable;
@@ -1098,7 +1100,7 @@ pub fn connectTimeout(ip4: [4]u8, port: u16, timeout_ms: i32) !fd_t {
         const eno = std.c._errno().*;
         if (eno != @intFromEnum(std.c.E.INPROGRESS)) {
             log.debug("[lan] connect({d}.{d}.{d}.{d}:{d}) errno={d}\n", .{ ip4[0], ip4[1], ip4[2], ip4[3], port, eno });
-            return error.PeerUnreachable;
+            return connectError(eno);
         }
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
         const ready = std.posix.poll(&fds, timeout_ms) catch return error.PeerUnreachable;
@@ -1110,11 +1112,23 @@ pub fn connectTimeout(ip4: [4]u8, port: u16, timeout_ms: i32) !fd_t {
         var so_len: std.posix.socklen_t = @sizeOf(c_int);
         if (std.c.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, &so_err, &so_len) != 0 or so_err != 0) {
             log.debug("[lan] connect({d}.{d}.{d}.{d}:{d}) SO_ERROR={d}\n", .{ ip4[0], ip4[1], ip4[2], ip4[3], port, so_err });
-            return error.PeerUnreachable;
+            return connectError(so_err);
         }
     }
     _ = std.c.fcntl(fd, std.c.F.SETFL, flags); // back to blocking
     return fd;
+}
+
+pub const ConnectError = error{ HostUnreachable, PeerUnreachable };
+
+fn connectError(errno: c_int) ConnectError {
+    return if (errno == @intFromEnum(std.c.E.HOSTUNREACH)) error.HostUnreachable else error.PeerUnreachable;
+}
+
+test "connectError: only the kernel's no-route verdict is HostUnreachable" {
+    try std.testing.expectEqual(error.HostUnreachable, connectError(@intFromEnum(std.c.E.HOSTUNREACH)));
+    try std.testing.expectEqual(error.PeerUnreachable, connectError(@intFromEnum(std.c.E.CONNREFUSED)));
+    try std.testing.expectEqual(error.PeerUnreachable, connectError(@intFromEnum(std.c.E.TIMEDOUT)));
 }
 
 fn writeAllFd(fd: fd_t, data: []const u8) !void {
@@ -1161,7 +1175,8 @@ pub fn headerValueCI(head: []const u8, name_lower: []const u8) ?[]const u8 {
 /// would happily install our own models as a "peer" (live test_lan_share
 /// self-mirror after the peer-restart section).
 fn fetchPeerModels(alloc: std.mem.Allocator, ip4: [4]u8, port: u16, peer_display: []const u8, own_token: []const u8, key: ?[]const u8, machine: ?*PeerMachine) ![]PeerModel {
-    const fd = try connectTimeout(ip4, port, 3000);
+    // Discovery moves to the next address on any failed dial; only the worker's bell names the kernel's refusal.
+    const fd = connectTimeout(ip4, port, 3000) catch return error.PeerUnreachable;
     defer _ = std.c.close(fd);
     const tv = std.c.timeval{ .sec = 5, .usec = 0 };
     std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
@@ -1213,6 +1228,9 @@ pub fn tunnel(remote: Remote, method: []const u8, raw_path: []const u8, body: []
     // client-disconnect probe so an abandoned generation is torn down on the
     // peer too (its own disconnect-cancel machinery fires when we close).
     var buf: [16 * 1024]u8 = undefined;
+    var resp_head_buf: [8192]u8 = undefined;
+    var resp_head_len: usize = 0;
+    var resp_head_checked: bool = false;
     while (true) {
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
         const ready = std.posix.poll(&fds, 1000) catch return;
@@ -1222,6 +1240,19 @@ pub fn tunnel(remote: Remote, method: []const u8, raw_path: []const u8, body: []
         }
         const n = readFd(fd, &buf) catch return;
         if (n == 0) return;
+        if (!resp_head_checked) {
+            const take = @min(n, resp_head_buf.len - resp_head_len);
+            @memcpy(resp_head_buf[resp_head_len .. resp_head_len + take], buf[0..take]);
+            resp_head_len += take;
+            if (std.mem.indexOf(u8, resp_head_buf[0..resp_head_len], "\r\n\r\n")) |he| {
+                resp_head_checked = true;
+                if (headerValueCI(resp_head_buf[0..he], "content-length") != null) {
+                    conn.length_framed = true;
+                }
+            } else if (resp_head_len == resp_head_buf.len) {
+                resp_head_checked = true;
+            }
+        }
         conn.writeAll(buf[0..n]) catch return;
     }
 }
@@ -1535,6 +1566,7 @@ test "lan: a peer that answered 401 is listed as needing a key" {
 const TestSink = struct {
     alloc: std.mem.Allocator,
     buf: std.ArrayList(u8) = .empty,
+    length_framed: bool = false,
 
     pub fn writeAll(self: *TestSink, data: []const u8) !void {
         try self.buf.appendSlice(self.alloc, data);
@@ -1608,6 +1640,44 @@ test "lan: tunnel forwards the rewritten request and pumps a chunked streaming r
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "data: ok") != null);
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "data: [DONE]") != null);
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "WRONG-REQUEST") == null);
+    try t.expect(!sink.length_framed);
+}
+
+test "lan: tunnel marks conn length_framed when peer reply has Content-Length" {
+    const a = t.allocator;
+    var port: u16 = 0;
+    const lst = try testListener(&port);
+    defer _ = std.c.close(lst);
+
+    const FakePeer = struct {
+        fn run(listener: fd_t) void {
+            const c = std.c.accept(listener, null, null);
+            if (c < 0) return;
+            defer _ = std.c.close(c);
+            var req: [4096]u8 = undefined;
+            var got: usize = 0;
+            while (got < req.len) {
+                const n = readFd(c, req[got..]) catch return;
+                if (n == 0) break;
+                got += n;
+                if (std.mem.indexOf(u8, req[0..got], "\r\n\r\n") != null) break;
+            }
+            const part1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+            const part2 = "Content-Length: 13\r\nConnection: close\r\n\r\n{\"done\":true}";
+            _ = std.c.write(c, part1.ptr, part1.len);
+            const ts = std.c.timespec{ .sec = 0, .nsec = 20_000_000 };
+            _ = std.c.nanosleep(&ts, null);
+            _ = std.c.write(c, part2.ptr, part2.len);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, FakePeer.run, .{lst});
+    defer th.join();
+
+    var sink = TestSink{ .alloc = a };
+    defer sink.buf.deinit(a);
+    try tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/api/chat", "{\"model\":\"m\",\"stream\":false}", null, &sink);
+    try t.expect(sink.length_framed);
+    try t.expect(std.mem.indexOf(u8, sink.buf.items, "{\"done\":true}") != null);
 }
 
 test "lan: tunnel to a dead peer fails before writing anything to the client" {

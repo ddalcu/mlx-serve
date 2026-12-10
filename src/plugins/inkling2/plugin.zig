@@ -107,6 +107,33 @@ pub const Spec = struct {
         sp.agree = agree;
     }
 
+    /// Frees `slot`'s ring and full drafter context whether it is active or parked.
+    pub fn release(sp: *Spec, slot: u32) void {
+        if (slot == 0) return;
+        if (sp.owner == slot) {
+            if (sp.ring.ctx != null) _ = mlx.mlx_array_free(sp.ring);
+            sp.ring = .{};
+            sp.ring_start = 0;
+            sp.ring_len = 0;
+            sp.end = 0;
+            sp.agree = 0;
+            sp.context.release();
+            sp.calib = .{ .head = true };
+            sp.tree_calib = .{};
+            sp.group_hit = 0;
+            sp.group_seen = 0;
+            sp.owner = 0;
+            return;
+        }
+        for (&sp.parked) |*p| {
+            if (p.owner != slot) continue;
+            if (p.ring.ctx != null) _ = mlx.mlx_array_free(p.ring);
+            p.context.release();
+            p.* = .{};
+            return;
+        }
+    }
+
     /// Makes `slot`'s ring the current one.
     pub fn select(sp: *Spec, slot: u32) void {
         if (slot == sp.owner) return;
@@ -114,12 +141,29 @@ pub const Spec = struct {
         var to: usize = 0;
         var found = false;
         for (sp.parked, 0..) |p, i| {
-            if (p.ring.ctx != null and p.owner == slot) {
+            if (p.owner == slot and (p.ring.ctx != null or p.context.full_end > 0)) {
                 to = i;
                 found = true;
                 break;
             }
             if (p.at < sp.parked[to].at) to = i;
+        }
+        if (sp.owner == 0) {
+            if (found) {
+                const theirs = sp.parked[to];
+                sp.parked[to] = .{};
+                sp.ring = theirs.ring;
+                sp.ring_start = theirs.ring_start;
+                sp.ring_len = theirs.ring_len;
+                sp.end = theirs.end;
+                sp.context = theirs.context;
+                sp.calib = theirs.calib;
+                sp.tree_calib = theirs.tree_calib;
+                sp.group_hit = theirs.group_hit;
+                sp.group_seen = theirs.group_seen;
+            }
+            sp.owner = slot;
+            return;
         }
         var theirs = sp.parked[to];
         if (!found) {
@@ -149,12 +193,27 @@ pub const Spec = struct {
         return g.sliceAxis(sp.ring, 1, sp.ring_start, sp.ring_len);
     }
 
-    /// The taps of the rows from `first` on (`parts` side by side): they extend the ring in place or compact/restart it.
-    fn push(sp: *Spec, g: *ops.Graph, first: u64, parts: []const ops.Array) !void {
-        try sp.pushOpt(g, first, parts, true);
+    const ReserveCtx = struct { c: *const block.Ctx, cfg: *const config.Config };
+
+    /// Remaining positions reserved in the trunk's first global KV buffer from this full context's start (0 if none).
+    fn fullReserve(rc: ReserveCtx, cc: *const draft.ContextKv, dcfg: *const config.Draft, first: u64, n: c_int) c_int {
+        if (rc.c.cache_ops == null or rc.c.caches.len == 0 or !cc.fullNeedsGrow(dcfg, first, n)) return 0;
+        const v_global: u32 = for (0..rc.cfg.visits()) |v| {
+            if (rc.cfg.global[rc.cfg.visit(@intCast(v)).layer]) break @intCast(v);
+        } else return 0;
+        var view = kv.view(rc.c, rc.c.caches[0], v_global) catch return 0;
+        defer kv.release(rc.c, &view);
+        const full_from = if (cc.full_end != first) first else cc.full_from;
+        if (view.capacity <= full_from) return 0;
+        return std.math.cast(c_int, view.capacity - full_from) orelse 0;
     }
 
-    fn pushOpt(sp: *Spec, g: *ops.Graph, first: u64, parts: []const ops.Array, flush: bool) !void {
+    /// The taps of the rows from `first` on (`parts` side by side): they extend the ring in place or compact/restart it.
+    fn push(sp: *Spec, g: *ops.Graph, first: u64, parts: []const ops.Array) !void {
+        try sp.pushImpl(g, first, parts, true, true, null);
+    }
+
+    fn pushImpl(sp: *Spec, g: *ops.Graph, first: u64, parts: []const ops.Array, flush: bool, do_full: bool, reserve_ctx: ?ReserveCtx) !void {
         const n = ops.shape(parts[0])[1];
         if (n == 0) return;
         const used = sp.ring_len - sp.ring_start;
@@ -171,7 +230,10 @@ pub const Spec = struct {
             sp.ring_start = 0;
             sp.ring_len = 0;
         }
-        if (sp.full) |d| try d.appendFull(g, &sp.context, parts, first);
+        if (do_full) if (sp.full) |d| {
+            const reserve = if (reserve_ctx) |rc| fullReserve(rc, &sp.context, &d.cfg, first, n) else 0;
+            try d.appendFullReserved(g, &sp.context, parts, first, reserve);
+        };
         const taps = try draft.Drafter.sideBySide(g, parts, @max(0, n - sp.keep), n);
         const tsh = ops.shape(taps);
         const n_new = tsh[1];
@@ -377,7 +439,7 @@ pub const Model = struct {
             if (sp.opens != null) {
                 if (sp.held.ctx != null) _ = mlx.mlx_array_free(sp.held);
                 sp.held = g.escape(try g.concat(parts[0 .. sp.visits.len + 1], 2));
-            } else try sp.push(g, run.positions[0] + @as(u64, @intCast(from)), parts[0 .. sp.visits.len + 1]);
+            } else try sp.pushImpl(g, run.positions[0] + @as(u64, @intCast(from)), parts[0 .. sp.visits.len + 1], true, true, .{ .c = &c, .cfg = cfg });
         }
         if (batched) final = try g.reshape(final, &.{ run.slots, 1, -1 });
         var res = try run.finish(g, &c, final, layers.Head, &w.head);
@@ -471,11 +533,17 @@ pub const table = abi.ModelTable{
     .load = &load,
     .unload = &unload,
     .forward = &forward,
-    .cache = &.{ .layout = config.layout },
+    .release_slot = &releaseSlot,
+    .cache = &.{ .layout = config.layout, .kv_attn_auto_crossover = &kvAttnAutoCrossover },
     .weights = &.{},
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare },
     .spec = &.{ .native_drafter = &.{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftActive, .verify_group = &draftVerifyGroup, .finish_group = &draftFinishGroup, .group_width = &draftGroupWidth, .step_group = &draftStepGroup } },
 };
+
+fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    m.spec.release(slot);
+}
 
 fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
@@ -507,6 +575,17 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
 pub fn groupWidth(dflash2_draft: bool, nax: bool) u32 {
     if (!dflash2_draft) return if (nax) 8 else 2;
     return if (nax) max_open else 8;
+}
+
+/// Auto-mode crossover for open draft verify KV reads: Inkling 2's NAX quantized verify kernel reads looped layers
+/// in place faster than dequantizing to dense bf16 from any prompt length, while single-row decode, batched plain
+/// decode, and non-verify reads keep the host's default crossover; off NAX all paths keep the host's default.
+pub fn kvAttnAutoCrossoverFor(nax: bool) i32 {
+    return if (nax) 0 else -1;
+}
+
+fn kvAttnAutoCrossover(_: *const abi.Parsed) callconv(.c) i32 {
+    return kvAttnAutoCrossoverFor(device.naxAvailable());
 }
 
 fn draftGroupWidth(mp: *anyopaque) callconv(.c) u32 {
@@ -894,17 +973,33 @@ fn keepPaths(m: *Loaded, g: *ops.Graph, opens: []const kernels.Open, held: ops.A
         chains = chains and r == k;
     };
     const taps = if (chains) held else try g.take(held, try g.fromSlice(i32, idx[0..total], &.{@intCast(total)}), 1);
-    var rings: [max_open]ops.Array = undefined;
+    var to_eval: [max_open + max_open * 2 * draft.max_layers]ops.Array = undefined;
+    var n_eval: usize = 0;
+    var contexts: [max_open]draft.ContextKv = undefined;
+    var full_lanes: [max_open]draft.Drafter.FullLane = undefined;
     var at: c_int = 0;
     for (paths, slots, positions, 0..) |path, slot, position, i| {
         const from: c_int = if (chains) @intCast(i * rows) else at;
         const kept: c_int = @intCast(path.len);
+        const lane_taps = try g.sliceAxis(taps, 1, from, from + kept);
         sp.select(slot);
-        try sp.pushOpt(g, position, &.{try g.sliceAxis(taps, 1, from, from + kept)}, false);
-        rings[i] = sp.ring;
+        try sp.pushImpl(g, position, &.{lane_taps}, false, false, null);
+        to_eval[n_eval] = sp.ring;
+        n_eval += 1;
+        if (sp.full != null) {
+            contexts[i] = sp.context;
+            full_lanes[i] = .{ .cc = &contexts[i], .taps = lane_taps, .first = position };
+        }
         at += kept;
     }
-    try ops.asyncMany(rings[0..n]);
+    if (sp.full) |d| {
+        n_eval += try d.appendFullBatch(g, full_lanes[0..n], to_eval[n_eval..]);
+        for (slots, 0..) |slot, i| {
+            sp.select(slot);
+            sp.context = contexts[i];
+        }
+    }
+    try ops.asyncMany(to_eval[0..n_eval]);
 }
 
 fn solo(f: *const abi.Forward) []const abi.Forward {
@@ -988,7 +1083,7 @@ pub fn treeWidth(n: usize, sampled: bool) u32 {
     if (!device.naxAvailable()) return if (n == 1) 8 else if (n <= 4) 5 else 4;
     if (n * 6 > kernels.packed_rows) return 6;
     if (sampled) return if (n <= 2) 6 else if (n <= 4) 5 else 4;
-    return if (n <= 2) 8 else if (n <= 4) 6 else 4;
+    return if (n <= 2) 8 else if (n <= 6) 6 else 4;
 }
 
 /// Verify rows per lane for a grouped bundled-drafter round (`stepGroupBundled`), picking the width `2..block`
@@ -1017,7 +1112,7 @@ pub fn bundledGroupRows(n: usize, block_len: u32, acc: f32) u32 {
 }
 
 /// One batched bundled-drafter round for `2..max_open` lanes (`NativeDrafter.step_group`), greedy, sampled or mixed:
-/// drafts all lanes in one batched pass, runs verify + argmax or GPU rejection sampling in one sync; copy groups decline.
+/// drafts all non-copy lanes in one batched pass, runs verify + argmax or GPU rejection sampling in one sync.
 fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.Verdict {
     const d1 = m.drafter orelse return abi.Verdict.refuse(.unsupported, "no bundled drafter");
     const n = fs.len;
@@ -1035,6 +1130,7 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
     var positions: [max_open]u32 = undefined;
     var handles: [max_open]abi.Handle = undefined;
     var t1_ids: [max_open]i32 = undefined;
+    var given_slices: [max_open][]const u32 = @splat(&.{});
     var stops: [16]u32 = undefined;
     var n_stops: usize = 0;
     var sampled = false;
@@ -1044,12 +1140,11 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
     var grp_hit_sum: f32 = 0;
     var grp_seen_sum: f32 = 0;
     for (fs, 0..) |*f, i| {
-        const given: []const u32 = if (f.size >= @offsetOf(abi.Forward, "draft_ids") + @sizeOf(abi.Span(u32))) f.draft_ids.slice() else &.{};
-        if (given.len > 0) return abi.Verdict.refuse(.unsupported, "copy drafts in group");
+        given_slices[i] = if (f.size >= @offsetOf(abi.Forward, "draft_ids") + @sizeOf(abi.Span(u32))) f.draft_ids.slice() else &.{};
         const slot = f.slots.slice()[0];
         const pos = f.positions.slice()[0];
         sp.select(slot);
-        if (sp.rows(pos) == 0 or f.accept_cap == 0) return abi.Verdict.refuse(.unsupported, "lane needs plain step");
+        if (sp.rows(pos) == 0) return abi.Verdict.refuse(.unsupported, "lane needs plain step");
         for (sp.calib.hit, sp.calib.seen) |h, se| {
             hit_sum += h;
             seen_sum += se;
@@ -1083,25 +1178,46 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
     if (drafts == 0) return abi.Verdict.refuse(.unsupported, "zero drafts");
     const w_rows: u32 = 1 + drafts;
 
-    const t1_mat = try g.fromSlice(i32, t1_ids[0..n], &.{ @intCast(n), 1 });
-    const erun: run_mod.Run = .{ .mode = .verify, .rows = 1, .slots = @intCast(n), .positions = positions[0..n], .caches = handles[0..n], .cache_ops = fs[0].cache_ops };
-    var ec = erun.ctx(&g, &m.base.shared);
-    const anchors = try g.rmsNorm(try b.embed.TableEmbed.forward(&w.embed, &ec, t1_mat), w.embed_norm, cfg.rms_norm_eps);
+    var is_copy: [max_open]bool = @splat(false);
+    var draft_idx: [max_open]usize = @splat(0);
+    var draft_slots: [max_open]u32 = undefined;
+    var draft_t1_ids: [max_open]i32 = undefined;
+    var n_draft: usize = 0;
+    for (0..n) |i| {
+        if (!sampled and given_slices[i].len > 0) {
+            is_copy[i] = true;
+        } else {
+            draft_idx[i] = n_draft;
+            draft_slots[n_draft] = slot_ids[i];
+            draft_t1_ids[n_draft] = t1_ids[i];
+            n_draft += 1;
+        }
+    }
 
     var contexts: [max_open]draft.ContextKv = undefined;
     var draft_lanes: [max_open]draft.Drafter.DraftLane = undefined;
     var seeds: [max_open]u64 = undefined;
     var sample_lanes: [max_open]kernels.SampleLane = undefined;
+    var draft_t1_mat: ops.Array = .{};
+    var anchors: ops.Array = .{};
+    if (n_draft > 0) {
+        draft_t1_mat = try g.fromSlice(i32, draft_t1_ids[0..n_draft], &.{ @intCast(n_draft), 1 });
+        const erun: run_mod.Run = .{ .mode = .verify, .rows = 1, .slots = @intCast(n_draft), .positions = positions[0..n_draft], .caches = handles[0..n_draft], .cache_ops = fs[0].cache_ops };
+        var ec = erun.ctx(&g, &m.base.shared);
+        anchors = try g.rmsNorm(try b.embed.TableEmbed.forward(&w.embed, &ec, draft_t1_mat), w.embed_norm, cfg.rms_norm_eps);
+    }
     for (fs, 0..) |*f, i| {
+        if (is_copy[i]) continue;
+        const di = draft_idx[i];
+        const at: c_int = @intCast(di);
         sp.select(slot_ids[i]);
-        contexts[i] = sp.context;
-        const at: c_int = @intCast(i);
-        draft_lanes[i] = .{
-            .t1 = try g.reshape(try g.sliceAxis(t1_mat, 0, at, at + 1), &.{1}),
+        contexts[di] = sp.context;
+        draft_lanes[di] = .{
+            .t1 = try g.reshape(try g.sliceAxis(draft_t1_mat, 0, at, at + 1), &.{1}),
             .anchor = try g.sliceAxis(anchors, 0, at, at + 1),
             .taps = try sp.ringView(&g),
             .position = @intCast(positions[i]),
-            .cache = &contexts[i],
+            .cache = &contexts[di],
             .steps = drafts,
         };
         const temp: f32 = if (f.size >= @offsetOf(abi.Forward, "draft_seed") + @sizeOf(u64) and f.draft_temperature > 0) f.draft_temperature else 0.0;
@@ -1109,8 +1225,8 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
         const top_k: u32 = if (f.size >= @offsetOf(abi.Forward, "top_k") + @sizeOf(u32)) f.top_k else 0;
         const top_p: f32 = if (f.size >= @offsetOf(abi.Forward, "top_p") + @sizeOf(f32)) f.top_p else 1.0;
         const min_p: f32 = if (f.size >= @offsetOf(abi.Forward, "min_p") + @sizeOf(f32)) f.min_p else 0.0;
-        seeds[i] = seed;
-        sample_lanes[i] = .{
+        seeds[di] = seed;
+        sample_lanes[di] = .{
             .temperature = temp,
             .top_k = top_k,
             .top_p = top_p,
@@ -1128,14 +1244,37 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
     var next_q: ops.Array = .{};
     var draws_full: ops.Array = .{};
     const all_ids = if (!sampled) blk: {
-        packed_b = try d1.draftBatchPacked(&g, draft_lanes[0..n], &w.head.lin, w.head.vocab, w.head.softcap, null);
+        if (n_draft == 0) {
+            var ids_buf: [max_open * kernels.open_rows]i32 = undefined;
+            for (0..n) |i| {
+                ids_buf[i * w_rows] = t1_ids[i];
+                for (0..drafts) |k| ids_buf[i * w_rows + 1 + k] = if (k < given_slices[i].len) @intCast(given_slices[i][k]) else 0;
+            }
+            break :blk try g.fromSlice(i32, ids_buf[0 .. n * w_rows], &.{@intCast(n * w_rows)});
+        }
+        packed_b = try d1.draftBatchPacked(&g, draft_lanes[0..n_draft], &w.head.lin, w.head.vocab, w.head.softcap, null);
         try ops.asyncMany(&.{ packed_b.tokens, packed_b.confidence });
-        break :blk try g.reshape(try g.concat(&.{ t1_mat, packed_b.tokens }, 1), &.{@intCast(n * w_rows)});
+        if (n_draft == n) {
+            break :blk try g.reshape(try g.concat(&.{ draft_t1_mat, packed_b.tokens }, 1), &.{@intCast(n * w_rows)});
+        }
+        var row_parts: [max_open]ops.Array = undefined;
+        for (0..n) |i| {
+            if (is_copy[i]) {
+                var cb: [kernels.open_rows]i32 = undefined;
+                cb[0] = t1_ids[i];
+                for (0..drafts) |k| cb[1 + k] = if (k < given_slices[i].len) @intCast(given_slices[i][k]) else 0;
+                row_parts[i] = try g.fromSlice(i32, cb[0..w_rows], &.{ 1, @intCast(w_rows) });
+            } else {
+                const di: c_int = @intCast(draft_idx[i]);
+                row_parts[i] = try g.concat(&.{ try g.sliceAxis(draft_t1_mat, 0, di, di + 1), try g.sliceAxis(packed_b.tokens, 0, di, di + 1) }, 1);
+            }
+        }
+        break :blk try g.reshape(try g.concat(row_parts[0..n], 0), &.{@intCast(n * w_rows)});
     } else blk: {
         sampled_b = try d1.draftBatchSampled(&g, draft_lanes[0..n], sample_lanes[0..n], seeds[0..n], &w.head.lin, w.head.vocab, w.head.softcap);
         const b_i: c_int = @intCast(n);
         const w_i: c_int = @intCast(w_rows);
-        all_tokens = try g.concat(&.{ t1_mat, sampled_b.tokens }, 1);
+        all_tokens = try g.concat(&.{ draft_t1_mat, sampled_b.tokens }, 1);
         var par_buf: [max_open * kernels.open_rows]i32 = undefined;
         var meta_buf: [max_open * kernels.open_rows * 2]i32 = undefined;
         for (0..n) |i| for (0..w_rows) |r_idx| {
@@ -1153,9 +1292,9 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
         try ops.asyncMany(&.{ all_tokens, sampled_b.cands, next_q, draws_full });
         break :blk try g.reshape(all_tokens, &.{@intCast(n * w_rows)});
     };
-    for (0..n) |i| {
-        sp.select(slot_ids[i]);
-        sp.context = contexts[i];
+    for (0..n_draft) |di| {
+        sp.select(draft_slots[di]);
+        sp.context = contexts[di];
     }
 
     const opens = try gpa.alloc(kernels.Open, cfg.cacheEntries());
@@ -1169,10 +1308,12 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
         if (fo.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.logits.ctx });
         if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
     }
+    const raw_head = sampled and !cfg.usesRefCoda() and kernels.enabled() and mlx.streamIsGpu(m.base.s);
     m.split.follow(false);
     const v = run_mod.tableForward(Model, &m.base, &.{
         .mode = .batched_rows,
-        .logits = .all_rows,
+        .logits = if (raw_head) .none else .all_rows,
+        .want_hidden = raw_head,
         .rows = w_rows,
         .tokens = .{},
         .ids = .{ .ctx = all_ids.ctx },
@@ -1193,25 +1334,40 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
     if (!sampled) {
         const flat_logits = try g.reshape(.{ .ctx = fo.logits.ctx }, &.{ @intCast(n * w_rows), -1 });
         const picked = try picks(&g, flat_logits, fs[0].suppress_mask);
-        try ops.evalMany(&.{ packed_b.tokens, packed_b.confidence, picked });
-        const draft_data = mlx.mlx_array_data_int32(packed_b.tokens) orelse return error.Inkling2DraftRound;
-        const sure_data = mlx.mlx_array_data_float32(packed_b.confidence) orelse return error.Inkling2DraftRound;
+        if (n_draft > 0) {
+            try ops.evalMany(&.{ packed_b.tokens, packed_b.confidence, picked });
+        } else {
+            try ops.eval(picked);
+        }
+        const draft_data: ?[*]const i32 = if (n_draft > 0) (mlx.mlx_array_data_int32(packed_b.tokens) orelse return error.Inkling2DraftRound) else null;
+        const sure_data: ?[*]const f32 = if (n_draft > 0) (mlx.mlx_array_data_float32(packed_b.confidence) orelse return error.Inkling2DraftRound) else null;
         const want_data = mlx.mlx_array_data_int32(picked) orelse return error.Inkling2DraftRound;
 
         for (fs, 0..) |*f, i| {
             const lane_stops = stopIds(f);
-            const lane_drafts = draft_data[i * drafts .. (i + 1) * drafts];
-            const lane_sure = sure_data[i * drafts .. (i + 1) * drafts];
             const lane_want = want_data[i * w_rows .. (i + 1) * w_rows];
-            const lane_cap = @min(drafts, f.accept_cap);
+            const copy_lim: u32 = if (is_copy[i]) @intCast(given_slices[i].len) else drafts;
+            const lane_cap = @min(copy_lim, @min(drafts, f.accept_cap));
             var accepted: u32 = 0;
-            while (accepted < lane_cap) : (accepted += 1) {
-                const dtok: u32 = @intCast(lane_drafts[accepted]);
-                if (std.mem.indexOfScalar(u32, lane_stops, dtok) != null) break;
-                if (lane_want[accepted] != lane_drafts[accepted]) break;
+            if (is_copy[i]) {
+                const given = given_slices[i];
+                while (accepted < lane_cap) : (accepted += 1) {
+                    const dtok = given[accepted];
+                    if (std.mem.indexOfScalar(u32, lane_stops, dtok) != null) break;
+                    if (lane_want[accepted] != @as(i32, @intCast(dtok))) break;
+                }
+            } else {
+                const di = draft_idx[i];
+                const lane_drafts = draft_data.?[di * drafts .. (di + 1) * drafts];
+                const lane_sure = sure_data.?[di * drafts .. (di + 1) * drafts];
+                while (accepted < lane_cap) : (accepted += 1) {
+                    const dtok: u32 = @intCast(lane_drafts[accepted]);
+                    if (std.mem.indexOfScalar(u32, lane_stops, dtok) != null) break;
+                    if (lane_want[accepted] != lane_drafts[accepted]) break;
+                }
+                sp.select(slot_ids[i]);
+                for (lane_sure[0..@min(lane_cap, accepted + 1)], 0..) |conf, k| sp.calib.observe(conf, k < accepted);
             }
-            sp.select(slot_ids[i]);
-            for (lane_sure[0..@min(lane_cap, accepted + 1)], 0..) |conf, k| sp.calib.observe(conf, k < accepted);
             const kept: c_int = @intCast(1 + accepted);
             paths[i] = chain[0..@intCast(kept)];
 
@@ -1223,13 +1379,24 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
                 .position = @as(u64, positions[i]) + @as(u64, @intCast(kept)),
             };
             outs[i].round.tokens[0] = @intCast(t1_ids[i]);
-            for (0..accepted) |k| outs[i].round.tokens[1 + k] = @intCast(lane_drafts[k]);
+            if (is_copy[i]) {
+                for (0..accepted) |k| outs[i].round.tokens[1 + k] = given_slices[i][k];
+            } else {
+                const di = draft_idx[i];
+                const lane_drafts = draft_data.?[di * drafts .. (di + 1) * drafts];
+                for (0..accepted) |k| outs[i].round.tokens[1 + k] = @intCast(lane_drafts[k]);
+            }
         }
     } else {
-        const result = try kernels.sampleAndAcceptTree(
+        const raw_logits = if (raw_head)
+            try b.head.project(&g, &w.head.lin, .{ .ctx = fo.hidden.ctx })
+        else
+            ops.Array{ .ctx = fo.logits.ctx };
+        const result = try kernels.sampleAndAcceptTreeWithSoftcap(
             &g,
-            .{ .ctx = fo.logits.ctx },
+            raw_logits,
             w.head.vocab,
+            if (raw_head) w.head.softcap else 0.0,
             .{ .ctx = fs[0].suppress_mask.ctx },
             all_tokens,
             parent,
@@ -1249,10 +1416,13 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
             if (kept > w_rows or kept > abi.max_round_tokens) return error.Inkling2DraftRound;
 
             sp.select(slot_ids[i]);
-            const lane_cap = @min(drafts, f.accept_cap);
+            const copy_lim: u32 = if (is_copy[i]) @intCast(given_slices[i].len) else drafts;
+            const lane_cap = @min(copy_lim, @min(drafts, f.accept_cap));
             const tested = @min(lane_cap, accepted + 1);
-            sp.group_hit = sp.group_hit * 0.92 + @as(f32, @floatFromInt(accepted));
-            sp.group_seen = sp.group_seen * 0.92 + @as(f32, @floatFromInt(tested));
+            if (tested > 0) {
+                sp.group_hit = sp.group_hit * 0.92 + @as(f32, @floatFromInt(accepted));
+                sp.group_seen = sp.group_seen * 0.92 + @as(f32, @floatFromInt(tested));
+            }
             paths[i] = chain[0..kept];
 
             outs[i].round = .{
@@ -1377,10 +1547,12 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
         if (fo.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.logits.ctx });
         if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
     }
+    const raw_head = !cfg.usesRefCoda() and kernels.enabled() and mlx.streamIsGpu(m.base.s);
     m.split.follow(false);
     const v = run_mod.tableForward(Model, &m.base, &.{
         .mode = if (n == 1) .verify else .batched_rows,
-        .logits = .all_rows,
+        .logits = if (raw_head) .none else .all_rows,
+        .want_hidden = raw_head,
         .rows = w_rows,
         .tokens = .{},
         .ids = .{ .ctx = tree.tokens.ctx },
@@ -1398,10 +1570,15 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
     };
     if (!v.isOk()) return v;
 
-    const result = try kernels.sampleAndAcceptTree(
+    const raw_logits = if (raw_head)
+        try b.head.project(&g, &w.head.lin, .{ .ctx = fo.hidden.ctx })
+    else
+        ops.Array{ .ctx = fo.logits.ctx };
+    const result = try kernels.sampleAndAcceptTreeWithSoftcap(
         &g,
-        .{ .ctx = fo.logits.ctx },
+        raw_logits,
         w.head.vocab,
+        if (raw_head) w.head.softcap else 0.0,
         .{ .ctx = fs[0].suppress_mask.ctx },
         tree.tokens,
         tree.parent,
@@ -1458,9 +1635,11 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
     return .ok;
 }
 
-/// The engine's default arithmetic over the shell and the layout, plus the drafter's context (`draftStatePerToken`).
+/// The engine's default arithmetic over the shell and the layout, plus the drafter's context (`draftStatePerToken`)
+/// where the drafter loads.
 fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-    out.* = .{ .state_per_token = config.draftStatePerToken(p) };
+    const loads = draftsOn(device.deviceGeneration().gen, config.fusedOn());
+    out.* = .{ .state_per_token = if (loads) config.draftStatePerToken(p) else 0 };
 }
 
 pub const Loaded = struct {
@@ -2522,6 +2701,30 @@ test "inkling2: the bundled drafter loads on Apple9 and later only" {
     try std.testing.expect(!draftsOn(17, false));
 }
 
+// Bar: a GPU that loads no drafter keeps no drafter context, so its memory plan holds no bytes a token for one.
+test "inkling2 bill: the drafter's context is billed only where the drafter loads" {
+    const saved = device.device_gen_override;
+    defer device.device_gen_override = saved;
+    const json = "{\"model_type\":\"inkling2_loop\",\"eos_token_id\":2,\"mtp_config\":{\"hidden_size\":64,\"num_hidden_layers\":3," ++
+        "\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":16,\"intermediate_size\":128,\"q_bias\":false,\"o_bias\":false," ++
+        "\"rms_norm_eps\":1e-06,\"rope_theta\":1000000.0,\"sliding_window_size\":6,\"local_layer_ids\":[0,2],\"block_size\":8," ++
+        "\"markov_rank\":8,\"markov_head_type\":\"rnn_hidden\",\"target_layer_ids\":[2,5,10,16]}," ++ config.fixture_text ++ "}";
+    const files = [_]sdk.fixture.File{ .{ .name = "config.json", .bytes = json }, .{ .name = config.draft_file, .bytes = "x" } };
+    const mem: sdk.fixture.MemDir = .{ .files = &files };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try std.testing.expect(config.parse(&dir, abi.Str.of(json), .{}, null, false, &p).isOk());
+    defer config.freeParsed(&p);
+    if (config.fusedOn()) try std.testing.expect(config.draftStatePerToken(&p) > 0);
+    const shape: abi.Shape = undefined;
+    for ([_]u32{ 13, 14, 17 }) |g| {
+        device.device_gen_override = .{ .gen = g, .phone = false };
+        var out: abi.Bill = .{};
+        bill(&p, &shape, &out);
+        try std.testing.expectEqual(if (g < 15) 0 else config.draftStatePerToken(&p), out.state_per_token);
+    }
+}
+
 // Bar: an argmax block stops before a stop id (the trunk's token carries it) and a drawn one ends on it; an untimed
 // round verifies every other draft, a timed one the drafts its drafter's confidence makes worth their rows.
 test "inkling2 draft: only a drawn block verifies a stop, and a timed round only the drafts worth their rows" {
@@ -2620,4 +2823,115 @@ test "inkling2 loopcd: fixed and adaptive logit guidance formulas" {
             try std.testing.expectApproxEqAbs(want, ad[r * 4 + j], 1e-5);
         }
     }
+}
+
+// Bar: Spec.fullReserve reads the trunk's reserved global KV capacity for cold and warm restarts, and returns 0 once ContextKv fits.
+test "inkling2 draft taps: fullReserve reads trunk global KV capacity and skips when ContextKv already fits" {
+    const KVCache = @import("../../sdk/kv/cache.zig").KVCache;
+    const cache_ops = @import("../../sdk/kv/cache_ops.zig");
+    const Adapter = cache_ops.For(cache_ops.Entry);
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    var p: abi.Parsed = .{};
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = config.fixture_config }} };
+    const dir = mem.packDir();
+    try std.testing.expect(config.parse(&dir, abi.Str.of(config.fixture_config), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    const cfg = config.of(&p);
+    const v_global: u32 = for (0..cfg.visits()) |v| {
+        if (cfg.global[cfg.visit(@intCast(v)).layer]) break @intCast(v);
+    } else unreachable;
+
+    var cache = try KVCache.init(a, cfg.visits());
+    defer cache.deinit();
+    cache.reserve(2048);
+    const k = try g.zeros(&.{ 1, 2, 8, 16 }, .float32);
+    const v = try g.zeros(&.{ 1, 2, 8, 16 }, .float32);
+    var uv = try cache.update(v_global, k, v, s, 0);
+    uv.deinit();
+
+    var slot: Adapter.Slot = .{ .kv = &cache };
+    const handles = [_]abi.Handle{slot.handle()};
+    const positions = [_]u32{0};
+    var shared = block.Shared.init(1e-6, 1e-6);
+    defer shared.deinit();
+    const run: run_mod.Run = .{ .mode = .prefill, .rows = 8, .positions = &positions, .caches = &handles, .cache_ops = &Adapter.ops };
+    const ctx = run.ctx(&g, &shared);
+
+    const dcfg: config.Draft = .{ .layers = 2, .heads = 2, .kv_heads = 2, .head_dim = 16, .intermediate = 32, .window = 16, .block = 8, .rank = 8, .tap_count = 2, .local = 0b01 };
+    var cc: draft.ContextKv = .{};
+    defer cc.release();
+
+    // Cold start: full trunk reservation (2048).
+    try std.testing.expectEqual(@as(c_int, 2048), Spec.fullReserve(.{ .c = &ctx, .cfg = cfg }, &cc, &dcfg, 0, 8));
+    // Warm prefix restart at position 500: remaining trunk capacity (2048 - 500 = 1548).
+    try std.testing.expectEqual(@as(c_int, 1548), Spec.fullReserve(.{ .c = &ctx, .cfg = cfg }, &cc, &dcfg, 500, 8));
+    // Position past trunk capacity returns 0.
+    try std.testing.expectEqual(@as(c_int, 0), Spec.fullReserve(.{ .c = &ctx, .cfg = cfg }, &cc, &dcfg, 3000, 8));
+    // Continuing a non-empty buffer from full_from = 500 that needs growth still reserves against full_from (2048 - 500).
+    cc.fk[1] = g.escape(try g.zeros(&.{ 1, 2, 16, 16 }, .float32));
+    cc.full_from = 500;
+    cc.full_end = 508;
+    try std.testing.expectEqual(@as(c_int, 1548), Spec.fullReserve(.{ .c = &ctx, .cfg = cfg }, &cc, &dcfg, 508, 8));
+    // Once layer 1's buffer already holds room for the next append, fullReserve skips querying the cache and returns 0.
+    _ = mlx.mlx_array_free(cc.fk[1]);
+    cc.fk[1] = g.escape(try g.zeros(&.{ 1, 2, 2048, 16 }, .float32));
+    cc.full_from = 0;
+    cc.full_end = 8;
+    try std.testing.expectEqual(@as(c_int, 0), Spec.fullReserve(.{ .c = &ctx, .cfg = cfg }, &cc, &dcfg, 8, 8));
+}
+
+// Bar: Spec.release frees both active and parked slots' ring and full context without evicting surviving parked slots.
+test "inkling2 draft taps: Spec.release frees active and parked drafter state" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    var sp: Spec = .{ .visits = &.{}, .keep = 16 };
+    defer sp.deinit();
+
+    sp.select(1);
+    sp.ring = g.escape(try g.zeros(&.{ 1, 8, 16 }, .float32));
+    sp.ring_len = 8;
+    sp.context.fk[1] = g.escape(try g.zeros(&.{ 1, 2, 32, 16 }, .float32));
+    sp.context.full_end = 8;
+
+    sp.select(2);
+    sp.ring = g.escape(try g.zeros(&.{ 1, 8, 16 }, .float32));
+    sp.ring_len = 8;
+    sp.context.fk[1] = g.escape(try g.zeros(&.{ 1, 2, 32, 16 }, .float32));
+    sp.context.full_end = 8;
+
+    // Release active slot 2: clears owner and frees its buffers; parked slot 1 stays intact.
+    sp.release(2);
+    try std.testing.expectEqual(@as(u32, 0), sp.owner);
+    try std.testing.expect(sp.ring.ctx == null and sp.context.fk[1].ctx == null);
+
+    // Selecting new slot 3 while owner==0 must not clobber parked slot 1.
+    sp.select(3);
+    try std.testing.expectEqual(@as(u32, 3), sp.owner);
+    var saw_slot1 = false;
+    for (sp.parked) |p| if (p.owner == 1 and p.context.fk[1].ctx != null) {
+        saw_slot1 = true;
+    };
+    try std.testing.expect(saw_slot1);
+
+    // Release parked slot 1: frees its ring and ContextKv in place.
+    sp.release(1);
+    for (sp.parked) |p| try std.testing.expect(p.owner != 1 and p.context.fk[1].ctx == null);
+    try std.testing.expect(table.release_slot != null);
+}
+
+test "inkling2 plugin: kv_attn_auto_crossover declares 0 on NAX and host default off NAX" {
+    try std.testing.expectEqual(@as(i32, 0), kvAttnAutoCrossoverFor(true));
+    try std.testing.expectEqual(@as(i32, -1), kvAttnAutoCrossoverFor(false));
+    const p: abi.Parsed = .{};
+    const want: ?usize = if (device.naxAvailable()) 0 else null;
+    try std.testing.expectEqual(want, table.cache.kvAttnAutoCrossover(&p));
 }

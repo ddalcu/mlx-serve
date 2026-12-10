@@ -6,13 +6,19 @@ uint lane = thread_index_in_simdgroup;
 uint sg = simdgroup_index_in_threadgroup;
 uint hv = threadgroup_position_in_grid.x / SPLIT;
 uint part = threadgroup_position_in_grid.x % SPLIT;
+uint b = threadgroup_position_in_grid.y;
+uint B = threadgroups_per_grid.y;
 uint hk = hv / GRP;
+uint qkv_b = b * TL * C;
+uint cs_b = b * 3 * C;
+uint ab_b = b * TL * HV;
+uint st_b = b * HV * DV * DK;
 threadgroup float qs[TL][DK], ks[TL][DK], vs[TL][DV];
 threadgroup float gb[TL][2];
 uint row0 = part * RB + sg * R;
 float st[R][4];
 for (int j = 0; j < R; ++j) {
-  uint base = (hv * DV + row0 + j) * DK + lane * 4;
+  uint base = st_b + (hv * DV + row0 + j) * DK + lane * 4;
   for (int i = 0; i < 4; ++i) st[j][i] = float(state_in[base + i]);
 }
 // one (q | k | v, token) pair per simdgroup at a time: a pair's arithmetic does not depend on which one runs it
@@ -27,7 +33,7 @@ for (int pw = int(sg); pw < 3 * TL; pw += NSG) {
       float acc = 0.0f;
       for (int tap = 0; tap < 4; ++tap) {
         const int w = t + tap;
-        const T xv = w < 3 ? conv_state[w * C + ch] : qkv[(w - 3) * C + ch];
+        const T xv = w < 3 ? conv_state[cs_b + w * C + ch] : qkv[qkv_b + (w - 3) * C + ch];
         acc += float(xv) * float(conv_w[ch * 4 + tap]);
       }
       const T conv = T(acc);
@@ -54,7 +60,7 @@ if (sg < 3) {
       uint ch = cb + lane * 4 + i;
       for (int j = 0; j < 3; ++j) {
         int w = TL + j;
-        conv_out[j * C + ch] = w < 3 ? conv_state[w * C + ch] : qkv[(w - 3) * C + ch];
+        conv_out[cs_b + j * C + ch] = w < 3 ? conv_state[cs_b + w * C + ch] : qkv[qkv_b + (w - 3) * C + ch];
       }
     }
   }
@@ -62,10 +68,10 @@ if (sg < 3) {
 if (sg == (NSG > 3 ? 3 : 0) && lane == 31) {
   float ea = metal::precise::exp(float(A_log[hv]));
   for (int t = 0; t < TL; ++t) {
-    const T bv = b_in[t * HV + hv];
+    const T bv = b_in[ab_b + t * HV + hv];
     T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); T bsig = bv < T(0) ? by : T(1) - by;
     gb[t][1] = float(bsig);
-    const GT apd = GT(float(a_in[t * HV + hv]) + float(dt_bias[hv]));
+    const GT apd = GT(float(a_in[ab_b + t * HV + hv]) + float(dt_bias[hv]));
     float sp = msv_log1p(metal::precise::exp(float(apd)));
     gb[t][0] = float(GT(metal::precise::exp(-(ea * sp))));
   }

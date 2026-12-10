@@ -38,7 +38,18 @@ final class SlashSkillMenuTests: XCTestCase {
         }
         // Against the field's own colour at its bottom edge, so any appearance passes.
         XCTAssertEqual(color(150, 180), try XCTUnwrap(color(150, 215)), "the field shows through")
-        XCTAssertGreaterThan(color(150, 122)?.alphaComponent ?? 0, 0.9, "the menu draws above the field")
+        // A glass card paints no fill into a cached bitmap, so its rows are the ink. The
+        // field's top edge is at 140 and the menu hangs 8pt above it, spanning the field's width.
+        let rows = (0 ..< 140).filter { y in (0 ..< 300).contains { x in (color(CGFloat(x), CGFloat(y))?.alphaComponent ?? 0) > 0.05 } }
+        let top = try XCTUnwrap(rows.min(), "the menu draws above the field")
+        let bottom = try XCTUnwrap(rows.max(), "the menu draws above the field")
+        XCTAssertGreaterThan(top, 50, "the menu stays compact above the field")
+        XCTAssertGreaterThan(bottom, 119, "the menu hangs at the gap, not floating away from the field")
+        XCTAssertLessThan(bottom, 133, "the menu clears the field it completes")
+        let cols = (0 ..< 300).filter { x in (0 ..< 140).contains { y in (color(CGFloat(x), CGFloat(y))?.alphaComponent ?? 0) > 0.05 } }
+        XCTAssertLessThan(try XCTUnwrap(cols.min()), 40, "the menu aligns to the field's leading edge")
+        XCTAssertGreaterThan(try XCTUnwrap(cols.max()), 200, "the menu spans across the field")
+        XCTAssertLessThan(color(150, 136)?.alphaComponent ?? 0, 0.05, "the 8pt gap above the field stays clear")
     }
 
     /// A row hanging outside the field's bounds still takes the click.

@@ -228,7 +228,7 @@ enum ModelBrowserUse {
     static func mediaModel(atPath path: String?, in models: [LocalModel], rows: [ModelInfo] = []) -> (model: LocalModel, modality: MediaModality)? {
         guard let path, !path.isEmpty else { return nil }
         let wanted = normalize(path)
-        guard let m = models.first(where: { normalize($0.path) == wanted }),
+        guard let m = models.first(where: { normalize($0.path) == wanted && $0.isUsable }),
               let modality = MediaModality.of(modelType: m.mediaModelType, path: m.path, rows: rows) else { return nil }
         return (m, modality)
     }
@@ -245,7 +245,7 @@ enum ModelBrowserUse {
     static func decisionModel(atPath path: String?, in models: [LocalModel]) -> LocalModel? {
         guard let path, !path.isEmpty else { return nil }
         let wanted = normalize(path)
-        return models.first { normalize($0.path) == wanted && isDecisionModelType($0.modelType) }
+        return models.first { normalize($0.path) == wanted && $0.isUsable && $0.isDecisionPack }
     }
 
     private static func normalize(_ path: String) -> String {

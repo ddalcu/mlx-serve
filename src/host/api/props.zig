@@ -102,10 +102,11 @@ fn batchingPropsJson(allocator: std.mem.Allocator, why: scheduler_mod.BatchVerdi
     });
 }
 
-/// The /props "ngram_warm" object; absent when no table is warming.
-pub fn ngramWarmPropsJson(allocator: std.mem.Allocator, bytes: u64, total: u64) ![]u8 {
+/// The /props "ngram_warm" object; absent when no table is open. `bytes` is the warm pass's progress
+/// over `total`; `resident` is what the page cache holds now.
+pub fn ngramWarmPropsJson(allocator: std.mem.Allocator, bytes: u64, total: u64, resident: u64) ![]u8 {
     if (total == 0) return allocator.dupe(u8, "");
-    return std.fmt.allocPrint(allocator, ",\"ngram_warm\":{{\"bytes\":{d},\"total\":{d}}}", .{ bytes, total });
+    return std.fmt.allocPrint(allocator, ",\"ngram_warm\":{{\"bytes\":{d},\"total\":{d},\"resident\":{d}}}", .{ bytes, total, resident });
 }
 
 /// The /props "cache_transfer" object: advertises whether HTTP and RDMA KV-cache transfer are enabled.
@@ -594,13 +595,13 @@ test "embeddedEngineSettings: an engine-backed model reports only the levers its
 }
 
 test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
-    const none = try ngramWarmPropsJson(testing.allocator, 0, 0);
+    const none = try ngramWarmPropsJson(testing.allocator, 0, 0, 0);
     defer testing.allocator.free(none);
     try testing.expectEqualStrings("", none);
 
-    const frag = try ngramWarmPropsJson(testing.allocator, 17_179_869_184, 54_975_581_388);
+    const frag = try ngramWarmPropsJson(testing.allocator, 17_179_869_184, 54_975_581_388, 12_884_901_888);
     defer testing.allocator.free(frag);
-    try testing.expectEqualStrings(",\"ngram_warm\":{\"bytes\":17179869184,\"total\":54975581388}", frag);
+    try testing.expectEqualStrings(",\"ngram_warm\":{\"bytes\":17179869184,\"total\":54975581388,\"resident\":12884901888}", frag);
 
     var config = model_mod.ModelConfig{};
     config.model_type = "qwen4_exp";
@@ -611,6 +612,7 @@ test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
     const w = (parsed.value.object.get("ngram_warm") orelse return error.MissingNgramWarm).object;
     try testing.expectEqual(@as(i64, 17_179_869_184), w.get("bytes").?.integer);
     try testing.expectEqual(@as(i64, 54_975_581_388), w.get("total").?.integer);
+    try testing.expectEqual(@as(i64, 12_884_901_888), w.get("resident").?.integer);
 
     // Both fragments splice at the same slot, so an ANE boot on a qwen4 pack
     // must still parse.

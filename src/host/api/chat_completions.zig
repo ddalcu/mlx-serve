@@ -899,6 +899,7 @@ pub fn handleChatCompletions(
 
     var sampling = request_mod.SamplingParams{
         .temperature = temperature,
+        .thinking_temperature = sampled.thinking_temperature,
         .top_p = top_p,
         .top_k = top_k,
         .min_p = min_p,
@@ -947,6 +948,7 @@ pub fn handleChatCompletions(
     defer if (think_bound) |tb| allocator.free(tb.forced);
     const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
     if (think_bound) |*tb| sampling.think_bound = tb;
+    if (sampled.thinking_temperature) |tt| if (think_bound != null) log.info("  thinking_temp={d:.2} (answer={d:.2})\n", .{ tt, temperature });
 
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
     defer if (tool_force) |tf| allocator.free(tf.forced);
@@ -1002,10 +1004,10 @@ pub fn emitConstrainedChat(a: std.mem.Allocator, stream: *Conn, id: i64, model: 
 pub fn emitConstrainedAnthropic(a: std.mem.Allocator, stream: *Conn, index: *u32, thinking_open: *bool, text_open: *bool, d: *rp_mod.Delivery) !void {
     if (d.reasoning.items.len > 0) {
         if (!thinking_open.*) {
-            const data = try std.fmt.allocPrint(a,
+            var buf: [128]u8 = undefined;
+            const data = std.fmt.bufPrint(&buf,
                 \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"thinking","thinking":"","signature":""}}}}
-            , .{index.*});
-            defer a.free(data);
+            , .{index.*}) catch unreachable;
             try sendAnthropicEvent(stream, "content_block_start", data);
             thinking_open.* = true;
         }
@@ -1018,10 +1020,10 @@ pub fn emitConstrainedAnthropic(a: std.mem.Allocator, stream: *Conn, index: *u32
             index.* += 1;
         }
         if (!text_open.*) {
-            const data = try std.fmt.allocPrint(a,
+            var buf: [128]u8 = undefined;
+            const data = std.fmt.bufPrint(&buf,
                 \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-            , .{index.*});
-            defer a.free(data);
+            , .{index.*}) catch unreachable;
             try sendAnthropicEvent(stream, "content_block_start", data);
             text_open.* = true;
         }
@@ -1120,7 +1122,7 @@ fn handleNonStreamingGeneration(
     //      (constrained decode requires per-token state advancement).
     //   3. Otherwise the regular pipeline.
     const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
-    const use_mtp = spec.use_mtp;
+    const use_mtp = spec.use_mtp or spec.use_mtp_standby;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
 

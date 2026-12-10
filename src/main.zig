@@ -7,7 +7,6 @@ const err_name = @import("sdk/util/err_name.zig");
 pub const env = @import("env.zig");
 const crt = @import("sdk/util/crt.zig");
 const build_options = @import("build_options");
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
 const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
@@ -154,7 +153,10 @@ fn printUsage(io: std.Io) void {
         \\  worker              Lend this Mac to another Mac's --dist host:
         \\                      --coordinator <ip:port> --device <rdma_enX>
         \\                      [--rank k --size n] (default 1 of 2; past a pair
-        \\                      --device lists the port facing each rank, own `-`)
+        \\                      --device lists the port facing each rank, own `-`).
+        \\                      Ports joined by + are cables to one Mac: port k
+        \\                      on each Mac is one end of cable k, and every Mac
+        \\                      names the same number (not checked across Macs)
         \\                      [--model-dir <dir>]... (default ~/.mlx-serve/models)
         \\  dist-probe          Measure the RDMA link: --rank R [--size N]
         \\                      --coordinator <ip:port> --device <rdma_enX>
@@ -205,6 +207,9 @@ fn printUsage(io: std.Io) void {
         \\  --temp <f>          Temperature. Offline: sampling temp (default 0.0).
         \\                      Serve: default for requests that omit `temperature`
         \\                      (otherwise the model's generation_config.json, then 1.0)
+        \\  --thinking-temp <f> Serve-mode default thinking_temperature inside
+        \\                      thinking blocks (`--temp` / `temperature` applies
+        \\                      to the answer)
         \\  --top-p <f>         Serve-mode default top_p for requests that omit it
         \\                      (otherwise generation_config.json, then 1.0 = off)
         \\  --top-k <n>         Serve-mode default top_k for requests that omit it
@@ -275,10 +280,13 @@ fn printUsage(io: std.Io) void {
         \\  --no-mtp            Disable the Qwen native MTP head (auto-loaded
         \\                        when the model dir ships mtp/weights.safetensors;
         \\                        priority: MTP > drafter > PLD).
-        \\  --ple-gpu           Qwen3.8-Flash-Next: gather the n-gram table on the
-        \\                        GPU. Keeps the whole ~30 GB table resident beside
-        \\                        the weights for a few % faster prefill/decode;
-        \\                        off = rows read from the mmapped file on demand.
+        \\  --ple-gpu           Qwen3.8-Flash-Next: force the n-gram table's GPU gather
+        \\                        (~30 GB resident copy beside the weights). The
+        \\                        default is auto: the GPU gather only when RAM
+        \\                        covers the table, headroom and a 256k-token
+        \\                        context; declines log the numbers by name.
+        \\  --no-ple-gpu        Qwen3.8-Flash-Next: read the n-gram table's rows from
+        \\                        the mmapped file on demand; never the resident copy.
         \\  --ane-prefill       Offload a share of each prefill chunk's dense
         \\                        MLP rows to the Neural Engine (qwen3_5-family
         \\                        only; int8/fp16, lossy; needs >= 96 GB RAM).
@@ -625,7 +633,10 @@ fn printUsage(io: std.Io) void {
         \\                        worker runs `mlx-serve worker`.
         \\  --dist-model <dir>  The model the two Macs serve (default: --model)
         \\  --dist-coordinator <ip:port>  This Mac's address the worker dials
-        \\  --dist-device <rdma_enX>  The RDMA port facing the worker (`ibv_devinfo`)
+        \\  --dist-device <rdma_enX>  The RDMA port facing the worker (`ibv_devinfo`);
+        \\                        `rdma_en3+rdma_en4` uses two cables to it: port k
+        \\                        on each Mac is one end of cable k, and the worker
+        \\                        names the same number (not checked across Macs)
         \\  --dist-split <n>    Pipeline: layers kept here (default: by free memory)
         \\  --dist-size <n>     Macs in the group, this one included (default 2).
         \\                        Past 2: --dist pipeline or DeepSeek-V4.1 --dist tensor;
@@ -689,7 +700,6 @@ pub fn main(init: std.process.Init) !void {
     // `runHeadlessServe` (the mode the app always launches) silently ate the
     // --pld* flags. See server.mlxCacheLimitBytes for why MLX's own default
     // (~121 GB on a 128 GB Mac) is no defense.
-    mlx.exportResidencyRefresh();
     server_mod.applyMlxCacheLimit();
     server_mod.applyGpuCeilingEnv();
     mlx.exportCudaHome();
@@ -697,8 +707,9 @@ pub fn main(init: std.process.Init) !void {
     // v0.33 routes a large affine qmm to an int8 MMA path; pin to fp until the contract proves it.
     server_mod.applyMlxInt8Pin();
 
-    // mlx-c's default handler exits the process; latch MLX failures instead (#353).
-    mlx.installErrorHandler();
+    // The process's Host table, before any subcommand runs plugin code; building it latches MLX failures (mlx-c's
+    // default handler exits the process).
+    _ = @import("host/plugin_host_impl.zig").processHost();
 
     // Materialize CLI args from the iterator API into a flat slice
     var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
@@ -775,6 +786,8 @@ pub fn main(init: std.process.Init) !void {
             if (mlx_engine.api().cluster_probe(io, args[2..]) != null) std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "plugin")) {
+            // `plugin check` hands a media plugin the host table, whose model claimant asks the built-ins.
+            @import("host/plugins/loader.zig").process.get().builtins = &@import("plugins/registry.zig").entries;
             @import("host/plugins/cli.zig").cmdPlugin(allocator, io, args[2..]) catch std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "launch")) {
@@ -824,6 +837,7 @@ pub fn main(init: std.process.Init) !void {
     // doubles as the offline --prompt sampling temp, so track whether it was
     // explicitly given — only then does it become the serve default.
     var temp_explicit = false;
+    var thinking_temp_flag: ?f32 = null;
     var top_p_flag: ?f32 = null;
     var top_k_flag: ?u32 = null;
     var ctx_size: u32 = 0; // 0 = use model default
@@ -961,6 +975,11 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             temperature = try std.fmt.parseFloat(f32, args[i]);
             temp_explicit = true;
+        } else if (std.mem.eql(u8, args[i], "--thinking-temp") and i + 1 < args.len) {
+            i += 1;
+            const v = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(v) or v < 0.0 or v > 2.0) return error.InvalidThinkingTemperature;
+            thinking_temp_flag = v;
         } else if (std.mem.eql(u8, args[i], "--top-p") and i + 1 < args.len) {
             i += 1;
             top_p_flag = try std.fmt.parseFloat(f32, args[i]);
@@ -1105,7 +1124,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--mtp-head-kv-quant")) {
             mtp_head_kv_quant = true;
         } else if (std.mem.eql(u8, args[i], "--ple-gpu")) {
-            engine_flags.ple_gpu = true;
+            engine_flags.ple_gpu = .on;
+        } else if (std.mem.eql(u8, args[i], "--no-ple-gpu")) {
+            engine_flags.ple_gpu = .off;
         } else if (std.mem.eql(u8, args[i], "--ane-prefill")) {
             // ANE prefill-MLP offload (perf-plan-aug-17 P5): opt-in, lossy
             // by design (int8 fp16 datapath). Eligibility + machine gates
@@ -1728,7 +1749,7 @@ pub fn main(init: std.process.Init) !void {
         if (serve_mode) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
-            try runGgufServe(io, allocator, model_dir, chosen, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, if (temp_explicit) temperature else null, top_p_flag, top_k_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
+            try runGgufServe(io, allocator, model_dir, chosen, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, if (temp_explicit) temperature else null, thinking_temp_flag, top_p_flag, top_k_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
             return;
         }
         // Offline mode only runs with --prompt.
@@ -1811,7 +1832,7 @@ pub fn main(init: std.process.Init) !void {
         if (model_dir.len == 0) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
-            try runHeadlessServe(io, allocator, discovery_for_registry, dist_model orelse "", drafter_dir orelse "", host, port, ctx_size, timeout, reasoning_budget, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
+            try runHeadlessServe(io, allocator, discovery_for_registry, dist_model orelse "", drafter_dir orelse "", host, port, ctx_size, timeout, reasoning_budget, thinking_temp_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
             return;
         }
 
@@ -1987,6 +2008,7 @@ pub fn main(init: std.process.Init) !void {
             .default_reasoning_budget = reasoning_budget,
             .default_max_tokens = serve_default_max_tokens,
             .default_temperature = if (temp_explicit) temperature else null,
+            .default_thinking_temperature = thinking_temp_flag,
             .default_top_p = top_p_flag,
             .default_top_k = top_k_flag,
             .default_enable_pld = cli_pld.enable,
@@ -2195,6 +2217,7 @@ fn runHeadlessServe(
     ctx_size: u32,
     timeout: u32,
     reasoning_budget: i32,
+    default_thinking_temperature: ?f32,
     max_resident_models: u32,
     max_resident_mem: u64,
     max_resident_mem_explicit: bool,
@@ -2275,6 +2298,7 @@ fn runHeadlessServe(
         .default_reasoning_budget = reasoning_budget,
         .default_max_tokens = serve_default_max_tokens,
         .default_temperature = null,
+        .default_thinking_temperature = default_thinking_temperature,
         .default_top_p = null,
         .default_top_k = null,
         // Honor the whole --pld/--pld-draft-len/--pld-key-len trio in headless
@@ -2315,6 +2339,7 @@ fn runGgufServe(
     timeout: u32,
     reasoning_budget: i32,
     default_temperature: ?f32,
+    default_thinking_temperature: ?f32,
     default_top_p: ?f32,
     default_top_k: ?u32,
     max_resident_models: u32,
@@ -2398,6 +2423,7 @@ fn runGgufServe(
         .default_reasoning_budget = reasoning_budget,
         .default_max_tokens = serve_default_max_tokens,
         .default_temperature = default_temperature,
+        .default_thinking_temperature = default_thinking_temperature,
         .default_top_p = default_top_p,
         .default_top_k = default_top_k,
         .default_enable_pld = pld.enable,

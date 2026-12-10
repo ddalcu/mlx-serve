@@ -12,5 +12,7 @@ official `stabilityai/stable-audio-3-small-*` repo as published (`model_config.j
 ## Rules
 - `seconds_total` conditions in WHOLE seconds >= 1 (`trainedSeconds`): a fraction is noise, in the reference too.
 - Every activation is f32: the decoder's differential attention cancels catastrophically in f16.
+- `--w8a8` (NAX, LOSSY) runs the DiT's six block linears per layer as int8 (`config.w8a8_linears`, the int8 copy REPLACES the f32 array; bill = `config.w8a8Saving`, since the SDK's `converted` does not name this layout); embedders, cross K/V and the decoder stay f32.
+- Decoder windows of one plan share a batched call (`DEC_BATCH`; the chunk axis is the batch axis), at most one call in flight behind the one built; a bigger batch only raises the peak. DiT elementwise chains are compiled `Fuse` closures on a GPU stream (the plain ops elsewhere).
 - Parity: env-gated `SA3_*` oracles from `tests/dump_stable_audio_fixtures.py`; the served arm is pinned
   byte-for-byte against the legacy handler (`host/media_jobs/plugin/http.zig`).

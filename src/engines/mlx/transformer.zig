@@ -19,7 +19,6 @@ const lane_attn = @import("../../sdk/blocks/attention/lane_attn.zig");
 const simd_qmm = @import("../../sdk/blocks/qmm/simd_qmm.zig");
 const row_attn = @import("../../sdk/blocks/attention/row_attn.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
-const sushi_pack = @import("../../sdk/quant/exl3/sushi_pack.zig");
 const qmv_nax2 = @import("../../sdk/blocks/qmm/qmv_nax2.zig");
 const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const qmm_int8 = @import("../../sdk/blocks/qmm/qmm_int8.zig");
@@ -419,6 +418,8 @@ pub const Transformer = struct {
     mtp_group_calibration: @import("spec/mtp_group_planner.zig").Calibration = .{},
     /// What a DSpark group round's verify costs on this model (`spec/dspark_group.zig`). Inference thread only.
     dspark_group_cost: @import("spec/dflash/policy.zig").GroupCost = .{},
+    /// The drafting backoff this model's DSpark group rounds share. Inference thread only.
+    dspark_group_drafting: @import("spec/dflash/policy.zig").Drafting = .{},
     /// What a plain DSpark step costs on this model, carried from request to request. Inference thread only.
     dspark_plain: @import("spec/dflash/policy.zig").PlainCost = @import("spec/dflash/policy.zig").PlainCost.seeded,
     cost_trace_active: bool = false,
@@ -714,6 +715,7 @@ pub const Transformer = struct {
     pub const sharesModuleReadonlyState = @import("dispatch.zig").sharesModuleReadonlyState;
     pub const moduleSpecWiring = @import("dispatch.zig").moduleSpecWiring;
     pub const prefillsWholePrompt = @import("dispatch.zig").prefillsWholePrompt;
+    pub const foldsPromptTail = @import("dispatch.zig").foldsPromptTail;
     pub const dsparkStages = @import("dispatch.zig").dsparkStages;
     pub const moduleStateSpecRollback = @import("dispatch.zig").moduleStateSpecRollback;
     pub const forward = @import("dispatch.zig").forward;
@@ -1041,7 +1043,6 @@ test {
     _ = @import("../../sdk/blocks/linear/qmv_rows.zig");
     _ = @import("../../sdk/blocks/linear/prefill_dq_gemm.zig");
     _ = @import("../../sdk/blocks/moe/verify_kernels.zig");
-    _ = @import("load/exl3_bank.zig");
     _ = @import("modules/shell.zig");
     _ = @import("../../plugins/flint/fixtures.zig");
 }
