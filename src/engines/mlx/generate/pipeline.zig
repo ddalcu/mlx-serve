@@ -8,7 +8,7 @@ const ssmSnapshot = transformer_mod.ssmSnapshot;
 const ssmSnapshotDeinit = transformer_mod.ssmSnapshotDeinit;
 const ssmRestore = transformer_mod.ssmRestore;
 const Generator = @import("generator.zig").Generator;
-const applyPenalties = @import("../sampling/filters.zig").applyPenalties;
+const applyPenaltiesCounted = @import("../sampling/filters.zig").applyPenaltiesCounted;
 const sampleTokenLazy = @import("../sampling/lazy.zig").sampleTokenLazy;
 const sampleTokenLazySplit = @import("../sampling/lazy.zig").sampleTokenLazySplit;
 
@@ -85,7 +85,7 @@ pub fn sampleLazy(self: *Generator, logits: mlx.mlx_array) mlx.mlx_array {
     };
     const effective = if (self.sampling.penalized() and self.generated_ids.items.len > 0) blk: {
         pen = mlx.mlx_array_new();
-        if (applyPenalties(&pen, logits, self.generated_ids.items, self.sampling, self.xfm.s)) |_| {
+        if (applyPenaltiesCounted(&pen, logits, self.generated_ids.items, self.sampling, &self.penalty_counts, self.xfm.s)) |_| {
             break :blk pen;
         } else |err| {
             _ = mlx.mlx_array_free(pen);

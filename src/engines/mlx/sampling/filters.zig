@@ -326,24 +326,95 @@ fn applyTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus_bou
 /// multiplies a negative one; `presence_penalty` is subtracted once per seen id and
 /// `frequency_penalty` once per occurrence (OpenAI's definition).
 pub fn applyPenalties(res: *mlx.mlx_array, logits: mlx.mlx_array, generated_ids: []const u32, sampling: SamplingParams, s: mlx.mlx_stream) !void {
+    var pc: PenaltyCounts = .{};
+    defer pc.deinit();
+    try applyPenaltiesCounted(res, logits, generated_ids, sampling, &pc, s);
+}
+
+/// The per-id tables `applyPenalties` reads, kept across one request's draws on the host and the device: a draw
+/// scatters only the ids committed since the last one. Valid while the ids only grow (a shorter history rebuilds).
+pub const PenaltyCounts = struct {
+    /// Occurrences per id.
+    counts: []f32 = &.{},
+    /// What a presence/frequency penalty takes off each id; 0 for an unseen one.
+    subtract: []f32 = &.{},
+    counted: usize = 0,
+    dev_counts: mlx.mlx_array = .{ .ctx = null },
+    dev_subtract: mlx.mlx_array = .{ .ctx = null },
+
+    const a = std.heap.page_allocator;
+
+    pub fn deinit(self: *PenaltyCounts) void {
+        a.free(self.counts);
+        a.free(self.subtract);
+        if (self.dev_counts.ctx != null) _ = mlx.mlx_array_free(self.dev_counts);
+        if (self.dev_subtract.ctx != null) _ = mlx.mlx_array_free(self.dev_subtract);
+        self.* = .{};
+    }
+
+    fn update(self: *PenaltyCounts, ids: []const u32, vocab_size: usize, sampling: SamplingParams, s: mlx.mlx_stream) !void {
+        // A failed draw leaves the host and device tables apart: the next one rebuilds both.
+        errdefer self.deinit();
+        const shape = [_]c_int{ 1, @intCast(vocab_size) };
+        if (self.counts.len != vocab_size or ids.len < self.counted) {
+            self.deinit();
+            self.counts = try a.alloc(f32, vocab_size);
+            @memset(self.counts, 0);
+            self.subtract = try a.alloc(f32, vocab_size);
+            @memset(self.subtract, 0);
+            self.dev_counts = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&self.dev_counts, &shape, 2, .float32, s));
+            self.dev_subtract = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&self.dev_subtract, &shape, 2, .float32, s));
+        }
+        const fresh = ids[self.counted..];
+        self.counted = ids.len;
+        if (fresh.len == 0) return;
+        const idx = try a.alloc(i32, fresh.len);
+        defer a.free(idx);
+        const cv = try a.alloc(f32, fresh.len);
+        defer a.free(cv);
+        const sv = try a.alloc(f32, fresh.len);
+        defer a.free(sv);
+        var k: usize = 0;
+        for (fresh) |id| if (id < vocab_size) {
+            self.counts[id] += 1;
+            self.subtract[id] = sampling.presence_penalty + sampling.frequency_penalty * self.counts[id];
+            idx[k] = @intCast(id);
+            k += 1;
+        };
+        if (k == 0) return;
+        // Values are read after the loop, so an id repeated in `fresh` scatters its final count every time.
+        for (idx[0..k], cv[0..k], sv[0..k]) |i, *c, *v| {
+            c.* = self.counts[@intCast(i)];
+            v.* = self.subtract[@intCast(i)];
+        }
+        const kshape = [_]c_int{ 1, @intCast(k) };
+        const idx_arr = mlx.mlx_array_new_data(idx.ptr, &kshape, 2, .int32);
+        defer _ = mlx.mlx_array_free(idx_arr);
+        inline for (.{ .{ &self.dev_counts, cv }, .{ &self.dev_subtract, sv } }) |pair| {
+            const vals = mlx.mlx_array_new_data(pair[1].ptr, &kshape, 2, .float32);
+            defer _ = mlx.mlx_array_free(vals);
+            var next = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(next);
+            try mlx.check(mlx.mlx_put_along_axis(&next, pair[0].*, idx_arr, vals, -1, s));
+            _ = mlx.mlx_array_free(pair[0].*);
+            pair[0].* = next;
+        }
+    }
+};
+
+/// `applyPenalties` with the request's `PenaltyCounts`.
+pub fn applyPenaltiesCounted(res: *mlx.mlx_array, logits: mlx.mlx_array, generated_ids: []const u32, sampling: SamplingParams, pc: *PenaltyCounts, s: mlx.mlx_stream) !void {
     const shape = mlx.getShape(logits);
     const vocab_size: usize = @intCast(shape[shape.len - 1]);
-    const arr_shape = [_]c_int{ 1, @intCast(vocab_size) };
-
-    // Occurrences per id; reused below for what each id loses.
-    const table = try std.heap.page_allocator.alloc(f32, vocab_size);
-    defer std.heap.page_allocator.free(table);
-    @memset(table, 0);
-    for (generated_ids) |id| if (id < vocab_size) {
-        table[id] += 1;
-    };
+    try pc.update(generated_ids, vocab_size, sampling, s);
 
     var current = logits;
     var scaled = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(scaled);
     if (sampling.repeat_penalty != 1.0) {
-        const counts = mlx.mlx_array_new_data(table.ptr, &arr_shape, 2, .float32);
-        defer _ = mlx.mlx_array_free(counts);
+        const counts = pc.dev_counts;
         const rp = mlx.mlx_array_new_float(sampling.repeat_penalty);
         defer _ = mlx.mlx_array_free(rp);
         const inv_rp = mlx.mlx_array_new_float(1.0 / sampling.repeat_penalty);
@@ -374,12 +445,7 @@ pub fn applyPenalties(res: *mlx.mlx_array, logits: mlx.mlx_array, generated_ids:
         try mlx.check(mlx.mlx_copy(res, current, s));
         return;
     }
-    for (table) |*v| if (v.* > 0) {
-        v.* = sampling.presence_penalty + sampling.frequency_penalty * v.*;
-    };
-    const subtract = mlx.mlx_array_new_data(table.ptr, &arr_shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(subtract);
-    try mlx.check(mlx.mlx_subtract(res, current, subtract, s));
+    try mlx.check(mlx.mlx_subtract(res, current, pc.dev_subtract, s));
 }
 
 /// Greedy argmax over the last axis.
@@ -410,6 +476,31 @@ test "frequency_penalty subtracts per occurrence, presence_penalty once, and nei
     const got = mlx.mlx_array_data_float32(out).?[0..8];
     try testing.expectEqualSlices(f32, &.{ 2, 2, 2, 0.75, 2, -2.75, 2, 2 }, got);
     try testing.expect((SamplingParams{ .frequency_penalty = 0.5 }).penalized());
+}
+
+test "PenaltyCounts: a request's tables match the fresh penalty at every draw, reading only new ids" {
+    // Bar: bit-identical logits to `applyPenalties` over the whole history, as the history grows.
+    const s = mlx.gpuStream();
+    var data = [_]f32{ 2, -1, 0.5, 3, -2, 1, 0, 4 };
+    const logits = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 8 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const ids = [_]u32{ 3, 1, 3, 7, 5, 3, 1, 0, 9 };
+    for ([_]SamplingParams{ .{ .presence_penalty = 1.5 }, .{ .frequency_penalty = 0.25, .repeat_penalty = 1.3 }, .{ .repeat_penalty = 0.8 } }) |sp| {
+        var pc: PenaltyCounts = .{};
+        defer pc.deinit();
+        for (1..ids.len + 1) |n| {
+            var want = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want);
+            var got = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got);
+            try applyPenalties(&want, logits, ids[0..n], sp, s);
+            try applyPenaltiesCounted(&got, logits, ids[0..n], sp, &pc, s);
+            try mlx.check(mlx.mlx_array_eval(want));
+            try mlx.check(mlx.mlx_array_eval(got));
+            try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..8], mlx.mlx_array_data_float32(got).?[0..8]);
+            try testing.expectEqual(n, pc.counted);
+        }
+    }
 }
 
 test "maskForLogitVocab pads and truncates to logits size" {

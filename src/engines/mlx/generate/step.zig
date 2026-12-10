@@ -155,7 +155,7 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     // Logprobs: fully synchronous
     if (self.logprobs_n > 0) {
         defer _ = mlx.mlx_array_free(step_logits);
-        const result = try sampleToken(allocator, step_logits, self.sampling, self.generated_ids.items, self.logprobs_n, self.xfm.s);
+        const result = try sampleToken(allocator, step_logits, self.sampling, .{ .ids = self.generated_ids.items, .counts = &self.penalty_counts }, self.logprobs_n, self.xfm.s);
         self.sampling.draw +%= 1;
         self.next_token_id = result.token_id;
         // `result` belongs to the token we just SAMPLED, which the next

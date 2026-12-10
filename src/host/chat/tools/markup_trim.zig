@@ -61,6 +61,11 @@ pub fn invokeOpenerHoldsForTools(buf: []const u8) bool {
         if (after >= buf.len or std.ascii.isWhitespace(buf[after])) return true;
         scan = after;
     }
+    return invokeTailHoldsForTools(buf);
+}
+
+/// The `invokeOpenerHoldsForTools` arm that reads only the tail: a growing prefix of either opener.
+pub fn invokeTailHoldsForTools(buf: []const u8) bool {
     inline for (.{ FUNCTION_CALLS_TAG, BARE_INVOKE.invoke }) |marker| {
         var k: usize = 2;
         while (k < marker.len) : (k += 1) if (std.mem.endsWith(u8, buf, marker[0..k])) return true;

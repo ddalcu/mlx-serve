@@ -189,11 +189,14 @@ pub const Tokenizer = struct {
     pub const SpecialIndex = struct {
         cands: []Cand,
         start: [257]u32,
+        /// The same specials (none empty) in byte order: a prefix's specials are one run, narrowed a byte at a time.
+        lex: []Cand,
 
         pub const Cand = struct { bytes: []const u8, id: u32 };
 
         pub fn init(allocator: std.mem.Allocator, specials: *const std.StringHashMap(u32)) !SpecialIndex {
             const cands = try allocator.alloc(Cand, specials.count());
+            errdefer allocator.free(cands);
             var i: usize = 0;
             var sit = specials.iterator();
             while (sit.next()) |entry| : (i += 1) {
@@ -214,11 +217,55 @@ pub const Tokenizer = struct {
                 while (ci < cands.len and cands[ci].bytes.len > 0 and cands[ci].bytes[0] == b) ci += 1;
             }
             start[256] = @intCast(cands.len);
-            return .{ .cands = cands, .start = start };
+            var n: usize = 0;
+            for (cands) |c| n += @intFromBool(c.bytes.len > 0);
+            const lex = try allocator.alloc(Cand, n);
+            n = 0;
+            for (cands) |c| if (c.bytes.len > 0) {
+                lex[n] = c;
+                n += 1;
+            };
+            std.mem.sort(Cand, lex, {}, struct {
+                fn lessThan(_: void, a: Cand, b: Cand) bool {
+                    return std.mem.order(u8, a.bytes, b.bytes) == .lt;
+                }
+            }.lessThan);
+            return .{ .cands = cands, .start = start, .lex = lex };
         }
 
         pub fn deinit(self: *SpecialIndex, allocator: std.mem.Allocator) void {
             allocator.free(self.cands);
+            allocator.free(self.lex);
+        }
+
+        /// The longest special `text` (non-empty) starts with, or null. A short bucket is scanned longest first;
+        /// a long one (a vocabulary's placeholder block) is narrowed a byte at a time, O(longest x log specials).
+        pub fn longestAt(self: *const SpecialIndex, text: []const u8) ?Cand {
+            const bucket = self.candidates(text[0]);
+            if (bucket.len <= 64) return for (bucket) |c| {
+                if (std.mem.startsWith(u8, text, c.bytes)) break c;
+            } else null;
+            var run = self.lex;
+            var best: ?Cand = null;
+            for (text, 0..) |c, d| {
+                // `run` shares text[0..d]; the special equal to it, if any, sorts first.
+                if (run.len > 0 and run[0].bytes.len == d) run = run[1..];
+                const lo = std.sort.partitionPoint(Cand, run, .{ d, c }, struct {
+                    fn below(ctx: struct { usize, u8 }, x: Cand) bool {
+                        return x.bytes[ctx[0]] < ctx[1];
+                    }
+                }.below);
+                run = run[lo..];
+                const hi = std.sort.partitionPoint(Cand, run, .{ d, c }, struct {
+                    fn atOrBelow(ctx: struct { usize, u8 }, x: Cand) bool {
+                        return x.bytes[ctx[0]] <= ctx[1];
+                    }
+                }.atOrBelow);
+                run = run[0..hi];
+                if (run.len == 0) break;
+                if (run[0].bytes.len == d + 1) best = run[0];
+            }
+            return best;
         }
 
         /// The specials starting with byte `b`, longest first.
@@ -371,9 +418,7 @@ pub const Tokenizer = struct {
         var pos: usize = 0;
         var seg_start: usize = 0;
         while (pos < text.len) {
-            const matched: ?SpecialIndex.Cand = for (index.candidates(text[pos])) |c| {
-                if (std.mem.startsWith(u8, text[pos..], c.bytes)) break c;
-            } else null;
+            const matched = index.longestAt(text[pos..]);
             if (matched) |m| {
                 if (pos > seg_start) {
                     const ids = try self.encodeSegment(allocator, text[seg_start..pos], at_start and seg_start == 0);
@@ -1240,6 +1285,43 @@ const byte_to_utf8: [256]ByteUtf8 = blk: {
     }
     break :blk table;
 };
+
+test "SpecialIndex.longestAt: the longest special at a position, as the longest-first bucket scan finds it" {
+    // Bar: the same pick as walking `candidates(b)` longest first, over shared prefixes and random text.
+    const a = std.testing.allocator;
+    var specials = std.StringHashMap(u32).init(a);
+    defer specials.deinit();
+    const names = [_][]const u8{ "<", "<|", "<|im_start|>", "<|im_end|>", "<|im", "<think>", "</think>", "<t", "x", "xy", "xyz", "<\xef\xbd\x9cbegin\xef\xbd\x9c>", "<\xef\xbd\x9c>" };
+    for (names, 0..) |n, i| try specials.put(n, @intCast(i));
+    // A placeholder block pushes the `<` bucket onto the narrowing path.
+    var block: [100][]u8 = undefined;
+    for (&block, 0..) |*b, i| {
+        b.* = try std.fmt.allocPrint(a, "<|ph_{d}|>", .{i});
+        try specials.put(b.*, @intCast(names.len + i));
+    }
+    defer for (block) |b| a.free(b);
+    var index = try Tokenizer.SpecialIndex.init(a, &specials);
+    defer index.deinit(a);
+    var prng = std.Random.DefaultPrng.init(0x51ec);
+    const r = prng.random();
+    const alphabet = "<|/>imstarendhkxyz_\xef\xbd\x9cp0159";
+    var text: [24]u8 = undefined;
+    for (0..20000) |round| {
+        for (&text) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+        if (round % 3 == 0) {
+            const n = if (round % 2 == 0) names[r.uintLessThan(usize, names.len)] else block[r.uintLessThan(usize, block.len)];
+            @memcpy(text[0..n.len], n);
+        }
+        const len = r.uintLessThan(usize, text.len + 1);
+        if (len == 0) continue;
+        const want: ?Tokenizer.SpecialIndex.Cand = for (index.candidates(text[0])) |c| {
+            if (std.mem.startsWith(u8, text[0..len], c.bytes)) break c;
+        } else null;
+        const got = index.longestAt(text[0..len]);
+        try std.testing.expectEqual(want == null, got == null);
+        if (want) |w| try std.testing.expectEqualStrings(w.bytes, got.?.bytes);
+    }
+}
 
 test "Tokenizer: byte-level 16-byte printable-ASCII encode and decode round-trip across edge lengths" {
     const testing = std.testing;

@@ -12,7 +12,8 @@ fn stopSequenceCut(text: []const u8, token_len: usize, stops: []const []const u8
     var best: ?StopCut = null;
     for (stops) |stop_seq| {
         if (stop_seq.len == 0) continue;
-        const idx = std.mem.indexOf(u8, text, stop_seq) orelse continue;
+        // Earlier bytes were judged on their own token: only a match ending in this one is new.
+        const idx = std.mem.indexOfPos(u8, text, emitted -| (stop_seq.len - 1), stop_seq) orelse continue;
         if (best) |b| if (b.index <= idx) continue;
         best = .{ .index = idx, .token_keep = if (idx > emitted) idx - emitted else 0, .matched = stop_seq };
     }
@@ -224,6 +225,15 @@ test "a streaming stop sequence cuts at the match, not at the token boundary" {
     const many = [_][]const u8{ "END", "N" };
     try t.expectEqual(@as(usize, 1), stopSequenceCut("aNbEND", 6, &many).?.index);
     try t.expectEqual(@as(?StopCut, null), stopSequenceCut("all clear", 3, &stops));
+}
+
+test "stopSequenceCut judges only matches ending in the arriving token" {
+    // Bar: earlier bytes were judged on their own token, so the search starts at the window, not at byte 0.
+    const t = std.testing;
+    const stops = [_][]const u8{"STOP"};
+    try t.expectEqual(@as(?StopCut, null), stopSequenceCut("STOP, then more text", 4, &stops));
+    // A match straddling the window edge still counts.
+    try t.expectEqual(@as(usize, 4), stopSequenceCut("textSTOP", 2, &stops).?.index);
 }
 
 test "a stop string matches the answer, never the reasoning" {
