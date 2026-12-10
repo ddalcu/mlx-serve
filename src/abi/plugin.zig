@@ -162,7 +162,11 @@ pub const Caps = packed struct(u64) {
     /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
     /// host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device.
     folds_prompt_tail: bool = false,
-    _: u28 = 0,
+    /// The load applies the launch's GLP control vector for its model dir (`--glp`, `sdk/weights/glp.zig` `launchFor`)
+    /// at `residual_stream_post_layer` and fails when it does not fit. Without it the host refuses a model the launch
+    /// names a vector for, by name, before reading a weight: never served bare.
+    glp: bool = false,
+    _: u27 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1472,12 +1476,13 @@ test "abi plugin: caps fit one word with the generic defaults" {
 }
 
 // Bar: `folds_prompt_tail` follows `lora`, so a caps word from a plugin built before it reads it unset (the engine then
-// runs its chunks and the tail span), and no bit after it is a cap.
+// runs its chunks and the tail span); `glp` follows it the same way, and no bit after it is a cap.
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "glp"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
-    try testing.expect(older.lora and !older.folds_prompt_tail);
+    try testing.expect(older.lora and !older.folds_prompt_tail and !older.glp);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {
