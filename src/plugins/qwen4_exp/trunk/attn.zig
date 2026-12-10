@@ -321,7 +321,7 @@ pub fn gatedFullAttnProjected(
                     noteQsaArmForSlots(slots, .mask);
                     if (self.cost_trace_active) self.cost_attention |= 16;
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, ctx.qsa_mask);
-                } else if (batchedAttnPerSlot(dense_views)) {
+                } else if (batchedAttnUsesPerSlot(self.config.head_dim, dense_views)) {
                     attn_out_b = try self.perSlotBatchedAttn(q_rope, dense_views, fused_buf[0..slots.len], seq_len, attn_scale);
                 } else {
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, .{ .ctx = null });
@@ -899,6 +899,13 @@ pub fn padAndStackBatchedKV(
     return stacked;
 }
 
+/// At `head_dim == 256` (Qwen4 full-attention layers), padding + stacking KV across slots and
+/// building an additive `[N, 1, S, kv_max]` mask costs more than attending each slot's own view
+/// even below `BATCHED_PER_SLOT_ATTN_MIN_KV` (1024).
+pub fn batchedAttnUsesPerSlot(head_dim: usize, views: []const DenseKVView) bool {
+    return head_dim == 256 or batchedAttnPerSlot(views);
+}
+
 /// The per-slot batched read: each slot's query rows attend its OWN view, so nothing is
 /// padded, copied or masked, and the causal and quantized-KV kernels serve it as they
 /// serve a solo slot. `fused[i]` is slot i's `ForwardCtx.kv_attn_fused`.
@@ -961,4 +968,9 @@ pub fn ropeAtPositions(self: *Trunk, x: mlx.mlx_array, rope_dims: c_int, theta: 
     defer _ = mlx.mlx_array_free(cs.cos);
     defer _ = mlx.mlx_array_free(cs.sin);
     return self.ropeApplyCosSin(x, rope_dims, cs.cos, cs.sin);
+}
+
+test "batchedAttnUsesPerSlot: engages per-slot attention for hd=256 below 1024 KV tokens" {
+    try std.testing.expect(batchedAttnUsesPerSlot(256, &.{}));
+    try std.testing.expect(!batchedAttnUsesPerSlot(128, &.{}));
 }
