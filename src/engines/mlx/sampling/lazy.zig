@@ -14,7 +14,18 @@ const evalLazyToken = @import("params.zig").evalLazyToken;
 const filterTopKTopP = @import("filters.zig").filterTopKTopP;
 const pldOneHotRow = @import("spec_sampling.zig").pldOneHotRow;
 const sampleFromProbs = @import("spec_sampling.zig").sampleFromProbs;
-extern "c" fn arc4random() u32;
+var unseeded_draw_ctr = std.atomic.Value(u64).init(1);
+
+fn nextUnseededKeys() [2]u32 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ns: u64 = @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).toNanoseconds())));
+    const ctr = unseeded_draw_ctr.fetchAdd(1, .monotonic);
+    var z = (ns ^ (ctr *% 0x9E3779B97F4A7C15)) +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    z = z ^ (z >> 31);
+    return .{ @truncate(z), @truncate(z >> 32) };
+}
 const sampleResidual = @import("spec_sampling.zig").sampleResidual;
 
 
@@ -100,9 +111,8 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     }
     if (sampling.seed == null and mlx.metalKernelsAvailable() and !mlx.virtualGpu()) {
         // Unseeded 1-row draw: single-kernel GPU Gumbel-Max replaces multi-op divide/filter/categorical.
-        const k0 = arc4random();
-        const k1 = arc4random();
-        if (gumbel_reject.sample1Row(current, sampling, k0, k1, s)) |tok| {
+        const k = nextUnseededKeys();
+        if (gumbel_reject.sample1Row(current, sampling, k[0], k[1], s)) |tok| {
             _ = mlx.mlx_array_free(current);
             return tok;
         } else |_| {}

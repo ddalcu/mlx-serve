@@ -250,7 +250,8 @@ for (uint side = 0u; side < n_sides; ++side) {
           const bool ink = SD_INK;
           const uint id = i0 + j;
           const bool is_top = (k == max_k && id == max_i);
-          const bool keep = is_top || (ink && (!nuc || k > tau || (k == tau && s_gt + float(base_p + po++) * e_tau < pz)) && (!do_m || v - m >= lmp));
+          const uint p_idx = (nuc && ink && k == tau) ? (base_p + po++) : 0u;
+          const bool keep = is_top || (ink && (!nuc || k > tau || (k == tau && s_gt + float(p_idx) * e_tau < pz)) && (!do_m || v - m >= lmp));
           if (keep && v > -INFINITY) {
             lz += metal::precise::exp(v - m);
             if (k < lk || (k == lk && id > li)) { lk = k; li = id; }

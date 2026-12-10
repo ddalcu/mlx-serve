@@ -273,3 +273,34 @@ test "gumbel_reject: V=129280 temp=1.0 top_p=0.95 top_k=0 route-1/route-2/suppre
         try testing.expectEqual(ref.tok, got_tok);
     }
 }
+
+test "gumbel_reject: 23-bit Gumbel uniform endpoints stay strictly in (0, 1)" {
+    const u_min: f32 = (@as(f32, @floatFromInt(@as(u32, 0) >> 9)) + 0.5) * 1.1920928955078125e-7;
+    const u_max: f32 = (@as(f32, @floatFromInt(@as(u32, 0xFFFF_FFFF) >> 9)) + 0.5) * 1.1920928955078125e-7;
+    try testing.expect(u_min > 0.0 and u_min < 1.0);
+    try testing.expect(u_max > 0.0 and u_max < 1.0);
+    try testing.expect(std.math.isFinite(-@log(-@log(u_min))));
+    try testing.expect(std.math.isFinite(-@log(-@log(u_max))));
+}
+
+test "gumbel_reject: route-2 flat vocab V=2048 top_p=0 keeps only token 0" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const s = mlx.gpuStream();
+    const V: usize = 2048;
+    const logits = try alloc.alloc(f32, V);
+    defer alloc.free(logits);
+    @memset(logits, 0.0);
+    const v_arr = mlx.mlx_array_new_data(logits.ptr, &[_]c_int{ 1, @intCast(V) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(v_arr);
+    const sp: SamplingParams = .{ .temperature = 1.0, .top_p = 0.0, .top_k = 0 };
+    for (0..8) |trial| {
+        const k0: u32 = @intCast(100 + trial * 17);
+        const k1: u32 = @intCast(900 + trial * 31);
+        const out = try sample1Row(v_arr, sp, k0, k1, s);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        const got = mlx.mlx_array_data_uint32(out) orelse return error.MlxArrayDataNull;
+        try testing.expectEqual(@as(u32, 0), got[0]);
+    }
+}

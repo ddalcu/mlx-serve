@@ -333,9 +333,7 @@ const Reject = struct {
     pub fn wrapper(self: *Reject) ![]const u8 {
         const out = try gr.reject(self.args[0], null, self.draft_ids, 0, self.sp, self.keys, self.rig.stream());
         defer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_array_eval(out));
-        const ptr = mlx.mlx_array_data_uint32(out) orelse return error.MlxArrayDataNull;
-        return std.mem.sliceAsBytes(ptr[0 .. self.shape.rows * 2]);
+        return self.rig.bytesOf(&.{out});
     }
 
     pub fn count(self: *const Reject) usize {
@@ -359,16 +357,23 @@ const Reject = struct {
             if (acc > 1) return std.fmt.bufPrint(&self.msg, "row {d}: invalid accept flag {d}", .{ r, acc }) catch "bad accept";
             if (tok >= v) return std.fmt.bufPrint(&self.msg, "row {d}: tok {d} >= V {d}", .{ r, tok, v }) catch "bad tok";
             if (gate == .nonfinite) {
-                const lv = self.logits[r * v + tok];
-                if (std.math.isNan(lv) or (std.math.isInf(lv) and lv < 0)) {
-                    var any_finite = false;
-                    for (self.logits[r * v .. (r + 1) * v]) |x| {
-                        if (!std.math.isNan(x) and !(std.math.isInf(x) and x < 0)) {
-                            any_finite = true;
+                const row = self.logits[r * v ..][0..v];
+                const lv = row[tok];
+                if (std.math.isNan(lv) or lv == -std.math.inf(f64)) {
+                    var any_valid = false;
+                    for (row) |x| {
+                        if (!std.math.isNan(x) and x != -std.math.inf(f64)) {
+                            any_valid = true;
                             break;
                         }
                     }
-                    if (any_finite) return std.fmt.bufPrint(&self.msg, "row {d}: drew nonfinite tok {d}", .{ r, tok }) catch "nonfinite tok";
+                    if (any_valid) return std.fmt.bufPrint(&self.msg, "row {d}: drew nonfinite tok {d}", .{ r, tok }) catch "nonfinite tok";
+                }
+                const has_inf = for (row) |y| {
+                    if (y == std.math.inf(f64)) break true;
+                } else false;
+                if (has_inf and lv != std.math.inf(f64)) {
+                    return std.fmt.bufPrint(&self.msg, "row {d}: holds +Inf but drew {d}", .{ r, lv }) catch "missed +Inf";
                 }
             } else {
                 for (self.logits[r * v .. (r + 1) * v], row_f32) |x, *o| o.* = @floatCast(x);
