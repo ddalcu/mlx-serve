@@ -1,7 +1,7 @@
 import XCTest
 @testable import MLXCore
 
-/// The sidebar's terminal rows — pure, no SwiftTerm, no VM. Several
+/// The sidebar's terminal rows — pure, no terminal, no VM. Several
 /// pi/hermes/shell sessions run concurrently (each its own ssh into the shared
 /// guest); this model owns ordering, stable display names and phases. Which
 /// one is SHOWING is `ChatWorkspace.terminal(id)`, not this list.
