@@ -24,6 +24,7 @@ const PREFILL_CHUNK_LADDER = @import("prefill_chunk.zig").PREFILL_CHUNK_LADDER;
 const PREFILL_RESERVE_BUDGET_SHARE = @import("prefill_chunk.zig").PREFILL_RESERVE_BUDGET_SHARE;
 const HOT_CACHE_FLOOR_BYTES = @import("prefill_chunk.zig").HOT_CACHE_FLOOR_BYTES;
 const resolvePrefillChunk = @import("prefill_chunk.zig").resolvePrefillChunk;
+const prefillChunkCap = @import("prefill_chunk.zig").prefillChunkCap;
 const explicitPrefillChunk = @import("prefill_chunk.zig").explicitPrefillChunk;
 const billedPrefillChunk = @import("prefill_chunk.zig").billedPrefillChunk;
 const clampedPrefixCacheMem = @import("hot_cache_plan.zig").clampedPrefixCacheMem;
@@ -290,6 +291,60 @@ test "an explicit --prefill-chunk is the chunk that gets BILLED" {
     try t.expectEqual(@as(u32, 4096), plan.chunk);
     try t.expectEqual(prefillTransientReserve(&cfg, kv_bits, 4096), plan.reserve);
     try t.expect(plan.reserve > prefillTransientReserve(&cfg, kv_bits, sized));
+}
+
+/// The text_config of ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw (#1651's pack):
+/// 40 layers, MLA latents at ratios {2: L2..19, 1: L20..37}, KV sources at {2,8,14,20},
+/// index sources at {2,8,14,20,24,28,32,36}.
+pub fn dsv41IqTestConfig() model_mod.ModelConfig {
+    var cfg = model_mod.ModelConfig{};
+    cfg.model_type = "deepseek_v41"; // arch-scan-exempt: test fixture, not a gate
+    cfg.num_hidden_layers = 40;
+    cfg.num_attention_heads = 64;
+    cfg.num_key_value_heads = 1;
+    cfg.head_dim = 512;
+    cfg.hidden_size = 5120;
+    cfg.intermediate_size = 2304;
+    cfg.moe_intermediate_size = 2304;
+    cfg.num_experts_per_tok = 6;
+    cfg.sliding_window = 128;
+    cfg.dsv4_index_topk = 512;
+    cfg.dsv4_index_head_dim = 128;
+    cfg.dsv4_hc_mult = 4;
+    cfg.dsv4_n_dspark_target_layers = 3;
+    cfg.dsv4_o_lora_rank = 1024;
+    cfg.dsv41_candidate_block_size = 8;
+    cfg.dsv4_n_compress_ratios = 40;
+    for (2..20) |l| cfg.dsv4_compress_ratios[l] = 2;
+    for (20..38) |l| cfg.dsv4_compress_ratios[l] = 1;
+    cfg.dsv41_kv_sources = (1 << 2) | (1 << 8) | (1 << 14) | (1 << 20);
+    cfg.dsv41_index_sources = cfg.dsv41_kv_sources | (1 << 24) | (1 << 28) | (1 << 32) | (1 << 36);
+    return cfg;
+}
+
+test "dsv41 iQ pack: the quarter-share of an ~8 GiB serving budget pins 512, as on the 256 GB report (#1651)" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    var cfg = dsv41IqTestConfig();
+    const kv_bits: u64 = 16;
+    // The issue's box (M3 Ultra, 256 GB, ~209 GB pack wired): the static ceiling less the
+    // resident bill and the hot-cache ask leaves ~8 GiB, so the transient cap is ~2 GiB —
+    // 512's bill fits it, 1024's does not. The pin is the share rule, not a per-matrix check.
+    const ceiling: u64 = 224 * GiB;
+    const resident: u64 = 208 * GiB;
+    const ask: u64 = 8 * GiB;
+    const cap = prefillChunkCap(&cfg, ceiling, resident, 0, ask);
+    try t.expectEqual(8 * GiB / PREFILL_RESERVE_BUDGET_SHARE, cap);
+    const t512 = prefillTransientReserve(&cfg, kv_bits, 512);
+    const t1024 = prefillTransientReserve(&cfg, kv_bits, 1024);
+    try t.expect(t512 <= cap);
+    try t.expect(t1024 > cap);
+    try t.expectEqual(@as(u32, 512), resolvePrefillChunk(&cfg, kv_bits, ceiling, resident, 0, ask));
+    // v26.11.4 sized the same sizer from LIVE memory: ~16 GiB free on the idle box is a
+    // 4 GiB cap, which takes 2048 — the width the reporter measured as matching peaks.
+    try t.expectEqual(@as(u32, 2048), resolvePrefillChunk(&cfg, kv_bits, 16 * GiB, 0, 0, 0));
+    // And an explicit --prefill-chunk still outranks the pin entirely.
+    try t.expectEqual(@as(u32, 2048), billedPrefillChunk(&cfg, kv_bits, ceiling, resident, 0, ask, 2048));
 }
 
 test "qwen4RequestTestConfig does not leak qsa_score_fused_override" {

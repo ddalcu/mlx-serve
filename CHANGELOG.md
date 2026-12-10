@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A memory-narrowed prefill chunk says so, with its cap.** The startup line now names the transient reserve cap the sizer resolved (in MiB) when it pins the chunk below the flag's default, and the docs make `--prefill-chunk` the supported way to take a wider width back.
 - **Qwen3.8-Flash-Next long replies get faster when your Mac can spare the room.** The n-gram table is now gathered on the GPU automatically when RAM comfortably covers its ~30 GB plus a full 256k-token context — about 9–10% more decoded tokens a second from 50k-token contexts; Macs without that room keep the memory-light host read, and `--no-ple-gpu` (an app toggle) keeps it everywhere.
 
 ---

@@ -218,11 +218,15 @@ pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
             }
         }
         // Say it once per model, wherever the model was pinned from: a narrowed prefill otherwise reads as an
-        // unexplained slowdown.
+        // unexplained slowdown. The cap is named: a pack pinned below the width its box could feed is the
+        // supported `--prefill-chunk` case, not a silent loss.
         if (config.pinned_prefill_chunk < generate_mod.prefillCli().override and
             !generate_mod.prefillCli().explicit)
         {
-            log.info("Prefill chunk: {d} tokens (memory-sized down from {d}; --prefill-chunk overrides)\n", .{ config.pinned_prefill_chunk, generate_mod.prefillCli().override });
+            const kv_bits: u64 = defaultKvBits(config);
+            const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
+            const cap: u64 = prefillChunkCap(config, contextCeiling(), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
+            log.info("Prefill chunk: {d} tokens (memory-sized down from {d}; transient reserve cap {d} MiB — --prefill-chunk overrides)\n", .{ config.pinned_prefill_chunk, generate_mod.prefillCli().override, cap >> 20 });
         }
     }
     return config.pinned_prefill_chunk;
