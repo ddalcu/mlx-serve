@@ -589,9 +589,9 @@ pub const HeadPlace = struct {
     /// 0-d int32 slot one past the last live history row.
     live_end: mlx.mlx_array,
     dead_end: c_int,
-    /// Draft K/V scratch rows `[1, hk, 0..m, 256]` (<= 6 KB) accumulated across
-    /// placed draft steps so draft steps keep `live.cache` read-only and avoid
-    /// MLX copy-on-write cloning of the 64–537 MB MTP head KV cache per step.
+    /// Draft K/V scratch rows `[1, hk, 0..m, 256]` accumulated across placed draft
+    /// steps so draft steps keep `live.cache` read-only and avoid MLX copy-on-write
+    /// cloning of the MTP head KV cache per step.
     draft_k: mlx.mlx_array = .{ .ctx = null },
     draft_v: mlx.mlx_array = .{ .ctx = null },
     draft_len: c_int = 0,
@@ -1041,8 +1041,12 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
         .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
     };
     defer _ = mlx.mlx_array_free(mlp_out);
-    if (use_draft_scratch) {
-        place.?.draft_len += seq_len;
+    if (place) |p| {
+        if (p.scratch_active) {
+            p.draft_len += seq_len;
+        } else {
+            qwen4MtpAdvance(live.cache, live.seq_offset, seq_len);
+        }
     } else {
         qwen4MtpAdvance(live.cache, live.seq_offset, seq_len);
     }

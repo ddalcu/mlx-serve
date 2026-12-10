@@ -332,6 +332,9 @@ pub fn gatedFullAttnProjected(
     }
 
     const scratch_kv = ctx.head_place != null and ctx.head_place.?.scratch_active and ctx.qsa_blocks.ctx != null and seq_len == 1;
+    if (!scratch_kv) if (ctx.head_place) |hp| {
+        hp.scratch_active = false;
+    };
     var kv_view = if (scratch_kv) blk: {
         const hp = ctx.head_place.?;
         if (hp.draft_k.ctx == null) {
