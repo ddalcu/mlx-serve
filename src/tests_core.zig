@@ -92,6 +92,7 @@ test {
     _ = @import("engines/mlx/plugin/fit_key.zig");
     _ = @import("engines/mlx/load/glm_adapt.zig");
     _ = @import("engines/mlx/sampling/keyed_sample.zig");
+    _ = @import("engines/mlx/sampling/gumbel_reject.zig");
     _ = @import("sdk/tokenizer/regex.zig");
     _ = @import("sdk/grammar/json_schema.zig");
     _ = @import("sdk/grammar/json_grammar.zig");

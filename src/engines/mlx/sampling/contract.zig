@@ -9,6 +9,8 @@ const mlx = @import("../../../mlx/ffi.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const kc = @import("../../../sdk/testing/kernel_contract/root.zig");
 const ks = @import("keyed_sample.zig");
+const gr = @import("gumbel_reject.zig");
+const SamplingParams = @import("params.zig").SamplingParams;
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -233,6 +235,152 @@ fn sampleSpec(comptime name: []const u8, served: []const Shape) spec.Spec {
 
 const qwen35: []const Shape = &.{ .{ .rows = 1, .n = 1, .k = 248320 }, .{ .rows = 4, .n = 1, .k = 248320 } };
 const qwen3: []const Shape = &.{ .{ .rows = 1, .n = 1, .k = 151936 }, .{ .rows = 3, .n = 1, .k = 151936 } };
+const dsv41: []const Shape = &.{ .{ .rows = 1, .n = 1, .k = 129280 }, .{ .rows = 4, .n = 1, .k = 129280 } };
+
+/// Threadgroup bytes: pu[32][32], pf[32][32], su[4], sf[2], pi[32], ck/ce/ci[1024].
+const reject_launch: metal.Launch = .{
+    .name = "msv_gumbel_reject",
+    .inputs = &.{ "v_logits", "d_logits", "draft_ids", "fparams", "uparams", "keys" },
+    .outputs = &.{"out"},
+    .source = gr.SOURCE,
+    .header = gr.HEADER,
+    .tg_bytes = 2 * 32 * 32 * 4 + 4 * 4 + 2 * 4 + 32 * 4 + 3 * 1024 * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const Reject = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    sp: SamplingParams,
+    dt: mlx.mlx_dtype,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    logits: []f64 = &.{},
+    draft_ids: []u32 = &.{},
+    keys: [][6]u32 = &.{},
+    args: [6]mlx.mlx_array = undefined,
+    msg: [160]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, sp: SamplingParams, dt: mlx.mlx_dtype) Reject {
+        return .{ .rig = metal.Rig.init(a), .launch = &reject_launch, .sp = sp, .dt = dt, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *Reject) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const Reject, shape: Shape) ?metal.Geometry {
+        if (shape.rows < 1 or shape.rows > gr.MAX_ROWS) return null;
+        var g = metal.Geometry{ .grid = .{ 1024 * @as(c_int, @intCast(shape.rows)), 1, 1 }, .tg = .{ 1024, 1, 1 } };
+        g.out(&.{ @intCast(shape.rows), 2 }, .uint32);
+        g.dtype("T", self.dt);
+        g.int("V", shape.k);
+        g.int("TG", 1024);
+        return g;
+    }
+
+    pub fn prepare(self: *Reject, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const rows = shape.rows;
+        const v = shape.k;
+        self.logits = try a.alloc(f64, rows * v);
+        for (self.logits) |*x| x.* = host.rt(self.dt, rng.floatNorm(f64) * 2 - 4 + @as(f64, if (rng.uintLessThan(u32, 1000) == 0) 8 else 0));
+        if (fill == .nonfinite) host.plant(self.logits, rows, v);
+        const rig = &self.rig;
+        rig.reset();
+        self.draft_ids = try a.alloc(u32, rows);
+        self.keys = try a.alloc([6]u32, rows);
+        const dids = try a.alloc(f64, rows);
+        const keys = try a.alloc(f64, rows * 6);
+        for (0..rows) |r| {
+            const did: u32 = @intCast(r % v);
+            self.draft_ids[r] = did;
+            dids[r] = @floatFromInt(did);
+            for (0..6) |k| {
+                const kv = rng.int(u32);
+                self.keys[r][k] = kv;
+                keys[r * 6 + k] = @floatFromInt(kv);
+            }
+        }
+        const min_p = self.sp.min_p orelse 0.0;
+        const do_m: u32 = if (min_p > 0.0) 1 else 0;
+        const lmp: f64 = if (do_m != 0) @log(@max(min_p, 1e-38)) else -std.math.inf(f64);
+        const fparams = [_]f64{ host.rt(.float32, 1.0 / @max(self.sp.temperature, 1e-6)), host.rt(.float32, self.sp.top_p), host.rt(.float32, lmp) };
+        const uparams = [_]f64{ @floatFromInt(self.sp.top_k), @floatFromInt(do_m), 0, @floatFromInt(rows) };
+        const v_in = try rig.input(self.dt, &.{ @intCast(rows), @intCast(v) }, self.logits);
+        self.args = .{
+            v_in,
+            v_in,
+            try rig.input(.uint32, &.{@intCast(rows)}, dids),
+            try rig.input(.float32, &.{3}, &fparams),
+            try rig.input(.uint32, &.{4}, &uparams),
+            try rig.input(.uint32, &.{@intCast(rows * 6)}, keys),
+        };
+        return true;
+    }
+
+    pub fn run(self: *Reject) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn wrapper(self: *Reject) ![]const u8 {
+        const out = try gr.reject(self.args[0], null, self.draft_ids, 0, self.sp, self.keys, self.rig.stream());
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        const ptr = mlx.mlx_array_data_uint32(out) orelse return error.MlxArrayDataNull;
+        return std.mem.sliceAsBytes(ptr[0 .. self.shape.rows * 2]);
+    }
+
+    pub fn count(self: *const Reject) usize {
+        return self.shape.rows * 2;
+    }
+
+    pub fn reference(_: *const Reject, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+
+    pub fn check(self: *Reject, gate: spec.Gate) ?[]const u8 {
+        const bytes = self.rig.outputBytes();
+        const rows = self.shape.rows;
+        const v = self.shape.k;
+        const a = self.arena.allocator();
+        const row_f32 = a.alloc(f32, v) catch return "oom";
+        for (0..rows) |r| {
+            const acc = std.mem.readInt(u32, bytes[8 * r ..][0..4], .little);
+            const tok = std.mem.readInt(u32, bytes[8 * r + 4 ..][0..4], .little);
+            if (acc > 1) return std.fmt.bufPrint(&self.msg, "row {d}: invalid accept flag {d}", .{ r, acc }) catch "bad accept";
+            if (tok >= v) return std.fmt.bufPrint(&self.msg, "row {d}: tok {d} >= V {d}", .{ r, tok, v }) catch "bad tok";
+            if (gate == .nonfinite) {
+                const lv = self.logits[r * v + tok];
+                if (std.math.isNan(lv) or (std.math.isInf(lv) and lv < 0)) {
+                    var any_finite = false;
+                    for (self.logits[r * v .. (r + 1) * v]) |x| {
+                        if (!std.math.isNan(x) and !(std.math.isInf(x) and x < 0)) {
+                            any_finite = true;
+                            break;
+                        }
+                    }
+                    if (any_finite) return std.fmt.bufPrint(&self.msg, "row {d}: drew nonfinite tok {d}", .{ r, tok }) catch "nonfinite tok";
+                }
+            } else {
+                for (self.logits[r * v .. (r + 1) * v], row_f32) |x, *o| o.* = @floatCast(x);
+                const ref = gr.cpuReferencePointMass(a, row_f32, self.draft_ids[r], r + 1 < rows, self.sp, self.keys[r][4], self.keys[r][5]) catch return "ref oom";
+                if (tok != ref.tok or acc != ref.accept) {
+                    return std.fmt.bufPrint(&self.msg, "row {d}: got ({d},{d}) want ({d},{d})", .{ r, acc, tok, ref.accept, ref.tok }) catch "mismatch";
+                }
+            }
+        }
+        return null;
+    }
+};
 
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
@@ -240,6 +388,8 @@ pub fn register(set: *kc.Set) !void {
     try set.add(Sample, .init(a, .{ .seed = 99, .temperature = 0.7, .top_p = 0.9, .top_k = 0 }, .float32), sampleSpec("keyed_sample f32 (T 0.7, top_p 0.9)", qwen35), null);
     try set.add(Sample, .init(a, .{ .seed = 7, .temperature = 2.0, .top_p = 1.0, .top_k = 0 }, .float32), sampleSpec("keyed_sample f32 (T 2, no cut: the radix path)", qwen3), null);
     try set.add(Sample, .init(a, .{ .seed = 5, .temperature = 0.8, .top_p = 1.0, .top_k = 40, .min_p = 0.05 }, .bfloat16), sampleSpec("keyed_sample bf16 (top_k 40, min_p 0.05)", qwen3), null);
+    try set.add(Reject, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 }, .float32), sampleSpec("gumbel_reject f32 (T 1, top_p 0.95, V=129280)", dsv41), null);
+    try set.add(Reject, .init(a, .{ .temperature = 0.8, .top_p = 0.95, .top_k = 40, .min_p = 0.05 }, .bfloat16), sampleSpec("gumbel_reject bf16 (T 0.8, top_k 40, top_p 0.95, min_p 0.05)", dsv41), null);
 }
 
 // ── tests ──
@@ -250,7 +400,7 @@ test "kernel contract sampling: each declared launch is the shipped wrapper's, b
     var set = kc.Set.init(a);
     defer set.deinit();
     try register(&set);
-    for (set.kernels.items) |k| {
+    for (set.kernels.items[0..4]) |k| {
         const t: *Sample = @ptrCast(@alignCast(k.ctx));
         try std.testing.expect(try t.prepare(k.spec.served[1], .random, 7));
         try t.run();
@@ -258,4 +408,24 @@ test "kernel contract sampling: each declared launch is the shipped wrapper's, b
         defer a.free(ours);
         try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
     }
+    for (set.kernels.items[4..]) |k| {
+        const t: *Reject = @ptrCast(@alignCast(k.ctx));
+        try std.testing.expect(try t.prepare(k.spec.served[1], .random, 7));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
+    }
+}
+
+test "kernel contract sampling gates 1-4: all sampling kernels pass gates 1-4" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    std.debug.print("SUMMARY sampling gates 1-4: {d}/{d} passed\n", .{ t.passed, t.kernels });
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
