@@ -793,6 +793,122 @@ pub fn qwen4MtpForwardBatched(
         .linear => return error.MtpLayerNotAttention,
     };
 
+    const equal_seq = for (seqs[1..rows.len]) |sq| {
+        if (sq != seqs[0]) break false;
+    } else true;
+    // Batched fast path: when all slots share the same sequence width `s_max` (every step >= 1 at
+    // s_max == 1, plus uniform step 0), run ONE batched hcRead -> batched attention (reading MTP
+    // q/k/v/o weights once instead of N times) -> fused hcWrite+hcRead -> MoE -> fused mixer read.
+    if (equal_seq and rows.len > 1) {
+        if (!pack_axis0) {
+            var h_b = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(h_b);
+            try mlx.check(mlx.mlx_reshape(&h_b, h, &[_]c_int{ N, s_max, hc * hidden }, 3, self.s));
+            _ = mlx.mlx_array_free(h);
+            h = h_b;
+        }
+        var off_buf: [MAX_BATCH_ROWS]i32 = undefined;
+        for (rows, 0..) |r, i| off_buf[i] = r.pos_offset;
+        const rope_offset_arr = mlx.mlx_array_new_data(&off_buf, &[_]c_int{N}, 1, .int32);
+        defer _ = mlx.mlx_array_free(rope_offset_arr);
+        var scratch_off: usize = rows[0].st.seq_offset;
+        var bctx: ForwardCtx = .{
+            .cache = &rows[0].st.cache,
+            .moe_seq_offset = &scratch_off,
+            .ssm_entries = null,
+            .capture_hidden = null,
+            .vision_embeddings = null,
+            .batch_slots = slot_ptrs[0..rows.len],
+            .batch_rope_offsets = rope_offset_arr,
+        };
+        var pending: ?HcPending = null;
+        defer if (pending) |*pd| pd.deinit();
+
+        var pre = try self.hcRead(h, &lw.hc_attn.?, N, s_max);
+        defer pre.deinit();
+        const ao = try self.qwen4AttnWith(&bctx, pre.mixed, &fa, &rows[0].st.entry, li, 0, 0, N, s_max, s_max > 1);
+        defer _ = mlx.mlx_array_free(ao);
+        try self.hcWriteOrDefer(&h, ao, pre.inj, N, s_max, lw.hc_mlp.?.inject_flat, &pending);
+        var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, N, s_max, &pending);
+        defer pre2.deinit();
+        const mo_all = switch (lw.mlp) {
+            .moe => |*mw| if (pack_axis0) try self.mtpMoeRows(pre2.mixed, mw) else try self.moeMLP(pre2.mixed, mw),
+            .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
+        };
+        defer _ = mlx.mlx_array_free(mo_all);
+
+        for (rows, 0..) |r, i| {
+            qwen4MtpAdvance(&r.st.cache, &r.st.seq_offset, seqs[i]);
+        }
+
+        var buf = try Qwen4MtpOutBuf.init(self.allocator, rows.len);
+        errdefer buf.deinit();
+        if (project == .none) {
+            h = try self.hcWrite(h, mo_all, pre2.inj, N, s_max);
+            const hsh = mlx.getShape(h);
+            for (0..rows.len) |i| {
+                const i_c: c_int = @intCast(i);
+                var stream_i = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(stream_i);
+                try mlx.check(mlx.mlx_slice(&stream_i, h, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, s_max, hsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_i };
+                buf.built = i + 1;
+            }
+            _ = mlx.mlx_array_free(h);
+            h = .{ .ctx = null };
+            return buf.abandon();
+        }
+
+        var mix: Trunk.HcRead = undefined;
+        if (s_max == 1) {
+            try self.hcWriteOrDefer(&h, mo_all, pre2.inj, N, 1, .{ .ctx = null }, &pending);
+            mix = try self.hcReadPending(&h, &m.mixer, N, 1, &pending);
+        } else {
+            h = try self.hcWrite(h, mo_all, pre2.inj, N, s_max);
+            const hs = mlx.getShape(h);
+            var h_last = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(h_last);
+            try mlx.check(mlx.mlx_slice(&h_last, h, &[_]c_int{ 0, s_max - 1, 0 }, 3, &[_]c_int{ hs[0], s_max, hs[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+            _ = mlx.mlx_array_free(h);
+            h = h_last;
+            mix = try self.hcRead(h, &m.mixer, N, 1);
+        }
+        if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
+        defer if (mix.mixed.ctx != null) {
+            _ = mlx.mlx_array_free(mix.mixed);
+        };
+        var logits_all: mlx.mlx_array = .{ .ctx = null };
+        defer if (logits_all.ctx != null) {
+            _ = mlx.mlx_array_free(logits_all);
+        };
+        if (project != .mixed_last_row) {
+            logits_all = try self.mtpProjectionRows(mix.mixed, self.lm_head_w, self.lm_head_s, self.lm_head_b, true);
+        }
+        const lsh = if (logits_all.ctx != null) mlx.getShape(logits_all) else mlx.getShape(mix.mixed);
+        const hsh = mlx.getShape(h);
+        for (0..rows.len) |i| {
+            const i_c: c_int = @intCast(i);
+            var stream_i = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(stream_i);
+            try mlx.check(mlx.mlx_slice(&stream_i, h, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, hsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+            if (project == .mixed_last_row) {
+                var mixed_i = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(mixed_i);
+                try mlx.check(mlx.mlx_slice(&mixed_i, mix.mixed, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, mlx.getShape(mix.mixed)[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_i, .mixed = mixed_i };
+            } else {
+                var logits = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(logits);
+                try mlx.check(mlx.mlx_slice(&logits, logits_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, lsh[lsh.len - 1] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                buf.items[i] = .{ .logits = logits, .stream = stream_i };
+            }
+            buf.built = i + 1;
+        }
+        _ = mlx.mlx_array_free(h);
+        h = .{ .ctx = null };
+        return buf.abandon();
+    }
+
     var h_parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
     var mlp_mix: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
     var mlp_inj: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;

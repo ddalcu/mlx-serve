@@ -1136,6 +1136,14 @@ pub fn rerankCoarseRows(s: mlx.mlx_stream, x: mlx.mlx_array, rc: *const RerankCo
     if (shape.len == 3 and shape[1] != 1) return error.MtpRerankInputShape;
     if (try verify_projection.mtpCoarsePairs(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
     if (try @import("../../blocks/linear/qmv_rows.zig").msvQmvRows(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
+    // Proposal-only 2-bit coarse readout: neither mtpCoarsePairs (3-bit) nor msvQmvRows (3..8-bit)
+    // serves 2-bit; one batched qmm reads the 159 MB coarse head once instead of N serial reads.
+    if (rc.bits == 2) {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_quantized_matmul(&out, x, rc.q.w, rc.q.s, rc.q.b, true, mlx.mlx_optional_int.some(@intCast(rc.group_size)), mlx.mlx_optional_int.some(@intCast(rc.bits)), "affine", s));
+        return out;
+    }
     const n: usize = @intCast(shape[0]);
     var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (parts[0..n]) |p| {
@@ -5230,4 +5238,64 @@ test "mtp: maskRows preserves bfloat16 dtype" {
     try testing.expect(got[1] == -std.math.inf(f32));
     try testing.expect(got[4] == -std.math.inf(f32));
     try testing.expect(got[7] == -std.math.inf(f32));
+}
+
+test "rerankCoarseRows: 2-bit batched readout matches per-row qmm" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const N: c_int = 4;
+    const K: c_int = 128;
+    const V: c_int = 64;
+    var prng = std.Random.DefaultPrng.init(0x2b17);
+    const rnd = prng.random();
+    var w_buf: [V * K]f32 = undefined;
+    for (&w_buf) |*v| v.* = (rnd.float(f32) - 0.5) * 0.2;
+    const w_f = mlx.mlx_array_new_data(&w_buf, &[_]c_int{ V, K }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w_f);
+    var w_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_bf);
+    try mlx.check(mlx.mlx_astype(&w_bf, w_f, .bfloat16, s));
+
+    var triple = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(triple);
+    try mlx.check(mlx.mlx_quantize(&triple, w_bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(2), "affine", .{}, s));
+    var rc: RerankCoarse = .{ .q = .{}, .bits = 2, .group_size = 64, .rows = V };
+    defer rc.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&rc.q.w, triple, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&rc.q.s, triple, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&rc.q.b, triple, 2));
+
+    var x_buf: [N * K]f32 = undefined;
+    for (&x_buf) |*v| v.* = (rnd.float(f32) - 0.5) * 0.4;
+    const x_f = mlx.mlx_array_new_data(&x_buf, &[_]c_int{ N, 1, K }, 3, .float32);
+    defer _ = mlx.mlx_array_free(x_f);
+    var x_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_bf);
+    try mlx.check(mlx.mlx_astype(&x_bf, x_f, .bfloat16, s));
+
+    const bat = try rerankCoarseRows(s, x_bf, &rc);
+    defer _ = mlx.mlx_array_free(bat);
+    var bat_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bat_f);
+    try mlx.check(mlx.mlx_astype(&bat_f, bat, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(bat_f));
+    const got = mlx.mlx_array_data_float32(bat_f).?[0 .. @as(usize, @intCast(N * V))];
+
+    for (0..@intCast(N)) |i| {
+        const ic: c_int = @intCast(i);
+        var row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row);
+        try mlx.check(mlx.mlx_slice(&row, x_bf, &[_]c_int{ ic, 0, 0 }, 3, &[_]c_int{ ic + 1, 1, K }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        var ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_quantized_matmul(&ref, row, rc.q.w, rc.q.s, rc.q.b, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(2), "affine", s));
+        var ref_f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_f);
+        try mlx.check(mlx.mlx_astype(&ref_f, ref, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(ref_f));
+        const want = mlx.mlx_array_data_float32(ref_f).?[0..@intCast(V)];
+        for (0..@intCast(V)) |j| {
+            try testing.expect(@abs(got[i * @as(usize, @intCast(V)) + j] - want[j]) <= 1e-2);
+        }
+    }
 }
