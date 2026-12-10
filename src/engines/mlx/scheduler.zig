@@ -1146,9 +1146,18 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
                     self.registry.mutex.unlock(self.io);
                     return;
                 },
-                // Another caller is mid load/evict — wait it out, then
-                // re-check (it may end up resident or unloaded).
-                .loading, .evicting => {
+                // Another caller is loading it: an idle-only unload refuses at once
+                // instead of waiting out the load.
+                .loading => {
+                    if (idle_window_ms != null) {
+                        self.registry.mutex.unlock(self.io);
+                        return error.ModelBusy;
+                    }
+                    self.registry.state_cond.waitUncancelable(self.io, &self.registry.mutex);
+                    continue :wait;
+                },
+                // Another caller is mid evict — wait it out, then re-check.
+                .evicting => {
                     self.registry.state_cond.waitUncancelable(self.io, &self.registry.mutex);
                     continue :wait;
                 },
@@ -1159,7 +1168,7 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
             const now_ms = io_util.nowMsMonotonic(self.io);
             if (!model_registry_mod.ModelRegistry.idleEvictable(entry, now_ms, window_ms)) {
                 self.registry.mutex.unlock(self.io);
-                return;
+                return error.ModelBusy;
             }
         }
         self.registry.markEvictingLocked(entry);

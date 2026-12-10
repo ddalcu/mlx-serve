@@ -1,3 +1,5 @@
+import AppKit
+import Foundation
 import XCTest
 @testable import MLXCore
 
@@ -35,6 +37,196 @@ final class MediaErrorNoticeTests: XCTestCase {
     private struct FakeUnloadError: LocalizedError {
         let detail: String
         var errorDescription: String? { detail }
+    }
+
+    /// Minimal loopback HTTP/1.1 stub server on `127.0.0.1:0` so service retry
+    /// and unload flows exercise real `ServerManager` + `APIClient` + `URLSession`
+    /// traffic without spawning `mlx-serve` or touching user model folders.
+    private final class StubHTTPServer {
+        struct Request {
+            let method: String
+            let path: String
+            let body: Data
+            var jsonBody: [String: Any]? {
+                (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+            }
+        }
+        struct Response {
+            let status: Int
+            let contentType: String
+            let body: Data
+            static func json(_ obj: Any) -> Response {
+                json(200, obj)
+            }
+            static func json(_ status: Int, _ obj: Any) -> Response {
+                let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes])) ?? Data("{}".utf8)
+                return Response(status: status, contentType: "application/json", body: data)
+            }
+            static func text(_ status: Int, _ text: String) -> Response {
+                Response(status: status, contentType: "text/plain", body: Data(text.utf8))
+            }
+        }
+
+        let port: UInt16
+        private let listenFd: Int32
+        private let stopLock = NSLock()
+        private var stopped = false
+        private let queue = DispatchQueue(label: "StubHTTPServer.accept", attributes: .concurrent)
+
+        init(handler: @escaping (Request) -> Response) throws {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw XCTSkip("socket() failed") }
+            var reuse: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            addr.sin_port = 0
+            let bindRes = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindRes == 0, Darwin.listen(fd, 32) == 0 else {
+                Darwin.close(fd)
+                throw XCTSkip("bind/listen failed")
+            }
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &len)
+                }
+            }
+            self.listenFd = fd
+            self.port = UInt16(bigEndian: addr.sin_port)
+
+            queue.async { [weak self] in
+                while let self, !self.isStopped {
+                    var clientAddr = sockaddr_in()
+                    var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let client = withUnsafeMutablePointer(to: &clientAddr) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.accept(fd, $0, &clientLen)
+                        }
+                    }
+                    if client < 0 { break }
+                    self.queue.async {
+                        defer { Darwin.close(client) }
+                        guard let req = Self.readRequest(client) else { return }
+                        let resp = handler(req)
+                        Self.writeResponse(client, resp)
+                    }
+                }
+            }
+        }
+
+        private var isStopped: Bool {
+            stopLock.lock()
+            defer { stopLock.unlock() }
+            return stopped
+        }
+
+        func stop() {
+            stopLock.lock()
+            let already = stopped
+            stopped = true
+            stopLock.unlock()
+            guard !already else { return }
+            Darwin.shutdown(listenFd, SHUT_RDWR)
+            Darwin.close(listenFd)
+        }
+
+        deinit { stop() }
+
+        private static func readRequest(_ fd: Int32) -> Request? {
+            var raw = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            var headerEnd: Int? = nil
+            var contentLength = 0
+            let sep = Data("\r\n\r\n".utf8)
+            while true {
+                let n = Darwin.recv(fd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                raw.append(contentsOf: buf[0..<n])
+                if headerEnd == nil, let range = raw.range(of: sep) {
+                    headerEnd = range.upperBound
+                    let headerText = String(data: raw[..<range.lowerBound], encoding: .utf8) ?? ""
+                    for line in headerText.split(separator: "\r\n") {
+                        let lower = line.lowercased()
+                        if lower.hasPrefix("content-length:") {
+                            let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                            contentLength = Int(val) ?? 0
+                        }
+                    }
+                }
+                if let end = headerEnd, raw.count - end >= contentLength {
+                    break
+                }
+            }
+            guard let end = headerEnd else { return nil }
+            let headerText = String(data: raw[..<(end - 4)], encoding: .utf8) ?? ""
+            let firstLine = headerText.split(separator: "\r\n").first ?? ""
+            let parts = firstLine.split(separator: " ")
+            guard parts.count >= 2 else { return nil }
+            let method = String(parts[0])
+            let path = String(parts[1])
+            let body = raw[end..<min(raw.count, end + contentLength)]
+            return Request(method: method, path: path, body: Data(body))
+        }
+
+        private static func writeResponse(_ fd: Int32, _ resp: Response) {
+            let reason: String
+            switch resp.status {
+            case 200: reason = "OK"
+            case 400: reason = "Bad Request"
+            case 409: reason = "Conflict"
+            case 500: reason = "Internal Server Error"
+            case 503: reason = "Service Unavailable"
+            default: reason = "Status"
+            }
+            var head = "HTTP/1.1 \(resp.status) \(reason)\r\n"
+            head += "Content-Type: \(resp.contentType)\r\n"
+            head += "Content-Length: \(resp.body.count)\r\n"
+            head += "Connection: close\r\n\r\n"
+            var wire = Data(head.utf8)
+            wire.append(resp.body)
+            wire.withUnsafeBytes { ptr in
+                guard let base = ptr.baseAddress else { return }
+                var sent = 0
+                while sent < wire.count {
+                    let n = Darwin.send(fd, base.advanced(by: sent), wire.count - sent, 0)
+                    if n <= 0 { break }
+                    sent += n
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func waitUntil(timeout: TimeInterval = 5.0, _ condition: @MainActor () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        return condition()
+    }
+
+    private func writeTinyPNG(to url: URL) throws {
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 8,
+            pixelsHigh: 8,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )!
+        let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        try data.write(to: url)
     }
 
     // MARK: - Memory failure classification
@@ -85,7 +277,8 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
-            isRemote: false
+            isRemote: false,
+            servingStatus: .models([])
         )
         XCTAssertTrue(notice.isMemoryFailure)
         XCTAssertFalse(notice.canUnloadAndRetry)
@@ -107,7 +300,8 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
-            isRemote: false
+            isRemote: false,
+            servingStatus: .models([])
         )
 
         XCTAssertTrue(notice.isMemoryFailure)
@@ -130,7 +324,8 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedRepo: "ddalcu/MiniMax-H3-4bit",
             requestedDirBasename: "MiniMax-H3-4bit",
             loadedModelId: nil,
-            isRemote: false
+            isRemote: false,
+            servingStatus: .models([])
         )
 
         XCTAssertTrue(notice.canUnloadAndRetry)
@@ -159,7 +354,8 @@ final class MediaErrorNoticeTests: XCTestCase {
                 requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
                 requestedDirBasename: "MiniMax-H3-Image-4bit",
                 loadedModelId: candidate.name == "custom-alias" ? "custom-alias" : nil,
-                isRemote: false
+                isRemote: false,
+                servingStatus: .models([])
             )
             XCTAssertTrue(notice.isMemoryFailure)
             XCTAssertFalse(notice.canUnloadAndRetry, "must not treat requested model \(candidate.name) as another model")
@@ -178,7 +374,8 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
-            isRemote: false
+            isRemote: false,
+            servingStatus: .models([])
         )
 
         XCTAssertTrue(notice.isMemoryFailure)
@@ -195,7 +392,8 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
-            isRemote: true
+            isRemote: true,
+            servingStatus: .models([])
         )
 
         XCTAssertTrue(notice.isMemoryFailure)
@@ -212,7 +410,8 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
-            isRemote: false
+            isRemote: false,
+            servingStatus: .models([])
         )
 
         XCTAssertFalse(notice.isMemoryFailure)
@@ -229,7 +428,8 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
-            isRemote: false
+            isRemote: false,
+            servingStatus: .models([])
         )
 
         XCTAssertTrue(notice.canUnloadAndRetry)
@@ -237,7 +437,7 @@ final class MediaErrorNoticeTests: XCTestCase {
         XCTAssertFalse(notice.displayMessage.contains("GB"))
     }
 
-    // MARK: - Serving-model protection
+    // MARK: - Serving-model protection & copy branches
 
     func testServingModelIsSkippedAndExplainedInsteadOfOfferedForUnload() {
         let raw = "HTTP 400 from mlx-serve: the canvas does not fit in memory"
@@ -249,7 +449,7 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
             isRemote: false,
-            servingStatus: .known(busy: true, models: ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
+            servingStatus: .models(["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
         )
 
         XCTAssertTrue(notice.isMemoryFailure)
@@ -257,6 +457,43 @@ final class MediaErrorNoticeTests: XCTestCase {
         XCTAssertTrue(notice.otherModels.isEmpty)
         XCTAssertEqual(notice.busyModels.map(\.id), ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
         XCTAssertTrue(notice.displayMessage.contains("currently serving a request"), notice.displayMessage)
+    }
+
+    func testMultipleBusyModelsProducePluralCopyStandaloneAndMixed() {
+        let raw = "HTTP 400 from mlx-serve: the canvas does not fit in memory"
+        let chatA = makeModel(name: "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit", loaded: true, bytesResident: 39_055_081_177, capabilities: ["chat"])
+        let chatB = makeModel(name: "ddalcu/Gemma-4-26B-4bit", loaded: true, bytesResident: 16_106_127_360, capabilities: ["chat"])
+        let flux = makeModel(name: "FLUX.2-klein-9B-4bit", loaded: true, bytesResident: 6_227_702_579, modality: "image")
+
+        let allBusyOnly = MediaErrorNotice.resolve(
+            message: raw,
+            models: [chatA, chatB],
+            requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
+            requestedDirBasename: "MiniMax-H3-Image-4bit",
+            loadedModelId: nil,
+            isRemote: false,
+            servingStatus: .models([chatA.name, chatB.name])
+        )
+        XCTAssertFalse(allBusyOnly.canUnloadAndRetry)
+        XCTAssertEqual(allBusyOnly.busyModels.map(\.id), [chatA.name, chatB.name])
+        XCTAssertTrue(allBusyOnly.displayMessage.contains("other models ("), allBusyOnly.displayMessage)
+        XCTAssertTrue(allBusyOnly.displayMessage.contains("are currently serving requests. Wait for them to finish"), allBusyOnly.displayMessage)
+
+        let mixed = MediaErrorNotice.resolve(
+            message: raw,
+            models: [chatA, chatB, flux],
+            requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
+            requestedDirBasename: "MiniMax-H3-Image-4bit",
+            loadedModelId: nil,
+            isRemote: false,
+            servingStatus: .models([chatA.name, chatB.name])
+        )
+        XCTAssertTrue(mixed.canUnloadAndRetry)
+        XCTAssertEqual(mixed.otherModelIds, [flux.name])
+        XCTAssertEqual(mixed.busyModels.map(\.id), [chatA.name, chatB.name])
+        XCTAssertTrue(mixed.displayMessage.contains("are currently serving requests and will not be unloaded."), mixed.displayMessage)
+        XCTAssertTrue(mixed.displayMessage.contains(ModelDisplayName.pretty(chatA.name)), mixed.displayMessage)
+        XCTAssertTrue(mixed.displayMessage.contains(ModelDisplayName.pretty(chatB.name)), mixed.displayMessage)
     }
 
     func testMixedServingAndIdleModelsOnlyOffersIdleModelForUnload() {
@@ -270,7 +507,7 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
             isRemote: false,
-            servingStatus: .known(busy: true, models: ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
+            servingStatus: .models(["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
         )
 
         XCTAssertTrue(notice.canUnloadAndRetry)
@@ -278,24 +515,32 @@ final class MediaErrorNoticeTests: XCTestCase {
         XCTAssertEqual(notice.busyModels.map(\.id), ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
         XCTAssertTrue(notice.displayMessage.contains(ModelDisplayName.pretty(flux.name)), notice.displayMessage)
         XCTAssertTrue(notice.displayMessage.contains(ModelDisplayName.pretty(chat.name)), notice.displayMessage)
-        XCTAssertTrue(notice.displayMessage.contains("will not be unloaded"), notice.displayMessage)
+        XCTAssertTrue(notice.displayMessage.contains("is currently serving a request and will not be unloaded."), notice.displayMessage)
     }
 
-    func testLegacyServerBusyWithoutSessionsSkipsChatModel() {
+    func testAllBusyAndLegacyServerBusySkipBothChatAndNonChatModels() {
         let raw = "HTTP 400 from mlx-serve: the canvas does not fit in memory"
         let chat = makeModel(name: "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit", loaded: true, bytesResident: 39_055_081_177, capabilities: ["chat"])
+        let image = makeModel(name: "FLUX.2-klein-9B-4bit", loaded: true, bytesResident: 6_227_702_579, modality: "image", capabilities: ["image"])
+        let embed = makeModel(name: "bge-small-en", loaded: true, bytesResident: 134_217_728, capabilities: ["embeddings"])
+        let video = makeModel(name: "ltx-2.3-q4", loaded: true, bytesResident: 10_000_000_000, modality: "video", capabilities: ["video"])
+
+        let legacySnap = ThroughputSnapshot.parse(["gauges": ["requests_running": 1]], at: 100)
+        XCTAssertEqual(legacySnap.servingStatus, .allBusy)
+
         let notice = MediaErrorNotice.resolve(
             message: raw,
-            models: [chat],
+            models: [chat, image, embed, video],
             requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil,
             isRemote: false,
-            servingStatus: .known(busy: true, models: [])
+            servingStatus: legacySnap.servingStatus
         )
 
         XCTAssertFalse(notice.canUnloadAndRetry)
-        XCTAssertEqual(notice.busyModels.map(\.id), ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
+        XCTAssertTrue(notice.otherModels.isEmpty)
+        XCTAssertEqual(Set(notice.busyModels.map(\.id)), [chat.name, image.name, embed.name, video.name])
     }
 
     func testUnknownServingStatusFailsClosedInResolveAndUnload() async {
@@ -328,111 +573,429 @@ final class MediaErrorNoticeTests: XCTestCase {
         XCTAssertTrue(MediaErrorNotice.unknownServingStatusMessage().contains("Couldn't verify"))
     }
 
-    func testThroughputSnapshotParsesActiveServingModelsAndIgnoresCached() {
-        let json: [String: Any] = [
-            "gauges": ["requests_running": 1, "requests_waiting": 0, "requests_prefilling": 0],
+    func testThroughputSnapshotDerivesConservativeServingStatus() {
+        // Idle server -> .models([])
+        let idle = ThroughputSnapshot.parse([
+            "gauges": ["requests_running": 0, "requests_waiting": 0, "requests_prefilling": 0],
+            "sessions": [["model": "ddalcu/Gemma-4-12B-4bit", "phase": "cached"]],
+        ], at: 100)
+        XCTAssertFalse(idle.busy)
+        XCTAssertEqual(idle.servingStatus, .models([]))
+
+        // Active MLX sessions matching gauges (including 2 concurrent slots on one model) -> .models(...)
+        let matched = ThroughputSnapshot.parse([
+            "gauges": ["requests_running": 3, "requests_waiting": 0, "requests_prefilling": 1],
             "sessions": [
+                ["model": "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit", "phase": "decode"],
                 ["model": "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit", "phase": "decode"],
                 ["model": "ddalcu/Gemma-4-12B-4bit", "phase": "cached"],
                 ["model": "ddalcu/Qwen3.8-27B-4bit", "phase": "prefill"],
             ],
-        ]
-        let snap = ThroughputSnapshot.parse(json, at: 100)
-        XCTAssertTrue(snap.busy)
-        XCTAssertEqual(snap.servingModels, [
+        ], at: 100)
+        XCTAssertTrue(matched.busy)
+        XCTAssertEqual(matched.servingStatus, .models([
             "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit",
             "ddalcu/Qwen3.8-27B-4bit",
-        ])
+        ]))
+
+        // Queued request (requests_waiting > 0) even with active MLX session -> .allBusy
+        let waiting = ThroughputSnapshot.parse([
+            "gauges": ["requests_running": 1, "requests_waiting": 1, "requests_prefilling": 0],
+            "sessions": [["model": "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit", "phase": "decode"]],
+        ], at: 100)
+        XCTAssertEqual(waiting.servingStatus, .allBusy)
+
+        // Running request outside sessions[] (e.g. GGUF/ANE/offloaded) -> .allBusy
+        let unaccountedRunning = ThroughputSnapshot.parse([
+            "gauges": ["requests_running": 2, "requests_waiting": 0, "requests_prefilling": 0],
+            "sessions": [["model": "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit", "phase": "decode"]],
+        ], at: 100)
+        XCTAssertEqual(unaccountedRunning.servingStatus, .allBusy)
+
+        // Prefilling request outside sessions[] (e.g. non-MLX engine prefill alongside MLX decode) -> .allBusy
+        let unaccountedPrefill = ThroughputSnapshot.parse([
+            "gauges": ["requests_running": 1, "requests_waiting": 0, "requests_prefilling": 1],
+            "sessions": [["model": "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit", "phase": "decode"]],
+        ], at: 100)
+        XCTAssertEqual(unaccountedPrefill.servingStatus, .allBusy)
+
+        // Active session with missing/empty model name -> .allBusy
+        let unnamedSession = ThroughputSnapshot.parse([
+            "gauges": ["requests_running": 1, "requests_waiting": 0, "requests_prefilling": 0],
+            "sessions": [["model": "", "phase": "decode"]],
+        ], at: 100)
+        XCTAssertEqual(unnamedSession.servingStatus, .allBusy)
     }
 
-    // MARK: - unloadModels outcomes
+    // MARK: - unloadModels outcomes & TOCTOU protection
 
     func testUnloadModelsCompletesWhenAllIdsSucceed() async {
         var unloaded: [String] = []
-        let outcome = await MediaErrorNotice.unloadModels(["m1", "m2"]) { id in
-            unloaded.append(id)
-        }
+        let outcome = await MediaErrorNotice.unloadModels(
+            ["m1", "m2"],
+            serving: { .models([]) },
+            unload: { id in unloaded.append(id) }
+        )
         XCTAssertEqual(outcome, .completed)
         XCTAssertEqual(unloaded, ["m1", "m2"])
     }
 
-    func testUnloadModelsReportsPartialFailureExplicitly() async {
+    func testUnloadModelsReportsPartialFailureAndEmptyDetailCopy() async {
         var attempted: [String] = []
-        let outcome = await MediaErrorNotice.unloadModels(["m1", "m2", "m3"]) { id in
-            attempted.append(id)
-            if id == "m2" {
-                throw FakeUnloadError(detail: "HTTP 500 from mlx-serve: Model unload failed")
+        let outcome = await MediaErrorNotice.unloadModels(
+            ["m1", "m2", "m3"],
+            serving: { .models([]) },
+            unload: { id in
+                attempted.append(id)
+                if id == "m2" {
+                    throw FakeUnloadError(detail: "HTTP 500 from mlx-serve: Model unload failed")
+                }
             }
-        }
+        )
         XCTAssertEqual(attempted, ["m1", "m2", "m3"])
         XCTAssertEqual(outcome, .failed(failedIds: ["m2"], detail: "HTTP 500 from mlx-serve: Model unload failed"))
-        let msg = MediaErrorNotice.unloadFailureMessage(failedIds: ["m2"], detail: "HTTP 500 from mlx-serve: Model unload failed")
-        XCTAssertTrue(msg.contains(ModelDisplayName.pretty("m2")), msg)
-        XCTAssertTrue(msg.contains("HTTP 500"), msg)
+        let withDetail = MediaErrorNotice.unloadFailureMessage(failedIds: ["m2"], detail: "HTTP 500 from mlx-serve: Model unload failed")
+        XCTAssertTrue(withDetail.contains(ModelDisplayName.pretty("m2")), withDetail)
+        XCTAssertTrue(withDetail.contains("HTTP 500"), withDetail)
+
+        let noDetail = MediaErrorNotice.unloadFailureMessage(failedIds: ["m2"], detail: "   ")
+        XCTAssertTrue(noDetail.contains(ModelDisplayName.pretty("m2")), noDetail)
+        XCTAssertFalse(noDetail.contains(":"), noDetail)
     }
 
     @MainActor
     func testUnloadModelsStopsImmediatelyOnCancellation() async {
         var attempted: [String] = []
-        let outcome = await MediaErrorNotice.unloadModels(["m1", "m2", "m3"]) { id in
-            attempted.append(id)
-            if id == "m1" { throw CancellationError() }
-        }
+        let outcome = await MediaErrorNotice.unloadModels(
+            ["m1", "m2", "m3"],
+            serving: { .models([]) },
+            unload: { id in
+                attempted.append(id)
+                if id == "m1" { throw CancellationError() }
+            }
+        )
         XCTAssertEqual(outcome, .cancelled)
         XCTAssertEqual(attempted, ["m1"])
 
         var attemptedURL: [String] = []
-        let urlOutcome = await MediaErrorNotice.unloadModels(["m1", "m2"]) { id in
-            attemptedURL.append(id)
-            throw URLError(.cancelled)
-        }
+        let urlOutcome = await MediaErrorNotice.unloadModels(
+            ["m1", "m2"],
+            serving: { .models([]) },
+            unload: { id in
+                attemptedURL.append(id)
+                throw URLError(.cancelled)
+            }
+        )
         XCTAssertEqual(urlOutcome, .cancelled)
         XCTAssertEqual(attemptedURL, ["m1"])
 
         let task = Task {
-            await MediaErrorNotice.unloadModels(["m1", "m2"]) { _ in
-                XCTFail("must not unload when task is already cancelled")
-            }
+            await MediaErrorNotice.unloadModels(
+                ["m1", "m2"],
+                serving: { .models([]) },
+                unload: { _ in
+                    XCTFail("must not unload when task is already cancelled")
+                }
+            )
         }
         task.cancel()
         let cancelledOutcome = await task.value
         XCTAssertEqual(cancelledOutcome, .cancelled)
     }
 
-    func testUnloadModelsRefusesUpfrontWhenTargetIsServing() async {
+    func testUnloadModelsRefusesUpfrontAndRechecksPerIterationAndOn409() async {
+        // Upfront busy check refuses before unloading anything.
         var attempted: [String] = []
-        let outcome = await MediaErrorNotice.unloadModels(
+        let upfront = await MediaErrorNotice.unloadModels(
             ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit", "FLUX.2-klein-9B-4bit"],
-            serving: { .known(busy: true, models: ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"]) },
+            serving: { .models(["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"]) },
             unload: { id in attempted.append(id) }
         )
-        XCTAssertEqual(outcome, .skippedBusy(["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"]))
+        XCTAssertEqual(upfront, .skippedBusy(["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"]))
         XCTAssertTrue(attempted.isEmpty)
-        let msg = MediaErrorNotice.busyUnloadMessage(busyIds: ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"])
-        XCTAssertTrue(msg.contains("currently serving a request"), msg)
+        XCTAssertTrue(MediaErrorNotice.busyUnloadMessage(busyIds: ["ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"]).contains("currently serving a request"))
 
-        let legacyOutcome = await MediaErrorNotice.unloadModels(
+        // allBusy refuses every target.
+        let allBusy = await MediaErrorNotice.unloadModels(
             ["m1", "m2"],
-            serving: { .known(busy: true, models: []) },
+            serving: { .allBusy },
             unload: { id in attempted.append(id) }
         )
-        XCTAssertEqual(legacyOutcome, .skippedBusy(["m1", "m2"]))
+        XCTAssertEqual(allBusy, .skippedBusy(["m1", "m2"]))
         XCTAssertTrue(attempted.isEmpty)
-        let pluralMsg = MediaErrorNotice.busyUnloadMessage(busyIds: ["m1", "m2"])
-        XCTAssertTrue(pluralMsg.contains("currently serving requests"), pluralMsg)
+        XCTAssertTrue(MediaErrorNotice.busyUnloadMessage(busyIds: ["m1", "m2"]).contains("currently serving requests"))
+
+        // Per-iteration re-check: m2 becomes busy after m1 finishes unloading.
+        var checks = 0
+        var sequential: [String] = []
+        let recheckOutcome = await MediaErrorNotice.unloadModels(
+            ["m1", "m2"],
+            serving: {
+                checks += 1
+                return checks == 1 ? .models([]) : .models(["m2"])
+            },
+            unload: { id in sequential.append(id) }
+        )
+        XCTAssertEqual(checks, 2)
+        XCTAssertEqual(sequential, ["m1"])
+        XCTAssertEqual(recheckOutcome, .skippedBusy(["m2"]))
+
+        // Server-side 409 Conflict (atomic if_idle guard) maps to .skippedBusy([id]).
+        var conflictAttempted: [String] = []
+        let conflictOutcome = await MediaErrorNotice.unloadModels(
+            ["m1", "m2"],
+            serving: { .models([]) },
+            unload: { id in
+                conflictAttempted.append(id)
+                if id == "m1" {
+                    throw APIError.badStatus(code: 409, detail: "Model is currently serving a request")
+                }
+            }
+        )
+        XCTAssertEqual(conflictAttempted, ["m1"])
+        XCTAssertEqual(conflictOutcome, .skippedBusy(["m1"]))
     }
 
-    // MARK: - Single vs storyboard replay
+    func testUnloadModelBodyIncludesIfIdleOnlyWhenRequested() {
+        let regular = APIClient.unloadModelBody(id: "chat-a")
+        XCTAssertEqual(regular["model"] as? String, "chat-a")
+        XCTAssertNil(regular["if_idle"])
+
+        let guarded = APIClient.unloadModelBody(id: "chat-a", ifIdle: true)
+        XCTAssertEqual(guarded["model"] as? String, "chat-a")
+        XCTAssertEqual(guarded["if_idle"] as? Bool, true)
+    }
+
+    // MARK: - Real HTTP unloadModels, ImageGenService & VideoGenService retry paths
 
     @MainActor
-    func testVideoServiceRecordsAndReplaysSingleVsStoryboardTarget() {
-        let service = VideoGenService()
+    func testUnloadModelsServerSendsIfIdleAndHandles503And409() async throws {
+        let lock = NSLock()
+        var metricsStatus = 200
+        var unloadStatus = 200
+        var unloadBodies: [[String: Any]] = []
+
+        let stub = try StubHTTPServer { req in
+            lock.lock()
+            let mStatus = metricsStatus
+            let uStatus = unloadStatus
+            lock.unlock()
+            switch req.path {
+            case "/metrics.json":
+                if mStatus != 200 { return .text(mStatus, "metrics disabled") }
+                return .json(["gauges": ["requests_running": 0, "requests_waiting": 0, "requests_prefilling": 0], "sessions": []])
+            case "/v1/unload-model":
+                if let body = req.jsonBody {
+                    lock.lock()
+                    unloadBodies.append(body)
+                    lock.unlock()
+                }
+                if uStatus == 409 {
+                    return .json(409, ["error": ["type": "model_busy", "message": "Model is currently serving a request"]])
+                }
+                return .json(["model": ["id": "chat-a", "loaded": false]])
+            case "/v1/models":
+                return .json(["data": []])
+            default:
+                return .json([:])
+            }
+        }
+        defer { stub.stop() }
+
         let server = ServerManager()
-        var model = VideoModelPreset.all.first!
-        model.repo = "test-org/nonexistent-video-model"
-        let req = VideoGenRequest(
+        server.status = .running
+        server.port = stub.port
+
+        let ok = await MediaErrorNotice.unloadModels(["chat-a"], server: server)
+        XCTAssertEqual(ok, .completed)
+        XCTAssertEqual(unloadBodies.count, 1)
+        XCTAssertEqual(unloadBodies.first?["model"] as? String, "chat-a")
+        XCTAssertEqual(unloadBodies.first?["if_idle"] as? Bool, true)
+
+        // Metrics unavailable -> fail closed, no unload request sent.
+        lock.withLock {
+            metricsStatus = 503
+            unloadBodies.removeAll()
+        }
+        let unknown = await MediaErrorNotice.unloadModels(["chat-a"], server: server)
+        XCTAssertEqual(unknown, .servingStatusUnknown)
+        XCTAssertTrue(unloadBodies.isEmpty)
+
+        // Server returns 409 -> .skippedBusy(["chat-a"]).
+        lock.withLock {
+            metricsStatus = 200
+            unloadStatus = 409
+            unloadBodies.removeAll()
+        }
+        let busy = await MediaErrorNotice.unloadModels(["chat-a"], server: server)
+        XCTAssertEqual(busy, .skippedBusy(["chat-a"]))
+        XCTAssertEqual(unloadBodies.count, 1)
+    }
+
+    @MainActor
+    func testImageServiceRealUnloadOtherModelsAndRetryReplaysOriginalRequest() async throws {
+        let lock = NSLock()
+        var imageRequests: [[String: Any]] = []
+        var unloadBodies: [[String: Any]] = []
+
+        let stub = try StubHTTPServer { req in
+            switch req.path {
+            case "/v1/load-model":
+                return .json(["model": ["id": "stub-image-model", "loaded": true, "meta": ["architecture": "flux"]]])
+            case "/v1/models":
+                return .json(["data": [
+                    ["id": "chat-a", "loaded": true, "bytes_resident": 17_000_000_000, "capabilities": ["chat"], "meta": [:]],
+                ]])
+            case "/metrics.json":
+                return .json(["gauges": ["requests_running": 0, "requests_waiting": 0, "requests_prefilling": 0], "sessions": []])
+            case "/v1/unload-model":
+                if let body = req.jsonBody {
+                    lock.lock()
+                    unloadBodies.append(body)
+                    lock.unlock()
+                }
+                return .json(["model": ["id": "chat-a", "loaded": false]])
+            case "/v1/images/generations":
+                var callNum = 0
+                if let body = req.jsonBody {
+                    lock.lock()
+                    imageRequests.append(body)
+                    callNum = imageRequests.count
+                    lock.unlock()
+                }
+                if callNum == 1 {
+                    return .text(400, "a 1024x1024 canvas needs ~19.1 GB but 13.5 GB is available")
+                }
+                return .text(400, "retry-reached-sentinel")
+            default:
+                return .json([:])
+            }
+        }
+        defer { stub.stop() }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("img-retry-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let server = ServerManager()
+        server.status = .running
+        server.port = stub.port
+        server.resolveModelDir = { _ in "/tmp/stub-image-model" }
+
+        let service = ImageGenService()
+        service.outputPathMaker = { _ in tmpDir.appendingPathComponent("out.png").path }
+
+        // No-op when idle.
+        service.unloadOtherModelsAndRetry(server: server)
+        XCTAssertEqual(service.phase, .idle)
+        XCTAssertTrue(unloadBodies.isEmpty)
+
+        var model = ImageModelPreset.all.first!
+        model.repo = "test-org/stub-image-model"
+        let req = ImageGenRequest(
             model: model,
-            prompt: "",
+            prompt: "a red lighthouse",
+            seed: 7,
+            width: 1024,
+            height: 1024,
+            steps: 6,
+            keepResident: true
+        )
+
+        service.generate(req, server: server)
+        let firstFailed = await waitUntil {
+            if case .failed = service.phase { return true }
+            return false
+        }
+        XCTAssertTrue(firstFailed)
+        guard case .failed(let notice) = service.phase else { return XCTFail("expected .failed") }
+        XCTAssertTrue(notice.canUnloadAndRetry)
+        XCTAssertEqual(notice.otherModelIds, ["chat-a"])
+
+        // Real retry: unloads chat-a with if_idle=true, then replays /v1/images/generations with same prompt & seed.
+        service.unloadOtherModelsAndRetry(server: server)
+        let retrySettled = await waitUntil {
+            if case .failed(let n) = service.phase, n.rawMessage.contains("retry-reached-sentinel") { return true }
+            return false
+        }
+        XCTAssertTrue(retrySettled)
+        XCTAssertEqual(unloadBodies.count, 1)
+        XCTAssertEqual(unloadBodies.first?["model"] as? String, "chat-a")
+        XCTAssertEqual(unloadBodies.first?["if_idle"] as? Bool, true)
+        XCTAssertEqual(imageRequests.count, 2)
+        XCTAssertEqual(imageRequests[1]["prompt"] as? String, "a red lighthouse")
+        XCTAssertEqual(imageRequests[1]["seed"] as? Int, 7)
+
+        // Non-retryable failure is a no-op.
+        let prevUnloads = unloadBodies.count
+        service.unloadOtherModelsAndRetry(server: server)
+        XCTAssertEqual(unloadBodies.count, prevUnloads)
+    }
+
+    @MainActor
+    func testVideoServiceRealRetrySingleAndStoryboardAndInvalidCallDoesNotClobberLastTarget() async throws {
+        let lock = NSLock()
+        var videoRequests: [[String: Any]] = []
+        var unloadBodies: [[String: Any]] = []
+        var delayFirstCall = false
+
+        let stub = try StubHTTPServer { req in
+            switch req.path {
+            case "/v1/load-model":
+                return .json(["model": ["id": "stub-video-model", "loaded": true, "meta": ["architecture": "ltx"]]])
+            case "/v1/models":
+                return .json(["data": [
+                    ["id": "chat-a", "loaded": true, "bytes_resident": 17_000_000_000, "capabilities": ["chat"], "meta": [:]],
+                ]])
+            case "/metrics.json":
+                return .json(["gauges": ["requests_running": 0, "requests_waiting": 0, "requests_prefilling": 0], "sessions": []])
+            case "/v1/unload-model":
+                if let body = req.jsonBody {
+                    lock.lock()
+                    unloadBodies.append(body)
+                    lock.unlock()
+                }
+                return .json(["model": ["id": "chat-a", "loaded": false]])
+            case "/v1/video/generations":
+                var callNum = 0
+                var shouldDelay = false
+                if let body = req.jsonBody {
+                    lock.lock()
+                    videoRequests.append(body)
+                    callNum = videoRequests.count
+                    shouldDelay = delayFirstCall && callNum == 1
+                    lock.unlock()
+                }
+                if shouldDelay {
+                    Thread.sleep(forTimeInterval: 0.15)
+                }
+                if callNum == 1 {
+                    return .text(400, "1280x720 x 124 frames needs ~25.0 GB but 12.5 GB is available")
+                }
+                return .text(400, "video-retry-reached")
+            default:
+                return .json([:])
+            }
+        }
+        defer { stub.stop() }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("vid-retry-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let server = ServerManager()
+        server.status = .running
+        server.port = stub.port
+        server.resolveModelDir = { _ in "/tmp/stub-video-model" }
+
+        let service = VideoGenService()
+        service.outputPathMaker = { _ in tmpDir.appendingPathComponent("out-\(UUID().uuidString).mp4").path }
+
+        var model = VideoModelPreset.all.first!
+        model.repo = "test-org/stub-video-model"
+        let validReq = VideoGenRequest(
+            model: model,
+            prompt: "waves crashing on rocks",
             seed: 42,
             width: 768,
             height: 512,
@@ -442,86 +1005,165 @@ final class MediaErrorNoticeTests: XCTestCase {
             steps: 8,
             cfgScale: 3.0,
             stgScale: 1.0,
-            keepResident: false
+            keepResident: true
         )
-        let retryable = MediaErrorNotice(
-            rawMessage: "out of memory",
-            isMemoryFailure: true,
-            otherModels: [.init(id: "chat-a", displayName: "Chat A", bytesResident: 1_000_000_000)],
-            busyModels: []
-        )
+        var emptyReq = validReq
+        emptyReq.prompt = ""
 
-        // Single run records `.single`.
-        service.generate(req, server: server)
-        guard let singlePlan = VideoGenService.retryAction(phase: .failed(retryable), lastTarget: service.lastTarget) else {
-            return XCTFail("expected single retry plan")
+        // Single run: invalid call while in-flight must NOT clobber lastTarget.
+        lock.withLock { delayFirstCall = true }
+        service.generate(validReq, server: server)
+        service.generate(emptyReq, server: server)
+
+        let singleOOM = await waitUntil {
+            if case .failed(let n) = service.phase, n.canUnloadAndRetry { return true }
+            return false
         }
-        XCTAssertEqual(singlePlan.unloadIds, ["chat-a"])
-        if case .single(let r) = singlePlan.target {
-            XCTAssertEqual(r.seed, 42)
-            XCTAssertEqual(r.width, 768)
-        } else {
-            XCTFail("expected .single target")
+        XCTAssertTrue(singleOOM)
+        service.unloadOtherModelsAndRetry(server: server)
+        let singleRetried = await waitUntil {
+            if case .failed(let n) = service.phase, n.rawMessage.contains("video-retry-reached") { return true }
+            return false
+        }
+        XCTAssertTrue(singleRetried)
+        XCTAssertEqual(unloadBodies.count, 1)
+        XCTAssertEqual(unloadBodies.first?["if_idle"] as? Bool, true)
+        XCTAssertEqual(videoRequests.count, 2)
+        XCTAssertEqual(videoRequests[1]["prompt"] as? String, "waves crashing on rocks")
+        XCTAssertEqual(videoRequests[1]["seed"] as? Int, 42)
+
+        // Storyboard run: invalid storyboard call while in-flight must NOT clobber lastTarget, and retry replays storyboard.
+        lock.withLock {
+            videoRequests.removeAll()
+            unloadBodies.removeAll()
+            delayFirstCall = true
         }
 
-        // Storyboard run records `.storyboard` with shots and peers intact.
         let shots: [(prompt: String, frames: Int, endFrame: String?, machine: String?)] = [
-            ("Shot one", 25, nil, nil),
-            ("Shot two", 33, "/tmp/join.png", "studio"),
+            ("Shot one sunrise", 25, nil, nil),
+            ("Shot two sunset", 33, nil, nil),
         ]
-        let peers = [RenderDevice(modelId: "h3@studio", peer: "studio")]
-        service.generateStoryboard(req, shots: shots, peers: peers, server: server)
-        guard let boardPlan = VideoGenService.retryAction(phase: .failed(retryable), lastTarget: service.lastTarget) else {
-            return XCTFail("expected storyboard retry plan")
-        }
-        XCTAssertEqual(boardPlan.unloadIds, ["chat-a"])
-        if case .storyboard(let base, let savedShots, let savedPeers) = boardPlan.target {
-            XCTAssertEqual(base.seed, 42)
-            XCTAssertEqual(savedShots.count, 2)
-            XCTAssertEqual(savedShots[1].prompt, "Shot two")
-            XCTAssertEqual(savedShots[1].frames, 33)
-            XCTAssertEqual(savedShots[1].endFrame, "/tmp/join.png")
-            XCTAssertEqual(savedPeers.map(\.modelId), ["h3@studio"])
-        } else {
-            XCTFail("expected .storyboard target")
-        }
+        service.generateStoryboard(validReq, shots: shots, peers: [], server: server)
+        service.generateStoryboard(validReq, shots: [("", 25, nil, nil)], peers: [], server: server)
 
-        // Non-retryable failure and non-failed phases return nil.
-        XCTAssertNil(VideoGenService.retryAction(phase: .failed(.plain("out of memory")), lastTarget: service.lastTarget))
-        XCTAssertNil(VideoGenService.retryAction(phase: .idle, lastTarget: service.lastTarget))
-        XCTAssertNil(VideoGenService.retryAction(phase: .failed(retryable), lastTarget: nil))
+        let boardOOM = await waitUntil {
+            if case .failed(let n) = service.phase, n.canUnloadAndRetry { return true }
+            return false
+        }
+        XCTAssertTrue(boardOOM)
+        service.unloadOtherModelsAndRetry(server: server)
+        let boardRetried = await waitUntil {
+            if case .failed(let n) = service.phase, n.rawMessage.contains("video-retry-reached") { return true }
+            return false
+        }
+        XCTAssertTrue(boardRetried)
+        XCTAssertEqual(unloadBodies.count, 1)
+        XCTAssertEqual(videoRequests.count, 2)
+        XCTAssertEqual(videoRequests[1]["prompt"] as? String, "Shot one sunrise")
     }
 
     @MainActor
-    func testImageServiceRecordsAndReplaysLastRequest() {
-        let service = ImageGenService()
-        let server = ServerManager()
-        var model = ImageModelPreset.all.first!
-        model.repo = "test-org/nonexistent-image-model"
-        let req = ImageGenRequest(
-            model: model,
-            prompt: "",
-            seed: 7,
-            width: 1024,
-            height: 1024,
-            steps: 6,
-            keepResident: false
-        )
-        let retryable = MediaErrorNotice(
-            rawMessage: "out of memory",
-            isMemoryFailure: true,
-            otherModels: [.init(id: "chat-a", displayName: "Chat A", bytesResident: 1_000_000_000)],
-            busyModels: []
-        )
+    func testRenderAcrossTracksWhichDeviceProducedTheFinalOOM() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("render-across-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let joinPNG = tmpDir.appendingPathComponent("join.png")
+        try writeTinyPNG(to: joinPNG)
 
-        service.generate(req, server: server)
-        guard let plan = ImageGenService.retryAction(phase: .failed(retryable), lastRequest: service.lastRequest) else {
-            return XCTFail("expected image retry plan")
+        let lock = NSLock()
+        var remoteFailsWithOOM = true
+
+        let stub = try StubHTTPServer { req in
+            switch req.path {
+            case "/v1/load-model":
+                return .json(["model": ["id": "local-h3", "loaded": true, "meta": ["architecture": "minimax_h3"]]])
+            case "/v1/models":
+                return .json(["data": [
+                    ["id": "chat-a", "loaded": true, "bytes_resident": 17_000_000_000, "capabilities": ["chat"], "meta": [:]],
+                ]])
+            case "/metrics.json":
+                return .json(["gauges": ["requests_running": 0, "requests_waiting": 0, "requests_prefilling": 0], "sessions": []])
+            case "/v1/video/generations":
+                let model = req.jsonBody?["model"] as? String ?? ""
+                lock.lock()
+                let remoteOOM = remoteFailsWithOOM
+                lock.unlock()
+                let isRemoteCall = model == "h3@studio"
+                if remoteOOM {
+                    // Local device 0 drops out immediately on a non-memory error; remote peer then OOMs.
+                    if !isRemoteCall {
+                        return .text(500, "local transient decode error")
+                    }
+                    Thread.sleep(forTimeInterval: 0.08)
+                    return .text(400, "1280x720 x 124 frames needs ~25.0 GB but 12.5 GB is available")
+                } else {
+                    // Remote peer drops out immediately on a non-memory error; local device 0 then OOMs.
+                    if isRemoteCall {
+                        return .text(500, "remote peer disconnected")
+                    }
+                    Thread.sleep(forTimeInterval: 0.08)
+                    return .text(400, "1280x720 x 124 frames needs ~25.0 GB but 12.5 GB is available")
+                }
+            default:
+                return .json([:])
+            }
         }
-        XCTAssertEqual(plan.request.seed, 7)
-        XCTAssertEqual(plan.unloadIds, ["chat-a"])
-        XCTAssertNil(ImageGenService.retryAction(phase: .failed(.plain("out of memory")), lastRequest: service.lastRequest))
-        XCTAssertNil(ImageGenService.retryAction(phase: .idle, lastRequest: service.lastRequest))
+        defer { stub.stop() }
+
+        let server = ServerManager()
+        server.status = .running
+        server.port = stub.port
+        server.resolveModelDir = { _ in "/tmp/local-h3" }
+
+        let service = VideoGenService()
+        service.outputPathMaker = { _ in tmpDir.appendingPathComponent("clip-\(UUID().uuidString).mp4").path }
+
+        var model = VideoModelPreset.all.first!
+        model.repo = "test-org/local-h3"
+        let base = VideoGenRequest(
+            model: model,
+            prompt: "storyboard",
+            seed: 1,
+            width: 768,
+            height: 512,
+            numFrames: 25,
+            fps: 24,
+            mode: .oneStage,
+            steps: 8,
+            cfgScale: 3.0,
+            stgScale: 1.0,
+            keepResident: true
+        )
+        let shots: [(prompt: String, frames: Int, endFrame: String?, machine: String?)] = [
+            ("Shot 1", 25, joinPNG.path, nil),
+            ("Shot 2", 25, nil, nil),
+        ]
+        let peers = [RenderDevice(modelId: "h3@studio", peer: "studio")]
+
+        // Case 1: local fails first (non-memory), remote fails last (OOM) -> must NOT offer local unload.
+        service.generateStoryboard(base, shots: shots, peers: peers, server: server)
+        let case1Done = await waitUntil {
+            if case .failed = service.phase { return true }
+            return false
+        }
+        XCTAssertTrue(case1Done)
+        guard case .failed(let remoteNotice) = service.phase else { return XCTFail("expected .failed") }
+        XCTAssertTrue(remoteNotice.isMemoryFailure)
+        XCTAssertFalse(remoteNotice.canUnloadAndRetry, "remote peer OOM must not offer local model unload")
+        XCTAssertTrue(remoteNotice.otherModels.isEmpty)
+
+        // Case 2: remote fails first (non-memory), local fails last (OOM) -> SHOULD offer local unload.
+        lock.withLock { remoteFailsWithOOM = false }
+        service.generateStoryboard(base, shots: shots, peers: peers, server: server)
+        let case2Done = await waitUntil {
+            if case .failed = service.phase { return true }
+            return false
+        }
+        XCTAssertTrue(case2Done)
+        guard case .failed(let localNotice) = service.phase else { return XCTFail("expected .failed") }
+        XCTAssertTrue(localNotice.isMemoryFailure)
+        XCTAssertTrue(localNotice.canUnloadAndRetry, "local OOM after remote dropout should offer local unload")
+        XCTAssertEqual(localNotice.otherModelIds, ["chat-a"])
     }
 
     // MARK: - Localization

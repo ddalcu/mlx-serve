@@ -46,6 +46,11 @@ final class VideoGenService: ObservableObject {
         case storyboard(VideoGenRequest, [(prompt: String, frames: Int, endFrame: String?, machine: String?)], [RenderDevice])
     }
 
+    private struct RenderAcrossFailure: Error {
+        let underlying: Error
+        let isRemote: Bool
+    }
+
     private var task: Task<Void, Never>?
     private let api = APIClient()
     /// Monotonic generation id. Phase writes from a superseded task are
@@ -53,6 +58,8 @@ final class VideoGenService: ObservableObject {
     /// (setting .failed/.idle) against the new run's .running.
     private var generationSeq = 0
     private(set) var lastTarget: RetryTarget?
+    /// Test seam so unit tests write outputs into a temp folder instead of `~/.mlx-serve/generations`.
+    var outputPathMaker: (String) -> String = VideoGenService.makeOutputPath(prompt:)
 
     private func setPhase(_ p: Phase, for gen: Int) {
         guard gen == generationSeq else { return }
@@ -89,12 +96,11 @@ final class VideoGenService: ObservableObject {
     /// needed), load the LTX model on demand, stream `/v1/video/generations`,
     /// mux the returned frames to mp4, then unload unless "Keep loaded" is set.
     func generate(_ request: VideoGenRequest, server: ServerManager, unloadFirst: [String] = []) {
-        lastTarget = .single(request)
         guard !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             phase = .failed(.plain("Prompt is empty."))
             return
         }
-        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil else {
+        guard request.lanModelId != nil || server.resolveModelDir(request.model.repo) != nil else {
             phase = .failed(.plain("Model \(request.model.repo) is not downloaded. Download it first."))
             return
         }
@@ -102,6 +108,7 @@ final class VideoGenService: ObservableObject {
         task?.cancel()
         generationSeq += 1
         let gen = generationSeq
+        lastTarget = .single(request)
         livePreview = nil
         startedAt = Date()
         let initialMessage = unloadFirst.isEmpty
@@ -110,7 +117,7 @@ final class VideoGenService: ObservableObject {
         phase = .running(step: 0, total: 3, message: initialMessage)
         log = []
 
-        let outputPath = Self.makeOutputPath(prompt: request.prompt)
+        let outputPath = outputPathMaker(request.prompt)
         let prompt = request.prompt
         let fps = request.fps
         let steps = request.steps
@@ -339,12 +346,11 @@ final class VideoGenService: ObservableObject {
     /// join, shots render on them and this Mac at once (`renderAcross`).
     func generateStoryboard(_ base: VideoGenRequest, shots: [(prompt: String, frames: Int, endFrame: String?, machine: String?)],
                             peers: [RenderDevice] = [], server: ServerManager, unloadFirst: [String] = []) {
-        lastTarget = .storyboard(base, shots, peers)
         guard !shots.isEmpty, shots.allSatisfy({ !$0.prompt.isBlank }) else {
             phase = .failed(.plain(L10n.text("Every shot needs a prompt.")))
             return
         }
-        guard base.lanModelId != nil || ServerManager.resolveModelDir(repo: base.model.repo) != nil else {
+        guard base.lanModelId != nil || server.resolveModelDir(base.model.repo) != nil else {
             phase = .failed(.plain("Model \(base.model.repo) is not downloaded. Download it first."))
             return
         }
@@ -352,6 +358,7 @@ final class VideoGenService: ObservableObject {
         task?.cancel()
         generationSeq += 1
         let gen = generationSeq
+        lastTarget = .storyboard(base, shots, peers)
         livePreview = nil
         startedAt = Date()
         let initialMessage = unloadFirst.isEmpty
@@ -360,7 +367,7 @@ final class VideoGenService: ObservableObject {
         phase = .running(step: 0, total: 3, message: initialMessage)
         log = []
 
-        let outputPath = Self.makeOutputPath(prompt: base.prompt.isBlank ? shots[0].prompt : base.prompt)
+        let outputPath = outputPathMaker(base.prompt.isBlank ? shots[0].prompt : base.prompt)
         let shotsDir = URL(fileURLWithPath: (outputPath as NSString).deletingPathExtension + "-shots")
         let keep = base.keepResident
 
@@ -406,7 +413,7 @@ final class VideoGenService: ObservableObject {
                 if !peers.isEmpty, StoryboardCluster.joinsAnchored(endFrames) {
                     shotIndex = nil
                     let pins = shots.map { StoryboardCluster.pin($0.machine, in: devices) }
-                    failedOnRemote = base.lanModelId != nil || pins.allSatisfy { ($0 ?? 0) != 0 }
+                    failedOnRemote = base.lanModelId != nil
                     let requests = shots.indices.map { i in
                         Storyboard.shotRequest(base: base, prompt: shots[i].prompt, frames: shots[i].frames,
                                                index: i, count: shots.count,
@@ -445,14 +452,21 @@ final class VideoGenService: ObservableObject {
                 setPhase(.completed(path: outputPath), for: gen)
                 insertRecent(outputPath)
             } catch {
-                if Task.isCancelled || Self.isCancellation(error) {
+                let underlying: Error
+                if let across = error as? RenderAcrossFailure {
+                    underlying = across.underlying
+                    failedOnRemote = base.lanModelId != nil || across.isRemote
+                } else {
+                    underlying = error
+                }
+                if Task.isCancelled || Self.isCancellation(underlying) {
                     setPhase(.cancelled, for: gen)
                     return
                 }
                 await releaseIfNeeded()
                 let message = shotIndex.map {
-                    L10n.format("Shot %lld of %lld: %@", Int64($0 + 1), Int64(shots.count), error.localizedDescription)
-                } ?? error.localizedDescription
+                    L10n.format("Shot %lld of %lld: %@", Int64($0 + 1), Int64(shots.count), underlying.localizedDescription)
+                } ?? underlying.localizedDescription
                 let notice = await MediaErrorNotice.resolveLive(
                     message: message, server: server, requestedRepo: base.model.repo,
                     loadedModelId: loadedId, isRemote: failedOnRemote)
@@ -482,23 +496,15 @@ final class VideoGenService: ObservableObject {
         }
     }
 
-    nonisolated static func retryAction(
-        phase: Phase,
-        lastTarget: RetryTarget?
-    ) -> (target: RetryTarget, unloadIds: [String])? {
+    func unloadOtherModelsAndRetry(server: ServerManager) {
         guard case .failed(let notice) = phase,
               notice.canUnloadAndRetry,
-              let target = lastTarget else { return nil }
-        return (target, notice.otherModelIds)
-    }
-
-    func unloadOtherModelsAndRetry(server: ServerManager) {
-        guard let (target, ids) = Self.retryAction(phase: phase, lastTarget: lastTarget) else { return }
+              let target = lastTarget else { return }
         switch target {
         case .single(let request):
-            generate(request, server: server, unloadFirst: ids)
+            generate(request, server: server, unloadFirst: notice.otherModelIds)
         case .storyboard(let base, let shots, let peers):
-            generateStoryboard(base, shots: shots, peers: peers, server: server, unloadFirst: ids)
+            generateStoryboard(base, shots: shots, peers: peers, server: server, unloadFirst: notice.otherModelIds)
         }
     }
 
@@ -516,7 +522,7 @@ final class VideoGenService: ObservableObject {
         var urls = [URL?](repeating: nil, count: requests.count)
         var lanes: [Int: (shot: Int, step: Int, total: Int)] = [:]
         var rendering: [Int: Task<(mp4: URL, last: URL), Error>] = [:]
-        var lastError: Error?
+        var lastFailure: (error: Error, isRemote: Bool)?
         let t0 = ProcessInfo.processInfo.systemUptime
         func report() {
             let done = urls.compactMap { $0 }.count
@@ -586,7 +592,7 @@ final class VideoGenService: ObservableObject {
                         continue
                     }
                     if Self.isCancellation(error) { throw error }
-                    lastError = error
+                    lastFailure = (error, devices[d].peer != nil)
                     dispatcher.failed(d, shot: s)
                     lanes[d] = nil
                     log.append(L10n.format("%@ left the run: %@", StoryboardCluster.name(devices[d]),
@@ -600,7 +606,10 @@ final class VideoGenService: ObservableObject {
             try await group.waitForAll()
         }
         guard urls.allSatisfy({ $0 != nil }) else {
-            throw lastError ?? MediaGenError.server(L10n.text("Some shots did not render."))
+            if let failure = lastFailure {
+                throw RenderAcrossFailure(underlying: failure.error, isRemote: failure.isRemote)
+            }
+            throw MediaGenError.server(L10n.text("Some shots did not render."))
         }
         return urls.compactMap { $0 }
     }

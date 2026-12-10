@@ -13,10 +13,14 @@ struct MediaErrorNotice: Equatable {
         let bytesResident: UInt64
     }
 
-    /// Live serving state from `/metrics.json`; `.unknown` fails closed so we
-    /// never unload a model that might be serving when metrics are unavailable.
+    /// Live serving state from `/metrics.json`; `.allBusy` and `.unknown` both
+    /// fail closed so we never unload a model that might be serving.
     enum ServingStatus: Equatable {
-        case known(busy: Bool, models: Set<String>)
+        /// Every active request is accounted for by these model ids (empty = idle).
+        case models(Set<String>)
+        /// Active or queued work exists that `sessions[]` does not exhaustively attribute.
+        case allBusy
+        /// `/metrics.json` could not be read; fail closed without guessing.
         case unknown
     }
 
@@ -75,10 +79,19 @@ struct MediaErrorNotice: Equatable {
         requestedRepo: String,
         requestedDirBasename: String?,
         loadedModelId: String?,
-        servingStatus: ServingStatus = .known(busy: false, models: [])
+        servingStatus: ServingStatus
     ) -> (idle: [LoadedModel], busy: [LoadedModel]) {
-        guard case .known(let serverBusy, let servingModels) = servingStatus else {
+        let allBusy: Bool
+        let servingModels: Set<String>
+        switch servingStatus {
+        case .unknown:
             return ([], [])
+        case .allBusy:
+            allBusy = true
+            servingModels = []
+        case .models(let active):
+            allBusy = false
+            servingModels = active
         }
         var idle: [LoadedModel] = []
         var busy: [LoadedModel] = []
@@ -91,10 +104,7 @@ struct MediaErrorNotice: Equatable {
                 displayName: ModelDisplayName.pretty(m.name),
                 bytesResident: m.bytesResident
             )
-            // Servers with `/metrics.json` `sessions` name each serving model; older servers only report `busy`.
-            let isServing = servingModels.contains(m.name)
-                || (serverBusy && servingModels.isEmpty)
-            if isServing {
+            if allBusy || servingModels.contains(m.name) {
                 busy.append(entry)
             } else {
                 idle.append(entry)
@@ -118,7 +128,7 @@ struct MediaErrorNotice: Equatable {
         requestedDirBasename: String?,
         loadedModelId: String?,
         isRemote: Bool,
-        servingStatus: ServingStatus = .known(busy: false, models: [])
+        servingStatus: ServingStatus
     ) -> MediaErrorNotice {
         let memory = isMemoryFailure(message)
         guard !isRemote, memory else {
@@ -167,8 +177,8 @@ struct MediaErrorNotice: Equatable {
         }
         let live = (try? await server.api.fetchAllModels(port: server.port)) ?? []
         let throughput = try? await server.api.fetchThroughput(port: server.port)
-        let status: ServingStatus = throughput.map { .known(busy: $0.busy, models: $0.servingModels) } ?? .unknown
-        let dirBase = ServerManager.resolveModelDir(repo: requestedRepo)
+        let status: ServingStatus = throughput?.servingStatus ?? .unknown
+        let dirBase = server.resolveModelDir(requestedRepo)
             .map { URL(fileURLWithPath: $0).lastPathComponent }
         return resolve(
             message: message,
@@ -181,38 +191,37 @@ struct MediaErrorNotice: Equatable {
         )
     }
 
-    /// Unload each model id in order, failing closed if serving status is unknown
-    /// or any target is actively serving, and reporting every id that failed.
+    /// Unload each model id in order, re-checking live serving status before
+    /// every unload and failing closed if status is unknown, any remaining
+    /// target is serving, or the server rejects an idle-only unload (409).
     static func unloadModels(
         _ ids: [String],
-        serving: () async -> ServingStatus = { .known(busy: false, models: []) },
+        serving: () async -> ServingStatus,
         unload: (String) async throws -> Void
     ) async -> UnloadOutcome {
         if Task.isCancelled { return .cancelled }
-        let status = await serving()
-        if Task.isCancelled { return .cancelled }
-
-        let busyIds: [String]
-        switch status {
-        case .unknown:
-            return .servingStatusUnknown
-        case .known(let busy, let models):
-            if !models.isEmpty {
-                busyIds = ids.filter { models.contains($0) }
-            } else if busy {
-                busyIds = ids
-            } else {
-                busyIds = []
-            }
-        }
-        if !busyIds.isEmpty {
-            return .skippedBusy(busyIds)
-        }
 
         var failedIds: [String] = []
         var firstDetail: String? = nil
-        for id in ids {
+        for index in ids.indices {
             if Task.isCancelled { return .cancelled }
+            let status = await serving()
+            if Task.isCancelled { return .cancelled }
+
+            let remaining = Array(ids[index...])
+            switch status {
+            case .unknown:
+                return .servingStatusUnknown
+            case .allBusy:
+                return .skippedBusy(remaining)
+            case .models(let active):
+                let busyIds = remaining.filter { active.contains($0) }
+                if !busyIds.isEmpty {
+                    return .skippedBusy(busyIds)
+                }
+            }
+
+            let id = ids[index]
             do {
                 try await unload(id)
             } catch is CancellationError {
@@ -220,6 +229,9 @@ struct MediaErrorNotice: Equatable {
             } catch let urlError as URLError where urlError.code == .cancelled {
                 return .cancelled
             } catch {
+                if case APIError.badStatus(code: 409, detail: _) = error {
+                    return .skippedBusy([id])
+                }
                 failedIds.append(id)
                 if firstDetail == nil { firstDetail = error.localizedDescription }
             }
@@ -237,10 +249,10 @@ struct MediaErrorNotice: Equatable {
             ids,
             serving: {
                 let live = try? await server.api.fetchThroughput(port: server.port)
-                return live.map { .known(busy: $0.busy, models: $0.servingModels) } ?? .unknown
+                return live?.servingStatus ?? .unknown
             },
             unload: { id in
-                try await server.unloadModel(id: id)
+                try await server.unloadModel(id: id, ifIdle: true)
             }
         )
     }

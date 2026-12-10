@@ -899,7 +899,9 @@ fn idleEvictLoop(ctx: IdleEvictCtx) void {
             // request arriving since the pick cancels the eviction instead of
             // pinning the model in `.evicting` behind a live stream.
             sch.unloadModelIfIdle(entry.id, ctx.window_ms) catch |err| {
-                log.warn("[registry] idle eviction failed for {s}: {t}\n", .{ entry.id, err });
+                if (err != error.ModelBusy) {
+                    log.warn("[registry] idle eviction failed for {s}: {t}\n", .{ entry.id, err });
+                }
             };
         }
     }

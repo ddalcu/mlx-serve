@@ -378,13 +378,20 @@ class APIClient {
         return LoadProgress.parse(data)
     }
 
-    func unloadModel(port: UInt16, id: String) async throws {
+    static func unloadModelBody(id: String, ifIdle: Bool = false) -> [String: Any] {
+        var body: [String: Any] = ["model": id]
+        if ifIdle { body["if_idle"] = true }
+        return body
+    }
+
+    func unloadModel(port: UInt16, id: String, ifIdle: Bool = false) async throws {
         let url = serverURL(port: port, path: "/v1/unload-model")
         var request = APIClient.request(url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 120
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": id], options: [.withoutEscapingSlashes])
+        let body = Self.unloadModelBody(id: id, ifIdle: ifIdle)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1

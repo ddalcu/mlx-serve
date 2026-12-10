@@ -27,6 +27,8 @@ final class ImageGenService: ObservableObject {
     private let api = APIClient()
     private var generationSeq = 0
     private(set) var lastRequest: ImageGenRequest?
+    /// Test seam so unit tests write outputs into a temp folder instead of `~/.mlx-serve/generations`.
+    var outputPathMaker: (String) -> String = ImageGenService.makeOutputPath(prompt:)
 
     private func setPhase(_ p: Phase, for gen: Int) {
         guard gen == generationSeq else { return }
@@ -60,7 +62,6 @@ final class ImageGenService: ObservableObject {
         generationSeq += 1
         let gen = generationSeq
         livePreview = nil
-        lastRequest = request
 
         guard !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             setPhase(.failed(.plain("Prompt is empty.")), for: gen)
@@ -68,18 +69,19 @@ final class ImageGenService: ObservableObject {
         }
         // Network (LAN) models skip the local-download requirement — the
         // hosting Mac has the weights.
-        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil else {
+        guard request.lanModelId != nil || server.resolveModelDir(request.model.repo) != nil else {
             setPhase(.failed(.plain("Model \(request.model.repo) is not downloaded. Download it first.")), for: gen)
             return
         }
 
+        lastRequest = request
         let initialMessage = unloadFirst.isEmpty
             ? L10n.text("Loading model…")
             : L10n.text("Unloading other models…")
         phase = .running(step: 0, total: request.steps, message: initialMessage)
         log = []
 
-        let outputPath = Self.makeOutputPath(prompt: request.prompt)
+        let outputPath = outputPathMaker(request.prompt)
         let steps = request.steps
         // Send a concrete seed so "random" (-1) actually varies; the server
         // otherwise defaults to a fixed seed.
@@ -169,19 +171,11 @@ final class ImageGenService: ObservableObject {
         }
     }
 
-    nonisolated static func retryAction(
-        phase: Phase,
-        lastRequest: ImageGenRequest?
-    ) -> (request: ImageGenRequest, unloadIds: [String])? {
+    func unloadOtherModelsAndRetry(server: ServerManager) {
         guard case .failed(let notice) = phase,
               notice.canUnloadAndRetry,
-              let request = lastRequest else { return nil }
-        return (request, notice.otherModelIds)
-    }
-
-    func unloadOtherModelsAndRetry(server: ServerManager) {
-        guard let (request, ids) = Self.retryAction(phase: phase, lastRequest: lastRequest) else { return }
-        generate(request, server: server, unloadFirst: ids)
+              let request = lastRequest else { return }
+        generate(request, server: server, unloadFirst: notice.otherModelIds)
     }
 
     /// Errors surfaced by the awaitable agent path (`generateForAgent`).

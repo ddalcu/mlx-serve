@@ -911,6 +911,12 @@ fn unloadBodyNamesNoModel(obj: std.json.ObjectMap) bool {
     return true;
 }
 
+fn parseUnloadIfIdle(obj: std.json.ObjectMap) error{InvalidIfIdle}!bool {
+    const raw = obj.get("if_idle") orelse return false;
+    if (raw != .bool) return error.InvalidIfIdle;
+    return raw.bool;
+}
+
 /// `POST /v1/unload-model` `{"model": id}`. Frees the model's resident GPU
 /// state (the stub stays registered so it can reload). Idempotent. Returns a
 /// small status payload confirming the model is unloaded.
@@ -923,6 +929,7 @@ pub fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *Conn, requ
     // the same way /v1/load-model does), then reduce an absolute path to its
     // basename — the registry keys media + by-path models by dir basename.
     var requested_id: []const u8 = "";
+    var if_idle = false;
     var parsed_body: ?std.json.Parsed(std.json.Value) = null;
     defer if (parsed_body) |*p| p.deinit();
     if (std.json.parseFromSlice(std.json.Value, allocator, request_body, .{})) |parsed| {
@@ -932,6 +939,10 @@ pub fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *Conn, requ
                 try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Unload requires the model id as a string under the \"model\" key", 400);
                 return;
             }
+            if_idle = parseUnloadIfIdle(parsed.value.object) catch {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "\"if_idle\" must be a boolean", 400);
+                return;
+            };
             if (parsed.value.object.get("model")) |m| {
                 if (m == .string) requested_id = m.string;
             }
@@ -959,7 +970,15 @@ pub fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *Conn, requ
         return;
     }
 
-    scheduler.unloadModel(requested_id) catch |err| switch (err) {
+    const unload_res = if (if_idle)
+        scheduler.unloadModelIfIdle(requested_id, 0)
+    else
+        scheduler.unloadModel(requested_id);
+    unload_res catch |err| switch (err) {
+        error.ModelBusy => {
+            try sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "Model is currently serving a request", 409);
+            return;
+        },
         error.UnknownModelId => {
             try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
             return;
@@ -1130,11 +1149,31 @@ test "an unload body naming an unrecognised key is a 400, not the default model"
         // A present-but-unusable `model` took the same silent path.
         .{ .body = "{\"model\":123}", .rejected = true },
         .{ .body = "{\"model\":null}", .rejected = true },
+        .{ .body = "{\"model\":\"org/repo\",\"if_idle\":true}", .rejected = false },
+        .{ .body = "{\"if_idle\":true}", .rejected = true },
     }) |c| {
         const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.body, .{});
         defer parsed.deinit();
         try testing.expectEqual(c.rejected, unloadBodyNamesNoModel(parsed.value.object));
     }
+}
+
+test "parseUnloadIfIdle accepts omitted or boolean and rejects other types" {
+    const ok_true = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"model\":\"m\",\"if_idle\":true}", .{});
+    defer ok_true.deinit();
+    try testing.expect(try parseUnloadIfIdle(ok_true.value.object));
+
+    const ok_false = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"model\":\"m\",\"if_idle\":false}", .{});
+    defer ok_false.deinit();
+    try testing.expect(!(try parseUnloadIfIdle(ok_false.value.object)));
+
+    const ok_absent = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"model\":\"m\"}", .{});
+    defer ok_absent.deinit();
+    try testing.expect(!(try parseUnloadIfIdle(ok_absent.value.object)));
+
+    const bad = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"model\":\"m\",\"if_idle\":\"yes\"}", .{});
+    defer bad.deinit();
+    try testing.expectError(error.InvalidIfIdle, parseUnloadIfIdle(bad.value.object));
 }
 
 test "appendAliasedRow: the alias rides the row, the id stays canonical" {
