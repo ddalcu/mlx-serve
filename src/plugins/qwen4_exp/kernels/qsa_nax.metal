@@ -17,8 +17,19 @@
     threadgroup ushort dpre[PAIR ? TOPK + 2 : 1];
     threadgroup int sg_tot[2];
 
+#ifdef QSA_NAX_RANGE_SPLIT
+    // 1D grid ordering (kvh outer, KV-block slice middle, query pair inner) keeps every
+    // active threadgroup inside the same SLC-resident KV address slab.
+    const int g0 = int(threadgroup_position_in_grid.x);
+    const int nq_grp = (q_shape[2] + (PAIR ? 1 : 0)) / (PAIR ? 2 : 1);
+    const int slice_id = g0 / nq_grp;
+    const int tq = g0 - slice_id * nq_grp;
+    const int kvh = slice_id / NSPLIT;
+    const int jsp = slice_id - kvh * NSPLIT;
+#else
     const int tq = int(threadgroup_position_in_grid.x);
     const int kvh = int(threadgroup_position_in_grid.y);
+#endif
     const ushort dh = simdgroup_index_in_threadgroup;
     const ushort lane = thread_index_in_simdgroup;
     const short qid = lane >> 2;
@@ -26,7 +37,7 @@
     const short fn = ((qid & 2) | (lane & 1)) * 4;
 
     const int qL = q_shape[2], kL = k_shape[2];
-#ifdef QSA_NAX_SPLIT
+#if defined(QSA_NAX_SPLIT) && !defined(QSA_NAX_RANGE_SPLIT)
     const int bb = int(threadgroup_position_in_grid.z) / NSPLIT;
     const int jsp = int(threadgroup_position_in_grid.z) % NSPLIT;
 #else
@@ -61,6 +72,106 @@
 
     // Blocks to walk: the selection then the tail; paired, the ascending union of both rows' lists (each list
     // the selection then the tail), an entry the block | row 0's visible tokens << 24 | row 1's << 27.
+#ifdef QSA_NAX_RANGE_SPLIT
+    // Restrict each slice's merge to the KV block range [b_lo, b_hi) before deduplicating.
+    const int tot_blk = (kL + 3) >> 2;
+    const int b_lo = int((int64_t(jsp) * tot_blk) / NSPLIT);
+    const int b_hi = int((int64_t(jsp + 1) * tot_blk) / NSPLIT);
+    int U = 0;
+    if (PAIR) {
+      const int tid = dh * 32 + lane;
+      const device int* blk1 = blk + blocks_strides[1];
+      const int c1 = (p + 2) >> 2;
+      const int nsel1 = has1 ? min(TOPK, c1) : 0;
+      const int ntail1 = has1 ? p + 2 - (c1 << 2) : 0;
+      const int LA_all = nsel + (ntail > 0 ? 1 : 0);
+      const int LB_all = nsel1 + (ntail1 > 0 ? 1 : 0);
+      auto ea_all = [&](int i) -> int { return i < nsel ? blk[i] : complete; };
+      auto eb_all = [&](int j) -> int { return j < nsel1 ? blk1[j] : c1; };
+      auto find_a = [&](int target) -> int {
+        int lo = 0, hi = LA_all;
+        while (lo < hi) {
+          const int m = (lo + hi) >> 1;
+          if (ea_all(m) < target) lo = m + 1; else hi = m;
+        }
+        return lo;
+      };
+      auto find_b = [&](int target) -> int {
+        int lo = 0, hi = LB_all;
+        while (lo < hi) {
+          const int m = (lo + hi) >> 1;
+          if (eb_all(m) < target) lo = m + 1; else hi = m;
+        }
+        return lo;
+      };
+      const int a0 = find_a(b_lo);
+      const int a1 = find_a(b_hi);
+      const int b0 = find_b(b_lo);
+      const int b1 = find_b(b_hi);
+      const int LA = a1 - a0;
+      const int LB = b1 - b0;
+      if (LA + LB > 0) {
+        auto ea = [&](int i) -> int { return ea_all(a0 + i); };
+        auto eb = [&](int j) -> int { return eb_all(b0 + j); };
+        auto lowA = [&](int x) -> int {
+          int lo = 0, hi = LA;
+          while (lo < hi) {
+            const int m = (lo + hi) >> 1;
+            if (ea(m) < x) lo = m + 1; else hi = m;
+          }
+          return lo;
+        };
+        auto lowB = [&](int x) -> int {
+          int lo = 0, hi = LB;
+          while (lo < hi) {
+            const int m = (lo + hi) >> 1;
+            if (eb(m) < x) lo = m + 1; else hi = m;
+          }
+          return lo;
+        };
+        const int run = (LB + 63) >> 6;
+        const int j0 = tid * run;
+        uint dup = 0;
+        int c = 0;
+        for (int r = 0; r < run && j0 + r < LB; ++r) {
+          const int x = eb(j0 + r);
+          const int l = lowA(x);
+          if (l < LA && ea(l) == x) {
+            dup |= 1u << r;
+            ++c;
+          }
+        }
+        int pre = simd_prefix_exclusive_sum(c);
+        const int tot = simd_sum(c);
+        if (lane == 0) sg_tot[dh] = tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (dh == 1) pre += sg_tot[0];
+        const int dups = sg_tot[0] + sg_tot[1];
+        for (int r = 0; r < run && j0 + r < LB; ++r) {
+          dpre[j0 + r] = ushort(pre);
+          pre += (dup >> r) & 1;
+        }
+        if (tid == 0) dpre[LB] = ushort(dups);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = tid; i < LA; i += 64) {
+          const int x = ea(i);
+          const int l = lowB(x);
+          const bool both = l < LB && eb(l) == x;
+          const uint n0 = (a0 + i) < nsel ? 4 : ntail;
+          const uint n1 = both ? ((b0 + l) < nsel1 ? 4 : ntail1) : 0;
+          uni[i + l - dpre[l]] = uint(x) | n0 << 24 | n1 << 27;
+        }
+        for (int j = tid; j < LB; j += 64) {
+          const int x = eb(j);
+          const int l = lowA(x);
+          if (l < LA && ea(l) == x) continue;
+          uni[j - dpre[j] + l] = uint(x) | uint((b0 + j) < nsel1 ? 4 : ntail1) << 27;
+        }
+        U = LA + LB - dups;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+#else
     int U = nsel + (ntail > 0 ? 1 : 0);
     if (PAIR) {
       const int tid = dh * 32 + lane;
@@ -130,6 +241,7 @@
       U = LA + LB - dups;
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+#endif
     const int nsteps = (U + SB - 1) / SB;
 
     constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -185,7 +297,13 @@
         }
       }
     };
-#ifdef QSA_NAX_SPLIT
+#ifdef QSA_NAX_RANGE_SPLIT
+    const int s_lo = 0;
+    const int s_hi = nsteps;
+    if (s_lo < s_hi) fetch(0);
+
+    for (int step = 0; step < s_hi; ++step) {
+#elif defined(QSA_NAX_SPLIT)
     const int steps_per = (nsteps + NSPLIT - 1) / NSPLIT;
     const int s_lo = jsp * steps_per;
     const int s_hi = min(nsteps, s_lo + steps_per);
@@ -209,7 +327,7 @@
         nvis[f][0] = ncol_n[f][0];
         nvis[f][1] = ncol_n[f][1];
       }
-#ifdef QSA_NAX_SPLIT
+#if defined(QSA_NAX_SPLIT) || defined(QSA_NAX_RANGE_SPLIT)
       if (step + 1 < s_hi) {
 #else
       if (step + 1 < nsteps) {
@@ -362,7 +480,37 @@
       }
     }
 
-#ifdef QSA_NAX_SPLIT
+#ifdef QSA_NAX_RANGE_SPLIT
+    const bool empty = (s_lo >= s_hi);
+    UNROLL for (short i = 0; i < 2; ++i) {
+      if (i == 1 && !r1_ok) {
+        continue;
+      }
+      const size_t pidx = ((size_t(bb) * q_shape[1] + size_t(i == 0 ? h0 : h1)) * size_t(qL) + size_t(i == 0 ? t0 : t1)) * size_t(NSPLIT) + size_t(jsp);
+      device float* o = pacc + pidx * D + dh * 128 + fcol;
+      const bool has_w = !empty && (sum_s[i] > 0.0f || metal::isnan(max_s[i]) || metal::isnan(sum_s[i]));
+      if (dh == 0 && fn == 0) {
+        pml[pidx * 2]     = has_w ? max_s[i] : -INFINITY;
+        pml[pidx * 2 + 1] = has_w ? sum_s[i] : 0.0f;
+      }
+      if (has_w) {
+        UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
+          float4 w0, w1;
+          UNROLL for (short j = 0; j < 4; ++j) {
+            float e0, e1;
+            if (jj == 0) { e0 = of0[4 * i + j]; e1 = of0[8 + 4 * i + j]; }
+            else if (jj == 1) { e0 = of1[4 * i + j]; e1 = of1[8 + 4 * i + j]; }
+            else if (jj == 2) { e0 = of2[4 * i + j]; e1 = of2[8 + 4 * i + j]; }
+            else { e0 = of3[4 * i + j]; e1 = of3[8 + 4 * i + j]; }
+            w0[j] = e0;
+            w1[j] = e1;
+          }
+          *(device float4*)(o + 32 * jj)     = w0;
+          *(device float4*)(o + 32 * jj + 4) = w1;
+        }
+      }
+    }
+#elif defined(QSA_NAX_SPLIT)
     const bool empty = (s_lo >= s_hi);
     UNROLL for (short i = 0; i < 2; ++i) {
       if (i == 1 && !r1_ok) {
