@@ -204,7 +204,7 @@ pub fn cpuReferencePointMass(
 const testing = std.testing;
 
 test "gumbel_reject: V=129280 temp=1.0 top_p=0.95 top_k=0 route-1/route-2/suppress/bonus zero stray id=0" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const alloc = testing.allocator;
     const s = mlx.gpuStream();
     const V: usize = 129_280;
@@ -284,7 +284,7 @@ test "gumbel_reject: 23-bit Gumbel uniform endpoints stay strictly in (0, 1)" {
 }
 
 test "gumbel_reject: route-2 flat vocab V=2048 top_p=0 keeps only token 0" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const alloc = testing.allocator;
     const s = mlx.gpuStream();
     const V: usize = 2048;
@@ -312,7 +312,7 @@ test "gumbel_reject: large logit offset preserves Gumbel noise" {
     const ref0 = try cpuReferencePointMass(testing.allocator, &zero, 0, false, sp, 0, 77);
     const ref1 = try cpuReferencePointMass(testing.allocator, &big, 0, false, sp, 0, 77);
     try testing.expectEqual(ref0.tok, ref1.tok);
-    if (!mlx.noGpuBackend() and !mlx.virtualGpu()) {
+    if (mlx.metalKernelsAvailable() and !mlx.noGpuBackend() and !mlx.virtualGpu()) {
         const s = mlx.gpuStream();
         const a0 = mlx.mlx_array_new_data(&zero, &[_]c_int{ 1, 2 }, 2, .float32);
         defer _ = mlx.mlx_array_free(a0);

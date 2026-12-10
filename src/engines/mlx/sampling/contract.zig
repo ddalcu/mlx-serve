@@ -400,7 +400,7 @@ pub fn register(set: *kc.Set) !void {
 // ── tests ──
 
 test "kernel contract sampling: each declared launch is the shipped wrapper's, byte for byte" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();
@@ -424,7 +424,7 @@ test "kernel contract sampling: each declared launch is the shipped wrapper's, b
 }
 
 test "kernel contract sampling gates 1-4: all sampling kernels pass gates 1-4" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();
