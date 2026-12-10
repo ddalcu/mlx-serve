@@ -66,6 +66,7 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_F16_PREFILL", .other_model },
     .{ "MLX_SERVE_KV_ATTN_MMA", .other_model },
     .{ "MLX_SERVE_GDN_STATE_F32", .other_model },
+    .{ "MLX_SERVE_GDN_WY_NAX", .other_model },
     .{ "MLX_SERVE_CUDA_QMV_TC", .other_model },
     .{ "MINIMAX_H3_GLUE_FUSED", .other_model },
     .{ "MINIMAX_H3_VSA", .other_model },
