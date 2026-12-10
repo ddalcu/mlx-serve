@@ -37,6 +37,7 @@ const gdnPrefillFusedFor = decode_fused.gdnPrefillFusedFor;
 const gdnPreworkFused = decode_fused.gdnPreworkFused;
 const gdnVerifyFoldEnabled = decode_fused.gdnVerifyFoldEnabled;
 const kernels = @import("../../../sdk/blocks/gdn/kernels.zig");
+const wy_nax = @import("../../../sdk/blocks/gdn/wy_nax.zig");
 const GdnRoute = kernels.GdnRoute;
 const GDN_BLOCK_T = kernels.GDN_BLOCK_T;
 const gdnBlockTFor = kernels.gdnBlockTFor;
@@ -617,6 +618,14 @@ pub fn gatedDeltaNetProjected(
         try mlx.check(mlx.mlx_vector_array_get(&final_state, outputs_vec, 2));
         _ = mlx.mlx_array_free(ssm.ssm_state);
         ssm.ssm_state = final_state;
+    } else if (!vector_gate and !qwen4Standin().gdn_recur and
+        wy_nax.gdnWyNaxEligible(seq_len, batch, num_k_heads, num_v_heads, dk, dv, gdn_in_dtype, gdn_state_dtype, gdn_out_dtype, wy_nax.gdnWyNaxEnabled()))
+    {
+        const r = (try wy_nax.gdnWyNax(self.s, q_scaled, k_scaled, v_heads, g, beta, ssm.ssm_state, num_k_heads, num_v_heads, dk, dv, batch, seq_len, gdn_out_dtype)).?;
+        _ = mlx.mlx_array_free(y_bthd);
+        y_bthd = r.y;
+        _ = mlx.mlx_array_free(ssm.ssm_state);
+        ssm.ssm_state = r.state;
     } else {
         const state_shape_out = [_]c_int{ batch, num_v_heads, dv, dk };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_shape_out, 4, gdn_state_dtype));

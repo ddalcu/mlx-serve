@@ -18,6 +18,7 @@ const areas = .{
     @import("../../blocks/ssm/contract.zig"),
     @import("../../blocks/hc/contract.zig"),
     @import("../../blocks/gdn/contract.zig"),
+    @import("../../blocks/gdn/contract_wy_nax.zig"),
     @import("../../blocks/kda/contract.zig"),
     @import("../../blocks/attention/contract.zig"),
     @import("../../blocks/qmm/contract.zig"),
