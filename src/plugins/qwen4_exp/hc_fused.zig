@@ -709,6 +709,10 @@ test "hc prefill: unsupported configuration and coalesced chunk bounds decline" 
     defer _ = mlx.mlx_array_free(inject);
     try testing.expect(hp.eligible(2, 4351, 4, 128, inject, .bfloat16));
     try testing.expect(!hp.eligible(2, 4352, 4, 128, inject, .bfloat16));
+    try testing.expect(hp.eligible(32, 1, 4, 2048, inject, .bfloat16));
+    try testing.expect(hp.eligible(64, 1, 4, 2048, inject, .bfloat16));
+    try testing.expect(!hp.eligible(16, 1, 4, 2048, inject, .bfloat16));
+    try testing.expect(!hp.eligible(65, 1, 4, 2048, inject, .bfloat16));
     for ([_][4]u32{ .{ 0, 17, 4, 2560 }, .{ 3, 17, 4, 2560 }, .{ 1, 16, 4, 2560 }, .{ 1, 8704, 4, 2560 }, .{ 1, 17, 0, 2560 }, .{ 1, 17, 9, 2560 }, .{ 1, 17, 4, 64 }, .{ 1, 17, 4, 4097 }, .{ 1, 17, 4, 129 } }) |shape| {
         try testing.expect(!hp.eligible(@intCast(shape[0]), @intCast(shape[1]), shape[2], shape[3], inject, .bfloat16));
     }

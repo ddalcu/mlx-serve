@@ -201,7 +201,7 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         // they need. Sort ascending by kv_len and let `batchedKvKeepCount` say
         // how many still fit; the tail decodes serially this tick.
         if (group.len >= 2 and groupPadsKv(group[0])) {
-            var kv_lens: [32]u32 = undefined;
+            var kv_lens: [MAX_BATCH_GROUP]u32 = undefined;
             var ctx_max: u32 = 0;
             {
                 var caches_buf: [MAX_BATCH_GROUP]*const KVCache = undefined;

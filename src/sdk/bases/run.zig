@@ -337,7 +337,7 @@ pub fn prefillEvalCadence(
 pub const TAIL_MERGE_MAX: usize = 512;
 
 /// Slots one batched forward carries (twin of `scheduler.MAX_BATCH_GROUP`).
-pub const MAX_BATCH_ROWS = 32;
+pub const MAX_BATCH_ROWS = 64;
 
 // Bar: a head_tail last-row head reads the last head_tail_rows rows; at or under them, an all-rows ask, several slots
 // or no head_tail, every row.

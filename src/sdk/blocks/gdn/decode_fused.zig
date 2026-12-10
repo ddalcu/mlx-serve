@@ -102,7 +102,7 @@ pub const GdnPrework = struct {
     beta: mlx.mlx_array, // [B, S, Hv] sigmoid(b)
 };
 /// Rows (batch*seq) the decode-width GDN fusions serve.
-pub const GDN_FUSED_MAX_ROWS: c_int = 16;
+pub const GDN_FUSED_MAX_ROWS: c_int = 64;
 
 pub var gdn_prefill_fused_override: ?bool = null;
 pub var gdn_prefill_engaged = false;

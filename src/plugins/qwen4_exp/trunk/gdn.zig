@@ -231,7 +231,7 @@ pub fn gatedDeltaNetProjected(
 
     // Other packs, plain decode: prework + recurrence in one dispatch, then
     // the norm-gate epilogue.
-    if (batch >= 1 and batch <= 16 and seq_len == 1 and projected == null and
+    if (batch >= 1 and batch <= 64 and seq_len == 1 and projected == null and
         !self.spec_capture_ssm and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and gdnDecodeRecurEnabled())
     fast: {
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
