@@ -163,14 +163,33 @@ pub fn timeRounds(self: *Generator) void {
     if (plugin_driver.nativeDrafter(self.xfm) == null) return;
     if (self.dspark_pol) |*pol| {
         pol.rounds = null;
-        pol.timing = .{ .block = nativeBlock(self) };
+        if (self.xfm.plugin.?.timing) |*t| {
+            t.rep = 0; // the cell a dead request left partway re-times with its own settle round
+            t.ticks = 0;
+            pol.timing = t.*;
+        } else pol.timing = .{ .block = nativeBlock(self) };
     }
 }
 
-/// The timing request has ended: the model's rounds are priced on what it measured.
+/// The timing request has ended: the model's rounds are priced on what it measured. A sweep cut short keeps the
+/// cells it priced on the model — the next idle request resumes them — and one that moved nothing at all is a
+/// drafter this machine cannot time: it stays off (`ladder_asked`) until the model loads again.
 pub fn keepLadder(self: *Generator) void {
     const t = if (self.dspark_pol) |*pol| (if (pol.timing) |*x| x else return) else return;
-    const l = t.ladder() orelse return log.warn("[rounds] the round timing did not finish; the drafter stays off\n", .{});
+    const p = self.xfm.plugin.?;
+    const l = t.ladder() orelse {
+        if (p.timing) |*prev| {
+            if (t.cell < prev.cell or (t.cell == prev.cell and t.rep <= prev.rep)) {
+                p.timing = null;
+                p.ladder_asked = true;
+                return log.warn("[rounds] the round timing made no progress: the drafter stays off\n", .{});
+            }
+        }
+        p.timing = t.*;
+        return log.info("[rounds] the round timing is partway through cell {d} of {d}; the next idle request resumes it\n", .{ t.cell + 1, t.cells() });
+    };
+    p.timing = null;
+    p.ladder_asked = true;
     self.xfm.plugin.?.ladder = l;
     var copies: [160]u8 = undefined;
     var drafts: [160]u8 = undefined;

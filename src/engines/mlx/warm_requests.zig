@@ -275,7 +275,6 @@ fn submit(sch: *Scheduler, entry: *LoadedModel, cache: ?*prefix_cache_mod.HotPre
     slot.metrics_recorded = true;
     slot.warm = true;
     slot.times_rounds = r.rounds;
-    if (r.rounds) entry.transformer.?.plugin.?.ladder_asked = true;
     return slot;
 }
 
@@ -396,7 +395,7 @@ pub fn tick(sch: *Scheduler) void {
     const gave_way = if (w.waited_on) |sw| sw.read() > WAITED_ON_NS else false;
     const slot = w.slot orelse {
         if (gave_way) {
-            if (w.rounds) log.warn("[rounds] the server stayed busy: the drafter's rounds are not timed and it stays off until the model loads again\n", .{});
+            if (w.rounds) log.warn("[rounds] the server stayed busy: the drafter's rounds are not timed; a later idle window finishes them\n", .{});
             if (w.step < w.verify_rows + w.requests) log.warn("The warm-up gave way to requests; the first prompts compile what is left.\n", .{});
             return end(sch, w, true);
         }

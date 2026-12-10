@@ -72,6 +72,8 @@ pub const Bound = struct {
     /// What a native drafter's rounds cost here, timed once after the load (`rounds.Timing`); null until then, and
     /// for good where the timing request (`ladder_asked`) could not time them: the drafter stays off.
     ladder: ?rounds.Ladder = null,
+    /// The cells an interrupted timing request left priced: the next idle request resumes the sweep from them.
+    timing: ?rounds.Timing = null,
     ladder_asked: bool = false,
     /// Each layer's kind (`CacheHooks.layout`), `.full` past the layout or without one.
     kinds: [128]abi.LayerKind = @splat(.full),

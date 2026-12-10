@@ -333,6 +333,67 @@ test "plugin native drafter: no rounds before the load's timing request, whose l
     try testing.expectEqual(l.plain, gen.dspark_pol.?.rounds.?.ladder.plain);
 }
 
+// Bar: a timing request that ends partway keeps the cells it priced on the model, and the next request resumes the
+// sweep where it stopped — so a drafter too slow to time inside one request still gets its ladder (#1583). A resume
+// that moves nothing marks the drafter off instead of asking forever.
+test "plugin native drafter: a cut-short timing request resumes its cells on the next one" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var b: proof.Served = undefined;
+    try b.open(.{ .quantized = true }, 0x9a7e);
+    defer b.close();
+    b.xfm.plugin.?.table = &test_table;
+    b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
+    b.xfm.config.plugin.?.parsed.spec.native_block = 8;
+    const a = testing.allocator;
+    var tok: Tokenizer = undefined; // never read by the Generator
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const total = rounds.Timing.PLAIN_CELLS + rounds.MAX_ROWS + 7;
+    {
+        try b.xfm.resetCache();
+        var gen = try Generator.initWithOptions(io, a, &b.xfm, &tok, &prompt, 2048, .{ .temperature = 0.0 }, &.{}, .{ .mtp_enabled = true });
+        defer gen.deinit(a);
+        gen.timeRounds();
+        trunk = .{ .x = &b.xfm, .ctx = &gen.ctx };
+        var ticks: usize = 0; // six priced cells (the +1 tick's took() is what lands the boundary), then the request dies mid-sweep
+        while (ticks <= 6 * (rounds.Timing.REPS + 1)) : (ticks += 1)
+            if (try gen.nextDspark(a)) |res| a.free(res.tokens) else break;
+        try testing.expect(!gen.done);
+        gen.keepLadder();
+        try testing.expect(b.xfm.plugin.?.ladder == null);
+        try testing.expectEqual(@as(u32, 6), b.xfm.plugin.?.timing.?.cell);
+    }
+    {
+        try b.xfm.resetCache();
+        var gen = try Generator.initWithOptions(io, a, &b.xfm, &tok, &prompt, 2048, .{ .temperature = 0.0 }, &.{}, .{ .mtp_enabled = true });
+        defer gen.deinit(a);
+        gen.timeRounds();
+        trunk = .{ .x = &b.xfm, .ctx = &gen.ctx };
+        var ticks: usize = 0;
+        while (try gen.nextDspark(a)) |res| : (ticks += 1) a.free(res.tokens);
+        try testing.expectEqual((total - 6) * (rounds.Timing.REPS + 1), ticks);
+        try testing.expect(gen.done);
+        gen.keepLadder();
+        try testing.expect(b.xfm.plugin.?.timing == null);
+        const l = b.xfm.plugin.?.ladder.?;
+        for ([_]f32{l.plain} ++ l.copies ++ l.drafts[0..8].*) |ms| try testing.expect(std.math.isFinite(ms) and ms > 0);
+    }
+    {
+        // A resume that priced nothing: off for good, not asked on every idle window.
+        b.xfm.plugin.?.ladder = null;
+        b.xfm.plugin.?.timing = .{ .block = 7, .cell = 3, .rep = 2 };
+        try b.xfm.resetCache();
+        var gen = try Generator.initWithOptions(io, a, &b.xfm, &tok, &prompt, 2048, .{ .temperature = 0.0 }, &.{}, .{ .mtp_enabled = true });
+        defer gen.deinit(a);
+        gen.timeRounds();
+        gen.keepLadder();
+        try testing.expect(b.xfm.plugin.?.ladder == null);
+        try testing.expect(b.xfm.plugin.?.timing == null);
+        try testing.expect(b.xfm.plugin.?.ladder_asked);
+    }
+}
+
 // Bar: a round is handed the request's stop ids, so the drafter never keeps a row past the end of the turn.
 test "plugin native drafter: a round is handed the request's stop ids" {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
