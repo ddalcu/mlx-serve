@@ -261,6 +261,7 @@ pub const blocks = struct {
         pub const gate = @import("sdk/blocks/gdn/gate.zig");
         pub const gated_delta_net = @import("sdk/blocks/gdn/gated_delta_net.zig");
         pub const kernels = @import("sdk/blocks/gdn/kernels.zig");
+        pub const wy_nax = @import("sdk/blocks/gdn/wy_nax.zig");
     };
     pub const kda = struct {
         pub const gate = @import("sdk/blocks/kda/gate.zig");
