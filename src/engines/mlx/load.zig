@@ -19,6 +19,7 @@ const warm_requests = @import("warm_requests.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const glp = @import("../../sdk/weights/glp.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -210,6 +211,14 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         if (!pb.parsed.caps.lora) {
             log.err("[lora] {s} ({s}): this pack takes no text adapter\n", .{ params.model_dir, pb.table.name.slice() });
             return error.LoraUnsupported;
+        }
+    }
+    // The launch's GLP vector names one model the same way: a plugin that applies none is refused, never served bare.
+    if (glp.launchFor(params.model_dir) != null) {
+        const pb = params.config.plugin.?;
+        if (!pb.parsed.caps.glp) {
+            log.err("[glp] {s} ({s}): this pack takes no GLP vector\n", .{ params.model_dir, pb.table.name.slice() });
+            return error.GlpUnsupported;
         }
     }
     weights_ptr.* = if (served) Weights.init(sch.allocator) else try model_mod.loadModelWeights(sch.io, sch.allocator, params.model_dir, params.config, params.load_vision);
@@ -908,12 +917,16 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             var compose_buf: [224]u8 = undefined;
             var ids_buf: [64]u8 = undefined;
             const int8 = if (xfm_ptr.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false;
-            // A launch's adapters change what the stored K/V mean (runtime ones at least): the launch's
-            // id joins the layout namespace, so each launch gets its own SSD root beside `base`.
+            // A launch's adapters or GLP vector change what the stored K/V mean (runtime ones at least): their
+            // ids join the layout namespace, so each launch gets its own SSD root beside `base`.
             const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8);
+            var glp_buf: [64]u8 = undefined;
             const layout_ns: ?[]const u8 = blk: {
-                const ids = lora_stack.launchNamespace(&ids_buf, entry.path) orelse break :blk base_ns;
-                break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}", .{ base_ns orelse "", ids }) catch break :blk base_ns;
+                const adapters = lora_stack.launchNamespace(&ids_buf, entry.path);
+                const vector = glp.launchNamespace(&glp_buf, entry.path);
+                const one = adapters orelse vector orelse break :blk base_ns;
+                const both = adapters != null and vector != null;
+                break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}{s}{s}", .{ base_ns orelse "", one, if (both) "|" else "", if (both) vector.? else "" }) catch break :blk base_ns;
             };
             const fp = kv_disk_cache.modelFingerprintWithLayout(
                 sch.allocator,

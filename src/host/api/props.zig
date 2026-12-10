@@ -30,6 +30,7 @@ const computeMaxSafeContext = @import("admission.zig").computeMaxSafeContext;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const glp_stack = @import("../../sdk/weights/glp.zig");
 
 /// Pure body-builder for `GET /props`. Split out from `handleProps` so it
 /// can be unit-tested without standing up a real `LoadedModel`. Caller owns
@@ -280,6 +281,16 @@ pub fn loraPropsJson(allocator: std.mem.Allocator, adapters: []const lora_stack.
     return out.toOwnedSlice(allocator);
 }
 
+/// The loaded model's GLP control vector (`--glp`): the file's name, the layers it steers, the alpha and the site —
+/// never a path. Empty when the launch armed none for it.
+pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8 {
+    const a = armed orelse return allocator.dupe(u8, "");
+    const v = a.vector;
+    const name = try jsonEscape(allocator, v.name);
+    defer allocator.free(name);
+    return std.fmt.allocPrint(allocator, ",\"glp\":{{\"name\":{s},\"layers\":{d},\"first_layer\":{d},\"last_layer\":{d},\"alpha\":{d:.4},\"hook\":\"{s}\"}}", .{ name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], a.alpha, v.hook.name() });
+}
+
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
     const ctx_len = getEffectiveContextLength(config);
@@ -496,6 +507,31 @@ test "loraPropsJson: the /props lora object names identity, never a path" {
     try testing.expect(std.mem.indexOf(u8, body, "/Users") == null);
     // No adapters: no object, and the body stays valid JSON.
     const empty = try loraPropsJson(testing.allocator, &.{});
+    defer testing.allocator.free(empty);
+    try testing.expectEqual(@as(usize, 0), empty.len);
+}
+
+test "glpPropsJson: the /props glp object names the vector, never its path" {
+    const layers = [_]u32{ 1, 2 };
+    const directions = [_]f32{ 1, 0, 0, 1 };
+    const v: glp_stack.Vector = .{ .hook = .residual_stream_post_layer, .spec_version = 1, .width = 2, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "qwen4 \"refusal\"", .base_model = "" };
+    const frag = try glpPropsJson(testing.allocator, .{ .vector = &v, .alpha = 4 });
+    defer testing.allocator.free(frag);
+    var config = model_mod.ModelConfig{};
+    config.model_type = "qwen4_exp";
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
+    defer testing.allocator.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const glp = parsed.value.object.get("glp") orelse return error.MissingGlp;
+    try testing.expectEqualStrings("qwen4 \"refusal\"", glp.object.get("name").?.string);
+    try testing.expectEqual(@as(i64, 2), glp.object.get("layers").?.integer);
+    try testing.expectEqual(@as(i64, 1), glp.object.get("first_layer").?.integer);
+    try testing.expectEqual(@as(i64, 2), glp.object.get("last_layer").?.integer);
+    try testing.expectEqual(@as(f64, 4), glp.object.get("alpha").?.float);
+    try testing.expectEqualStrings("residual_stream_post_layer", glp.object.get("hook").?.string);
+    // Nothing armed: no object.
+    const empty = try glpPropsJson(testing.allocator, null);
     defer testing.allocator.free(empty);
     try testing.expectEqual(@as(usize, 0), empty.len);
 }

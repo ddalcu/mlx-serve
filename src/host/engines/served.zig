@@ -9,6 +9,7 @@ const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
 const load_progress = @import("../registry/load_progress.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const log = @import("../../sdk/util/log.zig");
+const glp = @import("../../sdk/weights/glp.zig");
 const metrics_mod = @import("../metrics/metrics.zig");
 
 /// Which engine serves an opened model: the Model Settings `engine` spellings, and `plugin` (an outside engine plugin,
@@ -82,6 +83,11 @@ pub const Served = struct {
 
     /// `open` on table `t`; an outside plugin's (`.plugin`) runs its own runtime on its own thread, or is refused.
     pub fn openTable(gpa: std.mem.Allocator, kind: Kind, t: *const abi.Engine, spec: Spec, progress: *load_progress.Progress, gauges: *Gauges, metrics: ?*metrics_mod.Metrics) !*Served {
+        // A launch's GLP vector is never dropped: an engine beside MLX steers nothing, so the model is refused by name.
+        if (glp.launchFor(spec.model_dir) != null) {
+            log.err("[glp] {s}: {s} applies no GLP vector; serve the model on the MLX path or drop --glp\n", .{ spec.model_dir, displayName(kind) });
+            return error.GlpUnsupported;
+        }
         const s = try gpa.create(Served);
         errdefer gpa.destroy(s);
         s.* = .{
@@ -179,7 +185,7 @@ pub const Served = struct {
 };
 
 /// The errors the engines' opens name: a load failure keeps its name on the entry and in the 503.
-pub const OpenError = error{ EngineOpenFailed, SplitGgufUnsupported, SessionCreateFailed, KernelExtractionFailed, OutOfMemory, AneUnavailable, UnsupportedArch, LoadFailed, InvalidSettings };
+pub const OpenError = error{ EngineOpenFailed, SplitGgufUnsupported, SessionCreateFailed, KernelExtractionFailed, OutOfMemory, AneUnavailable, UnsupportedArch, LoadFailed, InvalidSettings, GlpUnsupported };
 
 fn openError(why: []const u8) OpenError {
     inline for (@typeInfo(OpenError).error_set.error_names.?) |name| if (std.mem.eql(u8, why, name)) return @field(OpenError, name);
@@ -242,6 +248,20 @@ test "openTable: an outside engine that wants the host's GPU thread is refused b
     var progress: load_progress.Progress = .{};
     var gauges: Gauges = .{};
     try std.testing.expectError(error.EngineNotOwnThread, Served.openTable(std.testing.allocator, .plugin, &@import("../../testing/fake_engine.zig").host_gpu_thread, .{ .model_dir = "/m" }, &progress, &gauges, null));
+}
+
+test "openTable: a launch's GLP vector is never dropped on an engine beside MLX" {
+    var progress: load_progress.Progress = .{};
+    var gauges: Gauges = .{};
+    const fake = &@import("../../testing/fake_engine.zig").own_thread;
+    const layers = [_]u32{1};
+    const directions = [_]f32{1};
+    const v: glp.Vector = .{ .hook = .residual_stream_post_layer, .spec_version = 1, .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t", .base_model = "" };
+    const opened = try Served.openTable(std.testing.allocator, .llama, fake, .{ .model_dir = "/m.gguf" }, &progress, &gauges, null);
+    opened.close();
+    glp.setLaunch("/m.gguf", .{ .vector = &v, .alpha = 1 });
+    defer glp.setLaunch("", null);
+    try testing.expectError(error.GlpUnsupported, Served.openTable(std.testing.allocator, .llama, fake, .{ .model_dir = "/m.gguf" }, &progress, &gauges, null));
 }
 
 test "table: each engine this build carries; MLX has none" {
