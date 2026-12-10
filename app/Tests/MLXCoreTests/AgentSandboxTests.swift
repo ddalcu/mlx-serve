@@ -290,6 +290,9 @@ final class AgentSandboxTests: XCTestCase {
         }
         defer { Task { @MainActor in registry.kill(handle: hostHandle) } }
 
+        let hostAlive = await MainActor.run { registry.isAlive(handle: hostHandle) }
+        XCTAssertTrue(hostAlive, "host background process must be running before teardown check")
+
         let shutdownWhileAlive = expectation(description: "teardown ran with live host process")
         sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
             shutdownWhileAlive.fulfill()
@@ -327,13 +330,39 @@ final class AgentSandboxTests: XCTestCase {
         await MainActor.run {
             XCTAssertTrue(registry.isAlive(handle: bgHandle))
         }
-        // Guest process exited on its own without `kill`.
-        await registry.reapExitedSandboxed(probe: { _ in [] })
+        // Guest process exited on its own without `kill`; meanwhile a new
+        // sandboxed process registers while the probe is in flight and must
+        // NOT be reaped by the stale probe result.
+        let probeStarted = DispatchSemaphore(value: 0)
+        let allowProbeFinish = DispatchSemaphore(value: 0)
+        let reapTask = Task {
+            await registry.reapExitedSandboxed(probe: { _ in
+                probeStarted.signal()
+                _ = allowProbeFinish.wait(timeout: .now() + 5)
+                return []
+            })
+        }
+        XCTAssertEqual(probeStarted.wait(timeout: .now() + 5), .success)
+        let midProbeHandle = await MainActor.run {
+            registry.registerSandboxed(command: "npm run dev", guestPID: 6160,
+                                       logPath: "/tmp/dev2.log", sessionId: nil).handle
+        }
+        allowProbeFinish.signal()
+        await reapTask.value
 
-        let aliveAfterReap = await MainActor.run { registry.isAlive(handle: bgHandle) }
-        XCTAssertFalse(aliveAfterReap)
+        let (firstAlive, secondAlive) = await MainActor.run {
+            (registry.isAlive(handle: bgHandle), registry.isAlive(handle: midProbeHandle))
+        }
+        XCTAssertFalse(firstAlive, "self-exited handle must be reaped")
+        XCTAssertTrue(secondAlive, "handle registered mid-probe must stay alive")
 
-        let shutdownRan = expectation(description: "teardown ran after self-exited sandbox process was reaped")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            XCTFail("must not tear down while mid-probe sandboxed process is still alive")
+        })
+        XCTAssertTrue(sandbox._testHasGuest)
+
+        await MainActor.run { registry.kill(handle: midProbeHandle) }
+        let shutdownRan = expectation(description: "teardown ran after self-exited and mid-probe processes ended")
         sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
             shutdownRan.fulfill()
         })

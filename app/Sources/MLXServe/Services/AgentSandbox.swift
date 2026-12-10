@@ -779,13 +779,6 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         "tail -c \(maxBytes) \(VzGuest.shellQuote(logPath)) 2>/dev/null"
     }
 
-    /// Guest-side command that prints each still-alive PID from `pids` (one per line).
-    static func guestLivePidsCommand(pids: [Int32]) -> String {
-        let list = pids.filter { $0 > 0 }.map(String.init).joined(separator: " ")
-        guard !list.isEmpty else { return "true" }
-        return "for p in \(list); do kill -0 \"$p\" 2>/dev/null && echo \"$p\"; done"
-    }
-
     /// Subset of `pids` still alive inside the ALREADY-BOOTED guest (never boots
     /// one). Returns `[]` when no guest is running, or `nil` on a transient exec
     /// failure/timeout so callers do not falsely reap running processes.
@@ -794,8 +787,9 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         guard !valid.isEmpty else { return [] }
         let g: VzGuest? = { bootLock.lock(); defer { bootLock.unlock() }; return guest }()
         guard let g, !g.isFinished else { return [] }
-        guard let r = try? g.exec(Self.guestLivePidsCommand(pids: valid), timeout: 5),
-              !r.timedOut else { return nil }
+        let list = valid.map(String.init).joined(separator: " ")
+        let cmd = "for p in \(list); do kill -0 \"$p\" 2>/dev/null && echo \"$p\"; done"
+        guard let r = try? g.exec(cmd, timeout: 5), !r.timedOut else { return nil }
         return Set(r.output.split(whereSeparator: \.isNewline).compactMap {
             Int32($0.trimmingCharacters(in: .whitespaces))
         })

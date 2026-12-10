@@ -289,8 +289,13 @@ extension TerminalSessionListTests {
     }
 
     func testSuspendedPopOutPaneDismissesInsteadOfResuming() {
-        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: true, isInOwnWindow: false), .dismiss)
-        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: true, isInOwnWindow: true), .resume)
-        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: false, isInOwnWindow: false), .resume)
+        // Paused in this run -> dismiss the pop-out window.
+        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: true, pausedByUser: true, isInOwnWindow: false), .dismiss)
+        // Relaunch with a restored pop-out window (pausedByUser is false) -> resume.
+        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: true, pausedByUser: false, isInOwnWindow: false), .resume)
+        // User moved a paused row to a new window (isInOwnWindow set true) -> resume.
+        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: true, pausedByUser: true, isInOwnWindow: true), .resume)
+        // Opening a paused row inside the chat window -> resume.
+        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: false, pausedByUser: true, isInOwnWindow: false), .resume)
     }
 }

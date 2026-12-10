@@ -43,6 +43,9 @@ struct TerminalSessionList: Equatable, Decodable {
         var isInOwnWindow = false
         /// Launches continue the agent's last conversation (a restored row).
         var resumes = false
+        /// Set by `suspend` in this run (not persisted) so a popped-out window
+        /// dismisses on pause while a relaunch-restored window still resumes.
+        var pausedByUser = false
         /// Its sidebar group (nil = the root) and dragged position (`SidebarChatRows.Placement`).
         var groupId: UUID? = nil
         var position: Int? = nil
@@ -171,6 +174,7 @@ struct TerminalSessionList: Equatable, Decodable {
         switch sessions[i].phase {
         case .failed, .suspended:
             sessions[i].phase = .preparing
+            sessions[i].pausedByUser = false
             return true
         case .preparing, .live, .exited:
             return false
@@ -189,6 +193,7 @@ struct TerminalSessionList: Equatable, Decodable {
         sessions[i].phase = .suspended
         sessions[i].resumes = true
         sessions[i].isInOwnWindow = false
+        sessions[i].pausedByUser = true
         return true
     }
 

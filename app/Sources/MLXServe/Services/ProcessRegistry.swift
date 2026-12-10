@@ -328,15 +328,17 @@ final class ProcessRegistry: ObservableObject {
 
     /// Probe the guest for live PIDs of tracked sandboxed background processes
     /// and mark any that exited on their own as `.exited(0)`, releasing their
-    /// sandbox guest pin. Runs `probe` off the main actor.
+    /// sandbox guest pin. Runs `probe` off the main actor and only applies the
+    /// result to handles captured before the probe started.
     func reapExitedSandboxed(
         probe: (@Sendable ([Int32]) -> Set<Int32>?)? = nil
     ) async {
-        let pids = processes.compactMap { p -> Int32? in
+        let candidates = processes.compactMap { p -> (handle: String, pid: Int32)? in
             guard p.isSandboxed, p.status.isAlive, p.pid > 0 else { return nil }
-            return p.pid
+            return (p.handle, p.pid)
         }
-        guard !pids.isEmpty else { return }
+        guard !candidates.isEmpty else { return }
+        let pids = candidates.map(\.pid)
         let sandbox = sandboxPins.sandbox
         let check = probe ?? { sandbox.liveGuestPids($0) }
         let livePids: Set<Int32>? = await withCheckedContinuation { cont in
@@ -345,14 +347,8 @@ final class ProcessRegistry: ObservableObject {
             }
         }
         guard let livePids else { return }
-        reapExitedSandboxed(livePids: livePids)
-    }
-
-    func reapExitedSandboxed(livePids: Set<Int32>) {
-        for p in processes where p.isSandboxed && p.status.isAlive && p.pid > 0 {
-            if !livePids.contains(p.pid) {
-                markExited(handle: p.handle, code: 0)
-            }
+        for c in candidates where !livePids.contains(c.pid) {
+            markExited(handle: c.handle, code: 0)
         }
     }
 
