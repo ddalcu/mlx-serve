@@ -325,12 +325,32 @@ fn planProbe(
     return true;
 }
 
+/// Whether this group size already has a priced speculative candidate (`{1..1}` or `{2..2}`):
+/// model-wide calibration seeds acceptance history across group sizes, but wall-clock prices
+/// are per group size — an unpriced group size must still run its own calibration probes.
+fn groupSpecPriced(prices: *PlannerPrices, rows: []const Planner.Row) bool {
+    for ([_]u8{ 1, 2 }) |w| {
+        var widths: [Planner.MAX_ROWS]u8 = @splat(0);
+        var any = false;
+        for (rows, 0..) |row, i| {
+            widths[i] = @min(w, row.cap);
+            any = any or widths[i] > 0;
+        }
+        if (any and prices.price(widths[0..rows.len]) != null) return true;
+    }
+    return false;
+}
+
+pub fn seedProbesForGroup(seed_probes: u8, spec_priced: bool) u8 {
+    return if (spec_priced) seed_probes else 0;
+}
+
 /// The planner takes a request over once, starting it from the model's calibration.
-fn plannerOwn(xfm: *Transformer, gen: *Generator) void {
+fn plannerOwn(xfm: *Transformer, gen: *Generator, spec_priced: bool) void {
     if (!gen.mtp_planner_owned) {
         const seed = xfm.mtp_group_calibration.seed();
         gen.mtp_planner_history = seed.history;
-        gen.mtp_planner_probes = seed.probes;
+        gen.mtp_planner_probes = seedProbesForGroup(seed.probes, spec_priced);
     }
     gen.mtp_planner_owned = true;
 }
@@ -372,10 +392,12 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         return false;
     }
     if (entry == .drain) {
+        var drain_prices = PlannerPrices.init(active);
+        const drain_priced = groupSpecPriced(&drain_prices, rows[0..active.len]);
         for (active, rows[0..active.len]) |slot, row| {
             const gen = &slot.legacy_gen.?;
             if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
-            if (row.cap > 0) plannerOwn(xfm, gen);
+            if (row.cap > 0) plannerOwn(xfm, gen, drain_priced);
             slot.planner_plain_transition = true;
             slot.mtp_plain_tick = row.cap > 0;
         }
@@ -400,10 +422,11 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         if (count > 0) try runDecodeTick(sch, live[0..count]);
         return true;
     }
-    for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
-        plannerOwn(xfm, &slot.legacy_gen.?);
-    };
     var prices = PlannerPrices.init(active);
+    const spec_priced = groupSpecPriced(&prices, rows[0..active.len]);
+    for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
+        plannerOwn(xfm, &slot.legacy_gen.?, spec_priced);
+    };
     var decision = Planner.choose(rows[0..active.len], &prices);
     var probe = false;
     var recovering = false;
@@ -1339,4 +1362,33 @@ test "probeEstimate reuses recurring width-1 price when plain ticks reset histor
     var prices = PlannerPrices{ .slots = &slots, .geometry = cold_geometry };
     const plain = Planner.Price{ .ms = 27, .variance = 1, .samples = 10 };
     try testing.expect(prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain) > 100);
+}
+
+test "unpriced group size resets seeded probe count so new concurrency widths calibrate" {
+    var xfm: Transformer = undefined;
+    xfm.round_cost = .{ .layout = .long };
+    xfm.mtp_group_cost = .{};
+    var model: LoadedModel = undefined;
+    model.transformer = &xfm;
+    var slots_storage: [4]Slot = undefined;
+    var slots: [4]*Slot = undefined;
+    for (&slots_storage, 0..) |*slot, i| {
+        slot.model = &model;
+        slots[i] = slot;
+    }
+    var g2 = group_cost_mod.GroupShape{ .n = 2, .kv_format = 8, .head_format = 8 };
+    @memset(g2.rows[0..2], group_cost_mod.GroupShape.row(1, 1, 1, 0, 0, 2, 1));
+    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(g2, 18, &.{ 1, 1 }, &.{ 18, 18 }, .round);
+
+    var g4 = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(g4.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 0, 0, 2, 1));
+    const hist: Planner.History = .{};
+    const rows2 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist } };
+    const rows4 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist } };
+    var p2 = PlannerPrices{ .slots = slots[0..2], .geometry = g2 };
+    var p4 = PlannerPrices{ .slots = slots[0..4], .geometry = g4 };
+    try testing.expect(groupSpecPriced(&p2, &rows2));
+    try testing.expect(!groupSpecPriced(&p4, &rows4));
+    try testing.expectEqual(Planner.PROBES_DONE, seedProbesForGroup(Planner.PROBES_DONE, true));
+    try testing.expectEqual(@as(u8, 0), seedProbesForGroup(Planner.PROBES_DONE, false));
 }
