@@ -74,10 +74,10 @@ sdk.ane.offload.chip_brand_buf
 sdk.ane.offload.chip_brand_len
 sdk.ane.offload.chip_brand_state
 sdk.blocks.attention.attn256.fused256_last_dispatch_count
-sdk.blocks.attention.sparse_block.decode.zero_place_arr
 sdk.blocks.attention.decode_attn_quant.attn_dq_requant_cached
 sdk.blocks.attention.lane_attn.chain_cache
 sdk.blocks.attention.sdpa.nax_sdpa_avail_cache
+sdk.blocks.attention.sparse_block.decode.zero_place_arr
 sdk.blocks.dit.w8a8.signs_cache
 sdk.blocks.gdn.decode.k1_cache
 sdk.blocks.gdn.decode.k1f_cache
