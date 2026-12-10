@@ -4,6 +4,7 @@
 //! value-column slice's FP32 state resident in NAX cooperative-tensor registers.
 
 const std = @import("std");
+const env = @import("../../../env.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
@@ -18,7 +19,6 @@ pub const GDN_WY_NAX_PREP_SOURCE = kernelSource("kernels/gdn/gdn_wy_nax_prep.met
 pub const GDN_WY_NAX_SCAN_SOURCE = kernelSource("kernels/gdn/gdn_wy_nax_scan.metal");
 
 pub const GDN_WY_CHUNK: c_int = 64;
-pub const GDN_WY_BV: c_int = 32;
 pub const GDN_WY_NS: c_int = 4;
 pub const GDN_WY_PREP_NSG: c_int = 4;
 pub const GDN_WY_SCAN_NSG: c_int = 8;
@@ -33,7 +33,16 @@ pub const WyResult = struct { y: mlx.mlx_array, state: mlx.mlx_array };
 var wy_prep_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_engaged_logged: bool = false;
-pub var gdn_wy_nax_override: ?bool = null;
+var wy_env_cache: ?bool = null;
+
+/// Peak transient bytes held by `gdnWyNax` between Pass 1 and Pass 2 for one live layer:
+/// `M` and `P` (`2 * [B, Hv, nc, C*C]` bf16) plus `G_out` (`[B, Hv, nc, C]` f32).
+pub fn gdnWyNaxTransientBytes(batch: u64, hv: u64, seq_len: u64) u64 {
+    if (seq_len < @as(u64, @intCast(GDN_WY_MIN_SEQ)) or batch == 0 or hv == 0) return 0;
+    const c: u64 = @intCast(GDN_WY_CHUNK);
+    const nc = (seq_len + c - 1) / c;
+    return batch * hv * nc * (2 * c * c * 2 + c * 4);
+}
 
 pub fn gdnWyNaxEligible(
     seq_len: c_int,
@@ -55,7 +64,11 @@ pub fn gdnWyNaxEligible(
 }
 
 pub fn gdnWyNaxEnabled() bool {
-    return gdn_wy_nax_override orelse naxAvailable();
+    if (!naxAvailable()) return false;
+    if (wy_env_cache) |v| return v;
+    const v = env.notOff(.MLX_SERVE_GDN_WY_NAX);
+    wy_env_cache = v;
+    return v;
 }
 
 fn getPrepKernel() !mlx.mlx_fast_metal_kernel {

@@ -29,6 +29,8 @@ const prep_launch: metal.Launch = .{
     .tg_bytes = wy.GDN_WY_PREP_TG_BYTES,
     .m1 = 1024,
     .m2 = 1024,
+    .offline = false,
+    .min_gen = 17,
 };
 
 const scan_launch: metal.Launch = .{
@@ -40,6 +42,8 @@ const scan_launch: metal.Launch = .{
     .tg_bytes = wy.GDN_WY_SCAN_TG_BYTES,
     .m1 = 1024,
     .m2 = 1024,
+    .offline = false,
+    .min_gen = 17,
 };
 
 // Planted control: omits the per-chunk state decay `ct_S[e] *= gl`, so gate `.shapes` must fail.
@@ -60,6 +64,8 @@ const scan_bad_launch: metal.Launch = .{
     .tg_bytes = wy.GDN_WY_SCAN_TG_BYTES,
     .m1 = 1024,
     .m2 = 1024,
+    .offline = false,
+    .min_gen = 17,
 };
 
 const Mode = enum { prep_g, scan_y, scan_state };
@@ -169,11 +175,13 @@ const WyFixture = struct {
         self.beta = try a.alloc(f64, T * HV);
         self.st0 = try a.alloc(f64, HV * DV * DK);
 
-        for (self.q) |*x| x.* = host.round(.bfloat16, .{ .v = (rng.float(f64) * 2.0 - 1.0) * 0.03, .e = 0 }).v;
-        for (self.k) |*x| x.* = host.round(.bfloat16, .{ .v = (rng.float(f64) * 2.0 - 1.0) * 0.06, .e = 0 }).v;
+        // Production-scale normalized k/q (`||k|| ~ 1` over Dk=128 -> entries ~0.15) and
+        // beta up to 1.5 so `A = beta * exp(dG) * (K K^T)` is non-trivial and `(I+A)^{-1}` is genuinely exercised.
+        for (self.q) |*x| x.* = host.round(.bfloat16, .{ .v = (rng.float(f64) * 2.0 - 1.0) * 0.12, .e = 0 }).v;
+        for (self.k) |*x| x.* = host.round(.bfloat16, .{ .v = (rng.float(f64) * 2.0 - 1.0) * 0.15, .e = 0 }).v;
         for (self.v) |*x| x.* = host.round(.bfloat16, .{ .v = (rng.float(f64) * 2.0 - 1.0) * 0.25, .e = 0 }).v;
-        for (self.g) |*x| x.* = @floatCast(@as(f32, @floatCast(@exp(-rng.float(f64) * 0.15))));
-        for (self.beta) |*x| x.* = @floatCast(@as(f32, @floatCast(0.1 + rng.float(f64) * 0.6)));
+        for (self.g) |*x| x.* = @floatCast(@as(f32, @floatCast(@exp(-rng.float(f64) * 0.08))));
+        for (self.beta) |*x| x.* = @floatCast(@as(f32, @floatCast(0.3 + rng.float(f64) * 1.1)));
         for (self.st0) |*x| x.* = @floatCast(@as(f32, @floatCast((rng.float(f64) * 2.0 - 1.0) * 0.05)));
 
         if (fill == .nonfinite) {

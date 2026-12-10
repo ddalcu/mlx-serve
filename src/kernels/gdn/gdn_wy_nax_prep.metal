@@ -129,7 +129,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
     if (hf == 0) m_out[i * C + (H + j)] = (bfloat)0.0f;
   }
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
+threadgroup_barrier(mem_flags::mem_device);
 
 constexpr auto desc_hh = mpp::tensor_ops::matmul2d_descriptor(
     H, H, H, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);

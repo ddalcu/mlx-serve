@@ -5,6 +5,7 @@ const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const gather_mod = @import("qsa/gather.zig");
 const score_mod = @import("../../sdk/blocks/attention/sparse_block/score.zig");
+const wy_nax = @import("../../sdk/blocks/gdn/wy_nax.zig");
 const attn256 = @import("../../sdk/blocks/attention/attn256.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const qconfig = @import("config.zig");
@@ -50,10 +51,16 @@ pub fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(
     };
 }
 
-/// The QSA transient a prefill chunk adds beside the dense terms, at the real prompt length.
+/// The QSA and WY-NAX GDN transients a prefill chunk adds beside the dense terms, at the real prompt length.
 fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
     const cfg = engineConfig(p);
-    return qsaMaskBytes(&cfg, @min(chunk, @max(seq, 1)), seq);
+    const fwd = @min(chunk, @max(seq, 1));
+    const qsa = qsaMaskBytes(&cfg, fwd, seq);
+    const wy = if (wy_nax.gdnWyNaxEnabled() and cfg.linear_num_value_heads > 0)
+        wy_nax.gdnWyNaxTransientBytes(1, cfg.linear_num_value_heads, fwd)
+    else
+        0;
+    return qsa + wy;
 }
 
 fn batchedKvLen(p: *const abi.Parsed, kv: u32, gather_on: bool, min: u32) callconv(.c) u32 {
@@ -80,7 +87,11 @@ test "qwen4_exp bill: every term is the engine's arithmetic on the shipped pack"
     try t.expect(b.fixed_slot_bytes > 0);
     try t.expectEqual(bills.statePerTokenBilled(&want), b.state_per_token);
     try t.expectEqual(want.ssmCheckpointBytes(), b.ssm_checkpoint);
-    try t.expectEqual(qsaMaskBytes(&want, 4096, 100_000), b.prefill_bytes.?(&p, 100_000, 4096, 0, 0));
+    const want_wy = if (wy_nax.gdnWyNaxEnabled() and want.linear_num_value_heads > 0)
+        wy_nax.gdnWyNaxTransientBytes(1, want.linear_num_value_heads, 4096)
+    else
+        0;
+    try t.expectEqual(qsaMaskBytes(&want, 4096, 100_000) + want_wy, b.prefill_bytes.?(&p, 100_000, 4096, 0, 0));
     try t.expectEqual(want.batchedEffectiveKvLen(50_000, true, 4096), b.batched_kv_len.?(&p, 50_000, true, 4096));
     try t.expectEqual(@as(u32, 2048 + 4), b.batched_kv_len.?(&p, 50_000, true, 4096));
 }
