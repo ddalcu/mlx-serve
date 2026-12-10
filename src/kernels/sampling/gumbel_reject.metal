@@ -303,7 +303,7 @@ if (!is_stoch) {
       if (v > -INFINITY) {
         const uint k = msv_float_key(v);
         if (k > last_k_p || (k == last_k_p && id <= last_i_p)) {
-          const float sp = v + msv_draw_gumbel(id, bk0, bk1);
+          const float sp = (v - m_p) + msv_draw_gumbel(id, bk0, bk1);
           if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; }
         }
       }

@@ -866,7 +866,7 @@ pub fn stopPending(v: Verdict, ids: []const u32, stops: []const u32) Verdict {
 /// row's floor, no uniform drawn, and the first reject is a draw from p itself.
 pub fn stochasticVerdict(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, accepted_cap: u32, law: ?mlx.mlx_array, rule: Rule) !Verdict {
     if (env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling)) return serialVerdict(self, vl_g, verify, vocab, accepted_cap);
-    if (rule == .exact and law == null and verify.len > 1 and verify.len <= gumbel_reject.MAX_ROWS and mlx.metalKernelsAvailable() and !mlx.virtualGpu()) {
+    if (rule == .exact and law == null and verify.len > 1 and verify.len <= gumbel_reject.MAX_ROWS and mlx.streamIsGpu(self.xfm.s) and !mlx.virtualGpu()) {
         const sp = self.nextDraw();
         const s = self.xfm.s;
         var suppressed: mlx.mlx_array = .{ .ctx = null };

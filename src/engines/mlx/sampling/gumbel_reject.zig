@@ -190,7 +190,7 @@ pub fn cpuReferencePointMass(
         if (!(it.v > -std.math.inf(f32))) break;
         const keep = (rank == 0) or ((sp.top_p >= 1.0 or above < p_lim) and (min_p <= 0.0 or it.v - m >= lmp));
         if (keep) {
-            const s = it.v + drawGumbel(it.id, bk0, bk1);
+            const s = (it.v - m) + drawGumbel(it.id, bk0, bk1);
             if (s > best_s or (s == best_s and it.id < best_id)) {
                 best_s = s;
                 best_id = it.id;
@@ -302,5 +302,31 @@ test "gumbel_reject: route-2 flat vocab V=2048 top_p=0 keeps only token 0" {
         try mlx.check(mlx.mlx_array_eval(out));
         const got = mlx.mlx_array_data_uint32(out) orelse return error.MlxArrayDataNull;
         try testing.expectEqual(@as(u32, 0), got[0]);
+    }
+}
+
+test "gumbel_reject: large logit offset preserves Gumbel noise" {
+    const sp: SamplingParams = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0 };
+    const zero = [_]f32{ 0.0, 0.0 };
+    const big = [_]f32{ 1e8, 1e8 };
+    const ref0 = try cpuReferencePointMass(testing.allocator, &zero, 0, false, sp, 0, 77);
+    const ref1 = try cpuReferencePointMass(testing.allocator, &big, 0, false, sp, 0, 77);
+    try testing.expectEqual(ref0.tok, ref1.tok);
+    if (!mlx.noGpuBackend() and !mlx.virtualGpu()) {
+        const s = mlx.gpuStream();
+        const a0 = mlx.mlx_array_new_data(&zero, &[_]c_int{ 1, 2 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(a0);
+        const a1 = mlx.mlx_array_new_data(&big, &[_]c_int{ 1, 2 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(a1);
+        const o0 = try sample1Row(a0, sp, 0, 77, s);
+        defer _ = mlx.mlx_array_free(o0);
+        const o1 = try sample1Row(a1, sp, 0, 77, s);
+        defer _ = mlx.mlx_array_free(o1);
+        try mlx.check(mlx.mlx_array_eval(o0));
+        try mlx.check(mlx.mlx_array_eval(o1));
+        const p0 = mlx.mlx_array_data_uint32(o0) orelse return error.MlxArrayDataNull;
+        const p1 = mlx.mlx_array_data_uint32(o1) orelse return error.MlxArrayDataNull;
+        try testing.expectEqual(ref0.tok, p0[0]);
+        try testing.expectEqual(ref0.tok, p1[0]);
     }
 }

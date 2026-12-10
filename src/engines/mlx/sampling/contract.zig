@@ -432,5 +432,6 @@ test "kernel contract sampling gates 1-4: all sampling kernels pass gates 1-4" {
     var t: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
     std.debug.print("SUMMARY sampling gates 1-4: {d}/{d} passed\n", .{ t.passed, t.kernels });
+    try std.testing.expectEqual(set.kernels.items.len, t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
