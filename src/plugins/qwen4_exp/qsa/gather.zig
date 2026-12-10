@@ -163,6 +163,18 @@ var qsa_nax_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_nax_range_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_nax_range_combine_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_nax_range_logged: bool = false;
+var qsa_nax_range_failed: bool = false;
+
+/// Transient bytes held by the range-split partial accumulators (`[1, nsplit, Hq, S, 256]` f32
+/// plus `[1, nsplit, Hq, S]` max/sum f32) when range slicing engages for one live layer.
+pub fn qsaNaxRangeTransientBytes(q_len: u64, kv_len: u64, n_heads: u64, gqa: c_int) u64 {
+    if (!qsaNaxReady() or qsa_nax_range_failed) return 0;
+    const ql: c_int = @intCast(@min(q_len, std.math.maxInt(c_int)));
+    const kvl: c_int = @intCast(@min(kv_len, std.math.maxInt(c_int)));
+    const nsplit = qsaNaxRangeSplitCount(ql, kvl, qsaNaxPaired(gqa));
+    if (nsplit <= 1) return 0;
+    return @as(u64, @intCast(nsplit)) * n_heads * q_len * (256 + 2) * 4;
+}
 pub var qsa_nax_override: ?bool = null;
 pub var qsa_nax_range_override: ?bool = null;
 
@@ -388,6 +400,22 @@ fn qsaNaxProbeHeads(s: mlx.mlx_stream, hq: c_int) bool {
     if (!(max_nax <= @max(1.5 * max_stock, QSA_NAX_PROBE_FLOOR))) {
         log.info("[qsa-gather] disabled: probe mismatch (nax vs stock)\n", .{});
         return false;
+    }
+    // Also probe the range-split variant: a mismatch disables range-split while keeping single-pass NAX armed.
+    const one_p = [_]c_int{1};
+    const scl_p = mlx.mlx_array_new_data(&[_]f32{scale}, &one_p, 1, .float32);
+    defer _ = mlx.mlx_array_free(scl_p);
+    if (qsaNaxRangeSplit(s, q, k, v, scl_p, blocks, &[_]c_int{ 1, hq, 16, 256 }, 2, 8, 4)) |r_out| {
+        defer _ = mlx.mlx_array_free(r_out);
+        if (mlx.mlx_array_eval(r_out) != 0 or !qsaProbeAllFinite(s, r_out)) {
+            qsa_nax_range_failed = true;
+        } else if (qsaProbeMaxAbsDiff(s, r_out, ref)) |max_r| {
+            if (!(max_r <= @max(1.5 * max_stock, QSA_NAX_PROBE_FLOOR))) qsa_nax_range_failed = true;
+        } else {
+            qsa_nax_range_failed = true;
+        }
+    } else |_| {
+        qsa_nax_range_failed = true;
     }
     return true;
 }
@@ -656,15 +684,18 @@ pub fn gatherQsa256(
     const scl_data = [_]f32{scale};
     const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
     defer _ = mlx.mlx_array_free(scl);
-    if (use_nax) {
+    if (use_nax and !qsa_nax_range_failed) {
         const r_nsplit = qsaNaxRangeSplitCount(qs[2], ks[2], paired);
         if (r_nsplit > 1) {
-            const out = try qsaNaxRangeSplit(s, q_c, k, v, scl, b_c, qs, ks[1], gqa, r_nsplit);
-            if (!qsa_nax_range_logged) {
-                qsa_nax_range_logged = true;
-                log.info("[qsa-gather] engaged: msv_qsa_nax_range (paired, R={d}) S={d} kv={d} blocks={d}\n", .{ r_nsplit, qs[2], ks[2], bs[2] });
+            if (qsaNaxRangeSplit(s, q_c, k, v, scl, b_c, qs, ks[1], gqa, r_nsplit)) |out| {
+                if (!qsa_nax_range_logged) {
+                    qsa_nax_range_logged = true;
+                    log.info("[qsa-gather] engaged: msv_qsa_nax_range (paired, R={d}) S={d} kv={d} blocks={d}\n", .{ r_nsplit, qs[2], ks[2], bs[2] });
+                }
+                return out;
+            } else |_| {
+                qsa_nax_range_failed = true;
             }
-            return out;
         }
     }
     const nsg = qsaGatherNsg(use_nax, paired, gqa);

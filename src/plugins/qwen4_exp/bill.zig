@@ -29,8 +29,11 @@ pub fn qsaMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64
     if (config.indexer_budget == 0) return 0;
     // Prefill widths gather by block index (row-chunked score sheet, no
     // [S, kv] mask); decode/verify widths still build the dense mask.
-    if (fwd >= attn256.FUSED256_MIN_Q_LEN and gather_mod.qsaGatherEnabled())
-        return score_mod.qsaPrefillTransientBytes(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim);
+    if (fwd >= attn256.FUSED256_MIN_Q_LEN and gather_mod.qsaGatherEnabled()) {
+        const gqa: c_int = if (config.num_key_value_heads > 0) @intCast(@divTrunc(config.num_attention_heads, config.num_key_value_heads)) else 0;
+        return score_mod.qsaPrefillTransientBytes(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim) +
+            gather_mod.qsaNaxRangeTransientBytes(fwd, kv, config.num_attention_heads, gqa);
+    }
     return QSA_MASK_BYTES_PER_KEY * fwd * kv * 5 / 4;
 }
 

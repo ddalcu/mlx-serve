@@ -72,12 +72,13 @@
 
     // Blocks to walk: the selection then the tail; paired, the ascending union of both rows' lists (each list
     // the selection then the tail), an entry the block | row 0's visible tokens << 24 | row 1's << 27.
+    int U = nsel + (ntail > 0 ? 1 : 0);
 #ifdef QSA_NAX_RANGE_SPLIT
-    // Restrict each slice's merge to the KV block range [b_lo, b_hi) before deduplicating.
     const int tot_blk = (kL + 3) >> 2;
     const int b_lo = int((int64_t(jsp) * tot_blk) / NSPLIT);
     const int b_hi = int((int64_t(jsp + 1) * tot_blk) / NSPLIT);
-    int U = 0;
+    U = 0;
+#endif
     if (PAIR) {
       const int tid = dh * 32 + lane;
       const device int* blk1 = blk + blocks_strides[1];
@@ -88,6 +89,7 @@
       const int LB_all = nsel1 + (ntail1 > 0 ? 1 : 0);
       auto ea_all = [&](int i) -> int { return i < nsel ? blk[i] : complete; };
       auto eb_all = [&](int j) -> int { return j < nsel1 ? blk1[j] : c1; };
+#ifdef QSA_NAX_RANGE_SPLIT
       auto find_a = [&](int target) -> int {
         int lo = 0, hi = LA_all;
         while (lo < hi) {
@@ -108,6 +110,12 @@
       const int a1 = find_a(b_hi);
       const int b0 = find_b(b_lo);
       const int b1 = find_b(b_hi);
+#else
+      const int a0 = 0;
+      const int a1 = LA_all;
+      const int b0 = 0;
+      const int b1 = LB_all;
+#endif
       const int LA = a1 - a0;
       const int LB = b1 - b0;
       if (LA + LB > 0) {
@@ -129,6 +137,7 @@
           }
           return lo;
         };
+        // dpre[j]: row 1's entries before j that row 0 also lists.
         const int run = (LB + 63) >> 6;
         const int j0 = tid * run;
         uint dup = 0;
@@ -171,77 +180,6 @@
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
     }
-#else
-    int U = nsel + (ntail > 0 ? 1 : 0);
-    if (PAIR) {
-      const int tid = dh * 32 + lane;
-      const device int* blk1 = blk + blocks_strides[1];
-      const int c1 = (p + 2) >> 2;
-      const int nsel1 = has1 ? min(TOPK, c1) : 0;
-      const int ntail1 = has1 ? p + 2 - (c1 << 2) : 0;
-      const int LA = U;
-      const int LB = nsel1 + (ntail1 > 0 ? 1 : 0);
-      auto ea = [&](int i) -> int { return i < nsel ? blk[i] : complete; };
-      auto eb = [&](int j) -> int { return j < nsel1 ? blk1[j] : c1; };
-      auto lowA = [&](int x) -> int {
-        int lo = 0, hi = LA;
-        while (lo < hi) {
-          const int m = (lo + hi) >> 1;
-          if (ea(m) < x) lo = m + 1; else hi = m;
-        }
-        return lo;
-      };
-      auto lowB = [&](int x) -> int {
-        int lo = 0, hi = LB;
-        while (lo < hi) {
-          const int m = (lo + hi) >> 1;
-          if (eb(m) < x) lo = m + 1; else hi = m;
-        }
-        return lo;
-      };
-      // dpre[j]: row 1's entries before j that row 0 also lists (a run of RUN entries a thread).
-      constexpr int RUN = (TOPK + 1 + 63) / 64;
-      const int j0 = tid * RUN;
-      uint dup = 0;
-      int c = 0;
-      for (int r = 0; r < RUN && j0 + r < LB; ++r) {
-        const int x = eb(j0 + r);
-        const int l = lowA(x);
-        if (l < LA && ea(l) == x) {
-          dup |= 1u << r;
-          ++c;
-        }
-      }
-      int pre = simd_prefix_exclusive_sum(c);
-      const int tot = simd_sum(c);
-      if (lane == 0) sg_tot[dh] = tot;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (dh == 1) pre += sg_tot[0];
-      const int dups = sg_tot[0] + sg_tot[1];
-      for (int r = 0; r < RUN && j0 + r < LB; ++r) {
-        dpre[j0 + r] = ushort(pre);
-        pre += (dup >> r) & 1;
-      }
-      if (tid == 0) dpre[LB] = ushort(dups);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (int i = tid; i < LA; i += 64) {
-        const int x = ea(i);
-        const int l = lowB(x);
-        const bool both = l < LB && eb(l) == x;
-        const uint n0 = i < nsel ? 4 : ntail;
-        const uint n1 = both ? (l < nsel1 ? 4 : ntail1) : 0;
-        uni[i + l - dpre[l]] = uint(x) | n0 << 24 | n1 << 27;
-      }
-      for (int j = tid; j < LB; j += 64) {
-        const int x = eb(j);
-        const int l = lowA(x);
-        if (l < LA && ea(l) == x) continue;
-        uni[j - dpre[j] + l] = uint(x) | uint(j < nsel1 ? 4 : ntail1) << 27;
-      }
-      U = LA + LB - dups;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-#endif
     const int nsteps = (U + SB - 1) / SB;
 
     constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
