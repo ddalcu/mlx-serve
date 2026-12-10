@@ -1390,6 +1390,17 @@
 "Reset" = "重置";
 "Reset ALL settings to defaults?" = "将全部设置恢复为默认值？";
 "Reset All Settings" = "重置所有设置";
+"Export Settings…" = "导出设置…";
+"Import Settings…" = "导入设置…";
+"Import" = "导入";
+"Save every setting to a file, or load them from one. The API key, Telegram bot and voice clip stay on this Mac." = "将所有设置保存到文件，或从文件载入。API 密钥、Telegram 机器人和语音片段只保留在这台 Mac 上。";
+"Replace your settings?" = "替换你的设置？";
+"Every setting and request default takes the file's value. The API key, Telegram bot and voice clip stay as they are." = "所有设置和请求默认值都将采用文件中的值。API 密钥、Telegram 机器人和语音片段保持不变。";
+"Could not export settings: %@" = "无法导出设置：%@";
+"Could not import settings: %@" = "无法导入设置：%@";
+"The file is damaged or holds a value Settings cannot use." = "文件已损坏，或包含设置无法使用的值。";
+"This is not an MLX Serve settings file." = "这不是 MLX Serve 设置文件。";
+"A newer MLX Serve wrote this file. Update the app, then import it again." = "此文件由更新版本的 MLX Serve 写入。请更新应用后再导入。";
 "Reset Sandbox…" = "重置沙盒…";
 "Reset lock" = "重置锁定";
 "Reset sandbox" = "重置沙盒";

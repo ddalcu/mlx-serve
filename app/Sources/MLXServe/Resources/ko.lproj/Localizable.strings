@@ -124,6 +124,17 @@
 "Say this to hand the conversation to %@. Blank uses the app's own phrase." = "이 문구를 말하면 대화를 %@에게 넘깁니다. 비워 두면 앱 기본 문구를 사용합니다.";
 "MiniMax's full-song model: an 8B language model writes the music frame by frame from your style prompt and lyrics, then a diffusion decoder renders it. Slower than ACE-Step, strongest vocals." = "MiniMax의 전곡 모델: 8B 언어 모델이 스타일 프롬프트와 가사로부터 음악을 프레임 단위로 작성하고, 디퓨전 디코더가 이를 렌더링합니다. ACE-Step보다 느리지만 보컬이 가장 뛰어납니다.";
 "Reset All Settings" = "모든 설정 재설정";
+"Export Settings…" = "설정 내보내기…";
+"Import Settings…" = "설정 가져오기…";
+"Import" = "가져오기";
+"Save every setting to a file, or load them from one. The API key, Telegram bot and voice clip stay on this Mac." = "모든 설정을 파일로 저장하거나 파일에서 불러옵니다. API 키, Telegram 봇, 음성 클립은 이 Mac에만 남습니다.";
+"Replace your settings?" = "설정을 바꾸시겠습니까?";
+"Every setting and request default takes the file's value. The API key, Telegram bot and voice clip stay as they are." = "모든 설정과 요청 기본값이 파일의 값으로 바뀝니다. API 키, Telegram 봇, 음성 클립은 그대로 유지됩니다.";
+"Could not export settings: %@" = "설정을 내보낼 수 없습니다: %@";
+"Could not import settings: %@" = "설정을 가져올 수 없습니다: %@";
+"The file is damaged or holds a value Settings cannot use." = "파일이 손상되었거나 설정에서 사용할 수 없는 값이 있습니다.";
+"This is not an MLX Serve settings file." = "MLX Serve 설정 파일이 아닙니다.";
+"A newer MLX Serve wrote this file. Update the app, then import it again." = "더 새로운 MLX Serve가 이 파일을 만들었습니다. 앱을 업데이트한 뒤 다시 가져오세요.";
 "Speech & sound" = "음성 및 사운드";
 "Quality" = "품질";
 "Anything you want on the row: your name, a nickname, what else was running." = "행에 표시할 내용: 이름, 닉네임, 함께 실행 중이던 것 등.";

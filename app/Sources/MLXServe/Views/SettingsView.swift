@@ -412,6 +412,7 @@ private struct NoSearchResults: View {
 
 /// Restores the fields of whatever the sidebar has selected — that one section,
 /// or (under "All Settings") the whole screen, keeping the Telegram bot token.
+/// Under "All Settings" it also holds Export and Import Settings.
 private struct ResetDefaultsFooter: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.settingsSelection) private var selection
@@ -430,9 +431,10 @@ private struct ResetDefaultsFooter: View {
 
     var body: some View {
         if !hidden {
-            SearchableRow(searchText: [label, helpText],
+            SearchableRow(searchText: [label, helpText] + (selection == .all ? SettingsTransferButtons.searchText : []),
                           separatorGap: nil) {
-                HStack {
+                HStack(alignment: .firstTextBaseline) {
+                    if selection == .all { SettingsTransferButtons() }
                     Spacer()
                     Button(role: .destructive) {
                         showConfirm = true
@@ -444,7 +446,7 @@ private struct ResetDefaultsFooter: View {
                     .help(helpText)
                 }
                 .padding(.top, 4)
-                .overlay(alignment: .bottomLeading) {
+                .overlay(alignment: .bottomTrailing) {
                     if let resetError { Text(verbatim: resetError).font(.app(.caption)).foregroundStyle(.red) }
                 }
                 .confirmationDialog(
@@ -470,6 +472,86 @@ private struct ResetDefaultsFooter: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Export and import
+
+/// Export Settings writes `SettingsTransfer`'s file; Import Settings reads one
+/// back after a confirmation, through the same `serverOptions` save every edit takes.
+private struct SettingsTransferButtons: View {
+    @EnvironmentObject var appState: AppState
+    private typealias Imported = (options: ServerOptions, generationDefaults: GenerationDefaults?)
+    @State private var pending: Imported?
+    @State private var error: String?
+
+    private static let help = "Save every setting to a file, or load them from one. The API key, Telegram bot and voice clip stay on this Mac."
+    static let searchText = ["Export Settings…", "Import Settings…", help]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Button { exportSettings() } label: {
+                    Label("Export Settings…", systemImage: "square.and.arrow.up").font(.app(.body))
+                }
+                Button { chooseImport() } label: {
+                    Label("Import Settings…", systemImage: "square.and.arrow.down").font(.app(.body))
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help(L10n.text(Self.help))
+            if let error { Text(verbatim: error).font(.app(.caption)).foregroundStyle(.red) }
+        }
+        .confirmationDialog(
+            L10n.text("Replace your settings?"),
+            isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+            titleVisibility: .visible,
+            presenting: pending
+        ) { imported in
+            Button(role: .destructive) { applyImport(imported) } label: { Text("Import")
+                .font(.app(.body)) }
+            .keyboardShortcut(.defaultAction)
+            Button(role: .cancel) { pending = nil } label: { Text("Cancel")
+                .font(.app(.body)) }
+        } message: { _ in
+            Text("Every setting and request default takes the file's value. The API key, Telegram bot and voice clip stay as they are.")
+                .font(.app(.callout))
+        }
+    }
+
+    private func exportSettings() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "mlx-serve-settings.json"
+        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
+        do {
+            let data = try SettingsTransfer.export(appState.serverOptions,
+                                                   generationDefaults: GenerationDefaultsFile.load())
+            try data.write(to: url, options: .atomic)
+            error = nil
+        } catch { self.error = L10n.format("Could not export settings: %@", error.localizedDescription) }
+    }
+
+    private func chooseImport() {
+        let panel = OpenPanel.make()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
+        do {
+            pending = try SettingsTransfer.read(Data(contentsOf: url), keeping: appState.serverOptions)
+            error = nil
+        } catch { self.error = L10n.format("Could not import settings: %@", error.localizedDescription) }
+    }
+
+    private func applyImport(_ imported: Imported) {
+        pending = nil
+        do {
+            if let profile = imported.generationDefaults { try GenerationDefaultsFile.save(profile) }
+            appState.serverOptions = imported.options
+            error = nil
+        } catch { self.error = L10n.format("Could not import settings: %@", error.localizedDescription) }
     }
 }
 
@@ -2508,7 +2590,7 @@ private struct SpecDecodeSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.pldDraftLen)
             ) {
-                Stepper(value: opts.pldDraftLen, in: 1...16) {
+                Stepper(value: opts.pldDraftLen, in: ServerOptions.Bounds.pldDraftLen) {
                     Text("\(appState.serverOptions.pldDraftLen)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2521,7 +2603,7 @@ private struct SpecDecodeSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.pldKeyLen)
             ) {
-                Stepper(value: opts.pldKeyLen, in: 1...8) {
+                Stepper(value: opts.pldKeyLen, in: ServerOptions.Bounds.pldKeyLen) {
                     Text("\(appState.serverOptions.pldKeyLen)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2634,7 +2716,7 @@ private struct PerformanceSectionContent: View {
                 isDirty: dirty.dirty(\.maxConcurrent)
             ) {
                 VStack(alignment: .trailing, spacing: 4) {
-                    Stepper(value: opts.maxConcurrent, in: 1...8) {
+                    Stepper(value: opts.maxConcurrent, in: ServerOptions.Bounds.maxConcurrent) {
                         Text("\(appState.serverOptions.maxConcurrent)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -2729,7 +2811,7 @@ private struct MemorySectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.maxResidentModels)
             ) {
-                Stepper(value: opts.maxResidentModels, in: 1...8) {
+                Stepper(value: opts.maxResidentModels, in: ServerOptions.Bounds.maxResidentModels) {
                     Text("\(appState.serverOptions.maxResidentModels)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2822,7 +2904,7 @@ private struct MemorySectionContent: View {
                     explainer: m.explainer + capNote,
                     isDirty: dirty.dirty(\.prefixCacheEntries)
                 ) {
-                    Stepper(value: opts.prefixCacheEntries, in: 1...16) {
+                    Stepper(value: opts.prefixCacheEntries, in: ServerOptions.Bounds.prefixCacheEntries) {
                         Text("\(appState.serverOptions.prefixCacheEntries)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -2926,7 +3008,7 @@ private struct NeuralEngineSectionContent: View {
         }
         if let m = meta["aneSlots"] {
             SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.aneSlots)) {
-                Stepper(value: opts.aneSlots, in: 1...4) {
+                Stepper(value: opts.aneSlots, in: ServerOptions.Bounds.aneSlots) {
                     Text("\(appState.serverOptions.aneSlots)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2952,7 +3034,7 @@ private struct CommonPerformanceSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.tokenizeCacheEntries)
             ) {
-                Stepper(value: opts.tokenizeCacheEntries, in: 0...32) {
+                Stepper(value: opts.tokenizeCacheEntries, in: ServerOptions.Bounds.tokenizeCacheEntries) {
                     Text("\(appState.serverOptions.tokenizeCacheEntries)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -3015,7 +3097,7 @@ private struct EnginesSectionContent: View {
             }
             if let m = meta["llamaCacheEntries"] {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaCacheEntries)) {
-                    Stepper(value: opts.llamaCacheEntries, in: 1...8) {
+                    Stepper(value: opts.llamaCacheEntries, in: ServerOptions.Bounds.llamaCacheEntries) {
                         Text("\(appState.serverOptions.llamaCacheEntries)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -3023,7 +3105,7 @@ private struct EnginesSectionContent: View {
             }
             if let m = meta["llamaMtpDrafts"] {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaMtpDrafts)) {
-                    Stepper(value: opts.llamaMtpDrafts, in: 0...8) {
+                    Stepper(value: opts.llamaMtpDrafts, in: ServerOptions.Bounds.llamaMtpDrafts) {
                         Text(appState.serverOptions.llamaMtpDrafts == 0 ? L10n.text("Off") : "\(appState.serverOptions.llamaMtpDrafts)")
                             .font(.app(.body).monospacedDigit())
                     }
