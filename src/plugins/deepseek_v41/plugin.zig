@@ -355,7 +355,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     errdefer closeBank(m);
     m.vision_dir = if (lazy_tower) try gpa.dupeSentinel(u8, ctx.model_dir.slice(), 0) else null;
     errdefer if (m.vision_dir) |d| gpa.free(d);
-    m.tower = if (c.dsv41_vision and taken == null and !lazy_tower) try vision.Dsv41Vision.init(gpa, m.cfg, &m.weights) else null;
+    m.tower = if (c.dsv41_vision and taken == null and !lazy_tower) try vision.Dsv41Vision.initWithQuant(gpa, m.cfg, &m.weights, quant) else null;
     if (lazy_tower) std.log.info("deepseek_v41: the vision tower is read from the pack for each image, not resident", .{});
     return m;
 }
