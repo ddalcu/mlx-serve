@@ -75,6 +75,13 @@ fn fastConfigs(key: FastCfgKey) !FastCfgs {
     try fast_cfg_cache.put(std.heap.c_allocator, key, cfgs);
     return cfgs;
 }
+const FastKernels = struct {
+    max: mlx.mlx_fast_metal_kernel,
+    hist: mlx.mlx_fast_metal_kernel,
+    gather: mlx.mlx_fast_metal_kernel,
+    final: mlx.mlx_fast_metal_kernel,
+};
+
 fn makeKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (slot.*) |k| return k;
     const in_n = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
@@ -85,6 +92,15 @@ fn makeKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []con
     if (k.ctx == null) return error.MetalKernelCompileFailed;
     slot.* = k;
     return k;
+}
+
+fn fastKernels() !FastKernels {
+    return .{
+        .max = try makeKernel(&max_kernel, "msv_gumbel_1row_max", &.{"logits"}, &.{"block_max"}, MAX_SOURCE),
+        .hist = try makeKernel(&hist_kernel, "msv_gumbel_1row_hist", &.{ "logits", "block_max", "fparams", "uparams", "keys" }, &.{ "row_m", "tg_hist", "tg_best_v", "tg_best_i" }, HIST_SOURCE),
+        .gather = try makeKernel(&gather_kernel, "msv_gumbel_1row_gather", &.{ "logits", "row_m", "tg_hist", "fparams", "uparams" }, &.{ "meta", "cand_k", "cand_e", "cand_i", "tg_rest" }, GATHER_SOURCE),
+        .final = try makeKernel(&final_kernel, "msv_gumbel_1row_final", &.{ "logits", "row_m", "meta", "cand_k", "cand_e", "cand_i", "tg_rest", "tg_best_v", "tg_best_i", "fparams", "uparams", "keys" }, &.{"tok"}, FINAL_SOURCE),
+    };
 }
 
 pub const MAX_ROWS: usize = 16;
@@ -225,11 +241,7 @@ pub fn sample1Row64(logits: mlx.mlx_array, sp: SamplingParams, k0: u32, k1: u32,
     const key_arr = mlx.mlx_array_new_data(&keys_v, &[_]c_int{2}, 1, .uint32);
     defer _ = mlx.mlx_array_free(key_arr);
 
-    const k_max = try makeKernel(&max_kernel, "msv_gumbel_1row_max", &.{"logits"}, &.{"block_max"}, MAX_SOURCE);
-    const k_hist = try makeKernel(&hist_kernel, "msv_gumbel_1row_hist", &.{ "logits", "block_max", "fparams", "uparams", "keys" }, &.{ "row_m", "tg_hist", "tg_best_v", "tg_best_i" }, HIST_SOURCE);
-    const k_gather = try makeKernel(&gather_kernel, "msv_gumbel_1row_gather", &.{ "logits", "row_m", "tg_hist", "fparams", "uparams" }, &.{ "meta", "cand_k", "cand_e", "cand_i", "tg_rest" }, GATHER_SOURCE);
-    const k_final = try makeKernel(&final_kernel, "msv_gumbel_1row_final", &.{ "logits", "row_m", "meta", "cand_k", "cand_e", "cand_i", "tg_rest", "tg_best_v", "tg_best_i", "fparams", "uparams", "keys" }, &.{"tok"}, FINAL_SOURCE);
-
+    const fk = try fastKernels();
     const cfgs = try fastConfigs(.{ .vocab = vocab, .dtype = dtype });
 
     var block_max = mlx.mlx_array_new();
@@ -240,7 +252,7 @@ pub fn sample1Row64(logits: mlx.mlx_array, sp: SamplingParams, k0: u32, k1: u32,
         defer _ = mlx.mlx_vector_array_free(iv);
         var ov = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(ov);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k_max, iv, cfgs.max, s));
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, fk.max, iv, cfgs.max, s));
         try mlx.check(mlx.mlx_vector_array_get(&block_max, ov, 0));
     }
     var row_m = mlx.mlx_array_new();
@@ -257,7 +269,7 @@ pub fn sample1Row64(logits: mlx.mlx_array, sp: SamplingParams, k0: u32, k1: u32,
         defer _ = mlx.mlx_vector_array_free(iv);
         var ov = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(ov);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k_hist, iv, cfgs.hist, s));
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, fk.hist, iv, cfgs.hist, s));
         try mlx.check(mlx.mlx_vector_array_get(&row_m, ov, 0));
         try mlx.check(mlx.mlx_vector_array_get(&tg_hist, ov, 1));
         try mlx.check(mlx.mlx_vector_array_get(&tg_best_v, ov, 2));
@@ -279,7 +291,7 @@ pub fn sample1Row64(logits: mlx.mlx_array, sp: SamplingParams, k0: u32, k1: u32,
         defer _ = mlx.mlx_vector_array_free(iv);
         var ov = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(ov);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k_gather, iv, cfgs.gather, s));
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, fk.gather, iv, cfgs.gather, s));
         try mlx.check(mlx.mlx_vector_array_get(&meta, ov, 0));
         try mlx.check(mlx.mlx_vector_array_get(&cand_k, ov, 1));
         try mlx.check(mlx.mlx_vector_array_get(&cand_e, ov, 2));
@@ -292,7 +304,7 @@ pub fn sample1Row64(logits: mlx.mlx_array, sp: SamplingParams, k0: u32, k1: u32,
         defer _ = mlx.mlx_vector_array_free(iv);
         var ov = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(ov);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k_final, iv, cfgs.final, s));
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, fk.final, iv, cfgs.final, s));
         var tok = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_vector_array_get(&tok, ov, 0));
         return tok;

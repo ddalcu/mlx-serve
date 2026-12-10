@@ -387,6 +387,481 @@ const Reject = struct {
     }
 };
 
+const one_row_dsv41: []const Shape = &.{ .{ .rows = 1, .n = 1, .k = 129280 }, .{ .rows = 1, .n = 1, .k = 248320 } };
+
+const one_row_max_launch: metal.Launch = .{
+    .name = "msv_gumbel_1row_max",
+    .inputs = &.{"logits"},
+    .outputs = &.{"block_max"},
+    .source = gr.MAX_SOURCE,
+    .header = gr.HEADER,
+    .tg_bytes = 8 * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+const one_row_hist_launch: metal.Launch = .{
+    .name = "msv_gumbel_1row_hist",
+    .inputs = &.{ "logits", "block_max", "fparams", "uparams", "keys" },
+    .outputs = &.{ "row_m", "tg_hist", "tg_best_v", "tg_best_i" },
+    .source = gr.HIST_SOURCE,
+    .header = gr.HEADER,
+    .tg_bytes = 8 * 4 + 8 * 4 + 4 + 32 * 8 * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+const one_row_gather_launch: metal.Launch = .{
+    .name = "msv_gumbel_1row_gather",
+    .inputs = &.{ "logits", "row_m", "tg_hist", "fparams", "uparams" },
+    .outputs = &.{ "meta", "cand_k", "cand_e", "cand_i", "tg_rest" },
+    .source = gr.GATHER_SOURCE,
+    .header = gr.HEADER,
+    .tg_bytes = 3 * 4 + 8 * 4 + 8 * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+const one_row_final_launch: metal.Launch = .{
+    .name = "msv_gumbel_1row_final",
+    .inputs = &.{ "logits", "row_m", "meta", "cand_k", "cand_e", "cand_i", "tg_rest", "tg_best_v", "tg_best_i", "fparams", "uparams", "keys" },
+    .outputs = &.{"tok"},
+    .source = gr.FINAL_SOURCE,
+    .header = gr.HEADER,
+    .tg_bytes = 2 * 32 * 32 * 4 + 4 * 4 + 2 * 4 + 32 * 4 + 3 * 1024 * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+fn hostBlockMax(logits: []const f64, out: *[64]f64) void {
+    const v = logits.len;
+    const chunk = (v + 63) / 64;
+    for (0..64) |g| {
+        const g0 = g * chunk;
+        const g1 = if (g0 < v) @min(g0 + chunk, v) else g0;
+        var mx: f32 = -std.math.inf(f32);
+        for (g0..g1) |i| {
+            const x: f32 = @floatCast(logits[i]);
+            if (!std.math.isNan(x) and x > mx) mx = x;
+        }
+        out[g] = mx;
+    }
+}
+
+fn hostDrawVal(x: f32) f32 {
+    return if (std.math.isNan(x)) -std.math.inf(f32) else @min(x, std.math.floatMax(f32));
+}
+
+fn hostHist(logits: []const f64, inv_t: f32, row_m: f32, hist: *[64 * 32]f64) u32 {
+    @memset(hist, 0);
+    if (!(row_m > -std.math.inf(f32))) return 0;
+    const v = logits.len;
+    const chunk = (v + 63) / 64;
+    var total: u32 = 0;
+    for (0..64) |g| {
+        const g0 = g * chunk;
+        const g1 = if (g0 < v) @min(g0 + chunk, v) else g0;
+        for (g0..g1) |i| {
+            const val = hostDrawVal(@as(f32, @floatCast(logits[i])) * inv_t);
+            if (val > -std.math.inf(f32)) {
+                const b: usize = @intFromFloat(@min(row_m - val, 31.0));
+                hist[g * 32 + b] += 1;
+                total += 1;
+            }
+        }
+    }
+    return total;
+}
+
+const OneRowMax = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    dt: mlx.mlx_dtype,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    logits: []f64 = &.{},
+    args: [1]mlx.mlx_array = undefined,
+    msg: [160]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype) OneRowMax {
+        return .{ .rig = metal.Rig.init(a), .launch = &one_row_max_launch, .dt = dt, .arena = .init(a) };
+    }
+    pub fn deinit(self: *OneRowMax) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+    pub fn geometry(self: *const OneRowMax, shape: Shape) ?metal.Geometry {
+        if (shape.rows != 1 or shape.k < 8192) return null;
+        var g = metal.Geometry{ .grid = .{ 64 * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{64}, .float32);
+        g.dtype("T", self.dt);
+        g.int("V", shape.k);
+        return g;
+    }
+    pub fn prepare(self: *OneRowMax, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        self.logits = try a.alloc(f64, shape.k);
+        for (self.logits) |*x| x.* = host.rt(self.dt, rng.floatNorm(f64) * 2 - 4);
+        if (fill == .nonfinite) host.plant(self.logits, 1, shape.k);
+        self.rig.reset();
+        self.args = .{try self.rig.input(self.dt, &.{@intCast(shape.k)}, self.logits)};
+        return true;
+    }
+    pub fn run(self: *OneRowMax) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+    pub fn count(_: *const OneRowMax) usize {
+        return 64;
+    }
+    pub fn reference(_: *const OneRowMax, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+    pub fn check(self: *OneRowMax, _: spec.Gate) ?[]const u8 {
+        var want: [64]f64 = undefined;
+        hostBlockMax(self.logits, &want);
+        const bytes = self.rig.outputBytes();
+        for (0..64) |g| {
+            const got: f32 = @bitCast(std.mem.readInt(u32, bytes[4 * g ..][0..4], .little));
+            const exp: f32 = @floatCast(want[g]);
+            if (got != exp) return std.fmt.bufPrint(&self.msg, "chunk {d}: got {d} want {d}", .{ g, got, exp }) catch "max mismatch";
+        }
+        return null;
+    }
+};
+
+const OneRowHist = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    sp: SamplingParams,
+    dt: mlx.mlx_dtype,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    logits: []f64 = &.{},
+    want_m: f32 = -std.math.inf(f32),
+    want_total: u32 = 0,
+    args: [5]mlx.mlx_array = undefined,
+    msg: [160]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, sp: SamplingParams, dt: mlx.mlx_dtype) OneRowHist {
+        return .{ .rig = metal.Rig.init(a), .launch = &one_row_hist_launch, .sp = sp, .dt = dt, .arena = .init(a) };
+    }
+    pub fn deinit(self: *OneRowHist) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+    pub fn geometry(self: *const OneRowHist, shape: Shape) ?metal.Geometry {
+        if (shape.rows != 1 or shape.k < 8192) return null;
+        var g = metal.Geometry{ .grid = .{ 64 * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{1}, .float32);
+        g.out(&.{64 * 32}, .uint32);
+        g.out(&.{64}, .float32);
+        g.out(&.{64}, .uint32);
+        g.unread = (1 << 2) | (1 << 3);
+        g.dtype("T", self.dt);
+        g.int("V", shape.k);
+        return g;
+    }
+    pub fn prepare(self: *OneRowHist, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        self.logits = try a.alloc(f64, shape.k);
+        for (self.logits) |*x| x.* = host.rt(self.dt, rng.floatNorm(f64) * 2 - 4);
+        if (fill == .nonfinite) host.plant(self.logits, 1, shape.k);
+        var bm: [64]f64 = undefined;
+        hostBlockMax(self.logits, &bm);
+        const inv_t: f32 = @floatCast(host.rt(.float32, 1.0 / @max(self.sp.temperature, 1e-6)));
+        var grm: f32 = -std.math.inf(f32);
+        for (bm) |x| {
+            const xf: f32 = @floatCast(x);
+            if (!std.math.isNan(xf) and xf > grm) grm = xf;
+        }
+        self.want_m = hostDrawVal(grm * inv_t);
+        var h_tmp: [64 * 32]f64 = undefined;
+        self.want_total = hostHist(self.logits, inv_t, self.want_m, &h_tmp);
+        const min_p = self.sp.min_p orelse 0.0;
+        const do_m: u32 = if (min_p > 0.0) 1 else 0;
+        const lmp: f64 = if (do_m != 0) @log(@max(min_p, 1e-38)) else -std.math.inf(f64);
+        const fparams = [_]f64{ inv_t, host.rt(.float32, self.sp.top_p), host.rt(.float32, lmp) };
+        const uparams = [_]f64{ @floatFromInt(self.sp.top_k), @floatFromInt(do_m) };
+        const keys = [_]f64{ @floatFromInt(rng.int(u32)), @floatFromInt(rng.int(u32)) };
+        self.rig.reset();
+        self.args = .{
+            try self.rig.input(self.dt, &.{@intCast(shape.k)}, self.logits),
+            try self.rig.input(.float32, &.{64}, &bm),
+            try self.rig.input(.float32, &.{3}, &fparams),
+            try self.rig.input(.uint32, &.{2}, &uparams),
+            try self.rig.input(.uint32, &.{2}, &keys),
+        };
+        return true;
+    }
+    pub fn run(self: *OneRowHist) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+    pub fn count(_: *const OneRowHist) usize {
+        return 1 + 64 * 32;
+    }
+    pub fn reference(_: *const OneRowHist, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+    pub fn check(self: *OneRowHist, _: spec.Gate) ?[]const u8 {
+        const bytes = self.rig.outputBytes();
+        const got_m: f32 = @bitCast(std.mem.readInt(u32, bytes[0..4], .little));
+        if (got_m != self.want_m) return std.fmt.bufPrint(&self.msg, "row_m: got {d} want {d}", .{ got_m, self.want_m }) catch "row_m mismatch";
+        var sum: u32 = 0;
+        for (0..64 * 32) |i| sum += std.mem.readInt(u32, bytes[4 + 4 * i ..][0..4], .little);
+        if (sum != self.want_total) return std.fmt.bufPrint(&self.msg, "hist sum: got {d} want {d}", .{ sum, self.want_total }) catch "hist sum mismatch";
+        return null;
+    }
+};
+
+const OneRowGather = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    sp: SamplingParams,
+    dt: mlx.mlx_dtype,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    logits: []f64 = &.{},
+    args: [5]mlx.mlx_array = undefined,
+    msg: [160]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, sp: SamplingParams, dt: mlx.mlx_dtype) OneRowGather {
+        return .{ .rig = metal.Rig.init(a), .launch = &one_row_gather_launch, .sp = sp, .dt = dt, .arena = .init(a) };
+    }
+    pub fn deinit(self: *OneRowGather) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+    pub fn geometry(self: *const OneRowGather, shape: Shape) ?metal.Geometry {
+        if (shape.rows != 1 or shape.k < 8192) return null;
+        var g = metal.Geometry{ .grid = .{ 64 * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{3}, .uint32);
+        g.out(&.{1024}, .uint32);
+        g.out(&.{1024}, .float32);
+        g.out(&.{1024}, .uint32);
+        g.out(&.{64}, .float32);
+        g.unread = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
+        g.dtype("T", self.dt);
+        g.int("V", shape.k);
+        g.int("CAP", 1024);
+        return g;
+    }
+    pub fn prepare(self: *OneRowGather, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        self.logits = try a.alloc(f64, shape.k);
+        for (self.logits) |*x| x.* = host.rt(self.dt, rng.floatNorm(f64) * 2 - 4 + @as(f64, if (rng.uintLessThan(u32, 1000) == 0) 8 else 0));
+        if (fill == .nonfinite) host.plant(self.logits, 1, shape.k);
+        var bm: [64]f64 = undefined;
+        hostBlockMax(self.logits, &bm);
+        const inv_t: f32 = @floatCast(host.rt(.float32, 1.0 / @max(self.sp.temperature, 1e-6)));
+        var grm: f32 = -std.math.inf(f32);
+        for (bm) |x| {
+            const xf: f32 = @floatCast(x);
+            if (!std.math.isNan(xf) and xf > grm) grm = xf;
+        }
+        const rm = hostDrawVal(grm * inv_t);
+        var hist: [64 * 32]f64 = undefined;
+        _ = hostHist(self.logits, inv_t, rm, &hist);
+        const min_p = self.sp.min_p orelse 0.0;
+        const do_m: u32 = if (min_p > 0.0) 1 else 0;
+        const lmp: f64 = if (do_m != 0) @log(@max(min_p, 1e-38)) else -std.math.inf(f64);
+        const fparams = [_]f64{ inv_t, host.rt(.float32, self.sp.top_p), host.rt(.float32, lmp) };
+        const uparams = [_]f64{ @floatFromInt(self.sp.top_k), @floatFromInt(do_m) };
+        const rm_v = [_]f64{rm};
+        self.rig.reset();
+        self.args = .{
+            try self.rig.input(self.dt, &.{@intCast(shape.k)}, self.logits),
+            try self.rig.input(.float32, &.{1}, &rm_v),
+            try self.rig.input(.uint32, &.{64 * 32}, &hist),
+            try self.rig.input(.float32, &.{3}, &fparams),
+            try self.rig.input(.uint32, &.{2}, &uparams),
+        };
+        return true;
+    }
+    pub fn run(self: *OneRowGather) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+    pub fn count(_: *const OneRowGather) usize {
+        return 3;
+    }
+    pub fn reference(_: *const OneRowGather, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+    pub fn check(self: *OneRowGather, _: spec.Gate) ?[]const u8 {
+        const bytes = self.rig.outputBytes();
+        const route = std.mem.readInt(u32, bytes[0..4], .little);
+        const total = std.mem.readInt(u32, bytes[8..12], .little);
+        if (route > 2) return std.fmt.bufPrint(&self.msg, "bad route {d}", .{route}) catch "bad route";
+        if (route == 1) {
+            if (total == 0 or total > 1024) return std.fmt.bufPrint(&self.msg, "bad route-1 total {d}", .{total}) catch "bad total";
+            const ci_ptr = mlx.mlx_array_data_uint32(self.rig.output(3)) orelse return "null cand_i";
+            var prev: u32 = 0;
+            for (0..total) |i| {
+                const id = ci_ptr[i];
+                if (id >= self.shape.k or (i > 0 and id <= prev)) return std.fmt.bufPrint(&self.msg, "cand_i[{d}]={d} not strictly ascending", .{ i, id }) catch "bad cand_i";
+                prev = id;
+            }
+        }
+        return null;
+    }
+};
+
+const OneRowFinal = struct {
+    rig: metal.Rig,
+    aux: metal.Rig,
+    launch: *const metal.Launch,
+    sp: SamplingParams,
+    dt: mlx.mlx_dtype,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    logits: []f64 = &.{},
+    k0: u32 = 0,
+    k1: u32 = 0,
+    v2d: mlx.mlx_array = undefined,
+    args: [12]mlx.mlx_array = undefined,
+    msg: [160]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, sp: SamplingParams, dt: mlx.mlx_dtype) OneRowFinal {
+        return .{ .rig = metal.Rig.init(a), .aux = metal.Rig.init(a), .launch = &one_row_final_launch, .sp = sp, .dt = dt, .arena = .init(a) };
+    }
+    pub fn deinit(self: *OneRowFinal) void {
+        self.rig.deinit();
+        self.aux.deinit();
+        self.arena.deinit();
+    }
+    pub fn geometry(self: *const OneRowFinal, shape: Shape) ?metal.Geometry {
+        if (shape.rows != 1 or shape.k < 8192) return null;
+        var g = metal.Geometry{ .grid = .{ 1024, 1, 1 }, .tg = .{ 1024, 1, 1 } };
+        g.out(&.{1}, .uint32);
+        g.dtype("T", self.dt);
+        g.int("V", shape.k);
+        g.int("TG", 1024);
+        return g;
+    }
+    pub fn prepare(self: *OneRowFinal, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const v = shape.k;
+        self.logits = try a.alloc(f64, v);
+        for (self.logits) |*x| x.* = host.rt(self.dt, rng.floatNorm(f64) * 2 - 4 + @as(f64, if (rng.uintLessThan(u32, 1000) == 0) 8 else 0));
+        if (fill == .nonfinite) host.plant(self.logits, 1, v);
+        self.k0 = rng.int(u32);
+        self.k1 = rng.int(u32);
+        const min_p = self.sp.min_p orelse 0.0;
+        const do_m: u32 = if (min_p > 0.0) 1 else 0;
+        const lmp: f64 = if (do_m != 0) @log(@max(min_p, 1e-38)) else -std.math.inf(f64);
+        const fparams_v = [_]f64{ host.rt(.float32, 1.0 / @max(self.sp.temperature, 1e-6)), host.rt(.float32, self.sp.top_p), host.rt(.float32, lmp) };
+        const uparams_v = [_]f64{ @floatFromInt(self.sp.top_k), @floatFromInt(do_m) };
+        const keys_v = [_]f64{ @floatFromInt(self.k0), @floatFromInt(self.k1) };
+        self.rig.reset();
+        self.aux.reset();
+        const v_in = try self.rig.input(self.dt, &.{@intCast(v)}, self.logits);
+        self.v2d = try self.rig.input(self.dt, &.{ 1, @intCast(v) }, self.logits);
+        const fparams = try self.rig.input(.float32, &.{3}, &fparams_v);
+        const uparams = try self.rig.input(.uint32, &.{2}, &uparams_v);
+        const keys = try self.rig.input(.uint32, &.{2}, &keys_v);
+        // Stage passes 1-3 via aux rig so pass 4 runs under the real gate rig with live intermediate outputs.
+        var g1 = metal.Geometry{ .grid = .{ 64 * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g1.out(&.{64}, .float32);
+        g1.dtype("T", self.dt);
+        g1.int("V", v);
+        try self.aux.launch(&one_row_max_launch, g1, &.{v_in});
+        const bm_arr = try self.rig.inputRaw(.float32, &.{64}, self.aux.outputBytes());
+
+        var g2 = metal.Geometry{ .grid = .{ 64 * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g2.out(&.{1}, .float32);
+        g2.out(&.{64 * 32}, .uint32);
+        g2.out(&.{64}, .float32);
+        g2.out(&.{64}, .uint32);
+        g2.dtype("T", self.dt);
+        g2.int("V", v);
+        try self.aux.launch(&one_row_hist_launch, g2, &.{ v_in, bm_arr, fparams, uparams, keys });
+        const b2 = self.aux.outputBytes();
+        const row_m = try self.rig.inputRaw(.float32, &.{1}, b2[0..4]);
+        const tg_hist = try self.rig.inputRaw(.uint32, &.{64 * 32}, b2[4 .. 4 + 64 * 32 * 4]);
+        const tg_bv_off = 4 + 64 * 32 * 4;
+        const tg_best_v = try self.rig.inputRaw(.float32, &.{64}, b2[tg_bv_off .. tg_bv_off + 64 * 4]);
+        const tg_best_i = try self.rig.inputRaw(.uint32, &.{64}, b2[tg_bv_off + 64 * 4 .. tg_bv_off + 128 * 4]);
+
+        var g3 = metal.Geometry{ .grid = .{ 64 * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g3.out(&.{3}, .uint32);
+        g3.out(&.{1024}, .uint32);
+        g3.out(&.{1024}, .float32);
+        g3.out(&.{1024}, .uint32);
+        g3.out(&.{64}, .float32);
+        g3.dtype("T", self.dt);
+        g3.int("V", v);
+        g3.int("CAP", 1024);
+        try self.aux.launch(&one_row_gather_launch, g3, &.{ v_in, row_m, tg_hist, fparams, uparams });
+        const b3 = self.aux.outputBytes();
+        const meta = try self.rig.inputRaw(.uint32, &.{3}, b3[0..12]);
+        const cand_k = try self.rig.inputRaw(.uint32, &.{1024}, b3[12 .. 12 + 1024 * 4]);
+        const cand_e = try self.rig.inputRaw(.float32, &.{1024}, b3[12 + 1024 * 4 .. 12 + 2048 * 4]);
+        const cand_i = try self.rig.inputRaw(.uint32, &.{1024}, b3[12 + 2048 * 4 .. 12 + 3072 * 4]);
+        const tg_rest = try self.rig.inputRaw(.float32, &.{64}, b3[12 + 3072 * 4 .. 12 + 3072 * 4 + 64 * 4]);
+
+        self.args = .{ v_in, row_m, meta, cand_k, cand_e, cand_i, tg_rest, tg_best_v, tg_best_i, fparams, uparams, keys };
+        return true;
+    }
+    pub fn run(self: *OneRowFinal) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+    pub fn wrapper(self: *OneRowFinal) ![]const u8 {
+        const tok = try gr.sample1Row64(self.v2d, self.sp, self.k0, self.k1, self.rig.stream());
+        defer _ = mlx.mlx_array_free(tok);
+        return self.rig.bytesOf(&.{tok});
+    }
+    pub fn count(_: *const OneRowFinal) usize {
+        return 1;
+    }
+    pub fn reference(_: *const OneRowFinal, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+    pub fn check(self: *OneRowFinal, gate: spec.Gate) ?[]const u8 {
+        const tok = std.mem.readInt(u32, self.rig.outputBytes()[0..4], .little);
+        const v = self.shape.k;
+        if (tok >= v) return std.fmt.bufPrint(&self.msg, "tok {d} >= V {d}", .{ tok, v }) catch "bad tok";
+        if (gate == .nonfinite) {
+            const lv = self.logits[tok];
+            if (std.math.isNan(lv) or lv == -std.math.inf(f64)) {
+                for (self.logits) |x| {
+                    if (!std.math.isNan(x) and x != -std.math.inf(f64)) return std.fmt.bufPrint(&self.msg, "drew nonfinite tok {d}", .{tok}) catch "nonfinite";
+                }
+            }
+            const has_inf = for (self.logits) |y| {
+                if (y == std.math.inf(f64)) break true;
+            } else false;
+            if (has_inf and lv != std.math.inf(f64)) return std.fmt.bufPrint(&self.msg, "holds +Inf but drew {d}", .{lv}) catch "missed +Inf";
+        } else {
+            const a = self.arena.allocator();
+            const row_f32 = a.alloc(f32, v) catch return "oom";
+            for (self.logits, row_f32) |x, *o| o.* = @floatCast(x);
+            const ref = gr.cpuReferencePointMass(a, row_f32, 0, false, self.sp, self.k0, self.k1) catch return "ref oom";
+            if (tok != ref.tok) return std.fmt.bufPrint(&self.msg, "got {d} want {d}", .{ tok, ref.tok }) catch "mismatch";
+        }
+        return null;
+    }
+};
+
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     try set.add(Sample, .init(a, .{ .seed = 1234, .temperature = 1.0, .top_p = 0.95, .top_k = 20 }, .bfloat16), sampleSpec("keyed_sample bf16 (T 1, top_k 20, top_p 0.95)", qwen35), null);
@@ -395,6 +870,10 @@ pub fn register(set: *kc.Set) !void {
     try set.add(Sample, .init(a, .{ .seed = 5, .temperature = 0.8, .top_p = 1.0, .top_k = 40, .min_p = 0.05 }, .bfloat16), sampleSpec("keyed_sample bf16 (top_k 40, min_p 0.05)", qwen3), null);
     try set.add(Reject, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 }, .float32), sampleSpec("gumbel_reject f32 (T 1, top_p 0.95, V=129280)", dsv41), null);
     try set.add(Reject, .init(a, .{ .temperature = 0.8, .top_p = 0.95, .top_k = 40, .min_p = 0.05 }, .bfloat16), sampleSpec("gumbel_reject bf16 (T 0.8, top_k 40, top_p 0.95, min_p 0.05)", dsv41), null);
+    try set.add(OneRowMax, .init(a, .float32), sampleSpec("gumbel_1row_max f32 (64-TG block_max)", one_row_dsv41), null);
+    try set.add(OneRowHist, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 }, .float32), sampleSpec("gumbel_1row_hist f32 (64-TG nat hist)", one_row_dsv41), null);
+    try set.add(OneRowGather, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 }, .float32), sampleSpec("gumbel_1row_gather f32 (64-TG shortlist)", one_row_dsv41), null);
+    try set.add(OneRowFinal, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 }, .float32), sampleSpec("gumbel_1row_final f32 (64-TG 1-row draw)", one_row_dsv41), null);
 }
 
 // ── tests ──
@@ -413,9 +892,18 @@ test "kernel contract sampling: each declared launch is the shipped wrapper's, b
         defer a.free(ours);
         try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
     }
-    for (set.kernels.items[4..]) |k| {
+    for (set.kernels.items[4..6]) |k| {
         const t: *Reject = @ptrCast(@alignCast(k.ctx));
         try std.testing.expect(try t.prepare(k.spec.served[1], .random, 7));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
+    }
+    {
+        const k = set.kernels.items[9];
+        const t: *OneRowFinal = @ptrCast(@alignCast(k.ctx));
+        try std.testing.expect(try t.prepare(k.spec.served[0], .random, 7));
         try t.run();
         const ours = try a.dupe(u8, t.rig.outputBytes());
         defer a.free(ours);
