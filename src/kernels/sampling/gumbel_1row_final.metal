@@ -81,7 +81,7 @@ if (route == 1u) {
   {
     uint li = 0xFFFFFFFFu;
     for (uint j = 0u; j < n; ++j) {
-      if (msv_float_key(msv_draw_val(float(logits[i0 + j]) * inv_t)) == max_k) { li = i0 + j; break; }
+      if (msv_float_key(msv_draw_val(float(logits[i0 + j]), inv_t)) == max_k) { li = i0 + j; break; }
     }
     const uint si = metal::simd_min(li);
     if (lane == 0u) pi[sg] = si;
@@ -97,7 +97,7 @@ if (route == 1u) {
       uint bins[32];
       for (uint d = 0u; d < nb; ++d) bins[d] = 0u;
       for (uint j = 0u; j < n; ++j) {
-        const uint k = msv_float_key(msv_draw_val(float(logits[i0 + j]) * inv_t));
+        const uint k = msv_float_key(msv_draw_val(float(logits[i0 + j]), inv_t));
         if (r == 0u || (k >> up) == (kth >> up)) bins[(k >> shift) & (nb - 1u)] += 1u;
       }
       for (uint d = 0u; d < nb; ++d) { const uint c = metal::simd_sum(bins[d]); if (lane == 0u) pu[d][sg] = c; }
@@ -117,7 +117,7 @@ if (route == 1u) {
     tk = top_k - su[1];
     if (tk < su[2]) {
       uint c_ = 0u;
-      for (uint j = 0u; j < n; ++j) if (msv_float_key(msv_draw_val(float(logits[i0 + j]) * inv_t)) == kth) c_ += 1u;
+      for (uint j = 0u; j < n; ++j) if (msv_float_key(msv_draw_val(float(logits[i0 + j]), inv_t)) == kth) c_ += 1u;
       const uint pre_ = metal::simd_prefix_exclusive_sum(c_);
       const uint tot_ = metal::simd_sum(c_);
       if (lane == 0u) pu[0][sg] = tot_;
@@ -140,7 +140,7 @@ if (route == 1u) {
       {
         uint ko = 0u;
         for (uint j = 0u; j < n; ++j) {
-          const float v = msv_draw_val(float(logits[i0 + j]) * inv_t);
+          const float v = msv_draw_val(float(logits[i0 + j]), inv_t);
           const uint k = msv_float_key(v);
           const bool ink = SD_INK;
           if (ink && v > -INFINITY && (r == 0u || (k >> up) == (tau >> up))) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m);
@@ -166,7 +166,7 @@ if (route == 1u) {
     {
       uint c_ = 0u, ko = 0u;
       for (uint j = 0u; j < n; ++j) {
-        const uint k = msv_float_key(msv_draw_val(float(logits[i0 + j]) * inv_t));
+        const uint k = msv_float_key(msv_draw_val(float(logits[i0 + j]), inv_t));
         const bool ink = SD_INK;
         if (ink && k == tau) c_ += 1u;
       }
@@ -182,7 +182,7 @@ if (route == 1u) {
   }
   uint ko = 0u, po = 0u;
   for (uint j = 0u; j < n; ++j) {
-    const float v = msv_draw_val(float(logits[i0 + j]) * inv_t);
+    const float v = msv_draw_val(float(logits[i0 + j]), inv_t);
     const uint k = msv_float_key(v);
     const bool ink = SD_INK;
     const uint id = i0 + j;

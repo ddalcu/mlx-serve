@@ -5,7 +5,13 @@ static inline uint msv_float_key(float x) {
 static inline float msv_draw_unkey(uint k) {
   return as_type<float>((k & 0x80000000u) ? (k ^ 0x80000000u) : ~k);
 }
-static inline float msv_draw_val(float x) { return x == x ? metal::min(x, FLT_MAX) : -INFINITY; }
+static inline float msv_draw_val(float raw, float inv_t) {
+  if (!(raw == raw)) return -INFINITY;
+  if (raw == INFINITY) return FLT_MAX;
+  const float x = raw * inv_t;
+  if (x == 0.0f) return 0.0f;
+  return metal::min(x, as_type<float>(0x7f7ffffeu));
+}
 static inline uint msv_draw_mix(uint h) {
   h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
   return h;
@@ -21,7 +27,7 @@ static inline float msv_draw_unif(uint k0, uint k1) {
 }
 static inline float msv_filter_prob(float raw_logit, uint id, float inv_t, float m, float inv_z, uint last_k, uint last_i) {
   if (!(m > -INFINITY)) return (id == 0u) ? 1.0f : 0.0f;
-  const float v = msv_draw_val(raw_logit * inv_t);
+  const float v = msv_draw_val(raw_logit, inv_t);
   if (!(v > -INFINITY)) return 0.0f;
   const uint k = msv_float_key(v);
   if (k > last_k || (k == last_k && id <= last_i)) {
@@ -31,7 +37,7 @@ static inline float msv_filter_prob(float raw_logit, uint id, float inv_t, float
 }
 static inline uint msv_draw_bin(float m, float v) { return uint(metal::min(m - v, 31.0f)); }
 #define SD_CAP uint(TG)
-#define SD_VAL(j) msv_draw_val(float(use_d ? d_logits[base + (j)] : v_logits[base + (j)]) * inv_t)
+#define SD_VAL(j) msv_draw_val(float(use_d ? d_logits[base + (j)] : v_logits[base + (j)]), inv_t)
 #define SD_INK ((!do_k) || k > kth || (k == kth && (base_k + ko++) < tk))
 #define SD_BARRIER threadgroup_barrier(metal::mem_flags::mem_threadgroup)
 #define SD_SHIFT(r) ((r) < 6u ? 27u - 5u * (r) : 0u)

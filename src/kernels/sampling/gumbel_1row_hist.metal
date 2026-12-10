@@ -31,7 +31,7 @@ float m = -INFINITY;
   if (sg == 0u) {
     const float lv = (lane < 8u) ? pf[lane] : -INFINITY;
     const float grm = metal::simd_max(lv);
-    if (lane == 0u) sm_val[0] = msv_draw_val(grm * inv_t);
+    if (lane == 0u) sm_val[0] = msv_draw_val(grm, inv_t);
   }
   SD_BARRIER;
   m = sm_val[0];
@@ -43,7 +43,7 @@ if (!do_k && !do_p) {
   uint bi = 0xFFFFFFFFu;
   if (m > -INFINITY) {
     for (uint idx = g_start + tid; idx < g_end; idx += 256u) {
-      const float v = msv_draw_val(float(logits[idx]) * inv_t);
+      const float v = msv_draw_val(float(logits[idx]), inv_t);
       if (v > -INFINITY && (!do_m || v - m >= lmp)) {
         const float s = (v - m) + msv_draw_gumbel(idx, key0, key1);
         if (s > best || (s == best && idx < bi)) { best = s; bi = idx; }
@@ -74,7 +74,7 @@ if (!(m > -INFINITY)) {
 uint lc[32];
 for (uint d = 0u; d < 32u; ++d) lc[d] = 0u;
 for (uint idx = g_start + tid; idx < g_end; idx += 256u) {
-  const float v = msv_draw_val(float(logits[idx]) * inv_t);
+  const float v = msv_draw_val(float(logits[idx]), inv_t);
   if (v > -INFINITY) lc[msv_draw_bin(m, v)] += 1u;
 }
 threadgroup uint pu[32][8];

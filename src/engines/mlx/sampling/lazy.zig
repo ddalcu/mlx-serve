@@ -103,7 +103,7 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
         return result;
     }
 
-    if (sampling.keyed and sampling.seed != null) {
+    if (sampling.keyed and sampling.seed != null and mlx.streamIsGpu(s) and !mlx.virtualGpu()) {
         defer _ = mlx.mlx_array_free(current);
         const p: keyed_sample.Params = .{ .seed = sampling.seed.?, .temperature = sampling.temperature, .top_p = sampling.top_p, .top_k = sampling.top_k, .min_p = sampling.min_p orelse 0 };
         const pos = [_]u32{@intCast(sampling.position_base + sampling.draw)};

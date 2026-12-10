@@ -298,7 +298,7 @@ if (!is_stoch) {
   if (m_p > -INFINITY) {
     for (uint j = 0u; j < n; ++j) {
       const uint id = i0 + j;
-      const float v = msv_draw_val(float(v_logits[base + j]) * inv_t);
+      const float v = msv_draw_val(float(v_logits[base + j]), inv_t);
       if (v > -INFINITY) {
         const uint k = msv_float_key(v);
         if (k > last_k_p || (k == last_k_p && id <= last_i_p)) {

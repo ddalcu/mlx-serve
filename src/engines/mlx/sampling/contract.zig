@@ -449,8 +449,13 @@ fn hostBlockMax(logits: []const f64, out: *[64]f64) void {
     }
 }
 
-fn hostDrawVal(x: f32) f32 {
-    return if (std.math.isNan(x)) -std.math.inf(f32) else @min(x, std.math.floatMax(f32));
+fn hostDrawVal(raw: f32, inv_t: f32) f32 {
+    if (std.math.isNan(raw)) return -std.math.inf(f32);
+    if (std.math.isInf(raw) and raw > 0) return std.math.floatMax(f32);
+    const x = raw * inv_t;
+    if (x == 0.0) return 0.0;
+    const max_fin: f32 = @bitCast(@as(u32, 0x7f7f_fffe));
+    return @min(x, max_fin);
 }
 
 fn hostHist(logits: []const f64, inv_t: f32, row_m: f32, hist: *[64 * 32]u32) void {
@@ -462,7 +467,7 @@ fn hostHist(logits: []const f64, inv_t: f32, row_m: f32, hist: *[64 * 32]u32) vo
         const g0 = g * chunk;
         const g1 = if (g0 < v) @min(g0 + chunk, v) else g0;
         for (g0..g1) |i| {
-            const val = hostDrawVal(@as(f32, @floatCast(logits[i])) * inv_t);
+            const val = hostDrawVal(@floatCast(logits[i]), inv_t);
             if (val > -std.math.inf(f32)) {
                 const b: usize = @intFromFloat(@min(row_m - val, 31.0));
                 hist[g * 32 + b] += 1;
@@ -653,7 +658,7 @@ const OneRowHist = struct {
                 const xf: f32 = @floatCast(x);
                 if (!std.math.isNan(xf) and xf > grm) grm = xf;
             }
-            self.want_m[r] = hostDrawVal(grm * inv_t);
+            self.want_m[r] = hostDrawVal(grm, inv_t);
             hostHist(rlog, inv_t, self.want_m[r], &self.want_hist[r]);
             const keys = [_]f64{ @floatFromInt(rng.int(u32)), @floatFromInt(rng.int(u32)) };
             self.row_args[r] = .{
@@ -761,7 +766,7 @@ const OneRowGather = struct {
                 const xf: f32 = @floatCast(x);
                 if (!std.math.isNan(xf) and xf > grm) grm = xf;
             }
-            const rm = hostDrawVal(grm * inv_t);
+            const rm = hostDrawVal(grm, inv_t);
             self.row_m[r] = rm;
             hostHist(rlog, inv_t, rm, &self.row_hist[r]);
             var hist_f64: [64 * 32]f64 = undefined;
@@ -821,7 +826,7 @@ const OneRowGather = struct {
                     const g1 = if (g0 < v) @min(g0 + chunk, v) else g0;
                     var want_rest: f64 = 0;
                     for (g0..g1) |i| {
-                        const val = hostDrawVal(@as(f32, @floatCast(rlog[i])) * inv_t);
+                        const val = hostDrawVal(@floatCast(rlog[i]), inv_t);
                         const hit = (val > -std.math.inf(f32)) and (@as(u32, @intFromFloat(@min(m - val, 31.0))) <= want.cut);
                         if (hit) {
                             const gk = std.mem.readInt(u32, bytes[ck_off + 4 * off ..][0..4], .little);
@@ -832,7 +837,7 @@ const OneRowGather = struct {
                             if (gk != wk or gi != @as(u32, @intCast(i))) {
                                 return std.fmt.bufPrint(&self.msg, "row {d} cand[{d}]: got ({x},{d}) want ({x},{d})", .{ r, off, gk, gi, wk, i }) catch "cand mismatch";
                             }
-                            if (@abs(ge - we) > 1e-5 * @max(@abs(we), 1e-12)) {
+                            if (!std.math.isFinite(ge) or @abs(ge - we) > 1e-5 * @max(@abs(we), 1e-12)) {
                                 return std.fmt.bufPrint(&self.msg, "row {d} cand_e[{d}]: got {d} want {d}", .{ r, off, ge, we }) catch "cand_e mismatch";
                             }
                             off += 1;
@@ -842,7 +847,7 @@ const OneRowGather = struct {
                     }
                     const got_rest: f32 = @bitCast(std.mem.readInt(u32, bytes[tr_off + 4 * g ..][0..4], .little));
                     const wr_f32: f32 = @floatCast(want_rest);
-                    if (@abs(@as(f64, got_rest) - want_rest) > 1e-4 * @max(@abs(want_rest), 1e-12) and got_rest != wr_f32) {
+                    if (!std.math.isFinite(got_rest) or (@abs(@as(f64, got_rest) - want_rest) > 1e-4 * @max(@abs(want_rest), 1e-12) and got_rest != wr_f32)) {
                         return std.fmt.bufPrint(&self.msg, "row {d} tg_rest[{d}]: got {d} want {d}", .{ r, g, got_rest, wr_f32 }) catch "tg_rest mismatch";
                     }
                 }

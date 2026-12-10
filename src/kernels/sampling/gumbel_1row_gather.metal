@@ -56,7 +56,7 @@ threadgroup float pf[8];
 for (uint base = g_start; base < g_end; base += 256u) {
   const uint idx = base + tid;
   const bool in_b = idx < g_end;
-  const float v = in_b ? msv_draw_val(float(logits[idx]) * inv_t) : -INFINITY;
+  const float v = in_b ? msv_draw_val(float(logits[idx]), inv_t) : -INFINITY;
   const bool hit = in_b && (v > -INFINITY) && (msv_draw_bin(m, v) <= cut);
   if (in_b && !hit && !do_k && do_p && v > -INFINITY) {
     rest += metal::precise::exp(v - m);

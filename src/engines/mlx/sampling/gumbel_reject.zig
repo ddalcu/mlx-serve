@@ -334,8 +334,13 @@ fn drawUnif(k0: u32, k1: u32) f32 {
     return (@as(f32, @floatFromInt(h >> 9)) + 0.5) * 1.1920928955078125e-7;
 }
 
-fn drawVal(x: f32) f32 {
-    return if (std.math.isNan(x)) -std.math.inf(f32) else @min(x, std.math.floatMax(f32));
+fn drawVal(raw: f32, inv_t: f32) f32 {
+    if (std.math.isNan(raw)) return -std.math.inf(f32);
+    if (std.math.isInf(raw) and raw > 0) return std.math.floatMax(f32);
+    const x = raw * inv_t;
+    if (x == 0.0) return 0.0;
+    const max_fin: f32 = @bitCast(@as(u32, 0x7f7f_fffe));
+    return @min(x, max_fin);
 }
 
 pub const RowVerdict = struct { accept: u32, tok: u32 };
@@ -360,7 +365,7 @@ pub fn cpuReferencePointMass(
     defer allocator.free(items);
     var m: f32 = -std.math.inf(f32);
     for (logits, 0..) |x, i| {
-        const v = drawVal(x * inv_t);
+        const v = drawVal(x, inv_t);
         items[i] = .{ .v = v, .id = @intCast(i) };
         if (v > m) m = v;
     }
@@ -564,4 +569,44 @@ test "gumbel_reject: 64-TG vs 1-TG bit-exact parity across route-1, route-2, unf
             try testing.expectEqual(p1[0], p64[0]);
         }
     }
+}
+
+test "gumbel_reject: +Inf strictly beats FLT_MAX and -0.0 ties +0.0 by lower ID" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const s = mlx.gpuStream();
+    const V: usize = 8192;
+    const logits = try alloc.alloc(f32, V);
+    defer alloc.free(logits);
+
+    // +Inf at id=1 must strictly beat FLT_MAX at id=0 under top_k=1 (both 1-TG and 64-TG)
+    @memset(logits, -std.math.inf(f32));
+    logits[0] = std.math.floatMax(f32);
+    logits[1] = std.math.inf(f32);
+    const inf_arr = mlx.mlx_array_new_data(logits.ptr, &[_]c_int{ 1, @intCast(V) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(inf_arr);
+    const sp_k1: SamplingParams = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 1 };
+    const o1_inf = try sample1RowSingleTg(inf_arr, sp_k1, 11, 22, s);
+    defer _ = mlx.mlx_array_free(o1_inf);
+    const o64_inf = try sample1Row64(inf_arr, sp_k1, 11, 22, s);
+    defer _ = mlx.mlx_array_free(o64_inf);
+    try mlx.check(mlx.mlx_array_eval(o1_inf));
+    try mlx.check(mlx.mlx_array_eval(o64_inf));
+    try testing.expectEqual(@as(u32, 1), (mlx.mlx_array_data_uint32(o1_inf) orelse return error.MlxArrayDataNull)[0]);
+    try testing.expectEqual(@as(u32, 1), (mlx.mlx_array_data_uint32(o64_inf) orelse return error.MlxArrayDataNull)[0]);
+
+    // -0.0 at id=0 must tie +0.0 at id=1 and pick lower ID 0 under top_k=1
+    @memset(logits, -10.0);
+    logits[0] = -0.0;
+    logits[1] = 0.0;
+    const z_arr = mlx.mlx_array_new_data(logits.ptr, &[_]c_int{ 1, @intCast(V) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(z_arr);
+    const o1_z = try sample1RowSingleTg(z_arr, sp_k1, 33, 44, s);
+    defer _ = mlx.mlx_array_free(o1_z);
+    const o64_z = try sample1Row64(z_arr, sp_k1, 33, 44, s);
+    defer _ = mlx.mlx_array_free(o64_z);
+    try mlx.check(mlx.mlx_array_eval(o1_z));
+    try mlx.check(mlx.mlx_array_eval(o64_z));
+    try testing.expectEqual(@as(u32, 0), (mlx.mlx_array_data_uint32(o1_z) orelse return error.MlxArrayDataNull)[0]);
+    try testing.expectEqual(@as(u32, 0), (mlx.mlx_array_data_uint32(o64_z) orelse return error.MlxArrayDataNull)[0]);
 }
