@@ -1776,9 +1776,10 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
     var fs: [max_prefill_group]abi.Forward = undefined;
     var outs: [max_prefill_group]abi.ForwardOut = @splat(.{});
     var built: usize = 0;
+    // Angles are freed here for built rows; each row's ablated table is owned by the per-row
+    // errdefer registered at its init below (a second deinit here would double-free it).
     errdefer for (builds[0..built]) |*row| {
         if (row.angles.ctx != null) _ = mlx.mlx_array_free(row.angles);
-        row.ablated.deinit();
     };
     for (ctxs, token_ids, 0..) |ctx, ids, k| {
         const sh = mlx.getShape(ids);

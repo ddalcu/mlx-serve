@@ -507,10 +507,12 @@ test "plugin forward: a module-owned model's prompt reads only the last row's lo
 
 test "plugin forward_group: rows carry the solo Forward and settle as solo forwards do" {
     const T = struct {
-        const Seen = struct { mode: abi.Mode, logits: abi.Logits, rows: u32, pos: u32, eval_every: u32, adapter: u64, prefill: bool };
+        const Seen = struct { mode: abi.Mode, logits: abi.Logits, rows: u32, pos: u32, eval_every: u32, adapter: u64, prefill: bool, abl_strengths: usize, abl_first: f32 };
         var seen: [4]Seen = undefined;
         var n_seen: usize = 0;
+        var fail_group: bool = false;
         fn record(f: *const abi.Forward) void {
+            const abl_strengths: usize = if (f.ablation) |a| a.strengths.len else 0;
             seen[n_seen] = .{
                 .mode = f.mode,
                 .logits = f.logits,
@@ -519,6 +521,8 @@ test "plugin forward_group: rows carry the solo Forward and settle as solo forwa
                 .eval_every = f.eval_every,
                 .adapter = f.adapter_id,
                 .prefill = f.prefill,
+                .abl_strengths = abl_strengths,
+                .abl_first = if (abl_strengths > 0) f.ablation.?.strengths.slice()[0] else 0,
             };
             n_seen += 1;
         }
@@ -527,6 +531,7 @@ test "plugin forward_group: rows carry the solo Forward and settle as solo forwa
             return llama.table.forward(m, f, out);
         }
         fn forwardGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            if (fail_group) return abi.Verdict.refuse(.failed, "boom");
             for (fs[0..n]) |*f| record(f);
             for (fs[0..n], 0..) |*f, k| {
                 const v = llama.table.forward(m, f, &outs[k]);
@@ -584,6 +589,29 @@ test "plugin forward_group: rows carry the solo Forward and settle as solo forwa
     // (llama's own append + the module settle); a real own-state plugin appends nothing.
     try testing.expectEqual(@as(usize, 10), s[1].kv.step);
     try testing.expect(cap0.ctx != null);
+    // Ablation: an ablated row carries a one-row table with its own strength; the plain row none.
+    b.xfm.config.plugin.?.parsed.caps.ablation = true;
+    var dir: [128]f32 = @splat(0);
+    dir[0] = 1;
+    s[1].ctx.ablation = .{ .direction = &dir, .strength = 0.25, .key = 7 };
+    T.n_seen = 0;
+    var outs2: [2]Array = undefined;
+    try driver.forwardPrefillGroup(&b.xfm, &.{ &s[1].ctx, &s[2].ctx }, &.{ ids0, ids1 }, &outs2);
+    defer for (outs2) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try testing.expectEqual(@as(usize, 1), T.seen[0].abl_strengths);
+    try testing.expectEqual(@as(f32, 0.25), T.seen[0].abl_first);
+    try testing.expectEqual(@as(usize, 0), T.seen[1].abl_strengths);
+    s[1].ctx.ablation = null;
+    // Failure path: a refusing group errors cleanly (a double deinit of any row's ablation
+    // table would crash this process), with an ablated row in flight.
+    s[0].ctx.ablation = .{ .direction = &dir, .strength = 0.5, .key = 9 };
+    T.fail_group = true;
+    var outs3: [2]Array = undefined;
+    try testing.expectError(error.PluginForwardFailed, driver.forwardPrefillGroup(&b.xfm, &.{ &s[0].ctx, &s[2].ctx }, &.{ ids0, ids1 }, &outs3));
+    T.fail_group = false;
+    s[0].ctx.ablation = null;
 }
 
 test "plugin forward: the host asks a prompt_last_row model for one row of a prompt read only there, and every row of a verify, a capture, an all-rows read or a model without the cap" {
