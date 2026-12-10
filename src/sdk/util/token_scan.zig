@@ -1,4 +1,4 @@
-//! Backward searches of a token stream for a key, sixteen sites a compare.
+//! Token-stream scans, sixteen sites a compare: backward searches for a key, and shared prefixes.
 const std = @import("std");
 
 const lanes = 16;
@@ -38,6 +38,20 @@ fn lastLead(hay: []const u32, hi: usize, key: []const u32) ?usize {
     return null;
 }
 
+/// How many leading tokens `a` and `b` share, sixteen a compare.
+pub fn commonPrefixLen(comptime T: type, a: []const T, b: []const T) usize {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i + lanes <= n) : (i += lanes) {
+        const va: @Vector(lanes, T) = a[i..][0..lanes].*;
+        const vb: @Vector(lanes, T) = b[i..][0..lanes].*;
+        const ne: u16 = @bitCast(va != vb);
+        if (ne != 0) return i + @ctz(ne);
+    }
+    while (i < n and a[i] == b[i]) i += 1;
+    return i;
+}
+
 test "lastSite: the latest site below the bound, across lane boundaries and the scalar tail" {
     var hay: [70]u32 = undefined;
     for (&hay, 0..) |*t, i| t.* = @intCast(i % 7);
@@ -49,4 +63,20 @@ test "lastSite: the latest site below the bound, across lane boundaries and the 
     try std.testing.expectEqual(@as(?usize, 62), lastSite(&hay, 69, &.{6}));
     try std.testing.expectEqual(@as(?usize, 63), lastSite(&hay, 68, &.{ 0, 1 }));
     try std.testing.expectEqual(@as(?usize, null), lastSite(&hay, 67, &.{ 0, 1, 9 }));
+}
+
+test "commonPrefixLen: the first differing index, across lane boundaries, the scalar tail and unequal lengths" {
+    // Bar: the index a scalar walk stops at, for every split point and length.
+    var a: [70]u32 = undefined;
+    var b: [70]u32 = undefined;
+    for (&a, 0..) |*t, i| t.* = @intCast(i * 7 + 1);
+    for (0..a.len + 1) |la| for ([_]usize{ 0, 1, 15, 16, 17, 33, 69, 70 }) |lb| for (0..a.len + 1) |diff| {
+        b = a;
+        if (diff < b.len) b[diff] +%= 1;
+        const x = a[0..la];
+        const y = b[0..lb];
+        var want: usize = 0;
+        while (want < @min(x.len, y.len) and x[want] == y[want]) want += 1;
+        try std.testing.expectEqual(want, commonPrefixLen(u32, x, y));
+    };
 }
