@@ -932,3 +932,12 @@ answers 503 `warming` while it is held. A warm-up starts only while the server i
 with or without a request of its own: a server busy from the moment it was ready would answer `warming` for good.
 Guards: `/health answers warming while start-up work is owed...`, `a warm-up owed after the load holds the start-up
 count...`, `a warm-up the server never leaves idle gives way...`, the qwen4 n-gram warm test.
+
+### A launch option keyed on the model dir was dropped by the engines beside MLX
+
+Defect: `--glp` checked its launch's vector in the MLX engine's load only, so a GGUF routed to ds4 or llama.cpp was
+going to serve unsteered, silently (caught in review, before it shipped). Cause: every engine beside MLX opens
+through `Served.openTable`, and nothing there knew what the launch armed. Fix: `openTable` refuses a model the launch
+armed a vector for (`GlpUnsupported`) before an engine reads a byte; a launch-time model option goes there, not into
+one engine's load. Guards: `openTable: a launch's GLP vector is never dropped on an engine beside MLX`,
+`tests/test_glp.sh`.

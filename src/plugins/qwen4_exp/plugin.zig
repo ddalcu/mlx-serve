@@ -19,6 +19,7 @@ const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const QsaArmCounts = @import("qsa/arms.zig").QsaArmCounts;
 const ple = @import("ple.zig");
 const Resident = @import("../../sdk/weights/resident.zig").Resident;
+const glp_stack = @import("../../sdk/weights/glp.zig");
 const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const bill_mod = @import("bill.zig");
 const fixture = @import("fixture.zig");
@@ -225,10 +226,18 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     errdefer m.weights.deinit();
     // The driver's load planned a Thunderbolt pair on the engine's config, and its map holds this Mac's part: the
     // same plan here (the plugin's own load applies it itself).
-    if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| switch (part) {
-        .span => |sp| try m.cfg.applyLayerSpan(sp),
-        .shard => |sh| try m.cfg.applyShard(sh),
-        .remote => {},
+    const armed = glp_stack.launchFor(ctx.model_dir.slice());
+    if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| {
+        // Each Mac of a pair loads under its own launch: a vector armed here would steer this Mac's part alone.
+        if (armed != null) {
+            log.err("[glp] qwen4_exp: a GLP vector is not served on a Thunderbolt pair\n", .{});
+            return error.GlpOnPair;
+        }
+        switch (part) {
+            .span => |sp| try m.cfg.applyLayerSpan(sp),
+            .shard => |sh| try m.cfg.applyShard(sh),
+            .remote => {},
+        }
     };
     model.resolveWeightPrefix(&m.cfg, &m.weights);
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
@@ -237,7 +246,9 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
         .expert_quant = config.of(ctx.parsed).expert_quant,
     });
+    errdefer m.trunk.deinit();
     m.trunk.prepare();
+    if (armed) |a| try m.trunk.armGlp(a);
     return m;
 }
 
@@ -578,9 +589,11 @@ fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
     out.* = abi.Str.of(line);
 }
 
-/// An n-gram table embedded in the shards is read from disk per lookup: never resident.
+/// An n-gram table embedded in the shards is read from disk per lookup, never resident; the launch's GLP vector is
+/// resident.
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     out.* = shards;
+    if (glp_stack.launchFor(model_dir.slice())) |armed| out.* += @import("glp.zig").residentBytes(armed);
     const c = config.of(p);
     if (!c.embedded_ngram) return .ok;
     var mc = toModelConfig(gpa, c, null) catch |e| return Verdict.named(.failed, @errorName(e));
@@ -624,6 +637,7 @@ test {
     _ = @import("proof_test.zig");
     _ = @import("contract.zig");
     _ = @import("served_test.zig");
+    _ = @import("glp.zig");
     _ = @import("oracle_test.zig");
     _ = @import("cost_profile.zig");
     _ = @import("trunk.zig");

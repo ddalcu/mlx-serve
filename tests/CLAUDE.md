@@ -145,6 +145,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_qsa_nax_prefill.py` **R** QSA NAX prefill · `qsa_nax_precision.py` float64 QSA kernel oracle
 - `test_dsv4.sh` **E**, `test_dsv41.sh` **E** DeepSeek V4/V4.1 · `test_bailing_hybrid.sh` **E** Ling 3.0
 - `test_text_lora.sh` **E** LoRA on a text model (Inkling 2: `--lora` fold, `--lora-module` alias, cold reload, quantized refusal; qwen3_5: an mlx-lm adapter unfused, zero-B bit-equal, stray and MoE refusals)
+- `test_glp.sh` **E** a GLP control vector steers a Qwen4 pack (`--glp`): launch and load refusals by name, `/props`, alpha 0 bit-equal to stock, the vector moves the logits
 - `test_muse_glimmer.sh` **E**, `test_muse_repetition.sh` **E** Muse · `test_glm5_next.sh` **E**
 - `test_flint.sh` **E** · `test_minicpmv4_7.sh` **E** · `test_nemotron_bolt.py` Nemotron 3.5
 - `test_ud_moe.sh` · `test_nvfp4.sh` · `test_dense_bf16.sh` · `test_hadamard_fidelity.sh` (+ `hadamard_fidelity.py`)

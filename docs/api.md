@@ -37,6 +37,27 @@ A profile is a directory: `manifest.json` (`"format": "mlx-serve-ablation"`, `"v
 `direction`, `[hidden]`, F32/F16/BF16, normalized at load). Make the key with
 `openssl rand -hex 32 > key && chmod 600 key` and serve only over TLS or loopback: the header is a bearer secret.
 
+### GLP control vector
+
+`--glp <file>` steers the whole model with a GLP control vector (the
+[GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)): a GGUF v3 file of per-layer unit
+directions, `direction.N` for layer `N`, applied in project mode at `residual_stream_post_layer`, so every request
+runs as `h <- h - alpha (h . d) d` at the output of each steered layer. `--glp-alpha` overrides the file's
+`glp.alpha_default`; `0` is the stock model, bit for bit. Served on `qwen4_exp` packs (Qwen3.8-Flash-Next, Qwen4,
+Qwen4-MoE), where a direction is `hc_count x hidden_size` wide (the concatenated hyper-connection streams); it needs
+`--model`, and a model whose plugin takes no vector is refused before a weight is read. `GET /props` reports what is
+armed: `"glp": {"name", "layers", "first_layer", "last_layer", "alpha", "hook"}`.
+
+The launch refuses a file by name rather than steer with it another way: no `glp.mode` or a mode other than `project`
+(an additive control vector and a projective one are different operations), a `glp.hook_point` other than
+`residual_stream_post_layer`, a `glp.spec_version` other than 1 or 2, rank above 1 or the per-direction alpha keys, a
+non-F32, non-1-D, non-unit or non-finite direction, a `direction.<N>.<j>` tensor, a `glp.layer_ids_zero_based` that
+disagrees with the tensor names, or a `glp.content_sha256` that does not match the tensors. The load refuses a vector
+that does not fit the model: a width that is not the model's, or a layer past its depth. A model served by no plugin
+that takes a vector, or by any engine beside MLX, is refused the same way: never served unsteered. This is the
+launch-time form of directional ablation: where a profile is one direction a key-holding request selects, a vector
+is one direction per layer for every request.
+
 ### Request priority
 
 `X-MLX-Priority: high` on a request to any of the chat, completion, messages, responses, speech or Ollama routes lets

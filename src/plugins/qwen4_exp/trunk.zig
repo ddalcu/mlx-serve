@@ -64,6 +64,8 @@ pub const Trunk = struct {
 
     /// Run the residual streams in f32 (the fixture oracle's tighter bar).
     qwen4_stream_f32: bool = false,
+    /// The launch's GLP vector, steered out of each layer's post-layer stream (`glp.zig`); null = none armed.
+    glp: ?@import("glp.zig").Glp = null,
     qsa_consts: QsaBlockConsts = .{},
     qsa_pooled_rope: QsaPooledRope = .{},
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.
@@ -318,6 +320,8 @@ pub const Trunk = struct {
     pub const discardDeferredPle = @import("ple.zig").discardDeferredPle;
     pub const mergeSsmAcrossSlots = @import("trunk/batched.zig").mergeSsmAcrossSlots;
     pub const splitSsmToSlots = @import("trunk/batched.zig").splitSsmToSlots;
+    // glp.zig
+    pub const armGlp = @import("glp.zig").armGlp;
     // trunk/warmup.zig
     pub const warmupSpecVerify = @import("trunk/warmup.zig").warmupSpecVerify;
 
@@ -392,6 +396,7 @@ pub const Trunk = struct {
         _ = mlx.mlx_array_free(self.ones_hidden);
         _ = mlx.mlx_array_free(self.one);
         _ = mlx.mlx_array_free(self.rms_eps_arr);
+        if (self.glp) |*g| g.deinit();
         self.qsa_consts.deinit();
         self.qsa_pooled_rope.deinit();
         self.yarn_mscale_cast.deinit();
