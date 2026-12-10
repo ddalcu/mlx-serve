@@ -6,6 +6,11 @@ enum MonitorConsole {
     static func url(baseURL: String) -> URL? {
         EndpointsSection.rootURL(baseURL).flatMap { URL(string: $0.absoluteString + "#monitor") }
     }
+
+    /// A page from another host or port belongs to another server; the console's own routes stay put.
+    static func needsLoad(shown: URL?, target: URL) -> Bool {
+        shown?.host != target.host || shown?.port != target.port
+    }
 }
 
 /// The web console's Monitoring view inside the chat window.
@@ -35,8 +40,8 @@ private struct ConsoleWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: WKWebView, context: Context) {
-        // A restart on another port is a new server; the console's own links stay put.
-        if view.url?.host != url.host || view.url?.port != url.port {
+        // A restart on the same port passes through a status that is not running, which drops this view.
+        if MonitorConsole.needsLoad(shown: view.url, target: url) {
             view.load(URLRequest(url: url))
         }
     }
