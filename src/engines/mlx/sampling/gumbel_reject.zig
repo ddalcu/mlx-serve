@@ -8,6 +8,84 @@ const SamplingParams = @import("params.zig").SamplingParams;
 
 pub const HEADER = kernelSource("kernels/sampling/gumbel_reject_header.metal");
 pub const SOURCE = kernelSource("kernels/sampling/gumbel_reject.metal");
+pub const MAX_SOURCE = kernelSource("kernels/sampling/gumbel_1row_max.metal");
+pub const HIST_SOURCE = kernelSource("kernels/sampling/gumbel_1row_hist.metal");
+pub const GATHER_SOURCE = kernelSource("kernels/sampling/gumbel_1row_gather.metal");
+pub const FINAL_SOURCE = kernelSource("kernels/sampling/gumbel_1row_final.metal");
+
+const FAST_NG: c_int = 64;
+const FAST_MIN_V: c_int = 8192;
+var max_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var hist_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gather_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var final_kernel: ?mlx.mlx_fast_metal_kernel = null;
+const FastCfgKey = struct { vocab: c_int, dtype: mlx.mlx_dtype };
+const FastCfgs = struct {
+    max: mlx.mlx_fast_metal_kernel_config,
+    hist: mlx.mlx_fast_metal_kernel_config,
+    gather: mlx.mlx_fast_metal_kernel_config,
+    final: mlx.mlx_fast_metal_kernel_config,
+};
+var fast_cfg_cache: std.AutoHashMapUnmanaged(FastCfgKey, FastCfgs) = .{};
+
+fn fastConfigs(key: FastCfgKey) !FastCfgs {
+    if (fast_cfg_cache.get(key)) |c| return c;
+    const c_max = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c_max);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_max, &[_]c_int{FAST_NG}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_max, FAST_NG * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_max, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_max, "T", key.dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_max, "V", key.vocab));
+
+    const c_hist = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c_hist);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_hist, &[_]c_int{1}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_hist, &[_]c_int{FAST_NG * 32}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_hist, &[_]c_int{FAST_NG}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_hist, &[_]c_int{FAST_NG}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_hist, FAST_NG * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_hist, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_hist, "T", key.dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_hist, "V", key.vocab));
+
+    const c_gather = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c_gather);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_gather, &[_]c_int{3}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_gather, &[_]c_int{TG}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_gather, &[_]c_int{TG}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_gather, &[_]c_int{TG}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_gather, &[_]c_int{FAST_NG}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_gather, FAST_NG * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_gather, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_gather, "T", key.dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_gather, "V", key.vocab));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_gather, "CAP", TG));
+
+    const c_final = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c_final);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_final, &[_]c_int{1}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_final, TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_final, TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_final, "T", key.dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_final, "V", key.vocab));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_final, "TG", TG));
+
+    const cfgs: FastCfgs = .{ .max = c_max, .hist = c_hist, .gather = c_gather, .final = c_final };
+    try fast_cfg_cache.put(std.heap.c_allocator, key, cfgs);
+    return cfgs;
+}
+fn makeKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
+    if (slot.*) |k| return k;
+    const in_n = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_string_free(in_n);
+    const out_n = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
+    defer _ = mlx.mlx_vector_string_free(out_n);
+    const k = mlx.mlx_fast_metal_kernel_new(name, in_n, out_n, src, HEADER, true, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    slot.* = k;
+    return k;
+}
 
 pub const MAX_ROWS: usize = 16;
 const TG: c_int = 1024;
@@ -99,8 +177,15 @@ pub fn reject(
     return out;
 }
 
-/// Single-kernel 1-row GPU Gumbel-Max sample for `logits` `[1, V]`, returning `[1]` uint32 (lazy).
+/// 1-row GPU Gumbel-Max sample for `logits` `[1, V]`, returning `[1]` uint32 (lazy).
+/// Uses the 64-TG split for `V >= FAST_MIN_V` and 1-TG fallback for smaller vocabs.
 pub fn sample1Row(logits: mlx.mlx_array, sp: SamplingParams, k0: u32, k1: u32, s: mlx.mlx_stream) !mlx.mlx_array {
+    const sh = mlx.getShape(logits);
+    if (sh.len >= 2 and sh[sh.len - 1] >= FAST_MIN_V) return sample1Row64(logits, sp, k0, k1, s);
+    return sample1RowSingleTg(logits, sp, k0, k1, s);
+}
+
+fn sample1RowSingleTg(logits: mlx.mlx_array, sp: SamplingParams, k0: u32, k1: u32, s: mlx.mlx_stream) !mlx.mlx_array {
     const draft_ids = [_]u32{0};
     const keys = [_][6]u32{.{ 0, 0, 0, 0, k0, k1 }};
     const out = try reject(logits, null, &draft_ids, 0, sp, &keys, s);
@@ -111,6 +196,107 @@ pub fn sample1Row(logits: mlx.mlx_array, sp: SamplingParams, k0: u32, k1: u32, s
     var tok = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_reshape(&tok, tok2d, &[_]c_int{1}, 1, s));
     return tok;
+}
+
+/// 64-TG 1-row GPU Gumbel-Max sample for `logits` `[1, V]` (`V >= FAST_MIN_V`), returning `[1]` uint32 (lazy).
+pub fn sample1Row64(logits: mlx.mlx_array, sp: SamplingParams, k0: u32, k1: u32, s: mlx.mlx_stream) !mlx.mlx_array {
+    const sh = mlx.getShape(logits);
+    if (sh.len < 2) return error.InvalidShape;
+    const vocab = sh[sh.len - 1];
+    if (vocab < FAST_MIN_V) return sample1RowSingleTg(logits, sp, k0, k1, s);
+
+    var v_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v_flat);
+    try mlx.check(mlx.mlx_reshape(&v_flat, logits, &[_]c_int{vocab}, 1, s));
+    const dtype = mlx.mlx_array_dtype(v_flat);
+
+    const inv_t: f32 = 1.0 / @max(sp.temperature, 1e-6);
+    const min_p = sp.min_p orelse 0.0;
+    const do_m: u32 = if (min_p > 0.0) 1 else 0;
+    const lmp: f32 = if (do_m != 0) @log(@max(min_p, 1e-38)) else -std.math.inf(f32);
+
+    const fparams_v = [_]f32{ inv_t, sp.top_p, lmp };
+    const fparams = mlx.mlx_array_new_data(&fparams_v, &[_]c_int{3}, 1, .float32);
+    defer _ = mlx.mlx_array_free(fparams);
+    const uparams_v = [_]u32{ sp.top_k, do_m };
+    const uparams = mlx.mlx_array_new_data(&uparams_v, &[_]c_int{2}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(uparams);
+    const keys_v = [_]u32{ k0, k1 };
+    const key_arr = mlx.mlx_array_new_data(&keys_v, &[_]c_int{2}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(key_arr);
+
+    const k_max = try makeKernel(&max_kernel, "msv_gumbel_1row_max", &.{"logits"}, &.{"block_max"}, MAX_SOURCE);
+    const k_hist = try makeKernel(&hist_kernel, "msv_gumbel_1row_hist", &.{ "logits", "block_max", "fparams", "uparams", "keys" }, &.{ "row_m", "tg_hist", "tg_best_v", "tg_best_i" }, HIST_SOURCE);
+    const k_gather = try makeKernel(&gather_kernel, "msv_gumbel_1row_gather", &.{ "logits", "row_m", "tg_hist", "fparams", "uparams" }, &.{ "meta", "cand_k", "cand_e", "cand_i", "tg_rest" }, GATHER_SOURCE);
+    const k_final = try makeKernel(&final_kernel, "msv_gumbel_1row_final", &.{ "logits", "row_m", "meta", "cand_k", "cand_e", "cand_i", "tg_rest", "tg_best_v", "tg_best_i", "fparams", "uparams", "keys" }, &.{"tok"}, FINAL_SOURCE);
+
+    const cfgs = try fastConfigs(.{ .vocab = vocab, .dtype = dtype });
+
+    var block_max = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(block_max);
+    {
+        const ins = [_]mlx.mlx_array{v_flat};
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k_max, iv, cfgs.max, s));
+        try mlx.check(mlx.mlx_vector_array_get(&block_max, ov, 0));
+    }
+    var row_m = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row_m);
+    var tg_hist = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tg_hist);
+    var tg_best_v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tg_best_v);
+    var tg_best_i = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tg_best_i);
+    {
+        const ins = [_]mlx.mlx_array{ v_flat, block_max, fparams, uparams, key_arr };
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k_hist, iv, cfgs.hist, s));
+        try mlx.check(mlx.mlx_vector_array_get(&row_m, ov, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&tg_hist, ov, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&tg_best_v, ov, 2));
+        try mlx.check(mlx.mlx_vector_array_get(&tg_best_i, ov, 3));
+    }
+    var meta = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(meta);
+    var cand_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cand_k);
+    var cand_e = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cand_e);
+    var cand_i = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cand_i);
+    var tg_rest = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tg_rest);
+    {
+        const ins = [_]mlx.mlx_array{ v_flat, row_m, tg_hist, fparams, uparams };
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k_gather, iv, cfgs.gather, s));
+        try mlx.check(mlx.mlx_vector_array_get(&meta, ov, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&cand_k, ov, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&cand_e, ov, 2));
+        try mlx.check(mlx.mlx_vector_array_get(&cand_i, ov, 3));
+        try mlx.check(mlx.mlx_vector_array_get(&tg_rest, ov, 4));
+    }
+    {
+        const ins = [_]mlx.mlx_array{ v_flat, row_m, meta, cand_k, cand_e, cand_i, tg_rest, tg_best_v, tg_best_i, fparams, uparams, key_arr };
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k_final, iv, cfgs.final, s));
+        var tok = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&tok, ov, 0));
+        return tok;
+    }
 }
 
 // ── Host reference for differential testing ──
@@ -312,7 +498,7 @@ test "gumbel_reject: large logit offset preserves Gumbel noise" {
     const ref0 = try cpuReferencePointMass(testing.allocator, &zero, 0, false, sp, 0, 77);
     const ref1 = try cpuReferencePointMass(testing.allocator, &big, 0, false, sp, 0, 77);
     try testing.expectEqual(ref0.tok, ref1.tok);
-    if (mlx.metalKernelsAvailable() and !mlx.noGpuBackend() and !mlx.virtualGpu()) {
+    if (!mlx.virtualGpu() and mlx.metalKernelsAvailable() and !mlx.noGpuBackend()) {
         const s = mlx.gpuStream();
         const a0 = mlx.mlx_array_new_data(&zero, &[_]c_int{ 1, 2 }, 2, .float32);
         defer _ = mlx.mlx_array_free(a0);
@@ -328,5 +514,42 @@ test "gumbel_reject: large logit offset preserves Gumbel noise" {
         const p1 = mlx.mlx_array_data_uint32(o1) orelse return error.MlxArrayDataNull;
         try testing.expectEqual(ref0.tok, p0[0]);
         try testing.expectEqual(ref0.tok, p1[0]);
+    }
+}
+
+test "gumbel_reject: 64-TG vs 1-TG bit-exact parity across route-1, route-2, unfiltered, and filtered" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const s = mlx.gpuStream();
+    const V: usize = 16_384;
+    const logits = try alloc.alloc(f32, V);
+    defer alloc.free(logits);
+    const cases = [_]struct { flat: bool, sp: SamplingParams }{
+        .{ .flat = false, .sp = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 } },
+        .{ .flat = true, .sp = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 } },
+        .{ .flat = false, .sp = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0 } },
+        .{ .flat = false, .sp = .{ .temperature = 0.8, .top_p = 0.95, .top_k = 40, .min_p = 0.05 } },
+    };
+    for (cases) |tc| {
+        for (0..V) |i| logits[i] = if (tc.flat) -0.002 * @as(f32, @floatFromInt(i % 500)) else -12.0;
+        if (!tc.flat) {
+            logits[42] = 8.0;
+            logits[1001] = 7.5;
+            logits[15000] = 7.2;
+        }
+        const v_arr = mlx.mlx_array_new_data(logits.ptr, &[_]c_int{ 1, @intCast(V) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(v_arr);
+        try mlx.check(mlx.mlx_array_eval(v_arr));
+        for (0..8) |w| {
+            const o1 = try sample1RowSingleTg(v_arr, tc.sp, @intCast(w * 13 + 5), @intCast(w * 29 + 7), s);
+            defer _ = mlx.mlx_array_free(o1);
+            const o64 = try sample1Row64(v_arr, tc.sp, @intCast(w * 13 + 5), @intCast(w * 29 + 7), s);
+            defer _ = mlx.mlx_array_free(o64);
+            try mlx.check(mlx.mlx_array_eval(o1));
+            try mlx.check(mlx.mlx_array_eval(o64));
+            const p1 = mlx.mlx_array_data_uint32(o1) orelse return error.MlxArrayDataNull;
+            const p64 = mlx.mlx_array_data_uint32(o64) orelse return error.MlxArrayDataNull;
+            try testing.expectEqual(p1[0], p64[0]);
+        }
     }
 }
