@@ -1352,12 +1352,12 @@ test "per-size probe counts calibrate mixed and shrinking groups without re-prob
     var slots: [4]*Slot = undefined;
     for (&slots_storage, 0..) |*slot, i| {
         slot.model = &model;
-        slot.legacy_gen = .{
-            .max_tokens = 256,
-            .completion_tokens = 10,
-            .mtp_planner_owned = i == 0,
-            .mtp_planner_probes = if (i == 0) Planner.PROBES_DONE else 0,
-        };
+        var gen: Generator = undefined;
+        gen.max_tokens = 256;
+        gen.completion_tokens = 10;
+        gen.mtp_planner_owned = i == 0;
+        gen.mtp_planner_probes = if (i == 0) Planner.PROBES_DONE else 0;
+        slot.legacy_gen = gen;
         slots[i] = slot;
     }
     // Size 2 already finished calibration; sizes 3 and 4 have not.
@@ -1370,8 +1370,9 @@ test "per-size probe counts calibrate mixed and shrinking groups without re-prob
     // Mixed group (size 4: owned slot 0 at PROBES_DONE + 3 fresh slots): plain priced, spec unpriced.
     var g4 = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
     @memset(g4.rows[0..4], group_cost_mod.GroupShape.row(0, 0, 0, 0, 0, 0, 0));
-    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(g4, 14, &.{ 1, 1, 1, 1 }, &.{ 14, 14, 14, 14 }, .round);
     var p4 = PlannerPrices{ .slots = slots[0..4], .geometry = g4 };
+    const plain4 = p4.keyFor(slots[0..4], &.{ 0, 0, 0, 0 });
+    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(plain4, 14, &.{ 1, 1, 1, 1 }, &.{ 14, 14, 14, 14 }, .round);
     const rows4 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist } };
     var dec4 = Planner.choose(&rows4, &p4);
     try testing.expect(planProbe(&p4, slots[0..4], &rows4, &dec4, xfm.mtp_group_calibration.probesFor(4), .calibrate));
@@ -1381,8 +1382,9 @@ test "per-size probe counts calibrate mixed and shrinking groups without re-prob
     for (0..Planner.PROBES_DONE) |_| xfm.mtp_group_calibration.recordProbeFor(4);
     var g3 = group_cost_mod.GroupShape{ .n = 3, .kv_format = 8, .head_format = 8 };
     @memset(g3.rows[0..3], group_cost_mod.GroupShape.row(0, 0, 0, 0, 0, 0, 0));
-    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(g3, 12, &.{ 1, 1, 1 }, &.{ 12, 12, 12 }, .round);
     var p3 = PlannerPrices{ .slots = slots[0..3], .geometry = g3 };
+    const plain3 = p3.keyFor(slots[0..3], &.{ 0, 0, 0 });
+    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(plain3, 12, &.{ 1, 1, 1 }, &.{ 12, 12, 12 }, .round);
     const rows3 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist } };
     var dec3 = Planner.choose(&rows3, &p3);
     try testing.expect(planProbe(&p3, slots[0..3], &rows3, &dec3, xfm.mtp_group_calibration.probesFor(3), .calibrate));
@@ -1391,8 +1393,9 @@ test "per-size probe counts calibrate mixed and shrinking groups without re-prob
     // Already-calibrated size 2 does not re-probe.
     var g2 = group_cost_mod.GroupShape{ .n = 2, .kv_format = 8, .head_format = 8 };
     @memset(g2.rows[0..2], group_cost_mod.GroupShape.row(0, 0, 0, 0, 0, 0, 0));
-    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(g2, 10, &.{ 1, 1 }, &.{ 10, 10 }, .round);
     var p2 = PlannerPrices{ .slots = slots[0..2], .geometry = g2 };
+    const plain2 = p2.keyFor(slots[0..2], &.{ 0, 0 });
+    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(plain2, 10, &.{ 1, 1 }, &.{ 10, 10 }, .round);
     const rows2 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist } };
     var dec2 = Planner.choose(&rows2, &p2);
     try testing.expect(!planProbe(&p2, slots[0..2], &rows2, &dec2, xfm.mtp_group_calibration.probesFor(2), .calibrate));
