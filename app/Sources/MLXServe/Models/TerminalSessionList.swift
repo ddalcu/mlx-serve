@@ -54,6 +54,10 @@ struct TerminalSessionList: Equatable, Decodable {
             }
         }
 
+        /// Only a live session can be paused; pausing `.preparing` would race
+        /// with the in-flight boot and block on `bootLock`.
+        var canSuspend: Bool { phase == .live }
+
         /// What is stored (`SidebarStore.terminalColumns`); the rest is this run's.
         enum CodingKeys: String, CodingKey, CaseIterable {
             case id, label, autoName, customName, agentId, workspace, createdAt, kind, themeId
@@ -177,11 +181,11 @@ struct TerminalSessionList: Equatable, Decodable {
         sessions.removeAll { $0.id == id }
     }
 
-    /// Move an active session to `.suspended` (keeping the row and `resumes = true`)
+    /// Move a live session to `.suspended` (keeping the row and `resumes = true`)
     /// so the VM can be stopped to free memory and the user can resume later.
     @discardableResult
     mutating func suspend(_ id: UUID) -> Bool {
-        guard let i = sessions.firstIndex(where: { $0.id == id }), sessions[i].isActive else { return false }
+        guard let i = sessions.firstIndex(where: { $0.id == id }), sessions[i].canSuspend else { return false }
         sessions[i].phase = .suspended
         sessions[i].resumes = true
         sessions[i].isInOwnWindow = false

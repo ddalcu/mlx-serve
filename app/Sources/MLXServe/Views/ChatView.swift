@@ -1749,7 +1749,7 @@ struct ChatSidebar: View {
                 }
             }
             .padding(.leading, ChatMetrics.sidebarRowInset)
-            .padding(.trailing, ChatMetrics.sidebarRowInset + 36)
+            .padding(.trailing, ChatMetrics.sidebarRowInset + (t.canSuspend ? 44 : 18))
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity, minHeight: ChatMetrics.sidebarButtonHeight,
                    alignment: .leading)
@@ -1767,7 +1767,7 @@ struct ChatSidebar: View {
                 badge
             } else if hoveredSessionId == t.id {
                 HStack(spacing: 4) {
-                    if t.isActive {
+                    if t.canSuspend {
                         Button {
                             appState.suspendTerminal(t.id)
                         } label: {
@@ -1818,7 +1818,7 @@ struct ChatSidebar: View {
                         set: { _ in terminals.setTheme(t.id, themeId: theme.id) }))
                 }
             }
-            if t.isActive {
+            if t.canSuspend {
                 Button { appState.suspendTerminal(t.id) } label: { Text("Pause Session")
                     .font(.app(.body)) }
             } else if t.phase == .suspended {
@@ -1837,8 +1837,10 @@ struct ChatSidebar: View {
             isPresented: Binding(get: { appState.pendingTerminalClose == t.id },
                                  set: { if !$0 { appState.pendingTerminalClose = nil } })
         ) {
-            Button { appState.suspendTerminal(t.id) } label: { Text("Pause & Free Memory")
-                .font(.app(.body)) }
+            if t.canSuspend {
+                Button { appState.suspendTerminal(t.id) } label: { Text("Pause & Free Memory")
+                    .font(.app(.body)) }
+            }
             Button(role: .destructive) { appState.closeTerminal(t.id) } label: { Text("End & Remove")
                 .font(.app(.body)) }
                 .keyboardShortcut(.defaultAction)

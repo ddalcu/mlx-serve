@@ -322,6 +322,40 @@ final class ProcessRegistry: ObservableObject {
         processes.first { $0.handle == handle }?.output.readNew()
     }
 
+    var hasAliveSandboxed: Bool {
+        processes.contains { $0.isSandboxed && $0.status.isAlive }
+    }
+
+    /// Probe the guest for live PIDs of tracked sandboxed background processes
+    /// and mark any that exited on their own as `.exited(0)`, releasing their
+    /// sandbox guest pin. Runs `probe` off the main actor.
+    func reapExitedSandboxed(
+        probe: (@Sendable ([Int32]) -> Set<Int32>?)? = nil
+    ) async {
+        let pids = processes.compactMap { p -> Int32? in
+            guard p.isSandboxed, p.status.isAlive, p.pid > 0 else { return nil }
+            return p.pid
+        }
+        guard !pids.isEmpty else { return }
+        let sandbox = sandboxPins.sandbox
+        let check = probe ?? { sandbox.liveGuestPids($0) }
+        let livePids: Set<Int32>? = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                cont.resume(returning: check(pids))
+            }
+        }
+        guard let livePids else { return }
+        reapExitedSandboxed(livePids: livePids)
+    }
+
+    func reapExitedSandboxed(livePids: Set<Int32>) {
+        for p in processes where p.isSandboxed && p.status.isAlive && p.pid > 0 {
+            if !livePids.contains(p.pid) {
+                markExited(handle: p.handle, code: 0)
+            }
+        }
+    }
+
     /// The guest log path for a sandbox-backed handle, or nil for a host handle /
     /// unknown handle. `readProcessOutput` uses it to tail the guest log (a host
     /// entry keeps its in-process capture buffer instead).

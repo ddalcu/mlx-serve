@@ -278,8 +278,19 @@ extension TerminalSessionListTests {
         XCTAssertEqual(m.session(sb)?.phase, .preparing)
         XCTAssertTrue(m.hasActiveSandboxSession)
 
+        // Preparing sessions cannot be suspended (avoids racing bootLock / launch).
+        XCTAssertEqual(m.session(sb)?.canSuspend, false)
+        XCTAssertFalse(m.suspend(sb))
+        XCTAssertEqual(m.session(sb)?.phase, .preparing)
+
         // Exited/failed sessions cannot be suspended.
         m.markExited(host, exitCode: 0)
         XCTAssertFalse(m.suspend(host))
+    }
+
+    func testSuspendedPopOutPaneDismissesInsteadOfResuming() {
+        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: true, isInOwnWindow: false), .dismiss)
+        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: true, isInOwnWindow: true), .resume)
+        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: false, isInOwnWindow: false), .resume)
     }
 }

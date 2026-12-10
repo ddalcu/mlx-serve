@@ -33,11 +33,27 @@ struct TerminalPane: View {
         }
     }
 
+    enum SuspendedPaneAction: Equatable {
+        case resume
+        case dismiss
+    }
+
+    /// A pop-out window whose session was paused (`isInOwnWindow` cleared by
+    /// `suspend`) must dismiss instead of immediately resuming the session.
+    static func suspendedAction(isPopOut: Bool, isInOwnWindow: Bool) -> SuspendedPaneAction {
+        (isPopOut && !isInOwnWindow) ? .dismiss : .resume
+    }
+
     @ViewBuilder
     private func content(_ session: TerminalSessionList.Session) -> some View {
         switch session.phase {
         case .suspended:
-            Color.clear.onAppear { terminals.retry(session.id) }
+            switch Self.suspendedAction(isPopOut: onGone != nil, isInOwnWindow: session.isInOwnWindow) {
+            case .resume:
+                Color.clear.onAppear { terminals.retry(session.id) }
+            case .dismiss:
+                Color.clear.onAppear { (onGone ?? appState.showConversation)() }
+            }
         case .preparing:
             notice {
                 ProgressView()

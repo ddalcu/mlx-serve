@@ -518,9 +518,18 @@ class AppState: ObservableObject {
     /// Stop a live terminal session (freeing the VM when no sandbox session
     /// remains active) while keeping the row so the user can resume it later.
     func suspendTerminal(_ id: UUID) {
+        guard let s = terminals.sessions.session(id), s.canSuspend else { return }
         terminals.suspend(id)
         pendingTerminalClose = nil
         if chatWorkspace == .terminal(id) { showConversation() }
+        if s.kind == .sandbox && !terminals.sessions.hasActiveSandboxSession && processRegistry.hasAliveSandboxed {
+            Task {
+                await processRegistry.reapExitedSandboxed()
+                if !terminals.sessions.hasActiveSandboxSession {
+                    AgentSandbox.shared.teardownIfUnpinned()
+                }
+            }
+        }
     }
 
     /// Show the Agents pane. The standalone Agents window still exists for the

@@ -258,7 +258,7 @@ final class TerminalSessionStore: ObservableObject {
     /// Stop a live session without removing its row (`resumes = true`) and
     /// shut down the sandbox VM when no other sandbox session is active.
     func suspend(_ id: UUID) {
-        guard let s = sessions.session(id), s.isActive else { return }
+        guard let s = sessions.session(id), s.canSuspend else { return }
         endRuntime(id)
         endedHandles.removeValue(forKey: id)
         sessions.suspend(id)

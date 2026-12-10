@@ -308,6 +308,39 @@ final class AgentSandboxTests: XCTestCase {
         await fulfillment(of: [shutdownAfterKill], timeout: 5)
     }
 
+    func testTeardownIfUnpinnedReapsSelfExitedSandboxedProcess() async {
+        let sandbox = AgentSandbox.shared
+        sandbox._testInstallGuest(VzGuest())
+        defer { sandbox.teardown() }
+
+        let registry = await MainActor.run { ProcessRegistry(sandbox: sandbox) }
+        let bgHandle = await MainActor.run {
+            registry.registerSandboxed(command: "npm install", guestPID: 5150,
+                                       logPath: "/tmp/install.log", sessionId: nil).handle
+        }
+
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            XCTFail("must not tear down while sandboxed process is still tracked alive")
+        })
+        XCTAssertTrue(sandbox._testHasGuest)
+
+        await MainActor.run {
+            XCTAssertTrue(registry.isAlive(handle: bgHandle))
+        }
+        // Guest process exited on its own without `kill`.
+        await registry.reapExitedSandboxed(probe: { _ in [] })
+
+        let aliveAfterReap = await MainActor.run { registry.isAlive(handle: bgHandle) }
+        XCTAssertFalse(aliveAfterReap)
+
+        let shutdownRan = expectation(description: "teardown ran after self-exited sandbox process was reaped")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            shutdownRan.fulfill()
+        })
+        XCTAssertFalse(sandbox._testHasGuest)
+        await fulfillment(of: [shutdownRan], timeout: 5)
+    }
+
     // MARK: re-pull must not delete the rootfs under a still-stopping VM
 
     func testRepullStopsTheGuestBeforeDeletingTheImageCache() {
