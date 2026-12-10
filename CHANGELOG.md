@@ -4,6 +4,10 @@
 
 - **Qwen3.8-Flash-Next long replies get faster when your Mac can spare the room.** The n-gram table is now gathered on the GPU automatically when RAM comfortably covers its ~30 GB plus a full 256k-token context — about 9–10% more decoded tokens a second from 50k-token contexts; Macs without that room keep the memory-light host read, and `--no-ple-gpu` (an app toggle) keeps it everywhere.
 
+- **A GLP control vector steers Qwen4 at launch (`--glp`).** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — `--glp-alpha` sets the strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
+
+- **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
+
 ### Removed
 
 - **The embedded ds4 engine is gone.** Every `.gguf` now runs on llama.cpp (or on MLX with `--mlx-gguf`); `--engine ds4`, `--ssd-streaming` and `--no-ds4-mtp` are removed, and DeepSeek-V4-Flash runs on native MLX.

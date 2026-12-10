@@ -25,6 +25,7 @@ const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const testing = @import("../../engines/mlx/kv/cache.zig").testing;
+const glp = @import("glp.zig");
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const ssmFreeSpecCapture = @import("../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
 const ssmRollbackFromCapture = @import("../../engines/mlx/ssm/entry.zig").ssmRollbackFromCapture;
@@ -126,7 +127,7 @@ pub fn forwardQwen4VerifyRows(
         var h = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_tile(&h, emb, &.{ 1, 1, hc }, 3, self.s));
         errdefer _ = mlx.mlx_array_free(h);
-        if (self.qwen4_stream_f32 or env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32)) {
+        if (streamF32(self)) {
             var h32 = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_astype(&h32, h, .float32, self.s));
             _ = mlx.mlx_array_free(h);
@@ -247,6 +248,7 @@ pub fn forwardQwen4VerifyRows(
             self.fwd_gen = row.generation;
             try self.hcWriteOrDefer(&row.h, value, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
         }
+        for (rows[0..initialized]) |*row| try glp.steer(self, layer_idx, &row.h, 1, row.seq, &row.pending);
     }
 
     var join_lmhead = true;
@@ -367,7 +369,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         defer _ = mlx.mlx_array_free(emb);
         try mlx.check(mlx.mlx_tile(&h, emb, &.{ 1, 1, hc }, 3, self.s));
     }
-    if (self.qwen4_stream_f32 or env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32)) {
+    if (streamF32(self)) {
         var h32 = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_astype(&h32, h, .float32, self.s));
         _ = mlx.mlx_array_free(h);
@@ -430,6 +432,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         };
         defer _ = mlx.mlx_array_free(mlp_out);
         try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, total, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
+        try glp.steer(self, layer_idx, &h, 1, total, &pending);
         if (prefillEvalCadenceApplies(total) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
             // One sync for every row: `evalCadencePoint`'s reason to name each conv_state holds per row.
             const vec = mlx.mlx_vector_array_new();
@@ -547,7 +550,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const seq_len: c_int = x_shape[1];
     const is_prefill = seq_len > 1;
 
-    if (self.qwen4_stream_f32 or env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32)) {
+    if (streamF32(self)) {
         var h32 = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_astype(&h32, h, .float32, self.s));
         _ = mlx.mlx_array_free(h);
@@ -633,6 +636,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         };
         if (si.hc) h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
         if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
+        try glp.steer(self, layer_idx, &h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
         prof.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
         if (ladder != 0 and seq_len == 1 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
@@ -716,6 +720,16 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
 /// =all: per-block GPU ms with a sync per block, never on by default;
 /// QWEN4_OPCOUNT=1: FFI op attribution per block, no syncs.
 var qwen4_stream_f32_env: ?bool = null;
+
+/// The diag lever alone (`QWEN4_STREAM_F32`).
+pub fn streamF32Lever() bool {
+    return env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32);
+}
+
+/// The residual streams in f32 (the fixture oracle's tighter bar): the pack's own choice or the diag lever.
+pub fn streamF32(self: *const Trunk) bool {
+    return self.qwen4_stream_f32 or streamF32Lever();
+}
 
 // ── tests ──
 

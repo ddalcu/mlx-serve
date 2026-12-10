@@ -45,6 +45,9 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   dense Qwen4 with none) the norm convention is read off the indexer norms (`infersQwen4Norms`), never assumed folded.
 - Module state READ-ONLY: text slots batch-decode; only the MTP slot is exclusive (`slotExclusiveDecode`).
 - The spec "hidden" IS the pre-mixer stream (`[B,L,hc*hidden]`); head row r = (stream r, token r+1) at r+1.
+- A GLP vector (`glp.zig`, `Caps.glp`) steers that same stream: `direction.N` leaves layer N's `[hc*hidden]` output
+  stream-major, no layer offset, after the layer's deferred write is folded in (one compiled node). Alpha 0 arms
+  nothing; the MTP head and a Thunderbolt pair run unsteered (the load refuses a pair).
 - Per-request state outside conv/ssm rides `SSMCacheEntry.aux_state` + `ple_prev`; every reset/free via
   `ssmFreeQsaState`; restore-parity bar = the chunking class (~0.3 nats top-5).
 - QSA GATHERS selected blocks, never a dense `[S, kv]` mask; exact select `msv_qsa_select` (16-way split at decode);
