@@ -4,6 +4,10 @@
 
 - **Qwen3.8-Flash-Next long replies get faster when your Mac can spare the room.** The n-gram table is now gathered on the GPU automatically when RAM comfortably covers its ~30 GB plus a full 256k-token context — about 9–10% more decoded tokens a second from 50k-token contexts; Macs without that room keep the memory-light host read, and `--no-ple-gpu` (an app toggle) keeps it everywhere.
 
+### Removed
+
+- **The embedded ds4 engine is gone.** Every `.gguf` now runs on llama.cpp (or on MLX with `--mlx-gguf`); `--engine ds4`, `--ssd-streaming` and `--no-ds4-mtp` are removed, and DeepSeek-V4-Flash runs on native MLX.
+
 ---
 
 ## v26.12.3 — d1-2B Decisions

@@ -15,7 +15,7 @@ pub const State = enum(u8) {
 pub const Source = enum(u8) { model_max, memory, runtime, model_setting, launch_flag, launch_flag_clamped };
 
 /// What serves the model.
-pub const Runtime = enum(u8) { mlx, mlx_bank, ane, ds4, llama, outside };
+pub const Runtime = enum(u8) { mlx, mlx_bank, ane, llama, outside };
 
 pub const ServedContext = struct {
     /// Prompt + reply. `.decided`: what every reader serves. `.at_load`: the bound the load is asked to serve under,

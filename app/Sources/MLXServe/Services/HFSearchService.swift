@@ -98,13 +98,6 @@ class HFSearchService: ObservableObject {
         RAMFitness.of(bytes: Int64(model.ramEstimateBytes), memory: memory)
     }
 
-    /// True when the host has at least 96 GB of physical RAM — gate for surfacing
-    /// the DeepSeek-V4-Flash ds4 download entry (model card claims 96 GB+ minimum
-    /// for the IQ2XXS checkpoint).
-    static func isSystemRAM96Plus() -> Bool {
-        return ProcessInfo.processInfo.physicalMemory >= (96 * (UInt64(1) << 30))
-    }
-
     private func fetchPage() async {
         isLoading = true
         defer { isLoading = false }
@@ -120,9 +113,7 @@ class HFSearchService: ObservableObject {
             rawAll.append(contentsOf: raw)
         }
 
-        // Filter out MLX-format DeepSeek-V4 checkpoints — the Zig MLX path
-        // rejects them; users grab the GGUF + ds4 entry from the built-in
-        // catalog. Also filter out Gemma 4 assistant drafters — they aren't
+        // Filter out DeepSeek-V4-Flash repos. Also filter out Gemma 4 assistant drafters — they aren't
         // loadable as a chat target on their own, and already have a
         // dedicated home (the Drafters tab), so showing them in Discover
         // (e.g. searching "assistant") was just confusing clutter.

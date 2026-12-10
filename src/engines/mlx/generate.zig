@@ -2,7 +2,6 @@
 //! and owns the launch-flag globals main.zig and server.zig write (a var cannot be aliased).
 const std = @import("std");
 const mtp_acceptance = @import("../../sdk/spec/mtp_acceptance.zig");
-pub const explicitPrefillChunkU32 = @import("generate/prefill_chunk.zig").explicitPrefillChunkU32;
 pub const mtpGreedyTailFor = @import("generate/prefill_chunk.zig").mtpGreedyTailFor;
 pub const commitAdaptiveWidth = @import("generate/prefill_chunk.zig").commitAdaptiveWidth;
 pub const AdaptiveWidthState = @import("generate/prefill_chunk.zig").AdaptiveWidthState;

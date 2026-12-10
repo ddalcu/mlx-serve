@@ -595,8 +595,7 @@ private struct RecommendedModelTableRow: View {
 
     private func startDownload() {
         if let f = pick.ggufFilename {
-            // GGUF/ds4 pick: fetch the specific quant (the download path also
-            // auto-pulls the ds4 MTP draft head).
+            // GGUF pick: fetch the specific quant.
             downloads.startGguf(
                 repoId: pick.repoId,
                 quant: GgufQuant(filename: f, label: DownloadManager.quantLabel(forFilename: f))
@@ -637,8 +636,8 @@ private struct DiscoverPane: View {
                 .background(.quaternary.opacity(0.5))
                 .cornerRadius(8)
 
-                // Weight-format filter: MLX (safetensors), GGUF (llama.cpp /
-                // ds4), or Other (ModelOpt packs served as published). Re-runs the search on change.
+                // Weight-format filter: MLX (safetensors), GGUF (llama.cpp),
+                // or Other (ModelOpt packs served as published). Re-runs the search on change.
                 Picker("Format", selection: $searchService.format) {
                     ForEach(ModelFormat.allCases) { f in
                         Text(L10n.text(f.label)).tag(f)

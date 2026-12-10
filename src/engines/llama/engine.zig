@@ -32,17 +32,13 @@ pub const table = Adapter(bridge, std.heap.smp_allocator).table;
 /// The context a sequence gets when the host names none.
 pub const default_context: u32 = 8192;
 
-/// Every GGUF whose header does not route to ds4 (`engine_pick.preferredEngine`).
+/// Every file with a readable GGUF header.
 pub fn probe(model_dir: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
     var info = engine_pick.readFromFile(io, std.heap.smp_allocator, abi.items(u8, model_dir)) catch {
         out.* = abi.Verdict.refuse(.unsupported, "not a GGUF file: the llama.cpp engine opens a .gguf");
         return false;
     };
-    defer info.deinit(std.heap.smp_allocator);
-    if (engine_pick.preferredEngine(info) != .llama) {
-        out.* = abi.Verdict.refuse(.unsupported, "a ds4 GGUF: its header routes to the ds4 engine");
-        return false;
-    }
+    info.deinit(std.heap.smp_allocator);
     return true;
 }
 
@@ -499,7 +495,7 @@ const FakeBridge = struct {
 
 const Fake = Adapter(FakeBridge, testing.allocator);
 
-/// A file whose GGUF header routes to llama.cpp, in `tmp`; returns its absolute path in `buf`.
+/// A GGUF header file in `tmp`; returns its absolute path in `buf`.
 fn llamaGguf(tmp: *std.testing.TmpDir, buf: []u8) ![]const u8 {
     const header = try engine_pick.buildHeader(testing.allocator, &.{.{ .key = "general.architecture", .value = .{ .str = "qwen3" } }});
     defer testing.allocator.free(header);
@@ -526,14 +522,6 @@ test "llama adapter: probe reads the GGUF header" {
     const path = try llamaGguf(&tmp, &buf);
     var v: abi.Verdict = .{};
     try testing.expect(probe(abi.span(u8, path), .{}, &v));
-    const ds4 = try engine_pick.buildHeader(testing.allocator, &.{
-        .{ .key = "general.architecture", .value = .{ .str = "deepseek4" } },
-        .{ .key = "deepseek4.attention.output_lora_rank", .value = .{ .u32_v = 1024 } },
-    });
-    defer testing.allocator.free(ds4);
-    try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = ds4 });
-    try testing.expect(!probe(abi.span(u8, path), .{}, &v));
-    try testing.expect(std.mem.indexOf(u8, abi.items(u8, v.why), "ds4") != null);
     try testing.expect(!probe(abi.span(u8, "/nonexistent/m.gguf"), .{}, &v));
 }
 

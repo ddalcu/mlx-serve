@@ -1,6 +1,6 @@
 # Write an engine plugin
 
-An engine plugin is a whole inference engine of its own, behind the same table as the built-in ds4 (raw Metal),
+An engine plugin is a whole inference engine of its own, behind the same table as the built-in
 llama.cpp and Neural Engine engines. It owns the weights, the KV cache, batching, sampling and its GPU runtime, and it
 never calls MLX. The host keeps HTTP and every API surface (OpenAI, Anthropic, Ollama), the chat template, tool calls,
 reasoning, stops, queueing and admission. Contract: `src/abi/engine.zig`. Overview: [plugins.md](plugins.md). The kit,

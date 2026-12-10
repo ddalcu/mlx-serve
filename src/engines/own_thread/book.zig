@@ -1,4 +1,4 @@
-//! What the own-thread engine adapters (ds4, llama.cpp, ANE) share: a request copied out of `submit`, the book of
+//! What the own-thread engine adapters (llama.cpp, ANE) share: a request copied out of `submit`, the book of
 //! one opened model's requests (queue order, cancel, status, close), and the events one request emits under the
 //! contract of `abi/engine.zig`. The book's lock is never held across a `Sink.event`.
 

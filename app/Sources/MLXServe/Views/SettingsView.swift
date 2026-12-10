@@ -2858,7 +2858,7 @@ private struct MemorySectionContent: View {
 
 // MARK: - Common-engine performance section
 
-/// Knobs that apply to every backend (MLX / llama.cpp / ds4). Today this
+/// Knobs that apply to every backend (MLX / llama.cpp). Today this
 /// is just the chat-template tokenize cache — the warm-path tokenize
 /// stripper that brought a 1813-token Gemma 4 repeat from 240 ms to
 /// 0.002 ms. Reorg-friendly: anything we add later that crosses engines
@@ -3040,15 +3040,6 @@ private struct EnginesSectionContent: View {
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .font(.app(.body))
-                }
-            }
-        }
-        EngineGroup(name: "ds4", blurb: "Serves DeepSeek-V4-Flash GGUF files.", boxed: grouped) {
-            if let m = meta["ssdStreaming"] {
-                SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.ssdStreaming)) {
-                    Toggle("", isOn: opts.ssdStreaming)
-                        .labelsHidden()
-                        .toggleStyle(.switch).font(.app(.body))
                 }
             }
         }

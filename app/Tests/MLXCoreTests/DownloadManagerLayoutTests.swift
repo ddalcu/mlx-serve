@@ -348,11 +348,9 @@ final class DownloadManagerLayoutTests: XCTestCase {
 
     // MARK: - GGUF classification & discovery
 
-    func testGgufModelTypeRoutesDsv4ToDs4AndOthersToLlama() {
-        // DeepSeek-V4-Flash → ds4 engine (case-insensitive).
-        XCTAssertEqual(DownloadManager.ggufModelType(forBasename: "DeepSeek-V4-Flash-Q4_K_M.gguf"), "deepseek_v4")
-        XCTAssertEqual(DownloadManager.ggufModelType(forBasename: "deepseek-v4-flash-bf16.gguf"), "deepseek_v4")
-        // Any other GGUF → llama.cpp engine ("gguf").
+    func testGgufModelTypeRoutesEveryGgufToLlama() {
+        // Every GGUF → llama.cpp engine ("gguf"), DeepSeek-V4-Flash included.
+        XCTAssertEqual(DownloadManager.ggufModelType(forBasename: "DeepSeek-V4-Flash-Q4_K_M.gguf"), "gguf")
         XCTAssertEqual(DownloadManager.ggufModelType(forBasename: "qwen2.5-0.5b-instruct-q4_k_m.gguf"), "gguf")
         XCTAssertEqual(DownloadManager.ggufModelType(forBasename: "Meta-Llama-3.1-8B-Instruct.Q4_K_M.gguf"), "gguf")
         // Not a GGUF → nil (won't be surfaced via the GGUF fast-path).

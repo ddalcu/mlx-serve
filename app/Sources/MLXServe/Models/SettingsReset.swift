@@ -125,7 +125,6 @@ enum SettingsReset {
                 f("llamaCacheEntries") { $0.llamaCacheEntries = $1.llamaCacheEntries },
                 f("llamaMtpDrafts") { $0.llamaMtpDrafts = $1.llamaMtpDrafts },
                 f("llamaUbatch") { $0.llamaUbatch = $1.llamaUbatch },
-                f("ssdStreaming") { $0.ssdStreaming = $1.ssdStreaming },
             ]
 
         case .requestDefaults:

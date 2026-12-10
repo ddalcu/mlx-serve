@@ -443,7 +443,6 @@ if [ "$SCENARIO" = "html" ]; then
         CASES+=("html-coder|$HOME/.mlx-serve/models/mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit|qwen3_moe|||false")
         CASES+=("html-gemma3|$HOME/.mlx-serve/models/mlx-community/gemma-3-12b-it-qat-4bit|gemma3|||false")
         CASES+=("html-e4b-gguf|$HOME/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf|gguf|||false")
-        CASES+=("html-ds4|$HOME/.mlx-serve/models/antirez/deepseek-v4-gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf|deepseek-v4|||false")
     fi
 fi
 

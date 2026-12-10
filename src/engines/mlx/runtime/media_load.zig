@@ -15,10 +15,10 @@ const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("../scheduler.zig");
 
-/// Media-gen load on the inference thread. Mirrors `doLoadDs4OnInferenceThread`:
+/// Media-gen load on the inference thread:
 /// build the modality engine (its mlx ops bind to this thread's GPU stream from
 /// t0), install it on the entry, move the stub config/tok/chat_config over, and
-/// mark ready. The MLX/ds4/llama fields stay null; request handlers route
+/// mark ready. The MLX/llama fields stay null; request handlers route
 /// through `media_plugin`.
 pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: gen_mod.Modality) !void {
     log.info("[gen] loading {s} engine: {s}\n", .{ @tagName(modality), params.model_dir });
@@ -84,7 +84,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
     };
     entry.media_plugin = try plugin_engine.Engine.load(sch.io, sch.allocator, params.model_dir, t, mlx.mlx_default_gpu_stream_new());
 
-    // Install stub CPU state (infallible from here, mirroring the ds4 path).
+    // Install stub CPU state (infallible from here).
     entry.releaseRetainedCpuState();
     entry.config = params.config;
     entry.tokenizer = params.tok;

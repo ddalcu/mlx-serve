@@ -20,25 +20,16 @@ const drafterFor = @import("cold_load.zig").drafterFor;
 const availForLoad = @import("preflight.zig").availForLoad;
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
-const ds4_load = @import("../../ds4/load.zig");
 const AneSettings = @import("../../ane/engine.zig").Settings;
 const outside = @import("../../../host/plugins/loader.zig");
 const owner = @import("../../../host/registry/served_context.zig");
 const gguf_pick = @import("../../../sdk/quant/gguf/engine_pick.zig");
 
-/// A GGUF on ds4 or llama.cpp: decide the served context (the GGUF's trained length, the engine's `context_for`),
+/// A GGUF on llama.cpp: decide the served context (the GGUF's trained length, the engine's `context_for`),
 /// open at it, confirm, install, ready.
 pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     const kind = served_mod.fromGguf(route.engine);
-    const settings = switch (kind) {
-        .ds4 => try std.json.Stringify.valueAlloc(sch.allocator, ds4_load.Flags{
-            .mtp = params.ds4_mtp,
-            .dspark = params.ds4_dspark,
-            .ssd_streaming = params.ds4_ssd_streaming,
-            .prefill_chunk = generate_mod.explicitPrefillChunkU32(),
-        }, .{}),
-        else => try std.json.Stringify.valueAlloc(sch.allocator, params.llama, .{}),
-    };
+    const settings = try std.json.Stringify.valueAlloc(sch.allocator, params.llama, .{});
     defer sch.allocator.free(settings);
     const trained: u32 = blk: {
         var info = gguf_pick.readFromFile(sch.io, sch.allocator, route.path) catch break :blk 0;
@@ -46,7 +37,7 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
         break :blk info.context_length;
     };
     const spec: Served.Spec = .{ .model_dir = route.path, .max_concurrent = sch.queue_cap, .settings_json = settings };
-    const ctx = try decideEngineContext(params, served_mod.table(kind) orelse return error.EngineUnavailable, spec, trained, if (kind == .ds4) .ds4 else .llama);
+    const ctx = try decideEngineContext(params, served_mod.table(kind) orelse return error.EngineUnavailable, spec, trained, .llama);
     var at = spec;
     at.context = ctx;
     const s = try Served.open(sch.allocator, kind, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
@@ -261,7 +252,7 @@ fn install(sch: *Scheduler, params: anytype, s: *Served, drafter_path: []const u
     sch.registry.mutex.unlock(sch.io);
 }
 
-test "a GGUF stub decides what its engine will open: llama.cpp's own 8192 and ds4's trained window, from the header" {
+test "a GGUF stub decides what llama.cpp will open: its own 8192, not the header's trained window" {
     const testing = std.testing;
     const a = testing.allocator;
     const io = testing.io;
@@ -285,18 +276,6 @@ test "a GGUF stub decides what its engine will open: llama.cpp's own 8192 and ds
         // Unloaded, the row showed the trained 1048576 while the load opened 8192.
         const r = owner.decide(.{ .model_max = 1_048_576, .runtime_limit = n, .runtime = .llama });
         try testing.expectEqual(@as(?u32, 8192), r.advertised());
-    }
-    if (served_mod.table(.ds4)) |t| {
-        try testing.expect(t.contextFor().?(&o, &n).isOk());
-        try testing.expectEqual(@as(u32, 1_048_576), n);
-        o.context = 32_768;
-        try testing.expect(t.contextFor().?(&o, &n).isOk());
-        try testing.expectEqual(@as(u32, 32_768), n);
-        // A manual context under ds4's prefill floor: the engine holds more, the record what was asked.
-        o.context = 1024;
-        try testing.expect(t.contextFor().?(&o, &n).isOk());
-        const r = owner.confirm(owner.decide(.{ .model_max = 1_048_576, .model_ctx = 1024, .runtime_limit = n, .runtime = .ds4 }), n, "ds4");
-        try testing.expectEqual(@as(?u32, 1024), r.advertised());
     }
 }
 

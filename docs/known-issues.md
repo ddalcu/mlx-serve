@@ -46,15 +46,15 @@ Declared today:
 - **Concurrent**: archs that batch decode (B > 1) are not row-exact across batch widths; serial archs (`qwen3_next`,
   `laguna`, `bailing_hybrid`, `gpt_oss`, `nemotron_h`, `lfm2`) and the single-flight
   `deepseek_v4`/`deepseek_v41` are equal to solo by construction but no guard checks it. `--no-batched-decode` decodes one request at a time per model, deterministic on the MLX path (embedded engines keep their own session books); guard: the arm in `tests/test_batched_equivalence.sh`.
-- **Embedded engines** (`ds4`, `llama`, `ane`): every contract unverified. The adapters ignore `Request.no_drafts` and
-  `CacheHint.cold`, and ds4 reports `Stats.drafted = 0`, so a drafted check could not see a draft.
+- **Embedded engines** (`llama`, `ane`): every contract unverified. The adapters ignore `Request.no_drafts` and
+  `CacheHint.cold`.
 - Embedding, decision and media plugins have no token decode loop; their bar is seeded outputs identical.
 
 ## Correctness
 
-- **Special-token injection on GGUF and ds4**: a literal control token in user, system or tool content becomes a real
-  special token. Fixed for the MLX chat path; libllama tokenizes the rendered string with `parse_special=true`, ds4
-  renders its own prompt, and control tokens inside the `tools` JSON are not marked.
+- **Special-token injection on GGUF**: a literal control token in user, system or tool content becomes a real
+  special token. Fixed for the MLX chat path; libllama tokenizes the rendered string with `parse_special=true`, and
+  control tokens inside the `tools` JSON are not marked.
 - **Mistral-7B-Instruct-v0.3**: the streamed reply starts with a space the non-streamed one trims (stream and
   non-stream must be the same bytes); tools render through the `default` template as injected text, not the pack's
   named `tool_use` template (`[AVAILABLE_TOOLS]`, which transformers picks but which drops the system turn).
@@ -113,7 +113,6 @@ classes the composed chain treats differently):
 ## Not served yet
 
 - Quant blocks we ignore are not refused by name (bitsandbytes, compressed-tensors FP8, a modelopt_fp4 drafter).
-- ds4 reasoning budget on the plain path (refused by name).
 - EmbeddingGemma 2 audio; Muse's MoVA; the EigenLabs Nemotron-3.5-Bolt IQ2 pack (`iq2_xxs` is refused).
 - Gemma 3's SigLIP tower (`vision_tower.vision_model.*`, e.g. mlx-community/gemma-3-12b-it-4bit): the plugin has no
   media hooks, the legacy encoder probes Gemma 4's names, so the pack logs `Vision weights missing` and serves text only.

@@ -449,24 +449,6 @@ final class GgufQuantTests: XCTestCase {
         XCTAssertFalse(menu.available.isEmpty, "a downloaded quant must not close the door on the others")
     }
 
-    // MARK: - MTP auto-download resolver
-
-    func testMtpSidecarPathFindsTheDraftHead() {
-        // Real antirez/deepseek-v4-gguf tree: the MTP draft head is fetched
-        // alongside whichever chat quant the user picks.
-        let files = [
-            "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf",
-            "DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf",
-            "imatrix/DeepSeek-V4-Flash-chat-v2-routed-moe-ds4-1p5m.dat",
-            "README.md",
-        ]
-        XCTAssertEqual(DownloadManager.mtpSidecarPath(in: files), "DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf")
-    }
-
-    func testMtpSidecarPathNilWhenNoDraftHead() {
-        XCTAssertNil(DownloadManager.mtpSidecarPath(in: ["Model-Q4_K_M.gguf", "Model-Q8_0.gguf", "README.md"]))
-    }
-
     // MARK: - Sharded / subfoldered quants (a quant = a shard group)
     //
     // Large GGUFs (anything HF splits over ~50 GB) ship each quant as a

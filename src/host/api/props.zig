@@ -142,12 +142,11 @@ const PropsSettings = struct {
 
 const PropsEngine = @import("../engines/served.zig").Kind;
 
-/// ds4 and llama.cpp bypass generate.zig: MLX decode levers, PLD and the MLX drafters never run there.
+/// llama.cpp and the other engines beside MLX bypass generate.zig: MLX decode levers, PLD and the MLX drafters never run there.
 fn embeddedEngineSettings(st: PropsSettings, engine: PropsEngine, engine_mtp: bool) PropsSettings {
     if (engine == .mlx) return st;
     var out = st;
     out.engine = @tagName(engine);
-    if (engine == .ds4) out.kv_quant = "off";
     out.decode_attn_quant = false;
     out.prefill_chunk = 0;
     out.mtp_loaded = engine_mtp;
@@ -295,13 +294,13 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     var active_mem: usize = 0;
     var peak_mem: usize = 0;
     // MLX's reclaimable buffer pool. Always read from MLX — the embedded
-    // engines don't feed it, so it correctly reads ~0 on a ds4/llama session
+    // engines don't feed it, so it correctly reads ~0 on a llama.cpp session
     // rather than needing a per-engine branch.
     var cache_mem: usize = 0;
     _ = mlx.mlx_get_cache_memory(&cache_mem);
     if (lm.servesGguf()) {
-        // A GGUF engine allocates outside MLX's counters: what it says it holds (ds4: the GGUF and its
-        // session's KV/scratch; llama.cpp: the GGUF, its KV unexposed), so the app's memory bar is not 0/0.
+        // A GGUF engine allocates outside MLX's counters: what it says it holds (llama.cpp: the
+        // GGUF, its KV unexposed), so the app's memory bar is not 0/0.
         active_mem = @intCast(lm.engine.?.residentBytes());
         peak_mem = active_mem;
     } else {
@@ -569,20 +568,15 @@ test "settingsPropsJson: /props reports the prefill decode share" {
 test "embeddedEngineSettings: an engine-backed model reports only the levers its engine runs" {
     const base: PropsSettings = .{ .engine = "mlx", .kv_quant = "8", .kv_attn_mode = .auto, .decode_attn_quant = true, .prefill_chunk = 8192, .mtp_loaded = false, .mtp_default_on = false, .mtp_acceptance = .exact, .mtp_depth = 0, .mtp_adaptive = true, .max_mtp_ctx = 0, .drafter = "assistant", .pld = .{ .enable = true, .draft_len = 5, .key_len = 3 }, .max_concurrent = 4, .prefix_cache_mem_bytes = 2048, .prefix_cache_disk_bytes = 0, .prefill_decode_share = 0.5 };
 
-    const ds4 = embeddedEngineSettings(base, .ds4, true);
-    try testing.expectEqualStrings("ds4", ds4.engine);
-    try testing.expectEqualStrings("off", ds4.kv_quant);
-    try testing.expect(!ds4.decode_attn_quant and !ds4.pld.enable and !ds4.mtp_adaptive);
-    try testing.expect(ds4.mtp_loaded and ds4.mtp_default_on);
-    try testing.expectEqualStrings("none", ds4.drafter);
-    try testing.expectEqual(@as(usize, 0), ds4.prefill_chunk);
-    try testing.expectEqual(@as(f32, 0), ds4.prefill_decode_share);
-
     const llama = embeddedEngineSettings(base, .llama, false);
     try testing.expectEqualStrings("llama", llama.engine);
     try testing.expectEqualStrings("8", llama.kv_quant);
     try testing.expect(!llama.decode_attn_quant and !llama.pld.enable and !llama.mtp_default_on);
     try testing.expectEqual(@as(f32, 0), llama.prefill_decode_share);
+    const llama_mtp = embeddedEngineSettings(base, .llama, true);
+    try testing.expect(llama_mtp.mtp_loaded and llama_mtp.mtp_default_on and !llama_mtp.mtp_adaptive);
+    try testing.expectEqualStrings("none", llama_mtp.drafter);
+    try testing.expectEqual(@as(usize, 0), llama_mtp.prefill_chunk);
 
     // The Neural Engine: none of the MLX levers either.
     const ane = embeddedEngineSettings(base, .ane, false);

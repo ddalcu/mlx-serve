@@ -21,7 +21,7 @@ pub fn missingCap(s: *const Served, p: SubmitParams) ?[]const u8 {
 /// What a GGUF engine has always accepted and ignored: a grammar (`response_format`). Its request is served
 /// unconstrained, named in one log line, never refused.
 fn ignored(kind: Kind) abi.Caps {
-    return .{ .grammar = kind == .ds4 or kind == .llama };
+    return .{ .grammar = kind == .llama };
 }
 
 fn without(a: abi.Caps, b: abi.Caps) abi.Caps {
@@ -38,11 +38,6 @@ fn needs(sampling: request_mod.SamplingParams, logprobs_n: u32, prompt_logprobs:
         .tool_gate = sampling.tool_force != null,
         .prompt_logprobs = prompt_logprobs,
     };
-}
-
-/// The omitted `min_p` per engine: ds4's sampler has always drawn with 0.05.
-fn defaultMinP(kind: Kind) f32 {
-    return if (kind == .ds4) 0.05 else 0;
 }
 
 /// Hands `slot` to its model's engine; the caller holds the scheduler's `queue_mu` and has put the slot on its
@@ -66,7 +61,7 @@ pub fn submit(slot: *Slot, s: *Served) !void {
             .temperature = sp.temperature,
             .top_p = sp.top_p,
             .top_k = sp.top_k,
-            .min_p = sp.min_p orelse defaultMinP(s.kind),
+            .min_p = sp.min_p orelse 0,
             .seed = sp.seed orelse 0,
             .seeded = sp.seed != null,
             .repeat_penalty = sp.repeat_penalty,
@@ -174,7 +169,7 @@ fn logSpec(kind: Kind, st: *const abi.Stats) void {
         .ane => log.info("[ane] spec: {d} cycles, {d}% of drafts accepted, {d:.2} tokens per call\n", .{
             st.rounds, 100 * st.accepted / @max(st.drafted, 1), @as(f64, @floatFromInt(st.accepted + st.rounds)) / @as(f64, @floatFromInt(st.rounds)),
         }),
-        .ds4, .mlx, .plugin => {},
+        .mlx, .plugin => {},
     }
 }
 
@@ -200,21 +195,13 @@ test "missingCap: a GGUF engine accepts a grammar and ignores it, as it always h
     const grammar: request_mod.SamplingParams = .{ .constraint = @ptrFromInt(8) };
     var s: Served = undefined;
     s.info.caps = .{ .owns_tokenizer = true, .penalties = true, .logprobs = true };
-    inline for (.{ .ds4, .llama }) |kind| {
-        s.kind = kind;
-        try testing.expect(missingCap(&s, .{ .prompt_ids = &.{1}, .sampling = grammar, .eos_token_ids = &.{}, .max_tokens = 1, .model = undefined }) == null);
-    }
+    s.kind = .llama;
+    try testing.expect(missingCap(&s, .{ .prompt_ids = &.{1}, .sampling = grammar, .eos_token_ids = &.{}, .max_tokens = 1, .model = undefined }) == null);
     s.kind = .ane;
     try testing.expectEqualStrings("grammar", missingCap(&s, .{ .prompt_ids = &.{1}, .sampling = grammar, .eos_token_ids = &.{}, .max_tokens = 1, .model = undefined }).?);
     // Penalties and logprobs are served where declared: no 400 for what 26.10.3 answered.
     s.kind = .llama;
     try testing.expect(missingCap(&s, .{ .prompt_ids = &.{1}, .sampling = .{ .presence_penalty = 0.5, .frequency_penalty = 0.2 }, .eos_token_ids = &.{}, .max_tokens = 1, .logprobs_n = 2, .model = undefined }) == null);
-}
-
-test "defaultMinP: ds4 keeps its own 0.05 floor; the others draw without one" {
-    try testing.expectEqual(@as(f32, 0.05), defaultMinP(.ds4));
-    try testing.expectEqual(@as(f32, 0), defaultMinP(.llama));
-    try testing.expectEqual(@as(f32, 0), defaultMinP(.ane));
 }
 
 test "submit: the engine's events land in the slot from its thread — prefilled, the tokens, then the terminator; the request counts under its model" {

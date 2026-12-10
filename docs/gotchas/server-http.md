@@ -23,7 +23,7 @@ Guard: `tests/test_api_edges.sh`.
 
 ### `logit_bias` answered 200 and changed nothing
 Defect: a -100 `logit_bias` still produced the banned token, on every model. Cause: no handler parsed the field and
-`SamplingParams` had no slot for it, though the llama.cpp, ds4 and Neural Engine adapters serve `Caps.logit_bias`.
+`SamplingParams` had no slot for it, though the llama.cpp and Neural Engine adapters serve `Caps.logit_bias`.
 Fix: chat and `/v1/completions` parse it (`parseLogitBias`, bias clamped to +-100) and an engine beside MLX gets it
 as `Sampling.logit_bias`; the MLX samplers do not read it, so `Scheduler.submit` refuses it by name (a 400 naming
 MLX). Guard: `parseLogitBias` and `missingCap` tests, `tests/test_logit_bias.sh`.
@@ -257,18 +257,8 @@ Defect: an agent's 5-minute `writeFile` rounds were cut by a wall-clock `--timeo
 (`StallClock`); `toolCallFinishReason` keeps `length`; the app's budget guidance appears only when the budget is
 tight. Guard: `toolCallFinishReason` + `StallClock` tests.
 
-### A split GGUF on ds4 killed the process with nothing in the log (#586)
-Defect: shard 1 of a split carries no tensors; ds4 printed to stderr and called `exit(1)`. Fix: `split.count` is read
-and a split goes to llama.cpp (`preferredEngine`); `Ds4Engine.open` refuses one by name. Guard: `preferredEngine: a
-split GGUF goes to llama.cpp`.
-
-### A DeepSeek-V4 GGUF refused to open with default flags
-Defect: every antirez DSV4 GGUF failed without `--no-mtp`. Cause: in-checkpoint MTP armed for any arch declaring
-`nextn_predict_layers`; DSV4 ships its head apart. Fix: `ds4_embedded_mtp_archs`. Guard: the embedded-MTP test,
-`tests/test_ds4_serve.sh`.
-
 ### A ready model advertised less than its unloaded stub
-Defect: a loaded ds4/llama GGUF rendered `capabilities:[]`, vanishing from capability-driven clients. Cause: chat
+Defect: a loaded engine GGUF rendered `capabilities:[]`, vanishing from capability-driven clients. Cause: chat
 capability was gated on a template; engine GGUFs may ship none. Fix: `readyHasChat` (template presence is not the gate
 for engine models), used by both emitters; the app treats an empty `lan_peer` list as chat. Guard: `readyHasChat`
 test, `LanModelCapabilityTests`.
@@ -462,7 +452,7 @@ loopback-first and got the unfiltered list. Fix: discovery fetches get the filte
 carrying `lan_peer` are never mirrored; `X-MLX-LAN-Token` detects a self-fetch (`error.SelfFetch`). Guard:
 `parsePeerModels` tests + script checks.
 
-## Engines (ds4, llama.cpp)
+## Engines (llama.cpp)
 
 ### A llama session trim that was never checked served the previous request (#286, #287)
 Defect: a request offering one tool came back calling the previous session's `bash` command; a streamed request
@@ -640,13 +630,8 @@ Defect: after a warm restore the model's argmax was off-schema; it emitted free 
 `length`. Fix: no whitespace outside the root value; the model's own layout inside, capped (`MAX_FREE_WS`). A fully
 compact grammar cost extraction quality on a 0.8B. Guard: `grammar admits free whitespace inside the root value only`.
 
-### ds4 sessions were per request; embeddings segfaulted on an engine model
-Defect: llmprobe on ds4 was `Killed: 9` (four 13 GB sessions); `/v1/embeddings` dereffed a null transformer. Fix: one
-persistent ds4 session per model under the `session_busy` claim; engine models refuse embeddings by name. Guard:
-`tests/test_ds4_serve.sh`.
-
 ### Engine models counted reasoning with an empty tokenizer
-Defect: ds4 replies reported `reasoning_tokens: 0`. Cause: engine models have a stub tokenizer. Fix:
+Defect: engine replies reported `reasoning_tokens: 0`. Cause: engine models have a stub tokenizer. Fix:
 `server.encodeText` owns the engine branch for every count. Guard: the format matrix's GGUF arm.
 
 ### Logprobs in the logits dtype; Responses dropped the budget

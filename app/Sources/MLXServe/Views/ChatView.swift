@@ -4119,8 +4119,7 @@ struct ChatDetailView: View {
     private var canContinue: Bool {
         ContinueReply.isEligible(session?.messages ?? [],
                                  serverRunning: server.status == .running,
-                                 busy: composerState != .idle,
-                                 engine: server.chatModelInfo?.engine)
+                                 busy: composerState != .idle)
     }
 
     /// Hand the last reply back to the model to finish. Same turn config as a

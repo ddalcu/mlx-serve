@@ -256,7 +256,7 @@ pub const Slot = struct {
         const slot = try allocator.create(Slot);
         errdefer allocator.destroy(slot);
 
-        // A model on an engine beside MLX (ds4, llama.cpp, the Neural Engine): skip all MLX per-slot
+        // A model on an engine beside MLX (llama.cpp, the Neural Engine): skip all MLX per-slot
         // allocations — the engine owns its own KV cache and forward. Build
         // sentinel-empty fields so `Slot.deinit` is well-defined on both paths.
         const is_embedded = params.model.engineBacked();
