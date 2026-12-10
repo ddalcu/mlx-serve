@@ -361,8 +361,7 @@ pub fn qsaScoreRowsPerChunkFused(n_idx: u64, nb: u64, rows: u64, fused: bool) u6
     const per_row: u64 = if (fused) nb * 4 else n_idx * nb * 4;
     const raw = qsaScoreRowsPerChunkFor(per_row, rows);
     // Align chunked fused NAX sheets down to `.h4`'s 128-row threadgroup tile so a
-    // budget remainder (e.g. 524 -> 512 at 512K, 273 -> 256 at 1M) never launches a
-    // nearly-empty extra row-group wave on every sub-chunk.
+    // budget remainder never launches a nearly-empty extra row-group wave.
     const tile: u64 = @intCast(qsaScoreRowsPerTg(.h4, qsaScoreNsg(.h4)));
     if (fused and raw < rows and raw >= tile) return (raw / tile) * tile;
     return raw;
@@ -447,7 +446,7 @@ test "qsa score sheet budget: the row chunk it buys at nb 95k" {
     try t.expectEqual(@as(u64, 64), qsaScoreRowsPerChunk(n_idx, 1024, 64, 128));
     try t.expectEqual(@as(u64, 16), qsaScoreRowsPerChunk(n_idx, 1 << 30, 4096, 128));
 
-    // Fused NAX prefill sheets align down to the 128-row `.h4` tile (524 -> 512 at nb=128k, 273 -> 256 at nb=245k).
+    // Fused NAX prefill sheets align down to the 128-row `.h4` tile.
     qsa_score_sheet_mb_override = 256;
     try t.expectEqual(@as(u64, 512), qsaScoreRowsPerChunkFused(4, 128_000, 8192, true));
     try t.expectEqual(@as(u64, 256), qsaScoreRowsPerChunkFused(4, 245_000, 8192, true));
