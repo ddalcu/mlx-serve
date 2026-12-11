@@ -38,6 +38,7 @@ pub const Api = struct {
     release_status: *const fn (*Scheduler, *LoadedModel) void,
     load_error_name: *const fn (*Scheduler, std.mem.Allocator, []const u8) ?[]u8,
     unload: *const fn (*Scheduler, []const u8, ?i64) Err,
+    unload_if_idle: *const fn (*Scheduler, []const u8) Err,
     free_model_state: *const fn (*LoadedModel) void,
     unload_resident: *const fn (*LoadedModel) void,
     holds_pair: *const fn ([]const u8) bool,
@@ -272,6 +273,10 @@ pub fn unloadModel(sch: *Scheduler, id: []const u8) !void {
 
 pub fn unloadModelIfIdle(sch: *Scheduler, id: []const u8, window_ms: ?i64) !void {
     try err_name.check(api().unload(sch, id, window_ms));
+}
+
+pub fn unloadModelOnlyIfIdle(sch: *Scheduler, id: []const u8) !void {
+    try err_name.check(api().unload_if_idle(sch, id));
 }
 
 pub fn runGeneration(sch: *Scheduler, req: *requests.GenRequest) !void {

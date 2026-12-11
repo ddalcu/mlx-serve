@@ -139,6 +139,11 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
+    .unload_if_idle = struct {
+        fn call(_: *Scheduler, _: []const u8) host_mlx.Err {
+            unreached();
+        }
+    }.call,
     .free_model_state = struct {
         fn call(_: *LoadedModel) void {
             unreached();

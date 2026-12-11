@@ -2522,3 +2522,11 @@
 "Pause & Free Memory" = "일시 중지 및 메모리 확보";
 "End & Remove" = "종료 및 제거";
 "Pause stops the VM to free memory while keeping this row to resume later. End removes the row; files written in the workspace are kept." = "일시 중지하면 나중에 재개할 수 있도록 이 항목을 유지한 채 VM을 중지하여 메모리를 확보합니다. 종료하면 이 항목이 제거되며, 작업 공간에 기록된 파일은 유지됩니다.";
+"Unload other models and retry" = "다른 모델 언로드 후 다시 시도";
+"Unloading other models…" = "다른 모델 언로드 중…";
+"Not enough memory to start generation because %@ is currently loaded in memory. Unload it to free memory and retry." = "현재 메모리에 %@ 모델이 로드되어 있어 생성을 시작할 메모리가 부족합니다. 해당 모델을 언로드하여 메모리를 확보한 뒤 다시 시도하세요.";
+"Not enough memory to start generation because other models (%@) are currently loaded in memory. Unload them to free memory and retry." = "현재 메모리에 다른 모델(%@)이 로드되어 있어 생성을 시작할 메모리가 부족합니다. 해당 모델들을 언로드하여 메모리를 확보한 뒤 다시 시도하세요.";
+"Skipped unloading %@ because it is currently serving a request. Wait for it to finish and retry." = "%@ 모델이 현재 요청을 처리 중이어서 언로드를 건너뛰었습니다. 완료될 때까지 기다린 뒤 다시 시도하세요.";
+"Couldn't unload %@." = "%@ 모델을 언로드할 수 없습니다.";
+"Couldn't unload %@: %@" = "%@ 모델을 언로드할 수 없습니다: %@";
+"Skipped unloading %@ because they are currently serving requests. Wait for them to finish and retry." = "%@ 모델이 현재 요청을 처리 중이어서 언로드를 건너뛰었습니다. 완료될 때까지 기다린 뒤 다시 시도하세요.";

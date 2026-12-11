@@ -64,7 +64,7 @@ curl http://localhost:11234/v1/responses \
 - `POST /v1/audio/music-generations` —— 文生音乐，输出 WAV：ACE-Step（48 kHz 立体声，快）MiniMax Music 3（必须提供 `lyrics`，44.1 kHz，歌曲最长六分钟）或 YuE2（必须提供 `lyrics`，48 kHz，先写可编辑的 ABC 乐谱：`cot` 与 `abc`）
 - `POST /v1/video/generations` —— LTX-Video 2.3 / 2.5 或 MiniMax-H3；base64 的 `rgb8` 帧加 `pcm_s16le` 音频，封装由你自己完成。LTX 2.5 传 `"decoder": "diffusion"` 可使用更锐利的 diffusion 解码器；较长的 H3 片段通过 `chain_windows` 串联。在 `"stream": true` 时选传 `"preview": true`，会给每个去噪 `progress` 事件附上一张 Latent2RGB JPEG（`preview_frames`、`preview_max_side`）
 - `POST /v1/3d/generations` —— Hunyuan3D-2.1，base64 的 GLB
-- `POST /v1/load-model`、`POST /v1/unload-model` —— 加载已发现的模型（也可按绝对路径加载），立即释放一个模型；`"default": true` 会让刚加载的模型成为对外服务的默认模型，无需重启
+- `POST /v1/load-model`、`POST /v1/unload-model` —— 加载已发现的模型（也可按绝对路径加载），立即释放一个模型；`"default": true` 会让刚加载的模型成为对外服务的默认模型，无需重启，卸载时传 `"if_idle": true` 会在模型忙碌或加载中时返回 409 `model_busy` 而不强行卸载
 - `POST /v1/models/rescan` —— 收取服务器运行期间下载的模型（应用每次下载完成后都会调用它）
 - `POST /tokenize`、`POST /detokenize`、`GET /props` —— 分词器往返与 llama.cpp 风格的服务器属性
 - `GET /metrics`、`GET /metrics.json` —— Prometheus + JSON（需要 `--metrics`）

@@ -3108,3 +3108,11 @@
 "Pause & Free Memory" = "暂停并释放内存";
 "End & Remove" = "结束并移除";
 "Pause stops the VM to free memory while keeping this row to resume later. End removes the row; files written in the workspace are kept." = "暂停会停止虚拟机以释放内存，并保留此会话以便稍后恢复。结束会移除此会话；工作区中写入的文件会保留。";
+"Unload other models and retry" = "卸载其他模型并重试";
+"Unloading other models…" = "正在卸载其他模型…";
+"Not enough memory to start generation because %@ is currently loaded in memory. Unload it to free memory and retry." = "内存不足，无法开始生成，因为当前已加载 %@。请将其卸载以释放内存并重试。";
+"Not enough memory to start generation because other models (%@) are currently loaded in memory. Unload them to free memory and retry." = "内存不足，无法开始生成，因为当前已加载其他模型（%@）。请将其卸载以释放内存并重试。";
+"Skipped unloading %@ because it is currently serving a request. Wait for it to finish and retry." = "已跳过卸载 %@，因为它当前正在处理请求。请等待其完成后重试。";
+"Couldn't unload %@." = "无法卸载 %@。";
+"Couldn't unload %@: %@" = "无法卸载 %@：%@";
+"Skipped unloading %@ because they are currently serving requests. Wait for them to finish and retry." = "已跳过卸载 %@，因为它们当前正在处理请求。请等待其完成后重试。";
