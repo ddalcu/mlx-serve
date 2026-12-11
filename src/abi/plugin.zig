@@ -1461,6 +1461,8 @@ pub const ModelTable = extern struct {
     /// k's forward exactly as a single-slot prefill would carry it, and `outs[k]` receives its result (logits and hidden
     /// rows over that slot's span). Every `fs[k]` names one slot and one position. The plugin may run them as one
     /// batched trunk; it writes every `outs[k]`. Null = the plugin prefills one slot at a time.
+    /// One call can mix row kinds: a 1-token span rides as a single `.decode` row among
+    /// `.prefill` rows, and rows may carry different `adapter_id`s.
     forward_group: ?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict = null,
 
     /// `passes`, or null from a plugin whose table ends before it.
