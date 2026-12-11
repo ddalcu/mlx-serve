@@ -1,8 +1,9 @@
 //! The directional ablation's spec (`ablation.zig`): the forward's table read slot by slot, the ops that take the
 //! direction out of a write against host math, the armed arrays, the batching and resume rules, the calibration tap's
 //! records and file header; and the plugin's forward on the fixture pack, where an ablated prompt, decode step and
-//! DSpark draft leave the stream nothing along the direction at any layer, a strength of 0 changes no bit, and a
-//! batched tick runs each slot as its own decode step.
+//! DSpark draft leave the stream nothing along the direction at any layer (a layered profile only at the writes its
+//! sites name and its rows reach), a strength of 0 changes no bit, and a batched tick runs each slot as its own
+//! decode step.
 
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
@@ -679,18 +680,30 @@ const Table = struct {
     abl: abi.Ablation,
 
     fn init(strengths: []const f32, keys: []const u64, dim: usize) !Table {
-        const host = try testing.allocator.alloc(f32, strengths.len * dim);
-        defer testing.allocator.free(host);
-        @memset(host, 0);
-        for (0..strengths.len) |i| host[i * dim + col] = 1;
-        const dirs = mlx.mlx_array_new_data(host.ptr, &[_]c_int{ @intCast(strengths.len), @intCast(dim) }, 2, .float32);
+        const dirs = try unitRows(strengths.len, dim, &.{ @intCast(strengths.len), @intCast(dim) });
         return .{ .dirs = dirs, .abl = .{ .directions = .{ .ctx = dirs.ctx }, .strengths = .of(strengths), .keys = .of(keys) } };
+    }
+
+    /// One slot's layered table (`[1, rows[0], dim]`): every row the unit vector along `col`, read along it, writing
+    /// `sites`.
+    fn layered(rows: []const u32, sites: []const u8, strengths: []const f32, keys: []const u64, dim: usize) !Table {
+        const dirs = try unitRows(rows[0], dim, &.{ 1, @intCast(rows[0]), @intCast(dim) });
+        return .{ .dirs = dirs, .abl = .{ .directions = .{ .ctx = dirs.ctx }, .strengths = .of(strengths), .keys = .of(keys), .rows = .of(rows), .reads = .{ .ctx = dirs.ctx }, .sites = .of(sites) } };
     }
 
     fn deinit(self: Table) void {
         _ = mlx.mlx_array_free(self.dirs);
     }
 };
+
+/// `n` rows of the unit vector along `col`, f32 of `shape`.
+fn unitRows(n: usize, dim: usize, shape: []const c_int) !A {
+    const host = try testing.allocator.alloc(f32, n * dim);
+    defer testing.allocator.free(host);
+    @memset(host, 0);
+    for (0..n) |i| host[i * dim + col] = 1;
+    return mlx.mlx_array_new_data(host.ptr, shape.ptr, @intCast(shape.len), .float32);
+}
 
 /// The plugin's logits `[rows, V]` (host f32, the caller frees) for `toks` of `slots` at `positions`, under `abl`.
 fn forwardUnder(t: *Twin, mode: abi.Mode, slots: []const u32, toks: []const u32, positions: []const u32, abl: ?*const abi.Ablation) ![]f32 {
@@ -734,15 +747,19 @@ fn expectWhy(ok: bool, comptime what: []const u8, args: anytype) !void {
     return error.TestUnexpectedResult;
 }
 
-/// The largest magnitude in column `col`, and anywhere, of the rows a tap kept.
+/// The largest magnitude in column `col`, and anywhere, of the rows a tap kept; `at`: column `col`'s at each tap site.
 const Peaks = struct {
     col: f32 = 0,
     all: f32 = 0,
+    at: [9]f32 = @splat(0),
 
-    fn add(p: *Peaks, rows: []const f32, dim: usize) void {
+    fn add(p: *Peaks, site: usize, rows: []const f32, dim: usize) void {
         for (rows, 0..) |v, i| {
             p.all = @max(p.all, @abs(v));
-            if (i % dim == col) p.col = @max(p.col, @abs(v));
+            if (i % dim == col) {
+                p.col = @max(p.col, @abs(v));
+                p.at[site] = @max(p.at[site], @abs(v));
+            }
         }
     }
 };
@@ -796,19 +813,19 @@ const Tapped = struct {
         defer testing.allocator.free(v);
         for (v, 0..) |*x, i| x.* = @bitCast(std.mem.readInt(u32, data[i * 4 ..][0..4], .little));
         var p: Peaks = .{};
-        p.add(v, dim);
+        for (0..self.model.mdl.n_layers + 1) |i| p.add(i, v[i * rows * dim ..][0 .. rows * dim], dim);
         return p;
     }
 
     /// Into `p`, the one pass every site recorded since the last `clear`: `rows` rows apiece.
     fn recorded(self: *Tapped, rows: usize, p: *Peaks) !void {
         const dim: usize = self.model.cfg.hidden_size;
-        for (self.tap.sites) |list| {
+        for (self.tap.sites, 0..) |list, i| {
             try testing.expectEqual(@as(usize, 1), list.items.len);
             const v = try dsv41.hostF32(list.items[0]);
             defer testing.allocator.free(v);
             try testing.expectEqual(rows * dim, v.len);
-            p.add(v, dim);
+            p.add(i, v, dim);
         }
     }
 };
@@ -850,9 +867,13 @@ fn tapRecords(tp: *Tapped, io: std.Io) !usize {
 
 const Run = struct { logits: []f32, peaks: Peaks };
 
-/// A fresh twin's prompt forward of slot 1 at strength `s` (null: no table) with the tap on: its logits (the caller
-/// frees) and the peaks of the tap's file. `region`: whether the prompt's rows take the compiled region path.
-fn promptRun(files: []const sdk.fixture.File, prompt: []const u32, s: ?f32, region: bool) !Run {
+/// A layered profile's row count and the writes it ablates (`abi.ablation_site_*` bits).
+const Layering = struct { rows: u32, sites: u8 };
+
+/// A fresh twin's prompt forward of slot 1 at strength `s` (null: no table), layered as `layering` says, with the tap
+/// on: its logits (the caller frees) and the peaks of the tap's file. `region`: whether the prompt's rows take the
+/// compiled region path.
+fn promptRun(files: []const sdk.fixture.File, prompt: []const u32, s: ?f32, layering: ?Layering, region: bool) !Run {
     const t = try Twin.open(files, "");
     defer t.close();
     var tp: Tapped = undefined;
@@ -860,7 +881,10 @@ fn promptRun(files: []const sdk.fixture.File, prompt: []const u32, s: ?f32, regi
     defer tp.detach();
     try testing.expect(dsv41.compiledAt(tp.model.mdl, prompt.len) == region and tp.model.mdl.streamed == null);
     const strengths = [_]f32{s orelse 0};
-    const table = try Table.init(&strengths, &.{key}, tp.model.cfg.hidden_size);
+    const dim = tp.model.cfg.hidden_size;
+    const rows = [_]u32{if (layering) |l| l.rows else 0};
+    const sites = [_]u8{if (layering) |l| l.sites else 0};
+    const table = if (layering != null) try Table.layered(&rows, &sites, &strengths, &.{key}, dim) else try Table.init(&strengths, &.{key}, dim);
     defer table.deinit();
     const logits = try forwardUnder(t, .prefill, &.{1}, prompt, &.{0}, if (s != null) &table.abl else null);
     errdefer testing.allocator.free(logits);
@@ -874,15 +898,40 @@ test "deepseek_v41 ablation forward: a prompt at strength 1 leaves the stream no
     const files = try fixture.v41Files(arena.allocator(), 7);
     try testing.expect(short_prompt.len > dkern.max_rows and short_prompt.len <= dsv41.region_rows and long_prompt.len > dsv41.region_rows);
     for ([_][]const u32{ &short_prompt, &long_prompt }, [_]bool{ true, false }) |prompt, region| {
-        const plain = try promptRun(files, prompt, null, region);
+        const plain = try promptRun(files, prompt, null, null, region);
         defer testing.allocator.free(plain.logits);
-        const ablated = try promptRun(files, prompt, 1, region);
+        const ablated = try promptRun(files, prompt, 1, null, region);
         defer testing.allocator.free(ablated.logits);
         // The tap read the stream at every site; only the ablated pass's column is empty.
         try testing.expect(plain.peaks.col > 0 and ablated.peaks.all > 0);
         try testing.expectEqual(@as(f32, 0), ablated.peaks.col);
         try testing.expect(maxAbsDiff(plain.logits, ablated.logits) > 0);
     }
+}
+
+test "deepseek_v41 ablation forward: a layered profile empties the column only at the writes its sites name and its rows reach" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const embed = abi.ablation_site_embed;
+    const attn = abi.ablation_site_attn;
+    const ffn = abi.ablation_site_ffn;
+    // Two rows, the embedding's and layer 0's: the column enters layer 1 empty only when both of layer 0's writes lose
+    // it, and layer 1, past the rows, writes it again.
+    const cases = [_]struct { sites: u8, empty: bool }{
+        .{ .sites = embed | attn | ffn, .empty = true },
+        .{ .sites = embed | ffn, .empty = false },
+        .{ .sites = embed | attn, .empty = false },
+    };
+    for ([_][]const u32{ &short_prompt, &long_prompt }, [_]bool{ true, false }) |prompt, region| for (cases) |c| {
+        const run = try promptRun(files, prompt, 1, .{ .rows = 2, .sites = c.sites }, region);
+        defer testing.allocator.free(run.logits);
+        const at = run.peaks.at;
+        try expectWhy(at[0] == 0, "sites {b}: the embedding's row to empty column {d} entering layer 0; its peak is {e}", .{ c.sites, col, at[0] });
+        try expectWhy((at[1] == 0) == c.empty, "sites {b}: column {d} entering layer 1 empty: {}; its peak is {e}", .{ c.sites, col, c.empty, at[1] });
+        try expectWhy(at[2] > 0, "sites {b}: layer 1, past the profile's rows, to write column {d}", .{ c.sites, col });
+    };
 }
 
 test "deepseek_v41 ablation forward: a table at strength 0 runs the prompt and its decode bit for bit as none does" {
