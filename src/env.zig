@@ -325,6 +325,8 @@ pub const vars = struct {
     pub const MLX_SERVE_RAW_DUMP_FILE: Var = .{ .kind = .public, .type = .text, .default = "unset", .owner = "host/api", .since = "26.7.2", .doc = "path: append every tools request's full pre-parse text (debug log level)" };
     pub const MLX_SERVE_ROUND_COST_PERSIST: Var = .{ .kind = .public, .type = .flag, .default = "off", .owner = "engines/mlx/spec", .since = "26.8.10", .doc = "=1: persist the measured round-cost table" };
     pub const MLX_SERVE_SSD_WRITE_THROUGH: Var = .{ .kind = .public, .type = .flag, .default = "writeThroughEnabledFromEnv(null)", .owner = "engines/mlx", .since = "26.9.2", .doc = "SSD tier write-through at commit" };
+    pub const MLX_SERVE_MFLASH_IO: Var = .{ .kind = .public, .type = .flag, .default = "on", .owner = "engines/mlx", .since = "unreleased", .doc = "MFlashKV direct F_NOCACHE multi-queue NVMe I/O for SSD KV cache (=0: legacy single-stream safetensors restore)" };
+    pub const MLX_SERVE_MFLASH_QUEUES: Var = .{ .kind = .public, .type = .int, .default = "8", .owner = "engines/mlx", .since = "unreleased", .doc = "Number of parallel NVMe I/O queues (IoLinks) for MFlashKV (1..32)" };
     pub const MLX_SERVE_WIRED: Var = .{ .kind = .public, .type = .text, .default = "the default policy", .owner = "mlx", .since = "26.7.12", .doc = "Metal wired-memory policy" };
     pub const PATH: Var = .{ .kind = .public, .type = .text, .default = "empty", .owner = "mlx", .since = "-", .doc = "executable search path; Windows CUDA prepends its bin" };
     pub const SHELL: Var = .{ .kind = .public, .type = .text, .default = "bash or zsh by platform", .owner = "host/launch", .since = "-", .doc = "login shell for `launch`" };

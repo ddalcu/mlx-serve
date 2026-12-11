@@ -129,6 +129,10 @@ test {
     _ = @import("engines/mlx/runtime/keep_awake.zig");
     _ = @import("engines/mlx/cache/ssd/disk_tier.zig");
     _ = @import("engines/mlx/cache/ssd/writer.zig");
+    _ = @import("engines/mlx/cache/ssd/mflash_io.zig");
+    _ = @import("engines/mlx/cache/ssd/mflash_planner.zig");
+    _ = @import("engines/mlx/cache/ssd/mflash_store.zig");
+    _ = @import("engines/mlx/cache/ssd/mflash_restore.zig");
     _ = @import("host/registry/discovery.zig");
     _ = @import("host/registry/stub_cache.zig");
     _ = @import("host/registry/served_context.zig");
