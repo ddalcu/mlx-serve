@@ -470,7 +470,7 @@ test "acemusic decoder oracle: one FP32 chunk matches the reference's op order" 
     defer d.deinit();
     const got = try d.decode(a, lat);
     defer a.free(got);
-    try oracle.expectClose(got, want, 0.99999, "fp32 chunk");
+    try oracle.expectClose(got, want, 0.99999, 0.005, "fp32 chunk");
 }
 
 test "acemusic decoder oracle: three FP16 chunks, the last end-aligned, match the reference decode" {
@@ -483,5 +483,5 @@ test "acemusic decoder oracle: three FP16 chunks, the last end-aligned, match th
     defer d.deinit();
     const got = try d.decode(a, lat);
     defer a.free(got);
-    try oracle.expectClose(got, want, 0.9995, "fp16 chunks");
+    try oracle.expectClose(got, want, 0.9995, 0.005, "fp16 chunks");
 }

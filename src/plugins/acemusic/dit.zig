@@ -457,5 +457,5 @@ test "acemusic dit oracle: four AB3 steps over seeded codes match the reference 
     defer d.deinit();
     const got = try d.generate(a, codes, caption, lyrics, 7, 4, .{});
     defer a.free(got);
-    try oracle.expectClose(got, want, 0.995, "dit latents");
+    try oracle.expectClose(got, want, 0.999, 0.005, "dit latents");
 }

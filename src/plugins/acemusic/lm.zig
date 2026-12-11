@@ -570,7 +570,8 @@ test "acemusic lm oracle: the tokenizer and the last rows' full logits match the
         defer a.free(got);
         const ref = want[r * m.vocab ..][0..m.vocab];
         var label: [32]u8 = undefined;
-        try oracle.expectClose(got, ref, 0.998, try std.fmt.bufPrint(&label, "lm row {d}", .{r}));
+        // bf16 logits over a 4-bit model: the scale wanders a percent or so while the direction holds.
+        try oracle.expectClose(got, ref, 0.998, 0.03, try std.fmt.bufPrint(&label, "lm row {d}", .{r}));
         try testing.expectEqual(oracle.argmax(ref), oracle.argmax(got));
     }
 }
