@@ -620,7 +620,17 @@ pub fn gatedDeltaNetProjected(
         ssm.ssm_state = final_state;
     } else wy: {
         if (!vector_gate and !qwen4Standin().gdn_recur and gdnBlockedEnabled() and gdnPipelinedEnabled(cfg.model_type)) {
-            if (wy_nax.gdnWyNax(self.s, q_scaled, k_scaled, v_heads, g, beta, ssm.ssm_state, num_k_heads, num_v_heads, dk, dv, batch, seq_len, gdn_out_dtype) catch null) |r| {
+            const wy_res = wy_nax.gdnWyNax(self.s, q_scaled, k_scaled, v_heads, g, beta, ssm.ssm_state, num_k_heads, num_v_heads, dk, dv, batch, seq_len, gdn_out_dtype) catch |err| blk: {
+                const Once = struct {
+                    var warned = false;
+                };
+                if (!Once.warned) {
+                    Once.warned = true;
+                    log.warn("[gdn-wy-nax] fallback to pipelined GDN ({s})\n", .{@errorName(err)});
+                }
+                break :blk null;
+            };
+            if (wy_res) |r| {
                 _ = mlx.mlx_array_free(y_bthd);
                 y_bthd = r.y;
                 _ = mlx.mlx_array_free(ssm.ssm_state);
