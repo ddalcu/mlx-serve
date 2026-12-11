@@ -105,8 +105,8 @@ pub fn of(f: *const abi.Forward) Refusal!?Spec {
     return ofSlot(f, 0);
 }
 
-/// Whether `a`'s table is `[slots, dim]` f32 (deep: `[slots, R, dim]` with `reads` alike and `rows` <= R) and holds
-/// the slot's row.
+/// Whether `a`'s table is `[slots, dim]` f32 (deep: `[slots, R, dim]` with `reads` alike and `rows` <= R, at most a
+/// profile's `max_rows`, as a tensor rank receives it) and holds the slot's row.
 pub fn shapeOk(a: Spec, slots: usize, dim: usize) bool {
     const d: A = .{ .ctx = a.directions.ctx };
     if (d.ctx == null or a.row >= slots or mlx.mlx_array_dtype(d) != .float32) return false;
@@ -114,7 +114,7 @@ pub fn shapeOk(a: Spec, slots: usize, dim: usize) bool {
     if (!a.deep) return sh.len == 2 and sh[0] == slots and sh[1] == dim;
     const q: A = .{ .ctx = a.reads.ctx };
     if (q.ctx == null or mlx.mlx_array_dtype(q) != .float32 or !std.mem.eql(c_int, mlx.getShape(q), sh)) return false;
-    return sh.len == 3 and sh[0] == slots and sh[2] == dim and a.rows <= sh[1];
+    return sh.len == 3 and sh[0] == slots and sh[2] == dim and a.rows <= sh[1] and a.rows <= request.max_rows;
 }
 
 /// An armed ablation: the unit direction `r` `[dim]`, the same as a column `col` `[dim, 1]` and the strength `s`, all
