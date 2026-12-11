@@ -38,6 +38,7 @@ pub var qsa_score_layout_override: ?QsaScoreLayout = null;
 pub var qsa_score_tf32_override: ?bool = null;
 var qsa_score_tf32_env: ?bool = null;
 var qsa_score_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+var qsa_score_narrow_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_score_kernel_builds: usize = 0;
 
 /// Test seam: false keeps the composed chain.
@@ -140,12 +141,22 @@ pub const QSA_SCORE_KERNEL_HEADER = @import("../kv_quant_attn.zig").QSA_SCORE_KE
 
 // Cooperative MPP matmul2d over direct Q and POOL tensor views (zero threadgroup memory,
 // zero barriers). K stays 8 ascending 16-deep `op.run` calls: that is the stock tf32
-// GEMM's order and the bit-identity contract.
+// GEMM's order and the bit-identity contract for `qsaScoreFused`.
 pub const QSA_SCORE_KERNEL_SOURCE = kernelSource("kernels/attention/qsa_score.metal");
+// Pure-SIMD narrow decode/verify kernel (S <= 4, NAX long-context): sums across 16 lanes
+// via a 4-step `simd_shuffle_xor` butterfly (within 1e-3 f32 of `qsaScoreFused`, not bit-identical).
+pub const QSA_SCORE_NARROW_SOURCE = kernelSource("kernels/attention/qsa_score_narrow.metal");
+/// Max query rows served by `qsaScoreNarrow` (matches kernel `S <= 4` and contract shapes).
+pub const QSA_SCORE_NARROW_MAX_ROWS: c_int = 4;
+pub const QSA_SCORE_NARROW_NSG: c_int = 4;
+pub const QSA_SCORE_NARROW_BPS: c_int = 8;
+/// Minimum pooled blocks where pure-SIMD narrow scoring beats NAX matmul2d on M5+ (~64K ctx).
+pub const QSA_SCORE_NARROW_NAX_MIN_NB: c_int = 16384;
 
 const QsaScoreCfgKey = struct { nsg: c_int, rows: c_int, nb: c_int, layout: u8 };
 var qsa_score_cfgs = QsaCfgCache(QsaScoreCfgKey, 1){};
 var qsa_score_engaged_bits: OneShotBits = .{};
+var qsa_score_narrow_logged: bool = false;
 
 fn getQsaScoreKernel() !mlx.mlx_fast_metal_kernel {
     if (!verifyQmmNaxAvailable()) return error.NaxUnavailable;
@@ -309,7 +320,81 @@ pub fn qsaScoreFused(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array)
     return try qsaScoreFusedDispatch(s, q, pooled);
 }
 
+fn getQsaScoreNarrowKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_score_narrow_kernel_cached) |kk| return kk;
+    const input_names = [_][*:0]const u8{ "Q", "POOL" };
+    const output_names = [_][*:0]const u8{"OUT"};
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "msv_qsa_score_narrow",
+        in_vec,
+        out_vec,
+        QSA_SCORE_NARROW_SOURCE,
+        "",
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_score_narrow_kernel_cached = kernel;
+    return kernel;
+}
+
+/// Pure-SIMD narrow score sheet (1 <= S <= 4, 4 heads, D = 128, bf16): reads POOL once per
+/// block with Q held in bfloat4 registers for NAX long-context decode and verify. Null outside
+/// its eligible shapes.
+pub fn qsaScoreNarrow(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array) !?mlx.mlx_array {
+    if (!qsaScoreFusedEnabled() or !mlx.streamIsGpu(s)) return null;
+    if (q.ctx == null or pooled.ctx == null) return null;
+    if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(pooled) != 3) return null;
+    if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(pooled) != .bfloat16) return null;
+    const qs = mlx.getShape(q);
+    const ps = mlx.getShape(pooled);
+    if (qs[0] != 1 or qs[1] != 4 or qs[2] < 1 or qs[2] > QSA_SCORE_NARROW_MAX_ROWS or qs[3] != 128) return null;
+    if (ps[0] != 1 or ps[1] <= 0 or ps[2] != 128) return null;
+    if (!qsaPooledRowContiguous(pooled)) return null;
+    const rows = qs[2];
+    const nb = ps[1];
+    const blocks_per_tg = QSA_SCORE_NARROW_NSG * 2 * QSA_SCORE_NARROW_BPS;
+    const ntg = @divTrunc(nb + blocks_per_tg - 1, blocks_per_tg);
+    const kernel = try getQsaScoreNarrowKernel();
+    const config = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+    const o_shape = [_]c_int{ 1, rows, nb };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, ntg * QSA_SCORE_NARROW_NSG * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, QSA_SCORE_NARROW_NSG * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", QSA_SCORE_NARROW_NSG));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SVAL", rows));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BPS", QSA_SCORE_NARROW_BPS));
+    const inputs_arr = [_]mlx.mlx_array{ q, pooled };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, config, s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
+    if (!qsa_score_narrow_logged) {
+        qsa_score_narrow_logged = true;
+        log.info("[qsa-score-narrow] engaged (S={d} nb={d} nsg={d} bps={d})\n", .{ rows, nb, QSA_SCORE_NARROW_NSG, QSA_SCORE_NARROW_BPS });
+    }
+    return out;
+}
+
 pub fn qsaScoreSheet(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array, k32t: mlx.mlx_array, fused: bool) !mlx.mlx_array {
+    if (fused and qsa_score_layout_override == null and q.ctx != null and pooled.ctx != null and
+        mlx.mlx_array_ndim(q) == 4 and mlx.mlx_array_ndim(pooled) == 3)
+    {
+        const rows = mlx.getShape(q)[2];
+        const nb = mlx.getShape(pooled)[1];
+        if (rows >= 1 and rows <= QSA_SCORE_NARROW_MAX_ROWS and nb >= QSA_SCORE_NARROW_NAX_MIN_NB) {
+            if (try qsaScoreNarrow(s, q, pooled)) |narrow| return narrow;
+        }
+    }
     if (fused) {
         return (try qsaScoreFused(s, q, pooled)) orelse error.QsaScoreFusedDeclined;
     }
@@ -807,6 +892,68 @@ test "qsa score fused: the argpartition decline arm consumes the fused sheet" {
     const ids_a = try qsaSelectComposedOps(s, fused, vis, bias, rows, nb, k, k, true);
     defer _ = mlx.mlx_array_free(ids_a);
     try testing.expect(try qsaArraysAllEqual(ids_k, ids_a, s));
+}
+
+test "qsa score narrow: pure-SIMD butterfly matches qsaScoreFused within 1e-3 across S=1..4" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x5c0e);
+    const rnd = prng.random();
+    const nb: c_int = 256;
+    const pooled = try attn256RandBf16(rnd, &[_]c_int{ 1, nb, 128 }, s);
+    defer _ = mlx.mlx_array_free(pooled);
+    try mlx.check(mlx.mlx_array_eval(pooled));
+    for ([_]c_int{ 1, 2, 3, 4 }) |rows| {
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, rows, 128 }, s);
+        defer _ = mlx.mlx_array_free(q);
+        const narrow = (try qsaScoreNarrow(s, q, pooled)) orelse return error.ScoreKernelDeclined;
+        defer _ = mlx.mlx_array_free(narrow);
+        var k32t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k32t);
+        var p32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(p32);
+        try mlx.check(mlx.mlx_astype(&p32, pooled, .float32, s));
+        try mlx.check(mlx.mlx_transpose_axes(&k32t, p32, &[_]c_int{ 0, 2, 1 }, 3, s));
+        const ref = try qsaScoreSheetComposed(s, q, k32t);
+        defer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_array_eval(narrow));
+        try mlx.check(mlx.mlx_array_eval(ref));
+        const n_el: usize = @intCast(rows * nb);
+        const got = mlx.mlx_array_data_float32(narrow).?[0..n_el];
+        const want = mlx.mlx_array_data_float32(ref).?[0..n_el];
+        var max_diff: f32 = 0;
+        for (got, want) |a, b| max_diff = @max(max_diff, @abs(a - b));
+        try testing.expect(max_diff <= 1e-3);
+    }
+    // Widths above QSA_SCORE_NARROW_MAX_ROWS (4) decline cleanly.
+    const q5 = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, 5, 128 }, s);
+    defer _ = mlx.mlx_array_free(q5);
+    try testing.expect((try qsaScoreNarrow(s, q5, pooled)) == null);
+
+    // Top-512 selection parity at the engage threshold (nb = 16384) across S = 1..4 on NAX.
+    if (qsaScoreFusedActive()) {
+        const nb_long: c_int = QSA_SCORE_NARROW_NAX_MIN_NB;
+        const p_long = try attn256RandBf16(rnd, &[_]c_int{ 1, nb_long, 128 }, s);
+        defer _ = mlx.mlx_array_free(p_long);
+        try mlx.check(mlx.mlx_array_eval(p_long));
+        for ([_]c_int{ 1, 2, 3, 4 }) |rows| {
+            const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, rows, 128 }, s);
+            defer _ = mlx.mlx_array_free(q);
+            const narrow = (try qsaScoreNarrow(s, q, p_long)) orelse return error.ScoreKernelDeclined;
+            defer _ = mlx.mlx_array_free(narrow);
+            const fused = (try qsaScoreFused(s, q, p_long)) orelse return error.ScoreKernelDeclined;
+            defer _ = mlx.mlx_array_free(fused);
+            var b_host: [4]i32 = undefined;
+            for (0..@intCast(rows)) |r| b_host[r] = nb_long;
+            const b_arr = mlx.mlx_array_new_data(&b_host, &[_]c_int{rows}, 1, .int32);
+            defer _ = mlx.mlx_array_free(b_arr);
+            const ids_n = (try qsaSelectTopBlocks(s, narrow, b_arr, 512)) orelse return error.SelectKernelDeclined;
+            defer _ = mlx.mlx_array_free(ids_n);
+            const ids_f = (try qsaSelectTopBlocks(s, fused, b_arr, 512)) orelse return error.SelectKernelDeclined;
+            defer _ = mlx.mlx_array_free(ids_f);
+            try testing.expect(try qsaArraysAllEqual(ids_n, ids_f, s));
+        }
+    }
 }
 
 
