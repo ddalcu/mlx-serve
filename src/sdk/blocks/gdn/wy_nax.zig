@@ -33,7 +33,6 @@ pub const WyResult = struct { y: mlx.mlx_array, state: mlx.mlx_array };
 var wy_prep_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_engaged_logged: bool = false;
-var wy_env_cache: ?bool = null;
 
 /// Peak transient bytes held by `gdnWyNax` between Pass 1 and Pass 2 for one live layer:
 /// `M` and `P` (`2 * [B, Hv, nc, C*C]` bf16) plus `G_out` (`[B, Hv, nc, C]` f32).
@@ -65,10 +64,7 @@ pub fn gdnWyNaxEligible(
 
 pub fn gdnWyNaxEnabled() bool {
     if (!naxAvailable()) return false;
-    if (wy_env_cache) |v| return v;
-    const v = env.notOff(.MLX_SERVE_GDN_WY_NAX);
-    wy_env_cache = v;
-    return v;
+    return env.notOff(.MLX_SERVE_GDN_WY_NAX);
 }
 
 fn getPrepKernel() !mlx.mlx_fast_metal_kernel {
