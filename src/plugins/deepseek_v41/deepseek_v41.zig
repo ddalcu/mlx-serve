@@ -10561,7 +10561,7 @@ test "dsv41 engram: 928-thread group covers D=5120 in registers for both engram 
 
     const dir_norm = try sc.op1(mlx.mlx_sqrt, try sc.sum(try sc.op1(mlx.mlx_square, t[3]), -1, true));
     const dir = try sc.div(t[3], dir_norm);
-    const ab: abl.Ablation = .{ .r = dir, .col = try sc.reshape(dir, &.{ ci(d), 1 }), .s = try sc.f(0.75) };
+    const ab: abl.Ablation = .{ .r = dir, .col = try sc.reshape(dir, &.{ ci(d), 1 }), .s = try sc.f(0.75), .strength = 0.75 };
     m.ablation = ab;
     const want_abl = try hostF32(try engramGateOps(&sc, &m, t[2], t[0], try abl.ablateValue(&sc, &m, 0, t[1])));
     defer gpa.free(want_abl);
