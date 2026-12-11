@@ -221,6 +221,19 @@ pub fn handleAnthropicStreaming(
     // silence. The arguments still ship whole, repaired, at the end.
     const tool_header_early = env.on(.MLX_SERVE_TOOL_HEADER_EARLY);
     var tool_header_sent = false;
+    // Copy of the name shipped in the early header (calls[0].name is freed
+    // with the parse result, so the retract check needs its own bytes).
+    var tool_header_early_name: ?[]u8 = null;
+    defer if (tool_header_early_name) |n| allocator.free(n);
+    // Set when the end-of-stream parse confirms calls but the first one's
+    // name differs from the early header — same retraction contract.
+    var early_name_mismatch = false;
+    // Quadratic bound (PRBot item 3): a prose lead-in must not reparse the
+    // whole buffer per delimiter token. The parse runs only once the buffer
+    // contains a byte that can begin any dialect's opener (`<` or `{`) and
+    // at most every 256 new bytes after the last attempt.
+    var tool_scan_has_opener = false;
+    var tool_parse_next_len: usize = 0;
 
     var text_buf = std.ArrayList(u8).empty;
     var stop_stream: StopStream = .{};
@@ -410,25 +423,34 @@ pub fn handleAnthropicStreaming(
                 // partial buffer — a call it returns exists, so its header can
                 // emit once the name reads delimiter-stable. Later calls in
                 // the same reply keep the end-of-stream emit.
-                if (try parseToolCallsForRequest(allocator, toolParseText(text_buf.items, opens_think and !think_closed), tools_json, allow_parallel_tools)) |calls| {
-                    defer {
-                        for (calls) |tc| {
-                            allocator.free(tc.name);
-                            allocator.free(tc.arguments);
+                //
+                // Quadratic bound: without an opener byte in the buffer (a
+                // long prose lead-in) the parse never runs, and once it runs
+                // it reruns at most every 256 new bytes, not per delimiter.
+                if (!tool_scan_has_opener and toolHeaderOpenerCandidate(token_text)) tool_scan_has_opener = true;
+                if (tool_scan_has_opener and text_buf.items.len >= tool_parse_next_len) {
+                    tool_parse_next_len = text_buf.items.len + 256;
+                    if (try parseToolCallsForRequest(allocator, toolParseText(text_buf.items, opens_think and !think_closed), tools_json, allow_parallel_tools)) |calls| {
+                        defer {
+                            for (calls) |tc| {
+                                allocator.free(tc.name);
+                                allocator.free(tc.arguments);
+                            }
+                            allocator.free(calls);
                         }
-                        allocator.free(calls);
-                    }
-                    if (calls.len > 0 and toolCallNameStable(text_buf.items, calls[0].name)) {
-                        if (text_block_open) {
-                            try sendBlockStop(stream, block_index);
-                            text_block_open = false;
-                            block_index += 1;
+                        if (calls.len > 0 and toolCallNameStable(text_buf.items, calls[0].name)) {
+                            if (text_block_open) {
+                                try sendBlockStop(stream, block_index);
+                                text_block_open = false;
+                                block_index += 1;
+                            }
+                            try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
+                            const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
+                            defer allocator.free(tc_id);
+                            try sendToolUseStart(allocator, stream, block_index, tc_id, calls[0].name);
+                            tool_header_sent = true;
+                            tool_header_early_name = try allocator.dupe(u8, calls[0].name);
                         }
-                        try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
-                        const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
-                        defer allocator.free(tc_id);
-                        try sendToolUseStart(allocator, stream, block_index, tc_id, calls[0].name);
-                        tool_header_sent = true;
                     }
                 }
             }
@@ -734,6 +756,13 @@ pub fn handleAnthropicStreaming(
         const gen_text: []const u8 = norm_owned orelse text_buf.items;
         const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details)) try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools) else null;
         if (found_calls) |tool_calls| {
+            if (tool_header_sent) {
+                if (tool_calls.len == 0 or tool_header_early_name == null or
+                    !std.mem.eql(u8, tool_calls[0].name, tool_header_early_name.?))
+                {
+                    early_name_mismatch = true;
+                }
+            }
             defer {
                 for (tool_calls) |tc| {
                     allocator.free(tc.name);
@@ -767,10 +796,22 @@ pub fn handleAnthropicStreaming(
                 try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
             }
 
+            // Early-header reconciliation (PRBot items 1-2). A header the
+            // final parse did not confirm is retracted with an SSE error
+            // event: clients abort on error instead of executing a call the
+            // model never made, and a retracted stream cannot pour call B's
+            // arguments under call A's name. `finish_reason` never becomes
+            // tool_use on a retracted stream.
+            if (tool_header_sent and (tool_calls.len == 0 or early_name_mismatch)) {
+                try sendAnthropicEvent(stream, "error", "{\"type\":\"error\",\"error\":{\"type\":\"runtime_error\",\"message\":\"early tool_use header retracted: the model's final tool parse did not confirm it\"}}");
+                early_name_mismatch = false;
+                return;
+            }
             for (tool_calls, 0..) |tc, ci| {
                 if (tool_header_sent and ci == 0) {
-                    // The header shipped mid-generation; the opened block takes
-                    // its arguments whole here, repaired like any call.
+                    // The header shipped mid-generation and the final parse
+                    // confirmed the same name; the opened block takes its
+                    // arguments whole here, repaired like any call.
                     try sendInputJsonDelta(allocator, stream, block_index, tc.arguments);
                     try sendBlockStop(stream, block_index);
                     block_index += 1;
@@ -783,22 +824,14 @@ pub fn handleAnthropicStreaming(
                 try sendBlockStop(stream, block_index);
                 block_index += 1;
             }
-            if (tool_header_sent and tool_calls.len == 0) {
-                // The mid-stream parse saw a call the final parse disconfirmed
-                // — close the block it opened so the stream ends balanced.
-                try sendInputJsonDelta(allocator, stream, block_index, "{}");
-                try sendBlockStop(stream, block_index);
-                block_index += 1;
-            }
             finish_reason = toolCallFinishReason(finish_reason);
         } else {
             if (tool_header_sent) {
-                // Same disconfirm, no calls at all: close the opened block
-                // with empty arguments before the text flush reuses the index.
-                try sendInputJsonDelta(allocator, stream, block_index, "{}");
-                try sendBlockStop(stream, block_index);
-                block_index += 1;
-                finish_reason = toolCallFinishReason(finish_reason);
+                // No final parse result at all — the early header is
+                // unconfirmed, same retraction contract.
+                try sendAnthropicEvent(stream, "error", "{\"type\":\"error\",\"error\":{\"type\":\"runtime_error\",\"message\":\"early tool_use header retracted: the model's final tool parse did not confirm it\"}}");
+                early_name_mismatch = false;
+                return;
             }
             // No tool calls — flush buffered tokens, splitting thinking from
             // content regardless of the request's thinking flag (split.content
@@ -1206,9 +1239,38 @@ test "Anthropic SSE emitters: zero heap allocations on normal tokens, bit-exact 
 }
 
 /// A tool-call NAME only completes at a structural delimiter, so the
-/// mid-stream parse is only worth a token that carries one.
+/// mid-stream parse is only worth a token that carries one. The same token
+/// must also carry a byte that can begin any tool-call dialect's opener
+/// (`<` or `{`) — a prose lead-in without one never reaches the parser.
+fn toolHeaderOpenerCandidate(token: []const u8) bool {
+    return std.mem.indexOfAny(u8, token, "<{") != null;
+}
+
 fn nameDelimiterToken(token: []const u8) bool {
     return std.mem.indexOfAny(u8, token, "\"'>}=,: \t\n\r") != null;
+}
+
+/// Quadratic bound for the early tool header (PRBot item 3). The partial
+/// parse runs only once the buffered text contains a byte that can begin
+/// any dialect's opener (`<` for XML-shaped dialects, `{` for bare-JSON
+/// and raw-JSON inference) and only every `next_len - buf_len` bytes after
+/// the last attempt — a prose lead-in pays zero parses.
+fn toolHeaderParseDue(has_opener: bool, buf_len: usize, next_parse_len: usize) bool {
+    return has_opener and buf_len >= next_parse_len;
+}
+
+test "toolHeaderParseDue: no opener, no parse — prose lead-in is free" {
+    try std.testing.expect(!toolHeaderParseDue(false, 4096, 0));
+    try std.testing.expect(toolHeaderParseDue(true, 4096, 0));
+    try std.testing.expect(!toolHeaderParseDue(true, 255, 256));
+    try std.testing.expect(toolHeaderParseDue(true, 256, 256));
+}
+
+test "toolHeaderOpenerCandidate: flags the bytes that can begin an opener" {
+    try std.testing.expect(toolHeaderOpenerCandidate("<function="));
+    try std.testing.expect(toolHeaderOpenerCandidate("{\"name\""));
+    try std.testing.expect(!toolHeaderOpenerCandidate("plain words "));
+    try std.testing.expect(!toolHeaderOpenerCandidate(""));
 }
 
 /// A name the parser read mid-stream is safe to ship once the byte after its
