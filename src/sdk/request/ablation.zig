@@ -33,6 +33,9 @@ pub const Prefix = enum { isolated, shared };
 /// component along the direction; the ceiling keeps a typo from clearing the whole stream.
 pub const max_strength: f32 = 30;
 
+/// The most rows a layered profile may hold (its `layers`: row 0 the embedding, row `l + 1` layer `l`).
+pub const max_rows: u32 = 1024;
+
 /// An `ablation` object as a request body or a model setting spells it. `profile` borrows from the JSON; `prefix` is
 /// a model setting's choice, never a request's.
 pub const Field = struct { profile: []const u8, strength: f32 = 1, prefix: ?Prefix = null };
