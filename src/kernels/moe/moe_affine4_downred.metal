@@ -3,6 +3,7 @@ const int row0 = int(thread_position_in_grid.y) * ROWS;
 constexpr int KW2 = I / 16;
 constexpr int KG = I / GS;
 float acc[ROWS] = {0.0f};
+float sacc[ROWS] = {0.0f};
 for (int e = 0; e < TOPK; ++e) {
   const size_t row = size_t(inds[e]) * H + row0;
   const float sc = float(scores[e]);
@@ -34,13 +35,15 @@ if (SI > 0) {
       for (int r = 0; r < ROWS; ++r) {
         const size_t sg = size_t(row0 + r) * SG + gi;
         const float sd = mlxserve_aff_dot16<BITS>(sd_q, size_t(row0 + r) * SW2 + kk / 16, xr);
-        acc[r] += float(sd_scales[sg]) * sd + float(sd_biases[sg]) * xs;
+        const float term = float(sd_scales[sg]) * sd + float(sd_biases[sg]) * xs;
+        if (SHARED) sacc[r] += term; else acc[r] += term;
       }
     }
   }
 }
 for (int r = 0; r < ROWS; ++r) {
   const float v = simd_sum(acc[r]);
+  const float sv = simd_sum(sacc[r]);
   if (lane == 0) {
     T out = T(v);
     if (SHARED != 0) {
@@ -49,7 +52,8 @@ for (int r = 0; r < ROWS; ++r) {
       const T gl = glog[0];
       auto sy = 1 / (1 + metal::precise::exp(metal::abs(gl)));
       const T sig = (gl < 0) ? sy : 1 - sy;
-      const T gated = T(float(sig) * float(sdown[row0 + r]));
+      const T sval = (SI > 0) ? T(sv) : sdown[row0 + r];
+      const T gated = T(float(sig) * float(sval));
       out = T(float(out) + float(gated));
     }
     y[row0 + r] = out;
