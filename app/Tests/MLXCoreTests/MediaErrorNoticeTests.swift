@@ -245,6 +245,7 @@ final class MediaErrorNoticeTests: XCTestCase {
     func testResolveFiltersSortsAndFormatsOtherLocalModels() {
         let raw = "HTTP 400 from mlx-serve: canvas does not fit"
         let embed = makeModel(name: "bge-small-en", loaded: true, bytesResident: 50_000_000)
+        let small = makeModel(name: "Qwen3-0.6B-4bit", loaded: true, bytesResident: 500 * 1_048_576)
         let chat = makeModel(name: "Qwen3.8-27B-MLX-Serve-4bit", loaded: true, bytesResident: 17_609_365_913)
         let image = makeModel(name: "FLUX.2-klein-9B-4bit", loaded: true, bytesResident: 6_227_702_579, modality: "image")
         let selfByRepo = makeModel(name: "ddalcu/MiniMax-H3-Image-4bit", loaded: true, bytesResident: 17_000_000_000, modality: "image")
@@ -257,7 +258,7 @@ final class MediaErrorNoticeTests: XCTestCase {
         let multi = MediaErrorNotice.resolve(
             message: raw,
             isMemoryFailure: true,
-            models: [embed, image, chat, selfByRepo, selfByBase, selfByAlias, unloaded, lan, provider],
+            models: [embed, small, image, chat, selfByRepo, selfByBase, selfByAlias, unloaded, lan, provider],
             requestedRepo: "ddalcu/MiniMax-H3-Image-4bit",
             requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: "custom-alias",
@@ -265,9 +266,10 @@ final class MediaErrorNoticeTests: XCTestCase {
         )
         XCTAssertTrue(multi.isMemoryFailure)
         XCTAssertTrue(multi.canUnloadAndRetry)
-        XCTAssertEqual(multi.otherModelIds, [chat.name, image.name, embed.name])
+        XCTAssertEqual(multi.otherModelIds, [chat.name, image.name, small.name, embed.name])
         XCTAssertTrue(multi.displayMessage.contains("\(ModelDisplayName.pretty(chat.name)) (16.4 GB)"), multi.displayMessage)
         XCTAssertTrue(multi.displayMessage.contains("\(ModelDisplayName.pretty(image.name)) (5.8 GB)"), multi.displayMessage)
+        XCTAssertTrue(multi.displayMessage.contains("\(ModelDisplayName.pretty(small.name)) (500 MB)"), multi.displayMessage)
         XCTAssertFalse(multi.displayMessage.contains("\(ModelDisplayName.pretty(embed.name)) ("), multi.displayMessage)
 
         let single = MediaErrorNotice.resolve(

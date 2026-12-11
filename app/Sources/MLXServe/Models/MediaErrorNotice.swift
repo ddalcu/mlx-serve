@@ -195,7 +195,6 @@ struct MediaErrorNotice: Equatable {
 
     private static func formattedLabel(for model: LoadedModel) -> String {
         guard model.bytesResident >= 100 * 1_048_576 else { return model.displayName }
-        let gb = Double(model.bytesResident) / 1_073_741_824.0
-        return String(format: "%@ (%.1f GB)", locale: Locale(identifier: "en_US_POSIX"), model.displayName, gb)
+        return "\(model.displayName) (\(MemoryInfo.format(Int64(clamping: model.bytesResident))))"
     }
 }

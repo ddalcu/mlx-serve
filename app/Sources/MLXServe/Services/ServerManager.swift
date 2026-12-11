@@ -300,6 +300,8 @@ class ServerManager: ObservableObject {
         }
     }
 
+    private let modelDirResolver: @MainActor (String) -> String?
+
     /// The server is a CHILD PROCESS, so quitting the app has to signal it or
     /// it survives with the whole model resident (#133: ⌘Q and the Quit menu
     /// left `mlx-serve` holding gigabytes; the tray's power button was the only
@@ -307,8 +309,6 @@ class ServerManager: ObservableObject {
     /// The teardown belongs here rather than on a button or in the app
     /// delegate: this object spawned the process, and there is exactly one of
     /// it, so every quit route is covered by construction.
-    private let modelDirResolver: @MainActor (String) -> String?
-
     init(resolveModelDir: @escaping @MainActor (String) -> String? = ServerManager.resolveModelDir(repo:)) {
         self.modelDirResolver = resolveModelDir
         quitObserver = NotificationCenter.default.addObserver(

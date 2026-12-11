@@ -1334,6 +1334,17 @@ test "POST /v1/unload-model with if_idle refuses busy or loading models with 409
     const bad_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":\"yes\"}", &resp);
     try std.testing.expect(std.mem.startsWith(u8, bad_resp, "HTTP/1.1 400"));
 
+    // Malformed or non-object JSON must never fall back to an unconditional unload.
+    for ([_][]const u8{
+        "{\"model\":\"m\",\"if_idle\":true",
+        "{\"model\":\"m\",\"if_idle\":true,}",
+        "\"m\"",
+    }) |malformed| {
+        const mal_resp = try sendUnload(io, malformed, &resp);
+        try std.testing.expect(std.mem.startsWith(u8, mal_resp, "HTTP/1.1 400"));
+        try std.testing.expect(entry.state == .ready);
+    }
+
     // Active request (refcount > 0): unloadModelIfIdle remains a no-op for internal callers,
     // while POST /v1/unload-model with if_idle refuses with 409 model_busy.
     _ = entry.refcount.fetchAdd(1, .acq_rel);

@@ -930,23 +930,28 @@ pub fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *Conn, requ
     var if_idle = false;
     var parsed_body: ?std.json.Parsed(std.json.Value) = null;
     defer if (parsed_body) |*p| p.deinit();
-    if (std.json.parseFromSlice(std.json.Value, allocator, request_body, .{})) |parsed| {
+    const trimmed_body = std.mem.trim(u8, request_body, " \t\r\n");
+    if (trimmed_body.len > 0) {
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed_body, .{}) catch {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON body", 400);
+            return;
+        };
         parsed_body = parsed;
-        if (parsed.value == .object) {
-            if (unloadBodyNamesNoModel(parsed.value.object)) {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Unload requires the model id as a string under the \"model\" key", 400);
-                return;
-            }
-            if_idle = parseUnloadIfIdle(parsed.value.object) catch {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "\"if_idle\" must be a boolean", 400);
-                return;
-            };
-            if (parsed.value.object.get("model")) |m| {
-                if (m == .string) requested_id = m.string;
-            }
+        if (parsed.value != .object) {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Unload body must be a JSON object", 400);
+            return;
         }
-    } else |_| {
-        requested_id = parseModelFromBody(request_body) orelse "";
+        if (unloadBodyNamesNoModel(parsed.value.object)) {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Unload requires the model id as a string under the \"model\" key", 400);
+            return;
+        }
+        if_idle = parseUnloadIfIdle(parsed.value.object) catch {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "\"if_idle\" must be a boolean", 400);
+            return;
+        };
+        if (parsed.value.object.get("model")) |m| {
+            if (m == .string) requested_id = m.string;
+        }
     }
     if (std.mem.startsWith(u8, requested_id, "/")) {
         var trimmed = requested_id;

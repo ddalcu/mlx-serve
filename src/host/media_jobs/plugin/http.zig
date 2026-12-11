@@ -42,8 +42,8 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
         for (path_bufs[0..n], scales[0..n], loras[0..n]) |p, s, *l| l.* = .{ .path = .of(p), .scale = s };
         const v = set(e.handle, .of(loras[0..n]));
         if (!v.isOk()) {
-            if (v.code == .busy and !mlx.gpuContextLost()) {
-                return gen.sendTypedError(conn, 503, "out_of_memory", v.why.slice());
+            if (v.code == .busy) {
+                return gen.sendTypedError(conn, 503, if (mlx.gpuContextLost()) null else "out_of_memory", v.why.slice());
             }
             return gen.sendError(conn, 400, v.why.slice());
         }
@@ -317,7 +317,10 @@ const Sink = struct {
     fn begin(self: *Sink) !void {
         if (self.began) return;
         self.began = true;
-        if (self.sctx.stream) try self.sctx.conn.writeAll(sse.headers);
+        if (self.sctx.stream) {
+            try self.sctx.conn.writeAll(sse.headers);
+            self.sctx.conn.sse_headers_sent = true;
+        }
     }
 
     /// An empty `stage` begins the response (SSE headers) without an event: a job that answered a streamed request
@@ -794,4 +797,35 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(lost);
     try testing.expect(std.mem.startsWith(u8, lost, "HTTP/1.1 503 "));
     try testing.expect(std.mem.indexOf(u8, lost, "out_of_memory") == null);
+
+    // Busy LoRA set_loras answers 503 out_of_memory (untyped 503 when GPU is lost); other errors stay 400.
+    const LoraHook = struct {
+        var code: abi.Verdict.Code = .busy;
+        fn set(_: *anyopaque, _: abi.Span(abi.Lora)) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(code, "lora failure");
+        }
+    };
+    var lt = Fake.table(.image, false);
+    lt.set_loras = LoraHook.set;
+    const le = try fakeEngine(&tmp, &lt);
+    defer le.deinit();
+
+    // Still under gpuContextLost from above -> untyped 503.
+    LoraHook.code = .busy;
+    const lora_lost = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
+    defer a.free(lora_lost);
+    try testing.expect(std.mem.startsWith(u8, lora_lost, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, lora_lost, "out_of_memory") == null);
+
+    mlx.resetGpuContextLostForTest();
+    const lora_busy = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
+    defer a.free(lora_busy);
+    try testing.expect(std.mem.startsWith(u8, lora_busy, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, lora_busy, "\"type\":\"out_of_memory\"") != null);
+
+    LoraHook.code = .unsupported;
+    const lora_bad = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
+    defer a.free(lora_bad);
+    try testing.expect(std.mem.startsWith(u8, lora_bad, "HTTP/1.1 400 "));
+    try testing.expect(std.mem.indexOf(u8, lora_bad, "out_of_memory") == null);
 }
