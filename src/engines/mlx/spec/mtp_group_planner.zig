@@ -40,6 +40,9 @@ pub const History = struct {
 
 /// Probe rounds that calibrate the narrow widths, and after which a request probes no more.
 pub const PROBES_NARROW: u8 = 12;
+/// Secondary group sizes (once another size has warmed the model's acceptance history) only
+/// need to price w=1 and w=2 (4 rounds each: 1 transition + MIN_SAMPLES), never the wide w=4 probe.
+pub const PROBES_RESEED_NARROW: u8 = 8;
 pub const PROBES_DONE: u8 = 16;
 /// A request this close to its budget does not calibrate: its probe would outlive the request.
 pub const PROBE_MIN_REMAINING: u32 = 32;
@@ -59,15 +62,31 @@ pub const Calibration = struct {
         self.history.observe(drafted, retained);
     }
 
+    pub fn calibratedAny(self: Calibration) bool {
+        for (self.probes_by_size[1..]) |p| {
+            if (p >= PROBES_NARROW) return true;
+        }
+        return false;
+    }
+
     pub fn probesFor(self: Calibration, group_size: usize) u8 {
         if (group_size == 0 or group_size >= self.probes_by_size.len) return PROBES_DONE;
-        return self.probes_by_size[group_size];
+        const p = self.probes_by_size[group_size];
+        if (p < PROBES_NARROW and self.calibratedAny() and p >= PROBES_RESEED_NARROW) return PROBES_DONE;
+        return p;
     }
 
     pub fn recordProbeFor(self: *Calibration, group_size: usize) void {
         if (group_size > 0 and group_size < self.probes_by_size.len) {
             self.probes_by_size[group_size] +|= 1;
         }
+    }
+
+    /// Whether an unpriced secondary group size has enough expected tokens per slot to beat a
+    /// smaller calibrated neighbour's speculative slowdown ratio (`spec_ms / plain_ms`).
+    pub fn worthProbingSecondary(expected_tokens: f32, group_size: usize, neighbour_ratio: f32) bool {
+        if (group_size == 0 or !std.math.isFinite(neighbour_ratio) or neighbour_ratio <= 0) return true;
+        return expected_tokens > @as(f32, @floatFromInt(group_size)) * neighbour_ratio;
     }
 
     pub fn seed(self: Calibration) Seed {
@@ -366,6 +385,17 @@ test "a new request starts from the model's calibration, weighted as a prior" {
     for (0..5) |_| model.recordProbeFor(2);
     try testing.expectEqual(@as(u8, 5), model.probesFor(2));
     try testing.expectEqual(@as(u8, 0), model.probesFor(4));
+    try testing.expect(!model.calibratedAny());
+    for (0..7) |_| model.recordProbeFor(2);
+    try testing.expect(model.calibratedAny());
+    // A secondary size probes only w=1 and w=2 (PROBES_RESEED_NARROW=8) and skips the wide w=4 probe.
+    for (0..7) |_| model.recordProbeFor(4);
+    try testing.expectEqual(@as(u8, 7), model.probesFor(4));
+    model.recordProbeFor(4);
+    try testing.expectEqual(PROBES_DONE, model.probesFor(4));
+    // Neighbour slowdown gate: prose (1.75 tok/slot <= 1.86 ratio) skips; code (2.60 > 1.86) probes.
+    try testing.expect(!Calibration.worthProbingSecondary(4 * 1.75, 4, 1.86));
+    try testing.expect(Calibration.worthProbingSecondary(4 * 2.60, 4, 1.86));
     for (0..200) |_| model.observe(4, 3);
     const seeded = model.seed();
     for (0..3) |j| try testing.expectEqual(PRIOR_TRIALS, seeded.history.trials[j]);

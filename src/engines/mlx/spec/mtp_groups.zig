@@ -248,6 +248,24 @@ const PlannerPrices = struct {
         return self.sample(slots, widths, false) orelse self.samplePool(slots, widths, false, true);
     }
 
+    /// Measured speculative slowdown (`spec_ms / plain_ms`) at the closest smaller calibrated
+    /// group size `m < slots.len`. Because verify/head cost grows at least as fast as plain
+    /// decode with group size, this is an optimistic lower bound on the slowdown at `slots.len`.
+    fn neighbourSlowdownFloor(self: *const PlannerPrices, widths: []const u8) ?f32 {
+        if (self.slots.len < 2 or widths.len != self.slots.len) return null;
+        const zero_widths: [Planner.MAX_ROWS]u8 = @splat(0);
+        var m: usize = self.slots.len;
+        while (m > 1) {
+            m -= 1;
+            const plain_m = self.sample(self.slots[0..m], zero_widths[0..m], true) orelse continue;
+            if (plain_m.ms <= 0) continue;
+            const spec_m = self.sample(self.slots[0..m], widths[0..m], true) orelse continue;
+            if (spec_m.ms <= 0) continue;
+            return spec_m.ms / plain_m.ms;
+        }
+        return null;
+    }
+
     fn probeEstimate(self: *PlannerPrices, widths: []const u8, plain: Planner.Price) f32 {
         if (self.sampleForProbe(self.slots, widths)) |value| return value.ms + 2 * @sqrt(value.variance);
         var widest: u8 = 0;
@@ -295,6 +313,7 @@ fn planProbe(
     rows: []const Planner.Row,
     decision: *Planner.Decision,
     group_probes: u8,
+    secondary: bool,
     comptime source: ProbeSource,
 ) bool {
     const zero_widths: [Planner.MAX_ROWS]u8 = @splat(0);
@@ -307,6 +326,14 @@ fn planProbe(
         } orelse return false;
     }
     const plain = prices.price(zero_widths[0..active.len]) orelse return false;
+    if (source == .calibrate and secondary) {
+        if (prices.sample(active, candidate[0..active.len], true) != null) return false;
+        if (prices.neighbourSlowdownFloor(candidate[0..active.len])) |ratio| {
+            var expected: f32 = 0;
+            for (rows, candidate[0..active.len]) |row, w| expected += row.history.expected(w);
+            if (!Planner.Calibration.worthProbingSecondary(expected, active.len, ratio)) return false;
+        }
+    }
     const estimate = prices.probeEstimate(candidate[0..active.len], plain);
     var latency_limit: f32 = std.math.floatMax(f32);
     var available = true;
@@ -408,6 +435,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     var probe = false;
     var recovering = false;
     const probe_rounds = xfm.mtp_group_calibration.probesFor(active.len);
+    const secondary = xfm.mtp_group_calibration.calibratedAny() and probe_rounds < Planner.PROBES_NARROW;
     if (!planner_depth_two_reject_logged and probe_rounds >= 12 and Planner.shouldProbe(decision, probe_rounds)) {
         var depth_two: [Planner.MAX_ROWS]u8 = @splat(0);
         var expected: f32 = 0;
@@ -419,9 +447,9 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         log.info("[mtp-planner] depth-two rejected price={any} expected_tokens={d:.2} plain_rate={d:.1}\n", .{ prices.price(depth_two[0..active.len]), expected, decision.plain_rate });
     }
     if (Planner.shouldProbe(decision, probe_rounds)) {
-        probe = planProbe(&prices, active, rows[0..active.len], &decision, probe_rounds, .calibrate);
+        probe = planProbe(&prices, active, rows[0..active.len], &decision, probe_rounds, secondary, .calibrate);
     }
-    if (!probe and Planner.shouldProbe(decision, probe_rounds) and planProbe(&prices, active, rows[0..active.len], &decision, probe_rounds, .recovery)) {
+    if (!probe and Planner.shouldProbe(decision, probe_rounds) and planProbe(&prices, active, rows[0..active.len], &decision, probe_rounds, secondary, .recovery)) {
         probe = true;
         recovering = true;
     }
