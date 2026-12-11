@@ -1819,8 +1819,8 @@ test "qsaSlotAttnWithPlace: scratch_active placed draft arm matches cache-append
         const view_app: DenseKVView = .{ .k = app_k, .v = app_v, .owned = false };
         var mask_s = mlx.mlx_array{ .ctx = null };
         var mask_a = mlx.mlx_array{ .ctx = null };
-        var arms_s: arms_mod.QsaArms = .{};
-        var arms_a: arms_mod.QsaArms = .{};
+        var arms_s: arms_mod.QsaArmCounts = .{};
+        var arms_a: arms_mod.QsaArmCounts = .{};
         const out_s = try qsaSlotAttnWithPlace(s, q, &view_base, blocks, &mask_s, &arms_s, 1, ratio, scale, &hp_scratch);
         defer _ = mlx.mlx_array_free(out_s.out);
         const out_a = try qsaSlotAttnWithPlace(s, q, &view_app, blocks, &mask_a, &arms_a, 1, ratio, scale, &hp_append);
