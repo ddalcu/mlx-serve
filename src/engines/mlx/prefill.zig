@@ -263,6 +263,17 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.enable_pld,
     );
     const use_mtp = wiring.use_mtp;
+    const pr_group = @import("batched/prefill_rows.zig").forSlot(slot);
+    const crowded_skip_mtp = if (pr_group) |g| blk: {
+        sch.queue_mu.lockUncancelable(sch.io);
+        var live_same: usize = 0;
+        for (sch.decoding.items) |s| {
+            if (s.model == slot.model and !s.cancelled.load(.acquire) and !s.finished and s.error_code == null) live_same += 1;
+        }
+        sch.queue_mu.unlock(sch.io);
+        break :blk g.members.len + live_same >= @import("spec/mtp_groups.zig").mtpCrowdThresholdFor(slot);
+    } else false;
+    const active_mtp = use_mtp and !crowded_skip_mtp;
     const use_drafter = wiring.use_drafter;
     const use_dflash = wiring.use_dflash;
     // Resident MTP head for lazy fallback inside DFlashPol when both are loaded.
@@ -344,7 +355,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 null;
             errdefer if (dfl_target) |*dc| dc.deinit();
             var dfl_base: usize = 0;
-            var mtp_target: ?generate_mod.MtpCacheRef = if (use_mtp and slot.mtp != null)
+            var mtp_target: ?generate_mod.MtpCacheRef = if (active_mtp and slot.mtp != null)
                 slot.mtp.?.makeCache(slot.allocator) catch null
             else
                 null;
@@ -622,10 +633,10 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 slot.enable_thinking,
                 slot.model.config.?.isMoe(),
             ),
-            .mtp_enabled = use_mtp or dsv4_spec_intent,
+            .mtp_enabled = active_mtp or dsv4_spec_intent,
             .mtp_acceptance = slot.model.config.?.mtpAcceptance(generate_mod.mtp_acceptance_default),
             .mtp_greedy_tail = generate_mod.mtpGreedyTailFor(slot.model.config.?.mtp_greedy_tail_override),
-            .mtp = if (use_mtp or dflash_mtp_standby) slot.mtp else null,
+            .mtp = if (active_mtp or dflash_mtp_standby) slot.mtp else null,
             // The model's head before this request's opt-out (`entry.mtp` already ANDs `--no-mtp`).
             .model_has_mtp = slot.mtp != null,
             .mtp_depth = slot.mtp_depth,
@@ -635,7 +646,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             // exactly prompt_len with t1 NOT in cache. Generator.next's
             // transition shim sync-forwards [t1] on the first decode call.
             // PLD/drafter/MTP init paths already skip preforward unconditionally.
-            .skip_lazy_preforward = !use_pld and !use_drafter and !use_mtp and !use_dflash,
+            .skip_lazy_preforward = !use_pld and !use_drafter and !active_mtp and !use_dflash,
             .speech = slot.speech,
             .ssm_checkpoint_stride = cp_stride,
             .ssm_checkpoint_max = cp_max,

@@ -409,7 +409,13 @@ pub fn initWithOptions(
 
     if (final_start > 0) {
         const prefix_len = prompt_ids.len - 1;
-        const snapshot_backoff = ssmSnapshotBackoff(want_state_cp, prefix_len, ssm_cp_offset > 0);
+        // A warm-restored short suffix in a batched prefill already sits past a shared
+        // prefix checkpoint and will capture a decode-end checkpoint at finish: running it
+        // as one span avoids a second full-model forward and N mid-suffix SSM copies.
+        const snapshot_backoff = if (options.prefill_rows != null and ssm_cp_offset > 0 and want_state_cp and prefix_len <= 256)
+            prefix_len
+        else
+            ssmSnapshotBackoff(want_state_cp, prefix_len, ssm_cp_offset > 0);
         const loop_end = prefix_len - snapshot_backoff;
         final_start = loop_end;
         // Per-chunk adaptive width: the first chunk runs the admitted width; every boundary
@@ -539,6 +545,7 @@ pub fn initWithOptions(
                 for (dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
             };
             errdefer ctx.no_logits = false;
+            const from_prefill_rows = ctx.prefilled != null;
             ctx.no_logits = options.prompt_logprobs == null and !mtp_capture and end < loop_end;
             const chunk_logits = if (mtp_capture) blk: {
                 var last_unused = mlx.mlx_array_new();
@@ -604,15 +611,18 @@ pub fn initWithOptions(
                 );
             }
 
-            // Eval KV cache — materializes this chunk's K/V, frees activation graph
+            // Eval KV cache — materializes this chunk's K/V, frees activation graph.
+            // A batched-prefill row already materialized its KV and SSM states in `Group.joint()`.
             const eval_start_ns = if (trace_enabled) prefill_sw.read() else 0;
-            {
+            if (!from_prefill_rows or mtp_capture or dflash_capture) {
                 const eval_vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(eval_vec);
-                for (ctx.cache.entries) |*entry| {
-                    if (!entry.initialized) continue;
-                    _ = mlx.mlx_vector_array_append_value(eval_vec, entry.keys);
-                    _ = mlx.mlx_vector_array_append_value(eval_vec, entry.values);
+                if (!from_prefill_rows) {
+                    for (ctx.cache.entries) |*entry| {
+                        if (!entry.initialized) continue;
+                        _ = mlx.mlx_vector_array_append_value(eval_vec, entry.keys);
+                        _ = mlx.mlx_vector_array_append_value(eval_vec, entry.values);
+                    }
                 }
                 // Materialize this chunk's MTP history entries alongside
                 // the trunk KV so the chunk's activation graph (incl. the
@@ -631,7 +641,7 @@ pub fn initWithOptions(
                 // scan (measured −4% on an 8K Qwen3.6-27B prefill). The
                 // states are ~KB-to-MB scale; evaluating them alongside
                 // the KV costs nothing measurable.
-                if (want_ssm_cp) {
+                if (!from_prefill_rows and want_ssm_cp) {
                     for (ctx.ssm_entries.?) |*ssm| {
                         if (!ssm.initialized) continue;
                         if (ssm.conv_state.ctx != null) {
@@ -644,7 +654,7 @@ pub fn initWithOptions(
                 }
                 _ = mlx.mlx_eval(eval_vec);
             }
-            _ = mlx.mlx_clear_cache();
+            if (!from_prefill_rows) _ = mlx.mlx_clear_cache();
             if (trace_enabled) eval_ns += prefill_sw.read() - eval_start_ns;
 
             // This chunk's latch, read before anything persists it, snapshots it or yields

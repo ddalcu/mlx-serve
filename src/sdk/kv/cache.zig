@@ -938,24 +938,28 @@ pub const KVCache = struct {
     pub fn growQuantBuf(s: mlx.mlx_stream, buf: *mlx.mlx_array, g: Grow, B: c_int, heads: c_int, last_dim: c_int, dtype: mlx.mlx_dtype) !void {
         const buf_shape = [_]c_int{ B, heads, g.cap, last_dim };
         if (g.kept > 0) {
-            var new_buf = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(new_buf);
-            try mlx.check(mlx.mlx_zeros(&new_buf, &buf_shape, 4, dtype, s));
             const off_c: c_int = @intCast(g.kept);
             const drop_c: c_int = @intCast(g.drop);
-            const su_start = [_]c_int{ 0, 0, 0, 0 };
-            const su_stop = [_]c_int{ B, heads, off_c, last_dim };
             const su_strides = [_]c_int{ 1, 1, 1, 1 };
             var old_data = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(old_data);
+            defer _ = mlx.mlx_array_free(old_data);
             try mlx.check(mlx.mlx_slice(&old_data, buf.*, &[_]c_int{ 0, 0, drop_c, 0 }, 4, &[_]c_int{ B, heads, drop_c + off_c, last_dim }, 4, &su_strides, 4, s));
+            const tail_rows: c_int = g.cap - off_c;
             var updated = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(updated);
-            try mlx.check(mlx.mlx_slice_update(&updated, new_buf, old_data, &su_start, 4, &su_stop, 4, &su_strides, 4, s));
-            _ = mlx.mlx_array_free(old_data);
-            old_data = .{ .ctx = null };
-            _ = mlx.mlx_array_free(new_buf);
-            new_buf = .{ .ctx = null };
+            if (tail_rows > 0) {
+                var tail_zeros = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(tail_zeros);
+                const tail_shape = [_]c_int{ B, heads, tail_rows, last_dim };
+                try mlx.check(mlx.mlx_zeros(&tail_zeros, &tail_shape, 4, dtype, s));
+                const parts = [_]mlx.mlx_array{ old_data, tail_zeros };
+                const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try mlx.check(mlx.mlx_concatenate_axis(&updated, vec, 2, s));
+            } else {
+                _ = mlx.mlx_array_free(updated);
+                updated = try materializedOwnedCopy(s, old_data);
+            }
             _ = mlx.mlx_array_free(buf.*);
             buf.* = updated;
             updated = .{ .ctx = null };

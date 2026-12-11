@@ -13,6 +13,7 @@ const group_cost_mod = @import("../spec/mtp_group_cost.zig");
 const MAX_BATCH_GROUP = @import("verdict.zig").MAX_BATCH_GROUP;
 const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
 const finishSlot = @import("../finish.zig").finishSlot;
+const finishSlotWithCommit = @import("../finish.zig").finishSlotWithCommit;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
 const batchedTickAction = @import("../spec/mtp_groups.zig").batchedTickAction;
@@ -215,6 +216,8 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     }
 
     // Sample per slot, emit prev id, set new next_token_id.
+    var finishers: [MAX_BATCH_GROUP]struct { slot: *Slot, reason: []const u8 } = undefined;
+    var n_fin: usize = 0;
     for (batch, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
         const act = batchedTickAction(slot.cancelled.load(.acquire));
@@ -248,21 +251,58 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         }
 
         if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
-            finishSlot(sch, slot, "stop");
+            finishers[n_fin] = .{ .slot = slot, .reason = "stop" };
+            n_fin += 1;
             continue;
         }
         if (gen.next_token_id == 0) {
             gen.consecutive_pad += 1;
             if (gen.consecutive_pad >= 3) {
-                finishSlot(sch, slot, "stop");
+                finishers[n_fin] = .{ .slot = slot, .reason = "stop" };
+                n_fin += 1;
                 continue;
             }
         } else {
             gen.consecutive_pad = 0;
         }
         if (slot.completion_tokens >= slot.max_tokens) {
-            finishSlot(sch, slot, "length");
+            finishers[n_fin] = .{ .slot = slot, .reason = "length" };
+            n_fin += 1;
             continue;
+        }
+    }
+    if (n_fin > 0) {
+        // When many slots finish on the same tick against a RAM-only hot cache, earlier commits
+        // past the cache's entry or byte capacity would be evicted before any later request can
+        // observe them. Keep only the trailing commits that survive the tick.
+        var do_commit: [MAX_BATCH_GROUP]bool = @splat(true);
+        if (n_fin > 1) {
+            if (finishers[0].slot.prefix_cache) |hc| {
+                if (hc.disk == null) {
+                    const last_slot = finishers[n_fin - 1].slot;
+                    var est_bytes = last_slot.cache.residentBytes();
+                    if (last_slot.ssm_entries) |ents| for (ents) |*e| {
+                        est_bytes += transformer_mod.ssmEntryBytes(e);
+                    };
+                    const keep = sameTickCommitCap(hc.max_entries, hc.max_kv_bytes, est_bytes);
+                    if (keep < n_fin) {
+                        @memset(do_commit[0..n_fin], false);
+                        var left = keep;
+                        var idx = n_fin;
+                        while (idx > 0 and left > 0) {
+                            idx -= 1;
+                            const s = finishers[idx].slot;
+                            if (s.error_code != null) continue;
+                            if (s.legacy_gen) |*g| if (g.generated_ids.items.len > 0 and s.was_pad_only) continue;
+                            do_commit[idx] = true;
+                            left -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (finishers[0..n_fin], 0..) |f, idx| {
+            finishSlotWithCommit(sch, f.slot, f.reason, do_commit[idx]);
         }
     }
     if (price_clean and live_n == N) {
@@ -277,4 +317,22 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         const ms = @as(f32, @floatFromInt(price_watch.read())) / std.time.ns_per_ms;
         _ = xfm_ptr.mtp_group_cost.observeShape(price_key, ms, emitted[0..N], gaps[0..N], .round);
     }
+}
+
+/// Maximum number of same-tick finishers whose RAM hot-cache commits can coexist
+/// without immediately evicting each other before any later request can read them.
+pub fn sameTickCommitCap(max_entries: u32, max_kv_bytes: u64, est_entry_bytes: u64) usize {
+    if (max_entries == 0) return 0;
+    const by_count: usize = @intCast(max_entries);
+    if (max_kv_bytes == 0 or est_entry_bytes == 0) return by_count;
+    const by_bytes: usize = @max(@as(usize, 1), @as(usize, @intCast(max_kv_bytes / est_entry_bytes)));
+    return @min(by_count, by_bytes);
+}
+
+test "sameTickCommitCap: bounded by entry count and byte budget" {
+    try std.testing.expectEqual(@as(usize, 0), sameTickCommitCap(0, 4096, 100));
+    try std.testing.expectEqual(@as(usize, 4), sameTickCommitCap(4, 0, 100));
+    try std.testing.expectEqual(@as(usize, 4), sameTickCommitCap(4, 4000, 500));
+    try std.testing.expectEqual(@as(usize, 2), sameTickCommitCap(4, 4000, 1500));
+    try std.testing.expectEqual(@as(usize, 1), sameTickCommitCap(4, 3886, 3653));
 }
