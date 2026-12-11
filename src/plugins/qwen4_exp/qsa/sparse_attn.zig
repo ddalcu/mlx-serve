@@ -244,8 +244,10 @@ pub fn qsaAttnBk() c_int {
 var qsa_attn_q_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_attn_d_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_nax_split_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+var qsa_nax_paged_split_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 
 pub const QSA_NAX_SPLIT_HEADER = "#define QSA_NAX_SPLIT 1\n" ++ qsa_gather.QSA_NAX_HEADER;
+pub const QSA_NAX_PAGED_SPLIT_HEADER = "#define QSA_NAX_SPLIT 1\n#define QSA_NAX_PAGED 1\n" ++ qsa_gather.QSA_NAX_HEADER;
 
 /// Split-K count for `msv_qsa_nax_split`: 32 splits at narrow verify widths (1..4 rows) to saturate GPU cores,
 /// 16 splits from 5 rows up where query rows already fill the grid.
@@ -275,6 +277,28 @@ fn getQsaNaxSplitKernel() !mlx.mlx_fast_metal_kernel {
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     qsa_nax_split_kernel_cached = kernel;
+    return kernel;
+}
+
+fn getQsaNaxPagedSplitKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_nax_paged_split_kernel_cached) |kk| return kk;
+    const input_names = [_][*:0]const u8{ "q", "k", "v", "scl", "blocks", "tail_k", "tail_v", "lut" };
+    const output_names = [_][*:0]const u8{ "pacc", "pml" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "msv_qsa_nax_paged_split",
+        in_vec,
+        out_vec,
+        qsa_gather.QSA_NAX_SOURCE,
+        QSA_NAX_PAGED_SPLIT_HEADER,
+        false,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_nax_paged_split_kernel_cached = kernel;
     return kernel;
 }
 
@@ -657,6 +681,134 @@ pub fn qsaSparseAttnFloor(
             "[qsa-attn] engaged ({s}S={d} kv={d} kv-bits={d}/gs{d} gqa={d} bk={d} nsplit={d} tgs={d})\n",
             .{ if (use_nax_split) "nax-split " else "", seq_len, kv, kvin.bits, kvin.gs, gqa, bk, nsplit, seq_len * h_kv * nsplit },
         );
+    }
+    return out;
+}
+
+/// Hardware NAX split-K paged QSA attention (`msv_qsa_nax_paged_split` + `msv_attn_qsa256_qmerge`)
+/// over a persistent MFlashKV GPU slab (`slab_k`, `slab_v`), an unspilled recent tail (`tail_k`, `tail_v`),
+/// and a device-side `lut` (`[spilled_blocks]` int32, `slot >= 0` resident or `-1` cold-masked).
+/// Matches Full-RAM `msv_qsa_nax_split` hardware throughput on M5+ while reading from the compact SLC-hot slab!
+pub fn qsaNaxPagedAttend(
+    s: mlx.mlx_stream,
+    q_rope: mlx.mlx_array,
+    slab_k: mlx.mlx_array,
+    slab_v: mlx.mlx_array,
+    tail_k: mlx.mlx_array,
+    tail_v: mlx.mlx_array,
+    lut: mlx.mlx_array,
+    blocks: mlx.mlx_array,
+    ratio: c_int,
+    attn_scale: f32,
+    has_cold: bool,
+) !?mlx.mlx_array {
+    if (!qsaAttnKernelEnabled() or !qsaAttnDenseEnabled()) return null;
+    if (!mlx.streamIsGpu(s)) return null;
+    if (q_rope.ctx == null or slab_k.ctx == null or slab_v.ctx == null or tail_k.ctx == null or tail_v.ctx == null or lut.ctx == null or blocks.ctx == null) return null;
+    if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(slab_k) != 4 or mlx.mlx_array_ndim(slab_v) != 4) return null;
+    if (mlx.mlx_array_ndim(tail_k) != 4 or mlx.mlx_array_ndim(tail_v) != 4 or mlx.mlx_array_ndim(lut) != 1 or mlx.mlx_array_ndim(blocks) != 3) return null;
+    if (mlx.mlx_array_dtype(q_rope) != .bfloat16 or mlx.mlx_array_dtype(slab_k) != .bfloat16 or mlx.mlx_array_dtype(slab_v) != .bfloat16) return null;
+    if (mlx.mlx_array_dtype(tail_k) != .bfloat16 or mlx.mlx_array_dtype(tail_v) != .bfloat16) return null;
+    if (mlx.mlx_array_dtype(lut) != .int32 or mlx.mlx_array_dtype(blocks) != .int32) return null;
+
+    const qs = mlx.getShape(q_rope);
+    const ks = mlx.getShape(slab_k);
+    const tks = mlx.getShape(tail_k);
+    const tvs = mlx.getShape(tail_v);
+    const ls = mlx.getShape(lut);
+    const bs = mlx.getShape(blocks);
+    const seq_len = qs[2];
+    if (qs[0] != 1 or ks[0] != 1 or tks[0] != 1 or tvs[0] != 1 or bs[0] != 1) return null;
+    if (qs[3] != 256 or ks[3] != 256 or tks[3] != 256 or tvs[3] != 256) return null;
+    if (seq_len < 2 or seq_len >= FUSED256_MIN_Q_LEN or bs[1] != seq_len) return null;
+    if (ratio != qsa_gather.QSA_NAX_RATIO or bs[2] != qsa_gather.QSA_NAX_TOPK) return null;
+    if (ls[0] < 8 or tks[2] < 1 or tvs[2] != tks[2] or ks[1] != tks[1] or ks[1] != tvs[1]) return null;
+    if (bs[1] * bs[2] < 8 or mlx.mlx_array_size(tail_k) < 8) return null;
+
+    const h_kv = ks[1];
+    if (h_kv <= 0 or @rem(qs[1], h_kv) != 0) return null;
+    const gqa = @divExact(qs[1], h_kv);
+    if (gqa < qsa_gather.QSA_NAX_GQA_MIN or gqa > qsa_gather.QSA_NAX_GQA_MAX) return null;
+    if (qsa_attn_bk_override != null or !qsa_gather.qsaNaxReady()) return null;
+    if (!qsa_gather.qsaNaxAligned(q_rope, slab_k, slab_v, blocks)) return null;
+    if (!qsa_gather.qsaNaxAligned(q_rope, tail_k, tail_v, blocks)) return null;
+
+    const kernel = getQsaNaxPagedSplitKernel() catch return null;
+    const merge_kernel = getQsaAttnMergeKernel() catch return null;
+    const nsg: c_int = 2;
+    const pair = false;
+    const grid_q: c_int = seq_len;
+    const nsplit: c_int = if (qsa_attn_nsplit_override != null) qsaAttnNSplit() else qsaNaxSplitNSplit(seq_len);
+    const bk: c_int = 32;
+    const scl_data = [_]f32{attn_scale};
+    const one = [_]c_int{1};
+    const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
+    defer _ = mlx.mlx_array_free(scl);
+
+    // Distinguish paged configs (`gs = 1..4` encoding pair + has_cold) from non-paged `msv_qsa_nax_split` (`gs = 0`).
+    const key = QsaAttnCfgKey{
+        .q_shape = ShapeKey.from(qs),
+        .h_kv = h_kv,
+        .bits = 16,
+        .gs = @as(u32, 1) + @as(u32, @intFromBool(has_cold)) + (if (pair) @as(u32, 2) else 0),
+        .nsg = nsg,
+        .nsplit = nsplit,
+        .bk = bk,
+        .ratio = ratio,
+        .nax = true,
+        .dtype = .bfloat16,
+    };
+    const cfgs: [2]mlx.mlx_fast_metal_kernel_config = qsa_attn_cfgs.get(key) orelse blk: {
+        const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+        const acc_shape = [_]c_int{ qs[1], seq_len, nsplit, 256 };
+        const ml_shape = [_]c_int{ qs[1], seq_len, nsplit, 2 };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &acc_shape, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, grid_q * 32, h_kv * nsg, nsplit));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, nsg, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "PAIR", if (pair) 1 else 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSPLIT", nsplit));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HAS_COLD", if (has_cold) 1 else 0));
+
+        const mconfig = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(mconfig);
+        const o_shape = [_]c_int{ 1, qs[1], seq_len, 256 };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mconfig, &o_shape, 4, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mconfig, 256, seq_len, qs[1]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mconfig, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mconfig, "T", .bfloat16));
+
+        qsa_attn_cfgs.put(key, .{ config, mconfig });
+        break :blk .{ config, mconfig };
+    };
+
+    const inputs_arr = [_]mlx.mlx_array{ q_rope, slab_k, slab_v, scl, blocks, tail_k, tail_v, lut };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var parts_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&parts_vec, kernel, inputs_vec, cfgs[0], s));
+    if (mlx.mlx_vector_array_size(parts_vec) != 2) return error.MetalKernelBadOutputCount;
+    var pacc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pacc);
+    var pml = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pml);
+    try mlx.check(mlx.mlx_vector_array_get(&pacc, parts_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&pml, parts_vec, 1));
+
+    const merge_in = [_]mlx.mlx_array{ pacc, pml };
+    const merge_vec = mlx.mlx_vector_array_new_data(&merge_in, merge_in.len);
+    defer _ = mlx.mlx_vector_array_free(merge_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, merge_kernel, merge_vec, cfgs[1], s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
+    if (qsa_attn_engaged_bits.take(9)) {
+        log.info("[qsa-attn] engaged (nax-paged-split S={d} spilled={d} tail={d} gqa={d} nsplit={d})\n", .{ seq_len, ls[0], tks[2], gqa, nsplit });
     }
     return out;
 }
@@ -1706,4 +1858,66 @@ test "qsa sparse attn: lazy transposed q_rope and strided blocks match contiguou
     const want = (try qsaSparseAttn(s, q_c, &dense, bl_orig, ratio, scale)) orelse return error.SparseAttnDeclined;
     defer _ = mlx.mlx_array_free(want);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, want, s));
+}
+
+test "qsaNaxPagedAttend: matches attendPaged for resident (HAS_COLD=0) and cold-masked (HAS_COLD=1) slabs with zero NaNs" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!qsa_gather.qsaNaxReady()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    const ratio: c_int = 4;
+    const kb: c_int = qsa_gather.QSA_NAX_TOPK;
+    const seq: c_int = 4;
+    const spilled_b: c_int = 600;
+    const tail_len: c_int = 11;
+    const kv: c_int = spilled_b * ratio + tail_len;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+
+    var prng = std.Random.DefaultPrng.init(0x9A7_0123);
+    const rnd = prng.random();
+    const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, seq, 256 }, s);
+    defer _ = mlx.mlx_array_free(q);
+    const slab_k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, spilled_b * ratio, 256 }, s);
+    defer _ = mlx.mlx_array_free(slab_k);
+    const slab_v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, spilled_b * ratio, 256 }, s);
+    defer _ = mlx.mlx_array_free(slab_v);
+    const tail_k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, tail_len, 256 }, s);
+    defer _ = mlx.mlx_array_free(tail_k);
+    const tail_v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, tail_len, 256 }, s);
+    defer _ = mlx.mlx_array_free(tail_v);
+
+    const bh = try qsaVerifyBlocksHost(ta, rnd, seq, kv, kb, ratio);
+    defer ta.free(bh);
+    const blocks = mlx.mlx_array_new_data(bh.ptr, &[_]c_int{ 1, seq, kb }, 3, .int32);
+    defer _ = mlx.mlx_array_free(blocks);
+
+    // 1. All-resident permuted LUT (`HAS_COLD = false`): every logical block maps to a reversed slab slot.
+    var lut_res = try ta.alloc(i32, @intCast(spilled_b));
+    defer ta.free(lut_res);
+    for (0..@intCast(spilled_b)) |i| lut_res[i] = @intCast(@as(usize, @intCast(spilled_b)) - 1 - i);
+    const lut_res_arr = mlx.mlx_array_new_data(lut_res.ptr, &[_]c_int{spilled_b}, 1, .int32);
+    defer _ = mlx.mlx_array_free(lut_res_arr);
+
+    const got_res = (try qsaNaxPagedAttend(s, q, slab_k, slab_v, tail_k, tail_v, lut_res_arr, blocks, ratio, scale, false)) orelse return error.NaxPagedDeclined;
+    defer _ = mlx.mlx_array_free(got_res);
+    const want_res = (try qsa_decode.attendPaged(s, q, slab_k, slab_v, blocks, lut_res_arr, tail_k, tail_v, ratio, scale)) orelse return error.PagedDecodeDeclined;
+    defer _ = mlx.mlx_array_free(want_res);
+    const err_res = try attn256MaxDiff(got_res, want_res, s);
+    try std.testing.expect(!std.math.isNan(err_res));
+    try std.testing.expect(err_res < 3.0e-2);
+
+    // 2. Cold-masked LUT (`HAS_COLD = true`): mask blocks [0..256) to -1 so multiple splits are 100% cold!
+    var lut_cold = try ta.alloc(i32, @intCast(spilled_b));
+    defer ta.free(lut_cold);
+    for (0..@intCast(spilled_b)) |i| lut_cold[i] = if (i < 256) -1 else @intCast(i);
+    const lut_cold_arr = mlx.mlx_array_new_data(lut_cold.ptr, &[_]c_int{spilled_b}, 1, .int32);
+    defer _ = mlx.mlx_array_free(lut_cold_arr);
+
+    const got_cold = (try qsaNaxPagedAttend(s, q, slab_k, slab_v, tail_k, tail_v, lut_cold_arr, blocks, ratio, scale, true)) orelse return error.NaxPagedDeclined;
+    defer _ = mlx.mlx_array_free(got_cold);
+    const want_cold = (try qsa_decode.attendPaged(s, q, slab_k, slab_v, blocks, lut_cold_arr, tail_k, tail_v, ratio, scale)) orelse return error.PagedDecodeDeclined;
+    defer _ = mlx.mlx_array_free(want_cold);
+    const err_cold = try attn256MaxDiff(got_cold, want_cold, s);
+    try std.testing.expect(!std.math.isNan(err_cold));
+    try std.testing.expect(err_cold < 3.0e-2);
 }

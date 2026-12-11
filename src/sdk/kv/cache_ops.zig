@@ -65,6 +65,7 @@ pub fn For(comptime E: type) type {
             .sdk_slots = true,
             .checkpoint = checkpoint,
             .append_spans = appendSpans,
+            .kv_cache_ptr = kvCachePtr,
         };
 
         const Rows = @import("../util/state_rows.zig").Rows(state, setState);
@@ -114,6 +115,10 @@ pub fn For(comptime E: type) type {
 
         fn len(h: abi.Handle, layer: u32) callconv(.c) u64 {
             return slotOf(h).kv.seqLen(layer);
+        }
+
+        fn kvCachePtr(h: abi.Handle) callconv(.c) ?*anyopaque {
+            return @ptrCast(slotOf(h).kv);
         }
 
         fn append(h: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {

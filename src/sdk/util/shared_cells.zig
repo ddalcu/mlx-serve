@@ -31,6 +31,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "lora_props", "sdk/weights/lora.zig" },
     .{ "mem_return_lag", "sdk/util/system.zig" },
     .{ "memory_overrides", "sdk/util/system.zig" },
+    .{ "mflash_kv_pager", "sdk/kv/mflash_pager.zig" },
     .{ "mlx_error_latch", "mlx/ffi.zig" },
     .{ "mlx_fault_chunk", "mlx/ffi.zig" },
     .{ "mlx_fault_step", "mlx/ffi.zig" },

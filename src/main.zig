@@ -444,6 +444,9 @@ fn printUsage(io: std.Io) void {
         \\                        evictions instead of recomputed. Can use many
         \\                        GB of disk, so it's opt-in; e.g. 10GB. 0/off
         \\                        disables.
+        \\  --mflash-kv-ram <n>{{KB,MB,GB}}
+        \\                      Enable live NVMe SSD-paged active KV with a bounded RAM
+        \\                        LRU slab (default: 0/off; e.g. 512MB or 2GB).
         \\  --recall             Draft from a persistent record of the token ids
         \\                        the server has read and written, so repeated
         \\                        text (a re-sent prompt, a regenerated reply,
@@ -688,6 +691,7 @@ fn loraRefuse(e: anyerror, path: []const u8) noreturn {
 pub fn main(init: std.process.Init) !void {
     crt.exportHomeDefault();
     env.init();
+    defer @import("sdk/kv/mflash_pager.zig").shutdownGlobal();
     // Referenced, or the linker strips the unreferenced section.
     if (@import("builtin").os.tag == .macos) std.mem.doNotOptimizeAway(&info_plist);
     // The server owns every `Shared`'s storage; `-Dunits` objects and outside plugins bind to it.
@@ -1258,6 +1262,22 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--prefix-cache-disk: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
+        } else if (std.mem.eql(u8, args[i], "--mflash-kv-ram") and i + 1 < args.len) {
+            i += 1;
+            const parsed = parseSizeArg(args[i]) catch {
+                log.err("--mflash-kv-ram: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            var num_buf: [24]u8 = undefined;
+            const z = std.fmt.bufPrintSentinel(&num_buf, "{d}", .{parsed}, 0) catch unreachable;
+            env.set(.MLX_SERVE_MFLASH_KV_RAM, z.ptr);
+        } else if (std.mem.eql(u8, args[i], "--mflash-kv-async")) {
+            env.set(.MLX_SERVE_MFLASH_KV_ASYNC, "1");
+        } else if (std.mem.eql(u8, args[i], "--mflash-kv-dir") and i + 1 < args.len) {
+            i += 1;
+            const z = allocator.allocSentinel(u8, args[i].len, 0) catch unreachable;
+            @memcpy(z, args[i]);
+            env.set(.MLX_SERVE_MFLASH_KV_DIR, z.ptr);
         } else if (std.mem.eql(u8, args[i], "--recall")) {
             engine_flags.recall = true;
         } else if (std.mem.eql(u8, args[i], "--recall-shared")) {

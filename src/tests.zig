@@ -310,6 +310,7 @@ test {
     _ = @import("engines/mlx/cache/ssd/mflash_planner.zig");
     _ = @import("engines/mlx/cache/ssd/mflash_store.zig");
     _ = @import("engines/mlx/cache/ssd/mflash_restore.zig");
+    _ = @import("sdk/kv/mflash_pager.zig");
     _ = @import("engines/mlx/cache/boundary.zig");
     _ = @import("host/registry/discovery.zig");
     _ = @import("host/registry/stub_cache.zig");
