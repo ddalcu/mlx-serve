@@ -35,6 +35,7 @@ fn launch256(comptime m: u32) metal.Launch {
         .inputs = &.{ "q", "k", "v", "qw", "kw", "vw", "angles", "eps" },
         .outputs = &.{ "oq", "ok", "ov" },
         .source = qk.QK_NORM_ROPE_256_SOURCE,
+        .contiguous = false,
         .tg_bytes = 132 + 512,
         .m1 = m,
         .m2 = m,

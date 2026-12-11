@@ -23,6 +23,7 @@ const BitsCache = @import("../../../sdk/quant/params.zig").BitsCache;
 const QuantParams = @import("../../../sdk/quant/params.zig").QuantParams;
 const computeQuantParams = @import("../../../sdk/quant/params.zig").computeQuantParams;
 const qmatmulBits = @import("../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const qmv2 = @import("../../../sdk/blocks/qmm/qmv2.zig");
 const qmv_nax2 = @import("../../../sdk/blocks/qmm/qmv_nax2.zig");
 const msvQmvRows = @import("../../../sdk/blocks/linear/qmv_rows.zig").msvQmvRows;
@@ -126,10 +127,10 @@ pub fn verifyFeatureEnabled(self: *const Trunk, comptime feature: verify_project
     return self.spec_capture_ssm and batch == 1 and width >= 2 and width <= 6;
 }
 
-/// A joined row group serves one-row steps.
+/// A joined row group serves one-row steps everywhere and multi-slot batched ticks on NAX
+/// (keeping serial `C = 1` prefill/decode bit-identical).
 pub fn rowGroupServes(self: *const Trunk, rows: c_int) bool {
-    _ = self;
-    return rows <= FUSED_ROWS_MAX_M;
+    return rows <= FUSED_ROWS_MAX_M or (self.batched_row_groups and naxAvailable() and rows >= 1 and rows <= MAX_BATCH_ROWS);
 }
 
 /// Attention projection with the decode-only requant (`batch == 1 and !is_prefill`: serial decode and verify).

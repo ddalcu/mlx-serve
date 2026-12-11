@@ -273,6 +273,25 @@ pub fn params(tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable,
     return paramsBatched(tbl, h, t, 1, n);
 }
 
+const PleGpuCfgKey = struct { n: usize, width: usize };
+var ple_gpu_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
+var ple_gpu_cfg_key: PleGpuCfgKey = .{ .n = 0, .width = 0 };
+
+fn idsAlreadyContiguousInt32(ids: mlx.mlx_array) bool {
+    if (mlx.mlx_array_dtype(ids) != .int32) return false;
+    const strides = mlx.arrayStridesIfAvailable(ids) orelse return false;
+    const sh = mlx.getShape(ids);
+    var expected: usize = 1;
+    var i: usize = sh.len;
+    while (i > 0) {
+        i -= 1;
+        const dim: usize = @intCast(sh[i]);
+        if (dim > 1 and strides[i] != expected) return false;
+        expected *= dim;
+    }
+    return true;
+}
+
 /// bf16 `[B * S, n_heads * dim]` for `batch` slots x `seq_len` ids of `ids` (any integer dtype,
 /// may be lazy), hashed against each slot's `ngram_size - 1` prefix tokens in `prev`. GPU stream only.
 pub fn embedBatched(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, ids: mlx.mlx_array, prev: []const u32, batch: usize, seq_len: usize) !mlx.mlx_array {
@@ -290,24 +309,37 @@ pub fn embedBatched(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t:
     for (prev, 0..) |v, k| prev_buf[k] = @intCast(v);
     const prev_arr = mlx.mlx_array_new_data(&prev_buf, &[_]c_int{@intCast(prev.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(prev_arr);
-    var ids_i = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ids_i);
-    try mlx.check(mlx.mlx_astype(&ids_i, ids, .int32, s));
     var ids_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ids_c);
-    try mlx.check(mlx.mlx_contiguous(&ids_c, ids_i, false, s));
+    const own_ids_c = !idsAlreadyContiguousInt32(ids);
+    defer if (own_ids_c) {
+        _ = mlx.mlx_array_free(ids_c);
+    };
+    if (own_ids_c) {
+        var ids_i = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ids_i);
+        try mlx.check(mlx.mlx_astype(&ids_i, ids, .int32, s));
+        try mlx.check(mlx.mlx_contiguous(&ids_c, ids_i, false, s));
+    } else {
+        ids_c = ids;
+    }
 
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const shape = [_]c_int{ @intCast(n), @intCast(width) };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n * width), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    const key = PleGpuCfgKey{ .n = n, .width = width };
+    if (ple_gpu_cfg == null or !std.meta.eql(ple_gpu_cfg_key, key)) {
+        if (ple_gpu_cfg) |old| _ = mlx.mlx_fast_metal_kernel_config_free(old);
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const shape = [_]c_int{ @intCast(n), @intCast(width) };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 2, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n * width), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        ple_gpu_cfg = cfg;
+        ple_gpu_cfg_key = key;
+    }
     const ins = mlx.mlx_vector_array_new_data(&.{ tbl.arr, ids_c, prev_arr, params_arr }, 4);
     defer _ = mlx.mlx_vector_array_free(ins);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try getKernel(), ins, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try getKernel(), ins, ple_gpu_cfg.?, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));

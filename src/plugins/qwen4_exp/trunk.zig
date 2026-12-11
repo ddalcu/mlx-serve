@@ -64,6 +64,9 @@ pub const Trunk = struct {
 
     /// Run the residual streams in f32 (the fixture oracle's tighter bar).
     qwen4_stream_f32: bool = false,
+    /// True during multi-slot `forwardMoeBatchedRows` ticks so `rowGroupServes` joins `FusedRows` on NAX
+    /// without altering serial `C = 1` prefill/decode numerics.
+    batched_row_groups: bool = false,
     qsa_consts: QsaBlockConsts = .{},
     qsa_pooled_rope: QsaPooledRope = .{},
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.

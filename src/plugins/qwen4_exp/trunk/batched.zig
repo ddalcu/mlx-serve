@@ -109,6 +109,9 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
     defer if (capture_ssm) {
         for (merged) |*m| ssmFreeSpecCapture(m);
     };
+    const prev_batched_groups = self.batched_row_groups;
+    self.batched_row_groups = N > 1;
+    defer self.batched_row_groups = prev_batched_groups;
     const logits = self.forwardQwen4With(&bctx, token_arr) catch |e| {
         ple.discardDeferredPle(self, &bctx);
         return e;

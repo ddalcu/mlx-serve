@@ -1359,3 +1359,40 @@ test "verifyQmm mixed-width NAX µbench (diag vqmm-mixed-ubench)" {
         });
     }
 }
+
+test "verifyQmm defers 6- and 8-bit qmvNax shapes on NAX to stock qmv_mma while keeping 4-bit" {
+    if (mlx.noGpuBackend() or !verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x68A0);
+    const rnd = prng.random();
+    const K: c_int = 2048;
+    const N: c_int = 8192;
+    const x = try testRandWeightBf16(rnd, &.{ 1, 16, K }, s);
+    defer _ = mlx.mlx_array_free(x);
+    const w = try testRandWeightBf16(rnd, &.{ N, K }, s);
+    defer _ = mlx.mlx_array_free(w);
+
+    for ([_]u32{ 4, 6, 8 }) |bits| {
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, w, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+        var wq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wq);
+        var wsc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wsc);
+        var wbi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wbi);
+        try mlx.check(mlx.mlx_vector_array_get(&wq, triple, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&wsc, triple, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&wbi, triple, 2));
+        const res = try verifyQmm(s, x, wq, wsc, wbi, bits, 64);
+        defer if (res) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        if (bits == 4) {
+            try testing.expect(res != null);
+        } else {
+            try testing.expect(res == null);
+        }
+    }
+}

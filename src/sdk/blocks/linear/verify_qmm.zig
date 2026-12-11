@@ -11,6 +11,7 @@ const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const naxMinMForBits = @import("verify_qmm_nax.zig").naxMinMForBits;
 const runVerifyQmmNax = @import("verify_qmm_nax.zig").runVerifyQmmNax;
 const verifyQmmTile = @import("verify_qmm_nax.zig").verifyQmmTile;
+const qmvNax = @import("qmatmul.zig").qmvNax;
 
 // ── Verify-width split-K quantized matmul (spec-decode fast path) ──
 //
@@ -551,7 +552,11 @@ pub fn verifyQmm(
     // The shader tile is measured at 4-bit only; other widths stay on stock.
     if (lane == .nax and tile == .shader and bits != 4) return null;
     if (bits != 4) switch (lane) {
-        .nax => if (!(vqmm_mixed_nax_test_force orelse mixedNaxShapeEnabled(bits, group_size, N, m))) return null,
+        // On M5 NAX under MLX 0.33+, MLX's native `qmv_mma` (`qmvNax`) hardware-unpacks 6- and
+        // 8-bit weights faster than our software-dequant threadgroup B_tile (measured on M5 Max
+        // cold DRAM: 1.21 ms vs 2.01 ms on 6-bit lm_head at M=16, 2.03 ms vs 2.25 ms on 8-bit
+        // gdn.in at M=16, 0.75 ms vs 0.86 ms at M=8). Defer those shapes to stock `qmv_mma`.
+        .nax => if (!(vqmm_mixed_nax_test_force orelse (mixedNaxShapeEnabled(bits, group_size, N, m) and !((bits == 6 or bits == 8) and qmvNax(m, K, N, bits))))) return null,
         // The plain-SIMD tiles now carry the same byte-addressed unpack the
         // NAX tile validated, so 5/6/8-bit no longer fall through to stock on
         // every M1-M4 machine — but adoption is per-shape and measured.

@@ -312,11 +312,48 @@ fn pleSettleBatchedHost(st: *const qwen4_mod.Qwen4State, slots: []const *Forward
     }
 }
 
+/// True when `arr` is evaluated and row-contiguous so its host data pointer can be read in place.
+fn arrayIsRowContiguous(arr: mlx.mlx_array) bool {
+    const strides = mlx.arrayStridesIfAvailable(arr) orelse return false;
+    const shape = mlx.getShape(arr);
+    var expected: usize = 1;
+    var i: usize = shape.len;
+    while (i > 0) {
+        i -= 1;
+        const dim: usize = @intCast(shape[i]);
+        if (dim > 1 and strides[i] != expected) return false;
+        expected *= dim;
+    }
+    return true;
+}
+
 /// Settle a GPU PLE forward for either batched (`ctx.batch_slots`) or serial history.
 fn pleSettleCtx(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, entry: *SSMCacheEntry, layer: usize, seq_len: c_int, capture: bool) !void {
     const slots = ctx.batch_slots orelse return self.pleSettleFromArray(token_ids, entry, capture);
     const st = self.qwen4.?;
     const S: usize = @intCast(seq_len);
+    const n: usize = mlx.mlx_array_size(token_ids);
+    const dt = mlx.mlx_array_dtype(token_ids);
+    // Avoid queuing `mlx_astype` + `mlx_contiguous` behind the already-submitted async ladder
+    // forward when `token_ids` is already an int32/uint32 row-contiguous buffer (every batched
+    // decode tick hands in a host-created `[N, 1]` int32 array).
+    if (dt == .int32 or dt == .uint32) {
+        try mlx.check(mlx.mlx_array_eval(token_ids));
+        if (arrayIsRowContiguous(token_ids)) {
+            if (dt == .int32) {
+                if (mlx.mlx_array_data_int32(token_ids)) |src| {
+                    const ids = try self.allocator.alloc(u32, n);
+                    defer self.allocator.free(ids);
+                    for (0..n) |i| ids[i] = @intCast(src[i]);
+                    pleSettleBatchedHost(st, slots, layer, S, capture, ids);
+                    return;
+                }
+            } else if (mlx.mlx_array_data_uint32(token_ids)) |src| {
+                pleSettleBatchedHost(st, slots, layer, S, capture, src[0..n]);
+                return;
+            }
+        }
+    }
     const ids_c = try self.pleEvalIds(token_ids);
     defer _ = mlx.mlx_array_free(ids_c);
     const ids = try self.pleHostIds(ids_c);

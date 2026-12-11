@@ -25,9 +25,10 @@ const noteQsaArmForSlots = @import("../qsa/arms.zig").noteQsaArmForSlots;
 const qsaSlotAttnWithPlace = @import("../qsa/sparse_attn.zig").qsaSlotAttnWithPlace;
 const standinRef = @import("../../../sdk/diag/standin.zig").standinRef;
 const fusedQkNormRope = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").fusedQkNormRope;
-const fusedQkNormRope256 = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").fusedQkNormRope256;
+const fusedQkNormRope256Batched = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").fusedQkNormRope256Batched;
 const qkNormRopeFusedEnabled = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").qkNormRopeFusedEnabled;
 const ropeAngleRows = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").ropeAngleRows;
+const ropeAngleRowsBatched = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").ropeAngleRowsBatched;
 const MropeCosSin = @import("../../../sdk/blocks/rope/mrope.zig").MropeCosSin;
 const mropeContext = @import("../../../engines/mlx/methods/mrope.zig").mropeContext;
 const yarnMscale = @import("../../../engines/mlx/methods/yarn.zig").yarnMscale;
@@ -208,21 +209,22 @@ pub fn gatedFullAttnProjected(
         k_rope = pair[1];
         fused_qk = true;
     }
-    // hd-256 sibling (qwen3.5/3.6 full-attention layers), decode AND
-    // spec-verify widths (S 1..16) — the hd-128 gate above never fires
-    // there, so those layers paid the composed chain on every step.
-    if (!fused_qk and batch == 1 and hd == 256 and seq_len <= 32 and
+    // hd-256 sibling (qwen3.5/3.6/4 full-attention layers), decode, spec-verify,
+    // and batched decode/verify widths (with per-slot `batch_rope_offsets`).
+    if (!fused_qk and batch >= 1 and batch <= MAX_BATCH_ROWS and hd == 256 and seq_len <= 32 and
+        (batch == 1 or ctx.batch_rope_offsets != null) and
         ctx.mrope_cos_cur == null and ctx.head_rope_pos.ctx == null and
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
         self.rms_eps_arr.ctx != null and qkNormRopeFusedEnabled())
     blk: {
-        const eff_off: c_int = offset + (if (ctx.mrope_pos != null) ctx.mrope_delta else 0);
-        // The kernel has no mscale slot: YaRN's factor is uniform across the
-        // rotated slice, so folding it into the angle rows scales exactly the
-        // rotation and nothing else (the pass-through dims never appear).
-        const angles = self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale, 1.0) catch break :blk;
+        const angles = if (ctx.batch_rope_offsets) |off_arr|
+            qkBatchedAngleRowsFor(self, rope_family, rope_dims, rope_base, rope_freqs, off_arr, batch, seq_len, rope_mscale, 1.0) catch break :blk
+        else blk2: {
+            const eff_off: c_int = offset + (if (ctx.mrope_pos != null) ctx.mrope_delta else 0);
+            break :blk2 self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale, 1.0) catch break :blk;
+        };
         const none_v = mlx.mlx_array{ .ctx = null };
-        const pair = (fusedQkNormRope256(self.s, queries, k_r, none_v, fa.q_norm, fa.k_norm, none_v, angles, self.rms_eps_arr, h_count, kv_h, seq_len, rope_dims) catch null) orelse break :blk;
+        const pair = (fusedQkNormRope256Batched(self.s, queries, k_r, none_v, fa.q_norm, fa.k_norm, none_v, angles, self.rms_eps_arr, batch, h_count, kv_h, seq_len, rope_dims) catch null) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);
         _ = mlx.mlx_array_free(k_rope);
         q_rope = pair[0];
@@ -423,7 +425,11 @@ pub fn gatedAttnTail(
     // in the elementwise kernel), then flatten the CONTIGUOUS product —
     // a free view. Flattening attn_t/gate first paid two REAL Copy
     // kernels per call (reshape of a transpose/split view).
-    if (self.config.attn_output_gate and flat_shape[0] * flat_shape[1] <= residual_norm.add_norm_max_rows) {
+    const gate_max_rows: c_int = if (residual_norm.add_norm_max_rows <= 0)
+        0
+    else
+        @max(residual_norm.add_norm_max_rows, if (naxAvailable()) @as(c_int, MAX_BATCH_ROWS) else 0);
+    if (self.config.attn_output_gate and flat_shape[0] * flat_shape[1] <= gate_max_rows) {
         if (try stridedSigmoidGateMul(self.s, attn_t, gate)) |gated_4d| {
             defer _ = mlx.mlx_array_free(gated_4d);
             var gated = mlx.mlx_array_new();
@@ -454,6 +460,38 @@ pub fn gatedAttnTail(
     return self.attnProj(attn_flat, fa.o_w, fa.o_s, fa.o_b, batch == 1 and !is_prefill, layer);
 }
 
+fn qkBatchedAngleRowsFor(
+    self: *Trunk,
+    family: usize,
+    rd: c_int,
+    base: mlx.mlx_optional_float,
+    freqs: mlx.mlx_array,
+    offsets: mlx.mlx_array,
+    batch: c_int,
+    rows: c_int,
+    mscale: f32,
+    scale: f32,
+) !mlx.mlx_array {
+    const slot = &self.qk_angle_cache[family];
+    if (slot.arr.ctx != null and slot.off_ctx == offsets.ctx and slot.gen == self.fwd_gen and
+        slot.batch == batch and slot.rows == rows and slot.rd == rd and slot.mscale == mscale and slot.scale == scale)
+    {
+        return slot.arr;
+    }
+    if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
+    slot.arr = .{ .ctx = null };
+    slot.arr = try ropeAngleRowsBatched(self.s, rd, base, freqs, offsets, batch, rows, self.allocator, mscale, scale);
+    slot.offset = -2;
+    slot.rd = rd;
+    slot.rows = rows;
+    slot.scale = scale;
+    slot.batch = batch;
+    slot.gen = self.fwd_gen;
+    slot.off_ctx = offsets.ctx;
+    slot.mscale = mscale;
+    return slot.arr;
+}
+
 /// Multi-row variant for the hd-256 fused path at verify widths: one
 /// [rows, rd] table for positions offset..offset+rows-1, same per-forward
 /// cache (every layer of one verify round shares the table).
@@ -467,7 +505,7 @@ pub fn gatedAttnTail(
 /// unscaled one can never be served to each other.
 pub fn qkAngleRowsFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_optional_float, freqs: mlx.mlx_array, offset: c_int, rows: c_int, mscale: f32, scale: f32) !mlx.mlx_array {
     const slot = &self.qk_angle_cache[family];
-    if (slot.arr.ctx != null and slot.offset == offset and slot.rd == rd and slot.rows == rows and slot.scale == scale) return slot.arr;
+    if (slot.arr.ctx != null and slot.off_ctx == null and slot.offset == offset and slot.rd == rd and slot.rows == rows and slot.scale == scale and slot.mscale == mscale) return slot.arr;
     if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
     slot.arr = .{ .ctx = null };
     slot.arr = try ropeAngleRows(self.s, rd, base, freqs, offset, rows, self.allocator, mscale, scale);
@@ -475,6 +513,10 @@ pub fn qkAngleRowsFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_opti
     slot.rd = rd;
     slot.rows = rows;
     slot.scale = scale;
+    slot.batch = 1;
+    slot.gen = 0;
+    slot.off_ctx = null;
+    slot.mscale = mscale;
     return slot.arr;
 }
 
