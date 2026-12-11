@@ -54,6 +54,13 @@ pub fn cacheVariant(ablation: ?Request, adapter_id: u64) u64 {
     return if (continuesPlain(ablation)) adapter_id else ablation.?.key;
 }
 
+/// The bytes a slot under `ablation` holds beyond its prompt's bill, on each rank: its write and read tables (f32),
+/// once where the model keeps the slot's ablation and once in each forward's table (`abi.Ablation`). Admission adds them.
+pub fn billBytes(ablation: ?Request) u64 {
+    const a = ablation orelse return 0;
+    return 2 * (@as(u64, a.direction.len) + a.read.len) * @sizeOf(f32);
+}
+
 /// The keys an `ablation` object may name. A request takes `profile` and `strength`; a model setting also takes
 /// `prefix_cache`, which only the operator chooses.
 pub const Keys = struct { prefix_cache: bool = false };
@@ -126,6 +133,15 @@ test "ablation field: the three keys, their defaults, and each malformed value n
         const got = parseField(try std.json.parseFromSliceLeaky(std.json.Value, a, c.text, .{}), &buf, c.keys);
         try std.testing.expect(std.mem.indexOf(u8, got.bad, c.says) != null);
     }
+}
+
+test "ablation bill: a slot bills its write and read tables twice; none bills nothing" {
+    try std.testing.expectEqual(@as(u64, 0), billBytes(null));
+    const row = [_]f32{ 1, 0, 0, 0 };
+    try std.testing.expectEqual(@as(u64, 2 * 4 * 4), billBytes(.{ .direction = &row, .strength = 1, .key = 1 }));
+    const rows: [12]f32 = @splat(0.5);
+    const layered: Request = .{ .direction = &rows, .strength = 1, .key = 1, .rows = 3, .read = &rows };
+    try std.testing.expectEqual(@as(u64, 2 * (12 + 12) * 4), billBytes(layered));
 }
 
 test "ablation cache variant: an isolated ablation keys the cache by its key, a shared one joins its adapter's" {
