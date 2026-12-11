@@ -129,10 +129,56 @@ def field(spec):
     return None if spec == "absent" else (False if spec == "false" else json.loads(spec))
 
 
+def ask_stream(prompt, glp):
+    """The same greedy answer over SSE; the request's GLP state must not depend on the response mode."""
+    body = {"messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 24, "stream": True,
+            "chat_template_kwargs": {"enable_thinking": False}}
+    if glp is not None:
+        body["glp"] = glp
+    req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    text = ""
+    with urllib.request.urlopen(req, timeout=600) as r:
+        for raw in r:
+            if not raw.startswith(b"data: "):
+                continue
+            payload = raw[6:].strip()
+            if payload == b"[DONE]":
+                break
+            event = json.loads(payload)
+            for choice in event.get("choices", []):
+                text += choice.get("delta", {}).get("content") or ""
+        return {"text": text, "x_glp": r.headers.get("X-Glp")}
+
+
+def ask_legacy_stream(prompt, glp):
+    """The same off answer through the legacy completions SSE path."""
+    body = {"prompt": prompt, "temperature": 0, "max_tokens": 24, "stream": True}
+    if glp is not None:
+        body["glp"] = glp
+    req = urllib.request.Request(BASE + "/v1/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    text = ""
+    with urllib.request.urlopen(req, timeout=600) as r:
+        for raw in r:
+            if not raw.startswith(b"data: "):
+                continue
+            payload = raw[6:].strip()
+            if payload == b"[DONE]":
+                break
+            for choice in json.loads(payload).get("choices", []):
+                text += choice.get("text") or ""
+        return {"text": text, "x_glp": r.headers.get("X-Glp")}
+
+
 if sys.argv[2] == "props":
     print(json.dumps(call("GET", "/props")[1].get("glp")))
 elif sys.argv[2] == "answer":
     print(json.dumps([ask(p, field(sys.argv[3]) if len(sys.argv) > 3 else None) for p in PROMPTS]))
+elif sys.argv[2] == "stream":
+    print(json.dumps([ask_stream(p, field(sys.argv[3]) if len(sys.argv) > 3 else None) for p in PROMPTS]))
+elif sys.argv[2] == "legacy_stream":
+    print(json.dumps([ask_legacy_stream(p, field(sys.argv[3]) if len(sys.argv) > 3 else None) for p in PROMPTS]))
 elif sys.argv[2] == "list":
     query = "" if len(sys.argv) < 4 else "?model=" + urllib.parse.quote(sys.argv[3], safe="")
     print(json.dumps(call("GET", "/v1/glp" + query)[1]))
@@ -243,6 +289,8 @@ start "$WORK/stock.log" || { echo "[fail] stock server did not start"; tail -5 "
 MODEL_ID="$(curl -s -m 20 "http://127.0.0.1:$PORT/v1/models" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')"
 python3 -I "$WORK/probe.py" "$PORT" props >"$WORK/stock.props" || fails=$((fails + 1))
 python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/stock.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" stream absent >"$WORK/stock.stream" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" legacy_stream false >"$WORK/stock.legacy" || fails=$((fails + 1))
 python3 -I "$WORK/probe.py" "$PORT" bad '{"alpha": 1}' >"$WORK/bad_nolaunch.json" || fails=$((fails + 1))
 # [7] A model with no list: nothing to steer with, and no way to save one that does not read or fit.
 python3 -I "$WORK/probe.py" "$PORT" list >"$WORK/stock.list" || fails=$((fails + 1))
@@ -265,6 +313,10 @@ python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/steered.json" || fails=$((fai
 # [6] The same server, request by request: off, zero, another alpha, another vector, one that does not exist.
 python3 -I "$WORK/probe.py" "$PORT" answer false >"$WORK/steered_off.json" || fails=$((fails + 1))
 python3 -I "$WORK/probe.py" "$PORT" answer '{"alpha": 0}' >"$WORK/steered_zero.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" stream false >"$WORK/steered_off_stream.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" legacy_stream false >"$WORK/steered_off_legacy.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" stream '{"alpha": 0}' >"$WORK/steered_zero_stream.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" stream absent >"$WORK/steered_on_stream.json" || fails=$((fails + 1))
 python3 -I "$WORK/probe.py" "$PORT" answer '{"alpha": 0.5}' >"$WORK/steered_half.json" || fails=$((fails + 1))
 # [7] Another vector joins the model's list for requests to name; the launch's default stands, so nothing reloads.
 save "$WORK/save_other.json" "$(vlist "$WORK/other.gguf")"
@@ -383,6 +435,12 @@ off, zero_r, half, other = (load(n) for n in ("steered_off.json", "steered_zero.
 ok("glp: false is the stock model, tokens and logprobs alike", answers("steered_off.json") and
    plain("steered_off.json") == plain("stock.json"))
 ok("glp: false answers with `X-Glp: off`", all(a.get("x_glp") == "off" for a in off))
+ok("glp: false is the stock model in SSE streams too", [a["text"] for a in load("steered_off_stream.json")] == [a["text"] for a in load("stock.stream")]
+   and all(a.get("x_glp") == "off" for a in load("steered_off_stream.json")), json.dumps(load("steered_off_stream.json"))[:500])
+ok("glp: {alpha: 0} is the stock model in SSE streams too", [a["text"] for a in load("steered_zero_stream.json")] == [a["text"] for a in load("stock.stream")])
+ok("glp: false is the stock model in legacy SSE completions too", [a["text"] for a in load("steered_off_legacy.json")] == [a["text"] for a in load("stock.legacy")]
+   and all(a.get("x_glp") == "off" for a in load("steered_off_legacy.json")), json.dumps(load("steered_off_legacy.json"))[:500])
+ok("SSE with no field uses the model's default, not the stock model", [a["text"] for a in load("steered_on_stream.json")] != [a["text"] for a in load("stock.stream")])
 ok("glp: {alpha: 0} is the stock model", answers("steered_zero.json") and plain("steered_zero.json") == plain("stock.json"))
 ok("glp: {alpha: 0.5} is neither stock nor alpha 1", answers("steered_half.json") and min(moved(stock, half)) > 0.05 and min(moved(steered, half)) > 0.05,
    f"vs stock {min(moved(stock, half)):.3f}, vs alpha 1 {min(moved(steered, half)):.3f}")

@@ -584,6 +584,7 @@ fn handleStreamingCompletion(
         .priority = stream.priority,
         .ablation = stream.ablation,
         .adapter_id = stream.adapter_id,
+        .glp = stream.glp,
     });
     var ts = StreamingTokenStream.initFromStream(running.?.stream, stream_mode, eos_token_ids);
 
