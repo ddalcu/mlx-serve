@@ -3929,16 +3929,19 @@ test "dist: a worker runs rank 0's fused MoE cap over its own; a cap past its la
     const t = std.testing;
     const c: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .hidden_size = 64, .num_experts = 4 };
     var pl = try dsv41TensorPlan(&c, false);
-    pl.moe_rows = 8;
     var got = try Plan.parse(pl.msg(4));
-    _ = try got.takeIdMsg(pl.idMsg(1));
-    try t.expectEqual(@as(usize, 8), dsv41WorkerOpts(&c, got, "/m/V41").tp_moe_rows.?);
+    // Neither GPU's own cap, a non-NAX one's and a NAX one's: a value fixed or dropped on the way fails on any machine.
+    for ([_]usize{ 6, 8, dsv41_mod.tp_moe_cap }) |rows| {
+        pl.moe_rows = @intCast(rows);
+        _ = try got.takeIdMsg(pl.idMsg(1));
+        try t.expectEqual(rows, dsv41WorkerOpts(&c, got, "/m/V41").tp_moe_rows.?);
+    }
     var past = pl.idMsg(1);
     for ([_]i32{ dsv41_mod.tp_moe_cap + 1, -1 }) |rows| {
         past[6] = rows;
         try t.expectError(error.DistBadMessage, got.takeIdMsg(past));
     }
-    try t.expectEqual(@as(u8, 8), got.moe_rows);
+    try t.expectEqual(@as(u8, dsv41_mod.tp_moe_cap), got.moe_rows);
     // A version 6 peer fixed its cap at build time.
     var old = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
     old[1] = 6;

@@ -1153,14 +1153,14 @@ test "dsv41 dec moe_fp4: ubench, one row at widths 2304 1152 576, hc 4 and 1 (DS
     };
 }
 
-test "dsv41 dec moe_fp4: a load takes the plan's row cap, so a NAX rank told 8 leaves 9 rows to the chain" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+test "dsv41 dec moe_fp4: a load takes the plan's row cap over this GPU's own, NAX or not, and 9 rows follow it" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
-    // This GPU's own cap takes 9 rows; a non-NAX rank 0's plan of 8 must win, or the ranks sum two dtypes.
-    try testing.expect(dsv41.tpMoeRowsWanted() >= 9);
-    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 8, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 }, .tp_moe_rows = 8 });
+    // The other kind of GPU's cap must win over this one's (9 rows straddle the two), or the ranks sum two dtypes.
+    const cap = dsv41.tpMoeRowsFor(!device.naxAvailable());
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 8, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 }, .tp_moe_rows = cap });
     defer fx.deinit();
-    try testing.expectEqual(@as(usize, 8), fx.m.tp_moe_rows);
+    try testing.expectEqual(cap, fx.m.tp_moe_rows);
     var prng = std.Random.DefaultPrng.init(3);
     for ([_]usize{ 8, 9 }) |rows| {
         var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
@@ -1172,7 +1172,7 @@ test "dsv41 dec moe_fp4: a load takes the plan's row cap, so a NAX rank told 8 l
         const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), TOPK }, 2, .float32));
         const h = try sc.keep(try fx.normal(&.{ ci(rows), ci(fx.m.cfg.hidden_size) }, .bfloat16, 0, 1));
         const y = try dsv41.moeFused(&sc, fx.m, fx.layer(20), h, idx, wts);
-        try testing.expectEqual(rows <= 8, y != null);
+        try testing.expectEqual(rows <= cap, y != null);
     }
 }
 
