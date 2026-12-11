@@ -339,8 +339,8 @@ fn getQsaScoreNarrowKernel() !mlx.mlx_fast_metal_kernel {
 }
 
 /// Pure-SIMD narrow score sheet (1 <= S <= 4, 4 heads, D = 128, bf16): reads POOL once per
-/// block with Q held in bfloat4 registers, reaching ~92% DRAM bandwidth on M5+ and running
-/// without NAX on M1-M4. Null outside its eligible shapes.
+/// block with Q held in bfloat4 registers for NAX long-context decode and verify. Null outside
+/// its eligible shapes.
 pub fn qsaScoreNarrow(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array) !?mlx.mlx_array {
     if (!qsaScoreFusedEnabled() or !mlx.streamIsGpu(s)) return null;
     if (q.ctx == null or pooled.ctx == null) return null;
