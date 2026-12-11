@@ -1,0 +1,39 @@
+diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
+index d5d1ef5fb..6486b0503 100644
+--- a/mlx/transforms.cpp
++++ b/mlx/transforms.cpp
+@@ -287,6 +287,11 @@ array eval_impl(std::vector<array> outputs, bool async) {
+     }
+   }
+ 
++  // A GPU command buffer that waits on a file read can outlast the GPU
++  // watchdog on a slow disk, and the process loses the GPU: the host waits
++  // for the reads issued so far before it encodes GPU work.
++  std::set<Stream> reading;
++
+   std::set<Stream> open_streams;
+   try {
+     while (!tape.empty()) {
+@@ -295,6 +300,12 @@ array eval_impl(std::vector<array> outputs, bool async) {
+ 
+       auto stream = arr.primitive().stream();
+       open_streams.insert(stream);
++      if (!reading.empty() && stream.device == Device::gpu) {
++        for (auto& s : reading) {
++          synchronize(s);
++        }
++        reading.clear();
++      }
+ 
+       if (async) {
+         // Lookup corresponding event
+@@ -330,6 +341,9 @@ array eval_impl(std::vector<array> outputs, bool async) {
+         gpu::eval(arr);
+       } else {
+         cpu::eval(arr);
++        if (typeid(arr.primitive()) == typeid(Load)) {
++          reading.insert(stream);
++        }
+       }
+ 
+ #ifndef NDEBUG

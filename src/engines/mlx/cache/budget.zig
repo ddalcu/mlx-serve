@@ -1,0 +1,900 @@
+//! Hot-cache budgets, residency publishing, SSD flush and shutdown persistence.
+
+const std = @import("std");
+const crt = @import("../../../sdk/util/crt.zig");
+const env = @import("../../../env.zig");
+const model_mod = @import("../../../sdk/config/model.zig");
+const prefix_cache_mod = @import("prefix_cache.zig");
+const metrics_mod = @import("../../../host/metrics/metrics.zig");
+const model_registry_mod = @import("../../../host/registry/registry.zig");
+const log = @import("../../../sdk/util/log.zig");
+const io_util = @import("../../../sdk/util/io_util.zig");
+const http_server = @import("../../../host/http/server.zig");
+const plugin_driver = @import("../plugin/driver.zig");
+const ModelRegistry = model_registry_mod.ModelRegistry;
+const LoadedModel = model_registry_mod.LoadedModel;
+const PressureGauge = @import("../../../host/gpu_thread/scheduler.zig").PressureGauge;
+const testing = std.testing;
+
+const Scheduler = @import("../scheduler.zig").Scheduler;
+const Slot = @import("../slot.zig").Slot;
+const drainSideQueues = @import("../runtime/loop.zig").drainSideQueues;
+
+/// Republish the hot cache's residency for the connection thread's admission guard.
+/// Called from the inference thread after a commit, eviction, invalidation or model switch.
+pub const BUDGET_REVISE_WINDOW_NS: u64 = 10 * std.time.ns_per_s;
+
+/// How a budget resolve differs from the load-time one: the cache's own resident bytes
+/// are excluded from the machine read, and the resolver keeps quiet (`setBudget` logs).
+pub const BudgetRevise = @import("../../../host/gpu_thread/scheduler.zig").BudgetRevise;
+
+/// Re-clamp every resident model's hot-cache budget after residency changed (#364): the
+/// load-time clamp read the machine with the other models on it and was never revisited, so
+/// a model loaded beside a large one kept a ~0 budget for life. Each cache's own resident
+/// entries are excluded from the read so a full cache cannot ratchet itself down.
+/// `grow_only`: the free figure lags an unload's freed pages, so a revise that follows one may
+/// raise a budget but never lower it; lowering evicts entries the settled figure would keep.
+pub fn reviseHotCacheBudgets(sch: *Scheduler, grow_only: bool) void {
+    const resolve = sch.prefix_cache_mem_resolver orelse return;
+    sch.registry.mutex.lockUncancelable(sch.io);
+    // The resolver publishes the process-global budget the admission guard reads, so the
+    // current model goes last.
+    for ([_]bool{ false, true }) |current_pass| {
+        var it = sch.registry.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            if ((entry == sch.current_model) != current_pass) continue;
+            if (entry.state != .ready) continue;
+            const hc = if (entry.prefix_cache) |h| h else continue;
+            if (!hc.ram_enabled) continue;
+            const config = entry.config orelse continue;
+            var idle: u64 = 0;
+            const budget = resolve(config, sch.prefix_cache_mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle);
+            if (grow_only and prefix_cache_mod.HotPrefixCache.budgetShrinks(hc.max_kv_bytes, budget)) continue;
+            hc.setBudget(budget);
+            hc.ssd_idle_mem = idle;
+        }
+    }
+    sch.registry.mutex.unlock(sch.io);
+    publishHotCacheResidency(sch);
+}
+
+/// A squeezed hot cache takes its room back from an idle media model: the media model reloads in seconds when next
+/// asked for, a module-state chat model with no room for its snapshot re-prefills the whole conversation every turn.
+/// Inference thread only, in the main pass before `hc`'s model prefills; the armed window revises the budgets.
+pub fn reclaimSqueezedCache(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) void {
+    const victim = squeezedCacheVictim(sch, hc) orelse return;
+    log.info("[hot-cache] budget squeezed to {d} MB: unloading idle media model id={s}\n", .{ hc.max_kv_bytes >> 20, victim.id });
+    @import("../runtime/load_requests.zig").unloadEntry(sch, victim);
+    sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
+}
+
+/// The idle media model `reclaimSqueezedCache` unloads, marked `.evicting`; null while `hc` is not squeezed or no
+/// media model is idle. One unload per squeeze: a shortage from outside the server must not take every media model.
+fn squeezedCacheVictim(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) ?*LoadedModel {
+    if (hc.squeezed_from == 0) return null;
+    sch.registry.mutex.lockUncancelable(sch.io);
+    defer sch.registry.mutex.unlock(sch.io);
+    const victim = sch.registry.pickLruMedia() orelse return null;
+    sch.registry.markEvictingLocked(victim);
+    hc.squeezed_from = 0;
+    return victim;
+}
+
+pub fn memoryPressureGauge() PressureGauge {
+    return .{ .enabled = !env.present(.MLX_SERVE_PREFIX_CACHE_PRESSURE) or env.on(.MLX_SERVE_PREFIX_CACHE_PRESSURE) };
+}
+
+/// The budgets are clamped against free memory when a model loads or unloads; another app taking that memory later
+/// moves nothing here. The kernel's memory-pressure level says when it has: a worse level re-clamps every budget as
+/// a load does, a better one may raise them again. Returns how long the idle loop may park before the next reading:
+/// null (until work arrives) where nothing is clamped or the OS has no level, 1 s while the level is high or
+/// changing, else 5 s.
+pub fn followMemoryPressure(sch: *Scheduler) ?u32 {
+    return followMemoryPressureAt(sch, crt.monotonicMs());
+}
+
+fn followMemoryPressureAt(sch: *Scheduler, now_ms: i64) ?u32 {
+    if (sch.prefix_cache_mem_resolver == null or !sch.memory_pressure.enabled) return null;
+    const gauge = &sch.memory_pressure;
+    if (gauge.sampleAt(now_ms)) |move| {
+        log.info("[hot-cache] memory pressure {s}: {s}, re-clamping the budgets\n", .{ @tagName(move), gauge.levelName() });
+        reviseHotCacheBudgets(sch, move == .eased);
+    }
+    if (!gauge.readable) return null;
+    return if (gauge.level != 0 or gauge.settling()) 1000 else 5000;
+}
+
+/// Active, parked and pending-capture state, counted once per model. Cache-owned snapshots bill separately.
+/// Inference thread only; the caller must not hold registry.mutex.
+pub fn moduleStateBytes(sch: *Scheduler) u64 {
+    var bytes: u64 = 0;
+    sch.registry.mutex.lockUncancelable(sch.io);
+    defer sch.registry.mutex.unlock(sch.io);
+    var it = sch.registry.entries.valueIterator();
+    while (it.next()) |entry_ptr| {
+        const entry = entry_ptr.*;
+        if (entry.state != .ready) continue;
+        const t = entry.transformer orelse continue;
+        bytes += plugin_driver.stateBytes(t);
+    }
+    return bytes;
+}
+
+/// The view must not outlive its cache: before `leaving`'s cache is freed, hand the view to
+/// another resident chat model's, the default's when it has one, or to none.
+pub fn moveHotCacheViewOff(sch: *Scheduler, leaving: *LoadedModel) void {
+    const view = sch.hot_prefix_cache orelse return;
+    if (leaving.prefix_cache == null or view != leaving.prefix_cache.?) return;
+    sch.hot_prefix_cache = null;
+    sch.registry.mutex.lockUncancelable(sch.io);
+    defer sch.registry.mutex.unlock(sch.io);
+    var it = sch.registry.entries.valueIterator();
+    while (it.next()) |entry_ptr| {
+        const entry = entry_ptr.*;
+        if (entry == leaving or entry.state != .ready or !ModelRegistry.chatCapable(entry)) continue;
+        const hc = if (entry.prefix_cache) |h| h else continue;
+        sch.hot_prefix_cache = hc;
+        if (std.mem.eql(u8, sch.registry.default_id, entry.id)) break;
+    }
+}
+
+pub fn publishHotCacheResidency(sch: *Scheduler) void {
+    const bytes: u64 = if (sch.hot_prefix_cache) |hc| hc.residentBytes() else 0;
+    sch.resident_hot_cache_bytes.store(bytes, .monotonic);
+    const reclaimable: u64 = if (sch.hot_prefix_cache) |hc| hc.reclaimableBytes() else 0;
+    sch.reclaimable_hot_cache_bytes.store(reclaimable, .monotonic);
+    if (sch.hot_prefix_cache) |hc| {
+        sch.hot_cache_parked_bytes.store(hc.parkedBytes(), .monotonic);
+        sch.hot_cache_checked_out_bytes.store(hc.checkedOut().bytes, .monotonic);
+        sch.hot_cache_evicted_billed_bytes.store(hc.evicted_billed_bytes, .monotonic);
+        sch.hot_cache_evicted_live_bytes.store(hc.evicted_live_bytes, .monotonic);
+    } else for ([_]*std.atomic.Value(u64){ &sch.hot_cache_parked_bytes, &sch.hot_cache_checked_out_bytes }) |gauge| gauge.store(0, .monotonic);
+    // Live module state is published with the live KV (`publishLiveKvResidency`, per pass and per chunk), never here:
+    // it is not evictable, and republishing live sessions here would drop the slot being prefilled.
+    publishHotCacheDigests(sch);
+    if (sch.metrics != null) publishCachedSessions(sch);
+}
+
+/// Caller must not hold `registry.mutex`.
+fn publishCachedSessions(sch: *Scheduler) void {
+    var rows: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined;
+    var n: usize = 0;
+    {
+        sch.registry.mutex.lockUncancelable(sch.io);
+        defer sch.registry.mutex.unlock(sch.io);
+        var it = sch.registry.entries.valueIterator();
+        outer: while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            if (entry.state != .ready) continue;
+            const hc = if (entry.prefix_cache) |h| h else continue;
+            for (hc.entries.items) |*e| {
+                if (n == rows.len) break :outer;
+                const len: u32 = @intCast(@min(e.tokens.len, std.math.maxInt(u32)));
+                rows[n] = .init(entry.id, .cached, len, len, 0, e.kv_bytes);
+                rows[n].entry_id = e.id;
+                n += 1;
+            }
+        }
+    }
+    sch.digest_mu.lockUncancelable(sch.io);
+    defer sch.digest_mu.unlock(sch.io);
+    @memcpy(sch.cached_sessions[0..n], rows[0..n]);
+    sch.cached_session_count = n;
+}
+
+/// Swap in a fresh digest snapshot and free the one it supersedes (inference thread only).
+/// An allocation failure keeps the previous snapshot: a stale digest is a hint, an empty one
+/// credits bytes that exist.
+fn publishHotCacheDigests(sch: *Scheduler) void {
+    const fresh: []prefix_cache_mod.HotPrefixCache.EntryDigest = if (sch.hot_prefix_cache) |hc|
+        (hc.digestsAlloc(sch.allocator) catch return)
+    else
+        &.{};
+    const residency: u64 = if (sch.hot_prefix_cache) |hc| hc.residentBytes() else 0;
+    sch.digest_mu.lockUncancelable(sch.io);
+    const old = sch.hot_cache_digests;
+    sch.hot_cache_digests = fresh;
+    // Published under the same lock as the digests it describes.
+    sch.digest_residency = residency;
+    sch.digest_mu.unlock(sch.io);
+    if (old.len > 0) sch.allocator.free(old);
+}
+
+/// Connection-thread entry point: what an eviction pass can prove it will get back for this prompt.
+pub fn reclaimableHotCacheBytesFor(sch: *Scheduler, prompt_tokens: []const u32) u64 {
+    const fp = prefix_cache_mod.HotPrefixCache.prefixFingerprint(prompt_tokens);
+    sch.digest_mu.lockUncancelable(sch.io);
+    defer sch.digest_mu.unlock(sch.io);
+    return prefix_cache_mod.HotPrefixCache.reclaimableFromDigests(
+        sch.hot_cache_digests,
+        sch.digest_residency,
+        fp,
+    );
+}
+
+/// The loop is about to park with no request alive: refresh the probes and let the cache say what is still checked out.
+pub fn noteIdle(sch: *Scheduler) void {
+    if (sch.hot_prefix_cache) |hc| hc.noteIdle();
+    publishHotCacheResidency(sch);
+}
+
+/// One bounded SSD slice per resident model that still owes one (its oldest owed session first);
+/// returns progress, busy, or done. The caller re-checks for work between calls.
+/// Inference thread only: unloads run here too, so the collected pointers stay valid.
+pub fn flushOwedDiskSlices(sch: *Scheduler) prefix_cache_mod.FlushResult {
+    var owed: [16]prefix_cache_mod.FlushTarget = undefined;
+    var result: prefix_cache_mod.FlushResult = .done;
+    for (owed[0..diskCaches(sch, &owed, true)]) |o| {
+        const slice = if (admitModuleStaging(sch, o.hc)) o.hc.flushOwedSlice(o.s) else .busy;
+        if (slice == .progress) result = .progress;
+        if (slice == .busy and result != .progress) result = .busy;
+        if (slice == .quiet and result == .done) result = .quiet;
+    }
+    return result;
+}
+
+/// Staged CPU bytes share the unified-memory ceiling with every resident binding's tensors.
+pub fn stagedHostBytes(sch: *Scheduler) u64 {
+    var bytes: u64 = http_server.cacheTransferReservedBytes();
+    sch.registry.mutex.lockUncancelable(sch.io);
+    defer sch.registry.mutex.unlock(sch.io);
+    var it = sch.registry.entries.valueIterator();
+    while (it.next()) |entry_ptr| {
+        const entry = entry_ptr.*;
+        if (entry.state != .ready) continue;
+        if (entry.prefix_cache) |hc| bytes +|= hc.stagedHostBytes();
+    }
+    return bytes;
+}
+
+const ModuleStagingProbe = struct {
+    sch: *Scheduler,
+    hc: *prefix_cache_mod.HotPrefixCache,
+    cfg: *const model_mod.ModelConfig,
+
+    fn fits(ctx: ?*anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        const need = self.hc.nextModuleStagingBytes();
+        if (need == 0) return true;
+        return need <= @import("../admission/prefill_chunk.zig").prefillHeadroomNow(self.cfg, stagedHostBytes(self.sch));
+    }
+};
+
+fn admitModuleStaging(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) bool {
+    if (hc.nextModuleStagingBytes() == 0) return true;
+    const cfg = cacheConfig(sch, hc) orelse return false;
+    var probe: ModuleStagingProbe = .{ .sch = sch, .hc = hc, .cfg = cfg };
+    const report = hc.evictLruToAdmit(0, &probe, ModuleStagingProbe.fits, false);
+    if (report.entries > 0) publishHotCacheResidency(sch);
+    return report.admitted;
+}
+
+fn cacheConfig(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) ?*const model_mod.ModelConfig {
+    sch.registry.mutex.lockUncancelable(sch.io);
+    defer sch.registry.mutex.unlock(sch.io);
+    var it = sch.registry.entries.valueIterator();
+    while (it.next()) |entry_ptr| {
+        const entry = entry_ptr.*;
+        if (entry.state == .ready and entry.prefix_cache == hc) return entry.config;
+    }
+    return null;
+}
+
+/// Neural Engine requests run on their workers while this thread parks, and still keep the Mac awake.
+pub fn holdsSleepWhileParked(sch: *const Scheduler) bool {
+    return sch.offloaded.items.len > 0;
+}
+
+/// The hot caches of ready models with a disk tier (only those owing a slice when `owed_only`).
+/// Inference thread only: unloads run here too, so the collected pointers stay valid.
+fn diskCaches(sch: *Scheduler, out: []prefix_cache_mod.FlushTarget, owed_only: bool) usize {
+    var n: usize = 0;
+    sch.registry.mutex.lockUncancelable(sch.io);
+    defer sch.registry.mutex.unlock(sch.io);
+    var it = sch.registry.entries.valueIterator();
+    while (it.next()) |entry_ptr| {
+        if (n == out.len) break;
+        const entry = entry_ptr.*;
+        if (entry.state != .ready) continue;
+        const hc = if (entry.prefix_cache) |h| h else continue;
+        if (hc.disk == null or (owed_only and !hc.disk_dirty)) continue;
+        const xf = entry.transformer orelse continue;
+        out[n] = .{ .hc = hc, .s = xf.s };
+        n += 1;
+    }
+    return n;
+}
+
+/// SIGTERM's bounded SSD flush (`--shutdown-persist-secs`), on this thread once the loop has
+/// stopped: what the idle flush has not landed, until the deadline `serve` armed. Off when unarmed.
+pub fn persistAtShutdown(sch: *Scheduler) void {
+    const deadline_ms = sch.shutdown_deadline_ms.load(.acquire);
+    if (deadline_ms == 0) return;
+    // A slot cancelled as `shutdown` flipped can still sit in the cleanup queue: commit it and
+    // return its checkout, or its session reads as checked out.
+    _ = drainSideQueues(sch);
+    var targets: [16]prefix_cache_mod.FlushTarget = undefined;
+    const n = diskCaches(sch, &targets, false);
+    if (n == 0) return;
+    const sw = io_util.Stopwatch.init(sch.io);
+    const t = prefix_cache_mod.shutdownPersist(targets[0..n], io_util.MonotonicClock{ .io = sch.io }, deadline_ms);
+    const mb = 1024.0 * 1024.0;
+    log.info("[disk-cache] shutdown persist: {d} written ({d:.1} MB), {d} left (deadline), {d} left (store declined), {d} skipped checked-out, {d} failures, {d:.1} MB dropped at the deadline, {d:.1} s\n", .{
+        t.written,
+        @as(f64, @floatFromInt(t.bytes)) / mb,
+        t.left_deadline,
+        t.left_declined,
+        t.checked_out,
+        t.failures,
+        @as(f64, @floatFromInt(t.dropped_bytes)) / mb,
+        @as(f64, @floatFromInt(sw.read())) / std.time.ns_per_s,
+    });
+}
+
+// Leave room for a long prefix write while keeping RAM reclamation responsive.
+const unload_persist_budget_ms: i64 = 1_000;
+
+pub fn unloadPersistDeadline(io: std.Io) i64 {
+    return io_util.nowMsMonotonic(io) + unload_persist_budget_ms;
+}
+
+/// Flush `entry`'s owed prefix-cache entries to its SSD tier before `unloadResident()` frees RAM,
+/// so idle eviction / model switches shorter than the 60 s quiet window still preserve warm reuse.
+/// Inference thread only.
+pub fn persistForUnload(sch: *Scheduler, entry: *LoadedModel, deadline_ms: i64) void {
+    const hc = entry.prefix_cache orelse return;
+    if (hc.disk == null or !hc.diskOwed()) return;
+    const xf = entry.transformer orelse return;
+    const sw = io_util.Stopwatch.init(sch.io);
+    const t = prefix_cache_mod.unloadPersist(hc, xf.s, io_util.MonotonicClock{ .io = sch.io }, deadline_ms, &sch.shutdown_deadline_ms);
+    const mb = 1024.0 * 1024.0;
+    log.info("[disk-cache] unload persist (id={s}): {d} written ({d:.1} MB), {d} left (deadline), {d} left (store declined), {d} failures, {d:.1} MB dropped at the deadline, {d:.3} s\n", .{
+        entry.id,
+        t.written,
+        @as(f64, @floatFromInt(t.bytes)) / mb,
+        t.left_deadline,
+        t.left_declined,
+        t.failures,
+        @as(f64, @floatFromInt(t.dropped_bytes)) / mb,
+        @as(f64, @floatFromInt(sw.read())) / std.time.ns_per_s,
+    });
+}
+
+pub const armShutdownDeadline = @import("../../../host/http/server.zig").armShutdownDeadline;
+
+// ── tests ──
+
+test "staged host bytes include every ready model writer regardless of the current cache view" {
+    const disk = @import("ssd/disk_tier.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer reg.deinit();
+    const a = try reg.registerStub("a", "/a", 1);
+    const b = try reg.registerStub("b", "/b", 1);
+    for ([_]*LoadedModel{ a, b }) |e| {
+        e.state = .ready;
+        e.prefix_cache = try testHotCache();
+        const hc = e.prefix_cache.?;
+        hc.disk = try disk.DiskTier.init(testing.allocator, testing.io, base, e.id, 0, 512);
+        hc.disk.?.enableBackgroundWriter();
+        const w = hc.disk.?.writer.?;
+        w.setPaused(true);
+        const path = try std.fmt.allocPrint(testing.allocator, "{s}/staged", .{hc.disk.?.root});
+        const bytes = try testing.allocator.dupe(u8, if (e == a) "one" else "second");
+        try testing.expectEqual(.accepted, try w.trySubmit(path, bytes));
+    }
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = testing.io;
+    sch.hot_prefix_cache = b.prefix_cache;
+    try testing.expectEqual(@as(u64, 9), stagedHostBytes(&sch));
+    a.state = .unloaded;
+    try testing.expectEqual(@as(u64, 6), stagedHostBytes(&sch));
+    a.state = .ready;
+}
+
+test "staged host bytes include inbound and outbound cache transfer reservations" {
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer reg.deinit();
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = testing.io;
+
+    try testing.expect(http_server.reserveCacheImportBytes(11));
+    defer http_server.releaseCacheImportBytes(11);
+    try testing.expect(http_server.reserveCacheExportBytes(17));
+    defer http_server.releaseCacheExportBytes(17);
+    try testing.expectEqual(@as(u64, 28), stagedHostBytes(&sch));
+}
+
+test "idle flush reports busy while submitted module files await their writer" {
+    const disk = @import("ssd/disk_tier.zig");
+    const mlx = @import("../../../mlx/ffi.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("module", "/module", 1);
+    entry.state = .ready;
+    entry.prefix_cache = try testHotCache();
+    const hc = entry.prefix_cache.?;
+    const Check = struct {
+        fn header(_: ?*anyopaque, _: []const u8, _: *const disk.module_record.Envelope) bool {
+            return true;
+        }
+    };
+    hc.disk = try disk.DiskTier.initWithModule(testing.allocator, testing.io, base, "busy", 0, 512, .{ .identity = "fixture", .validate = &Check.header });
+    const d = &hc.disk.?;
+    d.armTestSpace(1 << 40, 2 << 40);
+    d.enableBackgroundWriter();
+    const tokens = @as([512]u32, @splat(7));
+    const id = (try d.registerModule(.{ .tokens = &tokens, .prefix_key = 1, .has_tools = false, .quant = @import("kv_quant.zig").KVQuantConfig.dense, .header = "header", .tensors = &.{.{ .name = "ring", .dtype = "F32", .shape = &.{1}, .bytes = 4 }} })).?;
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const arr = mlx.mlx_array_new_data(&[_]f32{1}, &[_]c_int{1}, 1, .float32);
+    var tensors = [_]disk.DiskTier.NamedTensor{.{ .key = @constCast("ring"), .arr = arr }};
+    // Staging swaps each list entry for its contiguous copy and frees the original.
+    defer _ = mlx.mlx_array_free(tensors[0].arr);
+    for (0..3) |_| {
+        try testing.expectEqual(.progress, try d.stageModulePart(id, &tensors, cpu));
+        d.drainWriter();
+    }
+    d.writer.?.setPaused(true);
+    try testing.expectEqual(.done, try d.submitModuleMeta(id));
+    hc.disk_dirty = true;
+    var xfm: @import("../transformer.zig").Transformer = undefined;
+    xfm.s = cpu;
+    entry.transformer = &xfm;
+    defer entry.transformer = null;
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = testing.io;
+    try testing.expectEqual(.busy, flushOwedDiskSlices(&sch));
+    try testing.expectEqual(.busy, flushOwedDiskSlices(&sch));
+    try testing.expectEqual(disk.module_record.State.submitted, d.moduleState(id).?);
+    d.writer.?.setPaused(false);
+    d.drainWriter();
+    try testing.expectEqual(.done, flushOwedDiskSlices(&sch));
+    try testing.expect(d.entryWholeOnDisk(id));
+}
+
+test "a parked inference thread keeps the Mac awake only while Neural Engine requests run" {
+    var sch: Scheduler = undefined;
+    sch.offloaded = .empty;
+    defer sch.offloaded.deinit(testing.allocator);
+    try testing.expect(!holdsSleepWhileParked(&sch));
+    var ane: Slot = undefined;
+    try sch.offloaded.append(testing.allocator, &ane);
+    try testing.expect(holdsSleepWhileParked(&sch));
+}
+
+test "hot-cache view: a model's cache leaving takes the view with it, to the default chat model first" {
+    var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 4, 0, null);
+    defer reg.deinit();
+    var chat_cfg = model_mod.ModelConfig{};
+    chat_cfg.model_type = "qwen3_5";
+    var tts_cfg = model_mod.ModelConfig{};
+    tts_cfg.model_type = "kokoro";
+    const a = try reg.registerStub("a", "/m/a", 64);
+    const b = try reg.registerStub("b", "/m/b", 64);
+    const c = try reg.registerStub("c", "/m/c", 64);
+    const tts = try reg.registerStub("tts", "/m/tts", 64);
+    defer for ([_]*LoadedModel{ a, b, c, tts }) |e| {
+        e.config = null;
+    };
+    for ([_]*LoadedModel{ a, b, c, tts }) |e| {
+        e.config = &chat_cfg;
+        e.state = .ready;
+        e.prefix_cache = try testHotCache();
+    }
+    tts.config = &tts_cfg;
+    reg.default_id = "c";
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = reg.io;
+
+    // Another model leaving does not touch the view.
+    sch.hot_prefix_cache = a.prefix_cache.?;
+    moveHotCacheViewOff(&sch, b);
+    try testing.expectEqual(@as(?*prefix_cache_mod.HotPrefixCache, a.prefix_cache.?), sch.hot_prefix_cache);
+    // The owner leaving hands it to the default chat model, never to a media model.
+    moveHotCacheViewOff(&sch, a);
+    try testing.expectEqual(@as(?*prefix_cache_mod.HotPrefixCache, c.prefix_cache.?), sch.hot_prefix_cache);
+    // With no other chat model resident, the view is dropped, never left on a freed cache.
+    b.state = .unloaded;
+    a.state = .unloaded;
+    moveHotCacheViewOff(&sch, c);
+    try testing.expectEqual(@as(?*prefix_cache_mod.HotPrefixCache, null), sch.hot_prefix_cache);
+}
+
+/// A heap cache the registry's teardown frees, as a load allocates one.
+fn testHotCache() !*prefix_cache_mod.HotPrefixCache {
+    const hc = try testing.allocator.create(prefix_cache_mod.HotPrefixCache);
+    hc.* = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
+    return hc;
+}
+
+fn budget200Mb(_: *model_mod.ModelConfig, _: u64, _: BudgetRevise, idle: *u64) u64 {
+    idle.* = 0;
+    return 200 << 20;
+}
+
+test "hot-cache view: a revise that follows an unload raises a budget but never lowers it" {
+    var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 4, 0, null);
+    defer reg.deinit();
+    var cfg = model_mod.ModelConfig{};
+    cfg.model_type = "qwen3_5";
+    const m = try reg.registerStub("m", "/m/m", 64);
+    defer m.config = null;
+    m.config = &cfg;
+    m.state = .ready;
+    m.prefix_cache = try testHotCache();
+    const hc = m.prefix_cache.?;
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = reg.io;
+    sch.allocator = testing.allocator;
+    sch.current_model = null;
+    sch.hot_prefix_cache = null;
+    sch.prefix_cache_mem_resolver = budget200Mb;
+    sch.prefix_cache_mem_bytes = 0;
+    sch.metrics = null;
+    sch.digest_mu = .init;
+    sch.hot_cache_digests = &.{};
+    sch.digest_residency = 0;
+    sch.resident_hot_cache_bytes = std.atomic.Value(u64).init(0);
+    sch.reclaimable_hot_cache_bytes = std.atomic.Value(u64).init(0);
+    sch.resident_live_kv_bytes = .init(0);
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+
+    hc.max_kv_bytes = 600 << 20;
+    reviseHotCacheBudgets(&sch, true);
+    try testing.expectEqual(@as(u64, 600 << 20), hc.max_kv_bytes);
+    hc.max_kv_bytes = 100 << 20;
+    reviseHotCacheBudgets(&sch, true);
+    try testing.expectEqual(@as(u64, 200 << 20), hc.max_kv_bytes);
+    // A load's revise is honest both ways.
+    hc.max_kv_bytes = 600 << 20;
+    reviseHotCacheBudgets(&sch, false);
+    try testing.expectEqual(@as(u64, 200 << 20), hc.max_kv_bytes);
+}
+
+test "a squeezed hot cache takes its room back from an idle media model, never a held one or a chat model" {
+    var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 4, 0, null);
+    defer reg.deinit();
+    var cfg = model_mod.ModelConfig{};
+    cfg.model_type = "deepseek_v41";
+    const chat = try reg.registerStub("chat", "/m/chat", 64);
+    const other = try reg.registerStub("other", "/m/other", 64);
+    const music = try reg.registerStub("music", "/m/music", 64);
+    defer chat.config = null;
+    defer music.media_plugin = null;
+    chat.config = &cfg;
+    chat.prefix_cache = try testHotCache();
+    for ([_]*LoadedModel{ chat, other, music }) |e| e.state = .ready;
+    other.last_used_ns = 1; // the oldest: any-model LRU would take it
+    music.last_used_ns = 2;
+    music.media_plugin = @ptrFromInt(0x1000);
+    const hc = chat.prefix_cache.?;
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = reg.io;
+    sch.allocator = testing.allocator;
+    sch.current_model = null;
+    sch.hot_prefix_cache = hc;
+    sch.prefix_cache_mem_resolver = budget200Mb;
+    sch.prefix_cache_mem_bytes = 0;
+    sch.metrics = null;
+    sch.digest_mu = .init;
+    sch.hot_cache_digests = &.{};
+    sch.digest_residency = 0;
+    sch.resident_hot_cache_bytes = std.atomic.Value(u64).init(0);
+    sch.reclaimable_hot_cache_bytes = std.atomic.Value(u64).init(0);
+    sch.resident_live_kv_bytes = .init(0);
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+
+    try testing.expect(squeezedCacheVictim(&sch, hc) == null);
+    // A cut under a quarter is the free-memory reading's noise.
+    hc.max_kv_bytes = 210 << 20;
+    reviseHotCacheBudgets(&sch, false);
+    try testing.expect(squeezedCacheVictim(&sch, hc) == null);
+    hc.max_kv_bytes = 600 << 20;
+    reviseHotCacheBudgets(&sch, false);
+    music.refcount.store(1, .release);
+    try testing.expect(squeezedCacheVictim(&sch, hc) == null);
+    music.refcount.store(0, .release);
+    try testing.expectEqual(music, squeezedCacheVictim(&sch, hc).?);
+    try testing.expectEqual(@as(@TypeOf(music.state), .evicting), music.state);
+    // One unload per squeeze.
+    music.state = .ready;
+    try testing.expect(squeezedCacheVictim(&sch, hc) == null);
+    // A small rise does not end a squeeze; one back near the old budget does.
+    hc.max_kv_bytes = 600 << 20;
+    reviseHotCacheBudgets(&sch, false);
+    hc.max_kv_bytes = 190 << 20;
+    reviseHotCacheBudgets(&sch, true);
+    try testing.expectEqual(@as(u64, 600 << 20), hc.squeezed_from);
+    hc.squeezed_from = 240 << 20;
+    hc.max_kv_bytes = 100 << 20;
+    reviseHotCacheBudgets(&sch, true);
+    try testing.expect(squeezedCacheVictim(&sch, hc) == null);
+}
+
+test "module live residency is counted once per model and cannot be credited as evictable cache" {
+    const abi = @import("../../../abi/plugin.zig");
+    const Fake = struct {
+        fn bytes(_: *anyopaque) callconv(.c) u64 {
+            return 64;
+        }
+        const table: abi.ModelTable = .{
+            .name = .of("live_residency_fixture"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &.{ .state_bytes = &bytes },
+            .weights = &.{},
+        };
+    };
+    const reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 4, 0, null);
+    defer reg.deinit();
+    var token: u8 = 0;
+    var bound: plugin_driver.Bound = .{ .table = &Fake.table, .model = &token };
+    var xfm: @import("../transformer.zig").Transformer = undefined;
+    xfm.plugin = &bound;
+    const m = try reg.registerStub("m", "/m", 1);
+    m.state = .ready;
+    m.transformer = &xfm;
+    defer m.transformer = null;
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = reg.io;
+    sch.allocator = testing.allocator;
+    sch.metrics = null;
+    sch.hot_prefix_cache = null;
+    sch.hot_cache_digests = &.{};
+    sch.digest_mu = .init;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    sch.pending = .empty;
+    sch.cleanup_queue = .empty;
+    sch.offloaded = .empty;
+    sch.resident_hot_cache_bytes = .init(0);
+    sch.reclaimable_hot_cache_bytes = .init(0);
+    sch.resident_live_kv_bytes = .init(0);
+    publishHotCacheResidency(&sch);
+    try testing.expectEqual(@as(u64, 0), sch.resident_hot_cache_bytes.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), sch.reclaimable_hot_cache_bytes.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), sch.resident_live_kv_bytes.load(.monotonic));
+    for (0..2) |_| {
+        const module_bytes = moduleStateBytes(&sch);
+        sch.queue_mu.lockUncancelable(sch.io);
+        @import("../step.zig").publishLiveKvResidency(&sch, null, module_bytes);
+        sch.queue_mu.unlock(sch.io);
+        try testing.expectEqual(@as(u64, 64), sch.resident_live_kv_bytes.load(.monotonic));
+    }
+    try testing.expectEqual(@as(u64, 0), sch.resident_hot_cache_bytes.load(.monotonic));
+}
+
+fn writePressureTestFile(path: [*:0]const u8, text: []const u8) !void {
+    const fd = crt.openWrite(path, true);
+    try testing.expect(fd >= 0);
+    try testing.expectEqual(@as(isize, @intCast(text.len)), crt.write(fd, text));
+    crt.close(fd);
+}
+
+fn readPressureTestFile(path: [*:0]const u8, buf: []u8) []const u8 {
+    const fd = crt.openRead(path);
+    if (fd < 0) return "";
+    defer crt.close(fd);
+    const n = crt.read(fd, buf);
+    return if (n > 0) buf[0..@intCast(n)] else "";
+}
+
+fn initPressureTestScheduler(sch: *Scheduler, reg: *ModelRegistry) void {
+    sch.registry = reg;
+    sch.io = reg.io;
+    sch.allocator = testing.allocator;
+    sch.current_model = null;
+    sch.hot_prefix_cache = null;
+    sch.prefix_cache_mem_resolver = budget200Mb;
+    sch.prefix_cache_mem_bytes = 0;
+    sch.memory_pressure = memoryPressureGauge();
+    sch.metrics = null;
+    sch.digest_mu = .init;
+    sch.hot_cache_digests = &.{};
+    sch.digest_residency = 0;
+    sch.resident_hot_cache_bytes = std.atomic.Value(u64).init(0);
+    sch.reclaimable_hot_cache_bytes = std.atomic.Value(u64).init(0);
+    sch.resident_live_kv_bytes = .init(0);
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+}
+
+const PressureTestFixture = struct {
+    kill_ov: env.Override(.MLX_SERVE_PREFIX_CACHE_PRESSURE),
+    press_ov: env.Override(.MLX_SERVE_PRESSURE_OVERRIDE),
+    tmp: testing.TmpDir,
+    press_buf: [600]u8 = undefined,
+    log_path_buf: [600]u8 = undefined,
+    press_path: [:0]const u8 = "",
+    log_path: [:0]const u8 = "",
+    prev_level: log.Level = .info,
+    prev_stderr: bool = true,
+    reg: *ModelRegistry = undefined,
+    cfg: model_mod.ModelConfig = .{},
+    model: *LoadedModel = undefined,
+    hc: *prefix_cache_mod.HotPrefixCache = undefined,
+    sch: Scheduler = undefined,
+
+    fn init(self: *PressureTestFixture, kill_val: ?[*:0]const u8) !void {
+        self.kill_ov = env.override(.MLX_SERVE_PREFIX_CACHE_PRESSURE, kill_val);
+        errdefer self.kill_ov.restore();
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+
+        var base_buf: [512]u8 = undefined;
+        const base = base_buf[0..try self.tmp.dir.realPath(testing.io, &base_buf)];
+        self.press_path = try std.fmt.bufPrintSentinel(&self.press_buf, "{s}/pressure.level", .{base}, 0);
+        self.log_path = try std.fmt.bufPrintSentinel(&self.log_path_buf, "{s}/server.log", .{base}, 0);
+        self.press_ov = env.override(.MLX_SERVE_PRESSURE_OVERRIDE, self.press_path.ptr);
+        errdefer self.press_ov.restore();
+
+        const sinks = log.sinks_shared.get();
+        self.prev_level = sinks.current_level;
+        self.prev_stderr = sinks.stderr_enabled;
+        sinks.current_level = .info;
+        sinks.stderr_enabled = false;
+        errdefer {
+            log.closeFile();
+            sinks.current_level = self.prev_level;
+            sinks.stderr_enabled = self.prev_stderr;
+        }
+        try log.openFile(self.log_path, 0);
+
+        self.reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 4, 0, null);
+        errdefer self.reg.deinit();
+        self.cfg = .{ .model_type = "qwen3_5" };
+        self.model = try self.reg.registerStub("m", "/m/m", 64);
+        self.model.config = &self.cfg;
+        self.model.state = .ready;
+        self.model.prefix_cache = try testHotCache();
+        self.hc = self.model.prefix_cache.?;
+        initPressureTestScheduler(&self.sch, self.reg);
+    }
+
+    fn deinit(self: *PressureTestFixture) void {
+        self.model.config = null;
+        self.reg.deinit();
+        const sinks = log.sinks_shared.get();
+        log.closeFile();
+        sinks.current_level = self.prev_level;
+        sinks.stderr_enabled = self.prev_stderr;
+        self.press_ov.restore();
+        self.tmp.cleanup();
+        self.kill_ov.restore();
+    }
+
+    fn setLevel(self: *const PressureTestFixture, text: []const u8) !void {
+        try writePressureTestFile(self.press_path.ptr, text);
+    }
+
+    fn readLog(self: *const PressureTestFixture, buf: []u8) []const u8 {
+        return readPressureTestFile(self.log_path.ptr, buf);
+    }
+};
+
+test "prefix cache pressure: normal does nothing, warning and critical step the budget and log" {
+    var fx: PressureTestFixture = undefined;
+    try fx.init(null);
+    defer fx.deinit();
+    try testing.expect(fx.sch.memory_pressure.enabled);
+
+    var log_buf: [4096]u8 = undefined;
+    fx.hc.max_kv_bytes = 600 << 20;
+
+    try fx.setLevel("normal\n");
+    for ([_]i64{ 0, 1_000, 6_000, 40_000 }) |t_ms| {
+        try testing.expectEqual(@as(?u32, 5000), followMemoryPressureAt(&fx.sch, t_ms));
+        try testing.expectEqual(@as(u64, 600 << 20), fx.hc.max_kv_bytes);
+    }
+    try testing.expectEqualStrings("", fx.readLog(&log_buf));
+
+    try fx.setLevel("warning\n");
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 41_000));
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 45_000));
+    try testing.expectEqual(@as(u64, 600 << 20), fx.hc.max_kv_bytes);
+    try testing.expectEqualStrings("", fx.readLog(&log_buf));
+
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 46_000));
+    try testing.expectEqual(@as(u64, 200 << 20), fx.hc.max_kv_bytes);
+    const warn_log = fx.readLog(&log_buf);
+    try testing.expect(std.mem.indexOf(u8, warn_log, "[hot-cache] memory pressure worse: warning, re-clamping the budgets\n") != null);
+    try testing.expect(std.mem.indexOf(u8, warn_log, "[hot-cache] budget revised 600 -> 200 MB\n") != null);
+
+    fx.hc.max_kv_bytes = 500 << 20;
+    try fx.setLevel("critical\n");
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 47_000));
+    try testing.expectEqual(@as(u64, 500 << 20), fx.hc.max_kv_bytes);
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 48_000));
+    try testing.expectEqual(@as(u64, 200 << 20), fx.hc.max_kv_bytes);
+    const crit_log = fx.readLog(&log_buf);
+    try testing.expect(std.mem.indexOf(u8, crit_log, "[hot-cache] memory pressure worse: critical, re-clamping the budgets\n") != null);
+    try testing.expect(std.mem.indexOf(u8, crit_log, "[hot-cache] budget revised 500 -> 200 MB\n") != null);
+}
+
+test "prefix cache pressure: normal -> warning -> critical fires on second critical reading and eased is grow-only" {
+    var fx: PressureTestFixture = undefined;
+    try fx.init(null);
+    defer fx.deinit();
+
+    fx.hc.max_kv_bytes = 600 << 20;
+    try fx.setLevel("normal\n");
+    try testing.expectEqual(@as(?u32, 5000), followMemoryPressureAt(&fx.sch, 0));
+
+    // One warning reading, then two critical readings: escalates to critical on the 2nd critical reading.
+    try fx.setLevel("warning\n");
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 1_000));
+    try fx.setLevel("critical\n");
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 2_000));
+    try testing.expectEqual(@as(u64, 600 << 20), fx.hc.max_kv_bytes);
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 3_000));
+    try testing.expectEqual(@as(u2, 2), fx.sch.memory_pressure.level);
+    try testing.expectEqual(@as(u64, 200 << 20), fx.hc.max_kv_bytes);
+
+    // Easing back to normal requires 30 s and is grow-only (raises 100 -> 200 MB, never shrinks 600 -> 200 MB).
+    fx.hc.max_kv_bytes = 100 << 20;
+    try fx.setLevel("normal\n");
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 4_000));
+    // Transient unreadable file (kernel == 0) does not reset easing or fake normal.
+    try fx.setLevel("bogus\n");
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 10_000));
+    try fx.setLevel("normal\n");
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 33_000));
+    try testing.expectEqual(@as(u64, 100 << 20), fx.hc.max_kv_bytes);
+    try testing.expectEqual(@as(?u32, 5000), followMemoryPressureAt(&fx.sch, 34_000));
+    try testing.expectEqual(@as(u2, 0), fx.sch.memory_pressure.level);
+    try testing.expectEqual(@as(u64, 200 << 20), fx.hc.max_kv_bytes);
+
+    // Easing from warning -> normal must never shrink a budget already above the resolved value.
+    fx.sch.memory_pressure.level = 1;
+    fx.hc.max_kv_bytes = 600 << 20;
+    try testing.expectEqual(@as(?u32, 1000), followMemoryPressureAt(&fx.sch, 35_000));
+    try testing.expectEqual(@as(?u32, 5000), followMemoryPressureAt(&fx.sch, 65_000));
+    try testing.expectEqual(@as(u2, 0), fx.sch.memory_pressure.level);
+    try testing.expectEqual(@as(u64, 600 << 20), fx.hc.max_kv_bytes);
+}
+
+test "prefix cache pressure: disabling the gauge skips every pressure level" {
+    var fx: PressureTestFixture = undefined;
+    try fx.init("0");
+    defer fx.deinit();
+    try testing.expect(!fx.sch.memory_pressure.enabled);
+
+    fx.hc.max_kv_bytes = 600 << 20;
+    var now_ms: i64 = 0;
+    for ([_][]const u8{ "normal\n", "warning\n", "critical\n" }) |level_text| {
+        try fx.setLevel(level_text);
+        for (0..10) |_| {
+            try testing.expectEqual(@as(?u32, null), followMemoryPressureAt(&fx.sch, now_ms));
+            try testing.expectEqual(@as(u64, 600 << 20), fx.hc.max_kv_bytes);
+            now_ms += 1_000;
+        }
+    }
+    try testing.expectEqual(@as(?u32, null), followMemoryPressure(&fx.sch));
+    try testing.expectEqual(@as(u64, 600 << 20), fx.hc.max_kv_bytes);
+
+    var log_buf: [4096]u8 = undefined;
+    try testing.expectEqualStrings("", fx.readLog(&log_buf));
+}

@@ -1,0 +1,617 @@
+//! Prefix-cache commit of a finished or cancelled slot, and the decode-end checkpoint.
+
+const std = @import("std");
+const mlx = @import("../../mlx/ffi.zig");
+const transformer_mod = @import("transformer.zig");
+const generate_mod = @import("generate.zig");
+const prefix_cache_mod = @import("cache/prefix_cache.zig");
+const plugin_driver = @import("plugin/driver.zig");
+const plugin_settle = @import("plugin/settle.zig");
+const plugin_abi = @import("../../abi/plugin.zig");
+const log = @import("../../sdk/util/log.zig");
+const Generator = generate_mod.Generator;
+const testing = std.testing;
+
+const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
+const Scheduler = @import("scheduler.zig").Scheduler;
+const Slot = @import("slot.zig").Slot;
+
+fn dflashContextCoversPrefix(context_len: usize, prefix_len: usize) bool {
+    return context_len == prefix_len;
+}
+
+/// Only an all-pad generation poisons the prefix; a zero-token one still holds a real prefill.
+fn commitDeclinesPadOnly(n_gen: usize, all_pad: bool) bool {
+    return n_gen > 0 and all_pad;
+}
+
+/// Snapshot the live SSM state at the committed length so the next turn resumes after this
+/// one's generated tail; prefill snapshots end SSM_SNAPSHOT_BACKOFF tokens before the prompt end.
+/// Exact there because every speculative round rolls the GDN state back before it returns.
+fn appendDecodeEndCheckpoint(
+    slot: *Slot,
+    gen: *Generator,
+    cps: []transformer_mod.SSMCheckpoint,
+    total_len: usize,
+) []transformer_mod.SSMCheckpoint {
+    const entries = slot.ssm_entries orelse return cps;
+    const xfm = slot.model.transformer orelse return cps;
+    const a = gen.ssm_checkpoint_alloc orelse return cps;
+    const newest: ?usize = if (cps.len > 0) cps[cps.len - 1].pos else null;
+    // A plain pipelined step that met its stop already forwarded the stop token and a lookahead.
+    if (slot.moe_seq_offset > total_len) _ = gen.rollbackSsmTo(total_len);
+    if (!decodeEndCheckpointWanted(slot.full_prompt.len, total_len, slot.moe_seq_offset, newest)) {
+        if (slot.moe_seq_offset != total_len) log.debug("[hot-cache] decode-end checkpoint skipped: live position {d}, committed {d}\n", .{ slot.moe_seq_offset, total_len });
+        return cps;
+    }
+    var cp = transformer_mod.captureSsmCheckpoint(a, entries, total_len, xfm.s) catch |err| {
+        log.warn("[hot-cache] decode-end checkpoint failed: {s} — the next turn re-forwards this tail\n", .{@errorName(err)});
+        return cps;
+    };
+    const out = a.realloc(cps, cps.len + 1) catch {
+        cp.deinit(a);
+        return cps;
+    };
+    out[out.len - 1] = cp;
+    logDecodeEndCheckpoint(total_len, slot.full_prompt.len);
+    return out;
+}
+
+fn logDecodeEndCheckpoint(total_len: usize, prompt_len: usize) void {
+    log.info("  [hot-cache] decode-end checkpoint at {d} ({d} prompt + {d} generated)\n", .{ total_len, prompt_len, total_len -| prompt_len });
+}
+
+/// PURE: the live state must describe exactly the committed tokens, past every prefill snapshot.
+/// `live_pos` counts tokens on media slots too: the M-RoPE shift is `mrope_delta`, kept apart.
+fn decodeEndCheckpointWanted(prompt_len: usize, total_len: usize, live_pos: usize, newest_cp: ?usize) bool {
+    if (total_len <= prompt_len or live_pos != total_len) return false;
+    if (newest_cp) |pos| return pos < total_len;
+    return true;
+}
+
+/// The tokens a finished slot's state holds: its prompt, what it generated and forwarded, then `stop` (the stop
+/// token and lookahead a plain pipelined step forwarded before it saw the stop), with `spare` zeros after them.
+/// Caller frees.
+fn heldTokens(a: std.mem.Allocator, prompt: []const u32, forwarded: []const u32, stop: []const u32, spare: usize) ![]u32 {
+    const out = try a.alloc(u32, prompt.len + forwarded.len + stop.len + spare);
+    @memcpy(out[0..prompt.len], prompt);
+    @memcpy(out[prompt.len..][0..forwarded.len], forwarded);
+    @memcpy(out[prompt.len + forwarded.len ..][0..stop.len], stop);
+    @memset(out[prompt.len + forwarded.len + stop.len ..], 0);
+    return out;
+}
+
+/// A module-owned slot's state where decode stopped, committed beside its prompt boundary so the next turn resumes
+/// after the generated tail. A plugin captures at a prompt's last token: the slot is handed its own tokens and one
+/// more as a prompt it already stands at the end of, and refuses when it stands elsewhere.
+fn commitModuleDecodeEnd(sch: *Scheduler, slot: *Slot, gen: *Generator, binding: prefix_cache_mod.ModuleBinding, hc: *prefix_cache_mod.HotPrefixCache, boundary_seq: u64) void {
+    const forwarded = gen.generated_ids.items[0 .. gen.generated_ids.items.len - gen.unforwarded_tail];
+    if (forwarded.len == 0) return;
+    // A plain pipelined step leaves its stop and lookahead forwarded; a draft round leaves neither.
+    const stops = [_][]const u32{ gen.forwarded_stop[0..gen.forwarded_stop_len], &.{} };
+    for (stops[if (gen.forwarded_stop_len > 0) 0 else 1..]) |stop| {
+        const held = heldTokens(sch.allocator, slot.full_prompt, forwarded, stop, 1) catch return;
+        defer sch.allocator.free(held);
+        const ids = held[0 .. held.len - 1];
+        const had_error = mlx.errorPending();
+        if (!plugin_driver.auxBeginPrompt(binding.xfm, gen.ctx.plugin_slot, held, slot.vision_embeddings, ids.len, true).isOk()) {
+            mlx.dropLatchedErrorUnless(had_error);
+            continue;
+        }
+        const snap = plugin_driver.auxSnapshot(binding.xfm, gen.ctx.plugin_slot) orelse return;
+        var info: plugin_abi.AuxSnapshotInfo = .{};
+        if (!plugin_driver.auxDescribe(binding.xfm, snap, &info).isOk() or !std.mem.eql(u32, info.ids.slice(), ids) or mlx.errorPending()) {
+            plugin_driver.auxFree(binding.xfm, snap);
+            return;
+        }
+        const st = hc.commitModuleTail(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session, slot.full_prompt.len, boundary_seq) catch |err| {
+            log.warn("[hot-cache] module decode-end commit failed: {s}\n", .{@errorName(err)});
+            return;
+        };
+        if (st == .ok) logDecodeEndCheckpoint(ids.len, slot.full_prompt.len);
+        return;
+    }
+    log.debug("[hot-cache] decode-end checkpoint skipped: the module stands past {d} prompt + {d} generated\n", .{ slot.full_prompt.len, forwarded.len });
+}
+
+/// A cancelled module slot's prompt, as far as it got: its completed boundary when decode had begun, else the last
+/// prefill chunk the plugin forwarded (`AuxHooks.snapshot`). The same prompt then resumes there instead of
+/// prefilling from zero. Nothing is kept under the commit floor, as for a cancelled KV prefill, nor when the slot
+/// forwarded nothing past the entry it restored.
+fn commitCancelledModule(sch: *Scheduler, slot: *Slot, xfm: *transformer_mod.Transformer, binding: prefix_cache_mod.ModuleBinding, hc: *prefix_cache_mod.HotPrefixCache) void {
+    const id = if (slot.legacy_gen) |*g| blk: {
+        if (commitDeclinesPadOnly(g.generated_ids.items.len, slot.was_pad_only)) return;
+        break :blk g.ctx.plugin_slot;
+    } else plugin_settle.slotId(xfm.plugin orelse return, &slot.ctx);
+    const snap = plugin_driver.auxSnapshot(xfm, id) orelse return;
+    var info: plugin_abi.AuxSnapshotInfo = .{};
+    if (!plugin_driver.auxDescribe(xfm, snap, &info).isOk() or
+        info.n < prefix_cache_mod.MIN_CANCELLED_COMMIT_TOKENS or info.n <= slot.cached_tokens or info.n != info.ids.len or info.n > slot.full_prompt.len or
+        !std.mem.eql(u32, info.ids.slice(), slot.full_prompt[0..@intCast(info.n)]) or mlx.errorPending())
+    {
+        plugin_driver.auxFree(xfm, snap);
+        return;
+    }
+    const n: usize = @intCast(info.n);
+    const st = hc.commitModule(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
+        log.warn("[hot-cache] cancelled module commit failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    if (st == .ok) log.info("[hot-cache] committed {d}/{d} prompt tokens from a cancelled request\n", .{ n, slot.full_prompt.len });
+    publishHotCacheResidency(sch);
+}
+
+/// Phase A6: commit a successfully completed slot's KV cache to the hot
+/// prefix cache. Called from the inference thread BEFORE `markFinished`
+/// broadcasts, so the slot is still alive (the conn thread is blocked in
+/// `waitNext`). Skipped for pad-only generations, vision-bearing slots
+/// (stale embeddings would be reused), and slots with no generated tokens.
+pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
+    // Phase D: per-model prefix cache — read off the slot's LoadedModel.
+    const hc: *prefix_cache_mod.HotPrefixCache = if (slot.prefix_cache) |p| p else return;
+    if (slot.error_code != null) return;
+    // `finishSlot` can be reached on an EOS the failing forward itself produced, before the
+    // tick wrapper reads the latch: an unread latch means the KV under this commit may be garbage.
+    if (mlx.errorPending()) return;
+    if (slot.model.transformer) |xfm| if (prefix_cache_mod.ModuleBinding.forVariant(xfm, slot.cache_variant)) |binding| {
+        if (slot.cancelled.load(.acquire)) return commitCancelledModule(sch, slot, xfm, binding, hc);
+        const gen = if (slot.legacy_gen) |*g| g else return;
+        if (commitDeclinesPadOnly(gen.generated_ids.items.len, slot.was_pad_only)) return;
+        const snap = plugin_driver.auxSnapshot(xfm, gen.ctx.plugin_slot) orelse return;
+        var info: plugin_abi.AuxSnapshotInfo = .{};
+        if (!plugin_driver.auxDescribe(xfm, snap, &info).isOk() or
+            info.n == 0 or info.n != info.ids.len or info.n > slot.full_prompt.len or
+            !std.mem.eql(u32, info.ids.slice(), slot.full_prompt[0..@intCast(info.n)]) or mlx.errorPending())
+        {
+            plugin_driver.auxFree(xfm, snap);
+            return;
+        }
+        // The snapshot describes its own forwarded prompt boundary, excluding the generated tail.
+        const boundary = hc.commitModule(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
+            log.warn("[hot-cache] module commit failed: {s}\n", .{@errorName(err)});
+            return;
+        };
+        commitModuleDecodeEnd(sch, slot, gen, binding, hc, if (boundary == .ok) boundary.ok.seq else 0);
+        publishHotCacheResidency(sch);
+        return;
+    };
+    // The KV cache keys no variant: a slot that ran one leaves nothing there.
+    if (slot.cache_variant != 0) return;
+    const gen_ptr = if (slot.legacy_gen) |*g| g else {
+        // A Generator-less slot whose cache is non-empty is a prefill the
+        // client disconnected from mid-chunk-loop: initWithOptions threw
+        // error.Cancelled before `slot.legacy_gen = gen` ever ran, but every
+        // chunk that DID forward still lives in slot.cache. Commit that
+        // forwarded prefix instead of dropping it. This arm sits ABOVE the
+        // pad-only guard: `was_pad_only` starts true and only flips on the
+        // first pushed token, so a slot that never pushed one is not
+        // pad-POISONED, it is merely empty.
+        commitCancelledPrefillSlot(slot, hc);
+        publishHotCacheResidency(sch);
+        return;
+    };
+    const n_gen = gen_ptr.generated_ids.items.len;
+    if (commitDeclinesPadOnly(n_gen, slot.was_pad_only)) return;
+
+    // Construct the full token sequence: the original prompt + everything
+    // generated this turn that the cache holds — Generator forwarded each
+    // emitted token into slot.cache as it was sampled, except an
+    // `unforwarded_tail` the key must not claim.
+    const forwarded = gen_ptr.generated_ids.items[0 .. gen_ptr.generated_ids.items.len - gen_ptr.unforwarded_tail];
+    const gen_len = slot.full_prompt.len + forwarded.len;
+    const stop_tail = gen_ptr.forwarded_stop[0..if (slot.moe_seq_offset == gen_len + gen_ptr.forwarded_stop_len) gen_ptr.forwarded_stop_len else 0];
+    const total_tokens = heldTokens(sch.allocator, slot.full_prompt, forwarded, stop_tail, 0) catch return;
+    defer sch.allocator.free(total_tokens);
+    const total_len = total_tokens.len;
+
+    // Phase 1: drain any SSM checkpoints captured by the Generator's prefill
+    // loop and hand them to the cache alongside the KV snapshot. For plain-
+    // attn models this returns an empty slice (no allocator hit). Ownership
+    // transfers to the cache via `commitWithSsm`; freeing happens on
+    // eviction.
+    const ssm_cps_slice = appendDecodeEndCheckpoint(slot, gen_ptr, gen_ptr.takeSsmCheckpoints(), total_len);
+    const ssm_cps_opt: ?[]transformer_mod.SSMCheckpoint = if (ssm_cps_slice.len > 0) ssm_cps_slice else null;
+    if (ssm_cps_slice.len == 0 and gen_ptr.ssm_checkpoint_alloc != null) {
+        // Empty list — free the (zero-length) slice we got back so the
+        // allocator's bookkeeping stays clean.
+        gen_ptr.ssm_checkpoint_alloc.?.free(ssm_cps_slice);
+    }
+    // qwen4_exp: the newest checkpoint takes the slot's live QSA indexer history as a view
+    // of the capacity buffer (the slot is torn down right after). A failure commits the
+    // entry history-less, which a QSA arch treats as a miss.
+    if (ssm_cps_opt) |cps| {
+        if (transformer_mod.qsaHistoryShareEnabled() and !transformer_mod.checkpointHasQsaPooled(&cps[cps.len - 1])) {
+            if (slot.ssm_entries) |ents| {
+                if (slot.model.transformer) |xf| {
+                    transformer_mod.handoffQsaHistoryToLatest(cps, ents, xf.s) catch |err| {
+                        log.warn("[hot-cache] QSA history handoff failed: {s} — committing without it\n", .{@errorName(err)});
+                    };
+                }
+            }
+        }
+    }
+    // Plain DFlash rounds park their captures; they join the context before it is paired with the prefix.
+    gen_ptr.dflashSettle(slot.allocator, total_len) catch |err| log.warn("[hot-cache] dflash context settle failed: {s} — not committed\n", .{@errorName(err)});
+    // A runtime fallback leaves the dormant assistant context at its last
+    // speculative boundary while serial decode continues growing the trunk.
+    // Only pair the assistant payload with this prefix when both end at the
+    // exact same absolute position; otherwise the next turn must rebuild it.
+    const dflash_commit: ?prefix_cache_mod.DflashCommit = if (gen_ptr.dflash_ctx) |*dc|
+        if (dflashContextCoversPrefix(dc.absLen(), total_len))
+            .{ .cache = &dc.cache, .base_pos = dc.base_pos }
+        else
+            null
+    else
+        null;
+    // MTP committed history: unlike dflash there is no exact-coverage
+    // requirement — the restore clamps to the matched length and declines a
+    // history that ends short, so a partial history (the deferred-stash lag,
+    // a runtime disable) is still worth committing. What MUST hold is that
+    // only COMMITTED entries are snapshotted: truncate off the speculative
+    // draft tail first (offset-only, cheap).
+    // The last committed position's hidden pairs with the next prompt's first token: kept, a
+    // decode-end restore appends the head's missing row instead of drafting blind.
+    var mtp_tail: mlx.mlx_array = .{ .ctx = null };
+    defer if (mtp_tail.ctx != null) {
+        _ = mlx.mlx_array_free(mtp_tail);
+    };
+    const mtp_commit: ?prefix_cache_mod.DflashCommit = blk: {
+        const mc = if (gen_ptr.mtp_cache) |*m| m else break :blk null;
+        // A released module head is another slot's to read now; the history stopped
+        // growing at the switch anyway.
+        if (gen_ptr.mtpModuleHeadReleased()) break :blk null;
+        const committed = gen_ptr.mtpCommittedHistoryLen();
+        if (committed == 0) break :blk null;
+        if (gen_ptr.has_last_hidden and gen_ptr.mtp_position_base + committed + 1 == total_len) {
+            mtp_tail = transformer_mod.materializedOwnedCopy(slot.model.transformer.?.s, gen_ptr.last_hidden) catch .{ .ctx = null };
+        }
+        mc.truncate(committed, slot.model.transformer.?.s) catch |err| {
+            log.warn("[hot-cache] mtp history trim failed: {s} — not committed\n", .{@errorName(err)});
+            break :blk null;
+        };
+        // The qwen4_exp in-checkpoint head also commits its QSA half.
+        mc.activate();
+        const head = mc.head();
+        // Its row count IS its cache's step (`KVCache.update` never advances a non-zero
+        // layer index); a snapshot whose step disagrees is refused, and says why.
+        if (head) |t| {
+            const hm = &t.qwen4_mtp.?;
+            if (hm.cache.step != hm.seq_offset) {
+                log.warn("[hot-cache] mtp head step gap (cache.step={d}, history={d} rows) — head history not committed\n", .{ hm.cache.step, hm.seq_offset });
+                break :blk null;
+            }
+        }
+        break :blk .{
+            .cache = mc.kv() orelse break :blk null,
+            .base_pos = gen_ptr.mtp_position_base,
+            .head = if (head) |t| &t.qwen4_mtp.?.entry else null,
+            .head_pos_base = if (head) |t| t.qwen4_mtp.?.pos_base else 0,
+            .head_marks = if (head) |t| t.qwen4MtpMarks() else &.{},
+            .tail_hidden = if (mtp_tail.ctx != null) mtp_tail else null,
+        };
+    };
+    const finish_st = hc.commitWithMediaState(&slot.cache, total_tokens, slot.has_tools, slot.media, slot.cache_key, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, gen_ptr.takeRingTail()) catch |err| {
+        // Ownership of the checkpoints transferred to the cache regardless of
+        // the outcome — its error paths free them (#330 adjacent: freeing
+        // here too was a double free, with a different allocator).
+        log.warn("[hot-cache] commit failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    hc.tagSession(total_tokens, slot.session);
+    publishHotCacheResidency(sch);
+    // The decline paths already log their reason inside the cache; a silent
+    // `_ =` here is fine — this caller has no commit-shaped log to lie about.
+    _ = finish_st;
+}
+
+/// Logical committed length for a cancelled-prefill commit: the tokens
+/// actually forwarded into the KV when the chunk loop aborted, clamped to
+/// the prompt and gated on the floor below which an entry is LRU pollution
+/// rather than saved work. Pure so the policy is unit-testable without a slot.
+fn cancelledPrefillCommitLen(step: usize, prompt_len: usize) ?usize {
+    const len = @min(step, prompt_len);
+    if (len < prefix_cache_mod.MIN_CANCELLED_COMMIT_TOKENS) return null;
+    return len;
+}
+
+/// Commit the forwarded prefix of a prefill the client disconnected from
+/// (error.Cancelled out of `Generator.initWithOptions`; `legacy_gen` was
+/// never assigned). The partial KV in `slot.cache` is valid — every chunk
+/// that ran was a real forward — so the next request sharing this prefix
+/// skips exactly those chunks. The entry key is the forwarded prefix ONLY:
+/// `full_prompt` beyond `cache.step` was never forwarded and must not ride
+/// the key (a key longer than its KV is the alignment-error class).
+///
+/// Hybrids commit iff checkpoints were salvaged (`slot.cancelled_prefill`):
+/// `initWithOptions` hands its captured stride checkpoints to the slot on
+/// the abort, and they restore exactly like a normal finish's. KV-only
+/// hybrid entries still restore as a cold miss ("hybrid miss") while
+/// occupying an LRU slot, so a salvage-less hybrid prefill is declined —
+/// the cancel landed before the first stride boundary. decode-phase cancels
+/// keep their checkpoints in the live Generator and commit through the
+/// normal arm above.
+fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache) void {
+    const salvage = &slot.cancelled_prefill;
+    // Hybrid restore requires SSM checkpoints; a checkpoint-less hybrid
+    // entry restores as a cold miss ("hybrid miss") while occupying an LRU
+    // slot. Non-hybrids commit KV-only.
+    if (slot.ssm_entries != null and salvage.checkpoints.len == 0) {
+        log.debug("[hot-cache] cancelled prefill carried no stride checkpoints — a hybrid entry would restore as a miss; not committed\n", .{});
+        return;
+    }
+    // The sink's `forwarded` is the authoritative length — `cache.step`
+    // only advances when Generator init completes, so it reads 0 on every
+    // aborted prefill.
+    const len = cancelledPrefillCommitLen(salvage.forwarded, slot.full_prompt.len) orelse {
+        log.debug("[hot-cache] cancelled prefill forwarded < {d} tokens — below the commit floor; not committed\n", .{prefix_cache_mod.MIN_CANCELLED_COMMIT_TOKENS});
+        return;
+    };
+    const cps: ?[]transformer_mod.SSMCheckpoint = if (salvage.checkpoints.len > 0) salvage.checkpoints else null;
+    // Ownership of the checkpoints transfers to the cache unconditionally —
+    // its error paths free them (#330 adjacent) — so detach from the slot
+    // BEFORE the call or Slot.deinit frees them a second time.
+    slot.cancelled_prefill = .{};
+    const st = hc.commitWithMediaState(&slot.cache, slot.full_prompt[0..len], slot.has_tools, slot.media, slot.cache_key, cps, null, null, len, null) catch |err| {
+        log.warn("[hot-cache] cancelled-prefill commit failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    // Truthful outcome only: a budget decline must never print as a commit
+    // (live: "skipped oversized" + "committed N/M" were the SAME
+    // event and the cache looked healthy while a 122k session re-prefilled
+    // ~95k tokens per retry).
+    switch (st) {
+        .ok => |n| log.info("[hot-cache] committed {d}/{d} prompt tokens from a cancelled prefill\n", .{ n, slot.full_prompt.len }),
+        .disk_only => |n| log.info("[disk-cache] captured {d}/{d} prompt tokens from a cancelled prefill\n", .{ n, slot.full_prompt.len }),
+        .kept_resident => |n| log.info("[hot-cache] kept resident {d}-token entry; oversized candidate declined\n", .{n}),
+        .declined => {},
+    }
+}
+
+// ── tests ──
+
+test "DFlash cache payload is committed only when it spans the trunk prefix" {
+    try testing.expect(dflashContextCoversPrefix(128, 128));
+    try testing.expect(!dflashContextCoversPrefix(96, 128));
+}
+
+test "cancelled-prefill commit length: floor, clamp, and zero" {
+    // A cancelled prefill only pays its way into the LRU once the forwarded
+    // prefix is past the chat-template-prologue class (~dozens of tokens);
+    // below the floor the entry is pollution, not saved work.
+    try testing.expect(cancelledPrefillCommitLen(0, 1000) == null);
+    try testing.expect(cancelledPrefillCommitLen(1, 1000) == null);
+    try testing.expect(cancelledPrefillCommitLen(255, 1000) == null);
+    try testing.expectEqual(@as(?usize, 256), cancelledPrefillCommitLen(256, 1000));
+    try testing.expectEqual(@as(?usize, 300), cancelledPrefillCommitLen(300, 1000));
+    // cache.step can never exceed the prompt (restore clamps to matched and
+    // chunks stop at the tail); clamp defensively anyway so a bad step can
+    // never key tokens the KV does not hold.
+    try testing.expectEqual(@as(?usize, 1000), cancelledPrefillCommitLen(5000, 1000));
+    // A short prompt is not worth an entry at any step.
+    try testing.expect(cancelledPrefillCommitLen(50, 50) == null);
+}
+
+test "prefix-cache commit declines a pad-only generation, never a zero-token one" {
+    // Bar: a zero-token answer still commits; only an all-pad generation is declined.
+    try testing.expect(!commitDeclinesPadOnly(0, true));
+    try testing.expect(!commitDeclinesPadOnly(0, false));
+    try testing.expect(commitDeclinesPadOnly(3, true));
+    try testing.expect(!commitDeclinesPadOnly(3, false));
+}
+
+test "heldTokens: prompt, forwarded tokens, the forwarded stop pair, then the spare" {
+    const got = try heldTokens(testing.allocator, &.{ 1, 2 }, &.{ 3, 4, 5 }, &.{ 9, 8 }, 1);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 9, 8, 0 }, got);
+    const bare = try heldTokens(testing.allocator, &.{7}, &.{}, &.{}, 0);
+    defer testing.allocator.free(bare);
+    try testing.expectEqualSlices(u32, &.{7}, bare);
+}
+
+test "decode-end checkpoint: taken only where the live state is the committed prefix" {
+    // Bar: a turn that generated past its prompt-end snapshot gets one at its committed end, nothing else does.
+    try testing.expect(decodeEndCheckpointWanted(1000, 1200, 1200, 970));
+    try testing.expect(decodeEndCheckpointWanted(1000, 1200, 1200, null));
+    try testing.expect(!decodeEndCheckpointWanted(1000, 1000, 1000, 970));
+    try testing.expect(!decodeEndCheckpointWanted(1000, 1200, 1201, 970));
+    try testing.expect(!decodeEndCheckpointWanted(1000, 1200, 1199, 970));
+    try testing.expect(!decodeEndCheckpointWanted(1000, 1200, 1200, 1200));
+}
+
+test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpark stop, and length turns" {
+    const DecodeEndFake = struct {
+        const Self = @This();
+        const Snap = struct {
+            owner: *Self,
+            ids: []u32,
+            whole: bool = true,
+        };
+        allocator: std.mem.Allocator,
+        state_len: usize = 0,
+        last_ids: ?[]u32 = null,
+
+        fn get(m: *anyopaque) *Self {
+            return @ptrCast(@alignCast(m));
+        }
+        fn snapOf(h: plugin_abi.Handle) *Snap {
+            return @ptrCast(@alignCast(h.?));
+        }
+        fn on(_: *anyopaque) callconv(.c) bool {
+            return true;
+        }
+        fn bytes(_: *anyopaque, h: plugin_abi.Handle) callconv(.c) u64 {
+            return @as(u64, snapOf(h).ids.len) * 8;
+        }
+        fn describe(_: *anyopaque, h: plugin_abi.Handle, out: *plugin_abi.AuxSnapshotInfo) callconv(.c) plugin_abi.Verdict {
+            const s = snapOf(h);
+            out.* = .{ .n = s.ids.len, .ids = .of(s.ids), .prefix_key = 0x1234 };
+            return .ok;
+        }
+        fn prefixKey(_: *anyopaque, ids: plugin_abi.Span(u32), _: plugin_abi.Array, out: *u64) callconv(.c) plugin_abi.Verdict {
+            _ = ids;
+            out.* = 0x1234;
+            return .ok;
+        }
+        fn beginPrompt(m: *anyopaque, _: u32, prompt: plugin_abi.Span(u32), _: plugin_abi.Array, restored_at: u64, _: bool) callconv(.c) plugin_abi.Verdict {
+            const f = get(m);
+            if (restored_at != f.state_len or restored_at >= prompt.len) return plugin_abi.Verdict.refuse(.failed, "pos mismatch");
+            if (f.last_ids) |old| f.allocator.free(old);
+            f.last_ids = f.allocator.dupe(u32, prompt.slice()[0..restored_at]) catch return plugin_abi.Verdict.refuse(.failed, "oom");
+            return .ok;
+        }
+        fn snapshot(m: *anyopaque, _: u32, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
+            const f = get(m);
+            const s = f.allocator.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
+            s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, f.last_ids.?) catch return plugin_abi.Verdict.refuse(.failed, "oom"), .whole = true };
+            out.* = s;
+            return .ok;
+        }
+        fn slice(m: *anyopaque, h: plugin_abi.Handle, len: u64, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
+            const f = get(m);
+            const src = snapOf(h);
+            const n = @min(src.ids.len, @as(usize, @intCast(len)));
+            if (n == 0) return plugin_abi.Verdict.refuse(.unsupported, "empty");
+            const s = f.allocator.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
+            s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, src.ids[0..n]) catch return plugin_abi.Verdict.refuse(.failed, "oom"), .whole = false };
+            out.* = s;
+            return .ok;
+        }
+        fn free(_: *anyopaque, h: plugin_abi.Handle) callconv(.c) void {
+            const s = snapOf(h);
+            const a = s.owner.allocator;
+            a.free(s.ids);
+            a.destroy(s);
+        }
+        fn restoreAt(_: *anyopaque, _: u32, _: plugin_abi.Handle, _: u64) callconv(.c) plugin_abi.Verdict {
+            return .ok;
+        }
+        fn exportArrays(_: *anyopaque, h: plugin_abi.Handle, out: *plugin_abi.AuxExport) callconv(.c) plugin_abi.Verdict {
+            if (!snapOf(h).whole) return plugin_abi.Verdict.refuse(.failed, "Dsv41SnapshotSliced");
+            out.tensor_len = 0;
+            out.names_len = 0;
+            out.header_len = 0;
+            return .ok;
+        }
+        const hooks: plugin_abi.AuxHooks = .{
+            .reserve = undefined,
+            .commit = undefined,
+            .snapshot = &snapshot,
+            .restore_at = &restoreAt,
+            .slice = &slice,
+            .handoff = undefined,
+            .free = &free,
+            .bytes = &bytes,
+            .enabled = &on,
+            .describe = &describe,
+            .prefix_key = &prefixKey,
+            .begin_prompt = &beginPrompt,
+            .import_plan = undefined,
+            .export_arrays = &exportArrays,
+            .import_arrays = undefined,
+        };
+        const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
+        const weights: plugin_abi.WeightHooks = .{};
+        const table: plugin_abi.ModelTable = .{
+            .name = .of("decode_end_fake"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .weights = &weights,
+        };
+    };
+
+    var prompt = [_]u32{ 1, 2, 3, 4 };
+    const eos = [_]u32{99};
+    const next_turn = [_]u32{ 1, 2, 3, 4, 10, 11, 99, 77, 78 };
+
+    var fake: DecodeEndFake = .{ .allocator = testing.allocator };
+    defer if (fake.last_ids) |old| testing.allocator.free(old);
+    var bound: plugin_driver.Bound = .{ .table = &DecodeEndFake.table, .model = &fake };
+    var xfm: transformer_mod.Transformer = undefined;
+    xfm.plugin = &bound;
+    const binding = prefix_cache_mod.ModuleBinding.init(&xfm).?;
+
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    var slot: Slot = undefined;
+    slot.full_prompt = &prompt;
+    slot.vision_embeddings = null;
+    slot.media = &.{};
+    slot.has_tools = false;
+    slot.cache.config = .dense;
+    slot.cache_key = 1;
+    slot.session = 1;
+
+    // 1. Phase 2 / drain [stop]: forwarded {EOS=99} (len=1) -> whole snapshot at prompt + reply + EOS.
+    {
+        var hc = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
+        defer hc.deinit();
+        fake.state_len = 7; // prompt(4) + reply(2) + EOS(1)
+        var gen: Generator = undefined;
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11 });
+        gen.unforwarded_tail = 0;
+        gen.forwarded_stop = .{ 99, 0 };
+        gen.forwarded_stop_len = 1;
+        gen.eos_token_ids = &eos;
+        gen.ctx.plugin_slot = 1;
+
+        commitModuleDecodeEnd(&sch, &slot, &gen, binding, &hc, 1);
+        const hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 7), hit.n);
+        const tail_snap = hc.entries.items[0].module.?.snapshot.?;
+        var exp: plugin_abi.AuxExport = .{};
+        try testing.expect(plugin_driver.auxExportArrays(binding.xfm, tail_snap, &exp).isOk());
+    }
+
+    // 2. [length] (max_tokens): no EOS, no stop -> whole snapshot at prompt + reply.
+    {
+        var hc = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
+        defer hc.deinit();
+        fake.state_len = 6; // prompt(4) + reply(2)
+        var gen: Generator = undefined;
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11 });
+        gen.unforwarded_tail = 0;
+        gen.forwarded_stop_len = 0;
+        gen.eos_token_ids = &eos;
+        gen.ctx.plugin_slot = 1;
+
+        commitModuleDecodeEnd(&sch, &slot, &gen, binding, &hc, 1);
+        const hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 6), hit.n);
+        const tail_snap = hc.entries.items[0].module.?.snapshot.?;
+        var exp: plugin_abi.AuxExport = .{};
+        try testing.expect(plugin_driver.auxExportArrays(binding.xfm, tail_snap, &exp).isOk());
+    }
+
+    // 3. Phase 1 pipelined [stop]: forwarded {EOS=99, lookahead=88} (len=2) -> whole snapshot at 8 tokens, exportable.
+    {
+        var hc = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
+        defer hc.deinit();
+        fake.state_len = 8; // prompt(4) + reply(2) + EOS(1) + lookahead(1)
+        var gen: Generator = undefined;
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11 });
+        gen.unforwarded_tail = 0;
+        gen.forwarded_stop = .{ 99, 88 };
+        gen.forwarded_stop_len = 2;
+        gen.eos_token_ids = &eos;
+        gen.ctx.plugin_slot = 1;
+
+        commitModuleDecodeEnd(&sch, &slot, &gen, binding, &hc, 1);
+        const entry = &hc.entries.items[0];
+        try testing.expectEqual(@as(usize, 8), entry.tokens.len);
+        const tail_snap = entry.module.?.snapshot.?;
+        var exp: plugin_abi.AuxExport = .{};
+        try testing.expect(plugin_driver.auxExportArrays(binding.xfm, tail_snap, &exp).isOk());
+    }
+}
