@@ -369,6 +369,8 @@ test "kernel contract gdn_wy_nax: passes device gates, catches control, and matc
     try std.testing.expectEqual(@as(usize, 0), tally.problems());
 
     // Byte-for-byte wrapper drift guard against wy.gdnWyNax.
+    const wy_ov = @import("../../../env.zig").override(.MLX_SERVE_GDN_WY_NAX, "1");
+    defer wy_ov.restore();
     var fx = WyFixture.init(a, &scan_launch, .scan_y);
     defer fx.deinit();
     for (served_shapes) |shape| {

@@ -66,7 +66,7 @@ pub fn gdnWyNaxEligible(
 
 pub fn gdnWyNaxEnabled() bool {
     if (!naxAvailable()) return false;
-    return env.notOff(.MLX_SERVE_GDN_WY_NAX);
+    return env.on(.MLX_SERVE_GDN_WY_NAX);
 }
 
 fn getPrepKernel() !mlx.mlx_fast_metal_kernel {
@@ -213,11 +213,24 @@ test "gdnWyNaxEligible gates on NAX and geometry" {
     try testing.expect(!gdnWyNaxEligible(8192, 1, 16, 48, 128, 128, .bfloat16, .float32, .bfloat16, true));
     try testing.expect(gdnWyNaxEligible(1024, 1, 16, 32, 128, 128, .bfloat16, .float32, .bfloat16, true));
     try testing.expect(gdnWyNaxEligible(8192, 1, 16, 32, 128, 128, .bfloat16, .float32, .bfloat16, true));
+    // Default-off opt-in lever: disabled when unset, enabled when MLX_SERVE_GDN_WY_NAX=1 on NAX.
+    {
+        const off_ov = env.override(.MLX_SERVE_GDN_WY_NAX, null);
+        defer off_ov.restore();
+        try testing.expect(!gdnWyNaxEnabled());
+    }
+    {
+        const on_ov = env.override(.MLX_SERVE_GDN_WY_NAX, "1");
+        defer on_ov.restore();
+        try testing.expectEqual(naxAvailable(), gdnWyNaxEnabled());
+    }
 }
 
 test "gdnWyNax matches gdn_pipelined across aligned, odd-tail, and non-zero state inputs" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!naxAvailable()) return error.SkipZigTest;
+    const wy_ov = env.override(.MLX_SERVE_GDN_WY_NAX, "1");
+    defer wy_ov.restore();
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x6D4_0123);
     const rnd = prng.random();
