@@ -20,6 +20,7 @@ const h3_split = @import("../../../plugins/minimax_h3/cluster.zig");
 const wire = @import("../../../sdk/util/wire.zig");
 const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
+const ablation_req = @import("../../../sdk/request/ablation.zig");
 const abi = @import("../../../abi/plugin.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
 const plugin_config = @import("../plugin/config.zig");
@@ -558,7 +559,7 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 6;
+const VERSION: i32 = 10;
 pub const Msg = wire.Msg;
 const OP_FORWARD: i32 = 1;
 pub const OP_STOP = wire.OP_STOP;
@@ -580,6 +581,9 @@ const OP_DSV41_TP_LOAD: i32 = 13;
 const OP_DSV41_TP_DRAFT: i32 = 14;
 /// Never sent: what a worker's `recvMsg` returns for a `Bell.pipe_byte` (`dsv41.tpWorkerPipe`).
 const OP_DSV41_TP_PIPE: i32 = 15;
+/// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`), its write and read tables after the header;
+/// rows -1 = none.
+const OP_DSV41_TP_ARM: i32 = 16;
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
 const OP_PLUGIN_TP: i32 = 17;
 pub const OP_RELEASE = wire.OP_RELEASE;
@@ -1601,6 +1605,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             dsv41_mod.clusterHooks().tp_batch = &dsv41TpBatch;
             dsv41_mod.clusterHooks().tp_draft = &dsv41TpDraft;
             dsv41_mod.clusterHooks().tp_free = &dsv41TpFree;
+            dsv41_mod.clusterHooks().tp_arm = &dsv41TpArm;
             dsv41_mod.clusterHooks().tp_snap = &dsv41TpSnap;
             dsv41_mod.clusterHooks().tp_load = &dsv41TpLoad;
             return;
@@ -1757,6 +1762,41 @@ fn dsv41TpFree(gen: u64) void {
     sendAll(&self.link, .{ OP_DSV41_TP_FREE, @intCast(gen & 0x7fffffff), @intCast(gen >> 31), 0, 0, 0, 0, 0 });
 }
 
+/// Host: the state `gen` runs under `w`'s ablation (null: none); every worker arms its copy before the state's next step.
+fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
+    const self = peer() orelse return error.DistWorkerNotJoined;
+    if (!self.ready) try self.awaitReady();
+    for (1..self.link.size) |k| {
+        try sendMsg(&self.link, tpArmHeader(gen, w), @intCast(k));
+        const x = w orelse continue;
+        try sendNow(&self.link, x.r, @intCast(k));
+        try sendNow(&self.link, x.q, @intCast(k));
+    }
+}
+
+/// The `OP_DSV41_TP_ARM` header for state `gen` under `w` (null: rows -1, none).
+fn tpArmHeader(gen: u64, w: ?*const dsv41_mod.AblationWire) Msg {
+    const lo: i32 = @intCast(gen & 0x7fffffff);
+    const hi: i32 = @intCast(gen >> 31);
+    const x = w orelse return .{ OP_DSV41_TP_ARM, lo, hi, -1, 0, 0, 0, 0 };
+    const key_lo: u32 = @truncate(x.key);
+    const key_hi: u32 = @truncate(x.key >> 32);
+    return .{ OP_DSV41_TP_ARM, lo, hi, @intCast(x.rows), x.sites, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi) };
+}
+
+/// A received `tpArmHeader`'s scalars (its tables follow; null: none). A value rank 0 cannot send (rows past a
+/// profile's `max_rows`, sites past a byte, a strength outside [0, `max_strength`]) is refused before it sizes a receive.
+fn tpArmScalars(m: Msg) !?dsv41_mod.AblationWire {
+    if (m[3] == -1) return null;
+    const rows = std.math.cast(u32, m[3]) orelse return error.DistBadMessage;
+    const sites = std.math.cast(u8, m[4]) orelse return error.DistBadMessage;
+    const strength: f32 = @bitCast(m[5]);
+    if (rows > ablation_req.max_rows or !(strength >= 0 and strength <= ablation_req.max_strength)) return error.DistBadMessage;
+    const key_lo: u32 = @bitCast(m[6]);
+    const key_hi: u32 = @bitCast(m[7]);
+    return .{ .rows = rows, .sites = sites, .strength = strength, .key = @as(u64, key_hi) << 32 | key_lo, .r = .{ .ctx = null }, .q = .{ .ctx = null } };
+}
+
 /// A control message with no payload to every worker. Best effort, like the pair's: a worker it misses has left,
 /// and the bell's watcher ends the group.
 fn sendAll(link: *const Link, m: Msg) void {
@@ -1828,6 +1868,16 @@ test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its nex
     try std.testing.expect(!exitWaitsForRecv(3, .pipeline));
 }
 
+test "dist: a worker's hello joins only at this build's protocol version" {
+    const h: Hello = .{ .avail_mib = 1024, .total_mib = 2048, .name_len = 5 };
+    try std.testing.expectEqual(@as(i32, 2048), (try Hello.parse(h.msg())).total_mib);
+    for ([_]i32{ VERSION - 1, VERSION + 1 }) |v| {
+        var m = h.msg();
+        m[1] = v;
+        try std.testing.expectError(error.DistProtocolMismatch, Hello.parse(m));
+    }
+}
+
 test "tensor step header: one id and the state's gen ride in it" {
     const m = tpHeader(&.{129279}, (1 << 33) + 5, 4, (1 << 40) + 3);
     try std.testing.expectEqual(@as(i32, 129279), m[5]);
@@ -1835,6 +1885,27 @@ test "tensor step header: one id and the state's gen ride in it" {
     try std.testing.expectEqual(@as(u64, (1 << 33) + 5), joined(m[2], m[3]));
     try std.testing.expectEqual(@as(u64, (1 << 40) + 3), joined(m[6], m[7]));
     try std.testing.expectEqual(@as(i32, 0), tpHeader(&.{ 1, 2 }, 0, 0, 1)[5]);
+}
+
+test "tensor arm header: what rank 0 sends reads back; rows, sites or a strength it cannot send are refused" {
+    const none: mlx.mlx_array = .{ .ctx = null };
+    const w: dsv41_mod.AblationWire = .{ .rows = ablation_req.max_rows, .sites = 255, .key = (1 << 40) + 3, .strength = ablation_req.max_strength, .r = none, .q = none };
+    const m = tpArmHeader((1 << 33) + 5, &w);
+    try std.testing.expectEqual(@as(u64, (1 << 33) + 5), joined(m[1], m[2]));
+    const got = (try tpArmScalars(m)) orelse return error.TestExpectedArm;
+    try std.testing.expectEqual(w.rows, got.rows);
+    try std.testing.expectEqual(w.sites, got.sites);
+    try std.testing.expectEqual(w.key, got.key);
+    try std.testing.expectEqual(w.strength, got.strength);
+    try std.testing.expect(try tpArmScalars(tpArmHeader(7, null)) == null);
+    const too_many: i32 = @intCast(ablation_req.max_rows + 1);
+    const nan: i32 = @bitCast(std.math.nan(f32));
+    const over: i32 = @bitCast(ablation_req.max_strength * 2);
+    for ([_][2]i32{ .{ 3, too_many }, .{ 3, std.math.maxInt(i32) }, .{ 3, -2 }, .{ 4, 256 }, .{ 4, -1 }, .{ 5, nan }, .{ 5, over } }) |bad| {
+        var b = m;
+        b[@intCast(bad[0])] = bad[1];
+        try std.testing.expectError(error.DistBadMessage, tpArmScalars(b));
+    }
 }
 
 test "dist N-rank: rank 0 pipes a decode step only on the state the workers last stepped, where they left it" {
@@ -2029,6 +2100,19 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 try dsv41_mod.tpWorkerDraft(m, allocator, &parked, gens[0..n], p0s[0..n], t1s[0..n]);
             },
             OP_DSV41_TP_FREE => dsv41_mod.tpWorkerFree(m, &parked, joined(msg[1], msg[2])),
+            OP_DSV41_TP_ARM => {
+                const gen = joined(msg[1], msg[2]);
+                var arm = try tpArmScalars(msg) orelse {
+                    try dsv41_mod.tpWorkerArm(m, gen, null);
+                    continue;
+                };
+                const shape = [_]c_int{ @intCast(@max(arm.rows, 1)), @intCast(m.cfg.hidden_size) };
+                arm.r = try queuedRecv(link, &shape, .float32, 0);
+                defer _ = mlx.mlx_array_free(arm.r);
+                arm.q = try queuedRecv(link, &shape, .float32, 0);
+                defer _ = mlx.mlx_array_free(arm.q);
+                try dsv41_mod.tpWorkerArm(m, gen, &arm);
+            },
             OP_DSV41_TP_SNAP => {
                 const op = std.enums.fromInt(dsv41_mod.SnapOp, msg[1]) orelse return error.DistBadMessage;
                 try dsv41_mod.tpWorkerSnap(m, allocator, &parked, &snaps, op, joined(msg[2], msg[3]), joined(msg[4], msg[5]));

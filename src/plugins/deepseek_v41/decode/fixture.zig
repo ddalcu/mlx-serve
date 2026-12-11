@@ -8,6 +8,7 @@ const resident = @import("../../../sdk/weights/resident.zig");
 const sdk_fixture = @import("../../../sdk/testing/fixture.zig");
 const config = @import("../config.zig");
 const dsv41 = @import("../deepseek_v41.zig");
+const abl = @import("../ablation.zig");
 const decode = @import("decode.zig");
 const device = @import("../../../mlx/device.zig");
 const Shard = @import("../../../sdk/weights/shard.zig").Shard;
@@ -462,7 +463,7 @@ test "dsv41 tensor parallel: two ranks on half the heads and experts, summing ea
         defer in.deinit();
         const want = try streamOf(gpa, whole, in);
         defer gpa.free(want);
-        const got = try tpStream(gpa, base, in, 2);
+        const got = try tpStream(gpa, base, in, 2, null);
         defer gpa.free(got);
         var peak: f32 = 0;
         for (want) |v| peak = @max(peak, @abs(v));
@@ -490,12 +491,99 @@ test "dist N-rank: four ranks on a quarter of the heads and experts, summing eac
         defer in.deinit();
         const want = try streamOf(gpa, whole, in);
         defer gpa.free(want);
-        const got = try tpStream(gpa, base, in, 4);
+        const got = try tpStream(gpa, base, in, 4, null);
         defer gpa.free(got);
         var peak: f32 = 0;
         for (want) |v| peak = @max(peak, @abs(v));
         try std.testing.expect(peak > 0);
         for (want, got) |u, v| try std.testing.expect(@abs(u - v) <= tol * peak);
+    }
+}
+
+test "dsv41 tensor parallel: two ranks under an ablation give the whole ablated model's stream, ablated where it parts from the plain one" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const base: Opts = .{ .lo = 20, .hi = 22, .experts = 8, .ctx = 0, .act = .float32, .experts_fp4 = true };
+    const whole = try Fixture.init(gpa, base);
+    defer whole.deinit();
+    defer disarmPass(whole.m);
+    const hidden = whole.m.cfg.hidden_size;
+    const col = 3;
+    const dir = try oneHot(gpa, hidden, col);
+    defer _ = mlx.mlx_array_free(dir);
+    const tol: f32 = if (device.naxAvailable()) 1e-2 else 1e-3;
+    for ([_]usize{ 1, 6, dsv41.region_rows + 9, 2 * dsv41.SPAN + 8 }) |rows| {
+        const in = try Input.of(whole, rows);
+        defer in.deinit();
+        const plain = try streamOf(gpa, whole, in);
+        defer gpa.free(plain);
+        try armPass(whole.m, ablationSpec(dir));
+        const want = try streamOf(gpa, whole, in);
+        defer gpa.free(want);
+        disarmPass(whole.m);
+        const got = try tpStream(gpa, base, in, 2, ablationSpec(dir));
+        defer gpa.free(got);
+        var peak: f32 = 0;
+        for (want) |v| peak = @max(peak, @abs(v));
+        for (want, got) |u, v| try std.testing.expect(@abs(u - v) <= tol * peak);
+        // Column `col` is where the ablation acts: a write a split path left unablated lands there.
+        var moved: f32 = 0;
+        var off: f32 = 0;
+        var i: usize = col;
+        while (i < want.len) : (i += hidden) {
+            moved = @max(moved, @abs(plain[i] - want[i]));
+            off = @max(off, @abs(got[i] - want[i]));
+        }
+        try std.testing.expect(moved > 0);
+        try std.testing.expect(off <= moved / 8);
+    }
+}
+
+test "dsv41 tensor parallel: on the fused decode kernels a layered profile empties the column only at the writes its sites name, alone and on two ranks" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const base: Opts = .{ .lo = 20, .hi = 22, .experts = 8, .ctx = 0, .experts_fp4 = true, .fused = true };
+    const whole = try Fixture.init(gpa, base);
+    defer whole.deinit();
+    defer disarmPass(whole.m);
+    // A step ablates in `blockTail` only where the fused kernels take its layers.
+    for (base.lo..base.hi) |li| if (decode.in_proj.planRows(whole.m, whole.layer(li), 1) == null) return error.SkipZigTest;
+    const hidden = whole.m.cfg.hidden_size;
+    const col = 3;
+    // Layers 20 and 21 read and write the unit vector along `col` (rows 21 and 22); the rows before them are zero.
+    const rows: u32 = base.hi + 1;
+    const host = try gpa.alloc(f32, rows * hidden);
+    defer gpa.free(host);
+    @memset(host, 0);
+    for (base.lo..base.hi) |li| host[(li + 1) * hidden + col] = 1;
+    const table = mlx.mlx_array_new_data(host.ptr, &[_]c_int{ 1, @intCast(rows), @intCast(hidden) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(table);
+    const attn = @intFromEnum(abl.Site.attn);
+    const ffn = @intFromEnum(abl.Site.ffn);
+    for ([_]usize{ 1, decode.max_rows }) |n| {
+        const raw = try Input.of(whole, n);
+        defer raw.deinit();
+        // The stream enters without the column, so it leaves without it only when every write loses it.
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const keep = try sc.astype(try sc.sub(try sc.f(1), try sc.keep(try oneHot(gpa, hidden, col))), .bfloat16);
+        const in: Input = .{ .x = sc.out(try sc.mul(raw.x, keep)), .pre = raw.pre };
+        defer _ = mlx.mlx_array_free(in.x);
+        for ([_]u8{ attn | ffn, ffn, attn }) |sites| {
+            const spec: abl.Spec = .{ .directions = .{ .ctx = table.ctx }, .strength = 1, .key = 0x1a1e, .deep = true, .rows = rows, .reads = .{ .ctx = table.ctx }, .sites = sites };
+            try armPass(whole.m, spec);
+            const one = try streamOf(gpa, whole, in);
+            defer gpa.free(one);
+            disarmPass(whole.m);
+            const two = try tpStream(gpa, base, in, 2, spec);
+            defer gpa.free(two);
+            for ([_][]const f32{ one, two }) |out| {
+                var peak: f32 = 0;
+                var i: usize = col;
+                while (i < out.len) : (i += hidden) peak = @max(peak, @abs(out[i]));
+                try std.testing.expectEqual(sites == attn | ffn, peak == 0);
+            }
+        }
     }
 }
 
@@ -523,11 +611,11 @@ test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no fur
             defer gpa.free(c);
             o = base;
             o.fused = true;
-            const g = try tpStream(gpa, o, in, 2);
+            const g = try tpStream(gpa, o, in, 2, null);
             defer gpa.free(g);
             if (seed == 1) {
                 // The kernels ran: the ranks on the chain alone land elsewhere.
-                const g_chain = try tpStream(gpa, base, in, 2);
+                const g_chain = try tpStream(gpa, base, in, 2, null);
                 defer gpa.free(g_chain);
                 try std.testing.expect(!std.mem.eql(f32, g, g_chain));
             }
@@ -819,6 +907,30 @@ const Input = struct {
     }
 };
 
+/// A one-hot `[1, hidden]` f32 direction at column `col`: an ablation table's one row (caller frees).
+fn oneHot(gpa: std.mem.Allocator, hidden: usize, col: usize) !A {
+    const v = try gpa.alloc(f32, hidden);
+    defer gpa.free(v);
+    @memset(v, 0);
+    v[col] = 1;
+    const shape = [_]c_int{ 1, @intCast(hidden) };
+    return mlx.mlx_array_new_data(v.ptr, &shape, shape.len, .float32);
+}
+
+fn ablationSpec(dir: A) abl.Spec {
+    return .{ .directions = .{ .ctx = dir.ctx }, .strength = 1, .key = 0x5eed };
+}
+
+/// `m`'s passes under `spec`'s ablation (`Dsv41Model.ablation`), until `disarmPass`.
+fn armPass(m: *dsv41.Dsv41Model, spec: abl.Spec) !void {
+    m.ablation = try abl.armed(spec, m.cfg.hidden_size, mlx.gpuStream());
+}
+
+fn disarmPass(m: *dsv41.Dsv41Model) void {
+    if (m.ablation) |ab| ab.deinit();
+    m.ablation = null;
+}
+
 /// `fx`'s stream after its layers over `in`, from position 0 (caller frees).
 fn streamOf(gpa: std.mem.Allocator, fx: *Fixture, in: Input) ![]f32 {
     const out = try in.step(gpa, fx.m);
@@ -829,16 +941,18 @@ fn streamOf(gpa: std.mem.Allocator, fx: *Fixture, in: Input) ![]f32 {
 }
 
 /// The stream `n` tensor ranks built from `base` reach over `in`, each on its 1/n of the heads and experts (caller
-/// frees), their sums met by `Group`'s fixed point.
-fn tpStream(gpa: std.mem.Allocator, base: Opts, in: Input, n: usize) ![]f32 {
+/// frees), their sums met by `Group`'s fixed point; every rank's pass under `spec`'s ablation when there is one.
+fn tpStream(gpa: std.mem.Allocator, base: Opts, in: Input, n: usize, spec: ?abl.Spec) ![]f32 {
     var ranks: [Group.max]*Fixture = undefined;
     var made: usize = 0;
     defer for (ranks[0..made]) |r| r.deinit();
+    defer for (ranks[0..made]) |r| disarmPass(r.m);
     for (ranks[0..n], 0..) |*r, i| {
         var o = base;
         o.tp = .{ .rank = @intCast(i), .size = @intCast(n) };
         r.* = try Fixture.init(gpa, o);
         made += 1;
+        if (spec) |a| try armPass(r.*.m, a);
     }
     Group.join(n);
     defer Group.leave();
@@ -1046,7 +1160,8 @@ pub const Group = struct {
 /// they last stepped as distributed.zig keeps it (`TpLive`).
 const Ops = struct {
     const Step = struct { ids: []u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64 };
-    const Op = union(enum) { step: Step, pipe };
+    const Arm = struct { gen: u64, wire: ?abl.Wire };
+    const Op = union(enum) { step: Step, pipe, arm: Arm };
     var list: std.ArrayList(Op) = .empty;
     var live: ?struct { gen: u64, n: usize } = null;
 
@@ -1066,6 +1181,25 @@ const Ops = struct {
         return true;
     }
 
+    /// Its own handles on the wire's tables (`tpArm` frees its own); any message but a step clears the pipe, as `sendMsg` does.
+    fn arm(gen: u64, w: ?*const abl.Wire) anyerror!void {
+        var own: ?abl.Wire = null;
+        if (w) |x| {
+            var r = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&r, x.r));
+            var q = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&q, x.q));
+            own = x.*;
+            own.?.r = r;
+            own.?.q = q;
+        }
+        errdefer if (own) |o| {
+            for ([_]mlx.mlx_array{ o.r, o.q }) |a| _ = mlx.mlx_array_free(a);
+        };
+        try list.append(std.testing.allocator, .{ .arm = .{ .gen = gen, .wire = own } });
+        live = null;
+    }
+
     fn count(tag: std.meta.Tag(Op)) usize {
         var c: usize = 0;
         for (list.items) |op| c += @intFromBool(op == tag);
@@ -1073,7 +1207,13 @@ const Ops = struct {
     }
 
     fn reset() void {
-        for (list.items) |op| if (op == .step) std.testing.allocator.free(op.step.ids);
+        for (list.items) |op| switch (op) {
+            .step => |st| std.testing.allocator.free(st.ids),
+            .arm => |a| if (a.wire) |w| {
+                for ([_]mlx.mlx_array{ w.r, w.q }) |x| _ = mlx.mlx_array_free(x);
+            },
+            .pipe => {},
+        };
         list.clearRetainingCapacity();
         live = null;
     }
@@ -1106,9 +1246,10 @@ fn asyncEval(xs: []const A) !void {
 /// Rank 0 as the engine's pipelined greedy decode drives it (`generate/step.zig` `next`): each step's forward is built
 /// on the still-lazy argmax of the last logits before the token before it is read, so a stop (`eos`, the last of `max`
 /// tokens) leaves the forwards already built. `snap_after`: a snapshot armed that many tokens past the prompt.
-fn leadDecode(m: *dsv41.Dsv41Model, prompt: []const u32, max: usize, eos: ?u32, snap_after: ?usize, out: *std.ArrayList(u32)) !void {
+fn leadDecode(m: *dsv41.Dsv41Model, prompt: []const u32, max: usize, eos: ?u32, snap_after: ?usize, dir: ?A, out: *std.ArrayList(u32)) !void {
     const gpa = std.testing.allocator;
     try dsv41.reset(m, gpa);
+    if (dir) |d| try abl.stateArm(&m.dec_state.?, ablationSpec(d), m.cfg.hidden_size, m.s);
     m.dec_state.?.snap_at = if (snap_after) |k| prompt.len + k else null;
     const first = try dsv41.extendResumable(m, gpa, prompt, null);
     defer _ = mlx.mlx_array_free(first);
@@ -1153,6 +1294,7 @@ fn followDecode(m: *dsv41.Dsv41Model) !void {
     for (Ops.list.items) |op| switch (op) {
         .step => |s| try dsv41.tpWorkerStep(m, gpa, &parked, s.gen, s.ids, s.p0, s.snap, @as(dsv41.Want, if (s.all) .all else .last), s.verify, null),
         .pipe => try dsv41.tpWorkerPipe(m, gpa),
+        .arm => |a| try dsv41.tpWorkerArm(m, a.gen, if (a.wire) |*w| w else null),
     };
 }
 
@@ -1160,9 +1302,10 @@ const Decoded = struct {
     tokens: []u32,
     /// Where every rank's state ends.
     n: usize,
-    /// Rank 0's steps with their header, and those it piped.
+    /// Rank 0's steps with their header, those it piped, and its ablation arms.
     steps: usize,
     pipes: usize,
+    arms: usize,
     /// Rank 0's caches at the end.
     caches: [][]f32,
 
@@ -1172,16 +1315,19 @@ const Decoded = struct {
     }
 };
 
-/// `ranks` (rank 0 first) decoding `prompt` as one tensor group, rank 0 piping its steps when `pipes` lets it; every
-/// rank meets every collective in the same order and shape, and ends where rank 0 does with its caches.
-fn decodeGroup(ranks: []const *Fixture, prompt: []const u32, max: usize, eos: ?u32, snap_after: ?usize, pipes: bool) !Decoded {
+/// `ranks` (rank 0 first) decoding `prompt` as one tensor group, rank 0 piping its steps when `pipes` lets it, its state
+/// under `dir`'s ablation when there is one; every rank meets every collective in the same order and shape, and ends
+/// where rank 0 does with its caches.
+fn decodeGroup(ranks: []const *Fixture, prompt: []const u32, max: usize, eos: ?u32, snap_after: ?usize, pipes: bool, dir: ?A) !Decoded {
     const gpa = std.testing.allocator;
     dsv41.clusterHooks().tp_step = &Ops.step;
     dsv41.clusterHooks().tp_pipe = if (pipes) &Ops.pipe else null;
+    dsv41.clusterHooks().tp_arm = &Ops.arm;
     Group.join(ranks.len);
     defer {
         dsv41.clusterHooks().tp_step = null;
         dsv41.clusterHooks().tp_pipe = null;
+        dsv41.clusterHooks().tp_arm = null;
         Group.leave();
         Ops.deinit();
     }
@@ -1195,7 +1341,7 @@ fn decodeGroup(ranks: []const *Fixture, prompt: []const u32, max: usize, eos: ?u
             if (i == 0) {
                 Ops.reset();
                 tokens.clearRetainingCapacity();
-                try leadDecode(r.m, prompt, max, eos, snap_after, &tokens);
+                try leadDecode(r.m, prompt, max, eos, snap_after, dir, &tokens);
             } else try followDecode(r.m);
         }
         if (pass > 0 and try Group.settled()) break;
@@ -1208,7 +1354,7 @@ fn decodeGroup(ranks: []const *Fixture, prompt: []const u32, max: usize, eos: ?u
     }
     const caches = try cachesOf(gpa, lead);
     errdefer freeF32s(gpa, caches);
-    return .{ .tokens = try gpa.dupe(u32, tokens.items), .n = lead.dec_state.?.n, .steps = Ops.count(.step), .pipes = Ops.count(.pipe), .caches = caches };
+    return .{ .tokens = try gpa.dupe(u32, tokens.items), .n = lead.dec_state.?.n, .steps = Ops.count(.step), .pipes = Ops.count(.pipe), .arms = Ops.count(.arm), .caches = caches };
 }
 
 test "dist N-rank: four ranks decode with the token on the GPU as with its id in a header each step, bit for bit, and end where rank 0 stops" {
@@ -1223,12 +1369,12 @@ test "dist N-rank: four ranks decode with the token on the GPU as with its id in
     }
     const prompt = [_]u32{ 11, 400, 7, 901, 55 };
     const max = 6;
-    const ref = try decodeGroup(&ranks, &prompt, max, null, null, false);
+    const ref = try decodeGroup(&ranks, &prompt, max, null, null, false, null);
     defer ref.deinit(gpa);
     try std.testing.expectEqual(@as(usize, max), ref.tokens.len);
     try std.testing.expectEqual(@as(usize, 0), ref.pipes);
     // The last of `max` tokens: every decode step after the prompt's goes by bell alone.
-    const piped = try decodeGroup(&ranks, &prompt, max, null, null, true);
+    const piped = try decodeGroup(&ranks, &prompt, max, null, null, true, null);
     defer piped.deinit(gpa);
     try std.testing.expectEqualSlices(u32, ref.tokens, piped.tokens);
     try std.testing.expectEqual(ref.n, piped.n);
@@ -1239,14 +1385,47 @@ test "dist N-rank: four ranks decode with the token on the GPU as with its id in
     const k = for (ref.tokens[1..], 1..) |t, i| {
         if (std.mem.indexOfScalar(u32, ref.tokens[0..i], t) == null) break i;
     } else return error.TestUnexpectedResult;
-    const ref_eos = try decodeGroup(&ranks, &prompt, k + 4, ref.tokens[k], null, false);
+    const ref_eos = try decodeGroup(&ranks, &prompt, k + 4, ref.tokens[k], null, false, null);
     defer ref_eos.deinit(gpa);
     try std.testing.expectEqualSlices(u32, ref.tokens[0..k], ref_eos.tokens);
-    const piped_eos = try decodeGroup(&ranks, &prompt, k + 4, ref.tokens[k], 2, true);
+    const piped_eos = try decodeGroup(&ranks, &prompt, k + 4, ref.tokens[k], 2, true, null);
     defer piped_eos.deinit(gpa);
     try std.testing.expectEqualSlices(u32, ref_eos.tokens, piped_eos.tokens);
     try std.testing.expectEqual(ref_eos.n, piped_eos.n);
     try std.testing.expectEqual(@as(usize, 2), piped_eos.steps);
     try std.testing.expectEqual(ref_eos.steps - 2, piped_eos.pipes);
     try expectSameF32s(ref_eos.caches, piped_eos.caches);
+}
+
+test "dist N-rank: an ablated state decodes on every rank as one, rank 0 arming its workers once, piped or not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var ranks: [2]*Fixture = undefined;
+    var made: usize = 0;
+    defer for (ranks[0..made]) |r| r.deinit();
+    for (&ranks, 0..) |*r, i| {
+        r.* = try Fixture.initWhole(gpa, .{ .rank = @intCast(i), .size = 2 });
+        made += 1;
+    }
+    const dir = try oneHot(gpa, ranks[0].m.cfg.hidden_size, 3);
+    defer _ = mlx.mlx_array_free(dir);
+    const prompt = [_]u32{ 11, 400, 7, 901, 55 };
+    const max = 6;
+    const plain = try decodeGroup(&ranks, &prompt, max, null, null, false, null);
+    defer plain.deinit(gpa);
+    // A worker that skipped the arm would part from rank 0's stream: `decodeGroup` holds every rank to its caches.
+    const ablated = try decodeGroup(&ranks, &prompt, max, null, null, false, dir);
+    defer ablated.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), plain.arms);
+    try std.testing.expectEqual(@as(usize, 1), ablated.arms);
+    var parts = false;
+    for (plain.caches, ablated.caches) |u, v| parts = parts or !std.mem.eql(u8, std.mem.sliceAsBytes(u), std.mem.sliceAsBytes(v));
+    try std.testing.expect(parts);
+    // Once armed, the decode steps go by bell alone and the workers keep wearing it.
+    const piped = try decodeGroup(&ranks, &prompt, max, null, null, true, dir);
+    defer piped.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), piped.arms);
+    try std.testing.expect(piped.pipes > 0);
+    try std.testing.expectEqualSlices(u32, ablated.tokens, piped.tokens);
+    try expectSameF32s(ablated.caches, piped.caches);
 }

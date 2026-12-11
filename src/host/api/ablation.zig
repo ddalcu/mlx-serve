@@ -1,24 +1,36 @@
 //! Per-request directional ablation (Arditi et al. 2024): the profiles `--ablation-profiles` loads at launch, the key
 //! `--ablation-key-file` names, and a request's `"ablation": {"profile", "strength"}` field resolved against them.
-//! A profile is a directory: `manifest.json` plus `direction.safetensors`, one `[hidden]` direction normalized here.
+//! A profile is a directory: `manifest.json` plus `direction.safetensors`: one `[hidden]` direction normalized here, or
+//! (version 2) a layered table, each layer its own write and read direction.
 
 const std = @import("std");
 const log = @import("../../sdk/util/log.zig");
+const abi = @import("../../abi/plugin.zig");
 const keyfile = @import("../keyfile.zig");
 const Request = @import("../../sdk/request/ablation.zig").Request;
+const Prefix = @import("../../sdk/request/ablation.zig").Prefix;
+const field_mod = @import("../../sdk/request/ablation.zig");
 const Conn = @import("../http/conn.zig").Conn;
 const http_server = @import("../http/server.zig");
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
+const request_model = @import("request_model.zig");
+const AblationSetting = @import("../registry/model_settings.zig").AblationSetting;
 
 const manifest_format = "mlx-serve-ablation";
-const manifest_version = 1;
+const max_manifest_version = 2;
 const min_key_len = 32;
 const max_hidden = 1 << 16;
 
 pub const Profile = struct {
     name: []const u8,
-    /// Unit direction `[hidden]`; empty when the profile was refused.
+    /// Unit direction `[hidden]`, or with `rows` the write rows `[rows, hidden]` as given; empty when refused.
     direction: []const f32 = &.{},
+    /// A layered profile's row count (row 0 the embedding, row `l + 1` layer `l`); 0 = one direction for every write.
+    rows: u32 = 0,
+    /// With `rows`: the unit read rows `[rows, hidden]` (the `read` tensor, else the write rows normalized).
+    read: []const f32 = &.{},
+    /// The writes it ablates (`abi.ablation_site_*` bits); 0 = every write.
+    sites: u8 = 0,
     /// Lowercase hex sha256 of the exact `config.json` bytes of the pack the profile was computed on (the field name LoRA
     /// overlays use for the same binding).
     config_sha256: [64]u8 = @splat('0'),
@@ -132,7 +144,9 @@ fn loadProfiles(a: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]Profi
     return out.items;
 }
 
-/// A profile from its manifest and tensor bytes; refused (with the reason) rather than failed.
+/// A profile from its manifest and tensor bytes; refused (with the reason) rather than failed. Version 2 adds
+/// `layers` (`direction` and an optional `read` are `[layers, hidden]`) and `sites` (`embed`, `attn`, `ffn`, `engram`),
+/// which version 1 refuses by name.
 pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8, tensor: ?[]const u8) !Profile {
     const parsed = std.json.parseFromSlice(std.json.Value, a, manifest, .{}) catch
         return .{ .name = name, .refused = "manifest.json is not JSON" };
@@ -142,19 +156,31 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     if (format != .string or !std.mem.eql(u8, format.string, manifest_format))
         return .{ .name = name, .refused = "manifest format is not " ++ manifest_format };
     const version = root.get("version") orelse .null;
-    if (version != .integer or version.integer != manifest_version) return .{ .name = name, .refused = "unknown manifest version" };
+    if (version != .integer or version.integer < 1 or version.integer > max_manifest_version) return .{ .name = name, .refused = "unknown manifest version" };
     const hidden = root.get("hidden_size") orelse .null;
     if (hidden != .integer or hidden.integer <= 0 or hidden.integer > max_hidden)
         return .{ .name = name, .refused = "hidden_size is missing or out of range" };
     const sha = root.get("base_config_sha256") orelse .null;
     if (sha != .string or sha.string.len != 64 or !isHex(sha.string))
         return .{ .name = name, .refused = "base_config_sha256 is missing or not 64 hex digits" };
-    const bytes = tensor orelse return .{ .name = name, .refused = "direction.safetensors is missing" };
     var p: Profile = .{ .name = name };
+    if (version.integer >= 2) {
+        if (root.get("layers")) |l| {
+            if (l != .integer or l.integer < 1 or l.integer > field_mod.max_rows) return .{ .name = name, .refused = "layers is out of range" };
+            p.rows = @intCast(l.integer);
+        }
+        if (root.get("sites")) |v| p.sites = parseSites(v) orelse return .{ .name = name, .refused = "sites must name embed, attn, ffn or engram" };
+    } else inline for (.{ "layers", "sites" }) |k| {
+        if (root.get(k) != null) return .{ .name = name, .refused = k ++ " needs manifest version 2" };
+    }
+    const bytes = tensor orelse return .{ .name = name, .refused = "direction.safetensors is missing" };
     for (&p.config_sha256, sha.string) |*o, c| o.* = std.ascii.toLower(c);
-    p.direction = readDirection(a, bytes, @intCast(hidden.integer)) catch |e| return .{ .name = name, .refused = switch (e) {
+    const h_dim: u32 = @intCast(hidden.integer);
+    readTensors(a, &p, bytes, h_dim) catch |e| return .{ .name = name, .refused = switch (e) {
         error.ZeroDirection => "the direction is zero",
-        error.ShapeMismatch => "the direction's shape is not [hidden_size]",
+        error.ZeroRead => "a read row is zero where its write row is not",
+        error.ReadWithoutLayers => "a read table needs layers",
+        error.ShapeMismatch => "the direction's shape is not [hidden_size] (or [layers, hidden_size])",
         error.UnsupportedDtype => "the direction's dtype is not F32, F16 or BF16",
         error.OutOfMemory => return error.OutOfMemory,
         else => "direction.safetensors is malformed",
@@ -166,15 +192,64 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     return p;
 }
 
+/// `sites` as `abi.ablation_site_*` bits; null for anything but a non-empty list of known names.
+fn parseSites(v: std.json.Value) ?u8 {
+    if (v != .array or v.array.items.len == 0) return null;
+    var bits: u8 = 0;
+    for (v.array.items) |s| {
+        if (s != .string) return null;
+        bits |= if (std.mem.eql(u8, s.string, "embed")) abi.ablation_site_embed else if (std.mem.eql(u8, s.string, "attn")) abi.ablation_site_attn else if (std.mem.eql(u8, s.string, "ffn")) abi.ablation_site_ffn else if (std.mem.eql(u8, s.string, "engram")) abi.ablation_site_engram else return null;
+    }
+    return bits;
+}
+
+/// `p`'s direction (unit) or, layered, its write rows as given and its unit read rows.
+fn readTensors(a: std.mem.Allocator, p: *Profile, bytes: []const u8, hidden: u32) TensorError!void {
+    const n = @max(p.rows, 1);
+    const d = try readRows(a, bytes, "direction", n, hidden) orelse return error.Malformed;
+    if (p.rows == 0) {
+        if (!normalize(d)) return error.ZeroDirection;
+        if (try readRows(a, bytes, "read", 1, hidden) != null) return error.ReadWithoutLayers;
+        p.direction = d;
+        return;
+    }
+    var any = false;
+    for (0..n) |i| any = any or norm2(d[i * hidden ..][0..hidden]) >= 1e-12;
+    if (!any) return error.ZeroDirection;
+    const q = try readRows(a, bytes, "read", n, hidden) orelse try a.dupe(f32, d);
+    for (0..n) |i| {
+        const writes = norm2(d[i * hidden ..][0..hidden]) >= 1e-12;
+        if (!normalize(q[i * hidden ..][0..hidden]) and writes) return error.ZeroRead;
+    }
+    p.direction = d;
+    p.read = q;
+}
+
+fn norm2(v: []const f32) f64 {
+    var s: f64 = 0;
+    for (v) |x| s += @as(f64, x) * x;
+    return s;
+}
+
+/// `v` scaled to unit length; false (and `v` left as it is) when it is zero.
+fn normalize(v: []f32) bool {
+    const s = norm2(v);
+    if (s < 1e-12) return false;
+    const inv: f32 = @floatCast(1.0 / @sqrt(s));
+    for (v) |*x| x.* *= inv;
+    return true;
+}
+
 fn isHex(s: []const u8) bool {
     for (s) |c| if (!std.ascii.isHex(c)) return false;
     return true;
 }
 
-const TensorError = error{ Malformed, ShapeMismatch, UnsupportedDtype, ZeroDirection, OutOfMemory };
+const TensorError = error{ Malformed, ShapeMismatch, UnsupportedDtype, ZeroDirection, ZeroRead, ReadWithoutLayers, OutOfMemory };
 
-/// The tensor `direction` of a safetensors file as a unit f32 vector of `hidden` values (`[hidden]` or `[1, hidden]`).
-fn readDirection(a: std.mem.Allocator, bytes: []const u8, hidden: u32) TensorError![]f32 {
+/// The tensor `name` of a safetensors file as `rows * hidden` finite f32 values: `[hidden]` or `[1, hidden]` for one
+/// row, else `[rows, hidden]`; null when the file has no tensor of that name.
+fn readRows(a: std.mem.Allocator, bytes: []const u8, name: []const u8, rows: u32, hidden: u32) TensorError!?[]f32 {
     if (bytes.len < 8) return error.Malformed;
     const hlen = std.mem.readInt(u64, bytes[0..8], .little);
     if (hlen > bytes.len - 8) return error.Malformed;
@@ -182,28 +257,24 @@ fn readDirection(a: std.mem.Allocator, bytes: []const u8, hidden: u32) TensorErr
     const data = bytes[8 + @as(usize, @intCast(hlen)) ..];
     const parsed = std.json.parseFromSlice(std.json.Value, a, header, .{}) catch return error.Malformed;
     if (parsed.value != .object) return error.Malformed;
-    const t = parsed.value.object.get("direction") orelse return error.Malformed;
+    const t = parsed.value.object.get(name) orelse return null;
     if (t != .object) return error.Malformed;
     const dtype = t.object.get("dtype") orelse return error.Malformed;
     const shape = t.object.get("shape") orelse return error.Malformed;
     const offs = t.object.get("data_offsets") orelse return error.Malformed;
     if (dtype != .string or shape != .array or offs != .array or offs.array.items.len != 2) return error.Malformed;
-    var n: u64 = 1;
-    for (shape.array.items) |d| {
-        if (d != .integer or d.integer < 0) return error.Malformed;
-        n = std.math.mul(u64, n, @intCast(d.integer)) catch return error.Malformed;
-    }
+    for (shape.array.items) |d| if (d != .integer or d.integer < 0) return error.Malformed;
     const dims = shape.array.items;
-    const shaped = (dims.len == 1 or (dims.len == 2 and dims[0].integer == 1)) and n == hidden;
+    const count = @as(usize, rows) * hidden;
+    const shaped = if (dims.len == 1) rows == 1 and dims[0].integer == hidden else dims.len == 2 and dims[0].integer == rows and dims[1].integer == hidden;
     if (!shaped) return error.ShapeMismatch;
     const width: usize = if (std.mem.eql(u8, dtype.string, "F32")) 4 else if (std.mem.eql(u8, dtype.string, "F16") or std.mem.eql(u8, dtype.string, "BF16")) 2 else return error.UnsupportedDtype;
     const lo = offs.array.items[0];
     const hi = offs.array.items[1];
     if (lo != .integer or hi != .integer or lo.integer < 0 or hi.integer < lo.integer or hi.integer > data.len) return error.Malformed;
     const raw = data[@intCast(lo.integer)..@intCast(hi.integer)];
-    if (raw.len != hidden * width) return error.ShapeMismatch;
-    const out = try a.alloc(f32, hidden);
-    var norm: f64 = 0;
+    if (raw.len != count * width) return error.ShapeMismatch;
+    const out = try a.alloc(f32, count);
     for (out, 0..) |*o, i| {
         o.* = switch (width) {
             4 => @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little)),
@@ -213,11 +284,7 @@ fn readDirection(a: std.mem.Allocator, bytes: []const u8, hidden: u32) TensorErr
                 @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)))),
         };
         if (!std.math.isFinite(o.*)) return error.Malformed;
-        norm += @as(f64, o.*) * o.*;
     }
-    if (norm < 1e-12) return error.ZeroDirection;
-    const inv: f32 = @floatCast(1.0 / @sqrt(norm));
-    for (out) |*o| o.* *= inv;
     return out;
 }
 
@@ -231,7 +298,20 @@ pub const Served = struct {
 };
 
 /// A refusal: the HTTP status line and a message that never holds the key.
-pub const Refusal = struct { status: []const u8, code: u16, msg: []const u8 };
+pub const Refusal = struct {
+    status: []const u8,
+    code: u16,
+    msg: []const u8,
+
+    /// The error `type` an OpenAI-shaped surface sends with this refusal.
+    pub fn errorType(self: Refusal) []const u8 {
+        return switch (self.code) {
+            401 => "authentication_error",
+            503 => "internal_error",
+            else => "invalid_request_error",
+        };
+    }
+};
 
 pub const Outcome = union(enum) {
     /// Strength 0 runs as a standard request; the header still reports the profile.
@@ -242,13 +322,18 @@ pub const Outcome = union(enum) {
 pub const Selected = struct {
     profile: *const Profile,
     strength: f32,
+    prefix: Prefix = default_prefix,
 
     pub fn request(self: Selected) Request {
         var h = std.hash.Wyhash.init(self.profile.hash);
         h.update(std.mem.asBytes(&self.strength));
-        return .{ .direction = self.profile.direction, .strength = self.strength, .key = h.final() | 1 };
+        const p = self.profile;
+        return .{ .direction = p.direction, .strength = self.strength, .key = h.final() | 1, .rows = p.rows, .read = p.read, .sites = p.sites, .prefix = self.prefix };
     }
 };
+
+/// The prefix-cache sharing of a request that names none (`Prefix`).
+pub const default_prefix: Prefix = .isolated;
 
 fn bad(msg: []const u8) Outcome {
     return .{ .refused = .{ .status = "400 Bad Request", .code = 400, .msg = msg } };
@@ -264,28 +349,25 @@ pub fn resolve(set: ?*const Set, v: std.json.Value, presented_key: ?[]const u8, 
     const s = set orelse return bad("ablation is not enabled on this server");
     const key = presented_key orelse return unauthorized("ablation key missing (X-Ablation-Key header)");
     if (!s.keyMatches(key)) return unauthorized("ablation key rejected");
-    if (v != .object) return bad("ablation must be an object {\"profile\": string, \"strength\": number}");
-    var it = v.object.iterator();
-    while (it.next()) |kv| {
-        if (!std.mem.eql(u8, kv.key_ptr.*, "profile") and !std.mem.eql(u8, kv.key_ptr.*, "strength"))
-            return bad(std.fmt.bufPrint(msg_buf, "unknown field 'ablation.{s}'", .{clip(kv.key_ptr.*)}) catch "unknown field in ablation");
-    }
-    const name_v = v.object.get("profile") orelse return bad("ablation.profile is required");
-    if (name_v != .string) return bad("ablation.profile must be a string");
-    const strength: f32 = if (v.object.get("strength")) |sv| switch (sv) {
-        .float => |f| @floatCast(f),
-        .integer => |i| if (i >= 0 and i <= 1) @floatFromInt(i) else -1,
-        else => return bad("ablation.strength must be a number in [0, 1]"),
-    } else 1.0;
-    if (!(strength >= 0 and strength <= 1)) return bad("ablation.strength must be a number in [0, 1]");
-    const name = name_v.string;
+    // A request names `profile` and `strength`; `prefix_cache` belongs to a model setting.
+    const f = switch (field_mod.parseField(v, msg_buf, .{})) {
+        .ok => |f| f,
+        .bad => |m| return bad(m),
+    };
+    return select(s, f, served, msg_buf);
+}
+
+fn select(s: *const Set, f: field_mod.Field, served: Served, msg_buf: []u8) Outcome {
+    const name = f.profile;
     const p = s.find(name) orelse return bad(std.fmt.bufPrint(msg_buf, "unknown ablation profile '{s}'", .{clip(name)}) catch "unknown ablation profile");
     if (p.refused) |why| return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' was refused at load: {s}", .{ p.name, why }) catch "ablation profile was refused at load");
     if (!served.serves) return bad("this model does not serve ablation");
-    if (p.direction.len != served.hidden) return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' is for another model (hidden size {d}, the model's is {d})", .{ p.name, p.direction.len, served.hidden }) catch "ablation profile is for another model");
+    const p_hidden = p.direction.len / @max(p.rows, 1);
+    if (p_hidden != served.hidden) return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' is for another model (hidden size {d}, the model's is {d})", .{ p.name, p_hidden, served.hidden }) catch "ablation profile is for another model");
     const sha = served.config_sha256 orelse return bad("ablation: the model's config.json could not be read to check the profile");
     if (!std.mem.eql(u8, &sha, &p.config_sha256)) return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' is for another model (config.json digest differs)", .{p.name}) catch "ablation profile is for another model");
-    return .{ .selected = .{ .profile = p, .strength = strength } };
+    // A request's Field carries no prefix, so it lands on the default; a setting's does.
+    return .{ .selected = .{ .profile = p, .strength = f.strength, .prefix = f.prefix orelse default_prefix } };
 }
 
 fn clip(s: []const u8) []const u8 {
@@ -323,7 +405,7 @@ pub fn headerLine(buf: []u8, sel: Selected) []const u8 {
 /// Resolves a parsed body's `ablation` field for `conn`'s request on `lm`: a run or a strength-0 request sets the
 /// conn's response header (and, for a run, `conn.ablation`); a refusal is returned for the caller to send.
 pub fn forRequest(conn: *Conn, root: std.json.ObjectMap, lm: *LoadedModel) ?Refusal {
-    const field = root.get("ablation") orelse return null;
+    const field = root.get("ablation") orelse return forModelSetting(conn, lm);
     const set = if (http_server.g_ablation) |*s| s else null;
     const config = lm.config orelse return bad("this model does not serve ablation").refused;
     const serves = if (config.plugin) |pb| pb.parsed.caps.ablation else false;
@@ -345,6 +427,62 @@ pub fn forRequest(conn: *Conn, root: std.json.ObjectMap, lm: *LoadedModel) ?Refu
     if (sel.strength > 0) conn.ablation = sel.request();
     conn.ablation_header_len = headerLine(&conn.ablation_header, sel).len;
     log.info("[ablation] profile={s} strength={d:.3}{s}\n", .{ sel.profile.name, sel.strength, if (sel.strength == 0) " (standard run)" else "" });
+    return null;
+}
+
+/// A model setting the server cannot run fails every request on the model, by name.
+fn unavailable(msg: []const u8) Refusal {
+    return .{ .status = "503 Service Unavailable", .code = 503, .msg = msg };
+}
+
+pub const SettingOutcome = union(enum) { none, selected: Selected, refused: []const u8 };
+
+/// `lm`'s own setting (`model-settings.json` `ablation`), read per request and checked like a request's selection but
+/// without a key: the server's operator wrote it, and it may share the prefix cache. A refusal's message lands in
+/// `msg_buf`.
+pub fn resolveSetting(io: std.Io, lm: *LoadedModel, msg_buf: []u8) SettingOutcome {
+    const entry = request_model.g_model_aliases.ablationSetting(io, .{ .path = lm.path, .real = lm.real_path });
+    if (entry == .none) return .none;
+    return settingFor(&entry, if (http_server.g_ablation) |*g| g else null, servedFor(io, lm), msg_buf);
+}
+
+fn servedFor(io: std.Io, lm: *LoadedModel) Served {
+    const config = lm.config orelse return .{ .hidden = 0, .serves = false, .config_sha256 = null };
+    const serves = if (config.plugin) |pb| pb.parsed.caps.ablation else false;
+    return .{ .hidden = config.hidden_size, .serves = serves, .config_sha256 = if (serves) modelDigest(io, lm) else null };
+}
+
+fn settingFor(entry: *const AblationSetting, set: ?*const Set, served: Served, msg_buf: []u8) SettingOutcome {
+    const setting = switch (entry.*) {
+        .none => return .none,
+        .malformed => |*m| return .{ .refused = std.fmt.bufPrint(msg_buf, "the model's ablation setting is malformed: {s}", .{m.text()}) catch "the model's ablation setting is malformed" },
+        .set => |*v| v,
+    };
+    const s = set orelse return .{ .refused = "the model's ablation setting needs the server started with --ablation-profiles" };
+    var why: [160]u8 = undefined;
+    return switch (select(s, setting.field(), served, &why)) {
+        .selected => |sel| .{ .selected = sel },
+        .refused => |r| .{ .refused = std.fmt.bufPrint(msg_buf, "the model's ablation setting cannot run: {s}", .{r.msg}) catch "the model's ablation setting cannot run" },
+    };
+}
+
+/// A request that names no `ablation` runs under its model's setting, when there is one: no key, every text surface,
+/// the `X-Ablation` header as for a request's field.
+pub fn forModelSetting(conn: *Conn, lm: *LoadedModel) ?Refusal {
+    // A WebSocket's turns share one Conn: what the last turn ran under must not carry over.
+    conn.ablation = null;
+    conn.ablation_header_len = 0;
+    const sel = switch (resolveSetting(conn.io, lm, &conn.ablation_header)) {
+        .none => return null,
+        .refused => |m| {
+            log.warn("[ablation] {s}\n", .{m});
+            return unavailable(m);
+        },
+        .selected => |sel| sel,
+    };
+    if (sel.strength > 0) conn.ablation = sel.request();
+    conn.ablation_header_len = headerLine(&conn.ablation_header, sel).len;
+    log.info("[ablation] profile={s} strength={d:.3} prefix_cache={s} (model setting)\n", .{ sel.profile.name, sel.strength, @tagName(sel.prefix) });
     return null;
 }
 
@@ -406,13 +544,15 @@ test "ablation profile: each malformed input is refused by name, never loaded" {
     const cases = [_]struct { m: []const u8, t: ?[]const u8, why: []const u8 }{
         .{ .m = "nope", .t = ok, .why = "not JSON" },
         .{ .m = "{\"format\":\"other\",\"version\":1}", .t = ok, .why = "format" },
-        .{ .m = "{\"format\":\"mlx-serve-ablation\",\"version\":2,\"hidden_size\":4}", .t = ok, .why = "version" },
+        .{ .m = "{\"format\":\"mlx-serve-ablation\",\"version\":3,\"hidden_size\":4}", .t = ok, .why = "version" },
         .{ .m = "{\"format\":\"mlx-serve-ablation\",\"version\":1,\"hidden_size\":4}", .t = ok, .why = "base_config_sha256" },
         .{ .m = good_manifest, .t = null, .why = "missing" },
         .{ .m = good_manifest, .t = try safetensors(a, "F32", "[3]", &f32Bytes(.{ 1, 0, 0, 0 })), .why = "shape" },
         .{ .m = good_manifest, .t = try safetensors(a, "I32", "[4]", &f32Bytes(.{ 1, 0, 0, 0 })), .why = "dtype" },
         .{ .m = good_manifest, .t = try safetensors(a, "F32", "[4]", &f32Bytes(.{ 0, 0, 0, 0 })), .why = "zero" },
         .{ .m = good_manifest, .t = "short", .why = "malformed" },
+        .{ .m = good_manifest[0 .. good_manifest.len - 1] ++ ",\"layers\":1}", .t = ok, .why = "layers needs manifest version 2" },
+        .{ .m = good_manifest[0 .. good_manifest.len - 1] ++ ",\"sites\":[\"ffn\"]}", .t = ok, .why = "sites needs manifest version 2" },
     };
     for (cases) |c| {
         const p = try parseProfile(a, "bad", c.m, c.t);
@@ -420,6 +560,93 @@ test "ablation profile: each malformed input is refused by name, never loaded" {
         try testing.expect(std.mem.indexOf(u8, why, c.why) != null);
         try testing.expectEqual(@as(usize, 0), p.direction.len);
     }
+}
+
+/// A safetensors file of f32 tensors `[rows, 4]`, each `.{ name, rows' values }`.
+fn safetensorsRows(a: std.mem.Allocator, ts: []const struct { []const u8, []const f32 }) ![]u8 {
+    var header: std.ArrayList(u8) = .empty;
+    var data: std.ArrayList(u8) = .empty;
+    try header.append(a, '{');
+    for (ts, 0..) |t, i| {
+        const lo = data.items.len;
+        for (t[1]) |x| try data.appendSlice(a, &@as([4]u8, @bitCast(x)));
+        try header.print(a, "{s}\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},4],\"data_offsets\":[{d},{d}]}}", .{ if (i > 0) "," else "", t[0], t[1].len / 4, lo, data.items.len });
+    }
+    try header.append(a, '}');
+    const out = try a.alloc(u8, 8 + header.items.len + data.items.len);
+    std.mem.writeInt(u64, out[0..8], header.items.len, .little);
+    @memcpy(out[8..][0..header.items.len], header.items);
+    @memcpy(out[8 + header.items.len ..], data.items);
+    return out;
+}
+
+const layered_manifest = "{\"format\":\"mlx-serve-ablation\",\"version\":2,\"hidden_size\":4,\"layers\":3,\"sites\":[\"attn\"],\"base_config_sha256\":\"" ++ sha_a ++ "\"}";
+const layered_rows = [_]f32{ 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 4, 0 };
+
+test "ablation profile v2: layered write rows stay as given, read rows are their unit rows, sites are bits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try parseProfile(a, "h", layered_manifest, try safetensorsRows(a, &.{.{ "direction", &layered_rows }}));
+    try testing.expect(p.refused == null);
+    try testing.expectEqual(@as(u32, 3), p.rows);
+    try testing.expectEqual(abi.ablation_site_attn, p.sites);
+    try testing.expectEqualSlices(f32, &layered_rows, p.direction);
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.6, 0.8, 0 }, p.read);
+    // An explicit read table is normalized row by row and wins over the write rows.
+    const q = [_]f32{ 0, 0, 0, 0, 0, 0, 0, 5, 1, 0, 0, 0 };
+    const pr = try parseProfile(a, "r", layered_manifest, try safetensorsRows(a, &.{ .{ "direction", &layered_rows }, .{ "read", &q } }));
+    try testing.expect(pr.refused == null);
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0 }, pr.read);
+    const r = (Selected{ .profile = &pr, .strength = 1 }).request();
+    try testing.expectEqual(@as(u32, 3), r.rows);
+    try testing.expectEqual(@as(usize, 4), r.hidden());
+    try testing.expectEqual(pr.read.ptr, r.read.ptr);
+}
+
+test "ablation profile v2: a bad layer count, site, row shape, an all-zero table or an unusable read is refused by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ok = try safetensorsRows(a, &.{.{ "direction", &layered_rows }});
+    const zeros12: [12]f32 = @splat(0);
+    // Layer 0 writes along (2, 0, 0, 0) with a zero read row.
+    const zero_read = [_]f32{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0 };
+    const one_row = [_]f32{ 1, 0, 0, 0 };
+    const head = "{\"format\":\"mlx-serve-ablation\",\"version\":2,\"hidden_size\":4,\"base_config_sha256\":\"" ++ sha_a ++ "\"";
+    const cases = [_]struct { m: []const u8, t: []const u8, why: []const u8 }{
+        .{ .m = head ++ ",\"layers\":0}", .t = ok, .why = "layers" },
+        .{ .m = head ++ ",\"layers\":3,\"sites\":[\"mlp\"]}", .t = ok, .why = "sites" },
+        .{ .m = head ++ ",\"layers\":3,\"sites\":[]}", .t = ok, .why = "sites" },
+        .{ .m = head ++ ",\"layers\":2}", .t = ok, .why = "shape" },
+        .{ .m = head ++ ",\"layers\":3}", .t = try safetensorsRows(a, &.{.{ "direction", &zeros12 }}), .why = "zero" },
+        .{ .m = head ++ ",\"layers\":3}", .t = try safetensorsRows(a, &.{ .{ "direction", &layered_rows }, .{ "read", &zero_read } }), .why = "read row is zero" },
+        .{ .m = head ++ "}", .t = try safetensorsRows(a, &.{ .{ "direction", &one_row }, .{ "read", &one_row } }), .why = "needs layers" },
+    };
+    for (cases) |c| {
+        const p = try parseProfile(a, "bad", c.m, c.t);
+        const why = p.refused orelse return error.TestExpectedRefusal;
+        try testing.expect(std.mem.indexOf(u8, why, c.why) != null);
+    }
+}
+
+test "ablation request: a layered profile resolves against the model's hidden size, not its row count" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var set: Set = .{ .arena = .init(a), .profiles = &.{}, .key_digest = undefined };
+    std.crypto.hash.sha2.Sha256.hash(test_key, &set.key_digest, .{});
+    const ps = try a.alloc(Profile, 1);
+    ps[0] = try parseProfile(a, "layered", layered_manifest, try safetensorsRows(a, &.{.{ "direction", &layered_rows }}));
+    set.profiles = ps;
+    var buf: [256]u8 = undefined;
+    var sha: [64]u8 = undefined;
+    @memcpy(&sha, sha_a);
+    const served: Served = .{ .hidden = 4, .serves = true, .config_sha256 = sha };
+    const out = resolve(&set, try json(a, "{\"profile\":\"layered\"}"), test_key, served, &buf);
+    try testing.expect(out == .selected);
+    const wide: Served = .{ .hidden = 12, .serves = true, .config_sha256 = sha };
+    try testing.expect(resolve(&set, try json(a, "{\"profile\":\"layered\"}"), test_key, wide, &buf) == .refused);
 }
 
 fn testSet(a: std.mem.Allocator, key: []const u8) !Set {
@@ -460,14 +687,16 @@ test "ablation request: every refusal row of the failure matrix, and the key nev
         .{ .set = &set, .field = "{\"profile\":\"good\",\"strenght\":1}", .key = test_key, .served = served, .code = 400, .says = "unknown field" },
         .{ .set = &set, .field = "{\"strength\":1}", .key = test_key, .served = served, .code = 400, .says = "profile is required" },
         .{ .set = &set, .field = "{\"profile\":7}", .key = test_key, .served = served, .code = 400, .says = "must be a string" },
-        .{ .set = &set, .field = "{\"profile\":\"good\",\"strength\":1.5}", .key = test_key, .served = served, .code = 400, .says = "[0, 1]" },
-        .{ .set = &set, .field = "{\"profile\":\"good\",\"strength\":-0.1}", .key = test_key, .served = served, .code = 400, .says = "[0, 1]" },
-        .{ .set = &set, .field = "{\"profile\":\"good\",\"strength\":\"1\"}", .key = test_key, .served = served, .code = 400, .says = "[0, 1]" },
+        .{ .set = &set, .field = "{\"profile\":\"good\",\"strength\":31}", .key = test_key, .served = served, .code = 400, .says = "[0, 30]" },
+        .{ .set = &set, .field = "{\"profile\":\"good\",\"strength\":-0.1}", .key = test_key, .served = served, .code = 400, .says = "[0, 30]" },
+        .{ .set = &set, .field = "{\"profile\":\"good\",\"strength\":\"1\"}", .key = test_key, .served = served, .code = 400, .says = "[0, 30]" },
         .{ .set = &set, .field = "{\"profile\":\"nope\"}", .key = test_key, .served = served, .code = 400, .says = "unknown ablation profile 'nope'" },
         .{ .set = &set, .field = "{\"profile\":\"broken\"}", .key = test_key, .served = served, .code = 400, .says = "refused at load" },
         .{ .set = &set, .field = "{\"profile\":\"good\"}", .key = test_key, .served = .{ .hidden = 4, .serves = false, .config_sha256 = sha }, .code = 400, .says = "does not serve" },
         .{ .set = &set, .field = "{\"profile\":\"good\"}", .key = test_key, .served = .{ .hidden = 8, .serves = true, .config_sha256 = sha }, .code = 400, .says = "hidden size" },
         .{ .set = &set, .field = "{\"profile\":\"good\"}", .key = test_key, .served = other, .code = 400, .says = "digest differs" },
+        // `prefix_cache` is a model setting's field; a request body that names it is an unknown field.
+        .{ .set = &set, .field = "{\"profile\":\"good\",\"prefix_cache\":\"shared\"}", .key = test_key, .served = served, .code = 400, .says = "unknown field 'ablation.prefix_cache'" },
     };
     for (cases) |c| {
         const o = resolve(c.set, try json(a, c.field), c.key, c.served, &buf);
@@ -485,7 +714,47 @@ test "ablation request: every refusal row of the failure matrix, and the key nev
     const zero = resolve(&set, try json(a, "{\"profile\":\"good\",\"strength\":0}"), test_key, served, &buf);
     try testing.expect(zero == .selected and zero.selected.strength == 0);
     const dflt = resolve(&set, try json(a, "{\"profile\":\"good\"}"), test_key, served, &buf);
-    try testing.expect(dflt == .selected and dflt.selected.strength == 1.0);
+    try testing.expect(dflt == .selected and dflt.selected.strength == 1.0 and dflt.selected.request().prefix == default_prefix);
+    // A request that names no cache mode runs isolated, the default (the mode is the model's setting).
+    try testing.expect(run.selected.request().prefix == default_prefix);
+}
+
+fn settingOf(a: std.mem.Allocator, text: []const u8) !AblationSetting {
+    return AblationSetting.fromJson(try json(a, text));
+}
+
+test "ablation model setting: it runs without a key and may share the cache; one that cannot run says why" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var set = try testSet(testing.allocator, test_key);
+    defer set.deinit();
+    var sha: [64]u8 = undefined;
+    @memcpy(&sha, sha_a);
+    const served: Served = .{ .hidden = 4, .serves = true, .config_sha256 = sha };
+    var buf: [256]u8 = undefined;
+    const none: AblationSetting = .none;
+    try testing.expect(settingFor(&none, &set, served, &buf) == .none);
+    const shared = settingFor(&try settingOf(a, "{\"profile\":\"good\",\"strength\":0.5,\"prefix_cache\":\"shared\"}"), &set, served, &buf);
+    try testing.expect(shared.selected.strength == 0.5 and shared.selected.request().prefix == .shared);
+    const plain = settingFor(&try settingOf(a, "{\"profile\":\"good\"}"), &set, served, &buf);
+    try testing.expect(plain.selected.strength == 1 and plain.selected.request().prefix == default_prefix);
+    const cases = [_]struct { entry: []const u8, set: ?*const Set, served: Served, says: []const u8 }{
+        .{ .entry = "{\"strength\":1}", .set = &set, .served = served, .says = "malformed: ablation.profile is required" },
+        .{ .entry = "{\"profile\":\"good\"}", .set = null, .served = served, .says = "--ablation-profiles" },
+        .{ .entry = "{\"profile\":\"nope\"}", .set = &set, .served = served, .says = "cannot run: unknown ablation profile 'nope'" },
+        .{ .entry = "{\"profile\":\"good\"}", .set = &set, .served = .{ .hidden = 4, .serves = false, .config_sha256 = sha }, .says = "cannot run: this model does not serve ablation" },
+    };
+    for (cases) |c| {
+        const got = settingFor(&try settingOf(a, c.entry), c.set, c.served, &buf);
+        try testing.expect(std.mem.indexOf(u8, got.refused, c.says) != null);
+    }
+}
+
+test "ablation refusal: a bad field is the client's error, a bad key an authentication error, a setting that cannot run the server's" {
+    try testing.expectEqualStrings("invalid_request_error", bad("x").refused.errorType());
+    try testing.expectEqualStrings("authentication_error", unauthorized("x").refused.errorType());
+    try testing.expectEqualStrings("internal_error", unavailable("x").errorType());
 }
 
 test "ablation request: the key folds the strength in, never 0" {

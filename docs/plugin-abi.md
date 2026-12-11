@@ -26,6 +26,10 @@ The model plugin table (`ModelTable`) and every struct that crosses it. Extern l
 | `Handle` | `?*anyopaque` | An object the engine owns and the plugin only passes back (a slot's KV cache): opaque until P3 types it. |
 | `max_eos` | `16` |  |
 | `stream_room_cell` | `u64 = 16_384 + 1_024` | The request the stream rooms are billed at (16K prompt + 1K reply): a bank calibration's evidence cell. |
+| `ablation_site_embed` | `u8 = 1` |  |
+| `ablation_site_attn` | `u8 = 2` |  |
+| `ablation_site_ffn` | `u8 = 4` |  |
+| `ablation_site_engram` | `u8 = 8` |  |
 | `max_round_tokens` | `32` | The most tokens a native drafter's round commits (`Round.tokens`). |
 
 ### `AuxImportPlan` (extern struct)
@@ -162,7 +166,7 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `verify_truncates` | `bool` | `false` | A rejected draft rolls back by truncating the KV cache (an attention trunk): no snapshot, no re-forward. |
 | `merged_state` | `bool` | `false` | A batch's recurrent state is read and written only through `CacheOps.state_rows` / `set_state_rows`, so the engine may keep it merged across batched ticks instead of re-stacking every layer each tick. |
 | `slot_state` | `bool` | `false` | Module-owned state (`owns_decode_state`) kept per slot (`Forward.slots`, `release_slot`, `activate_slot`): requests interleave and batch instead of running single-flight. |
-| `ablation` | `bool` | `false` | The forward honours `Forward.ablation` on every pass that writes the residual stream (a native drafter's rounds included). A plugin that resumes its own state across requests (`CacheHooks.resume_prompt`) resumes only under the same `Ablation.keys` entry. |
+| `ablation` | `bool` | `false` | The forward honours `Forward.ablation` on every pass that writes the residual stream (a native drafter's rounds included). A plugin that resumes its own state across requests (`CacheHooks.resume_prompt`) resumes only under the same `Ablation.keys` entry, or plain state for a slot that is plain or `Ablation.shared`. |
 | `prompt_last_row` | `bool` | `false` | A prompt forward asked for `Logits.last_row` returns its last row's logits alone, bit-identical to that row of its `.all_rows` result, and still every hidden and captured row it is asked for. The host asks for it on the prefill's prompt forwards unless the request echoes prompt logprobs. |
 | `experts_stream` | `bool` | `false` | The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`): the preflight bills their slot rows, not the experts. Without it the setting is refused by name. |
 | `served_context` | `bool` | `false` | The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that streams its weights should: one that does not serves the context it was asked for, and the host warns. |
@@ -644,14 +648,18 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 
 ### `Ablation` (extern struct)
 
-Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its unit direction from everything it writes to the residual stream (the embedding and each sublayer's output), so `y <- y - s (y . r) r`. The arrays are the host's, valid for the call.
+Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its unit direction from everything it writes to the residual stream (the embedding and each sublayer's output), so `y <- y - s (y . r) r`; a layered table gives each layer its own write `r` and read `q`. The arrays are the host's, valid for the call.
 
 | Field | Type | Default | |
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(Ablation)` |  |
-| `directions` | `Array` | `.{}` | Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry. |
-| `strengths` | `Span(f32)` | `.{}` | One per slot, in [0, 1]; 0 = that slot is not ablated. |
+| `directions` | `Array` | `.{}` | Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry, or `[slots, R, hidden]` as given with `rows`. |
+| `strengths` | `Span(f32)` | `.{}` | One per slot, in [0, 30] (the host's `max_strength`); 0 = that slot is not ablated. |
 | `keys` | `Span(u64)` | `.{}` | One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none. |
+| `rows` | `Span(u32)` | `.{}` | Layered tables: one per slot, the rows of `directions` (`[slots, R, hidden]`) it uses, row 0 the embedding and row `l + 1` layer `l`'s writes (a layer past them is not ablated); 0 = its row 0 for every write. A layered row is used as given (its norm scales that layer); empty = the `[slots, hidden]` table of unit rows. |
+| `reads` | `Array` | `.{}` | With `rows`: the unit read directions, the shape of `directions`, so a write loses `s (y . q) r`. |
+| `sites` | `Span(u8)` | `.{}` | One per slot: the writes it ablates (`ablation_site_*` bits); empty or 0 = every write. |
+| `shared` | `Span(u8)` | `.{}` | One per slot: 1 when it shares the unablated requests' cache (a model setting's `prefix_cache: shared`): its state continues plain rows, never an isolated slot's, and its own rows count as plain; empty or 0 = isolated. |
 
 ### `Offload` (extern struct)
 

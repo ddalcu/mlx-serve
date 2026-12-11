@@ -141,7 +141,7 @@ pub const Caps = packed struct(u64) {
     slot_state: bool = false,
     /// The forward honours `Forward.ablation` on every pass that writes the residual stream (a native drafter's
     /// rounds included). A plugin that resumes its own state across requests (`CacheHooks.resume_prompt`) resumes
-    /// only under the same `Ablation.keys` entry.
+    /// only under the same `Ablation.keys` entry, or plain state for a slot that is plain or `Ablation.shared`.
     ablation: bool = false,
     /// A prompt forward asked for `Logits.last_row` returns its last row's logits alone, bit-identical to that row of
     /// its `.all_rows` result, and still every hidden and captured row it is asked for. The host asks for it on the
@@ -830,16 +830,34 @@ pub const Forward = extern struct {
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
 /// unit direction from everything it writes to the residual stream (the embedding and each sublayer's output), so
-/// `y <- y - s (y . r) r`. The arrays are the host's, valid for the call.
+/// `y <- y - s (y . r) r`; a layered table gives each layer its own write `r` and read `q`. The arrays are the host's,
+/// valid for the call.
 pub const Ablation = extern struct {
     size: u32 = @sizeOf(Ablation),
-    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry.
+    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry, or `[slots, R, hidden]` as given with
+    /// `rows`.
     directions: Array = .{},
-    /// One per slot, in [0, 1]; 0 = that slot is not ablated.
+    /// One per slot, in [0, 30] (the host's `max_strength`); 0 = that slot is not ablated.
     strengths: Span(f32) = .{},
     /// One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none.
     keys: Span(u64) = .{},
+    /// Layered tables: one per slot, the rows of `directions` (`[slots, R, hidden]`) it uses, row 0 the embedding and
+    /// row `l + 1` layer `l`'s writes (a layer past them is not ablated); 0 = its row 0 for every write. A layered
+    /// row is used as given (its norm scales that layer); empty = the `[slots, hidden]` table of unit rows.
+    rows: Span(u32) = .{},
+    /// With `rows`: the unit read directions, the shape of `directions`, so a write loses `s (y . q) r`.
+    reads: Array = .{},
+    /// One per slot: the writes it ablates (`ablation_site_*` bits); empty or 0 = every write.
+    sites: Span(u8) = .{},
+    /// One per slot: 1 when it shares the unablated requests' cache (a model setting's `prefix_cache: shared`): its
+    /// state continues plain rows, never an isolated slot's, and its own rows count as plain; empty or 0 = isolated.
+    shared: Span(u8) = .{},
 };
+
+pub const ablation_site_embed: u8 = 1;
+pub const ablation_site_attn: u8 = 2;
+pub const ablation_site_ffn: u8 = 4;
+pub const ablation_site_engram: u8 = 8;
 
 /// The engine's calls a forward makes at a layer's projections: each returns true with new references in its outputs
 /// when it computed them from input `x` (`[1, rows, hidden]`), false to leave them to the model.
