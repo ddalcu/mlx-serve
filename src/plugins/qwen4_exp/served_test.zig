@@ -631,3 +631,75 @@ test "qwen4_exp served: row-axis batched MTP head (N=6, variable widths) matches
         try testing.expect((try maxDiff(sout.stream, bout[i].stream, mlx.gpuStream())) <= 0.125);
     }
 }
+
+test "qwen4 served: batched MTP head equal-width fast path matches solo for {1,1,1,1} and {2,2,2}" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const mtp = @import("mtp.zig");
+    const p = try Pair.open(.q4, 44);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    const stream_dim: c_int = @intCast(trunk.config.hc_count * trunk.config.hidden_size);
+
+    const Case = struct { n: usize, sl: c_int, steps: usize };
+    const cases = [_]Case{
+        .{ .n = 4, .sl = 1, .steps = 2 }, // {1, 1, 1, 1} across two steps so KV history is attended
+        .{ .n = 3, .sl = 2, .steps = 1 }, // {2, 2, 2}
+    };
+    var prng = std.Random.DefaultPrng.init(0x1668);
+    for (cases) |tc| {
+        var solo_st: [4]mtp.Qwen4MtpState = undefined;
+        var bat_st: [4]mtp.Qwen4MtpState = undefined;
+        for (0..tc.n) |i| {
+            solo_st[i] = try trunk.qwen4MtpStateNew();
+            bat_st[i] = try trunk.qwen4MtpStateNew();
+            const origin: c_int = @intCast(i * 5 + 1);
+            solo_st[i].pos_base = origin;
+            bat_st[i].pos_base = origin;
+        }
+        defer for (0..tc.n) |i| {
+            solo_st[i].deinit();
+            bat_st[i].deinit();
+        };
+
+        for (0..tc.steps) |step| {
+            var g = ops.Graph.init(a, mlx.gpuStream());
+            defer g.deinit();
+            var streams: [4]Array = undefined;
+            var toks: [4]Array = undefined;
+            var rows: [4]mtp.Qwen4MtpBatchRow = undefined;
+            for (0..tc.n) |i| {
+                const buf = try a.alloc(f32, @intCast(tc.sl * stream_dim));
+                defer a.free(buf);
+                for (buf) |*v| v.* = prng.random().floatNorm(f32) * 0.25;
+                streams[i] = try g.astype(try g.adopt(mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 1, tc.sl, stream_dim }, 3, .float32)), .bfloat16);
+                var id_buf: [2]i32 = undefined;
+                for (0..@intCast(tc.sl)) |j| id_buf[j] = @intCast((step * 37 + i * 13 + j * 5 + 3) % 120);
+                toks[i] = try g.adopt(mlx.mlx_array_new_data(&id_buf, &[_]c_int{tc.sl}, 1, .int32));
+                rows[i] = .{ .st = &bat_st[i], .stream = streams[i], .token_ids = toks[i], .pos_offset = @intCast(bat_st[i].pos_base) };
+            }
+
+            const bout = try trunk.qwen4MtpForwardBatched(rows[0..tc.n], .last_row, 2);
+            defer {
+                for (bout) |o| {
+                    if (o.logits.ctx != null) _ = mlx.mlx_array_free(o.logits);
+                    if (o.stream.ctx != null) _ = mlx.mlx_array_free(o.stream);
+                    if (o.mixed.ctx != null) _ = mlx.mlx_array_free(o.mixed);
+                }
+                trunk.allocator.free(bout);
+            }
+
+            for (0..tc.n) |i| {
+                const sout = try trunk.qwen4MtpForwardOn(&solo_st[i], streams[i], toks[i], @intCast(solo_st[i].pos_base), null, .last_row);
+                defer {
+                    _ = mlx.mlx_array_free(sout.logits);
+                    _ = mlx.mlx_array_free(sout.stream);
+                }
+                try testing.expectEqual(solo_st[i].seq_offset, bat_st[i].seq_offset);
+                try testing.expect((try maxDiff(sout.logits, bout[i].logits, mlx.gpuStream())) <= 0.125);
+                try testing.expect((try maxDiff(sout.stream, bout[i].stream, mlx.gpuStream())) <= 0.125);
+            }
+        }
+    }
+}
