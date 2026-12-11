@@ -834,7 +834,8 @@ pub const Forward = extern struct {
 /// valid for the call.
 pub const Ablation = extern struct {
     size: u32 = @sizeOf(Ablation),
-    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry.
+    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry, or `[slots, R, hidden]` as given with
+    /// `rows`.
     directions: Array = .{},
     /// One per slot, in [0, 30] (the host's `max_strength`); 0 = that slot is not ablated.
     strengths: Span(f32) = .{},
