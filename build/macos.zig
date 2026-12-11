@@ -39,13 +39,10 @@ pub const Graph = struct {
         // that have NO runtime query API (MLX + ggml report themselves at runtime):
         //   --mlx-c-version  pinned mlx-c submodule version; defaults from the
         //                    lib/mlx/.version stamp (written by scripts/build-mlx.sh)
-        //   --ds4-commit     pinned ds4 submodule short commit; defaults from its checked-out
-        //                    commit (readDs4Commit), so the release build reports it too
         //   --llama-tag      llama.cpp release tag; defaults from lib/llama/.version
         //                    (written by scripts/fetch-llama.sh) so a plain dev build
-        //                    still reports it. app/build.sh passes all three.
+        //                    still reports it. app/build.sh passes both.
         const mlx_c_version = b.option([]const u8, "mlx-c-version", "Pinned mlx-c version") orelse config.readMlxcPin(b) orelse "unknown";
-        const ds4_commit = b.option([]const u8, "ds4-commit", "Pinned ds4 submodule short commit") orelse config.readDs4Commit(b) orelse "unknown";
         const llama_tag = b.option([]const u8, "llama-tag", "llama.cpp release tag (bNNNN)") orelse config.readLlamaTag(b) orelse "unknown";
 
         const git_sha = b.option([]const u8, "git-sha", "Engine build id for the round-cost table: a release sha stands for the executable bytes, which are then not hashed; the MLX dylib and metallib fingerprints are always mixed in") orelse "";
@@ -54,27 +51,18 @@ pub const Graph = struct {
             .version = version,
             .mas = mas,
             .mlx_c_version = mlx_c_version,
-            .ds4_commit = ds4_commit,
             .llama_tag = llama_tag,
             .git_sha = git_sha,
             .units = units,
             .slow_tests = slow_tests,
         };
-        const build_options = addBuildOptions(b, opt_inputs, true, true);
-        const build_options_mlx = addBuildOptions(b, opt_inputs, false, false);
+        const build_options = addBuildOptions(b, opt_inputs, true);
+        const build_options_mlx = addBuildOptions(b, opt_inputs, false);
 
         const shared: Shared = .{
             .build_options = build_options,
             .build_options_mlx = build_options_mlx,
             .mlx_stamp = config.mlxStampModule(b, "lib/mlx/.version"),
-            // ds4 Metal kernel sources embedded via @embedFile and exposed as a
-            // named module so src/engines/ds4/bridge.zig can import them with `@import("ds4_metal_sources")`
-            // without traversing the project root.
-            .ds4_metal_sources = b.createModule(.{
-                .root_source_file = b.path("lib/ds4_metal_sources.zig"),
-                .target = target,
-                .optimize = optimize,
-            }),
             .embedded = .init(b, target, optimize),
             .c_modules = .init(b, target, optimize),
         };
@@ -82,9 +70,9 @@ pub const Graph = struct {
         const exe_mod = shared.engineModule(b, target, optimize, host, "src/main.zig", .{});
         const test_mod = shared.engineModule(b, target, optimize, host, "src/tests.zig", .{});
         const test_core_mod = shared.engineModule(b, target, optimize, host, "src/tests_core.zig", .{ .mesh = false });
-        const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig", .{ .ds4 = false, .llama = false, .mesh = false });
-        const test_media_mod = shared.engineModule(b, target, optimize, host, "src/tests_media.zig", .{ .ds4 = false, .llama = false, .ane = false });
-        const test_contracts_mod = shared.engineModule(b, target, optimize, host, "src/tests_contracts.zig", .{ .ds4 = false, .llama = false, .ane = false, .mesh = false });
+        const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig", .{ .llama = false, .mesh = false });
+        const test_media_mod = shared.engineModule(b, target, optimize, host, "src/tests_media.zig", .{ .llama = false, .ane = false });
+        const test_contracts_mod = shared.engineModule(b, target, optimize, host, "src/tests_contracts.zig", .{ .llama = false, .ane = false, .mesh = false });
         // CI and release strip mlx-serve because ReleaseFast debug info can exceed the macOS runner's 7 GB.
         // Tests keep Zig frames in failure traces unless the caller opts into stripping.
         exe_mod.strip = strip;
@@ -114,25 +102,22 @@ const BuildOptionInputs = struct {
     version: []const u8,
     mas: bool,
     mlx_c_version: []const u8,
-    ds4_commit: []const u8,
     llama_tag: []const u8,
     git_sha: []const u8,
     units: bool,
     slow_tests: bool,
 };
 
-fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, ds4_engine: bool, llama_engine: bool) *std.Build.Step.Options {
+fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, llama_engine: bool) *std.Build.Step.Options {
     const opts = b.addOptions();
     opts.addOption([]const u8, "version", in.version);
     opts.addOption(bool, "mas", in.mas);
     opts.addOption([]const u8, "mlx_c_version", in.mlx_c_version);
-    opts.addOption([]const u8, "ds4_commit", in.ds4_commit);
     opts.addOption([]const u8, "llama_tag", in.llama_tag);
     opts.addOption([]const u8, "git_sha", in.git_sha);
     opts.addOption(bool, "ios", false);
     opts.addOption(bool, "units", in.units);
-    // True when the embedded engines (ds4, libllama) are actually linked; host leaves their tables out when false.
-    opts.addOption(bool, "ds4_engine", ds4_engine);
+    // True when libllama is actually linked; the host leaves its table out when false.
     opts.addOption(bool, "llama_engine", llama_engine);
     opts.addOption(bool, "slow_tests", in.slow_tests);
     return opts;
@@ -140,7 +125,6 @@ fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, ds4_engine: bool, llama
 
 /// Optional native C/ObjC library groups linked into an engine/test module.
 const ModuleDeps = struct {
-    ds4: bool = true,
     llama: bool = true,
     ane: bool = true,
     mesh: bool = true,
@@ -151,12 +135,11 @@ const Shared = struct {
     build_options: *std.Build.Step.Options,
     build_options_mlx: *std.Build.Step.Options,
     mlx_stamp: *std.Build.Module,
-    ds4_metal_sources: *std.Build.Module,
     embedded: libs.Embedded,
     c_modules: libs.CModules,
 
     fn engineModule(s: Shared, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, root: []const u8, deps: ModuleDeps) *std.Build.Module {
-        const opts = if (deps.ds4 and deps.llama) s.build_options else s.build_options_mlx;
+        const opts = if (deps.llama) s.build_options else s.build_options_mlx;
         const mod = b.createModule(.{
             .root_source_file = b.path(root),
             .target = target,
@@ -165,7 +148,6 @@ const Shared = struct {
             .imports = &.{
                 .{ .name = "build_options", .module = opts.createModule() },
                 .{ .name = "mlx_stamp", .module = s.mlx_stamp },
-                .{ .name = "ds4_metal_sources", .module = s.ds4_metal_sources },
                 .{ .name = "mlx_steel_sources", .module = s.embedded.mlx_steel_sources },
                 .{ .name = "agent_skills", .module = s.embedded.agent_skills },
                 .{ .name = "stb", .module = s.c_modules.stb },
@@ -175,15 +157,6 @@ const Shared = struct {
 
         libs.addImageVendorSources(b, mod);
         if (deps.mesh) libs.addMeshVendorSources(b, mod);
-
-        // ds4 inference engine for DSV4-Flash (Metal backend, macOS only). See
-        // `lib/ds4/` submodule pinned at 9139e2a and `src/engines/ds4/bridge.zig`. Kernel
-        // sources are embedded via `lib/ds4_metal_sources.zig` and extracted at
-        // runtime to ~/.mlx-serve/ds4-metal/<hash>/.
-        if (deps.ds4) {
-            libs.addDs4Sources(b, mod);
-            mod.addIncludePath(b.path("lib/ds4"));
-        }
 
         // ANE prefill-MLP offload (perf-plan-aug-17 P5): objc bridge to the
         // private AppleNeuralEngine framework (dlopen'd at runtime — the probe

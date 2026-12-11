@@ -23,7 +23,6 @@ test {
     _ = @import("sdk/vision/qwen_vision_test.zig");
     _ = @import("sdk/vision/splice_test.zig");
     _ = @import("engines/mlx/kv/cache_ops.zig");
-    _ = @import("engines/ds4/engine.zig");
     _ = @import("host/plugins/loader.zig");
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
@@ -137,10 +136,6 @@ test {
     _ = @import("host/registry/pack_dir.zig");
     _ = @import("host/registry/registry.zig");
     _ = @import("engines/mlx/scheduler.zig");
-    if (@import("build_options").ds4_engine) {
-        _ = @import("engines/ds4/ffi.zig");
-        _ = @import("engines/ds4/bridge.zig");
-    }
     if (@import("build_options").llama_engine) {
         _ = @import("engines/llama/ffi.zig");
         _ = @import("engines/llama/bridge.zig");

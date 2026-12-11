@@ -1,5 +1,5 @@
 //! The engine contract: `run` opens fresh instances of one engine table and checks the rules of `engine.zig`
-//! on each. Every engine (ours, ds4, llama.cpp, ANE, the fakes) passes it; a failure is a named error.
+//! on each. Every engine (ours, llama.cpp, ANE, the fakes) passes it; a failure is a named error.
 
 const std = @import("std");
 const abi = @import("engine.zig");

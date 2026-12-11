@@ -460,7 +460,7 @@ struct ModelInfo {
     /// Empty string when talking to a pre-drafter-UX server build.
     var architecture: String = ""
     /// Which backend serves this entry, as the server reports it
-    /// (`meta.engine`: "mlx" | "llama" | "ds4" | "gguf" — "gguf" is an
+    /// (`meta.engine`: "mlx" | "llama" | "gguf" — "gguf" is an
     /// unloaded GGUF stub whose engine is only decided at load). Empty on
     /// servers that pre-date the field → `engine` falls back to inferring
     /// from `architecture`.
@@ -553,7 +553,7 @@ struct ModelInfo {
     /// `modality`: a media row's create pane ("image", "speech", "music", "sound",
     /// "video", "3d", "decisions", "diarization"); nil for a language model.
     var modality: String? = nil
-    /// `engines`: what can serve this pack ("mlx", "ane", "ds4", "llama") — the
+    /// `engines`: what can serve this pack ("mlx", "ane", "llama") — the
     /// Model Settings engine picker's choices. Empty on older servers.
     var engines: [String] = []
 
@@ -561,7 +561,7 @@ struct ModelInfo {
     /// empty-state and the "On Your Network" pickers count through this, not
     /// raw `capabilities`. Empty capabilities on a LAN entry means a peer
     /// running pre-26.7.11: those servers rendered a loaded GGUF (embedded
-    /// ds4/llama engine, no chat_template in the header) with
+    /// engine, no chat_template in the header) with
     /// capabilities:[], so the tray said "No models yet" while the user was
     /// chatting on the peer's model. Media entries always advertise their
     /// modality, so empty counts as chat and nothing else.
@@ -591,21 +591,16 @@ struct ModelInfo {
     /// so toggles that don't apply (e.g. MLX `--kv-quant` on a GGUF target)
     /// are hidden instead of silently no-op'ing. The server's own
     /// `meta.engine` report wins; the `architecture` inference is the legacy
-    /// fallback for servers that pre-date the field, where it stays correct
-    /// (those builds serve deepseek_v4 ONLY via the embedded ds4 engine —
-    /// the NATIVE deepseek_v4 arch ships with the same release that added
-    /// `meta.engine`, and the two report the SAME architecture string).
+    /// fallback for servers that pre-date the field.
     var engine: ServerEngine {
         switch engineName {
         case "mlx": return .mlx
         case "mlx-gguf": return .mlxGguf
-        case "ds4": return .dsv4
         case "llama", "gguf": return .llama
         default: break // pre-field server or unknown future value → infer
         }
         switch architecture {
         case "gguf": return .llama
-        case "deepseek_v4": return .dsv4
         default: return .mlx
         }
     }
@@ -631,7 +626,6 @@ struct ModelInfo {
         switch engine {
         case .mlx: return "MLX"
         case .llama: return "GGUF"
-        case .dsv4: return "DS4"
         case .mlxGguf: return "MLX GGUF"
         }
     }
@@ -691,7 +685,7 @@ enum ModelSlotKind {
 
 /// Which embedded engine is serving the active model. The mlx-serve binary
 /// picks this at load time based on the model file/dir layout (`.gguf` →
-/// llama.cpp or ds4; `.safetensors` dir → MLX), so the Swift app reads
+/// llama.cpp; `.safetensors` dir → MLX), so the Swift app reads
 /// `ModelInfo.engine` to decide which knobs are relevant. The Settings UI
 /// uses this to show MLX-only sections (PLD/drafter/KV-quant) only when
 /// they actually do something, and to surface a GGUF-specific section
@@ -699,10 +693,8 @@ enum ModelSlotKind {
 enum ServerEngine: String, CaseIterable {
     /// MLX safetensors path (default).
     case mlx
-    /// Embedded llama.cpp engine (any `.gguf` except DSV4-Flash).
+    /// Embedded llama.cpp engine (any `.gguf`).
     case llama
-    /// Embedded ds4 engine (DeepSeek-V4-Flash GGUF).
-    case dsv4
     /// A `.gguf` served on the MLX path by lib/mlx-serve-gguf (`--mlx-gguf`).
     case mlxGguf
 
@@ -960,20 +952,16 @@ enum ModelKind: String, Codable, Hashable {
 
 /// Which embedded engine serves a model. Mirrors the server's auto-routing:
 /// safetensors dirs run on the native MLX path; `.gguf` files route to the
-/// embedded llama.cpp engine, except DeepSeek-V4-Flash which routes to ds4
-/// (`model_discovery.isDs4GgufBasename`, surfaced client-side as
-/// `DownloadManager.ggufModelType` → `deepseek_v4`).
+/// embedded llama.cpp engine.
 enum ModelEngine: String, Hashable {
     case mlx
     case llamaCpp
-    case ds4
 
     /// Compact tag for picker-row disambiguation.
     var shortLabel: String {
         switch self {
         case .mlx: "MLX-Serve"
         case .llamaCpp: "GGUF"
-        case .ds4: "DS4"
         }
     }
 
@@ -984,7 +972,6 @@ enum ModelEngine: String, Hashable {
         switch self {
         case .mlx: "MLX"
         case .llamaCpp: "GGUF"
-        case .ds4: "GGUF·DS4"
         }
     }
 
@@ -993,7 +980,6 @@ enum ModelEngine: String, Hashable {
         switch self {
         case .mlx: "MLX-Serve"
         case .llamaCpp: "GGUF · llama.cpp"
-        case .ds4: "GGUF · DS4"
         }
     }
 }
@@ -1220,8 +1206,7 @@ struct LocalModel: Identifiable, Hashable {
     /// Defaults to `.mlx` (MLX-Serve) whenever the engine can't be
     /// positively determined — only a `.gguf` path routes elsewhere.
     var engine: ModelEngine {
-        guard path.lowercased().hasSuffix(".gguf") else { return .mlx }
-        return modelType == "deepseek_v4" ? .ds4 : .llamaCpp
+        path.lowercased().hasSuffix(".gguf") ? .llamaCpp : .mlx
     }
 
     /// What every picker and list row shows. For a GGUF quant that's the repo
@@ -1303,7 +1288,7 @@ struct GemmaModelOption: Identifiable {
     let sizeEstimate: String
     /// Optional explicit GGUF filename within `repoId`. When non-nil the
     /// downloader resolves a single `.gguf` artifact and the server loads it
-    /// through the embedded ds4 engine instead of the MLX/safetensors path.
+    /// through the embedded llama.cpp engine instead of the MLX/safetensors path.
     let ggufFilename: String?
 
     init(id: String, displayName: String, repoId: String, sizeEstimate: String, ggufFilename: String? = nil) {

@@ -68,7 +68,7 @@ struct ModelOverride: Equatable {
     /// `ane`: serve the model on the Neural Engine instead of the GPU. Read for
     /// files written before `engine`; the engine picker clears it.
     var ane: Bool?
-    /// `engine`: what serves the model ("mlx", "ane", "ds4", "llama"; the row's
+    /// `engine`: what serves the model ("mlx", "ane", "llama"; the row's
     /// `engines` lists the choices). nil leaves it to the server.
     var engine: String?
     /// `loopcd` as stored: a mode name (`LoopCdChoice`) or a tuned `{mode, omega, ref_pass}` object, kept as written.

@@ -346,38 +346,14 @@ pub const DiscoveryResult = struct {
     }
 };
 
-/// True if a `.gguf` basename is the DeepSeek-V4-Flash model served by the ds4
-/// engine (case-insensitive `deepseek-v4-flash` prefix). Every other GGUF routes
-/// to the generic llama.cpp engine — libllama can't load the DSV4-Flash
-/// architecture, which is why ds4 exists. Mirrors the Swift app's
-/// `isSupportedDsv4Gguf` so client and server agree on which GGUFs are ds4.
-pub fn isDs4GgufBasename(name: []const u8) bool {
-    const prefix = "deepseek-v4-flash";
-    if (name.len < prefix.len) return false;
-    for (prefix, 0..) |c, i| {
-        if (std.ascii.toLower(name[i]) != c) return false;
-    }
-    return true;
-}
-
 pub const isMmprojGgufBasename = gguf_files.isMmprojGgufBasename;
 
 pub const isMtpGgufBasename = gguf_files.isMtpGgufBasename;
 
 pub const isGgufSidecarBasename = gguf_files.isGgufSidecarBasename;
 
-/// Full path to the ds4 MTP draft-head GGUF sitting beside `model_file_path`
-/// (the primary quant), or null when there is none. Caller owns the returned
-/// slice. Used to auto-enable ds4 speculative decode: the app downloads the MTP
-/// file into the same folder as the chosen quant, and the engine finds it here.
-pub fn findDs4MtpSidecar(io: std.Io, allocator: std.mem.Allocator, model_file_path: []const u8) ?[]u8 {
-    const dir_path = std.fs.path.dirname(model_file_path) orelse return null;
-    return firstMtpGgufIn(io, allocator, dir_path, std.fs.path.basename(model_file_path));
-}
-
 /// The MLX GGUF engine and the llama.cpp engine find a head the same way.
 pub const findLlamaMtpSidecar = gguf_files.findMtpSidecar;
-const firstMtpGgufIn = gguf_files.firstMtpGgufIn;
 
 const asciiContainsIgnoreCase = gguf_files.asciiContainsIgnoreCase;
 
@@ -1608,26 +1584,6 @@ test "probeModelDir accepts a GGUF dir (register-by-path / /api/pull)" {
     try testing.expectEqual(@as(?u64, 8), probe.bytes_on_disk);
 }
 
-test "findDs4MtpSidecar never returns the model file itself" {
-    const io = std.testing.io;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "Flash-Next-IQ2-MTP.gguf", .data = "x" });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &path_buf);
-    const model = try std.fmt.allocPrint(allocator, "{s}/Flash-Next-IQ2-MTP.gguf", .{path_buf[0..root_len]});
-    defer allocator.free(model);
-
-    try testing.expectEqual(@as(?[]u8, null), findDs4MtpSidecar(io, allocator, model));
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "Flash-Next-MTP-Q8.gguf", .data = "x" });
-    const found = findDs4MtpSidecar(io, allocator, model) orelse return error.TestExpectedSidecar;
-    defer allocator.free(found);
-    try testing.expectEqualStrings("Flash-Next-MTP-Q8.gguf", std.fs.path.basename(found));
-}
-
 test "findLlamaMtpSidecar: an mtp- head beside the model, in MTP/ inside, or in MTP/ next to its quant folder" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1839,17 +1795,6 @@ test "lessThanById sorts ascending" {
     try testing.expect(!lessThanById({}, a, a));
 }
 
-test "isDs4GgufBasename routes DSV4 to ds4 and everything else to llama" {
-    // DeepSeek-V4-Flash → ds4 (case-insensitive).
-    try testing.expect(isDs4GgufBasename("DeepSeek-V4-Flash-Q4_K_M.gguf"));
-    try testing.expect(isDs4GgufBasename("deepseek-v4-flash-bf16.gguf"));
-    // Any other GGUF → llama.cpp engine.
-    try testing.expect(!isDs4GgufBasename("qwen2.5-0.5b-instruct-q4_k_m.gguf"));
-    try testing.expect(!isDs4GgufBasename("Meta-Llama-3.1-8B-Instruct.Q4_K_M.gguf"));
-    try testing.expect(!isDs4GgufBasename("deepseek-v3-chat.gguf")); // V3, not V4-Flash
-    try testing.expect(!isDs4GgufBasename("short.gguf"));
-}
-
 test "isMmprojGgufBasename catches the multimodal-projection sidecars" {
     // Real mmproj files seen in the wild (Gemma 4 VL, Qwen 3.6 VL, ...).
     try testing.expect(isMmprojGgufBasename("mmproj-gemma-4-E4B-it-BF16.gguf"));
@@ -1886,7 +1831,7 @@ test "isGgufSidecarBasename also rejects the tokenizer sidecars" {
     try testing.expect(isGgufSidecarBasename("qwen3-tts-tokenizer-f16.gguf"));
     try testing.expect(isGgufSidecarBasename("TOKENIZER-f16.gguf"));
 
-    // MTP draft-head sidecar (llama.cpp / ds4 speculative decode) — live in
+    // MTP draft-head sidecar (llama.cpp speculative decode) — live in
     // antirez/deepseek-v4-gguf, sitting beside the chat quants. Not a chat
     // model; it must never appear as a selectable quant.
     try testing.expect(isGgufSidecarBasename("DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf"));
@@ -1901,11 +1846,9 @@ test "isGgufSidecarBasename also rejects the tokenizer sidecars" {
     try testing.expect(!isMtpGgufBasename("mmproj-F16.gguf"));
     try testing.expect(!isMtpGgufBasename("DeepSeek-V4-Flash-IQ2XXS-chat-v2.gguf"));
 
-    // DSpark support GGUF (upstream lib/ds4 `download_model.sh dspark-support`
-    // → `DeepSeek-V4-Flash-DSpark-support.gguf`): the 0731 replacement for the
-    // legacy MTP sidecar. It must be FOUND by the draft matcher (ds4 loads it
-    // via --mtp and `--dspark` selects the runtime) AND filtered as a sidecar
-    // — its name starts with "deepseek-v4-flash", so without the filter it
+    // DSpark support GGUF (`DeepSeek-V4-Flash-DSpark-support.gguf`): the
+    // replacement for the legacy MTP sidecar. It must be FOUND by the draft
+    // matcher AND filtered as a sidecar — its name starts with "deepseek-v4-flash", so without the filter it
     // classifies as a servable chat quant and becomes a pickable tray entry
     // that can only fail.
     try testing.expect(isMtpGgufBasename("DeepSeek-V4-Flash-DSpark-support.gguf"));

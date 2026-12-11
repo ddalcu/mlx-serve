@@ -2,13 +2,12 @@
 //! Linux MLX (Vulkan backend) + mlx-c pair staged into lib/mlx by
 //! scripts/build-mlx-linux.sh. Mirrors the macOS graph minus everything
 //! Apple-specific:
-//!   - ds4 on its CUDA backend (scripts/build-ds4-linux.sh) and llama.cpp's
-//!     CUDA release (scripts/fetch-llama.sh) instead of Metal; no ANE;
+//!   - llama.cpp's CUDA release (scripts/fetch-llama.sh) instead of Metal; no ANE;
 //!   - no IOKit/Metal frameworks, no metallib fingerprint (round_cost mixes
 //!     exe bytes only when git_sha is empty, and mixMlxArtifacts no-ops
 //!     without dyld);
 //!   - system libwebp instead of Homebrew.
-//! Windows reuses this graph without ds4, libwebp or Bonjour (src/windows_stubs.c), linking the
+//! Windows reuses this graph without libwebp or Bonjour (src/windows_stubs.c), linking the
 //! MSVC-built mlx + mlx-c staged in lib/mlx-win/{include,lib} and llama.cpp's release DLLs.
 //! `-Dunits` compiles the host, the MLX engine and the plugin groups as parallel objects, as on macOS
 //! (`macos.addServer`).
@@ -33,12 +32,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     build_options.addOption([]const u8, "version", version);
     build_options.addOption(bool, "mas", false);
     build_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
-    build_options.addOption([]const u8, "ds4_commit", b.option([]const u8, "ds4-commit", "Pinned ds4 submodule short commit") orelse config.readDs4Commit(b) orelse "unknown");
     build_options.addOption([]const u8, "llama_tag", config.readLlamaTag(b) orelse "unknown");
     build_options.addOption([]const u8, "git_sha", "");
     build_options.addOption(bool, "ios", false);
     build_options.addOption(bool, "units", units);
-    build_options.addOption(bool, "ds4_engine", !windows);
     build_options.addOption(bool, "llama_engine", true);
     // The corpus replay and benchmark tests run tens of seconds in Debug (#639), so
     // `zig build test` skips them and `zig build test -Dslow-tests` runs them.
@@ -84,11 +81,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             continue;
         }
         libs.addMlxLib(b, mod);
-        libs.addDs4LinuxLib(b, mod);
         libs.addLlamaLib(b, mod);
         // ELF has no @loader_path: the Mach-O rpaths emitted above are inert here,
         // so the loader never finds libmlxc.so. Mirror them in $ORIGIN form.
-        for ([_][]const u8{ "mlx/lib", "llama/lib", "ds4-linux" }) |dir| {
+        for ([_][]const u8{ "mlx/lib", "llama/lib" }) |dir| {
             mod.addRPath(.{ .cwd_relative = b.fmt("$ORIGIN/../../lib/{s}", .{dir}) });
             mod.addRPath(.{ .cwd_relative = b.fmt("$ORIGIN/../../../lib/{s}", .{dir}) });
         }
@@ -108,7 +104,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .win32_manifest = if (windows) b.path("src/windows/mlx-serve.manifest") else null,
     });
     // Warm-run trade-off: `linker_allow_shlib_undefined` skips transitive CUDA/BLAS shared-lib
-    // resolution in libds4.so/libmlx.so at link time; CI verifies direct DT_NEEDED/RUNPATH via `readelf -d`
+    // resolution in libmlx.so at link time; CI verifies direct DT_NEEDED/RUNPATH via `readelf -d`
     // on every run and runs `ldd` on cold builds.
     if (!windows) exe.linker_allow_shlib_undefined = true;
     const units_step = b.step("units", "Compile every unit (-Dunits: host, engine, plugin groups) without linking");
@@ -212,9 +208,8 @@ fn verifyMlxStageLinux(b: *std.Build) void {
         );
         std.process.exit(1);
     }
-    // The embedded engines (ds4 on CUDA, llama.cpp's CUDA release).
+    // The embedded engine (llama.cpp's CUDA release).
     for ([_][2][]const u8{
-        .{ "lib/ds4-linux/libds4.so", "git submodule update --init lib/ds4 && ./scripts/build-ds4-linux.sh" },
         .{ "lib/llama/lib/libllama.so", "./scripts/fetch-llama.sh" },
     }) |stage| {
         root.access(b.graph.io, stage[0], .{}) catch {

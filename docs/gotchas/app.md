@@ -249,7 +249,7 @@ Guard: `ChatQuickSwitchTests`.
 Defect: continuing a regenerated reply grew its pager from 2/2 to 3/3; a continuation's usage replaced the reply's
 token count. Cause: the one turn exit could not tell a continuation from a regeneration; `continueReply` opens with
 `stop()`, itself a turn exit, so a mark set before it is consumed at once. Fix: `markContinuing` set after `stop`,
-usage added (`addingCompletionTokens:`), and Continue is offered only where the engine can continue (ds4 cannot).
+usage added (`addingCompletionTokens:`).
 Guard: `ContinuedReplyBookkeepingTests`, `ContinueReplyTests`.
 
 ### A typed `onDrop(of:)` never saw the Create panes' drops

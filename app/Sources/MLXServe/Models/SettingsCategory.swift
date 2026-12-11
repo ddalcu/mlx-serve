@@ -26,7 +26,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     /// Always listed — the media rows apply to generation models, which are
     /// not the text `engine` the other gates key on.
     case neuralEngine
-    /// Every embedded engine's launch flags: mlx-serve-gguf, llama.cpp, ds4.
+    /// Every embedded engine's launch flags: mlx-serve-gguf, llama.cpp.
     case engines
     case requestDefaults
     case interface

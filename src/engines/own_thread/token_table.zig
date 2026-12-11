@@ -1,5 +1,5 @@
 //! Each token's bytes, decoded once on first ask and kept for the engine's lifetime: `Engine.token_bytes` for a
-//! GGUF engine whose own lookup hands back a fresh copy per call (ds4, llama.cpp). Safe from any thread.
+//! GGUF engine whose own lookup hands back a fresh copy per call (llama.cpp). Safe from any thread.
 
 const std = @import("std");
 const io = @import("book.zig").io;

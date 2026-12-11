@@ -15,7 +15,7 @@ const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 
 /// What can serve a model; the per-model `engine` setting (Model Settings' engine picker) and each
 /// `/v1/models` row's `engines` use these names. No setting leaves the choice to the server.
-pub const Engine = enum { mlx, ane, ds4, llama };
+pub const Engine = enum { mlx, ane, llama };
 
 pub const Override = struct {
     ctx_size: ?u32 = null,
@@ -56,14 +56,13 @@ pub const Override = struct {
         return switch (o.engine orelse return o.ane) {
             .ane => true,
             .mlx => false,
-            .ds4, .llama => o.ane,
+            .llama => o.ane,
         };
     }
 
     /// The embedded engine the setting forces on a GGUF, if it names one.
     pub fn ggufEngine(o: Override) ?engine_pick.Engine {
         return switch (o.engine orelse return null) {
-            .ds4 => .ds4,
             .llama => .llama,
             .mlx, .ane => null,
         };
@@ -724,8 +723,8 @@ test "model_settings: engine names an engine; it outranks the ane switch and for
     try std.testing.expectEqual(@as(?bool, true), a.aneChoice());
     try std.testing.expectEqual(@as(?engine_pick.Engine, null), a.ggufEngine());
     try std.testing.expectEqual(@as(?bool, false), s.lookup(t, "/m/b").aneChoice());
-    try std.testing.expectEqual(@as(?engine_pick.Engine, .ds4), s.lookup(t, "/m/c").ggufEngine());
-    try std.testing.expectEqual(@as(?bool, null), s.lookup(t, "/m/c").aneChoice());
+    // A removed engine's name reads as no setting.
+    try std.testing.expect(s.lookup(t, "/m/c").isEmpty());
     try std.testing.expectEqual(@as(?engine_pick.Engine, .llama), s.lookup(t, "/m/d").ggufEngine());
     try std.testing.expectEqual(@as(?bool, true), s.lookup(t, "/m/d").aneChoice());
     try std.testing.expect(s.lookup(t, "/m/e").isEmpty());

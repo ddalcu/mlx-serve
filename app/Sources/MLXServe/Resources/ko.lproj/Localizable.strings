@@ -1416,7 +1416,6 @@
 "Map → photo" = "맵 → 사진";
 "Modern pop" = "모던 팝";
 "896 × 1152 (portrait 3:4)" = "896 × 1152 (세로 3:4)";
-"Embedded ds4 engine (DeepSeek-V4-Flash), pinned commit." = "내장 ds4 엔진(DeepSeek-V4-Flash), 고정 커밋.";
 "Nothing was recorded." = "녹음된 내용이 없습니다.";
 "Resolved each time the app starts, so it keeps up as you switch models." = "앱이 시작될 때마다 새로 결정되므로 모델을 전환해도 따라갑니다.";
 "running" = "실행 중";
@@ -1533,7 +1532,6 @@
 "daydreaming" = "상상의 나래를 펴는 중";
 "Remove photo" = "사진 제거";
 "wrangling" = "생각을 정리하는 중";
-"SSD weight streaming" = "SSD 가중치 스트리밍";
 "gallivanting" = "생각 여행 중";
 "manifesting" = "구체화 중";
 "832 × 1216 (portrait 2:3)" = "832 × 1216 (세로 2:3)";
@@ -2037,7 +2035,6 @@
 "Engines" = "엔진";
 "GGUF files on MLX itself. Experimental." = "MLX에서 직접 실행하는 GGUF 파일입니다. 실험적 기능입니다.";
 "Serves every other .gguf file. Its own kernels and KV layout, so the MLX rows do not apply." = "그 밖의 모든 .gguf 파일을 실행합니다. 자체 커널과 KV 레이아웃을 쓰므로 MLX 항목은 적용되지 않습니다.";
-"Serves DeepSeek-V4-Flash GGUF files." = "DeepSeek-V4-Flash GGUF 파일을 실행합니다.";
 "Serve GGUF files on MLX (experimental)" = "MLX에서 GGUF 파일 실행(실험적)";
 "Open %@ in Decisions" = "의사결정에서 %@ 열기";
 "Refer to the pictures by number — the source is image 1, references follow in order: “replace the face of the man in image 1 with the face from image 2”. Click a picture to drop its name into the prompt." = "그림은 번호로 지칭하세요 — 원본이 image 1이고 참조 그림이 순서대로 이어집니다: “replace the face of the man in image 1 with the face from image 2”. 그림을 클릭하면 그 이름이 프롬프트에 삽입됩니다.";
@@ -2201,8 +2198,7 @@
 "How many requests llama.cpp answers at once, each with its own memory." = "llama.cpp가 동시에 답하는 요청 수이며, 요청마다 메모리를 따로 씁니다.";
 "How many tokens to guess ahead for GGUF models with an MTP head; 0 turns it off." = "MTP 헤드가 있는 GGUF 모델에서 미리 추측할 토큰 수이며, 0이면 끕니다.";
 "How much of a prompt llama.cpp reads at a time; larger is faster but uses more memory." = "llama.cpp가 프롬프트를 한 번에 읽는 양으로, 클수록 빠르지만 메모리를 더 씁니다.";
-"How many prompt tokens MLX and ds4 read at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts." = "MLX와 ds4가 프롬프트 토큰을 한 번에 읽는 수입니다. 클수록 긴 프롬프트에서 빠를 수 있지만 프롬프트 캐시의 메모리가 조금 줄고, 작을수록 아주 긴 프롬프트에서 GPU 시간 초과를 막을 수 있습니다.";
-"Read a DeepSeek-V4 GGUF from disk so it runs, a bit slower, on Macs with less memory. MLX packs always load fully into memory." = "DeepSeek-V4 GGUF를 디스크에서 읽어 메모리가 적은 Mac에서도 조금 느리게 실행합니다. MLX 패키지는 항상 전부 메모리에 로드됩니다.";
+"How many prompt tokens MLX reads at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts." = "MLX가 프롬프트 토큰을 한 번에 읽는 수입니다. 클수록 긴 프롬프트에서 빠를 수 있지만 프롬프트 캐시의 메모리가 조금 줄고, 작을수록 아주 긴 프롬프트에서 GPU 시간 초과를 막을 수 있습니다.";
 "Remember recent prompts so repeats start faster; 0 turns it off." = "최근 프롬프트를 기억해 반복될 때 더 빨리 시작하며, 0이면 끕니다.";
 "What's new in each version." = "각 버전의 새로운 점입니다.";
 "A star helps other people find mlx-serve." = "별을 누르면 다른 사람이 mlx-serve를 찾는 데 도움이 됩니다.";

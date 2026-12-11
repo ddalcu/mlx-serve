@@ -247,7 +247,7 @@ pub fn handleAnthropicMessages(
     body: []const u8,
     lm: *LoadedModel,
 ) !void {
-    // No `lm.transformer.?` — engine-backed (GGUF/ds4) models have a null
+    // No `lm.transformer.?` — engine-backed (GGUF) models have a null
     // transformer; the only gate below uses `config.has_hybrid_layers`.
     const tok = lm.tokenizer.?;
     const chat_config = lm.chat_config.?;

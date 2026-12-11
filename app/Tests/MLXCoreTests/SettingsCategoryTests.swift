@@ -19,7 +19,7 @@ final class SettingsCategoryTests: XCTestCase {
     /// engines that are not loaded yet, so hiding them by the active engine
     /// left the user unable to opt into the next one.
     func testEnginesIsListedForEveryEngine() {
-        for engine: ServerEngine? in [nil, .mlx, .llama, .dsv4] {
+        for engine: ServerEngine? in [nil, .mlx, .llama] {
             XCTAssertTrue(SettingsCategory.visible(engine: engine, selfUpdate: true).contains(.engines),
                           "Engines must stay reachable on \(String(describing: engine))")
         }
@@ -36,7 +36,7 @@ final class SettingsCategoryTests: XCTestCase {
     /// MLX-only ones), so it's listed for every engine — its universal rows
     /// always apply, and only the MLX-only rows inside it come and go.
     func testPerformanceIsListedForEveryEngine() {
-        for engine: ServerEngine? in [nil, .mlx, .llama, .dsv4] {
+        for engine: ServerEngine? in [nil, .mlx, .llama] {
             XCTAssertTrue(SettingsCategory.visible(engine: engine, selfUpdate: true).contains(.performance),
                           "Performance must stay reachable on \(String(describing: engine))")
         }

@@ -102,8 +102,8 @@ fn getQsaSelectKernel() !mlx.mlx_fast_metal_kernel {
 }
 
 /// Minimum pooled block count where early threadgroup compaction engages on NAX 11-bit
-/// prefill sheets (~160K context at block size 4, where the f32 score sheet spills L2).
-pub const QSA_SELECT_COMPACT_MIN_NB: c_int = 40960;
+/// prefill sheets (~98K context at block size 4, where the f32 score sheet spills L2).
+pub const QSA_SELECT_COMPACT_MIN_NB: c_int = 24576;
 
 pub fn qsaSelectCompactFor(rows: c_int, nb: c_int, nax: bool) c_int {
     return if (nax and qsaSelectDigitBits(rows) != 8 and nb >= QSA_SELECT_COMPACT_MIN_NB) 1 else 0;
@@ -1281,17 +1281,17 @@ test "qsa select tg policy: a pure function of rows, forced width wins" {
     try testing.expectEqual(@as(c_int, 256), qsaSelectTgFor(256));
     try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(255));
     try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(64));
-    // Compact mode and 512-thread long-context width require both NAX and nb >= 40960.
-    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, 40959, true));
-    try testing.expectEqual(@as(c_int, 1), qsaSelectCompactFor(256, 40960, true));
-    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, 40960, false));
+    // Compact mode and 512-thread long-context width require both NAX and nb >= QSA_SELECT_COMPACT_MIN_NB.
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB - 1, true));
+    try testing.expectEqual(@as(c_int, 1), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB, false));
     try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(8, 65536, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, 40959, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(512, 40959, true));
-    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(256, 40960, true));
-    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(512, 40960, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(1024, 40960, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, 40960, false));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB - 1, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(512, QSA_SELECT_COMPACT_MIN_NB - 1, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(512, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(1024, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, false));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(63));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(16));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(1));

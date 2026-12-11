@@ -570,7 +570,7 @@ pub fn serve(
     }
 
     // ── LAN sharing/discovery (src/host/lan/lan.zig): started HERE — the one chokepoint
-    //    every serve path (model/headless/gen/ds4/llama) flows through — so the
+    //    every serve path (model/headless/gen/llama) flows through — so the
     //    advertised port is always the bound port. Bonjour being unavailable
     //    degrades to a warning; it must never kill the server.
     if (g_lan_share_spec != null or g_lan_discover) {

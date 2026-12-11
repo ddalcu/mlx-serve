@@ -1,12 +1,12 @@
 #!/bin/bash
 # test_validator_matrix.sh — API-compliance + agentic matrix per architecture (gemma4, gemma3, qwen3_5 dense and MoE,
-# qwen3_moe, a llama.cpp GGUF, a ds4 GGUF): llmprobe's /v1/responses + chat + messages suites, then pi's 2-turn html
+# qwen3_moe, a llama.cpp GGUF): llmprobe's /v1/responses + chat + messages suites, then pi's 2-turn html
 # agent case through tests/pi_integration_run.sh.
 #
-#   VALIDATOR_MODELS=gemma4,ds4 ./tests/test_validator_matrix.sh   # SKIP_PI=1 / SKIP_PROBE=1, BINARY, PORT, LLMPROBE_DIR
+#   VALIDATOR_MODELS=gemma4,e4b-gguf ./tests/test_validator_matrix.sh   # SKIP_PI=1 / SKIP_PROBE=1, BINARY, PORT, LLMPROBE_DIR
 #
-# One model at a time; missing weights skip. It pkills EVERY serving mlx-serve up front (the app's too: the 81 GB
-# ds4 pack cannot sit beside another). Logs and summary.tsv in tests/validator-results/; exit 1 on any failure.
+# One model at a time; missing weights skip. It pkills EVERY serving mlx-serve up front (the app's too: a large
+# pack cannot sit beside another). Logs and summary.tsv in tests/validator-results/; exit 1 on any failure.
 
 set -uo pipefail
 source "$(dirname "$0")/lib/server.sh"
@@ -33,7 +33,6 @@ MODELS=(
     "qwen36-moe|Qwen3.6 35B-A3B 6-bit (qwen3_5_moe)|$HOME/.mlx-serve/models/mlx-community/Qwen3.6-35B-A3B-6bit|html-qwen-think|150"
     "qwen3-coder|Qwen3-Coder 30B-A3B 8-bit (qwen3_moe)|$HOME/.mlx-serve/models/mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit|html-coder|150"
     "e4b-gguf|Gemma 4 E4B GGUF (llama engine)|$HOME/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf|html-e4b-gguf|150"
-    "ds4|DeepSeek-V4-Flash GGUF (ds4 engine)|$HOME/.mlx-serve/models/antirez/deepseek-v4-gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf|html-ds4|240"
 )
 
 if [[ -n "${VALIDATOR_MODELS:-}" ]]; then

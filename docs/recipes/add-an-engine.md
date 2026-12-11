@@ -1,6 +1,6 @@
 # Add an engine
 
-An engine owns a runtime (ds4, llama.cpp, the ANE); the host talks to it only through `src/abi/engine.zig`.
+An engine owns a runtime (llama.cpp, the ANE); the host talks to it only through `src/abi/engine.zig`.
 
 1. Add `src/engines/<name>/` with an adapter over the runtime; a runtime with its own thread reuses
    `src/engines/own_thread/`.

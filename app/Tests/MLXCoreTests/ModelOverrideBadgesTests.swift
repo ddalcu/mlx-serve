@@ -25,7 +25,7 @@ final class ModelOverrideBadgesTests: XCTestCase {
         XCTAssertEqual(badges(o, engines: ["mlx"]), [], "a stored value on a model the engine cannot take is not in effect")
         XCTAssertEqual(badges(o).map(\.text), ["ANE"], "with no server row the stored choice shows")
         o.engineChoice = "llama"
-        XCTAssertEqual(badges(o, engines: ["llama", "ds4"]).map(\.text), ["llama.cpp"])
+        XCTAssertEqual(badges(o, engines: ["llama"]).map(\.text), ["llama.cpp"])
         o.engineChoice = nil
         XCTAssertEqual(badges(o, engines: ["mlx", "ane"]), [])
     }
