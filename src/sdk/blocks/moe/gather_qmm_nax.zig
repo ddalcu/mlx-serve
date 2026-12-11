@@ -224,6 +224,10 @@ pub fn wtArg(wt: mlx.mlx_array) mlx.mlx_array {
 }
 
 fn launchMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pair: ?Pair, bits: u32, group: u32, mx: bool, p: Plan, s: mlx.mlx_stream) !mlx.mlx_array {
+    return launchMappedWithTiles(x, row_map, w, sc, bi, idx, pair, null, bits, group, mx, p, s);
+}
+
+fn launchMappedWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pair: ?Pair, pre_tiles: ?Tiles, bits: u32, group: u32, mx: bool, p: Plan, s: mlx.mlx_stream) !mlx.mlx_array {
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     const m = mlx.getShape(idx)[0];
@@ -231,8 +235,12 @@ fn launchMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: 
     const up_off: c_int = if (pair) |v| v.up_off else 0;
     const n = ws[1] - up_off;
     const k = xs[2];
-    const t = try scanTiles(idx, m, e, p.bm, s);
-    defer t.deinit();
+    var own_tiles: ?Tiles = null;
+    defer if (own_tiles) |t| t.deinit();
+    const t = pre_tiles orelse blk: {
+        own_tiles = try scanTiles(idx, m, e, p.bm, s);
+        break :blk own_tiles.?;
+    };
     const params = mlx.mlx_array_new_data(&[_]c_int{ if (pair != null) n * 2 else n, k, up_off }, &[_]c_int{3}, 1, .int32);
     defer _ = mlx.mlx_array_free(params);
     const pw = if (pair) |v| v.w else w;
@@ -615,12 +623,17 @@ fn validWt(row_wt: ?mlx.mlx_array, idx: mlx.mlx_array) bool {
 }
 
 pub fn sortedGateUp(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, null, bits, group, mx, nax_available, false, s);
+    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, null, null, 0, bits, group, mx, nax_available, false, s);
 }
 
 /// `sortedGateUp` for non-verify calls with under four rows an expert (`sortedGatherPrompt`).
 pub fn sortedGateUpPrompt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, null, bits, group, mx, nax_available, true, s);
+    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, null, null, 0, bits, group, mx, nax_available, true, s);
+}
+
+/// `sortedGateUpPrompt` reusing pre-scanned expert tiles when `pre_tiles` matches the chosen `plan.bm`.
+pub fn sortedGateUpPromptWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, null, pre_tiles, pre_bm, bits, group, mx, nax_available, true, s);
 }
 
 var scaled_engaged_logged = false;
@@ -628,16 +641,16 @@ var scaled_engaged_logged = false;
 /// `sortedGateUp` with each expert's own gate / up scale in the epilogue (`ExpertScales`): the two gathers, the
 /// `scaleExperts` multiplies and the SwiGLU (clamped under `limit`) of the split path in one dispatch, bit for bit.
 pub fn sortedGateUpScaled(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, scales: ExpertScales, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, scales, null, bits, group, mx, nax_available, false, s);
+    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, scales, null, null, 0, bits, group, mx, nax_available, false, s);
 }
 
 /// `sortedGateUp` with per-row routing weights `row_wt` (`[M]` f32) multiplied into the rounded activation.
 pub fn sortedGateUpWeighted(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, row_wt: mlx.mlx_array, limit: u32, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, row_wt, bits, group, mx, nax_available, false, s);
+    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, row_wt, null, 0, bits, group, mx, nax_available, false, s);
 }
 
 /// The paired gather over two banks with the per-expert scales `scales` and the per-row weights `row_wt` (null: none).
-fn sortedGateUpAll(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, scales: ExpertScales, row_wt: ?mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+fn sortedGateUpAll(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, scales: ExpertScales, row_wt: ?mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!nax_available or !mlx.streamIsGpu(s)) return null;
     if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, prompt) or !supported(x, up_w, up_sc, up_bi, idx, bits, group, mx, row_map, prompt)) return null;
     if (!std.mem.eql(c_int, mlx.getShape(w), mlx.getShape(up_w)) or @rem(mlx.getShape(w)[1], 32) != 0) return null;
@@ -647,7 +660,8 @@ fn sortedGateUpAll(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, s
     const weighted = row_wt != null;
     const key = mappedKey(x, w, idx, bits, group, mx, true);
     if (!armed(key, s) or !armedMapped(key, false, false, s) or !armedMapped(key, true, weighted, s)) return null;
-    const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = up_w, .sc = up_sc, .bi = up_bi, .sigtab = sigtab, .row_wt = row_wt orelse .{ .ctx = null }, .limit = limit, .scales = scales }, bits, group, mx, key.plan, s);
+    const use_tiles = if (pre_tiles != null and pre_bm == key.plan.bm) pre_tiles else null;
+    const out = try launchMappedWithTiles(x, row_map, w, sc, bi, idx, .{ .w = up_w, .sc = up_sc, .bi = up_bi, .sigtab = sigtab, .row_wt = row_wt orelse .{ .ctx = null }, .limit = limit, .scales = scales }, use_tiles, bits, group, mx, key.plan, s);
     if (scales.bits() != 0) {
         if (!scaled_engaged_logged) {
             scaled_engaged_logged = true;
@@ -1601,4 +1615,49 @@ test "segmented NAX sorted gather µbench vs stock at 8192-token chunks (diag gq
             std.debug.print("[gqmm-ubench] {s} M={d}: stock {d:.2} ms, port {d:.2} ms = {d:.3}x ({s} bm={d} bk={d} gx={d} pad={d}, {s})\n", .{ shape.name, rows, ms[0], ms[1], ms[0] / ms[1], @tagName(p.sched), p.bm, p.bk, p.gx, p.pad, if (try arraysEqual(got, ref, s)) @as([]const u8, "bit-equal") else "DIFFERS" });
         }
     }
+}
+
+test "sortedGateUpPromptWithTiles and sortedGatherPromptWithTiles match separate scans" {
+    try requireNax();
+    errdefer dropOwnLatch();
+    const s = mlx.gpuStream();
+    const tokens: c_int = 16;
+    const rows: c_int = tokens * 8;
+    const experts: c_int = 256;
+    const k: c_int = 256;
+    const n: c_int = 128;
+    const gate = try randomBank(experts, n, k, 4, 64, false, 0x3141, s);
+    defer gate.deinit();
+    const up = try randomBank(experts, n, k, 4, 64, false, 0x2718, s);
+    defer up.deinit();
+    const down = try randomBank(experts, k, n, 4, 64, false, 0x1618, s);
+    defer down.deinit();
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ tokens, 1, k }, 3, .bfloat16, 0, 0.5, gate.key, s));
+    var ids_data: [rows]u32 = undefined;
+    var map_data: [rows]u32 = undefined;
+    skewedRouting(&ids_data, @intCast(experts));
+    for (&map_data, 0..) |*m, i| m.* = @intCast(i % @as(usize, @intCast(tokens)));
+    const ids = mlx.mlx_array_new_data(&ids_data, &[_]c_int{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(ids);
+    const row_map = mlx.mlx_array_new_data(&map_data, &[_]c_int{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(row_map);
+    const sigtab = try @import("../hc/hc_prefill.zig").sigmoidTable(s);
+
+    const p = plan(rows, experts, k, n, true);
+    const tiles = try scanTiles(ids, rows, experts, p.bm, s);
+    defer tiles.deinit();
+
+    const ref_act = (try sortedGateUpPrompt(x, row_map, gate.w, gate.sc, gate.bi, up.w, up.sc, up.bi, ids, sigtab, 0, 4, 64, false, true, s)) orelse return error.GateUpDeclined;
+    defer _ = mlx.mlx_array_free(ref_act);
+    const got_act = (try sortedGateUpPromptWithTiles(x, row_map, gate.w, gate.sc, gate.bi, up.w, up.sc, up.bi, ids, sigtab, 0, tiles, p.bm, 4, 64, false, true, s)) orelse return error.GateUpTilesDeclined;
+    defer _ = mlx.mlx_array_free(got_act);
+    try expectBitEqual(got_act, ref_act, s);
+
+    const ref_down = (try sortedGatherPrompt(ref_act, down.w, down.sc, down.bi, ids, 4, 64, false, true, s)) orelse return error.DownDeclined;
+    defer _ = mlx.mlx_array_free(ref_down);
+    const got_down = (try sortedGatherPromptWithTiles(got_act, down.w, down.sc, down.bi, ids, tiles, p.bm, 4, 64, false, true, s)) orelse return error.DownTilesDeclined;
+    defer _ = mlx.mlx_array_free(got_down);
+    try expectBitEqual(got_down, ref_down, s);
 }

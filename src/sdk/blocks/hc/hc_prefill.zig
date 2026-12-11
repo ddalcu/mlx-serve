@@ -26,7 +26,7 @@ pub fn eligible(batch: c_int, seq: c_int, hc: u32, hidden: u32, inject: mlx.mlx_
 }
 
 fn geometry(batch: c_int, seq: c_int) bool {
-    if (seq == 1) return naxAvailable() and batch > 16 and batch <= MAX_BATCH_ROWS;
+    if (seq == 1) return naxAvailable() and batch >= 8 and batch <= MAX_BATCH_ROWS;
     return batch >= 1 and batch <= 2 and seq > 16 and seq <= @divTrunc(max_seq, batch);
 }
 

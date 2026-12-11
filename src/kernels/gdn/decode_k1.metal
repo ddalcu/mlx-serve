@@ -8,21 +8,22 @@ uint hv = threadgroup_position_in_grid.x / SPLIT;
 uint part = threadgroup_position_in_grid.x % SPLIT;
 uint hk = hv / GRP;
 uint batch_idx = threadgroup_position_in_grid.y;
-const device T* qkv_b = qkv + batch_idx * C;
-const device T* a_b = a_in + batch_idx * HV;
-const device T* b_b = b_in + batch_idx * HV;
-const device T* cs_b = conv_state + batch_idx * 3 * C;
-device T* co_b = conv_out + batch_idx * 3 * C;
-const device StT* si_b = state_in + batch_idx * HV * DV * DK;
-device StT* so_b = state_out + batch_idx * HV * DV * DK;
-device T* y_b = y + batch_idx * HV * DV;
+const device T* qkv_b = qkv + (size_t)batch_idx * C;
+const device T* a_b = a_in + (size_t)batch_idx * HV;
+const device T* b_b = b_in + (size_t)batch_idx * HV;
+const device T* cs_b = conv_state + (size_t)batch_idx * 3 * C;
+device T* co_b = conv_out + (size_t)batch_idx * 3 * C;
+const device StT* si_b = state_in + (size_t)batch_idx * HV * DV * DK;
+device StT* so_b = state_out + (size_t)batch_idx * HV * DV * DK;
+device T* y_b = y + (size_t)batch_idx * HV * DV;
 threadgroup float qs[DK], ks[DK], vs[DV];
 threadgroup float gb[2];
 uint row0 = part * RB + sg * R;
 float st[R][4];
 for (int j = 0; j < R; ++j) {
-  uint base = (hv * DV + row0 + j) * DK + lane * 4;
-  for (int i = 0; i < 4; ++i) st[j][i] = float(si_b[base + i]);
+  size_t base = ((size_t)hv * DV + row0 + j) * DK + lane * 4;
+  vec<StT, 4> sv = *(const device vec<StT, 4>*)(si_b + base);
+  for (int i = 0; i < 4; ++i) st[j][i] = float(sv[i]);
 }
 if (sg < 3) {
   uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
@@ -79,7 +80,7 @@ for (int j = 0; j < R; ++j) {
   float out = 0.0f;
   for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] + kk[i] * delta; out += st[j][i] * qq[i]; }
   out = simd_sum(out);
-  uint base = (hv * DV + dv) * DK + lane * 4;
-  for (int i = 0; i < 4; ++i) so_b[base + i] = static_cast<StT>(st[j][i]);
+  size_t base = ((size_t)hv * DV + dv) * DK + lane * 4;
+  *(device vec<StT, 4>*)(so_b + base) = vec<StT, 4>(static_cast<StT>(st[j][0]), static_cast<StT>(st[j][1]), static_cast<StT>(st[j][2]), static_cast<StT>(st[j][3]));
   if (lane == 0) y_b[hv * DV + dv] = static_cast<T>(out);
 }
