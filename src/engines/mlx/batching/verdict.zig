@@ -103,13 +103,10 @@ pub fn groupCtxMax(caches: []const *const KVCache) u32 {
 }
 
 /// Does the batched forward pad every slot's KV to the group's longest? GLM-5-Next attends per
-/// slot at any length, and on NAX qwen4_exp (head_dim == 256) also attends per slot below 1024,
-/// so neither has stacked-attention padding waste to cap.
+/// slot at any length, so it has no padding to cap.
 pub fn groupPadsKv(slot: *const Slot) bool {
     const cfg = slot.model.config orelse return true;
-    if (!cfg.caps().batch_pads_kv) return false;
-    if (@import("../../../mlx/device.zig").naxAvailable() and cfg.head_dim == 256 and cfg.longCtxGated()) return false;
-    return true;
+    return cfg.caps().batch_pads_kv;
 }
 
 /// The per-slot attention arm serves every batched trunk but qwen4's QSA reads.
