@@ -8,6 +8,8 @@ const kernelSource = kernel_text.source;
 pub const norm_source = kernelSource("kernels/hc/hc_prefill_norm.metal") ++ kernel_text.tg1024_tail;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
+const MAX_BATCH_ROWS = @import("../../bases/run.zig").MAX_BATCH_ROWS;
 
 var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var upmix_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -24,6 +26,7 @@ pub fn eligible(batch: c_int, seq: c_int, hc: u32, hidden: u32, inject: mlx.mlx_
 }
 
 fn geometry(batch: c_int, seq: c_int) bool {
+    if (seq == 1) return naxAvailable() and batch > 16 and batch <= MAX_BATCH_ROWS;
     return batch >= 1 and batch <= 2 and seq > 16 and seq <= @divTrunc(max_seq, batch);
 }
 
