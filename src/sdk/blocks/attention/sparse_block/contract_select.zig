@@ -233,7 +233,7 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{ .size = 16 }, .{ .size = 1024, .min = KB + 1 }, .{ .size = KB } },
         // Decode just past the budget and below the split floor, a verify step, standard 11-bit
         // prefill (COMPACT=0), and long-context prefill (nb >= 40960, COMPACT=1 at both 512 and 256 threads).
-        .served = &.{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 1, .n = 20000, .k = KB }, .{ .rows = 8, .n = 4096, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB }, .{ .rows = 256, .n = 40960, .k = KB }, .{ .rows = 1024, .n = 40960, .k = KB } },
+        .served = &.{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 1, .n = 20000, .k = KB }, .{ .rows = 8, .n = 4096, .k = KB }, .{ .rows = 8, .n = 28604, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB }, .{ .rows = 256, .n = 40960, .k = KB }, .{ .rows = 1024, .n = 40960, .k = KB } },
     }, null);
     // The split pair at decode widths past `QSA_SELECT_SPLIT_MIN_NB`.
     const split: []const Shape = &.{ .{ .rows = 1, .n = 24576, .k = KB }, .{ .rows = 15, .n = 65536, .k = KB } };
@@ -260,7 +260,8 @@ test "kernel contract sparse_block: qsa_select's declared launches, chained, are
     const a = std.testing.allocator;
     var single = Select.init(a, .single);
     defer single.deinit();
-    for ([_]Shape{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB }, .{ .rows = 256, .n = 40960, .k = KB } }) |shape| {
+    for ([_]Shape{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 8, .n = 28604, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB }, .{ .rows = 256, .n = 40960, .k = KB } }) |shape| {
+        if (shape.rows == 8 and shape.n == 28604 and !@import("../../../../mlx/device.zig").naxAvailable()) continue;
         try std.testing.expect(try single.prepare(shape, .random, 5));
         try single.run();
         const ours = try a.dupe(u8, single.rig.outputBytes());

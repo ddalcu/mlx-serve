@@ -70,7 +70,7 @@ pub const Conn = struct {
     /// `sendResponse` / `sendAnthropicEvent` chokepoints.
     ws_mode: ?*WsBridge = null,
     /// True once this connection has written a `text/event-stream` head: past it a generation
-    /// failure can only be an SSE `error` event. Set only in `sendSseHeaders`.
+    /// failure can only be an SSE `error` event.
     sse_headers_sent: bool = false,
     /// True once this connection has written a response head with a `Content-Length`: the body
     /// ends by its length, not at the close, so `close` need not wait for the peer.

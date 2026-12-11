@@ -22,11 +22,11 @@ enum SSEEvent {
 /// Surfacing real HTTP errors instead of the cryptic NSURLErrorDomain -1011. The body snippet is
 /// truncated server output (typically a JSON error from mlx-serve, e.g. "Prompt too long").
 enum APIError: LocalizedError {
-    case badStatus(code: Int, detail: String)
+    case badStatus(code: Int, detail: String, errorType: String? = nil)
 
     var errorDescription: String? {
         switch self {
-        case .badStatus(let code, let detail):
+        case .badStatus(let code, let detail, _):
             // Friendly message for the most common failure: combined system prompt + tools blew past the
             // model's context window. Tool-heavy MCP servers can do this on their own.
             if Self.looksLikeContextOverflow(detail) {
@@ -57,6 +57,18 @@ enum APIError: LocalizedError {
         let s = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return s.isEmpty ? "stream start failed" : String(s.prefix(300))
+    }
+
+    static func errorType(fromBody data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let err = obj["error"] as? [String: Any] else { return nil }
+        if let type = err["type"] as? String, !type.isEmpty { return type }
+        if let code = err["code"] as? String, !code.isEmpty { return code }
+        return nil
+    }
+
+    static func fromHTTP(code: Int, body data: Data) -> APIError {
+        .badStatus(code: code, detail: errorDetail(fromBody: data), errorType: errorType(fromBody: data))
     }
 
     private static func looksLikeContextOverflow(_ detail: String) -> Bool {
@@ -320,8 +332,7 @@ class APIClient {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            let snippet = String(data: data, encoding: .utf8)?.prefix(300) ?? ""
-            throw APIError.badStatus(code: code, detail: String(snippet))
+            throw APIError.fromHTTP(code: code, body: data)
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let modelObj = json["model"] as? [String: Any] else {
@@ -378,18 +389,24 @@ class APIClient {
         return LoadProgress.parse(data)
     }
 
-    func unloadModel(port: UInt16, id: String) async throws {
+    static func unloadModelBody(id: String, ifIdle: Bool = false) -> [String: Any] {
+        var body: [String: Any] = ["model": id]
+        if ifIdle { body["if_idle"] = true }
+        return body
+    }
+
+    func unloadModel(port: UInt16, id: String, ifIdle: Bool = false) async throws {
         let url = serverURL(port: port, path: "/v1/unload-model")
         var request = APIClient.request(url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 120
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": id], options: [.withoutEscapingSlashes])
+        let body = Self.unloadModelBody(id: id, ifIdle: ifIdle)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            let snippet = String(data: data, encoding: .utf8)?.prefix(300) ?? ""
-            throw APIError.badStatus(code: code, detail: String(snippet))
+            throw APIError.fromHTTP(code: code, body: data)
         }
     }
 
@@ -425,7 +442,7 @@ class APIClient {
                             raw.append(b)
                             if raw.count > 2048 { break }
                         }
-                        throw APIError.badStatus(code: code, detail: APIError.errorDetail(fromBody: raw))
+                        throw APIError.fromHTTP(code: code, body: raw)
                     }
                     for try await line in bytes.lines {
                         guard line.hasPrefix("data: ") else { continue }
@@ -460,8 +477,7 @@ class APIClient {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            let snippet = String(data: data, encoding: .utf8)?.prefix(300) ?? ""
-            throw APIError.badStatus(code: code, detail: String(snippet))
+            throw APIError.fromHTTP(code: code, body: data)
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rows = json["data"] as? [[String: Any]] else {
@@ -585,8 +601,7 @@ class APIClient {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            let snippet = String(data: data, encoding: .utf8)?.prefix(300) ?? ""
-            throw APIError.badStatus(code: code, detail: String(snippet))
+            throw APIError.fromHTTP(code: code, body: data)
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw URLError(.cannotParseResponse)

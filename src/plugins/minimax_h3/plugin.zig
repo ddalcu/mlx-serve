@@ -560,10 +560,10 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     if (plan.refused) |r| {
         const gb = 1024.0 * 1024.0 * 1024.0;
         return switch (r.what) {
-            .encode => req.refuseFmt(.unsupported, "the 'init_video' encode does not fit in memory", "the 'init_video' encode needs ~{d:.1} GB (the video VAE and its 256-px tile passes) but {d:.1} GB is available", .{ @as(f64, @floatFromInt(r.need)) / gb, @as(f64, @floatFromInt(r.avail)) / gb }),
+            .encode => req.refuseFmt(.too_large, "the 'init_video' encode does not fit in memory", "the 'init_video' encode needs ~{d:.1} GB (the video VAE and its 256-px tile passes) but {d:.1} GB is available", .{ @as(f64, @floatFromInt(r.need)) / gb, @as(f64, @floatFromInt(r.avail)) / gb }),
             .canvas => canvas: {
                 const cache = bcast_row > 0;
-                break :canvas req.refuseFmt(.unsupported, "the canvas does not fit in memory: use a smaller canvas or fewer frames", "{d}x{d} x {d} frames needs ~{d:.1} GB ({d:.1} GB DiT{s} + {d:.1} GB for {d} sequence rows{s}) but {d:.1} GB is available: use a smaller canvas or fewer frames{s}", .{
+                break :canvas req.refuseFmt(.too_large, "the canvas does not fit in memory: use a smaller canvas or fewer frames", "{d}x{d} x {d} frames needs ~{d:.1} GB ({d:.1} GB DiT{s} + {d:.1} GB for {d} sequence rows{s}) but {d:.1} GB is available: use a smaller canvas or fewer frames{s}", .{
                     width,                                     height,                                 shape.frame_count,
                     @as(f64, @floatFromInt(r.need)) / gb,      @as(f64, @floatFromInt(r.dit)) / gb,    if (mlx.cudaAvailable()) " paged to RAM" else "",
                     @as(f64, @floatFromInt(activations)) / gb, rows,                                   if (cache) " with the fast recipe's attention cache" else "",
@@ -849,7 +849,7 @@ test "minimax_h3 plugin: a canvas past the live memory is refused before any sta
         }
     };
     const v = table.step(pack.engine, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
-    try testing.expect(v.code == .unsupported);
+    try testing.expect(v.code == .too_large);
     try testing.expect(std.mem.startsWith(u8, buf[0..len], "64x64 x 5 frames needs ~"));
     try testing.expect(std.mem.endsWith(u8, buf[0..len], "GB is available: use a smaller canvas or fewer frames"));
 }
@@ -1113,7 +1113,7 @@ test "minimax_h3 plugin: an init_video encode that cannot fit even unlifted is r
         }
     };
     const v = table.step(pack.engine, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
-    try testing.expect(v.code == .unsupported);
+    try testing.expect(v.code == .too_large);
     try testing.expect(std.mem.startsWith(u8, buf[0..len], "the 'init_video' encode needs ~"));
     try testing.expect(std.mem.endsWith(u8, buf[0..len], "4.0 GB is available"));
 }

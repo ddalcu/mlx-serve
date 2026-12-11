@@ -41,7 +41,12 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
         var loras: [lora_mod.MAX_LORAS]abi.Lora = undefined;
         for (path_bufs[0..n], scales[0..n], loras[0..n]) |p, s, *l| l.* = .{ .path = .of(p), .scale = s };
         const v = set(e.handle, .of(loras[0..n]));
-        if (!v.isOk()) return gen.sendError(conn, 400, v.why.slice());
+        if (!v.isOk()) {
+            if (v.code == .busy) {
+                return gen.sendTypedError(conn, 503, if (mlx.gpuContextLost()) null else "out_of_memory", v.why.slice());
+            }
+            return gen.sendError(conn, 400, v.why.slice());
+        }
     }
 
     var inputs: std.ArrayList([]u8) = .empty;
@@ -128,7 +133,7 @@ pub fn handleMany(e: *Engine, model_id: []const u8, queued: []const Queued) void
 }
 
 fn failAll(queued: []const Queued) void {
-    for (queued) |q| gen.sendError(q.conn, 500, "out of memory") catch {};
+    for (queued) |q| gen.sendTypedError(q.conn, 503, "out_of_memory", "out of memory") catch {};
 }
 
 fn quietReport(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
@@ -244,6 +249,14 @@ const Job = struct {
         return if (self.msg_len > 0) self.msg_buf[0..self.msg_len] else v.why.slice();
     }
 
+    /// Whether `v` is a memory refusal or runtime OOM (never a lost GPU context, which only a restart clears).
+    fn isOutOfMemory(v: abi.Verdict) bool {
+        if (mlx.gpuContextLost()) return false;
+        if (v.code == .too_large or v.code == .busy) return true;
+        const latched = mlx.peekErrorName() orelse return false;
+        return std.mem.eql(u8, latched, "OutOfMemory");
+    }
+
     /// The failure arm: a refusal of the request is a 400, the machine's capacity a 503, anything else a 500 (or a
     /// 503 when the latched MLX failure says memory); once the stream began, an SSE `error` event.
     fn fail(self: *Job, v: abi.Verdict) !void {
@@ -251,13 +264,14 @@ const Job = struct {
         const msg = self.text(v);
         log.err("[gen] job failed: {s}\n", .{msg});
         const refusal = v.code == .unsupported or v.code == .too_large;
+        const err_type: ?[]const u8 = if (isOutOfMemory(v)) "out_of_memory" else null;
         if (self.sink.sctx.stream and (self.sink.began or !refusal)) {
             try self.sink.begin();
-            sse.sendError(conn, msg);
+            sse.sendTypedError(conn, err_type, msg);
             return;
         }
         const status: u16 = if (refusal) 400 else if (v.code == .busy) 503 else gen.jobFailureStatus(error.MediaJobFailed);
-        return gen.sendError(conn, status, msg);
+        return gen.sendTypedError(conn, status, err_type, msg);
     }
 
     /// The modality's response for `bytes` (as `encode` defines them); `extra` = the table's `extras`. A job that
@@ -303,7 +317,10 @@ const Sink = struct {
     fn begin(self: *Sink) !void {
         if (self.began) return;
         self.began = true;
-        if (self.sctx.stream) try self.sctx.conn.writeAll(sse.headers);
+        if (self.sctx.stream) {
+            try self.sctx.conn.writeAll(sse.headers);
+            self.sctx.conn.sse_headers_sent = true;
+        }
     }
 
     /// An empty `stage` begins the response (SSE headers) without an event: a job that answered a streamed request
@@ -417,6 +434,10 @@ const Fake = struct {
     /// request carries the engine's pack.
     fn one(req: *const abi.Request) abi.Verdict {
         if (req.dir == null) return abi.Verdict.refuse(.failed, "no pack dir on the request");
+        if (std.mem.indexOf(u8, req.body.slice(), "too_large") != null)
+            return req.refuseFmt(.too_large, "canvas does not fit", "canvas does not fit for {s}", .{req.model_id.slice()});
+        if (std.mem.indexOf(u8, req.body.slice(), "oom") != null)
+            return abi.Verdict.refuse(.busy, "out of memory");
         if (std.mem.indexOf(u8, req.body.slice(), "bad") != null)
             return req.refuseFmt(.unsupported, "bad request", "bad request for {s}", .{req.model_id.slice()});
         return .ok;
@@ -733,4 +754,78 @@ test "plugin arm: a refused load keeps the plugin's own error name; a diarizer r
     defer testing.allocator.free(r.probs);
     try testing.expectEqual(@as(u32, 2), r.speakers);
     try testing.expectEqualSlices(f32, &probs, r.probs);
+}
+
+test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and SSE, while unsupported and lost GPU do not" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.image, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+
+    // Pre-step too_large stays HTTP 400 (even with stream:true) and carries type: out_of_memory.
+    const too_large = try capture(a, imageRoute, .{ a, "{\"too_large\":1,\"stream\":true}", e });
+    defer a.free(too_large);
+    try testing.expect(std.mem.startsWith(u8, too_large, "HTTP/1.1 400 "));
+    try testing.expect(std.mem.indexOf(u8, too_large, "\"type\":\"out_of_memory\"") != null);
+
+    // Unsupported stays untyped HTTP 400.
+    const unsupported = try capture(a, imageRoute, .{ a, "{\"bad\":1,\"stream\":true}", e });
+    defer a.free(unsupported);
+    try testing.expect(std.mem.startsWith(u8, unsupported, "HTTP/1.1 400 "));
+    try testing.expect(std.mem.indexOf(u8, unsupported, "out_of_memory") == null);
+
+    // Runtime OOM (.busy): 503 JSON with type: out_of_memory when non-streaming, SSE code: out_of_memory when streaming.
+    const oom_http = try capture(a, imageRoute, .{ a, "{\"oom\":1}", e });
+    defer a.free(oom_http);
+    try testing.expect(std.mem.startsWith(u8, oom_http, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, oom_http, "\"type\":\"out_of_memory\"") != null);
+
+    const oom_sse = try capture(a, imageRoute, .{ a, "{\"oom\":1,\"stream\":true}", e });
+    defer a.free(oom_sse);
+    try testing.expect(std.mem.indexOf(u8, oom_sse, "Content-Type: text/event-stream") != null);
+    try testing.expect(std.mem.indexOf(u8, oom_sse, "\"type\":\"error\",\"code\":\"out_of_memory\"") != null);
+
+    // A lost GPU context is never classified as out_of_memory (unloading models cannot fix it).
+    var stale: [512]u8 = undefined;
+    _ = mlx.takeError(&stale);
+    defer mlx.resetGpuContextLostForTest();
+    mlx.latchErrorForTest("cudaGraphLaunch(graph_exec, stream_) failed: an illegal memory access was encountered");
+    _ = mlx.takeError(&stale);
+    const lost = try capture(a, imageRoute, .{ a, "{\"oom\":1}", e });
+    defer a.free(lost);
+    try testing.expect(std.mem.startsWith(u8, lost, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, lost, "out_of_memory") == null);
+
+    // Busy LoRA set_loras answers 503 out_of_memory (untyped 503 when GPU is lost); other errors stay 400.
+    const LoraHook = struct {
+        var code: abi.Verdict.Code = .busy;
+        fn set(_: *anyopaque, _: abi.Span(abi.Lora)) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(code, "lora failure");
+        }
+    };
+    var lt = Fake.table(.image, false);
+    lt.set_loras = LoraHook.set;
+    const le = try fakeEngine(&tmp, &lt);
+    defer le.deinit();
+
+    // Still under gpuContextLost from above -> untyped 503.
+    LoraHook.code = .busy;
+    const lora_lost = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
+    defer a.free(lora_lost);
+    try testing.expect(std.mem.startsWith(u8, lora_lost, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, lora_lost, "out_of_memory") == null);
+
+    mlx.resetGpuContextLostForTest();
+    const lora_busy = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
+    defer a.free(lora_busy);
+    try testing.expect(std.mem.startsWith(u8, lora_busy, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, lora_busy, "\"type\":\"out_of_memory\"") != null);
+
+    LoraHook.code = .unsupported;
+    const lora_bad = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
+    defer a.free(lora_bad);
+    try testing.expect(std.mem.startsWith(u8, lora_bad, "HTTP/1.1 400 "));
+    try testing.expect(std.mem.indexOf(u8, lora_bad, "out_of_memory") == null);
 }

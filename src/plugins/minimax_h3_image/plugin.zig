@@ -179,7 +179,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const bill = h3_bill.canvasBill(dit, activations, mem.host_avail, mem.gpu_limit, mem.gpu_active, mlx.cudaAvailable());
     if (dit > 0 and bill.avail > 0 and bill.need > bill.avail) {
         const gb = 1024.0 * 1024.0 * 1024.0;
-        return req.refuseFmt(.unsupported, "the canvas does not fit in memory: use a smaller size or fewer references", "a {d}x{d} canvas with {d} reference(s) needs ~{d:.1} GB ({d:.1} GB DiT + {d:.1} GB for {d} sequence rows) but {d:.1} GB is available: use a smaller size, a lower 'min_generation_area' or fewer references", .{
+        return req.refuseFmt(.too_large, "the canvas does not fit in memory: use a smaller size or fewer references", "a {d}x{d} canvas with {d} reference(s) needs ~{d:.1} GB ({d:.1} GB DiT + {d:.1} GB for {d} sequence rows) but {d:.1} GB is available: use a smaller size, a lower 'min_generation_area' or fewer references", .{
             canvas.w,                                   canvas.h,                                n_refs,
             @as(f64, @floatFromInt(bill.need)) / gb,    @as(f64, @floatFromInt(dit)) / gb,       @as(f64, @floatFromInt(activations)) / gb,
             rows,                                       @as(f64, @floatFromInt(bill.avail)) / gb,
@@ -327,6 +327,27 @@ test "minimax_h3_image plugin: a smaller request is generated on the minimum-are
     // 32x64 at 4096 px: the canvas doubles to 64x128 and the PNG comes back at the requested size.
     const png = try okPng(&pack, "{\"prompt\":\"x\",\"size\":\"32x64\",\"seed\":1,\"min_generation_area\":8192}");
     try testing.expectEqual(image_pixels.Size{ .w = 32, .h = 64 }, image_pixels.nativeSize(png).?);
+}
+
+test "minimax_h3_image plugin: a canvas past live memory is refused as too_large" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1024 };
+    var buf: [512]u8 = undefined;
+    var len: usize = 0;
+    const dir = pack.mem.packDir();
+    const req: abi.Request = .{ .body = .of(pack.fx.body), .machine = &m, .dir = &dir, .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
+    const Quiet = struct {
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    const v = table.step(pack.engine, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    try testing.expect(v.code == .too_large);
+    try testing.expect(std.mem.indexOf(u8, buf[0..len], "needs ~") != null);
 }
 
 test "minimax_h3_image: live preview emits one JPEG per denoise step when opted in" {

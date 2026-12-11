@@ -300,6 +300,8 @@ class ServerManager: ObservableObject {
         }
     }
 
+    private let modelDirResolver: @MainActor (String) -> String?
+
     /// The server is a CHILD PROCESS, so quitting the app has to signal it or
     /// it survives with the whole model resident (#133: ⌘Q and the Quit menu
     /// left `mlx-serve` holding gigabytes; the tray's power button was the only
@@ -307,7 +309,8 @@ class ServerManager: ObservableObject {
     /// The teardown belongs here rather than on a button or in the app
     /// delegate: this object spawned the process, and there is exactly one of
     /// it, so every quit route is covered by construction.
-    init() {
+    init(resolveModelDir: @escaping @MainActor (String) -> String? = ServerManager.resolveModelDir(repo:)) {
+        self.modelDirResolver = resolveModelDir
         quitObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: nil
         ) { [weak self] _ in
@@ -773,7 +776,7 @@ class ServerManager: ObservableObject {
         defer { watchLoads(-1) }
         let started = Date()
         let info = try await api.loadModel(port: port, id: id, setDefault: setDefault)
-        if LoadProgress.notifiesReady(after: Date().timeIntervalSince(started), appActive: NSApp.isActive) {
+        if LoadProgress.notifiesReady(after: Date().timeIntervalSince(started), appActive: NSApp?.isActive ?? true) {
             TaskNotifier.shared.notifyModelReady(name: ModelDisplayName.pretty(info.name))
         }
         // A switch moves what the process is serving without restarting it;
@@ -830,10 +833,14 @@ class ServerManager: ObservableObject {
         loadProgress = [:]
     }
 
+    func resolveModelDir(_ repo: String) -> String? {
+        modelDirResolver(repo)
+    }
+
     /// Free a model's resident GPU state (registry keeps the stub). Used by the
     /// media-gen load→generate→unload flow. Idempotent.
-    func unloadModel(id: String) async throws {
-        try await api.unloadModel(port: port, id: id)
+    func unloadModel(id: String, ifIdle: Bool = false) async throws {
+        try await api.unloadModel(port: port, id: id, ifIdle: ifIdle)
         await refreshModels()
     }
 
@@ -848,7 +855,7 @@ class ServerManager: ObservableObject {
             let port = try await ensureRunning(forGenModelDir: "")
             return (port, lan, nil)
         }
-        guard let dir = Self.resolveModelDir(repo: repo) else {
+        guard let dir = resolveModelDir(repo) else {
             throw GenServerError.modelMissing(repo)
         }
         let port = try await ensureRunning(forGenModelDir: dir)

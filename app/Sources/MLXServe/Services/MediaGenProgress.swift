@@ -46,13 +46,13 @@ struct MediaGenProgress: Equatable {
 enum MediaGenError: LocalizedError {
     case emptyInput(String)
     case notDownloaded(String)
-    case server(String)
+    case server(String, code: String? = nil)
 
     var errorDescription: String? {
         switch self {
         case .emptyInput(let what):  return "\(what) is empty."
         case .notDownloaded(let n):  return "\(n) is not downloaded."
-        case .server(let m):         return m
+        case .server(let m, _):      return m
         }
     }
 }

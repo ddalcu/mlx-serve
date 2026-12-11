@@ -15,7 +15,7 @@ final class ImageGenService: ObservableObject {
         case idle
         case running(step: Int, total: Int, message: String)
         case completed(path: String)
-        case failed(String)
+        case failed(MediaErrorNotice)
     }
 
     @Published private(set) var phase: Phase = .idle
@@ -26,6 +26,8 @@ final class ImageGenService: ObservableObject {
     private var task: Task<Void, Never>?
     private let api = APIClient()
     private var generationSeq = 0
+    private(set) var lastRequest: ImageGenRequest?
+    private let imagesRoot: String
 
     private func setPhase(_ p: Phase, for gen: Int) {
         guard gen == generationSeq else { return }
@@ -41,7 +43,8 @@ final class ImageGenService: ObservableObject {
         livePreview = img
     }
 
-    init() {
+    init(imagesRoot: String = MediaStorage.imagesRoot) {
+        self.imagesRoot = imagesRoot
         loadRecent()
     }
 
@@ -54,27 +57,31 @@ final class ImageGenService: ObservableObject {
     /// needed), load the FLUX model on demand, stream `/v1/images/generations`,
     /// then unload unless the user pinned "Keep loaded". Coexists with a chat
     /// model on the same process.
-    func generate(_ request: ImageGenRequest, server: ServerManager) {
+    func generate(_ request: ImageGenRequest, server: ServerManager, unloadFirst: [String] = []) {
         task?.cancel()
         generationSeq += 1
         let gen = generationSeq
         livePreview = nil
 
         guard !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            setPhase(.failed("Prompt is empty."), for: gen)
+            setPhase(.failed(.plain("Prompt is empty.")), for: gen)
             return
         }
         // Network (LAN) models skip the local-download requirement — the
         // hosting Mac has the weights.
-        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil else {
-            setPhase(.failed("Model \(request.model.repo) is not downloaded. Download it first."), for: gen)
+        guard request.lanModelId != nil || server.resolveModelDir(request.model.repo) != nil else {
+            setPhase(.failed(.plain("Model \(request.model.repo) is not downloaded. Download it first.")), for: gen)
             return
         }
 
-        phase = .running(step: 0, total: request.steps, message: L10n.text("Loading model…"))
+        lastRequest = request
+        let initialMessage = unloadFirst.isEmpty
+            ? L10n.text("Loading model…")
+            : L10n.text("Unloading other models…")
+        phase = .running(step: 0, total: request.steps, message: initialMessage)
         log = []
 
-        let outputPath = Self.makeOutputPath(prompt: request.prompt)
+        let outputPath = Self.makeOutputPath(prompt: request.prompt, root: imagesRoot)
         let steps = request.steps
         // Send a concrete seed so "random" (-1) actually varies; the server
         // otherwise defaults to a fixed seed.
@@ -87,6 +94,21 @@ final class ImageGenService: ObservableObject {
                 if !keep, let id = loadedId { try? await server.unloadModel(id: id) }
             }
             do {
+                if !unloadFirst.isEmpty {
+                    switch await MediaErrorNotice.unloadModels(unloadFirst, server: server) {
+                    case .completed:
+                        setPhase(.running(step: 0, total: steps, message: L10n.text("Loading model…")), for: gen)
+                    case .cancelled:
+                        setPhase(.idle, for: gen)
+                        return
+                    case .skippedBusy(let busyIds):
+                        setPhase(.failed(.plain(MediaErrorNotice.busyUnloadMessage(busyIds: busyIds))), for: gen)
+                        return
+                    case .failed(let failedIds, let detail):
+                        setPhase(.failed(.plain(MediaErrorNotice.unloadFailureMessage(failedIds: failedIds, detail: detail))), for: gen)
+                        return
+                    }
+                }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
                     lanModelId: request.lanModelId, repo: request.model.repo)
                 loadedId = unloadId
@@ -111,9 +133,10 @@ final class ImageGenService: ObservableObject {
                     case "complete":
                         png = Self.decodePngB64(ev)
                     case "error":
-                        await releaseIfNeeded()
-                        setPhase(.failed(ev["message"] as? String ?? L10n.text("Generation failed.")), for: gen)
-                        return
+                        throw MediaGenError.server(
+                            ev["message"] as? String ?? L10n.text("Generation failed."),
+                            code: ev["code"] as? String
+                        )
                     default:
                         break
                     }
@@ -121,7 +144,7 @@ final class ImageGenService: ObservableObject {
                 try Task.checkCancellation()
                 await releaseIfNeeded()
                 guard let png else {
-                    setPhase(.failed("Server returned no image data."), for: gen)
+                    setPhase(.failed(.plain("Server returned no image data.")), for: gen)
                     return
                 }
                 try png.write(to: URL(fileURLWithPath: outputPath))
@@ -132,9 +155,20 @@ final class ImageGenService: ObservableObject {
                 setPhase(.idle, for: gen)
             } catch {
                 await releaseIfNeeded()
-                setPhase(.failed(error.localizedDescription), for: gen)
+                let notice = await MediaErrorNotice.resolveLive(
+                    error: error, server: server, requestedRepo: request.model.repo,
+                    loadedModelId: loadedId, isRemote: request.lanModelId != nil)
+                if Task.isCancelled { setPhase(.idle, for: gen); return }
+                setPhase(.failed(notice), for: gen)
             }
         }
+    }
+
+    func unloadOtherModelsAndRetry(server: ServerManager) {
+        guard case .failed(let notice) = phase,
+              notice.canUnloadAndRetry,
+              let request = lastRequest else { return }
+        generate(request, server: server, unloadFirst: notice.otherModelIds)
     }
 
     /// Errors surfaced by the awaitable agent path (`generateForAgent`).
@@ -311,7 +345,7 @@ final class ImageGenService: ObservableObject {
     /// Scan the generations/images/ tree for existing files so the history
     /// shelf shows something on first launch.
     private func loadRecent() {
-        let root = MediaStorage.imagesRoot
+        let root = imagesRoot
         let fm = FileManager.default
         guard let days = try? fm.contentsOfDirectory(atPath: root) else { return }
         var paths: [(String, Date)] = []
@@ -329,11 +363,11 @@ final class ImageGenService: ObservableObject {
 
     // MARK: - Paths / args
 
-    private static func makeOutputPath(prompt: String) -> String {
+    private static func makeOutputPath(prompt: String, root: String = MediaStorage.imagesRoot) -> String {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
         let day = df.string(from: Date())
-        let dayDir = (MediaStorage.imagesRoot as NSString).appendingPathComponent(day)
+        let dayDir = (root as NSString).appendingPathComponent(day)
         try? FileManager.default.createDirectory(atPath: dayDir, withIntermediateDirectories: true)
         let tf = DateFormatter()
         tf.dateFormat = "yyyy-MM-dd_HH-mm-ss"
