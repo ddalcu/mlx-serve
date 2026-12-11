@@ -1,5 +1,5 @@
 //! iOS on-device engine: a static library (libmlxserve.a) linking the
-//! MLX-only decode path. ds4 + llama.cpp are stubbed (build_options.ios =
+//! MLX-only decode path. llama.cpp is stubbed (build_options.ios =
 //! true). Two slices: `zig build ios-lib` (device, arm64-iphoneos) and
 //! `zig build ios-lib-sim` (arm64 iphonesimulator). Driven by the iPhone
 //! app project's build scripts (../mlx-iphone/scripts/build-zig-ios.sh),
@@ -36,14 +36,12 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
     ios_options.addOption(bool, "units", false);
     // Mirror the build options the shared engine sources read (server.zig,
     // scheduler.zig). iOS is sandboxed (no curl/model-pull subprocess), so
-    // mas=true; ds4 + llama.cpp are stubbed here, so their version pins are
+    // mas=true; llama.cpp is stubbed here, so its version pin is
     // unreported. Without these the iOS lib fails to compile ("options has no
     // member named 'mas'/...").
     ios_options.addOption(bool, "mas", true);
-    ios_options.addOption(bool, "ds4_engine", false);
     ios_options.addOption(bool, "llama_engine", false);
     ios_options.addOption([]const u8, "mlx_c_version", "unknown");
-    ios_options.addOption([]const u8, "ds4_commit", "unknown");
     ios_options.addOption([]const u8, "llama_tag", "unknown");
     ios_options.addOption([]const u8, "git_sha", "");
 
@@ -90,7 +88,6 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
         .name = "mlxserve",
         .root_module = mod,
         .linkage = .static,
-        .zig_lib_dir = patchedZigLib(b),
     });
     lib.bundle_compiler_rt = true;
 
@@ -99,23 +96,4 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
     });
     const step = b.step(slice.step, b.fmt("Build the iOS engine static lib ({s})", .{slice.sdk}));
     step.dependOn(&install.step);
-}
-
-/// Zig 0.17.0's std does not compile for iOS: `Io.Threaded`'s process replace reads `null_file.fd`, a field its iOS
-/// `NullFile` lacks. The iOS slices compile against the toolchain's lib dir with iOS moved to the `NullFile` arm that
-/// has one (the spawn it serves is never called there); the step fails once a toolchain no longer needs the patch.
-fn patchedZigLib(b: *std.Build) std.Build.LazyPath {
-    const lib = b.pathJoin(&.{ std.fs.path.dirname(b.graph.zig_exe).?, "lib" });
-    const script =
-        \\set -e
-        \\lib=$1 out=$2 arm='    .wasi, .ios, .tvos, .visionos, .watchos => struct {'
-        \\grep -qxF "$arm" "$lib/std/Io/Threaded.zig" || { echo "std's iOS NullFile changed: drop patchedZigLib" >&2; exit 1; }
-        \\for e in "$lib"/*; do [ "$(basename "$e")" = std ] || ln -sf "$e" "$out/"; done
-        \\rm -rf "$out/std" && cp -R "$lib/std" "$out/std"
-        \\sed "s/^    \.wasi, \.ios, \.tvos,/    .wasi, .tvos,/" "$lib/std/Io/Threaded.zig" > "$out/std/Io/Threaded.zig"
-    ;
-    const patch = b.addSystemCommand(&.{ "sh", "-c", script, "sh", lib });
-    const out = patch.addOutputDirectoryArg("zig-lib");
-    patch.addFileInput(.{ .cwd_relative = b.pathJoin(&.{ lib, "std/Io/Threaded.zig" }) });
-    return out;
 }

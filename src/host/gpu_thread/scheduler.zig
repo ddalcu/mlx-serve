@@ -36,7 +36,7 @@ const CacheImportRequest = requests.CacheImportRequest;
 const CacheImportOutcome = requests.CacheImportOutcome;
 
 /// Most slots one batched decode tick advances.
-pub const MAX_BATCH_GROUP = 32;
+pub const MAX_BATCH_GROUP = @import("../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 
 /// Why a slot decodes serially beside company (`decode_serial_total{reason}`).
 pub const BatchVerdict = enum {
@@ -193,12 +193,6 @@ pub const Scheduler = struct {
     mtp_head_kv_quant: bool,
     mtp_depth: u32,
     llama: LlamaSettings,
-    /// Launch-flag ds4 speculative settings, retained for cold loads (same
-    /// class as `mtp_enabled` above — `--no-ds4-mtp` / `--dspark` must
-    /// survive an on-demand GGUF load, not just the `--model` primary).
-    ds4_mtp: bool,
-    ds4_dspark: bool,
-    ds4_ssd_streaming: bool,
     /// `--ane-prefill`, retained for cold loads (same class as `mtp_enabled`).
     ane_prefill: bool,
     ane: bool,

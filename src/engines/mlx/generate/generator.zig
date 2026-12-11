@@ -52,6 +52,7 @@ const LogprobResult = @import("../sampling/logprobs.zig").LogprobResult;
 const MtpCacheRef = @import("../spec/mtp_head_ref.zig").MtpCacheRef;
 const MtpHeadRef = @import("../spec/mtp_head_ref.zig").MtpHeadRef;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
+const PenaltyCounts = @import("../sampling/filters.zig").PenaltyCounts;
 const SpecDisableReason = @import("prefill_chunk.zig").SpecDisableReason;
 const SsmLag = @import("pipeline.zig").SsmLag;
 const StallClock = @import("../../../sdk/request/stops.zig").StallClock;
@@ -87,6 +88,10 @@ pub const Generator = struct {
     done: bool,
     eos_token_ids: []const u32,
     generated_ids: std.ArrayList(u32),
+    /// The penalty tables over `generated_ids`, built on the first penalized draw.
+    /// Append-only between draws: a truncation rebuilds them, and rewriting the last counted id is caught
+    /// by the tables' own last-id check — rewriting any earlier id in place would not be.
+    penalty_counts: PenaltyCounts = .{},
     /// Degenerate-tail detection must not reconsider a reasoning loop after
     /// its boundary has activated the final-answer grammar. The scheduler
     /// scans only this suffix; a later loop in the answer is still handled by
@@ -197,6 +202,8 @@ pub const Generator = struct {
     dspark_plain: u64 = 0,
     /// Rounds run as one slot of a DSpark group round (`spec/dspark_group.zig`), included in `dspark_attempted`.
     dspark_group_rounds: u64 = 0,
+    /// The group rounds in which this slot drafted nothing (`dspark_plain` also counts solo plain ticks).
+    dspark_group_plain: u64 = 0,
 
     // ── Gemma 4 assistant drafter state ──
     // External drafter model (cross-attends into target's KV). When
@@ -740,6 +747,7 @@ pub const Generator = struct {
         if (self.ring_tail) |*t| t.deinit();
         self.ring_tail = null;
         self.generated_ids.deinit(allocator);
+        self.penalty_counts.deinit();
     }
 
     /// Transfer ownership of accumulated SSM checkpoints to the caller.
@@ -982,6 +990,7 @@ pub const Generator = struct {
     pub const MtpDepthPolicy = @import("../spec/mtp/ev_plan.zig").MtpDepthPolicy;
     pub const MTP_ACCEPT_MAX_KV = @import("../spec/mtp/ev_plan.zig").MTP_ACCEPT_MAX_KV;
     pub const mtpDepthPolicyFor = @import("../spec/mtp/ev_plan.zig").mtpDepthPolicyFor;
+    pub const mtpDepthPolicyForModel = @import("../spec/mtp/ev_plan.zig").mtpDepthPolicyForModel;
     pub const mtpDepthPolicy = @import("../spec/mtp/ev_plan.zig").mtpDepthPolicy;
     pub const mtpBasePlan = @import("../spec/mtp/ev_plan.zig").mtpBasePlan;
     pub const mtpEvPlanSrc = @import("../spec/mtp/ev_plan.zig").mtpEvPlanSrc;
@@ -1142,6 +1151,7 @@ test "Generator: syncThinkingTemperature switches temperature on think close and
         .in_think = true,
     };
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.sampling = .{ .temperature = 0.9, .thinking_temperature = 0.9, .think_bound = &tb };
     gen.answer_temperature = 0.6;
     gen.generated_ids = .empty;

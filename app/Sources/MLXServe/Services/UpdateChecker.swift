@@ -25,6 +25,8 @@ struct AppUpdate: Equatable {
 final class UpdateChecker: ObservableObject {
     nonisolated static let repo = "ddalcu/mlx-serve"
     nonisolated static let latestReleaseURL = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
+    /// Newest first; the beta channel reads this because `releases/latest` skips pre-releases.
+    nonisolated static let releasesURL = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=20")!
     /// The app-installer asset uploaded by the release flow (build.sh phase 7).
     nonisolated static let preferredAssetName = "MLX-Serve.dmg"
 
@@ -37,6 +39,7 @@ final class UpdateChecker: ObservableObject {
     nonisolated static let lastCheckKey = "lastUpdateCheckAt"
     nonisolated static let lastReleaseKey = "lastUpdateRelease"
     nonisolated static let autoCheckEnabledKey = "autoCheckUpdates"
+    nonisolated static let includePrereleasesKey = "updateIncludePrereleases"
 
     enum Phase: Equatable {
         case idle
@@ -62,7 +65,25 @@ final class UpdateChecker: ObservableObject {
     init() {
         guard BuildFeatures.current.selfUpdate,
               let saved = UserDefaults.standard.data(forKey: Self.lastReleaseKey) else { return }
-        available = Self.findUpdate(inReleaseJSON: saved, currentVersion: currentVersion)
+        available = Self.findUpdate(inReleaseJSON: saved, currentVersion: currentVersion,
+                                    includePrereleases: includePrereleases)
+    }
+
+    /// The beta channel. Off by default; switching re-reads the last answer, so an
+    /// offer the new channel would not make disappears at once (not mid-install).
+    var includePrereleases: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.includePrereleasesKey) }
+        set {
+            objectWillChange.send()
+            UserDefaults.standard.set(newValue, forKey: Self.includePrereleasesKey)
+            switch phase {
+            case .downloading, .installing: return
+            default: break
+            }
+            available = UserDefaults.standard.data(forKey: Self.lastReleaseKey).flatMap {
+                Self.findUpdate(inReleaseJSON: $0, currentVersion: currentVersion, includePrereleases: newValue)
+            }
+        }
     }
 
     /// Default ON; `UserDefaults.bool` alone can't express that, so absence
@@ -113,10 +134,24 @@ final class UpdateChecker: ObservableObject {
         return v
     }
 
+    /// The release flow's pre-release tag, `vX.Y.Z-pre-release.N`, as `[X, Y, Z, -1, N]`:
+    /// below vX.Y.Z, above the previous release, ordered by N. Any other suffix is nil.
+    nonisolated static func parsePreRelease(_ s: String) -> [Int]? {
+        let marker = "-pre-release."
+        guard let range = s.range(of: marker),
+              var v = parseCalVer(String(s[s.startIndex..<range.lowerBound])),
+              let n = parseCalVer(String(s[range.upperBound...])), n.count == 1 else { return nil }
+        v += [-1, n[0]]
+        return v
+    }
+
     /// Numeric component-wise compare (lexicographic would sort v26.10 below
     /// v26.9); shorter versions zero-pad. Malformed input is never newer.
-    nonisolated static func isNewer(_ remote: String, than local: String) -> Bool {
-        guard var r = parseCalVer(remote), var l = parseLocalCalVer(local) else { return false }
+    /// `includePrereleases` (the beta channel) also reads `parsePreRelease` tags.
+    nonisolated static func isNewer(_ remote: String, than local: String, includePrereleases: Bool = false) -> Bool {
+        let remoteVersion = includePrereleases ? parseCalVer(remote) ?? parsePreRelease(remote) : parseCalVer(remote)
+        let localVersion = includePrereleases ? parsePreRelease(local) ?? parseLocalCalVer(local) : parseLocalCalVer(local)
+        guard var r = remoteVersion, var l = localVersion else { return false }
         let n = max(r.count, l.count)
         r.append(contentsOf: repeatElement(0, count: n - r.count))
         l.append(contentsOf: repeatElement(0, count: n - l.count))
@@ -137,13 +172,29 @@ final class UpdateChecker: ObservableObject {
         let assets: [Asset]?
     }
 
-    /// GitHub `releases/latest` JSON → an update, or nil when there's nothing
-    /// to do: tag not newer than `currentVersion` (dev builds run pre-bumped
-    /// versions and must stay silent), draft/prerelease, or no .dmg asset.
-    nonisolated static func findUpdate(inReleaseJSON data: Data, currentVersion: String) -> AppUpdate? {
-        guard let release = try? JSONDecoder().decode(Release.self, from: data) else { return nil }
-        if release.draft == true || release.prerelease == true { return nil }
-        guard isNewer(release.tag_name, than: currentVersion) else { return nil }
+    /// GitHub `releases/latest` JSON, or the `releases` list → the newest update,
+    /// or nil when there's nothing to do: tag not newer than `currentVersion` (dev
+    /// builds run pre-bumped versions and must stay silent), a draft, a pre-release
+    /// outside the beta channel, or no .dmg asset.
+    nonisolated static func findUpdate(inReleaseJSON data: Data, currentVersion: String,
+                                       includePrereleases: Bool = false) -> AppUpdate? {
+        let decoder = JSONDecoder()
+        guard let releases = (try? decoder.decode([Release].self, from: data))
+            ?? (try? decoder.decode(Release.self, from: data)).map({ [$0] }) else { return nil }
+        var best: AppUpdate?
+        for release in releases {
+            guard let update = update(from: release, currentVersion: currentVersion,
+                                      includePrereleases: includePrereleases) else { continue }
+            if let b = best, !isNewer(update.tagName, than: b.version, includePrereleases: true) { continue }
+            best = update
+        }
+        return best
+    }
+
+    private nonisolated static func update(from release: Release, currentVersion: String,
+                                           includePrereleases: Bool) -> AppUpdate? {
+        if release.draft == true || (release.prerelease == true && !includePrereleases) { return nil }
+        guard isNewer(release.tag_name, than: currentVersion, includePrereleases: includePrereleases) else { return nil }
         let assets = release.assets ?? []
         guard let asset = assets.first(where: { $0.name == preferredAssetName })
             ?? assets.first(where: { $0.name.hasSuffix(".dmg") }),
@@ -239,8 +290,9 @@ final class UpdateChecker: ObservableObject {
         default: break
         }
         phase = .checking
+        let beta = includePrereleases
         do {
-            var request = URLRequest(url: Self.latestReleaseURL)
+            var request = URLRequest(url: beta ? Self.releasesURL : Self.latestReleaseURL)
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             let (data, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
@@ -249,9 +301,12 @@ final class UpdateChecker: ObservableObject {
             // Only an answer closes the daily throttle: offline at login must retry at the next tick.
             UserDefaults.standard.set(Date(), forKey: Self.lastCheckKey)
             UserDefaults.standard.set(data, forKey: Self.lastReleaseKey)
-            let update = Self.findUpdate(inReleaseJSON: data, currentVersion: currentVersion)
+            let update = Self.findUpdate(inReleaseJSON: data, currentVersion: currentVersion,
+                                         includePrereleases: beta)
             available = update
             phase = (update == nil && userInitiated) ? .upToDate : .idle
+            // The channel changed while this check was in flight: its answer is for the old one.
+            if includePrereleases != beta { return await check(userInitiated: userInitiated) }
             return update
         } catch {
             phase = userInitiated ? .failed(error.localizedDescription) : .idle

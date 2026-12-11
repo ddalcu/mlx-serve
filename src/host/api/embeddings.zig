@@ -81,7 +81,7 @@ pub fn handleEmbeddings(
     body: []const u8,
     lm: *LoadedModel,
 ) !void {
-    // Engine-backed (GGUF/ds4) models have no MLX transformer and both embed
+    // Engine-backed (GGUF) models have no MLX transformer and both embed
     // paths forward through it: refuse by name before anything is queued.
     if (lm.transformer == null) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "This model runs on an embedded engine (GGUF); embeddings are not supported. Load an MLX embedding model instead.", null);

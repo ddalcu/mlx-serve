@@ -4,7 +4,7 @@
 Two pieces, both consumed by tests/convert_dsv4_weights.py --imatrix:
 
 1. A parser for antirez's llama.cpp-legacy imatrix binary (format decoded from
-   lib/ds4/gguf-tools/deepseek4-quantize.c imatrix_load/imatrix_find):
+   antirez/ds4's gguf-tools/deepseek4-quantize.c imatrix_load/imatrix_find):
    `i32 n_entries; per entry: i32 name_len, name, i32 ncall, i32 nval,
    f32[nval]`; values/ncall = mean-squared activation per input channel.
    Entries are per-expert-concatenated: nval = in_dim * n_experts, expert e's
@@ -41,7 +41,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from convert_dsv4_weights import bf16_to_f32, f32_to_bf16_u16, mx  # noqa: E402
 
 # Collected 2026-08-01 on the 0731 weights themselves (full chat-v2 corpus,
-# 2.9M tokens through antirez's official 0731 GGUF via `lib/ds4/ds4
+# 2.9M tokens through antirez's official 0731 GGUF via antirez/ds4's `ds4
 # --imatrix-dataset`). The May preview-checkpoint .dat lives beside it —
 # never calibrate with it again: 0731 moved the statistics (median r 0.66).
 IMATRIX_DEFAULT = os.path.expanduser(

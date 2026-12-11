@@ -116,7 +116,7 @@ pub const Drafting = struct {
     /// A drafted round: `gain` = the ms of plain rounds its tokens would have cost, `took` = what it took. A stall (a
     /// kernel's first compile, a foreign GPU job) is not what a round costs, as for `PlainCost`.
     pub fn record(self: *Drafting, gain: f32, took: f32) void {
-        const wall = @min(took, STALL * if (self.wall > 0) self.wall else gain);
+        const wall = @min(took, STALL * if (self.wall > 0) self.wall else if (gain > 0) gain else PRIOR_PLAIN_MS);
         if (self.wall <= 0) {
             self.gain = gain;
             self.wall = wall;
@@ -131,6 +131,40 @@ pub const Drafting = struct {
             self.owed = self.period;
             self.period = @min(self.period * 2, MAX_PERIOD);
         }
+    }
+
+    /// A round another backoff decided (a DSpark group's) counted in this one's stats; its own debt is left as it was.
+    pub fn countFollowed(self: *Drafting, drafted: bool, probe: bool) void {
+        if (!drafted) self.skipped += 1 else if (probe) self.probes += 1;
+    }
+
+    /// Writes whether each slot stage-drafts this group round to `stage`: every eligible slot drafts on the same
+    /// rounds so the batched stage pass is paid once for all of them. `own[k]` is null for a slot without a policy,
+    /// which always drafts.
+    pub fn chooseGroup(self: *Drafting, own: []const ?*Drafting, eligible: []const bool, stage: []bool) void {
+        var consulted = false;
+        for (own, eligible) |d, e| consulted = consulted or (e and d != null);
+        const probes = self.probes;
+        const draft = !consulted or self.shouldDraft();
+        const probe = self.probes > probes;
+        for (own, eligible, stage) |d, e, *s| {
+            s.* = e and (d == null or draft);
+            if (e) if (d) |x| x.countFollowed(draft, probe);
+        }
+    }
+
+    /// Scores one DSpark group round on its totals: kept drafts across learning slots at the group's plain step per
+    /// token (`token_ms`) against the shared stage pass (`draft_ms`) plus verified draft rows (`row_ms` each).
+    pub fn recordGroup(self: *Drafting, own: []const ?*Drafting, learn: []const bool, rows: []const u32, accepted: []const u32, token_ms: f32, row_ms: f32, draft_ms: f32) void {
+        var kept: u32 = 0;
+        var bought: u32 = 0;
+        var taught = false;
+        for (own, learn, rows, accepted) |d, l, b, a| if (l) {
+            kept += a;
+            bought += b;
+            taught = taught or d != null;
+        };
+        if (taught) self.record(@as(f32, @floatFromInt(kept)) * token_ms, draft_ms + @as(f32, @floatFromInt(bought)) * row_ms);
     }
 };
 
@@ -545,5 +579,104 @@ test "GroupCost: rows and states cost more, and a slower machine's rounds scale 
     cost.sample(2, 4, std.math.nan(f32));
     cost.sample(2, 4, 1e9);
     try testing.expect(cost.scale <= 2.5);
+}
+
+const WARM: f32 = 10;
+
+fn simulateGroup(group: *Drafting, own: *[4]Drafting, ticks: usize, rows: u32, kept: u32) [4]u32 {
+    const cost: GroupCost = .{};
+    const token_ms = cost.ms(4, 4) / 4;
+    var ptrs: [4]?*Drafting = undefined;
+    for (own, &ptrs) |*d, *p| p.* = d;
+    const eligible: [4]bool = @splat(true);
+    var drafted: [4]u32 = @splat(0);
+    for (0..ticks) |_| {
+        var stage: [4]bool = undefined;
+        group.chooseGroup(&ptrs, &eligible, &stage);
+        var b: [4]u32 = @splat(0);
+        var a: [4]u32 = @splat(0);
+        for (stage, &b, &a, &drafted) |s, *bk, *ak, *dk| if (s) {
+            bk.* = rows;
+            ak.* = kept;
+            dk.* += 1;
+        };
+        group.recordGroup(&ptrs, &stage, &b, &a, token_ms, cost.rowMs(), 8);
+    }
+    return drafted;
+}
+
+test "dspark group backoff: four staggered slots keeping their drafts draft every round together" {
+    var own: [4]Drafting = undefined;
+    for (&own, 0..) |*d, k| d.* = .{ .owed = @intCast(k), .period = 4 };
+    var group: Drafting = .{};
+    try testing.expectEqual([4]u32{ 64, 64, 64, 64 }, simulateGroup(&group, &own, 64, 4, 3));
+    try testing.expect(group.period <= 2 and group.owed == 0);
+    for (own, 0..) |d, k| try testing.expect(d.owed == k and d.period == 4);
+}
+
+test "dspark group backoff: a group whose drafts buy no row, or keep too few, backs off to the longest wait" {
+    var own: [4]Drafting = @splat(.{});
+    var group: Drafting = .{ .gain = WARM, .wall = WARM };
+    for (simulateGroup(&group, &own, 200, 0, 0)) |n| try testing.expect(n <= 12);
+    try testing.expectEqual(Drafting.MAX_PERIOD, group.period);
+    for (own) |d| try testing.expect(d.skipped == group.skipped and d.probes == group.probes and d.skipped > 150);
+    var poor: Drafting = .{ .gain = WARM, .wall = WARM };
+    for (simulateGroup(&poor, &own, 200, 4, 1)) |n| try testing.expect(n <= 20);
+    try testing.expectEqual(Drafting.MAX_PERIOD, poor.period);
+}
+
+test "dspark group backoff: a slot bought no row adds no loss to the group's round and leaves slot debt untouched" {
+    var group: Drafting = .{};
+    var own: [2]Drafting = @splat(.{ .gain = WARM, .wall = WARM });
+    const ptrs = [_]?*Drafting{ &own[0], &own[1] };
+    const stage = [_]bool{ true, true };
+    group.recordGroup(&ptrs, &stage, &.{ 2, 0 }, &.{ 2, 0 }, 10, 4, 6);
+    try testing.expectApproxEqAbs(@as(f32, 20), group.gain, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 14), group.wall, 1e-4);
+    try testing.expectEqual(@as(u32, 0), group.owed);
+    try testing.expect(own[0].wall == WARM and own[1].wall == WARM);
+}
+
+test "dspark group backoff: a full verify leaving no learning slots records nothing" {
+    var group: Drafting = .{};
+    var own: [2]Drafting = @splat(.{ .gain = WARM, .wall = WARM });
+    const ptrs = [_]?*Drafting{ &own[0], &own[1] };
+    group.recordGroup(&ptrs, &[_]bool{ false, false }, &.{ 0, 0 }, &.{ 0, 0 }, 10, 4, 6);
+    try testing.expect(group.wall == 0 and group.gain == 0 and group.owed == 0);
+}
+
+test "dspark group backoff: one decision for every eligible slot, counted in each one's stats; a slot without a policy always drafts" {
+    var group: Drafting = .{ .owed = 1 };
+    var own: [3]Drafting = @splat(.{});
+    const ptrs = [_]?*Drafting{ &own[0], null, &own[1], &own[2] };
+    const eligible = [_]bool{ true, true, true, false };
+    var stage: [4]bool = undefined;
+    group.chooseGroup(&ptrs, &eligible, &stage);
+    try testing.expectEqual([4]bool{ false, true, false, false }, stage);
+    try testing.expect(own[0].skipped == 1 and own[1].skipped == 1 and own[2].skipped == 0);
+    group.chooseGroup(&ptrs, &eligible, &stage);
+    try testing.expectEqual([4]bool{ true, true, true, false }, stage);
+    try testing.expect(group.probes == 1 and own[0].probes == 1 and own[1].probes == 1 and own[2].probes == 0);
+    group.owed = 2;
+    group.chooseGroup(&ptrs, &[_]bool{ false, true, false, false }, &stage);
+    try testing.expectEqual([4]bool{ false, true, false, false }, stage);
+    try testing.expectEqual(@as(u32, 2), group.owed);
+}
+
+test "dspark group backoff: cold start keeping zero drafts on round 0 backs off immediately" {
+    var d: Drafting = .{};
+    d.record(0, 8);
+    try testing.expectApproxEqAbs(@as(f32, 8), d.wall, 1e-4);
+    try testing.expectEqual(@as(u32, 1), d.owed);
+    try testing.expectEqual(@as(u32, 2), d.period);
+
+    var own_g: [4]Drafting = @splat(.{});
+    var group: Drafting = .{};
+    for (simulateGroup(&group, &own_g, 200, 0, 0)) |n| try testing.expect(n <= 12);
+    try testing.expectEqual(Drafting.MAX_PERIOD, group.period);
+
+    var zero_accept: Drafting = .{};
+    for (simulateGroup(&zero_accept, &own_g, 200, 3, 0)) |n| try testing.expect(n <= 12);
+    try testing.expectEqual(Drafting.MAX_PERIOD, zero_accept.period);
 }
 

@@ -4,8 +4,7 @@ import XCTest
 /// Engine identification for the model picker + status menu.
 ///
 /// 1. `LocalModel.engine` — which embedded engine serves a selected model
-///    (MLX safetensors, llama.cpp for generic GGUF, ds4 for DeepSeek-V4-Flash
-///    GGUF). Mirrors the server's auto-routing (`model_discovery.isDs4GgufBasename`).
+///    (MLX safetensors, llama.cpp for any GGUF).
 /// 2. `LocalModel.duplicateNames(in:)` — macOS `.menu` Pickers key the
 ///    checkmark state by item TITLE, so two models sharing a display name
 ///    (same repo as GGUF and MLX) both render selected. Rows whose name is
@@ -47,18 +46,16 @@ final class ModelEngineLabelTests: XCTestCase {
         XCTAssertEqual(m.engine.shortLabel, "GGUF")
     }
 
-    func testDeepseekGgufIsDs4Engine() {
+    func testDeepseekGgufIsLlamaEngine() {
         let m = model(name: "antirez/deepseek-v4-gguf",
                       path: "/models/DeepSeek-V4-Flash-IQ2XXS-chat-v2.gguf",
-                      modelType: "deepseek_v4")
-        XCTAssertEqual(m.engine, .ds4)
-        XCTAssertEqual(m.engine.shortLabel, "DS4")
+                      modelType: "gguf")
+        XCTAssertEqual(m.engine, .llamaCpp)
     }
 
     func testEngineDisplayNamesAreHumanReadable() {
         XCTAssertEqual(ModelEngine.mlx.displayName, "MLX-Serve")
         XCTAssertEqual(ModelEngine.llamaCpp.displayName, "GGUF · llama.cpp")
-        XCTAssertEqual(ModelEngine.ds4.displayName, "GGUF · DS4")
     }
 
     func testDuplicateNamesDetectedAcrossEngines() {

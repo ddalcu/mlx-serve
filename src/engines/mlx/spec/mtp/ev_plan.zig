@@ -1,6 +1,7 @@
 //! MTP EV round planning: depth caps, cost sources, depth policy.
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const std = @import("std");
+const device = @import("../../../../mlx/device.zig");
 const env = @import("../../../../env.zig");
 const transformer_mod = @import("../../transformer.zig");
 const log = @import("../../../../sdk/util/log.zig");
@@ -204,6 +205,11 @@ pub fn mtpEvPlanForAt(a: []const f32, cap_in: u32, costs: MtpEvCosts, m_lo_max: 
 /// marginal would make every extension free.
 pub const MTP_EV_TABLE_MIN_MARGINAL: f32 = 0.02;
 
+/// `round_cost.longCtxAcceptFor` on this Mac: the sparse long-context planning runs on NAX only.
+pub fn mtpLongCtxAccept(layout: round_cost.Layout) bool {
+    return round_cost.longCtxAcceptFor(layout, device.naxAvailable());
+}
+
 /// Where the EV plan's round costs come from: the measured round-cost
 /// table when the kv bucket (or its nearest active neighbour) has
 /// MIN_WIDTHS measured widths, else the fitted surface as the cold-start
@@ -219,9 +225,17 @@ pub const MtpCostSource = struct {
     scale: f32 = 0,
     /// False = the table prices round TIME only and tokens come from the acceptance EMAs.
     table_tokens: bool = true,
+    /// True on NAX + sparse long-context (`.long`) tables: enables monotone lower-envelope
+    /// capping and `@max` untrusted-sample flooring without changing dense or non-NAX plans.
+    long_accept: bool = false,
 
     pub fn init(costs: MtpEvCosts, kv_len: u32, table: ?*const round_cost.Table) MtpCostSource {
-        var src = MtpCostSource{ .costs = costs, .kv_len = kv_len, .table = table };
+        const has_nax = if (table) |t| mtpLongCtxAccept(t.layout) else false;
+        return initWithLongAccept(costs, kv_len, table, has_nax);
+    }
+
+    pub fn initWithLongAccept(costs: MtpEvCosts, kv_len: u32, table: ?*const round_cost.Table, long_accept: bool) MtpCostSource {
+        var src = MtpCostSource{ .costs = costs, .kv_len = kv_len, .table = table, .long_accept = long_accept };
         const t = table orelse return src;
         const b = t.bucketToRead(kv_len) orelse return src;
         const ref = t.narrowestMeasured(b) orelse return src;
@@ -246,11 +260,10 @@ pub const MtpCostSource = struct {
         return self.table.?.measuredTok(m, self.bucket);
     }
 
-    pub fn roundCost(self: MtpCostSource, m: u32, with_sync: bool) f32 {
+    fn rawRoundCost(self: MtpCostSource, m: u32) f32 {
         if (self.scale > 0) {
-            const sync: f32 = if (with_sync) self.costs.sync else 0.0;
             const t = self.table.?;
-            if (t.roundMs(m, self.bucket)) |ms| return ms * self.scale + sync;
+            if (t.roundMs(m, self.bucket)) |ms| return ms * self.scale;
             // Past the widest measured width every extra position costs
             // max(last measured slope, prior marginal): continuous with
             // the table, never more optimistic than the prior (a shallow
@@ -262,17 +275,37 @@ pub const MtpCostSource = struct {
                     var k: u32 = w + 1;
                     while (k <= m) : (k += 1) {
                         c += @max(slope, mtpEvMarginalCostAt(self.costs, k, self.kv_len));
-                        // One sample is evidence for WORSE, never for
-                        // cheaper: an untrusted cell floors the cost. Round TIME
-                        // alone is stable to a few percent, so where no token
-                        // column is read the sample prices its width.
-                        if (t.rawMs(k, self.bucket)) |raw| c = if (self.table_tokens) @max(c, raw * self.scale) else raw * self.scale;
+                        // One sample is evidence for WORSE, never for cheaper: an untrusted
+                        // cell floors the cost. Dense and non-NAX `.accept` keep raw-time
+                        // pricing; NAX sparse long-context keeps `@max` so a noisy sample cannot invert.
+                        if (t.rawMs(k, self.bucket)) |raw| c = if (self.table_tokens or self.long_accept) @max(c, raw * self.scale) else raw * self.scale;
                     }
-                    return c + sync;
+                    return c;
                 }
             }
         }
-        return mtpEvRoundCostAt(self.costs, m, with_sync, self.kv_len);
+        return mtpEvRoundCostAt(self.costs, m, false, self.kv_len);
+    }
+
+    pub fn roundCost(self: MtpCostSource, m: u32, with_sync: bool) f32 {
+        const sync: f32 = if (with_sync) self.costs.sync else 0.0;
+        var c = self.rawRoundCost(m);
+        if (self.scale > 0 and !self.table_tokens and self.long_accept) {
+            // Backward min-envelope over wider trusted widths on sparse long-context tables:
+            // a narrower width cannot physically cost more than a wider steady-state width
+            // (an inversion means the narrower cell caught a cold/contended spike and would
+            // otherwise lock `.accept` at the wider width even at 0% tail acceptance).
+            var hi: u32 = m + 1;
+            var step: f32 = 0.0;
+            while (hi <= mtp_mod.MAX_DEPTH) : (hi += 1) {
+                step += @max(MTP_EV_TABLE_MIN_MARGINAL, 0.5 * mtpEvMarginalCostAt(self.costs, hi, self.kv_len));
+                if (self.table.?.measuredMs(hi, self.bucket)) |hi_ms| {
+                    const cap_c = hi_ms * self.scale - step;
+                    if (cap_c > 0 and cap_c < c) c = cap_c;
+                }
+            }
+        }
+        return c + sync;
     }
 
     pub fn marginal(self: MtpCostSource, k: u32) f32 {
@@ -296,6 +329,14 @@ pub const MTP_ACCEPT_MAX_KV: u32 = 8192;
 
 pub fn mtpDepthPolicyFor(configured: MtpDepthPolicy, kv_len: u32) MtpDepthPolicy {
     return if (kv_len >= MTP_ACCEPT_MAX_KV) .legacy else configured;
+}
+
+/// Models with O(budget) sparse long-context attention (`longCtxGated`) stay draft-bound past
+/// 8K (unlike dense-KV models where verify dominates), so `.accept` (single-chunk, zero
+/// chunk-A sync, live per-request EMAs) stays active across all KV lengths.
+pub fn mtpDepthPolicyForModel(configured: MtpDepthPolicy, kv_len: u32, long_ctx_gated: bool) MtpDepthPolicy {
+    if (long_ctx_gated) return configured;
+    return mtpDepthPolicyFor(configured, kv_len);
 }
 
 /// Test seam: forces the configured policy (past `MTP_ACCEPT_MAX_KV` it is legacy either way).
@@ -414,6 +455,7 @@ pub fn mtpChainLogConf(confs: []const f32) f32 {
 
 pub fn mtpEvTestGenerator() Generator {
     var g: Generator = undefined;
+    g.penalty_counts = .{};
     g.mtp_depth = Generator.MTP_ADAPTIVE_DEFAULT_CAP;
     g.mtp_depth_current = 1;
     g.mtp_window_drafted = @splat(0);
@@ -1001,4 +1043,44 @@ test "MTP depth bounds: warmup, group fill and native head caps constrain the fi
     gen.mtp_depth = 3; // Native multi-head cap resolved at initialization.
     depth_bounds.active = .{ .min = 5, .max = 5 };
     try testing.expectEqual(@as(u32, 3), gen.mtpRoundPlan().m_hi);
+}
+
+test "mtpDepthPolicyForModel: longCtxGated keeps .accept past 8K, dense models keep .legacy" {
+    try testing.expectEqual(MtpDepthPolicy.accept, mtpDepthPolicyForModel(.accept, 65536, true));
+    try testing.expectEqual(MtpDepthPolicy.accept, mtpDepthPolicyForModel(.accept, 262144, true));
+    try testing.expectEqual(MtpDepthPolicy.legacy, mtpDepthPolicyForModel(.accept, 65536, false));
+    try testing.expectEqual(MtpDepthPolicy.legacy, mtpDepthPolicyForModel(.legacy, 1024, true));
+}
+
+test "MtpCostSource: monotone lower envelope prevents an inverted narrower cell from locking .accept wide" {
+    var tbl = round_cost.Table{ .layout = .long };
+    const kv: u32 = 262144;
+    // Simulate a cold/contended spike on w2 (25 ms) while w5 measured clean at 22 ms.
+    for (0..4) |_| _ = tbl.observe(2, kv, 25.0, 2.0, true, false);
+    for (0..4) |_| _ = tbl.observe(5, kv, 22.0, 2.2, true, false);
+    var src = MtpCostSource.initWithLongAccept(Generator.MTP_EV_DEFAULT_COSTS, kv, &tbl, true);
+    src.table_tokens = false;
+    try testing.expect(src.roundCost(2, false) < src.roundCost(5, false));
+    // With low tail acceptance, `.accept` must demote to w2 rather than locking at w5.
+    const low_a = [_]f32{ 0.55, 0.40, 0.10, 0.05, 0.05, 0.05 };
+    const plan = mtpBasePlan(.accept, &low_a, 6, src, 6);
+    try testing.expect(plan.m_lo <= 2);
+}
+
+test "MtpCostSource: non-NAX device keeps main's .legacy policy, raw pricing, and EXPLORE_BLOCK on .long tables" {
+    var tbl = round_cost.Table{ .layout = .long };
+    const kv: u32 = 65536;
+    for (0..4) |_| _ = tbl.observe(2, kv, 25.0, 2.0, true, false);
+    for (0..4) |_| _ = tbl.observe(5, kv, 22.0, 2.2, true, false);
+    const non_nax = round_cost.longCtxAcceptFor(tbl.layout, false);
+    try testing.expect(!non_nax);
+    // Depth policy past 8K falls back to .legacy on non-NAX devices.
+    try testing.expectEqual(Generator.MtpDepthPolicy.legacy, Generator.mtpDepthPolicyForModel(.accept, kv, non_nax));
+    // Cost source without NAX does not apply the monotone cap (w2 stays above w5).
+    var src = MtpCostSource.initWithLongAccept(Generator.MTP_EV_DEFAULT_COSTS, kv, &tbl, non_nax);
+    src.table_tokens = false;
+    try testing.expect(src.roundCost(2, false) > src.roundCost(5, false));
+    // Probe block stays at EXPLORE_BLOCK on non-NAX devices even for trusted widths.
+    const b = tbl.bucketToRead(kv).?;
+    try testing.expectEqual(round_cost.EXPLORE_BLOCK, tbl.probeBlockFor(5, b, non_nax));
 }

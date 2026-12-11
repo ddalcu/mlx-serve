@@ -139,7 +139,6 @@ const pleTableBill = @import("runtime/preflight.zig").pleTableBill;
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
 const declineAccel = @import("runtime/preflight.zig").declineAccel;
-const ggufGateBytes = @import("runtime/preflight.zig").ggufGateBytes;
 pub const loadRequirementBytes = @import("runtime/preflight.zig").loadRequirementBytes;
 
 test {
@@ -275,9 +274,6 @@ pub fn init(
         .mtp_head_kv_quant = params.mtp_head_kv_quant,
         .mtp_depth = params.mtp_depth,
         .llama = params.llama,
-        .ds4_mtp = params.ds4_mtp,
-        .ds4_dspark = params.ds4_dspark,
-        .ds4_ssd_streaming = params.ds4_ssd_streaming,
         .ane_prefill = params.ane_prefill,
         .ane = params.ane,
         .ane_slots = params.ane_slots,
@@ -571,8 +567,8 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     }
     if (self.shutdown.load(.acquire)) return error.Shutdown;
 
-    // An engine beside MLX serves as many requests at once as it has sessions (ds4's one, a llama.cpp
-    // sequence, a Neural Engine slot), each reusing its KV across requests. Block here until one is free,
+    // An engine beside MLX serves as many requests at once as it has sessions (a llama.cpp sequence,
+    // a Neural Engine slot), each reusing its KV across requests. Block here until one is free,
     // then claim it (released in `complete`).
     if (params.model.sessionCapacity()) |cap| {
         while (params.model.session_claims >= cap and !self.shutdown.load(.acquire)) {
@@ -898,7 +894,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         }
     else
         null;
-    const discovered_bytes = if (owned.gguf) |g| ggufGateBytes(entry.bytes_on_disk, g.disk_only_bytes) else entry.bytes_on_disk;
+    const discovered_bytes = entry.bytes_on_disk;
     var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
     // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
     if (validated_model_bytes) |billed| if (loadExceedsMemCap(gateEstimateBytes(0, billed, owned.config.num_hidden_layers, owned.config.hidden_size) + pleTableBill(self.io, owned.config, billed), self.registry.max_resident_mem)) {
@@ -1033,9 +1029,6 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         .mtp_head_kv_quant = self.mtp_head_kv_quant,
         .mtp_depth = self.mtp_depth,
         .llama = self.llama,
-        .ds4_mtp = self.ds4_mtp,
-        .ds4_dspark = self.ds4_dspark,
-        .ds4_ssd_streaming = self.ds4_ssd_streaming,
         .ane_prefill = self.ane_prefill,
         .ane = self.ane,
         .ane_slots = self.ane_slots,

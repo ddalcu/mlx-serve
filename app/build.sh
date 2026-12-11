@@ -68,7 +68,7 @@ fi
 
 cd "$SCRIPT_DIR"
 
-# Preflight: make sure the pinned submodules (lib/ds4, lib/mlx-src, lib/mlxc-src)
+# Preflight: make sure the pinned submodules (lib/mlx-src, lib/mlxc-src)
 # are actually checked out at their pins before anything links against them. A
 # drifted engine submodule otherwise fails the Zig build with a cryptic
 # missing-file error (or compiles against a mismatched struct ABI). --fix snaps
@@ -91,9 +91,8 @@ if [ -z "${DEVELOPER_DIR:-}" ] && ! xcodebuild -version >/dev/null 2>&1; then
     echo "→ Using Xcode at $XCODE_APP (xcode-select points at the Command Line Tools)"
 fi
 
-# Xcode 26+ ships the Metal compiler as a separate component. SwiftTerm's shader
-# needs it before build-mlx.sh's own check runs, and SwiftPM reports only a
-# missing Shaders.dia, so fetch it here like the submodules above.
+# Xcode 26+ ships the Metal compiler as a separate component; MLX's metallib
+# needs it, so fetch it here like the submodules above.
 if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
     echo "→ Metal Toolchain missing — downloading (xcodebuild -downloadComponent MetalToolchain)..."
     xcodebuild -downloadComponent MetalToolchain
@@ -219,15 +218,14 @@ build_engine() {
     bash "$PROJECT_ROOT/scripts/fetch-zig.sh"
     # Engine-version pins surfaced by `mlx-serve --version` (parsed by the app so
     # Settings can show engine versions without booting the server — src/version.zig).
-    # MLX + ggml self-report at runtime; these three have no runtime API:
-    local mlxc_version ds4_commit llama_tag
+    # MLX + ggml self-report at runtime; these two have no runtime API:
+    local mlxc_version llama_tag
     mlxc_version="$(git -C "$PROJECT_ROOT/lib/mlxc-src" describe --tags --always 2>/dev/null)"
-    ds4_commit="$(git -C "$PROJECT_ROOT/lib/ds4" rev-parse --short HEAD 2>/dev/null)"
     llama_tag="$(cat "$PROJECT_ROOT/lib/llama/.version" 2>/dev/null)"
     echo "→ zig build ${ZIG_OPT[*]}..."
     local start=$SECONDS
     DEVELOPER_DIR="$ZIG_DEVELOPER_DIR" "$ZIG" build "${ZIG_OPT[@]}" -Dversion="$MLX_SERVE_VERSION" \
-      -Dmlx-c-version="${mlxc_version:-unknown}" -Dds4-commit="${ds4_commit:-unknown}" -Dllama-tag="${llama_tag:-unknown}" \
+      -Dmlx-c-version="${mlxc_version:-unknown}" -Dllama-tag="${llama_tag:-unknown}" \
       ${ZIG_MODE_FLAGS[@]+"${ZIG_MODE_FLAGS[@]}"} 2>&1 | tail -3
     # The bundled guest agent (static aarch64-linux ELF) rides inside the app.
     DEVELOPER_DIR="$ZIG_DEVELOPER_DIR" "$ZIG" build vz-agent 2>&1 | tail -1

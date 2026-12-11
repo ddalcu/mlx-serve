@@ -169,8 +169,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     var suffix: [MAX_SLOTS]u32 = @splat(0);
     var made: usize = 0;
     defer for (drafts[0..made]) |*d| d.deinit(gpa);
-    var staged: [MAX_SLOTS]usize = undefined;
-    var n_stage: usize = 0;
+    var eligible: [MAX_SLOTS]bool = undefined;
+    var own: [MAX_SLOTS]?*dflash_policy.Drafting = undefined;
     for (gens, 0..) |gen, k| {
         const t1 = gen.next_token_id;
         caps[k] = capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens);
@@ -178,12 +178,9 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
         const copy = dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block);
         // A group with no row to spare verifies no stage draft: it drafts none.
-        const stage = copy == 0 and n < dflash_policy.MAX_GROUP_ROWS and if (gen.dspark_pol) |*pol| pol.drafting.shouldDraft() else true;
-        kinds[k] = if (copy > 0) .copy else if (stage) .stage else .plain;
-        if (stage) {
-            staged[n_stage] = k;
-            n_stage += 1;
-        }
+        eligible[k] = copy == 0 and n < dflash_policy.MAX_GROUP_ROWS;
+        own[k] = if (gen.dspark_pol) |*pol| &pol.drafting else null;
+        kinds[k] = if (copy > 0) .copy else .plain;
         const ids_k = try gpa.alloc(u32, copy + 1);
         ids_k[0] = t1;
         if (copy > 0) {
@@ -193,6 +190,15 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         drafts[k] = .{ .ids = ids_k, .len = copy, .logits = &.{}, .confidence = &.{} };
         made += 1;
     }
+    var stage: [MAX_SLOTS]bool = undefined;
+    xfm.dspark_group_drafting.chooseGroup(own[0..n], eligible[0..n], stage[0..n]);
+    var staged: [MAX_SLOTS]usize = undefined;
+    var n_stage: usize = 0;
+    for (stage[0..n], 0..) |s, k| if (s) {
+        kinds[k] = .stage;
+        staged[n_stage] = k;
+        n_stage += 1;
+    };
     var draft_ms: f32 = 0;
     if (n_stage > 0) {
         const draft_watch = io_util.Stopwatch.init(gens[0].timer.io);
@@ -254,8 +260,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     try groupAcceptAndCap(gens, logits, chunks[0..n], best, kinds[0..n], caps[0..n], mdl.vocab, mdl.s, accepted[0..n], next[0..n]);
     cost.sample(n, rows, msOf(verify_watch.read()));
 
-    // Each slot keeps its prefix, and teaches its drafting backoff what drafting cost the round (its share of the draft,
-    // its rows) against what its accepted drafts saved (the group's plain step a token).
+    // Each slot keeps its prefix; the drafting backoff learns what drafting cost the round against its kept drafts.
     var done: usize = 0;
     errdefer for (out[0..done], allocs[0..done]) |r, a| a.free(r.tokens);
     for (gens, states[0..n], drafts[0..n], kinds[0..n], 0..) |gen, st, d, kind, k| {
@@ -277,15 +282,17 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
                 gen.dspark_copy_accepted += accepted[k];
                 if (gen.dspark_pol) |*pol| pol.copy.observe(suffix[k], @intCast(d.len), accepted[k]);
             },
-            .plain => gen.dspark_plain += 1,
+            .plain => {
+                gen.dspark_plain += 1;
+                gen.dspark_group_plain += 1;
+            },
         }
         gen.dspark_group_rounds += 1;
     }
     const token_ms = cost.ms(n, n) / @as(f32, @floatFromInt(n));
-    for (gens, kinds[0..n], accepted[0..n], rows_k[0..n]) |gen, kind, a, b| if (kind == .stage) if (gen.dspark_pol) |*pol| {
-        const spent = draft_ms / @as(f32, @floatFromInt(n_stage)) + @as(f32, @floatFromInt(b)) * cost.rowMs();
-        pol.drafting.record(@as(f32, @floatFromInt(a)) * token_ms, spent);
-    };
+    var learn: [MAX_SLOTS]bool = undefined;
+    for (stage[0..n], rows_k[0..n], learn[0..n]) |s, b, *l| l.* = s and (b > 0 or rows < dflash_policy.MAX_GROUP_ROWS);
+    xfm.dspark_group_drafting.recordGroup(own[0..n], learn[0..n], rows_k[0..n], accepted[0..n], token_ms, cost.rowMs(), draft_ms);
 }
 
 /// Rows [lo, lo + n) of `logits` `[R, V]` (caller frees).
@@ -381,6 +388,7 @@ test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots befo
     var xfm: @import("../transformer.zig").Transformer = undefined;
     xfm.s = s;
     var g0: Generator = undefined;
+    g0.penalty_counts = .{};
     g0.xfm = &xfm;
     g0.eos_token_ids = &eos;
     g0.dspark_stochastic = true;
@@ -390,6 +398,7 @@ test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots befo
     g0.prng = std.Random.DefaultPrng.init(11);
 
     var g1: Generator = undefined;
+    g1.penalty_counts = .{};
     g1.xfm = &xfm;
     g1.eos_token_ids = &eos;
     g1.dspark_stochastic = false;
@@ -457,6 +466,7 @@ test "dspark_group: enter() drain on pending EOS records forwarded_stop_len=1" {
     const logits_shape = [_]c_int{ 1, 1, 4 };
     var logits_buf = [_]f32{ 0, 0, 1, 0 };
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.ctx = xfm.defaultCtx();
     gen.done = false;

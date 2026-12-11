@@ -1,4 +1,4 @@
-//! Logit shaping and logprobs on a host-side logits row (ds4's f32 copy, the ANE's f16 rows): what an engine whose
+//! Logit shaping and logprobs on a host-side logits row (the ANE's f16 rows): what an engine whose
 //! sampler takes only temperature, top-k, top-p and min-p adds on its plain decode path.
 
 const std = @import("std");

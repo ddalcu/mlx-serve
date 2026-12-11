@@ -224,11 +224,21 @@ pub const ling_stream_config =
 /// The Ling pack with its NextN layer (`model.layers.4`: `eh_proj`, its norms, one MLA + MoE block) after the trunk's
 /// tensors, which keep `lingTensors`' bytes.
 pub fn lingMtpFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return lingMtpFilesWith(a, seed, true);
+}
+
+/// `lingMtpFiles` minus the NextN layer's `eh_proj`: the pack still declares the layer, but `lingHead` binds null and
+/// the head load reads `MissingMtpWeight`.
+pub fn lingMtpNoEhProjFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return lingMtpFilesWith(a, seed, false);
+}
+
+fn lingMtpFilesWith(a: std.mem.Allocator, seed: u64, with_eh_proj: bool) ![]const File {
     const g = ling;
     var t = Tensors.init(a, seed);
     try lingTrunk(&t);
     const li: usize = g.LAYERS;
-    try q4(&t, "model.layers.{d}.eh_proj", .{li}, &.{g.H}, 2 * g.H);
+    if (with_eh_proj) try q4(&t, "model.layers.{d}.eh_proj", .{li}, &.{g.H}, 2 * g.H);
     inline for (.{ "enorm", "hnorm", "final_layernorm", "input_layernorm", "post_attention_layernorm" }) |n|
         try norm(&t, "model.layers.{d}." ++ n ++ ".weight", .{li}, g.H);
     try lingMla(&t, li);

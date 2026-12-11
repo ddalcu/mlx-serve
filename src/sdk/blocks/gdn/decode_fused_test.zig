@@ -2003,3 +2003,146 @@ test "Metal-only kernels decline on a stream without them, so the MLX-op path ru
     defer _ = mlx.mlx_array_free(rotated);
     try mlx.check(mlx.mlx_array_eval(rotated));
 }
+
+test "gdn decode recur + normGate: B=32 and B=64 S=1 match solo B=1 and unfused norm-gate on NAX" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x64D1);
+    const rnd = prng.random();
+    const hk: c_int = 4;
+    const hv: c_int = 8;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const C: c_int = 2 * hk * dk + hv * dv;
+    const cw = try attn256RandBf16(rnd, &.{ C, 4, 1 }, s);
+    defer _ = mlx.mlx_array_free(cw);
+    const al = try attn256RandBf16(rnd, &.{hv}, s);
+    defer _ = mlx.mlx_array_free(al);
+    const db = try attn256RandBf16(rnd, &.{hv}, s);
+    defer _ = mlx.mlx_array_free(db);
+    const nw = try attn256RandBf16(rnd, &.{dv}, s);
+    defer _ = mlx.mlx_array_free(nw);
+    const qs_f = mlx.mlx_array_new_float(1.0 / 128.0);
+    defer _ = mlx.mlx_array_free(qs_f);
+    var qs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qs);
+    try mlx.check(mlx.mlx_astype(&qs, qs_f, .bfloat16, s));
+    const ks_f = mlx.mlx_array_new_float(1.0 / @sqrt(128.0));
+    defer _ = mlx.mlx_array_free(ks_f);
+    var ks = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ks);
+    try mlx.check(mlx.mlx_astype(&ks, ks_f, .bfloat16, s));
+    const eps = mlx.mlx_array_new_float(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+
+    for ([_]c_int{ 32, 64 }) |B| {
+        const qkv = try attn256RandBf16(rnd, &.{ B, 1, C }, s);
+        defer _ = mlx.mlx_array_free(qkv);
+        const a_in = try attn256RandBf16(rnd, &.{ B, 1, hv }, s);
+        defer _ = mlx.mlx_array_free(a_in);
+        const b_in = try attn256RandBf16(rnd, &.{ B, 1, hv }, s);
+        defer _ = mlx.mlx_array_free(b_in);
+        const cs = try attn256RandBf16(rnd, &.{ B, 3, C }, s);
+        defer _ = mlx.mlx_array_free(cs);
+        var st = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(st);
+        try mlx.check(mlx.mlx_zeros(&st, &.{ B, hv, dv, dk }, 4, .float32, s));
+        const z = try attn256RandBf16(rnd, &.{ B, 1, hv * dv }, s);
+        defer _ = mlx.mlx_array_free(z);
+
+        const bat = (try gdn_decode.recur(.{ .hk = hk, .hv = hv, .dk = dk, .dv = dv }, .{
+            .qkv = qkv,
+            .z = z,
+            .a = a_in,
+            .b = b_in,
+            .conv_state = cs,
+            .ssm_state = st,
+            .conv_w = cw,
+            .A_log = al,
+            .dt_bias = db,
+            .q_scale = qs,
+            .k_scale = ks,
+            .norm_w = nw,
+            .eps = eps,
+            .signs = .{ .ctx = null },
+        }, s)) orelse return error.GdnRecurDeclined;
+        defer inline for (.{ bat.y, bat.conv_state, bat.ssm_state }) |arr| {
+            _ = mlx.mlx_array_free(arr);
+        };
+
+        const ng = (try gdnNormGateFused(s, bat.y, z, 0, hv * dv, nw, eps, false, hv, dv, B, 1)) orelse return error.GdnNormGateDeclined;
+        defer _ = mlx.mlx_array_free(ng);
+
+        // Compare rows 0 and B-1 against solo B=1 recur + unfused rms_norm * sigmoid(z).
+        for ([_]c_int{ 0, B - 1 }) |row| {
+            var qkv1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qkv1);
+            try mlx.check(mlx.mlx_slice(&qkv1, qkv, &.{ row, 0, 0 }, 3, &.{ row + 1, 1, C }, 3, &.{ 1, 1, 1 }, 3, s));
+            var a1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a1);
+            try mlx.check(mlx.mlx_slice(&a1, a_in, &.{ row, 0, 0 }, 3, &.{ row + 1, 1, hv }, 3, &.{ 1, 1, 1 }, 3, s));
+            var b1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(b1);
+            try mlx.check(mlx.mlx_slice(&b1, b_in, &.{ row, 0, 0 }, 3, &.{ row + 1, 1, hv }, 3, &.{ 1, 1, 1 }, 3, s));
+            var cs1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cs1);
+            try mlx.check(mlx.mlx_slice(&cs1, cs, &.{ row, 0, 0 }, 3, &.{ row + 1, 3, C }, 3, &.{ 1, 1, 1 }, 3, s));
+            var st1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(st1);
+            try mlx.check(mlx.mlx_slice(&st1, st, &.{ row, 0, 0, 0 }, 4, &.{ row + 1, hv, dv, dk }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+            var z1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(z1);
+            try mlx.check(mlx.mlx_slice(&z1, z, &.{ row, 0, 0 }, 3, &.{ row + 1, 1, hv * dv }, 3, &.{ 1, 1, 1 }, 3, s));
+
+            const solo = (try gdn_decode.recur(.{ .hk = hk, .hv = hv, .dk = dk, .dv = dv }, .{
+                .qkv = qkv1,
+                .z = z1,
+                .a = a1,
+                .b = b1,
+                .conv_state = cs1,
+                .ssm_state = st1,
+                .conv_w = cw,
+                .A_log = al,
+                .dt_bias = db,
+                .q_scale = qs,
+                .k_scale = ks,
+                .norm_w = nw,
+                .eps = eps,
+                .signs = .{ .ctx = null },
+            }, s)) orelse return error.GdnRecurDeclined;
+            defer inline for (.{ solo.y, solo.conv_state, solo.ssm_state }) |arr| {
+                _ = mlx.mlx_array_free(arr);
+            };
+
+            var by = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(by);
+            try mlx.check(mlx.mlx_slice(&by, bat.y, &.{ row, 0, 0, 0 }, 4, &.{ row + 1, 1, hv, dv }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+            var bss = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bss);
+            try mlx.check(mlx.mlx_slice(&bss, bat.ssm_state, &.{ row, 0, 0, 0 }, 4, &.{ row + 1, hv, dv, dk }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo.y, by, s));
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo.ssm_state, bss, s));
+
+            // Unfused norm-gate reference for this row:
+            var nrm = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nrm);
+            try mlx.check(mlx.mlx_fast_rms_norm(&nrm, solo.y, nw, 1e-6, s));
+            var z4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(z4);
+            try mlx.check(mlx.mlx_reshape(&z4, z1, &.{ 1, 1, hv, dv }, 4, s));
+            var sig = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sig);
+            try mlx.check(mlx.mlx_sigmoid(&sig, z4, s));
+            var gated = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gated);
+            try mlx.check(mlx.mlx_multiply(&gated, nrm, sig, s));
+            var ref_ng = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_ng);
+            try mlx.check(mlx.mlx_reshape(&ref_ng, gated, &.{ 1, 1, hv * dv }, 3, s));
+            var got_ng = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_ng);
+            try mlx.check(mlx.mlx_slice(&got_ng, ng, &.{ row, 0, 0 }, 3, &.{ row + 1, 1, hv * dv }, 3, &.{ 1, 1, 1 }, 3, s));
+            try std.testing.expect((try attn256MaxDiff(got_ng, ref_ng, s)) <= 0.0625);
+        }
+    }
+}

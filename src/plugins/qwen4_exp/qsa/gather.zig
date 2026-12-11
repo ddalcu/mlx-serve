@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const env = @import("../../../env.zig");
+const shared = @import("../../../sdk/util/shared.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -219,7 +220,10 @@ pub fn qsaNaxEligible(
     );
 }
 
-var qsa_nax_probe_state: std.atomic.Value(u8) = .init(0);
+/// Process-wide under `-Dunits` (sdk/util/shared.zig): armed by `trunk_load` in
+/// `engine-modules`, read by both the trunk unit and the MTP head's unit so a probe
+/// failure latch in one unit is visible in the other.
+pub const qsa_nax_probe_shared = shared.Shared(std.atomic.Value(u8), "qsa_nax_probe", .init(0), @This());
 pub var qsa_nax_probe_fail_override: bool = false;
 pub var qsa_nax_probe_flip_override: bool = false;
 var qsa_nax_kernel_builds: usize = 0;
@@ -264,20 +268,21 @@ pub var qsa_gather_engaged_stock: u32 = 0;
 pub var qsa_gather_engaged_nax: u32 = 0;
 
 pub fn qsaNaxProbeFailed() bool {
-    return qsa_nax_probe_state.load(.acquire) == 1;
+    return qsa_nax_probe_shared.get().load(.acquire) == 1;
 }
 
 pub fn qsaNaxArm() void {
+    const state = qsa_nax_probe_shared.get();
     if (qsa_nax_probe_fail_override) {
-        qsa_nax_probe_state.store(1, .release);
+        state.store(1, .release);
         return;
     }
-    if (qsa_nax_probe_state.load(.acquire) != 0) return;
+    if (state.load(.acquire) != 0) return;
     if (qsa_nax_override) |v| if (!v) return;
     if (!verifyQmmNaxAvailable()) return;
     if (!qsaNaxOsOk()) return;
     const ok = qsaNaxRunProbe();
-    qsa_nax_probe_state.store(if (ok) 2 else 1, .release);
+    state.store(if (ok) 2 else 1, .release);
 }
 
 const QSA_NAX_PROBE_FLOOR: f32 = 4.9e-4;
@@ -508,7 +513,7 @@ pub fn gatherQsa256(
     const kernel = blk: {
         if (use_nax) {
             break :blk getQsaNaxKernel() catch {
-                qsa_nax_probe_state.store(1, .release);
+                qsa_nax_probe_shared.get().store(1, .release);
                 use_nax = false;
                 break :blk getAttnQsa256Kernel() catch return null;
             };
@@ -741,7 +746,7 @@ test "qsa prefill floor: the NAX floor only where the tensor-unit kernel serves,
 }
 
 pub fn qsaNaxProbeReset() void {
-    qsa_nax_probe_state.store(0, .release);
+    qsa_nax_probe_shared.get().store(0, .release);
 }
 
 pub fn qsaNaxKernelBuilds() usize {

@@ -58,12 +58,12 @@ test("familyKey folds _text siblings onto the base arch and splits MoE out", () 
 
 // ── what we probe ──────────────────────────────────────────────────────────
 
-test("isProbeable takes MLX chat models only — no gguf, ds4, encoders or media", () => {
+test("isProbeable takes MLX chat models only — no gguf, encoders or media", () => {
   assert.ok(isProbeable(model("ok", "gemma4")));
 
   assert.ok(isProbeable(model("ling", "bailing_hybrid")));
 
-  // Engine-served GGUF (llama.cpp / ds4) — out of scope by request.
+  // Engine-served GGUF (llama.cpp) — out of scope by request.
   assert.ok(!isProbeable(model("g", "gguf")));
   assert.ok(!isProbeable(model("d", "deepseek_v4")));
   // Encoder-only: no chat surface at all.

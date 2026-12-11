@@ -14,6 +14,11 @@ const indexOfThinkOpenTag = @import("think_tags.zig").indexOfThinkOpenTag;
 const indexOfThinkCloseTag = @import("think_tags.zig").indexOfThinkCloseTag;
 const partialThinkCloseSuffixLen = @import("think_tags.zig").partialThinkCloseSuffixLen;
 const invokeOpenerHoldsForTools = @import("../tools/markup_trim.zig").invokeOpenerHoldsForTools;
+const invokeTailHoldsForTools = @import("../tools/markup_trim.zig").invokeTailHoldsForTools;
+const BARE_INVOKE = @import("../tools/invoke.zig").BARE_INVOKE;
+const FUNCTION_CALLS_TAG = @import("../tools/invoke.zig").FUNCTION_CALLS_TAG;
+const museBareHeaderHoldsForTools = @import("muse.zig").museBareHeaderHoldsForTools;
+const splitThinkBlock = @import("split.zig").splitThinkBlock;
 const INKLING_THINKING_TAG = @import("inkling.zig").INKLING_THINKING_TAG;
 const INKLING_TEXT_TAG = @import("inkling.zig").INKLING_TEXT_TAG;
 const INKLING_END_TAG = @import("inkling.zig").INKLING_END_TAG;
@@ -154,7 +159,11 @@ pub fn streamShouldBufferForTools(buf: []const u8) bool {
     if (functionOpenerHoldsForTools(buf)) return true;
     // Anthropic-style `<function_calls>` / `<invoke name="…">`.
     if (invokeOpenerHoldsForTools(buf)) return true;
+    return tailHoldsForTools(buf);
+}
 
+/// The gate's arm that reads only the last bytes of `buf`.
+fn tailHoldsForTools(buf: []const u8) bool {
     // Trailing partial prefixes — the next streamed token could complete any
     // of these into a real tool open. Order doesn't matter; first endsWith
     // hit wins. Listed shortest-first for legibility.
@@ -195,6 +204,152 @@ pub fn streamShouldBufferForTools(buf: []const u8) bool {
     }
     return false;
 }
+
+/// `splitThinkBlock(buf, true, opened).reasoning_content` over a buffer that only grows between calls (`reset` it
+/// when the buffer is cleared). Every marker the split reads opens with `<`, so while none sits within `window`
+/// bytes of the end (nor a `<think:` tag that was still growing) appended bytes leave the reasoning's start where it was
+/// and move its end by the rule the last full split showed: to the end, to the end less trailing `\n `, or not.
+pub const ReasoningScan = struct {
+    len: usize = 0,
+    opened: bool = false,
+    /// The last full split's reasoning, as offsets into the buffer.
+    start: usize = 0,
+    end: usize = 0,
+    has: bool = false,
+    rule: Rule = .unknown,
+    /// The latest `<` that may still open a tag.
+    live_lt: ?usize = null,
+    /// Full splits taken; test-visible.
+    full_splits: usize = 0,
+
+    const Rule = enum { unknown, open, trimmed, fixed, opaque_ };
+    /// Past every marker and the 32-byte partial-close window a stream holds back.
+    const window: usize = 64;
+
+    /// No tag has whitespace, `=` or a digit after its `<`: `a < b`, `i <= n` and `<5` settle at once.
+    fn noTagAt(buf: []const u8, lt: usize) bool {
+        if (lt + 1 >= buf.len) return false;
+        const c = buf[lt + 1];
+        return std.ascii.isWhitespace(c) or c == '=' or std.ascii.isDigit(c);
+    }
+
+    pub fn reset(self: *ReasoningScan) void {
+        self.* = .{};
+    }
+
+    pub fn reasoning(self: *ReasoningScan, buf: []const u8, opened: bool) ?[]const u8 {
+        if (buf.len < self.len or opened != self.opened) self.* = .{ .opened = opened };
+        // Only the latest `<` that may open a tag matters: tag characters never include `<`.
+        var new_live = false;
+        var i = self.len;
+        while (std.mem.indexOfScalarPos(u8, buf, i, '<')) |p| : (i = p + 1) if (!noTagAt(buf, p)) {
+            self.live_lt = p;
+            new_live = true;
+        };
+        const settled = self.has and self.len >= window and !new_live and (if (self.live_lt) |lt|
+            noTagAt(buf, lt) or
+                (lt + window <= self.len and !isPartialSuffixedTag(buf[lt..self.len], "<think") and !isPartialSuffixedTag(buf[lt..self.len], "</think"))
+        else
+            true);
+        const ends_ws = buf.len > 0 and (buf[buf.len - 1] == ' ' or buf[buf.len - 1] == '\n');
+        if (settled) {
+            const end: ?usize = switch (self.rule) {
+                .open => buf.len,
+                .trimmed => std.mem.trimEnd(u8, buf, "\n ").len,
+                .fixed => self.end,
+                .unknown => if (ends_ws) null else buf.len,
+                .opaque_ => null,
+            };
+            if (end) |e| {
+                self.len = buf.len;
+                self.end = e;
+                return buf[self.start..e];
+            }
+        }
+        self.full_splits += 1;
+        self.len = buf.len;
+        const r = splitThinkBlock(buf, true, opened).reasoning_content orelse {
+            self.has = false;
+            return null;
+        };
+        const at = @intFromPtr(r.ptr) -% @intFromPtr(buf.ptr);
+        if (at > buf.len or r.len > buf.len - at) {
+            self.has = false;
+            return r;
+        }
+        self.has = true;
+        self.start = at;
+        self.end = at + r.len;
+        const kept = std.mem.trimEnd(u8, buf, "\n ").len;
+        self.rule = if (self.end < kept) .fixed else if (self.end == buf.len)
+            (if (kept < buf.len) .open else .unknown)
+        else if (self.end == kept) .trimmed else .opaque_;
+        return r;
+    }
+};
+
+/// `streamShouldBufferForTools` over a buffer that only grows between calls (`reset` it when the buffer is
+/// cleared), reading each byte about once. Every marker the gate reads opens with `<`: a call opener settles the
+/// verdict for good, a header whose verdict can still change hands the call to the full gate, and with neither
+/// in the buffer only its head (raw JSON, a muse header) and its tail decide.
+pub const ToolScan = struct {
+    checked_upto: usize = 0,
+    /// A call opener is in the buffer: the gate holds from here on.
+    held: bool = false,
+    /// A marker whose verdict can still change is in the buffer: ask the full gate.
+    unsettled: bool = false,
+    /// Bytes examined by the last call; test-visible.
+    last_scan_span: usize = 0,
+
+    const settling = [_][]const u8{ "<|tool_call", INKLING_INVOKE_TAG, "<｜DSML｜", "</｜DSML｜", CTRL_TOOL_OPEN, CTRL_TOOL_CLOSE, "<atem:", FUNCTION_CALLS_TAG };
+    const changing = [_][]const u8{ MUSE_START_TAG, HARMONY_CHANNEL_TAG, INKLING_END_TAG, INKLING_MODEL_TAG, INKLING_TEXT_TAG, "<function" };
+    /// Longest marker plus the terminator byte `<tool` and `<invoke` are judged by.
+    const overlap: usize = blk: {
+        var n: usize = "\"name\"".len;
+        for (settling ++ changing) |m| n = @max(n, m.len);
+        break :blk n + 1;
+    };
+
+    pub fn reset(self: *ToolScan) void {
+        self.* = .{};
+    }
+
+    pub fn holds(self: *ToolScan, buf: []const u8) bool {
+        if (buf.len < self.checked_upto) self.reset();
+        if (buf.len == 0) return false;
+        const from = self.checked_upto -| overlap;
+        self.last_scan_span = buf.len - from;
+        if (buf[0] == '{' and std.mem.indexOfPos(u8, buf, from, "\"name\"") != null) self.held = true;
+        var i = from;
+        while (!self.held and !self.unsettled) : (i += 1) {
+            i = std.mem.indexOfScalarPos(u8, buf, i, '<') orelse break;
+            self.note(buf[i..]);
+        }
+        self.checked_upto = buf.len;
+        if (self.held) return true;
+        if (self.unsettled) return streamShouldBufferForTools(buf);
+        return museBareHeaderHoldsForTools(buf) or std.mem.endsWith(u8, buf, BARE_INVOKE.invoke) or
+            invokeTailHoldsForTools(buf) or tailHoldsForTools(buf);
+    }
+
+    /// Judges the marker, if any, at the head of `at` (which starts with `<`).
+    fn note(self: *ToolScan, at: []const u8) void {
+        for (settling) |m| if (std.mem.startsWith(u8, at, m)) {
+            self.held = true;
+            return;
+        };
+        for (changing) |m| if (std.mem.startsWith(u8, at, m)) {
+            self.unsettled = true;
+            return;
+        };
+        if (std.mem.startsWith(u8, at, "<tool") and at.len > "<tool".len) {
+            const c = at["<tool".len];
+            if (c == '>' or c == ' ' or c == '\t' or c == '\n' or c == '_' or c == '|') self.held = true;
+        }
+        if (std.mem.startsWith(u8, at, BARE_INVOKE.invoke) and at.len > BARE_INVOKE.invoke.len and
+            std.ascii.isWhitespace(at[BARE_INVOKE.invoke.len])) self.held = true;
+    }
+};
 
 /// Inkling streaming NAME hold: true when the text after the last message
 /// boundary (<|end_message|> / <|message_model|> / <|content_text|>) is a
@@ -1333,4 +1488,194 @@ test "streamShouldBufferForTools: the gate is a strict SUPERSET of parseMiniCpm5
             };
         }
     }
+}
+
+fn expectToolScanMatchesFresh(buf: []const u8, scan: *ToolScan) !void {
+    const want = streamShouldBufferForTools(buf);
+    const got = scan.holds(buf);
+    if (want == got) return;
+    std.debug.print("\"{s}\": scan {} != fresh {}\n", .{ buf, got, want });
+    return error.IncrementalToolGateDiverged;
+}
+
+const tool_corpus = [_][]const u8{
+    "plain prose, a < b and <table>, long enough to leave the first window behind us",
+    "<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>",
+    "I will call <tool> now",
+    "a <toolkit> and a <toolbar> are not calls, then <tool_calls>",
+    "ends mid opener <too",
+    "ends at the opener <tool",
+    "<|tool_call>call:f{}<tool_call|>",
+    "prose <|tool_cal",
+    "{\"name\": \"get\", \"arguments\": {}}",
+    "{\"na",
+    "<｜DSML｜function_calls>x",
+    "prose </｜DSML｜invoke> x",
+    "prose <｜DS",
+    "<ctrl3>{\"name\":\"f\"}<ctrl4>",
+    "<atem:function_calls>x",
+    "<function name=\"get\">{}</function>",
+    "<functional programming> is prose, <function> too, <function=x>",
+    "<function foo>no name</function> then more prose",
+    "<function_calls><invoke name=\"f\"></invoke></function_calls>",
+    "prose <invoke name=\"f\">",
+    "prose <invokes> are not calls <invo",
+    "prose ending in <invoke",
+    "<|start|>assistant to=functions.get<|channel|>commentary<|message|>{}",
+    "<|channel|>analysis<|message|>thinking<|end|><|start|>assistant<|channel|>final<|message|>hi",
+    " to=weather.get<|message|><atem:function_calls>x",
+    " to=self<|message|>reasoning<|eom|>",
+    " to",
+    "<|message_model|>bash" ++ INKLING_INVOKE_TAG ++ "{}",
+    "<|message_model|><|content_text|>bash",
+    INKLING_THINKING_TAG ++ "thought" ++ INKLING_END_TAG ++ "<|message_model|>name",
+} ++ dialect_corpus;
+
+test "ToolScan: matches the fresh tool gate under every chunking" {
+    for (tool_corpus) |full| {
+        for ([_]usize{ 1, 2, 3, 5, 8, 16, 29, 64 }) |step| {
+            var scan: ToolScan = .{};
+            var n: usize = 0;
+            try expectToolScanMatchesFresh(full[0..0], &scan);
+            while (n < full.len) {
+                n = @min(n + step, full.len);
+                try expectToolScanMatchesFresh(full[0..n], &scan);
+            }
+        }
+        for (0..full.len + 1) |split| {
+            var scan: ToolScan = .{};
+            try expectToolScanMatchesFresh(full[0..split], &scan);
+            try expectToolScanMatchesFresh(full, &scan);
+        }
+    }
+}
+
+test "ToolScan: random marker soup matches the fresh tool gate" {
+    const fragments = [_][]const u8{
+        "<tool",       "<tool_call>",     "_",              ">",           " ",            "kit",
+        "<|tool_call", "<|tool_ca",       "<invoke",        "<invo",       "<function",    "<function_calls>",
+        " name=\"f\"", "<｜DSML｜",         "</｜DSML｜",       "<｜DS",        "<ctrl3>",      "<ctrl4>",
+        "<atem:",      "<|start|>",       "<|channel|>",    "<|message|>", " to=",         "functions.x",
+        "self",        INKLING_END_TAG,   INKLING_MODEL_TAG, INKLING_TEXT_TAG, INKLING_INVOKE_TAG, "bash",
+        "{",           "\"name\"",        "<",              "|",           "\n",           "a run of ordinary prose that outlasts the window ",
+    };
+    const a = testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a);
+    var prng = std.Random.DefaultPrng.init(0x7001);
+    const random = prng.random();
+    for (0..6000) |_| {
+        var alphabet: [5][]const u8 = undefined;
+        for (&alphabet) |*f| f.* = fragments[random.uintLessThan(usize, fragments.len)];
+        buf.clearRetainingCapacity();
+        for (0..1 + random.uintLessThan(usize, 12)) |_|
+            try buf.appendSlice(a, alphabet[random.uintLessThan(usize, alphabet.len)]);
+        var scan: ToolScan = .{};
+        var n: usize = 0;
+        while (n < buf.items.len) {
+            n = @min(n + 1 + random.uintLessThan(usize, 24), buf.items.len);
+            try expectToolScanMatchesFresh(buf.items[0..n], &scan);
+        }
+    }
+}
+
+test "ToolScan: per-token work is flat in buffer size" {
+    // Bar: a held thought (prose, some `<`) re-reads one token plus the longest marker, never the buffer.
+    var scan: ToolScan = .{};
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(testing.allocator);
+    var max_span: usize = 0;
+    for (0..4000) |i| {
+        try buf.appendSlice(testing.allocator, if (i % 7 == 0) " a < b" else " words");
+        try testing.expect(!scan.holds(buf.items));
+        max_span = @max(max_span, scan.last_scan_span);
+    }
+    try testing.expect(buf.items.len > 20_000);
+    try testing.expect(max_span <= 64);
+}
+
+fn expectReasoningScanMatchesFresh(buf: []const u8, opened: bool, scan: *ReasoningScan) !void {
+    const want = splitThinkBlock(buf, true, opened).reasoning_content;
+    const got = scan.reasoning(buf, opened);
+    if (want == null and got == null) return;
+    if (want != null and got != null and want.?.ptr == got.?.ptr and want.?.len == got.?.len) return;
+    std.debug.print("\"{s}\" (opened={}): scan \"{?s}\" != fresh \"{?s}\"\n", .{ buf, opened, got, want });
+    return error.IncrementalSplitDiverged;
+}
+
+const long_prose = "a long run of ordinary reasoning prose that outlasts the window by a margin, ";
+
+const reasoning_corpus = [_][]const u8{
+    long_prose ++ long_prose ++ "\n\n" ++ long_prose ++ "  \n",
+    "<think>" ++ long_prose ++ long_prose ++ " \n" ++ long_prose,
+    "<think:opensource>" ++ long_prose ++ long_prose ++ "</think:opensou",
+    "<think>" ++ long_prose ++ "</think:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa>" ++ long_prose,
+    long_prose ++ "<think:" ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb>" ++ long_prose ++ " \n",
+    long_prose ++ "<think>" ++ long_prose ++ long_prose ++ "\n \n",
+    "<|channel>thought\n" ++ long_prose ++ long_prose ++ "\n",
+    "<|channel|>analysis<|message|>" ++ long_prose ++ long_prose ++ "\n",
+    " to=self<|message|>" ++ long_prose ++ long_prose ++ " ",
+    INKLING_THINKING_TAG ++ long_prose ++ long_prose ++ "\n",
+    long_prose ++ "a < b and c<d " ++ long_prose ++ long_prose ++ "\t\n",
+    "<think>" ++ long_prose ++ "<tool_call>{\"name\":\"f\"}</tool_call>" ++ long_prose ++ long_prose,
+} ++ tool_corpus;
+
+test "ReasoningScan: matches the fresh split under every chunking" {
+    for (reasoning_corpus) |full| {
+        for ([_]bool{ false, true }) |opened| {
+            for ([_]usize{ 1, 2, 3, 5, 8, 16, 29, 64, 100 }) |step| {
+                var scan: ReasoningScan = .{};
+                var n: usize = 0;
+                while (n < full.len) {
+                    n = @min(n + step, full.len);
+                    try expectReasoningScanMatchesFresh(full[0..n], opened, &scan);
+                }
+            }
+        }
+    }
+}
+
+test "ReasoningScan: random marker soup with long prose matches the fresh split" {
+    const fragments = [_][]const u8{
+        "<think>",           "</think>",          "<think:",          "</think:",       "abc",        ">",
+        "<|channel>thought", "<channel|>",        "<|channel|>",      "<|message|>",    "<|start|>",  "<|end|>",
+        "<|eom|>",           " to=self",          "assistant",        INKLING_END_TAG,  INKLING_THINKING_TAG, "<tool_call>",
+        "<",                 " ",                 "\n",               "\t",             "x",          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        long_prose,          long_prose,          long_prose,         " \n ",           "<ctrl1>",    "<ctrl2>",
+        "a < b",             "i <= n",            "<5",               "<\n",           "<=",         "x<",
+    };
+    const a = testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a);
+    var prng = std.Random.DefaultPrng.init(0x4ea5);
+    const random = prng.random();
+    for (0..4000) |_| {
+        var alphabet: [6][]const u8 = undefined;
+        for (&alphabet) |*f| f.* = fragments[random.uintLessThan(usize, fragments.len)];
+        alphabet[0] = long_prose;
+        buf.clearRetainingCapacity();
+        for (0..2 + random.uintLessThan(usize, 14)) |_|
+            try buf.appendSlice(a, alphabet[random.uintLessThan(usize, alphabet.len)]);
+        const opened = random.boolean();
+        var scan: ReasoningScan = .{};
+        var n: usize = 0;
+        while (n < buf.items.len) {
+            n = @min(n + 1 + random.uintLessThan(usize, 12), buf.items.len);
+            try expectReasoningScanMatchesFresh(buf.items[0..n], opened, &scan);
+        }
+    }
+}
+
+test "ReasoningScan: a held thought of prose takes a full split only near markers and new trims" {
+    // Bar: full splits stay a handful over 4000 tokens, independent of the thought's length.
+    var scan: ReasoningScan = .{};
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(testing.allocator);
+    try buf.appendSlice(testing.allocator, "<think>");
+    for (0..4000) |i| {
+        try buf.appendSlice(testing.allocator, if (i % 50 == 49) "\n\n" else if (i % 7 == 3) " i < n" else if (i % 2 == 0) " word" else "s,");
+        _ = scan.reasoning(buf.items, false);
+    }
+    try testing.expect(buf.items.len > 12_000);
+    try testing.expect(scan.full_splits <= 32);
 }

@@ -20,6 +20,8 @@ const mropeContext = @import("../../../engines/mlx/methods/mrope.zig").mropeCont
 const qsaEntrySatisfiesForward = @import("checkpoint.zig").qsaEntrySatisfiesForward;
 const qsaHistoryRows = @import("checkpoint.zig").qsaHistoryRows;
 const qsaBatchedGatherEnabled = @import("gather.zig").qsaBatchedGatherEnabled;
+const qsaBatchedGatherOn = @import("gather.zig").qsaBatchedGatherOn;
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const QSA_RING_ROWS = @import("history.zig").QSA_RING_ROWS;
 const capBufAppend = @import("history.zig").capBufAppend;
 const seedCapBuf = @import("history.zig").seedCapBuf;
@@ -324,6 +326,51 @@ pub fn qsaSlotEntry(sc: *ForwardCtx, layer: u32) *SSMCacheEntry {
     return &sc.ssm_entries.?[layer];
 }
 
+/// Whether a decode row (S=1, B=1, dense KV, no MTP head placement) hands sorted
+/// block picks straight to `qsa_decode` at every sparse kv (`kv > budget + ratio - 1`)
+/// instead of waiting for `qsaGatherMinKv` and building a dense bool mask.
+/// On NAX, batched decode rows share this path whenever batched gather is live so
+/// 4K-8K groups avoid a padded `[N, 1, 1, kv_max]` mask and full-KV stacked copy.
+pub fn qsaDecodeRowUsesBlocks(
+    solo: bool,
+    has_qwen4: bool,
+    batch: c_int,
+    seq_len: c_int,
+    has_head_place: bool,
+    is_quant: bool,
+) bool {
+    const batched_dec_row = !solo and naxAvailable() and has_qwen4 and qsaBatchedGatherOn(1);
+    return (solo or batched_dec_row) and batch == 1 and seq_len == 1 and !has_head_place and !is_quant;
+}
+
+test "qsaDecodeRowUsesBlocks: dense batched S=1 follows NAX + batched gather kill switches" {
+    const transformer = @import("../../../engines/mlx/transformer.zig");
+    const prev_b = transformer.qsa_batched_gather_override;
+    const prev_d = transformer.qsa_decode_gather_override;
+    defer {
+        transformer.qsa_batched_gather_override = prev_b;
+        transformer.qsa_decode_gather_override = prev_d;
+    }
+    transformer.qsa_batched_gather_override = true;
+    transformer.qsa_decode_gather_override = true;
+
+    // Solo dense S=1 always uses block picks regardless of NAX.
+    try std.testing.expect(qsaDecodeRowUsesBlocks(true, true, 1, 1, false, false));
+    // Batched dense S=1 on qwen4 follows naxAvailable().
+    try std.testing.expectEqual(naxAvailable(), qsaDecodeRowUsesBlocks(false, true, 1, 1, false, false));
+    // Quantized KV, S > 1, placed MTP head, or non-qwen4 decline.
+    try std.testing.expect(!qsaDecodeRowUsesBlocks(false, true, 1, 1, false, true));
+    try std.testing.expect(!qsaDecodeRowUsesBlocks(false, true, 1, 2, false, false));
+    try std.testing.expect(!qsaDecodeRowUsesBlocks(false, true, 1, 1, true, false));
+    try std.testing.expect(!qsaDecodeRowUsesBlocks(false, false, 1, 1, false, false));
+    // Batched gather / decode gather kill switches restore the dense-mask arm.
+    transformer.qsa_batched_gather_override = false;
+    try std.testing.expect(!qsaDecodeRowUsesBlocks(false, true, 1, 1, false, false));
+    transformer.qsa_batched_gather_override = true;
+    transformer.qsa_decode_gather_override = false;
+    try std.testing.expect(!qsaDecodeRowUsesBlocks(false, true, 1, 1, false, false));
+}
+
 pub fn qsaMask(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int) !mlx.mlx_array {
     const qk = try self.qmatmul(x, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b); // [B,S,(n+1)*hd]
     defer _ = mlx.mlx_array_free(qk);
@@ -551,11 +598,13 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     // the selection too: `qsaVerifyGatherAttn` reads the UNION of the
     // rows' selections instead of the whole cache. Its own kv floor is
     // higher than the prefill/decode one — the union is fixed-size.
-    // A placed draft row takes the mask arm: its dead rows are masked, which no gatherer reads.
+    // A placed draft row past the block budget takes `qsa_select` + `qsa_decode.attendPlaced`
+    // over dense KV (top-k blocks below `floor(live_end / ratio)`), avoiding a full-KV mask and SDPA.
     const want_blocks = qsaWantsBlocks(batch, kv, seq_len, ctx.cache.config.scheme == .affine) and ctx.head_place == null;
-    // A solo decode row on dense KV hands its picks to `qsa_decode` at every kv; the mask arm needs none.
-    const dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place == null and !ctx.cache.config.isQuant();
-    if (want_blocks or dec_row) {
+    const dec_row = qsaDecodeRowUsesBlocks(solo, self.qwen4 != null, batch, seq_len, ctx.head_place != null, ctx.cache.config.isQuant());
+    const placed_dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place != null and !ctx.cache.config.isQuant() and
+        nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s);
+    if (want_blocks or dec_row or placed_dec_row) {
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same
         // single-row selection for the decode gatherer.
@@ -568,16 +617,40 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         // Free before assign: a `defer` registered below a fallible call leaked a handle per tick.
         if (ctx.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.qsa_blocks);
         ctx.qsa_blocks = .{ .ctx = null };
-        ctx.qsa_blocks = try self.qsaSelectBlocks(q_rope, k32, entry.qsa_pooled, offset, seq_len, nb, block_topk, fused);
-        if (ctx.qsa_blocks.ctx != null) {
-            const kb_dim: c_int = if (mlx.mlx_array_ndim(ctx.qsa_blocks) == 3) mlx.getShape(ctx.qsa_blocks)[2] else block_topk;
-            qsaDumpQsaBlocks(layer, offset, seq_len, kb_dim, ctx.qsa_blocks);
+        if (placed_dec_row) {
+            const sheet = try qsaScoreSheet(self.s, q_rope, entry.qsa_pooled, k32, fused);
+            defer _ = mlx.mlx_array_free(sheet);
+            const ratio_v = mlx.mlx_array_new_int(ratio);
+            defer _ = mlx.mlx_array_free(ratio_v);
+            var elig = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(elig);
+            try mlx.check(mlx.mlx_floor_divide(&elig, ctx.head_place.?.live_end, ratio_v, self.s));
+            var bounds = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bounds);
+            try mlx.check(mlx.mlx_reshape(&bounds, elig, &[_]c_int{1}, 1, self.s));
+            var bounds_i32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bounds_i32);
+            try mlx.check(mlx.mlx_astype(&bounds_i32, bounds, .int32, self.s));
+            if (try qsaSelectTopBlocks(self.s, sheet, bounds_i32, block_topk)) |picked| {
+                ctx.qsa_blocks = picked;
+                if (prof) {
+                    try mlx.check(mlx.mlx_array_eval(ctx.qsa_blocks));
+                    log.info("[qsa-prof] select placed S=1 nb={d}: {d:.2} ms\n", .{ nb, @as(f64, @floatFromInt(clk.lap())) / 1e6 });
+                }
+                return mlx.mlx_array_new();
+            }
+        } else {
+            ctx.qsa_blocks = try self.qsaSelectBlocks(q_rope, k32, entry.qsa_pooled, offset, seq_len, nb, block_topk, fused);
+            if (ctx.qsa_blocks.ctx != null) {
+                const kb_dim: c_int = if (mlx.mlx_array_ndim(ctx.qsa_blocks) == 3) mlx.getShape(ctx.qsa_blocks)[2] else block_topk;
+                qsaDumpQsaBlocks(layer, offset, seq_len, kb_dim, ctx.qsa_blocks);
+            }
+            if (prof) {
+                try mlx.check(mlx.mlx_array_eval(ctx.qsa_blocks));
+                log.info("[qsa-prof] select S={d} nb={d}: {d:.2} ms\n", .{ seq_len, nb, @as(f64, @floatFromInt(clk.lap())) / 1e6 });
+            }
+            return mlx.mlx_array_new();
         }
-        if (prof) {
-            try mlx.check(mlx.mlx_array_eval(ctx.qsa_blocks));
-            log.info("[qsa-prof] select S={d} nb={d}: {d:.2} ms\n", .{ seq_len, nb, @as(f64, @floatFromInt(clk.lap())) / 1e6 });
-        }
-        return mlx.mlx_array_new();
     }
 
     const sheet = try qsaScoreSheet(self.s, q_rope, entry.qsa_pooled, k32, fused);

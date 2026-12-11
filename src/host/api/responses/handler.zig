@@ -348,7 +348,7 @@ fn handleResponsesInner(
     /// Owned by `handleResponses` so its error arm can number the terminal `error` event.
     seq_num: *u64,
 ) !void {
-    // No `lm.transformer.?` — engine-backed (GGUF/ds4) models have a null
+    // No `lm.transformer.?` — engine-backed (GGUF) models have a null
     // transformer; the only gates below use `config.has_hybrid_layers`.
     const tok = lm.tokenizer.?;
     const chat_config = lm.chat_config.?;
@@ -992,6 +992,8 @@ fn handleResponsesInner(
         var live_output_index: u32 = 0;
         var tool_thought_open = active_has_tools;
         var tool_think_scan: chat_mod.ThinkScan = .{};
+        var tool_gate_scan: chat_mod.ToolScan = .{};
+        var tool_reasoning_scan: chat_mod.ReasoningScan = .{};
 
         while (true) {
             // A stop cut resolved on the previous token ends the turn here.
@@ -1067,10 +1069,10 @@ fn handleResponsesInner(
             // leading thought streams as it arrives, in the chat stream's order:
             // tool hold first, then the think gate.
             if (active_has_tools) {
-                if (tool_thought_open and !chat_mod.streamShouldBufferForTools(raw_buf.items)) {
+                if (tool_thought_open and !tool_gate_scan.holds(raw_buf.items)) {
                     const gate = chat_mod.streamThinkGateScan(raw_buf.items, enable_thinking, false, opens_think, &tool_think_scan);
                     tool_thought_open = gate == .hold_thinking;
-                    if (gate != .flush_text) if (chat_mod.splitThinkBlock(raw_buf.items, true, opens_think).reasoning_content) |rc| {
+                    if (gate != .flush_text) if (tool_reasoning_scan.reasoning(raw_buf.items, opens_think)) |rc| {
                         const ready = if (tool_thought_open) chat_mod.streamableReasoning(rc) else rc;
                         if (chat_mod.unstreamedReasoning(ready, tool_reasoning_streamed)) |fresh| {
                             if (!streamed_reasoning_started) {

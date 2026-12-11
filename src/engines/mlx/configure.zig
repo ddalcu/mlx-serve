@@ -22,7 +22,6 @@ pub fn settings(out: *host.Settings) void {
         .max_mtp_ctx = generate_mod.max_mtp_ctx,
         .prefill_decode_share = prefill_interleave.prefillDecodeShare(),
         .mtp_head_kv_quant = @import("transformer.zig").cli().mtp_head_kv_quant,
-        .explicit_prefill_chunk = generate_mod.explicitPrefillChunkU32(),
     };
 }
 

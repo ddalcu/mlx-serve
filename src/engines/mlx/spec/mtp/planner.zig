@@ -13,12 +13,13 @@ const MTP_DISABLE_BELOW = @import("depth.zig").MTP_DISABLE_BELOW;
 const MTP_EV_EMA_BETA = @import("depth.zig").MTP_EV_EMA_BETA;
 const MTP_EV_WARMUP_ROUNDS = @import("depth.zig").MTP_EV_WARMUP_ROUNDS;
 const MTP_EXT_DRY_ROUNDS = @import("regime.zig").MTP_EXT_DRY_ROUNDS;
+const mtpLongCtxAccept = @import("ev_plan.zig").mtpLongCtxAccept;
 const MtpCostSource = @import("ev_plan.zig").MtpCostSource;
 const MtpRoundPlan = @import("ev_plan.zig").MtpRoundPlan;
 const MtpTrace = @import("trace.zig").MtpTrace;
 const mtpBasePlan = @import("ev_plan.zig").mtpBasePlan;
 const mtpDepthPolicy = @import("ev_plan.zig").mtpDepthPolicy;
-const mtpDepthPolicyFor = @import("ev_plan.zig").mtpDepthPolicyFor;
+const mtpDepthPolicyForModel = @import("ev_plan.zig").mtpDepthPolicyForModel;
 const mtpEvExpectedTokens = @import("ev_plan.zig").mtpEvExpectedTokens;
 const mtpEvObserve = @import("ev_plan.zig").mtpEvObserve;
 const mtpEvTestGenerator = @import("ev_plan.zig").mtpEvTestGenerator;
@@ -157,7 +158,8 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
     // above the row — that reopens the regime gate on ties the row had
     // closed), and the width trial may reach one past that to measure.
     if (src.fromTable()) cap = @min(cap_free, @max(cap_row, self.xfm.round_cost.widestMeasured(src.bucket) orelse cap_row));
-    const policy = mtpDepthPolicyFor(mtpDepthPolicy(), kv_len);
+    const long_accept = mtpLongCtxAccept(self.xfm.round_cost.layout);
+    const policy = mtpDepthPolicyForModel(mtpDepthPolicy(), kv_len, long_accept);
     var plan = mtpPlanInBounds(mtpBasePlan(policy, self.mtp_ev_accept[0..cap], cap, src, self.mtp_ev_m_lo_prev + 1), depth_bounds.floorFor(depth_bounds.active, cap), cap);
     if (plan.m_lo == self.mtp_ev_m_lo_prev) self.mtp_m_lo_streak +|= 1 else self.mtp_m_lo_streak = 0;
     self.mtp_ev_m_lo_prev = plan.m_lo;
@@ -188,7 +190,8 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
     // next (`mtpWidthTrialTarget`), one 2-round block per period. Never
     // inside a regime trial block (that block is the regime's own
     // measurement), and only while solo.
-    if (self.spec_cost_solo and self.mtp_ev_rounds >= self.mtp_regime.trial_end) {
+    const skip_post_lookup = self.mtp_after_lookup and long_accept;
+    if (self.spec_cost_solo and !skip_post_lookup and self.mtp_ev_rounds >= self.mtp_regime.trial_end) {
         const base_settled = self.mtp_m_lo_streak >= 2;
         if (mtpWidthTrialTarget(&self.xfm.round_cost, kv_len, plan, cap_free, base_settled)) |target| {
             // A next width nobody has timed is priced from the prior: learn it now, not a period from now.
@@ -198,7 +201,8 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
             else
                 mtpWidthTrialPeriod(&self.xfm.round_cost, kv_len, plan.m_lo);
             const reread = round_cost.schedulePeriodReread(self.xfm.round_cost.layout);
-            if (mtpWidthTrialForce(&self.mtp_width_trial, self.mtp_ev_rounds, period, reread)) {
+            const block: u32 = if (policy == .accept) self.xfm.round_cost.probeBlockFor(target, src.bucket, long_accept) else round_cost.EXPLORE_BLOCK;
+            if (self.mtp_width_trial.forceBlock(self.mtp_ev_rounds, period, block, reread)) {
                 plan = mtpPlanInBounds(mtpWidthTrialPlan(target), depth_bounds.floorFor(depth_bounds.active, cap_free), cap_free);
             }
         }

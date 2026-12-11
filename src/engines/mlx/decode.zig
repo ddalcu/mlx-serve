@@ -201,7 +201,7 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         // they need. Sort ascending by kv_len and let `batchedKvKeepCount` say
         // how many still fit; the tail decodes serially this tick.
         if (group.len >= 2 and groupPadsKv(group[0])) {
-            var kv_lens: [32]u32 = undefined;
+            var kv_lens: [MAX_BATCH_GROUP]u32 = undefined;
             var ctx_max: u32 = 0;
             {
                 var caches_buf: [MAX_BATCH_GROUP]*const KVCache = undefined;
@@ -416,6 +416,7 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     var model: model_registry_mod.LoadedModel = undefined;
     model.transformer = null;
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.mtp_planner_owned = false;
     gen.speech = null;
     gen.generated_ids = .empty;
@@ -489,6 +490,7 @@ test "a batched row whose per-tick guard fails errors alone and the tick returns
     // A reasoning budget already due: the guard's forced commit allocates first and fails.
     var bound: generate_mod.ThinkBound = .{ .budget = 0, .opener_id = null, .closer_id = 9, .forced = &.{ 7, 9 }, .in_think = true };
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.mtp_planner_owned = false;
     gen.speech = null;
     gen.spec_disabled_runtime = true;
@@ -571,6 +573,7 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
         bound.* = .{ .budget = 0, .opener_id = null, .closer_id = 9, .forced = &.{ 7, 9 }, .in_think = true };
         fa.* = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
         var gen: Generator = undefined;
+        gen.penalty_counts = .{};
         gen.mtp_planner_owned = false;
         gen.speech = null;
         gen.spec_disabled_runtime = false;

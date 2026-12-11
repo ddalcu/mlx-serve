@@ -1,4 +1,4 @@
-# Zig is NOT a brew dep: `scripts/fetch-zig.sh` fetches the pinned 0.17.0
+# Zig is NOT a brew dep: `scripts/fetch-zig.sh` fetches the pinned 0.17.1
 # release into .zig-toolchain/ (comptime check at the top of build.zig; CI:
 # same script in release.yml).
 #

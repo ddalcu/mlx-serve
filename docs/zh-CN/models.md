@@ -9,7 +9,7 @@
 | **Qwen 2 / 3 / 3.5 / 3.6 / 3.8** | `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `qwen3_5_moe`, `qwen3_next` | `Qwen3-4B`、`Qwen3.5-4B`、`Qwen3.6-27B`、`Qwen3.6-35B-A3B`、[`Qwen3.8-27B`](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-4bit)（18.2 GB，内置草稿头，effort 档位 `xhigh`/`medium`/`low`） | ChatML | Qwen3-VL |
 | **Muse-Glimmer** | `muse_glimmer` | Meta 的 Muse-Glimmer-30B（[4-bit](https://huggingface.co/ddalcu/Muse-Glimmer-30B-MLX-Serve-4bit) / [8-bit](https://huggingface.co/ddalcu/Muse-Glimmer-30B-MLX-Serve-8bit)，内置 DFlash 配套草稿模型，M4 Max 上最高 75 tok/s） | Harmony 频道 + ATEM 工具 | Muse ViT（图像） |
 | **Ling 3.0** | `bailing_hybrid` | inclusionAI Ling 3.0，例如 `rapid-mlx/Ling-3.0-tiny-MLX-4bit`（4.2 GB，KDA + MLA 混合 MoE） | GLM 标签，思考默认开启 | -- |
-| **DeepSeek V4 Flash** | `deepseek_v4` | DeepSeek-V4-Flash-0731（284B-A13B，1M ctx）—— safetensors 版本用**原生 MLX**，`.gguf` 用内置 [ds4](https://github.com/antirez/ds4) | DSV4 + DSML 工具 | -- |
+| **DeepSeek V4 Flash** | `deepseek_v4` | DeepSeek-V4-Flash-0731（284B-A13B，1M ctx）—— **原生 MLX**（safetensors 版本） | DSV4 + DSML 工具 | -- |
 | **Laguna** | `laguna` | poolside Laguna S 2.1 / XS（117.6B-A8.5B MoE 编码模型，nvfp4） | GLM 标签，预先打开的 think | -- |
 | **Nemotron-H** | `nemotron_h` | Nemotron-3-Nano-4B | ChatML | -- |
 | **LFM2 / LFM2.5** | `lfm2`, `lfm2_vl` | LFM2.5-2.6B（8-bit、bf16、nvfp4、mxfp4），LFM2.5-VL 3B / 1.6B | ChatML，Python 风格工具调用 | SigLIP2，大图切片 |

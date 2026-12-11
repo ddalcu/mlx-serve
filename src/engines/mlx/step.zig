@@ -629,6 +629,7 @@ test "a slot's state bytes carry the MTP head cache it owns" {
     defer s.cache.deinit();
     s.ssm_entries = null;
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     var head_kv = try transformer_mod.KVCache.init(testing.allocator, 1);
     defer head_kv.deinit();
     var buf: [1024]f32 = @splat(1.0);

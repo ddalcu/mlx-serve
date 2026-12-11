@@ -248,7 +248,8 @@ pub const Controller = struct {
             if (Generator.mtpWidthTrialTarget(&self.table, KV, p, self.cap, self.streak >= 2)) |target| {
                 if (self.policy == .accept and self.table.rawMs(target, src.bucket) == null) self.wt.startAt(self.rounds);
                 const period = if (self.policy == .accept) Generator.mtpProbePeriod(&self.a, src, p.m_lo) else Generator.mtpWidthTrialPeriod(&self.table, KV, p.m_lo);
-                if (Generator.mtpWidthTrialForce(&self.wt, self.rounds, period, round_cost.schedulePeriodReread(self.table.layout))) {
+                const block: u32 = if (self.policy == .accept) self.table.probeBlockFor(target, src.bucket, self.table.layout == .long) else round_cost.EXPLORE_BLOCK;
+                if (self.wt.forceBlock(self.rounds, period, block, round_cost.schedulePeriodReread(self.table.layout))) {
                     p = Generator.mtpWidthTrialPlan(target);
                 }
             }

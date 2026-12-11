@@ -1635,9 +1635,11 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
     return .ok;
 }
 
-/// The engine's default arithmetic over the shell and the layout, plus the drafter's context (`draftStatePerToken`).
+/// The engine's default arithmetic over the shell and the layout, plus the drafter's context (`draftStatePerToken`)
+/// where the drafter loads.
 fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-    out.* = .{ .state_per_token = config.draftStatePerToken(p) };
+    const loads = draftsOn(device.deviceGeneration().gen, config.fusedOn());
+    out.* = .{ .state_per_token = if (loads) config.draftStatePerToken(p) else 0 };
 }
 
 pub const Loaded = struct {
@@ -2697,6 +2699,30 @@ test "inkling2: the bundled drafter loads on Apple9 and later only" {
     for ([_]u32{ 13, 14 }) |g| try std.testing.expect(!draftsOn(g, true));
     for ([_]u32{ 0, 15, 16, 17 }) |g| try std.testing.expect(draftsOn(g, true));
     try std.testing.expect(!draftsOn(17, false));
+}
+
+// Bar: a GPU that loads no drafter keeps no drafter context, so its memory plan holds no bytes a token for one.
+test "inkling2 bill: the drafter's context is billed only where the drafter loads" {
+    const saved = device.device_gen_override;
+    defer device.device_gen_override = saved;
+    const json = "{\"model_type\":\"inkling2_loop\",\"eos_token_id\":2,\"mtp_config\":{\"hidden_size\":64,\"num_hidden_layers\":3," ++
+        "\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":16,\"intermediate_size\":128,\"q_bias\":false,\"o_bias\":false," ++
+        "\"rms_norm_eps\":1e-06,\"rope_theta\":1000000.0,\"sliding_window_size\":6,\"local_layer_ids\":[0,2],\"block_size\":8," ++
+        "\"markov_rank\":8,\"markov_head_type\":\"rnn_hidden\",\"target_layer_ids\":[2,5,10,16]}," ++ config.fixture_text ++ "}";
+    const files = [_]sdk.fixture.File{ .{ .name = "config.json", .bytes = json }, .{ .name = config.draft_file, .bytes = "x" } };
+    const mem: sdk.fixture.MemDir = .{ .files = &files };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try std.testing.expect(config.parse(&dir, abi.Str.of(json), .{}, null, false, &p).isOk());
+    defer config.freeParsed(&p);
+    if (config.fusedOn()) try std.testing.expect(config.draftStatePerToken(&p) > 0);
+    const shape: abi.Shape = undefined;
+    for ([_]u32{ 13, 14, 17 }) |g| {
+        device.device_gen_override = .{ .gen = g, .phone = false };
+        var out: abi.Bill = .{};
+        bill(&p, &shape, &out);
+        try std.testing.expectEqual(if (g < 15) 0 else config.draftStatePerToken(&p), out.state_per_token);
+    }
 }
 
 // Bar: an argmax block stops before a stop id (the trunk's token carries it) and a drawn one ends on it; an untimed

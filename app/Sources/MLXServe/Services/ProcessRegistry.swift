@@ -176,8 +176,10 @@ final class ProcessRegistry: ObservableObject {
 
     private var counter = 0
     private var quitObserver: NSObjectProtocol?
+    private let sandboxPins: SandboxPinTracker
 
-    init() {
+    init(sandbox: AgentSandbox = .shared) {
+        self.sandboxPins = SandboxPinTracker(sandbox: sandbox)
         // No AppDelegate / applicationWillTerminate exists in this app, and
         // `deinit` isn't guaranteed at process exit — so reap on the quit
         // notification. Delivered on the main thread (`queue: .main`).
@@ -190,6 +192,7 @@ final class ProcessRegistry: ObservableObject {
 
     deinit {
         if let quitObserver { NotificationCenter.default.removeObserver(quitObserver) }
+        sandboxPins.releaseAll()
     }
 
     // MARK: - Shared process construction
@@ -290,6 +293,7 @@ final class ProcessRegistry: ObservableObject {
             sessionId: sessionId, startedAt: Date(), status: .running,
             kind: .sandbox(logPath: logPath), output: ProcessOutputBuffer())
         processes.append(managed)
+        sandboxPins.pin(handle: handle)
         return managed
     }
 
@@ -318,6 +322,36 @@ final class ProcessRegistry: ObservableObject {
         processes.first { $0.handle == handle }?.output.readNew()
     }
 
+    var hasAliveSandboxed: Bool {
+        processes.contains { $0.isSandboxed && $0.status.isAlive }
+    }
+
+    /// Probe the guest for live PIDs of tracked sandboxed background processes
+    /// and mark any that exited on their own as `.exited(0)`, releasing their
+    /// sandbox guest pin. Runs `probe` off the main actor and only applies the
+    /// result to handles captured before the probe started.
+    func reapExitedSandboxed(
+        probe: (@Sendable ([Int32]) -> Set<Int32>?)? = nil
+    ) async {
+        let candidates = processes.compactMap { p -> (handle: String, pid: Int32)? in
+            guard p.isSandboxed, p.status.isAlive, p.pid > 0 else { return nil }
+            return (p.handle, p.pid)
+        }
+        guard !candidates.isEmpty else { return }
+        let pids = candidates.map(\.pid)
+        let sandbox = sandboxPins.sandbox
+        let check = probe ?? { sandbox.liveGuestPids($0) }
+        let livePids: Set<Int32>? = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                cont.resume(returning: check(pids))
+            }
+        }
+        guard let livePids else { return }
+        for c in candidates where !livePids.contains(c.pid) {
+            markExited(handle: c.handle, code: 0)
+        }
+    }
+
     /// The guest log path for a sandbox-backed handle, or nil for a host handle /
     /// unknown handle. `readProcessOutput` uses it to tail the guest log (a host
     /// entry keeps its in-process capture buffer instead).
@@ -344,9 +378,11 @@ final class ProcessRegistry: ObservableObject {
         guard let proc = p.hostProcess else {
             objectWillChange.send()
             p.status = .killed
+            sandboxPins.unpin(handle: handle)
             let guestPID = p.pid
+            let sandbox = sandboxPins.sandbox
             DispatchQueue.global(qos: .utility).async {
-                AgentSandbox.shared.killGuestProcess(pid: guestPID)
+                sandbox.killGuestProcess(pid: guestPID)
             }
             return
         }
@@ -425,6 +461,39 @@ final class ProcessRegistry: ObservableObject {
         guard let p = processes.first(where: { $0.handle == handle }), p.status.isAlive else { return }
         objectWillChange.send()
         p.status = .exited(code)
+        sandboxPins.unpin(handle: handle)
+    }
+}
+
+private final class SandboxPinTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    let sandbox: AgentSandbox
+    private var handles: Set<String> = []
+
+    init(sandbox: AgentSandbox) {
+        self.sandbox = sandbox
+    }
+
+    func pin(handle: String) {
+        lock.lock()
+        let inserted = handles.insert(handle).inserted
+        lock.unlock()
+        if inserted { sandbox.pinGuestUse() }
+    }
+
+    func unpin(handle: String) {
+        lock.lock()
+        let removed = handles.remove(handle) != nil
+        lock.unlock()
+        if removed { sandbox.unpinGuestUse() }
+    }
+
+    func releaseAll() {
+        lock.lock()
+        let count = handles.count
+        handles.removeAll()
+        lock.unlock()
+        for _ in 0..<count { sandbox.unpinGuestUse() }
     }
 }
 

@@ -41,10 +41,9 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
         defer a.free(file);
         var info = engine_pick.readFromFile(io, a, file) catch return null;
         defer info.deinit(a);
-        const kind: served.Kind = served.fromGguf(ov.ggufEngine() orelse engine_pick.preferredEngine(info));
         in.model_max = info.context_length;
-        in.runtime = if (kind == .ds4) .ds4 else .llama;
-        in.runtime_limit = if (served.table(kind)) |t| engineAnswer(t, file, owner.decide(in).manualTokens()) else null;
+        in.runtime = .llama;
+        in.runtime_limit = if (served.table(.llama)) |t| engineAnswer(t, file, owner.decide(in).manualTokens()) else null;
     } else {
         const sm = stub_cache.stubMeta(io, a, path);
         if (!sm.found) return null;

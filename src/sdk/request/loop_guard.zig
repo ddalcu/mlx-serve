@@ -1,6 +1,7 @@
 //! Degenerate-loop detection: exact cycles, near-repeat tails and recurring spans.
 const std = @import("std");
 const testing = std.testing;
+const lastSite = @import("../util/token_scan.zig").lastSite;
 
 
 /// Max cycle length (in tokens) scanned by `isDegenerateTailLoop`, and how many
@@ -173,17 +174,16 @@ fn recurringSpanEndingAt(tokens: []const u32) ?usize {
     for (span) |t| _ = distinct.insert(t);
     if (distinct.n < recurring_span_min_distinct) return null;
 
+    // The span is its own latest copy; the earlier ones, latest first, down to `floor`.
     const floor = tokens.len -| (near_repeat_window + near_repeat_max_lookback);
-    var count: usize = 0;
+    var count: usize = 1;
     var first: usize = tokens.len - L;
     var second: usize = first;
-    var i: usize = tokens.len - L + 1;
-    while (i > floor) {
-        i -= 1;
-        if (tokens[i] != span[0] or !std.mem.eql(u32, tokens[i .. i + L], span)) continue;
+    var hi = first - floor;
+    while (lastSite(tokens[floor..], hi, span)) |s| : (hi = s) {
         count += 1;
         second = first;
-        first = i;
+        first = floor + s;
     }
     if (count < recurring_span_reps or tokens.len - first < near_repeat_min_span) return null;
     return second;
@@ -761,4 +761,55 @@ test "degenerateTail: a recurring block acquits below the rep bar, under the spa
         var n: usize = near_repeat_min_span;
         while (n <= ids.items.len) : (n += 1) try testing.expect(recurringSpanStart(ids.items[0..n], 1) == null);
     }
+}
+
+test "recurringSpanEndingAt: the vector search equals the scalar scan" {
+    const ref = struct {
+        fn ending(tokens: []const u32) ?usize {
+            const L = recurring_span_len;
+            const span = tokens[tokens.len - L ..];
+            var distinct = DistinctSet(L * 2){};
+            for (span) |t| _ = distinct.insert(t);
+            if (distinct.n < recurring_span_min_distinct) return null;
+            const floor = tokens.len -| (near_repeat_window + near_repeat_max_lookback);
+            var count: usize = 0;
+            var first: usize = tokens.len - L;
+            var second: usize = first;
+            var i: usize = tokens.len - L + 1;
+            while (i > floor) {
+                i -= 1;
+                if (tokens[i] != span[0] or !std.mem.eql(u32, tokens[i .. i + L], span)) continue;
+                count += 1;
+                second = first;
+                first = i;
+            }
+            if (count < recurring_span_reps or tokens.len - first < near_repeat_min_span) return null;
+            return second;
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0x100f);
+    const r = prng.random();
+    const buf = try testing.allocator.alloc(u32, 12_000);
+    defer testing.allocator.free(buf);
+    var convicted: usize = 0;
+    for (0..300) |round| {
+        const n = r.intRangeAtMost(usize, near_repeat_min_span, buf.len);
+        const t = buf[0..n];
+        for (t) |*x| x.* = r.uintLessThan(u32, if (round % 4 == 0) 30 else 5000);
+        // a 96-token block (some tokens shared with the noise) copied 0..20 times, the last copy ending the stream
+        var block: [recurring_span_len]u32 = undefined;
+        for (&block) |*x| x.* = r.uintLessThan(u32, if (round % 3 == 0) 20 else 400);
+        const copies = r.uintAtMost(usize, 20);
+        for (0..copies) |k| {
+            const at = if (k == 0) n - block.len else r.uintLessThan(usize, n - 2 * block.len);
+            @memcpy(t[at..][0..block.len], &block);
+        }
+        if (round % 5 == 0) for (t, 0..) |*x, i| { // dense periodic copies, past the floor too
+            x.* = block[i % block.len];
+        };
+        const want = ref.ending(t);
+        try testing.expectEqual(want, recurringSpanEndingAt(t));
+        if (want != null) convicted += 1;
+    }
+    try testing.expect(convicted > 20);
 }

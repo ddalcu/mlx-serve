@@ -37,7 +37,6 @@ const engines_served = @import("host/engines/served.zig");
 const engines_prompt = @import("host/engines/prompt.zig");
 const abi_engine = @import("abi/engine.zig");
 const cpu_state_mod = @import("host/registry/cpu_state.zig");
-const ds4_load = @import("engines/ds4/load.zig");
 const llama_load = @import("engines/llama/load.zig");
 const llama_policy = @import("engines/llama/policy.zig");
 const gen_mod = @import("host/media_jobs/gen.zig");
@@ -87,23 +86,11 @@ const GGUF_FORMAT_VERSION = "3";
 
 const DEFAULT_MODEL_DIR = ""; // pass --model <path> to specify
 
-// --ssd-streaming (issue #39): ds4 weight-streaming toggle. Set during arg
-// parsing, read by the ds4 serve + offline open paths. Module-level to avoid
-// threading it through runGgufServe's already-long parameter list.
-var ds4_ssd_streaming: bool = false;
 // --mlx-gguf: opt-in, experimental. Lets src/sdk/quant/gguf claim the GGUFs it
-// supports; off, every .gguf goes to ds4 or llama.cpp as before.
+// supports; off, every .gguf goes to llama.cpp.
 var mlx_gguf_enabled: bool = false;
-// Auto-load the ds4 MTP draft head (beside the model) for speculative decode.
-// Default on; `--no-ds4-mtp` disables it, and it's forced off under
-// `--ssd-streaming` (ds4 refuses the combination). Read by the same ds4 paths.
-var ds4_mtp: bool = true;
-// `--dspark` for the EMBEDDED ds4 engine: select the DSpark runtime when the
-// auto-found support GGUF carries DSpark stages (the same flag opts the
-// native dsv4 engine into its draft stages via MLX_SERVE_DSV4_DSPARK).
-var ds4_dspark: bool = false;
 // `--ane-prefill`: opt-in ANE prefill-MLP offload (qwen3_5-family dense MLP,
-// lossy int8/fp16). File-level like ds4_dspark so the headless serve path
+// lossy int8/fp16). File-level so the headless serve path
 // reads the same flag (the runHeadlessServe flag-eater class).
 var ane_prefill: bool = false;
 // `--ane-slots`: requests each model on the Neural Engine runs at once (`--ane` is `server_mod.launch().ane`).
@@ -328,12 +315,7 @@ fn printUsage(io: std.Io) void {
         \\                        dense bf16 KV).
         \\  --dspark            Enable DeepSeek-V4 DSpark draft stages (OFF by
         \\                        default: the stages cost ~11 GB resident; the
-        \\                        memory fit-gate still applies at load). For a
-        \\                        served .gguf this arms the embedded ds4
-        \\                        engine's DSpark runtime instead, using the
-        \\                        DSpark support GGUF found beside the model
-        \\                        (greedy requests only; needs the sidecar,
-        \\                        so --no-ds4-mtp disables it too).
+        \\                        memory fit-gate still applies at load).
         \\                        DeepSeek-V4.1 runs the stages its pack ships
         \\                        unless --no-mtp.
         \\  --decode-attn-quant / --no-decode-attn-quant
@@ -415,8 +397,6 @@ fn printUsage(io: std.Io) void {
         \\                        so one layer's attention scores stay within
         \\                        budget; this flag is the ceiling, not a floor.
         \\                        Lower it if a long prompt spikes memory.
-        \\                        Also ds4's graph prefill chunk (lower it to
-        \\                        stream experts on a small GPU).
         \\  --prefill-decode-share <s>
         \\                      Target fraction of wall time (0..0.9) the
         \\                        decoding streams keep while another request
@@ -536,34 +516,18 @@ fn printUsage(io: std.Io) void {
         \\  --llama-kv-quant {{off|q8|q4}}
         \\                      KV-cache quantization for GGUF models on
         \\                        llama.cpp (default: off).
-        \\  --engine {{auto|ds4|llama}}
+        \\  --engine {{auto|llama}}
         \\                      Engine selector for `.gguf` inputs ONLY.
         \\                        Safetensors models always run on the native
         \\                        MLX engine and ignore this flag. For
-        \\                        GGUF: `auto` (default) reads the file's
-        \\                        `general.architecture` metadata and routes
-        \\                        ds4-converted quants (DeepSeek V4/V4.1, Qwen3.8
-        \\                        Flash Next, GLM 5.x) to the embedded ds4
-        \\                        engine, everything else to llama.cpp.
-        \\                        Override when auto-detection is wrong
-        \\                        (e.g. an unusual ds4 quant whose metadata
-        \\                        layout differs).
-        \\                        A model's own `engine` setting (Model
-        \\                        Settings) outranks this flag.
+        \\                        GGUF: `auto` (default) serves it on llama.cpp,
+        \\                        or on MLX under --mlx-gguf; `llama` forces
+        \\                        llama.cpp. A model's own `engine` setting
+        \\                        (Model Settings) outranks this flag.
         \\  --mlx-gguf          EXPERIMENTAL: serve supported .gguf files on MLX
         \\                        itself (src/sdk/quant/gguf) instead of
         \\                        llama.cpp. Files it cannot serve fall back to
-        \\                        the embedded engines. --engine ds4|llama
-        \\                        still wins.
-        \\  --ssd-streaming     ds4 / DeepSeek-V4-Flash only: stream expert
-        \\                        weights from SSD instead of holding the whole
-        \\                        model in RAM (skips full residency + warmup).
-        \\                        Use when the model is larger than available
-        \\                        memory. Ignored by the MLX + llama.cpp engines.
-        \\  --no-ds4-mtp        ds4 only: don't auto-load the MTP draft head
-        \\                        (speculative decode). On by default when the
-        \\                        model dir ships one; auto-off under
-        \\                        --ssd-streaming (ds4 refuses the combination).
+        \\                        llama.cpp. --engine llama still wins.
         \\  --model-dir <dir>   Directory of MLX models to discover at startup.
         \\                        Discovered siblings appear in /v1/models and
         \\                        can be loaded on-demand via /v1/load-model
@@ -885,8 +849,7 @@ pub fn main(init: std.process.Init) !void {
     var idle_evict_secs: ?u32 = null;
     var metrics_enabled = false;
     @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = @import("sdk/blocks/dit/w8a8.zig").defaultOn(@import("mlx/device.zig").naxAvailable(), ane_mod.totalMemBytes());
-    // GGUF engine routing override. null → auto (decided by gguf_meta on
-    // file inspection); set explicitly via --engine to force ds4 or llama.
+    // GGUF engine override: null → auto (--mlx-gguf may claim the file); `--engine llama` forces llama.cpp.
     var engine_override: ?gguf_meta.Engine = null;
     var log_level_explicit = false;
     var decode_share_flag: ?[]const u8 = null;
@@ -897,8 +860,8 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, args[i], "--version")) {
             // Report app + every embedded engine version WITHOUT booting the
             // server (the macOS app spawns this and parses it — src/version.zig,
-            // Swift EngineVersions). MLX + ggml self-report at runtime; mlx-c /
-            // ds4 / the llama.cpp tag have no runtime API and ride build options.
+            // Swift EngineVersions). MLX + ggml self-report at runtime; mlx-c and
+            // the llama.cpp tag have no runtime API and ride build options.
             var mlx_ver = mlx.mlx_string_new();
             defer _ = mlx.mlx_string_free(mlx_ver);
             _ = mlx.mlx_version(&mlx_ver);
@@ -912,7 +875,6 @@ pub fn main(init: std.process.Init) !void {
                 .ggml_commit = ggmlEngineCommit(),
                 .llama_tag = build_options.llama_tag,
                 .gguf_format = GGUF_FORMAT_VERSION,
-                .ds4_commit = build_options.ds4_commit,
             };
             var ver_buf: [512]u8 = undefined;
             var ver_w = std.Io.File.stdout().writerStreaming(io, &ver_buf);
@@ -1169,9 +1131,6 @@ pub fn main(init: std.process.Init) !void {
             // ~11 GB resident, so the default leaves them lazy and serves
             // serial. deepseek_v4.initModel reads the env at model load.
             env.set(.MLX_SERVE_DSV4_DSPARK, "1");
-            // Same flag, embedded engine: arm ds4's DSpark runtime when a
-            // DSpark support GGUF sits beside a served .gguf model.
-            ds4_dspark = true;
         } else if (std.mem.eql(u8, args[i], "--decode-attn-quant")) {
             @import("sdk/blocks/attention/decode_attn_quant.zig").cli().decode_attn_quant_flag = true;
         } else if (std.mem.eql(u8, args[i], "--no-decode-attn-quant")) {
@@ -1415,20 +1374,14 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             if (std.mem.eql(u8, args[i], "auto")) {
                 engine_override = null;
-            } else if (std.mem.eql(u8, args[i], "ds4")) {
-                engine_override = .ds4;
             } else if (std.mem.eql(u8, args[i], "llama")) {
                 engine_override = .llama;
             } else {
-                log.err("--engine: expected one of {{auto, ds4, llama}}; got '{s}'\n", .{args[i]});
+                log.err("--engine: expected one of {{auto, llama}}; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             }
         } else if (std.mem.eql(u8, args[i], "--mlx-gguf")) {
             mlx_gguf_enabled = true;
-        } else if (std.mem.eql(u8, args[i], "--ssd-streaming")) {
-            ds4_ssd_streaming = true;
-        } else if (std.mem.eql(u8, args[i], "--no-ds4-mtp")) {
-            ds4_mtp = false;
         } else if (std.mem.eql(u8, args[i], "--ablation-profiles") and i + 1 < args.len) {
             i += 1;
             ablation_profiles = args[i];
@@ -1695,7 +1648,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Observability: allocate the metrics core once (when --metrics is on) and
     // publish it via the server-global `g_metrics`. Declared here — above every
-    // serve-dispatch path (GGUF/ds4/llama, headless, media, and the primary MLX
+    // serve-dispatch path (GGUF/llama, headless, media, and the primary MLX
     // path) — so `server_mod.serve()` spawns the gauge sampler + routes /metrics
     // regardless of engine, and each LoadParams builder reads it back into the
     // scheduler's per-request sink via `.metrics = server_mod.g_metrics`. The
@@ -1713,17 +1666,14 @@ pub fn main(init: std.process.Init) !void {
 
     // ── GGUF early-branch: route to an embedded engine ──
     //
-    // mlx-serve serves GGUF models through embedded engines (no MLX path). The
-    // backend is picked at load time by file extension + family: DeepSeek-V4-Flash
-    // goes to `lib/ds4/` (antirez/ds4, a bespoke engine for that architecture);
-    // every other `.gguf` goes to the embedded llama.cpp engine (`lib/llama_shim/`
-    // + `src/engines/llama/bridge.zig`). Any path ending in `.gguf` (or a directory
+    // A `.gguf` that `--mlx-gguf` does not claim goes to the embedded llama.cpp
+    // engine (`lib/llama_shim/` + `src/engines/llama/bridge.zig`). Any path ending in `.gguf` (or a directory
     // containing one) bypasses the MLX safetensors path entirely. Both offline
     // (`--prompt`) and serve (`--serve`) modes are wired; serve constructs a stub
     // LoadedModel whose request handlers route through the engine.
     // Metal has a kernel for every ggml type; CUDA has the ported decoders and declines the rest by name.
     if (mlx_gguf_enabled and !mlx_gguf.kernels.backendHasKernels())
-        log.warn("[gguf] --mlx-gguf needs Metal or CUDA kernels; GGUFs go to llama.cpp/ds4 on this backend\n", .{});
+        log.warn("[gguf] --mlx-gguf needs Metal or CUDA kernels; GGUFs go to llama.cpp on this backend\n", .{});
     mlx_gguf.claimState().enabled = mlx_gguf_enabled and engine_override == null and mlx_gguf.kernels.backendHasKernels();
     // The model's engine setting outranks `--engine`, as every per-model setting outranks its flag.
     const gguf_setting = model_settings_mod.ggufEngineFor(allocator, io, model_dir);
@@ -1745,7 +1695,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (mlx_gguf_path == null and isGgufPath(io, model_dir)) {
-        const chosen = engines_served.ggufEngine(io, allocator, model_dir, gguf_setting orelse engine_override);
+        const chosen: gguf_meta.Engine = gguf_setting orelse engine_override orelse .llama;
         if (serve_mode) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
@@ -1753,7 +1703,7 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
         // Offline mode only runs with --prompt.
-        try runGgufOffline(io, allocator, model_dir, chosen, prompt.?, max_tokens, temperature, ctx_size);
+        try runGgufOffline(io, allocator, model_dir, chosen, prompt.?, max_tokens, temperature);
         return;
     }
 
@@ -2195,8 +2145,6 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.ane = server_mod.launch().ane;
     p.ane_slots = ane_slots;
     p.ane_resolvers = true;
-    p.ds4_mtp = ds4_mtp;
-    p.ds4_dspark = ds4_dspark;
     p.metrics = server_mod.g_metrics;
     return p;
 }
@@ -2325,7 +2273,7 @@ fn parseLlamaInt(raw: []const u8, flag: []const u8, lo: u32, hi: u32) u32 {
     return v;
 }
 
-/// GGUF serve mode on ds4 or llama.cpp: a stub entry (the engine owns the real tokenizer and template) handed to
+/// GGUF serve mode on llama.cpp: a stub entry (the engine owns the real tokenizer and template) handed to
 /// `Scheduler.init`, whose startup load opens the engine (`engines/mlx/runtime/engine_load.zig`).
 fn runGgufServe(
     io: std.Io,
@@ -2359,7 +2307,7 @@ fn runGgufServe(
     defer allocator.free(gguf_path);
     const model_ctx = settings.ctx_size orelse ctx_size;
 
-    log.info("mlx-serve {s} ({s} engine, GGUF backend)\n", .{ VERSION, if (engine == .ds4) "ds4" else "llama.cpp" });
+    log.info("mlx-serve {s} (llama.cpp engine, GGUF backend)\n", .{VERSION});
     log.info("[args] model: {s}\n", .{gguf_path});
     log.info("[args] serve: {s}:{d}, ctx-size={d}\n", .{ host, port, model_ctx });
 
@@ -2397,9 +2345,6 @@ fn runGgufServe(
         stub_owned_by_registry = true;
     };
 
-    // ds4's process-wide flock makes >1 in-flight session per process untested; clamp serial.
-    if (engine == .ds4) server_mod.max_concurrent = 1;
-
     const params = withLaunchFlags(.{
         .registry = registry,
         .entry = entry,
@@ -2413,7 +2358,6 @@ fn runGgufServe(
         .warmup_eager = false,
         .llama = server_mod.llama_settings,
         .gguf = .{ .path = gguf_path, .engine = engine },
-        .ds4_ssd_streaming = ds4_ssd_streaming,
     }, spec, kv_quant_config);
 
     try server_mod.serve(io, allocator, params, stub.config, host, port, .{
@@ -2433,7 +2377,7 @@ fn runGgufServe(
     });
 }
 
-/// Offline single-prompt generation on ds4 or llama.cpp: the engine's table opened directly (no scheduler), the
+/// Offline single-prompt generation on llama.cpp: the engine's table opened directly (no scheduler), the
 /// prompt rendered as the server renders it, the decoded tokens streamed to stdout.
 fn runGgufOffline(
     io: std.Io,
@@ -2443,7 +2387,6 @@ fn runGgufOffline(
     prompt: []const u8,
     max_tokens: u32,
     temp: f32,
-    ctx_size: u32,
 ) !void {
     const gguf_path = resolveGgufFile(io, allocator, model_dir) catch |err| {
         logResolveGgufError(model_dir, err);
@@ -2453,16 +2396,12 @@ fn runGgufOffline(
     const kind = engines_served.fromGguf(engine);
     log.info("[{s}] model: {s}\n", .{ @tagName(kind), gguf_path });
 
-    const settings = if (engine == .ds4)
-        try std.json.Stringify.valueAlloc(allocator, ds4_load.Flags{ .mtp = ds4_mtp, .dspark = ds4_dspark, .ssd_streaming = ds4_ssd_streaming, .prefill_chunk = mlx_engine.settings().explicit_prefill_chunk }, .{})
-    else
-        try std.json.Stringify.valueAlloc(allocator, llama_load.Settings{ .seqs = 1, .mtp_drafts = 0 }, .{});
+    const settings = try std.json.Stringify.valueAlloc(allocator, llama_load.Settings{ .seqs = 1, .mtp_drafts = 0 }, .{});
     defer allocator.free(settings);
     var progress: @import("host/registry/load_progress.zig").Progress = .{};
     var gauges: engines_served.Gauges = .{};
     const s = try engines_served.Served.open(allocator, kind, .{
         .model_dir = gguf_path,
-        .context = if (engine == .ds4) ctx_size else 0,
         .settings_json = settings,
     }, &progress, &gauges, null);
     defer s.close();
@@ -2496,7 +2435,7 @@ fn runGgufOffline(
     const v = s.table.submit(s.handle, 1, &.{
         .prompt = abi_engine.span(u32, ids),
         .max_tokens = max_tokens,
-        .sampling = .{ .temperature = temp, .min_p = if (engine == .ds4) 0.05 else 0 },
+        .sampling = .{ .temperature = temp },
         .eos = s.info.eos,
     }, .{ .ctx = &out, .event = Out.event });
     if (v.code != .ok) {

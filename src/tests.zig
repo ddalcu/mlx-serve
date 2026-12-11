@@ -92,7 +92,6 @@ test {
     _ = @import("plugins/flint/proof_test.zig");
     _ = @import("plugins/llama/proof_test.zig");
     _ = @import("engines/mlx/kv/cache_ops.zig");
-    _ = @import("engines/ds4/engine.zig");
     _ = @import("plugins/registry.zig");
     _ = @import("host/plugins/loader.zig");
     _ = @import("sdk/util/log.zig");
@@ -256,6 +255,7 @@ test {
     _ = @import("host/api/responses/model.zig");
     _ = @import("host/http/ws.zig");
     _ = @import("sdk/spec/pld_index.zig");
+    _ = @import("sdk/util/token_scan.zig");
     _ = @import("sdk/spec/rounds.zig");
     _ = @import("sdk/blocks/attention/kv_quant.zig");
     _ = @import("host/registry/model_settings.zig");
@@ -315,10 +315,6 @@ test {
     _ = @import("sdk/quant/gguf/engine_pick.zig");
     _ = @import("host/registry/registry.zig");
     _ = @import("engines/mlx/scheduler.zig");
-    if (@import("build_options").ds4_engine) {
-        _ = @import("engines/ds4/ffi.zig");
-        _ = @import("engines/ds4/bridge.zig");
-    }
     if (@import("build_options").llama_engine) {
         _ = @import("engines/llama/ffi.zig");
         _ = @import("engines/llama/bridge.zig");

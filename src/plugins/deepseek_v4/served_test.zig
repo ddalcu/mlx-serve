@@ -1278,56 +1278,109 @@ test "deepseek_v41 served: a batched verify gives each state its solo verify's r
     }
 }
 
+/// Two DSpark slots on one served DeepSeek-V4.1 model, ready for `moduleGroupRound`.
+const Group2 = struct {
+    p: *Served,
+    tok: Tokenizer = undefined,
+    slots: [2]Slot = undefined,
+    gens: [2]Generator = undefined,
+    made: usize = 0,
+
+    fn open(g: *Group2, io: std.Io, files: []const sdk.fixture.File, prompts: []const []const u32) !void {
+        std.debug.assert(prompts.len == 2);
+        const a = testing.allocator;
+        g.tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+        errdefer g.tok.deinit();
+        g.p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, files, "");
+        errdefer g.p.close();
+        const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");
+        try testing.expect(dspark_group.groupable(&g.p.xfm));
+        g.made = 0;
+        errdefer for (g.slots[0..g.made], g.gens[0..g.made]) |*s, *gen| {
+            gen.deinit(a);
+            s.kv.deinit();
+        };
+        for (prompts, &g.slots, &g.gens) |prompt, *s, *gen| {
+            try s.init();
+            gen.* = Generator.initWithOptions(io, a, &g.p.xfm, &g.tok, prompt, 64, .{ .temperature = 0 }, &.{}, .{ .ctx = s.ctx, .mtp_enabled = true, .skip_lazy_preforward = true, .lookup_prompt = prompt }) catch |e| {
+                s.kv.deinit();
+                return e;
+            };
+            g.made += 1;
+            try testing.expect(gen.dspark_enabled and gen.dspark_pol.?.calib.head);
+        }
+    }
+
+    fn close(g: *Group2) void {
+        for (g.slots[0..g.made], g.gens[0..g.made]) |*s, *gen| {
+            gen.deinit(testing.allocator);
+            s.kv.deinit();
+        }
+        g.p.close();
+        g.tok.deinit();
+    }
+
+    fn step(g: *Group2) ![2]@import("../../engines/mlx/spec/drafter.zig").DrafterStepResult {
+        const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");
+        const ptrs = [_]*Generator{ &g.gens[0], &g.gens[1] };
+        const allocs = [_]std.mem.Allocator{ testing.allocator, testing.allocator };
+        var res: [2]@import("../../engines/mlx/spec/drafter.zig").DrafterStepResult = undefined;
+        try dspark_group.moduleGroupRound(&ptrs, &allocs, &res);
+        return res;
+    }
+};
+
 /// Greedy DSpark group rounds for `prompts` on `machine`, one slot each on one model, until each slot has `out[k].len`
 /// tokens. Returns the rounds that verified drafts.
 fn groupRounds(machine: std.Io, files: []const sdk.fixture.File, prompts: []const []const u32, out: [][24]u32) !u64 {
-    const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");
-    const a = testing.allocator;
     const clock = test_clock.Frozen.init(machine);
-    const io = clock.io();
-    var tok: Tokenizer = undefined;
-    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, files, "");
-    defer p.close();
-    try testing.expect(dspark_group.groupable(&p.xfm));
-    var slots: [2]Slot = undefined;
-    var gens: [2]Generator = undefined;
-    var made: usize = 0;
-    defer for (slots[0..made], gens[0..made]) |*s, *gen| {
-        gen.deinit(a);
-        s.kv.deinit();
-    };
-    for (prompts, slots[0..prompts.len], gens[0..prompts.len]) |prompt, *s, *gen| {
-        try s.init();
-        gen.* = Generator.initWithOptions(io, a, &p.xfm, &tok, prompt, 64, .{ .temperature = 0 }, &.{}, .{ .ctx = s.ctx, .mtp_enabled = true, .skip_lazy_preforward = true, .lookup_prompt = prompt }) catch |e| {
-            s.kv.deinit();
-            return e;
-        };
-        made += 1;
-        try testing.expect(gen.dspark_enabled and gen.dspark_pol.?.calib.head);
-    }
-    const ptrs = [_]*Generator{ &gens[0], &gens[1] };
-    const allocs = [_]std.mem.Allocator{ a, a };
+    var g: Group2 = undefined;
+    try g.open(clock.io(), files, prompts);
+    defer g.close();
     var n: [2]usize = .{ 0, 0 };
     while (n[0] < out[0].len or n[1] < out[1].len) {
-        var res: [2]@import("../../engines/mlx/spec/drafter.zig").DrafterStepResult = undefined;
-        try dspark_group.moduleGroupRound(&ptrs, &allocs, &res);
+        const res = try g.step();
         for (res, 0..) |r, k| {
-            defer a.free(r.tokens);
+            defer testing.allocator.free(r.tokens);
             for (r.tokens) |t| if (n[k] < out[k].len) {
                 out[k][n[k]] = t;
                 n[k] += 1;
             };
-            try testing.expectEqual(prompts[k].len + gens[k].generated_ids.items.len, gens[k].ctx.cache.step);
+            try testing.expectEqual(prompts[k].len + g.gens[k].generated_ids.items.len, g.gens[k].ctx.cache.step);
         }
     }
-    // ENGAGEMENT: every round a group round, and some verified drafts.
     var drafted: u64 = 0;
-    for (gens) |gen| {
+    for (g.gens) |gen| {
         try testing.expect(gen.dspark_group_rounds >= 4 and gen.dspark_group_rounds == gen.dspark_attempted);
         drafted += gen.dspark_group_rounds - gen.dspark_stats.rows[1];
     }
     try testing.expect(drafted > 0);
     return drafted;
+}
+
+test "deepseek_v41 served: under the group backoff, priced-out drafts teach the group's backoff and leave each slot's own debt" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
+    defer ds.restore();
+    var g: Group2 = undefined;
+    try g.open(std.Io.Threaded.global_single_threaded.io(), try fixture.v41DsparkFiles(arena.allocator(), 7), &.{ &.{ 3, 17, 42, 9, 7, 25, 1, 60 }, &.{ 5, 8, 13, 21, 34, 55, 89, 4, 6 } });
+    defer g.close();
+    for (&g.gens) |*gen| {
+        gen.dspark_pol.?.calib.seen = @splat(1e6);
+        gen.dspark_pol.?.calib.hit = @splat(0);
+    }
+    for (try g.step()) |r| testing.allocator.free(r.tokens);
+    var staged: usize = 0;
+    for (g.gens) |gen| {
+        if (gen.dspark_copies > 0) continue;
+        staged += 1;
+        try testing.expect(gen.dspark_pol.?.drafting.owed == 0 and gen.dspark_pol.?.drafting.wall == 0);
+    }
+    try testing.expect(staged > 0);
+    try testing.expect(g.p.xfm.dspark_group_drafting.owed >= 1);
 }
 
 test "deepseek_v41 served: a slot's greedy DSpark group rounds emit the same tokens whichever slot shares them" {

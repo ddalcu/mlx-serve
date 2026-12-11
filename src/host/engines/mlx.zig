@@ -136,8 +136,6 @@ pub const Settings = struct {
     max_mtp_ctx: u32 = 0,
     prefill_decode_share: f32 = 0,
     mtp_head_kv_quant: bool = false,
-    /// `--prefill-chunk` when given, else 0.
-    explicit_prefill_chunk: u32 = 0,
 };
 
 /// Live engine numbers the metrics sampler publishes.

@@ -1,6 +1,6 @@
 //! The example engine plugin, built from the kit as a dylib: a whole engine of its own (`kit.abi.engine`) for the
 //! models it names. It never calls MLX and runs its own thread: the server hands it requests and renders its tokens,
-//! as it does for the in-tree ds4 (raw Metal) and llama.cpp. This one streams `config.reply`; a real engine runs its
+//! as it does for the in-tree llama.cpp. This one streams `config.reply`; a real engine runs its
 //! runtime in `round`. `mlx-serve plugin new <name> --engine` copies this folder.
 
 const std = @import("std");

@@ -49,18 +49,6 @@ pub const LoadRequest = struct {
     /// checkpoint. `drafter_dir == ""` stopped meaning "off" the moment a
     /// checkpoint could carry its own, so the opt-out needs its own bit.
     no_drafter: bool = false,
-    /// SSD weight-streaming for cold-loaded ds4 models (issue #39). The CLI
-    /// startup path supplies this via LoadParams; cold-load defaults it off.
-    ds4_ssd_streaming: bool = false,
-    /// Auto-load the ds4 MTP draft head beside a cold-loaded ds4 model. Default
-    /// on (a switched-to ds4 model gets speculative decode); forced off under
-    /// `ds4_ssd_streaming`.
-    ds4_mtp: bool = true,
-    /// DSpark runtime for a cold-loaded ds4 model whose sidecar carries
-    /// DSpark stages. Cold loads inherit the launch flag via the Scheduler's
-    /// `ds4_dspark` (the headless flag-eater class — a LoadRequest default
-    /// would silently drop `--dspark` on every on-demand GGUF load).
-    ds4_dspark: bool = false,
     /// Auto-load the Qwen native MTP sidecar when the model dir ships one.
     mtp_enabled: bool = true,
     mtp_head_kv_quant: bool = false,

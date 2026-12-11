@@ -402,6 +402,8 @@
 "Check Hacker News and write me the top AI stories" = "查看 Hacker News，把最热门的 AI 新闻写给我";
 "Check Now" = "立即检查";
 "Check for updates automatically" = "自动检查更新";
+"Include pre-releases" = "包括预发布版本";
+"Also offer test builds published before a release. They get new models first and can have bugs." = "同时提供正式发布前的测试版本。它们会先支持新模型，但可能有缺陷。";
 "Checking…" = "正在检查…";
 "Chef" = "厨师";
 "Chinese" = "中文";
@@ -649,7 +651,6 @@
 "Edit this message and send it again" = "编辑这条消息并重新发送";
 "Edit this reply — then Continue to carry on from it" = "编辑这条回复 —— 然后点击继续从这里接着写";
 "Edit ~/.mlx-serve/mcp.json to add custom servers or fine-tune existing ones" = "编辑 ~/.mlx-serve/mcp.json 以添加自定义服务器或微调现有服务器";
-"Embedded ds4 engine (DeepSeek-V4-Flash), pinned commit." = "内置 ds4 引擎（DeepSeek-V4-Flash），固定提交版本。";
 "Embeddings" = "嵌入";
 "Enable Assistant MTP Drafter model" = "启用 Assistant MTP 草稿模型";
 "Enable MCP & Send" = "启用 MCP 并发送";
@@ -726,7 +727,6 @@
 "Engines" = "引擎";
 "GGUF files on MLX itself. Experimental." = "直接在 MLX 上运行 GGUF 文件。实验性功能。";
 "Serves every other .gguf file. Its own kernels and KV layout, so the MLX rows do not apply." = "运行其余所有 .gguf 文件。使用自己的内核和 KV 布局，MLX 的选项对其无效。";
-"Serves DeepSeek-V4-Flash GGUF files." = "运行 DeepSeek-V4-Flash 的 GGUF 文件。";
 "Serve GGUF files on MLX (experimental)" = "在 MLX 上运行 GGUF 文件（实验性）";
 "GGUF file-format version the engine reads." = "引擎读取的 GGUF 文件格式版本。";
 "GGUF format" = "GGUF 格式";
@@ -1442,7 +1442,6 @@
 "Russian" = "俄语";
 "SSD cache size" = "SSD 缓存大小";
 "SSD prefix cache" = "SSD 前缀缓存";
-"SSD weight streaming" = "SSD 权重流式加载";
 "STG scale" = "STG 强度";
 "Same seed + prompt reproduces the track." = "相同的种子 + 提示词可复现同一首曲目。";
 "Same seed + same settings reproduces the clip. Paste one to rerun someone else's." = "相同种子 + 相同设置可复现该片段。粘贴别人的种子即可重跑。";
@@ -2224,8 +2223,7 @@
 "How many requests llama.cpp answers at once, each with its own memory." = "llama.cpp 同时回答的请求数，每个请求单独占用内存。";
 "How many tokens to guess ahead for GGUF models with an MTP head; 0 turns it off." = "对带 MTP 头的 GGUF 模型提前预测的 token 数，0 表示关闭。";
 "How much of a prompt llama.cpp reads at a time; larger is faster but uses more memory." = "llama.cpp 每次读取的提示词量，越大越快，但占用更多内存。";
-"How many prompt tokens MLX and ds4 read at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts." = "MLX 和 ds4 每次读取的提示词 token 数。越大在长提示词上可能越快，但提示词缓存可用的内存会少一些；越小可以避免超长提示词时的 GPU 超时。";
-"Read a DeepSeek-V4 GGUF from disk so it runs, a bit slower, on Macs with less memory. MLX packs always load fully into memory." = "从磁盘读取 DeepSeek-V4 GGUF，让内存较少的 Mac 也能运行，速度稍慢。MLX 包始终完整载入内存。";
+"How many prompt tokens MLX reads at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts." = "MLX 每次读取的提示词 token 数。越大在长提示词上可能越快，但提示词缓存可用的内存会少一些；越小可以避免超长提示词时的 GPU 超时。";
 "Remember recent prompts so repeats start faster; 0 turns it off." = "记住最近的提示词，重复时更快开始，0 表示关闭。";
 "What's new in each version." = "每个版本的新内容。";
 "A star helps other people find mlx-serve." = "点个星标能帮助更多人发现 mlx-serve。";
@@ -3104,6 +3102,12 @@
 "Intelligence: %lld" = "智能：%lld";
 "Speed: %lld" = "速度：%lld";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "由外部插件提供的决策模型。它不是聊天模型：它针对状态回答带类型的问题，并给出校准后的概率。";
+"Pause session (stops VM to free memory)" = "暂停会话（停止虚拟机以释放内存）";
+"Pause Session" = "暂停会话";
+"Resume Session" = "恢复会话";
+"Pause & Free Memory" = "暂停并释放内存";
+"End & Remove" = "结束并移除";
+"Pause stops the VM to free memory while keeping this row to resume later. End removes the row; files written in the workspace are kept." = "暂停会停止虚拟机以释放内存，并保留此会话以便稍后恢复。结束会移除此会话；工作区中写入的文件会保留。";
 "Unload other models and retry" = "卸载其他模型并重试";
 "Unloading other models…" = "正在卸载其他模型…";
 "Not enough memory to start generation because %@ is currently loaded in memory. Unload it to free memory and retry." = "内存不足，无法开始生成，因为当前已加载 %@。请将其卸载以释放内存并重试。";

@@ -186,13 +186,15 @@ final class GuestMCPBridge: MCPChild, @unchecked Sendable {
     private let lock = NSLock()
     private var alive = true
     private var exit: Int32?
+    private var onClose: (@Sendable () -> Void)?
 
     var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return alive }
     var exitStatus: Int32? { lock.lock(); defer { lock.unlock() }; return alive ? nil : (exit ?? -1) }
 
     /// `stream` must already carry a `.request` frame for the server process.
-    init(stream: GuestByteStream) throws {
+    init(stream: GuestByteStream, onClose: (@Sendable () -> Void)? = nil) throws {
         self.stream = stream
+        self.onClose = onClose
 
         var fds: [Int32] = [0, 0]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
@@ -222,10 +224,13 @@ final class GuestMCPBridge: MCPChild, @unchecked Sendable {
         lock.lock()
         guard alive else { lock.unlock(); return }
         alive = false
+        let cb = onClose
+        onClose = nil
         lock.unlock()
 
         stream.close()
         _ = Darwin.shutdown(ourEnd, SHUT_RDWR)
+        cb?()
     }
 
     private func markDead(exitCode: Int32?) {
@@ -233,9 +238,12 @@ final class GuestMCPBridge: MCPChild, @unchecked Sendable {
         guard alive else { lock.unlock(); return }
         alive = false
         exit = exitCode
+        let cb = onClose
+        onClose = nil
         lock.unlock()
         // EOFs the SDK's reader, so `disconnect()` doesn't hang.
         _ = Darwin.shutdown(ourEnd, SHUT_RDWR)
+        cb?()
     }
 
     private func pumpGuestToTransport() {
