@@ -1432,7 +1432,7 @@ test "qsaMaskBatched: batched-slots fast path matches per-slot loop on masks, qs
     const qk = try attn256RandBf16(rnd, &[_]c_int{ 3, 1, (n_idx + 1) * idx_hd }, s);
     defer _ = mlx.mlx_array_free(qk);
 
-    var fa: FullAttnWeights = std.mem.zeroes(FullAttnWeights);
+    var fa: FullAttnWeights = undefined;
     fa.idx_q_norm = q_norm;
     fa.idx_k_norm = k_norm;
 
@@ -1481,9 +1481,11 @@ test "qsaMaskBatched: batched-slots fast path matches per-slot loop on masks, qs
         var runs: [2]Run = undefined;
         for ([_]bool{ false, true }, 0..) |fast_on, ri| {
             batched_slots.qsa_batched_indexer_slots_override = fast_on;
-            var t: Trunk = std.mem.zeroes(Trunk);
+            var t: Trunk = undefined;
+            t.outside = null;
             t.s = s;
             t.allocator = alloc;
+            t.config = .{};
             t.config.head_dim = 256;
             t.config.partial_rotary_factor = 0.25;
             t.config.rope_theta = 1_000_000.0;
@@ -1492,7 +1494,11 @@ test "qsaMaskBatched: batched-slots fast path matches per-slot loop on masks, qs
             t.config.indexer_head_dim = idx_hd;
             t.config.indexer_compress_ratio = ratio;
             t.config.indexer_budget = budget;
-            var dummy_qwen4: @import("../qwen4_exp.zig").Qwen4State = std.mem.zeroes(@import("../qwen4_exp.zig").Qwen4State);
+            t.qsa_consts = .{};
+            t.qsa_pooled_rope = .{};
+            t.qsa_score_bank_builds = 0;
+            t.rope_freqs_yarn = null;
+            var dummy_qwen4: @import("../qwen4_exp.zig").Qwen4State = undefined;
             t.qwen4 = &dummy_qwen4;
             defer t.qsa_consts.deinit();
             defer t.qsa_pooled_rope.deinit();
@@ -1503,7 +1509,7 @@ test "qsaMaskBatched: batched-slots fast path matches per-slot loop on masks, qs
             for (0..3) |i| {
                 r.caches[i] = try KVCache.init(alloc, 1);
                 r.offs[i] = slot_offsets[i];
-                r.entries[i] = .{};
+                r.entries[i] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
                 r.entries[i].aux_state = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_array_set(&r.entries[i].aux_state, init_rings[i]));
                 r.entries[i].qsa_key_buf = mlx.mlx_array_new();
@@ -1514,7 +1520,7 @@ test "qsaMaskBatched: batched-slots fast path matches per-slot loop on masks, qs
                 try mlx.check(mlx.mlx_array_set(&r.entries[i].qsa_pooled, init_pools[i]));
                 r.entries[i].qsa_pooled_buf = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_array_set(&r.entries[i].qsa_pooled_buf, init_pools[i]));
-                r.entries[i].qsa_pooled_rows = slot_nbs[i];
+                r.entries[i].qsa_pooled_blocks = slot_nbs[i];
                 r.entries[i].qsa_ratio = ratio;
                 r.ctxs[i] = .{
                     .cache = &r.caches[i],
