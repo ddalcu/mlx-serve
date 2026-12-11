@@ -18,6 +18,7 @@ const slot_reads = @import("slot_reads.zig");
 const qk_rope = @import("qk_rope.zig");
 const attn256 = @import("../../blocks/attention/attn256.zig");
 const sdpa = @import("../../blocks/attention/sdpa.zig");
+const msa2 = @import("../../blocks/attention/msa2.zig");
 const kvq = @import("../../blocks/attention/kv_quant_attn.zig");
 const batched = @import("../../blocks/attention/batched.zig");
 const gates = @import("../../blocks/attention/gates.zig");
@@ -250,6 +251,15 @@ fn soloRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array 
     if (out) |o| return o;
     if (try row_exact.attendFixed(c.row_exact, g, q, dv.k, dv.v, scale, s, null)) |o| return o;
     if (try row_exact.attend(c.row_exact, g, q, dv.k, dv.v, scale, s)) |o| return o;
+    if (!view.packed_reads and !c.bidirectional) {
+        const msa2_budget = msa2.universalBudget();
+        if (msa2_budget > 0) {
+            const slot = kv.msa2Slot(c, c.layer);
+            if (kv.msa2TotalKvLen(slot, ops.shape(dv.k)[2]) > @as(c_int, @intCast(msa2_budget))) {
+                return msa2.gqaSparseAttentionWithCache(g, q, dv.k, dv.v, scale, msa2_budget, msa2.UNIVERSAL_BLOCK_SIZE, msa2.UNIVERSAL_POOL_STRIDE, msa2.UNIVERSAL_SINK_BLOCKS, msa2.UNIVERSAL_LOCAL_BLOCKS, slot);
+            }
+        }
+    }
     if (causal) {
         if (try own(g, try attn256.fusedSdpa256Prefill(g.s, q, dv.k, dv.v, scale, 0))) |o| return o;
         if (try own(g, try sdpa.splitCausalSdpa(g.s, q, dv.k, dv.v, scale))) |o| return o;

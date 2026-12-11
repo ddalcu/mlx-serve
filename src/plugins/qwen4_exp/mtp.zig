@@ -188,6 +188,7 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
     const pnh = weights.get(try std.fmt.bufPrint(&pnh_buf, "{s}.pre_fc_norm_hidden.weight", .{mtp_prefix})) orelse return error.MissingWeight;
     var cache = try KVCache.init(allocator, config.num_hidden_layers + 1);
     errdefer cache.deinit();
+    cache.mflash_disabled = true;
     log.info("[qwen4] MTP head loaded (1 hyper-connected QSA+MoE layer; drafts armed by --mtp)\n", .{});
     return .{
         .layer = layer,
@@ -298,7 +299,8 @@ pub fn qwen4MtpStateNew(self: *Trunk) !Qwen4MtpState {
     entry.spec_state_seq = .{ .ctx = null };
     entry.spec_conv_input = .{ .ctx = null };
     entry.spec_ple_input = .{ .ctx = null };
-    const cache = try KVCache.initWithConfig(self.allocator, self.config.num_hidden_layers + 1, m.cache.config);
+    var cache = try KVCache.initWithConfig(self.allocator, self.config.num_hidden_layers + 1, m.cache.config);
+    cache.mflash_disabled = true;
     return .{ .cache = cache, .entry = entry };
 }
 

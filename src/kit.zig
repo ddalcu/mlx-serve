@@ -230,6 +230,7 @@ pub const blocks = struct {
         pub const kv_view = @import("sdk/blocks/attention/kv_view.zig");
         pub const lane_attn = @import("sdk/blocks/attention/lane_attn.zig");
         pub const masks = @import("sdk/blocks/attention/masks.zig");
+        pub const msa2 = @import("sdk/blocks/attention/msa2.zig");
         pub const nax_attention = @import("sdk/blocks/attention/nax_attention.zig");
         pub const row_attn = @import("sdk/blocks/attention/row_attn.zig");
         pub const sdpa = @import("sdk/blocks/attention/sdpa.zig");

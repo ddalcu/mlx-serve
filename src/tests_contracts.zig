@@ -90,6 +90,7 @@ test {
     _ = @import("sdk/blocks/attention/sparse_block/row_mask.zig");
     _ = @import("sdk/blocks/attention/sparse_block/score.zig");
     _ = @import("sdk/blocks/attention/sparse_block/select.zig");
+    _ = @import("sdk/blocks/attention/msa2.zig");
     _ = @import("sdk/blocks/qmm/rowqmv.zig");
     _ = @import("sdk/blocks/qmm/simd_qmm.zig");
     _ = @import("sdk/blocks/qmm/lane_qmm.zig");

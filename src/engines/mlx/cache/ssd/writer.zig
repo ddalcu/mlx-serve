@@ -7,6 +7,7 @@
 const std = @import("std");
 const crt = @import("../../../../sdk/util/crt.zig");
 const log = @import("../../../../sdk/util/log.zig");
+const mflash_io = @import("mflash_io.zig");
 
 /// One staged file; both buffers are owned by the queue once `submit` accepts them.
 pub const Blob = struct {
@@ -455,6 +456,7 @@ fn writeAtomic(path: []const u8, bytes: []const u8) !void {
     const fd = crt.openWrite(tmp.ptr, true);
     if (fd < 0) return error.OpenFailed;
     defer crt.close(fd);
+    if (mflash_io.enabled()) crt.setNoCache(fd, false);
     var off: usize = 0;
     while (off < bytes.len) {
         const n = crt.write(fd, bytes[off..]);

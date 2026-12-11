@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const ops = @import("../../../mlx/ops.zig");
 const mrope = @import("../../../sdk/vision/mrope.zig");
 const log = @import("../../../sdk/util/log.zig");
 const decode_fused = @import("../../../sdk/blocks/gdn/decode_fused.zig");
@@ -23,6 +24,7 @@ const constTableAs = @import("../../../mlx/dtype.zig").constTableAs;
 const Qwen4AttnProf = @import("../prof.zig").Qwen4AttnProf;
 const noteQsaArmForSlots = @import("../qsa/arms.zig").noteQsaArmForSlots;
 const qsaSlotAttnWithPlace = @import("../qsa/sparse_attn.zig").qsaSlotAttnWithPlace;
+const qsaNaxPagedAttend = @import("../qsa/sparse_attn.zig").qsaNaxPagedAttend;
 const standinRef = @import("../../../sdk/diag/standin.zig").standinRef;
 const fusedQkNormRope = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").fusedQkNormRope;
 const fusedQkNormRope256 = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").fusedQkNormRope256;
@@ -43,6 +45,8 @@ const DenseKVView = @import("../../../sdk/blocks/attention/kv_view.zig").DenseKV
 const BATCHED_PER_SLOT_ATTN_MIN_KV = @import("../../../sdk/blocks/attention/batched.zig").BATCHED_PER_SLOT_ATTN_MIN_KV;
 const sdpaForceFused = @import("../../../sdk/blocks/attention/sdpa.zig").sdpaForceFused;
 const splitCausalSdpa = @import("../../../sdk/blocks/attention/sdpa.zig").splitCausalSdpa;
+const msa2 = @import("../../../sdk/blocks/attention/msa2.zig");
+const mflash_pager = @import("../../../sdk/kv/mflash_pager.zig");
 
 pub fn gatedFullAttnWith(
     self: *Trunk,
@@ -356,12 +360,105 @@ pub fn gatedFullAttnProjected(
             Qwen4AttnProf.sync(full_v);
             Qwen4AttnProf.lap(q_rope, .proj);
         }
-        const served = try qsaSlotAttnWithPlace(self.s, q_rope, &kv_view, ctx.qsa_blocks, &ctx.qsa_mask, &ctx.qsa_arms, seq_len, ratio, attn_scale, ctx.head_place);
-        if (Qwen4AttnProf.active) Qwen4AttnProf.lap(served.out, .qsa);
-        if (self.cost_trace_active) self.cost_attention |= served.cost_bit;
-        _ = mlx.mlx_array_free(attn_out);
-        attn_out = served.out;
-        kv_fused_done = true;
+        if (ctx.qsa_blocks.ctx != null and ctx.qsa_mask.ctx == null and seq_len >= 1 and seq_len < 16 and batch == 1 and
+            !kv_view.has_quant_triple and ctx.head_place == null)
+        {
+            if (cache.activeMFlashPager()) |pager| {
+                const kv_entry = &cache.entries[layer];
+                // A host-filled PLE leaf reads as zeros until `flushDeferredPle`; fill it before
+                // any paged arm that will synchronously eval inside `forwardWith` (skipped on the
+                // zero-sync GPU-LUT resident fast path so async PLE stays overlapped).
+                if (ctx.ple_pending) |pp| if (!pp.gpu) {
+                    const total_kv_ple: usize = kv_entry.base + @as(usize, @intCast(mlx.getShape(full_k)[2]));
+                    const check_kv_ple: usize = if (seq_len > 1) total_kv_ple -| @as(usize, @intCast(seq_len)) else total_kv_ple;
+                    if (pager.willEvalHost(cache.mflash_history_id, @intCast(layer), check_kv_ple, @intCast(ratio), kv_entry.mflash_spilled_blocks)) {
+                        try self.flushDeferredPle(ctx);
+                    }
+                };
+                // Submit CB#2 (`q_rope`, `full_k`, `full_v`, `gate`) asynchronously BEFORE `qsaPagedDecode`
+                // waits on CB#1 (`ctx.qsa_blocks`) so GPU rolls straight into Q/K/V + RoPE + KV-append
+                // with zero idle bubble while CPU plans LRU and runs Dual-SSD NVMe reads in parallel!
+                if (mlx.streamIsGpu(self.s)) {
+                    const total_kv_cb: usize = kv_entry.base + @as(usize, @intCast(mlx.getShape(full_k)[2]));
+                    const check_kv_cb: usize = if (seq_len > 1) total_kv_cb -| @as(usize, @intCast(seq_len)) else total_kv_cb;
+                    if (pager.willEvalHost(cache.mflash_history_id, @intCast(layer), check_kv_cb, @intCast(ratio), kv_entry.mflash_spilled_blocks)) {
+                        const cb2 = [_]mlx.mlx_array{ q_rope, full_k, full_v, gate };
+                        const cb2_vec = mlx.mlx_vector_array_new_data(&cb2, cb2.len);
+                        defer _ = mlx.mlx_vector_array_free(cb2_vec);
+                        _ = mlx.mlx_async_eval(cb2_vec);
+                    }
+                }
+                const next_l: ?u16 = if (cfg.full_attention_interval > 0 and layer + cfg.full_attention_interval < cfg.num_hidden_layers)
+                    @intCast(layer + cfg.full_attention_interval)
+                else if (cfg.full_attention_interval > 0)
+                    @intCast(cfg.full_attention_interval - 1)
+                else
+                    null;
+                if (try mflash_pager.qsaPagedDecodeWithFastLut(
+                    pager,
+                    cache.mflash_history_id,
+                    @intCast(layer),
+                    next_l,
+                    q_rope,
+                    full_k,
+                    full_v,
+                    ctx.qsa_blocks,
+                    ratio,
+                    attn_scale,
+                    kv_entry.base,
+                    &kv_entry.mflash_spilled_blocks,
+                    &kv_entry.mflash_block_tokens,
+                    qsaNaxPagedAttend,
+                    self.s,
+                )) |paged_out| {
+                    if (Qwen4AttnProf.active) Qwen4AttnProf.lap(paged_out, .qsa);
+                    if (self.cost_trace_active) self.cost_attention |= 2;
+                    ctx.qsa_arms.noteGather(seq_len);
+                    _ = mlx.mlx_array_free(attn_out);
+                    attn_out = paged_out;
+                    kv_fused_done = true;
+                } else if (seq_len >= 2) {
+                    if (ctx.ple_pending) |pp| if (!pp.gpu) {
+                        try self.flushDeferredPle(ctx);
+                    };
+                    if (try mflash_pager.preparePagedVerify(
+                        pager,
+                        cache.mflash_history_id,
+                        @intCast(layer),
+                        next_l,
+                        full_k,
+                        full_v,
+                        ctx.qsa_blocks,
+                        seq_len,
+                        ratio,
+                        kv_entry.base,
+                        &kv_entry.mflash_spilled_blocks,
+                        &kv_entry.mflash_block_tokens,
+                        self.s,
+                    )) |pv_val| {
+                        var pv = pv_val;
+                        defer pv.deinit();
+                        var paged_view = kv_view;
+                        paged_view.k = pv.k;
+                        paged_view.v = pv.v;
+                        const served = try qsaSlotAttnWithPlace(self.s, q_rope, &paged_view, pv.blocks, &ctx.qsa_mask, &ctx.qsa_arms, seq_len, ratio, attn_scale, ctx.head_place);
+                        if (Qwen4AttnProf.active) Qwen4AttnProf.lap(served.out, .qsa);
+                        if (self.cost_trace_active) self.cost_attention |= served.cost_bit;
+                        _ = mlx.mlx_array_free(attn_out);
+                        attn_out = served.out;
+                        kv_fused_done = true;
+                    }
+                }
+            }
+        }
+        if (!kv_fused_done) {
+            const served = try qsaSlotAttnWithPlace(self.s, q_rope, &kv_view, ctx.qsa_blocks, &ctx.qsa_mask, &ctx.qsa_arms, seq_len, ratio, attn_scale, ctx.head_place);
+            if (Qwen4AttnProf.active) Qwen4AttnProf.lap(served.out, .qsa);
+            if (self.cost_trace_active) self.cost_attention |= served.cost_bit;
+            _ = mlx.mlx_array_free(attn_out);
+            attn_out = served.out;
+            kv_fused_done = true;
+        }
     } else if (ctx.kv_attn_fused and kvAttnFusedEligible(&kv_view, seq_len)) {
         if (try qkvAttnDecodeKernel(self.s, q_rope, &kv_view, attn_scale, sel_mode_moe, none_mask)) |fused| {
             logKvAttnFusedEngaged(&kv_view, q_rope, seq_len);
@@ -378,8 +475,47 @@ pub fn gatedFullAttnProjected(
             kv_fused_done = true;
         }
     }
+    if (!kv_fused_done and !kv_view.has_quant_triple) {
+        const msa2_budget = msa2.universalBudget();
+        const kv_entry = &cache.entries[layer];
+        const total_kv: c_int = if (kv_entry.offset > 0) @intCast(kv_entry.offset) else mlx.getShape(full_k)[2];
+        if (msa2_budget > 0 and total_kv > @as(c_int, @intCast(msa2_budget))) {
+            var g = ops.Graph.init(self.allocator, self.s);
+            defer g.deinit();
+            const pager = cache.activeMFlashPager();
+            if (pager != null) {
+                if (ctx.ple_pending) |pp| if (!pp.gpu) try self.flushDeferredPle(ctx);
+            }
+            const sparse_out = try msa2.gqaSparseAttentionWithCache(
+                &g,
+                q_rope,
+                full_k,
+                full_v,
+                attn_scale,
+                msa2_budget,
+                msa2.UNIVERSAL_BLOCK_SIZE,
+                msa2.UNIVERSAL_POOL_STRIDE,
+                msa2.UNIVERSAL_SINK_BLOCKS,
+                msa2.UNIVERSAL_LOCAL_BLOCKS,
+                .{
+                    .k_bar = &kv_entry.msa2_k_bar,
+                    .pooled_tokens = &kv_entry.msa2_pooled_tokens,
+                    .pager = pager,
+                    .history_id = cache.mflash_history_id,
+                    .layer = @intCast(layer),
+                    .spilled_blocks = &kv_entry.mflash_spilled_blocks,
+                    .block_tokens_out = &kv_entry.mflash_block_tokens,
+                    .kv_base_tokens = kv_entry.base,
+                    .total_kv_tokens = kv_entry.offset,
+                },
+            );
+            _ = mlx.mlx_array_free(attn_out);
+            attn_out = g.escape(sparse_out);
+            kv_fused_done = true;
+        }
+    }
     if (kv_fused_done) {
-        // packed kernel handled this layer
+        // packed or sparse kernel handled this layer
     } else if (is_prefill) {
         if (try fusedSdpa256Prefill(self.s, q_rope, full_k, full_v, attn_scale, 0)) |fused| {
             _ = mlx.mlx_array_free(attn_out);

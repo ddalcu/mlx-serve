@@ -960,6 +960,8 @@ pub const CacheOps = extern struct {
     /// Appends variable-length slices of `k`/`v` `[1, H, T, D]` (`caches[i]` gets `lens[i]` rows from `starts[i]`) at
     /// `layer` (sliding ring when `ring > 0`): quantizes once across all lanes under affine KV. Null = not served.
     append_spans: ?*const fn (caches: [*]const Handle, n: u32, layer: u32, k: Array, v: Array, starts: [*]const u32, lens: [*]const u32, window: u32, ring: u32, s: Stream) callconv(.c) Verdict = null,
+    /// Returns the backing `*KVCache` pointer for `cache` (in-tree hosts only). Null = unavailable.
+    kv_cache_ptr: ?*const fn (cache: Handle) callconv(.c) ?*anyopaque = null,
 
     pub fn sdkSlots(self: *const CacheOps) bool {
         return self.size >= @sizeOf(CacheOps) and self.sdk_slots;
@@ -973,6 +975,11 @@ pub const CacheOps = extern struct {
     /// `append_spans`, or null from a host whose table ends before it.
     pub fn appendSpansOp(self: *const CacheOps) @FieldType(CacheOps, "append_spans") {
         return if (self.size >= @offsetOf(CacheOps, "append_spans") + @sizeOf(@FieldType(CacheOps, "append_spans"))) self.append_spans else null;
+    }
+
+    /// `kv_cache_ptr`, or null from a host whose table ends before it.
+    pub fn kvCachePtrOp(self: *const CacheOps) @FieldType(CacheOps, "kv_cache_ptr") {
+        return if (self.size >= @offsetOf(CacheOps, "kv_cache_ptr") + @sizeOf(@FieldType(CacheOps, "kv_cache_ptr"))) self.kv_cache_ptr else null;
     }
 };
 

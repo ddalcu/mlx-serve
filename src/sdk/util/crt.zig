@@ -16,6 +16,7 @@ const win = struct {
     extern "c" fn _unlink(path: [*:0]const u8) c_int;
 
     const O_WRONLY = 0x1;
+    const O_RDWR = 0x2;
     const O_APPEND = 0x8;
     const O_NOINHERIT = 0x80; // a spawned child (curl) never holds our files open
     const O_CREAT = 0x100;
@@ -38,6 +39,33 @@ pub fn openWrite(path: [*:0]const u8, truncate: bool) c_int {
 pub fn openRead(path: [*:0]const u8) c_int {
     if (is_windows) return win._open(path, win.O_BINARY | win.O_NOINHERIT);
     return std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+}
+
+/// Open read-write (optionally creating if missing). -1 on failure.
+pub fn openReadWrite(path: [*:0]const u8, create: bool) c_int {
+    if (is_windows) {
+        const creat: c_int = if (create) win.O_CREAT else 0;
+        const flags: c_int = win.O_RDWR | win.O_BINARY | win.O_NOINHERIT | creat;
+        return win._open(path, flags, @as(c_int, win.S_IREAD | win.S_IWRITE));
+    }
+    return std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = create }, @as(std.c.mode_t, 0o644));
+}
+
+/// Bypass the OS page/unified buffer cache for NVMe direct I/O on macOS (`F_NOCACHE` + optional `F_RDAHEAD=0`).
+/// Best-effort: ignored on platforms without the advisory fcntl.
+pub fn setNoCache(fd: c_int, disable_readahead: bool) void {
+    if (builtin.os.tag == .macos) {
+        const F_RDAHEAD: c_int = 45;
+        const F_NOCACHE: c_int = 48;
+        _ = std.c.fcntl(fd, F_NOCACHE, @as(c_int, 1));
+        if (disable_readahead) _ = std.c.fcntl(fd, F_RDAHEAD, @as(c_int, 0));
+    }
+}
+
+/// Flush dirty blocks for `fd` to backing storage; 0 on success.
+pub fn fsync(fd: c_int) c_int {
+    if (is_windows) return 0;
+    return std.c.fsync(fd);
 }
 
 pub fn close(fd: c_int) void {
@@ -82,6 +110,7 @@ pub fn unlink(path: [*:0]const u8) void {
 const Overlapped = extern struct { internal: usize = 0, internal_high: usize = 0, offset: u32, offset_high: u32, event: ?*anyopaque = null };
 extern "c" fn _get_osfhandle(fd: c_int) isize;
 extern "kernel32" fn ReadFile(h: isize, buf: [*]u8, n: u32, got: *u32, ov: *Overlapped) callconv(.winapi) i32;
+extern "kernel32" fn WriteFile(h: isize, buf: [*]const u8, n: u32, put: *u32, ov: *Overlapped) callconv(.winapi) i32;
 
 /// Positioned read (std.c.pread's argument order); on Windows an offset ReadFile on the fd's handle.
 pub fn pread(fd: c_int, buf: [*]u8, len: usize, off: i64) isize {
@@ -91,6 +120,16 @@ pub fn pread(fd: c_int, buf: [*]u8, len: usize, off: i64) isize {
     var got: u32 = 0;
     if (ReadFile(_get_osfhandle(fd), buf, @intCast(@min(len, std.math.maxInt(u32))), &got, &ov) == 0) return -1;
     return got;
+}
+
+/// Positioned write (`std.c.pwrite`'s argument order); on Windows an offset WriteFile on the fd's handle.
+pub fn pwrite(fd: c_int, buf: [*]const u8, len: usize, off: i64) isize {
+    if (!is_windows) return std.c.pwrite(fd, buf, len, off);
+    const at: u64 = @intCast(off);
+    var ov: Overlapped = .{ .offset = @truncate(at), .offset_high = @truncate(at >> 32) };
+    var put: u32 = 0;
+    if (WriteFile(_get_osfhandle(fd), buf, @intCast(@min(len, std.math.maxInt(u32))), &put, &ov) == 0) return -1;
+    return put;
 }
 
 /// The HOME to default to: Windows has none, and every `~/.mlx-serve` path reads it.
@@ -120,6 +159,13 @@ pub fn monotonicMs() i64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
+pub fn monotonicNs() u64 {
+    if (is_windows) return GetTickCount64() * 1_000_000;
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
 test "homeFallback: Windows takes USERPROFILE only when HOME is unset" {

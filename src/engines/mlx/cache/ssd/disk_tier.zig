@@ -56,8 +56,14 @@ const model = @import("../../../../sdk/config/model.zig");
 const io_util = @import("../../../../sdk/util/io_util.zig");
 const large_page = @import("../../../../sdk/util/large_page_allocator.zig");
 const disk_writer = @import("writer.zig");
+pub const mflash_io = @import("mflash_io.zig");
+pub const mflash_planner = @import("mflash_planner.zig");
+pub const mflash_store = @import("mflash_store.zig");
+const mflash_restore = @import("mflash_restore.zig");
 pub const module_record = @import("module_record.zig");
+const crt = @import("../../../../sdk/util/crt.zig");
 const log = @import("../../../../sdk/util/log.zig");
+const sdk = @import("../../../../sdk/kv/cache.zig");
 const boundary_mod = @import("../boundary.zig");
 
 const KVCache = transformer_mod.KVCache;
@@ -1646,6 +1652,32 @@ pub const DiskTier = struct {
             break :blk @max(@as(u64, r.from) * self.chunk_tokens, (limit -| r.keep) / align_rows * align_rows);
         } else 0;
         self.chunks_loaded_last = n_chunks;
+
+        if (mflash_io.enabled()) {
+            const ring_spec: ?mflash_restore.RingSpec = if (e.ring) |r| .{
+                .layers = r.layers,
+                .keep = r.keep,
+                .window = r.window,
+                .start = ring_start,
+            } else null;
+            mflash_restore.restoreChunksDirect(
+                self.allocator,
+                self.blob_allocator,
+                self.root,
+                e.id,
+                self.chunk_tokens,
+                limit,
+                n_chunks,
+                quant,
+                ring_spec,
+                cache,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Preserve DiskTier's legacy error contract so HotPrefixCache poisons unreadable/corrupt chunks.
+                else => return error.MlxError,
+            };
+            return;
+        }
 
         const load_s = mlx.weightLoadStream();
         defer _ = mlx.mlx_stream_free(load_s);
@@ -5082,6 +5114,149 @@ test "DiskTier: affine-quant cache round-trips all six buffers" {
         _ = mlx.mlx_array_eval(f1);
         _ = mlx.mlx_array_eval(f2);
         try testing.expectEqual(mlx.mlx_array_data_float32(f1).?[0], mlx.mlx_array_data_float32(f2).?[0]);
+    }
+}
+
+/// Bit-exact array identity: dtype, shape, item size, and every raw payload word.
+/// Words are compared as integer bit patterns (u16 bf16 / u32 f32/u32 codes),
+/// so -0.0 vs 0.0 and NaN payloads cannot false-pass.
+fn expectMflashBitsIdentical(a: mlx.mlx_array, b: mlx.mlx_array) !void {
+    try testing.expectEqual(mlx.mlx_array_dtype(a), mlx.mlx_array_dtype(b));
+    try testing.expectEqual(mlx.mlx_array_ndim(a), mlx.mlx_array_ndim(b));
+    if (mlx.mlx_array_ndim(a) > 0) try testing.expectEqualSlices(c_int, mlx.getShape(a), mlx.getShape(b));
+    const n = mlx.mlx_array_size(a);
+    try testing.expectEqual(n, mlx.mlx_array_size(b));
+    try testing.expectEqual(mlx.mlx_array_itemsize(a), mlx.mlx_array_itemsize(b));
+    if (n == 0) return;
+    _ = mlx.mlx_array_eval(a);
+    _ = mlx.mlx_array_eval(b);
+    switch (mlx.mlx_array_dtype(a)) {
+        .float32 => {
+            const pa: [*]const u32 = @ptrCast(mlx.mlx_array_data_float32(a).?);
+            const pb: [*]const u32 = @ptrCast(mlx.mlx_array_data_float32(b).?);
+            try testing.expectEqualSlices(u32, pa[0..n], pb[0..n]);
+        },
+        .bfloat16 => {
+            const pa = mlx.mlx_array_data_bfloat16(a).?;
+            const pb = mlx.mlx_array_data_bfloat16(b).?;
+            try testing.expectEqualSlices(u16, pa[0..n], pb[0..n]);
+        },
+        .uint32 => {
+            const pa = mlx.mlx_array_data_uint32(a).?;
+            const pb = mlx.mlx_array_data_uint32(b).?;
+            try testing.expectEqualSlices(u32, pa[0..n], pb[0..n]);
+        },
+        else => return error.UnsupportedDtype,
+    }
+}
+
+test "mflash_restore: DiskTier MFlashKV parallel F_NOCACHE restore matches legacy restore bit-for-bit" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    // Dense bf16: 600 tokens at 128-token chunks = 5 chunks (>= 4).
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-mflash-dense", 0, 128);
+        defer tier.deinit();
+        var cache = try KVCache.init(testing.allocator, 3);
+        defer cache.deinit();
+        try fillCache(&cache, s, 3, 600, 8, 0.0, .bfloat16);
+        var tokens: [600]u32 = undefined;
+        for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+        _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
+
+        var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-mflash-dense", 0, 128);
+        defer tier2.deinit();
+        const m = tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, &.{}).?;
+        try testing.expectEqual(@as(u32, 600), m.usable);
+
+        // MFlashKV parallel F_NOCACHE restore.
+        var cache_m = try KVCache.init(testing.allocator, 3);
+        defer cache_m.deinit();
+        {
+            const ov = env.override(.MLX_SERVE_MFLASH_IO, "1");
+            defer ov.restore();
+            try testing.expect(mflash_io.enabled());
+            try testing.expectEqual(@as(u32, 600), try tier2.restoreInto(&cache_m, m.idx, s));
+            try testing.expectEqual(@as(u32, 5), tier2.chunks_loaded_last);
+        }
+        // Legacy single-stream mlx_load_safetensors restore of the same entry.
+        var cache_l = try KVCache.init(testing.allocator, 3);
+        defer cache_l.deinit();
+        {
+            const ov = env.override(.MLX_SERVE_MFLASH_IO, "0");
+            defer ov.restore();
+            try testing.expect(!mflash_io.enabled());
+            try testing.expectEqual(@as(u32, 600), try tier2.restoreInto(&cache_l, m.idx, s));
+            try testing.expectEqual(@as(u32, 5), tier2.chunks_loaded_last);
+        }
+
+        try testing.expectEqual(@as(usize, 600), cache_m.step);
+        try testing.expectEqual(cache_l.step, cache_m.step);
+        for (cache_m.entries, cache_l.entries) |*em, *el| {
+            try testing.expect(em.initialized);
+            try testing.expect(el.initialized);
+            try testing.expectEqual(el.offset, em.offset);
+            try testing.expectEqual(el.base, em.base);
+            try testing.expectEqual(el.keep, em.keep);
+            try testing.expectEqual(el.window, em.window);
+            try expectMflashBitsIdentical(el.keys, em.keys);
+            try expectMflashBitsIdentical(el.values, em.values);
+        }
+    }
+
+    // Affine 8-bit quantized: 520 tokens = 5 chunks, all six buffers compared.
+    {
+        const qcfg = kv_quant.KVQuantConfig.affine(8);
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-mflash-q8", 0, 128);
+        defer tier.deinit();
+        var cache = try KVCache.initWithConfig(testing.allocator, 2, qcfg);
+        defer cache.deinit();
+        try fillCache(&cache, s, 2, 520, 64, 0.0, .bfloat16);
+        var tokens: [520]u32 = undefined;
+        for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+        _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
+
+        var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-mflash-q8", 0, 128);
+        defer tier2.deinit();
+        const m = tier2.bestMatch(&tokens, false, qcfg, &.{}).?;
+        try testing.expectEqual(@as(u32, 520), m.usable);
+
+        var cache_m = try KVCache.initWithConfig(testing.allocator, 2, qcfg);
+        defer cache_m.deinit();
+        {
+            const ov = env.override(.MLX_SERVE_MFLASH_IO, "1");
+            defer ov.restore();
+            try testing.expectEqual(@as(u32, 520), try tier2.restoreInto(&cache_m, m.idx, s));
+        }
+        var cache_l = try KVCache.initWithConfig(testing.allocator, 2, qcfg);
+        defer cache_l.deinit();
+        {
+            const ov = env.override(.MLX_SERVE_MFLASH_IO, "0");
+            defer ov.restore();
+            try testing.expectEqual(@as(u32, 520), try tier2.restoreInto(&cache_l, m.idx, s));
+        }
+
+        try testing.expectEqual(@as(usize, 520), cache_m.step);
+        try testing.expectEqual(cache_l.step, cache_m.step);
+        for (cache_m.entries, cache_l.entries) |*em, *el| {
+            try testing.expect(em.initialized);
+            try testing.expect(el.initialized);
+            try testing.expectEqual(el.offset, em.offset);
+            try testing.expectEqual(el.base, em.base);
+            try testing.expectEqual(el.keep, em.keep);
+            try testing.expectEqual(el.window, em.window);
+            try expectMflashBitsIdentical(el.keys, em.keys);
+            try expectMflashBitsIdentical(el.values, em.values);
+            try expectMflashBitsIdentical(el.keys_scales, em.keys_scales);
+            try expectMflashBitsIdentical(el.keys_biases, em.keys_biases);
+            try expectMflashBitsIdentical(el.values_scales, em.values_scales);
+            try expectMflashBitsIdentical(el.values_biases, em.values_biases);
+        }
     }
 }
 

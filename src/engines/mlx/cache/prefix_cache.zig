@@ -2392,7 +2392,7 @@ pub const HotPrefixCache = struct {
                     log.warn("  [disk-cache] hybrid restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
                     // An unreadable file fails the same way on every later lookup; a coverage miss
                     // (no checkpoint, QSA gap) can still serve a shorter prefix, so it stays.
-                    if (err == error.MlxError) _ = d.poisonId(d.entries.items[hm.idx].id, @errorName(err));
+                    if (err == error.MlxError or err == error.DiskCacheCorruptChunk) _ = d.poisonId(d.entries.items[hm.idx].id, @errorName(err));
                     // A failed restore can leave the cache AND ssm entries
                     // half-rebuilt; reset both before the fall-through.
                     target_cache.truncate(0, s) catch {};
@@ -2441,7 +2441,7 @@ pub const HotPrefixCache = struct {
             const sw = io_util.Stopwatch.init(d.io);
             d.restorePrefixInto(target_cache, dm.idx, @intCast(final_len), s) catch |err| {
                 log.warn("  [disk-cache] restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
-                if (err == error.MlxError) _ = d.poisonId(d.entries.items[dm.idx].id, @errorName(err));
+                if (err == error.MlxError or err == error.DiskCacheCorruptChunk) _ = d.poisonId(d.entries.items[dm.idx].id, @errorName(err));
                 // A failed restore can leave a half-rebuilt cache; reset it.
                 target_cache.truncate(0, s) catch {};
                 break :disk;

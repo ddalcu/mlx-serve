@@ -12,6 +12,7 @@ const Qwen4Trace = @import("mtp.zig").Qwen4Trace;
 const Qwen4AttnProf = @import("prof.zig").Qwen4AttnProf;
 const headPlaceVisibility = @import("qsa/head_place.zig").headPlaceVisibility;
 const qsaMaskFromBlocks = @import("../../sdk/blocks/attention/sparse_block/mask.zig").qsaMaskFromBlocks;
+const msa2 = @import("../../sdk/blocks/attention/msa2.zig");
 
 /// Full-attention layer with the QSA mask threaded through
 /// `gatedFullAttnWith` (q-gate, QK norm, partial RoPE, KV cache all shared).
@@ -37,8 +38,30 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
     }
     const prof = Qwen4AttnProf.begin(x, seq_len);
     defer Qwen4AttnProf.active = false;
-    if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
+    const use_universal_msa2 = ctx.batch_slots == null and msa2.universalBudget() > 0 and ctx.cache.config.scheme == .off;
+    if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa and !use_universal_msa2) {
         ctx.qsa_mask = try self.qsaMask(ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
+        // Two-CB zero-bubble pipeline for paged layers: kick off non-blocking `mlx_async_eval`
+        // on `ctx.qsa_blocks` (CB#1) WITHOUT stalling the CPU here. `gatedFullAttnProjected`
+        // immediately encodes `q/k/v + QK-norm + RoPE + KV-append` and submits CB#2 via
+        // `mlx_async_eval` BEFORE waiting on CB#1 — so the GPU rolls straight from CB#1 into
+        // CB#2 with ZERO idle bubble while CPU runs `planLayer` + Dual-SSD NVMe reads in parallel!
+        if (seq_len >= 1 and seq_len < 16 and batch == 1 and ctx.qsa_blocks.ctx != null and ctx.qsa_mask.ctx == null and
+            ctx.batch_slots == null and ctx.head_place == null and ctx.cache.config.scheme == .off)
+        {
+            if (ctx.cache.activeMFlashPager()) |pager| {
+                const kv_entry = &ctx.cache.entries[layer];
+                const ratio_u: u32 = @intCast(self.config.indexer_compress_ratio);
+                const total_kv_after: usize = @intCast(cache_len + seq_len);
+                const spill_check_kv: usize = if (seq_len > 1) @intCast(@max(cache_len, 0)) else total_kv_after;
+                if (mlx.streamIsGpu(self.s) and pager.willEvalHost(ctx.cache.mflash_history_id, @intCast(layer), spill_check_kv, ratio_u, kv_entry.mflash_spilled_blocks)) {
+                    if (ctx.ple_pending) |pp| if (!pp.gpu) try self.flushDeferredPle(ctx);
+                    const ev = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ctx.qsa_blocks}, 1);
+                    defer _ = mlx.mlx_vector_array_free(ev);
+                    _ = mlx.mlx_async_eval(ev);
+                }
+            }
+        }
     }
     if (prof) Qwen4AttnProf.lap(if (ctx.qsa_blocks.ctx != null) ctx.qsa_blocks else ctx.qsa_mask, .indexer);
     if (ctx.head_place) |p| if (ctx.qsa_blocks.ctx == null) {
