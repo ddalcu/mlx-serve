@@ -82,9 +82,10 @@ pub const Decoder = struct {
             _ = mlx.mlx_array_free(e.value_ptr.*);
             e.value_ptr.* = c;
         }
-        // The 3x3 kernels are stored reversed in both spatial axes for `directConv`.
+        // The blocks' 3x3 kernels are stored reversed in both spatial axes for `directConv` (the bottleneck's conv1 is
+        // a linear layer and stays as it is).
         var flip_it = w.map.iterator();
-        while (flip_it.next()) |e| if (std.mem.endsWith(u8, e.key_ptr.*, ".conv1.weight")) {
+        while (flip_it.next()) |e| if (std.mem.endsWith(u8, e.key_ptr.*, ".conv1.weight") and ops.shape(e.value_ptr.*).len == 4) {
             var g = Graph.init(a, s);
             defer g.deinit();
             const flipped = try g.contiguous(try flipSpatial(&g, e.value_ptr.*));
