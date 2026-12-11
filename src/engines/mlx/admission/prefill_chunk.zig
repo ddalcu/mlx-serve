@@ -136,10 +136,40 @@ pub fn resolvePrefillChunk(
     ctx_kv_bytes: u64,
     hot_cache_ask: u64,
 ) u32 {
-    const cap: u64 = prefillChunkCap(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask);
+    if (!config.longCtxGated()) {
+        const cap: u64 = prefillChunkCap(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask);
+        for (PREFILL_CHUNK_LADDER) |chunk| {
+            if (chunk == generate_mod.WIDE_PREFILL_CHUNK and config.prefillScoreHeadDim() != 0) continue;
+            if (config.prefillChunkMax() != 0 and chunk > config.prefillChunkMax()) continue;
+            if (prefillTransientReserve(config, kv_bits, chunk) <= cap) return chunk;
+        }
+        // Nothing fits the share — the model barely fits at all. Take the narrowest
+        // rung: it is the smallest bill this box can be asked for, and returning 0
+        // would read as "not pinned" and hand the forward the launch width.
+        return PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1];
+    }
+    // Gated archs price each rung's slot-fixed/ring KV AT that rung: the rung
+    // that runs must not be rejected by a ring billed for the 8192-wide sizer
+    // default (#1651 — a 209 GiB DSV4.1 pack on 256 GB sized its chunk 512
+    // because the pre-pin bill charged the widest ring). The session term does
+    // not vary with the chunk, so it prices once. `ctx_kv_bytes == 0` keeps the
+    // share-only probe (the pin log's "share-only would allow" line).
+    const serving_budget: u64 = ceiling -| active_mem;
+    const share_bar: u64 = serving_budget / PREFILL_RESERVE_BUDGET_SHARE;
+    const session_kv: u64 = if (ctx_kv_bytes == 0)
+        0
+    else
+        sessionBytesPerToken(config, kv_bits) *| manualServed(config);
     for (PREFILL_CHUNK_LADDER) |chunk| {
         if (chunk == generate_mod.WIDE_PREFILL_CHUNK and config.prefillScoreHeadDim() != 0) continue;
         if (config.prefillChunkMax() != 0 and chunk > config.prefillChunkMax()) continue;
+        const cap: u64 = if (ctx_kv_bytes == 0)
+            share_bar
+        else blk: {
+            const ctx_bar: u64 =
+                (serving_budget -| (session_kv +| slotFixedKvBytes(config, kv_bits, chunk))) -| HOT_CACHE_FLOOR_BYTES;
+            break :blk @min(share_bar, ctx_bar);
+        };
         if (prefillTransientReserve(config, kv_bits, chunk) <= cap) return chunk;
     }
     // Nothing fits the share — the model barely fits at all. Take the narrowest
@@ -1333,6 +1363,57 @@ test "resolvePrefillChunk: a squeezed box steps the chunk down; a roomy one keep
         try t.expect(c >= generate_mod.PREFILL_CHUNK_FLOOR);
         prev = c;
     }
+}
+
+test "resolvePrefillChunk: gated boxes price the ring at the rung that runs (#1651)" {
+    // A huge pack on a huge box must not lose its prefill width to a ring
+    // billed for the 8192-wide sizer default: the rung that runs prices its
+    // own slot-fixed KV. Profile shape from the issue (256 GB class, weights
+    // dominating the box, operator-set 131072 context) with the bill built
+    // from these same formulas so the test drifts loudly, not silently.
+    const t = std.testing;
+    const GiB: u64 = 1024 * 1024 * 1024;
+    var cfg = longCtxTestConfig();
+    var served = @import("../../../sdk/config/served_context.zig").ServedContext{
+        .tokens = 131072,
+        .state = .decided,
+        .source = .launch_flag,
+    };
+    cfg.served = &served;
+    const kv_bits: u64 = 16;
+    try t.expect(cfg.longCtxGated());
+    try t.expect(cfg.prefillScoreHeadDim() != 0); // the wide rung is out of this ladder anyway
+
+    const session: u64 = sessionBytesPerToken(&cfg, kv_bits) * @as(u64, manualServed(&cfg));
+    const sf_wide = slotFixedKvBytes(&cfg, kv_bits, generate_mod.WIDE_PREFILL_CHUNK);
+    const sf_4096 = slotFixedKvBytes(&cfg, kv_bits, 4096);
+    const sf_2048 = slotFixedKvBytes(&cfg, kv_bits, 2048);
+    const delta: u64 = sf_wide - sf_2048;
+    try t.expect(delta > 0); // fixture sanity: the ring scales with the chunk
+
+    const x2048 = prefillTransientReserve(&cfg, kv_bits, 2048);
+    const x4096 = prefillTransientReserve(&cfg, kv_bits, 4096);
+    // Fixture sanity: the transient grows at least linearly, past half the
+    // ring delta between rungs — otherwise this profile cannot bite.
+    try t.expect(x4096 > x2048 + delta / 6);
+    try t.expect(x2048 * 3 < session + sf_2048 + HOT_CACHE_FLOOR_BYTES + delta / 2); // the share bar must not bind
+
+    // Free room sized so the 2048 rung fits its own ring with half the ring
+    // delta to spare — inside the window the pre-fix widest-ring bill closed.
+    const weights: u64 = 4 * GiB;
+    const serving: u64 = session + sf_2048 + HOT_CACHE_FLOOR_BYTES + x2048 + delta / 2;
+    const ceiling: u64 = serving + weights;
+    const ctx_full: u64 = session + sf_wide; // what sizerCtxKvBytes passes pre-pin
+
+    // Post-fix: the per-rung bill admits 2048 (its own ring fits with room).
+    try t.expectEqual(@as(u32, 2048), resolvePrefillChunk(&cfg, kv_bits, ceiling, weights, ctx_full, 0));
+
+    // Pre-fix semantics (the widest ring billed at every rung) refused 2048
+    // and fell to the floor — the regression the issue measured as 53-81%
+    // prefill throughput on real hardware.
+    const share: u64 = serving / PREFILL_RESERVE_BUDGET_SHARE;
+    const old_cap_2048: u64 = @min(share, (serving -| ctx_full) -| HOT_CACHE_FLOOR_BYTES);
+    try t.expect(x2048 > old_cap_2048); // pre-fix, 2048 did not fit its own bill and the ladder fell to the floor
 }
 
 test "a loaded DFlash drafter's context K/V is billed per prompt row" {
