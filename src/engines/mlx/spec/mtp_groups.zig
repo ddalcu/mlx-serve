@@ -249,8 +249,10 @@ const PlannerPrices = struct {
     }
 
     /// Measured speculative slowdown (`spec_ms / plain_ms`) at the closest smaller calibrated
-    /// group size `m < slots.len`. Because verify/head cost grows at least as fast as plain
-    /// decode with group size, this is an optimistic lower bound on the slowdown at `slots.len`.
+    /// group size `m < slots.len`. First checks exact-geometry samples via `self.sample`, then
+    /// falls back to the table's smallest-ratio trusted entries at any `m < slots.len` sharing
+    /// the same `(kv_format, head_format)` and uniform width so a KV-bucket change between
+    /// group sizes does not bypass the lower-bound filter.
     fn neighbourSlowdownFloor(self: *const PlannerPrices, widths: []const u8) ?f32 {
         if (self.slots.len < 2 or widths.len != self.slots.len) return null;
         const zero_widths: [Planner.MAX_ROWS]u8 = @splat(0);
@@ -262,6 +264,33 @@ const PlannerPrices = struct {
             const spec_m = self.sample(self.slots[0..m], widths[0..m], true) orelse continue;
             if (spec_m.ms <= 0) continue;
             return spec_m.ms / plain_m.ms;
+        }
+        // Fallback across KV buckets: find the closest smaller group size `m < slots.len` that
+        // has both a trusted plain entry and a trusted entry at uniform width `w`.
+        const w: u32 = widths[0];
+        if (w == 0) return null;
+        for (widths[1..]) |wi| if (wi != w) return null;
+        const table = &self.slots[0].model.transformer.?.mtp_group_cost;
+        const kv_fmt = self.geometry.kv_format;
+        const hd_fmt = self.geometry.head_format;
+        var best_m: usize = self.slots.len;
+        while (best_m > 1) {
+            best_m -= 1;
+            var plain_ms: f32 = std.math.inf(f32);
+            var spec_ms: f32 = std.math.inf(f32);
+            for (table.shapes) |entry| {
+                if (entry.cell.n < Planner.MIN_SAMPLES or entry.cell.ms <= 0) continue;
+                if (entry.shape.n != best_m or entry.shape.kv_format != kv_fmt or entry.shape.head_format != hd_fmt) continue;
+                const ew = entry.shape.width();
+                if (ew == 0) {
+                    plain_ms = @min(plain_ms, entry.cell.ms);
+                } else if (ew == w) {
+                    spec_ms = @min(spec_ms, entry.cell.ms);
+                }
+            }
+            if (std.math.isFinite(plain_ms) and std.math.isFinite(spec_ms) and plain_ms > 0) {
+                return spec_ms / plain_ms;
+            }
         }
         return null;
     }
