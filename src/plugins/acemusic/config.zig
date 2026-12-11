@@ -44,9 +44,9 @@ pub const MAX_TEXT = 4096;
 /// A song's working set beyond the weights at any length: one FP16 decoder chunk at its widest map, the DiT's fixed
 /// buffers and the LM's caches, which stay small.
 pub const request_base_bytes: u64 = 3 * 1024 * 1024 * 1024;
-/// What each second adds: the DiT's activations over 25 more frames (the 16-head GDN and the attention scores in
-/// chunks), ~6 GB over the 15000 frames of the 600 s cap.
-pub const request_bytes_per_second: u64 = 10 * 1024 * 1024;
+/// What each second adds: the DiT's activations over 25 more frames, the attention scores' chunks growing with the
+/// frames (~2.3 GB more at the 600 s cap).
+pub const request_bytes_per_second: u64 = 4 * 1024 * 1024;
 /// The shortest song the model picks for itself, the length the load bills.
 pub const LOAD_SECONDS = 30;
 
