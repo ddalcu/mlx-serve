@@ -482,6 +482,9 @@ class APIClient {
         let cluster: ClusterInfo?
         /// Moves whenever `/v1/models` would read differently; nil from older servers.
         let registryGeneration: UInt64?
+        /// The launch vector the loaded model is steered by; nil when it was
+        /// launched without `--glp`.
+        let glp: GlpDefault?
     }
 
     func fetchProps(port: UInt16) async throws -> PropsSnapshot? {
@@ -491,7 +494,34 @@ class APIClient {
               let mem = json["memory"] as? [String: Any] else { return nil }
         return PropsSnapshot(memory: MemoryInfo.parse(mem), specCost: SpecCostInfo.parse(json), batching: BatchingInfo.parse(json),
                              cluster: ClusterInfo.parse(json),
-                             registryGeneration: (json["registry_generation"] as? NSNumber)?.uint64Value)
+                             registryGeneration: (json["registry_generation"] as? NSNumber)?.uint64Value,
+                             glp: GlpDefault.parse(json))
+    }
+
+    /// The vectors the server holds loaded, launch one first.
+    func fetchGlpVectors(port: UInt16) async throws -> [GlpVector] {
+        let url = serverURL(port: port, path: "/v1/glp")
+        let (data, response) = try await session.data(for: APIClient.request(url))
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw APIError.badStatus(code: code, detail: APIError.errorDetail(fromBody: data))
+        }
+        return try GlpVector.decodeList(data)
+    }
+
+    /// Load a vector from a path on the server. A 400 carries the server's
+    /// reason (wrong base model, not a vector) verbatim.
+    func addGlpVector(port: UInt16, path: String) async throws -> GlpVector {
+        var request = APIClient.request(serverURL(port: port, path: "/v1/glp"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["path": path])
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw APIError.badStatus(code: code, detail: APIError.errorDetail(fromBody: data))
+        }
+        return try GlpVector.decode(data)
     }
 
     /// The whole `/props` document. Settings are per MODEL and the bare
@@ -724,7 +754,8 @@ class APIClient {
         /// Extend the trailing assistant message rather than answering after
         /// it. The server needs this stated: a trailing assistant message is
         /// ordinary history on this endpoint unless the request says otherwise.
-        continueFinalMessage: Bool = false
+        continueFinalMessage: Bool = false,
+        glp: GlpChoice = .auto
     ) -> AsyncThrowingStream<SSEEvent, Error> {
         AsyncThrowingStream { continuation in
             // Cancellation plumbing: AsyncThrowingStream does NOT propagate
@@ -753,6 +784,7 @@ class APIClient {
                             defaults: defaults,
                             modelId: modelId,
                             continueFinalMessage: continueFinalMessage,
+                            glp: glp,
                             continuation: continuation
                         )
                         return  // success
@@ -790,7 +822,8 @@ class APIClient {
                                 enableThinking: Bool, reasoningEffort: String? = nil,
                                 tools: [[String: Any]]? = nil, toolsJSON: String? = nil,
                                 defaults: RequestDefaults = .none, modelId: String? = nil,
-                                continueFinalMessage: Bool = false) throws -> Data {
+                                continueFinalMessage: Bool = false,
+                                glp: GlpChoice = .auto) throws -> Data {
         var body: [String: Any] = [
             "model": modelId ?? "mlx-serve", "messages": messages,
             "stream": true, "stream_options": ["include_usage": true],
@@ -798,6 +831,11 @@ class APIClient {
         defaults.applyGeneration(to: &body, maxTokens: maxTokens, temperature: temperature,
                                  enableThinking: enableThinking, effort: reasoningEffort)
         if continueFinalMessage { body["continue_final_message"] = true }
+        switch glp.requestField {
+        case .off: body["glp"] = false
+        case .vector(let id, let alpha): body["glp"] = ["id": id, "alpha": alpha]
+        case nil: break
+        }
         if let value = defaults.enablePLD { body["enable_pld"] = value }
         if let value = defaults.enableDrafter { body["enable_drafter"] = value }
         if toolsJSON == nil, let tools { body["tools"] = tools }
@@ -822,6 +860,7 @@ class APIClient {
         defaults: RequestDefaults = .none,
         modelId: String? = nil,
         continueFinalMessage: Bool = false,
+        glp: GlpChoice = .auto,
         continuation: AsyncThrowingStream<SSEEvent, Error>.Continuation
     ) async throws {
         let url = serverURL(port: port, path: "/v1/chat/completions")
@@ -834,7 +873,7 @@ class APIClient {
         request.httpBody = try Self.chatRequestBody(messages: messages, maxTokens: maxTokens,
             temperature: temperature, enableThinking: enableThinking, reasoningEffort: reasoningEffort,
             tools: tools, toolsJSON: toolsJSON, defaults: defaults, modelId: modelId,
-            continueFinalMessage: continueFinalMessage)
+            continueFinalMessage: continueFinalMessage, glp: glp)
 
         let streamStart = Date()
         let (bytes, response) = try await session.bytes(for: request)
@@ -851,8 +890,8 @@ class APIClient {
             let snippet = body.trimmingCharacters(in: .whitespacesAndNewlines)
             print("[APIClient] Bad response: HTTP \(statusCode) body=\(snippet.prefix(400))")
             try? "Bad response: HTTP \(statusCode)\nBody: \(snippet)\n".write(toFile: NSString(string: "~/.mlx-serve/debug.log").expandingTildeInPath, atomically: true, encoding: .utf8)
-            let detail = snippet.isEmpty ? "" : " — \(snippet.prefix(300))"
-            continuation.finish(throwing: APIError.badStatus(code: statusCode, detail: String(detail)))
+            let detail = APIError.errorDetail(fromBody: Data(body.utf8))
+            continuation.finish(throwing: APIError.badStatus(code: statusCode, detail: detail))
             return
         }
 

@@ -59,7 +59,9 @@ final class SidebarStoreTests: XCTestCase {
     private func makeVersion1Database(_ chats: [ChatSession]) throws {
         let database = try SQLiteDatabase(path: dbPath)
         try database.execute(ChatStore.schemaV1)
-        let columns = ChatStore.sessionColumns.filter { $0.key != "groupId" && $0.key != "sidebarPosition" }
+        let columns = ChatStore.sessionColumns.filter {
+            !["groupId", "sidebarPosition", "glp"].contains($0.key)
+        }
         for chat in chats {
             let names = columns.map(\.name).joined(separator: ", ")
             let marks = Array(repeating: "?", count: columns.count).joined(separator: ", ")
@@ -100,7 +102,7 @@ final class SidebarStoreTests: XCTestCase {
         try makeVersion1Database([chat("New", created: 10), chat("Old", created: 0)])
         let store = try open()
 
-        XCTAssertEqual(try store.chats.database.userVersion(), 2)
+        XCTAssertEqual(try store.chats.database.userVersion(), 3)
         let chats = store.chats.load()
         XCTAssertEqual(chats.map(\.title), ["New", "Old"])
         XCTAssertTrue(chats.allSatisfy { $0.groupId == nil && $0.sidebarPosition == nil })

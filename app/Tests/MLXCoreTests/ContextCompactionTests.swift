@@ -15,7 +15,7 @@ struct ContextCompactionTests {
             temperature: Double = 0.8, enableThinking: Bool = false, reasoningEffort: String? = nil,
             tools: [[String: Any]]? = nil, toolsJSON: String? = nil, defaults: RequestDefaults = .none,
             retryPolicy: RetryPolicy = .default, modelId: String? = nil,
-            continueFinalMessage: Bool = false) -> AsyncThrowingStream<SSEEvent, Error> {
+            continueFinalMessage: Bool = false, glp: GlpChoice = .auto) -> AsyncThrowingStream<SSEEvent, Error> {
             AsyncThrowingStream { continuation in
                 for event in events { continuation.yield(event) }
                 if failure { continuation.finish(throwing: URLError(.networkConnectionLost)) }
@@ -40,7 +40,7 @@ struct ContextCompactionTests {
             temperature: Double = 0.8, enableThinking: Bool = false, reasoningEffort: String? = nil,
             tools: [[String: Any]]? = nil, toolsJSON: String? = nil, defaults: RequestDefaults = .none,
             retryPolicy: RetryPolicy = .default, modelId: String? = nil,
-            continueFinalMessage: Bool = false) -> AsyncThrowingStream<SSEEvent, Error> {
+            continueFinalMessage: Bool = false, glp: GlpChoice = .auto) -> AsyncThrowingStream<SSEEvent, Error> {
             onSummary?()
             if let summaryEvents {
                 return AsyncThrowingStream { continuation in

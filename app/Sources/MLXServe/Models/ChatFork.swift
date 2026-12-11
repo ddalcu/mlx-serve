@@ -56,6 +56,7 @@ enum ChatFork {
         fork.workingDirectory = source.workingDirectory
         fork.enableThinking = source.enableThinking
         fork.reasoningEffort = source.reasoningEffort
+        fork.glp = source.glp
         fork.useMCP = source.useMCP
         fork.agentId = source.agentId
         fork.disabledTools = source.disabledTools

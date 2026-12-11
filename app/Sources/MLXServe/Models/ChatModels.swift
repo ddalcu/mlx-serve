@@ -40,6 +40,9 @@ struct ChatSession: Identifiable, Codable {
     /// The brain disc's right-click pick: `reasoning_effort` for this chat's
     /// turns while thinking is on.
     var reasoningEffort: ReasoningEffort
+    /// GLP steering for this chat's turns: the server's launch default, off, or
+    /// a loaded vector at a strength. Per-session like the toggles above.
+    var glp: GlpChoice
     var useMCP: Bool
     // The composer's create mode (`createMode`) is retired: sessions saved by
     // builds that had it simply carry a key this decoder no longer asks for.
@@ -67,6 +70,7 @@ struct ChatSession: Identifiable, Codable {
         self.isExternalBridge = false
         self.enableThinking = false
         self.reasoningEffort = .low
+        self.glp = .auto
         self.useMCP = false
         self.agentId = nil
         self.disabledTools = []
@@ -84,6 +88,7 @@ struct ChatSession: Identifiable, Codable {
         case id, title, messages, createdAt, updatedAt, mode, workingDirectory, attachedFolderPath, taskRunId, isExternalBridge, enableThinking, useMCP, agentId
         case disabledTools
         case reasoningEffort
+        case glp
         case groupId, sidebarPosition
     }
 
@@ -104,6 +109,9 @@ struct ChatSession: Identifiable, Codable {
         // as the default rather than failing the whole session's decode.
         reasoningEffort = (try c.decodeIfPresent(String.self, forKey: .reasoningEffort))
             .flatMap(ReasoningEffort.init(rawValue:)) ?? .low
+        // Absent (every session saved before GLP) → auto, i.e. the server's
+        // launch default, exactly the behaviour that build had.
+        glp = try c.decodeIfPresent(GlpChoice.self, forKey: .glp) ?? .auto
         useMCP = try c.decodeIfPresent(Bool.self, forKey: .useMCP) ?? false
         // Absent (every session saved before agents existed) → no agent → the
         // app defaults, unchanged on upgrade.

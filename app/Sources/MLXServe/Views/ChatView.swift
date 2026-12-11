@@ -2061,6 +2061,7 @@ struct ChatDetailView: View {
     // of leaking the active tab's value into the reused ChatDetailView.
     @State private var enableThinking = false
     @State private var reasoningEffort = ReasoningEffort.low
+    @State private var glpChoice = GlpChoice.auto
     @State private var isAgentMode = false
     @State private var mcpMode = false
     @State private var showMCPMarketplace = false
@@ -2187,6 +2188,7 @@ struct ChatDetailView: View {
         isAgentMode = session?.mode == .agent
         enableThinking = session?.enableThinking ?? false
         reasoningEffort = session?.reasoningEffort ?? .low
+        glpChoice = session?.glp ?? .auto
         mcpMode = session?.useMCP ?? false
     }
 
@@ -3178,6 +3180,11 @@ struct ChatDetailView: View {
                   let idx = appState.chatSessions.firstIndex(where: { $0.id == sessionId }) else { return }
             appState.chatSessions[idx].reasoningEffort = newValue
         }
+        .onChange(of: glpChoice) { _, newValue in
+            guard !isExternalBridgeSession,
+                  let idx = appState.chatSessions.firstIndex(where: { $0.id == sessionId }) else { return }
+            appState.chatSessions[idx].glp = newValue
+        }
         .onChange(of: mcpMode) { _, newValue in
             guard !isExternalBridgeSession,
                   let idx = appState.chatSessions.firstIndex(where: { $0.id == sessionId }) else { return }
@@ -3338,6 +3345,12 @@ struct ChatDetailView: View {
         // reason Think/Tools/MCP moved down here, and it has room for the
         // download affordances the toolbar never did.
         ChatModelPill(compact: true)
+        // Steering for the message being written, beside the model that will
+        // answer it. `.id` keeps its remembered on-state per conversation.
+        // The on-device model has no GLP, so the control would only lie there.
+        if !appState.useAppleModel {
+            GlpControl(choice: $glpChoice).id(sessionId)
+        }
         // The recovery goes where the problem is DISCOVERED: the pill's dot
         // going grey is the only thing that says the server is down, so the fix
         // sits next to it. Transient by construction (`ChatServerStartControl`
@@ -4119,7 +4132,7 @@ struct ChatDetailView: View {
             disabledTools: ChatSession.disabledToolKinds(session?.disabledTools ?? []),
             reasoningEffort: reasoningEffort)
         return ChatTurnEngine.TurnConfig.from(
-            resolved, documentIndex: appState.documentIndexes[sessionId])
+            resolved, documentIndex: appState.documentIndexes[sessionId], glp: glpChoice)
     }
 
     /// Whether this chat can answer at all. Apple's on-device model needs no

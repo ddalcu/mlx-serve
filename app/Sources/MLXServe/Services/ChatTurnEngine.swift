@@ -320,6 +320,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         /// The surface's `reasoning_effort` pick, sent only while thinking is
         /// on (see `reasoningEffortParam`).
         var reasoningEffort: ReasoningEffort = .low
+        /// GLP steering for this turn; `.auto` leaves the field out.
+        var glp: GlpChoice = .auto
         /// The agent's own voice for this turn; nil = follow Settings.
         var voice: AgentVoice? = nil
         /// A surface's own model pin (a scheduled task); nil = the picker's selection.
@@ -332,7 +334,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         static func from(_ r: ResolvedAgentSettings,
                          voiceStyle: Bool = false,
                          documentIndex: DocumentIndex? = nil,
-                         telegramChatId: Int64? = nil) -> TurnConfig {
+                         telegramChatId: Int64? = nil,
+                         glp: GlpChoice = .auto) -> TurnConfig {
             TurnConfig(
                 agentMode: r.toolsEnabled,
                 mcpMode: r.mcpEnabled,
@@ -353,6 +356,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 presencePenalty: r.presencePenaltyOverride,
                 reasoningBudget: r.reasoningBudgetOverride,
                 reasoningEffort: r.reasoningEffort,
+                glp: glp,
                 voice: r.voiceOverride,
                 wakePhrase: r.wakePhrase
             )
@@ -880,7 +884,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 defaults: config.requestDefaults(from: appState.serverOptions,
                                                   inheritGeneration: server.chatIsLocal),
                 modelId: requestModelId(config),
-                continueFinalMessage: continuing
+                continueFinalMessage: continuing,
+                glp: config.glp
             )
             }
             var coalescer = StreamCoalescer()
@@ -1262,7 +1267,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 toolsJSON: combinedToolsJSON,
                 defaults: config.requestDefaults(from: appState.serverOptions,
                                                   inheritGeneration: server.chatIsLocal),
-                modelId: requestModelId(config)
+                modelId: requestModelId(config),
+                glp: config.glp
             )
             }
 

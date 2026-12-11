@@ -26,6 +26,7 @@ final class ChatStore {
         Column(key: "attachedFolderPath", name: "attached_folder_path", kind: .text),
         Column(key: "enableThinking", name: "enable_thinking", kind: .bool),
         Column(key: "reasoningEffort", name: "reasoning_effort", kind: .text),
+        Column(key: "glp", name: "glp", kind: .json),
         Column(key: "useMCP", name: "use_mcp", kind: .bool),
         Column(key: "disabledTools", name: "disabled_tools", kind: .json),
         Column(key: "groupId", name: "group_id", kind: .text),
@@ -347,7 +348,12 @@ final class ChatStore {
         CREATE INDEX terminal_sessions_by_group ON terminal_sessions (group_id, position);
         """
 
-    static let version = 2
+    static let version = 3
+
+    /// GLP steering is per chat; a row saved before it existed reads as auto.
+    static let schemaV3 = """
+        ALTER TABLE chat_sessions ADD COLUMN glp TEXT NOT NULL DEFAULT '{"mode":"auto"}';
+        """
 
     /// Every step the file is missing runs in ONE transaction, so a crash
     /// midway leaves nothing and the next launch redoes it. Version 1 imports
@@ -365,7 +371,8 @@ final class ChatStore {
             let version = try database.userVersion()
             guard version < Self.version else { return }
             if version < 1 { try database.execute(Self.schemaV1) }
-            try database.execute(Self.schemaV2)
+            if version < 2 { try database.execute(Self.schemaV2) }
+            if version < 3 { try database.execute(Self.schemaV3) }
             if version < 1, let legacyHistoryPath { imported = try importLegacy(from: legacyHistoryPath) }
             if let legacySidebar { try SidebarStore(database: database).importLegacy(legacySidebar) }
             try database.setUserVersion(Self.version)

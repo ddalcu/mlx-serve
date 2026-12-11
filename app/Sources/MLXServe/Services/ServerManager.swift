@@ -74,6 +74,9 @@ class ServerManager: ObservableObject {
     @Published var batching: BatchingInfo?
     /// The Thunderbolt cluster this server hosts, from `/props`; nil when it hosts none.
     @Published var cluster: ClusterInfo?
+    /// The launch vector the loaded model is steered by, from `/props`; nil
+    /// when it was launched without `--glp`.
+    @Published var glpDefault: GlpDefault?
     @Published var port: UInt16 = 11234
     @Published var currentModelPath: String = ""
     @Published var lastError: String = ""
@@ -356,6 +359,7 @@ class ServerManager: ObservableObject {
         memoryInfo = nil
         specCost = nil
         batching = nil
+        glpDefault = nil
     }
 
     /// Distill a crashed server's stderr tail into one human-meaningful line for
@@ -692,6 +696,7 @@ class ServerManager: ObservableObject {
             memoryInfo = memory
             specCost = props.specCost
             batching = props.batching
+            if glpDefault != props.glp { glpDefault = props.glp }
             noteCluster(props.cluster)
             await noteRegistryGeneration(props.registryGeneration)
         }
