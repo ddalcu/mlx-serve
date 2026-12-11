@@ -194,7 +194,7 @@ fn admitMtpForCtxWith(max: u32, enable_mtp: bool, prompt_tokens: usize) bool {
 /// the same role for LoadParams.
 ///
 /// Serve paths whose decode never routes through the PLD-capable generator
-/// (media gen, ds4, llama.cpp) take `.off`: the field is dead weight there,
+/// (media gen, llama.cpp) take `.off`: the field is dead weight there,
 /// and saying so once beats five hand-written `false`s that read like a
 /// decision but drift like a typo.
 pub const PldDefaults = struct {

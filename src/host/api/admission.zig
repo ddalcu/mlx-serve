@@ -33,15 +33,11 @@ pub fn resolvedPrefixCacheMem() u64 {
 
 /// Whether the MLX-prefill attention-memory preflight applies to a request.
 /// The guard (`checkAttentionMemory`) models the MLX
-/// transformer's per-token working set. The embedded ds4 (DeepSeek-V4-Flash)
-/// and llama.cpp engines NEVER take that path — they own their KV *outside*
-/// MLX — so the estimate is pure fiction for them. Their stub `ModelConfig`
-/// still advertises head/layer counts (ds4: 56 heads, 61 layers, hidden 7168),
-/// so without this early-out the guard projected ~25 GB for an 8.6K-token ds4
-/// prompt and 400-rejected it — a prompt the SAME server had just served on the
-/// MLX qwen35 engine one model-switch earlier (live, pi + ds4). Skip
-/// the memory guard whenever an embedded engine will serve; the context-length
-/// guard still bounds the prompt against ds4's own session ctx.
+/// transformer's per-token working set. Engines beside MLX NEVER take that
+/// path — they own their KV *outside* MLX — so the estimate is fiction for
+/// them, read off a stub `ModelConfig`. Skip the memory guard whenever an
+/// embedded engine will serve; the context-length guard still bounds the
+/// prompt against the engine's own session ctx.
 pub fn mlxMemoryGuardApplies(engine_backed: bool) bool {
     return !engine_backed;
 }
@@ -66,11 +62,10 @@ pub fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *Conn, prompt_
 
 // ── tests
 
-test "mlxMemoryGuardApplies: engine-backed models (ds4/llama/ANE) skip the MLX-prefill memory guard" {
+test "mlxMemoryGuardApplies: engine-backed models (llama/ANE) skip the MLX-prefill memory guard" {
     const t = std.testing;
     // MLX model — the guard applies (real per-token working set).
     try t.expect(mlxMemoryGuardApplies(false));
-    // ds4's stub config advertises 56 heads / 61 layers, so the guard would project ~25 GB for an
-    // 8.6K-token prompt and 400-reject a request ds4 serves fine; no engine-backed model prefills in MLX.
+    // No engine-backed model prefills in MLX: its stub config's geometry is no bill.
     try t.expect(!mlxMemoryGuardApplies(true));
 }

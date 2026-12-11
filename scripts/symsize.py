@@ -73,7 +73,7 @@ def source_of(n, ours):
     if base.startswith(("Io.Writer.print", "fmt.")):
         return "std: fmt / Writer.print (monomorphized)"
     if "." not in base:
-        return "C (ds4, stb, msv shims, compiler_rt)"
+        return "C (stb, msv shims, compiler_rt)"
     parts = strip_args(base).split(".")
     for k in range(len(parts), 0, -1):
         if ".".join(parts[:k]) in ours:

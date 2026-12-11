@@ -229,7 +229,7 @@ struct ServerOptions: Codable, Equatable {
 
     // MARK: Engines
     /// `--mlx-gguf`. EXPERIMENTAL: lib/mlx-serve-gguf claims the `.gguf` files
-    /// it can serve on MLX itself; the rest still go to ds4 / llama.cpp. Off,
+    /// it can serve on MLX itself; the rest still go to llama.cpp. Off,
     /// mirroring main.zig `mlx_gguf_enabled = false`.
     var mlxGguf: Bool = false
 
@@ -252,21 +252,12 @@ struct ServerOptions: Codable, Equatable {
     /// llama.cpp prefill batch in tokens; 0 = libllama's default (512).
     var llamaUbatch: Int = 0
 
-    // MARK: ds4-only (DeepSeek-V4-Flash engine)
-    /// When true, launch with `--ssd-streaming` so the embedded ds4 engine
-    /// streams expert weights from SSD instead of holding the whole model
-    /// resident (skips full residency + Metal warmup). Lets DeepSeek-V4-Flash
-    /// run on a Mac whose RAM can't hold the full model. ds4-only — the MLX and
-    /// llama.cpp engines ignore the flag. Default off mirrors main.zig
-    /// `ds4_ssd_streaming = false`.
-    var ssdStreaming: Bool = false
-
     // MARK: All engines
     /// Per-LoadedModel LRU cache of chat-template render + tokenize
-    /// results. Applies to MLX, llama.cpp, and ds4 — same handler
+    /// results. Applies to MLX and llama.cpp — same handler
     /// boundary on every path. 0 disables.
     var tokenizeCacheEntries: Int = 4
-    /// `--prefill-chunk` (MLX and ds4): the widest prefill chunk in tokens, a ceiling the
+    /// `--prefill-chunk` (MLX): the widest prefill chunk in tokens, a ceiling the
     /// model's own cap still applies below. 0 = the server sizes it for this Mac (flag absent).
     var prefillChunk: Int = 0
 
@@ -603,7 +594,6 @@ struct ServerOptions: Codable, Equatable {
         llamaCacheEntries == other.llamaCacheEntries &&
         llamaMtpDrafts == other.llamaMtpDrafts &&
         llamaUbatch == other.llamaUbatch &&
-        ssdStreaming == other.ssdStreaming &&
         mlxGguf == other.mlxGguf &&
         tokenizeCacheEntries == other.tokenizeCacheEntries &&
         prefillChunk == other.prefillChunk
@@ -832,7 +822,7 @@ struct ServerOptions: Codable, Equatable {
         if llamaUbatch != 0 {
             args += ["--llama-ubatch", "\(llamaUbatch)"]
         }
-        // All-engines knob — applies to MLX, llama, and ds4 alike.
+        // All-engines knob — applies to MLX and llama alike.
         if tokenizeCacheEntries != 4 {
             args += ["--tokenize-cache-entries", "\(tokenizeCacheEntries)"]
         }
@@ -846,12 +836,6 @@ struct ServerOptions: Codable, Equatable {
         }
         if let gib = osReserveGiB {
             args += ["--os-reserve-gib", "\(gib)"]
-        }
-        // ds4-only opt-in: stream DeepSeek-V4-Flash experts from SSD. The MLX
-        // and llama.cpp engines ignore the flag, so it's safe to leave in argv
-        // across engine switches; omitted by default to keep full residency.
-        if ssdStreaming {
-            args += ["--ssd-streaming"]
         }
         if mlxGguf {
             args += ["--mlx-gguf"]
@@ -1020,7 +1004,6 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaCacheEntries) { llamaCacheEntries = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaMtpDrafts) { llamaMtpDrafts = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaUbatch) { llamaUbatch = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .ssdStreaming) { ssdStreaming = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .mlxGguf) { mlxGguf = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .tokenizeCacheEntries) { tokenizeCacheEntries = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .prefillChunk) { prefillChunk = v }
@@ -1338,13 +1321,9 @@ extension ServerOptions {
             title: "Prefill batch size",
             explainer: "How much of a prompt llama.cpp reads at a time; larger is faster but uses more memory.",
             needsRestart: true),
-        "ssdStreaming": .init(
-            title: "SSD weight streaming",
-            explainer: "Read a DeepSeek-V4 GGUF from disk so it runs, a bit slower, on Macs with less memory. MLX packs always load fully into memory.",
-            needsRestart: true),
         "prefillChunk": .init(
             title: "Prefill chunk",
-            explainer: "How many prompt tokens MLX and ds4 read at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts.",
+            explainer: "How many prompt tokens MLX reads at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts.",
             needsRestart: true),
         "tokenizeCacheEntries": .init(
             title: "Tokenize cache entries",

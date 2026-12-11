@@ -564,16 +564,6 @@ ggml/src/ggml-cuda/vecdotq.cuh, whose `get_int_from_table_16` (the __byte_perm
 codebook lookup) is reproduced in `cuda/common_header.cu`.
 
 --------------------------------------------------------------------------------
-ds4.c
-https://github.com/antirez/ds4
-Copyright (c) 2026 The ds4.c authors
-Copyright (c) 2023-2026 The ggml authors
-
-Pinned submodule at `lib/ds4`, compiled into the mlx-serve binary as the
-DeepSeek-V4-Flash GGUF engine. Unmodified; mlx-serve supplies its own Metal
-kernel staging and FFI bridge in `src/engines/ds4/bridge.zig`.
-
---------------------------------------------------------------------------------
 mlxfast-challenge
 https://github.com/Layr-Labs/mlxfast-challenge
 Copyright (c) 2026 Layr Labs, Inc.

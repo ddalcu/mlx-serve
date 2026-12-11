@@ -156,7 +156,7 @@ mlx-serve serve</pre></div>
     </table>
 
     <h2 id="names">Model names</h2>
-    <p>Anywhere a <code>&lt;model&gt;</code> is accepted: a short alias (<code>gemma4</code>, <code>qwen3.6:27b</code> — sizes pick quantized builds curated for Apple Silicon), a HuggingFace <code>org/repo</code>, or an <code>hf.co/org/repo</code> URL. GGUF files work too — they route automatically to the embedded llama.cpp engine (DeepSeek-V4-Flash quants to the ds4 engine).</p>
+    <p>Anywhere a <code>&lt;model&gt;</code> is accepted: a short alias (<code>gemma4</code>, <code>qwen3.6:27b</code> — sizes pick quantized builds curated for Apple Silicon), a HuggingFace <code>org/repo</code>, or an <code>hf.co/org/repo</code> URL. GGUF files work too — they route automatically to the embedded llama.cpp engine.</p>
 
     <h2 id="flags">Flag reference</h2>
     <p>From <code>mlx-serve --help</code>, grouped. Flags compose with <code>serve</code> and <code>run</code>.</p>
@@ -218,7 +218,7 @@ mlx-serve serve</pre></div>
     <h3>GGUF engines</h3>
     <table class="flag-table">
       <tr><th>Flag</th><th>Meaning</th></tr>
-      <tr><td><code>--engine auto|ds4|llama</code></td><td>Engine for <code>.gguf</code> inputs only — <code>auto</code> reads the file's architecture metadata (safetensors always run the native MLX engine).</td></tr>
+      <tr><td><code>--engine auto|llama</code></td><td>Engine for <code>.gguf</code> inputs only — <code>auto</code> serves it on llama.cpp, or on MLX under <code>--mlx-gguf</code>; <code>llama</code> forces llama.cpp (safetensors always run the native MLX engine).</td></tr>
       <tr><td><code>--llama-cache-entries &lt;n&gt;</code></td><td>Resident KV sessions for llama.cpp-served GGUFs (default 4).</td></tr>
       <tr><td><code>--ssd-streaming</code></td><td>DeepSeek-V4-Flash: stream expert weights from SSD instead of holding the full model in RAM.</td></tr>
     </table>

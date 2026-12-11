@@ -297,7 +297,7 @@ pub fn handleCompletions(
     // Spec-decode flags (mirror chat-completions). FIM / code-completion
     // prompts are echo-heavy, so the old hardcoded enable_pld/enable_drafter
     // = false at submit left real speedups unused on this endpoint
-    // (tests/test_completions_spec.sh). Embedded engines (ds4/llama) ignore
+    // (tests/test_completions_spec.sh). Embedded engines (llama.cpp) ignore
     // these flags at dispatch.
     const pld_explicit_in_json: bool = root.get("enable_pld") != null;
     var enable_pld: bool = requestPld(root, lm);
@@ -320,7 +320,7 @@ pub fn handleCompletions(
         else => unreachable,
     }
 
-    // Tokenize prompt directly (no chat template). ds4-backed models
+    // Tokenize prompt directly (no chat template). Engine-backed models
     // tokenize through the engine's GGUF vocab; MLX models go through
     // the loaded BPE tokenizer. Token ids are taken as sent.
     const prompt_ids = switch (prompt) {

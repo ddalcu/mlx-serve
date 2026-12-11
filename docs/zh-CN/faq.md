@@ -10,7 +10,7 @@
 
 ## mlx-serve 能替代 LM Studio 吗？
 
-对大多数场景而言，能。mlx-serve 运行同样的 MLX 与 GGUF 模型，在同类端口上暴露 OpenAI 兼容 API，并且提供原生菜单栏应用而不是 Electron 应用。它在 API 接口面上比 LM Studio 较新的兼容端点走得更深 —— Anthropic Messages 与 OpenAI Responses 覆盖更完整，另有 WebSocket 传输与响应压缩 —— 并补上了 LM Studio 没有的东西：MCP 工具调用、带 10 个内置工具的 Agent 模式、KV cache 量化、连续批处理，以及面向 DeepSeek V4 Flash 的 [antirez/ds4](https://github.com/antirez/ds4) 引擎。
+对大多数场景而言，能。mlx-serve 运行同样的 MLX 与 GGUF 模型，在同类端口上暴露 OpenAI 兼容 API，并且提供原生菜单栏应用而不是 Electron 应用。它在 API 接口面上比 LM Studio 较新的兼容端点走得更深 —— Anthropic Messages 与 OpenAI Responses 覆盖更完整，另有 WebSocket 传输与响应压缩 —— 并补上了 LM Studio 没有的东西：MCP 工具调用、带 10 个内置工具的 Agent 模式、KV cache 量化与连续批处理。
 
 ## mlx-serve 能替代 Ollama 吗？
 
@@ -18,7 +18,7 @@
 
 ## 我能在 Mac 上不用 Python 运行 GGUF 模型吗？
 
-能。mlx-serve 把 llama.cpp 的推理库（`libllama`）嵌进同一个已签名、已公证的二进制文件里。把 `--model` 指向任意 `.gguf`，服务器会自动检测格式并路由到正确的引擎 —— 不用 `pip`，不用 venv，不用单独安装 `llama-server`。DeepSeek V4 Flash 的 GGUF 则改走专用的 [antirez/ds4](https://github.com/antirez/ds4) 引擎，同样是嵌入的。
+能。mlx-serve 把 llama.cpp 的推理库（`libllama`）嵌进同一个已签名、已公证的二进制文件里。把 `--model` 指向任意 `.gguf`，服务器会自动检测格式并路由到正确的引擎 —— 不用 `pip`，不用 venv，不用单独安装 `llama-server`。
 
 ## mlx-serve 能和 Claude Code 一起用吗？
 
@@ -34,7 +34,7 @@
 
 ## mlx-serve 能在本地运行 DeepSeek V4 Flash 吗？
 
-能，在 128 GB+ 的 Apple Silicon Mac 上。打开 MLX-Serve 模型浏览器，选 DeepSeek-V4-Flash，点下载。自 v26.7.12 起，safetensors 版本跑在我们自己的 MLX 引擎上，而不是经由 GGUF：284B 参数、13B 激活、1M 上下文，支持聊天、思考、工具调用与流式，M4 Max 上单流解码约 30 tok/s，用 DSpark（`--dspark`，检查点自带的草稿阶段）大约翻倍。`.gguf` 版本仍路由到内置的 [ds4](https://github.com/antirez/ds4) 引擎。Agent 模式与 MCP 工具在 DSV4 上同样可用。它需要检查点的 0731 发行版；更早的预览版会在加载时被拒绝。
+能，在 128 GB+ 的 Apple Silicon Mac 上。打开 MLX-Serve 模型浏览器，选 DeepSeek-V4-Flash，点下载。自 v26.7.12 起，safetensors 版本跑在我们自己的 MLX 引擎上，而不是经由 GGUF：284B 参数、13B 激活、1M 上下文，支持聊天、思考、工具调用与流式，M4 Max 上单流解码约 30 tok/s，用 DSpark（`--dspark`，检查点自带的草稿阶段）大约翻倍。Agent 模式与 MCP 工具在 DSV4 上同样可用。它需要检查点的 0731 发行版；更早的预览版会在加载时被拒绝。
 
 ## 支持哪些模型？
 

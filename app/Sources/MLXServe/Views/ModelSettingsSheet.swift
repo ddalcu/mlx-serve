@@ -44,7 +44,6 @@ enum ModelSettingsApply {
         case "": return "Automatic"
         case "mlx": return "MLX (GPU)"
         case "ane": return "Neural Engine"
-        case "ds4": return "ds4"
         case "llama": return "llama.cpp"
         default: return engine
         }
@@ -133,7 +132,7 @@ struct ModelSettingsSheet: View {
         return appState.localModels.first { $0.path == request.path }?.hasMtpHead
     }
 
-    /// ds4 and llama.cpp read only the context size from model-settings.json.
+    /// llama.cpp reads only the context size from model-settings.json.
     private var isGguf: Bool {
         request.path.hasSuffix(".gguf") || appState.localModels.first { $0.path == request.path }?.quantFile != nil
     }

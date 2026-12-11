@@ -348,7 +348,7 @@ fn handleResponsesInner(
     /// Owned by `handleResponses` so its error arm can number the terminal `error` event.
     seq_num: *u64,
 ) !void {
-    // No `lm.transformer.?` — engine-backed (GGUF/ds4) models have a null
+    // No `lm.transformer.?` — engine-backed (GGUF) models have a null
     // transformer; the only gates below use `config.has_hybrid_layers`.
     const tok = lm.tokenizer.?;
     const chat_config = lm.chat_config.?;

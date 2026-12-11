@@ -42,7 +42,7 @@ trap cleanup EXIT
 # Wait for health (model load + Metal warmup can take a few seconds).
 srv_wait_health "$BASE" 30 1 "$SERVER_PID" || kill -0 "$SERVER_PID" 2>/dev/null || { echo -e "${RED}server died${NC}"; tail -20 "$LOG"; exit 1; }
 
-# 1. Routed to the llama engine (not ds4, not MLX).
+# 1. Routed to the llama engine (not MLX).
 assert_contains "routes to embedded llama engine" "\[llama\] engine ready" "$(cat "$LOG")"
 
 # 2. /v1/models reports a ready gguf model.

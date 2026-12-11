@@ -15,12 +15,6 @@ const getEffectiveContextLength = @import("../admission/context.zig").getEffecti
 const verify_rows_max = @import("init.zig").verify_rows_max;
 
 
-/// `--prefill-chunk` for an embedded engine's u32 chunk (ds4): 0 = the engine's default.
-pub fn explicitPrefillChunkU32() u32 {
-    if (!generate_mod.prefillCli().explicit) return 0;
-    return std.math.cast(u32, generate_mod.prefillCli().override) orelse std.math.maxInt(u32);
-}
-
 /// THIS model's greedy tail: its `mtp_greedy_tail` outranks `--mtp-greedy-tail`.
 pub fn mtpGreedyTailFor(override: ?bool) bool {
     return override orelse generate_mod.mtp_greedy_tail_default;
@@ -1161,21 +1155,6 @@ test "reservedPrefillTokens: every arch reserves its prompt; only qwen4_exp pre-
     defer cache.deinit();
     cache.reserve(0);
     try t.expectEqual(@as(usize, 0), cache.reserve_tokens);
-}
-
-test "explicitPrefillChunkU32: unset is 0, a flag past u32 clamps instead of overflowing" {
-    const saved = .{ generate_mod.prefillCli().explicit, generate_mod.prefillCli().override };
-    defer {
-        generate_mod.prefillCli().explicit = saved[0];
-        generate_mod.prefillCli().override = saved[1];
-    }
-    generate_mod.prefillCli().explicit = false;
-    try std.testing.expectEqual(@as(u32, 0), explicitPrefillChunkU32());
-    generate_mod.prefillCli().explicit = true;
-    generate_mod.prefillCli().override = 256;
-    try std.testing.expectEqual(@as(u32, 256), explicitPrefillChunkU32());
-    generate_mod.prefillCli().override = 5_000_000_000;
-    try std.testing.expectEqual(std.math.maxInt(u32), explicitPrefillChunkU32());
 }
 
 test "wholePromptPlan: a whole-prompt prefill's spans are the chunk loop's ends then the prompt's end, its checkpoints the loop's" {

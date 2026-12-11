@@ -35,8 +35,6 @@ private let supportedArchitectureTagPrefixes: [String] = [
 ]
 
 /// model_type values from config.json that the Zig server can load.
-/// MLX-format DeepSeek-V4 is intentionally NOT in this set — DSV4 is served
-/// by the embedded ds4 engine, which loads the GGUF checkpoint directly.
 let supportedModelTypes: Set<String> = [
     "gemma3", "gemma3_text", "gemma4", "gemma4_text",
     "gemma4_unified", "gemma4_unified_text",
@@ -64,9 +62,8 @@ let supportedModelTypes: Set<String> = [
     "embedding_gemma2", // Google EmbeddingGemma 2 (bidirectional Gemma 4 trunk; text, image and video embeddings)
     "qwen3_asr", // Qwen3-ASR speech recognition; serves /v1/audio/transcriptions
     "qwen3_forced_aligner", // Qwen3-ForcedAligner: times those transcripts (its config's root says qwen3_asr)
-    // GGUF engines: "gguf" = any model via the embedded llama.cpp engine;
-    // "deepseek_v4" = DeepSeek-V4-Flash via the ds4 engine. Both are served, so
-    // neither should be flagged "unsupported architecture" in the model browser.
+    // "gguf" = any model via the embedded llama.cpp engine; "deepseek_v4" =
+    // DeepSeek-V4-Flash on MLX. Neither is an "unsupported architecture".
     "gguf", "deepseek_v4",
     "deepseek_v41", // DeepSeek-V4.1-Flash: MLX packs (src/plugins/deepseek_v41/deepseek_v41.zig), the EXL3 repack through the turboexl3_ds41 plugin
     "gpt_oss",
@@ -349,7 +346,7 @@ struct HFModel: Identifiable, Codable {
     /// True when this repo ships GGUF artifacts (HF tags it `gguf`). These download
     /// via the single-file GGUF path — the user picks a quant from the repo's
     /// `.gguf` list — and the server serves them through the embedded llama.cpp
-    /// engine (or ds4 for DeepSeek-V4-Flash). Distinct from MLX/safetensors repos,
+    /// engine. Distinct from MLX/safetensors repos,
     /// which download the whole weight tree.
     var isGgufRepo: Bool {
         (tags ?? []).contains { $0.lowercased() == "gguf" }

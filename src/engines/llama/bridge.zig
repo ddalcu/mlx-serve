@@ -2,11 +2,9 @@
 // `lib/llama_shim/`. The C ABI lives in `src/engines/llama/ffi.zig`; this module owns
 // lifetimes and error mapping. A `LlamaContext` is ONE llama_context holding
 // `n_seq` sequences (`LlamaSeq`), each with its own KV, decoded together by
-// `LlamaContext.step`; a sequence keeps the `sync`/`eval`/`sample` shape of
-// `src/engines/ds4/bridge.zig` so the scheduler drives either embedded engine alike.
+// `LlamaContext.step`; a sequence has a `sync`/`eval`/`sample` shape.
 //
-// Routing: `src/main.zig` sends DeepSeek-V4-Flash GGUFs to ds4 (a bespoke
-// engine for that architecture) and every other `.gguf` here.
+// Routing: every `.gguf` that `--mlx-gguf` does not claim is served here.
 
 const std = @import("std");
 const env = @import("../../env.zig");
@@ -448,7 +446,7 @@ pub const LlamaSeq = struct {
 // NextN head (e.g. unsloth/Qwen3.5-0.8B-MTP-GGUF).
 
 fn testModelPath() ?[]const u8 {
-    // libc getenv (same idiom as src/engines/mlx/generate.zig / src/engines/ds4/bridge.zig); the
+    // libc getenv (same idiom as src/engines/mlx/generate.zig); the
     // returned pointer is owned by the environment, so no free is needed.
     const raw = env.get(.LLAMA_TEST_MODEL) orelse return null;
     const slice = std.mem.sliceTo(raw, 0);

@@ -246,7 +246,7 @@ pub const LoadedModel = struct {
     /// the token-byte lock and retained until model teardown.
     reasoning_markers: std.ArrayList(*ReasoningMarker) = .empty,
 
-    /// An engine beside MLX serving this model (ds4 or llama.cpp for a GGUF, the Neural Engine for an MLX pack;
+    /// An engine beside MLX serving this model (llama.cpp for a GGUF, the Neural Engine for an MLX pack;
     /// `host/engines/`): the MLX fields stay null. A GGUF's tokenizer and template are the engine's.
     engine: ?*Served = null,
     /// Whether src/sdk/quant/gguf would claim this (unloaded) entry; answered
@@ -259,7 +259,7 @@ pub const LoadedModel = struct {
     engines: ?u8 = null,
 
     /// A media pack served through its plugin table (`media_jobs/plugin/served.zig`), whatever its modality. When
-    /// non-null the MLX/ds4/llama fields stay null; freed FIRST in deinit/unloadResident (it owns the bulk of the GPU
+    /// non-null the MLX/llama fields stay null; freed FIRST in deinit/unloadResident (it owns the bulk of the GPU
     /// memory).
     media_plugin: ?*@import("../media_jobs/plugin/engine.zig").Engine = null,
     /// Model-wide serialization gate for media generation. A gen runs to completion on the inference thread
@@ -267,7 +267,7 @@ pub const LoadedModel = struct {
     /// the in-flight state visible (set around the gen job).
     gen_busy: bool = false,
 
-    /// Requests holding one of the engine's sessions (ds4's one, a llama.cpp sequence, a Neural Engine slot), taken
+    /// Requests holding one of the engine's sessions (a llama.cpp sequence, a Neural Engine slot), taken
     /// in `Scheduler.submit`, released in `complete`, both under the scheduler's `queue_mu`. Bounded by
     /// `sessionCapacity`.
     session_claims: u32 = 0,
@@ -368,16 +368,16 @@ pub const LoadedModel = struct {
         return self.engine != null;
     }
 
-    /// Its engine renders its own chat prompt (ds4's template): a continuation has nowhere to go.
+    /// Its engine renders its own chat prompt (`Caps.owns_template`): a continuation has nowhere to go.
     pub fn engineOwnsTemplate(self: *const LoadedModel) bool {
         const e = self.engine orelse return false;
         return e.caps().owns_template;
     }
 
-    /// Served by a GGUF engine (ds4, llama.cpp): it reads its mmapped file and allocates outside MLX.
+    /// Served by a GGUF engine (llama.cpp): it reads its mmapped file and allocates outside MLX.
     pub fn servesGguf(self: *const LoadedModel) bool {
         const e = self.engine orelse return false;
-        return e.kind == .ds4 or e.kind == .llama;
+        return e.kind == .llama;
     }
 
     pub fn closeEngine(self: *LoadedModel) void {
@@ -1305,7 +1305,7 @@ pub const ModelRegistry = struct {
 
     /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
     /// as make it fit, none when it already fits or when even all of them cannot. Marks each
-    /// `.evicting` into `out`. Engines serving mmapped files (ds4, llama.cpp) are skipped: their
+    /// `.evicting` into `out`. Engines serving mmapped files (llama.cpp) are skipped: their
     /// pages already count as free. Caller holds `mutex`.
     pub fn planRamEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, room: u64, need: u64) usize {
         if (need <= room) return 0;

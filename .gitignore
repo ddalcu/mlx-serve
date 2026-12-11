@@ -20,7 +20,7 @@ zig-out/
 /lib/llama-win/
 # ...and the same path as a SYMLINK. A trailing slash matches a directory
 # but NOT a symlink, which is how an agent worktree's build-output links got
-# committed onto a branch (7f89301), replacing the lib/ds4 submodule and
+# committed onto a branch (7f89301), replacing a submodule and
 # leaving lib/mlx pointing at itself. Ignore both spellings.
 /lib/llama
 
@@ -35,8 +35,6 @@ zig-out/
 /.work-mlx-linux/
 /.work-mlx-linux-cuda/
 /.work-mlx-linux-cpu/
-# ds4 CUDA library (scripts/build-ds4-linux.sh)
-/lib/ds4-linux/
 
 # Swift / app build. No leading slash, so it also catches the stray root
 # .build/ SwiftPM drops when a swift command is run from the repo root.

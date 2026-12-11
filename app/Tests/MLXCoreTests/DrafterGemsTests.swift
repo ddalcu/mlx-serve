@@ -81,7 +81,7 @@ final class DrafterGemsTests: XCTestCase {
         XCTAssertEqual(o.drafter, "/d/glm")
         XCTAssertNil(o.mtp)
 
-        // GGUF runs on ds4 (its own MTP); other GLMs have no drafter.
+        // A GGUF runs its own MTP; other GLMs have no drafter.
         for repo in ["unsloth/GLM-5.3-Flash-GGUF", "TensorFold/GLM-5.2-MLX-4bit", "mlx-community/GLM-5.3-4bit"] {
             XCTAssertEqual(DrafterGems.gems(forRepoId: repo, packFiles: nil, localDrafter: false, mtpAvailable: false), [], repo)
         }

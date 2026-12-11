@@ -14,7 +14,7 @@ pub const kernels = gguf.kernels;
 
 /// Process-wide under `-Dunits` (sdk/util/shared.zig): one copy in the host.
 const ClaimState = struct {
-    /// Opt-in (`--mlx-gguf`); `--engine ds4|llama` keeps it off.
+    /// Opt-in (`--mlx-gguf`); `--engine llama` keeps it off.
     enabled: bool = false,
     /// Test hook: off, every tensor keeps its ggml blocks and every A_log the file's dtype, the weights the GGUF-file
     /// proofs' tapes were recorded over (`plugins/lfm2/proof.zig` `openGguf`).

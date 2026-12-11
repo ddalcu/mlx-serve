@@ -94,7 +94,7 @@ struct RecommendedStarterCard: View {
 
     private func startDownload() {
         // A GGUF pick names one quant out of a folder of them, so it takes the
-        // quant path (which also pulls the ds4 MTP draft head). No starter tier
+        // quant path. No starter tier
         // is a GGUF pick today — but the card is shared, and a card that
         // assumes safetensors would download the whole 87 GB repo the first
         // time one is.

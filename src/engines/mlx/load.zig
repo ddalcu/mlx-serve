@@ -82,7 +82,7 @@ const context_mod = @import("admission/context.zig");
 /// caller decides how to surface (startup → recordLoadError + signal
 /// started; on-demand → req.error_name + done broadcast).
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
-    // ── An engine beside MLX: a GGUF on ds4 or llama.cpp (the stub config/tok/chat_config move onto the entry),
+    // ── An engine beside MLX: a GGUF on llama.cpp (the stub config/tok/chat_config move onto the entry),
     //    or an MLX pack on the Neural Engine. `params` is `LoadParams` (startup) or `*LoadRequest` (cold load).
     const Ty = @TypeOf(params);
     const TyInfo = @typeInfo(Ty);

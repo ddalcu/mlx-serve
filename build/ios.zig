@@ -1,5 +1,5 @@
 //! iOS on-device engine: a static library (libmlxserve.a) linking the
-//! MLX-only decode path. ds4 + llama.cpp are stubbed (build_options.ios =
+//! MLX-only decode path. llama.cpp is stubbed (build_options.ios =
 //! true). Two slices: `zig build ios-lib` (device, arm64-iphoneos) and
 //! `zig build ios-lib-sim` (arm64 iphonesimulator). Driven by the iPhone
 //! app project's build scripts (../mlx-iphone/scripts/build-zig-ios.sh),
@@ -36,14 +36,12 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
     ios_options.addOption(bool, "units", false);
     // Mirror the build options the shared engine sources read (server.zig,
     // scheduler.zig). iOS is sandboxed (no curl/model-pull subprocess), so
-    // mas=true; ds4 + llama.cpp are stubbed here, so their version pins are
+    // mas=true; llama.cpp is stubbed here, so its version pin is
     // unreported. Without these the iOS lib fails to compile ("options has no
     // member named 'mas'/...").
     ios_options.addOption(bool, "mas", true);
-    ios_options.addOption(bool, "ds4_engine", false);
     ios_options.addOption(bool, "llama_engine", false);
     ios_options.addOption([]const u8, "mlx_c_version", "unknown");
-    ios_options.addOption([]const u8, "ds4_commit", "unknown");
     ios_options.addOption([]const u8, "llama_tag", "unknown");
     ios_options.addOption([]const u8, "git_sha", "");
 
