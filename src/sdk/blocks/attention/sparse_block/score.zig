@@ -5,6 +5,7 @@ const env = @import("../../../../env.zig");
 const kernelSource = @import("../../../../mlx/kernels.zig").source;
 const mlx = @import("../../../../mlx/ffi.zig");
 const device = @import("../../../../mlx/device.zig");
+const shared = @import("../../../util/shared.zig");
 const log = @import("../../../util/log.zig");
 const select = @import("select.zig");
 const QsaCfgCache = @import("../../../../mlx/kernel_cache.zig").QsaCfgCache;
@@ -53,17 +54,20 @@ pub fn qsaScoreFusedActive() bool {
     return qsaScoreFusedProbeOk();
 }
 
-var qsa_score_probe_state: std.atomic.Value(u8) = .init(0);
+/// Process-wide under `-Dunits` (sdk/util/shared.zig): armed once by `trunk_load`
+/// in `engine-modules`, read by `engine-mlx` (MTP head) and `host` (admission billing).
+pub const qsa_score_probe_shared = shared.Shared(std.atomic.Value(u8), "qsa_score_probe", .init(0), @This());
 
 fn qsaScoreFusedProbeOk() bool {
-    return qsa_score_probe_state.load(.acquire) == 2;
+    return qsa_score_probe_shared.get().load(.acquire) == 2;
 }
 
 pub fn qsaScoreFusedArm() void {
-    if (qsa_score_probe_state.load(.acquire) != 0) return;
+    const state = qsa_score_probe_shared.get();
+    if (state.load(.acquire) != 0) return;
     if (!qsaScoreFusedEnabled() or !verifyQmmNaxAvailable() or !qsaScoreTf32Enabled()) return;
     const ok = qsaScoreFusedRunProbe();
-    qsa_score_probe_state.store(if (ok) 2 else 1, .release);
+    state.store(if (ok) 2 else 1, .release);
 }
 
 pub fn qsaScoreFusedActiveFor(batch: c_int, n_idx: c_int, idx_hd: c_int) bool {
@@ -394,11 +398,11 @@ pub fn qsaScoreKernelBuilds() usize {
 }
 
 pub fn qsaScoreFusedProbeFailed() bool {
-    return qsa_score_probe_state.load(.acquire) == 1;
+    return qsa_score_probe_shared.get().load(.acquire) == 1;
 }
 
 pub fn qsaScoreFusedProbeReset() void {
-    qsa_score_probe_state.store(0, .release);
+    qsa_score_probe_shared.get().store(0, .release);
 }
 
 pub fn qsaScoreRowsPerChunk(n_idx: u64, nb: u64, rows: u64, idx_hd: u64) u64 {
