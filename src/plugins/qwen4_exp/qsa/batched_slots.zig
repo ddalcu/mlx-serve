@@ -75,6 +75,13 @@ pub fn balancedSlotChunk(remaining: usize, max_slots: usize) usize {
     return (remaining + chunks - 1) / chunks;
 }
 
+const Shared = @import("../../../sdk/util/shared.zig").Shared;
+const ProbeState = enum { unprobed, ready, failed };
+const ProbeStates = struct {
+    ring: ProbeState = .unprobed,
+    score: ProbeState = .unprobed,
+};
+pub const probe_shared = Shared(ProbeStates, "qsa_batched_slots_probe", .{}, @This());
 var ring_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var score_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var ring_logged: bool = false;
@@ -82,6 +89,106 @@ var score_logged: bool = false;
 
 const RingCfgKey = struct { k: c_int };
 var ring_cfgs = QsaCfgCache(RingCfgKey, 1){};
+
+fn ringSlotsReady(s: mlx.mlx_stream) bool {
+    const st = probe_shared.get();
+    switch (st.ring) {
+        .ready => return true,
+        .failed => return false,
+        .unprobed => {},
+    }
+    const had_err = mlx.errorPending();
+    const ok = probeRingSlots(s) catch blk: {
+        mlx.dropLatchedErrorUnless(had_err);
+        break :blk false;
+    };
+    st.ring = if (ok) .ready else .failed;
+    if (!ok) log.warn("[qsa-ring-slots] probe failed; falling back to per-slot ring append\n", .{});
+    return ok;
+}
+
+fn probeRingSlots(s: mlx.mlx_stream) !bool {
+    const kernel = try getRingSlotsKernel();
+    var k_new = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_new);
+    try mlx.check(mlx.mlx_zeros(&k_new, &[_]c_int{ 1, 1, 128 }, 3, .bfloat16, s));
+    var ring = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ring);
+    try mlx.check(mlx.mlx_zeros(&ring, &[_]c_int{ 1, QSA_RING_ROWS, 128 }, 3, .bfloat16, s));
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, QSA_RING_ROWS, 128 }, 3, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    var inputs_arr: [1 + QSA_RING_SLOTS_MAX]mlx.mlx_array = undefined;
+    inputs_arr[0] = k_new;
+    @memset(inputs_arr[1..], ring);
+    const in_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, s));
+    if (mlx.mlx_vector_array_size(out_vec) != 1) return false;
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, out_vec, 0));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return true;
+}
+
+fn scoreSlotsReady(s: mlx.mlx_stream) bool {
+    const st = probe_shared.get();
+    switch (st.score) {
+        .ready => return true,
+        .failed => return false,
+        .unprobed => {},
+    }
+    const had_err = mlx.errorPending();
+    const ok = probeScoreSlots(s) catch blk: {
+        mlx.dropLatchedErrorUnless(had_err);
+        break :blk false;
+    };
+    st.score = if (ok) .ready else .failed;
+    if (!ok) log.warn("[qsa-score-slots] probe failed; falling back to per-slot scoring\n", .{});
+    return ok;
+}
+
+fn probeScoreSlots(s: mlx.mlx_stream) !bool {
+    const kernel = try getScoreSlotsKernel();
+    var q = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q);
+    try mlx.check(mlx.mlx_zeros(&q, &[_]c_int{ 1, 4, 1, 128 }, 4, .bfloat16, s));
+    var pool = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pool);
+    try mlx.check(mlx.mlx_zeros(&pool, &[_]c_int{ 1, 8, 128 }, 3, .bfloat16, s));
+    var meta_host: [2 + QSA_SCORE_SLOTS_MAX]i32 = @splat(8);
+    meta_host[0] = 1;
+    meta_host[1] = 8;
+    const meta = mlx.mlx_array_new_data(&meta_host, &[_]c_int{@intCast(meta_host.len)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(meta);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, 1, 8 }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, QSA_SCORE_SLOTS_NSG * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, QSA_SCORE_SLOTS_NSG * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", QSA_SCORE_SLOTS_NSG));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BPS", QSA_SCORE_SLOTS_BPS));
+    var inputs_arr: [2 + QSA_SCORE_SLOTS_MAX]mlx.mlx_array = undefined;
+    inputs_arr[0] = q;
+    inputs_arr[1] = meta;
+    @memset(inputs_arr[2..], pool);
+    const in_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, s));
+    if (mlx.mlx_vector_array_size(out_vec) != 1) return false;
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, out_vec, 0));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return true;
+}
 
 fn getRingSlotsKernel() !mlx.mlx_fast_metal_kernel {
     if (ring_kernel_cached) |kk| return kk;
@@ -140,6 +247,7 @@ pub fn qsaRingAppendSlots(s: mlx.mlx_stream, k_new: mlx.mlx_array, rings: []cons
         if (rsh.len != 3 or rsh[0] != 1 or rsh[1] != QSA_RING_ROWS or rsh[2] != 128) return null;
     }
 
+    if (!ringSlotsReady(s)) return null;
     const kernel = getRingSlotsKernel() catch return null;
     const k_c: c_int = @intCast(rings.len);
     const cfg_key = RingCfgKey{ .k = k_c };
@@ -195,6 +303,7 @@ pub fn qsaScoreSlots(
         if (psh.len != 3 or psh[0] != 1 or psh[1] != nb or psh[2] != 128) return null;
     }
 
+    if (!scoreSlotsReady(s)) return null;
     const kernel = getScoreSlotsKernel() catch return null;
     const k_c: c_int = @intCast(pooled.len);
     const bptg: c_int = QSA_SCORE_SLOTS_NSG * 2 * QSA_SCORE_SLOTS_BPS;
@@ -304,7 +413,7 @@ test "qsaRingAppendSlots matches per-slot slice+concat bit-for-bit across 1..24 
     }
 }
 
-test "qsaScoreSlots + qsaSelectTopBlocks matches per-slot composed scores on heterogeneous nb" {
+test "qsaScoreSlots + qsaSelectTopBlocks matches per-slot composed scores across seeds and shapes" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
     const s = mlx.gpuStream();
@@ -312,60 +421,68 @@ test "qsaScoreSlots + qsaSelectTopBlocks matches per-slot composed scores on het
     defer qsa_batched_indexer_slots_override = prev;
     qsa_batched_indexer_slots_override = true;
 
-    var prng = std.Random.DefaultPrng.init(0x51A0_5C02);
-    const rnd = prng.random();
-    const nbs = [_]c_int{ 520, 613, 700, 577, 640 };
-    const nb_max: c_int = 700;
-    const kb: c_int = 512;
-    const k_slots = nbs.len;
-
-    const q_all = try attn256RandBf16(rnd, &[_]c_int{ @intCast(k_slots), 4, 1, 128 }, s);
-    defer _ = mlx.mlx_array_free(q_all);
-    var pooled: [k_slots]mlx.mlx_array = undefined;
-    var built: usize = 0;
-    defer for (pooled[0..built]) |p| {
-        _ = mlx.mlx_array_free(p);
+    const Case = struct { seed: u64, nbs: []const c_int, nb_max: c_int };
+    const cases = [_]Case{
+        .{ .seed = 0x51A0_5C02, .nbs = &.{ 520, 613, 700, 577, 640 }, .nb_max = 700 },
+        .{ .seed = 0xCAFE_1234, .nbs = &.{ 520, 613, 700, 577, 640 }, .nb_max = 700 },
+        .{ .seed = 0xBEEF_9999, .nbs = &.{ 2048, 2500, 3100, 4096 }, .nb_max = 4096 },
     };
-    for (nbs, 0..) |nb, j| {
-        pooled[j] = try attn256RandBf16(rnd, &[_]c_int{ 1, nb, 128 }, s);
-        built = j + 1;
-    }
-
-    const batched_scores = (try qsaScoreSlots(s, q_all, &pooled, &nbs, nb_max)) orelse return error.ScoreSlotsDeclined;
-    defer _ = mlx.mlx_array_free(batched_scores);
-
-    var bounds_host: [k_slots]i32 = undefined;
-    for (nbs, 0..) |nb, j| bounds_host[j] = nb - 1;
-    const bounds_all = mlx.mlx_array_new_data(&bounds_host, &[_]c_int{@intCast(k_slots)}, 1, .int32);
-    defer _ = mlx.mlx_array_free(bounds_all);
-    const batched_picks = (try qsaSelectTopBlocks(s, batched_scores, bounds_all, kb)) orelse return error.SelectDeclined;
-    defer _ = mlx.mlx_array_free(batched_picks);
-
+    const kb: c_int = 512;
     const strides3 = [_]c_int{ 1, 1, 1 };
     const strides4 = [_]c_int{ 1, 1, 1, 1 };
-    for (nbs, 0..) |nb, j| {
-        const j_c: c_int = @intCast(j);
-        var q_j = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_j);
-        try mlx.check(mlx.mlx_slice(&q_j, q_all, &[_]c_int{ j_c, 0, 0, 0 }, 4, &[_]c_int{ j_c + 1, 4, 1, 128 }, 4, &strides4, 4, s));
-        const k32t = try qsaScoreK32tFromPooled(s, pooled[j]);
-        defer _ = mlx.mlx_array_free(k32t);
-        const want_scores = try qsaScoreSheetComposed(s, q_j, k32t);
-        defer _ = mlx.mlx_array_free(want_scores);
 
-        var got_scores = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(got_scores);
-        try mlx.check(mlx.mlx_slice(&got_scores, batched_scores, &[_]c_int{ 0, j_c, 0 }, 3, &[_]c_int{ 1, j_c + 1, nb }, 3, &strides3, 3, s));
-        const diff = try attn256MaxDiff(got_scores, want_scores, s);
-        try t.expect(diff < 2e-4);
+    for (cases) |tc| {
+        var prng = std.Random.DefaultPrng.init(tc.seed);
+        const rnd = prng.random();
+        const k_slots = tc.nbs.len;
 
-        const b_one = mlx.mlx_array_new_data(&bounds_host[j], &[_]c_int{1}, 1, .int32);
-        defer _ = mlx.mlx_array_free(b_one);
-        const want_picks = (try qsaSelectTopBlocks(s, want_scores, b_one, kb)) orelse return error.SelectDeclined;
-        defer _ = mlx.mlx_array_free(want_picks);
-        var got_picks = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(got_picks);
-        try mlx.check(mlx.mlx_slice(&got_picks, batched_picks, &[_]c_int{ 0, j_c, 0 }, 3, &[_]c_int{ 1, j_c + 1, kb }, 3, &strides3, 3, s));
-        try t.expect(try qsaArraysAllEqual(got_picks, want_picks, s));
+        const q_all = try attn256RandBf16(rnd, &[_]c_int{ @intCast(k_slots), 4, 1, 128 }, s);
+        defer _ = mlx.mlx_array_free(q_all);
+        var pooled: [QSA_SCORE_SLOTS_MAX]mlx.mlx_array = undefined;
+        var built: usize = 0;
+        defer for (pooled[0..built]) |p| {
+            _ = mlx.mlx_array_free(p);
+        };
+        for (tc.nbs, 0..) |nb, j| {
+            pooled[j] = try attn256RandBf16(rnd, &[_]c_int{ 1, nb, 128 }, s);
+            built = j + 1;
+        }
+
+        const batched_scores = (try qsaScoreSlots(s, q_all, pooled[0..k_slots], tc.nbs, tc.nb_max)) orelse return error.ScoreSlotsDeclined;
+        defer _ = mlx.mlx_array_free(batched_scores);
+
+        var bounds_host: [QSA_SCORE_SLOTS_MAX]i32 = undefined;
+        for (tc.nbs, 0..) |nb, j| bounds_host[j] = nb - 1;
+        const bounds_all = mlx.mlx_array_new_data(&bounds_host, &[_]c_int{@intCast(k_slots)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(bounds_all);
+        const batched_picks = (try qsaSelectTopBlocks(s, batched_scores, bounds_all, kb)) orelse return error.SelectDeclined;
+        defer _ = mlx.mlx_array_free(batched_picks);
+
+        for (tc.nbs, 0..) |nb, j| {
+            const j_c: c_int = @intCast(j);
+            var q_j = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_j);
+            try mlx.check(mlx.mlx_slice(&q_j, q_all, &[_]c_int{ j_c, 0, 0, 0 }, 4, &[_]c_int{ j_c + 1, 4, 1, 128 }, 4, &strides4, 4, s));
+            const k32t = try qsaScoreK32tFromPooled(s, pooled[j]);
+            defer _ = mlx.mlx_array_free(k32t);
+            const want_scores = try qsaScoreSheetComposed(s, q_j, k32t);
+            defer _ = mlx.mlx_array_free(want_scores);
+
+            var got_scores = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_scores);
+            try mlx.check(mlx.mlx_slice(&got_scores, batched_scores, &[_]c_int{ 0, j_c, 0 }, 3, &[_]c_int{ 1, j_c + 1, nb }, 3, &strides3, 3, s));
+            // 4-step butterfly FP32 reduction order differs from sequential matmul by <= 2e-4.
+            const diff = try attn256MaxDiff(got_scores, want_scores, s);
+            try t.expect(diff < 2e-4);
+
+            const b_one = mlx.mlx_array_new_data(&bounds_host[j], &[_]c_int{1}, 1, .int32);
+            defer _ = mlx.mlx_array_free(b_one);
+            const want_picks = (try qsaSelectTopBlocks(s, want_scores, b_one, kb)) orelse return error.SelectDeclined;
+            defer _ = mlx.mlx_array_free(want_picks);
+            var got_picks = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_picks);
+            try mlx.check(mlx.mlx_slice(&got_picks, batched_picks, &[_]c_int{ 0, j_c, 0 }, 3, &[_]c_int{ 1, j_c + 1, kb }, 3, &strides3, 3, s));
+            try t.expect(try qsaArraysAllEqual(got_picks, want_picks, s));
+        }
     }
 }

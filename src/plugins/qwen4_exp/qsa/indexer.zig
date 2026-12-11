@@ -614,11 +614,13 @@ fn qsaMaskBatchedFast(
                     var row = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(row);
                     try mlx.check(mlx.mlx_slice(&row, packed_rings, &[_]c_int{ b_c, 0, 0 }, 3, &[_]c_int{ b_c + 1, QSA_RING_ROWS, idx_hd }, 3, &strides3, 3, self.s));
+                    var key_buf = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(key_buf);
+                    try mlx.check(mlx.mlx_array_set(&key_buf, row));
                     if (e.aux_state.ctx != null) _ = mlx.mlx_array_free(e.aux_state);
                     if (e.qsa_key_buf.ctx != null) _ = mlx.mlx_array_free(e.qsa_key_buf);
                     e.aux_state = row;
-                    e.qsa_key_buf = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_array_set(&e.qsa_key_buf, row));
+                    e.qsa_key_buf = key_buf;
                     e.qsa_key_rows = QSA_RING_ROWS;
                     e.qsa_hist_rows = offsets[slot_i] + 1;
                 }
@@ -721,16 +723,19 @@ fn qsaMaskBatchedFast(
                         const sc = slots[slot_i];
                         const b_c: c_int = @intCast(bb);
                         var pick_i = mlx.mlx_array_new();
-                        errdefer _ = mlx.mlx_array_free(pick_i);
+                        var pick_i_owned = true;
+                        defer if (pick_i_owned) {
+                            _ = mlx.mlx_array_free(pick_i);
+                        };
                         try mlx.check(mlx.mlx_slice(&pick_i, picks, &[_]c_int{ 0, b_c, 0 }, 3, &[_]c_int{ 1, b_c + 1, block_topk }, 3, &strides3, 3, self.s));
                         if (qsaWantsBlocks(1, kv_lens[slot_i], 1, sc.cache.config.scheme == .affine) or
                             qsaDecodeRowUsesBlocks(false, self.qwen4 != null, 1, 1, sc.head_place != null, sc.cache.config.isQuant()))
                         {
                             if (sc.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.qsa_blocks);
                             sc.qsa_blocks = pick_i;
+                            pick_i_owned = false;
                             any_blocks.* = true;
                         } else {
-                            defer _ = mlx.mlx_array_free(pick_i);
                             if (try qsa_row_mask.rowMask(self.s, pick_i, kv_lens[slot_i], ratio)) |m| {
                                 masks[slot_i] = m;
                             } else {
@@ -1396,6 +1401,155 @@ test "qsa visibility skip: bit-identical selection where it is an identity, and 
     const f = try t.qsaChunkSelect(scores, canonical, row0_all, rows, nb, ratio, nb, nb, false);
     defer _ = mlx.mlx_array_free(f);
     try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(e, f, s));
+}
+
+test "qsaMaskBatched: batched-slots fast path matches per-slot loop on masks, qsa_blocks, aux_state, qsa_hist_rows and qsa_pooled" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const KVCache = @import("../../../engines/mlx/kv/cache.zig").KVCache;
+    const transformer = @import("../../../engines/mlx/transformer.zig");
+    const attn256RandBf16 = @import("../../../sdk/blocks/attention/attn256.zig").attn256RandBf16;
+    const s = mlx.gpuStream();
+    const alloc = testing.allocator;
+
+    const prev_slots = batched_slots.qsa_batched_indexer_slots_override;
+    const prev_gather = transformer.qsa_batched_gather_override;
+    defer {
+        batched_slots.qsa_batched_indexer_slots_override = prev_slots;
+        transformer.qsa_batched_gather_override = prev_gather;
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x1681_610E);
+    const rnd = prng.random();
+    const n_idx: c_int = 4;
+    const idx_hd: c_int = 128;
+    const ratio: c_int = 4;
+    const budget: c_int = 2048;
+
+    const q_norm = try attn256RandBf16(rnd, &[_]c_int{idx_hd}, s);
+    defer _ = mlx.mlx_array_free(q_norm);
+    const k_norm = try attn256RandBf16(rnd, &[_]c_int{idx_hd}, s);
+    defer _ = mlx.mlx_array_free(k_norm);
+    const qk = try attn256RandBf16(rnd, &[_]c_int{ 3, 1, (n_idx + 1) * idx_hd }, s);
+    defer _ = mlx.mlx_array_free(qk);
+
+    var fa: FullAttnWeights = std.mem.zeroes(FullAttnWeights);
+    fa.idx_q_norm = q_norm;
+    fa.idx_k_norm = k_norm;
+
+    // 3 slots: slot 0 hits a block boundary (2055+1=2056 -> nb 513->514), slot 1 is sparse mid-block
+    // (2200+1=2201 -> nb 550), slot 2 is short non-sparse (60+1=61). All carry full 32-row rings.
+    const slot_offsets = [_]usize{ 2055, 2200, 60 };
+    const slot_nbs = [_]c_int{ 513, 550, 15 };
+    var init_rings: [3]mlx.mlx_array = undefined;
+    var init_pools: [3]mlx.mlx_array = undefined;
+    for (0..3) |i| {
+        init_rings[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, QSA_RING_ROWS, idx_hd }, s);
+        init_pools[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, slot_nbs[i], idx_hd }, s);
+    }
+    defer for (0..3) |i| {
+        _ = mlx.mlx_array_free(init_rings[i]);
+        _ = mlx.mlx_array_free(init_pools[i]);
+    };
+
+    const Run = struct {
+        entries: [3]SSMCacheEntry,
+        caches: [3]KVCache,
+        offs: [3]usize,
+        ctxs: [3]ForwardCtx,
+        mask: mlx.mlx_array,
+
+        fn deinit(self: *@This()) void {
+            if (self.mask.ctx != null) _ = mlx.mlx_array_free(self.mask);
+            for (&self.ctxs) |*c| {
+                if (c.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(c.qsa_blocks);
+                if (c.qsa_mask.ctx != null) _ = mlx.mlx_array_free(c.qsa_mask);
+            }
+            for (&self.entries) |*e| {
+                if (e.aux_state.ctx != null) _ = mlx.mlx_array_free(e.aux_state);
+                if (e.qsa_key_buf.ctx != null) _ = mlx.mlx_array_free(e.qsa_key_buf);
+                if (e.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(e.qsa_pooled);
+                if (e.qsa_pooled_buf.ctx != null) _ = mlx.mlx_array_free(e.qsa_pooled_buf);
+                if (e.qsa_score_bank.ctx != null) _ = mlx.mlx_array_free(e.qsa_score_bank);
+                if (e.qsa_score_buf.ctx != null) _ = mlx.mlx_array_free(e.qsa_score_buf);
+            }
+            for (&self.caches) |*kv| kv.deinit();
+        }
+    };
+
+    for ([_]bool{ true, false }) |batched_gather_on| {
+        transformer.qsa_batched_gather_override = batched_gather_on;
+        var runs: [2]Run = undefined;
+        for ([_]bool{ false, true }, 0..) |fast_on, ri| {
+            batched_slots.qsa_batched_indexer_slots_override = fast_on;
+            var t: Trunk = std.mem.zeroes(Trunk);
+            t.s = s;
+            t.allocator = alloc;
+            t.config.head_dim = 256;
+            t.config.partial_rotary_factor = 0.25;
+            t.config.rope_theta = 1_000_000.0;
+            t.config.rms_norm_eps = 1e-6;
+            t.config.indexer_n_heads = n_idx;
+            t.config.indexer_head_dim = idx_hd;
+            t.config.indexer_compress_ratio = ratio;
+            t.config.indexer_budget = budget;
+            var dummy_qwen4: @import("../qwen4_exp.zig").Qwen4State = std.mem.zeroes(@import("../qwen4_exp.zig").Qwen4State);
+            t.qwen4 = &dummy_qwen4;
+            defer t.qsa_consts.deinit();
+            defer t.qsa_pooled_rope.deinit();
+
+            var r: Run = undefined;
+            r.mask = .{ .ctx = null };
+            var slot_ptrs: [3]*ForwardCtx = undefined;
+            for (0..3) |i| {
+                r.caches[i] = try KVCache.init(alloc, 1);
+                r.offs[i] = slot_offsets[i];
+                r.entries[i] = .{};
+                r.entries[i].aux_state = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&r.entries[i].aux_state, init_rings[i]));
+                r.entries[i].qsa_key_buf = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&r.entries[i].qsa_key_buf, init_rings[i]));
+                r.entries[i].qsa_key_rows = QSA_RING_ROWS;
+                r.entries[i].qsa_hist_rows = @intCast(slot_offsets[i]);
+                r.entries[i].qsa_pooled = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&r.entries[i].qsa_pooled, init_pools[i]));
+                r.entries[i].qsa_pooled_buf = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&r.entries[i].qsa_pooled_buf, init_pools[i]));
+                r.entries[i].qsa_pooled_rows = slot_nbs[i];
+                r.entries[i].qsa_ratio = ratio;
+                r.ctxs[i] = .{
+                    .cache = &r.caches[i],
+                    .moe_seq_offset = &r.offs[i],
+                    .ssm_entries = null,
+                    .capture_hidden = null,
+                    .vision_embeddings = null,
+                    .qsa_entry = &r.entries[i],
+                };
+                slot_ptrs[i] = &r.ctxs[i];
+            }
+            r.mask = try t.qsaMaskBatched(&slot_ptrs, qk, &fa, 0);
+            runs[ri] = r;
+        }
+        defer runs[0].deinit();
+        defer runs[1].deinit();
+
+        try testing.expectEqual(runs[0].mask.ctx == null, runs[1].mask.ctx == null);
+        if (runs[0].mask.ctx != null) {
+            try testing.expect(try qsaArraysAllEqual(runs[0].mask, runs[1].mask, s));
+        }
+        for (0..3) |i| {
+            try testing.expectEqual(runs[0].entries[i].qsa_hist_rows, runs[1].entries[i].qsa_hist_rows);
+            try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(runs[0].entries[i].aux_state, runs[1].entries[i].aux_state, s));
+            try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(runs[0].entries[i].qsa_pooled, runs[1].entries[i].qsa_pooled, s));
+            try testing.expectEqual(runs[0].ctxs[i].qsa_blocks.ctx == null, runs[1].ctxs[i].qsa_blocks.ctx == null);
+            if (runs[0].ctxs[i].qsa_blocks.ctx != null) {
+                try testing.expect(try qsaArraysAllEqual(runs[0].ctxs[i].qsa_blocks, runs[1].ctxs[i].qsa_blocks, s));
+            }
+            try testing.expectEqual(runs[0].ctxs[i].qsa_mask.ctx == null, runs[1].ctxs[i].qsa_mask.ctx == null);
+            if (runs[0].ctxs[i].qsa_mask.ctx != null) {
+                try testing.expect(try qsaArraysAllEqual(runs[0].ctxs[i].qsa_mask, runs[1].ctxs[i].qsa_mask, s));
+            }
+        }
+    }
 }
 
 test {

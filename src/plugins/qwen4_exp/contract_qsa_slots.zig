@@ -322,6 +322,7 @@ pub fn register(set: *kc.Set) !void {
             .{ .rows = 2, .n = 2048, .k = D },
             .{ .rows = 8, .n = 4096, .k = D },
             .{ .rows = 12, .n = 8192, .k = D },
+            .{ .rows = 4, .n = 28672, .k = D },
         },
     }, null);
 }
