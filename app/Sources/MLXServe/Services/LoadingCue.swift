@@ -26,10 +26,17 @@ final class SystemLoadingCue: LoadingCue {
     private var buffer: AVAudioPCMBuffer?
     private var timer: Timer?
     private var running = false
+    private let defaults: UserDefaults
+
+    /// Injectable so tests run hermetic instead of flipping the process-wide
+    /// `UserDefaults.standard` under concurrent suites.
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
 
     /// Settings ▸ Voice ▸ "Thinking sound". Read per call so the toggle works
     /// mid-generation; an unset key means audible (the shipped default).
-    var muted: Bool { UserDefaults.standard.bool(forKey: InterfacePrefKey.muteThinkingCue) }
+    var muted: Bool { defaults.bool(forKey: InterfacePrefKey.muteThinkingCue) }
 
     func start() {
         guard !running, !muted else { return }

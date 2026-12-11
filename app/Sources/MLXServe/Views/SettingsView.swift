@@ -3257,8 +3257,8 @@ private struct WakePhraseSectionContent: View {
 
 /// Voice mode's "thinking" blip (`SystemLoadingCue`): a soft repeating beep
 /// while the model thinks, off when this row's switch is off. App-side like
-/// the wake phrase — `UserDefaults`, read per call, so the toggle works
-/// mid-generation and never asks for a restart.
+/// the wake phrase, so it never asks for a restart. (The read-per-call
+/// mechanics live on `SystemLoadingCue.muted`.)
 private struct ThinkingCueSectionContent: View {
     /// Stored inverted (mute=on means silent) so an unset key keeps the
     /// shipped default: audible.

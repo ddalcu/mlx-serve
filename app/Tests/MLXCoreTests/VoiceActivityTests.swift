@@ -99,11 +99,15 @@ final class VoiceActivityTests: XCTestCase {
     }
 
     /// Settings ▸ Voice ▸ "Thinking sound" off → `start()` is a full no-op:
-    /// no engine, no CoreAudio bring-up, no sound.
+    /// no engine, no CoreAudio bring-up, no sound. Runs on an injected
+    /// isolated defaults suite so the test never flips the process-wide
+    /// `UserDefaults.standard` for concurrent suites.
     func testLoadingCueMutedStartBuildsNoEngine() {
-        UserDefaults.standard.set(true, forKey: InterfacePrefKey.muteThinkingCue)
-        defer { UserDefaults.standard.removeObject(forKey: InterfacePrefKey.muteThinkingCue) }
-        let cue = SystemLoadingCue()
+        let suite = "testLoadingCueMutedStartBuildsNoEngine"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: InterfacePrefKey.muteThinkingCue)
+        let cue = SystemLoadingCue(defaults: defaults)
         cue.start()
         XCTAssertNil(cue.engine, "a muted cue must not build the audio stack at all")
     }
