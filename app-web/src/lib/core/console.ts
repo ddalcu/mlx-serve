@@ -272,6 +272,16 @@ const apiReference = [
     description: N("llama.cpp-style server props (chat template, memory)"),
   },
   {
+    method: "GET",
+    path: "/v1/glp",
+    description: N("Loaded GLP steering vectors"),
+  },
+  {
+    method: "POST",
+    path: "/v1/glp",
+    description: N("Load a GLP steering vector by absolute path"),
+  },
+  {
     method: "POST",
     path: "/v1/cache/export",
     description: N("Export a prefix-cache snapshot to a peer (opt-in)"),

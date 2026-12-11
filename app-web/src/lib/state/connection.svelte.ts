@@ -1,4 +1,5 @@
 import { record, type ClientOptions } from "../core/client";
+import { parsePropsGlp, type GlpDefault } from "../core/glp";
 import type { Model } from "../core/models";
 import { ServerStore, type Server, type StorageAdapter } from "../core/servers";
 import { t } from "../i18n/i18n";
@@ -19,6 +20,7 @@ export class Connection {
   models = $state<Model[]>([]);
   serverVersion = $state("");
   residentBytes = $state<number | null>(null);
+  glpDefault = $state<GlpDefault | null>(null);
   status = $state<Status>("idle");
   failure = $state("");
   selectedModel = $state("");
@@ -71,6 +73,7 @@ export class Connection {
     this.infoPending = undefined;
     this.serverVersion = "";
     this.residentBytes = null;
+    this.glpDefault = null;
     this.activeId = id;
     this.models = [];
     this.selectedModel = "";
@@ -110,7 +113,9 @@ export class Connection {
     const [props, version] = await Promise.allSettled([client.json("/props", options), client.json("/api/version", options)]);
     if (this.infoPending !== controller || controller.signal.aborted) return;
     this.infoPending = undefined;
-    const bytes = props.status === "fulfilled" ? record(record(props.value).memory).active_bytes : null;
+    const info = props.status === "fulfilled" ? record(props.value) : {};
+    const bytes = record(info.memory).active_bytes;
+    this.glpDefault = parsePropsGlp(info.glp);
     this.residentBytes = typeof bytes === "number" && Number.isFinite(bytes) && bytes >= 0 ? bytes : null;
     const v = version.status === "fulfilled" ? record(version.value).version : undefined;
     this.serverVersion = typeof v === "string" ? v.slice(0, 100) : "";

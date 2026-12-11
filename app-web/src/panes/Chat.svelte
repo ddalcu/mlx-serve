@@ -7,6 +7,7 @@
   import { canThink } from "../lib/state/chat-state.svelte";
   import { launchAgents } from "../lib/core/console";
   import ContextDialog from "./chat/ContextDialog.svelte";
+  import GlpControl from "./chat/GlpControl.svelte";
   import LaunchDialog from "./chat/LaunchDialog.svelte";
   import ModelPalette from "./chat/ModelPalette.svelte";
   import SettingsDialog from "./chat/SettingsDialog.svelte";
@@ -235,6 +236,7 @@
             <button onclick={() => app.go("models")}>{t("Manage Models…")}</button>
           </div>
         </details>
+        <GlpControl />
         <button class="context-button" id="chat-context" aria-label={t("Context window")} title={t("Context window")} hidden={!model?.contextLength} onclick={() => (dialog = "context")}
           >{typeof used === "number" && model?.contextLength ? ((used / model.contextLength) * 100).toFixed(1) + "%" : ""}</button
         >

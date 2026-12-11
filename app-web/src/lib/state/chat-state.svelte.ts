@@ -9,7 +9,9 @@ import type { LoopOptions } from "../core/tool-loop";
 import type { Client } from "../core/client";
 import type { ChatMessage } from "../core/chat";
 import type { Model } from "../core/models";
-export type ChatSettings = { system: string; temperature: number | null; maxTokens: number | null; thinking: boolean; mtp: boolean | null; toolsEnabled?: boolean; };
+import { glpField, normalizeGlp } from "../core/glp";
+import type { GlpChoice } from "../core/glp";
+export type ChatSettings = { system: string; temperature: number | null; maxTokens: number | null; thinking: boolean; mtp: boolean | null; toolsEnabled?: boolean; glp?: GlpChoice; };
 export type Message = { id: string; role: 'user' | 'assistant'; text: string; images?: string[]; imagePurpose?: 'edit'; thinking?: string; thinkingSeconds?: number; createdAt: number; status?: string; tokensPerSecond?: number | null; usage?: Record<string, unknown>; error?: string; toolRounds?: ToolRound[]; };
 export type Session = { version: 1; id: string; title: string; server: string; model: string; createdAt: number; updatedAt: number; settings: ChatSettings; messages: Message[]; draft: string; };
 function newSession(server: string, model: string = ""): Session {
@@ -27,6 +29,7 @@ function newSession(server: string, model: string = ""): Session {
       maxTokens: null,
       thinking: false,
       mtp: null,
+      glp: "auto",
     },
     messages: [],
     draft: "",
@@ -143,6 +146,7 @@ function requestFor(session: Session, model: Model): ChatRequest {
     ...(s.maxTokens !== null ? { max_tokens: s.maxTokens } : {}),
     ...(canThink(model) ? { enable_thinking: s.thinking } : {}),
     ...(canMTP(model) && s.mtp !== null ? { enable_mtp: s.mtp } : {}),
+    ...glpField(s.glp),
   };
 }
 class SessionStore {
@@ -216,6 +220,7 @@ class SessionStore {
           )
         )
           continue;
+        s.settings.glp = normalizeGlp(s.settings.glp);
         for (const m of s.messages) {
           if (m.toolRounds) m.toolRounds = cleanToolRounds(m.toolRounds);
           if (m.status === "streaming") m.status = "stopped";

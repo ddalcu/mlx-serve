@@ -43,7 +43,7 @@ export function mockApi(models: object[] = [chatModel, otherModel]) {
   /** A scripted failure for the next media request (any media route), else it succeeds. */
   const failures: { status: number; error: string }[] = [];
   /** What GET /metrics.json answers: a feed, or null for a server started without --metrics. */
-  const state: { metrics: Metrics | null } = { metrics: null };
+  const state: { metrics: Metrics | null; props: Record<string, unknown>; glp: object[]; glpError: string | null } = { metrics: null, props: {}, glp: [], glpError: null };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const sse = (frames: object[]) => {
     const encoder = new TextEncoder();
@@ -62,7 +62,16 @@ export function mockApi(models: object[] = [chatModel, otherModel]) {
     requests.push({ path, method: init.method ?? "GET", body });
     if (path === "/health") return json({ status: "ok" });
     if (path === "/api/version") return json({ version: "9.9.9" });
-    if (path === "/props") return json({ memory: { active_bytes: 2 * 1024 ** 3 } });
+    if (path === "/props") return json({ memory: { active_bytes: 2 * 1024 ** 3 }, ...state.props });
+    if (path === "/v1/glp") {
+      if (init.method === "POST") {
+        if (state.glpError) return json({ error: { message: state.glpError } }, 400);
+        const row = { id: (0xabc000 + state.glp.length).toString(16).padStart(16, "0"), name: String(body?.path ?? "vector").split("/").at(-1), layers: 2, first_layer: 0, last_layer: 1, width: 8, alpha_default: 1, base_model: "m/chat", hook: "resid", launch: false };
+        state.glp.push(row);
+        return json(row);
+      }
+      return json({ data: state.glp });
+    }
     if (path === "/v1/models") return json({ data: models });
     if (path === "/metrics.json") return state.metrics ? json(state.metrics) : json({ error: { message: "metrics disabled" } }, 503);
     if (path === "/v1/images/generations" || path.startsWith("/v1/audio/")) {
