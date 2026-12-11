@@ -764,9 +764,17 @@ pub const NgramTable = struct {
         if (self.fmt == .trellis) return trellisRow(words, self.bits, out[0..self.dim]);
         // The type and the row length were proven by a row at open.
         if (self.fmt == .ggml) return gguf.quants.dequantize(self.ggml, words, out[0..self.dim]) catch unreachable;
-        const mask: u32 = (@as(u32, 1) << @intCast(self.bits)) - 1;
         // An embedded pack's global weight scale; 1.0 leaves every other table exact.
         const ws: f32 = if (self.embedded) |source| source.scale else 1.0;
+        // Eight codes occupy a whole number of bytes for every affine width.
+        if (self.group_size % 8 == 0) {
+            const complete = switch (self.bits) {
+                inline 2, 3, 4, 5, 6, 8 => |bits| dequantAffineGroups(bits, self.group_size, words, scales, biases, ws, out),
+                else => false,
+            };
+            if (complete) return;
+        }
+        const mask: u32 = (@as(u32, 1) << @intCast(self.bits)) - 1;
         var i: u32 = 0;
         while (i < self.dim) : (i += 1) {
             const off = i * self.bits;
@@ -832,6 +840,41 @@ pub const NgramTable = struct {
         return crt.pread(self.fd, dst.ptr, dst.len, @intCast(off)) == @as(isize, @intCast(dst.len));
     }
 };
+
+/// False leaves a partial row for the caller to overwrite with the scalar decoder.
+fn dequantAffineGroups(comptime bits: u32, group_size: usize, words: []const u8, scales: []const u8, biases: []const u8, weight_scale: f32, out: []f32) bool {
+    const U32x4 = @Vector(4, u32);
+    const F32x4 = @Vector(4, f32);
+    const shifts: @Vector(4, u5) = .{ 0, bits, bits * 2, bits * 3 };
+    const mask: U32x4 = @splat((1 << bits) - 1);
+    const ws: F32x4 = @splat(weight_scale);
+    const Packed = @Int(.unsigned, bits * 8);
+    const blocks = group_size / 8;
+    const group_bytes = blocks * bits;
+    // A pack may pad its scale columns: only the groups `out` covers belong to this row.
+    if (out.len % group_size != 0) return false;
+    const groups = out.len / group_size;
+    if (scales.len / 2 != groups or biases.len / 2 != groups or words.len < groups * group_bytes) return false;
+    for (0..groups) |group| {
+        const scale = bf16ToF32(std.mem.readInt(u16, scales[group * 2 ..][0..2], .little));
+        const bias = bf16ToF32(std.mem.readInt(u16, biases[group * 2 ..][0..2], .little));
+        // The scalar and vector instructions can select different NaN payloads.
+        if (!std.math.isFinite(scale) or !std.math.isFinite(bias)) return false;
+        const sc: F32x4 = @splat(scale);
+        const bi: F32x4 = @splat(bias);
+        const input = words[group * group_bytes ..][0..group_bytes];
+        const dst = out[group * group_size ..][0..group_size];
+        for (0..blocks) |block| {
+            const packed_word: u64 = std.mem.readInt(Packed, input[block * bits ..][0..bits], .little);
+            inline for (0..2) |half| {
+                const word: U32x4 = @splat(@as(u32, @truncate(packed_word >> (half * bits * 4))));
+                const codes: F32x4 = @floatFromInt((word >> shifts) & mask);
+                dst[block * 8 + half * 4 ..][0..4].* = (codes * sc + bi) * ws;
+            }
+        }
+    }
+    return true;
+}
 
 /// The widest trellis ring a table may have: `trellisRow`'s stack buffer.
 const max_trellis_dim = 1024;
@@ -1239,6 +1282,65 @@ test "ngram table row dequant reads the dense mx.quantize packing at every width
         var out: [32]f32 = undefined;
         t.row(0, &out);
         for (out, 0..) |v, k| try testing.expectEqual(@as(f32, @floatFromInt(k % 4)), v);
+    }
+}
+
+test "ngram affine CPU gather preserves the bits across quantization groups" {
+    for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |bits| {
+        for ([_]u32{ 12, 32, 64, 128 }) |group_size| {
+            const dim = group_size * 8;
+            const weight_bytes = dim * bits / 8;
+            var map: [1024 + 32]u8 align(std.heap.page_size_min) = @splat(0);
+            const scales = [8]u16{ 0x3e91, 0xbe5b, 0x0001, 0x8000, 0x7f7f, 0x3f80, 0x0080, 0x0000 };
+            const biases = [8]u16{ 0xbdb1, 0x3eab, 0x8001, 0x8000, 0x3e10, 0x8000, 0x3f00, 0x8000 };
+            for (scales, biases, 0..) |sc, bi, group| {
+                std.mem.writeInt(u16, map[weight_bytes + group * 2 ..][0..2], sc, .little);
+                std.mem.writeInt(u16, map[weight_bytes + 16 + group * 2 ..][0..2], bi, .little);
+            }
+            const table: NgramTable = .{
+                .map = map[0 .. weight_bytes + 32],
+                .rows = 1,
+                .dim = dim,
+                .bits = bits,
+                .group_size = group_size,
+                .w_off = 0,
+                .s_off = weight_bytes,
+                .b_off = weight_bytes + 16,
+                .wcols = weight_bytes / 4,
+                .scols = 8,
+            };
+            var expected: [1024]f32 = undefined;
+            for (expected[0..dim], 0..) |*value, i| {
+                const q = (i * 37 + i / 8 * 11) & ((@as(usize, 1) << @intCast(bits)) - 1);
+                for (0..bits) |bit| {
+                    const offset = i * bits + bit;
+                    map[offset / 8] |= @as(u8, @intCast((q >> @intCast(bit)) & 1)) << @intCast(offset % 8);
+                }
+                const group = i / group_size;
+                value.* = @as(f32, @floatFromInt(q)) * bf16ToF32(scales[group]) + bf16ToF32(biases[group]);
+            }
+            var actual: [1024]f32 = undefined;
+            table.gather(&.{0}, actual[0..dim], 0);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[0..dim]), std.mem.sliceAsBytes(actual[0..dim]));
+        }
+    }
+}
+
+test "ngram affine SIMD refuses scale columns that do not match the row width" {
+    const words: [64]u8 = @splat(0);
+    const scales: [16]u8 = @splat(0);
+    const biases: [16]u8 = @splat(0);
+    var out: [32]f32 = undefined;
+    // 32 values at 4 bits is one group; the metadata here carries two.
+    try testing.expect(!dequantAffineGroups(4, 32, &words, &scales, &biases, 1.0, &out));
+}
+
+test "ngram affine SIMD defers nonfinite metadata to scalar dequantization" {
+    const words: [16]u8 = @splat(0);
+    const bias = [2]u8{ 0xe2, 0x7f };
+    var out: [32]f32 = undefined;
+    for ([_][2]u8{ .{ 0xc1, 0x7f }, .{ 0, 0x7f }, .{ 0x80, 0x3f } }) |scale| {
+        try testing.expect(!dequantAffineGroups(4, 32, &words, &scale, &bias, 1.0, &out));
     }
 }
 
