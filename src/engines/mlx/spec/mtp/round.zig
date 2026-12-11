@@ -1396,7 +1396,6 @@ test "selected depth bypasses legacy planning and keeps acceptance private" {
     try testing.expect(!gen.mtp_hidden_stale);
     // The model's calibration pools the round.
     try testing.expectEqual(@as(u16, 1), xfm.mtp_group_calibration.history.trials[0]);
-    try testing.expectEqual(@as(u8, 1), xfm.mtp_group_calibration.probes);
     gen.mtp_planner_recovering = true;
     gen.completion_tokens = 12;
     gen.mtpPlannerObserve(2, 2);

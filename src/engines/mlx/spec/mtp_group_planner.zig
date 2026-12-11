@@ -51,14 +51,12 @@ pub const PRIOR_TRIALS: u16 = 8;
 /// instead of probing alone, which a short request never finishes.
 pub const Calibration = struct {
     history: History = .{},
-    probes: u8 = 0,
     probes_by_size: [MAX_ROWS + 1]u8 = @splat(0),
 
-    pub const Seed = struct { history: History, probes: u8 };
+    pub const Seed = struct { history: History };
 
-    pub fn observe(self: *Calibration, drafted: u32, retained: u32, probes: u8) void {
+    pub fn observe(self: *Calibration, drafted: u32, retained: u32) void {
         self.history.observe(drafted, retained);
-        self.probes = @max(self.probes, probes);
     }
 
     pub fn probesFor(self: Calibration, group_size: usize) u8 {
@@ -80,8 +78,7 @@ pub const Calibration = struct {
             history.trials[j] = weight;
             history.accepted[j] = @intCast((@as(u32, accepted) * weight + trials / 2) / trials);
         }
-        // The wide probe is for a request whose narrow widths lost; a seeded one at a new group size is only unpriced.
-        return .{ .history = history, .probes = if (self.probes >= PROBES_NARROW) PROBES_DONE else self.probes };
+        return .{ .history = history };
     }
 };
 
@@ -365,11 +362,12 @@ test "declines unmeasured rounds and row counts above eight" {
 
 test "a new request starts from the model's calibration, weighted as a prior" {
     var model: Calibration = .{};
-    model.observe(4, 3, 5);
-    try testing.expectEqual(@as(u8, 5), model.seed().probes);
-    for (0..200) |_| model.observe(4, 3, 12);
+    model.observe(4, 3);
+    for (0..5) |_| model.recordProbeFor(2);
+    try testing.expectEqual(@as(u8, 5), model.probesFor(2));
+    try testing.expectEqual(@as(u8, 0), model.probesFor(4));
+    for (0..200) |_| model.observe(4, 3);
     const seeded = model.seed();
-    try testing.expectEqual(PROBES_DONE, seeded.probes);
     for (0..3) |j| try testing.expectEqual(PRIOR_TRIALS, seeded.history.trials[j]);
     try testing.expectEqual(@as(u16, 0), seeded.history.accepted[3]);
     try testing.expect(seeded.history.trials[3] > 0);
@@ -380,7 +378,7 @@ test "a new request starts from the model's calibration, weighted as a prior" {
     try testing.expect(own.expected(3) < 2.5);
     // An empty model seeds an empty request.
     const empty = (Calibration{}).seed();
-    try testing.expectEqual(@as(u8, 0), empty.probes);
+    try testing.expectEqual(@as(u8, 0), (Calibration{}).probesFor(2));
     try testing.expectEqual(@as(u16, 0), empty.history.trials[0]);
 }
 

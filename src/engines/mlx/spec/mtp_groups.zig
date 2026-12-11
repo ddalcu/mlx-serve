@@ -328,11 +328,9 @@ fn planProbe(
 
 /// The planner takes a request over once, starting it from the model's pooled acceptance history.
 /// Calibration probe counts are tracked per group size on `xfm.mtp_group_calibration.probes_by_size`.
-fn plannerOwn(xfm: *Transformer, gen: *Generator, group_size: usize) void {
+fn plannerOwn(xfm: *Transformer, gen: *Generator) void {
     if (!gen.mtp_planner_owned) {
-        const seed = xfm.mtp_group_calibration.seed();
-        gen.mtp_planner_history = seed.history;
-        gen.mtp_planner_probes = xfm.mtp_group_calibration.probesFor(group_size);
+        gen.mtp_planner_history = xfm.mtp_group_calibration.seed().history;
     }
     gen.mtp_planner_owned = true;
 }
@@ -377,7 +375,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         for (active, rows[0..active.len]) |slot, row| {
             const gen = &slot.legacy_gen.?;
             if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
-            if (row.cap > 0) plannerOwn(xfm, gen, active.len);
+            if (row.cap > 0) plannerOwn(xfm, gen);
             slot.planner_plain_transition = true;
             slot.mtp_plain_tick = row.cap > 0;
         }
@@ -404,7 +402,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     }
     var prices = PlannerPrices.init(active);
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
-        plannerOwn(xfm, &slot.legacy_gen.?, active.len);
+        plannerOwn(xfm, &slot.legacy_gen.?);
     };
     var decision = Planner.choose(rows[0..active.len], &prices);
     var probe = false;
