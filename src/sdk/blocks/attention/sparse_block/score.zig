@@ -914,6 +914,31 @@ test "qsa score narrow: pure-SIMD butterfly matches qsaScoreFused within 1e-3 ac
     const q5 = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, 5, 128 }, s);
     defer _ = mlx.mlx_array_free(q5);
     try testing.expect((try qsaScoreNarrow(s, q5, pooled)) == null);
+
+    // Top-512 selection parity at the engage threshold (nb = 16384) across S = 1..4 on NAX.
+    if (qsaScoreFusedActive()) {
+        const nb_long: c_int = QSA_SCORE_NARROW_NAX_MIN_NB;
+        const p_long = try attn256RandBf16(rnd, &[_]c_int{ 1, nb_long, 128 }, s);
+        defer _ = mlx.mlx_array_free(p_long);
+        try mlx.check(mlx.mlx_array_eval(p_long));
+        for ([_]c_int{ 1, 2, 3, 4 }) |rows| {
+            const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, rows, 128 }, s);
+            defer _ = mlx.mlx_array_free(q);
+            const narrow = (try qsaScoreNarrow(s, q, p_long)) orelse return error.ScoreKernelDeclined;
+            defer _ = mlx.mlx_array_free(narrow);
+            const fused = (try qsaScoreFused(s, q, p_long)) orelse return error.ScoreKernelDeclined;
+            defer _ = mlx.mlx_array_free(fused);
+            var b_host: [4]i32 = undefined;
+            for (0..@intCast(rows)) |r| b_host[r] = nb_long;
+            const b_arr = mlx.mlx_array_new_data(&b_host, &[_]c_int{rows}, 1, .int32);
+            defer _ = mlx.mlx_array_free(b_arr);
+            const ids_n = (try qsaSelectTopBlocks(s, narrow, b_arr, 512)) orelse return error.SelectKernelDeclined;
+            defer _ = mlx.mlx_array_free(ids_n);
+            const ids_f = (try qsaSelectTopBlocks(s, fused, b_arr, 512)) orelse return error.SelectKernelDeclined;
+            defer _ = mlx.mlx_array_free(ids_f);
+            try testing.expect(try qsaArraysAllEqual(ids_n, ids_f, s));
+        }
+    }
 }
 
 
