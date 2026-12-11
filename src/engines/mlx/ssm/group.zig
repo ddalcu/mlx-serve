@@ -1457,7 +1457,7 @@ test "persistent group: export then a failed repack invalidates matches" {
     try std.testing.expect(!xfm.ssm_group.matches(&ctxs));
 }
 
-test "persistent group: drop failure exports survivor rows" {
+test "persistent group: tombstone drop preserves survivor rows even when later repack fails" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const s = mlx.gpuStream();

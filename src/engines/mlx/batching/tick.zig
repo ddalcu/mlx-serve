@@ -274,30 +274,25 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     if (n_fin > 0) {
         // When many slots finish on the same tick against a RAM-only hot cache, earlier commits
         // past the cache's entry or byte capacity would be evicted before any later request can
-        // observe them. Keep only the trailing commits that survive the tick.
+        // observe them. Size each eligible finisher individually from newest to oldest so a large
+        // final slot never drops smaller entries that still fit beside it.
         var do_commit: [MAX_BATCH_GROUP]bool = @splat(true);
         if (n_fin > 1) {
             if (finishers[0].slot.prefix_cache) |hc| {
                 if (hc.disk == null) {
-                    const last_slot = finishers[n_fin - 1].slot;
-                    var est_bytes = last_slot.cache.residentBytes();
-                    if (last_slot.ssm_entries) |ents| for (ents) |*e| {
-                        est_bytes += transformer_mod.ssmEntryBytes(e);
-                    };
-                    const keep = sameTickCommitCap(hc.max_entries, hc.max_kv_bytes, est_bytes);
-                    if (keep < n_fin) {
-                        @memset(do_commit[0..n_fin], false);
-                        var left = keep;
-                        var idx = n_fin;
-                        while (idx > 0 and left > 0) {
-                            idx -= 1;
-                            const s = finishers[idx].slot;
-                            if (s.error_code != null) continue;
-                            if (s.legacy_gen) |*g| if (g.generated_ids.items.len > 0 and s.was_pad_only) continue;
-                            do_commit[idx] = true;
-                            left -= 1;
-                        }
+                    const commitSlotEligible = @import("../commit.zig").commitSlotEligible;
+                    var slot_bytes: [MAX_BATCH_GROUP]u64 = @splat(0);
+                    var eligible: [MAX_BATCH_GROUP]bool = @splat(false);
+                    for (finishers[0..n_fin], 0..) |f, idx| {
+                        eligible[idx] = commitSlotEligible(f.slot);
+                        if (!eligible[idx]) continue;
+                        var b = f.slot.cache.residentBytes();
+                        if (f.slot.ssm_entries) |ents| for (ents) |*e| {
+                            b += transformer_mod.ssmEntryBytes(e);
+                        };
+                        slot_bytes[idx] = b;
                     }
+                    selectSameTickCommits(hc.max_entries, hc.max_kv_bytes, slot_bytes[0..n_fin], eligible[0..n_fin], do_commit[0..n_fin]);
                 }
             }
         }
@@ -319,20 +314,38 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     }
 }
 
-/// Maximum number of same-tick finishers whose RAM hot-cache commits can coexist
-/// without immediately evicting each other before any later request can read them.
-pub fn sameTickCommitCap(max_entries: u32, max_kv_bytes: u64, est_entry_bytes: u64) usize {
-    if (max_entries == 0) return 0;
-    const by_count: usize = @intCast(max_entries);
-    if (max_kv_bytes == 0 or est_entry_bytes == 0) return by_count;
-    const by_bytes: usize = @max(@as(usize, 1), @as(usize, @intCast(max_kv_bytes / est_entry_bytes)));
-    return @min(by_count, by_bytes);
+/// Select which same-tick finishers survive in a RAM-only hot cache without immediately evicting
+/// each other, sizing each eligible slot individually from newest to oldest.
+pub fn selectSameTickCommits(max_entries: u32, max_kv_bytes: u64, slot_bytes: []const u64, eligible: []const bool, out: []bool) void {
+    @memset(out, false);
+    if (max_entries == 0) return;
+    var kept: usize = 0;
+    var used_bytes: u64 = 0;
+    var idx = slot_bytes.len;
+    while (idx > 0 and kept < max_entries) {
+        idx -= 1;
+        if (!eligible[idx]) continue;
+        const b = slot_bytes[idx];
+        if (max_kv_bytes > 0 and kept > 0 and used_bytes +| b > max_kv_bytes) continue;
+        out[idx] = true;
+        kept += 1;
+        used_bytes +|= b;
+    }
 }
 
-test "sameTickCommitCap: bounded by entry count and byte budget" {
-    try std.testing.expectEqual(@as(usize, 0), sameTickCommitCap(0, 4096, 100));
-    try std.testing.expectEqual(@as(usize, 4), sameTickCommitCap(4, 0, 100));
-    try std.testing.expectEqual(@as(usize, 4), sameTickCommitCap(4, 4000, 500));
-    try std.testing.expectEqual(@as(usize, 2), sameTickCommitCap(4, 4000, 1500));
-    try std.testing.expectEqual(@as(usize, 1), sameTickCommitCap(4, 3886, 3653));
+test "selectSameTickCommits: sizes each slot individually so a large final finisher keeps smaller entries that fit" {
+    // 3 slots of different sizes [100, 100, 900] in a 1000-byte cache: newest (900) + middle (100) fit; oldest (100) exceeds 1000.
+    var out3: [3]bool = undefined;
+    selectSameTickCommits(4, 1000, &.{ 100, 100, 900 }, &.{ true, true, true }, &out3);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true }, &out3);
+
+    // Entry-count cap respected even when byte budget is unlimited (0).
+    var out4: [4]bool = undefined;
+    selectSameTickCommits(2, 0, &.{ 100, 100, 100, 100 }, &.{ true, true, true, true }, &out4);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, &out4);
+
+    // Ineligible final slot does not consume budget; a single entry larger than budget still commits.
+    var out_inel: [3]bool = undefined;
+    selectSameTickCommits(2, 500, &.{ 200, 900, 100 }, &.{ true, true, false }, &out_inel);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, &out_inel);
 }

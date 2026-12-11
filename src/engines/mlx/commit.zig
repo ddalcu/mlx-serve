@@ -141,6 +141,16 @@ fn commitCancelledModule(sch: *Scheduler, slot: *Slot, xfm: *transformer_mod.Tra
     publishHotCacheResidency(sch);
 }
 
+/// Whether a finished slot is eligible to commit to the hot prefix cache.
+/// Shared by `commitSlotIfApplicable` and `batching/tick.zig`'s same-tick commit selection so both agree.
+pub fn commitSlotEligible(slot: *const Slot) bool {
+    if (slot.prefix_cache == null or slot.error_code != null) return false;
+    if (slot.legacy_gen) |*g| {
+        if (commitDeclinesPadOnly(g.generated_ids.items.len, slot.was_pad_only)) return false;
+    }
+    return true;
+}
+
 /// Phase A6: commit a successfully completed slot's KV cache to the hot
 /// prefix cache. Called from the inference thread BEFORE `markFinished`
 /// broadcasts, so the slot is still alive (the conn thread is blocked in
@@ -148,8 +158,8 @@ fn commitCancelledModule(sch: *Scheduler, slot: *Slot, xfm: *transformer_mod.Tra
 /// (stale embeddings would be reused), and slots with no generated tokens.
 pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     // Phase D: per-model prefix cache — read off the slot's LoadedModel.
-    const hc: *prefix_cache_mod.HotPrefixCache = if (slot.prefix_cache) |p| p else return;
-    if (slot.error_code != null) return;
+    if (!commitSlotEligible(slot)) return;
+    const hc: *prefix_cache_mod.HotPrefixCache = slot.prefix_cache.?;
     // `finishSlot` can be reached on an EOS the failing forward itself produced, before the
     // tick wrapper reads the latch: an unread latch means the KV under this commit may be garbage.
     if (mlx.errorPending()) return;

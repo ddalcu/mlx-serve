@@ -945,9 +945,9 @@ pub const KVCache = struct {
             defer _ = mlx.mlx_array_free(old_data);
             try mlx.check(mlx.mlx_slice(&old_data, buf.*, &[_]c_int{ 0, 0, drop_c, 0 }, 4, &[_]c_int{ B, heads, drop_c + off_c, last_dim }, 4, &su_strides, 4, s));
             const tail_rows: c_int = g.cap - off_c;
-            var updated = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(updated);
-            if (tail_rows > 0) {
+            const updated = if (tail_rows > 0) blk: {
+                var out = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out);
                 var tail_zeros = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(tail_zeros);
                 const tail_shape = [_]c_int{ B, heads, tail_rows, last_dim };
@@ -955,14 +955,11 @@ pub const KVCache = struct {
                 const parts = [_]mlx.mlx_array{ old_data, tail_zeros };
                 const vec = mlx.mlx_vector_array_new_data(&parts, 2);
                 defer _ = mlx.mlx_vector_array_free(vec);
-                try mlx.check(mlx.mlx_concatenate_axis(&updated, vec, 2, s));
-            } else {
-                _ = mlx.mlx_array_free(updated);
-                updated = try materializedOwnedCopy(s, old_data);
-            }
+                try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 2, s));
+                break :blk out;
+            } else try materializedOwnedCopy(s, old_data);
             _ = mlx.mlx_array_free(buf.*);
             buf.* = updated;
-            updated = .{ .ctx = null };
         } else {
             var new_buf = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(new_buf);
