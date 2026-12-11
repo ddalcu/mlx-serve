@@ -10,6 +10,7 @@ const sdk_host = @import("../../sdk/host.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const model = @import("../../sdk/config/model.zig");
+const device = @import("../../mlx/device.zig");
 const engine_cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers;
@@ -304,7 +305,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     const slots = @max(f.positions.len, 1);
     if (f.mode != .batched_rows and slots != 1) return Verdict.refuse(.unsupported, "qwen4_exp: one slot's rows at a time outside batched rows");
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
-    m.split.follow(f.mode == .batched_rows and f.rows == 1 and slots >= 2);
+    m.split.follow(device.naxAvailable() and f.mode == .batched_rows and f.rows == 1 and slots >= 2);
     const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out);
     r catch |e| {
         // The verdict text is static; the cause is only named here.
