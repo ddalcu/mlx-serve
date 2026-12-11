@@ -26,6 +26,11 @@ final class AceMusicTests: XCTestCase {
         XCTAssertEqual(am.stepsRange, 1...100)
     }
 
+    func testItsTypeReadsAsAMusicPack() {
+        XCTAssertTrue(isMediaModelType("acemusic"))
+        XCTAssertEqual(MediaModality(modelType: "acemusic"), .music)
+    }
+
     func testRequestBodyCarriesTheMetadataAndAnExactLength() {
         let req = MusicGenRequest(
             model: am, prompt: "lofi piano", lyrics: "",
