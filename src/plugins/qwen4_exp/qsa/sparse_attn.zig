@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
+const device = @import("../../../mlx/device.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const kv_quant = @import("../../../engines/mlx/cache/kv_quant.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -127,6 +128,15 @@ const QSA_ATTN_SLOTS_GRID = kernelSource("plugins/qwen4_exp/kernels/qsa_attn_slo
 
 pub const QSA_ATTN_SLOTS_SOURCE = QSA_ATTN_CONSTS ++ QSA_ATTN_Q_CONSTS ++ QSA_ATTN_SLOTS_GRID ++ QSA_ATTN_ROW ++ QSA_ATTN_Q_BASES ++
     QSA_ATTN_TILE_OPEN ++ QSA_ATTN_Q_KLOAD ++ QSA_ATTN_SCORES ++ QSA_ATTN_Q_VLOAD ++ QSA_ATTN_TILE_CLOSE;
+
+/// The slot-batched dense (bf16 KV) split pass: 2..12 slots share one launch (24 KV buffers +
+/// q/scl/blocks/meta = 28 inputs, identical buffer ceiling to the 4-slot quantized kernel).
+const QSA_ATTN_DSLOTS_GRID = kernelSource("plugins/qwen4_exp/kernels/qsa_attn_dslots_grid.metal");
+
+pub const QSA_ATTN_DSLOTS_MAX: usize = 12;
+
+pub const QSA_ATTN_DSLOTS_SOURCE = QSA_ATTN_CONSTS ++ QSA_ATTN_DSLOTS_GRID ++ QSA_ATTN_ROW ++ QSA_ATTN_D_BASES ++
+    QSA_ATTN_TILE_OPEN ++ QSA_ATTN_D_KLOAD ++ QSA_ATTN_SCORES ++ QSA_ATTN_D_VLOAD ++ QSA_ATTN_TILE_CLOSE;
 
 /// msv_attn_qsa256_qmerge: the split-K reduction, one threadgroup per (q head, query row).
 /// Standard flash-decoding merge in the log2 domain; `l_j == 0` marks an empty split and is
@@ -323,6 +333,7 @@ fn getQsaAttnQKernel() !mlx.mlx_fast_metal_kernel {
 }
 
 var qsa_attn_slots_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+var qsa_attn_dslots_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 
 /// One pipeline for 2..4 slots: each slot's six triples bind slot-major after q/scl/blocks (so one slot's inputs
 /// lay out as the solo kernel's), `meta` last; an absent slot repeats slot 0's.
@@ -343,6 +354,31 @@ fn getQsaAttnSlotsKernel() !mlx.mlx_fast_metal_kernel {
     const kernel = mlx.mlx_fast_metal_kernel_new("msv_attn_qsa256_qsplit_slots", in_vec, out_vec, QSA_ATTN_SLOTS_SOURCE, ATTN_QSA256_KERNEL_HEADER, false, false);
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     qsa_attn_slots_kernel_cached = kernel;
+    return kernel;
+}
+
+/// One pipeline for 2..12 dense bf16 slots: each slot's (kq, vq) pair binds slot-major after q/scl/blocks,
+/// `meta` last; absent slots repeat slot 0's handles.
+fn getQsaAttnDenseSlotsKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_attn_dslots_kernel_cached) |kk| return kk;
+    const input_names = comptime blk: {
+        var nm: [28][*:0]const u8 = undefined;
+        nm[0..3].* = .{ "q", "scl", "blocks" };
+        for (0..QSA_ATTN_DSLOTS_MAX) |i| {
+            nm[3 + 2 * i] = std.fmt.comptimePrint("kq{d}", .{i});
+            nm[3 + 2 * i + 1] = std.fmt.comptimePrint("vq{d}", .{i});
+        }
+        nm[27] = "meta";
+        break :blk nm;
+    };
+    const output_names = [_][*:0]const u8{ "pacc", "pml" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new("msv_attn_qsa256_dsplit_slots", in_vec, out_vec, QSA_ATTN_DSLOTS_SOURCE, ATTN_QSA256_KERNEL_HEADER, false, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_attn_dslots_kernel_cached = kernel;
     return kernel;
 }
 
@@ -461,7 +497,8 @@ pub fn qsaSparseAttn(
 }
 
 /// `qsaSparseAttn` under an explicit width floor (the batched decode floor for S=1 rows of a batch).
-/// One view and block list per q batch row: 2..4 quantized S=1 slots share one launch, exactly as N solo launches.
+/// One view and block list per q batch row: 2..4 quantized or 2..12 dense (NAX) S=1 slots share one
+/// launch, exactly as N solo launches.
 pub fn qsaSparseAttnFloor(
     s: mlx.mlx_stream,
     q_rope: mlx.mlx_array,
@@ -474,8 +511,10 @@ pub fn qsaSparseAttnFloor(
     if (!qsaAttnKernelEnabled()) return null;
     if (!mlx.streamIsGpu(s)) return null;
     const n = views.len;
-    if (n == 0 or n > 4 or blocks.len != n) return null;
+    if (n == 0 or blocks.len != n) return null;
     const kv_view = &views[0];
+    const max_n: usize = if (kv_view.has_quant_triple) 4 else if (device.naxAvailable()) QSA_ATTN_DSLOTS_MAX else 1;
+    if (n > max_n) return null;
     if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(blocks[0]) != 3) return null;
     const qs = mlx.getShape(q_rope);
     const seq_len = qs[2];
@@ -500,18 +539,27 @@ pub fn qsaSparseAttnFloor(
     const kv = kvin.kv;
     if (h_kv <= 0 or kv < seq_len) return null;
     if (@rem(qs[1], h_kv) != 0) return null;
-    // Slots: one geometry and dtype, `device`-bound triples. The kernel cannot bind each slot's strides (24
-    // more buffers, past Metal's 31) and a lazy view reports contiguous strides until evaluated, so `meta`
-    // carries each slot's parent capacity; a slot's six buffers are row-contiguous and share it on the kv axis.
-    var meta: [11]i32 = .{ qs[1], h_kv, bs[2] } ++ @as([8]i32, @splat(0));
+    // Slots: one geometry and dtype, `device`-bound KV buffers. The kernel cannot bind each slot's strides
+    // (past Metal's 31) and a lazy view reports contiguous strides until evaluated, so `meta` carries each
+    // slot's parent capacity; each slot's KV buffers are row-contiguous and share it on the kv axis.
+    var meta: [3 + 2 * QSA_ATTN_DSLOTS_MAX]i32 = .{ qs[1], h_kv, bs[2] } ++ @as([2 * QSA_ATTN_DSLOTS_MAX]i32, @splat(0));
     var inputs_arr: [28]mlx.mlx_array = undefined;
     if (n > 1) for (views, blocks, 0..) |*v, blk, i| {
-        const kin = qsaAttnQuantInputs(v) orelse return null;
+        const kin = (if (dense) (if (v.has_quant_triple) null else qsaAttnDenseInputs(v)) else qsaAttnQuantInputs(v)) orelse return null;
         if (blk.ctx == null or mlx.mlx_array_dtype(blk) != .int32 or !std.mem.eql(c_int, mlx.getShape(blk), bs)) return null;
         if (kin.bits != kvin.bits or kin.gs != kvin.gs or kin.h_kv != h_kv or kin.kv < 1 or v.kv_cap < kin.kv) return null;
-        for (kin.arrays, kvin.arrays) |x, x0| if (mlx.mlx_array_size(x) < 8 or mlx.mlx_array_dtype(x) != mlx.mlx_array_dtype(x0)) return null;
+        for (kin.arrays[0..kin.n], kvin.arrays[0..kvin.n]) |x, x0| if (mlx.mlx_array_size(x) < 8 or mlx.mlx_array_dtype(x) != mlx.mlx_array_dtype(x0)) return null;
+        if (dense) for (kin.arrays[0..2]) |x| {
+            if (mlx.arrayStridesIfAvailable(x)) |st| {
+                if (st[3] != 1 or st[2] != 256 or (h_kv > 1 and st[1] != @as(usize, @intCast(v.kv_cap)) * 256)) return null;
+            }
+        };
         meta[3 + 2 * i ..][0..2].* = .{ kin.kv, v.kv_cap };
-        inputs_arr[3 + 6 * i ..][0..6].* = kin.arrays;
+        if (dense) {
+            inputs_arr[3 + 2 * i ..][0..2].* = kin.arrays[0..2].*;
+        } else {
+            inputs_arr[3 + 6 * i ..][0..6].* = kin.arrays;
+        }
     };
     const gqa = @divExact(qs[1], h_kv);
     if (gqa <= 0 or gqa > 64) return null;
@@ -523,7 +571,7 @@ pub fn qsaSparseAttnFloor(
         gqa >= qsa_gather.QSA_NAX_GQA_MIN and gqa <= qsa_gather.QSA_NAX_GQA_MAX and
         qsa_attn_bk_override == null and qsa_gather.qsaNaxReady() and
         qsa_gather.qsaNaxAligned(q_rope, kvin.arrays[0], kvin.arrays[1], blocks[0]);
-    const kernel = (if (use_nax_split) getQsaNaxSplitKernel() else if (n > 1) getQsaAttnSlotsKernel() else if (dense) getQsaAttnDKernel() else getQsaAttnQKernel()) catch return null;
+    const kernel = (if (use_nax_split) getQsaNaxSplitKernel() else if (n > 1) (if (dense) getQsaAttnDenseSlotsKernel() else getQsaAttnSlotsKernel()) else if (dense) getQsaAttnDKernel() else getQsaAttnQKernel()) catch return null;
     const merge_kernel = getQsaAttnMergeKernel() catch return null;
     const nsg: c_int = if (use_nax_split) 2 else @divTrunc(gqa + 7, 8);
     const nsplit: c_int = if (qsa_attn_nsplit_override != null) qsaAttnNSplit() else if (use_nax_split) qsaNaxSplitNSplit(seq_len) else qsaAttnNSplit();
@@ -610,11 +658,16 @@ pub fn qsaSparseAttnFloor(
         const bvec = mlx.mlx_vector_array_new_data(blocks.ptr, n);
         defer _ = mlx.mlx_vector_array_free(bvec);
         try mlx.check(mlx.mlx_concatenate_axis(&bst, bvec, 0, s));
-        meta_arr = mlx.mlx_array_new_data(&meta, &[_]c_int{meta.len}, 1, .int32);
+        const meta_len: c_int = if (dense) @intCast(meta.len) else 11;
+        meta_arr = mlx.mlx_array_new_data(&meta, &[_]c_int{meta_len}, 1, .int32);
         inputs_arr[0] = qc;
         inputs_arr[2] = bst;
         inputs_arr[27] = meta_arr;
-        for (n..4) |i| inputs_arr[3 + 6 * i ..][0..6].* = kvin.arrays;
+        if (dense) {
+            for (n..QSA_ATTN_DSLOTS_MAX) |i| inputs_arr[3 + 2 * i ..][0..2].* = kvin.arrays[0..2].*;
+        } else {
+            for (n..4) |i| inputs_arr[3 + 6 * i ..][0..6].* = kvin.arrays;
+        }
     }
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, if (n > 1) 28 else 3 + kvin.n);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -638,9 +691,9 @@ pub fn qsaSparseAttnFloor(
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
-    // One bit per arm: width bucket (+4 dense) for one view, bit 8 for the slot launch.
+    // One bit per arm: width bucket (+4 dense) for one view, bit 8 for the slot launch (+1 dense).
     if (n > 1) {
-        if (qsa_attn_engaged_bits.take(8)) {
+        if (qsa_attn_engaged_bits.take(8 + @as(u5, @intFromBool(dense)))) {
             var kv_lo: i32 = meta[3];
             var kv_hi: i32 = meta[3];
             for (1..n) |i| {

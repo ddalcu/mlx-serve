@@ -8,6 +8,7 @@
 //! tokens, n = kv, k = the selection width; merge: rows = tokens, n = 256, k = splits. Flash Next's heads.
 
 const std = @import("std");
+const device = @import("../../mlx/device.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const host = @import("../../sdk/testing/kernel_contract/host.zig");
@@ -87,10 +88,32 @@ const slots_launch: metal.Launch = .{
     .m2 = 1024,
 };
 
+const dslots_launch: metal.Launch = .{
+    .name = "msv_attn_qsa256_dsplit_slots",
+    .inputs = &(.{ "q", "scl", "blocks" } ++ denseSlotNames() ++ .{"meta"}),
+    .outputs = &.{ "pacc", "pml" },
+    .source = sparse.QSA_ATTN_DSLOTS_SOURCE,
+    .header = gather.ATTN_QSA256_KERNEL_HEADER,
+    .contiguous = false,
+    .tg_bytes = split_tg,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
 /// Each slot's six cache arrays, slot-major.
 fn slotNames() [24][*:0]const u8 {
     var nm: [24][*:0]const u8 = undefined;
     for (0..24) |i| nm[i] = std.fmt.comptimePrint("{s}{d}", .{ ([_][]const u8{ "kq", "ksc", "kbi", "vq", "vsc", "vbi" })[i % 6], i / 6 });
+    return nm;
+}
+
+/// Each dense slot's (kq, vq) pair, slot-major.
+fn denseSlotNames() [2 * sparse.QSA_ATTN_DSLOTS_MAX][*:0]const u8 {
+    var nm: [2 * sparse.QSA_ATTN_DSLOTS_MAX][*:0]const u8 = undefined;
+    for (0..sparse.QSA_ATTN_DSLOTS_MAX) |i| {
+        nm[2 * i] = std.fmt.comptimePrint("kq{d}", .{i});
+        nm[2 * i + 1] = std.fmt.comptimePrint("vq{d}", .{i});
+    }
     return nm;
 }
 
@@ -587,24 +610,37 @@ const Split = struct {
     }
 };
 
-/// The batched decode step's split pass: 2..4 slots of one token, each over its own affine cache (rows = slots,
-/// n = slot 0's kv, each later slot 37 keys longer). Each slot is held to `Split`'s check on its share of the
-/// outputs.
+/// The batched decode step's split pass: 2..4 affine or 2..12 dense bf16 slots of one token, each over its
+/// own cache (rows = width, n = slot 0's kv, each later slot 37 keys longer, k = slots). Each slot is held
+/// to `Split`'s check on its share of the outputs.
 const Slots = struct {
     rig: metal.Rig,
-    launch: *const metal.Launch = &slots_launch,
+    launch: *const metal.Launch,
     kv: Kv,
     shape: Shape = undefined,
-    slot: [4]Split,
+    slot: [sparse.QSA_ATTN_DSLOTS_MAX]Split,
     args: [28]mlx.mlx_array = undefined,
     views: [24]mlx.mlx_array = @splat(.{ .ctx = null }),
     bytes: std.ArrayList(u8) = .empty,
     msg: [300]u8 = undefined,
 
     fn init(a: std.mem.Allocator, kv: Kv) Slots {
-        var s: Slots = .{ .rig = metal.Rig.init(a), .kv = kv, .slot = undefined };
+        var s: Slots = .{
+            .rig = metal.Rig.init(a),
+            .launch = if (kv == .dense) &dslots_launch else &slots_launch,
+            .kv = kv,
+            .slot = undefined,
+        };
         for (&s.slot) |*x| x.* = Split.init(a, kv);
         return s;
+    }
+
+    fn maxSlots(self: *const Slots) usize {
+        return if (self.kv == .dense) sparse.QSA_ATTN_DSLOTS_MAX else 4;
+    }
+
+    fn perSlot(self: *const Slots) usize {
+        return if (self.kv == .dense) 2 else 6;
     }
 
     pub fn deinit(self: *Slots) void {
@@ -623,7 +659,7 @@ const Slots = struct {
 
     pub fn geometry(self: *const Slots, shape: Shape) ?metal.Geometry {
         // The block lists bind as one array: under 8 elements MLX would pass it by value.
-        if (self.kv == .dense or shape.k < 2 or shape.k > 4 or shape.rows < 1 or shape.rows * shape.k < 8 or shape.n < 1) return null;
+        if (shape.k < 2 or shape.k > self.maxSlots() or shape.rows < 1 or shape.rows * shape.k < 8 or shape.n < 1) return null;
         const n: c_int = @intCast(shape.k);
         var g = metal.Geometry{ .grid = .{ 32, HK * NSG, n * @as(c_int, NS) }, .tg = .{ 32, NSG, 1 } };
         g.out(&.{ n * HQ, 1, @as(c_int, NS), BD }, .float32);
@@ -632,19 +668,22 @@ const Slots = struct {
         g.int("NSG", NSG);
         g.int("BK", @as(c_int, BK));
         g.int("RATIO", RATIO);
-        g.int("BITS", bitsOf(self.kv));
-        g.int("GS", GS);
+        if (self.kv != .dense) {
+            g.int("BITS", bitsOf(self.kv));
+            g.int("GS", GS);
+        }
         g.int("NSPLIT", @as(c_int, NS));
         return g;
     }
 
-    /// Each slot filled as `Split` fills one token; q and the block lists bound stacked, each slot's six arrays
+    /// Each slot filled as `Split` fills one token; q and the block lists bound stacked, each slot's cache arrays
     /// after them (an absent slot repeats slot 0's), then `meta`: Hq, Hk, the width, each slot's kv and capacity.
     pub fn prepare(self: *Slots, shape: Shape, fill: spec.Fill, seed: u64) !bool {
         if (self.geometry(shape) == null) return false;
         self.shape = shape;
         const a = self.rig.a;
         const n = shape.k;
+        const ps = self.perSlot();
         for (self.slot[0..n], 0..) |*x, i| try x.fillHost(slotShape(shape, i), fill, seed +% i);
         self.rig.reset();
         for (&self.views) |*x| if (x.ctx != null) {
@@ -655,19 +694,20 @@ const Slots = struct {
         defer a.free(q);
         const blocks = try a.alloc(f64, n * shape.rows);
         defer a.free(blocks);
-        var meta: [11]f64 = @splat(0);
+        var meta_buf: [3 + 2 * sparse.QSA_ATTN_DSLOTS_MAX]f64 = @splat(0);
+        const meta = meta_buf[0 .. if (self.kv == .dense) meta_buf.len else 11];
         meta[0..3].* = .{ HQ, HK, @floatFromInt(shape.rows) };
         for (self.slot[0..n], 0..) |*x, i| {
             @memcpy(q[i * HQ * BD ..][0 .. HQ * BD], x.q);
             @memcpy(blocks[i * shape.rows ..][0..shape.rows], x.blocks);
-            _ = try x.bindCaches(&self.rig, self.views[6 * i ..][0..6], self.args[3 + 6 * i ..][0..6]);
+            _ = try x.bindCaches(&self.rig, self.views[ps * i ..][0..ps], self.args[3 + ps * i ..][0..ps]);
             meta[3 + 2 * i ..][0..2].* = .{ @floatFromInt(x.shape.n), @floatFromInt(x.cap()) };
         }
-        for (n..4) |i| self.args[3 + 6 * i ..][0..6].* = self.args[3..9].*;
+        for (n..self.maxSlots()) |i| @memcpy(self.args[3 + ps * i ..][0..ps], self.args[3 .. 3 + ps]);
         self.args[0] = try self.rig.input(.bfloat16, &.{ @intCast(n), HQ, 1, BD }, q);
         self.args[1] = try self.rig.input(.float32, &.{1}, &.{SCALE});
         self.args[2] = try self.rig.input(.int32, &.{ @intCast(n), 1, @intCast(shape.rows) }, blocks);
-        self.args[27] = try self.rig.input(.int32, &.{meta.len}, &meta);
+        self.args[27] = try self.rig.input(.int32, &.{@intCast(meta.len)}, meta);
         return true;
     }
 
@@ -736,15 +776,20 @@ const Slots = struct {
         try self.rig.launch(&merge_launch, g, &.{ pa, pm });
         const ours = try a.dupe(u8, self.rig.outputBytes());
         errdefer a.free(ours);
-        var views: [4]DenseKVView = undefined;
-        var blocks: [4]mlx.mlx_array = undefined;
+        var views: [sparse.QSA_ATTN_DSLOTS_MAX]DenseKVView = undefined;
+        var blocks: [sparse.QSA_ATTN_DSLOTS_MAX]mlx.mlx_array = undefined;
         const st = self.rig.stream();
         defer for (blocks[0..self.shape.k]) |b| {
             _ = mlx.mlx_array_free(b);
         };
         for (self.slot[0..self.shape.k], 0..) |*x, i| {
-            const t = self.args[3 + 6 * i ..][0..6];
-            views[i] = .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .k_triple_q = t[0], .k_triple_scales = t[1], .k_triple_biases = t[2], .v_triple_q = t[3], .v_triple_scales = t[4], .v_triple_biases = t[5], .has_quant_triple = true, .bits = @intCast(bitsOf(self.kv)), .group_size = GS, .kv_cap = @intCast(x.cap()) };
+            if (self.kv == .dense) {
+                const t = self.args[3 + 2 * i ..][0..2];
+                views[i] = .{ .k = t[0], .v = t[1], .owned = false, .kv_cap = @intCast(x.cap()) };
+            } else {
+                const t = self.args[3 + 6 * i ..][0..6];
+                views[i] = .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .k_triple_q = t[0], .k_triple_scales = t[1], .k_triple_biases = t[2], .v_triple_q = t[3], .v_triple_scales = t[4], .v_triple_biases = t[5], .has_quant_triple = true, .bits = @intCast(bitsOf(self.kv)), .group_size = GS, .kv_cap = @intCast(x.cap()) };
+            }
             blocks[i] = mlx.mlx_array_new();
             const k: c_int = @intCast(self.shape.rows);
             const ii: c_int = @intCast(i);
@@ -956,14 +1001,21 @@ pub fn register(set: *kc.Set) !void {
             .known = nan_split,
         }, null);
     }
-    inline for (.{ Kv.q8, Kv.q4 }) |kv| {
+    inline for (.{ Kv.dense, Kv.q8, Kv.q4 }) |kv| {
         try set.add(Slots, .init(set.a, kv), .{
-            .name = "qsa_attn split slots " ++ (if (kv == .q8) "8-bit" else "4-bit") ++ " cache (g64) (batched decode, 16 splits)",
+            .name = "qsa_attn split slots " ++ switch (kv) {
+                .dense => "bf16 cache (batched decode, 16 splits)",
+                .q8 => "8-bit cache (g64) (batched decode, 16 splits)",
+                .q4 => "4-bit cache (g64) (batched decode, 16 splits)",
+            },
             .accum = .f32,
             .depth = noDepth,
             .out = .f32,
-            // Two, three and four slots of one token, just past the budget and deep in a long cache.
-            .served = &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 3 }, .{ .rows = 512, .n = 2052, .k = 4 } },
+            // Two to twelve dense slots or two to four affine slots of one token, just past the budget and deep in a long cache.
+            .served = if (kv == .dense)
+                &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 4 }, .{ .rows = 512, .n = 2052, .k = 12 } }
+            else
+                &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 3 }, .{ .rows = 512, .n = 2052, .k = 4 } },
             .known = nan_split,
         }, null);
     }
@@ -1042,4 +1094,33 @@ test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cac
             try std.testing.expectEqualSlices(u8, got[1], got[0]);
         }
     }
+    if (device.naxAvailable()) {
+        var p = Slots.init(a, .dense);
+        defer p.deinit();
+        for ([_]usize{ 2, 4, 12 }) |n| {
+            try std.testing.expect(try p.prepare(.{ .rows = 512, .n = 2100, .k = n }, .random, n));
+            const got = try p.chained();
+            defer a.free(got[0]);
+            try std.testing.expectEqualSlices(u8, got[1], got[0]);
+        }
+    }
+}
+
+test "kernel contract qwen4_exp: qsa_attn dense slots passes gates 1-4" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try set.add(Slots, .init(a, .dense), .{
+        .name = "qsa_attn split slots bf16 cache (batched decode, 16 splits)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .served = &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 4 }, .{ .rows = 512, .n = 2052, .k = 12 } },
+        .known = nan_split,
+    }, null);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    try std.testing.expectEqual(@as(usize, 1), t.passed);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
