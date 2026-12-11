@@ -402,7 +402,10 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
                 n_admit = admitPendingTick(&alone, live_buf[0..n_live], &admit_idx);
                 admit_idx[0] = i;
             }
-        } else n_admit = admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], admit_idx[0..admit_cap]);
+        } else {
+            n_admit = admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx);
+            n_admit = @min(n_admit, admit_cap);
+        }
         for (admit_idx[0..n_admit]) |idx| {
             to_prefill[n_prefill] = sch.pending.items[idx];
             _ = to_prefill[n_prefill].in_pass.fetchAdd(1, .acq_rel);
