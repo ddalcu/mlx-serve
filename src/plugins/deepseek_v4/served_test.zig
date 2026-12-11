@@ -1452,3 +1452,31 @@ test "deepseek_v41 served: a prefill that fails after admission gives its memory
     try testing.expectEqual(@as(u64, 0), s.memory_promised);
     finish_request.releasePluginSlot(s);
 }
+
+test "deepseek_v41 served: an ablated slot's admission promise carries its write and read tables" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    h.sch.promise_ledger = .{};
+    h.sch.gen_reserve_bytes = 0;
+    const Bill = struct {
+        fn numbers(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
+            return .{ 1 << 30, 1 << 40 };
+        }
+    };
+    const old_numbers = scheduler.prefill_admission_numbers;
+    defer scheduler.prefill_admission_numbers = old_numbers;
+    scheduler.prefill_admission_numbers = &Bill.numbers;
+    const pending = @import("../../engines/mlx/admission/pending.zig");
+    const s = try h.newSlot(&.{ 3, 17, 42, 9 });
+    defer s.deinit();
+    const rows: [3 * 64]f32 = @splat(0.125);
+    s.ctx.ablation = .{ .direction = &rows, .strength = 1, .key = 5, .rows = 3, .read = &rows };
+    try testing.expect(!pending.slotHoldsForMemory(&h.sch, s));
+    try testing.expectEqual(@as(u64, (1 << 30) + 2 * 2 * rows.len * @sizeOf(f32)), s.memory_promised);
+    pending.releasePromise(&h.sch, s);
+}
