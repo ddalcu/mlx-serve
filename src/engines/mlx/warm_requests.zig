@@ -334,6 +334,15 @@ pub const Idle = struct {
 
 /// `entry`, just loaded, owes the minimal warm-up (`marker` is written once it has served it; null = this build
 /// served it before) and the timing of its native drafter's rounds, if it has one. Inference thread.
+/// The round timing made progress: a partial cell is saved on the
+/// plugin between the sweep steps (keepLadder keeps it there), so a
+/// cut-short timing is worth resuming instead of starting over.
+fn timingPartway(entry: *const LoadedModel) bool {
+    const xfm = entry.transformer orelse return false;
+    const p = xfm.plugin orelse return false;
+    return p.timing != null;
+}
+
 pub fn owe(sch: *Scheduler, entry: *LoadedModel, marker: ?[]const u8, verify_rows: u32, chat: bool) void {
     const rounds = owesRounds(entry);
     if (marker == null and !rounds) return;
@@ -395,7 +404,14 @@ pub fn tick(sch: *Scheduler) void {
     const gave_way = if (w.waited_on) |sw| sw.read() > WAITED_ON_NS else false;
     const slot = w.slot orelse {
         if (gave_way) {
-            if (w.rounds) log.warn("[rounds] the server stayed busy: the drafter's rounds are not timed; a later idle window finishes them\n", .{});
+            if (w.rounds and timingPartway(w.entry)) {
+                // The drafter's rounds made progress (a partial cell is
+                // saved on the plugin); leave the warm-up queued so a
+                // later idle window resumes it instead of starting over.
+                log.warn("[rounds] the server stayed busy: the round timing keeps its progress and a later idle window finishes it\n", .{});
+                return;
+            }
+            if (w.rounds) log.warn("[rounds] the server stayed busy before the round timing made progress; a later idle window starts it over\n", .{});
             if (w.step < w.verify_rows + w.requests) log.warn("The warm-up gave way to requests; the first prompts compile what is left.\n", .{});
             return end(sch, w, true);
         }
@@ -411,9 +427,17 @@ pub fn tick(sch: *Scheduler) void {
         },
         .failed, .timed_out => |why| {
             const how = if (why == .failed) "failed" else "took too long";
-            if (slot.times_rounds)
+            if (slot.times_rounds) {
+                if (why == .timed_out and timingPartway(w.entry)) {
+                    // A gave-way timeout on the rounds leg with progress
+                    // saved: keep the warm-up queued for a later idle
+                    // sweep instead of dropping it.
+                    endRequest(sch, w);
+                    log.warn("[rounds] the round timing took too long: its progress is kept and a later idle window finishes it\n", .{});
+                    return;
+                }
                 log.warn("[rounds] the round timing {s}: the drafter stays off until the model loads again\n", .{how})
-            else
+            } else
                 log.warn("Warm request {d} of {d} {s}; the first prompts compile what is left.\n", .{ w.step - w.verify_rows + 1, w.requests, how });
             end(sch, w, true);
         },

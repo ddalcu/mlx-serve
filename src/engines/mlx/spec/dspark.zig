@@ -179,7 +179,9 @@ pub fn keepLadder(self: *Generator) void {
     const p = self.xfm.plugin.?;
     const l = t.ladder() orelse {
         if (p.timing) |*prev| {
-            if (t.cell < prev.cell or (t.cell == prev.cell and t.rep <= prev.rep)) {
+            // rep == 0 is a freshly resumed timing (timeRounds starts the round
+            // count at zero on resume), not a regression: keep it.
+            if (t.cell < prev.cell or (t.cell == prev.cell and t.rep > 0 and t.rep <= prev.rep)) {
                 p.timing = null;
                 p.ladder_asked = true;
                 return log.warn("[rounds] the round timing made no progress: the drafter stays off\n", .{});
