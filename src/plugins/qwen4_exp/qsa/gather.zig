@@ -710,8 +710,9 @@ pub fn gatherQsa256(
                     log.info("[qsa-gather] engaged: msv_qsa_nax_range (paired, R={d}) S={d} kv={d} blocks={d}\n", .{ r_nsplit, qs[2], ks[2], bs[2] });
                 }
                 return out;
-            } else |_| {
-                qsaNaxRangeMarkFailed("runtime error");
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
+                qsaNaxRangeMarkFailed(@errorName(err));
             }
         }
     }
