@@ -294,9 +294,11 @@ pub const Lm = struct {
         const step = try g.call(mlx.mlx_logaddexp, .{ try g.astype(dt, .float32), try g.scalar(0, .float32) });
         m.loop_scale = try m.own.adopt(g.escape(try g.astype(step, .bfloat16)));
         m.loop_decay = try m.own.adopt(g.escape(try g.astype(try g.exp(try g.mul(try g.neg(step), try g.exp(try g.astype(log_a, .float32)))), .bfloat16)));
-        // The initial-state table: the pack's, else the reference's seeded draw.
-        if (resident.loadWeightsFile(m.a, loop_dir, "initial_state.safetensors")) |table_w| {
-            var tw = table_w;
+        // The initial-state table: the pack's, else the reference's seeded draw (the published pack ships none). Looked
+        // for first: a failed MLX load aborts.
+        const table_path = try std.fs.path.join(ar, &.{ loop_dir, "initial_state.safetensors" });
+        if (std.Io.Dir.cwd().access(io, table_path, .{})) |_| {
+            var tw = try resident.loadWeightsFile(m.a, loop_dir, "initial_state.safetensors");
             defer tw.deinit();
             const t = try qwen35.take(&tw, "initial_state");
             defer _ = mlx.mlx_array_free(t);
