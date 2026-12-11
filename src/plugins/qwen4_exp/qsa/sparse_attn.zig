@@ -698,16 +698,20 @@ pub fn qsaSlotAttnWithPlace(
     const qsa_ok = blocks.ctx != null and mask.ctx == null and !standin_sdpa;
     if (head_place) |hp| {
         if (qsa_ok and seq_len == 1 and !kv_view.has_quant_triple) {
-            if (hp.scratch_active and hp.draft_k.ctx != null and hp.draft_v.ctx != null) {
-                if (try qsa_decode.attendPlacedDraft(s, q_rope, kv_view.k, kv_view.v, hp.draft_k, hp.draft_v, blocks, ratio, attn_scale, hp.live_end)) |g| {
-                    if (arms_mod.qsa_dec_engaged_bits.take(0)) log.info("[qsa-dec] engaged (kv={d})\n", .{mlx.getShape(kv_view.k)[2]});
-                    return qsaSlotGathered(arms, seq_len, g, 2);
+            if (hp.scratch_active) {
+                if (hp.draft_k.ctx != null and hp.draft_v.ctx != null) {
+                    if (try qsa_decode.attendPlacedDraft(s, q_rope, kv_view.k, kv_view.v, hp.draft_k, hp.draft_v, blocks, ratio, attn_scale, hp.live_end)) |g| {
+                        if (arms_mod.qsa_dec_engaged_bits.take(0)) log.info("[qsa-dec] engaged (kv={d})\n", .{mlx.getShape(kv_view.k)[2]});
+                        return qsaSlotGathered(arms, seq_len, g, 2);
+                    }
                 }
+                return error.MtpScratchDeclined;
             } else if (try qsa_decode.attendPlaced(s, q_rope, kv_view.k, kv_view.v, blocks, ratio, attn_scale, hp.live_end, hp.dead_end, @intCast(MTP_MAX_DEPTH))) |g| {
                 if (arms_mod.qsa_dec_engaged_bits.take(0)) log.info("[qsa-dec] engaged (kv={d})\n", .{mlx.getShape(kv_view.k)[2]});
                 return qsaSlotGathered(arms, seq_len, g, 2);
             }
         }
+        if (hp.scratch_active) return error.MtpScratchDeclined;
         arms.note(.mask);
         if (mask.ctx == null) {
             const bm = try qsaMaskFromBlocks(s, blocks, mlx.getShape(kv_view.k)[2], ratio);

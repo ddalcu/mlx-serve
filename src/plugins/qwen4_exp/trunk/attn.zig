@@ -331,10 +331,8 @@ pub fn gatedFullAttnProjected(
         return self.gatedAttnTail(attn_out_b, gate, fa, flat_shape, batch, is_prefill, layer, skip_output);
     }
 
-    const scratch_kv = ctx.head_place != null and ctx.head_place.?.scratch_active and ctx.qsa_blocks.ctx != null and seq_len == 1;
-    if (!scratch_kv) if (ctx.head_place) |hp| {
-        hp.scratch_active = false;
-    };
+    const scratch_kv = ctx.head_place != null and ctx.head_place.?.scratch_active;
+    if (scratch_kv and (ctx.qsa_blocks.ctx == null or seq_len != 1)) return error.MtpScratchDeclined;
     var kv_view = if (scratch_kv) blk: {
         const hp = ctx.head_place.?;
         if (hp.draft_k.ctx == null) {
