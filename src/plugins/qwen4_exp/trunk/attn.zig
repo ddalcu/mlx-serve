@@ -32,6 +32,7 @@ const MropeCosSin = @import("../../../sdk/blocks/rope/mrope.zig").MropeCosSin;
 const mropeContext = @import("../../../engines/mlx/methods/mrope.zig").mropeContext;
 const yarnMscale = @import("../../../engines/mlx/methods/yarn.zig").yarnMscale;
 const fusedSdpa256Prefill = @import("../../../sdk/blocks/attention/attn256.zig").fusedSdpa256Prefill;
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const batchedAttnPerSlot = @import("../../../sdk/blocks/attention/batched.zig").batchedAttnPerSlot;
 const stridedSigmoidGateMul = @import("../../../sdk/blocks/attention/gates.zig").stridedSigmoidGateMul;
 const kvAttnFusedEligible = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").kvAttnFusedEligible;
@@ -40,7 +41,6 @@ const logKvAttnFusedEngaged = @import("../../../sdk/blocks/attention/kv_quant_at
 const qkvAttnDecodeKernel = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").qkvAttnDecodeKernel;
 const qkvAttnVerifyKernel = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").qkvAttnVerifyKernel;
 const DenseKVView = @import("../../../sdk/blocks/attention/kv_view.zig").DenseKVView;
-const BATCHED_PER_SLOT_ATTN_MIN_KV = @import("../../../sdk/blocks/attention/batched.zig").BATCHED_PER_SLOT_ATTN_MIN_KV;
 const sdpaForceFused = @import("../../../sdk/blocks/attention/sdpa.zig").sdpaForceFused;
 const splitCausalSdpa = @import("../../../sdk/blocks/attention/sdpa.zig").splitCausalSdpa;
 
@@ -321,7 +321,7 @@ pub fn gatedFullAttnProjected(
                     noteQsaArmForSlots(slots, .mask);
                     if (self.cost_trace_active) self.cost_attention |= 16;
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, ctx.qsa_mask);
-                } else if (batchedAttnPerSlot(dense_views)) {
+                } else if (batchedAttnUsesPerSlot(self.config.head_dim, dense_views, naxAvailable())) {
                     attn_out_b = try self.perSlotBatchedAttn(q_rope, dense_views, fused_buf[0..slots.len], seq_len, attn_scale);
                 } else {
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, .{ .ctx = null });
@@ -899,6 +899,13 @@ pub fn padAndStackBatchedKV(
     return stacked;
 }
 
+/// On NAX Macs at `head_dim == 256` (Qwen4 full-attention layers), attending each slot's own
+/// view beats padding/stacking KV and building a per-layer `[N, 1, S, kv_max]` additive mask
+/// even below `BATCHED_PER_SLOT_ATTN_MIN_KV` (1024); non-NAX Macs keep the 1024 floor.
+pub fn batchedAttnUsesPerSlot(head_dim: usize, views: []const DenseKVView, nax: bool) bool {
+    return (nax and head_dim == 256) or batchedAttnPerSlot(views);
+}
+
 /// The per-slot batched read: each slot's query rows attend its OWN view, so nothing is
 /// padded, copied or masked, and the causal and quantized-KV kernels serve it as they
 /// serve a solo slot. `fused[i]` is slot i's `ForwardCtx.kv_attn_fused`.
@@ -919,7 +926,7 @@ pub fn perSlotBatchedAttn(
     };
     if (!layered.per_slot_attn_logged) {
         layered.per_slot_attn_logged = true;
-        log.info("[batched] per-slot attention engaged (slots={d}, rows={d}): no KV pad or stack past {d} tokens\n", .{ views.len, seq_len, BATCHED_PER_SLOT_ATTN_MIN_KV });
+        log.info("[batched] per-slot attention engaged (slots={d}, rows={d})\n", .{ views.len, seq_len });
     }
     for (views, 0..) |*dv, i| {
         const q_i = try axisView(self.s, q, 0, i);
@@ -961,4 +968,10 @@ pub fn ropeAtPositions(self: *Trunk, x: mlx.mlx_array, rope_dims: c_int, theta: 
     defer _ = mlx.mlx_array_free(cs.cos);
     defer _ = mlx.mlx_array_free(cs.sin);
     return self.ropeApplyCosSin(x, rope_dims, cs.cos, cs.sin);
+}
+
+test "batchedAttnUsesPerSlot: NAX hd=256 engages per-slot below 1024 and non-NAX keeps 1024 floor" {
+    try std.testing.expect(batchedAttnUsesPerSlot(256, &.{}, true));
+    try std.testing.expect(!batchedAttnUsesPerSlot(256, &.{}, false));
+    try std.testing.expect(!batchedAttnUsesPerSlot(128, &.{}, true));
 }
