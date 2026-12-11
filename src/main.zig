@@ -549,6 +549,10 @@ fn printUsage(io: std.Io) void {
         \\  --metrics           Enable Prometheus metrics at GET /metrics and a
         \\                        live metrics panel on the index page (opt-in;
         \\                        zero cost when off). Also GET /metrics.json.
+        \\  --strict-model-ids  Answer a model id this server does not serve with
+        \\                        404 model_not_found instead of the default
+        \\                        model. An omitted model, "mlx-serve" and
+        \\                        aliases still mean the default. Default: off.
         \\  --no-tool-autocorrect
         \\                      Disable tool-call ARGUMENT auto-correct — the
         \\                        coercion of parsed args to the tool schema's
@@ -1036,6 +1040,8 @@ pub fn main(init: std.process.Init) !void {
             draft_block_size_explicit = true;
         } else if (std.mem.eql(u8, args[i], "--metrics")) {
             metrics_enabled = true;
+        } else if (std.mem.eql(u8, args[i], "--strict-model-ids")) {
+            server_mod.g_strict_model_ids = true;
         } else if (std.mem.eql(u8, args[i], "--api-key") and i + 1 < args.len) {
             i += 1;
             api_key_given = true;

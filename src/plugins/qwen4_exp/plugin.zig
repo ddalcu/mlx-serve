@@ -6,9 +6,11 @@ const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const sdk = @import("../../sdk/root.zig");
+const sdk_host = @import("../../sdk/host.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const model = @import("../../sdk/config/model.zig");
+const device = @import("../../mlx/device.zig");
 const engine_cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers;
@@ -154,6 +156,13 @@ const Rec = struct {
     ssm: ?[]SSMCacheEntry = null,
 };
 
+/// MLX's command-buffer MB split during batched decode: at long contexts each slot's KV cache
+/// buffer is 68–268 MB, so MLX's 50 MB device default commits a separate Metal command buffer on
+/// every slot's `SliceUpdate`. Lifting to 512 MB via the process-wide `sdk_host.BufferSplit`
+/// keeps batched decode slots packed without interfering with other loaded models or non-batched ticks.
+pub const command_buffer_mb: i32 = 512;
+const BufferSplit = sdk_host.BufferSplit;
+
 pub const Model = struct {
     cfg: model.ModelConfig,
     weights: model.Weights,
@@ -161,6 +170,8 @@ pub const Model = struct {
     /// The cache a settle-only context names (it reads no cache).
     scratch: KVCache,
     caps: abi.Caps,
+    /// The host's command-buffer split, moved per forward (`BufferSplit`).
+    split: BufferSplit = .{},
     own: std.ArrayList(OwnSlot) = .empty,
     recs: std.AutoHashMapUnmanaged(u32, Rec) = .empty,
     meter_buf: [192]u8 = undefined,
@@ -238,11 +249,13 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .expert_quant = config.of(ctx.parsed).expert_quant,
     });
     m.trunk.prepare();
+    m.split = BufferSplit.of(ctx.host, command_buffer_mb);
     return m;
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    m.split.follow(false);
     var it = m.recs.iterator();
     while (it.next()) |e| if (e.value_ptr.pending) |p| ple.releasePlePending(p);
     m.recs.deinit(gpa);
@@ -292,6 +305,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     const slots = @max(f.positions.len, 1);
     if (f.mode != .batched_rows and slots != 1) return Verdict.refuse(.unsupported, "qwen4_exp: one slot's rows at a time outside batched rows");
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
+    m.split.follow(device.naxAvailable() and f.mode == .batched_rows and f.rows == 1 and slots >= 2);
     const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out);
     r catch |e| {
         // The verdict text is static; the cause is only named here.
@@ -685,4 +699,61 @@ test "qwen4_exp trunk_weight: a head quantized away from the model default resol
     const later = m.trunk.quantParamsHinted(w, s, hidden);
     try std.testing.expectEqual(@as(u32, 8), later.bits);
     try std.testing.expectEqual(@as(u32, 128), later.group_size);
+}
+
+test "qwen4_exp BufferSplit: lifts MB limit on batched decode, restores on non-batched and unload, never lowers higher host limit" {
+    const fake_host = @import("../../sdk/testing/fake_host.zig");
+    const State = struct {
+        var cur_mb: i32 = 50;
+        var calls: usize = 0;
+        fn set(_: ?*anyopaque, _: i32, mb: i32, prev_ops: *i32, prev_mb: *i32) callconv(.c) Verdict {
+            calls += 1;
+            prev_ops.* = 50;
+            prev_mb.* = cur_mb;
+            if (mb > 0) cur_mb = mb;
+            return .ok;
+        }
+    };
+
+    var fh: fake_host.FakeHost = undefined;
+    fh.init(.{});
+    fh.gpu_table.command_buffer_limits = State.set;
+
+    // Default 50 MB host: lifts to 512 MB on batched decode, no-ops on repeat, restores to 50 MB on prefill/unload.
+    State.cur_mb = 50;
+    State.calls = 0;
+    defer BufferSplit.resetForTest();
+    BufferSplit.resetForTest();
+    var sp = BufferSplit.of(fh.host(), command_buffer_mb);
+    try std.testing.expectEqual(@as(usize, 0), State.calls);
+
+    sp.follow(true);
+    try std.testing.expectEqual(command_buffer_mb, State.cur_mb);
+    try std.testing.expectEqual(@as(usize, 2), State.calls);
+
+    // Steady-state consecutive batched decode ticks do not re-call the host.
+    sp.follow(true);
+    try std.testing.expectEqual(@as(usize, 2), State.calls);
+
+    // Non-batched forward or unload restores the host's previous MB limit.
+    sp.follow(false);
+    try std.testing.expectEqual(@as(i32, 50), State.cur_mb);
+    try std.testing.expectEqual(@as(usize, 3), State.calls);
+
+    // Higher host/user MB setting (e.g. 1024 MB) is never lowered.
+    State.cur_mb = 1024;
+    State.calls = 0;
+    BufferSplit.resetForTest();
+    var sp_hi = BufferSplit.of(fh.host(), command_buffer_mb);
+    sp_hi.follow(true);
+    try std.testing.expectEqual(@as(i32, 1024), State.cur_mb);
+    try std.testing.expectEqual(@as(usize, 1), State.calls);
+    sp_hi.follow(false);
+    try std.testing.expectEqual(@as(i32, 1024), State.cur_mb);
+
+    // Null host handle is a clean no-op.
+    var sp_null = BufferSplit.of(null, command_buffer_mb);
+    sp_null.follow(true);
+    sp_null.follow(false);
+    try std.testing.expect(sp_null.gpu == null);
 }
