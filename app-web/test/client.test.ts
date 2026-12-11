@@ -14,6 +14,19 @@ describe("Client", () => {
     await client.json("/v1/chat/completions", {}, { model: "m" });
     expect(seen.map((init) => init.credentials)).toEqual(["same-origin", "same-origin"]);
   });
+
+  it("carries a query beside a validated route, encoded", async () => {
+    const urls: string[] = [];
+    const fetch = async (url: string | URL | Request) => {
+      urls.push(String(url));
+      return new Response("{}", { headers: { "content-type": "application/json" } });
+    };
+    const client = new Client("http://host:1", { fetch: fetch as typeof globalThis.fetch });
+    await client.json("/v1/glp", { query: { model: "m/chat" } });
+    expect(urls).toEqual(["http://host:1/v1/glp?model=m%2Fchat"]);
+    // A query written into the route is still refused, like any other character outside a route.
+    await expect(client.json("/v1/glp?model=m")).rejects.toThrow(/Invalid API route/);
+  });
 });
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

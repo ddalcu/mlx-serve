@@ -482,9 +482,8 @@ class APIClient {
         let cluster: ClusterInfo?
         /// Moves whenever `/v1/models` would read differently; nil from older servers.
         let registryGeneration: UInt64?
-        /// The launch vector the loaded model is steered by; nil when it was
-        /// launched without `--glp`.
-        let glp: GlpDefault?
+        /// The loaded model's GLP default and vector list; nil when it has none.
+        let glp: GlpProps?
     }
 
     func fetchProps(port: UInt16) async throws -> PropsSnapshot? {
@@ -495,33 +494,39 @@ class APIClient {
         return PropsSnapshot(memory: MemoryInfo.parse(mem), specCost: SpecCostInfo.parse(json), batching: BatchingInfo.parse(json),
                              cluster: ClusterInfo.parse(json),
                              registryGeneration: (json["registry_generation"] as? NSNumber)?.uint64Value,
-                             glp: GlpDefault.parse(json))
+                             glp: GlpProps.parse(json))
     }
 
-    /// The vectors the server holds loaded, launch one first.
-    func fetchGlpVectors(port: UInt16) async throws -> [GlpVector] {
-        let url = serverURL(port: port, path: "/v1/glp")
+    /// A model's GLP state, loaded or not. 404 for an unknown model.
+    func fetchGlpState(port: UInt16, model: String) async throws -> GlpModelState {
+        var components = URLComponents(url: serverURL(port: port, path: "/v1/glp"),
+                                       resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "model", value: model)]
+        let url = components?.url ?? serverURL(port: port, path: "/v1/glp")
         let (data, response) = try await session.data(for: APIClient.request(url))
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw APIError.badStatus(code: code, detail: APIError.errorDetail(fromBody: data))
         }
-        return try GlpVector.decodeList(data)
+        return try GlpModelState.decode(data)
     }
 
-    /// Load a vector from a path on the server. A 400 carries the server's
-    /// reason (wrong base model, not a vector) verbatim.
-    func addGlpVector(port: UInt16, path: String) async throws -> GlpVector {
+    /// Replace a model's whole vector list; answers with the model's state, which says whether a resident model is
+    /// reloading for the default that changed. A 400 carries the server's reason (an unreadable file, another
+    /// model's vector) verbatim.
+    func saveGlpVectors(port: UInt16, model: String,
+                        vectors: [GlpVectorRequest]) async throws -> GlpModelState {
         var request = APIClient.request(serverURL(port: port, path: "/v1/glp"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["path": path])
+        request.httpBody = try JSONSerialization.data(
+            withJSONObject: GlpVectorList.body(model: model, vectors: vectors))
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw APIError.badStatus(code: code, detail: APIError.errorDetail(fromBody: data))
         }
-        return try GlpVector.decode(data)
+        return try GlpModelState.decode(data)
     }
 
     /// The whole `/props` document. Settings are per MODEL and the bare

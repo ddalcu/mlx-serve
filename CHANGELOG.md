@@ -6,7 +6,7 @@
 
 - **A GLP control vector steers Qwen4 at launch (`--glp`).** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — `--glp-alpha` sets the strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
 
-- **GLP steering is chosen per conversation, without reloading the model.** The console and the app's composer show whether a GLP vector is steering the chat — its name, its strength, and whether it is the server's default — and turn it off, pick another loaded vector or change the strength for that conversation alone; `POST /v1/glp` loads a vector while the server runs, a request's `glp` field picks per request, and every answer says what steered it in `X-Glp`.
+- **GLP vectors are managed per model, and chosen per conversation.** The console and the app list a model's GLP vectors, add or remove them, and choose its default; the list is saved in `~/.mlx-serve/glp.json` and shared by every quantization of that model. A changed default reloads a resident model automatically; turning steering off, picking another vector, or changing its strength affects only that conversation and needs no reload. The chip shows green only for confirmed steering, with distinct checking and unavailable states instead of opaque vector ids.
 
 - **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
 

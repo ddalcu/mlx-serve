@@ -68,7 +68,7 @@ const unit_tol = 1e-3;
 
 /// The file at `path` for a reader that applies at `served`.
 pub fn read(a: std.mem.Allocator, io: std.Io, path: []const u8, served: Hook, why: []u8) ReadError!Vector {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_bytes)) catch |e| return refuse(why, "unreadable ({s})", .{@errorName(e)});
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_bytes)) catch |e| return refuse(why, "{s}: unreadable ({s})", .{ std.fs.path.basename(path), @errorName(e) });
     defer a.free(bytes);
     return parse(a, bytes, std.fs.path.basename(path), served, why);
 }
@@ -224,28 +224,86 @@ fn realMeta(f: *const gguf.File, key: []const u8, absent: f64) ?f64 {
     };
 }
 
-/// What the launch armed: the vector and the alpha it applies at (`--glp-alpha`, else the file's own).
+/// What arms a model: the vector and the alpha it applies at (`--glp-alpha` or the list's entry, else the file's own).
 pub const Armed = struct { vector: *const Vector, alpha: f32 };
 
+/// Where a model's arm came from.
+pub const ArmOrigin = enum { launch, settings };
+
+const ArmEntry = struct { model_dir: []const u8, armed: Armed, origin: ArmOrigin };
+
+/// Models armed at once: the launch arms one, a model's own list each loaded model it is written for.
+pub const max_armed = 8;
+
 const LaunchState = struct {
-    /// The base model dir the launch configures (`--model`); the vector steers loads of this dir only.
-    model_dir: []const u8 = "",
-    armed: ?Armed = null,
+    mutex: os_mutex.Mutex = .{},
+    n: u8 = 0,
+    entries: [max_armed]ArmEntry = undefined,
 };
 
 pub const launch_shared = Shared(LaunchState, "glp_launch", .{}, @This());
 
-/// Startup (`main.zig`): store what the launch armed. Nothing here is freed (process-lifetime).
+/// Startup (`main.zig`): what the launch armed for `model_dir`; none clears every arm. Nothing here is freed
+/// (process-lifetime).
 pub fn setLaunch(model_dir: []const u8, armed: ?Armed) void {
-    launch_shared.get().* = .{ .model_dir = if (armed == null) "" else model_dir, .armed = armed };
+    const st = launch_shared.get();
+    st.mutex.lock();
+    defer st.mutex.unlock();
+    if (armed == null) {
+        st.n = 0;
+        return;
+    }
+    // Its list's arm, if one was written first, leaves: one arm stands for a model.
+    remove(st, model_dir, .settings);
+    put(st, .{ .model_dir = model_dir, .armed = armed.?, .origin = .launch });
 }
 
-/// What the launch armed for a load of `model_dir`: null when it armed none or armed it for another model.
+/// What the model's own list arms `model_dir` with, in place of what the list armed before; none disarms it.
+/// False when the launch arms that model (its arm stands) or no slot is left.
+pub fn setSettings(model_dir: []const u8, armed: ?Armed) bool {
+    const st = launch_shared.get();
+    st.mutex.lock();
+    defer st.mutex.unlock();
+    remove(st, model_dir, .settings);
+    const a = armed orelse return true;
+    for (st.entries[0..st.n]) |e| if (e.origin == .launch and dirMatches(e.model_dir, model_dir)) return false;
+    put(st, .{ .model_dir = model_dir, .armed = a, .origin = .settings });
+    return true;
+}
+
+/// What arms a load of `model_dir`, the launch's or its list's: null when neither does.
 pub fn launchFor(model_dir: []const u8) ?Armed {
     const st = launch_shared.get();
-    const armed = st.armed orelse return null;
-    if (!dirMatches(st.model_dir, model_dir)) return null;
-    return armed;
+    st.mutex.lock();
+    defer st.mutex.unlock();
+    for (st.entries[0..st.n]) |e| if (dirMatches(e.model_dir, model_dir)) return e.armed;
+    return null;
+}
+
+/// Where the arm of `model_dir` came from; null when nothing arms it.
+pub fn armedOrigin(model_dir: []const u8) ?ArmOrigin {
+    const st = launch_shared.get();
+    st.mutex.lock();
+    defer st.mutex.unlock();
+    for (st.entries[0..st.n]) |e| if (dirMatches(e.model_dir, model_dir)) return e.origin;
+    return null;
+}
+
+fn put(st: *LaunchState, e: ArmEntry) void {
+    remove(st, e.model_dir, e.origin);
+    if (st.n == max_armed) return;
+    st.entries[st.n] = e;
+    st.n += 1;
+}
+
+fn remove(st: *LaunchState, model_dir: []const u8, origin: ArmOrigin) void {
+    var i: u8 = 0;
+    while (i < st.n) {
+        if (st.entries[i].origin == origin and dirMatches(st.entries[i].model_dir, model_dir)) {
+            st.n -= 1;
+            st.entries[i] = st.entries[st.n];
+        } else i += 1;
+    }
 }
 
 /// A layout-namespace suffix for the launch's vector on `model_dir` (hex, stable per vector and alpha), null when the
@@ -263,22 +321,24 @@ pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
 /// What a request asks a forward to steer with: all zero = the model as it was loaded.
 pub const Steer = @import("../../abi/plugin.zig").Glp;
 
-/// A vector the server holds loaded for requests to name: the launch's (`--glp`), or one read at runtime
-/// (`POST /v1/glp`). An entry is never moved or freed, so a request may hold it for as long as it runs.
+/// A vector the server holds loaded for requests to name: the launch's (`--glp`), or one of a model's list. An
+/// entry is never moved or freed, so a request may hold it for as long as it runs.
 pub const Loaded = struct {
     /// A hash of the directions: one file is one entry, whatever it is called or where it sits.
     id: u64,
+    /// The file it was read from, as a model's list names it; empty for one handed over already read.
+    path: []const u8,
     vector: *const Vector,
-    /// Armed for its model by `--glp`.
-    launch: bool,
-    /// The alpha a request that names none gets: the launch's, else the file's.
+    /// The alpha a request that names none gets: the list's or the launch's, else the file's.
     alpha_default: f32,
 };
 
-/// What the API shows of a loaded vector; the strings are the entry's and live as long as it does.
+/// What the API reads of a loaded vector; the strings are the entry's and live as long as it does.
 pub const Info = struct {
     id: u64,
     name: []const u8,
+    /// The file it was read from; empty for one handed over already read.
+    path: []const u8,
     layers: usize,
     first_layer: u32,
     last_layer: u32,
@@ -286,7 +346,6 @@ pub const Info = struct {
     alpha_default: f32,
     base_model: []const u8,
     hook: Hook,
-    launch: bool,
 };
 
 pub const max_loaded = 8;
@@ -304,21 +363,22 @@ pub const RegisterError = error{ GlpRefused, GlpLoadedSetFull, OutOfMemory };
 
 /// The launch's vector, among the ones a request may name.
 pub fn installLaunch(armed: Armed) RegisterError!void {
-    _ = try add(armed.vector, true, armed.alpha);
+    _ = try add(armed.vector, armed.alpha, null);
 }
 
-/// A vector the caller read, loaded for requests to name: one already loaded is its entry; a ninth is refused.
+/// A vector the caller read, loaded for requests to name: one already loaded keeps its alpha; a ninth is refused.
 /// The vector is kept, not copied.
 pub fn load(v: *const Vector) RegisterError!*const Loaded {
-    return add(v, false, v.alpha_default);
+    return add(v, null, null);
 }
 
-/// The vector at `path`, loaded for requests to name.
-pub fn register(gpa: std.mem.Allocator, io: std.Io, path: []const u8, why: []u8) RegisterError!*const Loaded {
+/// The vector at `path`, loaded for requests to name; `alpha` is the strength a request naming it without one
+/// gets (null: the file's own).
+pub fn register(gpa: std.mem.Allocator, io: std.Io, path: []const u8, alpha: ?f32, why: []u8) RegisterError!*const Loaded {
     const v = try gpa.create(Vector);
     errdefer gpa.destroy(v);
     v.* = try read(gpa, io, path, .residual_stream_post_layer, why);
-    const loaded = load(v) catch |e| {
+    const loaded = add(v, alpha, path) catch |e| {
         v.deinit(gpa);
         return e;
     };
@@ -329,22 +389,34 @@ pub fn register(gpa: std.mem.Allocator, io: std.Io, path: []const u8, why: []u8)
     return loaded;
 }
 
-fn add(v: *const Vector, launch: bool, alpha_default: f32) RegisterError!*const Loaded {
+/// Drops a loaded vector from the set a request may name. Its memory stays: a request may hold it while it runs.
+pub fn forget(id: u64) void {
+    const reg = registry_shared.get();
+    reg.mutex.lock();
+    defer reg.mutex.unlock();
+    var i: u8 = 0;
+    while (i < reg.n) {
+        if (reg.entries[i].?.id == id) {
+            reg.n -= 1;
+            reg.entries[i] = reg.entries[reg.n];
+        } else i += 1;
+    }
+}
+
+fn add(v: *const Vector, alpha_default: ?f32, from: ?[]const u8) RegisterError!*const Loaded {
     const reg = registry_shared.get();
     reg.mutex.lock();
     defer reg.mutex.unlock();
     const id = idOf(v);
+    const path = if (from) |p| std.heap.c_allocator.dupe(u8, p) catch return error.OutOfMemory else "";
     for (reg.entries[0..reg.n]) |e| if (e.?.id == id) {
-        // The same directions the launch arms: its alpha is what a request that names none gets.
-        if (launch) {
-            e.?.launch = true;
-            e.?.alpha_default = alpha_default;
-        }
+        if (alpha_default) |alpha| e.?.alpha_default = alpha;
+        if (e.?.path.len == 0) e.?.path = path;
         return e.?;
     };
     if (reg.n == max_loaded) return error.GlpLoadedSetFull;
     const entry = try std.heap.c_allocator.create(Loaded);
-    entry.* = .{ .id = id, .vector = v, .launch = launch, .alpha_default = alpha_default };
+    entry.* = .{ .id = id, .path = path, .vector = v, .alpha_default = alpha_default orelse v.alpha_default };
     reg.entries[reg.n] = entry;
     reg.n += 1;
     return entry;
@@ -377,27 +449,20 @@ pub fn find(id: u64) ?Info {
     return null;
 }
 
-/// Every loaded vector, the launch's first; `out` takes `max_loaded`.
-pub fn all(out: []Info) []Info {
+/// The loaded vector read from `path`: what a model's list names its entry by.
+pub fn findByPath(path: []const u8) ?Info {
     const reg = registry_shared.get();
     reg.mutex.lock();
     defer reg.mutex.unlock();
-    var n: usize = 0;
-    for (reg.entries[0..reg.n]) |e| if (e.?.launch) {
-        out[n] = info(e.?);
-        n += 1;
-    };
-    for (reg.entries[0..reg.n]) |e| if (!e.?.launch) {
-        out[n] = info(e.?);
-        n += 1;
-    };
-    return out[0..n];
+    for (reg.entries[0..reg.n]) |e| if (std.mem.eql(u8, e.?.path, path)) return info(e.?);
+    return null;
 }
 
 fn info(e: *const Loaded) Info {
     const v = e.vector;
     return .{
         .id = e.id,
+        .path = e.path,
         .name = v.name,
         .layers = v.layers.len,
         .first_layer = v.layers[0],
@@ -406,7 +471,6 @@ fn info(e: *const Loaded) Info {
         .alpha_default = e.alpha_default,
         .base_model = v.base_model,
         .hook = v.hook,
-        .launch = e.launch,
     };
 }
 
@@ -425,101 +489,13 @@ pub fn parseId(s: []const u8) ?u64 {
 // ── tests ──
 const testing = std.testing;
 
-const Value = union(enum) { str: []const u8, uint: u32, int: i32, float: f32, boolean: bool };
-const Kv = struct { key: []const u8, value: Value };
-const Dir = struct { name: []const u8, data: []const f32, ty: u32 = 0, dims: []const u64 = &.{}, at: ?u64 = null };
-
-fn putString(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    var len: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len, s.len, .little);
-    try out.appendSlice(a, &len);
-    try out.appendSlice(a, s);
-}
-
-/// A GGUF file: `kvs`, then one F32 tensor per `Dir`, 1-D unless `dims` says otherwise.
-fn ggufBytes(a: std.mem.Allocator, kvs: []const Kv, dirs: []const Dir, version: u32) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
-    try out.appendSlice(a, "GGUF");
-    var b: [8]u8 = undefined;
-    std.mem.writeInt(u32, b[0..4], version, .little);
-    try out.appendSlice(a, b[0..4]);
-    for ([_]u64{ dirs.len, kvs.len }) |n| {
-        std.mem.writeInt(u64, &b, n, .little);
-        try out.appendSlice(a, &b);
-    }
-    for (kvs) |kv| {
-        try putString(a, &out, kv.key);
-        var head: [8]u8 = undefined;
-        switch (kv.value) {
-            .str => |s| {
-                std.mem.writeInt(u32, head[0..4], 8, .little);
-                try out.appendSlice(a, head[0..4]);
-                try putString(a, &out, s);
-            },
-            .uint => |v| {
-                std.mem.writeInt(u32, head[0..4], 4, .little);
-                std.mem.writeInt(u32, head[4..8], v, .little);
-                try out.appendSlice(a, &head);
-            },
-            .int => |v| {
-                std.mem.writeInt(u32, head[0..4], 5, .little);
-                std.mem.writeInt(i32, head[4..8], v, .little);
-                try out.appendSlice(a, &head);
-            },
-            .float => |v| {
-                std.mem.writeInt(u32, head[0..4], 6, .little);
-                std.mem.writeInt(u32, head[4..8], @bitCast(v), .little);
-                try out.appendSlice(a, &head);
-            },
-            .boolean => |v| {
-                std.mem.writeInt(u32, head[0..4], 7, .little);
-                try out.appendSlice(a, head[0..4]);
-                try out.append(a, if (v) 1 else 0);
-            },
-        }
-    }
-    var offset: u64 = 0;
-    for (dirs) |d| {
-        const dims: []const u64 = if (d.dims.len > 0) d.dims else &.{d.data.len};
-        try putString(a, &out, d.name);
-        std.mem.writeInt(u32, b[0..4], @intCast(dims.len), .little);
-        try out.appendSlice(a, b[0..4]);
-        for (dims) |n| {
-            std.mem.writeInt(u64, &b, n, .little);
-            try out.appendSlice(a, &b);
-        }
-        std.mem.writeInt(u32, b[0..4], d.ty, .little);
-        try out.appendSlice(a, b[0..4]);
-        std.mem.writeInt(u64, &b, d.at orelse offset, .little);
-        try out.appendSlice(a, &b);
-        offset += d.data.len * 4;
-    }
-    while (out.items.len % 32 != 0) try out.append(a, 0);
-    for (dirs) |d| {
-        // A tensor given its own offset names bytes another one holds: the file carries them once.
-        if (d.at != null) continue;
-        for (d.data) |x| {
-            var e: [4]u8 = undefined;
-            std.mem.writeInt(u32, &e, @bitCast(x), .little);
-            try out.appendSlice(a, &e);
-        }
-    }
-    return out.toOwnedSlice(a);
-}
-
-/// `glp.content_sha256` as the writer leaves it: the direction tensors' bytes in layer order.
-fn contentHash(dirs: []const Dir) ![64]u8 {
-    var raw: [4096]u8 = undefined;
-    var n: usize = 0;
-    for (dirs) |d| for (d.data) |x| {
-        std.mem.writeInt(u32, raw[n..][0..4], @bitCast(x), .little);
-        n += 4;
-    };
-    var d: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(raw[0..n], &d, .{});
-    return std.fmt.bytesToHex(d, .lower);
-}
+// The files these tests read come from the shared writer (`sdk/testing/glp_file.zig`).
+const glp_file = @import("../testing/glp_file.zig");
+const Value = glp_file.Value;
+const Kv = glp_file.Kv;
+const Dir = glp_file.Dir;
+const ggufBytes = glp_file.bytes;
+const contentHash = glp_file.contentHash;
 
 const d1 = [_]f32{ 1, 0, 0, 0 };
 const d2 = [_]f32{ 0, 1, 0, 0 };
@@ -729,6 +705,36 @@ test "glp launch: the vector steers its model only, alpha overrides the file, an
     try testing.expect(launchFor("/models/base") == null);
 }
 
+test "glp arms: a model's own list arms it as the launch would, each model its own, and the launch's arm stands" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    defer setLaunch("", null);
+    const bytes = try ggufBytes(arena.allocator(), try goodKvs(arena.allocator(), &try contentHash(&good_dirs)), &good_dirs, 3);
+    var v = try parse(a, bytes, "v.gguf", post_layer, &why_buf);
+    defer v.deinit(a);
+    setLaunch("/models/base", .{ .vector = &v, .alpha = 1 });
+    // The list cannot arm a model the launch arms.
+    try testing.expect(!setSettings("/models/base", .{ .vector = &v, .alpha = 2 }));
+    try testing.expect(launchFor("/models/base").?.alpha == 1);
+    // Another model, armed by its list: both stand, each for its own dir, and the namespace follows.
+    try testing.expect(setSettings("/models/other", .{ .vector = &v, .alpha = 2 }));
+    try testing.expect(launchFor("/models/other").?.alpha == 2);
+    try testing.expect(launchFor("/models/third") == null);
+    var ns_buf: [64]u8 = undefined;
+    try testing.expect(launchNamespace(&ns_buf, "/models/other") != null);
+    // Armed again by its list the new arm replaces the old; cleared, nothing arms it, and the launch's stays.
+    try testing.expect(setSettings("/models/other", .{ .vector = &v, .alpha = 3 }));
+    try testing.expect(launchFor("/models/other").?.alpha == 3);
+    try testing.expect(setSettings("/models/other", null));
+    try testing.expect(launchFor("/models/other") == null);
+    try testing.expect(launchFor("/models/base").?.alpha == 1);
+    // A model its list armed first keeps the launch's arm alone.
+    try testing.expect(setSettings("/models/late", .{ .vector = &v, .alpha = 2 }));
+    setLaunch("/models/late", .{ .vector = &v, .alpha = 1 });
+    try testing.expect(launchFor("/models/late").?.alpha == 1 and armedOrigin("/models/late") == .launch);
+}
+
 test "glp loaded set: a file loads once under its content id, the launch's is one of them, and a full set refuses the next" {
     const a = std.heap.c_allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -764,33 +770,37 @@ test "glp loaded set: a file loads once under its content id, the launch's is on
     const bad_path = try std.fmt.allocPrint(aa, "{s}/bad.gguf", .{dir});
     var why: [512]u8 = undefined;
 
-    const first = try register(a, io, paths[0], &why);
-    try testing.expect(!first.launch and first.alpha_default == 4.0 and first.vector.layers.len == 1);
-    try testing.expect(try register(a, io, again_path, &why) == first);
-    const second = try register(a, io, paths[1], &why);
+    const first = try register(a, io, paths[0], null, &why);
+    try testing.expect(first.alpha_default == 4.0 and first.vector.layers.len == 1);
+    try testing.expect(try register(a, io, again_path, null, &why) == first);
+    // The same file named with its own alpha: still one entry, at that alpha.
+    try testing.expect(try register(a, io, again_path, 0.5, &why) == first and first.alpha_default == 0.5);
+    const second = try register(a, io, paths[1], null, &why);
     try testing.expect(second != first and second.id != first.id and second.vector.layers.len == 2);
     try testing.expectEqual(first.id, find(first.id).?.id);
     try testing.expectEqual(@as(usize, 2), find(second.id).?.layers);
     try testing.expect(find(0) == null and find(0xdead) == null);
-    var infos: [max_loaded]Info = undefined;
-    try testing.expectEqual(@as(usize, 2), all(&infos).len);
-    try testing.expectError(error.GlpRefused, register(a, io, bad_path, &why));
+    try testing.expectError(error.GlpRefused, register(a, io, bad_path, null, &why));
     try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&why, 0), "glp.mode") != null);
+    // No file at all: refused by name too.
+    const no_file = try std.fmt.allocPrint(aa, "{s}/no-such.gguf", .{dir});
+    try testing.expectError(error.GlpRefused, register(a, io, no_file, null, &why));
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&why, 0), "no-such.gguf: unreadable") != null);
 
     // The launch's vector is one of the set: the same directions are the same entry, at the launch's alpha.
     const v = try a.create(Vector);
     defer a.destroy(v);
     v.* = try parse(a, try ggufBytes(aa, try setKvs(aa, sets[0]), sets[0], 3), "v0.gguf", post_layer, &why);
-    try installLaunch(.{ .vector = v, .alpha = 0.5 });
-    const launch_info = find(idOf(v)).?;
-    try testing.expect(launch_info.launch and launch_info.alpha_default == 0.5);
-    try testing.expectEqual(@as(usize, 2), all(&infos).len);
+    try installLaunch(.{ .vector = v, .alpha = 0.25 });
+    try testing.expect(find(idOf(v)).?.alpha_default == 0.25);
 
-    for (paths[2 .. sets.len - 1]) |p| _ = try register(a, io, p, &why);
-    try testing.expectEqual(@as(usize, max_loaded), all(&infos).len);
-    // The launch's is listed first.
-    try testing.expect(infos[0].launch and !infos[1].launch);
-    try testing.expectError(error.GlpLoadedSetFull, register(a, io, paths[sets.len - 1], &why));
+    // A dropped entry frees its slot for the next vector.
+    forget(second.id);
+    try testing.expect(find(second.id) == null);
+    for (paths[2 .. sets.len - 1]) |p| _ = try register(a, io, p, null, &why);
+    _ = try register(a, io, paths[sets.len - 1], null, &why);
+    try testing.expectEqual(@as(u8, max_loaded), registry_shared.get().n);
+    try testing.expectError(error.GlpLoadedSetFull, register(a, io, paths[1], null, &why));
 }
 
 test "glp steer: the default state keys nothing; off, and every vector and alpha, key their own state" {

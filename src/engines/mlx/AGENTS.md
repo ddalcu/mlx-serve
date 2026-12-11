@@ -160,6 +160,7 @@ Attention + KV:
 - **A plugin's towers run through `VisionEncoder.plugin`** (`plugin/media.zig`, set when the table declares `MediaHooks`): the host keeps decoded RGB (`.plugin` mode), each item's run comes back beside its rows (`item_runs`), and a cached item's rows count only while its run is kept.
 - **A model whose per-request state lives OUTSIDE the KVCache needs enabled `CacheHooks.aux` for prefix-cache reuse AND a `Transformer.deinit` arm.** `openDirAbsolute` on an empty/relative path is ReleaseFast UB — guard every site.
 - **A request's own GLP state is one state per forward** (`Forward.glp`): the slot never joins a batch (`BatchVerdict.glp`) and its `cache_variant` is the steering's key, so the prefix cache is neither read nor written. Guards: `batchVerdict: a request steered with a GLP state of its own never joins a group`, `tests/test_glp.sh`.
+- **A model's saved GLP list arms its load when `--glp` did not** (`host/registry/glp_settings.zig` `listArm`, keyed by shape, first entry default): a default that cannot apply refuses the load by name; the launch's arm stands alone. Guards: `armFromRows`, `tests/test_glp.sh`.
 
 Spec decode:
 - **Verify invariant** (all drafters): `cache.step = prompt_len + emitted`, t1 NOT in cache on entry, verify input `[t1, draft…]`, partial-accept correction from ORIGINAL `verify_logits[accepted]`.

@@ -260,6 +260,8 @@ test {
     _ = @import("sdk/spec/rounds.zig");
     _ = @import("sdk/blocks/attention/kv_quant.zig");
     _ = @import("host/registry/model_settings.zig");
+    _ = @import("host/registry/glp_settings.zig");
+    _ = @import("sdk/testing/glp_file.zig");
     _ = @import("host/registry/load_progress.zig");
     _ = @import("plugins/gemma4/assistant_drafter.zig");
     _ = @import("engines/mlx/spec/dflash/dflash.zig");

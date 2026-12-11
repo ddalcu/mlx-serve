@@ -74,9 +74,9 @@ class ServerManager: ObservableObject {
     @Published var batching: BatchingInfo?
     /// The Thunderbolt cluster this server hosts, from `/props`; nil when it hosts none.
     @Published var cluster: ClusterInfo?
-    /// The launch vector the loaded model is steered by, from `/props`; nil
-    /// when it was launched without `--glp`.
-    @Published var glpDefault: GlpDefault?
+    /// The loaded model's GLP default and vector list, from `/props`; nil when
+    /// it has none.
+    @Published var glpProps: GlpProps?
     @Published var port: UInt16 = 11234
     @Published var currentModelPath: String = ""
     @Published var lastError: String = ""
@@ -359,7 +359,7 @@ class ServerManager: ObservableObject {
         memoryInfo = nil
         specCost = nil
         batching = nil
-        glpDefault = nil
+        glpProps = nil
     }
 
     /// Distill a crashed server's stderr tail into one human-meaningful line for
@@ -689,14 +689,14 @@ class ServerManager: ObservableObject {
         }
     }
 
-    private func refreshStatus() async {
+    func refreshStatus() async {
         if let props = try? await api.fetchProps(port: port) {
             var memory = props.memory
             memory.gpuLimitBytes = SystemMetrics.gpuMemoryLimitBytes()
             memoryInfo = memory
             specCost = props.specCost
             batching = props.batching
-            if glpDefault != props.glp { glpDefault = props.glp }
+            if glpProps != props.glp { glpProps = props.glp }
             noteCluster(props.cluster)
             await noteRegistryGeneration(props.registryGeneration)
         }

@@ -102,6 +102,8 @@ test {
     _ = @import("sdk/util/token_scan.zig");
     _ = @import("sdk/spec/rounds.zig");
     _ = @import("host/registry/model_settings.zig");
+    _ = @import("host/registry/glp_settings.zig");
+    _ = @import("sdk/testing/glp_file.zig");
     _ = @import("host/registry/load_progress.zig");
     _ = @import("engines/mlx/spec/dflash/dflash.zig");
     _ = @import("engines/mlx/spec/dflash/lilicorr.zig");

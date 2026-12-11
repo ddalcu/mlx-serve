@@ -274,12 +274,12 @@ const apiReference = [
   {
     method: "GET",
     path: "/v1/glp",
-    description: N("Loaded GLP steering vectors"),
+    description: N("A model's GLP steering vectors and default"),
   },
   {
     method: "POST",
     path: "/v1/glp",
-    description: N("Load a GLP steering vector by absolute path"),
+    description: N("Replace a model's GLP steering vector list"),
   },
   {
     method: "POST",

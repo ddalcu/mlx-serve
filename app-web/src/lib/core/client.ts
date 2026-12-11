@@ -44,7 +44,8 @@ function normalizeBaseUrl(input: string): string {
   url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/v1$/, "");
   return url.toString().replace(/\/+$/, "");
 }
-export type RequestOptions = { signal?: AbortSignal; timeoutMs?: number; };
+/** `query` rides beside a validated route, encoded: a route itself never carries a query string. */
+export type RequestOptions = { signal?: AbortSignal; timeoutMs?: number; query?: Record<string, string> };
 
 export type ClientOptions = RequestOptions & { apiKey?: string; fetch?: typeof fetch; onRequestFinished?: (path: string, method: string) => void; };
 
@@ -137,6 +138,7 @@ class Client {
   async open(path: string, init: RequestInit = {}, options: RequestOptions = {}): Promise<OpenResponse> {
     if (path !== "/metrics.json" && !/^\/(?!\/)[a-zA-Z0-9/_-]+$/.test(path))
       throw new StudioError("protocol", t("Invalid API route."));
+    if (options.query) path += "?" + new URLSearchParams(options.query);
     const controller = new AbortController();
     const signals = [this.options.signal, options.signal].filter(
       (s): s is AbortSignal => !!s,

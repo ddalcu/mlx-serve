@@ -484,14 +484,14 @@ pub fn handleConnection(
         return;
     }
     if (isRoute(path, "/v1/glp")) {
-        // The vectors a request may steer with: read before any model resolution, like the other status routes.
+        // A model's vectors: read before any model resolution, like the other status routes.
         const glp_api = @import("../api/glp.zig");
         if (std.mem.eql(u8, method, "GET")) {
-            try glp_api.handleList(allocator, stream);
+            try glp_api.handleGet(allocator, stream, raw_path);
             return;
         }
         if (std.mem.eql(u8, method, "POST")) {
-            try glp_api.handleAdd(allocator, stream, request_body);
+            try glp_api.handlePut(allocator, stream, request_body);
             return;
         }
         try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "GET or POST /v1/glp", 405);

@@ -3349,7 +3349,7 @@ struct ChatDetailView: View {
         // answer it. `.id` keeps its remembered on-state per conversation.
         // The on-device model has no GLP, so the control would only lie there.
         if !appState.useAppleModel {
-            GlpControl(choice: $glpChoice).id(sessionId)
+            GlpControl(modelId: server.chatRequestModelId(selectedPath: appState.selectedModelPath), choice: $glpChoice).id(sessionId)
         }
         // The recovery goes where the problem is DISCOVERED: the pill's dot
         // going grey is the only thing that says the server is down, so the fix

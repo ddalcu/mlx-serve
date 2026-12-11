@@ -23,6 +23,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "gguf_claim", "sdk/quant/gguf/claim.zig" },
     .{ "glp_launch", "sdk/weights/glp.zig" },
     .{ "glp_registry", "sdk/weights/glp.zig" },
+    .{ "glp_settings", "host/registry/glp_settings.zig" },
     .{ "h3_cluster", "plugins/minimax_h3/cluster.zig" },
     .{ "h3_residents", "plugins/minimax_h3/h3.zig" },
     .{ "hot_cache_mem_resolved", "engines/mlx/admission/hot_cache_plan.zig" },

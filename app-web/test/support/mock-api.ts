@@ -43,7 +43,17 @@ export function mockApi(models: object[] = [chatModel, otherModel]) {
   /** A scripted failure for the next media request (any media route), else it succeeds. */
   const failures: { status: number; error: string }[] = [];
   /** What GET /metrics.json answers: a feed, or null for a server started without --metrics. */
-  const state: { metrics: Metrics | null; props: Record<string, unknown>; glp: object[]; glpError: string | null } = { metrics: null, props: {}, glp: [], glpError: null };
+  const state: {
+    metrics: Metrics | null;
+    props: Record<string, unknown>;
+    glp: Record<string, unknown>[];
+    glpDefault: object | null;
+    glpError: string | null;
+    /** What a save answers, and every read repeats while it lasts: a resident model reloading for its new default. */
+    glpReload: "none" | "reloading";
+    /** Whether `/props` carries the resident model's GLP: a model that is not resident has none there. */
+    glpResident: boolean;
+  } = { metrics: null, props: {}, glp: [], glpDefault: null, glpError: null, glpReload: "none", glpResident: true };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const sse = (frames: object[]) => {
     const encoder = new TextEncoder();
@@ -56,21 +66,56 @@ export function mockApi(models: object[] = [chatModel, otherModel]) {
     return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
   };
   const progress = (steps: number) => Array.from({ length: steps }, (_, i) => ({ type: "progress", step: i + 1, total: steps, stage: "working" }));
+
+  /** `GET /v1/glp`: the model's list, and whether a reload a save started is still under way. */
+  const glpView = () => {
+    const reloading = state.glpReload === "reloading";
+    return {
+      model: "m/chat",
+      key: "glp",
+      takes_vectors: true,
+      loaded: !reloading,
+      loading: reloading,
+      default: state.glpDefault,
+      vectors: state.glp,
+      reload: state.glpReload,
+    };
+  };
   const fetch = async (input: string | URL | Request, init: RequestInit = {}) => {
     const path = new URL(String(input)).pathname;
     const body = typeof init.body === "string" ? JSON.parse(init.body) : init.body;
     requests.push({ path, method: init.method ?? "GET", body });
     if (path === "/health") return json({ status: "ok" });
     if (path === "/api/version") return json({ version: "9.9.9" });
-    if (path === "/props") return json({ memory: { active_bytes: 2 * 1024 ** 3 }, ...state.props });
+    if (path === "/props") {
+      const glp = state.props.glp ?? (state.glpResident ? { default: state.glpDefault, vectors: state.glp } : undefined);
+      return json({ memory: { active_bytes: 2 * 1024 ** 3 }, ...state.props, glp });
+    }
     if (path === "/v1/glp") {
       if (init.method === "POST") {
         if (state.glpError) return json({ error: { message: state.glpError } }, 400);
-        const row = { id: (0xabc000 + state.glp.length).toString(16).padStart(16, "0"), name: String(body?.path ?? "vector").split("/").at(-1), layers: 2, first_layer: 0, last_layer: 1, width: 8, alpha_default: 1, base_model: "m/chat", hook: "resid", launch: false };
-        state.glp.push(row);
-        return json(row);
+        const entries: { path: string; alpha?: number }[] = Array.isArray(body?.vectors) ? body.vectors : [];
+        const vectors = entries.map((entry, i) => {
+          const existing = state.glp.find((v) => v.path === entry.path);
+          return {
+            id: existing?.id ?? (0xabc000 + i).toString(16).padStart(16, "0"),
+            path: entry.path,
+            name: existing?.name ?? String(entry.path).split("/").at(-1),
+            layers: existing?.layers ?? 2,
+            first_layer: existing?.first_layer ?? 0,
+            last_layer: existing?.last_layer ?? 1,
+            width: existing?.width ?? 8,
+            alpha: entry.alpha ?? existing?.alpha ?? 1,
+            default: i === 0,
+            problem: existing?.problem ?? null,
+          };
+        });
+        state.glp = vectors;
+        state.glpDefault = vectors[0] ?? null;
+        state.props = { ...state.props, glp: { default: state.glpDefault, vectors } };
+        return json({ ...glpView(), model: body?.model ?? "m/chat", vectors });
       }
-      return json({ data: state.glp });
+      return json(glpView());
     }
     if (path === "/v1/models") return json({ data: models });
     if (path === "/metrics.json") return state.metrics ? json(state.metrics) : json({ error: { message: "metrics disabled" } }, 503);

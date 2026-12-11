@@ -45,8 +45,9 @@ directions, `direction.N` for layer `N`, applied in project mode at `residual_st
 runs as `h <- h - alpha (h . d) d` at the output of each steered layer. `--glp-alpha` overrides the file's
 `glp.alpha_default`; `0` is the stock model, bit for bit. Served on `qwen4_exp` packs (Qwen3.8-Flash-Next, Qwen4,
 Qwen4-MoE), where a direction is `hc_count x hidden_size` wide (the concatenated hyper-connection streams); it needs
-`--model`, and a model whose plugin takes no vector is refused before a weight is read. `GET /props` reports what is
-armed: `"glp": {"name", "layers", "first_layer", "last_layer", "alpha", "hook"}`. The MTP drafter runs unsteered, so
+`--model`, and a model whose plugin takes no vector is refused before a weight is read. `GET /props` reports the
+resident model's default and list: `"glp": {"default": {"id", "name", "layers", "first_layer", "last_layer",
+"alpha", "hook"} | null, "vectors": [...]}`. The MTP drafter runs unsteered, so
 a steered prompt accepts fewer of its drafts: speed, not output (the steered model verifies every token).
 
 The launch refuses a file by name rather than steer with it another way: no `glp.mode` or a mode other than `project`
@@ -62,12 +63,21 @@ layer for every request.
 
 A request picks its own steering without a reload, with a `"glp"` field on `/v1/chat/completions` and
 `/v1/completions`: `false` is the model without its vector, bit for bit; `{"id", "alpha"}` is one of the server's
-loaded vectors at that strength, where an omitted `id` is the launch's, an omitted `alpha` the vector's
-`alpha_default`, and `0` the stock model. A request that sends no field gets what the model was loaded with. `GET
-/v1/glp` lists the loaded vectors, the launch's first: `{"data": [{"id", "name", "layers", "first_layer",
-"last_layer", "width", "alpha_default", "base_model", "hook", "launch"}]}`; `POST /v1/glp` with `{"path": "<file>"}`
-reads one more from the server's disk (loopback only, 403 from another machine; eight at once, then 409) and answers
-with its row, or with the reader's reason as a 400. Every answer to a request that set the field says what steered
+loaded vectors at that strength, where an omitted `id` is the model's default, an omitted `alpha` the vector's
+`alpha_default`, and `0` the stock model. A request that sends no field gets what the model was loaded with.
+
+A model also has its own vector list, persisted in `~/.mlx-serve/glp.json` under its shape
+(`<model_type>:<stream width>x<layers>`), so every quantization of a model shares it. Its first readable entry is the
+default and arms the model's next load when `--glp` did not arm it; the launch's vector wins. `GET
+/v1/glp[?model=<id>]` answers `{"model", "key", "takes_vectors", "loaded", "loading", "default", "vectors",
+"reload"}`; a default on a model that is not resident is the one its next load takes. Each vector row carries `id`
+(16 hex digits, or null when its file cannot be read), `path`, `name`, `layers`, `first_layer`, `last_layer`,
+`width`, `alpha`, `default` and `problem`. `POST /v1/glp` with `{"model": "<id>", "vectors": [{"path": "<file>",
+"alpha": 1.0}, ...]}` replaces the whole list (loopback only, 403 from another machine). Every file is read and
+checked against the model now: an unreadable or misfit vector is a 400 naming it and nothing is saved. A changed
+default reloads a resident model by itself, after the reply in flight when there is one, and the answer's `reload` is
+`"reloading"` until that ends; an empty list removes the model's steering. Eight vectors may be loaded at once, then
+409. Every answer to a request that set the field says what steered
 it, `X-Glp: off` or `X-Glp: vector=<id>; alpha=<alpha>`, on the stream and the plain body alike. The field is refused
 by name rather than steered another way: `true` or another shape, an unknown key, an id that is not one of the listed
 16 hex digits or names no loaded vector, a vector of another width or past the model's depth, and a model whose plugin
