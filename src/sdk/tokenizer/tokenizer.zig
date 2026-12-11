@@ -8,6 +8,7 @@ pub const loadTokenizer = @import("load.zig").loadTokenizer;
 pub const loadTiktoken = @import("load.zig").loadTiktoken;
 pub const loadTokenizerAny = @import("load.zig").loadTokenizerAny;
 const isolatedRunsPreTokenize = @import("pretokenize.zig").isolatedRunsPreTokenize;
+const isolatedRunsPreTokenizeSlices = @import("pretokenize.zig").isolatedRunsPreTokenizeSlices;
 const buildBytesToUnicode = @import("pretokenize.zig").buildBytesToUnicode;
 const MetaspacePrepend = @import("load.zig").MetaspacePrepend;
 const byteTokenValue = @import("load.zig").byteTokenValue;
@@ -193,6 +194,12 @@ pub const Tokenizer = struct {
         lex: []Cand,
 
         pub const Cand = struct { bytes: []const u8, id: u32 };
+
+        pub fn maxBytesLen(self: *const SpecialIndex) usize {
+            var m: usize = 0;
+            for (self.cands) |c| m = @max(m, c.bytes.len);
+            return m;
+        }
 
         pub fn init(allocator: std.mem.Allocator, specials: *const std.StringHashMap(u32)) !SpecialIndex {
             const cands = try allocator.alloc(Cand, specials.count());
@@ -473,10 +480,22 @@ pub const Tokenizer = struct {
         const index = try self.specialIndex(allocator, &local_index);
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(allocator);
+        var trigger: [256]bool = @splat(false);
+        trigger[CONTROL_START[0]] = true;
+        for (index.cands) |c| {
+            if (c.bytes.len == 0) continue;
+            const marked = (c.id != 0 and std.mem.indexOfScalar(u32, marks.ids, c.id) != null) or
+                if (marks.template) |t| self.isControlToken(c, t) else false;
+            if (marked) trigger[c.bytes[0]] = true;
+        }
         var copied: usize = 0;
         var pos: usize = 0;
         scan: while (pos < text.len) {
-            if (std.mem.startsWith(u8, text[pos..], CONTROL_START) or std.mem.startsWith(u8, text[pos..], CONTROL_END)) {
+            if (!trigger[text[pos]]) {
+                pos += 1;
+                continue;
+            }
+            if (text[pos] == CONTROL_START[0] and (std.mem.startsWith(u8, text[pos..], CONTROL_START) or std.mem.startsWith(u8, text[pos..], CONTROL_END))) {
                 try out.appendSlice(allocator, text[copied..pos]);
                 pos += CONTROL_START.len;
                 copied = pos;
@@ -505,19 +524,64 @@ pub const Tokenizer = struct {
     /// `encode` of a chat rendered from `markControlTokens` content (transformers' `encode_marked_chat`): a
     /// marked token encodes as plain text, piece by piece; a lone marker (a template string op split the pair)
     /// is dropped but still ends the piece, so text on either side cannot join into a special.
+    /// Safe byte-to-token prefix checkpoint inside an ordinary byte-level BPE segment.
+    /// At `byte_off`, the previous word ended with `\n` and the next word starts with an ASCII
+    /// letter, outside any special token or control-marker span; any text identical on
+    /// `[0 .. byte_off + margin]` is guaranteed to produce the exact same prefix `tokens[0..tok_off]`.
+    pub const PrefixCheckpoint = struct {
+        byte_off: u32,
+        tok_off: u32,
+    };
+
+    pub const PREFIX_CHECKPOINT_STRIDE: usize = 2048;
+
+    /// Lookahead margin (in bytes past `byte_off`) needed to prove no special token,
+    /// control marker, or pre-tokenizer lookahead can cross a `PrefixCheckpoint`.
+    pub fn prefixCheckpointMargin(self: *const Tokenizer) usize {
+        var max_sp: usize = CONTROL_START.len;
+        if (self.special_index) |*idx| {
+            max_sp = @max(max_sp, idx.maxBytesLen());
+        } else {
+            var it = self.special_tokens.keyIterator();
+            while (it.next()) |k| max_sp = @max(max_sp, k.*.len);
+        }
+        return max_sp + 16;
+    }
+
+    pub fn supportsPrefixCheckpoints(self: *const Tokenizer) bool {
+        return self.tok_type == .byte_level_bpe and !self.nfc;
+    }
+
     pub fn encodeMarked(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+        return self.encodeMarkedWithCheckpoints(allocator, text, null);
+    }
+
+    /// Like `encodeMarked`, optionally recording sparse `PrefixCheckpoint`s (in `text` byte offsets
+    /// and returned-slice token offsets) when `checkpoints != null` and `supportsPrefixCheckpoints()`.
+    pub fn encodeMarkedWithCheckpoints(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        checkpoints: ?*std.ArrayList(PrefixCheckpoint),
+    ) ![]u32 {
         const prefix = CONTROL_START[0..3]; // both markers share it; the 4th byte tells them apart
         var local_index: ?SpecialIndex = null;
         defer if (local_index) |*x| x.deinit(allocator);
         const index = try self.specialIndex(allocator, &local_index);
         var out = std.ArrayList(u32).empty;
         errdefer out.deinit(allocator);
+        const want_cp = checkpoints != null and self.supportsPrefixCheckpoints() and text.len <= std.math.maxInt(u32);
+        var last_cp_byte: usize = 0;
         var piece: usize = 0;
         var pos: usize = 0;
         while (std.mem.indexOfPos(u8, text, pos, prefix)) |at| {
             pos = at + 1;
             if (at + CONTROL_START.len > text.len or (text[at + 3] != CONTROL_START[3] and text[at + 3] != CONTROL_END[3])) continue;
-            try self.appendEncoded(allocator, &out, text[piece..at], piece == 0, false);
+            if (want_cp) {
+                try self.appendEncodedWithCheckpoints(allocator, &out, text[piece..at], piece, piece == 0, index, checkpoints.?, &last_cp_byte);
+            } else {
+                try self.appendEncoded(allocator, &out, text[piece..at], piece == 0, false);
+            }
             pos = at + CONTROL_START.len;
             piece = pos;
             if (text[at + 3] != CONTROL_START[3] or pos == text.len) continue;
@@ -528,8 +592,45 @@ pub const Tokenizer = struct {
             pos += len + CONTROL_END.len;
             piece = pos;
         }
-        try self.appendEncoded(allocator, &out, text[piece..], piece == 0, false);
+        if (want_cp) {
+            try self.appendEncodedWithCheckpoints(allocator, &out, text[piece..], piece, piece == 0, index, checkpoints.?, &last_cp_byte);
+        } else {
+            try self.appendEncoded(allocator, &out, text[piece..], piece == 0, false);
+        }
         return out.toOwnedSlice(allocator);
+    }
+
+    fn appendEncodedWithCheckpoints(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        out: *std.ArrayList(u32),
+        text: []const u8,
+        base_byte_off: usize,
+        at_start: bool,
+        index: *const SpecialIndex,
+        checkpoints: *std.ArrayList(PrefixCheckpoint),
+        last_cp_byte: *usize,
+    ) !void {
+        _ = at_start;
+        if (text.len == 0) return;
+        var pos: usize = 0;
+        var seg_start: usize = 0;
+        while (pos < text.len) {
+            const matched = index.longestAt(text[pos..]);
+            if (matched) |m| {
+                if (pos > seg_start) {
+                    try self.encodeByteLevelInto(allocator, text[seg_start..pos], base_byte_off + seg_start, out, checkpoints, last_cp_byte);
+                }
+                try out.append(allocator, m.id);
+                pos += m.bytes.len;
+                seg_start = pos;
+            } else {
+                pos += 1;
+            }
+        }
+        if (seg_start < text.len) {
+            try self.encodeByteLevelInto(allocator, text[seg_start..], base_byte_off + seg_start, out, checkpoints, last_cp_byte);
+        }
     }
 
     fn appendEncoded(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), text: []const u8, at_start: bool, as_text: bool) !void {
@@ -796,17 +897,25 @@ pub const Tokenizer = struct {
     // ── Byte-level BPE (GPT-2/Qwen3-style) ──
 
     fn encodeByteLevel(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
-        // Pre-tokenize using GPT-2 regex pattern (hand-coded state machine)
-        var words = std.ArrayList([]const u8).empty;
-        defer {
-            for (words.items) |w| allocator.free(w);
-            words.deinit(allocator);
-        }
-        try isolatedRunsPreTokenize(allocator, text, self.pretok_style, self.digit_group, self.isolated_runs, &words);
-
-        // For each word: map bytes to unicode chars, then BPE merge, then look up vocab
         var all_ids = std.ArrayList(u32).empty;
         errdefer all_ids.deinit(allocator);
+        var dummy_last: usize = 0;
+        try self.encodeByteLevelInto(allocator, text, 0, &all_ids, null, &dummy_last);
+        return all_ids.toOwnedSlice(allocator);
+    }
+
+    fn encodeByteLevelInto(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        base_byte_off: usize,
+        all_ids: *std.ArrayList(u32),
+        checkpoints: ?*std.ArrayList(PrefixCheckpoint),
+        last_cp_byte: *usize,
+    ) !void {
+        var words = std.ArrayList([]const u8).empty;
+        defer words.deinit(allocator);
+        try isolatedRunsPreTokenizeSlices(allocator, text, self.pretok_style, self.digit_group, self.isolated_runs, &words);
 
         var unicode_str = std.ArrayList(u8).empty;
         defer unicode_str.deinit(allocator);
@@ -814,34 +923,47 @@ pub const Tokenizer = struct {
         // A word's ids depend on its bytes alone: a text's repeats copy its first encoding.
         var seen: std.StringHashMapUnmanaged(struct { at: u32, len: u32 }) = .empty;
         defer seen.deinit(allocator);
-        // Each word merges into its own list (an unk fuses only within its word), the buffers reused across words.
         var scratch: BpeScratch = .{};
         defer scratch.deinit(allocator);
         var word_ids: std.ArrayList(u32) = .empty;
         defer word_ids.deinit(allocator);
 
+        var byte_pos: usize = 0;
+        var prev_ended_nl = false;
         for (words.items) |word| {
+            if (checkpoints) |cps| {
+                const abs_off = base_byte_off + byte_pos;
+                if (prev_ended_nl and word.len > 0 and std.ascii.isAlphabetic(word[0]) and
+                    abs_off >= last_cp_byte.* + PREFIX_CHECKPOINT_STRIDE and
+                    all_ids.items.len > 0 and all_ids.items.len <= std.math.maxInt(u32))
+                {
+                    try cps.append(allocator, .{
+                        .byte_off = @intCast(abs_off),
+                        .tok_off = @intCast(all_ids.items.len),
+                    });
+                    last_cp_byte.* = abs_off;
+                }
+            }
             const got = try seen.getOrPut(allocator, word);
             if (got.found_existing) {
                 const s = got.value_ptr.*;
                 try all_ids.ensureUnusedCapacity(allocator, s.len);
                 all_ids.appendSliceAssumeCapacity(all_ids.items[s.at..][0..s.len]);
-                continue;
+            } else {
+                got.value_ptr.* = .{ .at = @intCast(all_ids.items.len), .len = 0 };
+                unicode_str.clearRetainingCapacity();
+                try unicode_str.ensureTotalCapacity(allocator, word.len * 2);
+                const out_len = expandByteLevelWord(unicode_str.allocatedSlice(), word);
+                unicode_str.items.len = out_len;
+
+                word_ids.clearRetainingCapacity();
+                try self.bpeMergeInto(allocator, &scratch, unicode_str.items, &word_ids);
+                try all_ids.appendSlice(allocator, word_ids.items);
+                got.value_ptr.len = @intCast(word_ids.items.len);
             }
-            got.value_ptr.* = .{ .at = @intCast(all_ids.items.len), .len = 0 };
-            unicode_str.clearRetainingCapacity();
-            try unicode_str.ensureTotalCapacity(allocator, word.len * 2);
-            const out_len = expandByteLevelWord(unicode_str.allocatedSlice(), word);
-            unicode_str.items.len = out_len;
-
-            // BPE merge on the unicode string
-            word_ids.clearRetainingCapacity();
-            try self.bpeMergeInto(allocator, &scratch, unicode_str.items, &word_ids);
-            try all_ids.appendSlice(allocator, word_ids.items);
-            got.value_ptr.len = @intCast(word_ids.items.len);
+            byte_pos += word.len;
+            prev_ended_nl = word.len > 0 and word[word.len - 1] == '\n';
         }
-
-        return all_ids.toOwnedSlice(allocator);
     }
 
     /// Writes the GPT-2 byte-level expansion of `word` into `dst` (which must hold `word.len * 2`

@@ -11,6 +11,7 @@ pub const Message = @import("types.zig").Message;
 pub const ChatConfig = @import("types.zig").ChatConfig;
 pub const loadChatConfig = @import("template_load.zig").loadChatConfig;
 pub const formatChat = @import("template_load.zig").formatChat;
+pub const renderMarkedChat = @import("template_load.zig").renderMarkedChat;
 pub const renderChatTemplate = @import("render.zig").renderChatTemplate;
 pub const serializeMessagesJson = @import("serialize.zig").serializeMessagesJson;
 pub const serializeMessagesJsonFor = @import("serialize.zig").serializeMessagesJsonFor;

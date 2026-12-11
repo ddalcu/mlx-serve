@@ -27,6 +27,7 @@
 
 const std = @import("std");
 const chat_mod = @import("../chat/chat.zig");
+const PrefixCheckpoint = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.PrefixCheckpoint;
 
 pub const TokenizeCache = struct {
     allocator: std.mem.Allocator,
@@ -42,10 +43,33 @@ pub const TokenizeCache = struct {
     /// `last_used` so LRU eviction is well-defined under any ordering.
     counter: u64 = 0,
 
+    /// Minimum rendered byte length to retain prefix checkpoints (4 KB).
+    pub const MIN_PREFIX_BYTES: usize = 4096;
+    /// Maximum rendered byte length retained per entry (8 MB, ~2.5M tokens).
+    pub const MAX_PREFIX_BYTES: usize = 8 * 1024 * 1024;
+
+    pub const PrefixMatch = struct {
+        prefix_tokens: []u32,
+        prefix_checkpoints: []PrefixCheckpoint,
+        byte_off: usize,
+        bos_prepended: bool,
+    };
+
     pub const Entry = struct {
         key: u64,
         tokens: []u32,
         last_used: u64,
+        /// Optional rendered prompt + sparse checkpoints for bit-exact prefix reuse.
+        rendered: ?[]u8 = null,
+        checkpoints: ?[]PrefixCheckpoint = null,
+        add_bos: bool = false,
+        bos_prepended: bool = false,
+
+        fn deinitFields(self: *Entry, allocator: std.mem.Allocator) void {
+            allocator.free(self.tokens);
+            if (self.rendered) |r| allocator.free(r);
+            if (self.checkpoints) |c| allocator.free(c);
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator, capacity: u32) TokenizeCache {
@@ -53,7 +77,7 @@ pub const TokenizeCache = struct {
     }
 
     pub fn deinit(self: *TokenizeCache) void {
-        for (self.entries.items) |*e| self.allocator.free(e.tokens);
+        for (self.entries.items) |*e| e.deinitFields(self.allocator);
         self.entries.deinit(self.allocator);
     }
 
@@ -129,12 +153,100 @@ pub const TokenizeCache = struct {
     /// Insert `tokens` under `key`, evicting the LRU entry if at capacity.
     /// The cache makes its own copy of `tokens` — caller retains ownership
     /// of the input slice.
+    fn commonPrefixLen(a: []const u8, b: []const u8) usize {
+        const n = @min(a.len, b.len);
+        var i: usize = 0;
+        const step = @sizeOf(usize);
+        while (i + step <= n) : (i += step) {
+            const va = std.mem.readInt(usize, a[i..][0..step], .little);
+            const vb = std.mem.readInt(usize, b[i..][0..step], .little);
+            if (va != vb) break;
+        }
+        while (i < n and a[i] == b[i]) : (i += 1) {}
+        return i;
+    }
+
+    /// Find the longest safe prefix checkpoint among cached entries whose rendered text
+    /// matches `rendered` past `cp.byte_off + margin`. Returns a freshly allocated copy of
+    /// the matching prefix token IDs (including any BOS token already prepended) and the
+    /// byte offset in `rendered` where tail tokenization resumes.
+    pub fn getPrefix(
+        self: *TokenizeCache,
+        io: std.Io,
+        rendered: []const u8,
+        add_bos: bool,
+        margin: usize,
+        allocator: std.mem.Allocator,
+    ) !?PrefixMatch {
+        if (self.capacity == 0 or rendered.len < MIN_PREFIX_BYTES) return null;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var best_idx: ?usize = null;
+        var best_cp_count: usize = 0;
+        var best_byte: usize = 0;
+        var best_tok: usize = 0;
+        for (self.entries.items, 0..) |*e, idx| {
+            if (e.add_bos != add_bos) continue;
+            const prev = e.rendered orelse continue;
+            const cps = e.checkpoints orelse continue;
+            if (cps.len == 0 or prev.len < 64) continue;
+            if (!std.mem.eql(u8, prev[0..64], rendered[0..64])) continue;
+            const lcp = commonPrefixLen(prev, rendered);
+            if (lcp <= margin or lcp < MIN_PREFIX_BYTES) continue;
+            const limit = lcp - margin;
+            // Binary search largest checkpoint with byte_off <= limit.
+            var lo: usize = 0;
+            var hi: usize = cps.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (cps[mid].byte_off <= limit) lo = mid + 1 else hi = mid;
+            }
+            if (lo == 0) continue;
+            const cp = cps[lo - 1];
+            const tok_off: usize = @as(usize, cp.tok_off) + @as(usize, @intFromBool(e.bos_prepended));
+            if (tok_off == 0 or tok_off > e.tokens.len) continue;
+            if (cp.byte_off > best_byte) {
+                best_idx = idx;
+                best_cp_count = lo;
+                best_byte = cp.byte_off;
+                best_tok = tok_off;
+            }
+        }
+        const idx = best_idx orelse return null;
+        self.counter += 1;
+        const hit = &self.entries.items[idx];
+        hit.last_used = self.counter;
+        const prefix_tokens = try allocator.dupe(u32, hit.tokens[0..best_tok]);
+        errdefer allocator.free(prefix_tokens);
+        const prefix_checkpoints = try allocator.dupe(PrefixCheckpoint, hit.checkpoints.?[0..best_cp_count]);
+        return .{
+            .prefix_tokens = prefix_tokens,
+            .prefix_checkpoints = prefix_checkpoints,
+            .byte_off = best_byte,
+            .bos_prepended = hit.bos_prepended,
+        };
+    }
+
+    /// Insert `tokens` under `key`, evicting the LRU entry if at capacity.
+    /// The cache makes its own copy of `tokens` — caller retains ownership
+    /// of the input slice.
     pub fn put(self: *TokenizeCache, io: std.Io, key: u64, tokens: []const u32) !void {
+        return self.putWithPrefix(io, key, tokens, null, null, false, false);
+    }
+
+    pub fn putWithPrefix(
+        self: *TokenizeCache,
+        io: std.Io,
+        key: u64,
+        tokens: []const u32,
+        rendered: ?[]const u8,
+        checkpoints: ?[]const PrefixCheckpoint,
+        add_bos: bool,
+        bos_prepended: bool,
+    ) !void {
         if (self.capacity == 0) return;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        // Skip if already present (rare race: two requests with same key
-        // both miss + both put). Either copy is fine; keep the first.
         for (self.entries.items) |*e| {
             if (e.key == key) {
                 self.counter += 1;
@@ -144,8 +256,26 @@ pub const TokenizeCache = struct {
         }
         const owned = try self.allocator.dupe(u32, tokens);
         errdefer self.allocator.free(owned);
+        const keep_prefix = rendered != null and checkpoints != null and checkpoints.?.len > 0 and
+            rendered.?.len >= MIN_PREFIX_BYTES and rendered.?.len <= MAX_PREFIX_BYTES;
+        const owned_rendered: ?[]u8 = if (keep_prefix) try self.allocator.dupe(u8, rendered.?) else null;
+        errdefer if (owned_rendered) |r| self.allocator.free(r);
+        const owned_cps: ?[]PrefixCheckpoint = if (keep_prefix) try self.allocator.dupe(PrefixCheckpoint, checkpoints.?) else null;
+        errdefer if (owned_cps) |c| self.allocator.free(c);
+
+        const entry: Entry = .{
+            .key = key,
+            .tokens = owned,
+            .last_used = blk: {
+                self.counter += 1;
+                break :blk self.counter;
+            },
+            .rendered = owned_rendered,
+            .checkpoints = owned_cps,
+            .add_bos = add_bos,
+            .bos_prepended = bos_prepended,
+        };
         if (self.entries.items.len >= self.capacity) {
-            // Evict LRU. We always have ≥ 1 entry here because capacity ≥ 1.
             var lru_idx: usize = 0;
             var lru_used: u64 = self.entries.items[0].last_used;
             for (self.entries.items, 0..) |*e, i| {
@@ -154,14 +284,10 @@ pub const TokenizeCache = struct {
                     lru_idx = i;
                 }
             }
-            self.allocator.free(self.entries.items[lru_idx].tokens);
-            self.entries.items[lru_idx] = .{ .key = key, .tokens = owned, .last_used = blk: {
-                self.counter += 1;
-                break :blk self.counter;
-            } };
+            self.entries.items[lru_idx].deinitFields(self.allocator);
+            self.entries.items[lru_idx] = entry;
         } else {
-            self.counter += 1;
-            try self.entries.append(self.allocator, .{ .key = key, .tokens = owned, .last_used = self.counter });
+            try self.entries.append(self.allocator, entry);
         }
     }
 };
@@ -266,4 +392,61 @@ test "TokenizeCache get/put + LRU eviction" {
     defer std.testing.allocator.free(got_a);
     try std.testing.expectEqualSlices(u32, &a, got_a);
     try std.testing.expect((try c.get(io, 0xB, std.testing.allocator)) == null);
+}
+
+
+test "TokenizeCache prefix reuse: longest match, margin guard, BOS isolation, and leak-free LRU eviction" {
+    var io_impl: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+
+    var c = TokenizeCache.init(std.testing.allocator, 2);
+    defer c.deinit();
+
+    // Build a >4KB rendered string with newline + ASCII-letter boundaries.
+    var buf_a = std.ArrayList(u8).empty;
+    defer buf_a.deinit(std.testing.allocator);
+    for (0..300) |_| try buf_a.appendSlice(std.testing.allocator, "Alpha line with words.\n");
+    const prefix_len = buf_a.items.len;
+    try buf_a.appendSlice(std.testing.allocator, "Question A: summarize.");
+
+    var buf_b = std.ArrayList(u8).empty;
+    defer buf_b.deinit(std.testing.allocator);
+    try buf_b.appendSlice(std.testing.allocator, buf_a.items[0..prefix_len]);
+    try buf_b.appendSlice(std.testing.allocator, "Question B: compare.");
+
+    const cps = [_]PrefixCheckpoint{
+        .{ .byte_off = 2048, .tok_off = 500 },
+        .{ .byte_off = @intCast(prefix_len - 23), .tok_off = 1400 },
+    };
+    const toks = try std.testing.allocator.alloc(u32, 1500);
+    defer std.testing.allocator.free(toks);
+    for (toks, 0..) |*t, i| t.* = @intCast(i + 1);
+
+    try c.putWithPrefix(io, 0x1, toks, buf_a.items, &cps, false, false);
+
+    // Hit with add_bos=false picks the latest checkpoint with byte_off + margin <= lcp.
+    const hit = (try c.getPrefix(io, buf_b.items, false, 16, std.testing.allocator)).?;
+    defer std.testing.allocator.free(hit.prefix_tokens);
+    defer std.testing.allocator.free(hit.prefix_checkpoints);
+    try std.testing.expectEqual(@as(usize, prefix_len - 23), hit.byte_off);
+    try std.testing.expectEqual(@as(usize, 1400), hit.prefix_tokens.len);
+    try std.testing.expectEqual(@as(usize, 2), hit.prefix_checkpoints.len);
+    try std.testing.expectEqualSlices(u32, toks[0..1400], hit.prefix_tokens);
+
+    // Mismatched add_bos declines.
+    try std.testing.expect((try c.getPrefix(io, buf_b.items, true, 16, std.testing.allocator)) == null);
+
+    // Margin large enough to push past the second checkpoint falls back to the first.
+    const hit2 = (try c.getPrefix(io, buf_b.items, false, 64, std.testing.allocator)).?;
+    defer std.testing.allocator.free(hit2.prefix_tokens);
+    defer std.testing.allocator.free(hit2.prefix_checkpoints);
+    try std.testing.expectEqual(@as(usize, 2048), hit2.byte_off);
+    try std.testing.expectEqual(@as(usize, 500), hit2.prefix_tokens.len);
+
+    // Evicting the prefix-bearing entry via LRU frees rendered + checkpoints cleanly.
+    const tiny = [_]u32{ 10, 20 };
+    try c.put(io, 0x2, &tiny);
+    try c.put(io, 0x3, &tiny);
+    try std.testing.expect((try c.getPrefix(io, buf_b.items, false, 16, std.testing.allocator)) == null);
 }

@@ -104,13 +104,86 @@ pub fn cachedFormatChat(
     // shipping.
     const engine: ?*const Served = if (lm.engine) |e| (if (e.caps().owns_tokenizer) e else null) else null;
     if (continue_final and engine != null and engine.?.caps().owns_template) return error.ContinuationUnsupported;
-    const ids = if (engine) |e|
-        try engine_prompt.encodeChat(allocator, e, chat_config, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final)
-    else
-        try chat_mod.formatChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final);
+    if (engine) |e| {
+        const ids = try engine_prompt.encodeChat(allocator, e, chat_config, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final);
+        if (cache_ptr) |cache| if (key_opt) |key| {
+            cache.put(io, key, ids) catch |err| {
+                log.warn("[tokenize-cache] put failed: {s}\n", .{@errorName(err)});
+            };
+        };
+        return ids;
+    }
+    if (cache_ptr != null and key_opt != null and tok.supportsPrefixCheckpoints()) {
+        const cache = cache_ptr.?;
+        const key = key_opt.?;
+        const rendered = try chat_mod.renderMarkedChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final);
+        defer allocator.free(rendered);
+        const margin = tok.prefixCheckpointMargin();
+        if (try cache.getPrefix(io, rendered, chat_config.add_bos_token, margin, allocator)) |pm| {
+            defer allocator.free(pm.prefix_tokens);
+            defer allocator.free(pm.prefix_checkpoints);
+            const tail_slice = rendered[pm.byte_off..];
+            const extend_donor = tail_slice.len >= tokenize_cache_mod.TokenizeCache.MIN_PREFIX_BYTES and
+                rendered.len <= tokenize_cache_mod.TokenizeCache.MAX_PREFIX_BYTES;
+            var tail_cps = std.ArrayList(Tokenizer.PrefixCheckpoint).empty;
+            defer tail_cps.deinit(allocator);
+            const tail = try tok.encodeMarkedWithCheckpoints(allocator, tail_slice, if (extend_donor) &tail_cps else null);
+            defer allocator.free(tail);
+            const ids = try allocator.alloc(u32, pm.prefix_tokens.len + tail.len);
+            @memcpy(ids[0..pm.prefix_tokens.len], pm.prefix_tokens);
+            @memcpy(ids[pm.prefix_tokens.len..], tail);
+            log.debug("  prompt: {d} chars -> {d} tokens (prefix-reused {d} tokens)\n", .{ rendered.len, ids.len, pm.prefix_tokens.len });
+            if (extend_donor and tail_cps.items.len > 0) {
+                var merged_cps = std.ArrayList(Tokenizer.PrefixCheckpoint).empty;
+                defer merged_cps.deinit(allocator);
+                const body_tok_base: usize = pm.prefix_tokens.len - @as(usize, @intFromBool(pm.bos_prepended));
+                if (merged_cps.ensureTotalCapacity(allocator, pm.prefix_checkpoints.len + tail_cps.items.len)) |_| {
+                    merged_cps.appendSliceAssumeCapacity(pm.prefix_checkpoints);
+                    for (tail_cps.items) |cp| {
+                        const abs_b = pm.byte_off + @as(usize, cp.byte_off);
+                        const abs_t = body_tok_base + @as(usize, cp.tok_off);
+                        if (abs_b <= std.math.maxInt(u32) and abs_t <= std.math.maxInt(u32)) {
+                            merged_cps.appendAssumeCapacity(.{ .byte_off = @intCast(abs_b), .tok_off = @intCast(abs_t) });
+                        }
+                    }
+                    cache.putWithPrefix(io, key, ids, rendered, merged_cps.items, chat_config.add_bos_token, pm.bos_prepended) catch |err| {
+                        log.warn("[tokenize-cache] put failed: {s}\n", .{@errorName(err)});
+                    };
+                } else |_| {
+                    cache.put(io, key, ids) catch {};
+                }
+            } else {
+                // Short-tail sibling: keep exact-key entry without duplicating multi-MB rendered text
+                // so the shared-prefix donor stays resident for concurrent sibling requests.
+                cache.put(io, key, ids) catch |err| {
+                    log.warn("[tokenize-cache] put failed: {s}\n", .{@errorName(err)});
+                };
+            }
+            return ids;
+        }
+        var cps = std.ArrayList(Tokenizer.PrefixCheckpoint).empty;
+        defer cps.deinit(allocator);
+        const want_cps = rendered.len >= tokenize_cache_mod.TokenizeCache.MIN_PREFIX_BYTES and
+            rendered.len <= tokenize_cache_mod.TokenizeCache.MAX_PREFIX_BYTES;
+        const body = try tok.encodeMarkedWithCheckpoints(allocator, rendered, if (want_cps) &cps else null);
+        defer allocator.free(body);
+        var ids_list = std.ArrayList(u32).empty;
+        errdefer ids_list.deinit(allocator);
+        var bos_prepended = false;
+        if (chat_config.add_bos_token) if (tok.bos_id) |bos| if (body.len == 0 or body[0] != bos) {
+            try ids_list.append(allocator, bos);
+            bos_prepended = true;
+        };
+        try ids_list.appendSlice(allocator, body);
+        const ids = try ids_list.toOwnedSlice(allocator);
+        log.debug("  prompt: {d} chars -> {d} tokens\n", .{ rendered.len, ids.len });
+        cache.putWithPrefix(io, key, ids, if (want_cps) rendered else null, if (want_cps) cps.items else null, chat_config.add_bos_token, bos_prepended) catch |err| {
+            log.warn("[tokenize-cache] put failed: {s}\n", .{@errorName(err)});
+        };
+        return ids;
+    }
+    const ids = try chat_mod.formatChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final);
     if (cache_ptr) |cache| if (key_opt) |key| {
-        // Insert is best-effort; an OOM in the cache shouldn't fail the
-        // request — the user already has their tokenized prompt.
         cache.put(io, key, ids) catch |err| {
             log.warn("[tokenize-cache] put failed: {s}\n", .{@errorName(err)});
         };

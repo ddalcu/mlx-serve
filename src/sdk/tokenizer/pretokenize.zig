@@ -8,7 +8,17 @@ const IsolatedRuns = @import("tokenizer.zig").IsolatedRuns;
 /// HF applies the isolating Splits first and the main regex to each piece alone, so no
 /// pre-token crosses a run's edge: `"x  1"` keeps `"  "`, which Llama-3's combined regex splits.
 pub fn isolatedRunsPreTokenize(allocator: std.mem.Allocator, text: []const u8, style: PretokStyle, digit_group: u8, runs: IsolatedRuns, words: *std.ArrayList([]const u8)) !void {
-    if (!runs.digits and !runs.cjk) return styledPreTokenize(allocator, text, style, digit_group, words);
+    return isolatedRunsPreTokenizeImpl(true, allocator, text, style, digit_group, runs, words);
+}
+
+/// Same pre-tokenization as `isolatedRunsPreTokenize`, appending borrowed slices into `text`
+/// instead of duplicating every pre-token on the heap. Caller keeps `text` alive while reading `words`.
+pub fn isolatedRunsPreTokenizeSlices(allocator: std.mem.Allocator, text: []const u8, style: PretokStyle, digit_group: u8, runs: IsolatedRuns, words: *std.ArrayList([]const u8)) !void {
+    return isolatedRunsPreTokenizeImpl(false, allocator, text, style, digit_group, runs, words);
+}
+
+fn isolatedRunsPreTokenizeImpl(comptime dupe: bool, allocator: std.mem.Allocator, text: []const u8, style: PretokStyle, digit_group: u8, runs: IsolatedRuns, words: *std.ArrayList([]const u8)) !void {
+    if (!runs.digits and !runs.cjk) return styledPreTokenize(dupe, allocator, text, style, digit_group, words);
     var start: usize = 0;
     var prev: u2 = 0;
     var i: usize = 0;
@@ -25,21 +35,29 @@ pub fn isolatedRunsPreTokenize(allocator: std.mem.Allocator, text: []const u8, s
             step = c.len;
         }
         if (kind != prev and i > start) {
-            try styledPreTokenize(allocator, text[start..i], style, digit_group, words);
+            try styledPreTokenize(dupe, allocator, text[start..i], style, digit_group, words);
             start = i;
         }
         prev = kind;
         i += step;
     }
-    if (start < text.len) try styledPreTokenize(allocator, text[start..], style, digit_group, words);
+    if (start < text.len) try styledPreTokenize(dupe, allocator, text[start..], style, digit_group, words);
 }
 
-fn styledPreTokenize(allocator: std.mem.Allocator, text: []const u8, style: PretokStyle, digit_group: u8, words: *std.ArrayList([]const u8)) !void {
+fn styledPreTokenize(comptime dupe: bool, allocator: std.mem.Allocator, text: []const u8, style: PretokStyle, digit_group: u8, words: *std.ArrayList([]const u8)) !void {
     return switch (style) {
-        .gpt2 => gpt2PreTokenize(allocator, text, digit_group, words),
-        .llama3 => llama3PreTokenize(allocator, text, false, words),
-        .cased => llama3PreTokenize(allocator, text, true, words),
+        .gpt2 => gpt2PreTokenizeImpl(dupe, allocator, text, digit_group, words),
+        .llama3 => llama3PreTokenizeImpl(dupe, allocator, text, false, words),
+        .cased => llama3PreTokenizeImpl(dupe, allocator, text, true, words),
     };
+}
+
+inline fn emitWord(comptime dupe: bool, allocator: std.mem.Allocator, words: *std.ArrayList([]const u8), slice: []const u8) !void {
+    if (dupe) {
+        try words.append(allocator, try allocator.dupe(u8, slice));
+    } else {
+        try words.append(allocator, slice);
+    }
 }
 
 /// GPT-2 pre-tokenization: splits text following the Qwen / Llama-3 / GPT-2
@@ -73,6 +91,10 @@ fn styledPreTokenize(allocator: std.mem.Allocator, text: []const u8, style: Pret
 /// off-distribution (the echo-precision slip class: `1o` for `10`, split
 /// digits, o-for-0 near-ties).
 pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_group: u8, words: *std.ArrayList([]const u8)) !void {
+    return gpt2PreTokenizeImpl(true, allocator, text, digit_group, words);
+}
+
+fn gpt2PreTokenizeImpl(comptime dupe: bool, allocator: std.mem.Allocator, text: []const u8, digit_group: u8, words: *std.ArrayList([]const u8)) !void {
     var i: usize = 0;
     while (i < text.len) {
         const start = i;
@@ -82,7 +104,7 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
             const next = std.ascii.toLower(text[i + 1]);
             if (next == 's' or next == 't' or next == 'm' or next == 'd') {
                 i += 2;
-                try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+                try emitWord(dupe, allocator, words, text[start..i]);
                 continue;
             }
             if (i + 2 < text.len) {
@@ -92,7 +114,7 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
                     (next == 'l' and next2 == 'l'))
                 {
                     i += 3;
-                    try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+                    try emitWord(dupe, allocator, words, text[start..i]);
                     continue;
                 }
             }
@@ -103,7 +125,7 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
         // CAN be whitespace or punct), followed by 1+ letters/marks.
         if (matchOptionalNonLnnAndLetters(text, i)) |new_i| {
             i = new_i;
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
 
@@ -115,7 +137,7 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
                 if (i >= text.len or !numAt(text, i)) break;
                 i += cpLenAt(text, i);
             }
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
 
@@ -124,14 +146,14 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
         // NOT mark, NOT digit (i.e. punctuation/symbols), then optional \r\n.
         if (matchOptionalSpaceAndPunct(text, i)) |new_i| {
             i = new_i;
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
 
         // ── Pattern 5: `\s*[\r\n]+` — whitespace ending in newline run ──
         if (matchWhitespaceWithNewline(text, i)) |new_i| {
             i = new_i;
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
 
@@ -140,20 +162,20 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
         // so the trailing space gets handed to pattern 2/4 on the next pass.
         if (matchTrailingWhitespace(text, i)) |new_i| {
             i = new_i;
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
 
         // ── Pattern 7: `\s+` — fallback whitespace ──
         if (matchWhitespaceRun(text, i)) |new_i| {
             i = new_i;
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
 
         // Fallback: single byte (unreachable in well-formed UTF-8 input).
         i += 1;
-        try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+        try emitWord(dupe, allocator, words, text[start..i]);
     }
 }
 
@@ -176,6 +198,10 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
 /// `strict_punct` (`.cased`): branch 4 is ` ?[\p{P}\p{S}]+[\r\n]*`, and a `\p{C}` run no branch takes
 /// is one piece, as HF keeps an unmatched span.
 pub fn llama3PreTokenize(allocator: std.mem.Allocator, text: []const u8, strict_punct: bool, words: *std.ArrayList([]const u8)) !void {
+    return llama3PreTokenizeImpl(true, allocator, text, strict_punct, words);
+}
+
+fn llama3PreTokenizeImpl(comptime dupe: bool, allocator: std.mem.Allocator, text: []const u8, strict_punct: bool, words: *std.ArrayList([]const u8)) !void {
     var i: usize = 0;
     var gap_end: ?usize = null;
     while (i < text.len) {
@@ -184,7 +210,7 @@ pub fn llama3PreTokenize(allocator: std.mem.Allocator, text: []const u8, strict_
         // ── Branches 1+2: optional non-LNN char + cased word + contraction ──
         if (llama3MatchWord(text, i)) |new_i| {
             i = new_i;
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
 
@@ -196,7 +222,7 @@ pub fn llama3PreTokenize(allocator: std.mem.Allocator, text: []const u8, strict_
                 if (i >= text.len or !numAt(text, i)) break;
                 i += cpLenAt(text, i);
             }
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
 
@@ -204,24 +230,24 @@ pub fn llama3PreTokenize(allocator: std.mem.Allocator, text: []const u8, strict_
         // and `/` joins the newline tail) ──
         if (llama3MatchPunct(text, i, strict_punct)) |new_i| {
             i = new_i;
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
 
         // ── Branches 5-7: identical whitespace grammar to gpt2 ──
         if (matchWhitespaceWithNewline(text, i)) |new_i| {
             i = new_i;
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
         if (matchTrailingWhitespace(text, i)) |new_i| {
             i = new_i;
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
         if (matchWhitespaceRun(text, i)) |new_i| {
             i = new_i;
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            try emitWord(dupe, allocator, words, text[start..i]);
             continue;
         }
 
@@ -232,14 +258,14 @@ pub fn llama3PreTokenize(allocator: std.mem.Allocator, text: []const u8, strict_
             if (gap_end == start) {
                 const prev = words.pop().?;
                 span_start = start - prev.len;
-                allocator.free(prev);
+                if (dupe) allocator.free(prev);
             }
             gap_end = i;
-            try words.append(allocator, try allocator.dupe(u8, text[span_start..i]));
+            try emitWord(dupe, allocator, words, text[span_start..i]);
             continue;
         }
         i += 1;
-        try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+        try emitWord(dupe, allocator, words, text[start..i]);
     }
 }
 

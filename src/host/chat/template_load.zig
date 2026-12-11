@@ -184,6 +184,25 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
 /// Format chat messages into token IDs using the model's Jinja chat template.
 /// `effort` is the client's raw `reasoning_effort` string (see
 /// `serializeExtraContext`) — null when the request didn't send one.
+/// Render `messages` through `markUntrustedContent` + `renderChatTemplate` without tokenizing.
+/// Caller frees the returned slice.
+pub fn renderMarkedChat(
+    allocator: std.mem.Allocator,
+    tok: *const Tokenizer,
+    messages: []const Message,
+    chat_config: *const ChatConfig,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    effort: ?[]const u8,
+    continue_final: bool,
+) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const marked = try markUntrustedContent(arena.allocator(), tok, messages, chat_config);
+    return renderChatTemplate(allocator, marked, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
+}
+
 pub fn formatChat(
     allocator: std.mem.Allocator,
     tok: *const Tokenizer,
@@ -196,10 +215,7 @@ pub fn formatChat(
     /// Extend the trailing assistant message instead of answering after it.
     continue_final: bool,
 ) ![]u32 {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const marked = try markUntrustedContent(arena.allocator(), tok, messages, chat_config);
-    const rendered = try renderChatTemplate(allocator, marked, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
+    const rendered = try renderMarkedChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
     defer allocator.free(rendered);
 
     var ids = std.ArrayList(u32).empty;

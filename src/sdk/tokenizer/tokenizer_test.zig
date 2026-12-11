@@ -1665,3 +1665,80 @@ test "parseTokenizerContent packs strings into string_slab and frees the JSON DO
     defer a.free(decoded);
     try testing.expectEqualStrings("ab<|end|>", decoded);
 }
+
+
+test "isolatedRunsPreTokenizeSlices matches isolatedRunsPreTokenize byte-for-byte" {
+    const a = testing.allocator;
+    const pretok = @import("pretokenize.zig");
+    const sample = "Python's server can't 12345 你好世界 x.indexOf(UserDefaults)\n//! DON'T\n\n  \u{2028}\u{2003}\x01\x02end";
+    for ([_]PretokStyle{ .gpt2, .llama3, .cased }) |style| {
+        var owned = std.ArrayList([]const u8).empty;
+        defer {
+            for (owned.items) |w| a.free(w);
+            owned.deinit(a);
+        }
+        var borrowed = std.ArrayList([]const u8).empty;
+        defer borrowed.deinit(a);
+        try pretok.isolatedRunsPreTokenize(a, sample, style, 3, .{ .digits = true, .cjk = true }, &owned);
+        try pretok.isolatedRunsPreTokenizeSlices(a, sample, style, 3, .{ .digits = true, .cjk = true }, &borrowed);
+        try testing.expectEqual(owned.items.len, borrowed.items.len);
+        for (owned.items, borrowed.items) |o, b| {
+            try testing.expectEqualStrings(o, b);
+        }
+    }
+}
+
+test "encodeMarkedWithCheckpoints prefix reuse is bit-identical to full encodeMarked" {
+    const a = testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    for (tok.byte_to_unicode, 0..) |cp, byte| {
+        var buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, &buf);
+        const text = try a.dupe(u8, buf[0..n]);
+        try tok.vocab.put(text, @intCast(byte));
+        try tok.id_to_token.put(@intCast(byte), text);
+        try tok.unicode_to_byte.put(cp, @intCast(byte));
+    }
+    const sp = try a.dupe(u8, "<|im_start|>");
+    try tok.special_tokens.put(sp, 300);
+    try tok.id_to_token.put(300, sp);
+
+    var doc = std.ArrayList(u8).empty;
+    defer doc.deinit(a);
+    try doc.appendSlice(a, "<|im_start|>user\n");
+    for (0..180) |i| {
+        var line_buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "Section {d}: synchronization, memory hierarchy, 12345.\n", .{i});
+        try doc.appendSlice(a, line);
+    }
+    const base_len = doc.items.len;
+    try doc.appendSlice(a, "Question A: summarize.");
+
+    var cps = std.ArrayList(Tokenizer.PrefixCheckpoint).empty;
+    defer cps.deinit(a);
+    const full_a = try tok.encodeMarkedWithCheckpoints(a, doc.items, &cps);
+    defer a.free(full_a);
+    try testing.expect(cps.items.len >= 2);
+
+    // Build sibling prompt sharing the exact prefix with a different suffix (including a special token).
+    var doc_b = std.ArrayList(u8).empty;
+    defer doc_b.deinit(a);
+    try doc_b.appendSlice(a, doc.items[0..base_len]);
+    try doc_b.appendSlice(a, "Question B: compare <|im_start|>assistant\n");
+
+    const ref_b = try tok.encodeMarked(a, doc_b.items);
+    defer a.free(ref_b);
+
+    const margin = tok.prefixCheckpointMargin();
+    for (cps.items) |cp| {
+        if (@as(usize, cp.byte_off) + margin > base_len) continue;
+        const tail = try tok.encodeMarked(a, doc_b.items[cp.byte_off..]);
+        defer a.free(tail);
+        const combined = try a.alloc(u32, @as(usize, cp.tok_off) + tail.len);
+        defer a.free(combined);
+        @memcpy(combined[0..cp.tok_off], full_a[0..cp.tok_off]);
+        @memcpy(combined[cp.tok_off..], tail);
+        try testing.expectEqualSlices(u32, ref_b, combined);
+    }
+}
