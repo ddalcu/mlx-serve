@@ -43,6 +43,18 @@ const parts_launch: metal.Launch = .{
     .m2 = 1024,
 };
 
+const parts_slots_launch: metal.Launch = .{
+    .name = "msv_qsa_dec_parts_slots",
+    .inputs = &qsa_decode.PARTS_SLOTS_INPUTS,
+    .outputs = &.{ "pacc", "pml" },
+    .source = qsa_decode.PARTS_SLOTS_SOURCE,
+    .header = qsa_decode.HEADER,
+    .contiguous = false,
+    .tg_bytes = qsa_decode.SLOTS_TG_BYTES,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
 const merge_launch: metal.Launch = .{
     .name = "msv_qsa_dec_merge",
     .inputs = &.{ "pacc", "pml" },
@@ -433,6 +445,373 @@ pub const Parts = struct {
     }
 };
 
+const SLOTS_CH: usize = @intCast(qsa_decode.SLOTS_CH);
+const SLOTS_MAX: usize = qsa_decode.SLOTS_MAX;
+
+/// Cooperative 8 KiB TG multi-slot split pass (`msv_qsa_dec_parts_slots`, `CH = 128`, `2..12` slots).
+/// Shape: `rows` = slots (`2..12`), `n` = base `kv` (slot `bb` gets ragged `kv` and distinct backing `cap`),
+/// `k` = GQA heads per KV head (`1..32`).
+pub const PartsSlots = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &parts_slots_launch,
+    /// Planted control: writes slot 0's `kv_cap` into every slot's `meta` so gate `.shapes` must fail.
+    control_flat_cap: bool = false,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    n_slots: usize = 0,
+    hq: usize = 0,
+    kvs: [SLOTS_MAX]usize = @splat(0),
+    caps: [SLOTS_MAX]usize = @splat(0),
+    q: []f64 = &.{},
+    ks: [SLOTS_MAX][]f64 = @splat(&.{}),
+    vs: [SLOTS_MAX][]f64 = @splat(&.{}),
+    picks: [SLOTS_MAX][]f64 = @splat(&.{}),
+    k_views: [SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null }),
+    v_views: [SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null }),
+    b_arrays: [SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null }),
+    args: [28]mlx.mlx_array = undefined,
+    msg: [256]u8 = undefined,
+
+    fn init(a: std.mem.Allocator) PartsSlots {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    }
+
+    fn initFlatCapControl(a: std.mem.Allocator) PartsSlots {
+        return .{ .rig = metal.Rig.init(a), .control_flat_cap = true, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *PartsSlots) void {
+        self.dropViews();
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    fn dropViews(self: *PartsSlots) void {
+        for (&self.k_views) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = .{ .ctx = null };
+        };
+        for (&self.v_views) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = .{ .ctx = null };
+        };
+        for (&self.b_arrays) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = .{ .ctx = null };
+        };
+    }
+
+    fn splitCount() usize {
+        return @intCast(qsa_decode.slotsSplits(KB, RATIO));
+    }
+
+    fn selLen(self: *const PartsSlots, bb: usize) usize {
+        const nb = self.kvs[bb] / RATIO;
+        return (if (nb < KB) nb else KB) * RATIO;
+    }
+
+    fn tailStart(self: *const PartsSlots, bb: usize) usize {
+        return (self.kvs[bb] / RATIO) * RATIO;
+    }
+
+    fn visible(self: *const PartsSlots, bb: usize) usize {
+        return self.selLen(bb) + (self.kvs[bb] - self.tailStart(bb));
+    }
+
+    fn pos(self: *const PartsSlots, bb: usize, j: usize) usize {
+        const sl = self.selLen(bb);
+        if (j < sl) return @as(usize, @intFromFloat(self.picks[bb][j / RATIO])) * RATIO + j % RATIO;
+        return self.tailStart(bb) + (j - sl);
+    }
+
+    fn score(self: *const PartsSlots, bb: usize, h: usize, j: usize) [2]f64 {
+        const g = h / (self.hq / HK);
+        const row = (g * self.caps[bb] + self.pos(bb, j)) * BD;
+        const q_off = (bb * self.hq + h) * BD;
+        const d = host.dot(self.q[q_off..][0..BD], self.ks[bb][row..][0..BD]);
+        const c = @as(f64, SCALE) * LOG2E;
+        return .{ d[0] * c, spec.gamma(SCORE_DEPTH, 0x1p-24) * d[1] * c };
+    }
+
+    pub fn geometry(_: *const PartsSlots, shape: Shape) ?metal.Geometry {
+        if (shape.rows < 2 or shape.rows > SLOTS_MAX or shape.k < 1 or shape.k > 32 or shape.n < 1) return null;
+        const n: c_int = @intCast(shape.rows);
+        const gqa: c_int = @intCast(shape.k);
+        const ns: c_int = @intCast(splitCount());
+        const hq = gqa * HK;
+        var g = metal.Geometry{ .grid = .{ ns * gqa * 32, HK, n }, .tg = .{ gqa * 32, 1, 1 } };
+        g.out(&.{ n * hq, ns, BD }, .float32);
+        g.out(&.{ n * hq, ns, 2 }, .float32);
+        g.dtype("T", .bfloat16);
+        g.int("GQA", gqa);
+        g.int("KB", KB);
+        g.int("RATIO", RATIO);
+        g.int("CH", qsa_decode.SLOTS_CH);
+        g.int("NS", ns);
+        return g;
+    }
+
+    pub fn prepare(self: *PartsSlots, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.dropViews();
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        self.shape = shape;
+        self.n_slots = shape.rows;
+        self.hq = shape.k * HK;
+
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        self.q = try a.alloc(f64, self.n_slots * self.hq * BD);
+        for (self.q) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
+
+        const blocks_flat = try a.alloc(f64, self.n_slots * KB);
+        for (0..self.n_slots) |bb| {
+            // Ragged lengths covering all tail remainders (0..3) and distinct backing capacities per slot.
+            const kv_bb = shape.n + bb * 7;
+            const cap_bb = kv_bb + SPARE + bb * 32;
+            self.kvs[bb] = kv_bb;
+            self.caps[bb] = cap_bb;
+            self.ks[bb] = try a.alloc(f64, HK * cap_bb * BD);
+            self.vs[bb] = try a.alloc(f64, HK * cap_bb * BD);
+            for (self.ks[bb]) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
+            for (self.vs[bb]) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
+
+            const nb = kv_bb / RATIO;
+            const take = @min(nb, KB);
+            const pool = try a.alloc(usize, nb);
+            for (pool, 0..) |*p, i| p.* = i;
+            rng.shuffle(usize, pool);
+            self.picks[bb] = blocks_flat[bb * KB ..][0..KB];
+            for (self.picks[bb][0..take], pool[0..take]) |*p, b| p.* = @floatFromInt(b);
+            std.mem.sort(f64, self.picks[bb][0..take], {}, std.sort.asc(f64));
+            for (self.picks[bb][take..KB]) |*p| p.* = @floatFromInt(std.math.maxInt(i32));
+
+            if (fill == .stress) {
+                @memset(self.q[bb * self.hq * BD ..][0 .. self.hq * BD], 1);
+                @memset(self.ks[bb], 0);
+                const L = self.visible(bb);
+                for (0..HK) |g| for (0..BD) |d| {
+                    var j: usize = 0;
+                    while (j < L) : (j += SLOTS_CH) {
+                        const hi = @min(j + SLOTS_CH, L);
+                        const terms = hi - j;
+                        for (0..terms / 2) |i| {
+                            // Two of these (>= 66560) overflow fp16 in sequential, pairwise, and stride-32 orders;
+                            // multiples of 256 in [33280, 63744] are exact in bf16 and keep all partial sums < 2^24 (f32 exact).
+                            const big: f64 = @floatFromInt(256 * (130 + rng.uintLessThan(u32, 120)));
+                            self.vs[bb][(g * cap_bb + self.pos(bb, j + i)) * BD + d] = big;
+                            self.vs[bb][(g * cap_bb + self.pos(bb, j + terms / 2 + i)) * BD + d] = -big + @as(f64, if (i % 5 == 0) 256 else 0);
+                        }
+                        if (terms % 2 == 1) self.vs[bb][(g * cap_bb + self.pos(bb, j + terms - 1)) * BD + d] = 3;
+                    }
+                };
+            }
+            if (fill == .nonfinite and (bb == 0 or bb + 1 == self.n_slots)) {
+                const L = self.visible(bb);
+                self.q[bb * self.hq * BD + 3] = std.math.nan(f64);
+                self.ks[bb][(1 * cap_bb + self.pos(bb, @min(40, L - 1))) * BD + 7] = std.math.inf(f64);
+                self.vs[bb][(0 * cap_bb + self.pos(bb, @min(900, L - 1))) * BD + 11] = -std.math.inf(f64);
+            }
+        }
+
+        self.rig.reset();
+        const s = self.rig.stream();
+        const q_arr = try self.rig.input(.bfloat16, &.{ @intCast(self.n_slots), @intCast(self.hq), 1, BD }, self.q);
+        const scl_arr = try self.rig.input(.float32, &.{1}, &.{SCALE});
+        const blocks_arr = try self.rig.input(.int32, &.{ @intCast(self.n_slots), 1, KB }, blocks_flat);
+        var meta_vals: [3 + 2 * SLOTS_MAX]f64 = @splat(0);
+        meta_vals[0] = @floatFromInt(self.hq);
+        meta_vals[1] = @floatFromInt(HK);
+        meta_vals[2] = @floatFromInt(KB);
+        for (0..self.n_slots) |bb| {
+            meta_vals[3 + 2 * bb] = @floatFromInt(self.kvs[bb]);
+            const cap_meta = if (self.control_flat_cap) self.caps[0] else self.caps[bb];
+            meta_vals[4 + 2 * bb] = @floatFromInt(cap_meta);
+            const kfull = try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(self.caps[bb]), BD }, self.ks[bb]);
+            const vfull = try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(self.caps[bb]), BD }, self.vs[bb]);
+            self.k_views[bb] = mlx.mlx_array_new();
+            self.v_views[bb] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&self.k_views[bb], kfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(self.kvs[bb]), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            try mlx.check(mlx.mlx_slice(&self.v_views[bb], vfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(self.kvs[bb]), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            self.b_arrays[bb] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&self.b_arrays[bb], blocks_arr, &[_]c_int{ @intCast(bb), 0, 0 }, 3, &[_]c_int{ @intCast(bb + 1), 1, KB }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            self.args[3 + 2 * bb] = self.k_views[bb];
+            self.args[4 + 2 * bb] = self.v_views[bb];
+        }
+        for (self.n_slots..SLOTS_MAX) |bb| {
+            self.args[3 + 2 * bb] = self.k_views[0];
+            self.args[4 + 2 * bb] = self.v_views[0];
+        }
+        const meta_arr = try self.rig.input(.int32, &.{meta_vals.len}, &meta_vals);
+        self.args[0] = q_arr;
+        self.args[1] = scl_arr;
+        self.args[2] = blocks_arr;
+        self.args[27] = meta_arr;
+        return true;
+    }
+
+    pub fn run(self: *PartsSlots) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const PartsSlots) usize {
+        return self.n_slots * self.hq * splitCount() * (BD + 2);
+    }
+
+    fn exact(self: *PartsSlots, acc: ?spec.Accum, order: spec.Order, out: []f64) !void {
+        const a = self.rig.a;
+        const ns = splitCount();
+        const n_acc = self.n_slots * self.hq * ns * BD;
+        const t = try a.alloc(f64, SLOTS_CH);
+        defer a.free(t);
+        const p = try a.alloc(f64, SLOTS_CH);
+        defer a.free(p);
+        for (0..self.n_slots) |bb| {
+            const L = self.visible(bb);
+            for (0..self.hq) |h| for (0..ns) |sp| {
+                const row = (bb * self.hq + h) * ns + sp;
+                const lo = sp * SLOTS_CH;
+                const hi = @min(lo + SLOTS_CH, L);
+                if (lo >= hi) {
+                    @memset(out[row * BD ..][0..BD], 0);
+                    out[n_acc + 2 * row] = EMPTY_M;
+                    out[n_acc + 2 * row + 1] = 0;
+                    continue;
+                }
+                const terms = hi - lo;
+                var m: f64 = -std.math.inf(f64);
+                for (lo..hi) |j| m = @max(m, self.score(bb, h, j)[0]);
+                for (p[0..terms], lo..hi) |*x, j| x.* = std.math.exp2(self.score(bb, h, j)[0] - m);
+                const g = (h / (self.hq / HK)) * self.caps[bb];
+                for (0..BD) |d| {
+                    for (t[0..terms], p[0..terms], lo..hi) |*x, w, j| x.* = w * self.vs[bb][(g + self.pos(bb, j)) * BD + d];
+                    out[row * BD + d] = if (acc) |ac| spec.sumIn(ac, order, t[0..terms]) else host.sum(t[0..terms]);
+                }
+                out[n_acc + 2 * row] = m;
+                out[n_acc + 2 * row + 1] = if (acc) |ac| spec.sumIn(ac, order, p[0..terms]) else host.sum(p[0..terms]);
+            };
+        }
+    }
+
+    pub fn reference(self: *PartsSlots, want: []f64, mag: []f64) !void {
+        @memset(mag, 0);
+        try self.exact(null, .sequential, want);
+    }
+
+    pub fn simulate(self: *PartsSlots, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.exact(acc, order, out);
+    }
+
+    pub fn check(self: *PartsSlots, at: spec.Gate) !?[]const u8 {
+        const a = self.rig.a;
+        const ns = splitCount();
+        const out = self.rig.outputBytes();
+        const n_acc = self.n_slots * self.hq * ns * BD;
+        const got = try a.alloc(f64, BD + 2);
+        defer a.free(got);
+        const want = try a.alloc(f64, 3 * (BD + 2));
+        defer a.free(want);
+        const sc = try a.alloc(f64, 2 * SLOTS_CH);
+        defer a.free(sc);
+        var planted: usize = 0;
+        for (0..self.n_slots) |bb| {
+            const L = self.visible(bb);
+            for (0..self.hq) |h| for (0..ns) |sp| {
+                const row = (bb * self.hq + h) * ns + sp;
+                for (0..BD) |d| got[d] = spec.read(.f32, out, row * BD + d);
+                got[BD] = spec.read(.f32, out, n_acc + 2 * row);
+                got[BD + 1] = spec.read(.f32, out, n_acc + 2 * row + 1);
+                const lo = sp * SLOTS_CH;
+                const hi = @min(lo + SLOTS_CH, L);
+                const w = want[0 .. BD + 2];
+                const allow = want[BD + 2 .. 2 * (BD + 2)];
+                if (lo >= hi) {
+                    @memset(w, 0);
+                    w[BD] = EMPTY_M;
+                    @memset(allow, 0);
+                } else {
+                    const terms = hi - lo;
+                    var m: f64 = -std.math.inf(f64);
+                    var dm: f64 = 0;
+                    var nan = false;
+                    for (lo..hi, 0..) |j, i| {
+                        const x = self.score(bb, h, j);
+                        sc[2 * i] = x[0];
+                        sc[2 * i + 1] = x[1];
+                        if (std.math.isNan(x[0])) nan = true else m = @max(m, x[0]);
+                        dm = @max(dm, x[1]);
+                    }
+                    w[BD] = if (nan) std.math.nan(f64) else m;
+                    allow[BD] = dm;
+                    const mk = got[BD];
+                    const g = (h / (self.hq / HK)) * self.caps[bb];
+                    var l: f64 = 0;
+                    var lm: f64 = 0;
+                    for (0..terms) |i| {
+                        const p = std.math.exp2(sc[2 * i] - mk);
+                        l += p;
+                        lm += p * (std.math.exp2(sc[2 * i + 1]) - 1 + 6 * EXP2_ERR);
+                    }
+                    w[BD + 1] = l;
+                    allow[BD + 1] = lm + spec.gamma(@floatFromInt(terms + 8), 0x1p-24) * @abs(l) + 0x1p-149;
+                    for (0..BD) |d| {
+                        var acc: f64 = 0;
+                        var am: f64 = 0;
+                        var mag: f64 = 0;
+                        for (0..terms) |i| {
+                            const p = std.math.exp2(sc[2 * i] - mk);
+                            const v = self.vs[bb][(g + self.pos(bb, lo + i)) * BD + d];
+                            acc += p * v;
+                            am += @abs(p * v) * (std.math.exp2(sc[2 * i + 1]) - 1 + 6 * EXP2_ERR);
+                            mag += @abs(p * v);
+                        }
+                        w[d] = acc;
+                        allow[d] = am + spec.gamma(@floatFromInt(terms + 8), 0x1p-24) * mag + 0x1p-149;
+                    }
+                }
+                for (w) |x| {
+                    if (spec.classOf(x) != .finite) planted += 1;
+                }
+                var why_buf: [200]u8 = undefined;
+                if (host.within(&why_buf, if (at == .nonfinite) .repeat else at, got, w, allow)) |why| {
+                    return std.fmt.bufPrint(&self.msg, "slot {d} head {d} split {d}: {s}", .{ bb, h, sp, why }) catch &self.msg;
+                }
+            };
+        }
+        if (at == .nonfinite and planted == 0) return "the planted values leave every output finite: no proof";
+        return null;
+    }
+
+    fn chained(self: *PartsSlots) ![2][]const u8 {
+        const a = self.rig.a;
+        try self.run();
+        var pa = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pa);
+        var pm = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pm);
+        try mlx.check(mlx.mlx_array_set(&pa, self.rig.output(0)));
+        try mlx.check(mlx.mlx_array_set(&pm, self.rig.output(1)));
+        try self.rig.launch(&merge_launch, Merge.geometryAt(.{ .rows = self.n_slots * self.hq, .n = BD, .k = splitCount() }).?, &.{ pa, pm });
+        const ours = try a.dupe(u8, self.rig.outputBytes());
+        errdefer a.free(ours);
+        var caps_c: [SLOTS_MAX]c_int = undefined;
+        for (0..self.n_slots) |bb| caps_c[bb] = @intCast(self.caps[bb]);
+        const y = (try qsa_decode.attendSlots(
+            self.rig.stream(),
+            self.args[0],
+            self.k_views[0..self.n_slots],
+            self.v_views[0..self.n_slots],
+            caps_c[0..self.n_slots],
+            self.b_arrays[0..self.n_slots],
+            RATIO,
+            SCALE,
+        )) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(y);
+        return .{ ours, try self.rig.bytesOf(&.{y}) };
+    }
+};
+
 pub const Merge = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &merge_launch,
@@ -625,6 +1004,28 @@ pub fn register(set: *kc.Set) !void {
         .nan = .propagate,
         .served = &.{.{ .rows = 12, .n = 8079, .k = BD }},
     }, .shapes);
+    try set.add(PartsSlots, .init(set.a), .{
+        .name = "qsa_decode parts slots (2..12 tokens, 8 KiB coop TG, CH=128)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{
+            .{ .rows = 2, .n = 2052, .k = 12 },
+            .{ .rows = 4, .n = 600, .k = 12 },
+            .{ .rows = 12, .n = 8079, .k = 12 },
+            .{ .rows = 2, .n = 2055, .k = 4 },
+        },
+        .known = nan_split,
+    }, null);
+    try set.add(PartsSlots, .initFlatCapControl(set.a), .{
+        .name = "control: qsa_decode parts slots ignoring per-slot kv_cap",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{.{ .rows = 4, .n = 2052, .k = 12 }},
+    }, .shapes);
     try set.add(Merge, .init(set.a), .{
         .name = "qsa_decode merge (65 splits, one empty)",
         .accum = .f32,
@@ -705,5 +1106,22 @@ test "kernel contract sparse_block: qsa_decode placed passes all 4 device gates 
     try kc.gates.runAll(a, set.kernels.items, 0xD3C0DE, &tally);
     try std.testing.expectEqual(@as(usize, 0), tally.failed);
     try std.testing.expectEqual(tally.controls, tally.caught);
-    try std.testing.expect(tally.controls >= 1);
+    try std.testing.expect(tally.controls >= 2);
+}
+
+test "kernel contract sparse_block: qsa_decode parts slots, chained over ragged cache views, matches attendSlots byte-for-byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var p = PartsSlots.init(a);
+    defer p.deinit();
+    for ([_]Shape{
+        .{ .rows = 2, .n = 2052, .k = 12 },
+        .{ .rows = 4, .n = 600, .k = 12 },
+        .{ .rows = 12, .n = 8079, .k = 12 },
+    }) |shape| {
+        try std.testing.expect(try p.prepare(shape, .random, shape.rows * 1000 + shape.n));
+        const got = try p.chained();
+        defer a.free(got[0]);
+        try std.testing.expectEqualSlices(u8, got[1], got[0]);
+    }
 }

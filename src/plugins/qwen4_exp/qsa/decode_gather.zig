@@ -273,7 +273,7 @@ pub fn qsaBatchedGatherAttn(
         if (b.ctx == null or (i < masks.len and masks[i].ctx != null)) break false;
     } else true;
     if (n >= 2 and seq_len == 1 and all_blocks and !standin_sdpa) {
-        const chunk_max: usize = if (views[0].has_quant_triple) 4 else if (device.naxAvailable()) sparse_attn.QSA_ATTN_DSLOTS_MAX else 1;
+        const chunk_max: usize = if (views[0].has_quant_triple) 4 else if (device.device().nax) sparse_attn.QSA_ATTN_DSLOTS_MAX else 1;
         if (chunk_max > 1) {
             if (n <= chunk_max) {
                 if (try qsaSparseAttnFloor(s, q_rope, views, blocks, ratio, attn_scale, fused_min_s)) |out| {
@@ -1214,8 +1214,9 @@ test "qsa decode cuda: the one-token kernel is no worse than the gathered SDPA a
     }
 }
 
-test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit bit-for-bit across n=2,4,12 and chunked n=16" {
+test "qsa batched gather S=1 dense bf16: coop decode slots matches attendSlots bit-for-bit and solo within bf16 across n=2,4,12,16 + non-NAX decline" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const qsa_decode = @import("../../../sdk/blocks/attention/sparse_block/decode.zig");
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xd51075);
@@ -1232,6 +1233,9 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
 
     var caches: [N]KVCache = undefined;
     var views: [N]DenseKVView = undefined;
+    var ks_raw: [N]mlx.mlx_array = undefined;
+    var vs_raw: [N]mlx.mlx_array = undefined;
+    var caps_raw: [N]c_int = undefined;
     var blks: [N]mlx.mlx_array = undefined;
     var hosts: [N][]i32 = undefined;
     var qs: [N]mlx.mlx_array = undefined;
@@ -1245,6 +1249,9 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
         var uv = try caches[i].update(0, k, v, s, 0);
         uv.deinit();
         views[i] = try caches[i].denseView(0, s);
+        ks_raw[i] = views[i].k;
+        vs_raw[i] = views[i].v;
+        caps_raw[i] = views[i].kv_cap;
         hosts[i] = try qsaVerifyBlocksHost(ta, rnd, 1, kvs[i], kb, ratio);
         blks[i] = mlx.mlx_array_new_data(hosts[i].ptr, &[_]c_int{ 1, 1, kb }, 3, .int32);
         qs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, 1, 256 }, s);
@@ -1274,34 +1281,64 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
         defer _ = mlx.mlx_vector_array_free(qvec);
         try mlx.check(mlx.mlx_concatenate_axis(&qn, qvec, 0, s));
 
-        var want = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(want);
+        var want_solo = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(want_solo);
         const wvec = mlx.mlx_vector_array_new_data(&solos, n);
         defer _ = mlx.mlx_vector_array_free(wvec);
-        try mlx.check(mlx.mlx_concatenate_axis(&want, wvec, 0, s));
+        try mlx.check(mlx.mlx_concatenate_axis(&want_solo, wvec, 0, s));
 
         if (n <= sparse_attn.QSA_ATTN_DSLOTS_MAX) {
+            const ref_coop = (try qsa_decode.attendSlots(s, qn, ks_raw[0..n], vs_raw[0..n], caps_raw[0..n], blks[0..n], ratio, scale)) orelse return error.AttendSlotsDeclined;
+            defer _ = mlx.mlx_array_free(ref_coop);
+            try std.testing.expect((try attn256MaxDiff(ref_coop, want_solo, s)) <= 0.02);
+
             const direct = try qsaSparseAttnFloor(s, qn, views[0..n], blks[0..n], ratio, scale, 1);
-            if (device.naxAvailable()) {
+            if (device.device().nax) {
                 const got_direct = direct orelse return error.DenseSlotsDeclined;
                 defer _ = mlx.mlx_array_free(got_direct);
-                try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got_direct, want, s));
+                try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got_direct, ref_coop, s));
             } else {
                 try std.testing.expect(direct == null);
             }
         } else {
-            // Past QSA_ATTN_DSLOTS_MAX, direct qsaSparseAttnFloor declines cleanly.
+            // Past QSA_ATTN_DSLOTS_MAX, direct qsaSparseAttnFloor and attendSlots both decline cleanly.
             try std.testing.expect((try qsaSparseAttnFloor(s, qn, views[0..n], blks[0..n], ratio, scale, 1)) == null);
+            try std.testing.expect((try qsa_decode.attendSlots(s, qn, ks_raw[0..n], vs_raw[0..n], caps_raw[0..n], blks[0..n], ratio, scale)) == null);
         }
 
         var arms: [N]QsaArm = @splat(.mask);
         const got = try qsaBatchedGatherAttn(ta, s, qn, views[0..n], blks[0..n], &.{}, ratio, scale, arms[0..n]);
         defer _ = mlx.mlx_array_free(got);
-        try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want, s));
+        try std.testing.expect((try attn256MaxDiff(got, want_solo, s)) <= 0.02);
+        if (device.device().nax and n == 16) {
+            // Chunked 12 + 4 through qsaBatchedGatherAttn matches direct attendSlots chunks bit-for-bit.
+            var q12 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q12);
+            const q12v = mlx.mlx_vector_array_new_data(&qs, 12);
+            defer _ = mlx.mlx_vector_array_free(q12v);
+            try mlx.check(mlx.mlx_concatenate_axis(&q12, q12v, 0, s));
+            var q4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q4);
+            const q4v = mlx.mlx_vector_array_new_data(qs[12..16].ptr, 4);
+            defer _ = mlx.mlx_vector_array_free(q4v);
+            try mlx.check(mlx.mlx_concatenate_axis(&q4, q4v, 0, s));
+            const c0 = (try qsa_decode.attendSlots(s, q12, ks_raw[0..12], vs_raw[0..12], caps_raw[0..12], blks[0..12], ratio, scale)) orelse return error.AttendSlotsDeclined;
+            defer _ = mlx.mlx_array_free(c0);
+            const c1 = (try qsa_decode.attendSlots(s, q4, ks_raw[12..16], vs_raw[12..16], caps_raw[12..16], blks[12..16], ratio, scale)) orelse return error.AttendSlotsDeclined;
+            defer _ = mlx.mlx_array_free(c1);
+            const cpair = [_]mlx.mlx_array{ c0, c1 };
+            const cpv = mlx.mlx_vector_array_new_data(&cpair, 2);
+            defer _ = mlx.mlx_vector_array_free(cpv);
+            var want_chunked = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want_chunked);
+            try mlx.check(mlx.mlx_concatenate_axis(&want_chunked, cpv, 0, s));
+            try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want_chunked, s));
+        }
         for (arms[0..n]) |arm| try std.testing.expectEqual(QsaArm.decode_gather, arm);
     }
 
-    // Clean decline when any slot has kv_cap < kv (0 or too small); qsaBatchedGatherAttn falls back cleanly.
+    // Non-NAX decline: under M4 (nax=false), qsaSparseAttnFloor declines multi-slot dense and
+    // qsaBatchedGatherAttn falls back cleanly to solo dsplit bit-for-bit.
     var q2 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q2);
     const q2vec = mlx.mlx_vector_array_new_data(&qs, 2);
@@ -1312,7 +1349,17 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
     const w2vec = mlx.mlx_vector_array_new_data(&solos, 2);
     defer _ = mlx.mlx_vector_array_free(w2vec);
     try mlx.check(mlx.mlx_concatenate_axis(&w2, w2vec, 0, s));
+    {
+        const prev_dev = device.device_override;
+        device.device_override = .{ .gen = 16, .nax = false };
+        defer device.device_override = prev_dev;
+        try std.testing.expect((try qsaSparseAttnFloor(s, q2, views[0..2], blks[0..2], ratio, scale, 1)) == null);
+        const fb_non_nax = try qsaBatchedGatherAttn(ta, s, q2, views[0..2], blks[0..2], &.{}, ratio, scale, &.{});
+        defer _ = mlx.mlx_array_free(fb_non_nax);
+        try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(fb_non_nax, w2, s));
+    }
 
+    // Clean decline when any slot has kv_cap < kv (0 or too small); qsaBatchedGatherAttn falls back cleanly.
     var bad_views = [2]DenseKVView{ views[0], views[1] };
     bad_views[1].kv_cap = kvs[1] - 1;
     try std.testing.expect((try qsaSparseAttnFloor(s, q2, &bad_views, blks[0..2], ratio, scale, 1)) == null);

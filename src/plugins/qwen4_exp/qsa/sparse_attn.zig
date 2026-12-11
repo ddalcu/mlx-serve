@@ -513,7 +513,7 @@ pub fn qsaSparseAttnFloor(
     const n = views.len;
     if (n == 0 or blocks.len != n) return null;
     const kv_view = &views[0];
-    const max_n: usize = if (kv_view.has_quant_triple) 4 else if (device.naxAvailable()) QSA_ATTN_DSLOTS_MAX else 1;
+    const max_n: usize = if (kv_view.has_quant_triple) 4 else if (device.device().nax) QSA_ATTN_DSLOTS_MAX else 1;
     if (n > max_n) return null;
     if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(blocks[0]) != 3) return null;
     const qs = mlx.getShape(q_rope);
@@ -563,6 +563,30 @@ pub fn qsaSparseAttnFloor(
     };
     const gqa = @divExact(qs[1], h_kv);
     if (gqa <= 0 or gqa > 64) return null;
+
+    if (n > 1 and dense and qsa_attn_nsplit_override == null and qsa_attn_bk_override == null) {
+        comptime std.debug.assert(QSA_ATTN_DSLOTS_MAX == qsa_decode.SLOTS_MAX);
+        var ks_b: [QSA_ATTN_DSLOTS_MAX]mlx.mlx_array = undefined;
+        var vs_b: [QSA_ATTN_DSLOTS_MAX]mlx.mlx_array = undefined;
+        var caps_b: [QSA_ATTN_DSLOTS_MAX]c_int = undefined;
+        for (views, 0..) |*v, i| {
+            ks_b[i] = v.k;
+            vs_b[i] = v.v;
+            caps_b[i] = v.kv_cap;
+        }
+        if (try qsa_decode.attendSlots(s, q_rope, ks_b[0..n], vs_b[0..n], caps_b[0..n], blocks, ratio, attn_scale)) |out| {
+            if (qsa_attn_engaged_bits.take(10)) {
+                var kv_lo: i32 = meta[3];
+                var kv_hi: i32 = meta[3];
+                for (1..n) |i| {
+                    kv_lo = @min(kv_lo, meta[3 + 2 * i]);
+                    kv_hi = @max(kv_hi, meta[3 + 2 * i]);
+                }
+                log.info("[qsa-dec-slots] engaged (slots={d} kv={d}..{d} gqa={d})\n", .{ n, kv_lo, kv_hi, gqa });
+            }
+            return out;
+        }
+    }
 
     // On M5+ NAX, dense bf16 verify widths (S = 2..15) run split-K `qsa_nax` (PAIR=0, ~2 KB TG)
     // feeding the existing `qsa_attn_merge` kernel; S = 1 stays on `qsa_decode_parts.metal`.

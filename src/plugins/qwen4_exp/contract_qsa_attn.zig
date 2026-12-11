@@ -1095,6 +1095,10 @@ test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cac
         }
     }
     if (device.naxAvailable()) {
+        // Pin nsplit override so `qsaSparseAttnFloor` exercises `dsplit_slots` instead of `qsa_decode.attendSlots`.
+        const prev_ns = sparse.qsa_attn_nsplit_override;
+        sparse.qsa_attn_nsplit_override = sparse.QSA_ATTN_NSPLIT_DEFAULT;
+        defer sparse.qsa_attn_nsplit_override = prev_ns;
         var p = Slots.init(a, .dense);
         defer p.deinit();
         for ([_]usize{ 2, 4, 12 }) |n| {
