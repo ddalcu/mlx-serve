@@ -145,7 +145,8 @@ fn loadProfiles(a: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]Profi
 }
 
 /// A profile from its manifest and tensor bytes; refused (with the reason) rather than failed. Version 2 adds
-/// `layers` (`direction` and an optional `read` are `[layers, hidden]`) and `sites` (`embed`, `attn`, `ffn`, `engram`).
+/// `layers` (`direction` and an optional `read` are `[layers, hidden]`) and `sites` (`embed`, `attn`, `ffn`, `engram`),
+/// which version 1 refuses by name.
 pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8, tensor: ?[]const u8) !Profile {
     const parsed = std.json.parseFromSlice(std.json.Value, a, manifest, .{}) catch
         return .{ .name = name, .refused = "manifest.json is not JSON" };
@@ -169,6 +170,8 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
             p.rows = @intCast(l.integer);
         }
         if (root.get("sites")) |v| p.sites = parseSites(v) orelse return .{ .name = name, .refused = "sites must name embed, attn, ffn or engram" };
+    } else inline for (.{ "layers", "sites" }) |k| {
+        if (root.get(k) != null) return .{ .name = name, .refused = k ++ " needs manifest version 2" };
     }
     const bytes = tensor orelse return .{ .name = name, .refused = "direction.safetensors is missing" };
     for (&p.config_sha256, sha.string) |*o, c| o.* = std.ascii.toLower(c);
@@ -548,6 +551,8 @@ test "ablation profile: each malformed input is refused by name, never loaded" {
         .{ .m = good_manifest, .t = try safetensors(a, "I32", "[4]", &f32Bytes(.{ 1, 0, 0, 0 })), .why = "dtype" },
         .{ .m = good_manifest, .t = try safetensors(a, "F32", "[4]", &f32Bytes(.{ 0, 0, 0, 0 })), .why = "zero" },
         .{ .m = good_manifest, .t = "short", .why = "malformed" },
+        .{ .m = good_manifest[0 .. good_manifest.len - 1] ++ ",\"layers\":1}", .t = ok, .why = "layers needs manifest version 2" },
+        .{ .m = good_manifest[0 .. good_manifest.len - 1] ++ ",\"sites\":[\"ffn\"]}", .t = ok, .why = "sites needs manifest version 2" },
     };
     for (cases) |c| {
         const p = try parseProfile(a, "bad", c.m, c.t);
