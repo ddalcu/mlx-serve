@@ -677,7 +677,8 @@ test "qwen4 served: batched MTP head equal-width fast path matches solo for {1,1
                 var id_buf: [2]i32 = undefined;
                 for (0..@intCast(tc.sl)) |j| id_buf[j] = @intCast((step * 37 + i * 13 + j * 5 + 3) % 120);
                 toks[i] = try g.adopt(mlx.mlx_array_new_data(&id_buf, &[_]c_int{tc.sl}, 1, .int32));
-                rows[i] = .{ .st = &bat_st[i], .stream = streams[i], .token_ids = toks[i], .pos_offset = @intCast(bat_st[i].pos_base) };
+                const pos_off: usize = @intCast(bat_st[i].pos_base + @as(c_int, @intCast(bat_st[i].seq_offset)));
+                rows[i] = .{ .st = &bat_st[i], .stream = streams[i], .token_ids = toks[i], .pos_offset = pos_off };
             }
 
             const bout = try trunk.qwen4MtpForwardBatched(rows[0..tc.n], .last_row, 2);
@@ -691,7 +692,8 @@ test "qwen4 served: batched MTP head equal-width fast path matches solo for {1,1
             }
 
             for (0..tc.n) |i| {
-                const sout = try trunk.qwen4MtpForwardOn(&solo_st[i], streams[i], toks[i], @intCast(solo_st[i].pos_base), null, .last_row);
+                const solo_pos: usize = @intCast(solo_st[i].pos_base + @as(c_int, @intCast(solo_st[i].seq_offset)));
+                const sout = try trunk.qwen4MtpForwardOn(&solo_st[i], streams[i], toks[i], solo_pos, null, .last_row);
                 defer {
                     _ = mlx.mlx_array_free(sout.logits);
                     _ = mlx.mlx_array_free(sout.stream);
