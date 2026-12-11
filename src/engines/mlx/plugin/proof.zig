@@ -15,6 +15,7 @@ const KVCache = @import("../kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const LogprobResult = @import("../sampling/logprobs.zig").LogprobResult;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
+const CaptureLayers = @import("../forward_ctx.zig").CaptureLayers;
 const Transformer = @import("../transformer.zig").Transformer;
 const abi = @import("../../../abi/plugin.zig");
 const quant_abi = @import("../../../abi/quant.zig");
@@ -563,15 +564,18 @@ test "plugin forward_group: rows carry the solo Forward and settle as solo forwa
     defer b.close();
     b.xfm.plugin.?.table = &T.table;
     b.xfm.config.plugin.?.parsed.caps.owns_decode_state = true;
-    var s: [3]Slot = undefined;
+    var s: [4]Slot = undefined;
     for (&s) |*x| try x.init(b.layers);
     defer for (&s) |*x| x.deinit();
     var g = ops.Graph.init(testing.allocator, fixture.stream());
     defer g.deinit();
     const ids0 = try fixture.tokens(&g, &.{ 7, 8, 9, 10, 11 });
     const ids1 = try fixture.tokens(&g, &.{ 3, 1, 4, 1, 5, 9, 2, 6 });
-    // Solo baseline on slot 0 (its build is recorded), then the same span as group row 0 on slot 1.
-    _ = try g.adopt(try b.xfm.forwardWith(&s[0].ctx, ids0));
+    // Solo baselines on slots 0 and 3 (their builds are recorded), then the same spans as
+    // group rows 0 and 1 on slots 1 and 2. The solo logits are kept: the group rows must
+    // match them value for value, not just in shape.
+    const solo0 = try g.adopt(try b.xfm.forwardWith(&s[0].ctx, ids0));
+    const solo1 = try g.adopt(try b.xfm.forwardWith(&s[3].ctx, ids1));
     const solo_seen = T.seen[0];
     T.n_seen = 0;
     var cap0 = mlx.mlx_array_new();
@@ -595,6 +599,9 @@ test "plugin forward_group: rows carry the solo Forward and settle as solo forwa
     // Settle: last-row logits under owns_decode_state, steps advanced by the rows, capture filled.
     try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, ops.shape(outs[0]));
     try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, ops.shape(outs[1]));
+    // Values: a swapped logits_out[k] would pass the shape checks above.
+    try ops.expectBitEqual(outs[0], try g.sliceAxis(solo0, 1, 4, 5));
+    try ops.expectBitEqual(outs[1], try g.sliceAxis(solo1, 1, 7, 8));
     try testing.expectEqual(@as(usize, 5), s[1].off);
     try testing.expectEqual(@as(usize, 8), s[2].off);
     // Own-state rows forward on scratch caches (see `serve`), so each slot's step moves
@@ -625,6 +632,15 @@ test "plugin forward_group: rows carry the solo Forward and settle as solo forwa
     try testing.expectError(error.PluginForwardFailed, driver.forwardPrefillGroup(&b.xfm, &.{ &s[0].ctx, &s[2].ctx }, &.{ ids0, ids1 }, &outs3));
     T.fail_group = false;
     s[0].ctx.ablation = null;
+    // A capture_layers request is refused before any row is built (the group call cannot
+    // carry layer captures; the solo path serves them).
+    var cap_out = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    defer _ = mlx.mlx_array_free(cap_out[0]);
+    var cl: CaptureLayers = .{ .ids = &.{0}, .out = &cap_out };
+    s[0].ctx.capture_layers = &cl;
+    defer s[0].ctx.capture_layers = null;
+    var outs4: [1]Array = undefined;
+    try testing.expectError(error.PluginForwardUnsupported, driver.forwardPrefillGroup(&b.xfm, &.{&s[0].ctx}, &.{ids0}, &outs4));
 }
 
 test "plugin forward: the host asks a prompt_last_row model for one row of a prompt read only there, and every row of a verify, a capture, an all-rows read or a model without the cap" {

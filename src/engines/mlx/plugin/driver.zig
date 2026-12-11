@@ -1562,8 +1562,6 @@ fn forwardDistTensor(
     }
 }
 
-/// `forwardWith` for a served model: logits `[1, rows, vocab]` as the legacy forward returns them (the final-normed
-/// hidden instead under `skip_lm_head`), with the capture targets `ctx` names filled.
 /// One row's built `Forward` plus the bookkeeping its settle needs. `forward` builds one;
 /// `forwardPrefillGroup` builds one per row through the same code, so a group row is exactly the
 /// solo forward for that slot — a field added here reaches both paths at once.
@@ -1573,7 +1571,6 @@ const RowBuild = struct {
     base: usize = 0,
     head: bool = false,
     drops: bool = false,
-    capture: bool = false,
     module: bool = false,
     adopted: u32 = 0,
     angles: Array = .{},
@@ -1632,7 +1629,6 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     row.base = base;
     row.head = head;
     row.drops = drop_logits;
-    row.capture = capture;
     row.module = module;
     row.adopted = if (ctx.prefill) ctx.adopt_slot else 0;
     row.f = .{
@@ -1720,6 +1716,8 @@ fn settleRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, row: *RowBuild, out
     return shaped;
 }
 
+/// `forwardWith` for a served model: logits `[1, rows, vocab]` as the legacy forward returns them (the final-normed
+/// hidden instead under `skip_lm_head`), with the capture targets `ctx` names filled.
 pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array) !Array {
     if (unservedFeature(xfm, ctx)) |what| {
         log.err("[plugin] {s}: {s} is not served on the plugin path yet\n", .{ b.table.name.slice(), what });

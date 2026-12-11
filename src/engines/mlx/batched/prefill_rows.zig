@@ -46,6 +46,9 @@ fn pluginBatchesPrefill(xfm: *Transformer) bool {
     if (!pb.parsed.caps.batches_prefill) return false;
     // A distributed peer's forwards go through the dist paths, never the group call.
     if (xfm.plugin) |b| if (b.dist_peer != null) return false;
+    // A folds_prompt_tail plugin forwards the last chunk and final span in one call, which
+    // the joint row spans cannot represent (Row.take would reject the merged span).
+    if (xfm.foldsPromptTail()) return false;
     return pb.table.forwardGroupOf() != null;
 }
 
@@ -283,6 +286,17 @@ test "pluginBatchesPrefill: cap and hook together, neither alone (the qwen4_exp 
     binding.table = &without_group;
     try testing.expect(!pluginBatchesPrefill(&xfm));
     binding.table = &with_group;
+    // folds_prompt_tail never groups when the device can fold (servedCaps needs the bound
+    // plugin set; foldsPromptTail also gates on NAX verify availability, so pin the wiring
+    // conditionally rather than assuming this host folds).
+    var bound2: plugin_driver.Bound = undefined;
+    bound2.table = &with_group;
+    bound2.dist_peer = null;
+    xfm.plugin = &bound2;
+    try testing.expectEqual(!xfm.foldsPromptTail(), pluginBatchesPrefill(&xfm));
+    binding.parsed.caps.folds_prompt_tail = true;
+    try testing.expectEqual(!xfm.foldsPromptTail(), pluginBatchesPrefill(&xfm));
+    binding.parsed.caps.folds_prompt_tail = false;
     binding.parsed.caps.batches_prefill = false;
     try testing.expect(!pluginBatchesPrefill(&xfm));
 }
