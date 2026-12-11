@@ -350,6 +350,7 @@ test "plugin native drafter: a cut-short timing request resumes its cells on the
     const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
     const io = std.Io.Threaded.global_single_threaded.io();
     const total = rounds.Timing.PLAIN_CELLS + rounds.MAX_ROWS + 7;
+    var cut: u32 = 0;
     {
         try b.xfm.resetCache();
         var gen = try Generator.initWithOptions(io, a, &b.xfm, &tok, &prompt, 2048, .{ .temperature = 0.0 }, &.{}, .{ .mtp_enabled = true });
@@ -366,7 +367,7 @@ test "plugin native drafter: a cut-short timing request resumes its cells on the
         try testing.expect(!gen.done);
         gen.keepLadder();
         try testing.expect(b.xfm.plugin.?.ladder == null);
-        const cut = b.xfm.plugin.?.timing.?.cell;
+        cut = b.xfm.plugin.?.timing.?.cell;
         try testing.expect(cut >= 1 and cut < total);
     }
     {
