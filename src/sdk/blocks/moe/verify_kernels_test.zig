@@ -434,3 +434,46 @@ test "verify indexed expert inputs preserve projections without activation copie
         }
     }
 }
+
+test "moeBatchedRoutePack and moePrefillExpertReduce serve NAX batched decode B=16,32 S=1" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0xBA7C_1632);
+    const rnd = prng.random();
+    for ([_]c_int{ 16, 32 }) |batch| {
+        const count = batch * 8;
+        const ids_buf = try testing.allocator.alloc(u32, @intCast(count));
+        defer testing.allocator.free(ids_buf);
+        for (ids_buf) |*v| v.* = rnd.intRangeLessThan(u32, 0, 256);
+        const input = mlx.mlx_array_new_data(ids_buf.ptr, &.{count}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(input);
+
+        var got = (try verify_kernels.moeBatchedRoutePack(s, input, 8, 256)) orelse return error.BatchedRoutePackDeclined;
+        defer got.deinit();
+        var order = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(order);
+        var inverse = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(inverse);
+        var sorted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sorted);
+        var lhs = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lhs);
+        try mlx.check(mlx.mlx_argsort_axis(&order, input, 0, s));
+        try mlx.check(mlx.mlx_argsort_axis(&inverse, order, 0, s));
+        try mlx.check(mlx.mlx_take_axis(&sorted, input, order, 0, s));
+        try mlx.check(mlx.mlx_floor_divide(&lhs, order, cachedScalarInt(8), s));
+        try testing.expect(try qsaArraysAllEqual(got.inverse, inverse, s));
+        try testing.expect(try qsaArraysAllEqual(got.sorted, sorted, s));
+        try testing.expect(try qsaArraysAllEqual(got.lhs, lhs, s));
+
+        const down = try attn256RandBf16(rnd, &.{ count, 2048 }, s);
+        defer _ = mlx.mlx_array_free(down);
+        const scores = try attn256RandBf16(rnd, &.{ batch, 1, 8 }, s);
+        defer _ = mlx.mlx_array_free(scores);
+        const reduced = (try moePrefillExpertReduce(s, down, got.inverse, scores)) orelse return error.BatchedExpertReduceDeclined;
+        defer _ = mlx.mlx_array_free(reduced);
+        const ref = try expertReduceReference(s, down, got.inverse, scores);
+        defer _ = mlx.mlx_array_free(ref);
+        try testing.expect(try qsaArraysAllEqual(reduced, ref, s));
+    }
+}

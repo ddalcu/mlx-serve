@@ -631,3 +631,55 @@ test "qwen4_exp served: row-axis batched MTP head (N=6, variable widths) matches
         try testing.expect((try maxDiff(sout.stream, bout[i].stream, mlx.gpuStream())) <= 0.125);
     }
 }
+
+test "qwen4_exp served: forwardQwen4PrefillRows batch_proj matches serial across 3 ragged rows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const p = try Pair.open(.q4, 1682);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    const n_layers = trunk.config.num_hidden_layers;
+
+    const seqs = [_][]const i32{
+        &.{ 5, 11, 17, 23 },
+        &.{ 3, 9, 15, 21, 27, 33 },
+        &.{ 7, 13, 19 },
+    };
+    var solo_slots: [3]Slot = undefined;
+    var bat_slots: [3]Slot = undefined;
+    for (0..3) |i| {
+        try solo_slots[i].init(n_layers);
+        try bat_slots[i].init(n_layers);
+    }
+    defer for (0..3) |i| {
+        solo_slots[i].deinit(&p.served);
+        bat_slots[i].deinit(&p.served);
+    };
+
+    var tok_arrs: [3]Array = undefined;
+    var bat_ctxs: [3]*ForwardCtx = undefined;
+    for (seqs, 0..) |ids, i| {
+        tok_arrs[i] = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ 1, @intCast(ids.len) }, 2, .int32);
+        bat_ctxs[i] = &bat_slots[i].ctx;
+    }
+    defer for (tok_arrs) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
+    var bat_logits: [3]Array = @splat(.{ .ctx = null });
+    defer for (bat_logits) |l| if (l.ctx != null) {
+        _ = mlx.mlx_array_free(l);
+    };
+    try trunk.forwardQwen4PrefillRows(&tok_arrs, &bat_ctxs, &bat_logits);
+
+    for (seqs, 0..) |ids, i| {
+        const solo_l = try trunk.forwardQwen4With(&solo_slots[i].ctx, tok_arrs[i]);
+        defer _ = mlx.mlx_array_free(solo_l);
+        const sh = mlx.getShape(solo_l);
+        const s_len: c_int = @intCast(ids.len);
+        var solo_last = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(solo_last);
+        try mlx.check(mlx.mlx_slice(&solo_last, solo_l, &[_]c_int{ 0, s_len - 1, 0 }, 3, &[_]c_int{ 1, s_len, sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, mlx.gpuStream()));
+        try testing.expect((try maxDiff(solo_last, bat_logits[i], mlx.gpuStream())) <= 0.125);
+    }
+}

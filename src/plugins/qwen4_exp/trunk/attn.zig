@@ -331,7 +331,38 @@ pub fn gatedFullAttnProjected(
         return self.gatedAttnTail(attn_out_b, gate, fa, flat_shape, batch, is_prefill, layer, skip_output);
     }
 
-    var kv_view = try cache.update(layer, k_rope, v_t, self.s, 0);
+    const scratch_kv = ctx.head_place != null and ctx.head_place.?.scratch_active;
+    if (scratch_kv and (ctx.qsa_blocks.ctx == null or seq_len != 1)) return error.MtpScratchDeclined;
+    var kv_view = if (scratch_kv) blk: {
+        const hp = ctx.head_place.?;
+        if (hp.draft_k.ctx == null) {
+            hp.draft_k = mlx.mlx_array_new();
+            hp.draft_v = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&hp.draft_k, k_rope));
+            try mlx.check(mlx.mlx_array_set(&hp.draft_v, v_t));
+        } else {
+            const kparts = [_]mlx.mlx_array{ hp.draft_k, k_rope };
+            const kvec = mlx.mlx_vector_array_new_data(&kparts, 2);
+            defer _ = mlx.mlx_vector_array_free(kvec);
+            var kcat = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(kcat);
+            try mlx.check(mlx.mlx_concatenate_axis(&kcat, kvec, 2, self.s));
+
+            const vparts = [_]mlx.mlx_array{ hp.draft_v, v_t };
+            const vvec = mlx.mlx_vector_array_new_data(&vparts, 2);
+            defer _ = mlx.mlx_vector_array_free(vvec);
+            var vcat = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(vcat);
+            try mlx.check(mlx.mlx_concatenate_axis(&vcat, vvec, 2, self.s));
+
+            // Swap both only after both concats succeed so errdefer never double-frees hp.draft_k.
+            _ = mlx.mlx_array_free(hp.draft_k);
+            _ = mlx.mlx_array_free(hp.draft_v);
+            hp.draft_k = kcat;
+            hp.draft_v = vcat;
+        }
+        break :blk try cache.denseView(layer, self.s);
+    } else try cache.update(layer, k_rope, v_t, self.s, 0);
     defer kv_view.deinit();
     const full_k = kv_view.k;
     const full_v = kv_view.v;
@@ -352,8 +383,8 @@ pub fn gatedFullAttnProjected(
         // verify widths (and a declined gather) run under the bool mask.
         const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
         if (Qwen4AttnProf.active) {
-            Qwen4AttnProf.sync(full_k);
-            Qwen4AttnProf.sync(full_v);
+            Qwen4AttnProf.sync(if (kv_view.has_split_prefix) kv_view.tail_k else full_k);
+            Qwen4AttnProf.sync(if (kv_view.has_split_prefix) kv_view.tail_v else full_v);
             Qwen4AttnProf.lap(q_rope, .proj);
         }
         const served = try qsaSlotAttnWithPlace(self.s, q_rope, &kv_view, ctx.qsa_blocks, &ctx.qsa_mask, &ctx.qsa_arms, seq_len, ratio, attn_scale, ctx.head_place);

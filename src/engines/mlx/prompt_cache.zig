@@ -85,8 +85,13 @@ pub fn tryRestoreCache(self: *Transformer, new_ids: []const u32) !usize {
     self.cache.step = pc.kv_step;
     for (pc.kv_entries, 0..) |src, i| {
         if (src.initialized) {
-            try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys, src.keys));
-            try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].values, src.values));
+            self.cache.entries[i].prefix_len = src.prefix_len;
+            if (src.prefix_len > 0) {
+                try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].prefix_keys, src.prefix_keys));
+                try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].prefix_values, src.prefix_values));
+            }
+            if (src.keys.ctx != null) try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys, src.keys));
+            if (src.values.ctx != null) try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].values, src.values));
             if (prev_config.scheme == .affine) {
                 try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys_scales, src.keys_scales));
                 try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys_biases, src.keys_biases));
@@ -145,8 +150,13 @@ pub fn savePromptCache(self: *Transformer, prompt_ids: []const u32) void {
         dst.* = newEmptyKVEntry();
         dst.offset = src.offset;
         if (src.initialized) {
-            _ = mlx.mlx_array_set(&dst.keys, src.keys);
-            _ = mlx.mlx_array_set(&dst.values, src.values);
+            dst.prefix_len = src.prefix_len;
+            if (src.prefix_len > 0) {
+                _ = mlx.mlx_array_set(&dst.prefix_keys, src.prefix_keys);
+                _ = mlx.mlx_array_set(&dst.prefix_values, src.prefix_values);
+            }
+            if (src.keys.ctx != null) _ = mlx.mlx_array_set(&dst.keys, src.keys);
+            if (src.values.ctx != null) _ = mlx.mlx_array_set(&dst.values, src.values);
             if (scheme == .affine) {
                 _ = mlx.mlx_array_set(&dst.keys_scales, src.keys_scales);
                 _ = mlx.mlx_array_set(&dst.keys_biases, src.keys_biases);

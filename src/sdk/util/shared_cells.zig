@@ -49,6 +49,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "prefill_cli", "engines/mlx/generate.zig" },
     .{ "qsa_batched_slots_probe", "plugins/qwen4_exp/qsa/batched_slots.zig" },
     .{ "qsa_nax_probe", "plugins/qwen4_exp/qsa/gather.zig" },
+    .{ "qsa_nax_range_failed", "plugins/qwen4_exp/qsa/gather.zig" },
     .{ "qsa_score_probe", "sdk/blocks/attention/sparse_block/score.zig" },
     .{ "qwen4_engine_batch", "plugins/qwen4_exp/plugin.zig" },
     .{ "qwen4_engine_ctx", "plugins/qwen4_exp/plugin.zig" },

@@ -18,33 +18,40 @@ const slotUncachedTail = @import("../prefill_interleave.zig").slotUncachedTail;
 
 /// The most uncached tokens a slot brings to a group: one prefill chunk.
 pub const GROUP_MAX_TAIL: usize = 2048;
+/// The most uncached tokens one joint forward carries across all rows: keeps activation
+/// memory bounded at one prefill chunk while allowing up to `MAX_BATCH_ROWS` suffix rows.
+pub const GROUP_MAX_TOKENS: usize = 8192;
 /// The fewest rows that forward as one: a pair prefills one by one, so its first row decodes (and warms its MTP head)
 /// while the second prefills, which is worth more than one shared forward.
 pub const GROUP_MIN_ROWS: usize = 3;
 
-pub const Fact = struct { model: usize, eligible: bool };
+pub const Fact = struct { model: usize, eligible: bool, tail: usize = 0 };
 
 /// What the grouping reads off a slot: a text-only qwen4_exp prompt whose spec wiring forwards nothing of its own.
 pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
     const xfm = slot.model.transformer orelse return .{ .model = 0, .eligible = false };
+    const tail = slotUncachedTail(slot);
     const eligible = !no_batched_decode and intree.inner(xfm) != null and !slot.warm and
         slot.vision_embeddings == null and slot.mrope_pos == null and slot.media.len == 0 and
         !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and
-        !(slot.enable_drafter and slot.drafter != null) and slotUncachedTail(slot) <= GROUP_MAX_TAIL;
-    return .{ .model = @intFromPtr(slot.model), .eligible = eligible };
+        !(slot.enable_drafter and slot.drafter != null) and tail <= GROUP_MAX_TAIL;
+    return .{ .model = @intFromPtr(slot.model), .eligible = eligible, .tail = tail };
 }
 
-/// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS`), then
-/// the rest, each in its own order. Returns the group's size: a lone eligible slot opens a group later arrivals join.
+/// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS` and
+/// bounded by `GROUP_MAX_TOKENS`), then the rest, each in its own order. Returns the group's size: a lone eligible
+/// slot opens a group later arrivals join.
 pub fn groupOrder(facts: []const Fact, order: []usize) usize {
     for (order[0..facts.len], 0..) |*o, i| o.* = i;
     const lead = for (facts) |f| {
         if (f.eligible) break f.model;
     } else return 0;
     var n: usize = 0;
-    for (facts, 0..) |f, i| if (f.eligible and f.model == lead and n < MAX_BATCH_ROWS) {
+    var tokens: usize = 0;
+    for (facts, 0..) |f, i| if (f.eligible and f.model == lead and n < MAX_BATCH_ROWS and (n < GROUP_MIN_ROWS or tokens + f.tail <= GROUP_MAX_TOKENS)) {
         order[n] = i;
         n += 1;
+        tokens += f.tail;
     };
     var k = n;
     for (facts, 0..) |_, i| if (std.mem.indexOfScalar(usize, order[0..n], i) == null) {
@@ -160,18 +167,40 @@ pub const Group = struct {
         const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
         for (g.rows[0..g.n]) |*row| try g.xfm.ssmGroupRelease(row.ctx);
         const chunk_tokens = try g.forwardSpans(t, .chunk);
-        // The snapshot a chunk loop takes at its end, before the tails move the state on.
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        for (g.rows[0..g.n]) |*row| if (row.cp_pos != null) for (row.ctx.ssm_entries.?) |*e| {
-            if (e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
-            if (e.ssm_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.ssm_state);
-        };
-        try mlx.check(mlx.mlx_eval(vec));
+        // Materialize every row's chunk KV + SSM state in one sync before snapshots and tails.
+        if (chunk_tokens > 0) {
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            for (g.rows[0..g.n]) |*row| {
+                for (row.ctx.cache.entries) |*entry| {
+                    if (!entry.initialized) continue;
+                    _ = mlx.mlx_vector_array_append_value(vec, entry.keys);
+                    _ = mlx.mlx_vector_array_append_value(vec, entry.values);
+                }
+                if (row.cp_pos != null) for (row.ctx.ssm_entries.?) |*e| {
+                    if (e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
+                    if (e.ssm_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.ssm_state);
+                };
+            }
+            try mlx.check(mlx.mlx_eval(vec));
+        }
         for (g.rows[0..g.n]) |*row| if (row.cp_pos) |pos| {
             row.checkpoint = try checkpoint.captureSsmCheckpoint(row.allocator, row.ctx.ssm_entries.?, pos, g.xfm.s);
         };
         const tail_tokens = try g.forwardSpans(t, .tail);
+        if (tail_tokens > 0) {
+            // Materialize all rows' final logits and outputs together so unwinding slots do not sync serially.
+            const tvec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(tvec);
+            for (g.rows[0..g.n]) |*row| {
+                if (row.n_spans == 0) continue;
+                const sp = &row.spans[row.n_spans - 1];
+                if (sp.logits.ctx != null) _ = mlx.mlx_vector_array_append_value(tvec, sp.logits);
+                if (sp.last.ctx != null) _ = mlx.mlx_vector_array_append_value(tvec, sp.last);
+                if (sp.all.ctx != null) _ = mlx.mlx_vector_array_append_value(tvec, sp.all);
+            }
+            try mlx.check(mlx.mlx_eval(tvec));
+        }
         const Once = struct {
             var logged = false;
         };
@@ -249,6 +278,14 @@ test "groupOrder: the first eligible slot's model leads, others keep their order
     many[0].eligible = false;
     try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&many, &wide));
     try testing.expectEqual(@as(usize, 0), wide[MAX_BATCH_ROWS]);
+
+    // Total token budget bounds long-tail groups while letting up to MAX_BATCH_ROWS short suffixes join.
+    var long_tails: [8]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TAIL });
+    var long_ord: [8]usize = undefined;
+    try testing.expectEqual(@as(usize, GROUP_MAX_TOKENS / GROUP_MAX_TAIL), groupOrder(&long_tails, &long_ord));
+    var short_tails: [MAX_BATCH_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = 64 });
+    var short_ord: [MAX_BATCH_ROWS]usize = undefined;
+    try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&short_tails, &short_ord));
 }
 
 test "Row.take: spans in order, captures filled, a wrong width refused, the ctx released after the last" {

@@ -11,6 +11,7 @@ const log = @import("../../../sdk/util/log.zig");
 const arms_mod = @import("arms.zig");
 const gather = @import("gather.zig");
 const sparse_attn = @import("sparse_attn.zig");
+const qsa_decode = @import("../../../sdk/blocks/attention/sparse_block/decode.zig");
 const standin = @import("../../../sdk/diag/standin.zig");
 const ForwardCtx = @import("../../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../../../engines/mlx/kv/cache.zig").KVCache;
@@ -273,6 +274,11 @@ pub fn qsaBatchedGatherAttn(
         if (b.ctx == null or (i < masks.len and masks[i].ctx != null)) break false;
     } else true;
     if (n >= 2 and seq_len == 1 and all_blocks and !standin_sdpa) {
+        if (try qsa_decode.attendSharedSlots(allocator, s, q_rope, views, blocks, ratio, attn_scale)) |out| {
+            if (arms_mod.qsa_dec_engaged_bits.take(2)) log.info("[qsa-dec] shared-prefix slots engaged (slots={d} prefix={d})\n", .{ n, mlx.getShape(views[0].prefix_k)[2] });
+            for (out_arms) |*a| a.* = .decode_gather;
+            return out;
+        }
         const chunk_max: usize = if (views[0].has_quant_triple) 4 else if (device.naxAvailable()) sparse_attn.QSA_ATTN_DSLOTS_MAX else 1;
         if (chunk_max > 1) {
             if (n <= chunk_max) {
@@ -353,7 +359,10 @@ pub fn qsaBatchedGatherAttn(
         ));
         var gathered: ?mlx.mlx_array = null;
         const qsa_ok = blk.ctx != null and slot_mask.ctx == null and !standin_sdpa;
-        if (qsa_ok and seq_len >= fused_min_s and seq_len < FUSED256_MIN_Q_LEN) {
+        if (qsa_ok and seq_len == 1 and !kv_view.has_quant_triple and kv_view.has_split_prefix) {
+            gathered = try qsa_decode.attendTwoSeg(s, q_slot, kv_view.prefix_k, kv_view.prefix_v, kv_view.tail_k, kv_view.tail_v, blk, ratio, attn_scale);
+        }
+        if (gathered == null and qsa_ok and seq_len >= fused_min_s and seq_len < FUSED256_MIN_Q_LEN) {
             gathered = try qsaSparseAttnFloor(s, q_slot, kv_view[0..1], &.{blk}, ratio, attn_scale, fused_min_s);
         }
         if (gathered == null and qsa_ok and seq_len == 1) {

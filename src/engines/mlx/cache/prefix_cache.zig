@@ -1234,7 +1234,9 @@ pub const HotPrefixCache = struct {
         var total: u64 = 0;
         for (snap.entries) |e| {
             if (!e.initialized) continue;
-            inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+            const k_src = if (e.prefix_len > 0) e.prefix_keys else e.keys;
+            const v_src = if (e.prefix_len > 0) e.prefix_values else e.values;
+            inline for (.{ k_src, v_src, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
                 // A dense snapshot leaves the quant handles as empty 0-dim arrays; the ndim check makes axis 2 a fact.
                 if (arr.ctx != null and mlx.mlx_array_ndim(arr) > 2) {
                     const rows: u64 = @intCast(mlx.mlx_array_shape(arr)[2]);

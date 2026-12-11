@@ -206,7 +206,7 @@ pub const MtpPreDraft = struct {
 
     pub fn deinit(self: *MtpPreDraft, allocator: std.mem.Allocator) void {
         _ = mlx.mlx_array_free(self.t1_arr);
-        if (self.place) |p| _ = mlx.mlx_array_free(p.live_end);
+        if (self.place) |*p| p.deinit();
         for (self.draft_arrs[0..self.n_drafted]) |arr| _ = mlx.mlx_array_free(arr);
         allocator.free(self.draft_arrs);
         if (self.conf_arrs) |slots| {
