@@ -474,7 +474,10 @@ pub const QSA_NAX_RANGE_COMBINE_SOURCE = kernelSource("plugins/qwen4_exp/kernels
 /// Minimum query rows and KV length where 1D KV-address-range SLC slicing engages on paired
 /// NAX prefill (`R=4` keeps each slice inside M5's SLC while balancing skewed real-world picks).
 pub const QSA_NAX_RANGE_MIN_Q: c_int = 512;
-pub const QSA_NAX_RANGE_MIN_KV: c_int = 16384;
+/// Minimum KV length before SLC range-slicing engages: below 32K (~32 MB per KV head) the
+/// working set already fits in SLC and single-pass `msv_qsa_nax_precise` stays untouched
+/// (avoiding both extra transient memory and softmax reordering on <=32K prompts).
+pub const QSA_NAX_RANGE_MIN_KV: c_int = 32768;
 
 pub fn qsaNaxRangeSplitCount(q_len: c_int, kv_len: c_int, paired: bool) c_int {
     if (qsa_nax_range_override) |v| if (!v) return 1;
