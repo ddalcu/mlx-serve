@@ -576,8 +576,12 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const nax_available = verifyQmmNaxAvailable();
         const gate_experts = mlx.getShape(mw.switch_gate_w)[0];
         const row_block = total_inds >= 16 and gate_experts > 0 and @divTrunc(total_inds, gate_experts) >= 4;
+        // Non-verify batched decode/short-prefill at 0.5..4 rows/expert (M >= 128): MLX's stock
+        // gather_qmm falls back to per-row gather_qmv (re-reading shared experts once per row),
+        // whereas sortedGateUpPrompt + sortedGatherPrompt (bm=32) read each active expert once.
+        const nax_prompt_batched = !self.spec_capture_ssm and !row_block and total_inds >= 128 and gate_experts > 0 and total_inds * 2 >= gate_experts;
         if (input_view == null and !self.verifyFeatureEnabled(.routing, skip_shared, B, S) and
-            row_block and nax_available and gate_qp.mode == up_qp.mode and (gate_qp.mode == .affine or gate_qp.mode.isFp4()))
+            (row_block or nax_prompt_batched) and nax_available and gate_qp.mode == up_qp.mode and (gate_qp.mode == .affine or gate_qp.mode.isFp4()))
         {
             var x_tok = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(x_tok);
@@ -591,7 +595,11 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 gate_qp.bits == up_qp.bits and gate_qp.group_size == up_qp.group_size)
             {
                 const sigtab = try @import("../../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(self.s);
-                if (try gather_qmm_nax.sortedGateUp(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, sigtab, clamp.?, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s)) |act3| {
+                const maybe_act = if (row_block)
+                    try gather_qmm_nax.sortedGateUp(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, sigtab, clamp.?, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s)
+                else
+                    try gather_qmm_nax.sortedGateUpPrompt(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, sigtab, clamp.?, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s);
+                if (maybe_act) |act3| {
                     // The kernel writes [M, 1, n]; the down gather below takes [M, n] like the squeezed stock path.
                     defer _ = mlx.mlx_array_free(act3);
                     var act = mlx.mlx_array_new();
@@ -602,8 +610,14 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 }
             }
             if (fused_act == null) {
-                mapped_gate = try gather_qmm_nax.sortedGatherMapped(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, sorted_inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s);
-                mapped_up = try gather_qmm_nax.sortedGatherMapped(x_tok, row_map, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, up_qp.bits, up_qp.group_size, up_qp.mode.isFp4(), nax_available, self.s);
+                mapped_gate = if (row_block)
+                    try gather_qmm_nax.sortedGatherMapped(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, sorted_inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s)
+                else
+                    try gather_qmm_nax.sortedGatherMappedPrompt(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, sorted_inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s);
+                mapped_up = if (row_block)
+                    try gather_qmm_nax.sortedGatherMapped(x_tok, row_map, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, up_qp.bits, up_qp.group_size, up_qp.mode.isFp4(), nax_available, self.s)
+                else
+                    try gather_qmm_nax.sortedGatherMappedPrompt(x_tok, row_map, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, up_qp.bits, up_qp.group_size, up_qp.mode.isFp4(), nax_available, self.s);
                 if (mapped_gate == null or mapped_up == null) {
                     if (mapped_gate) |value| _ = mlx.mlx_array_free(value);
                     if (mapped_up) |value| _ = mlx.mlx_array_free(value);
@@ -691,6 +705,13 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             if (!Once.logged) {
                 Once.logged = true;
                 log.info("[mtp-verify] paired expert down verify engaged (assignments={d})\n", .{total_inds});
+            }
+        } else if (nax_prompt_batched and nax_available and mw.switch_down_s.ctx != null and (down_qp.mode == .affine or down_qp.mode.isFp4())) {
+            if (try gather_qmm_nax.sortedGatherPrompt(act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, sorted_inds, down_qp.bits, down_qp.group_size, down_qp.mode.isFp4(), nax_available, self.s)) |out| {
+                _ = mlx.mlx_array_free(down_3d);
+                down_3d = out;
+            } else {
+                try gatherExpertMm(&down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp.bits, down_qp.group_size, down_qp.mode, true, self.s);
             }
         } else try gatherExpertMm(&down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp.bits, down_qp.group_size, down_qp.mode, true, self.s);
         var down_squeezed = mlx.mlx_array_new();

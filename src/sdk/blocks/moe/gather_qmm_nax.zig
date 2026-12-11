@@ -615,7 +615,12 @@ fn validWt(row_wt: ?mlx.mlx_array, idx: mlx.mlx_array) bool {
 }
 
 pub fn sortedGateUp(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, null, bits, group, mx, nax_available, s);
+    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, null, bits, group, mx, nax_available, false, s);
+}
+
+/// `sortedGateUp` for non-verify calls with under four rows an expert (`sortedGatherPrompt`).
+pub fn sortedGateUpPrompt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, null, bits, group, mx, nax_available, true, s);
 }
 
 var scaled_engaged_logged = false;
@@ -623,18 +628,18 @@ var scaled_engaged_logged = false;
 /// `sortedGateUp` with each expert's own gate / up scale in the epilogue (`ExpertScales`): the two gathers, the
 /// `scaleExperts` multiplies and the SwiGLU (clamped under `limit`) of the split path in one dispatch, bit for bit.
 pub fn sortedGateUpScaled(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, scales: ExpertScales, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, scales, null, bits, group, mx, nax_available, s);
+    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, scales, null, bits, group, mx, nax_available, false, s);
 }
 
 /// `sortedGateUp` with per-row routing weights `row_wt` (`[M]` f32) multiplied into the rounded activation.
 pub fn sortedGateUpWeighted(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, row_wt: mlx.mlx_array, limit: u32, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, row_wt, bits, group, mx, nax_available, s);
+    return sortedGateUpAll(x, row_map, w, sc, bi, up_w, up_sc, up_bi, idx, sigtab, limit, .{}, row_wt, bits, group, mx, nax_available, false, s);
 }
 
 /// The paired gather over two banks with the per-expert scales `scales` and the per-row weights `row_wt` (null: none).
-fn sortedGateUpAll(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, scales: ExpertScales, row_wt: ?mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+fn sortedGateUpAll(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, scales: ExpertScales, row_wt: ?mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!nax_available or !mlx.streamIsGpu(s)) return null;
-    if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, false) or !supported(x, up_w, up_sc, up_bi, idx, bits, group, mx, row_map, false)) return null;
+    if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, prompt) or !supported(x, up_w, up_sc, up_bi, idx, bits, group, mx, row_map, prompt)) return null;
     if (!std.mem.eql(c_int, mlx.getShape(w), mlx.getShape(up_w)) or @rem(mlx.getShape(w)[1], 32) != 0) return null;
     if (sigtab.ctx == null or mlx.mlx_array_dtype(sigtab) != .bfloat16 or mlx.mlx_array_size(sigtab) != 65536) return null;
     if (!scales.fits(mlx.getShape(w)[0], mlx.mlx_array_dtype(x))) return null;
@@ -1006,6 +1011,53 @@ test "segmented NAX sorted gather row map and paired SwiGLU match composed proje
         defer _ = mlx.mlx_array_free(clamp_ref);
         try expectBitEqual(clamp_ref, clamped, s);
     }
+}
+
+test "segmented NAX sorted gather: sortedGateUpPrompt serves under 4 rows/expert bit-equal to mapped SwiGLU" {
+    try requireNax();
+    errdefer dropOwnLatch();
+    const s = mlx.gpuStream();
+    const alloc = std.testing.allocator;
+    const tokens: c_int = 16;
+    const rows: c_int = 128; // 0.5 rows/expert (< 4, so sortedGateUp declines while sortedGateUpPrompt engages bm=32)
+    const experts: c_int = 256;
+    const n: c_int = 128;
+    const k: c_int = 256;
+    const ids_data = try alloc.alloc(u32, @intCast(rows));
+    defer alloc.free(ids_data);
+    skewedRouting(ids_data, @intCast(experts));
+    const map_data = try alloc.alloc(u32, @intCast(rows));
+    defer alloc.free(map_data);
+    for (map_data, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % @as(usize, @intCast(tokens)));
+    const ids = mlx.mlx_array_new_data(ids_data.ptr, &[_]c_int{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(ids);
+    const row_map = mlx.mlx_array_new_data(map_data.ptr, &[_]c_int{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(row_map);
+    const gate = try randomBank(experts, n, k, 4, 64, false, 0x3311, s);
+    defer gate.deinit();
+    const up = try randomBank(experts, n, k, 4, 64, false, 0x7722, s);
+    defer up.deinit();
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ tokens, 1, k }, 3, .bfloat16, 0, 0.5, gate.key, s));
+    const sigtab = try @import("../hc/hc_prefill.zig").sigmoidTable(s);
+    try std.testing.expect((try sortedGateUp(x, row_map, gate.w, gate.sc, gate.bi, up.w, up.sc, up.bi, ids, sigtab, 0, 4, 64, false, true, s)) == null);
+    const got = (try sortedGateUpPrompt(x, row_map, gate.w, gate.sc, gate.bi, up.w, up.sc, up.bi, ids, sigtab, 0, 4, 64, false, true, s)) orelse return error.KernelDeclinedTestShape;
+    defer _ = mlx.mlx_array_free(got);
+    const pg = (try sortedGatherMappedPrompt(x, row_map, gate.w, gate.sc, gate.bi, ids, 4, 64, false, true, s)) orelse return error.KernelDeclinedTestShape;
+    defer _ = mlx.mlx_array_free(pg);
+    const pu = (try sortedGatherMappedPrompt(x, row_map, up.w, up.sc, up.bi, ids, 4, 64, false, true, s)) orelse return error.KernelDeclinedTestShape;
+    defer _ = mlx.mlx_array_free(pu);
+    var sig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sig);
+    var silu = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(silu);
+    var ref = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref);
+    try mlx.check(mlx.mlx_sigmoid(&sig, pg, s));
+    try mlx.check(mlx.mlx_multiply(&silu, pg, sig, s));
+    try mlx.check(mlx.mlx_multiply(&ref, silu, pu, s));
+    try expectBitEqual(ref, got, s);
 }
 
 test "segmented NAX sorted gather: a gate/up bank fused along its rows gives the paired kernel's bits" {
