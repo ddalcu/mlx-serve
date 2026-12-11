@@ -18,6 +18,7 @@ const sliding = @import("sliding.zig");
 const attn256 = @import("../../blocks/attention/attn256.zig");
 const sdpa = @import("../../blocks/attention/sdpa.zig");
 const kvq = @import("../../blocks/attention/kv_quant_attn.zig");
+const msa2 = @import("../../blocks/attention/msa2.zig");
 const batched = @import("../../blocks/attention/batched.zig");
 const gates = @import("../../blocks/attention/gates.zig");
 const qk_norm_rope = @import("../../blocks/rope/qk_norm_rope.zig");
@@ -218,6 +219,15 @@ pub fn DecoderAttention(comptime opts: Options) type {
                 if (out != null) kvq.logKvAttnFusedEngaged(&dv, q_rope, s);
             } else if (view.packed_reads and kvq.kvAttnVerifyEligible(&dv, s)) {
                 out = try own(g, try kvq.qkvAttnVerifyKernel(g.s, q_rope, &dv, geo.scale, mode));
+            }
+            if (out == null and !extra and window == 0 and !view.packed_reads) {
+                const msa2_budget = msa2.universalBudget();
+                if (msa2_budget > 0) {
+                    const slot = kv.msa2Slot(c, src orelse c.layer);
+                    if (kv.msa2TotalKvLen(slot, kv_len) > @as(c_int, @intCast(msa2_budget))) {
+                        out = try msa2.gqaSparseAttentionWithCache(g, q_rope, dv.k, dv.v, geo.scale, msa2_budget, msa2.UNIVERSAL_BLOCK_SIZE, msa2.UNIVERSAL_POOL_STRIDE, msa2.UNIVERSAL_SINK_BLOCKS, msa2.UNIVERSAL_LOCAL_BLOCKS, slot);
+                    }
+                }
             }
             if (out == null) {
                 if (std.mem.eql(u8, mode, "causal")) {

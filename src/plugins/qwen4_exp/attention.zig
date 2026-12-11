@@ -12,6 +12,7 @@ const Qwen4Trace = @import("mtp.zig").Qwen4Trace;
 const Qwen4AttnProf = @import("prof.zig").Qwen4AttnProf;
 const headPlaceVisibility = @import("qsa/head_place.zig").headPlaceVisibility;
 const qsaMaskFromBlocks = @import("../../sdk/blocks/attention/sparse_block/mask.zig").qsaMaskFromBlocks;
+const msa2 = @import("../../sdk/blocks/attention/msa2.zig");
 
 /// Full-attention layer with the QSA mask threaded through
 /// `gatedFullAttnWith` (q-gate, QK norm, partial RoPE, KV cache all shared).
@@ -37,7 +38,8 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
     }
     const prof = Qwen4AttnProf.begin(x, seq_len);
     defer Qwen4AttnProf.active = false;
-    if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
+    const use_universal_msa2 = ctx.batch_slots == null and msa2.universalBudget() > 0 and ctx.cache.config.scheme == .off;
+    if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa and !use_universal_msa2) {
         ctx.qsa_mask = try self.qsaMask(ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
         // Two-CB zero-bubble pipeline for paged layers: kick off non-blocking `mlx_async_eval`
         // on `ctx.qsa_blocks` (CB#1) WITHOUT stalling the CPU here. `gatedFullAttnProjected`

@@ -4094,6 +4094,159 @@ test "MFlashKvPager: zero-overhead off path allocates no pager and leaves KVCach
     try testing.expectEqual(@as(u32, 0), cache.mflash_history_id);
 }
 
+test "MFlashKvPager: universal MSA2 geometry (H_q=24, H_kv=4, D=256, block=16, bf16) exact parity + shed + truncate + invalidateHistory" {
+    if (!parity.mlxDeviceUsable()) return;
+    const msa2 = @import("../blocks/attention/msa2.zig");
+    const live_before = ops.liveForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &path_buf);
+    const dir = path_buf[0..dir_len];
+
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const h_q: usize = 24;
+    const h_kv: usize = 4;
+    const d: usize = 256;
+    const block_size: u32 = 16;
+    const l_max: usize = 640; // 40 blocks * 16 tokens; 1 block = 4*16*256*2*2 = 64 KiB = 16 pages
+    const budget: u32 = 256; // kb = 16 blocks
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+
+    var backing_copy: []u8 = &.{};
+    defer if (backing_copy.len > 0) a.free(backing_copy);
+
+    {
+        // 18-block RAM slab (18 * 16 = 288 pages = 1.125 MiB) backing 40 blocks -> forces NVMe evictions!
+        var pager = try MFlashKvPager.init(a, testing.io, dir, 288 * BLOCK_BYTES, 4);
+        backing_copy = try a.dupe(u8, pager.backing_path);
+        defer pager.deinit();
+
+        var kv_cache = try KVCache.init(a, 1);
+        defer kv_cache.deinit();
+        kv_cache.attachMFlashPager(&pager);
+
+        var rng = std.Random.DefaultPrng.init(0xA5A2_9A6E);
+        const rnd = rng.random();
+        const q_buf = try a.alloc(f32, h_q * d);
+        defer a.free(q_buf);
+        const k_buf = try a.alloc(f32, h_kv * l_max * d);
+        defer a.free(k_buf);
+        const v_buf = try a.alloc(f32, h_kv * l_max * d);
+        defer a.free(v_buf);
+        fillDeterministic(rnd, q_buf);
+        fillDeterministic(rnd, k_buf);
+        fillDeterministic(rnd, v_buf);
+
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        const q_arr = try g.astype(try g.fromSlice(f32, q_buf, &.{ 1, h_q, 1, d }), .bfloat16);
+        const k_full = try g.astype(try g.fromSlice(f32, k_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+        const v_full = try g.astype(try g.fromSlice(f32, v_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+
+        var ref_bar = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_bar);
+        var ref_toks: usize = 0;
+        const ref_slot: msa2.Msa2KeyIndexSlot = .{ .k_bar = &ref_bar, .pooled_tokens = &ref_toks };
+
+        // Walk through prefill (512), decode with incomplete tail (515), incremental grow (576), and 640.
+        var cur_pos: c_int = 0;
+        var max_diff_all: f32 = 0;
+        for ([_]c_int{ 512, 515, 576, 640 }) |target_len| {
+            const k_add = try g.sliceAxis(k_full, 2, cur_pos, target_len);
+            const v_add = try g.sliceAxis(v_full, 2, cur_pos, target_len);
+            var view = try kv_cache.update(0, k_add, v_add, s, 0);
+            defer view.deinit();
+            cur_pos = target_len;
+
+            const k_ref = try g.sliceAxis(k_full, 2, 0, target_len);
+            const v_ref = try g.sliceAxis(v_full, 2, 0, target_len);
+            const ref_out = try msa2.gqaSparseAttentionWithCache(&g, q_arr, k_ref, v_ref, scale, budget, block_size, 4, 2, 4, ref_slot);
+
+            const e = &kv_cache.entries[0];
+            const paged_slot: msa2.Msa2KeyIndexSlot = .{
+                .k_bar = &e.msa2_k_bar,
+                .pooled_tokens = &e.msa2_pooled_tokens,
+                .pager = &pager,
+                .history_id = kv_cache.mflash_history_id,
+                .layer = 0,
+                .spilled_blocks = &e.mflash_spilled_blocks,
+                .block_tokens_out = &e.mflash_block_tokens,
+                .kv_base_tokens = e.base,
+                .total_kv_tokens = e.offset,
+            };
+            const paged_out = try msa2.gqaSparseAttentionWithCache(&g, q_arr, view.k, view.v, scale, budget, block_size, 4, 2, 4, paged_slot);
+
+            const ref_f = try readF32Host(a, s, ref_out);
+            defer a.free(ref_f);
+            const got_f = try readF32Host(a, s, paged_out);
+            defer a.free(got_f);
+            for (ref_f, got_f) |rv, gv| {
+                const diff = @abs(rv - gv);
+                if (diff > max_diff_all) max_diff_all = diff;
+                try testing.expectApproxEqAbs(rv, gv, 1e-5);
+            }
+
+            // After 576 tokens are spilled, verify KVCache can shed cold rows and STILL match bit-for-bit!
+            if (target_len == 576) {
+                const bytes_before = kv_cache.residentBytes();
+                const dropped = try kv_cache.shedColdRows(0, 64, s);
+                try testing.expect(dropped >= 512);
+                try testing.expect(kv_cache.residentBytes() < bytes_before);
+            }
+        }
+
+        // Verify repeated decode with a different query forces LRU eviction & exact refetch from NVMe!
+        const q2_buf = try a.alloc(f32, h_q * d);
+        defer a.free(q2_buf);
+        fillDeterministic(rnd, q2_buf);
+        const q2_arr = try g.astype(try g.fromSlice(f32, q2_buf, &.{ 1, h_q, 1, d }), .bfloat16);
+        const ref_out2 = try msa2.gqaSparseAttentionWithCache(&g, q2_arr, k_full, v_full, scale, budget, block_size, 4, 2, 4, ref_slot);
+        var dv2 = try kv_cache.denseView(0, s);
+        defer dv2.deinit();
+        const e2 = &kv_cache.entries[0];
+        const paged_slot2: msa2.Msa2KeyIndexSlot = .{
+            .k_bar = &e2.msa2_k_bar,
+            .pooled_tokens = &e2.msa2_pooled_tokens,
+            .pager = &pager,
+            .history_id = kv_cache.mflash_history_id,
+            .layer = 0,
+            .spilled_blocks = &e2.mflash_spilled_blocks,
+            .block_tokens_out = &e2.mflash_block_tokens,
+            .kv_base_tokens = e2.base,
+            .total_kv_tokens = e2.offset,
+        };
+        const paged_out2 = try msa2.gqaSparseAttentionWithCache(&g, q2_arr, dv2.k, dv2.v, scale, budget, block_size, 4, 2, 4, paged_slot2);
+        const ref_f2 = try readF32Host(a, s, ref_out2);
+        defer a.free(ref_f2);
+        const got_f2 = try readF32Host(a, s, paged_out2);
+        defer a.free(got_f2);
+        for (ref_f2, got_f2) |rv, gv| try testing.expectEqual(rv, gv);
+
+        const st = pager.stats();
+        std.debug.print("[mflash-pager msa2] max_diff={e:.3} hits={d} misses={d} hit_rate={d:.2}% ssd_reads={d} evictions={d} spilled={d}\n", .{
+            max_diff_all, st.hits, st.misses, st.hitRate() * 100.0, st.ssd_reads, st.evictions, st.blocks_spilled,
+        });
+        try testing.expectEqual(@as(f32, 0.0), max_diff_all);
+        try testing.expect(st.ssd_reads > 0);
+        try testing.expect(st.evictions > 0);
+        try testing.expect(st.hits > 0);
+
+        // Rollback via truncate(0) cleanly invalidates pager history and resets spilled blocks.
+        try kv_cache.truncate(0, s);
+        try testing.expectEqual(@as(u32, 0), kv_cache.entries[0].mflash_spilled_blocks);
+        try testing.expectEqual(@as(u32, 0), pager.spilledBlocks(kv_cache.mflash_history_id, 0));
+    }
+
+    // Confirm backing temp file was unlinked cleanly on deinit.
+    const pz = try a.allocSentinel(u8, backing_copy.len, 0);
+    defer a.free(pz);
+    @memcpy(pz, backing_copy);
+    try testing.expect(crt.openRead(pz.ptr) < 0);
+    try testing.expectEqual(live_before, ops.liveForTest());
+}
 
 test "MFlashKvPager: zero-sync GPU-LUT resident fast path + seamless eviction transition into miss-delta GPU slab" {
     if (!parity.mlxDeviceUsable()) return;
@@ -4558,6 +4711,130 @@ test "MFlashKvPager: deferred hot-block install, residency growth across 64-tok 
     try testing.expectEqual(live_before, ops.liveForTest());
 }
 
+test "MFlashKvPager: dense MSA2 (block=16, hd=256, bf16) routes through zero-copy GPU-LUT + miss-delta slab without compact gather fallback" {
+    if (!parity.mlxDeviceUsable()) return;
+    const msa2 = @import("../blocks/attention/msa2.zig");
+    const live_before = ops.liveForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &path_buf);
+    const dir = path_buf[0..dir_len];
+
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const h_q: usize = 24;
+    const h_kv: usize = 4;
+    const d: usize = 256;
+    const block_size: u32 = 16;
+    const budget: u32 = 256; // kb = 16 blocks
+    const l_max: usize = 640; // 40 blocks * 16 = 640 tokens (1 block = 64 KiB = 16 pages)
+    const scale: f32 = 1.0 / 16.0;
+
+    // 50-block slab (50 * 16 = 800 pages = 3.2 MiB): fits Layer 0 (40 blocks) 100% resident on GPU-LUT
+    // with ZERO NVMe writes, then Layer 1 (40 blocks -> total 80 > 50) triggers real NVMe paging + lazy WB!
+    {
+        var pager = try MFlashKvPager.init(a, testing.io, dir, 800 * BLOCK_BYTES, 4);
+        defer pager.deinit();
+
+        var kv_cache = try KVCache.init(a, 2);
+        defer kv_cache.deinit();
+        kv_cache.attachMFlashPager(&pager);
+
+        var rng = std.Random.DefaultPrng.init(0xDE45_A5A2);
+        const rnd = rng.random();
+        const q_buf = try a.alloc(f32, h_q * d);
+        defer a.free(q_buf);
+        const k_buf = try a.alloc(f32, h_kv * l_max * d);
+        defer a.free(k_buf);
+        const v_buf = try a.alloc(f32, h_kv * l_max * d);
+        defer a.free(v_buf);
+        fillDeterministic(rnd, q_buf);
+        fillDeterministic(rnd, k_buf);
+        fillDeterministic(rnd, v_buf);
+
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        const q_arr = try g.astype(try g.fromSlice(f32, q_buf, &.{ 1, h_q, 1, d }), .bfloat16);
+        const k0 = try g.astype(try g.fromSlice(f32, k_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+        const v0 = try g.astype(try g.fromSlice(f32, v_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+        fillDeterministic(rnd, k_buf);
+        fillDeterministic(rnd, v_buf);
+        const k1 = try g.astype(try g.fromSlice(f32, k_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+        const v1 = try g.astype(try g.fromSlice(f32, v_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+
+        var ref_bar0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_bar0);
+        var ref_toks0: usize = 0;
+        const ref_slot0: msa2.Msa2KeyIndexSlot = .{ .k_bar = &ref_bar0, .pooled_tokens = &ref_toks0 };
+
+        // Phase 1: Layer 0 grows 512 -> 530 -> 576 -> 640 fully resident on GPU-LUT (ZERO ssd_writes, ZERO fallback!).
+        var cur_pos: c_int = 0;
+        for ([_]c_int{ 512, 530, 576, 640 }) |target_len| {
+            const k_add = try g.sliceAxis(k0, 2, cur_pos, target_len);
+            const v_add = try g.sliceAxis(v0, 2, cur_pos, target_len);
+            var view = try kv_cache.update(0, k_add, v_add, s, 0);
+            defer view.deinit();
+            cur_pos = target_len;
+
+            const ref_out = try msa2.gqaSparseAttentionWithCache(&g, q_arr, try g.sliceAxis(k0, 2, 0, target_len), try g.sliceAxis(v0, 2, 0, target_len), scale, budget, block_size, 4, 2, 4, ref_slot0);
+            const e = &kv_cache.entries[0];
+            const paged_out = try msa2.gqaSparseAttentionWithCache(&g, q_arr, view.k, view.v, scale, budget, block_size, 4, 2, 4, .{
+                .k_bar = &e.msa2_k_bar,
+                .pooled_tokens = &e.msa2_pooled_tokens,
+                .pager = &pager,
+                .history_id = kv_cache.mflash_history_id,
+                .layer = 0,
+                .spilled_blocks = &e.mflash_spilled_blocks,
+                .block_tokens_out = &e.mflash_block_tokens,
+                .kv_base_tokens = e.base,
+                .total_kv_tokens = e.offset,
+            });
+            const rf = try readF32Host(a, s, ref_out);
+            defer a.free(rf);
+            const gf = try readF32Host(a, s, paged_out);
+            defer a.free(gf);
+            for (rf, gf) |rv, gv| try testing.expectEqual(rv, gv);
+        }
+        const st1 = pager.stats();
+        try testing.expectEqual(@as(u64, 4), st1.gpu_lut_steps);
+        try testing.expectEqual(@as(u64, 0), st1.ssd_writes);
+        try testing.expectEqual(@as(u64, 0), st1.fallback_gather_steps);
+
+        // Phase 2: Layer 1 (40 blocks -> total 80 > 50) overflows into NVMe -> Layer 1 uses direct slab + auto prefetch!
+        var view1 = try kv_cache.update(1, k1, v1, s, 0);
+        defer view1.deinit();
+        var ref_bar1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_bar1);
+        var ref_toks1: usize = 0;
+        const ref_out1 = try msa2.gqaSparseAttentionWithCache(&g, q_arr, k1, v1, scale, budget, block_size, 4, 2, 4, .{ .k_bar = &ref_bar1, .pooled_tokens = &ref_toks1 });
+        const e1 = &kv_cache.entries[1];
+        const paged_out1 = try msa2.gqaSparseAttentionWithCache(&g, q_arr, view1.k, view1.v, scale, budget, block_size, 4, 2, 4, .{
+            .k_bar = &e1.msa2_k_bar,
+            .pooled_tokens = &e1.msa2_pooled_tokens,
+            .pager = &pager,
+            .history_id = kv_cache.mflash_history_id,
+            .layer = 1,
+            .spilled_blocks = &e1.mflash_spilled_blocks,
+            .block_tokens_out = &e1.mflash_block_tokens,
+            .kv_base_tokens = e1.base,
+            .total_kv_tokens = e1.offset,
+        });
+        const rf1 = try readF32Host(a, s, ref_out1);
+        defer a.free(rf1);
+        const gf1 = try readF32Host(a, s, paged_out1);
+        defer a.free(gf1);
+        for (rf1, gf1) |rv, gv| try testing.expectEqual(rv, gv);
+
+        const st2 = pager.stats();
+        try testing.expect(st2.direct_slab_steps >= 1);
+        try testing.expect(st2.ssd_reads > 0);
+        try testing.expect(st2.lazy_writebacks > 0);
+        try testing.expectEqual(@as(u64, 0), st2.fallback_gather_steps);
+    }
+    try testing.expectEqual(live_before, ops.liveForTest());
+}
 
 test "MFlashKvPager: all-paged 10-layer 200-step changing-picks parity + scan-resistant protected hits + LBA co-location + zero Graph leak" {
     if (!parity.mlxDeviceUsable()) return;

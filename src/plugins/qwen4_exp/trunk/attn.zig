@@ -45,6 +45,7 @@ const DenseKVView = @import("../../../sdk/blocks/attention/kv_view.zig").DenseKV
 const BATCHED_PER_SLOT_ATTN_MIN_KV = @import("../../../sdk/blocks/attention/batched.zig").BATCHED_PER_SLOT_ATTN_MIN_KV;
 const sdpaForceFused = @import("../../../sdk/blocks/attention/sdpa.zig").sdpaForceFused;
 const splitCausalSdpa = @import("../../../sdk/blocks/attention/sdpa.zig").splitCausalSdpa;
+const msa2 = @import("../../../sdk/blocks/attention/msa2.zig");
 const mflash_pager = @import("../../../sdk/kv/mflash_pager.zig");
 
 pub fn gatedFullAttnWith(
@@ -471,6 +472,45 @@ pub fn gatedFullAttnProjected(
         if (try qkvAttnVerifyKernel(self.s, q_rope, &kv_view, attn_scale, sel_mode_moe)) |fused| {
             _ = mlx.mlx_array_free(attn_out);
             attn_out = fused;
+            kv_fused_done = true;
+        }
+    }
+    if (!kv_fused_done and !kv_view.has_quant_triple) {
+        const msa2_budget = msa2.universalBudget();
+        const kv_entry = &cache.entries[layer];
+        const total_kv: c_int = if (kv_entry.offset > 0) @intCast(kv_entry.offset) else mlx.getShape(full_k)[2];
+        if (msa2_budget > 0 and total_kv > @as(c_int, @intCast(msa2_budget))) {
+            var g = ops.Graph.init(self.allocator, self.s);
+            defer g.deinit();
+            const pager = cache.activeMFlashPager();
+            if (pager != null) {
+                if (ctx.ple_pending) |pp| if (!pp.gpu) try self.flushDeferredPle(ctx);
+            }
+            const sparse_out = try msa2.gqaSparseAttentionWithCache(
+                &g,
+                q_rope,
+                full_k,
+                full_v,
+                attn_scale,
+                msa2_budget,
+                msa2.UNIVERSAL_BLOCK_SIZE,
+                msa2.UNIVERSAL_POOL_STRIDE,
+                msa2.UNIVERSAL_SINK_BLOCKS,
+                msa2.UNIVERSAL_LOCAL_BLOCKS,
+                .{
+                    .k_bar = &kv_entry.msa2_k_bar,
+                    .pooled_tokens = &kv_entry.msa2_pooled_tokens,
+                    .pager = pager,
+                    .history_id = cache.mflash_history_id,
+                    .layer = @intCast(layer),
+                    .spilled_blocks = &kv_entry.mflash_spilled_blocks,
+                    .block_tokens_out = &kv_entry.mflash_block_tokens,
+                    .kv_base_tokens = kv_entry.base,
+                    .total_kv_tokens = kv_entry.offset,
+                },
+            );
+            _ = mlx.mlx_array_free(attn_out);
+            attn_out = g.escape(sparse_out);
             kv_fused_done = true;
         }
     }
