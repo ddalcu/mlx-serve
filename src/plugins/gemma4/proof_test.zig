@@ -11,8 +11,14 @@ const ops = @import("../../mlx/ops.zig");
 const fixture = @import("../../sdk/bases/proof/fixture.zig");
 const proof = @import("../gemma3/proof_test.zig");
 const gemma4 = @import("plugin.zig");
+const gemma4_lora = @import("lora.zig");
 const drafter_mod = @import("assistant_drafter.zig");
 const plugin_config = @import("../../engines/mlx/plugin/config.zig");
+const driver = @import("../../engines/mlx/plugin/driver.zig");
+const model = @import("../../sdk/config/model.zig");
+const lora = @import("../../sdk/weights/lora.zig");
+const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
+const Linear = @import("../../sdk/bases/blocks/linear.zig").Linear;
 const Generator = @import("../../engines/mlx/generate/generator.zig").Generator;
 const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
@@ -641,4 +647,444 @@ test "gemma4 plugin: LTX 2.5's text encoder states over a left-padded prompt rep
     var tape = try tape_mod.Tape.player(@embedFile("fixtures/ltx-mask.tape"));
     for (states) |x| try tape.expectNext(x, false);
     try tape.expectDone();
+}
+
+// ── --lora (unfused adapters on dense, PLE, KV-shared, K=V, bf16 and 26B-A4B shared MLP) ──
+
+const Adapted = struct {
+    tmp: testing.TmpDir,
+    dir: []u8,
+    cfg: model.ModelConfig,
+    xfm: Transformer,
+    tables: [2]?mlx.mlx_array,
+    declined: [2]bool,
+
+    fn open(p: *fixture.Pack, json: []const u8, single: ?lora.LaunchSingle, modules: []const lora.LaunchModule) !Adapted {
+        const a = testing.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const tables = fused_act.gelu_tanh_tables;
+        const declined = fused_act.gelu_tanh_declined;
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = json });
+        var buf: [512]u8 = undefined;
+        const dir = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+        errdefer a.free(dir);
+        try p.save(dir);
+        var cfg = try proof.bind(a, io, &gemma4.table, dir, json);
+        errdefer cfg.deinit(a);
+        lora.setLaunch(dir, single, modules);
+        errdefer lora.setLaunch("", null, &.{});
+        const xfm = try driver.load(io, a, &cfg, dir, fixture.stream());
+        return .{ .tmp = tmp, .dir = dir, .cfg = cfg, .xfm = xfm, .tables = tables, .declined = declined };
+    }
+
+    fn close(s: *Adapted) void {
+        s.xfm.deinit();
+        s.cfg.deinit(testing.allocator);
+        testing.allocator.free(s.dir);
+        s.tmp.cleanup();
+        for (&fused_act.gelu_tanh_tables, s.tables) |*t, before| {
+            if (t.*) |now| if (before == null) {
+                _ = mlx.mlx_array_free(now);
+            };
+            t.* = before;
+        }
+        fused_act.gelu_tanh_declined = s.declined;
+    }
+};
+
+const LoraTarget = struct { name: []const u8, in: c_int, out: c_int, force_nonzero: bool = false };
+
+fn collectTargets(m: *const gemma4.Loaded, prefix: []const u8, out: *std.ArrayList(LoraTarget), names: *std.ArrayList(u8)) !void {
+    const a = testing.allocator;
+    for (m.layers, 0..) |*L, i| {
+        const Entry = struct { n: []const u8, l: *const Linear };
+        var list: [9]Entry = undefined;
+        var k: usize = 0;
+        const push = struct {
+            fn f(buf: *[9]Entry, idx: *usize, n: []const u8, l: *const Linear) void {
+                buf[idx.*] = .{ .n = n, .l = l };
+                idx.* += 1;
+            }
+        }.f;
+        push(&list, &k, "self_attn.q_proj", &L.attn.q);
+        if (L.attn.kv_source == null) {
+            push(&list, &k, "self_attn.k_proj", &L.attn.k);
+            if (!L.attn.k_eq_v) push(&list, &k, "self_attn.v_proj", &L.attn.v);
+        }
+        push(&list, &k, "self_attn.o_proj", &L.attn.o);
+        push(&list, &k, "mlp.gate_proj", &L.mlp.gate);
+        push(&list, &k, "mlp.up_proj", &L.mlp.up);
+        push(&list, &k, "mlp.down_proj", &L.mlp.down);
+        if (L.ple) |*ple| {
+            push(&list, &k, "per_layer_input_gate", &ple.gate);
+            push(&list, &k, "per_layer_projection", &ple.proj);
+        }
+        for (list[0..k]) |x| {
+            const at_off = names.items.len;
+            try names.print(a, "{s}.layers.{d}.{s}", .{ prefix, i, x.n });
+            const d = try lora.projDims(x.l);
+            try out.append(a, .{ .name = names.items[at_off..], .in = d[0], .out = d[1] });
+        }
+    }
+}
+
+fn writeAdapter(dir: []const u8, targets: []const LoraTarget, zero_b: bool, seed: u64) !void {
+    const a = testing.allocator;
+    const r = 4;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    var keys: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (keys.items) |key| a.free(key);
+        keys.deinit(a);
+    }
+    for (targets) |t| {
+        for ([_][2]c_int{ .{ t.in, r }, .{ r, t.out } }, [_][]const u8{ "lora_a", "lora_b" }) |sh, suffix| {
+            const buf = try a.alloc(f32, @intCast(sh[0] * sh[1]));
+            defer a.free(buf);
+            const zero = zero_b and !t.force_nonzero and std.mem.eql(u8, suffix, "lora_b");
+            for (buf) |*v| v.* = if (zero) 0 else prng.random().floatNorm(f32) * 0.05;
+            const arr = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
+            defer _ = mlx.mlx_array_free(arr);
+            const key = try std.fmt.allocPrintSentinel(a, "{s}.{s}", .{ t.name, suffix }, 0);
+            try keys.append(a, key);
+            try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, arr));
+        }
+    }
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const file = try std.fmt.allocPrintSentinel(a, "{s}/adapters.safetensors", .{dir}, 0);
+    defer a.free(file);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, map, meta));
+    const cfg = try std.fmt.allocPrint(a, "{s}/adapter_config.json", .{dir});
+    defer a.free(cfg);
+    try std.Io.Dir.cwd().writeFile(std.Io.Threaded.global_single_threaded.io(), .{ .sub_path = cfg, .data = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":4,\"scale\":2.0}}" });
+}
+
+fn adaptedLogits(xfm: *Transformer, n_layers: u32, out: *std.ArrayList(f32)) !void {
+    const a = testing.allocator;
+    var sl: proof.Slot = undefined;
+    try sl.init(n_layers);
+    defer sl.deinit();
+    const prompt = [_]i32{ 3, 17, 42, 99, 7, 150, 1, 8, 66, 31, 4, 5 };
+    for ([_][]const i32{ &prompt, &.{88}, &.{12}, &.{64} }) |step| {
+        var g = ops.Graph.init(a, xfm.s);
+        defer g.deinit();
+        const y = try g.astype(try g.adopt(try xfm.forwardWith(&sl.ctx, try fixture.tokens(&g, step))), .float32);
+        try mlx.check(mlx.mlx_array_eval(y));
+        const n: usize = @intCast(mlx.mlx_array_size(y));
+        try out.appendSlice(a, mlx.mlx_array_data_float32(y).?[0..n]);
+    }
+}
+
+fn expectVerifyMatchesDecode(xfm: *Transformer, n_layers: u32) !void {
+    const a = testing.allocator;
+    const prompt = [_]i32{ 3, 17, 42, 99, 7, 150, 1, 8, 66, 31, 4, 5 };
+    var sv: proof.Slot = undefined;
+    try sv.init(n_layers);
+    defer sv.deinit();
+    var sd: proof.Slot = undefined;
+    try sd.init(n_layers);
+    defer sd.deinit();
+    var verify_row: std.ArrayList(f32) = .empty;
+    defer verify_row.deinit(a);
+    var decode_row: std.ArrayList(f32) = .empty;
+    defer decode_row.deinit(a);
+    {
+        var g = ops.Graph.init(a, xfm.s);
+        defer g.deinit();
+        _ = try g.adopt(try xfm.forwardWith(&sv.ctx, try fixture.tokens(&g, &prompt)));
+        sv.ctx.spec_verify = true;
+        const all = try g.adopt(try xfm.forwardWith(&sv.ctx, try fixture.tokens(&g, &.{ 88, 5, 61 })));
+        const row0 = try g.astype(try g.sliceAxis(all, 1, 0, 1), .float32);
+        try mlx.check(mlx.mlx_array_eval(row0));
+        const n: usize = @intCast(mlx.mlx_array_size(row0));
+        try verify_row.appendSlice(a, mlx.mlx_array_data_float32(row0).?[0..n]);
+    }
+    {
+        var g = ops.Graph.init(a, xfm.s);
+        defer g.deinit();
+        _ = try g.adopt(try xfm.forwardWith(&sd.ctx, try fixture.tokens(&g, &prompt)));
+        const dec = try g.astype(try g.adopt(try xfm.forwardWith(&sd.ctx, try fixture.tokens(&g, &.{88}))), .float32);
+        try mlx.check(mlx.mlx_array_eval(dec));
+        const n: usize = @intCast(mlx.mlx_array_size(dec));
+        try decode_row.appendSlice(a, mlx.mlx_array_data_float32(dec).?[0..n]);
+    }
+    try testing.expectEqual(verify_row.items.len, decode_row.items.len);
+    for (verify_row.items, decode_row.items) |v, d| try testing.expectApproxEqAbs(v, d, 0.05 + 0.03 * @abs(v));
+}
+
+fn expectProjDelta(l: *const Linear, adapter_file: []const u8, key: []const u8, s: mlx.mlx_stream) !void {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(u8, 1), l.lora_count);
+    var plain = l.*;
+    plain.lora_count = 0;
+    const dims = try lora.projDims(l);
+    const xbuf = try a.alloc(f32, @intCast(3 * dims[0]));
+    defer a.free(xbuf);
+    var prng = std.Random.DefaultPrng.init(0x77);
+    for (xbuf) |*v| v.* = prng.random().floatNorm(f32);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const x = try g.astype(try g.adopt(mlx.mlx_array_new_data(xbuf.ptr, &[_]c_int{ 1, 3, dims[0] }, 3, .float32)), .bfloat16);
+    const delta = try g.astype(try g.sub(try l.forward(&g, x), try plain.forward(&g, x)), .float32);
+
+    var tensors = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tensors);
+    var meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const fz = try a.dupeSentinel(u8, adapter_file, 0);
+    defer a.free(fz);
+    const ls = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(ls);
+    try mlx.check(mlx.mlx_load_safetensors(&tensors, &meta, fz.ptr, ls));
+    const ka = try std.fmt.allocPrintSentinel(a, "{s}.lora_a", .{key}, 0);
+    defer a.free(ka);
+    const kb = try std.fmt.allocPrintSentinel(a, "{s}.lora_b", .{key}, 0);
+    defer a.free(kb);
+    var ab = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ab);
+    try mlx.check(mlx.mlx_map_string_to_array_get(&ab, tensors, ka.ptr));
+    var bb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bb);
+    try mlx.check(mlx.mlx_map_string_to_array_get(&bb, tensors, kb.ptr));
+    const copyArr = struct {
+        fn f(src: mlx.mlx_array) !mlx.mlx_array {
+            var out = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&out, src));
+            return out;
+        }
+    }.f;
+    const xa = try g.matmul(try g.astype(x, .float32), try g.adopt(try copyArr(ab)));
+    const want = try g.mul(try g.matmul(xa, try g.adopt(try copyArr(bb))), try g.adopt(mlx.mlx_array_new_float(2.0)));
+    try mlx.check(mlx.mlx_array_eval(delta));
+    try mlx.check(mlx.mlx_array_eval(want));
+    const n: usize = @intCast(mlx.mlx_array_size(want));
+    const got_v = mlx.mlx_array_data_float32(delta).?[0..n];
+    const want_v = mlx.mlx_array_data_float32(want).?[0..n];
+    var peak: f32 = 0;
+    for (want_v) |w| peak = @max(peak, @abs(w));
+    try testing.expect(peak > 0.05);
+    for (got_v, want_v) |gv, wv| try testing.expectApproxEqAbs(wv, gv, 0.02 + 0.03 * @abs(wv));
+}
+
+fn expectSingleLayerAttachError(m: *gemma4.Loaded, base_dir: []const u8, adir: []const u8, name: []const u8, in: c_int, out: c_int, want: anyerror) !void {
+    try writeAdapter(adir, &.{.{ .name = name, .in = in, .out = out }}, false, 19);
+    lora.setLaunch(base_dir, .{ .path = adir }, &.{});
+    defer lora.setLaunch("", null, &.{});
+    try testing.expectError(want, gemma4_lora.attach(m, base_dir));
+}
+
+test "gemma4 plugin: --lora on E-series 4-bit (PLE, KV-sharing, K=V) keeps zero-B exact, adapts decode/verify including PLE, and refuses invalid targets" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var p = fixture.Pack.init(0x9e81);
+    defer p.deinit();
+    try writeGemma4(&p, .{}, 256, 2, true, false);
+
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var buf: [512]u8 = undefined;
+    const adapter_dir = buf[0..try adir.dir.realPath(io, &buf)];
+    const adapter_file = try std.fmt.allocPrint(a, "{s}/adapters.safetensors", .{adapter_dir});
+    defer a.free(adapter_file);
+
+    var targets: std.ArrayList(LoraTarget) = .empty;
+    defer targets.deinit(a);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    try names.ensureTotalCapacity(a, 4096);
+    var bare: std.ArrayList(f32) = .empty;
+    defer bare.deinit(a);
+    {
+        var sh = try Adapted.open(&p, e_series, null, &.{});
+        defer sh.close();
+        try testing.expect(sh.xfm.config.plugin.?.parsed.caps.lora);
+        const m: *gemma4.Loaded = @ptrCast(@alignCast(sh.xfm.plugin.?.model));
+        try collectTargets(m, "language_model.model", &targets, &names);
+        try adaptedLogits(&sh.xfm, 6, &bare);
+
+        // Refusals checked without mutating any layer (`q_proj` bad shape, out-of-range layer `LoraUnmatched`, stray module, `--lora-module`).
+        try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.self_attn.q_proj", H + 1, 512, error.LoraShape);
+        try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.99.self_attn.q_proj", H, 512, error.LoraUnmatched);
+        try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.mlp.not_a_projection", H, INTER, error.UnknownAdapterModule);
+        lora.setLaunch(sh.dir, null, &.{.{ .alias = "ga", .path = adapter_dir }});
+        defer lora.setLaunch("", null, &.{});
+        try testing.expectError(error.LoraModules, gemma4_lora.attach(m, sh.dir));
+    }
+
+    // Full-load refusal propagates through driver.load cleanly.
+    try writeAdapter(adapter_dir, &.{.{ .name = "language_model.model.layers.99.self_attn.q_proj", .in = H, .out = 512 }}, false, 23);
+    try testing.expectError(error.PluginLoadFailed, Adapted.open(&p, e_series, .{ .path = adapter_dir }, &.{}));
+
+    // Zero-B across every active target plus non-zero unused K=V `v_proj` and KV-shared `k_proj`/`v_proj` entries:
+    // unused entries are absorbed as no-ops and keep every logit bit-equal to bare.
+    var with_noops: std.ArrayList(LoraTarget) = .empty;
+    defer with_noops.deinit(a);
+    try with_noops.appendSlice(a, targets.items);
+    try with_noops.appendSlice(a, &.{
+        .{ .name = "language_model.model.layers.2.self_attn.v_proj", .in = H, .out = 512, .force_nonzero = true },
+        .{ .name = "language_model.model.layers.4.self_attn.k_proj", .in = H, .out = 256, .force_nonzero = true },
+        .{ .name = "language_model.model.layers.4.self_attn.v_proj", .in = H, .out = 256, .force_nonzero = true },
+    });
+    try writeAdapter(adapter_dir, with_noops.items, true, 7);
+    var zero: std.ArrayList(f32) = .empty;
+    defer zero.deinit(a);
+    {
+        var sh = try Adapted.open(&p, e_series, .{ .path = adapter_dir }, &.{});
+        defer lora.setLaunch("", null, &.{});
+        defer sh.close();
+        try adaptedLogits(&sh.xfm, 6, &zero);
+    }
+    try testing.expectEqualSlices(f32, bare.items, zero.items);
+
+    // PLE-only adapter must still move single-row decode (`fusedGeluPleProj` bypassed) and match verify row 0.
+    try writeAdapter(adapter_dir, &.{.{ .name = "language_model.model.layers.0.per_layer_projection", .in = 256, .out = H }}, false, 13);
+    var ple_only: std.ArrayList(f32) = .empty;
+    defer ple_only.deinit(a);
+    {
+        var sh = try Adapted.open(&p, e_series, .{ .path = adapter_dir }, &.{});
+        defer lora.setLaunch("", null, &.{});
+        defer sh.close();
+        const m: *const gemma4.Loaded = @ptrCast(@alignCast(sh.xfm.plugin.?.model));
+        try expectProjDelta(&m.layers[0].ple.?.proj, adapter_file, "language_model.model.layers.0.per_layer_projection", sh.xfm.s);
+        try adaptedLogits(&sh.xfm, 6, &ple_only);
+        try expectVerifyMatchesDecode(&sh.xfm, 6);
+    }
+    try testing.expect(!std.mem.eql(f32, bare.items, ple_only.items));
+
+    // Full non-zero adapter moves logits and keeps decode consistent with verify across joined qkv/gu and PLE.
+    try writeAdapter(adapter_dir, targets.items, false, 7);
+    var real: std.ArrayList(f32) = .empty;
+    defer real.deinit(a);
+    {
+        var sh = try Adapted.open(&p, e_series, .{ .path = adapter_dir }, &.{});
+        defer lora.setLaunch("", null, &.{});
+        defer sh.close();
+        try adaptedLogits(&sh.xfm, 6, &real);
+        try expectVerifyMatchesDecode(&sh.xfm, 6);
+    }
+    try testing.expect(!std.mem.eql(f32, bare.items, real.items));
+}
+
+test "gemma4 plugin: --lora on 26B-A4B MoE 4-bit adapts shared MLP and attention, agrees between decode and verify, and refuses routed experts and router" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var p = fixture.Pack.init(0x9e82);
+    defer p.deinit();
+    try writeGemma4Moe(&p, .{}, "language_model.model", false);
+
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var buf: [512]u8 = undefined;
+    const adapter_dir = buf[0..try adir.dir.realPath(io, &buf)];
+    const adapter_file = try std.fmt.allocPrint(a, "{s}/adapters.safetensors", .{adapter_dir});
+    defer a.free(adapter_file);
+
+    var targets: std.ArrayList(LoraTarget) = .empty;
+    defer targets.deinit(a);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    try names.ensureTotalCapacity(a, 4096);
+    var bare: std.ArrayList(f32) = .empty;
+    defer bare.deinit(a);
+    {
+        var sh = try Adapted.open(&p, a4b, null, &.{});
+        defer sh.close();
+        try testing.expect(sh.xfm.config.plugin.?.parsed.caps.lora);
+        const m: *gemma4.Loaded = @ptrCast(@alignCast(sh.xfm.plugin.?.model));
+        try collectTargets(m, "language_model.model", &targets, &names);
+        try adaptedLogits(&sh.xfm, 4, &bare);
+
+        try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.experts.switch_glu.gate_proj", H, MI, error.UnknownAdapterModule);
+        try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.router.proj", H, E, error.UnknownAdapterModule);
+        try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.per_layer_projection", 256, H, error.LoraUnmatched);
+        try expectSingleLayerAttachError(m, sh.dir, adapter_dir, "language_model.model.layers.0.mlp.not_a_projection", H, INTER, error.UnknownAdapterModule);
+    }
+
+    var with_noop: std.ArrayList(LoraTarget) = .empty;
+    defer with_noop.deinit(a);
+    try with_noop.appendSlice(a, targets.items);
+    try with_noop.append(a, .{ .name = "language_model.model.layers.2.self_attn.v_proj", .in = H, .out = 512, .force_nonzero = true });
+    try writeAdapter(adapter_dir, with_noop.items, true, 11);
+    var zero: std.ArrayList(f32) = .empty;
+    defer zero.deinit(a);
+    {
+        var sh = try Adapted.open(&p, a4b, .{ .path = adapter_dir }, &.{});
+        defer lora.setLaunch("", null, &.{});
+        defer sh.close();
+        try adaptedLogits(&sh.xfm, 4, &zero);
+    }
+    try testing.expectEqualSlices(f32, bare.items, zero.items);
+
+    try writeAdapter(adapter_dir, targets.items, false, 11);
+    var real: std.ArrayList(f32) = .empty;
+    defer real.deinit(a);
+    {
+        var sh = try Adapted.open(&p, a4b, .{ .path = adapter_dir }, &.{});
+        defer lora.setLaunch("", null, &.{});
+        defer sh.close();
+        try testing.expect(!sh.xfm.config.rowExactDecode());
+        const m: *const gemma4.Loaded = @ptrCast(@alignCast(sh.xfm.plugin.?.model));
+        try expectProjDelta(&m.layers[0].mlp.down, adapter_file, "language_model.model.layers.0.mlp.down_proj", sh.xfm.s);
+        try adaptedLogits(&sh.xfm, 4, &real);
+        try expectVerifyMatchesDecode(&sh.xfm, 4);
+    }
+    try testing.expect(!std.mem.eql(f32, bare.items, real.items));
+}
+
+test "gemma4 plugin: --lora on a dense 31B bf16 pack accepts model.layers.* keys and moves logits" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var p = fixture.Pack.init(0x9e83);
+    defer p.deinit();
+    try writeGemma4(&p, null, 0, 0, true, true);
+
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var buf: [512]u8 = undefined;
+    const adapter_dir = buf[0..try adir.dir.realPath(io, &buf)];
+
+    var targets: std.ArrayList(LoraTarget) = .empty;
+    defer targets.deinit(a);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    try names.ensureTotalCapacity(a, 4096);
+    var bare: std.ArrayList(f32) = .empty;
+    defer bare.deinit(a);
+    {
+        var sh = try Adapted.open(&p, dense31b, null, &.{});
+        defer sh.close();
+        const m: *const gemma4.Loaded = @ptrCast(@alignCast(sh.xfm.plugin.?.model));
+        try collectTargets(m, "model", &targets, &names);
+        try adaptedLogits(&sh.xfm, 6, &bare);
+    }
+
+    try writeAdapter(adapter_dir, targets.items, true, 17);
+    var zero: std.ArrayList(f32) = .empty;
+    defer zero.deinit(a);
+    {
+        var sh = try Adapted.open(&p, dense31b, .{ .path = adapter_dir }, &.{});
+        defer lora.setLaunch("", null, &.{});
+        defer sh.close();
+        try adaptedLogits(&sh.xfm, 6, &zero);
+    }
+    try testing.expectEqualSlices(f32, bare.items, zero.items);
+
+    try writeAdapter(adapter_dir, targets.items, false, 17);
+    var real: std.ArrayList(f32) = .empty;
+    defer real.deinit(a);
+    {
+        var sh = try Adapted.open(&p, dense31b, .{ .path = adapter_dir }, &.{});
+        defer lora.setLaunch("", null, &.{});
+        defer sh.close();
+        try adaptedLogits(&sh.xfm, 6, &real);
+    }
+    try testing.expect(!std.mem.eql(f32, bare.items, real.items));
 }
