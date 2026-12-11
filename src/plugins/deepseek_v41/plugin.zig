@@ -9,7 +9,6 @@ const abi = @import("../../abi/plugin.zig");
 const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const dsv41 = @import("deepseek_v41.zig");
-const vision = @import("vision.zig");
 const media = @import("media.zig");
 const bill_mod = @import("bill.zig");
 const fixture = @import("../deepseek_v4/fixture.zig");
@@ -87,9 +86,7 @@ pub const Model = struct {
     weights: Weights,
     mdl: *dsv41.Dsv41Model,
     flash_mode: flash_attn.Mode = .off,
-    tower: ?vision.Dsv41Vision,
-    /// the pack whose vision tower the media hook reads for each image (`tower`
-    /// then null).
+    /// The pack whose vision tower the media hook reads for each image.
     vision_dir: ?[:0]u8,
     caps: abi.Caps,
     s: mlx.mlx_stream,
@@ -355,7 +352,6 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     errdefer closeBank(m);
     m.vision_dir = if (lazy_tower) try gpa.dupeSentinel(u8, ctx.model_dir.slice(), 0) else null;
     errdefer if (m.vision_dir) |d| gpa.free(d);
-    m.tower = if (c.dsv41_vision and taken == null and !lazy_tower) try vision.Dsv41Vision.initWithQuant(gpa, m.cfg, &m.weights, quant) else null;
     if (lazy_tower) std.log.info("deepseek_v41: the vision tower is read from the pack for each image, not resident", .{});
     return m;
 }
@@ -477,7 +473,6 @@ fn ctxSetting(settings_json: []const u8) ?u64 {
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     closeBank(m);
-    if (m.tower) |*t| t.deinit();
     if (m.vision_dir) |d| gpa.free(d);
     var it = m.parked.valueIterator();
     while (it.next()) |k| k.deinit();

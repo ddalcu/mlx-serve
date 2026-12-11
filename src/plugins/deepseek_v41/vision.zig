@@ -473,8 +473,8 @@ pub const Dsv41Vision = struct {
 const NameCtx = struct {
     weights: *const Weights,
     quant: ?*outside.Format = null,
-    owned: ?*std.ArrayList(outside.Weight) = null,
-    allocator: std.mem.Allocator = std.heap.c_allocator,
+    owned: *std.ArrayList(outside.Weight),
+    allocator: std.mem.Allocator,
 
     fn get(self: NameCtx, comptime fmt: []const u8, args: anytype) ?mlx.mlx_array {
         var buf: [128]u8 = undefined;
@@ -498,7 +498,7 @@ const NameCtx = struct {
                 if (try quant.tensor(name, in_dim)) |ext| {
                     var ext_owned = ext;
                     errdefer ext_owned.deinit();
-                    try (self.owned orelse return error.InvalidVisionWeights).append(self.allocator, ext_owned);
+                    try self.owned.append(self.allocator, ext_owned);
                     return .{ .ext = ext, .bias = bias };
                 }
             }
