@@ -723,7 +723,9 @@ fn qsaMaskBatchedFast(
                         var pick_i = mlx.mlx_array_new();
                         errdefer _ = mlx.mlx_array_free(pick_i);
                         try mlx.check(mlx.mlx_slice(&pick_i, picks, &[_]c_int{ 0, b_c, 0 }, 3, &[_]c_int{ 1, b_c + 1, block_topk }, 3, &strides3, 3, self.s));
-                        if (qsaWantsBlocks(1, kv_lens[slot_i], 1, sc.cache.config.scheme == .affine)) {
+                        if (qsaWantsBlocks(1, kv_lens[slot_i], 1, sc.cache.config.scheme == .affine) or
+                            qsaDecodeRowUsesBlocks(false, self.qwen4 != null, 1, 1, sc.head_place != null, sc.cache.config.isQuant()))
+                        {
                             if (sc.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.qsa_blocks);
                             sc.qsa_blocks = pick_i;
                             any_blocks.* = true;
@@ -752,7 +754,9 @@ fn qsaMaskBatchedFast(
         const fused = qsaScoreFusedEligibleFrom(q_i, e.qsa_pooled) and
             qsaPooledRowContiguous(e.qsa_pooled) and mlx.streamIsGpu(self.s);
         const k32 = try self.qsaScoreOperand(e, 1, nbs[s_idx], idx_hd, fused);
-        if (qsaWantsBlocks(1, kv_lens[s_idx], 1, sc.cache.config.scheme == .affine)) {
+        if (qsaWantsBlocks(1, kv_lens[s_idx], 1, sc.cache.config.scheme == .affine) or
+            qsaDecodeRowUsesBlocks(false, self.qwen4 != null, 1, 1, sc.head_place != null, sc.cache.config.isQuant()))
+        {
             if (sc.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.qsa_blocks);
             sc.qsa_blocks = try self.qsaSelectBlocks(q_i, k32, e.qsa_pooled, offsets[s_idx], 1, nbs[s_idx], block_topk, fused);
             any_blocks.* = true;
