@@ -532,6 +532,14 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     publishHotCacheResidency(sch);
                 };
                 if (!fits) {
+                    const live_peers = scheduler_mod.liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null) + @as(usize, if (pr_group) |g| g.n else 0);
+                    if (live_peers > 0) {
+                        if (!slot.memory_hold_logged) {
+                            slot.memory_hold_logged = true;
+                            log.info("[admission] held: {d} tokens do not fit beside {d} live request(s); waiting for next wave\n", .{ slot.full_prompt.len, live_peers });
+                        }
+                        return error.PrefillHeldForMemory;
+                    }
                     log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
                     if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
                         slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
