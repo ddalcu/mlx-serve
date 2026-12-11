@@ -599,6 +599,7 @@ pub fn handleConnection(
                 try sendUnknownModel(allocator, stream, path);
                 return;
             }
+            if (routeExists(path) and registry.default_id.len > 0) noteModelFallback(method, path, requested_model_id, registry.default_id);
             requested_model_id = "";
         },
     }
@@ -941,6 +942,14 @@ fn sendUnknownModel(allocator: std.mem.Allocator, stream: *Conn, path: []const u
     if (isRoute(path, "/v1/messages")) return sendAnthropicError(allocator, stream, "not_found_error", msg, 404);
     if (std.mem.startsWith(u8, path, "/api/")) return sendOllamaError(allocator, stream, "404 Not Found", msg);
     return sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", msg, 404);
+}
+
+/// Later log lines name only the resolved model, so this is the one place the id a client sent is still known.
+fn noteModelFallback(method: []const u8, path: []const u8, requested: []const u8, default_id: []const u8) void {
+    log.info("[router] unknown model \"{f}\" -> default {s} ({s} {s})\n", .{
+        std.zig.fmtString(requested), default_id, method, path,
+    });
+    if (http_server.g_metrics) |m| m.model_fallback_total.inc();
 }
 
 // ── tests ──
@@ -1293,17 +1302,20 @@ test "--strict-model-ids answers an unknown model id 404 in each API's error sha
     }, 1);
     defer sch.deinit();
 
-    const prev = .{ http_server.global_registry, http_server.launch().global_scheduler, http_server.g_api_key, http_server.g_strict_model_ids };
+    const prev = .{ http_server.global_registry, http_server.launch().global_scheduler, http_server.g_api_key, http_server.g_strict_model_ids, http_server.g_metrics };
     defer {
         http_server.global_registry = prev[0];
         http_server.launch().global_scheduler = prev[1];
         http_server.g_api_key = prev[2];
         http_server.g_strict_model_ids = prev[3];
+        http_server.g_metrics = prev[4];
     }
+    var metrics = instr.Metrics.init();
     http_server.global_registry = reg;
     http_server.launch().global_scheduler = sch;
     http_server.g_api_key = null;
     http_server.g_strict_model_ids = true;
+    http_server.g_metrics = &metrics;
 
     const ask = struct {
         fn reply(route: []const u8, out: []u8) ![]const u8 {
@@ -1347,11 +1359,14 @@ test "--strict-model-ids answers an unknown model id 404 in each API's error sha
     try std.testing.expect(std.mem.startsWith(u8, no_route, "HTTP/1.1 404"));
     try std.testing.expect(std.mem.indexOf(u8, no_route, "Unknown endpoint") != null);
     try std.testing.expect(entry.state == .unloaded);
+    // A strict 404 is not a fallback, so it is not counted as one.
+    try std.testing.expectEqual(@as(u64, 0), metrics.model_fallback_total.load());
 
     // Off, the same request goes to the default (whose stub path then fails to load).
     http_server.g_strict_model_ids = false;
     const fallback = try ask.reply("/v1/chat/completions", &resp);
     try std.testing.expect(std.mem.indexOf(u8, fallback, "model_load_failed") != null);
+    try std.testing.expectEqual(@as(u64, 1), metrics.model_fallback_total.load());
 }
 
 test "POST /v1/unload-model with if_idle refuses busy or loading models with 409 and unloads idle models" {
@@ -1467,4 +1482,20 @@ test "POST /v1/unload-model with if_idle refuses busy or loading models with 409
     const ok_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":true}", &resp);
     try std.testing.expect(std.mem.startsWith(u8, ok_resp, "HTTP/1.1 200"));
     try std.testing.expect(entry.state == .unloaded);
+}
+
+test "an unknown model id that falls back to the default is counted, and nothing breaks with metrics off" {
+    const saved = http_server.g_metrics;
+    defer http_server.g_metrics = saved;
+    http_server.g_metrics = null;
+    noteModelFallback("POST", "/v1/chat/completions", "gpt-4", "m");
+
+    var m = instr.Metrics.init();
+    http_server.g_metrics = &m;
+    noteModelFallback("POST", "/v1/chat/completions", "gpt-4", "m");
+    noteModelFallback("POST", "/api/chat", "old\nid", "m");
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try instr.renderPrometheus(&m, &w);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], "mlx_serve:model_fallback_total 2\n") != null);
 }
