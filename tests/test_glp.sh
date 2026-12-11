@@ -224,7 +224,7 @@ settled() {
     local i
     for i in $(seq 1 150); do
         python3 -I "$WORK/probe.py" "$PORT" list >"$1" || return 1
-        python3 -I -c 'import json,sys; v = json.load(open(sys.argv[1])); want = v["vectors"][0]["id"] if v["vectors"] else None; sys.exit(0 if v["loaded"] and (v["default"] or {}).get("id") == want else 1)' "$1" && return 0
+        python3 -I -c 'import json,sys; v = json.load(open(sys.argv[1])); want = v["vectors"][0]["id"] if v["vectors"] else None; alpha = v["vectors"][0]["alpha"] if v["vectors"] else None; sys.exit(0 if v["loaded"] and (v["default"] or {}).get("id") == want and (v["default"] or {}).get("alpha") == alpha else 1)' "$1" && return 0
         sleep 2
     done
     return 1
