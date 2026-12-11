@@ -82,6 +82,16 @@ pub const Decoder = struct {
             _ = mlx.mlx_array_free(e.value_ptr.*);
             e.value_ptr.* = c;
         }
+        // The 3x3 kernels are stored reversed in both spatial axes for `directConv`.
+        var flip_it = w.map.iterator();
+        while (flip_it.next()) |e| if (std.mem.endsWith(u8, e.key_ptr.*, ".conv1.weight")) {
+            var g = Graph.init(a, s);
+            defer g.deinit();
+            const flipped = try g.contiguous(try flipSpatial(&g, e.value_ptr.*));
+            try ops.eval(flipped);
+            _ = mlx.mlx_array_free(e.value_ptr.*);
+            e.value_ptr.* = g.escape(flipped);
+        };
         var d: Decoder = .{ .w = w, .cfg = cfg, .dtype = dtype, .s = s, .window = undefined };
         errdefer d.freeUpsample();
         for (&d.window, 0..) |*v, i| v.* = 0.5 - 0.5 * @cos(@as(f32, @floatFromInt(i)) * (2 * std.math.pi / @as(f32, FFT_SIZE)));
@@ -131,7 +141,7 @@ pub const Decoder = struct {
                 parts[np] = try g.take(try g.take(w, ti_ids, 1), fi_ids, 2);
                 np += 1;
             };
-            const kernel = try g.contiguous(try g.concat(parts[0..np], 0));
+            const kernel = try g.contiguous(try flipSpatial(&g, try g.concat(parts[0..np], 0)));
             try ops.eval(kernel);
             u.convs[u.n] = .{ .w = g.escape(kernel), .lo = .{ t.low, f.low }, .hi = .{ t.high, f.high }, .tp = t.phase, .nt = t.n, .fp = f.phase, .nf = f.n };
             u.n += 1;
@@ -189,7 +199,7 @@ pub const Decoder = struct {
             try d.get(prefix ++ ".transposed_conv.bias", args),
         );
         var x = try d.snake(&g, x_in, prefix ++ ".act", args);
-        x = try g.add(try g.conv2d(x, try d.get(prefix ++ ".conv1.weight", args), 1, 1, 1, 1), try d.get(prefix ++ ".conv1.bias", args));
+        x = try g.add(try directConv(&g, x, try d.get(prefix ++ ".conv1.weight", args), 1), try d.get(prefix ++ ".conv1.bias", args));
         x = try d.snake(&g, x, prefix ++ ".act", args);
         const c = ops.shape(shortcut)[3];
         // phases[tp][fp]: output phase (tp, fp) as [b, t, 1, f, 1, c].
@@ -198,7 +208,7 @@ pub const Decoder = struct {
             const xp = try g.padAxis(try g.padAxis(x, 1, pc.lo[0], pc.hi[0]), 2, pc.lo[1], pc.hi[1]);
             const nt: c_int = @intCast(pc.nt);
             const nf: c_int = @intCast(pc.nf);
-            const y = try g.reshape(try g.conv2d(xp, pc.w, 1, 0, 1, 1), &.{ b, t, f, nt, nf, c });
+            const y = try g.reshape(try directConv(&g, xp, pc.w, 0), &.{ b, t, f, nt, nf, c });
             for (0..pc.nt) |ti| for (0..pc.nf) |fi| {
                 const ti_c: c_int = @intCast(ti);
                 const fi_c: c_int = @intCast(fi);
@@ -318,6 +328,29 @@ pub const Decoder = struct {
         return out;
     }
 };
+
+/// A stride-1 2-D convolution that never takes MLX's Winograd path: the reference decodes with
+/// `MLX_CONV_WINOGRAD=0` (direct convolutions), and Winograd moves the FP32 decode measurably off it (cos 0.99998 vs
+/// 1.0). The flag is process-wide, so here the kernel is stored reversed in both spatial axes (`flipSpatial`) and the
+/// convolution flips it back, a form the Winograd path does not take.
+fn directConv(g: *Graph, x: Array, flipped: Array, pad: c_int) !Array {
+    const one = [2]c_int{ 1, 1 };
+    const p = [2]c_int{ pad, pad };
+    return g.call(mlx.mlx_conv_general, .{ x, flipped, &one, @as(usize, 2), &p, @as(usize, 2), &p, @as(usize, 2), &one, @as(usize, 2), &one, @as(usize, 2), @as(c_int, 1), true });
+}
+
+/// [o, kh, kw, i] with both spatial axes reversed.
+fn flipSpatial(g: *Graph, w: Array) !Array {
+    var out = w;
+    inline for (.{ 1, 2 }) |axis| {
+        const k: usize = @intCast(ops.shape(w)[axis]);
+        var rev: [16]i32 = undefined;
+        if (k > rev.len) return error.BadDecoderWeights;
+        for (0..k) |i| rev[i] = @intCast(k - 1 - i);
+        out = try g.take(out, try g.fromSlice(i32, rev[0..k], &.{@intCast(k)}), axis);
+    }
+    return out;
+}
 
 /// One ordinary convolution standing for a group of transposed-convolution phases.
 const PhaseConv = struct {
@@ -450,6 +483,25 @@ test "acemusic decoder: overlap-add of windowed frames gives the signal back, ce
     var out: [n_out]f32 = undefined;
     overlapAdd(frames, spec_frames, &w, &out);
     for (out, 0..) |got, i| try testing.expectApproxEqAbs(x.at(@intCast(i)), got, 1e-5);
+}
+
+test "acemusic decoder: the flipped-kernel convolution is the plain one" {
+    var g = Graph.init(testing.allocator, mlx.mlx_default_gpu_stream_new());
+    defer g.deinit();
+    var xs: [1 * 6 * 5 * 4]f32 = undefined;
+    var ws: [3 * 3 * 3 * 4]f32 = undefined;
+    for (&xs, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.37);
+    for (&ws, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.91);
+    const x = try g.fromSlice(f32, &xs, &.{ 1, 6, 5, 4 });
+    const w = try g.fromSlice(f32, &ws, &.{ 3, 3, 3, 4 });
+    const want = try g.contiguous(try g.conv2d(x, w, 1, 1, 1, 1));
+    const got = try g.contiguous(try directConv(&g, x, try flipSpatial(&g, w), 1));
+    try ops.evalMany(&.{ want, got });
+    try testing.expectEqualSlices(i32, ops.shape(want), ops.shape(got));
+    const n: usize = 1 * 6 * 5 * 3;
+    const a = mlx.mlx_array_data_float32(want).?[0..n];
+    const b = mlx.mlx_array_data_float32(got).?[0..n];
+    for (a, b) |p, q| try testing.expectApproxEqAbs(p, q, 1e-5);
 }
 
 // Env-gated oracles: ACEMUSIC_TEST_MODEL + ACEMUSIC_DEC_*, fed by tests/dump_acemusic_fixtures.py.
