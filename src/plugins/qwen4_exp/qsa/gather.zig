@@ -162,13 +162,26 @@ var qsa_nax_os_cached: ?bool = null;
 var qsa_nax_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_nax_range_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_nax_range_combine_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+const QsaNaxRangeCell = struct { failed: std.atomic.Value(u8) = .init(0) };
+pub const qsa_nax_range_shared = @import("../../../sdk/util/shared.zig").Shared(QsaNaxRangeCell, "qsa_nax_range_failed", .{}, @This());
+
+pub fn qsaNaxRangeFailed() bool {
+    return qsa_nax_range_shared.get().failed.load(.acquire) != 0;
+}
+
+fn qsaNaxRangeMarkFailed(reason: []const u8) void {
+    if (qsa_nax_range_shared.get().failed.swap(1, .acq_rel) == 0) {
+        log.info("[qsa-gather] range-split disabled ({s}); staying on single-pass msv_qsa_nax\n", .{reason});
+    }
+}
+
 var qsa_nax_range_logged: bool = false;
-var qsa_nax_range_failed: bool = false;
 
 /// Transient bytes held by the range-split partial accumulators (`[1, nsplit, Hq, S, 256]` f32
 /// plus `[1, nsplit, Hq, S]` max/sum f32) when range slicing engages for one live layer.
+/// Reads probe state without arming so pre-load context sizing never dispatches a kernel.
 pub fn qsaNaxRangeTransientBytes(q_len: u64, kv_len: u64, n_heads: u64, gqa: c_int) u64 {
-    if (!qsaNaxReady() or qsa_nax_range_failed) return 0;
+    if (!qsaNaxEnabled() or !qsaNaxOsOk() or !verifyQmmNaxAvailable() or qsaNaxProbeFailed() or qsaNaxRangeFailed()) return 0;
     const ql: c_int = @intCast(@min(q_len, std.math.maxInt(c_int)));
     const kvl: c_int = @intCast(@min(kv_len, std.math.maxInt(c_int)));
     const nsplit = qsaNaxRangeSplitCount(ql, kvl, qsaNaxPaired(gqa));
@@ -401,21 +414,25 @@ fn qsaNaxProbeHeads(s: mlx.mlx_stream, hq: c_int) bool {
         log.info("[qsa-gather] disabled: probe mismatch (nax vs stock)\n", .{});
         return false;
     }
-    // Also probe the range-split variant: a mismatch disables range-split while keeping single-pass NAX armed.
-    const one_p = [_]c_int{1};
-    const scl_p = mlx.mlx_array_new_data(&[_]f32{scale}, &one_p, 1, .float32);
-    defer _ = mlx.mlx_array_free(scl_p);
-    if (qsaNaxRangeSplit(s, q, k, v, scl_p, blocks, &[_]c_int{ 1, hq, 16, 256 }, 2, 8, 4)) |r_out| {
-        defer _ = mlx.mlx_array_free(r_out);
-        if (mlx.mlx_array_eval(r_out) != 0 or !qsaProbeAllFinite(s, r_out)) {
-            qsa_nax_range_failed = true;
-        } else if (qsaProbeMaxAbsDiff(s, r_out, ref)) |max_r| {
-            if (!(max_r <= @max(1.5 * max_stock, QSA_NAX_PROBE_FLOOR))) qsa_nax_range_failed = true;
-        } else {
-            qsa_nax_range_failed = true;
+    // Also probe the range-split variant on the paired geometry (gqa == 8, hq == 16): a mismatch
+    // disables range-split while keeping single-pass NAX armed.
+    const gqa: c_int = @divTrunc(hq, 2);
+    if (qsaNaxPaired(gqa)) {
+        const one_p = [_]c_int{1};
+        const scl_p = mlx.mlx_array_new_data(&[_]f32{scale}, &one_p, 1, .float32);
+        defer _ = mlx.mlx_array_free(scl_p);
+        if (qsaNaxRangeSplit(s, q, k, v, scl_p, blocks, &[_]c_int{ 1, hq, 16, 256 }, 2, gqa, 4)) |r_out| {
+            defer _ = mlx.mlx_array_free(r_out);
+            if (mlx.mlx_array_eval(r_out) != 0 or !qsaProbeAllFinite(s, r_out)) {
+                qsaNaxRangeMarkFailed("non-finite");
+            } else if (qsaProbeMaxAbsDiff(s, r_out, ref)) |max_r| {
+                if (!(max_r <= @max(1.5 * max_stock, QSA_NAX_PROBE_FLOOR))) qsaNaxRangeMarkFailed("probe mismatch");
+            } else {
+                qsaNaxRangeMarkFailed("diff unavailable");
+            }
+        } else |_| {
+            qsaNaxRangeMarkFailed("dispatch error");
         }
-    } else |_| {
-        qsa_nax_range_failed = true;
     }
     return true;
 }
@@ -684,7 +701,7 @@ pub fn gatherQsa256(
     const scl_data = [_]f32{scale};
     const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
     defer _ = mlx.mlx_array_free(scl);
-    if (use_nax and !qsa_nax_range_failed) {
+    if (use_nax and !qsaNaxRangeFailed()) {
         const r_nsplit = qsaNaxRangeSplitCount(qs[2], ks[2], paired);
         if (r_nsplit > 1) {
             if (qsaNaxRangeSplit(s, q_c, k, v, scl, b_c, qs, ks[1], gqa, r_nsplit)) |out| {
@@ -694,7 +711,7 @@ pub fn gatherQsa256(
                 }
                 return out;
             } else |_| {
-                qsa_nax_range_failed = true;
+                qsaNaxRangeMarkFailed("runtime error");
             }
         }
     }

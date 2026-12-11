@@ -143,4 +143,13 @@ test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the qwe
     const ceiling = weights + (twin_bill + q4_bill) / 2 * 4;
     try t.expectEqual(@as(u32, 8192), resolvePrefillChunk(&twin, 16, ceiling, weights, 0, 0));
     try t.expectEqual(@as(u32, 4096), resolvePrefillChunk(&q4, 16, ceiling, weights, 0, 0));
+
+    // Paired gqa=8 Qwen4 geometry adds the range-split accumulator transient without arming probes.
+    var q4_g8 = q4;
+    q4_g8.num_attention_heads = 16;
+    q4_g8.num_key_value_heads = 2;
+    verify_qmm_nax.vqmm_nax_probe_override = true;
+    const base_g8 = score_mod.qsaPrefillTransientBytes(4, 8192, 65536, 4, 128);
+    const range_g8 = gather_mod.qsaNaxRangeTransientBytes(8192, 65536, 16, 8);
+    try t.expectEqual(base_g8 + range_g8, qsaMaskBytes(&q4_g8, 8192, 65536));
 }

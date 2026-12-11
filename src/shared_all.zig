@@ -33,6 +33,7 @@ pub const cells = .{
     @import("plugins/minimax_h3/h3.zig").residents_shared,
     @import("plugins/deepseek_v41/deepseek_v41.zig").clusterHooks_shared,
     @import("plugins/qwen4_exp/ple_gpu.zig").pleGpu_shared,
+    @import("plugins/qwen4_exp/qsa/gather.zig").qsa_nax_range_shared,
     @import("plugins/qwen4_exp/plugin.zig").EngineCtx,
     @import("plugins/qwen4_exp/plugin.zig").EngineBatch,
     @import("plugins/qwen4_exp/qwen4_exp.zig").warm_shared,
