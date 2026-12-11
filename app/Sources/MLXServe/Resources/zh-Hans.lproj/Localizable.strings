@@ -3102,3 +3102,9 @@
 "Intelligence: %lld" = "智能：%lld";
 "Speed: %lld" = "速度：%lld";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "由外部插件提供的决策模型。它不是聊天模型：它针对状态回答带类型的问题，并给出校准后的概率。";
+"Pause session (stops VM to free memory)" = "暂停会话（停止虚拟机以释放内存）";
+"Pause Session" = "暂停会话";
+"Resume Session" = "恢复会话";
+"Pause & Free Memory" = "暂停并释放内存";
+"End & Remove" = "结束并移除";
+"Pause stops the VM to free memory while keeping this row to resume later. End removes the row; files written in the workspace are kept." = "暂停会停止虚拟机以释放内存，并保留此会话以便稍后恢复。结束会移除此会话；工作区中写入的文件会保留。";

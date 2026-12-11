@@ -255,4 +255,47 @@ extension TerminalSessionListTests {
         XCTAssertNil(m.session(b)?.groupId)
         XCTAssertNil(m.session(b)?.position)
     }
+
+    func testSuspendMovesActiveSessionToSuspendedWithResumeAndTracksActiveSandboxCount() {
+        var m = TerminalSessionList()
+        let sb = m.addPreparing(label: "pi", agentId: "pi", workspace: "/a", kind: .sandbox)
+        let host = m.addPreparing(label: "claude", agentId: "claude", workspace: "/b", kind: .host)
+        m.markLive(sb)
+        m.markLive(host)
+        m.setInOwnWindow(sb, true)
+        XCTAssertTrue(m.hasActiveSandboxSession)
+
+        XCTAssertTrue(m.suspend(sb))
+        XCTAssertEqual(m.session(sb)?.phase, .suspended)
+        XCTAssertEqual(m.session(sb)?.resumes, true)
+        XCTAssertEqual(m.session(sb)?.isInOwnWindow, false)
+        XCTAssertFalse(m.closeNeedsConfirmation(sb))
+        XCTAssertFalse(m.hasActiveSandboxSession, "host sessions do not keep the VM alive")
+        XCTAssertFalse(m.suspend(sb), "already suspended")
+
+        // Resuming starts in place back to .preparing.
+        XCTAssertTrue(m.retry(sb))
+        XCTAssertEqual(m.session(sb)?.phase, .preparing)
+        XCTAssertTrue(m.hasActiveSandboxSession)
+
+        // Preparing sessions cannot be suspended (avoids racing bootLock / launch).
+        XCTAssertEqual(m.session(sb)?.canSuspend, false)
+        XCTAssertFalse(m.suspend(sb))
+        XCTAssertEqual(m.session(sb)?.phase, .preparing)
+
+        // Exited/failed sessions cannot be suspended.
+        m.markExited(host, exitCode: 0)
+        XCTAssertFalse(m.suspend(host))
+    }
+
+    func testSuspendedPopOutPaneDismissesInsteadOfResuming() {
+        // Paused in this run -> dismiss the pop-out window.
+        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: true, pausedByUser: true, isInOwnWindow: false), .dismiss)
+        // Relaunch with a restored pop-out window (pausedByUser is false) -> resume.
+        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: true, pausedByUser: false, isInOwnWindow: false), .resume)
+        // User moved a paused row to a new window (isInOwnWindow set true) -> resume.
+        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: true, pausedByUser: true, isInOwnWindow: true), .resume)
+        // Opening a paused row inside the chat window -> resume.
+        XCTAssertEqual(TerminalPane.suspendedAction(isPopOut: false, pausedByUser: true, isInOwnWindow: false), .resume)
+    }
 }
