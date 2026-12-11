@@ -210,9 +210,9 @@ pub fn gatedFullAttnProjected(
         fused_qk = true;
     }
     // hd-256 sibling (qwen3.5/3.6/4 full-attention layers), decode, spec-verify,
-    // and batched decode/verify widths (with per-slot `batch_rope_offsets`).
+    // and NAX batched decode/verify widths (with per-slot `batch_rope_offsets`).
     if (!fused_qk and batch >= 1 and batch <= MAX_BATCH_ROWS and hd == 256 and seq_len <= 32 and
-        (batch == 1 or ctx.batch_rope_offsets != null) and
+        (batch == 1 or (naxAvailable() and ctx.batch_rope_offsets != null)) and
         ctx.mrope_cos_cur == null and ctx.head_rope_pos.ctx == null and
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
         self.rms_eps_arr.ctx != null and qkNormRopeFusedEnabled())

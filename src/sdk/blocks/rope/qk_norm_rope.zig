@@ -403,9 +403,36 @@ pub fn fusedQkNormRope256Batched(
     }
 
     const kernel = try getQkNormRope256Kernel();
+    // `ensure_row_contiguous = false` lets q/k/v read strided post-split/post-slice views directly,
+    // while norm weights and the flat angle table are indexed linearly and must be row-contiguous.
+    var qw_c = mlx.mlx_array{ .ctx = null };
+    defer if (qw_c.ctx != null) {
+        _ = mlx.mlx_array_free(qw_c);
+    };
+    var kw_c = mlx.mlx_array{ .ctx = null };
+    defer if (kw_c.ctx != null) {
+        _ = mlx.mlx_array_free(kw_c);
+    };
+    var vw_c = mlx.mlx_array{ .ctx = null };
+    defer if (vw_c.ctx != null) {
+        _ = mlx.mlx_array_free(vw_c);
+    };
+    var ang_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ang_c);
+    try mlx.check(mlx.mlx_contiguous(&ang_c, angles, false, s));
+    if (normed) {
+        qw_c = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_contiguous(&qw_c, q_norm_w, false, s));
+        kw_c = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_contiguous(&kw_c, k_norm_w, false, s));
+    }
+    if (with_v) {
+        vw_c = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_contiguous(&vw_c, v_norm_w, false, s));
+    }
     // Unbound stages (no v, no norm) never read their slots; bind k / q so
     // every input is an array.
-    const inputs_arr = [_]mlx.mlx_array{ q_in, k_in, if (with_v) v_in else k_in, if (normed) q_norm_w else q_in, if (normed) k_norm_w else k_in, if (with_v) v_norm_w else k_in, angles, eps_arr };
+    const inputs_arr = [_]mlx.mlx_array{ q_in, k_in, if (with_v) v_in else k_in, if (normed) qw_c else q_in, if (normed) kw_c else k_in, if (with_v) vw_c else k_in, ang_c, eps_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var outputs_vec = mlx.mlx_vector_array_new();

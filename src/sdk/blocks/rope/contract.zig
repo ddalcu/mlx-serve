@@ -52,6 +52,7 @@ const OFFSET: c_int = 4093;
 const Config = struct {
     wide: bool,
     dt: mlx.mlx_dtype = .bfloat16,
+    batch: usize = 1,
     hq: usize = 0,
     hk: usize,
     hv: usize = 0,
@@ -116,10 +117,11 @@ const QkRope = struct {
             return g;
         }
         if (s < 1 or s > 32) return null;
-        var g = metal.Geometry{ .grid = .{ (hq + hk + hv) * s * 64, 1, 1 }, .tg = .{ 64, 1, 1 } };
-        g.out(&.{ 1, hq, s, 256 }, c.dt);
-        g.out(&.{ 1, hk, s, 256 }, c.dt);
-        g.out(&.{ 1, @max(hv, 1), if (hv > 0) s else 1, 256 }, c.dt);
+        const b: c_int = @intCast(c.batch);
+        var g = metal.Geometry{ .grid = .{ (hq + hk + hv) * s * 64, b, 1 }, .tg = .{ 64, 1, 1 } };
+        g.out(&.{ b, hq, s, 256 }, c.dt);
+        g.out(&.{ b, hk, s, 256 }, c.dt);
+        g.out(&.{ if (hv > 0) b else 1, @max(hv, 1), if (hv > 0) s else 1, 256 }, c.dt);
         if (hv == 0) g.unread = 0b100;
         g.dtype("T", c.dt);
         g.int("HQ", hq);
@@ -143,15 +145,16 @@ const QkRope = struct {
         const n = self.hd();
         const dt = c.dt;
         self.offset = if (fill == .stress) 0 else OFFSET;
+        const b = c.batch;
         if (fill == .stress) {
             // Gate 4: integer rows whose squares sum past fp16's range, unit weights, the identity rotation.
-            self.q = try host.ints(a, rng, d[0] * d[3] * n, -64, 64);
-            self.k = try host.ints(a, rng, d[1] * d[3] * n, -64, 64);
-            self.v = try host.ints(a, rng, @max(d[2], 1) * d[3] * n, -64, 64);
+            self.q = try host.ints(a, rng, b * d[0] * d[3] * n, -64, 64);
+            self.k = try host.ints(a, rng, b * d[1] * d[3] * n, -64, 64);
+            self.v = try host.ints(a, rng, b * @max(d[2], 1) * d[3] * n, -64, 64);
         } else {
-            self.q = try host.uniform(a, rng, d[0] * d[3] * n, -3, 3, dt);
-            self.k = try host.uniform(a, rng, d[1] * d[3] * n, -3, 3, dt);
-            self.v = try host.uniform(a, rng, @max(d[2], 1) * d[3] * n, -3, 3, dt);
+            self.q = try host.uniform(a, rng, b * d[0] * d[3] * n, -3, 3, dt);
+            self.k = try host.uniform(a, rng, b * d[1] * d[3] * n, -3, 3, dt);
+            self.v = try host.uniform(a, rng, b * @max(d[2], 1) * d[3] * n, -3, 3, dt);
         }
         self.qw = try host.uniform(a, rng, n, 0.5, 1.5, dt);
         self.kw = try host.uniform(a, rng, n, 0.5, 1.5, dt);
@@ -159,15 +162,25 @@ const QkRope = struct {
         self.ms = try host.uniform(a, rng, n, 0.9, 1.2, dt);
         if (fill == .stress) for ([_][]f64{ self.qw, self.kw, self.ms }) |t| @memset(t, 1);
         if (fill == .nonfinite) {
-            host.plant(self.q, d[0] * d[3], n);
+            host.plant(self.q, b * d[0] * d[3], n);
             self.k[self.k.len / 2] = std.math.nan(f64);
         }
         self.rig.reset();
         // The angle table comes from the stock rope kernel, as the wrapper's callers build it.
         if (c.rd > 0) {
-            const rows = try qk.ropeAngleRows(self.rig.stream(), @intCast(c.rd), .{ .value = BASE, .has_value = true }, .{ .ctx = null }, self.offset, @intCast(d[3]), self.rig.a, 1.0, 1.0);
-            defer _ = mlx.mlx_array_free(rows);
-            self.angles = try host.read(a, rows, self.rig.stream());
+            if (b > 1) {
+                var offs: [64]i32 = undefined;
+                for (0..b) |bi| offs[bi] = self.offset + @as(i32, @intCast(bi * 17));
+                const off_arr = mlx.mlx_array_new_data(&offs, &[_]c_int{@intCast(b)}, 1, .int32);
+                defer _ = mlx.mlx_array_free(off_arr);
+                const rows = try qk.ropeAngleRowsBatched(self.rig.stream(), @intCast(c.rd), .{ .value = BASE, .has_value = true }, .{ .ctx = null }, off_arr, @intCast(b), @intCast(d[3]), self.rig.a, 1.0, 1.0);
+                defer _ = mlx.mlx_array_free(rows);
+                self.angles = try host.read(a, rows, self.rig.stream());
+            } else {
+                const rows = try qk.ropeAngleRows(self.rig.stream(), @intCast(c.rd), .{ .value = BASE, .has_value = true }, .{ .ctx = null }, self.offset, @intCast(d[3]), self.rig.a, 1.0, 1.0);
+                defer _ = mlx.mlx_array_free(rows);
+                self.angles = try host.read(a, rows, self.rig.stream());
+            }
         } else self.angles = try host.uniform(a, rng, 8, 0, 0, .float32);
         try self.bind();
         return true;
@@ -191,10 +204,11 @@ const QkRope = struct {
             self.args[0..7].* = .{ q, k, qw, kw, ang, ms, eps };
             return;
         }
+        const b: c_int = @intCast(c.batch);
         const s: c_int = @intCast(d[3]);
-        const q = try rig.input(dt, &.{ 1, s, @intCast(d[0]), n }, self.q);
-        const k = try rig.input(dt, &.{ 1, s, @intCast(d[1]), n }, self.k);
-        const v = if (d[2] > 0) try rig.input(dt, &.{ 1, s, @intCast(d[2]), n }, self.v) else k;
+        const q = try rig.input(dt, &.{ b, s, @intCast(d[0]), n }, self.q);
+        const k = try rig.input(dt, &.{ b, s, @intCast(d[1]), n }, self.k);
+        const v = if (d[2] > 0) try rig.input(dt, &.{ b, s, @intCast(d[2]), n }, self.v) else k;
         const qw = if (c.norm) try rig.input(dt, &.{n}, self.qw) else q;
         const kw = if (c.norm) try rig.input(dt, &.{n}, self.kw) else k;
         const vw = if (d[2] > 0) try rig.input(dt, &.{n}, self.vw) else k;
@@ -211,10 +225,10 @@ const QkRope = struct {
 
     pub fn count(self: *const QkRope) usize {
         const d = self.dims(self.shape);
-        return (d[0] + d[1] + d[2]) * d[3] * self.hd();
+        return self.cfg.batch * (d[0] + d[1] + d[2]) * d[3] * self.hd();
     }
 
-    /// Every output row (q heads, then k, then v; head-major, positions inside), float64 with the sum of squares
+    /// Every output row (q heads, then k, then v; batch outer, head-major, positions inside), float64 with the sum of squares
     /// run in `acc` (null: float64) in `order`.
     fn outputsIn(self: *const QkRope, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
         const c = self.cfg;
@@ -226,11 +240,11 @@ const QkRope = struct {
         const nrm = try self.rig.a.alloc(f64, n);
         defer self.rig.a.free(nrm);
         var at: usize = 0;
-        for (0..3) |which| for (0..d[which]) |h| for (0..d[3]) |p| {
+        for (0..3) |which| for (0..c.batch) |bi| for (0..d[which]) |h| for (0..d[3]) |p| {
             const src = switch (which) {
-                0 => self.q[(p * d[0] + h) * n ..][0..n],
-                1 => self.k[(p * d[1] + h) * n ..][0..n],
-                else => self.v[(p * d[2] + h) * n ..][0..n],
+                0 => self.q[((bi * d[3] + p) * d[0] + h) * n ..][0..n],
+                1 => self.k[((bi * d[3] + p) * d[1] + h) * n ..][0..n],
+                else => self.v[((bi * d[3] + p) * d[2] + h) * n ..][0..n],
             };
             const w = switch (which) {
                 0 => self.qw,
@@ -242,7 +256,7 @@ const QkRope = struct {
             const inv = 1 / @sqrt(ss / @as(f64, @floatFromInt(n)) + EPS);
             for (nrm, src, w) |*o, x, wi| o.* = if (c.norm or which == 2) wi * x * inv else x;
             const out = want[at..][0..n];
-            const row = self.angles[p * c.rd ..];
+            const row = self.angles[(bi * d[3] + p) * c.rd ..];
             for (out, 0..) |*o, j| {
                 o.* = if (which == 2 or j >= c.rd) nrm[j] else if (j < half)
                     nrm[j] * row[j] - nrm[j + half] * row[half + j]
@@ -281,7 +295,15 @@ const QkRope = struct {
             const w = if (c.wide) x[3 + which] else x[2 + which];
             const normed = if (c.norm or which == 2) try g.rmsNorm(src, w, EPS) else src;
             const t = try g.transpose(normed, &.{ 0, 2, 1, 3 });
-            const roped = if (which == 2 or c.rd == 0) t else try g.rope(t, @intCast(c.rd), BASE, self.offset);
+            const roped = if (which == 2 or c.rd == 0) t else if (c.batch > 1) blk: {
+                var offs: [64]i32 = undefined;
+                for (0..c.batch) |bi| offs[bi] = self.offset + @as(i32, @intCast(bi * 17));
+                const off_arr = mlx.mlx_array_new_data(&offs, &[_]c_int{@intCast(c.batch)}, 1, .int32);
+                defer _ = mlx.mlx_array_free(off_arr);
+                var r = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_fast_rope_dynamic(&r, t, @intCast(c.rd), false, .{ .value = BASE, .has_value = true }, 1.0, off_arr, .{ .ctx = null }, self.rig.stream()));
+                break :blk try g.adopt(r);
+            } else try g.rope(t, @intCast(c.rd), BASE, self.offset);
             outs[which] = if (c.scaled) try g.mul(roped, x[5]) else roped;
         }
         return self.rig.bytesOf(outs[0..parts]);
@@ -302,7 +324,7 @@ const QkRope = struct {
             return self.rig.bytesOf(&got);
         }
         const with_v = d[2] > 0;
-        const got = (try qk.fusedQkNormRope256(s, x[0], x[1], if (with_v) x[2] else none, if (c.norm) x[3] else none, if (c.norm) x[4] else none, if (with_v) x[5] else none, x[6], x[7], @intCast(d[0]), @intCast(d[1]), @intCast(d[3]), @intCast(c.rd))) orelse return error.Declined;
+        const got = (try qk.fusedQkNormRope256Batched(s, x[0], x[1], if (with_v) x[2] else none, if (c.norm) x[3] else none, if (c.norm) x[4] else none, if (with_v) x[5] else none, x[6], x[7], @intCast(c.batch), @intCast(d[0]), @intCast(d[1]), @intCast(d[3]), @intCast(c.rd))) orelse return error.Declined;
         defer for (got) |o| if (o.ctx != null) {
             _ = mlx.mlx_array_free(o);
         };
@@ -354,6 +376,7 @@ const laguna_yarn = Config{ .wide = false, .hk = 4, .rd = 64, .scaled = true };
 const sliding_rd128 = Config{ .wide = false, .hk = 2, .rd = 128 };
 const nope_rd0 = Config{ .wide = false, .hk = 4, .rd = 0 };
 const qwen35_bf16 = Config{ .wide = true, .hq = 24, .hk = 4, .rd = 64 };
+const qwen4_batched_bf16 = Config{ .wide = true, .batch = 4, .hq = 16, .hk = 2, .rd = 64 };
 const qwen35_f16 = Config{ .wide = true, .dt = .float16, .hq = 24, .hk = 4, .rd = 64 };
 const gemma_v_rd256 = Config{ .wide = true, .hq = 8, .hk = 2, .hv = 2, .rd = 256 };
 const gemma_v_rd64 = Config{ .wide = true, .hq = 8, .hk = 2, .hv = 2, .rd = 64 };
@@ -365,6 +388,7 @@ const registrations = .{
     .{ "qk_norm_rope bf16 (rd 128)", sliding_rd128, heads(&.{ 8, 32 }), launch128(832) },
     .{ "qk_norm_rope bf16 (rd 0, NoPE)", nope_rd0, heads(&.{ 32, 4 }), launch128(1024) },
     .{ "qk_norm_rope_256 bf16 (24q/4kv, rd 64)", qwen35_bf16, positions(&.{ 1, 3, 8, 16, 32 }), launch256(1024) },
+    .{ "qk_norm_rope_256 bf16 batched (B=4, 16q/2kv, rd 64)", qwen4_batched_bf16, positions(&.{ 1, 4 }), launch256(1024) },
     .{ "qk_norm_rope_256 f16 (24q/4kv, rd 64)", qwen35_f16, positions(&.{ 1, 9, 32 }), launch256(1024) },
     .{ "qk_norm_rope_256 bf16 (8q/2kv + v, rd 256)", gemma_v_rd256, positions(&.{1}), launch256(1024) },
     .{ "qk_norm_rope_256 bf16 (8q/2kv + v, rd 64)", gemma_v_rd64, positions(&.{1}), launch256(1024) },

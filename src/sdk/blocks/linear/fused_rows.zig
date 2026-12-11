@@ -29,11 +29,12 @@ pub const FusedRows = struct {
     }
 };
 
-/// A fused row group serves DECODE width only: at M == 1 every row is the
-/// same per-row dot product whatever the output width, while from M == 2 the
-/// verify lanes (`vqmmLaneForTile`) and MLX's own split-K pick kernels by N,
-/// so the joined matrix would reduce K in another order. Pinned by the
-/// `fused row projections` test.
+/// Default solo-path ceiling for a fused row group: at M == 1 every row is the
+/// same per-row dot product whatever the output width, while from M == 2 solo
+/// verify lanes (`vqmmLaneForTile`) and MLX's split-K pick kernels by N, so the
+/// joined matrix would reduce K in another order (pinned by `fused row projections`).
+/// Multi-slot NAX batched ticks (`forwardMoeBatchedRows`) opt in past M == 1 via
+/// `Trunk.rowGroupServes` where solo verify bit-identity does not apply.
 pub const FUSED_ROWS_MAX_M: c_int = 1;
 
 /// Groups joined by the loader in flight (reported once per load).
