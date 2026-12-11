@@ -599,9 +599,10 @@ test "plugin forward_group: rows carry the solo Forward and settle as solo forwa
     // Settle: last-row logits under owns_decode_state, steps advanced by the rows, capture filled.
     try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, ops.shape(outs[0]));
     try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, ops.shape(outs[1]));
-    // Values: a swapped logits_out[k] would pass the shape checks above.
-    try ops.expectBitEqual(outs[0], try g.sliceAxis(solo0, 1, 4, 5));
-    try ops.expectBitEqual(outs[1], try g.sliceAxis(solo1, 1, 7, 8));
+    // Values: a swapped logits_out[k] would pass the shape checks above. The solo baseline
+    // is already last-row shaped ([1, 1, vocab] under owns_decode_state), so compare directly.
+    try ops.expectBitEqual(outs[0], solo0);
+    try ops.expectBitEqual(outs[1], solo1);
     try testing.expectEqual(@as(usize, 5), s[1].off);
     try testing.expectEqual(@as(usize, 8), s[2].off);
     // Own-state rows forward on scratch caches (see `serve`), so each slot's step moves
