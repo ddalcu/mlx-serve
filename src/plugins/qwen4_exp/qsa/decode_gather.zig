@@ -4,6 +4,7 @@
 const std = @import("std");
 const verify_gather = @import("verify_gather.zig");
 const qwen4_mod = @import("../qwen4_exp.zig");
+const device = @import("../../../mlx/device.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const kv_quant = @import("../../../engines/mlx/cache/kv_quant.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -272,9 +273,59 @@ pub fn qsaBatchedGatherAttn(
         if (b.ctx == null or (i < masks.len and masks[i].ctx != null)) break false;
     } else true;
     if (n >= 2 and seq_len == 1 and all_blocks and !standin_sdpa) {
-        if (try qsaSparseAttnFloor(s, q_rope, views, blocks, ratio, attn_scale, fused_min_s)) |out| {
-            for (out_arms) |*a| a.* = .decode_gather;
-            return out;
+        const chunk_max: usize = if (views[0].has_quant_triple) 4 else if (device.naxAvailable()) sparse_attn.QSA_ATTN_DSLOTS_MAX else 1;
+        if (chunk_max > 1) {
+            if (n <= chunk_max) {
+                if (try qsaSparseAttnFloor(s, q_rope, views, blocks, ratio, attn_scale, fused_min_s)) |out| {
+                    for (out_arms) |*a| a.* = .decode_gather;
+                    return out;
+                }
+            } else {
+                const n_chunks = (n + chunk_max - 1) / chunk_max;
+                var chunks = try allocator.alloc(mlx.mlx_array, n_chunks);
+                defer allocator.free(chunks);
+                var built_c: usize = 0;
+                errdefer for (chunks[0..built_c]) |c| {
+                    _ = mlx.mlx_array_free(c);
+                };
+                var all_ok = true;
+                var off: usize = 0;
+                while (off < n) {
+                    const take = @min(chunk_max, n - off);
+                    var q_sub = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(q_sub);
+                    try mlx.check(mlx.mlx_slice(
+                        &q_sub,
+                        q_rope,
+                        &[_]c_int{ @intCast(off), 0, 0, 0 },
+                        4,
+                        &[_]c_int{ @intCast(off + take), h_count, seq_len, hd },
+                        4,
+                        &[_]c_int{ 1, 1, 1, 1 },
+                        4,
+                        s,
+                    ));
+                    if (try qsaSparseAttnFloor(s, q_sub, views[off .. off + take], blocks[off .. off + take], ratio, attn_scale, fused_min_s)) |out| {
+                        chunks[built_c] = out;
+                        built_c += 1;
+                        off += take;
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (all_ok) {
+                    const vec = mlx.mlx_vector_array_new_data(chunks.ptr, built_c);
+                    defer _ = mlx.mlx_vector_array_free(vec);
+                    var stacked = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(stacked);
+                    try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, s));
+                    for (chunks[0..built_c]) |c| _ = mlx.mlx_array_free(c);
+                    for (out_arms) |*a| a.* = .decode_gather;
+                    return stacked;
+                }
+                for (chunks[0..built_c]) |c| _ = mlx.mlx_array_free(c);
+            }
         }
     }
     var outs = try allocator.alloc(mlx.mlx_array, n);
@@ -1161,4 +1212,115 @@ test "qsa decode cuda: the one-token kernel is no worse than the gathered SDPA a
         std.debug.print("[qsa-dec cuda parity] kv={d} rms_err kernel={e:.3} stock={e:.3}\n", .{ kv, rms_got, rms_stock });
         try testing.expect(rms_got <= rms_stock);
     }
+}
+
+test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit bit-for-bit across n=2,4,12 and chunked n=16" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xd51075);
+    const rnd = prng.random();
+    const ratio: c_int = 4;
+    const kb: c_int = 64;
+    const scale: f32 = 1.0 / 16.0;
+    const N = 16;
+    // Varying kv lengths across all tail remainders (0..3) and distinct KVCache buffer capacities.
+    const kvs = [N]c_int{
+        1000, 1121, 1334, 1599, 2049, 2110, 2403, 2752,
+        3001, 3198, 3503, 3840, 4097, 4210, 4555, 4800,
+    };
+
+    var caches: [N]KVCache = undefined;
+    var views: [N]DenseKVView = undefined;
+    var blks: [N]mlx.mlx_array = undefined;
+    var hosts: [N][]i32 = undefined;
+    var qs: [N]mlx.mlx_array = undefined;
+    var solos: [N]mlx.mlx_array = undefined;
+    for (0..N) |i| {
+        caches[i] = try KVCache.init(ta, 1);
+        const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kvs[i], 256 }, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kvs[i], 256 }, s);
+        defer _ = mlx.mlx_array_free(v);
+        var uv = try caches[i].update(0, k, v, s, 0);
+        uv.deinit();
+        views[i] = try caches[i].denseView(0, s);
+        hosts[i] = try qsaVerifyBlocksHost(ta, rnd, 1, kvs[i], kb, ratio);
+        blks[i] = mlx.mlx_array_new_data(hosts[i].ptr, &[_]c_int{ 1, 1, kb }, 3, .int32);
+        qs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, 1, 256 }, s);
+        solos[i] = (try qsaSparseAttnFloor(s, qs[i], views[i..][0..1], blks[i..][0..1], ratio, scale, 1)) orelse return error.SparseAttnDeclined;
+    }
+    defer for (0..N) |i| {
+        views[i].deinit();
+        caches[i].deinit();
+        _ = mlx.mlx_array_free(blks[i]);
+        ta.free(hosts[i]);
+        _ = mlx.mlx_array_free(qs[i]);
+        _ = mlx.mlx_array_free(solos[i]);
+    };
+
+    // Every cache view carries a backing buffer capacity >= kv, with multiple distinct capacities.
+    var distinct_caps: usize = 0;
+    for (views, kvs, 0..) |v, kv, i| {
+        try std.testing.expect(v.kv_cap >= kv);
+        if (i == 0 or v.kv_cap != views[i - 1].kv_cap) distinct_caps += 1;
+    }
+    try std.testing.expect(distinct_caps >= 3);
+
+    for ([_]usize{ 2, 4, 12, 16 }) |n| {
+        var qn = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qn);
+        const qvec = mlx.mlx_vector_array_new_data(&qs, n);
+        defer _ = mlx.mlx_vector_array_free(qvec);
+        try mlx.check(mlx.mlx_concatenate_axis(&qn, qvec, 0, s));
+
+        var want = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(want);
+        const wvec = mlx.mlx_vector_array_new_data(&solos, n);
+        defer _ = mlx.mlx_vector_array_free(wvec);
+        try mlx.check(mlx.mlx_concatenate_axis(&want, wvec, 0, s));
+
+        if (n <= sparse_attn.QSA_ATTN_DSLOTS_MAX) {
+            const direct = try qsaSparseAttnFloor(s, qn, views[0..n], blks[0..n], ratio, scale, 1);
+            if (device.naxAvailable()) {
+                const got_direct = direct orelse return error.DenseSlotsDeclined;
+                defer _ = mlx.mlx_array_free(got_direct);
+                try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got_direct, want, s));
+            } else {
+                try std.testing.expect(direct == null);
+            }
+        } else {
+            // Past QSA_ATTN_DSLOTS_MAX, direct qsaSparseAttnFloor declines cleanly.
+            try std.testing.expect((try qsaSparseAttnFloor(s, qn, views[0..n], blks[0..n], ratio, scale, 1)) == null);
+        }
+
+        var arms: [N]QsaArm = @splat(.mask);
+        const got = try qsaBatchedGatherAttn(ta, s, qn, views[0..n], blks[0..n], &.{}, ratio, scale, arms[0..n]);
+        defer _ = mlx.mlx_array_free(got);
+        try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want, s));
+        for (arms[0..n]) |arm| try std.testing.expectEqual(QsaArm.decode_gather, arm);
+    }
+
+    // Clean decline when any slot has kv_cap < kv (0 or too small); qsaBatchedGatherAttn falls back cleanly.
+    var q2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q2);
+    const q2vec = mlx.mlx_vector_array_new_data(&qs, 2);
+    defer _ = mlx.mlx_vector_array_free(q2vec);
+    try mlx.check(mlx.mlx_concatenate_axis(&q2, q2vec, 0, s));
+    var w2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w2);
+    const w2vec = mlx.mlx_vector_array_new_data(&solos, 2);
+    defer _ = mlx.mlx_vector_array_free(w2vec);
+    try mlx.check(mlx.mlx_concatenate_axis(&w2, w2vec, 0, s));
+
+    var bad_views = [2]DenseKVView{ views[0], views[1] };
+    bad_views[1].kv_cap = kvs[1] - 1;
+    try std.testing.expect((try qsaSparseAttnFloor(s, q2, &bad_views, blks[0..2], ratio, scale, 1)) == null);
+    const fb1 = try qsaBatchedGatherAttn(ta, s, q2, &bad_views, blks[0..2], &.{}, ratio, scale, &.{});
+    defer _ = mlx.mlx_array_free(fb1);
+    try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(fb1, w2, s));
+
+    bad_views[0].kv_cap = 0;
+    bad_views[1].kv_cap = views[1].kv_cap;
+    try std.testing.expect((try qsaSparseAttnFloor(s, q2, &bad_views, blks[0..2], ratio, scale, 1)) == null);
 }
