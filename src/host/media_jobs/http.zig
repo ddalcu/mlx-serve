@@ -30,6 +30,9 @@ fn genJobRun(ctx: *anyopaque) void {
     if (job.route == .decisions) return genJobRunMany(&.{ctx});
     const p = job.lm.media_plugin orelse return;
     plugin_http.handle(job.allocator, job.conn, job.body, p, job.route, job.lm.id) catch |err| {
+        if (err == error.OutOfMemory and !job.conn.sse_headers_sent) {
+            media_mod.sendTypedError(job.conn, 503, "out_of_memory", "out of memory") catch {};
+        }
         log.warn("[gen] {s} job failed: {s}\n", .{ @tagName(job.route), @errorName(err) });
     };
 }

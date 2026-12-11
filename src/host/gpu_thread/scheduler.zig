@@ -436,6 +436,10 @@ pub const Scheduler = struct {
         return mlx_engine.unloadModelIfIdle(self, id, window_ms);
     }
 
+    pub fn unloadModelOnlyIfIdle(self: *Scheduler, id: []const u8) !void {
+        return mlx_engine.unloadModelOnlyIfIdle(self, id);
+    }
+
     /// Runs a media job on the GPU thread; returns when it is done.
     pub fn runGeneration(self: *Scheduler, req: *GenRequest) !void {
         return mlx_engine.runGeneration(self, req);

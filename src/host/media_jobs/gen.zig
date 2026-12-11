@@ -755,6 +755,10 @@ fn sendBytes(conn: *Conn, allocator: std.mem.Allocator, content_type: []const u8
 }
 
 pub fn sendError(conn: *Conn, code: u16, msg: []const u8) !void {
+    return sendTypedError(conn, code, null, msg);
+}
+
+pub fn sendTypedError(conn: *Conn, code: u16, err_type: ?[]const u8, msg: []const u8) !void {
     // A refusal that logs nothing is invisible the moment a client drops the
     // body (the app's stream path showed a bare "HTTP 400"
     // while the log showed a clean load→unload and nothing else).
@@ -764,8 +768,11 @@ pub fn sendError(conn: *Conn, code: u16, msg: []const u8) !void {
     // string — an unparseable body. See `sse.jsonEscapeMessage`.
     var esc_buf: [512]u8 = undefined;
     const esc = sse.jsonEscapeMessage(&esc_buf, msg);
-    var body_buf: [640]u8 = undefined;
-    const body = std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"{s}\"}}}}", .{esc}) catch return;
+    var body_buf: [704]u8 = undefined;
+    const body = if (err_type) |t|
+        std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"{s}\",\"type\":\"{s}\"}}}}", .{ esc, t }) catch return
+    else
+        std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"{s}\"}}}}", .{esc}) catch return;
     var hdr: [256]u8 = undefined;
     const head = std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} Error\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", .{ code, body.len }) catch return;
     try conn.writeAllNoFlush(head);

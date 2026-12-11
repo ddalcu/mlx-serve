@@ -767,7 +767,11 @@ pub fn handleConnection(
         const ct = findHeaderValue(request[0..header_end], "content-type") orelse "";
         const body = request[header_end + 4 .. total_read];
         const json = media_mod.openaiEditFormToJson(allocator, body, ct) catch |err| {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", media_mod.editFormErrorMessage(err), 400);
+            if (err == error.OutOfMemory) {
+                try sendErrorResponse(allocator, stream, "503 Service Unavailable", "out_of_memory", media_mod.editFormErrorMessage(err), 503);
+            } else {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", media_mod.editFormErrorMessage(err), 400);
+            }
             return;
         };
         defer allocator.free(json);
@@ -1330,8 +1334,11 @@ test "POST /v1/unload-model with if_idle refuses busy or loading models with 409
     const bad_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":\"yes\"}", &resp);
     try std.testing.expect(std.mem.startsWith(u8, bad_resp, "HTTP/1.1 400"));
 
-    // Active request (refcount > 0) -> 409, model stays ready.
+    // Active request (refcount > 0): unloadModelIfIdle remains a no-op for internal callers,
+    // while POST /v1/unload-model with if_idle refuses with 409 model_busy.
     _ = entry.refcount.fetchAdd(1, .acq_rel);
+    try sch.unloadModelIfIdle("m", 0);
+    try std.testing.expect(entry.state == .ready);
     const busy_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":true}", &resp);
     try std.testing.expect(std.mem.startsWith(u8, busy_resp, "HTTP/1.1 409"));
     try std.testing.expect(std.mem.indexOf(u8, busy_resp, "model_busy") != null);

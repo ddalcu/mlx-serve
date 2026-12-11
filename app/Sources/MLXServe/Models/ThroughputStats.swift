@@ -20,37 +20,11 @@ struct ThroughputSnapshot: Equatable {
     var prefilling: Bool = false
     /// A request is being served or waiting its turn.
     var busy: Bool = false
-    var requestsRunning: Int64 = 0
-    var requestsWaiting: Int64 = 0
-    var requestsPrefilling: Int64 = 0
     var takenAt: TimeInterval = 0
     /// Unix seconds the server process started: a different one means its counters began again from zero.
     var processStart: Int64 = 0
     /// Every model's share of the success counters since the process started, keyed by model id.
     var usage: [String: UsageCounters] = [:]
-    /// Model ids currently serving an active request (`sessions` with `phase != "cached"`).
-    var servingModels: Set<String> = []
-    /// Active `sessions` entries (a single model can own multiple concurrent slots).
-    var activeSessionCount: Int64 = 0
-    /// Active `sessions` entries in `phase == "prefill"` with a non-empty model id.
-    var activePrefillSessionCount: Int64 = 0
-    /// True when any active `sessions` entry had an empty or missing model name.
-    var hasUnattributedSession: Bool = false
-
-    /// Conservative serving status derived from gauges + `sessions[]`.
-    /// Fails closed to `.allBusy` whenever queued requests or unaccounted
-    /// running/prefilling work exists outside named MLX `sessions[]` entries.
-    var servingStatus: MediaErrorNotice.ServingStatus {
-        if hasUnattributedSession
-            || requestsWaiting > 0
-            || activeSessionCount < requestsRunning
-            || activePrefillSessionCount < requestsPrefilling
-            || (busy && servingModels.isEmpty)
-        {
-            return .allBusy
-        }
-        return .models(servingModels)
-    }
 
     /// How much of the prefill in flight is done, 0...1. nil when none runs or the server did not say how long it is.
     var prefillProgress: Double? {
@@ -98,24 +72,6 @@ struct ThroughputSnapshot: Equatable {
         func sum(_ name: String) -> Double {
             ((hists[name] as? [String: Any])?["sum"] as? NSNumber)?.doubleValue ?? 0
         }
-        let sessions = json["sessions"] as? [[String: Any]] ?? []
-        var servingModels: Set<String> = []
-        var activeSessionCount: Int64 = 0
-        var activePrefillSessionCount: Int64 = 0
-        var hasUnattributedSession = false
-        for s in sessions {
-            guard let phase = s["phase"] as? String, phase != "cached" else { continue }
-            activeSessionCount += 1
-            if let model = s["model"] as? String, !model.isEmpty {
-                servingModels.insert(model)
-                if phase == "prefill" { activePrefillSessionCount += 1 }
-            } else {
-                hasUnattributedSession = true
-            }
-        }
-        let requestsRunning = int(gauges, "requests_running")
-        let requestsWaiting = int(gauges, "requests_waiting")
-        let requestsPrefilling = int(gauges, "requests_prefilling")
         return ThroughputSnapshot(
             generatedTokens: int(counters, "generation_tokens_total"),
             prefillTokens: int(counters, "prefill_tokens_total"),
@@ -124,18 +80,11 @@ struct ThroughputSnapshot: Equatable {
             generatedLive: (gauges["generation_tokens_live"] as? NSNumber)?.int64Value,
             prefillLive: int(gauges, "prefill_tokens_live"),
             prefillExpected: int(gauges, "prefill_tokens_expected"),
-            prefilling: requestsPrefilling > 0,
-            busy: requestsRunning + requestsWaiting + requestsPrefilling > 0,
-            requestsRunning: requestsRunning,
-            requestsWaiting: requestsWaiting,
-            requestsPrefilling: requestsPrefilling,
+            prefilling: int(gauges, "requests_prefilling") > 0,
+            busy: int(gauges, "requests_running") + int(gauges, "requests_waiting") + int(gauges, "requests_prefilling") > 0,
             takenAt: now,
             processStart: int(gauges, "process_start_time_seconds"),
-            usage: usage(json["usage"] as? [[String: Any]] ?? []),
-            servingModels: servingModels,
-            activeSessionCount: activeSessionCount,
-            activePrefillSessionCount: activePrefillSessionCount,
-            hasUnattributedSession: hasUnattributedSession
+            usage: usage(json["usage"] as? [[String: Any]] ?? [])
         )
     }
 

@@ -58,8 +58,7 @@ final class VideoGenService: ObservableObject {
     /// (setting .failed/.idle) against the new run's .running.
     private var generationSeq = 0
     private(set) var lastTarget: RetryTarget?
-    /// Test seam so unit tests write outputs into a temp folder instead of `~/.mlx-serve/generations`.
-    var outputPathMaker: (String) -> String = VideoGenService.makeOutputPath(prompt:)
+    private let videosRoot: String
 
     private func setPhase(_ p: Phase, for gen: Int) {
         guard gen == generationSeq else { return }
@@ -83,7 +82,8 @@ final class VideoGenService: ObservableObject {
         return false
     }
 
-    init() {
+    init(videosRoot: String = MediaStorage.videosRoot) {
+        self.videosRoot = videosRoot
         loadRecent()
     }
 
@@ -117,7 +117,7 @@ final class VideoGenService: ObservableObject {
         phase = .running(step: 0, total: 3, message: initialMessage)
         log = []
 
-        let outputPath = outputPathMaker(request.prompt)
+        let outputPath = Self.makeOutputPath(prompt: request.prompt, root: videosRoot)
         let prompt = request.prompt
         let fps = request.fps
         let steps = request.steps
@@ -220,7 +220,7 @@ final class VideoGenService: ObservableObject {
                 }
                 await releaseIfNeeded()
                 let notice = await MediaErrorNotice.resolveLive(
-                    message: error.localizedDescription, server: server, requestedRepo: request.model.repo,
+                    error: error, server: server, requestedRepo: request.model.repo,
                     loadedModelId: loadedId, isRemote: request.lanModelId != nil)
                 if Task.isCancelled { setPhase(.cancelled, for: gen); return }
                 setPhase(.failed(notice), for: gen)
@@ -278,7 +278,10 @@ final class VideoGenService: ObservableObject {
             case "complete":
                 decoded = await offMain { Self.decodeFrames(ev) }
             case "error":
-                throw MediaGenError.server(ev["message"] as? String ?? L10n.text("Generation failed."))
+                throw MediaGenError.server(
+                    ev["message"] as? String ?? L10n.text("Generation failed."),
+                    code: ev["code"] as? String
+                )
             default:
                 break
             }
@@ -367,7 +370,7 @@ final class VideoGenService: ObservableObject {
         phase = .running(step: 0, total: 3, message: initialMessage)
         log = []
 
-        let outputPath = outputPathMaker(base.prompt.isBlank ? shots[0].prompt : base.prompt)
+        let outputPath = Self.makeOutputPath(prompt: base.prompt.isBlank ? shots[0].prompt : base.prompt, root: videosRoot)
         let shotsDir = URL(fileURLWithPath: (outputPath as NSString).deletingPathExtension + "-shots")
         let keep = base.keepResident
 
@@ -468,7 +471,7 @@ final class VideoGenService: ObservableObject {
                     L10n.format("Shot %lld of %lld: %@", Int64($0 + 1), Int64(shots.count), underlying.localizedDescription)
                 } ?? underlying.localizedDescription
                 let notice = await MediaErrorNotice.resolveLive(
-                    message: message, server: server, requestedRepo: base.model.repo,
+                    error: underlying, message: message, server: server, requestedRepo: base.model.repo,
                     loadedModelId: loadedId, isRemote: failedOnRemote)
                 if Task.isCancelled { setPhase(.cancelled, for: gen); return }
                 setPhase(.failed(notice), for: gen)
@@ -486,9 +489,6 @@ final class VideoGenService: ObservableObject {
             return false
         case .skippedBusy(let busyIds):
             setPhase(.failed(.plain(MediaErrorNotice.busyUnloadMessage(busyIds: busyIds))), for: gen)
-            return false
-        case .servingStatusUnknown:
-            setPhase(.failed(.plain(MediaErrorNotice.unknownServingStatusMessage())), for: gen)
             return false
         case .failed(let failedIds, let detail):
             setPhase(.failed(.plain(MediaErrorNotice.unloadFailureMessage(failedIds: failedIds, detail: detail))), for: gen)
@@ -1523,7 +1523,7 @@ final class VideoGenService: ObservableObject {
     }
 
     private func loadRecent() {
-        let root = MediaStorage.videosRoot
+        let root = videosRoot
         let fm = FileManager.default
         guard let days = try? fm.contentsOfDirectory(atPath: root) else { return }
         var paths: [(String, Date)] = []
@@ -1539,11 +1539,11 @@ final class VideoGenService: ObservableObject {
         recent = paths.sorted { $0.1 > $1.1 }.prefix(40).map(\.0)
     }
 
-    private static func makeOutputPath(prompt: String) -> String {
+    private static func makeOutputPath(prompt: String, root: String = MediaStorage.videosRoot) -> String {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
         let day = df.string(from: Date())
-        let dayDir = (MediaStorage.videosRoot as NSString).appendingPathComponent(day)
+        let dayDir = (root as NSString).appendingPathComponent(day)
         try? FileManager.default.createDirectory(atPath: dayDir, withIntermediateDirectories: true)
         let tf = DateFormatter()
         tf.dateFormat = "yyyy-MM-dd_HH-mm-ss"

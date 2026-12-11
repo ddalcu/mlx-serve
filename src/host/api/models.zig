@@ -971,7 +971,7 @@ pub fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *Conn, requ
     }
 
     const unload_res = if (if_idle)
-        scheduler.unloadModelIfIdle(requested_id, 0)
+        scheduler.unloadModelOnlyIfIdle(requested_id)
     else
         scheduler.unloadModel(requested_id);
     unload_res catch |err| switch (err) {

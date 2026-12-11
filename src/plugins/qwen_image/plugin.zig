@@ -149,7 +149,7 @@ fn edit(e: *Engine, j: *const image_request.Job, sp: anytype) Verdict {
         log.info("[image] edit bill refused: {d} refs at refres {d} + {d}x{d} target needs {d} MB over the reserve, headroom {d} MB\n", .{
             n, j.ref_resolution, dims.w, dims.h, (base -| config.EDIT_TRANSIENT_BYTES) >> 20, room >> 20,
         });
-        return Verdict.refuse(.unsupported, "this edit's working set (references + target) needs more GPU memory than is free — lower 'ref_resolution' or the reference count, or shrink 'size'");
+        return Verdict.refuse(.too_large, "this edit's working set (references + target) needs more GPU memory than is free — lower 'ref_resolution' or the reference count, or shrink 'size'");
     };
     if (steps > 1 and !cache) log.info("[image] edit prefix cache does not fit; using uncached forward (cached bill {d} MB over reserve, headroom {d} MB)\n", .{
         ((base +| prefix) -| config.EDIT_TRANSIENT_BYTES) >> 20, room >> 20,

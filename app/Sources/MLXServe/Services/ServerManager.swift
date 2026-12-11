@@ -307,7 +307,10 @@ class ServerManager: ObservableObject {
     /// The teardown belongs here rather than on a button or in the app
     /// delegate: this object spawned the process, and there is exactly one of
     /// it, so every quit route is covered by construction.
-    init() {
+    private let modelDirResolver: @MainActor (String) -> String?
+
+    init(resolveModelDir: @escaping @MainActor (String) -> String? = ServerManager.resolveModelDir(repo:)) {
+        self.modelDirResolver = resolveModelDir
         quitObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: nil
         ) { [weak self] _ in
@@ -830,8 +833,9 @@ class ServerManager: ObservableObject {
         loadProgress = [:]
     }
 
-    /// Instance seam so tests can supply a hermetic model path without touching disk roots.
-    var resolveModelDir: (String) -> String? = ServerManager.resolveModelDir(repo:)
+    func resolveModelDir(_ repo: String) -> String? {
+        modelDirResolver(repo)
+    }
 
     /// Free a model's resident GPU state (registry keeps the stub). Used by the
     /// media-gen load→generate→unload flow. Idempotent.

@@ -144,10 +144,17 @@ pub fn jsonEscapeMessage(out: []u8, msg: []const u8) []const u8 {
 
 /// Write a terminal `error` SSE event.
 pub fn sendError(conn: *Conn, msg: []const u8) void {
+    sendTypedError(conn, null, msg);
+}
+
+pub fn sendTypedError(conn: *Conn, err_code: ?[]const u8, msg: []const u8) void {
     var esc_buf: [512]u8 = undefined;
     const esc = jsonEscapeMessage(&esc_buf, msg);
-    var buf: [640]u8 = undefined;
-    const ev = std.fmt.bufPrint(&buf, "data: {{\"type\":\"error\",\"message\":\"{s}\"}}\n\n", .{esc}) catch return;
+    var buf: [704]u8 = undefined;
+    const ev = if (err_code) |c|
+        std.fmt.bufPrint(&buf, "data: {{\"type\":\"error\",\"code\":\"{s}\",\"message\":\"{s}\"}}\n\n", .{ c, esc }) catch return
+    else
+        std.fmt.bufPrint(&buf, "data: {{\"type\":\"error\",\"message\":\"{s}\"}}\n\n", .{esc}) catch return;
     conn.writeAll(ev) catch {};
 }
 

@@ -1125,7 +1125,7 @@ pub fn runGeneration(self: *Scheduler, req: *GenRequest) !void {
 /// requests (refcount → 0), then hands the mlx free to the inference
 /// thread (stream-bound). Blocks until the free completes.
 pub fn unloadModel(self: *Scheduler, id_or_empty: []const u8) !void {
-    return unloadModelIfIdle(self, id_or_empty, null);
+    return unloadModelImpl(self, id_or_empty, null, false);
 }
 
 /// `unloadModel` with an optional idle precondition, re-checked under the
@@ -1136,6 +1136,17 @@ pub fn unloadModel(self: *Scheduler, id_or_empty: []const u8) !void {
 /// before committing. (`planEvictionsLocked` picks and marks under one
 /// hold instead; the sweep cannot, because the unload itself is slow.)
 pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64) !void {
+    return unloadModelImpl(self, id_or_empty, idle_window_ms, false);
+}
+
+/// Idle-only unload for `POST /v1/unload-model` `{"if_idle": true}`: refuses
+/// `.loading` and in-use entries with `error.ModelBusy` instead of waiting or
+/// succeeding as a no-op.
+pub fn unloadModelOnlyIfIdle(self: *Scheduler, id_or_empty: []const u8) !void {
+    return unloadModelImpl(self, id_or_empty, 0, true);
+}
+
+fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
     const entry = try self.registry.resolveEntry(id_or_empty);
     {
         self.registry.mutex.lockUncancelable(self.io);
@@ -1146,10 +1157,10 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
                     self.registry.mutex.unlock(self.io);
                     return;
                 },
-                // Another caller is loading it: an idle-only unload refuses at once
-                // instead of waiting out the load.
+                // Another caller is loading it: refuse at once for an explicit
+                // idle-only unload, otherwise wait it out and re-check.
                 .loading => {
-                    if (idle_window_ms != null) {
+                    if (refuse_busy) {
                         self.registry.mutex.unlock(self.io);
                         return error.ModelBusy;
                     }
@@ -1168,7 +1179,8 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
             const now_ms = io_util.nowMsMonotonic(self.io);
             if (!model_registry_mod.ModelRegistry.idleEvictable(entry, now_ms, window_ms)) {
                 self.registry.mutex.unlock(self.io);
-                return error.ModelBusy;
+                if (refuse_busy) return error.ModelBusy;
+                return;
             }
         }
         self.registry.markEvictingLocked(entry);

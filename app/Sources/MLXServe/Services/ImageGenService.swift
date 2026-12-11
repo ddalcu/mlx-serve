@@ -27,8 +27,7 @@ final class ImageGenService: ObservableObject {
     private let api = APIClient()
     private var generationSeq = 0
     private(set) var lastRequest: ImageGenRequest?
-    /// Test seam so unit tests write outputs into a temp folder instead of `~/.mlx-serve/generations`.
-    var outputPathMaker: (String) -> String = ImageGenService.makeOutputPath(prompt:)
+    private let imagesRoot: String
 
     private func setPhase(_ p: Phase, for gen: Int) {
         guard gen == generationSeq else { return }
@@ -44,7 +43,8 @@ final class ImageGenService: ObservableObject {
         livePreview = img
     }
 
-    init() {
+    init(imagesRoot: String = MediaStorage.imagesRoot) {
+        self.imagesRoot = imagesRoot
         loadRecent()
     }
 
@@ -81,7 +81,7 @@ final class ImageGenService: ObservableObject {
         phase = .running(step: 0, total: request.steps, message: initialMessage)
         log = []
 
-        let outputPath = outputPathMaker(request.prompt)
+        let outputPath = Self.makeOutputPath(prompt: request.prompt, root: imagesRoot)
         let steps = request.steps
         // Send a concrete seed so "random" (-1) actually varies; the server
         // otherwise defaults to a fixed seed.
@@ -103,9 +103,6 @@ final class ImageGenService: ObservableObject {
                         return
                     case .skippedBusy(let busyIds):
                         setPhase(.failed(.plain(MediaErrorNotice.busyUnloadMessage(busyIds: busyIds))), for: gen)
-                        return
-                    case .servingStatusUnknown:
-                        setPhase(.failed(.plain(MediaErrorNotice.unknownServingStatusMessage())), for: gen)
                         return
                     case .failed(let failedIds, let detail):
                         setPhase(.failed(.plain(MediaErrorNotice.unloadFailureMessage(failedIds: failedIds, detail: detail))), for: gen)
@@ -136,14 +133,10 @@ final class ImageGenService: ObservableObject {
                     case "complete":
                         png = Self.decodePngB64(ev)
                     case "error":
-                        await releaseIfNeeded()
-                        let raw = ev["message"] as? String ?? L10n.text("Generation failed.")
-                        let notice = await MediaErrorNotice.resolveLive(
-                            message: raw, server: server, requestedRepo: request.model.repo,
-                            loadedModelId: loadedId, isRemote: request.lanModelId != nil)
-                        if Task.isCancelled { setPhase(.idle, for: gen); return }
-                        setPhase(.failed(notice), for: gen)
-                        return
+                        throw MediaGenError.server(
+                            ev["message"] as? String ?? L10n.text("Generation failed."),
+                            code: ev["code"] as? String
+                        )
                     default:
                         break
                     }
@@ -163,7 +156,7 @@ final class ImageGenService: ObservableObject {
             } catch {
                 await releaseIfNeeded()
                 let notice = await MediaErrorNotice.resolveLive(
-                    message: error.localizedDescription, server: server, requestedRepo: request.model.repo,
+                    error: error, server: server, requestedRepo: request.model.repo,
                     loadedModelId: loadedId, isRemote: request.lanModelId != nil)
                 if Task.isCancelled { setPhase(.idle, for: gen); return }
                 setPhase(.failed(notice), for: gen)
@@ -352,7 +345,7 @@ final class ImageGenService: ObservableObject {
     /// Scan the generations/images/ tree for existing files so the history
     /// shelf shows something on first launch.
     private func loadRecent() {
-        let root = MediaStorage.imagesRoot
+        let root = imagesRoot
         let fm = FileManager.default
         guard let days = try? fm.contentsOfDirectory(atPath: root) else { return }
         var paths: [(String, Date)] = []
@@ -370,11 +363,11 @@ final class ImageGenService: ObservableObject {
 
     // MARK: - Paths / args
 
-    private static func makeOutputPath(prompt: String) -> String {
+    private static func makeOutputPath(prompt: String, root: String = MediaStorage.imagesRoot) -> String {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
         let day = df.string(from: Date())
-        let dayDir = (MediaStorage.imagesRoot as NSString).appendingPathComponent(day)
+        let dayDir = (root as NSString).appendingPathComponent(day)
         try? FileManager.default.createDirectory(atPath: dayDir, withIntermediateDirectories: true)
         let tf = DateFormatter()
         tf.dateFormat = "yyyy-MM-dd_HH-mm-ss"
