@@ -11,6 +11,7 @@ const dsv41 = @import("deepseek_v41.zig");
 const ablation = @import("ablation.zig");
 const v41 = @import("plugin.zig");
 const sdk = @import("../../sdk/root.zig");
+const request = @import("../../sdk/request/ablation.zig");
 const fixture = @import("../deepseek_v4/fixture.zig");
 
 /// The plugin's table over the tiny fixture pack, without the proof tape. The shared harness in
@@ -198,6 +199,22 @@ test "deepseek_v41 ablation: a deep table hands each slot its rows, reads and si
     const short = [_]u32{2};
     ab.rows = .of(&short);
     try testing.expectError(error.AblationSlots, ablation.ofSlot(&f, 1));
+}
+
+test "deepseek_v41 ablation: a layered table past a profile's most rows refuses, as a tensor rank refuses its arm" {
+    if (comptime !ablation.supported) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const n: u32 = request.max_rows + 1;
+    const rows = try testing.allocator.alloc(f32, n * 4);
+    defer testing.allocator.free(rows);
+    @memset(rows, 0.5);
+    const t = try f32s(&sc, rows, &.{ 1, @intCast(n), 4 });
+    var spec: ablation.Spec = .{ .directions = .{ .ctx = t.ctx }, .strength = 1, .deep = true, .rows = n, .reads = .{ .ctx = t.ctx } };
+    try testing.expect(!ablation.shapeOk(spec, 1, 4));
+    spec.rows = request.max_rows;
+    try testing.expect(ablation.shapeOk(spec, 1, 4));
 }
 
 test "deepseek_v41 ablation: what crosses to a tensor rank ablates as the original, layered or not" {

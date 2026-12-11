@@ -20,7 +20,6 @@ const manifest_format = "mlx-serve-ablation";
 const max_manifest_version = 2;
 const min_key_len = 32;
 const max_hidden = 1 << 16;
-const max_rows = 1024;
 
 pub const Profile = struct {
     name: []const u8,
@@ -166,7 +165,7 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     var p: Profile = .{ .name = name };
     if (version.integer >= 2) {
         if (root.get("layers")) |l| {
-            if (l != .integer or l.integer < 1 or l.integer > max_rows) return .{ .name = name, .refused = "layers is out of range" };
+            if (l != .integer or l.integer < 1 or l.integer > field_mod.max_rows) return .{ .name = name, .refused = "layers is out of range" };
             p.rows = @intCast(l.integer);
         }
         if (root.get("sites")) |v| p.sites = parseSites(v) orelse return .{ .name = name, .refused = "sites must name embed, attn, ffn or engram" };
