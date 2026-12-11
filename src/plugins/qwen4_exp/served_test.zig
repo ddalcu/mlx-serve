@@ -632,7 +632,7 @@ test "qwen4_exp served: row-axis batched MTP head (N=6, variable widths) matches
     }
 }
 
-test "qwen4 served: batched MTP head equal-width fast path matches solo for {1,1,1,1} and {2,2,2}" {
+test "qwen4_exp served: batched MTP head equal-width fast path matches solo for {1,1,1,1} and {2,2,2} across all project modes" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
@@ -642,10 +642,12 @@ test "qwen4 served: batched MTP head equal-width fast path matches solo for {1,1
     const trunk = p.served.qwen4Trunk().?;
     const stream_dim: c_int = @intCast(trunk.config.hc_count * trunk.config.hidden_size);
 
-    const Case = struct { n: usize, sl: c_int, steps: usize };
+    const Case = struct { n: usize, sl: c_int, steps: usize, proj: mtp.MtpProject };
     const cases = [_]Case{
-        .{ .n = 4, .sl = 1, .steps = 2 }, // {1, 1, 1, 1} across two steps so KV history is attended
-        .{ .n = 3, .sl = 2, .steps = 1 }, // {2, 2, 2}
+        .{ .n = 4, .sl = 1, .steps = 2, .proj = .last_row }, // {1, 1, 1, 1} across two steps so KV history is attended
+        .{ .n = 3, .sl = 2, .steps = 1, .proj = .last_row }, // {2, 2, 2} last_row
+        .{ .n = 3, .sl = 2, .steps = 1, .proj = .all_rows }, // {2, 2, 2} all_rows
+        .{ .n = 4, .sl = 1, .steps = 1, .proj = .none }, // {1, 1, 1, 1} none
     };
     var prng = std.Random.DefaultPrng.init(0x1668);
     for (cases) |tc| {
@@ -681,7 +683,7 @@ test "qwen4 served: batched MTP head equal-width fast path matches solo for {1,1
                 rows[i] = .{ .st = &bat_st[i], .stream = streams[i], .token_ids = toks[i], .pos_offset = pos_off };
             }
 
-            const bout = try trunk.qwen4MtpForwardBatched(rows[0..tc.n], .last_row, 2);
+            const bout = try trunk.qwen4MtpForwardBatched(rows[0..tc.n], tc.proj, 2);
             defer {
                 for (bout) |o| {
                     if (o.logits.ctx != null) _ = mlx.mlx_array_free(o.logits);
@@ -693,13 +695,16 @@ test "qwen4 served: batched MTP head equal-width fast path matches solo for {1,1
 
             for (0..tc.n) |i| {
                 const solo_pos: c_int = solo_st[i].pos_base + @as(c_int, @intCast(solo_st[i].seq_offset));
-                const sout = try trunk.qwen4MtpForwardOn(&solo_st[i], streams[i], toks[i], solo_pos, null, .last_row);
+                const sout = try trunk.qwen4MtpForwardOn(&solo_st[i], streams[i], toks[i], solo_pos, null, tc.proj);
                 defer {
-                    _ = mlx.mlx_array_free(sout.logits);
+                    if (sout.logits.ctx != null) _ = mlx.mlx_array_free(sout.logits);
                     _ = mlx.mlx_array_free(sout.stream);
                 }
                 try testing.expectEqual(solo_st[i].seq_offset, bat_st[i].seq_offset);
-                try testing.expect((try maxDiff(sout.logits, bout[i].logits, mlx.gpuStream())) <= 0.125);
+                try testing.expectEqual(sout.logits.ctx == null, bout[i].logits.ctx == null);
+                if (sout.logits.ctx != null) {
+                    try testing.expect((try maxDiff(sout.logits, bout[i].logits, mlx.gpuStream())) <= 0.125);
+                }
                 try testing.expect((try maxDiff(sout.stream, bout[i].stream, mlx.gpuStream())) <= 0.125);
             }
         }
