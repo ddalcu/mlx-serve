@@ -1401,7 +1401,7 @@ test "per-size probe counts calibrate mixed and shrinking groups without re-prob
     for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(plain4, 14, &.{ 1, 1, 1, 1 }, &.{ 14, 14, 14, 14 }, .round);
     const rows4 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist } };
     var dec4 = Planner.choose(&rows4, &p4);
-    try testing.expect(planProbe(&p4, slots[0..4], &rows4, &dec4, xfm.mtp_group_calibration.probesFor(4), .calibrate));
+    try testing.expect(planProbe(&p4, slots[0..4], &rows4, &dec4, xfm.mtp_group_calibration.probesFor(4), true, .calibrate));
     try testing.expectEqual(@as(u8, 1), dec4.widths[0]);
 
     // Shrinking group (size 4 finished calibrating, then drops to unpriced size 3): still calibrates size 3.
@@ -1413,7 +1413,7 @@ test "per-size probe counts calibrate mixed and shrinking groups without re-prob
     for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(plain3, 12, &.{ 1, 1, 1 }, &.{ 12, 12, 12 }, .round);
     const rows3 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist }, .{ .history = &hist } };
     var dec3 = Planner.choose(&rows3, &p3);
-    try testing.expect(planProbe(&p3, slots[0..3], &rows3, &dec3, xfm.mtp_group_calibration.probesFor(3), .calibrate));
+    try testing.expect(planProbe(&p3, slots[0..3], &rows3, &dec3, xfm.mtp_group_calibration.probesFor(3), true, .calibrate));
     try testing.expectEqual(@as(u8, 1), dec3.widths[0]);
 
     // Already-calibrated size 2 does not re-probe.
@@ -1424,5 +1424,20 @@ test "per-size probe counts calibrate mixed and shrinking groups without re-prob
     for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(plain2, 10, &.{ 1, 1 }, &.{ 10, 10 }, .round);
     const rows2 = [_]Planner.Row{ .{ .history = &hist }, .{ .history = &hist } };
     var dec2 = Planner.choose(&rows2, &p2);
-    try testing.expect(!planProbe(&p2, slots[0..2], &rows2, &dec2, xfm.mtp_group_calibration.probesFor(2), .calibrate));
+    try testing.expect(!planProbe(&p2, slots[0..2], &rows2, &dec2, xfm.mtp_group_calibration.probesFor(2), false, .calibrate));
+
+    // Neighbour slowdown gate: when size 2 shows w=1 costs 1.6x plain (16ms vs 10ms), a secondary
+    // size 3 skips calibration on low acceptance (expected ~1.3x) and still calibrates on high acceptance (~1.9x).
+    const spec2 = p2.keyFor(slots[0..2], &.{ 1, 1 });
+    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(spec2, 16, &.{ 2, 2 }, &.{ 16, 16 }, .round);
+    var low_hist: Planner.History = .{};
+    for (0..10) |_| low_hist.observe(2, 0);
+    const low_rows3 = [_]Planner.Row{ .{ .history = &low_hist }, .{ .history = &low_hist }, .{ .history = &low_hist } };
+    var low_dec3 = Planner.choose(&low_rows3, &p3);
+    try testing.expect(!planProbe(&p3, slots[0..3], &low_rows3, &low_dec3, xfm.mtp_group_calibration.probesFor(3), true, .calibrate));
+    var high_hist: Planner.History = .{};
+    for (0..10) |_| high_hist.observe(2, 2);
+    const high_rows3 = [_]Planner.Row{ .{ .history = &high_hist }, .{ .history = &high_hist }, .{ .history = &high_hist } };
+    var high_dec3 = Planner.choose(&high_rows3, &p3);
+    try testing.expect(planProbe(&p3, slots[0..3], &high_rows3, &high_dec3, xfm.mtp_group_calibration.probesFor(3), true, .calibrate));
 }
