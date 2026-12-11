@@ -593,8 +593,14 @@ pub fn handleConnection(
             return;
         },
         // Unknown name — fall back to the default model rather than 404, so
-        // off-the-shelf SDK clients keep working.
-        .unknown_name => requested_model_id = "",
+        // off-the-shelf SDK clients keep working, unless the operator opted out.
+        .unknown_name => {
+            if (http_server.g_strict_model_ids and routeExists(path)) {
+                try sendUnknownModel(allocator, stream, path);
+                return;
+            }
+            requested_model_id = "";
+        },
     }
     // Text-gen route aimed at a KNOWN non-text model: reject before
     // ensureLoaded, or the request cold-loads a multi-GB media model just
@@ -925,6 +931,14 @@ fn refuseProxiedAblation(allocator: std.mem.Allocator, stream: *Conn, body: []co
     return true;
 }
 
+/// `--strict-model-ids`: the 404 in the calling API's own error shape, so its SDK raises its not-found error.
+fn sendUnknownModel(allocator: std.mem.Allocator, stream: *Conn, path: []const u8) !void {
+    const msg = "Unknown model id; GET /v1/models lists the models this server serves";
+    if (isRoute(path, "/v1/messages")) return sendAnthropicError(allocator, stream, "not_found_error", msg, 404);
+    if (std.mem.startsWith(u8, path, "/api/")) return sendOllamaError(allocator, stream, "404 Not Found", msg);
+    return sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", msg, 404);
+}
+
 // ── tests ──
 
 test "/health answers warming while start-up work is owed, ok once none is left" {
@@ -1249,4 +1263,89 @@ test "POST /tokenize on an evicted model reloads via ensureLoaded before touchin
     const out = resp[0..total];
     try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 500"));
     try std.testing.expect(std.mem.indexOf(u8, out, "model_load_failed") != null);
+}
+
+test "--strict-model-ids answers an unknown model id 404 in each API's error shape" {
+    const mlx_engine = @import("../engines/mlx.zig");
+    const cpu_state = @import("../registry/cpu_state.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/nonexistent/strict-model", 1024);
+    try reg.setDefault("m");
+    var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 0);
+    defer cpu_state.freeCpuState(a, &stub);
+    const sch = try mlx_engine.start(a, io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .warmup_eager = false,
+    }, 1);
+    defer sch.deinit();
+
+    const prev = .{ http_server.global_registry, http_server.launch().global_scheduler, http_server.g_api_key, http_server.g_strict_model_ids };
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.launch().global_scheduler = prev[1];
+        http_server.g_api_key = prev[2];
+        http_server.g_strict_model_ids = prev[3];
+    }
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = sch;
+    http_server.g_api_key = null;
+    http_server.g_strict_model_ids = true;
+
+    const ask = struct {
+        fn reply(route: []const u8, out: []u8) ![]const u8 {
+            var sv: [2]std.posix.fd_t = undefined;
+            try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+            var conn: Conn = undefined;
+            Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
+            const body = "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            var req_buf: [512]u8 = undefined;
+            const req = try std.fmt.bufPrint(&req_buf, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ route, body.len, body });
+            _ = std.c.send(sv[1], req.ptr, req.len, 0);
+            const server = try std.Thread.spawn(.{}, struct {
+                fn run(cn: *Conn) void {
+                    handleConnection(std.testing.allocator, cn) catch {};
+                    cn.close();
+                }
+            }.run, .{&conn});
+            var total: usize = 0;
+            while (total < out.len) {
+                const n = std.c.recv(sv[1], out[total..].ptr, out.len - total, 0);
+                if (n <= 0) break;
+                total += @intCast(n);
+            }
+            _ = std.c.close(sv[1]);
+            server.join();
+            return out[0..total];
+        }
+    };
+    var resp: [2048]u8 = undefined;
+    const cases = [_][2][]const u8{
+        .{ "/v1/chat/completions", "\"type\":\"model_not_found\"" },
+        .{ "/v1/messages", "\"type\":\"not_found_error\"" },
+        .{ "/api/chat", "{\"error\":\"" },
+    };
+    for (cases) |c| {
+        const out = try ask.reply(c[0], &resp);
+        try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 404"));
+        try std.testing.expect(std.mem.indexOf(u8, out, c[1]) != null);
+    }
+    const no_route = try ask.reply("/v1/load", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, no_route, "HTTP/1.1 404"));
+    try std.testing.expect(std.mem.indexOf(u8, no_route, "Unknown endpoint") != null);
+    try std.testing.expect(entry.state == .unloaded);
+
+    // Off, the same request goes to the default (whose stub path then fails to load).
+    http_server.g_strict_model_ids = false;
+    const fallback = try ask.reply("/v1/chat/completions", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, fallback, "model_load_failed") != null);
 }

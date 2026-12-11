@@ -68,6 +68,9 @@ pub var g_api_key: ?[]const u8 = null;
 /// unless `--api-key` is set.
 pub var g_api_key_strict: bool = false;
 
+/// `--strict-model-ids`: a `model` that names nothing registered is a 404 instead of the default model's answer.
+pub var g_strict_model_ids: bool = false;
+
 /// `--ablation-profiles` + `--ablation-key-file` (`api/ablation.zig`), set once before serving; null = off.
 pub var g_ablation: ?@import("../api/ablation.zig").Set = null;
 
