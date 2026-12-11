@@ -347,8 +347,6 @@ pub fn gatedFullAttnProjected(
             var kcat = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(kcat);
             try mlx.check(mlx.mlx_concatenate_axis(&kcat, kvec, 2, self.s));
-            _ = mlx.mlx_array_free(hp.draft_k);
-            hp.draft_k = kcat;
 
             const vparts = [_]mlx.mlx_array{ hp.draft_v, v_t };
             const vvec = mlx.mlx_vector_array_new_data(&vparts, 2);
@@ -356,7 +354,11 @@ pub fn gatedFullAttnProjected(
             var vcat = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(vcat);
             try mlx.check(mlx.mlx_concatenate_axis(&vcat, vvec, 2, self.s));
+
+            // Swap both only after both concats succeed so errdefer never double-frees hp.draft_k.
+            _ = mlx.mlx_array_free(hp.draft_k);
             _ = mlx.mlx_array_free(hp.draft_v);
+            hp.draft_k = kcat;
             hp.draft_v = vcat;
         }
         break :blk try cache.denseView(layer, self.s);

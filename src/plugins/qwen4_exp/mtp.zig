@@ -210,6 +210,9 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
 /// The head's PER-REQUEST half. Every request owns one and installs it on the
 /// module (`qwen4MtpActivate`) before any head operation; the module's own copy
 /// is whatever the last owner swapped out.
+/// Test seam: forces placed MTP draft scratch on/off (default: `naxAvailable()`).
+pub var mtp_draft_scratch_override: ?bool = null;
+
 pub const Qwen4MtpState = struct {
     cache: KVCache,
     entry: SSMCacheEntry,
@@ -1004,8 +1007,9 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     };
     const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
     const block_topk: c_int = if (cfg.indexer_compress_ratio > 0) @intCast(@divTrunc(cfg.indexer_budget, cfg.indexer_compress_ratio)) else 0;
+    const scratch_enabled = mtp_draft_scratch_override orelse naxAvailable();
     const use_draft_scratch = if (place) |p|
-        naxAvailable() and !live.cache.config.isQuant() and seq_len == 1 and live.cache.entries[li].initialized and
+        scratch_enabled and !live.cache.config.isQuant() and seq_len == 1 and live.cache.entries[li].initialized and
             cfg.head_dim == 256 and cfg.indexer_compress_ratio > 0 and @rem(64, cfg.indexer_compress_ratio) == 0 and block_topk >= 8 and
             @as(c_int, @intCast(live.seq_offset.*)) == p.dead_end and
             p.dead_end >= @as(c_int, @intCast(cfg.indexer_budget)) + @as(c_int, @intCast(cfg.indexer_compress_ratio)) and
@@ -1030,7 +1034,29 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     var pre = try self.hcRead(h, &lw.hc_attn.?, batch, seq_len);
     defer pre.deinit();
     const attn_out = switch (lw.attn) {
-        .full => |fa| try self.qwen4AttnWith(&ctx, pre.mixed, &fa, live.entry, li, @intCast(live.seq_offset.*), live.pos_base.*, batch, seq_len, is_prefill),
+        .full => |fa| self.qwen4AttnWith(&ctx, pre.mixed, &fa, live.entry, li, @intCast(live.seq_offset.*), live.pos_base.*, batch, seq_len, is_prefill) catch |err| switch (err) {
+            error.MtpScratchDeclined => blk: {
+                // Scratch declined before mutating cache/aux_state: fall back cleanly to the
+                // cache-append arm so a missed gate never fails the request.
+                if (place) |p| {
+                    p.scratch_active = false;
+                    if (p.draft_k.ctx != null and p.draft_v.ctx != null) {
+                        var v = try live.cache.update(li, p.draft_k, p.draft_v, self.s, 0);
+                        v.deinit();
+                        qwen4MtpAdvance(live.cache, live.seq_offset, p.draft_len);
+                        _ = mlx.mlx_array_free(p.draft_k);
+                        _ = mlx.mlx_array_free(p.draft_v);
+                        p.draft_k = .{ .ctx = null };
+                        p.draft_v = .{ .ctx = null };
+                        p.draft_len = 0;
+                    }
+                    if (ctx.head_rope_pos.ctx != null) _ = mlx.mlx_array_free(ctx.head_rope_pos);
+                    ctx.head_rope_pos = try headPlaceRopePos(self.s, p, live.pos_base.* + @as(c_int, @intCast(live.seq_offset.*)) - p.dead_end);
+                }
+                break :blk try self.qwen4AttnWith(&ctx, pre.mixed, &fa, live.entry, li, @intCast(live.seq_offset.*), live.pos_base.*, batch, seq_len, is_prefill);
+            },
+            else => return err,
+        },
         .linear => return error.MtpLayerNotAttention,
     };
     defer _ = mlx.mlx_array_free(attn_out);
@@ -1588,6 +1614,45 @@ test "qwen4 MTP head: placed draft rows ignore dead history rows, below and past
             try t.expect(dead_blind);
             try t.expect(rerun);
         }
+    }
+}
+
+test "qwen4 MTP head: placed draft scratch arm matches cache-append arm across 3 steps (QWEN4_TEST_MODEL)" {
+    const t = std.testing;
+    const allocator = t.allocator;
+    const rig = try Qwen4HeadRig.load(allocator);
+    defer rig.deinit(allocator);
+    const s = rig.xfm.s;
+    const prev = mtp_draft_scratch_override;
+    defer mtp_draft_scratch_override = prev;
+    const m: c_int = 5;
+    const a: c_int = 2;
+    for ([_]c_int{ 2100, 9000 }) |base| {
+        var outs: [2]mlx.mlx_array = undefined;
+        var n_out: usize = 0;
+        defer for (outs[0..n_out]) |o| {
+            _ = mlx.mlx_array_free(o);
+        };
+        for ([_]bool{ false, true }, 0..) |scratch_on, idx| {
+            mtp_draft_scratch_override = scratch_on;
+            var st = try rig.xfm.qwen4MtpStateNew();
+            defer st.deinit();
+            try rig.history(&st, base);
+            const hist0: c_int = @intCast(st.seq_offset);
+            try rig.paddedHistory(&st, m, a, 11);
+            const dead_end = hist0 + 1 + m;
+            var place: Trunk.HeadPlace = .{ .live_end = mlx.mlx_array_new_int(hist0 + 1 + a), .dead_end = dead_end };
+            defer place.deinit();
+            outs[idx] = try rig.placedDrafts(allocator, &st, &place, 3);
+            try mlx.check(mlx.mlx_array_eval(outs[idx]));
+            n_out = idx + 1;
+            try t.expectEqual(scratch_on, place.scratch_active);
+            if (scratch_on) {
+                try t.expectEqual(@as(usize, @intCast(dead_end)), st.seq_offset);
+                try t.expectEqual(@as(c_int, 3), place.draft_len);
+            }
+        }
+        try t.expect(try qsaArraysAllEqual(outs[0], outs[1], s));
     }
 }
 

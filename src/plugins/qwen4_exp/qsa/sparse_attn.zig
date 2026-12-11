@@ -1716,3 +1716,115 @@ test "qsa sparse attn: lazy transposed q_rope and strided blocks match contiguou
     defer _ = mlx.mlx_array_free(want);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, want, s));
 }
+
+test "qsaSlotAttnWithPlace: scratch_active placed draft arm matches cache-append arm across 3 draft steps" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x1654_D4AF);
+    const rnd = prng.random();
+    const hq: c_int = 16;
+    const hk: c_int = 2;
+    const hd: c_int = 256;
+    const ratio: c_int = 4;
+    const kb: c_int = 16;
+    const live_end: c_int = 100;
+    const dead_end: c_int = 104;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, hd));
+
+    const k_base = try attn256RandBf16(rnd, &[_]c_int{ 1, hk, dead_end, hd }, s);
+    defer _ = mlx.mlx_array_free(k_base);
+    const v_base = try attn256RandBf16(rnd, &[_]c_int{ 1, hk, dead_end, hd }, s);
+    defer _ = mlx.mlx_array_free(v_base);
+
+    var blk_host: [16]i32 = undefined;
+    for (0..16) |i| blk_host[i] = @intCast(i);
+    const blocks = mlx.mlx_array_new_data(&blk_host, &[_]c_int{ 1, 1, kb }, 3, .int32);
+    defer _ = mlx.mlx_array_free(blocks);
+
+    var draft_k = mlx.mlx_array{ .ctx = null };
+    var draft_v = mlx.mlx_array{ .ctx = null };
+    defer if (draft_k.ctx != null) {
+        _ = mlx.mlx_array_free(draft_k);
+    };
+    defer if (draft_v.ctx != null) {
+        _ = mlx.mlx_array_free(draft_v);
+    };
+    var app_k = mlx.mlx_array_new();
+    var app_v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(app_k);
+    defer _ = mlx.mlx_array_free(app_v);
+    try mlx.check(mlx.mlx_array_set(&app_k, k_base));
+    try mlx.check(mlx.mlx_array_set(&app_v, v_base));
+
+    for (0..3) |step| {
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, 1, hd }, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k_new = try attn256RandBf16(rnd, &[_]c_int{ 1, hk, 1, hd }, s);
+        defer _ = mlx.mlx_array_free(k_new);
+        const v_new = try attn256RandBf16(rnd, &[_]c_int{ 1, hk, 1, hd }, s);
+        defer _ = mlx.mlx_array_free(v_new);
+
+        if (step == 0) {
+            draft_k = mlx.mlx_array_new();
+            draft_v = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&draft_k, k_new));
+            try mlx.check(mlx.mlx_array_set(&draft_v, v_new));
+        } else {
+            const kp = [_]mlx.mlx_array{ draft_k, k_new };
+            const kv = mlx.mlx_vector_array_new_data(&kp, 2);
+            defer _ = mlx.mlx_vector_array_free(kv);
+            var kc = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(&kc, kv, 2, s));
+            _ = mlx.mlx_array_free(draft_k);
+            draft_k = kc;
+
+            const vp = [_]mlx.mlx_array{ draft_v, v_new };
+            const vv = mlx.mlx_vector_array_new_data(&vp, 2);
+            defer _ = mlx.mlx_vector_array_free(vv);
+            var vc = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(&vc, vv, 2, s));
+            _ = mlx.mlx_array_free(draft_v);
+            draft_v = vc;
+        }
+        {
+            const kp = [_]mlx.mlx_array{ app_k, k_new };
+            const kv = mlx.mlx_vector_array_new_data(&kp, 2);
+            defer _ = mlx.mlx_vector_array_free(kv);
+            var kc = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(&kc, kv, 2, s));
+            _ = mlx.mlx_array_free(app_k);
+            app_k = kc;
+
+            const vp = [_]mlx.mlx_array{ app_v, v_new };
+            const vv = mlx.mlx_vector_array_new_data(&vp, 2);
+            defer _ = mlx.mlx_vector_array_free(vv);
+            var vc = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(&vc, vv, 2, s));
+            _ = mlx.mlx_array_free(app_v);
+            app_v = vc;
+        }
+
+        const live_arr = mlx.mlx_array_new_int(live_end);
+        defer _ = mlx.mlx_array_free(live_arr);
+        var hp_scratch: HeadPlace = .{
+            .live_end = live_arr,
+            .dead_end = dead_end,
+            .draft_k = draft_k,
+            .draft_v = draft_v,
+            .draft_len = @intCast(step + 1),
+            .scratch_active = true,
+        };
+        var hp_append: HeadPlace = .{ .live_end = live_arr, .dead_end = dead_end, .scratch_active = false };
+        const view_base: DenseKVView = .{ .k = k_base, .v = v_base, .owned = false };
+        const view_app: DenseKVView = .{ .k = app_k, .v = app_v, .owned = false };
+        var mask_s = mlx.mlx_array{ .ctx = null };
+        var mask_a = mlx.mlx_array{ .ctx = null };
+        var arms_s: arms_mod.QsaArms = .{};
+        var arms_a: arms_mod.QsaArms = .{};
+        const out_s = try qsaSlotAttnWithPlace(s, q, &view_base, blocks, &mask_s, &arms_s, 1, ratio, scale, &hp_scratch);
+        defer _ = mlx.mlx_array_free(out_s.out);
+        const out_a = try qsaSlotAttnWithPlace(s, q, &view_app, blocks, &mask_a, &arms_a, 1, ratio, scale, &hp_append);
+        defer _ = mlx.mlx_array_free(out_a.out);
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(out_s.out, out_a.out, s));
+    }
+}
