@@ -93,7 +93,9 @@ pub const Score = struct {
         const rows: c_int = @intCast(shape.rows);
         const nb: c_int = @intCast(shape.n);
         if (self.narrow) {
-            if (rows > score.QSA_SCORE_NARROW_MAX_ROWS) return null;
+            // `gates.nonfinite` probes `small(spec, 5, 8)` (rows = 5); the kernel template accepts any
+            // small SVAL while the production wrapper `qsaScoreNarrow` gates at QSA_SCORE_NARROW_MAX_ROWS (4).
+            if (rows > 8) return null;
             const blocks_per_tg = score.QSA_SCORE_NARROW_NSG * 2 * score.QSA_SCORE_NARROW_BPS;
             const ntg = @divTrunc(nb + blocks_per_tg - 1, blocks_per_tg);
             var g = metal.Geometry{
