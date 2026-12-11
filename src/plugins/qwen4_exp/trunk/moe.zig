@@ -89,9 +89,7 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_arr
     const xsh = mlx.getShape(x);
     const rows: c_int = if (lastDim(x)) |d| @divExact(@as(c_int, @intCast(mlx.mlx_array_size(x))), @as(c_int, @intCast(d))) else 0;
     const batched_decode_gu = !self.spec_capture_ssm and xsh.len == 3 and xsh[0] >= 8 and xsh[1] == 1 and verifyQmmNaxAvailable();
-    const use_joined = proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and
-        (self.rowGroupServes(rows) or batched_decode_gu);
-    if (use_joined) {
+    if (proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and self.rowGroupServes(rows)) {
         const both = try self.qmatmul(x, mw.shared_gu.w, mw.shared_gu.s, mw.shared_gu.b);
         defer _ = mlx.mlx_array_free(both);
         if (batched_decode_gu and mw.shared_gu.widths[0] == mw.shared_gu.widths[1]) {
@@ -129,7 +127,9 @@ pub fn moeSharedProject(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_
 }
 
 pub fn moeSharedGateTail(self: *Trunk, expert_sum: mlx.mlx_array, gate_logit: mlx.mlx_array, down: mlx.mlx_array) !mlx.mlx_array {
-    if (try applyClosure(self.compiled_moe_shared_tail, &.{ expert_sum, gate_logit, down })) |fused| return fused;
+    if (verifyQmmNaxAvailable()) {
+        if (try applyClosure(self.compiled_moe_shared_tail, &.{ expert_sum, gate_logit, down })) |fused| return fused;
+    }
     var gate_sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate_sig);
     try mlx.check(mlx.mlx_sigmoid(&gate_sig, gate_logit, self.s));
@@ -530,7 +530,8 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const route_pack = if (verify_route)
             try verifyRoutePack(self.s, flat_inds, K)
         else if (!self.spec_capture_ssm and S == 1 and B > 8)
-            try moeBatchedRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts))
+            (try moeBatchedRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts))) orelse
+                try moePrefillRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts))
         else
             try moePrefillRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts));
         var inv_order = if (route_pack) |value| value.inverse else mlx.mlx_array_new();
