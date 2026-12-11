@@ -73,7 +73,7 @@ pub fn trackGain(a: std.mem.Allocator, audio: []const f32) !f64 {
         }
     }
     if (energies.items.len < 4) return 1.0;
-    const floor = std.math.pow(f64, 10, (-70 + 0.691) / 10);
+    const floor = std.math.pow(f64, 10, (-70.0 + 0.691) / 10.0);
     var audible: std.ArrayList(f64) = .empty;
     defer audible.deinit(a);
     for (0..energies.items.len - 3) |i| {
