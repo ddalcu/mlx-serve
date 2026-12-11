@@ -688,7 +688,7 @@ fn affine4Decode(w: *const Moe.Weights, g: *Graph, out: *Array, x: Array, r: Rou
     const ind = try g.astype(try g.reshape(r.inds, &.{k}), .uint32);
     const sc = try g.reshape(r.scores, &.{k});
     const sigtab = try fused_act.swigluSigTable(g.s, xd, std.heap.c_allocator);
-    const y = try moe_affine4.decode(g.s, x1, w.gate.a4(), w.up.a4(), w.down.a4(), w.bank_views, shared, ungated, ind, sc, sigtab, w.gate.qp.group_size);
+    const y = try moe_affine4.decode(g.s, x1, w.gate.a4(), w.up.a4(), w.down.a4(), w.bank_views, shared, null, ungated, ind, sc, sigtab, w.gate.qp.group_size);
     return put(g, out, y, &.{ xs[0], xs[1], xs[2] });
 }
 

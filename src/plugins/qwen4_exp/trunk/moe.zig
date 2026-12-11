@@ -364,9 +364,35 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     defer if (routed.gate_logit.ctx != null) {
         _ = mlx.mlx_array_free(routed.gate_logit);
     };
+    // The gated shared expert prefers the affine-4 kernels' in-dispatch fold (its gu, geglu and
+    // down ride the two existing launches) — when it is statically eligible the precomputed
+    // `shared_down` is skipped entirely. Every other arm still wants it materialized.
+    const a4_fold: ?moe_affine4.SharedFold = blk: {
+        if (routed.gate_logit.ctx == null) break :blk null;
+        if (!affine4Eligible(self.config, gate_qp, up_qp, down_qp)) break :blk null;
+        const fxs = mlx.getShape(expert_x);
+        if (fxs.len < 2) break :blk null;
+        var frows: usize = 1;
+        for (fxs[0 .. fxs.len - 1]) |d| frows *= @intCast(d);
+        if (frows != 1) break :blk null;
+        const Bank = moe_affine4.Bank;
+        const fgs = mlx.getShape(mw.switch_gate_w);
+        if (fgs.len != 3) break :blk null;
+        break :blk moe_affine4.sharedFold(
+            Bank{ .w = mw.shared_gate_w, .s = mw.shared_gate_s, .b = mw.shared_gate_b },
+            Bank{ .w = mw.shared_up_w, .s = mw.shared_up_s, .b = mw.shared_up_b },
+            Bank{ .w = mw.shared_down_w, .s = mw.shared_down_s, .b = mw.shared_down_b },
+            routed.gate_logit,
+            @intCast(gate_qp.bits),
+            @intCast(gate_qp.group_size),
+            fxs[fxs.len - 1],
+            fgs[1],
+            mlx.mlx_array_dtype(expert_x),
+        );
+    };
     // With the gate's logit in hand the shared expert's down output is built up front: the affine-4
     // down kernel adds it in its epilogue, and the tail below uses it when another arm served the routed part.
-    const shared_down: ?mlx.mlx_array = if (routed.gate_logit.ctx != null) (try self.moeSharedDown(.qmatmul, expert_x, mw, &.{})) else null;
+    const shared_down: ?mlx.mlx_array = if (routed.gate_logit.ctx != null and a4_fold == null) (try self.moeSharedDown(.qmatmul, expert_x, mw, &.{})) else null;
     defer if (shared_down) |sd| {
         _ = mlx.mlx_array_free(sd);
     };
@@ -486,10 +512,10 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         shared_fused = fp4_shared != null;
         cost_arm = 1;
     } else if (B * S == 1 and affine4Eligible(self.config, gate_qp, up_qp, down_qp) and
-        try self.moeAffine4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null, null))
+        try self.moeAffine4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, if (a4_fold == null) if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null else null, a4_fold, null))
     {
         moe_reduced = true;
-        shared_fused = shared_down != null;
+        shared_fused = shared_down != null or a4_fold != null;
         cost_arm = 1;
     } else if (qwen4MoeRowsArm(B, S, K, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
@@ -1144,7 +1170,7 @@ pub fn moeDecodeGatherQmvRows(
 /// Affine-4 banks at ONE decode token: `moe_affine4`'s two dispatches over the token's
 /// experts. Writes the weighted sum [1,1,D] into `out` (with the gated shared expert added when
 /// `shared` is given); false when the kernels decline.
-pub fn moeAffine4Decode(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, mw: *const MoeMlpWeights, group_size: u32, shared: ?moe_affine4.Shared, ungated: ?moe_affine4.Ungated) !bool {
+pub fn moeAffine4Decode(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, mw: *const MoeMlpWeights, group_size: u32, shared: ?moe_affine4.Shared, shared_fold: ?moe_affine4.SharedFold, ungated: ?moe_affine4.Ungated) !bool {
     // The sigmoid table covers 16-bit patterns only; an f32 stream (the fixture oracle) declines.
     const xd = mlx.mlx_array_dtype(expert_x);
     if (xd != .bfloat16 and xd != .float16) return false;
@@ -1165,7 +1191,7 @@ pub fn moeAffine4Decode(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_arr
     try mlx.check(mlx.mlx_reshape(&sc1, norm_scores, &.{k}, 1, self.s));
     const sigtab = try swigluSigTable(self.s, mlx.mlx_array_dtype(expert_x), std.heap.c_allocator);
     const Bank = moe_affine4.Bank;
-    const y = (try moe_affine4.decode(self.s, x1, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, mw.bank_views, shared, ungated, ind_u, sc1, sigtab, group_size)) orelse return false;
+    const y = (try moe_affine4.decode(self.s, x1, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, mw.bank_views, shared, shared_fold, ungated, ind_u, sc1, sigtab, group_size)) orelse return false;
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_reshape(out, y, &.{ xs[0], xs[1], xs[2] }, 3, self.s));
     return true;
