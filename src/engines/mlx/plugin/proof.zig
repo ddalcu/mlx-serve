@@ -526,15 +526,27 @@ test "plugin forward_group: rows carry the solo Forward and settle as solo forwa
             };
             n_seen += 1;
         }
+        /// The module keeps its own state: forward on a scratch cache, never the slot's
+        /// (as a real `owns_decode_state` plugin does), so the slot's step moves only in settle.
+        fn serve(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) abi.Verdict {
+            var scratch = KVCache.init(testing.allocator, 2) catch return abi.Verdict.refuse(.failed, "scratch");
+            defer scratch.deinit();
+            var slot: cache_ops.Slot = .{ .kv = &scratch };
+            const handles = [_]abi.Handle{slot.handle()};
+            var g = f.*;
+            g.caches = .of(&handles);
+            g.positions = .of(&[_]u32{0});
+            return llama.table.forward(m, &g, out);
+        }
         fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             record(f);
-            return llama.table.forward(m, f, out);
+            return serve(m, f, out);
         }
         fn forwardGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
             if (fail_group) return abi.Verdict.refuse(.failed, "boom");
             for (fs[0..n]) |*f| record(f);
             for (fs[0..n], 0..) |*f, k| {
-                const v = llama.table.forward(m, f, &outs[k]);
+                const v = serve(m, f, &outs[k]);
                 if (!v.isOk()) return v;
             }
             return abi.Verdict.ok;
@@ -585,9 +597,10 @@ test "plugin forward_group: rows carry the solo Forward and settle as solo forwa
     try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, ops.shape(outs[1]));
     try testing.expectEqual(@as(usize, 5), s[1].off);
     try testing.expectEqual(@as(usize, 8), s[2].off);
-    // The fake forces owns_decode_state on a KV-appending table, so the step moves twice
-    // (llama's own append + the module settle); a real own-state plugin appends nothing.
-    try testing.expectEqual(@as(usize, 10), s[1].kv.step);
+    // Own-state rows forward on scratch caches (see `serve`), so each slot's step moves
+    // only by its settle: the row count, and nothing the fake table appended to the slot.
+    try testing.expectEqual(@as(usize, 5), s[1].kv.step);
+    try testing.expectEqual(@as(usize, 8), s[2].kv.step);
     try testing.expect(cap0.ctx != null);
     // Ablation: an ablated row carries a one-row table with its own strength; the plain row none.
     b.xfm.config.plugin.?.parsed.caps.ablation = true;
@@ -604,8 +617,8 @@ test "plugin forward_group: rows carry the solo Forward and settle as solo forwa
     try testing.expectEqual(@as(f32, 0.25), T.seen[0].abl_first);
     try testing.expectEqual(@as(usize, 0), T.seen[1].abl_strengths);
     s[1].ctx.ablation = null;
-    // Failure path: a refusing group errors cleanly (a double deinit of any row's ablation
-    // table would crash this process), with an ablated row in flight.
+    // Failure path: a refusing group errors cleanly with an ablated row in flight (the
+    // function-scope defer frees every row's table; a double free would crash here).
     s[0].ctx.ablation = .{ .direction = &dir, .strength = 0.5, .key = 9 };
     T.fail_group = true;
     var outs3: [2]Array = undefined;

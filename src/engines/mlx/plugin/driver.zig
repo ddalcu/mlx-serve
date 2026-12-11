@@ -1421,8 +1421,12 @@ const Ablated = struct {
         return &self.abl;
     }
 
+    /// Idempotent: safe on a table that was never built and on a second call.
     fn deinit(self: *Ablated) void {
-        if (self.abl.directions.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.directions.ctx });
+        if (self.abl.directions.ctx) |ctx| {
+            _ = mlx.mlx_array_free(.{ .ctx = ctx });
+            self.abl.directions = .{};
+        }
     }
 };
 
@@ -1776,11 +1780,13 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
     var fs: [max_prefill_group]abi.Forward = undefined;
     var outs: [max_prefill_group]abi.ForwardOut = @splat(.{});
     var built: usize = 0;
-    // Angles are freed here for built rows; each row's ablated table is owned by the per-row
-    // errdefer registered at its init below (a second deinit here would double-free it).
+    // Angles are freed here for built rows; every row's ablation table is freed by the defer
+    // below, on success and on every error path (a per-iteration errdefer covers only its own
+    // iteration, so earlier rows would leak on a later row's failure).
     errdefer for (builds[0..built]) |*row| {
         if (row.angles.ctx != null) _ = mlx.mlx_array_free(row.angles);
     };
+    defer for (builds[0..n]) |*row| row.ablated.deinit();
     for (ctxs, token_ids, 0..) |ctx, ids, k| {
         const sh = mlx.getShape(ids);
         if (sh.len != 2 or sh[0] != 1 or sh[1] <= 0) return error.PluginForwardUnsupported;
@@ -1789,7 +1795,6 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
         if (ctx.step_embeds != null or ctx.vision_embeddings != null or ctx.tree != null) return error.PluginForwardUnsupported;
         if (ctx.spec_verify or ctx.ple_defer or xfm.embedding_mode) return error.PluginForwardUnsupported;
         const row_ablation = try builds[k].ablated.init(&.{ctx});
-        errdefer builds[k].ablated.deinit();
         try buildRow(xfm, b, ctx, ids, row_ablation, false, &builds[k]);
         fs[k] = builds[k].f;
         built = k + 1;
@@ -1824,7 +1829,6 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
         };
     }
     for (results[0..n], 0..) |r, k| logits_out[k] = r;
-    for (builds[0..n]) |*row| row.ablated.deinit();
 }
 
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
