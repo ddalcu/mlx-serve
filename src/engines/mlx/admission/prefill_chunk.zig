@@ -188,17 +188,21 @@ pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
     return sessionBytesPerToken(config, kv_bits) *| manual +| slotFixedKvBytes(config, kv_bits, chunk);
 }
 
-/// The chunk this model is billed at, from static inputs only: the context ceiling and the model's own resident
-/// bill (`ModelConfig.resident_bill`), so a reload under other memory pins the same width.
+/// The chunk this model is billed at, from the context ceiling and the bytes its weights actually hold on device
+/// (`ModelConfig.measured_resident`, stamped once at the pin): a reload under other memory pins the same width,
+/// and a pack whose static bill carries dequant or scratch headroom it never holds resident cannot size the chunk
+/// down behind it (the #1651 regression). 0 `measured_resident` (tests, headless paths) falls back to the static
+/// `resident_bill`.
 pub fn staticPrefillChunk(config: *const model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk != 0) return config.pinned_prefill_chunk;
     const kv_bits: u64 = defaultKvBits(config);
+    const resident = if (config.measured_resident != 0) config.measured_resident else config.resident_bill;
     // Which ask: the gated arch reads the resolved budget; every other arch reads the raw ask as before.
     const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
     // The override's precedence is the second gated input: ungated, `--prefill-chunk` still outranks the pin only at
     // forward time, as before.
     const pin_override: u32 = if (config.longCtxGated()) explicitPrefillChunk() else 0;
-    return billedPrefillChunk(config, kv_bits, contextCeiling(), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, pin_override);
+    return billedPrefillChunk(config, kv_bits, contextCeiling(), resident, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, pin_override);
 }
 
 /// Freeze this model's prefill chunk at load (`staticPrefillChunk`). Idempotent. Runs before the served context is
@@ -206,13 +210,20 @@ pub fn staticPrefillChunk(config: *const model_mod.ModelConfig) u32 {
 /// `generate.effectivePrefillChunk` then read the same frozen value, so the bill and the forward cannot drift.
 pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk == 0) {
+        // Stamp the live reading once: the weights are resident here, the bytes are a function of the model and the
+        // device, so a reload reads the same number and pins the same width (the determinism #1365 wanted).
+        if (config.measured_resident == 0) {
+            var active: usize = 0;
+            _ = mlx.mlx_get_active_memory(&active);
+            config.measured_resident = active;
+        }
         config.pinned_prefill_chunk = staticPrefillChunk(config);
         pinPasses(config);
         // Say when the ctx bar is the binding one.
         if (config.longCtxGated() and explicitPrefillChunk() == 0) {
             const kv_bits: u64 = defaultKvBits(config);
             const hot_cache_ask = resolvedPrefixCacheMem();
-            const share_only = resolvePrefillChunk(config, kv_bits, contextCeiling(), config.resident_bill, 0, hot_cache_ask);
+            const share_only = resolvePrefillChunk(config, kv_bits, contextCeiling(), if (config.measured_resident != 0) config.measured_resident else config.resident_bill, 0, hot_cache_ask);
             if (share_only > config.pinned_prefill_chunk) {
                 log.info("[prefill] chunk {d} (ctx bar: the --ctx-size KV bill; share-only would allow {d})\n", .{ config.pinned_prefill_chunk, share_only });
             }
@@ -236,7 +247,7 @@ fn pinPasses(config: *model_mod.ModelConfig) void {
     if (config.passHooks() == null) return;
     const kv_bits: u64 = defaultKvBits(config);
     const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
-    const cap = prefillChunkCap(config, contextCeiling(), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
+    const cap = prefillChunkCap(config, contextCeiling(), if (config.measured_resident != 0) config.measured_resident else config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
     const manual = manualServed(config);
     const context: u64 = if (manual > 0) manual else config.contextCap();
     const rows = config.passWidest(cap, context, explicitPrefillChunk(), config.pinned_prefill_chunk);
@@ -1333,6 +1344,29 @@ test "resolvePrefillChunk: a squeezed box steps the chunk down; a roomy one keep
         try t.expect(c >= generate_mod.PREFILL_CHUNK_FLOOR);
         prev = c;
     }
+}
+
+test "staticPrefillChunk bills the measured resident, not the static bill's headroom (#1651)" {
+    // A 256 GB box, a ~209 GiB DeepSeek-V4.1-class pack: the static resident_bill carries dequant/scratch
+    // headroom the live device never holds, and sizing against it collapsed the chunk 2048 -> 512. The measured
+    // bytes are what MLX reports active at the pin, so the width is both live-true and reload-stable.
+    const t = std::testing;
+    var cfg = longCtxTestConfig();
+    cfg.quant_bits = 4;
+    const ceiling: u64 = 229 * 1024 * 1024 * 1024;
+    const live_resident: u64 = 210 * 1024 * 1024 * 1024;
+    const static_bill: u64 = 226 * 1024 * 1024 * 1024; // headroom the device never holds
+    cfg.measured_resident = live_resident;
+    cfg.resident_bill = static_bill;
+    const measured_width = staticPrefillChunk(&cfg);
+    cfg.measured_resident = 0; // no reading yet: the old fallback path
+    const fallback_width = staticPrefillChunk(&cfg);
+    try t.expect(measured_width > fallback_width); // the headroom no longer narrows the pin
+    cfg.measured_resident = live_resident;
+    try t.expectEqual(measured_width, staticPrefillChunk(&cfg));
+    // Determinism: the pin freezes, so a second call re-reads nothing and stays equal.
+    cfg.pinned_prefill_chunk = measured_width;
+    try t.expectEqual(measured_width, staticPrefillChunk(&cfg));
 }
 
 test "a loaded DFlash drafter's context K/V is billed per prompt row" {
