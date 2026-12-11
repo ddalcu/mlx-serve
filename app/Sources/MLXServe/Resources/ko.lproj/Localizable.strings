@@ -2522,3 +2522,7 @@
 "Pause & Free Memory" = "일시 중지 및 메모리 확보";
 "End & Remove" = "종료 및 제거";
 "Pause stops the VM to free memory while keeping this row to resume later. End removes the row; files written in the workspace are kept." = "일시 중지하면 나중에 재개할 수 있도록 이 항목을 유지한 채 VM을 중지하여 메모리를 확보합니다. 종료하면 이 항목이 제거되며, 작업 공간에 기록된 파일은 유지됩니다.";
+"ACE Music's song model (acemusic.ai): it plans tempo, key and length from your prompt, then sings or plays songs up to 10 minutes in 48 kHz stereo." = "ACE Music의 노래 모델(acemusic.ai): 프롬프트에서 템포, 조성, 길이를 계획한 뒤 최대 10분 길이의 곡을 48 kHz 스테레오로 노래하거나 연주합니다.";
+"Plans the song for you (ACE Music)" = "곡 전체를 계획해 줍니다(ACE Music)";
+"The model picks the length, at least 30 seconds." = "모델이 길이를 정합니다(최소 30초).";
+"Model by ACE Music" = "ACE Music의 모델";

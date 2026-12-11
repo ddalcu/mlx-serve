@@ -3108,3 +3108,7 @@
 "Pause & Free Memory" = "暂停并释放内存";
 "End & Remove" = "结束并移除";
 "Pause stops the VM to free memory while keeping this row to resume later. End removes the row; files written in the workspace are kept." = "暂停会停止虚拟机以释放内存，并保留此会话以便稍后恢复。结束会移除此会话；工作区中写入的文件会保留。";
+"ACE Music's song model (acemusic.ai): it plans tempo, key and length from your prompt, then sings or plays songs up to 10 minutes in 48 kHz stereo." = "ACE Music 的歌曲模型（acemusic.ai）：它根据你的提示规划速度、调性和时长，然后以 48 kHz 立体声演唱或演奏最长 10 分钟的歌曲。";
+"Plans the song for you (ACE Music)" = "为你规划整首歌（ACE Music）";
+"The model picks the length, at least 30 seconds." = "由模型决定时长，至少 30 秒。";
+"Model by ACE Music" = "模型来自 ACE Music";

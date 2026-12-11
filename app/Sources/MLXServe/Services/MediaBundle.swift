@@ -566,6 +566,31 @@ extension MediaBundle {
         )
     }
 
+    /// ACE-Music-V1-Flash, ACE Music's repo as published: `lm/` (bf16, quantized
+    /// at load), `dit/`, `decoder/` and the root config.json the server claims it
+    /// by. The repo's other LM exports, the drafter and the card's pictures stay
+    /// behind. `dit/weights.safetensors` is the server's completion marker.
+    static func acemusic(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "acemusic:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, excludeSubstrings: [
+                        "lm-fp8/", "lm-int4/", "lm-int8/", "lm-mxfp8/", "drafter/", "assets/",
+                    ]),
+                    readyMarkers: [
+                        "config.json", "lm/model.safetensors", "lm/loop/weights.safetensors",
+                        "lm/tokenizer.json", "dit/weights.safetensors", "dit/tokenizer/tokenizer.json",
+                        "decoder/weights.safetensors",
+                    ]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
     /// Stable Audio 3, Stability's own repo as published: `model_config.json`
     /// (no `config.json`), `model.safetensors`, and T5Gemma in a subdir that
     /// is also the server's completion marker. The thumbnail stays behind.
@@ -769,6 +794,7 @@ extension MusicModelPreset {
         case .minimaxMusic3: return .music3(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .yue2: return .yue2(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .heartmula: return .heartmula(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .acemusic: return .acemusic(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         }
     }
 }

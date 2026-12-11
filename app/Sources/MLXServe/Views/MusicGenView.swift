@@ -333,6 +333,7 @@ struct MusicGenView: View {
         case .minimaxMusic3: return "MiniMax Music 3"
         case .yue2: return "YuE2"
         case .heartmula: return "HeartMuLa"
+        case .acemusic: return "ACE-Music"
         }
     }
 
@@ -701,6 +702,12 @@ struct MusicGenView: View {
     private var modelSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             modelChooser
+            // ACE Music asks to be credited wherever its model is offered.
+            if model.family == .acemusic {
+                Link(destination: URL(string: "https://acemusic.ai")!) {
+                    Text("Model by ACE Music").font(.app(.caption))
+                }
+            }
             if lanModel == nil && !downloads.bundleReady(model.bundle) {
                 // Local-only models have no HF download yet — steer the user to
                 // the on-device conversion instead of a Download button.
@@ -750,7 +757,9 @@ struct MusicGenView: View {
                 }
                 .toggleStyle(.checkbox)
                 if autoLength {
-                    Text("The model ends the song after the last lyric.")
+                    Text(L10n.text(model.family == .acemusic
+                         ? "The model picks the length, at least 30 seconds."
+                         : "The model ends the song after the last lyric."))
                         .font(.app(.caption2)).foregroundStyle(.secondary)
                 }
             }
@@ -759,7 +768,7 @@ struct MusicGenView: View {
                 // against the pane margin puts a number and its name at opposite
                 // ends of a wide row with nothing between them to tie the two.
                 HStack(spacing: 6) {
-                    Text(model.supportsAutoLength ? "Limit" : "Duration").font(.app(.headline).weight(.semibold))
+                    Text(model.endsOwnSong ? "Limit" : "Duration").font(.app(.headline).weight(.semibold))
                     // Typed entry beside the slider: the slider steps by 5 and
                     // landing on 95 s by dragging is not a thing anyone should do.
                     NumberField(range: durationRangeInt,
@@ -771,7 +780,7 @@ struct MusicGenView: View {
                     Spacer()
                 }
                 Slider(value: $durationSeconds, in: model.durationRange, step: 5)
-                if model.supportsAutoLength {
+                if model.endsOwnSong {
                     Text("A limit with a few seconds of grace — the model ends the song earlier when it can.")
                         .font(.app(.caption2)).foregroundStyle(.secondary)
                 } else if model.family != .acestep {

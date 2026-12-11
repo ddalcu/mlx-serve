@@ -1,0 +1,532 @@
+//! ACE-Music-V1-Flash's looped language model: the reference `acemusic/lm/flash_loop.py` on mlx-lm's stock `qwen3_5`
+//! (the numerics are mlx-lm's, not the DiT's: bf16 RMS norms with the `1 + w` folded into a bf16 weight, q/k of the
+//! GDN through `normalize_qk`, softplus in the activation dtype, `precise_swiglu` on the gated norm), 4-bit affine at
+//! load like the reference's default `ACEMUSIC_WEIGHT_BITS` (`nn.quantize`, group 64: every linear and the tied
+//! embedding).
+//!
+//! The 24 physical layers run as 32 visits for depth 2: layers 0-7, the core 8-15 `depth` times, then 16-23. Every
+//! visit keeps its own cache. In front of each core visit, the loop boundary:
+//!
+//!   first visit:   write = (hidden @ P^T) * scale;  state = initial[position]
+//!   later visits:  state = hidden
+//!   retained = state * decay, minus its projection on `write` (orthogonal injection, in f32);  hidden = retained + write
+//!
+//! `initial` is the pack's `loop/initial_state.safetensors` when present, else MLX's normal draw under key 42 over the
+//! 24576-position context, scaled by 1/sqrt(width), exactly as the reference builds it.
+//!
+//! The head is the tied (quantized) embedding table: the full vocabulary for the plan, or only the music tokens and
+//! the stop tokens for the music stage (the reference's `set_head(allow=...)`).
+
+const std = @import("std");
+const mlx = @import("../../mlx/ffi.zig");
+const ops = @import("../../mlx/ops.zig");
+const resident = @import("../../sdk/weights/resident.zig");
+const tok_mod = @import("../../sdk/tokenizer/tokenizer.zig");
+const qwen35 = @import("qwen35.zig");
+
+const Graph = ops.Graph;
+const Array = ops.Array;
+const Lin = qwen35.Lin;
+const Owner = qwen35.Owner;
+
+pub const CONTEXT: c_int = 24576;
+/// The published pack's music vocabulary (`<|00000|>` .. `<|32767|>`); a pack's own is counted from its tokenizer.
+pub const MUSIC_TOKENS = 32768;
+/// Prompt tokens per prefill forward (bounds the activations on small machines).
+const PREFILL_CHUNK: usize = 1024;
+
+const Layer = struct {
+    attention: bool,
+    /// bf16 (1 + w), mlx-lm's sanitized `nn.RMSNorm` weights
+    in_norm: Array,
+    post_norm: Array,
+    q: Lin = undefined,
+    k: Lin = undefined,
+    v: Lin = undefined,
+    o: Lin = undefined,
+    q_norm: Array = .{},
+    k_norm: Array = .{},
+    qkv: Lin = undefined,
+    z: Lin = undefined,
+    a: Lin = undefined,
+    b: Lin = undefined,
+    out: Lin = undefined,
+    conv_w: Array = .{},
+    a_log: Array = .{},
+    dt_bias: Array = .{},
+    norm_w: Array = .{},
+    gate: Lin,
+    up: Lin,
+    down: Lin,
+};
+
+/// What the head scores.
+pub const Head = enum {
+    /// The whole vocabulary (the plan stage; the caller masks the music tokens).
+    full,
+    /// The music tokens then the stop tokens, in id order (`music_ids`).
+    music,
+};
+
+pub const Lm = struct {
+    a: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    geo: qwen35.Geometry,
+    vocab: usize,
+    depth: usize,
+    layers: []Layer,
+    final_norm: Array,
+    embed: qwen35.Embedding,
+    /// The head's rows for the music stage: `music_ids` gathered out of the table.
+    music_head: Lin,
+    /// Sorted: the music tokens <|00000|>..<|32767|>, then the stop tokens.
+    music_ids: []u32,
+    projection: Array,
+    loop_scale: Array,
+    loop_decay: Array,
+    initial: Array,
+    ortho_eps: ?f32,
+    own: Owner,
+    /// bf16 ones [dk]: `rms_norm(x, None)` of `normalize_qk`.
+    ones_dk: Array = .{},
+    tok: tok_mod.Tokenizer,
+    first_music: u32,
+    /// Music tokens, contiguous from `first_music`.
+    music_tokens: u32,
+    /// The looped core: physical layers [core_start, core_end) (`loop/config.json` `layout`, prelude/core/coda).
+    core_start: usize,
+    core_end: usize,
+    think_end: u32,
+    end_of_text: u32,
+    /// eos and <|im_end|> (`contract.stop_token_ids`)
+    stops: [2]u32,
+
+    /// `dir` is the pack's `lm/`; `bits` 4 or 8 quantizes (16: bf16); `depth` the core visits (1-3, the weights use 2).
+    pub fn load(io: std.Io, a: std.mem.Allocator, dir: []const u8, bits: c_int, depth: usize, s: mlx.mlx_stream) !*Lm {
+        if (depth < 1 or depth > 3) return error.BadLoopDepth;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const ar = arena.allocator();
+        const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(ar, &.{ dir, "config.json" }), ar, .limited(1 << 20));
+        const cfg = std.json.parseFromSliceLeaky(std.json.Value, ar, cfg_text, .{}) catch return error.BadLmConfig;
+        if (cfg != .object) return error.BadLmConfig;
+        const text = cfg.object.get("text_config") orelse cfg;
+        if (text != .object) return error.BadLmConfig;
+        const geo = try qwen35.Geometry.parse(ar, text);
+        if (text.object.get("tie_word_embeddings")) |t| if (t != .bool or !t.bool) return error.UntiedHead;
+        const vocab_v = text.object.get("vocab_size") orelse return error.BadLmConfig;
+        if (vocab_v != .integer or vocab_v.integer <= 0) return error.BadLmConfig;
+        const q_bits: c_int = if (bits == 16) 0 else bits;
+
+        const m = try a.create(Lm);
+        errdefer a.destroy(m);
+        m.* = undefined;
+        m.a = a;
+        m.s = s;
+        m.geo = geo;
+        m.vocab = @intCast(vocab_v.integer);
+        m.depth = depth;
+        m.own = .{ .a = a, .s = s };
+        errdefer m.own.deinit();
+        m.layers = try a.alloc(Layer, geo.layers);
+        errdefer a.free(m.layers);
+        m.tok = try tok_mod.loadTokenizerAny(io, a, dir);
+        errdefer m.tok.deinit();
+        const eos: ?u32 = if (text.object.get("eos_token_id")) |e| (if (e == .integer and e.integer >= 0) @intCast(e.integer) else null) else null;
+        try m.vocabulary(eos);
+        errdefer a.free(m.music_ids);
+
+        {
+            var w = try resident.loadWeightsFile(a, dir, "model.safetensors");
+            defer w.deinit();
+            try m.loadLayers(&w, q_bits);
+            m.final_norm = try m.stockNorm(&w, "model.language_model.norm.weight");
+            m.embed = try qwen35.Embedding.load(&m.own, &w, "model.language_model.embed_tokens.weight", q_bits);
+        }
+        if (ops.shape(m.embed.w)[0] != @as(c_int, @intCast(m.vocab))) return error.BadLmWeights;
+        m.music_head = try m.headRows(m.music_ids);
+        try m.loadLoop(io, ar, dir);
+        var ones = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{geo.dk}, 1, .bfloat16, s));
+        m.ones_dk = try m.own.adopt(ones);
+        return m;
+    }
+
+    pub fn deinit(m: *Lm) void {
+        m.tok.deinit();
+        m.own.deinit();
+        m.a.free(m.music_ids);
+        m.a.free(m.layers);
+        m.a.destroy(m);
+    }
+
+    /// The music-token range, the stop tokens and the stage markers, checked the way `contract.validate_music_tokenizer`
+    /// and `cot_stop_token_ids` check them.
+    fn vocabulary(m: *Lm, eos: ?u32) !void {
+        const first = m.idOf("<|00000|>") orelse return error.NoMusicTokens;
+        // Contiguous `<|NNNNN|>` from the first.
+        var count: u32 = 1;
+        while (count < 100000) : (count += 1) {
+            var buf: [16]u8 = undefined;
+            const name = try std.fmt.bufPrint(&buf, "<|{d:0>5}|>", .{count});
+            const id = m.idOf(name) orelse break;
+            if (id != first + count) return error.NoMusicTokens;
+        }
+        if (count < 2) return error.NoMusicTokens;
+        m.first_music = first;
+        m.music_tokens = count;
+        m.think_end = m.idOf("</think>") orelse return error.NoThinkMarker;
+        m.end_of_text = m.idOf("<|endoftext|>") orelse return error.NoEndOfText;
+        const im_end = m.idOf("<|im_end|>") orelse return error.NoImEnd;
+        m.stops = .{ eos orelse im_end, im_end };
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(m.a);
+        try ids.ensureTotalCapacity(m.a, count + 2);
+        for (0..count) |i| ids.appendAssumeCapacity(first + @as(u32, @intCast(i)));
+        for (m.stops) |stop| if (std.mem.indexOfScalar(u32, ids.items, stop) == null) ids.appendAssumeCapacity(stop);
+        std.mem.sort(u32, ids.items, {}, std.sort.asc(u32));
+        m.music_ids = try ids.toOwnedSlice(m.a);
+    }
+
+    /// A token's id: an added token (the music tokens, the stage markers) or a vocabulary entry.
+    pub fn idOf(m: *const Lm, name: []const u8) ?u32 {
+        return m.tok.specialTokenId(name) orelse m.tok.vocab.get(name);
+    }
+
+    pub fn isStop(m: *const Lm, id: u32) bool {
+        return id == m.stops[0] or id == m.stops[1];
+    }
+
+    /// bf16(w + 1): mlx-lm's `sanitize` on a bf16 checkpoint.
+    fn stockNorm(m: *Lm, w: *resident.Weights, name: []const u8) !Array {
+        const x = try qwen35.take(w, name);
+        defer _ = mlx.mlx_array_free(x);
+        var g = Graph.init(m.a, m.s);
+        defer g.deinit();
+        return m.own.adopt(g.escape(try g.addScalar(try g.astype(x, .bfloat16), 1.0)));
+    }
+
+    fn loadLayers(m: *Lm, w: *resident.Weights, bits: c_int) !void {
+        const own = &m.own;
+        var buf: [192]u8 = undefined;
+        for (m.layers, 0..) |*l, i| {
+            const name = struct {
+                fn f(b: []u8, layer: usize, rest: []const u8) ![]const u8 {
+                    return std.fmt.bufPrint(b, "model.language_model.layers.{d}.{s}", .{ layer, rest });
+                }
+            }.f;
+            l.* = .{
+                .attention = m.geo.isAttention(i),
+                .in_norm = try m.stockNorm(w, try name(&buf, i, "input_layernorm.weight")),
+                .post_norm = try m.stockNorm(w, try name(&buf, i, "post_attention_layernorm.weight")),
+                .gate = try own.lin(w, try name(&buf, i, "mlp.gate_proj.weight"), bits),
+                .up = try own.lin(w, try name(&buf, i, "mlp.up_proj.weight"), bits),
+                .down = try own.lin(w, try name(&buf, i, "mlp.down_proj.weight"), bits),
+            };
+            if (l.attention) {
+                l.q = try own.lin(w, try name(&buf, i, "self_attn.q_proj.weight"), bits);
+                l.k = try own.lin(w, try name(&buf, i, "self_attn.k_proj.weight"), bits);
+                l.v = try own.lin(w, try name(&buf, i, "self_attn.v_proj.weight"), bits);
+                l.o = try own.lin(w, try name(&buf, i, "self_attn.o_proj.weight"), bits);
+                l.q_norm = try m.stockNorm(w, try name(&buf, i, "self_attn.q_norm.weight"));
+                l.k_norm = try m.stockNorm(w, try name(&buf, i, "self_attn.k_norm.weight"));
+            } else {
+                l.qkv = try own.lin(w, try name(&buf, i, "linear_attn.in_proj_qkv.weight"), bits);
+                l.z = try own.lin(w, try name(&buf, i, "linear_attn.in_proj_z.weight"), bits);
+                l.a = try own.lin(w, try name(&buf, i, "linear_attn.in_proj_a.weight"), bits);
+                l.b = try own.lin(w, try name(&buf, i, "linear_attn.in_proj_b.weight"), bits);
+                l.out = try own.lin(w, try name(&buf, i, "linear_attn.out_proj.weight"), bits);
+                const conv = try qwen35.take(w, try name(&buf, i, "linear_attn.conv1d.weight"));
+                defer _ = mlx.mlx_array_free(conv);
+                l.conv_w = try own.convert(conv, .bfloat16, &.{ 0, 2, 1 });
+                l.a_log = try own.takeAs(w, try name(&buf, i, "linear_attn.A_log"), .float32);
+                l.dt_bias = try own.takeAs(w, try name(&buf, i, "linear_attn.dt_bias"), .bfloat16);
+                l.norm_w = try own.takeAs(w, try name(&buf, i, "linear_attn.norm.weight"), .bfloat16);
+            }
+        }
+    }
+
+    /// The table's rows `ids` as a head (quantization is per row, so rows gather cleanly).
+    fn headRows(m: *Lm, ids: []const u32) !Lin {
+        var g = Graph.init(m.a, m.s);
+        defer g.deinit();
+        const index = try g.fromSlice(u32, ids, &.{@intCast(ids.len)});
+        var l: Lin = .{ .w = try m.own.adopt(g.escape(try g.contiguous(try g.take(m.embed.w, index, 0)))), .bits = m.embed.bits };
+        if (l.bits != 0) {
+            l.scales = try m.own.adopt(g.escape(try g.contiguous(try g.take(m.embed.scales, index, 0))));
+            l.biases = try m.own.adopt(g.escape(try g.contiguous(try g.take(m.embed.biases, index, 0))));
+        }
+        return l;
+    }
+
+    fn loadLoop(m: *Lm, io: std.Io, ar: std.mem.Allocator, dir: []const u8) !void {
+        const loop_dir = try std.fs.path.join(ar, &.{ dir, "loop" });
+        m.ortho_eps = null;
+        // The published layout, prelude 8 / core 8 / coda 8, when the config names none.
+        m.core_start = 8;
+        m.core_end = 16;
+        if (std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(ar, &.{ loop_dir, "config.json" }), ar, .limited(1 << 16))) |text| {
+            const Cfg = struct { injection: ?[]const u8 = null, ortho_eps: f64 = 1e-6, layout: ?[3]u32 = null };
+            const c = std.json.parseFromSliceLeaky(Cfg, ar, text, .{ .ignore_unknown_fields = true }) catch return error.BadLoopConfig;
+            if (c.injection) |inj| if (std.mem.eql(u8, inj, "orthoinj")) {
+                m.ortho_eps = @floatCast(c.ortho_eps);
+            };
+            if (c.layout) |l| {
+                if (l[1] == 0 or @as(usize, l[0]) + l[1] + l[2] != m.layers.len) return error.BadLoopConfig;
+                m.core_start = l[0];
+                m.core_end = l[0] + l[1];
+            }
+        } else |_| {}
+        if (m.core_end > m.layers.len) return error.BadLoopConfig;
+        const width = m.geo.hidden;
+        var w = try resident.loadWeightsFile(m.a, loop_dir, "weights.safetensors");
+        defer w.deinit();
+        var g = Graph.init(m.a, m.s);
+        defer g.deinit();
+        const proj = try qwen35.take(&w, "projection.weight");
+        defer _ = mlx.mlx_array_free(proj);
+        m.projection = try m.own.adopt(g.escape(try g.contiguous(try g.transpose(try g.astype(proj, .bfloat16), &.{ 1, 0 }))));
+        const dt = try qwen35.take(&w, "dt_bias");
+        defer _ = mlx.mlx_array_free(dt);
+        const log_a = try qwen35.take(&w, "log_a");
+        defer _ = mlx.mlx_array_free(log_a);
+        // step = softplus(dt_bias) in f32; scale = bf16(step); decay = bf16(exp(-step * exp(log_a))).
+        const step = try g.call(mlx.mlx_logaddexp, .{ try g.astype(dt, .float32), try g.scalar(0, .float32) });
+        m.loop_scale = try m.own.adopt(g.escape(try g.astype(step, .bfloat16)));
+        m.loop_decay = try m.own.adopt(g.escape(try g.astype(try g.exp(try g.mul(try g.neg(step), try g.exp(try g.astype(log_a, .float32)))), .bfloat16)));
+        // The initial-state table: the pack's, else the reference's seeded draw.
+        if (resident.loadWeightsFile(m.a, loop_dir, "initial_state.safetensors")) |table_w| {
+            var tw = table_w;
+            defer tw.deinit();
+            const t = try qwen35.take(&tw, "initial_state");
+            defer _ = mlx.mlx_array_free(t);
+            m.initial = try m.own.adopt(g.escape(try g.astype(t, .bfloat16)));
+        } else |_| {
+            var key = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_random_key(&key, 42));
+            const k = try g.adopt(key);
+            const draw = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ CONTEXT, width }, 2, mlx.mlx_dtype.bfloat16, 0, 1, k });
+            m.initial = try m.own.adopt(g.escape(try g.div(draw, try g.scalar(@sqrt(@as(f32, @floatFromInt(width))), .bfloat16))));
+        }
+        const sh = ops.shape(m.initial);
+        if (sh.len != 2 or sh[0] < CONTEXT or sh[1] != width) return error.BadLoopWeights;
+    }
+
+    /// The visit list: physical layer index per logical visit.
+    fn visits(m: *const Lm, out: []usize) []usize {
+        var n: usize = 0;
+        for (0..m.core_start) |i| {
+            out[n] = i;
+            n += 1;
+        }
+        for (0..m.depth) |_| for (m.core_start..m.core_end) |i| {
+            out[n] = i;
+            n += 1;
+        };
+        for (m.core_end..m.layers.len) |i| {
+            out[n] = i;
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    pub fn visitCount(m: *const Lm) usize {
+        return m.layers.len + (m.depth - 1) * (m.core_end - m.core_start);
+    }
+
+    // ── decoding ──
+
+    /// One decode's caches: per visit the K/V buffers (attention) or the conv window and the recurrent state (GDN).
+    pub const Session = struct {
+        lm: *const Lm,
+        caches: []Cache,
+        /// Tokens the caches hold.
+        pos: c_int = 0,
+        /// K/V rows allocated.
+        cap: c_int,
+
+        const Cache = struct { k: Array = .{}, v: Array = .{}, conv: Array = .{}, state: Array = .{} };
+
+        pub fn deinit(sess: *Session) void {
+            for (sess.caches) |c| inline for (.{ "k", "v", "conv", "state" }) |f| {
+                if (@field(c, f).ctx != null) _ = mlx.mlx_array_free(@field(c, f));
+            };
+            sess.lm.a.free(sess.caches);
+        }
+
+        fn replace(slot: *Array, x: Array) void {
+            if (slot.ctx != null) _ = mlx.mlx_array_free(slot.*);
+            slot.* = x;
+        }
+    };
+
+    /// A session that can hold `capacity` tokens (at most the context).
+    pub fn session(m: *const Lm, capacity: usize) !Session {
+        if (capacity > CONTEXT) return error.ContextFull;
+        const caches = try m.a.alloc(Session.Cache, m.visitCount());
+        @memset(caches, .{});
+        return .{ .lm = m, .caches = caches, .cap = @intCast(capacity) };
+    }
+
+    /// Feeds `ids` (prefill in chunks, or one decode token) and returns the last row's logits in f32 over the head's
+    /// rows (caller frees).
+    pub fn feed(m: *const Lm, sess: *Session, ids: []const u32, head: Head) ![]f32 {
+        if (ids.len == 0) return error.EmptyInput;
+        if (sess.pos + @as(c_int, @intCast(ids.len)) > sess.cap) return error.ContextFull;
+        var start: usize = 0;
+        while (true) {
+            const end = @min(ids.len, start + PREFILL_CHUNK);
+            const last = end == ids.len;
+            const out = try m.forward(sess, ids[start..end], if (last) head else null);
+            if (last) return out.?;
+            start = end;
+        }
+    }
+
+    fn forward(m: *const Lm, sess: *Session, ids: []const u32, head: ?Head) !?[]f32 {
+        var g = Graph.init(m.a, m.s);
+        defer g.deinit();
+        const n: c_int = @intCast(ids.len);
+        const index = try g.fromSlice(u32, ids, &.{n});
+        var x = try g.expandDims(try m.embed.lookup(&g, index), 0);
+        var order_buf: [64]usize = undefined;
+        const order = m.visits(&order_buf);
+        var write: Array = .{};
+        var core_visit: usize = 0;
+        var evals: std.ArrayList(Array) = .empty;
+        defer evals.deinit(m.a);
+        for (order, 0..) |phys, v| {
+            if (phys == m.core_start) {
+                const r = try m.boundary(&g, x, &write, core_visit == 0, sess.pos);
+                x = r;
+                core_visit += 1;
+            }
+            x = try m.layer(&g, &m.layers[phys], &sess.caches[v], x, sess);
+        }
+        sess.pos += n;
+        for (sess.caches) |c| inline for (.{ "k", "v", "conv", "state" }) |f| {
+            if (@field(c, f).ctx != null) try evals.append(m.a, @field(c, f));
+        };
+        if (head == null) {
+            try ops.evalMany(evals.items);
+            return null;
+        }
+        const final = try g.rmsNorm(try g.sliceAxis(x, 1, n - 1, n), m.final_norm, m.geo.eps);
+        const logits = switch (head.?) {
+            .full => try m.embed.asLinear(&g, final),
+            .music => try m.music_head.apply(&g, final),
+        };
+        const flat = try g.contiguous(try g.astype(try g.reshape(logits, &.{-1}), .float32));
+        try evals.append(m.a, flat);
+        try ops.evalMany(evals.items);
+        const data = mlx.mlx_array_data_float32(flat) orelse return error.NoData;
+        const len: usize = @intCast(ops.shape(flat)[0]);
+        return try m.a.dupe(f32, data[0..len]);
+    }
+
+    /// The reference `Boundary` in front of a core visit.
+    fn boundary(m: *const Lm, g: *Graph, hidden: Array, write: *Array, first: bool, pos: c_int) !Array {
+        const n = ops.shape(hidden)[1];
+        var state = hidden;
+        if (first) {
+            write.* = try g.mul(try g.matmul(hidden, m.projection), m.loop_scale);
+            if (pos + n > ops.shape(m.initial)[0]) return error.ContextFull;
+            state = try g.expandDims(try g.sliceAxis(m.initial, 0, pos, pos + n), 0);
+        }
+        var retained = try g.mul(state, m.loop_decay);
+        if (m.ortho_eps) |eps| {
+            const value = try g.astype(retained, .float32);
+            const anchor = try g.astype(write.*, .float32);
+            const coefficient = try g.div(try g.sum(try g.mul(value, anchor), -1, true), try g.addScalar(try g.sum(try g.mul(anchor, anchor), -1, true), eps));
+            retained = try g.astype(try g.sub(value, try g.mul(coefficient, anchor)), ops.dtype(retained));
+        }
+        return g.add(retained, write.*);
+    }
+
+    fn layer(m: *const Lm, parent: *Graph, l: *const Layer, c: *Session.Cache, x: Array, sess: *Session) !Array {
+        var g = parent.scope();
+        defer g.deinit();
+        const eps = m.geo.eps;
+        const xn = try g.rmsNorm(x, l.in_norm, eps);
+        const r = if (l.attention) try m.attention(&g, l, c, xn, sess) else try m.gdn(&g, l, c, xn);
+        const h = try g.add(x, r);
+        const hn = try g.rmsNorm(h, l.post_norm, eps);
+        const mlp = try l.down.apply(&g, try g.mul(try g.silu(try l.gate.apply(&g, hn)), try l.up.apply(&g, hn)));
+        return parent.keep(try g.add(h, mlp));
+    }
+
+    /// mlx-lm's `Qwen3NextAttention` over the visit's K/V buffers.
+    fn attention(m: *const Lm, g: *Graph, l: *const Layer, c: *Session.Cache, xn: Array, sess: *Session) !Array {
+        const geo = m.geo;
+        const n = ops.shape(xn)[1];
+        const hd = geo.head_dim;
+        const pos = sess.pos;
+        const qg = try g.reshape(try l.q.apply(g, xn), &.{ 1, n, geo.heads, 2 * hd });
+        const q = try g.sliceAxis(qg, 3, 0, hd);
+        const gate = try g.reshape(try g.sliceAxis(qg, 3, hd, 2 * hd), &.{ 1, n, geo.heads * hd });
+        const perm = [_]c_int{ 0, 2, 1, 3 };
+        const k = try g.transpose(try g.rmsNorm(try g.reshape(try l.k.apply(g, xn), &.{ 1, n, geo.kv_heads, hd }), l.k_norm, geo.eps), &perm);
+        const v = try g.transpose(try g.reshape(try l.v.apply(g, xn), &.{ 1, n, geo.kv_heads, hd }), &perm);
+        const qr = try g.rope(try g.transpose(try g.rmsNorm(q, l.q_norm, geo.eps), &perm), geo.rope_dims, geo.rope_base, pos);
+        const kr = try g.rope(k, geo.rope_dims, geo.rope_base, pos);
+        if (c.k.ctx == null) {
+            var zk = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&zk, &[_]c_int{ 1, geo.kv_heads, sess.cap, hd }, 4, .bfloat16, m.s));
+            c.k = zk;
+            var zv = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&zv, &[_]c_int{ 1, geo.kv_heads, sess.cap, hd }, 4, .bfloat16, m.s));
+            c.v = zv;
+        }
+        // Written in place: the session's old handle is released before the evaluation, so MLX can donate the buffer.
+        const lo = [_]c_int{ 0, 0, pos, 0 };
+        const hi = [_]c_int{ 1, geo.kv_heads, pos + n, hd };
+        const k_all = try g.sliceUpdate(c.k, try g.astype(kr, .bfloat16), &lo, &hi);
+        const v_all = try g.sliceUpdate(c.v, try g.astype(v, .bfloat16), &lo, &hi);
+        Session.replace(&c.k, g.escape(k_all));
+        Session.replace(&c.v, g.escape(v_all));
+        const keys = try g.sliceAxis(k_all, 2, 0, pos + n);
+        const values = try g.sliceAxis(v_all, 2, 0, pos + n);
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        const o = try g.sdpa(qr, keys, values, scale, if (n > 1) .causal else .none);
+        const merged = try g.reshape(try g.transpose(o, &perm), &.{ 1, n, geo.heads * hd });
+        return l.o.apply(g, try g.mul(merged, try g.sigmoid(gate)));
+    }
+
+    /// mlx-lm's `qwen3_5.GatedDeltaNet` with its cache.
+    fn gdn(m: *const Lm, g: *Graph, l: *const Layer, c: *Session.Cache, x: Array) !Array {
+        const geo = m.geo;
+        const n = ops.shape(x)[1];
+        const kd = geo.keyDim();
+        const vd = geo.valueDim();
+        const channels = 2 * kd + vd;
+        const keep_rows = geo.conv_k - 1;
+        const qkv = try l.qkv.apply(g, x);
+        const z = try g.reshape(try l.z.apply(g, x), &.{ 1, n, geo.v_heads, geo.dv });
+        const bv = try l.b.apply(g, x);
+        const av = try l.a.apply(g, x);
+        const conv_state = if (c.conv.ctx != null) c.conv else try g.zeros(&.{ 1, keep_rows, channels }, ops.dtype(x));
+        const conv_input = try g.concat(&.{ conv_state, qkv }, 1);
+        const total = ops.shape(conv_input)[1];
+        Session.replace(&c.conv, g.escape(try g.contiguous(try g.sliceAxis(conv_input, 1, total - keep_rows, total))));
+        const conv = try g.silu(try g.conv1d(conv_input, l.conv_w, 1, 0, 1, channels));
+        const q = try g.reshape(try g.sliceAxis(conv, 2, 0, kd), &.{ 1, n, geo.k_heads, geo.dk });
+        const k = try g.reshape(try g.sliceAxis(conv, 2, kd, 2 * kd), &.{ 1, n, geo.k_heads, geo.dk });
+        const v = try g.reshape(try g.sliceAxis(conv, 2, 2 * kd, channels), &.{ 1, n, geo.v_heads, geo.dv });
+        // normalize_qk: q * inv^2 and k * inv after a weightless RMS norm whose eps is the L2 eps scaled by inv^2.
+        const inv: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(geo.dk)));
+        const rms_eps = 1e-6 * inv * inv;
+        const qn = try g.mulScalar(try g.rmsNorm(q, m.ones_dk, rms_eps), inv * inv);
+        const kn = try g.mulScalar(try g.rmsNorm(k, m.ones_dk, rms_eps), inv);
+        const beta = try g.sigmoid(bv);
+        // compute_g: exp(-exp(A_log f32) * softplus(a + dt_bias)), softplus in the activation dtype.
+        const softplus = try g.call(mlx.mlx_logaddexp, .{ try g.add(av, l.dt_bias), try g.scalarLike(av, 0) });
+        const decay = try g.exp(try g.mul(try g.neg(try g.exp(l.a_log)), softplus));
+        const state = if (c.state.ctx != null) c.state else try g.zeros(&.{ 1, geo.v_heads, geo.dv, geo.dk }, .float32);
+        const r = try qwen35.stockGdn(g, qn, kn, v, decay, beta, state);
+        Session.replace(&c.state, g.escape(r[1]));
+        // RMSNormGated: rms_norm(y, w) then precise_swiglu(y, z, x) = bf16(silu(z f32) * x f32).
+        const normed = try g.rmsNorm(r[0], l.norm_w, geo.eps);
+        const gated = try g.astype(try g.mul(try g.silu(try g.astype(z, .float32)), try g.astype(normed, .float32)), ops.dtype(r[0]));
+        return l.out.apply(g, try g.reshape(gated, &.{ 1, n, vd }));
+    }
+};
