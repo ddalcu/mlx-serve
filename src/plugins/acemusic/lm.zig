@@ -211,8 +211,8 @@ pub const Lm = struct {
         var buf: [192]u8 = undefined;
         for (m.layers, 0..) |*l, i| {
             const name = struct {
-                fn f(b: []u8, layer: usize, rest: []const u8) ![]const u8 {
-                    return std.fmt.bufPrint(b, "model.language_model.layers.{d}.{s}", .{ layer, rest });
+                fn f(b: []u8, index: usize, rest: []const u8) ![]const u8 {
+                    return std.fmt.bufPrint(b, "model.language_model.layers.{d}.{s}", .{ index, rest });
                 }
             }.f;
             l.* = .{
@@ -530,3 +530,45 @@ pub const Lm = struct {
         return l.out.apply(g, try g.reshape(gated, &.{ 1, n, vd }));
     }
 };
+
+// ── tests ──
+
+const testing = std.testing;
+const oracle = @import("oracle.zig");
+
+// Env-gated oracle: ACEMUSIC_TEST_MODEL + ACEMUSIC_LM_*, fed by tests/dump_acemusic_fixtures.py.
+
+test "acemusic lm oracle: the tokenizer and the last rows' full logits match the reference, prefill then decode" {
+    const a = testing.allocator;
+    const text = try oracle.bytes(a, .ACEMUSIC_LM_TEXT);
+    defer a.free(text);
+    const want_ids = try oracle.raw(i32, a, .ACEMUSIC_LM_IDS);
+    defer a.free(want_ids);
+    const want = try oracle.raw(f32, a, .ACEMUSIC_LM_LOGITS);
+    defer a.free(want);
+    const dir = try oracle.part(a, "lm");
+    defer a.free(dir);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const m = try Lm.load(io, a, dir, 4, 2, mlx.mlx_default_gpu_stream_new());
+    defer m.deinit();
+
+    const ids = try m.tok.encode(a, text);
+    defer a.free(ids);
+    try testing.expectEqual(want_ids.len, ids.len);
+    for (want_ids, ids) |w, g| try testing.expectEqual(@as(u32, @intCast(w)), g);
+
+    // Row 0 ends the prefill; each later row is one decode step.
+    const rows = want.len / m.vocab;
+    try testing.expect(rows >= 2 and rows * m.vocab == want.len and rows < ids.len);
+    var sess = try m.session(ids.len);
+    defer sess.deinit();
+    const split = ids.len - rows + 1;
+    for (0..rows) |r| {
+        const got = try m.feed(&sess, if (r == 0) ids[0..split] else ids[split + r - 1 ..][0..1], .full);
+        defer a.free(got);
+        const ref = want[r * m.vocab ..][0..m.vocab];
+        var label: [32]u8 = undefined;
+        try oracle.expectClose(got, ref, 0.998, try std.fmt.bufPrint(&label, "lm row {d}", .{r}));
+        try testing.expectEqual(oracle.argmax(ref), oracle.argmax(got));
+    }
+}

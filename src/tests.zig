@@ -377,6 +377,7 @@ test {
     _ = @import("plugins/acemusic/output.zig");
     _ = @import("plugins/acemusic/decoder.zig");
     _ = @import("plugins/acemusic/dit.zig");
+    _ = @import("plugins/acemusic/lm.zig");
     _ = @import("plugins/acemusic/qwen35.zig");
     _ = @import("plugins/music3/music3.zig");
     _ = @import("plugins/stable_audio3/stable_audio.zig");

@@ -254,7 +254,6 @@ pub const Owner = struct {
         }
         return l;
     }
-
 };
 
 /// An embedding table, 4/8-bit affine like MLX's `QuantizedEmbedding` (only the looked-up rows are unpacked) or bf16.

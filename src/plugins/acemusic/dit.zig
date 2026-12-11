@@ -432,3 +432,30 @@ test "acemusic dit: AB weights integrate polynomials exactly" {
     try testing.expectApproxEqAbs(@as(f64, -16.0 / 12.0), w3[1], 1e-12);
     try testing.expectApproxEqAbs(@as(f64, 5.0 / 12.0), w3[2], 1e-12);
 }
+
+const oracle = @import("oracle.zig");
+
+// Env-gated oracle: ACEMUSIC_TEST_MODEL + ACEMUSIC_DIT_*, fed by tests/dump_acemusic_fixtures.py.
+
+test "acemusic dit oracle: four AB3 steps over seeded codes match the reference latents" {
+    const a = testing.allocator;
+    const caption = try oracle.bytes(a, .ACEMUSIC_DIT_CAPTION);
+    defer a.free(caption);
+    const lyrics = try oracle.bytes(a, .ACEMUSIC_DIT_LYRICS);
+    defer a.free(lyrics);
+    const raw_codes = try oracle.raw(i32, a, .ACEMUSIC_DIT_CODES);
+    defer a.free(raw_codes);
+    const want = try oracle.raw(f32, a, .ACEMUSIC_DIT_LATENTS);
+    defer a.free(want);
+    const codes = try a.alloc(u32, raw_codes.len);
+    defer a.free(codes);
+    for (codes, raw_codes) |*c, r| c.* = @intCast(r);
+    const dir = try oracle.part(a, "dit");
+    defer a.free(dir);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const d = try Dit.load(io, a, dir, 4, mlx.mlx_default_gpu_stream_new());
+    defer d.deinit();
+    const got = try d.generate(a, codes, caption, lyrics, 7, 4, .{});
+    defer a.free(got);
+    try oracle.expectClose(got, want, 0.995, "dit latents");
+}

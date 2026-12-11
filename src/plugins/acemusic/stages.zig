@@ -371,7 +371,7 @@ pub const Condition = struct { caption: []u8, lyrics: []u8 };
 
 /// `format_condition`: the caption prompt with the metas and the lyric prompt with the language (caller frees both).
 pub fn formatCondition(a: std.mem.Allocator, caption: []const u8, lyrics: []const u8, plan: Plan, seconds: f64, language: []const u8) !Condition {
-    var ts = metaText(plan.timesignature);
+    const ts = metaText(plan.timesignature);
     if (!std.mem.eql(u8, ts, "N/A")) {
         // .replace("time signature", "").strip()
         if (std.mem.indexOf(u8, ts, "time signature")) |_| {
@@ -716,6 +716,7 @@ pub fn compose(m: *const lm_mod.Lm, a: std.mem.Allocator, req: Request, tick: Ti
 // ── tests ──
 
 const testing = std.testing;
+const oracle = @import("oracle.zig");
 
 test "acemusic stages: the prompt is the reference's, bytes for bytes" {
     const a = testing.allocator;
@@ -790,4 +791,30 @@ test "acemusic stages: truncation keeps exactly k with lowest-id ties, then the 
     var logits = [_]f32{ 0, 5, -std.math.inf(f32), 4 };
     const t = draw(&logits, &.{}, .{ .temperature = 1, .top_k = 2, .top_p = 1, .penalty = 1, .window = 0 }, prng.random(), &scratch);
     try testing.expect(t == 1 or t == 3);
+}
+
+// Env-gated oracle: ACEMUSIC_LM_CHAT + ACEMUSIC_DIT_CAPTION/LYRICS, fed by tests/dump_acemusic_fixtures.py.
+
+test "acemusic stages oracle: the chat prompt and the DiT conditions are the reference's bytes" {
+    const a = testing.allocator;
+    const want_chat = try oracle.bytes(a, .ACEMUSIC_LM_CHAT);
+    defer a.free(want_chat);
+    const want_caption = try oracle.bytes(a, .ACEMUSIC_DIT_CAPTION);
+    defer a.free(want_caption);
+    const want_lyrics = try oracle.bytes(a, .ACEMUSIC_DIT_LYRICS);
+    defer a.free(want_lyrics);
+    // The dump script's request.
+    const caption = "lofi piano with soft drums";
+    const lyrics = "[Instrumental]";
+    const user = try userPrompt(a, caption, lyrics);
+    defer a.free(user);
+    const chat = try chatPrompt(a, user);
+    defer a.free(chat);
+    try testing.expectEqualStrings(want_chat, chat);
+    const plan: Plan = .{ .bpm = "80", .timesignature = "4", .keyscale = "C major" };
+    const c = try formatCondition(a, caption, lyrics, plan, 5.0, ditLanguage(null, lyrics, "en"));
+    defer a.free(c.caption);
+    defer a.free(c.lyrics);
+    try testing.expectEqualStrings(want_caption, c.caption);
+    try testing.expectEqualStrings(want_lyrics, c.lyrics);
 }

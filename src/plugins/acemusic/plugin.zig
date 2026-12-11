@@ -275,9 +275,9 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     try dec.rand("bottleneck_block.shortcut.bias", .{}, &.{64 * w}, .F32, 0.05);
     try upBlock(&dec, "pre_split_block", 8, 8 * w, 16 * w, .{ 3, 3 });
     const streams = [_]struct { bins: u64, in: u64, out: u64, k: [2]u64 }{
-        .{ .bins = 8, .in = 8, .out = 8, .k = .{ 4, 4 } },  .{ .bins = 16, .in = 8, .out = 4, .k = .{ 4, 4 } },
-        .{ .bins = 32, .in = 4, .out = 4, .k = .{ 3, 4 } }, .{ .bins = 64, .in = 4, .out = 4, .k = .{ 3, 4 } },
-        .{ .bins = 128, .in = 4, .out = 2, .k = .{ 3, 8 } }, .{ .bins = 512, .in = 2, .out = 2, .k = .{ 3, 4 } },
+        .{ .bins = 8, .in = 8, .out = 8, .k = .{ 4, 4 } },    .{ .bins = 16, .in = 8, .out = 4, .k = .{ 4, 4 } },
+        .{ .bins = 32, .in = 4, .out = 4, .k = .{ 3, 4 } },   .{ .bins = 64, .in = 4, .out = 4, .k = .{ 3, 4 } },
+        .{ .bins = 128, .in = 4, .out = 2, .k = .{ 3, 8 } },  .{ .bins = 512, .in = 2, .out = 2, .k = .{ 3, 4 } },
         .{ .bins = 1024, .in = 2, .out = 1, .k = .{ 3, 4 } },
     };
     inline for (streams, 0..) |st, i| try upBlock(&dec, std.fmt.comptimePrint("decoder_stream.{d}", .{i}), st.bins, st.in * w, st.out * w, st.k);

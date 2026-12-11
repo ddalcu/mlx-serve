@@ -419,6 +419,19 @@ pub const vars = struct {
     pub const VQMM_UBENCH: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "sdk/blocks/linear", .since = "26.7.7", .doc = "verifyQmm µbench: kernel vs stock per 27B shape" };
 
     // ── test inputs ──
+    pub const ACEMUSIC_DEC_AUDIO: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: FP16 decode of three chunks matches reference" };
+    pub const ACEMUSIC_DEC_AUDIO32: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: FP32 decode of one chunk matches reference" };
+    pub const ACEMUSIC_DEC_LAT: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: FP16 decode of three chunks matches reference" };
+    pub const ACEMUSIC_DEC_LAT32: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: FP32 decode of one chunk matches reference" };
+    pub const ACEMUSIC_DIT_CAPTION: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: 4 AB3 steps match reference latents" };
+    pub const ACEMUSIC_DIT_CODES: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: 4 AB3 steps match reference latents" };
+    pub const ACEMUSIC_DIT_LATENTS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: 4 AB3 steps match reference latents" };
+    pub const ACEMUSIC_DIT_LYRICS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: 4 AB3 steps match reference latents" };
+    pub const ACEMUSIC_LM_CHAT: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: chat prompt matches reference bytes" };
+    pub const ACEMUSIC_LM_IDS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: tokenizer and last-row logits match reference" };
+    pub const ACEMUSIC_LM_LOGITS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: tokenizer and last-row logits match reference" };
+    pub const ACEMUSIC_LM_TEXT: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: tokenizer and last-row logits match reference" };
+    pub const ACEMUSIC_TEST_MODEL: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the tests skip", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "ACE-Music-V1-Flash pack for the live engine tests" };
     pub const ACESTEP_COND: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acestep", .since = "26.7.2", .doc = "acestep oracle: condition encoder matches reference" };
     pub const ACESTEP_COVER_COND: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acestep", .since = "26.8.10", .doc = "acestep oracle: cover DiT velocity matches reference" };
     pub const ACESTEP_COVER_E2E_LATENTS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acestep", .since = "26.8.10", .doc = "acestep oracle: cover e2e denoise matches reference" };

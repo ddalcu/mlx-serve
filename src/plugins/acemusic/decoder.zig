@@ -396,6 +396,7 @@ pub fn overlapAdd(frames_data: []const f32, frames: usize, window: *const [FFT_S
 // ── tests ──
 
 const testing = std.testing;
+const oracle = @import("oracle.zig");
 
 test "acemusic decoder: the config is checked against the geometry the port is written for" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -453,68 +454,34 @@ test "acemusic decoder: overlap-add of windowed frames gives the signal back, ce
 
 // Env-gated oracles: ACEMUSIC_TEST_MODEL + ACEMUSIC_DEC_*, fed by tests/dump_acemusic_fixtures.py.
 
-fn envPath(name: [*:0]const u8) ![]const u8 {
-    return std.mem.span(std.c.getenv(name) orelse return error.SkipZigTest);
-}
-
-fn readRaw(comptime T: type, a: std.mem.Allocator, name: [*:0]const u8) ![]T {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, try envPath(name), a, .limited(1 << 31));
-    defer a.free(bytes);
-    const out = try a.alloc(T, bytes.len / @sizeOf(T));
-    @memcpy(std.mem.sliceAsBytes(out), bytes[0 .. out.len * @sizeOf(T)]);
-    return out;
-}
-
-/// Cosine and scale against the reference samples.
-fn expectAudio(got: []const f32, want: []const f32, min_cos: f64, label: []const u8) !void {
-    try testing.expectEqual(want.len, got.len);
-    var dot: f64 = 0;
-    var na: f64 = 0;
-    var nb: f64 = 0;
-    var max_err: f64 = 0;
-    for (want, got) |r, p| {
-        try testing.expect(std.math.isFinite(p));
-        dot += @as(f64, r) * p;
-        na += @as(f64, p) * p;
-        nb += @as(f64, r) * r;
-        max_err = @max(max_err, @abs(@as(f64, r) - p));
-    }
-    const cos = dot / (@sqrt(na) * @sqrt(nb));
-    std.debug.print("[acemusic-test] {s}: cos {d:.7} rms_ratio {d:.5} max_err {e:.3}\n", .{ label, cos, @sqrt(na / nb), max_err });
-    try testing.expect(cos >= min_cos);
-    try testing.expectApproxEqRel(@as(f64, 1), @sqrt(na / nb), 0.005);
-}
-
 fn oracleDecoder(dtype: Dtype) !Decoder {
-    const model = try envPath("ACEMUSIC_TEST_MODEL");
-    const dir = try std.fs.path.join(testing.allocator, &.{ model, "decoder" });
+    const dir = try oracle.part(testing.allocator, "decoder");
     defer testing.allocator.free(dir);
     return Decoder.load(testing.allocator, dir, dtype, mlx.mlx_default_gpu_stream_new());
 }
 
 test "acemusic decoder oracle: one FP32 chunk matches the reference's op order" {
     const a = testing.allocator;
-    const lat = try readRaw(f32, a, "ACEMUSIC_DEC_LAT32");
+    const lat = try oracle.raw(f32, a, .ACEMUSIC_DEC_LAT32);
     defer a.free(lat);
-    const want = try readRaw(f32, a, "ACEMUSIC_DEC_AUDIO32");
+    const want = try oracle.raw(f32, a, .ACEMUSIC_DEC_AUDIO32);
     defer a.free(want);
     var d = try oracleDecoder(.float32);
     defer d.deinit();
     const got = try d.decode(a, lat);
     defer a.free(got);
-    try expectAudio(got, want, 0.99999, "fp32 chunk");
+    try oracle.expectClose(got, want, 0.99999, "fp32 chunk");
 }
 
 test "acemusic decoder oracle: three FP16 chunks, the last end-aligned, match the reference decode" {
     const a = testing.allocator;
-    const lat = try readRaw(f32, a, "ACEMUSIC_DEC_LAT");
+    const lat = try oracle.raw(f32, a, .ACEMUSIC_DEC_LAT);
     defer a.free(lat);
-    const want = try readRaw(f32, a, "ACEMUSIC_DEC_AUDIO");
+    const want = try oracle.raw(f32, a, .ACEMUSIC_DEC_AUDIO);
     defer a.free(want);
     var d = try oracleDecoder(.float16);
     defer d.deinit();
     const got = try d.decode(a, lat);
     defer a.free(got);
-    try expectAudio(got, want, 0.9995, "fp16 chunks");
+    try oracle.expectClose(got, want, 0.9995, "fp16 chunks");
 }

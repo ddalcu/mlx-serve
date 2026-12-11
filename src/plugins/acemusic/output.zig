@@ -40,7 +40,7 @@ pub fn trackGain(a: std.mem.Allocator, audio: []const f32) !f64 {
     var energies: std.ArrayList(f64) = .empty;
     defer energies.deinit(a);
     // sosfilt state: per section, two delay values per channel (direct form II transposed).
-    var z = [_][2][2]f64{.{ .{ 0, 0 }, .{ 0, 0 } }} ** 2;
+    var z: [2][2][2]f64 = @splat(@splat(@splat(0)));
     const short = frames < 4 * HOP;
     var power: std.ArrayList(f64) = .empty;
     defer power.deinit(a);
