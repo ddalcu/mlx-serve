@@ -331,8 +331,9 @@ pub const Decoder = struct {
 };
 
 /// A stride-1 2-D convolution that never takes MLX's Winograd path: the reference decodes with
-/// `MLX_CONV_WINOGRAD=0` (direct convolutions), and Winograd moves the FP32 decode off it. The flag is process-wide, so here the kernel is stored reversed in both spatial axes (`flipSpatial`) and the
-/// convolution flips it back, a form the Winograd path does not take.
+/// `MLX_CONV_WINOGRAD=0` (direct convolutions), and Winograd moves the FP32 decode off it. The flag is
+/// process-wide, so here the kernel is stored reversed in both spatial axes (`flipSpatial`) and the convolution
+/// flips it back, a form the Winograd path does not take.
 fn directConv(g: *Graph, x: Array, flipped: Array, pad: c_int) !Array {
     const one = [2]c_int{ 1, 1 };
     const p = [2]c_int{ pad, pad };
