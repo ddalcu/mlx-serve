@@ -332,13 +332,16 @@ pub fn applyPenalties(res: *mlx.mlx_array, logits: mlx.mlx_array, generated_ids:
 }
 
 /// The per-id tables `applyPenalties` reads, kept across one request's draws on the host and the device: a draw
-/// scatters only the ids committed since the last one. Valid while the ids only grow (a shorter history rebuilds).
+/// scatters only the ids committed since the last one. Valid while the ids only grow; a shorter history, or one
+/// whose last counted id was rewritten, rebuilds.
 pub const PenaltyCounts = struct {
     /// Occurrences per id.
     counts: []f32 = &.{},
     /// What a presence/frequency penalty takes off each id; 0 for an unseen one.
     subtract: []f32 = &.{},
     counted: usize = 0,
+    /// `ids[counted - 1]` as last counted (meaningful while `counted > 0`).
+    last_id: u32 = 0,
     dev_counts: mlx.mlx_array = .{ .ctx = null },
     dev_subtract: mlx.mlx_array = .{ .ctx = null },
 
@@ -356,7 +359,7 @@ pub const PenaltyCounts = struct {
         // A failed draw leaves the host and device tables apart: the next one rebuilds both.
         errdefer self.deinit();
         const shape = [_]c_int{ 1, @intCast(vocab_size) };
-        if (self.counts.len != vocab_size or ids.len < self.counted) {
+        if (self.counts.len != vocab_size or ids.len < self.counted or (self.counted > 0 and ids[self.counted - 1] != self.last_id)) {
             self.deinit();
             self.counts = try a.alloc(f32, vocab_size);
             @memset(self.counts, 0);
@@ -369,6 +372,7 @@ pub const PenaltyCounts = struct {
         }
         const fresh = ids[self.counted..];
         self.counted = ids.len;
+        if (ids.len > 0) self.last_id = ids[ids.len - 1];
         if (fresh.len == 0) return;
         const idx = try a.alloc(i32, fresh.len);
         defer a.free(idx);
@@ -500,6 +504,33 @@ test "PenaltyCounts: a request's tables match the fresh penalty at every draw, r
             try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..8], mlx.mlx_array_data_float32(got).?[0..8]);
             try testing.expectEqual(n, pc.counted);
         }
+    }
+}
+
+test "PenaltyCounts: a rewritten last id rebuilds instead of penalizing the old one" {
+    // Bar: bit-identical logits to `applyPenalties` over the rewritten history.
+    const s = mlx.gpuStream();
+    var data = [_]f32{ 2, -1, 0.5, 3, -2, 1, 0, 4 };
+    const logits = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 8 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const sp: SamplingParams = .{ .presence_penalty = 1.5, .frequency_penalty = 0.25, .repeat_penalty = 1.3 };
+    var pc: PenaltyCounts = .{};
+    defer pc.deinit();
+    var got0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(got0);
+    try applyPenaltiesCounted(&got0, logits, &.{ 3, 1, 3 }, sp, &pc, s);
+    // Same length, last id rewritten: the counted tables still hold the old id.
+    // Growing past the rewrite keeps the rebuilt tables right.
+    for ([_][]const u32{ &.{ 3, 1, 7 }, &.{ 3, 1, 7, 7, 1 } }) |hist| {
+        var want = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(want);
+        var got = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(got);
+        try applyPenalties(&want, logits, hist, sp, s);
+        try applyPenaltiesCounted(&got, logits, hist, sp, &pc, s);
+        try mlx.check(mlx.mlx_array_eval(want));
+        try mlx.check(mlx.mlx_array_eval(got));
+        try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..8], mlx.mlx_array_data_float32(got).?[0..8]);
     }
 }
 

@@ -130,7 +130,7 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
         \\    .name = .mlx_serve_kit,
         \\    .version = "{s}",
         \\    .fingerprint = 0xf5cd6b8abae7f101,
-        \\    .minimum_zig_version = "0.17.0",
+        \\    .minimum_zig_version = "0.17.1",
         \\    .paths = .{{ "build.zig", "build.zig.zon", "mlx.version", "src", "lib", "include", "examples", "scripts", "LICENSE", "LICENSE-APACHE-2.0", "NOTICE" }},
         \\}}
         \\

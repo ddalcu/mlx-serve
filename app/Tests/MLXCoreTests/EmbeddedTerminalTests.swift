@@ -12,6 +12,16 @@ final class EmbeddedTerminalTests: XCTestCase {
         XCTAssertEqual(handle.scrollbackLines, 20_000)
     }
 
+    func testTheOSC52ClipboardGateIsOffUnlessTheUserTurnedItOn() {
+        let suite = "EmbeddedTerminalTests.clipboard"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        XCTAssertFalse(EmbeddedTerminalView.Handle.clipboardAllowed(defaults), "output alone — a sandbox guest's included — must not replace the host clipboard")
+        defaults.set(true, forKey: InterfacePrefKey.terminalClipboard)
+        XCTAssertTrue(EmbeddedTerminalView.Handle.clipboardAllowed(defaults))
+        defaults.removePersistentDomain(forName: suite)
+    }
+
     func testExitCodeIsDecodedFromTheRawWaitStatus() {
         XCTAssertEqual(EmbeddedTerminalView.exitCode(waitStatus: 256), 1)
         XCTAssertEqual(EmbeddedTerminalView.exitCode(waitStatus: 0), 0)

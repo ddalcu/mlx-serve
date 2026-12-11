@@ -89,6 +89,8 @@ pub const Generator = struct {
     eos_token_ids: []const u32,
     generated_ids: std.ArrayList(u32),
     /// The penalty tables over `generated_ids`, built on the first penalized draw.
+    /// Append-only between draws: a truncation rebuilds them, and rewriting the last counted id is caught
+    /// by the tables' own last-id check — rewriting any earlier id in place would not be.
     penalty_counts: PenaltyCounts = .{},
     /// Degenerate-tail detection must not reconsider a reasoning loop after
     /// its boundary has activated the final-answer grammar. The scheduler
@@ -1149,6 +1151,7 @@ test "Generator: syncThinkingTemperature switches temperature on think close and
         .in_think = true,
     };
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.sampling = .{ .temperature = 0.9, .thinking_temperature = 0.9, .think_bound = &tb };
     gen.answer_temperature = 0.6;
     gen.generated_ids = .empty;

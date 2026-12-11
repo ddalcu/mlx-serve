@@ -739,6 +739,7 @@ test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending
 
     const eos = [_]u32{2};
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.ctx = xfm.defaultCtx();
     gen.done = false;

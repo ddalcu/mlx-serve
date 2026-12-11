@@ -400,6 +400,7 @@ test "mtpDraftGreedyAt: the greedy tail samples depth 0 only; a greedy request d
 
 test "greedy tail: an argmax draft consumes no draw index (mtpSamplingDraw)" {
     var g: Generator = undefined;
+    g.penalty_counts = .{};
     g.sampling = .{ .temperature = 1.0, .seed = 3, .draw = 5 };
     const greedy = g.mtpSamplingDraw(.{ .temperature = 0.0, .seed = 3 });
     try testing.expectEqual(@as(u64, 0), greedy.draw);

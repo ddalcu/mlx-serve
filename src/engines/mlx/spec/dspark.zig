@@ -1268,6 +1268,7 @@ test "dsv4: nextPld on a chokepoint-disabled generator stays serial (DSV4_MINI)"
 
 test "nextDraw: each stochastic DSpark round takes a fresh draw of the request's seed" {
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.sampling = .{ .temperature = 0.6, .seed = 7, .draw = 5 };
     const a = gen.nextDraw();
     const b = gen.nextDraw();
@@ -1449,6 +1450,7 @@ test "dspark typical accept (GPU): the floor decides with no uniform, and every 
     var xfm: Transformer = undefined;
     xfm.s = mlx.gpuStream();
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.prng = std.Random.DefaultPrng.init(7);
     gen.dspark_typical_rounds = 0;
@@ -1532,6 +1534,7 @@ test "dsparkPolicy: DSpark measures the plain step, a DFlash policy keeps the pr
 
 test "sizedCopyLen: failing copies trim to zero even with pin_rows set; DSV41_COPY_SIZE=0 verifies longest" {
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.dspark_pol = dsparkPolicy(dflash_policy.PlainCost.seeded, std.math.maxInt(u32));
     for (0..40) |_| gen.dspark_pol.?.copy.observe(20, 8, 0);
     {
@@ -1550,9 +1553,11 @@ test "samplePlainMs: concurrent requests share model plain-step learning without
     var xfm: Transformer = undefined;
     xfm.dspark_plain = dflash_policy.PlainCost.seeded;
     var a: Generator = undefined;
+    a.penalty_counts = .{};
     a.xfm = &xfm;
     a.dspark_pol = dsparkPolicy(xfm.dspark_plain, 0);
     var b: Generator = undefined;
+    b.penalty_counts = .{};
     b.xfm = &xfm;
     b.dspark_pol = dsparkPolicy(xfm.dspark_plain, 0);
 
@@ -1638,6 +1643,7 @@ test "dsparkStep forwards stop ids to module dsparkRound and dsparkStochasticRou
     var xfm: Transformer = undefined;
     xfm.s = s;
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.eos_token_ids = &eos;
     gen.dspark_typical = null;
@@ -1716,6 +1722,7 @@ test "dspark plain-to-draft drain on pending EOS records forwarded_stop_len=1" {
     const logits_shape = [_]c_int{ 1, 1, 4 };
     var logits_buf = [_]f32{ 0, 0, 1, 0 };
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.ctx = xfm.defaultCtx();
     gen.done = false;

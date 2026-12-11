@@ -59,6 +59,10 @@ struct EmbeddedTerminalView: NSViewRepresentable {
             let (screen, view) = (screen, terminalView)
             screen.reply = { [weak pty] in pty?.send($0) }
             screen.onClipboard = { text in
+                // Read per write, so the setting applies to live sessions. Default off:
+                // anything printed in the pane — a sandbox guest's output included —
+                // would otherwise silently replace the host clipboard.
+                guard Self.clipboardAllowed() else { return }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             }
@@ -73,6 +77,12 @@ struct EmbeddedTerminalView: NSViewRepresentable {
                 view.dirty()
             }
             pty.onExit = { status in onExit(EmbeddedTerminalView.exitCode(waitStatus: status)) }
+        }
+
+        /// Whether a program's OSC 52 may set the host clipboard (Settings ▸
+        /// Interface ▸ Terminal Clipboard). Unset reads off.
+        static func clipboardAllowed(_ defaults: UserDefaults = .standard) -> Bool {
+            defaults.bool(forKey: InterfacePrefKey.terminalClipboard)
         }
 
         /// SIGTERM to the spawned process, which drops the PTY and fires onExit.

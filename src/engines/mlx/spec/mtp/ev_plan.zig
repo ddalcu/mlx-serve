@@ -455,6 +455,7 @@ pub fn mtpChainLogConf(confs: []const f32) f32 {
 
 pub fn mtpEvTestGenerator() Generator {
     var g: Generator = undefined;
+    g.penalty_counts = .{};
     g.mtp_depth = Generator.MTP_ADAPTIVE_DEFAULT_CAP;
     g.mtp_depth_current = 1;
     g.mtp_window_drafted = @splat(0);

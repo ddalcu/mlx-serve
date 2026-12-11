@@ -569,6 +569,7 @@ test "a prompt-lookup draft is kept only as often as sampling would keep it unde
     const drafts = [_]mlx.mlx_array{draft};
 
     var g: Generator = undefined;
+    g.penalty_counts = .{};
     g.mtp_accept_graph = Generator.mtpBatchedTypicalGraph;
     g.mtp_accept_prefix = mtp_acceptance.typicalPrefix;
     g.mtp_accept_param = .{ .value = 0.2 };

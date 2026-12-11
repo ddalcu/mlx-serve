@@ -320,6 +320,7 @@ test "Generator.sampleLazy: scripted think block samples first answer token at a
     var xfm: transformer_mod.Transformer = undefined;
     xfm.s = s;
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.sampling = .{ .temperature = 2.0, .thinking_temperature = 2.0, .think_bound = &tb, .seed = 41 };
     gen.answer_temperature = 0.0;

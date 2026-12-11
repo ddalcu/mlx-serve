@@ -68,6 +68,16 @@ final class TerminalScreenTests: XCTestCase {
         XCTAssertEqual(replies, ["\u{1b}[1;3R", "\u{1b}[?1;2c"])
     }
 
+    func testACSIParameterFloodIsCappedAndTheParserStillResynchronizes() {
+        let t = TerminalScreen(cols: 20, rows: 5)
+        t.feed(Array(("\u{1b}[" + String(repeating: "0;", count: 100) + "31mx").utf8))
+        let row = t.absLine(t.abs(0))
+        XCTAssertEqual(row[0].fg, TerminalCell.defFG, "the 31 past the parameter cap is dropped, not kept")
+        XCTAssertEqual(row[0].ch, UInt32(UInt8(ascii: "x")), "the final byte still ends the sequence")
+        let u = screen("\u{1b}[32mz")
+        XCTAssertEqual(u.absLine(u.abs(0))[0].fg, TerminalCell.indexed | 2, "a fresh sequence after the flood applies normally")
+    }
+
     func testOSC52SetsTheClipboard() {
         let t = TerminalScreen(cols: 20, rows: 5)
         var got: String?

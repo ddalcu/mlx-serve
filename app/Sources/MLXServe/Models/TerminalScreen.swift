@@ -153,14 +153,23 @@ final class TerminalScreen {
         }
     }
 
+    /// CSI parameters kept per sequence: past this the rest are consumed but dropped, so a `;` flood
+    /// cannot grow `params`/`subs` without bound. No real sequence carries anywhere near this many.
+    private static let maxCSIParams = 32
+
+    private func appendParam(_ v: Int) {
+        guard params.count < Self.maxCSIParams else { return }
+        params.append(v); subs.append(subLast)
+    }
+
     private func csi(_ b: UInt8) {
         switch b {
         case 0x30...0x39: num = min(max(num, 0) * 10 + Int(b - 0x30), 99999)
-        case 0x3B: params.append(num); subs.append(subLast); subLast = false; num = -1
-        case 0x3A: params.append(max(num, 0)); subs.append(subLast); subLast = true; num = -1  // ':' opens a sub-parameter
+        case 0x3B: appendParam(num); subLast = false; num = -1
+        case 0x3A: appendParam(max(num, 0)); subLast = true; num = -1  // ':' opens a sub-parameter
         case 0x3C...0x3F: priv = b
         case 0x20...0x2F: inter = b
-        case 0x40...0x7E: params.append(num); subs.append(subLast); state = .ground; dispatch(Unicode.Scalar(b))
+        case 0x40...0x7E: appendParam(num); state = .ground; dispatch(Unicode.Scalar(b))
         case 0x1B: state = .esc
         default: break
         }

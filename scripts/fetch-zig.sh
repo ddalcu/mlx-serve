@@ -52,7 +52,27 @@ echo "[fetch-zig] downloading $URL"
 curl -fSL --retry 3 -o "$TMP/$ASSET" "$URL"
 
 echo "[fetch-zig] extracting"
-if [ "$EXT" = zip ]; then unzip -q "$TMP/$ASSET" -d "$TMP"; else tar xf "$TMP/$ASSET" -C "$TMP"; fi
+if [ "$EXT" = zip ]; then
+  # Windows runners ship no `unzip`, and Git Bash's GNU tar cannot read a zip; the bsdtar in
+  # System32 can. Fall through each extractor until one succeeds, so a bare Windows box works too.
+  WIN_TAR=""
+  if [ -n "${WINDIR:-}" ] && [ -x "$WINDIR/System32/tar.exe" ]; then WIN_TAR="$WINDIR/System32/tar.exe"; fi
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$TMP/$ASSET" -d "$TMP"
+  elif [ -n "$WIN_TAR" ] && "$WIN_TAR" -xf "$TMP/$ASSET" -C "$TMP"; then
+    :
+  elif tar -xf "$TMP/$ASSET" -C "$TMP" 2>/dev/null; then
+    :
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -m zipfile -e "$TMP/$ASSET" "$TMP"
+  elif command -v python >/dev/null 2>&1; then
+    python -m zipfile -e "$TMP/$ASSET" "$TMP"
+  else
+    echo "[fetch-zig] ERROR: no unzip, bsdtar or python to extract $ASSET" >&2; exit 1
+  fi
+else
+  tar xf "$TMP/$ASSET" -C "$TMP"
+fi
 
 EXTRACTED="$TMP/zig-${ARCH}-${OS}-${ZIG_VERSION}"
 if [ ! -x "$EXTRACTED/$EXE" ]; then

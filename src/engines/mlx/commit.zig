@@ -553,6 +553,7 @@ test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpa
         defer hc.deinit();
         fake.state_len = 7; // prompt(4) + reply(2) + EOS(1)
         var gen: Generator = undefined;
+        gen.penalty_counts = .{};
         gen.generated_ids = .empty;
         defer gen.generated_ids.deinit(testing.allocator);
         try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11 });
@@ -576,6 +577,7 @@ test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpa
         defer hc.deinit();
         fake.state_len = 6; // prompt(4) + reply(2)
         var gen: Generator = undefined;
+        gen.penalty_counts = .{};
         gen.generated_ids = .empty;
         defer gen.generated_ids.deinit(testing.allocator);
         try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11 });
@@ -598,6 +600,7 @@ test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpa
         defer hc.deinit();
         fake.state_len = 8; // prompt(4) + reply(2) + EOS(1) + lookahead(1)
         var gen: Generator = undefined;
+        gen.penalty_counts = .{};
         gen.generated_ids = .empty;
         defer gen.generated_ids.deinit(testing.allocator);
         try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11 });
