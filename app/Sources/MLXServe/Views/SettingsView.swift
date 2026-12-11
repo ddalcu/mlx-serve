@@ -3928,6 +3928,20 @@ private struct UpdatesSectionContent: View {
         }
 
         SettingsRow(
+            title: "Include pre-releases",
+            explainer: "Also offer test builds published before a release. They get new models first and can have bugs."
+        ) {
+            Toggle("", isOn: Binding(
+                get: { updates.includePrereleases },
+                set: {
+                    updates.includePrereleases = $0
+                    if updates.autoCheckEnabled { Task { await updates.check() } }
+                }))
+                .toggleStyle(.switch)
+                .labelsHidden().font(.app(.body))
+        }
+
+        SettingsRow(
             title: L10n.format("Installed version — v%@", updates.currentVersion),
             explainer: statusText
         ) {

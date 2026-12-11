@@ -402,6 +402,8 @@
 "Check Hacker News and write me the top AI stories" = "查看 Hacker News，把最热门的 AI 新闻写给我";
 "Check Now" = "立即检查";
 "Check for updates automatically" = "自动检查更新";
+"Include pre-releases" = "包括预发布版本";
+"Also offer test builds published before a release. They get new models first and can have bugs." = "同时提供正式发布前的测试版本。它们会先支持新模型，但可能有缺陷。";
 "Checking…" = "正在检查…";
 "Chef" = "厨师";
 "Chinese" = "中文";
