@@ -183,7 +183,7 @@
     </form>
     {#if error}<p class="glp-error" role="alert">{error}</p>{/if}
     <p class="glp-help">
-      {t("GLP direction steering changes the model’s behaviour at inference; the weights are untouched.")}
+      {t("GLP steers at inference without touching the weights.")}
       <a href="https://weightle.ss" target="_blank" rel="noopener noreferrer">{t("More information about GLP direction steering on weightle.ss")}</a>
     </p>
   </div>

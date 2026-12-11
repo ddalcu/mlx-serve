@@ -87,7 +87,7 @@ struct GlpControl: View {
             alphaRow
             Divider()
             addRow
-            Text("GLP direction steering changes the model's behaviour at inference; the weights are untouched. [More information about GLP direction steering on weightle.ss](https://weightle.ss)")
+            Text("GLP steers at inference without touching the weights. [More information about GLP direction steering on weightle.ss](https://weightle.ss)")
                 .font(.app(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

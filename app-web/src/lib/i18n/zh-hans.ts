@@ -1378,7 +1378,7 @@ const ZH: Record<string, string> = {
   "/absolute/path/vector.gguf": "/绝对/路径/vector.gguf",
   "GLP vector path": "GLP 向量路径",
   "Add": "添加",
-  "GLP direction steering changes the model’s behaviour at inference; the weights are untouched.": "GLP 方向引导在推理时改变模型行为；权重保持不变。",
+  "GLP steers at inference without touching the weights.": "GLP 在推理时引导模型，不改动权重。",
   "More information about GLP direction steering on weightle.ss": "更多关于 GLP 方向引导的信息见 weightle.ss",
   "Could not read GLP vectors.": "无法读取 GLP 向量。",
   "Could not add the vector.": "无法添加该向量。",
