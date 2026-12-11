@@ -227,6 +227,8 @@ pub fn handleAnthropicStreaming(
     // with it — the gate is otherwise O(buffer) per token for as long as a
     // think block is open and unclosed (47.99 us/token at 113 KB).
     var think_scan: chat_mod.ThinkScan = .{};
+    var tool_scan: chat_mod.ToolScan = .{};
+    var reasoning_scan: chat_mod.ReasoningScan = .{};
     var token_slab = std.ArrayList(u8).empty;
     defer token_slab.deinit(allocator);
     var token_lens = std.ArrayList(usize).empty;
@@ -318,7 +320,7 @@ pub fn handleAnthropicStreaming(
             try token_slab.appendSlice(allocator, token_text);
             try token_lens.append(allocator, token_text.len);
             const buf = text_buf.items;
-            const maybe_tool = chat_mod.streamShouldBufferForTools(buf);
+            const maybe_tool = tool_scan.holds(buf);
 
             if (!maybe_tool) {
                 // Shared gate with the chat-completions stream (the two paths
@@ -334,8 +336,7 @@ pub fn handleAnthropicStreaming(
                         // A thought re-opened after visible text stays held until
                         // its split.
                         if (!budget_exhausted and !think_closed and !content_started) {
-                            const so_far = chat_mod.splitThinkBlock(buf, true, opens_think);
-                            if (so_far.reasoning_content) |split_rc| {
+                            if (reasoning_scan.reasoning(buf, opens_think)) |split_rc| {
                                 const rc = chat_mod.streamableReasoning(split_rc);
                                 if (chat_mod.unstreamedReasoning(rc, reasoning_streamed)) |fresh| {
                                     try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, fresh);
@@ -372,6 +373,8 @@ pub fn handleAnthropicStreaming(
                         token_lens.clearRetainingCapacity();
                         text_buf.clearRetainingCapacity();
                         think_scan.reset();
+                        tool_scan.reset();
+                        reasoning_scan.reset();
                         think_closed = true;
                     },
                     .flush_text => {

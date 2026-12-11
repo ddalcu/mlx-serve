@@ -388,6 +388,7 @@ test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots befo
     var xfm: @import("../transformer.zig").Transformer = undefined;
     xfm.s = s;
     var g0: Generator = undefined;
+    g0.penalty_counts = .{};
     g0.xfm = &xfm;
     g0.eos_token_ids = &eos;
     g0.dspark_stochastic = true;
@@ -397,6 +398,7 @@ test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots befo
     g0.prng = std.Random.DefaultPrng.init(11);
 
     var g1: Generator = undefined;
+    g1.penalty_counts = .{};
     g1.xfm = &xfm;
     g1.eos_token_ids = &eos;
     g1.dspark_stochastic = false;
@@ -464,6 +466,7 @@ test "dspark_group: enter() drain on pending EOS records forwarded_stop_len=1" {
     const logits_shape = [_]c_int{ 1, 1, 4 };
     var logits_buf = [_]f32{ 0, 0, 1, 0 };
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.ctx = xfm.defaultCtx();
     gen.done = false;

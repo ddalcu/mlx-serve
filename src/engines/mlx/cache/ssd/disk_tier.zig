@@ -58,6 +58,7 @@ const large_page = @import("../../../../sdk/util/large_page_allocator.zig");
 const disk_writer = @import("writer.zig");
 pub const module_record = @import("module_record.zig");
 const log = @import("../../../../sdk/util/log.zig");
+const token_scan = @import("../../../../sdk/util/token_scan.zig");
 const boundary_mod = @import("../boundary.zig");
 
 const KVCache = transformer_mod.KVCache;
@@ -1404,8 +1405,7 @@ pub const DiskTier = struct {
             if (e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant, quant)) continue;
             const max_shared = @min(@min(e.tokens.len, prompt_ids.len), mediaSharedBound(e.media, media));
-            var shared: usize = 0;
-            while (shared < max_shared and e.tokens[shared] == prompt_ids[shared]) shared += 1;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens[0..max_shared], prompt_ids);
             const usable: u32 = @intCast(@min(shared, e.kv_len));
             // Strict: the caller may restore one row short of a full match.
             if (e.ring) |r| if (usable <= r.floor(self.chunk_tokens)) continue;
@@ -1447,8 +1447,7 @@ pub const DiskTier = struct {
             if (e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant, quant)) continue;
             const max_shared = @min(@min(e.tokens.len, prompt_ids.len), mediaSharedBound(e.media, media));
-            var shared: usize = 0;
-            while (shared < max_shared and e.tokens[shared] == prompt_ids[shared]) shared += 1;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens[0..max_shared], prompt_ids);
             const usable: u32 = @intCast(@min(@min(shared, e.kv_len), @as(usize, limit)));
             const cp = self.highestSsmPosAtOrBelow(i, usable) orelse {
                 if (hybridSkipDiagnosis(e, shared, usable, HYBRID_SKIP_DIAG_MIN_TOKENS)) |diag| {
@@ -4482,10 +4481,7 @@ fn clampAdd(base: u64, delta: i64) u64 {
 
 /// Length of the longest common prefix of two token slices.
 pub fn commonPrefixLen(a: []const u32, b: []const u32) usize {
-    const n = @min(a.len, b.len);
-    var i: usize = 0;
-    while (i < n and a[i] == b[i]) : (i += 1) {}
-    return i;
+    return token_scan.commonPrefixLen(u32, a, b);
 }
 
 pub var chunk_share_override: ?bool = null;

@@ -861,6 +861,9 @@ and they are listed because they made that work possible.
     per-group activation codes quantized with the rotation) and the factored
     ternary epilogue. Written as a JIT `metal_kernel` here, not shipped as their
     source.
+  * ddalcu/itherm (MIT, Copyright (c) 2026 David Dalcu), the source of the app's
+    embedded terminal: its VT/xterm parser and grid, pty and CPU renderer, in
+    `app/Sources/MLXServe/{Models/TerminalScreen,Services/TerminalPTY,Views/CPUTerminalView}.swift`.
   * filipstrand/mflux (MIT), the reference for stacking several LoRA adapters
     at once — summing per-adapter deltas at forward time rather than merging
     them into the base weight, the `lora_paths`/`lora_scales` request shape,

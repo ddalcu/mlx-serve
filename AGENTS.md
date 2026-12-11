@@ -18,7 +18,7 @@ Native Zig server running MLX-format LMs on Apple Silicon; OpenAI/Anthropic/Olla
 
 ## Stack
 
-Zig 0.17.0 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`; the patches in `patches/` applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); pure-Zig Jinja2 template engine (`src/host/chat/template/`, ported from Sushi); stb_image + libwebp; safetensors; BPE. Embedded engines: libllama (`lib/llama`, GGUF), the Neural Engine runtime (`lib/ane`). Absorbed in-tree: davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
+Zig 0.17.1 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`; the patches in `patches/` applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); pure-Zig Jinja2 template engine (`src/host/chat/template/`, ported from Sushi); stb_image + libwebp; safetensors; BPE. Embedded engines: libllama (`lib/llama`, GGUF), the Neural Engine runtime (`lib/ane`). Absorbed in-tree: davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
 
 ## Layout (`src/`)
 

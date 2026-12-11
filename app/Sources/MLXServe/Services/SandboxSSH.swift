@@ -6,7 +6,7 @@ import Foundation
 /// One transport for everything: dropbear is baked into the guest image
 /// (`ddalcu/agent-shell-mlxserve`), the host reaches it through a dedicated
 /// `SandboxPortForwarder` mapping `localhost:<sshPort>` → guest `:22`, and
-/// BOTH the embedded terminal (SwiftTerm spawning `/usr/bin/ssh` on a PTY) and
+/// BOTH the embedded terminal (`TerminalPTY` spawning `/usr/bin/ssh`) and
 /// the user's own Terminal.app ride the exact same invocation. No
 /// PTY-over-vsock, no vsock reverse tunnel — vz-agent is untouched.
 ///

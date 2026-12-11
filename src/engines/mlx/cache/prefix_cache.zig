@@ -28,6 +28,7 @@ const session_index_mod = @import("ssd/session_index.zig");
 const boundary_mod = @import("boundary.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const log = @import("../../../sdk/util/log.zig");
+const token_scan = @import("../../../sdk/util/token_scan.zig");
 const crt = @import("../../../sdk/util/crt.zig");
 const restore_dump = @import("restore_dump.zig");
 const plugin_driver = @import("../plugin/driver.zig");
@@ -1508,8 +1509,7 @@ pub const HotPrefixCache = struct {
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
 
             const max_shared = @min(e.tokens.len, prompt_ids.len, mediaSharedBound(e.media, media));
-            var shared: usize = 0;
-            while (shared < max_shared and e.tokens[shared] == prompt_ids[shared]) shared += 1;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens[0..max_shared], prompt_ids);
 
             // Record the RAW match before the restorability filter can drop
             // this candidate — a null return with a long raw match is the
@@ -3302,9 +3302,7 @@ pub const HotPrefixCache = struct {
             if (mediaSharedBound(e.media, eff_media) < e.tokens.len) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
             if (e.tokens.len <= tokens.len) {
-                var shared: usize = 0;
-                while (shared < e.tokens.len and e.tokens[shared] == tokens[shared]) shared += 1;
-                if (shared == e.tokens.len) {
+                if (std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
                     replace_idx = i;
                     break;
                 }
@@ -4556,8 +4554,7 @@ pub const HotPrefixCache = struct {
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
             const cps = e.ssm_checkpoints orelse continue;
             const max_shared = @min(e.tokens.len, tokens.len, mediaSharedBound(e.media, media));
-            var shared: usize = 0;
-            while (shared < max_shared and e.tokens[shared] == tokens[shared]) shared += 1;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens[0..max_shared], tokens);
             const cp = highestCheckpointAtOrBelow(cps, shared) orelse continue;
             if (cp.pos > best_pos) {
                 best_pos = cp.pos;
@@ -5024,8 +5021,7 @@ pub const HotPrefixCache = struct {
                 continue;
             }
             const max_shared = @min(e.tokens.len, prompt_tokens.len);
-            var shared: usize = 0;
-            while (shared < max_shared and e.tokens[shared] == prompt_tokens[shared]) shared += 1;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens[0..max_shared], prompt_tokens);
             if (shared < MIN_CANCELLED_COMMIT_TOKENS) continue;
             pinned = @max(pinned, e.kv_bytes);
         }

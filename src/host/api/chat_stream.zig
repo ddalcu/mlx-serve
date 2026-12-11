@@ -314,6 +314,8 @@ pub fn handleStreamingGeneration(
     // with it — the gate is otherwise O(buffer) per token for as long as a
     // think block is open and unclosed (47.99 us/token at 113 KB).
     var think_scan: chat_mod.ThinkScan = .{};
+    var tool_scan: chat_mod.ToolScan = .{};
+    var reasoning_scan: chat_mod.ReasoningScan = .{};
     // When tools are present, buffer individual token texts in a flat slab for deferred streaming.
     var token_slab = std.ArrayList(u8).empty;
     defer token_slab.deinit(allocator);
@@ -467,7 +469,7 @@ pub fn handleStreamingGeneration(
             // text_buf already updated above
 
             const buf = text_buf.items;
-            const maybe_tool = chat_mod.streamShouldBufferForTools(buf);
+            const maybe_tool = tool_scan.holds(buf);
 
             if (!maybe_tool) {
                 // No tool call pattern — ask the shared gate (chat.streamThinkGate,
@@ -498,8 +500,7 @@ pub fn handleStreamingGeneration(
                         // reasoning token; at the cap the latch stops every
                         // later emitter from shipping the remainder.
                         if (!budget_exhausted) {
-                            const so_far = chat_mod.splitThinkBlock(buf, true, opens_think);
-                            if (so_far.reasoning_content) |split_rc| {
+                            if (reasoning_scan.reasoning(buf, opens_think)) |split_rc| {
                                 const rc = chat_mod.streamableReasoning(split_rc);
                                 if (chat_mod.unstreamedReasoning(rc, reasoning_streamed)) |fresh| {
                                     try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = fresh }, null, null, null, .{});
@@ -528,6 +529,8 @@ pub fn handleStreamingGeneration(
                         token_lens.clearRetainingCapacity();
                         text_buf.clearRetainingCapacity();
                         think_scan.reset();
+                        tool_scan.reset();
+                        reasoning_scan.reset();
                         think_closed = true;
                         // Past the cap the tail is exactly what the budget
                         // exists to withhold. This arm applied no budget at all,

@@ -109,6 +109,8 @@ pub const Tokenizer = struct {
     id_to_token: std.AutoHashMap(u32, []const u8),
     /// (left_str, right_str) -> merge rank (lower = higher priority)
     merge_ranks: std.HashMap(MergePair, u32, MergePairContext, std.hash_map.default_max_load_percentage),
+    /// `merge_ranks` keyed on the halves' ids, with the merged token's id (`buildIdMerges`); null: merges run on strings.
+    id_merges: ?std.HashMapUnmanaged(u64, IdMerge, IdPairContext, std.hash_map.default_max_load_percentage) = null,
     allocator: std.mem.Allocator,
     /// Special tokens (string -> id)
     special_tokens: std.StringHashMap(u32),
@@ -187,11 +189,14 @@ pub const Tokenizer = struct {
     pub const SpecialIndex = struct {
         cands: []Cand,
         start: [257]u32,
+        /// The same specials (none empty) in byte order: a prefix's specials are one run, narrowed a byte at a time.
+        lex: []Cand,
 
         pub const Cand = struct { bytes: []const u8, id: u32 };
 
         pub fn init(allocator: std.mem.Allocator, specials: *const std.StringHashMap(u32)) !SpecialIndex {
             const cands = try allocator.alloc(Cand, specials.count());
+            errdefer allocator.free(cands);
             var i: usize = 0;
             var sit = specials.iterator();
             while (sit.next()) |entry| : (i += 1) {
@@ -212,11 +217,55 @@ pub const Tokenizer = struct {
                 while (ci < cands.len and cands[ci].bytes.len > 0 and cands[ci].bytes[0] == b) ci += 1;
             }
             start[256] = @intCast(cands.len);
-            return .{ .cands = cands, .start = start };
+            var n: usize = 0;
+            for (cands) |c| n += @intFromBool(c.bytes.len > 0);
+            const lex = try allocator.alloc(Cand, n);
+            n = 0;
+            for (cands) |c| if (c.bytes.len > 0) {
+                lex[n] = c;
+                n += 1;
+            };
+            std.mem.sort(Cand, lex, {}, struct {
+                fn lessThan(_: void, a: Cand, b: Cand) bool {
+                    return std.mem.order(u8, a.bytes, b.bytes) == .lt;
+                }
+            }.lessThan);
+            return .{ .cands = cands, .start = start, .lex = lex };
         }
 
         pub fn deinit(self: *SpecialIndex, allocator: std.mem.Allocator) void {
             allocator.free(self.cands);
+            allocator.free(self.lex);
+        }
+
+        /// The longest special `text` (non-empty) starts with, or null. A short bucket is scanned longest first;
+        /// a long one (a vocabulary's placeholder block) is narrowed a byte at a time, O(longest x log specials).
+        pub fn longestAt(self: *const SpecialIndex, text: []const u8) ?Cand {
+            const bucket = self.candidates(text[0]);
+            if (bucket.len <= 64) return for (bucket) |c| {
+                if (std.mem.startsWith(u8, text, c.bytes)) break c;
+            } else null;
+            var run = self.lex;
+            var best: ?Cand = null;
+            for (text, 0..) |c, d| {
+                // `run` shares text[0..d]; the special equal to it, if any, sorts first.
+                if (run.len > 0 and run[0].bytes.len == d) run = run[1..];
+                const lo = std.sort.partitionPoint(Cand, run, .{ d, c }, struct {
+                    fn below(ctx: struct { usize, u8 }, x: Cand) bool {
+                        return x.bytes[ctx[0]] < ctx[1];
+                    }
+                }.below);
+                run = run[lo..];
+                const hi = std.sort.partitionPoint(Cand, run, .{ d, c }, struct {
+                    fn atOrBelow(ctx: struct { usize, u8 }, x: Cand) bool {
+                        return x.bytes[ctx[0]] <= ctx[1];
+                    }
+                }.atOrBelow);
+                run = run[0..hi];
+                if (run.len == 0) break;
+                if (run[0].bytes.len == d + 1) best = run[0];
+            }
+            return best;
         }
 
         /// The specials starting with byte `b`, longest first.
@@ -229,6 +278,44 @@ pub const Tokenizer = struct {
         left: []const u8,
         right: []const u8,
     };
+
+    pub const IdMerge = struct { rank: u32, id: u32 };
+
+    pub const IdPairContext = struct {
+        pub fn hash(_: IdPairContext, k: u64) u64 { // murmur3's 64-bit finalizer
+            var x = k ^ (k >> 33);
+            x *%= 0xff51afd7ed558ccd;
+            x ^= x >> 33;
+            x *%= 0xc4ceb9fe1a85ec53;
+            return x ^ (x >> 33);
+        }
+        pub fn eql(_: IdPairContext, a: u64, b: u64) bool {
+            return a == b;
+        }
+    };
+
+    /// `id_merges` from `merge_ranks` and the vocab. Exact only when every merge's halves and result are tokens and
+    /// no two merges share a pair of ids: otherwise it stays null and merges run on strings.
+    pub fn buildIdMerges(self: *Tokenizer) !void {
+        var m: std.HashMapUnmanaged(u64, IdMerge, IdPairContext, std.hash_map.default_max_load_percentage) = .empty;
+        errdefer m.deinit(self.allocator);
+        try m.ensureTotalCapacity(self.allocator, self.merge_ranks.count());
+        var buf: [512]u8 = undefined;
+        var it = self.merge_ranks.iterator();
+        while (it.next()) |e| {
+            const l = self.vocab.get(e.key_ptr.left);
+            const r = self.vocab.get(e.key_ptr.right);
+            const n = e.key_ptr.left.len + e.key_ptr.right.len;
+            if (l == null or r == null or n > buf.len) return m.deinit(self.allocator);
+            @memcpy(buf[0..e.key_ptr.left.len], e.key_ptr.left);
+            @memcpy(buf[e.key_ptr.left.len..n], e.key_ptr.right);
+            const id = self.vocab.get(buf[0..n]) orelse return m.deinit(self.allocator);
+            const got = m.getOrPutAssumeCapacity(@as(u64, l.?) << 32 | r.?);
+            if (got.found_existing) return m.deinit(self.allocator);
+            got.value_ptr.* = .{ .rank = e.value_ptr.*, .id = id };
+        }
+        self.id_merges = m;
+    }
 
     pub const MergePairContext = struct {
         pub fn hash(_: MergePairContext, key: MergePair) u64 {
@@ -263,6 +350,7 @@ pub const Tokenizer = struct {
     }
 
     pub fn deinit(self: *Tokenizer) void {
+        if (self.id_merges) |*m| m.deinit(self.allocator);
         // Map keys/values either point into `string_slab` (freed in one shot)
         // or were duped per entry when no slab is held (test constructors).
         if (self.flagged_specials.len > 0) self.allocator.free(self.flagged_specials);
@@ -330,9 +418,7 @@ pub const Tokenizer = struct {
         var pos: usize = 0;
         var seg_start: usize = 0;
         while (pos < text.len) {
-            const matched: ?SpecialIndex.Cand = for (index.candidates(text[pos])) |c| {
-                if (std.mem.startsWith(u8, text[pos..], c.bytes)) break c;
-            } else null;
+            const matched = index.longestAt(text[pos..]);
             if (matched) |m| {
                 if (pos > seg_start) {
                     const ids = try self.encodeSegment(allocator, text[seg_start..pos], at_start and seg_start == 0);
@@ -725,16 +811,34 @@ pub const Tokenizer = struct {
         var unicode_str = std.ArrayList(u8).empty;
         defer unicode_str.deinit(allocator);
 
+        // A word's ids depend on its bytes alone: a text's repeats copy its first encoding.
+        var seen: std.StringHashMapUnmanaged(struct { at: u32, len: u32 }) = .empty;
+        defer seen.deinit(allocator);
+        // Each word merges into its own list (an unk fuses only within its word), the buffers reused across words.
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(allocator);
+        var word_ids: std.ArrayList(u32) = .empty;
+        defer word_ids.deinit(allocator);
+
         for (words.items) |word| {
+            const got = try seen.getOrPut(allocator, word);
+            if (got.found_existing) {
+                const s = got.value_ptr.*;
+                try all_ids.ensureUnusedCapacity(allocator, s.len);
+                all_ids.appendSliceAssumeCapacity(all_ids.items[s.at..][0..s.len]);
+                continue;
+            }
+            got.value_ptr.* = .{ .at = @intCast(all_ids.items.len), .len = 0 };
             unicode_str.clearRetainingCapacity();
             try unicode_str.ensureTotalCapacity(allocator, word.len * 2);
             const out_len = expandByteLevelWord(unicode_str.allocatedSlice(), word);
             unicode_str.items.len = out_len;
 
             // BPE merge on the unicode string
-            const ids = try self.bpeMerge(allocator, unicode_str.items);
-            defer allocator.free(ids);
-            try all_ids.appendSlice(allocator, ids);
+            word_ids.clearRetainingCapacity();
+            try self.bpeMergeInto(allocator, &scratch, unicode_str.items, &word_ids);
+            try all_ids.appendSlice(allocator, word_ids.items);
+            got.value_ptr.len = @intCast(word_ids.items.len);
         }
 
         return all_ids.toOwnedSlice(allocator);
@@ -908,7 +1012,9 @@ pub const Tokenizer = struct {
         prev: i32,
         next: i32,
         ver: u32,
+        id: u32 = no_id, // the symbol's token id, kept by the id merges
     };
+    const no_id = std.math.maxInt(u32);
 
     /// Candidate pair in the merge heap, ordered by (rank, left node index).
     /// Node indices are creation order = text order and merges never create
@@ -920,6 +1026,7 @@ pub const Tokenizer = struct {
         right: u32,
         lver: u32,
         rver: u32,
+        merged: u32 = no_id, // the merged token's id (id merges)
 
         fn order(_: void, a: BpeCand, b: BpeCand) std.math.Order {
             if (a.rank != b.rank) return std.math.order(a.rank, b.rank);
@@ -930,6 +1037,11 @@ pub const Tokenizer = struct {
     const BpeHeap = std.PriorityQueue(BpeCand, void, BpeCand.order);
 
     fn bpePushCand(self: *const Tokenizer, allocator: std.mem.Allocator, heap: *BpeHeap, nodes: []const BpeNode, input: []const u8, l: u32, r: u32) !void {
+        if (self.id_merges) |m| {
+            if (nodes[l].id == no_id or nodes[r].id == no_id) return;
+            const got = m.get(@as(u64, nodes[l].id) << 32 | nodes[r].id) orelse return;
+            return heap.push(allocator, .{ .rank = got.rank, .left = l, .right = r, .lver = nodes[l].ver, .rver = nodes[r].ver, .merged = got.id });
+        }
         const pair = MergePair{
             .left = input[nodes[l].start..nodes[l].end],
             .right = input[nodes[r].start..nodes[r].end],
@@ -945,15 +1057,32 @@ pub const Tokenizer = struct {
     /// with no pre-tokenization, so the previous rescan-all-pairs loop was
     /// O(n²) and cost seconds on agent-sized (tens-of-KB) system prompts.
     pub fn bpeMerge(self: *const Tokenizer, allocator: std.mem.Allocator, input: []const u8) ![]u32 {
-        if (self.ignore_merges) if (self.vocab.get(input)) |id| {
-            const out = try allocator.alloc(u32, 1);
-            out[0] = id;
-            return out;
-        };
-        // Split into individual UTF-8 characters.
-        var nodes: std.ArrayList(BpeNode) = .empty;
-        defer nodes.deinit(allocator);
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(allocator);
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(allocator);
+        try self.bpeMergeInto(allocator, &scratch, input, &ids);
+        return ids.toOwnedSlice(allocator);
+    }
 
+    /// `bpeMerge`'s worklist, kept across a text's words so each word allocates nothing.
+    const BpeScratch = struct {
+        nodes: std.ArrayList(BpeNode) = .empty,
+        heap: BpeHeap = .initContext({}),
+        fn deinit(s: *BpeScratch, allocator: std.mem.Allocator) void {
+            s.nodes.deinit(allocator);
+            s.heap.deinit(allocator);
+        }
+    };
+
+    /// `bpeMerge` of `input` appended to `ids`.
+    fn bpeMergeInto(self: *const Tokenizer, allocator: std.mem.Allocator, scratch: *BpeScratch, input: []const u8, ids: *std.ArrayList(u32)) !void {
+        if (self.ignore_merges) if (self.vocab.get(input)) |id| return ids.append(allocator, id);
+        // Split into individual UTF-8 characters.
+        const nodes = &scratch.nodes;
+        nodes.clearRetainingCapacity();
+
+        const by_id = self.id_merges != null;
         var idx: usize = 0;
         while (idx < input.len) {
             const char_len = std.unicode.utf8ByteSequenceLength(input[idx]) catch 1;
@@ -965,16 +1094,17 @@ pub const Tokenizer = struct {
                 .prev = i - 1,
                 .next = if (end < input.len) i + 1 else -1,
                 .ver = 0,
+                .id = if (by_id) self.vocab.get(input[idx..end]) orelse no_id else no_id,
             });
             idx = end;
         }
 
-        var heap: BpeHeap = .initContext({});
-        defer heap.deinit(allocator);
+        const heap = &scratch.heap;
+        heap.clearRetainingCapacity();
 
         if (nodes.items.len > 1) {
             for (0..nodes.items.len - 1) |j| {
-                try self.bpePushCand(allocator, &heap, nodes.items, input, @intCast(j), @intCast(j + 1));
+                try self.bpePushCand(allocator, heap, nodes.items, input, @intCast(j), @intCast(j + 1));
             }
         }
 
@@ -985,27 +1115,25 @@ pub const Tokenizer = struct {
             // Merge right into left: extend range, unlink right, invalidate
             // every candidate that referenced either node's old content.
             ns[c.left].end = ns[c.right].end;
+            ns[c.left].id = c.merged;
             ns[c.left].ver += 1;
             ns[c.right].ver += 1;
             ns[c.left].next = ns[c.right].next;
             if (ns[c.right].next >= 0) ns[@intCast(ns[c.right].next)].prev = @intCast(c.left);
 
-            if (ns[c.left].prev >= 0) try self.bpePushCand(allocator, &heap, ns, input, @intCast(ns[c.left].prev), c.left);
-            if (ns[c.left].next >= 0) try self.bpePushCand(allocator, &heap, ns, input, c.left, @intCast(ns[c.left].next));
+            if (ns[c.left].prev >= 0) try self.bpePushCand(allocator, heap, ns, input, @intCast(ns[c.left].prev), c.left);
+            if (ns[c.left].next >= 0) try self.bpePushCand(allocator, heap, ns, input, c.left, @intCast(ns[c.left].next));
         }
 
         // Map surviving symbols to vocab IDs.
-        var ids: std.ArrayList(u32) = .empty;
-        errdefer ids.deinit(allocator);
-
         var cur: i32 = if (nodes.items.len > 0) 0 else -1;
         while (cur >= 0) : (cur = nodes.items[@intCast(cur)].next) {
             const n = nodes.items[@intCast(cur)];
             const sym = input[n.start..n.end];
-            if (self.vocab.get(sym)) |id| {
+            if (if (n.id != no_id) n.id else self.vocab.get(sym)) |id| {
                 try ids.append(allocator, id);
             } else if (self.byte_fallback) {
-                try self.appendByteFallback(allocator, &ids, sym);
+                try self.appendByteFallback(allocator, ids, sym);
             } else {
                 // Unknown token — try to encode individual bytes
                 for (sym) |byte| {
@@ -1016,8 +1144,6 @@ pub const Tokenizer = struct {
                 }
             }
         }
-
-        return ids.toOwnedSlice(allocator);
     }
 
     /// `BPE::merge_word` with `byte_fallback`: `sym` (one character HF found
@@ -1159,6 +1285,43 @@ const byte_to_utf8: [256]ByteUtf8 = blk: {
     }
     break :blk table;
 };
+
+test "SpecialIndex.longestAt: the longest special at a position, as the longest-first bucket scan finds it" {
+    // Bar: the same pick as walking `candidates(b)` longest first, over shared prefixes and random text.
+    const a = std.testing.allocator;
+    var specials = std.StringHashMap(u32).init(a);
+    defer specials.deinit();
+    const names = [_][]const u8{ "<", "<|", "<|im_start|>", "<|im_end|>", "<|im", "<think>", "</think>", "<t", "x", "xy", "xyz", "<\xef\xbd\x9cbegin\xef\xbd\x9c>", "<\xef\xbd\x9c>" };
+    for (names, 0..) |n, i| try specials.put(n, @intCast(i));
+    // A placeholder block pushes the `<` bucket onto the narrowing path.
+    var block: [100][]u8 = undefined;
+    for (&block, 0..) |*b, i| {
+        b.* = try std.fmt.allocPrint(a, "<|ph_{d}|>", .{i});
+        try specials.put(b.*, @intCast(names.len + i));
+    }
+    defer for (block) |b| a.free(b);
+    var index = try Tokenizer.SpecialIndex.init(a, &specials);
+    defer index.deinit(a);
+    var prng = std.Random.DefaultPrng.init(0x51ec);
+    const r = prng.random();
+    const alphabet = "<|/>imstarendhkxyz_\xef\xbd\x9cp0159";
+    var text: [24]u8 = undefined;
+    for (0..20000) |round| {
+        for (&text) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+        if (round % 3 == 0) {
+            const n = if (round % 2 == 0) names[r.uintLessThan(usize, names.len)] else block[r.uintLessThan(usize, block.len)];
+            @memcpy(text[0..n.len], n);
+        }
+        const len = r.uintLessThan(usize, text.len + 1);
+        if (len == 0) continue;
+        const want: ?Tokenizer.SpecialIndex.Cand = for (index.candidates(text[0])) |c| {
+            if (std.mem.startsWith(u8, text[0..len], c.bytes)) break c;
+        } else null;
+        const got = index.longestAt(text[0..len]);
+        try std.testing.expectEqual(want == null, got == null);
+        if (want) |w| try std.testing.expectEqualStrings(w.bytes, got.?.bytes);
+    }
+}
 
 test "Tokenizer: byte-level 16-byte printable-ASCII encode and decode round-trip across edge lengths" {
     const testing = std.testing;

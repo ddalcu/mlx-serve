@@ -196,7 +196,7 @@ fn zon(a: Allocator, io: std.Io, name: []const u8, kit_rel: []const u8) ![]const
         \\    .name = .{s},
         \\    .version = "0.0.0",
         \\    .fingerprint = 0x{x:0>16},
-        \\    .minimum_zig_version = "0.17.0",
+        \\    .minimum_zig_version = "0.17.1",
         \\    .dependencies = .{{ .mlx_serve_kit = .{{ .path = "{s}" }} }},
         \\    .paths = .{{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig" }},
         \\}}
