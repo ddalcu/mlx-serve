@@ -5218,9 +5218,10 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     }
     {
         const r = try ours(EngramAbl, a, &engram_abl_l, .{}, .{ .rows = 2, .n = HC, .k = DIM });
-        const s_arr = mlx.mlx_array_new_float(@floatCast(r.c.in(5)[0]));
+        const strength: f32 = @floatCast(r.c.in(5)[0]);
+        const s_arr = mlx.mlx_array_new_float(strength);
         defer _ = mlx.mlx_array_free(s_arr);
-        const ab: abl.Ablation = .{ .r = r.c.args[4], .col = none, .s = s_arr };
+        const ab: abl.Ablation = .{ .r = r.c.args[4], .col = none, .s = s_arr, .strength = strength };
         try Expect.same(r.c, r.bytes, &.{try v41.engramGateAbl(&sc, m, r.c.args[2], r.c.args[0], r.c.args[1], ab)});
     }
     inline for (.{ 0, 150 }) |K| {

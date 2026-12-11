@@ -290,7 +290,7 @@ test "deepseek_v41 ablation: a stream the FFN output was expanded into loses tha
 
 test "deepseek_v41 ablation: only one unit row over every Engram write takes the fused Engram kernel" {
     const none: A = .{ .ctx = null };
-    const one: ablation.Ablation = .{ .r = none, .col = none, .s = none };
+    const one: ablation.Ablation = .{ .r = none, .col = none, .s = none, .strength = 0 };
     try testing.expect(ablation.oneRowAt(one, .engram(3)));
     var sited = one;
     sited.sites = abi.ablation_site_ffn;
