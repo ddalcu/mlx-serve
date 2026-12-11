@@ -53,6 +53,7 @@ pub const cells = .{
     @import("sdk/weights/lora.zig").launch_shared,
     @import("sdk/weights/glp.zig").launch_shared,
     @import("sdk/weights/glp.zig").registry_shared,
+    @import("host/registry/glp_settings.zig").store_shared,
     @import("sdk/weights/lora.zig").props_shared,
     @import("engines/mlx/transformer.zig").cli_shared,
     @import("engines/mlx/generate.zig").prefillCli_shared,
