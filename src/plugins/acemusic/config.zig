@@ -119,11 +119,13 @@ test "acemusic config: the published repo is claimed by its marker, another conf
 }
 
 test "acemusic config: the load bills the 4-bit LM and a 30 s song; a request bills its own length, the cap without one" {
-    const lm = "x" ** 3200;
+    const lm: [3200]u8 = @splat('x');
+    const dit: [500]u8 = @splat('y');
+    const dec: [70]u8 = @splat('z');
     const mem: fixture.MemDir = .{ .files = &.{
-        .{ .name = "lm/model.safetensors", .bytes = lm },
-        .{ .name = "dit/weights.safetensors", .bytes = "y" ** 500 },
-        .{ .name = "decoder/weights.safetensors", .bytes = "z" ** 70 },
+        .{ .name = "lm/model.safetensors", .bytes = &lm },
+        .{ .name = "dit/weights.safetensors", .bytes = &dit },
+        .{ .name = "decoder/weights.safetensors", .bytes = &dec },
     } };
     const dir = mem.packDir();
     const resident: u64 = 3200 / 32 * 9 + 500 + 35;
