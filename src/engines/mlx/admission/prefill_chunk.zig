@@ -15,6 +15,7 @@ const prefix_cache_mod = @import("../cache/prefix_cache.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const http_server = @import("../../../host/http/server.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+const mflash_pager = @import("../../../sdk/kv/mflash_pager.zig");
 
 const manualServed = @import("context.zig").manualServed;
 const contextCeiling = @import("../../../host/registry/memory_ceiling.zig").contextCeiling;
@@ -279,9 +280,11 @@ pub fn prefillNeededAtChunk(
     if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk);
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
+    const mflash_slab_bill: u64 = if (config.indexer_budget > 0) mflash_pager.configuredRamBytes() else 0;
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
         qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) +
-        drafter;
+        drafter +|
+        mflash_slab_bill;
 }
 
 /// Headroom a rung must clear beyond its own bill when the long-context gate is what widened

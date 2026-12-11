@@ -266,6 +266,7 @@ pub const Slot = struct {
         // zero-layer shell so `Slot.deinit` is symmetric with the MLX path.
         const slot_kv_layers: u32 = if (is_embedded) 0 else config.num_hidden_layers;
         var cache = try KVCache.initWithConfig(allocator, slot_kv_layers, kv_quant_config);
+        cache.mflash_scope = @intFromPtr(params.model);
         errdefer cache.deinit();
 
         // Per-slot SSM cache. Mirror the same predicate `Transformer.init`

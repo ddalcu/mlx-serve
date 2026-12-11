@@ -635,7 +635,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
         prof.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
-        if (ladder != 0 and seq_len == 1 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
+        const paged_active = seq_len == 1 and ctx.cache.activeMFlashPager() != null;
+        const eff_ladder: u32 = if (ladder != 0) ladder else if (paged_active and lw.attn == .full) 1 else 0;
+        if (eff_ladder != 0 and seq_len == 1 and (layer_idx + 1) % eff_ladder == 0 and !ladder_blocked) {
             // A host-filled PLE leaf reads as zeros until `flushDeferredPle`, so fill it before the first early
             // eval; while its ids are still a lazy sample, skip the ladder for this forward rather than sync.
             if (ctx.ple_pending) |pp| if (!pp.gpu) {
@@ -643,7 +645,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else ladder_blocked = true;
             };
             // `mlp_out` rides along: the HC write that folds it into `h` is deferred to the next read.
-            if (!ladder_blocked) ladderStepMulti(&.{ h, mlp_out }, ladder, layer_idx, seq_len);
+            if (!ladder_blocked) ladderStepMulti(&.{ h, mlp_out }, eff_ladder, layer_idx, seq_len);
         }
 
         if (!self.config.dflash_bound) if (ctx.capture_layers) |cl| {

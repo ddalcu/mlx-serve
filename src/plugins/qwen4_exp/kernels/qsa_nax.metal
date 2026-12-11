@@ -25,7 +25,14 @@
     const short fm = (qid & 4) | ((lane >> 1) & 3);
     const short fn = ((qid & 2) | (lane & 1)) * 4;
 
-    const int qL = q_shape[2], kL = k_shape[2];
+    const int qL = q_shape[2];
+#ifdef QSA_NAX_PAGED
+    const int spilled_b = lut_shape[0];
+    const int tail_len = tail_k_shape[2];
+    const int kL = spilled_b * 4 + tail_len;
+#else
+    const int kL = k_shape[2];
+#endif
 #ifdef QSA_NAX_SPLIT
     const int bb = int(threadgroup_position_in_grid.z) / NSPLIT;
     const int jsp = int(threadgroup_position_in_grid.z) % NSPLIT;
@@ -55,6 +62,11 @@
     const short fcol = 2 * fn;
     const device bfloat* kb = (const device bfloat*)k + bb * k_strides[0] + kvh * k_strides[1] + dh * 128 + fcol;
     const device bfloat* vb = (const device bfloat*)v + bb * v_strides[0] + kvh * v_strides[1] + dh * 128 + fcol;
+#ifdef QSA_NAX_PAGED
+    const uint stkl = uint(tail_k_strides[2]), stvl = uint(tail_v_strides[2]);
+    const device bfloat* tkb = (const device bfloat*)tail_k + bb * tail_k_strides[0] + kvh * tail_k_strides[1] + dh * 128 + fcol;
+    const device bfloat* tvb = (const device bfloat*)tail_v + bb * tail_v_strides[0] + kvh * tail_v_strides[1] + dh * 128 + fcol;
+#endif
     const device bfloat* qp0 = (const device bfloat*)q + bb * q_strides[0] + h0 * sqh + t0 * sql + dh * 128 + fcol;
     const device bfloat* qp1 = (const device bfloat*)q + bb * q_strides[0] + h1 * sqh + t1 * sql + dh * 128 + fcol;
     const device int* blk = blocks + bb * blocks_strides[0] + t0 * blocks_strides[1];
@@ -169,19 +181,90 @@
     int nrow_b[4];
     int ncol_n[2][2];  // [fragment][row half]
     auto fetch = [&](int u0) {
+#ifdef QSA_NAX_PAGED
+      if (!PAIR) {
+        // 8-lane cooperative block+LUT lookup via simd_shuffle: 24x fewer global blk[]/lut[]
+        // loads per step (8 instead of 192 per simdgroup), zero barriers, zero TGEM.
+        // Bit 31 (e < 0): cold/OOB; Bit 30 (0x40000000): tail; Bits 29..0: slab slot / tail blk.
+        int my_enc = int(0x80000000u);
+        if (lane < 8) {
+          const int u = u0 + lane;
+          if (u < U) {
+            const int b = blk_at(u);
+            if (b >= 0 && b < spilled_b) {
+              const int sl = lut[b];
+              my_enc = sl >= 0 ? sl : int(0x80000000u);
+            } else if (b >= spilled_b) {
+              my_enc = (b - spilled_b) | 0x40000000;
+            }
+          }
+        }
+        UNROLL for (short r = 0; r < 4; ++r) {
+          const ushort idx = ushort((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
+          const int e = simd_shuffle(my_enc, idx);
+          nrow_b[r] = (e < 0) ? 0 : e;
+        }
+        UNROLL for (short f = 0; f < 2; ++f) {
+          const ushort idx = ushort(4 * f + (fn >> 2));
+          const int u = u0 + int(idx);
+          int vis = u < nsel ? 4 : (u < U ? ntail : 0);
+          if (HAS_COLD && vis > 0) {
+            if (simd_shuffle(my_enc, idx) < 0) vis = 0;
+          }
+          ncol_n[f][0] = vis;
+          ncol_n[f][1] = vis;
+        }
+        return;
+      }
+#endif
       UNROLL for (short r = 0; r < 4; ++r) {
         const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
+#ifdef QSA_NAX_PAGED
+        int enc = 0;
+        if (u < U) {
+          const int b = blk_at(u);
+          if (b >= 0 && b < spilled_b) {
+            const int sl = lut[b];
+            enc = sl >= 0 ? sl : 0;
+          } else if (b >= spilled_b) {
+            enc = (b - spilled_b) | 0x40000000;
+          }
+        }
+        nrow_b[r] = enc;
+#else
         nrow_b[r] = u < U ? blk_at(u) : 0;
+#endif
       }
       UNROLL for (short f = 0; f < 2; ++f) {
         const int u = u0 + 4 * f + (fn >> 2);
         if (PAIR) {
           const uint e = u < U ? uni[u] : 0u;
-          ncol_n[f][0] = int((e >> 24) & 7u);
-          ncol_n[f][1] = int((e >> 27) & 7u);
+          int v0 = int((e >> 24) & 7u);
+          int v1 = int((e >> 27) & 7u);
+#ifdef QSA_NAX_PAGED
+          if (HAS_COLD && (v0 > 0 || v1 > 0)) {
+            const int b_col = int(e & 0xFFFFFFu);
+            if (b_col < spilled_b && lut[b_col] < 0) {
+              v0 = 0;
+              v1 = 0;
+            }
+          }
+#endif
+          ncol_n[f][0] = v0;
+          ncol_n[f][1] = v1;
         } else {
+#ifdef QSA_NAX_PAGED
+          int vis = u < nsel ? 4 : (u < U ? ntail : 0);
+          if (HAS_COLD && vis > 0) {
+            const int b_col = blk_at(u);
+            if (b_col < 0 || (b_col < spilled_b && lut[b_col] < 0)) vis = 0;
+          }
+          ncol_n[f][0] = vis;
+          ncol_n[f][1] = vis;
+#else
           ncol_n[f][0] = u < nsel ? 4 : (u < U ? ntail : 0);
           ncol_n[f][1] = ncol_n[f][0];
+#endif
         }
       }
     };
@@ -201,9 +284,23 @@
       // masked, but P = 0 must never meet unwritten V (0 * NaN = NaN), so
       // they re-read the last valid row instead.
       uint krow[4];
+#ifdef QSA_NAX_PAGED
+      bool any_tail_lane = false;
+      UNROLL for (short r = 0; r < 4; ++r) {
+        const int enc = nrow_b[r];
+        if ((enc & 0x40000000) != 0) {
+          any_tail_lane = true;
+          krow[r] = uint(min(((enc & 0x3FFFFFFF) * 4) + (fm & 3), tail_len - 1)) | 0x80000000u;
+        } else {
+          krow[r] = uint(enc * 4 + (fm & 3));
+        }
+      }
+      const bool any_tail = simd_any(any_tail_lane);
+#else
       UNROLL for (short r = 0; r < 4; ++r) {
         krow[r] = uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
       }
+#endif
       int nvis[2][2];
       UNROLL for (short f = 0; f < 2; ++f) {
         nvis[f][0] = ncol_n[f][0];
@@ -216,6 +313,12 @@
 #endif
         fetch((step + 1) * SB);
       }
+#ifdef QSA_NAX_PAGED
+      // Both simdgroups observe identical `nvis`, so skipping an all-cold step is threadgroup-uniform.
+      if (HAS_COLD && !simd_any(nvis[0][0] != 0 || nvis[1][0] != 0 || nvis[0][1] != 0 || nvis[1][1] != 0)) {
+        continue;
+      }
+#endif
 
       // S = Q K^T over this half of D: one 16x32x32 op per 32 head dims.
       auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
@@ -225,10 +328,25 @@
       UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
         const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj);
         const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0);
-        const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj));
-        const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj));
-        const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj));
-        const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj));
+        vec<bfloat, 8> a0, a1, a2, a3;
+#ifdef QSA_NAX_PAGED
+        if (!any_tail) {
+          a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj));
+          a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj));
+          a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj));
+          a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj));
+        } else {
+          a0 = *(const device vec<bfloat, 8>*)(((krow[0] & 0x80000000u) != 0u ? tkb + (krow[0] & 0x7FFFFFFFu) * stkl : kb + krow[0] * skl) + 32 * jj);
+          a1 = *(const device vec<bfloat, 8>*)(((krow[1] & 0x80000000u) != 0u ? tkb + (krow[1] & 0x7FFFFFFFu) * stkl : kb + krow[1] * skl) + 32 * jj);
+          a2 = *(const device vec<bfloat, 8>*)(((krow[2] & 0x80000000u) != 0u ? tkb + (krow[2] & 0x7FFFFFFFu) * stkl : kb + krow[2] * skl) + 32 * jj);
+          a3 = *(const device vec<bfloat, 8>*)(((krow[3] & 0x80000000u) != 0u ? tkb + (krow[3] & 0x7FFFFFFFu) * stkl : kb + krow[3] * skl) + 32 * jj);
+        }
+#else
+        a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj));
+        a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj));
+        a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj));
+        a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj));
+#endif
         UNROLL for (short j = 0; j < 4; ++j) {
           qa_ct[j] = qa[j];
           qa_ct[4 + j] = qb[j];
@@ -284,6 +402,30 @@
         m = max(m, simd_shuffle_xor(m, ushort(8)));
         const float new_max = max(max_s[i], m);
         float rs = 0.0f;
+#ifdef QSA_NAX_PAGED
+        if (HAS_COLD || PAIR) {
+          const bool row_valid = (new_max > -FLT_MAX * 0.5f);
+          UNROLL for (short f = 0; f < 2; ++f) {
+            UNROLL for (short j = 0; j < 4; ++j) {
+              s[f][4 * i + j] = row_valid ? fast::exp2(s[f][4 * i + j] - new_max) : 0.0f;
+              rs += s[f][4 * i + j];
+            }
+          }
+          rs += simd_shuffle_xor(rs, ushort(1));
+          rs += simd_shuffle_xor(rs, ushort(8));
+          factor[i] = (max_s[i] > -FLT_MAX * 0.5f) ? fast::exp2(max_s[i] - new_max) : 0.0f;
+        } else {
+          UNROLL for (short f = 0; f < 2; ++f) {
+            UNROLL for (short j = 0; j < 4; ++j) {
+              s[f][4 * i + j] = fast::exp2(s[f][4 * i + j] - new_max);
+              rs += s[f][4 * i + j];
+            }
+          }
+          rs += simd_shuffle_xor(rs, ushort(1));
+          rs += simd_shuffle_xor(rs, ushort(8));
+          factor[i] = fast::exp2(max_s[i] - new_max);
+        }
+#else
         UNROLL for (short f = 0; f < 2; ++f) {
           UNROLL for (short j = 0; j < 4; ++j) {
             s[f][4 * i + j] = fast::exp2(s[f][4 * i + j] - new_max);
@@ -293,6 +435,7 @@
         rs += simd_shuffle_xor(rs, ushort(1));
         rs += simd_shuffle_xor(rs, ushort(8));
         factor[i] = fast::exp2(max_s[i] - new_max);
+#endif
         max_s[i] = new_max;
         sum_s[i] = sum_s[i] * factor[i] + rs;
       }
@@ -327,8 +470,19 @@
           }
         }
         UNROLL for (short id = 0; id < TDH; id += 2) {
-          const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id));
-          const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id));
+          vec<bfloat, 8> ra, rb;
+#ifdef QSA_NAX_PAGED
+          if (!any_tail) {
+            ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id));
+            rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id));
+          } else {
+            ra = *(const device vec<bfloat, 8>*)(((krow[2 * f] & 0x80000000u) != 0u ? tvb + (krow[2 * f] & 0x7FFFFFFFu) * stvl : vb + krow[2 * f] * svl) + 16 * id);
+            rb = *(const device vec<bfloat, 8>*)(((krow[2 * f + 1] & 0x80000000u) != 0u ? tvb + (krow[2 * f + 1] & 0x7FFFFFFFu) * stvl : vb + krow[2 * f + 1] * svl) + 16 * id);
+          }
+#else
+          ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id));
+          rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id));
+#endif
           UNROLL for (short j = 0; j < 4; ++j) {
             vb_ct[j] = ra[j];
             vb_ct[4 + j] = rb[j];
@@ -370,9 +524,14 @@
       }
       const size_t pidx = ((size_t(bb) * q_shape[1] + size_t(i == 0 ? h0 : h1)) * size_t(qL) + size_t(i == 0 ? t0 : t1)) * size_t(NSPLIT) + size_t(jsp);
       device float* o = pacc + pidx * D + dh * 128 + fcol;
+#ifdef QSA_NAX_PAGED
+      const bool row_empty = empty || ((HAS_COLD || PAIR) && max_s[i] <= -FLT_MAX * 0.5f);
+#else
+      const bool row_empty = empty;
+#endif
       if (dh == 0 && fn == 0) {
-        pml[pidx * 2]     = empty ? -INFINITY : max_s[i];
-        pml[pidx * 2 + 1] = empty ? 0.0f      : sum_s[i];
+        pml[pidx * 2]     = row_empty ? -INFINITY : max_s[i];
+        pml[pidx * 2 + 1] = row_empty ? 0.0f      : sum_s[i];
       }
       UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
         float4 w0, w1;
@@ -382,8 +541,8 @@
           else if (jj == 1) { e0 = of1[4 * i + j]; e1 = of1[8 + 4 * i + j]; }
           else if (jj == 2) { e0 = of2[4 * i + j]; e1 = of2[8 + 4 * i + j]; }
           else { e0 = of3[4 * i + j]; e1 = of3[8 + 4 * i + j]; }
-          w0[j] = empty ? 0.0f : e0;
-          w1[j] = empty ? 0.0f : e1;
+          w0[j] = row_empty ? 0.0f : e0;
+          w1[j] = row_empty ? 0.0f : e1;
         }
         *(device float4*)(o + 32 * jj)     = w0;
         *(device float4*)(o + 32 * jj + 4) = w1;

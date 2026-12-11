@@ -10,6 +10,7 @@ const MtpCostSource = @import("ev_plan.zig").MtpCostSource;
 const mtpLowAcceptStreak = @import("adaptive.zig").mtpLowAcceptStreak;
 const mtpProbePeriod = @import("planner.zig").mtpProbePeriod;
 const mtpRegimeObserve = @import("regime.zig").mtpRegimeObserve;
+const mflash_pager = @import("../../../../sdk/kv/mflash_pager.zig");
 
 
 /// Minimum kv separation before two anchors can identify B. Below it the
@@ -62,9 +63,18 @@ pub fn mtpExactObserve(self: *Generator, m: u32, accepted: u32) void {
     self.xfm.mtp_depth_acc += 0.02 * (@as(f32, @floatFromInt(@intFromBool(accepted >= 1))) - self.xfm.mtp_depth_acc);
 }
 
-pub fn mtpRoundEndObserve(self: *Generator, m: u32, tokens: u32, two_chunk: bool, m_lo: u32, width_trial: bool, round_ms: f32) void {
+pub fn mtpRoundEndObserve(self: *Generator, m: u32, tokens: u32, two_chunk: bool, m_lo: u32, width_trial: bool, round_ms: f32) bool {
+    if (mflash_pager.configuredRamBytes() != 0 and mflash_pager.takeWarmupSync(self.ctx.cache.mflash_history_id)) {
+        self.mtp_regime_clock = null;
+        self.mtp_serial_clock = null;
+        self.mtp_serial_warm = 0;
+        self.spec_round_prev_width = null;
+        self.spec_round_prev_width2 = null;
+        self.mtp_price.reset();
+        return false;
+    }
     if (self.mtp_serial_accept) self.mtpExactObserve(m, tokens - 1);
-    if (group_planner.enabled() and self.mtp_planner_width != null) return;
+    if (group_planner.enabled() and self.mtp_planner_width != null) return true;
     // An interval spanning a speculative round is neither arm's number.
     self.mtp_serial_clock = null;
     self.mtp_serial_warm = 0;
@@ -96,6 +106,7 @@ pub fn mtpRoundEndObserve(self: *Generator, m: u32, tokens: u32, two_chunk: bool
         self.mtp_low_accept = mtpLowAcceptStreak(self.mtp_low_accept, self.mtp_tok_ema);
     }
     self.specObserveRound(m, wall, tok, ev_planned and !two_chunk, shape_changed);
+    return true;
 }
 
 /// Feed the model's round-cost table (`Transformer.round_cost`, shared

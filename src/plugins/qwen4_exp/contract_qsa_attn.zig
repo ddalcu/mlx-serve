@@ -70,6 +70,18 @@ const nax_split_launch: metal.Launch = .{
     .min_gen = 17,
 };
 
+const nax_paged_split_launch: metal.Launch = .{
+    .name = "msv_qsa_nax_paged_split",
+    .inputs = &.{ "q", "k", "v", "scl", "blocks", "tail_k", "tail_v", "lut" },
+    .outputs = &.{ "pacc", "pml" },
+    .source = gather.QSA_NAX_SOURCE,
+    .header = sparse.QSA_NAX_PAGED_SPLIT_HEADER,
+    .contiguous = false,
+    .tg_bytes = sparse.qsa_nax_split_tg_bytes,
+    .offline = false,
+    .min_gen = 17,
+};
+
 const split_launches = [_]metal.Launch{
     .{ .name = "msv_attn_qsa256_dsplit", .inputs = &.{ "q", "scl", "blocks", "kq", "vq" }, .outputs = &.{ "pacc", "pml" }, .source = sparse.QSA_ATTN_D_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = split_tg, .m1 = 1024, .m2 = 1024 },
     .{ .name = "msv_attn_qsa256_qsplit", .inputs = &.{ "q", "scl", "blocks", "kq", "ksc", "kbi", "vq", "vsc", "vbi" }, .outputs = &.{ "pacc", "pml" }, .source = sparse.QSA_ATTN_Q_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = split_tg, .m1 = 1024, .m2 = 1024 },
@@ -1030,6 +1042,39 @@ test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cac
             const got = (try sparse.qsaSparseAttn(s, p.args[0], &dv, p.args[2], RATIO, SCALE)) orelse return error.Declined;
             defer _ = mlx.mlx_array_free(got);
             try std.testing.expectEqualSlices(u8, try m.bytesOf(&.{got}), ours);
+
+            // Chained `msv_qsa_nax_paged_split` + `msv_attn_qsa256_qmerge` matches `qsaNaxPagedAttend` byte-for-byte.
+            const spilled_b: usize = (shape.n / RATIO) - 1;
+            const lut_vals = try a.alloc(i32, spilled_b);
+            defer a.free(lut_vals);
+            for (lut_vals, 0..) |*lv, bi| lv.* = @intCast(bi);
+            const lut_arr = mlx.mlx_array_new_data(lut_vals.ptr, &[_]c_int{@intCast(spilled_b)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(lut_arr);
+            const tail_start: c_int = @intCast(spilled_b * RATIO);
+            const tail_end: c_int = @intCast(shape.n);
+            const st1 = [_]c_int{ 1, 1, 1, 1 };
+            var tail_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(tail_k);
+            var tail_v = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(tail_v);
+            try mlx.check(mlx.mlx_slice(&tail_k, p.args[3], &[_]c_int{ 0, 0, tail_start, 0 }, 4, &[_]c_int{ 1, HK, tail_end, BD }, 4, &st1, 4, s));
+            try mlx.check(mlx.mlx_slice(&tail_v, p.args[4], &[_]c_int{ 0, 0, tail_start, 0 }, 4, &[_]c_int{ 1, HK, tail_end, BD }, 4, &st1, 4, s));
+            var pg = metal.Geometry{ .grid = .{ q_len * 32, HK * 2, nsplit }, .tg = .{ 32, 2, 1 } };
+            pg.out(&.{ HQ, q_len, nsplit, BD }, .float32);
+            pg.out(&.{ HQ, q_len, nsplit, 2 }, .float32);
+            pg.int("GQA", GQA);
+            pg.int("PAIR", 0);
+            pg.int("NSPLIT", nsplit);
+            pg.int("HAS_COLD", 1);
+            try p.rig.launch(&nax_paged_split_launch, pg, &.{ p.args[0], p.args[3], p.args[4], p.args[1], p.args[2], tail_k, tail_v, lut_arr });
+            var pm = metal.Rig.init(a);
+            defer pm.deinit();
+            try pm.launch(&merge_launch, mg, &.{ p.rig.output(0), p.rig.output(1) });
+            const paged_ours = try a.dupe(u8, pm.outputBytes());
+            defer a.free(paged_ours);
+            const paged_got = (try sparse.qsaNaxPagedAttend(s, p.args[0], p.args[3], p.args[4], tail_k, tail_v, lut_arr, p.args[2], RATIO, SCALE, true)) orelse return error.Declined;
+            defer _ = mlx.mlx_array_free(paged_got);
+            try std.testing.expectEqualSlices(u8, try pm.bytesOf(&.{paged_got}), paged_ours);
         }
     }
     inline for (.{ Kv.q8, Kv.q4 }) |kv| {

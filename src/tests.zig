@@ -306,6 +306,10 @@ test {
     _ = @import("engines/mlx/cache/ssd/disk_tier.zig");
     _ = @import("engines/mlx/cache/ssd/writer.zig");
     _ = @import("engines/mlx/cache/ssd/session_index.zig");
+    _ = @import("sdk/kv/mflash_io.zig");
+    _ = @import("sdk/kv/mflash_planner.zig");
+    _ = @import("sdk/kv/mflash_pager.zig");
+    _ = @import("sdk/kv/mflash_pager_test.zig");
     _ = @import("engines/mlx/cache/boundary.zig");
     _ = @import("host/registry/discovery.zig");
     _ = @import("host/registry/stub_cache.zig");

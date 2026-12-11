@@ -43,6 +43,18 @@ const parts_launch: metal.Launch = .{
     .m2 = 1024,
 };
 
+const parts_paged_launch: metal.Launch = .{
+    .name = "msv_qsa_dec_parts_paged",
+    .inputs = &.{ "q", "scl", "blocks", "k", "v", "lut", "rk", "rv" },
+    .outputs = &.{ "pacc", "pml" },
+    .source = qsa_decode.PARTS_PAGED_SOURCE,
+    .header = qsa_decode.HEADER,
+    .contiguous = false,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
 const merge_launch: metal.Launch = .{
     .name = "msv_qsa_dec_merge",
     .inputs = &.{ "pacc", "pml" },
@@ -706,4 +718,47 @@ test "kernel contract sparse_block: qsa_decode placed passes all 4 device gates 
     try std.testing.expectEqual(@as(usize, 0), tally.failed);
     try std.testing.expectEqual(tally.controls, tally.caught);
     try std.testing.expect(tally.controls >= 1);
+}
+
+test "kernel contract sparse_block: msv_qsa_dec_parts_paged chained launch matches attendPaged byte-for-byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var p = Parts.init(a);
+    defer p.deinit();
+    const kv: usize = 8064;
+    try std.testing.expect(try p.prepare(.{ .rows = 12, .n = kv, .k = BD }, .random, 9002));
+    const nb: usize = kv / RATIO;
+    const lut_vals = try a.alloc(i32, nb);
+    defer a.free(lut_vals);
+    for (lut_vals, 0..) |*lv, bi| lv.* = @intCast(bi);
+    const lut_arr = mlx.mlx_array_new_data(lut_vals.ptr, &[_]c_int{@intCast(nb)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(lut_arr);
+    const gqa: c_int = 12;
+    const hq: c_int = gqa * HK;
+    const ns_p: c_int = @intCast(splits(KB));
+    var g = metal.Geometry{ .grid = .{ ns_p * gqa * 32, HK, 1 }, .tg = .{ gqa * 32, 1, 1 } };
+    g.out(&.{ hq, ns_p, BD }, .float32);
+    g.out(&.{ hq, ns_p, 2 }, .float32);
+    g.dtype("T", .bfloat16);
+    g.int("GQA", gqa);
+    g.int("KB", KB);
+    g.int("RATIO", RATIO);
+    g.int("CH", CH);
+    g.int("NS", ns_p);
+    g.int("USE_LUT", 1);
+    g.int("HAS_RECENT", 0);
+    try p.rig.launch(&parts_paged_launch, g, &.{ p.args[0], p.args[1], p.args[2], p.args[3], p.args[4], lut_arr, p.args[3], p.args[4] });
+    var pa = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pa);
+    var pm = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pm);
+    try mlx.check(mlx.mlx_array_set(&pa, p.rig.output(0)));
+    try mlx.check(mlx.mlx_array_set(&pm, p.rig.output(1)));
+    try p.rig.launch(&merge_launch, Merge.geometryAt(.{ .rows = p.ops.hq, .n = BD, .k = @intCast(ns_p) }).?, &.{ pa, pm });
+    const ours = try a.dupe(u8, p.rig.outputBytes());
+    defer a.free(ours);
+    const y = (try qsa_decode.attendPaged(p.rig.stream(), p.args[0], p.args[3], p.args[4], p.args[2], lut_arr, null, null, RATIO, SCALE)) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(y);
+    const want = try p.rig.bytesOf(&.{y});
+    try std.testing.expectEqualSlices(u8, want, ours);
 }

@@ -1029,6 +1029,15 @@ pub fn initWithOptions(
         break :blk null;
     };
 
+    // Pre-spill prompt KV blocks to MFlashKV in bounded 256 MiB chunks and shed spilled cold rows
+    // from physical GPU RAM before decode starts (so MTP Round 0 never sees a bulk spill and
+    // 1M-context decode runs with only the compact MFlashKV slab resident in RAM).
+    if (xfm.config.indexer_budget > 0) {
+        const qsa_ratio: u32 = if (xfm.config.indexer_compress_ratio > 0) @intCast(xfm.config.indexer_compress_ratio) else 4;
+        const qsa_kb: u32 = xfm.config.indexer_budget / qsa_ratio;
+        ctx.cache.prespillForMFlash(qsa_ratio, qsa_kb, true, xfm.s);
+    }
+
     // Attach the SSM-checkpoint buffer to whichever Generator variant
     // we're about to return. Clears the local list so the errdefer above
     // doesn't double-free. All four init paths below call this once

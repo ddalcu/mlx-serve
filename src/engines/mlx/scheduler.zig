@@ -1296,6 +1296,8 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (slot.sampling.penalized()) return .penalty;
     // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.
     if (slot.ctx.adapter_id != 0) return .adapter;
+    // A KV cache with shed/spilled MFlashKV rows is non-contiguous in RAM and decodes solo.
+    if (slot.cache.hasMFlashSpilled()) return .arch;
     const cfg = slot.model.config orelse return .arch;
     // A DeepSeek-V4.1 model under MLX_SERVE_DSV41_EXACT=solo decodes every request alone: a batched row's bits depend
     // on its company, and the mode promises each request its solo plain decode's tokens.
