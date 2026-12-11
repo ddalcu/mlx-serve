@@ -935,7 +935,7 @@ count...`, `a warm-up the server never leaves idle gives way...`, the qwen4 n-gr
 
 ### A launch option keyed on the model dir was dropped by the engines beside MLX
 
-Defect: `--glp` checked its launch's vector in the MLX engine's load only, so a GGUF routed to ds4 or llama.cpp was
+Defect: `--glp` checked its launch's vector in the MLX engine's load only, so a GGUF served by llama.cpp was
 going to serve unsteered, silently. Cause: every engine beside MLX opens through `Served.openTable`, and nothing
 there knew what the launch armed. The same hole took a media pack: the gen serve path and the load's media fast path
 return before the refusal. Fix: `openTable` refuses a model the launch armed a vector for (`GlpUnsupported`) before
