@@ -558,7 +558,7 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 8;
+const VERSION: i32 = 10;
 pub const Msg = wire.Msg;
 const OP_FORWARD: i32 = 1;
 pub const OP_STOP = wire.OP_STOP;
@@ -1849,6 +1849,16 @@ test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its nex
     try std.testing.expect(exitWaitsForRecv(2, .rows));
     try std.testing.expect(!exitWaitsForRecv(2, .tensor));
     try std.testing.expect(!exitWaitsForRecv(3, .pipeline));
+}
+
+test "dist: a worker's hello joins only at this build's protocol version" {
+    const h: Hello = .{ .avail_mib = 1024, .total_mib = 2048, .name_len = 5 };
+    try std.testing.expectEqual(@as(i32, 2048), (try Hello.parse(h.msg())).total_mib);
+    for ([_]i32{ VERSION - 1, VERSION + 1 }) |v| {
+        var m = h.msg();
+        m[1] = v;
+        try std.testing.expectError(error.DistProtocolMismatch, Hello.parse(m));
+    }
 }
 
 test "tensor step header: one id and the state's gen ride in it" {
