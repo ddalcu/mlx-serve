@@ -619,7 +619,7 @@ pub const Tokenizer = struct {
             const matched = index.longestAt(text[pos..]);
             if (matched) |m| {
                 if (pos > seg_start) {
-                    try self.encodeByteLevelInto(allocator, text[seg_start..pos], base_byte_off + seg_start, out, checkpoints, last_cp_byte);
+                    try self.encodeByteLevelInto(true, allocator, text[seg_start..pos], base_byte_off + seg_start, out, checkpoints, last_cp_byte);
                 }
                 try out.append(allocator, m.id);
                 pos += m.bytes.len;
@@ -629,7 +629,7 @@ pub const Tokenizer = struct {
             }
         }
         if (seg_start < text.len) {
-            try self.encodeByteLevelInto(allocator, text[seg_start..], base_byte_off + seg_start, out, checkpoints, last_cp_byte);
+            try self.encodeByteLevelInto(true, allocator, text[seg_start..], base_byte_off + seg_start, out, checkpoints, last_cp_byte);
         }
     }
 
@@ -900,17 +900,18 @@ pub const Tokenizer = struct {
         var all_ids = std.ArrayList(u32).empty;
         errdefer all_ids.deinit(allocator);
         var dummy_last: usize = 0;
-        try self.encodeByteLevelInto(allocator, text, 0, &all_ids, null, &dummy_last);
+        try self.encodeByteLevelInto(false, allocator, text, 0, &all_ids, undefined, &dummy_last);
         return all_ids.toOwnedSlice(allocator);
     }
 
     fn encodeByteLevelInto(
         self: *const Tokenizer,
+        comptime want_cp: bool,
         allocator: std.mem.Allocator,
         text: []const u8,
         base_byte_off: usize,
         all_ids: *std.ArrayList(u32),
-        checkpoints: ?*std.ArrayList(PrefixCheckpoint),
+        checkpoints: if (want_cp) *std.ArrayList(PrefixCheckpoint) else void,
         last_cp_byte: *usize,
     ) !void {
         var words = std.ArrayList([]const u8).empty;
@@ -931,13 +932,13 @@ pub const Tokenizer = struct {
         var byte_pos: usize = 0;
         var prev_ended_nl = false;
         for (words.items) |word| {
-            if (checkpoints) |cps| {
+            if (want_cp) {
                 const abs_off = base_byte_off + byte_pos;
                 if (prev_ended_nl and word.len > 0 and std.ascii.isAlphabetic(word[0]) and
                     abs_off >= last_cp_byte.* + PREFIX_CHECKPOINT_STRIDE and
                     all_ids.items.len > 0 and all_ids.items.len <= std.math.maxInt(u32))
                 {
-                    try cps.append(allocator, .{
+                    try checkpoints.append(allocator, .{
                         .byte_off = @intCast(abs_off),
                         .tok_off = @intCast(all_ids.items.len),
                     });
@@ -949,6 +950,7 @@ pub const Tokenizer = struct {
                 const s = got.value_ptr.*;
                 try all_ids.ensureUnusedCapacity(allocator, s.len);
                 all_ids.appendSliceAssumeCapacity(all_ids.items[s.at..][0..s.len]);
+                if (!want_cp) continue;
             } else {
                 got.value_ptr.* = .{ .at = @intCast(all_ids.items.len), .len = 0 };
                 unicode_str.clearRetainingCapacity();
@@ -961,8 +963,10 @@ pub const Tokenizer = struct {
                 try all_ids.appendSlice(allocator, word_ids.items);
                 got.value_ptr.len = @intCast(word_ids.items.len);
             }
-            byte_pos += word.len;
-            prev_ended_nl = word.len > 0 and word[word.len - 1] == '\n';
+            if (want_cp) {
+                byte_pos += word.len;
+                prev_ended_nl = word.len > 0 and word[word.len - 1] == '\n';
+            }
         }
     }
 
