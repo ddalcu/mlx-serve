@@ -10570,6 +10570,57 @@ test "dsv41 engram: 928-thread group covers D=5120 in registers for both engram 
     for (want_abl, got_abl) |a, b| try testing.expectApproxEqAbs(a, b, 2e-2);
 }
 
+test "dsv41 engram: an ablation that leaves Engram out writes it as none does; a layered one ablates by its layer's row" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const d: usize = 128;
+    var m: Dsv41Model = undefined;
+    m.cfg = .{};
+    m.cfg.dsv4_hc_mult = 4;
+    m.cfg.hidden_size = @intCast(d);
+    m.act = .bfloat16;
+    m.ablation = null;
+    m.engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ENGRAM_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
+    m.engram_abl_kernel = try buildKernel("dsv41_engram_abl", &ENGRAM_ABL_INS, &.{"out"}, ENGRAM_ABL_SOURCE, ENGRAM_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.engram_abl_kernel);
+    // The stream, the n-gram rows, wkv, qk and a layered table's rows (the embedding's, layer 0's, layer 1's),
+    // evaluated so every call projects them alike.
+    var t: [5]A = undefined;
+    for ([_][]const c_int{ &.{ 3, 4, ci(d) }, &.{ 3, 64 }, &.{ ci(5 * d), 64 }, &.{ 4, ci(d) }, &.{ 3, ci(d) } }, [_]mlx.mlx_dtype{ .bfloat16, .bfloat16, .bfloat16, .float32, .float32 }, &t, 0..) |sh, dt, *o, i| {
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, 23 + i));
+        var r = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&r, sh.ptr, sh.len, dt, 0, 1, key, sc.s));
+        o.* = try sc.keep(r);
+        try mlx.check(mlx.mlx_array_eval(r));
+    }
+    const e: EngramLayer = .{ .layer = 1, .wkv = .{ .w = t[2] }, .qk = t[3], .table = undefined };
+    const rows = try sc.div(t[4], try sc.op1(mlx.mlx_sqrt, try sc.sum(try sc.op1(mlx.mlx_square, t[4]), -1, true)));
+    const own = try sc.reshape(try sc.slice(rows, 0, 2, 3), &.{ci(d)});
+    const one: abl.Ablation = .{ .r = own, .col = try sc.reshape(own, &.{ ci(d), 1 }), .s = try sc.f(1), .strength = 1 };
+    const plain = try hostF32(try engramApply(&sc, &m, &e, t[0], t[1]));
+    defer gpa.free(plain);
+    var left_out = one;
+    left_out.sites = @intFromEnum(abl.Site.embed) | @intFromEnum(abl.Site.attn) | @intFromEnum(abl.Site.ffn);
+    m.ablation = left_out;
+    const kept = try hostF32(try engramApply(&sc, &m, &e, t[0], t[1]));
+    defer gpa.free(kept);
+    try testing.expectEqualSlices(f32, plain, kept);
+    // Layer 1 reads and writes its own row (row 2), on the op chain, never the fused kernel's one row.
+    m.ablation = .{ .r = rows, .col = rows, .s = one.s, .rows = 3, .strength = 1 };
+    const got = try hostF32(try engramApply(&sc, &m, &e, t[0], t[1]));
+    defer gpa.free(got);
+    const kv = try engramWkv(&sc, &e, t[1]);
+    const want = try hostF32(try engramGate(&sc, &m, e.qk, t[0], try abl.ablateValueWith(&sc, one, e.layer, kv, 4 * d)));
+    defer gpa.free(want);
+    try testing.expect(!std.mem.eql(f32, want, plain));
+    try testing.expectEqualSlices(f32, want, got);
+}
+
 test "dsv41 wide attention: the f16 core and the matrix-unit core give the f32 chain's heads at the release's span shape" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     // Bar: per (row, head) cosine, norm ratio and peak error against the f32 chain, both read in f32.
