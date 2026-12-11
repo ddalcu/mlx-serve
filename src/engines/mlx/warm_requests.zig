@@ -436,7 +436,7 @@ pub fn tick(sch: *Scheduler) void {
                     log.warn("[rounds] the round timing took too long: its progress is kept and a later idle window finishes it\n", .{});
                     return;
                 }
-                log.warn("[rounds] the round timing {s}: the drafter stays off until the model loads again\n", .{how})
+                log.warn("[rounds] the round timing {s}: the drafter stays off until the model loads again\n", .{how});
             } else
                 log.warn("Warm request {d} of {d} {s}; the first prompts compile what is left.\n", .{ w.step - w.verify_rows + 1, w.requests, how });
             end(sch, w, true);
