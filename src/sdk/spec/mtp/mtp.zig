@@ -5259,7 +5259,7 @@ test "rerankCoarseRows: 2-bit batched readout matches per-row qmm" {
     var triple = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(triple);
     try mlx.check(mlx.mlx_quantize(&triple, w_bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(2), "affine", .{}, s));
-    var rc: RerankCoarse = .{ .q = .{}, .bits = 2, .group_size = 64, .rows = V };
+    var rc: RerankCoarse = .{ .q = .{ .w = mlx.mlx_array_new(), .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new() }, .bits = 2, .group_size = 64, .rows = V };
     defer rc.deinit();
     try mlx.check(mlx.mlx_vector_array_get(&rc.q.w, triple, 0));
     try mlx.check(mlx.mlx_vector_array_get(&rc.q.s, triple, 1));
