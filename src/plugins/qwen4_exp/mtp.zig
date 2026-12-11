@@ -1002,8 +1002,11 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     defer if (ctx.head_rope_pos.ctx != null) {
         _ = mlx.mlx_array_free(ctx.head_rope_pos);
     };
+    const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
+    const block_topk: c_int = if (cfg.indexer_compress_ratio > 0) @intCast(@divTrunc(cfg.indexer_budget, cfg.indexer_compress_ratio)) else 0;
     const use_draft_scratch = if (place) |p|
-        !live.cache.config.isQuant() and seq_len == 1 and live.cache.entries[li].initialized and
+        naxAvailable() and !live.cache.config.isQuant() and seq_len == 1 and live.cache.entries[li].initialized and
+            cfg.head_dim == 256 and cfg.indexer_compress_ratio > 0 and @rem(64, cfg.indexer_compress_ratio) == 0 and block_topk >= 8 and
             @as(c_int, @intCast(live.seq_offset.*)) == p.dead_end and
             p.dead_end >= @as(c_int, @intCast(cfg.indexer_budget)) + @as(c_int, @intCast(cfg.indexer_compress_ratio)) and
             p.draft_len < @import("../../sdk/blocks/attention/sparse_block/decode.zig").MAX_PLACED_PAST_DEAD and

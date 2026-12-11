@@ -347,6 +347,7 @@ pub fn gatedFullAttnProjected(
             const kvec = mlx.mlx_vector_array_new_data(&kparts, 2);
             defer _ = mlx.mlx_vector_array_free(kvec);
             var kcat = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(kcat);
             try mlx.check(mlx.mlx_concatenate_axis(&kcat, kvec, 2, self.s));
             _ = mlx.mlx_array_free(hp.draft_k);
             hp.draft_k = kcat;
@@ -355,6 +356,7 @@ pub fn gatedFullAttnProjected(
             const vvec = mlx.mlx_vector_array_new_data(&vparts, 2);
             defer _ = mlx.mlx_vector_array_free(vvec);
             var vcat = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(vcat);
             try mlx.check(mlx.mlx_concatenate_axis(&vcat, vvec, 2, self.s));
             _ = mlx.mlx_array_free(hp.draft_v);
             hp.draft_v = vcat;
