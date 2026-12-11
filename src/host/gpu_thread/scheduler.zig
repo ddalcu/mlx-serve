@@ -36,7 +36,7 @@ const CacheImportRequest = requests.CacheImportRequest;
 const CacheImportOutcome = requests.CacheImportOutcome;
 
 /// Most slots one batched decode tick advances.
-pub const MAX_BATCH_GROUP = 64;
+pub const MAX_BATCH_GROUP = @import("../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 
 /// Why a slot decodes serially beside company (`decode_serial_total{reason}`).
 pub const BatchVerdict = enum {

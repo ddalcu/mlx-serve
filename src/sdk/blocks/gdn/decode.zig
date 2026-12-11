@@ -8,6 +8,8 @@
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
+const MAX_BATCH_ROWS = @import("../../bases/run.zig").MAX_BATCH_ROWS;
 const log = @import("../../util/log.zig");
 const rht = @import("../../quant/hadamard/rht.zig");
 
@@ -135,7 +137,13 @@ pub const Outputs = struct { rot: mlx.mlx_array, conv_state: mlx.mlx_array, ssm_
 
 const CfgKey = struct { g: Geometry, dt: mlx.mlx_dtype, st: mlx.mlx_dtype };
 var cfg_key: ?CfgKey = null;
-var cfg1: [65]mlx.mlx_fast_metal_kernel_config = @splat(.{ .ctx = null });
+/// Batch ceiling for `recur` (`seq_len == 1`): NAX Macs scale up to `MAX_BATCH_ROWS`;
+/// non-NAX Macs keep the measured 16-row ceiling.
+pub fn recurMaxBatch() c_int {
+    return if (naxAvailable()) MAX_BATCH_ROWS else 16;
+}
+
+var cfg1: [MAX_BATCH_ROWS + 1]mlx.mlx_fast_metal_kernel_config = @splat(.{ .ctx = null });
 const Cfg2Key = struct { vd: c_int, dv: c_int, dt: mlx.mlx_dtype, block: c_int };
 var cfg2_key: ?Cfg2Key = null;
 var cfg2: mlx.mlx_fast_metal_kernel_config = .{ .ctx = null };
@@ -199,7 +207,7 @@ pub fn recur(g: Geometry, in: Inputs, s: mlx.mlx_stream) !?Recur {
     const st = mlx.mlx_array_dtype(in.ssm_state);
     if (st != dt and st != .float32) return null;
     const qkv_sh = mlx.getShape(in.qkv);
-    if (qkv_sh.len != 3 or qkv_sh[0] < 1 or qkv_sh[0] > 64) return null;
+    if (qkv_sh.len != 3 or qkv_sh[0] < 1 or qkv_sh[0] > recurMaxBatch()) return null;
     const batch = qkv_sh[0];
     if (!inputsFitBatch(g, batch, 1, in, false)) return null;
     if (k1_cache == null) k1_cache = try makeKernel("msv_gdn_decode_recur", &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale" }, &.{ "y", "conv_out", "state_out" }, K1_SOURCE, HEADER);

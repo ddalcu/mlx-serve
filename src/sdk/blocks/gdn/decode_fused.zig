@@ -6,6 +6,8 @@ const env = @import("../../../env.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
+const MAX_BATCH_ROWS = @import("../../bases/run.zig").MAX_BATCH_ROWS;
 const attn256RandBf16Scaled = @import("../attention/attn256.zig").attn256RandBf16Scaled;
 const sigmoidTableFor = @import("../mlp/fused_activations.zig").sigmoidTableFor;
 
@@ -386,7 +388,7 @@ fn normGate(
     if (dv != 128 or !mlx.streamOnGpuDevice(s)) return null;
     const prefill = promptRows(prompt, seq, batch) or gdnPrefillFusedFor(seq, batch);
     if (!prefill and !gdnDecodeFusedEnabled()) return null;
-    const batch_decode = seq == 1 and batch >= 1 and batch <= 64;
+    const batch_decode = seq == 1 and batch >= 1 and batch <= (if (naxAvailable()) MAX_BATCH_ROWS else GDN_FUSED_MAX_ROWS);
     if (!prefill and !batch_decode and (seq < 1 or seq > GDN_FUSED_MAX_ROWS or batch < 1 or batch * seq > GDN_FUSED_MAX_ROWS)) return null;
     const dt = mlx.mlx_array_dtype(y);
     inline for (.{ y, z, norm_w }, 0..) |arr, i| {
