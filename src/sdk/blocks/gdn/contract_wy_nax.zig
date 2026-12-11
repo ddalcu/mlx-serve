@@ -312,8 +312,8 @@ const WyFixture = struct {
 };
 
 const served_shapes = [_]Shape{
-    .{ .rows = 256, .n = HV, .k = DK },
-    .{ .rows = 317, .n = HV, .k = DK },
+    .{ .rows = 1024, .n = HV, .k = DK },
+    .{ .rows = 1085, .n = HV, .k = DK },
 };
 
 pub fn register(set: *kc.Set) !void {

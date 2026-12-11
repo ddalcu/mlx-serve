@@ -22,7 +22,9 @@ pub const GDN_WY_CHUNK: c_int = 64;
 pub const GDN_WY_NS: c_int = 4;
 pub const GDN_WY_PREP_NSG: c_int = 4;
 pub const GDN_WY_SCAN_NSG: c_int = 8;
-pub const GDN_WY_MIN_SEQ: c_int = 256;
+/// Minimum sequence length for WY-NAX prefill: below 1024 tokens (16 chunks of C=64), single-dispatch
+/// `gdn_pipelined` avoids the two-pass launch and M/P/G staging overhead on short / late-join prefills.
+pub const GDN_WY_MIN_SEQ: c_int = 1024;
 
 /// Threadgroup SRAM footprints for Gate 5 chip-limit checking.
 pub const GDN_WY_PREP_TG_BYTES: usize = 2 * 64 * 4 + 2 * 64 * 4 + 64 * 64 * 4 + 64 * 64 * 2;
@@ -207,9 +209,9 @@ pub fn gdnWyNax(
 
 test "gdnWyNaxEligible gates on NAX and geometry" {
     try testing.expect(!gdnWyNaxEligible(8192, 1, 16, 32, 128, 128, .bfloat16, .float32, .bfloat16, false));
-    try testing.expect(!gdnWyNaxEligible(128, 1, 16, 32, 128, 128, .bfloat16, .float32, .bfloat16, true));
+    try testing.expect(!gdnWyNaxEligible(512, 1, 16, 32, 128, 128, .bfloat16, .float32, .bfloat16, true));
     try testing.expect(!gdnWyNaxEligible(8192, 1, 16, 48, 128, 128, .bfloat16, .float32, .bfloat16, true));
-    try testing.expect(gdnWyNaxEligible(256, 1, 16, 32, 128, 128, .bfloat16, .float32, .bfloat16, true));
+    try testing.expect(gdnWyNaxEligible(1024, 1, 16, 32, 128, 128, .bfloat16, .float32, .bfloat16, true));
     try testing.expect(gdnWyNaxEligible(8192, 1, 16, 32, 128, 128, .bfloat16, .float32, .bfloat16, true));
 }
 
@@ -220,7 +222,7 @@ test "gdnWyNax matches gdn_pipelined across aligned, odd-tail, and non-zero stat
     var prng = std.Random.DefaultPrng.init(0x6D4_0123);
     const rnd = prng.random();
 
-    for ([_]c_int{ 256, 317, 1024 }) |t_len| {
+    for ([_]c_int{ 1024, 1085 }) |t_len| {
         const hk: c_int = 16;
         const hv: c_int = 32;
         const dk: c_int = 128;
