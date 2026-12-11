@@ -261,6 +261,7 @@ test "kernel contract sparse_block: qsa_select's declared launches, chained, are
     var single = Select.init(a, .single);
     defer single.deinit();
     for ([_]Shape{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 8, .n = 28604, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB }, .{ .rows = 256, .n = 40960, .k = KB } }) |shape| {
+        if (shape.rows == 8 and shape.n == 28604 and !@import("../../../../mlx/device.zig").naxAvailable()) continue;
         try std.testing.expect(try single.prepare(shape, .random, 5));
         try single.run();
         const ours = try a.dupe(u8, single.rig.outputBytes());

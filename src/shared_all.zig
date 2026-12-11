@@ -21,6 +21,7 @@ pub const cells = .{
     @import("plugins/deepseek_v41/prompt/transient_keep.zig").shared_state,
     @import("sdk/host_process.zig").process_shared,
     @import("sdk/host_process.zig").published,
+    @import("sdk/host.zig").buffer_split_shared,
     @import("host/http/server.zig").serverState_shared,
     @import("host/http/server.zig").launch_shared,
     @import("sdk/util/system.zig").memory_overrides_shared,

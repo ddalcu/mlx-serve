@@ -157,39 +157,10 @@ const Rec = struct {
 
 /// MLX's command-buffer MB split during batched decode: at long contexts each slot's KV cache
 /// buffer is 68–268 MB, so MLX's 50 MB device default commits a separate Metal command buffer on
-/// every slot's `SliceUpdate` (320–640 tiny commits/tick at 64K–128K). Lifting to 512 MB lets
-/// batched decode pack multiple slots per command buffer without stalling prefill or solo steps.
+/// every slot's `SliceUpdate`. Lifting to 512 MB via the process-wide `sdk_host.BufferSplit`
+/// keeps batched decode slots packed without interfering with other loaded models or non-batched ticks.
 pub const command_buffer_mb: i32 = 512;
-
-/// The host's MB split as load found it, moved per forward (`follow`) and restored at unload;
-/// a no-op on hosts without `command_buffer_limits`. Never lowers a higher host/user setting.
-const BufferSplit = struct {
-    gpu: ?*const sdk_host.abi.HostGpu = null,
-    prev_mb: i32 = 0,
-    lifted: bool = false,
-
-    fn of(raw: ?*const anyopaque) BufferSplit {
-        const h = sdk_host.Host.of(raw) catch return .{};
-        const set = h.commandBufferLimits() orelse return .{};
-        var prev_ops: i32 = 0;
-        var prev_mb: i32 = 0;
-        if (!set(h.gpu().ctx, 0, 0, &prev_ops, &prev_mb).isOk()) return .{};
-        return .{ .gpu = h.gpu(), .prev_mb = prev_mb };
-    }
-
-    fn follow(sp: *BufferSplit, batched_decode: bool) void {
-        const g = sp.gpu orelse return;
-        if (batched_decode == sp.lifted) return;
-        const target = if (batched_decode) @max(sp.prev_mb, command_buffer_mb) else sp.prev_mb;
-        if (target == sp.prev_mb and batched_decode) {
-            sp.lifted = true;
-            return;
-        }
-        var ops_now: i32 = 0;
-        var mb_now: i32 = 0;
-        if (g.command_buffer_limits(g.ctx, 0, target, &ops_now, &mb_now).isOk()) sp.lifted = batched_decode;
-    }
-};
+const BufferSplit = sdk_host.BufferSplit;
 
 pub const Model = struct {
     cfg: model.ModelConfig,
@@ -277,7 +248,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .expert_quant = config.of(ctx.parsed).expert_quant,
     });
     m.trunk.prepare();
-    m.split = BufferSplit.of(ctx.host);
+    m.split = BufferSplit.of(ctx.host, command_buffer_mb);
     return m;
 }
 
@@ -750,7 +721,9 @@ test "qwen4_exp BufferSplit: lifts MB limit on batched decode, restores on non-b
     // Default 50 MB host: lifts to 512 MB on batched decode, no-ops on repeat, restores to 50 MB on prefill/unload.
     State.cur_mb = 50;
     State.calls = 0;
-    var sp = BufferSplit.of(fh.host());
+    defer BufferSplit.resetForTest();
+    BufferSplit.resetForTest();
+    var sp = BufferSplit.of(fh.host(), command_buffer_mb);
     try std.testing.expectEqual(@as(i32, 50), sp.prev_mb);
     try std.testing.expect(!sp.lifted);
     try std.testing.expectEqual(@as(usize, 1), State.calls);
@@ -773,7 +746,8 @@ test "qwen4_exp BufferSplit: lifts MB limit on batched decode, restores on non-b
     // Higher host/user MB setting (e.g. 1024 MB) is never lowered.
     State.cur_mb = 1024;
     State.calls = 0;
-    var sp_hi = BufferSplit.of(fh.host());
+    BufferSplit.resetForTest();
+    var sp_hi = BufferSplit.of(fh.host(), command_buffer_mb);
     try std.testing.expectEqual(@as(i32, 1024), sp_hi.prev_mb);
     sp_hi.follow(true);
     try std.testing.expect(sp_hi.lifted);
@@ -783,7 +757,7 @@ test "qwen4_exp BufferSplit: lifts MB limit on batched decode, restores on non-b
     try std.testing.expectEqual(@as(i32, 1024), State.cur_mb);
 
     // Null host handle is a clean no-op.
-    var sp_null = BufferSplit.of(null);
+    var sp_null = BufferSplit.of(null, command_buffer_mb);
     sp_null.follow(true);
     sp_null.follow(false);
     try std.testing.expect(!sp_null.lifted);

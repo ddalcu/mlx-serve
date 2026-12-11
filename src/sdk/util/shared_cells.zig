@@ -6,6 +6,7 @@ const std = @import("std");
 
 pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "ane_offload", "sdk/ane/offload.zig" },
+    .{ "buffer_split", "sdk/host.zig" },
     .{ "cluster_state", "engines/mlx/cluster/distributed.zig" },
     .{ "decode_attn_quant_cli", "sdk/blocks/attention/decode_attn_quant.zig" },
     .{ "decode_profile", "engines/mlx/diag/profile.zig" },

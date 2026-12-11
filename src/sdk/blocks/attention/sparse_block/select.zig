@@ -315,10 +315,11 @@ pub fn selectPicks(a: std.mem.Allocator, s: mlx.mlx_stream, b: Blocks, scores: m
 // live, +4% at 40k blocks and +18% serial at 200k); 2*G*K <= nb (16k blocks at G=16) keeps
 // the candidate list smaller than the row it replaces and is the design's hard minimum.
 pub const QSA_SELECT_SPLIT_MIN_NB: c_int = 24576;
-/// Multi-row decode/verify sheets (`rows >= QSA_SELECT_SPLIT_BATCHED_MIN_ROWS`) already occupy
+/// Batched decode sheets (`rows >= QSA_SELECT_SPLIT_BATCHED_MIN_ROWS`) on NAX already occupy
 /// multiple GPU clusters with one threadgroup per row, so the 2-pass 16-way split only beats
 /// single-pass 8-bit radix select once rows exceed this larger block floor (~196K tokens).
-pub const QSA_SELECT_SPLIT_BATCHED_MIN_ROWS: c_int = 4;
+/// Solo MTP/DFlash verify widths (`rows < 8`) and non-NAX Macs keep `QSA_SELECT_SPLIT_MIN_NB`.
+pub const QSA_SELECT_SPLIT_BATCHED_MIN_ROWS: c_int = 8;
 pub const QSA_SELECT_SPLIT_BATCHED_MIN_NB: c_int = 49152;
 pub const QSA_SELECT_SPLIT_MAX_ROWS: c_int = 15;
 pub const QSA_SELECT_SPLIT_G: c_int = 16;
@@ -340,7 +341,7 @@ pub fn qsaSelectSplitEnabled() bool {
 
 pub fn qsaSelectSplitServes(rows: c_int, nb: c_int, kb: c_int) bool {
     if (rows < 1 or rows > QSA_SELECT_SPLIT_MAX_ROWS) return false;
-    const min_nb: c_int = if (rows >= QSA_SELECT_SPLIT_BATCHED_MIN_ROWS) QSA_SELECT_SPLIT_BATCHED_MIN_NB else QSA_SELECT_SPLIT_MIN_NB;
+    const min_nb: c_int = if (naxAvailable() and rows >= QSA_SELECT_SPLIT_BATCHED_MIN_ROWS) QSA_SELECT_SPLIT_BATCHED_MIN_NB else QSA_SELECT_SPLIT_MIN_NB;
     if (nb < min_nb) return false;
     if (kb <= 0 or kb > nb) return false;
     const span = std.math.mul(c_int, kb, QSA_SELECT_SPLIT_G) catch return false;
@@ -940,12 +941,11 @@ test "qsa select split: declines above the width floor and below the nb floor" {
     try testing.expect(!qsaSelectSplitServes(32, 262144, k));
     try testing.expect(!qsaSelectSplitServes(1, 24575, k));
     try testing.expect(qsaSelectSplitServes(1, 24576, k));
-    try testing.expect(qsaSelectSplitServes(3, 24576, k));
+    try testing.expect(qsaSelectSplitServes(7, 24576, k));
     try testing.expect(qsaSelectSplitServes(1, 32768, k));
-    try testing.expect(!qsaSelectSplitServes(4, 24576, k));
-    try testing.expect(!qsaSelectSplitServes(8, 28604, k));
-    try testing.expect(!qsaSelectSplitServes(12, 49151, k));
-    try testing.expect(qsaSelectSplitServes(4, 49152, k));
+    try testing.expectEqual(!naxAvailable(), qsaSelectSplitServes(8, 28604, k));
+    try testing.expectEqual(!naxAvailable(), qsaSelectSplitServes(12, 49151, k));
+    try testing.expect(qsaSelectSplitServes(8, 49152, k));
     try testing.expect(qsaSelectSplitServes(12, 49152, k));
     try testing.expect(!qsaSelectSplitServes(15, 2048, k));
     try testing.expect(!qsaSelectSplitServes(0, 65536, k));
@@ -989,7 +989,7 @@ test "qsa select split: declines above the width floor and below the nb floor" {
     try Run.once(s, ta, 1, 24576);
     try testing.expect(qsa_select_used_split);
     try Run.once(s, ta, 8, 28604);
-    try testing.expect(!qsa_select_used_split);
+    try testing.expectEqual(!naxAvailable(), qsa_select_used_split);
     try Run.once(s, ta, 8, 49152);
     try testing.expect(qsa_select_used_split);
 }
