@@ -724,12 +724,9 @@ test "qwen4_exp BufferSplit: lifts MB limit on batched decode, restores on non-b
     defer BufferSplit.resetForTest();
     BufferSplit.resetForTest();
     var sp = BufferSplit.of(fh.host(), command_buffer_mb);
-    try std.testing.expectEqual(@as(i32, 50), sp.prev_mb);
-    try std.testing.expect(!sp.lifted);
-    try std.testing.expectEqual(@as(usize, 1), State.calls);
+    try std.testing.expectEqual(@as(usize, 0), State.calls);
 
     sp.follow(true);
-    try std.testing.expect(sp.lifted);
     try std.testing.expectEqual(command_buffer_mb, State.cur_mb);
     try std.testing.expectEqual(@as(usize, 2), State.calls);
 
@@ -739,7 +736,6 @@ test "qwen4_exp BufferSplit: lifts MB limit on batched decode, restores on non-b
 
     // Non-batched forward or unload restores the host's previous MB limit.
     sp.follow(false);
-    try std.testing.expect(!sp.lifted);
     try std.testing.expectEqual(@as(i32, 50), State.cur_mb);
     try std.testing.expectEqual(@as(usize, 3), State.calls);
 
@@ -748,9 +744,7 @@ test "qwen4_exp BufferSplit: lifts MB limit on batched decode, restores on non-b
     State.calls = 0;
     BufferSplit.resetForTest();
     var sp_hi = BufferSplit.of(fh.host(), command_buffer_mb);
-    try std.testing.expectEqual(@as(i32, 1024), sp_hi.prev_mb);
     sp_hi.follow(true);
-    try std.testing.expect(sp_hi.lifted);
     try std.testing.expectEqual(@as(i32, 1024), State.cur_mb);
     try std.testing.expectEqual(@as(usize, 1), State.calls);
     sp_hi.follow(false);
@@ -760,5 +754,5 @@ test "qwen4_exp BufferSplit: lifts MB limit on batched decode, restores on non-b
     var sp_null = BufferSplit.of(null, command_buffer_mb);
     sp_null.follow(true);
     sp_null.follow(false);
-    try std.testing.expect(!sp_null.lifted);
+    try std.testing.expect(sp_null.gpu == null);
 }

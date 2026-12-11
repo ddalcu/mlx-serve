@@ -276,7 +276,7 @@ test "sdk host BufferSplit: one process base across two models, never lowers hig
             prev_ops.* = 50;
             prev_mb.* = mb;
             if (new_mb > 0) mb = new_mb;
-            return abi.Verdict.ok();
+            return abi.Verdict.ok;
         }
     };
     defer BufferSplit.resetForTest();
