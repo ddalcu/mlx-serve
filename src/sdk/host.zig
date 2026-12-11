@@ -4,6 +4,63 @@
 
 const std = @import("std");
 pub const abi = @import("../abi/host.zig");
+const Shared = @import("util/shared.zig").Shared;
+const log = @import("util/log.zig");
+
+const BufferSplitState = struct {
+    base_mb: i32 = 0,
+    active_mb: i32 = 0,
+    logged: bool = false,
+};
+
+pub const buffer_split_shared = Shared(BufferSplitState, "buffer_split", .{}, @This());
+
+/// Process-wide command-buffer MB split coordinator shared across loaded models (`qwen4_exp`,
+/// `inkling2`, etc.). Records the host's base value once while unlifted so loading a second model
+/// during an active lift never snapshots the lifted value as the base, and never lowers a higher
+/// host/user setting.
+pub const BufferSplit = struct {
+    gpu: ?*const abi.HostGpu = null,
+    target_mb: i32 = 0,
+
+    pub fn of(raw: ?*const anyopaque, target_mb: i32) BufferSplit {
+        const h = Host.of(raw) catch return .{};
+        if (h.commandBufferLimits() == null) return .{};
+        return .{ .gpu = h.gpu(), .target_mb = target_mb };
+    }
+
+    pub fn follow(sp: *BufferSplit, lift: bool) void {
+        const g = sp.gpu orelse return;
+        const st = buffer_split_shared.get();
+        var ops_now: i32 = 0;
+        var mb_now: i32 = 0;
+        if (!lift) {
+            if (st.active_mb == 0) return;
+            if (g.command_buffer_limits(g.ctx, 0, st.base_mb, &ops_now, &mb_now).isOk()) {
+                st.active_mb = 0;
+            }
+            return;
+        }
+        if (st.active_mb == 0) {
+            if (!g.command_buffer_limits(g.ctx, 0, 0, &ops_now, &mb_now).isOk()) return;
+            st.base_mb = mb_now;
+        }
+        const want = @max(st.base_mb, sp.target_mb);
+        if (want <= st.base_mb) return;
+        if (st.active_mb == want) return;
+        if (g.command_buffer_limits(g.ctx, 0, want, &ops_now, &mb_now).isOk()) {
+            st.active_mb = want;
+            if (!st.logged) {
+                st.logged = true;
+                log.info("[cmdbuf] lifted command-buffer MB split: {d} -> {d}\n", .{ st.base_mb, want });
+            }
+        }
+    }
+
+    pub fn resetForTest() void {
+        buffer_split_shared.get().* = .{};
+    }
+};
 
 pub const Host = struct {
     t: *const abi.Host,
@@ -210,4 +267,43 @@ test "sdk host: a log line is formatted only when its level is on, and cut at 4 
     const long: [5000]u8 = @splat('x');
     h.log(.warn, "{s}", .{long});
     try testing.expectEqual(@as(usize, 4096), fake.last().len);
+}
+
+test "sdk host BufferSplit: one process base across two models, never lowers higher host limit" {
+    const Limits = struct {
+        var mb: i32 = 50;
+        fn set(_: ?*anyopaque, _: i32, new_mb: i32, prev_ops: *i32, prev_mb: *i32) callconv(.c) abi.Verdict {
+            prev_ops.* = 50;
+            prev_mb.* = mb;
+            if (new_mb > 0) mb = new_mb;
+            return abi.Verdict.ok;
+        }
+    };
+    defer BufferSplit.resetForTest();
+    BufferSplit.resetForTest();
+    Limits.mb = 50;
+    var fake: FakeHost = undefined;
+    fake.init(.{});
+    fake.gpu_table.command_buffer_limits = Limits.set;
+
+    var model_a = BufferSplit.of(fake.host(), 512);
+    model_a.follow(true);
+    try testing.expectEqual(@as(i32, 512), Limits.mb);
+
+    // Model B loads while Model A is lifted: must NOT snapshot 512 as base.
+    var model_b = BufferSplit.of(fake.host(), 200);
+    model_b.follow(false);
+    try testing.expectEqual(@as(i32, 50), Limits.mb);
+
+    model_b.follow(true);
+    try testing.expectEqual(@as(i32, 200), Limits.mb);
+    model_a.follow(false);
+    try testing.expectEqual(@as(i32, 50), Limits.mb);
+
+    // Higher host/user limit is never lowered.
+    Limits.mb = 1024;
+    model_a.follow(true);
+    try testing.expectEqual(@as(i32, 1024), Limits.mb);
+    model_a.follow(false);
+    try testing.expectEqual(@as(i32, 1024), Limits.mb);
 }
