@@ -41,9 +41,8 @@ pub const DEFAULT_STEPS = 15;
 /// Characters of prompt + lyrics the LM's user turn holds.
 pub const MAX_TEXT = 4096;
 
-/// A song's working set beyond the weights, measured on an 8 GB M1 (footprint over the loaded engine): ~3 GB for 30 s
-/// and for 40 s alike. The LM's caches stay small at these lengths; the DiT's activations and one FP16 decoder chunk
-/// at its widest map set the peak, and the decoder's is the same for any length.
+/// A song's working set beyond the weights at any length: one FP16 decoder chunk at its widest map, the DiT's fixed
+/// buffers and the LM's caches, which stay small.
 pub const request_base_bytes: u64 = 3 * 1024 * 1024 * 1024;
 /// What each second adds: the DiT's activations over 25 more frames (the 16-head GDN and the attention scores in
 /// chunks), ~6 GB over the 15000 frames of the 600 s cap.
@@ -63,7 +62,7 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
 
 /// The parts this engine keeps, not the repo's other LM exports or the draft model: the LM's checkpoint at 4 bits
 /// (quantized at load in groups of 64, 4.5 bits a weight; the bf16 source is freed layer by layer), the DiT as
-/// stored, the decoder's f32 weights at half in FP16. Measured: 6.8 GB tracked once loaded.
+/// stored, the decoder's f32 weights at half in FP16.
 pub fn residentBytes(dir: *const abi.PackDir) u64 {
     const lm = bill.safetensorsIn(dir, "lm");
     const dit = bill.safetensorsIn(dir, "dit");
