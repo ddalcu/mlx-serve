@@ -52,6 +52,7 @@ pub const cells = .{
     @import("engines/mlx/admission/hot_cache_plan.zig").hotCacheMem_shared,
     @import("sdk/weights/lora.zig").launch_shared,
     @import("sdk/weights/glp.zig").launch_shared,
+    @import("sdk/weights/glp.zig").registry_shared,
     @import("sdk/weights/lora.zig").props_shared,
     @import("engines/mlx/transformer.zig").cli_shared,
     @import("engines/mlx/generate.zig").prefillCli_shared,

@@ -77,8 +77,9 @@ pub const Slot = struct {
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
-    /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
-    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written.
+    /// What the request changes about the model's state (`ModuleBinding.variant`): a directional ablation's key, its
+    /// GLP steering's, else its adapter. A module-owned cache keys its entries by it, the KV prefix cache is neither
+    /// read nor written.
     cache_variant: u64 = 0,
     /// Set while the slot is prefilled at another prefill's chunk boundary: the most uncached tokens it
     /// may forward there. A restore that covers less than the pre-filter peeked hands the request back.
@@ -393,7 +394,7 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = if (params.ablation) |a| a.key else params.adapter_id,
+            .cache_variant = cacheVariant(if (params.ablation) |a| a.key else null, params.glp, params.adapter_id),
             .priority = params.priority,
         };
 
@@ -414,6 +415,7 @@ pub const Slot = struct {
             .kv_attn_verify_fused = params.kv_attn_verify_fused,
             .ablation = params.ablation,
             .adapter_id = params.adapter_id,
+            .glp = params.glp,
         };
 
         return slot;
@@ -746,6 +748,14 @@ pub const Slot = struct {
     }
 };
 
+/// What a request changes about the model's state: a directional ablation's key, else its GLP steering's, else its
+/// adapter. 0 = nothing, the model as it was loaded.
+pub fn cacheVariant(ablation_key: ?u64, steer: @import("../../sdk/weights/glp.zig").Steer, adapter_id: u64) u64 {
+    if (ablation_key) |k| return k;
+    if (!steer.isDefault()) return steer.key();
+    return adapter_id;
+}
+
 // ── tests ──
 
 test "a slot reads and writes its model's prefix cache, or the one its request brought" {
@@ -773,4 +783,16 @@ test "a slot reads and writes its model's prefix cache, or the one its request b
     const none = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer none.deinit();
     try testing.expect(none.prefix_cache == null);
+}
+
+test "a slot's cache variant is its ablation's key, else its GLP steering's, else its adapter's" {
+    const testing = std.testing;
+    const Steer = @import("../../sdk/weights/glp.zig").Steer;
+    try testing.expectEqual(@as(u64, 0), cacheVariant(null, .{}, 0));
+    try testing.expectEqual(@as(u64, 9), cacheVariant(null, .{}, 9));
+    const off = Steer{ .off = true };
+    const on = Steer{ .vector = 7, .alpha = 1 };
+    try testing.expectEqual(off.key(), cacheVariant(null, off, 9));
+    try testing.expectEqual(on.key(), cacheVariant(null, on, 0));
+    try testing.expectEqual(@as(u64, 5), cacheVariant(5, off, 9));
 }

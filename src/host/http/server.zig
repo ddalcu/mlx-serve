@@ -647,6 +647,7 @@ pub fn serve(
     log.info("  GET  /health\n", .{});
     log.info("  GET  /props\n", .{});
     log.info("  GET  /v1/models\n", .{});
+    log.info("  GET|POST /v1/glp (GLP control vectors; POST adds one by path)\n", .{});
     log.info("  POST /v1/chat/completions\n", .{});
     log.info("  POST /v1/completions\n", .{});
     log.info("  POST /v1/embeddings\n", .{});

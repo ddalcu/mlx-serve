@@ -2,9 +2,13 @@
 # test_glp.sh — a GLP control vector steers a qwen4_exp pack (`--glp`, api.md "GLP control vector").
 # [1] a file the reader cannot apply as written stops the launch by name, and so do `--glp` without `--model` and
 # `--glp-alpha` without `--glp`; [2] a vector of another width is refused at the load, and so is a model an engine
-# beside MLX serves; [3] /props and the log name what got armed; [4] `--glp-alpha 0` answers as the stock model,
-# tokens and logprobs alike; [5] the vector moves the logits. SKIPs without the pack. Without GLP_TEST_VECTOR the
-# script writes its own vector for layers 1..8.
+# beside MLX serves, and a media pack at the launch; [3] /props and the log name what got armed; [4] `--glp-alpha 0`
+# answers as the stock model, tokens and logprobs alike; [5] the vector moves the logits; [6] a request's `glp` field
+# steers that request alone:
+# `false` and alpha 0 are the stock model, another alpha or another loaded vector moves the logits, a malformed or
+# unknown one is a 400, and so is a vector of another width; [7] `/v1/glp` lists what is loaded
+# and adds a vector at runtime, by path. SKIPs without the pack. Without GLP_TEST_VECTOR the script writes its own
+# vector for layers 1..8.
 #
 #   GLP_TEST_MODEL=<dir> GLP_TEST_VECTOR=<file.gguf> BINARY=./zig-out/bin/mlx-serve ./tests/test_glp.sh [port]
 source "$(dirname "$0")/_lib_models.sh"
@@ -78,35 +82,65 @@ if __name__ == "__main__":
     write_glp(sys.argv[2], config, list(range(1, 9)))
     write_glp(sys.argv[3], config, list(range(1, 9)), with_mode=False)
     write_glp(sys.argv[4], config, [1], width=64)
+    write_glp(sys.argv[5], config, list(range(9, 13)))
 PYEOF
 
 cat > "$WORK/probe.py" <<'PYEOF'
-import json, sys, urllib.request
+import json, sys, urllib.error, urllib.request
 
 BASE = f"http://127.0.0.1:{sys.argv[1]}"
 PROMPTS = ["Write two sentences about the sea.", "List three prime numbers."]
 
 
-def props():
-    with urllib.request.urlopen(BASE + "/props", timeout=60) as r:
-        return json.loads(r.read())
+def call(method, path, body=None):
+    """(status, parsed body, headers): an error status is returned, not raised."""
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(BASE + path, data=data, method=method, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            return r.status, json.loads(r.read()), r.headers
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw), e.headers
+        except json.JSONDecodeError:
+            return e.code, {"raw": raw.decode(errors="replace")}, e.headers
 
 
-def ask(prompt):
+def ask(prompt, glp):
+    """One greedy answer; `glp` is the request's field, or None to leave it out."""
     body = {"messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 24, "stream": False,
             "logprobs": True, "top_logprobs": 5, "chat_template_kwargs": {"enable_thinking": False}}
-    req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as r:
-        choice = json.loads(r.read())["choices"][0]
+    if glp is not None:
+        body["glp"] = glp
+    status, parsed, headers = call("POST", "/v1/chat/completions", body)
+    if status != 200:
+        return {"error": status, "message": json.dumps(parsed)[:300]}
+    choice = parsed["choices"][0]
     top = choice["logprobs"]["content"][0]["top_logprobs"]
-    return {"text": choice["message"]["content"], "top": {t["token"]: t["logprob"] for t in top}}
+    return {"text": choice["message"]["content"], "top": {t["token"]: t["logprob"] for t in top},
+            "x_glp": headers.get("X-Glp")}
+
+
+def field(spec):
+    """`absent`, `false`, or JSON."""
+    return None if spec == "absent" else (False if spec == "false" else json.loads(spec))
 
 
 if sys.argv[2] == "props":
-    print(json.dumps(props().get("glp")))
-else:
-    print(json.dumps([ask(p) for p in PROMPTS]))
+    print(json.dumps(call("GET", "/props")[1].get("glp")))
+elif sys.argv[2] == "answer":
+    print(json.dumps([ask(p, field(sys.argv[3]) if len(sys.argv) > 3 else None) for p in PROMPTS]))
+elif sys.argv[2] == "list":
+    print(json.dumps(call("GET", "/v1/glp")[1]))
+elif sys.argv[2] == "add":
+    status, parsed, _ = call("POST", "/v1/glp", {"path": sys.argv[3]})
+    print(json.dumps({"status": status, "row": parsed, "message": (parsed.get("error") or {}).get("message", "")}))
+elif sys.argv[2] == "bad":
+    # The field as written, sent verbatim: the server's answer, whatever its shape.
+    status, parsed, _ = call("POST", "/v1/chat/completions", {
+        "messages": [{"role": "user", "content": PROMPTS[0]}], "max_tokens": 4, "stream": False, "glp": json.loads(sys.argv[3])})
+    print(json.dumps({"status": status, "message": json.dumps(parsed)[:300]}))
 PYEOF
 
 # start <log> <flags...>: this script's server on $PORT, up to a 600 s load; 1 when it never gets healthy.
@@ -140,7 +174,12 @@ refuses() {
     fi
 }
 
-python3 -I "$WORK/glp.py" "$MODEL/config.json" "$WORK/vector.gguf" "$WORK/modeless.gguf" "$WORK/wide.gguf" || { echo "[fail] could not write a vector"; exit 1; }
+# id_of <add-output.json>: the id of the row an add answered with.
+id_of() {
+    python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['row']['id'])" "$1"
+}
+
+python3 -I "$WORK/glp.py" "$MODEL/config.json" "$WORK/vector.gguf" "$WORK/modeless.gguf" "$WORK/wide.gguf" "$WORK/other.gguf" || { echo "[fail] could not write a vector"; exit 1; }
 VECTOR="${GLP_TEST_VECTOR:-$WORK/vector.gguf}"
 [ -f "$VECTOR" ] || { echo "[fail] no vector at $VECTOR"; exit 1; }
 
@@ -161,10 +200,22 @@ fi
 echo "not a gguf" >"$WORK/junk.gguf"
 refuses "$WORK/engine.log" "applies no GLP vector" --model "$WORK/junk.gguf" --glp "$VECTOR" || fails=$((fails + 1))
 
-# [3][4] /props and the log name what is armed; alpha 0 is the stock model.
+# A media pack is served by no plugin that steers: refused at the launch, where the gen serve path would drop it.
+mkdir -p "$WORK/media" && echo '{"model_type": "flux2-klein-4b"}' >"$WORK/media/config.json"
+refuses "$WORK/media.log" "takes no GLP vector" --model "$WORK/media" --glp "$VECTOR" || fails=$((fails + 1))
+
+# [3][4] /props and the log name what got armed; alpha 0 is the stock model.
 start "$WORK/stock.log" || { echo "[fail] stock server did not start"; tail -5 "$WORK/stock.log"; exit 1; }
 python3 -I "$WORK/probe.py" "$PORT" props >"$WORK/stock.props" || fails=$((fails + 1))
 python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/stock.json" || fails=$((fails + 1))
+# [6][7] A server launched without a vector: nothing is listed, a path adds one, and a request may name it.
+python3 -I "$WORK/probe.py" "$PORT" list >"$WORK/stock.list" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" add "$WORK/other.gguf" >"$WORK/add_other.json" || fails=$((fails + 1))
+OTHER_ID="$(id_of "$WORK/add_other.json")"
+python3 -I "$WORK/probe.py" "$PORT" answer "{\"id\": \"$OTHER_ID\", \"alpha\": 1}" >"$WORK/stock_named.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" add "$WORK/modeless.gguf" >"$WORK/add_bad.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" add "$WORK/other.gguf" >"$WORK/add_again.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" bad '{"alpha": 1}' >"$WORK/bad_nolaunch.json" || fails=$((fails + 1))
 srv_stop "$SERVER_PID"; SERVER_PID=""
 
 start "$WORK/zero.log" --glp "$VECTOR" --glp-alpha 0 || { echo "[fail] alpha-0 server did not start"; tail -5 "$WORK/zero.log"; exit 1; }
@@ -174,7 +225,19 @@ srv_stop "$SERVER_PID"; SERVER_PID=""
 
 start "$WORK/steered.log" --glp "$VECTOR" --glp-alpha 1 || { echo "[fail] steered server did not start"; tail -5 "$WORK/steered.log"; exit 1; }
 python3 -I "$WORK/probe.py" "$PORT" props >"$WORK/steered.props" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" list >"$WORK/steered.list" || fails=$((fails + 1))
 python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/steered.json" || fails=$((fails + 1))
+# [6] The same server, request by request: off, zero, another alpha, another vector, one that does not fit.
+python3 -I "$WORK/probe.py" "$PORT" answer false >"$WORK/steered_off.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" answer '{"alpha": 0}' >"$WORK/steered_zero.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" answer '{"alpha": 0.5}' >"$WORK/steered_half.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" add "$WORK/other.gguf" >"$WORK/add_other2.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" answer "{\"id\": \"$OTHER_ID\", \"alpha\": 1}" >"$WORK/steered_other.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" add "$WORK/wide.gguf" >"$WORK/add_wide.json" || fails=$((fails + 1))
+WIDE_ID="$(id_of "$WORK/add_wide.json")"
+python3 -I "$WORK/probe.py" "$PORT" answer "{\"id\": \"$WIDE_ID\", \"alpha\": 1}" >"$WORK/steered_wide.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" bad 'true' >"$WORK/bad_true.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" bad '{"id": "000000000000dead"}' >"$WORK/bad_unknown.json" || fails=$((fails + 1))
 srv_stop "$SERVER_PID"; SERVER_PID=""
 
 python3 -I - "$WORK" <<'PYEOF'
@@ -189,23 +252,79 @@ def load(name):
         return json.load(f)
 
 
+def ok(name, cond, detail=""):
+    global fails
+    print(f"[{'ok' if cond else 'fail'}] {name}{(' : ' + detail) if detail and not cond else ''}")
+    fails += 0 if cond else 1
+
+
+def moved(a, b):
+    """How far b's first-token logprobs sit from a's; 1.0 when the tokens differ, so a shift is never missed."""
+    out = []
+    for x, y in zip(a, b):
+        if "top" not in x or "top" not in y:
+            out.append(0.0)
+        elif x["top"].keys() == y["top"].keys():
+            out.append(max(abs(p - q) for p, q in zip(x["top"].values(), y["top"].values())))
+        else:
+            out.append(1.0)
+        if x.get("text") != y.get("text"):
+            out[-1] = max(out[-1], 1.0)
+    return out
+
+
+def answers(name):
+    return all("text" in a for a in load(name))
+
+
 stock, zero, steered = load("stock.json"), load("zero.json"), load("steered.json")
+
+
+def plain(name):
+    """The answers without the response header, which only a request that set the field carries."""
+    return [{k: v for k, v in a.items() if k != "x_glp"} for a in load(name)]
+
 armed = load("steered.props")
-same = zero == stock
-print(f"[{'ok' if same else 'fail'}] --glp-alpha 0: tokens and logprobs equal the stock model's")
-fails += 0 if same else 1
-if load("stock.props") is None and armed and armed["alpha"] == 1 and armed["layers"] > 0 and armed["hook"] == "residual_stream_post_layer":
-    print(f"[ok] /props names the armed vector: {armed['name']} steering {armed['layers']} layers")
-else:
-    print("[fail] /props: stock " + json.dumps(load("stock.props")) + ", steered " + json.dumps(armed))
-    fails += 1
-moved = [max(abs(a - b) for a, b in zip(s["top"].values(), t["top"].values())) if s["top"].keys() == t["top"].keys() else 1.0
-         for s, t in zip(stock, steered)]
-if min(moved) > 0.05 or any(s["text"] != t["text"] for s, t in zip(stock, steered)):
-    print(f"[ok] the vector moves the logits: max logprob shift {max(moved):.3f}")
-else:
-    print("[fail] the steered logits equal the stock ones")
-    fails += 1
+same = plain("zero.json") == plain("stock.json")
+ok("--glp-alpha 0: tokens and logprobs equal the stock model's", same)
+ok("/props names the armed vector", load("stock.props") is None and armed and armed["alpha"] == 1 and armed["layers"] > 0
+   and armed["hook"] == "residual_stream_post_layer", json.dumps(armed))
+m = moved(stock, steered)
+ok("the vector moves the logits", min(m) > 0.05, f"max shift {max(m):.3f}")
+launch_id = next(r["id"] for r in load("steered.list")["data"] if r["launch"]) if load("steered.list") else None
+
+# [6] One server, request by request.
+off, zero_r, half, other, wide = (load(n) for n in ("steered_off.json", "steered_zero.json", "steered_half.json", "steered_other.json", "steered_wide.json"))
+ok("glp: false is the stock model, tokens and logprobs alike", answers("steered_off.json") and
+   plain("steered_off.json") == plain("stock.json"))
+ok("glp: false answers with `X-Glp: off`", all(a.get("x_glp") == "off" for a in off))
+ok("glp: {alpha: 0} is the stock model", answers("steered_zero.json") and plain("steered_zero.json") == plain("stock.json"))
+ok("glp: {alpha: 0.5} is neither stock nor alpha 1", answers("steered_half.json") and min(moved(stock, half)) > 0.05 and min(moved(steered, half)) > 0.05,
+   f"vs stock {min(moved(stock, half)):.3f}, vs alpha 1 {min(moved(steered, half)):.3f}")
+ok("glp: {alpha: 0.5} answers with the vector's id and alpha",
+   all(a.get("x_glp") == f"vector={launch_id}; alpha=0.5000" for a in half), json.dumps([a.get("x_glp") for a in half]))
+ok("glp: another loaded vector steers differently from the launch one", answers("steered_other.json") and min(moved(steered, other)) > 0.05,
+   f"{min(moved(steered, other)):.3f}")
+ok("glp: a vector of another width is a 400 that names the mismatch",
+   all("error" in a and a["error"] == 400 and "is for another model" in a["message"] for a in wide), json.dumps(wide)[:300])
+for name, says in (("bad_true.json", "glp must be false or an object"), ("bad_unknown.json", "unknown GLP vector"), ("bad_nolaunch.json", "glp.id is required")):
+    r = load(name)
+    ok(f"{name[4:-5].replace('_', ' ')} is a 400 naming the field", r["status"] == 400 and says in r["message"], json.dumps(r)[:200])
+
+# [7] The loaded set.
+ok("a server launched without a vector lists none", load("stock.list") == {"data": []}, json.dumps(load("stock.list")))
+added = load("add_other.json")
+ok("POST /v1/glp adds a vector by path and answers with its row", added["status"] == 200 and added["row"].get("layers") == 4 and not added["row"].get("launch"), json.dumps(added)[:200])
+again = load("add_again.json")
+ok("the same file again is the same vector", again["status"] == 200 and again["row"].get("id") == added["row"].get("id"))
+bad = load("add_bad.json")
+ok("a file the reader refuses is a 400 that says why", bad["status"] == 400 and "glp.mode" in bad["message"], json.dumps(bad)[:200])
+rows = load("steered.list")["data"]
+ok("/v1/glp lists the launch's vector first, marked launch at the launch alpha",
+   rows and rows[0].get("launch") is True and rows[0].get("alpha_default") == 1 and rows[0].get("layers") == armed["layers"] and rows[0].get("name") == armed["name"],
+   json.dumps(rows)[:300])
+ok("the vector added on the stock server steers a request there too", answers("stock_named.json") and min(moved(stock, load("stock_named.json"))) > 0.05,
+   f"{min(moved(stock, load('stock_named.json'))):.3f}")
 sys.exit(1 if fails else 0)
 PYEOF
 [ $? -eq 0 ] || fails=$((fails + 1))

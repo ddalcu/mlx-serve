@@ -46,17 +46,33 @@ runs as `h <- h - alpha (h . d) d` at the output of each steered layer. `--glp-a
 `glp.alpha_default`; `0` is the stock model, bit for bit. Served on `qwen4_exp` packs (Qwen3.8-Flash-Next, Qwen4,
 Qwen4-MoE), where a direction is `hc_count x hidden_size` wide (the concatenated hyper-connection streams); it needs
 `--model`, and a model whose plugin takes no vector is refused before a weight is read. `GET /props` reports what is
-armed: `"glp": {"name", "layers", "first_layer", "last_layer", "alpha", "hook"}`.
+armed: `"glp": {"name", "layers", "first_layer", "last_layer", "alpha", "hook"}`. The MTP drafter runs unsteered, so
+a steered prompt accepts fewer of its drafts: speed, not output (the steered model verifies every token).
 
 The launch refuses a file by name rather than steer with it another way: no `glp.mode` or a mode other than `project`
 (an additive control vector and a projective one are different operations), a `glp.hook_point` other than
 `residual_stream_post_layer`, a `glp.spec_version` other than 1 or 2, rank above 1 or the per-direction alpha keys, a
-non-F32, non-1-D, non-unit or non-finite direction, a `direction.<N>.<j>` tensor, a `glp.layer_ids_zero_based` that
-disagrees with the tensor names, or a `glp.content_sha256` that does not match the tensors. The load refuses a vector
-that does not fit the model: a width that is not the model's, or a layer past its depth. A model served by no plugin
-that takes a vector, or by any engine beside MLX, is refused the same way: never served unsteered. This is the
-launch-time form of directional ablation: where a profile is one direction a key-holding request selects, a vector
-is one direction per layer for every request.
+non-F32, non-1-D, non-unit or non-finite direction, a `direction.<N>.<j>` tensor, a tensor named twice, directions
+that claim more bytes than the file holds, a `glp.layer_ids_zero_based` that disagrees with the tensor names, or a
+`glp.content_sha256` that does not match the tensors. The load refuses a vector that does not fit the model: a width
+that is not the model's, or a layer past its depth. A media pack, a model served by no plugin that takes a vector, or
+by any engine beside MLX, is refused the same way: never served unsteered. This is the launch-time form of
+directional ablation: where a profile is one direction a key-holding request selects, a vector is one direction per
+layer for every request.
+
+A request picks its own steering without a reload, with a `"glp"` field on `/v1/chat/completions` and
+`/v1/completions`: `false` is the model without its vector, bit for bit; `{"id", "alpha"}` is one of the server's
+loaded vectors at that strength, where an omitted `id` is the launch's, an omitted `alpha` the vector's
+`alpha_default`, and `0` the stock model. A request that sends no field gets what the model was loaded with. `GET
+/v1/glp` lists the loaded vectors, the launch's first: `{"data": [{"id", "name", "layers", "first_layer",
+"last_layer", "width", "alpha_default", "base_model", "hook", "launch"}]}`; `POST /v1/glp` with `{"path": "<file>"}`
+reads one more from the server's disk (loopback only, 403 from another machine; eight at once, then 409) and answers
+with its row, or with the reader's reason as a 400. Every answer to a request that set the field says what steered
+it, `X-Glp: off` or `X-Glp: vector=<id>; alpha=<alpha>`, on the stream and the plain body alike. The field is refused
+by name rather than steered another way: `true` or another shape, an unknown key, an id that is not one of the listed
+16 hex digits or names no loaded vector, a vector of another width or past the model's depth, and a model whose plugin
+takes no vector. A request with its own steering decodes outside every batch and neither reads nor writes the prefix
+cache.
 
 ### Request priority
 

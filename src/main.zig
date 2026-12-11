@@ -1555,6 +1555,11 @@ pub fn main(init: std.process.Init) !void {
             log.err("--glp needs --model <dir> to steer\n", .{});
             std.process.exit(1);
         }
+        // A media pack is served by no plugin that steers: refused here, where the gen serve path would drop it.
+        if (gen_mod.detectModality(io, allocator, model_dir) != null) {
+            log.err("[glp] {s} (a media pack): this pack takes no GLP vector\n", .{model_dir});
+            std.process.exit(1);
+        }
         var why: [512]u8 = undefined;
         const v = allocator.create(glp_stack.Vector) catch std.process.exit(1);
         v.* = glp_stack.read(allocator, io, path, .residual_stream_post_layer, &why) catch {
@@ -1563,6 +1568,10 @@ pub fn main(init: std.process.Init) !void {
         };
         const alpha = glp_alpha orelse v.alpha_default;
         glp_stack.setLaunch(model_dir, .{ .vector = v, .alpha = alpha });
+        glp_stack.installLaunch(.{ .vector = v, .alpha = alpha }) catch |e| {
+            log.err("[glp] {s}: not kept for requests to name: {s}\n", .{ path, @errorName(e) });
+            std.process.exit(1);
+        };
         log.info("[glp] {s}: {d} layers {d}..{d} at {s}, width {d}, alpha {d}\n", .{ v.name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], v.hook.name(), v.width, alpha });
     }
     if (use_default_models_root) serve_mode = true;

@@ -211,6 +211,20 @@ fn headMxfp8Setting(settings_json: []const u8) ?bool {
     return parsed.value.lm_head_mxfp8;
 }
 
+/// This rank's part of a Thunderbolt pair, applied to the config. A pair runs unsteered: each Mac loads under its
+/// own launch, so a vector armed here would steer this Mac's part alone.
+fn takePart(cfg: *model.ModelConfig, part: distributed.Part, armed: ?glp_stack.Armed) !void {
+    if (armed != null) {
+        log.err("[glp] qwen4_exp: a GLP vector is not served on a Thunderbolt pair\n", .{});
+        return error.GlpOnPair;
+    }
+    switch (part) {
+        .span => |sp| try cfg.applyLayerSpan(sp),
+        .shard => |sh| try cfg.applyShard(sh),
+        .remote => {},
+    }
+}
+
 /// The trunk module keeps the loader's whole map (folds and n-gram shards included): the engine's own when the
 /// driver loaded it with this config (`Resident.take`), else read here. The vision tower stays the engine's.
 fn loadModel(ctx: *const abi.LoadCtx) !*Model {
@@ -227,18 +241,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     // The driver's load planned a Thunderbolt pair on the engine's config, and its map holds this Mac's part: the
     // same plan here (the plugin's own load applies it itself).
     const armed = glp_stack.launchFor(ctx.model_dir.slice());
-    if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| {
-        // Each Mac of a pair loads under its own launch: a vector armed here would steer this Mac's part alone.
-        if (armed != null) {
-            log.err("[glp] qwen4_exp: a GLP vector is not served on a Thunderbolt pair\n", .{});
-            return error.GlpOnPair;
-        }
-        switch (part) {
-            .span => |sp| try m.cfg.applyLayerSpan(sp),
-            .shard => |sh| try m.cfg.applyShard(sh),
-            .remote => {},
-        }
-    };
+    if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| try takePart(&m.cfg, part, armed);
     model.resolveWeightPrefix(&m.cfg, &m.weights);
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
         .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
@@ -303,6 +306,14 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     const slots = @max(f.positions.len, 1);
     if (f.mode != .batched_rows and slots != 1) return Verdict.refuse(.unsupported, "qwen4_exp: one slot's rows at a time outside batched rows");
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
+    // The request's steering stands for this forward alone (`abi.Forward.glp`).
+    const glp = @import("glp.zig");
+    const steer: abi.Glp = if (f.size >= @offsetOf(abi.Forward, "glp") + @sizeOf(abi.Glp)) f.glp else .{};
+    const own = glp.begin(&m.trunk, steer) catch |e| {
+        log.err("[qwen4_exp] the request's GLP steering was refused: {s}\n", .{@errorName(e)});
+        return if (glp.refusalText(e)) |why| Verdict.named(.unsupported, why) else Verdict.refuse(.failed, "qwen4_exp: the forward failed");
+    };
+    defer m.trunk.glp_now = own;
     const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out);
     r catch |e| {
         // The verdict text is static; the cause is only named here.
@@ -699,4 +710,13 @@ test "qwen4_exp trunk_weight: a head quantized away from the model default resol
     const later = m.trunk.quantParamsHinted(w, s, hidden);
     try std.testing.expectEqual(@as(u32, 8), later.bits);
     try std.testing.expectEqual(@as(u32, 128), later.group_size);
+}
+
+test "qwen4_exp load: a Thunderbolt pair takes no launch vector, and refuses before its part is applied" {
+    const layers = [_]u32{1};
+    const directions = [_]f32{1};
+    const v: glp_stack.Vector = .{ .hook = .residual_stream_post_layer, .spec_version = 1, .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t", .base_model = "" };
+    // The refusal comes first: the span is never written to the config.
+    try std.testing.expectError(error.GlpOnPair, takePart(undefined, .{ .span = undefined }, .{ .vector = &v, .alpha = 1 }));
+    try takePart(undefined, .{ .remote = undefined }, null);
 }

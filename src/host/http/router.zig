@@ -132,6 +132,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/decisions",
     "/v1/systemone",
     "/v1/embeddings",
+    "/v1/glp",
     "/v1/images/edits",
     "/v1/images/generations",
     "/v1/load-model",
@@ -480,6 +481,20 @@ pub fn handleConnection(
         const body = if (http_server.g_providers) |p| try p.statusJson(allocator) else try allocator.dupe(u8, "{\"providers\":[]}");
         defer allocator.free(body);
         try sendResponse(stream, "200 OK", "application/json", body);
+        return;
+    }
+    if (isRoute(path, "/v1/glp")) {
+        // The vectors a request may steer with: read before any model resolution, like the other status routes.
+        const glp_api = @import("../api/glp.zig");
+        if (std.mem.eql(u8, method, "GET")) {
+            try glp_api.handleList(allocator, stream);
+            return;
+        }
+        if (std.mem.eql(u8, method, "POST")) {
+            try glp_api.handleAdd(allocator, stream, request_body);
+            return;
+        }
+        try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "GET or POST /v1/glp", 405);
         return;
     }
     if (isRoute(path, "/v1/recall")) {

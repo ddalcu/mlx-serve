@@ -936,8 +936,18 @@ count...`, `a warm-up the server never leaves idle gives way...`, the qwen4 n-gr
 ### A launch option keyed on the model dir was dropped by the engines beside MLX
 
 Defect: `--glp` checked its launch's vector in the MLX engine's load only, so a GGUF routed to ds4 or llama.cpp was
-going to serve unsteered, silently (caught in review, before it shipped). Cause: every engine beside MLX opens
-through `Served.openTable`, and nothing there knew what the launch armed. Fix: `openTable` refuses a model the launch
-armed a vector for (`GlpUnsupported`) before an engine reads a byte; a launch-time model option goes there, not into
-one engine's load. Guards: `openTable: a launch's GLP vector is never dropped on an engine beside MLX`,
-`tests/test_glp.sh`.
+going to serve unsteered, silently. Cause: every engine beside MLX opens through `Served.openTable`, and nothing
+there knew what the launch armed. The same hole took a media pack: the gen serve path and the load's media fast path
+return before the refusal. Fix: `openTable` refuses a model the launch armed a vector for (`GlpUnsupported`) before
+an engine reads a byte; a media pack is refused at the launch (`main.zig`) and at the fast path (`refuseUnsteered`).
+A launch-time model option goes at every path that never reads it, not into one engine's load. Guards: `openTable: a
+launch's GLP vector is never dropped on an engine beside MLX`, `load: a launch's GLP vector is never dropped on the
+media fast path`, `tests/test_glp.sh`.
+
+### The response line that names what steered a request was never sent
+
+Defect: a request with `"glp": false` answered without its `X-Glp: off` line, and the same server's plain-body answer
+came back unreadable (curl: `http 200, 0 bytes`). Cause: the line's helper returned a literal for that one arm while
+the conn sent the first `len` bytes of ITS buffer, where the other arm prints, so stale bytes landed in the head.
+Fix: every arm returns a slice of the caller's buffer (`api/glp.zig` `headerLine`). Guards: `glp list and header`
+reads the line back from the buffer, `tests/test_glp.sh`.

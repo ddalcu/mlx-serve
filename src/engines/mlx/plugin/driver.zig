@@ -1635,6 +1635,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .adopt_slot = if (ctx.prefill) ctx.adopt_slot else 0,
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
+        .glp = ctx.glp,
     };
     const adopted: u32 = if (ctx.prefill) ctx.adopt_slot else 0;
     if (ctx.prefill) ctx.adopt_slot = 0;
@@ -1772,6 +1773,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
         .ablation = try ablated.init(&.{ctx}),
         .adapter_id = ctx.adapter_id,
+        .glp = ctx.glp,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
         .round_ms = .of(ask.round_ms),
@@ -1922,6 +1924,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
         .ablation = try ablated.init(&.{ctx}),
         .adapter_id = ctx.adapter_id,
+        .glp = ctx.glp,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
         .draft_temperature = if (ask.law) |l| l.temperature else 0,
@@ -2320,6 +2323,13 @@ fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
     return a;
 }
 
+/// A batched group serves ONE GLP steering state, for the reason it serves one adapter (`batchAdapter`).
+fn batchGlp(ctxs: []const *const ForwardCtx) abi.Glp {
+    const g = ctxs[0].glp;
+    for (ctxs) |c| std.debug.assert(c.glp.vector == g.vector and c.glp.alpha == g.alpha and c.glp.off == g.off);
+    return g;
+}
+
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
     const n = next_tokens.len;
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
@@ -2357,6 +2367,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
         .adapter_id = batchAdapter(ctxs),
+        .glp = batchGlp(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);
@@ -2429,6 +2440,7 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
         .adapter_id = batchAdapter(ctxs),
+        .glp = batchGlp(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);

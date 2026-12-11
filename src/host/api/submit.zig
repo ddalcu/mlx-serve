@@ -102,6 +102,7 @@ pub fn nonStreamingViaScheduler(
         .priority = if (conn) |c| c.priority else false,
         .ablation = if (conn) |c| c.ablation else null,
         .adapter_id = if (conn) |c| c.adapter_id else 0,
+        .glp = if (conn) |c| c.glp else .{},
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,

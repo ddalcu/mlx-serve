@@ -232,6 +232,9 @@ pub const SubmitParams = struct {
     /// The request's LoRA adapter (`--lora-module` alias, `sdk/weights/lora.zig` `serverAdapterId`): the
     /// engine stamps it onto the plugin forward, and it keys the slot's cache variant. 0 = the base model.
     adapter_id: u64 = 0,
+    /// The request's GLP steering (`api/glp.zig`): the engine stamps it onto the plugin forward; a state other than
+    /// the model's own keys the slot's cache variant and keeps the slot out of a batch.
+    glp: @import("../../sdk/weights/glp.zig").Steer = .{},
     /// A spoken reply (the model's `SpeechFacts`); null = text only.
     speech: ?@import("../../sdk/request/speech.zig").Request = null,
     /// Wave 1.A: per-request override of the process-default KV-cache quant

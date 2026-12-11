@@ -742,6 +742,74 @@ test "qwen4_exp glp: a vector at alpha 0 is the stock model bit for bit, every l
     try testing.expectEqualSlices(u32, stock_mtp.accepted.items, armed_mtp.accepted.items);
 }
 
+test "qwen4_exp glp: a request's state stands for its forward alone: off is the stock model, a named alpha the launch vector at that alpha" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const p = try Pair.open(.q4, 67);
+    defer p.close();
+    const x = &p.served;
+    const trunk = x.qwen4Trunk().?;
+    const n: usize = @intCast(p.scfg.num_hidden_layers);
+    const width: usize = @as(usize, @intCast(p.scfg.hc_count)) * p.scfg.hidden_size;
+    if (n * width > 1024 or n < 2) return error.SkipZigTest;
+    var dirs: [2048]f32 = undefined;
+    unitDirs(13, n, width, &dirs);
+    const v = glpVector(&.{ 0, 1, 2, 3 }, width, dirs[0 .. n * width]);
+    const loaded = try glp_mod.load(&v);
+    defer glp_mod.registry_shared.get().* = .{};
+    var slots: [7]Slot = undefined;
+    for (&slots) |*s| try s.init(p.scfg.num_hidden_layers);
+    defer for (&slots) |*s| s.deinit(x);
+    const ids = [_]i32{ 3, 17, 42, 99, 7, 50 };
+    var caps: [7][8]Array = undefined;
+    for (&caps) |*c| newCaps(c[0..n]);
+    defer for (&caps) |*c| freeCaps(c[0..n]);
+    const stock: []Array = &caps[0];
+    const launch: []Array = &caps[1];
+    const off: []Array = &caps[2];
+    const half_launch: []Array = &caps[3];
+    const half_named: []Array = &caps[4];
+    const half_again: []Array = &caps[5];
+    const after: []Array = &caps[6];
+
+    try captureLayers(x, &slots[0], &ids, stock[0..n]);
+    try trunk.armGlp(.{ .vector = &v, .alpha = 1 });
+    try captureLayers(x, &slots[1], &ids, launch[0..n]);
+    try testing.expect(!try parity.bf16BitEqual(launch[n - 1], stock[n - 1], mlx.gpuStream()));
+    // Off, on a model loaded with the vector: the stock model, every layer's stream.
+    slots[2].ctx.glp = .{ .off = true };
+    try captureLayers(x, &slots[2], &ids, off[0..n]);
+    for (0..n) |i| try ops.expectBitEqual(off[i], stock[i]);
+    // A vector the request names at the alpha it names: what launching it at that alpha gives, the first time and
+    // the next.
+    try trunk.armGlp(.{ .vector = &v, .alpha = 0.5 });
+    try captureLayers(x, &slots[3], &ids, half_launch[0..n]);
+    try trunk.armGlp(.{ .vector = &v, .alpha = 1 });
+    for ([_][]Array{ half_named[0..n], half_again[0..n] }, [_]*Slot{ &slots[4], &slots[5] }) |got, slot| {
+        slot.ctx.glp = .{ .vector = loaded.id, .alpha = 0.5 };
+        try captureLayers(x, slot, &ids, got);
+        for (0..n) |i| try ops.expectBitEqual(got[i], half_launch[i]);
+    }
+    // A request that says nothing gets what the model was loaded with.
+    try captureLayers(x, &slots[6], &ids, after[0..n]);
+    for (0..n) |i| try ops.expectBitEqual(after[i], launch[i]);
+    // A vector that is not this model's fails its forward by name, and the model keeps its own state.
+    const other = glpVector(&.{1}, width + 1, dirs[0 .. width + 1]);
+    const other_loaded = try glp_mod.load(&other);
+    var refused: Slot = undefined;
+    var last: Slot = undefined;
+    try refused.init(p.scfg.num_hidden_layers);
+    defer refused.deinit(x);
+    try last.init(p.scfg.num_hidden_layers);
+    defer last.deinit(x);
+    var tail_caps: [2][8]Array = undefined;
+    for (&tail_caps) |*c| newCaps(c[0..n]);
+    defer for (&tail_caps) |*c| freeCaps(c[0..n]);
+    refused.ctx.glp = .{ .vector = other_loaded.id, .alpha = 1 };
+    try testing.expectError(error.PluginForwardFailed, captureLayers(x, &refused, &ids, tail_caps[0][0..n]));
+    try captureLayers(x, &last, &ids, tail_caps[1][0..n]);
+    for (0..n) |i| try ops.expectBitEqual(tail_caps[1][i], launch[i]);
+}
+
 test "qwen4_exp glp: direction.N takes its component out of layer N's output stream, and of nothing before it" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
@@ -995,17 +1063,18 @@ test "qwen4_exp glp: the batched prefill and the row-axis verify steer as the so
 }
 
 test "qwen4_exp glp: a real pack under a real vector steers every listed layer's output stream (QWEN4_TEST_MODEL, GLP_TEST_VECTOR)" {
-    const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
-    const vector_path = std.c.getenv("GLP_TEST_VECTOR") orelse return error.SkipZigTest;
+    const env = @import("../../env.zig");
+    const model_dir = std.mem.span(env.get(.QWEN4_TEST_MODEL) orelse return error.SkipZigTest);
+    const vector_path = env.get(.GLP_TEST_VECTOR) orelse return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     var why: [512]u8 = undefined;
     var v = try glp_mod.read(a, io, std.mem.span(vector_path), .residual_stream_post_layer, &why);
     defer v.deinit(a);
-    var cfg = try model.parseConfig(io, a, std.mem.span(model_dir));
+    var cfg = try model.parseConfig(io, a, model_dir);
     defer cfg.deinit(a);
-    var weights = try model.loadModelWeights(io, a, std.mem.span(model_dir), &cfg, false);
+    var weights = try model.loadModelWeights(io, a, model_dir, &cfg, false);
     defer weights.deinit();
     var xfm = try @import("trunk.zig").Trunk.init(io, a, cfg, &weights);
     defer xfm.deinit();

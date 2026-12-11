@@ -826,6 +826,10 @@ pub const Forward = extern struct {
     /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
     /// older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it.
     bidirectional: bool align(8) = false,
+    /// A request's GLP steering (`Caps.glp`): `off` steers nothing for this forward; a nonzero `vector` is one the
+    /// server holds loaded (`sdk/weights/glp.zig` `find`), applied at `alpha`. All zero = the model as it was loaded.
+    /// Read it only when `size` reaches it: an older host's `Forward` ends before it.
+    glp: Glp = .{},
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
@@ -843,6 +847,31 @@ pub const Ablation = extern struct {
     strengths: Span(f32) = .{},
     /// One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none.
     keys: Span(u64) = .{},
+};
+
+/// A request's GLP steering (`Forward.glp`).
+pub const Glp = extern struct {
+    /// A loaded vector's id (`GET /v1/glp`); 0 = the model's own, as it was loaded.
+    vector: u64 = 0,
+    /// The strength `vector` is applied at.
+    alpha: f32 = 0,
+    /// No steering for this forward, whatever the model was loaded with.
+    off: bool = false,
+
+    pub fn isDefault(self: Glp) bool {
+        return self.vector == 0 and !self.off;
+    }
+
+    /// What tells two steering states apart (the prefix cache's variant, the batch verdict's gate); 0 for the
+    /// model's own state.
+    pub fn key(self: Glp) u64 {
+        if (self.isDefault()) return 0;
+        var h = std.hash.Wyhash.init(0x676c_705f_7265);
+        h.update(std.mem.asBytes(&self.vector));
+        h.update(std.mem.asBytes(&self.alpha));
+        h.update(&.{@intFromBool(self.off)});
+        return h.final() | 1;
+    }
 };
 
 /// The engine's calls a forward makes at a layer's projections: each returns true with new references in its outputs
@@ -1495,6 +1524,12 @@ test "abi plugin: a Forward of an older size ends before bidirectional, which it
     // An older host's Forward ends at mask_add_global_only's padded end; the new field must lie past it.
     const older = std.mem.alignForward(usize, @offsetOf(Forward, "mask_add_global_only") + 1, @alignOf(Forward));
     try testing.expect(@offsetOf(Forward, "bidirectional") >= older);
+}
+
+test "abi plugin: glp is the Forward's tail, so an older host's size never reaches into it" {
+    // A plugin reads the field only when `size` reaches its end: an older host's Forward ends where the field begins.
+    try testing.expectEqual(@sizeOf(Forward) - @sizeOf(Glp), @offsetOf(Forward, "glp"));
+    try testing.expectEqual(@alignOf(Forward), @alignOf(Glp));
 }
 
 test "abi plugin: a Parsed of an older size ends before engine_config, which it reads unset" {

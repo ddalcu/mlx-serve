@@ -68,6 +68,22 @@ const scheduler_mod = @import("scheduler.zig");
 const served_context = @import("../../host/registry/served_context.zig");
 const context_mod = @import("admission/context.zig");
 
+/// The launch's GLP vector names one model: a pack that applies none (a media pack, a plugin without `caps.glp`) is
+/// refused before any weight is read, never served bare. `serves` is whether what serves the pack steers.
+fn refuseUnsteered(model_dir: []const u8, serves: bool, name: []const u8) error{GlpUnsupported}!void {
+    if (serves or glp.launchFor(model_dir) == null) return;
+    log.err("[glp] {s} ({s}): this pack takes no GLP vector\n", .{ model_dir, name });
+    return error.GlpUnsupported;
+}
+
+/// The SSD tier's layout namespace of a launch: the base layout, then the launch's adapters and its GLP vector,
+/// each when the launch arms them for this model (K/V computed under either mean nothing without it).
+fn launchLayoutNamespace(out: []u8, base: ?[]const u8, adapters: ?[]const u8, vector: ?[]const u8) ?[]const u8 {
+    const one = adapters orelse vector orelse return base;
+    const both = adapters != null and vector != null;
+    return std.fmt.bufPrint(out, "{s}|{s}{s}{s}", .{ base orelse "", one, if (both) "|" else "", if (both) vector.? else "" }) catch base;
+}
+
 /// Phase A1 → Plan 05: do the full model load on the inference thread.
 /// mlx ops here bind to this thread's GPU stream from t0; subsequent
 /// forwards stay on the same thread.
@@ -100,6 +116,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     //    gen-primary path (main builds the stub config) and the cold-load path
     //    (preloadCpuState builds it), since both dispatch off model_type.
     if (gen_mod.modalityFromType(params.config.model_type)) |modality| {
+        try refuseUnsteered(params.model_dir, false, "a media pack");
         try doLoadGenOnInferenceThread(sch, params, modality);
         return;
     }
@@ -214,12 +231,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
     }
     // The launch's GLP vector names one model the same way: a plugin that applies none is refused, never served bare.
-    if (glp.launchFor(params.model_dir) != null) {
+    {
         const pb = params.config.plugin.?;
-        if (!pb.parsed.caps.glp) {
-            log.err("[glp] {s} ({s}): this pack takes no GLP vector\n", .{ params.model_dir, pb.table.name.slice() });
-            return error.GlpUnsupported;
-        }
+        try refuseUnsteered(params.model_dir, pb.parsed.caps.glp, pb.table.name.slice());
     }
     weights_ptr.* = if (served) Weights.init(sch.allocator) else try model_mod.loadModelWeights(sch.io, sch.allocator, params.model_dir, params.config, params.load_vision);
     errdefer weights_ptr.deinit();
@@ -921,13 +935,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             // ids join the layout namespace, so each launch gets its own SSD root beside `base`.
             const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8);
             var glp_buf: [64]u8 = undefined;
-            const layout_ns: ?[]const u8 = blk: {
-                const adapters = lora_stack.launchNamespace(&ids_buf, entry.path);
-                const vector = glp.launchNamespace(&glp_buf, entry.path);
-                const one = adapters orelse vector orelse break :blk base_ns;
-                const both = adapters != null and vector != null;
-                break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}{s}{s}", .{ base_ns orelse "", one, if (both) "|" else "", if (both) vector.? else "" }) catch break :blk base_ns;
-            };
+            const layout_ns: ?[]const u8 = launchLayoutNamespace(&compose_buf, base_ns, lora_stack.launchNamespace(&ids_buf, entry.path), glp.launchNamespace(&glp_buf, entry.path));
             const fp = kv_disk_cache.modelFingerprintWithLayout(
                 sch.allocator,
                 sch.io,
@@ -1268,4 +1276,48 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
     try testing.expect(config.accel_declined);
     try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
+}
+
+test "load: a launch's GLP vector is never dropped on the media fast path" {
+    const layers = [_]u32{1};
+    const directions = [_]f32{1};
+    const v: glp.Vector = .{ .hook = .residual_stream_post_layer, .spec_version = 1, .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t", .base_model = "" };
+    // A media pack's stub config, on the load's own parameter type: nothing before the fast path reads the rest.
+    var config: model_mod.ModelConfig = .{ .model_type = "flux2-klein-4b", .num_hidden_layers = 1, .hidden_size = 1 };
+    var entry: model_registry_mod.LoadedModel = undefined;
+    entry.load_progress = .{};
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    const params: @import("../../host/gpu_thread/params.zig").LoadParams = .{
+        .registry = undefined, .entry = &entry, .config = &config, .tok = undefined, .chat_config = undefined, .model_dir = "/pack",
+    };
+    glp.setLaunch("/pack", .{ .vector = &v, .alpha = 1 });
+    defer glp.setLaunch("", null);
+    try testing.expectError(error.GlpUnsupported, doLoadOnInferenceThread(&sch, params));
+}
+
+test "load: a launch's GLP vector refuses every pack of its model that steers nothing, and no other model's" {
+    const layers = [_]u32{1};
+    const directions = [_]f32{1};
+    const v: glp.Vector = .{ .hook = .residual_stream_post_layer, .spec_version = 1, .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t", .base_model = "" };
+    glp.setLaunch("/m", .{ .vector = &v, .alpha = 1 });
+    defer glp.setLaunch("", null);
+    // A plugin without `caps.glp`, and a media pack, are refused by name.
+    try testing.expectError(error.GlpUnsupported, refuseUnsteered("/m", false, "llama"));
+    try testing.expectError(error.GlpUnsupported, refuseUnsteered("/m", false, "a media pack"));
+    try refuseUnsteered("/m", true, "qwen4_exp");
+    // A media pack loaded beside the steered text model is not this vector's to refuse.
+    try refuseUnsteered("/media", false, "a media pack");
+}
+
+test "load: a launch's adapters and vector each join the SSD layout namespace, and both together" {
+    var buf: [224]u8 = undefined;
+    try testing.expect(launchLayoutNamespace(&buf, null, null, null) == null);
+    try testing.expectEqualStrings("base", launchLayoutNamespace(&buf, "base", null, null).?);
+    try testing.expectEqualStrings("base|lora-1", launchLayoutNamespace(&buf, "base", "lora-1", null).?);
+    try testing.expectEqualStrings("base|glp-2", launchLayoutNamespace(&buf, "base", null, "glp-2").?);
+    try testing.expectEqualStrings("base|lora-1|glp-2", launchLayoutNamespace(&buf, "base", "lora-1", "glp-2").?);
+    // An output too small for both keeps the base namespace, never a cut one.
+    var small: [6]u8 = undefined;
+    try testing.expectEqualStrings("base", launchLayoutNamespace(&small, "base", "lora-1", "glp-2").?);
 }

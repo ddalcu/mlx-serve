@@ -66,6 +66,11 @@ pub const Trunk = struct {
     qwen4_stream_f32: bool = false,
     /// The launch's GLP vector, steered out of each layer's post-layer stream (`glp.zig`); null = none armed.
     glp: ?@import("glp.zig").Glp = null,
+    /// The steering of the forward in progress (`glp.zig` `begin`): a request's state, else null for the model's own.
+    glp_now: ?*const @import("glp.zig").Glp = null,
+    /// The last few (vector, alpha) pairs a request named, built once.
+    glp_cache: [4]@import("glp.zig").Cached = @splat(.{}),
+    glp_clock: u64 = 0,
     qsa_consts: QsaBlockConsts = .{},
     qsa_pooled_rope: QsaPooledRope = .{},
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.
@@ -397,6 +402,7 @@ pub const Trunk = struct {
         _ = mlx.mlx_array_free(self.one);
         _ = mlx.mlx_array_free(self.rms_eps_arr);
         if (self.glp) |*g| g.deinit();
+        for (&self.glp_cache) |*c| if (c.glp) |*g| g.deinit();
         self.qsa_consts.deinit();
         self.qsa_pooled_rope.deinit();
         self.yarn_mscale_cast.deinit();

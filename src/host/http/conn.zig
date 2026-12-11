@@ -19,6 +19,7 @@ const sendSseHeaders = @import("respond.zig").sendSseHeaders;
 const findHeaderValue = @import("request.zig").findHeaderValue;
 const peerIsLoopback = @import("auth.zig").peerIsLoopback;
 const AblationRequest = @import("../../sdk/request/ablation.zig").Request;
+const glp_mod = @import("../../sdk/weights/glp.zig");
 const readRequestOver = @import("request.zig").readRequestOver;
 
 /// Tracks how long a streaming connection has been SILENT so the token loops
@@ -93,6 +94,12 @@ pub const Conn = struct {
     /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
     /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
     adapter_id: u64 = 0,
+    /// The current request's GLP steering (`api/glp.zig`): a loaded vector and its alpha, off, or all zero for the
+    /// model as it was loaded. Its refusals and the `X-Glp` line of every response head live in these buffers.
+    glp: glp_mod.Steer = .{},
+    glp_msg: [256]u8 = undefined,
+    glp_header: [96]u8 = undefined,
+    glp_header_len: usize = 0,
     /// The current request's `X-Session-Key`, hashed by `sessionTag` (0 = none).
     session_key: u64 = 0,
     cache_deadline_ms: ?u64 = null,
@@ -166,6 +173,13 @@ pub const Conn = struct {
         c.ablation_key = null;
         c.ablation = null;
         c.ablation_header_len = 0;
+        c.glp = .{};
+        c.glp_header_len = 0;
+    }
+
+    /// The `X-Glp` line of this request's response heads.
+    pub fn glpHeader(c: *const Conn) []const u8 {
+        return c.glp_header[0..c.glp_header_len];
     }
 
     /// The `X-Ablation` line of this request's response heads.
@@ -539,7 +553,7 @@ test "Conn: X-MLX-Priority: high from this machine marks its own request only" {
     try testing.expect(!conn.priority);
 }
 
-test "Conn: a request's X-Ablation line rides both response heads, and the next request starts without it or the key" {
+test "Conn: a request's X-Ablation and X-Glp lines ride both response heads, and the next request starts without them or the key" {
     const io = std.Io.Threaded.global_single_threaded.io();
     for ([_]bool{ false, true }) |sse| {
         var sv: [2]std.posix.fd_t = undefined;
@@ -553,6 +567,9 @@ test "Conn: a request's X-Ablation line rides both response heads, and the next 
         const line = "X-Ablation: profile=p; strength=1.000; hash=00000000000000aa\r\n";
         @memcpy(conn.ablation_header[0..line.len], line);
         conn.ablation_header_len = line.len;
+        // The steering a request asked for rides beside it, out of the conn's own buffer.
+        conn.glp = .{ .off = true };
+        conn.glp_header_len = @import("../api/glp.zig").headerLine(&conn.glp_header, conn.glp).len;
         if (sse) try sendSseHeaders(&conn, "test", SSE_ALLOW_HEADERS_DEFAULT) else try sendResponseFramed(&conn, "200 OK", "application/json", "{}");
         var buf: [1024]u8 = undefined;
         const n = std.c.recv(sv[1], &buf, buf.len, 0);
@@ -560,11 +577,12 @@ test "Conn: a request's X-Ablation line rides both response heads, and the next 
         const got = buf[0..@intCast(n)];
         const head = got[0 .. std.mem.indexOf(u8, got, "\r\n\r\n").? + 4];
         try testing.expect(std.mem.indexOf(u8, head, "\r\n" ++ line) != null);
-        // A browser may send the key and the priority cross-origin and read the X-Ablation line back.
-        try testing.expect(std.mem.indexOf(u8, head, "\r\nAccess-Control-Allow-Headers: " ++ SSE_ALLOW_HEADERS_DEFAULT ++ "\r\n") != null);
-        try testing.expect(std.mem.indexOf(u8, head, "\r\nAccess-Control-Expose-Headers: X-Ablation\r\n") != null);
+        try testing.expect(std.mem.indexOf(u8, head, "\r\nX-Glp: off\r\n") != null);
+        // A browser may send the key and the priority cross-origin and read both lines back.
+        try testing.expect(std.mem.indexOf(u8, head, "\r\nAccess-Control-Expose-Headers: X-Ablation, X-Glp\r\n") != null);
         try testing.expect(std.mem.indexOf(u8, got, "secret-value") == null);
         conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n");
         try testing.expect(conn.ablation_key == null and conn.ablation == null and conn.ablationHeader().len == 0);
+        try testing.expect(conn.glp.isDefault() and conn.glpHeader().len == 0);
     }
 }

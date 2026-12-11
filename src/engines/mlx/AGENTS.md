@@ -159,6 +159,7 @@ Attention + KV:
 - **A speech slot is a state machine over `SpeechHooks`** (`generate/speech.zig`, mlx-vlm's `stream_slots`): text slots sample ids, audio slots feed a frame's rows back as `Forward.embeds`; serial (`BatchVerdict.speech`), spec off, the codec streams `.audio` events in 4-frame chunks.
 - **A plugin's towers run through `VisionEncoder.plugin`** (`plugin/media.zig`, set when the table declares `MediaHooks`): the host keeps decoded RGB (`.plugin` mode), each item's run comes back beside its rows (`item_runs`), and a cached item's rows count only while its run is kept.
 - **A model whose per-request state lives OUTSIDE the KVCache needs enabled `CacheHooks.aux` for prefix-cache reuse AND a `Transformer.deinit` arm.** `openDirAbsolute` on an empty/relative path is ReleaseFast UB — guard every site.
+- **A request's own GLP state is one state per forward** (`Forward.glp`): the slot never joins a batch (`BatchVerdict.glp`) and its `cache_variant` is the steering's key, so the prefix cache is neither read nor written. Guards: `batchVerdict: a request steered with a GLP state of its own never joins a group`, `tests/test_glp.sh`.
 
 Spec decode:
 - **Verify invariant** (all drafters): `cache.step = prompt_len + emitted`, t1 NOT in cache on entry, verify input `[t1, draft…]`, partial-accept correction from ORIGINAL `verify_logits[accepted]`.

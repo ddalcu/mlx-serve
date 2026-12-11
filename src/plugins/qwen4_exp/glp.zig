@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const abi = @import("../../abi/plugin.zig");
 const glp_mod = @import("../../sdk/weights/glp.zig");
 const log = @import("../../sdk/util/log.zig");
 const HcPending = @import("hc_fused.zig").HcPending;
@@ -96,7 +97,7 @@ pub fn residentBytes(armed: glp_mod.Armed) u64 {
     return @as(u64, armed.vector.layers.len) * armed.vector.width * 2 * (if (streamF32Lever()) @as(u64, 4) else 2);
 }
 
-pub const FitError = error{ GlpWidth, GlpLayerRange };
+pub const FitError = error{ GlpWidth, GlpLayerRange, GlpUnknown };
 
 /// Whether the vector is this trunk's: a direction is as wide as the post-layer stream (`hc_count` streams of
 /// `hidden_size`) and steers no layer past the model's depth.
@@ -105,25 +106,72 @@ pub fn fit(v: *const glp_mod.Vector, stream_width: usize, n_layers: u32) FitErro
     if (v.layers[v.layers.len - 1] >= n_layers) return error.GlpLayerRange;
 }
 
-/// Arms the launch's vector on the trunk, logging what `fit` refuses by name.
-pub fn armGlp(self: *Trunk, armed: glp_mod.Armed) !void {
-    const v = armed.vector;
+/// `v` at `alpha` for this trunk, or the refusal that says why it is not one of its vectors.
+fn build(self: *Trunk, v: *const glp_mod.Vector, alpha: f32) !Glp {
     const stream_width = @as(usize, @intCast(self.config.hc_count)) * @as(usize, @intCast(self.config.hidden_size));
     fit(v, stream_width, self.config.num_hidden_layers) catch |e| {
         switch (e) {
             error.GlpWidth => log.err("[glp] {s}: a direction is {d} wide, this model's post-layer stream is {d} (hc_count x hidden_size)\n", .{ v.name, v.width, stream_width }),
             error.GlpLayerRange => log.err("[glp] {s}: it steers layer {d}, this model has {d} layers\n", .{ v.name, v.layers[v.layers.len - 1], self.config.num_hidden_layers }),
+            error.GlpUnknown => {},
         }
         return e;
     };
-    self.glp = try Glp.init(self.allocator, v, self.config.num_hidden_layers, armed.alpha, if (streamF32(self)) .float32 else .bfloat16, self.s);
-    log.info("[glp] qwen4_exp: {s} steers {d} of {d} layers at residual_stream_post_layer, alpha {d}\n", .{ v.name, if (armed.alpha == 0) 0 else v.layers.len, self.config.num_hidden_layers, armed.alpha });
+    return Glp.init(self.allocator, v, self.config.num_hidden_layers, alpha, if (streamF32(self)) .float32 else .bfloat16, self.s);
+}
+
+/// Arms the launch's vector on the trunk, logging what `fit` refuses by name.
+pub fn armGlp(self: *Trunk, armed: glp_mod.Armed) !void {
+    self.glp = try build(self, armed.vector, armed.alpha);
+    log.info("[glp] qwen4_exp: {s} steers {d} of {d} layers at residual_stream_post_layer, alpha {d}\n", .{ armed.vector.name, if (armed.alpha == 0) 0 else armed.vector.layers.len, self.config.num_hidden_layers, armed.alpha });
+}
+
+/// A (vector, alpha) pair a request named, built once and kept while the trunk lives.
+pub const Cached = struct { vector: u64 = 0, alpha: f32 = 0, used: u64 = 0, glp: ?Glp = null };
+
+/// Steering nothing: no layer is armed, so a forward under it folds no write and adds no op.
+const off_state = Glp{ .allocator = std.heap.c_allocator, .layers = &.{} };
+
+/// The steering a forward asks for (`abi.Forward.glp`), on the trunk until the caller puts the returned state back.
+/// A request names one of the server's loaded vectors by id, at an alpha; the last few pairs stay built.
+pub fn begin(self: *Trunk, state: abi.Glp) !?*const Glp {
+    const prev = self.glp_now;
+    errdefer self.glp_now = prev;
+    self.glp_now = try resolve(self, state);
+    return prev;
+}
+
+fn resolve(self: *Trunk, state: abi.Glp) !?*const Glp {
+    if (state.off) return &off_state;
+    if (state.vector == 0) {
+        if (self.glp) |*own| return own;
+        return null;
+    }
+    for (&self.glp_cache) |*c| if (c.glp != null and c.vector == state.vector and c.alpha == state.alpha) return &c.glp.?;
+    var oldest: usize = 0;
+    for (self.glp_cache, 0..) |c, i| if (c.glp == null or c.used < self.glp_cache[oldest].used) {
+        oldest = i;
+    };
+    const v = glp_mod.vectorOf(state.vector) orelse return error.GlpUnknown;
+    if (self.glp_cache[oldest].glp) |*old| old.deinit();
+    self.glp_clock += 1;
+    self.glp_cache[oldest] = .{ .vector = state.vector, .alpha = state.alpha, .used = self.glp_clock, .glp = try build(self, v, state.alpha) };
+    return &self.glp_cache[oldest].glp.?;
+}
+
+/// What a forward says when the request's vector is not this model's; null for any other failure.
+pub fn refusalText(e: anyerror) ?[]const u8 {
+    return switch (e) {
+        error.GlpWidth, error.GlpLayerRange => "qwen4_exp: the GLP vector does not fit this model",
+        error.GlpUnknown => "qwen4_exp: the GLP vector is not loaded",
+        else => null,
+    };
 }
 
 /// The end of decoder layer `layer`: a vector that steers it folds the layer's deferred write in and takes the
 /// direction out of the stream; an unsteered layer keeps the write deferred for the next read's kernel.
 pub fn steer(self: *Trunk, layer: usize, h: *mlx.mlx_array, batch: c_int, seq_len: c_int, pending: *?HcPending) !void {
-    const g = if (self.glp) |*g| g else return;
+    const g = if (self.glp_now) |now| now else if (self.glp) |*own| own else return;
     if (!g.steeredAt(layer)) return;
     try self.hcFlush(h, batch, seq_len, pending);
     h.* = try g.project(layer, h.*, self.s);

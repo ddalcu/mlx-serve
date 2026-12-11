@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const ablation = @import("ablation.zig");
+const glp_api = @import("glp.zig");
 const schema_check = @import("schema_check.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
@@ -162,6 +163,11 @@ pub fn handleChatCompletions(
     if (ablation.forRequest(stream, root, lm)) |r| {
         log.warn("POST /v1/chat/completions -> {d} (ablation)\n", .{r.code});
         try sendErrorResponse(allocator, stream, r.status, if (r.code == 401) "authentication_error" else "invalid_request_error", r.msg, r.code);
+        return;
+    }
+    if (glp_api.forRequest(stream, root, lm)) |r| {
+        log.warn("POST /v1/chat/completions -> {d} (glp)\n", .{r.code});
+        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.msg, r.code);
         return;
     }
     var suppress_cjk = false;

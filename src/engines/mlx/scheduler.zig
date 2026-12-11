@@ -1296,6 +1296,8 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (slot.sampling.penalized()) return .penalty;
     // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.
     if (slot.ctx.adapter_id != 0) return .adapter;
+    // A request steered with another GLP state than the model's own is one state per forward: it never joins a group.
+    if (!slot.ctx.glp.isDefault()) return .glp;
     const cfg = slot.model.config orelse return .arch;
     // A DeepSeek-V4.1 model under MLX_SERVE_DSV41_EXACT=solo decodes every request alone: a batched row's bits depend
     // on its company, and the mode promises each request its solo plain decode's tokens.
@@ -1513,4 +1515,30 @@ test "cancelAllInFlight: a request being prefilled at a chunk boundary is cancel
     sch.boundary_slot = &slot;
     cancelAllInFlight(&sch);
     try testing.expect(slot.cancelled.load(.acquire));
+}
+
+test "batchVerdict: a request steered with a GLP state of its own never joins a group" {
+    // The verdict reads the slot alone: one as a regular tick builds it, beside a model with no config.
+    var slot: Slot = undefined;
+    slot.legacy_gen = null;
+    slot.enable_pld = false;
+    slot.enable_drafter = false;
+    slot.enable_mtp = false;
+    slot.planner_force_plain = false;
+    slot.sampling = .{};
+    slot.logprobs_n = 0;
+    var moe_seq: usize = 0;
+    slot.ctx = .{ .cache = &slot.cache, .moe_seq_offset = &moe_seq, .ssm_entries = &.{}, .capture_hidden = null, .vision_embeddings = null };
+    var model: model_registry_mod.LoadedModel = undefined;
+    model.config = null;
+    slot.model = &model;
+    var sch: Scheduler = undefined;
+    // The model's own state leaves the verdict to the model.
+    try testing.expectEqual(BatchVerdict.arch, batchVerdict(&sch, &slot));
+    slot.ctx.glp = .{ .off = true };
+    try testing.expectEqual(BatchVerdict.glp, batchVerdict(&sch, &slot));
+    slot.ctx.glp = .{ .vector = 7, .alpha = 0.5 };
+    try testing.expectEqual(BatchVerdict.glp, batchVerdict(&sch, &slot));
+    slot.ctx.glp = .{ .vector = 7, .alpha = 0 };
+    try testing.expectEqual(BatchVerdict.glp, batchVerdict(&sch, &slot));
 }

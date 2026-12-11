@@ -3,6 +3,7 @@
 const auth = @import("../http/auth.zig");
 const std = @import("std");
 const ablation = @import("ablation.zig");
+const glp_api = @import("glp.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const request_mod = @import("../../sdk/request/request.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -187,6 +188,11 @@ pub fn handleCompletions(
     if (ablation.forRequest(stream, root, lm)) |r| {
         log.warn("POST /v1/completions -> {d} (ablation)\n", .{r.code});
         try sendErrorResponse(allocator, stream, r.status, if (r.code == 401) "authentication_error" else "invalid_request_error", r.msg, r.code);
+        return;
+    }
+    if (glp_api.forRequest(stream, root, lm)) |r| {
+        log.warn("POST /v1/completions -> {d} (glp)\n", .{r.code});
+        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.msg, r.code);
         return;
     }
     var suppress_cjk = false;

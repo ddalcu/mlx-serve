@@ -642,6 +642,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `settles_round` | `bool` | `false` | A native drafter's round (`NativeDrafter.step`, `verify`, `step_group`, `verify_group`): the host settles the slot's caches after the round (`NativeDrafter`'s rows rule), so a verify may leave its rejected rows behind. Read it only when `size` reaches it: a host whose `Forward` ends before it does not settle, and a model that appends every verified row must not draft there. |
 | `mask_add_global_only` | `bool` | `false` | `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it. |
 | `bidirectional` | `bool align(8)` | `false` | A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it. |
+| `glp` | `Glp` | `.{}` | A request's GLP steering (`Caps.glp`): `off` steers nothing for this forward; a nonzero `vector` is one the server holds loaded (`sdk/weights/glp.zig` `find`), applied at `alpha`. All zero = the model as it was loaded. Read it only when `size` reaches it: an older host's `Forward` ends before it. |
 
 ### `Ablation` (extern struct)
 
@@ -653,6 +654,16 @@ Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i
 | `directions` | `Array` | `.{}` | Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry. |
 | `strengths` | `Span(f32)` | `.{}` | One per slot, in [0, 1]; 0 = that slot is not ablated. |
 | `keys` | `Span(u64)` | `.{}` | One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none. |
+
+### `Glp` (extern struct)
+
+A request's GLP steering (`Forward.glp`).
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `vector` | `u64` | `0` | A loaded vector's id (`GET /v1/glp`); 0 = the model's own, as it was loaded. |
+| `alpha` | `f32` | `0` | The strength `vector` is applied at. |
+| `off` | `bool` | `false` | No steering for this forward, whatever the model was loaded with. |
 
 ### `Offload` (extern struct)
 

@@ -42,6 +42,13 @@ parts (base64 data URLs) on models with the `vision` capability.
 - Latency: first token after the prompt is processed; repeated prefixes (same
   system prompt + history) are cached, so keep the stable part of the prompt
   first and append new turns at the end.
+- GLP steering: when `/props` carries `glp`, a vector steers the model. A
+  request picks its own: `"glp": false` is the model without it, `"glp":
+  {"id", "alpha"}` is a loaded vector at a strength (`GET /v1/glp` lists them;
+  an omitted `id` is the launch's). The answer's `X-Glp` header says what
+  steered it. `POST /v1/glp` with `{"path"}` loads one from the server's own
+  disk (loopback only). A field the server cannot apply as written is a 400
+  that names it.
 
 `POST /v1/messages` (Anthropic SDK) and `POST /v1/responses` (OpenAI Responses)
 serve the same models. Ollama clients work against `/api/*`.

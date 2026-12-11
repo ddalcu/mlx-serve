@@ -53,6 +53,8 @@ pub const BatchVerdict = enum {
     speech,
     /// The request names a `--lora-module` adapter: one forward serves one adapter, so it decodes alone.
     adapter,
+    /// The request steers with a GLP state other than the model's own: one forward serves one state, so it decodes alone.
+    glp,
 };
 
 /// Options for re-clamping the hot-cache budgets after residency changed.
