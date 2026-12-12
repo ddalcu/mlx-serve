@@ -33,6 +33,7 @@ const SharedProjKind = verify_projection.SharedProjKind;
 const sharedGateRowsEligible = verify_projection.sharedGateRowsEligible;
 const verifySharedProjection = verify_projection.verifySharedProjection;
 const verifyQmmNaxAvailable = @import("../../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
+const deviceGeneration = @import("../../../mlx/device.zig").deviceGeneration;
 const swigluClampLimit = @import("../../../sdk/blocks/mlp/activations.zig").swigluClampLimit;
 const swigluFusedEnabled = @import("../../../sdk/blocks/mlp/fused_activations.zig").swigluFusedEnabled;
 const swigluJoined = @import("../../../sdk/blocks/mlp/fused_activations.zig").swigluJoined;
@@ -377,6 +378,11 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     const a4_fold: ?moe_affine4.SharedFold = blk: {
         if (routed.gate_logit.ctx == null) break :blk null;
         if (!affine4Eligible(self.config, gate_qp, up_qp, down_qp)) break :blk null;
+        // Measured: the fold pays where decode is dispatch-bound — g13 (M1 Ultra, +19%). From
+        // g16 the wider gate/up rows cost more than the saved dispatches (M4 -2.8%), and on
+        // NAX the unfused shared chain runs the NAX matmul, whose rounding the fold can't
+        // reproduce anyway. Decline on every other generation until one is measured paying.
+        if (deviceGeneration().gen != 13) break :blk null;
         const fxs = mlx.getShape(expert_x);
         if (fxs.len < 2) break :blk null;
         var frows: usize = 1;
