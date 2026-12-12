@@ -24,30 +24,41 @@ const HcWeights = @import("weights.zig").HcWeights;
 const PleWeights = @import("weights.zig").PleWeights;
 const pleGvnCallback = @import("ple.zig").pleGvnCallback;
 const pleTailCallback = @import("ple.zig").pleTailCallback;
+const env = @import("../../env.zig");
+
+/// Test seam: false keeps the v26.11.4 prefill path (QWEN4_FUSED_PREFILL=0).
+pub var fused_prefill_override: ?bool = null;
+
+pub fn fusedPrefillEnabled() bool {
+    return fused_prefill_override orelse env.notOff(.QWEN4_FUSED_PREFILL);
+}
 
 /// qwen4_exp: compile the four hyper-connection elementwise tails and the two PLE prefill kernels.
 pub fn compileQwen4Hc(self: *Trunk) void {
     const me: *anyopaque = @ptrCast(self);
+    const fused = fusedPrefillEnabled();
     const specs = .{
-        .{ &self.compiled_hc_silu, &hcSiluCallback, true, me },
-        .{ &self.compiled_hc_mix, &hcMixCallback, false, me },
-        .{ &self.compiled_hc_inj, &hcInjCallback, true, me },
-        .{ &self.compiled_hc_write, &hcWriteCallback, true, me },
-        .{ &self.compiled_ple_gvn, &pleGvnCallback, false, @as(*anyopaque, @ptrCast(&self.s)) },
-        .{ &self.compiled_ple_tail, &pleTailCallback, false, @as(*anyopaque, @ptrCast(&self.s)) },
+        .{ &self.compiled_hc_silu, &hcSiluCallback, true, me, true },
+        .{ &self.compiled_hc_mix, &hcMixCallback, false, me, true },
+        .{ &self.compiled_hc_inj, &hcInjCallback, true, me, true },
+        .{ &self.compiled_hc_write, &hcWriteCallback, true, me, true },
+        .{ &self.compiled_ple_gvn, &pleGvnCallback, false, @as(*anyopaque, @ptrCast(&self.s)), fused },
+        .{ &self.compiled_ple_tail, &pleTailCallback, false, @as(*anyopaque, @ptrCast(&self.s)), fused },
     };
     var n: usize = 0;
     inline for (specs) |sp| {
-        const raw = mlx.mlx_closure_new_func_payload(sp[1], sp[3], null);
-        var compiled = mlx.mlx_closure{ .ctx = null };
-        const rc = mlx.mlx_compile(&compiled, raw, sp[2]);
-        _ = mlx.mlx_closure_free(raw);
-        if (rc == 0 and compiled.ctx != null) {
-            sp[0].* = compiled;
-            n += 1;
+        if (sp[4]) {
+            const raw = mlx.mlx_closure_new_func_payload(sp[1], sp[3], null);
+            var compiled = mlx.mlx_closure{ .ctx = null };
+            const rc = mlx.mlx_compile(&compiled, raw, sp[2]);
+            _ = mlx.mlx_closure_free(raw);
+            if (rc == 0 and compiled.ctx != null) {
+                sp[0].* = compiled;
+                n += 1;
+            }
         }
     }
-    if (n > 0) log.info("[qwen4] hyper-connection and PLE tails compiled ({d}/6 kernels)\n", .{n});
+    if (n > 0) log.info("[qwen4] hyper-connection{s} tails compiled ({d} kernels)\n", .{ if (fused) " and PLE" else "", n });
 }
 
 pub fn hcSiluCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
@@ -160,7 +171,7 @@ pub fn hcReadFusedFor(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, 
     const hc: c_int = @intCast(self.config.hc_count);
     const hidden: c_int = @intCast(self.config.hidden_size);
     const hp = @import("../../sdk/blocks/hc/hc_prefill.zig");
-    if (hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(stream))) {
+    if (fusedPrefillEnabled() and hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(stream))) {
         if (try hp.norm(self.s, stream, w.norm_w, w.inject_flat, self.rms_eps_arr, batch, seq_len, if (pend) |p| .{ .out = p.out, .inj = p.inj } else null)) |n| {
             defer n.deinit();
             var read = try self.hcReadNormed(n.normalized, w, batch, seq_len, n.raw_inject);
@@ -242,7 +253,7 @@ pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]Hc
 /// take it (decode/verify/batched widths); otherwise write now.
 pub fn hcWriteOrDefer(self: *Trunk, h: *mlx.mlx_array, out: mlx.mlx_array, inj: mlx.mlx_array, batch: c_int, seq_len: c_int, inject_flat: mlx.mlx_array, pending: *?HcPending) !void {
     std.debug.assert(pending.* == null);
-    const prefill = @import("../../sdk/blocks/hc/hc_prefill.zig").eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, inject_flat, mlx.mlx_array_dtype(h.*)) and mlx.mlx_array_dtype(inj) == .bfloat16;
+    const prefill = fusedPrefillEnabled() and @import("../../sdk/blocks/hc/hc_prefill.zig").eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, inject_flat, mlx.mlx_array_dtype(h.*)) and mlx.mlx_array_dtype(inj) == .bfloat16;
     if ((prefill or (batch * seq_len <= HC_FUSED_MAX_ROWS and hcFusedEnabled())) and mlx.mlx_array_dtype(h.*) == mlx.mlx_array_dtype(out)) {
         var pd: HcPending = undefined;
         pd.out = mlx.mlx_array_new();
@@ -316,7 +327,7 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     try mlx.check(mlx.mlx_reshape(&up4, up, &shape4, 4, self.s));
     var mixed: mlx.mlx_array = undefined;
     const hp = @import("../../sdk/blocks/hc/hc_prefill.zig");
-    const prefill_mix = if (hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4))) blk: {
+    const prefill_mix = if (fusedPrefillEnabled() and hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4))) blk: {
         // The up projection with the mix in its epilogue first: the lazy `up` above then never runs.
         const uqp = if (w.up_s.ctx != null) self.quantParamsHinted(w.up_w, w.up_s, upInputDim(w)) else null;
         const fused = if (uqp != null and uqp.?.mode == .affine) try hp.upMix(self.s, act, w.up_w, w.up_s, w.up_b, n4, uqp.?.bits, uqp.?.group_size, batch, seq_len) else null;
@@ -399,4 +410,26 @@ test "upInputDim: the up projection's input is the down projection's output widt
     var w: HcWeights = undefined;
     w.down_w = down;
     try std.testing.expectEqual(@as(u32, 24), upInputDim(&w));
+}
+
+test "fusedPrefillEnabled: the override wins, else the registered flag (unset or =0) decides" {
+    const prev = fused_prefill_override;
+    defer fused_prefill_override = prev;
+    fused_prefill_override = null;
+    {
+        const o = env.override(.QWEN4_FUSED_PREFILL, null);
+        defer o.restore();
+        try std.testing.expect(fusedPrefillEnabled());
+    }
+    {
+        const o = env.override(.QWEN4_FUSED_PREFILL, "0");
+        defer o.restore();
+        try std.testing.expect(!fusedPrefillEnabled());
+    }
+    fused_prefill_override = true;
+    {
+        const o = env.override(.QWEN4_FUSED_PREFILL, "0");
+        defer o.restore();
+        try std.testing.expect(fusedPrefillEnabled());
+    }
 }
