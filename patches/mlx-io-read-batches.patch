@@ -1,0 +1,27 @@
+ParallelFileReader::read splits reads of batch_size_ or larger into parallel
+pread batches on the shared batch pool, but batch_size_ was 32 MiB, so every
+smaller file read ran serially on the calling thread. On Linux the chunk
+files the SSD KV tier restores (e<i>/c<i>.safetensors) and most mid-size
+weight tensors sit in the 2..16 MiB band this leaves serial.
+
+Lower batch_size_ to 2 MiB: those reads now batch across the existing pool
+(n_cores/2 pread workers, unchanged behavior for reads under 2 MiB). The
+same constant at 2 MiB measured ~4.3-4.6x on mid-size safetensors reads on
+Apple silicon for the same reader code (joshuaswarren/omarchy-mlx#1832);
+the omarchy backend tree carries it merged already, so this patch applies
+only to the pinned upstream source the cuda and cpu Linux builds stage.
+
+Retires when the pinned MLX lowers or parameterizes batch_size_.
+diff --git a/mlx/io/load.h b/mlx/io/load.h
+index 7e0bfd5..4c0dc38 100644
+--- a/mlx/io/load.h
++++ b/mlx/io/load.h
+@@ -124,7 +124,7 @@ class ParallelFileReader : public Reader {
+ 
+  private:
+   // Reads larger than this are split in batches and read in parallel.
+-  static constexpr size_t batch_size_ = 1 << 25;
++  static constexpr size_t batch_size_ = 1 << 21;
+ 
+   // The pool that reads the batches, held from the first batched read until
+   // the reader is destroyed. It cannot be io::thread_pool(), the tasks that

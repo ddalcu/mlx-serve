@@ -138,6 +138,16 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   fi
 fi
 
+# The omarchy tree carries this merged already; only the pinned upstream source needs it.
+if [[ "$MLX_BACKEND" != omarchy ]]; then
+  echo "== patch mlx: parallel pread batches engage at 2 MiB"
+  if grep -q 'batch_size_ = 1 << 21' "$MLX_SOURCE/mlx/io/load.h"; then
+    echo "   read batches: already applied"
+  else
+    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-io-read-batches.patch"
+  fi
+fi
+
 # ── 1. Build + install libmlx (shared, omarchy Vulkan backend) ──────────
 if [[ -n "${MLX_BUILD_DIR:-}" ]]; then
   echo "== install mlx from existing build: $MLX_BUILD_DIR"
