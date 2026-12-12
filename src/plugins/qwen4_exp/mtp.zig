@@ -26,6 +26,7 @@ const testing = @import("../../engines/mlx/kv/cache.zig").testing;
 const init = @import("../../engines/mlx/load/init.zig").init;
 const initMoeLayers = @import("../../engines/mlx/load/layers_layered.zig").initMoeLayers;
 const weightTriple = @import("../../engines/mlx/load/weights.zig").weightTriple;
+const floatDtypeTable = @import("../../engines/mlx/load/weights.zig").floatDtypeTable;
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const ssmEntryBytes = @import("../../engines/mlx/ssm/entry.zig").ssmEntryBytes;
 const SSMCacheEntrySnapshot = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntrySnapshot;
@@ -169,6 +170,18 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
     mcfg.full_attention_interval = 1; // layer 0 is the full-attention layer
     mcfg.linear_attn_tail_from = 0;
     mcfg.ple_layer_idx = -1;
+    // A quantized trunk can ship an unquantized BF16 MTP head (no `.scales` on the head's
+    // attention weights, e.g. raw HF MTP shard copied beside quantized trunk shards).
+    var kw_buf: [96]u8 = undefined;
+    var ks_buf: [96]u8 = undefined;
+    if (weights.get(try std.fmt.bufPrint(&kw_buf, "{s}.layers.0.self_attn.k_proj.weight", .{mtp_prefix}))) |kw| {
+        if (weights.get(try std.fmt.bufPrint(&ks_buf, "{s}.layers.0.self_attn.k_proj.scales", .{mtp_prefix})) == null and
+            floatDtypeTable(mlx.mlx_array_dtype(kw)))
+        {
+            mcfg.quant_bits = 0;
+            mcfg.expert_quant = false;
+        }
+    }
     const ml = try initMoeLayers(allocator, mcfg, weights, name_buf, s);
     var owned: std.ArrayList(mlx.mlx_array) = .empty;
     errdefer owned.deinit(allocator);
