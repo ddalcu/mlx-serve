@@ -373,21 +373,31 @@ test "plugin native drafter: a cut-short timing request resumes its cells on the
         try testing.expect(cut >= 1 and cut < total);
     }
     {
-        try b.xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, &b.xfm, &tok, &prompt, 2048, .{ .temperature = 0.0 }, &.{}, .{ .mtp_enabled = true });
-        defer gen.deinit(a);
-        gen.timeRounds();
-        trunk = .{ .x = &b.xfm, .ctx = &gen.ctx };
-        var ticks: usize = 0;
-        while (try gen.nextDspark(a)) |res| : (ticks += 1) a.free(res.tokens);
-        // A runner whose near-tie numerics end the fixture before the sweep
-        // completes cannot exercise the resume at all; skip it there.
-        if (b.xfm.plugin.?.timing != null) return error.SkipZigTest;
-        try testing.expect(ticks >= (total - cut));
-        try testing.expect(gen.done);
-        gen.keepLadder();
+        // A request can end before the sweep does — the fixture's stream stops on
+        // a pad run, an idle window's timeout does it on a server. Each request the
+        // sweep outlives saves its cells on the plugin and the next one resumes
+        // from them; that is the resume the fix exists for, so the test drives it.
+        var attempts: u32 = 0;
+        while (b.xfm.plugin.?.ladder == null and b.xfm.plugin.?.timing != null and attempts < 2 * total) : (attempts += 1) {
+            try b.xfm.resetCache();
+            var gen = try Generator.initWithOptions(io, a, &b.xfm, &tok, &prompt, 2048, .{ .temperature = 0.0 }, &.{}, .{ .mtp_enabled = true });
+            defer gen.deinit(a);
+            gen.timeRounds();
+            trunk = .{ .x = &b.xfm, .ctx = &gen.ctx };
+            while (try gen.nextDspark(a)) |res| a.free(res.tokens);
+            gen.keepLadder();
+            // The first resume picked the sweep up at or past the cut cell —
+            // it did not start over.
+            if (attempts == 0) {
+                if (b.xfm.plugin.?.timing) |t| try testing.expect(t.cell >= cut);
+            }
+        }
+        // The resumed sweep finished: every cell priced, the ladder kept, the
+        // timing state gone. A fixture that cannot finish fails here, not skips.
         try testing.expect(b.xfm.plugin.?.timing == null);
+        try testing.expect(b.xfm.plugin.?.ladder != null);
         const l = b.xfm.plugin.?.ladder.?;
+        try testing.expectEqual(@as(u32, 7), l.block);
         for ([_]f32{l.plain} ++ l.copies ++ l.drafts[0..8].*) |ms| try testing.expect(std.math.isFinite(ms) and ms > 0);
     }
     {

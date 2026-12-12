@@ -329,11 +329,11 @@ pub const Idle = struct {
     asked: io_util.Stopwatch = undefined,
     /// Since real requests have been in flight without a break, behind `slot` or keeping the next step from starting.
     waited_on: ?io_util.Stopwatch = null,
+    /// The stay-queued warning was logged at the first give-way; a still-busy server does not re-log it.
+    busy_warned: bool = false,
     spent_ns: u64 = 0,
 };
 
-/// `entry`, just loaded, owes the minimal warm-up (`marker` is written once it has served it; null = this build
-/// served it before) and the timing of its native drafter's rounds, if it has one. Inference thread.
 /// The round timing made progress: a partial cell is saved on the
 /// plugin between the sweep steps (keepLadder keeps it there), so a
 /// cut-short timing is worth resuming instead of starting over.
@@ -343,6 +343,8 @@ fn timingPartway(entry: *const LoadedModel) bool {
     return p.timing != null;
 }
 
+/// `entry`, just loaded, owes the minimal warm-up (`marker` is written once it has served it; null = this build
+/// served it before) and the timing of its native drafter's rounds, if it has one. Inference thread.
 pub fn owe(sch: *Scheduler, entry: *LoadedModel, marker: ?[]const u8, verify_rows: u32, chat: bool) void {
     const rounds = owesRounds(entry);
     if (marker == null and !rounds) return;
@@ -408,7 +410,10 @@ pub fn tick(sch: *Scheduler) void {
                 // The drafter's rounds made progress (a partial cell is
                 // saved on the plugin); leave the warm-up queued so a
                 // later idle window resumes it instead of starting over.
-                log.warn("[rounds] the server stayed busy: the round timing keeps its progress and a later idle window finishes it\n", .{});
+                if (!w.busy_warned) {
+                    w.busy_warned = true;
+                    log.warn("[rounds] the server stayed busy: the round timing keeps its progress and a later idle window finishes it\n", .{});
+                }
                 return;
             }
             if (w.rounds) log.warn("[rounds] the server stayed busy before the round timing made progress; a later idle window starts it over\n", .{});
@@ -433,7 +438,10 @@ pub fn tick(sch: *Scheduler) void {
                     // saved: keep the warm-up queued for a later idle
                     // sweep instead of dropping it.
                     endRequest(sch, w);
-                    log.warn("[rounds] the round timing took too long: its progress is kept and a later idle window finishes it\n", .{});
+                    if (!w.busy_warned) {
+                        w.busy_warned = true;
+                        log.warn("[rounds] the round timing took too long: its progress is kept and a later idle window finishes it\n", .{});
+                    }
                     return;
                 }
                 log.warn("[rounds] the round timing {s}: the drafter stays off until the model loads again\n", .{how});
