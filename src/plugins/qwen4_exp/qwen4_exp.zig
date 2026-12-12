@@ -756,6 +756,18 @@ pub const NgramTable = struct {
     }
 
     fn dequantRow(self: *const NgramTable, words: []const u8, scales: []const u8, biases: []const u8, out: []f32) void {
+        if (self.fmt == .fp8) {
+            // e4m3 rows times the pack's global weight scale; the NaN code propagates.
+            const ws: f32 = self.embedded.?.scale;
+            for (out[0..self.dim], 0..) |*o, i| {
+                const v = embedded_ple.f8e4m3ToBf16(words[i]) orelse {
+                    o.* = std.math.nan(f32);
+                    continue;
+                };
+                o.* = bf16ToF32(v) * ws;
+            }
+            return;
+        }
         if (self.fmt == .bf16) {
             for (out[0..self.dim], 0..) |*o, i| o.* = bf16ToF32(std.mem.readInt(u16, words[i * 2 ..][0..2], .little));
             return;
@@ -1461,6 +1473,42 @@ test "embedded PLE reads Qwen's dense BF16 shards (weights only) row for row" {
     var gathered: [8]f32 = undefined;
     table.gather(&.{ 2, 0 }, &gathered, 0);
     try std.testing.expectEqualSlices(f32, &.{ 3, -3, 0.5, 2, 1, -1, 0.5, 2 }, &gathered);
+}
+
+test "embedded PLE dequantizes an F8_E4M3 row with the pack's weight scale" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    {
+        var td = std.testing.tmpDir(.{});
+        defer td.cleanup();
+        try embedded_ple.writeFp8Fixture(&td, false);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path_len = try td.dir.realPath(io, &path_buf);
+        var table = try NgramTable.openEmbedded(path_buf[0..path_len], .{ .rows = 3, .dim = 4, .shards = 2 });
+        defer table.close();
+        try std.testing.expectEqual(embedded_ple.Format.fp8, table.fmt);
+        var out: [4]f32 = undefined;
+        table.row(0, &out);
+        try std.testing.expectEqualSlices(f32, &.{ 0.5, -0.5, 0.25, 1 }, &out);
+        table.row(1, &out);
+        try std.testing.expectEqualSlices(f32, &.{ 1.5, 0.125, -0.25, 2 }, &out);
+        table.row(2, &out);
+        try std.testing.expectEqualSlices(f32, &.{ 0.375, 0.75, -1, 4 }, &out);
+        var gathered: [8]f32 = undefined;
+        table.gather(&.{ 2, 0 }, &gathered, 0);
+        try std.testing.expectEqualSlices(f32, &.{ 0.375, 0.75, -1, 4, 0.5, -0.5, 0.25, 1 }, &gathered);
+    }
+    {
+        var td = std.testing.tmpDir(.{});
+        defer td.cleanup();
+        try embedded_ple.writeFp8Fixture(&td, true);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path_len = try td.dir.realPath(io, &path_buf);
+        var table = try NgramTable.openEmbedded(path_buf[0..path_len], .{ .rows = 3, .dim = 4, .shards = 2 });
+        defer table.close();
+        var out: [4]f32 = undefined;
+        table.row(0, &out);
+        try std.testing.expect(std.math.isNan(out[0]));
+    }
 }
 
 test "embedded PLE reads the affine width off the shard geometry" {

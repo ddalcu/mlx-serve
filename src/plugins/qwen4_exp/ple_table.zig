@@ -13,17 +13,17 @@ const prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.
 /// table read in place (whole ggml blocks per row, `NgramTable.openGguf`).
 /// `trellis`: an `exl3_ngram_trellis` table file (`NgramTable.parseTrellis`), never embedded.
 /// `bf16`: shards of plain BF16 rows, weights only (Qwen's release, mlx-lm's unquantized conversion).
-/// `fp8`: community packs' F8_E4M3 `shard_N.weight` rows plus a BF16 `weight_scale`; opened as bf16 rows.
+/// `fp8`: community packs' F8_E4M3 `shard_N.weight` rows plus a BF16 `weight_scale`; read in place.
 pub const Format = enum { affine, nvfp4, ggml, trellis, bf16, fp8 };
-const Spelling = struct { layer_prefix: []const u8, shard_marker: []const u8, scale_marker: []const u8, fmt: Format, per_head: bool = false };
+const Spelling = struct { layer_prefix: []const u8, shard_marker: []const u8, scale_marker: []const u8, alt_scale_marker: []const u8 = "", fmt: Format, per_head: bool = false };
 const spellings = [_]Spelling{
     .{ .layer_prefix = "language_model.model.layers.", .shard_marker = ".ple.ple_embedding.ngram_embedding.shards.", .scale_marker = ".ple.ple_embedding.ngram_embedding.weight_scale", .fmt = .affine },
-    .{ .layer_prefix = "model.language_model.layers.", .shard_marker = ".ple.ple_embedding.ngram_embedding.shard_", .scale_marker = ".ple.ple_embedding.ngram_embedding.weight_scale_2", .fmt = .nvfp4 },
+    // `shard_` under `model.language_model.` is NVFP4 (per-shard `weight_scale` + `weight_scale_2`),
+    // community FP8 (`weight_scale`) or dense BF16: the weight tensor's dtype classifies it.
+    .{ .layer_prefix = "model.language_model.layers.", .shard_marker = ".ple.ple_embedding.ngram_embedding.shard_", .scale_marker = ".ple.ple_embedding.ngram_embedding.weight_scale_2", .alt_scale_marker = ".ple.ple_embedding.ngram_embedding.weight_scale", .fmt = .nvfp4 },
     .{ .layer_prefix = "language_model.model.layers.", .shard_marker = ".ple.ple_embedding.ngram_embedding.shard_", .scale_marker = ".ple.ple_embedding.ngram_embedding.weight_scale", .fmt = .affine },
     // mlx-lm: one embedding per n-gram head, the head's unpadded vocabulary each.
     .{ .layer_prefix = "model.layers.", .shard_marker = ".ple.ple_embedding.ngram_embedding.", .scale_marker = ".ple.ple_embedding.ngram_embedding.weight_scale", .fmt = .affine, .per_head = true },
-    // Community FP8 packs: e4m3 `shard_N.weight` + a bf16 `weight_scale` scalar.
-    .{ .layer_prefix = "model.language_model.layers.", .shard_marker = ".ple.ple_embedding.ngram_embedding.shard_", .scale_marker = ".ple.ple_embedding.ngram_embedding.weight_scale", .fmt = .fp8 },
 };
 const Part = enum(u2) { weight, scales, biases };
 
@@ -34,8 +34,14 @@ fn parseKey(name: []const u8) ?Key {
     return null;
 }
 
-fn isScaleName(name: []const u8) ?Spelling {
-    for (spellings) |sp| if (std.mem.startsWith(u8, name, sp.layer_prefix) and std.mem.endsWith(u8, name, sp.scale_marker)) return sp;
+const ScaleMatch = struct { layer_prefix: []const u8, marker: []const u8, fmt: Format, per_head: bool };
+
+fn isScaleName(name: []const u8) ?ScaleMatch {
+    for (spellings) |sp| {
+        if (!std.mem.startsWith(u8, name, sp.layer_prefix)) continue;
+        if (std.mem.endsWith(u8, name, sp.scale_marker)) return .{ .layer_prefix = sp.layer_prefix, .marker = sp.scale_marker, .fmt = sp.fmt, .per_head = sp.per_head };
+        if (sp.alt_scale_marker.len != 0 and std.mem.endsWith(u8, name, sp.alt_scale_marker)) return .{ .layer_prefix = sp.layer_prefix, .marker = sp.alt_scale_marker, .fmt = sp.fmt, .per_head = sp.per_head };
+    }
     return null;
 }
 
@@ -73,21 +79,16 @@ pub fn partCount(fmt: Format) usize {
     };
 }
 
-/// `shard_` names classify as NVFP4 under either spelling's marker order; the pack's
-/// scale scalar names its real format.
-fn sameTableFamily(a: Format, b: Format) bool {
-    return a == b or ((a == .nvfp4 or a == .fp8) and (b == .nvfp4 or b == .fp8));
-}
-
 /// The width `wcols` u32 words pack `dim` values at: any affine width `mx.quantize` writes
-/// (the table's dim is known, so the words alone decide it), NVFP4 always 4.
+/// (the table's dim is known, so the words alone decide it), NVFP4 always 4, FP8 always 8.
 fn packedBits(form: Format, wcols: u32, dim: u32) ?u32 {
     const total = @as(u64, wcols) * 32;
     if (dim == 0 or total % dim != 0) return null;
     return switch (total / dim) {
         4 => if (form == .bf16) null else 4,
-        2, 3, 5, 6, 8 => |b| if (form == .affine) @intCast(b) else null,
-        16 => if (form == .bf16 or form == .fp8) 16 else null,
+        2, 3, 5, 6 => |b| if (form == .affine) @intCast(b) else null,
+        8 => if (form == .affine or form == .fp8) 8 else null,
+        16 => if (form == .bf16) 16 else null,
         else => null,
     };
 }
@@ -98,7 +99,7 @@ pub fn regionsOverlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) bool {
 
 /// F8_E4M3 byte to the bf16 bit pattern, exact because e4m3's 3 mantissa bits fit bf16's 8.
 /// null on the NaN encodings (e = 15, m = 7): a table element must be a real value.
-fn f8e4m3ToBf16(b: u8) ?u16 {
+pub fn f8e4m3ToBf16(b: u8) ?u16 {
     const sign: u16 = @as(u16, b >> 7) << 15;
     const e: u16 = (b >> 3) & 0xf;
     const m: u16 = b & 7;
@@ -226,7 +227,7 @@ pub const EmbeddedTable = struct {
         const slen: usize = self.scols * scaleBytes(self.fmt);
         return .{
             .weight = self.files[p[0].file].map[p[0].off + where.local * wlen ..][0..wlen],
-            .scales = if (self.fmt == .bf16) &.{} else self.files[p[1].file].map[p[1].off + where.local * slen ..][0..slen],
+            .scales = if (self.fmt == .bf16 or self.fmt == .fp8) &.{} else self.files[p[1].file].map[p[1].off + where.local * slen ..][0..slen],
             .biases = if (self.fmt != .affine) &.{} else self.files[p[2].file].map[p[2].off + where.local * slen ..][0..slen],
         };
     }
@@ -236,9 +237,7 @@ pub const EmbeddedTable = struct {
         const n = partCount(self.fmt);
         if (i >= self.shards.len * n) return null;
         const t = self.shards[i / n].parts[i % n];
-        const fd = self.files[t.file].fd;
-        if (fd < 0) return null; // a dequantized table is already resident
-        return .{ .fd = fd, .off = t.off, .len = t.len };
+        return .{ .fd = self.files[t.file].fd, .off = t.off, .len = t.len };
     }
 
     /// Bytes of the contiguous `weight | scales | biases` layout `repackInto` writes.
@@ -257,10 +256,6 @@ pub const EmbeddedTable = struct {
         for (self.shards) |shard| for (shard.parts[0..partCount(self.fmt)], 0..) |t, p| {
             const fd = self.files[t.file].fd;
             const out = dst[@intCast(base[p] + shard.first * row_len[p])..][0..t.len];
-            if (fd < 0) {
-                @memcpy(out, self.files[t.file].map[t.off..][0..t.len]);
-                continue;
-            }
             // F_NOCACHE is Darwin-only; Linux reads through the page cache.
             const nocache = comptime @import("builtin").os.tag.isDarwin();
             if (nocache) _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1));
@@ -282,12 +277,7 @@ pub const EmbeddedTable = struct {
         const t = where.shard.parts[part];
         if (dst.len != t.len / t.rows) return false;
         const off = t.off + where.local * dst.len;
-        const fd = self.files[t.file].fd;
-        if (fd < 0) {
-            @memcpy(dst, self.files[t.file].map[off..][0..dst.len]);
-            return true;
-        }
-        return crt.pread(fd, dst.ptr, dst.len, @intCast(off)) == @as(isize, @intCast(dst.len));
+        return crt.pread(self.files[t.file].fd, dst.ptr, dst.len, @intCast(off)) == @as(isize, @intCast(dst.len));
     }
 };
 
@@ -327,11 +317,15 @@ fn tensor(file: File, file_id: usize, name: []const u8, dtype: []const u8, elem:
     return .{ .file = file_id, .off = file.data_off + @as(usize, @intCast(region.start)), .len = @intCast(region.end - region.start), .rows = region.rows, .cols = @intCast(region.cols) };
 }
 
-pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTable {
-    return openEmbeddedWork(model_dir, expected, true);
+fn tensorDtype(file: File, name: []const u8) ![]const u8 {
+    const v = file.obj.get(name) orelse return error.EmbeddedPleHeader;
+    if (v != .object) return error.EmbeddedPleHeader;
+    const dt = v.object.get("dtype") orelse return error.EmbeddedPleHeader;
+    if (dt != .string) return error.EmbeddedPleHeader;
+    return dt.string;
 }
 
-fn openEmbeddedWork(model_dir: []const u8, expected: EmbeddedSpec, dequant_fp8: bool) !?EmbeddedTable {
+pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTable {
     if (comptime @import("builtin").os.tag == .windows) return null; // pread/mmap gather is POSIX-only
     if (expected.rows == 0 or expected.dim == 0 or expected.shards == 0 or expected.shards > 1024 or expected.n_heads > max_heads) return error.EmbeddedPleSpec;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -348,7 +342,6 @@ fn openEmbeddedWork(model_dir: []const u8, expected: EmbeddedSpec, dequant_fp8: 
     const candidates = try a.alloc(Candidate, @max(expected.shards, expected.n_heads));
     for (candidates) |*c| c.* = .{};
     var fmt: ?Format = null;
-    var scale_fmt: ?Format = null;
     var per_head = false;
     var scale_name: []const u8 = "";
     var scale_file: ?[]const u8 = null;
@@ -357,12 +350,11 @@ fn openEmbeddedWork(model_dir: []const u8, expected: EmbeddedSpec, dequant_fp8: 
     var it = weights.object.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
-        if (isScaleName(name)) |sp| {
-            if (fmt != null and (!sameTableFamily(fmt.?, sp.fmt) or per_head != sp.per_head)) return error.EmbeddedPleIndex;
-            scale_fmt = sp.fmt;
-            fmt = sp.fmt;
-            per_head = sp.per_head;
-            if (!std.mem.eql(u8, name, try std.fmt.allocPrint(a, "{s}{d}{s}", .{ sp.layer_prefix, expected.layer_index, sp.scale_marker })) or entry.value_ptr.* != .string) return error.EmbeddedPleIndex;
+        if (isScaleName(name)) |m| {
+            if (fmt != null and (fmt.? != m.fmt or per_head != m.per_head)) return error.EmbeddedPleIndex;
+            fmt = m.fmt;
+            per_head = m.per_head;
+            if (!std.mem.eql(u8, name, try std.fmt.allocPrint(a, "{s}{d}{s}", .{ m.layer_prefix, expected.layer_index, m.marker })) or entry.value_ptr.* != .string) return error.EmbeddedPleIndex;
             scale_name = name;
             scale_file = entry.value_ptr.string;
             continue;
@@ -371,7 +363,7 @@ fn openEmbeddedWork(model_dir: []const u8, expected: EmbeddedSpec, dequant_fp8: 
             for (spellings) |sp| if (std.mem.startsWith(u8, name, sp.layer_prefix) and std.mem.indexOf(u8, name, sp.shard_marker) != null) return error.EmbeddedPleIndex;
             continue;
         };
-        if (fmt != null and (!sameTableFamily(fmt.?, key.fmt) or per_head != key.per_head)) return error.EmbeddedPleIndex;
+        if (fmt != null and (fmt.? != key.fmt or per_head != key.per_head)) return error.EmbeddedPleIndex;
         fmt = key.fmt;
         per_head = key.per_head;
         const bound = if (per_head) expected.n_heads else expected.shards;
@@ -388,16 +380,33 @@ fn openEmbeddedWork(model_dir: []const u8, expected: EmbeddedSpec, dequant_fp8: 
         arena.deinit();
         return null;
     }
-    const form: Format = if (scale_fmt) |sf| sf else if (scale_parts == 0 and scale_file == null) .bf16 else fmt.?;
-    const nparts = partCount(form);
     const nshards: usize = if (per_head) expected.n_heads else expected.shards;
-    if (found != nshards * nparts) return error.EmbeddedPleMissing;
     var files: std.ArrayList(File) = .empty;
     errdefer for (files.items) |file| {
         std.posix.munmap(file.map);
         crt.close(file.fd);
     };
     var file_ids: std.StringHashMapUnmanaged(usize) = .empty;
+    const openNamed = struct {
+        fn call(fs: *std.ArrayList(File), ids: *std.StringHashMapUnmanaged(usize), aa: std.mem.Allocator, model_dir_: []const u8, file_name: []const u8) !usize {
+            if (ids.get(file_name)) |existing| return existing;
+            const f = try openFile(aa, model_dir_, file_name);
+            const next = fs.items.len;
+            try fs.append(aa, f);
+            try ids.put(aa, file_name, next);
+            return next;
+        }
+    }.call;
+    // `shard_N.weight` names NVFP4, community F8_E4M3 and dense BF16 tables alike;
+    // per-shard scale parts pin NVFP4, else the weight tensor's own dtype classifies it.
+    var form = fmt.?;
+    if (form == .nvfp4 and scale_parts == 0) {
+        const id = try openNamed(&files, &file_ids, a, model_dir, candidates[0].files[0] orelse return error.EmbeddedPleMissing);
+        const dt = try tensorDtype(files.items[id], candidates[0].names[0] orelse return error.EmbeddedPleMissing);
+        form = if (std.mem.eql(u8, dt, "F8_E4M3")) .fp8 else if (std.mem.eql(u8, dt, "BF16")) .bf16 else if (std.mem.eql(u8, dt, "U8")) .nvfp4 else return error.EmbeddedPleDtype;
+    }
+    const nparts = partCount(form);
+    if (found != nshards * nparts) return error.EmbeddedPleMissing;
     const shards = try a.alloc(Shard, nshards);
     var first: u64 = 0;
     var payload: u64 = 0;
@@ -409,13 +418,7 @@ fn openEmbeddedWork(model_dir: []const u8, expected: EmbeddedSpec, dequant_fp8: 
         for (0..nparts) |p| {
             const name = c.names[p] orelse return error.EmbeddedPleMissing;
             const file_name = c.files[p] orelse return error.EmbeddedPleMissing;
-            const id = if (file_ids.get(file_name)) |existing| existing else blk: {
-                const f = try openFile(a, model_dir, file_name);
-                const next = files.items.len;
-                try files.append(a, f);
-                try file_ids.put(a, file_name, next);
-                break :blk next;
-            };
+            const id = try openNamed(&files, &file_ids, a, model_dir, file_name);
             parts[p] = switch (form) {
                 .nvfp4 => try tensor(files.items[id], id, name, if (p == 0) "U8" else "F8_E4M3", 1),
                 .bf16 => try tensor(files.items[id], id, name, "BF16", 2),
@@ -430,9 +433,15 @@ fn openEmbeddedWork(model_dir: []const u8, expected: EmbeddedSpec, dequant_fp8: 
             if (parts[0].cols % 4 != 0) return error.EmbeddedPleGeometry;
             parts[0].cols /= 4;
             parts[2] = none;
-        } else if (form == .bf16 or form == .fp8) {
+        } else if (form == .bf16) {
             if (parts[0].cols != expected.dim or parts[0].cols % 2 != 0) return error.EmbeddedPleGeometry;
             parts[0].cols /= 2;
+            parts[1] = none;
+            parts[2] = none;
+        } else if (form == .fp8) {
+            // One byte an element: a row is `dim` bytes, `dim / 4` u32 words.
+            if (parts[0].cols != expected.dim or parts[0].cols % 4 != 0) return error.EmbeddedPleGeometry;
+            parts[0].cols /= 4;
             parts[1] = none;
             parts[2] = none;
         }
@@ -463,13 +472,7 @@ fn openEmbeddedWork(model_dir: []const u8, expected: EmbeddedSpec, dequant_fp8: 
     };
     var scale: f32 = 1.0;
     if (scale_file) |file_name| {
-        const id = if (file_ids.get(file_name)) |existing| existing else blk: {
-            const f = try openFile(a, model_dir, file_name);
-            const next = files.items.len;
-            try files.append(a, f);
-            try file_ids.put(a, file_name, next);
-            break :blk next;
-        };
+        const id = try openNamed(&files, &file_ids, a, model_dir, file_name);
         const file = files.items[id];
         const region = headerRegion(file.obj, scale_name, if (form == .nvfp4) "F32" else "BF16", if (form == .nvfp4) 4 else 2, file.map.len, file.data_off, .scalar) catch |err| return switch (err) {
             error.TensorHeader => error.EmbeddedPleHeader,
@@ -484,40 +487,11 @@ fn openEmbeddedWork(model_dir: []const u8, expected: EmbeddedSpec, dequant_fp8: 
         if (!std.math.isFinite(scale) or scale <= 0) return error.EmbeddedPleWeightScale;
         payload = std.math.add(u64, payload, region.end - region.start) catch return error.EmbeddedPleRegion;
     }
-    // Community packs store the table F8_E4M3: dequantize to bf16 rows in an anonymous
-    // mapping so every gather path sees the bf16 layout. e4m3's 3 mantissa bits are exact in bf16.
-    // The bill is the resident size either way; `inspectEmbedded` skips the conversion.
-    if (form == .fp8) {
-        const nbytes = std.math.mul(u64, first, @as(u64, expected.dim) * 2) catch return error.EmbeddedPleRegion;
-        payload = nbytes;
-        if (dequant_fp8) {
-            const buf = try std.posix.mmap(null, @intCast(nbytes), .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-            errdefer std.posix.munmap(buf);
-            var w: usize = 0;
-            for (shards) |*shard| {
-                const p = &shard.parts[0];
-                const src = files.items[p.file].map[p.off..][0..p.len];
-                for (src, 0..) |b, i| {
-                    const v = f8e4m3ToBf16(b) orelse return error.EmbeddedPleDtype;
-                    std.mem.writeInt(u16, buf[w + i * 2 ..][0..2], v, .little);
-                }
-                const len = src.len * 2;
-                p.* = .{ .file = 0, .off = w, .len = len, .rows = p.rows, .cols = p.cols };
-                w += len;
-            }
-            for (files.items) |file| {
-                std.posix.munmap(file.map);
-                crt.close(file.fd);
-            }
-            files.clearRetainingCapacity();
-            try files.append(a, .{ .fd = -1, .map = buf, .obj = .empty, .data_off = 0 });
-        }
-    }
-    return .{ .arena = arena, .files = files.items, .shards = shards, .rows = first, .dim = expected.dim, .bits = packedBits(form, wcols, expected.dim).?, .group_size = group_size, .wcols = wcols, .scols = scols, .payload_bytes = payload, .scale = scale, .fmt = if (form == .fp8 and dequant_fp8) .bf16 else form };
+    return .{ .arena = arena, .files = files.items, .shards = shards, .rows = first, .dim = expected.dim, .bits = packedBits(form, wcols, expected.dim).?, .group_size = group_size, .wcols = wcols, .scols = scols, .payload_bytes = payload, .scale = scale, .fmt = form };
 }
 
 pub fn inspectEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedInfo {
-    var table = (try openEmbeddedWork(model_dir, expected, false)) orelse return null;
+    var table = (try openEmbedded(model_dir, expected)) orelse return null;
     defer table.close();
     return .{ .payload_bytes = table.payload_bytes };
 }
@@ -589,7 +563,7 @@ pub fn writeBf16Fixture(td: *std.testing.TmpDir) !void {
     try writeSafetensors(td, "b.safetensors", "{\"" ++ p ++ "1.weight\":{\"dtype\":\"BF16\",\"shape\":[1,4],\"data_offsets\":[0,8]}}", bytes[16..24]);
 }
 
-/// Community FP8 packs (issue #1685): the same `shard_N.weight` table stored as F8_E4M3 elements with one
+/// Community FP8 packs: the same `shard_N.weight` table stored as F8_E4M3 elements with one
 /// file-level BF16 `weight_scale` scalar (0.5). Rows 0-1 in shard 0, row 2 in shard 1, dim 4:
 /// [1,-1,0.5,2], [3,0.25,-0.5,4], [0.75,1.5,-2,8]. `nan = true` puts e4m3's NaN code in row 0.
 pub fn writeFp8Fixture(td: *std.testing.TmpDir, nan: bool) !void {
@@ -748,46 +722,40 @@ test "embedded PLE reads the optional global weight scale and validates its tens
     }
 }
 
-test "embedded PLE dequantizes an F8_E4M3 table to bf16 rows at open" {
+test "embedded PLE reads an F8_E4M3 table in place, its rows dequantized on read" {
     const spec: EmbeddedSpec = .{ .rows = 3, .dim = 4, .shards = 2 };
     const io = std.Io.Threaded.global_single_threaded.io();
-    {
+    for ([_]bool{ false, true }) |nan| {
         var td = std.testing.tmpDir(.{});
         defer td.cleanup();
-        try writeFp8Fixture(&td, false);
+        try writeFp8Fixture(&td, nan);
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try td.dir.realPath(io, &path_buf);
         const path = path_buf[0..path_len];
         const info = (try inspectEmbedded(path, spec)).?;
-        try std.testing.expectEqual(@as(u64, 24), info.payload_bytes);
+        try std.testing.expectEqual(@as(u64, 14), info.payload_bytes);
         var table = (try openEmbedded(path, spec)).?;
         defer table.close();
-        try std.testing.expectEqual(Format.bf16, table.fmt);
-        try std.testing.expectEqual(@as(u32, 16), table.bits);
+        try std.testing.expectEqual(Format.fp8, table.fmt);
+        try std.testing.expectEqual(@as(u32, 8), table.bits);
         try std.testing.expectEqual(@as(f32, 0.5), table.scale);
-        const bf16_rows = [_]u16{ 0x3f80, 0xbf80, 0x3f00, 0x4000, 0x4040, 0x3e80, 0xbf00, 0x4080, 0x3f40, 0x3fc0, 0xc000, 0x4100 };
+        var f8 = [_]u8{ 0x38, 0xb8, 0x30, 0x40, 0x44, 0x28, 0xb0, 0x48, 0x34, 0x3c, 0xc0, 0x50 };
+        if (nan) f8[0] = 0x7f;
         for (0..3) |r| {
             const parts = table.rowParts(r);
             try std.testing.expectEqual(@as(usize, 0), parts.scales.len);
-            for (bf16_rows[r * 4 ..][0..4], 0..) |want, i| {
-                try std.testing.expectEqual(want, std.mem.readInt(u16, parts.weight[i * 2 ..][0..2], .little));
-            }
-            var row: [8]u8 = undefined;
+            try std.testing.expectEqualSlices(u8, f8[r * 4 ..][0..4], parts.weight);
+            var row: [4]u8 = undefined;
             try std.testing.expect(table.preadPart(r, 0, &row));
             try std.testing.expectEqualSlices(u8, parts.weight, &row);
         }
-        try std.testing.expectEqual(@as(?Region, null), table.region(0));
-        var repacked: [24]u8 = undefined;
+        const region = table.region(0).?;
+        try std.testing.expect(region.fd >= 0 and region.len == 8);
+        try std.testing.expectEqual(@as(?Region, null), table.region(2));
+        try std.testing.expectEqual(@as(u64, 12), table.repackedLen());
+        var repacked: [12]u8 = undefined;
         try table.repackInto(&repacked);
-        try std.testing.expectEqualSlices(u8, table.rowParts(2).weight, repacked[16..24]);
-    }
-    {
-        var td = std.testing.tmpDir(.{});
-        defer td.cleanup();
-        try writeFp8Fixture(&td, true);
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path_len = try td.dir.realPath(io, &path_buf);
-        try std.testing.expectError(error.EmbeddedPleDtype, openEmbedded(path_buf[0..path_len], spec));
+        try std.testing.expectEqualSlices(u8, &f8, &repacked);
     }
 }
 
@@ -802,7 +770,7 @@ test "global weight scale without shards leaves external table layout available"
     try std.testing.expect((try inspectEmbedded(path_buf[0..path_len], .{ .rows = 6, .dim = 32, .shards = 3 })) == null);
 }
 
-test "embedded PLE: a live F8_E4M3 pack dequantizes at open (QWEN4_EMBEDDED_FP8_TEST_MODEL)" {
+test "embedded PLE: a live F8_E4M3 pack reads in place (QWEN4_EMBEDDED_FP8_TEST_MODEL)" {
     const raw = std.c.getenv("QWEN4_EMBEDDED_FP8_TEST_MODEL") orelse return error.SkipZigTest;
     const path = std.mem.sliceTo(raw, 0);
     // Override for subset packs: "rows,dim,shards". Default is Qwen4-35B-A3B-FP8.
@@ -814,18 +782,18 @@ test "embedded PLE: a live F8_E4M3 pack dequantizes at open (QWEN4_EMBEDDED_FP8_
         spec.shards = try std.fmt.parseInt(u32, it.next().?, 10);
     }
     const info = (try inspectEmbedded(path, spec)).?;
-    try std.testing.expectEqual(spec.rows * spec.dim * 2, info.payload_bytes);
+    try std.testing.expectEqual(spec.rows * spec.dim, info.payload_bytes);
     var t = (try openEmbedded(path, spec)).?;
     defer t.close();
-    try std.testing.expectEqual(Format.bf16, t.fmt);
-    try std.testing.expectEqual(@as(u32, 16), t.bits);
+    try std.testing.expectEqual(Format.fp8, t.fmt);
+    try std.testing.expectEqual(@as(u32, 8), t.bits);
     for ([_]u64{ 0, 1, spec.rows / 2, spec.rows - 1 }) |r| {
         const parts = t.rowParts(r);
         try std.testing.expectEqual(@as(usize, 0), parts.scales.len);
-        try std.testing.expectEqual(@as(usize, spec.dim * 2), parts.weight.len);
+        try std.testing.expectEqual(@as(usize, spec.dim), parts.weight.len);
         for (0..spec.dim) |i| {
-            const v = std.mem.readInt(u16, parts.weight[i * 2 ..][0..2], .little);
-            try std.testing.expect((v >> 7) & 0xff != 0xff);
+            const v = f8e4m3ToBf16(parts.weight[i]);
+            try std.testing.expect(v != null);
         }
     }
     std.debug.print("fp8 live: scale={d} rows checked\n", .{t.scale});
