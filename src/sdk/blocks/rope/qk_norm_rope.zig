@@ -266,9 +266,130 @@ fn getQkNormRope256Kernel() !mlx.mlx_fast_metal_kernel {
     return kernel;
 }
 
-const Qk256CfgKey = struct { hq: c_int, hk: c_int, hv: c_int, seq: c_int, rd: c_int, normed: bool, dtype: mlx.mlx_dtype };
-var qk256_fused_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
-var qk256_fused_cfg_key: Qk256CfgKey = std.mem.zeroes(Qk256CfgKey);
+const QkWideKind = enum { hd128, hd256 };
+
+const QkWideCfgKey = struct { kind: QkWideKind, hq: c_int, hk: c_int, hv: c_int, seq: c_int, rd: c_int, normed: bool, scaled: bool, dtype: mlx.mlx_dtype };
+/// Decode (S=1) and verify (S>1) widths alternate within a session on both
+/// kernels; the ring keeps each family's live pair resident.
+var qk_wide_cfgs: [4]struct { cfg: ?mlx.mlx_fast_metal_kernel_config = null, key: QkWideCfgKey = std.mem.zeroes(QkWideCfgKey) } = .{ .{}, .{}, .{}, .{} };
+var qk_wide_next: usize = 0;
+var qk_wide_engaged: [2]bool = .{ false, false };
+
+// ── Fused QK-norm+RoPE, hd-128 verify widths ──
+//
+// The hd-128 kernel above is single-row; verify forwards (S in 2..32) on
+// qwen3-class dense layers paid the composed per-head chain. This sibling
+// keeps the exact per-element math of the single-row kernel (one 32-lane
+// simdgroup per (head, position) row, same simd_sum reduce, same
+// lane ^ (half_rd/4) shuffle rotation) and adds the row decomposition the
+// hd-256 kernel uses. Per-row bit-identity follows because every row is an
+// independent threadgroup running the identical instruction stream the
+// s==1 kernel runs — only src/dst/angle-row indexing differs.
+pub const QK_NORM_ROPE_128W_SOURCE = kernelSource("kernels/rope/qk_norm_rope_128w.metal");
+
+var qk128w_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+fn getQkNormRope128WKernel() !mlx.mlx_fast_metal_kernel {
+    if (qk128w_fused_kernel) |k| return k;
+    const input_names = [_][*:0]const u8{ "q", "k", "qw", "kw", "angles", "ms", "eps" };
+    const output_names = [_][*:0]const u8{ "oq", "ok" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "mlxserve_qk_norm_rope_128w",
+        in_vec,
+        out_vec,
+        QK_NORM_ROPE_128W_SOURCE,
+        "",
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qk128w_fused_kernel = kernel;
+    return kernel;
+}
+
+fn getQkWideKernel(kind: QkWideKind) !mlx.mlx_fast_metal_kernel {
+    return switch (kind) {
+        .hd128 => getQkNormRope128WKernel(),
+        .hd256 => getQkNormRope256Kernel(),
+    };
+}
+
+/// The multi-row kernels' one launcher: the hd-128 (no v slot, optional
+/// mscale) and hd-256 (v + optional norm) wrappers below differ only in the
+/// input slots they bind and the outputs they read; the config cache, key
+/// compare, grid / template-arg build and apply live here so the two arms
+/// cannot drift.
+fn qkWideLaunch(
+    kind: QkWideKind,
+    s: mlx.mlx_stream,
+    ins: []const mlx.mlx_array, // the kernel's input order; placeholders already bound
+    hq: c_int,
+    hk: c_int,
+    hv: c_int,
+    seq: c_int,
+    rd: c_int,
+    normed: bool,
+    scaled: bool,
+) !?[3]mlx.mlx_array {
+    const n: c_int = if (kind == .hd128) 128 else 256;
+    const lanes: c_int = @divExact(n, 4);
+    const n_out: usize = if (kind == .hd128) 2 else 3;
+    const dt = mlx.mlx_array_dtype(ins[0]);
+    const key = QkWideCfgKey{ .kind = kind, .hq = hq, .hk = hk, .hv = hv, .seq = seq, .rd = rd, .normed = normed, .scaled = scaled, .dtype = dt };
+    const slot = for (&qk_wide_cfgs) |*c| {
+        if (c.cfg != null and std.meta.eql(c.key, key)) break c;
+    } else blk: {
+        const c = &qk_wide_cfgs[qk_wide_next];
+        qk_wide_next = (qk_wide_next + 1) % qk_wide_cfgs.len;
+        if (c.cfg) |old| _ = mlx.mlx_fast_metal_kernel_config_free(old);
+        c.cfg = null;
+        const config = mlx.mlx_fast_metal_kernel_config_new();
+        const oq_shape = [_]c_int{ 1, hq, seq, n };
+        const ok_shape = [_]c_int{ 1, hk, seq, n };
+        const ov_shape = [_]c_int{ 1, @max(hv, 1), if (hv > 0) seq else 1, n };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &oq_shape, 4, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ok_shape, 4, dt));
+        if (kind == .hd256) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ov_shape, 4, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, (hq + hk + hv) * seq * lanes, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, lanes, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HQ", hq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HK", hk));
+        if (kind == .hd256) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HV", hv));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "S", seq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RD", rd));
+        switch (kind) {
+            .hd128 => try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SCALED", @intFromBool(scaled))),
+            .hd256 => try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(config, "NORM", normed)),
+        }
+        c.* = .{ .cfg = config, .key = key };
+        break :blk c;
+    };
+
+    const kernel = try getQkWideKernel(kind);
+    const inputs_vec = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, slot.cfg.?, s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != n_out) return error.MetalKernelBadOutputCount;
+    var outs: [3]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } };
+    for (0..n_out) |i| {
+        outs[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&outs[i], outputs_vec, i));
+    }
+    const ki = @backingInt(kind);
+    if (!qk_wide_engaged[ki]) {
+        qk_wide_engaged[ki] = true;
+        const tag: []const u8 = if (kind == .hd128) "hd-128 wide" else "hd-256";
+        log.info("[attn] fused QK-norm+RoPE ({s}) engaged: hq={d} hk={d} hv={d} S={d} rd={d} normed={} scaled={}\n", .{ tag, hq, hk, hv, seq, rd, normed, scaled });
+    }
+    return outs;
+}
 
 /// One fused dispatch for hd-256 heads at S in 1..32: per-head RMSNorm +
 /// partial RoPE for q AND k (and, when `v_in`/`v_norm_w` are bound, the
@@ -311,98 +432,16 @@ pub fn fusedQkNormRope256(
         if (vsh.len != 4 or vsh[0] != 1 or vsh[1] != seq or vsh[3] != 256) return null;
         hv = vsh[2];
     }
-
-    const key = Qk256CfgKey{ .hq = hq, .hk = hk, .hv = hv, .seq = seq, .rd = rd, .normed = normed, .dtype = dt };
-    if (qk256_fused_cfg == null or !std.meta.eql(qk256_fused_cfg_key, key)) {
-        if (qk256_fused_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
-        const config = mlx.mlx_fast_metal_kernel_config_new();
-        const oq_shape = [_]c_int{ 1, hq, seq, 256 };
-        const ok_shape = [_]c_int{ 1, hk, seq, 256 };
-        const ov_shape = [_]c_int{ 1, @max(hv, 1), if (with_v) seq else 1, 256 };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &oq_shape, 4, dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ok_shape, 4, dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ov_shape, 4, dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, (hq + hk + hv) * seq * 64, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 64, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HQ", hq));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HK", hk));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HV", hv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "S", seq));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RD", rd));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(config, "NORM", normed));
-        qk256_fused_cfg = config;
-        qk256_fused_cfg_key = key;
-    }
-
-    const kernel = try getQkNormRope256Kernel();
     // Unbound stages (no v, no norm) never read their slots; bind k / q so
     // every input is an array.
-    const inputs_arr = [_]mlx.mlx_array{ q_in, k_in, if (with_v) v_in else k_in, if (normed) q_norm_w else q_in, if (normed) k_norm_w else k_in, if (with_v) v_norm_w else k_in, angles, eps_arr };
-    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
-    defer _ = mlx.mlx_vector_array_free(inputs_vec);
-    var outputs_vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, qk256_fused_cfg.?, s));
-    if (mlx.mlx_vector_array_size(outputs_vec) != 3) return error.MetalKernelBadOutputCount;
-    var outs: [3]mlx.mlx_array = undefined;
-    for (&outs, 0..) |*o, i| {
-        o.* = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(o, outputs_vec, i));
-    }
+    const ins = [_]mlx.mlx_array{ q_in, k_in, if (with_v) v_in else k_in, if (normed) q_norm_w else q_in, if (normed) k_norm_w else k_in, if (with_v) v_norm_w else k_in, angles, eps_arr };
+    var outs = (try qkWideLaunch(.hd256, s, &ins, hq, hk, hv, seq, rd, normed, false)) orelse return null;
     if (!with_v) {
         _ = mlx.mlx_array_free(outs[2]);
         outs[2] = .{ .ctx = null };
     }
-    if (!qk256_fused_engaged) {
-        qk256_fused_engaged = true;
-        log.info("[attn] fused QK-norm+RoPE (hd-256) engaged: hq={d} hk={d} hv={d} S={d} rd={d}\n", .{ hq, hk, hv, seq, rd });
-    }
     return outs;
 }
-
-// ── Fused QK-norm+RoPE, hd-128 verify widths ──
-//
-// The hd-128 kernel above is single-row; verify forwards (S in 2..32) on
-// qwen3-class dense layers paid the composed per-head chain. This sibling
-// keeps the exact per-element math of the single-row kernel (one 32-lane
-// simdgroup per (head, position) row, same simd_sum reduce, same
-// lane ^ (half_rd/4) shuffle rotation) and adds the row decomposition the
-// hd-256 kernel uses. Per-row bit-identity follows because every row is an
-// independent threadgroup running the identical instruction stream the
-// s==1 kernel runs — only src/dst/angle-row indexing differs.
-// Covers S 1..32; bit-identity with the composed chain is the acceptance bar.
-pub const QK_NORM_ROPE_128W_SOURCE = kernelSource("kernels/rope/qk_norm_rope_128w.metal");
-
-var qk128w_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var qk128w_fused_engaged: bool = false;
-
-fn getQkNormRope128WKernel() !mlx.mlx_fast_metal_kernel {
-    if (qk128w_fused_kernel) |k| return k;
-    const input_names = [_][*:0]const u8{ "q", "k", "qw", "kw", "angles", "ms", "eps" };
-    const output_names = [_][*:0]const u8{ "oq", "ok" };
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(
-        "mlxserve_qk_norm_rope_128w",
-        in_vec,
-        out_vec,
-        QK_NORM_ROPE_128W_SOURCE,
-        "",
-        true,
-        false,
-    );
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    qk128w_fused_kernel = kernel;
-    return kernel;
-}
-
-const Qk128wCfgKey = struct { hq: c_int, hk: c_int, seq: c_int, rd: c_int, scaled: bool, dtype: mlx.mlx_dtype };
-/// Decode (S=1) and a verify width (S>1) alternate within one session.
-var qk128w_fused_cfgs: [2]struct { cfg: ?mlx.mlx_fast_metal_kernel_config = null, key: Qk128wCfgKey = std.mem.zeroes(Qk128wCfgKey) } = .{ .{}, .{} };
-var qk128w_fused_next: usize = 0;
 
 /// One fused dispatch: per-head RMSNorm + RoPE (+ optional mscale) for q AND
 /// k across `seq` rows, emitting the transposed [1,H,S,128] layout attention
@@ -429,51 +468,11 @@ pub fn fusedQkNormRope128Wide(
     if (dt != .bfloat16 or mlx.mlx_array_dtype(k_in) != .bfloat16) return null;
     if (rd != 0 and rd != 32 and rd != 64 and rd != 128) return null;
     if (q_norm_w.ctx == null or k_norm_w.ctx == null) return null;
-
-    const key = Qk128wCfgKey{ .hq = hq, .hk = hk, .seq = seq, .rd = rd, .scaled = ms != null, .dtype = dt };
-    const slot = for (&qk128w_fused_cfgs) |*c| {
-        if (c.cfg != null and std.meta.eql(c.key, key)) break c;
-    } else blk: {
-        const c = &qk128w_fused_cfgs[qk128w_fused_next];
-        qk128w_fused_next ^= 1;
-        if (c.cfg) |old| _ = mlx.mlx_fast_metal_kernel_config_free(old);
-        c.cfg = null;
-        const config = mlx.mlx_fast_metal_kernel_config_new();
-        const oq_shape = [_]c_int{ 1, hq, seq, 128 };
-        const ok_shape = [_]c_int{ 1, hk, seq, 128 };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &oq_shape, 4, dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ok_shape, 4, dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, (hq + hk) * seq * 32, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HQ", hq));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HK", hk));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "S", seq));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RD", rd));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SCALED", if (ms != null) 1 else 0));
-        c.* = .{ .cfg = config, .key = key };
-        break :blk c;
-    };
-
-    const kernel = try getQkNormRope128WKernel();
     // The unscaled variant never reads `ms` (SCALED == 0 guards the index),
     // but the input slot must be bound — the norm weight stands in.
-    const inputs_arr = [_]mlx.mlx_array{ q_in, k_in, q_norm_w, k_norm_w, angles, ms orelse q_norm_w, eps_arr };
-    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
-    defer _ = mlx.mlx_vector_array_free(inputs_vec);
-    var outputs_vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, slot.cfg.?, s));
-    if (mlx.mlx_vector_array_size(outputs_vec) != 2) return error.MetalKernelBadOutputCount;
-    var oq = mlx.mlx_array_new();
-    var ok = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_vector_array_get(&oq, outputs_vec, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&ok, outputs_vec, 1));
-    if (!qk128w_fused_engaged) {
-        qk128w_fused_engaged = true;
-        log.info("[attn] fused QK-norm+RoPE (hd-128 wide) engaged: hq={d} hk={d} S={d} rd={d} scaled={}\n", .{ hq, hk, seq, rd, ms != null });
-    }
-    return .{ oq, ok };
+    const ins = [_]mlx.mlx_array{ q_in, k_in, q_norm_w, k_norm_w, angles, ms orelse q_norm_w, eps_arr };
+    const outs = (try qkWideLaunch(.hd128, s, &ins, hq, hk, 0, seq, rd, true, ms != null)) orelse return null;
+    return .{ outs[0], outs[1] };
 }
 
 // ── tests ──
