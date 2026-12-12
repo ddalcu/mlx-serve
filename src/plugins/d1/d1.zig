@@ -820,7 +820,7 @@ pub const Engine = struct {
         const q = self.trunk.parsed.shell.quant;
         const base: params.QuantParams = .{ .bits = q.bits, .group_size = q.group_size, .mode = std.meta.stringToEnum(params.QuantMode, @tagName(q.mode)) orelse .affine };
         const qp = params.computeQuantParams(base, w, sc, array.lastDim(x));
-        return qmatmulBits(x, w, sc, .{ .ctx = self.head.biases.ctx }, qp.bits, qp.group_size, qp.mode, s);
+        return qmatmulBits(null, x, w, sc, .{ .ctx = self.head.biases.ctx }, qp.bits, qp.group_size, qp.mode, s);
     }
 
     pub fn parseQuestions(self: *const Engine, a: std.mem.Allocator, questions: std.json.Value, max_questions: usize) !Questions {

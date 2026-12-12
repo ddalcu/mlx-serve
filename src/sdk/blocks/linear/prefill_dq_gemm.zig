@@ -384,7 +384,7 @@ test "prefill qmm µbench: stock qmm vs dequant+GEMM at 27B prefill shapes (diag
                 var sw = io_util.Stopwatch.init(tio);
                 while (it < WARM + ITERS) : (it += 1) {
                     if (it == WARM) sw.reset();
-                    const r1 = try qmatmulBits(x, wq, wsc, wbi, @intCast(sh.bits), 64, .affine, s);
+                    const r1 = try qmatmulBits(null, x, wq, wsc, wbi, @intCast(sh.bits), 64, .affine, s);
                     try mlx.check(mlx.mlx_array_eval(r1));
                     _ = mlx.mlx_array_free(r1);
                 }

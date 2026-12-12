@@ -340,7 +340,7 @@ fn hcFusedReadParity(bits: u32, gs: u32) !void {
         var m = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_matmul(&m, n_flat, down.bi, s));
         break :blk m;
-    } else try qmatmulBits(n_flat, down.w, down.sc, down.bi, bits, gs, .affine, s);
+    } else try qmatmulBits(null, n_flat, down.w, down.sc, down.bi, bits, gs, .affine, s);
     defer _ = mlx.mlx_array_free(d);
     var dsig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(dsig);
@@ -352,7 +352,7 @@ fn hcFusedReadParity(bits: u32, gs: u32) !void {
         var m = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_matmul(&m, act, up.bi, s));
         break :blk m;
-    } else try qmatmulBits(act, up.w, up.sc, up.bi, bits, gs, .affine, s);
+    } else try qmatmulBits(null, act, up.w, up.sc, up.bi, bits, gs, .affine, s);
     defer _ = mlx.mlx_array_free(u);
     var uu4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(uu4);

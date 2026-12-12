@@ -8,6 +8,7 @@ const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const Trunk = @import("trunk.zig").Trunk;
 const AttnVerifyInputs = @import("trunk/verify.zig").AttnVerifyInputs;
 const qwen4Standin = @import("../../sdk/diag/standin.zig").qwen4Standin;
+const FragPrep = @import("../../sdk/blocks/qmm/simd_qmm.zig").FragPrep;
 const Qwen4Trace = @import("mtp.zig").Qwen4Trace;
 const Qwen4AttnProf = @import("prof.zig").Qwen4AttnProf;
 const headPlaceVisibility = @import("qsa/head_place.zig").headPlaceVisibility;
@@ -37,11 +38,15 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
     }
     const prof = Qwen4AttnProf.begin(x, seq_len);
     defer Qwen4AttnProf.active = false;
+    // idx_qk and q/k/v are one projection family on x: the token primes the
+    // frag prep once and every member reuses it.
+    var prep: FragPrep = .{};
+    defer prep.deinit();
     if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
         ctx.qsa_mask = if (projected != null and projected.?.idx_qk.ctx != null)
             try self.qsaMaskFromQk(ctx, projected.?.idx_qk, fa, entry, cache_len, pos_base, batch, seq_len, layer, true)
         else
-            try self.qsaMask(ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
+            try self.qsaMask(ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, &prep);
     }
     if (prof) Qwen4AttnProf.lap(if (ctx.qsa_blocks.ctx != null) ctx.qsa_blocks else ctx.qsa_mask, .indexer);
     if (ctx.head_place) |p| if (ctx.qsa_blocks.ctx == null) {
@@ -58,7 +63,7 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
             Qwen4Trace.set(&tr.qsa_mask, m);
         }
     };
-    const out = try self.gatedFullAttnProjected(ctx, x, fa, layer, pos_base + cache_len, batch, seq_len, is_prefill, projected, skip_output);
+    const out = try self.gatedFullAttnProjected(ctx, x, fa, layer, pos_base + cache_len, batch, seq_len, is_prefill, projected, skip_output, &prep);
     if (prof) Qwen4AttnProf.lap(out, .tail);
     return out;
 }

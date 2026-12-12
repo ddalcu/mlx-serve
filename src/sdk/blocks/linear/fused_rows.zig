@@ -509,11 +509,11 @@ test "fused row projections are bit-identical to the separate matmuls at decode 
             try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
             var y_all = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(y_all);
-            if (m <= FUSED_ROWS_MAX_M) y_all = try qmatmulBits(x, fused.w, fused.s, fused.b, 4, 64, .affine, s);
+            if (m <= FUSED_ROWS_MAX_M) y_all = try qmatmulBits(null, x, fused.w, fused.s, fused.b, 4, 64, .affine, s);
             for (0..widths.len) |i| {
-                const ref = try qmatmulBits(x, orig[i].w, orig[i].sc, orig[i].bi, 4, 64, .affine, s);
+                const ref = try qmatmulBits(null, x, orig[i].w, orig[i].sc, orig[i].bi, 4, 64, .affine, s);
                 defer _ = mlx.mlx_array_free(ref);
-                const via_view = try qmatmulBits(x, live[i].w, live[i].sc, live[i].bi, 4, 64, .affine, s);
+                const via_view = try qmatmulBits(null, x, live[i].w, live[i].sc, live[i].bi, 4, 64, .affine, s);
                 defer _ = mlx.mlx_array_free(via_view);
                 const cnt: usize = @intCast(m * widths[i]);
                 const h1 = try allocator.alloc(f32, cnt);

@@ -14,6 +14,7 @@ const ForwardCtx = @import("../../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const FullAttnWeights = @import("../../../engines/mlx/layer_weights.zig").FullAttnWeights;
 const SSMCacheEntry = @import("../../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const Trunk = @import("../trunk.zig").Trunk;
+const FragPrep = @import("../../../sdk/blocks/qmm/simd_qmm.zig").FragPrep;
 const concatAxis0 = @import("../../../mlx/array.zig").concatAxis0;
 const MropeCosSin = @import("../../../sdk/blocks/rope/mrope.zig").MropeCosSin;
 const mropeContext = @import("../../../engines/mlx/methods/mrope.zig").mropeContext;
@@ -379,8 +380,11 @@ test "qsaDecodeRowUsesBlocks: dense batched S=1 follows NAX + batched gather kil
     try std.testing.expect(!qsaDecodeRowUsesBlocks(false, true, 1, 1, false, false));
 }
 
-pub fn qsaMask(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int) !mlx.mlx_array {
-    const qk = try self.qmatmul(x, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b); // [B,S,(n+1)*hd]
+pub fn qsaMask(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, shared: ?*FragPrep) !mlx.mlx_array {
+    const qk = if (shared) |sp|
+        try self.qmatmul(sp, x, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b) // [B,S,(n+1)*hd]
+    else
+        try self.qmatmul(null, x, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b);
     defer _ = mlx.mlx_array_free(qk);
     if (ctx.batch_slots) |slots| return self.qsaMaskBatched(slots, qk, fa, layer);
     return self.qsaMaskFromQk(ctx, qk, fa, entry, cache_len, pos_base, batch, seq_len, layer, true);

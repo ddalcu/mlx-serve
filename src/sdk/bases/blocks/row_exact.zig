@@ -53,7 +53,7 @@ fn qmm(lane: Lane, x: Array, l: *const Linear, s: ops.Stream) !?mlx.mlx_array {
     if (lane == .mma) {
         // The pick follows the weight and the GPU, never the row count: serial and verify rows share a kernel.
         if (naxAvailable()) if (try lane_qmm.qmm(x, l.w, l.s, l.b, l.bits, l.group_size, s)) |y| return y;
-        if (try simd_qmm.qmm(x, l.w, l.s, l.b, l.bits, l.group_size, s)) |y| return y;
+        if (try simd_qmm.qmm(null, x, l.w, l.s, l.b, l.bits, l.group_size, s)) |y| return y;
     }
     return rowqmv.qmv(x, l.w, l.s, l.b, l.bits, l.group_size, s);
 }

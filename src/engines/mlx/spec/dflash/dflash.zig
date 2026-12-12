@@ -663,7 +663,7 @@ pub const DflashLinear = struct {
         const row = if (transformer_mod.naxAvailable())
             try lane_qmm.qmm(x, self.w, self.scales, self.biases, self.bits, self.group_size, s)
         else
-            try simd_qmm.qmm(x, self.w, self.scales, self.biases, self.bits, self.group_size, s);
+            try simd_qmm.qmm(null, x, self.w, self.scales, self.biases, self.bits, self.group_size, s);
         if (row) |y| {
             _ = mlx.mlx_array_free(out);
             return y;
@@ -1148,7 +1148,7 @@ pub const DflashModel = struct {
         if (self.own_lm_head) |*head| {
             out = try head.apply(x, self.s);
         } else if (self.draft_head) |*dh| {
-            out = try qmatmulBits(x, dh.w, dh.s, dh.b, self.draft_head_bits, self.draft_head_group, .affine, self.s);
+            out = try qmatmulBits(null, x, dh.w, dh.s, dh.b, self.draft_head_bits, self.draft_head_group, .affine, self.s);
         } else if (target.config.draftVocab() > 0) {
             out = try target.lmHeadRowsForDraft(x, target.config.draftVocab());
         } else if (target.rht != null) {
@@ -2696,7 +2696,7 @@ pub fn selectPathLazyRerank(
     defer _ = mlx.mlx_array_free(hidden_rows);
     try mlx.check(mlx.mlx_slice(&hidden_rows, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + @as(c_int, @intCast(m)), hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
 
-    const coarse_logits = try qmatmulBits(hidden_rows, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, s);
+    const coarse_logits = try qmatmulBits(null, hidden_rows, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, s);
     defer _ = mlx.mlx_array_free(coarse_logits);
 
     const topk = (try topKRows(coarse_logits, RERANK_SHORTLIST_K, s)) orelse return error.TopKUnavailable;

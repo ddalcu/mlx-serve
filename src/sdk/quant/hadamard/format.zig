@@ -73,7 +73,7 @@ fn rotated(w: *const abi.Weight, x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_a
     const bi = arr(w.biases);
     if (try qmv_nax2.qmm(xr, W, sc, bi, w.bits, w.group_size, s)) |y| return y;
     if (try qmv2.qmm(xr, W, sc, bi, w.bits, w.group_size, signs.ctx != null and w.flags & NEG_SCALE != 0, true, s)) |y| return y;
-    return qmatmulBits(xr, W, sc, bi, w.bits, w.group_size, native.modeOf(w), s);
+    return qmatmulBits(null, xr, W, sc, bi, w.bits, w.group_size, native.modeOf(w), s);
 }
 
 fn noBank(_: *const abi.LoadCtx, _: Str, _: u32, _: *abi.Weight) callconv(.c) Verdict {

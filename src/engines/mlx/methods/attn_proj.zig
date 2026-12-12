@@ -96,7 +96,7 @@ pub inline fn attnProj(self: *Transformer, x: mlx.mlx_array, w: mlx.mlx_array, s
         // A build failure falls back to the dense weight, never errors the
         // request out.
         if (self.attnDqFor(w, layer) catch null) |dq| {
-            return qmatmulBits(x, dq.w, dq.s, dq.b, dq.bits, dq.group_size, dq.mode, self.s);
+            return qmatmulBits(null, x, dq.w, dq.s, dq.b, dq.bits, dq.group_size, dq.mode, self.s);
         }
     }
     return self.qmatmul(x, w, sc, bi);

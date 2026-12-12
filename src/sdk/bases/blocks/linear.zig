@@ -103,7 +103,7 @@ pub const Linear = struct {
             if (try qmv_nax2.qmm(x, l.w, l.s, l.b, l.bits, l.group_size, g.s)) |y| return y;
             if (try qmv2.qmm(x, l.w, l.s, l.b, l.bits, l.group_size, true, false, g.s)) |y| return y;
         }
-        return qmatmulBits(x, l.w, l.s, l.b, l.bits, l.group_size, l.mode, g.s);
+        return qmatmulBits(null, x, l.w, l.s, l.b, l.bits, l.group_size, l.mode, g.s);
     }
 
     /// The engine's rotated arm: the 2-bit kernels first (each declines what it does not serve), then the opt-in int8
@@ -123,7 +123,7 @@ pub const Linear = struct {
         if (try qmv_nax2.qmm(xr, l.w, l.s, l.b, l.bits, l.group_size, s)) |y| return y;
         if (try qmv2.qmm(xr, l.w, l.s, l.b, l.bits, l.group_size, l.signs.ctx != null and reg.bias_is_neg_scale, true, s)) |y| return y;
         if (reg.int8) |ic| if (try qmm_int8.qmm(ic, xr, l.w, l.s, l.b, l.bits, l.group_size, l.signs.ctx != null and reg.bias_is_neg_scale, s)) |y| return y;
-        return qmatmulBits(xr, l.w, l.s, l.b, l.bits, l.group_size, l.mode, s);
+        return qmatmulBits(null, xr, l.w, l.s, l.b, l.bits, l.group_size, l.mode, s);
     }
 };
 
