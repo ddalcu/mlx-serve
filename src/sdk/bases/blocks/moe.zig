@@ -246,17 +246,17 @@ fn routerLogits(w: *const Moe.Weights, parent: *Graph, x: Array) !Array {
 fn route(w: *const Moe.Weights, g: *Graph, logits: Array, fold: ?router_kernel.RouterGate) !Routed {
     switch (w.route) {
         .logit_bias => |bias| {
-            if (try router_kernel.moeRouterTopK(g.s, logits, bias, w.top_k, .logit_bias, false, 1.0, .float32, 0, 0, null)) |r| return adoptRouting(g, r);
+            if (try router_kernel.moeRouterTopK(g.s, logits, bias, w.top_k, .logit_bias, false, 1.0, .float32, 0, 0, null, null)) |r| return adoptRouting(g, r);
             return adoptRouting(g, try routing.kolibriRoutingChain(logits, bias, w.top_k, g.s));
         },
         .sigmoid_bias => |r| {
             if (r.n_group > 1) return adoptRouting(g, try routing.groupLimitedRouting(logits, r.expert_bias, w.top_k, r.n_group, r.topk_group, r.norm, r.scale, g.s));
-            if (try router_kernel.moeRouterTopK(g.s, logits, r.expert_bias, w.top_k, .sigmoid_bias, r.norm, r.scale, .bfloat16, 0, 0, null)) |f| return adoptRouting(g, f);
+            if (try router_kernel.moeRouterTopK(g.s, logits, r.expert_bias, w.top_k, .sigmoid_bias, r.norm, r.scale, .bfloat16, 0, 0, null, null)) |f| return adoptRouting(g, f);
             if (w.route_fn.ctx != null) if (try compiled.apply(g, w.route_fn, &.{ logits, r.expert_bias }, 2)) |o| return .{ .inds = o[0], .scores = o[1] };
             return adoptRouting(g, try routing.hy3RoutingChain(logits, r.expert_bias, w.top_k, r.norm, r.scale, g.s));
         },
         .softmax => {
-            if (try router_kernel.moeRouterTopK(g.s, logits, .{ .ctx = null }, w.top_k, .softmax, true, 1.0, ops.dtype(logits), 0, 0, fold)) |r| return adoptRouting(g, r);
+            if (try router_kernel.moeRouterTopK(g.s, logits, .{ .ctx = null }, w.top_k, .softmax, true, 1.0, ops.dtype(logits), 0, 0, fold, null)) |r| return adoptRouting(g, r);
             if (w.route_fn.ctx != null) if (try compiled.apply(g, w.route_fn, &.{logits}, 2)) |o| return .{ .inds = o[0], .scores = o[1] };
             return adoptRouting(g, try routing.moeRoutingChain(logits, w.top_k, g.s));
         },

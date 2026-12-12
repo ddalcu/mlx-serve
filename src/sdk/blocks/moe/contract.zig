@@ -1559,7 +1559,7 @@ const Router = struct {
         const mode: RouterMode = if (self.mode == .softmax_gate) .softmax else self.mode;
         const gate: ?rk.RouterGate = if (self.mode == .softmax_gate) .{ .x = x[1], .w = x[2] } else null;
         const bias = if (self.sigmoidArm()) x[1] else mlx.mlx_array{ .ctx = null };
-        const r = (try rk.moeRouterTopK(s, x[0], bias, @intCast(self.shape.n), mode, self.norm, self.scale, self.out_dt, @intCast(self.ng), @intCast(self.topkg), gate)) orelse return error.Declined;
+        const r = (try rk.moeRouterTopK(s, x[0], bias, @intCast(self.shape.n), mode, self.norm, self.scale, self.out_dt, @intCast(self.ng), @intCast(self.topkg), gate, null)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(r.inds);
         defer _ = mlx.mlx_array_free(r.norm_scores);
         defer if (r.gate_logit.ctx != null) {

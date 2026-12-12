@@ -1995,7 +1995,7 @@ test "Metal-only kernels decline on a stream without them, so the MLX-op path ru
     const eps = mlx.mlx_array_new_float(1e-6);
     defer _ = mlx.mlx_array_free(eps);
 
-    try testing.expect((try moeRouterTopK(s, a, signs, 4, .sigmoid_bias, true, 1.0, .float32, 0, 0, null)) == null);
+    try testing.expect((try moeRouterTopK(s, a, signs, 4, .sigmoid_bias, true, 1.0, .float32, 0, 0, null, null)) == null);
     try testing.expect((try gatherQmvAct(s, a, a, a, a, ids, 4, 64, .affine, false, false)) == null);
     try testing.expect((try qmv2.qmm(a, a, a, a, 2, 128, false, true, s)) == null);
     try testing.expect((try rht.normRotate(a, null, signs, eps, signs, 1024, false, s)) == null);

@@ -297,6 +297,7 @@ pub const Trunk = struct {
     pub const ggufSwiGLU = @import("trunk/moe.zig").ggufSwiGLU;
     pub const scaleExperts = @import("trunk/moe.zig").scaleExperts;
     pub const computeMoeRouting = @import("trunk/moe.zig").computeMoeRouting;
+    pub const computeMoeRoutingFolded = @import("trunk/moe.zig").computeMoeRoutingFolded;
     pub const moeRoutingUncompiled = @import("trunk/moe.zig").moeRoutingUncompiled;
     pub const compileMoeRouting = @import("trunk/moe.zig").compileMoeRouting;
     // trunk/verify.zig

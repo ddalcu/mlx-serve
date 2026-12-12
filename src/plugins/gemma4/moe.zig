@@ -70,7 +70,7 @@ fn adoptRouting(g: *Graph, r: anytype) !Routed {
 }
 
 fn route(w: *const Weights, g: *Graph, logits: Array) !Routed {
-    if (try router_kernel.moeRouterTopK(g.s, logits, .{ .ctx = null }, w.top_k, .softmax, true, 1.0, ops.dtype(logits), 0, 0, null)) |r| return adoptRouting(g, r);
+    if (try router_kernel.moeRouterTopK(g.s, logits, .{ .ctx = null }, w.top_k, .softmax, true, 1.0, ops.dtype(logits), 0, 0, null, null)) |r| return adoptRouting(g, r);
     if (w.route_fn.ctx != null) if (try compiled.apply(g, w.route_fn, &.{logits}, 2)) |o| return .{ .inds = o[0], .scores = o[1] };
     return adoptRouting(g, try routing.moeRoutingChain(logits, w.top_k, g.s));
 }
