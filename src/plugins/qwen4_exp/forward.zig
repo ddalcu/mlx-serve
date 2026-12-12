@@ -416,10 +416,10 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                 if (batch_proj and !la.combined_proj) {
                     var gdn_in: GdnVerifyInputs = .{};
                     defer gdn_in.deinit();
-                    gdn_in.qkv = try self.qmatmul(pre.mixed, la.qkv_w, la.qkv_s, la.qkv_b);
-                    gdn_in.z = try self.qmatmul(pre.mixed, la.z_w, la.z_s, la.z_b);
-                    gdn_in.a = try self.qmatmul(pre.mixed, la.a_w, la.a_s, la.a_b);
-                    gdn_in.b = try self.qmatmul(pre.mixed, la.b_w, la.b_s, la.b_b);
+                    gdn_in.qkv = try self.qmatmul(null, pre.mixed, la.qkv_w, la.qkv_s, la.qkv_b);
+                    gdn_in.z = try self.qmatmul(null, pre.mixed, la.z_w, la.z_s, la.z_b);
+                    gdn_in.a = try self.qmatmul(null, pre.mixed, la.a_w, la.a_s, la.a_b);
+                    gdn_in.b = try self.qmatmul(null, pre.mixed, la.b_w, la.b_s, la.b_b);
                     for (0..n) |i| {
                         self.fwd_gen = gens[i];
                         const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
@@ -432,7 +432,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                     defer _ = mlx.mlx_array_free(joined_flat);
                     for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
                     made = 0;
-                    break :blk try self.qmatmul(joined_flat, la.out_w, la.out_s, la.out_b);
+                    break :blk try self.qmatmul(null, joined_flat, la.out_w, la.out_s, la.out_b);
                 }
                 for (0..n) |i| {
                     self.fwd_gen = gens[i];
@@ -451,11 +451,11 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                 if (batch_proj) {
                     var attn_in: AttnVerifyInputs = .{};
                     defer attn_in.deinit();
-                    attn_in.q = try self.attnProj(pre.mixed, fa.q_w, fa.q_s, fa.q_b, true, layer_u32);
-                    attn_in.k = try self.attnProj(pre.mixed, fa.k_w, fa.k_s, fa.k_b, true, layer_u32);
-                    attn_in.v = try self.attnProj(pre.mixed, fa.v_w, fa.v_s, fa.v_b, true, layer_u32);
+                    attn_in.q = try self.attnProj(null, pre.mixed, fa.q_w, fa.q_s, fa.q_b, true, layer_u32);
+                    attn_in.k = try self.attnProj(null, pre.mixed, fa.k_w, fa.k_s, fa.k_b, true, layer_u32);
+                    attn_in.v = try self.attnProj(null, pre.mixed, fa.v_w, fa.v_s, fa.v_b, true, layer_u32);
                     if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
-                        attn_in.idx_qk = try self.qmatmul(pre.mixed, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b);
+                        attn_in.idx_qk = try self.qmatmul(null, pre.mixed, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b);
                     }
                     for (0..n) |i| {
                         self.fwd_gen = gens[i];
@@ -470,7 +470,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                     defer _ = mlx.mlx_array_free(joined_flat);
                     for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
                     made = 0;
-                    break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, true, layer_u32);
+                    break :blk try self.attnProj(null, joined_flat, fa.o_w, fa.o_s, fa.o_b, true, layer_u32);
                 }
                 for (0..n) |i| {
                     self.fwd_gen = gens[i];

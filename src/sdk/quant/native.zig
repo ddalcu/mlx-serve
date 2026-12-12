@@ -148,7 +148,7 @@ pub fn release(w: *abi.Weight) callconv(.c) void {
 }
 
 pub fn matmul(w: *const abi.Weight, x: abi.Array, s: abi.Stream, out: *abi.Array) callconv(.c) Verdict {
-    const y = qmatmulBits(arr(x), arr(w.w), arr(w.scales), arr(w.biases), w.bits, w.group_size, modeOf(w), stream(s)) catch |e| return failed(e);
+    const y = qmatmulBits(null, arr(x), arr(w.w), arr(w.scales), arr(w.biases), w.bits, w.group_size, modeOf(w), stream(s)) catch |e| return failed(e);
     out.* = wrap(y);
     return .ok;
 }
@@ -271,7 +271,7 @@ fn expectParity(t: *const abi.QuantTable, r: *const resident.Resident, block_jso
             defer _ = mlx.mlx_array_free(arr(got));
             const sc = tensor(&ctx, c.base, "scales");
             const qp = params.quantParamsOrDense(state(&ctx).?.model, dense_t, sc, @intCast(k));
-            const want = try qmatmulBits(x, dense_t, sc, tensor(&ctx, c.base, "biases"), qp.bits, qp.group_size, qp.mode, s);
+            const want = try qmatmulBits(null, x, dense_t, sc, tensor(&ctx, c.base, "biases"), qp.bits, qp.group_size, qp.mode, s);
             defer _ = mlx.mlx_array_free(want);
             try ops.expectBitEqual(arr(got), want);
         }

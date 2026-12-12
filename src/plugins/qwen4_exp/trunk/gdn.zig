@@ -13,6 +13,7 @@ const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
 const decode_fused = @import("../../../sdk/blocks/gdn/decode_fused.zig");
 const checkpoint = @import("../../../engines/mlx/ssm/checkpoint.zig");
 const Trunk = @import("../trunk.zig").Trunk;
+const FragPrep = @import("../../../sdk/blocks/qmm/simd_qmm.zig").FragPrep;
 const LinearAttnWeights = @import("../../../sdk/blocks/gdn/gated_delta_net.zig").LinearAttnWeights;
 const GdnProj = @import("../../../sdk/blocks/gdn/gated_delta_net.zig").GdnProj;
 const SSMCacheEntry = @import("../../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
@@ -113,7 +114,7 @@ pub fn gatedDeltaNetProjected(
         // Combined QKVZ: output is interleaved by key-head groups.
         // Reshape to [B, S, nk, per_head], split per-head into q/k/v/z, then flatten back.
         const vph = @divExact(num_v_heads, num_k_heads); // value heads per key head group
-        const qkvz_raw = try self.qmatmul(x, la.qkv_w, la.qkv_s, la.qkv_b);
+        const qkvz_raw = try self.qmatmul(null, x, la.qkv_w, la.qkv_s, la.qkv_b);
         defer _ = mlx.mlx_array_free(qkvz_raw);
         const per_head = dk + dk + vph * dv + vph * dv;
         const gh_shape = [_]c_int{ batch, seq_len, num_k_heads, per_head };
@@ -164,7 +165,7 @@ pub fn gatedDeltaNetProjected(
         try mlx.check(mlx.mlx_concatenate_axis(&qkv, qkv_vec, 2, self.s));
 
         // Combined BA: interleaved by key-head groups
-        const ba_raw = try self.qmatmul(x, la.b_w, la.b_s, la.b_b);
+        const ba_raw = try self.qmatmul(null, x, la.b_w, la.b_s, la.b_b);
         defer _ = mlx.mlx_array_free(ba_raw);
         const ba_per_head = vph * 2;
         const ba_shape = [_]c_int{ batch, seq_len, num_k_heads, ba_per_head };
@@ -188,7 +189,7 @@ pub fn gatedDeltaNetProjected(
         a_proj = try standinOnes(&[_]c_int{ batch, seq_len, num_v_heads }, self.s);
         b_proj = try standinOnes(&[_]c_int{ batch, seq_len, num_v_heads }, self.s);
     } else if (la.in.w.ctx != null and (self.rowGroupServes(batch * seq_len) or batched_fold_decode)) {
-        const all = try self.qmatmul(x, la.in.w, la.in.s, la.in.b);
+        const all = try self.qmatmul(null, x, la.in.w, la.in.s, la.in.b);
         in_all = all;
         if (!batched_fold_decode) {
             qkv = mlx.mlx_array_new();
@@ -201,28 +202,33 @@ pub fn gatedDeltaNetProjected(
             try la.in.part(&b_proj, all, 3, self.s);
         }
     } else {
+        // Every projection here reads the same x: one FragPrep token primes
+        // the family's frag prep once (a verify row's width takes .frag),
+        // and the later members reuse it instead of re-prepping.
+        var prep: FragPrep = .{};
+        defer prep.deinit();
         if (la.in_qz.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
-            const qz = try self.qmatmul(x, la.in_qz.w, la.in_qz.s, la.in_qz.b);
+            const qz = try self.qmatmul(&prep, x, la.in_qz.w, la.in_qz.s, la.in_qz.b);
             defer _ = mlx.mlx_array_free(qz);
             qkv = mlx.mlx_array_new();
             z_proj = mlx.mlx_array_new();
             try la.in_qz.part(&qkv, qz, 0, self.s);
             try la.in_qz.part(&z_proj, qz, 1, self.s);
         } else {
-            const proj = try self.gdnProjGpu(x, la);
+            const proj = try self.gdnProjGpu(&prep, x, la);
             qkv = proj.qkv;
             z_proj = proj.z;
         }
         if (la.in_ab.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
-            const ab = try self.qmatmul(x, la.in_ab.w, la.in_ab.s, la.in_ab.b);
+            const ab = try self.qmatmul(&prep, x, la.in_ab.w, la.in_ab.s, la.in_ab.b);
             defer _ = mlx.mlx_array_free(ab);
             a_proj = mlx.mlx_array_new();
             b_proj = mlx.mlx_array_new();
             try la.in_ab.part(&a_proj, ab, 0, self.s);
             try la.in_ab.part(&b_proj, ab, 1, self.s);
         } else {
-            a_proj = try self.qmatmul(x, la.a_w, la.a_s, la.a_b);
-            b_proj = try self.qmatmul(x, la.b_w, la.b_s, la.b_b);
+            a_proj = try self.qmatmul(&prep, x, la.a_w, la.a_s, la.a_b);
+            b_proj = try self.qmatmul(&prep, x, la.b_w, la.b_s, la.b_b);
         }
     }
     // Scale scalars + the parameter-free rms_norm ones-weight (mlx-c
@@ -272,7 +278,7 @@ pub fn gatedDeltaNetProjected(
                 decode_fused.gdn_decode_fold_engaged = true;
                 log.info("[gdn] batched decode fold engaged: B={d} Hk={d} Hv={d} joined={}\n", .{ batch, num_k_heads, num_v_heads, joined != null });
             }
-            return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, la.out_w, la.out_s, la.out_b);
+            return if (skip_output) standinRef(f.gated) else self.qmatmul(null, f.gated, la.out_w, la.out_s, la.out_b);
         }
         // Fallback when recurFold declines: slice joined `in_all` lazily.
         if (in_all.ctx != null and qkv.ctx == null) {
@@ -324,7 +330,7 @@ pub fn gatedDeltaNetProjected(
             decode_fused.gdn_decode_recur_engaged = true;
             log.info("[gdn] decode recur engaged: Hk={d} Hv={d} gate={s}\n", .{ num_k_heads, num_v_heads, "sigmoid" });
         }
-        return if (skip_output) standinRef(flat) else self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
+        return if (skip_output) standinRef(flat) else self.qmatmul(null, flat, la.out_w, la.out_s, la.out_b);
     }
 
     // MTP verify rows (spec capture, 2 <= S <= 8): the same kernel over S
@@ -367,7 +373,7 @@ pub fn gatedDeltaNetProjected(
                 decode_fused.gdn_verify_fold_engaged = true;
                 log.info("[gdn] verify fold engaged: S={d} Hk={d} Hv={d}\n", .{ seq_len, num_k_heads, num_v_heads });
             }
-            return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, la.out_w, la.out_s, la.out_b);
+            return if (skip_output) standinRef(f.gated) else self.qmatmul(null, f.gated, la.out_w, la.out_s, la.out_b);
         }
         const r = (try gdn_decode.recurSeq(geo, seq_len, ins, self.s)) orelse break :fast;
         defer _ = mlx.mlx_array_free(r.y);
@@ -399,7 +405,7 @@ pub fn gatedDeltaNetProjected(
             decode_fused.gdn_verify_recur_engaged = true;
             log.info("[gdn] verify recur engaged: S={d} Hk={d} Hv={d}\n", .{ seq_len, num_k_heads, num_v_heads });
         }
-        return if (skip_output) standinRef(flat) else self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
+        return if (skip_output) standinRef(flat) else self.qmatmul(null, flat, la.out_w, la.out_s, la.out_b);
     }
 
     var q_scaled = mlx.mlx_array_new();
@@ -732,7 +738,7 @@ pub fn gatedDeltaNetProjected(
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
         if (try gdnNormGateFused(self.s, y_bthd, z_proj, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, batch, seq_len)) |flat| {
             defer _ = mlx.mlx_array_free(flat);
-            return if (skip_output) standinRef(flat) else self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
+            return if (skip_output) standinRef(flat) else self.qmatmul(null, flat, la.out_w, la.out_s, la.out_b);
         }
     }
 
@@ -763,7 +769,7 @@ pub fn gatedDeltaNetProjected(
     defer _ = mlx.mlx_array_free(out_flat);
     try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &out_flat_shape, 3, self.s));
 
-    return if (skip_output) standinRef(out_flat) else self.qmatmul(out_flat, la.out_w, la.out_s, la.out_b);
+    return if (skip_output) standinRef(out_flat) else self.qmatmul(null, out_flat, la.out_w, la.out_s, la.out_b);
 }
 
 /// QWEN4_GDN_CHECK=1: run the composed prework beside the fused kernel
@@ -830,28 +836,30 @@ pub fn gdnCheckFused(self: *Trunk, la: *const LinearAttnWeights, qkv: mlx.mlx_ar
     log.info("[gdn-check] layer {d} S={d}: q {e} k {e} v {e} state {e} g {e} beta {e}\n", .{ layer_idx, seq, dq, dk_, dv_, dst, dg, db });
 }
 
-pub fn gdnProjGpu(self: *Trunk, x: mlx.mlx_array, la: *const LinearAttnWeights) !GdnProj {
-    if (la.qkv_w.ctx != null) return self.gdnProjArrays(x, la.qkv_w, la.qkv_s, la.qkv_b, la.z_w, la.z_s, la.z_b);
+/// `shared` is the projection family's optional `FragPrep` token (null
+/// off-family).
+pub fn gdnProjGpu(self: *Trunk, shared: ?*FragPrep, x: mlx.mlx_array, la: *const LinearAttnWeights) !GdnProj {
+    if (la.qkv_w.ctx != null) return self.gdnProjArrays(shared, x, la.qkv_w, la.qkv_s, la.qkv_b, la.z_w, la.z_s, la.z_b);
     var parts: [3]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (parts) |p| if (p.ctx != null) {
         _ = mlx.mlx_array_free(p);
     };
-    for (&parts, la.qkv_parts) |*out, q| out.* = try self.qmatmul(x, q.w, q.s, q.b);
+    for (&parts, la.qkv_parts) |*out, q| out.* = try self.qmatmul(shared, x, q.w, q.s, q.b);
     const vec = mlx.mlx_vector_array_new_data(&parts, parts.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     var qkv = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(qkv);
     try mlx.check(mlx.mlx_concatenate_axis(&qkv, vec, -1, self.s));
-    const z = try self.qmatmul(x, la.z_w, la.z_s, la.z_b);
+    const z = try self.qmatmul(shared, x, la.z_w, la.z_s, la.z_b);
     return .{ .qkv = qkv, .z = z };
 }
 
 /// GDN projections through explicit weight arrays (the channel rest
 /// slices ride this; gdnProjGpu delegates for the full weights).
-pub fn gdnProjArrays(self: *Trunk, x: mlx.mlx_array, qkv_w: mlx.mlx_array, qkv_s: mlx.mlx_array, qkv_b: mlx.mlx_array, z_w: mlx.mlx_array, z_s: mlx.mlx_array, z_b: mlx.mlx_array) !GdnProj {
-    const qkv = try self.qmatmul(x, qkv_w, qkv_s, qkv_b);
+pub fn gdnProjArrays(self: *Trunk, shared: ?*FragPrep, x: mlx.mlx_array, qkv_w: mlx.mlx_array, qkv_s: mlx.mlx_array, qkv_b: mlx.mlx_array, z_w: mlx.mlx_array, z_s: mlx.mlx_array, z_b: mlx.mlx_array) !GdnProj {
+    const qkv = try self.qmatmul(shared, x, qkv_w, qkv_s, qkv_b);
     errdefer _ = mlx.mlx_array_free(qkv);
-    const z = try self.qmatmul(x, z_w, z_s, z_b);
+    const z = try self.qmatmul(shared, x, z_w, z_s, z_b);
     return .{ .qkv = qkv, .z = z };
 }
 

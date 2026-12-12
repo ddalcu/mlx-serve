@@ -101,7 +101,7 @@ test "verify shared projection preserves solo qmv values across request widths, 
                 var row = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(row);
                 try mlx.check(mlx.mlx_slice(&row, x, &.{ 0, offset, 0 }, 3, &.{ 1, offset + width, k }, 3, &.{ 1, 1, 1 }, 3, s));
-                const expected = try qmatmulBits(row, w, sc, bi, 8, gs, .affine, s);
+                const expected = try qmatmulBits(null, row, w, sc, bi, 8, gs, .affine, s);
                 defer _ = mlx.mlx_array_free(expected);
                 var actual = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(actual);
@@ -163,7 +163,7 @@ test "verify GDN projections preserve solo qmv values across request widths" {
                 var row = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(row);
                 try mlx.check(mlx.mlx_slice(&row, x, &.{ 0, offset, 0 }, 3, &.{ 1, offset + width, k }, 3, &.{ 1, 1, 1 }, 3, s));
-                const expected = try qmatmulBits(row, w, sc, bi, 8, 64, .affine, s);
+                const expected = try qmatmulBits(null, row, w, sc, bi, 8, 64, .affine, s);
                 defer _ = mlx.mlx_array_free(expected);
                 var actual = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(actual);
@@ -225,7 +225,7 @@ test "verify attention projections preserve solo qmv values across request width
                 var row = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(row);
                 try mlx.check(mlx.mlx_slice(&row, x, &.{ 0, offset, 0 }, 3, &.{ 1, offset + width, k }, 3, &.{ 1, 1, 1 }, 3, s));
-                const expected = try qmatmulBits(row, w, sc, bi, 8, 64, .affine, s);
+                const expected = try qmatmulBits(null, row, w, sc, bi, 8, 64, .affine, s);
                 defer _ = mlx.mlx_array_free(expected);
                 var actual = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(actual);
@@ -279,7 +279,7 @@ test "verify vocabulary projections preserve solo logits across request widths (
                 var row = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(row);
                 try mlx.check(mlx.mlx_slice(&row, x, &.{ 0, offset, 0 }, 3, &.{ 1, offset + width, k }, 3, &.{ 1, 1, 1 }, 3, s));
-                const expected = try qmatmulBits(row, w, sc, bi, 8, 64, .affine, s);
+                const expected = try qmatmulBits(null, row, w, sc, bi, 8, 64, .affine, s);
                 defer _ = mlx.mlx_array_free(expected);
                 var actual = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(actual);
@@ -317,7 +317,7 @@ fn soloQmvReference(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: m
         var chunk = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(chunk);
         try mlx.check(mlx.mlx_slice(&chunk, x, &.{ 0, at, 0 }, 3, &.{ 1, @min(at + chunk_rows, m), k }, 3, &.{ 1, 1, 1 }, 3, s));
-        parts[count] = try qmatmulBits(chunk, w, sc, bi, 8, 64, .affine, s);
+        parts[count] = try qmatmulBits(null, chunk, w, sc, bi, 8, 64, .affine, s);
         count += 1;
     }
     if (count == 1) return parts[0];

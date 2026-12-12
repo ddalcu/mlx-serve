@@ -456,7 +456,7 @@ fn project(parent: *Graph, l: *const Linear, x: A) !A {
         try g.adopt(try w8a8.forward(x, q, g.s))
     else if (l.scales) |sca| blk: {
         if (mlx.streamIsGpu(g.s)) {
-            break :blk try g.adopt(try qmatmul.qmatmulBits(x, l.w, sca, l.biases, l.bits, l.group_size, .affine, g.s));
+            break :blk try g.adopt(try qmatmul.qmatmulBits(null, x, l.w, sca, l.biases, l.bits, l.group_size, .affine, g.s));
         }
         break :blk try g.qmm(x, l.w, sca, l.biases, @intCast(l.group_size), @intCast(l.bits));
     } else try g.matmul(x, if (l.transposed) l.w else try g.transpose(l.w, &.{ 1, 0 }));

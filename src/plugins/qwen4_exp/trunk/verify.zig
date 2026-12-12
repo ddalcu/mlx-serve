@@ -144,8 +144,8 @@ pub fn verifyRowsJoined(
             errdefer _ = mlx.mlx_array_free(result[i]);
             try mlx.check(mlx.mlx_slice(&result[i], value, &.{ 0, offset, 0 }, 3, &.{ 1, offset + widths[i], mlx.getShape(value)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
         } else result[i] = switch (kind) {
-            .attention => try self.attnProj(flat[i], out_w, out_s, out_b, false, @intCast(layer)),
-            .gdn => try self.qmatmul(flat[i], out_w, out_s, out_b),
+            .attention => try self.attnProj(null, flat[i], out_w, out_s, out_b, false, @intCast(layer)),
+            .gdn => try self.qmatmul(null, flat[i], out_w, out_s, out_b),
         };
         built += 1;
         offset += widths[i];

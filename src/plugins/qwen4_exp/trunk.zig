@@ -230,6 +230,7 @@ pub const Trunk = struct {
     pub const resetQsaPooledRope = @import("qsa/pooled.zig").resetQsaPooledRope;
     // trunk/linear.zig
     pub const qmatmul = @import("trunk/linear.zig").qmatmul;
+    pub const FragPrep = @import("trunk/linear.zig").FragPrep;
     pub const lmHeadProject = @import("trunk/linear.zig").lmHeadProject;
     pub const quantParamsHinted = @import("trunk/linear.zig").quantParamsHinted;
     pub const mtpProjectionRows = @import("trunk/linear.zig").mtpProjectionRows;

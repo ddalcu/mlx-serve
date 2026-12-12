@@ -773,7 +773,7 @@ pub fn qwen4MtpForwardBatched(
     const ep = if (pack_axis0)
         try self.mtpProjectionRows(en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b, false)
     else
-        try self.qmatmul(en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b);
+        try self.qmatmul(null, en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b);
     defer _ = mlx.mlx_array_free(ep);
     const hn = try self.rmsNorm(stream_prev, m.pre_norm_hidden);
     defer _ = mlx.mlx_array_free(hn);
@@ -783,7 +783,7 @@ pub fn qwen4MtpForwardBatched(
     const hp = if (pack_axis0)
         try self.mtpProjectionRows(hn4, m.fc_hid_w, m.fc_hid_s, m.fc_hid_b, false)
     else
-        try self.qmatmul(hn4, m.fc_hid_w, m.fc_hid_s, m.fc_hid_b);
+        try self.qmatmul(null, hn4, m.fc_hid_w, m.fc_hid_s, m.fc_hid_b);
     defer _ = mlx.mlx_array_free(hp);
     var ep4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ep4);
@@ -982,7 +982,7 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     defer _ = mlx.mlx_array_free(e);
     const en = try self.rmsNorm(e, m.pre_norm_emb);
     defer _ = mlx.mlx_array_free(en);
-    const ep = try self.qmatmul(en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b);
+    const ep = try self.qmatmul(null, en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b);
     defer _ = mlx.mlx_array_free(ep);
     const hn = try self.rmsNorm(stream_prev, m.pre_norm_hidden); // ONE rms over all hc*H
     defer _ = mlx.mlx_array_free(hn);
@@ -990,7 +990,7 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     var hn4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(hn4);
     try mlx.check(mlx.mlx_reshape(&hn4, hn, &shape4, 4, self.s));
-    const hp = try self.qmatmul(hn4, m.fc_hid_w, m.fc_hid_s, m.fc_hid_b);
+    const hp = try self.qmatmul(null, hn4, m.fc_hid_w, m.fc_hid_s, m.fc_hid_b);
     defer _ = mlx.mlx_array_free(hp);
     var ep4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ep4);

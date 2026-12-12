@@ -446,11 +446,11 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     defer _ = mlx.mlx_array_free(emb);
     if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.ple_emb, emb);
 
-    const key_raw = try self.qmatmul(emb, pw.key_w, pw.key_s, pw.key_b);
+    const key_raw = try self.qmatmul(null, emb, pw.key_w, pw.key_s, pw.key_b);
     defer _ = mlx.mlx_array_free(key_raw);
     const key4 = try self.hcGroupNorm(key_raw, pw.norm_key, batch, seq_len);
     defer _ = mlx.mlx_array_free(key4);
-    const value = try self.qmatmul(emb, pw.value_w, pw.value_s, pw.value_b);
+    const value = try self.qmatmul(null, emb, pw.value_w, pw.value_s, pw.value_b);
     defer _ = mlx.mlx_array_free(value);
     const query4 = try self.hcGroupNorm(stream, pw.norm_query, batch, seq_len);
     defer _ = mlx.mlx_array_free(query4);

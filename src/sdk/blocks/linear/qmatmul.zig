@@ -34,7 +34,7 @@ pub fn rowExactQmm(rowqmv_only: bool, x: mlx.mlx_array, w: mlx.mlx_array, sc: ml
     if (!rowqmv_only) {
         // The pick follows the weight and the GPU, never the row count: serial and verify rows share a kernel.
         if (naxAvailable()) if (try lane_qmm.qmm(x, w, sc, bi, bits, group_size, s)) |y| return y;
-        if (try simd_qmm.qmm(x, w, sc, bi, bits, group_size, s)) |y| return y;
+        if (try simd_qmm.qmm(null, x, w, sc, bi, bits, group_size, s)) |y| return y;
     }
     return rowqmv.qmv(x, w, sc, bi, bits, group_size, s);
 }
@@ -48,7 +48,10 @@ pub fn simdQmmDecodeMinRows(tile: VqmmTile) c_int {
 var simd_qmm_decode_rows: ?c_int = null;
 /// Affine projections of N to simd_qmm.MAX_ROWS rows go through simd_qmm with no drafter
 /// bound (batched decode widths). N comes from `simdQmmDecodeMinRows`.
-pub fn simdQmmDecode(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
+/// `shared` is a projection family's optional `simd_qmm.FragPrep` token: it
+/// primes on the family's first `.frag` call and serves the rest. Pass null
+/// for a one-off call.
+pub fn simdQmmDecode(shared: ?*simd_qmm.FragPrep, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
     const min_rows = simd_qmm_decode_rows orelse blk: {
         const v = simdQmmDecodeMinRows(verifyQmmTile());
         simd_qmm_decode_rows = v;
@@ -60,7 +63,7 @@ pub fn simdQmmDecode(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: 
     var rows: c_int = 1;
     for (xs[0 .. xs.len - 1]) |d| rows *= d;
     if (rows < min_rows) return null;
-    return simd_qmm.qmm(x, w, sc, bi, bits, group_size, s);
+    return simd_qmm.qmm(shared, x, w, sc, bi, bits, group_size, s);
 }
 
 /// MLX's `get_qmv_batch_limit` (quantized.cpp) on the gen-17 GPUs the joined path runs on:
@@ -87,7 +90,10 @@ pub fn qmvRows(dual_die: bool, m: c_int, k: c_int, n: c_int, group_size: c_int, 
     return !(m >= 8 and m * n >= 16384 and lane_qmm.qmmNaxSplitK(m, n, k, group_size));
 }
 
-pub fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, s: mlx.mlx_stream) !mlx.mlx_array {
+/// `shared` is a projection family's optional `simd_qmm.FragPrep` token,
+/// primed once by the first `.frag` member and reused after. Pass null for a
+/// one-off call.
+pub fn qmatmulBits(shared: ?*simd_qmm.FragPrep, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, s: mlx.mlx_stream) !mlx.mlx_array {
     if (try foreign.linear(x, w, sc, s)) |y| return y;
     // A weight re-ordered in place is read in its tiled layout only.
     if (try lane_qmm.tiledQmm(x, w, s)) |y| return y;
@@ -129,7 +135,7 @@ pub fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     }
 
     if (bi.ctx != null) {
-        if (try simdQmmDecode(x, w, sc, bi, bits, group_size, s)) |y| return y;
+        if (try simdQmmDecode(shared, x, w, sc, bi, bits, group_size, s)) |y| return y;
     }
 
     // Legacy heuristic for mixed checkpoints whose config declares affine but

@@ -58,10 +58,10 @@ pub fn moeRouterLogits(self: *Transformer, router_x: mlx.mlx_array, mw: *const M
         defer _ = mlx.mlx_array_free(normed);
         try mlx.check(mlx.mlx_fast_rms_norm(&normed, router_x, rs, cfg.rms_norm_eps, self.s));
         const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(normed));
-        break :blk try qmatmulBits(normed, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
+        break :blk try qmatmulBits(null, normed, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
     } else blk: {
         const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
-        break :blk try qmatmulBits(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
+        break :blk try qmatmulBits(null, router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
     };
     return logits;
 }
@@ -159,7 +159,7 @@ pub fn moeAddSharedDown(self: *Transformer, expert_sum: mlx.mlx_array, expert_x:
     if (gate_logit_in) |logit| return self.moeSharedGateTail(expert_sum, logit, down);
     const seg_w = mw.shared_expert_gate_w.?;
     const seg_qp = self.quantParamsHinted(seg_w, mw.shared_expert_gate_s.?, lastDim(expert_x));
-    const gate_logit = try qmatmulBits(expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp.bits, seg_qp.group_size, seg_qp.mode, self.s);
+    const gate_logit = try qmatmulBits(null, expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp.bits, seg_qp.group_size, seg_qp.mode, self.s);
     defer _ = mlx.mlx_array_free(gate_logit);
     return self.moeSharedGateTail(expert_sum, gate_logit, down);
 }
