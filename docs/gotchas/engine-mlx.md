@@ -295,8 +295,11 @@ delta-encoded (the layer computes `1 + w`), and an unfolded head engages at ~0% 
 tests; OptiQ quantizes `embed_tokens` to 8-bit beside a 4-bit trunk and reading it as 4-bit crashed the server. Fix:
 quant params solved per weight from geometry; norms auto-fold when delta-encoded (`mtpNormNeedsRepair` reads the
 negative fraction); embed params resolved per weight; verification always uses the trunk head; a pending history stash
-makes `mc.step` stale (`mtpRoundOff0`). Guard: the detect/fold and optiq tests in `sdk/spec/mtp/mtp.zig`,
-`tests/test_mtp_equivalence.sh`.
+makes `mc.step` stale (`mtpRoundOff0`). A raw-HF head can still slip the whole-head probe: delta gammas are not
+uniformly negative — Qwen3.5-2B's tight norms carry 0-1% negatives under the 5% bar while the wide pre_fc norms run
+~99%, so `mtpNormsAreDeltaEncoded` must probe every norm the head owns, not a subset (a sidecar file's weights map
+has no trunk anchors, so the per-norm repair never sees it either). Guard: the detect/fold and optiq tests in
+`sdk/spec/mtp/mtp.zig`, `tests/test_mtp_equivalence.sh`.
 
 ### MTP auto-depth profiles are full-round tensor fingerprints
 Defect: the Qwen3.8-27B 4-bit pack stayed at auto depth 6 though depth 8 ran 1.21x faster on the G17 NAX lane;

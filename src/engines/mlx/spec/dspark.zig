@@ -163,14 +163,36 @@ pub fn timeRounds(self: *Generator) void {
     if (plugin_driver.nativeDrafter(self.xfm) == null) return;
     if (self.dspark_pol) |*pol| {
         pol.rounds = null;
-        pol.timing = .{ .block = nativeBlock(self) };
+        if (self.xfm.plugin.?.timing) |*t| {
+            t.rep = 0; // the cell a dead request left partway re-times with its own settle round
+            t.ticks = 0;
+            pol.timing = t.*;
+        } else pol.timing = .{ .block = nativeBlock(self) };
     }
 }
 
-/// The timing request has ended: the model's rounds are priced on what it measured.
+/// The timing request has ended: the model's rounds are priced on what it measured. A sweep cut short keeps the
+/// cells it priced on the model — the next idle request resumes them — and one that moved nothing at all is a
+/// drafter this machine cannot time: it stays off (`ladder_asked`) until the model loads again.
 pub fn keepLadder(self: *Generator) void {
     const t = if (self.dspark_pol) |*pol| (if (pol.timing) |*x| x else return) else return;
-    const l = t.ladder() orelse return log.warn("[rounds] the round timing did not finish; the drafter stays off\n", .{});
+    const p = self.xfm.plugin.?;
+    const l = t.ladder() orelse {
+        if (p.timing) |*prev| {
+            // `prev` is the sweep as the resume adopted it (timeRounds zeroes
+            // its rep): an equal cell with no round priced since is a drafter
+            // this machine cannot time — mark it off instead of asking forever.
+            if (t.cell < prev.cell or (t.cell == prev.cell and t.rep <= prev.rep)) {
+                p.timing = null;
+                p.ladder_asked = true;
+                return log.warn("[rounds] the round timing made no progress: the drafter stays off\n", .{});
+            }
+        }
+        p.timing = t.*;
+        return log.info("[rounds] the round timing is partway through cell {d} of {d}; the next idle request resumes it\n", .{ t.cell + 1, t.cells() });
+    };
+    p.timing = null;
+    p.ladder_asked = true;
     self.xfm.plugin.?.ladder = l;
     var copies: [160]u8 = undefined;
     var drafts: [160]u8 = undefined;
@@ -1268,6 +1290,7 @@ test "dsv4: nextPld on a chokepoint-disabled generator stays serial (DSV4_MINI)"
 
 test "nextDraw: each stochastic DSpark round takes a fresh draw of the request's seed" {
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.sampling = .{ .temperature = 0.6, .seed = 7, .draw = 5 };
     const a = gen.nextDraw();
     const b = gen.nextDraw();
@@ -1449,6 +1472,7 @@ test "dspark typical accept (GPU): the floor decides with no uniform, and every 
     var xfm: Transformer = undefined;
     xfm.s = mlx.gpuStream();
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.prng = std.Random.DefaultPrng.init(7);
     gen.dspark_typical_rounds = 0;
@@ -1532,6 +1556,7 @@ test "dsparkPolicy: DSpark measures the plain step, a DFlash policy keeps the pr
 
 test "sizedCopyLen: failing copies trim to zero even with pin_rows set; DSV41_COPY_SIZE=0 verifies longest" {
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.dspark_pol = dsparkPolicy(dflash_policy.PlainCost.seeded, std.math.maxInt(u32));
     for (0..40) |_| gen.dspark_pol.?.copy.observe(20, 8, 0);
     {
@@ -1550,9 +1575,11 @@ test "samplePlainMs: concurrent requests share model plain-step learning without
     var xfm: Transformer = undefined;
     xfm.dspark_plain = dflash_policy.PlainCost.seeded;
     var a: Generator = undefined;
+    a.penalty_counts = .{};
     a.xfm = &xfm;
     a.dspark_pol = dsparkPolicy(xfm.dspark_plain, 0);
     var b: Generator = undefined;
+    b.penalty_counts = .{};
     b.xfm = &xfm;
     b.dspark_pol = dsparkPolicy(xfm.dspark_plain, 0);
 
@@ -1638,6 +1665,7 @@ test "dsparkStep forwards stop ids to module dsparkRound and dsparkStochasticRou
     var xfm: Transformer = undefined;
     xfm.s = s;
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.eos_token_ids = &eos;
     gen.dspark_typical = null;
@@ -1716,6 +1744,7 @@ test "dspark plain-to-draft drain on pending EOS records forwarded_stop_len=1" {
     const logits_shape = [_]c_int{ 1, 1, 4 };
     var logits_buf = [_]f32{ 0, 0, 1, 0 };
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.ctx = xfm.defaultCtx();
     gen.done = false;

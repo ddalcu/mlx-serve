@@ -938,6 +938,68 @@ test "bpeMerge: lowest rank merges first regardless of position" {
     try testing.expectEqualSlices(u32, &[_]u32{7}, ids);
 }
 
+test "bpeMerge: merges keyed on ids equal merges keyed on strings, and a merge whose result is no token keeps strings" {
+    const allocator = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var vocab = std.StringHashMap(u32).init(allocator);
+    defer vocab.deinit();
+    var merge_ranks = std.HashMap(Tokenizer.MergePair, u32, Tokenizer.MergePairContext, std.hash_map.default_max_load_percentage).init(allocator);
+    defer merge_ranks.deinit();
+    // a vocab closed under its merges: the letters, then random merges of two tokens into a new one
+    var prng = std.Random.DefaultPrng.init(0xb9e);
+    const r = prng.random();
+    var toks: std.ArrayList([]const u8) = .empty;
+    for ("abcdef") |c| {
+        const s = try arena.dupe(u8, &.{c});
+        try vocab.put(s, @intCast(toks.items.len));
+        try toks.append(arena, s);
+    }
+    var rank: u32 = 0;
+    while (rank < 60) {
+        const l = toks.items[r.uintLessThan(usize, toks.items.len)];
+        const rt = toks.items[r.uintLessThan(usize, toks.items.len)];
+        if (l.len + rt.len > 8 or merge_ranks.contains(.{ .left = l, .right = rt })) continue;
+        const m = try std.mem.concat(arena, u8, &.{ l, rt });
+        if (!vocab.contains(m)) {
+            try vocab.put(m, @intCast(toks.items.len));
+            try toks.append(arena, m);
+        }
+        try merge_ranks.put(.{ .left = l, .right = rt }, rank);
+        rank += 1;
+    }
+    var id_to_token = std.AutoHashMap(u32, []const u8).init(allocator);
+    defer id_to_token.deinit();
+    var special_tokens = std.StringHashMap(u32).init(allocator);
+    defer special_tokens.deinit();
+    var tok = makeBpeTestTokenizer(allocator, &vocab, &merge_ranks, &id_to_token, &special_tokens);
+    defer tok.unicode_to_byte.deinit();
+    defer if (tok.id_merges) |*m| m.deinit(allocator);
+
+    try tok.buildIdMerges();
+    try testing.expect(tok.id_merges != null);
+    var word: [24]u8 = undefined;
+    for (0..2000) |_| {
+        const n = r.intRangeAtMost(usize, 1, word.len);
+        for (word[0..n]) |*c| c.* = "abcdefg"[r.uintLessThan(usize, 7)]; // 'g' is no token
+        const by_id = try tok.bpeMerge(allocator, word[0..n]);
+        defer allocator.free(by_id);
+        var strings = tok;
+        strings.id_merges = null;
+        const by_str = try strings.bpeMerge(allocator, word[0..n]);
+        defer allocator.free(by_str);
+        try testing.expectEqualSlices(u32, by_str, by_id);
+    }
+
+    tok.id_merges.?.deinit(allocator);
+    tok.id_merges = null;
+    try merge_ranks.put(.{ .left = "g", .right = "a" }, rank); // its halves and result are not all tokens
+    tok.merge_ranks = merge_ranks;
+    try tok.buildIdMerges();
+    try testing.expect(tok.id_merges == null);
+}
+
 test "bpeMerge: leftmost pair wins rank ties" {
     const allocator = testing.allocator;
     var vocab = std.StringHashMap(u32).init(allocator);

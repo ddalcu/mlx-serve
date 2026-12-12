@@ -2314,7 +2314,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     // The parse's quant block and cache namespace are freed with it; the forward reads none of them.
     m.base.weights.body.cfg.block_json = "{}";
     m.base.weights.body.cfg.cache_ns = "";
-    m.split = BufferSplit.of(ctx.host);
+    m.split = BufferSplit.of(ctx.host, command_buffer_mb);
     m.host = ctx.host;
     kernels.setHost(ctx.host);
     if (c.loopcd.mode != .off) {
@@ -2335,30 +2335,7 @@ pub const command_buffer_mb: i32 = 200;
 
 /// The host's MB split as the load found it, which the plugin moves per forward (`follow`) and puts back at unload;
 /// nothing to do on a host without the member.
-const BufferSplit = struct {
-    gpu: ?*const sdk_host.abi.HostGpu = null,
-    prev_mb: i32 = 0,
-    lifted: bool = false,
-
-    fn of(raw: ?*const anyopaque) BufferSplit {
-        const h = sdk_host.Host.of(raw) catch return .{};
-        const set = h.commandBufferLimits() orelse return .{};
-        var prev_ops: i32 = 0;
-        var prev_mb: i32 = 0;
-        // Below 1 keeps a value: this reads the pair.
-        if (!set(h.gpu().ctx, 0, 0, &prev_ops, &prev_mb).isOk()) return .{};
-        return .{ .gpu = h.gpu(), .prev_mb = prev_mb };
-    }
-
-    /// The lifted split for a one-row forward, the host's for a wider one.
-    fn follow(sp: *BufferSplit, step: bool) void {
-        const g = sp.gpu orelse return;
-        if (step == sp.lifted) return;
-        var ops_now: i32 = 0;
-        var mb_now: i32 = 0;
-        if (g.command_buffer_limits(g.ctx, 0, if (step) command_buffer_mb else sp.prev_mb, &ops_now, &mb_now).isOk()) sp.lifted = step;
-    }
-};
+const BufferSplit = sdk_host.BufferSplit;
 
 /// Whether the bundled drafter loads: with the kernels on (only they serve a verify) and on an Apple9+ GPU (M3 on) or
 /// an unknown one. On an M1 a few-row verify costs so much more than a step that drafted decode ran under serial.

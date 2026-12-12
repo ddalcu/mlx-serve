@@ -6,12 +6,10 @@
 //! tokens that immediately followed it as a candidate "draft." The main
 //! verifier model then checks that draft in a single multi-token forward.
 //!
-//! v1 implementation: linear scan from the end (latest match wins). For typical
-//! decode contexts (few-thousand tokens) this is sub-microsecond and not on the
-//! critical path. A suffix-automaton variant is reserved for v2 if profiling
-//! ever shows it.
+//! A linear scan from the end (latest match wins), sixteen sites a compare (`util/token_scan.zig`).
 
 const std = @import("std");
+const lastSite = @import("../util/token_scan.zig").lastSite;
 
 pub const PldLookup = struct {
     committed: []const u32,
@@ -35,20 +33,11 @@ pub const PldLookup = struct {
 
         // Scan from the end backwards. The latest match site is the most
         // semantically relevant — it's "what we just said we were saying."
-        const last_start: usize = self.committed.len - key.len;
-        var i: usize = last_start;
-        while (i > 0) {
-            i -= 1;
-            if (std.mem.eql(u32, self.committed[i .. i + key.len], key)) {
-                const draft_start = i + key.len;
-                if (draft_start >= self.committed.len) return null;
-                const remaining = self.committed.len - draft_start;
-                const take = @min(@as(usize, max_draft), remaining);
-                if (take == 0) return null;
-                return self.committed[draft_start .. draft_start + take];
-            }
-        }
-        return null;
+        const i = lastSite(self.committed, self.committed.len - key.len, key) orelse return null;
+        const draft_start = i + key.len;
+        const take = @min(@as(usize, max_draft), self.committed.len - draft_start);
+        if (take == 0) return null;
+        return self.committed[draft_start .. draft_start + take];
     }
 };
 
@@ -126,23 +115,11 @@ pub fn tailMatchFraction(committed: []const u32, window: usize, key_len: u32) f3
     if (first >= last) return 0.0;
 
     var matched: usize = 0;
-    var total: usize = 0;
-    var i: usize = first;
-    while (i < last) : (i += 1) {
-        const key = committed[i - kl .. i];
-        total += 1;
+    for (first..last) |i| {
         // Does this key occur anywhere strictly before its own site?
-        var j: usize = 0;
-        const scan_end = i - kl; // last start where the match is strictly earlier
-        while (j < scan_end) : (j += 1) {
-            if (std.mem.eql(u32, committed[j .. j + kl], key)) {
-                matched += 1;
-                break;
-            }
-        }
+        if (lastSite(committed, i - kl, committed[i - kl .. i]) != null) matched += 1;
     }
-    if (total == 0) return 0.0;
-    return @as(f32, @floatFromInt(matched)) / @as(f32, @floatFromInt(total));
+    return @as(f32, @floatFromInt(matched)) / @as(f32, @floatFromInt(last - first));
 }
 
 // ── tests ──
@@ -295,11 +272,14 @@ pub fn backedCopy(committed: []const u32, max_draft: usize, min_match: usize) ?C
     if (max_draft == 0 or n <= COPY_KEY) return null;
     var best_end: usize = 0;
     var best: usize = 0;
-    var end: usize = n - 1;
-    while (end >= COPY_KEY) : (end -= 1) {
-        var len: usize = 0;
+    // Only a site whose last COPY_KEY tokens match the tail can win: those, the latest first.
+    const key = committed[n - COPY_KEY ..];
+    var hi = n - COPY_KEY;
+    while (lastSite(committed, hi, key)) |s| : (hi = s) {
+        const end = s + COPY_KEY;
+        var len: usize = COPY_KEY;
         while (len < COPY_MAX_MATCH and len < end and committed[end - 1 - len] == committed[n - 1 - len]) len += 1;
-        if (len >= COPY_KEY and len > best) {
+        if (len > best) {
             best = len;
             best_end = end;
             if (len == COPY_MAX_MATCH) break;
@@ -346,4 +326,76 @@ test "backedCopy: the longest-backed site wins, the most recent on a tie" {
     const u = [_]u32{ 4, 4, 4, 4 };
     try std.testing.expectEqualSlices(u32, &.{4}, backedCopy(&u, 5, 3).?.draft);
     try std.testing.expect(backedCopy(&[_]u32{ 1, 2, 3 }, 4, 3) == null);
+}
+
+test "findMatch, tailMatchFraction, backedCopy: the vector scans equal the scalar scans" {
+    const ref = struct {
+        fn findMatch(c: []const u32, key: []const u32, max_draft: usize) ?[]const u32 {
+            var i: usize = c.len - key.len;
+            while (i > 0) {
+                i -= 1;
+                if (std.mem.eql(u32, c[i .. i + key.len], key)) return c[i + key.len .. i + key.len + @min(max_draft, c.len - i - key.len)];
+            }
+            return null;
+        }
+        fn tail(c: []const u32, window: usize, kl: usize) f32 {
+            const first: usize = if (c.len -| window > kl) c.len - window else kl;
+            var matched: usize = 0;
+            for (first..c.len) |i| {
+                for (0..i - kl) |j| if (std.mem.eql(u32, c[j .. j + kl], c[i - kl .. i])) {
+                    matched += 1;
+                    break;
+                };
+            }
+            return @as(f32, @floatFromInt(matched)) / @as(f32, @floatFromInt(c.len - first));
+        }
+        fn copy(c: []const u32, max_draft: usize, min_match: usize) ?Copy {
+            const n = c.len;
+            var best_end: usize = 0;
+            var best: usize = 0;
+            var end: usize = n - 1;
+            while (end >= COPY_KEY) : (end -= 1) {
+                var len: usize = 0;
+                while (len < COPY_MAX_MATCH and len < end and c[end - 1 - len] == c[n - 1 - len]) len += 1;
+                if (len >= COPY_KEY and len > best) {
+                    best = len;
+                    best_end = end;
+                    if (len == COPY_MAX_MATCH) break;
+                }
+            }
+            if (best < min_match) return null;
+            return .{ .draft = c[best_end..@min(n, best_end + max_draft)], .match = best };
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const r = prng.random();
+    var buf: [300]u32 = undefined;
+    for (0..4000) |round| {
+        const n = r.intRangeAtMost(usize, 4, buf.len);
+        const alphabet = r.intRangeAtMost(u32, 1, if (round % 2 == 0) 3 else 40);
+        const c = buf[0..n];
+        for (c) |*t| t.* = r.uintLessThan(u32, alphabet);
+        if (round % 3 == 0) { // a long copied run, so COPY_MAX_MATCH and long matches are reached
+            const len = r.uintLessThan(usize, n / 2);
+            @memcpy(c[n - len ..], c[0..len]);
+        }
+        for (1..@min(n, 6)) |kl| {
+            const lk: PldLookup = .{ .committed = c, .key_len = @intCast(kl) };
+            const got = lk.findMatch(c[n - kl ..], 5);
+            const want = ref.findMatch(c, c[n - kl ..], 5);
+            try std.testing.expectEqual(want == null, got == null);
+            if (want) |w| try std.testing.expectEqual(w.ptr, got.?.ptr);
+            if (want) |w| try std.testing.expectEqual(w.len, got.?.len);
+            if (n > kl) try std.testing.expectEqual(ref.tail(c, 1 + round % 40, kl), tailMatchFraction(c, 1 + round % 40, @intCast(kl)));
+        }
+        const md = 1 + round % 8;
+        const got = backedCopy(c, md, 3 + round % 5);
+        const want = ref.copy(c, md, 3 + round % 5);
+        try std.testing.expectEqual(want == null, got == null);
+        if (want) |w| {
+            try std.testing.expectEqual(w.match, got.?.match);
+            try std.testing.expectEqual(w.draft.ptr, got.?.draft.ptr);
+            try std.testing.expectEqual(w.draft.len, got.?.draft.len);
+        }
+    }
 }

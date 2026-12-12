@@ -13,6 +13,7 @@ const group_cost_mod = @import("../spec/mtp_group_cost.zig");
 const MAX_BATCH_GROUP = @import("verdict.zig").MAX_BATCH_GROUP;
 const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
 const finishSlot = @import("../finish.zig").finishSlot;
+const finishSlotWithCommit = @import("../finish.zig").finishSlotWithCommit;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
 const batchedTickAction = @import("../spec/mtp_groups.zig").batchedTickAction;
@@ -215,6 +216,8 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     }
 
     // Sample per slot, emit prev id, set new next_token_id.
+    var finishers: [MAX_BATCH_GROUP]struct { slot: *Slot, reason: []const u8 } = undefined;
+    var n_fin: usize = 0;
     for (batch, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
         const act = batchedTickAction(slot.cancelled.load(.acquire));
@@ -248,21 +251,53 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         }
 
         if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
-            finishSlot(sch, slot, "stop");
+            finishers[n_fin] = .{ .slot = slot, .reason = "stop" };
+            n_fin += 1;
             continue;
         }
         if (gen.next_token_id == 0) {
             gen.consecutive_pad += 1;
             if (gen.consecutive_pad >= 3) {
-                finishSlot(sch, slot, "stop");
+                finishers[n_fin] = .{ .slot = slot, .reason = "stop" };
+                n_fin += 1;
                 continue;
             }
         } else {
             gen.consecutive_pad = 0;
         }
         if (slot.completion_tokens >= slot.max_tokens) {
-            finishSlot(sch, slot, "length");
+            finishers[n_fin] = .{ .slot = slot, .reason = "length" };
+            n_fin += 1;
             continue;
+        }
+    }
+    if (n_fin > 0) {
+        // When many slots finish on the same tick against a RAM-only hot cache, earlier commits
+        // past the cache's entry or byte capacity would be evicted before any later request can
+        // observe them. Size each eligible finisher individually from newest to oldest so a large
+        // final slot never drops smaller entries that still fit beside it.
+        var do_commit: [MAX_BATCH_GROUP]bool = @splat(true);
+        if (n_fin > 1) {
+            if (finishers[0].slot.prefix_cache) |hc| {
+                if (hc.disk == null) {
+                    const commitSlotEligible = @import("../commit.zig").commitSlotEligible;
+                    var slot_bytes: [MAX_BATCH_GROUP]u64 = @splat(0);
+                    var eligible: [MAX_BATCH_GROUP]bool = @splat(false);
+                    for (finishers[0..n_fin], 0..) |f, idx| {
+                        eligible[idx] = commitSlotEligible(f.slot);
+                        if (!eligible[idx]) continue;
+                        var b = f.slot.cache.residentBytes();
+                        if (f.slot.ssm_entries) |ents| for (ents) |*e| {
+                            b += transformer_mod.ssmEntryBytes(e);
+                        };
+                        slot_bytes[idx] = b;
+                    }
+                    selectSameTickCommits(hc.max_entries, hc.max_kv_bytes, slot_bytes[0..n_fin], eligible[0..n_fin], do_commit[0..n_fin]);
+                }
+            }
+        }
+        for (finishers[0..n_fin], 0..) |f, idx| {
+            finishSlotWithCommit(sch, f.slot, f.reason, do_commit[idx]);
         }
     }
     if (price_clean and live_n == N) {
@@ -277,4 +312,40 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         const ms = @as(f32, @floatFromInt(price_watch.read())) / std.time.ns_per_ms;
         _ = xfm_ptr.mtp_group_cost.observeShape(price_key, ms, emitted[0..N], gaps[0..N], .round);
     }
+}
+
+/// Select which same-tick finishers survive in a RAM-only hot cache without immediately evicting
+/// each other, sizing each eligible slot individually from newest to oldest.
+pub fn selectSameTickCommits(max_entries: u32, max_kv_bytes: u64, slot_bytes: []const u64, eligible: []const bool, out: []bool) void {
+    @memset(out, false);
+    if (max_entries == 0) return;
+    var kept: usize = 0;
+    var used_bytes: u64 = 0;
+    var idx = slot_bytes.len;
+    while (idx > 0 and kept < max_entries) {
+        idx -= 1;
+        if (!eligible[idx]) continue;
+        const b = slot_bytes[idx];
+        if (max_kv_bytes > 0 and kept > 0 and used_bytes +| b > max_kv_bytes) continue;
+        out[idx] = true;
+        kept += 1;
+        used_bytes +|= b;
+    }
+}
+
+test "selectSameTickCommits: sizes each slot individually so a large final finisher keeps smaller entries that fit" {
+    // 3 slots of different sizes [100, 100, 900] in a 1000-byte cache: newest (900) + middle (100) fit; oldest (100) exceeds 1000.
+    var out3: [3]bool = undefined;
+    selectSameTickCommits(4, 1000, &.{ 100, 100, 900 }, &.{ true, true, true }, &out3);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true }, &out3);
+
+    // Entry-count cap respected even when byte budget is unlimited (0).
+    var out4: [4]bool = undefined;
+    selectSameTickCommits(2, 0, &.{ 100, 100, 100, 100 }, &.{ true, true, true, true }, &out4);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, &out4);
+
+    // Ineligible final slot does not consume budget; a single entry larger than budget still commits.
+    var out_inel: [3]bool = undefined;
+    selectSameTickCommits(2, 500, &.{ 200, 900, 100 }, &.{ true, true, false }, &out_inel);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, &out_inel);
 }

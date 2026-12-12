@@ -102,15 +102,63 @@ const launches = [_]metal.Launch{
     },
 };
 
+const launches_2seg = [_]metal.Launch{
+    .{
+        .name = "msv_attn_qsa256_2seg",
+        .inputs = &.{ "q", "pk", "pv", "k", "v", "scl", "blocks" },
+        .outputs = &.{"out"},
+        .source = gather.ATTN_QSA256_KERNEL_SOURCE,
+        .header = gather.ATTN_QSA256_2SEG_HEADER,
+        .contiguous = false,
+        .tg_bytes = gather.qsaGatherTileBytes(@as(c_int, BK)),
+        .m1 = 1024,
+        .m2 = 1024,
+    },
+    .{
+        .name = "msv_attn_qsa256_2seg",
+        .inputs = &.{ "q", "pk", "pv", "k", "v", "scl", "blocks" },
+        .outputs = &.{"out"},
+        .source = gather.ATTN_QSA256_KERNEL_SOURCE,
+        .header = gather.ATTN_QSA256_2SEG_HEADER,
+        .contiguous = false,
+        .tg_bytes = gather.qsa_pair_tg_bytes,
+        .m1 = 1024,
+        .m2 = 1024,
+    },
+    .{
+        .name = "msv_qsa_nax_precise_2seg",
+        .inputs = &.{ "q", "pk", "pv", "k", "v", "scl", "blocks" },
+        .outputs = &.{"out"},
+        .source = gather.QSA_NAX_SOURCE,
+        .header = gather.QSA_NAX_2SEG_HEADER,
+        .contiguous = false,
+        .tg_bytes = 2 * 8 * 32 * 4,
+        .offline = false,
+        .min_gen = 17,
+    },
+    .{
+        .name = "msv_qsa_nax_precise_2seg",
+        .inputs = &.{ "q", "pk", "pv", "k", "v", "scl", "blocks" },
+        .outputs = &.{"out"},
+        .source = gather.QSA_NAX_SOURCE,
+        .header = gather.QSA_NAX_2SEG_HEADER,
+        .contiguous = false,
+        .tg_bytes = gather.qsa_nax_pair_tg_bytes,
+        .offline = false,
+        .min_gen = 17,
+    },
+};
+
 /// Which kernel serves: the stock kernel one token a threadgroup, the stock kernel two tokens a threadgroup (GQA 8),
 /// or the NAX kernel (which pairs at GQA 8 by itself).
-const Arm = enum { stock, pair, nax };
+const Arm = enum { stock, pair, nax, range, range_bad };
 
 const Gather = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     arm: Arm,
     hq: usize,
+    two_seg: bool = false,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     q: []f64 = &.{},
@@ -123,17 +171,32 @@ const Gather = struct {
     rows: []usize = &.{},
     t: []f64 = &.{},
     dt: []f64 = &.{},
-    args: [5]mlx.mlx_array = undefined,
-    views: [2]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null } },
+    args: [7]mlx.mlx_array = undefined,
+    n_args: usize = 5,
+    views: [4]mlx.mlx_array = @splat(.{ .ctx = null }),
     msg: [256]u8 = undefined,
 
     fn init(a: std.mem.Allocator, arm: Arm, hq: usize) Gather {
         const nax_pair = arm == .nax and gather.qsaNaxPaired(@intCast(hq / HK));
-        return .{ .rig = metal.Rig.init(a), .launch = &launches[if (nax_pair) 3 else if (arm == .nax) 2 else @intFromBool(arm == .pair)], .arm = arm, .hq = hq, .arena = .init(a) };
+        const l: *const metal.Launch = switch (arm) {
+            .range => &range_combine_launch,
+            .range_bad => &range_combine_bad_launch,
+            else => &launches[if (nax_pair) 3 else if (arm == .nax) 2 else @intFromBool(arm == .pair)],
+        };
+        return .{ .rig = metal.Rig.init(a), .launch = l, .arm = arm, .hq = hq, .arena = .init(a) };
+    }
+
+    fn isRange(self: *const Gather) bool {
+        return self.arm == .range or self.arm == .range_bad;
+    }
+
+    fn initTwoSeg(a: std.mem.Allocator, arm: Arm, hq: usize) Gather {
+        const nax_pair = arm == .nax and gather.qsaNaxPaired(@intCast(hq / HK));
+        return .{ .rig = metal.Rig.init(a), .launch = &launches_2seg[if (nax_pair) 3 else if (arm == .nax) 2 else @intFromBool(arm == .pair)], .arm = arm, .hq = hq, .two_seg = true, .arena = .init(a) };
     }
 
     fn nax(self: *const Gather) bool {
-        return self.arm == .nax;
+        return self.arm == .nax or self.isRange();
     }
 
     fn paired(self: *const Gather) bool {
@@ -203,6 +266,15 @@ const Gather = struct {
         if (shape.rows < 1 or shape.n < shape.rows or shape.k < 1) return null;
         if (self.arm != .stock and shape.k != 512) return null;
         const s: c_int = @intCast(shape.rows);
+        if (self.isRange()) {
+            const nrows = @as(c_int, @intCast(self.hq)) * s;
+            const ntg = @divTrunc(nrows + 3, 4);
+            var g = metal.Geometry{ .grid = .{ ntg * 128, 1, 1 }, .tg = .{ 128, 1, 1 } };
+            g.out(&.{ 1, @intCast(self.hq), s, BD }, .bfloat16);
+            g.int("NSPLIT", 4);
+            g.int("NROWS", nrows);
+            return g;
+        }
         const nsg: c_int = gather.qsaGatherNsg(self.nax(), self.paired(), @intCast(self.gqa()));
         var g = metal.Geometry{ .grid = .{ gather.qsaGatherGroups(s, self.paired()) * 32, HK * nsg, 1 }, .tg = .{ 32, nsg, 1 } };
         g.out(&.{ 1, @intCast(self.hq), s, BD }, .bfloat16);
@@ -309,26 +381,68 @@ const Gather = struct {
         self.rig.reset();
         self.dropViews();
         const st = self.rig.stream();
-        const full = [2]mlx.mlx_array{
-            try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(self.cap()), BD }, self.k),
-            try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(self.cap()), BD }, self.v),
-        };
-        for (&self.views, full) |*view, f| {
-            view.* = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_slice(view, f, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(shape.n), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+        const q_in = try self.rig.input(.bfloat16, &.{ 1, @intCast(self.hq), @intCast(shape.rows), BD }, self.q);
+        const scl_in = try self.rig.input(.float32, &.{1}, &.{SCALE});
+        const blk_in = try self.rig.input(.int32, &.{ 1, @intCast(shape.rows), @intCast(shape.k) }, self.blocks);
+        if (self.two_seg) {
+            const tl: usize = @max(@as(usize, 17), @min(shape.n / 4, @as(usize, 67)));
+            const pl = shape.n - tl;
+            const pcap = pl + SPARE;
+            const tcap = tl + SPARE;
+            const pbuf = try a.alloc(f64, HK * pcap * BD);
+            const tbuf = try a.alloc(f64, HK * tcap * BD);
+            for ([_][]const f64{ self.k, self.v }, 0..) |src, ki| {
+                @memset(pbuf, 0);
+                @memset(tbuf, 0);
+                for (0..HK) |g| {
+                    @memcpy(pbuf[g * pcap * BD ..][0 .. pl * BD], src[g * self.cap() * BD ..][0 .. pl * BD]);
+                    @memcpy(tbuf[g * tcap * BD ..][0 .. tl * BD], src[(g * self.cap() + pl) * BD ..][0 .. tl * BD]);
+                }
+                const pf = try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(pcap), BD }, pbuf);
+                const tf = try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(tcap), BD }, tbuf);
+                self.views[ki] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&self.views[ki], pf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(pl), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+                self.views[2 + ki] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&self.views[2 + ki], tf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(tl), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+            }
+            self.args = .{ q_in, self.views[0], self.views[1], self.views[2], self.views[3], scl_in, blk_in };
+            self.n_args = 7;
+        } else {
+            const full = [2]mlx.mlx_array{
+                try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(self.cap()), BD }, self.k),
+                try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(self.cap()), BD }, self.v),
+            };
+            for (self.views[0..2], full) |*view, f| {
+                view.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(view, f, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(shape.n), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+            }
+            self.args[0..5].* = .{ q_in, self.views[0], self.views[1], scl_in, blk_in };
+            self.n_args = 5;
         }
-        self.args = .{
-            try self.rig.input(.bfloat16, &.{ 1, @intCast(self.hq), @intCast(shape.rows), BD }, self.q),
-            self.views[0],
-            self.views[1],
-            try self.rig.input(.float32, &.{1}, &.{SCALE}),
-            try self.rig.input(.int32, &.{ 1, @intCast(shape.rows), @intCast(shape.k) }, self.blocks),
-        };
         return true;
     }
 
     pub fn run(self: *Gather) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+        if (self.isRange()) {
+            const s: c_int = @intCast(self.shape.rows);
+            const nq_grp = gather.qsaGatherGroups(s, true);
+            var sg = metal.Geometry{ .grid = .{ HK * 4 * nq_grp * 32, 2, 1 }, .tg = .{ 32, 2, 1 } };
+            sg.out(&.{ 1, @intCast(self.hq), s, 4 * BD }, .float32);
+            sg.out(&.{ 1, @intCast(self.hq), s, 4 * 2 }, .float32);
+            sg.int("GQA", 8);
+            sg.int("PAIR", 1);
+            sg.int("TOPK", 512);
+            sg.dtype("PT", .bfloat16);
+            sg.int("PV_TERMS", 2);
+            sg.int("NSPLIT", 4);
+            var srig = metal.Rig.init(self.rig.a);
+            defer srig.deinit();
+            try srig.launch(&range_launch, sg, self.args[0..self.n_args]);
+            const comb_ins = [_]mlx.mlx_array{ srig.output(0), srig.output(1) };
+            try self.rig.launch(self.launch, self.geometry(self.shape).?, &comb_ins);
+            return;
+        }
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.n_args]);
     }
 
     pub fn count(self: *const Gather) usize {
@@ -478,7 +592,10 @@ const Gather = struct {
         }
         gather.qsa_nax_override = self.nax();
         gather.qsa_pair_override = self.arm == .pair;
-        const out = (try gather.gatherQsa256(self.rig.stream(), self.args[0], self.args[1], self.args[2], SCALE, self.args[4], RATIO)) orelse return error.Declined;
+        const out = if (self.two_seg)
+            (try gather.gatherQsa256TwoSeg(self.rig.stream(), self.args[0], self.args[1], self.args[2], self.args[3], self.args[4], SCALE, self.args[6], RATIO)) orelse return error.Declined
+        else
+            (try gather.gatherQsa256(self.rig.stream(), self.args[0], self.args[1], self.args[2], SCALE, self.args[4], RATIO)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(out);
         try std.testing.expectEqual(self.nax(), gather.qsa_gather_used_nax);
         try std.testing.expectEqual(self.paired(), gather.qsa_gather_used_pair);
@@ -500,6 +617,7 @@ const served: []const Shape = &.{ .{ .rows = 8, .n = 2100, .k = 512 }, .{ .rows 
 const pair_served: []const Shape = &.{ .{ .rows = 16, .n = 2100, .k = 512 }, .{ .rows = 16, .n = 700, .k = 512 }, .{ .rows = 17, .n = 2100, .k = 512 }, .{ .rows = 17, .n = 8192, .k = 512 } };
 
 const inf_nan: spec.Known = .{ .gate = .nonfinite, .finding = "P reaches the tensor unit as two half pieces summing to it; a weight exact in half leaves a zero second piece, and zero times an infinite value is NaN: an infinite value comes out NaN where float64 gives the infinity" };
+const pair_inf_nan: spec.Known = .{ .gate = .nonfinite, .finding = "PAIR walks the union of two tokens' block lists and masks the peer's exclusive keys with weight 0: when a peer's exclusive V entry is infinite, 0 * inf produces NaN where float64 skips it" };
 
 /// Flash Next's 24 query heads and Qwen4's 16, each over 2 kv heads; the stock kernel pairs Qwen4's.
 const cases = [_]struct { hq: usize, arm: Arm }{
@@ -510,6 +628,51 @@ const cases = [_]struct { hq: usize, arm: Arm }{
     .{ .hq = 16, .arm = .nax },
 };
 
+const range_launch: metal.Launch = .{
+    .name = "msv_qsa_nax_range",
+    .inputs = &.{ "q", "k", "v", "scl", "blocks" },
+    .outputs = &.{ "pacc", "pml" },
+    .source = gather.QSA_NAX_SOURCE,
+    .header = gather.QSA_NAX_RANGE_HEADER,
+    .contiguous = false,
+    .tg_bytes = gather.qsa_nax_pair_tg_bytes,
+    .offline = false,
+    .min_gen = 17,
+};
+
+const range_combine_launch: metal.Launch = .{
+    .name = "msv_qsa_nax_range_combine",
+    .inputs = &.{ "pacc", "pml" },
+    .outputs = &.{"out"},
+    .source = gather.QSA_NAX_RANGE_COMBINE_SOURCE,
+    .header = "",
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+// Planted control: skips the last slice in combine so gate `.shapes` must fail.
+const range_combine_bad_source: [:0]const u8 = blk: {
+    const src = gather.QSA_NAX_RANGE_COMBINE_SOURCE;
+    const needle = "for (int s = 0; s < NSPLIT; ++s) {\n    const float f = sc[s];";
+    const repl = "for (int s = 0; s < NSPLIT - 1; ++s) {\n    const float f = sc[s];";
+    const idx = std.mem.indexOf(u8, src, needle) orelse @compileError("needle missing in qsa_nax_range_combine.metal");
+    break :blk src[0..idx] ++ repl ++ src[idx + needle.len ..];
+};
+
+const range_combine_bad_launch: metal.Launch = .{
+    .name = "msv_qsa_nax_range_combine_bad_slice",
+    .inputs = &.{ "pacc", "pml" },
+    .outputs = &.{"out"},
+    .source = range_combine_bad_source,
+    .header = "",
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const range_served: []const Shape = &.{ .{ .rows = 16, .n = 2100, .k = 512 }, .{ .rows = 17, .n = 8192, .k = 512 } };
+
 pub fn register(set: *kc.Set) !void {
     inline for (cases) |c| {
         const is_nax = c.arm == .nax;
@@ -518,6 +681,7 @@ pub fn register(set: *kc.Set) !void {
                 .stock => "",
                 .pair => ", two tokens a threadgroup",
                 .nax => ", NAX",
+                .range, .range_bad => unreachable,
             } }),
             .accum = .f32,
             .depth = depth,
@@ -529,9 +693,99 @@ pub fn register(set: *kc.Set) !void {
             .nax = is_nax,
         }, null);
     }
+    try set.add(Gather, .init(set.a, .range, 16), .{
+        .name = "qsa_nax_range bf16, 16 heads (SLC range-sliced QSA prefill, NAX)",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 3,
+        .out = .bf16,
+        .served = range_served,
+        .known = inf_nan,
+        .nax = true,
+    }, null);
+    try set.add(Gather, .init(set.a, .range_bad, 16), .{
+        .name = "control: qsa_nax_range_combine dropping last slice",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 3,
+        .out = .bf16,
+        .served = &.{.{ .rows = 16, .n = 8192, .k = 512 }},
+        .known = inf_nan,
+        .nax = true,
+    }, .shapes);
+    inline for ([_]struct { hq: usize, arm: Arm }{
+        .{ .hq = 16, .arm = .stock },
+        .{ .hq = 16, .arm = .pair },
+        .{ .hq = 16, .arm = .nax },
+    }) |c| {
+        const is_nax = c.arm == .nax;
+        try set.add(Gather, .initTwoSeg(set.a, c.arm, c.hq), .{
+            .name = std.fmt.comptimePrint("{s}_2seg bf16, {d} heads (shared-prefix QSA prefill{s})", .{ if (is_nax) "qsa_nax_precise" else "attn_qsa256", c.hq, switch (c.arm) {
+                .stock => "",
+                .pair => ", paired",
+                .nax => ", NAX",
+                .range, .range_bad => unreachable,
+            } }),
+            .accum = .f32,
+            .depth = depth,
+            .ops = 2,
+            .out = .bf16,
+            .served = if (c.arm == .stock) served else pair_served,
+            .known = if (is_nax) inf_nan else if (c.arm == .pair) pair_inf_nan else null,
+            .nax = is_nax,
+        }, null);
+    }
 }
 
 // ── tests ──
+
+test "kernel contract qwen4_exp: qsa_nax_range passes device gates, catches control, and matches wrapper byte for byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!gather.qsaNaxEnabled() or !device.naxAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try set.add(Gather, .init(a, .range, 16), .{
+        .name = "qsa_nax_range bf16, 16 heads (SLC range-sliced QSA prefill, NAX)",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 3,
+        .out = .bf16,
+        .served = range_served,
+        .known = inf_nan,
+        .nax = true,
+    }, null);
+    try set.add(Gather, .init(a, .range_bad, 16), .{
+        .name = "control: qsa_nax_range_combine dropping last slice",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 3,
+        .out = .bf16,
+        .served = &.{.{ .rows = 16, .n = 8192, .k = 512 }},
+        .known = inf_nan,
+        .nax = true,
+    }, .shapes);
+    var tally = kc.gates.Tally{};
+    try kc.gates.runAll(a, set.kernels.items, 0x51C_0004, &tally);
+    try std.testing.expectEqual(@as(usize, 1), tally.passed);
+    try std.testing.expectEqual(@as(usize, 1), tally.caught);
+    try std.testing.expectEqual(@as(usize, 0), tally.problems());
+
+    // Byte-for-byte wrapper drift guard against gather.qsaNaxRangeSplit.
+    var k = Gather.init(a, .range, 16);
+    defer k.deinit();
+    for (range_served) |shape| {
+        try std.testing.expect(try k.prepare(shape, .random, 9));
+        try k.run();
+        const ours = try a.dupe(u8, k.rig.outputBytes());
+        defer a.free(ours);
+        const qs = mlx.getShape(k.args[0]);
+        const theirs_arr = try gather.qsaNaxRangeSplit(k.rig.stream(), k.args[0], k.args[1], k.args[2], k.args[3], k.args[4], qs, HK, 8, 4);
+        defer _ = mlx.mlx_array_free(theirs_arr);
+        const theirs = try k.rig.bytesOf(&.{theirs_arr});
+        try std.testing.expectEqualSlices(u8, theirs, ours);
+    }
+}
 
 test "kernel contract qwen4_exp: the declared gathered-attention launches are the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -541,6 +795,21 @@ test "kernel contract qwen4_exp: the declared gathered-attention launches are th
         defer k.deinit();
         for (if (c.arm == .stock) served else pair_served) |shape| {
             try std.testing.expect(try k.prepare(shape, .random, 4));
+            try k.run();
+            const ours = try a.dupe(u8, k.rig.outputBytes());
+            defer a.free(ours);
+            try std.testing.expectEqualSlices(u8, try k.wrapper(), ours);
+        }
+    };
+    inline for ([_]struct { hq: usize, arm: Arm }{
+        .{ .hq = 16, .arm = .stock },
+        .{ .hq = 16, .arm = .pair },
+        .{ .hq = 16, .arm = .nax },
+    }) |c| if (c.arm != .nax or (gather.qsaNaxEnabled() and device.naxAvailable())) {
+        var k = Gather.initTwoSeg(a, c.arm, c.hq);
+        defer k.deinit();
+        for (if (c.arm == .stock) served else pair_served) |shape| {
+            try std.testing.expect(try k.prepare(shape, .random, 14));
             try k.run();
             const ours = try a.dupe(u8, k.rig.outputBytes());
             defer a.free(ours);

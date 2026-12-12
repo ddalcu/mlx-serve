@@ -302,7 +302,8 @@ pub fn sampleRowsAnySeed(params: []const SamplingParams) bool {
 
 fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     const n: c_int = @intCast(row_logits.len);
-    if (row_logits.len == 1 or !sampleRowsHomogeneous(params) or sampleRowsAnySeed(params)) {
+    const all_greedy = sampleRowsAllGreedy(params);
+    if (row_logits.len == 1 or !sampleRowsHomogeneous(params) or (sampleRowsAnySeed(params) and !all_greedy)) {
         return sampleRowsLazyConcat(row_logits, params, s);
     }
     const stacked = try concatLogitRows(row_logits, s);
@@ -662,4 +663,36 @@ test "sampleTokenLazySplit: selects answer temperature on the GPU when pending_t
         if (va != 0) non_zero_ans += 1;
     }
     try testing.expect(non_zero_ans > 20);
+}
+
+test "sampleRows: seeded greedy rows match unseeded greedy argmax" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var l0 = [_]f32{ 0.1, 0.9, 0.2, 0.3 };
+    var l1 = [_]f32{ 0.4, 0.2, 0.8, 0.1 };
+    var l2 = [_]f32{ 0.0, 0.1, 0.2, 0.95 };
+    const a0 = mlx.mlx_array_new_data(&l0, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(a0);
+    const a1 = mlx.mlx_array_new_data(&l1, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(a1);
+    const a2 = mlx.mlx_array_new_data(&l2, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(a2);
+    const rows = [_]mlx.mlx_array{ a0, a1, a2 };
+
+    var seeded = [_]SamplingParams{
+        .{ .temperature = 0.0, .seed = 101 },
+        .{ .temperature = 0.0, .seed = 102 },
+        .{ .temperature = 0.0, .seed = 103 },
+    };
+    var unseeded = [_]SamplingParams{
+        .{ .temperature = 0.0 },
+        .{ .temperature = 0.0 },
+        .{ .temperature = 0.0 },
+    };
+    var out_seeded: [3]i32 = undefined;
+    var out_unseeded: [3]i32 = undefined;
+    try sampleRows(&out_seeded, &rows, &seeded, s);
+    try sampleRows(&out_unseeded, &rows, &unseeded, s);
+    try testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, &out_seeded);
+    try testing.expectEqualSlices(i32, &out_unseeded, &out_seeded);
 }

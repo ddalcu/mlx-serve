@@ -23,6 +23,8 @@ const request_model = @import("request_model.zig");
 const Conn = @import("../http/conn.zig").Conn;
 const isRoute = @import("../http/router.zig").isRoute;
 const resolveRequestModelId = @import("request_model.zig").resolveRequestModelId;
+const ChatConfig = @import("../chat/types.zig").ChatConfig;
+const loadChatConfig = @import("../chat/template_load.zig").loadChatConfig;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const handleEmbeddings = @import("embeddings.zig").handleEmbeddings;
 const handleChatCompletions = @import("chat_completions.zig").handleChatCompletions;
@@ -230,45 +232,7 @@ fn handleOllamaShow(allocator: std.mem.Allocator, stream: *Conn, body: []const u
         else => {},
     }
 
-    var rendered: ?[]u8 = null;
-    {
-        registry.mutex.lockUncancelable(stream.io);
-        defer registry.mutex.unlock(stream.io);
-        var ids_buf: [128][]const u8 = undefined;
-        var n: usize = 0;
-        var entry_buf: [128]*LoadedModel = undefined;
-        var it = registry.entries.valueIterator();
-        while (it.next()) |ep| {
-            if (n >= ids_buf.len) break;
-            ids_buf[n] = ep.*.id;
-            entry_buf[n] = ep.*;
-            n += 1;
-        }
-        if (ollama_mod.resolveName(requested, ids_buf[0..n])) |idx| {
-            const e = entry_buf[idx];
-            // Same contract as `ollamaTagEntryOf`, and it matters more here:
-            // `chat_template` is copied into the response body.
-            const e_ready = e.state != .loading;
-            const template: []const u8 = if (e_ready and e.chat_config != null) e.chat_config.?.chat_template else "";
-            const is_encoder = if (e_ready and e.config != null) e.config.?.is_encoder_only else std.mem.eql(u8, e.arch_hint, "bert");
-            // Embedding capability is wider than encoder-ness: a pooling-
-            // contracted decoder (Qwen3-Embedding) reports it too (issue #116).
-            const has_embedding = if (e_ready and e.config != null) e.config.?.hasEmbeddingCapability() else std.mem.eql(u8, e.arch_hint, "bert");
-            const has_chat = !is_encoder;
-            // An entry that is not resident has no live template or tower; its files still say what it can do.
-            const sm: model_discovery.StubMeta = if (e.state != .ready) stubMeta(stream.io, allocator, e.path) else .{};
-            rendered = try ollama_mod.renderShowJson(allocator, .{
-                .tag = ollamaTagEntryOf(stream.io, e),
-                .context_length = if (e_ready and e.config != null) getEffectiveContextLength(e.config.?) else 0,
-                .template = template,
-                .has_chat = has_chat,
-                .has_tools = has_chat,
-                .has_vision = mlx_engine.facts(e).images or sm.has_vision,
-                .has_thinking = has_chat and (model_discovery.templateSupportsThinking(template) or sm.has_thinking),
-                .has_embedding = has_embedding,
-            });
-        }
-    }
+    const rendered = try showJson(stream.io, allocator, registry, requested);
     if (rendered) |r| {
         defer allocator.free(r);
         log.debug("POST /api/show -> 200 ({s})\n", .{requested});
@@ -277,6 +241,61 @@ fn handleOllamaShow(allocator: std.mem.Allocator, stream: *Conn, body: []const u
         log.warn("POST /api/show -> 404 (unknown model {s})\n", .{requested});
         try sendOllamaError(allocator, stream, "404 Not Found", "model not found");
     }
+}
+
+/// The entry `/api/show` answers for `requested` (`name:tag` resolved). Caller holds the registry mutex.
+fn findShowEntry(registry: *ModelRegistry, requested: []const u8) ?*LoadedModel {
+    var ids_buf: [128][]const u8 = undefined;
+    var n: usize = 0;
+    var entry_buf: [128]*LoadedModel = undefined;
+    var it = registry.entries.valueIterator();
+    while (it.next()) |ep| {
+        if (n >= ids_buf.len) break;
+        ids_buf[n] = ep.*.id;
+        entry_buf[n] = ep.*;
+        n += 1;
+    }
+    const idx = ollama_mod.resolveName(requested, ids_buf[0..n]) orelse return null;
+    return entry_buf[idx];
+}
+
+/// The `/api/show` body for `requested`, or null when no entry answers to it.
+fn showJson(io: std.Io, allocator: std.mem.Allocator, registry: *ModelRegistry, requested: []const u8) !?[]u8 {
+    // A model never loaded holds no template: its files give it (no weights), read off the registry lock.
+    const path: ?[]u8 = blk: {
+        registry.mutex.lockUncancelable(io);
+        defer registry.mutex.unlock(io);
+        const e = findShowEntry(registry, requested) orelse return null;
+        break :blk if (e.state == .loading or e.chat_config == null) try allocator.dupe(u8, e.path) else null;
+    };
+    defer if (path) |p| allocator.free(p);
+    var on_disk: ?ChatConfig = if (path) |p| (loadChatConfig(io, allocator, p) catch null) else null;
+    defer if (on_disk) |*c| c.deinit();
+
+    registry.mutex.lockUncancelable(io);
+    defer registry.mutex.unlock(io);
+    const e = findShowEntry(registry, requested) orelse return null;
+    // Same contract as `ollamaTagEntryOf`, and it matters more here:
+    // `chat_template` is copied into the response body.
+    const e_ready = e.state != .loading;
+    const template: []const u8 = if (e_ready and e.chat_config != null) e.chat_config.?.chat_template else if (on_disk) |c| c.chat_template else "";
+    const is_encoder = if (e_ready and e.config != null) e.config.?.is_encoder_only else std.mem.eql(u8, e.arch_hint, "bert");
+    // Embedding capability is wider than encoder-ness: a pooling-
+    // contracted decoder (Qwen3-Embedding) reports it too (issue #116).
+    const has_embedding = if (e_ready and e.config != null) e.config.?.hasEmbeddingCapability() else std.mem.eql(u8, e.arch_hint, "bert");
+    const has_chat = !is_encoder;
+    // An entry that is not resident has no live template or tower; its files still say what it can do.
+    const sm: model_discovery.StubMeta = if (e.state != .ready) stubMeta(io, allocator, e.path) else .{};
+    return try ollama_mod.renderShowJson(allocator, .{
+        .tag = ollamaTagEntryOf(io, e),
+        .context_length = if (e_ready and e.config != null) getEffectiveContextLength(e.config.?) else 0,
+        .template = template,
+        .has_chat = has_chat,
+        .has_tools = has_chat,
+        .has_vision = mlx_engine.facts(e).images or sm.has_vision,
+        .has_thinking = has_chat and (model_discovery.templateSupportsThinking(template) or sm.has_thinking),
+        .has_embedding = has_embedding,
+    });
 }
 
 /// Progress reporter for /api/pull: each status line becomes an Ollama
@@ -515,6 +534,30 @@ test "ollamaTagEntryOf: reads config unless the entry is mid-load" {
     // Mid-load: the pointer may be freed under us, so fall back to the hint.
     e.state = .loading;
     try std.testing.expectEqualStrings("arch-hint", ollamaTagEntryOf(io, e).family);
+}
+
+test "/api/show reports the template on disk for a model not loaded yet" {
+    // Bar: a client reads the template (and its reasoning levels) before the first load.
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmpl = "{%- if reasoning_effort == 'xhigh' %}<think>{%- endif %}{{ messages }}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen3\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"eos_token\":\"<|im_end|>\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = tmpl });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    _ = try reg.registerStubWithArch("m", path, 0, "qwen3");
+
+    const json = (try showJson(io, a, reg, "m")).?;
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(tmpl, parsed.value.object.get("template").?.string);
+    try std.testing.expect((try showJson(io, a, reg, "unknown")) == null);
 }
 
 test "quantizationJson: a declared width is N-bit, an undeclared one is null" {

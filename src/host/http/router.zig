@@ -623,8 +623,15 @@ pub fn handleConnection(
             return;
         },
         // Unknown name — fall back to the default model rather than 404, so
-        // off-the-shelf SDK clients keep working.
-        .unknown_name => requested_model_id = "",
+        // off-the-shelf SDK clients keep working, unless the operator opted out.
+        .unknown_name => {
+            if (http_server.g_strict_model_ids and routeExists(path)) {
+                try sendUnknownModel(allocator, stream, path);
+                return;
+            }
+            if (routeExists(path) and registry.default_id.len > 0) noteModelFallback(method, path, requested_model_id, registry.default_id);
+            requested_model_id = "";
+        },
     }
     // Text-gen route aimed at a KNOWN non-text model: reject before
     // ensureLoaded, or the request cold-loads a multi-GB media model just
@@ -807,7 +814,11 @@ pub fn handleConnection(
         const ct = findHeaderValue(request[0..header_end], "content-type") orelse "";
         const body = request[header_end + 4 .. total_read];
         const json = media_mod.openaiEditFormToJson(allocator, body, ct) catch |err| {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", media_mod.editFormErrorMessage(err), 400);
+            if (err == error.OutOfMemory) {
+                try sendErrorResponse(allocator, stream, "503 Service Unavailable", "out_of_memory", media_mod.editFormErrorMessage(err), 503);
+            } else {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", media_mod.editFormErrorMessage(err), 400);
+            }
             return;
         };
         defer allocator.free(json);
@@ -963,6 +974,35 @@ fn refuseProxiedAblation(allocator: std.mem.Allocator, stream: *Conn, body: []co
     if (!ablation.bodyNamesAblation(allocator, body)) return false;
     try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "ablation is not forwarded to a provider or a LAN peer; send it to a local model", 400);
     return true;
+}
+
+/// `--strict-model-ids`: the 404 in the calling API's own error shape, so its SDK raises its not-found error.
+fn sendUnknownModel(allocator: std.mem.Allocator, stream: *Conn, path: []const u8) !void {
+    const msg = "Unknown model id; GET /v1/models lists the models this server serves";
+    if (isRoute(path, "/v1/messages")) return sendAnthropicError(allocator, stream, "not_found_error", msg, 404);
+    if (std.mem.startsWith(u8, path, "/api/")) return sendOllamaError(allocator, stream, "404 Not Found", msg);
+    return sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", msg, 404);
+}
+
+/// Unknown ids that have already logged at info, as 4096 hashed bits. A collision only demotes a new id's line to debug.
+const SeenIds = struct {
+    bits: [64]std.atomic.Value(u64) = @splat(.init(0)),
+
+    fn firstSight(self: *SeenIds, id: []const u8) bool {
+        const h = std.hash.Wyhash.hash(0, id);
+        const bit = @as(u64, 1) << @as(u6, @truncate(h));
+        return self.bits[@as(u6, @truncate(h >> 6))].fetchOr(bit, .monotonic) & bit == 0;
+    }
+};
+var fallback_seen: SeenIds = .{};
+
+/// Later log lines name only the resolved model, so this is the one place the id a client sent is still known.
+fn noteModelFallback(method: []const u8, path: []const u8, requested: []const u8, default_id: []const u8) void {
+    const level: log.Level = if (fallback_seen.firstSight(requested)) .info else .debug;
+    log.atLevel(level, "[router] unknown model \"{f}\" -> default {s} ({s} {s})\n", .{
+        std.zig.fmtString(requested), default_id, method, path,
+    });
+    if (http_server.g_metrics) |m| m.model_fallback_total.inc();
 }
 
 // ── tests ──
@@ -1289,4 +1329,234 @@ test "POST /tokenize on an evicted model reloads via ensureLoaded before touchin
     const out = resp[0..total];
     try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 500"));
     try std.testing.expect(std.mem.indexOf(u8, out, "model_load_failed") != null);
+}
+
+test "--strict-model-ids answers an unknown model id 404 in each API's error shape" {
+    const mlx_engine = @import("../engines/mlx.zig");
+    const cpu_state = @import("../registry/cpu_state.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/nonexistent/strict-model", 1024);
+    try reg.setDefault("m");
+    var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 0);
+    defer cpu_state.freeCpuState(a, &stub);
+    const sch = try mlx_engine.start(a, io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .warmup_eager = false,
+    }, 1);
+    defer sch.deinit();
+
+    const prev = .{ http_server.global_registry, http_server.launch().global_scheduler, http_server.g_api_key, http_server.g_strict_model_ids, http_server.g_metrics };
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.launch().global_scheduler = prev[1];
+        http_server.g_api_key = prev[2];
+        http_server.g_strict_model_ids = prev[3];
+        http_server.g_metrics = prev[4];
+    }
+    var metrics = instr.Metrics.init();
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = sch;
+    http_server.g_api_key = null;
+    http_server.g_strict_model_ids = true;
+    http_server.g_metrics = &metrics;
+
+    const ask = struct {
+        fn reply(route: []const u8, out: []u8) ![]const u8 {
+            var sv: [2]std.posix.fd_t = undefined;
+            try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+            var conn: Conn = undefined;
+            Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
+            const body = "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            var req_buf: [512]u8 = undefined;
+            const req = try std.fmt.bufPrint(&req_buf, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ route, body.len, body });
+            _ = std.c.send(sv[1], req.ptr, req.len, 0);
+            const server = try std.Thread.spawn(.{}, struct {
+                fn run(cn: *Conn) void {
+                    handleConnection(std.testing.allocator, cn) catch {};
+                    cn.close();
+                }
+            }.run, .{&conn});
+            var total: usize = 0;
+            while (total < out.len) {
+                const n = std.c.recv(sv[1], out[total..].ptr, out.len - total, 0);
+                if (n <= 0) break;
+                total += @intCast(n);
+            }
+            _ = std.c.close(sv[1]);
+            server.join();
+            return out[0..total];
+        }
+    };
+    var resp: [2048]u8 = undefined;
+    const cases = [_][2][]const u8{
+        .{ "/v1/chat/completions", "\"type\":\"model_not_found\"" },
+        .{ "/v1/messages", "\"type\":\"not_found_error\"" },
+        .{ "/api/chat", "{\"error\":\"" },
+    };
+    for (cases) |c| {
+        const out = try ask.reply(c[0], &resp);
+        try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 404"));
+        try std.testing.expect(std.mem.indexOf(u8, out, c[1]) != null);
+    }
+    const no_route = try ask.reply("/v1/load", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, no_route, "HTTP/1.1 404"));
+    try std.testing.expect(std.mem.indexOf(u8, no_route, "Unknown endpoint") != null);
+    try std.testing.expect(entry.state == .unloaded);
+    // A strict 404 is not a fallback, so it is not counted as one.
+    try std.testing.expectEqual(@as(u64, 0), metrics.model_fallback_total.load());
+
+    // Off, the same request goes to the default (whose stub path then fails to load).
+    http_server.g_strict_model_ids = false;
+    const fallback = try ask.reply("/v1/chat/completions", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, fallback, "model_load_failed") != null);
+    try std.testing.expectEqual(@as(u64, 1), metrics.model_fallback_total.load());
+}
+
+test "POST /v1/unload-model with if_idle refuses busy or loading models with 409 and unloads idle models" {
+    const mlx_engine = @import("../engines/mlx.zig");
+    const cpu_state = @import("../registry/cpu_state.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/nonexistent/idle-guard-model", 1024);
+    try reg.setDefault("m");
+    entry.state = .ready;
+
+    var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 0);
+    defer cpu_state.freeCpuState(a, &stub);
+
+    const sch = try mlx_engine.start(a, io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .warmup_eager = false,
+    }, 1);
+    defer sch.deinit();
+
+    const prev_reg = http_server.global_registry;
+    const prev_sch = http_server.launch().global_scheduler;
+    const prev_key = http_server.g_api_key;
+    defer {
+        http_server.global_registry = prev_reg;
+        http_server.launch().global_scheduler = prev_sch;
+        http_server.g_api_key = prev_key;
+    }
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = sch;
+    http_server.g_api_key = null;
+
+    const sendUnload = struct {
+        fn call(io_arg: std.Io, body: []const u8, resp_buf: []u8) ![]const u8 {
+            var sv: [2]std.posix.fd_t = undefined;
+            try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+            var conn: Conn = undefined;
+            Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, io_arg);
+
+            var req_buf: [256]u8 = undefined;
+            const req = try std.fmt.bufPrint(
+                &req_buf,
+                "POST /v1/unload-model HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ body.len, body },
+            );
+            _ = std.c.send(sv[1], req.ptr, req.len, 0);
+
+            const server = try std.Thread.spawn(.{}, struct {
+                fn run(c: *Conn) void {
+                    handleConnection(std.testing.allocator, c) catch {};
+                    c.close();
+                }
+            }.run, .{&conn});
+
+            var total: usize = 0;
+            while (total < resp_buf.len) {
+                const n = std.c.recv(sv[1], resp_buf[total..].ptr, resp_buf.len - total, 0);
+                if (n <= 0) break;
+                total += @intCast(n);
+            }
+            _ = std.c.close(sv[1]);
+            server.join();
+            return resp_buf[0..total];
+        }
+    }.call;
+
+    var resp: [2048]u8 = undefined;
+
+    // Non-boolean if_idle -> 400.
+    const bad_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":\"yes\"}", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, bad_resp, "HTTP/1.1 400"));
+
+    // Malformed or non-object JSON must never fall back to an unconditional unload.
+    for ([_][]const u8{
+        "{\"model\":\"m\",\"if_idle\":true",
+        "{\"model\":\"m\",\"if_idle\":true,}",
+        "\"m\"",
+    }) |malformed| {
+        const mal_resp = try sendUnload(io, malformed, &resp);
+        try std.testing.expect(std.mem.startsWith(u8, mal_resp, "HTTP/1.1 400"));
+        try std.testing.expect(entry.state == .ready);
+    }
+
+    // Active request (refcount > 0): unloadModelIfIdle remains a no-op for internal callers,
+    // while POST /v1/unload-model with if_idle refuses with 409 model_busy.
+    _ = entry.refcount.fetchAdd(1, .acq_rel);
+    try sch.unloadModelIfIdle("m", 0);
+    try std.testing.expect(entry.state == .ready);
+    const busy_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":true}", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, busy_resp, "HTTP/1.1 409"));
+    try std.testing.expect(std.mem.indexOf(u8, busy_resp, "model_busy") != null);
+    try std.testing.expect(entry.state == .ready);
+    _ = entry.refcount.fetchSub(1, .acq_rel);
+
+    // Loading entry -> 409 immediately, model stays loading.
+    entry.state = .loading;
+    const loading_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":true}", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, loading_resp, "HTTP/1.1 409"));
+    try std.testing.expect(std.mem.indexOf(u8, loading_resp, "model_busy") != null);
+    try std.testing.expect(entry.state == .loading);
+
+    // Idle ready entry (refcount == 0) -> 200, model unloads.
+    entry.state = .ready;
+    const ok_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":true}", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, ok_resp, "HTTP/1.1 200"));
+    try std.testing.expect(entry.state == .unloaded);
+}
+
+test "an unknown model id that falls back to the default is counted, and nothing breaks with metrics off" {
+    const saved = http_server.g_metrics;
+    defer http_server.g_metrics = saved;
+    http_server.g_metrics = null;
+    noteModelFallback("POST", "/v1/chat/completions", "gpt-4", "m");
+
+    var m = instr.Metrics.init();
+    http_server.g_metrics = &m;
+    noteModelFallback("POST", "/v1/chat/completions", "gpt-4", "m");
+    noteModelFallback("POST", "/api/chat", "old\nid", "m");
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try instr.renderPrometheus(&m, &w);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], "mlx_serve:model_fallback_total 2\n") != null);
+}
+
+test "an unknown model id logs at info the first time it is seen, at debug after that" {
+    var seen: SeenIds = .{};
+    try std.testing.expect(seen.firstSight("gpt-4o"));
+    try std.testing.expect(!seen.firstSight("gpt-4o"));
+    try std.testing.expect(!seen.firstSight("gpt-4o"));
+    try std.testing.expect(seen.firstSight("claude-3-opus"));
 }

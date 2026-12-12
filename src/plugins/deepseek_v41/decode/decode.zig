@@ -1,5 +1,5 @@
-//! DeepSeek-V4.1's decode kernels, one file a kernel (`~/plans/dsv41-decode-kernels-spec.md`): a layer's 1..6 rows in
-//! about ten dependent launches, each at its weights' byte floor. What their tests and ubenches share lives here.
+//! DeepSeek-V4.1's decode kernels, one file a kernel (`~/plans/dsv41-decode-kernels-spec.md`): a layer's rows (up to
+//! `max_rows`) in about ten dependent launches, each at its weights' byte floor. What their tests and ubenches share lives here.
 
 const std = @import("std");
 const env = @import("../../../env.zig");
@@ -22,7 +22,8 @@ const dsv41 = @import("../deepseek_v41.zig");
 
 const A = mlx.mlx_array;
 
-/// The most rows a decode kernel serves in one launch: a plain step, or a DSpark verify block.
+/// The most rows a decode kernel serves in one launch: a plain step, or a DSpark verify block (the mxfp4 MoE takes a
+/// tensor rank's whole batch, `moe_fp4.max_rows`).
 pub const max_rows = 6;
 
 /// What this machine streams from memory in practice (a plain reduction on the M5 Ultra), bytes a microsecond.

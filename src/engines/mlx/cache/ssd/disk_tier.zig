@@ -58,6 +58,7 @@ const large_page = @import("../../../../sdk/util/large_page_allocator.zig");
 const disk_writer = @import("writer.zig");
 pub const module_record = @import("module_record.zig");
 const log = @import("../../../../sdk/util/log.zig");
+const token_scan = @import("../../../../sdk/util/token_scan.zig");
 const boundary_mod = @import("../boundary.zig");
 
 const KVCache = transformer_mod.KVCache;
@@ -1404,8 +1405,7 @@ pub const DiskTier = struct {
             if (e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant, quant)) continue;
             const max_shared = @min(@min(e.tokens.len, prompt_ids.len), mediaSharedBound(e.media, media));
-            var shared: usize = 0;
-            while (shared < max_shared and e.tokens[shared] == prompt_ids[shared]) shared += 1;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens[0..max_shared], prompt_ids);
             const usable: u32 = @intCast(@min(shared, e.kv_len));
             // Strict: the caller may restore one row short of a full match.
             if (e.ring) |r| if (usable <= r.floor(self.chunk_tokens)) continue;
@@ -1447,8 +1447,7 @@ pub const DiskTier = struct {
             if (e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant, quant)) continue;
             const max_shared = @min(@min(e.tokens.len, prompt_ids.len), mediaSharedBound(e.media, media));
-            var shared: usize = 0;
-            while (shared < max_shared and e.tokens[shared] == prompt_ids[shared]) shared += 1;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens[0..max_shared], prompt_ids);
             const usable: u32 = @intCast(@min(@min(shared, e.kv_len), @as(usize, limit)));
             const cp = self.highestSsmPosAtOrBelow(i, usable) orelse {
                 if (hybridSkipDiagnosis(e, shared, usable, HYBRID_SKIP_DIAG_MIN_TOKENS)) |diag| {
@@ -2860,8 +2859,14 @@ pub const DiskTier = struct {
             if (entry.base > c0) return error.SlidingRowsDropped;
             const r0: u32 = c0 - @as(u32, @intCast(entry.base));
             const r1: u32 = c1 - @as(u32, @intCast(entry.base));
-            try self.appendSlice(&list, li, "k", entry.keys, r0, r1, s);
-            try self.appendSlice(&list, li, "v", entry.values, r0, r1, s);
+            if (entry.prefix_len > 0) {
+                const pl: u32 = @intCast(entry.prefix_len);
+                try self.appendSplitSlice(&list, li, "k", entry.prefix_keys, entry.keys, pl, r0, r1, s);
+                try self.appendSplitSlice(&list, li, "v", entry.prefix_values, entry.values, pl, r0, r1, s);
+            } else {
+                try self.appendSlice(&list, li, "k", entry.keys, r0, r1, s);
+                try self.appendSlice(&list, li, "v", entry.values, r0, r1, s);
+            }
             if (affine) {
                 try self.appendSlice(&list, li, "ks", entry.keys_scales, r0, r1, s);
                 try self.appendSlice(&list, li, "kb", entry.keys_biases, r0, r1, s);
@@ -2895,6 +2900,41 @@ pub const DiskTier = struct {
         defer self.allocator.free(path_z);
         try mlx.check(mlx.mlx_save_safetensors(@ptrCast(path_z.ptr), tensor_map, meta_map));
         return fileSize(self.io, path) orelse 0;
+    }
+
+    fn appendSplitSlice(
+        self: *DiskTier,
+        list: *std.ArrayList(NamedTensor),
+        layer: usize,
+        kind: []const u8,
+        prefix: mlx.mlx_array,
+        tail: mlx.mlx_array,
+        plen: u32,
+        c0: u32,
+        c1: u32,
+        s: mlx.mlx_stream,
+    ) !void {
+        if (c1 <= plen) return self.appendSlice(list, layer, kind, prefix, c0, c1, s);
+        if (c0 >= plen) return self.appendSlice(list, layer, kind, tail, c0 - plen, c1 - plen, s);
+        const psh = mlx.getShape(prefix);
+        const tsh = mlx.getShape(tail);
+        if (psh.len != 4 or tsh.len != 4) return error.DiskCacheBadShape;
+        const sd = [_]c_int{ 1, 1, 1, 1 };
+        var ps = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ps);
+        var ts = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ts);
+        try mlx.check(mlx.mlx_slice(&ps, prefix, &[_]c_int{ 0, 0, @intCast(c0), 0 }, 4, &[_]c_int{ psh[0], psh[1], @intCast(plen), psh[3] }, 4, &sd, 4, s));
+        try mlx.check(mlx.mlx_slice(&ts, tail, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ tsh[0], tsh[1], @intCast(c1 - plen), tsh[3] }, 4, &sd, 4, s));
+        const parts = [_]mlx.mlx_array{ ps, ts };
+        const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var joined = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(joined);
+        try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 2, s));
+        const key = try std.fmt.allocPrint(self.allocator, "l{d}.{s}", .{ layer, kind });
+        errdefer self.allocator.free(key);
+        try list.append(self.allocator, .{ .key = key, .arr = joined });
     }
 
     fn appendSlice(
@@ -4482,10 +4522,7 @@ fn clampAdd(base: u64, delta: i64) u64 {
 
 /// Length of the longest common prefix of two token slices.
 pub fn commonPrefixLen(a: []const u32, b: []const u32) usize {
-    const n = @min(a.len, b.len);
-    var i: usize = 0;
-    while (i < n and a[i] == b[i]) : (i += 1) {}
-    return i;
+    return token_scan.commonPrefixLen(u32, a, b);
 }
 
 pub var chunk_share_override: ?bool = null;

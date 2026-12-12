@@ -3088,6 +3088,7 @@ private struct InterfaceSectionContent: View {
     @AppStorage(InterfacePrefKey.compactMode) private var compactMode = false
     @AppStorage(InterfacePrefKey.terminalTheme) private var terminalThemeId = TerminalTheme.defaultId
     @AppStorage(InterfacePrefKey.terminalBackground) private var terminalBackgroundHex = ""
+    @AppStorage(InterfacePrefKey.terminalClipboard) private var terminalClipboard = false
     @AppStorage(InterfacePrefKey.audioPlayerStyle) private var audioPlayerStyle = AudioPlayerStyle.defaultStyle
 
     var body: some View {
@@ -3178,6 +3179,12 @@ private struct InterfaceSectionContent: View {
                         .controlSize(.small)
                 }
             }
+        }
+        SettingsRow(title: "Terminal Clipboard",
+                    explainer: "Let programs in a terminal set your clipboard (OSC 52, e.g. a yank over ssh). Off keeps anything printed in a pane — a sandbox guest's output included — from replacing it.") {
+            Toggle("", isOn: $terminalClipboard)
+                .labelsHidden()
+                .toggleStyle(.switch).font(.app(.body))
         }
         SettingsRow(title: "Quick Launcher Shortcut",
                     explainer: "The key combo that opens the Quick Launcher from any app.") {
@@ -3916,6 +3923,20 @@ private struct UpdatesSectionContent: View {
             Toggle("", isOn: Binding(
                 get: { updates.autoCheckEnabled },
                 set: { updates.autoCheckEnabled = $0 }))
+                .toggleStyle(.switch)
+                .labelsHidden().font(.app(.body))
+        }
+
+        SettingsRow(
+            title: "Include pre-releases",
+            explainer: "Also offer test builds published before a release. They get new models first and can have bugs."
+        ) {
+            Toggle("", isOn: Binding(
+                get: { updates.includePrereleases },
+                set: {
+                    updates.includePrereleases = $0
+                    if updates.autoCheckEnabled { Task { await updates.check() } }
+                }))
                 .toggleStyle(.switch)
                 .labelsHidden().font(.app(.body))
         }

@@ -35,6 +35,7 @@ pub const table: host.Api = .{
     .release_status = scheduler.releaseStatus,
     .load_error_name = scheduler.loadErrorName,
     .unload = unload,
+    .unload_if_idle = unloadIfIdle,
     .free_model_state = model_state.freeMlx,
     .unload_resident = model_state.unloadResident,
     .holds_pair = distributed.holds,
@@ -128,6 +129,11 @@ fn ensureLoaded(sch: *Scheduler, id: []const u8, out: *?*LoadedModel) ?[]const u
 
 fn unload(sch: *Scheduler, id: []const u8, window_ms: ?i64) ?[]const u8 {
     scheduler.unloadModelIfIdle(sch, id, window_ms) catch |e| return @errorName(e);
+    return null;
+}
+
+fn unloadIfIdle(sch: *Scheduler, id: []const u8) ?[]const u8 {
+    scheduler.unloadModelOnlyIfIdle(sch, id) catch |e| return @errorName(e);
     return null;
 }
 

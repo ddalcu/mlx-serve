@@ -16,6 +16,7 @@ const dsv41 = @import("deepseek_v41.zig");
 const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
 const Scope = dsv41.Scope;
+pub const probe = @import("probe.zig");
 
 pub const Refusal = error{ AblationStrength, AblationSlots };
 
@@ -230,6 +231,66 @@ pub fn ablateValueWith(sc: *Scope, ab: Ablation, kv: A, split: usize) !A {
     return sc.concat(&.{ try sc.slice(kv, -1, 0, split), value }, -1);
 }
 
+/// Which forwards the calibration tap records (`MLX_SERVE_DIAG=dsv41-tap-mode=prompt|decode|all`).
+pub const TapMode = enum {
+    prompt,
+    decode,
+    all,
+
+    pub fn captures(self: TapMode, is_prefill: bool) bool {
+        return switch (self) {
+            .prompt => is_prefill,
+            .decode => !is_prefill,
+            .all => true,
+        };
+    }
+
+    pub fn capturesDecode(self: TapMode) bool {
+        return self == .decode or self == .all;
+    }
+};
+
+/// Phase recorded in a tap record's `.json` sidecar.
+pub const TapPhase = enum {
+    prompt,
+    decode,
+};
+
+/// Parses the value of `DSV41_TAP_MODE` (`MLX_SERVE_DIAG=dsv41-tap-mode=prompt|decode|all`).
+/// Unset defaults to `.prompt`; bare tokens (`"1"`), empty values, and unknown modes fail closed.
+pub fn parseTapMode(val: ?[]const u8) !TapMode {
+    const s = val orelse return .prompt;
+    if (std.mem.eql(u8, s, "prompt")) return .prompt;
+    if (std.mem.eql(u8, s, "decode")) return .decode;
+    if (std.mem.eql(u8, s, "all")) return .all;
+    return error.InvalidTapMode;
+}
+
+/// Parses the value of `DSV41_TAP_LAYERS` (`MLX_SERVE_DIAG=dsv41-tap-layers=30:32:34`).
+/// Returns null when unset or `"all"`; rejects empty segments, bare tokens, and non-integers.
+pub fn parseTapLayers(gpa: std.mem.Allocator, val: ?[]const u8) !?[]usize {
+    const s = val orelse return null;
+    if (s.len == 0 or std.mem.eql(u8, s, "all")) return null;
+    var out: std.ArrayList(usize) = .empty;
+    errdefer out.deinit(gpa);
+    var it = std.mem.splitScalar(u8, s, ':');
+    while (it.next()) |part| {
+        if (part.len == 0) return error.InvalidTapLayers;
+        const v = std.fmt.parseInt(usize, part, 10) catch return error.InvalidTapLayers;
+        try out.append(gpa, v);
+    }
+    if (out.items.len == 0) return error.InvalidTapLayers;
+    return try out.toOwnedSlice(gpa);
+}
+
+/// Parses the value of `DSV41_PROBE` (`MLX_SERVE_DIAG=dsv41-probe=<path>`).
+/// Returns null when unset, empty, `"0"`, or bare `"1"`.
+pub fn parseProbePath(val: ?[]const u8) ?[]const u8 {
+    const s = val orelse return null;
+    if (s.len == 0 or std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "1")) return null;
+    return s;
+}
+
 /// Calibration: per layer, the mean of the hyper-connection copies of the stream entering it (and, last, leaving the
 /// final layer), for a pass's last `keep` rows, f32 `[rows, dim]` apiece. The owner clears and frees it.
 pub const StreamTap = struct {
@@ -237,19 +298,36 @@ pub const StreamTap = struct {
     keep: usize,
     /// `layers + 1` lists, one entry per pass that ran the layer.
     sites: []std.ArrayList(A),
-    /// Passes record only while on (the owner's prompt forwards, not the decode that follows).
+    /// Optional per-site filter (`null` = all sites enabled).
+    site_mask: ?[]bool = null,
+    /// Optional per-site filter for `dumpTap` when extra sites are recorded for probe scoring.
+    dump_mask: ?[]bool = null,
+    /// Passes record only while on.
     on: bool = false,
 
-    pub fn init(gpa: std.mem.Allocator, layers: usize, keep: usize) !StreamTap {
+    pub fn init(gpa: std.mem.Allocator, layers: usize, keep: usize, layer_subset: ?[]const usize) !StreamTap {
         const sites = try gpa.alloc(std.ArrayList(A), layers + 1);
+        errdefer gpa.free(sites);
         for (sites) |*s| s.* = .empty;
-        return .{ .gpa = gpa, .keep = keep, .sites = sites };
+        var mask: ?[]bool = null;
+        if (layer_subset) |subset| {
+            const m = try gpa.alloc(bool, sites.len);
+            errdefer gpa.free(m);
+            @memset(m, false);
+            for (subset) |idx| {
+                if (idx >= m.len) return error.TapLayerOutOfRange;
+                m[idx] = true;
+            }
+            mask = m;
+        }
+        return .{ .gpa = gpa, .keep = keep, .sites = sites, .site_mask = mask };
     }
 
     /// Records `site` from a pass's streams `xs` (its spans in row order, `[rows, hc, dim]` each): the last `keep`
     /// rows, handed to the GPU here, so the record holds its own rows rather than the pass's whole streams.
     pub fn record(self: *StreamTap, s: S, site: usize, xs: []const A) !void {
         if (!self.on or xs.len == 0) return;
+        if (self.site_mask) |mask| if (site >= mask.len or !mask[site]) return;
         for (xs) |part| if (part.ctx == null) return;
         var sc = Scope.init(self.gpa, s);
         defer sc.deinit();
@@ -288,6 +366,8 @@ pub const StreamTap = struct {
         self.clear();
         for (self.sites) |*s| s.deinit(self.gpa);
         self.gpa.free(self.sites);
+        if (self.site_mask) |mask| self.gpa.free(mask);
+        if (self.dump_mask) |mask| self.gpa.free(mask);
     }
 };
 
@@ -307,7 +387,7 @@ var tap_tie: std.atomic.Value(u64) = .init(0);
 /// restart, or two writers sharing a directory, never take an earlier record's name; there is no index, sequence
 /// number or lock, and the offline tool globs the sidecars. The sidecar is written last, so a torn tensor has none and
 /// is ignored. The dir is the owner's only (0700), its files 0600.
-pub fn writeTapRecord(gpa: std.mem.Allocator, dir: []const u8, file_bytes: []const u8, pos: usize, ids: []const u32, rows: usize, runs: []const [2]usize) !void {
+pub fn writeTapRecord(gpa: std.mem.Allocator, dir: []const u8, file_bytes: []const u8, pos: usize, ids: []const u32, rows: usize, runs: []const [2]usize, phase: TapPhase) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var d = try std.Io.Dir.cwd().createDirPathOpen(io, dir, .{});
     defer d.close(io);
@@ -342,7 +422,7 @@ pub fn writeTapRecord(gpa: std.mem.Allocator, dir: []const u8, file_bytes: []con
 
     var side: std.Io.Writer.Allocating = .init(gpa);
     defer side.deinit();
-    try side.writer.print("{{\"file\":\"{s}.npy\",\"position\":{d},\"prompt_tokens\":{d},\"rows\":{d},\"site_ranges\":[", .{ stem, pos, pos + ids.len, rows });
+    try side.writer.print("{{\"file\":\"{s}.npy\",\"phase\":\"{s}\",\"position\":{d},\"prompt_tokens\":{d},\"rows\":{d},\"site_ranges\":[", .{ stem, @tagName(phase), pos, pos + ids.len, rows });
     for (runs, 0..) |r, i| try side.writer.print("{s}[{d},{d}]", .{ if (i == 0) "" else ",", r[0], r[1] });
     try side.writer.writeAll("],\"tail_ids\":[");
     const tail = ids[ids.len - @min(ids.len, 8) ..];
@@ -369,7 +449,7 @@ pub fn writeTapRecord(gpa: std.mem.Allocator, dir: []const u8, file_bytes: []con
 /// which its protocol does not carry. The host's `Forward.prefill` says which forwards are prompt forwards, so the
 /// split prefill's final-token span is captured too although it arrives as one row of `Mode.decode`; an older host
 /// without the field masks its prompt chunks by mode and cannot tell that span apart (see `prefillPhase`).
-pub fn dumpTap(gpa: std.mem.Allocator, tap: *StreamTap, dir: []const u8, pos: usize, ids: []const u32, s: S) !bool {
+pub fn dumpTap(gpa: std.mem.Allocator, tap: *StreamTap, dir: []const u8, pos: usize, ids: []const u32, s: S, phase: TapPhase) !bool {
     defer tap.clear();
     const sites = tap.sites.len;
     // The runs of consecutive sites a pass recorded, in order: [0, p.lo) and [p.hi, n) on a pair's leader, [p.lo, p.hi)
@@ -379,7 +459,8 @@ pub fn dumpTap(gpa: std.mem.Allocator, tap: *StreamTap, dir: []const u8, pos: us
     var nruns: usize = 0;
     var open = false;
     for (tap.sites, 0..) |list, i| {
-        if (list.items.len == 0) {
+        const dump_ok = if (tap.dump_mask) |dm| i < dm.len and dm[i] else true;
+        if (list.items.len == 0 or !dump_ok) {
             open = false;
             continue;
         }
@@ -398,8 +479,9 @@ pub fn dumpTap(gpa: std.mem.Allocator, tap: *StreamTap, dir: []const u8, pos: us
     // Every recorded site keeps the same last rows: the fewest any of them recorded, at most `keep`.
     var rows = tap.keep;
     var nrec: usize = 0;
-    for (tap.sites) |list| {
-        if (list.items.len == 0) continue;
+    for (tap.sites, 0..) |list, i| {
+        const dump_ok = if (tap.dump_mask) |dm| i < dm.len and dm[i] else true;
+        if (list.items.len == 0 or !dump_ok) continue;
         const o = try sc.concat(list.items, 0); // [rows, dim]
         rows = @min(rows, @as(usize, @intCast(mlx.getShape(o)[0])));
         per_site[nrec] = o;
@@ -422,7 +504,7 @@ pub fn dumpTap(gpa: std.mem.Allocator, tap: *StreamTap, dir: []const u8, pos: us
     defer gpa.free(file_bytes);
     @memcpy(file_bytes[0..npy.len], npy);
     @memcpy(file_bytes[npy.len..], body);
-    try writeTapRecord(gpa, dir, file_bytes, pos, ids, @intCast(shape[1]), runs[0..nruns]);
+    try writeTapRecord(gpa, dir, file_bytes, pos, ids, @intCast(shape[1]), runs[0..nruns], phase);
     return true;
 }
 

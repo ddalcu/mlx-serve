@@ -1,0 +1,237 @@
+diff --git a/mlx/backend/metal/kernels/fp_quantized.h b/mlx/backend/metal/kernels/fp_quantized.h
+index b9f3c114d..aa610cf35 100644
+--- a/mlx/backend/metal/kernels/fp_quantized.h
++++ b/mlx/backend/metal/kernels/fp_quantized.h
+@@ -145,6 +145,22 @@ inline void dequantize(uint8_t w, float scale, threadgroup U* w_local) {
+   }
+ }
+ 
++static inline void unpack_fp4_x8(
++    uint q,
++    thread half2& v0,
++    thread half2& v1,
++    thread half2& v2,
++    thread half2& v3) {
++  v0 = as_type<half2>(((q & 0x00070007u) << 9) | ((q & 0x00080008u) << 12)) *
++      half2(16384.0h);
++  v1 = as_type<half2>(((q & 0x00700070u) << 5) | ((q & 0x00800080u) << 8)) *
++      half2(16384.0h);
++  v2 = as_type<half2>(((q & 0x07000700u) << 1) | ((q & 0x08000800u) << 4)) *
++      half2(16384.0h);
++  v3 = as_type<half2>(((q & 0x70007000u) >> 3) | (q & 0x80008000u)) *
++      half2(16384.0h);
++}
++
+ template <
+     typename T,
+     short BROWS,
+@@ -217,6 +233,52 @@ struct QuantizedBlockLoader {
+     }
+   }
+ 
++  void load_values(float scale) const thread {
++    if constexpr (
++        bits == 4 && (n_reads % 4 == 0) && (BCOLS_PACKED % 4 == 0) &&
++        (group_size % 8 == 0)) {
++      constexpr short n_words = n_reads / 4;
++      const device uint* src_u32 = reinterpret_cast<const device uint*>(src);
++      for (short i = 0; i < n_words; i++) {
++        half2 v0, v1, v2, v3;
++        unpack_fp4_x8(src_u32[i], v0, v1, v2, v3);
++        float w0 = float(v0.x) * scale;
++        float w1 = float(v1.x) * scale;
++        float w2 = float(v2.x) * scale;
++        float w3 = float(v3.x) * scale;
++        float w4 = float(v0.y) * scale;
++        float w5 = float(v1.y) * scale;
++        float w6 = float(v2.y) * scale;
++        float w7 = float(v3.y) * scale;
++        if constexpr (sizeof(T) == 2 && (dst_ld % 8 == 0)) {
++          ushort2 p0 = ushort2(as_type<ushort>(T(w0)), as_type<ushort>(T(w1)));
++          ushort2 p1 = ushort2(as_type<ushort>(T(w2)), as_type<ushort>(T(w3)));
++          ushort2 p2 = ushort2(as_type<ushort>(T(w4)), as_type<ushort>(T(w5)));
++          ushort2 p3 = ushort2(as_type<ushort>(T(w6)), as_type<ushort>(T(w7)));
++          *(threadgroup uint4*)(dst + 8 * i) = uint4(
++              as_type<uint>(p0),
++              as_type<uint>(p1),
++              as_type<uint>(p2),
++              as_type<uint>(p3));
++        } else {
++          dst[8 * i + 0] = T(w0);
++          dst[8 * i + 1] = T(w1);
++          dst[8 * i + 2] = T(w2);
++          dst[8 * i + 3] = T(w3);
++          dst[8 * i + 4] = T(w4);
++          dst[8 * i + 5] = T(w5);
++          dst[8 * i + 6] = T(w6);
++          dst[8 * i + 7] = T(w7);
++        }
++      }
++    } else {
++      for (int i = 0; i < n_reads; i++) {
++        dequantize<T, bits>(
++            src[i * bytes_per_pack], scale, dst + i * pack_factor);
++      }
++    }
++  }
++
+   void load_unsafe() const thread {
+     if (BCOLS_PACKED * BROWS < tgp_size && bi >= BROWS) {
+       return;
+@@ -224,10 +286,7 @@ struct QuantizedBlockLoader {
+ 
+     float scale =
+         float(dequantize_scale<T, group_size>(*scales)) * inv_scale_enc;
+-    for (int i = 0; i < n_reads; i++) {
+-      dequantize<T, bits>(
+-          src[i * bytes_per_pack], scale, dst + i * pack_factor);
+-    }
++    load_values(scale);
+   }
+ 
+   void load_safe(short2 src_tile_dim) const thread {
+@@ -244,10 +303,7 @@ struct QuantizedBlockLoader {
+ 
+     float scale =
+         float(dequantize_scale<T, group_size>(*scales)) * inv_scale_enc;
+-    for (int i = 0; i < n_reads; i++) {
+-      dequantize<T, bits>(
+-          src[i * bytes_per_pack], scale, dst + i * pack_factor);
+-    }
++    load_values(scale);
+   }
+ 
+   void next() thread {
+@@ -312,18 +368,12 @@ struct Fp4HalfLoader {
+   void load_unsafe() const thread {
+     const half2 s = half2(dequantize_scale<half, group_size>(*scales));
+     for (short i = 0; i < n_words; i++) {
+-      const uint q = ((const device uint*)src)[i];
+-      half2 v0 =
+-          as_type<half2>(((q & 0x00070007) << 9) | ((q & 0x00080008) << 12));
+-      half2 v1 =
+-          as_type<half2>(((q & 0x00700070) << 5) | ((q & 0x00800080) << 8));
+-      half2 v2 =
+-          as_type<half2>(((q & 0x07000700) << 1) | ((q & 0x08000800) << 4));
+-      half2 v3 = as_type<half2>(((q & 0x70007000) >> 3) | (q & 0x80008000));
+-      v0 = (v0 * half2(16384.0h)) * s;
+-      v1 = (v1 * half2(16384.0h)) * s;
+-      v2 = (v2 * half2(16384.0h)) * s;
+-      v3 = (v3 * half2(16384.0h)) * s;
++      half2 v0, v1, v2, v3;
++      unpack_fp4_x8(((const device uint*)src)[i], v0, v1, v2, v3);
++      v0 *= s;
++      v1 *= s;
++      v2 *= s;
++      v3 *= s;
+       *(threadgroup uint4*)(dst + 8 * i) = uint4(
+           as_type<uint>(half2(v0.x, v1.x)),
+           as_type<uint>(half2(v2.x, v3.x)),
+@@ -2178,9 +2228,13 @@ template <
+   (void)lid;
+ 
+   constexpr int BK_padded = (BK + 16 / sizeof(T));
++  using TW = metal::conditional_t<
++      use_fp4_half_loader<T, group_size, bits, has_global_scale>(),
++      half,
++      T>;
+ 
+   threadgroup T Xs[BM * BK_padded];
+-  threadgroup T Ws[BN * BK_padded];
++  threadgroup TW Ws[BN * BK_padded];
+ 
+   adjust_matrix_offsets<has_global_scale>(
+       x,
+@@ -2419,19 +2473,26 @@ template <
+       transpose ? BK_padded : BN_padded>;
+   using loader_x_t =
+       mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
+-  using loader_w_t = QuantizedBlockLoader<
+-      T,
+-      transpose ? BN : BK,
+-      transpose ? BK : BN,
+-      transpose ? BK_padded : BN_padded,
+-      transpose,
+-      WM * WN * SIMD_SIZE,
+-      group_size,
+-      bits,
+-      has_global_scale>;
++  using TW = metal::conditional_t<
++      transpose && use_fp4_half_loader<T, group_size, bits, has_global_scale>(),
++      half,
++      T>;
++  using loader_w_t = metal::conditional_t<
++      transpose && use_fp4_half_loader<T, group_size, bits, has_global_scale>(),
++      Fp4HalfLoader<BN, BK, BK_padded, WM * WN * SIMD_SIZE, group_size>,
++      QuantizedBlockLoader<
++          T,
++          transpose ? BN : BK,
++          transpose ? BK : BN,
++          transpose ? BK_padded : BN_padded,
++          transpose,
++          WM * WN * SIMD_SIZE,
++          group_size,
++          bits,
++          has_global_scale>>;
+ 
+   threadgroup T Xs[BM * BK_padded];
+-  threadgroup T Ws[transpose ? BN * BK_padded : BK * BN_padded];
++  threadgroup TW Ws[transpose ? BN * BK_padded : BK * BN_padded];
+ 
+   // Compute the block
+   const int K_w = K * bytes_per_pack / pack_factor;
+diff --git a/mlx/backend/metal/kernels/quantized_utils.h b/mlx/backend/metal/kernels/quantized_utils.h
+index 38253f8fe..b6b080718 100644
+--- a/mlx/backend/metal/kernels/quantized_utils.h
++++ b/mlx/backend/metal/kernels/quantized_utils.h
+@@ -3,10 +3,15 @@
+ #include <metal_simdgroup>
+ #include <metal_stdlib>
+ 
+-template <typename T, typename mma_t, typename loader_a_t, typename loader_b_t>
++template <
++    typename T,
++    typename TW,
++    typename mma_t,
++    typename loader_a_t,
++    typename loader_b_t>
+ METAL_FUNC void gemm_loop_aligned(
+     threadgroup T* As,
+-    threadgroup T* Bs,
++    threadgroup TW* Bs,
+     thread mma_t& mma_op,
+     thread loader_a_t& loader_a,
+     thread loader_b_t& loader_b,
+@@ -34,12 +39,13 @@ template <
+     bool cols_aligned,
+     bool transpose,
+     typename T,
++    typename TW,
+     typename mma_t,
+     typename loader_a_t,
+     typename loader_b_t>
+ METAL_FUNC void gemm_loop_unaligned(
+     threadgroup T* As,
+-    threadgroup T* Bs,
++    threadgroup TW* Bs,
+     thread mma_t& mma_op,
+     thread loader_a_t& loader_a,
+     thread loader_b_t& loader_b,
+@@ -74,10 +80,15 @@ METAL_FUNC void gemm_loop_unaligned(
+   }
+ }
+ 
+-template <typename T, typename mma_t, typename loader_a_t, typename loader_b_t>
++template <
++    typename T,
++    typename TW,
++    typename mma_t,
++    typename loader_a_t,
++    typename loader_b_t>
+ METAL_FUNC void gemm_loop_finalize(
+     threadgroup T* As,
+-    threadgroup T* Bs,
++    threadgroup TW* Bs,
+     thread mma_t& mma_op,
+     thread loader_a_t& loader_a,
+     thread loader_b_t& loader_b,

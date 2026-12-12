@@ -108,7 +108,7 @@ pub const MtpHeadRef = union(enum) {
     }
 
     /// One draft row past a padded history append (`HeadPlace`); qwen4 only.
-    pub fn forwardPlaced(self: MtpHeadRef, cache: *MtpCacheRef, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, place: *const Qwen4Mtp.HeadPlace, want: mtp_mod.StepWant) !mtp_mod.StepOut {
+    pub fn forwardPlaced(self: MtpHeadRef, cache: *MtpCacheRef, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, place: *Qwen4Mtp.HeadPlace, want: mtp_mod.StepWant) !mtp_mod.StepOut {
         const t = switch (self) {
             .qwen, .plugin => return error.MtpPlacement,
             .qwen4 => |t| t,

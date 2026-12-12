@@ -255,6 +255,7 @@ test {
     _ = @import("host/api/responses/model.zig");
     _ = @import("host/http/ws.zig");
     _ = @import("sdk/spec/pld_index.zig");
+    _ = @import("sdk/util/token_scan.zig");
     _ = @import("sdk/spec/rounds.zig");
     _ = @import("sdk/blocks/attention/kv_quant.zig");
     _ = @import("host/registry/model_settings.zig");
@@ -373,6 +374,12 @@ test {
     _ = @import("sdk/mesh/glb.zig");
     _ = @import("plugins/hunyuan3d/hunyuan3d.zig");
     _ = @import("plugins/acestep/acestep.zig");
+    _ = @import("plugins/acemusic/stages.zig");
+    _ = @import("plugins/acemusic/output.zig");
+    _ = @import("plugins/acemusic/decoder.zig");
+    _ = @import("plugins/acemusic/dit.zig");
+    _ = @import("plugins/acemusic/lm.zig");
+    _ = @import("plugins/acemusic/qwen35.zig");
     _ = @import("plugins/music3/music3.zig");
     _ = @import("plugins/stable_audio3/stable_audio.zig");
     _ = @import("host/media_jobs/plugin/http.zig");

@@ -230,7 +230,7 @@ jobs:
           echo "ver=$(xcodebuild -version | tr ' \n' '--')" >> "$GITHUB_OUTPUT"
           echo "sdk=$(xcrun --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
 
-      # Dependencies (NIO, MCP, SwiftTerm, SwaTex) are most of a cold Swift
+      # Dependencies (NIO, MCP, SwaTex) are most of a cold Swift
       # build and only change with Package.resolved / Package.swift. Our own
       # sources get fresh mtimes from checkout, so MLXCore always recompiles.
       - name: SwiftPM cache key

@@ -58,7 +58,7 @@ pub fn parseModelFromBody(body: []const u8) ?[]const u8 {
 pub const RequestModel = union(enum) {
     /// A registered id, or "" / "mlx-serve" (the default), passed through.
     id: []const u8,
-    /// Not registered: dispatch serves the default so SDK names like "gpt-4" work.
+    /// Not registered: dispatch serves the default so SDK names like "gpt-4" work (404 under `--strict-model-ids`).
     unknown_name,
     /// An absolute path no entry lives at.
     unknown_path,

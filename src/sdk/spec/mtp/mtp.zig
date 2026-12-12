@@ -1317,14 +1317,18 @@ fn foldNormPlusOne(arr: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
 /// Qwen original checkpoints and oMLX's OptiQ export ship delta norms; a naive
 /// copy of such a head loads but accepts ~0% (see the CLAUDE.md gotcha), so we
 /// detect and fold at load. Folded RMSNorm scales are positive by construction;
-/// delta ones are ~30-50% negative (every channel that downscales), and the
-/// threshold sits far below that — a miss can only make the runtime acceptance
-/// gate turn MTP off, never corrupt output. All norms in a head share one
-/// convention, so probing a few always-present ones decides for the whole head.
+/// delta ones carry the negatives of every downscaling channel — but the
+/// fraction is distribution-dependent: a tight gamma can sit at 0-1% while the
+/// wide pre_fc norms run ~99%, so EVERY norm the head owns is probed. A miss
+/// can only make the acceptance gate turn MTP off, never corrupt output.
 fn mtpNormsAreDeltaEncoded(w: *const Weights, p: []const u8, s: mlx.mlx_stream) bool {
     const probes = [_][]const u8{
+        "pre_fc_norm_embedding.weight",
+        "pre_fc_norm_hidden.weight",
         "layers.0.input_layernorm.weight",
+        "layers.0.post_attention_layernorm.weight",
         "layers.0.self_attn.q_norm.weight",
+        "layers.0.self_attn.k_norm.weight",
         "norm.weight",
     };
     var kb: [256]u8 = undefined;
@@ -3991,6 +3995,54 @@ fn maxAbsDiff(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !f32 {
     return out;
 }
 
+test "mtp: delta detection probes the wide pre_fc norms a tight-gamma head hides behind" {
+    // Tight delta gammas stay under the negative bar on the layer norms; the
+    // wide pre_fc norms still expose the head (Qwen3.5-2B's raw head).
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    var weights = Weights.init(allocator);
+    defer weights.deinit();
+    // A 1-D norm of `n` channels centered on `mean` with `negs` negatives.
+    const put = struct {
+        fn f(w: *Weights, comptime key: []const u8, mean: f32, negs: usize, n: usize) !void {
+            const buf = try w.allocator.alloc(f32, n);
+            defer w.allocator.free(buf);
+            for (buf, 0..) |*x, i| x.* = mean + @as(f32, if (i < negs) -0.02 else 0.001);
+            const shape = [_]c_int{@intCast(n)};
+            const arr = mlx.mlx_array_new_data(buf.ptr, &shape, 1, .float32);
+            try w.map.put(try w.allocator.dupe(u8, key), arr);
+            try mlx.check(mlx.mlx_array_eval(arr));
+        }
+    }.f;
+    // Tight delta gammas (post-fold means sit at/above the trunk family): the
+    // three keys the old probe read all stay under the negative bar.
+    try put(&weights, "mtp.layers.0.input_layernorm.weight", 0.33, 0, 64);
+    try put(&weights, "mtp.layers.0.self_attn.q_norm.weight", 0.81, 1, 64);
+    try put(&weights, "mtp.norm.weight", 2.81, 0, 64);
+    try put(&weights, "mtp.layers.0.post_attention_layernorm.weight", 0.41, 0, 64);
+    try put(&weights, "mtp.layers.0.self_attn.k_norm.weight", 0.77, 1, 64);
+    // The wide pre_fc norms carry the delta signature unmistakably.
+    try put(&weights, "mtp.pre_fc_norm_embedding.weight", -0.43, 63, 64);
+    try put(&weights, "mtp.pre_fc_norm_hidden.weight", -0.28, 62, 64);
+    try testing.expect(mtpNormsAreDeltaEncoded(&weights, "", s));
+
+    // The same layout folded (+1 on every norm) reads clean: no probe fires.
+    for ([_][]const u8{
+        "mtp.layers.0.input_layernorm.weight",
+        "mtp.layers.0.self_attn.q_norm.weight",
+        "mtp.norm.weight",
+        "mtp.layers.0.post_attention_layernorm.weight",
+        "mtp.layers.0.self_attn.k_norm.weight",
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+    }) |k| {
+        const folded = try foldNormPlusOne(weights.get(k).?, s);
+        _ = mlx.mlx_array_free(weights.map.getPtr(k).?.*);
+        weights.map.getPtr(k).?.* = folded;
+    }
+    try testing.expect(!mtpNormsAreDeltaEncoded(&weights, "", s));
+}
+
 test "mtp: reference-based head-norm repair rule (oMLX norm_repair)" {
     // Gap beyond the margin (an oQ-broken head, ~1 below its backbone anchor)
     // → repair; a head at/above its anchor → no-op; idempotent after the +1.
@@ -4085,7 +4137,6 @@ test "mtp: M5 NAX cost profiles require exact sidecar and draft-head quant geome
     try testing.expectEqual(MtpCostProfile.g17_nax_oq4e_q4_gs64, m5NaxCostProfileForFingerprint(4, 64, .oqe_quantized_embedding));
     try testing.expectEqual(MtpCostProfile.generic, m5NaxCostProfileForFingerprint(4, 64, .none));
     try testing.expectEqual(MtpCostProfile.generic, m5NaxCostProfileForFingerprint(3, 32, .uniform_quantized_embedding));
-
 
     var sidecar = try mk.qlinear(IN, OUT, 8, 32, s);
     defer sidecar.deinit();

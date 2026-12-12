@@ -23,10 +23,6 @@ packages:
   swift-ogg:
     url: https://github.com/element-hq/swift-ogg.git
     majorVersion: 0.0.4
-  SwiftTerm:
-    url: https://github.com/migueldeicaza/SwiftTerm.git
-    minVersion: 1.14.0
-    maxVersion: 2.0.0
   SwaTex:
     url: https://github.com/PhraseHQ/SwaTex
     minVersion: 0.5.0
@@ -54,8 +50,6 @@ targets:
         product: OrderedCollections
       - package: swift-ogg
         product: SwiftOGG
-      - package: SwiftTerm
-        product: SwiftTerm
       - package: SwaTex
         product: SwaTexRender
     settings:

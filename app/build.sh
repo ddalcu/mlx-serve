@@ -91,9 +91,8 @@ if [ -z "${DEVELOPER_DIR:-}" ] && ! xcodebuild -version >/dev/null 2>&1; then
     echo "→ Using Xcode at $XCODE_APP (xcode-select points at the Command Line Tools)"
 fi
 
-# Xcode 26+ ships the Metal compiler as a separate component. SwiftTerm's shader
-# needs it before build-mlx.sh's own check runs, and SwiftPM reports only a
-# missing Shaders.dia, so fetch it here like the submodules above.
+# Xcode 26+ ships the Metal compiler as a separate component; MLX's metallib
+# needs it, so fetch it here like the submodules above.
 if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
     echo "→ Metal Toolchain missing — downloading (xcodebuild -downloadComponent MetalToolchain)..."
     xcodebuild -downloadComponent MetalToolchain

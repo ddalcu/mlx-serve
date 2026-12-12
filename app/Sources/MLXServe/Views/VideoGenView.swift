@@ -2459,15 +2459,12 @@ struct VideoGenView: View {
                     completedPreview(path: path)
                 case .cancelled:
                     ContentUnavailableView("Cancelled", systemImage: "stop.circle", description: Text("Generation was cancelled.").font(.app(.body)))
-                case .failed(let msg):
-                    ContentUnavailableView {
-                        Label("Failed", systemImage: "exclamationmark.triangle").font(.app(.body))
-                    } description: {
-                        Text(msg)
-                    } actions: {
-                        Button { showLogWindow() } label: { Text("Show log")
-                            .font(.app(.body)) }
-                    }
+                case .failed(let notice):
+                    MediaFailureView(
+                        notice: notice,
+                        onUnloadAndRetry: { service.unloadOtherModelsAndRetry(server: server) },
+                        onShowLog: showLogWindow
+                    )
                 }
             }
         }

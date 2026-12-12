@@ -702,6 +702,7 @@ test "mtpRoundBoundary: truncates at thinking phase change and does not score th
     var xfm: Transformer = undefined;
     xfm.mtp_group_calibration = .{};
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.warm = false;
     gen.sampling = .{ .temperature = 0.9, .thinking_temperature = 0.9, .think_bound = &tb };

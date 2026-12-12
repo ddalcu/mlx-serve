@@ -263,8 +263,8 @@ test "deepseek_v41 ablation: two tap records in one directory take distinct name
     var path_buf: [512]u8 = undefined;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = path_buf[0..try td.dir.realPath(io, &path_buf)];
-    try ablation.writeTapRecord(testing.allocator, dir, "first", 0, &.{ 7, 8 }, 1, &.{.{ 0, 1 }});
-    try ablation.writeTapRecord(testing.allocator, dir, "second", 9, &.{10}, 1, &.{.{ 0, 1 }});
+    try ablation.writeTapRecord(testing.allocator, dir, "first", 0, &.{ 7, 8 }, 1, &.{.{ 0, 1 }}, .prompt);
+    try ablation.writeTapRecord(testing.allocator, dir, "second", 9, &.{10}, 1, &.{.{ 0, 1 }}, .prompt);
     const sides = try tapNames(testing.allocator, dir, io, ".json");
     defer freeNames(testing.allocator, sides);
     try testing.expectEqual(@as(usize, 2), sides.len);
@@ -293,7 +293,7 @@ test "deepseek_v41 ablation: a torn sidecar temporary is ignored, and the record
     const dir = path_buf[0..try td.dir.realPath(io, &path_buf)];
     // A crash's half-written sidecar: a name no glob matches, and JSON no reader can parse.
     try td.dir.writeFile(io, .{ .sub_path = "tap-1-2-3.json.tmp", .data = "{\"file\":\"tap-1-2-3.npy\",\"pos" });
-    try ablation.writeTapRecord(testing.allocator, dir, "whole", 0, &.{5}, 1, &.{.{ 0, 1 }});
+    try ablation.writeTapRecord(testing.allocator, dir, "whole", 0, &.{5}, 1, &.{.{ 0, 1 }}, .prompt);
     const sides = try tapNames(testing.allocator, dir, io, ".json");
     defer freeNames(testing.allocator, sides);
     try testing.expectEqual(@as(usize, 1), sides.len);
@@ -318,7 +318,7 @@ test "deepseek_v41 ablation: two writers in one tap directory take distinct name
         tag: []const u8,
         failed: ?anyerror = null,
         fn run(w: *@This()) void {
-            for (0..8) |i| ablation.writeTapRecord(testing.allocator, w.dir, w.tag, i * 4, &.{ 10, 11, 12 }, 2, &.{.{ 0, 2 }}) catch |e| {
+            for (0..8) |i| ablation.writeTapRecord(testing.allocator, w.dir, w.tag, i * 4, &.{ 10, 11, 12 }, 2, &.{.{ 0, 2 }}, .prompt) catch |e| {
                 w.failed = e;
                 return;
             };
@@ -368,7 +368,7 @@ test "deepseek_v41 ablation: a partial tap dump writes the sites it recorded and
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var sc = Scope.init(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
-    var tap = try ablation.StreamTap.init(testing.allocator, 3, 2); // sites 0..3, one more than layers
+    var tap = try ablation.StreamTap.init(testing.allocator, 3, 2, null); // sites 0..3, one more than layers
     defer tap.deinit();
     tap.on = true;
     const row = [_]f32{ 1, 2, 3, 4 }; // [rows, hc, dim]
@@ -382,7 +382,7 @@ test "deepseek_v41 ablation: a partial tap dump writes the sites it recorded and
     // The middle layers only, as a pair's worker records them: the dump holds those sites and names the run.
     try tap.record(sc.s, 1, &.{span});
     try tap.record(sc.s, 2, &.{span});
-    try testing.expect(try ablation.dumpTap(testing.allocator, &tap, dir, 0, &.{ 7, 8 }, sc.s));
+    try testing.expect(try ablation.dumpTap(testing.allocator, &tap, dir, 0, &.{ 7, 8 }, sc.s, .prompt));
     const npy = try tapNames(testing.allocator, dir, io, ".npy");
     defer freeNames(testing.allocator, npy);
     try testing.expectEqual(@as(usize, 1), npy.len);
@@ -399,7 +399,7 @@ test "deepseek_v41 ablation: a partial tap dump writes the sites it recorded and
     // The outer layers only, as a pair's leader records them: two runs, named in order.
     try tap.record(sc.s, 0, &.{span});
     try tap.record(sc.s, 3, &.{span});
-    try testing.expect(try ablation.dumpTap(testing.allocator, &tap, dir, 2, &.{9}, sc.s));
+    try testing.expect(try ablation.dumpTap(testing.allocator, &tap, dir, 2, &.{9}, sc.s, .prompt));
     const outer = try tapNames(testing.allocator, dir, io, ".json");
     defer freeNames(testing.allocator, outer);
     try testing.expectEqual(@as(usize, 2), outer.len);
@@ -468,7 +468,7 @@ test "deepseek_v41 ablation: the stream tap keeps the hc mean of a pass's last r
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var sc = Scope.init(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
-    var tap = try ablation.StreamTap.init(testing.allocator, 1, 3);
+    var tap = try ablation.StreamTap.init(testing.allocator, 1, 3, null);
     defer tap.deinit();
     // A pass of two spans, [2, hc = 2, dim = 2] and [1, 2, 2]: its last three rows, each row's copies averaged.
     const a = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -610,7 +610,7 @@ const Tapped = struct {
         errdefer self.tmp.cleanup();
         self.len = try self.tmp.dir.realPath(io, &self.path);
         const dir = self.path[0..self.len];
-        self.tap = try ablation.StreamTap.init(testing.allocator, self.model.mdl.n_layers, keep);
+        self.tap = try ablation.StreamTap.init(testing.allocator, self.model.mdl.n_layers, keep, null);
         self.model.tap_dir = dir;
         self.model.mdl.stream_tap = &self.tap;
     }
@@ -889,4 +889,183 @@ test "deepseek_v41 ablation forward: a DSpark draft of an ablated state leaves i
     try dsv41.dsparkDraftBatched(mdl, testing.allocator, sts[0..1], gens[0..1], t1s[0..1], false, &own);
     defer own[0].deinit(testing.allocator);
     try expectProbe(mdl, own[0], true);
+}
+
+test "deepseek_v41 ablation: parseTapMode, parseTapLayers, and parseProbePath handle env.zig diag values" {
+    try testing.expectEqual(ablation.TapMode.prompt, try ablation.parseTapMode(null));
+    try testing.expectEqual(ablation.TapMode.prompt, try ablation.parseTapMode("prompt"));
+    try testing.expectEqual(ablation.TapMode.decode, try ablation.parseTapMode("decode"));
+    try testing.expectEqual(ablation.TapMode.all, try ablation.parseTapMode("all"));
+    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode("bogus"));
+    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode(""));
+    try testing.expectError(error.InvalidTapMode, ablation.parseTapMode("1"));
+
+    try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, null));
+    try testing.expectEqual(@as(?[]usize, null), try ablation.parseTapLayers(testing.allocator, "all"));
+
+    const zero_only = (try ablation.parseTapLayers(testing.allocator, "0")).?;
+    defer testing.allocator.free(zero_only);
+    try testing.expectEqualSlices(usize, &.{0}, zero_only);
+
+    const layers = (try ablation.parseTapLayers(testing.allocator, "30:32:34:39:40")).?;
+    defer testing.allocator.free(layers);
+    try testing.expectEqualSlices(usize, &.{ 30, 32, 34, 39, 40 }, layers);
+
+    try testing.expectError(error.InvalidTapLayers, ablation.parseTapLayers(testing.allocator, "abc"));
+    try testing.expectError(error.InvalidTapLayers, ablation.parseTapLayers(testing.allocator, "30,32"));
+    try testing.expectError(error.InvalidTapLayers, ablation.parseTapLayers(testing.allocator, "30::32"));
+    try testing.expectEqualStrings("/tmp/p.json", ablation.parseProbePath("/tmp/p.json").?);
+    try testing.expectEqual(@as(?[]const u8, null), ablation.parseProbePath(null));
+    try testing.expectEqual(@as(?[]const u8, null), ablation.parseProbePath("0"));
+    try testing.expectEqual(@as(?[]const u8, null), ablation.parseProbePath("1"));
+}
+
+test "deepseek_v41 ablation forward: decode-mode StreamTap with layer subset writes phase=decode sidecar and filtered .npy" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.v41Files(arena.allocator(), 7), "");
+    defer t.close();
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const model: *v41.Model = @ptrCast(@alignCast(t.m));
+    const subset = [_]usize{ 1, 3, 5 };
+    var tap = try ablation.StreamTap.init(testing.allocator, model.mdl.n_layers, 1, &subset);
+    defer tap.deinit();
+    model.mdl.stream_tap = &tap;
+    model.tap_dir = dir;
+    model.tap_mode = .decode;
+    defer {
+        model.mdl.stream_tap = null;
+        model.tap_dir = null;
+        model.tap_mode = .prompt;
+    }
+
+    // Prefill in decode-only mode must NOT dump a record.
+    testing.allocator.free(try forwardUnder(t, .prefill, &.{1}, &short_prompt, &.{0}, null));
+    const pre_sides = try tapNames(testing.allocator, dir, io, ".json");
+    defer freeNames(testing.allocator, pre_sides);
+    try testing.expectEqual(@as(usize, 0), pre_sides.len);
+
+    // Decode step (uses extendResumableGpu) MUST dump a 1-row, 3-site .npy with phase="decode".
+    testing.allocator.free(try forwardUnder(t, .decode, &.{1}, &.{44}, &.{short_prompt.len}, null));
+    const dec_sides = try tapNames(testing.allocator, dir, io, ".json");
+    defer freeNames(testing.allocator, dec_sides);
+    try testing.expectEqual(@as(usize, 1), dec_sides.len);
+
+    const side = try tmp.dir.readFileAlloc(io, dec_sides[0], testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(side);
+    try testing.expect(std.mem.indexOf(u8, side, "\"phase\":\"decode\"") != null);
+    try testing.expect(std.mem.indexOf(u8, side, "\"rows\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, side, "\"site_ranges\":[[1,2],[3,4],[5,6]]") != null);
+    try testing.expect(std.mem.indexOf(u8, side, "\"tail_ids\":[44]") != null);
+
+    const at = std.mem.indexOf(u8, side, "\"file\":\"") orelse return error.NoTapRecord;
+    const rest = side[at + "\"file\":\"".len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return error.NoTapRecord;
+    const npy_bytes = try tmp.dir.readFileAlloc(io, rest[0..end], testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(npy_bytes);
+    const hdr_len = 10 + @as(usize, std.mem.readInt(u16, npy_bytes[8..10], .little));
+    try testing.expectEqual(subset.len * 1 * model.cfg.hidden_size * 4, npy_bytes.len - hdr_len);
+}
+
+test "deepseek_v41 ablation forward: armed LinearProbe scores decode steps and composes with tap dump_mask" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const t = try Twin.open(files, "");
+    defer t.close();
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const model: *v41.Model = @ptrCast(@alignCast(t.m));
+    const dim = model.cfg.hidden_size;
+    const n_sites = model.mdl.n_layers + 1;
+    const w = try testing.allocator.alloc(f32, dim);
+    defer testing.allocator.free(w);
+    @memset(w, 0.0);
+    w[0] = 0.5;
+    w[1] = -0.25;
+    var probe_val: ablation.probe.LinearProbe = .{
+        .gpa = testing.allocator,
+        .hidden_size = dim,
+        .layers = try testing.allocator.dupe(usize, &.{n_sites - 1}),
+        .weights = try testing.allocator.dupe(f32, w),
+        .bias = 1.0,
+        .threshold = 0.5,
+        .flag_above = false,
+    };
+    const combined = [_]usize{ 1, n_sites - 1 };
+    var tap = try ablation.StreamTap.init(testing.allocator, model.mdl.n_layers, 1, &combined);
+    defer tap.deinit();
+    const dm = try testing.allocator.alloc(bool, n_sites);
+    @memset(dm, false);
+    dm[1] = true;
+    tap.dump_mask = dm;
+
+    model.probe = probe_val;
+    model.mdl.stream_tap = &tap;
+    model.tap_dir = dir;
+    model.tap_mode = .decode;
+    defer {
+        model.mdl.stream_tap = null;
+        model.tap_dir = null;
+        model.tap_mode = .prompt;
+        if (model.probe) |*p| {
+            p.deinit();
+            model.probe = null;
+        }
+    }
+
+    testing.allocator.free(try forwardUnder(t, .prefill, &.{1}, &short_prompt, &.{0}, null));
+    const pre_sides = try tapNames(testing.allocator, dir, io, ".json");
+    defer freeNames(testing.allocator, pre_sides);
+    try testing.expectEqual(@as(usize, 0), pre_sides.len);
+
+    testing.allocator.free(try forwardUnder(t, .decode, &.{1}, &.{44}, &.{short_prompt.len}, null));
+
+    // File dump must contain only layer 1 (per dump_mask), while run() cleared the tap afterward.
+    const sides = try tapNames(testing.allocator, dir, io, ".json");
+    defer freeNames(testing.allocator, sides);
+    try testing.expectEqual(@as(usize, 1), sides.len);
+    const side = try tmp.dir.readFileAlloc(io, sides[0], testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(side);
+    try testing.expect(std.mem.indexOf(u8, side, "\"site_ranges\":[[1,2]]") != null);
+    try testing.expectEqual(@as(usize, 0), tap.sites[n_sites - 1].items.len);
+
+    // Capture a live decode step on the same tap and verify scoreTapProbe matches the live residual.
+    probe_val = model.probe.?;
+    model.probe = null;
+    defer probe_val.deinit();
+    model.tap_dir = null;
+    model.tap_mode = .prompt;
+    tap.on = true;
+    const dec_logits = forwardUnder(t, .decode, &.{1}, &.{45}, &.{short_prompt.len + 1}, null);
+    tap.on = false;
+    testing.allocator.free(try dec_logits);
+    try testing.expectEqual(@as(usize, 1), tap.sites[1].items.len);
+    try testing.expectEqual(@as(usize, 1), tap.sites[n_sites - 1].items.len);
+
+    const r_last = try dsv41.hostF32(tap.sites[n_sites - 1].items[0]);
+    defer testing.allocator.free(r_last);
+    const want_logit_f64: f64 = 1.0 + 0.5 * @as(f64, r_last[0]) - 0.25 * @as(f64, r_last[1]);
+    const want_prob: f32 = @floatCast(1.0 / (1.0 + @exp(-want_logit_f64)));
+    const sc = try v41.scoreTapProbe(&probe_val, &tap);
+    try testing.expectApproxEqAbs(@as(f32, @floatCast(want_logit_f64)), sc.logit, 1e-5);
+    try testing.expectApproxEqAbs(want_prob, sc.prob, 1e-5);
+    try testing.expectEqual(want_prob < 0.5, sc.flagged);
+
+    // Without captured decode residuals, scoreTapProbe must fail with MissingLayerResidual.
+    tap.clear();
+    try testing.expectError(error.MissingLayerResidual, v41.scoreTapProbe(&probe_val, &tap));
 }

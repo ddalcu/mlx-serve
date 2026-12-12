@@ -14,6 +14,9 @@
 //! launch 1,536), 1.731x at 4,097 and 1.525x at 2,048. A call is taken only where MLX runs its regular kernel on the NAX
 //! path; elsewhere (fewer rows: decode's GEMV and the CED decoder's 128 rows on MLX's split K; no NAX; other shapes or
 //! types) the chain. 21 calls a 16K card, every word the chain's; cold prefill +0.65%, new text +0.21%.
+//!
+//! A whole tile of bf16 x by f16 gate_w skips the fragment loads: each 32-deep K step is one matrix-unit call reading
+//! both operands from memory in those types (`header`). Every product is exact in f32 either way, in the same K order.
 
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
@@ -90,22 +93,36 @@ fn sentinel(comptime s: []const u8) [:0]const u8 {
 /// pg2's arrangement: MLX's steel NAX headers (the kit's), the loop, then MLX's kernel attribute on the generated
 /// definition (`[[kernel]]` becomes `[[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]]`); the body's last line
 /// undefines the macro, so the explicit instantiation MLX appends keeps its plain `[[kernel]]`.
-pub const header: [:0]const u8 = sentinel(inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ kernelSource("plugins/deepseek_v41/kernels/gate_gemm_loop.metal") ++ "\n#define kernel kernel, max_total_threads_per_threadgroup(WM * WN * 32)\n");
+const frag_header: [:0]const u8 = sentinel(inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ kernelSource("plugins/deepseek_v41/kernels/gate_gemm_loop.metal") ++ "\n#define kernel kernel, max_total_threads_per_threadgroup(WM * WN * 32)\n");
+/// The shipped launch: a whole tile of bf16 x by f16 gate_w goes to the matrix unit from memory in those types
+/// (gate_gemm_loop.metal `DSV41_ROUTER_MEM16`); other types and ragged tiles load fragments as `frag_header` does.
+pub const header: [:0]const u8 = sentinel("#define DSV41_ROUTER_MEM16 1\n" ++ frag_header);
+const planted_header: [:0]const u8 = sentinel("#define DSV41_ROUTER_MEM16 2\n" ++ frag_header);
 pub const body: [:0]const u8 = sentinel(kernelSource("plugins/deepseek_v41/kernels/gate_gemm_nt.metal") ++ "\n#undef kernel\n");
 
-var kern: ?mlx.mlx_fast_metal_kernel = null;
+/// `router`'s launch over a header: `.frag` (a test's) loads every operand as a fragment, the words the memory-fed
+/// calls must give; `.planted` (a test's control) hands back the memory-fed calls' destination halves swapped.
+pub const Arm = enum { shipped, frag, planted };
+var kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 
-fn kernel() !mlx.mlx_fast_metal_kernel {
-    if (kern) |k| return k;
+fn kernel(arm: Arm) !mlx.mlx_fast_metal_kernel {
+    const slot = &kernels[@backingInt(arm)];
+    if (slot.*) |k| return k;
     const ins = [_][*:0]const u8{ "a", "b" };
     const outs = [_][*:0]const u8{"y"};
     const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("dsv41_gate_gemm", iv, ov, body.ptr, header.ptr, true, false);
+    // MLX caches a custom kernel's library by name: each header needs its own.
+    const name: [*:0]const u8, const hdr: [:0]const u8 = switch (arm) {
+        .shipped => .{ "dsv41_gate_gemm", header },
+        .frag => .{ "dsv41_gate_gemm_frag", frag_header },
+        .planted => .{ "dsv41_gate_gemm_planted", planted_header },
+    };
+    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, body.ptr, hdr.ptr, true, false);
     if (k.ctx == null) return error.GateGemmKernel;
-    kern = k;
+    slot.* = k;
     return k;
 }
 
@@ -123,10 +140,10 @@ fn shapeOf(a: A, b: A) ?[3]u32 {
     return .{ @intCast(as_[0]), @intCast(bs[0]), @intCast(as_[1]) };
 }
 
-/// The launch at tile `t`: y f32 [M, N] = a [M, K] b [N, K]^T, the MMA in `mma`, the accumulators rounded to `out_r` and
-/// widened, MLX's grid (tiles_n << swz by ceil(tiles_m >> swz) threadgroups) in MLX's threadgroup shape (32, WN, WM);
-/// lazy, the caller owns y.
-fn launch(s: mlx.mlx_stream, a: A, b: A, mma: mlx.mlx_dtype, out_r: mlx.mlx_dtype, t: Tile, mnk: [3]u32) !A {
+/// The launch of `kern` at tile `t`: y f32 [M, N] = a [M, K] b [N, K]^T, the MMA in `mma`, the accumulators rounded to
+/// `out_r` and widened, MLX's grid (tiles_n << swz by ceil(tiles_m >> swz) threadgroups) in MLX's threadgroup shape
+/// (32, WN, WM); lazy, the caller owns y.
+fn launch(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, a: A, b: A, mma: mlx.mlx_dtype, out_r: mlx.mlx_dtype, t: Tile, mnk: [3]u32) !A {
     const m, const n, const kd = mnk;
     const swz: u32 = @as(u32, 1) << @intCast(t.swz);
     const tiles_m = (m + t.bm - 1) / t.bm;
@@ -151,7 +168,7 @@ fn launch(s: mlx.mlx_stream, a: A, b: A, mma: mlx.mlx_dtype, out_r: mlx.mlx_dtyp
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try kernel(), iv, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
     var y = mlx.mlx_array_new();
     mlx.check(mlx.mlx_vector_array_get(&y, ov, 0)) catch |e| {
         _ = mlx.mlx_array_free(y);
@@ -164,10 +181,15 @@ fn launch(s: mlx.mlx_stream, a: A, b: A, mma: mlx.mlx_dtype, out_r: mlx.mlx_dtyp
 /// f16 on the pack) as the launch (lazy, the caller owns them); null where it declines (no NAX, fewer rows than MLX's
 /// regular kernel takes, other shapes or types: the chain).
 pub fn router(s: mlx.mlx_stream, x: A, w: A, nax: bool) !?A {
+    return routerArm(s, x, w, nax, .shipped);
+}
+
+/// `router` on `arm`'s kernel.
+pub fn routerArm(s: mlx.mlx_stream, x: A, w: A, nax: bool, arm: Arm) !?A {
     if (!nax or !mlx.streamIsGpu(s)) return null;
     const mnk = shapeOf(x, w) orelse return null;
     if (!mlxRegular(mnk[0], mnk[1], mnk[2])) return null;
-    return try launch(s, x, w, .float32, .float32, tile, mnk);
+    return try launch(s, try kernel(arm), x, w, .float32, .float32, tile, mnk);
 }
 
 test "gate_gemm tiles: MLX's own and the pick are exact by construction; SN must be N pairs, BK whole steps" {

@@ -9,6 +9,9 @@ const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const modules = @import("../modules/call.zig");
 const intree = @import("../plugin/intree.zig");
+const plugin_driver = @import("../plugin/driver.zig");
+const plugin_config = @import("../plugin/config.zig");
+const abi = @import("../../../abi/plugin.zig");
 const checkpoint = @import("../ssm/checkpoint.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Transformer = @import("../transformer.zig").Transformer;
@@ -18,33 +21,67 @@ const slotUncachedTail = @import("../prefill_interleave.zig").slotUncachedTail;
 
 /// The most uncached tokens a slot brings to a group: one prefill chunk.
 pub const GROUP_MAX_TAIL: usize = 2048;
+/// The most uncached tokens one joint forward carries across all rows: keeps activation
+/// memory bounded at one prefill chunk while allowing up to `MAX_BATCH_ROWS` suffix rows.
+pub const GROUP_MAX_TOKENS: usize = 8192;
 /// The fewest rows that forward as one: a pair prefills one by one, so its first row decodes (and warms its MTP head)
 /// while the second prefills, which is worth more than one shared forward.
 pub const GROUP_MIN_ROWS: usize = 3;
 
-pub const Fact = struct { model: usize, eligible: bool };
+pub const Fact = struct { model: usize, eligible: bool, tail: usize = 0 };
 
-/// What the grouping reads off a slot: a text-only qwen4_exp prompt whose spec wiring forwards nothing of its own.
+/// What the grouping reads off a slot: a text-only prompt of a trunk that forwards several slots as
+/// one (an in-tree qwen4_exp, or a plugin declaring `Caps.batches_prefill`), whose spec wiring forwards
+/// nothing of its own.
 pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
     const xfm = slot.model.transformer orelse return .{ .model = 0, .eligible = false };
-    const eligible = !no_batched_decode and intree.inner(xfm) != null and !slot.warm and
+    const tail = slotUncachedTail(slot);
+    const eligible = !no_batched_decode and (intree.inner(xfm) != null or pluginBatchesPrefill(xfm)) and !slot.warm and
         slot.vision_embeddings == null and slot.mrope_pos == null and slot.media.len == 0 and
         !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and
-        !(slot.enable_drafter and slot.drafter != null) and slotUncachedTail(slot) <= GROUP_MAX_TAIL;
-    return .{ .model = @intFromPtr(slot.model), .eligible = eligible };
+        !(slot.enable_drafter and slot.drafter != null) and tail <= GROUP_MAX_TAIL;
+    return .{ .model = @intFromPtr(slot.model), .eligible = eligible, .tail = tail };
 }
 
-/// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS`), then
-/// the rest, each in its own order. Returns the group's size: a lone eligible slot opens a group later arrivals join.
+/// Whether `xfm` serves several slots' prompt spans as one forward: a plugin that declares it
+/// (`Caps.batches_prefill`) and provides the call (`ModelTable.forward_group`).
+fn pluginBatchesPrefill(xfm: *Transformer) bool {
+    const pb = xfm.config.plugin orelse return false;
+    if (!pb.parsed.caps.batches_prefill) return false;
+    // A distributed peer's forwards go through the dist paths, never the group call.
+    if (xfm.plugin) |b| if (b.dist_peer != null) return false;
+    // A folds_prompt_tail plugin forwards the last chunk and final span in one call, which
+    // the joint row spans cannot represent (Row.take would reject the merged span).
+    if (xfm.foldsPromptTail()) return false;
+    return pb.table.forwardGroupOf() != null;
+}
+
+/// Which machinery a joint forward uses for `xfm`: the plugin's `forward_group`, the in-tree
+/// trunk's rows forward, or neither (the group must not have formed). Factored out so the
+/// dispatch itself is unit-testable — an adapted built-in binding (qwen4_exp's shape: plugin
+/// config set, no group hook) must land on trunk, never on the plugin path.
+const GroupKind = enum { plugin, trunk, unsupported };
+
+fn groupKind(xfm: *Transformer) GroupKind {
+    if (pluginBatchesPrefill(xfm)) return .plugin;
+    if (intree.inner(xfm) != null) return .trunk;
+    return .unsupported;
+}
+
+/// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS` and
+/// bounded by `GROUP_MAX_TOKENS`), then the rest, each in its own order. Returns the group's size: a lone eligible
+/// slot opens a group later arrivals join.
 pub fn groupOrder(facts: []const Fact, order: []usize) usize {
     for (order[0..facts.len], 0..) |*o, i| o.* = i;
     const lead = for (facts) |f| {
         if (f.eligible) break f.model;
     } else return 0;
     var n: usize = 0;
-    for (facts, 0..) |f, i| if (f.eligible and f.model == lead and n < MAX_BATCH_ROWS) {
+    var tokens: usize = 0;
+    for (facts, 0..) |f, i| if (f.eligible and f.model == lead and n < MAX_BATCH_ROWS and (n < GROUP_MIN_ROWS or tokens + f.tail <= GROUP_MAX_TOKENS)) {
         order[n] = i;
         n += 1;
+        tokens += f.tail;
     };
     var k = n;
     for (facts, 0..) |_, i| if (std.mem.indexOfScalar(usize, order[0..n], i) == null) {
@@ -157,21 +194,43 @@ pub const Group = struct {
     }
 
     fn joint(g: *Group) !void {
-        const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
+        if (groupKind(g.xfm) == .unsupported) return error.PrefillRowsUnsupported;
         for (g.rows[0..g.n]) |*row| try g.xfm.ssmGroupRelease(row.ctx);
-        const chunk_tokens = try g.forwardSpans(t, .chunk);
-        // The snapshot a chunk loop takes at its end, before the tails move the state on.
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        for (g.rows[0..g.n]) |*row| if (row.cp_pos != null) for (row.ctx.ssm_entries.?) |*e| {
-            if (e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
-            if (e.ssm_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.ssm_state);
+        const chunk_tokens = try g.forwardSpans(.chunk);
+        // Materialize every row's chunk KV + SSM state in one sync before snapshots and tails.
+        if (chunk_tokens > 0) {
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            for (g.rows[0..g.n]) |*row| {
+                for (row.ctx.cache.entries) |*entry| {
+                    if (!entry.initialized) continue;
+                    _ = mlx.mlx_vector_array_append_value(vec, entry.keys);
+                    _ = mlx.mlx_vector_array_append_value(vec, entry.values);
+                }
+                if (row.cp_pos != null) if (row.ctx.ssm_entries) |entries| for (entries) |*e| {
+                    if (e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
+                    if (e.ssm_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.ssm_state);
+                };
+            }
+            try mlx.check(mlx.mlx_eval(vec));
+        }
+        for (g.rows[0..g.n]) |*row| if (row.cp_pos) |pos| if (row.ctx.ssm_entries) |entries| {
+            row.checkpoint = try checkpoint.captureSsmCheckpoint(row.allocator, entries, pos, g.xfm.s);
         };
-        try mlx.check(mlx.mlx_eval(vec));
-        for (g.rows[0..g.n]) |*row| if (row.cp_pos) |pos| {
-            row.checkpoint = try checkpoint.captureSsmCheckpoint(row.allocator, row.ctx.ssm_entries.?, pos, g.xfm.s);
-        };
-        const tail_tokens = try g.forwardSpans(t, .tail);
+        const tail_tokens = try g.forwardSpans(.tail);
+        if (tail_tokens > 0) {
+            // Materialize all rows' final logits and outputs together so unwinding slots do not sync serially.
+            const tvec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(tvec);
+            for (g.rows[0..g.n]) |*row| {
+                if (row.n_spans == 0) continue;
+                const sp = &row.spans[row.n_spans - 1];
+                if (sp.logits.ctx != null) _ = mlx.mlx_vector_array_append_value(tvec, sp.logits);
+                if (sp.last.ctx != null) _ = mlx.mlx_vector_array_append_value(tvec, sp.last);
+                if (sp.all.ctx != null) _ = mlx.mlx_vector_array_append_value(tvec, sp.all);
+            }
+            try mlx.check(mlx.mlx_eval(tvec));
+        }
         const Once = struct {
             var logged = false;
         };
@@ -181,7 +240,7 @@ pub const Group = struct {
     }
 
     /// One joint forward over every row's chunk (or tail) span; returns the tokens it forwarded.
-    fn forwardSpans(g: *Group, t: anytype, which: enum { chunk, tail }) !usize {
+    fn forwardSpans(g: *Group, which: enum { chunk, tail }) !usize {
         var tokens: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
         var ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
         var spans: [MAX_BATCH_ROWS]*Span = undefined;
@@ -208,7 +267,14 @@ pub const Group = struct {
         }
         if (m == 0) return 0;
         var out: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-        try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
+        switch (groupKind(g.xfm)) {
+            .plugin => try plugin_driver.forwardPrefillGroup(g.xfm, ctxs[0..m], tokens[0..m], out[0..m]),
+            .trunk => {
+                const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
+                try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
+            },
+            .unsupported => return error.PrefillRowsUnsupported,
+        }
         for (spans[0..m], out[0..m]) |span, logits| span.logits = logits;
         return total;
     }
@@ -221,6 +287,82 @@ pub const Group = struct {
 // ── tests ──
 
 const testing = std.testing;
+
+test "pluginBatchesPrefill: cap and hook together, neither alone (the qwen4_exp routing regression)" {
+    const dummy = struct {
+        fn group(_: *anyopaque, _: [*]const abi.Forward, _: [*]abi.ForwardOut, _: u32) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(.unsupported, "unused");
+        }
+    };
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+    var with_group: abi.ModelTable = undefined;
+    with_group.size = @sizeOf(abi.ModelTable);
+    with_group.name = abi.Str.of("toy");
+    with_group.forward_group = &dummy.group;
+    var without_group: abi.ModelTable = undefined;
+    without_group.size = @sizeOf(abi.ModelTable);
+    without_group.name = abi.Str.of("toy");
+    without_group.forward_group = null;
+    var binding: plugin_config.Binding = .{ .table = &with_group, .parsed = .{} };
+    xfm.config = .{ .plugin = &binding };
+    // Hook without the cap: no.
+    try testing.expect(!pluginBatchesPrefill(&xfm));
+    binding.parsed.caps.batches_prefill = true;
+    try testing.expect(pluginBatchesPrefill(&xfm));
+    // Cap without the hook (an adapted built-in table, qwen4_exp's shape): no — its rows must
+    // take the in-tree trunk path in forwardSpans, never forwardPrefillGroup.
+    binding.table = &without_group;
+    try testing.expect(!pluginBatchesPrefill(&xfm));
+    binding.table = &with_group;
+    // folds_prompt_tail never groups when the device can fold (servedCaps needs the bound
+    // plugin set; foldsPromptTail also gates on NAX verify availability, so pin the wiring
+    // conditionally rather than assuming this host folds).
+    var bound2: plugin_driver.Bound = undefined;
+    bound2.table = &with_group;
+    bound2.dist_peer = null;
+    xfm.plugin = &bound2;
+    try testing.expectEqual(!xfm.foldsPromptTail(), pluginBatchesPrefill(&xfm));
+    binding.parsed.caps.folds_prompt_tail = true;
+    try testing.expectEqual(!xfm.foldsPromptTail(), pluginBatchesPrefill(&xfm));
+    binding.parsed.caps.folds_prompt_tail = false;
+    binding.parsed.caps.batches_prefill = false;
+    try testing.expect(!pluginBatchesPrefill(&xfm));
+}
+
+test "groupKind: an adapted binding without the hook is never dispatched to the plugin path" {
+    const dummy = struct {
+        fn group(_: *anyopaque, _: [*]const abi.Forward, _: [*]abi.ForwardOut, _: u32) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(.unsupported, "unused");
+        }
+    };
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+    var with_group: abi.ModelTable = undefined;
+    with_group.size = @sizeOf(abi.ModelTable);
+    with_group.name = abi.Str.of("toy");
+    with_group.forward_group = &dummy.group;
+    var without_group: abi.ModelTable = undefined;
+    without_group.size = @sizeOf(abi.ModelTable);
+    without_group.name = abi.Str.of("toy");
+    without_group.forward_group = null;
+    var binding: plugin_config.Binding = .{ .table = &without_group, .parsed = .{} };
+    xfm.config = .{ .plugin = &binding };
+    // qwen4_exp's shape on a transformer with no in-tree trunk wired in this fixture:
+    // dispatch must not choose the plugin path (and with no trunk it is unsupported, loudly).
+    try testing.expectEqual(GroupKind.unsupported, groupKind(&xfm));
+    try testing.expect(!pluginBatchesPrefill(&xfm));
+    binding.table = &with_group;
+    binding.parsed.caps.batches_prefill = true;
+    try testing.expectEqual(GroupKind.plugin, groupKind(&xfm));
+    // A distributed peer never groups, hook and cap notwithstanding.
+    var bound: plugin_driver.Bound = undefined;
+    bound.table = &with_group;
+    bound.dist_peer = @ptrFromInt(16);
+    xfm.plugin = &bound;
+    try testing.expectEqual(GroupKind.unsupported, groupKind(&xfm));
+    try testing.expect(!pluginBatchesPrefill(&xfm));
+}
 
 test "groupOrder: the first eligible slot's model leads, others keep their order, a lone eligible slot leads alone" {
     var order: [6]usize = undefined;
@@ -249,6 +391,14 @@ test "groupOrder: the first eligible slot's model leads, others keep their order
     many[0].eligible = false;
     try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&many, &wide));
     try testing.expectEqual(@as(usize, 0), wide[MAX_BATCH_ROWS]);
+
+    // Total token budget bounds long-tail groups while letting up to MAX_BATCH_ROWS short suffixes join.
+    var long_tails: [8]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TAIL });
+    var long_ord: [8]usize = undefined;
+    try testing.expectEqual(@as(usize, GROUP_MAX_TOKENS / GROUP_MAX_TAIL), groupOrder(&long_tails, &long_ord));
+    var short_tails: [MAX_BATCH_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = 64 });
+    var short_ord: [MAX_BATCH_ROWS]usize = undefined;
+    try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&short_tails, &short_ord));
 }
 
 test "Row.take: spans in order, captures filled, a wrong width refused, the ctx released after the last" {

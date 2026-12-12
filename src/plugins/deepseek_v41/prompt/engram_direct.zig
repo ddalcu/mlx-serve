@@ -7,14 +7,15 @@
 //! evicted: en1, w-pio-20261101-1419). The page cache absorbs the rows that repeat across spans (~47%) and the scale
 //! pages shared by neighbouring rows; read past it one pread at a time, the same reads cost a 4 KiB device IO each
 //! (en1's direct arm: 1.17M IOs, 8% slower).
-//! Beside a streamed bank (`Table.readDirect`; a resident pack keeps the page cache, which serves a warm prompt's rows
-//! faster), a prompt grid's table is read whole: every span's ids sorted and made distinct, the distinct rows read past the
-//! cache (F_NOCACHE: the file system blocks that hold them, fstatfs `f_bsize`, APFS 4,096 B, straight into an aligned
-//! buffer) on up to 64 threads, each a contiguous run of the sorted rows that keeps its last scale block for the rows
-//! after it, then each span's rows copied out of them; a decode token's rows read past the cache as before, a pread a
-//! half-row. A repacked table (`engram/engram-manifest.json`: a row's codes then its scales in one 264 B record) is
-//! read a record a row (`readRecord`): one pread through the blocks that hold it (two blocks for the 6.4% of records
-//! that straddle one), in a whole-table read and a decode token's alike. Exact: the same bytes land in the same rows;
+//! Beside a streamed bank (`Table.readDirect`), and for a resident pack's codes while the page cache has no room
+//! (`Table.pastCache`; with room the cache serves a warm prompt's rows faster), a prompt grid's table is read whole:
+//! every span's ids sorted and made distinct, the distinct rows read past the cache (F_NOCACHE: the file system blocks
+//! that hold them, fstatfs `f_bsize`, APFS 4,096 B, straight into an aligned buffer) on `GRID_THREADS` threads, each a
+//! contiguous run of the sorted rows that keeps its last scale block for the rows after it, then each span's rows
+//! copied out of them; a decode token's rows read past the cache as before, a pread a half-row. A repacked table
+//! (`engram/engram-manifest.json`: a row's codes then its scales in one 264 B record) is read a record a row
+//! (`readRecord`): one pread through the blocks that hold it (two blocks for the 6.4% of records that straddle one), in
+//! a whole-table read and a decode token's alike. Exact: the same bytes land in the same rows;
 //! only how they are read changes.
 
 const std = @import("std");
