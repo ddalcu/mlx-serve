@@ -24,6 +24,7 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     config.ane_override = o.aneChoice();
     config.stream_experts_override = o.stream_experts;
     config.drafter_override = o.drafter;
+    config.keep_resident = o.keep_resident orelse false;
     o.drafter = null;
     chat_config.chat_template_kwargs = o.chat_template_kwargs;
     o.chat_template_kwargs = null;
