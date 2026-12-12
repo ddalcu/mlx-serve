@@ -479,7 +479,7 @@ pub fn moeRouterTopK(
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, config, s));
-    const want: usize = (if (mode == .softmax_gate) @as(usize, 3) else 2) + 2 * @intFromBool(fold != null);
+    const want: usize = (if (mode == .softmax_gate) @as(usize, 3) else 2) + @as(usize, 2) * @intFromBool(fold != null);
     if (mlx.mlx_vector_array_size(outputs_vec) != want) return error.MetalKernelBadOutputCount;
 
     var inds = mlx.mlx_array_new();
