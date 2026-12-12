@@ -34,6 +34,8 @@ pub const Opts = struct {
     /// Every routed projection affine at this width over groups of 128 (the expert-pruned packs) instead of the iQ
     /// pack's plan (gate/up 2 or 3 bits, down 3, groups of 64).
     experts_affine: ?u32 = null,
+    /// The tensor MoE row cap rank 0's plan hands a worker (`InitOpts.tp_moe_rows`); null, this GPU's own.
+    tp_moe_rows: ?usize = null,
 };
 
 pub const DraftOpts = struct {
@@ -65,7 +67,7 @@ pub const Fixture = struct {
         errdefer fx.w.deinit();
         for (opts.lo..opts.hi) |li| try fx.putLayer(&cfg, "layers.{d}.", li, opts.experts, opts.experts_fp4, opts.experts_affine);
         if (opts.tp) |t| try fx.sliceShard(t);
-        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp });
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tp_moe_rows = opts.tp_moe_rows });
         errdefer fx.m.deinit();
         if (!opts.fused) fx.m.dec.deinit();
         var p0: usize = 0;
@@ -504,7 +506,7 @@ test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no fur
     const gpa = std.testing.allocator;
     // A bf16 rounding can flip a near-tie route and move one seed's stream by percents, the chain's too: the bar is the
     // median over seeds.
-    for ([_]usize{ 1, decode.max_rows }) |rows| {
+    for ([_]usize{ 1, decode.max_rows, dsv41.region_rows }) |rows| {
         var tp: [5]f64 = undefined;
         var chain: [5]f64 = undefined;
         for (&tp, &chain, 1..) |*e_tp, *e_chain, seed| {
@@ -525,8 +527,9 @@ test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no fur
             o.fused = true;
             const g = try tpStream(gpa, o, in, 2);
             defer gpa.free(g);
-            if (seed == 1) {
-                // The kernels ran: the ranks on the chain alone land elsewhere.
+            if (seed == 1 and rows <= dsv41.tpMoeRowsWanted()) {
+                // The kernels ran where the group's cap takes the rows (all of them with NAX, 8 without): the ranks on
+                // the chain alone land elsewhere.
                 const g_chain = try tpStream(gpa, base, in, 2);
                 defer gpa.free(g_chain);
                 try std.testing.expect(!std.mem.eql(f32, g, g_chain));
