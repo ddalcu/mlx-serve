@@ -274,11 +274,6 @@ pub fn qsaBatchedGatherAttn(
         if (b.ctx == null or (i < masks.len and masks[i].ctx != null)) break false;
     } else true;
     if (n >= 2 and seq_len == 1 and all_blocks and !standin_sdpa) {
-        if (try qsa_decode.attendSharedSlots(allocator, s, q_rope, views, blocks, ratio, attn_scale)) |out| {
-            if (arms_mod.qsa_dec_engaged_bits.take(2)) log.info("[qsa-dec] shared-prefix slots engaged (slots={d} prefix={d})\n", .{ n, mlx.getShape(views[0].prefix_k)[2] });
-            for (out_arms) |*a| a.* = .decode_gather;
-            return out;
-        }
         const chunk_max: usize = if (views[0].has_quant_triple) 4 else if (device.naxAvailable()) sparse_attn.QSA_ATTN_DSLOTS_MAX else 1;
         if (chunk_max > 1) {
             if (n <= chunk_max) {

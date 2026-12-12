@@ -275,91 +275,49 @@ pub fn qsaNaxSplitNSplit(seq_len: c_int) c_int {
 /// Threadgroup bytes for `msv_qsa_nax_split` (PAIR=0: only `xchg[2][8*32]` + minimal 1-elem placeholders).
 pub const qsa_nax_split_tg_bytes: usize = 2 * 8 * 32 * 4 + 4 + 2 + 2 * 4;
 
-fn getQsaNaxSplitKernel() !mlx.mlx_fast_metal_kernel {
-    if (qsa_nax_split_kernel_cached) |kk| return kk;
-    const input_names = [_][*:0]const u8{ "q", "k", "v", "scl", "blocks" };
+fn getQsaNaxSplitKernel(two_seg: bool) !mlx.mlx_fast_metal_kernel {
+    const cached = if (two_seg) &qsa_nax_split_2seg_kernel_cached else &qsa_nax_split_kernel_cached;
+    if (cached.*) |kk| return kk;
+    const input_names: []const [*:0]const u8 = if (two_seg) &.{ "q", "pk", "pv", "k", "v", "scl", "blocks" } else &.{ "q", "k", "v", "scl", "blocks" };
     const output_names = [_][*:0]const u8{ "pacc", "pml" };
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    const in_vec = mlx.mlx_vector_string_new_data(input_names.ptr, input_names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "msv_qsa_nax_split",
+        if (two_seg) "msv_qsa_nax_split_2seg" else "msv_qsa_nax_split",
         in_vec,
         out_vec,
         qsa_gather.QSA_NAX_SOURCE,
-        QSA_NAX_SPLIT_HEADER,
-        false,
+        if (two_seg) QSA_NAX_SPLIT_2SEG_HEADER else QSA_NAX_SPLIT_HEADER,
+        false, // K/V are cache views
         false,
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    qsa_nax_split_kernel_cached = kernel;
+    cached.* = kernel;
     return kernel;
 }
 
-fn getQsaNaxSplitTwoSegKernel() !mlx.mlx_fast_metal_kernel {
-    if (qsa_nax_split_2seg_kernel_cached) |kk| return kk;
-    const input_names = [_][*:0]const u8{ "q", "pk", "pv", "k", "v", "scl", "blocks" };
+fn getQsaAttnDKernel(two_seg: bool) !mlx.mlx_fast_metal_kernel {
+    const cached = if (two_seg) &qsa_attn_d_2seg_kernel_cached else &qsa_attn_d_kernel_cached;
+    if (cached.*) |kk| return kk;
+    const input_names: []const [*:0]const u8 = if (two_seg) &.{ "q", "scl", "blocks", "kq", "vq", "pk", "pv" } else &.{ "q", "scl", "blocks", "kq", "vq" };
     const output_names = [_][*:0]const u8{ "pacc", "pml" };
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    const in_vec = mlx.mlx_vector_string_new_data(input_names.ptr, input_names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "msv_qsa_nax_split_2seg",
+        if (two_seg) "msv_attn_qsa256_dsplit_2seg" else "msv_attn_qsa256_dsplit",
         in_vec,
         out_vec,
-        qsa_gather.QSA_NAX_SOURCE,
-        QSA_NAX_SPLIT_2SEG_HEADER,
-        false,
+        if (two_seg) QSA_ATTN_D_2SEG_SOURCE else QSA_ATTN_D_SOURCE,
+        if (two_seg) qsa_gather.ATTN_QSA256_2SEG_HEADER else ATTN_QSA256_KERNEL_HEADER,
+        false, // K/V are cache views
         false,
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    qsa_nax_split_2seg_kernel_cached = kernel;
-    return kernel;
-}
-
-fn getQsaAttnDKernel() !mlx.mlx_fast_metal_kernel {
-    if (qsa_attn_d_kernel_cached) |kk| return kk;
-    const input_names = [_][*:0]const u8{ "q", "scl", "blocks", "kq", "vq" };
-    const output_names = [_][*:0]const u8{ "pacc", "pml" };
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(
-        "msv_attn_qsa256_dsplit",
-        in_vec,
-        out_vec,
-        QSA_ATTN_D_SOURCE,
-        ATTN_QSA256_KERNEL_HEADER,
-        false, // K/V are cache views (see msv_attn_qsa256)
-        false,
-    );
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    qsa_attn_d_kernel_cached = kernel;
-    return kernel;
-}
-
-fn getQsaAttnDTwoSegKernel() !mlx.mlx_fast_metal_kernel {
-    if (qsa_attn_d_2seg_kernel_cached) |kk| return kk;
-    const input_names = [_][*:0]const u8{ "q", "scl", "blocks", "kq", "vq", "pk", "pv" };
-    const output_names = [_][*:0]const u8{ "pacc", "pml" };
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(
-        "msv_attn_qsa256_dsplit_2seg",
-        in_vec,
-        out_vec,
-        QSA_ATTN_D_2SEG_SOURCE,
-        qsa_gather.ATTN_QSA256_2SEG_HEADER,
-        false,
-        false,
-    );
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    qsa_attn_d_2seg_kernel_cached = kernel;
+    cached.* = kernel;
     return kernel;
 }
 
@@ -647,7 +605,7 @@ pub fn qsaSparseAttnFloor(
         qsa_attn_bk_override == null and qsa_gather.qsaNaxReady() and
         qsa_gather.qsaNaxAligned(q_rope, kvin.arrays[0], kvin.arrays[1], blocks[0]) and
         (!two_seg or qsa_gather.qsaNaxAligned(q_rope, kvin.arrays[2], kvin.arrays[3], blocks[0]));
-    const kernel = (if (use_nax_split) (if (two_seg) getQsaNaxSplitTwoSegKernel() else getQsaNaxSplitKernel()) else if (n > 1) (if (dense) getQsaAttnDenseSlotsKernel() else getQsaAttnSlotsKernel()) else if (dense) (if (two_seg) getQsaAttnDTwoSegKernel() else getQsaAttnDKernel()) else getQsaAttnQKernel()) catch return null;
+    const kernel = (if (use_nax_split) getQsaNaxSplitKernel(two_seg) else if (n > 1) (if (dense) getQsaAttnDenseSlotsKernel() else getQsaAttnSlotsKernel()) else if (dense) getQsaAttnDKernel(two_seg) else getQsaAttnQKernel()) catch return null;
     const merge_kernel = getQsaAttnMergeKernel() catch return null;
     const nsg: c_int = if (use_nax_split) 2 else @divTrunc(gqa + 7, 8);
     const nsplit: c_int = if (qsa_attn_nsplit_override != null) qsaAttnNSplit() else if (use_nax_split) qsaNaxSplitNSplit(seq_len) else qsaAttnNSplit();

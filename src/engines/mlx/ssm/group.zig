@@ -526,8 +526,7 @@ fn ssmTombstoneRow(group: *PersistentSsmGroup, r: usize) void {
     if (group.n_live == 0) group.clear();
 }
 
-pub fn ssmGroupDropMember(group: *PersistentSsmGroup, s: mlx.mlx_stream, entries: []SSMCacheEntry) !void {
-    _ = s;
+pub fn ssmGroupDropMember(group: *PersistentSsmGroup, entries: []SSMCacheEntry) !void {
     if (!group.live) return;
     const key = @intFromPtr(entries.ptr);
     var row: ?usize = null;
@@ -639,7 +638,7 @@ pub fn ssmLiveAux(e: *const SSMCacheEntry) mlx.mlx_array {
 }
 
 pub fn ssmGroupDrop(self: *Transformer, entries: []SSMCacheEntry) void {
-    ssmGroupDropMember(&self.ssm_group, self.s, entries) catch {};
+    ssmGroupDropMember(&self.ssm_group, entries) catch {};
 }
 
 /// Called at the entry of EVERY non-group forward (serial decode, prefill, the

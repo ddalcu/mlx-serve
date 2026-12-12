@@ -57,6 +57,7 @@ const sampleTokenLazy = @import("../sampling/lazy.zig").sampleTokenLazy;
 const shouldCheckpointSsmPrefill = @import("prefill_chunk.zig").shouldCheckpointSsmPrefill;
 const ssmCapturePos = @import("prefill_chunk.zig").ssmCapturePos;
 const ssmSnapshotBackoff = @import("prefill_chunk.zig").ssmSnapshotBackoff;
+const SSM_ROWS_ONE_SPAN_MAX = @import("prefill_chunk.zig").SSM_ROWS_ONE_SPAN_MAX;
 const WholePromptPlan = @import("prefill_chunk.zig").WholePromptPlan;
 const wholePromptPlan = @import("prefill_chunk.zig").wholePromptPlan;
 const PromptCheckpoints = @import("../ssm/checkpoint.zig").PromptCheckpoints;
@@ -409,10 +410,7 @@ pub fn initWithOptions(
 
     if (final_start > 0) {
         const prefix_len = prompt_ids.len - 1;
-        // A warm-restored short suffix in a batched prefill already sits past a shared
-        // prefix checkpoint and will capture a decode-end checkpoint at finish: running it
-        // as one span avoids a second full-model forward and N mid-suffix SSM copies.
-        const snapshot_backoff = if (options.prefill_rows != null and ssm_cp_offset > 0 and want_state_cp and prefix_len <= 256)
+        const snapshot_backoff = if (options.prefill_rows != null and ssm_cp_offset > 0 and want_state_cp and prefix_len <= SSM_ROWS_ONE_SPAN_MAX)
             prefix_len
         else
             ssmSnapshotBackoff(want_state_cp, prefix_len, ssm_cp_offset > 0);

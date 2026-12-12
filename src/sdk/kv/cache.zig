@@ -1031,19 +1031,8 @@ pub const KVCache = struct {
             .tail_k = entry.key_view,
             .tail_v = entry.value_view,
             .has_split_prefix = true,
-            .prefix_cap = @intCast(bufferCapacity(entry.prefix_keys)),
             .kv_cap = @intCast(bufferCapacity(entry.keys)),
-            .prefix_k_ptr = evaluatedBufPtr(entry.prefix_keys),
-            .prefix_v_ptr = evaluatedBufPtr(entry.prefix_values),
         };
-    }
-
-    fn evaluatedBufPtr(a: mlx.mlx_array) usize {
-        if (a.ctx == null) return 0;
-        var avail = false;
-        if (mlx._mlx_array_is_available(&avail, a) != 0 or !avail) return 0;
-        const p = mlx.mlx_array_data_bfloat16(a) orelse return 0;
-        return @intFromPtr(p);
     }
 
     fn flattenSplitEntry(entry: *KVCacheEntry, s: mlx.mlx_stream) !void {

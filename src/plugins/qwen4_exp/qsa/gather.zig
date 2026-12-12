@@ -135,47 +135,26 @@ pub const ATTN_QSA256_2SEG_HEADER = "#define QSA_TWO_SEG 1\n" ++ ATTN_QSA256_KER
 var attn_qsa256_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var attn_qsa256_2seg_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 
-fn getAttnQsa256Kernel() !mlx.mlx_fast_metal_kernel {
-    if (attn_qsa256_kernel_cached) |kk| return kk;
-    const input_names = [_][*:0]const u8{ "q", "k", "v", "scl", "blocks" };
+fn getAttnQsa256Kernel(two_seg: bool) !mlx.mlx_fast_metal_kernel {
+    const cached = if (two_seg) &attn_qsa256_2seg_kernel_cached else &attn_qsa256_kernel_cached;
+    if (cached.*) |kk| return kk;
+    const input_names: []const [*:0]const u8 = if (two_seg) &.{ "q", "pk", "pv", "k", "v", "scl", "blocks" } else &.{ "q", "k", "v", "scl", "blocks" };
     const output_names = [_][*:0]const u8{"out"};
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    const in_vec = mlx.mlx_vector_string_new_data(input_names.ptr, input_names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "msv_attn_qsa256",
+        if (two_seg) "msv_attn_qsa256_2seg" else "msv_attn_qsa256",
         in_vec,
         out_vec,
         ATTN_QSA256_KERNEL_SOURCE,
-        ATTN_QSA256_KERNEL_HEADER,
-        false, // K/V are cache views (see msv_attn_p256)
+        if (two_seg) ATTN_QSA256_2SEG_HEADER else ATTN_QSA256_KERNEL_HEADER,
+        false, // K/V are cache views
         false,
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    attn_qsa256_kernel_cached = kernel;
-    return kernel;
-}
-
-fn getAttnQsa256TwoSegKernel() !mlx.mlx_fast_metal_kernel {
-    if (attn_qsa256_2seg_kernel_cached) |kk| return kk;
-    const input_names = [_][*:0]const u8{ "q", "pk", "pv", "k", "v", "scl", "blocks" };
-    const output_names = [_][*:0]const u8{"out"};
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(
-        "msv_attn_qsa256_2seg",
-        in_vec,
-        out_vec,
-        ATTN_QSA256_KERNEL_SOURCE,
-        ATTN_QSA256_2SEG_HEADER,
-        false,
-        false,
-    );
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    attn_qsa256_2seg_kernel_cached = kernel;
+    cached.* = kernel;
     return kernel;
 }
 
@@ -351,7 +330,7 @@ fn qsaGatherProbeDispatch(
     ratio: c_int,
     nax: bool,
 ) ?mlx.mlx_array {
-    const kernel = (if (nax) getQsaNaxKernel() else getAttnQsa256Kernel()) catch return null;
+    const kernel = (if (nax) getQsaNaxKernel(false) else getAttnQsa256Kernel(false)) catch return null;
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(k);
     const gqa: c_int = @divTrunc(qs[1], ks[1]);
@@ -623,50 +602,27 @@ pub fn qsaNaxRangeSplit(
     return out;
 }
 
-fn getQsaNaxKernel() !mlx.mlx_fast_metal_kernel {
+fn getQsaNaxKernel(two_seg: bool) !mlx.mlx_fast_metal_kernel {
     if (!verifyQmmNaxAvailable()) return error.NaxUnavailable;
-    if (qsa_nax_kernel_cached) |kernel| return kernel;
-    const names = [_][*:0]const u8{ "q", "k", "v", "scl", "blocks" };
-    const outputs = [_][*:0]const u8{"out"};
-    const in_vec = mlx.mlx_vector_string_new_data(&names, names.len);
+    const cached = if (two_seg) &qsa_nax_2seg_kernel_cached else &qsa_nax_kernel_cached;
+    if (cached.*) |kk| return kk;
+    const input_names: []const [*:0]const u8 = if (two_seg) &.{ "q", "pk", "pv", "k", "v", "scl", "blocks" } else &.{ "q", "k", "v", "scl", "blocks" };
+    const output_names = [_][*:0]const u8{"out"};
+    const in_vec = mlx.mlx_vector_string_new_data(input_names.ptr, input_names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&outputs, outputs.len);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "msv_qsa_nax_precise",
+        if (two_seg) "msv_qsa_nax_precise_2seg" else "msv_qsa_nax_precise",
         in_vec,
         out_vec,
         QSA_NAX_SOURCE,
-        QSA_NAX_HEADER,
-        false,
-        false,
-    );
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    qsa_nax_kernel_cached = kernel;
-    qsa_nax_kernel_builds += 1;
-    return kernel;
-}
-
-fn getQsaNaxTwoSegKernel() !mlx.mlx_fast_metal_kernel {
-    if (!verifyQmmNaxAvailable()) return error.NaxUnavailable;
-    if (qsa_nax_2seg_kernel_cached) |kernel| return kernel;
-    const names = [_][*:0]const u8{ "q", "pk", "pv", "k", "v", "scl", "blocks" };
-    const outputs = [_][*:0]const u8{"out"};
-    const in_vec = mlx.mlx_vector_string_new_data(&names, names.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&outputs, outputs.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(
-        "msv_qsa_nax_precise_2seg",
-        in_vec,
-        out_vec,
-        QSA_NAX_SOURCE,
-        QSA_NAX_2SEG_HEADER,
-        false,
+        if (two_seg) QSA_NAX_2SEG_HEADER else QSA_NAX_HEADER,
+        false, // K/V are cache views
         false,
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    qsa_nax_2seg_kernel_cached = kernel;
+    cached.* = kernel;
     qsa_nax_kernel_builds += 1;
     return kernel;
 }
@@ -786,13 +742,13 @@ fn gatherQsa256Inner(
     );
     const kernel = blk: {
         if (use_nax) {
-            break :blk (if (two_seg) getQsaNaxTwoSegKernel() else getQsaNaxKernel()) catch {
+            break :blk getQsaNaxKernel(two_seg) catch {
                 qsa_nax_probe_shared.get().store(1, .release);
                 use_nax = false;
-                break :blk (if (two_seg) getAttnQsa256TwoSegKernel() else getAttnQsa256Kernel()) catch return null;
+                break :blk getAttnQsa256Kernel(two_seg) catch return null;
             };
         }
-        break :blk (if (two_seg) getAttnQsa256TwoSegKernel() else getAttnQsa256Kernel()) catch return null;
+        break :blk getAttnQsa256Kernel(two_seg) catch return null;
     };
     const paired = if (use_nax) qsaNaxPaired(gqa) else qsaStockPaired(gqa, bs[2], ratio);
     qsa_gather_used_nax = use_nax;

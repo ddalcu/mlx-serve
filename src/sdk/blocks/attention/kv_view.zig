@@ -48,12 +48,6 @@ pub const DenseKVView = struct {
     tail_k: mlx.mlx_array = .{ .ctx = null },
     tail_v: mlx.mlx_array = .{ .ctx = null },
     has_split_prefix: bool = false,
-    /// Axis-2 capacity of the backing prefix buffer when `has_split_prefix` is true.
-    prefix_cap: c_int = 0,
-    /// Underlying evaluated data addresses of the backing prefix buffers (0 if unavailable).
-    /// Lets batched decode verify slots share the exact same prefix buffer even when `prefix_k/v` are lazy slice views.
-    prefix_k_ptr: usize = 0,
-    prefix_v_ptr: usize = 0,
 
     pub fn deinit(self: *DenseKVView) void {
         if (self.owned) {

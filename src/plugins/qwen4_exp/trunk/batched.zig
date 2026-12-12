@@ -184,7 +184,7 @@ pub fn ssmGroupRelease(self: *Trunk, ctx: *ForwardCtx) !void {
 }
 
 pub fn ssmGroupDrop(self: *Trunk, entries: []SSMCacheEntry) void {
-    group.ssmGroupDropMember(&self.ssm_group, self.s, entries) catch {};
+    group.ssmGroupDropMember(&self.ssm_group, entries) catch {};
 }
 
 /// One layer's per-slot recurrent state merged into a batch-N entry.

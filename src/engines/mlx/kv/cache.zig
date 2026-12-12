@@ -1547,10 +1547,7 @@ test "KVCache: two-segment shared-prefix update, truncate, snapshot, trimmedCopy
         try testing.expect(sv.has_split_prefix);
         try testing.expectEqual(@as(c_int, 300), mlx.getShape(sv.prefix_k)[2]);
         try testing.expectEqual(@as(c_int, 55), mlx.getShape(sv.tail_k)[2]);
-        try testing.expectEqual(@as(c_int, 512), sv.prefix_cap);
         try testing.expectEqual(@as(c_int, 256), sv.kv_cap);
-        try testing.expectEqual(donor_k_ptr, sv.prefix_k_ptr);
-        try testing.expectEqual(donor_v_ptr, sv.prefix_v_ptr);
     }
     {
         var rv = try ref.update(0, k_suf, v_suf, s, 0);
