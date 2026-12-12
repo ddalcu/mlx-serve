@@ -286,7 +286,7 @@ pub fn moeRouterTopK(
         if (xsh.len < 2 or xsh.len > 4 or xsh[xsh.len - 1] != wsh[0]) return null;
         var xr: c_int = 1;
         for (xsh[0 .. xsh.len - 1]) |d| xr *= d;
-        if (xr != 1) return null;
+        if (xr < 1 or xr > 16) return null; // multi-row verified bit-identical through 16
         const ne = wsh[1];
         const fh = wsh[0];
         if (ne < k or ne < 4 or ne >= 1024 or ne > ROUTER_MAX_EXPERTS or fh < 256 or fh >= 16 * ne) return null;
@@ -689,6 +689,11 @@ test "folded logits GEMV in the fused router is bit-identical to the Matmul it r
     // The fold's whole contract: produce the same bf16 logits the dispatch wrote,
     // so inds/scores/gate_logit are what the unfolded kernel emits. A decline on
     // the CUDA arm is correct — the replication is the Metal `gemv_t` kernel.
+    // Multi-row parity: at S = 1 the Matmul arm is `gemv_t` (what the fold
+    // replicates); at S > 1 gen-13 dispatches `steel_matmul`, yet its bf16
+    // accumulation matches per-row `gemv_t` math bit-for-bit on M1 Ultra
+    // through S = 16, so the gate admits xr <= 16. If a future shape or
+    // arch breaks parity this fails loudly at the offending row count.
     if (mlx.cudaAvailable()) return;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
@@ -700,46 +705,55 @@ test "folded logits GEMV in the fused router is bit-identical to the Matmul it r
     const E: c_int = 256;
     const K: c_int = 8;
     const H: c_int = 2048;
-    const x = try testRandUniformBf16(rnd, &.{ 1, 1, H }, -4.0, 4.0, s);
-    defer _ = mlx.mlx_array_free(x);
     const w = try testRandUniformBf16(rnd, &.{ H, E }, -0.05, 0.05, s);
     defer _ = mlx.mlx_array_free(w);
-    const gx = try testRandUniformBf16(rnd, &.{ 1, 1, H }, -2.0, 2.0, s);
-    defer _ = mlx.mlx_array_free(gx);
     const gw = try testRandUniformBf16(rnd, &.{H}, -0.02, 0.02, s);
     defer _ = mlx.mlx_array_free(gw);
 
-    var logits = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(logits);
-    try mlx.check(mlx.mlx_matmul(&logits, x, w, s));
+    inline for (.{ 1, 2, 4, 8, 16 }) |rows| {
+        const x = try testRandUniformBf16(rnd, &.{ 1, rows, H }, -4.0, 4.0, s);
+        defer _ = mlx.mlx_array_free(x);
+        const gx = try testRandUniformBf16(rnd, &.{ 1, rows, H }, -2.0, 2.0, s);
+        defer _ = mlx.mlx_array_free(gx);
 
-    const unfolded = (try moeRouterTopK(s, logits, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, null)) orelse return error.FusedRouterDeclined;
-    defer _ = mlx.mlx_array_free(unfolded.inds);
-    defer _ = mlx.mlx_array_free(unfolded.norm_scores);
-    defer _ = mlx.mlx_array_free(unfolded.gate_logit);
-    const folded = (try moeRouterTopK(s, x, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, .{ .x = x, .w = w })) orelse return error.FusedRouterDeclined;
-    defer _ = mlx.mlx_array_free(folded.inds);
-    defer _ = mlx.mlx_array_free(folded.norm_scores);
-    defer _ = mlx.mlx_array_free(folded.gate_logit);
-    try testing.expect(folded.gate_logit.ctx != null);
+        var logits = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(logits);
+        try mlx.check(mlx.mlx_matmul(&logits, x, w, s));
 
-    const kn: usize = @intCast(K);
-    inline for (.{ "inds", "norm_scores" }) |name| {
-        const a = try allocator.alloc(f32, kn);
-        defer allocator.free(a);
-        const b = try allocator.alloc(f32, kn);
-        defer allocator.free(b);
-        try testReadF32(@field(unfolded, name), a, s);
-        try testReadF32(@field(folded, name), b, s);
-        try testing.expectEqualSlices(f32, a, b);
+        const unfolded = (try moeRouterTopK(s, logits, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, null)) orelse return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(unfolded.inds);
+        defer _ = mlx.mlx_array_free(unfolded.norm_scores);
+        defer _ = mlx.mlx_array_free(unfolded.gate_logit);
+        const folded = (try moeRouterTopK(s, x, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, .{ .x = x, .w = w })) orelse return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(folded.inds);
+        defer _ = mlx.mlx_array_free(folded.norm_scores);
+        defer _ = mlx.mlx_array_free(folded.gate_logit);
+        try testing.expect(folded.gate_logit.ctx != null);
+
+        const kn: usize = @intCast(rows * K);
+        inline for (.{ "inds", "norm_scores" }) |name| {
+            const a = try allocator.alloc(f32, kn);
+            defer allocator.free(a);
+            const b = try allocator.alloc(f32, kn);
+            defer allocator.free(b);
+            try testReadF32(@field(unfolded, name), a, s);
+            try testReadF32(@field(folded, name), b, s);
+            testing.expectEqualSlices(f32, a, b) catch |err| {
+                std.debug.print("fold parity broke at rows={d} field={s}\n", .{ rows, name });
+                return err;
+            };
+        }
+        const ga = try allocator.alloc(f32, @intCast(rows));
+        defer allocator.free(ga);
+        const gb = try allocator.alloc(f32, @intCast(rows));
+        defer allocator.free(gb);
+        try testReadF32(unfolded.gate_logit, ga, s);
+        try testReadF32(folded.gate_logit, gb, s);
+        testing.expectEqualSlices(f32, ga, gb) catch |err| {
+            std.debug.print("fold parity broke at rows={d} field=gate_logit\n", .{rows});
+            return err;
+        };
     }
-    const ga = try allocator.alloc(f32, 1);
-    defer allocator.free(ga);
-    const gb = try allocator.alloc(f32, 1);
-    defer allocator.free(gb);
-    try testReadF32(unfolded.gate_logit, ga, s);
-    try testReadF32(folded.gate_logit, gb, s);
-    try testing.expectEqualSlices(f32, ga, gb);
 }
 
 test "fused softmax router: a router with no spare simdgroup routes without the gate logit" {
