@@ -158,7 +158,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
             var fused: ?[3]Array = null;
             const has_vn = opts.value_norm and w.v_norm.ctx != null;
             const kv_shape = [_]c_int{ 1, s, geo.kv_heads, geo.head_dim };
-            if (src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and s <= qk_norm_rope.fused_wide_max_rows and geo.head_dim == 256 and (w.q_norm.ctx != null) == (w.k_norm.ctx != null) and
+            if (src == null and !kev and qk_norm_rope.wideArmOk(256, geo, s) and (w.q_norm.ctx != null) == (w.k_norm.ctx != null) and
                 (w.q_norm.ctx != null or !has_vn) and c.tree == null and qk_norm_rope.qkNormRopeFusedEnabled())
             blk: {
                 const family: usize = if (window > 0) 0 else 1;
@@ -170,7 +170,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
             // A decode or verify step at hd 128: the single-row sibling norms, transposes and ropes q and k;
             // the wide kernel takes S in 2..32. No v stage — v keeps the composed path, so a value-normed
             // layer declines the fused arm. A draft tree stays composed (row positions are not offset+p).
-            if (fused == null and src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and s <= qk_norm_rope.fused_wide_max_rows and geo.head_dim == 128 and
+            if (fused == null and src == null and !kev and qk_norm_rope.wideArmOk(128, geo, s) and
                 w.q_norm.ctx != null and w.k_norm.ctx != null and !has_vn and c.mrope == null and c.tree == null and qk_norm_rope.qkNormRopeFusedEnabled())
             blk: {
                 const family: usize = if (window > 0) 0 else 1;
@@ -308,7 +308,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
             var fused: ?[2]Array = null;
             const has_vn = opts.value_norm and w.v_norm.ctx != null;
             const kev = opts.value_norm and w.k_eq_v;
-            if (src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and n * s <= qk_norm_rope.fused_wide_max_rows and geo.head_dim == 128 and
+            if (src == null and !kev and qk_norm_rope.wideArmOk(128, geo, n * s) and
                 w.q_norm.ctx != null and w.k_norm.ctx != null and !has_vn and c.mrope == null and qk_norm_rope.qkNormRopeFusedEnabled())
             blk: {
                 const ang = (try qk_rope.dynAngles(c, geo.rope_dims, base(geo), geo.freqs, offsets, geo.rope_scale)) orelse break :blk;
@@ -495,6 +495,7 @@ const KVOps = cache_ops.For(cache_ops.Entry);
 const host = @import("../../testing/kernel_contract/host.zig");
 const gdnParityRand = @import("../../blocks/gdn/decode_fused.zig").gdnParityRand;
 const gated_attention = @import("gated_attention.zig");
+const laguna_attention = @import("laguna_attention.zig");
 
 const testing = std.testing;
 
@@ -746,5 +747,51 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         var maxd: f64 = 0;
         for (ref.out, got.out) |r, v| maxd = @max(maxd, @abs(r - v));
         try testing.expect(maxd < 0.05);
+    }
+
+    // LagunaAttention's arms: S=1 decode and S=4 verify through the fused path,
+    // bit-equal to the composed chain.
+    const LA = laguna_attention.LagunaAttention(.{});
+    var lw = LA.Weights{ .q = .{ .w = wq }, .k = .{ .w = wk }, .v = .{ .w = wv }, .o = .{ .w = wo }, .q_norm = nq, .k_norm = nk, .geo = geo };
+    for ([_]c_int{ 1, 4 }) |rows| {
+        const x = if (rows == 1) x1 else x4;
+        const ref = try driveAttention(LA, &lw, x, rows, false, false, a, s);
+        defer a.free(ref.out);
+        try testing.expectEqual(@as(u64, 0), ref.fires);
+        const got = try driveAttention(LA, &lw, x, rows, true, false, a, s);
+        defer a.free(got.out);
+        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqualSlices(f64, ref.out, got.out);
+    }
+    // n=2 batched rows at unequal offsets ride the shared dyn table — same
+    // engaged + bit-equal contract.
+    {
+        const x2 = try gdnParityRand(rnd, &.{ 2, 1, H }, 1.0, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(x2);
+        const ref = try driveBatched(LA, &lw, x2, 2, 1, &.{ 64, 200 }, false, a, s);
+        defer a.free(ref.out);
+        const got = try driveBatched(LA, &lw, x2, 2, 1, &.{ 64, 200 }, true, a, s);
+        defer a.free(got.out);
+        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqualSlices(f64, ref.out, got.out);
+    }
+    // A NoPE layer declines the wide arm past the solo row (fires == 0 at S=4)
+    // and stays on the narrow arm at S=1 — both bit-equal to the chain.
+    {
+        var geon = geo;
+        geon.nope = true;
+        var lnw = LA.Weights{ .q = .{ .w = wq }, .k = .{ .w = wk }, .v = .{ .w = wv }, .o = .{ .w = wo }, .q_norm = nq, .k_norm = nk, .geo = geon };
+        const ref = try driveAttention(LA, &lnw, x4, 4, false, false, a, s);
+        defer a.free(ref.out);
+        const got = try driveAttention(LA, &lnw, x4, 4, true, false, a, s);
+        defer a.free(got.out);
+        try testing.expectEqual(@as(u64, 0), got.fires);
+        try testing.expectEqualSlices(f64, ref.out, got.out);
+        const ref1 = try driveAttention(LA, &lnw, x1, 1, false, false, a, s);
+        defer a.free(ref1.out);
+        const got1 = try driveAttention(LA, &lnw, x1, 1, true, false, a, s);
+        defer a.free(got1.out);
+        try testing.expectEqual(@as(u64, 1), got1.fires);
+        try testing.expectEqualSlices(f64, ref1.out, got1.out);
     }
 }
