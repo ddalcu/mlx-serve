@@ -396,7 +396,8 @@ pub fn gatedFullAttnProjected(
         defer if (shifted_live_end.ctx != null) {
             _ = mlx.mlx_array_free(shifted_live_end);
         };
-        const use_view: *const DenseKVView = if (cache.hasSsdLayerSpill(layer) and ctx.qsa_blocks.ctx != null) blk: {
+        const use_view: *const DenseKVView = if (cache.hasSsdLayerSpill(layer)) blk: {
+            if (ctx.qsa_blocks.ctx == null) return error.SsdOffloadMissingBlocks;
             compact_opt = try cache.ssd_offload.?.gatherCompact(&cache.entries[layer], layer, ctx.qsa_blocks, @intCast(ratio), self.s);
             break :blk &compact_opt.?.view;
         } else &kv_view;

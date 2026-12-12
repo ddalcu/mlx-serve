@@ -924,7 +924,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     const ssd_blocks = ctx.cache.hasSsdLayerSpill(layer) and ctx.head_place == null;
     const dec_row = qsaDecodeRowUsesBlocks(solo, self.qwen4 != null, batch, seq_len, ctx.head_place != null, ctx.cache.config.isQuant());
     const placed_dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place != null and
-        (ctx.head_place.?.scratch_active or (!ctx.cache.config.isQuant() and nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s)));
+        (ctx.head_place.?.scratch_active or ctx.cache.hasSsdLayerSpill(layer) or (!ctx.cache.config.isQuant() and nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s)));
     if (want_blocks or ssd_blocks or dec_row or placed_dec_row) {
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same

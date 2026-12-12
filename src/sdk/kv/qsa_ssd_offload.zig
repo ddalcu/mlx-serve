@@ -276,7 +276,13 @@ pub const QsaSsdOffload = struct {
             l.spilled_blocks = 0;
         }
         self.file_end = 0;
-        if (self.fd >= 0 and comptime builtin.os.tag != .windows) _ = std.c.ftruncate(self.fd, 0);
+        if (self.fd >= 0 and comptime builtin.os.tag != .windows) {
+            if (std.c.ftruncate(self.fd, 0) != 0) {
+                // Close and lazily reopen a fresh unlinked file on next spill so disk blocks are released.
+                _ = std.c.close(self.fd);
+                self.fd = -1;
+            }
+        }
     }
 
     pub fn hasAnySpill(self: *const QsaSsdOffload) bool {
@@ -312,7 +318,7 @@ pub const QsaSsdOffload = struct {
     ) !CompactView {
         const ls = &self.layers[layer];
         const base_blk: u32 = ls.spilled_blocks;
-        std.debug.assert(base_blk > 0 and @as(usize, base_blk) * ratio == entry.base);
+        if (base_blk == 0 or @as(usize, base_blk) * ratio != entry.base) return error.SsdOffloadInvalidGeometry;
 
         var blk_c = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(blk_c);
@@ -554,26 +560,31 @@ pub fn maybeSpillLayer(cache: *KVCache, layer: u32, ratio: u32, s: mlx.mlx_strea
         }
     }
 
+    var new_k_view = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(new_k_view);
+    var new_v_view = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(new_v_view);
+    try mlx.check(mlx.mlx_array_set(&new_k_view, k_keep));
+    try mlx.check(mlx.mlx_array_set(&new_v_view, v_keep));
+
     const write_off = off.file_end;
     if (!pwriteAll(off.fd, stage, write_off)) return error.SsdOffloadWriteFailed;
     if (comptime builtin.os.tag == .linux) _ = posix_fadvise(off.fd, @intCast(write_off), @intCast(stage.len), 4);
     try ls.extents.append(off.allocator, .{ .start_block = ls.spilled_blocks, .count = spill_blocks, .file_off = write_off });
+
+    // All fallible operations completed; commit ownership swap & metadata atomically (no error path past here).
     off.file_end += stage.len;
     ls.spilled_blocks += spill_blocks;
     if (off.stage_buf.len > MAX_RETAINED_SCRATCH) {
         off.allocator.free(off.stage_buf);
         off.stage_buf = &.{};
     }
-
-    // Shed pre-spill MLX arrays, bind the compact RAM tail, and return uniquely-sized prefill buffers to OS.
     inline for (.{ entry.keys, entry.values, entry.key_view, entry.value_view }) |a| _ = mlx.mlx_array_free(a);
     entry.keys = k_keep;
     entry.values = v_keep;
-    entry.key_view = mlx.mlx_array_new();
-    entry.value_view = mlx.mlx_array_new();
+    entry.key_view = new_k_view;
+    entry.value_view = new_v_view;
     entry.base += spill_tokens;
-    try mlx.check(mlx.mlx_array_set(&entry.key_view, entry.keys));
-    try mlx.check(mlx.mlx_array_set(&entry.value_view, entry.values));
     _ = mlx.mlx_clear_cache();
 
     if (!off.logged_engaged) {
@@ -598,9 +609,16 @@ fn openSpillFile(dir_path: []const u8) !c_int {
         const path_z: [*:0]const u8 = @ptrCast(path_buf[0..s.len :0].ptr);
         const fd = std.c.open(path_z, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
         if (fd >= 0) {
-            // Unlink immediately so disk space is reclaimed even on crash / SIGKILL.
-            _ = std.c.unlink(path_z);
-            if (comptime builtin.os.tag.isDarwin()) _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1));
+            // Unlink immediately so disk space is reclaimed even on crash / SIGKILL; refuse to write if unlink fails.
+            if (std.c.unlink(path_z) != 0) {
+                _ = std.c.close(fd);
+                return error.SsdOffloadUnlinkFailed;
+            }
+            if (comptime builtin.os.tag.isDarwin()) {
+                if (std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1)) != 0) {
+                    log.warn("[kv-offload-ssd] F_NOCACHE failed on spill file; OS page cache may buffer reads/writes\n", .{});
+                }
+            }
             return fd;
         }
     }
@@ -611,7 +629,11 @@ fn preadAll(fd: c_int, buf: []u8, offset: u64) bool {
     var done: usize = 0;
     while (done < buf.len) {
         const got = crt.pread(fd, buf[done..].ptr, buf.len - done, @intCast(offset + done));
-        if (got <= 0) return false;
+        if (got < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return false;
+        }
+        if (got == 0) return false;
         done += @intCast(got);
     }
     return true;
@@ -622,7 +644,11 @@ fn pwriteAll(fd: c_int, data: []const u8, offset: u64) bool {
     var done: usize = 0;
     while (done < data.len) {
         const put = std.c.pwrite(fd, data[done..].ptr, data.len - done, @intCast(offset + done));
-        if (put <= 0) return false;
+        if (put < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return false;
+        }
+        if (put == 0) return false;
         done += @intCast(put);
     }
     return true;

@@ -433,9 +433,12 @@ pub fn qsaBatchedAttn(
     if (!any_blocks) return null;
     const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
     var views = try self.allocator.alloc(DenseKVView, slots.len);
-    var compacts = try self.allocator.alloc(?qsa_ssd_offload.CompactView, slots.len);
-    @memset(compacts, null);
     for (views) |*dv| dv.* = .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false };
+    var compacts = self.allocator.alloc(?qsa_ssd_offload.CompactView, slots.len) catch |err| {
+        self.allocator.free(views);
+        return err;
+    };
+    @memset(compacts, null);
     defer {
         for (views, compacts) |*dv, *c| {
             if (c.*) |*cv| cv.deinit() else dv.deinit();
@@ -450,7 +453,8 @@ pub fn qsaBatchedAttn(
     const arms = try self.allocator.alloc(QsaArm, slots.len);
     defer self.allocator.free(arms);
     for (slots, 0..) |slot_ctx, i| {
-        if (slot_ctx.cache.hasSsdLayerSpill(layer) and slot_ctx.qsa_blocks.ctx != null) {
+        if (slot_ctx.cache.hasSsdLayerSpill(layer)) {
+            if (slot_ctx.qsa_blocks.ctx == null) return error.SsdOffloadMissingBlocks;
             compacts[i] = try slot_ctx.cache.ssd_offload.?.gatherCompact(&slot_ctx.cache.entries[layer], layer, slot_ctx.qsa_blocks, @intCast(ratio), self.s);
             views[i] = compacts[i].?.view;
             blks[i] = compacts[i].?.blocks;
@@ -465,6 +469,7 @@ pub fn qsaBatchedAttn(
         log.info("[qsa-batched-gather] engaged (slots={d} S={d})\n", .{ slots.len, seq_len });
     }
     const stacked = try qsaBatchedGatherAttn(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms);
+    errdefer _ = mlx.mlx_array_free(stacked);
     for (slots) |slot_ctx| {
         if (slot_ctx.cache.ssd_offload_enabled) {
             _ = try qsa_ssd_offload.maybeSpillLayer(slot_ctx.cache, layer, @intCast(ratio), self.s, stacked);
