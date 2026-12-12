@@ -322,7 +322,9 @@ test "the re-decided served context never shrinks under a lower measured residen
     const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
     const saved_overrides = memory_ceiling.overrides().*;
     defer memory_ceiling.overrides().* = saved_overrides;
-    // A fixed ceiling so the rungs the pin crosses don't depend on the box.
+    // A fixed ceiling so the rungs the pin crosses don't depend on the box: the device reading
+    // too, or `deviceWorkingSet`'s min binds the CI runner's real Metal working set below it.
+    memory_ceiling.overrides().device_working_set = 64 << 30;
     memory_ceiling.overrides().static_ceiling = 64 << 30;
     var cfg = model_mod.ModelConfig{};
     cfg.max_position_embeddings = 131072;
