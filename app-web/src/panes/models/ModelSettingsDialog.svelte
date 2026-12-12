@@ -205,6 +205,7 @@
         </div>
       {/if}
       <p class="settings-status" class:settings-error={failed} role="status">{status}</p>
+      <p class="glp-learn-more">{t("More information about GLP steering directions on")} <a href="https://weightle.ss" target="_blank" rel="noreferrer">weightle.ss</a>.</p>
     </section>
   {/snippet}
 </Dialog>
