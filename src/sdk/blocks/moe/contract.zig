@@ -1270,8 +1270,8 @@ const RouterMode = rk.RouterMode;
 
 fn routerInputs(mode: RouterMode) []const [*:0]const u8 {
     return switch (mode) {
-        .softmax => &.{"logits"},
-        .softmax_gate => &.{ "logits", "gx", "gw" },
+        .softmax => &.{ "logits", "rx", "rw" },
+        .softmax_gate => &.{ "logits", "rx", "rw", "gx", "gw" },
         .sigmoid_bias, .sigmoid_bias_grouped, .logit_bias => &.{ "logits", "bias", "scale" },
     };
 }
@@ -1316,7 +1316,7 @@ const Router = struct {
     bias: []f64 = &.{},
     gx: []f64 = &.{},
     gw: []f64 = &.{},
-    args: [3]mlx.mlx_array = undefined,
+    args: [5]mlx.mlx_array = undefined,
     n_args: usize = 0,
     /// Planted experts per row (gate 1): NaN, +Inf, -Inf.
     nan_at: usize = 0,
@@ -1356,6 +1356,10 @@ const Router = struct {
         g.int("NK", k);
         g.int("TG", tg);
         g.int("NORM", @intFromBool(self.norm));
+        if (!self.sigmoidArm()) {
+            g.int("FOLD", 0);
+            g.int("FH", 0);
+        }
         if (self.mode == .sigmoid_bias_grouped) {
             g.int("NG", self.ng);
             g.int("GSZ", shape.k / self.ng);
@@ -1400,10 +1404,16 @@ const Router = struct {
         const rows: c_int = @intCast(shape.rows);
         self.args[0] = try rig.input(self.dt, &.{ rows, @intCast(e) }, self.logits);
         self.n_args = 1;
-        if (self.mode == .softmax_gate) {
-            self.args[1] = try rig.input(.bfloat16, &.{ rows, @intCast(self.gk) }, self.gx);
-            self.args[2] = try rig.input(.bfloat16, &.{@intCast(self.gk)}, self.gw);
+        if (!self.sigmoidArm()) {
+            // rx/rw ride the logits buffer: the fold arm is dead under FOLD=0 but must parse.
+            self.args[1] = self.args[0];
+            self.args[2] = self.args[0];
             self.n_args = 3;
+        }
+        if (self.mode == .softmax_gate) {
+            self.args[3] = try rig.input(.bfloat16, &.{ rows, @intCast(self.gk) }, self.gx);
+            self.args[4] = try rig.input(.bfloat16, &.{@intCast(self.gk)}, self.gw);
+            self.n_args = 5;
         } else if (self.sigmoidArm()) {
             self.args[1] = try rig.input(.float32, &.{@intCast(e)}, self.bias);
             self.args[2] = try rig.scalar(self.scale);
@@ -1557,7 +1567,7 @@ const Router = struct {
         rk.moe_router_fused_override = true;
         defer rk.moe_router_fused_override = outer;
         const mode: RouterMode = if (self.mode == .softmax_gate) .softmax else self.mode;
-        const gate: ?rk.RouterGate = if (self.mode == .softmax_gate) .{ .x = x[1], .w = x[2] } else null;
+        const gate: ?rk.RouterGate = if (self.mode == .softmax_gate) .{ .x = x[3], .w = x[4] } else null;
         const bias = if (self.sigmoidArm()) x[1] else mlx.mlx_array{ .ctx = null };
         const r = (try rk.moeRouterTopK(s, x[0], bias, @intCast(self.shape.n), mode, self.norm, self.scale, self.out_dt, @intCast(self.ng), @intCast(self.topkg), gate, null)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(r.inds);
