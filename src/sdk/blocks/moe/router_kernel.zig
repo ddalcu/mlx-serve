@@ -5,6 +5,7 @@ const std = @import("std");
 const env = @import("../../../env.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const log = @import("../../util/log.zig");
 const testing = std.testing;
 const testRandUniformBf16 = @import("../../testing/parity.zig").testRandUniformBf16;
@@ -203,8 +204,9 @@ fn getMoeRouterKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
 
 /// The fold variant of `getMoeRouterKernel`: same selection/softmax body,
 /// but the logits arrive via the sliced GEMV above instead of a `logits` input,
-/// so the signature carries `rx`/`rw`, the per-row arrival counters `fctr`,
-/// and a `rlg` device-scratch output the last-arriving threadgroup reloads.
+/// so the signature carries `rx`/`rw`, this dispatch's host-zeroed per-row
+/// arrival counter `fctr`, and a `rlg` device-scratch output the
+/// last-arriving threadgroup reloads.
 fn getMoeRouterFoldKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
     const fi: usize = if (mode == .softmax_gate) 1 else 0;
     if (router_fold_kernels[fi]) |k| return k;
@@ -234,37 +236,13 @@ fn getMoeRouterFoldKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
 
 /// Slice threadgroups per row — matches gemv_t's one threadgroup per 32
 /// columns: the fold launches grid z = ROUTER_FOLD_SLICES, and the last
-/// arrival on `fctr[row]` runs the rest of the kernel.
+/// arrival on this dispatch's fresh `fctr[row]` runs the rest of the kernel.
 pub const ROUTER_FOLD_SLICES = 8;
 
-const FoldCtrSlot = struct {
-    key: usize = 0,
-    arr: mlx.mlx_array = .{ .ctx = null },
-};
-var fold_ctrs: [8]FoldCtrSlot = @splat(.{});
-var fold_ctr_next: usize = 0;
-
-/// Per-weight arrival counters for the fold's slice threadgroups, zeroed once
-/// and never reset: every launch adds exactly ROUTER_FOLD_SLICES increments to
-/// each row's cell, so `old % ROUTER_FOLD_SLICES == SLICES-1` always identifies
-/// the last arriver of the current call. Weight-pointer reuse is safe under
-/// the same invariant — every completed call leaves its cells a multiple of
-/// SLICES. Serving is single-stream per weight; two concurrent launches on
-/// the same router weight would share cells mid-flight.
-fn foldCtr(s: mlx.mlx_stream, w: mlx.mlx_array) !mlx.mlx_array {
-    const key = @intFromPtr(w.ctx);
-    for (&fold_ctrs) |*slot| {
-        if (slot.arr.ctx != null and slot.key == key) return slot.arr;
-    }
-    var ctr = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(ctr);
-    try mlx.check(mlx.mlx_zeros(&ctr, &[_]c_int{64}, 1, .uint32, s));
-    const slot = &fold_ctrs[fold_ctr_next];
-    fold_ctr_next = (fold_ctr_next + 1) % fold_ctrs.len;
-    if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
-    slot.* = .{ .key = key, .arr = ctr };
-    return ctr;
-}
+/// Most rows one folded launch takes: bit-identity vs the Matmul chain is proven
+/// through 8 (steel_matmul's tile order diverges a ulp at 16), and the launch's
+/// per-row arrival counter is sized to it.
+pub const ROUTER_FOLD_MAX_ROWS = 8;
 
 /// Threads per row. Selection needs a full simdgroup; phase 1 wants enough
 /// threads to cover the expert row without a long strided loop.
@@ -366,7 +344,11 @@ pub fn moeRouterTopK(
         if (xsh.len < 2 or xsh.len > 4 or xsh[xsh.len - 1] != wsh[0]) return null;
         var xr: c_int = 1;
         for (xsh[0 .. xsh.len - 1]) |d| xr *= d;
-        if (xr < 1 or xr > 8) return null; // multi-row verified bit-identical through 8 (16 shows rare 1-ulp steel divergence)
+        if (xr < 1 or xr > ROUTER_FOLD_MAX_ROWS) return null; // multi-row verified bit-identical through 8 (16 shows rare 1-ulp steel divergence)
+        // The S > 1 comparison target is the Matmul arm's steel tile math - on NAX
+        // that arm is the NAX matmul, so multi-row parity is proven only off-NAX.
+        // A single row compares against gemv_t on every GPU.
+        if (xr > 1 and naxAvailable()) return null;
         const ne = wsh[1];
         const fh = wsh[0];
         if (ne < k or ne < 4 or ne >= 1024 or ne > ROUTER_MAX_EXPERTS or fh < 256 or fh >= 16 * ne) return null;
@@ -472,7 +454,18 @@ pub fn moeRouterTopK(
     const config = slot.cfg;
 
     var fctr = mlx.mlx_array{ .ctx = null };
-    if (fold) |f| fctr = try foldCtr(s, f.w);
+    if (fold != null) {
+        // Each dispatch its own counter, zeroed on the host (no dispatch — the glm5
+        // hc_pre pattern): no state crosses a launch, so an aborted command buffer
+        // cannot strand a non-multiple count that silently flips the last arriver.
+        // ROUTER_FOLD_MAX_ROWS words cover every row and keep the input out of the
+        // read-only constant address space.
+        const zero_words: [ROUTER_FOLD_MAX_ROWS]u32 = @splat(0);
+        fctr = mlx.mlx_array_new_data(&zero_words, &[_]c_int{ROUTER_FOLD_MAX_ROWS}, 1, .uint32);
+    }
+    defer {
+        if (fctr.ctx != null) _ = mlx.mlx_array_free(fctr);
+    }
     const softmax_inputs = [_]mlx.mlx_array{logits};
     const gate_inputs = [_]mlx.mlx_array{ logits, if (gate) |gt| gt.x else logits, if (gate) |gt| gt.w else logits };
     const softmax_fold_inputs = [_]mlx.mlx_array{ logits, if (fold) |f| f.x else logits, if (fold) |f| f.w else logits, fctr };
