@@ -361,6 +361,121 @@ pub fn fusedQkNormRope256(
     return outs;
 }
 
+// ── Fused QK-norm+RoPE, hd-128 verify widths ──
+//
+// The hd-128 kernel above is single-row; verify forwards (S in 2..32) on
+// qwen3-class dense layers paid the composed per-head chain. This sibling
+// keeps the exact per-element math of the single-row kernel (one 32-lane
+// simdgroup per (head, position) row, same simd_sum reduce, same
+// lane ^ (half_rd/4) shuffle rotation) and adds the row decomposition the
+// hd-256 kernel uses. Per-row bit-identity follows because every row is an
+// independent threadgroup running the identical instruction stream the
+// s==1 kernel runs — only src/dst/angle-row indexing differs.
+// Covers S 1..32; bit-identity with the composed chain is the acceptance bar.
+pub const QK_NORM_ROPE_128W_SOURCE = kernelSource("kernels/rope/qk_norm_rope_128w.metal");
+
+var qk128w_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var qk128w_fused_engaged: bool = false;
+
+fn getQkNormRope128WKernel() !mlx.mlx_fast_metal_kernel {
+    if (qk128w_fused_kernel) |k| return k;
+    const input_names = [_][*:0]const u8{ "q", "k", "qw", "kw", "angles", "ms", "eps" };
+    const output_names = [_][*:0]const u8{ "oq", "ok" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "mlxserve_qk_norm_rope_128w",
+        in_vec,
+        out_vec,
+        QK_NORM_ROPE_128W_SOURCE,
+        "",
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qk128w_fused_kernel = kernel;
+    return kernel;
+}
+
+const Qk128wCfgKey = struct { hq: c_int, hk: c_int, seq: c_int, rd: c_int, scaled: bool, dtype: mlx.mlx_dtype };
+/// Decode (S=1) and a verify width (S>1) alternate within one session.
+var qk128w_fused_cfgs: [2]struct { cfg: ?mlx.mlx_fast_metal_kernel_config = null, key: Qk128wCfgKey = std.mem.zeroes(Qk128wCfgKey) } = .{ .{}, .{} };
+var qk128w_fused_next: usize = 0;
+
+/// One fused dispatch: per-head RMSNorm + RoPE (+ optional mscale) for q AND
+/// k across `seq` rows, emitting the transposed [1,H,S,128] layout attention
+/// consumes. `angles` is the [S*RD] f32 table from `ropeAngleRows` (row p =
+/// the cos|sin row at position offset+p). Null → caller keeps the composed
+/// chain. `ms` is the bf16 [128] mscale table, null = unscaled.
+pub fn fusedQkNormRope128Wide(
+    s: mlx.mlx_stream,
+    q_in: mlx.mlx_array, // [1, S, HQ*128] flat or [1, S, HQ, 128] view (row-contiguous after materialize)
+    k_in: mlx.mlx_array, // [1, S, HK*128] or [1, S, HK, 128]
+    q_norm_w: mlx.mlx_array,
+    k_norm_w: mlx.mlx_array,
+    angles: mlx.mlx_array,
+    ms: ?mlx.mlx_array,
+    eps_arr: mlx.mlx_array, // 0-dim f32 SCALAR
+    hq: c_int,
+    hk: c_int,
+    seq: c_int,
+    rd: c_int,
+) !?[2]mlx.mlx_array {
+    if (!qkNormRopeFusedEnabled() or !mlx.streamIsGpu(s)) return null;
+    if (seq < 1 or seq > 32) return null;
+    const dt = mlx.mlx_array_dtype(q_in);
+    if (dt != .bfloat16 or mlx.mlx_array_dtype(k_in) != .bfloat16) return null;
+    if (rd != 0 and rd != 32 and rd != 64 and rd != 128) return null;
+    if (q_norm_w.ctx == null or k_norm_w.ctx == null) return null;
+
+    const key = Qk128wCfgKey{ .hq = hq, .hk = hk, .seq = seq, .rd = rd, .scaled = ms != null, .dtype = dt };
+    const slot = for (&qk128w_fused_cfgs) |*c| {
+        if (c.cfg != null and std.meta.eql(c.key, key)) break c;
+    } else blk: {
+        const c = &qk128w_fused_cfgs[qk128w_fused_next];
+        qk128w_fused_next ^= 1;
+        if (c.cfg) |old| _ = mlx.mlx_fast_metal_kernel_config_free(old);
+        c.cfg = null;
+        const config = mlx.mlx_fast_metal_kernel_config_new();
+        const oq_shape = [_]c_int{ 1, hq, seq, 128 };
+        const ok_shape = [_]c_int{ 1, hk, seq, 128 };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &oq_shape, 4, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ok_shape, 4, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, (hq + hk) * seq * 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HQ", hq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HK", hk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "S", seq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RD", rd));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SCALED", if (ms != null) 1 else 0));
+        c.* = .{ .cfg = config, .key = key };
+        break :blk c;
+    };
+
+    const kernel = try getQkNormRope128WKernel();
+    // The unscaled variant never reads `ms` (SCALED == 0 guards the index),
+    // but the input slot must be bound — the norm weight stands in.
+    const inputs_arr = [_]mlx.mlx_array{ q_in, k_in, q_norm_w, k_norm_w, angles, ms orelse q_norm_w, eps_arr };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, slot.cfg.?, s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 2) return error.MetalKernelBadOutputCount;
+    var oq = mlx.mlx_array_new();
+    var ok = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&oq, outputs_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&ok, outputs_vec, 1));
+    if (!qk128w_fused_engaged) {
+        qk128w_fused_engaged = true;
+        log.info("[attn] fused QK-norm+RoPE (hd-128 wide) engaged: hq={d} hk={d} S={d} rd={d} scaled={}\n", .{ hq, hk, seq, rd, ms != null });
+    }
+    return .{ oq, ok };
+}
+
 // ── tests ──
 
 /// Composed reference for the fused QK-norm+RoPE tests: the EXACT shipped
@@ -779,6 +894,61 @@ test "ropeAngleRows hands back every array it builds, success path included" {
                 .{ mscale, k, base, after },
             );
             try testing.expectEqual(base, after);
+        }
+    }
+}
+
+test "qk norm rope fused hd-128 wide: bit-identical at qwen3 32q/8kv, rd 32/64/128, S 1..32" {
+    const s = mlx.gpuStream();
+    qk_fused_override = true;
+    defer qk_fused_override = null;
+    var prng = std.Random.DefaultPrng.init(0x128B);
+    const rnd = prng.random();
+
+    const hq: c_int = 32;
+    const hk: c_int = 8;
+    const eps: f32 = 1.0e-6;
+    const eps_arr = mlx.mlx_array_new_float(eps);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    const base = mlx.mlx_optional_float{ .value = 1000000.0, .has_value = true };
+    const no_freqs = mlx.mlx_array{ .ctx = null };
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+
+    for ([_]c_int{ 32, 64, 128 }) |rd| {
+        for ([_]c_int{ 1, 4, 16, 32 }) |seq| {
+            for ([_]c_int{ 0, 4091 }) |offset| {
+                const q_shape = [_]c_int{ 1, seq, hq, 128 };
+                const q = try gdnParityRand(rnd, &q_shape, 1.0, .bfloat16, s);
+                defer _ = mlx.mlx_array_free(q);
+                const k_shape = [_]c_int{ 1, seq, hk, 128 };
+                const k = try gdnParityRand(rnd, &k_shape, 1.0, .bfloat16, s);
+                defer _ = mlx.mlx_array_free(k);
+                const w_shape = [_]c_int{128};
+                const qw = try gdnParityRand(rnd, &w_shape, 1.0, .bfloat16, s);
+                defer _ = mlx.mlx_array_free(qw);
+                const kw = try gdnParityRand(rnd, &w_shape, 1.0, .bfloat16, s);
+                defer _ = mlx.mlx_array_free(kw);
+
+                const angles = try ropeAngleRows(s, rd, base, no_freqs, offset, seq, std.testing.allocator, 1.0, 1.0);
+                defer _ = mlx.mlx_array_free(angles);
+                const pair = (try fusedQkNormRope128Wide(s, q, k, qw, kw, angles, null, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
+                defer _ = mlx.mlx_array_free(pair[0]);
+                defer _ = mlx.mlx_array_free(pair[1]);
+
+                // Composed reference over the SAME inputs (norm → transpose → rope).
+                inline for (.{ .{ q, qw, pair[0] }, .{ k, kw, pair[1] } }) |case| {
+                    var n = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(n);
+                    try mlx.check(mlx.mlx_fast_rms_norm(&n, case[0], case[1], eps, s));
+                    var t = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(t);
+                    try mlx.check(mlx.mlx_transpose_axes(&t, n, &perm, 4, s));
+                    var r = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(r);
+                    try mlx.check(mlx.mlx_fast_rope(&r, t, rd, false, base, 1.0, offset, no_freqs, s));
+                    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(case[2], r, s));
+                }
+            }
         }
     }
 }

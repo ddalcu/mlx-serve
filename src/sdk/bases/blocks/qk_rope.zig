@@ -77,3 +77,17 @@ pub fn fused128(g: *Graph, q: Array, k: Array, q_norm: Array, k_norm: Array, ang
     };
     return out;
 }
+/// The hd-128 multi-row sibling: one dispatch norms, transposes and ropes q
+/// and k for S in 1..32 verify-width rows. No v stage — the caller keeps v on
+/// the composed path.
+pub fn fused128Rows(g: *Graph, q: Array, k: Array, q_norm: Array, k_norm: Array, ang: Array, ms: ?Array, eps_arr: Array, hq: c_int, hk: c_int, seq: c_int, rd: c_int) !?[2]Array {
+    const r = (qk_norm_rope.fusedQkNormRope128Wide(g.s, q, k, q_norm, k_norm, ang, ms, eps_arr, hq, hk, seq, rd) catch null) orelse return null;
+    var out: [2]Array = undefined;
+    for (r, 0..) |a, i| out[i] = if (a.ctx == null) a else g.adopt(a) catch |e| {
+        for (r[i + 1 ..]) |b| if (b.ctx != null) {
+            _ = mlx.mlx_array_free(b);
+        };
+        return e;
+    };
+    return out;
+}
