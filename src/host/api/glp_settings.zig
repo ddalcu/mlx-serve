@@ -39,14 +39,9 @@ const Body = struct {
     reload: bool = true,
 };
 
-fn resolveModelDir(stream: *Conn, path: []const u8) ?[]const u8 {
+fn resolveModelId(stream: *Conn, id: []const u8) ?[]const u8 {
     _ = stream;
     const registry = http_server.global_registry orelse return null;
-    const model_path = path["/v1/models/".len..];
-    if (model_path.len == 0 or !std.mem.endsWith(u8, model_path, "/glp-settings")) return null;
-    const raw_id = model_path[0 .. model_path.len - "/glp-settings".len];
-    var id_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const id = request_model.percentDecoded(&id_buf, raw_id) orelse return null;
     switch (request_model.resolveRequestModelId(registry, &request_model.g_model_aliases, id, "/v1/models/glp-settings")) {
         .id => |resolved| {
             if (registry.peek(resolved)) |lm| return lm.path;
@@ -55,6 +50,15 @@ fn resolveModelDir(stream: *Conn, path: []const u8) ?[]const u8 {
         },
         else => return null,
     }
+}
+
+fn resolveModelDir(stream: *Conn, path: []const u8) ?[]const u8 {
+    const model_path = path["/v1/models/".len..];
+    if (model_path.len == 0 or !std.mem.endsWith(u8, model_path, "/glp-settings")) return null;
+    const raw_id = model_path[0 .. model_path.len - "/glp-settings".len];
+    var id_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const id = request_model.percentDecoded(&id_buf, raw_id) orelse return null;
+    return resolveModelId(stream, id);
 }
 
 fn pathWithin(root: []const u8, path: []const u8) bool {
@@ -129,7 +133,11 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *Conn, path: []const u8) 
     };
     const armed = glp_stack.launchFor(model_dir);
     defer if (armed) |a| glp_stack.releaseVector(a.vector);
-    const body = try buildListBody(allocator, vectors, armed);
+    const body = buildListBody(allocator, vectors, armed) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "The model's saved GLP vector list is malformed", 500);
+        return;
+    };
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -308,8 +316,8 @@ pub fn handlePut(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, 
     try obj.put(allocator, "glp", vec_string.value);
     try root.value.object.put(allocator, model_dir, .{ .object = obj });
 
-        const new_body = try std.json.Stringify.valueAlloc(allocator, root.value, .{});
-defer allocator.free(new_body);
+    const new_body = try std.json.Stringify.valueAlloc(allocator, root.value, .{});
+    defer allocator.free(new_body);
     const tmp_path = try std.fmt.allocPrint(allocator, "{s}.web-tmp", .{file_path});
     defer allocator.free(tmp_path);
     try std.Io.Dir.cwd().writeFile(stream.io, .{ .sub_path = tmp_path, .data = new_body });
@@ -327,22 +335,24 @@ defer allocator.free(new_body);
             return;
         };
         if (registry.peekByPath(model_dir)) |lm| {
-            const scheduler = http_server.launch().global_scheduler orelse {
-                try sendResponse(stream, "200 OK", "application/json", "{\"saved\":true,\"reloaded\":false}");
-                return;
-            };
-            scheduler.unloadModel(lm.id) catch |err| {
-                log.warn("[glp-settings] reload unload failed: {s}\n", .{@errorName(err)});
-                try sendResponse(stream, "200 OK", "application/json", "{\"saved\":true,\"reloaded\":false}");
-                return;
-            };
-            const loaded = scheduler.ensureLoaded(lm.id) catch |err| {
-                log.warn("[glp-settings] reload failed: {s}\n", .{@errorName(err)});
-                try sendResponse(stream, "200 OK", "application/json", "{\"saved\":true,\"reloaded\":false}");
-                return;
-            };
-            scheduler.release(loaded);
-            reloaded = true;
+            if (lm.state == .ready) {
+                const scheduler = http_server.launch().global_scheduler orelse {
+                    try sendResponse(stream, "200 OK", "application/json", "{\"saved\":true,\"reloaded\":false}");
+                    return;
+                };
+                scheduler.unloadModel(lm.id) catch |err| {
+                    log.warn("[glp-settings] reload unload failed: {s}\n", .{@errorName(err)});
+                    try sendResponse(stream, "200 OK", "application/json", "{\"saved\":true,\"reloaded\":false}");
+                    return;
+                };
+                const loaded = scheduler.ensureLoaded(lm.id) catch |err| {
+                    log.warn("[glp-settings] reload failed: {s}\n", .{@errorName(err)});
+                    try sendResponse(stream, "200 OK", "application/json", "{\"saved\":true,\"reloaded\":false}");
+                    return;
+                };
+                scheduler.release(loaded);
+                reloaded = true;
+            }
         }
     }
     const response = try std.fmt.allocPrint(allocator, "{{\"saved\":true,\"reloaded\":{s}}}", .{if (reloaded) "true" else "false"});
@@ -364,9 +374,7 @@ pub fn handleVectorMeta(allocator: std.mem.Allocator, stream: *Conn, path: []con
     var model_buf: [std.fs.max_path_bytes]u8 = undefined;
     var model_dir: []const u8 = "";
     if (request_model.queryDecoded(&model_buf, path, "model")) |model_id| {
-        const settings_path = try std.fmt.allocPrint(allocator, "/v1/models/{s}/glp-settings", .{model_id});
-        defer allocator.free(settings_path);
-        model_dir = resolveModelDir(stream, settings_path) orelse "";
+        model_dir = resolveModelId(stream, model_id) orelse "";
     }
     if (vector_path.len == 0 or !allowedVectorPath(model_dir, vector_path)) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Vector path outside the allowed directories", 400);
@@ -401,9 +409,7 @@ pub fn handleVectorMeta(allocator: std.mem.Allocator, stream: *Conn, path: []con
         if (i > 0) try layer_str.append(allocator, ',');
         try layer_str.print(allocator, "{d}", .{l});
     }
-    const body = try std.fmt.allocPrint(allocator,
-        "{{\"ok\":true,\"mode\":\"project\",\"specVersion\":{d},\"rank\":1,\"orthonormal\":true,\"alphaDefault\":{d:.4},\"hookPoint\":{s},\"width\":{d},\"layers\":[{s}],\"baseModel\":{s},\"baseRevision\":{s},\"hashDeclared\":{s},\"hashVerified\":{s},\"name\":{s}}}",
-        .{ v.spec_version, v.alpha_default, hj, v.width, layer_str.items, bj, rj, if (v.hash_declared) "true" else "false", if (v.hash_verified) "true" else "false", nj });
+    const body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"mode\":\"project\",\"specVersion\":{d},\"rank\":1,\"orthonormal\":true,\"alphaDefault\":{d:.4},\"hookPoint\":{s},\"width\":{d},\"layers\":[{s}],\"baseModel\":{s},\"baseRevision\":{s},\"hashDeclared\":{s},\"hashVerified\":{s},\"name\":{s}}}", .{ v.spec_version, v.alpha_default, hj, v.width, layer_str.items, bj, rj, if (v.hash_declared) "true" else "false", if (v.hash_verified) "true" else "false", nj });
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }
