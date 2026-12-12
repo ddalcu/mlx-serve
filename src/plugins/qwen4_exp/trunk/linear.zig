@@ -35,13 +35,15 @@ const spliceVisionRows = @import("../../../sdk/vision/splice.zig").spliceVisionR
 pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
     if (self.outsideLinear(w)) |ext| return ext.matmul(x, self.s);
     if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, self.s);
-    const qp = self.quantParamsHinted(w, sc, lastDim(x));
+    const k = lastDim(x);
+    const qp = self.quantParamsHinted(w, sc, k);
     // A ternary 2-bit pack (bias == -scale on every weight) reads the 2-bit kernels; they decline other shapes.
     if (self.ternary_2bit) {
         if (try qmv_nax2.qmm(x, w, sc, bi, qp.bits, qp.group_size, self.s)) |y| return y;
         if (try qmv2.qmm(x, w, sc, bi, qp.bits, qp.group_size, true, false, self.s)) |y| return y;
     }
-    return qmatmulBits(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, self.s);
+    const solo = soloProjection(@import("../../../mlx/device.zig").device(), self.config.hidden_size, k orelse 0, mlx.mlx_array_size(x));
+    return @import("../../../sdk/blocks/linear/qmatmul.zig").qmatmulProjected(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, solo, self.s);
 }
 
 /// The logits projection: a dense bf16 head is `[vocab, hidden]`, projected through a transposed view.
@@ -352,4 +354,18 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
         try mlx.check(mlx.mlx_array_item_bool(&same, eq));
         try std.testing.expect(same);
     }
+}
+
+fn soloProjection(d: @import("../../../mlx/device.zig").Device, hidden: u32, k: u32, elems: usize) bool {
+    return d.nax and d.dies == 2 and hidden == 2048 and elems == k and (k == 512 or k == 2048 or k == 4096);
+}
+
+test "qwen4 solo projection only narrows whole passes on the dual-die NAX GPU" {
+    const d = @import("../../../mlx/device.zig").Device{ .nax = true, .dies = 2 };
+    for ([_]u32{ 512, 2048, 4096 }) |k| try std.testing.expect(soloProjection(d, 2048, k, k));
+    try std.testing.expect(!soloProjection(d, 2048, 2048, 4096));
+    try std.testing.expect(!soloProjection(d, 2048, 1856, 1856));
+    try std.testing.expect(!soloProjection(d, 4096, 4096, 4096));
+    try std.testing.expect(!soloProjection(.{ .nax = true }, 2048, 2048, 2048));
+    try std.testing.expect(!soloProjection(.{ .dies = 2 }, 2048, 2048, 2048));
 }

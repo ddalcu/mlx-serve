@@ -534,6 +534,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 try moePrefillRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts))
         else
             try moePrefillRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts));
+        var shared_tiles: ?gather_qmm_nax.Tiles = if (route_pack) |packed_rows| packed_rows.tiles else null;
+        var shared_tiles_bm: c_int = if (shared_tiles != null) 32 else 0;
+        defer if (shared_tiles) |t| t.deinit();
         var inv_order = if (route_pack) |value| value.inverse else mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(inv_order);
         var sorted_inds = if (route_pack) |value| value.sorted else mlx.mlx_array_new();
@@ -557,6 +560,14 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             if (!Once.logged) {
                 Once.logged = true;
                 log.info("[mtp-verify] fused verifier route packing engaged\n", .{});
+            }
+        } else if (shared_tiles != null) {
+            const Once = struct {
+                var logged = false;
+            };
+            if (!Once.logged) {
+                Once.logged = true;
+                log.info("[moe] fused decode routing and tile scan engaged (slots={d})\n", .{B});
             }
         } else {
             const Once = struct {
@@ -600,9 +611,6 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         // gather_qmm falls back to per-row gather_qmv (re-reading shared experts once per row),
         // whereas sortedGateUpPrompt + sortedGatherPrompt (bm=32) read each active expert once.
         const nax_prompt_batched = !self.spec_capture_ssm and !row_block and total_inds >= 128 and gate_experts > 0 and total_inds * 2 >= gate_experts;
-        var shared_tiles: ?gather_qmm_nax.Tiles = null;
-        var shared_tiles_bm: c_int = 0;
-        defer if (shared_tiles) |t| t.deinit();
         if (input_view == null and !self.verifyFeatureEnabled(.routing, skip_shared, B, S) and
             (row_block or nax_prompt_batched) and nax_available and gate_qp.mode == up_qp.mode and (gate_qp.mode == .affine or gate_qp.mode.isFp4()))
         {
@@ -618,7 +626,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 gate_qp.bits == up_qp.bits and gate_qp.group_size == up_qp.group_size)
             {
                 const sigtab = try @import("../../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(self.s);
-                if (nax_prompt_batched and mlx.mlx_array_dtype(sorted_inds) == .uint32 and
+                if (shared_tiles == null and nax_prompt_batched and mlx.mlx_array_dtype(sorted_inds) == .uint32 and
                     gather_qmm_nax.promptSupported(x_tok, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, sorted_inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), row_map))
                 {
                     const gu_plan = gather_qmm_nax.plan(total_inds, gate_experts, D, mlx.getShape(mw.switch_gate_w)[1], true);

@@ -151,8 +151,11 @@ pub fn scanTiles(idx: mlx.mlx_array, m: c_int, e: c_int, bm: c_int, s: mlx.mlx_s
     return .{ .tiles = tiles, .count = try outputAt(outs, 1), .max_tiles = max_tiles };
 }
 
-/// Caller frees the config.
+var mm_configs = @import("../../../mlx/kernel_cache.zig").QsaCfgCache(MmKey, 1){};
+
+/// Gate/up and down alternate every layer. Borrow until the next launch.
 fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
+    if (mm_configs.get(key)) |hit| return hit[0];
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const shape = [_]c_int{ key.rows, 1, key.n };
@@ -178,6 +181,7 @@ fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ESC", @intCast(key.esc)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "WEIGHTED", key.weighted));
     }
+    mm_configs.put(key, .{cfg});
     return cfg;
 }
 
@@ -252,7 +256,6 @@ fn launchMappedWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_ar
     // An absent scale binds the sigmoid table (a bf16 array past `constant`'s size); ESC keeps it unread.
     const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), pw, ps, biasArg(pb), t.tiles, t.count, params, sigtab, row_map, esc.gate orelse sigtab, esc.up orelse sigtab, wtArg(row_wt) };
     const cfg = try mmConfig(.{ .rows = m, .n = n, .k = k, .max_tiles = t.max_tiles, .plan = p, .bits = bits, .group = group, .mx = mx, .mapped = true, .paired = pair != null, .limit = if (pair) |v| v.limit else 0, .esc = esc.bits(), .weighted = row_wt.ctx != null });
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     return applyOne(try mapKernel(pair != null), &inputs, cfg, s);
 }
 
@@ -294,7 +297,6 @@ fn launchWithTiles(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     defer _ = mlx.mlx_array_free(params);
     const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), t.tiles, t.count, params };
     const cfg = try mmConfig(.{ .rows = m, .n = n, .k = k, .max_tiles = t.max_tiles, .plan = p, .bits = bits, .group = group, .mx = mx });
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     return applyOne(try kernel(false), &inputs, cfg, s);
 }
 
@@ -1651,13 +1653,18 @@ test "sortedGateUpPromptWithTiles and sortedGatherPromptWithTiles match separate
 
     const ref_act = (try sortedGateUpPrompt(x, row_map, gate.w, gate.sc, gate.bi, up.w, up.sc, up.bi, ids, sigtab, 0, 4, 64, false, true, s)) orelse return error.GateUpDeclined;
     defer _ = mlx.mlx_array_free(ref_act);
+    const before_gate = mm_configs.builds;
     const got_act = (try sortedGateUpPromptWithTiles(x, row_map, gate.w, gate.sc, gate.bi, up.w, up.sc, up.bi, ids, sigtab, 0, tiles, p.bm, 4, 64, false, true, s)) orelse return error.GateUpTilesDeclined;
     defer _ = mlx.mlx_array_free(got_act);
     try expectBitEqual(got_act, ref_act, s);
 
+    try std.testing.expect(before_gate > 0);
+    try std.testing.expectEqual(before_gate, mm_configs.builds);
     const ref_down = (try sortedGatherPrompt(ref_act, down.w, down.sc, down.bi, ids, 4, 64, false, true, s)) orelse return error.DownDeclined;
     defer _ = mlx.mlx_array_free(ref_down);
+    const before_down = mm_configs.builds;
     const got_down = (try sortedGatherPromptWithTiles(got_act, down.w, down.sc, down.bi, ids, tiles, p.bm, 4, 64, false, true, s)) orelse return error.DownTilesDeclined;
     defer _ = mlx.mlx_array_free(got_down);
     try expectBitEqual(got_down, ref_down, s);
+    try std.testing.expectEqual(before_down, mm_configs.builds);
 }
