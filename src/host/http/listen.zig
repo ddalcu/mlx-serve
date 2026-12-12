@@ -27,11 +27,6 @@ pub fn listenExclusive(io: std.Io, addr: std.Io.net.IpAddress) !std.Io.net.Serve
     var server = try addr.listen(io, .{ .reuse_address = true });
     errdefer server.deinit(io);
     try std.posix.setsockopt(server.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 0)));
-    const one: c_int = 1;
-    _ = std.c.setsockopt(server.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &one, @sizeOf(c_int));
-    if (comptime builtin.os.tag.isDarwin()) {
-        _ = std.c.setsockopt(server.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-    }
     return server;
 }
 
@@ -67,7 +62,6 @@ fn listenExclusiveLinux(addr: std.Io.net.IpAddress) !std.Io.net.Server {
     errdefer _ = std.c.close(fd);
     const one: c_int = 1;
     if (std.c.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, &one, @sizeOf(c_int)) != 0) return error.Unexpected;
-    _ = std.c.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &one, @sizeOf(c_int));
     switch (std.posix.errno(std.c.bind(fd, &sa.any, len))) {
         .SUCCESS => {},
         .ADDRINUSE => return error.AddressInUse,
@@ -189,12 +183,6 @@ test "startup: /health is 503 loading, a loopback client reads the load, the res
 test "listenExclusive: a second server cannot bind a port that is already listening" {
     var first = try listenExclusive(testing.io, .{ .ip4 = std.Io.net.Ip4Address.loopback(0) });
     defer first.deinit(testing.io);
-    if (comptime builtin.os.tag != .windows) {
-        var nodelay: c_int = 0;
-        var opt_len: std.posix.socklen_t = @sizeOf(c_int);
-        try testing.expectEqual(@as(c_int, 0), std.c.getsockopt(first.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &nodelay, &opt_len));
-        try testing.expect(nodelay != 0);
-    }
     try testing.expectError(error.AddressInUse, listenExclusive(testing.io, first.socket.address));
 }
 
