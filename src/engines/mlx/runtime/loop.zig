@@ -21,6 +21,7 @@ const EmbedRequest = @import("../media_encode.zig").EmbedRequest;
 const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
 const runEmbedRequest = @import("../media_encode.zig").runEmbedRequest;
 const Scheduler = @import("../scheduler.zig").Scheduler;
+const MAX_BATCH_GROUP = @import("../scheduler.zig").MAX_BATCH_GROUP;
 const Slot = @import("../slot.zig").Slot;
 const chatPass = @import("../step.zig").chatPass;
 const warm_requests = @import("../warm_requests.zig");
@@ -156,7 +157,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     //     so freeing per-slot KVCache + vision_embeddings + ssm_entries
     //     is safe here even though those slots' arrays might trigger
     //     real GPU memory release on refcount-zero.
-    var cleanup_batch: [16]*Slot = undefined;
+    var cleanup_batch: [MAX_BATCH_GROUP]*Slot = undefined;
     var cleanup_n: usize = 0;
     // 0b. Drain any pending vision/embed work. These run synchronously on
     //     behalf of conn threads waiting in `encodeVision` /

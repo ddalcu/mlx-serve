@@ -4,6 +4,7 @@
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const QsaCfgCache = @import("../../../mlx/kernel_cache.zig").QsaCfgCache;
 const verifySharedCapable = @import("../linear/verify_projection.zig").verifySharedCapable;
 const verifySharedHardware = @import("../linear/verify_projection.zig").verifySharedHardware;
@@ -89,13 +90,15 @@ pub fn verifyExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.m
     return expertReduceApply(s, down, inverse, scores, &verify_expert_reduce_cfgs);
 }
 
-/// The verify reduction at prefill widths, on every GPU: it only removes the
+/// The verify reduction at prefill and NAX batched-decode widths: it removes the
 /// [B*S*K, hidden] unsorted and weighted intermediates.
 pub fn moePrefillExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, scores: mlx.mlx_array) !?mlx.mlx_array {
     if (scores.ctx == null) return null;
     const ss = mlx.getShape(scores);
-    // Verify widths (<= 32 tokens) keep verifyExpertReduce's own gates.
-    if (ss.len != 3 or ss[0] * ss[1] <= 32) return null;
+    if (ss.len != 3) return null;
+    // Verify widths (B==1, S<=32) keep verifyExpertReduce's own gates; NAX batched decode (B>8, S==1) rides this arm too.
+    const batched_decode = ss[1] == 1 and ss[0] > 8 and naxAvailable();
+    if (!batched_decode and ss[0] * ss[1] <= 32) return null;
     if (mlx.cudaAvailable()) return @import("moe_prefill_cuda.zig").weightedSum(s, down, inverse, scores);
     return expertReduceApply(s, down, inverse, scores, &prefill_expert_reduce_cfgs);
 }
@@ -245,11 +248,20 @@ fn prefillRouteApply(s: mlx.mlx_stream, kernel: mlx.mlx_fast_metal_kernel, input
 /// `verifyRoutePack`'s outputs at prefill widths, where its all-pairs rank is
 /// quadratic. Ties keep input order, which is what MLX's argsort does.
 pub fn moePrefillRoutePack(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, experts: c_int) !?VerifyRoutePack {
+    return routePackCounting(s, ids, top_k, experts, 33);
+}
+
+/// Counting-sort route pack for NAX batched decode (`B > 8, S == 1`), avoiding double argsort at C=16/32.
+pub fn moeBatchedRoutePack(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, experts: c_int) !?VerifyRoutePack {
+    if (!naxAvailable()) return null;
+    return routePackCounting(s, ids, top_k, experts, 9);
+}
+
+fn routePackCounting(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, experts: c_int, min_tokens: c_int) !?VerifyRoutePack {
     if (!mlx.streamIsGpu(s) or ids.ctx == null or mlx.mlx_array_dtype(ids) != .uint32) return null;
     if (top_k < 1 or experts < 1 or experts > 1024) return null;
     const shape = mlx.getShape(ids);
-    // Verify widths (<= 32 tokens) keep verifyRoutePack's own gates.
-    if (shape.len != 1 or @mod(shape[0], top_k) != 0 or @divTrunc(shape[0], top_k) <= 32) return null;
+    if (shape.len != 1 or @mod(shape[0], top_k) != 0 or @divTrunc(shape[0], top_k) < min_tokens) return null;
     const n = shape[0];
     const blocks = @divTrunc(n + PREFILL_ROUTE_BLOCK - 1, PREFILL_ROUTE_BLOCK);
     const hist = try prefillRouteKernel(0, "prefill_route_hist", &.{"ids"}, &.{"counts"}, PREFILL_ROUTE_HIST_SOURCE);

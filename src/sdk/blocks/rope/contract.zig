@@ -28,6 +28,20 @@ fn launch128(comptime m: u32) metal.Launch {
     };
 }
 
+/// The hd-128 multi-row arm: same input slots and thread-limit records as the
+/// single-row launch (its per-thread work is the same instruction stream).
+fn launch128w(comptime m: u32) metal.Launch {
+    return .{
+        .name = "mlxserve_qk_norm_rope_128w",
+        .inputs = &.{ "q", "k", "qw", "kw", "angles", "ms", "eps" },
+        .outputs = &.{ "oq", "ok" },
+        .source = qk.QK_NORM_ROPE_128W_SOURCE,
+        .tg_bytes = 0,
+        .m1 = m,
+        .m2 = m,
+    };
+}
+
 /// Threadgroup bytes: `local_sums[32]` + `local_inv[1]` (f32) and the staged row `nrm[256]` (2-byte T).
 fn launch256(comptime m: u32) metal.Launch {
     return .{
@@ -50,6 +64,7 @@ const OFFSET: c_int = 4093;
 /// are the positions S; the head counts are fixed.
 const Config = struct {
     wide: bool,
+    hd: usize = 128,
     dt: mlx.mlx_dtype = .bfloat16,
     hq: usize = 0,
     hk: usize,
@@ -86,7 +101,7 @@ const QkRope = struct {
     }
 
     fn hd(self: *const QkRope) usize {
-        return if (self.cfg.wide) 256 else 128;
+        return if (self.cfg.wide) self.cfg.hd else 128;
     }
 
     /// (q heads, k heads, v heads, positions) at `shape`.
@@ -115,18 +130,22 @@ const QkRope = struct {
             return g;
         }
         if (s < 1 or s > 32) return null;
-        var g = metal.Geometry{ .grid = .{ (hq + hk + hv) * s * 64, 1, 1 }, .tg = .{ 64, 1, 1 } };
-        g.out(&.{ 1, hq, s, 256 }, c.dt);
-        g.out(&.{ 1, hk, s, 256 }, c.dt);
-        g.out(&.{ 1, @max(hv, 1), if (hv > 0) s else 1, 256 }, c.dt);
-        if (hv == 0) g.unread = 0b100;
+        const n: c_int = @intCast(c.hd);
+        const lanes: c_int = @divExact(n, 4);
+        var g = metal.Geometry{ .grid = .{ (hq + hk + hv) * s * lanes, 1, 1 }, .tg = .{ lanes, 1, 1 } };
+        g.out(&.{ 1, hq, s, n }, c.dt);
+        g.out(&.{ 1, hk, s, n }, c.dt);
+        if (n == 256) {
+            g.out(&.{ 1, @max(hv, 1), if (hv > 0) s else 1, 256 }, c.dt);
+            if (hv == 0) g.unread = 0b100;
+        }
         g.dtype("T", c.dt);
         g.int("HQ", hq);
         g.int("HK", hk);
-        g.int("HV", hv);
+        if (n == 256) g.int("HV", hv);
         g.int("S", s);
         g.int("RD", c.rd);
-        g.flag("NORM", c.norm);
+        if (n == 256) g.flag("NORM", c.norm) else g.int("SCALED", @intFromBool(c.scaled));
         return g;
     }
 
@@ -193,6 +212,14 @@ const QkRope = struct {
         const s: c_int = @intCast(d[3]);
         const q = try rig.input(dt, &.{ 1, s, @intCast(d[0]), n }, self.q);
         const k = try rig.input(dt, &.{ 1, s, @intCast(d[1]), n }, self.k);
+        if (c.hd == 128) {
+            const qw = try rig.input(dt, &.{n}, self.qw);
+            const kw = try rig.input(dt, &.{n}, self.kw);
+            // The unscaled arm binds the q norm weight in the mscale slot, as the wrapper does.
+            const ms = if (c.scaled) try rig.input(dt, &.{n}, self.ms) else qw;
+            self.args[0..7].* = .{ q, k, qw, kw, ang, ms, eps };
+            return;
+        }
         const v = if (d[2] > 0) try rig.input(dt, &.{ 1, s, @intCast(d[2]), n }, self.v) else k;
         const qw = if (c.norm) try rig.input(dt, &.{n}, self.qw) else q;
         const kw = if (c.norm) try rig.input(dt, &.{n}, self.kw) else k;
@@ -201,7 +228,7 @@ const QkRope = struct {
     }
 
     fn nargs(self: *const QkRope) usize {
-        return if (self.cfg.wide) 8 else 7;
+        return if (self.cfg.wide and self.cfg.hd == 256) 8 else 7;
     }
 
     pub fn run(self: *QkRope) !void {
@@ -277,7 +304,7 @@ const QkRope = struct {
         for (0..parts) |which| {
             const nh: c_int = @intCast(d[which]);
             const src = if (c.wide) x[which] else try g.reshape(x[which], &.{ 1, 1, nh, n });
-            const w = if (c.wide) x[3 + which] else x[2 + which];
+            const w = if (c.wide and c.hd == 256) x[3 + which] else x[2 + which];
             const normed = if (c.norm or which == 2) try g.rmsNorm(src, w, EPS) else src;
             const t = try g.transpose(normed, &.{ 0, 2, 1, 3 });
             const roped = if (which == 2 or c.rd == 0) t else try g.rope(t, @intCast(c.rd), BASE, self.offset);
@@ -295,6 +322,13 @@ const QkRope = struct {
         const none = mlx.mlx_array{ .ctx = null };
         if (!c.wide) {
             const got = (try qk.fusedQkNormRope(s, x[0], x[1], x[2], x[3], x[4], if (c.scaled) x[5] else null, x[6], @intCast(d[0]), @intCast(d[1]), @intCast(c.rd))) orelse return error.Declined;
+            defer for (got) |o| {
+                _ = mlx.mlx_array_free(o);
+            };
+            return self.rig.bytesOf(&got);
+        }
+        if (c.hd == 128) {
+            const got = (try qk.fusedQkNormRope128Wide(s, x[0], x[1], x[2], x[3], x[4], if (c.scaled) x[5] else null, x[6], @intCast(d[0]), @intCast(d[1]), @intCast(d[3]), @intCast(c.rd))) orelse return error.Declined;
             defer for (got) |o| {
                 _ = mlx.mlx_array_free(o);
             };
@@ -348,15 +382,25 @@ fn positions(comptime list: []const usize) []const Shape {
     return &final;
 }
 
+/// hd 128 multi-row: rows = positions.
+fn positions128(comptime list: []const usize) []const Shape {
+    comptime var out: [list.len]Shape = undefined;
+    inline for (list, 0..) |r, i| out[i] = .{ .rows = r, .n = 1, .k = 128 };
+    const final = out;
+    return &final;
+}
+
 const qwen_rd32 = Config{ .wide = false, .hk = 2, .rd = 32 };
 const laguna_yarn = Config{ .wide = false, .hk = 4, .rd = 64, .scaled = true };
 const sliding_rd128 = Config{ .wide = false, .hk = 2, .rd = 128 };
 const nope_rd0 = Config{ .wide = false, .hk = 4, .rd = 0 };
-const qwen35_bf16 = Config{ .wide = true, .hq = 24, .hk = 4, .rd = 64 };
-const qwen35_f16 = Config{ .wide = true, .dt = .float16, .hq = 24, .hk = 4, .rd = 64 };
-const gemma_v_rd256 = Config{ .wide = true, .hq = 8, .hk = 2, .hv = 2, .rd = 256 };
-const gemma_v_rd64 = Config{ .wide = true, .hq = 8, .hk = 2, .hv = 2, .rd = 64 };
-const spark_rope_only = Config{ .wide = true, .hq = 16, .hk = 4, .rd = 256, .norm = false };
+const qwen35_bf16 = Config{ .wide = true, .hd = 256, .hq = 24, .hk = 4, .rd = 64 };
+const qwen35_f16 = Config{ .wide = true, .hd = 256, .dt = .float16, .hq = 24, .hk = 4, .rd = 64 };
+const gemma_v_rd256 = Config{ .wide = true, .hd = 256, .hq = 8, .hk = 2, .hv = 2, .rd = 256 };
+const gemma_v_rd64 = Config{ .wide = true, .hd = 256, .hq = 8, .hk = 2, .hv = 2, .rd = 64 };
+const spark_rope_only = Config{ .wide = true, .hd = 256, .hq = 16, .hk = 4, .rd = 256, .norm = false };
+const qwen3_w128 = Config{ .wide = true, .hd = 128, .hq = 32, .hk = 8, .rd = 128 };
+const qwen3_w128_yarn = Config{ .wide = true, .hd = 128, .hq = 32, .hk = 8, .rd = 64, .scaled = true };
 
 const registrations = .{
     .{ "qk_norm_rope bf16 (rd 32)", qwen_rd32, heads(&.{ 8, 16 }), launch128(832) },
@@ -368,6 +412,8 @@ const registrations = .{
     .{ "qk_norm_rope_256 bf16 (8q/2kv + v, rd 256)", gemma_v_rd256, positions(&.{1}), launch256(1024) },
     .{ "qk_norm_rope_256 bf16 (8q/2kv + v, rd 64)", gemma_v_rd64, positions(&.{1}), launch256(1024) },
     .{ "qk_norm_rope_256 bf16 (rope only, rd 256)", spark_rope_only, positions(&.{1}), launch256(1024) },
+    .{ "qk_norm_rope_128w bf16 (32q/8kv, rd 128)", qwen3_w128, positions128(&.{ 1, 4, 16, 32 }), launch128w(832) },
+    .{ "qk_norm_rope_128w bf16 (32q/8kv, rd 64, YaRN mscale)", qwen3_w128_yarn, positions128(&.{ 1, 8, 32 }), launch128w(928) },
 };
 
 // ── DINOv3: rotate-half RoPE on the patch tokens + heads-major layout ──

@@ -71,6 +71,30 @@ const nax_split_launch: metal.Launch = .{
     .min_gen = 17,
 };
 
+const nax_split_2seg_launch: metal.Launch = .{
+    .name = "msv_qsa_nax_split_2seg",
+    .inputs = &.{ "q", "pk", "pv", "k", "v", "scl", "blocks" },
+    .outputs = &.{ "pacc", "pml" },
+    .source = gather.QSA_NAX_SOURCE,
+    .header = sparse.QSA_NAX_SPLIT_2SEG_HEADER,
+    .contiguous = false,
+    .tg_bytes = sparse.qsa_nax_split_tg_bytes,
+    .offline = false,
+    .min_gen = 17,
+};
+
+const dsplit_2seg_launch: metal.Launch = .{
+    .name = "msv_attn_qsa256_dsplit_2seg",
+    .inputs = &.{ "q", "scl", "blocks", "kq", "vq", "pk", "pv" },
+    .outputs = &.{ "pacc", "pml" },
+    .source = sparse.QSA_ATTN_D_2SEG_SOURCE,
+    .header = gather.ATTN_QSA256_2SEG_HEADER,
+    .contiguous = false,
+    .tg_bytes = split_tg,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
 const split_launches = [_]metal.Launch{
     .{ .name = "msv_attn_qsa256_dsplit", .inputs = &.{ "q", "scl", "blocks", "kq", "vq" }, .outputs = &.{ "pacc", "pml" }, .source = sparse.QSA_ATTN_D_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = split_tg, .m1 = 1024, .m2 = 1024 },
     .{ .name = "msv_attn_qsa256_qsplit", .inputs = &.{ "q", "scl", "blocks", "kq", "ksc", "kbi", "vq", "vsc", "vbi" }, .outputs = &.{ "pacc", "pml" }, .source = sparse.QSA_ATTN_Q_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = split_tg, .m1 = 1024, .m2 = 1024 },
@@ -133,6 +157,7 @@ const Split = struct {
     launch: *const metal.Launch,
     kv: Kv,
     nax: bool = false,
+    two_seg: bool = false,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     q: []f64 = &.{},
@@ -156,6 +181,10 @@ const Split = struct {
 
     fn initNax(a: std.mem.Allocator) Split {
         return .{ .rig = metal.Rig.init(a), .launch = &nax_split_launch, .kv = .dense, .nax = true, .arena = .init(a) };
+    }
+
+    fn initDenseTwoSeg(a: std.mem.Allocator, nax: bool) Split {
+        return .{ .rig = metal.Rig.init(a), .launch = if (nax) &nax_split_2seg_launch else &dsplit_2seg_launch, .kv = .dense, .nax = nax, .two_seg = true, .arena = .init(a) };
     }
 
     fn nsFor(self: *const Split, rows: usize) usize {
@@ -383,6 +412,34 @@ const Split = struct {
         const st = rig.stream();
         const capc: c_int = @intCast(self.cap());
         const kvn: c_int = @intCast(self.shape.n);
+        if (self.two_seg) {
+            std.debug.assert(self.kv == .dense);
+            const a = self.arena.allocator();
+            const tl: usize = @max(@as(usize, 17), @min(self.shape.n / 4, @as(usize, 67)));
+            const pl = self.shape.n - tl;
+            const pcap = pl + SPARE;
+            const tcap = tl + SPARE;
+            const pbuf = try a.alloc(f64, HK * pcap * BD);
+            const tbuf = try a.alloc(f64, HK * tcap * BD);
+            // Output order: tail K, tail V, prefix K, prefix V (matches dsplit_2seg: kq, vq, pk, pv).
+            for ([_]*Cache{ &self.k, &self.v }, 0..) |c, ki| {
+                @memset(pbuf, 0);
+                @memset(tbuf, 0);
+                for (0..HK) |g| {
+                    @memcpy(pbuf[g * pcap * BD ..][0 .. pl * BD], c.vals[g * self.cap() * BD ..][0 .. pl * BD]);
+                    @memcpy(tbuf[g * tcap * BD ..][0 .. tl * BD], c.vals[(g * self.cap() + pl) * BD ..][0 .. tl * BD]);
+                }
+                const pf = try rig.input(.bfloat16, &.{ 1, HK, @intCast(pcap), BD }, pbuf);
+                const tf = try rig.input(.bfloat16, &.{ 1, HK, @intCast(tcap), BD }, tbuf);
+                views[ki] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&views[ki], tf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(tl), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+                views[2 + ki] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&views[2 + ki], pf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(pl), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+                out[ki] = views[ki];
+                out[2 + ki] = views[2 + ki];
+            }
+            return 4;
+        }
         var full: [6]mlx.mlx_array = undefined;
         var width: [6]c_int = undefined;
         var n: usize = 0;
@@ -412,7 +469,11 @@ const Split = struct {
 
     pub fn run(self: *Split) !void {
         if (self.nax) {
-            try self.rig.launch(self.launch, self.geometry(self.shape).?, &.{ self.args[0], self.args[3], self.args[4], self.args[1], self.args[2] });
+            if (self.two_seg) {
+                try self.rig.launch(self.launch, self.geometry(self.shape).?, &.{ self.args[0], self.args[5], self.args[6], self.args[3], self.args[4], self.args[1], self.args[2] });
+            } else {
+                try self.rig.launch(self.launch, self.geometry(self.shape).?, &.{ self.args[0], self.args[3], self.args[4], self.args[1], self.args[2] });
+            }
             return;
         }
         try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.n_args]);
@@ -588,7 +649,16 @@ const Split = struct {
         try self.rig.launch(&merge_launch, Merge.geometryAt(.{ .rows = self.shape.rows, .n = BD, .k = NS }).?, &.{ pa, pm });
         const ours = try a.dupe(u8, self.rig.outputBytes());
         errdefer a.free(ours);
-        var view: DenseKVView = .{ .k = self.args[3], .v = self.args[4], .owned = false };
+        var view: DenseKVView = if (self.two_seg) .{
+            .k = .{ .ctx = null },
+            .v = .{ .ctx = null },
+            .owned = false,
+            .prefix_k = self.args[5],
+            .prefix_v = self.args[6],
+            .tail_k = self.args[3],
+            .tail_v = self.args[4],
+            .has_split_prefix = true,
+        } else .{ .k = self.args[3], .v = self.args[4], .owned = false };
         if (self.kv != .dense) view = .{
             .k = .{ .ctx = null },
             .v = .{ .ctx = null },
@@ -987,6 +1057,23 @@ pub fn register(set: *kc.Set) !void {
         .known = nan_split,
         .nax = true,
     }, null);
+    try set.add(Split, .initDenseTwoSeg(set.a, true), .{
+        .name = "qsa_nax_split_2seg bf16 cache (verify widths, shared-prefix NAX split-K)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .served = nax_split_served,
+        .known = nan_split,
+        .nax = true,
+    }, null);
+    try set.add(Split, .initDenseTwoSeg(set.a, false), .{
+        .name = "qsa_attn dsplit_2seg bf16 cache (verify widths, shared-prefix 16 splits)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .served = served,
+        .known = nan_split,
+    }, null);
     inline for (.{ Kv.dense, Kv.q8, Kv.q4 }) |kv| {
         try set.add(Split, .init(set.a, kv), .{
             .name = "qsa_attn split " ++ switch (kv) {
@@ -1049,10 +1136,33 @@ test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cac
                 try std.testing.expectEqualSlices(u8, got[1], got[0]);
             }
         }
+        {
+            var p2 = Split.initDenseTwoSeg(a, false);
+            defer p2.deinit();
+            for (served) |shape| {
+                try std.testing.expect(try p2.prepare(shape, .random, shape.n + 7));
+                const got = try p2.chained();
+                defer a.free(got[0]);
+                try std.testing.expectEqualSlices(u8, got[1], got[0]);
+            }
+        }
     }
     // On M5+ NAX, chained `msv_qsa_nax_split` + `msv_attn_qsa256_qmerge` matches `qsaSparseAttn` byte for byte
-    // across narrow (NSPLIT=32) and wide (NSPLIT=16) verify shapes.
+    // across narrow (NSPLIT=32) and wide (NSPLIT=16) verify shapes (both contiguous and two-segment).
     if (gather.qsaNaxReady()) {
+        {
+            var p2 = Split.initDenseTwoSeg(a, true);
+            defer p2.deinit();
+            for ([_]Shape{
+                .{ .rows = 3, .n = 4096, .k = 512 },
+                .{ .rows = 8, .n = 9000, .k = 512 },
+            }) |shape| {
+                try std.testing.expect(try p2.prepare(shape, .random, shape.n + shape.rows + 13));
+                const got = try p2.chained();
+                defer a.free(got[0]);
+                try std.testing.expectEqualSlices(u8, got[1], got[0]);
+            }
+        }
         for ([_]Shape{
             .{ .rows = 3, .n = 4096, .k = 512 },
             .{ .rows = 8, .n = 9000, .k = 512 },

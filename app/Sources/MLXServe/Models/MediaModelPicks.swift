@@ -89,6 +89,7 @@ extension MusicModelPreset {
         case .minimaxMusic3: return "Best for full songs with vocals"
         case .yue2: return "Best for editable songs (score + vocals)"
         case .heartmula: return "Best for multilingual songs from tags (Apache-2.0)"
+        case .acemusic: return "Plans the song for you (ACE Music)"
         }
     }
 }

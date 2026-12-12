@@ -561,8 +561,10 @@ pub const Dsv41Model = struct {
     /// Tensor parallel: every rank holds its slice of the DSpark stages and its rows of the Markov head, and drafts with
     /// rank 0 (`InitOpts.draft_shard`).
     draft_shard: bool = false,
-    /// `moeFused`'s unit expand at rows 1..`dkern.max_rows` (`.pre` the zero stream), made once at load.
-    tp_units: [dkern.max_rows]Split = undefined,
+    /// `moeFused`'s unit expand at rows 1..`dkern.moe_fp4.max_rows` (`.pre` the zero stream), made once at load.
+    tp_units: [dkern.moe_fp4.max_rows]Split = undefined,
+    /// The most rows `moeFused` takes (`InitOpts.tp_moe_rows`): rank 0's cap, the same on every rank.
+    tp_moe_rows: usize = tp_moe_cap,
     /// `dec_state`'s identity: a snapshot names the state it was taken of. Set from `gens` whenever `dec_state` is
     /// replaced, so a state parked by its slot and swapped back in keeps its own.
     state_gen: u64 = 0,
@@ -712,8 +714,8 @@ pub const Dsv41Model = struct {
 /// CED (the tech report's causal encoder-decoder): the decoder's first layer, when the layout has one. Every layer from
 /// the last KV source on reads ratio-1 rows, so a prefill chunk runs them over its last `sliding_window` rows only.
 /// Engram layers must sit in the encoder and the DSpark targets in the decoder, where the rows they read exist.
-/// The fused decode kernels a layer's rows (up to `dkern.max_rows`) take where they serve the shapes and formats; a null
-/// kernel keeps today's chain for its stretch.
+/// The fused decode kernels a layer's rows (up to `dkern.max_rows`; the mxfp4 MoE on a tensor rank up to `region_rows`)
+/// take where they serve the shapes and formats; a null kernel keeps today's chain for its stretch.
 pub const Dec = struct {
     in_proj: ?dkern.in_proj.Kernels = null,
     idx_score: ?dkern.idx_score.Kernels = null,
@@ -1954,6 +1956,9 @@ pub const InitOpts = struct {
     tp: ?Shard = null,
     /// How the tensor sums carry their parts: rank 0's `tpSumWanted`, the same on every rank.
     tp_sum: TpSumMode = .auto,
+    /// The most rows a tensor rank's fused mxfp4 MoE takes: a worker's from rank 0's plan, null for rank 0's own
+    /// `tpMoeRowsWanted`.
+    tp_moe_rows: ?usize = null,
     /// Tensor parallel: the weights hold this rank's slice of the DSpark stages too (`Shard.stages`), so every rank
     /// loads them and drafts with rank 0, summing each stage's attention and MoE; the Markov head splits by vocabulary
     /// rows as the LM head does, and each Markov step gathers every rank's best row (`vocabArgmax`).
@@ -2032,6 +2037,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.pair = opts.pair;
     m.tp = opts.tp;
     m.tp_sum = opts.tp_sum;
+    m.tp_moe_rows = opts.tp_moe_rows orelse tpMoeRowsWanted();
     m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
     m.streamed_experts = opts.streamed_experts;
     m.quant = opts.quant;
@@ -2188,7 +2194,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // twin in their place).
     if (m.attn_gather != null) try warmRing(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, DSpark {d} stages{s}{s}\n", .{ n_layers, m.engrams.len, n_stages, if (opts.quant != null) ", weights on " else "", if (opts.quant) |q| q.name() else "" });
-    if (m.dec.moe_fp4 != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
+    if (m.dec.moe_fp4 != null) {
+        if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
+    }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
     return m;
 }
@@ -4285,7 +4293,8 @@ pub fn ffnDecode(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: 
     const sgu = ly.shared_gu orelse return null;
     const dn = &ly.experts.down;
     const sdn = &ly.shared[2];
-    if (m.dec.moe_fp4) |kf| if (try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, idx, wts)) |act|
+    // One Mac keeps its compiled chain past a verify block's rows: the launches are measured wider only on a tensor rank.
+    if (m.dec.moe_fp4) |kf| if (dim(h, 0) <= dkern.max_rows) if (try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, idx, wts)) |act|
         if (try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, x1, sp)) |y| return y;
     if (m.dec.moe_up) |ku| if (m.dec.moe_down) |kd| if (ly.experts.views) |v| if (try dkern.moe_up.moeUp(sc, m, ku, ly, h, idx, wts)) |act|
         if (try dkern.moe_down.moeDown(sc, kd, m.dec.moe_down_rb, &v[1], sdn, act, idx, x1, sp)) |y| return y;
@@ -4890,6 +4899,24 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
 /// (JACCL accumulates in f32 and rounds once); `bf16` does so at any size; `f32` sums a wider part wider past a pair.
 pub const TpSumMode = enum(u8) { auto, bf16, f32 };
 
+/// The most rows a tensor rank's fused mxfp4 MoE takes (`moeFused`): a whole decode batch. A worker refuses a plan past it.
+pub const tp_moe_cap: usize = dkern.moe_fp4.max_rows;
+
+/// Rank 0's cap, which its plan carries so every rank takes the launches (bf16 parts) or the chain (f32 parts) at the
+/// same rows. Without NAX the routed chain catches the launches past 8 rows, so those GPUs stop there.
+pub fn tpMoeRowsFor(nax: bool) usize {
+    return if (nax) tp_moe_cap else 8;
+}
+
+pub fn tpMoeRowsWanted() usize {
+    return tpMoeRowsFor(device.naxAvailable());
+}
+
+test "dsv41 tensor MoE cap: a whole decode batch with NAX, 8 rows without" {
+    try std.testing.expectEqual(tp_moe_cap, tpMoeRowsFor(true));
+    try std.testing.expectEqual(@as(usize, 8), tpMoeRowsFor(false));
+}
+
 /// Rank 0's `DSV41_TP_SUM`; its plan carries the mode to the workers, so every rank hands the collective one dtype.
 /// A value it does not know refuses the load, as a worker refuses a mode it does not know.
 pub fn tpSumWanted() !TpSumMode {
@@ -4930,7 +4957,7 @@ pub fn tpSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
 
 /// The routed and shared experts this process holds over routed rows: the whole MoE, or one rank's slice of it. f32
 /// at decode width, so the ranks' sum rounds once; the activation dtype past it.
-fn moePartial(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
+pub fn moePartial(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
     if (dim(x, 0) > region_rows) return moePrefill(sc, m, ly, x, idx, wts, try shared(sc, m, ly, x));
     return sc.add(try routed(sc, m, ly, x, idx, wts), try sc.astype(try shared(sc, m, ly, x), .float32));
 }
@@ -5453,10 +5480,12 @@ fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *con
     return hcExpand(sc, p[0], y, &.{ .pre = p[1], .post = p[2], .comb = p[3] });
 }
 
-/// The routed and shared rows this rank holds on the fused mxfp4 launches (`[R, dim]`), or null where they decline:
-/// the down launch's hc expand over one copy with no residual and a unit post is the MoE output itself.
-fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
+/// The routed and shared rows this rank holds on the fused mxfp4 launches (`[R, dim]`), or null where they decline or R
+/// passes the group's cap (`tp_moe_rows`): the down launch's hc expand over one copy with no residual and a unit post
+/// is the MoE output itself.
+pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
     const kf = m.dec.moe_fp4 orelse return null;
+    if (dim(h, 0) > m.tp_moe_rows) return null;
     const act = try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, idx, wts) orelse return null;
     const R = dim(h, 0);
     const one = &m.tp_units[R - 1];
@@ -10794,6 +10823,72 @@ test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives
         }
     }
     try testing.expect(worst / peak < 1e-5);
+}
+
+test "dsv41 router mem16: the wide router's memory-fed launch gives the fragment launch's logits and routes, word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const ops = @import("../../mlx/ops.zig");
+    const gpa = testing.allocator;
+    const s = mlx.gpuStream();
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    m.cfg = .{};
+    m.route_kernel = try buildKernel("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
+    var key = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_key(&key, 71));
+    _ = try sc.keep(key);
+    var wr = mlx.mlx_array_new();
+    var ly: Layer = undefined;
+    ly.gate_w = try sc.res(mlx.mlx_random_normal(&wr, &[_]c_int{ 384, 5120 }, 2, .float16, 0, 0.02, key, s), &wr);
+    ly.gate_bias = try sc.astype(try bfRandom(&sc, 70, &.{ 1, 384 }, 0, 0.1), .float32);
+    ly.gate_bias_vl = null;
+    ly.top_k = 6;
+    for ([_]c_int{ 1707, 2048, 8192, 16383 }, 0..) |rows, k| {
+        const x = try bfRandom(&sc, 72 + k, &.{ rows, 5120 }, 0, 1);
+        const want = try sc.keep((try ggemm.routerArm(s, x, ly.gate_w, true, .frag)).?);
+        const got = try gateLogits(&sc, &m, &ly, x);
+        try ops.expectBitEqual(got, want);
+        const rw = try routeFrom(&sc, &m, &ly, want, none);
+        const rg = try routeFrom(&sc, &m, &ly, got, none);
+        try ops.expectBitEqual(rg.idx, rw.idx);
+        try ops.expectBitEqual(rg.wts, rw.wts);
+        // The memory-fed calls' destination halves swapped must move the words: the launch took those calls.
+        const planted = try hostF32(try sc.keep((try ggemm.routerArm(s, x, ly.gate_w, true, .planted)).?));
+        defer gpa.free(planted);
+        const frag = try hostF32(want);
+        defer gpa.free(frag);
+        try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(planted), std.mem.sliceAsBytes(frag)));
+    }
+    // Below 1,707 rows MLX runs its split K and the router keeps the chain.
+    try testing.expect(try ggemm.router(s, try bfRandom(&sc, 80, &.{ 1706, 5120 }, 0, 1), ly.gate_w, true) == null);
+    // Other float types load fragments in both launches.
+    const xs = try bfRandom(&sc, 81, &.{ 2048, 5120 }, 0, 1);
+    for ([_][2]mlx.mlx_dtype{ .{ .float32, .float16 }, .{ .bfloat16, .bfloat16 }, .{ .float16, .float16 }, .{ .bfloat16, .float32 } }) |dts| {
+        const xt = try sc.astype(xs, dts[0]);
+        const wt = try sc.astype(ly.gate_w, dts[1]);
+        const want = try sc.keep((try ggemm.routerArm(s, xt, wt, true, .frag)).?);
+        try ops.expectBitEqual(try sc.keep((try ggemm.router(s, xt, wt, true)).?), want);
+    }
+    if (!dkern.ubenchOn()) return;
+    const xb = try bfRandom(&sc, 79, &.{ 8192, 5120 }, 0, 1);
+    for ([_]ggemm.Arm{ .frag, .shipped, .frag, .shipped }) |arm| {
+        var ms: [5]f64 = undefined;
+        for (0..6) |rep| {
+            var bsc = Scope.init(gpa, s);
+            defer bsc.deinit();
+            var outs: [8]A = undefined;
+            for (&outs) |*o| o.* = try bsc.keep((try ggemm.routerArm(s, xb, ly.gate_w, true, arm)).?);
+            _ = mlx.mlx_synchronize(s);
+            const t0 = monoUs();
+            try evalAll(&outs);
+            _ = mlx.mlx_synchronize(s);
+            if (rep > 0) ms[rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3 / 8;
+        }
+        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
+        std.debug.print("[router-bench] {s}: {d:.3} ms ({d:.3}-{d:.3}) a launch at 8192 rows x 384 x 5120\n", .{ @tagName(arm), ms[2], ms[0], ms[4] });
+    }
 }
 
 test "dsv41 kv row: a head-width row launches and is normed by its own rms on this GPU" {

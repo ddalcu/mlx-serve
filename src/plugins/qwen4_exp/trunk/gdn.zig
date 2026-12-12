@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const env = @import("../../../env.zig");
 const log = @import("../../../sdk/util/log.zig");
 const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
@@ -99,6 +100,10 @@ pub fn gatedDeltaNetProjected(
     defer _ = mlx.mlx_array_free(z_proj);
     defer _ = mlx.mlx_array_free(a_proj);
     defer _ = mlx.mlx_array_free(b_proj);
+    const batched_fold_decode = !self.spec_capture_ssm and seq_len == 1 and batch >= 4 and
+        batch <= gdn_decode.recurMaxBatch() and projected == null and
+        ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and
+        gdnDecodeRecurEnabled() and naxAvailable();
     if (projected) |values| {
         qkv = values.qkv;
         z_proj = values.z;
@@ -182,17 +187,19 @@ pub fn gatedDeltaNetProjected(
         z_proj = try standinOnes(&[_]c_int{ batch, seq_len, value_dim }, self.s);
         a_proj = try standinOnes(&[_]c_int{ batch, seq_len, num_v_heads }, self.s);
         b_proj = try standinOnes(&[_]c_int{ batch, seq_len, num_v_heads }, self.s);
-    } else if (la.in.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
+    } else if (la.in.w.ctx != null and (self.rowGroupServes(batch * seq_len) or batched_fold_decode)) {
         const all = try self.qmatmul(x, la.in.w, la.in.s, la.in.b);
         in_all = all;
-        qkv = mlx.mlx_array_new();
-        z_proj = mlx.mlx_array_new();
-        a_proj = mlx.mlx_array_new();
-        b_proj = mlx.mlx_array_new();
-        try la.in.part(&qkv, all, 0, self.s);
-        try la.in.part(&z_proj, all, 1, self.s);
-        try la.in.part(&a_proj, all, 2, self.s);
-        try la.in.part(&b_proj, all, 3, self.s);
+        if (!batched_fold_decode) {
+            qkv = mlx.mlx_array_new();
+            z_proj = mlx.mlx_array_new();
+            a_proj = mlx.mlx_array_new();
+            b_proj = mlx.mlx_array_new();
+            try la.in.part(&qkv, all, 0, self.s);
+            try la.in.part(&z_proj, all, 1, self.s);
+            try la.in.part(&a_proj, all, 2, self.s);
+            try la.in.part(&b_proj, all, 3, self.s);
+        }
     } else {
         if (la.in_qz.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
             const qz = try self.qmatmul(x, la.in_qz.w, la.in_qz.s, la.in_qz.b);
@@ -223,11 +230,62 @@ pub fn gatedDeltaNetProjected(
     // used to be rebuilt every layer every decode step.
     if (self.gdn_q_scale == null) {
         const inv_scale = 1.0 / @as(f32, @floatFromInt(cfg.linear_key_head_dim));
-        self.gdn_q_scale = try scalarOf(inv_scale, mlx.mlx_array_dtype(qkv), self.s);
-        self.gdn_k_scale = try scalarOf(@sqrt(inv_scale), mlx.mlx_array_dtype(qkv), self.s);
+        const act_dt = mlx.mlx_array_dtype(if (qkv.ctx != null) qkv else in_all);
+        self.gdn_q_scale = try scalarOf(inv_scale, act_dt, self.s);
+        self.gdn_k_scale = try scalarOf(@sqrt(inv_scale), act_dt, self.s);
     }
     const inv_scale_sq = self.gdn_q_scale.?;
     const inv_sqrt_sc = self.gdn_k_scale.?;
+
+    // Batched NAX decode (B >= 4, S == 1): single-launch prework + recurrence + norm-gate
+    // reading joined `la.in` in place when available.
+    if (batched_fold_decode) {
+        if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
+        const joined: ?gdn_decode.JoinedDecode = if (in_all.ctx != null) .{
+            .all = in_all,
+            .z_off = la.in.widths[0],
+            .a_off = la.in.widths[0] + la.in.widths[1],
+            .b_off = la.in.widths[0] + la.in.widths[1] + la.in.widths[2],
+        } else null;
+        if (try gdn_decode.recurFold(.{ .hk = num_k_heads, .hv = num_v_heads, .dk = dk, .dv = dv }, .{
+            .qkv = qkv,
+            .z = z_proj,
+            .a = a_proj,
+            .b = b_proj,
+            .conv_state = ssm.conv_state,
+            .ssm_state = ssm.ssm_state,
+            .conv_w = la.conv1d_w,
+            .A_log = la.A_log,
+            .dt_bias = la.dt_bias,
+            .q_scale = inv_scale_sq,
+            .k_scale = inv_sqrt_sc,
+            .norm_w = la.norm_w,
+            .eps = self.gdn_eps.?,
+            .signs = .{ .ctx = null },
+        }, joined, false, self.s)) |f| {
+            defer _ = mlx.mlx_array_free(f.gated);
+            _ = mlx.mlx_array_free(ssm.conv_state);
+            ssm.conv_state = f.conv_state;
+            _ = mlx.mlx_array_free(ssm.ssm_state);
+            ssm.ssm_state = f.ssm_state;
+            if (!decode_fused.gdn_decode_fold_engaged) {
+                decode_fused.gdn_decode_fold_engaged = true;
+                log.info("[gdn] batched decode fold engaged: B={d} Hk={d} Hv={d} joined={}\n", .{ batch, num_k_heads, num_v_heads, joined != null });
+            }
+            return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, la.out_w, la.out_s, la.out_b);
+        }
+        // Fallback when recurFold declines: slice joined `in_all` lazily.
+        if (in_all.ctx != null and qkv.ctx == null) {
+            qkv = mlx.mlx_array_new();
+            z_proj = mlx.mlx_array_new();
+            a_proj = mlx.mlx_array_new();
+            b_proj = mlx.mlx_array_new();
+            try la.in.part(&qkv, in_all, 0, self.s);
+            try la.in.part(&z_proj, in_all, 1, self.s);
+            try la.in.part(&a_proj, in_all, 2, self.s);
+            try la.in.part(&b_proj, in_all, 3, self.s);
+        }
+    }
 
     // Other packs, plain decode: prework + recurrence in one dispatch, then
     // the norm-gate epilogue.

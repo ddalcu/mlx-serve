@@ -631,3 +631,138 @@ test "qwen4_exp served: row-axis batched MTP head (N=6, variable widths) matches
         try testing.expect((try maxDiff(sout.stream, bout[i].stream, mlx.gpuStream())) <= 0.125);
     }
 }
+
+test "qwen4_exp served: forwardQwen4PrefillRows batch_proj matches serial across 3 ragged rows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const p = try Pair.open(.q4, 1682);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    const n_layers = trunk.config.num_hidden_layers;
+
+    const seqs = [_][]const i32{
+        &.{ 5, 11, 17, 23 },
+        &.{ 3, 9, 15, 21, 27, 33 },
+        &.{ 7, 13, 19 },
+    };
+    var solo_slots: [3]Slot = undefined;
+    var bat_slots: [3]Slot = undefined;
+    for (0..3) |i| {
+        try solo_slots[i].init(n_layers);
+        try bat_slots[i].init(n_layers);
+    }
+    defer for (0..3) |i| {
+        solo_slots[i].deinit(&p.served);
+        bat_slots[i].deinit(&p.served);
+    };
+
+    var tok_arrs: [3]Array = undefined;
+    var bat_ctxs: [3]*ForwardCtx = undefined;
+    for (seqs, 0..) |ids, i| {
+        tok_arrs[i] = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ 1, @intCast(ids.len) }, 2, .int32);
+        bat_ctxs[i] = &bat_slots[i].ctx;
+    }
+    defer for (tok_arrs) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
+    var bat_logits: [3]Array = @splat(.{ .ctx = null });
+    defer for (bat_logits) |l| if (l.ctx != null) {
+        _ = mlx.mlx_array_free(l);
+    };
+    try trunk.forwardQwen4PrefillRows(&tok_arrs, &bat_ctxs, &bat_logits);
+
+    for (seqs, 0..) |ids, i| {
+        const solo_l = try trunk.forwardQwen4With(&solo_slots[i].ctx, tok_arrs[i]);
+        defer _ = mlx.mlx_array_free(solo_l);
+        const sh = mlx.getShape(solo_l);
+        const s_len: c_int = @intCast(ids.len);
+        var solo_last = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(solo_last);
+        try mlx.check(mlx.mlx_slice(&solo_last, solo_l, &[_]c_int{ 0, s_len - 1, 0 }, 3, &[_]c_int{ 1, s_len, sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, mlx.gpuStream()));
+        try testing.expect((try maxDiff(solo_last, bat_logits[i], mlx.gpuStream())) <= 0.125);
+    }
+}
+
+test "qwen4_exp served: nested language_model.model.mtp head loads and matches language_model.mtp forward" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const p_std = try Pair.openWith(.q4, 43, .{ .nested_mtp = false });
+    defer p_std.close();
+    const p_nested = try Pair.openWith(.q4, 43, .{ .nested_mtp = true });
+    defer p_nested.close();
+
+    const t_std = p_std.served.qwen4Trunk().?;
+    const t_nested = p_nested.served.qwen4Trunk().?;
+    try testing.expect(t_std.qwen4_mtp != null);
+    try testing.expect(t_nested.qwen4_mtp != null);
+
+    var st_std = try t_std.qwen4MtpStateNew();
+    defer st_std.deinit();
+    var st_nested = try t_nested.qwen4MtpStateNew();
+    defer st_nested.deinit();
+
+    const stream_dim: c_int = @intCast(t_std.config.hc_count * t_std.config.hidden_size);
+    const buf = try a.alloc(f32, @intCast(2 * stream_dim));
+    defer a.free(buf);
+    var prng = std.Random.DefaultPrng.init(0x5a17);
+    for (buf) |*v| v.* = prng.random().floatNorm(f32) * 0.25;
+
+    var g = ops.Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const stream = try g.astype(try g.adopt(mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 1, 2, stream_dim }, 3, .float32)), .bfloat16);
+    const ids = [_]i32{ 5, 17 };
+    const toks = try g.adopt(mlx.mlx_array_new_data(&ids, &[_]c_int{2}, 1, .int32));
+
+    const out_std = try t_std.qwen4MtpForwardOn(&st_std, stream, toks, 1, null, .last_row);
+    defer {
+        if (out_std.logits.ctx != null) _ = mlx.mlx_array_free(out_std.logits);
+        if (out_std.stream.ctx != null) _ = mlx.mlx_array_free(out_std.stream);
+        if (out_std.mixed.ctx != null) _ = mlx.mlx_array_free(out_std.mixed);
+    }
+    const out_nested = try t_nested.qwen4MtpForwardOn(&st_nested, stream, toks, 1, null, .last_row);
+    defer {
+        if (out_nested.logits.ctx != null) _ = mlx.mlx_array_free(out_nested.logits);
+        if (out_nested.stream.ctx != null) _ = mlx.mlx_array_free(out_nested.stream);
+        if (out_nested.mixed.ctx != null) _ = mlx.mlx_array_free(out_nested.mixed);
+    }
+    try testing.expectEqual(@as(f32, 0.0), try maxDiff(out_std.logits, out_nested.logits, mlx.gpuStream()));
+}
+
+test "qwen4_exp served: dense BF16 language_model.model.mtp head requantizes to trunk affine bits and forwards" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p = try Pair.openWith(.q4, 43, .{ .nested_mtp = true, .dense_mtp = true });
+    defer p.close();
+
+    const t = p.served.qwen4Trunk().?;
+    try testing.expectEqual(@as(u32, 4), t.config.quant_bits);
+    const mtp = t.qwen4_mtp orelse return error.TestUnexpectedResult;
+    try testing.expect(mtp.layer.attn.full.k_s.ctx != null);
+    try testing.expect(mtp.layer.mlp.moe.switch_gate_s.ctx != null);
+    try testing.expect(mtp.fc_emb_s.ctx != null);
+
+    var st = try t.qwen4MtpStateNew();
+    defer st.deinit();
+    const stream_dim: c_int = @intCast(t.config.hc_count * t.config.hidden_size);
+    const buf = try a.alloc(f32, @intCast(2 * stream_dim));
+    defer a.free(buf);
+    var prng = std.Random.DefaultPrng.init(0x5a17);
+    for (buf) |*v| v.* = prng.random().floatNorm(f32) * 0.25;
+
+    var g = ops.Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const stream = try g.astype(try g.adopt(mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 1, 2, stream_dim }, 3, .float32)), .bfloat16);
+    const ids = [_]i32{ 5, 17 };
+    const toks = try g.adopt(mlx.mlx_array_new_data(&ids, &[_]c_int{2}, 1, .int32));
+
+    const out = try t.qwen4MtpForwardOn(&st, stream, toks, 1, null, .last_row);
+    defer {
+        if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
+        if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
+        if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
+    }
+    try testing.expect(out.logits.ctx != null);
+    try mlx.check(mlx.mlx_array_eval(out.logits));
+}

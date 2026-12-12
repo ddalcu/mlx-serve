@@ -151,7 +151,11 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         while (i < mtp_n) {
             var j = i + 1;
             while (j < mtp_n and mtp_buf[j].model == mtp_buf[i].model) j += 1;
-            if (j - i >= mtpCrowdThresholdFor(mtp_buf[i]) and batchable_n + (j - i) <= batchable_buf.len) {
+            var plain_same: usize = 0;
+            for (batchable_buf[0..batchable_n]) |bs| if (bs.model == mtp_buf[i].model) {
+                plain_same += 1;
+            };
+            if ((j - i) + plain_same >= mtpCrowdThresholdFor(mtp_buf[i]) and batchable_n + (j - i) <= batchable_buf.len) {
                 for (mtp_buf[i..j]) |slot| {
                     if (try guardSpentTick(sch, slot)) continue;
                     const gen = &slot.legacy_gen.?;
@@ -224,7 +228,12 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
                     kv_lens[j] = len_i;
                 }
             }
-            const keep = groupKeepCount(kv_lens[0..group.len], groupAttendsPerSlot(group[0]), ctx_max);
+            var per_slot_capable = groupAttendsPerSlot(group[0]);
+            if (per_slot_capable) for (group[1..]) |g| if (!groupAttendsPerSlot(g)) {
+                per_slot_capable = false;
+                break;
+            };
+            const keep = groupKeepCount(kv_lens[0..group.len], per_slot_capable, ctx_max);
             if (keep < group.len) {
                 if (!kv_skew_split_logged) {
                     kv_skew_split_logged = true;

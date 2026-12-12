@@ -944,9 +944,22 @@ fn sendUnknownModel(allocator: std.mem.Allocator, stream: *Conn, path: []const u
     return sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", msg, 404);
 }
 
+/// Unknown ids that have already logged at info, as 4096 hashed bits. A collision only demotes a new id's line to debug.
+const SeenIds = struct {
+    bits: [64]std.atomic.Value(u64) = @splat(.init(0)),
+
+    fn firstSight(self: *SeenIds, id: []const u8) bool {
+        const h = std.hash.Wyhash.hash(0, id);
+        const bit = @as(u64, 1) << @as(u6, @truncate(h));
+        return self.bits[@as(u6, @truncate(h >> 6))].fetchOr(bit, .monotonic) & bit == 0;
+    }
+};
+var fallback_seen: SeenIds = .{};
+
 /// Later log lines name only the resolved model, so this is the one place the id a client sent is still known.
 fn noteModelFallback(method: []const u8, path: []const u8, requested: []const u8, default_id: []const u8) void {
-    log.info("[router] unknown model \"{f}\" -> default {s} ({s} {s})\n", .{
+    const level: log.Level = if (fallback_seen.firstSight(requested)) .info else .debug;
+    log.atLevel(level, "[router] unknown model \"{f}\" -> default {s} ({s} {s})\n", .{
         std.zig.fmtString(requested), default_id, method, path,
     });
     if (http_server.g_metrics) |m| m.model_fallback_total.inc();
@@ -1498,4 +1511,12 @@ test "an unknown model id that falls back to the default is counted, and nothing
     var w: std.Io.Writer = .fixed(&buf);
     try instr.renderPrometheus(&m, &w);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], "mlx_serve:model_fallback_total 2\n") != null);
+}
+
+test "an unknown model id logs at info the first time it is seen, at debug after that" {
+    var seen: SeenIds = .{};
+    try std.testing.expect(seen.firstSight("gpt-4o"));
+    try std.testing.expect(!seen.firstSight("gpt-4o"));
+    try std.testing.expect(!seen.firstSight("gpt-4o"));
+    try std.testing.expect(seen.firstSight("claude-3-opus"));
 }

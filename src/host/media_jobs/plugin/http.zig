@@ -22,6 +22,8 @@ const Conn = server_mod.Conn;
 /// Serves `route` on `e`'s table; the response (or nothing, when the client left) is written to `conn`.
 pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, route: gen.GenRoute, model_id: []const u8) !void {
     const t = e.table;
+    // A job that waited in the queue may have lost its client already: it never reaches the GPU.
+    if (conn.peerClosed()) return logLeft(t, " before the job started");
     if (routeHint(e, route)) |hint| return gen.sendError(conn, 400, hint);
     const pcm = route == .speech and wantsPcm(allocator, body);
     if (pcm and sse.bodyWantsTrue(body, "stream")) return gen.sendError(conn, 400, "a streamed answer is WAV: 'response_format' must be \"wav\"");
@@ -66,11 +68,10 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     job.pcm = pcm;
     const had_error = mlx.errorPending();
     const v = t.step(e.handle, &job.req, &job.sink.progress());
-    if (!v.isOk() and job.sink.left) {
-        log.info("[gen] {s} job cancelled: the client left\n", .{t.name.slice()});
-        return;
-    }
+    if (!v.isOk() and job.sink.left) return logLeft(t, "");
     if (!v.isOk()) return job.fail(v);
+    // The plugin's last poll ran before its decode: a client gone since then gets no encode and no response.
+    if (job.sink.prog.cancelled()) return logLeft(t, " after the last step");
     // A failure latched during the job is the job's, even when the plugin answered ok: never a 200 over it.
     if (!had_error and mlx.errorPending()) return job.fail(abi.Verdict.refuse(.failed, "generation failed"));
     var out: abi.Str = .{};
@@ -80,6 +81,10 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     var extra: abi.Str = .{};
     if (t.extras) |x| x(e.handle, &extra);
     return job.send(t.modality, out.slice(), extra.slice());
+}
+
+fn logLeft(t: *const abi.MediaTable, comptime when: []const u8) void {
+    log.info("[gen] {s} job cancelled: the client left" ++ when ++ "\n", .{t.name.slice()});
 }
 
 /// `response_format: "pcm"`, which a speech job answers as its WAV's samples with no header.
@@ -392,6 +397,10 @@ const Fake = struct {
     var request_peak: u64 = 0;
     var refused_load: ?[]const u8 = null;
     var handle_byte: u8 = 0;
+    var steps: u32 = 0;
+    var encodes: u32 = 0;
+    /// "leaves_late" in the body: `step` closes this peer and answers ok without polling (a decode past its last check).
+    var hang_up: ?std.posix.fd_t = null;
     const jpeg = "\xff\xd8not-a-real-jpeg";
 
     fn table(m: abi.Modality, batch: bool) abi.MediaTable {
@@ -443,14 +452,20 @@ const Fake = struct {
         return .ok;
     }
     fn step(_: *anyopaque, req: *const abi.Request, p: *const abi.Progress) callconv(.c) abi.Verdict {
+        steps += 1;
         const v = one(req);
         if (!v.isOk()) return v;
+        if (std.mem.indexOf(u8, req.body.slice(), "leaves_late") != null) {
+            if (hang_up) |fd| _ = std.c.close(fd);
+            return .ok;
+        }
         p.report(p.ctx, .of("denoise"), 0, 2);
         if (p.preview) |f| f(p.ctx, .of("denoise"), 1, 2, &.{ .bytes = .of(jpeg), .w = 4, .h = 2 });
         if (p.boundary(p.ctx)) return abi.Verdict.refuse(.failed, "the client left");
         return .ok;
     }
     fn encode(_: *anyopaque, out: *abi.Str) callconv(.c) abi.Verdict {
+        encodes += 1;
         out.* = .of(result);
         return .ok;
     }
@@ -596,6 +611,34 @@ test "plugin arm: a served job counts once in its model's usage row and the medi
     try testing.expect(rows[0].object.get("media_ns").?.integer > 0);
     const media = parsed.value.object.get("histograms").?.object.get("media_job_seconds").?.object;
     try testing.expectEqual(@as(i64, 1), media.get("count").?.integer);
+}
+
+test "plugin arm: a job whose client left never runs from the queue, and past its last check is neither encoded nor counted" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.video, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    var m = metrics_mod.Metrics.init();
+    server_mod.g_metrics = &m;
+    defer server_mod.g_metrics = null;
+    Fake.steps = 0;
+    Fake.encodes = 0;
+    defer Fake.hang_up = null;
+    for ([_]bool{ true, false }) |queued| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[0]);
+        if (queued) _ = std.c.close(sv[1]) else Fake.hang_up = sv[1];
+        var conn: Conn = undefined;
+        conn.init(.{ .socket = .{ .handle = sv[0], .address = test_conn.loopback } }, testing.io);
+        handle(a, &conn, "{\"leaves_late\":1}", e, .video, "v") catch {};
+        media_progress.streamKeepalive().* = null;
+    }
+    try testing.expectEqual(@as(u32, 1), Fake.steps);
+    try testing.expectEqual(@as(u32, 0), Fake.encodes);
+    try testing.expectEqual(@as(u64, 0), m.media_job_ns.count.load(.monotonic));
 }
 
 fn imageRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {

@@ -370,6 +370,7 @@ class DownloadManager: ObservableObject {
         case "minimax_music3": return "vocoder.safetensors"
         case "yue2": return "vae.safetensors"
         case "heartmula": return "codec.safetensors"
+        case "acemusic": return "dit/weights.safetensors"
         case "acestep": return "text_encoder/model.safetensors"
         case "stable_audio3": return "t5gemma-b-b-ul2/model.safetensors"
         case "moss_image", "bailingmm_moe_v2_lite": return "vae/diffusion_pytorch_model.safetensors"
@@ -398,6 +399,7 @@ class DownloadManager: ObservableObject {
         if isD1Config(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "d1" }
         if isStableAudio3Config(atPath: (dir as NSString).appendingPathComponent("model_config.json")) { return "stable_audio3" }
         if isIdolConfig(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "idol" }
+        if isAceMusicConfig(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "acemusic" }
         if isPixal3dPipeline(inDir: dir) { return "pixal3d" }
         if isTrellis2Pipeline(atPath: (dir as NSString).appendingPathComponent("pipeline.json")) { return "trellis2" }
         if qwen3AsrThinker(dir) == "qwen3_forced_aligner" { return "qwen3_forced_aligner" }
@@ -442,6 +444,14 @@ class DownloadManager: ObservableObject {
               let flowData = FileManager.default.contents(atPath: (dir as NSString).appendingPathComponent(ss + ".json")),
               let flow = try? JSONSerialization.jsonObject(with: flowData) as? [String: Any] else { return false }
         return (flow["args"] as? [String: Any])?["image_attn_mode"] as? String == "proj"
+    }
+
+    /// ACE Music's published repo: its root config.json names the model, not a `model_type`. Twin of the acemusic
+    /// plugin's `claims`.
+    nonisolated static func isAceMusicConfig(atPath path: String) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path),
+              let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return cfg["model"] as? String == "ace-music-v1-flash"
     }
 
     /// A stable-audio-tools inpainting model conditioned on T5Gemma: the

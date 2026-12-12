@@ -373,6 +373,12 @@ test {
     _ = @import("sdk/mesh/glb.zig");
     _ = @import("plugins/hunyuan3d/hunyuan3d.zig");
     _ = @import("plugins/acestep/acestep.zig");
+    _ = @import("plugins/acemusic/stages.zig");
+    _ = @import("plugins/acemusic/output.zig");
+    _ = @import("plugins/acemusic/decoder.zig");
+    _ = @import("plugins/acemusic/dit.zig");
+    _ = @import("plugins/acemusic/lm.zig");
+    _ = @import("plugins/acemusic/qwen35.zig");
     _ = @import("plugins/music3/music3.zig");
     _ = @import("plugins/stable_audio3/stable_audio.zig");
     _ = @import("host/media_jobs/plugin/http.zig");

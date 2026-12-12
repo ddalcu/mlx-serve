@@ -264,7 +264,8 @@ pub fn paramsBatched(tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.Ngra
     @memcpy(p[P_VOCAB..P_OFFSETS], &h.vocab);
     @memcpy(p[P_OFFSETS..P_SCALE], &h.offsets);
     p[P_SCALE] = @as(u32, @bitCast(tbl.scale));
-    p[P_NVFP4] = @intFromBool(t.fmt == .nvfp4);
+    // Scale mode: 0 = affine bf16 (or raw bf16), 1 = nvfp4, 2 = affine f16.
+    p[P_NVFP4] = if (t.fmt == .nvfp4) 1 else if (t.scale_f16) 2 else 0;
     p[P_BATCH] = @intCast(batch);
     p[P_FP8] = @intFromBool(t.fmt == .fp8);
     return p;
@@ -345,9 +346,15 @@ fn randBf16(r: std.Random) u16 {
     return sign | (exp << 7) | r.int(u7);
 }
 
-/// A `ngram_table.bin` with random packed words, scales and biases. The header length is odd so
-/// every region starts off a 4-byte boundary, as nothing in the format promises alignment.
-pub fn writeFixture(bits: u32, rows: u64, dim: u32, gs: u32, seed: u64) !Fixture {
+fn randF16(r: std.Random) u16 {
+    // Normal F16 values (exponent 2^-10 .. 2^8) with low mantissa bit set: outside BF16's 7-bit
+    // mantissa and distinct from BF16 exponent layout so reading as BF16 visibly corrupts output.
+    const sign: u16 = @as(u16, r.int(u1)) << 15;
+    const exp: u16 = r.intRangeAtMost(u16, 5, 23);
+    return sign | (exp << 10) | (r.int(u10) | 1);
+}
+
+pub fn writeFixtureWithDtype(bits: u32, rows: u64, dim: u32, gs: u32, seed: u64, scale_f16: bool) !Fixture {
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
     const a = testing.allocator;
@@ -355,11 +362,12 @@ pub fn writeFixture(bits: u32, rows: u64, dim: u32, gs: u32, seed: u64) !Fixture
     const raw = bits == 16;
     const wbytes: u64 = if (raw) rows * dim * 2 else rows * (dim * bits / 32) * 4;
     const sbytes: u64 = if (raw) 0 else rows * (dim / gs) * 2;
+    const sdt = if (scale_f16) "F16" else "BF16";
     var hbuf: [hlen]u8 = @splat(' ');
     if (raw)
         _ = try std.fmt.bufPrint(&hbuf, "{{\"__metadata__\":{{\"format\":\"mlx-serve-ngram\",\"bits\":\"16\",\"group_size\":\"{d}\"}},\"weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}", .{ gs, rows, dim, wbytes })
     else
-        _ = try std.fmt.bufPrint(&hbuf, "{{\"__metadata__\":{{\"format\":\"mlx-serve-ngram\",\"bits\":\"{d}\",\"group_size\":\"{d}\"}},\"weight\":{{\"dtype\":\"U32\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"scales\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}},\"biases\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{ bits, gs, rows, dim * bits / 32, wbytes, rows, dim / gs, wbytes, wbytes + sbytes, rows, dim / gs, wbytes + sbytes, wbytes + 2 * sbytes });
+        _ = try std.fmt.bufPrint(&hbuf, "{{\"__metadata__\":{{\"format\":\"mlx-serve-ngram\",\"bits\":\"{d}\",\"group_size\":\"{d}\"}},\"weight\":{{\"dtype\":\"U32\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"scales\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}},\"biases\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{ bits, gs, rows, dim * bits / 32, wbytes, sdt, rows, dim / gs, wbytes, wbytes + sbytes, sdt, rows, dim / gs, wbytes + sbytes, wbytes + 2 * sbytes });
     const total: usize = @intCast(8 + hlen + wbytes + 2 * sbytes);
     const buf = try a.alloc(u8, total);
     defer a.free(buf);
@@ -372,7 +380,7 @@ pub fn writeFixture(bits: u32, rows: u64, dim: u32, gs: u32, seed: u64) !Fixture
     } else {
         r.bytes(data[0..@intCast(wbytes)]);
         var i: usize = @intCast(wbytes);
-        while (i < data.len) : (i += 2) std.mem.writeInt(u16, data[i..][0..2], randBf16(r), .little);
+        while (i < data.len) : (i += 2) std.mem.writeInt(u16, data[i..][0..2], if (scale_f16) randF16(r) else randBf16(r), .little);
     }
     var td = std.testing.tmpDir(.{});
     errdefer td.cleanup();
@@ -385,6 +393,12 @@ pub fn writeFixture(bits: u32, rows: u64, dim: u32, gs: u32, seed: u64) !Fixture
     qwen4.warm_override = false;
     defer qwen4.warm_override = null;
     return .{ .td = td, .table = try qwen4.NgramTable.open(path) };
+}
+
+/// A `ngram_table.bin` with random packed words, scales and biases. The header length is odd so
+/// every region starts off a 4-byte boundary, as nothing in the format promises alignment.
+pub fn writeFixture(bits: u32, rows: u64, dim: u32, gs: u32, seed: u64) !Fixture {
+    return writeFixtureWithDtype(bits, rows, dim, gs, seed, false);
 }
 
 pub fn cpuRows(h: *const qwen4.NgramHash, t: *const qwen4.NgramTable, prev: []const u32, ids: []const u32) ![]u16 {
@@ -680,14 +694,17 @@ test "ple gpu: the real ngram table embeds bit-identical to the CPU gather past 
     const model_mod = @import("../../sdk/config/model.zig");
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
-    defer if (config.ngram_table_path) |p| a.free(p);
+    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
+    defer config.deinit(a);
     const h = try qwen4.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, config.ngram_eos);
     qwen4.warm_override = false;
     defer qwen4.warm_override = null;
-    var table = try qwen4.NgramTable.open(config.ngram_table_path orelse return error.MissingNgramTable);
-    // Straight to `wrap`: this bar is the bits, not whether this Mac's working set fits the table.
-    const tbl = try wrap(&table);
+    var table = if (config.embedded_ple_payload_bytes != null)
+        try qwen4.NgramTable.openEmbedded(std.mem.span(model_dir), try model_mod.qwen4EmbeddedSpec(&config))
+    else
+        try qwen4.NgramTable.open(config.ngram_table_path orelse return error.MissingNgramTable);
+    // Straight to `wrap`/`wrapEmbedded`: this bar is the bits, not whether this Mac's working set fits the table.
+    const tbl = if (table.embedded) |e| try wrapEmbedded(e) else try wrap(&table);
     defer {
         table.close();
         tbl.release();
@@ -746,4 +763,21 @@ test "ple gpu: batched embed matches per-slot CPU gather across heterogeneous hi
     try mlx.check(mlx.mlx_array_eval(out));
     const got_d = mlx.mlx_array_data_bfloat16(out) orelse return error.MlxArrayDataNull;
     try testing.expectEqualSlices(u16, want, got_d[0..want.len]);
+}
+
+test "ple gpu: F16 affine scales and biases match CPU gather bit-identically at 4-bit and 6-bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const h = try testHash(3, 8);
+    inline for (.{ 4, 6 }) |bits| {
+        var fx = try writeFixtureWithDtype(bits, h.total_rows, 128, 64, 17 + bits, true);
+        defer fx.deinit();
+        try testing.expect(fx.table.scale_f16);
+        const tbl = try wrap(&fx.table);
+        defer tbl.release();
+        var prng = std.Random.DefaultPrng.init(23 + bits);
+        var ids: [256]u32 = undefined;
+        randIds(prng.random(), &ids);
+        const prev = [_]u32{ 17, 404 };
+        try expectArmsEqual(tbl, &h, &fx.table, &prev, &ids);
+    }
 }

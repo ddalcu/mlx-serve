@@ -42,6 +42,7 @@ const areas = .{
     @import("../../../plugins/idol/contract.zig"),
     @import("../../../plugins/inkling2/contract.zig"),
     @import("../../../plugins/inkling2/decode_nax/contract.zig"),
+    @import("../../../plugins/acemusic/contract.zig"),
     @import("../../../plugins/acestep/contract.zig"),
     @import("../../blocks/vae/contract.zig"),
     @import("../../../plugins/yue2/contract.zig"),

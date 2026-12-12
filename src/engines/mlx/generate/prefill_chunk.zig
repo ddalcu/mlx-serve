@@ -286,6 +286,9 @@ pub fn nextChunkEnd(
 /// (the final forward pays its full weight sweep for ONE token anyway).
 /// Warm restores re-forward ≤ backoff+1 tokens.
 pub const SSM_SNAPSHOT_BACKOFF: usize = 30;
+/// A batched-prefill row's warm-restored suffix up to this long runs as one span: it already sits past the
+/// shared prefix checkpoint and captures a decode-end checkpoint at finish, so a mid-suffix one buys nothing.
+pub const SSM_ROWS_ONE_SPAN_MAX: usize = 256;
 
 /// How many trailing prompt tokens the final (logits) forward covers: the
 /// held-back snapshot window plus the last token itself. Pure so the
