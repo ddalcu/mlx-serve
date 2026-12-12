@@ -32,6 +32,24 @@ const swigluJoined = @import("../../../sdk/blocks/mlp/fused_activations.zig").sw
 const fusedSwiGLU = @import("../../../sdk/blocks/mlp/fused_activations.zig").fusedSwiGLU;
 const spliceVisionRows = @import("../../../sdk/vision/splice.zig").spliceVisionRows;
 
+pub fn wideProjection(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, qp: QuantParams) !?mlx.mlx_array {
+    // MLX changes split-K with the number of rows. Above 128 output tiles the reduction is already unsplit.
+    if (!self.spec_capture_ssm or mlx.getShape(w)[0] > 8192) return null;
+    const sh = mlx.getShape(x);
+    if (sh.len != 3 or sh[0] != MAX_BATCH_ROWS or sh[1] < 2 or sh[1] > 4) return null;
+    var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+    defer g.deinit();
+    var parts: [4]mlx.mlx_array = undefined;
+    const flat = try g.reshape(x, &.{ sh[1], MAX_BATCH_ROWS, sh[2] });
+    const blocks = parts[0..@intCast(sh[1])];
+    for (blocks, 0..) |*part, i| {
+        const j: c_int = @intCast(i);
+        const block = try g.sliceAxis(flat, 0, j, j + 1);
+        part.* = try g.adopt(try qmatmulBits(block, w, sc, bi, qp.bits, qp.group_size, qp.mode, self.s));
+    }
+    return g.escape(try g.reshape(try g.concat(blocks, 0), &.{ MAX_BATCH_ROWS, sh[1], -1 }));
+}
+
 pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
     if (self.outsideLinear(w)) |ext| return ext.matmul(x, self.s);
     if (self.w8a8.active != .off) if (try self.w8a8.project(x, w, self.s)) |y| return y;
@@ -43,6 +61,7 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc
         if (try qmv_nax2.qmm(x, w, sc, bi, qp.bits, qp.group_size, self.s)) |y| return y;
         if (try qmv2.qmm(x, w, sc, bi, qp.bits, qp.group_size, true, false, self.s)) |y| return y;
     }
+    if (try wideProjection(self, x, w, sc, bi, qp)) |y| return y;
     const solo = soloProjection(@import("../../../mlx/device.zig").device(), self.config.hidden_size, k orelse 0, mlx.mlx_array_size(x));
     return @import("../../../sdk/blocks/linear/qmatmul.zig").qmatmulProjected(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, solo, self.s);
 }

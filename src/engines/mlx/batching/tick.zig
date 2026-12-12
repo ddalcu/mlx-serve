@@ -23,8 +23,13 @@ const tickPriceable = @import("../spec/mtp_groups.zig").tickPriceable;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
 
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
+    try runBatchedDecodeTickHolding(sch, active, .empty);
+}
+
+/// Held rows supply shape only. The caller restores their caches after this tick.
+pub fn runBatchedDecodeTickHolding(sch: *Scheduler, active: []*Slot, held: std.StaticBitSet(MAX_BATCH_GROUP)) !void {
     var inner_err: ?anyerror = null;
-    runBatchedDecodeTickInner(sch, active) catch |e| {
+    runBatchedDecodeTickInner(sch, active, held) catch |e| {
         inner_err = e;
     };
     mlx.checkErrorDecode() catch |mlx_err| {
@@ -35,7 +40,7 @@ pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     if (inner_err) |e| return e;
 }
 
-fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
+fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot, held: std.StaticBitSet(MAX_BATCH_GROUP)) !void {
     const N = active.len;
     if (N == 0) return;
     const allocator = sch.allocator;
@@ -212,13 +217,16 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     }
     if (live_n > 0) {
         try generate_mod.sampleRows(sample_ids[0..live_n], sample_rows[0..live_n], sample_params[0..live_n], xfm_ptr.s);
-        for (batch, 0..) |slot, i| slot.legacy_gen.?.sampling.draw = sample_params[i].draw;
+        for (batch, 0..) |slot, i| {
+            if (!held.isSet(i)) slot.legacy_gen.?.sampling.draw = sample_params[i].draw;
+        }
     }
 
     // Sample per slot, emit prev id, set new next_token_id.
     var finishers: [MAX_BATCH_GROUP]struct { slot: *Slot, reason: []const u8 } = undefined;
     var n_fin: usize = 0;
     for (batch, 0..) |slot, i| {
+        if (held.isSet(i)) continue;
         const gen = &slot.legacy_gen.?;
         const act = batchedTickAction(slot.cancelled.load(.acquire));
         const sampled: ?i32 = if (act.publish) sample_ids[i] else null;

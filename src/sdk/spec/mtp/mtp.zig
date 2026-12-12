@@ -1132,12 +1132,12 @@ pub fn rerankSelect(
 
 pub fn rerankCoarseRows(s: mlx.mlx_stream, x: mlx.mlx_array, rc: *const RerankCoarse) !mlx.mlx_array {
     const shape = mlx.getShape(x);
-    if (shape.len < 2 or shape.len > 3 or shape[0] < 1 or shape[0] > 32) return error.MtpRerankBatchTooWide;
+    if (shape.len < 2 or shape.len > 3 or shape[0] < 1 or shape[0] > MAX_LANES) return error.MtpRerankBatchTooWide;
     if (shape.len == 3 and shape[1] != 1) return error.MtpRerankInputShape;
     if (try verify_projection.mtpCoarsePairs(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
     if (try @import("../../blocks/linear/qmv_rows.zig").msvQmvRows(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
     const n: usize = @intCast(shape[0]);
-    var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    var parts: [MAX_LANES]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (parts[0..n]) |p| {
         if (p.ctx != null) _ = mlx.mlx_array_free(p);
     };
@@ -1177,7 +1177,7 @@ pub fn rerankShortlistsBatched(
     const xsh = mlx.getShape(x);
     const N: usize = @intCast(xsh[0]);
     if (N != out.len) return error.MtpRerankBatchLengthMismatch;
-    if (N > 32) return error.MtpRerankBatchTooWide;
+    if (N > MAX_LANES) return error.MtpRerankBatchTooWide;
 
     var coarse_logits = try rerankCoarseRows(s, x, rc);
     defer _ = mlx.mlx_array_free(coarse_logits);
@@ -1228,13 +1228,13 @@ pub fn rerankSelectBatched(
     const xsh = mlx.getShape(x);
     const N: usize = @intCast(xsh[0]);
     if (N <= 1) return rerankSelect(s, target, coarse, logged, x, suppress_mask);
-    if (N > 32) return error.MtpRerankBatchTooWide;
+    if (N > MAX_LANES) return error.MtpRerankBatchTooWide;
 
-    var shortlists: [32]Shortlist = undefined;
+    var shortlists: [MAX_LANES]Shortlist = undefined;
     if (!try rerankShortlistsBatched(s, target, coarse, logged, x, suppress_mask, shortlists[0..N])) return null;
     defer for (shortlists[0..N]) |*sl| sl.deinit();
 
-    var id_parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    var id_parts: [MAX_LANES]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (id_parts[0..N]) |p| {
         if (p.ctx != null) _ = mlx.mlx_array_free(p);
     };
@@ -2927,7 +2927,7 @@ pub const Lane = struct {
     rope_offset: c_int,
 };
 
-pub const MAX_LANES = 32;
+pub const MAX_LANES = @import("../../bases/run.zig").MAX_BATCH_ROWS;
 
 /// One draft step for N requests as the N rows of ONE head forward: the projections and
 /// the MLP run once, only the cache append and the attention read are per lane (each

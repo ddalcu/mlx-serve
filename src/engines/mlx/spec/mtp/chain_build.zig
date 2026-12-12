@@ -248,20 +248,20 @@ pub fn mtpRowRerankMode(g: *Generator, c: *const MtpPreDraft, step: u32) bool {
 
 pub fn mtpChainBuildBatched(gens: []const *Generator, chains: []MtpPreDraft, from: u32, to: u32) !void {
     if (gens.len != chains.len) return error.MtpBatchLengthMismatch;
-    if (gens.len > 32) return error.MtpBatchTooWide;
+    if (gens.len > mtp_mod.MAX_LANES) return error.MtpBatchTooWide;
     var step = from;
     while (step < to) : (step += 1) {
-        var indices: [32]usize = undefined;
+        var indices: [mtp_mod.MAX_LANES]usize = undefined;
         const n = mtpDraftActiveRows(chains, step, &indices);
         if (n == 0) break;
-        var modes: [32]bool = undefined;
+        var modes: [mtp_mod.MAX_LANES]bool = undefined;
         for (indices[0..n], 0..) |row, i| {
             modes[i] = mtpRowRerankMode(gens[row], &chains[row], step);
         }
         for ([_]bool{ true, false }) |mode| {
-            var active_gens: [32]*Generator = undefined;
-            var active_chains: [32]MtpPreDraft = undefined;
-            var row_map: [32]usize = undefined;
+            var active_gens: [mtp_mod.MAX_LANES]*Generator = undefined;
+            var active_chains: [mtp_mod.MAX_LANES]MtpPreDraft = undefined;
+            var row_map: [mtp_mod.MAX_LANES]usize = undefined;
             var count: usize = 0;
             for (indices[0..n], 0..) |row, i| {
                 if (modes[i] != mode) continue;
@@ -304,7 +304,7 @@ const GroupMask = struct {
         var open = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(open);
         try mlx.check(mlx.mlx_zeros(&open, &[_]c_int{vocab}, 1, .bool_, s));
-        var rows: [32]mlx.mlx_array = undefined;
+        var rows: [mtp_mod.MAX_LANES]mlx.mlx_array = undefined;
         for (gens, 0..) |g, k| rows[k] = g.sampling.suppress_mask orelse open;
         const vec = mlx.mlx_vector_array_new_data(rows[0..gens.len].ptr, gens.len);
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -336,7 +336,7 @@ pub fn mtpGroupSampledDrafts(
     const xfm = gens[0].xfm;
     const s = xfm.s;
     const n = gens.len;
-    var shortlists: [32]mtp_mod.Shortlist = undefined;
+    var shortlists: [mtp_mod.MAX_LANES]mtp_mod.Shortlist = undefined;
     const mask = try GroupMask.of(gens);
     defer mask.deinit();
     const have = try gens[0].mtp.?.draftShortlistsBatched(xfm, stacked_x, mask.arr, shortlists[0..n]);
@@ -364,9 +364,9 @@ pub fn mtpGroupSampledDrafts(
     defer for (shortlists[0..n]) |*sl| sl.deinit();
 
     // Which rows sample, and whether one batched draw can serve them all.
-    var sampled: [32]usize = undefined;
-    var params: [32]SamplingParams = undefined;
-    var samples: [32]bool = @splat(false);
+    var sampled: [mtp_mod.MAX_LANES]usize = undefined;
+    var params: [mtp_mod.MAX_LANES]SamplingParams = undefined;
+    var samples: [mtp_mod.MAX_LANES]bool = @splat(false);
     var k_sampled: usize = 0;
     for (gens, chains, 0..) |g, *c, row| {
         const row_params = g.mtpDraftSampling(step);
@@ -500,11 +500,11 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
     const n = gens.len;
     var i: u32 = from;
     while (i < to) : (i += 1) {
-        var rows: [32]Qwen4MtpBatchRow = undefined;
-        var merged_ids: [32]mlx.mlx_array = undefined;
-        var merged_hidden: [32]mlx.mlx_array = undefined;
-        var own_ids: [32]bool = @splat(false);
-        var own_h: [32]bool = @splat(false);
+        var rows: [mtp_mod.MAX_LANES]Qwen4MtpBatchRow = undefined;
+        var merged_ids: [mtp_mod.MAX_LANES]mlx.mlx_array = undefined;
+        var merged_hidden: [mtp_mod.MAX_LANES]mlx.mlx_array = undefined;
+        var own_ids: [mtp_mod.MAX_LANES]bool = @splat(false);
+        var own_h: [mtp_mod.MAX_LANES]bool = @splat(false);
         for (merged_ids[0..n], 0..) |*p, k| {
             p.* = .{ .ctx = null };
             merged_hidden[k] = .{ .ctx = null };
@@ -513,7 +513,7 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
             if (own_ids[k] and merged_ids[k].ctx != null) _ = mlx.mlx_array_free(merged_ids[k]);
             if (own_h[k] and merged_hidden[k].ctx != null) _ = mlx.mlx_array_free(merged_hidden[k]);
         };
-        var modes: [32]bool = undefined;
+        var modes: [mtp_mod.MAX_LANES]bool = undefined;
         for (gens, chains, 0..) |g, *c, row| modes[row] = mtpRowRerankMode(g, c, i);
         const use_rerank = modes[0];
         const project: @import("../../../../plugins/qwen4_exp/mtp.zig").Qwen4MtpProject = if (use_rerank) .mixed_last_row else .last_row;
@@ -565,7 +565,7 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
             }
             xfm.allocator.free(outs);
         }
-        var mixed_parts: [32]mlx.mlx_array = undefined;
+        var mixed_parts: [mtp_mod.MAX_LANES]mlx.mlx_array = undefined;
         if (use_rerank) {
             for (outs, 0..) |o, k| mixed_parts[k] = o.mixed;
             const mvec = mlx.mlx_vector_array_new_data(mixed_parts[0..n].ptr, n);

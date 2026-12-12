@@ -679,7 +679,7 @@ fn foldNt() c_int {
     return fold_nt_override orelse FOLD_NT;
 }
 var k1f_cache: ?mlx.mlx_fast_metal_kernel = null;
-var fold_cfgs: [17][FOLD_MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(@splat(null));
+var fold_cfgs: [MAX_BATCH_ROWS + 1][FOLD_MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(@splat(null));
 // Whether this GPU's pipeline runs each width's 1024-thread fold; null = not dispatched yet.
 var fold_ok: [FOLD_MAX_SEQ + 1]?bool = @splat(null);
 const FoldKey = struct { k: CfgKey, swish: bool, nt: c_int };
@@ -722,7 +722,7 @@ pub fn recurSeqFold(g: Geometry, t_len: c_int, in: Inputs, swish: bool, s: mlx.m
     if (t_len < 1 or t_len > FOLD_MAX_SEQ) return null;
     if (g.dk != 128 or g.dv != 128 or @rem(g.hv, g.hk) != 0) return null;
     const qsh = mlx.getShape(in.qkv);
-    if (qsh.len != 3 or qsh[0] < 1 or qsh[0] > 16) return null;
+    if (qsh.len != 3 or qsh[0] < 1 or qsh[0] > recurMaxBatch()) return null;
     const batch = qsh[0];
     const dt = mlx.mlx_array_dtype(in.qkv);
     if (dt != .bfloat16 and dt != .float16) return null;

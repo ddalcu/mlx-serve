@@ -158,7 +158,7 @@ pub fn mtpFullAccept(accepted: u32, m: u32, verify_len: u32) bool {
     return accepted == m and verify_len == 1 + m;
 }
 
-pub const MTP_GROUP_ROWS_MAX = 32;
+pub const MTP_GROUP_ROWS_MAX = mtp_mod.MAX_LANES;
 
 pub const MtpRoundOpen = struct {
     chain: MtpPreDraft,

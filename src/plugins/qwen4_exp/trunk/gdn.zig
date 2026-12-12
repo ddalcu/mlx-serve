@@ -191,7 +191,7 @@ pub fn gatedDeltaNetProjected(
         z_proj = try standinOnes(&[_]c_int{ batch, seq_len, value_dim }, self.s);
         a_proj = try standinOnes(&[_]c_int{ batch, seq_len, num_v_heads }, self.s);
         b_proj = try standinOnes(&[_]c_int{ batch, seq_len, num_v_heads }, self.s);
-    } else if (la.in.w.ctx != null and (self.rowGroupServes(batch * seq_len) or fold_decode)) {
+    } else if (la.in.w.ctx != null and (self.rowGroupServes(batch * seq_len) or fold_decode or (self.spec_capture_ssm and batch == 64 and seq_len <= 4))) {
         const all = try self.qmatmul(x, la.in.w, la.in.s, la.in.b);
         in_all = all;
         if (!fold_decode) {
@@ -334,7 +334,7 @@ pub fn gatedDeltaNetProjected(
     // MTP verify rows (spec capture, 2 <= S <= 8): the same kernel over S
     // tokens with the per-step state capture rollback reads, then the norm-gate.
     // A grouped verify's `projected` slices ride it too, or its rows round unlike a solo verify's.
-    if (batch >= 1 and batch <= 16 and seq_len >= 1 and seq_len <= gdn_decode.MAX_SEQ and
+    if (batch >= 1 and batch <= gdn_decode.recurMaxBatch() and seq_len >= 1 and seq_len <= gdn_decode.MAX_SEQ and
         self.spec_capture_ssm and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and gdnDecodeRecurEnabled())
     fast: {
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);

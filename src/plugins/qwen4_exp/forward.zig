@@ -2533,3 +2533,120 @@ test "qwen4 prefill submits intermediate checkpoints but waits at the last layer
     try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 39, 39, 4, true));
     try std.testing.expectEqual(CadenceAction.submit, prefillCheckpoint(4096, 4, 40, 4, true));
 }
+
+test "qwen4 wide MTP verify matches every plain batched logit at 64 lanes" {
+    const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.heap.c_allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
+    defer if (config.ngram_table_path) |p| a.free(p);
+    const gpu = @import("../../mlx/device.zig").device();
+    if (!gpu.nax or gpu.dies != 2 or config.hidden_size != 2048 or config.num_hidden_layers != 40) return error.SkipZigTest;
+    var weights = try model_mod.loadModelWeights(io, a, std.mem.span(model_dir), &config, false);
+    defer weights.deinit();
+    var xfm = try Trunk.init(io, a, config, &weights);
+    defer xfm.deinit();
+    xfm.compileQwen4Hc();
+    xfm.compileGdnGate();
+    xfm.compileMoeRouting();
+
+    const n = 64;
+    const Rollback = @import("../../engines/mlx/batched/row_axis_verify.zig").VerifyRollback;
+    var slots: [n]*Qwen4TestSlot = undefined;
+    var ctxs: [n]*ForwardCtx = undefined;
+    var count: usize = 0;
+    defer for (slots[0..count]) |slot| {
+        xfm.ssmGroupRelease(&slot.ctx) catch unreachable;
+        slot.deinit(a);
+    };
+    for (&slots, &ctxs, 0..) |*slot, *ctx, i| {
+        slot.* = try Qwen4TestSlot.init(a, config.num_hidden_layers);
+        count += 1;
+        ctx.* = &slot.*.ctx;
+        var prompt: [256]i32 = undefined;
+        for (&prompt, 0..) |*id, j| id.* = @intCast((i * 877 + j * 31 + j * i) % 18000 + 3);
+        const y = try slot.*.forward(&xfm, prompt[0 .. 24 + (i * 37) % 233]);
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_array_eval(y));
+    }
+    var bad: usize = 0;
+    for (2..5) |width| {
+        var ids: [4][n]u32 = undefined;
+        var input: [n]mlx.mlx_array = undefined;
+        defer for (input) |row| {
+            _ = mlx.mlx_array_free(row);
+        };
+        for (&input, 0..) |*row, i| {
+            var tokens: [4]u32 = undefined;
+            for (0..width) |j| {
+                tokens[j] = @intCast(1 + i * 137 + j * 709);
+                ids[j][i] = tokens[j];
+            }
+            row.* = mlx.mlx_array_new_data(&tokens, &.{ 1, @intCast(width) }, 2, .int32);
+        }
+        var logits: [n]mlx.mlx_array = undefined;
+        var last: [n]mlx.mlx_array = undefined;
+        var all: [n]mlx.mlx_array = undefined;
+        var saved: [n]Rollback = undefined;
+        try xfm.forwardRowAxisVerify(&input, &ctxs, &logits, &last, &all, null, &saved);
+        defer for (logits, last, all) |y, l, h| {
+            _ = mlx.mlx_array_free(y);
+            _ = mlx.mlx_array_free(l);
+            _ = mlx.mlx_array_free(h);
+        };
+        // Reject at a different position per lane, then replay the rejected id from the committed state.
+        var replay_ids: [n]u32 = undefined;
+        var replay_offsets: [n]u32 = undefined;
+        for (slots, &saved, 0..) |slot, *mark, i| {
+            const keep = 1 + i % (width - 1);
+            slot.off = mark.offset + keep;
+            try slot.cache.truncate(slot.off, s);
+            slot.cache.step = mark.cache_step;
+            for (slot.entries) |*entry| try ssmRollbackFromCapture(entry, @intCast(keep - 1), @intCast(width), s);
+            replay_ids[i] = ids[keep][i];
+            replay_offsets[i] = @intCast(slot.off);
+        }
+        const replay = try xfm.forwardMoeBatchedDecode(&replay_ids, &ctxs, &replay_offsets, null);
+        defer a.free(replay);
+        for (replay, logits, slots, 0..) |y, z, slot, i| {
+            defer _ = mlx.mlx_array_free(y);
+            const got = try qwen4ReadF32(a, y, s);
+            defer a.free(got);
+            const row = try qwen4ReadF32(a, z, s);
+            defer a.free(row);
+            const want = row[(1 + i % (width - 1)) * got.len ..][0..got.len];
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(got), std.mem.sliceAsBytes(want))) bad += 1;
+            try xfm.ssmGroupRelease(&slot.ctx);
+        }
+        for (&saved) |*mark| {
+            mark.restore();
+            mark.deinit();
+        }
+        for (0..width) |j| {
+            var offsets: [n]u32 = undefined;
+            for (&offsets, slots) |*pos, slot| pos.* = @intCast(slot.off);
+            const plain = try xfm.forwardMoeBatchedDecode(&ids[j], &ctxs, &offsets, null);
+            defer a.free(plain);
+            var diff: usize = 0;
+            for (plain, logits, slots) |y, z, slot| {
+                defer _ = mlx.mlx_array_free(y);
+                slot.off += 1;
+                const ref = try qwen4ReadF32(a, y, s);
+                defer a.free(ref);
+                const got = try qwen4ReadF32(a, z, s);
+                defer a.free(got);
+                const part = got[j * ref.len ..][0..ref.len];
+                if (!std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(part))) {
+                    std.debug.print("[mismatch] offset={d}\n", .{slot.off});
+                    diff += 1;
+                }
+            }
+            std.debug.print("[verify] width={d} step={d} different lanes={d}\n", .{ width, j, diff });
+            bad += diff;
+        }
+        for (ctxs) |ctx| try xfm.ssmGroupRelease(ctx);
+    }
+    try testing.expectEqual(0, bad);
+}

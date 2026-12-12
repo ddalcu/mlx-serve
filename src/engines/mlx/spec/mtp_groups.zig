@@ -335,8 +335,101 @@ fn plannerOwn(xfm: *Transformer, gen: *Generator) void {
     gen.mtp_planner_owned = true;
 }
 
+fn replanIfStopped(sch: *Scheduler, active: []*Slot) !bool {
+    var live: [MAX_BATCH_GROUP]*Slot = undefined;
+    var count: usize = 0;
+    for (active) |slot| {
+        const gen = &slot.legacy_gen.?;
+        if (try loopGuardTick(sch, slot, gen)) continue;
+        if (try gen.checkStop()) {
+            finishSlot(sch, slot, gen.finish_reason);
+            continue;
+        }
+        live[count] = slot;
+        count += 1;
+    }
+    if (count != active.len) {
+        if (count > 0) try runDecodeTick(sch, live[0..count]);
+        return true;
+    }
+    return false;
+}
+
+fn wideDepth(lanes: usize, bounds: depth_bounds.Bounds) u32 {
+    const depth = bounds.pinned() orelse return 0;
+    return if (lanes == 64 and depth <= 3) depth else 0;
+}
+
+fn holdLast(remaining: u32, most: u32) bool {
+    return remaining == 1 and most > 1;
+}
+
+/// A pinned, uniform verify has no width search or group-cost table entry.
+fn tryWideTick(sch: *Scheduler, active: []*Slot) !bool {
+    const depth = wideDepth(active.len, depth_bounds.active);
+    if (depth == 0 or env.get(.QWEN4_WIDE_MTP) == null) return false;
+    const xfm = active[0].model.transformer orelse return false;
+    const trunk = xfm.qwen4Trunk() orelse return false;
+    const gpu = @import("../../../mlx/device.zig").device();
+    if (!gpu.nax or gpu.dies != 2 or trunk.qwen4_mtp == null or trunk.dist_tp != null or
+        trunk.config.hidden_size != 2048 or trunk.config.num_hidden_layers != 40) return false;
+    var least: u32 = std.math.maxInt(u32);
+    var most: u32 = 0;
+    var stale = false;
+    var owned = true;
+    for (active) |slot| {
+        if (slot.model != active[0].model or !slot.allow_batch_mtp or !slotMtpGroupable(slot) or
+            @import("../scheduler.zig").batchVerdict(sch, slot) != .spec_active) return false;
+        const gen = &slot.legacy_gen.?;
+        if (gen.sampling.temperature > 0 or gen.ctx.mrope_pos != null or gen.ctx.vision_embeddings != null or
+            gen.ctx.capture_layers != null or gen.ctx.capture_stream_all != null or
+            gen.has_pending_logits or gen.has_pending_token or gen.mtp_pre_draft != null or slot.cancelled.load(.acquire) or
+            slot.cache.config.scheme != .off or slot.moe_seq_offset + (gen.max_tokens -| gen.completion_tokens) >= 1024 or
+            !@import("../../../sdk/spec/mtp/mtp.zig").mtpCtxWithinLimit(generate_mod.max_mtp_ctx, gen.mtpKvLen()) or
+            gen.max_tokens != active[0].legacy_gen.?.max_tokens) return false;
+        const remaining = gen.max_tokens -| gen.completion_tokens;
+        least = @min(least, remaining);
+        most = @max(most, remaining);
+        owned = owned and gen.mtp_planner_owned;
+        stale = stale or gen.mtp_hidden_stale;
+    }
+    const tail = least <= depth + 1;
+    if ((tail and (!owned or least == 0)) or (!tail and stale)) return false;
+    if (try replanIfStopped(sch, active)) return true;
+    if (tail) {
+        // A shrinking batch changes the reduction order. Replay the last pending id of early
+        // finishers without committing it until every lane has reached its final tick.
+        var saved: [64]Transformer.VerifyRollback = undefined;
+        var held = std.StaticBitSet(MAX_BATCH_GROUP).empty;
+        defer for (&saved, 0..) |*mark, i| {
+            if (!held.isSet(i)) continue;
+            trunk.ssmGroupDrop(mark.ctx.ssm_entries.?);
+            mark.restore();
+            mark.deinit();
+        };
+        for (active, 0..) |slot, i| {
+            const gen = &slot.legacy_gen.?;
+            try gen.mtpDetachHead(slot.allocator, true);
+            if (!holdLast(gen.max_tokens -| gen.completion_tokens, most)) continue;
+            try trunk.ssmGroupRelease(&gen.ctx);
+            saved[i] = try Transformer.VerifyRollback.capture(slot.allocator, &trunk.fwd_gen, &gen.ctx);
+            held.set(i);
+        }
+        try @import("../batching/tick.zig").runBatchedDecodeTickHolding(sch, active, held);
+        return true;
+    }
+    for (active) |slot| {
+        const gen = &slot.legacy_gen.?;
+        plannerOwn(xfm, gen);
+        gen.mtp_planner_width = @intCast(depth);
+    }
+    try runBatchedMtpHeadTick(sch, active);
+    return true;
+}
+
 pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
-    if (!Planner.enabled() or active.len == 0 or active.len > Planner.MAX_ROWS) return false;
+    if (!Planner.enabled() or active.len == 0) return false;
+    if (active.len > Planner.MAX_ROWS) return tryWideTick(sch, active);
     const xfm = active[0].model.transformer orelse return false;
     if ((xfm.qwen4Trunk() orelse return false).qwen4_mtp == null) return false;
     if (active.len == 1) {
@@ -384,22 +477,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         return true;
     }
 
-    var live: [Planner.MAX_ROWS]*Slot = undefined;
-    var count: usize = 0;
-    for (active) |slot| {
-        const gen = &slot.legacy_gen.?;
-        if (try loopGuardTick(sch, slot, gen)) continue;
-        if (try gen.checkStop()) {
-            finishSlot(sch, slot, gen.finish_reason);
-            continue;
-        }
-        live[count] = slot;
-        count += 1;
-    }
-    if (count != active.len) {
-        if (count > 0) try runDecodeTick(sch, live[0..count]);
-        return true;
-    }
+    if (try replanIfStopped(sch, active)) return true;
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
         plannerOwn(xfm, &slot.legacy_gen.?);
     };
@@ -480,7 +558,6 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     if (zn > 0) try runBatchedDecodeTick(sch, plains[0..zn]);
     return true;
 }
-
 
 /// Why this group cannot take the merged `[N, S]` verify forward, or null for a shape that
 /// may: a qwen4 trunk's batched sub-paths are decode-shaped and uncertified past width 1.
@@ -1339,4 +1416,19 @@ test "probeEstimate reuses recurring width-1 price when plain ticks reset histor
     var prices = PlannerPrices{ .slots = &slots, .geometry = cold_geometry };
     const plain = Planner.Price{ .ms = 27, .variance = 1, .samples = 10 };
     try testing.expect(prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain) > 100);
+}
+
+test "qwen4 wide MTP requires a full cohort and a pinned depth with room for the bonus" {
+    for (1..4) |d| {
+        const depth: u32 = @intCast(d);
+        const bounds = depth_bounds.Bounds{ .min = depth, .max = depth };
+        try testing.expectEqual(depth, wideDepth(64, bounds));
+        try testing.expectEqual(0, wideDepth(63, bounds));
+    }
+    try testing.expectEqual(0, wideDepth(64, .{}));
+    try testing.expectEqual(0, wideDepth(64, .{ .min = 4, .max = 4 }));
+    try testing.expect(holdLast(1, 3));
+    try testing.expect(!holdLast(2, 3));
+    try testing.expect(!holdLast(1, 1));
+    try testing.expect(@import("mtp/round.zig").MTP_GROUP_ROWS_MAX >= 64);
 }

@@ -28,6 +28,7 @@ const qwen4Standin = @import("../../../sdk/diag/standin.zig").qwen4Standin;
 const standinOnes = @import("../../../sdk/diag/standin.zig").standinOnes;
 const QuantParams = @import("../../../sdk/quant/params.zig").QuantParams;
 const QuantMode = @FieldType(QuantParams, "mode");
+const wideProjection = @import("linear.zig").wideProjection;
 const qmatmulBits = @import("../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 const SharedProjKind = verify_projection.SharedProjKind;
 const sharedGateRowsEligible = verify_projection.sharedGateRowsEligible;
@@ -78,6 +79,7 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
+    if (try wideProjection(self, router_x, mw.router_w, mw.router_s, mw.router_b, qp)) |y| return y;
     return qmatmulBits(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
 }
 
@@ -152,7 +154,8 @@ pub fn moeAddSharedDown(self: *Trunk, expert_sum: mlx.mlx_array, expert_x: mlx.m
     if (gate_logit_in) |logit| return self.moeSharedGateTail(expert_sum, logit, down);
     const seg_w = mw.shared_expert_gate_w.?;
     const seg_qp = self.quantParamsHinted(seg_w, mw.shared_expert_gate_s.?, lastDim(expert_x));
-    const gate_logit = try qmatmulBits(expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp.bits, seg_qp.group_size, seg_qp.mode, self.s);
+    const gate_logit = try wideProjection(self, expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp) orelse
+        try qmatmulBits(expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp.bits, seg_qp.group_size, seg_qp.mode, self.s);
     defer _ = mlx.mlx_array_free(gate_logit);
     return self.moeSharedGateTail(expert_sum, gate_logit, down);
 }
