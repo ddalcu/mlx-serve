@@ -390,7 +390,7 @@ fn base(geo: *const Geo) mlx.mlx_optional_float {
 
 /// The fused kernel emits `[1, H, N*S, D]` (heads-major rows); the batched slot reads want
 /// `[N, H, S, D]` — the same elements re-laid, slots-major.
-fn dynRows(g: *Graph, a: Array, h: c_int, n: c_int, s: c_int, d: c_int) !Array {
+pub fn dynRows(g: *Graph, a: Array, h: c_int, n: c_int, s: c_int, d: c_int) !Array {
     return g.transpose(try g.reshape(a, &.{ h, n, s, d }), &.{ 1, 0, 2, 3 });
 }
 
