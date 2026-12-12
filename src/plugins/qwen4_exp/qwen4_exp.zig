@@ -1352,7 +1352,7 @@ test "ngram affine SIMD refuses scale columns that do not match the row width" {
     const biases: [16]u8 = @splat(0);
     var out: [32]f32 = undefined;
     // 32 values at 4 bits is one group; the metadata here carries two.
-    try testing.expect(!dequantAffineGroups(4, 32, &words, &scales, &biases, 1.0, &out));
+    try testing.expect(!dequantAffineGroups(4, false, 32, &words, &scales, &biases, 1.0, &out));
 }
 
 test "ngram affine SIMD defers nonfinite metadata to scalar dequantization" {
@@ -1360,7 +1360,7 @@ test "ngram affine SIMD defers nonfinite metadata to scalar dequantization" {
     const bias = [2]u8{ 0xe2, 0x7f };
     var out: [32]f32 = undefined;
     for ([_][2]u8{ .{ 0xc1, 0x7f }, .{ 0, 0x7f }, .{ 0x80, 0x3f } }) |scale| {
-        try testing.expect(!dequantAffineGroups(4, 32, &words, &scale, &bias, 1.0, &out));
+        try testing.expect(!dequantAffineGroups(4, false, 32, &words, &scale, &bias, 1.0, &out));
     }
 }
 
