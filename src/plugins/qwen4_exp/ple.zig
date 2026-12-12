@@ -211,6 +211,15 @@ pub fn flushDeferredPle(self: *Trunk, ctx: *ForwardCtx) !void {
     releasePlePending(p);
 }
 
+pub fn flushDecodePle(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
+    const p = ctx.ple_pending orelse return;
+    if (!p.gpu) return flushDeferredPle(self, ctx);
+    std.debug.assert(!p.capture and p.seq_len == 1);
+    pleSettleBatchedHost(self.qwen4.?, ctx.batch_slots.?, p.layer, 1, false, ids);
+    ctx.ple_pending = null;
+    releasePlePending(p);
+}
+
 /// Fill every pending deferred-PLE leaf of a group in ONE pass. The caller retains
 /// rollback state until the whole round succeeds.
 pub fn flushDeferredPleGroup(self: *Trunk, ctxs: []const *ForwardCtx) !void {
@@ -1537,4 +1546,34 @@ test "qwen4 PLE gpu arm: with --no-ple-gpu the load wraps no table buffer and a 
     try on.init(null);
     defer on.deinit();
     try testing.expect(on.gpu != null and on.st.table.?.gpu_owns_map);
+}
+
+test "qwen4 decode optimization: batched GPU PLE settles from known ids without an eval" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var fx: PleArmFixture = undefined;
+    try fx.init(null);
+    defer fx.deinit();
+    const x = fx.xfm();
+    var entries = [_]SSMCacheEntry{ pleArmEntry(), pleArmEntry() };
+    var slots = [_]ForwardCtx{ fx.ctx(), fx.ctx() };
+    for (&slots, &entries, 0..) |*slot, *e, i| {
+        slot.ssm_entries = entries[i..][0..1];
+        e.ple_prev_valid = true;
+        e.ple_prev[1] = @intCast(i + 7);
+    }
+    var ctx = fx.ctx();
+    ctx.batch_slots = &.{ &slots[0], &slots[1] };
+    ctx.ple_defer = true;
+    var merged = pleArmEntry();
+    const ids = [_]u32{ 11, 999 };
+    const arr = pleArmIds(&ids, 2);
+    defer _ = mlx.mlx_array_free(arr);
+    const emb = try x.pleEmbedding(&ctx, arr, &merged, 0, 1);
+    defer _ = mlx.mlx_array_free(emb);
+    x.verify_laps.ple_sync_ns = std.math.maxInt(u64);
+    try flushDecodePle(x, &ctx, &ids);
+    try testing.expect(ctx.ple_pending == null);
+    try testing.expectEqualSlices(u32, &.{ 7, 11 }, entries[0].ple_prev[0..2]);
+    try testing.expectEqualSlices(u32, &.{ 8, 999 }, entries[1].ple_prev[0..2]);
+    try testing.expectEqual(std.math.maxInt(u64), x.verify_laps.ple_sync_ns);
 }

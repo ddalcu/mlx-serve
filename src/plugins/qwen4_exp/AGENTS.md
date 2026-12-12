@@ -14,9 +14,11 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   from the SDK/engine code it used with `copied_from` headers and cut to qwen4's arms; a layout an arm it dropped
   would read is refused at load (`trunk_load.unservedLayout`). It adopts the driver's map (`Resident.take`, no second
   load). Hooks: `forward_settle` (deferred PLE), `release_slot` (`ssmGroupDrop`, QSA marks), `meters` (`[qsa-arms]`);
-  `lm_head_mxfp8` arrives through `LoadCtx.settings_json`; int8 prefill is inert (Hadamard packs only). Proofs:
+  `lm_head_mxfp8` arrives through `LoadCtx.settings_json`. Proofs:
   `proof_test.zig` and `served_test.zig` replay tapes recorded from the legacy forward (`fixtures/*.tape`, frozen),
   `oracle_test.zig`; ModelOpt/combined-GDN/ternary arms have their own tests (fixture layouts the tapes lack).
+- `--qwen4-w8a8` and `--qwen4-w8a8=experts` keep the original weights for decode. Bill the copies, honor a declined accelerator and
+  keep the two lossy prompt modes in separate SSD and peer-cache namespaces.
 - P8 DEBT, `engines/mlx/plugin/intree.zig` (in-tree only, delete when the ABI carries these): the MTP head, group
   lanes and the grouped verify run on the plugin's `Trunk` through `MtpHeadRef.qwen4`; the cluster worker runs a
   bare `Trunk` and the plugin reads the Thunderbolt plan (`distributed.planFor`). An ABI-clean head needs:

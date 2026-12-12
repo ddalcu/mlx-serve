@@ -65,7 +65,7 @@ pub fn step(st: []Val, k: []const Val, q: []const Val, v: Val, g: []const Val, b
 
 // ── the recurrence kernels: stock, blocked, pipelined ──
 
-const Route = enum { stock, stock_vec, blocked, pipelined };
+const Route = enum { stock, stock_vec, blocked, pipelined, pipelined_wide };
 /// What a registration reads: y (OutT), the states (StT), or both when they share a dtype.
 const Part = enum { y, states, both };
 
@@ -75,21 +75,21 @@ fn recurLaunch(comptime route: Route, comptime capture: bool, comptime m: u32) m
         .name = switch (route) {
             .stock, .stock_vec => "gated_delta_step" ++ (if (capture) "_seq" else "") ++ (if (vec) "_vec" else ""),
             .blocked => "gated_delta_blocked_tb32",
-            .pipelined => "gated_delta_pipelined_tb12",
+            .pipelined, .pipelined_wide => "gated_delta_pipelined_tb12",
         },
         .inputs = if (capture) &.{ "q", "k", "v", "g", "beta", "state_in", "T", "seq_stride" } else &.{ "q", "k", "v", "g", "beta", "state_in", "T" },
         .outputs = if (capture) &.{ "y", "state_seq", "state_out" } else &.{ "y", "state_out" },
         .source = switch (route) {
             .stock, .stock_vec => gk.gdnKernelSource(vec, capture),
             .blocked => "constexpr int TB = 32;\n" ++ kernelSource("kernels/gdn/gated_delta_blocked_body.metal"),
-            .pipelined => kernelSource("kernels/gdn/gdn_pipelined.metal"),
+            .pipelined, .pipelined_wide => kernelSource("kernels/gdn/gdn_pipelined.metal"),
         },
         // blocked: k_s, q_s [32][136] and v_s [32][40] bf16, g_s, b_s [32] f32; pipelined: k_s, q_s [12][128] bf16,
-        // v_s [12][16] f32, g_s, b_s [12] f32, y_s [12][16] bf16.
+        // v_s [12][DB] f32, g_s, b_s [12] f32, y_s [12][DB] bf16.
         .tg_bytes = switch (route) {
             .stock, .stock_vec => 0,
             .blocked => 32 * (2 * 136 * 2 + 40 * 2 + 8),
-            .pipelined => 2 * 12 * 128 * 2 + 12 * 16 * 4 + 2 * 12 * 4 + 12 * 16 * 2,
+            .pipelined, .pipelined_wide => 12 * (2 * 128 * 2 + 8 + 6 * @as(u32, if (route == .pipelined_wide) 32 else 16)),
         },
         .m1 = m,
         .m2 = m,
@@ -133,7 +133,7 @@ const Recur = struct {
         var g: metal.Geometry = switch (self.route) {
             .stock, .stock_vec => .{ .grid = .{ 32, DV, HV }, .tg = .{ 32, 4, 1 } },
             .blocked => .{ .grid = .{ 256 * DV / 32, HV, 1 }, .tg = .{ 256, 1, 1 } },
-            .pipelined => .{ .grid = .{ 128 * DV / 16, HV, 1 }, .tg = .{ 128, 1, 1 } },
+            .pipelined, .pipelined_wide => .{ .grid = .{ 8 * DV, HV, 1 }, .tg = .{ if (self.route == .pipelined_wide) 256 else 128, 1, 1 } },
         };
         g.out(&.{ 1, t, HV, DV }, .bfloat16);
         if (self.capture) g.out(&.{ t, HV, DV, DK }, self.st_dt);
@@ -146,6 +146,7 @@ const Recur = struct {
         // The capture's last row is never written by design (the final state is its own output): it starts, and
         // stays, at 0, which the reference expects there; every other element still has to be written.
         if (self.capture) g.poison = 0;
+        if (self.route == .pipelined or self.route == .pipelined_wide) g.int("DB", @divExact(g.tg[0], 8));
         g.dtype("InT", .bfloat16);
         g.dtype("StT", self.st_dt);
         g.dtype("OutT", .bfloat16);
@@ -316,6 +317,7 @@ const stock_seq = recurLaunch(.stock, true, 1024);
 const stock_vec = recurLaunch(.stock_vec, false, 1024);
 const blocked = recurLaunch(.blocked, false, 640);
 const pipelined = recurLaunch(.pipelined, false, 1024);
+const pipelined_wide = recurLaunch(.pipelined_wide, false, 1024);
 
 // ── the decode-width kernels: prework, norm-gate, K1, K2, K1S, its fold, K1P / K1TR, K1R ──
 
@@ -1272,6 +1274,8 @@ pub fn register(set: *kc.Set) !void {
     try set.add(Recur, .init(a, &blocked, .blocked, false, f32s, .states), recurSpec("gated_delta_blocked_tb32 bf16, f32 state (state)", .states, f32s, prefill_t, 32), null);
     try set.add(Recur, .init(a, &pipelined, .pipelined, false, f32s, .y), recurSpec("gated_delta_pipelined_tb12 bf16, f32 state (y)", .y, f32s, prefill_t, 12), null);
     try set.add(Recur, .init(a, &pipelined, .pipelined, false, f32s, .states), recurSpec("gated_delta_pipelined_tb12 bf16, f32 state (state)", .states, f32s, prefill_t, 12), null);
+    try set.add(Recur, .init(a, &pipelined_wide, .pipelined_wide, false, f32s, .y), recurSpec("gated_delta_pipelined_tb12 DB32 bf16, f32 state (y)", .y, f32s, prefill_t, 12), null);
+    try set.add(Recur, .init(a, &pipelined_wide, .pipelined_wide, false, f32s, .states), recurSpec("gated_delta_pipelined_tb12 DB32 bf16, f32 state (state)", .states, f32s, prefill_t, 12), null);
     try registerDecode(set);
 }
 
@@ -1440,6 +1444,7 @@ fn recurDrift(t: *Recur, name: []const u8, shape: Shape) !void {
             .stock => .stock,
             .blocked => .blocked,
             .pipelined => .pipelined,
+            .pipelined_wide => .pipelined_wide,
             .stock_vec => unreachable,
         };
         const r = try gk.gdnRunYState(route, 32, g[0], g[1], g[2], g[3], g[4], g[5], 1, T, HK, HV, DK, DV, s);

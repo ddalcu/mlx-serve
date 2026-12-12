@@ -1,7 +1,18 @@
 const int K = xq_shape[1];
+#ifdef W8A8_EXPERT
+const uint t = threadgroup_position_in_grid.y;
+if (t >= tile_count[0]) return;
+const uint4 run = ((const device uint4*)tiles)[t];
+const int m0 = int(run.x), M = int(run.x + run.z);
+const int N = wq_shape[0] / E;
+const size_t offset = (size_t)run.y * N;
+wq += offset * K;
+ws += offset;
+#else
 const int M = xq_shape[0];
 const int N = wq_shape[0];
 const int m0 = int(threadgroup_position_in_grid.y) * BM;
+#endif
 const int n0 = int(threadgroup_position_in_grid.x) * BN;
 constexpr auto desc = matmul2d_descriptor(BM, BN, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
 matmul2d<desc, execution_simdgroups<4>> op;

@@ -108,7 +108,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
     });
-    try decideServedContext(params, model_bytes, ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane)));
+    const declined = ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane));
+    const served_prior = params.entry.served;
+    try decideServedContext(params, model_bytes, declined);
     params.config.repro_inputs = @import("repro.zig").inputsDigest(sch.io, sch.allocator, params.model_dir);
 
     // GPU-memory pre-flight (MLX path). A Metal OOM during weight load / warmup
@@ -253,6 +255,31 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     else
         try Transformer.init(sch.io, sch.allocator, params.config.*);
     errdefer xfm_ptr.deinit();
+
+    // The pin and the served bound above ran before the weights: they billed the static
+    // `resident_bill`, whose dequant/scratch headroom collapsed the chunk (#1651). Now that
+    // the weights are resident, stamp `measured_resident` with this load's own delta — the
+    // baseline is `live_before`, after `makeRoomInRam`, so a second resident model never
+    // leaks in — then re-pin and re-decide so the hot-cache clamp and the forward read the
+    // measured width.
+    const resident_delta = mlxActiveBytes() -| live_before;
+    // Lazy weights under-read the delta (unmaterialized arrays hold nothing yet): a non-streamed pack's
+    // resident can never come out under its on-disk bytes, so floor there. A streamed bank is exempt —
+    // resident under the pack's size is its whole point.
+    params.config.measured_resident = if (params.config.caps().streamed_weights)
+        resident_delta
+    else
+        @max(resident_delta, model_bytes);
+    params.config.pinned_prefill_chunk = 0;
+    // The served bound re-decides only when this load decided it: a remembered record keeps
+    // its number — a reload's context never moves with the memory of that moment (#1365).
+    const served_remembered = served_prior.key != 0 and served_prior.state == .decided and
+        served_prior.key == params.entry.served.key;
+    if (!served_remembered) {
+        const epoch = params.entry.served.epoch;
+        params.entry.served = .{ .epoch = epoch };
+    }
+    try decideServedContext(params, model_bytes, declined);
 
     served_context.logDecided(params.entry.id, &params.entry.served);
 
@@ -933,10 +960,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             var ns_buf: [128]u8 = undefined;
             var compose_buf: [224]u8 = undefined;
             var ids_buf: [64]u8 = undefined;
-            const int8 = if (xfm_ptr.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false;
+            const int8: lane_qmm.PrefillMode = if (xfm_ptr.plugin) |b| lane_qmm.prefillMode(@intFromPtr(b.model)) else .off;
             // A launch's adapters or GLP vector change what the stored K/V mean (runtime ones at least): their
             // ids join the layout namespace, so each launch gets its own SSD root beside `base`.
-            const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8);
+            const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8) catch break :attach;
             var glp_buf: [64]u8 = undefined;
             const layout_ns: ?[]const u8 = blk: {
                 const adapters = lora_stack.launchNamespace(&ids_buf, entry.path);
@@ -1058,7 +1085,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 /// this returns, so an idle model never leaves for an optional speed-up. An optional drafter is the preflight's to drop.
 fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
     const b = params.config.plugin orelse return billed;
-    if (scheduler_mod.skip_mem_preflight or params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
+    if (params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
+    if (@import("runtime/preflight.zig").accelOverCap(sch.io, params.config, billed, sch.registry.max_resident_mem))
+        return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
+    if (scheduler_mod.skip_mem_preflight) return billed;
     const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
     const with = billed + mtp_bytes + coarse_bytes;
     if (!memInsufficientForLoad(with, availForLoad(sch.io, with))) return billed;
@@ -1282,6 +1312,15 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     system.memoryOverrides().load_available = 4 << 30;
 
     const params = .{ .config = &config, .model_dir = dir, .mtp_enabled = false, .entry = .{ .id = @as([]const u8, "new") } };
+    try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
+    try testing.expect(config.accel_declined);
+    // The startup model enters here directly, without the scheduler's resident-cap check.
+    config.accel_declined = false;
+    system.memoryOverrides().load_available = 8 << 40;
+    system.memoryOverrides().device_working_set = 8 << 40;
+    sch.registry.max_resident_mem = 0;
+    try testing.expectEqual(billed, try fitAccel(&sch, params, billed));
+    sch.registry.max_resident_mem = 8 << 30;
     try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
     try testing.expect(config.accel_declined);
     try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);

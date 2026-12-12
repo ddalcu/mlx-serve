@@ -96,6 +96,7 @@ pub const Trunk = struct {
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
+    w8a8: @import("w8a8.zig").Bank = .{},
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
     /// The round-cost tracer's per-forward arm bits.
     cost_trace_active: bool = false,
@@ -385,6 +386,7 @@ pub const Trunk = struct {
     }
 
     pub fn deinit(self: *Trunk) void {
+        self.w8a8.deinit(self.allocator);
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));
         inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail, self.compiled_moe_shared_tail }) |c| {

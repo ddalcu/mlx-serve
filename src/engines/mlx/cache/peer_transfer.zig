@@ -98,7 +98,7 @@ pub fn modelSettingsKey(lm: *const LoadedModel, cfg: *const ModelConfig, xfm: *c
     }
     std.hash.autoHash(&h, plugin_driver.auxSettingsKey(xfm));
     // What the SSD tier namespaces its entries by: int8 prefill writes other K/V, a launch adapter other weights.
-    std.hash.autoHash(&h, if (xfm.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false);
+    std.hash.autoHash(&h, if (xfm.plugin) |b| lane_qmm.prefillMode(@intFromPtr(b.model)) else lane_qmm.PrefillMode.off);
     var ids_buf: [64]u8 = undefined;
     if (lora_stack.launchNamespace(&ids_buf, lm.path)) |ns| {
         h.update("\x01");
