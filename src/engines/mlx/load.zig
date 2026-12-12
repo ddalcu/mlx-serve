@@ -19,6 +19,9 @@ const warm_requests = @import("warm_requests.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const pack_dir = @import("../../sdk/util/pack_dir.zig");
+const outside_quant = @import("../../sdk/quant/outside.zig");
+const host_process = @import("../../sdk/host_process.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -289,16 +292,40 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         vision_ptr = v;
     };
     if (params.load_vision and vision_ptr == null) {
-        const v = try sch.allocator.create(VisionEncoder);
-        if (VisionEncoder.init(sch.allocator, params.config.*, weights_ptr)) |encoder| {
-            v.* = encoder;
-            vision_ptr = v;
-        } else |err| {
-            sch.allocator.destroy(v);
-            if (err == error.MissingVisionWeights) {
-                log.warn("Vision weights missing — vision disabled (model may have been quantized without vision tower)\n", .{});
-            } else {
-                return err;
+        vision_block: {
+            var pack: ?pack_dir.FsPackDir = null;
+            defer if (pack) |*p| p.close();
+            var quant: ?*outside_quant.Format = null;
+            defer if (quant) |q| q.close();
+            if (params.config.dsv41_vision) {
+                pack = pack_dir.FsPackDir.open(sch.io, params.model_dir) catch |err| {
+                    log.warn("Vision pack open failed ({s}) — vision disabled\n", .{@errorName(err)});
+                    break :vision_block;
+                };
+                const dir = pack.?.packDir();
+                const host = host_process.process() catch |err| blk: {
+                    log.warn("Vision host process table unavailable ({s})\n", .{@errorName(err)});
+                    break :blk null;
+                };
+                quant = outside_quant.Format.open(sch.allocator, &dir, params.model_dir, weights_ptr.source(), xfm_ptr.s, host) catch |err| {
+                    if (err == error.OutsideQuantRefused) {
+                        log.warn("Vision outside quant refused — vision disabled\n", .{});
+                        break :vision_block;
+                    }
+                    return err;
+                };
+            }
+            const v = try sch.allocator.create(VisionEncoder);
+            if (VisionEncoder.initWithQuant(sch.allocator, params.config.*, weights_ptr, quant)) |encoder| {
+                v.* = encoder;
+                vision_ptr = v;
+            } else |err| {
+                sch.allocator.destroy(v);
+                if (err == error.MissingVisionWeights or err == error.OutsideQuantRefused) {
+                    log.warn("Vision weights unavailable ({s}) — vision disabled\n", .{@errorName(err)});
+                } else {
+                    return err;
+                }
             }
         }
     }
