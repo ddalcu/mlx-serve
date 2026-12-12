@@ -106,11 +106,8 @@ pub fn LagunaAttention(comptime opts: Options) type {
                 if (geo.nope) {
                     angles = w.q_norm;
                 } else if (c.mode == .batched_rows) {
-                    var off_buf: [MAX_SLOTS]i32 = undefined;
-                    if (c.positions.len > MAX_SLOTS) break :fused;
-                    for (c.positions, 0..) |p, i| off_buf[i] = @intCast(p);
-                    const offs = try g.fromSlice(i32, off_buf[0..c.positions.len], &.{c.slots});
-                    angles = try g.adopt(qk_norm_rope.ropeAngleRowsDyn(g.s, geo.rope_dims, ropeBase(geo), geo.freqs, offs, c.slots, s, std.heap.c_allocator, 1.0) catch break :fused);
+                    const offs = (try qk_rope.dynOffsets(c, MAX_SLOTS)) orelse break :fused;
+                    angles = (try qk_rope.dynAngles(c, geo.rope_dims, ropeBase(geo), geo.freqs, offs, 1.0)) orelse break :fused;
                 } else {
                     angles = qk_rope.angles(c, null, 0, geo.rope_dims, ropeBase(geo), geo.freqs, @intCast(c.offset()), s, 1.0, 1.0) catch break :fused;
                 }
