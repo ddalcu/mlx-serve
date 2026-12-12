@@ -241,17 +241,15 @@ fn prefillBatch(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefill: fn 
             }
             run.group = null;
         }
-        // Batched-prefill rows skip per-chunk `mlx_clear_cache` (`generate/init.zig`), so return
-        // the wave's freed activation/span pool before the next wave or decode allocates on top.
-        // Wave 1 rows already emitted their first token above; running subsequent waves directly
-        // avoids a mid-burst batched decode tick (which builds `ssm_group` / decode scratch before
-        // Wave 2 prefill, spiking peak memory and slowing Wave 2).
-        if (ran_joint) _ = mlx.mlx_clear_cache();
         if (run.next >= run.len) break;
         if (next_wave) |pickWave| {
             wave_tokens = 0;
             wave_n = pickWave(sch, buf[run.next..run.len], &wave_tokens);
             if (wave_n >= prefill_rows.GROUP_MIN_ROWS) {
+                // Batched-prefill rows skip per-chunk `mlx_clear_cache` (`generate/init.zig`), so
+                // return the finished wave's freed activation/span pool strictly between waves
+                // (never on single-wave bursts) before the next wave allocates on top.
+                if (ran_joint) _ = mlx.mlx_clear_cache();
                 sch.queue_mu.lockUncancelable(sch.io);
                 @memcpy(sch.prefilling[run.next..run.len], buf[run.next..run.len]);
                 sch.queue_mu.unlock(sch.io);
