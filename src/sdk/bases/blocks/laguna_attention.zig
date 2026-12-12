@@ -22,7 +22,6 @@ const kvq = @import("../../blocks/attention/kv_quant_attn.zig");
 const gates = @import("../../blocks/attention/gates.zig");
 const nax_attention = @import("../../blocks/attention/nax_attention.zig");
 const qk_norm_rope = @import("../../blocks/rope/qk_norm_rope.zig");
-const log = @import("../../util/log.zig");
 const dec_attn = @import("../../blocks/attention/dec_attn.zig");
 const DenseKVView = @import("../../blocks/attention/kv_view.zig").DenseKVView;
 
@@ -34,8 +33,6 @@ const Geo = da.Geo;
 
 const perm = [_]c_int{ 0, 2, 1, 3 };
 const MAX_SLOTS = @import("slot_reads.zig").MAX_SLOTS;
-
-var laguna_fused_logged: u2 = 0;
 
 pub const Options = struct {
     /// `softplus(gate(x))` per head multiplies the attention output before o_proj.
@@ -95,7 +92,7 @@ pub fn LagunaAttention(comptime opts: Options) type {
             // NoPE stays on the solo narrow arm: the wide kernel types `angles` from the bound
             // array and only reads it when j < RD, so the bf16 stand-in compiles at rd 0 there
             // but not here — wider nope rows keep the composed chain.
-            const arm_ok = geo.head_dim == 128 and rows_total <= 32 and (!geo.nope or (s == 1 and c.mode != .batched_rows));
+            const arm_ok = geo.head_dim == 128 and rows_total <= qk_norm_rope.fused_wide_max_rows and (!geo.nope or (s == 1 and c.mode != .batched_rows));
             if (arm_ok and qk_norm_rope.qkNormRopeFusedEnabled()) fused: {
                 const k_proj = try w.k.forward(g, x);
                 const ms: ?Array = if (yarn) try c.castOnce(if (w.mscale.ctx != null) w.mscale else break :fused, ops.dtype(q_proj)) else null;
@@ -111,24 +108,19 @@ pub fn LagunaAttention(comptime opts: Options) type {
                 } else {
                     angles = qk_rope.angles(c, null, 0, geo.rope_dims, ropeBase(geo), geo.freqs, @intCast(c.offset()), s, 1.0, 1.0) catch break :fused;
                 }
-                const q_flat = try g.reshape(q_proj, &.{ 1, rows_total, geo.heads * geo.head_dim });
-                const k_flat = try g.reshape(k_proj, &.{ 1, rows_total, geo.kv_heads * geo.head_dim });
                 const pair: ?[2]Array = if (s == 1 and c.mode != .batched_rows)
                     (qk_norm_rope.fusedQkNormRope(g.s, q_proj, k_proj, w.q_norm, w.k_norm, angles, if (geo.nope) null else ms, c.shared.eps_arr, geo.heads, geo.kv_heads, if (geo.nope) 0 else geo.rope_dims) catch null)
-                else
-                    (qk_norm_rope.fusedQkNormRope128Wide(g.s, q_flat, k_flat, w.q_norm, w.k_norm, angles, if (geo.nope) null else ms, c.shared.eps_arr, geo.heads, geo.kv_heads, rows_total, if (geo.nope) 0 else geo.rope_dims) catch null);
+                else blk: {
+                    const q_flat = try g.reshape(q_proj, &.{ 1, rows_total, geo.heads * geo.head_dim });
+                    const k_flat = try g.reshape(k_proj, &.{ 1, rows_total, geo.kv_heads * geo.head_dim });
+                    break :blk (qk_norm_rope.fusedQkNormRope128Wide(g.s, q_flat, k_flat, w.q_norm, w.k_norm, angles, if (geo.nope) null else ms, c.shared.eps_arr, geo.heads, geo.kv_heads, rows_total, if (geo.nope) 0 else geo.rope_dims) catch null);
+                };
                 if (pair == null) break :fused;
                 const q = g.adopt(pair.?[0]) catch |e| {
                     _ = mlx.mlx_array_free(pair.?[1]);
                     return e;
                 };
                 const k = try g.adopt(pair.?[1]);
-                const mode_bit: u2 = if (c.mode == .batched_rows) 2 else 1;
-                if (laguna_fused_logged & mode_bit == 0) {
-                    laguna_fused_logged |= mode_bit;
-                    const mode: []const u8 = if (c.mode == .batched_rows) "batched" else "rows";
-                    log.info("[attn] laguna fused QK-norm+RoPE engaged: mode={s} n={d} s={d} rd={d}\n", .{ mode, c.slots, s, geo.rope_dims });
-                }
                 if (c.mode == .batched_rows) return .{
                     try da.dynRows(g, q, geo.heads, c.slots, s, geo.head_dim),
                     try da.dynRows(g, k, geo.kv_heads, c.slots, s, geo.head_dim),

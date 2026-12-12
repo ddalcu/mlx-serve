@@ -158,7 +158,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
             var fused: ?[3]Array = null;
             const has_vn = opts.value_norm and w.v_norm.ctx != null;
             const kv_shape = [_]c_int{ 1, s, geo.kv_heads, geo.head_dim };
-            if (src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and s <= 32 and geo.head_dim == 256 and (w.q_norm.ctx != null) == (w.k_norm.ctx != null) and
+            if (src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and s <= qk_norm_rope.fused_wide_max_rows and geo.head_dim == 256 and (w.q_norm.ctx != null) == (w.k_norm.ctx != null) and
                 (w.q_norm.ctx != null or !has_vn) and c.tree == null and qk_norm_rope.qkNormRopeFusedEnabled())
             blk: {
                 const family: usize = if (window > 0) 0 else 1;
@@ -170,7 +170,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
             // A decode or verify step at hd 128: the single-row sibling norms, transposes and ropes q and k;
             // the wide kernel takes S in 2..32. No v stage — v keeps the composed path, so a value-normed
             // layer declines the fused arm. A draft tree stays composed (row positions are not offset+p).
-            if (fused == null and src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and s <= 32 and geo.head_dim == 128 and
+            if (fused == null and src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and s <= qk_norm_rope.fused_wide_max_rows and geo.head_dim == 128 and
                 w.q_norm.ctx != null and w.k_norm.ctx != null and !has_vn and c.mrope == null and c.tree == null and qk_norm_rope.qkNormRopeFusedEnabled())
             blk: {
                 const family: usize = if (window > 0) 0 else 1;
@@ -308,7 +308,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
             var fused: ?[2]Array = null;
             const has_vn = opts.value_norm and w.v_norm.ctx != null;
             const kev = opts.value_norm and w.k_eq_v;
-            if (src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and n * s <= 32 and geo.head_dim == 128 and
+            if (src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and n * s <= qk_norm_rope.fused_wide_max_rows and geo.head_dim == 128 and
                 w.q_norm.ctx != null and w.k_norm.ctx != null and !has_vn and c.mrope == null and qk_norm_rope.qkNormRopeFusedEnabled())
             blk: {
                 const ang = (try qk_rope.dynAngles(c, geo.rope_dims, base(geo), geo.freqs, offsets, geo.rope_scale)) orelse break :blk;

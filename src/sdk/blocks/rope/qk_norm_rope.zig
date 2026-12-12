@@ -505,6 +505,11 @@ pub fn fusedQkNormRope256(
     return outs;
 }
 
+/// The wide fused arm's row ceiling: one dispatch covers `seq` rows total
+/// (verify's S, batched's n*s, laguna's rows_total). Every arm's gate reads
+/// this — the kernels share the limit.
+pub const fused_wide_max_rows: c_int = 32;
+
 /// One fused dispatch: per-head RMSNorm + RoPE (+ optional mscale) for q AND
 /// k across `seq` rows, emitting the transposed [1,H,S,128] layout attention
 /// consumes. `angles` is the [S*RD] f32 table from `ropeAngleRows` (row p =
