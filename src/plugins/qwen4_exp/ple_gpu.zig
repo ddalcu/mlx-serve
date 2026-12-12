@@ -132,7 +132,7 @@ pub fn wrap(table: *qwen4.NgramTable) !Table {
 
 /// An embedded pack's shards copied into one anonymous page-aligned mapping in the
 /// `ngram_table.bin` layout, wrapped no-copy; MLX owns the munmap on success.
-fn wrapEmbedded(src: *const qwen4_ple.EmbeddedTable) !Table {
+pub fn wrapEmbedded(src: *const qwen4_ple.EmbeddedTable) !Table {
     if (comptime @import("builtin").os.tag == .windows) return error.PleGpuUnsupportedOnWindows;
     const len: usize = @intCast(std.mem.alignForward(u64, src.repackedLen(), std.heap.pageSize()));
     const map = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
@@ -248,10 +248,11 @@ const P_OFFSETS = P_VOCAB + qwen4.MAX_HEADS;
 const P_SCALE = P_OFFSETS + qwen4.MAX_HEADS;
 const P_NVFP4 = P_SCALE + 1;
 const P_BATCH = P_NVFP4 + 1;
-pub const P_LEN = P_BATCH + 1;
+const P_FP8 = P_BATCH + 1;
+pub const P_LEN = P_FP8 + 1;
 comptime {
     // ple_gather.metal reads these slots by literal.
-    std.debug.assert(P_VOCAB == 21 and P_OFFSETS == 53 and P_SCALE == 85 and P_NVFP4 == 86 and P_BATCH == 87);
+    std.debug.assert(P_VOCAB == 21 and P_OFFSETS == 53 and P_SCALE == 85 and P_NVFP4 == 86 and P_BATCH == 87 and P_FP8 == 88);
 }
 
 /// The kernel's `params` for `batch` slots x `seq_len` ids per slot.
@@ -266,6 +267,7 @@ pub fn paramsBatched(tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.Ngra
     // Scale mode: 0 = affine bf16 (or raw bf16), 1 = nvfp4, 2 = affine f16.
     p[P_NVFP4] = if (t.fmt == .nvfp4) 1 else if (t.scale_f16) 2 else 0;
     p[P_BATCH] = @intCast(batch);
+    p[P_FP8] = @intFromBool(t.fmt == .fp8);
     return p;
 }
 
@@ -572,6 +574,26 @@ test "ple gpu: a ModelOpt NVFP4 table embeds like the host gather" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try td.dir.realPath(io, &path_buf);
     var table = try qwen4.NgramTable.openEmbedded(path_buf[0..path_len], .{ .rows = 3, .dim = 32, .shards = 2 });
+    defer table.close();
+    const tbl = try wrapEmbedded(table.embedded.?);
+    defer tbl.release();
+    try expectArmsEqual(tbl, &h, &table, &[_]u32{3}, &ids);
+}
+
+test "ple gpu: an embedded F8_E4M3 table embeds like the host gather" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const h = try qwen4.NgramHash.init(TEST_VOCAB, 2, 1, 2, 3, 1234, 0, TEST_EOS);
+    try testing.expectEqual(@as(u64, 3), h.total_rows);
+    var prng = std.Random.DefaultPrng.init(15);
+    var ids: [256]u32 = undefined;
+    randIds(prng.random(), &ids);
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try qwen4_ple.writeFp8Fixture(&td, false);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try td.dir.realPath(io, &path_buf);
+    var table = try qwen4.NgramTable.openEmbedded(path_buf[0..path_len], .{ .rows = 3, .dim = 4, .shards = 2 });
     defer table.close();
     const tbl = try wrapEmbedded(table.embedded.?);
     defer tbl.release();
