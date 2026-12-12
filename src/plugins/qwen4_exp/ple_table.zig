@@ -175,6 +175,8 @@ pub const EmbeddedTable = struct {
     /// multiplies every gathered row by it (1.0 when absent).
     scale: f32 = 1.0,
     fmt: Format = .affine,
+    /// True when an `.affine` table stores `scales`/`biases` as IEEE F16 instead of BF16.
+    scale_f16: bool = false,
 
     pub fn close(self: *EmbeddedTable) void {
         for (self.files) |f| {
@@ -363,6 +365,7 @@ pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTab
     var wcols: u32 = 0;
     var scols: u32 = 0;
     var group_size: u32 = 0;
+    var affine_scale_dtype: ?[]const u8 = null;
     for (candidates[0..nshards], 0..) |c, i| {
         var parts: [3]Tensor = undefined;
         for (0..nparts) |p| {
@@ -378,7 +381,19 @@ pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTab
             parts[p] = switch (form) {
                 .nvfp4 => try tensor(files.items[id], id, name, if (p == 0) "U8" else "F8_E4M3", 1),
                 .bf16 => try tensor(files.items[id], id, name, "BF16", 2),
-                else => try tensor(files.items[id], id, name, if (p == 0) "U32" else "BF16", if (p == 0) 4 else 2),
+                else => blk: {
+                    if (p == 0) break :blk try tensor(files.items[id], id, name, "U32", 4);
+                    if (affine_scale_dtype) |dt| break :blk try tensor(files.items[id], id, name, dt, 2);
+                    if (tensor(files.items[id], id, name, "BF16", 2)) |t| {
+                        affine_scale_dtype = "BF16";
+                        break :blk t;
+                    } else |err| {
+                        if (err != error.EmbeddedPleDtype) return err;
+                        const t = try tensor(files.items[id], id, name, "F16", 2);
+                        affine_scale_dtype = "F16";
+                        break :blk t;
+                    }
+                },
             };
             payload = std.math.add(u64, payload, parts[p].len) catch return error.EmbeddedPleRegion;
         }
@@ -442,7 +457,7 @@ pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTab
         if (!std.math.isFinite(scale) or scale <= 0) return error.EmbeddedPleWeightScale;
         payload = std.math.add(u64, payload, region.end - region.start) catch return error.EmbeddedPleRegion;
     }
-    return .{ .arena = arena, .files = files.items, .shards = shards, .rows = first, .dim = expected.dim, .bits = packedBits(form, wcols, expected.dim).?, .group_size = group_size, .wcols = wcols, .scols = scols, .payload_bytes = payload, .scale = scale, .fmt = form };
+    return .{ .arena = arena, .files = files.items, .shards = shards, .rows = first, .dim = expected.dim, .bits = packedBits(form, wcols, expected.dim).?, .group_size = group_size, .wcols = wcols, .scols = scols, .payload_bytes = payload, .scale = scale, .fmt = form, .scale_f16 = if (affine_scale_dtype) |dt| std.mem.eql(u8, dt, "F16") else false };
 }
 
 pub fn inspectEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedInfo {
@@ -745,4 +760,46 @@ test "embedded PLE names: each spelling's shard keys, never a non-canonical numb
     try std.testing.expect(embeddedTensorName("model.layers.1.ple.ple_embedding.ngram_embedding.127.scales"));
     try std.testing.expect(parseKey("model.layers.1.ple.ple_embedding.ngram_embedding.07.weight") == null);
     try std.testing.expect(!embeddedTensorName("model.layers.1.ple.key_proj.weight"));
+}
+
+test "embedded PLE accepts F16 affine scales and biases and rejects mixed BF16/F16" {
+    const spec: EmbeddedSpec = .{ .rows = 6, .dim = 32, .shards = 3 };
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Uniform F16 across all shards succeeds with scale_f16 == true.
+    {
+        var td = std.testing.tmpDir(.{});
+        defer td.cleanup();
+        try writeFixture(&td, .valid);
+        for ([_][]const u8{ "a.safetensors", "b.safetensors" }) |name| {
+            const orig = try td.dir.readFileAlloc(io, name, a, .limited(16384));
+            defer a.free(orig);
+            const hlen: usize = @intCast(std.mem.readInt(u64, orig[0..8], .little));
+            const rewritten = try std.mem.replaceOwned(u8, a, orig[8 .. 8 + hlen], "\"BF16\"", "\"F16\"");
+            defer a.free(rewritten);
+            try writeSafetensors(&td, name, rewritten, orig[8 + hlen ..]);
+        }
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = pbuf[0..try td.dir.realPath(io, &pbuf)];
+        var table = (try openEmbedded(path, spec)).?;
+        defer table.close();
+        try std.testing.expectEqual(Format.affine, table.fmt);
+        try std.testing.expect(table.scale_f16);
+        try std.testing.expectEqual(@as(u64, 120), table.payload_bytes);
+    }
+    // Mixing F16 in shard 0 (a.safetensors) with BF16 in shard 1 (b.safetensors) fails with EmbeddedPleDtype.
+    {
+        var td = std.testing.tmpDir(.{});
+        defer td.cleanup();
+        try writeFixture(&td, .valid);
+        const orig = try td.dir.readFileAlloc(io, "a.safetensors", a, .limited(16384));
+        defer a.free(orig);
+        const hlen: usize = @intCast(std.mem.readInt(u64, orig[0..8], .little));
+        const rewritten = try std.mem.replaceOwned(u8, a, orig[8 .. 8 + hlen], "\"BF16\"", "\"F16\"");
+        defer a.free(rewritten);
+        try writeSafetensors(&td, "a.safetensors", rewritten, orig[8 + hlen ..]);
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = pbuf[0..try td.dir.realPath(io, &pbuf)];
+        try std.testing.expectError(error.EmbeddedPleDtype, openEmbedded(path, spec));
+    }
 }

@@ -31,7 +31,7 @@ const ulong row = ulong(r + params[53 + h]);
 
 const long bits = params[6];
 ushort q16;
-if (params[86] != 0) {
+if (params[86] == 1) {
   // NVFP4: e2m1 code (low nibble first) times its e4m3 group scale times the global scale, in
   // NgramTable.dequantNvfp4Row's order, the codes read as MLX reads them (fp4_scale.metal).
   const uint b = uint(table[ulong(params[10]) + row * ulong(params[8]) * 4 + ulong(i / 2)]);
@@ -50,10 +50,12 @@ if (params[86] != 0) {
   const ulong v = ple_word(table, word, off % 32 + ulong(bits) > 32 ? 8 : 4);
   const uint q = uint(v >> (off % 32)) & ((1u << uint(bits)) - 1u);
   const ulong g = row * ulong(params[9]) + ulong(i / params[7]);
-  const float scale = as_type<float>(uint(ple_u16(table, ulong(params[11]) + g * 2)) << 16);
-  const float bias = as_type<float>(uint(ple_u16(table, ulong(params[12]) + g * 2)) << 16);
-  // q < 2^8 times an 8-bit-mantissa scale is exact, so FMA contraction cannot move a bit.
-  // The global weight scale applies after, as in NgramTable.dequantRow.
+  const ushort raw_s = ple_u16(table, ulong(params[11]) + g * 2);
+  const ushort raw_b = ple_u16(table, ulong(params[12]) + g * 2);
+  const float scale = (params[86] == 2) ? float(as_type<half>(raw_s)) : as_type<float>(uint(raw_s) << 16);
+  const float bias = (params[86] == 2) ? float(as_type<half>(raw_b)) : as_type<float>(uint(raw_b) << 16);
+  // q < 2^8 times an 8-bit (bf16) or 11-bit (f16) mantissa scale is exact in f32 (<= 19 bits),
+  // so FMA contraction cannot move a bit. The global weight scale applies after, as in NgramTable.dequantRow.
   const float ws = as_type<float>(uint(params[85]));
   const uint u = as_type<uint>((float(q) * scale + bias) * ws);
   q16 = ushort((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);

@@ -246,6 +246,8 @@ pub const NgramTable = struct {
     gpu_owns_map: bool = false,
     embedded: ?*embedded_ple.EmbeddedTable = null,
     fmt: embedded_ple.Format = .affine,
+    /// True when an `.affine` table stores `scales`/`biases` as IEEE F16 instead of BF16.
+    scale_f16: bool = false,
     /// A GGUF table (`fmt == .ggml`): its rows' block type and bytes; a trellis table's row bytes.
     ggml: gguf.quants.GgmlType = .f32,
     row_bytes: u32 = 0,
@@ -272,6 +274,7 @@ pub const NgramTable = struct {
             .scols = ptr.scols,
             .embedded = ptr,
             .fmt = ptr.fmt,
+            .scale_f16 = ptr.scale_f16,
         };
         table.pool = PrefetchPool.create() catch null;
         return table;
@@ -440,8 +443,13 @@ pub const NgramTable = struct {
         if (gs == 0 or gs > 1024) return error.NgramTableBits;
 
         const w = try headerRegion(obj, "weight", "U32", 4, map.len, data_off);
-        const sc = try headerRegion(obj, "scales", "BF16", 2, map.len, data_off);
-        const bi = try headerRegion(obj, "biases", "BF16", 2, map.len, data_off);
+        var scale_f16 = false;
+        const sc = headerRegion(obj, "scales", "BF16", 2, map.len, data_off) catch |err| blk: {
+            if (err != error.NgramTableHeader) return err;
+            scale_f16 = true;
+            break :blk try headerRegion(obj, "scales", "F16", 2, map.len, data_off);
+        };
+        const bi = try headerRegion(obj, "biases", if (scale_f16) "F16" else "BF16", 2, map.len, data_off);
         // The three regions describe the same rows and may not overlap.
         if (sc.rows != w.rows or bi.rows != w.rows or sc.cols != bi.cols) return error.NgramTableRegion;
         if (w.overlaps(sc) or w.overlaps(bi) or sc.overlaps(bi)) return error.NgramTableRegion;
@@ -461,6 +469,7 @@ pub const NgramTable = struct {
             .b_off = data_off + @as(usize, @intCast(bi.start)),
             .wcols = @intCast(w.cols),
             .scols = @intCast(sc.cols),
+            .scale_f16 = scale_f16,
         };
     }
 
@@ -768,8 +777,11 @@ pub const NgramTable = struct {
         const ws: f32 = if (self.embedded) |source| source.scale else 1.0;
         // Eight codes occupy a whole number of bytes for every affine width.
         if (self.group_size % 8 == 0) {
-            const complete = switch (self.bits) {
-                inline 2, 3, 4, 5, 6, 8 => |bits| dequantAffineGroups(bits, self.group_size, words, scales, biases, ws, out),
+            const complete = if (self.scale_f16) switch (self.bits) {
+                inline 2, 3, 4, 5, 6, 8 => |bits| dequantAffineGroups(bits, true, self.group_size, words, scales, biases, ws, out),
+                else => false,
+            } else switch (self.bits) {
+                inline 2, 3, 4, 5, 6, 8 => |bits| dequantAffineGroups(bits, false, self.group_size, words, scales, biases, ws, out),
                 else => false,
             };
             if (complete) return;
@@ -784,8 +796,10 @@ pub const NgramTable = struct {
             if (shift + self.bits > 32) v |= @as(u64, std.mem.readInt(u32, words[w * 4 + 4 ..][0..4], .little)) << 32;
             const q: u32 = @truncate((v >> @intCast(shift)) & mask);
             const g = i / self.group_size;
-            const sc = bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little));
-            const bi = bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little));
+            const raw_sc = std.mem.readInt(u16, scales[g * 2 ..][0..2], .little);
+            const raw_bi = std.mem.readInt(u16, biases[g * 2 ..][0..2], .little);
+            const sc = if (self.scale_f16) f16ToF32(raw_sc) else bf16ToF32(raw_sc);
+            const bi = if (self.scale_f16) f16ToF32(raw_bi) else bf16ToF32(raw_bi);
             out[i] = (@as(f32, @floatFromInt(q)) * sc + bi) * ws;
         }
     }
@@ -842,7 +856,7 @@ pub const NgramTable = struct {
 };
 
 /// False leaves a partial row for the caller to overwrite with the scalar decoder.
-fn dequantAffineGroups(comptime bits: u32, group_size: usize, words: []const u8, scales: []const u8, biases: []const u8, weight_scale: f32, out: []f32) bool {
+fn dequantAffineGroups(comptime bits: u32, comptime scale_f16: bool, group_size: usize, words: []const u8, scales: []const u8, biases: []const u8, weight_scale: f32, out: []f32) bool {
     const U32x4 = @Vector(4, u32);
     const F32x4 = @Vector(4, f32);
     const shifts: @Vector(4, u5) = .{ 0, bits, bits * 2, bits * 3 };
@@ -856,8 +870,10 @@ fn dequantAffineGroups(comptime bits: u32, group_size: usize, words: []const u8,
     const groups = out.len / group_size;
     if (scales.len / 2 != groups or biases.len / 2 != groups or words.len < groups * group_bytes) return false;
     for (0..groups) |group| {
-        const scale = bf16ToF32(std.mem.readInt(u16, scales[group * 2 ..][0..2], .little));
-        const bias = bf16ToF32(std.mem.readInt(u16, biases[group * 2 ..][0..2], .little));
+        const raw_s = std.mem.readInt(u16, scales[group * 2 ..][0..2], .little);
+        const raw_b = std.mem.readInt(u16, biases[group * 2 ..][0..2], .little);
+        const scale = if (scale_f16) f16ToF32(raw_s) else bf16ToF32(raw_s);
+        const bias = if (scale_f16) f16ToF32(raw_b) else bf16ToF32(raw_b);
         // The scalar and vector instructions can select different NaN payloads.
         if (!std.math.isFinite(scale) or !std.math.isFinite(bias)) return false;
         const sc: F32x4 = @splat(scale);
@@ -1159,6 +1175,10 @@ fn plePrefillPrefetchEnabled(kv_len: u64, prefer_pool: bool, kv_calibrated: bool
 
 pub fn bf16ToF32(u: u16) f32 {
     return @bitCast(@as(u32, u) << 16);
+}
+
+pub fn f16ToF32(u: u16) f32 {
+    return @as(f32, @as(f16, @bitCast(u)));
 }
 
 /// Round-to-nearest-even f32 -> bf16 bits, the PLE rows' upload format.
@@ -2249,4 +2269,44 @@ test "WarmProgress emits on the byte step, on the silence timeout, and never twi
     try testing.expect(p.should(WARM_LOG_BYTES * 4, 14 * S));
     try testing.expect(!p.should(WARM_LOG_BYTES * 4 + 1, 15 * S));
     try testing.expect(p.should(WARM_LOG_BYTES * 5, 16 * S));
+}
+
+test "NgramTable.parse and dequantRow support F16 affine scales/biases and reject mixed BF16/F16" {
+    // 1 row, dim=16, 4-bit (2 u32 words = 8 bytes), group_size=8 (2 groups -> 4 bytes each for scales/biases).
+    var buf: [16]u8 align(std.heap.page_size_min) = undefined;
+    // Group 0 codes: 0..7; Group 1 codes: 8..15.
+    std.mem.writeInt(u32, buf[0..4], 0x76543210, .little);
+    std.mem.writeInt(u32, buf[4..8], 0xFEDCBA98, .little);
+    const s0: f16 = 0.25;
+    const s1: f16 = -0.125;
+    const b0: f16 = 1.5;
+    const b1: f16 = -0.5;
+    std.mem.writeInt(u16, buf[8..10], @bitCast(s0), .little);
+    std.mem.writeInt(u16, buf[10..12], @bitCast(s1), .little);
+    std.mem.writeInt(u16, buf[12..14], @bitCast(b0), .little);
+    std.mem.writeInt(u16, buf[14..16], @bitCast(b1), .little);
+
+    const header_f16 =
+        "{\"__metadata__\":{\"format\":\"mlx-serve-ngram\",\"bits\":\"4\",\"group_size\":\"8\"}," ++
+        "\"weight\":{\"dtype\":\"U32\",\"shape\":[1,2],\"data_offsets\":[0,8]}," ++
+        "\"scales\":{\"dtype\":\"F16\",\"shape\":[1,2],\"data_offsets\":[8,12]}," ++
+        "\"biases\":{\"dtype\":\"F16\",\"shape\":[1,2],\"data_offsets\":[12,16]}}";
+    const t = try NgramTable.parse(&buf, header_f16, 0);
+    try testing.expect(t.scale_f16);
+    var out: [16]f32 = undefined;
+    t.row(0, &out);
+    for (0..8) |i| {
+        try testing.expectEqual(@as(f32, @floatFromInt(i)) * @as(f32, s0) + @as(f32, b0), out[i]);
+    }
+    for (0..8) |i| {
+        try testing.expectEqual(@as(f32, @floatFromInt(i + 8)) * @as(f32, s1) + @as(f32, b1), out[8 + i]);
+    }
+
+    // Mixed F16 scales + BF16 biases must be rejected.
+    const header_mixed =
+        "{\"__metadata__\":{\"format\":\"mlx-serve-ngram\",\"bits\":\"4\",\"group_size\":\"8\"}," ++
+        "\"weight\":{\"dtype\":\"U32\",\"shape\":[1,2],\"data_offsets\":[0,8]}," ++
+        "\"scales\":{\"dtype\":\"F16\",\"shape\":[1,2],\"data_offsets\":[8,12]}," ++
+        "\"biases\":{\"dtype\":\"BF16\",\"shape\":[1,2],\"data_offsets\":[12,16]}}";
+    try testing.expectError(error.NgramTableHeader, NgramTable.parse(&buf, header_mixed, 0));
 }
