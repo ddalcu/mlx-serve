@@ -204,17 +204,17 @@ fn getMoeRouterKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
 
 /// The fold variant of `getMoeRouterKernel`: same selection/softmax body,
 /// but the logits arrive via the sliced GEMV above instead of a `logits` input,
-/// so the signature carries `rx`/`rw`, this dispatch's host-zeroed per-row
-/// arrival counter `fctr`, and a `rlg` device-scratch output the
-/// last-arriving threadgroup reloads.
+/// so the signature carries `rx`/`rw`; the outputs add a `rlg` device-scratch
+/// the last-arriving threadgroup reloads, and `fctr`, this dispatch's per-row
+/// arrival counter, an output the config's init value zeroes.
 fn getMoeRouterFoldKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
     const fi: usize = if (mode == .softmax_gate) 1 else 0;
     if (router_fold_kernels[fi]) |k| return k;
-    const softmax_inputs = [_][*:0]const u8{ "logits", "rx", "rw", "fctr" };
-    const gate_inputs = [_][*:0]const u8{ "logits", "rx", "rw", "gx", "gw", "fctr" };
+    const softmax_inputs = [_][*:0]const u8{ "logits", "rx", "rw" };
+    const gate_inputs = [_][*:0]const u8{ "logits", "rx", "rw", "gx", "gw" };
     const input_names: []const [*:0]const u8 = if (mode == .softmax_gate) &gate_inputs else &softmax_inputs;
-    const plain_outputs = [_][*:0]const u8{ "inds", "scores", "rlg" };
-    const gate_outputs = [_][*:0]const u8{ "inds", "scores", "glogit", "rlg" };
+    const plain_outputs = [_][*:0]const u8{ "inds", "scores", "rlg", "fctr" };
+    const gate_outputs = [_][*:0]const u8{ "inds", "scores", "glogit", "rlg", "fctr" };
     const output_names: []const [*:0]const u8 = if (mode == .softmax_gate) &gate_outputs else &plain_outputs;
     const in_vec = mlx.mlx_vector_string_new_data(input_names.ptr, input_names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
@@ -236,7 +236,8 @@ fn getMoeRouterFoldKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
 
 /// Slice threadgroups per row — matches gemv_t's one threadgroup per 32
 /// columns: the fold launches grid z = ROUTER_FOLD_SLICES, and the last
-/// arrival on this dispatch's fresh `fctr[row]` runs the rest of the kernel.
+/// arrival on this dispatch's zero-initialized `fctr[row]` output runs the
+/// rest of the kernel.
 pub const ROUTER_FOLD_SLICES = 8;
 
 /// Most rows one folded launch takes: bit-identity vs the Matmul chain is proven
@@ -433,6 +434,12 @@ pub fn moeRouterTopK(
             // The slice threadgroups' logits blocks land here; the finisher
             // reloads them into rk[]. Same shape the removed Matmul produced.
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, lsh.ptr, @intCast(lsh.len), .bfloat16));
+            // The per-row slice-arrival counter, an OUTPUT the init value zeroes
+            // per dispatch (not a written input — MLX inputs are read-only):
+            // exactly SLICES arrivals land on a fresh cell, and an aborted
+            // command buffer cannot strand a count that flips a later call.
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &[_]c_int{ROUTER_FOLD_MAX_ROWS}, 1, .uint32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_init_value(config, 0));
         }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, tg, rows, if (fold != null) ROUTER_FOLD_SLICES else 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, tg, 1, 1));
@@ -453,23 +460,10 @@ pub fn moeRouterTopK(
     }
     const config = slot.cfg;
 
-    var fctr = mlx.mlx_array{ .ctx = null };
-    if (fold != null) {
-        // Each dispatch its own counter, zeroed on the host (no dispatch — the glm5
-        // hc_pre pattern): no state crosses a launch, so an aborted command buffer
-        // cannot strand a non-multiple count that silently flips the last arriver.
-        // ROUTER_FOLD_MAX_ROWS words cover every row and keep the input out of the
-        // read-only constant address space.
-        const zero_words: [ROUTER_FOLD_MAX_ROWS]u32 = @splat(0);
-        fctr = mlx.mlx_array_new_data(&zero_words, &[_]c_int{ROUTER_FOLD_MAX_ROWS}, 1, .uint32);
-    }
-    defer {
-        if (fctr.ctx != null) _ = mlx.mlx_array_free(fctr);
-    }
     const softmax_inputs = [_]mlx.mlx_array{logits};
     const gate_inputs = [_]mlx.mlx_array{ logits, if (gate) |gt| gt.x else logits, if (gate) |gt| gt.w else logits };
-    const softmax_fold_inputs = [_]mlx.mlx_array{ logits, if (fold) |f| f.x else logits, if (fold) |f| f.w else logits, fctr };
-    const gate_fold_inputs = [_]mlx.mlx_array{ logits, if (fold) |f| f.x else logits, if (fold) |f| f.w else logits, if (gate) |gt| gt.x else logits, if (gate) |gt| gt.w else logits, fctr };
+    const softmax_fold_inputs = [_]mlx.mlx_array{ logits, if (fold) |f| f.x else logits, if (fold) |f| f.w else logits };
+    const gate_fold_inputs = [_]mlx.mlx_array{ logits, if (fold) |f| f.x else logits, if (fold) |f| f.w else logits, if (gate) |gt| gt.x else logits, if (gate) |gt| gt.w else logits };
     const sigmoid_inputs = [_]mlx.mlx_array{ logits, bias, slot.scale_arr };
     const inputs_arr: []const mlx.mlx_array = if (fold != null)
         (if (mode == .softmax_gate) &gate_fold_inputs else &softmax_fold_inputs)
@@ -485,7 +479,7 @@ pub fn moeRouterTopK(
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, config, s));
-    const want: usize = (if (mode == .softmax_gate) @as(usize, 3) else 2) + @intFromBool(fold != null);
+    const want: usize = (if (mode == .softmax_gate) @as(usize, 3) else 2) + 2 * @intFromBool(fold != null);
     if (mlx.mlx_vector_array_size(outputs_vec) != want) return error.MetalKernelBadOutputCount;
 
     var inds = mlx.mlx_array_new();
@@ -500,12 +494,15 @@ pub fn moeRouterTopK(
         try mlx.check(mlx.mlx_vector_array_get(&gate_logit, outputs_vec, 2));
     }
     if (fold != null) {
-        // rlg is internal scratch: the finisher reloads it into rk[] on the
-        // GPU; nothing CPU-side needs it. The op still materializes it when
-        // the shared outputs evaluate — freeing the handle is enough.
-        var rlg = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&rlg, outputs_vec, want - 1));
-        _ = mlx.mlx_array_free(rlg);
+        // rlg and fctr are internal scratch: the finisher reloads rlg into rk[]
+        // on the GPU and nothing CPU-side reads the arrival count. The op still
+        // materializes both when the shared outputs evaluate — freeing the
+        // handles is enough.
+        for (want - 2..want) |i| {
+            var scratch = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&scratch, outputs_vec, i));
+            _ = mlx.mlx_array_free(scratch);
+        }
     }
 
     if (!moe_router_engaged) {

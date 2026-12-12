@@ -16,8 +16,8 @@
 // Each slice writes its columns to the `rlg` scratch (the bits a Matmul would
 // have emitted), then one thread arrives on the row's `fctr` counter. The last
 // arriver falls through to the selection phase; the rest exit. The counter is
-// a fresh host-zeroed buffer per dispatch (the glm5 hc_pre shape): exactly
-// SLICES arrivals land on a zeroed cell, so `old == SLICES - 1` marks the last
+// an output the config's init value zeroes per dispatch: exactly SLICES
+// arrivals land on a fresh cell, so `old == SLICES - 1` marks the last
 // arriver, and an aborted command buffer cannot strand a count that flips a
 // later call.
 {
@@ -97,9 +97,9 @@
   // Arrival (the hc_pre_body pattern): the rlg stores above are relaxed
   // atomics, so they already sit at the L2 point of coherence; the seq_cst
   // device fence orders them before tid0's arrive-add, and the last
-  // arriver falls through while the rest exit. The counter is a fresh
-  // host-zeroed buffer per dispatch: exactly SLICES increments land on a
-  // zeroed cell, so old == SLICES - 1 marks the last arriver; its
+  // arriver falls through while the rest exit. The counter is a
+  // zero-initialized output cell per dispatch: exactly SLICES increments
+  // land on it, so old == SLICES - 1 marks the last arriver; its
   // trailing fence plus atomic loads acquire the siblings' rlg stores
   // for the reload.
   metal::atomic_thread_fence(mem_flags::mem_device,
@@ -107,8 +107,7 @@
   threadgroup_barrier(mem_flags::mem_device);
   if (tid == 0) {
     device metal::atomic_uint* actr =
-        reinterpret_cast<device metal::atomic_uint*>(
-            const_cast<device uint*>(fctr));
+        reinterpret_cast<device metal::atomic_uint*>(fctr);
     const uint old = metal::atomic_fetch_add_explicit(
         &actr[row], 1u, metal::memory_order_relaxed);
     ffin = (old == 7u) ? 1u : 0u; // ROUTER_FOLD_SLICES - 1

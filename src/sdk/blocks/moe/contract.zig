@@ -1294,12 +1294,13 @@ const router_launches = blk: {
         };
     }
     // The fold variants: `rlg` carries the logits the folded Matmul would have
-    // written, `fctr` the per-row slice-arrival counters, and `ffin` the extra
-    // threadgroup uint the finish flag is staged in.
+    // written, `fctr` the per-row slice-arrival counter output the rig's init
+    // value zeroes, and `ffin` the extra threadgroup uint the finish flag is
+    // staged in.
     out[5] = .{
         .name = "mlxserve_moe_router_softmax_fold",
-        .inputs = &.{ "logits", "rx", "rw", "fctr" },
-        .outputs = &.{ "inds", "scores", "rlg" },
+        .inputs = &.{ "logits", "rx", "rw" },
+        .outputs = &.{ "inds", "scores", "rlg", "fctr" },
         .source = rk.ROUTER_FOLD_SOURCES[0],
         .tg_bytes = router_tg + 4,
         .m1 = 1024,
@@ -1307,8 +1308,8 @@ const router_launches = blk: {
     };
     out[6] = .{
         .name = "mlxserve_moe_router_softmax_gate_fold",
-        .inputs = &.{ "logits", "rx", "rw", "gx", "gw", "fctr" },
-        .outputs = &.{ "inds", "scores", "glogit", "rlg" },
+        .inputs = &.{ "logits", "rx", "rw", "gx", "gw" },
+        .outputs = &.{ "inds", "scores", "glogit", "rlg", "fctr" },
         .source = rk.ROUTER_FOLD_SOURCES[1],
         .tg_bytes = router_tg + 4,
         .m1 = 928,
@@ -1341,7 +1342,6 @@ const Router = struct {
     gw: []f64 = &.{},
     fx: []f64 = &.{},
     fw: []f64 = &.{},
-    fctr: []f64 = &.{},
     args: [6]mlx.mlx_array = undefined,
     n_args: usize = 0,
     /// Planted experts per row (gate 1): NaN, +Inf, -Inf.
@@ -1363,7 +1363,7 @@ const Router = struct {
     pub fn deinit(self: *Router) void {
         const a = self.rig.a;
         self.rig.deinit();
-        for ([_][]f64{ self.logits, self.bias, self.gx, self.gw, self.fx, self.fw, self.fctr }) |s| a.free(s);
+        for ([_][]f64{ self.logits, self.bias, self.gx, self.gw, self.fx, self.fw }) |s| a.free(s);
     }
 
     fn sigmoidArm(self: *const Router) bool {
@@ -1389,7 +1389,15 @@ const Router = struct {
             g.out(&.{rows}, self.out_dt);
             g.int("GK", self.gk);
         }
-        if (fold) g.out(&.{ rows, e }, .bfloat16);
+        if (fold) {
+            g.out(&.{ rows, e }, .bfloat16);
+            // The slice-arrival counter: an output the rig zero-fills per
+            // dispatch (poison 0 — the kernel's last-arriver needs 0s), its
+            // bytes out of the chain compare.
+            g.out(&.{rk.ROUTER_FOLD_MAX_ROWS}, .uint32);
+            g.unread |= @as(@TypeOf(g.unread), 1) << @intCast(g.n_outs - 1);
+            g.poison = 0;
+        }
         g.dtype("TOUT", self.out_dt);
         g.int("NE", e);
         g.int("NK", k);
@@ -1418,10 +1426,8 @@ const Router = struct {
         if (self.fh > 0) {
             self.fx = try a.alloc(f64, shape.rows * self.fh);
             self.fw = try a.alloc(f64, self.fh * e);
-            self.fctr = try a.alloc(f64, 64);
             host.uniformInto(rng, self.fx, -2, 2, .bfloat16);
             host.uniformInto(rng, self.fw, -0.25, 0.25, .bfloat16);
-            @memset(self.fctr, 0);
         }
         self.logits = try a.alloc(f64, shape.rows * e);
         // Spread wide enough that the top-k boundary is never an exact tie (the chain's set is then defined).
@@ -1466,8 +1472,7 @@ const Router = struct {
                 self.args[4] = try rig.input(.bfloat16, &.{@intCast(self.gk)}, self.gw);
                 n = 5;
             }
-            self.args[n] = try rig.input(.uint32, &.{64}, self.fctr);
-            self.n_args = n + 1;
+            self.n_args = n;
             return true;
         }
         self.args[0] = try rig.input(self.dt, &.{ rows, @intCast(e) }, self.logits);
@@ -1694,8 +1699,7 @@ fn routerSpec(comptime name: []const u8, r: Router, served: []const Shape, repla
         .depth = routerDepth,
         .out = host.elemOf(r.out_dt),
         .replaces = replaces,
-        // The fold's `fctr` input is the slice-arrival counter the kernel increments.
-        .in_place = r.fh > 0,
+        .in_place = false,
         .nan = .{ .stated = if (r.sigmoidArm()) sigmoid_rule else if (r.fh > 0) fold_rule else softmax_rule },
         // k: the experts against the threadgroup (one thread an expert up to 256, then strided).
         .tiles = .{ .{}, .{}, .{ .size = 256, .step = step, .min = step } },
