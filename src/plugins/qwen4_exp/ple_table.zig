@@ -580,6 +580,37 @@ pub fn writeFp8Fixture(td: *std.testing.TmpDir, nan: bool) !void {
     try writeSafetensors(td, "b.safetensors", "{\"" ++ p ++ "shard_1.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[1,4],\"data_offsets\":[0,4]}}", &row2);
 }
 
+/// A two-shard F8_E4M3 pack of `rows` x `dim` codes plus a BF16 `weight_scale` of `scale` (bf16 bits; any
+/// value — the gather multiplies it back, so a contract fixture scales every row). Row r element i cycles a
+/// code set with signs, a subnormal and the top exponent; `nan_rows` get the NaN code 0x7f in element 0.
+pub fn writeFp8FixtureSized(td: *std.testing.TmpDir, rows: u64, dim: u32, scale: u16, nan_rows: []const u64) !void {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const p = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"" ++ p ++ "shard_0.weight\":\"a.safetensors\",\"" ++ p ++ "shard_1.weight\":\"b.safetensors\",\"" ++ p ++ "weight_scale\":\"a.safetensors\"}}" });
+    const codes = [_]u8{ 0x38, 0xb8, 0x30, 0x40, 0x44, 0x28, 0xb0, 0x48, 0x34, 0x3c, 0xc0, 0x50, 0x00, 0x80, 0x01, 0x7e, 0xfe, 0x04 };
+    const half = rows / 2;
+    const wb_a: usize = @intCast(half * dim + 2);
+    const wb_b: usize = @intCast((rows - half) * dim);
+    const data_a = try a.alloc(u8, wb_a);
+    defer a.free(data_a);
+    const data_b = try a.alloc(u8, wb_b);
+    defer a.free(data_b);
+    for (0..@intCast(rows)) |r| {
+        const dst = if (r < half) data_a[r * dim ..][0..dim] else data_b[(r - half) * dim ..][0..dim];
+        for (dst, 0..) |*b, i| b.* = codes[(r *% 7 +% i) % codes.len];
+        for (nan_rows) |nr| if (nr == r) {
+            dst[0] = 0x7f;
+        };
+    }
+    std.mem.writeInt(u16, data_a[wb_a - 2 ..][0..2], scale, .little);
+    var hbuf: [1024]u8 = undefined;
+    const header_a = try std.fmt.bufPrint(hbuf[0..512], "{{\"{s}shard_0.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"{s}weight_scale\":{{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[{d},{d}]}}}}", .{ p, half, dim, half * dim, p, half * dim, wb_a });
+    const header_b = try std.fmt.bufPrint(hbuf[512..], "{{\"{s}shard_1.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}", .{ p, rows - half, dim, wb_b });
+    try writeSafetensors(td, "a.safetensors", header_a, data_a);
+    try writeSafetensors(td, "b.safetensors", header_b, data_b);
+}
+
 /// A ModelOpt NVFP4 table under `tensors/`: rows 0-1 in shard 0, row 2 in shard 1, dim 32. Row r's
 /// codes are all `r + 1`, its two e4m3 group scales 1.0 and 2.0, the global scale 0.5.
 pub fn writeNvfp4Fixture(td: *std.testing.TmpDir) !void {
