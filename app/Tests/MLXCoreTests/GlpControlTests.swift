@@ -31,7 +31,8 @@ final class GlpControlTests: XCTestCase {
     func testListEditsMakeTheFirstEntryTheDefault() {
         let a = GlpVectorSpec(path: "/tmp/a.gguf", alpha: 1.0)
         let b = GlpVectorSpec(path: "/tmp/b.gguf", alpha: 0.5)
-        XCTAssertEqual(GlpVectorList.adding(path: "/tmp/c.gguf", to: [a, b]).map(\.path), [a.path, b.path, "/tmp/c.gguf"])
+        XCTAssertEqual(GlpVectorList.adding(path: "/tmp/c.gguf", alpha: 0.5, to: [a, b]).map(\.path), [a.path, b.path, "/tmp/c.gguf"])
+        XCTAssertEqual(GlpVectorList.adding(path: "/tmp/c.gguf", alpha: 0.5, to: [a, b]).last?.alpha, 0.5)
         XCTAssertEqual(GlpVectorList.removing(path: a.path, from: [a, b]).map(\.path), [b.path])
         XCTAssertEqual(GlpVectorList.makingDefault(path: b.path, in: [a, b]).map(\.path), [b.path, a.path])
     }

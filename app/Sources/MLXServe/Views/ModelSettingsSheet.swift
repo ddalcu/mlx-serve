@@ -96,6 +96,8 @@ struct ModelSettingsSheet: View {
     @State private var initialSocket: DrafterSocket = .automatic
     @State private var modelGB: Double = 0
     @State private var glpPath = ""
+    @State private var glpAlpha = 1.0
+    @State private var glpAlphaEdited = false
     /// The pack's own drafter folder, read once (`DrafterGems.packDrafterFolder`).
     @State private var packDrafter: String?
 
@@ -186,7 +188,7 @@ struct ModelSettingsSheet: View {
         if live?.loaded == true { n += 1 }
         if !isGguf { n += 2 } // the config_overrides box and its explainer
         if !isGguf { n += 2 + override.templateKwargs.count + (addingCustom ? 1 : 0) }
-        if ModelSettingsApply.hasGlpRoute(modelType: modelType) { n += 2 + override.glpVectors.count }
+        if ModelSettingsApply.hasGlpRoute(modelType: modelType) { n += 3 + override.glpVectors.count }
         return min(650, CGFloat(44 * n + 50 + 10 * 72))
     }
 
@@ -250,11 +252,12 @@ struct ModelSettingsSheet: View {
                         }
                     }
                     Spacer(minLength: 4)
-                    Stepper(value: Binding(
+                    Slider(value: Binding(
                         get: { override.glpVectors[index].alpha ?? 1.0 },
-                        set: { override.glpVectors[index].alpha = $0 }), in: 0...4, step: 0.1) {
-                        Text(vector.alphaLabel).font(.app(.caption)).foregroundStyle(.secondary)
-                    }
+                        set: { override.glpVectors[index].alpha = $0 }), in: 0...4, step: 0.1)
+                        .frame(width: 120)
+                    Text(vector.alphaLabel).font(.app(.caption)).foregroundStyle(.secondary)
+                        .frame(width: 28, alignment: .trailing)
                     if index != 0 {
                         Button("Make default") {
                             override.glpVectors = GlpVectorList.makingDefault(path: vector.path, in: override.glpVectors)
@@ -277,19 +280,33 @@ struct ModelSettingsSheet: View {
                     .buttonStyle(.plain).font(.app(.caption))
                     .disabled(glpPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
+            HStack(spacing: 8) {
+                Text("Alpha").font(.app(.caption)).foregroundStyle(.secondary)
+                Slider(value: Binding(
+                    get: { glpAlpha },
+                    set: { glpAlpha = $0; glpAlphaEdited = true }), in: 0...4, step: 0.1)
+                Text(glpAlphaEdited ? String(format: "%.1f", glpAlpha) : "file")
+                    .font(.app(.caption)).foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
+            }
         } header: {
             Text("GLP steering").font(.app(.body))
         } footer: {
-            Text("The first vector is the default. Applied when this model loads; requests cannot override it. More information about GLP direction steering on weightle.ss")
-                .font(.app(.caption)).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("The first vector is the default. Applied when this model loads; requests cannot override it.")
+                    .font(.app(.caption)).foregroundStyle(.secondary)
+                Link("More information about GLP direction steering on weightle.ss", destination: URL(string: "https://weightle.ss")!)
+                    .font(.app(.caption))
+            }
         }
     }
 
     private func addGlpVector() {
         let path = glpPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else { return }
-        override.glpVectors = GlpVectorList.adding(path: path, to: override.glpVectors)
+        override.glpVectors = GlpVectorList.adding(path: path, alpha: glpAlphaEdited ? glpAlpha : nil, to: override.glpVectors)
         glpPath = ""
+        glpAlpha = 1.0
+        glpAlphaEdited = false
     }
 
     private func pickGlpVector() {
