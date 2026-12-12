@@ -158,6 +158,13 @@ Defect: a client that hung up on a non-streamed media job left the GPU rendering
 than a failed write). Only backends that poll `Progress.cancelled` can stop. Guard: `tests/test_image_cancel.sh`. Side
 lesson: `host/media_jobs/sse.zig` was never in `src/tests.zig`; check a new test against a bogus filter too.
 
+### A media job ran for a client that left before it started or after its last check
+Defect: a media job queued behind another started after its client hung up (prompt encode and any stage before its
+first step; the whole job on a backend that never polls), and a job whose client left during its decode still
+encoded and wrote its result to nothing. Cause: the peer was probed only at the plugin's step boundaries. Fix: `plugin/http.zig` `handle` probes the
+peer before the job starts and again after `step`, before `encode`. Guard: `plugin arm: a job whose client left
+never runs from the queue…`, `tests/test_media_cancel_queued.sh`.
+
 ### The streaming think gate was O(buffer) per token
 Defect: four full-buffer scans per token over an unclosed thought (48 µs/token at 113 KB, growing). Fix: `ThinkScan`
 keeps a cursor: every marker holds exactly one `<`, so only the last `<` can straddle the boundary; the close tag is
