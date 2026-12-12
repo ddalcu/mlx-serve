@@ -287,10 +287,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
             const geo = &w.geo;
             const n = c.slots;
             const s = c.rows;
-            if (n > MAX_SLOTS) return error.TooManySlots;
-            var off_buf: [MAX_SLOTS]i32 = undefined;
-            for (c.positions, 0..) |p, i| off_buf[i] = @intCast(p);
-            const offsets = try g.fromSlice(i32, off_buf[0..c.positions.len], &.{n});
+            const offsets = (try qk_rope.dynOffsets(c, MAX_SLOTS)) orelse return error.TooManySlots;
             const src = shared(w);
 
             const q_r = try g.reshape(try w.q.forward(g, x), &.{ n, s, geo.heads, geo.head_dim });
@@ -310,8 +307,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
             if (src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and n * s <= 32 and geo.head_dim == 128 and
                 w.q_norm.ctx != null and w.k_norm.ctx != null and !has_vn and c.mrope == null and qk_norm_rope.qkNormRopeFusedEnabled())
             blk: {
-                const tab = qk_norm_rope.ropeAngleRowsDyn(g.s, geo.rope_dims, base(geo), geo.freqs, offsets, n, s, std.heap.c_allocator, geo.rope_scale) catch break :blk;
-                const ang = g.adopt(tab) catch break :blk;
+                const ang = (try qk_rope.dynAngles(c, geo.rope_dims, base(geo), geo.freqs, offsets, geo.rope_scale)) orelse break :blk;
                 fused = try qk_rope.fused128Rows(g, try g.reshape(q_r, &.{ 1, n * s, geo.heads * geo.head_dim }), try g.reshape(own_k, &.{ 1, n * s, geo.kv_heads * geo.head_dim }), w.q_norm, w.k_norm, ang, null, c.shared.eps_arr, geo.heads, geo.kv_heads, n * s, geo.rope_dims);
                 if (fused != null and !batched_fused_logged) {
                     batched_fused_logged = true;
@@ -548,6 +544,45 @@ fn driveAttention(comptime B: type, w: *const B.Weights, x: Array, rows: c_int, 
     return .{ .out = try host.read(a, out, s), .fires = qk_norm_rope.qk_fused_fires - before };
 }
 
+/// The batched-rows sibling: `slots` fresh caches at `positions` (one first-position per slot)
+/// through `.batched_rows`; the forward's memo rides along so the shared dyn offsets/table get
+/// the same recall/remember coverage a real forward gives them.
+fn driveBatched(comptime B: type, w: *const B.Weights, x: Array, slots: c_int, rows: c_int, positions: []const u32, fused: ?bool, a: std.mem.Allocator, s: mlx.mlx_stream) !DriveOut {
+    qk_norm_rope.qk_fused_override = fused;
+    defer qk_norm_rope.qk_fused_override = null;
+    const before = qk_norm_rope.qk_fused_fires;
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const n: usize = @intCast(slots);
+    var kvcs: [8]KVCache = undefined;
+    var slot_arr: [8]KVOps.Slot = undefined;
+    var handles: [8]abi.Handle = undefined;
+    for (0..n) |i| {
+        kvcs[i] = try KVCache.init(a, 1);
+        slot_arr[i] = .{ .kv = &kvcs[i] };
+        handles[i] = slot_arr[i].handle();
+    }
+    defer {
+        for (0..n) |i| kvcs[i].deinit();
+    }
+    var shared = block.Shared.init(1.0e-6, 1.0e-6);
+    defer shared.deinit();
+    var memo = block.Memo{ .g = &g };
+    var c = Ctx{
+        .g = &g,
+        .mode = .batched_rows,
+        .rows = rows,
+        .slots = slots,
+        .positions = positions,
+        .caches = handles[0..n],
+        .cache_ops = &KVOps.ops,
+        .shared = &shared,
+        .memo = &memo,
+    };
+    const out = try B.forward(w, &c, x);
+    return .{ .out = try host.read(a, out, s), .fires = qk_norm_rope.qk_fused_fires - before };
+}
+
 test "attention blocks: the fused qk-norm+rope arms are bit-equal to the composed chain" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
@@ -639,6 +674,36 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         defer a.free(got.out);
         try testing.expectEqual(@as(u64, 0), got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
+    }
+
+    // The batched-rows arm: n slots at unequal offsets through the wide kernel
+    // (the memoized dyn table), bit-equal to the composed chain at n=2 and n=4.
+    {
+        const x2 = try gdnParityRand(rnd, &.{ 2, 1, H }, 1.0, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(x2);
+        const xb4 = try gdnParityRand(rnd, &.{ 4, 1, H }, 1.0, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(xb4);
+        const ref2 = try driveBatched(D, &dw, x2, 2, 1, &.{ 64, 200 }, false, a, s);
+        defer a.free(ref2.out);
+        const got2 = try driveBatched(D, &dw, x2, 2, 1, &.{ 64, 200 }, true, a, s);
+        defer a.free(got2.out);
+        try testing.expectEqual(@as(u64, 1), got2.fires);
+        try testing.expectEqualSlices(f64, ref2.out, got2.out);
+        const ref4 = try driveBatched(D, &dw, xb4, 4, 1, &.{ 5, 64, 1024, 4091 }, false, a, s);
+        defer a.free(ref4.out);
+        const got4 = try driveBatched(D, &dw, xb4, 4, 1, &.{ 5, 64, 1024, 4091 }, true, a, s);
+        defer a.free(got4.out);
+        try testing.expectEqual(@as(u64, 1), got4.fires);
+        try testing.expectEqualSlices(f64, ref4.out, got4.out);
+        // A value-normed batch keeps the composed chain (the arm has no v stage).
+        const DV2 = DecoderAttention(.{ .value_norm = true });
+        var dvw2 = DV2.Weights{ .q = .{ .w = wq }, .k = .{ .w = wk }, .v = .{ .w = wv }, .o = .{ .w = wo }, .q_norm = nq, .k_norm = nk, .v_norm = nv, .geo = geo };
+        const refd = try driveBatched(DV2, &dvw2, x2, 2, 1, &.{ 64, 200 }, false, a, s);
+        defer a.free(refd.out);
+        const gotd = try driveBatched(DV2, &dvw2, x2, 2, 1, &.{ 64, 200 }, true, a, s);
+        defer a.free(gotd.out);
+        try testing.expectEqual(@as(u64, 0), gotd.fires);
+        try testing.expectEqualSlices(f64, refd.out, gotd.out);
     }
 
     // GatedAttention's arm at both widths; the chain-shaped tree takes the
