@@ -1247,6 +1247,76 @@ test "gatherQsa256: Qwen4's 16 heads pair two queries a stock threadgroup, no wo
     }
 }
 
+test "gatherQsa256 stock paired: unselected non-finite values stay masked" {
+    try expectPairedGatherMasksValues(false);
+}
+
+test "gatherQsa256 NAX paired: unselected non-finite values stay masked" {
+    try expectPairedGatherMasksValues(true);
+}
+
+fn expectPairedGatherMasksValues(comptime nax: bool) !void {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    if (nax and (!verifyQmmNaxAvailable() or !qsaNaxOsOk())) return error.SkipZigTest;
+    const saved_gather = transformer.qsa_gather_override;
+    const saved_nax = qsa_nax_override;
+    const saved_pair = qsa_pair_override;
+    const saved_probe = qsa_nax_probe_state.load(.acquire);
+    defer {
+        transformer.qsa_gather_override = saved_gather;
+        qsa_nax_override = saved_nax;
+        qsa_pair_override = saved_pair;
+        qsa_nax_probe_state.store(saved_probe, .release);
+    }
+    transformer.qsa_gather_override = true;
+    qsa_nax_override = nax;
+    qsa_pair_override = true;
+    if (nax) qsaNaxProbeReset();
+    const qL = if (nax) 16 else 2;
+    const kL = if (nax) 2128 else 2100;
+    const topk: usize = @intCast(QSA_NAX_TOPK);
+    var blocks: [qL * topk]i32 = undefined;
+    for (&blocks, 0..) |*b, i| b.* = @intCast(i % topk + 12 * (i / topk % 2));
+    const blk = mlx.mlx_array_new_data(&blocks, &[_]c_int{ 1, qL, QSA_NAX_TOPK }, 3, .int32);
+    defer _ = mlx.mlx_array_free(blk);
+    var prng = std.Random.DefaultPrng.init(0x51c);
+    const rnd = prng.random();
+    const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, qL, 256 }, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+    defer _ = mlx.mlx_array_free(k);
+    const vh = try std.testing.allocator.alloc(f32, 2 * kL * 256);
+    defer std.testing.allocator.free(vh);
+    for (vh) |*x| x.* = rnd.float(f32) - 0.5;
+    // Key 1 belongs to even queries; key 2094 belongs to odd queries.
+    const even_dim: usize = 5;
+    const odd_dim: usize = 133;
+    vh[1 * 256 + even_dim] = std.math.inf(f32);
+    vh[2094 * 256 + odd_dim] = std.math.nan(f32);
+    vh[(kL - 1) * 256 + 149] = std.math.nan(f32);
+    const v32 = mlx.mlx_array_new_data(vh.ptr, &[_]c_int{ 1, 2, kL, 256 }, 4, .float32);
+    defer _ = mlx.mlx_array_free(v32);
+    var v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v);
+    try mlx.check(mlx.mlx_astype(&v, v32, .bfloat16, s));
+    const out = (try gatherQsa256(s, q, k, v, 1.0 / 16.0, blk, 4)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(out);
+    try std.testing.expect(qsa_gather_used_pair);
+    try std.testing.expectEqual(nax, qsa_gather_used_nax);
+    var o32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(o32);
+    try mlx.check(mlx.mlx_astype(&o32, out, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(o32));
+    const o = mlx.mlx_array_data_float32(o32) orelse return error.InvalidDtype;
+    // Each non-finite value must reach only the queries that selected it.
+    for (0..16) |h| for (0..qL) |t| for (0..256) |d| {
+        const selected = h < 8 and d == (if (t % 2 == 0) even_dim else odd_dim);
+        try std.testing.expectEqual(!selected, std.math.isFinite(o[(h * qL + t) * 256 + d]));
+    };
+}
+
 test "gatherQsa256 NAX: probe failure latches stock gather bit-identical to the stock arm" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();

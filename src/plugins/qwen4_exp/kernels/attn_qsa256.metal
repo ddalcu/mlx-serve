@@ -215,11 +215,16 @@ for (int t0 = 0; t0 < L; t0 += BK) {
   sum_score = sum_score * factor + rowsum;
   for (int i = 0; i < BD / 8; ++i) Ofrag[i] *= factor;
 
+  // Paired, a key this simdgroup's query did not select adds exactly nothing, even where its value row (staged for
+  // the other query) is not finite: zero times infinity would be NaN.
+  bool vrow[KT];
+  for (int kt = 0; kt < KT; ++kt) vrow[kt] = !PAIR || key_vis(t0 + kt * 8 + sm);
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   for (int id = 0; id < BD / 8; ++id) {
     const int vbase = Vs_off + id * 8;
     for (int kt = 0; kt < KT; ++kt) {
-      const float2 vf = float2(float(Vs[vbase + kt * 8 * LDV]), float(Vs[vbase + kt * 8 * LDV + 1]));
+      float2 vf = float2(float(Vs[vbase + kt * 8 * LDV]), float(Vs[vbase + kt * 8 * LDV + 1]));
+      if (!vrow[kt]) vf = float2(0.0f);
       msv_mma(Ofrag[id], Sfrag[kt], vf);
     }
   }
