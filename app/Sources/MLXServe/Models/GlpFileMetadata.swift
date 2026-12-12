@@ -18,6 +18,9 @@ extension Result {
 /// (name, n_dims, dims, type, data-relative offset), then 32-byte-aligned
 /// tensor data. Verified byte-for-byte against the reference container reader
 /// on qwen4-perlayer-glp.gguf (39 tensors, exact tensor match).
+///
+/// Every read is bounds-checked and every u64 -> Int conversion is checked, so
+/// a truncated or hostile file returns `.failure` instead of trapping.
 struct GlpFileMetadata: Equatable {
     let mode: String
     let hookPoint: String
@@ -53,19 +56,25 @@ struct GlpFileMetadata: Equatable {
         guard data.count >= 24, data[0..<4] == Data("GGUF".utf8) else {
             return .failure(GlpFileError(message: "not a GGUF file"))
         }
+        guard let nKV = readU64(data, at: 16), let nTensors = readU64(data, at: 8) else {
+            return .failure(GlpFileError(message: "truncated header"))
+        }
         var pos = 24
         var meta: [String: MetaValue] = [:]
-        let nKV = readU64(data, at: 16)
         for _ in 0..<nKV {
             guard let key = readString(data, at: &pos) else { return .failure(GlpFileError(message: "bad kv key at \(pos)")) }
-            guard pos + 4 <= data.count else { return .failure(GlpFileError(message: "truncated kv")) }
-            let type = Int(readU32(data, at: pos)); pos += 4
+            guard let rawType = readU32(data, at: pos) else { return .failure(GlpFileError(message: "truncated kv type for \(key)")) }
+            let type = Int(rawType); pos += 4
             switch type {
-            case 4, 5: meta[key] = .int(Int(readU32(data, at: pos))); pos += 4
+            case 4, 5:
+                guard let v = readU32(data, at: pos) else { return .failure(GlpFileError(message: "truncated kv value for \(key)")) }
+                meta[key] = .int(Int(v)); pos += 4
             case 6:
-                let f = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: pos, as: Float32.self) }
-                meta[key] = .double(Double(f)); pos += 4
-            case 7: meta[key] = .bool(data[pos] != 0); pos += 1
+                guard let bits = readU32(data, at: pos) else { return .failure(GlpFileError(message: "truncated kv value for \(key)")) }
+                meta[key] = .double(Double(Float32(bitPattern: bits))); pos += 4
+            case 7:
+                guard pos < data.count else { return .failure(GlpFileError(message: "truncated kv value for \(key)")) }
+                meta[key] = .bool(data[pos] != 0); pos += 1
             case 8:
                 guard let s = readString(data, at: &pos) else { return .failure(GlpFileError(message: "bad string for \(key)")) }
                 meta[key] = .string(s)
@@ -73,17 +82,21 @@ struct GlpFileMetadata: Equatable {
                 return .failure(GlpFileError(message: "unsupported kv type \(type) for \(key)"))
             }
         }
-        let nTensors = readU64(data, at: 8)
         struct TensorInfo { let name: String; let dims: [Int]; let type: Int; let offset: Int }
         var infos: [TensorInfo] = []
         for _ in 0..<nTensors {
             guard let name = readString(data, at: &pos) else { return .failure(GlpFileError(message: "bad tensor name")) }
-            guard pos + 4 <= data.count else { return .failure(GlpFileError(message: "truncated tensor info")) }
-            let ndim = Int(readU32(data, at: pos)); pos += 4
+            guard let rawNDim = readU32(data, at: pos) else { return .failure(GlpFileError(message: "truncated tensor info for \(name)")) }
+            let ndim = Int(rawNDim); pos += 4
             var dims: [Int] = []
-            for _ in 0..<ndim { dims.append(Int(readU64(data, at: pos))); pos += 8 }
-            let type = Int(readU32(data, at: pos)); pos += 4
-            let offset = Int(readU64(data, at: pos)); pos += 8
+            for _ in 0..<ndim {
+                guard let dim = readInt(data, at: pos) else { return .failure(GlpFileError(message: "truncated or oversized tensor dims for \(name)")) }
+                dims.append(dim); pos += 8
+            }
+            guard let rawType = readU32(data, at: pos) else { return .failure(GlpFileError(message: "truncated tensor info for \(name)")) }
+            let type = Int(rawType); pos += 4
+            guard let offset = readInt(data, at: pos) else { return .failure(GlpFileError(message: "truncated or oversized tensor offset for \(name)")) }
+            pos += 8
             infos.append(TensorInfo(name: name, dims: dims, type: type, offset: offset))
         }
         let dataStart = (pos + 31) & ~31
@@ -108,9 +121,18 @@ struct GlpFileMetadata: Equatable {
             var ok = true
             for info in infos.sorted(by: { lhs, rhs in layerSortKey(lhs.name) < layerSortKey(rhs.name) })
             where info.name.hasPrefix("direction.") && !info.name.dropFirst("direction.".count).contains(".") {
-                let n = info.dims.reduce(1, *) * (info.type == 0 ? 4 : 2)
-                let start = dataStart + info.offset
-                guard start + n <= data.count else { ok = false; break }
+                var n = info.type == 0 ? 4 : 2
+                var overflow = false
+                for d in info.dims {
+                    let (product, didOverflow) = n.multipliedReportingOverflow(by: d)
+                    if didOverflow { overflow = true; break }
+                    n = product
+                }
+                let (start, startOverflow) = dataStart.addingReportingOverflow(info.offset)
+                guard !overflow, !startOverflow, start >= 0, n >= 0,
+                      start <= data.count, n <= data.count - start else {
+                    ok = false; break
+                }
                 hasher.update(data: data[start..<(start + n)])
             }
             if ok {
@@ -156,19 +178,28 @@ struct GlpFileMetadata: Equatable {
         return tail.contains(".") ? Int.max : (Int(tail) ?? Int.max - 1)
     }
 
-    private static func readU32(_ d: Data, at o: Int) -> UInt32 {
-        d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: o, as: UInt32.self) }
+    private static func readU32(_ d: Data, at o: Int) -> UInt32? {
+        guard o >= 0, d.count - o >= 4 else { return nil }
+        return d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: o, as: UInt32.self) }
     }
 
-    private static func readU64(_ d: Data, at o: Int) -> UInt64 {
-        d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: o, as: UInt64.self) }
+    private static func readU64(_ d: Data, at o: Int) -> UInt64? {
+        guard o >= 0, d.count - o >= 8 else { return nil }
+        return d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: o, as: UInt64.self) }
+    }
+
+    /// u64 -> Int with the range check the stdlib initializer would trap on.
+    private static func readInt(_ d: Data, at o: Int) -> Int? {
+        guard let v = readU64(d, at: o), v <= UInt64(Int.max) else { return nil }
+        return Int(v)
     }
 
     private static func readString(_ d: Data, at pos: inout Int) -> String? {
-        guard pos + 8 <= d.count else { return nil }
-        let len = Int(readU64(d, at: pos)); pos += 8
-        guard pos + len <= d.count else { return nil }
-        defer { pos += len }
-        return String(data: d[pos..<(pos + len)], encoding: .utf8)
+        guard let rawLen = readU64(d, at: pos), rawLen <= UInt64(Int.max) else { return nil }
+        let len = Int(rawLen)
+        let start = pos + 8
+        guard len <= d.count - start else { return nil }
+        defer { pos = start + len }
+        return String(data: d[start..<(start + len)], encoding: .utf8)
     }
 }

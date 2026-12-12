@@ -71,6 +71,16 @@ final class GlpFileMetadataTests: XCTestCase {
         return out.d
     }
 
+    /// Bare GGUF header with the given counts and no payload.
+    private func header(nTensors: UInt64, nKV: UInt64) -> Data {
+        var w = Writer()
+        w.d.append(contentsOf: Data("GGUF".utf8))
+        w.u32(3)
+        w.u64(nTensors)
+        w.u64(nKV)
+        return w.d
+    }
+
     private func SHA256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -80,6 +90,15 @@ final class GlpFileMetadataTests: XCTestCase {
             .appendingPathComponent("glp-test-\(UUID().uuidString).gguf")
         try! data.write(to: url)
         return url.path
+    }
+
+    private func failureMessage(_ data: Data, file: StaticString = #filePath, line: UInt = #line) -> String? {
+        let result = GlpFileMetadata.load(path: write(data))
+        guard case .failure(let e) = result else {
+            XCTFail("expected failure, got \(result)", file: file, line: line)
+            return nil
+        }
+        return e.message
     }
 
     func testParsesIdentityAndVerifiesHash() {
@@ -120,5 +139,114 @@ final class GlpFileMetadataTests: XCTestCase {
             return XCTFail("expected failure")
         }
         XCTAssertTrue(e.message.contains("GGUF"), e.message)
+    }
+
+    // MARK: - Truncation
+
+    func testTruncatedKVStringValueFails() {
+        var w = Writer()
+        w.kvStr("glp.mode", "project")
+        var bytes = header(nTensors: 0, nKV: 1)
+        bytes.append(w.d)
+        bytes = Data(bytes.prefix(bytes.count - 3)) // value length says 7, only 4 bytes present
+        let message = failureMessage(bytes)
+        XCTAssertTrue(message?.contains("glp.mode") == true, message ?? "nil")
+    }
+
+    func testTruncatedNumericKVValueFails() {
+        var w = Writer()
+        w.str("glp.rank"); w.u32(4); w.u32(1)
+        var bytes = header(nTensors: 0, nKV: 1)
+        bytes.append(w.d)
+        bytes = Data(bytes.prefix(bytes.count - 2)) // half a u32 value
+        let message = failureMessage(bytes)
+        XCTAssertTrue(message?.contains("glp.rank") == true, message ?? "nil")
+    }
+
+    func testTruncatedBoolKVValueFails() {
+        var w = Writer()
+        w.str("glp.orthonormal"); w.u32(7); w.u8(1)
+        var bytes = header(nTensors: 0, nKV: 1)
+        bytes.append(w.d)
+        bytes = Data(bytes.prefix(bytes.count - 1)) // bool byte missing
+        let message = failureMessage(bytes)
+        XCTAssertTrue(message?.contains("glp.orthonormal") == true, message ?? "nil")
+    }
+
+    func testTruncatedTensorNameFails() {
+        var w = Writer()
+        w.str("direction.0")
+        var bytes = header(nTensors: 1, nKV: 0)
+        bytes.append(w.d)
+        bytes = Data(bytes.prefix(bytes.count - 2))
+        let message = failureMessage(bytes)
+        XCTAssertTrue(message?.contains("tensor name") == true, message ?? "nil")
+    }
+
+    func testTruncatedTensorDimsFails() {
+        var w = Writer()
+        w.str("direction.0"); w.u32(1); w.u64(4)
+        var bytes = header(nTensors: 1, nKV: 0)
+        bytes.append(w.d)
+        bytes = Data(bytes.prefix(bytes.count - 4)) // half a dim u64
+        let message = failureMessage(bytes)
+        XCTAssertTrue(message?.contains("direction.0") == true, message ?? "nil")
+    }
+
+    func testTruncatedTensorInfoFails() {
+        var w = Writer()
+        w.str("direction.0"); w.u32(1); w.u64(4) // dims complete, type/offset missing
+        var bytes = header(nTensors: 1, nKV: 0)
+        bytes.append(w.d)
+        let message = failureMessage(bytes)
+        XCTAssertTrue(message?.contains("direction.0") == true, message ?? "nil")
+    }
+
+    // MARK: - Oversized conversions
+
+    func testOversizedKVKeyLengthFails() {
+        var w = Writer()
+        w.u64(UInt64.max) // key length that cannot fit Int
+        var bytes = header(nTensors: 0, nKV: 1)
+        bytes.append(w.d)
+        let message = failureMessage(bytes)
+        XCTAssertTrue(message?.contains("kv key") == true, message ?? "nil")
+    }
+
+    func testOversizedKVStringLengthFails() {
+        var w = Writer()
+        w.str("glp.mode"); w.u32(8); w.u64(UInt64.max)
+        var bytes = header(nTensors: 0, nKV: 1)
+        bytes.append(w.d)
+        let message = failureMessage(bytes)
+        XCTAssertTrue(message?.contains("glp.mode") == true, message ?? "nil")
+    }
+
+    func testOversizedTensorDimensionFails() {
+        var w = Writer()
+        w.str("direction.0"); w.u32(1); w.u64(UInt64.max)
+        var bytes = header(nTensors: 1, nKV: 0)
+        bytes.append(w.d)
+        let message = failureMessage(bytes)
+        XCTAssertTrue(message?.contains("direction.0") == true, message ?? "nil")
+    }
+
+    func testOversizedTensorOffsetFails() {
+        var w = Writer()
+        w.str("direction.0"); w.u32(1); w.u64(4); w.u32(0); w.u64(UInt64.max)
+        var bytes = header(nTensors: 1, nKV: 0)
+        bytes.append(w.d)
+        let message = failureMessage(bytes)
+        XCTAssertTrue(message?.contains("direction.0") == true, message ?? "nil")
+    }
+
+    func testHugeCountsFailWithoutHanging() {
+        let kv = header(nTensors: 0, nKV: UInt64.max)
+        let kvMessage = failureMessage(kv)
+        XCTAssertTrue(kvMessage?.contains("kv key") == true, kvMessage ?? "nil")
+
+        let tensors = header(nTensors: UInt64.max, nKV: 0)
+        let tensorMessage = failureMessage(tensors)
+        XCTAssertTrue(tensorMessage?.contains("tensor name") == true, tensorMessage ?? "nil")
     }
 }
