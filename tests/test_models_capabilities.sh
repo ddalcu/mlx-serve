@@ -274,6 +274,30 @@ print("ok")
 run_test "engines list what can serve each row" \
     "$( [ "$ENGINES" = ok ] && echo PASS || echo FAIL )" "$ENGINES"
 
+# ── Test 4f: chat rows carry OpenRouter-style supported_parameters, from their capabilities ──
+PARAMS=$(echo "$RESULT" | python3 -c '
+import sys, json
+r = json.loads(sys.stdin.read())
+for m in r["data"]:
+    if m.get("lan_peer") or m.get("provider"):
+        continue
+    caps = m.get("capabilities") or []
+    p = m.get("supported_parameters")
+    if "chat" not in caps:
+        if p is not None:
+            print("fail:params_on_non_chat_row:%s" % m.get("id")); sys.exit()
+        continue
+    want = {"max_tokens", "temperature", "stop"}
+    if "tool_use" in caps: want |= {"tools", "tool_choice"}
+    if "json_schema" in caps: want |= {"response_format"}
+    if "reasoning" in caps: want |= {"reasoning_effort"}
+    if not isinstance(p, list) or not want <= set(p):
+        print("fail:%s:%r missing %r" % (m.get("id"), p, sorted(want - set(p or [])))); sys.exit()
+print("ok")
+' 2>&1)
+run_test "chat rows list supported_parameters derived from capabilities" \
+    "$( [ "$PARAMS" = ok ] && echo PASS || echo FAIL )" "$PARAMS"
+
 # ── Test 5: existing meta block still present (no regression) ──
 META=$(echo "$RESULT" | python3 -c '
 import sys, json
