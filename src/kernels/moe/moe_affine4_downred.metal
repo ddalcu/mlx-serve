@@ -24,17 +24,17 @@ for (int e = 0; e < TOPK; ++e) {
 }
 if (SI > 0) {
   constexpr int SW2 = SI / 16;
-  constexpr int SG = SI / GS;
+  constexpr int SG = SI / SGS;
   for (int k = 0; k < SI; k += 512) {
     const int kk = k + int(lane) * 16;
     if (kk < SI) {
       float xr[16];
       float xs = 0.0f;
       for (int i = 0; i < 16; ++i) { xr[i] = float(act[size_t(TOPK) * I + kk + i]); xs += xr[i]; }
-      const int gi = kk / GS;
+      const int gi = kk / SGS;
       for (int r = 0; r < ROWS; ++r) {
         const size_t sg = size_t(row0 + r) * SG + gi;
-        const float sd = mlxserve_aff_dot16<BITS>(sd_q, size_t(row0 + r) * SW2 + kk / 16, xr);
+        const float sd = mlxserve_aff_dot16<SBITS>(sd_q, size_t(row0 + r) * SW2 + kk / 16, xr);
         const float term = float(sd_scales[sg]) * sd + float(sd_biases[sg]) * xs;
         if (SHARED) sacc[r] += term; else acc[r] += term;
       }

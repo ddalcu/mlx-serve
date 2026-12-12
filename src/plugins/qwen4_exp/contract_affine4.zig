@@ -150,6 +150,9 @@ pub const Affine4 = struct {
             g.int("TOPK", topk);
             g.int("SE", s);
             g.int("BITS", self.bits);
+            // The shared arm's own quant constants; the harness's shared banks always carry routed geometry.
+            g.int("SBITS", self.bits);
+            g.int("SGS", GS);
         } else {
             g.int("I", ci);
             g.int("H", ch);
@@ -158,6 +161,8 @@ pub const Affine4 = struct {
             g.int("SHARED", @intFromBool(self.shared == .gated));
             g.int("SI", self.se() * i);
             g.int("BITS", self.bits);
+            g.int("SBITS", self.bits);
+            g.int("SGS", GS);
         }
         return g;
     }

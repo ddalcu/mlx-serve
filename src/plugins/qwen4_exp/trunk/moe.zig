@@ -390,8 +390,6 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             Bank{ .w = mw.shared_up_w, .s = mw.shared_up_s, .b = mw.shared_up_b },
             Bank{ .w = mw.shared_down_w, .s = mw.shared_down_s, .b = mw.shared_down_b },
             routed.gate_logit,
-            @intCast(gate_qp.bits),
-            @intCast(gate_qp.group_size),
             fxs[fxs.len - 1],
             fgs[1],
             mlx.mlx_array_dtype(expert_x),
