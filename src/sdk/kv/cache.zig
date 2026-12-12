@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const env = @import("../../env.zig");
+const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
 const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../blocks/attention/kv_quant.zig");
 const KVQuantConfig = kv_quant.KVQuantConfig;
@@ -119,6 +120,13 @@ pub fn freeKVEntry(e: *KVCacheEntry) void {
 pub const KVCache = struct {
     /// Minimum shared-prefix length (tokens) to freeze into a read-only prefix segment on first write.
     pub const MIN_SPLIT_PREFIX: usize = 4096;
+    /// Without NAX the per-step prefix+tail read costs more than the copy it saves on a short prefix: on M4 Max,
+    /// 16 slots over a 6.7K-token shared prefix decoded 8.5% slower split, while 13.4K and up came out ahead.
+    pub const MIN_SPLIT_PREFIX_NON_NAX: usize = 12288;
+
+    pub fn splitPrefixMin(nax: bool) usize {
+        return if (nax) MIN_SPLIT_PREFIX else MIN_SPLIT_PREFIX_NON_NAX;
+    }
 
     entries: []KVCacheEntry,
     step: usize, // absolute sequence position (not affected by sliding window trimming)
@@ -133,8 +141,8 @@ pub const KVCache = struct {
     grow_limit: usize = 0,
     /// Opt-in for QSA dense-KV models: freeze long restored prefixes read-only instead of COW copying them.
     split_prefix_enabled: bool = false,
-    /// Per-cache threshold (defaults to `MIN_SPLIT_PREFIX`; lowered in unit tests).
-    min_split_prefix: usize = MIN_SPLIT_PREFIX,
+    /// Per-cache threshold; null takes the GPU's (`splitPrefixMin`). Lowered in unit tests.
+    min_split_prefix: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator, num_layers: u32) !KVCache {
         return initWithConfig(allocator, num_layers, KVQuantConfig.dense);
@@ -171,11 +179,15 @@ pub const KVCache = struct {
         self.* = fresh;
     }
 
+    fn splitMin(self: *const KVCache) usize {
+        return self.min_split_prefix orelse splitPrefixMin(naxAvailable());
+    }
+
     /// Whether a warm restore of `matched` tokens will freeze its prefix read-only on first write
     /// instead of copying the full prefix buffer (used by admission billing).
     pub fn willSplitSharedPrefix(self: *const KVCache, matched: usize) bool {
         if (!self.split_prefix_enabled or self.config.scheme != .off) return false;
-        if (matched < self.min_split_prefix) return false;
+        if (matched < self.splitMin()) return false;
         var has_init = false;
         for (self.entries) |e| {
             if (!e.initialized) continue;
@@ -853,7 +865,7 @@ pub const KVCache = struct {
 
         // Freeze a long restored dense prefix read-only instead of copying it into a private buffer.
         if (entry.prefix_len == 0 and self.split_prefix_enabled and entry.shared_view and entry.initialized and
-            entry.keep == 0 and entry.base == 0 and max_seq == 0 and entry.offset >= self.min_split_prefix)
+            entry.keep == 0 and entry.base == 0 and max_seq == 0 and entry.offset >= self.splitMin())
         {
             var pk_view = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(pk_view);
@@ -1724,4 +1736,10 @@ test "KVCache.appendSpans matches per-lane update bit-for-bit across affine 4/8-
             }
         }
     }
+}
+
+test "split prefix: a non-NAX GPU keeps a 6.7K-token shared prefix contiguous and splits from 13.4K" {
+    try std.testing.expect(KVCache.splitPrefixMin(true) <= 6725);
+    try std.testing.expect(KVCache.splitPrefixMin(false) > 6725);
+    try std.testing.expect(KVCache.splitPrefixMin(false) <= 13437);
 }
