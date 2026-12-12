@@ -8,6 +8,7 @@ const log = @import("../util/log.zig");
 const resident = @import("resident.zig");
 const pd = @import("../util/pack_dir.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
+const env = @import("../../env.zig");
 const affineParamsFromGeometry = @import("../quant/params.zig").affineParamsFromGeometry;
 pub const Weights = resident.Weights;
 pub const loadWeightsFile = resident.loadWeightsFile;
@@ -21,8 +22,9 @@ pub fn loadWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
 /// How a load treats stored dtypes. `keep_f16`: a pack whose activation dtype
 /// is f16 (Prism Hadamard packs) keeps its f16 side tensors and tables as
 /// stored; narrowing them to bf16 drops 3 mantissa bits of every group scale.
-/// `dsv41` also reads past the page cache (`nocache_reader`): its weights all load at init, and a pack near the
-/// RAM size would have them compressed under the file cache.
+/// `dsv41` drops the vision/engram keys a text load does not read. `nocache` reads shards past the page
+/// cache (`nocache_reader`, default on; `MLX_SERVE_NOCACHE_LOAD=0` restores MLX's cached reader): a pack
+/// near the RAM size would have its weights compressed under the file cache.
 /// `skip`: a tensor it names never enters the map (qwen4's embedded n-gram table, read from disk per lookup).
 /// Optional per-tensor key predicate passed by a plugin (`WeightHooks.keep_key`). When an index maps
 /// keys to shards, shards with zero kept keys are skipped before opening; boundary shards drop unkept
@@ -41,7 +43,7 @@ pub const LoadOpts = struct {
     keep_key: ?KeepKey = null,
     defer_qwen4_norms: bool = false,
     dsv41: bool = false,
-    nocache: bool = false,
+    nocache: bool = true,
     shard: []const u8 = "",
     owners: ?*const Owners = null,
     carriers: ?*const Carriers = null,
@@ -373,6 +375,20 @@ pub fn reportF16Narrowing() void {
     narrowed_1d = 0;
 }
 
+var nocache_load_env: ?bool = null;
+
+/// `MLX_SERVE_NOCACHE_LOAD=0` keeps MLX's cached reader; any other value reads past the page cache.
+fn nocacheWanted(raw: ?[*:0]const u8) bool {
+    return raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
+}
+
+fn nocacheLoadEnabled() bool {
+    if (nocache_load_env) |v| return v;
+    const on = nocacheWanted(env.get(.MLX_SERVE_NOCACHE_LOAD));
+    nocache_load_env = on;
+    return on;
+}
+
 pub fn loadSafetensorsFile(
     allocator: std.mem.Allocator,
     weights: *Weights,
@@ -386,7 +402,7 @@ pub fn loadSafetensorsFile(
     var meta_map = mlx.mlx_map_string_to_string_new();
     defer _ = mlx.mlx_map_string_to_string_free(meta_map);
 
-    if ((opts.dsv41 or opts.nocache) and comptime builtin.os.tag.isDarwin())
+    if (opts.nocache and nocacheLoadEnabled() and comptime builtin.os.tag.isDarwin())
         try @import("nocache_reader.zig").loadSafetensors(&tensor_map, &meta_map, path, s)
     else
         try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path, s));
@@ -683,4 +699,13 @@ test "weights load: keep_key skips unowned shards before open and filters bounda
     try testing.expect(w.get("layers.16.w") != null);
     try testing.expect(w.get("layers.15.w") == null);
     try testing.expect(w.get("layers.0.w") == null);
+}
+
+test "weights load: nocache reads past the page cache by default, MLX_SERVE_NOCACHE_LOAD=0 restores the cached reader" {
+    try std.testing.expect(nocacheWanted(null));
+    try std.testing.expect(nocacheWanted("1"));
+    try std.testing.expect(nocacheWanted("on"));
+    try std.testing.expect(!nocacheWanted("0"));
+    const defaults: LoadOpts = .{};
+    try std.testing.expect(defaults.nocache);
 }

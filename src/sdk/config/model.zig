@@ -4842,13 +4842,6 @@ fn applyPlannedPart(io: std.Io, allocator: std.mem.Allocator, model_dir: []const
     }
 }
 
-/// Tensor-capable `ModelTable.dist` plugins read large multi-shard packs across ranks without duplicating them in OS
-/// page cache (`F_NOCACHE`), leaving in-tree tensor loads on their existing reader.
-fn pluginTensorNocache(config: *const ModelConfig) bool {
-    const sh = config.dist_shard orelse return false;
-    return plugin_config.supportsTensor(config, sh.size);
-}
-
 /// The text model's weights for `config`.
 pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *ModelConfig, load_vision: bool) !Weights {
     var gguf_weights = Weights.init(allocator);
@@ -4883,7 +4876,7 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     } else null;
     // A pack an outside quant plugin reads keeps its tensors as stored: the plugin reads its own dtypes.
     const keep_f16 = config.actDtype() == .float16 or @import("../quant/outside.zig").claimsPack(io, allocator, model_dir);
-    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt });
+    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .modelopt = config.modelopt });
     errdefer weights.deinit();
     // Still lazy here, so the other ranks' tensors are dropped before any byte is read.
     // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering,
@@ -10181,7 +10174,7 @@ test "loadModelWeights: ModelTable.dist plugin keeps global layer keys via keep_
     try std.testing.expect(w.get("layers.17.w") == null);
 }
 
-test "loadModelWeights: .shard skips applyShard and enables nocache only for tensor-capable dist plugins" {
+test "loadModelWeights: .shard skips applyShard for tensor-capable dist plugins" {
     const io = std.testing.io;
     const a = std.testing.allocator;
     const TensorFake = struct {
@@ -10220,14 +10213,10 @@ test "loadModelWeights: .shard skips applyShard and enables nocache only for ten
         .moe_intermediate_size = 512,
         .plugin = &binding,
     };
-    try std.testing.expect(!pluginTensorNocache(&pcfg));
     try applyPlannedPart(io, a, "", &pcfg, .{ .shard = .{ .rank = 1, .size = 4 } });
     // Dist plugin keeps its unhalved config geometry and records `dist_shard` directly without calling `applyShard`.
     try std.testing.expectEqual(@as(?distributed.Shard, .{ .rank = 1, .size = 4 }), pcfg.dist_shard);
     try std.testing.expectEqual(@as(u32, 512), pcfg.moe_intermediate_size);
-    try std.testing.expect(pluginTensorNocache(&pcfg));
-
-    // In-tree tensor path still calls `applyShard` and does NOT trigger plugin nocache.
     var qcfg: ModelConfig = .{
         .model_type = "qwen4_exp",
         .num_hidden_layers = 4,
@@ -10237,5 +10226,4 @@ test "loadModelWeights: .shard skips applyShard and enables nocache only for ten
     try applyPlannedPart(io, a, "", &qcfg, .{ .shard = .{ .rank = 0, .size = 2 } });
     try std.testing.expectEqual(@as(?distributed.Shard, .{ .rank = 0, .size = 2 }), qcfg.dist_shard);
     try std.testing.expectEqual(@as(u32, 256), qcfg.moe_intermediate_size);
-    try std.testing.expect(!pluginTensorNocache(&qcfg));
 }
