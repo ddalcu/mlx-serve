@@ -212,10 +212,11 @@
 
 <style>
   .model-settings-name { overflow-wrap: anywhere; margin-top: 0; }
-  .glp-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+  .glp-heading { margin-bottom: 12px; }
   .glp-heading h3 { margin: 0; font-size: 0.9375rem; }
   .glp-heading p { margin: 4px 0 0; }
-  .armed-badge, .default-badge { flex: 0 0 auto; color: var(--status-ok); font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.04em; }
+  .armed-badge { display: block; margin-top: 8px; overflow-wrap: anywhere; }
+  .armed-badge, .default-badge { color: var(--status-ok); font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.04em; }
   .vector-row { border: 1px solid var(--separator); border-radius: 8px; padding: 12px; margin: 8px 0; }
   .vector-row.disabled .vector-name { opacity: 0.5; }
   .vector-head { display: flex; align-items: center; gap: 9px; }
@@ -246,7 +247,6 @@
   .settings-status { min-height: 18px; margin-bottom: 0; }
   .settings-error { color: var(--status-error) !important; }
   @media (max-width: 560px) {
-    .glp-heading { display: block; }
     .alpha-source { display: none; }
     .link-button { display: none; }
   }
