@@ -983,6 +983,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
                 self.registry.max_resident_models,
                 @as(f64, @floatFromInt(self.registry.max_resident_mem)) / gb,
             });
+            if (!loadExceedsMemCap(estimated, self.registry.max_resident_mem)) if (self.registry.keptResidentLocked()) |kept|
+                log.err("  {s} is idle but kept resident (keep_resident in model-settings.json), so it was not unloaded for {s}.\n", .{ kept.id, entry.id });
             self.registry.markUnloadedLocked(entry); // releases the reservation
             self.registry.mutex.unlock(self.io);
             return error.NotEnoughMemory;

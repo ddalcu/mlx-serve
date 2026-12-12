@@ -2321,6 +2321,7 @@ fn runGgufServe(
     var stub_owned_by_registry = false;
     errdefer if (!stub_owned_by_registry) cpu_state_mod.freeCpuState(allocator, &stub);
     stub.config.ctx_override = settings.ctx_size orelse 0;
+    stub.config.keep_resident = settings.keep_resident orelse false;
 
     const model_id = blk: {
         const name = dirBasename(gguf_path);

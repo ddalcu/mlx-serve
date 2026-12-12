@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`"keep_resident": true` in a model's `model-settings.json` entry keeps it loaded**: once loaded, the resident caps, `--idle-evict-secs` and the free-RAM unload of idle models never pick it; an explicit unload still does.
 - **`--strict-model-ids` answers a model id the server does not serve with a 404** in the calling API's error shape, instead of the default model's reply; an omitted model, `"mlx-serve"` and Model Settings aliases still mean the default, and it is off by default.
 - **Qwen3.8-Flash-Next long replies get faster when your Mac can spare the room.** The n-gram table is now gathered on the GPU automatically when RAM comfortably covers its ~30 GB plus a full 256k-token context — about 9–10% more decoded tokens a second from 50k-token contexts; Macs without that room keep the memory-light host read, and `--no-ple-gpu` (an app toggle) keeps it everywhere.
 
