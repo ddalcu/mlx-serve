@@ -563,6 +563,35 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         try testing.expectEqual(@as(u64, 0), got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
     }
+    // The hd-256 arm now serves verify widths too — same engaged + bit-equal
+    // contract at S=1 and S=4 (q/k norms bound, no v stage needed here).
+    {
+        const wq256 = try gdnParityRand(rnd, &.{ H, 256 }, 0.5, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(wq256);
+        const wk256 = try gdnParityRand(rnd, &.{ H, 256 }, 0.5, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(wk256);
+        const wv256 = try gdnParityRand(rnd, &.{ H, 256 }, 0.5, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(wv256);
+        const wo256 = try gdnParityRand(rnd, &.{ 256, H }, 0.5, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(wo256);
+        const nq256 = try gdnParityRand(rnd, &.{256}, 1.0, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(nq256);
+        const nk256 = try gdnParityRand(rnd, &.{256}, 1.0, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(nk256);
+        const geo256 = Geo{ .heads = 1, .kv_heads = 1, .head_dim = 256, .scale = 0.0625, .rope_dims = 128, .rope_base = 500000.0, .rope_scale = 1.0 };
+        var dw256 = D.Weights{ .q = .{ .w = wq256 }, .k = .{ .w = wk256 }, .v = .{ .w = wv256 }, .o = .{ .w = wo256 }, .q_norm = nq256, .k_norm = nk256, .geo = geo256 };
+        for ([_]c_int{ 1, 4 }) |rows| {
+            const x = if (rows == 1) x1 else x4;
+            const ref = try driveAttention(D, &dw256, x, rows, false, false, a, s);
+            defer a.free(ref.out);
+            try testing.expectEqual(@as(u64, 0), ref.fires);
+            const got = try driveAttention(D, &dw256, x, rows, true, false, a, s);
+            defer a.free(got.out);
+            try testing.expectEqual(@as(u64, 1), got.fires);
+            try testing.expectEqualSlices(f64, ref.out, got.out);
+        }
+    }
+
     // A bound value norm declines the arm (it has no v stage).
     {
         const DV = DecoderAttention(.{ .value_norm = true });
