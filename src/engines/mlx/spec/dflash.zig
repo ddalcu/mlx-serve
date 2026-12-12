@@ -70,6 +70,8 @@ pub const DFLASH_WIDE_JUMP_MIN_ACC: f32 = 0.70;
 /// A request's round-policy state (`dflash_policy.zig`).
 pub const DflashPol = struct {
     calib: dflash_policy.Calibration = .{},
+    /// Calibration for tail positions `k >= 1`, separate from `k == 0`.
+    calib_tail: dflash_policy.Calibration = .{},
     acc: spec_rounds.Acceptance = .{ .prior = DFLASH_LAZY_PRIOR },
     probe_m: u32 = 0,
     full_streak: u8 = 0,

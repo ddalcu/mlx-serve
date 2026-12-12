@@ -23,9 +23,17 @@ const LADDER = [_][2]f32{ .{ 1, 17.7 }, .{ 2, 25.5 }, .{ 3, 29.6 }, .{ 4, 33.6 }
 
 /// The ladder scaled so one row costs `plain_ms`: a faster or slower machine moves it whole.
 pub fn priorCosts(plain_ms: f32) Costs {
+    return priorCostsForTp(plain_ms, 1);
+}
+
+/// The ladder scaled so one row costs `plain_ms`, with TP-aware extra-row slope
+/// (TP2/TP4 shard MoE expert reads across ranks, reducing marginal verify-row cost).
+pub fn priorCostsForTp(plain_ms: f32, tp_size: u32) Costs {
     var out: Costs = undefined;
     out[0] = 0;
-    const scale = plain_ms / LADDER[0][1];
+    const base = LADDER[0][1];
+    const scale = plain_ms / base;
+    const slope_mult: f32 = if (tp_size >= 4) 0.72 else if (tp_size >= 2) 0.85 else 1.0;
     for (1..MAX_ROWS + 1) |r| {
         const rows: f32 = @floatFromInt(r);
         var ms: f32 = LADDER[LADDER.len - 1][1];
@@ -35,7 +43,7 @@ pub fn priorCosts(plain_ms: f32) Costs {
                 break;
             }
         }
-        out[r] = ms * scale;
+        out[r] = (base + (ms - base) * slope_mult) * scale;
     }
     return out;
 }

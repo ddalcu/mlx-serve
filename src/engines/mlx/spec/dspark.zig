@@ -22,6 +22,8 @@ const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const modules = @import("../modules/call.zig");
 const plugin_settle = @import("../plugin/settle.zig");
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
+const applySuppressMask = @import("../sampling/params.zig").applySuppressMask;
+const gumbel_reject = @import("../sampling/gumbel_reject.zig");
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
 const dsparkCopyLen = @import("verify.zig").dsparkCopyLen;
 const mtp_lookup = @import("mtp_lookup.zig");
@@ -652,7 +654,7 @@ pub fn dsparkPlainPipelined(self: *Generator, allocator: std.mem.Allocator) !?Dr
 /// A DSpark request's round policy: `plain` is the model's own `dspark_plain`, seeded from this machine's first
 /// steps (`PlainCost.seeded`).
 pub fn dsparkPolicy(plain: dflash_policy.PlainCost, pin_rows: u32) DflashPol {
-    return .{ .calib = .{ .head = true }, .plain = plain, .pin_rows = pin_rows };
+    return .{ .calib = .{ .head = true }, .calib_tail = .{ .head = true }, .plain = plain, .pin_rows = pin_rows };
 }
 
 /// A plain step's cost, learned per model: the next request starts from it instead of the prior.
@@ -668,6 +670,71 @@ fn msSince(w: *const io_util.Stopwatch) f32 {
 
 /// One DeepSeek-V4.1 stage round under `dspark_pol`: draft, verify the prefix the calibrated confidence pays
 /// for (none = the trunk token alone), and teach the calibration and the drafting backoff what it bought.
+const BLIND_WINDOW: usize = 4096;
+const BLIND_AGREE_MIN_SUFFIX: u32 = 4;
+const BLIND_AGREE_MAX_DRAFTS: usize = 9;
+const BLIND_REPLACE_MIN_SUFFIX: u32 = 5;
+const BLIND_REPLACE_MAX_DRAFTS: usize = 8;
+const BLIND_UNCERTAIN_THRESH: f32 = 0.65;
+
+const BlindAssistResult = struct {
+    neural_drafts: usize,
+    copy_suffix: ?u32 = null,
+};
+
+/// Blind-zone (`age > 4096`) PLD assist after a neural draft: when DSpark's sliding window cannot
+/// attend to an earlier occurrence, extend an agreeing `d1` chain or replace an uncertain `d1`.
+fn applyBlindZoneAssist(
+    self: *Generator,
+    allocator: std.mem.Allocator,
+    d: *dsv41_mod.DsparkDraft,
+    t1: u32,
+    pos: usize,
+    max_verify_drafts: usize,
+    pol: *const DflashPol,
+) !BlindAssistResult {
+    const unchanged: BlindAssistResult = .{ .neural_drafts = d.len };
+    if (self.dspark_stochastic or pol.pin_rows > 0 or pos <= BLIND_WINDOW) return unchanged;
+    const remaining = self.max_tokens -| self.completion_tokens -| 1;
+    const cap = @min(max_verify_drafts, remaining, BLIND_AGREE_MAX_DRAFTS);
+    if (cap < 2) return unchanged;
+    const idx = try self.mtpLookupIndex(allocator);
+    if (idx.toks.items.len <= BLIND_WINDOW) return unchanged;
+    const found = idx.matchBest(t1, @intCast(cap)) orelse return unchanged;
+    if (found.age <= BLIND_WINDOW or found.suffix < BLIND_AGREE_MIN_SUFFIX or found.draft.len < 2) return unchanged;
+
+    const d1_agrees = d.len >= 1 and d.ids.len >= 2 and found.draft[0] == d.ids[1];
+    if (d1_agrees) {
+        const n = @min(found.draft.len, cap);
+        if (n <= d.len) return unchanged;
+        var agreed: usize = 1;
+        while (agreed < d.len and d.ids[1 + agreed] == found.draft[agreed]) : (agreed += 1) {}
+        const new_ids = try allocator.alloc(u32, 1 + n);
+        new_ids[0] = t1;
+        @memcpy(new_ids[1..], found.draft[0..n]);
+        allocator.free(d.ids);
+        d.ids = new_ids;
+        d.len = n;
+        return .{ .neural_drafts = agreed, .copy_suffix = found.suffix };
+    }
+
+    if (d.confidence.len > 0 and sigmoid(d.confidence[0]) < BLIND_UNCERTAIN_THRESH and found.suffix >= BLIND_REPLACE_MIN_SUFFIX and pol.copy.probability(found.suffix) >= 0.5) {
+        const n = @min(found.draft.len, @min(cap, BLIND_REPLACE_MAX_DRAFTS));
+        if (n >= 2) {
+            const new_ids = try allocator.alloc(u32, 1 + n);
+            new_ids[0] = t1;
+            @memcpy(new_ids[1..], found.draft[0..n]);
+            allocator.free(d.ids);
+            d.ids = new_ids;
+            d.len = n;
+            return .{ .neural_drafts = 0, .copy_suffix = found.suffix };
+        }
+    }
+    return unchanged;
+}
+
+/// One DeepSeek-V4.1 stage round under `dspark_pol`: draft, verify the prefix the calibrated confidence pays
+/// for (none = the trunk token alone), and teach the calibration and the drafting backoff what it bought.
 pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv41_mod.Dsv41Model) !?DrafterStepResult {
     const watch = io_util.Stopwatch.init(self.timer.io);
     const pol = &self.dspark_pol.?;
@@ -675,9 +742,12 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const t1 = self.next_token_id;
     var d = try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
     defer d.deinit(allocator);
-    d.len = if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, pol.plain.ms);
+    const tp_size: u32 = if (mdl.tp) |t| @intCast(t.size) else 1;
+    d.len = if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDraftsSplit(d.confidence[0..d.len], &pol.calib, &pol.calib_tail, pol.plain.ms, tp_size);
     // An exact verify stays within the decode-width rows (`maxVerifyDrafts`; the block itself otherwise).
-    d.len = @min(d.len, dsv41_mod.maxVerifyDrafts(mdl));
+    const max_vd = dsv41_mod.maxVerifyDrafts(mdl);
+    d.len = @min(d.len, max_vd);
+    const assist = try applyBlindZoneAssist(self, allocator, &d, t1, st.n, max_vd, pol);
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
     const verify_watch = io_util.Stopwatch.init(self.timer.io);
     const round = if (self.dspark_stochastic)
@@ -686,10 +756,12 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap, self.eos_token_ids);
     const verify_ms = msSince(&verify_watch);
     if (d.len == 0) samplePlainMs(self, verify_ms);
-    for (d.confidence[0..d.len], 0..) |c, k| {
+    const neural_n = @min(assist.neural_drafts, d.confidence.len);
+    for (d.confidence[0..neural_n], 0..) |c, k| {
         if (k > round.accepted) break;
-        pol.calib.observe(sigmoid(c), k < round.accepted);
+        if (k == 0) pol.calib.observe(sigmoid(c), k < round.accepted) else pol.calib_tail.observe(sigmoid(c), k < round.accepted);
     }
+    if (assist.copy_suffix) |sfx| pol.copy.observe(sfx, @intCast(d.len), round.accepted);
     self.dspark_stats.record(@intCast(d.len), round.accepted);
     pol.drafting.record(@as(f32, @floatFromInt(round.tokens.len)) * pol.plain.ms, msSince(&watch));
     return self.commitDsparkRound(allocator, round, st.n);
@@ -702,10 +774,24 @@ pub fn sigmoid(x: f32) f32 {
 /// Drafts a DSpark round verifies: the prefix whose calibrated acceptance (the confidence head's logits through
 /// `calib`) buys the most tokens per ms of verify, on the verify ladder scaled to this request's plain step.
 pub fn dsparkVerifyDrafts(conf_logits: []const f32, calib: *const dflash_policy.Calibration, plain_ms: f32) usize {
+    return dsparkVerifyDraftsSplit(conf_logits, calib, calib, plain_ms, 1);
+}
+
+/// Split `k=0` (`calib_head`) vs `k>=1` (`calib_tail`) calibration with TP-aware verify cost priors.
+pub fn dsparkVerifyDraftsSplit(
+    conf_logits: []const f32,
+    calib_head: *const dflash_policy.Calibration,
+    calib_tail: *const dflash_policy.Calibration,
+    plain_ms: f32,
+    tp_size: u32,
+) usize {
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     const n = @min(conf_logits.len, p.len);
-    for (conf_logits[0..n], p[0..n]) |c, *o| o.* = calib.probability(sigmoid(c));
-    const costs = dflash_policy.priorCosts(plain_ms);
+    for (conf_logits[0..n], p[0..n], 0..) |c, *o, k| {
+        const cal = if (k == 0) calib_head else calib_tail;
+        o.* = cal.probability(sigmoid(c));
+    }
+    const costs = dflash_policy.priorCostsForTp(plain_ms, tp_size);
     return dflash_policy.chooseRows(p[0..n], &costs).rows - 1;
 }
 
@@ -780,6 +866,35 @@ pub fn stopPending(v: Verdict, ids: []const u32, stops: []const u32) Verdict {
 /// row's floor, no uniform drawn, and the first reject is a draw from p itself.
 pub fn stochasticVerdict(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, accepted_cap: u32, law: ?mlx.mlx_array, rule: Rule) !Verdict {
     if (env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling)) return serialVerdict(self, vl_g, verify, vocab, accepted_cap);
+    if (rule == .exact and law == null and verify.len > 1 and verify.len <= gumbel_reject.MAX_ROWS and mlx.streamIsGpu(self.xfm.s) and !mlx.virtualGpu()) {
+        const sp = self.nextDraw();
+        const s = self.xfm.s;
+        var suppressed: mlx.mlx_array = .{ .ctx = null };
+        defer if (suppressed.ctx != null) {
+            _ = mlx.mlx_array_free(suppressed);
+        };
+        const logits_in = if (sp.suppress_mask) |m| blk: {
+            suppressed = mlx.mlx_array_new();
+            try applySuppressMask(&suppressed, vl_g, m, s);
+            break :blk suppressed;
+        } else vl_g;
+        var draft_ids: [gumbel_reject.MAX_ROWS]u32 = undefined;
+        var keys: [gumbel_reject.MAX_ROWS][6]u32 = undefined;
+        const rng = self.prng.random();
+        for (0..verify.len) |r| {
+            draft_ids[r] = if (r + 1 < verify.len) verify[r + 1] else 0;
+            for (0..6) |k| keys[r][k] = rng.int(u32);
+        }
+        const out = try gumbel_reject.reject(logits_in, null, draft_ids[0..verify.len], 0, sp, keys[0..verify.len], s);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        const data = mlx.mlx_array_data_uint32(out) orelse return error.MlxArrayDataNull;
+        var accepted: u32 = 0;
+        const b: u32 = @intCast(verify.len - 1);
+        while (accepted < b and data[accepted * 2] != 0) : (accepted += 1) {}
+        accepted = @min(accepted, accepted_cap);
+        return .{ .accepted = accepted, .next_token = data[accepted * 2 + 1] };
+    }
     if (verify.len > 1) {
         var p = try acceptStart(self, vl_g, verify, vocab, law, rule);
         defer p.deinit();

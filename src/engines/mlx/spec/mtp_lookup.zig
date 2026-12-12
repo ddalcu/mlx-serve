@@ -58,6 +58,8 @@ pub const Match = struct {
     draft: []const u32,
     /// Tokens the two sites agree on going back, n-gram included, capped.
     suffix: u32,
+    /// Committed history distance from the matched continuation (`p`) to the current committed end (`toks.len - p`).
+    age: usize = 0,
 };
 
 pub const Index = struct {
@@ -109,7 +111,7 @@ pub const Index = struct {
             b -= 1;
             if (toks[a] != (if (b == toks.len) t1 else toks[b])) break;
         }
-        return .{ .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix };
+        return .{ .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix, .age = toks.len - p };
     }
 
     /// `match` over the last `CANDIDATES` occurrences of the n-gram: the one that agrees furthest back wins,
@@ -135,7 +137,7 @@ pub const Index = struct {
         var seen: u32 = 0;
         while (seen < CANDIDATES) : (seen += 1) {
             const suffix = agreement(toks, p, t1);
-            if (best == null or suffix > best.?.suffix) best = .{ .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix };
+            if (best == null or suffix > best.?.suffix) best = .{ .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix, .age = toks.len - p };
             if (suffix >= SUFFIX_CAP or p >= self.prev.items.len or self.prev.items[p] == none) break;
             p = self.prev.items[p];
         }
