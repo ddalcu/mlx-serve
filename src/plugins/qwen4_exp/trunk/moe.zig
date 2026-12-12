@@ -63,7 +63,6 @@ const verifyExpertReuse = verify_kernels.verifyExpertReuse;
 const verifyIndexedExpertInput = verify_kernels.verifyIndexedExpertInput;
 const verifyRoutePack = verify_kernels.verifyRoutePack;
 const MoeMlpWeights = @import("../../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
-const foreign = @import("../../../sdk/quant/foreign.zig");
 const expert_sum_block = @import("../../../sdk/blocks/moe/expert_sum.zig");
 
 /// Qwen4's rows-arm selector: extends the SDK's single-axis rows check to merged `[N, S]`
@@ -1298,7 +1297,9 @@ pub fn scaleExperts(self: *const Trunk, out: *mlx.mlx_array, scale: mlx.mlx_arra
 /// Null wherever `qmatmulBits` would not dispatch that exact arm; the caller then builds
 /// the logits and routes the usual way.
 pub fn computeMoeRoutingFolded(self: *const Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights, gate: ?RouterGate) !?MoeRouting {
-    if (mw.router_s.ctx != null or foreign.claims(mw.router_w, mw.router_s)) return null;
+    // The fold only takes a dense bf16 [in, out] router weight — moeRouterTopK
+    // declines that on dtype and shape itself, so a foreign-format or scaled
+    // pair never reaches the kernel.
     const k: c_int = @intCast(self.config.num_experts_per_tok);
     return try moeRouterTopK(
         self.s,

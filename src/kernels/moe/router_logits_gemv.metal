@@ -4,16 +4,26 @@
 // 4 <= N < 1024 and K >= 256: a 256-thread group covering 32 output columns,
 // each lane holding a (thrM, thrN) tile of 4 K-rows x 4 columns per 128-row
 // block, f32 sequential accumulate, a strides-SN*sm butterfly over thrM, then a
-// threadgroup exchange across the four sgM subgroups. That threadgroup is eight
-// simdgroups; this kernel's TG/32 simdgroups take ceil(8/NSG) of those roles
-// each, and one c0 pass covers a 32-column gemv block. Only the mapping of
-// lanes to work changes — every add lands in the same order on the same f32
+// threadgroup exchange across the four sgM subgroups.
+//
+// gemv_t fans the columns over one threadgroup per 32; this fold does the same:
+// the kernel launches SLICES threadgroups per row (z index `slice`), each doing
+// one c0 = slice * 32 block (strided over 256 for wider N). That TG/32
+// simdgroups take ceil(8/NSG) of gemv_t's eight roles each — only the mapping
+// of lanes to work changes; every add lands in the same order on the same f32
 // partials, and the store rounds to TOUT exactly where `out_vec` did.
+//
+// Each slice writes its columns to the `rlg` scratch (the bits a Matmul would
+// have emitted), then one thread arrives on the row's `fctr` counter. The last
+// arriver falls through to the selection phase; the rest exit. The counter is
+// a persistent zeroed-once buffer: every call adds exactly SLICES increments,
+// so `old % SLICES == SLICES - 1` marks the last arriver of that call.
 {
+  const uint slice = thread_position_in_grid.z;
   const uint sg = tid >> 5;
   const uint thrM = lane >> 2;
   const uint thrN = lane & 3u;
-  for (uint c0 = 0; c0 < (uint)NE; c0 += 32) {
+  for (uint c0 = slice * 32; c0 < (uint)NE; c0 += 256) {
     // Phase 1: per-role partials, butterfly, then the sgM exchange plane.
     for (uint role = sg; role < 8; role += TG / 32) {
       const uint sgM = role >> 1;
@@ -67,10 +77,42 @@
           for (uint sgm = 1; sgm < 4; ++sgm) {
             for (int tn = 0; tn < 4; ++tn) result[tn] += ft[sgm * 36 + cn4 + tn];
           }
-          for (int tn = 0; tn < 4; ++tn) rk[out_col + tn] = float(TOUT(result[tn]));
+          device metal::atomic_uint* arlg =
+              reinterpret_cast<device metal::atomic_uint*>(rlg);
+          for (int tn = 0; tn < 4; tn += 2) {
+            const uint pw = as_type<uint>(ushort2(
+                as_type<ushort>(bfloat16_t(result[tn])),
+                as_type<ushort>(bfloat16_t(result[tn + 1]))));
+            metal::atomic_store_explicit(
+                &arlg[(rbase + out_col + tn) >> 1], pw,
+                metal::memory_order_relaxed);
+          }
         }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  // Arrival (the hc_pre_body pattern): the rlg stores above are relaxed
+  // atomics, so they already sit at the L2 point of coherence; the seq_cst
+  // device fence orders them before tid0's arrive-add, and the last
+  // arriver falls through while the rest exit. The counter is a
+  // persistent zeroed-once buffer: every call adds exactly SLICES
+  // increments per row, so old % SLICES == SLICES - 1 marks the last
+  // arriver; its trailing fence plus atomic loads acquire the siblings'
+  // rlg stores for the reload.
+  metal::atomic_thread_fence(mem_flags::mem_device,
+      metal::memory_order_seq_cst, metal::thread_scope_device);
+  threadgroup_barrier(mem_flags::mem_device);
+  if (tid == 0) {
+    device metal::atomic_uint* actr =
+        reinterpret_cast<device metal::atomic_uint*>(
+            const_cast<device uint*>(fctr));
+    const uint old = metal::atomic_fetch_add_explicit(
+        &actr[row], 1u, metal::memory_order_relaxed);
+    ffin = (old % 8u == 7u) ? 1u : 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (ffin == 0u) return;
+  metal::atomic_thread_fence(mem_flags::mem_device,
+      metal::memory_order_seq_cst, metal::thread_scope_device);
 }
