@@ -160,7 +160,18 @@ pub const Opts = struct {
     gate_expert_scale: ?f32 = null,
     /// Dense Qwen4 (`dense_config_json`): a dense MLP on every layer and the head, no PLE, no n-gram table.
     dense: bool = false,
+    /// Place the MTP head under `language_model.model.mtp.*` (as exported by some Qwen4 derivatives) instead of `language_model.mtp.*`.
+    nested_mtp: bool = false,
 };
+
+fn writeMtpHead(p: *Pack, comptime M: []const u8, opts: Opts) !void {
+    try p.proj(M ++ ".fc_embedding", .{}, &.{}, hidden, hidden, 0.1);
+    try p.proj(M ++ ".fc_hidden", .{}, &.{}, hidden, hidden, 0.1);
+    try p.t.fill(M ++ ".pre_fc_norm_embedding.weight", .{}, &.{hidden}, .BF16, 1.0);
+    try p.t.fill(M ++ ".pre_fc_norm_hidden.weight", .{}, &.{hc * hidden}, .BF16, 1.0);
+    try p.hcBlock(M ++ ".hyper_connection_mixer", .{}, false);
+    try writeLayer(p, M ++ ".layers.{d}", 0, true, false, opts);
+}
 
 /// The image placeholder of a `vision` pack.
 pub const image_id = 120;
@@ -176,13 +187,11 @@ pub fn filesWith(a: std.mem.Allocator, seed: u64, precision: Precision, opts: Op
     } else try p.proj("language_model.lm_head", .{}, &.{}, vocab, hidden, 0.1);
     try p.hcBlock("language_model.model.hyper_connection_mixer", .{}, false);
     for (0..layers) |li| try writeLayer(&p, "language_model.model.layers.{d}", li, li % 2 == 1, li == 2 and !opts.dense, opts);
-    const M = "language_model.mtp";
-    try p.proj(M ++ ".fc_embedding", .{}, &.{}, hidden, hidden, 0.1);
-    try p.proj(M ++ ".fc_hidden", .{}, &.{}, hidden, hidden, 0.1);
-    try p.t.fill(M ++ ".pre_fc_norm_embedding.weight", .{}, &.{hidden}, .BF16, 1.0);
-    try p.t.fill(M ++ ".pre_fc_norm_hidden.weight", .{}, &.{hc * hidden}, .BF16, 1.0);
-    try p.hcBlock(M ++ ".hyper_connection_mixer", .{}, false);
-    try writeLayer(&p, M ++ ".layers.{d}", 0, true, false, opts);
+    if (opts.nested_mtp) {
+        try writeMtpHead(&p, "language_model.model.mtp", opts);
+    } else {
+        try writeMtpHead(&p, "language_model.mtp", opts);
+    }
     var cfg: []const u8 = if (opts.dense) dense_config_json else config_json;
     if (opts.vision) {
         const rope = try std.mem.replaceOwned(u8, a, cfg, "\"partial_rotary_factor\":0.25}", "\"partial_rotary_factor\":0.25,\"mrope_section\":[2,1,1],\"mrope_interleaved\":true}");

@@ -683,3 +683,49 @@ test "qwen4_exp served: forwardQwen4PrefillRows batch_proj matches serial across
         try testing.expect((try maxDiff(solo_last, bat_logits[i], mlx.gpuStream())) <= 0.125);
     }
 }
+
+test "qwen4_exp served: nested language_model.model.mtp head loads and matches language_model.mtp forward" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const p_std = try Pair.openWith(.q4, 43, .{ .nested_mtp = false });
+    defer p_std.close();
+    const p_nested = try Pair.openWith(.q4, 43, .{ .nested_mtp = true });
+    defer p_nested.close();
+
+    const t_std = p_std.served.qwen4Trunk().?;
+    const t_nested = p_nested.served.qwen4Trunk().?;
+    try testing.expect(t_std.qwen4_mtp != null);
+    try testing.expect(t_nested.qwen4_mtp != null);
+
+    var st_std = try t_std.qwen4MtpStateNew();
+    defer st_std.deinit();
+    var st_nested = try t_nested.qwen4MtpStateNew();
+    defer st_nested.deinit();
+
+    const stream_dim: c_int = @intCast(t_std.config.hc_count * t_std.config.hidden_size);
+    const buf = try a.alloc(f32, @intCast(2 * stream_dim));
+    defer a.free(buf);
+    var prng = std.Random.DefaultPrng.init(0x5a17);
+    for (buf) |*v| v.* = prng.random().floatNorm(f32) * 0.25;
+
+    var g = ops.Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const stream = try g.astype(try g.adopt(mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 1, 2, stream_dim }, 3, .float32)), .bfloat16);
+    const ids = [_]i32{ 5, 17 };
+    const toks = try g.adopt(mlx.mlx_array_new_data(&ids, &[_]c_int{2}, 1, .int32));
+
+    const out_std = try t_std.qwen4MtpForwardOn(&st_std, stream, toks, 1, null, .last_row);
+    defer {
+        if (out_std.logits.ctx != null) _ = mlx.mlx_array_free(out_std.logits);
+        if (out_std.stream.ctx != null) _ = mlx.mlx_array_free(out_std.stream);
+        if (out_std.mixed.ctx != null) _ = mlx.mlx_array_free(out_std.mixed);
+    }
+    const out_nested = try t_nested.qwen4MtpForwardOn(&st_nested, stream, toks, 1, null, .last_row);
+    defer {
+        if (out_nested.logits.ctx != null) _ = mlx.mlx_array_free(out_nested.logits);
+        if (out_nested.stream.ctx != null) _ = mlx.mlx_array_free(out_nested.stream);
+        if (out_nested.mixed.ctx != null) _ = mlx.mlx_array_free(out_nested.mixed);
+    }
+    try testing.expectEqual(@as(f32, 0.0), try maxDiff(out_std.logits, out_nested.logits, mlx.gpuStream()));
+}

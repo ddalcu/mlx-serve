@@ -149,6 +149,7 @@ pub const Qwen4Mtp = struct {
 /// The prefix the pack's MTP head sits under; null when it ships none.
 pub fn headPrefix(weights: *const Weights) ?[]const u8 {
     if (weights.get("language_model.mtp.fc_hidden.weight") != null) return "language_model.mtp";
+    if (weights.get("language_model.model.mtp.fc_hidden.weight") != null) return "language_model.model.mtp";
     if (weights.get("mtp.fc_hidden.weight") != null) return "mtp";
     return null;
 }
