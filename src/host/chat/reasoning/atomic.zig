@@ -6,6 +6,10 @@
 const std = @import("std");
 const testing = std.testing;
 
+const ToolScan = @import("stream_gate.zig").ToolScan;
+const unstreamedReasoning = @import("stream_gate.zig").unstreamedReasoning;
+const trimLeakedToolMarkup = @import("../tools/markup_trim.zig").trimLeakedToolMarkup;
+
 pub const AtomicThink = struct {
     opener: ?u32 = null,
     closer: ?u32 = null,
@@ -24,7 +28,7 @@ pub const AtomicThink = struct {
 
 pub const AtomicRoute = enum { reasoning, content, hold_ws, skip };
 
-/// Single-pass per-token router shared by streaming surfaces when `AtomicThink.active()`.
+/// Single-pass per-token phase machine for atomic `.bare_think` models.
 pub const AtomicThinkRouter = struct {
     ids: AtomicThink,
     in_think: bool,
@@ -81,6 +85,156 @@ pub const AtomicThinkRouter = struct {
         if (self.closed) if (self.ids.closer) |cid| if (token_id == cid) return .skip;
         if (std.mem.trim(u8, token_text, " \t\r\n").len > 0) self.saw_content_non_ws = true;
         return .content;
+    }
+};
+
+/// Shared streaming state machine for all SSE surfaces (`/v1/chat/completions`, `/v1/messages`,
+/// `/v1/responses`) when `AtomicThink.active()`. Owns routing, leading-whitespace hold, tool-markup
+/// hold inside reasoning, and budget enforcement; callers only format their own SSE events.
+pub const AtomicStream = struct {
+    router: AtomicThinkRouter,
+    has_tools: bool,
+    keep_reasoning_buf: bool,
+    reasoning_budget: i32,
+    think_tokens: i32 = 0,
+    budget_exhausted: bool = false,
+    reasoning_started: bool = false,
+    reasoning_streamed: usize = 0,
+    reasoning_buf: std.ArrayList(u8) = .empty,
+    think_tool_scan: ToolScan = .{},
+    lead_ws_buf: std.ArrayList(u8) = .empty,
+    content_out: std.ArrayList(u8) = .empty,
+
+    pub const Emit = struct {
+        reasoning: []const u8 = "",
+        content: []const u8 = "",
+        thought_closed: bool = false,
+        budget_just_exhausted: bool = false,
+        discarded_lead_ws: usize = 0,
+        held_ws: bool = false,
+        non_content: bool = false,
+    };
+
+    pub fn init(
+        ids: AtomicThink,
+        enable_thinking: bool,
+        prompt_opened_think: bool,
+        has_tools: bool,
+        reasoning_budget: i32,
+        keep_reasoning_buf: bool,
+    ) AtomicStream {
+        return .{
+            .router = AtomicThinkRouter.init(ids, enable_thinking, prompt_opened_think),
+            .has_tools = has_tools,
+            .keep_reasoning_buf = keep_reasoning_buf,
+            .reasoning_budget = reasoning_budget,
+        };
+    }
+
+    pub fn deinit(self: *AtomicStream, allocator: std.mem.Allocator) void {
+        self.reasoning_buf.deinit(allocator);
+        self.lead_ws_buf.deinit(allocator);
+        self.content_out.deinit(allocator);
+    }
+
+    pub fn noteCarryToken(self: *AtomicStream) void {
+        self.router.noteCarryToken();
+    }
+
+    pub fn inThink(self: *const AtomicStream) bool {
+        return self.router.in_think;
+    }
+
+    pub fn closed(self: *const AtomicStream) bool {
+        return self.router.closed;
+    }
+
+    pub fn holdingLeadWs(self: *const AtomicStream) bool {
+        return self.lead_ws_buf.items.len > 0;
+    }
+
+    /// Route one token (or `null` for a held `StopStream` tail flush at EOS).
+    /// Returned slices borrow `token_text` or internal buffers until the next `step`/`finish`.
+    pub fn step(self: *AtomicStream, allocator: std.mem.Allocator, token_id: ?u32, token_text: []const u8) !Emit {
+        const was_in_think = self.router.in_think;
+        const route: AtomicRoute = if (token_id) |tid| self.router.step(tid, token_text) else .content;
+        switch (route) {
+            .hold_ws => {
+                try self.lead_ws_buf.appendSlice(allocator, token_text);
+                return .{ .held_ws = true, .non_content = true };
+            },
+            .skip => {
+                var emit: Emit = .{ .non_content = true };
+                if (!was_in_think and self.router.in_think and self.lead_ws_buf.items.len > 0) {
+                    emit.discarded_lead_ws = self.lead_ws_buf.items.len;
+                    self.lead_ws_buf.clearRetainingCapacity();
+                }
+                if (was_in_think and !self.router.in_think) {
+                    emit.thought_closed = true;
+                    if ((self.has_tools or self.keep_reasoning_buf) and self.reasoning_buf.items.len > 0 and !self.budget_exhausted) {
+                        const trimmed = trimLeakedToolMarkup(std.mem.trimEnd(u8, self.reasoning_buf.items, "\n "));
+                        if (unstreamedReasoning(trimmed, self.reasoning_streamed)) |fresh| {
+                            emit.reasoning = fresh;
+                            self.reasoning_streamed = trimmed.len;
+                        }
+                    }
+                    self.think_tool_scan.reset();
+                }
+                return emit;
+            },
+            .reasoning => {
+                var emit: Emit = .{ .non_content = true };
+                if (!self.budget_exhausted and self.reasoning_budget >= 0 and self.think_tokens >= self.reasoning_budget) {
+                    self.budget_exhausted = true;
+                    emit.budget_just_exhausted = true;
+                }
+                self.think_tokens += 1;
+                if (!self.budget_exhausted) {
+                    const r_chunk = if (!self.reasoning_started) std.mem.trimStart(u8, token_text, "\n ") else token_text;
+                    if (r_chunk.len > 0) {
+                        self.reasoning_started = true;
+                        if (self.has_tools or self.keep_reasoning_buf) {
+                            try self.reasoning_buf.appendSlice(allocator, r_chunk);
+                            if (!self.has_tools or !self.think_tool_scan.holds(self.reasoning_buf.items)) {
+                                if (unstreamedReasoning(self.reasoning_buf.items, self.reasoning_streamed)) |fresh| {
+                                    emit.reasoning = fresh;
+                                    self.reasoning_streamed = self.reasoning_buf.items.len;
+                                }
+                            }
+                        } else {
+                            emit.reasoning = r_chunk;
+                        }
+                    }
+                }
+                return emit;
+            },
+            .content => {
+                if (self.lead_ws_buf.items.len > 0) {
+                    self.content_out.clearRetainingCapacity();
+                    try self.content_out.appendSlice(allocator, self.lead_ws_buf.items);
+                    try self.content_out.appendSlice(allocator, token_text);
+                    self.lead_ws_buf.clearRetainingCapacity();
+                    return .{ .content = self.content_out.items };
+                }
+                return .{ .content = token_text };
+            },
+        }
+    }
+
+    /// Flush any remaining held reasoning (unclosed thought under tools) or held leading whitespace at EOS.
+    pub fn finish(self: *AtomicStream) Emit {
+        var emit: Emit = .{};
+        if (self.router.in_think and self.has_tools and self.reasoning_buf.items.len > 0 and !self.budget_exhausted) {
+            const trimmed = trimLeakedToolMarkup(std.mem.trimEnd(u8, self.reasoning_buf.items, "\n "));
+            if (unstreamedReasoning(trimmed, self.reasoning_streamed)) |fresh| {
+                emit.reasoning = fresh;
+                self.reasoning_streamed = trimmed.len;
+            }
+        }
+        if (self.lead_ws_buf.items.len > 0) {
+            emit.content = self.lead_ws_buf.items;
+        }
+        return emit;
     }
 };
 
@@ -243,14 +397,64 @@ test "AtomicThinkRouter: thinking=false only opens when token 0 is opener_atomic
     try testing.expect(!r4.in_think);
 }
 
-test "AtomicThinkRouter: holds leading whitespace before optional opener when thinking=true and skips turn_end" {
-    var r = AtomicThinkRouter.init(.{ .opener = OPENER, .closer = CLOSER, .turn_end = TURN_END }, true, false);
-    try testing.expectEqual(AtomicRoute.hold_ws, r.step(5, "\n"));
-    try testing.expectEqual(AtomicRoute.skip, r.step(OPENER, "<think>"));
-    try testing.expectEqual(AtomicRoute.reasoning, r.step(30, "plan"));
-    try testing.expectEqual(AtomicRoute.skip, r.step(CLOSER, "</think>"));
-    try testing.expectEqual(AtomicRoute.content, r.step(31, "done"));
-    try testing.expectEqual(AtomicRoute.skip, r.step(TURN_END, "<ctrl100>"));
+test "AtomicStream: handles lead_ws hold/discard, tool-markup trim in reasoning, and budget=0" {
+    const a = testing.allocator;
+    const ids = AtomicThink{ .opener = OPENER, .closer = CLOSER, .turn_end = TURN_END };
+
+    // Leading whitespace held then discarded when opener arrives; tool markup in reasoning held & trimmed on close.
+    {
+        var s = AtomicStream.init(ids, true, false, true, -1, false);
+        defer s.deinit(a);
+        const e0 = try s.step(a, 5, "\n");
+        try testing.expect(e0.held_ws and e0.non_content);
+        const e1 = try s.step(a, OPENER, "<think>");
+        try testing.expectEqual(@as(usize, 1), e1.discarded_lead_ws);
+        try testing.expect(!s.holdingLeadWs());
+        const e2 = try s.step(a, 10, "\nPlan ");
+        try testing.expectEqualStrings("Plan ", e2.reasoning);
+        // `<` triggers ToolScan tail hold; `</think>` (BPE) releases it into reasoning without closing.
+        try testing.expectEqualStrings("", (try s.step(a, 11, "<")).reasoning);
+        try testing.expectEqualStrings("</think> ok", (try s.step(a, 12, "/think> ok")).reasoning);
+        // Real `<tool_call>` inside thought stays held and is trimmed on close.
+        try testing.expectEqualStrings("", (try s.step(a, 13, "<tool_call>bad</tool_call>")).reasoning);
+        const e_close = try s.step(a, CLOSER, "</think>");
+        try testing.expect(e_close.thought_closed);
+        try testing.expectEqualStrings("", e_close.reasoning);
+        const e_ans = try s.step(a, 14, "Answer");
+        try testing.expectEqualStrings("Answer", e_ans.content);
+    }
+
+    // Leading whitespace prepended to content when no opener arrives.
+    {
+        var s = AtomicStream.init(ids, true, false, false, -1, false);
+        defer s.deinit(a);
+        try testing.expect((try s.step(a, 5, "  ")).held_ws);
+        const e = try s.step(a, 10, "hi");
+        try testing.expectEqualStrings("  hi", e.content);
+    }
+
+    // Budget 0 emits zero reasoning tokens and signals exhaustion on the first thought token.
+    {
+        var s = AtomicStream.init(ids, true, true, false, 0, false);
+        defer s.deinit(a);
+        const e = try s.step(a, 10, "hidden");
+        try testing.expect(e.budget_just_exhausted);
+        try testing.expectEqualStrings("", e.reasoning);
+    }
+
+    // Held trailing tool-prefix text inside reasoning must remain valid on closer flush
+    // even when `keep_reasoning_buf` is false (no use-after-clear).
+    {
+        var s = AtomicStream.init(ids, true, true, true, -1, false);
+        defer s.deinit(a);
+        const e1 = try s.step(a, 10, "check ");
+        try testing.expectEqualStrings("check ", e1.reasoning);
+        const e2 = try s.step(a, 11, "<");
+        try testing.expectEqualStrings("", e2.reasoning);
+        const e3 = try s.step(a, CLOSER, "</think>");
+        try testing.expect(e3.thought_closed);
+        try testing.expectEqualStrings("<", e3.reasoning);
+    }
 }
 
 test "splitAtomicTokens: handles prompt-open, unclosed, thinking-off, doubled/mid closers, and turn_end" {

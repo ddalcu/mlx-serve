@@ -173,9 +173,9 @@ pub fn modelSplitDialect(lm: *const LoadedModel) chat_mod.SplitDialect {
     return .any;
 }
 
-/// Resolve atomic special-token IDs for `.bare_think` reasoning boundaries, or inactive when the
-/// model/engine lacks a dedicated special closer token (e.g. GGUF/llama.cpp) or lacks an opener
-/// when the prompt did not open thinking.
+/// Resolve atomic special-token IDs for `.bare_think` models with a single-token closer.
+/// When active, every unconstrained chat/messages/responses surface routes solely through
+/// `AtomicStream` / `splitAtomicResponse` and never enters the dialect-scoped text splitters.
 pub fn resolveAtomicThink(
     allocator: std.mem.Allocator,
     lm: *LoadedModel,

@@ -29,6 +29,7 @@ pub const dialectForTemplate = @import("reasoning/think_tags.zig").dialectForTem
 pub const AtomicThink = @import("reasoning/atomic.zig").AtomicThink;
 pub const AtomicRoute = @import("reasoning/atomic.zig").AtomicRoute;
 pub const AtomicThinkRouter = @import("reasoning/atomic.zig").AtomicThinkRouter;
+pub const AtomicStream = @import("reasoning/atomic.zig").AtomicStream;
 pub const AtomicTokenSplit = @import("reasoning/atomic.zig").AtomicTokenSplit;
 pub const splitAtomicTokens = @import("reasoning/atomic.zig").splitAtomicTokens;
 pub const modelThinkOpener = @import("reasoning/think_tags.zig").modelThinkOpener;

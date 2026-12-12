@@ -993,11 +993,8 @@ fn handleResponsesInner(
         const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
         const atomic = if (constrained_proto) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
         stream_atomic_active = atomic.active();
-        var atomic_router = chat_mod.AtomicThinkRouter.init(atomic, enable_thinking, opens_think);
-        var atomic_reasoning_started = false;
-        var think_tool_scan: chat_mod.ToolScan = .{};
-        var lead_ws_buf = std.ArrayList(u8).empty;
-        defer lead_ws_buf.deinit(allocator);
+        var atomic_stream = chat_mod.AtomicStream.init(atomic, enable_thinking, opens_think, active_has_tools, -1, true);
+        defer atomic_stream.deinit(allocator);
         var in_think_block = opens_think and !constrained_proto and !atomic.active();
         var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
         defer if (delivery) |*d| d.deinit(allocator);
@@ -1069,85 +1066,48 @@ fn handleResponsesInner(
                     decode_buf.shrinkRetainingCapacity(decode_buf.items.len - tail);
                 }
                 if (decode_buf.items.len == 0) {
-                    if (atomic.active()) atomic_router.noteCarryToken();
+                    if (atomic.active()) atomic_stream.noteCarryToken();
                     continue;
                 }
                 break :blk decode_buf.items;
             } else try stop_stream.takeHeldInto(allocator, &decode_buf);
 
             if (atomic.active()) {
-                const was_in_think = atomic_router.in_think;
-                const route: chat_mod.AtomicRoute = if (next_id) |tid| atomic_router.step(tid, token_text) else .content;
-                switch (route) {
-                    .hold_ws => {
-                        try lead_ws_buf.appendSlice(allocator, token_text);
-                    },
-                    .skip => {
-                        if (!was_in_think and atomic_router.in_think) lead_ws_buf.clearRetainingCapacity();
-                        if (was_in_think and !atomic_router.in_think) {
-                            stream_atomic_closed = true;
-                            if (active_has_tools and stream_atomic_reasoning.items.len > 0) {
-                                const trimmed = chat_mod.trimLeakedToolMarkup(std.mem.trimEnd(u8, stream_atomic_reasoning.items, "\n "));
-                                if (chat_mod.unstreamedReasoning(trimmed, tool_reasoning_streamed)) |fresh| {
-                                    if (!streamed_reasoning_started) {
-                                        streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
-                                        streamed_reasoning_index = live_output_index;
-                                        try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
-                                        streamed_reasoning_started = true;
-                                    }
-                                    try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, fresh);
-                                    tool_reasoning_streamed = trimmed.len;
-                                }
+                const em = try atomic_stream.step(allocator, next_id, token_text);
+                if (em.reasoning.len > 0) {
+                    if (!streamed_reasoning_started) {
+                        streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
+                        streamed_reasoning_index = live_output_index;
+                        try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
+                        streamed_reasoning_started = true;
+                    }
+                    try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, em.reasoning);
+                    tool_reasoning_streamed = atomic_stream.reasoning_streamed;
+                }
+                if (em.thought_closed) {
+                    stream_atomic_closed = true;
+                    if (streamed_reasoning_started) live_output_index += 1;
+                }
+                if (!em.non_content) {
+                    var content_tok = em.content;
+                    if (stop_sequences.items.len > 0) {
+                        const fed = try stop_stream.feedInto(allocator, &raw_buf, content_tok, stop_sequences.items, null, &tok_buf);
+                        content_tok = fed.send;
+                        if (fed.stop != null) stopped = true;
+                        if (content_tok.len == 0) continue;
+                    } else try raw_buf.appendSlice(allocator, content_tok);
+                    if (!active_has_tools) {
+                        const vis = if (!streamed_message_started and atomic_stream.closed()) std.mem.trimStart(u8, content_tok, "\n ") else content_tok;
+                        if (vis.len > 0) {
+                            if (!streamed_message_started) {
+                                streamed_message_id = try responses_mod.makeId(stream.io, allocator, "msg");
+                                streamed_message_index = live_output_index;
+                                try emitResponsesMessageStart(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?);
+                                streamed_message_started = true;
                             }
-                            if (streamed_reasoning_started) live_output_index += 1;
+                            try emitResponsesMessageDelta(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?, vis);
                         }
-                    },
-                    .reasoning => {
-                        const r_chunk = if (!atomic_reasoning_started) std.mem.trimStart(u8, token_text, "\n ") else token_text;
-                        if (r_chunk.len > 0) {
-                            atomic_reasoning_started = true;
-                            try stream_atomic_reasoning.appendSlice(allocator, r_chunk);
-                            if (!active_has_tools or !think_tool_scan.holds(stream_atomic_reasoning.items)) {
-                                if (chat_mod.unstreamedReasoning(stream_atomic_reasoning.items, tool_reasoning_streamed)) |fresh| {
-                                    if (!streamed_reasoning_started) {
-                                        streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
-                                        streamed_reasoning_index = live_output_index;
-                                        try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
-                                        streamed_reasoning_started = true;
-                                    }
-                                    try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, fresh);
-                                    tool_reasoning_streamed = stream_atomic_reasoning.items.len;
-                                }
-                            }
-                        }
-                    },
-                    .content => {
-                        if (lead_ws_buf.items.len > 0) {
-                            try lead_ws_buf.appendSlice(allocator, token_text);
-                            decode_buf.clearRetainingCapacity();
-                            try decode_buf.appendSlice(allocator, lead_ws_buf.items);
-                            lead_ws_buf.clearRetainingCapacity();
-                            token_text = decode_buf.items;
-                        }
-                        if (stop_sequences.items.len > 0) {
-                            const fed = try stop_stream.feedInto(allocator, &raw_buf, token_text, stop_sequences.items, null, &tok_buf);
-                            token_text = fed.send;
-                            if (fed.stop != null) stopped = true;
-                            if (token_text.len == 0) continue;
-                        } else try raw_buf.appendSlice(allocator, token_text);
-                        if (!active_has_tools) {
-                            const vis = if (!streamed_message_started and atomic_router.closed) std.mem.trimStart(u8, token_text, "\n ") else token_text;
-                            if (vis.len > 0) {
-                                if (!streamed_message_started) {
-                                    streamed_message_id = try responses_mod.makeId(stream.io, allocator, "msg");
-                                    streamed_message_index = live_output_index;
-                                    try emitResponsesMessageStart(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?);
-                                    streamed_message_started = true;
-                                }
-                                try emitResponsesMessageDelta(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?, vis);
-                            }
-                        }
-                    },
+                    }
                 }
                 beatStreamKeepalive(stream, .sse_comment) catch {
                     log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
@@ -1336,18 +1296,33 @@ fn handleResponsesInner(
             }
         }
 
-        // Flush any remaining held atomic whitespace at stream end.
-        if (!client_gone and atomic.active() and lead_ws_buf.items.len > 0) {
-            try raw_buf.appendSlice(allocator, lead_ws_buf.items);
-            if (!active_has_tools) {
-                if (!streamed_message_started) {
-                    streamed_message_id = try responses_mod.makeId(stream.io, allocator, "msg");
-                    streamed_message_index = live_output_index;
-                    try emitResponsesMessageStart(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?);
-                    streamed_message_started = true;
+        if (!client_gone and atomic.active()) {
+            const tail_em = atomic_stream.finish();
+            if (tail_em.reasoning.len > 0) {
+                if (!streamed_reasoning_started) {
+                    streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
+                    streamed_reasoning_index = live_output_index;
+                    try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
+                    streamed_reasoning_started = true;
                 }
-                try emitResponsesMessageDelta(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?, lead_ws_buf.items);
+                try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, tail_em.reasoning);
+                tool_reasoning_streamed = atomic_stream.reasoning_streamed;
             }
+            if (tail_em.content.len > 0) {
+                try raw_buf.appendSlice(allocator, tail_em.content);
+                if (!active_has_tools) {
+                    if (!streamed_message_started) {
+                        streamed_message_id = try responses_mod.makeId(stream.io, allocator, "msg");
+                        streamed_message_index = live_output_index;
+                        try emitResponsesMessageStart(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?);
+                        streamed_message_started = true;
+                    }
+                    try emitResponsesMessageDelta(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?, tail_em.content);
+                }
+            }
+            // Hand off accumulated reasoning buffer to post-loop `output[]` assembly.
+            stream_atomic_reasoning = atomic_stream.reasoning_buf;
+            atomic_stream.reasoning_buf = .empty;
         }
 
         // Flush any remaining think buffer (no close tag found) as reasoning.

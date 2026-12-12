@@ -199,13 +199,8 @@ pub fn handleAnthropicStreaming(
     const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const atomic = if (constrained_proto) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
-    var atomic_router = chat_mod.AtomicThinkRouter.init(atomic, enable_thinking, prompt_opened_think);
-    var think_tool_buf = std.ArrayList(u8).empty;
-    defer think_tool_buf.deinit(allocator);
-    var think_tool_scan: chat_mod.ToolScan = .{};
-    var lead_ws_buf = std.ArrayList(u8).empty;
-    defer lead_ws_buf.deinit(allocator);
-    var atomic_reasoning_started = false;
+    var atomic_stream = chat_mod.AtomicStream.init(atomic, enable_thinking, prompt_opened_think, has_tools, reasoning_budget, false);
+    defer atomic_stream.deinit(allocator);
     var in_think_block = prompt_opened_think and !constrained_proto;
     var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
     defer if (delivery) |*d| d.deinit(allocator);
@@ -305,104 +300,43 @@ pub fn handleAnthropicStreaming(
                 raw_buf.shrinkRetainingCapacity(raw_buf.items.len - tail);
             }
             if (raw_buf.items.len == 0) {
-                if (atomic.active()) atomic_router.noteCarryToken();
+                if (atomic.active()) atomic_stream.noteCarryToken();
                 continue;
             }
             break :blk raw_buf.items;
         } else try stop_stream.takeHeldInto(allocator, &raw_buf);
 
         if (atomic.active()) {
-            const was_in_think = atomic_router.in_think;
-            const route: chat_mod.AtomicRoute = if (next_id) |tid| atomic_router.step(tid, token_text) else .content;
-            switch (route) {
-                .hold_ws => {
-                    try lead_ws_buf.appendSlice(allocator, token_text);
-                },
-                .skip => {
-                    if (!was_in_think and atomic_router.in_think) {
-                        lead_ws_buf.clearRetainingCapacity();
+            const em = try atomic_stream.step(allocator, next_id, token_text);
+            if (em.reasoning.len > 0) try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, em.reasoning);
+            if (em.thought_closed) think_closed = true;
+            if (em.thought_closed or em.budget_just_exhausted) try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
+            if (!em.non_content) {
+                var content_tok = em.content;
+                if (stop_sequences.len > 0) {
+                    const fed = try stop_stream.feedInto(allocator, &text_buf, content_tok, stop_sequences, null, &tok_buf);
+                    content_tok = fed.send;
+                    if (fed.stop) |m| {
+                        stopped = true;
+                        matched_stop_seq = m;
                     }
-                    if (was_in_think and !atomic_router.in_think) {
-                        think_closed = true;
-                        if (has_tools and think_tool_buf.items.len > 0 and !budget_exhausted) {
-                            const trimmed = chat_mod.trimLeakedToolMarkup(std.mem.trimEnd(u8, think_tool_buf.items, "\n "));
-                            if (chat_mod.unstreamedReasoning(trimmed, reasoning_streamed)) |fresh| {
-                                try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, fresh);
-                            }
-                        }
-                        try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
-                        think_tool_buf.clearRetainingCapacity();
-                        think_tool_scan.reset();
-                        reasoning_streamed = 0;
-                    }
-                },
-                .reasoning => {
-                    if (!budget_exhausted and reasoning_budget >= 0 and think_tokens >= reasoning_budget) {
-                        budget_exhausted = true;
-                        try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
-                    }
-                    think_tokens += 1;
-                    if (!budget_exhausted) {
-                        const r_chunk = if (!atomic_reasoning_started) std.mem.trimStart(u8, token_text, "\n ") else token_text;
-                        if (r_chunk.len > 0) {
-                            atomic_reasoning_started = true;
-                            if (has_tools) {
-                                try think_tool_buf.appendSlice(allocator, r_chunk);
-                                if (!think_tool_scan.holds(think_tool_buf.items)) {
-                                    if (chat_mod.unstreamedReasoning(think_tool_buf.items, reasoning_streamed)) |fresh| {
-                                        try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, fresh);
-                                        reasoning_streamed = think_tool_buf.items.len;
-                                    }
-                                }
-                            } else {
-                                try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, r_chunk);
-                            }
-                        }
-                    }
-                },
-                .content => {
-                    if (lead_ws_buf.items.len > 0) {
-                        try lead_ws_buf.appendSlice(allocator, token_text);
-                        raw_buf.clearRetainingCapacity();
-                        try raw_buf.appendSlice(allocator, lead_ws_buf.items);
-                        lead_ws_buf.clearRetainingCapacity();
-                        token_text = raw_buf.items;
-                    }
-                    if (stop_sequences.len > 0) {
-                        const fed = try stop_stream.feedInto(allocator, &text_buf, token_text, stop_sequences, null, &tok_buf);
-                        token_text = fed.send;
-                        if (fed.stop) |m| {
-                            stopped = true;
-                            matched_stop_seq = m;
-                        }
-                        if (token_text.len == 0) continue;
-                    } else if (gated_stream) try text_buf.appendSlice(allocator, token_text);
+                    if (content_tok.len == 0) continue;
+                } else if (gated_stream) try text_buf.appendSlice(allocator, content_tok);
 
-                    if (gated_stream) {
-                        try token_slab.appendSlice(allocator, token_text);
-                        try token_lens.append(allocator, token_text.len);
-                        if (!tool_scan.holds(text_buf.items)) {
-                            defer {
-                                token_slab.clearRetainingCapacity();
-                                token_lens.clearRetainingCapacity();
-                            }
-                            var off: usize = 0;
-                            for (token_lens.items) |tlen| {
-                                const tt = token_slab.items[off .. off + tlen];
-                                off += tlen;
-                                const vis = if (atomic_router.closed) chat_mod.streamContentLead(tt, content_started) else tt;
-                                if (vis.len == 0) continue;
-                                content_started = true;
-                                if (!text_block_open) {
-                                    try openAnthropicTextBlock(stream, block_index);
-                                    text_block_open = true;
-                                }
-                                try emitAnthropicTextDelta(allocator, stream, block_index, vis);
-                            }
+                if (gated_stream) {
+                    try token_slab.appendSlice(allocator, content_tok);
+                    try token_lens.append(allocator, content_tok.len);
+                    if (!tool_scan.holds(text_buf.items)) {
+                        defer {
+                            token_slab.clearRetainingCapacity();
+                            token_lens.clearRetainingCapacity();
                         }
-                    } else {
-                        const vis = if (atomic_router.closed) chat_mod.streamContentLead(token_text, content_started) else token_text;
-                        if (vis.len > 0) {
+                        var off: usize = 0;
+                        for (token_lens.items) |tlen| {
+                            const tt = token_slab.items[off .. off + tlen];
+                            off += tlen;
+                            const vis = if (atomic_stream.closed()) chat_mod.streamContentLead(tt, content_started) else tt;
+                            if (vis.len == 0) continue;
                             content_started = true;
                             if (!text_block_open) {
                                 try openAnthropicTextBlock(stream, block_index);
@@ -411,7 +345,17 @@ pub fn handleAnthropicStreaming(
                             try emitAnthropicTextDelta(allocator, stream, block_index, vis);
                         }
                     }
-                },
+                } else {
+                    const vis = if (atomic_stream.closed()) chat_mod.streamContentLead(content_tok, content_started) else content_tok;
+                    if (vis.len > 0) {
+                        content_started = true;
+                        if (!text_block_open) {
+                            try openAnthropicTextBlock(stream, block_index);
+                            text_block_open = true;
+                        }
+                        try emitAnthropicTextDelta(allocator, stream, block_index, vis);
+                    }
+                }
             }
             beatStreamKeepalive(stream, .anthropic_ping) catch {
                 log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
@@ -799,22 +743,17 @@ pub fn handleAnthropicStreaming(
         }
     }
 
-    // Flush remaining held atomic reasoning or leading whitespace at stream end.
     if (!client_gone and atomic.active()) {
-        if (atomic_router.in_think and has_tools and think_tool_buf.items.len > 0 and !budget_exhausted) {
-            const trimmed = chat_mod.trimLeakedToolMarkup(std.mem.trimEnd(u8, think_tool_buf.items, "\n "));
-            if (chat_mod.unstreamedReasoning(trimmed, reasoning_streamed)) |fresh| {
-                try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, fresh);
-            }
-        }
+        const tail_em = atomic_stream.finish();
+        if (tail_em.reasoning.len > 0) try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, tail_em.reasoning);
         try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
-        if (lead_ws_buf.items.len > 0) {
+        if (tail_em.content.len > 0) {
             content_started = true;
             if (!text_block_open) {
                 try openAnthropicTextBlock(stream, block_index);
                 text_block_open = true;
             }
-            try emitAnthropicTextDelta(allocator, stream, block_index, lead_ws_buf.items);
+            try emitAnthropicTextDelta(allocator, stream, block_index, tail_em.content);
         }
     }
 
@@ -849,7 +788,7 @@ pub fn handleAnthropicStreaming(
         const gen_text: []const u8 = norm_owned orelse text_buf.items;
         const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details))
             (if (atomic.active())
-                (if (!atomic_router.in_think) try parseToolCallsForRequestContent(allocator, text_buf.items, tools_json, allow_parallel_tools) else null)
+                (if (!atomic_stream.inThink()) try parseToolCallsForRequestContent(allocator, text_buf.items, tools_json, allow_parallel_tools) else null)
             else
                 try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools))
         else
@@ -892,9 +831,9 @@ pub fn handleAnthropicStreaming(
             }
             finish_reason = toolCallFinishReason(finish_reason);
         } else if (atomic.active()) {
-            if (!atomic_router.in_think and token_slab.items.len > 0) {
+            if (!atomic_stream.inThink() and token_slab.items.len > 0) {
                 const vis = if (has_tools) chat_mod.trimLeakedToolMarkup(token_slab.items) else token_slab.items;
-                const lead = if (atomic_router.closed) chat_mod.streamContentLead(vis, content_started) else vis;
+                const lead = if (atomic_stream.closed()) chat_mod.streamContentLead(vis, content_started) else vis;
                 if (lead.len > 0) {
                     content_started = true;
                     if (!text_block_open) {
@@ -954,7 +893,8 @@ pub fn handleAnthropicStreaming(
         {
             const timings_obj = try formatTimingsObject(allocator, total_prompt, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns, tokenize_ns);
             defer allocator.free(timings_obj);
-            const md = try formatAnthropicMessageDelta(allocator, stop_reason, stop_seq_json, total_prompt, ts.completion_tokens, ts.cached_tokens, @intCast(think_tokens), timings_obj);
+            const final_think_tokens: u32 = @intCast(if (atomic.active()) atomic_stream.think_tokens else think_tokens);
+            const md = try formatAnthropicMessageDelta(allocator, stop_reason, stop_seq_json, total_prompt, ts.completion_tokens, ts.cached_tokens, final_think_tokens, timings_obj);
             defer allocator.free(md);
             try sendAnthropicEvent(stream, "message_delta", md);
         }

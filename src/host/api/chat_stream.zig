@@ -319,13 +319,8 @@ pub fn handleStreamingGeneration(
     stop_stream.dialect = dialect;
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const atomic = if (constrained_proto) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
-    var atomic_router = chat_mod.AtomicThinkRouter.init(atomic, enable_thinking, prompt_opened_think);
-    var think_tool_buf = std.ArrayList(u8).empty;
-    defer think_tool_buf.deinit(allocator);
-    var think_tool_scan: chat_mod.ToolScan = .{};
-    var lead_ws_buf = std.ArrayList(u8).empty;
-    defer lead_ws_buf.deinit(allocator);
-    var atomic_reasoning_started = false;
+    var atomic_stream = chat_mod.AtomicStream.init(atomic, enable_thinking, prompt_opened_think, has_tools, reasoning_budget, false);
+    defer atomic_stream.deinit(allocator);
     var think_scan: chat_mod.ThinkScan = .{ .dialect = dialect };
     var tool_scan: chat_mod.ToolScan = .{};
     var reasoning_scan: chat_mod.ReasoningScan = .{ .dialect = dialect };
@@ -446,113 +441,63 @@ pub fn handleStreamingGeneration(
                 raw_buf.shrinkRetainingCapacity(raw_buf.items.len - tail);
             }
             if (raw_buf.items.len == 0) {
-                if (atomic.active()) atomic_router.noteCarryToken();
+                if (atomic.active()) atomic_stream.noteCarryToken();
                 continue;
             }
             break :blk raw_buf.items;
         } else try stop_stream.takeHeldInto(allocator, &raw_buf);
 
-        // Token-ID-authoritative path: route reasoning vs content by atomic special token IDs in one pass.
         if (atomic.active()) {
-            const was_in_think = atomic_router.in_think;
-            const route: chat_mod.AtomicRoute = if (next_id) |tid| atomic_router.step(tid, token_text) else .content;
-            switch (route) {
-                .hold_ws => {
-                    try lead_ws_buf.appendSlice(allocator, token_text);
-                },
-                .skip => {
-                    if (!was_in_think and atomic_router.in_think and lead_ws_buf.items.len > 0) {
-                        lps.sent(lead_ws_buf.items.len, 0);
-                        lead_ws_buf.clearRetainingCapacity();
-                    }
+            const em = try atomic_stream.step(allocator, next_id, token_text);
+            if (em.discarded_lead_ws > 0) lps.sent(em.discarded_lead_ws, 0);
+            if (em.budget_just_exhausted) log.info("  reasoning budget exhausted ({d}/{d} tokens)\n", .{ atomic_stream.think_tokens, reasoning_budget });
+            if (em.reasoning.len > 0) try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = em.reasoning }, null, null, null, .{});
+            if (em.thought_closed) think_closed = true;
+            if (em.non_content) {
+                if (!em.held_ws) {
                     lps.sent(token_text.len, utf8_carry_len);
-                    if (was_in_think and !atomic_router.in_think) {
-                        think_closed = true;
-                        if (has_tools and think_tool_buf.items.len > 0 and !budget_exhausted) {
-                            const trimmed = chat_mod.trimLeakedToolMarkup(std.mem.trimEnd(u8, think_tool_buf.items, "\n "));
-                            if (chat_mod.unstreamedReasoning(trimmed, reasoning_streamed)) |fresh| {
-                                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = fresh }, null, null, null, .{});
-                            }
-                        }
-                        think_tool_buf.clearRetainingCapacity();
-                        think_tool_scan.reset();
-                        reasoning_streamed = 0;
-                    }
-                    if (token_slab.items.len == 0 and lead_ws_buf.items.len == 0) lps.dropPending();
-                },
-                .reasoning => {
-                    lps.sent(token_text.len, utf8_carry_len);
-                    if (!budget_exhausted and reasoning_budget >= 0 and think_tokens >= reasoning_budget) {
-                        budget_exhausted = true;
-                        log.info("  reasoning budget exhausted ({d}/{d} tokens)\n", .{ think_tokens, reasoning_budget });
-                    }
-                    think_tokens += 1;
-                    if (!budget_exhausted) {
-                        const r_chunk = if (!atomic_reasoning_started) std.mem.trimStart(u8, token_text, "\n ") else token_text;
-                        if (r_chunk.len > 0) {
-                            atomic_reasoning_started = true;
-                            if (has_tools) {
-                                try think_tool_buf.appendSlice(allocator, r_chunk);
-                                if (!think_tool_scan.holds(think_tool_buf.items)) {
-                                    if (chat_mod.unstreamedReasoning(think_tool_buf.items, reasoning_streamed)) |fresh| {
-                                        try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = fresh }, null, null, null, .{});
-                                        reasoning_streamed = think_tool_buf.items.len;
-                                    }
-                                }
-                            } else {
-                                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = r_chunk }, null, null, null, .{});
-                            }
-                        }
-                    }
-                    lps.dropPending();
-                },
-                .content => {
-                    if (lead_ws_buf.items.len > 0) {
-                        try lead_ws_buf.appendSlice(allocator, token_text);
-                        raw_buf.clearRetainingCapacity();
-                        try raw_buf.appendSlice(allocator, lead_ws_buf.items);
-                        lead_ws_buf.clearRetainingCapacity();
-                        token_text = raw_buf.items;
-                    }
-                    if (stop_sequences.len > 0) {
-                        const fed = try stop_stream.feedInto(allocator, &text_buf, token_text, stop_sequences, null, &tok_buf);
-                        token_text = fed.send;
-                        if (fed.stop != null) stopped = true;
-                        if (token_text.len == 0) continue;
-                    } else if (gated_stream) try text_buf.appendSlice(allocator, token_text);
-                    lps.sent(token_text.len, utf8_carry_len);
+                    if (token_slab.items.len == 0 and !atomic_stream.holdingLeadWs()) lps.dropPending();
+                }
+            } else {
+                var content_tok = em.content;
+                if (stop_sequences.len > 0) {
+                    const fed = try stop_stream.feedInto(allocator, &text_buf, content_tok, stop_sequences, null, &tok_buf);
+                    content_tok = fed.send;
+                    if (fed.stop != null) stopped = true;
+                    if (content_tok.len == 0) continue;
+                } else if (gated_stream) try text_buf.appendSlice(allocator, content_tok);
+                lps.sent(content_tok.len, utf8_carry_len);
 
-                    if (gated_stream) {
-                        try token_slab.appendSlice(allocator, token_text);
-                        try token_lens.append(allocator, token_text.len);
-                        if (!tool_scan.holds(text_buf.items)) {
-                            defer {
-                                token_slab.clearRetainingCapacity();
-                                token_lens.clearRetainingCapacity();
-                            }
-                            var off: usize = 0;
-                            for (token_lens.items) |tlen| {
-                                const tt = token_slab.items[off .. off + tlen];
-                                off += tlen;
-                                const vis = if (atomic_router.closed) chat_mod.streamContentLead(tt, content_started) else tt;
-                                if (vis.len == 0) {
-                                    lps.dropPending();
-                                    continue;
-                                }
-                                content_started = true;
-                                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = vis }, null, null, null, .{ .logprobs_json = try lps.take() });
-                            }
+                if (gated_stream) {
+                    try token_slab.appendSlice(allocator, content_tok);
+                    try token_lens.append(allocator, content_tok.len);
+                    if (!tool_scan.holds(text_buf.items)) {
+                        defer {
+                            token_slab.clearRetainingCapacity();
+                            token_lens.clearRetainingCapacity();
                         }
-                    } else {
-                        const vis = if (atomic_router.closed) chat_mod.streamContentLead(token_text, content_started) else token_text;
-                        if (vis.len == 0) {
-                            lps.dropPending();
-                        } else {
+                        var off: usize = 0;
+                        for (token_lens.items) |tlen| {
+                            const tt = token_slab.items[off .. off + tlen];
+                            off += tlen;
+                            const vis = if (atomic_stream.closed()) chat_mod.streamContentLead(tt, content_started) else tt;
+                            if (vis.len == 0) {
+                                lps.dropPending();
+                                continue;
+                            }
                             content_started = true;
                             try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = vis }, null, null, null, .{ .logprobs_json = try lps.take() });
                         }
                     }
-                },
+                } else {
+                    const vis = if (atomic_stream.closed()) chat_mod.streamContentLead(content_tok, content_started) else content_tok;
+                    if (vis.len == 0) {
+                        lps.dropPending();
+                    } else {
+                        content_started = true;
+                        try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = vis }, null, null, null, .{ .logprobs_json = try lps.take() });
+                    }
+                }
             }
             beatStreamKeepalive(stream, .sse_comment) catch {
                 log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
@@ -980,18 +925,13 @@ pub fn handleStreamingGeneration(
         }
     }
 
-    // Flush any remaining held reasoning or leading whitespace when an atomic stream ended.
     if (!client_gone and atomic.active()) {
-        if (atomic_router.in_think and has_tools and think_tool_buf.items.len > 0 and !budget_exhausted) {
-            const trimmed = chat_mod.trimLeakedToolMarkup(std.mem.trimEnd(u8, think_tool_buf.items, "\n "));
-            if (chat_mod.unstreamedReasoning(trimmed, reasoning_streamed)) |fresh| {
-                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = fresh }, null, null, null, .{});
-            }
-        }
-        if (lead_ws_buf.items.len > 0) {
-            lps.sent(lead_ws_buf.items.len, 0);
+        const tail_em = atomic_stream.finish();
+        if (tail_em.reasoning.len > 0) try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = tail_em.reasoning }, null, null, null, .{});
+        if (tail_em.content.len > 0) {
+            lps.sent(tail_em.content.len, 0);
             content_started = true;
-            try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = lead_ws_buf.items }, null, null, null, .{ .logprobs_json = try lps.take() });
+            try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = tail_em.content }, null, null, null, .{ .logprobs_json = try lps.take() });
         }
     }
 
@@ -1039,7 +979,7 @@ pub fn handleStreamingGeneration(
         const gen_text: []const u8 = norm_owned orelse text_buf.items;
         const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details))
             (if (atomic.active())
-                (if (!atomic_router.in_think) try parseToolCallsForRequestContent(allocator, text_buf.items, tools_json, allow_parallel_tools) else null)
+                (if (!atomic_stream.inThink()) try parseToolCallsForRequestContent(allocator, text_buf.items, tools_json, allow_parallel_tools) else null)
             else
                 try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools))
         else
@@ -1084,9 +1024,9 @@ pub fn handleStreamingGeneration(
             }
             finish_reason = toolCallFinishReason(finish_reason);
         } else if (atomic.active()) {
-            if (!atomic_router.in_think and token_slab.items.len > 0) {
+            if (!atomic_stream.inThink() and token_slab.items.len > 0) {
                 const vis = if (has_tools) chat_mod.trimLeakedToolMarkup(token_slab.items) else token_slab.items;
-                const lead = if (atomic_router.closed) chat_mod.streamContentLead(vis, content_started) else vis;
+                const lead = if (atomic_stream.closed()) chat_mod.streamContentLead(vis, content_started) else vis;
                 if (lead.len > 0) {
                     lps.skipToContent(token_slab.items, lead);
                     try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = lead }, null, null, null, .{ .logprobs_json = try lps.take() });
@@ -1147,7 +1087,8 @@ pub fn handleStreamingGeneration(
         defer allocator.free(timings_obj);
         // Usage chunk only if requested via stream_options.include_usage. Scheduler
         // accounts for any prompt-cache hits in `ts.prompt_tokens` directly.
-        const usage: ?StreamUsage = if (include_usage) .{ .prompt = total_prompt, .completion = ts.completion_tokens, .cached = ts.cached_tokens, .reasoning = @intCast(@as(usize, @intCast(think_tokens)) + reasoning_tokens_sent) } else null;
+        const final_think_tokens: usize = @intCast(if (atomic.active()) atomic_stream.think_tokens else think_tokens);
+        const usage: ?StreamUsage = if (include_usage) .{ .prompt = total_prompt, .completion = ts.completion_tokens, .cached = ts.cached_tokens, .reasoning = @intCast(final_think_tokens + reasoning_tokens_sent) } else null;
         try sendStreamTail(allocator, stream, chat_id, model_name, .{ .reason = finish_reason, .details = ts.finish_details }, try lps.take(), usage, if (timings_obj.len > 0) timings_obj else null);
     }
 
