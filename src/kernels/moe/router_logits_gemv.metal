@@ -24,24 +24,23 @@
       float result[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
       if (out_col < NE) {
         out_col = out_col + 4 < NE ? out_col : NE - 4;
-        const device bfloat16_t* rx_row = rx + (size_t)row * (size_t)FH;
-        const device bfloat16_t* mat = rw;
+        const size_t rxb = (size_t)row * (size_t)FH;
         int bm = bm0;
         for (int i = 0; i < FH / 128; ++i) {
           float v_coeff[4];
-          for (int tm = 0; tm < 4; ++tm) v_coeff[tm] = float(rx_row[bm + tm]);
+          for (int tm = 0; tm < 4; ++tm) v_coeff[tm] = float(rx[rxb + bm + tm]);
           for (int tm = 0; tm < 4; ++tm) {
             bfloat16_t inter[4];
-            for (int tn = 0; tn < 4; ++tn) inter[tn] = mat[(size_t)(bm + tm) * NE + out_col + tn];
+            for (int tn = 0; tn < 4; ++tn) inter[tn] = rw[(size_t)(bm + tm) * NE + out_col + tn];
             for (int tn = 0; tn < 4; ++tn) result[tn] += v_coeff[tm] * inter[tn];
           }
           bm += 128;
         }
         if (FH % 128 != 0) {
           for (int tm = 0; tm < 4 && bm + tm < FH; ++tm) {
-            const float vc = float(rx_row[bm + tm]);
+            const float vc = float(rx[rxb + bm + tm]);
             bfloat16_t inter[4];
-            for (int tn = 0; tn < 4; ++tn) inter[tn] = mat[(size_t)(bm + tm) * NE + out_col + tn];
+            for (int tn = 0; tn < 4; ++tn) inter[tn] = rw[(size_t)(bm + tm) * NE + out_col + tn];
             for (int tn = 0; tn < 4; ++tn) result[tn] += vc * inter[tn];
           }
         }
