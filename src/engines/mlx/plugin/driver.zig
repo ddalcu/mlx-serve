@@ -1421,8 +1421,12 @@ const Ablated = struct {
         return &self.abl;
     }
 
+    /// Idempotent: safe on a table that was never built and on a second call.
     fn deinit(self: *Ablated) void {
-        if (self.abl.directions.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.directions.ctx });
+        if (self.abl.directions.ctx) |ctx| {
+            _ = mlx.mlx_array_free(.{ .ctx = ctx });
+            self.abl.directions = .{};
+        }
     }
 };
 
@@ -1558,27 +1562,52 @@ fn forwardDistTensor(
     }
 }
 
-/// `forwardWith` for a served model: logits `[1, rows, vocab]` as the legacy forward returns them (the final-normed
-/// hidden instead under `skip_lm_head`), with the capture targets `ctx` names filled.
-pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array) !Array {
+/// One row's built `Forward` plus the bookkeeping its settle needs. `forward` builds one;
+/// `forwardPrefillGroup` builds one per row through the same code, so a group row is exactly the
+/// solo forward for that slot — a field added here reaches both paths at once.
+const RowBuild = struct {
+    f: abi.Forward = .{ .mode = .decode, .rows = 0, .tokens = .{} },
+    rows: u32 = 0,
+    base: usize = 0,
+    head: bool = false,
+    drops: bool = false,
+    module: bool = false,
+    adopted: u32 = 0,
+    angles: Array = .{},
+    slot_ids: [1]u32 = undefined,
+    positions: [1]u32 = undefined,
+    handles: [1]abi.Handle = undefined,
+    /// The cache slot itself: its handle is `@ptrCast(self)`, so it must live in the row
+    /// (a buildRow local would dangle by the time the table reads it).
+    slot: cache_ops.Slot = undefined,
+    offload: ?abi.Offload = null,
+    captured: [64]abi.Array = undefined,
+    n_captured: usize = 0,
+    /// This row's own ablation table (group rows each carry one slot, so each needs a one-row
+    /// table — a shared multi-row table would misindex every member after the first).
+    ablated: Ablated = .{},
+};
+
+/// Builds `row`'s `Forward` for `ctx` over `token_ids` (shape `[1, rows]`, checked by the caller),
+/// exactly as `forward` builds its one row. `progress_allowed` is false on the group path: the
+/// prompt-progress pointer is per-solo-forward accounting, and a group call has no single reader.
+/// Does not clear `ctx.adopt_slot` (recorded in `row.adopted`); callers clear once every row built.
+fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ablation: ?*const abi.Ablation, progress_allowed: bool, row: *RowBuild) !void {
     if (unservedFeature(xfm, ctx)) |what| {
         log.err("[plugin] {s}: {s} is not served on the plugin path yet\n", .{ b.table.name.slice(), what });
         return error.PluginForwardUnsupported;
     }
     const sh = mlx.getShape(token_ids);
-    if (sh.len != 2) return error.PluginForwardUnsupported;
     const rows: u32 = @intCast(sh[1]);
-    if (xfm.embedding_mode and (sh[0] > 1 or ctx.key_pad_mask != null)) return forwardEncoderBatch(xfm, b, ctx, token_ids);
-    if (sh[0] != 1) return error.PluginForwardUnsupported;
-    var slot = slotFor(xfm, ctx);
-    const handles = [_]abi.Handle{slot.handle()};
-    const slot_ids = [_]u32{settle.slotId(b, ctx)};
+    row.slot = slotFor(xfm, ctx);
+    row.handles = .{row.slot.handle()};
+    row.slot_ids = .{settle.slotId(b, ctx)};
     const base: usize = if (b.positions == .kv_step) ctx.cache.step else ctx.moe_seq_offset.*;
-    const angles = try mropeAngles(xfm, ctx, base, rows);
-    const pos = [_]u32{ropePosition(ctx, base, angles.ctx != null)};
-    defer if (angles.ctx != null) {
-        _ = mlx.mlx_array_free(angles);
+    row.angles = try mropeAngles(xfm, ctx, base, rows);
+    errdefer if (row.angles.ctx != null) {
+        _ = mlx.mlx_array_free(row.angles);
     };
+    row.positions = .{ropePosition(ctx, base, row.angles.ctx != null)};
     // A capturing forward leaves each recurrent row's state for the partial-accept rollback (`Ctx.capture_spec`).
     const capture = ctx.capture_ssm_seq and ctx.ssm_entries != null;
     const head = !(ctx.skip_lm_head or xfm.embedding_mode);
@@ -1588,18 +1617,21 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     // A prompt forward read at most at its last row asks a `Caps.prompt_last_row` model for that row alone.
     const last_row = module or (ctx.last_row_logits and (if (xfm.config.plugin) |pb| pb.parsed.caps.prompt_last_row else false));
     const ids: []const u32 = if (ctx.capture_layers) |cl| cl.ids else &.{};
-    var captured: [64]abi.Array = undefined;
-    if (ids.len > captured.len) return error.PluginForwardUnsupported;
-    @memset(captured[0..ids.len], .{});
+    if (ids.len > row.captured.len) return error.PluginForwardUnsupported;
+    @memset(row.captured[0..ids.len], .{});
+    row.n_captured = ids.len;
     const mode: abi.Mode = if (capture) .verify else if (rows == 1) .decode else if (ctx.spec_verify) .verify else .prefill;
     // The ANE prefill programs (`--ane-prefill`) serve prompt chunks only.
-    const offload: ?abi.Offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
-    var ablated: Ablated = .{};
-    defer ablated.deinit();
-    const ablation = try ablated.init(&.{ctx});
+    row.offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
     const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null;
     const drop_logits = head and ctx.no_logits and module and !capture and !ctx.spec_verify and !want_hidden;
-    const f: abi.Forward = .{
+    row.*.rows = rows;
+    row.base = base;
+    row.head = head;
+    row.drops = drop_logits;
+    row.module = module;
+    row.adopted = if (ctx.prefill) ctx.adopt_slot else 0;
+    row.f = .{
         .mode = mode,
         .row_exact = xfm.config.dflash_bound,
         .logits = if (!head or drop_logits) .none else if (last_row and !capture and !ctx.spec_verify) .last_row else .all_rows,
@@ -1607,17 +1639,17 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .rows = rows,
         .tokens = .{},
         .ids = .{ .ctx = token_ids.ctx },
-        .slots = .of(&slot_ids),
-        .positions = .of(&pos),
-        .caches = .of(&handles),
+        .slots = .of(&row.slot_ids),
+        .positions = .of(&row.positions),
+        .caches = .of(&row.handles),
         .capture_layers = .of(ids),
         .defer_host = ctx.ple_defer,
         .media = .{ .ctx = if (ctx.vision_embeddings) |ve| ve.ctx else null },
         .media_offset = @intCast(ctx.vision_splice_offset),
-        .mrope = .{ .ctx = angles.ctx },
+        .mrope = .{ .ctx = row.angles.ctx },
         .cache_ops = &cache_ops.ops,
         .eval_every = evalEvery(&xfm.config, b.positions, rows, base + rows, ctx.cache.config.scheme != .off),
-        .offload = if (offload) |*o| o else null,
+        .offload = if (row.offload) |*o| o else null,
         .tree = if (ctx.tree) |t| .{
             .table = .{ .ctx = t.parents.ctx },
             .depth = .{ .ctx = t.attn.depth.ctx },
@@ -1627,49 +1659,35 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .pipeline_every = ctx.pipeline_build,
         .mask_add = .{ .ctx = if (ctx.prefill_mask_add) |m| m.ctx else null },
         .embeds = .{ .ctx = if (ctx.step_embeds) |e| e.ctx else null },
-        .progress = if (mode != .prefill) null else if (ctx.prefill_progress) |p| &p.raw else null,
+        .progress = if (!progress_allowed or mode != .prefill) null else if (ctx.prefill_progress) |p| &p.raw else null,
         .ablation = ablation,
         .prompt_spans = if (mode == .prefill) .of(ctx.prompt_spans) else .{},
         .ssm_checkpoints = if (mode == .prefill) .of(ctx.ssm_cp_positions) else .{},
         .prefill = ctx.prefill,
-        .adopt_slot = if (ctx.prefill) ctx.adopt_slot else 0,
+        .adopt_slot = row.adopted,
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
     };
-    const adopted: u32 = if (ctx.prefill) ctx.adopt_slot else 0;
-    if (ctx.prefill) ctx.adopt_slot = 0;
-    var out: abi.ForwardOut = .{ .captured = &captured };
-    if (b.dist_peer) |peer| {
-        intree.enter(ctx);
-        defer intree.leave();
-        if (peer.mode == .tensor) {
-            try forwardDistTensor(xfm.allocator, b.table, b.model, &f, token_ids, base, peer, &out, captured[0..ids.len], xfm.s);
-        } else if (plugin_config.tableDist(b.table)) |dist| {
-            try forwardDistPipeline(b.table, b.model, dist, &f, base, peer, &out, captured[0..ids.len]);
-        } else {
-            return error.DistArchUnsupported;
-        }
-    } else {
-        intree.enter(ctx);
-        const v = b.table.forward(b.model, &f, &out);
-        intree.leave();
-        if (!v.isOk()) {
-            freeOut(&out, captured[0..ids.len]);
-            log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
-            // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
-            return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
-        }
-    }
-    if (adopted != 0) b.clearRetainedSlot(adopted);
+}
+
+/// Settles one built row after a successful call wrote `out`: retained-slot release, step advance,
+/// captures, and the logits reshape — what `forward` returns for that row, owned by the caller.
+/// On error the row's own logits/hidden are freed here; rows not yet settled stay the caller's to free.
+fn settleRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, row: *RowBuild, out: *abi.ForwardOut) !Array {
+    if (row.adopted != 0) b.clearRetainedSlot(row.adopted);
     // A `.kv_step` slot advances it too, as the legacy layered forward did: MiMo's MTP rollback truncates from it.
-    ctx.moe_seq_offset.* += rows;
-    if (module) ctx.cache.step += rows;
-    if (f.defer_host) ctx.plugin_owed = out.owed;
+    ctx.moe_seq_offset.* += row.rows;
+    if (row.module) ctx.cache.step += row.rows;
+    if (row.f.defer_host) ctx.plugin_owed = out.owed;
     const hidden: Array = .{ .ctx = out.hidden.ctx };
     defer if (hidden.ctx != null) {
         _ = mlx.mlx_array_free(hidden);
     };
-    if (ctx.capture_layers) |cl| for (cl.out, captured[0..ids.len]) |*dst, x| {
+    const logits: Array = .{ .ctx = out.logits.ctx };
+    defer if (logits.ctx != null) {
+        _ = mlx.mlx_array_free(logits);
+    };
+    if (ctx.capture_layers) |cl| for (cl.out, row.captured[0..row.n_captured]) |*dst, x| {
         _ = mlx.mlx_array_set(dst, .{ .ctx = x.ctx });
         _ = mlx.mlx_array_free(.{ .ctx = x.ctx });
     };
@@ -1681,7 +1699,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         _ = mlx.mlx_array_free(last);
     }
     if (ctx.capture_hidden_all) |target| _ = mlx.mlx_array_set(target, hidden);
-    if (!head) {
+    if (!row.head) {
         // An `.ok` that wrote no hidden rows is a plugin that serves none: fail here, not as an empty array downstream.
         if (hidden.ctx == null) {
             log.err("[plugin] {s}: forward returned no hidden rows\n", .{b.table.name.slice()});
@@ -1691,16 +1709,124 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         _ = mlx.mlx_array_set(&h, hidden);
         return h;
     }
-    if (drop_logits) {
-        if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-        return mlx.mlx_array_new();
-    }
-    const logits: Array = .{ .ctx = out.logits.ctx };
-    defer _ = mlx.mlx_array_free(logits);
+    if (row.drops) return mlx.mlx_array_new();
     var shaped = mlx.mlx_array_new();
-    const out_rows: c_int = if (f.logits == .last_row) 1 else @intCast(rows);
+    const out_rows: c_int = if (row.f.logits == .last_row) 1 else @intCast(row.rows);
     try mlx.check(mlx.mlx_reshape(&shaped, logits, &[_]c_int{ 1, out_rows, -1 }, 3, xfm.s));
     return shaped;
+}
+
+/// `forwardWith` for a served model: logits `[1, rows, vocab]` as the legacy forward returns them (the final-normed
+/// hidden instead under `skip_lm_head`), with the capture targets `ctx` names filled.
+pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array) !Array {
+    if (unservedFeature(xfm, ctx)) |what| {
+        log.err("[plugin] {s}: {s} is not served on the plugin path yet\n", .{ b.table.name.slice(), what });
+        return error.PluginForwardUnsupported;
+    }
+    const sh = mlx.getShape(token_ids);
+    if (sh.len != 2) return error.PluginForwardUnsupported;
+    if (xfm.embedding_mode and (sh[0] > 1 or ctx.key_pad_mask != null)) return forwardEncoderBatch(xfm, b, ctx, token_ids);
+    if (sh[0] != 1) return error.PluginForwardUnsupported;
+    var ablated: Ablated = .{};
+    defer ablated.deinit();
+    const ablation = try ablated.init(&.{ctx});
+    var row: RowBuild = .{};
+    try buildRow(xfm, b, ctx, token_ids, ablation, true, &row);
+    defer if (row.angles.ctx != null) {
+        _ = mlx.mlx_array_free(row.angles);
+    };
+    if (ctx.prefill) ctx.adopt_slot = 0;
+    var out: abi.ForwardOut = .{ .captured = &row.captured };
+    if (b.dist_peer) |peer| {
+        intree.enter(ctx);
+        defer intree.leave();
+        if (peer.mode == .tensor) {
+            try forwardDistTensor(xfm.allocator, b.table, b.model, &row.f, token_ids, row.base, peer, &out, row.captured[0..row.n_captured], xfm.s);
+        } else if (plugin_config.tableDist(b.table)) |dist| {
+            try forwardDistPipeline(b.table, b.model, dist, &row.f, row.base, peer, &out, row.captured[0..row.n_captured]);
+        } else {
+            return error.DistArchUnsupported;
+        }
+    } else {
+        intree.enter(ctx);
+        const v = b.table.forward(b.model, &row.f, &out);
+        intree.leave();
+        if (!v.isOk()) {
+            freeOut(&out, row.captured[0..row.n_captured]);
+            log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+            // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
+            return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+        }
+    }
+    return settleRow(xfm, b, ctx, &row, &out);
+}
+
+/// The slots one plugin prefill group carries: the engine's widest batch (`MAX_BATCH_ROWS`).
+pub const max_prefill_group = MAX_BATCH_ROWS;
+
+/// Several slots' prompt spans as one plugin call (`Caps.batches_prefill`): each ctx's span is
+/// carried exactly as `forward` would carry it alone (the shared `buildRow`/`settleRow`), and
+/// `ModelTable.forward_group` runs them together. `logits_out[k]` receives what `forward` returns
+/// for row k (the caller owns it); the ctx captures are filled in place.
+pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_ids: []const Array, logits_out: []Array) !void {
+    const b = xfm.plugin orelse return error.PluginForwardUnsupported;
+    const forward_group = b.table.forwardGroupOf() orelse return error.PluginForwardUnsupported;
+    const n = ctxs.len;
+    if (n == 0 or n > max_prefill_group or token_ids.len != n or logits_out.len != n) return error.PluginForwardUnsupported;
+    if (b.dist_peer != null) return error.PluginForwardUnsupported;
+    var builds: [max_prefill_group]RowBuild = @splat(.{});
+    var fs: [max_prefill_group]abi.Forward = undefined;
+    var outs: [max_prefill_group]abi.ForwardOut = @splat(.{});
+    var built: usize = 0;
+    // Angles are freed here for built rows; every row's ablation table is freed by the defer
+    // below, on success and on every error path (a per-iteration errdefer covers only its own
+    // iteration, so earlier rows would leak on a later row's failure).
+    errdefer for (builds[0..built]) |*row| {
+        if (row.angles.ctx != null) _ = mlx.mlx_array_free(row.angles);
+    };
+    defer for (builds[0..n]) |*row| row.ablated.deinit();
+    for (ctxs, token_ids, 0..) |ctx, ids, k| {
+        const sh = mlx.getShape(ids);
+        if (sh.len != 2 or sh[0] != 1 or sh[1] <= 0) return error.PluginForwardUnsupported;
+        // What a group row cannot carry (the solo path serves these itself): refuse before any work.
+        if (ctx.capture_layers != null or ctx.mrope_pos != null or ctx.prefill_mask_add != null) return error.PluginForwardUnsupported;
+        if (ctx.step_embeds != null or ctx.vision_embeddings != null or ctx.tree != null) return error.PluginForwardUnsupported;
+        if (ctx.spec_verify or ctx.ple_defer or xfm.embedding_mode) return error.PluginForwardUnsupported;
+        const row_ablation = try builds[k].ablated.init(&.{ctx});
+        try buildRow(xfm, b, ctx, ids, row_ablation, false, &builds[k]);
+        fs[k] = builds[k].f;
+        built = k + 1;
+    }
+    for (ctxs) |ctx| {
+        if (ctx.prefill) ctx.adopt_slot = 0;
+    }
+    intree.enterBatch(ctxs);
+    const v = forward_group(b.model, &fs, &outs, @intCast(n));
+    intree.leaveBatch();
+    for (builds[0..n]) |*row| {
+        if (row.angles.ctx != null) {
+            _ = mlx.mlx_array_free(row.angles);
+            row.angles = .{};
+        }
+    }
+    if (!v.isOk()) {
+        for (outs[0..n]) |*o| freeOut(o, &.{});
+        log.err("[plugin] {s}: group forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+        return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+    }
+    // Settle into a scratch array first: a settle failure frees the rows already settled and the
+    // rows not yet reached, and hands the caller nothing.
+    var results: [max_prefill_group]Array = @splat(.{});
+    for (ctxs, 0..) |ctx, k| {
+        results[k] = settleRow(xfm, b, ctx, &builds[k], &outs[k]) catch |e| {
+            for (results[0..k]) |r| {
+                if (r.ctx != null) _ = mlx.mlx_array_free(r);
+            }
+            for (outs[k + 1 .. n]) |*o| freeOut(o, &.{});
+            return e;
+        };
+    }
+    for (results[0..n], 0..) |r, k| logits_out[k] = r;
 }
 
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
