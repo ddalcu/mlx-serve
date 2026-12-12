@@ -46,6 +46,13 @@ fn resolveModelDir(stream: *Conn, path: []const u8) ?[]const u8 {
     }
 }
 
+fn pathWithin(root: []const u8, path: []const u8) bool {
+    const clean_root = std.mem.trimEnd(u8, root, "/");
+    if (clean_root.len == 0) return false;
+    return std.mem.eql(u8, path, clean_root) or
+        (std.mem.startsWith(u8, path, clean_root) and path.len > clean_root.len and path[clean_root.len] == '/');
+}
+
 /// Path the body may touch: inside the model directory or `~/.mlx-serve`.
 fn allowedVectorPath(model_dir: []const u8, path: []const u8) bool {
     if (path.len == 0 or path[0] != '/') return false;
@@ -55,9 +62,16 @@ fn allowedVectorPath(model_dir: []const u8, path: []const u8) bool {
     const home_root = std.fs.path.dirname(home) orelse home;
     const downloads = std.fmt.allocPrint(std.heap.page_allocator, "{s}/Downloads", .{home_root}) catch return false;
     defer std.heap.page_allocator.free(downloads);
-    return std.mem.startsWith(u8, path, model_dir) or
-        std.mem.startsWith(u8, path, home) or
-        std.mem.startsWith(u8, path, downloads);
+    return pathWithin(model_dir, path) or
+        pathWithin(home, path) or
+        pathWithin(downloads, path);
+}
+
+test "GLP vector paths stay inside their allowed roots" {
+    try std.testing.expect(allowedVectorPath("/models/qwen", "/models/qwen/vector.gguf"));
+    try std.testing.expect(allowedVectorPath("/models/qwen/", "/models/qwen/vector.gguf"));
+    try std.testing.expect(!allowedVectorPath("/models/qwen", "/models/qwen-other/vector.gguf"));
+    try std.testing.expect(!allowedVectorPath("", "/etc/passwd"));
 }
 
 fn jsonEscape(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
