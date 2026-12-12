@@ -319,20 +319,31 @@ test "the re-decided served context never shrinks under a lower measured residen
     const orig_reserve = system_vars.osReserveOverride().*;
     defer system_vars.osReserveOverride().* = orig_reserve;
     system_vars.osReserveOverride().* = 0;
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    const saved_overrides = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved_overrides;
+    // A fixed ceiling so the rungs the pin crosses don't depend on the box.
+    memory_ceiling.overrides().static_ceiling = 64 << 30;
     var cfg = model_mod.ModelConfig{};
     cfg.max_position_embeddings = 131072;
     cfg.num_attention_heads = 8;
     cfg.num_hidden_layers = 42;
     cfg.num_key_value_heads = 2;
     cfg.head_dim = 256;
-    cfg.resident_bill = contextCeiling() / 2;
-    // The pre-weights decide, billed on the static resident.
-    const static_ctx = memoryLimitAt(&cfg, 2048);
-    // The re-decide after the weights: the chunk pin may widen on the measured delta, but the context sizer
-    // must bill the same measured resident — the widened chunk's reserve never pairs with the static bill.
+    // 32G billed against 64G: an 8G reserve cap sits under this fixture's 8.2G 8192-reserve but
+    // over its 4.4G 4096-reserve, so the first decide pins 4096.
+    cfg.resident_bill = 32 << 30;
+    const pinned1 = pinPrefillChunk(&cfg);
+    const limit1 = memoryLimitAt(&cfg, pinned1);
+    // The post-weights re-decide: the measured delta halves the resident, so the pin widens —
+    // and the wider chunk's reserve must be priced against the measured resident, never the
+    // static bill, or the served context would shrink on the very measurement meant to free it.
     cfg.measured_resident = cfg.resident_bill / 2;
-    try testing.expectEqual(cfg.measured_resident, cfg.sizedResident());
-    try testing.expect(memoryLimitAt(&cfg, 2048) >= static_ctx);
+    cfg.pinned_prefill_chunk = 0;
+    const pinned2 = pinPrefillChunk(&cfg);
+    try testing.expect(pinned2 > pinned1);
+    const limit2 = memoryLimitAt(&cfg, pinned2);
+    try testing.expect(limit2 >= limit1);
 }
 
 test "getEffectiveContextLength uses ctx_size override" {
@@ -510,3 +521,4 @@ test "ctxSizingCacheReserve: the advertised context is unchanged on every other 
     const big = safeContextForBudget(ceiling, active, 40 * GiB +| transient, per_tok, 0);
     try t.expect(big < small);
 }
+
