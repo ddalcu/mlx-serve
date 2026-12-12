@@ -164,6 +164,17 @@ pub fn DecoderAttention(comptime opts: Options) type {
                 const v_norm: Array = if (has_vn) w.v_norm else .{};
                 fused = try qk_rope.fused256(g, q_r, try g.reshape(own_k, &kv_shape), v_r, w.q_norm, w.k_norm, v_norm, ang, c.shared.eps_arr, geo.heads, geo.kv_heads, 1, geo.rope_dims);
             }
+            // A decode step at hd 128: the single-row sibling norms, transposes and ropes q and k. No v stage —
+            // v keeps the composed path, so a value-normed layer declines the fused arm.
+            if (fused == null and src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and s == 1 and geo.head_dim == 128 and
+                w.q_norm.ctx != null and w.k_norm.ctx != null and !has_vn and c.mrope == null and qk_norm_rope.qkNormRopeFusedEnabled())
+            blk: {
+                const family: usize = if (window > 0) 0 else 1;
+                const ang = qk_rope.angles(c, w.angles, family, geo.rope_dims, base(geo), geo.freqs, offset, 1, 1.0, geo.rope_scale) catch break :blk;
+                if (try qk_rope.fused128(g, q, own_k, w.q_norm, w.k_norm, ang, null, c.shared.eps_arr, geo.heads, geo.kv_heads, geo.rope_dims)) |pair| {
+                    fused = .{ pair[0], pair[1], .{} };
+                }
+            }
 
             const q_rope = if (fused) |f| f[0] else blk: {
                 const q_n = if (w.q_norm.ctx != null) try g.rmsNorm(q_r, w.q_norm, c.shared.eps) else q_r;
