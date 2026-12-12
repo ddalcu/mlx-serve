@@ -549,6 +549,13 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     }
 }
 
+const CadenceAction = enum { skip, submit, wait };
+
+fn prefillCheckpoint(seq: c_int, done: usize, layers: usize, cadence: u32, dual_nax: bool) CadenceAction {
+    if (!prefillEvalCadenceApplies(seq) or (done != layers and done % cadence != 0)) return .skip;
+    return if (dual_nax and cadence > 1 and done != layers) .submit else .wait;
+}
+
 /// `x[:, start:start+len]` of a `[1, T, D]` array.
 fn tokenSlice(s: mlx.mlx_stream, x: mlx.mlx_array, start: c_int, len: c_int) !mlx.mlx_array {
     const d = mlx.getShape(x)[2];
@@ -640,6 +647,10 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     var pending: ?HcPending = null;
     defer if (pending) |*pd| pd.deinit();
 
+    const dual_nax = if (is_prefill and ctx.batch_slots == null and self.dist_peer == null and mlx.streamIsGpu(self.s)) blk: {
+        const gpu = @import("../../mlx/device.zig").device();
+        break :blk gpu.nax and gpu.dies == 2;
+    } else false;
     const ladder = if (ctx.batch_slots != null) self.decode_async_ladder_qwen4 else self.decode_async_ladder;
     var ladder_blocked = false;
     for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
@@ -720,9 +731,11 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 }
             }
         };
-        if (is_prefill and prefillEvalCadenceApplies(seq_len) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == layerCap(cfg.num_hidden_layers))) {
-            try evalCadencePoint(h, ctx.ssm_entries);
-        }
+        if (is_prefill) switch (prefillCheckpoint(seq_len, layer_idx + 1, layerCap(cfg.num_hidden_layers), eval_cadence, dual_nax)) {
+            .skip => {},
+            .submit => try @import("../../engines/mlx/eval_cadence.zig").submitCadencePoint(h, ctx.ssm_entries, true),
+            .wait => try evalCadencePoint(h, ctx.ssm_entries),
+        };
         dt.layer(h, layer_idx);
     }
 
@@ -2506,4 +2519,14 @@ test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits a
             }
         }
     }
+}
+
+test "qwen4 prefill submits intermediate checkpoints but waits at the last layer and under memory pressure" {
+    try std.testing.expectEqual(CadenceAction.skip, prefillCheckpoint(1, 4, 40, 4, true));
+    try std.testing.expectEqual(CadenceAction.skip, prefillCheckpoint(7, 40, 40, 4, true));
+    try std.testing.expectEqual(CadenceAction.skip, prefillCheckpoint(4096, 3, 40, 4, true));
+    try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 4, 40, 1, true));
+    try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 4, 40, 4, false));
+    try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 39, 39, 4, true));
+    try std.testing.expectEqual(CadenceAction.submit, prefillCheckpoint(4096, 4, 40, 4, true));
 }
