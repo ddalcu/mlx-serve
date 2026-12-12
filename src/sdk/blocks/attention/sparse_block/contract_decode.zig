@@ -336,7 +336,6 @@ pub const Parts = struct {
     fn initTwoSeg(a: std.mem.Allocator, placed: bool) Parts {
         return .{ .rig = metal.Rig.init(a), .launch = &parts_2seg_launch, .placed = placed, .two_seg = true };
     }
-    }
 
     fn initPlacedControl(a: std.mem.Allocator) Parts {
         return .{ .rig = metal.Rig.init(a), .placed = true, .control_drop_placed = true };
@@ -646,7 +645,7 @@ pub const SharedSlots = struct {
             self.t_lens[si] = tl;
             self.t_caps[si] = tl + SPARE;
             const kv = self.p_len + tl;
-            try self.ops[si].fill(a, hq, kv, false, if (fill == .stress) .stress else .random, seed + 100 + si);
+            try self.ops[si].fill(a, hq, kv, false, 0, if (fill == .stress) .stress else .random, seed + 100 + si);
             if (fill == .stress) {
                 if (si == 0) {
                     for (0..HK) |g| {

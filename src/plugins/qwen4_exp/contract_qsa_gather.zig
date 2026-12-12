@@ -724,6 +724,7 @@ pub fn register(set: *kc.Set) !void {
                 .stock => "",
                 .pair => ", paired",
                 .nax => ", NAX",
+                .range, .range_bad => unreachable,
             } }),
             .accum = .f32,
             .depth = depth,
