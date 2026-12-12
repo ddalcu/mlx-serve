@@ -4,6 +4,7 @@ const std = @import("std");
 const registry = @import("../../../host/registry/registry.zig");
 const distributed = @import("../cluster/distributed.zig");
 const pack_identity = @import("../cache/pack_identity.zig");
+const mflash_pager = @import("../../../sdk/kv/mflash_pager.zig");
 const LoadedModel = registry.LoadedModel;
 
 /// Frees the entry's MLX objects (MTP head, drafters, vision tower, transformer, weights, prefix cache), in
@@ -59,6 +60,7 @@ pub fn freeMlx(self: *LoadedModel) void {
         self.allocator.destroy(w);
         self.weights = null;
     }
+    mflash_pager.releaseGlobalScope(@intFromPtr(self));
 }
 
 /// Free MLX-allocating state (weights/transformer/vision/drafter/prefix_cache)

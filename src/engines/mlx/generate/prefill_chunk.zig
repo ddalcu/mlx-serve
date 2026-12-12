@@ -71,7 +71,9 @@ pub fn effectiveMtpHistoryWindow(prefix_len: usize, window: usize) usize {
 /// `override_window` null = the arch default (QSA past 128K, else full); an explicit 0 = full.
 pub fn effectiveMtpHistoryWindowFor(prefix_len: usize, override_window: ?usize, is_qsa: bool) usize {
     if (override_window) |w| return effectiveMtpHistoryWindow(prefix_len, w);
-    if (is_qsa and prefix_len >= QSA_MTP_HISTORY_WINDOW_MIN_PREFIX) return QSA_MTP_HISTORY_WINDOW_DEFAULT;
+    if (is_qsa) {
+        if (prefix_len >= QSA_MTP_HISTORY_WINDOW_MIN_PREFIX) return QSA_MTP_HISTORY_WINDOW_DEFAULT;
+    }
     return 0;
 }
 
