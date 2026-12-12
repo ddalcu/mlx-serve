@@ -263,7 +263,7 @@ test "qwen4_exp outside: a trunk linear the pack stores in the plugin's format r
     t.lm_head_s = w.get("lm_head.scales").?;
     const x = try putZeros(&w, "x", .bfloat16, &.{ 1, 2, 64 });
     Toy.matmuls = 0;
-    const y = try t.qmatmul(x, q, w.get("m.layers.3.self_attn.q_proj.scales").?, .{ .ctx = null });
+    const y = try t.qmatmul(null, x, q, w.get("m.layers.3.self_attn.q_proj.scales").?, .{ .ctx = null });
     defer _ = mlx.mlx_array_free(y);
     const logits = try t.lmHeadProject(x);
     defer _ = mlx.mlx_array_free(logits);

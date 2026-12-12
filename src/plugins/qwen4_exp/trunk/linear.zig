@@ -23,6 +23,7 @@ const BitsCache = @import("../../../sdk/quant/params.zig").BitsCache;
 const QuantParams = @import("../../../sdk/quant/params.zig").QuantParams;
 const computeQuantParams = @import("../../../sdk/quant/params.zig").computeQuantParams;
 const qmatmulBits = @import("../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
+pub const FragPrep = @import("../../../sdk/blocks/qmm/simd_qmm.zig").FragPrep;
 const qmv2 = @import("../../../sdk/blocks/qmm/qmv2.zig");
 const qmv_nax2 = @import("../../../sdk/blocks/qmm/qmv_nax2.zig");
 const msvQmvRows = @import("../../../sdk/blocks/linear/qmv_rows.zig").msvQmvRows;
@@ -32,7 +33,10 @@ const swigluJoined = @import("../../../sdk/blocks/mlp/fused_activations.zig").sw
 const fusedSwiGLU = @import("../../../sdk/blocks/mlp/fused_activations.zig").fusedSwiGLU;
 const spliceVisionRows = @import("../../../sdk/vision/splice.zig").spliceVisionRows;
 
-pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
+/// `shared` is a projection family's optional `FragPrep` token: the family's
+/// calls on one activation prep its fragments once instead of per call.
+/// Pass null for a one-off projection.
+pub inline fn qmatmul(self: *const Trunk, shared: ?*FragPrep, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
     if (self.outsideLinear(w)) |ext| return ext.matmul(x, self.s);
     if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, self.s);
     const qp = self.quantParamsHinted(w, sc, lastDim(x));
@@ -41,7 +45,7 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc
         if (try qmv_nax2.qmm(x, w, sc, bi, qp.bits, qp.group_size, self.s)) |y| return y;
         if (try qmv2.qmm(x, w, sc, bi, qp.bits, qp.group_size, true, false, self.s)) |y| return y;
     }
-    return qmatmulBits(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, self.s);
+    return qmatmulBits(shared, x, w, sc, bi, qp.bits, qp.group_size, qp.mode, self.s);
 }
 
 /// The logits projection: a dense bf16 head is `[vocab, hidden]`, projected through a transposed view.
@@ -54,7 +58,7 @@ pub inline fn lmHeadProject(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array
         try mlx.check(mlx.mlx_matmul(&result, x, wt, self.s));
         return result;
     }
-    return self.qmatmul(x, self.lm_head_w, self.lm_head_s, self.lm_head_b);
+    return self.qmatmul(null, x, self.lm_head_w, self.lm_head_s, self.lm_head_b);
 }
 
 /// Per-weight (bits, group_size, mode), cached by the scales array; `in_dim` pins an override's geometry.
@@ -114,7 +118,7 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: m
         var xrow = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(xrow);
         try mlx.check(mlx.mlx_slice(&xrow, x, &starts, @intCast(sh.len), &stops, @intCast(sh.len), &strides, @intCast(sh.len), self.s));
-        parts[row] = if (lm_head) try self.lmHeadProject(xrow) else try self.qmatmul(xrow, w, sc, bi);
+        parts[row] = if (lm_head) try self.lmHeadProject(xrow) else try self.qmatmul(null, xrow, w, sc, bi);
     }
     return concatAxis0(self.s, parts[0..n]);
 }
@@ -133,13 +137,14 @@ pub fn rowGroupServes(self: *const Trunk, rows: c_int) bool {
 }
 
 /// Attention projection with the decode-only requant (`batch == 1 and !is_prefill`: serial decode and verify).
-pub inline fn attnProj(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, decode_shape: bool, layer: u32) !mlx.mlx_array {
+/// `shared` is the q/k/v family's optional `FragPrep` token — pass null off-family.
+pub inline fn attnProj(self: *Trunk, shared: ?*FragPrep, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, decode_shape: bool, layer: u32) !mlx.mlx_array {
     if (decode_shape and sc.ctx == null and decode_attn_quant.decodeAttnQuantEnabled()) {
         if (self.attnDqFor(w, layer) catch null) |dq| {
-            return qmatmulBits(x, dq.w, dq.s, dq.b, dq.bits, dq.group_size, dq.mode, self.s);
+            return qmatmulBits(shared, x, dq.w, dq.s, dq.b, dq.bits, dq.group_size, dq.mode, self.s);
         }
     }
-    return self.qmatmul(x, w, sc, bi);
+    return self.qmatmul(shared, x, w, sc, bi);
 }
 
 /// The decode side copy of a dense attention weight, cached by the weight's pointer with its
@@ -204,23 +209,23 @@ pub fn denseMLP(self: *Trunk, x: mlx.mlx_array, dw: *const DenseMlpWeights) !mlx
     var up = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(up);
     if (dw.gu.w.ctx != null and self.rowGroupServes(rows)) {
-        const both = try self.qmatmul(x, dw.gu.w, dw.gu.s, dw.gu.b);
+        const both = try self.qmatmul(null, x, dw.gu.w, dw.gu.s, dw.gu.b);
         defer _ = mlx.mlx_array_free(both);
         if (dw.gu.widths[0] == dw.gu.widths[1]) {
             if (try swigluJoined(self.s, both)) |act| {
                 defer _ = mlx.mlx_array_free(act);
-                return self.qmatmul(act, dw.down_w, dw.down_s, dw.down_b);
+                return self.qmatmul(null, act, dw.down_w, dw.down_s, dw.down_b);
             }
         }
         try dw.gu.part(&gate, both, 0, self.s);
         try dw.gu.part(&up, both, 1, self.s);
     } else {
-        gate = try self.qmatmul(x, dw.gate_w, dw.gate_s, dw.gate_b);
-        up = try self.qmatmul(x, dw.up_w, dw.up_s, dw.up_b);
+        gate = try self.qmatmul(null, x, dw.gate_w, dw.gate_s, dw.gate_b);
+        up = try self.qmatmul(null, x, dw.up_w, dw.up_s, dw.up_b);
     }
     const activated = try self.computeGeglu(gate, up);
     defer _ = mlx.mlx_array_free(activated);
-    return self.qmatmul(activated, dw.down_w, dw.down_s, dw.down_b);
+    return self.qmatmul(null, activated, dw.down_w, dw.down_s, dw.down_b);
 }
 
 /// The token rows `[B, L, hidden]` in the activation dtype (dense bf16 tables gathered as they are).
@@ -330,7 +335,7 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
 
     const kernel = (try qmv2.qmm(x, w, sc, bi, 2, 128, true, false, s)).?;
     defer _ = mlx.mlx_array_free(kernel);
-    const stock = try qmatmulBits(x, w, sc, bi, 2, 128, .affine, s);
+    const stock = try qmatmulBits(null, x, w, sc, bi, 2, 128, .affine, s);
     defer _ = mlx.mlx_array_free(stock);
     {
         // The two paths must be tellable apart, or the routing check below is vacuous.
@@ -343,7 +348,7 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
     }
     for ([_]bool{ true, false }) |flag| {
         xfm.ternary_2bit = flag;
-        const got = try xfm.qmatmul(x, w, sc, bi);
+        const got = try xfm.qmatmul(null, x, w, sc, bi);
         defer _ = mlx.mlx_array_free(got);
         var eq = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(eq);

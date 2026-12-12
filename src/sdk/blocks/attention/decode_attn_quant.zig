@@ -213,7 +213,7 @@ test "decode-attn-quant: int8 side copy tracks the dense projection (and is hone
         try std.testing.expectEqual(@as(u32, if (nvfp4) 16 else 32), copy.group_size);
         try std.testing.expect(copy.mode == (if (nvfp4) QuantMode.nvfp4 else QuantMode.affine));
         try std.testing.expect((copy.b.ctx == null) == nvfp4);
-        const quant = try qmatmulBits(x, copy.w, copy.s, copy.b, copy.bits, copy.group_size, copy.mode, s);
+        const quant = try qmatmulBits(null, x, copy.w, copy.s, copy.b, copy.bits, copy.group_size, copy.mode, s);
         defer _ = mlx.mlx_array_free(quant);
 
         // A transposed or mis-grouped side copy produces garbage at ~output

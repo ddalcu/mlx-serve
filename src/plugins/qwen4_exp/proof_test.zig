@@ -650,8 +650,8 @@ test "qwen4_exp plugin: a GDN projection op that fails returns MlxError and free
     _ = mlx.mlx_array_free(try t.xfm.gatedDeltaNet(x, la, &e, 0, 1, 3, true));
 
     const before = mlx.op_count.load(.monotonic);
-    const proj = try t.xfm.gdnProjGpu(x, la);
-    for ([_]Array{ proj.qkv, proj.z, try t.xfm.qmatmul(x, la.a_w, la.a_s, la.a_b), try t.xfm.qmatmul(x, la.b_w, la.b_s, la.b_b) }) |a| _ = mlx.mlx_array_free(a);
+    const proj = try t.xfm.gdnProjGpu(null, x, la);
+    for ([_]Array{ proj.qkv, proj.z, try t.xfm.qmatmul(null, x, la.a_w, la.a_s, la.a_b), try t.xfm.qmatmul(null, x, la.b_w, la.b_s, la.b_b) }) |a| _ = mlx.mlx_array_free(a);
     const proj_ops = mlx.op_count.load(.monotonic) - before;
     try testing.expect(proj_ops > 1);
 

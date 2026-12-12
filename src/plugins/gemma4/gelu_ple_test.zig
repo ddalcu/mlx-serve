@@ -58,7 +58,7 @@ test "fused gelu-ple projection is bit-identical to gelu table -> multiply -> qu
         var gated = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(gated);
         try mlx.check(mlx.mlx_multiply(&gated, act, ple, s));
-        const ref = try qmatmulBits(gated, pw, ps, pb, 4, 64, .affine, s);
+        const ref = try qmatmulBits(null, gated, pw, ps, pb, 4, 64, .affine, s);
         defer _ = mlx.mlx_array_free(ref);
         const got = (try fusedGeluPleProj(s, g, ple, table, pw, ps, pb, .{ .bits = 4, .group_size = 64, .mode = .affine })) orelse return error.FusedDeclined;
         defer _ = mlx.mlx_array_free(got);

@@ -233,7 +233,7 @@ pub const Model = struct {
 
     /// Plus the projection's runtime LoRA refs (`--lora`): the quantized matmul here bypasses `Linear.forward`.
     fn mmAll(m: *const Model, l: *const Linear, x: Array) !Array {
-        const y = if (l.ext) |*e| try e.matmul(x, m.s) else try qmatmulBits(x, l.w, l.s, l.b, l.bits, l.group_size, l.mode, m.s);
+        const y = if (l.ext) |*e| try e.matmul(x, m.s) else try qmatmulBits(null, x, l.w, l.s, l.b, l.bits, l.group_size, l.mode, m.s);
         if (l.lora_count == 0) return y;
         defer _ = mlx.mlx_array_free(y);
         return lora_stack.addTo(y, x, l.lora_refs[0..l.lora_count], m.s);

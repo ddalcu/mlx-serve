@@ -324,11 +324,11 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     try mlx.check(mlx.mlx_reshape(&n_flat, n4, &flat_shape, 3, self.s));
 
     // down/inject carry the reference's `/hc` in their weights (load-time fold).
-    const down = try self.qmatmul(n_flat, w.down_w, w.down_s, w.down_b);
+    const down = try self.qmatmul(null, n_flat, w.down_w, w.down_s, w.down_b);
     defer _ = mlx.mlx_array_free(down);
     const act = (try applyClosure(self.compiled_hc_silu, &.{down})) orelse try self.silu(down);
     defer _ = mlx.mlx_array_free(act);
-    const up = try self.qmatmul(act, w.up_w, w.up_s, w.up_b);
+    const up = try self.qmatmul(null, act, w.up_w, w.up_s, w.up_b);
     defer _ = mlx.mlx_array_free(up);
     const shape4 = [_]c_int{ batch, seq_len, hc, hidden };
     var up4 = mlx.mlx_array_new();
@@ -360,7 +360,7 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
 
     var inj = mlx.mlx_array_new();
     if (w.inject_w.ctx != null) {
-        const raw = if (raw_inject) |r| try standinRef(r) else try self.qmatmul(n_flat, w.inject_w, w.inject_s, w.inject_b);
+        const raw = if (raw_inject) |r| try standinRef(r) else try self.qmatmul(null, n_flat, w.inject_w, w.inject_s, w.inject_b);
         defer _ = mlx.mlx_array_free(raw);
         const g = (try applyClosure(self.compiled_hc_inj, &.{raw})) orelse blk: {
             var sig = mlx.mlx_array_new();

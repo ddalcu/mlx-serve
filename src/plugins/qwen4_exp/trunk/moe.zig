@@ -30,6 +30,7 @@ const QuantParams = @import("../../../sdk/quant/params.zig").QuantParams;
 const QuantMode = @FieldType(QuantParams, "mode");
 const qmatmulBits = @import("../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 const SharedProjKind = verify_projection.SharedProjKind;
+const FragPrep = @import("../../../sdk/blocks/qmm/simd_qmm.zig").FragPrep;
 const sharedGateRowsEligible = verify_projection.sharedGateRowsEligible;
 const verifySharedProjection = verify_projection.verifySharedProjection;
 const verifyQmmNaxAvailable = @import("../../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
@@ -78,7 +79,7 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
-    return qmatmulBits(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
+    return qmatmulBits(null, router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
 }
 
 /// Gate/up/geglu/down of the shared expert. Only `.verify_rows` declines (null);
@@ -90,7 +91,7 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_arr
     const rows: c_int = if (lastDim(x)) |d| @divExact(@as(c_int, @intCast(mlx.mlx_array_size(x))), @as(c_int, @intCast(d))) else 0;
     const batched_decode_gu = !self.spec_capture_ssm and xsh.len == 3 and xsh[0] >= 8 and xsh[1] == 1 and verifyQmmNaxAvailable();
     if (proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and self.rowGroupServes(rows)) {
-        const both = try self.qmatmul(x, mw.shared_gu.w, mw.shared_gu.s, mw.shared_gu.b);
+        const both = try self.qmatmul(null, x, mw.shared_gu.w, mw.shared_gu.s, mw.shared_gu.b);
         defer _ = mlx.mlx_array_free(both);
         if (batched_decode_gu and mw.shared_gu.widths[0] == mw.shared_gu.widths[1]) {
             if (try swigluJoined(self.s, both)) |act| {
@@ -102,6 +103,13 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_arr
         up = mlx.mlx_array_new();
         try mw.shared_gu.part(&gate, both, 0, self.s);
         try mw.shared_gu.part(&up, both, 1, self.s);
+    } else if (proj == .qmatmul) {
+        // gate and up read the same x: one FragPrep primes them together.
+        var prep: FragPrep = .{};
+        defer prep.deinit();
+        gate = try self.qmatmul(&prep, x, mw.shared_gate_w, mw.shared_gate_s, mw.shared_gate_b);
+        errdefer _ = mlx.mlx_array_free(gate);
+        up = try self.qmatmul(&prep, x, mw.shared_up_w, mw.shared_up_s, mw.shared_up_b);
     } else {
         gate = (try self.moeSharedProject(proj, x, mw.shared_gate_w, mw.shared_gate_s, mw.shared_gate_b, widths)) orelse return null;
         errdefer _ = mlx.mlx_array_free(gate);
@@ -119,7 +127,7 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_arr
 
 pub fn moeSharedProject(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int) !?mlx.mlx_array {
     return switch (proj) {
-        .qmatmul => try self.qmatmul(x, w, sc, bi),
+        .qmatmul => try self.qmatmul(null, x, w, sc, bi),
         .mtp_rows => try self.mtpProjectionRows(x, w, sc, bi, false),
         // Joined verify rows read affine rows an outside plugin's weight has not: the caller projects per row.
         .verify_rows => if (self.outsideLinear(w) != null) null else try verifySharedProjection(self.s, x, w, sc, bi, widths),
@@ -152,14 +160,14 @@ pub fn moeAddSharedDown(self: *Trunk, expert_sum: mlx.mlx_array, expert_x: mlx.m
     if (gate_logit_in) |logit| return self.moeSharedGateTail(expert_sum, logit, down);
     const seg_w = mw.shared_expert_gate_w.?;
     const seg_qp = self.quantParamsHinted(seg_w, mw.shared_expert_gate_s.?, lastDim(expert_x));
-    const gate_logit = try qmatmulBits(expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp.bits, seg_qp.group_size, seg_qp.mode, self.s);
+    const gate_logit = try qmatmulBits(null, expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp.bits, seg_qp.group_size, seg_qp.mode, self.s);
     defer _ = mlx.mlx_array_free(gate_logit);
     return self.moeSharedGateTail(expert_sum, gate_logit, down);
 }
 
 pub fn moeAddSharedGateRows(self: *Trunk, expert_sum: mlx.mlx_array, joined_input: mlx.mlx_array, inputs: []const mlx.mlx_array, down: mlx.mlx_array, widths: []const c_int, mw: *const MoeMlpWeights) !?mlx.mlx_array {
     if (!sharedGateRowsEligible(widths) or inputs.len != widths.len) return null;
-    const gate_logit = try self.qmatmul(joined_input, mw.shared_expert_gate_w.?, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?);
+    const gate_logit = try self.qmatmul(null, joined_input, mw.shared_expert_gate_w.?, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?);
     defer _ = mlx.mlx_array_free(gate_logit);
     const result = try self.moeSharedGateTail(expert_sum, gate_logit, down);
     verify_projection.mtp_verify_shared_gate_rows_calls +%= 1;

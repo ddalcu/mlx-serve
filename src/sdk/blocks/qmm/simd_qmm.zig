@@ -43,6 +43,33 @@ pub const PREP = kernelSource("kernels/qmm/simd_qmm_prep.metal");
 /// `frag` is `mma` over inputs `prep` wrote once; only 2..FRAGMENT_ROWS rows take it.
 pub const Kind = enum { scalar, rows, mma, frag, prep };
 pub const FRAGMENT_ROWS = 8;
+
+/// A projection family's shared `frag` prep, owned by the call site: every
+/// `qmm` call on ONE activation primes it once and the rest reuse the
+/// XF/XS fragments it holds. Pass it down the family — never share it across
+/// activations (a primed token replays fragments of the x that wrote them).
+/// `deinit` frees the retained fragments; the token may outlive its family.
+pub const FragPrep = struct {
+    xf: mlx.mlx_array = .{ .ctx = null },
+    xs: mlx.mlx_array = .{ .ctx = null },
+    rows: c_int = 0,
+    k: c_int = 0,
+    bits: c_int = 0,
+    primed: bool = false,
+
+    pub fn deinit(self: *FragPrep) void {
+        if (self.xf.ctx != null) _ = mlx.mlx_array_free(self.xf);
+        if (self.xs.ctx != null) _ = mlx.mlx_array_free(self.xs);
+        self.* = .{};
+    }
+
+    /// Whether a `.frag` launch of (rows, k, bits) may reuse this token's
+    /// fragments. A primed token serves only the exact geometry it saw first;
+    /// a mismatched family member runs its own prep instead.
+    fn serves(self: *const FragPrep, rows: c_int, k: c_int, bits: c_int) bool {
+        return self.primed and self.rows == rows and self.k == k and self.bits == bits;
+    }
+};
 /// Widest window `rows` serves: past it `mma` is cheaper. At 6 and 8 bits
 /// `mma` is cheaper from two rows.
 pub const SCALAR_ROWS_MAX = 3;
@@ -178,7 +205,7 @@ pub fn fits(w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, g
     return ws.len == 2 and @rem(ws[1] * 32, 64 * @as(c_int, @intCast(bits))) == 0 and @rem(ws[0], 8) == 0;
 }
 
-fn launch(kind: Kind, x2: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, rows: c_int, n: c_int, k: c_int, bits: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+fn launch(kind: Kind, x2: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, rows: c_int, n: c_int, k: c_int, bits: c_int, s: mlx.mlx_stream, shared: ?*FragPrep) !mlx.mlx_array {
     if (one_arr.ctx == null) {
         const one: f32 = 1.0;
         one_arr = mlx.mlx_array_new_data(&one, &[_]c_int{1}, 1, .float32);
@@ -189,16 +216,37 @@ fn launch(kind: Kind, x2: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi
         _ = mlx.mlx_array_free(f);
     };
     if (kind == .frag) {
-        const pp = try planFor(.prep, rows, 0, k, bits);
-        const pin = [_]mlx.mlx_array{ x2, one_arr };
-        const pin_vec = mlx.mlx_vector_array_new_data(&pin, pin.len);
-        defer _ = mlx.mlx_vector_array_free(pin_vec);
-        var pouts = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(pouts);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&pouts, pp.kernel, pin_vec, pp.config, s));
-        for (&frags, 0..) |*f, i| {
-            f.* = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_vector_array_get(f, pouts, i));
+        if (shared) |sp| {
+            if (sp.serves(rows, k, bits)) {
+                const kept = [2]mlx.mlx_array{ sp.xf, sp.xs };
+                for (&frags, kept) |*f, frag| {
+                    f.* = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_array_set(f, frag));
+                }
+            }
+        }
+        if (frags[0].ctx == null) {
+            const pp = try planFor(.prep, rows, 0, k, bits);
+            const pin = [_]mlx.mlx_array{ x2, one_arr };
+            const pin_vec = mlx.mlx_vector_array_new_data(&pin, pin.len);
+            defer _ = mlx.mlx_vector_array_free(pin_vec);
+            var pouts = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(pouts);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&pouts, pp.kernel, pin_vec, pp.config, s));
+            for (&frags, 0..) |*f, i| {
+                f.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_vector_array_get(f, pouts, i));
+            }
+            if (shared) |sp| {
+                if (!sp.primed) {
+                    try mlx.check(mlx.mlx_array_set(&sp.xf, frags[0]));
+                    try mlx.check(mlx.mlx_array_set(&sp.xs, frags[1]));
+                    sp.rows = rows;
+                    sp.k = k;
+                    sp.bits = bits;
+                    sp.primed = true;
+                }
+            }
         }
     }
     while (true) {
@@ -237,11 +285,15 @@ fn forgetPlan(pk: PlanKey) void {
 
 /// `x [..., K] @ w.T` for 1..MAX_ROWS rows, or null outside the kernels.
 /// A row's bits do not depend on how many rows ride with it.
-pub fn qmm(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return qmmKind(null, x, w, sc, bi, bits, group_size, s);
+/// `shared` is a projection family's optional `FragPrep` token: when the
+/// caller issues several `qmm`s on one activation, the first `.frag` member
+/// preps x into the token and the rest reuse — one prep dispatch per family
+/// instead of one per call. Pass null for a one-off call.
+pub fn qmm(shared: ?*FragPrep, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return qmmKind(null, shared, x, w, sc, bi, bits, group_size, s);
 }
 
-pub fn qmmKind(force: ?Kind, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) anyerror!?mlx.mlx_array {
+pub fn qmmKind(force: ?Kind, shared: ?*FragPrep, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) anyerror!?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !fits(w, sc, bi, bits, group_size) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const xs = mlx.getShape(x);
     if (xs.len == 0 or xs.len > 8) return null;
@@ -271,7 +323,7 @@ pub fn qmmKind(force: ?Kind, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_arr
     var x2 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x2);
     try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ rows, k }, 2, s));
-    const y = try launch(kind, x2, w, sc, bi, rows, n, k, b, s);
+    const y = try launch(kind, x2, w, sc, bi, rows, n, k, b, s, shared);
     defer _ = mlx.mlx_array_free(y);
     var out_shape: [8]c_int = undefined;
     @memcpy(out_shape[0..xs.len], xs);
@@ -298,7 +350,7 @@ fn prepare(w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, s:
     var x = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_astype(&x, xf, .bfloat16, s));
-    const full = (try qmmKind(.mma, x, w, sc, bi, bits, 64, s)).?;
+    const full = (try qmmKind(.mma, null, x, w, sc, bi, bits, 64, s)).?;
     defer _ = mlx.mlx_array_free(full);
     var same_all = true;
     var r: c_int = 0;
@@ -306,7 +358,7 @@ fn prepare(w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, s:
         var xr = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(xr);
         try mlx.check(mlx.mlx_slice(&xr, x, &[_]c_int{ r, 0 }, 2, &[_]c_int{ r + 1, k }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        const one = (try qmmKind(.scalar, xr, w, sc, bi, bits, 64, s)).?;
+        const one = (try qmmKind(.scalar, null, xr, w, sc, bi, bits, 64, s)).?;
         defer _ = mlx.mlx_array_free(one);
         var fr = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(fr);
@@ -372,14 +424,14 @@ test "simd_qmm: mma over half the simdgroups per threadgroup gives the same bits
     try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
     const x = try randBf16(&.{ 12, 256 }, 1.0, 12, s);
     defer _ = mlx.mlx_array_free(x);
-    const full = (try qmmKind(.mma, x, w, sc, bi, 4, 64, s)).?;
+    const full = (try qmmKind(.mma, null, x, w, sc, bi, 4, 64, s)).?;
     defer _ = mlx.mlx_array_free(full);
     try mlx.check(mlx.mlx_array_eval(full));
     const rt = rowTiles(12);
     try mma_sg.put(std.heap.c_allocator, .{ 136, 256, 4, rt }, @divTrunc(splits(136), 2));
     defer _ = mma_sg.remove(.{ 136, 256, 4, rt });
     forgetPlan(.{ .kind = .mma, .rows = 12, .n = 136, .k = 256, .bits = 4 });
-    const half = (try qmmKind(.mma, x, w, sc, bi, 4, 64, s)).?;
+    const half = (try qmmKind(.mma, null, x, w, sc, bi, 4, 64, s)).?;
     defer _ = mlx.mlx_array_free(half);
     try expectSame(half, full, s);
     forgetPlan(.{ .kind = .mma, .rows = 12, .n = 136, .k = 256, .bits = 4 });
@@ -405,7 +457,7 @@ test "simd_qmm: a shape whose probe fails on this GPU declines by name and leave
     defer _ = mlx.mlx_array_free(x);
     // The 4th checked op after this line sits inside the probe.
     mlx.armLatchingFaultForTest(4);
-    const got = try qmm(x, w, sc, bi, 4, 64, s);
+    const got = try qmm(null, x, w, sc, bi, 4, 64, s);
     const fired = mlx.latchingFaultFiredForTest();
     mlx.armLatchingFaultForTest(0);
     try testing.expect(fired);
@@ -414,7 +466,7 @@ test "simd_qmm: a shape whose probe fails on this GPU declines by name and leave
     try testing.expect(declined.get(.{ 72, 128, 4 }) != null);
     // Declined shapes never re-probe.
     const ops = mlx.op_count.load(.monotonic);
-    try testing.expect((try qmm(x, w, sc, bi, 4, 64, s)) == null);
+    try testing.expect((try qmm(null, x, w, sc, bi, 4, 64, s)) == null);
     try testing.expectEqual(ops, mlx.op_count.load(.monotonic));
 }
 
@@ -445,7 +497,7 @@ test "simd_qmm: every row of an R-row call equals its one-row call bit for bit, 
         try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
         const x = try randBf16(&.{ MAX_ROWS, sh.k }, 1.0, 7 + si, s);
         defer _ = mlx.mlx_array_free(x);
-        const all = (try qmm(x, w, sc, bi, bits, 64, s)) orelse {
+        const all = (try qmm(null, x, w, sc, bi, bits, 64, s)) orelse {
             std.debug.print("[simd_qmm] n={d} k={d} bits={d} declined: {s}\n", .{ sh.n, sh.k, bits, declined.get(.{ sh.n, sh.k, @intCast(bits) }) orelse "not a fit" });
             return error.SkipZigTest;
         };
@@ -454,7 +506,7 @@ test "simd_qmm: every row of an R-row call equals its one-row call bit for bit, 
         while (r < MAX_ROWS) : (r += 1) {
             const xr = try rowsOf(x, r, r + 1, s);
             defer _ = mlx.mlx_array_free(xr);
-            const one = (try qmm(xr, w, sc, bi, bits, 64, s)).?;
+            const one = (try qmm(null, xr, w, sc, bi, bits, 64, s)).?;
             defer _ = mlx.mlx_array_free(one);
             const want = try rowsOf(all, r, r + 1, s);
             defer _ = mlx.mlx_array_free(want);
@@ -463,7 +515,7 @@ test "simd_qmm: every row of an R-row call equals its one-row call bit for bit, 
         for ([_][2]c_int{ .{ 2, 5 }, .{ 0, 8 }, .{ 3, 12 }, .{ 6, 8 }, .{ 9, 13 } }) |win| {
             const xw = try rowsOf(x, win[0], win[1], s);
             defer _ = mlx.mlx_array_free(xw);
-            const got = (try qmm(xw, w, sc, bi, bits, 64, s)).?;
+            const got = (try qmm(null, xw, w, sc, bi, bits, 64, s)).?;
             defer _ = mlx.mlx_array_free(got);
             const want = try rowsOf(all, win[0], win[1], s);
             defer _ = mlx.mlx_array_free(want);
@@ -534,11 +586,60 @@ test "simd_qmm: reading pre-scaled input fragments gives the direct mma's bits a
         while (rows <= FRAGMENT_ROWS) : (rows += 1) {
             const x = try randBf16(&.{ rows, sh[1] }, 1.0, 30 + si, s);
             defer _ = mlx.mlx_array_free(x);
-            const direct = (try qmmKind(.mma, x, w, sc, bi, bits, 64, s)).?;
+            const direct = (try qmmKind(.mma, null, x, w, sc, bi, bits, 64, s)).?;
             defer _ = mlx.mlx_array_free(direct);
-            const frag = (try qmmKind(.frag, x, w, sc, bi, bits, 64, s)).?;
+            const frag = (try qmmKind(.frag, null, x, w, sc, bi, bits, 64, s)).?;
             defer _ = mlx.mlx_array_free(frag);
             try expectSame(frag, direct, s);
         }
     };
+}
+
+test "simd_qmm: a projection family's shared prep keeps every member's bits and preps once" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    errdefer {
+        var buf: [512]u8 = undefined;
+        if (mlx.takeError(&buf)) |msg| std.debug.print("[simd_qmm] mlx: {s}\n", .{msg});
+    }
+    var sp: FragPrep = .{};
+    defer sp.deinit();
+    for ([_]u32{ 4, 8 }) |bits| {
+        const wf_a = try randBf16(&.{ 2048, 1024 }, 0.02, @as(u64, 200) + bits, s);
+        defer _ = mlx.mlx_array_free(wf_a);
+        const wf_b = try randBf16(&.{ 1024, 1024 }, 0.02, @as(u64, 300) + bits, s);
+        defer _ = mlx.mlx_array_free(wf_b);
+        var quants: [2]struct { w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array } = undefined;
+        for ([_]mlx.mlx_array{ wf_a, wf_b }, 0..) |wf, i| {
+            var triple = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(triple);
+            try mlx.check(mlx.mlx_quantize(&triple, wf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+            quants[i] = .{ .w = mlx.mlx_array_new(), .sc = mlx.mlx_array_new(), .bi = mlx.mlx_array_new() };
+            try mlx.check(mlx.mlx_vector_array_get(&quants[i].w, triple, 0));
+            try mlx.check(mlx.mlx_vector_array_get(&quants[i].sc, triple, 1));
+            try mlx.check(mlx.mlx_vector_array_get(&quants[i].bi, triple, 2));
+        }
+        defer for (&quants) |*q| {
+            _ = mlx.mlx_array_free(q.w);
+            _ = mlx.mlx_array_free(q.sc);
+            _ = mlx.mlx_array_free(q.bi);
+        };
+        const x = try randBf16(&.{ 4, 1024 }, 1.0, @as(u64, 400) + bits, s);
+        defer _ = mlx.mlx_array_free(x);
+        sp.deinit();
+        try testing.expect(!sp.primed);
+        for (&quants, 0..) |*q, i| {
+            const xf_ctx = sp.xf.ctx;
+            const got = (try qmm(&sp, x, q.w, q.sc, q.bi, bits, 64, s)).?;
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expect(sp.primed);
+            try testing.expect(sp.xf.ctx != null);
+            // A re-prime would install a fresh node over the fragments; calls
+            // after the first must leave the token's handles untouched.
+            if (i > 0) try testing.expectEqual(xf_ctx, sp.xf.ctx);
+            const direct = (try qmmKind(.frag, null, x, q.w, q.sc, q.bi, bits, 64, s)).?;
+            defer _ = mlx.mlx_array_free(direct);
+            try expectSame(got, direct, s);
+        }
+    }
 }

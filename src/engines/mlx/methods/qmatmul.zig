@@ -43,7 +43,7 @@ pub inline fn qmatmul(self: *const Transformer, x: mlx.mlx_array, w: mlx.mlx_arr
         // OPT-IN and LOSSY (activations to int8); declines unless the
         // model or process enables it, and below prompt width.
         if (self.int8_cache) |ic| if (try qmm_int8.qmm(ic, xr, w, sc, bi, qp.bits, qp.group_size, signs != null and reg.bias_is_neg_scale, self.s)) |y| return y;
-        return qmatmulBits(xr, w, sc, bi, qp.bits, qp.group_size, qp.mode, self.s);
+        return qmatmulBits(null, xr, w, sc, bi, qp.bits, qp.group_size, qp.mode, self.s);
     }
     if (self.ternary_2bit) {
         if (try qmv_nax2.qmm(x, w, sc, bi, qp.bits, qp.group_size, self.s)) |y| return y;
@@ -52,7 +52,7 @@ pub inline fn qmatmul(self: *const Transformer, x: mlx.mlx_array, w: mlx.mlx_arr
     if (self.config.rowExactDecode() and qp.mode == .affine) {
         if (try rowExactQmm(std.mem.eql(u8, self.config.model_type, "nemotron_h"), x, w, sc, bi, qp.bits, qp.group_size, self.s)) |y| return y;
     }
-    return qmatmulBits(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, self.s);
+    return qmatmulBits(null, x, w, sc, bi, qp.bits, qp.group_size, qp.mode, self.s);
 }
 
 /// Final logits projection. For dense bf16 the lm_head weight is [vocab, hidden]

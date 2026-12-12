@@ -1026,7 +1026,7 @@ const Sq = struct {
             .frag => .frag,
             .prep => unreachable,
         };
-        const got = (try simd_qmm.qmmKind(kind, x, self.args[self.n_args - 4], self.args[self.n_args - 3], self.args[self.n_args - 2], self.bits, 64, self.rig.stream())) orelse return error.Declined;
+        const got = (try simd_qmm.qmmKind(kind, null, x, self.args[self.n_args - 4], self.args[self.n_args - 3], self.args[self.n_args - 2], self.bits, 64, self.rig.stream())) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(got);
         return self.rig.bytesOf(&.{got});
     }

@@ -99,7 +99,7 @@ test "qmatmul: a ternary 2-bit pack routes through qmv2; without the flag it sta
 
     const kernel = (try qmv2.qmm(x, w, sc, bi, 2, 128, true, false, s)).?;
     defer _ = mlx.mlx_array_free(kernel);
-    const stock = try qmatmulBits(x, w, sc, bi, 2, 128, .affine, s);
+    const stock = try qmatmulBits(null, x, w, sc, bi, 2, 128, .affine, s);
     defer _ = mlx.mlx_array_free(stock);
     {
         // The two paths must be tellable apart, or the routing check below is vacuous.
@@ -155,7 +155,7 @@ test "qmatmulBits dispatches to plain matmul when scales has null ctx (Unsloth D
     // qmatmulBits with null sc/bi must plain-matmul x @ w_t.
     const null_sc = mlx.mlx_array{ .ctx = null };
     const null_bi = mlx.mlx_array{ .ctx = null };
-    const got = try qmatmulBits(x, w_t, null_sc, null_bi, 4, 64, .affine, s);
+    const got = try qmatmulBits(null, x, w_t, null_sc, null_bi, 4, 64, .affine, s);
     defer _ = mlx.mlx_array_free(got);
 
     // Reduce to host floats for comparison.
@@ -209,13 +209,13 @@ test "qmatmulBits keeps row-axis MTP kernels out of plain batched projections" {
         for ([_]c_int{ 2, 4, 5, 9 }) |rows| {
             const x = try attn256RandBf16(prng.random(), &.{ rows, 2560 }, s);
             defer _ = mlx.mlx_array_free(x);
-            const y = try qmatmulBits(x, w, sc, bi, bits, 64, .affine, s);
+            const y = try qmatmulBits(null, x, w, sc, bi, bits, 64, .affine, s);
             defer _ = mlx.mlx_array_free(y);
             try mlx.check(mlx.mlx_array_eval(y));
             if (qmv_rows.msv_qmv_rows_kernel != null) std.debug.print("generic projection invoked MTP row-axis kernel: rows={d} bits={d}\n", .{ rows, bits });
             try testing.expect(qmv_rows.msv_qmv_rows_kernel == null);
             // The dispatch order of qmatmulBits: simd_qmm takes 8+ rows where no verify tile does.
-            const expected = (try simdQmmDecode(x, w, sc, bi, bits, 64, s)) orelse (try verifyQmm(s, x, w, sc, bi, bits, 64)) orelse (try qmv_cuda.qmm(x, w, sc, bi, bits, 64, s)) orelse blk: {
+            const expected = (try simdQmmDecode(null, x, w, sc, bi, bits, 64, s)) orelse (try verifyQmm(s, x, w, sc, bi, bits, 64)) orelse (try qmv_cuda.qmm(x, w, sc, bi, bits, 64, s)) orelse blk: {
                 var stock = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_quantized_matmul(&stock, x, w, sc, bi, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", s));
                 break :blk stock;
@@ -286,7 +286,7 @@ fn expectDqRoute(mode: QuantMode, bits: u32, gs: u32) !void {
 
     // Stock qmm (route forced off).
     prefill_dq_gemm.prefill_dq_gemm_override = false;
-    const stock = try qmatmulBits(x, wq, wsc, wbi, bits, gs, mode, s);
+    const stock = try qmatmulBits(null, x, wq, wsc, wbi, bits, gs, mode, s);
     defer _ = mlx.mlx_array_free(stock);
     const stock_f = try evalToF32(al, stock, on, s);
     defer al.free(stock_f);
@@ -295,7 +295,7 @@ fn expectDqRoute(mode: QuantMode, bits: u32, gs: u32) !void {
     prefill_dq_gemm.prefill_dq_gemm_override = true;
     defer prefill_dq_gemm.prefill_dq_gemm_override = null;
     const before = prefill_dq_gemm.prefill_dq_gemm_engaged;
-    const routed = try qmatmulBits(x, wq, wsc, wbi, bits, gs, mode, s);
+    const routed = try qmatmulBits(null, x, wq, wsc, wbi, bits, gs, mode, s);
     defer _ = mlx.mlx_array_free(routed);
     try testing.expectEqual(before + 1, prefill_dq_gemm.prefill_dq_gemm_engaged);
     const routed_f = try evalToF32(al, routed, on, s);
@@ -324,7 +324,7 @@ fn expectDqRoute(mode: QuantMode, bits: u32, gs: u32) !void {
         try mlx.check(mlx.mlx_astype(&x8, x8_32, .bfloat16, s));
     }
     const small_before = prefill_dq_gemm.prefill_dq_gemm_engaged;
-    const small = try qmatmulBits(x8, wq, wsc, wbi, bits, gs, mode, s);
+    const small = try qmatmulBits(null, x8, wq, wsc, wbi, bits, gs, mode, s);
     defer _ = mlx.mlx_array_free(small);
     try mlx.check(mlx.mlx_array_eval(small));
     try testing.expectEqual(small_before, prefill_dq_gemm.prefill_dq_gemm_engaged);
@@ -401,7 +401,7 @@ test "qmatmulBits nvfp4 matches dequantize+matmul reference" {
         gt[o] = acc;
     }
 
-    const got = try qmatmulBits(x_bf, q_w, q_sc, null_bi, 4, 16, .nvfp4, s);
+    const got = try qmatmulBits(null, x_bf, q_w, q_sc, null_bi, 4, 16, .nvfp4, s);
     defer _ = mlx.mlx_array_free(got);
     var got_host: [OUT]f32 = undefined;
     try testReadF32(got, &got_host, s);
@@ -494,7 +494,7 @@ test "spec-verify width sweep µbench (diag verify-width-ubench)" {
             while (it < WARM + ITERS) : (it += 1) {
                 if (it == WARM) sw.reset();
                 var outs: [BATCH]mlx.mlx_array = undefined;
-                for (&outs, &xs) |*o, xi| o.* = try qmatmulBits(xi, wq, wsc, wbi, 4, 64, .affine, s);
+                for (&outs, &xs) |*o, xi| o.* = try qmatmulBits(null, xi, wq, wsc, wbi, 4, 64, .affine, s);
                 const vec = mlx.mlx_vector_array_new_data(&outs, outs.len);
                 try mlx.check(mlx.mlx_eval(vec));
                 _ = mlx.mlx_vector_array_free(vec);
