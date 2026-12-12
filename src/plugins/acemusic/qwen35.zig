@@ -14,6 +14,8 @@ const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
 const resident = @import("../../sdk/weights/resident.zig");
 const gdn_kernels = @import("../../sdk/blocks/gdn/kernels.zig");
+const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
+const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 
 const Graph = ops.Graph;
 const Array = ops.Array;
@@ -104,14 +106,17 @@ pub const Geometry = struct {
     }
 };
 
-/// A bias-free linear: dense (x @ w^T) or 4/8-bit affine (`quantized_matmul`).
+/// A bias-free linear: dense (x @ w^T), 4/8-bit affine (`quantized_matmul`) or the w8a8 route's int8 copy.
 pub const Lin = struct {
     w: Array,
     scales: Array = .{},
     biases: Array = .{},
     bits: c_int = 0,
+    /// Under `--w8a8` on NAX, the copy that replaces the dense `w` (owned by the `Owner`).
+    w8: ?w8a8.Weight = null,
 
     pub fn apply(l: *const Lin, g: *Graph, x: Array) !Array {
+        if (l.w8) |*q| return g.adopt(try w8a8.forward(x, q, g.s));
         if (l.bits != 0) return g.qmm(x, l.w, l.scales, l.biases, GROUP, l.bits);
         return g.matmul(x, try g.transpose(l.w, &.{ 1, 0 }));
     }
@@ -168,10 +173,13 @@ pub const Owner = struct {
     a: std.mem.Allocator,
     s: mlx.mlx_stream,
     owned: std.ArrayList(Array) = .empty,
+    int8: std.ArrayList(w8a8.Weight) = .empty,
 
     pub fn deinit(o: *Owner) void {
         for (o.owned.items) |x| _ = mlx.mlx_array_free(x);
         o.owned.deinit(o.a);
+        for (o.int8.items) |*q| q.deinit();
+        o.int8.deinit(o.a);
     }
 
     pub fn adopt(o: *Owner, x: Array) !Array {
@@ -228,10 +236,47 @@ pub const Owner = struct {
         return o.adopt(g.escape(r));
     }
 
+    /// Quantized linears that read one input joined along their output rows: one matmul serves them all at a
+    /// one-row input (each row's dot product is the same at any output width). Each part becomes a row view of the
+    /// joined buffers, so no weight is held twice. Null when they are dense or their packing differs.
+    pub fn join(o: *Owner, parts: []const *Lin) !?Lin {
+        if (parts.len < 2 or parts.len > 4 or parts[0].bits == 0) return null;
+        var ptrs: [4][3]*mlx.mlx_array = undefined;
+        var old: [4][3]Array = undefined;
+        for (parts, 0..) |p, i| {
+            if (p.bits != parts[0].bits) return null;
+            ptrs[i] = .{ &p.w, &p.scales, &p.biases };
+            old[i] = .{ p.w, p.scales, p.biases };
+        }
+        const f = (try fused_rows.fuseRowGroup(ptrs[0..parts.len], o.s)) orelse return null;
+        const joined: Lin = .{ .w = try o.adopt(f.w), .scales = try o.adopt(f.s), .biases = try o.adopt(f.b), .bits = parts[0].bits };
+        for (parts, old[0..parts.len]) |p, orig| for ([3]Array{ p.w, p.scales, p.biases }, orig) |view, was| {
+            try mlx.check(mlx.mlx_array_eval(view));
+            for (o.owned.items) |*slot| if (slot.ctx == was.ctx) {
+                _ = mlx.mlx_array_free(was);
+                slot.* = view;
+                break;
+            };
+        };
+        return joined;
+    }
+
     pub fn lin(o: *Owner, w: *resident.Weights, name: []const u8, bits: c_int) !Lin {
         const x = try take(w, name);
         defer _ = mlx.mlx_array_free(x);
         return o.quantizeLin(x, bits);
+    }
+
+    /// The dense linear `name` as its int8 copy where the w8a8 route runs and takes its shape, else bf16.
+    pub fn int8Lin(o: *Owner, w: *resident.Weights, name: []const u8) !Lin {
+        const x = try take(w, name);
+        defer _ = mlx.mlx_array_free(x);
+        const sh = ops.shape(x);
+        if (!mlx.streamIsGpu(o.s) or sh.len != 2 or !w8a8.eligible(@intCast(sh[1]), @intCast(sh[0]))) return o.quantizeLin(x, 0);
+        var q = try w8a8.Weight.fromDense(x, o.s);
+        errdefer q.deinit();
+        try o.int8.append(o.a, q);
+        return .{ .w = .{}, .w8 = q };
     }
 
     /// `bits` 0 keeps bf16; so does a weight whose input width is not a whole number of groups (`nn.quantize`'s own
@@ -301,15 +346,26 @@ pub const Tower = struct {
     ones_dv: Array = .{},
 
     /// Takes `prefix ++ "layers.{i}."` tensors out of `w` (they are removed as they are converted), `norm_name` for the
-    /// final norm. `bits` 0 keeps every linear in bf16; 4 or 8 quantizes them (conv, norms and gates stay bf16/f32).
-    /// `refiner` reads `refiner_{key,value,scale}` on the layers that carry them.
-    pub fn load(a: std.mem.Allocator, w: *resident.Weights, geo: Geometry, comptime prefix: []const u8, norm_name: []const u8, bits: c_int, s: mlx.mlx_stream) !Tower {
+    /// final norm. `bits` 0 keeps every linear in bf16; 4 or 8 quantizes them (conv, norms and gates stay bf16/f32);
+    /// `int8` loads them as the w8a8 route's copies where it runs. `refiner` reads `refiner_{key,value,scale}` on the
+    /// layers that carry them.
+    pub fn load(a: std.mem.Allocator, w: *resident.Weights, geo: Geometry, comptime prefix: []const u8, norm_name: []const u8, bits: c_int, int8: bool, s: mlx.mlx_stream) !Tower {
         var t: Tower = .{ .a = a, .s = s, .geo = geo, .layers = try a.alloc(Layer, geo.layers), .final_norm = .{}, .own = .{ .a = a, .s = s } };
         errdefer t.deinit();
         t.final_norm = try t.own.normWeight(w, norm_name);
         var ones = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{geo.dv}, 1, .float32, s));
         t.ones_dv = try t.own.adopt(ones);
+        const Lins = struct {
+            own: *Owner,
+            w: *resident.Weights,
+            bits: c_int,
+            int8: bool,
+            fn get(m: @This(), name: []const u8) !Lin {
+                return if (m.int8) m.own.int8Lin(m.w, name) else m.own.lin(m.w, name, m.bits);
+            }
+        };
+        const lins: Lins = .{ .own = &t.own, .w = w, .bits = bits, .int8 = int8 };
         var buf: [160]u8 = undefined;
         for (t.layers, 0..) |*l, i| {
             const lp = try std.fmt.bufPrint(&buf, prefix ++ "layers.{d}.", .{i});
@@ -323,23 +379,23 @@ pub const Tower = struct {
                 .attention = geo.isAttention(i),
                 .in_norm = try t.own.normWeight(w, try N.n(&nb, lp, "input_layernorm.weight")),
                 .post_norm = try t.own.normWeight(w, try N.n(&nb, lp, "post_attention_layernorm.weight")),
-                .gate = try t.own.lin(w, try N.n(&nb, lp, "mlp.gate_proj.weight"), bits),
-                .up = try t.own.lin(w, try N.n(&nb, lp, "mlp.up_proj.weight"), bits),
-                .down = try t.own.lin(w, try N.n(&nb, lp, "mlp.down_proj.weight"), bits),
+                .gate = try lins.get(try N.n(&nb, lp, "mlp.gate_proj.weight")),
+                .up = try lins.get(try N.n(&nb, lp, "mlp.up_proj.weight")),
+                .down = try lins.get(try N.n(&nb, lp, "mlp.down_proj.weight")),
             };
             if (l.attention) {
-                l.q = try t.own.lin(w, try N.n(&nb, lp, "self_attn.q_proj.weight"), bits);
-                l.k = try t.own.lin(w, try N.n(&nb, lp, "self_attn.k_proj.weight"), bits);
-                l.v = try t.own.lin(w, try N.n(&nb, lp, "self_attn.v_proj.weight"), bits);
-                l.o = try t.own.lin(w, try N.n(&nb, lp, "self_attn.o_proj.weight"), bits);
+                l.q = try lins.get(try N.n(&nb, lp, "self_attn.q_proj.weight"));
+                l.k = try lins.get(try N.n(&nb, lp, "self_attn.k_proj.weight"));
+                l.v = try lins.get(try N.n(&nb, lp, "self_attn.v_proj.weight"));
+                l.o = try lins.get(try N.n(&nb, lp, "self_attn.o_proj.weight"));
                 l.q_norm = try t.own.normWeight(w, try N.n(&nb, lp, "self_attn.q_norm.weight"));
                 l.k_norm = try t.own.normWeight(w, try N.n(&nb, lp, "self_attn.k_norm.weight"));
             } else {
-                l.qkv = try t.own.lin(w, try N.n(&nb, lp, "linear_attn.in_proj_qkv.weight"), bits);
-                l.z = try t.own.lin(w, try N.n(&nb, lp, "linear_attn.in_proj_z.weight"), bits);
-                l.a = try t.own.lin(w, try N.n(&nb, lp, "linear_attn.in_proj_a.weight"), bits);
-                l.b = try t.own.lin(w, try N.n(&nb, lp, "linear_attn.in_proj_b.weight"), bits);
-                l.out = try t.own.lin(w, try N.n(&nb, lp, "linear_attn.out_proj.weight"), bits);
+                l.qkv = try lins.get(try N.n(&nb, lp, "linear_attn.in_proj_qkv.weight"));
+                l.z = try lins.get(try N.n(&nb, lp, "linear_attn.in_proj_z.weight"));
+                l.a = try lins.get(try N.n(&nb, lp, "linear_attn.in_proj_a.weight"));
+                l.b = try lins.get(try N.n(&nb, lp, "linear_attn.in_proj_b.weight"));
+                l.out = try lins.get(try N.n(&nb, lp, "linear_attn.out_proj.weight"));
                 // PyTorch's depthwise Conv1d [C, 1, K] -> MLX's [C, K, 1].
                 const conv = try take(w, try N.n(&nb, lp, "linear_attn.conv1d.weight"));
                 defer _ = mlx.mlx_array_free(conv);

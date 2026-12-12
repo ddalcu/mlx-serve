@@ -95,43 +95,68 @@ pub fn trackGain(a: std.mem.Allocator, audio: []const f32) !f64 {
     return std.math.pow(f64, 10, (TARGET_LUFS - loudness) / 20);
 }
 
+const LANES = 8;
+const Lanes = @Vector(LANES, f32);
+/// Zeros around a polyphase row: the furthest tap reaches 35 samples either side, and a last vector reads LANES more.
+const PAD = 36;
+
+/// The padded length of one polyphase row over `n` samples.
+fn rowLen(n: usize) usize {
+    return n + 2 * PAD + LANES;
+}
+
 /// `soft_clip` on one channel: `resample_poly(x, 4, 1)`, the exponential knee from -2 dBFS toward -0.01 dBFS, then
-/// `resample_poly(., 1, 4)` and a clip to [-1, 1]. `up` holds 4 x.len floats.
-fn softClip(x: []const f32, up: []f32, out: []f32) void {
+/// `resample_poly(., 1, 4)` and a clip to [-1, 1]. Polyphase over zero-padded rows, each lane one output sample and
+/// its taps summed in the scalar loop's order, so the bits are the scalar form's. `xp` holds `rowLen(n)` floats and
+/// `up` four times that.
+fn softClip(x: []const f32, xp: []f32, up: []f32, out: []f32) void {
     const n = x.len;
-    // Up by 4: up[i] = 4 * sum_t FIR[t] * xu[i + HALF - t], xu nonzero at multiples of 4.
-    for (0..4 * n) |i| {
-        var acc: f32 = 0;
-        // m = i + HALF - t, a multiple of 4 in [0, 4n).
-        const top = i + HALF;
-        var t: usize = top % 4;
-        while (t < TAPS) : (t += 4) {
-            if (t > top) break;
-            const m = top - t;
-            if (m >= 4 * n) continue;
-            acc += (4 * FIR[t]) * x[m / 4];
+    const row = rowLen(n);
+    @memset(xp[0..row], 0);
+    @memcpy(xp[PAD..][0..n], x);
+    @memset(up[0 .. 4 * row], 0);
+    // Up by 4: phase r of up[4k + r] sums 4 FIR[t] x[k + (r + HALF - t) / 4] over t = r + HALF (mod 4).
+    for (0..4) |r| {
+        const phase = up[r * row ..][0..row];
+        var k: usize = 0;
+        while (k < n) : (k += LANES) {
+            var acc: Lanes = @splat(0);
+            var t: usize = (r + HALF) % 4;
+            while (t < TAPS) : (t += 4) {
+                const at: usize = @intCast(@as(isize, @intCast(PAD + k)) + @divExact(@as(isize, @intCast(r + HALF)) - @as(isize, @intCast(t)), 4));
+                acc += @as(Lanes, @splat(4 * FIR[t])) * @as(Lanes, xp[at..][0..LANES].*);
+            }
+            store(phase[PAD + k ..], acc, n - k);
         }
-        up[i] = acc;
     }
     const threshold: f32 = @floatCast(std.math.pow(f64, 10, -0.01 / 20.0));
     const knee: f32 = @floatCast(std.math.pow(f64, 10, -2.0 / 20.0));
     const room = threshold - knee;
-    for (up) |*v| {
+    for (up[0 .. 4 * row]) |*v| {
         const mag = @abs(v.*);
         if (mag > knee) v.* = std.math.sign(v.*) * (threshold - room * @exp(-(mag - knee) / room));
     }
-    // Down by 4: out[i] = sum_t FIR[t] * up[4i + HALF - t].
-    for (0..n) |i| {
-        var acc: f32 = 0;
-        const top = 4 * i + HALF;
+    // Down by 4: out[i] sums FIR[t] up[4i + HALF - t], which is phase (HALF - t) mod 4 at i + (HALF - t - phase) / 4.
+    var i: usize = 0;
+    while (i < n) : (i += LANES) {
+        var acc: Lanes = @splat(0);
         for (0..TAPS) |t| {
-            if (t > top) break;
-            const m = top - t;
-            if (m >= 4 * n) continue;
-            acc += FIR[t] * up[m];
+            const back = @as(isize, HALF) - @as(isize, @intCast(t));
+            const p: usize = @intCast(@mod(back, 4));
+            const at: usize = @intCast(@as(isize, @intCast(p * row + PAD + i)) + @divExact(back - @as(isize, @intCast(p)), 4));
+            acc += @as(Lanes, @splat(FIR[t])) * @as(Lanes, up[at..][0..LANES].*);
         }
-        out[i] = std.math.clamp(acc, -1, 1);
+        const lo: Lanes = @splat(-1);
+        const hi: Lanes = @splat(1);
+        store(out[i..], @min(@max(acc, lo), hi), n - i);
     }
+}
+
+/// The first `left` lanes of `v` (all of them when `left` >= LANES).
+fn store(dst: []f32, v: Lanes, left: usize) void {
+    const arr: [LANES]f32 = v;
+    const m = @min(left, LANES);
+    @memcpy(dst[0..m], arr[0..m]);
 }
 
 /// The listening master as a 24-bit stereo WAV at 48 kHz (owned by `a`). `audio` is interleaved stereo.
@@ -145,7 +170,9 @@ pub fn listeningWav(a: std.mem.Allocator, audio: []const f32) ![]u8 {
     const span = BLOCK + 2 * CONTEXT;
     const seg = try a.alloc(f32, span);
     defer a.free(seg);
-    const up = try a.alloc(f32, 4 * span);
+    const xp = try a.alloc(f32, rowLen(span));
+    defer a.free(xp);
+    const up = try a.alloc(f32, 4 * rowLen(span));
     defer a.free(up);
     const clipped = try a.alloc(f32, span);
     defer a.free(clipped);
@@ -157,7 +184,7 @@ pub fn listeningWav(a: std.mem.Allocator, audio: []const f32) ![]u8 {
         const len = right - left;
         for (0..2) |ch| {
             for (0..len) |i| seg[i] = audio[2 * (left + i) + ch] * gain;
-            softClip(seg[0..len], up[0 .. 4 * len], clipped[0..len]);
+            softClip(seg[0..len], xp, up, clipped[0..len]);
             for (start..end) |f| {
                 const v = @round(@as(f64, clipped[f - left]) * 8388608.0);
                 const q: i32 = @intFromFloat(std.math.clamp(v, -8388608.0, 8388607.0));
@@ -216,12 +243,72 @@ test "acemusic output: silence keeps unit gain, a loud tone is brought to -16 LU
 test "acemusic output: the soft clip passes quiet audio and bounds loud audio" {
     var x: [64]f32 = undefined;
     for (&x, 0..) |*v, i| v.* = 0.1 * @as(f32, @floatCast(@sin(@as(f64, @floatFromInt(i)) * 0.05)));
-    var up: [256]f32 = undefined;
+    var xp: [rowLen(64)]f32 = undefined;
+    var up: [4 * rowLen(64)]f32 = undefined;
     var out: [64]f32 = undefined;
-    softClip(&x, &up, &out);
+    softClip(&x, &xp, &up, &out);
     // Away from the edges the oversampling round trip is transparent below the knee.
     for (16..48) |i| try testing.expectApproxEqAbs(x[i], out[i], 2e-3);
     for (&x) |*v| v.* *= 30;
-    softClip(&x, &up, &out);
+    softClip(&x, &xp, &up, &out);
     for (out) |v| try testing.expect(@abs(v) <= 1);
+}
+
+test "acemusic output: the polyphase soft clip gives the direct scalar form's bits at every length" {
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(7);
+    for ([_]usize{ 1, 7, 8, 9, 70, 300, 1001 }) |n| {
+        const x = try a.alloc(f32, n);
+        defer a.free(x);
+        // Quiet, loud and over full scale, so the knee and the clip both act.
+        for (x, 0..) |*v, i| v.* = (prng.random().float(f32) * 2 - 1) * @as(f32, if (i % 3 == 0) 0.3 else 1.6);
+        const xp = try a.alloc(f32, rowLen(n));
+        defer a.free(xp);
+        const up = try a.alloc(f32, 4 * rowLen(n));
+        defer a.free(up);
+        const got = try a.alloc(f32, n);
+        defer a.free(got);
+        softClip(x, xp, up, got);
+        const want = try a.alloc(f32, n);
+        defer a.free(want);
+        const up_ref = try a.alloc(f32, 4 * n);
+        defer a.free(up_ref);
+        directClip(x, up_ref, want);
+        for (got, want) |g, w| try testing.expectEqual(w, g);
+    }
+}
+
+/// The direct scalar form: each output sample walks its taps with bounds checks.
+fn directClip(x: []const f32, up: []f32, out: []f32) void {
+    const n = x.len;
+    for (0..4 * n) |i| {
+        var acc: f32 = 0;
+        const top = i + HALF;
+        var t: usize = top % 4;
+        while (t < TAPS) : (t += 4) {
+            if (t > top) break;
+            const m = top - t;
+            if (m >= 4 * n) continue;
+            acc += (4 * FIR[t]) * x[m / 4];
+        }
+        up[i] = acc;
+    }
+    const threshold: f32 = @floatCast(std.math.pow(f64, 10, -0.01 / 20.0));
+    const knee: f32 = @floatCast(std.math.pow(f64, 10, -2.0 / 20.0));
+    const room = threshold - knee;
+    for (up) |*v| {
+        const mag = @abs(v.*);
+        if (mag > knee) v.* = std.math.sign(v.*) * (threshold - room * @exp(-(mag - knee) / room));
+    }
+    for (0..n) |i| {
+        var acc: f32 = 0;
+        const top = 4 * i + HALF;
+        for (0..TAPS) |t| {
+            if (t > top) break;
+            const m = top - t;
+            if (m >= 4 * n) continue;
+            acc += FIR[t] * up[m];
+        }
+        out[i] = std.math.clamp(acc, -1, 1);
+    }
 }

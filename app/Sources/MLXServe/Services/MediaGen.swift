@@ -1980,8 +1980,8 @@ struct MusicModelPreset: Identifiable, Hashable {
         name: "ACE-Music V1 Flash",
         repo: "ACE-Music/ACE-Music-V1-Flash",
         family: .acemusic,
-        approxRAMGB: 14,
-        approxDownloadGB: 10.5,
+        approxRAMGB: 15,
+        approxDownloadGB: 13.6,
         fixedSteps: 15,
         supportsLyrics: true,
         description: "ACE Music's song model (acemusic.ai): it plans tempo, key and length from your prompt, then sings or plays songs up to 10 minutes in 48 kHz stereo."

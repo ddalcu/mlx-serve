@@ -11,6 +11,7 @@ const dit_mod = @import("dit.zig");
 const decoder_mod = @import("decoder.zig");
 const stages = @import("stages.zig");
 const output = @import("output.zig");
+const log = @import("../../sdk/util/log.zig");
 
 pub const WEIGHT_BITS = 4;
 pub const LOOP_DEPTH = 2;
@@ -42,6 +43,11 @@ pub const Engine = struct {
         errdefer _ = mlx.mlx_stream_free(s);
         const lm = try lm_mod.Lm.load(io, a, try sub(&buf, dir, "lm"), WEIGHT_BITS, LOOP_DEPTH, s);
         errdefer lm.deinit();
+        // The drafter is optional: a pack without `drafter/` samples one token a step.
+        // The weights land last (a fetch renames them into place), so a half-fetched drafter is not read.
+        if (std.Io.Dir.cwd().access(io, try sub(&buf, dir, "drafter/model.safetensors"), .{})) |_| {
+            try lm.attachDrafter(io, try sub(&buf, dir, "drafter"), WEIGHT_BITS);
+        } else |_| {}
         const dit = try dit_mod.Dit.load(io, a, try sub(&buf, dir, "dit"), WEIGHT_BITS, s);
         errdefer dit.deinit();
         if (dit.codes != lm.music_tokens) return error.MusicVocabularyMismatch;
@@ -67,6 +73,7 @@ pub const Engine = struct {
     const Report = struct {
         p: progress_mod.Progress,
         dit_total: u32,
+        chunks: u32 = 0,
 
         fn lm(ctx: ?*anyopaque, stage: []const u8, done: u32, total: u32) anyerror!void {
             const r: *Report = @ptrCast(@alignCast(ctx.?));
@@ -79,11 +86,20 @@ pub const Engine = struct {
             r.p.emit("diffusion", done, total);
             if (r.p.boundary()) return error.Cancelled;
         }
+
+        fn decode(ctx: ?*anyopaque, done: u32, total: u32) anyerror!void {
+            const r: *Report = @ptrCast(@alignCast(ctx.?));
+            r.chunks = total;
+            r.p.emit("decode", done, total);
+            if (r.p.boundary()) return error.Cancelled;
+        }
     };
 
     /// The song as the reference's listening WAV (24-bit stereo, 48 kHz; owned by `a`).
     pub fn generateWav(e: *Engine, a: std.mem.Allocator, req: MusicRequest, progress: progress_mod.Progress) ![]u8 {
         var report: Report = .{ .p = progress, .dit_total = req.steps };
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const t0 = now(io);
         var song = try stages.compose(e.lm, a, .{
             .caption = req.caption,
             .lyrics = req.lyrics,
@@ -95,13 +111,30 @@ pub const Engine = struct {
             .vocal_language = req.vocal_language,
         }, .{ .ctx = &report, .step = Report.lm });
         defer song.deinit(a);
+        const t_music = now(io);
         const latent = try e.dit.generate(a, song.codes, song.caption, song.lyrics, req.seed, req.steps, .{ .ctx = &report, .step = Report.dit });
         defer a.free(latent);
-        progress.emit("decode", 0, 1);
-        if (progress.boundary()) return error.Cancelled;
-        const pcm = try e.dec.decode(a, latent);
+        const t_dit = now(io);
+        const pcm = try e.dec.decode(a, latent, .{ .ctx = &report, .step = Report.decode });
         defer a.free(pcm);
-        progress.emit("decode", 1, 1);
-        return output.listeningWav(a, pcm);
+        const t_dec = now(io);
+        // The master is CPU-only: off the inference thread, so chat keeps it.
+        const wav = try progress_mod.offload(output.listeningWav, .{ a, pcm });
+        const t_end = now(io);
+        const music_ms = ms(t_music - t0) - ms(song.plan_ns);
+        const music_rate = @as(f64, @floatFromInt(song.codes.len)) * 1000.0 / @max(music_ms, 1e-3);
+        log.info("[acemusic] timing: plan {d} tok {d:.0} ms, music {d} tok {d:.1} tok/s, dit {d} evals {d:.0} ms, decode {d} chunks {d:.0} ms, master {d:.0} ms, total {d:.0} ms\n", .{
+            song.plan_tokens, ms(song.plan_ns), song.codes.len, music_rate, req.steps + 1, ms(t_dit - t_music),
+            report.chunks, ms(t_dec - t_dit), ms(t_end - t_dec), ms(t_end - t0),
+        });
+        return wav;
+    }
+
+    fn now(io: std.Io) u64 {
+        return @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds());
+    }
+
+    fn ms(ns: u64) f64 {
+        return @as(f64, @floatFromInt(ns)) / 1e6;
     }
 };

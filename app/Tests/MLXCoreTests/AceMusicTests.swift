@@ -53,13 +53,39 @@ final class AceMusicTests: XCTestCase {
                      "Auto lets the model plan the length")
     }
 
+    func testThePublishedRepoReadsIncompleteUntilItsDiTWeightsLand() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acemusic-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("dit"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try #"{"model": "ace-music-v1-flash", "components": {}}"#
+            .write(to: dir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(DownloadManager.markerModelType(inDir: dir.path), "acemusic")
+        XCTAssertFalse(DownloadManager.holdsCompleteMediaPack(dir.path))
+        try Data().write(to: dir.appendingPathComponent("dit/weights.safetensors"))
+        XCTAssertTrue(DownloadManager.holdsCompleteMediaPack(dir.path))
+    }
+
     func testTheBundleFetchesOnlyThePartsTheServerLoads() {
         let selection = am.bundle.components[0].selection
-        for skipped in ["lm-int4/model.safetensors", "drafter/model.safetensors", "assets/overview.png"] {
+        for skipped in ["lm-int4/model.safetensors", "assets/overview.png"] {
             XCTAssertTrue(selection.excludeSubstrings.contains { skipped.contains($0) }, skipped)
         }
-        for kept in ["lm/model.safetensors", "dit/weights.safetensors", "decoder/weights.safetensors"] {
+        for kept in ["lm/model.safetensors", "dit/weights.safetensors", "decoder/weights.safetensors",
+                     "drafter/model.safetensors", "drafter/config.json"] {
             XCTAssertFalse(selection.excludeSubstrings.contains { kept.contains($0) }, kept)
         }
+    }
+
+    func testAnOlderPackWithoutTheDrafterWeightsFetchesThemIntoItsOwnDrafterFolder() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acemusic-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("drafter"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("{}".utf8).write(to: dir.appendingPathComponent("drafter/config.json"))
+        XCTAssertTrue(AceMusicDrafter.missing(packDir: dir.path), "a config without weights is still missing")
+        try Data().write(to: dir.appendingPathComponent("drafter/model.safetensors"))
+        XCTAssertFalse(AceMusicDrafter.missing(packDir: dir.path))
+        let gem = AceMusicDrafter.gem(repo: am.repo)
+        XCTAssertEqual(gem.subfolder, "drafter")
+        XCTAssertEqual(gem.repo, am.repo)
     }
 }

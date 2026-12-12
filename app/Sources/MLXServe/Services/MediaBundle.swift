@@ -567,9 +567,10 @@ extension MediaBundle {
     }
 
     /// ACE-Music-V1-Flash, ACE Music's repo as published: `lm/` (bf16, quantized
-    /// at load), `dit/`, `decoder/` and the root config.json the server claims it
-    /// by. The repo's other LM exports, the drafter and the card's pictures stay
-    /// behind. `dit/weights.safetensors` is the server's completion marker.
+    /// at load), `dit/`, `decoder/`, the `drafter/` the LM drafts music with, and
+    /// the root config.json the server claims it by. The repo's other LM exports
+    /// and the card's pictures stay behind. `dit/weights.safetensors` is the
+    /// server's completion marker, so a pack without the drafter still loads.
     static func acemusic(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
         MediaBundle(
             id: "acemusic:\(repo)",
@@ -578,7 +579,7 @@ extension MediaBundle {
                 MediaComponent(
                     repo: repo,
                     selection: FileSelection(recursive: true, excludeSubstrings: [
-                        "lm-fp8/", "lm-int4/", "lm-int8/", "lm-mxfp8/", "drafter/", "assets/",
+                        "lm-fp8/", "lm-int4/", "lm-int8/", "lm-mxfp8/", "assets/",
                     ]),
                     readyMarkers: [
                         "config.json", "lm/model.safetensors", "lm/loop/weights.safetensors",
@@ -843,3 +844,16 @@ extension VideoModelPreset: MediaModelPreset {}
 extension MusicModelPreset: MediaModelPreset {}
 extension SoundModelPreset: MediaModelPreset {}
 extension Model3DModelPreset: MediaModelPreset {}
+
+/// ACE-Music's `drafter/`, part of the bundle since the server learned to draft
+/// with it; older installs fetch it on demand.
+enum AceMusicDrafter {
+    static func gem(repo: String) -> DrafterGem {
+        DrafterGem(kind: .packDrafter, repo: repo, subfolder: "drafter", sizeGB: 3.1)
+    }
+
+    /// The weights are what the server checks for; they land last.
+    static func missing(packDir: String) -> Bool {
+        !FileManager.default.fileExists(atPath: (packDir as NSString).appendingPathComponent("drafter/model.safetensors"))
+    }
+}

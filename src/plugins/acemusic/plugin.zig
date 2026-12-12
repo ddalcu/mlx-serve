@@ -156,32 +156,50 @@ const TINY_TOWER =
 const T = sdk.tensors.Tensors;
 const H = 64;
 
-/// One Qwen3.5 layer at the tiny geometry. `quiet` makes the residual-writing projections (o_proj, out_proj,
-/// down_proj) near zero, so the layer passes its input through.
+/// A Qwen3.5 layer's widths.
+const Dims = struct {
+    h: u64 = H,
+    inter: u64 = 128,
+    heads: u64 = 2,
+    kv: u64 = 1,
+    hd: u64 = 32,
+    k_heads: u64 = 2,
+    v_heads: u64 = 2,
+    dk: u64 = 32,
+    dv: u64 = 32,
+};
+
+/// One Qwen3.5 layer (the tiny geometry unless `d` says otherwise). `quiet` makes the residual-writing projections
+/// (o_proj, out_proj, down_proj) near zero, so the layer passes its input through.
 fn towerLayer(t: *T, comptime p: []const u8, i: usize, attention: bool, norm: f32, quiet: bool) !void {
+    return layerAt(t, p, i, attention, norm, quiet, .{});
+}
+
+fn layerAt(t: *T, comptime p: []const u8, i: usize, attention: bool, norm: f32, quiet: bool, d: Dims) !void {
     const out_scale: f32 = if (quiet) 1e-3 else 0.1;
-    try t.fill(p ++ "{d}.input_layernorm.weight", .{i}, &.{H}, .BF16, norm);
-    try t.fill(p ++ "{d}.post_attention_layernorm.weight", .{i}, &.{H}, .BF16, norm);
-    try t.rand(p ++ "{d}.mlp.gate_proj.weight", .{i}, &.{ 128, H }, .BF16, 0.1);
-    try t.rand(p ++ "{d}.mlp.up_proj.weight", .{i}, &.{ 128, H }, .BF16, 0.1);
-    try t.rand(p ++ "{d}.mlp.down_proj.weight", .{i}, &.{ H, 128 }, .BF16, out_scale);
+    try t.fill(p ++ "{d}.input_layernorm.weight", .{i}, &.{d.h}, .BF16, norm);
+    try t.fill(p ++ "{d}.post_attention_layernorm.weight", .{i}, &.{d.h}, .BF16, norm);
+    try t.rand(p ++ "{d}.mlp.gate_proj.weight", .{i}, &.{ d.inter, d.h }, .BF16, 0.1);
+    try t.rand(p ++ "{d}.mlp.up_proj.weight", .{i}, &.{ d.inter, d.h }, .BF16, 0.1);
+    try t.rand(p ++ "{d}.mlp.down_proj.weight", .{i}, &.{ d.h, d.inter }, .BF16, out_scale);
     if (attention) {
-        try t.rand(p ++ "{d}.self_attn.q_proj.weight", .{i}, &.{ 2 * 2 * 32, H }, .BF16, 0.1);
-        try t.rand(p ++ "{d}.self_attn.k_proj.weight", .{i}, &.{ 32, H }, .BF16, 0.1);
-        try t.rand(p ++ "{d}.self_attn.v_proj.weight", .{i}, &.{ 32, H }, .BF16, 0.1);
-        try t.rand(p ++ "{d}.self_attn.o_proj.weight", .{i}, &.{ H, 2 * 32 }, .BF16, out_scale);
-        try t.fill(p ++ "{d}.self_attn.q_norm.weight", .{i}, &.{32}, .BF16, norm);
-        try t.fill(p ++ "{d}.self_attn.k_norm.weight", .{i}, &.{32}, .BF16, norm);
+        try t.rand(p ++ "{d}.self_attn.q_proj.weight", .{i}, &.{ 2 * d.heads * d.hd, d.h }, .BF16, 0.1);
+        try t.rand(p ++ "{d}.self_attn.k_proj.weight", .{i}, &.{ d.kv * d.hd, d.h }, .BF16, 0.1);
+        try t.rand(p ++ "{d}.self_attn.v_proj.weight", .{i}, &.{ d.kv * d.hd, d.h }, .BF16, 0.1);
+        try t.rand(p ++ "{d}.self_attn.o_proj.weight", .{i}, &.{ d.h, d.heads * d.hd }, .BF16, out_scale);
+        try t.fill(p ++ "{d}.self_attn.q_norm.weight", .{i}, &.{d.hd}, .BF16, norm);
+        try t.fill(p ++ "{d}.self_attn.k_norm.weight", .{i}, &.{d.hd}, .BF16, norm);
     } else {
-        try t.rand(p ++ "{d}.linear_attn.in_proj_qkv.weight", .{i}, &.{ 192, H }, .BF16, 0.1);
-        try t.rand(p ++ "{d}.linear_attn.in_proj_z.weight", .{i}, &.{ 64, H }, .BF16, 0.1);
-        try t.rand(p ++ "{d}.linear_attn.in_proj_a.weight", .{i}, &.{ 2, H }, .BF16, 0.1);
-        try t.rand(p ++ "{d}.linear_attn.in_proj_b.weight", .{i}, &.{ 2, H }, .BF16, 0.1);
-        try t.rand(p ++ "{d}.linear_attn.out_proj.weight", .{i}, &.{ H, 64 }, .BF16, out_scale);
-        try t.rand(p ++ "{d}.linear_attn.conv1d.weight", .{i}, &.{ 192, 1, 4 }, .BF16, 0.3);
-        try t.rand(p ++ "{d}.linear_attn.A_log", .{i}, &.{2}, .BF16, 0.5);
-        try t.rand(p ++ "{d}.linear_attn.dt_bias", .{i}, &.{2}, .BF16, 0.5);
-        try t.fill(p ++ "{d}.linear_attn.norm.weight", .{i}, &.{32}, .BF16, 1);
+        const conv = 2 * d.k_heads * d.dk + d.v_heads * d.dv;
+        try t.rand(p ++ "{d}.linear_attn.in_proj_qkv.weight", .{i}, &.{ conv, d.h }, .BF16, 0.1);
+        try t.rand(p ++ "{d}.linear_attn.in_proj_z.weight", .{i}, &.{ d.v_heads * d.dv, d.h }, .BF16, 0.1);
+        try t.rand(p ++ "{d}.linear_attn.in_proj_a.weight", .{i}, &.{ d.v_heads, d.h }, .BF16, 0.1);
+        try t.rand(p ++ "{d}.linear_attn.in_proj_b.weight", .{i}, &.{ d.v_heads, d.h }, .BF16, 0.1);
+        try t.rand(p ++ "{d}.linear_attn.out_proj.weight", .{i}, &.{ d.h, d.v_heads * d.dv }, .BF16, out_scale);
+        try t.rand(p ++ "{d}.linear_attn.conv1d.weight", .{i}, &.{ conv, 1, 4 }, .BF16, 0.3);
+        try t.rand(p ++ "{d}.linear_attn.A_log", .{i}, &.{d.v_heads}, .BF16, 0.5);
+        try t.rand(p ++ "{d}.linear_attn.dt_bias", .{i}, &.{d.v_heads}, .BF16, 0.5);
+        try t.fill(p ++ "{d}.linear_attn.norm.weight", .{i}, &.{d.dv}, .BF16, 1);
     }
 }
 
@@ -309,6 +327,83 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
         }),
         .body = "{\"prompt\":\"lofi piano\",\"instrumental\":true,\"duration_seconds\":5,\"steps\":2,\"seed\":3}",
     };
+}
+
+/// For tests: the tiny pack written into `tmp`; its absolute root (owned by `a`).
+pub fn stageTinyPack(a: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]const u8 {
+    const fx = try conformanceFixture(a);
+    for (fx.files) |f| {
+        if (std.fs.path.dirname(f.name)) |d| try tmp.dir.createDirPath(std.testing.io, d);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = f.name, .data = f.bytes });
+    }
+    const buf = try a.alloc(u8, std.fs.max_path_bytes);
+    return buf[0..try tmp.dir.realPath(std.testing.io, buf)];
+}
+
+/// For tests: the tiny pack with its LM at the fused GDN kernels' geometry (256 wide; GDN 8 heads of 128, the
+/// published head width; the core, layer 1, is attention) and live (not pass-through) layers; its root.
+pub fn stageKernelLmPack(a: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]const u8 {
+    const root = try stageTinyPack(a, tmp);
+    const d: Dims = .{ .h = 256, .inter = 512, .hd = 128, .k_heads = 8, .v_heads = 8, .dk = 128, .dv = 128 };
+    var lm = T.init(a, 61);
+    for (0..3) |i| try layerAt(&lm, "model.language_model.layers.", i, i == 1, 0, false, d);
+    try lm.fill("model.language_model.norm.weight", .{}, &.{d.h}, .BF16, 0);
+    try lm.rand("model.language_model.embed_tokens.weight", .{}, &.{ 277, d.h }, .BF16, 0.5);
+    var loop = T.init(a, 62);
+    try loop.rand("projection.weight", .{}, &.{ d.h, d.h }, .BF16, 0.05);
+    try loop.fill("dt_bias", .{}, &.{d.h}, .BF16, 0.5413);
+    try loop.fill("log_a", .{}, &.{d.h}, .BF16, -1);
+    const cfg = "{\"text_config\": {" ++
+        \\"hidden_size": 256, "intermediate_size": 512, "num_hidden_layers": 3, "full_attention_interval": 2,
+        \\"num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "linear_num_value_heads": 8,
+        \\"linear_num_key_heads": 8, "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
+        \\"rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25},
+        \\"vocab_size": 277, "eos_token_id": 256, "tie_word_embeddings": true
+    ++ "}}";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "lm/config.json", cfg },
+        .{ "lm/model.safetensors", try lm.bytes() },
+        .{ "lm/loop/weights.safetensors", try loop.bytes() },
+    }) |f| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = f[0], .data = f[1] });
+    return root;
+}
+
+/// For tests: a drafter for `stageKernelLmPack`'s LM in `drafter/` under `root` (two layers at width 128, taps over
+/// the LM's four visits).
+pub fn stageDrafter(a: std.mem.Allocator, tmp: *std.testing.TmpDir) !void {
+    const h: u64 = 128;
+    const hd: u64 = 64;
+    var t = T.init(a, 71);
+    inline for (0..2) |i| {
+        const p = std.fmt.comptimePrint("layers.{d}.", .{i});
+        try t.fill(p ++ "input_layernorm.weight", .{}, &.{h}, .BF16, 1);
+        try t.fill(p ++ "post_attention_layernorm.weight", .{}, &.{h}, .BF16, 1);
+        try t.rand(p ++ "self_attn.q_proj.weight", .{}, &.{ 2 * hd, h }, .BF16, 0.1);
+        try t.rand(p ++ "self_attn.k_proj.weight", .{}, &.{ hd, h }, .BF16, 0.1);
+        try t.rand(p ++ "self_attn.v_proj.weight", .{}, &.{ hd, h }, .BF16, 0.1);
+        try t.rand(p ++ "self_attn.o_proj.weight", .{}, &.{ h, 2 * hd }, .BF16, 0.1);
+        try t.fill(p ++ "self_attn.q_norm.weight", .{}, &.{hd}, .BF16, 1);
+        try t.fill(p ++ "self_attn.k_norm.weight", .{}, &.{hd}, .BF16, 1);
+        try t.rand(p ++ "mlp.gate_proj.weight", .{}, &.{ 256, h }, .BF16, 0.1);
+        try t.rand(p ++ "mlp.up_proj.weight", .{}, &.{ 256, h }, .BF16, 0.1);
+        try t.rand(p ++ "mlp.down_proj.weight", .{}, &.{ h, 256 }, .BF16, 0.1);
+    }
+    try t.rand("embed_tokens.weight", .{}, &.{ 277, h }, .BF16, 0.5);
+    try t.rand("fc.weight", .{}, &.{ h, 5 * 256 }, .BF16, 0.05);
+    try t.fill("hidden_norm.weight", .{}, &.{h}, .BF16, 1);
+    try t.fill("norm.weight", .{}, &.{h}, .BF16, 1);
+    try t.rand("lm_head.weight", .{}, &.{ 277, h }, .BF16, 0.5);
+    try t.rand("markov_head.markov_w1.weight", .{}, &.{ 277, 64 }, .BF16, 0.5);
+    try t.rand("markov_head.markov_w2.weight", .{}, &.{ 277, 64 }, .BF16, 0.5);
+    const cfg =
+        \\{"model_type": "qwen3", "hidden_size": 128, "num_hidden_layers": 2, "num_attention_heads": 2,
+        \\"num_key_value_heads": 1, "head_dim": 64, "rms_norm_eps": 1e-06, "block_size": 8, "mask_token_id": 270,
+        \\"markov_rank": 64, "markov_head_type": "vanilla", "hidden_act": "silu", "target_layer_ids": [0, 1, 2, 3, 3],
+        \\"target_layer_ids_by_depth": {"2": [0, 1, 2, 3, 3]}, "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"}}
+    ;
+    try tmp.dir.createDirPath(std.testing.io, "drafter");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "drafter/config.json", .data = cfg });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "drafter/model.safetensors", .data = try t.bytes() });
 }
 
 /// The LM's text config: the tiny tower over 3 layers (the core, layer 1, is attention).

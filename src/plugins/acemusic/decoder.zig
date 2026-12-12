@@ -21,10 +21,13 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
 const resident = @import("../../sdk/weights/resident.zig");
+const kernels = @import("kernels.zig");
+const log = @import("../../sdk/util/log.zig");
 
 const Graph = ops.Graph;
 const Array = ops.Array;
 const Dtype = ops.Dtype;
+const Progress = @import("dit.zig").Dit.Progress;
 
 pub const LATENT = 128;
 pub const FFT_SIZE = 4096;
@@ -64,6 +67,8 @@ pub const Decoder = struct {
     /// Per block (pre_split, then the seven streams): the transposed convolution as per-phase ordinary convolutions.
     up: [1 + STRIDES.len]Upsample = undefined,
     up_len: usize = 0,
+    /// The same blocks on the tensor convolutions (M5 and later, FP16), built in place of `up` and the flipped conv1.
+    tensor: ?*Tensor = null,
 
     /// `dir` is the pack's `decoder/` folder; weights are cast to `dtype` and made resident.
     pub fn load(a: std.mem.Allocator, dir: []const u8, dtype: Dtype, s: mlx.mlx_stream) !Decoder {
@@ -74,6 +79,7 @@ pub const Decoder = struct {
         const cfg = try Config.parse(arena.allocator(), cfg_text);
         var w = try resident.loadWeightsFile(a, dir, "weights.safetensors");
         errdefer w.deinit();
+        const tensor = dtype == .float16 and kernels.tensorAvailable(s);
         var it = w.map.iterator();
         while (it.next()) |e| {
             var c = mlx.mlx_array_new();
@@ -85,7 +91,7 @@ pub const Decoder = struct {
         // The blocks' 3x3 kernels are stored reversed in both spatial axes for `directConv` (the bottleneck's conv1 is
         // a linear layer and stays as it is).
         var flip_it = w.map.iterator();
-        while (flip_it.next()) |e| if (std.mem.endsWith(u8, e.key_ptr.*, ".conv1.weight") and ops.shape(e.value_ptr.*).len == 4) {
+        while (flip_it.next()) |e| if (!tensor and std.mem.endsWith(u8, e.key_ptr.*, ".conv1.weight") and ops.shape(e.value_ptr.*).len == 4) {
             var g = Graph.init(a, s);
             defer g.deinit();
             const flipped = try g.contiguous(try flipSpatial(&g, e.value_ptr.*));
@@ -97,17 +103,30 @@ pub const Decoder = struct {
         errdefer d.freeUpsample();
         for (&d.window, 0..) |*v, i| v.* = 0.5 - 0.5 * @cos(@as(f32, @floatFromInt(i)) * (2 * std.math.pi / @as(f32, FFT_SIZE)));
         try d.checkShapes();
-        d.up[0] = try d.buildUpsample(a, "pre_split_block.transposed_conv.weight", .{}, .{ 1, 1 });
-        d.up_len = 1;
-        inline for (STRIDES, 0..) |st, i| {
-            d.up[1 + i] = try d.buildUpsample(a, "decoder_stream.{d}.transposed_conv.weight", .{i}, st);
-            d.up_len += 1;
+        errdefer if (d.tensor) |t| t.deinit();
+        if (tensor) {
+            d.tensor = try Tensor.build(a, &d);
+        } else {
+            d.up[0] = try d.buildUpsample(a, "pre_split_block.transposed_conv.weight", .{}, .{ 1, 1 });
+            d.up_len = 1;
+            inline for (STRIDES, 0..) |st, i| {
+                d.up[1 + i] = try d.buildUpsample(a, "decoder_stream.{d}.transposed_conv.weight", .{i}, st);
+                d.up_len += 1;
+            }
+        }
+        if (d.tensor != null) {
+            // Every chunk has one shape: one silent chunk compiles each tensor kernel now, not in the first song.
+            const silent = try a.alloc(f32, d.cfg.chunk_frames * LATENT);
+            defer a.free(silent);
+            @memset(silent, 0);
+            a.free(try d.decode(a, silent, .{}));
         }
         return d;
     }
 
     pub fn deinit(d: *Decoder) void {
         d.freeUpsample();
+        if (d.tensor) |t| t.deinit();
         d.w.deinit();
     }
 
@@ -169,18 +188,7 @@ pub const Decoder = struct {
 
     /// Snake: per channel on a 3-D input, per frequency bin (axis -2) on a 4-D one; computed in f32, rounded once.
     fn snake(d: *const Decoder, parent: *Graph, x: Array, comptime name: []const u8, args: anytype) !Array {
-        var g = parent.scope();
-        defer g.deinit();
-        var alpha = try g.astype(try d.get(name ++ ".alpha", args), .float32);
-        var inv_beta = try g.astype(try d.get(name ++ ".inverse_beta", args), .float32);
-        if (ops.shape(x).len == 4) {
-            const bins = ops.shape(alpha)[0];
-            alpha = try g.reshape(alpha, &.{ bins, 1 });
-            inv_beta = try g.reshape(inv_beta, &.{ bins, 1 });
-        }
-        const xf = try g.astype(x, .float32);
-        const wave = try g.sin(try g.mul(xf, alpha));
-        return parent.keep(try g.astype(try g.add(xf, try g.mul(try g.mul(inv_beta, wave), wave)), ops.dtype(x)));
+        return snakeAt(parent, x, .{ try d.get(name ++ ".alpha", args), try d.get(name ++ ".inverse_beta", args) });
     }
 
     fn linearW(d: *const Decoder, g: *Graph, x: Array, comptime name: []const u8) !Array {
@@ -240,6 +248,7 @@ pub const Decoder = struct {
         );
         // The channels are (8 * width) groups of 8 frequency bins.
         x = try g.transpose(try g.reshape(x, &.{ n, frames, 8 * width, 8 }), &.{ 0, 1, 3, 2 });
+        if (d.tensor) |t| return parent.keep(try g.astype(try t.spectrum(&g, x), .float32));
         x = try d.block(&g, x, "pre_split_block", .{}, .{ 1, 1 }, 0);
         try ops.eval(x);
         // The two halves of the channels are the left and right streams.
@@ -272,11 +281,11 @@ pub const Decoder = struct {
         // The model does not predict the Nyquist bin: it is zero.
         const bins = try g.padAxis(try g.add(re, try g.mul(im, unit)), 2, 0, 1);
         const sig = try g.contiguous(try g.call(mlx.mlx_fft_irfft, .{ bins, FFT_SIZE, -1, mlx.MLX_FFT_NORM_BACKWARD }));
-        try ops.eval(sig);
-        const data = (mlx.mlx_array_data_float32(sig) orelse return error.NoData)[0 .. rows * spec_frames * FFT_SIZE];
         const samples = frames * SAMPLES_PER_LATENT;
         const out = try a.alloc(f32, rows * samples);
         errdefer a.free(out);
+        try ops.eval(sig);
+        const data = (mlx.mlx_array_data_float32(sig) orelse return error.NoData)[0 .. rows * spec_frames * FFT_SIZE];
         // Row r is stream (r / n) of chunk (r % n); the output is chunk-major.
         for (0..rows) |r| {
             const chunk = r % n;
@@ -287,7 +296,8 @@ pub const Decoder = struct {
     }
 
     /// The whole decode: latents [total, 128] (f32, frame-major) -> interleaved stereo f32 [total * 1920 * 2].
-    pub fn decode(d: *const Decoder, a: std.mem.Allocator, latent: []const f32) ![]f32 {
+    /// `progress` is called after each chunk; an error stops the decode.
+    pub fn decode(d: *const Decoder, a: std.mem.Allocator, latent: []const f32, progress: Progress) ![]f32 {
         const total = latent.len / LATENT;
         const chunk: usize = d.cfg.chunk_frames;
         const hop = chunk - d.cfg.chunk_overlap;
@@ -325,8 +335,265 @@ pub const Decoder = struct {
                 out[o * 2 + 1] = audio[n_samples + i];
             }
             position = abs_end;
+            if (progress.step) |f| try f(progress.ctx, @intCast(idx + 1), @intCast(starts.items.len));
         }
         return out;
+    }
+};
+
+/// Snake on its last-but-one axis of a 4-D input (one factor per frequency bin), or per channel on a 3-D one: f32
+/// math rounded once to the input's dtype.
+fn snakeAt(parent: *Graph, x: Array, factors: [2]Array) !Array {
+    var g = parent.scope();
+    defer g.deinit();
+    var alpha = try g.astype(factors[0], .float32);
+    var inv_beta = try g.astype(factors[1], .float32);
+    if (ops.shape(x).len == 4) {
+        const bins = ops.shape(alpha)[0];
+        alpha = try g.reshape(alpha, &.{ bins, 1 });
+        inv_beta = try g.reshape(inv_beta, &.{ bins, 1 });
+    }
+    const xf = try g.astype(x, .float32);
+    const wave = try g.sin(try g.mul(xf, alpha));
+    return parent.keep(try g.astype(try g.add(xf, try g.mul(try g.mul(inv_beta, wave), wave)), ops.dtype(x)));
+}
+
+const Pair = struct { y: Array, z: ?Array = null };
+
+/// One convolution on the tensor kernel: its weight as the implicit GEMM's right matrix [taps * in, out].
+const TConv = struct {
+    w: Array,
+    bias: Array,
+    c: kernels.Wide,
+
+    fn apply(c: *const TConv, t: *const Tensor, g: *Graph, x: Array, e: kernels.Epilogue) !Pair {
+        if (try kernels.wide(x, c.w, c.bias, t.zeros, c.c, e, g.s)) |r| return .{ .y = try g.adopt(r.y), .z = if (r.z) |z| try g.adopt(z) else null };
+        return c.plain(g, x, e);
+    }
+
+    /// The same result from MLX's own operations, for shapes the kernel does not take (the reference's `_plain`).
+    fn plain(c: *const TConv, g: *Graph, x: Array, e: kernels.Epilogue) !Pair {
+        const geo = c.c;
+        const gout = @divExact(geo.out, geo.groups);
+        var parts: [2]Array = undefined;
+        for (0..@intCast(geo.groups)) |i| {
+            const lo: c_int = @intCast(i);
+            const wi = try g.transpose(try g.reshape(try g.sliceAxis(c.w, 1, lo * gout, (lo + 1) * gout), &.{ geo.kh, geo.kw, geo.channels, gout }), &.{ 3, 0, 1, 2 });
+            const xp = try g.padAxis(try g.padAxis(x, 1, geo.low_h, geo.kh - 1 - geo.low_h), 2, geo.low_w[i], geo.kw - 1 - geo.low_w[i]);
+            parts[i] = try directConv(g, xp, try flipSpatial(g, wi), 0);
+        }
+        var y = try g.add(if (geo.groups == 1) parts[0] else try g.concat(parts[0..2], 3), c.bias);
+        const sh = ops.shape(y);
+        var sc_channels = geo.out;
+        if (e.shortcut) |sc| {
+            sc_channels = ops.shape(sc)[3];
+            var copies: [16]Array = undefined;
+            const phases: usize = @intCast(@divExact(geo.out, sc_channels));
+            for (copies[0..phases]) |*cp| cp.* = sc;
+            y = try g.add(y, try g.concat(copies[0..phases], 3));
+        }
+        if (e.snake) |f| y = try snakeAt(g, y, f);
+        const z = if (e.snake_next) |f|
+            try g.reshape(try snakeAt(g, try g.reshape(y, &.{ sh[0], sh[1], -1, sc_channels }), f), sh)
+        else
+            null;
+        return .{ .y = y, .z = z };
+    }
+};
+
+/// Output phases a per-phase convolution writes: [tp][fp] of its [b, t, f, nt, nf, c] result.
+const PhaseMap = struct { tp: [4]u8, nt: usize, fp: [4]u8, nf: usize };
+
+const TBlock = struct {
+    /// The 1x1 shortcut projection, the transposed convolution's bias folded into its own.
+    projection: TConv,
+    /// conv1, stored with its bias and the block's Snake applied.
+    conv1: TConv,
+    /// The transposed convolution: one merged kernel writing every phase interleaved (time stride 1), else one
+    /// convolution per phase group.
+    up: [4]TConv = undefined,
+    phases: [4]PhaseMap = undefined,
+    n_up: usize = 0,
+    merged: bool,
+    stride: [2]c_int,
+    /// This block's Snake (alpha, inverse_beta), borrowed from the weight map.
+    snake: [2]Array,
+};
+
+/// The decoder's blocks and output layer on the tensor kernels (the reference's `_tensor_spectrum`).
+pub const Tensor = struct {
+    a: std.mem.Allocator,
+    blocks: [1 + STRIDES.len]TBlock = undefined,
+    out_w: Array = .{},
+    out_b: Array = .{},
+    /// f16 zeros a tap outside the image reads, at least the widest input plus a tile.
+    zeros: Array = .{},
+    own: std.ArrayList(Array) = .empty,
+
+    fn build(a: std.mem.Allocator, d: *Decoder) !*Tensor {
+        const t = try a.create(Tensor);
+        t.* = .{ .a = a };
+        errdefer t.deinit();
+        var g = Graph.init(a, d.s);
+        defer g.deinit();
+        t.zeros = try t.keep(&g, try g.zeros(&.{4096 + 32}, .float16));
+        t.blocks[0] = try t.block(&g, d, "pre_split_block", .{}, .{ 1, 1 });
+        inline for (STRIDES, 0..) |st, i| t.blocks[1 + i] = try t.block(&g, d, "decoder_stream.{d}", .{i}, st);
+        t.out_w = try d.get("output_conv.weight", .{});
+        t.out_b = try d.get("output_conv.bias", .{});
+        log.info("[acemusic] decoder on the tensor convolutions\n", .{});
+        return t;
+    }
+
+    fn deinit(t: *Tensor) void {
+        for (t.own.items) |x| _ = mlx.mlx_array_free(x);
+        t.own.deinit(t.a);
+        t.a.destroy(t);
+    }
+
+    fn keep(t: *Tensor, g: *Graph, x: Array) !Array {
+        const c = try g.contiguous(x);
+        try ops.eval(c);
+        const out = g.escape(c);
+        errdefer _ = mlx.mlx_array_free(out);
+        try t.own.append(t.a, out);
+        return out;
+    }
+
+    /// `parts` (kernel [gout, kh, kw, in] each, with its low padding) concatenated on the output axis.
+    fn conv(t: *Tensor, g: *Graph, parts: []const Array, lows: []const [2]c_int, bias: ?Array) !TConv {
+        const ks = ops.shape(parts[0]);
+        var cols: [2]Array = undefined;
+        for (parts, 0..) |p, i| {
+            if (lows[i][0] != lows[0][0]) return error.BadDecoderWeights;
+            cols[i] = try g.reshape(try g.transpose(p, &.{ 1, 2, 3, 0 }), &.{ -1, ks[0] });
+        }
+        const out = ks[0] * @as(c_int, @intCast(parts.len));
+        const w = if (parts.len == 1) cols[0] else try g.concat(cols[0..parts.len], 1);
+        const b = bias orelse try g.zeros(&.{out}, .float16);
+        return .{
+            .w = try t.keep(g, try g.astype(w, .float16)),
+            .bias = try t.keep(g, try g.astype(b, .float16)),
+            .c = .{ .out = out, .groups = @intCast(parts.len), .channels = ks[3], .kh = ks[1], .kw = ks[2], .low_h = lows[0][0], .low_w = .{ lows[0][1], lows[parts.len - 1][1] } },
+        };
+    }
+
+    fn block(t: *Tensor, parent: *Graph, d: *Decoder, comptime prefix: []const u8, args: anytype, stride: [2]c_int) !TBlock {
+        var g = parent.scope();
+        defer g.deinit();
+        const pw = try d.get(prefix ++ ".projection.weight", args);
+        const pb = try g.add(try d.get(prefix ++ ".projection.bias", args), try d.get(prefix ++ ".transposed_conv.bias", args));
+        var b: TBlock = .{
+            .projection = try t.conv(&g, &.{try g.expandDims(try g.expandDims(pw, 1), 1)}, &.{.{ 0, 0 }}, pb),
+            .conv1 = try t.conv(&g, &.{try d.get(prefix ++ ".conv1.weight", args)}, &.{.{ 1, 1 }}, try d.get(prefix ++ ".conv1.bias", args)),
+            .merged = stride[0] == 1,
+            .stride = stride,
+            .snake = .{ try d.get(prefix ++ ".act.alpha", args), try d.get(prefix ++ ".act.inverse_beta", args) },
+        };
+        const w = try d.get(prefix ++ ".transposed_conv.weight", args);
+        const k = ops.shape(w);
+        var tg: [4]AxisGroup = undefined;
+        var fg: [4]AxisGroup = undefined;
+        const nt = try axisPhases(@intCast(k[1]), @intCast(stride[0]), &tg);
+        const nf = try axisPhases(@intCast(k[2]), @intCast(stride[1]), &fg);
+        // The kernels (out, kt, kf, in) one group of phases meets, stacked on the output axis in phase order.
+        const Kern = struct {
+            fn of(c: *Graph, src: Array, tgrp: AxisGroup, fgrp: AxisGroup) !Array {
+                var parts: [16]Array = undefined;
+                var np: usize = 0;
+                for (0..tgrp.n) |ti| for (0..fgrp.n) |fi| {
+                    const ti_ids = try c.fromSlice(i32, tgrp.taps[ti][0..tgrp.count], &.{@intCast(tgrp.count)});
+                    const fi_ids = try c.fromSlice(i32, fgrp.taps[fi][0..fgrp.count], &.{@intCast(fgrp.count)});
+                    parts[np] = try c.take(try c.take(src, ti_ids, 1), fi_ids, 2);
+                    np += 1;
+                };
+                return c.concat(parts[0..np], 0);
+            }
+        };
+        if (b.merged) {
+            // One kernel: its channel order must be the interleaved phase order, in groups of equal width.
+            if (nt != 1 or nf > 2) return error.BadDecoderWeights;
+            var parts: [2]Array = undefined;
+            var lows: [2][2]c_int = undefined;
+            var next: u8 = 0;
+            for (fg[0..nf], 0..) |f, j| {
+                if (f.n != fg[0].n) return error.BadDecoderWeights;
+                for (f.phase[0..f.n]) |p| {
+                    if (p != next) return error.BadDecoderWeights;
+                    next += 1;
+                }
+                parts[j] = try Kern.of(&g, w, tg[0], f);
+                lows[j] = .{ tg[0].low, f.low };
+            }
+            b.up[0] = try t.conv(&g, parts[0..nf], lows[0..nf], null);
+            b.n_up = 1;
+        } else {
+            for (tg[0..nt]) |tgrp| for (fg[0..nf]) |fgrp| {
+                b.up[b.n_up] = try t.conv(&g, &.{try Kern.of(&g, w, tgrp, fgrp)}, &.{.{ tgrp.low, fgrp.low }}, null);
+                b.phases[b.n_up] = .{ .tp = tgrp.phase, .nt = tgrp.n, .fp = fgrp.phase, .nf = fgrp.n };
+                b.n_up += 1;
+            };
+        }
+        // The tensor copies replace the originals.
+        var buf: [96]u8 = undefined;
+        inline for (.{ ".projection.weight", ".conv1.weight", ".transposed_conv.weight" }) |leaf| d.w.remove(try std.fmt.bufPrint(&buf, prefix ++ leaf, args));
+        return b;
+    }
+
+    /// One residual block: the output and, from a merged kernel with a next block, its input after that block's
+    /// Snake. `activated`: `x` after this block's Snake, when the previous block computed it.
+    fn run(t: *const Tensor, g: *Graph, x: Array, activated: ?Array, index: usize) !Pair {
+        const b = &t.blocks[index];
+        const sh = ops.shape(x);
+        const shortcut = (try b.projection.apply(t, g, x, .{})).y;
+        const act = activated orelse try snakeAt(g, x, b.snake);
+        const h = (try b.conv1.apply(t, g, act, .{ .snake = b.snake })).y;
+        const c = ops.shape(shortcut)[3];
+        if (b.merged) {
+            const next: ?[2]Array = if (index + 1 < t.blocks.len) t.blocks[index + 1].snake else null;
+            const r = try b.up[0].apply(t, g, h, .{ .shortcut = shortcut, .snake_next = next });
+            const shape = [_]c_int{ sh[0], sh[1], sh[2] * b.stride[1], c };
+            return .{ .y = try g.reshape(r.y, &shape), .z = if (r.z) |z| try g.reshape(z, &shape) else null };
+        }
+        var phases: [4][4]Array = undefined;
+        for (b.up[0..b.n_up], b.phases[0..b.n_up]) |*u, pm| {
+            const nt: c_int = @intCast(pm.nt);
+            const nf: c_int = @intCast(pm.nf);
+            const y = try g.reshape((try u.apply(t, g, h, .{})).y, &.{ sh[0], sh[1], sh[2], nt, nf, c });
+            for (0..pm.nt) |ti| for (0..pm.nf) |fi| {
+                const ti_c: c_int = @intCast(ti);
+                const fi_c: c_int = @intCast(fi);
+                const one = try g.slice(y, &.{ 0, 0, 0, ti_c, fi_c, 0 }, &.{ sh[0], sh[1], sh[2], ti_c + 1, fi_c + 1, c });
+                phases[pm.tp[ti]][pm.fp[fi]] = try g.reshape(one, &.{ sh[0], sh[1], 1, sh[2], 1, c });
+            };
+        }
+        var rows: [4]Array = undefined;
+        for (0..@intCast(b.stride[0])) |tp| rows[tp] = try g.concat(phases[tp][0..@intCast(b.stride[1])], 4);
+        const y = try g.add(try g.concat(rows[0..@intCast(b.stride[0])], 2), try g.reshape(shortcut, &.{ sh[0], sh[1], 1, sh[2], 1, c }));
+        return .{ .y = try g.reshape(y, &.{ sh[0], sh[1] * b.stride[0], sh[2] * b.stride[1], c }) };
+    }
+
+    /// The blocks from the bottleneck's [n, frames, 8, channels] to the f16 spectrum [2n, 4 frames, 2048, 2].
+    fn spectrum(t: *const Tensor, parent: *Graph, x_in: Array) !Array {
+        var g = parent.scope();
+        defer g.deinit();
+        const first = try t.run(&g, x_in, null, 0);
+        try ops.evalMany(&.{ first.y, first.z.? });
+        // The two halves of the channels are the left and right streams; they share every later weight.
+        const half = @divExact(ops.shape(first.y)[3], 2);
+        var x = try g.concat(&.{ try g.sliceAxis(first.y, 3, 0, half), try g.sliceAxis(first.y, 3, half, 2 * half) }, 0);
+        var act: ?Array = try g.concat(&.{ try g.sliceAxis(first.z.?, 3, 0, half), try g.sliceAxis(first.z.?, 3, half, 2 * half) }, 0);
+        for (1..t.blocks.len) |i| {
+            var c = g.scope();
+            defer c.deinit();
+            const r = try t.run(&c, x, act, i);
+            // At each block boundary, so its intermediates are released.
+            if (r.z) |z| try ops.evalMany(&.{ r.y, z }) else try ops.eval(r.y);
+            x = try g.keep(r.y);
+            act = if (r.z) |z| try g.keep(z) else null;
+        }
+        if (try kernels.narrow(x, t.out_w, t.out_b, t.zeros, .{ 3, 3 }, g.s)) |y| return parent.keep(try g.adopt(y));
+        return parent.keep(try g.add(try g.conv2d(x, t.out_w, 1, 3, 1, 1), t.out_b));
     }
 };
 
@@ -431,6 +698,7 @@ pub fn overlapAdd(frames_data: []const f32, frames: usize, window: *const [FFT_S
 
 const testing = std.testing;
 const oracle = @import("oracle.zig");
+const fixture = @import("../../sdk/testing/fixture.zig");
 
 test "acemusic decoder: the config is checked against the geometry the port is written for" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -505,6 +773,61 @@ test "acemusic decoder: the flipped-kernel convolution is the plain one" {
     for (a, b) |p, q| try testing.expectApproxEqAbs(p, q, 1e-5);
 }
 
+test "acemusic decoder: each chunk reports, and a stop from the report ends the decode there" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("plugin.zig").stageTinyPack(arena.allocator(), &tmp);
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var d = try Decoder.load(testing.allocator, try std.fs.path.join(arena.allocator(), &.{ root, "decoder" }), .float32, s);
+    defer d.deinit();
+    // 300 latents at the tiny pack's 128-frame chunks, 32 overlap: starts 0, 96, then 172 end-aligned.
+    const lat = try fixture.randomF32(arena.allocator(), 1, 300 * LATENT, 0.5);
+    const Seen = struct {
+        calls: [4][2]u32 = undefined,
+        n: usize = 0,
+        fn step(ctx: ?*anyopaque, done: u32, total: u32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls[self.n] = .{ done, total };
+            self.n += 1;
+            if (done == 2) return error.Cancelled;
+        }
+    };
+    var seen: Seen = .{};
+    try testing.expectError(error.Cancelled, d.decode(testing.allocator, lat, .{ .ctx = &seen, .step = Seen.step }));
+    try testing.expectEqual(@as(usize, 2), seen.n);
+    try testing.expectEqual([2]u32{ 1, 3 }, seen.calls[0]);
+    try testing.expectEqual([2]u32{ 2, 3 }, seen.calls[1]);
+}
+
+test "acemusic decoder: the tensor blocks decode what the MLX-convolution blocks decode" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("plugin.zig").stageTinyPack(arena.allocator(), &tmp);
+    const dir = try std.fs.path.join(arena.allocator(), &.{ root, "decoder" });
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    // 300 latents: two 128-frame chunks the kernels take (where the widths fit) and an end-aligned third.
+    const lat = try fixture.randomF32(arena.allocator(), 7, 300 * LATENT, 0.5);
+    var pcm: [2][]f32 = undefined;
+    defer for (pcm) |p| testing.allocator.free(p);
+    defer kernels.tensor_override = null;
+    for (&pcm, [_]bool{ false, true }) |*p, on| {
+        kernels.tensor_override = on;
+        var d = try Decoder.load(testing.allocator, dir, .float16, s);
+        defer d.deinit();
+        try testing.expectEqual(on, d.tensor != null);
+        p.* = try d.decode(testing.allocator, lat, .{});
+    }
+    try testing.expect(kernels.wide_engaged);
+    try oracle.expectClose(pcm[1], pcm[0], 0.9999, 0.005, "tensor vs mlx blocks");
+}
+
 // Env-gated oracles: ACEMUSIC_TEST_MODEL + ACEMUSIC_DEC_*, fed by tests/dump_acemusic_fixtures.py.
 
 fn oracleDecoder(dtype: Dtype) !Decoder {
@@ -521,7 +844,7 @@ test "acemusic decoder oracle: one FP32 chunk matches the reference's op order" 
     defer a.free(want);
     var d = try oracleDecoder(.float32);
     defer d.deinit();
-    const got = try d.decode(a, lat);
+    const got = try d.decode(a, lat, .{});
     defer a.free(got);
     try oracle.expectClose(got, want, 0.99999, 0.005, "fp32 chunk");
 }
@@ -534,7 +857,7 @@ test "acemusic decoder oracle: three FP16 chunks, the last end-aligned, match th
     defer a.free(want);
     var d = try oracleDecoder(.float16);
     defer d.deinit();
-    const got = try d.decode(a, lat);
+    const got = try d.decode(a, lat, .{});
     defer a.free(got);
     try oracle.expectClose(got, want, 0.9995, 0.005, "fp16 chunks");
 }

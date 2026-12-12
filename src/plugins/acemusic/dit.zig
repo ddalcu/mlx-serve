@@ -21,6 +21,7 @@ const ops = @import("../../mlx/ops.zig");
 const resident = @import("../../sdk/weights/resident.zig");
 const tok_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const qwen35 = @import("qwen35.zig");
+const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 
 const Graph = ops.Graph;
 const Array = ops.Array;
@@ -113,11 +114,11 @@ pub const Dit = struct {
         d.sampler = sampler;
         d.own = .{ .a = a, .s = s };
         errdefer d.own.deinit();
-        d.prompt = try Tower.load(a, &w, text_geo, "prompt_encoder.transformer.", "prompt_encoder.norm.weight", bits, s);
+        d.prompt = try Tower.load(a, &w, text_geo, "prompt_encoder.transformer.", "prompt_encoder.norm.weight", bits, false, s);
         errdefer d.prompt.deinit();
-        d.lyric = try Tower.load(a, &w, text_geo, "lyrics_encoder.transformer.", "lyrics_encoder.norm.weight", bits, s);
+        d.lyric = try Tower.load(a, &w, text_geo, "lyrics_encoder.transformer.", "lyrics_encoder.norm.weight", bits, false, s);
         errdefer d.lyric.deinit();
-        d.backbone = try Tower.load(a, &w, geo, "model.transformer.", "model.final_norm.weight", 0, s);
+        d.backbone = try Tower.load(a, &w, geo, "model.transformer.", "model.final_norm.weight", 0, true, s);
         errdefer d.backbone.deinit();
         d.embed_prompt = try Embedding.load(&d.own, &w, "prompt_encoder.embed_tokens.weight", bits);
         d.embed_lyric = try Embedding.load(&d.own, &w, "lyrics_encoder.embed_tokens.weight", bits);
@@ -217,6 +218,7 @@ pub const Dit = struct {
         if (codes.len == 0 or steps == 0) return error.InvalidDitWindow;
         for (codes) |c| if (c >= d.codes) return error.InvalidMusicToken;
         if (d.sampler.cfg_scale != 1.0) return error.GuidanceUnsupported;
+        defer w8a8.dropMemo(); // the int8 route's last activation is not weights
         const frames = codes.len;
         const model_frames = frames + frames % 2;
         const mf: c_int = @intCast(model_frames);
@@ -458,4 +460,41 @@ test "acemusic dit oracle: four AB3 steps over seeded codes match the reference 
     const got = try d.generate(a, codes, caption, lyrics, 7, 4, .{});
     defer a.free(got);
     try oracle.expectClose(got, want, 0.999, 0.005, "dit latents");
+}
+
+// The lossy int8 route against the same pack's bf16 forward, and its resident bill. ACEMUSIC_TEST_MODEL.
+test "acemusic dit: the w8a8 route stays within its bar of the bf16 forward and its resident bill" {
+    if (!@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const caption = try oracle.bytes(a, .ACEMUSIC_DIT_CAPTION);
+    defer a.free(caption);
+    const lyrics = try oracle.bytes(a, .ACEMUSIC_DIT_LYRICS);
+    defer a.free(lyrics);
+    const raw_codes = try oracle.raw(i32, a, .ACEMUSIC_DIT_CODES);
+    defer a.free(raw_codes);
+    const codes = try a.alloc(u32, raw_codes.len);
+    defer a.free(codes);
+    for (codes, raw_codes) |*c, r| c.* = @intCast(r);
+    const dir = try oracle.part(a, "dit");
+    defer a.free(dir);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const prev = w8a8.w8a8State().enabled;
+    defer w8a8.w8a8State().enabled = prev;
+    var out: [2][]f32 = undefined;
+    var held: [2]usize = undefined;
+    for ([_]bool{ false, true }, &out, &held) |on, *o, *h| {
+        w8a8.w8a8State().enabled = on;
+        var before: usize = 0;
+        _ = mlx.mlx_get_active_memory(&before);
+        const d = try Dit.load(io, a, dir, 4, mlx.mlx_default_gpu_stream_new());
+        defer d.deinit();
+        var after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&after);
+        h.* = after -| before;
+        o.* = try d.generate(a, codes, caption, lyrics, 7, 4, .{});
+    }
+    defer for (out) |o| a.free(o);
+    try testing.expect(!std.mem.eql(f32, out[0], out[1])); // the route engaged
+    try oracle.expectClose(out[1], out[0], 0.997, 0.02, "dit w8a8");
+    try w8a8.expectBilled(held[0], held[1], try w8a8.billedDelta(io, dir, &.{"weights.safetensors"}));
 }

@@ -6,6 +6,7 @@
 const std = @import("std");
 const abi = @import("../../abi/media.zig");
 const bill = @import("../../sdk/media/bill.zig");
+const pack_bytes = @import("../../sdk/media/pack_bytes.zig");
 const pack_claims = @import("../../sdk/media/pack_claims.zig");
 
 pub const plugin = @import("../../sdk/plugin.zig").Plugin{
@@ -60,21 +61,22 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     out.* = .{ .routes = .{ .music = true } };
 }
 
-/// The parts this engine keeps, not the repo's other LM exports or the draft model: the LM's checkpoint at 4 bits
-/// (quantized at load in groups of 64, 4.5 bits a weight; the bf16 source is freed layer by layer), the DiT as
-/// stored, the decoder's f32 weights at half in FP16.
-pub fn residentBytes(dir: *const abi.PackDir) u64 {
+/// The parts this engine keeps, not the repo's other LM exports: the LM's checkpoint and the drafter's (when the pack
+/// has one) at 4 bits (quantized at load in groups of 64, 4.5 bits a weight; the bf16 source is freed layer by
+/// layer), the DiT as stored (its backbone's linears at their int8 copies under `--w8a8`), the decoder's f32 weights at
+/// half in FP16.
+pub fn residentBytes(dir: *const abi.PackDir, m: *const abi.Machine) u64 {
     const lm = bill.safetensorsIn(dir, "lm");
-    const dit = bill.safetensorsIn(dir, "dit");
+    const stored = bill.safetensorsIn(dir, "dit");
+    const dit = if (m.w8a8) pack_bytes.int8Resident(dir, "dit/weights.safetensors") orelse stored else stored;
     const dec = bill.safetensorsIn(dir, "decoder");
-    if (lm == 0 or dit == 0 or dec == 0) return 0; // unknown dir: never block
-    return lm / 32 * 9 + dit + dec / 2;
+    if (lm == 0 or stored == 0 or dec == 0) return 0; // unknown dir: never block
+    return (lm + bill.safetensorsIn(dir, "drafter")) / 32 * 9 + dit + dec / 2;
 }
 
 /// The weights plus a 30 s song's working set; each request bills its own length (`billRequest`).
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
-    _ = m;
-    const resident = residentBytes(dir);
+    const resident = residentBytes(dir, m);
     if (resident == 0) return 0;
     return resident + workingSet(LOAD_SECONDS);
 }
@@ -82,8 +84,7 @@ pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64
 /// The request's whole peak: the weights plus its song's working set, at the cap when the model picks the length
 /// (or when the body is not one the route takes, which it refuses anyway).
 pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
-    _ = m;
-    const resident = residentBytes(dir);
+    const resident = residentBytes(dir, m);
     if (resident == 0) return 0;
     return resident + workingSet(requestSeconds(body.slice()));
 }
@@ -108,6 +109,29 @@ fn requestSeconds(body: []const u8) u64 {
 
 const testing = std.testing;
 const fixture = @import("../../sdk/testing/fixture.zig");
+const tensors = @import("../../sdk/testing/tensors.zig");
+
+test "acemusic config: under --w8a8 the backbone's linears bill their int8 copies, the text towers stay bf16" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var dit = tensors.Tensors.init(arena.allocator(), 1);
+    try dit.rand("model.transformer.layers.0.mlp.up_proj.weight", .{}, &.{ 64, 256 }, .BF16, 1);
+    try dit.rand("model.transformer.layers.0.linear_attn.conv1d.weight", .{}, &.{ 64, 1, 4 }, .BF16, 1);
+    try dit.rand("prompt_encoder.transformer.layers.0.mlp.up_proj.weight", .{}, &.{ 64, 256 }, .BF16, 1);
+    const dit_bytes = try dit.bytes();
+    const lm: [3200]u8 = @splat('x');
+    const dec: [70]u8 = @splat('z');
+    const mem: fixture.MemDir = .{ .files = &.{
+        .{ .name = "lm/model.safetensors", .bytes = &lm },
+        .{ .name = "dit/weights.safetensors", .bytes = dit_bytes },
+        .{ .name = "decoder/weights.safetensors", .bytes = &dec },
+    } };
+    const dir = mem.packDir();
+    const off = residentBytes(&dir, &.{});
+    try testing.expectEqual(@as(u64, 3200 / 32 * 9 + dit_bytes.len + 35), off);
+    // The one backbone projection (32 KiB of bf16) becomes 64x256 int8 + 4 bytes per row.
+    try testing.expectEqual(off - 64 * 256 * 2 + 64 * 256 + 4 * 64, residentBytes(&dir, &.{ .w8a8 = true }));
+}
 
 test "acemusic config: the published repo is claimed by its marker, another configless pack is not" {
     const ours: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"model\": \"ace-music-v1-flash\", \"components\": {}}" }} };
@@ -118,18 +142,20 @@ test "acemusic config: the published repo is claimed by its marker, another conf
     try testing.expectEqual(abi.Claim.no, claims(.of("acestep"), &ours.packDir()));
 }
 
-test "acemusic config: the load bills the 4-bit LM and a 30 s song; a request bills its own length, the cap without one" {
+test "acemusic config: the load bills the 4-bit LM and drafter and a 30 s song; a request bills its own length, the cap without one" {
     const lm: [3200]u8 = @splat('x');
+    const draft: [640]u8 = @splat('w');
     const dit: [500]u8 = @splat('y');
     const dec: [70]u8 = @splat('z');
     const mem: fixture.MemDir = .{ .files = &.{
         .{ .name = "lm/model.safetensors", .bytes = &lm },
         .{ .name = "dit/weights.safetensors", .bytes = &dit },
         .{ .name = "decoder/weights.safetensors", .bytes = &dec },
+        .{ .name = "drafter/model.safetensors", .bytes = &draft },
     } };
     const dir = mem.packDir();
-    const resident: u64 = 3200 / 32 * 9 + 500 + 35;
-    try testing.expectEqual(resident, residentBytes(&dir));
+    const resident: u64 = (3200 + 640) / 32 * 9 + 500 + 35;
+    try testing.expectEqual(resident, residentBytes(&dir, &.{}));
     try testing.expectEqual(resident + request_base_bytes + 30 * request_bytes_per_second, billLoad(&dir, &.{}));
     try testing.expectEqual(resident + workingSet(46), billRequest(&dir, &.{}, .of("{\"prompt\":\"p\",\"duration_seconds\":45.5}")));
     try testing.expectEqual(resident + workingSet(MAX_SECONDS), billRequest(&dir, &.{}, .of("{\"prompt\":\"p\"}")));
