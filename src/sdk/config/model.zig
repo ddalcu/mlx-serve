@@ -507,7 +507,8 @@ pub const ModelConfig = struct {
     /// `live_before` to post-transformer, never a process-wide read, so a second resident model cannot leak in.
     /// Stamped once at load so the prefill pin is a reload-stable live fact instead of the static bill's worst case
     /// (the #1651 regression). 0 = no reading yet (a test, a headless path, or the pre-weights pin); the sizers then
-    /// fall back to `resident_bill`.
+    /// fall back to `resident_bill`. The window can bill init-live allocations that are not the pack's weights, so
+    /// the sizers clamp it at `resident_bill` — a measured resident only ever widens the pin, never narrows it.
     measured_resident: u64 = 0,
     /// A hash of the model's whole `model-settings.json` entry (`applyModelSettings`): part of its load key.
     settings_key: u64 = 0,
