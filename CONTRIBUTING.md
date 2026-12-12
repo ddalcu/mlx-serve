@@ -2,7 +2,7 @@
 
 Short on purpose. Read it once, remember it.
 
-**Setup:** Apple Silicon Mac. `./scripts/fetch-zig.sh` (Zig 0.17 into `.zig-toolchain/`), `scripts/build-mlx.sh` (pinned mlx submodules). Server only: `zig build -Doptimize=ReleaseFast`. Full app: `bash app/build.sh` (builds both binaries into `app/MLX-Serve.app`), then `open "app/MLX-Serve.app"`. 
+**Setup:** Apple Silicon Mac. `brew bundle install --file=Brewfile` (cmake, webp), `git submodule update --init`, `./scripts/fetch-zig.sh` (Zig 0.17 into `.zig-toolchain/`), `./scripts/fetch-llama.sh` (libllama into `lib/llama/`), `scripts/build-mlx.sh` (pinned mlx submodules). Details: `docs/building.md`. Server only: `zig build -Doptimize=ReleaseFast`. Full app: `bash app/build.sh` (builds both binaries into `app/MLX-Serve.app`), then `open "app/MLX-Serve.app"`. 
 
 ## Before you open anything
 
