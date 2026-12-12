@@ -163,6 +163,17 @@ fn readyCapsJson(allocator: std.mem.Allocator, c: ReadyCaps) !std.ArrayList(u8) 
     return caps;
 }
 
+/// OpenRouter's `supported_parameters` for a chat row, a projection of its `capabilities` (chat, tool_use,
+/// json_schema, reasoning). Fields an engine's `Caps` decides (penalties, logit_bias, logprobs) are left out:
+/// an unloaded row cannot know its engine.
+fn supportedParamsPart(has_chat: bool, has_reasoning: bool) []const u8 {
+    const chat =
+        \\,"supported_parameters":["max_tokens","temperature","top_p","top_k","min_p","stop","seed","tools","tool_choice","response_format","structured_outputs"
+    ;
+    if (!has_chat) return "";
+    return if (has_reasoning) chat ++ ",\"reasoning_effort\"]" else chat ++ "]";
+}
+
 pub fn loadedSupportsVideo(entry: *const LoadedModel) bool {
     return mlx_engine.api().supports_video(entry);
 }
@@ -220,6 +231,7 @@ pub fn renderModelEntry(
             chat_config.chat_template.len,
             entry.engineBacked(),
         );
+        const has_reasoning = has_chat and model_discovery.templateSupportsThinking(chat_config.chat_template);
         const mf = mlx_engine.facts(entry);
         const has_vision = mf.images;
         const has_audio = mf.audio;
@@ -229,7 +241,7 @@ pub fn renderModelEntry(
             .has_audio = has_audio,
             .has_transcription = config.forced_aligner == null and mf.hears,
             .has_alignment = config.forced_aligner != null,
-            .has_reasoning = has_chat and model_discovery.templateSupportsThinking(chat_config.chat_template),
+            .has_reasoning = has_reasoning,
             .has_embedding = config.hasEmbeddingCapability(),
             .has_image_engine = PluginEngine.serves(entry.media_plugin, media_mod.Modality.image),
             .has_audio_engine = PluginEngine.serves(entry.media_plugin, media_mod.Modality.audio),
@@ -243,6 +255,8 @@ pub fn renderModelEntry(
             .has_speech_tools = if (config.speech()) |f| f.tools else false,
         });
         defer caps.deinit(allocator);
+        // Rides the capabilities slot: the row's format call is at std.fmt's 32-argument limit.
+        try caps.appendSlice(allocator, supportedParamsPart(has_chat, has_reasoning));
         // A model that speaks answers in audio too (`modalities` on chat, `/v1/audio/speech` in its voices).
         const speech_part = if (config.speech() != null) blk: {
             const voices = try speech_api.voicesJson(allocator);
@@ -507,8 +521,8 @@ pub fn renderModelEntry(
     const id_json = try jsonEscape(allocator, id_override orelse entry.id);
     defer allocator.free(id_json);
     return std.fmt.allocPrint(allocator,
-        \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
-    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, mods_part, stub_speech, facts, arch_part, engine_part, dims_part, bytes_on_disk_str });
+        \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
+    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, supportedParamsPart(stub_chat, false), mods_part, stub_speech, facts, arch_part, engine_part, dims_part, bytes_on_disk_str });
 }
 
 pub fn handleModels(
@@ -1345,6 +1359,9 @@ test "an unloaded row carries its agent budget, media modality and engines" {
     try testing.expectEqual(@as(i64, 6144), budget.get("compaction_reserve").?.integer);
     try testing.expect(cp.value.object.get("modality") == null);
     try testing.expectEqualStrings("mlx", cp.value.object.get("engines").?.array.items[0].string);
+    var stub_tools = false;
+    for ((cp.value.object.get("supported_parameters") orelse return error.TestMissingSupportedParameters).array.items) |p| stub_tools = stub_tools or std.mem.eql(u8, p.string, "tools");
+    try testing.expect(stub_tools);
 
     try refreshStubs(a, io, reg);
 
@@ -1353,6 +1370,7 @@ test "an unloaded row carries its agent budget, media modality and engines" {
     const ip = try std.json.parseFromSlice(std.json.Value, a, image_json, .{});
     defer ip.deinit();
     try testing.expect(ip.value.object.get("agent_budget") == null);
+    try testing.expect(ip.value.object.get("supported_parameters") == null);
     try testing.expectEqualStrings("image", ip.value.object.get("modality").?.string);
     const engines = ip.value.object.get("engines").?.array.items;
     try testing.expectEqual(@as(usize, 1), engines.len);
@@ -1657,4 +1675,35 @@ test "modelEngineName: native dsv4 reports mlx, embedded engines report themselv
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/x.gguf", ""));
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/dir", "gguf"));
     try testing.expectEqualStrings("mlx", modelEngineName(null, false, "/m/gemma-4-12b", "gemma4"));
+}
+
+test "supported_parameters: a loaded chat row lists tools and, when it thinks, reasoning_effort; an encoder row omits it" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const params = struct {
+        fn of(alloc: std.mem.Allocator, runtime_io: std.Io, entry: *LoadedModel, want: []const []const u8, absent: []const []const u8) !void {
+            const json = try renderModelEntry(alloc, runtime_io, entry, null);
+            defer alloc.free(json);
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+            defer parsed.deinit();
+            const row = parsed.value.object;
+            if (want.len == 0) return testing.expect(row.get("supported_parameters") == null);
+            const got = (row.get("supported_parameters") orelse return error.TestMissingSupportedParameters).array.items;
+            for (want) |w| {
+                for (got) |g| {
+                    if (std.mem.eql(u8, g.string, w)) break;
+                } else return error.TestExpectedParameter;
+            }
+            for (absent) |x| for (got) |g| try testing.expect(!std.mem.eql(u8, g.string, x));
+        }
+    }.of;
+
+    var config = model_mod.ModelConfig{ .model_type = "qwen3_5", .max_position_embeddings = 32768 };
+    var chat_config = chat_mod.ChatConfig{ .chat_template = "{% if enable_thinking %}<think>{% endif %}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0) });
+    try params(a, io, &ready, &.{ "tools", "tool_choice", "response_format", "structured_outputs", "reasoning_effort", "temperature", "max_tokens" }, &.{});
+    chat_config.chat_template = "{{ messages }}";
+    try params(a, io, &ready, &.{ "tools", "tool_choice", "temperature" }, &.{"reasoning_effort"});
+    config.is_encoder_only = true;
+    try params(a, io, &ready, &.{}, &.{});
 }

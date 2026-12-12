@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`/v1/models` chat rows list OpenRouter-style `supported_parameters`** (`tools`, `tool_choice`, `response_format`, sampling fields, `reasoning_effort`), so clients that pick a model by that list find the tool-capable ones.
 - **`--strict-model-ids` answers a model id the server does not serve with a 404** in the calling API's error shape, instead of the default model's reply; an omitted model, `"mlx-serve"` and Model Settings aliases still mean the default, and it is off by default.
 - **ACE-Music-V1-Flash makes songs on `/v1/audio/music-generations` and in the Music pane.** [ACE Music](https://acemusic.ai)'s model plans the tempo, key, meter and length from your prompt (or takes the ones you give), then sings or plays up to 10 minutes of 48 kHz stereo. It loads straight from ACE Music's repo, including its drafter, which writes the song faster; an earlier download fetches the drafter when the Music pane opens.
 - **Qwen3.8-Flash-Next long replies get faster when your Mac can spare the room.** The n-gram table is now gathered on the GPU automatically when RAM comfortably covers its ~30 GB plus a full 256k-token context — about 9–10% more decoded tokens a second from 50k-token contexts; Macs without that room keep the memory-light host read, and `--no-ple-gpu` (an app toggle) keeps it everywhere.
