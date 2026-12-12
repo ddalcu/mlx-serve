@@ -16,10 +16,16 @@ const resident = @import("../../sdk/weights/resident.zig");
 const gdn_kernels = @import("../../sdk/blocks/gdn/kernels.zig");
 const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const activations = @import("../../sdk/blocks/mlp/fused_activations.zig");
 
 const Graph = ops.Graph;
 const Array = ops.Array;
 const Dtype = ops.Dtype;
+
+pub fn swiglu(g: *Graph, gate: Array, up: Array) !Array {
+    if (try activations.fusedSwiGLU(g.s, gate, up)) |x| return g.adopt(x);
+    return g.mul(try g.silu(gate), up);
+}
 
 /// Affine quantization group (the reference's `nn.quantize(group_size=64)`).
 pub const GROUP: c_int = 64;
@@ -433,7 +439,8 @@ pub const Tower = struct {
             var c = g.scope();
             defer c.deinit();
             const y = try t.layer(&c, l, i, x, mode);
-            try ops.eval(y);
+            try ops.asyncMany(&.{y});
+            if (i != 0) g.drop(x);
             x = try g.keep(y);
         }
         return parent.keep(try rmsOffset(&g, x, t.final_norm, t.geo.eps));
@@ -469,7 +476,7 @@ pub const Tower = struct {
         };
         const h = try g.add(x, update);
         const hn = try rmsOffset(&g, h, l.post_norm, t.geo.eps);
-        const mlp = try l.down.apply(&g, try g.mul(try g.silu(try l.gate.apply(&g, hn)), try l.up.apply(&g, hn)));
+        const mlp = try l.down.apply(&g, try swiglu(&g, try l.gate.apply(&g, hn), try l.up.apply(&g, hn)));
         return parent.keep(try g.add(h, mlp));
     }
 
@@ -638,4 +645,18 @@ test "acemusic qwen35: the tower geometry reads mlx-lm's TextModelArgs fields" {
         \\ "layer_types": ["full_attention", "linear_attention"]}
     , .{});
     try testing.expectError(error.BadTowerConfig, Geometry.parse(a, bad));
+}
+
+test "acemusic: SwiGLU matches the composed activation across verify rows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const x = try g.reshape(try g.arange(-160, 160, 1, .float32), &.{ 1, 5, 64 });
+    inline for (.{ .bfloat16, .float16, .float32 }) |dt| {
+        const gate = try g.astype(try g.mulScalar(x, 0.05), dt);
+        const up = try g.astype(x, dt);
+        try ops.expectBitEqual(try swiglu(&g, gate, up), try g.mul(try g.silu(gate), up));
+    }
 }

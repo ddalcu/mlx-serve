@@ -164,6 +164,14 @@ pub const Drafter = struct {
         return d;
     }
 
+    pub fn shareTables(d: *Drafter, embed: qwen35.Embedding, music: Lin) !void {
+        inline for (.{ "w", "scales", "biases" }) |field| {
+            try shareBuffer(&@field(d.embed, field), @field(embed, field));
+            try shareBuffer(&@field(d.head, field), @field(embed, field));
+            try shareBuffer(&@field(d.head_music, field), @field(music, field));
+        }
+    }
+
     pub fn deinit(d: *Drafter) void {
         d.own.deinit();
         d.a.free(d.layers);
@@ -280,7 +288,7 @@ pub const Drafter = struct {
             const att = try l.o.apply(&s, try s.reshape(try s.transpose(o, &perm), &.{ 1, d.block, d.heads * d.head_dim }));
             const r = try s.add(h, att);
             const rn = try s.rmsNorm(r, l.post_norm, d.eps);
-            const mlp = try l.down.apply(&s, try s.mul(try s.silu(try l.gate.apply(&s, rn)), try l.up.apply(&s, rn)));
+            const mlp = try l.down.apply(&s, try qwen35.swiglu(&s, try l.gate.apply(&s, rn), try l.up.apply(&s, rn)));
             h = try g.keep(try s.add(r, mlp));
         }
         const out = try g.rmsNorm(try g.sliceAxis(h, 1, 0, cap), d.norm, d.eps);
@@ -295,3 +303,32 @@ pub const Drafter = struct {
         return g.astype(try g.reshape(bias, &.{-1}), .float32);
     }
 };
+
+// Both owners have materialized contiguous tables. Keep their independent
+// handles and share only the backing storage that matches byte for byte.
+fn shareBuffer(dst: *Array, src: Array) !void {
+    if (dst.ctx == null or src.ctx == null or ops.dtype(dst.*) != ops.dtype(src)) return;
+    if (!std.mem.eql(c_int, ops.shape(dst.*), ops.shape(src))) return;
+    const n = mlx.mlx_array_size(src) * mlx.mlx_array_itemsize(src);
+    const a = mlx.mlx_array_data_uint8(dst.*) orelse return;
+    const b = mlx.mlx_array_data_uint8(src) orelse return;
+    if (std.mem.eql(u8, a[0..n], b[0..n])) try mlx.check(mlx.mlx_array_set(dst, src));
+}
+
+test "acemusic drafter: identical tables share storage, different bytes and shapes keep their own" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const src = try g.fromSlice(u32, &.{ 1, 2, 3, 4 }, &.{ 2, 2 });
+    var same = try g.fromSlice(u32, &.{ 1, 2, 3, 4 }, &.{ 2, 2 });
+    var other = try g.fromSlice(u32, &.{ 1, 2, 3, 5 }, &.{ 2, 2 });
+    var flat = try g.fromSlice(u32, &.{ 1, 2, 3, 4 }, &.{4});
+    try shareBuffer(&same, src);
+    try shareBuffer(&other, src);
+    try shareBuffer(&flat, src);
+    try std.testing.expect(mlx.mlx_array_data_uint32(same).? == mlx.mlx_array_data_uint32(src).?);
+    try std.testing.expectEqual(@as(u32, 5), mlx.mlx_array_data_uint32(other).?[3]);
+    try std.testing.expectEqualSlices(c_int, &.{4}, ops.shape(flat));
+}

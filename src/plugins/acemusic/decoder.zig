@@ -578,20 +578,68 @@ pub const Tensor = struct {
         var g = parent.scope();
         defer g.deinit();
         const first = try t.run(&g, x_in, null, 0);
-        try ops.evalMany(&.{ first.y, first.z.? });
+        try ops.asyncMany(&.{ first.y, first.z.? });
         // The two halves of the channels are the left and right streams; they share every later weight.
         const half = @divExact(ops.shape(first.y)[3], 2);
-        var x = try g.concat(&.{ try g.sliceAxis(first.y, 3, 0, half), try g.sliceAxis(first.y, 3, half, 2 * half) }, 0);
-        var act: ?Array = try g.concat(&.{ try g.sliceAxis(first.z.?, 3, 0, half), try g.sliceAxis(first.z.?, 3, half, 2 * half) }, 0);
-        for (1..t.blocks.len) |i| {
+        const stereo = try g.concat(&.{ try g.sliceAxis(first.y, 3, 0, half), try g.sliceAxis(first.y, 3, half, 2 * half) }, 0);
+        const act = try g.concat(&.{ try g.sliceAxis(first.z.?, 3, 0, half), try g.sliceAxis(first.z.?, 3, half, 2 * half) }, 0);
+        const x = try t.runRange(&g, stereo, act, 1, 3);
+        const h = ops.shape(x)[1];
+        // Process one channel at a time on the tensor path. The MLX fallback
+        // needs smaller time tiles, also non-power-of-two to preserve its numerics.
+        if (std.math.isPowerOfTwo(h)) {
+            if (ops.shape(x)[0] != 2) return t.tail(parent, x);
+            const left = try t.tail(&g, try g.sliceAxis(x, 0, 0, 1));
+            try ops.eval(left);
+            const right = try t.tail(&g, try g.sliceAxis(x, 0, 1, 2));
+            return parent.concat(&.{ left, right }, 0);
+        }
+        const tile: c_int = 96;
+        if (h <= tile) return t.tail(parent, x);
+        // After both time upsamplers each block preserves time. Include the
+        // 7x7 output layer and both convolutions of each remaining block.
+        var halo: c_int = 3;
+        for (t.blocks[3..]) |b| {
+            const up = b.up[0].c;
+            halo += 1 + @max(up.low_h, up.kh - 1 - up.low_h);
+        }
+        if (2 * halo >= tile) return t.tail(parent, x);
+        var parts: std.ArrayList(Array) = .empty;
+        defer parts.deinit(g.a);
+        var pos: c_int = 0;
+        while (pos < h) {
+            var c = g.scope();
+            defer c.deinit();
+            const start = std.math.clamp(pos - halo, 0, h - tile);
+            const end = if (start + tile == h) h else start + tile - halo;
+            const out = try t.tail(&c, try c.sliceAxis(x, 1, start, start + tile));
+            try ops.eval(out);
+            try parts.append(g.a, try g.sliceAxis(out, 1, pos - start, end - start));
+            pos = end;
+        }
+        return parent.concat(parts.items, 1);
+    }
+
+    fn runRange(t: *const Tensor, g: *Graph, input: Array, activated: ?Array, start: usize, end: usize) !Array {
+        var x = input;
+        var act = activated;
+        for (start..end) |i| {
             var c = g.scope();
             defer c.deinit();
             const r = try t.run(&c, x, act, i);
-            // At each block boundary, so its intermediates are released.
-            if (r.z) |z| try ops.evalMany(&.{ r.y, z }) else try ops.eval(r.y);
+            g.drop(x);
+            if (act) |z| g.drop(z);
+            if (r.z) |z| try ops.asyncMany(&.{ r.y, z }) else try ops.asyncMany(&.{r.y});
             x = try g.keep(r.y);
             act = if (r.z) |z| try g.keep(z) else null;
         }
+        return x;
+    }
+
+    fn tail(t: *const Tensor, parent: *Graph, input: Array) !Array {
+        var g = parent.scope();
+        defer g.deinit();
+        const x = try t.runRange(&g, try g.keep(input), null, 3, t.blocks.len);
         if (try kernels.narrow(x, t.out_w, t.out_b, t.zeros, .{ 3, 3 }, g.s)) |y| return parent.keep(try g.adopt(y));
         return parent.keep(try g.add(try g.conv2d(x, t.out_w, 1, 3, 1, 1), t.out_b));
     }
@@ -860,4 +908,25 @@ test "acemusic decoder oracle: three FP16 chunks, the last end-aligned, match th
     const got = try d.decode(a, lat, .{});
     defer a.free(got);
     try oracle.expectClose(got, want, 0.9995, 0.005, "fp16 chunks");
+}
+
+test "acemusic decoder: a five-second partial chunk fits the request working set" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const dir = try oracle.part(a, "decoder");
+    defer a.free(dir);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var d = try Decoder.load(a, dir, .float16, s);
+    defer d.deinit();
+    const latent = try fixture.randomF32(a, 7, 125 * LATENT, 0.5);
+    defer a.free(latent);
+    var before: usize = 0;
+    var peak: usize = 0;
+    try mlx.check(mlx.mlx_get_active_memory(&before));
+    try mlx.check(mlx.mlx_reset_peak_memory());
+    const pcm = try d.decode(a, latent, .{});
+    defer a.free(pcm);
+    try mlx.check(mlx.mlx_get_peak_memory(&peak));
+    try testing.expect(peak -| before <= @import("config.zig").workingSet(5));
 }

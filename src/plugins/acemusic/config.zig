@@ -61,17 +61,43 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     out.* = .{ .routes = .{ .music = true } };
 }
 
-/// The parts this engine keeps, not the repo's other LM exports: the LM's checkpoint and the drafter's (when the pack
-/// has one) at 4 bits (quantized at load in groups of 64, 4.5 bits a weight; the bf16 source is freed layer by
-/// layer), the DiT as stored (its backbone's linears at their int8 copies under `--w8a8`), the decoder's f32 weights at
-/// half in FP16.
+// Both text towers pack their embeddings and projections in groups of 64:
+// 128 bytes of bf16 become 32 bytes of weights and two bf16 parameters.
+fn textSavings(dir: *const abi.PackDir) u64 {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const buf = a.alloc(u8, 1 << 20) catch return 0;
+    var len: usize = 0;
+    if (!dir.safetensors_header(dir.ctx, .of(required_file), buf.ptr, buf.len, &len).isOk()) return 0;
+    const h = std.json.parseFromSliceLeaky(std.json.Value, a, buf[0..len], .{}) catch return 0;
+    if (h != .object) return 0;
+    var saved: u64 = 0;
+    var it = h.object.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        if (!std.mem.startsWith(u8, key, "prompt_encoder.") and !std.mem.startsWith(u8, key, "lyrics_encoder.")) continue;
+        if (!std.mem.endsWith(u8, key, ".weight") or e.value_ptr.* != .object) continue;
+        const dt = e.value_ptr.object.get("dtype") orelse continue;
+        const sh = e.value_ptr.object.get("shape") orelse continue;
+        if (dt != .string or !std.mem.eql(u8, dt.string, "BF16") or sh != .array or sh.array.items.len != 2) continue;
+        const rows, const cols = sh.array.items[0..2].*;
+        if (rows != .integer or cols != .integer or rows.integer <= 0 or cols.integer <= 0 or @mod(cols.integer, 64) != 0) continue;
+        const groups: u64 = @intCast(@divExact(cols.integer, 64));
+        saved +|= @as(u64, @intCast(rows.integer)) *| groups *| (128 - 36);
+    }
+    return saved;
+}
+
+/// Preflight counts the drafter independently: only the loader can verify which tables match.
 pub fn residentBytes(dir: *const abi.PackDir, m: *const abi.Machine) u64 {
     const lm = bill.safetensorsIn(dir, "lm");
     const stored = bill.safetensorsIn(dir, "dit");
-    const dit = if (m.w8a8) pack_bytes.int8Resident(dir, "dit/weights.safetensors") orelse stored else stored;
+    const dit = if (m.w8a8) pack_bytes.int8Resident(dir, required_file) orelse stored else stored;
     const dec = bill.safetensorsIn(dir, "decoder");
     if (lm == 0 or stored == 0 or dec == 0) return 0; // unknown dir: never block
-    return (lm + bill.safetensorsIn(dir, "drafter")) / 32 * 9 + dit + dec / 2;
+    const saved = textSavings(dir);
+    return (lm + bill.safetensorsIn(dir, "drafter")) / 32 * 9 + (if (saved < dit) dit - saved else dit) + dec / 2;
 }
 
 /// The weights plus a 30 s song's working set; each request bills its own length (`billRequest`).
@@ -111,13 +137,16 @@ const testing = std.testing;
 const fixture = @import("../../sdk/testing/fixture.zig");
 const tensors = @import("../../sdk/testing/tensors.zig");
 
-test "acemusic config: under --w8a8 the backbone's linears bill their int8 copies, the text towers stay bf16" {
+test "acemusic config: text towers bill packed rows independently of backbone W8A8" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var dit = tensors.Tensors.init(arena.allocator(), 1);
     try dit.rand("model.transformer.layers.0.mlp.up_proj.weight", .{}, &.{ 64, 256 }, .BF16, 1);
     try dit.rand("model.transformer.layers.0.linear_attn.conv1d.weight", .{}, &.{ 64, 1, 4 }, .BF16, 1);
     try dit.rand("prompt_encoder.transformer.layers.0.mlp.up_proj.weight", .{}, &.{ 64, 256 }, .BF16, 1);
+    try dit.rand("lyrics_encoder.embed_tokens.weight", .{}, &.{ 32, 128 }, .BF16, 1);
+    try dit.rand("lyrics_encoder.transformer.layers.0.linear_attn.conv1d.weight", .{}, &.{ 64, 1, 4 }, .BF16, 1);
+    try dit.rand("prompt_encoder.transformer.layers.0.mlp.down_proj.weight", .{}, &.{ 64, 96 }, .BF16, 1);
     const dit_bytes = try dit.bytes();
     const lm: [3200]u8 = @splat('x');
     const dec: [70]u8 = @splat('z');
@@ -128,7 +157,7 @@ test "acemusic config: under --w8a8 the backbone's linears bill their int8 copie
     } };
     const dir = mem.packDir();
     const off = residentBytes(&dir, &.{});
-    try testing.expectEqual(@as(u64, 3200 / 32 * 9 + dit_bytes.len + 35), off);
+    try testing.expectEqual(@as(u64, 3200 / 32 * 9 + dit_bytes.len - (64 * 256 + 32 * 128) / 64 * (128 - 36) + 35), off);
     // The one backbone projection (32 KiB of bf16) becomes 64x256 int8 + 4 bytes per row.
     try testing.expectEqual(off - 64 * 256 * 2 + 64 * 256 + 4 * 64, residentBytes(&dir, &.{ .w8a8 = true }));
 }

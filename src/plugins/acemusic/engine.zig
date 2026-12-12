@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const pool = @import("../../mlx/pool.zig");
 const progress_mod = @import("../../sdk/media/progress.zig");
 const lm_mod = @import("lm.zig");
 const dit_mod = @import("dit.zig");
@@ -38,6 +39,8 @@ pub const Engine = struct {
 
     /// `dir` is the pack root (the published repo as is).
     pub fn load(io: std.Io, a: std.mem.Allocator, dir: []const u8) !*Engine {
+        const cap = pool.Cap.lower(1 << 30);
+        defer cap.restore();
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const s = mlx.gpuStream();
         errdefer _ = mlx.mlx_stream_free(s);
@@ -97,6 +100,8 @@ pub const Engine = struct {
 
     /// The song as the reference's listening WAV (24-bit stereo, 48 kHz; owned by `a`).
     pub fn generateWav(e: *Engine, a: std.mem.Allocator, req: MusicRequest, progress: progress_mod.Progress) ![]u8 {
+        const cap = pool.Cap.lower(2 << 30);
+        defer cap.restore();
         var report: Report = .{ .p = progress, .dit_total = req.steps };
         const io = std.Io.Threaded.global_single_threaded.io();
         const t0 = now(io);
@@ -124,8 +129,8 @@ pub const Engine = struct {
         const music_ms = ms(t_music - t0) - ms(song.plan_ns);
         const music_rate = @as(f64, @floatFromInt(song.codes.len)) * 1000.0 / @max(music_ms, 1e-3);
         log.info("[acemusic] timing: plan {d} tok {d:.0} ms, music {d} tok {d:.1} tok/s, dit {d} evals {d:.0} ms, decode {d} chunks {d:.0} ms, master {d:.0} ms, total {d:.0} ms\n", .{
-            song.plan_tokens, ms(song.plan_ns), song.codes.len, music_rate, req.steps + 1, ms(t_dit - t_music),
-            report.chunks, ms(t_dec - t_dit), ms(t_end - t_dec), ms(t_end - t0),
+            song.plan_tokens, ms(song.plan_ns),  song.codes.len,    music_rate,     req.steps + 1, ms(t_dit - t_music),
+            report.chunks,    ms(t_dec - t_dit), ms(t_end - t_dec), ms(t_end - t0),
         });
         return wav;
     }

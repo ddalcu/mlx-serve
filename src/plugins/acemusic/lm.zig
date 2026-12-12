@@ -380,6 +380,7 @@ pub const Lm = struct {
     pub const Session = struct {
         lm: *const Lm,
         caches: []Cache,
+        eval_inputs: std.ArrayList(Array) = .empty,
         /// Tokens the caches hold.
         pos: c_int = 0,
         /// K/V rows allocated.
@@ -394,14 +395,16 @@ pub const Lm = struct {
                 if (@field(c, f).ctx != null) _ = mlx.mlx_array_free(@field(c, f));
             };
             sess.lm.a.free(sess.caches);
+            sess.eval_inputs.deinit(sess.lm.a);
         }
 
         /// Evaluates `extra` together with every cache (the GDN conv windows are no input of the logits);
         /// `background` hands them to the GPU without the wait.
-        pub fn evalWith(sess: *Session, extra: []const Array, background: bool) !void {
-            var list: std.ArrayList(Array) = .empty;
-            defer list.deinit(sess.lm.a);
+        pub fn evalWith(sess: *Session, extra: []const Array, ctx: ?*const drafter_mod.Drafter.Context, background: bool) !void {
+            const list = &sess.eval_inputs;
+            list.clearRetainingCapacity();
             try list.appendSlice(sess.lm.a, extra);
+            if (ctx) |dr| try dr.arrays(list, sess.lm.a);
             for (sess.caches) |c| inline for (fields) |f| {
                 if (@field(c, f).ctx != null) try list.append(sess.lm.a, @field(c, f));
             };
@@ -448,7 +451,7 @@ pub const Lm = struct {
     pub fn feed(m: *const Lm, sess: *Session, ids: []const u32, head: Head) ![]f32 {
         const logits = try m.feedLazy(sess, ids, head);
         defer _ = mlx.mlx_array_free(logits);
-        try sess.evalWith(&.{logits}, false);
+        try sess.evalWith(&.{logits}, null, false);
         const data = mlx.mlx_array_data_float32(logits) orelse return error.NoData;
         return try m.a.dupe(f32, data[0..@intCast(ops.shape(logits)[0])]);
     }
@@ -466,7 +469,7 @@ pub const Lm = struct {
             const index = try g.fromSlice(u32, ids[start..end], &.{@intCast(end - start)});
             if (end == ids.len) return (try m.step(sess, index, head)).?;
             _ = try m.step(sess, index, null);
-            try sess.evalWith(&.{}, false);
+            try sess.evalWith(&.{}, null, false);
             start = end;
         }
     }
@@ -567,11 +570,15 @@ pub const Lm = struct {
         const r = if (l.attention) try m.attention(&g, l, c, xn, sess) else try m.gdn(&g, l, c, xn, capture);
         const h = try g.add(x, r);
         const hn = try g.rmsNorm(h, l.post_norm, eps);
-        var gu: [2]Array = undefined;
-        if (m.decodeRow(hn, l.gate_up)) |j| {
-            _ = try split(&g, j, hn, &.{ ops.shape(l.gate.w)[0], ops.shape(l.up.w)[0] }, &gu);
-        } else gu = .{ try l.gate.apply(&g, hn), try l.up.apply(&g, hn) };
-        const mlp = try l.down.apply(&g, try g.mul(try g.silu(gu[0]), gu[1]));
+        // At these widths both halves and the joined projection use the same NAX 4-bit reduction.
+        const n = ops.shape(hn)[1];
+        const verify = capture and n >= 4 and n <= 8 and l.gate.bits == 4 and
+            m.geo.hidden == 2048 and ops.shape(l.gate.w)[0] == 6144 and @import("../../mlx/device.zig").naxAvailable();
+        const act = if (m.fused and l.gate_up != null and (n == 1 or verify))
+            try joinedSwiGLU(&g, l.gate_up.?, hn)
+        else
+            try qwen35.swiglu(&g, try l.gate.apply(&g, hn), try l.up.apply(&g, hn));
+        const mlp = try l.down.apply(&g, act);
         return parent.keep(try g.add(h, mlp));
     }
 
@@ -726,6 +733,7 @@ pub const Lm = struct {
     pub fn attachDrafter(m: *Lm, io: std.Io, dir: []const u8, bits: c_int) !void {
         if (!m.verifies()) return;
         m.drafter = try drafter_mod.Drafter.load(io, m.a, dir, bits, m.depth, m.visitCount(), m.music_ids, m.s);
+        try m.drafter.?.shareTables(m.embed, m.music_head);
     }
 
     /// Whether this LM can verify draft rows (`gdnVerify`'s kernel: dk = dv = 128 on the GPU).
@@ -733,7 +741,7 @@ pub const Lm = struct {
         return mlx.streamIsGpu(m.s) and m.geo.dk == 128 and m.geo.dv == 128 and @rem(m.geo.v_heads, m.geo.k_heads) == 0;
     }
 
-    /// The joined projection when `x` is one decode row (a joined matmul is exact only at one row).
+    /// The attention and GDN projections include narrow outputs that change reduction at multiple rows.
     fn decodeRow(m: *const Lm, x: Array, joined: ?Lin) ?Lin {
         return if (m.fused and ops.shape(x)[1] == 1) joined else null;
     }
@@ -748,6 +756,13 @@ pub const Lm = struct {
         return l.out.apply(g, try g.reshape(gated, &.{ 1, n, geo.valueDim() }));
     }
 };
+
+fn joinedSwiGLU(g: *Graph, joined: Lin, x: Array) !Array {
+    const both = try joined.apply(g, x);
+    if (try @import("../../sdk/blocks/mlp/fused_activations.zig").swigluJoined(g.s, both)) |y| return g.adopt(y);
+    const half = @divExact(ops.shape(both)[2], 2);
+    return qwen35.swiglu(g, try g.sliceAxis(both, 2, 0, half), try g.sliceAxis(both, 2, half, 2 * half));
+}
 
 /// `x` through a joined projection, cut back into parts of `widths` columns; returns the joined row.
 fn split(g: *Graph, joined: Lin, x: Array, widths: []const c_int, out: []Array) !Array {
@@ -841,4 +856,25 @@ test "acemusic lm: decode rows on the joined projections and the fused GDN step 
     }
     m.fused = true;
     try testing.expect(gdn_fused.gdn_decode_recur_engaged);
+}
+
+test "acemusic lm: joined verify SwiGLU is bit exact at the pack widths" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    var owner: Owner = .{ .a = testing.allocator, .s = s };
+    defer owner.deinit();
+    const seq = try g.arange(0, 6144 * 2048, 1, .float32);
+    const w = try g.reshape(try g.sin(seq), &.{ 6144, 2048 });
+    var gate = try owner.quantizeLin(w, 4);
+    var up = try owner.quantizeLin(try g.neg(w), 4);
+    const joined = (try owner.join(&.{ &gate, &up })).?;
+    for (4..9) |n| {
+        const x = try g.astype(try g.reshape(try g.sliceAxis(w, 0, 0, @intCast(n)), &.{ 1, @intCast(n), 2048 }), .bfloat16);
+        const want = try g.mul(try g.silu(try gate.apply(&g, x)), try up.apply(&g, x));
+        try ops.expectBitEqual(try joinedSwiGLU(&g, joined, x), want);
+    }
 }

@@ -13,8 +13,7 @@
 //!   generator, so a seed is reproducible here, not across implementations.
 //!
 //! Not ported: the ABC score stage (`use_abc` is always false), covers, py3langid (a plan with no language falls back
-//! to the request's `vocal_language`, else "en"), the draft model (speculative decoding changes speed, not the
-//! distribution).
+//! to the request's `vocal_language`, else "en").
 
 const std = @import("std");
 
@@ -530,8 +529,6 @@ pub const GpuDraw = struct {
     s: mlx.mlx_stream,
     cfg: Sampling,
     v: c_int,
-    /// 0..V-1 (int32), the penalty's id row; null without a penalty.
-    ids: Array = .{ .ctx = null },
     /// The penalty window: the last `window` picks (int32), V where empty.
     hist: Array = .{ .ctx = null },
     /// 0, or -inf over the blocked ids (f32 [V]); null when none are.
@@ -545,11 +542,10 @@ pub const GpuDraw = struct {
         var g = Graph.init(a, s);
         defer g.deinit();
         if (cfg.penalty != 1.0 and cfg.window > 0) {
-            d.ids = g.escape(try g.arange(0, @floatFromInt(v), 1, .int32));
             const w = try a.alloc(i32, cfg.window);
             defer a.free(w);
             @memset(w, d.v);
-            const recent = history[history.len -| cfg.window ..];
+            const recent = history[history.len -| cfg.window..];
             for (recent, w[w.len - recent.len ..]) |h, *o| o.* = @intCast(h);
             d.hist = g.escape(try g.fromSlice(i32, w, &.{@intCast(w.len)}));
         }
@@ -563,7 +559,7 @@ pub const GpuDraw = struct {
     }
 
     pub fn deinit(d: *GpuDraw) void {
-        inline for (.{ &d.ids, &d.hist, &d.mask }) |x| if (x.ctx != null) {
+        inline for (.{ &d.hist, &d.mask }) |x| if (x.ctx != null) {
             _ = mlx.mlx_array_free(x.*);
             x.* = .{ .ctx = null };
         };
@@ -589,19 +585,17 @@ pub const GpuDraw = struct {
         const cfg = d.cfg;
         var x = logits;
         if (masked and d.mask.ctx != null) x = try g.add(x, d.mask);
-        if (windows) |win| if (d.ids.ctx != null) {
-            const hits = try g.equal(try g.expandDims(win, -1), d.ids);
-            const count = try g.sum(try g.astype(hits, .float32), -2, false);
+        if (windows) |win| {
+            const count = try penaltyCounts(g, win, d.v);
             const alpha = try g.call(mlx.mlx_power, .{ try g.scalar(cfg.penalty, .float32), count });
             x = try g.where(try g.less(x, try g.scalar(0, .float32)), try g.mul(x, alpha), try g.div(x, alpha));
-        };
+        }
         if (cfg.temperature != 1.0) x = try g.mulScalar(x, 1.0 / cfg.temperature);
         const peak = try g.max(x, -1, true);
         const weight = try g.exp(try g.sub(x, peak));
         // The top-k values in descending order, and how many of them the nucleus takes.
         const k: c_int = @intCast(@min(cfg.top_k, @as(u32, @intCast(d.v))));
-        const top = try g.call(mlx.mlx_topk_axis, .{ x, k, -1 });
-        const sorted = try g.takeAlong(top, try g.argsort(try g.neg(top), -1), -1);
+        const sorted = try sortedTop(g, x, k);
         var taken = try g.scalar(@floatFromInt(k), .float32);
         if (cfg.top_p < 1.0) {
             const w = try g.exp(try g.sub(sorted, peak));
@@ -623,6 +617,34 @@ pub const GpuDraw = struct {
         return g.where(keep, weight, try g.scalar(0, .float32));
     }
 };
+
+// Metal implements partition as a full sort. A value outside its block's top k
+// cannot raise the global cutoff. Ties are still resolved on the original ids.
+fn sortedTop(g: *Graph, x: Array, k: c_int) !Array {
+    const axis = ops.shape(x).len - 1;
+    const v = ops.shape(x)[axis];
+    const block = 2048;
+    var candidates = x;
+    if (v > block and k < block) {
+        const end = v - @rem(v, block);
+        const blocks = try g.reshape(try g.sliceAxis(x, axis, 0, end), &.{ -1, block });
+        const top = try g.call(mlx.mlx_topk_axis, .{ blocks, k, -1 });
+        const dims = [_]c_int{ -1, @divExact(end, block) * k };
+        candidates = try g.reshape(top, dims[1 - axis ..]);
+        if (end < v) candidates = try g.concat(&.{ candidates, try g.sliceAxis(x, axis, end, v) }, -1);
+    }
+    const sorted = try g.call(mlx.mlx_sort_axis, .{ try g.neg(candidates), -1 });
+    return g.neg(try g.sliceAxis(sorted, axis, 0, k));
+}
+
+fn penaltyCounts(g: *Graph, win: Array, v: c_int) !Array {
+    // The extra bin absorbs empty history slots without touching a real code.
+    const sh = ops.shape(win);
+    const dims = [_]c_int{ sh[0], v + 1 };
+    const bins = try g.zeros(dims[2 - sh.len ..], .float32);
+    const counts = try g.call(mlx.mlx_scatter_add_axis, .{ bins, win, try g.ones(sh, .float32), -1 });
+    return g.sliceAxis(counts, sh.len - 1, 0, v);
+}
 
 /// The index each row of weights w [.., V] draws for its uniform u ([.., 1] or a scalar): the first whose running
 /// mass in id order passes u times the row's mass, as [.., 1] int32.
@@ -774,7 +796,7 @@ fn samplePipelined(
         break :blk try d.pick(logits, null, prng.random().float(f64));
     };
     defer _ = mlx.mlx_array_free(current);
-    try sess.evalWith(&.{current}, true);
+    try sess.evalWith(&.{current}, null, true);
     while (ids.items.len < limit) {
         // Queue the next step on this pick before reading it.
         var next: Array = .{ .ctx = null };
@@ -787,7 +809,7 @@ fn samplePipelined(
             const logits = (try m.step(&sess, token, head)).?;
             defer _ = mlx.mlx_array_free(logits);
             next = try d.pick(logits, current, prng.random().float(f64));
-            try sess.evalWith(&.{next}, true);
+            try sess.evalWith(&.{next}, null, true);
         }
         try mlx.check(mlx.mlx_array_eval(current));
         const pick: u32 = @intCast((mlx.mlx_array_data_int32(current) orelse return error.NoData)[0]);
@@ -856,7 +878,7 @@ fn sampleDrafted(
         defer _ = mlx.mlx_array_free(logits);
         const p = try d.pick(logits, null, prng.random().float(f64));
         defer _ = mlx.mlx_array_free(p);
-        try evalAll(a, &sess, &ctx, &.{p});
+        try sess.evalWith(&.{p}, &ctx, false);
         break :blk @intCast((mlx.mlx_array_data_int32(p) orelse return error.NoData)[0]);
     };
     while (true) {
@@ -893,18 +915,9 @@ fn prefillTapped(m: *const lm_mod.Lm, dr: *const drafter_mod.Drafter, sess: *lm_
         };
         try dr.extend(ctx, try g.adopt(r.taps.?));
         if (last) return r.logits.?;
-        try evalAll(m.a, sess, ctx, &.{});
+        try sess.evalWith(&.{}, ctx, false);
         start = end;
     }
-}
-
-/// Evaluates `extra`, the session's caches and the drafter's context.
-fn evalAll(a: std.mem.Allocator, sess: *lm_mod.Lm.Session, ctx: *const drafter_mod.Drafter.Context, extra: []const Array) !void {
-    var list: std.ArrayList(Array) = .empty;
-    defer list.deinit(a);
-    try list.appendSlice(a, extra);
-    try ctx.arrays(&list, a);
-    try sess.evalWith(list.items, false);
 }
 
 /// One round after the committed token `pending`: fills `out` with the accepted drafts' head indices and the drawn
@@ -935,12 +948,12 @@ fn draftRound(
     // Row i's penalty window: the last `window` of the history and the first i drafts, V where empty.
     var window: ?Array = null;
     const width: c_int = @intCast(d.cfg.window);
-    if (d.ids.ctx != null) {
+    if (d.hist.ctx != null) {
         var buf: [256]i32 = undefined;
         if (d.cfg.window > buf.len) return error.WindowTooWide;
         const w = buf[0..d.cfg.window];
         @memset(w, d.v);
-        const recent = history[history.len -| w.len ..];
+        const recent = history[history.len -| w.len..];
         @memcpy(w[w.len - recent.len ..], recent);
         window = try g.fromSlice(i32, w, &.{width});
     }
@@ -950,6 +963,8 @@ fn draftRound(
     var tokens: [17]Array = undefined;
     tokens[0] = try g.fromSlice(u32, &.{pending}, &.{1});
     const base = try g.adopt(try dr.propose(ctx, tokens[0], cap, music));
+    // Run the drafter while the host builds the sampling and verification graphs.
+    try ops.asyncMany(&.{base});
     for (0..n_cap) |i| {
         if (window) |w| windows[i] = try g.expandDims(w, 0);
         const row = try g.reshape(try g.sliceAxis(base, 0, @intCast(i), @intCast(i + 1)), &.{-1});
@@ -978,7 +993,7 @@ fn draftRound(
     // Row n's residual, or the bonus from p when every draft passed (q's row there is zero).
     const resid = try g.maximum(try g.sub(try g.take(p, n_arr, 0), try g.take(q, n_arr, 0)), try g.scalar(0, .float32));
     const last = try walk(&g, resid, try g.scalar(u_last, .float32));
-    try evalAll(m.a, sess, ctx, &.{ n_arr, last, choice });
+    try sess.evalWith(&.{ n_arr, last, choice }, ctx, false);
     const n: usize = @intCast((mlx.mlx_array_data_int32(n_arr) orelse return error.NoData)[0]);
     const chosen = mlx.mlx_array_data_int32(choice) orelse return error.NoData;
     for (out[0..n], chosen[0..n]) |*o, c| o.* = @intCast(c);
@@ -1286,7 +1301,7 @@ test "acemusic lm: a verify committed to k rows leaves the session where feeding
             defer g.deinit();
             const r = try m.forward(&verified, try g.fromSlice(u32, &rows, &.{5}), .full, .{ .all_rows = true, .capture = true });
             _ = try g.adopt(r.logits.?);
-            try verified.evalWith(&.{}, false);
+            try verified.evalWith(&.{}, null, false);
             try verified.commit(5, kept);
         }
         m.a.free(try m.feed(&fed, rows[0..@intCast(kept)], .full));
@@ -1380,4 +1395,33 @@ test "acemusic stages oracle: the chat prompt and the DiT conditions are the ref
     defer a.free(c.lyrics);
     try testing.expectEqualStrings(want_caption, c.caption);
     try testing.expectEqualStrings(want_lyrics, c.lyrics);
+}
+
+test "acemusic stages: penalty counts repeated codes per verify row and ignores padding" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const win = try g.fromSlice(i32, &.{ 4, 4, 0, 0, 3, 3, 1, 3 }, &.{ 2, 4 });
+    const want = try g.fromSlice(f32, &.{ 2, 0, 0, 0, 0, 1, 0, 3 }, &.{ 2, 4 });
+    try ops.expectBitEqual(try penaltyCounts(&g, win, 4), want);
+    try ops.expectBitEqual(try penaltyCounts(&g, try g.reshape(win, &.{8}), 4), try g.fromSlice(f32, &.{ 2, 1, 0, 3 }, &.{4}));
+}
+
+test "acemusic stages: block top-k matches a full sort with ties and tail winners" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    var data: [2 * 32770]f32 = undefined;
+    for (&data, 0..) |*v, i| v.* = @floatFromInt(i % 37);
+    data[32769] = 50;
+    data[32770] = 60;
+    const x = try g.fromSlice(f32, &data, &.{ 2, 32770 });
+    const full = try g.call(mlx.mlx_sort_axis, .{ try g.neg(x), -1 });
+    try ops.expectBitEqual(try sortedTop(&g, x, 100), try g.neg(try g.sliceAxis(full, 1, 0, 100)));
+    const row = try g.reshape(try g.sliceAxis(x, 0, 0, 1), &.{32770});
+    try ops.expectBitEqual(try sortedTop(&g, row, 100), try g.reshape(try g.slice(try g.neg(full), &.{ 0, 0 }, &.{ 1, 100 }), &.{100}));
 }
