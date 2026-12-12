@@ -1279,8 +1279,8 @@ fn routerInputs(mode: RouterMode) []const [*:0]const u8 {
 /// rk[NE] and (sigmoid arms) rw[NE] f32 at the largest expert count, gs[NG], sel[NK], gp[TG / 32].
 const router_tg: u32 = 2 * 2048 * 4 + 32 * 4 + 32 * 4 + 8 * 4;
 const router_launches = blk: {
-    var out: [5]metal.Launch = undefined;
-    for (&out, 0..) |*l, i| {
+    var out: [7]metal.Launch = undefined;
+    for (out[0..5], 0..) |*l, i| {
         const mode: RouterMode = @fromBackingInt(@intCast(i));
         l.* = .{
             .name = std.fmt.comptimePrint("mlxserve_moe_router_{t}", .{mode}),
@@ -1293,6 +1293,27 @@ const router_launches = blk: {
             .m2 = if (mode == .softmax or mode == .sigmoid_bias) 1024 else 928,
         };
     }
+    // The fold variants: `rlg` carries the logits the folded Matmul would have
+    // written, `fctr` the per-row slice-arrival counters, and `ffin` the extra
+    // threadgroup uint the finish flag is staged in.
+    out[5] = .{
+        .name = "mlxserve_moe_router_softmax_fold",
+        .inputs = &.{ "logits", "rx", "rw", "fctr" },
+        .outputs = &.{ "inds", "scores", "rlg" },
+        .source = rk.ROUTER_FOLD_SOURCES[0],
+        .tg_bytes = router_tg + 4,
+        .m1 = 1024,
+        .m2 = 1024,
+    };
+    out[6] = .{
+        .name = "mlxserve_moe_router_softmax_gate_fold",
+        .inputs = &.{ "logits", "rx", "rw", "gx", "gw", "fctr" },
+        .outputs = &.{ "inds", "scores", "glogit", "rlg" },
+        .source = rk.ROUTER_FOLD_SOURCES[1],
+        .tg_bytes = router_tg + 4,
+        .m1 = 928,
+        .m2 = 928,
+    };
     break :blk out;
 };
 
@@ -1310,13 +1331,18 @@ const Router = struct {
     topkg: usize = 0,
     /// The shared-expert gate's width.
     gk: usize = 0,
+    /// The folded logits GEMV's K (0: the plain logits kernel runs).
+    fh: usize = 0,
     sp: spec.Spec = undefined,
     shape: Shape = undefined,
     logits: []f64 = &.{},
     bias: []f64 = &.{},
     gx: []f64 = &.{},
     gw: []f64 = &.{},
-    args: [3]mlx.mlx_array = undefined,
+    fx: []f64 = &.{},
+    fw: []f64 = &.{},
+    fctr: []f64 = &.{},
+    args: [6]mlx.mlx_array = undefined,
     n_args: usize = 0,
     /// Planted experts per row (gate 1): NaN, +Inf, -Inf.
     nan_at: usize = 0,
@@ -1326,10 +1352,18 @@ const Router = struct {
         return .{ .rig = metal.Rig.init(a), .launch = &router_launches[@backingInt(mode)], .mode = mode };
     }
 
+    /// A folded-logits case: `mode` is softmax or softmax_gate, `fh` the GEMV's K.
+    fn initFold(a: std.mem.Allocator, mode: RouterMode, fh: usize) Router {
+        var r = Router.init(a, mode);
+        r.fh = fh;
+        r.launch = &router_launches[5 + @as(usize, @intFromBool(mode == .softmax_gate))];
+        return r;
+    }
+
     pub fn deinit(self: *Router) void {
         const a = self.rig.a;
         self.rig.deinit();
-        for ([_][]f64{ self.logits, self.bias, self.gx, self.gw }) |s| a.free(s);
+        for ([_][]f64{ self.logits, self.bias, self.gx, self.gw, self.fx, self.fw, self.fctr }) |s| a.free(s);
     }
 
     fn sigmoidArm(self: *const Router) bool {
@@ -1344,18 +1378,24 @@ const Router = struct {
         const tg = rk.moeRouterThreadGroup(e);
         if (self.mode == .softmax_gate and tg < 64) return null;
         const rows: c_int = @intCast(shape.rows);
-        var g = metal.Geometry{ .grid = .{ tg, rows, 1 }, .tg = .{ tg, 1, 1 } };
+        const fold = self.fh > 0;
+        // The fold's own window, mirroring moeRouterTopK's decline: rows > 8,
+        // K outside [256, 16 * N), N < 4 or >= 1024.
+        if (fold and (rows > 8 or e < 4 or e >= 1024 or self.fh < 256 or self.fh >= 16 * shape.k)) return null;
+        var g = metal.Geometry{ .grid = .{ tg, rows, if (fold) rk.ROUTER_FOLD_SLICES else 1 }, .tg = .{ tg, 1, 1 } };
         g.out(&.{ rows, k }, .uint32);
         g.out(&.{ rows, k }, self.out_dt);
         if (self.mode == .softmax_gate) {
             g.out(&.{rows}, self.out_dt);
             g.int("GK", self.gk);
         }
+        if (fold) g.out(&.{ rows, e }, .bfloat16);
         g.dtype("TOUT", self.out_dt);
         g.int("NE", e);
         g.int("NK", k);
         g.int("TG", tg);
         g.int("NORM", @intFromBool(self.norm));
+        if (fold) g.int("FH", @as(c_int, @intCast(self.fh)));
         if (self.mode == .sigmoid_bias_grouped) {
             g.int("NG", self.ng);
             g.int("GSZ", shape.k / self.ng);
@@ -1375,6 +1415,14 @@ const Router = struct {
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         const e = shape.k;
+        if (self.fh > 0) {
+            self.fx = try a.alloc(f64, shape.rows * self.fh);
+            self.fw = try a.alloc(f64, self.fh * e);
+            self.fctr = try a.alloc(f64, 64);
+            host.uniformInto(rng, self.fx, -2, 2, .bfloat16);
+            host.uniformInto(rng, self.fw, -0.25, 0.25, .bfloat16);
+            @memset(self.fctr, 0);
+        }
         self.logits = try a.alloc(f64, shape.rows * e);
         // Spread wide enough that the top-k boundary is never an exact tie (the chain's set is then defined).
         for (self.logits, 0..) |*v, i| v.* = host.rt(self.dt, (rng.float(f64) - 0.5) * 8 + @as(f64, @floatFromInt(i % 7)) * 0.011);
@@ -1389,15 +1437,39 @@ const Router = struct {
         if (fill == .nonfinite) {
             self.nan_at = e / 3;
             const inf = std.math.inf(f64);
-            self.logits[0 * e + e / 3] = std.math.nan(f64);
-            self.logits[1 * e + e / 2] = inf;
-            self.logits[2 * e + e - 1] = -inf;
-            self.logits[3 * e + 1] = inf;
-            self.logits[3 * e + 2] = -inf;
+            if (self.fh > 0) {
+                // The planted row of w reaches every row's logits through the
+                // matmul: x[.., 0] is pinned to 1 so the signs can't flip.
+                for (0..shape.rows) |r| self.fx[r * self.fh] = 1;
+                self.fw[0 * e + self.nan_at] = std.math.nan(f64);
+                self.fw[0 * e + e / 2] = inf;
+                self.fw[0 * e + e - 1] = -inf;
+            } else {
+                self.logits[0 * e + e / 3] = std.math.nan(f64);
+                self.logits[1 * e + e / 2] = inf;
+                self.logits[2 * e + e - 1] = -inf;
+                self.logits[3 * e + 1] = inf;
+                self.logits[3 * e + 2] = -inf;
+            }
         }
         const rig = &self.rig;
         rig.reset();
         const rows: c_int = @intCast(shape.rows);
+        if (self.fh > 0) {
+            self.args[1] = try rig.input(.bfloat16, &.{ rows, @intCast(self.fh) }, self.fx);
+            self.args[2] = try rig.input(.bfloat16, &.{ @intCast(self.fh), @intCast(e) }, self.fw);
+            // `logits` parses the fold's signature but is never read.
+            self.args[0] = self.args[1];
+            var n: usize = 3;
+            if (self.mode == .softmax_gate) {
+                self.args[3] = try rig.input(.bfloat16, &.{ rows, @intCast(self.gk) }, self.gx);
+                self.args[4] = try rig.input(.bfloat16, &.{@intCast(self.gk)}, self.gw);
+                n = 5;
+            }
+            self.args[n] = try rig.input(.uint32, &.{64}, self.fctr);
+            self.n_args = n + 1;
+            return true;
+        }
         self.args[0] = try rig.input(self.dt, &.{ rows, @intCast(e) }, self.logits);
         self.n_args = 1;
         if (self.mode == .softmax_gate) {
@@ -1433,6 +1505,15 @@ const Router = struct {
         const outer = rk.moe_router_fused_override;
         rk.moe_router_fused_override = false;
         defer rk.moe_router_fused_override = outer;
+        if (self.fh > 0) {
+            var g = ops.Graph.init(self.rig.a, s);
+            defer g.deinit();
+            const lg = try g.matmul(x[1], x[2]);
+            const r = try routing.moeRoutingChain(lg, k, s);
+            defer _ = mlx.mlx_array_free(r.inds);
+            defer _ = mlx.mlx_array_free(r.norm_scores);
+            return self.rig.bytesOf(&.{ try g.astype(r.inds, .uint32), try g.astype(r.norm_scores, self.out_dt), lg });
+        }
         const r = switch (self.mode) {
             .softmax, .softmax_gate => try routing.moeRoutingChain(x[0], k, s),
             .sigmoid_bias => try routing.hy3RoutingChain(x[0], x[1], k, self.norm, self.scale, s),
@@ -1473,6 +1554,8 @@ const Router = struct {
                 @memcpy(out.items[4 * nk + wsz * (r * k + j) ..][0..wsz], theirs[4 * nk + wsz * s ..][0..wsz]);
             }
         }
+        // Fold launches append `rlg`; the chain's tail is the matmul's bytes.
+        try out.appendSlice(a, theirs[4 * nk + wsz * nk ..]);
         return out.items;
     }
 
@@ -1505,6 +1588,20 @@ const Router = struct {
             if (id >= e) return self.fail("row {d}: id {d} out of range", .{ r, id });
             for (0..j) |i| if (self.idAt(out, r * k + i) == id) return self.fail("row {d}: id {d} picked twice", .{ r, id });
         };
+        if (at == .nonfinite and self.fh > 0) {
+            // The planted w row lands in every row's logits: the NaN column is
+            // never picked, the +Inf column leads, and a row holding both gives
+            // NaN weights — every row, not just the planted ones.
+            for (0..self.shape.rows) |r| {
+                for (0..k) |j| {
+                    if (self.idAt(out, r * k + j) == self.nan_at) return self.fail("row {d} picked its NaN expert", .{r});
+                    const w = self.weightAt(out, r * k + j);
+                    if (!std.math.isNan(w)) return self.fail("row {d} weight {d} is {e}, not NaN", .{ r, j, w });
+                }
+                if (self.idAt(out, r * k) != e / 2) return self.fail("row {d} did not pick its +Inf expert first", .{r});
+            }
+            return null;
+        }
         if (at == .nonfinite) {
             const softmax = !self.sigmoidArm();
             for (0..self.shape.rows) |r| {
@@ -1557,14 +1654,24 @@ const Router = struct {
         rk.moe_router_fused_override = true;
         defer rk.moe_router_fused_override = outer;
         const mode: RouterMode = if (self.mode == .softmax_gate) .softmax else self.mode;
-        const gate: ?rk.RouterGate = if (self.mode == .softmax_gate) .{ .x = x[1], .w = x[2] } else null;
+        const goff: usize = if (self.fh > 0) 3 else 1;
+        const gate: ?rk.RouterGate = if (self.mode == .softmax_gate) .{ .x = x[goff], .w = x[goff + 1] } else null;
         const bias = if (self.sigmoidArm()) x[1] else mlx.mlx_array{ .ctx = null };
-        const r = (try rk.moeRouterTopK(s, x[0], bias, @intCast(self.shape.n), mode, self.norm, self.scale, self.out_dt, @intCast(self.ng), @intCast(self.topkg), gate)) orelse return error.Declined;
+        const fold: ?rk.RouterFold = if (self.fh > 0) .{ .x = x[1], .w = x[2] } else null;
+        const r = (try rk.moeRouterTopK(s, x[0], bias, @intCast(self.shape.n), mode, self.norm, self.scale, self.out_dt, @intCast(self.ng), @intCast(self.topkg), gate, fold)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(r.inds);
         defer _ = mlx.mlx_array_free(r.norm_scores);
         defer if (r.gate_logit.ctx != null) {
             _ = mlx.mlx_array_free(r.gate_logit);
         };
+        if (fold != null) {
+            // `rlg` is internal to the kernel; the wrapper's byte layout stands
+            // it up as the matmul it folds — identical bits is the fold's claim.
+            var g = ops.Graph.init(self.rig.a, s);
+            defer g.deinit();
+            const lg = try g.matmul(x[1], x[2]);
+            return if (r.gate_logit.ctx != null) self.rig.bytesOf(&.{ r.inds, r.norm_scores, r.gate_logit, lg }) else self.rig.bytesOf(&.{ r.inds, r.norm_scores, lg });
+        }
         return if (r.gate_logit.ctx != null) self.rig.bytesOf(&.{ r.inds, r.norm_scores, r.gate_logit }) else self.rig.bytesOf(&.{ r.inds, r.norm_scores });
     }
 };
@@ -1574,6 +1681,7 @@ fn routerDepth(_: Shape) usize {
 }
 
 const softmax_rule = "ids distinct and in range; a NaN expert is never picked, an +Inf key is picked first; a row holding NaN or +Inf gives NaN weights (MLX's softmax does), every other row finite weights";
+const fold_rule = "ids distinct and in range; a NaN expert is never picked, an +Inf key is picked first; a row holding NaN or +Inf gives NaN weights (MLX's softmax does)";
 const sigmoid_rule = "ids distinct and in range; a NaN expert is never picked (its key fails every compare); the sigmoid saturates +-Inf to 1 and 0, so every weight is finite";
 
 fn routerSpec(comptime name: []const u8, r: Router, served: []const Shape, replaces: ?[]const u8) spec.Spec {
@@ -1586,7 +1694,9 @@ fn routerSpec(comptime name: []const u8, r: Router, served: []const Shape, repla
         .depth = routerDepth,
         .out = host.elemOf(r.out_dt),
         .replaces = replaces,
-        .nan = .{ .stated = if (r.sigmoidArm()) sigmoid_rule else softmax_rule },
+        // The fold's `fctr` input is the slice-arrival counter the kernel increments.
+        .in_place = r.fh > 0,
+        .nan = .{ .stated = if (r.sigmoidArm()) sigmoid_rule else if (r.fh > 0) fold_rule else softmax_rule },
         // k: the experts against the threadgroup (one thread an expert up to 256, then strided).
         .tiles = .{ .{}, .{}, .{ .size = 256, .step = step, .min = step } },
         .served = served,
@@ -1629,6 +1739,12 @@ fn registerRouter(set: *kc.Set) !void {
         r.out_dt = .float32;
         r.norm = false;
         try addRouter(set, r, "router f32 (kolibri1 logit + bias)", &.{ .{ .rows = 1, .n = 6, .k = 384 }, .{ .rows = 256, .n = 6, .k = 384 } }, "kolibriRoutingChain" ++ by_id);
+        // The logits fold at its production window: K = 2048, N = 256, through
+        // the verify rows. The k-tile's least edge (32) is past its 16*N window,
+        // so the shapes gate also sees it decline.
+        try addRouter(set, Router.initFold(a, .softmax, 2048), "router bf16 (softmax, folded K=2048 logits)", &.{ .{ .rows = 1, .n = 8, .k = 256 }, .{ .rows = 4, .n = 8, .k = 256 }, .{ .rows = 8, .n = 8, .k = 256 } }, "Matmul+moeRoutingChain" ++ by_id);
+        // FH % 128 != 0: the GEMV's K tail path.
+        try addRouter(set, Router.initFold(a, .softmax, 1500), "router bf16 (softmax, folded K=1500 logits)", &.{ .{ .rows = 1, .n = 8, .k = 128 }, .{ .rows = 8, .n = 8, .k = 128 } }, "Matmul+moeRoutingChain" ++ by_id);
     }
 }
 

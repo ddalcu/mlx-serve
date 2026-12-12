@@ -355,26 +355,31 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     const inter: ?u32 = if (gsh.len == 3 and gsh[1] > 0) @intCast(gsh[1]) else if (cfg.moe_intermediate_size > 0) cfg.moe_intermediate_size else null;
     const down_qp = self.quantParamsHinted(mw.switch_down_w, mw.switch_down_s, inter);
 
-    const router_logits = if (router_override) |given| blk: {
-        var owned = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&owned, given));
-        break :blk owned;
-    } else try self.moeRouterLogits(router_x, mw);
-    defer _ = mlx.mlx_array_free(router_logits);
-
     // Top-K + softmax/renormalize as a single fused kernel (when compiled).
     // At decode and verify widths (1..8 rows) the shared-expert gate's logit rides the softmax
     // router kernel's idle simdgroups (`RouterMode.softmax_gate`), eliminating 1 matmul/layer.
     const gate_fold: ?RouterGate = blk: {
         if (router_override != null or skip_shared or mw.shared_gate_vec.ctx == null) break :blk null;
         if (qwen4Standin().moe_shared or qwen4Standin().moe_router) break :blk null;
-        const lsh = mlx.getShape(router_logits);
-        var rows: usize = 1;
-        for (lsh[0 .. lsh.len - 1]) |d| rows *= @intCast(d);
-        if (rows == 0 or rows > 8 or mlx.mlx_array_size(expert_x) != rows * mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
+        const gsz = mlx.mlx_array_size(mw.shared_gate_vec);
+        const esz = mlx.mlx_array_size(expert_x);
+        if (gsz == 0 or esz % gsz != 0) break :blk null;
+        const rows = esz / gsz;
+        if (rows == 0 or rows > 8) break :blk null;
         break :blk .{ .x = expert_x, .w = mw.shared_gate_vec };
     };
-    const routed = try self.computeMoeRouting(router_logits, gate_fold);
+    const routed = blk: {
+        if (router_override == null) {
+            if (try self.computeMoeRoutingFolded(router_x, mw, gate_fold)) |r| break :blk r;
+        }
+        const router_logits = if (router_override) |given| blk2: {
+            var owned = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&owned, given));
+            break :blk2 owned;
+        } else try self.moeRouterLogits(router_x, mw);
+        defer _ = mlx.mlx_array_free(router_logits);
+        break :blk try self.computeMoeRouting(router_logits, gate_fold);
+    };
     defer if (routed.gate_logit.ctx != null) {
         _ = mlx.mlx_array_free(routed.gate_logit);
     };
@@ -1316,6 +1321,32 @@ pub fn scaleExperts(self: *const Trunk, out: *mlx.mlx_array, scale: mlx.mlx_arra
     out.* = scaled;
 }
 
+/// The fused router with its logits matmul folded in: `moeRouterTopK` replicates MLX's
+/// `gemv_t` accumulation bit-for-bit, so the routing is what `moeRouterLogits` +
+/// `computeMoeRouting` emits — minus the Matmul dispatch and the view ops around it.
+/// Null wherever `qmatmulBits` would not dispatch that exact arm; the caller then builds
+/// the logits and routes the usual way.
+pub fn computeMoeRoutingFolded(self: *const Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights, gate: ?RouterGate) !?MoeRouting {
+    // The fold only takes a dense bf16 [in, out] router weight — moeRouterTopK
+    // declines that on dtype and shape itself, so a foreign-format or scaled
+    // pair never reaches the kernel.
+    const k: c_int = @intCast(self.config.num_experts_per_tok);
+    return try moeRouterTopK(
+        self.s,
+        router_x,
+        .{ .ctx = null },
+        k,
+        .softmax,
+        true,
+        1.0,
+        mlx.mlx_array_dtype(router_x),
+        0,
+        0,
+        gate,
+        .{ .x = router_x, .w = mw.router_w },
+    );
+}
+
 /// Apply the compiled MoE routing closure if available, else fall back.
 /// Returns owned `inds` + `norm_scores` — caller must free both.
 pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate) !MoeRouting {
@@ -1332,6 +1363,7 @@ pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate:
         0,
         0,
         gate,
+        null,
     )) |fused| return fused;
     if (self.compiled_moe_routing) |compiled| {
         const in_arr = [_]mlx.mlx_array{router_logits};

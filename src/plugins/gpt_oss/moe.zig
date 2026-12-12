@@ -76,7 +76,7 @@ pub fn compileRouting(w: *const Moe.Weights, s: ops.Stream) compiled.Closure {
 
 /// `[inds, scores]` owned by `g`: the fused router kernel, else the compiled chain, else the ops.
 fn route(w: *const Moe.Weights, g: *Graph, logits: Array) ![2]Array {
-    const r = (try router_kernel.moeRouterTopK(g.s, logits, .{ .ctx = null }, w.top_k, .softmax, true, 1.0, ops.dtype(logits), 0, 0, null)) orelse blk: {
+    const r = (try router_kernel.moeRouterTopK(g.s, logits, .{ .ctx = null }, w.top_k, .softmax, true, 1.0, ops.dtype(logits), 0, 0, null, null)) orelse blk: {
         if (w.route_fn.ctx != null) if (try compiled.apply(g, w.route_fn, &.{logits}, 2)) |o| return o;
         break :blk try routing.moeRoutingChain(logits, w.top_k, g.s);
     };

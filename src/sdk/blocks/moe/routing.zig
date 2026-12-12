@@ -209,6 +209,7 @@ pub fn groupLimitedRouting(
         n_group,
         topk_group,
         null,
+        null,
     )) |fused| return fused;
 
     // Router runs in fp32 (`router_dtype: "fp32"`).
