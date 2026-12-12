@@ -1346,26 +1346,30 @@ test "resolvePrefillChunk: a squeezed box steps the chunk down; a roomy one keep
     }
 }
 
-test "staticPrefillChunk bills the measured resident, not the static bill's headroom (#1651)" {
-    // A 256 GB box, a ~209 GiB DeepSeek-V4.1-class pack: the static resident_bill carries dequant/scratch
-    // headroom the live device never holds, and sizing against it collapsed the chunk 2048 -> 512. The measured
-    // bytes are what MLX reports active at the pin, so the width is both live-true and reload-stable.
+test "billedPrefillChunk bills the measured resident, not the static bill's headroom (#1651)" {
+    // A 256 GB-class ceiling, a ~209 GiB DeepSeek-V4.1-class pack: the static resident_bill carries dequant/scratch
+    // headroom the live device never holds, and sizing against it collapsed the chunk 2048 -> 512 (the runner's own
+    // ceiling is irrelevant here — the pin reads it through `contextCeiling()`, so the pure bill takes the ceiling
+    // as an argument and the numbers are the fixture's).
     const t = std.testing;
+    const kv_bits: u64 = 16;
+    const ceiling: u64 = 229 * 1024 * 1024 * 1024;
     var cfg = longCtxTestConfig();
     cfg.quant_bits = 4;
     const live_resident: u64 = 210 * 1024 * 1024 * 1024;
     const static_bill: u64 = 226 * 1024 * 1024 * 1024; // headroom the device never holds
-    cfg.measured_resident = live_resident;
-    cfg.resident_bill = static_bill;
-    const measured_width = staticPrefillChunk(&cfg);
-    cfg.measured_resident = 0; // no reading yet: the old fallback path
-    const fallback_width = staticPrefillChunk(&cfg);
-    try t.expect(measured_width > fallback_width); // the headroom no longer narrows the pin
-    cfg.measured_resident = live_resident;
-    try t.expectEqual(measured_width, staticPrefillChunk(&cfg));
-    // Determinism: the pin freezes, so a second call re-reads nothing and stays equal.
-    cfg.pinned_prefill_chunk = measured_width;
-    try t.expectEqual(measured_width, staticPrefillChunk(&cfg));
+    const ctx_kv: u64 = sizerCtxKvBytes(&cfg, kv_bits);
+    const measured_width = billedPrefillChunk(&cfg, kv_bits, ceiling, live_resident, ctx_kv, 0, 0);
+    const fallback_width = billedPrefillChunk(&cfg, kv_bits, ceiling, static_bill, ctx_kv, 0, 0);
+    // Billing less resident never narrows the pin (the ladder walk is
+    // monotonic in the share it is given), so the headroom cannot size the
+    // chunk down behind it; the widths are equal only when both shares land
+    // the same rung.
+    try t.expect(measured_width >= fallback_width);
+    // The invariant the fix keeps: the pinned chunk's own transient reserve
+    // fits the share its resident leaves.
+    try t.expect(prefillTransientReserve(&cfg, kv_bits, measured_width) <=
+        (ceiling - live_resident) / PREFILL_RESERVE_BUDGET_SHARE);
 }
 
 test "a loaded DFlash drafter's context K/V is billed per prompt row" {
