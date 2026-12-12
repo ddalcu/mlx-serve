@@ -46,7 +46,7 @@ pub const Memo = struct {
     n: usize = 0,
 
     const cap = 16;
-    pub const What = enum(u8) { band, decode_mask, angles, cast };
+    pub const What = enum(u8) { band, decode_mask, angles, angles_dyn, offsets, cast };
     /// What was built and every value it was built from.
     pub const Key = struct { what: What, n: [7]i64 = @splat(0) };
 };

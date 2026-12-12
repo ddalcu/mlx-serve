@@ -227,6 +227,63 @@ pub fn ropeAngleRows(
     return flat;
 }
 
+/// `[slots * rows * rd]` cos|sin rows for a batched decode or verify: slot `i`'s row `j` sits at
+/// position `offsets[i] + j`, exactly as `mlx_fast_rope_dynamic` stamps the real `[B, H, S, rd]`
+/// tensor. Built once per forward — per-slot offsets do not fit the scalar-offset cache key.
+pub fn ropeAngleRowsDyn(
+    s: mlx.mlx_stream,
+    rd: c_int,
+    base: mlx.mlx_optional_float,
+    freqs: mlx.mlx_array,
+    offsets: mlx.mlx_array,
+    slots: c_int,
+    rows: c_int,
+    allocator: std.mem.Allocator,
+    scale: f32,
+) !mlx.mlx_array {
+    const n: usize = @intCast(rd);
+    const total: usize = @intCast(slots * rows);
+    const buf = try allocator.alloc(f32, n * total);
+    defer allocator.free(buf);
+    for (buf, 0..) |*v, i| v.* = if ((i % n) < n / 2) 1.0 else 0.0;
+    const shape = [_]c_int{ slots, 1, rows, rd };
+    const probe = mlx.mlx_array_new_data(buf.ptr, &shape, 4, .float32);
+    defer _ = mlx.mlx_array_free(probe);
+    var rotated = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rotated);
+    try mlx.check(mlx.mlx_fast_rope_dynamic(&rotated, probe, rd, false, base, scale, offsets, freqs, s));
+    var flat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(flat);
+    const flat_shape = [_]c_int{slots * rows * rd};
+    try mlx.check(mlx.mlx_reshape(&flat, rotated, &flat_shape, 1, s));
+    return flat;
+}
+
+test "rope angle rows dyn: per-slot rows match the scalar table" {
+    const host = @import("../../testing/kernel_contract/host.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = std.testing.allocator;
+    const rd: c_int = 64;
+    const base = mlx.mlx_optional_float{ .value = 10000.0, .has_value = true };
+    const no_freqs = mlx.mlx_array{ .ctx = null };
+    const offs = [_]i32{ 7, 4091 };
+    const offs_arr = mlx.mlx_array_new_data(&offs, &[_]c_int{2}, 1, .int32);
+    defer _ = mlx.mlx_array_free(offs_arr);
+    const rows: usize = 3;
+    const dyn = try ropeAngleRowsDyn(s, rd, base, no_freqs, offs_arr, 2, @intCast(rows), a, 1.0);
+    defer _ = mlx.mlx_array_free(dyn);
+    const got = try host.read(a, dyn, s);
+    defer a.free(got);
+    for ([_]i32{ 7, 4091 }, 0..) |off, i| {
+        const ref = try ropeAngleRows(s, rd, base, no_freqs, off, @intCast(rows), a, 1.0, 1.0);
+        defer _ = mlx.mlx_array_free(ref);
+        const want = try host.read(a, ref, s);
+        defer a.free(want);
+        try std.testing.expectEqualSlices(f64, want, got[i * rows * 64 ..][0 .. rows * 64]);
+    }
+}
+
 // ── Fused QK-norm+RoPE, hd-256 (mlxfast-challenge qwen35_attention_qk_rms_rope port) ──
 //
 // The hd-128 kernel above never fires on qwen3.5/3.6 full-attention layers
