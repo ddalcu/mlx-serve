@@ -118,7 +118,7 @@ pub fn hy3RoutingClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vect
 pub fn computeHy3Routing(self: *const Transformer, router_logits: mlx.mlx_array, expert_bias: mlx.mlx_array) !MoeRouting {
     if (self.config.moe_logit_select) {
         const k: c_int = @intCast(self.config.num_experts_per_tok);
-        if (try moeRouterTopK(self.s, router_logits, expert_bias, k, .logit_bias, false, 1.0, .float32, 0, 0, null)) |fused| return fused;
+        if (try moeRouterTopK(self.s, router_logits, expert_bias, k, .logit_bias, false, 1.0, .float32, 0, 0, null, null)) |fused| return fused;
         return kolibriRoutingChain(router_logits, expert_bias, k, self.s);
     }
     // Group-limited ("noaux_tc") selection is the same sigmoid+bias chain
@@ -148,6 +148,7 @@ pub fn computeHy3Routing(self: *const Transformer, router_logits: mlx.mlx_array,
         .bfloat16,
         0,
         0,
+        null,
         null,
     )) |fused| return fused;
     if (self.compiled_hy3_routing) |compiled| {
@@ -192,6 +193,7 @@ pub fn computeMoeRouting(self: *const Transformer, router_logits: mlx.mlx_array,
         0,
         0,
         gate,
+        null,
     )) |fused| return fused;
     if (self.compiled_moe_routing) |compiled| {
         const in_arr = [_]mlx.mlx_array{router_logits};

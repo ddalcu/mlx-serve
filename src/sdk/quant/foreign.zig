@@ -31,6 +31,14 @@ pub fn register(f: Format) error{TooManyFormats}!void {
     r.n += 1;
 }
 
+/// Whether `linear`/`gather` would take the pair: a format stores it.
+pub fn claims(w: mlx.mlx_array, sc: mlx.mlx_array) bool {
+    inline for (builtin_formats) |f| if (f.claims(w, sc)) return true;
+    const r = &registry;
+    for (r.items[0..r.n]) |f| if (f.claims(w, sc)) return true;
+    return false;
+}
+
 /// `x @ w^T` through the format that stores (w, sc), or null when none does.
 pub fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
     inline for (builtin_formats) |f| if (f.claims(w, sc)) return try f.linear(x, w, sc, s);

@@ -7,9 +7,7 @@ threadgroup float rk[NE];
 threadgroup uint sel[NK];
 {s}
 size_t rbase = (size_t)row * (size_t)NE;
-for (uint e = tid; e < NE; e += TG) {{
 {s}
-}}
 threadgroup_barrier(mem_flags::mem_threadgroup);
 {s}
 // Selection runs on simdgroup 0 only: K rounds of "max, then mask".
