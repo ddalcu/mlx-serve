@@ -210,6 +210,37 @@ const ple_launch: metal.Launch = .{
     .m2 = 1024,
 };
 
+// Planted control: ignores the F16 scale arm (`params[86] == 2`) and reads scales/biases as BF16.
+const bad_f16_ple_source: [:0]const u8 = blk: {
+    @setEvalBranchQuota(20_000);
+    const src = ple_gpu.SOURCE;
+    const needle = "(params[86] == 2)";
+    const repl = "(false)";
+    const idx1 = std.mem.indexOf(u8, src, needle) orelse @compileError("needle missing in ple_gather.metal");
+    const idx2 = std.mem.indexOfPos(u8, src, idx1 + needle.len, needle) orelse @compileError("second needle missing in ple_gather.metal");
+    break :blk src[0..idx1] ++ repl ++ src[idx1 + needle.len .. idx2] ++ repl ++ src[idx2 + needle.len ..];
+};
+const bad_f16_ple_launch: metal.Launch = .{
+    .name = "msv_ple_gather_bad_f16",
+    .inputs = &.{ "table", "ids", "prev", "params" },
+    .outputs = &.{"out"},
+    .source = bad_f16_ple_source,
+    .header = ple_gpu.HEADER,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+/// Independent IEEE-754 binary16 -> float64 decoding (does not share the host dequantizer).
+fn f16BitsToF64(raw: u16) f64 {
+    const sign: f64 = if ((raw & 0x8000) != 0) -1.0 else 1.0;
+    const exp: i32 = @intCast((raw >> 10) & 0x1F);
+    const mant: f64 = @floatFromInt(raw & 0x3FF);
+    if (exp == 0) return sign * (mant / 1024.0) * std.math.pow(f64, 2.0, -14.0);
+    if (exp == 31) return if (mant == 0) sign * std.math.inf(f64) else std.math.nan(f64);
+    return sign * (1.0 + mant / 1024.0) * std.math.pow(f64, 2.0, @as(f64, @floatFromInt(exp - 15)));
+}
+
 /// The test tables: 1000 unigrams, trigrams, 4 heads an order (8 heads), 64 dims, eos 999.
 const PLE_VOCAB = 1000;
 const PLE_EOS = 999;
@@ -220,8 +251,9 @@ const PleGather = struct {
     launch: *const metal.Launch = &ple_launch,
     hash: qwen4.NgramHash,
     batch: usize = 1,
-    /// One table per served width (4, 8 and 16 bits), written on first use.
-    tables: [3]?ple_gpu.Fixture = .{ null, null, null },
+    scale_f16: bool = false,
+    /// One table per served width (4, 6, 8 and 16 bits), written on first use.
+    tables: [4]?ple_gpu.Fixture = .{ null, null, null, null },
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     ids: []u32 = &.{},
@@ -237,6 +269,13 @@ const PleGather = struct {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a), .batch = batch, .hash = qwen4.NgramHash.init(PLE_VOCAB, 3, 4, 500, 1, 1234, 0, PLE_EOS) catch unreachable };
     }
 
+    fn initF16(a: std.mem.Allocator, bad_control: bool) PleGather {
+        var g = initBatched(a, 1);
+        g.scale_f16 = true;
+        if (bad_control) g.launch = &bad_f16_ple_launch;
+        return g;
+    }
+
     pub fn deinit(self: *PleGather) void {
         for (&self.tables) |*t| if (t.*) |*f| f.deinit();
         self.host.deinit(self.rig.a);
@@ -247,15 +286,16 @@ const PleGather = struct {
     fn slot(bits: usize) ?usize {
         return switch (bits) {
             4 => 0,
-            8 => 1,
-            16 => 2,
+            6 => 1,
+            8 => 2,
+            16 => 3,
             else => null,
         };
     }
 
     fn table(self: *PleGather) !*qwen4.NgramTable {
         const i = slot(self.shape.k).?;
-        if (self.tables[i] == null) self.tables[i] = try ple_gpu.writeFixture(@intCast(self.shape.k), self.hash.total_rows, PLE_DIM, 32, 0x91e + i);
+        if (self.tables[i] == null) self.tables[i] = try ple_gpu.writeFixtureWithDtype(@intCast(self.shape.k), self.hash.total_rows, PLE_DIM, 32, 0x91e + i, self.scale_f16);
         return &self.tables[i].?.table;
     }
 
@@ -345,9 +385,42 @@ const PleGather = struct {
     }
 
     pub fn check(self: *PleGather, _: spec.Gate) !?[]const u8 {
-        const want = try self.replaced();
-        if (!std.mem.eql(u8, want, self.rig.outputBytes())) return "a row differs from the host gather's bits";
+        const want = if (self.scale_f16) try self.f64RefRows() else try self.replaced();
+        if (!std.mem.eql(u8, want, self.rig.outputBytes())) return "a row differs from the reference bits";
         return null;
+    }
+
+    /// Independent float64 dequantization directly from raw table bytes for F16-affine verification.
+    fn f64RefRows(self: *PleGather) ![]const u8 {
+        const t = try self.table();
+        const alloc = self.arena.allocator();
+        const ctx_len = self.hash.ngram_size - 1;
+        const mask: u64 = (@as(u64, 1) << @intCast(t.bits)) - 1;
+        self.host.clearRetainingCapacity();
+        const row_ids = try alloc.alloc(i64, self.shape.rows * self.hash.n_heads);
+        for (0..self.batch) |b| {
+            self.hash.rowIds(self.prev_buf[b * ctx_len ..][0..ctx_len], self.ids[b * self.shape.rows ..][0..self.shape.rows], row_ids);
+            for (row_ids) |rid| {
+                const r: usize = @intCast(rid);
+                const w_base = t.w_off + r * @as(usize, t.wcols) * 4;
+                const s_base = t.s_off + r * @as(usize, t.scols) * 2;
+                const b_base = t.b_off + r * @as(usize, t.scols) * 2;
+                for (0..t.dim) |col| {
+                    const bit_off = col * t.bits;
+                    const word_off = w_base + (bit_off / 32) * 4;
+                    const shift: u6 = @intCast(bit_off % 32);
+                    var v: u64 = std.mem.readInt(u32, t.map[word_off..][0..4], .little);
+                    if (shift + t.bits > 32) v |= @as(u64, std.mem.readInt(u32, t.map[word_off + 4 ..][0..4], .little)) << 32;
+                    const q: f64 = @floatFromInt((v >> shift) & mask);
+                    const g = col / t.group_size;
+                    const sc = f16BitsToF64(std.mem.readInt(u16, t.map[s_base + g * 2 ..][0..2], .little));
+                    const bi = f16BitsToF64(std.mem.readInt(u16, t.map[b_base + g * 2 ..][0..2], .little));
+                    const bf16 = qwen4.bf16Rne(@floatCast(q * sc + bi));
+                    try self.host.appendSlice(self.rig.a, std.mem.asBytes(&bf16));
+                }
+            }
+        }
+        return self.host.items;
     }
 
     /// `NgramHash.rowIds` + `NgramTable.gather` + `bf16Rne` on the host, over the same ids and history.
@@ -437,6 +510,26 @@ pub fn register(set: *kc.Set) !void {
         // Heterogeneous 3-slot batch: 1-token decode and 2-token verify across 4/8/16-bit tables.
         .served = &.{ .{ .rows = 1, .n = 512, .k = 4 }, .{ .rows = 2, .n = 512, .k = 4 }, .{ .rows = 2, .n = 512, .k = 8 }, .{ .rows = 2, .n = 512, .k = 16 } },
     }, null);
+    try set.add(PleGather, .initF16(set.a, false), .{
+        .name = "ple_gather f16-affine (n-gram hash, row gather, f16 scale/bias dequant)",
+        .accum = .none,
+        .depth = none,
+        .out = .bf16,
+        .replaces = "NgramHash.rowIds -> NgramTable.gather (F16 scales/biases) -> bf16Rne",
+        .nan = .{ .stated = "tables hold finite normal f16 scales/biases by construction; eos ids cut every n-gram as rowIds does" },
+        .tiles = .{ .{ .size = 256 }, .{}, .{} },
+        .served = &.{ .{ .rows = 1, .n = 512, .k = 4 }, .{ .rows = 4, .n = 512, .k = 4 }, .{ .rows = 1, .n = 512, .k = 6 }, .{ .rows = 4, .n = 512, .k = 6 } },
+    }, null);
+    try set.add(PleGather, .initF16(set.a, true), .{
+        .name = "ple_gather f16-affine control (reads f16 scale as bf16)",
+        .accum = .none,
+        .depth = none,
+        .out = .bf16,
+        .replaces = "NgramHash.rowIds -> NgramTable.gather (F16 scales/biases) -> bf16Rne",
+        .nan = .{ .stated = "tables hold finite normal f16 scales/biases by construction; eos ids cut every n-gram as rowIds does" },
+        .tiles = .{ .{ .size = 256 }, .{}, .{} },
+        .served = &.{ .{ .rows = 1, .n = 512, .k = 4 }, .{ .rows = 1, .n = 512, .k = 6 } },
+    }, .shapes);
     try @import("contract_affine4.zig").register(set);
     try @import("contract_qsa_gather.zig").register(set);
     try @import("contract_qsa_attn.zig").register(set);
@@ -451,7 +544,7 @@ test "kernel contract qwen4_exp: each declared launch is the shipped wrapper's, 
     var set = kc.Set.init(a);
     defer set.deinit();
     try register(&set);
-    inline for (.{ PoolRope, PleGather, PleGather }, 0..) |T, i| {
+    inline for (.{ PoolRope, PleGather, PleGather, PleGather }, 0..) |T, i| {
         const k = set.kernels.items[i];
         const p: *T = @ptrCast(@alignCast(k.ctx));
         for (k.spec.served) |shape| {
@@ -462,6 +555,38 @@ test "kernel contract qwen4_exp: each declared launch is the shipped wrapper's, 
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
     }
+}
+
+test "kernel contract qwen4_exp: ple_gather f16-affine passes gates 1-4 at 4 and 6 bits and catches bf16-scale control" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try set.add(PleGather, .initF16(a, false), .{
+        .name = "ple_gather f16-affine (4 and 6 bit)",
+        .accum = .none,
+        .depth = none,
+        .out = .bf16,
+        .replaces = "NgramHash.rowIds -> NgramTable.gather (F16 scales/biases) -> bf16Rne",
+        .nan = .{ .stated = "tables hold finite normal f16 scales/biases by construction; eos ids cut every n-gram as rowIds does" },
+        .tiles = .{ .{ .size = 256 }, .{}, .{} },
+        .served = &.{ .{ .rows = 1, .n = 512, .k = 4 }, .{ .rows = 4, .n = 512, .k = 4 }, .{ .rows = 1, .n = 512, .k = 6 }, .{ .rows = 4, .n = 512, .k = 6 } },
+    }, null);
+    try set.add(PleGather, .initF16(a, true), .{
+        .name = "ple_gather f16-affine control (reads f16 scale as bf16)",
+        .accum = .none,
+        .depth = none,
+        .out = .bf16,
+        .replaces = "NgramHash.rowIds -> NgramTable.gather (F16 scales/biases) -> bf16Rne",
+        .nan = .{ .stated = "tables hold finite normal f16 scales/biases by construction; eos ids cut every n-gram as rowIds does" },
+        .tiles = .{ .{ .size = 256 }, .{}, .{} },
+        .served = &.{ .{ .rows = 1, .n = 512, .k = 4 }, .{ .rows = 1, .n = 512, .k = 6 } },
+    }, .shapes);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xf16c, &t);
+    try std.testing.expectEqual(@as(usize, 1), t.passed);
+    try std.testing.expectEqual(@as(usize, 1), t.caught);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
 
 test {

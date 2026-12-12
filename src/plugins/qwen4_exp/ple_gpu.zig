@@ -345,13 +345,14 @@ fn randBf16(r: std.Random) u16 {
 }
 
 fn randF16(r: std.Random) u16 {
-    // Normal F16 values (exponent 2^-10 .. 2^8): finite, non-subnormal, distinct from BF16 bit layout.
+    // Normal F16 values (exponent 2^-10 .. 2^8) with low mantissa bit set: outside BF16's 7-bit
+    // mantissa and distinct from BF16 exponent layout so reading as BF16 visibly corrupts output.
     const sign: u16 = @as(u16, r.int(u1)) << 15;
     const exp: u16 = r.intRangeAtMost(u16, 5, 23);
-    return sign | (exp << 10) | r.int(u10);
+    return sign | (exp << 10) | (r.int(u10) | 1);
 }
 
-fn writeFixtureWithDtype(bits: u32, rows: u64, dim: u32, gs: u32, seed: u64, scale_f16: bool) !Fixture {
+pub fn writeFixtureWithDtype(bits: u32, rows: u64, dim: u32, gs: u32, seed: u64, scale_f16: bool) !Fixture {
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
     const a = testing.allocator;
