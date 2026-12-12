@@ -454,6 +454,8 @@ pub const Dsv41Model = struct {
     gpa: std.mem.Allocator,
     s: S,
     cfg: Config,
+    /// Pack config before TP slicing: cache layout identity hashes this so entries import across TP widths.
+    whole_cfg: Config,
     act: mlx.mlx_dtype,
     embed: Lin,
     /// the embedding rows read from the pack at each lookup (`embed` unset).
@@ -1994,6 +1996,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .gpa = gpa,
         .s = s,
         .cfg = cfg.*,
+        .whole_cfg = whole.*,
         .act = opts.act,
         .embed = undefined,
         .head = undefined,
@@ -7096,11 +7099,11 @@ fn cacheSetting(h: *std.hash.Wyhash, value: anytype) void {
     }
 }
 
-fn cacheLayout(m: *const Dsv41Model) !cache_codec.Layout {
+fn cacheLayoutFor(m: *const Dsv41Model, cfg: Config) !cache_codec.Layout {
     if (m.n_layers > 64) return error.Dsv41CacheGeometry;
     var h = std.hash.Wyhash.init(0x4141);
     // Hash values rather than struct padding or the model_type slice's process-local address.
-    cacheSetting(&h, m.cfg);
+    cacheSetting(&h, cfg);
     std.hash.autoHash(&h, .{ m.n_mtp, m.ds_block, m.span, m.moe_rows, m.ced_split, m.ced_min_skip, m.hc_tg, m.topk_tg, m.qat_off, m.attn_f16, m.head.qp });
     var l: cache_codec.Layout = .{
         .layers = m.n_layers,
@@ -7119,8 +7122,22 @@ fn cacheLayout(m: *const Dsv41Model) !cache_codec.Layout {
     return l;
 }
 
+fn cacheLayout(m: *const Dsv41Model) !cache_codec.Layout {
+    return cacheLayoutFor(m, m.whole_cfg);
+}
+
+fn decodeSnapshotPlan(m: *const Dsv41Model, header: []const u8) !cache_codec.Plan {
+    return cache_codec.Plan.decode(try cacheLayout(m), header) catch |err| {
+        if (err == error.Dsv41CacheHeader and m.tp != null) {
+            // Preserve pre-change TP2/TP4 SSD records whose header hashed the sliced `m.cfg`.
+            return cache_codec.Plan.decode(try cacheLayoutFor(m, m.cfg), header);
+        }
+        return err;
+    };
+}
+
 pub fn snapshotImportPlan(m: *const Dsv41Model, header: []const u8) !cache_codec.Plan {
-    return cache_codec.Plan.decode(try cacheLayout(m), header);
+    return decodeSnapshotPlan(m, header);
 }
 
 fn checkSnapshotRows(r: ?Rows, expected: bool, used: usize, width: usize, dt: mlx.mlx_dtype) !void {
@@ -7267,7 +7284,7 @@ pub fn importSnapshot(m: *const Dsv41Model, gpa: std.mem.Allocator, ids: []const
     const had_error = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had_error);
     if (had_error) return error.Dsv41CacheMlxErrorPending;
-    const p = try cache_codec.Plan.decode(try cacheLayout(m), header);
+    const p = try decodeSnapshotPlan(m, header);
     if (ids.len != p.n) return error.Dsv41CacheBoundary;
     for (ids) |id| if (id >= m.vocab) return error.TokenPastVocabulary;
     const order = try p.validateArrays(arrays);
@@ -9968,6 +9985,7 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
         .gpa = gpa,
         .s = s,
         .cfg = .{},
+        .whole_cfg = .{},
         .act = .bfloat16,
         .embed = .{ .w = none },
         .head = .{ .w = none },
