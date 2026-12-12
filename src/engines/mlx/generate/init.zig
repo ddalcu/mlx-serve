@@ -65,6 +65,31 @@ const CheckpointSink = @import("../kv/cache_ops.zig").CheckpointSink;
 const intree = @import("../plugin/intree.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const plugin_settle = @import("../plugin/settle.zig");
+const distributed_mod = @import("../cluster/distributed.zig");
+
+/// Rank 0's active pipeline peer when `xfm` is served over `--dist pipeline` (generic `ModelTable.dist` or `qwen4_exp`).
+fn pipelinePeer(xfm: *const Transformer) ?*distributed_mod.Peer {
+    if (xfm.plugin) |b| if (b.dist_peer) |p| if (p.mode == .pipeline) return p;
+    if (intree.trunk(xfm)) |t| if (t.dist_peer) |p| if (p.mode == .pipeline) return p;
+    return null;
+}
+
+/// Whether a prompt prefill should open a FIFO rendezvous pipeline session (at least one cache-only chunk
+/// before the final logits span, no per-chunk logprobs or MTP history capture).
+pub fn pipelinePrefillEligible(has_pipe_peer: bool, prompt_logprobs: bool, mtp_active: bool, loop_end: usize) bool {
+    return has_pipe_peer and !prompt_logprobs and !mtp_active and loop_end > 0;
+}
+
+/// Enforces v1 pipeline scope exclusions at one chokepoint: single-slot only, no prefix-cache
+/// checkpointing/write-through/salvage, no batched prefill rows, and no decode interleave.
+fn applyPipelineScopeLimits(options: *InitOptions, is_pipeline: bool) void {
+    if (!is_pipeline) return;
+    options.ssm_checkpoint_stride = 0;
+    options.prefill_rows = null;
+    options.cancelled_checkpoint_sink = null;
+    options.write_through_hook = null;
+    options.interleave_hook = null;
+}
 
 /// The most rows a spec round's verify writes past its last accepted token: an MTP chain at its deepest, or a DFlash
 /// block.
@@ -284,6 +309,8 @@ pub fn initWithOptions(
         for (ssm_checkpoints.items) |*cp| cp.deinit(allocator);
         ssm_checkpoints.deinit(allocator);
     }
+    const pipe_peer = pipelinePeer(xfm);
+    applyPipelineScopeLimits(&options, pipe_peer != null);
     const has_vision = ctx.vision_embeddings != null;
     const want_ssm_cp = shouldCheckpointSsmPrefill(
         options.ssm_checkpoint_stride,
@@ -406,6 +433,8 @@ pub fn initWithOptions(
         .width_min = @intCast(PREFILL_CHUNK),
         .width_max = @intCast(PREFILL_CHUNK),
     };
+    var pipe_session_open = false;
+    errdefer if (pipe_session_open) pipe_peer.?.abortPrefillPipeline();
 
     if (final_start > 0) {
         const prefix_len = prompt_ids.len - 1;
@@ -460,6 +489,11 @@ pub fn initWithOptions(
             (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
             try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null);
 
+        if (pipelinePrefillEligible(pipe_peer != null, options.prompt_logprobs != null, mtp_active, loop_end)) {
+            pipe_peer.?.beginPrefillPipeline();
+            pipe_session_open = true;
+        }
+
         var pos: usize = 0;
         if (options.prefill_expected) |e| e.store(@intCast(loop_end), .monotonic);
         while (pos < loop_end) {
@@ -468,15 +502,7 @@ pub fn initWithOptions(
             // the KV built so far is freed with the slot.
             if (options.cancel_flag) |cf| {
                 if (cf.load(.acquire)) {
-                    // Salvage the chunk loop's progress: `forwarded` is
-                    // the authoritative length (cache.step only advances
-                    // when init completes), the stride checkpoints ride
-                    // for hybrid restore (they die with the failed
-                    // construction otherwise). toOwnedSlice empties the
-                    // local list so the errdefer frees nothing (on OOM
-                    // the items stay and the errdefer cleans up — the
-                    // sink keeps the length, the commit declines the
-                    // checkpoints only).
+                    // Salvage the chunk loop's progress so the caller can commit a partial prefix.
                     if (options.cancelled_checkpoint_sink) |sink| {
                         sink.forwarded = ssm_cp_offset + pos;
                         if (ssm_checkpoints.items.len > 0) {
@@ -540,11 +566,14 @@ pub fn initWithOptions(
             };
             errdefer ctx.no_logits = false;
             ctx.no_logits = options.prompt_logprobs == null and !mtp_capture and end < loop_end;
+            const saved_skip_lm_head = ctx.skip_lm_head;
+            if (pipe_session_open) ctx.skip_lm_head = true;
             const chunk_logits = if (mtp_capture) blk: {
                 var last_unused = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(last_unused);
                 break :blk try xfm.forwardWithCaptureAll(&ctx, chunk_input, &last_unused, &chunk_hidden_all);
             } else try xfm.forwardWith(&ctx, chunk_input);
+            ctx.skip_lm_head = saved_skip_lm_head;
             ctx.no_logits = false;
             if (options.prompt_logprobs) |out| promptLogprobs(allocator, chunk_logits, prompt_ids[pos + 1 .. end + 1], options.logprobs_n, xfm.s, out) catch |err| {
                 _ = mlx.mlx_array_free(chunk_logits);
@@ -894,6 +923,16 @@ pub fn initWithOptions(
             ctx.cp_sink = &prompt_cp_sink;
         }
     }
+    if (pipe_session_open) {
+        if (options.cancel_flag) |cf| if (cf.load(.acquire)) return error.Cancelled;
+        if (n_chunks == 0) {
+            // Single-chunk folded prompt: drop the unstarted session and run a normal synchronous hop.
+            pipe_peer.?.abortPrefillPipeline();
+            pipe_session_open = false;
+        } else {
+            pipe_peer.?.pipeReturnNext();
+        }
+    }
     const raw_logits = if (tail_mtp_capture) blk: {
         has_captured_hidden = true;
         break :blk try xfm.forwardWithCaptureAll(&ctx, last_input, &captured_hidden, &tail_hidden_all);
@@ -901,6 +940,14 @@ pub fn initWithOptions(
         has_captured_hidden = true;
         break :blk try xfm.forwardWithCapture(&ctx, last_input, &captured_hidden);
     } else try xfm.forwardWith(&ctx, last_input);
+    errdefer if (has_captured_hidden) {
+        _ = mlx.mlx_array_free(captured_hidden);
+    };
+    if (pipe_session_open) {
+        pipe_session_open = false;
+        errdefer _ = mlx.mlx_array_free(raw_logits);
+        try pipe_peer.?.endPrefillPipeline();
+    }
     if (folded_at > 0 and want_ssm_cp and prompt_cps.next == 0)
         log.warn("[prefill] {s} filed no checkpoint at {d}: the next turn re-forwards past it\n", .{ xfm.config.model_type, fold_spans[0] });
     // The progress the chunk loop publishes at its end.
@@ -1015,10 +1062,6 @@ pub fn initWithOptions(
             },
         );
     }
-    errdefer if (has_captured_hidden) {
-        _ = mlx.mlx_array_free(captured_hidden);
-    };
-
     // The rows a restore at the prompt's end reads from the sliding rings: decode moves the rings past them. A hybrid
     // restores at a checkpoint, so its rows end at the last one.
     var ring_tail: ?KVCacheSnapshot = null;
@@ -1368,4 +1411,160 @@ test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {
     var gen = try initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{ .skip_lazy_preforward = true });
     defer gen.deinit(a);
     try testing.expectEqual(xfm.suppress_mask_cjk.?.ctx, gen.sampling.suppress_mask.?.ctx);
+}
+
+test "initWithOptions: pipeline prefill eligibility, peer detection, and clean cancel without checkpoint salvage" {
+    try testing.expect(pipelinePrefillEligible(true, false, false, 16));
+    try testing.expect(!pipelinePrefillEligible(false, false, false, 16));
+    try testing.expect(!pipelinePrefillEligible(true, true, false, 16));
+    try testing.expect(!pipelinePrefillEligible(true, false, true, 16));
+    try testing.expect(!pipelinePrefillEligible(true, false, false, 0));
+
+    if (mlx.noGpuBackend()) return;
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try dflash_mod.TinyFix.writeTrunk(io, tmp.dir, path, s);
+    var cfg = try model_mod.parseConfig(io, a, path);
+    defer cfg.deinit(a);
+    var xfm = try plugin_driver.load(io, a, &cfg, path, s);
+    defer xfm.deinit();
+
+    var fake_peer: distributed_mod.Peer = .{
+        .link = .{ .group = undefined, .rank = 0, .size = 4 },
+        .mode = .tensor,
+        .model = "/m/Toy",
+        .split = null,
+    };
+    const prev_peer = xfm.plugin.?.dist_peer;
+    defer xfm.plugin.?.dist_peer = prev_peer;
+    try testing.expect(pipelinePeer(&xfm) == null);
+    xfm.plugin.?.dist_peer = &fake_peer;
+    try testing.expect(pipelinePeer(&xfm) == null);
+    fake_peer.mode = .pipeline;
+    try testing.expect(pipelinePeer(&xfm) == &fake_peer);
+
+    // 1. Pre-chunk cancel with non-zero ssm_checkpoint_pos_offset proves cancelled_checkpoint_sink is suppressed
+    //    (deleting the scope guard would write sink.forwarded == 16 instead of 0).
+    var cancelled = std.atomic.Value(bool).init(true);
+    var sink: @import("options.zig").CancelledCheckpointSink = .{ .forwarded = 0 };
+    defer sink.deinit();
+    var interleave_calls: u32 = 0;
+    var wt_calls: u32 = 0;
+    const Hooks = struct {
+        fn interleave(ctx_ptr: *anyopaque) void {
+            const p: *u32 = @ptrCast(@alignCast(ctx_ptr));
+            p.* += 1;
+        }
+        fn writeThrough(ctx_ptr: *anyopaque, _: usize, _: []const SSMCheckpoint) void {
+            const p: *u32 = @ptrCast(@alignCast(ctx_ptr));
+            p.* += 1;
+        }
+    };
+    var tok: Tokenizer = undefined;
+    const prompt = [_]u32{ 3, 7, 1, 5, 2, 9 };
+    try testing.expectError(error.Cancelled, initWithOptions(io, a, &xfm, &tok, &prompt, 4, .{ .temperature = 0 }, &.{}, .{
+        .skip_lazy_preforward = true,
+        .ssm_checkpoint_pos_offset = 16,
+        .cancel_flag = &cancelled,
+        .cancelled_checkpoint_sink = &sink,
+        .write_through_hook = .{ .ctx = &wt_calls, .call = Hooks.writeThrough },
+        .interleave_hook = .{ .ctx = &interleave_calls, .call = Hooks.interleave },
+    }));
+    try testing.expect(fake_peer.pipe == null);
+    try testing.expectEqual(@as(usize, 0), sink.forwarded);
+    try testing.expectEqual(@as(u32, 0), wt_calls);
+    try testing.expectEqual(@as(u32, 0), interleave_calls);
+
+    // 2. Entering chunk 0 through DistHooks.serve proves beginPrefillPipeline() opens fake_peer.pipe,
+    //    cache-only chunk sets ctx.skip_lm_head = true (f.logits == .none, f.want_hidden == true even on
+    //    the final cache-only chunk where ctx.no_logits == false), and errdefer aborts the session on error.
+    {
+        const abi = @import("../../../abi/plugin.zig");
+        const RouteModel = struct {
+            peer: *distributed_mod.Peer,
+            dist_calls: u32 = 0,
+            saw_pipe_open: bool = false,
+            saw_logits: abi.Logits = .all_rows,
+            saw_want_hidden: bool = false,
+
+            fn get(m: *anyopaque) *@This() {
+                return @ptrCast(@alignCast(m));
+            }
+            fn plan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+                return 0;
+            }
+            fn distServe(m: *anyopaque, f: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+                const self = get(m);
+                self.dist_calls += 1;
+                self.saw_pipe_open = self.peer.pipe != null;
+                self.saw_logits = f.logits;
+                self.saw_want_hidden = f.want_hidden;
+                return abi.Verdict.refuse(.failed, "stop before RDMA hop");
+            }
+            const dist_hooks: abi.DistHooks = .{ .plan = &plan, .serve = &distServe };
+            const cache_hooks: abi.CacheHooks = .{};
+            const weight_hooks: abi.WeightHooks = .{};
+            const table: abi.ModelTable = .{
+                .name = .of("pipe_init_fixture"),
+                .claims = undefined,
+                .parse = undefined,
+                .free_parsed = undefined,
+                .bill = undefined,
+                .load = undefined,
+                .unload = undefined,
+                .forward = undefined,
+                .cache = &cache_hooks,
+                .dist = &dist_hooks,
+                .weights = &weight_hooks,
+            };
+        };
+        var rm: RouteModel = .{ .peer = &fake_peer };
+        const prev_table = xfm.plugin.?.table;
+        const prev_model = xfm.plugin.?.model;
+        defer {
+            xfm.plugin.?.table = prev_table;
+            xfm.plugin.?.model = prev_model;
+        }
+        xfm.plugin.?.table = &RouteModel.table;
+        xfm.plugin.?.model = &rm;
+
+        try testing.expectError(error.PluginForwardFailed, initWithOptions(io, a, &xfm, &tok, &prompt, 4, .{ .temperature = 0 }, &.{}, .{
+            .skip_lazy_preforward = true,
+        }));
+        try testing.expectEqual(@as(u32, 1), rm.dist_calls);
+        try testing.expect(rm.saw_pipe_open);
+        try testing.expectEqual(abi.Logits.none, rm.saw_logits);
+        try testing.expect(rm.saw_want_hidden);
+        try testing.expect(fake_peer.pipe == null);
+    }
+
+    // 3. applyPipelineScopeLimits clears all five v1 scope exclusions under pipeline and preserves them otherwise.
+    {
+        var row_group: @import("../batched/prefill_rows.zig").Group = undefined;
+        var opts: InitOptions = .{
+            .ssm_checkpoint_stride = 2048,
+            .prefill_rows = &row_group,
+            .cancelled_checkpoint_sink = &sink,
+            .write_through_hook = .{ .ctx = &wt_calls, .call = Hooks.writeThrough },
+            .interleave_hook = .{ .ctx = &interleave_calls, .call = Hooks.interleave },
+        };
+        applyPipelineScopeLimits(&opts, false);
+        try testing.expectEqual(@as(u32, 2048), opts.ssm_checkpoint_stride);
+        try testing.expect(opts.prefill_rows != null);
+        try testing.expect(opts.cancelled_checkpoint_sink != null);
+        try testing.expect(opts.write_through_hook != null);
+        try testing.expect(opts.interleave_hook != null);
+
+        applyPipelineScopeLimits(&opts, true);
+        try testing.expectEqual(@as(u32, 0), opts.ssm_checkpoint_stride);
+        try testing.expect(opts.prefill_rows == null);
+        try testing.expect(opts.cancelled_checkpoint_sink == null);
+        try testing.expect(opts.write_through_hook == null);
+        try testing.expect(opts.interleave_hook == null);
+    }
 }
