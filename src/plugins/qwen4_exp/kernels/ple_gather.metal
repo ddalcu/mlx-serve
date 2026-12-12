@@ -42,6 +42,11 @@ if (params[86] != 0) {
   const float sc = e4m3 * as_type<float>(uint(params[85]));
   const uint u = as_type<uint>(e2m1 * sc);
   q16 = ushort((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+} else if (params[88] != 0) {
+  // F8_E4M3: one byte an element times the global scale, in NgramTable.dequantRow's order.
+  const uint b = uint(table[ulong(params[10]) + row * ulong(params[8]) * 4 + ulong(i)]);
+  const uint u = as_type<uint>(mlxserve_fp4_e4m3(b) * as_type<float>(uint(params[85])));
+  q16 = ushort((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 } else if (bits == 16) {
   q16 = ple_u16(table, ulong(params[10]) + (row * ulong(DIM) + ulong(i)) * 2);
 } else {
