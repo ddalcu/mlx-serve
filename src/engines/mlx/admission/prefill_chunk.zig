@@ -1350,10 +1350,9 @@ test "staticPrefillChunk bills the measured resident, not the static bill's head
     // A 256 GB box, a ~209 GiB DeepSeek-V4.1-class pack: the static resident_bill carries dequant/scratch
     // headroom the live device never holds, and sizing against it collapsed the chunk 2048 -> 512. The measured
     // bytes are what MLX reports active at the pin, so the width is both live-true and reload-stable.
-    const t = std::testing;
+    const t = std.testing;
     var cfg = longCtxTestConfig();
     cfg.quant_bits = 4;
-    const ceiling: u64 = 229 * 1024 * 1024 * 1024;
     const live_resident: u64 = 210 * 1024 * 1024 * 1024;
     const static_bill: u64 = 226 * 1024 * 1024 * 1024; // headroom the device never holds
     cfg.measured_resident = live_resident;
