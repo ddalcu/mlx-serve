@@ -215,7 +215,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
     }
     // The launch's GLP vector names one model the same way: a plugin that applies none is refused, never served bare.
-    if (glp.launchFor(params.model_dir) != null) {
+    if (glp.launchFor(params.model_dir)) |armed| {
+        defer glp.releaseVector(armed.vector);
         const pb = params.config.plugin.?;
         if (!pb.parsed.caps.glp) {
             log.err("[glp] {s} ({s}): this pack takes no GLP vector\n", .{ params.model_dir, pb.table.name.slice() });

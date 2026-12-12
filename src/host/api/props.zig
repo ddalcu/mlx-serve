@@ -334,7 +334,9 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(cluster_json);
     const plugins_json = try plugin_loader.processStatusJson(allocator, auth.peerIsLoopback(stream));
     defer allocator.free(plugins_json);
-    const glp_json = try glpPropsJson(allocator, glp_stack.launchFor(lm.path));
+    const glp_armed = glp_stack.launchFor(lm.path);
+    defer if (glp_armed) |armed| glp_stack.releaseVector(armed.vector);
+    const glp_json = try glpPropsJson(allocator, glp_armed);
     defer allocator.free(glp_json);
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());

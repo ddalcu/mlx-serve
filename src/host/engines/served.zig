@@ -84,7 +84,8 @@ pub const Served = struct {
     /// `open` on table `t`; an outside plugin's (`.plugin`) runs its own runtime on its own thread, or is refused.
     pub fn openTable(gpa: std.mem.Allocator, kind: Kind, t: *const abi.Engine, spec: Spec, progress: *load_progress.Progress, gauges: *Gauges, metrics: ?*metrics_mod.Metrics) !*Served {
         // A launch's GLP vector is never dropped: an engine beside MLX steers nothing, so the model is refused by name.
-        if (glp.launchFor(spec.model_dir) != null) {
+        if (glp.launchFor(spec.model_dir)) |armed| {
+            defer glp.releaseVector(armed.vector);
             log.err("[glp] {s}: {s} applies no GLP vector; serve the model on the MLX path or drop --glp\n", .{ spec.model_dir, displayName(kind) });
             return error.GlpUnsupported;
         }

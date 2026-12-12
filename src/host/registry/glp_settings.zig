@@ -114,6 +114,7 @@ pub fn listArm(model_dir: []const u8, config: *const model_mod.ModelConfig, io: 
             r.problem = try allocator.dupe(u8, if (err == error.GlpRefused) std.mem.sliceTo(&why, 0) else @errorName(err));
             continue;
         };
+        v.allocator = allocator;
         r.alpha = e.alpha orelse v.alpha_default;
     }
     const serves = if (config.plugin) |pb| pb.parsed.caps.glp else false;

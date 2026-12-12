@@ -238,6 +238,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     // The driver's load planned a Thunderbolt pair on the engine's config, and its map holds this Mac's part: the
     // same plan here (the plugin's own load applies it itself).
     const armed = glp_stack.launchFor(ctx.model_dir.slice());
+    defer if (armed) |a| glp_stack.releaseVector(a.vector);
     if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| {
         // Each Mac of a pair loads under its own launch: a vector armed here would steer this Mac's part alone.
         if (armed != null) {
@@ -607,15 +608,24 @@ fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
 /// resident.
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     out.* = shards;
-    if (glp_stack.launchFor(model_dir.slice())) |armed| out.* += @import("glp.zig").residentBytes(armed);
     const c = config.of(p);
-    if (!c.embedded_ngram) return .ok;
+    if (!c.embedded_ngram) {
+        if (glp_stack.launchFor(model_dir.slice())) |armed| {
+            defer glp_stack.releaseVector(armed.vector);
+            out.* += @import("glp.zig").residentBytes(armed);
+        }
+        return .ok;
+    }
     var mc = toModelConfig(gpa, c, null) catch |e| return Verdict.named(.failed, @errorName(e));
     defer mc.deinit(gpa);
     const spec = model.qwen4EmbeddedSpec(&mc) catch |e| return Verdict.named(.failed, @errorName(e));
     const info = (@import("qwen4_exp.zig").inspectEmbedded(model_dir.slice(), spec) catch |e| return Verdict.named(.failed, @errorName(e))) orelse return .ok;
     if (info.payload_bytes > shards) return Verdict.named(.failed, "InvalidEmbeddedNgramTable");
     out.* = shards - info.payload_bytes;
+    if (glp_stack.launchFor(model_dir.slice())) |armed| {
+        defer glp_stack.releaseVector(armed.vector);
+        out.* += @import("glp.zig").residentBytes(armed);
+    }
     return .ok;
 }
 

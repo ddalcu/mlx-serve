@@ -39,12 +39,18 @@ pub const Vector = struct {
     name: []const u8,
     /// `general.base_model.0.name`, else `glp.base_model`; empty when the file names none.
     base_model: []const u8,
+    base_revision: ?[]const u8 = null,
+    hash_declared: bool = false,
+    hash_verified: bool = false,
+    allocator: ?std.mem.Allocator = null,
+    refs: std.atomic.Value(usize) = .init(1),
 
     pub fn deinit(self: *Vector, a: std.mem.Allocator) void {
         a.free(self.layers);
         a.free(self.directions);
         a.free(self.name);
         a.free(self.base_model);
+        if (self.base_revision) |revision| a.free(revision);
     }
 
     /// Layer `n`'s unit direction, null when the vector does not steer it.
@@ -176,6 +182,12 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, served:
     const name = try a.dupe(u8, f.getString("general.name") orelse label);
     errdefer a.free(name);
     const base_model = try a.dupe(u8, f.getString("general.base_model.0.name") orelse f.getString("glp.base_model") orelse "");
+    errdefer a.free(base_model);
+    const base_revision = if (f.getString("general.base_model.0.revision") orelse f.getString("glp.base_revision")) |revision|
+        try a.dupe(u8, revision)
+    else
+        null;
+    const hash_declared = f.kv.contains("glp.content_sha256");
     return .{
         .hook = hook,
         .spec_version = spec_version,
@@ -185,6 +197,9 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, served:
         .alpha_default = alpha_default,
         .name = name,
         .base_model = base_model,
+        .base_revision = base_revision,
+        .hash_declared = hash_declared,
+        .hash_verified = hash_declared,
     };
 }
 
@@ -221,6 +236,20 @@ fn realMeta(f: *const gguf.File, key: []const u8, absent: f64) ?f64 {
 /// What arms a model: the vector and the alpha it applies at (`--glp-alpha` or the list's entry, else the file's own).
 pub const Armed = struct { vector: *const Vector, alpha: f32 };
 
+fn retainVector(vector: *const Vector) void {
+    _ = @constCast(vector).refs.fetchAdd(1, .monotonic);
+}
+
+/// Drop a reference returned by `launchFor`, or the global arm state's own.
+pub fn releaseVector(vector: *const Vector) void {
+    const mutable = @constCast(vector);
+    if (mutable.refs.fetchSub(1, .acq_rel) != 1) return;
+    if (mutable.allocator) |a| {
+        mutable.deinit(a);
+        a.destroy(mutable);
+    }
+}
+
 /// Where a model's arm came from.
 pub const ArmOrigin = enum { launch, settings };
 
@@ -237,18 +266,19 @@ const LaunchState = struct {
 
 pub const launch_shared = Shared(LaunchState, "glp_launch", .{}, @This());
 
-/// Startup (`main.zig`): what the launch armed for `model_dir`; none clears every arm. Nothing here is freed
-/// (process-lifetime).
+/// Startup (`main.zig`): what the launch armed for `model_dir`; none clears every arm.
 pub fn setLaunch(model_dir: []const u8, armed: ?Armed) void {
     const st = launch_shared.get();
     st.mutex.lock();
     defer st.mutex.unlock();
     if (armed == null) {
+        for (st.entries[0..st.n]) |e| releaseVector(e.armed.vector);
         st.n = 0;
         return;
     }
     // Its list's arm, if one was written first, leaves: one arm stands for a model.
-    remove(st, model_dir, .settings);
+    const previous = remove(st, model_dir, .settings);
+    defer if (previous) |old| releaseVector(old.vector);
     _ = put(st, .{ .model_dir = model_dir, .armed = armed.?, .origin = .launch });
 }
 
@@ -258,18 +288,29 @@ pub fn setSettings(model_dir: []const u8, armed: ?Armed) bool {
     const st = launch_shared.get();
     st.mutex.lock();
     defer st.mutex.unlock();
-    remove(st, model_dir, .settings);
-    const a = armed orelse return true;
-    for (st.entries[0..st.n]) |e| if (e.origin == .launch and dirMatches(e.model_dir, model_dir)) return false;
-    return put(st, .{ .model_dir = model_dir, .armed = a, .origin = .settings });
+    if (armed == null) {
+        const previous = remove(st, model_dir, .settings);
+        if (previous) |old| releaseVector(old.vector);
+        return true;
+    }
+    for (st.entries[0..st.n]) |e| if (e.origin == .launch and dirMatches(e.model_dir, model_dir)) {
+        const previous = remove(st, model_dir, .settings);
+        if (previous) |old| releaseVector(old.vector);
+        return false;
+    };
+    return put(st, .{ .model_dir = model_dir, .armed = armed.?, .origin = .settings });
 }
 
 /// What arms a load of `model_dir`, the launch's or its list's: null when neither does.
+/// The caller releases the vector after its synchronous use.
 pub fn launchFor(model_dir: []const u8) ?Armed {
     const st = launch_shared.get();
     st.mutex.lock();
     defer st.mutex.unlock();
-    for (st.entries[0..st.n]) |e| if (dirMatches(e.model_dir, model_dir)) return e.armed;
+    for (st.entries[0..st.n]) |e| if (dirMatches(e.model_dir, model_dir)) {
+        retainVector(e.armed.vector);
+        return e.armed;
+    };
     return null;
 }
 
@@ -283,21 +324,32 @@ pub fn armedOrigin(model_dir: []const u8) ?ArmOrigin {
 }
 
 fn put(st: *LaunchState, e: ArmEntry) bool {
-    remove(st, e.model_dir, e.origin);
-    if (st.n == max_armed) return false;
+    const previous = remove(st, e.model_dir, e.origin);
+    if (st.n == max_armed) {
+        if (previous) |old| if (old.vector != e.armed.vector) releaseVector(old.vector);
+        releaseVector(e.armed.vector);
+        return false;
+    }
+    // Re-arming the same vector transfers the old entry's reference to the
+    // new one; replacing it releases the old entry after the swap is known.
+    if (previous) |old| if (old.vector != e.armed.vector) releaseVector(old.vector);
     st.entries[st.n] = e;
     st.n += 1;
     return true;
 }
 
-fn remove(st: *LaunchState, model_dir: []const u8, origin: ArmOrigin) void {
+fn remove(st: *LaunchState, model_dir: []const u8, origin: ArmOrigin) ?Armed {
+    var previous: ?Armed = null;
     var i: u8 = 0;
     while (i < st.n) {
         if (st.entries[i].origin == origin and dirMatches(st.entries[i].model_dir, model_dir)) {
+            if (previous) |old| releaseVector(old.vector);
+            previous = st.entries[i].armed;
             st.n -= 1;
             st.entries[i] = st.entries[st.n];
         } else i += 1;
     }
+    return previous;
 }
 
 /// A layout-namespace suffix for the launch's vector on `model_dir` (hex, stable per vector and alpha), null when the
@@ -305,6 +357,7 @@ fn remove(st: *LaunchState, model_dir: []const u8, origin: ArmOrigin) void {
 /// apart.
 pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
     const armed = launchFor(model_dir) orelse return null;
+    defer releaseVector(armed.vector);
     var h = std.hash.Wyhash.init(0x676c_705f_6e73);
     h.update(&std.mem.toBytes(armed.alpha));
     h.update(std.mem.sliceAsBytes(armed.vector.layers));
