@@ -26,7 +26,7 @@ pub fn converted(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "model.layers.")) {
         return std.mem.indexOf(u8, name, ".nar_self_attn.") != null or std.mem.indexOf(u8, name, ".nar_mlp.") != null;
     }
-    const stacks = [_][]const u8{ "blocks.", "transformer_blocks.", "single_transformer_blocks.", "transformer.transformer_blocks.", "token_refiner.blocks.", "decoder.layers.", "flow_matching.estimator.transformer_blocks.", "flow_matching.estimator.transformer_blocks_2." };
+    const stacks = [_][]const u8{ "blocks.", "transformer_blocks.", "single_transformer_blocks.", "transformer.transformer_blocks.", "token_refiner.blocks.", "decoder.layers.", "flow_matching.estimator.transformer_blocks.", "flow_matching.estimator.transformer_blocks_2.", "model.transformer.layers." };
     const in_stack = for (stacks) |p| {
         if (std.mem.startsWith(u8, name, p)) break true;
     } else false;

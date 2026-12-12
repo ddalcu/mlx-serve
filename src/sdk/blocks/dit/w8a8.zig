@@ -1096,12 +1096,14 @@ test "w8a8 resident bytes re-bill each convertible linear at its int8 copy" {
         "decoder.layers.3.mlp.down_proj.weight",                    "transformer_blocks.4.ff_in.weight",
         "transformer_blocks.4.attn.to_out.0.weight",                "blocks.9.attn2.k.weight",
         "blocks.9.moe.shared.fc1.weight",                           "blocks.12.skip.linear.weight",
+        "model.transformer.layers.2.linear_attn.in_proj_qkv.weight", "model.transformer.layers.3.self_attn.o_proj.weight",
     }) |n| try testing.expect(converted(n));
     for ([_][]const u8{
         "transformer.patchify_proj.weight",                  "transformer.adaln_single.linear.weight",
         "encoder.lyric_encoder.layers.0.mlp.up_proj.weight", "decoder.condition_embedder.weight",
         "blocks.9.moe.experts.fc1.weight",                   "blocks.9.moe.gate.weight",
         "x_embedder.weight",                                 "proj_in.weight",
+        "prompt_encoder.transformer.layers.0.mlp.up_proj.weight",
     }) |n| try testing.expect(!converted(n));
 }
 
