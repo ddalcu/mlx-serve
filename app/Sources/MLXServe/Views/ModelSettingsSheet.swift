@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ModelSettingsRequest: Identifiable {
     let path: String
@@ -64,6 +65,11 @@ enum ModelSettingsApply {
     static func hasLoopCdRoute(modelType: String?) -> Bool {
         modelType == "inkling2_loop"
     }
+
+    /// The qwen4_exp plugin is the one that applies GLP vectors at residual_stream_post_layer.
+    static func hasGlpRoute(modelType: String?) -> Bool {
+        ["qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"].contains(modelType ?? "")
+    }
 }
 
 struct ModelSettingsSheet: View {
@@ -89,6 +95,7 @@ struct ModelSettingsSheet: View {
     @State private var socket: DrafterSocket = .automatic
     @State private var initialSocket: DrafterSocket = .automatic
     @State private var modelGB: Double = 0
+    @State private var glpPath = ""
     /// The pack's own drafter folder, read once (`DrafterGems.packDrafterFolder`).
     @State private var packDrafter: String?
 
@@ -179,6 +186,7 @@ struct ModelSettingsSheet: View {
         if live?.loaded == true { n += 1 }
         if !isGguf { n += 2 } // the config_overrides box and its explainer
         if !isGguf { n += 2 + override.templateKwargs.count + (addingCustom ? 1 : 0) }
+        if ModelSettingsApply.hasGlpRoute(modelType: modelType) { n += 2 + override.glpVectors.count }
         return min(650, CGFloat(44 * n + 50 + 10 * 72))
     }
 
@@ -225,6 +233,76 @@ struct ModelSettingsSheet: View {
         case .saveOnly: return "Generation defaults apply to the next request. Load settings apply when the model loads."
         case .reload: return "Applied when the model loads; the resident model is reloaded now."
         case .restart: return "Applied when the model loads; the server is restarted now."
+        }
+    }
+
+    private var glpSection: some View {
+        Section {
+            if override.glpVectors.isEmpty {
+                Text("No GLP vectors for this model.").font(.app(.callout)).foregroundStyle(.secondary)
+            }
+            ForEach(Array(override.glpVectors.enumerated()), id: \.element.path) { index, vector in
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(vector.name).font(.app(.callout)).lineLimit(1).truncationMode(.tail)
+                        if index == 0 {
+                            Text("default").font(.app(.caption2)).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Stepper(value: Binding(
+                        get: { override.glpVectors[index].alpha ?? 1.0 },
+                        set: { override.glpVectors[index].alpha = $0 }), in: 0...4, step: 0.1) {
+                        Text(vector.alphaLabel).font(.app(.caption)).foregroundStyle(.secondary)
+                    }
+                    if index != 0 {
+                        Button("Make default") {
+                            override.glpVectors = GlpVectorList.makingDefault(path: vector.path, in: override.glpVectors)
+                        }
+                        .buttonStyle(.plain).font(.app(.caption))
+                    }
+                    Button {
+                        override.glpVectors = GlpVectorList.removing(path: vector.path, from: override.glpVectors)
+                    } label: {
+                        Image(systemName: "xmark").font(.app(.caption2, weight: .semibold)).foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain).help("Remove this vector")
+                }
+            }
+            HStack(spacing: 6) {
+                TextField("Path to a .gguf vector", text: $glpPath)
+                    .textFieldStyle(.roundedBorder).font(.app(.caption))
+                Button("Choose…") { pickGlpVector() }.buttonStyle(.plain).font(.app(.caption))
+                Button("Add") { addGlpVector() }
+                    .buttonStyle(.plain).font(.app(.caption))
+                    .disabled(glpPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        } header: {
+            Text("GLP steering").font(.app(.body))
+        } footer: {
+            Text("The first vector is the default. Applied when this model loads; requests cannot override it. More information about GLP direction steering on weightle.ss")
+                .font(.app(.caption)).foregroundStyle(.secondary)
+        }
+    }
+
+    private func addGlpVector() {
+        let path = glpPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return }
+        override.glpVectors = GlpVectorList.adding(path: path, to: override.glpVectors)
+        glpPath = ""
+    }
+
+    private func pickGlpVector() {
+        let panel = OpenPanel.make()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "gguf") ?? .data]
+        panel.message = "Choose a GLP vector (.gguf)"
+        panel.prompt = "Add"
+        AppActivation.beginPanel(panel) { response in
+            guard response == .OK, let url = panel.url else { return }
+            glpPath = url.path
         }
     }
 
@@ -348,6 +426,9 @@ struct ModelSettingsSheet: View {
                     } footer: {
                         Text(L10n.text("A JSON object the server deep-merges into this model's config.json at load — the per-model form of --config-overrides. A rope the model was not trained with reads as one-token answers: state it here as rope_parameters (rope_type yarn, its factor and original_max_position_embeddings) and raise max_position_embeddings with it. A launch --config-overrides wins a key both name.")).font(.app(.body))
                     }
+                }
+                if ModelSettingsApply.hasGlpRoute(modelType: modelType) {
+                    glpSection
                 }
                 Section("Generation defaults") {
                     if override.extra["generation_defaults"] != nil {

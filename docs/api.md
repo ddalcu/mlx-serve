@@ -48,6 +48,11 @@ Qwen4-MoE), where a direction is `hc_count x hidden_size` wide (the concatenated
 `--model`, and a model whose plugin takes no vector is refused before a weight is read. `GET /props` reports what is
 armed: `"glp": {"name", "layers", "first_layer", "last_layer", "alpha", "hook"}`.
 
+A model can keep its vectors in `~/.mlx-serve/model-settings.json`, keyed by its pack path: `"glp": [{"path":
+"/vectors/qwen.gguf", "alpha": 1.0}]`. The first entry is its default; the app's Model Settings dialog edits the same
+list. A load without `--glp` arms that default, and a change applies on the next load — there is no per-request
+override. An empty list leaves the model stock. `--glp` wins over the saved list for that launch.
+
 The launch refuses a file by name rather than steer with it another way: no `glp.mode` or a mode other than `project`
 (an additive control vector and a projective one are different operations), a `glp.hook_point` other than
 `residual_stream_post_layer`, a `glp.spec_version` other than 1 or 2, rank above 1 or the per-direction alpha keys, a
@@ -55,7 +60,7 @@ non-F32, non-1-D, non-unit or non-finite direction, a `direction.<N>.<j>` tensor
 disagrees with the tensor names, or a `glp.content_sha256` that does not match the tensors. The load refuses a vector
 that does not fit the model: a width that is not the model's, or a layer past its depth. A model served by no plugin
 that takes a vector, or by any engine beside MLX, is refused the same way: never served unsteered. This is the
-launch-time form of directional ablation: where a profile is one direction a key-holding request selects, a vector
+load-time form of directional ablation: where a profile is one direction a key-holding request selects, a vector
 is one direction per layer for every request.
 
 ### Request priority

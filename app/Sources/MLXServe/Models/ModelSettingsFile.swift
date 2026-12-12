@@ -81,6 +81,8 @@ struct ModelOverride: Equatable {
     /// Held as the text the sheet edits, canonicalized by `ConfigOverrides`.
     var configOverrides: String?
     var generationDefaults = GenerationDefaults()
+    /// `glp`: this model's GLP vectors, first its default, applied at load (`GlpVectorSpec`).
+    var glpVectors: [GlpVectorSpec] = []
     var extra: [String: Any] = [:]
 
     init(ctxSize: Int? = nil, kvQuant: KvQuantChoice? = nil, mtp: Bool? = nil,
@@ -137,6 +139,11 @@ struct ModelOverride: Equatable {
             generationDefaults = parsed
             rest.removeValue(forKey: "generation_defaults")
         }
+        if let list = rest.removeValue(forKey: "glp") as? [[String: Any]] {
+            let vectors = list.compactMap(GlpVectorSpec.init(json:))
+            // An entry the server would not understand stays verbatim instead of being silently dropped.
+            if vectors.count == list.count { glpVectors = vectors } else { rest["glp"] = list }
+        }
         extra = rest
     }
 
@@ -155,7 +162,7 @@ struct ModelOverride: Equatable {
     /// True when any field the sheet edits is set.
     var hasSettings: Bool {
         alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || loopCd != nil
-            || !templateKwargs.isEmpty || configOverrides != nil || !generationDefaults.rules.isEmpty
+            || !templateKwargs.isEmpty || configOverrides != nil || !generationDefaults.rules.isEmpty || !glpVectors.isEmpty
     }
     var sortedKwargKeys: [String] { templateKwargs.keys.sorted() }
 
@@ -175,6 +182,7 @@ struct ModelOverride: Equatable {
         if !templateKwargs.isEmpty { out["chat_template_kwargs"] = templateKwargs }
         if let c = configOverrides, let o = ConfigOverrides.object(c) { out["config_overrides"] = o }
         if !generationDefaults.rules.isEmpty { out["generation_defaults"] = generationDefaults.json }
+        if !glpVectors.isEmpty { out["glp"] = glpVectors.map(\.json) }
         return out
     }
 
@@ -209,6 +217,7 @@ struct ModelOverride: Equatable {
             && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
             && a.configOverrides == b.configOverrides
             && NSDictionary(dictionary: a.templateKwargs).isEqual(to: b.templateKwargs)
+            && a.glpVectors == b.glpVectors
             && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)
     }
 }
