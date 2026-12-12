@@ -503,6 +503,12 @@ pub const ModelConfig = struct {
     /// The bytes this model's load bills as resident (`committedTextBytes`): what the static sizers price beside the
     /// ceiling, never a live reading. Stamped at load.
     resident_bill: u64 = 0,
+    /// The bytes this model's own weight load added to MLX's active memory — the delta the load measures from
+    /// `live_before` to post-transformer, never a process-wide read, so a second resident model cannot leak in.
+    /// Stamped once at load so the prefill pin is a reload-stable live fact instead of the static bill's worst case
+    /// (the #1651 regression). 0 = no reading yet (a test, a headless path, or the pre-weights pin); the sizers then
+    /// fall back to `resident_bill`.
+    measured_resident: u64 = 0,
     /// A hash of the model's whole `model-settings.json` entry (`applyModelSettings`): part of its load key.
     settings_key: u64 = 0,
 
