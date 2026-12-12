@@ -281,8 +281,8 @@ pub fn loraPropsJson(allocator: std.mem.Allocator, adapters: []const lora_stack.
     return out.toOwnedSlice(allocator);
 }
 
-/// The loaded model's GLP control vector (`--glp`): the file's name, the layers it steers, the alpha and the site —
-/// never a path. Empty when the launch armed none for it.
+/// The loaded model's GLP control vector (its launch flag or saved list): the file's name, the layers it steers,
+/// the alpha and the site — never a path. Empty when nothing armed it.
 pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8 {
     const a = armed orelse return allocator.dupe(u8, "");
     const v = a.vector;
@@ -334,10 +334,12 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(cluster_json);
     const plugins_json = try plugin_loader.processStatusJson(allocator, auth.peerIsLoopback(stream));
     defer allocator.free(plugins_json);
+    const glp_json = try glpPropsJson(allocator, glp_stack.launchFor(lm.path));
+    defer allocator.free(glp_json);
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, build_options.version, plugins_json, registryGeneration() });
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, glp_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(extra_json);
 
     const kv_cache_mem: u64 = if (http_server.launch().global_scheduler) |sch|

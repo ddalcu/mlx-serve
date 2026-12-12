@@ -24,6 +24,7 @@ test {
     _ = @import("sdk/vision/splice_test.zig");
     _ = @import("engines/mlx/kv/cache_ops.zig");
     _ = @import("host/plugins/loader.zig");
+    _ = @import("host/registry/glp_settings.zig");
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");

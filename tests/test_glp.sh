@@ -216,5 +216,48 @@ else
     echo "[fail] no engagement line in:"; grep -i glp "$WORK/steered.log" | tail -5; fails=$((fails + 1))
 fi
 
+# [6] The model's saved list arms it at load, with no --glp flag and no request field. An empty list is the stock model.
+mkdir -p "$WORK/.mlx-serve"
+python3 -I - "$MODEL" "$VECTOR" "$WORK/.mlx-serve/model-settings.json" <<'PYEOF'
+import json, sys
+model, vector, path = sys.argv[1:]
+json.dump({model: {"glp": [{"path": vector, "alpha": 1}]}}, open(path, "w"))
+PYEOF
+start "$WORK/settings.log" || { echo "[fail] settings-list server did not start"; tail -5 "$WORK/settings.log"; exit 1; }
+python3 -I "$WORK/probe.py" "$PORT" props >"$WORK/settings.props" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/settings.json" || fails=$((fails + 1))
+srv_stop "$SERVER_PID"; SERVER_PID=""
+
+printf '%s\n' "{\"$MODEL\":{\"glp\":[]}}" >"$WORK/.mlx-serve/model-settings.json"
+start "$WORK/settings-empty.log" || { echo "[fail] empty-list server did not start"; tail -5 "$WORK/settings-empty.log"; exit 1; }
+python3 -I "$WORK/probe.py" "$PORT" props >"$WORK/settings-empty.props" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/settings-empty.json" || fails=$((fails + 1))
+srv_stop "$SERVER_PID"; SERVER_PID=""
+
+python3 -I - "$WORK" <<'PYEOF'
+import json, sys
+w = sys.argv[1]
+settings = json.load(open(w + "/settings.props"))
+empty = json.load(open(w + "/settings-empty.props"))
+assert settings and settings["alpha"] == 1.0, settings
+assert empty is None, empty
+assert json.load(open(w + "/settings.json")) == json.load(open(w + "/steered.json")), "saved list differs from --glp"
+assert json.load(open(w + "/settings-empty.json")) == json.load(open(w + "/stock.json")), "empty list differs from stock"
+print("[ok] model-settings.json GLP list arms at load; an empty list is the stock model")
+PYEOF
+[ $? -eq 0 ] || fails=$((fails + 1))
+
+# A default that cannot apply is refused at the load, never served bare.
+printf '%s\n' "{\"$MODEL\":{\"glp\":[{\"path\":\"$WORK/wide.gguf\"}]}}" >"$WORK/.mlx-serve/model-settings.json"
+if start "$WORK/settings-refused.log"; then
+    echo "[fail] an incompatible saved default loaded"
+    fails=$((fails + 1))
+elif grep -q "its default vector .* cannot apply" "$WORK/settings-refused.log"; then
+    echo "[ok] incompatible saved default refused by name"
+else
+    echo "[fail] saved-default refusal has no named reason"
+    fails=$((fails + 1))
+fi
+
 [ "$fails" -eq 0 ] && echo "PASS test_glp" || echo "FAIL test_glp ($fails)"
 exit "$([ "$fails" -eq 0 ] && echo 0 || echo 1)"

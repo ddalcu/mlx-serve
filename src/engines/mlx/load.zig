@@ -20,6 +20,7 @@ const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
 const glp = @import("../../sdk/weights/glp.zig");
+const glp_settings = @import("../../host/registry/glp_settings.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -221,6 +222,21 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             return error.GlpUnsupported;
         }
     }
+    // Its own list in model-settings.json arms it when the launch does not: the first vector is its default.
+    const launch_armed = glp.armedOrigin(params.model_dir) == .launch;
+    if (!launch_armed) {
+        _ = glp.setSettings(params.model_dir, null);
+        if (try glp_settings.listArm(params.model_dir, params.config, sch.io, sch.allocator)) |armed| {
+            if (!glp.setSettings(params.model_dir, armed)) {
+                log.err("[glp] {s}: too many models have GLP vectors armed\n", .{params.model_dir});
+                return error.GlpUnsupported;
+            }
+        }
+    }
+    // A load that fails past its arm leaves nothing armed for a model that is not served.
+    errdefer if (!launch_armed) {
+        _ = glp.setSettings(params.model_dir, null);
+    };
     weights_ptr.* = if (served) Weights.init(sch.allocator) else try model_mod.loadModelWeights(sch.io, sch.allocator, params.model_dir, params.config, params.load_vision);
     errdefer weights_ptr.deinit();
     if (!served) {

@@ -9,6 +9,7 @@ const std = @import("std");
 const gguf = @import("../quant/gguf/gguf.zig");
 const log = @import("../util/log.zig");
 const dirMatches = @import("lora.zig").dirMatches;
+const os_mutex = @import("../util/os_mutex.zig");
 const Shared = @import("../util/shared.zig").Shared;
 
 /// The sites a vector can be calibrated for. A direction is one site's: applied at another it degrades silently.
@@ -217,28 +218,86 @@ fn realMeta(f: *const gguf.File, key: []const u8, absent: f64) ?f64 {
     };
 }
 
-/// What the launch armed: the vector and the alpha it applies at (`--glp-alpha`, else the file's own).
+/// What arms a model: the vector and the alpha it applies at (`--glp-alpha` or the list's entry, else the file's own).
 pub const Armed = struct { vector: *const Vector, alpha: f32 };
 
+/// Where a model's arm came from.
+pub const ArmOrigin = enum { launch, settings };
+
+const ArmEntry = struct { model_dir: []const u8, armed: Armed, origin: ArmOrigin };
+
+/// Models armed at once: the launch arms one, a model's own list each loaded model it is written for.
+pub const max_armed = 8;
+
 const LaunchState = struct {
-    /// The base model dir the launch configures (`--model`); the vector steers loads of this dir only.
-    model_dir: []const u8 = "",
-    armed: ?Armed = null,
+    mutex: os_mutex.Mutex = .{},
+    n: u8 = 0,
+    entries: [max_armed]ArmEntry = undefined,
 };
 
 pub const launch_shared = Shared(LaunchState, "glp_launch", .{}, @This());
 
-/// Startup (`main.zig`): store what the launch armed. Nothing here is freed (process-lifetime).
+/// Startup (`main.zig`): what the launch armed for `model_dir`; none clears every arm. Nothing here is freed
+/// (process-lifetime).
 pub fn setLaunch(model_dir: []const u8, armed: ?Armed) void {
-    launch_shared.get().* = .{ .model_dir = if (armed == null) "" else model_dir, .armed = armed };
+    const st = launch_shared.get();
+    st.mutex.lock();
+    defer st.mutex.unlock();
+    if (armed == null) {
+        st.n = 0;
+        return;
+    }
+    // Its list's arm, if one was written first, leaves: one arm stands for a model.
+    remove(st, model_dir, .settings);
+    _ = put(st, .{ .model_dir = model_dir, .armed = armed.?, .origin = .launch });
 }
 
-/// What the launch armed for a load of `model_dir`: null when it armed none or armed it for another model.
+/// What the model's own list arms `model_dir` with, in place of what the list armed before; none disarms it.
+/// False when the launch arms that model (its arm stands) or no slot is left.
+pub fn setSettings(model_dir: []const u8, armed: ?Armed) bool {
+    const st = launch_shared.get();
+    st.mutex.lock();
+    defer st.mutex.unlock();
+    remove(st, model_dir, .settings);
+    const a = armed orelse return true;
+    for (st.entries[0..st.n]) |e| if (e.origin == .launch and dirMatches(e.model_dir, model_dir)) return false;
+    return put(st, .{ .model_dir = model_dir, .armed = a, .origin = .settings });
+}
+
+/// What arms a load of `model_dir`, the launch's or its list's: null when neither does.
 pub fn launchFor(model_dir: []const u8) ?Armed {
     const st = launch_shared.get();
-    const armed = st.armed orelse return null;
-    if (!dirMatches(st.model_dir, model_dir)) return null;
-    return armed;
+    st.mutex.lock();
+    defer st.mutex.unlock();
+    for (st.entries[0..st.n]) |e| if (dirMatches(e.model_dir, model_dir)) return e.armed;
+    return null;
+}
+
+/// Where the arm of `model_dir` came from; null when nothing arms it.
+pub fn armedOrigin(model_dir: []const u8) ?ArmOrigin {
+    const st = launch_shared.get();
+    st.mutex.lock();
+    defer st.mutex.unlock();
+    for (st.entries[0..st.n]) |e| if (dirMatches(e.model_dir, model_dir)) return e.origin;
+    return null;
+}
+
+fn put(st: *LaunchState, e: ArmEntry) bool {
+    remove(st, e.model_dir, e.origin);
+    if (st.n == max_armed) return false;
+    st.entries[st.n] = e;
+    st.n += 1;
+    return true;
+}
+
+fn remove(st: *LaunchState, model_dir: []const u8, origin: ArmOrigin) void {
+    var i: u8 = 0;
+    while (i < st.n) {
+        if (st.entries[i].origin == origin and dirMatches(st.entries[i].model_dir, model_dir)) {
+            st.n -= 1;
+            st.entries[i] = st.entries[st.n];
+        } else i += 1;
+    }
 }
 
 /// A layout-namespace suffix for the launch's vector on `model_dir` (hex, stable per vector and alpha), null when the
@@ -553,4 +612,39 @@ test "glp launch: the vector steers its model only, alpha overrides the file, an
     @constCast(v.directions)[0] = 1;
     setLaunch("", null);
     try testing.expect(launchFor("/models/base") == null);
+}
+
+test "glp arms: a saved list arms its model, and the launch's arm stands alone for that model" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    defer setLaunch("", null);
+    const bytes = try ggufBytes(arena.allocator(), try goodKvs(arena.allocator(), &try contentHash(&good_dirs)), &good_dirs, 3);
+    var v = try parse(a, bytes, "v.gguf", post_layer, &why_buf);
+    defer v.deinit(a);
+    setLaunch("/models/base", .{ .vector = &v, .alpha = 1 });
+    try testing.expect(!setSettings("/models/base", .{ .vector = &v, .alpha = 2 }));
+    try testing.expect(launchFor("/models/base").?.alpha == 1);
+    try testing.expect(setSettings("/models/other", .{ .vector = &v, .alpha = 2 }));
+    try testing.expect(launchFor("/models/other").?.alpha == 2);
+    try testing.expect(armedOrigin("/models/other") == .settings);
+    try testing.expect(launchFor("/models/third") == null);
+    var ns_buf: [64]u8 = undefined;
+    try testing.expect(launchNamespace(&ns_buf, "/models/other") != null);
+    try testing.expect(setSettings("/models/other", .{ .vector = &v, .alpha = 3 }));
+    try testing.expect(launchFor("/models/other").?.alpha == 3);
+    try testing.expect(setSettings("/models/other", null));
+    try testing.expect(launchFor("/models/other") == null);
+    try testing.expect(launchFor("/models/base").?.alpha == 1);
+    // A model its list armed first keeps the launch's arm alone.
+    try testing.expect(setSettings("/models/late", .{ .vector = &v, .alpha = 2 }));
+    setLaunch("/models/late", .{ .vector = &v, .alpha = 1 });
+    try testing.expect(launchFor("/models/late").?.alpha == 1 and armedOrigin("/models/late") == .launch);
+    setLaunch("", null);
+    for (0..max_armed) |i| {
+        const path = try std.fmt.allocPrint(arena.allocator(), "/models/m{d}", .{i});
+        try testing.expect(setSettings(path, .{ .vector = &v, .alpha = 1 }));
+    }
+    try testing.expect(!setSettings("/models/overflow", .{ .vector = &v, .alpha = 1 }));
+    try testing.expect(launchFor("/models/overflow") == null);
 }
