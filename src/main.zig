@@ -306,6 +306,9 @@ fn printUsage(io: std.Io) void {
         \\                        (lossy, faster; 4-bit packs hold more memory, bf16
         \\                        packs half). On by default only on an M5-class
         \\                        GPU with 64 GiB of RAM; --w8a8 opts in below that.
+        \\  --qwen4-w8a8        Opt in to lossy int8 x int8 Qwen4-35B prefill on
+        \\                       M5-class GPUs. Adds 1.31 GiB for projection copies.
+        \\  --qwen4-w8a8=experts  Also convert routed experts (31.43 GiB total extra).
         \\  --ane-split <f>     Force the media offload's ANE share (0..1) instead
         \\                        of calibrating it per model.
         \\  --mtp               Draft with a loaded MTP head, dense or MoE. The default
@@ -1108,6 +1111,8 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--ane-slots: expected an integer 1..{d}, got '{s}'\n", .{ ane_lm.max_slots, args[i] });
                 std.process.exit(1);
             };
+        } else if (@import("sdk/blocks/dit/w8a8.zig").Qwen4Mode.parse(args[i])) |mode| {
+            @import("sdk/blocks/dit/w8a8.zig").w8a8State().qwen4 = mode;
         } else if (std.mem.eql(u8, args[i], "--w8a8")) {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = true;
         } else if (std.mem.eql(u8, args[i], "--no-w8a8")) {

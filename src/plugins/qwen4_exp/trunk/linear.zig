@@ -34,6 +34,7 @@ const spliceVisionRows = @import("../../../sdk/vision/splice.zig").spliceVisionR
 
 pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
     if (self.outsideLinear(w)) |ext| return ext.matmul(x, self.s);
+    if (self.w8a8.active != .off) if (try self.w8a8.project(x, w, self.s)) |y| return y;
     if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, self.s);
     const k = lastDim(x);
     const qp = self.quantParamsHinted(w, sc, k);
@@ -323,6 +324,7 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
     defer @import("../../../mlx/device.zig").device_gen_override = null;
     var xfm: Trunk = undefined;
     xfm.outside = null;
+    xfm.w8a8 = .{};
     xfm.s = s;
     xfm.bits_cache = .{};
     xfm.config = std.mem.zeroes(@TypeOf(xfm.config));

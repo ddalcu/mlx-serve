@@ -626,6 +626,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         _ = mlx.mlx_array_free(h);
         h = h32;
     }
+    if (self.w8a8.mode != .off and ctx.batch_slots == null and mlx.mlx_array_dtype(h) == .bfloat16)
+        self.w8a8.begin(batch, seq_len, self.spec_capture_ssm);
+    defer if (self.w8a8.active != .off) self.w8a8.end();
     // M-RoPE chunk tables: read by every full-attn layer AND the QSA
     // indexer's queries (its pooled block keys take a strided build).
     try self.beginMropeChunk(ctx, @intCast(offset), @intCast(seq_len), mlx.mlx_array_dtype(h));

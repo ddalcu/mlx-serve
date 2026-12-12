@@ -4491,11 +4491,17 @@ pub fn modelFingerprintWithLayout(
     return std.fmt.allocPrint(allocator, "{x:0>16}", .{h.final()});
 }
 
-/// The layout namespace of a load whose prompts went through the LOSSY int8 prefill (`lane_qmm.int8Armed`): its K/V
-/// and recurrent state are not the fp prefill's, so it gets a root of its own beside `base`.
-pub fn int8PrefillNamespace(buf: []u8, base: ?[]const u8, int8: bool) ?[]const u8 {
-    if (!int8) return base;
-    return std.fmt.bufPrint(buf, "{s}{s}int8-prefill-v1", .{ base orelse "", if (base != null) "+" else "" }) catch base;
+const PrefillMode = @import("../../../../sdk/blocks/qmm/lane_qmm.zig").PrefillMode;
+
+/// Each lossy prefill produces distinct K/V and recurrent state.
+pub fn int8PrefillNamespace(buf: []u8, base: ?[]const u8, mode: PrefillMode) !?[]const u8 {
+    const tag: []const u8 = switch (mode) {
+        .off => return base,
+        .lane => "int8-prefill-v1",
+        .w8a8 => "w8a8-v1",
+        .w8a8_experts => "w8a8-experts-v1",
+    };
+    return try std.fmt.bufPrint(buf, "{s}{s}{s}", .{ base orelse "", if (base != null) "+" else "", tag });
 }
 
 /// Default persistence root: `~/.mlx-serve/kv-cache`.
@@ -6770,12 +6776,12 @@ test "modelFingerprint: an int8 prefill gets its own SSD root" {
     const dir = try std.fmt.allocPrint(testing.allocator, "{s}/m", .{base});
     defer testing.allocator.free(dir);
 
-    var fps: [4][]u8 = undefined;
+    var fps: [8][]u8 = undefined;
     var n: usize = 0;
     defer for (fps[0..n]) |f| testing.allocator.free(f);
-    for ([_]?[]const u8{ null, "scaled-rope-v1" }) |layout| for ([_]bool{ false, true }) |int8| {
+    for ([_]?[]const u8{ null, "scaled-rope-v1" }) |layout| for (std.enums.values(PrefillMode)) |int8| {
         var nb: [64]u8 = undefined;
-        fps[n] = try modelFingerprintWithLayout(testing.allocator, io, dir, int8PrefillNamespace(&nb, layout, int8), null);
+        fps[n] = try modelFingerprintWithLayout(testing.allocator, io, dir, try int8PrefillNamespace(&nb, layout, int8), null);
         n += 1;
     };
     const old = try modelFingerprint(testing.allocator, io, dir);
