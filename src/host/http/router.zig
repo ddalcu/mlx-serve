@@ -139,10 +139,8 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/load-progress",
     "/v1/messages",
     "/glp",
-    "/v1/glp-settings",
     "/v1/models",
     "/v1/models/glp-vector-meta",
-    "/v1/models/glp-settings",
     "/v1/models/rescan",
     "/v1/providers",
     "/v1/providers/reload",
@@ -427,15 +425,11 @@ pub fn handleConnection(
         try glp_settings_api.handleVectorMeta(allocator, stream, raw_path);
         return;
     }
-    if (std.mem.eql(u8, method, "GET") and std.mem.endsWith(u8, path, "/glp-settings")) {
-        if (std.mem.startsWith(u8, path, "/v1/models/")) {
-            try glp_settings_api.handleGet(allocator, stream, path);
-            return;
-        }
-        if (std.mem.eql(u8, path, "/v1/models/glp-settings")) {
-            try glp_settings_api.handleGet(allocator, stream, path);
-            return;
-        }
+    if (std.mem.eql(u8, method, "GET") and std.mem.endsWith(u8, path, "/glp-settings") and
+        std.mem.startsWith(u8, path, "/v1/models/"))
+    {
+        try glp_settings_api.handleGet(allocator, stream, path);
+        return;
     }
     if (std.mem.eql(u8, method, "PUT") and std.mem.endsWith(u8, path, "/glp-settings") and
         std.mem.startsWith(u8, path, "/v1/models/")) {
@@ -736,16 +730,6 @@ pub fn handleConnection(
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
         log.debug("GET  /props -> 200\n", .{});
         try handleProps(allocator, stream, lm);
-    } else if (std.mem.eql(u8, method, "GET") and std.mem.startsWith(u8, raw_path, "/v1/models/glp-vector-meta?")) {
-        try glp_settings_api.handleVectorMeta(allocator, stream, raw_path);
-    } else if (std.mem.eql(u8, method, "GET") and std.mem.endsWith(u8, path, "/glp-settings") and
-        std.mem.startsWith(u8, path, "/v1/models/")) {
-        try glp_settings_api.handleGet(allocator, stream, path);
-    } else if (std.mem.eql(u8, method, "PUT") and std.mem.endsWith(u8, path, "/glp-settings") and
-        std.mem.startsWith(u8, path, "/v1/models/")) {
-        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
-        const body = request[header_end + 4 .. total_read];
-        try glp_settings_api.handlePut(allocator, stream, path, body);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/completions")) {
         if (text_gen_reject) |reason| {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);

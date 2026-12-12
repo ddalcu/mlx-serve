@@ -73,6 +73,11 @@ It is OFF unless the operator started the server with the flag.
   to get 409 `model_busy` instead of unloading a busy or loading model). While a load runs,
   `GET /v1/load-progress` lists each loading model's `phase`, `done`/`total`
   and `eta_s`.
+- A Qwen4 model can carry GLP steering vectors (projective `.gguf` files from the
+  model's folder, `~/.mlx-serve` or `~/Downloads`). `GET /v1/models/<id>/glp-settings`
+  lists the saved ones, `PUT` the same path with `{"vectors":[{"path":..,"alpha":..}]}`
+  saves them and reloads the model, and `GET /v1/models/glp-vector-meta?model=<id>&path=<file>`
+  checks one file before you save it.
 - Everything runs on ONE machine and ONE GPU: the chat model you are running on,
   the image, 3D and sound models all share its memory. A 503 `out_of_memory`
   means unload something first. Not every overfill is refused: three models
