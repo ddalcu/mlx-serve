@@ -35,6 +35,9 @@ pub const QkAngleSlot = struct {
 var qk_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var qk_fused_engaged: bool = false;
 pub var qk_fused_override: ?bool = null;
+/// Test seam: fused arm dispatches since start (a test asserts the arm ran,
+/// not silently declined — fires is the diff a case takes).
+pub var qk_fused_fires: u64 = 0;
 
 pub fn qkNormRopeFusedEnabled() bool {
     return qk_fused_override orelse true;
@@ -152,6 +155,7 @@ pub fn fusedQkNormRope(
         qk_fused_engaged = true;
         log.info("[attn] fused QK-norm+RoPE engaged: hq={d} hk={d} rd={d} scaled={}\n", .{ hq, hk, rd, ms != null });
     }
+    qk_fused_fires += 1;
     return .{ oq, ok };
 }
 
@@ -388,6 +392,7 @@ fn qkWideLaunch(
         const tag: []const u8 = if (kind == .hd128) "hd-128 wide" else "hd-256";
         log.info("[attn] fused QK-norm+RoPE ({s}) engaged: hq={d} hk={d} hv={d} S={d} rd={d} normed={} scaled={}\n", .{ tag, hq, hk, hv, seq, rd, normed, scaled });
     }
+    qk_fused_fires += 1;
     return outs;
 }
 
@@ -898,6 +903,7 @@ test "ropeAngleRows hands back every array it builds, success path included" {
 }
 
 test "qk norm rope fused hd-128 wide: bit-identical at qwen3 32q/8kv, rd 32/64/128, S 1..32" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     qk_fused_override = true;
     defer qk_fused_override = null;
