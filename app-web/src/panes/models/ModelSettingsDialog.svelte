@@ -20,6 +20,7 @@
     layers?: number[];
     baseModel?: string;
     baseRevision?: string;
+    hashDeclared?: boolean;
     hashVerified?: boolean;
   };
 
@@ -47,7 +48,7 @@
     if (metadata[path]) return;
     metadata[path] = { ok: false };
     try {
-      const body = record(await client.json(`/v1/models/glp-vector-meta?path=${encodeURIComponent(path)}`));
+      const body = record(await client.json(`/v1/models/glp-vector-meta?model=${encodeURIComponent(model.id)}&path=${encodeURIComponent(path)}`));
       metadata[path] = {
         ok: body.ok === true,
         error: typeof body.error === "string" ? body.error : undefined,
@@ -62,6 +63,7 @@
         layers: Array.isArray(body.layers) ? body.layers.filter((layer): layer is number => typeof layer === "number") : [],
         baseModel: typeof body.baseModel === "string" ? body.baseModel : undefined,
         baseRevision: typeof body.baseRevision === "string" ? body.baseRevision : undefined,
+        hashDeclared: body.hashDeclared === true,
         hashVerified: body.hashVerified === true,
       };
     } catch (error) {
@@ -193,7 +195,11 @@
                 <dt>{t("Directions")}</dt><dd>{meta.layers?.length} layers · {meta.width}-d</dd>
                 <dt>{t("Base model")}</dt><dd>{meta.baseModel}{meta.baseRevision ? ` @ ${meta.baseRevision}` : ""}</dd>
               </dl>
-              <p class:hash-mismatch={!meta.hashVerified}>{meta.hashVerified ? t("Content SHA-256 verified") : t("Content SHA-256 mismatch")}</p>
+              {#if meta.hashDeclared}
+                <p class:hash-mismatch={!meta.hashVerified}>{meta.hashVerified ? t("Content SHA-256 verified") : t("Content SHA-256 mismatch")}</p>
+              {:else}
+                <p>{t("Content SHA-256 not declared")}</p>
+              {/if}
             {:else}
               <p>{meta?.error || t("Loading file identity…")}</p>
             {/if}

@@ -19,6 +19,15 @@ const model_registry_mod = @import("../registry/registry.zig");
 const request_model = @import("request_model.zig");
 const scheduler_mod = @import("../gpu_thread/scheduler.zig");
 
+var settings_write_mutex: std.Io.Mutex = .init;
+
+fn shapeServesGlp(shape: registry_glp.Shape) bool {
+    for ([_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" }) |model_type| {
+        if (std.mem.startsWith(u8, shape.key, model_type) and shape.key.len > model_type.len and shape.key[model_type.len] == ':') return true;
+    }
+    return false;
+}
+
 const Entry = struct {
     path: []const u8,
     alpha: ?f64 = null,
@@ -35,7 +44,9 @@ fn resolveModelDir(stream: *Conn, path: []const u8) ?[]const u8 {
     const registry = http_server.global_registry orelse return null;
     const model_path = path["/v1/models/".len..];
     if (model_path.len == 0 or !std.mem.endsWith(u8, model_path, "/glp-settings")) return null;
-    const id = model_path[0 .. model_path.len - "/glp-settings".len];
+    const raw_id = model_path[0 .. model_path.len - "/glp-settings".len];
+    var id_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const id = request_model.percentDecoded(&id_buf, raw_id) orelse return null;
     switch (request_model.resolveRequestModelId(registry, &request_model.g_model_aliases, id, "/v1/models/glp-settings")) {
         .id => |resolved| {
             if (registry.peek(resolved)) |lm| return lm.path;
@@ -105,20 +116,20 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *Conn, path: []const u8) 
     const file_path = model_settings.defaultPath(&path_buf);
     var settings = model_settings.load(allocator, stream.io, file_path);
     defer settings.deinit();
-    const entry = settings.entry(model_dir) orelse {
-        const body = try std.fmt.allocPrint(allocator, "{{\"vectors\":[],\"armed\":false}}", .{});
-        defer allocator.free(body);
-        try sendResponse(stream, "200 OK", "application/json", body);
-        return;
-    };
-    const glp_val = entry.object.get("glp") orelse {
+    const entry = settings.entry(model_dir);
+    const glp_val = if (entry) |e|
+        (if (e == .object) e.object.get("glp") else null)
+    else
+        null;
+    const vectors = glp_val orelse {
         const body = try std.fmt.allocPrint(allocator, "{{\"vectors\":[],\"armed\":false}}", .{});
         defer allocator.free(body);
         try sendResponse(stream, "200 OK", "application/json", body);
         return;
     };
     const armed = glp_stack.launchFor(model_dir);
-    const body = try buildListBody(allocator, glp_val, armed);
+    defer if (armed) |a| glp_stack.releaseVector(a.vector);
+    const body = try buildListBody(allocator, vectors, armed);
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -170,6 +181,8 @@ pub fn handlePut(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, 
         try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown model for glp-settings", 404);
         return;
     };
+    settings_write_mutex.lockUncancelable(stream.io);
+    defer settings_write_mutex.unlock(stream.io);
     var parsed = std.json.parseFromSlice(Body, allocator, request_body, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
@@ -195,14 +208,29 @@ pub fn handlePut(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, 
         }
     }
 
-    // The default (first enabled) must read, or the PUT fails by name. Other
-    // enabled rows must read too — a broken path must not silently drop.
+    // Every enabled row must read and fit this pack. Saving an incompatible
+    // list would otherwise make the model's next load fail closed.
+    const has_enabled = for (parsed.value.vectors) |v| {
+        if (v.enabled) break true;
+    } else false;
+    var shape_buf: [128]u8 = undefined;
+    const shape = if (has_enabled)
+        (registry_glp.shapeOf(stream.io, allocator, model_dir, &shape_buf) orelse {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "The model's config.json does not describe a GLP-compatible residual stream", 400);
+            return;
+        })
+    else
+        null;
+    if (shape) |s| {
+        if (!shapeServesGlp(s)) {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "This pack takes no GLP vector", 400);
+            return;
+        }
+    }
     var default_reason: [512]u8 = undefined;
     @memset(&default_reason, 0);
-    var first_enabled: ?usize = null;
-    for (parsed.value.vectors, 0..) |v, i| {
+    for (parsed.value.vectors) |v| {
         if (!v.enabled) continue;
-        if (first_enabled == null) first_enabled = i;
         const a = try allocator.create(glp_stack.Vector);
         defer allocator.destroy(a);
         a.* = glp_stack.read(allocator, stream.io, v.path, .residual_stream_post_layer, &default_reason) catch |err| {
@@ -212,10 +240,18 @@ pub fn handlePut(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, 
         };
         var vector = @constCast(a);
         defer vector.deinit(allocator);
-        if (i == first_enabled.?) {
-            // Arm-shape gate the reader itself enforces at load; checked here
-            // for parity with the file's declared width.
-            _ = vector.width;
+        const s = shape.?;
+        if (vector.width != s.stream_width) {
+            const message = try std.fmt.allocPrint(allocator, "{s}: a direction is {d} wide, this model's post-layer stream is {d}", .{ std.fs.path.basename(v.path), vector.width, s.stream_width });
+            defer allocator.free(message);
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", message, 400);
+            return;
+        }
+        if (vector.layers[vector.layers.len - 1] >= s.layers) {
+            const message = try std.fmt.allocPrint(allocator, "{s}: it steers layer {d}, this model has {d}", .{ std.fs.path.basename(v.path), vector.layers[vector.layers.len - 1], s.layers });
+            defer allocator.free(message);
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", message, 400);
+            return;
         }
     }
 
@@ -284,10 +320,13 @@ defer allocator.free(new_body);
     };
     log.info("[glp-settings] {s}: {d} vectors saved (web)\n", .{ model_dir, parsed.value.vectors.len });
 
+    var reloaded = false;
     if (parsed.value.reload) {
-        const registry = http_server.global_registry orelse return;
-        const id = model_dir;
-        if (registry.peek(id)) |lm| {
+        const registry = http_server.global_registry orelse {
+            try sendResponse(stream, "200 OK", "application/json", "{\"saved\":true,\"reloaded\":false}");
+            return;
+        };
+        if (registry.peekByPath(model_dir)) |lm| {
             const scheduler = http_server.launch().global_scheduler orelse {
                 try sendResponse(stream, "200 OK", "application/json", "{\"saved\":true,\"reloaded\":false}");
                 return;
@@ -303,9 +342,12 @@ defer allocator.free(new_body);
                 return;
             };
             scheduler.release(loaded);
+            reloaded = true;
         }
     }
-    try sendResponse(stream, "200 OK", "application/json", "{\"saved\":true,\"reloaded\":true}");
+    const response = try std.fmt.allocPrint(allocator, "{{\"saved\":true,\"reloaded\":{s}}}", .{if (reloaded) "true" else "false"});
+    defer allocator.free(response);
+    try sendResponse(stream, "200 OK", "application/json", response);
 }
 
 pub fn handlePage(allocator: std.mem.Allocator, stream: *Conn) !void {
@@ -319,7 +361,14 @@ pub fn handlePage(allocator: std.mem.Allocator, stream: *Conn) !void {
 pub fn handleVectorMeta(allocator: std.mem.Allocator, stream: *Conn, path: []const u8) !void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const vector_path = request_model.queryDecoded(&path_buf, path, "path") orelse "";
-    if (vector_path.len == 0 or !allowedVectorPath("", vector_path)) {
+    var model_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var model_dir: []const u8 = "";
+    if (request_model.queryDecoded(&model_buf, path, "model")) |model_id| {
+        const settings_path = try std.fmt.allocPrint(allocator, "/v1/models/{s}/glp-settings", .{model_id});
+        defer allocator.free(settings_path);
+        model_dir = resolveModelDir(stream, settings_path) orelse "";
+    }
+    if (vector_path.len == 0 or !allowedVectorPath(model_dir, vector_path)) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Vector path outside the allowed directories", 400);
         return;
     }
@@ -344,6 +393,8 @@ pub fn handleVectorMeta(allocator: std.mem.Allocator, stream: *Conn, path: []con
     defer allocator.free(bj);
     const hj = try jsonEscape(allocator, v.hook.name());
     defer allocator.free(hj);
+    const rj = try jsonEscape(allocator, v.base_revision orelse "");
+    defer allocator.free(rj);
     var layer_str = std.ArrayList(u8).empty;
     defer layer_str.deinit(allocator);
     for (v.layers, 0..) |l, i| {
@@ -351,8 +402,8 @@ pub fn handleVectorMeta(allocator: std.mem.Allocator, stream: *Conn, path: []con
         try layer_str.print(allocator, "{d}", .{l});
     }
     const body = try std.fmt.allocPrint(allocator,
-        "{{\"ok\":true,\"mode\":\"project\",\"specVersion\":{d},\"rank\":1,\"orthonormal\":true,\"alphaDefault\":{d:.4},\"hookPoint\":{s},\"width\":{d},\"layers\":[{s}],\"baseModel\":{s},\"baseRevision\":\"\",\"hashVerified\":true,\"name\":{s}}}",
-        .{ v.spec_version, v.alpha_default, hj, v.width, layer_str.items, bj, nj });
+        "{{\"ok\":true,\"mode\":\"project\",\"specVersion\":{d},\"rank\":1,\"orthonormal\":true,\"alphaDefault\":{d:.4},\"hookPoint\":{s},\"width\":{d},\"layers\":[{s}],\"baseModel\":{s},\"baseRevision\":{s},\"hashDeclared\":{s},\"hashVerified\":{s},\"name\":{s}}}",
+        .{ v.spec_version, v.alpha_default, hj, v.width, layer_str.items, bj, rj, if (v.hash_declared) "true" else "false", if (v.hash_verified) "true" else "false", nj });
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }

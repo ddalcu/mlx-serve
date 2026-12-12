@@ -32,6 +32,15 @@ describe("Models pane", () => {
     expect(use()).toEqual(["Use", "Selected"]);
   });
 
+  it("opens Model Settings for an encoded org/name model id", async () => {
+    const api = mockApi([otherModel]);
+    ui = await mountApp({ hash: "#models", api });
+    await ui.click('button[aria-label="Model settings: m/other"]');
+    await vi.waitFor(() => expect(api.requests.some((r) => r.path === "/v1/models/m%2Fother/glp-settings")).toBe(true));
+    await vi.waitFor(() => expect(text(ui.q('dialog[aria-label="Model Settings"]'))).toContain("No GLP vectors for this model."));
+    expect(text(ui.q('dialog[aria-label="Model Settings"]'))).not.toContain("Invalid API route");
+  });
+
   it("Refresh asks the server again", async () => {
     const api = mockApi([chatModel]);
     ui = await mountApp({ hash: "#models", api });

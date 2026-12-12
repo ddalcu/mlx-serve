@@ -218,8 +218,8 @@
         grid.append(dt, dd);
       }
       const badge = document.createElement("div");
-      badge.className = m.hashVerified ? "verified" : "mismatch";
-      badge.textContent = m.hashVerified ? "content sha256 verified" : "content sha256 mismatch";
+      badge.className = m.hashDeclared === false ? "src" : (m.hashVerified ? "verified" : "mismatch");
+      badge.textContent = m.hashDeclared === false ? "content sha256 not declared" : (m.hashVerified ? "content sha256 verified" : "content sha256 mismatch");
       d.append(grid, badge);
     } else {
       const p = document.createElement("p"); p.className = "src";
@@ -234,7 +234,7 @@
     if (state.meta[path]) return;
     state.meta[path] = { ok: false, error: null };
     try {
-      const r = await fetch(`/v1/models/glp-vector-meta?path=${encodeURIComponent(path)}`);
+      const r = await fetch(`/v1/models/glp-vector-meta?model=${encodeURIComponent(state.model)}&path=${encodeURIComponent(path)}`);
       const body = await r.json();
       if (!r.ok) throw new Error(body.error?.message || r.status);
       state.meta[path] = { ok: true, ...body };
