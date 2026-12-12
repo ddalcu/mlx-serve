@@ -672,14 +672,17 @@ test "ple gpu: the real ngram table embeds bit-identical to the CPU gather past 
     const model_mod = @import("../../sdk/config/model.zig");
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
-    defer if (config.ngram_table_path) |p| a.free(p);
+    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
+    defer config.deinit(a);
     const h = try qwen4.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, config.ngram_eos);
     qwen4.warm_override = false;
     defer qwen4.warm_override = null;
-    var table = try qwen4.NgramTable.open(config.ngram_table_path orelse return error.MissingNgramTable);
-    // Straight to `wrap`: this bar is the bits, not whether this Mac's working set fits the table.
-    const tbl = try wrap(&table);
+    var table = if (config.embedded_ple_payload_bytes != null)
+        try qwen4.NgramTable.openEmbedded(std.mem.span(model_dir), try model_mod.qwen4EmbeddedSpec(&config))
+    else
+        try qwen4.NgramTable.open(config.ngram_table_path orelse return error.MissingNgramTable);
+    // Straight to `wrap`/`wrapEmbedded`: this bar is the bits, not whether this Mac's working set fits the table.
+    const tbl = if (table.embedded) |e| try wrapEmbedded(e) else try wrap(&table);
     defer {
         table.close();
         tbl.release();
