@@ -26,6 +26,7 @@ const testing = @import("../../engines/mlx/kv/cache.zig").testing;
 const init = @import("../../engines/mlx/load/init.zig").init;
 const initMoeLayers = @import("../../engines/mlx/load/layers_layered.zig").initMoeLayers;
 const weightTriple = @import("../../engines/mlx/load/weights.zig").weightTriple;
+const floatDtypeTable = @import("../../engines/mlx/load/weights.zig").floatDtypeTable;
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const ssmEntryBytes = @import("../../engines/mlx/ssm/entry.zig").ssmEntryBytes;
 const SSMCacheEntrySnapshot = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntrySnapshot;
@@ -154,6 +155,139 @@ pub fn headPrefix(weights: *const Weights) ?[]const u8 {
     return null;
 }
 
+/// Whether the pack's trunk quantizes the tensor corresponding to `<mtp_prefix>.<tail>`:
+/// `layers.0.<X>` maps to the trunk's first full-attention layer (falling back to layer 0),
+/// top-level tensors map to `<trunk_prefix>.<tail>`, and head-only `fc_embedding`/`fc_hidden`
+/// follow the trunk's full-attention `k_proj`.
+fn trunkQuantizesHeadTensor(weights: *const Weights, config: ModelConfig, full_li: u32, tail: []const u8) bool {
+    var buf: [256]u8 = undefined;
+    const tp = config.weight_prefix;
+    if (std.mem.startsWith(u8, tail, "layers.0.")) {
+        const rest = tail["layers.0.".len..];
+        const k1 = std.fmt.bufPrint(&buf, "{s}.layers.{d}.{s}.scales", .{ tp, full_li, rest }) catch return false;
+        if (weights.get(k1) != null) return true;
+        if (full_li != 0) {
+            const k0 = std.fmt.bufPrint(&buf, "{s}.layers.0.{s}.scales", .{ tp, rest }) catch return false;
+            if (weights.get(k0) != null) return true;
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, tail, "fc_embedding") or std.mem.eql(u8, tail, "fc_hidden")) {
+        const kk = std.fmt.bufPrint(&buf, "{s}.layers.{d}.self_attn.k_proj.scales", .{ tp, full_li }) catch return false;
+        return weights.get(kk) != null;
+    }
+    const kt = std.fmt.bufPrint(&buf, "{s}.{s}.scales", .{ tp, tail }) catch return false;
+    return weights.get(kt) != null;
+}
+
+/// Requantize an unquantized dense BF16 MTP head's projections in place to `(bits, gs, "affine")`
+/// whenever the trunk's corresponding tensor carries `.scales`. 2-D projections ride `mtp.requantizeRows`;
+/// 3-D expert banks (`[E, out, in]`) quantize along the last axis.
+fn requantizeDenseMtpHead(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, mtp_prefix: []const u8, bits: u32, gs: u32, s: mlx.mlx_stream) !bool {
+    var full_li: u32 = 0;
+    for (0..config.num_hidden_layers) |li| {
+        if (!config.isLinearLayer(@intCast(li))) {
+            full_li = @intCast(li);
+            break;
+        }
+    }
+    // Snapshot head `.weight` stems before mutating `weights.map`.
+    var tails: std.ArrayList([]u8) = .empty;
+    defer {
+        for (tails.items) |t| allocator.free(t);
+        tails.deinit(allocator);
+    }
+    const prefix_dot_len = mtp_prefix.len + 1;
+    const weight_suf = ".weight";
+    var it = weights.map.keyIterator();
+    while (it.next()) |kp| {
+        const key = kp.*;
+        if (key.len <= prefix_dot_len + weight_suf.len) continue;
+        if (!std.mem.startsWith(u8, key, mtp_prefix) or key[mtp_prefix.len] != '.') continue;
+        if (!std.mem.endsWith(u8, key, weight_suf)) continue;
+        const tail = key[prefix_dot_len .. key.len - weight_suf.len];
+        if (!trunkQuantizesHeadTensor(weights, config, full_li, tail)) continue;
+        try tails.append(allocator, try allocator.dupe(u8, tail));
+    }
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const t0 = std.Io.Timestamp.now(io, .boot);
+    var n_quant: u32 = 0;
+    var before_bytes: u64 = 0;
+    var after_bytes: u64 = 0;
+    var k_proj_quantized = false;
+    var w_buf: [256]u8 = undefined;
+    var s_buf: [256]u8 = undefined;
+    var b_buf: [256]u8 = undefined;
+    const none = mlx.mlx_array{ .ctx = null };
+
+    for (tails.items) |tail| {
+        const w_key = try std.fmt.bufPrint(&w_buf, "{s}.{s}.weight", .{ mtp_prefix, tail });
+        const s_key = try std.fmt.bufPrint(&s_buf, "{s}.{s}.scales", .{ mtp_prefix, tail });
+        const b_key = try std.fmt.bufPrint(&b_buf, "{s}.{s}.biases", .{ mtp_prefix, tail });
+        if (weights.get(s_key) != null) continue;
+        const raw = weights.get(w_key) orelse continue;
+        const dt = mlx.mlx_array_dtype(raw);
+        if (!floatDtypeTable(dt)) continue;
+        const shape = mlx.getShape(raw);
+        if (shape.len < 2 or shape.len > 3) continue;
+        const in_dim = shape[shape.len - 1];
+        if (in_dim <= 0 or @rem(in_dim, @as(c_int, @intCast(gs))) != 0) continue;
+
+        var qw = mlx.mlx_array_new();
+        var qs = mlx.mlx_array_new();
+        var qb = mlx.mlx_array_new();
+        errdefer {
+            if (qw.ctx != null) _ = mlx.mlx_array_free(qw);
+            if (qs.ctx != null) _ = mlx.mlx_array_free(qs);
+            if (qb.ctx != null) _ = mlx.mlx_array_free(qb);
+        }
+        if (shape.len == 2) {
+            const lin = try mtp_mod.requantizeRows(s, raw, none, none, 0, 0, "affine", gs, bits, 4096);
+            qw = lin.w;
+            qs = lin.s;
+            qb = lin.b;
+        } else {
+            var src = raw;
+            var owned_bf16 = mlx.mlx_array_new();
+            defer if (owned_bf16.ctx != null) {
+                _ = mlx.mlx_array_free(owned_bf16);
+            };
+            if (dt != .bfloat16) {
+                try mlx.check(mlx.mlx_astype(&owned_bf16, raw, .bfloat16, s));
+                src = owned_bf16;
+            }
+            var q = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(q);
+            try mlx.check(mlx.mlx_quantize(&q, src, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+            try mlx.check(mlx.mlx_vector_array_get(&qw, q, 0));
+            try mlx.check(mlx.mlx_vector_array_get(&qs, q, 1));
+            try mlx.check(mlx.mlx_vector_array_get(&qb, q, 2));
+            try mlx.check(mlx.mlx_array_eval(qw));
+            try mlx.check(mlx.mlx_array_eval(qs));
+            try mlx.check(mlx.mlx_array_eval(qb));
+        }
+        const elems = mlx.mlx_array_size(raw);
+        before_bytes += elems * 2;
+        after_bytes += elems * bits / 8 + 2 * (elems / gs) * 2;
+        try weights.put(w_key, qw);
+        qw = mlx.mlx_array_new();
+        try weights.put(s_key, qs);
+        qs = mlx.mlx_array_new();
+        try weights.put(b_key, qb);
+        qb = mlx.mlx_array_new();
+        n_quant += 1;
+        if (std.mem.eql(u8, tail, "layers.0.self_attn.k_proj")) k_proj_quantized = true;
+    }
+    if (n_quant > 0) {
+        const ms = @divTrunc(t0.untilNow(io, .boot).nanoseconds, 1_000_000);
+        log.info("[qwen4] MTP head requantized dense bf16 -> {d}-bit affine g{d} ({d} tensors, {d:.0} -> {d:.0} MB in {d} ms)\n", .{
+            bits, gs, n_quant, @as(f64, @floatFromInt(before_bytes)) / (1024.0 * 1024.0), @as(f64, @floatFromInt(after_bytes)) / (1024.0 * 1024.0), ms,
+        });
+    }
+    return k_proj_quantized;
+}
+
 /// Load the qwen4_exp MTP head when the pack ships `mtp.*` (null otherwise).
 pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, name_buf: *[256]u8, s: mlx.mlx_stream) !?Qwen4Mtp {
     const mtp_prefix = headPrefix(weights) orelse return null;
@@ -169,6 +303,34 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
     mcfg.full_attention_interval = 1; // layer 0 is the full-attention layer
     mcfg.linear_attn_tail_from = 0;
     mcfg.ple_layer_idx = -1;
+    // A quantized trunk can ship an unquantized dense BF16 MTP head (no `.scales` on the head's
+    // attention weights, e.g. raw HF MTP shard copied beside quantized trunk shards). Requantize
+    // it to the trunk's affine width at load so per-round draft reads stay bandwidth-matched.
+    var kw_buf: [96]u8 = undefined;
+    var ks_buf: [96]u8 = undefined;
+    if (config.quant_bits > 0) {
+        if (weights.get(try std.fmt.bufPrint(&kw_buf, "{s}.layers.0.self_attn.k_proj.weight", .{mtp_prefix}))) |kw| {
+            if (weights.get(try std.fmt.bufPrint(&ks_buf, "{s}.layers.0.self_attn.k_proj.scales", .{mtp_prefix})) == null and
+                floatDtypeTable(mlx.mlx_array_dtype(kw)))
+            {
+                const affine_ok = config.quant_mode == .affine and config.quant_group_size > 0 and switch (config.quant_bits) {
+                    2, 3, 4, 5, 6, 8 => true,
+                    else => false,
+                };
+                const target_bits: u32 = if (affine_ok) config.quant_bits else mtp_mod.DEFAULT_HEAD_QUANT_BITS;
+                const target_gs: u32 = if (affine_ok) config.quant_group_size else mtp_mod.HEAD_QUANT_GROUP;
+                if (try requantizeDenseMtpHead(allocator, config, weights, mtp_prefix, target_bits, target_gs, s)) {
+                    mcfg.quant_bits = target_bits;
+                    mcfg.quant_group_size = target_gs;
+                    mcfg.quant_mode = .affine;
+                    mcfg.expert_quant = false;
+                } else {
+                    mcfg.quant_bits = 0;
+                    mcfg.expert_quant = false;
+                }
+            }
+        }
+    }
     const ml = try initMoeLayers(allocator, mcfg, weights, name_buf, s);
     var owned: std.ArrayList(mlx.mlx_array) = .empty;
     errdefer owned.deinit(allocator);

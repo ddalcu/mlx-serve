@@ -729,3 +729,40 @@ test "qwen4_exp served: nested language_model.model.mtp head loads and matches l
     }
     try testing.expectEqual(@as(f32, 0.0), try maxDiff(out_std.logits, out_nested.logits, mlx.gpuStream()));
 }
+
+test "qwen4_exp served: dense BF16 language_model.model.mtp head requantizes to trunk affine bits and forwards" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p = try Pair.openWith(.q4, 43, .{ .nested_mtp = true, .dense_mtp = true });
+    defer p.close();
+
+    const t = p.served.qwen4Trunk().?;
+    try testing.expectEqual(@as(u32, 4), t.config.quant_bits);
+    const mtp = t.qwen4_mtp orelse return error.TestUnexpectedResult;
+    try testing.expect(mtp.layer.attn.full.k_s.ctx != null);
+    try testing.expect(mtp.layer.mlp.moe.switch_gate_s.ctx != null);
+    try testing.expect(mtp.fc_emb_s.ctx != null);
+
+    var st = try t.qwen4MtpStateNew();
+    defer st.deinit();
+    const stream_dim: c_int = @intCast(t.config.hc_count * t.config.hidden_size);
+    const buf = try a.alloc(f32, @intCast(2 * stream_dim));
+    defer a.free(buf);
+    var prng = std.Random.DefaultPrng.init(0x5a17);
+    for (buf) |*v| v.* = prng.random().floatNorm(f32) * 0.25;
+
+    var g = ops.Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const stream = try g.astype(try g.adopt(mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 1, 2, stream_dim }, 3, .float32)), .bfloat16);
+    const ids = [_]i32{ 5, 17 };
+    const toks = try g.adopt(mlx.mlx_array_new_data(&ids, &[_]c_int{2}, 1, .int32));
+
+    const out = try t.qwen4MtpForwardOn(&st, stream, toks, 1, null, .last_row);
+    defer {
+        if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
+        if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
+        if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
+    }
+    try testing.expect(out.logits.ctx != null);
+    try mlx.check(mlx.mlx_array_eval(out.logits));
+}

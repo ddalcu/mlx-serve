@@ -162,9 +162,14 @@ pub const Opts = struct {
     dense: bool = false,
     /// Place the MTP head under `language_model.model.mtp.*` (as exported by some Qwen4 derivatives) instead of `language_model.mtp.*`.
     nested_mtp: bool = false,
+    /// Emit the MTP head tensors as dense BF16 even when the trunk is 4-bit quantized (e.g. raw HF MTP shard copied beside quantized trunk shards).
+    dense_mtp: bool = false,
 };
 
 fn writeMtpHead(p: *Pack, comptime M: []const u8, opts: Opts) !void {
+    const prev_q = p.q;
+    if (opts.dense_mtp) p.q = false;
+    defer p.q = prev_q;
     try p.proj(M ++ ".fc_embedding", .{}, &.{}, hidden, hidden, 0.1);
     try p.proj(M ++ ".fc_hidden", .{}, &.{}, hidden, hidden, 0.1);
     try p.t.fill(M ++ ".pre_fc_norm_embedding.weight", .{}, &.{hidden}, .BF16, 1.0);
