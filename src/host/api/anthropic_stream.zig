@@ -30,10 +30,13 @@ const countTextTokens = @import("tokenize.zig").countTextTokens;
 const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
 const promptOpensMuseHeader = @import("../chat/reasoning/request.zig").promptOpensMuseHeader;
 const reasoningDialect = @import("../chat/reasoning/request.zig").reasoningDialect;
+const modelSplitDialect = @import("../chat/reasoning/request.zig").modelSplitDialect;
+const resolveAtomicThink = @import("../chat/reasoning/request.zig").resolveAtomicThink;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const appendRawToolDump = @import("../chat/tools/pipeline.zig").appendRawToolDump;
 const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const parseToolCallsForRequestContent = @import("../chat/tools/pipeline.zig").parseToolCallsForRequestContent;
 const toolParseText = @import("../chat/tools/pipeline.zig").toolParseText;
 const StopStream = @import("../chat/stops.zig").StopStream;
 const emitConstrainedAnthropic = @import("chat_completions.zig").emitConstrainedAnthropic;
@@ -192,7 +195,17 @@ pub fn handleAnthropicStreaming(
     // begun (a generated opener must strip, not leak), and flips straight to
     // the content arm when the generator reports a DIRECT answer — the whole
     // point is that no reasoning block exists to scan for.
+    const dialect = modelSplitDialect(lm);
+    const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const atomic = if (constrained_proto) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
+    var atomic_router = chat_mod.AtomicThinkRouter.init(atomic, enable_thinking, prompt_opened_think);
+    var think_tool_buf = std.ArrayList(u8).empty;
+    defer think_tool_buf.deinit(allocator);
+    var think_tool_scan: chat_mod.ToolScan = .{};
+    var lead_ws_buf = std.ArrayList(u8).empty;
+    defer lead_ws_buf.deinit(allocator);
+    var atomic_reasoning_started = false;
     var in_think_block = prompt_opened_think and !constrained_proto;
     var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
     defer if (delivery) |*d| d.deinit(allocator);
@@ -200,6 +213,7 @@ pub fn handleAnthropicStreaming(
     // branch). Releases the buffer hold AND tells the end-of-stream split
     // that the remaining text has no template-opened semantics.
     var think_closed = false;
+    var seen_plain_token = false;
     var content_started = false;
     // Bytes of the leading thought the tools branch already streamed; every later emit site sends the remainder.
     var reasoning_streamed: usize = 0;
@@ -216,7 +230,7 @@ pub fn handleAnthropicStreaming(
     var budget_exhausted = false;
 
     var text_buf = std.ArrayList(u8).empty;
-    var stop_stream: StopStream = .{};
+    var stop_stream: StopStream = .{ .thinking = split_thinking, .dialect = dialect };
     defer stop_stream.deinit(allocator);
     defer text_buf.deinit(allocator);
     var raw_buf = std.ArrayList(u8).empty;
@@ -226,9 +240,9 @@ pub fn handleAnthropicStreaming(
     // Memoized marker scan for the think gate. Owned BESIDE text_buf and reset
     // with it — the gate is otherwise O(buffer) per token for as long as a
     // think block is open and unclosed (47.99 us/token at 113 KB).
-    var think_scan: chat_mod.ThinkScan = .{};
+    var think_scan: chat_mod.ThinkScan = .{ .dialect = dialect };
     var tool_scan: chat_mod.ToolScan = .{};
-    var reasoning_scan: chat_mod.ReasoningScan = .{};
+    var reasoning_scan: chat_mod.ReasoningScan = .{ .dialect = dialect };
     var token_slab = std.ArrayList(u8).empty;
     defer token_slab.deinit(allocator);
     var token_lens = std.ArrayList(usize).empty;
@@ -274,8 +288,12 @@ pub fn handleAnthropicStreaming(
         var token_text: []const u8 = if (next_id) |token_id| blk: {
             raw_buf.clearRetainingCapacity();
             if (utf8_carry_len > 0) {
-                try raw_buf.appendSlice(allocator, utf8_carry[0..utf8_carry_len]);
-                utf8_carry_len = 0;
+                if (atomic.active() and atomic.isBoundaryId(token_id)) {
+                    utf8_carry_len = 0;
+                } else {
+                    try raw_buf.appendSlice(allocator, utf8_carry[0..utf8_carry_len]);
+                    utf8_carry_len = 0;
+                }
             }
             const raw_start = raw_buf.items.len;
             try decodeTokenAppend(allocator, lm, tok, token_id, &raw_buf);
@@ -286,9 +304,123 @@ pub fn handleAnthropicStreaming(
                 utf8_carry_len = @intCast(tail);
                 raw_buf.shrinkRetainingCapacity(raw_buf.items.len - tail);
             }
-            if (raw_buf.items.len == 0) continue;
+            if (raw_buf.items.len == 0) {
+                if (atomic.active()) atomic_router.noteCarryToken();
+                continue;
+            }
             break :blk raw_buf.items;
         } else try stop_stream.takeHeldInto(allocator, &raw_buf);
+
+        if (atomic.active()) {
+            const was_in_think = atomic_router.in_think;
+            const route: chat_mod.AtomicRoute = if (next_id) |tid| atomic_router.step(tid, token_text) else .content;
+            switch (route) {
+                .hold_ws => {
+                    try lead_ws_buf.appendSlice(allocator, token_text);
+                },
+                .skip => {
+                    if (!was_in_think and atomic_router.in_think) {
+                        lead_ws_buf.clearRetainingCapacity();
+                    }
+                    if (was_in_think and !atomic_router.in_think) {
+                        think_closed = true;
+                        if (has_tools and think_tool_buf.items.len > 0 and !budget_exhausted) {
+                            const trimmed = chat_mod.trimLeakedToolMarkup(std.mem.trimEnd(u8, think_tool_buf.items, "\n "));
+                            if (chat_mod.unstreamedReasoning(trimmed, reasoning_streamed)) |fresh| {
+                                try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, fresh);
+                            }
+                        }
+                        try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
+                        think_tool_buf.clearRetainingCapacity();
+                        think_tool_scan.reset();
+                        reasoning_streamed = 0;
+                    }
+                },
+                .reasoning => {
+                    if (!budget_exhausted and reasoning_budget >= 0 and think_tokens >= reasoning_budget) {
+                        budget_exhausted = true;
+                        try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
+                    }
+                    think_tokens += 1;
+                    if (!budget_exhausted) {
+                        const r_chunk = if (!atomic_reasoning_started) std.mem.trimStart(u8, token_text, "\n ") else token_text;
+                        if (r_chunk.len > 0) {
+                            atomic_reasoning_started = true;
+                            if (has_tools) {
+                                try think_tool_buf.appendSlice(allocator, r_chunk);
+                                if (!think_tool_scan.holds(think_tool_buf.items)) {
+                                    if (chat_mod.unstreamedReasoning(think_tool_buf.items, reasoning_streamed)) |fresh| {
+                                        try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, fresh);
+                                        reasoning_streamed = think_tool_buf.items.len;
+                                    }
+                                }
+                            } else {
+                                try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, r_chunk);
+                            }
+                        }
+                    }
+                },
+                .content => {
+                    if (lead_ws_buf.items.len > 0) {
+                        try lead_ws_buf.appendSlice(allocator, token_text);
+                        raw_buf.clearRetainingCapacity();
+                        try raw_buf.appendSlice(allocator, lead_ws_buf.items);
+                        lead_ws_buf.clearRetainingCapacity();
+                        token_text = raw_buf.items;
+                    }
+                    if (stop_sequences.len > 0) {
+                        const fed = try stop_stream.feedInto(allocator, &text_buf, token_text, stop_sequences, null, &tok_buf);
+                        token_text = fed.send;
+                        if (fed.stop) |m| {
+                            stopped = true;
+                            matched_stop_seq = m;
+                        }
+                        if (token_text.len == 0) continue;
+                    } else if (gated_stream) try text_buf.appendSlice(allocator, token_text);
+
+                    if (gated_stream) {
+                        try token_slab.appendSlice(allocator, token_text);
+                        try token_lens.append(allocator, token_text.len);
+                        if (!tool_scan.holds(text_buf.items)) {
+                            defer {
+                                token_slab.clearRetainingCapacity();
+                                token_lens.clearRetainingCapacity();
+                            }
+                            var off: usize = 0;
+                            for (token_lens.items) |tlen| {
+                                const tt = token_slab.items[off .. off + tlen];
+                                off += tlen;
+                                const vis = if (atomic_router.closed) chat_mod.streamContentLead(tt, content_started) else tt;
+                                if (vis.len == 0) continue;
+                                content_started = true;
+                                if (!text_block_open) {
+                                    try openAnthropicTextBlock(stream, block_index);
+                                    text_block_open = true;
+                                }
+                                try emitAnthropicTextDelta(allocator, stream, block_index, vis);
+                            }
+                        }
+                    } else {
+                        const vis = if (atomic_router.closed) chat_mod.streamContentLead(token_text, content_started) else token_text;
+                        if (vis.len > 0) {
+                            content_started = true;
+                            if (!text_block_open) {
+                                try openAnthropicTextBlock(stream, block_index);
+                                text_block_open = true;
+                            }
+                            try emitAnthropicTextDelta(allocator, stream, block_index, vis);
+                        }
+                    }
+                },
+            }
+            beatStreamKeepalive(stream, .anthropic_ping) catch {
+                log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
+                running.?.stream.cancel();
+                client_gone = true;
+                break;
+            };
+            continue;
+        }
 
         // Stop sequences; remember WHICH one matched (reported as stop_reason
         // "stop_sequence" + the echoed `stop_sequence` field in message_delta).
@@ -354,7 +486,7 @@ pub fn handleAnthropicStreaming(
                         // Complete think block — split once: thinking block
                         // first, then the visible remainder as text. Reasoning
                         // ships regardless of the request's thinking flag.
-                        const split = splitHeldThinkBytes(buf, token_slab.items.len, opens_think, think_closed);
+                        const split = splitHeldThinkBytesFor(buf, token_slab.items.len, split_thinking, opens_think, think_closed, dialect);
                         if (chat_mod.unstreamedReasoning(if (budget_exhausted) "" else split.reasoning_content orelse "", reasoning_streamed)) |rest| {
                             try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, rest);
                             think_tokens += @intCast(countTextTokens(allocator, lm, tok, rest));
@@ -387,7 +519,7 @@ pub fn handleAnthropicStreaming(
                             const tt = token_slab.items[off .. off + tlen];
                             off += tlen;
                             // Skip bare think/channel tags that leak without a block
-                            if (chat_mod.isChannelMarkerToken(tt)) {
+                            if ((enable_thinking or opens_think or dialect != .bare_think) and chat_mod.isChannelMarkerTokenFor(tt, dialect)) {
                                 continue;
                             }
                             const vis = chat_mod.streamContentLead(tt, content_started);
@@ -507,12 +639,10 @@ pub fn handleAnthropicStreaming(
 
             // Check for the close tag — accept whichever appears first
             // (indexOfThinkCloseTag covers bare AND Hy3-suffixed </think…>).
-            const think_match = chat_mod.indexOfThinkCloseTag(think_buf.items, 0);
-            const channel_pos = std.mem.indexOf(u8, think_buf.items, "<channel|>");
-            // Inkling: <|end_message|> closes the thinking message (gated on
-            // the opener having switched think_close_tag); a leading
-            // <|content_text|> is a DIRECT answer — empty reasoning.
+            const think_match = if (dialect == .any or dialect == .bare_think) chat_mod.indexOfThinkCloseTag(think_buf.items, 0) else null;
+            const channel_pos = if (dialect == .any or dialect == .gemma) std.mem.indexOf(u8, think_buf.items, "<channel|>") else null;
             const inkling_pos: ?usize = blk_i: {
+                if (dialect != .any and dialect != .inkling) break :blk_i null;
                 if (std.mem.startsWith(u8, think_buf.items, "<|content_text|>")) break :blk_i 0;
                 if (std.mem.eql(u8, think_close_tag, "<|end_message|>")) {
                     if (std.mem.indexOf(u8, think_buf.items, "<|end_message|>")) |p| break :blk_i p;
@@ -520,10 +650,8 @@ pub fn handleAnthropicStreaming(
                 break :blk_i null;
             };
             const inkling_len: usize = if (inkling_pos != null and inkling_pos.? == 0 and std.mem.startsWith(u8, think_buf.items, "<|content_text|>")) "<|content_text|>".len else "<|end_message|>".len;
-            // Muse: a resolved non-self header is a DIRECT answer — close at 0
-            // with empty reasoning; a reasoning segment closes at its <|eom|>
-            // (gated on the muse opener having latched think_close_tag).
             const muse_close: ?struct { pos: usize, len: usize } = blk_m: {
+                if (dialect != .any and dialect != .muse) break :blk_m null;
                 switch (chat_mod.museThinkOpenerAt(think_buf.items)) {
                     .direct => |hl| break :blk_m .{ .pos = 0, .len = hl },
                     else => {},
@@ -533,15 +661,11 @@ pub fn handleAnthropicStreaming(
                 }
                 break :blk_m null;
             };
-            // Harmony (gpt_oss): the analysis channel closes at <|end|> (or
-            // <|return|>, if the model skipped straight to a return). Its
-            // reasoning also has a HEADER prefix to drop, which the pos/len
-            // shape can't express — `harmony_reason_from` below carries that.
             const harmony_close: ?struct { pos: usize, len: usize } = blk_h: {
+                if (dialect != .any and dialect != .harmony) break :blk_h null;
                 if (!std.mem.eql(u8, think_close_tag, "<|end|>")) break :blk_h null;
                 if (std.mem.indexOf(u8, think_buf.items, "<|end|>")) |q|
                     break :blk_h .{ .pos = q, .len = "<|end|>".len };
-                // The model can skip straight to the return without an <|end|>.
                 if (std.mem.indexOf(u8, think_buf.items, "<|return|>")) |q|
                     break :blk_h .{ .pos = q, .len = "<|return|>".len };
                 break :blk_h null;
@@ -633,14 +757,16 @@ pub fn handleAnthropicStreaming(
             }
             // A think block the MODEL opens: seeded like a template-injected one.
             // Checked before the marker skip, which would swallow a bare `<think>`.
-            if (!content_started) if (chat_mod.modelThinkOpener(channel_armed, token_text)) |opener| {
+            const first_plain = !seen_plain_token;
+            seen_plain_token = true;
+            if (!content_started and (first_plain or split_thinking)) if (chat_mod.modelThinkOpenerFor(channel_armed, token_text, dialect)) |opener| {
                 channel_armed = false;
                 in_think_block = true;
                 try think_buf.appendSlice(allocator, opener);
                 continue;
             };
-            if (chat_mod.isChannelMarkerToken(token_text)) {
-                channel_armed = !content_started and std.mem.eql(u8, token_text, "<|channel>");
+            if (split_thinking and chat_mod.isChannelMarkerTokenFor(token_text, dialect)) {
+                channel_armed = !content_started and (dialect == .any or dialect == .gemma) and std.mem.eql(u8, token_text, "<|channel>");
                 continue;
             }
             channel_armed = false;
@@ -673,12 +799,31 @@ pub fn handleAnthropicStreaming(
         }
     }
 
+    // Flush remaining held atomic reasoning or leading whitespace at stream end.
+    if (!client_gone and atomic.active()) {
+        if (atomic_router.in_think and has_tools and think_tool_buf.items.len > 0 and !budget_exhausted) {
+            const trimmed = chat_mod.trimLeakedToolMarkup(std.mem.trimEnd(u8, think_tool_buf.items, "\n "));
+            if (chat_mod.unstreamedReasoning(trimmed, reasoning_streamed)) |fresh| {
+                try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, fresh);
+            }
+        }
+        try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
+        if (lead_ws_buf.items.len > 0) {
+            content_started = true;
+            if (!text_block_open) {
+                try openAnthropicTextBlock(stream, block_index);
+                text_block_open = true;
+            }
+            try emitAnthropicTextDelta(allocator, stream, block_index, lead_ws_buf.items);
+        }
+    }
+
     // Flush remaining think buffer
-    if (!client_gone and thinking_block_open and think_buf.items.len > 0) {
+    if (!client_gone and !atomic.active() and thinking_block_open and think_buf.items.len > 0) {
         try emitAnthropicThinkingDelta(allocator, stream, block_index, think_buf.items);
     }
     // The tools branch closes its streamed block after the end-of-stream split below.
-    if (!client_gone and !gated_stream and thinking_block_open) {
+    if (!client_gone and !atomic.active() and !gated_stream and thinking_block_open) {
         try closeAnthropicThinkingBlock(allocator, stream, block_index);
         block_index += 1;
     }
@@ -696,13 +841,19 @@ pub fn handleAnthropicStreaming(
                 appendRawToolDump(std.mem.span(dump_path), tools_json, text_buf.items);
             }
         }
-        // Merge re-opened mid-text thought channels into the leading block so
-        // the split/parse below never leaks raw tags (Gemma 12B re-opens
-        // channels mid-turn — observed live via Claude Code on this surface).
-        const norm_owned = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, text_buf.items);
+        const norm_owned = if (!atomic.active() and split_thinking and !(think_closed and dialect == .bare_think))
+            try chat_mod.normalizeEmbeddedThinkBlocksFor(allocator, text_buf.items, dialect)
+        else
+            null;
         defer if (norm_owned) |n| allocator.free(n);
         const gen_text: []const u8 = norm_owned orelse text_buf.items;
-        const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details)) try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools) else null;
+        const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details))
+            (if (atomic.active())
+                (if (!atomic_router.in_think) try parseToolCallsForRequestContent(allocator, text_buf.items, tools_json, allow_parallel_tools) else null)
+            else
+                try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools))
+        else
+            null;
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {
@@ -712,25 +863,19 @@ pub fn handleAnthropicStreaming(
                 allocator.free(tool_calls);
             }
 
-            // Close any open text block FIRST, at its own index. The old
-            // order emitted the thinking block's start while the text block
-            // still held this index, then stopped the text block at a
-            // never-started index — Claude Code aborted the turn with
-            // "API Error: Content block not found".
+            // Close any open text block FIRST, at its own index, before thinking or tool_use blocks.
             if (text_block_open) {
                 try sendBlockStop(stream, block_index);
                 block_index += 1;
                 text_block_open = false;
             }
 
-            // Emit thinking from buffered text if present — delivery does not
-            // key on the request's thinking flag. Once the in-loop split
-            // already emitted it, the remaining buffer has no template-opened
-            // semantics — passing `opens_think` unguarded would misfile the
-            // visible tail as reasoning.
-            {
-                const think_split = chat_mod.splitThinkBlock(gen_text, true, opens_think and !think_closed);
-                if (chat_mod.unstreamedReasoning(if (budget_exhausted) "" else think_split.reasoning_content orelse "", reasoning_streamed)) |reasoning| {
+            if (!atomic.active()) {
+                // Once the in-loop split already emitted thinking, the remaining buffer has no
+                // template-opened semantics — passing `opens_think` unguarded would misfile it.
+                const think_split = chat_mod.splitThinkBlockFor(gen_text, split_thinking, opens_think and !think_closed, dialect);
+                const end_r = if (budget_exhausted or (think_closed and dialect == .bare_think)) "" else think_split.reasoning_content orelse "";
+                if (chat_mod.unstreamedReasoning(end_r, reasoning_streamed)) |reasoning| {
                     try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, reasoning);
                     think_tokens += @intCast(countTextTokens(allocator, lm, tok, reasoning));
                 }
@@ -746,17 +891,30 @@ pub fn handleAnthropicStreaming(
                 block_index += 1;
             }
             finish_reason = toolCallFinishReason(finish_reason);
+        } else if (atomic.active()) {
+            if (!atomic_router.in_think and token_slab.items.len > 0) {
+                const vis = if (has_tools) chat_mod.trimLeakedToolMarkup(token_slab.items) else token_slab.items;
+                const lead = if (atomic_router.closed) chat_mod.streamContentLead(vis, content_started) else vis;
+                if (lead.len > 0) {
+                    content_started = true;
+                    if (!text_block_open) {
+                        try openAnthropicTextBlock(stream, block_index);
+                        text_block_open = true;
+                    }
+                    try emitAnthropicTextDelta(allocator, stream, block_index, lead);
+                }
+            }
         } else {
-            // No tool calls — flush buffered tokens, splitting thinking from
-            // content regardless of the request's thinking flag (split.content
-            // passes trimLeakedToolMarkup, so the unparsed-markup cut the old
-            // thinking-off arm did still happens).
             {
-                const flush_norm = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, token_slab.items);
+                const flush_norm = if (split_thinking and !(think_closed and dialect == .bare_think))
+                    try chat_mod.normalizeEmbeddedThinkBlocksFor(allocator, token_slab.items, dialect)
+                else
+                    null;
                 defer if (flush_norm) |n| allocator.free(n);
                 const flush_text: []const u8 = flush_norm orelse token_slab.items;
-                const think_split = chat_mod.splitThinkBlock(flush_text, true, opens_think and !think_closed);
-                if (chat_mod.unstreamedReasoning(if (budget_exhausted) "" else think_split.reasoning_content orelse "", reasoning_streamed)) |reasoning| {
+                const think_split = chat_mod.splitThinkBlockFor(flush_text, split_thinking, opens_think and !think_closed, dialect);
+                const end_r = if (budget_exhausted or (think_closed and dialect == .bare_think)) "" else think_split.reasoning_content orelse "";
+                if (chat_mod.unstreamedReasoning(end_r, reasoning_streamed)) |reasoning| {
                     try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, reasoning);
                     think_tokens += @intCast(countTextTokens(allocator, lm, tok, reasoning));
                 }
@@ -944,7 +1102,11 @@ fn sendAnthropicThinking(allocator: std.mem.Allocator, stream: *Conn, index: *u3
 
 /// Split only the held tail bytes at the end of `buf`: text before them already went out as text_delta.
 fn splitHeldThinkBytes(buf: []const u8, held_len: usize, opens_think: bool, think_closed: bool) chat_mod.ThinkSplit {
-    return chat_mod.splitThinkBlock(buf[buf.len - held_len ..], true, opens_think and !think_closed);
+    return splitHeldThinkBytesFor(buf, held_len, true, opens_think, think_closed, .any);
+}
+
+fn splitHeldThinkBytesFor(buf: []const u8, held_len: usize, thinking: bool, opens_think: bool, think_closed: bool, dialect: chat_mod.SplitDialect) chat_mod.ThinkSplit {
+    return chat_mod.splitThinkBlockFor(buf[buf.len - held_len ..], thinking, opens_think and !think_closed, dialect);
 }
 
 /// Split only the held tokens at the end of `buf`: text before them already went out as text_delta.

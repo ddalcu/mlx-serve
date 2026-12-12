@@ -3339,3 +3339,57 @@ test "format corpus: Inkling thinking-off without tools commits the text message
     defer a.free(small_on);
     try testing.expect(std.mem.endsWith(u8, small_on, turn ++ "<|message_model|>"));
 }
+
+test "format corpus: bare_think thinking=false and atomic routing preserve literal tags and tool calls" {
+    const a = testing.allocator;
+    const pipeline = @import("tools/pipeline.zig");
+
+    // Transcription pages containing Harmony markers or literal <think>/</think> stay verbatim content.
+    const pages = [_][]const u8{
+        "Page 2: Qwen models emit <think> to open reasoning.",
+        "Page 7: Reasoning ends at </think> before the final answer.",
+        "Page 18: GPT-OSS uses <|end|><|start|>assistant<|channel|>final<|message|>hello.",
+    };
+    for (pages) |page| {
+        const s = chat.splitThinkBlockKeepingMarkupFor(page, false, false, .bare_think);
+        try testing.expect(s.reasoning_content == null);
+        try testing.expectEqualStrings(page, s.content);
+    }
+
+    // Atomic token routing keeps BPE-spelled `</think>` in reasoning and parses post-close tool calls
+    // even when content quotes both `<think>` and `</think>`.
+    const OPENER: u32 = 248068;
+    const CLOSER: u32 = 248069;
+    const Token = struct { id: u32, text: []const u8 };
+    const stream = [_]Token{
+        .{ .id = 10, .text = "AGENTS.md mentions `" },
+        .{ .id = 11, .text = "</think>" },
+        .{ .id = 12, .text = "` as a prose example." },
+        .{ .id = CLOSER, .text = "</think>" },
+        .{ .id = 13, .text = "Quoting <think> and </think> before calling.\n" },
+        .{ .id = 14, .text = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\n(closes with </think>)" },
+    };
+    var router = chat.AtomicThinkRouter.init(.{ .opener = OPENER, .closer = CLOSER }, true, true);
+    var reasoning = std.ArrayList(u8).empty;
+    defer reasoning.deinit(a);
+    var content = std.ArrayList(u8).empty;
+    defer content.deinit(a);
+    for (stream) |tok| {
+        switch (router.step(tok.id, tok.text)) {
+            .reasoning => try reasoning.appendSlice(a, tok.text),
+            .content, .hold_ws => try content.appendSlice(a, tok.text),
+            .skip => {},
+        }
+    }
+    try testing.expectEqualStrings("AGENTS.md mentions `</think>` as a prose example.", reasoning.items);
+    const calls = (try pipeline.parseToolCallsForRequestContent(a, content.items, bash_tool_schema, true)) orelse return error.ExpectedToolCall;
+    defer {
+        for (calls) |tc| {
+            a.free(tc.name);
+            a.free(tc.arguments);
+        }
+        a.free(calls);
+    }
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("bash", calls[0].name);
+}

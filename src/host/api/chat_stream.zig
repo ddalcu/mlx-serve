@@ -8,7 +8,7 @@ const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const generate_mod = @import("../../sdk/request/request.zig");
 const chat_mod = @import("../chat/chat.zig");
-const nextThinkOpen = @import("../chat/reasoning/split.zig").nextThinkOpen;
+const nextThinkOpenFor = @import("../chat/reasoning/split.zig").nextThinkOpenFor;
 const rp_mod = @import("../../sdk/grammar/protocol.zig");
 const log = @import("../../sdk/util/log.zig");
 const responses_mod = @import("responses/model.zig");
@@ -35,11 +35,14 @@ const countTextTokens = @import("tokenize.zig").countTextTokens;
 const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
 const promptOpensMuseHeader = @import("../chat/reasoning/request.zig").promptOpensMuseHeader;
 const reasoningDialect = @import("../chat/reasoning/request.zig").reasoningDialect;
+const modelSplitDialect = @import("../chat/reasoning/request.zig").modelSplitDialect;
+const resolveAtomicThink = @import("../chat/reasoning/request.zig").resolveAtomicThink;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
 const streamToolCallDelta = @import("../chat/tools/pipeline.zig").streamToolCallDelta;
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const appendRawToolDump = @import("../chat/tools/pipeline.zig").appendRawToolDump;
 const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const parseToolCallsForRequestContent = @import("../chat/tools/pipeline.zig").parseToolCallsForRequestContent;
 const toolParseText = @import("../chat/tools/pipeline.zig").toolParseText;
 const slotFailure = @import("../http/errors.zig").slotFailure;
 const StopStream = @import("../chat/stops.zig").StopStream;
@@ -310,12 +313,22 @@ pub fn handleStreamingGeneration(
     defer raw_buf.deinit(allocator);
     var tok_buf = std.ArrayList(u8).empty;
     defer tok_buf.deinit(allocator);
-    // Memoized marker scan for the think gate. Owned BESIDE text_buf and reset
-    // with it — the gate is otherwise O(buffer) per token for as long as a
-    // think block is open and unclosed (47.99 us/token at 113 KB).
-    var think_scan: chat_mod.ThinkScan = .{};
+    const dialect = modelSplitDialect(lm);
+    const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
+    stop_stream.thinking = split_thinking;
+    stop_stream.dialect = dialect;
+    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const atomic = if (constrained_proto) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
+    var atomic_router = chat_mod.AtomicThinkRouter.init(atomic, enable_thinking, prompt_opened_think);
+    var think_tool_buf = std.ArrayList(u8).empty;
+    defer think_tool_buf.deinit(allocator);
+    var think_tool_scan: chat_mod.ToolScan = .{};
+    var lead_ws_buf = std.ArrayList(u8).empty;
+    defer lead_ws_buf.deinit(allocator);
+    var atomic_reasoning_started = false;
+    var think_scan: chat_mod.ThinkScan = .{ .dialect = dialect };
     var tool_scan: chat_mod.ToolScan = .{};
-    var reasoning_scan: chat_mod.ReasoningScan = .{};
+    var reasoning_scan: chat_mod.ReasoningScan = .{ .dialect = dialect };
     // When tools are present, buffer individual token texts in a flat slab for deferred streaming.
     var token_slab = std.ArrayList(u8).empty;
     defer token_slab.deinit(allocator);
@@ -343,16 +356,11 @@ pub fn handleStreamingGeneration(
     // A model that opens the block itself is picked up by `saw_think_open`.
     var channel_armed = false; // the `<|channel>` marker that may open a Gemma 4 thought
     const gated_stream = has_tools or (sampling.constraint == null and reasoningDialect(config) == .harmony);
-    // Constrained requests route through the protocol, not the response-side
-    // close scan. The stream seeds the think arm while the payload has not
-    // begun (a generated opener must strip, not leak), and flips straight to
-    // the content arm when the generator reports a DIRECT answer — the whole
-    // point is that no reasoning block exists to scan for.
-    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     var in_think_block = prompt_opened_think and !constrained_proto;
     var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
     defer if (delivery) |*d| d.deinit(allocator);
     var think_closed = false; // a complete think block was already split+emitted this stream
+    var seen_plain_token = false;
     // Leading whitespace is suppressed until the first visible byte, so the
     // stream reaches the same content bytes as splitThinkBlock's own
     // trimStart (chat.streamContentLead).
@@ -420,8 +428,13 @@ pub fn handleStreamingGeneration(
             try lps.note(token_id);
             raw_buf.clearRetainingCapacity();
             if (utf8_carry_len > 0) {
-                try raw_buf.appendSlice(allocator, utf8_carry[0..utf8_carry_len]);
-                utf8_carry_len = 0;
+                if (atomic.active() and atomic.isBoundaryId(token_id)) {
+                    lps.sent(utf8_carry_len, 0);
+                    utf8_carry_len = 0;
+                } else {
+                    try raw_buf.appendSlice(allocator, utf8_carry[0..utf8_carry_len]);
+                    utf8_carry_len = 0;
+                }
             }
             const raw_start = raw_buf.items.len;
             try decodeTokenAppend(allocator, lm, tok, token_id, &raw_buf);
@@ -432,9 +445,123 @@ pub fn handleStreamingGeneration(
                 utf8_carry_len = @intCast(tail);
                 raw_buf.shrinkRetainingCapacity(raw_buf.items.len - tail);
             }
-            if (raw_buf.items.len == 0) continue;
+            if (raw_buf.items.len == 0) {
+                if (atomic.active()) atomic_router.noteCarryToken();
+                continue;
+            }
             break :blk raw_buf.items;
         } else try stop_stream.takeHeldInto(allocator, &raw_buf);
+
+        // Token-ID-authoritative path: route reasoning vs content by atomic special token IDs in one pass.
+        if (atomic.active()) {
+            const was_in_think = atomic_router.in_think;
+            const route: chat_mod.AtomicRoute = if (next_id) |tid| atomic_router.step(tid, token_text) else .content;
+            switch (route) {
+                .hold_ws => {
+                    try lead_ws_buf.appendSlice(allocator, token_text);
+                },
+                .skip => {
+                    if (!was_in_think and atomic_router.in_think and lead_ws_buf.items.len > 0) {
+                        lps.sent(lead_ws_buf.items.len, 0);
+                        lead_ws_buf.clearRetainingCapacity();
+                    }
+                    lps.sent(token_text.len, utf8_carry_len);
+                    if (was_in_think and !atomic_router.in_think) {
+                        think_closed = true;
+                        if (has_tools and think_tool_buf.items.len > 0 and !budget_exhausted) {
+                            const trimmed = chat_mod.trimLeakedToolMarkup(std.mem.trimEnd(u8, think_tool_buf.items, "\n "));
+                            if (chat_mod.unstreamedReasoning(trimmed, reasoning_streamed)) |fresh| {
+                                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = fresh }, null, null, null, .{});
+                            }
+                        }
+                        think_tool_buf.clearRetainingCapacity();
+                        think_tool_scan.reset();
+                        reasoning_streamed = 0;
+                    }
+                    if (token_slab.items.len == 0 and lead_ws_buf.items.len == 0) lps.dropPending();
+                },
+                .reasoning => {
+                    lps.sent(token_text.len, utf8_carry_len);
+                    if (!budget_exhausted and reasoning_budget >= 0 and think_tokens >= reasoning_budget) {
+                        budget_exhausted = true;
+                        log.info("  reasoning budget exhausted ({d}/{d} tokens)\n", .{ think_tokens, reasoning_budget });
+                    }
+                    think_tokens += 1;
+                    if (!budget_exhausted) {
+                        const r_chunk = if (!atomic_reasoning_started) std.mem.trimStart(u8, token_text, "\n ") else token_text;
+                        if (r_chunk.len > 0) {
+                            atomic_reasoning_started = true;
+                            if (has_tools) {
+                                try think_tool_buf.appendSlice(allocator, r_chunk);
+                                if (!think_tool_scan.holds(think_tool_buf.items)) {
+                                    if (chat_mod.unstreamedReasoning(think_tool_buf.items, reasoning_streamed)) |fresh| {
+                                        try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = fresh }, null, null, null, .{});
+                                        reasoning_streamed = think_tool_buf.items.len;
+                                    }
+                                }
+                            } else {
+                                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = r_chunk }, null, null, null, .{});
+                            }
+                        }
+                    }
+                    lps.dropPending();
+                },
+                .content => {
+                    if (lead_ws_buf.items.len > 0) {
+                        try lead_ws_buf.appendSlice(allocator, token_text);
+                        raw_buf.clearRetainingCapacity();
+                        try raw_buf.appendSlice(allocator, lead_ws_buf.items);
+                        lead_ws_buf.clearRetainingCapacity();
+                        token_text = raw_buf.items;
+                    }
+                    if (stop_sequences.len > 0) {
+                        const fed = try stop_stream.feedInto(allocator, &text_buf, token_text, stop_sequences, null, &tok_buf);
+                        token_text = fed.send;
+                        if (fed.stop != null) stopped = true;
+                        if (token_text.len == 0) continue;
+                    } else if (gated_stream) try text_buf.appendSlice(allocator, token_text);
+                    lps.sent(token_text.len, utf8_carry_len);
+
+                    if (gated_stream) {
+                        try token_slab.appendSlice(allocator, token_text);
+                        try token_lens.append(allocator, token_text.len);
+                        if (!tool_scan.holds(text_buf.items)) {
+                            defer {
+                                token_slab.clearRetainingCapacity();
+                                token_lens.clearRetainingCapacity();
+                            }
+                            var off: usize = 0;
+                            for (token_lens.items) |tlen| {
+                                const tt = token_slab.items[off .. off + tlen];
+                                off += tlen;
+                                const vis = if (atomic_router.closed) chat_mod.streamContentLead(tt, content_started) else tt;
+                                if (vis.len == 0) {
+                                    lps.dropPending();
+                                    continue;
+                                }
+                                content_started = true;
+                                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = vis }, null, null, null, .{ .logprobs_json = try lps.take() });
+                            }
+                        }
+                    } else {
+                        const vis = if (atomic_router.closed) chat_mod.streamContentLead(token_text, content_started) else token_text;
+                        if (vis.len == 0) {
+                            lps.dropPending();
+                        } else {
+                            content_started = true;
+                            try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = vis }, null, null, null, .{ .logprobs_json = try lps.take() });
+                        }
+                    }
+                },
+            }
+            beatStreamKeepalive(stream, .sse_comment) catch {
+                log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
+                running.?.stream.cancel();
+                client_gone = true;
+                break;
+            };
+            continue;
+        }
 
         // Accumulate for stop sequence and tool call detection
 
@@ -516,7 +643,7 @@ pub fn handleStreamingGeneration(
                     },
                     .split_think => {
                         // Complete thinking block — split into reasoning + content
-                        const split = chat_mod.splitThinkBlock(buf, true, opens_think);
+                        const split = chat_mod.splitThinkBlockFor(buf, split_thinking, opens_think, dialect);
                         // The thought's tokens never reach the client, so their
                         // entries must not ride the content chunk below — the
                         // reasoning emitters above deliberately do not drain.
@@ -562,7 +689,7 @@ pub fn handleStreamingGeneration(
                             const tt = token_slab.items[off .. off + tlen];
                             off += tlen;
                             // Skip bare channel/think tags that leak without a full block
-                            if (chat_mod.isChannelMarkerToken(tt)) {
+                            if ((enable_thinking or opens_think or dialect != .bare_think) and chat_mod.isChannelMarkerTokenFor(tt, dialect)) {
                                 continue;
                             }
                             const vis = chat_mod.streamContentLead(tt, content_started);
@@ -680,14 +807,10 @@ pub fn handleStreamingGeneration(
             // some Gemma 4 variants, Hy3's suffixed form) don't reveal which
             // format they use until the close tag arrives, so look for both
             // families (indexOfThinkCloseTag covers bare AND suffixed </think…>).
-            const think_match = chat_mod.indexOfThinkCloseTag(think_buf.items, 0);
-            const channel_pos = std.mem.indexOf(u8, think_buf.items, "<channel|>");
-            // Inkling: an Inkling thinking message closes at <|end_message|>
-            // (gated on the opener having switched think_close_tag so prose
-            // that MENTIONS the literal in another family never matches), and
-            // a leading <|content_text|> means the model answered DIRECTLY —
-            // close immediately with empty reasoning.
+            const think_match = if (dialect == .any or dialect == .bare_think) chat_mod.indexOfThinkCloseTag(think_buf.items, 0) else null;
+            const channel_pos = if (dialect == .any or dialect == .gemma) std.mem.indexOf(u8, think_buf.items, "<channel|>") else null;
             const inkling_pos: ?usize = blk_i: {
+                if (dialect != .any and dialect != .inkling) break :blk_i null;
                 if (std.mem.startsWith(u8, think_buf.items, "<|content_text|>")) break :blk_i 0;
                 if (std.mem.eql(u8, think_close_tag, "<|end_message|>")) {
                     if (std.mem.indexOf(u8, think_buf.items, "<|end_message|>")) |p| break :blk_i p;
@@ -695,11 +818,8 @@ pub fn handleStreamingGeneration(
                 break :blk_i null;
             };
             const inkling_len: usize = if (inkling_pos != null and inkling_pos.? == 0 and std.mem.startsWith(u8, think_buf.items, "<|content_text|>")) "<|content_text|>".len else "<|end_message|>".len;
-            // Muse: a resolved non-self header is a DIRECT answer — close at 0
-            // with empty reasoning (the header bytes are the "tag"); a
-            // reasoning segment closes at its <|eom|> (gated on the muse
-            // opener having latched think_close_tag).
             const muse_close: ?struct { pos: usize, len: usize } = blk_m: {
+                if (dialect != .any and dialect != .muse) break :blk_m null;
                 switch (chat_mod.museThinkOpenerAt(think_buf.items)) {
                     .direct => |hl| break :blk_m .{ .pos = 0, .len = hl },
                     else => {},
@@ -709,11 +829,8 @@ pub fn handleStreamingGeneration(
                 }
                 break :blk_m null;
             };
-            // Harmony (gpt_oss): the analysis channel closes at <|end|> (or
-            // <|return|>, if the model skipped straight to a return). Its
-            // reasoning also has a HEADER prefix to drop, which the pos/len
-            // shape can't express — `harmony_reason_from` below carries that.
             const harmony_close: ?struct { pos: usize, len: usize } = blk_h: {
+                if (dialect != .any and dialect != .harmony) break :blk_h null;
                 if (!std.mem.eql(u8, think_close_tag, "<|end|>")) break :blk_h null;
                 if (std.mem.indexOf(u8, think_buf.items, "<|end|>")) |q|
                     break :blk_h .{ .pos = q, .len = "<|end|>".len };
@@ -819,15 +936,17 @@ pub fn handleStreamingGeneration(
             // Skip Gemma 4 channel tags that leak after thinking blocks
             // A think block the MODEL opens: seeded like a template-injected one.
             // Checked before the marker skip, which would swallow a bare `<think>`.
-            if (!content_started) if (chat_mod.modelThinkOpener(channel_armed, token_text)) |opener| {
+            const first_plain = !seen_plain_token;
+            seen_plain_token = true;
+            if (!content_started and (first_plain or split_thinking)) if (chat_mod.modelThinkOpenerFor(channel_armed, token_text, dialect)) |opener| {
                 channel_armed = false;
                 in_think_block = true;
                 saw_think_open = true;
                 try think_buf.appendSlice(allocator, opener);
                 continue;
             };
-            if (chat_mod.isChannelMarkerToken(token_text)) {
-                channel_armed = !content_started and std.mem.eql(u8, token_text, "<|channel>");
+            if (split_thinking and chat_mod.isChannelMarkerTokenFor(token_text, dialect)) {
+                channel_armed = !content_started and (dialect == .any or dialect == .gemma) and std.mem.eql(u8, token_text, "<|channel>");
                 continue;
             }
             channel_armed = false;
@@ -861,8 +980,23 @@ pub fn handleStreamingGeneration(
         }
     }
 
+    // Flush any remaining held reasoning or leading whitespace when an atomic stream ended.
+    if (!client_gone and atomic.active()) {
+        if (atomic_router.in_think and has_tools and think_tool_buf.items.len > 0 and !budget_exhausted) {
+            const trimmed = chat_mod.trimLeakedToolMarkup(std.mem.trimEnd(u8, think_tool_buf.items, "\n "));
+            if (chat_mod.unstreamedReasoning(trimmed, reasoning_streamed)) |fresh| {
+                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = fresh }, null, null, null, .{});
+            }
+        }
+        if (lead_ws_buf.items.len > 0) {
+            lps.sent(lead_ws_buf.items.len, 0);
+            content_started = true;
+            try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = lead_ws_buf.items }, null, null, null, .{ .logprobs_json = try lps.take() });
+        }
+    }
+
     // Flush any remaining think buffer
-    if (!client_gone and think_buf.items.len > 0) {
+    if (!client_gone and !atomic.active() and think_buf.items.len > 0) {
         // No close tag arrived. Reasoning ONLY with positive evidence a block
         // was open — the prompt injected the opener, or the model emitted one.
         // `in_think_block` alone is not that evidence: it STARTS true whenever
@@ -893,21 +1027,23 @@ pub fn handleStreamingGeneration(
         log.debug("  checking {d} bytes of streamed text for tool calls\n", .{text_buf.items.len});
         if (log.isDebug() and text_buf.items.len > 0) {
             log.debug("  raw generated text before tool parse ({d}b): {s}\n", .{ text_buf.items.len, text_buf.items[0..@min(text_buf.items.len, 4000)] });
-            // Corpus-harvest aid: the inline dump caps at 4KB, useless for
-            // >30KB mega-tool-calls. Set MLX_SERVE_RAW_DUMP_FILE=<abs path> to
-            // APPEND the FULL pre-parse buffer of every tools request, framed so
-            // a harvester can slice each record exactly (the text is arbitrary
-            // bytes, so the byte count — not a delimiter — defines the record).
             if (env.get(.MLX_SERVE_RAW_DUMP_FILE)) |dump_path| {
                 appendRawToolDump(std.mem.span(dump_path), tools_json, text_buf.items);
             }
         }
-        // Merge re-opened mid-text thought channels into the leading block so
-        // the split/parse below never leaks raw tags (Gemma 12B tail behavior).
-        const norm_owned = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, text_buf.items);
+        const norm_owned = if (!atomic.active() and split_thinking and !(think_closed and dialect == .bare_think))
+            try chat_mod.normalizeEmbeddedThinkBlocksFor(allocator, text_buf.items, dialect)
+        else
+            null;
         defer if (norm_owned) |n| allocator.free(n);
         const gen_text: []const u8 = norm_owned orelse text_buf.items;
-        const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details)) try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools) else null;
+        const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details))
+            (if (atomic.active())
+                (if (!atomic_router.in_think) try parseToolCallsForRequestContent(allocator, text_buf.items, tools_json, allow_parallel_tools) else null)
+            else
+                try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools))
+        else
+            null;
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {
@@ -917,13 +1053,10 @@ pub fn handleStreamingGeneration(
                 allocator.free(tool_calls);
             }
 
-            // Emit reasoning_content before tool calls — whatever the model
-            // generated is delivered, thinking flag or not.
-            {
-                const think_split = chat_mod.splitThinkBlock(gen_text, true, opens_think and !think_closed);
-                if (chat_mod.unstreamedReasoning(endReasoning(gen_text, think_split.reasoning_content, budget_exhausted, think_closed), reasoning_streamed)) |reasoning| {
+            if (!atomic.active()) {
+                const think_split = chat_mod.splitThinkBlockFor(gen_text, split_thinking, opens_think and !think_closed, dialect);
+                if (chat_mod.unstreamedReasoning(endReasoningFor(gen_text, think_split.reasoning_content, budget_exhausted, think_closed, dialect), reasoning_streamed)) |reasoning| {
                     reasoning_tokens_sent += countTextTokens(allocator, lm, tok, reasoning);
-                    // Apply reasoning budget truncation if set
                     const final_reasoning = if (reasoning_budget >= 0) blk: {
                         const r_ids = try tok.encode(allocator, reasoning);
                         defer allocator.free(r_ids);
@@ -942,7 +1075,6 @@ pub fn handleStreamingGeneration(
                 }
             }
 
-            // Emit tool call deltas in OpenAI streaming format
             for (tool_calls, 0..) |tc, i| {
                 const tc_id = try responses_mod.makeId(stream.io, allocator, "call");
                 defer allocator.free(tc_id);
@@ -951,22 +1083,29 @@ pub fn handleStreamingGeneration(
                 try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .tool_calls_json = first_delta }, null, null, null, .{ .logprobs_json = try lps.take() });
             }
             finish_reason = toolCallFinishReason(finish_reason);
+        } else if (atomic.active()) {
+            if (!atomic_router.in_think and token_slab.items.len > 0) {
+                const vis = if (has_tools) chat_mod.trimLeakedToolMarkup(token_slab.items) else token_slab.items;
+                const lead = if (atomic_router.closed) chat_mod.streamContentLead(vis, content_started) else vis;
+                if (lead.len > 0) {
+                    lps.skipToContent(token_slab.items, lead);
+                    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = lead }, null, null, null, .{ .logprobs_json = try lps.take() });
+                } else {
+                    lps.dropPending();
+                }
+            }
         } else {
             // No tool calls found — flush buffered tokens, splitting thinking
-            // from content. Runs regardless of the request's thinking flag:
-            // reasoning the model produced ships as reasoning_content, and
-            // split.content already passes trimLeakedToolMarkup, so unparsed
-            // wreckage that held the buffer (markers the tokenizer split
-            // across tokens — live, DSV4 `<` then `｜DSML｜`) is
-            // still cut once, at the end.
+            // from content.
             {
-                // Flush buffered tokens, splitting thinking from content.
-                const flush_norm = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, token_slab.items);
+                const flush_norm = if (split_thinking and !(think_closed and dialect == .bare_think))
+                    try chat_mod.normalizeEmbeddedThinkBlocksFor(allocator, token_slab.items, dialect)
+                else
+                    null;
                 defer if (flush_norm) |n| allocator.free(n);
                 const flush_text: []const u8 = flush_norm orelse token_slab.items;
-                const think_split = chat_mod.splitThinkBlock(flush_text, true, opens_think and !think_closed);
-                // `budget_exhausted` means the cap was already streamed in full.
-                if (chat_mod.unstreamedReasoning(if (budget_exhausted) "" else think_split.reasoning_content orelse "", reasoning_streamed)) |reasoning| {
+                const think_split = chat_mod.splitThinkBlockFor(flush_text, split_thinking, opens_think and !think_closed, dialect);
+                if (chat_mod.unstreamedReasoning(endReasoningFor(flush_text, think_split.reasoning_content, budget_exhausted, think_closed, dialect), reasoning_streamed)) |reasoning| {
                     reasoning_tokens_sent += countTextTokens(allocator, lm, tok, reasoning);
                     // Apply reasoning budget truncation if set
                     const final_reasoning = if (reasoning_budget >= 0) blk: {
@@ -1035,7 +1174,12 @@ const StreamUsage = struct { prompt: u32, completion: u32, cached: u32, reasonin
 /// then `<channel|>` before its call), and splitting on it handed the content back as reasoning, so the client got
 /// the plan twice.
 fn endReasoning(text: []const u8, split: ?[]const u8, budget_exhausted: bool, think_closed: bool) []const u8 {
-    if (budget_exhausted or (think_closed and nextThinkOpen(text, 0) == null)) return "";
+    return endReasoningFor(text, split, budget_exhausted, think_closed, .any);
+}
+
+fn endReasoningFor(text: []const u8, split: ?[]const u8, budget_exhausted: bool, think_closed: bool, dialect: chat_mod.SplitDialect) []const u8 {
+    if (budget_exhausted) return "";
+    if (think_closed and (dialect == .bare_think or nextThinkOpenFor(text, 0, dialect) == null)) return "";
     return split orelse "";
 }
 
@@ -1046,6 +1190,10 @@ test "endReasoning: what followed a closed thought is never resent as reasoning"
     try std.testing.expectEqualStrings("more", endReasoning(reopened, "more", false, true));
     try std.testing.expectEqualStrings("", endReasoning("x", "past the cap", true, false));
     try std.testing.expectEqualStrings("still thinking", endReasoning("still thinking", "still thinking", false, false));
+    // Quoting both <think> and </think> in post-close prose must not re-emit reasoning on bare_think.
+    const quoted = "Use <think> and </think> before <tool_call><function=Read></function></tool_call>";
+    try std.testing.expectEqualStrings("", endReasoningFor(quoted, "Use", false, true, .bare_think));
+    try std.testing.expectEqualStrings("more", endReasoningFor(reopened, "more", false, true, .gemma));
 }
 
 /// The stream's end: the finish_reason chunk, the usage chunk when `usage` is set, then `[DONE]`.

@@ -131,7 +131,30 @@ pub fn parseToolCallsForRequest(
     /// client-requested behavior, not a repair heuristic.
     allow_parallel: bool,
 ) !?[]chat_mod.ParsedToolCall {
-    var parsed_calls = try chat_mod.parseToolCalls(allocator, text);
+    return parseToolCallsForRequestOpts(allocator, text, tools_json, allow_parallel, true);
+}
+
+/// Same chokepoint for post-think content whose reasoning block was already removed.
+pub fn parseToolCallsForRequestContent(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    tools_json: ?[]const u8,
+    allow_parallel: bool,
+) !?[]chat_mod.ParsedToolCall {
+    return parseToolCallsForRequestOpts(allocator, text, tools_json, allow_parallel, false);
+}
+
+fn parseToolCallsForRequestOpts(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    tools_json: ?[]const u8,
+    allow_parallel: bool,
+    strip_think: bool,
+) !?[]chat_mod.ParsedToolCall {
+    var parsed_calls = if (strip_think)
+        try chat_mod.parseToolCalls(allocator, text)
+    else
+        try chat_mod.parseToolCallsFromContent(allocator, text);
     // Heuristically-inferred raw-JSON calls must name a DECLARED tool — a
     // truncated data object ({"name": "George Washington", …}) is not a call.
     // Deliberately NOT gated on g_tool_autocorrect: this corrects our own

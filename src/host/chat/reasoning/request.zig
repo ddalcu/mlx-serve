@@ -16,6 +16,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const http_server = @import("../../http/server.zig");
 
 const decodeTokens = @import("../../api/tokenize.zig").decodeTokens;
+const stops_mod = @import("../stops.zig");
 
 /// Assistant-history reasoning field on an incoming chat message:
 /// `reasoning_content` (our own SSE/vLLM field, what pi rounds-trips) with
@@ -145,16 +146,240 @@ fn gemmaThought(allocator: std.mem.Allocator, tok: *const Tokenizer) ?ChannelTho
 
 /// The reasoning dialect a chat template speaks, by the marker only that dialect's template carries.
 fn templateKind(template: []const u8) rp_mod.Kind {
-    return if (std.mem.indexOf(u8, template, "<|content_thinking|>") != null)
-        .inkling
-    else if (std.mem.indexOf(u8, template, "<|channel|>") != null)
-        .harmony
-    else if (std.mem.indexOf(u8, template, "<|eom|>") != null)
-        .muse
-    else if (std.mem.indexOf(u8, template, "<|channel>") != null)
-        .gemma
+    return switch (chat_mod.dialectForTemplate(template)) {
+        .inkling => .inkling,
+        .harmony => .harmony,
+        .muse => .muse,
+        .gemma => .gemma,
+        .bare_think, .any => .bare_think,
+    };
+}
+
+/// Active reasoning dialect for a loaded model, used to scope tag splitting and stream gates.
+pub fn modelSplitDialect(lm: *const LoadedModel) chat_mod.SplitDialect {
+    if (lm.chat_config) |cc| {
+        if (cc.chat_template.len > 0) return chat_mod.dialectForTemplate(cc.chat_template);
+    }
+    if (lm.config) |c| {
+        return switch (reasoningDialect(c)) {
+            .think_tags, .ctrl_tags => .bare_think,
+            .gemma_channel => .gemma,
+            .harmony => .harmony,
+            .muse => .muse,
+            .inkling, .content_thinking => .inkling,
+            .unset => .any,
+        };
+    }
+    return .any;
+}
+
+/// Resolve atomic special-token IDs for `.bare_think` reasoning boundaries, or inactive when the
+/// model/engine lacks a dedicated special closer token (e.g. GGUF/llama.cpp) or lacks an opener
+/// when the prompt did not open thinking.
+pub fn resolveAtomicThink(
+    allocator: std.mem.Allocator,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    prompt_ids: []const u32,
+    dialect: chat_mod.SplitDialect,
+    prompt_opened_think: bool,
+) chat_mod.AtomicThink {
+    if (dialect != .bare_think) return .{};
+    if (lm.engine) |e| if (e.caps().owns_tokenizer) return .{};
+
+    var tail_class: @import("think_tags.zig").ThinkTailClass = .none;
+    var suffix_buf: [64]u8 = undefined;
+    var suffix_len: usize = 0;
+    if (prompt_ids.len > 0) {
+        const n = @min(prompt_ids.len, 8);
+        if (decodeTokens(allocator, lm, tok, prompt_ids[prompt_ids.len - n ..], false)) |tail| {
+            defer allocator.free(tail);
+            tail_class = chat_mod.promptThinkTailClass(tail);
+            if (tail_class == .suffixed) {
+                const s = tail_class.suffixed;
+                if (s.len <= suffix_buf.len) {
+                    @memcpy(suffix_buf[0..s.len], s);
+                    suffix_len = s.len;
+                } else {
+                    tail_class = .none;
+                }
+            }
+        } else |_| {}
+    }
+
+    const res: chat_mod.AtomicThink = switch (tail_class) {
+        .ctrl => blk: {
+            const closer = tok.specialTokenId(chat_mod.CTRL_THINK_CLOSE) orelse return .{};
+            break :blk .{
+                .opener = tok.specialTokenId(chat_mod.CTRL_THINK_OPEN),
+                .closer = closer,
+                .turn_end = tok.specialTokenId(chat_mod.CTRL_TURN_END),
+            };
+        },
+        .suffixed => blk: {
+            const suffix = suffix_buf[0..suffix_len];
+            var open_buf: [80]u8 = undefined;
+            var close_buf: [80]u8 = undefined;
+            const open_s = std.fmt.bufPrint(&open_buf, "<think:{s}>", .{suffix}) catch return .{};
+            const close_s = std.fmt.bufPrint(&close_buf, "</think:{s}>", .{suffix}) catch return .{};
+            const closer = tok.specialTokenId(close_s) orelse return .{};
+            break :blk .{ .opener = tok.specialTokenId(open_s), .closer = closer };
+        },
+        .bare => blk: {
+            if (promptOpenerMarkerPair(allocator, lm, tok, prompt_ids)) |pair| {
+                break :blk .{ .opener = pair.opener, .closer = pair.closer };
+            }
+            const closer = tok.specialTokenId(chat_mod.BARE_THINK_CLOSER) orelse return .{};
+            break :blk .{ .opener = tok.specialTokenId(chat_mod.BARE_THINK_OPENER), .closer = closer };
+        },
+        .none => blk: {
+            if (lm.chat_config) |cc| {
+                if (std.mem.indexOf(u8, cc.chat_template, chat_mod.CTRL_THINK_OPEN) != null) {
+                    const closer = tok.specialTokenId(chat_mod.CTRL_THINK_CLOSE) orelse return .{};
+                    break :blk .{
+                        .opener = tok.specialTokenId(chat_mod.CTRL_THINK_OPEN),
+                        .closer = closer,
+                        .turn_end = tok.specialTokenId(chat_mod.CTRL_TURN_END),
+                    };
+                }
+            }
+            const closer = tok.specialTokenId(chat_mod.BARE_THINK_CLOSER) orelse return .{};
+            break :blk .{ .opener = tok.specialTokenId(chat_mod.BARE_THINK_OPENER), .closer = closer };
+        },
+    };
+    if (res.opener == null and !prompt_opened_think) return .{};
+    return res;
+}
+
+pub const AtomicSplitResult = struct {
+    split: chat_mod.ThinkSplit,
+    content_for_tools: []const u8,
+    final_text: []const u8,
+    matched_stop: ?[]const u8 = null,
+};
+
+const WsCtx = struct { allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer };
+
+fn tokIsWhitespace(ctx: *const anyopaque, id: u32) bool {
+    const c: *const WsCtx = @ptrCast(@alignCast(ctx));
+    const s = decodeTokens(c.allocator, c.lm, c.tok, &.{id}, false) catch return false;
+    defer c.allocator.free(s);
+    return s.len > 0 and std.mem.trim(u8, s, " \t\r\n").len == 0;
+}
+
+fn decodedPrefixByteLen(
+    allocator: std.mem.Allocator,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    ids: []const u32,
+    idx: usize,
+    total_len: usize,
+    strip_leading: bool,
+) usize {
+    if (idx == 0) return 0;
+    if (idx >= ids.len) return total_len;
+    const prefix = decodeTokens(allocator, lm, tok, ids[0..idx], strip_leading) catch return total_len;
+    defer allocator.free(prefix);
+    return @min(prefix.len, total_len);
+}
+
+/// Align `token_ids` to a loop-trimmed `result_text` (when `loop_trim_start` shortened `result_text`).
+fn alignTokenIdsToText(
+    allocator: std.mem.Allocator,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    token_ids: []const u32,
+    target_len: usize,
+    strip_leading: bool,
+) []const u32 {
+    if (token_ids.len == 0) return token_ids;
+    var lo: usize = 0;
+    var hi: usize = token_ids.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const p = decodeTokens(allocator, lm, tok, token_ids[0..mid], strip_leading) catch return token_ids;
+        const len = p.len;
+        allocator.free(p);
+        if (len < target_len) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return token_ids[0..lo];
+}
+
+/// Non-streaming token-ID-authoritative response split shared across chat, Anthropic, and Responses.
+pub fn splitAtomicResponse(
+    allocator: std.mem.Allocator,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    result_text: []const u8,
+    token_ids: []const u32,
+    stop_sequences: []const []const u8,
+    enable_thinking: bool,
+    opens_think: bool,
+    keep_markup: bool,
+    loop_trimmed: bool,
+    atomic: chat_mod.AtomicThink,
+    owned_content_out: *?[]u8,
+) AtomicSplitResult {
+    const strip_leading = tok.tok_type == .sentencepiece_bpe;
+    const ids = if (loop_trimmed)
+        alignTokenIdsToText(allocator, lm, tok, token_ids, result_text.len, strip_leading)
     else
-        .bare_think;
+        token_ids;
+
+    const ws_ctx: WsCtx = .{ .allocator = allocator, .lm = lm, .tok = tok };
+    const s = chat_mod.splitAtomicTokens(ids, atomic, enable_thinking, opens_think, tokIsWhitespace, &ws_ctx);
+
+    const r_start = decodedPrefixByteLen(allocator, lm, tok, ids, s.reasoning_start, result_text.len, strip_leading);
+    const r_end = decodedPrefixByteLen(allocator, lm, tok, ids, s.reasoning_end, result_text.len, strip_leading);
+    const c_start = decodedPrefixByteLen(allocator, lm, tok, ids, s.content_start, result_text.len, strip_leading);
+    const c_end = decodedPrefixByteLen(allocator, lm, tok, ids, s.content_end, result_text.len, strip_leading);
+
+    const reasoning_raw = if (r_end > r_start) result_text[r_start..r_end] else "";
+    var content_raw: []const u8 = if (c_end > c_start) result_text[c_start..c_end] else "";
+    var final_text = result_text[0..c_end];
+    var matched_stop: ?[]const u8 = null;
+
+    // Filter degenerate mid-content atomic closer/turn_end spam so non-streaming matches streaming.
+    if (s.has_mid_content_skip and s.content_end > s.content_start) {
+        var kept = std.ArrayList(u32).empty;
+        defer kept.deinit(allocator);
+        for (ids[s.content_start..s.content_end]) |tid| {
+            if ((s.content_start > 0 and atomic.closer != null and tid == atomic.closer.?) or
+                (atomic.turn_end != null and tid == atomic.turn_end.?)) continue;
+            kept.append(allocator, tid) catch break;
+        }
+        if (decodeTokens(allocator, lm, tok, kept.items, strip_leading and s.content_start == 0)) |rebuilt| {
+            owned_content_out.* = rebuilt;
+            content_raw = rebuilt;
+        } else |_| {}
+    }
+
+    if (stop_sequences.len > 0 and content_raw.len > 0) {
+        if (stops_mod.stopSequenceCut(content_raw, content_raw.len, stop_sequences)) |cut| {
+            content_raw = content_raw[0..cut.index];
+            final_text = if (owned_content_out.* == null) result_text[0 .. c_start + cut.index] else content_raw;
+            matched_stop = cut.matched;
+        }
+    }
+
+    const r_trimmed = std.mem.trim(u8, reasoning_raw, "\n ");
+    const r_clean = if (keep_markup) r_trimmed else chat_mod.trimLeakedToolMarkup(r_trimmed);
+    const c_for_tools = if (s.content_start > 0) std.mem.trimStart(u8, content_raw, "\n ") else content_raw;
+    const c_vis = if (keep_markup) c_for_tools else chat_mod.trimLeakedToolMarkup(c_for_tools);
+
+    return .{
+        .split = .{
+            .reasoning_content = if (r_clean.len > 0) r_clean else null,
+            .content = c_vis,
+        },
+        .content_for_tools = c_for_tools,
+        .final_text = final_text,
+        .matched_stop = matched_stop,
+    };
 }
 
 /// Arm the forced tool-call opener for a `tool_choice` that obliges a call, or
@@ -218,20 +443,26 @@ fn templateThinkOpener(template: []const u8) ?[]const u8 {
     return found;
 }
 
-/// The aliased atomic closer for the last non-whitespace prompt token, when
+const MarkerPair = struct { opener: u32, closer: u32 };
+
+/// The aliased atomic opener+closer for the last non-whitespace prompt token, when
 /// that token is a K2 think opener (`Tokenizer.markerCloserFor`).
-fn promptOpenerMarkerCloser(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32) ?u32 {
+fn promptOpenerMarkerPair(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32) ?MarkerPair {
     if (tok.marker_closers == null) return null;
     var i = prompt_ids.len;
     while (i > 0 and prompt_ids.len - i < 8) {
         i -= 1;
         const id = prompt_ids[i];
-        if (tok.markerCloserFor(id)) |closer| return closer;
+        if (tok.markerCloserFor(id)) |closer| return .{ .opener = id, .closer = closer };
         const text = decodeTokens(allocator, lm, tok, prompt_ids[i..][0..1], false) catch return null;
         defer allocator.free(text);
         if (std.mem.trim(u8, text, "\n\r\t ").len != 0) return null;
     }
     return null;
+}
+
+fn promptOpenerMarkerCloser(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32) ?u32 {
+    return if (promptOpenerMarkerPair(allocator, lm, tok, prompt_ids)) |p| p.closer else null;
 }
 
 /// Resolve a reasoning protocol from the rendered prompt and template. Tokenizer
@@ -780,4 +1011,96 @@ test "an absent reasoning budget arms an unreachable bound, a set one keeps its 
     try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), thinkBoundBudget(-1));
     try std.testing.expectEqual(@as(u32, 0), thinkBoundBudget(0));
     try std.testing.expectEqual(@as(u32, 2048), thinkBoundBudget(2048));
+}
+
+test "resolveAtomicThink and splitAtomicResponse: atomic boundaries, stops, doubled/mid closers, and loop trim" {
+    const a = std.testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    for (tok.byte_to_unicode, 0..) |cp, byte| {
+        var buf: [4]u8 = undefined;
+        const text = try a.dupe(u8, buf[0..try std.unicode.utf8Encode(cp, &buf)]);
+        try tok.vocab.put(text, @intCast(byte));
+        try tok.id_to_token.put(@intCast(byte), text);
+        try tok.unicode_to_byte.put(cp, @intCast(byte));
+    }
+    const OPENER: u32 = 1000;
+    const CLOSER: u32 = 1001;
+    const BPE_CLOSE: u32 = 1002;
+    const CTRL_OPEN: u32 = 1003;
+    const CTRL_CLOSE: u32 = 1004;
+    const CTRL_END: u32 = 1005;
+    for ([_]struct { id: u32, text: []const u8, special: bool }{
+        .{ .id = OPENER, .text = "<think>", .special = true },
+        .{ .id = CLOSER, .text = "</think>", .special = true },
+        .{ .id = BPE_CLOSE, .text = "</think>", .special = false },
+        .{ .id = CTRL_OPEN, .text = "<ctrl1>", .special = true },
+        .{ .id = CTRL_CLOSE, .text = "<ctrl2>", .special = true },
+        .{ .id = CTRL_END, .text = "<ctrl100>", .special = true },
+    }) |e| {
+        const dup = try a.dupe(u8, e.text);
+        try tok.id_to_token.put(e.id, dup);
+        if (e.special) try tok.special_tokens.put(dup, e.id) else try tok.vocab.put(dup, e.id);
+    }
+    var cc = chat_mod.ChatConfig{
+        .chat_template = "<|im_start|>assistant\n<think>\n",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    var lm = LoadedModel{
+        .allocator = a,
+        .id = "test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = &tok,
+        .chat_config = &cc,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+
+    try std.testing.expectEqual(chat_mod.SplitDialect.bare_think, modelSplitDialect(&lm));
+    const at = resolveAtomicThink(a, &lm, &tok, &.{OPENER}, .bare_think, true);
+    try std.testing.expectEqual(@as(?u32, OPENER), at.opener);
+    try std.testing.expectEqual(@as(?u32, CLOSER), at.closer);
+    // Foreign dialect declines atomic bare_think routing.
+    try std.testing.expect(!resolveAtomicThink(a, &lm, &tok, &.{OPENER}, .gemma, false).active());
+    // Ctrl prompt resolves turn_end alongside opener/closer.
+    const at_ctrl = resolveAtomicThink(a, &lm, &tok, &.{CTRL_OPEN}, .bare_think, true);
+    try std.testing.expectEqual(@as(?u32, CTRL_CLOSE), at_ctrl.closer);
+    try std.testing.expectEqual(@as(?u32, CTRL_END), at_ctrl.turn_end);
+
+    // Reasoning with BPE `</think>` + STOP inside reasoning, then doubled CLOSER, then content with mid-content CLOSER + STOP.
+    const ids = [_]u32{ 'r', BPE_CLOSE, 'S', 'T', CLOSER, CLOSER, 'h', 'i', CLOSER, '!', 'S', 'T', 'x' };
+    const text = try tok.decode(a, &ids, false);
+    defer a.free(text);
+    const stops = [_][]const u8{"ST"};
+    var owned: ?[]u8 = null;
+    defer if (owned) |o| a.free(o);
+    const res = splitAtomicResponse(a, &lm, &tok, text, &ids, &stops, true, true, true, false, at, &owned);
+    try std.testing.expectEqualStrings("r</think>ST", res.split.reasoning_content.?);
+    try std.testing.expectEqualStrings("hi!", res.split.content);
+    try std.testing.expectEqualStrings("ST", res.matched_stop.?);
+
+    // Loop-trimmed text shorter than `ids`: aligns cleanly to the trimmed prefix.
+    const trimmed_text = try tok.decode(a, ids[0..3], false);
+    defer a.free(trimmed_text);
+    var owned2: ?[]u8 = null;
+    defer if (owned2) |o| a.free(o);
+    const res2 = splitAtomicResponse(a, &lm, &tok, trimmed_text, &ids, &.{}, true, true, true, true, at, &owned2);
+    try std.testing.expectEqualStrings("r</think>S", res2.split.reasoning_content.?);
+    try std.testing.expectEqualStrings("", res2.split.content);
 }

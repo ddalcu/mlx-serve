@@ -7,10 +7,29 @@ const testing = std.testing;
 const BARE_THINK_OPENER = @import("muse.zig").BARE_THINK_OPENER;
 const INKLING_THINKING_TAG = @import("inkling.zig").INKLING_THINKING_TAG;
 const splitThinkBlock = @import("split.zig").splitThinkBlock;
-const nextThinkOpen = @import("split.zig").nextThinkOpen;
+const nextThinkOpenFor = @import("split.zig").nextThinkOpenFor;
 const INKLING_MODEL_TAG = @import("inkling.zig").INKLING_MODEL_TAG;
 const INKLING_TEXT_TAG = @import("inkling.zig").INKLING_TEXT_TAG;
 const INKLING_END_TAG = @import("inkling.zig").INKLING_END_TAG;
+
+pub const SplitDialect = enum {
+    any,
+    bare_think,
+    gemma,
+    harmony,
+    muse,
+    inkling,
+};
+
+/// Active reasoning dialect inferred from a model's chat template (empty template falls back to `.any`).
+pub fn dialectForTemplate(template: []const u8) SplitDialect {
+    if (template.len == 0) return .any;
+    if (std.mem.indexOf(u8, template, INKLING_THINKING_TAG) != null) return .inkling;
+    if (std.mem.indexOf(u8, template, "<|channel|>") != null) return .harmony;
+    if (std.mem.indexOf(u8, template, "<|eom|>") != null) return .muse;
+    if (std.mem.indexOf(u8, template, "<|channel>") != null) return .gemma;
+    return .bare_think;
+}
 
 pub const CTRL_THINK_OPEN = "<ctrl1>";
 pub const CTRL_THINK_CLOSE = "<ctrl2>";
@@ -30,9 +49,9 @@ pub const CTRL_TURN_END = "<ctrl100>";
 /// remainder is a genuine dangling re-open (`…<channel|>\n<|channel>thought\n`,
 /// live) — excluding it leaked the bare opener into content.
 const TrailingThinkOpen = struct { pos: usize, after: usize };
-pub fn lastUnclosedThinkOpen(text: []const u8) ?TrailingThinkOpen {
+pub fn lastUnclosedThinkOpenFor(text: []const u8, dialect: SplitDialect) ?TrailingThinkOpen {
     var from: usize = 0;
-    while (nextThinkOpen(text, from)) |o| {
+    while (nextThinkOpenFor(text, from, dialect)) |o| {
         const close: ?TagAt = switch (o.style) {
             .think => indexOfThinkCloseTag(text, o.after),
             .channel => if (std.mem.indexOfPos(u8, text, o.after, "<channel|>")) |p|
@@ -253,20 +272,24 @@ fn endsWithThinkOpenTag(text: []const u8) ?usize {
 /// gemma-4-26B). parseToolCalls runs BEFORE this strip and extracts any real
 /// call, so any residual `<tool_call|>` reaching here is orphan by construction.
 /// Loops so a run of closers is fully removed. Returns a prefix slice (no alloc).
-pub fn trimTrailingThinkClosers(content: []const u8) []const u8 {
+pub fn trimTrailingThinkClosersFor(content: []const u8, dialect: SplitDialect) []const u8 {
+    const allow_gemma = dialect == .any or dialect == .gemma;
+    const allow_think = dialect == .any or dialect == .bare_think;
     var s = content;
     while (true) {
         const t = std.mem.trimEnd(u8, s, "\n \t\r");
-        if (std.mem.endsWith(u8, t, "<channel|>")) {
+        if (allow_gemma and std.mem.endsWith(u8, t, "<channel|>")) {
             s = t[0 .. t.len - "<channel|>".len];
-        } else if (std.mem.endsWith(u8, t, "<tool_call|>")) {
+        } else if (allow_gemma and std.mem.endsWith(u8, t, "<tool_call|>")) {
             s = t[0 .. t.len - "<tool_call|>".len];
-        } else if (std.mem.endsWith(u8, t, CTRL_TURN_END)) {
+        } else if (allow_think and std.mem.endsWith(u8, t, CTRL_TURN_END)) {
             s = t[0 .. t.len - CTRL_TURN_END.len];
-        } else if (std.mem.endsWith(u8, t, CTRL_TOOL_CLOSE)) {
+        } else if (allow_think and std.mem.endsWith(u8, t, CTRL_TOOL_CLOSE)) {
             s = t[0 .. t.len - CTRL_TOOL_CLOSE.len];
-        } else if (endsWithThinkCloseTag(t)) |l| {
-            s = t[0 .. t.len - l];
+        } else if (allow_think) {
+            if (endsWithThinkCloseTag(t)) |l| {
+                s = t[0 .. t.len - l];
+            } else return t;
         } else {
             return t;
         }
@@ -276,8 +299,8 @@ pub fn trimTrailingThinkClosers(content: []const u8) []const u8 {
 /// Truncate a trailing unclosed thought opener (and its dangling thought)
 /// out of visible content. Used by the split arms after the leading block has
 /// been handled.
-pub fn stripTrailingThinkOpen(content: []const u8) []const u8 {
-    if (lastUnclosedThinkOpen(content)) |o| {
+pub fn stripTrailingThinkOpenFor(content: []const u8, dialect: SplitDialect) []const u8 {
+    if (lastUnclosedThinkOpenFor(content, dialect)) |o| {
         return std.mem.trimEnd(u8, content[0..o.pos], "\n ");
     }
     return content;
@@ -293,11 +316,17 @@ pub const ThinkSplit = struct {
 /// from visible deltas) then the word `thought`. `channel_armed` = the previous delta was that
 /// marker and nothing visible has been emitted. Returns the opener to seed `think_buf` with.
 pub fn modelThinkOpener(channel_armed: bool, token_text: []const u8) ?[]const u8 {
-    const trimmed = std.mem.trimEnd(u8, token_text, "\n");
-    if (std.mem.eql(u8, trimmed, "<think>")) return "<think>";
-    if (std.mem.eql(u8, trimmed, CTRL_THINK_OPEN)) return CTRL_THINK_OPEN;
-    if (std.mem.eql(u8, token_text, INKLING_THINKING_TAG)) return INKLING_THINKING_TAG;
-    if (channel_armed and std.mem.eql(u8, token_text, "thought")) return "<|channel>thought";
+    return modelThinkOpenerFor(channel_armed, token_text, .any);
+}
+
+pub fn modelThinkOpenerFor(channel_armed: bool, token_text: []const u8, dialect: SplitDialect) ?[]const u8 {
+    if (dialect == .any or dialect == .bare_think) {
+        const trimmed = std.mem.trimEnd(u8, token_text, "\n");
+        if (std.mem.eql(u8, trimmed, "<think>")) return "<think>";
+        if (std.mem.eql(u8, trimmed, CTRL_THINK_OPEN)) return CTRL_THINK_OPEN;
+    }
+    if ((dialect == .any or dialect == .inkling) and std.mem.eql(u8, token_text, INKLING_THINKING_TAG)) return INKLING_THINKING_TAG;
+    if ((dialect == .any or dialect == .gemma) and channel_armed and std.mem.eql(u8, token_text, "thought")) return "<|channel>thought";
     return null;
 }
 
@@ -514,4 +543,19 @@ test "K2-Horizon: the rendered prompt opens one of three think tags; thinking-of
     try testing.expectEqualStrings("</ifm|think_fast>", contentChannelTail("", "<|ifm|im_start|>assistant\n<ifm|think_fast>\n", true));
     try testing.expectEqualStrings("</ifm|think>", contentChannelTail("", "x<ifm|think>\n", true));
     try testing.expectEqualStrings("</think>", contentChannelTail("", "x<think>\n", true));
+}
+
+test "dialectForTemplate classifies each template family and scopes model openers" {
+    try testing.expectEqual(SplitDialect.any, dialectForTemplate(""));
+    try testing.expectEqual(SplitDialect.bare_think, dialectForTemplate("<|im_start|>assistant\n<think>\n"));
+    try testing.expectEqual(SplitDialect.gemma, dialectForTemplate("<|turn>model\n<|channel>thought\n"));
+    try testing.expectEqual(SplitDialect.harmony, dialectForTemplate("<|start|>assistant<|channel|>analysis<|message|>"));
+    try testing.expectEqual(SplitDialect.muse, dialectForTemplate("<|start|>assistant to=self<|message|>...<|eom|>"));
+    try testing.expectEqual(SplitDialect.inkling, dialectForTemplate("<|message_model|><|content_thinking|>"));
+
+    try testing.expect(modelThinkOpenerFor(true, "thought", .bare_think) == null);
+    try testing.expect(modelThinkOpenerFor(false, INKLING_THINKING_TAG, .bare_think) == null);
+    try testing.expect(modelThinkOpenerFor(false, "<think>", .gemma) == null);
+    try testing.expectEqualStrings("<think>", modelThinkOpenerFor(false, "<think>", .bare_think).?);
+    try testing.expectEqualStrings("<|channel>thought", modelThinkOpenerFor(true, "thought", .gemma).?);
 }

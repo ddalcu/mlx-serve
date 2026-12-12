@@ -3,15 +3,16 @@
 const std = @import("std");
 const testing = std.testing;
 
-const lastUnclosedThinkOpen = @import("think_tags.zig").lastUnclosedThinkOpen;
+const lastUnclosedThinkOpenFor = @import("think_tags.zig").lastUnclosedThinkOpenFor;
 const thinkOpenTagLenAt = @import("think_tags.zig").thinkOpenTagLenAt;
 const indexOfThinkOpenTag = @import("think_tags.zig").indexOfThinkOpenTag;
 const indexOfThinkCloseTag = @import("think_tags.zig").indexOfThinkCloseTag;
 const indexOfChannelCloseTag = @import("think_tags.zig").indexOfChannelCloseTag;
 const trimLeakedToolMarkup = @import("../tools/markup_trim.zig").trimLeakedToolMarkup;
-const trimTrailingThinkClosers = @import("think_tags.zig").trimTrailingThinkClosers;
-const stripTrailingThinkOpen = @import("think_tags.zig").stripTrailingThinkOpen;
+const trimTrailingThinkClosersFor = @import("think_tags.zig").trimTrailingThinkClosersFor;
+const stripTrailingThinkOpenFor = @import("think_tags.zig").stripTrailingThinkOpenFor;
 const ThinkSplit = @import("think_tags.zig").ThinkSplit;
+const SplitDialect = @import("think_tags.zig").SplitDialect;
 const CTRL_THINK_OPEN = @import("think_tags.zig").CTRL_THINK_OPEN;
 const CTRL_THINK_CLOSE = @import("think_tags.zig").CTRL_THINK_CLOSE;
 const CTRL_TURN_END = @import("think_tags.zig").CTRL_TURN_END;
@@ -26,7 +27,11 @@ const streamContentLead = @import("stream_gate.zig").streamContentLead;
 /// think opener (see `promptTailOpensThink`), so output with no literal opener
 /// and no close tag is still reasoning — generation started inside the block.
 pub fn splitThinkBlock(text: []const u8, thinking: bool, opened_by_template: bool) ThinkSplit {
-    const split = splitThinkBlockKeepingMarkup(text, thinking, opened_by_template);
+    return splitThinkBlockFor(text, thinking, opened_by_template, .any);
+}
+
+pub fn splitThinkBlockFor(text: []const u8, thinking: bool, opened_by_template: bool, dialect: SplitDialect) ThinkSplit {
+    const split = splitThinkBlockKeepingMarkupFor(text, thinking, opened_by_template, dialect);
     const reasoning: ?[]const u8 = if (split.reasoning_content) |r| blk: {
         const t = trimLeakedToolMarkup(r);
         break :blk if (t.len > 0) t else null;
@@ -38,10 +43,14 @@ pub fn splitThinkBlock(text: []const u8, thinking: bool, opened_by_template: boo
 /// answer content, never reasoning. Judged on the text up to the match only, so a
 /// stream and its finished text cut at the same byte.
 pub fn answerStopIndex(text: []const u8, from: usize, stop: []const u8, opened_by_template: bool) ?usize {
+    return answerStopIndexFor(text, from, stop, opened_by_template, true, .any);
+}
+
+pub fn answerStopIndexFor(text: []const u8, from: usize, stop: []const u8, opened_by_template: bool, thinking: bool, dialect: SplitDialect) ?usize {
     var pos = from;
     while (std.mem.indexOfPos(u8, text, pos, stop)) |idx| : (pos = idx + 1) {
         const head = text[0 .. idx + stop.len];
-        const c = splitThinkBlockKeepingMarkup(head, true, opened_by_template).content;
+        const c = splitThinkBlockKeepingMarkupFor(head, thinking, opened_by_template, dialect).content;
         const start = @intFromPtr(c.ptr) -% @intFromPtr(head.ptr);
         if (c.len == 0 or start > idx) continue;
         // The split trims trailing whitespace off the content; a match right after it is still answer.
@@ -56,66 +65,76 @@ pub fn answerStopIndex(text: []const u8, from: usize, stop: []const u8, opened_b
 /// Every arm below returns raw slices; the cut is applied ONCE in the wrapper
 /// above so a new arm cannot forget it.
 pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_template: bool) ThinkSplit {
+    return splitThinkBlockKeepingMarkupFor(text, thinking, opened_by_template, .any);
+}
+
+pub fn splitThinkBlockKeepingMarkupFor(text: []const u8, thinking: bool, opened_by_template: bool, dialect: SplitDialect) ThinkSplit {
     // gpt_oss / harmony channel segments (`analysis` / `final` /
     // `commentary to=functions.X`). Keyed on `<|channel|>`; must run BEFORE
     // the muse arm, which shares the `<|message|>` marker.
-    if (splitHarmonyChannels(text)) |split| return split;
+    if (dialect == .any or dialect == .harmony) {
+        if (splitHarmonyChannels(text)) |split| return split;
+    }
     // Muse-Glimmer channel segments (`to=self` / `to=user` / tool). Keyed on
     // the `<|message|>` marker, minus harmony's `<|channel|>`; runs regardless
     // of the `thinking` flag because the headers need stripping either way.
-    if (splitMuseChannels(text)) |split| return split;
+    if (dialect == .any or dialect == .muse) {
+        if (splitMuseChannels(text)) |split| return split;
+    }
     // Inkling (inkling_mm_model) message channels: the model emits role-less
     // MESSAGES — `<|content_thinking|>R<|end_message|>` then
     // `<|message_model|><|content_text|>C<|end_message|>` — not a tag pair.
     // Keyed on channel openers no other family emits; runs regardless of the
     // `thinking` flag because the content marker needs stripping either way.
-    if (splitInklingChannels(text)) |split| return split;
+    if (dialect == .any or dialect == .inkling) {
+        if (splitInklingChannels(text)) |split| return split;
+    }
     // Gemma 4 style: <|channel>thought\n...<channel|>\n<|channel>\ncontent
-    if (indexOfChannelCloseTag(text, 0)) |end| {
-        const think_tag = "<|channel>thought\n";
-        const reasoning_start: usize = if (std.mem.startsWith(u8, text, think_tag)) think_tag.len else if (std.mem.startsWith(u8, text, "<|channel>thought")) "<|channel>thought".len else 0;
-        const reasoning = std.mem.trim(u8, text[reasoning_start..end], "\n ");
-        var content = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
-        // Strip the content channel tag: <|channel>\n or <|channel>. A
-        // re-opened THOUGHT channel (`<|channel>thought…`) is NOT a content
-        // opener — stripping its `<|channel>` prefix here left a bare "thought"
-        // in visible content ( live); leave it for stripTrailingThinkOpen.
-        if (std.mem.startsWith(u8, content, "<|channel>\n")) {
-            content = content[11..];
-        } else if (std.mem.startsWith(u8, content, "<|channel>") and !std.mem.startsWith(u8, content, "<|channel>thought")) {
-            content = content[10..];
+    if (dialect == .any or dialect == .gemma) {
+        if (indexOfChannelCloseTag(text, 0)) |end| {
+            const think_tag = "<|channel>thought\n";
+            const reasoning_start: usize = if (std.mem.startsWith(u8, text, think_tag)) think_tag.len else if (std.mem.startsWith(u8, text, "<|channel>thought")) "<|channel>thought".len else 0;
+            const reasoning = std.mem.trim(u8, text[reasoning_start..end], "\n ");
+            var content = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
+            // Strip the content channel tag: <|channel>\n or <|channel>. A
+            // re-opened THOUGHT channel (`<|channel>thought…`) is NOT a content
+            // opener — stripping its `<|channel>` prefix here left a bare "thought"
+            // in visible content ( live); leave it for stripTrailingThinkOpen.
+            if (std.mem.startsWith(u8, content, "<|channel>\n")) {
+                content = content[11..];
+            } else if (std.mem.startsWith(u8, content, "<|channel>") and !std.mem.startsWith(u8, content, "<|channel>thought")) {
+                content = content[10..];
+            }
+            content = std.mem.trimStart(u8, content, "\n ");
+            return .{
+                .reasoning_content = if (reasoning.len > 0) reasoning else null,
+                .content = trimTrailingThinkClosersFor(stripTrailingThinkOpenFor(content, dialect), dialect),
+            };
         }
-        content = std.mem.trimStart(u8, content, "\n ");
-        return .{
-            .reasoning_content = if (reasoning.len > 0) reasoning else null,
-            .content = trimTrailingThinkClosers(stripTrailingThinkOpen(content)),
-        };
     }
-    // Standard style: <think>...</think> (or the Hy3-suffixed variant)
-    if (indexOfThinkCloseTag(text, 0)) |close| {
-        const reasoning_start: usize = thinkOpenTagLenAt(text) orelse 0;
-        const reasoning = std.mem.trim(u8, text[reasoning_start..close.pos], "\n ");
-        const content = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
-        return .{
-            .reasoning_content = if (reasoning.len > 0) reasoning else null,
-            .content = trimTrailingThinkClosers(stripTrailingThinkOpen(content)),
-        };
-    }
-    if (thinking) {
-        // Unclosed think block: split policy depends on whether the model's
-        // output begins with a literal opener.
-        //   • Literal opener present → model definitely entered thinking but
-        //     ran out of tokens / didn't close. Treat as reasoning.
-        //   • No literal opener + template-injected opener → generation began
-        //     INSIDE the block (Qwen 3.5/3.6 render `…assistant\n<think>\n`);
-        //     an unclosed tail is truncated reasoning, never content.
-        //   • No literal opener + no template opener → the model answered
-        //     directly (Gemma style); keep the answer visible as content.
-        if (thinkOpenTagLenAt(text) != null or std.mem.startsWith(u8, text, "<|channel>thought")) {
-            const start: usize = if (thinkOpenTagLenAt(text)) |l| l else if (std.mem.startsWith(u8, text, "<|channel>thought\n")) "<|channel>thought\n".len else "<|channel>thought".len;
-            const reasoning = std.mem.trimStart(u8, text[start..], "\n ");
-            return .{ .reasoning_content = if (reasoning.len > 0) reasoning else null, .content = "" };
+    // Standard style: <think>...</think> (or the Hy3-suffixed / ctrl variant).
+    // When thinking is off and the prompt did not open a block, require a pos-0
+    // opener so literal mid-prose `</think>` never splits content.
+    if ((dialect == .any or dialect == .bare_think) and (thinking or opened_by_template or thinkOpenTagLenAt(text) != null)) {
+        if (indexOfThinkCloseTag(text, 0)) |close| {
+            const reasoning_start: usize = thinkOpenTagLenAt(text) orelse 0;
+            const reasoning = std.mem.trim(u8, text[reasoning_start..close.pos], "\n ");
+            const content = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
+            return .{
+                .reasoning_content = if (reasoning.len > 0) reasoning else null,
+                .content = trimTrailingThinkClosersFor(stripTrailingThinkOpenFor(content, dialect), dialect),
+            };
         }
+    }
+    // Pos-0 unclosed `<think>` / `<|channel>thought` is still reasoning even when thinking=false.
+    const open_think = (dialect == .any or dialect == .bare_think) and thinkOpenTagLenAt(text) != null;
+    const open_gemma = (dialect == .any or dialect == .gemma) and std.mem.startsWith(u8, text, "<|channel>thought");
+    if (open_think or open_gemma) {
+        const start: usize = if (open_think) thinkOpenTagLenAt(text).? else if (std.mem.startsWith(u8, text, "<|channel>thought\n")) "<|channel>thought\n".len else "<|channel>thought".len;
+        const reasoning = std.mem.trimStart(u8, text[start..], "\n ");
+        return .{ .reasoning_content = if (reasoning.len > 0) reasoning else null, .content = "" };
+    }
+    if (thinking or opened_by_template or dialect == .gemma) {
         if (opened_by_template) {
             const reasoning = std.mem.trimStart(u8, text, "\n ");
             return .{ .reasoning_content = if (reasoning.len > 0) reasoning else null, .content = "" };
@@ -124,7 +143,7 @@ pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_
         // (Gemma 12B tail behavior): the text before the opener is the
         // answer; the dangling thought is reasoning. The raw opener tag must
         // never leak into visible content.
-        if (lastUnclosedThinkOpen(text)) |o| {
+        if (lastUnclosedThinkOpenFor(text, dialect)) |o| {
             const content = std.mem.trimEnd(u8, std.mem.trimStart(u8, text[0..o.pos], "\n "), "\n ");
             const reasoning = std.mem.trim(u8, text[o.after..], "\n ");
             return .{
@@ -137,29 +156,29 @@ pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_
         // / `<|channel>\n`. Strip it so a cut-off reply never leaks the raw
         // control tag into visible content; whatever follows is the answer.
         var content = std.mem.trimStart(u8, text, "\n ");
-        if (std.mem.startsWith(u8, content, "<|channel>\n")) {
-            content = content[11..];
-        } else if (std.mem.startsWith(u8, content, "<|channel>")) {
-            content = content[10..];
+        if (dialect == .any or dialect == .gemma) {
+            if (std.mem.startsWith(u8, content, "<|channel>\n")) {
+                content = content[11..];
+            } else if (std.mem.startsWith(u8, content, "<|channel>")) {
+                content = content[10..];
+            }
         }
         var out_content = std.mem.trimStart(u8, content, "\n ");
-        if (std.mem.endsWith(u8, std.mem.trimEnd(u8, out_content, "\n \t\r"), CTRL_TURN_END)) {
-            out_content = trimTrailingThinkClosers(out_content);
+        if ((dialect == .any or dialect == .bare_think) and std.mem.endsWith(u8, std.mem.trimEnd(u8, out_content, "\n \t\r"), CTRL_TURN_END)) {
+            out_content = trimTrailingThinkClosersFor(out_content, dialect);
         }
         return .{ .reasoning_content = null, .content = out_content };
     }
-    return .{ .reasoning_content = null, .content = if (std.mem.endsWith(u8, text, CTRL_TURN_END)) text[0 .. text.len - CTRL_TURN_END.len] else text };
+    return .{ .reasoning_content = null, .content = if ((dialect == .any or dialect == .bare_think) and std.mem.endsWith(u8, text, CTRL_TURN_END)) text[0 .. text.len - CTRL_TURN_END.len] else text };
 }
 
 pub const ThinkStyle = enum { think, channel, ctrl };
 const ThinkOpen = struct { pos: usize, after: usize, style: ThinkStyle };
 
-/// Earliest think/thought opener at or after `from` (either tag family;
-/// the think style covers both `<think>` and the Hy3-suffixed form, and
-/// `ctrl` covers `<ctrl1>`).
-pub fn nextThinkOpen(text: []const u8, from: usize) ?ThinkOpen {
-    const chan = std.mem.indexOfPos(u8, text, from, "<|channel>thought");
-    const think = indexOfThinkOpenTag(text, from);
+/// Earliest think/thought opener at or after `from`, scoped by dialect.
+pub fn nextThinkOpenFor(text: []const u8, from: usize, dialect: SplitDialect) ?ThinkOpen {
+    const chan = if (dialect == .any or dialect == .gemma) std.mem.indexOfPos(u8, text, from, "<|channel>thought") else null;
+    const think = if (dialect == .any or dialect == .bare_think) indexOfThinkOpenTag(text, from) else null;
     if (chan == null and think == null) return null;
     if (think == null or (chan != null and chan.? < think.?.pos)) {
         return .{ .pos = chan.?, .after = chan.? + "<|channel>thought".len, .style = .channel };
@@ -168,10 +187,10 @@ pub fn nextThinkOpen(text: []const u8, from: usize) ?ThinkOpen {
     return .{ .pos = think.?.pos, .after = think.?.pos + think.?.len, .style = style };
 }
 
-/// Earliest close tag at or after `from` (either tag family).
-fn nextThinkClose(text: []const u8, from: usize) ?ThinkOpen {
-    const chan = std.mem.indexOfPos(u8, text, from, "<channel|>");
-    const think = indexOfThinkCloseTag(text, from);
+/// Earliest close tag at or after `from` (scoped by dialect).
+fn nextThinkCloseFor(text: []const u8, from: usize, dialect: SplitDialect) ?ThinkOpen {
+    const chan = if (dialect == .any or dialect == .gemma) std.mem.indexOfPos(u8, text, from, "<channel|>") else null;
+    const think = if (dialect == .any or dialect == .bare_think) indexOfThinkCloseTag(text, from) else null;
     if (chan == null and think == null) return null;
     if (think == null or (chan != null and chan.? < think.?.pos)) {
         return .{ .pos = chan.?, .after = chan.? + "<channel|>".len, .style = .channel };
@@ -211,6 +230,11 @@ fn skipContentChannelTag(text: []const u8, start: usize) usize {
 /// the overwhelmingly common case, zero-cost). An unclosed trailing opener is
 /// left in place for the existing trailing-strip logic.
 pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
+    return normalizeEmbeddedThinkBlocksFor(allocator, text, .any);
+}
+
+pub fn normalizeEmbeddedThinkBlocksFor(allocator: std.mem.Allocator, text: []const u8, dialect: SplitDialect) !?[]u8 {
+    if (dialect != .any and dialect != .bare_think and dialect != .gemma) return null;
     var reasoning_parts = std.ArrayList([]const u8).empty;
     defer reasoning_parts.deinit(allocator);
     var content_parts = std.ArrayList([]const u8).empty;
@@ -225,20 +249,20 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
     // Template-opened leading block: a close tag BEFORE any opener (Qwen
     // renders `…assistant\n<think>\n` into the prompt, so output starts
     // mid-thought and contains only the close).
-    if (nextThinkClose(text, 0)) |lc| {
-        const open_pos = if (nextThinkOpen(text, 0)) |o| o.pos else text.len;
+    if (nextThinkCloseFor(text, 0, dialect)) |lc| {
+        const open_pos = if (nextThinkOpenFor(text, 0, dialect)) |o| o.pos else text.len;
         if (lc.pos < open_pos) {
             try reasoning_parts.append(allocator, std.mem.trim(u8, text[0..lc.pos], "\n "));
             style = lc.style;
             style_set = true;
             closed_blocks += 1;
             first_block_leading = true;
-            pos = skipContentChannelTag(text, lc.after);
+            pos = if (lc.style == .channel) skipContentChannelTag(text, lc.after) else lc.after;
         }
     }
 
     while (true) {
-        const o = nextThinkOpen(text, pos) orelse {
+        const o = nextThinkOpenFor(text, pos, dialect) orelse {
             try content_parts.append(allocator, text[pos..]);
             break;
         };
@@ -261,7 +285,7 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
         }
         closed_blocks += 1;
         if (o.pos == 0) first_block_leading = true;
-        pos = skipContentChannelTag(text, close_pos + close_tag.len);
+        pos = if (o.style == .channel) skipContentChannelTag(text, close_pos + close_tag.len) else close_pos + close_tag.len;
     }
 
     // Rewrite only when a closed block exists beyond the single leading one.
@@ -744,4 +768,56 @@ test "splitThinkBlock: a Gemma <channel|> inside a tool argument does not close 
     const split = splitThinkBlockKeepingMarkup(text, true, true);
     try testing.expectEqualStrings("Reasoning.", split.reasoning_content.?);
     try testing.expect(std.mem.startsWith(u8, split.content, "<tool_call>\n<function=Edit>"));
+}
+
+test "splitThinkBlock: thinking=false mid-prose closer is literal content" {
+    const text = "Page 7: models close reasoning with </think> before answering.";
+    const split = splitThinkBlockKeepingMarkup(text, false, false);
+    try testing.expect(split.reasoning_content == null);
+    try testing.expectEqualStrings(text, split.content);
+}
+
+test "splitThinkBlockFor: dialect scoping blocks foreign splitters and thinking=false protects prose tags" {
+    // Foreign Harmony/Gemma/Inkling/Muse markers stay verbatim content on a bare_think model.
+    const harmony_prose = "Page 18: GPT-OSS uses <|end|><|start|>assistant<|channel|>final<|message|>hello";
+    for ([_]bool{ false, true }) |thinking| {
+        const s = splitThinkBlockKeepingMarkupFor(harmony_prose, thinking, false, .bare_think);
+        try testing.expect(s.reasoning_content == null);
+        try testing.expectEqualStrings(harmony_prose, s.content);
+    }
+    const gemma_prose = "Gemma uses <|channel>thought\nplan<channel|>answer.";
+    for ([_]bool{ false, true }) |thinking| {
+        const s = splitThinkBlockKeepingMarkupFor(gemma_prose, thinking, false, .bare_think);
+        try testing.expect(s.reasoning_content == null);
+        try testing.expectEqualStrings(gemma_prose, s.content);
+    }
+    const inkling_prose = "Inkling uses <|content_thinking|>r<|end_message|><|content_text|>a<|end_message|>";
+    try testing.expectEqualStrings(inkling_prose, splitThinkBlockKeepingMarkupFor(inkling_prose, false, false, .bare_think).content);
+
+    // thinking=false with no template opener preserves mid-prose <think> and </think> verbatim.
+    const open_prose = "Page 2: models emit <think> to start reasoning.";
+    const s_open = splitThinkBlockKeepingMarkupFor(open_prose, false, false, .bare_think);
+    try testing.expect(s_open.reasoning_content == null);
+    try testing.expectEqualStrings(open_prose, s_open.content);
+
+    // A genuine pos-0 opener (closed or unclosed) still splits even when thinking=false.
+    const leading = splitThinkBlockKeepingMarkupFor("<think>thought</think>answer", false, false, .bare_think);
+    try testing.expectEqualStrings("thought", leading.reasoning_content.?);
+    try testing.expectEqualStrings("answer", leading.content);
+    const leading_open = splitThinkBlockKeepingMarkupFor("<think>partial thought", false, false, .bare_think);
+    try testing.expectEqualStrings("partial thought", leading_open.reasoning_content.?);
+    try testing.expectEqualStrings("", leading_open.content);
+
+    // Gemma 4 keeps channel splitting on thinking=false (unclosed, closed, trailing re-open).
+    const g_unclosed = splitThinkBlockKeepingMarkupFor("<|channel>thought\npartial", false, false, .gemma);
+    try testing.expectEqualStrings("partial", g_unclosed.reasoning_content.?);
+    try testing.expectEqualStrings("", g_unclosed.content);
+    const g_tail = splitThinkBlockKeepingMarkupFor("Here.\n<|channel>thought\nwait", false, false, .gemma);
+    try testing.expectEqualStrings("Here.", g_tail.content);
+    try testing.expectEqualStrings("wait", g_tail.reasoning_content.?);
+
+    // normalizeEmbeddedThinkBlocksFor ignores foreign Gemma channels on bare_think.
+    const norm = try normalizeEmbeddedThinkBlocksFor(testing.allocator, gemma_prose, .bare_think);
+    defer if (norm) |n| testing.allocator.free(n);
+    try testing.expect(norm == null);
 }
