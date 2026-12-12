@@ -730,7 +730,7 @@ test "qwen4_exp served: nested language_model.model.mtp head loads and matches l
     try testing.expectEqual(@as(f32, 0.0), try maxDiff(out_std.logits, out_nested.logits, mlx.gpuStream()));
 }
 
-test "qwen4_exp served: dense BF16 language_model.model.mtp head loads and forwards inside a 4-bit trunk" {
+test "qwen4_exp served: dense BF16 language_model.model.mtp head requantizes to trunk affine bits and forwards" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const p = try Pair.openWith(.q4, 43, .{ .nested_mtp = true, .dense_mtp = true });
@@ -739,7 +739,9 @@ test "qwen4_exp served: dense BF16 language_model.model.mtp head loads and forwa
     const t = p.served.qwen4Trunk().?;
     try testing.expectEqual(@as(u32, 4), t.config.quant_bits);
     const mtp = t.qwen4_mtp orelse return error.TestUnexpectedResult;
-    try testing.expect(mtp.layer.attn.full.k_s.ctx == null);
+    try testing.expect(mtp.layer.attn.full.k_s.ctx != null);
+    try testing.expect(mtp.layer.mlp.moe.switch_gate_s.ctx != null);
+    try testing.expect(mtp.fc_emb_s.ctx != null);
 
     var st = try t.qwen4MtpStateNew();
     defer st.deinit();
