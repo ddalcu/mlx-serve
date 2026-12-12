@@ -1775,6 +1775,9 @@ enum MusicEngineFamily {
     case minimaxMusic3
     case yue2
     case heartmula
+    /// ACE Music's ACE-Music-V1-Flash: a looped LM plans the song (tempo, key,
+    /// meter, length) and writes music codes, a DiT renders them.
+    case acemusic
 }
 
 /// Whether YuE2 plans an ABC score before it sings (server `cot`). Raw values
@@ -1832,7 +1835,7 @@ struct MusicModelPreset: Identifiable, Hashable {
     /// timesignature/vocal_language — ACE-Step conditioning fields MiniMax's
     /// card documents no equivalent for, so the server still names each a 400
     /// on Music 3 and the pane hides them there.
-    var supportsMusicalMeta: Bool { family == .acestep }
+    var supportsMusicalMeta: Bool { family == .acestep || family == .acemusic }
 
     /// Tempo and key, which BOTH engines support — they are conditioning
     /// fields on ACE-Step and caption text on Music 3 (Global Metadata on
@@ -1844,14 +1847,18 @@ struct MusicModelPreset: Identifiable, Hashable {
     var supportsTempoAndKey: Bool { family != .yue2 && family != .heartmula }
     /// Music 3 and YuE2 are lyric-conditioned; the server 400s empty lyrics.
     /// ACE-Step defaults empty lyrics to "[Instrumental]".
-    var requiresLyrics: Bool { family != .acestep }
+    var requiresLyrics: Bool { family != .acestep && family != .acemusic }
     /// A wordless track: ACE-Step marks it, Music 3 asks in text. YuE2 and
     /// HeartMuLa have no such mode, and the server names `instrumental` a 400.
     var supportsInstrumental: Bool { family != .yue2 && family != .heartmula }
     /// Server-valid duration bounds (ACE [10,600]; Music 3 [1,360], floored
     /// at 5 for a usable slider).
     var durationRange: ClosedRange<Double> {
-        family == .acestep ? 10...600 : 5...360
+        switch family {
+        case .acestep: return 10...600
+        case .acemusic: return 5...600
+        default: return 5...360
+        }
     }
 
     /// Music 3 takes `steps` in [4,100] — the flow-match refinement passes.
@@ -1861,7 +1868,10 @@ struct MusicModelPreset: Identifiable, Hashable {
     var supportsSteps: Bool { family != .acestep }
     /// YuE2 ends its own song (an end token after the last lyric); its duration is only a cap, so
     /// the pane can leave the cap off. ACE-Step and Music 3 make exactly the length asked.
-    var supportsAutoLength: Bool { family == .yue2 || family == .heartmula }
+    var supportsAutoLength: Bool { family == .yue2 || family == .heartmula || family == .acemusic }
+    /// YuE2 and HeartMuLa end the song on their own, so a set length is only a
+    /// cap and gets grace. ACE-Music writes the length it is given into its plan.
+    var endsOwnSong: Bool { family == .yue2 || family == .heartmula }
     /// HeartMuLa's sampler knobs (server `cfg_scale`, `temperature`, `top_k`); nil values are the
     /// server's defaults (3.0, 1.0, 50) and are omitted.
     var supportsSampling: Bool { family == .heartmula }
@@ -1872,6 +1882,7 @@ struct MusicModelPreset: Identifiable, Hashable {
         switch family {
         case .yue2: return 1...100
         case .heartmula: return 4...50
+        case .acemusic: return 1...100
         default: return 4...100
         }
     }
@@ -1962,8 +1973,22 @@ struct MusicModelPreset: Identifiable, Hashable {
         description: "Full songs with sung lyrics in almost any language, from comma-separated style tags, in 48 kHz stereo. Apache-2.0."
     )
 
+    /// ACE-Music-V1-Flash by ACE Music (https://acemusic.ai), loaded from
+    /// ACE Music's own repo as published: the LM is quantized to 4-bit at load.
+    static let aceMusicV1Flash = MusicModelPreset(
+        id: "ace-music-v1-flash",
+        name: "ACE-Music V1 Flash",
+        repo: "ACE-Music/ACE-Music-V1-Flash",
+        family: .acemusic,
+        approxRAMGB: 15,
+        approxDownloadGB: 13.6,
+        fixedSteps: 15,
+        supportsLyrics: true,
+        description: "ACE Music's song model (acemusic.ai): it plans tempo, key and length from your prompt, then sings or plays songs up to 10 minutes in 48 kHz stereo."
+    )
+
     /// Catalog, best-first per family.
-    static let all: [MusicModelPreset] = [.acestepXLTurbo8bit, .acestepXLTurbo4bit, .miniMaxMusic3_8bit, .yue2_3B_8bit, .heartMuLa3B_8bit]
+    static let all: [MusicModelPreset] = [.acestepXLTurbo8bit, .acestepXLTurbo4bit, .miniMaxMusic3_8bit, .yue2_3B_8bit, .heartMuLa3B_8bit, .aceMusicV1Flash]
 }
 
 /// Text-to-audio checkpoints (Stable Audio 3), served on
@@ -2144,7 +2169,7 @@ struct MusicPrompt: Codable, Equatable, Identifiable {
     /// stated, and a one-liner leaves every one of those to the model.
     static func builtinStyles(for family: MusicEngineFamily) -> [MusicPrompt] {
         switch family {
-        case .acestep: return builtinStyles
+        case .acestep, .acemusic: return builtinStyles
         case .minimaxMusic3: return music3Styles
         case .yue2: return yue2Styles
         case .heartmula: return heartmulaStyles
