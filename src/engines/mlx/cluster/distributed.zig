@@ -5,16 +5,19 @@ const std = @import("std");
 const env = @import("../../../env.zig");
 const builtin = @import("builtin");
 const mlx = @import("../../../mlx/ffi.zig");
+const mlx_device = @import("../../../mlx/device.zig");
 const crt = @import("../../../sdk/util/crt.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const log = @import("../../../sdk/util/log.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
+const tp_mod = @import("../../../sdk/bases/tp.zig");
 const status = @import("../../../host/status.zig");
 const Qwen4Trunk = @import("../../../plugins/qwen4_exp/trunk.zig").Trunk;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const ssmFreeSpecCapture = @import("../ssm/entry.zig").ssmFreeSpecCapture;
+const ssmRollbackFromCapture = @import("../ssm/entry.zig").ssmRollbackFromCapture;
 const ssmFreeQsaState = @import("../../../plugins/qwen4_exp/qsa/history.zig").ssmFreeQsaState;
 const h3_split = @import("../../../plugins/minimax_h3/cluster.zig");
 const wire = @import("../../../sdk/util/wire.zig");
@@ -226,7 +229,6 @@ pub const Link = struct {
             // rank 0 still files bells for 10 s after the group forms.
             if (!to_host.open()) to_host = Bell.connect(coord, cfg.rank);
             link.bells[0] = to_host;
-            if (!to_host.open()) log.warn("[dist] no bell connection: this worker waits on the RDMA link, one core busy\n", .{});
         } else if (acceptor) |t| {
             // Every worker dialed its bell before the group formed; a late one gets 10 s.
             _ = rv.waitAll(10_000);
@@ -235,18 +237,30 @@ pub const Link = struct {
             acceptor = null;
             rv.handOver(&link);
         }
-        if (link.rank == 0) {
-            var mb: [64]u8 = undefined;
-            const missing = missingRanks(bellMask(&link.bells, link.size), link.size, &mb);
-            if (missing.len > 0 and link.size > 2) {
-                log.err("[dist] no bell connection from rank {s}: is that worker an older mlx-serve?\n", .{missing});
-                link.deinit();
-                return error.DistNoBell;
-            }
-            if (missing.len > 0) log.warn("[dist] no bell connection: the worker waits on the RDMA link, one core busy\n", .{});
-        }
+        requireBells(&link) catch |err| {
+            link.deinit();
+            return err;
+        };
         log.info("[dist] joined: rank {d} of {d}\n", .{ link.rank, link.size });
         return link;
+    }
+
+    /// Protocol v7 requires the TCP bell side channel on every rank (including pairs) so handshake
+    /// rejection and collective failure can abort peers out-of-band without deadlocking in JACCL.
+    fn requireBells(link: *const Link) !void {
+        if (link.rank != 0) {
+            if (!link.bells[0].open()) {
+                log.err("[dist] rank {d}: no bell connection to rank 0 (port + 1); v7 requires the side channel\n", .{link.rank});
+                return error.DistNoBell;
+            }
+            return;
+        }
+        var mb: [64]u8 = undefined;
+        const missing = missingRanks(bellMask(&link.bells, link.size), link.size, &mb);
+        if (missing.len > 0) {
+            log.err("[dist] no bell connection from rank {s}: v7 requires the side channel on every peer\n", .{missing});
+            return error.DistNoBell;
+        }
     }
 
     pub fn deinit(self: *Link) void {
@@ -558,7 +572,7 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 6;
+const VERSION: i32 = 7;
 pub const Msg = wire.Msg;
 const OP_FORWARD: i32 = 1;
 pub const OP_STOP = wire.OP_STOP;
@@ -580,9 +594,22 @@ const OP_DSV41_TP_LOAD: i32 = 13;
 const OP_DSV41_TP_DRAFT: i32 = 14;
 /// Never sent: what a worker's `recvMsg` returns for a `Bell.pipe_byte` (`dsv41.tpWorkerPipe`).
 const OP_DSV41_TP_PIPE: i32 = 15;
-/// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
+/// Tensor parallel for a `ModelTable.dist` plugin: single-slot or `batched_rows` lockstep forward step.
 const OP_PLUGIN_TP: i32 = 17;
+/// Handshake ack sent by v7 host to each validated worker before ringing the next rank (disarms worker watchdog).
+const OP_HELLO_ACK: i32 = 18;
+/// Tensor parallel for a `ModelTable.dist` plugin: release a worker slot's KV + SSM state.
+const OP_PLUGIN_TP_FREE: i32 = 19;
+/// Tensor parallel for a `ModelTable.dist` plugin: truncate KV to `pos` and roll back SSM from spec verify capture.
+const OP_PLUGIN_TP_ROLLBACK: i32 = 20;
 pub const OP_RELEASE = wire.OP_RELEASE;
+
+pub const HELLO_HANDSHAKE_TIMEOUT_MS: u32 = 5_000;
+pub const MAX_TP_SLOTS: u32 = 32;
+pub const MAX_TP_ROWS: u32 = 32_768;
+pub const MAX_TP_TOTAL_ROWS: u32 = 65_536;
+pub const TP_FLAG_CAPTURE_SPEC: u32 = 1 << 0;
+pub const TP_FLAG_UNSUPPORTED_MASK: u32 = ~TP_FLAG_CAPTURE_SPEC;
 
 /// `link` as a plugin's split job talks over it (`sdk/util/wire.zig`).
 pub fn wireOf(link: *const Link) wire.Link {
@@ -671,24 +698,308 @@ fn mib(b: u64) i32 {
     return @intCast(@min(b >> 20, std.math.maxInt(i32)));
 }
 
-/// What a worker reports on joining: its memory, then its host name (`name_len` bytes).
+/// Build & runtime compatibility identity verified in v7 `Hello`: full-content SHA-256 over the
+/// executable + loaded `libmlx.dylib` + `mlx.metallib`, plus GPU NAX / arch-class parity flags.
+pub const CompatIdentity = struct {
+    digest: u64,
+    arch_flags: u32,
+};
+
+/// Bit 0 = NAX supported; bits 1..7 = GPU generation class.
+pub fn encodeArchFlags(nax: bool, gpu_gen: u32) u32 {
+    return @as(u32, @intFromBool(nax)) | ((gpu_gen & 0x7f) << 1);
+}
+
+/// Signals out-of-band abort on `b` via `shutdown(SHUT_RDWR)` so blocked peers and watchers wake
+/// immediately with EOF without closing or recycling the OS FD (single close ownership stays in `Link.deinit`).
+fn shutdownBell(b: Bell) void {
+    if (!b.open()) return;
+    if (comptime builtin.os.tag != .windows) {
+        _ = std.c.shutdown(b.fd, std.posix.SHUT.RDWR);
+    }
+}
+
+/// Streams the full regular file at `path` in 64 KiB chunks into `h`; fails closed on embedded NULs,
+/// non-regular files (FIFOs, devices, directories), or missing/unreadable/empty files.
+pub fn hashFileFull(h: *std.crypto.hash.sha2.Sha256, path: []const u8) !void {
+    if (path.len == 0 or path.len >= 4096) return error.DistIdentityUnavailable;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.DistIdentityUnavailable;
+    var pbuf: [4096]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zpath = pbuf[0..path.len :0];
+    const fd: c_int = if (comptime builtin.os.tag != .windows) blk: {
+        const f = std.c.open(zpath, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
+        if (f < 0) return error.DistIdentityUnavailable;
+        if (comptime builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            var sx: linux.Statx = undefined;
+            const rc = linux.statx(f, "", 0x1000, .{ .TYPE = true, .SIZE = true }, &sx); // AT_EMPTY_PATH
+            if (linux.errno(rc) != .SUCCESS or (sx.mode & std.c.S.IFMT) != std.c.S.IFREG or sx.size == 0) {
+                _ = std.c.close(f);
+                return error.DistIdentityUnavailable;
+            }
+        } else {
+            var st: std.c.Stat = undefined;
+            if (std.c.fstat(f, &st) != 0 or (st.mode & std.c.S.IFMT) != std.c.S.IFREG or st.size <= 0) {
+                _ = std.c.close(f);
+                return error.DistIdentityUnavailable;
+            }
+        }
+        break :blk f;
+    } else blk: {
+        const f = crt.openRead(zpath);
+        if (f < 0) return error.DistIdentityUnavailable;
+        break :blk f;
+    };
+    defer if (comptime builtin.os.tag != .windows) {
+        _ = std.c.close(fd);
+    } else crt.close(fd);
+    var buf: [65536]u8 = undefined;
+    var total: u64 = 0;
+    while (true) {
+        const got = if (comptime builtin.os.tag != .windows)
+            std.c.read(fd, &buf, buf.len)
+        else
+            crt.read(fd, &buf);
+        if (got < 0) {
+            if (comptime builtin.os.tag != .windows) {
+                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            }
+            return error.DistIdentityUnavailable;
+        }
+        if (got == 0) break;
+        const n: usize = @intCast(got);
+        h.update(buf[0..n]);
+        total += n;
+    }
+    if (total == 0) return error.DistIdentityUnavailable;
+    h.update(&[_]u8{0});
+    h.update(std.mem.asBytes(&total));
+}
+
+fn canonicalPath(path: []const u8, out: *[4096]u8) ?[]const u8 {
+    if (path.len == 0 or path.len >= 4096 or std.mem.indexOfScalar(u8, path, 0) != null) return null;
+    if (comptime builtin.os.tag == .windows) return path;
+    var zbuf: [4096]u8 = undefined;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    const res = std.c.realpath(zbuf[0..path.len :0], out.ptr) orelse return null;
+    return std.mem.span(res);
+}
+
+fn dylibBasenameMatches(path: []const u8, lib_name: []const u8) bool {
+    return std.mem.eql(u8, std.fs.path.basename(path), lib_name);
+}
+
+/// Fallible full-content SHA-256 compatibility digest (first 64 bits) over the engine exe, `libmlx.dylib`,
+/// and `mlx.metallib`. Refuses missing or unreadable inputs (`error.DistIdentityUnavailable`).
+pub fn computeCompatDigestFromPaths(exe_path: ?[]const u8, dylib_path: ?[]const u8, metallib_path: ?[]const u8) !u64 {
+    const exe = exe_path orelse return error.DistIdentityUnavailable;
+    const dylib = dylib_path orelse return error.DistIdentityUnavailable;
+    const metal = metallib_path orelse return error.DistIdentityUnavailable;
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    try hashFileFull(&h, exe);
+    try hashFileFull(&h, dylib);
+    try hashFileFull(&h, metal);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return std.mem.readInt(u64, out[0..8], .little);
+}
+
+fn selfExePath(buf: []u8) ?[]const u8 {
+    switch (builtin.os.tag) {
+        .macos, .ios, .tvos, .watchos, .visionos, .driverkit, .maccatalyst => {
+            var n: u32 = @intCast(buf.len);
+            if (std.c._NSGetExecutablePath(buf.ptr, &n) != 0) return null;
+            return std.mem.sliceTo(@as([*:0]const u8, @ptrCast(buf.ptr)), 0);
+        },
+        .linux => {
+            const got = std.c.readlink("/proc/self/exe", buf.ptr, buf.len - 1);
+            if (got <= 0 or got >= buf.len - 1) return null;
+            return buf[0..@intCast(got)];
+        },
+        else => return null,
+    }
+}
+
+fn loadedMlxDylibPath(exe: []const u8, buf: []u8) ?[]const u8 {
+    const lib_name = if (builtin.os.tag.isDarwin()) "libmlx.dylib" else "libmlx.so";
+    if (comptime builtin.os.tag.isDarwin()) {
+        const n = std.c._dyld_image_count();
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            const name = std.mem.span(std.c._dyld_get_image_name(i));
+            if (dylibBasenameMatches(name, lib_name)) return name;
+        }
+    }
+    const dir = std.fs.path.dirname(exe) orelse return null;
+    for ([_][]const u8{ "../../lib/mlx/lib/", "../../../lib/mlx/lib/", "../lib/" }) |rel| {
+        const p = std.fmt.bufPrint(buf, "{s}/{s}{s}", .{ dir, rel, lib_name }) catch continue;
+        var zbuf: [4096]u8 = undefined;
+        if (p.len >= zbuf.len) continue;
+        @memcpy(zbuf[0..p.len], p);
+        zbuf[p.len] = 0;
+        const fd = crt.openRead(zbuf[0..p.len :0]);
+        if (fd >= 0) {
+            crt.close(fd);
+            return p;
+        }
+    }
+    return null;
+}
+
+/// Computes this process's full-content compatibility identity; never matches two unavailable ranks.
+pub fn localCompatIdentity() !CompatIdentity {
+    const digest = cluster().cached_compat_digest orelse blk: {
+        var exe_raw_buf: [4096]u8 = undefined;
+        const exe_raw = selfExePath(&exe_raw_buf) orelse return error.DistIdentityUnavailable;
+        var exe_canon_buf: [4096]u8 = undefined;
+        const exe = canonicalPath(exe_raw, &exe_canon_buf) orelse return error.DistIdentityUnavailable;
+        var dylib_raw_buf: [4096]u8 = undefined;
+        const dylib_raw = loadedMlxDylibPath(exe, &dylib_raw_buf) orelse return error.DistIdentityUnavailable;
+        var dylib_canon_buf: [4096]u8 = undefined;
+        const dylib = canonicalPath(dylib_raw, &dylib_canon_buf) orelse return error.DistIdentityUnavailable;
+        var metal_buf: [4096]u8 = undefined;
+        const dir = std.fs.path.dirname(dylib) orelse return error.DistIdentityUnavailable;
+        const metal = std.fmt.bufPrint(&metal_buf, "{s}/mlx.metallib", .{dir}) catch return error.DistIdentityUnavailable;
+        const d = try computeCompatDigestFromPaths(exe, dylib, metal);
+        cluster().cached_compat_digest = d;
+        break :blk d;
+    };
+    const gen = mlx_device.deviceGeneration();
+    return .{ .digest = digest, .arch_flags = encodeArchFlags(mlx_device.naxAvailable(), gen.gen) };
+}
+
+/// What a worker reports on joining (protocol v7): memory, hostname length, 64-bit compat digest, and GPU arch flags.
 const Hello = struct {
     avail_mib: i32,
     total_mib: i32,
     name_len: i32 = 0,
+    compat_digest: u64 = 0,
+    arch_flags: u32 = 0,
 
-    fn here(name_len: usize) Hello {
-        return .{ .avail_mib = mib(status.getAvailableMemBytes()), .total_mib = mib(status.getTotalMemBytes()), .name_len = @intCast(name_len) };
+    fn here(name_len: usize) !Hello {
+        const id = try localCompatIdentity();
+        return .{
+            .avail_mib = mib(status.getAvailableMemBytes()),
+            .total_mib = mib(status.getTotalMemBytes()),
+            .name_len = @intCast(name_len),
+            .compat_digest = id.digest,
+            .arch_flags = id.arch_flags,
+        };
     }
+
     fn msg(h: Hello) Msg {
-        return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, 0, 0, 0 };
+        const lo: u32 = @truncate(h.compat_digest);
+        const hi: u32 = @truncate(h.compat_digest >> 32);
+        return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, @bitCast(lo), @bitCast(hi), @bitCast(h.arch_flags) };
     }
+
     fn parse(m: Msg) !Hello {
         if (m[0] != MAGIC or m[1] != VERSION) return error.DistProtocolMismatch;
         if (m[4] < 0 or m[4] > 64) return error.DistBadMessage;
-        return .{ .avail_mib = m[2], .total_mib = m[3], .name_len = m[4] };
+        const lo: u64 = @as(u32, @bitCast(m[5]));
+        const hi: u64 = @as(u32, @bitCast(m[6]));
+        return .{
+            .avail_mib = m[2],
+            .total_mib = m[3],
+            .name_len = m[4],
+            .compat_digest = lo | (hi << 32),
+            .arch_flags = @bitCast(m[7]),
+        };
+    }
+
+    fn validateCompat(self: Hello, host_id: CompatIdentity) !void {
+        if (self.arch_flags != host_id.arch_flags) return error.DistChipMismatch;
+        if (self.compat_digest != host_id.digest) return error.DistBuildMismatch;
     }
 };
+
+/// Full 64-bit SHA-256 digest over effective runtime model geometry, RoPE/norm/quant settings,
+/// and active local/launch `config_overrides` so mismatched overrides across ranks fail before READY.
+pub fn effectiveConfigDigest(cfg: *const model_mod.ModelConfig) u64 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const feed = struct {
+        fn bytes(hasher: *std.crypto.hash.sha2.Sha256, s: []const u8) void {
+            var lb: [8]u8 = undefined;
+            std.mem.writeInt(u64, &lb, s.len, .little);
+            hasher.update(&lb);
+            hasher.update(s);
+        }
+        fn u32v(hasher: *std.crypto.hash.sha2.Sha256, v: u32) void {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, v, .little);
+            hasher.update(&b);
+        }
+        fn f32v(hasher: *std.crypto.hash.sha2.Sha256, v: f32) void {
+            u32v(hasher, @bitCast(v));
+        }
+        fn boolv(hasher: *std.crypto.hash.sha2.Sha256, v: bool) void {
+            hasher.update(&[_]u8{@intFromBool(v)});
+        }
+    };
+    feed.bytes(&h, cfg.model_type);
+    feed.u32v(&h, cfg.vocab_size);
+    feed.u32v(&h, cfg.hidden_size);
+    feed.u32v(&h, cfg.intermediate_size);
+    feed.u32v(&h, cfg.num_hidden_layers);
+    feed.u32v(&h, cfg.num_attention_heads);
+    feed.u32v(&h, cfg.num_key_value_heads);
+    feed.u32v(&h, cfg.head_dim);
+    feed.f32v(&h, cfg.rms_norm_eps);
+    feed.u32v(&h, cfg.norm_groups);
+    feed.u32v(&h, cfg.hadamard_block);
+    feed.f32v(&h, cfg.rope_theta);
+    feed.f32v(&h, cfg.rope_local_base_freq);
+    feed.f32v(&h, cfg.rope_scaling_factor);
+    feed.boolv(&h, cfg.rope_proportional);
+    feed.f32v(&h, cfg.rope_proportional_factor);
+    feed.boolv(&h, cfg.rope_llama3 != null);
+    if (cfg.rope_llama3) |r| {
+        feed.f32v(&h, r.factor);
+        feed.f32v(&h, r.low_freq_factor);
+        feed.f32v(&h, r.high_freq_factor);
+        feed.f32v(&h, r.original_max_position_embeddings);
+    }
+    feed.boolv(&h, cfg.has_sliding_window);
+    feed.u32v(&h, cfg.sliding_window);
+    feed.u32v(&h, cfg.sliding_window_pattern);
+    feed.u32v(&h, cfg.full_attention_interval);
+    feed.u32v(&h, cfg.quant_bits);
+    feed.u32v(&h, cfg.quant_group_size);
+    feed.u32v(&h, @intFromEnum(cfg.quant_mode));
+    feed.u32v(&h, cfg.query_pre_attn_scalar);
+    feed.boolv(&h, cfg.tie_word_embeddings);
+    feed.u32v(&h, @intFromEnum(cfg.hidden_act));
+    feed.boolv(&h, cfg.norm_has_offset);
+    feed.boolv(&h, cfg.scale_embeddings);
+    feed.boolv(&h, cfg.has_pre_ff_norm);
+    feed.boolv(&h, cfg.has_qk_norm);
+    feed.boolv(&h, cfg.has_attn_sinks);
+    feed.f32v(&h, cfg.swiglu_limit);
+    feed.f32v(&h, cfg.swiglu_alpha);
+    feed.boolv(&h, cfg.swiglu_clamp);
+    feed.u32v(&h, cfg.num_experts);
+    feed.u32v(&h, cfg.num_experts_per_tok);
+    feed.u32v(&h, cfg.moe_intermediate_size);
+    feed.u32v(&h, cfg.moe_latent_size);
+    feed.u32v(&h, cfg.shared_expert_intermediate_size);
+    feed.boolv(&h, cfg.moe_sigmoid_router);
+    feed.boolv(&h, cfg.moe_logit_select);
+    feed.boolv(&h, cfg.moe_route_norm);
+    feed.f32v(&h, cfg.router_scaling_factor);
+    feed.u32v(&h, cfg.first_k_dense_replace);
+    feed.u32v(&h, cfg.moe_n_group);
+    feed.u32v(&h, cfg.moe_topk_group);
+    feed.u32v(&h, cfg.max_position_embeddings);
+    feed.bytes(&h, cfg.config_overrides_applied orelse "");
+    feed.bytes(&h, model_mod.getConfigOverrides() orelse "");
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    const d = std.mem.readInt(u64, out[0..8], .little);
+    return if (d == 0) 1 else d;
+}
 
 /// What rank 0 asks a worker to load: the model by folder name, then its `modelIdentity`,
 /// checked against the worker's own copy, and its part of it.
@@ -703,6 +1014,8 @@ const Plan = struct {
     head8: bool = false,
     /// DeepSeek-V4.1 tensor: every rank holds its slice of the DSpark stages and drafts (`Shard.stages`).
     stages: bool = false,
+    /// 64-bit digest of rank 0's effective `ModelConfig` (including overrides); 0 = unchecked (rows/DiT).
+    config_hash: u64 = 0,
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -712,12 +1025,16 @@ const Plan = struct {
         return .{ .mode = @fromBackingInt(@intCast(m[1])), .span = .{ .start = @intCast(m[2]), .end = @intCast(m[3]), .total = @intCast(m[4]) }, .hidden = m[6], .experts = m[7] };
     }
     fn matches(p: Plan, cfg: *const model_mod.ModelConfig) bool {
-        return cfg.num_hidden_layers == p.span.total and cfg.hidden_size == p.hidden and cfg.num_experts == p.experts;
+        if (cfg.num_hidden_layers != p.span.total or cfg.hidden_size != p.hidden or cfg.num_experts != p.experts) return false;
+        if (p.config_hash != 0 and effectiveConfigDigest(cfg) != p.config_hash) return false;
+        return true;
     }
     fn sendOne(p: Plan, link: *const Link, dst: u32, name: []const u8, id: u64) !void {
         try sendMsg(link, p.msg(name.len), dst);
         try sendBytes(link, name, dst);
-        try sendMsg(link, .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), 0, 0 }, dst);
+        const cfg_lo: u32 = @truncate(p.config_hash);
+        const cfg_hi: u32 = @truncate(p.config_hash >> 32);
+        try sendMsg(link, .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), @bitCast(cfg_lo), @bitCast(cfg_hi) }, dst);
     }
 
     /// Sends the plan for `model_dir` to every worker, each its whole plan before the next; returns that copy's
@@ -883,6 +1200,9 @@ pub const Peer = struct {
     ready: bool = false,
     /// A worker refused or failed its load: it has left, and nothing waits on it again.
     failed: bool = false,
+    /// Host aborted this TP group out-of-band after a post-dispatch failure: terminal for this peer so no
+    /// subsequent plan/forward/rollback ever enters a synchronous JACCL send or READY receive.
+    aborted: bool = false,
     /// Exchanges with the worker since the group formed (`/props` cluster).
     exchanges: u64 = 0,
     /// Tokens the worker's caches hold. Every forward must continue them or start over at 0.
@@ -907,6 +1227,7 @@ pub const Peer = struct {
     /// final output stream. Every worker's TCP bell rings before its RDMA hop; rank 1's header + tensor
     /// are chained async ahead of rank 0's receive from the last rank (`prevRank`).
     pub fn hop(self: *Peer, h: mlx.mlx_array, offset: usize) !mlx.mlx_array {
+        if (self.aborted) return error.DistWorkerLeft;
         if (!self.ready) try self.awaitReady();
         const sh = mlx.getShape(h);
         log.debug("[dist] hop at {d}: {d}x{d} rows (worker holds {d})\n", .{ offset, sh[0], sh[1], self.peer_pos });
@@ -969,6 +1290,7 @@ pub const Peer = struct {
 
     /// Every worker's READY, in rank order.
     fn awaitReady(self: *Peer) !void {
+        if (self.aborted) return error.DistWorkerLeft;
         if (self.failed) return error.DistWorkerLoadFailed;
         for (1..self.link.size) |k| {
             const m = try recvMsg(&self.link, @intCast(k));
@@ -1029,6 +1351,7 @@ fn dependsOn(x: mlx.mlx_array, dep: mlx.mlx_array) !mlx.mlx_array {
 /// Process-wide under `-Dunits` (sdk/util/shared.zig): one copy in the host.
 const ClusterState = struct {
     group: ?Group = null,
+    cached_compat_digest: ?u64 = null,
     joined: std.atomic.Value(bool) = .init(false),
     joined_link: Link = undefined,
     last_job_buf: [160]u8 = undefined,
@@ -1275,6 +1598,7 @@ pub const Part = union(enum) { span: LayerSpan, shard: Shard, remote: LayerSpan 
 pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Part {
     if (!serves(model_dir)) return null;
     const p = try join();
+    if (p.aborted) return error.DistWorkerLeft;
     if (p.planned) {
         try p.samePlannedCopy(model_dir);
         if (p.shard) |sh| if (config.isDsv41()) try samePlannedStages(sh, dsv41DraftShard(cluster().group.?.io, config, model_dir));
@@ -1285,7 +1609,7 @@ pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Pa
 
 /// Pure, side-effect-free estimate of rank 0's planned pipeline `LayerSpan` across `avail` (free MiB per rank).
 pub fn pipelineHostSpanForRanks(g: Group, config: *const model_mod.ModelConfig, avail: []const u64) ?LayerSpan {
-    if (g.mode != .pipeline or !supportsPipeline(config)) return null;
+    if (g.mode != .pipeline or !supportsPipelineFor(config, g.size)) return null;
     const n: u32 = config.num_hidden_layers;
     if (n == 0 or avail.len < 2 or avail.len > max_ranks or avail.len != g.size) return null;
     for (avail[1..]) |m| if (m == 0) return null;
@@ -1300,7 +1624,7 @@ pub fn pipelineHostSpanForRanks(g: Group, config: *const model_mod.ModelConfig, 
 pub fn pipelineHostSpan(model_dir: []const u8, config: *const model_mod.ModelConfig) ?LayerSpan {
     if (!holds(model_dir)) return null;
     const g = cluster().group.?;
-    if (g.mode != .pipeline or !supportsPipeline(config)) return null;
+    if (g.mode != .pipeline or !supportsPipelineFor(config, g.size)) return null;
     const n: u32 = config.num_hidden_layers;
     if (n == 0) return null;
     if (peer()) |p| if (p.planned) return p.span;
@@ -1321,7 +1645,11 @@ pub fn hostShare(model_dir: []const u8, config: *const model_mod.ModelConfig, wh
     const g = cluster().group.?;
     const n: u64 = config.num_hidden_layers;
     if (n == 0) return whole;
-    if (peer()) |p| if (p.planned) return if (p.mode == .tensor) tensorShare(whole, g.size) else whole * p.span.len() / n;
+    if (peer()) |p| if (p.planned) {
+        if (p.mode != .tensor) return whole * p.span.len() / n;
+        if (config.isDsv41() or config.isQwen4()) return tensorShare(whole, g.size);
+        return tensorShareFor(config, whole, g.size, 0);
+    };
     if (g.size < 2 or g.size > max_ranks) return whole;
     var avail: [max_ranks]u64 = @splat(0);
     avail[0] = status.getAvailableMemBytes() >> 20;
@@ -1329,10 +1657,97 @@ pub fn hostShare(model_dir: []const u8, config: *const model_mod.ModelConfig, wh
     return shareForRanks(g, config, whole, avail[0..g.size]);
 }
 
-/// A tensor rank's bill: its 1/`size` of `whole`, plus a tenth of `whole` for the tensors every rank keeps unsplit.
+/// A tensor rank's bill for legacy DSV4.1/Qwen4: 1/`size` of `whole`, plus a tenth for unsplit tensors.
 fn tensorShare(whole: u64, size: u32) u64 {
     const unsplit = whole / 10;
     return whole / size + unsplit;
+}
+
+/// Derives the single-source-of-truth `TpPlacement` plan from a `ModelConfig`.
+/// Missing or unrecognized geometry yields an invalid placement (`canServe() == false`), so billing falls back to `whole`.
+pub fn placementForConfig(config: *const model_mod.ModelConfig, world_size: u32) tp_mod.TpPlacement {
+    if (world_size < 2 or config.num_hidden_layers == 0 or config.num_hidden_layers > tp_mod.max_layers or
+        config.hidden_size == 0 or config.vocab_size == 0)
+    {
+        return .{};
+    }
+    var layer_specs: [tp_mod.max_layers]tp_mod.LayerSpec = undefined;
+    var plugin_layout: [tp_mod.max_layers]abi.LayerCache = undefined;
+    var n_layout: u32 = 0;
+    if (config.plugin) |b| {
+        if (b.table.cache.layout) |layout_fn| {
+            n_layout = layout_fn(&b.parsed, null, &plugin_layout, plugin_layout.len);
+            if (n_layout > plugin_layout.len) return .{};
+        }
+    }
+    const n_layers = config.num_hidden_layers;
+    for (0..n_layers) |i| {
+        const li: u32 = @intCast(i);
+        var mixer: tp_mod.MixerKind = .attention;
+        var kv_source: ?u32 = config.getKVSourceLayer(li);
+        var kv_heads: u32 = config.num_key_value_heads;
+        var head_dim: u32 = config.head_dim;
+        if (i < n_layout) {
+            const lc = plugin_layout[i];
+            mixer = switch (lc.kind) {
+                .full, .sliding => .attention,
+                .linear => .gdn,
+                .ssm => .mamba2,
+                .conv => .gated_conv,
+                .none => .other_replicated,
+            };
+            kv_source = if (lc.kv_source >= 0) @intCast(lc.kv_source) else null;
+            if (lc.kv_heads > 0) kv_heads = lc.kv_heads;
+            if (lc.k_dim > 0) head_dim = lc.k_dim;
+        } else if (config.isLinearLayer(li)) {
+            mixer = .gdn;
+            kv_source = null;
+        }
+        layer_specs[i] = .{
+            .mixer = mixer,
+            .heads = config.num_attention_heads,
+            .kv_heads = kv_heads,
+            .head_dim = head_dim,
+            .kv_source = kv_source,
+            .mlp_intermediate = if (config.num_experts == 0) config.intermediate_size else 0,
+            .num_experts = config.num_experts,
+            .moe_intermediate = config.moe_intermediate_size,
+            .shared_expert_intermediate = config.shared_expert_intermediate_size,
+        };
+    }
+    return tp_mod.TpPlacement.plan(.{
+        .hidden_size = config.hidden_size,
+        .intermediate_size = config.intermediate_size,
+        .moe_intermediate_size = config.moe_intermediate_size,
+        .shared_expert_intermediate_size = config.shared_expert_intermediate_size,
+        .num_experts = config.num_experts,
+        .num_hidden_layers = n_layers,
+        .num_attention_heads = config.num_attention_heads,
+        .num_key_value_heads = config.num_key_value_heads,
+        .head_dim = config.head_dim,
+        .vocab_size = config.vocab_size,
+        .tie_word_embeddings = config.tie_word_embeddings,
+        .quant_bits = config.quant_bits,
+        .quant_group_size = config.quant_group_size,
+        .layers = layer_specs[0..n_layers],
+        .world_size = world_size,
+    });
+}
+
+/// Per-rank weight bytes for a tensor-parallel plugin derived from `TpPlacement`:
+/// `replicated_bytes + sharded_bytes / world_size + (rank == 0 ? untied_head_bytes : 0)`.
+/// Falls back conservatively to `whole` when dimensions are missing or unrecognized.
+pub fn tensorShareFor(config: *const model_mod.ModelConfig, whole: u64, size: u32, rank: u32) u64 {
+    const pl = placementForConfig(config, size);
+    if (!pl.canServe()) return whole;
+    return pl.rankBytes(whole, rank);
+}
+
+/// Local KV head divisor (`world_size` when every KV-owning attention layer is sharded, else 1).
+pub fn kvHeadDivFor(config: *const model_mod.ModelConfig, size: u32) u32 {
+    const pl = placementForConfig(config, size);
+    if (!pl.canServe()) return 1;
+    return pl.uniformKvHeadDiv();
 }
 
 /// Whether `config` is served by a plugin that declares `ModelTable.dist`.
@@ -1345,9 +1760,19 @@ pub fn pluginSupportsTensor(config: *const model_mod.ModelConfig, size: u32) boo
     return plugin_config.supportsTensor(config, size);
 }
 
-/// Whether `config` supports N-rank pipeline parallelism (legacy Qwen4 or a `ModelTable.dist` plugin).
+/// Whether `config` is served by a plugin that declares `ModelTable.dist` pipeline splitting for `size` ranks.
+pub fn pluginSupportsPipeline(config: *const model_mod.ModelConfig, size: u32) bool {
+    return plugin_config.supportsPipeline(config, size);
+}
+
+/// Whether `config` supports N-rank pipeline parallelism (legacy Qwen4 or a pipeline-capable `ModelTable.dist` plugin).
+pub fn supportsPipelineFor(config: *const model_mod.ModelConfig, size: u32) bool {
+    return config.isQwen4() or pluginSupportsPipeline(config, size);
+}
+
+/// Whether `config` supports pipeline parallelism (pair check; see `supportsPipelineFor` for arbitrary `size`).
 pub fn supportsPipeline(config: *const model_mod.ModelConfig) bool {
-    return config.isQwen4() or pluginHasDist(config);
+    return supportsPipelineFor(config, 2);
 }
 
 /// Pure, side-effect-free estimate of rank 0's share of `whole` across `avail` (`2..max_ranks`, free MiB per rank).
@@ -1363,10 +1788,15 @@ pub fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: u64,
         return whole * (n - (r[1] - r[0])) / n;
     }
     return switch (g.mode) {
-        .tensor => if ((config.isQwen4() and g.size == 2) or pluginSupportsTensor(config, g.size)) tensorShare(whole, g.size) else whole,
+        .tensor => if (config.isQwen4() and g.size == 2)
+            tensorShare(whole, g.size)
+        else if (pluginSupportsTensor(config, g.size))
+            tensorShareFor(config, whole, g.size, 0)
+        else
+            whole,
         .rows => whole,
         .pipeline => blk: {
-            if (!supportsPipeline(config)) return whole;
+            if (!supportsPipelineFor(config, g.size)) return whole;
             var spans_buf: [max_ranks]LayerSpan = undefined;
             const spans = chooseSplits(@intCast(n), config.full_attention_interval, avail, g.split, &spans_buf) catch return whole;
             break :blk @intCast(@as(u128, whole) * spans[0].len() / n);
@@ -1439,6 +1869,123 @@ fn planRows(model_dir: []const u8, hidden: i32, blocks: i32) !*Peer {
     return p;
 }
 
+/// Transport adapter for `runHostHandshake` / `runWorkerHandshake` over a live JACCL `Link`.
+const LinkHandshake = struct {
+    link: *Link,
+
+    fn size(self: *const LinkHandshake) u32 {
+        return self.link.size;
+    }
+    fn ring(self: *LinkHandshake, rank: u32) !void {
+        return self.link.bells[rank].ring();
+    }
+    fn waitBell(self: *LinkHandshake) !u8 {
+        return self.link.bells[0].wait();
+    }
+    fn sendMsgTo(self: *LinkHandshake, m: Msg, dst: u32) !void {
+        return sendMsg(self.link, m, dst);
+    }
+    fn recvMsgFrom(self: *LinkHandshake, src: u32) !Msg {
+        return recvMsg(self.link, src);
+    }
+    fn sendBytesTo(self: *LinkHandshake, bytes: []const u8, dst: u32) !void {
+        return sendBytes(self.link, bytes, dst);
+    }
+    fn recvBytesFrom(self: *LinkHandshake, out: []u8, src: u32) !void {
+        return recvBytes(self.link, out, src);
+    }
+    fn closeAllWorkerBells(self: *LinkHandshake) void {
+        abortHandshakeBells(self.link);
+    }
+    fn closeHostBell(self: *LinkHandshake) void {
+        shutdownBell(self.link.bells[0]);
+    }
+};
+
+/// Publishes `stopping=true, joined=false` FIRST, then shuts down every worker bell (`1..size-1`) out-of-band.
+/// Never sends synchronous `OP_STOP` over JACCL on handshake failure (a mismatched peer may be blocked in `sendBytes`
+/// and unrung ranks are blocked in `bells[0].wait()`). Uses `shutdown(SHUT_RDWR)` so FD ownership stays with `Link.deinit`.
+fn abortHandshakeBells(link: *Link) void {
+    cluster().stopping.store(true, .release);
+    cluster().joined.store(false, .release);
+    for (1..link.size) |r| shutdownBell(link.bells[r]);
+}
+
+/// Protocol v7 host handshake over `tr`: rings each rank `1..size-1`, validates `Hello` (version 7, matching
+/// full-content compat digest, matching `arch_flags`), drains hostname, and sends `OP_HELLO_ACK` immediately
+/// before ringing the next rank. On ANY mismatch or identity error, closes all worker bells out-of-band.
+fn runHostHandshake(tr: anytype, host_id_res: anyerror!CompatIdentity, remotes: *[max_ranks]Remote) !void {
+    errdefer tr.closeAllWorkerBells();
+    const host_id = try host_id_res;
+    const n = tr.size();
+    for (1..n) |k| {
+        const rank: u32 = @intCast(k);
+        try tr.ring(rank);
+        const r = &remotes[k];
+        const m = try tr.recvMsgFrom(rank);
+        r.hello = try Hello.parse(m);
+        try r.hello.validateCompat(host_id);
+        if (r.hello.name_len > 0) try tr.recvBytesFrom(r.name_buf[0..@intCast(r.hello.name_len)], rank);
+        r.name_len = @intCast(r.hello.name_len);
+        try tr.sendMsgTo(.{ OP_HELLO_ACK, VERSION, 0, 0, 0, 0, 0, 0 }, rank);
+        log.info("[dist] worker rank {d} {s}: {d} MiB free of {d}\n", .{ k, r.name(), r.hello.avail_mib, r.hello.total_mib });
+    }
+}
+
+/// Bounded watchdog for worker `Hello` -> `OP_HELLO_ACK` handshake. Disarmed immediately upon `OP_HELLO_ACK`
+/// so a legitimate `groupFits` refusal or delayed model plan past `timeout_ms` never kills a healthy worker.
+const HandshakeWatchdog = struct {
+    disarmed: std.atomic.Value(bool) = .init(false),
+    fired: std.atomic.Value(bool) = .init(false),
+    timeout_ms: u32,
+    on_timeout: *const fn (?*anyopaque) void,
+    ctx: ?*anyopaque,
+
+    fn run(self: *HandshakeWatchdog) void {
+        var elapsed: u32 = 0;
+        while (elapsed < self.timeout_ms) : (elapsed += 10) {
+            if (self.disarmed.load(.acquire)) return;
+            crt.sleepMs(10);
+        }
+        if (self.disarmed.load(.acquire)) return;
+        self.fired.store(true, .release);
+        self.on_timeout(self.ctx);
+    }
+
+    fn disarm(self: *HandshakeWatchdog) void {
+        self.disarmed.store(true, .release);
+    }
+};
+
+/// Protocol v7 worker handshake over `tr`: verifies local identity, waits for host ring, arms `timeout_ms`
+/// watchdog, sends `Hello` + hostname, waits for `OP_HELLO_ACK`, and disarms watchdog immediately on ack.
+fn runWorkerHandshake(tr: anytype, hello_res: anyerror!Hello, hostname: []const u8, timeout_ms: u32, on_timeout: *const fn (?*anyopaque) void, timeout_ctx: ?*anyopaque) !void {
+    const hello = try hello_res;
+    _ = try tr.waitBell();
+    var wd: HandshakeWatchdog = .{ .timeout_ms = timeout_ms, .on_timeout = on_timeout, .ctx = timeout_ctx };
+    const t = try std.Thread.spawn(.{ .stack_size = 1 << 16 }, HandshakeWatchdog.run, .{&wd});
+    defer {
+        wd.disarm();
+        t.join();
+    }
+    tr.sendMsgTo(hello.msg(), 0) catch |err| {
+        if (wd.fired.load(.acquire)) return error.DistProtocolMismatch;
+        return err;
+    };
+    if (hostname.len > 0) {
+        tr.sendBytesTo(hostname, 0) catch |err| {
+            if (wd.fired.load(.acquire)) return error.DistProtocolMismatch;
+            return err;
+        };
+    }
+    const ack = tr.recvMsgFrom(0) catch |err| {
+        if (wd.fired.load(.acquire)) return error.DistProtocolMismatch;
+        return err;
+    };
+    if (ack[0] != OP_HELLO_ACK or ack[1] != VERSION) return error.DistProtocolMismatch;
+    wd.disarm();
+}
+
 /// Every worker's hello, read once, in rank order.
 fn join() !*Peer {
     if (cluster().peer_slot == null) {
@@ -1450,15 +1997,8 @@ fn join() !*Peer {
         }
         const link = &cluster().joined_link;
         var p: Peer = .{ .link = link.*, .mode = g.mode, .model = g.model, .split = g.split };
-        for (1..link.size) |k| {
-            // A worker sends its hello only once rung: JACCL's send polls until this recv is posted.
-            try link.bells[k].ring();
-            const r = &p.remotes[k];
-            r.hello = try Hello.parse(try recvMsg(link, @intCast(k)));
-            if (r.hello.name_len > 0) try recvBytes(link, r.name_buf[0..@intCast(r.hello.name_len)], @intCast(k));
-            r.name_len = @intCast(r.hello.name_len);
-            log.info("[dist] worker rank {d} {s}: {d} MiB free of {d}\n", .{ k, r.name(), r.hello.avail_mib, r.hello.total_mib });
-        }
+        var tr: LinkHandshake = .{ .link = link };
+        try runHostHandshake(&tr, localCompatIdentity(), &p.remotes);
         cluster().peer_slot = p;
     }
     return &cluster().peer_slot.?;
@@ -1512,7 +2052,7 @@ fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void 
                 log.err("[dist] {d} Macs with --dist pipeline: DeepSeek-V4.1 pairs two (use --dist tensor for {d})\n", .{ size, size });
                 return error.DistNeedsPair;
             }
-            if (!config.isDsv41() and !supportsPipeline(config)) {
+            if (!config.isDsv41() and !supportsPipelineFor(config, size)) {
                 log.err("[dist] {s} has no pipeline-parallel path\n", .{config.model_type});
                 return error.DistArchUnsupported;
             }
@@ -1532,16 +2072,17 @@ fn tensorPlanShard(config: *const model_mod.ModelConfig, size: u32) !Shard {
 }
 
 fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
+    if (self.aborted) return error.DistWorkerLeft;
     try groupFits(self.mode, config, cluster().group.?.size);
     if (config.isDsv41()) return planDsv41(self, config, model_dir);
-    const can_pipe = self.mode == .pipeline and supportsPipeline(config);
+    const can_pipe = self.mode == .pipeline and supportsPipelineFor(config, self.link.size);
     const can_tensor = self.mode == .tensor and (config.isQwen4() or pluginSupportsTensor(config, self.link.size));
     if (!can_pipe and !can_tensor) {
         log.err("[dist] {s}: this architecture ({s}) has no multi-Mac {s} path yet\n", .{ self.model, config.model_type, @tagName(self.mode) });
         return error.DistArchUnsupported;
     }
     const n = config.num_hidden_layers;
-    const pl: Plan = .{ .mode = self.mode, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
+    const pl: Plan = .{ .mode = self.mode, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .config_hash = effectiveConfigDigest(config) };
     switch (self.mode) {
         .tensor => {
             self.shard = try tensorPlanShard(config, self.link.size);
@@ -1589,7 +2130,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             const stages = dsv41DraftShard(cluster().group.?.io, config, model_dir);
             self.shard = .{ .rank = 0, .size = self.link.size, .stages = stages };
             log.info("[dist] tensor: every expert and attention head of {s} split across {d} Macs; DSpark {s}\n", .{ std.fs.path.basename(self.model), self.link.size, if (stages) "drafts on every rank" else "is off (turned off, or the pack ships no stages)" });
-            const pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted() };
+            const pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .config_hash = effectiveConfigDigest(config) };
             self.plan_id = try pl.send(&self.link, model_dir);
             self.planned = true;
             cluster().tp_link = &self.link;
@@ -1615,7 +2156,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
     self.remote = .{ .start = @intCast(r[0]), .end = @intCast(r[1]), .total = n };
     self.span = .{ .start = 0, .end = @intCast(n - (r[1] - r[0])), .total = n };
     log.info("[dist] pipeline: layers {d}..{d} of {s} on the worker ({d} MiB free of {d}), the other {d} here ({d} MiB free)\n", .{ r[0], r[1], std.fs.path.basename(self.model), self.worker().hello.avail_mib, self.worker().hello.total_mib, n - (r[1] - r[0]), mine });
-    const pl: Plan = .{ .mode = .pipeline, .span = self.remote.?, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
+    const pl: Plan = .{ .mode = .pipeline, .span = self.remote.?, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .config_hash = effectiveConfigDigest(config) };
     self.plan_id = try pl.send(&self.link, model_dir);
     self.planned = true;
     dsv41_mod.clusterHooks().pair_exchange = &dsv41Exchange;
@@ -1761,6 +2302,24 @@ fn dsv41TpFree(gen: u64) void {
 /// and the bell's watcher ends the group.
 fn sendAll(link: *const Link, m: Msg) void {
     for (1..link.size) |k| sendMsg(link, m, @intCast(k)) catch |err| log.warn("[dist] op {d} did not reach worker rank {d} ({s})\n", .{ m[0], k, @errorName(err) });
+}
+
+/// Fallible control broadcast for frames that commit ranks to a lockstep collective: propagates any send failure
+/// so the caller immediately aborts the group out-of-band rather than letting a subset of ranks hang in `allSum`.
+fn sendAllChecked(link: *const Link, m: Msg) !void {
+    for (1..link.size) |k| try sendMsg(link, m, @intCast(k));
+}
+
+/// Aborts an active TP group out-of-band after a post-dispatch host failure: marks the peer terminally
+/// aborted (so retries fail immediately with `DistWorkerLeft` without waiting on a READY receive, and slot
+/// cleanup never blocks sending `OP_PLUGIN_TP_FREE` to a stuck worker) and shuts down all worker bells after
+/// publishing `stopping=true, joined=false` so every worker's `watchHost` exits cleanly instead of hanging in `allSum`.
+pub fn abortHostTpGroup(self: *Peer) void {
+    self.aborted = true;
+    self.failed = true;
+    self.ready = false;
+    self.planned = false;
+    abortHandshakeBells(&self.link);
 }
 
 /// Host: the snapshot `id` it read from disk, as its ids and then `dsv41.tpLoadPlan`'s tensors in order.
@@ -2167,12 +2726,21 @@ fn exitWaitsForRecv(size: u32, mode: Mode) bool {
     return size == 2 and mode != .tensor;
 }
 
-fn watchWorker(link: *const Link) void {
+/// Waits on `link`'s worker bells; when a worker disconnects (and the cluster is not shutting down),
+/// publishes loss state and immediately shuts down every remaining worker bell so none hang in an in-flight collective.
+fn onWorkerLostBells(link: *const Link) u32 {
     const lost = watchBells(link, &cluster().worker_us.raw);
-    if (lost == 0 or cluster().stopping.load(.acquire)) return;
+    if (lost == 0 or cluster().stopping.load(.acquire)) return 0;
     cluster().lost_rank.store(lost, .release);
     worker_gone.store(true, .release);
     cluster().joined.store(false, .release);
+    for (1..link.size) |r| if (r != lost) shutdownBell(link.bells[r]);
+    return lost;
+}
+
+fn watchWorker(link: *const Link) void {
+    const lost = onWorkerLostBells(link);
+    if (lost == 0) return;
     log.warn("[dist] worker rank {d} left; this server restarts to form the group again\n", .{lost});
     // A receive from the worker, in progress or started later, never returns, and the inference thread with it: its
     // requests end by name and the process exits for the app (or a supervisor) to pair again.
@@ -2314,10 +2882,18 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     log.info("[dist] worker: joined, waiting for the host to load a model\n", .{});
     // A worker can wait inside JACCL on a host that died, where no bell reaches it: it leaves with rank 0.
     if (std.Thread.spawn(.{ .stack_size = 1 << 16 }, watchHost, .{link.bells[0]})) |t| t.detach() else |_| {}
-    // The host rings when it reads the hello, which it does when it first loads the model.
-    _ = try link.bells[0].wait();
-    try sendMsg(&link, Hello.here(short.len).msg(), 0);
-    if (short.len > 0) try sendBytes(&link, short, 0);
+    // Protocol v7 handshake: send Hello + hostname, await OP_HELLO_ACK under a bounded watchdog.
+    var tr: LinkHandshake = .{ .link = &link };
+    const onTimeout = struct {
+        fn f(ctx: ?*anyopaque) void {
+            const h: *LinkHandshake = @ptrCast(@alignCast(ctx.?));
+            log.err("[dist] worker: handshake timed out after {d} ms waiting for OP_HELLO_ACK (protocol mismatch with host); exiting\n", .{HELLO_HANDSHAKE_TIMEOUT_MS});
+            cluster().stopping.store(true, .release);
+            h.closeHostBell();
+            std.process.exit(1);
+        }
+    }.f;
+    try runWorkerHandshake(&tr, Hello.here(short.len), short, HELLO_HANDSHAKE_TIMEOUT_MS, &onTimeout, &tr);
     while (true) {
         const pmsg = try recvMsg(&link, 0);
         if (pmsg[0] == OP_STOP or !try servePlan(io, allocator, &link, roots.items, pmsg)) break;
@@ -2353,6 +2929,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
     if (idm[4] < 0 or idm[4] >= std.enums.values(dsv41_mod.TpSumMode).len) return error.DistBadMessage;
     pl.sum = @intCast(idm[4]);
     pl.head8 = idm[5] != 0;
+    pl.config_hash = @as(u64, @as(u32, @bitCast(idm[6]))) | (@as(u64, @as(u32, @bitCast(idm[7]))) << 32);
     switch (pl.mode) {
         .pipeline => log.info("[dist] worker: {s} layers {d}..{d} of {d} (pipeline)\n", .{ name, pl.span.start, pl.span.end, pl.span.total }),
         .tensor => log.info("[dist] worker rank {d}: {s}, 1/{d} of every expert (tensor)\n", .{ link.rank, name, link.size }),
@@ -2396,7 +2973,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
-    if (pl.mode == .pipeline and pluginHasDist(&config)) return servePluginPipeline(io, allocator, link, dir, &config, pl) catch |err| {
+    if (pl.mode == .pipeline and pluginSupportsPipeline(&config, link.size)) return servePluginPipeline(io, allocator, link, dir, &config, pl) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -2646,21 +3223,234 @@ pub fn makeDistOps(link: *const Link) abi.DistOps {
     };
 }
 
-/// Host (rank 0): broadcasts one lockstep tensor-parallel plugin forward step to every worker rank (`1..size-1`).
-pub fn broadcastPluginTpStep(self: *Peer, mode: abi.Mode, logits: abi.Logits, pos: usize, tokens: []const u32) !void {
+/// Decoded `OP_PLUGIN_TP` frame validated BEFORE any allocation or KV/SSM mutation on workers.
+pub const PluginTpFrame = struct {
+    mode: abi.Mode,
+    slots: u32,
+    rows: u32,
+    flags: u32 = 0,
+    slot_ids: []const u32,
+    positions: []const u32,
+    tokens: []const u32,
+
+    pub fn captureSpec(self: PluginTpFrame) bool {
+        return (self.flags & TP_FLAG_CAPTURE_SPEC) != 0;
+    }
+};
+
+/// Static model bounds enforced by `validatePluginTpFrame`.
+pub const PluginTpBounds = struct {
+    vocab_size: u32,
+    max_context: u32,
+    batches_decode: bool,
+};
+
+/// Bounded worker-side slot table keyed by stable host `slot_id`, holding per-slot KV + SSM state.
+pub const WorkerSlotTable = struct {
+    pub const Entry = struct {
+        active: bool = false,
+        slot_id: u32 = 0,
+        off: usize = 0,
+        cache: KVCache = undefined,
+        ssm_entries: ?[]SSMCacheEntry = null,
+    };
+
+    allocator: std.mem.Allocator,
+    cache_layers: u32,
+    kv_config: @FieldType(KVCache, "config"),
+    needs_ssm: bool,
+    ssm_layers: u32,
+    entries: [MAX_TP_SLOTS]Entry = @splat(.{}),
+
+    pub fn init(allocator: std.mem.Allocator, cache_layers: u32, kv_config: @FieldType(KVCache, "config"), needs_ssm: bool, ssm_layers: u32) WorkerSlotTable {
+        return .{
+            .allocator = allocator,
+            .cache_layers = cache_layers,
+            .kv_config = kv_config,
+            .needs_ssm = needs_ssm,
+            .ssm_layers = ssm_layers,
+        };
+    }
+
+    pub fn deinit(self: *WorkerSlotTable) void {
+        for (&self.entries) |*e| {
+            if (!e.active) continue;
+            self.releaseEntry(e);
+        }
+    }
+
+    fn releaseEntry(self: *WorkerSlotTable, e: *Entry) void {
+        if (e.ssm_entries) |ssm| {
+            for (ssm) |*se| Loaded.freeEntry(se);
+            self.allocator.free(ssm);
+            e.ssm_entries = null;
+        }
+        e.cache.deinit();
+        e.active = false;
+        e.slot_id = 0;
+        e.off = 0;
+    }
+
+    pub fn activeCount(self: *const WorkerSlotTable) usize {
+        var n: usize = 0;
+        for (self.entries) |e| if (e.active) {
+            n += 1;
+        };
+        return n;
+    }
+
+    pub fn find(self: *WorkerSlotTable, slot_id: u32) ?*Entry {
+        if (slot_id == 0) return null;
+        for (&self.entries) |*e| if (e.active and e.slot_id == slot_id) return e;
+        return null;
+    }
+
+    pub fn findConst(self: *const WorkerSlotTable, slot_id: u32) ?*const Entry {
+        if (slot_id == 0) return null;
+        for (&self.entries) |*e| if (e.active and e.slot_id == slot_id) return e;
+        return null;
+    }
+
+    /// Ensures `slot_id` exists in the table (creating it ONLY at `pos == 0`) and prepares its cache
+    /// to `pos` (reset at `pos == 0`, KV truncate when `pos < off`). Call AFTER `validatePluginTpFrame`.
+    pub fn prepareSlot(self: *WorkerSlotTable, slot_id: u32, pos: usize, s: mlx.mlx_stream) !*Entry {
+        if (self.find(slot_id)) |e| {
+            if (pos == 0) {
+                try e.cache.reinit(self.cache_layers, self.kv_config);
+                if (e.ssm_entries) |ssm| for (ssm) |*se| {
+                    Loaded.freeEntry(se);
+                    se.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+                };
+                e.off = 0;
+            } else if (pos < e.off) {
+                try e.cache.truncate(pos, s);
+                e.off = pos;
+            } else if (pos > e.off) {
+                return error.DistPeerDiverged;
+            }
+            return e;
+        }
+        if (pos != 0) return error.DistStaleSlot;
+        for (&self.entries) |*e| {
+            if (e.active) continue;
+            var cache = try KVCache.initWithConfig(self.allocator, self.cache_layers, self.kv_config);
+            errdefer cache.deinit();
+            var ssm: ?[]SSMCacheEntry = null;
+            if (self.needs_ssm) {
+                const arr = try self.allocator.alloc(SSMCacheEntry, self.ssm_layers);
+                for (arr) |*se| se.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+                ssm = arr;
+            }
+            e.* = .{ .active = true, .slot_id = slot_id, .off = 0, .cache = cache, .ssm_entries = ssm };
+            return e;
+        }
+        return error.DistTooManySlots;
+    }
+
+    pub fn freeSlot(self: *WorkerSlotTable, slot_id: u32) bool {
+        const e = self.find(slot_id) orelse return false;
+        self.releaseEntry(e);
+        return true;
+    }
+
+    /// Validates rollback bounds and SSM capture shapes BEFORE mutating KV or SSM state, then truncates
+    /// KV to `pos` and rolls back SSM from verify capture (`ssmRollbackFromCapture`) when present.
+    pub fn rollbackSlot(self: *WorkerSlotTable, slot_id: u32, pos: usize, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
+        const e = self.find(slot_id) orelse return error.DistStaleSlot;
+        if (pos > e.off) return error.DistBadMessage;
+        if (verify_len == 0 and accepted != 0) return error.DistBadMessage;
+        if (verify_len > MAX_TP_ROWS) return error.DistBadMessage;
+        if (verify_len > 0 and accepted >= verify_len) return error.DistBadMessage;
+        const accepted_len: u64 = @as(u64, accepted) + 1;
+        const needs_ssm_rollback = verify_len > 0 and accepted_len < verify_len;
+        if (e.ssm_entries) |ssm| if (needs_ssm_rollback) {
+            const v_cint: c_int = @intCast(verify_len);
+            const acc_cint: c_int = @intCast(accepted);
+            for (ssm) |*se| {
+                if (se.spec_ple_input.ctx != null) {
+                    const sh = mlx.getShape(se.spec_ple_input);
+                    if (sh.len != 3 or sh[1] < v_cint) return error.DistBadMessage;
+                }
+                if (se.spec_conv_input.ctx != null) {
+                    const sh = mlx.getShape(se.spec_conv_input);
+                    if (sh.len != 3 or sh[1] < v_cint) return error.DistBadMessage;
+                }
+                if (se.spec_state_seq.ctx != null) {
+                    const sh = mlx.getShape(se.spec_state_seq);
+                    if (sh.len != 5 or acc_cint >= sh[0]) return error.DistBadMessage;
+                }
+            }
+        };
+        try e.cache.truncate(pos, s);
+        if (e.ssm_entries) |ssm| {
+            if (needs_ssm_rollback) {
+                for (ssm) |*se| try ssmRollbackFromCapture(se, accepted, verify_len, s);
+            }
+            for (ssm) |*se| ssmFreeSpecCapture(se);
+        }
+        e.off = pos;
+    }
+};
+
+/// Strict worker-side validation before ANY slot allocation, KV mutation, SSM mutation, or collective entry.
+pub fn validatePluginTpFrame(table: *const WorkerSlotTable, bounds: PluginTpBounds, frame: PluginTpFrame) !void {
+    if ((frame.flags & TP_FLAG_UNSUPPORTED_MASK) != 0) return error.DistUnsupportedFeature;
+    if (frame.slots == 0 or frame.slots > MAX_TP_SLOTS) return error.DistBadMessage;
+    if (frame.rows == 0 or frame.rows > MAX_TP_ROWS) return error.DistBadMessage;
+    const total_rows = @as(u64, frame.slots) * @as(u64, frame.rows);
+    if (total_rows == 0 or total_rows > MAX_TP_TOTAL_ROWS) return error.DistBadMessage;
+
+    switch (frame.mode) {
+        .decode => if (frame.slots != 1 or frame.rows != 1) return error.DistBadMessage,
+        .prefill, .verify => if (frame.slots != 1) return error.DistBadMessage,
+        .batched_rows => if (!bounds.batches_decode) return error.DistUnsupportedFeature,
+    }
+
+    if (frame.slot_ids.len != frame.slots or frame.positions.len != frame.slots) return error.DistBadMessage;
+    if (frame.tokens.len != total_rows) return error.DistBadMessage;
+    if (bounds.vocab_size == 0) return error.DistBadMessage;
+
+    var new_slots_needed: usize = 0;
+    for (frame.slot_ids, frame.positions, 0..) |sid, pos, i| {
+        if (sid == 0) return error.DistBadMessage;
+        for (frame.slot_ids[0..i]) |prev| if (prev == sid) return error.DistBadMessage;
+        if (bounds.max_context > 0) {
+            const end_pos = @as(u64, pos) + @as(u64, frame.rows);
+            if (end_pos > bounds.max_context) return error.DistBadMessage;
+        }
+        if (table.findConst(sid)) |e| {
+            if (pos > e.off) return error.DistPeerDiverged;
+        } else {
+            if (pos != 0) return error.DistStaleSlot;
+            new_slots_needed += 1;
+        }
+    }
+    if (table.activeCount() + new_slots_needed > MAX_TP_SLOTS) return error.DistTooManySlots;
+
+    for (frame.tokens) |tok| {
+        if (tok >= bounds.vocab_size) return error.DistBadMessage;
+    }
+}
+
+/// Host (rank 0): broadcasts one single-slot lockstep tensor-parallel plugin forward step to every worker (`1..size-1`).
+pub fn broadcastPluginTpStep(self: *Peer, mode: abi.Mode, slot_id: u32, pos: usize, tokens: []const u32, capture_spec: bool) !void {
+    if (self.aborted) return error.DistWorkerLeft;
     if (!self.ready) try self.awaitReady();
-    if (tokens.len == 0) return error.DistBadMessage;
+    if (slot_id == 0 or tokens.len == 0 or tokens.len > MAX_TP_ROWS) return error.DistBadMessage;
     const rows_i32 = std.math.cast(i32, tokens.len) orelse return error.DistBadMessage;
-    const tok0: i32 = if (tokens.len == 1) @intCast(tokens[0]) else 0;
-    sendAll(&self.link, .{
+    const pos_i32 = std.math.cast(i32, pos) orelse return error.DistBadMessage;
+    const tok0: i32 = if (tokens.len == 1) @bitCast(tokens[0]) else 0;
+    const flags: u32 = if (capture_spec) TP_FLAG_CAPTURE_SPEC else 0;
+    errdefer abortHostTpGroup(self);
+    try sendAllChecked(&self.link, .{
         OP_PLUGIN_TP,
+        1,
         rows_i32,
-        @intCast(pos & 0x7fffffff),
-        @intCast(pos >> 31),
         @intFromEnum(mode),
+        @bitCast(slot_id),
+        pos_i32,
         tok0,
-        @intFromEnum(logits),
-        0,
+        @bitCast(flags),
     });
     if (tokens.len > 1) {
         const a = mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{@intCast(tokens.len)}, 1, .int32);
@@ -2670,7 +3460,183 @@ pub fn broadcastPluginTpStep(self: *Peer, mode: abi.Mode, logits: abi.Logits, po
     self.exchanges += 1;
 }
 
-/// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards on `OP_PLUGIN_TP`.
+/// Host (rank 0): broadcasts a `batched_rows` multi-slot TP step (`slots` x `rows`) to every worker (`1..size-1`).
+pub fn broadcastPluginTpBatch(self: *Peer, slot_ids: []const u32, positions: []const u32, rows: u32, tokens: []const u32, capture_spec: bool) !void {
+    if (self.aborted) return error.DistWorkerLeft;
+    if (!self.ready) try self.awaitReady();
+    const slots = slot_ids.len;
+    if (slots == 0 or slots > MAX_TP_SLOTS or positions.len != slots) return error.DistBadMessage;
+    if (rows == 0 or rows > MAX_TP_ROWS or tokens.len != slots * rows or slots * rows > MAX_TP_TOTAL_ROWS) return error.DistBadMessage;
+    if (slots == 1) {
+        return broadcastPluginTpStep(self, .batched_rows, slot_ids[0], positions[0], tokens, capture_spec);
+    }
+    const flags: u32 = if (capture_spec) TP_FLAG_CAPTURE_SPEC else 0;
+    errdefer abortHostTpGroup(self);
+    try sendAllChecked(&self.link, .{
+        OP_PLUGIN_TP,
+        @intCast(slots),
+        @intCast(rows),
+        @intFromEnum(abi.Mode.batched_rows),
+        0,
+        0,
+        0,
+        @bitCast(flags),
+    });
+    var meta_buf: [MAX_TP_SLOTS * 2]i32 = undefined;
+    for (0..slots) |i| {
+        meta_buf[i] = @bitCast(slot_ids[i]);
+        meta_buf[slots + i] = @bitCast(positions[i]);
+    }
+    const meta_arr = mlx.mlx_array_new_data(&meta_buf, &[_]c_int{@intCast(slots * 2)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+    const tok_arr = mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{@intCast(tokens.len)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(tok_arr);
+    for (1..self.link.size) |r| {
+        try sendNow(&self.link, meta_arr, @intCast(r));
+        try sendNow(&self.link, tok_arr, @intCast(r));
+    }
+    self.exchanges += 1;
+}
+
+/// Host (rank 0): tells every worker to release `slot_id`'s KV + SSM state (`OP_PLUGIN_TP_FREE`).
+pub fn broadcastPluginTpFree(self: *Peer, slot_id: u32) void {
+    if (self.aborted or !self.ready or slot_id == 0) return;
+    sendAll(&self.link, .{ OP_PLUGIN_TP_FREE, @bitCast(slot_id), 0, 0, 0, 0, 0, 0 });
+}
+
+/// Host (rank 0): tells every worker to truncate KV to `pos` and roll back SSM from verify capture (`OP_PLUGIN_TP_ROLLBACK`).
+pub fn broadcastPluginTpRollback(self: *Peer, slot_id: u32, pos: usize, accepted: u32, verify_len: u32) !void {
+    if (self.aborted) return error.DistWorkerLeft;
+    if (!self.ready) try self.awaitReady();
+    if (slot_id == 0) return error.DistBadMessage;
+    errdefer abortHostTpGroup(self);
+    try sendAllChecked(&self.link, .{
+        OP_PLUGIN_TP_ROLLBACK,
+        @bitCast(slot_id),
+        @intCast(pos & 0x7fffffff),
+        @intCast(pos >> 31),
+        @bitCast(accepted),
+        @bitCast(verify_len),
+        0,
+        0,
+    });
+    self.exchanges += 1;
+}
+
+/// Executes one validated `PluginTpFrame` on a worker's `WorkerSlotTable` and model.
+/// Workers ALWAYS run `f.logits = .none, f.want_hidden = true` and evaluate `out.hidden` so lazy `allSum`s
+/// flush without touching untied `LmHead` weights.
+pub fn executePluginTpStep(
+    table: *WorkerSlotTable,
+    bound: *const plugin_driver.Bound,
+    config: *const model_mod.ModelConfig,
+    bounds: PluginTpBounds,
+    frame: PluginTpFrame,
+    s: mlx.mlx_stream,
+) !void {
+    try validatePluginTpFrame(table, bounds, frame);
+    var slot_ops: [MAX_TP_SLOTS]cache_ops.Slot = undefined;
+    var handles: [MAX_TP_SLOTS]abi.Handle = undefined;
+    var entries: [MAX_TP_SLOTS]*WorkerSlotTable.Entry = undefined;
+    for (frame.slot_ids, frame.positions, 0..) |sid, pos, i| {
+        const e = try table.prepareSlot(sid, pos, s);
+        entries[i] = e;
+        slot_ops[i] = .{ .kv = &e.cache, .ssm = e.ssm_entries orelse &.{} };
+        handles[i] = slot_ops[i].handle();
+    }
+    const max_pos: usize = blk: {
+        var mp: usize = 0;
+        for (frame.positions) |p| mp = @max(mp, p);
+        break :blk mp;
+    };
+    const f: abi.Forward = .{
+        .mode = frame.mode,
+        .logits = .none,
+        .want_hidden = true,
+        .rows = frame.rows,
+        .tokens = .of(frame.tokens),
+        .slots = .of(frame.slot_ids),
+        .positions = .of(frame.positions),
+        .caches = .of(handles[0..frame.slots]),
+        .cache_ops = &cache_ops.ops,
+        .eval_every = plugin_driver.evalEvery(config, bound.positions, frame.rows, max_pos + frame.rows, table.kv_config.scheme != .off),
+    };
+    var out: abi.ForwardOut = .{};
+    const v = bound.table.forward(bound.model, &f, &out);
+    if (!v.isOk()) {
+        if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+        if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+        if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+        log.err("[dist] worker tensor forward failed: {s}\n", .{v.why.slice()});
+        return error.PluginForwardFailed;
+    }
+    defer {
+        if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+        if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+        if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+    }
+    if (out.hidden.ctx == null) return error.PluginForwardFailed;
+    try evalOne(.{ .ctx = out.hidden.ctx });
+    for (entries[0..frame.slots]) |e| e.off += frame.rows;
+}
+
+/// Runs one `PluginTpFrame` on a worker and closes its bell to rank 0 immediately on any validation or
+/// forward failure so rank 0's `watchWorker` triggers group-wide teardown.
+fn dispatchPluginTpFrame(
+    link: *const Link,
+    slot_table: *WorkerSlotTable,
+    bound: *const plugin_driver.Bound,
+    config: *const model_mod.ModelConfig,
+    bounds: PluginTpBounds,
+    frame: PluginTpFrame,
+    s: mlx.mlx_stream,
+) !void {
+    executePluginTpStep(slot_table, bound, config, bounds, frame, s) catch |err| {
+        log.err("[dist] worker rank {d}: TP frame/step rejected ({s}); aborting group\n", .{ link.rank, @errorName(err) });
+        closeWorkerBellOnAbort(link);
+        return err;
+    };
+}
+
+/// Shuts down a worker's bell to rank 0 out-of-band so rank 0's `watchWorker` triggers group-wide teardown
+/// without hanging inside an in-flight collective or recycling the FD before `Link.deinit()`.
+fn closeWorkerBellOnAbort(link: *const Link) void {
+    shutdownBell(link.bells[0]);
+}
+
+const PluginTpHeader = struct {
+    mode: abi.Mode,
+    slots: u32,
+    rows: u32,
+    total_rows: usize,
+    flags: u32,
+};
+
+/// Validates an `OP_PLUGIN_TP` wire header against mode and capability bounds BEFORE any `tok_buf`
+/// allocation or blocking `recvNow` payload read.
+fn validatePluginTpHeader(m: Msg, bounds: PluginTpBounds) !PluginTpHeader {
+    if (m[1] <= 0 or m[1] > MAX_TP_SLOTS or m[2] <= 0 or m[2] > MAX_TP_ROWS) return error.DistBadMessage;
+    const slots: u32 = @intCast(m[1]);
+    const rows: u32 = @intCast(m[2]);
+    const total_rows_u64 = @as(u64, slots) * @as(u64, rows);
+    if (total_rows_u64 == 0 or total_rows_u64 > MAX_TP_TOTAL_ROWS) return error.DistBadMessage;
+    const mode = std.enums.fromInt(abi.Mode, m[3]) orelse return error.DistBadMessage;
+    const flags: u32 = @bitCast(m[7]);
+    if ((flags & TP_FLAG_UNSUPPORTED_MASK) != 0) return error.DistUnsupportedFeature;
+    switch (mode) {
+        .decode => if (slots != 1 or rows != 1) return error.DistBadMessage,
+        .prefill, .verify => if (slots != 1) return error.DistBadMessage,
+        .batched_rows => if (!bounds.batches_decode) return error.DistUnsupportedFeature,
+    }
+    if (slots == 1) {
+        const sid: u32 = @bitCast(m[4]);
+        if (sid == 0 or m[5] < 0) return error.DistBadMessage;
+    }
+    return .{ .mode = mode, .slots = slots, .rows = rows, .total_rows = @intCast(total_rows_u64), .flags = flags };
+}
+
+/// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards on
+/// `OP_PLUGIN_TP`, `OP_PLUGIN_TP_FREE`, and `OP_PLUGIN_TP_ROLLBACK` over a bounded `WorkerSlotTable`.
 fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig) !bool {
     const fail = struct {
         fn send(l: *const Link, code: i32) void {
@@ -2698,16 +3664,22 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     };
     var cache_layers: u32 = config.num_hidden_layers;
     if (b_cfg.table.cache.layout) |layout_fn| {
-        var layout_buf: [128]abi.LayerCache = undefined;
+        var layout_buf: [tp_mod.max_layers]abi.LayerCache = undefined;
         const n_lay = layout_fn(&b_cfg.parsed, null, &layout_buf, layout_buf.len);
+        if (n_lay > layout_buf.len) {
+            fail.send(link, LOAD_FAILED);
+            return error.DistBadMessage;
+        }
         if (n_lay > 0) cache_layers = n_lay;
     }
-    if (xfm.cache.entries.len != cache_layers) {
-        xfm.cache.reinit(cache_layers, xfm.cache.config) catch |err| {
-            fail.send(link, LOAD_FAILED);
-            return err;
-        };
-    }
+
+    var slot_table = WorkerSlotTable.init(allocator, cache_layers, xfm.cache.config, config.needsSsmEntries(), config.num_hidden_layers);
+    defer slot_table.deinit();
+    const bounds: PluginTpBounds = .{
+        .vocab_size = config.vocab_size,
+        .max_context = config.contextCap(),
+        .batches_decode = b_cfg.parsed.caps.batches_decode,
+    };
 
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
@@ -2716,88 +3688,98 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
 
     var tok_buf: std.ArrayList(u32) = .empty;
     defer tok_buf.deinit(allocator);
-    var off: usize = 0;
+    var slot_id_buf: [MAX_TP_SLOTS]u32 = undefined;
+    var pos_buf: [MAX_TP_SLOTS]u32 = undefined;
     var forwards: u64 = 0;
     while (true) {
         const m = try recvMsg(link, 0);
         switch (m[0]) {
             OP_STOP => break,
             OP_RELEASE => return true,
-            OP_PLUGIN_TP => {
-                if (m[1] <= 0 or m[2] < 0 or m[3] < 0) return error.DistBadMessage;
-                const rows: u32 = @intCast(m[1]);
-                const pos: usize = @as(usize, @intCast(m[2])) | (@as(usize, @intCast(m[3])) << 31);
-                const pos_u32 = std.math.cast(u32, pos) orelse return error.DistBadMessage;
-                const mode = std.enums.fromInt(abi.Mode, m[4]) orelse return error.DistBadMessage;
-                const logits_mode = std.enums.fromInt(abi.Logits, m[6]) orelse return error.DistBadMessage;
-
-                tok_buf.clearRetainingCapacity();
-                try tok_buf.resize(allocator, rows);
-                if (rows == 1) {
-                    if (m[5] < 0) return error.DistBadMessage;
-                    tok_buf.items[0] = @intCast(m[5]);
-                } else {
-                    const id_arr = try recvNow(link, &.{@intCast(rows)}, .int32, 0);
-                    defer _ = mlx.mlx_array_free(id_arr);
-                    const raw_ids = mlx.mlx_array_data_int32(id_arr) orelse return error.DistBadMessage;
-                    for (0..rows) |i| tok_buf.items[i] = @intCast(raw_ids[i]);
+            OP_PLUGIN_TP_FREE => {
+                const sid: u32 = @bitCast(m[1]);
+                if (sid == 0) {
+                    closeWorkerBellOnAbort(link);
+                    return error.DistBadMessage;
                 }
-
-                if (pos == 0) {
-                    try xfm.cache.reinit(cache_layers, xfm.cache.config);
-                    if (xfm.ssm_entries) |entries| for (entries) |*e| {
-                        Loaded.freeEntry(e);
-                        e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
-                    };
-                    off = 0;
-                } else if (pos < off) {
-                    try xfm.cache.truncate(pos, s);
-                    off = pos;
-                } else if (pos > off) {
-                    log.err("[dist] tensor forward at {d} but worker rank {d} holds {d} tokens\n", .{ pos, link.rank, off });
-                    return error.DistPeerDiverged;
-                }
-
-                var slot: cache_ops.Slot = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} };
-                const handles = [_]abi.Handle{slot.handle()};
-                const slot_ids = [_]u32{0};
-                const positions = [_]u32{pos_u32};
-                const f: abi.Forward = .{
-                    .mode = mode,
-                    .logits = logits_mode,
-                    .want_hidden = logits_mode == .none,
-                    .rows = rows,
-                    .tokens = .of(tok_buf.items),
-                    .slots = .of(&slot_ids),
-                    .positions = .of(&positions),
-                    .caches = .of(&handles),
-                    .cache_ops = &cache_ops.ops,
-                    .eval_every = plugin_driver.evalEvery(config, bound.positions, rows, pos + rows, xfm.cache.config.scheme != .off),
-                };
-                var out: abi.ForwardOut = .{};
-                const v = bound.table.forward(bound.model, &f, &out);
-                if (!v.isOk()) {
-                    if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-                    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
-                    if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
-                    log.err("[dist] worker rank {d}: tensor forward failed: {s}\n", .{ link.rank, v.why.slice() });
-                    return error.PluginForwardFailed;
-                }
-                defer {
-                    if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-                    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
-                    if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
-                }
-                if (out.logits.ctx != null) {
-                    try evalOne(.{ .ctx = out.logits.ctx });
-                } else if (out.hidden.ctx != null) {
-                    try evalOne(.{ .ctx = out.hidden.ctx });
-                }
-                off += rows;
-                forwards += 1;
-                if (rows > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: tensor forward {d}: {d} rows, now at {d} tokens\n", .{ link.rank, forwards, rows, off });
+                _ = slot_table.freeSlot(sid);
             },
-            else => return error.DistBadMessage,
+            OP_PLUGIN_TP_ROLLBACK => {
+                const sid: u32 = @bitCast(m[1]);
+                if (m[2] < 0 or m[3] < 0) {
+                    closeWorkerBellOnAbort(link);
+                    return error.DistBadMessage;
+                }
+                const pos: usize = @as(usize, @intCast(m[2])) | (@as(usize, @intCast(m[3])) << 31);
+                const accepted: u32 = @bitCast(m[4]);
+                const verify_len: u32 = @bitCast(m[5]);
+                slot_table.rollbackSlot(sid, pos, accepted, verify_len, s) catch |err| {
+                    closeWorkerBellOnAbort(link);
+                    return err;
+                };
+            },
+            OP_PLUGIN_TP => {
+                const abort = struct {
+                    fn failOut(l: *const Link, err: anyerror) anyerror {
+                        closeWorkerBellOnAbort(l);
+                        return err;
+                    }
+                }.failOut;
+                const hdr = validatePluginTpHeader(m, bounds) catch |e| return abort(link, e);
+                const slots = hdr.slots;
+                const rows = hdr.rows;
+                const total_rows = hdr.total_rows;
+                const mode = hdr.mode;
+                const flags = hdr.flags;
+
+                if (slots == 1) {
+                    slot_id_buf[0] = @bitCast(m[4]);
+                    pos_buf[0] = @intCast(m[5]);
+                    tok_buf.clearRetainingCapacity();
+                    tok_buf.resize(allocator, rows) catch |e| return abort(link, e);
+                    if (rows == 1) {
+                        tok_buf.items[0] = @bitCast(m[6]);
+                    } else {
+                        const id_arr = recvNow(link, &.{@intCast(rows)}, .int32, 0) catch |e| return abort(link, e);
+                        defer _ = mlx.mlx_array_free(id_arr);
+                        const raw_ids = mlx.mlx_array_data_int32(id_arr) orelse return abort(link, error.DistBadMessage);
+                        for (0..rows) |i| tok_buf.items[i] = @bitCast(raw_ids[i]);
+                    }
+                } else {
+                    const meta_arr = recvNow(link, &.{@intCast(slots * 2)}, .int32, 0) catch |e| return abort(link, e);
+                    defer _ = mlx.mlx_array_free(meta_arr);
+                    const meta_raw = mlx.mlx_array_data_int32(meta_arr) orelse return abort(link, error.DistBadMessage);
+                    for (0..slots) |i| {
+                        slot_id_buf[i] = @bitCast(meta_raw[i]);
+                        pos_buf[i] = @bitCast(meta_raw[slots + i]);
+                    }
+                    const id_arr = recvNow(link, &.{@intCast(total_rows)}, .int32, 0) catch |e| return abort(link, e);
+                    defer _ = mlx.mlx_array_free(id_arr);
+                    const raw_ids = mlx.mlx_array_data_int32(id_arr) orelse return abort(link, error.DistBadMessage);
+                    tok_buf.clearRetainingCapacity();
+                    tok_buf.resize(allocator, total_rows) catch |e| return abort(link, e);
+                    for (0..total_rows) |i| tok_buf.items[i] = @bitCast(raw_ids[i]);
+                }
+
+                const frame: PluginTpFrame = .{
+                    .mode = mode,
+                    .slots = slots,
+                    .rows = rows,
+                    .flags = flags,
+                    .slot_ids = slot_id_buf[0..slots],
+                    .positions = pos_buf[0..slots],
+                    .tokens = tok_buf.items[0..total_rows],
+                };
+                try dispatchPluginTpFrame(link, &slot_table, bound, config, bounds, frame, s);
+                forwards += 1;
+                if (total_rows > 1 or forwards % 256 == 0) {
+                    log.info("[dist] worker rank {d}: tensor forward {d}: {d}x{d} rows (active slots={d})\n", .{ link.rank, forwards, slots, rows, slot_table.activeCount() });
+                }
+            },
+            else => {
+                closeWorkerBellOnAbort(link);
+                return error.DistBadMessage;
+            },
         }
     }
     log.info("[dist] worker rank {d}: stopped by rank 0 after {d} tensor forwards\n", .{ link.rank, forwards });
@@ -3947,14 +4929,30 @@ test "dist N-rank: plugin with DistHooks.supports_tensor takes tensor mode and 1
     };
 
     var tp_binding: plugin_config.Binding = .{ .table = &Hooks.tensor_table };
-    var tp_cfg: model_mod.ModelConfig = .{ .model_type = "toy_tp", .num_hidden_layers = 8, .plugin = &tp_binding };
+    var tp_cfg: model_mod.ModelConfig = .{
+        .model_type = "toy_tp",
+        .hidden_size = 4096,
+        .intermediate_size = 14336,
+        .num_hidden_layers = 8,
+        .num_attention_heads = 32,
+        .num_key_value_heads = 8,
+        .head_dim = 128,
+        .vocab_size = 32000,
+        .plugin = &tp_binding,
+    };
     var pp_binding: plugin_config.Binding = .{ .table = &Hooks.pipe_table };
     var pp_cfg: model_mod.ModelConfig = .{ .model_type = "toy_pp", .num_hidden_layers = 8, .plugin = &pp_binding };
 
     const g4: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .tensor, .model = "/m/Toy", .split = null, .size = 4 };
     try groupFits(.tensor, &tp_cfg, 4);
-    try std.testing.expectEqual(@as(u64, 200 + 80), shareForRanks(g4, &tp_cfg, 800, &.{ 60, 40, 40, 40 }));
+    const want_share = placementForConfig(&tp_cfg, 4).rankBytes(800, 0);
+    try std.testing.expect(want_share < 400);
+    try std.testing.expectEqual(want_share, shareForRanks(g4, &tp_cfg, 800, &.{ 60, 40, 40, 40 }));
     try std.testing.expectEqual(Shard{ .rank = 0, .size = 4 }, try tensorPlanShard(&tp_cfg, 4));
+    // Missing/unknown dimensions fall back conservatively to billing whole.
+    var missing_cfg = tp_cfg;
+    missing_cfg.hidden_size = 0;
+    try std.testing.expectEqual(@as(u64, 800), shareForRanks(g4, &missing_cfg, 800, &.{ 60, 40, 40, 40 }));
     // Unsupported rank count (N=3) is refused and bills the whole model.
     var g3 = g4;
     g3.size = 3;
@@ -4346,4 +5344,902 @@ test "dist N-rank: ModelTable.dist plugin supports pipeline across 2, 4, 8 Macs 
     table.dist = null;
     try std.testing.expect(!pluginHasDist(&cfg) and !supportsPipeline(&cfg));
     try std.testing.expectEqual(whole, shareForRanks(g4, &cfg, whole, &.{ 256_000, 256_000, 256_000, 256_000 }));
+}
+
+test "dist v7: TP-only llama plugin accepts --dist tensor and rejects --dist pipeline with DistArchUnsupported" {
+    const llama = @import("../../../plugins/llama/plugin.zig");
+    var parsed: abi.Parsed = .{};
+    const cfg_json =
+        \\{"model_type":"llama","hidden_size":4096,"intermediate_size":14336,"num_hidden_layers":32,"num_attention_heads":32,
+        \\ "num_key_value_heads":8,"head_dim":128,"vocab_size":32000,"rms_norm_eps":1e-5,"rope_theta":10000.0,
+        \\ "max_position_embeddings":4096,"hidden_act":"silu","eos_token_id":2}
+    ;
+    const fixture = @import("../../../sdk/testing/fixture.zig");
+    var mem: fixture.MemDir = .{ .files = &.{} };
+    const dir = mem.packDir();
+    try std.testing.expect(llama.table.parse(&dir, .of(cfg_json), .of(""), null, false, &parsed).isOk());
+    defer llama.table.free_parsed(&parsed);
+
+    var binding: plugin_config.Binding = .{ .table = &llama.table, .parsed = parsed };
+    const cfg: model_mod.ModelConfig = .{
+        .model_type = "llama",
+        .hidden_size = 4096,
+        .intermediate_size = 14336,
+        .num_hidden_layers = 32,
+        .num_attention_heads = 32,
+        .num_key_value_heads = 8,
+        .head_dim = 128,
+        .vocab_size = 32000,
+        .plugin = &binding,
+    };
+    try groupFits(.tensor, &cfg, 2);
+    try groupFits(.tensor, &cfg, 4);
+    try std.testing.expectError(error.DistArchUnsupported, groupFits(.pipeline, &cfg, 2));
+    try std.testing.expectError(error.DistArchUnsupported, groupFits(.pipeline, &cfg, 4));
+    try std.testing.expect(!supportsPipelineFor(&cfg, 2));
+    try std.testing.expect(pluginSupportsTensor(&cfg, 4));
+    try std.testing.expectEqual(@as(u32, 4), kvHeadDivFor(&cfg, 4));
+}
+
+test "dist v7: full-content SHA-256 identity detects mid-file diff, refuses unavailable files, and enforces NAX/arch parity" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const size_bytes: usize = 2 * 1024 * 1024;
+    const data_a = try std.testing.allocator.alloc(u8, size_bytes);
+    defer std.testing.allocator.free(data_a);
+    @memset(data_a, 0x5A);
+    const data_b = try std.testing.allocator.dupe(u8, data_a);
+    defer std.testing.allocator.free(data_b);
+    // Flip a single byte in the middle (outside any 6 x 64 KiB head/mid/tail sampling window).
+    data_b[912_345] ^= 0x01;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "exe", .data = data_a });
+    try tmp.dir.writeFile(io, .{ .sub_path = "libmlx_a.dylib", .data = data_a });
+    try tmp.dir.writeFile(io, .{ .sub_path = "libmlx_b.dylib", .data = data_b });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlx.metallib", .data = "metallib-v7" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.bin", .data = "" });
+
+    const exe_p = try std.fmt.allocPrint(std.testing.allocator, "{s}/exe", .{root});
+    defer std.testing.allocator.free(exe_p);
+    const lib_a = try std.fmt.allocPrint(std.testing.allocator, "{s}/libmlx_a.dylib", .{root});
+    defer std.testing.allocator.free(lib_a);
+    const lib_b = try std.fmt.allocPrint(std.testing.allocator, "{s}/libmlx_b.dylib", .{root});
+    defer std.testing.allocator.free(lib_b);
+    const met_p = try std.fmt.allocPrint(std.testing.allocator, "{s}/mlx.metallib", .{root});
+    defer std.testing.allocator.free(met_p);
+    const empty_p = try std.fmt.allocPrint(std.testing.allocator, "{s}/empty.bin", .{root});
+    defer std.testing.allocator.free(empty_p);
+    const missing_p = try std.fmt.allocPrint(std.testing.allocator, "{s}/does-not-exist", .{root});
+    defer std.testing.allocator.free(missing_p);
+
+    // Unavailable or empty artifact fails closed with DistIdentityUnavailable.
+    try std.testing.expectError(error.DistIdentityUnavailable, computeCompatDigestFromPaths(missing_p, lib_a, met_p));
+    try std.testing.expectError(error.DistIdentityUnavailable, computeCompatDigestFromPaths(exe_p, missing_p, met_p));
+    try std.testing.expectError(error.DistIdentityUnavailable, computeCompatDigestFromPaths(exe_p, lib_a, empty_p));
+
+    // Equal-size artifacts differing by 1 byte produce distinct full-content SHA-256 digests.
+    const d_a = try computeCompatDigestFromPaths(exe_p, lib_a, met_p);
+    const d_b = try computeCompatDigestFromPaths(exe_p, lib_b, met_p);
+    try std.testing.expect(d_a != d_b);
+
+    const id_a: CompatIdentity = .{ .digest = d_a, .arch_flags = encodeArchFlags(true, 5) };
+    const id_b: CompatIdentity = .{ .digest = d_b, .arch_flags = encodeArchFlags(true, 5) };
+    const id_no_nax: CompatIdentity = .{ .digest = d_a, .arch_flags = encodeArchFlags(false, 4) };
+
+    const h_a: Hello = .{ .avail_mib = 100, .total_mib = 200, .name_len = 4, .compat_digest = id_a.digest, .arch_flags = id_a.arch_flags };
+    const parsed_a = try Hello.parse(h_a.msg());
+    try parsed_a.validateCompat(id_a);
+    try std.testing.expectError(error.DistBuildMismatch, parsed_a.validateCompat(id_b));
+    try std.testing.expectError(error.DistChipMismatch, parsed_a.validateCompat(id_no_nax));
+
+    // v6 Hello fails Hello.parse immediately with DistProtocolMismatch.
+    var v6_msg = h_a.msg();
+    v6_msg[1] = 6;
+    try std.testing.expectError(error.DistProtocolMismatch, Hello.parse(v6_msg));
+}
+
+test "dist v7: mixed-version Hello v6<->v7 handshake completes boundedly with zero hang and disarms watchdog on OP_HELLO_ACK" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    // Blocking rendezvous channel with bell-EOF abort, modeling synchronous JACCL send/recv + TCP bell.
+    const Chan = struct {
+        mu: std.atomic.Mutex = .unlocked,
+        closed: std.atomic.Value(bool) = .init(false),
+        has_msg: bool = false,
+        msg: Msg = undefined,
+        has_bytes: bool = false,
+        bytes_len: usize = 0,
+        bytes_buf: [64]u8 = undefined,
+        op_stops: std.atomic.Value(u32) = .init(0),
+
+        fn close(self: *@This()) void {
+            self.closed.store(true, .release);
+        }
+        fn sendMsg(self: *@This(), m: Msg) !void {
+            if (m[0] == OP_STOP) _ = self.op_stops.fetchAdd(1, .release);
+            while (true) {
+                if (self.closed.load(.acquire)) return error.DistPeerGone;
+                while (!self.mu.tryLock()) std.Thread.yield() catch {};
+                const ok = !self.has_msg;
+                if (ok) {
+                    self.msg = m;
+                    self.has_msg = true;
+                }
+                self.mu.unlock();
+                if (ok) return;
+                std.Thread.yield() catch {};
+            }
+        }
+        fn recvMsg(self: *@This()) !Msg {
+            while (true) {
+                if (self.closed.load(.acquire)) return error.DistPeerGone;
+                while (!self.mu.tryLock()) std.Thread.yield() catch {};
+                const ok = self.has_msg;
+                const m = self.msg;
+                if (ok) self.has_msg = false;
+                self.mu.unlock();
+                if (ok) return m;
+                std.Thread.yield() catch {};
+            }
+        }
+        /// Synchronous rendezvous sendBytes: blocks until peer drains or channel closes (like JACCL sendBytes).
+        fn sendBytesSync(self: *@This(), data: []const u8) !void {
+            while (!self.mu.tryLock()) std.Thread.yield() catch {};
+            @memcpy(self.bytes_buf[0..data.len], data);
+            self.bytes_len = data.len;
+            self.has_bytes = true;
+            self.mu.unlock();
+            while (true) {
+                if (self.closed.load(.acquire)) return error.DistPeerGone;
+                while (!self.mu.tryLock()) std.Thread.yield() catch {};
+                const drained = !self.has_bytes;
+                self.mu.unlock();
+                if (drained) return;
+                std.Thread.yield() catch {};
+            }
+        }
+        fn recvBytes(self: *@This(), out: []u8) !void {
+            while (true) {
+                if (self.closed.load(.acquire)) return error.DistPeerGone;
+                while (!self.mu.tryLock()) std.Thread.yield() catch {};
+                const ok = self.has_bytes and self.bytes_len == out.len;
+                if (ok) {
+                    @memcpy(out, self.bytes_buf[0..out.len]);
+                    self.has_bytes = false;
+                }
+                self.mu.unlock();
+                if (ok) return;
+                std.Thread.yield() catch {};
+            }
+        }
+    };
+
+    const MockCluster = struct {
+        host_link: Link,
+        worker_bells: [max_ranks]Bell = @splat(.{}),
+        h2w: [max_ranks]Chan = @splat(.{}),
+        w2h: [max_ranks]Chan = @splat(.{}),
+
+        fn init(n: u32) !@This() {
+            var self: @This() = .{ .host_link = .{ .group = undefined, .rank = 0, .size = n } };
+            for (1..n) |r| {
+                var fds: [2]std.c.fd_t = undefined;
+                if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+                self.host_link.bells[r] = .{ .fd = fds[0] };
+                self.worker_bells[r] = .{ .fd = fds[1] };
+            }
+            return self;
+        }
+        fn deinit(self: *@This()) void {
+            for (1..self.host_link.size) |r| {
+                self.h2w[r].close();
+                self.w2h[r].close();
+                if (self.host_link.bells[r].open()) {
+                    _ = std.c.close(self.host_link.bells[r].fd);
+                    self.host_link.bells[r] = .{};
+                }
+                if (self.worker_bells[r].open()) {
+                    _ = std.c.close(self.worker_bells[r].fd);
+                    self.worker_bells[r] = .{};
+                }
+            }
+        }
+        fn closeAllWorkerBells(self: *@This()) void {
+            // Exercise production abortHandshakeBells directly (publication order + closing all worker bells).
+            abortHandshakeBells(&self.host_link);
+        }
+    };
+
+    const HostTr = struct {
+        mc: *MockCluster,
+        fn size(self: *@This()) u32 {
+            return self.mc.host_link.size;
+        }
+        fn ring(self: *@This(), rank: u32) !void {
+            try self.mc.host_link.bells[rank].ring();
+        }
+        fn recvMsgFrom(self: *@This(), rank: u32) !Msg {
+            return self.mc.w2h[rank].recvMsg();
+        }
+        fn recvBytesFrom(self: *@This(), out: []u8, rank: u32) !void {
+            return self.mc.w2h[rank].recvBytes(out);
+        }
+        fn sendMsgTo(self: *@This(), m: Msg, rank: u32) !void {
+            return self.mc.h2w[rank].sendMsg(m);
+        }
+        fn closeAllWorkerBells(self: *@This()) void {
+            self.mc.closeAllWorkerBells();
+        }
+    };
+
+    const WorkerTr = struct {
+        mc: *MockCluster,
+        rank: u32,
+        fn waitBell(self: *@This()) !u8 {
+            return self.mc.worker_bells[self.rank].wait();
+        }
+        fn sendMsgTo(self: *@This(), m: Msg, _: u32) !void {
+            return self.mc.w2h[self.rank].sendMsg(m);
+        }
+        fn sendBytesTo(self: *@This(), data: []const u8, _: u32) !void {
+            return self.mc.w2h[self.rank].sendBytesSync(data);
+        }
+        fn recvMsgFrom(self: *@This(), _: u32) !Msg {
+            return self.mc.h2w[self.rank].recvMsg();
+        }
+    };
+
+    const host_id: CompatIdentity = .{ .digest = 0x1122334455667788, .arch_flags = encodeArchFlags(true, 5) };
+
+    // Case A: v7 host vs v6 worker (nonempty hostname "studio-w1") + pending unrung rank 2.
+    // Both workers verify stopping=true & joined=false at the instant bell EOF arrives from abortHandshakeBells.
+    {
+        var mc = try MockCluster.init(3);
+        defer mc.deinit();
+        cluster().stopping.store(false, .release);
+        cluster().joined.store(true, .release);
+        defer {
+            cluster().stopping.store(false, .release);
+            cluster().joined.store(false, .release);
+        }
+
+        var r1_done = std.atomic.Value(bool).init(false);
+        var r1_saw_stopping = std.atomic.Value(bool).init(false);
+        const w1 = try std.Thread.spawn(.{}, struct {
+            fn run(m: *MockCluster, done: *std.atomic.Value(bool), saw: *std.atomic.Value(bool)) void {
+                defer done.store(true, .release);
+                _ = m.worker_bells[1].wait() catch return;
+                // Watch host bell (mirroring watchHost): EOF from abortHandshakeBells cancels sendBytes.
+                const watcher = std.Thread.spawn(.{}, struct {
+                    fn w(mm: *MockCluster, s_flag: *std.atomic.Value(bool)) void {
+                        _ = mm.worker_bells[1].wait() catch {};
+                        s_flag.store(cluster().stopping.load(.acquire) and !cluster().joined.load(.acquire), .release);
+                        mm.w2h[1].close();
+                        mm.h2w[1].close();
+                    }
+                }.w, .{ m, saw }) catch return;
+                defer watcher.join();
+                m.w2h[1].sendMsg(.{ MAGIC, 6, 100, 200, 9, 0, 0, 0 }) catch return;
+                m.w2h[1].sendBytesSync("studio-w1") catch return;
+            }
+        }.run, .{ &mc, &r1_done, &r1_saw_stopping });
+
+        var r2_done = std.atomic.Value(bool).init(false);
+        var r2_saw_stopping = std.atomic.Value(bool).init(false);
+        const w2 = try std.Thread.spawn(.{}, struct {
+            fn run(m: *MockCluster, done: *std.atomic.Value(bool), saw: *std.atomic.Value(bool)) void {
+                defer done.store(true, .release);
+                _ = m.worker_bells[2].wait() catch {};
+                saw.store(cluster().stopping.load(.acquire) and !cluster().joined.load(.acquire), .release);
+            }
+        }.run, .{ &mc, &r2_done, &r2_saw_stopping });
+
+        var htr: HostTr = .{ .mc = &mc };
+        var remotes: [max_ranks]Remote = @splat(.{});
+        try std.testing.expectError(error.DistProtocolMismatch, runHostHandshake(&htr, host_id, &remotes));
+
+        w1.join();
+        w2.join();
+        try std.testing.expect(r1_done.load(.acquire) and r2_done.load(.acquire));
+        try std.testing.expect(r1_saw_stopping.load(.acquire) and r2_saw_stopping.load(.acquire));
+        // Bells remain open for single-owner close in deinit (shutdownBell signaled EOF without FD recycling).
+        try std.testing.expect(mc.host_link.bells[1].open() and mc.host_link.bells[2].open());
+        try std.testing.expectEqual(@as(u32, 0), mc.h2w[1].op_stops.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), mc.h2w[2].op_stops.load(.acquire));
+    }
+
+    // Case B: v7 worker vs unchanged v6 host (nonempty hostname "studio-w1", host never drains name or closes bell).
+    {
+        var mc = try MockCluster.init(2);
+        defer mc.deinit();
+
+        const v6_host = try std.Thread.spawn(.{}, struct {
+            fn run(m: *MockCluster) void {
+                m.host_link.bells[1].ring() catch return;
+                const msg = m.w2h[1].recvMsg() catch return;
+                _ = msg;
+            }
+        }.run, .{&mc});
+
+        const TimeoutCtx = struct {
+            mc: *MockCluster,
+            fired: std.atomic.Value(bool) = .init(false),
+            fn fire(p: ?*anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(p.?));
+                self.fired.store(true, .release);
+                self.mc.w2h[1].close();
+                self.mc.h2w[1].close();
+                if (self.mc.worker_bells[1].open()) {
+                    _ = std.c.close(self.mc.worker_bells[1].fd);
+                    self.mc.worker_bells[1] = .{};
+                }
+            }
+        };
+        var tctx: TimeoutCtx = .{ .mc = &mc };
+        var wtr: WorkerTr = .{ .mc = &mc, .rank = 1 };
+        const hello: Hello = .{ .avail_mib = 100, .total_mib = 200, .name_len = 9, .compat_digest = host_id.digest, .arch_flags = host_id.arch_flags };
+        try std.testing.expectError(error.DistProtocolMismatch, runWorkerHandshake(&wtr, hello, "studio-w1", 120, &TimeoutCtx.fire, &tctx));
+        v6_host.join();
+        try std.testing.expect(tctx.fired.load(.acquire));
+    }
+
+    // Case C: matching v7 pair disarms watchdog immediately on OP_HELLO_ACK so a delayed plan past timeout_ms stays alive!
+    {
+        var mc = try MockCluster.init(2);
+        defer mc.deinit();
+
+        const TimeoutGuard = struct {
+            fired: std.atomic.Value(bool) = .init(false),
+            fn fire(p: ?*anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(p.?));
+                self.fired.store(true, .release);
+            }
+        };
+        var guard: TimeoutGuard = .{};
+        var w_err: ?anyerror = null;
+        const worker = try std.Thread.spawn(.{}, struct {
+            fn run(m: *MockCluster, g: *TimeoutGuard, ep: *?anyerror, id: CompatIdentity) void {
+                var wtr: WorkerTr = .{ .mc = m, .rank = 1 };
+                const h: Hello = .{ .avail_mib = 100, .total_mib = 200, .name_len = 9, .compat_digest = id.digest, .arch_flags = id.arch_flags };
+                runWorkerHandshake(&wtr, h, "studio-w1", 80, &TimeoutGuard.fire, g) catch |e| {
+                    ep.* = e;
+                    return;
+                };
+                // Simulate waiting past timeout_ms for a slow groupFits / delayed model plan.
+                crt.sleepMs(160);
+            }
+        }.run, .{ &mc, &guard, &w_err, host_id });
+
+        var htr: HostTr = .{ .mc = &mc };
+        var remotes: [max_ranks]Remote = @splat(.{});
+        try runHostHandshake(&htr, host_id, &remotes);
+        try std.testing.expectEqualStrings("studio-w1", remotes[1].name());
+        worker.join();
+        try std.testing.expect(w_err == null);
+        try std.testing.expect(!guard.fired.load(.acquire));
+        try std.testing.expect(mc.worker_bells[1].open());
+    }
+
+    // Unavailable local identity fails closed on both host and worker before touching the wire.
+    {
+        var mc = try MockCluster.init(2);
+        defer mc.deinit();
+        var htr: HostTr = .{ .mc = &mc };
+        var remotes: [max_ranks]Remote = @splat(.{});
+        try std.testing.expectError(error.DistIdentityUnavailable, runHostHandshake(&htr, error.DistIdentityUnavailable, &remotes));
+
+        var wtr: WorkerTr = .{ .mc = &mc, .rank = 1 };
+        const noop = struct {
+            fn f(_: ?*anyopaque) void {}
+        }.f;
+        try std.testing.expectError(error.DistIdentityUnavailable, runWorkerHandshake(&wtr, error.DistIdentityUnavailable, "w1", 80, &noop, null));
+    }
+}
+
+test "dist v7: TP4 validatePluginTpFrame rejection aborts group cleanly with zero mutation and disposes accepting ranks" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const bounds: PluginTpBounds = .{ .vocab_size = 1000, .max_context = 4096, .batches_decode = true };
+
+    // Direct negative frame-bound checks.
+    {
+        var t = WorkerSlotTable.init(std.testing.allocator, 2, .dense, false, 0);
+        defer t.deinit();
+        try std.testing.expectError(error.DistUnsupportedFeature, validatePluginTpFrame(&t, bounds, .{
+            .mode = .decode, .slots = 1, .rows = 1, .flags = 1 << 2, .slot_ids = &.{1}, .positions = &.{0}, .tokens = &.{5},
+        }));
+        try std.testing.expectError(error.DistBadMessage, validatePluginTpFrame(&t, bounds, .{
+            .mode = .decode, .slots = 0, .rows = 1, .slot_ids = &.{}, .positions = &.{}, .tokens = &.{},
+        }));
+        try std.testing.expectError(error.DistBadMessage, validatePluginTpFrame(&t, bounds, .{
+            .mode = .prefill, .slots = 1, .rows = MAX_TP_ROWS + 1, .slot_ids = &.{1}, .positions = &.{0}, .tokens = &.{5},
+        }));
+        try std.testing.expectError(error.DistBadMessage, validatePluginTpFrame(&t, bounds, .{
+            .mode = .decode, .slots = 1, .rows = 1, .slot_ids = &.{1}, .positions = &.{0}, .tokens = &.{1000}, // vocab overflow
+        }));
+        try std.testing.expectError(error.DistBadMessage, validatePluginTpFrame(&t, bounds, .{
+            .mode = .prefill, .slots = 1, .rows = 2, .slot_ids = &.{1}, .positions = &.{4095}, .tokens = &.{ 1, 2 }, // context overflow
+        }));
+        try std.testing.expectError(error.DistBadMessage, validatePluginTpFrame(&t, bounds, .{
+            .mode = .batched_rows, .slots = 2, .rows = 1, .slot_ids = &.{ 7, 7 }, .positions = &.{ 0, 0 }, .tokens = &.{ 1, 2 }, // duplicate slot
+        }));
+        try std.testing.expectError(error.DistUnsupportedFeature, validatePluginTpFrame(&t, .{ .vocab_size = 1000, .max_context = 4096, .batches_decode = false }, .{
+            .mode = .batched_rows, .slots = 2, .rows = 1, .slot_ids = &.{ 1, 2 }, .positions = &.{ 0, 0 }, .tokens = &.{ 1, 2 },
+        }));
+        try std.testing.expectError(error.DistStaleSlot, validatePluginTpFrame(&t, bounds, .{
+            .mode = .decode, .slots = 1, .rows = 1, .slot_ids = &.{7}, .positions = &.{4}, .tokens = &.{5},
+        }));
+        try std.testing.expectEqual(@as(usize, 0), t.activeCount());
+    }
+
+    // TP4 teardown scenario exercising real production `dispatchPluginTpFrame` (worker bell close on
+    // rejection) and `onWorkerLostBells` (host detects rank 2 disconnect via `watchBells` and closes
+    // remaining peer bells 1 & 3 so accepting ranks unblock from real bell EOF, never a poll timeout).
+    const prev_stopping = cluster().stopping.swap(false, .acq_rel);
+    const prev_joined = cluster().joined.swap(true, .acq_rel);
+    const prev_lost = cluster().lost_rank.swap(0, .acq_rel);
+    const prev_gone = worker_gone.swap(false, .acq_rel);
+    defer {
+        cluster().stopping.store(prev_stopping, .release);
+        cluster().joined.store(prev_joined, .release);
+        cluster().lost_rank.store(prev_lost, .release);
+        worker_gone.store(prev_gone, .release);
+    }
+
+    var host_link: Link = .{ .group = undefined, .rank = 0, .size = 4 };
+    var worker_links: [4]Link = undefined;
+    for (1..4) |r| {
+        var fds: [2]std.c.fd_t = undefined;
+        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+        host_link.bells[r] = .{ .fd = fds[0] };
+        worker_links[r] = .{ .group = undefined, .rank = @intCast(r), .size = 4 };
+        worker_links[r].bells[0] = .{ .fd = fds[1] };
+    }
+    var lost_out = std.atomic.Value(u32).init(0);
+    defer {
+        // shutdownBell never closes OS FDs, so single-owner close here never double-closes or leaks.
+        for (1..4) |r| {
+            if (host_link.bells[r].open()) _ = std.c.close(host_link.bells[r].fd);
+            if (worker_links[r].bells[0].open()) _ = std.c.close(worker_links[r].bells[0].fd);
+        }
+    }
+
+    var tables: [4]WorkerSlotTable = undefined;
+    for (1..4) |r| tables[r] = WorkerSlotTable.init(std.testing.allocator, 2, .dense, false, 0);
+    // Pre-populate slot 7 at off=4 on accepting ranks 1 and 3 only (rank 2 lacks slot 7 -> stale slot).
+    for ([_]usize{ 1, 3 }) |r| {
+        const e = try tables[r].prepareSlot(7, 0, s);
+        e.off = 4;
+    }
+
+    const CollectiveStub = struct {
+        bell: *const Bell,
+        eof_seen: std.atomic.Value(bool) = .init(false),
+        timed_out: std.atomic.Value(bool) = .init(false),
+        succeeded: std.atomic.Value(u32) = .init(0),
+
+        fn forward(mp: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const self: *@This() = @ptrCast(@alignCast(mp));
+            // Block simulating an in-flight collective until host's onWorkerLostBells closes our peer bell.
+            var pfd = [_]std.posix.pollfd{.{ .fd = self.bell.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            const rc = std.posix.poll(&pfd, 1500) catch 0;
+            if (rc <= 0) {
+                self.timed_out.store(true, .release);
+                return abi.Verdict.refuse(.failed, "TestPollTimeout");
+            }
+            var byte: [1]u8 = undefined;
+            if (std.c.read(self.bell.fd, &byte, 1) <= 0) {
+                self.eof_seen.store(true, .release);
+                return abi.Verdict.refuse(.failed, "DistPeerGone");
+            }
+            _ = self.succeeded.fetchAdd(1, .release);
+            return .ok;
+        }
+    };
+    const stub_cache: abi.CacheHooks = .{};
+    const stub_weights: abi.WeightHooks = .{};
+    const stub_table: abi.ModelTable = .{
+        .name = .of("tp4_teardown_stub"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = &CollectiveStub.forward,
+        .cache = &stub_cache,
+        .weights = &stub_weights,
+    };
+
+    var stubs: [4]CollectiveStub = undefined;
+    var bounds_arr: [4]plugin_driver.Bound = undefined;
+    for (1..4) |r| {
+        stubs[r] = .{ .bell = &worker_links[r].bells[0] };
+        bounds_arr[r] = .{ .table = &stub_table, .model = @ptrCast(&stubs[r]) };
+    }
+    const cfg: model_mod.ModelConfig = .{ .model_type = "llama", .num_hidden_layers = 2, .vocab_size = 1000 };
+
+    // Host runs production `onWorkerLostBells(&host_link)`.
+    const host_watcher = try std.Thread.spawn(.{}, struct {
+        fn run(hl: *const Link, out_lost: *std.atomic.Value(u32)) void {
+            out_lost.store(onWorkerLostBells(hl), .release);
+        }
+    }.run, .{ &host_link, &lost_out });
+
+    const frame: PluginTpFrame = .{
+        .mode = .decode,
+        .slots = 1,
+        .rows = 1,
+        .slot_ids = &.{7},
+        .positions = &.{4},
+        .tokens = &.{42},
+    };
+    var rank_errs: [4]?anyerror = @splat(null);
+    var rank2_active_before_teardown = std.atomic.Value(usize).init(99);
+    const WorkerRunner = struct {
+        fn run(
+            rank: usize,
+            wl: *const Link,
+            tbl: *WorkerSlotTable,
+            bnd: *const plugin_driver.Bound,
+            mc: *const model_mod.ModelConfig,
+            pb: PluginTpBounds,
+            fr: PluginTpFrame,
+            err_p: *?anyerror,
+            r2_cnt: *std.atomic.Value(usize),
+        ) void {
+            defer tbl.deinit();
+            const ts = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(ts);
+            dispatchPluginTpFrame(wl, tbl, bnd, mc, pb, fr, ts) catch |e| {
+                if (rank == 2) r2_cnt.store(tbl.activeCount(), .release);
+                err_p.* = e;
+                return;
+            };
+        }
+    };
+    var th: [4]std.Thread = undefined;
+    for (1..4) |r| {
+        th[r] = try std.Thread.spawn(.{}, WorkerRunner.run, .{ r, &worker_links[r], &tables[r], &bounds_arr[r], &cfg, bounds, frame, &rank_errs[r], &rank2_active_before_teardown });
+    }
+    for (1..4) |r| th[r].join();
+    // If rank 2 failed to shut down its bell (e.g. regression), shut down host bells after join so host_watcher exits.
+    if (lost_out.load(.acquire) == 0) {
+        cluster().stopping.store(true, .release);
+        for (1..4) |r| shutdownBell(host_link.bells[r]);
+    }
+    host_watcher.join();
+
+    // Production closeWorkerBellOnAbort (rank 2) + production onWorkerLostBells (host -> ranks 1 & 3).
+    try std.testing.expectEqual(@as(u32, 2), lost_out.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), cluster().lost_rank.load(.acquire));
+    try std.testing.expect(worker_gone.load(.acquire));
+    try std.testing.expect(!cluster().joined.load(.acquire));
+    try std.testing.expectEqual(error.DistStaleSlot, rank_errs[2].?);
+    try std.testing.expectEqual(@as(usize, 0), rank2_active_before_teardown.load(.acquire));
+    try std.testing.expectEqual(error.PluginForwardFailed, rank_errs[1].?);
+    try std.testing.expectEqual(error.PluginForwardFailed, rank_errs[3].?);
+    try std.testing.expect(stubs[1].eof_seen.load(.acquire) and !stubs[1].timed_out.load(.acquire));
+    try std.testing.expect(stubs[3].eof_seen.load(.acquire) and !stubs[3].timed_out.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), stubs[1].succeeded.load(.acquire) + stubs[3].succeeded.load(.acquire));
+    for (1..4) |r| try std.testing.expectEqual(@as(usize, 0), tables[r].activeCount());
+}
+
+test "dist v7: WorkerSlotTable reordered batched_rows, OP_PLUGIN_TP_FREE cleanup, and hybrid KV+SSM rollback parity" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const parity = @import("../../../sdk/testing/parity.zig");
+
+    var tbl = WorkerSlotTable.init(std.testing.allocator, 1, .dense, true, 1);
+    defer tbl.deinit();
+    const bounds: PluginTpBounds = .{ .vocab_size = 1000, .max_context = 4096, .batches_decode = true };
+
+    // Create two slots (10 and 20) in order [10, 20], then step reordered batched_rows [20, 10].
+    const e10 = try tbl.prepareSlot(10, 0, s);
+    e10.off = 3;
+    const e20 = try tbl.prepareSlot(20, 0, s);
+    e20.off = 5;
+    try validatePluginTpFrame(&tbl, bounds, .{
+        .mode = .batched_rows,
+        .slots = 2,
+        .rows = 1,
+        .slot_ids = &.{ 20, 10 },
+        .positions = &.{ 5, 3 },
+        .tokens = &.{ 11, 22 },
+    });
+    const r20 = try tbl.prepareSlot(20, 5, s);
+    const r10 = try tbl.prepareSlot(10, 3, s);
+    r20.off += 1;
+    r10.off += 1;
+    try std.testing.expectEqual(@as(usize, 6), tbl.find(20).?.off);
+    try std.testing.expectEqual(@as(usize, 4), tbl.find(10).?.off);
+    try std.testing.expectEqual(@as(usize, 2), tbl.activeCount());
+
+    // Hybrid KV + SSM rollback parity: populate slot 10 with KV (len=7) and a 4-step verify SSM capture
+    // (anchor=3, verify_len=4, accepted=1 -> target_pos=5), then compare WorkerSlotTable.rollbackSlot
+    // against standalone TP1 ssmRollbackFromCapture(accepted=1, verify_len=4).
+    const k_vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7 };
+    const kv_k = mlx.mlx_array_new_data(&k_vals, &[_]c_int{ 1, 1, 7, 1 }, 4, .float32);
+    defer _ = mlx.mlx_array_free(kv_k);
+    const kv_v = mlx.mlx_array_new_data(&k_vals, &[_]c_int{ 1, 1, 7, 1 }, 4, .float32);
+    defer _ = mlx.mlx_array_free(kv_v);
+    _ = try r10.cache.update(0, kv_k, kv_v, s, 64);
+    r10.off = 7;
+
+    const conv_in_vals = [_]f32{ 1, 2, 3, 4, 5, 6, 10, 11, 20, 21, 30, 31, 40, 41 }; // [1, 3+4, 2]
+    const state_seq_vals = [_]f32{ 100, 101, 200, 201, 300, 301, 400, 401 }; // [4, 1, 1, 1, 2]
+    const mk = struct {
+        fn f(vals: []const f32, sh: []const c_int) mlx.mlx_array {
+            const a = mlx.mlx_array_new_data(vals.ptr, sh.ptr, @intCast(sh.len), .float32);
+            _ = mlx.mlx_array_eval(a);
+            return a;
+        }
+    }.f;
+
+    // Worker slot 10 SSM entry
+    const w_se = &r10.ssm_entries.?[0];
+    w_se.conv_state = mk(&.{ 99, 99, 99, 99, 99, 99 }, &.{ 1, 3, 2 });
+    w_se.ssm_state = mk(&.{ 999, 999 }, &.{ 1, 1, 1, 2 });
+    w_se.spec_conv_input = mk(&conv_in_vals, &.{ 1, 7, 2 });
+    w_se.spec_state_seq = mk(&state_seq_vals, &.{ 4, 1, 1, 1, 2 });
+    w_se.initialized = true;
+
+    // Standalone TP1 reference SSM entry
+    var ref_se: SSMCacheEntry = .{
+        .conv_state = mk(&.{ 99, 99, 99, 99, 99, 99 }, &.{ 1, 3, 2 }),
+        .ssm_state = mk(&.{ 999, 999 }, &.{ 1, 1, 1, 2 }),
+        .spec_conv_input = mk(&conv_in_vals, &.{ 1, 7, 2 }),
+        .spec_state_seq = mk(&state_seq_vals, &.{ 4, 1, 1, 1, 2 }),
+        .initialized = true,
+    };
+    defer Loaded.freeEntry(&ref_se);
+
+    try tbl.rollbackSlot(10, 5, 1, 4, s);
+    try ssmRollbackFromCapture(&ref_se, 1, 4, s);
+    ssmFreeSpecCapture(&ref_se);
+
+    try std.testing.expectEqual(@as(usize, 5), tbl.find(10).?.off);
+    try std.testing.expectEqual(@as(usize, 5), tbl.find(10).?.cache.entries[0].offset);
+    try std.testing.expectEqual(@as(f32, 0), try parity.maxAbsDiffF32(w_se.conv_state, ref_se.conv_state, s));
+    try std.testing.expectEqual(@as(f32, 0), try parity.maxAbsDiffF32(w_se.ssm_state, ref_se.ssm_state, s));
+
+    // OP_PLUGIN_TP_FREE releases both slots leaving zero leaked entries.
+    try std.testing.expect(tbl.freeSlot(10));
+    try std.testing.expect(tbl.freeSlot(20));
+    try std.testing.expect(!tbl.freeSlot(10));
+    try std.testing.expectEqual(@as(usize, 0), tbl.activeCount());
+}
+
+test "dist v7: pair bell is required on both host and worker and effective config mismatch fails Plan.matches" {
+    // Missing bell is refused on both rank 0 and rank 1 even for a 2-rank pair.
+    const host_no_bell: Link = .{ .group = undefined, .rank = 0, .size = 2 };
+    try std.testing.expectError(error.DistNoBell, Link.requireBells(&host_no_bell));
+    const worker_no_bell: Link = .{ .group = undefined, .rank = 1, .size = 2 };
+    try std.testing.expectError(error.DistNoBell, Link.requireBells(&worker_no_bell));
+
+    if (comptime builtin.os.tag != .windows) {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+        defer {
+            _ = std.c.close(fds[0]);
+            _ = std.c.close(fds[1]);
+        }
+        var host_ok: Link = .{ .group = undefined, .rank = 0, .size = 2 };
+        host_ok.bells[1] = .{ .fd = fds[0] };
+        try Link.requireBells(&host_ok);
+        var worker_ok: Link = .{ .group = undefined, .rank = 1, .size = 2 };
+        worker_ok.bells[0] = .{ .fd = fds[1] };
+        try Link.requireBells(&worker_ok);
+    }
+
+    // Effective config digest detects local RoPE or config_overrides mismatches before READY.
+    const base_cfg: model_mod.ModelConfig = .{
+        .model_type = "llama",
+        .num_hidden_layers = 32,
+        .hidden_size = 4096,
+        .intermediate_size = 14336,
+        .num_attention_heads = 32,
+        .num_key_value_heads = 8,
+        .head_dim = 128,
+        .vocab_size = 32000,
+        .rope_theta = 500000.0,
+    };
+    const pl: Plan = .{
+        .mode = .tensor,
+        .span = .{ .start = 0, .end = 32, .total = 32 },
+        .hidden = 4096,
+        .experts = 0,
+        .config_hash = effectiveConfigDigest(&base_cfg),
+    };
+    try std.testing.expect(pl.matches(&base_cfg));
+
+    var diff_rope = base_cfg;
+    diff_rope.rope_theta = 10000.0;
+    try std.testing.expect(!pl.matches(&diff_rope));
+
+    var diff_override = base_cfg;
+    diff_override.config_overrides_applied = "{\"rope_theta\":10000.0}";
+    try std.testing.expect(!pl.matches(&diff_override));
+}
+
+test "dist v7 security: rollback overflow/OOB leaves KV untouched, placement layout overflow, hashFileFull regular-file/NUL, basename match, and header pre-recv validation" {
+    // 1. hashFileFull rejects embedded NULs, directories, and character devices (/dev/zero); exact basename check.
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    try std.testing.expectError(error.DistIdentityUnavailable, hashFileFull(&h, "/tmp/a\x00b"));
+    if (comptime builtin.os.tag != .windows) {
+        try std.testing.expectError(error.DistIdentityUnavailable, hashFileFull(&h, "/dev/zero"));
+        try std.testing.expectError(error.DistIdentityUnavailable, hashFileFull(&h, "/tmp"));
+    }
+    try std.testing.expect(!dylibBasenameMatches("/tmp/evil_libmlx.dylib", "libmlx.dylib"));
+    try std.testing.expect(dylibBasenameMatches("/opt/mlx/lib/libmlx.dylib", "libmlx.dylib"));
+
+    // 2. placementForConfig fails closed if plugin layout callback reports n_layout > max_layers (no OOB stack read).
+    const BadLayout = struct {
+        fn layout(_: *const abi.Parsed, _: ?*const abi.LayerSpan, _: [*]abi.LayerCache, _: u32) callconv(.c) u32 {
+            return tp_mod.max_layers + 17;
+        }
+        const ch: abi.CacheHooks = .{ .layout = &layout };
+        const wh: abi.WeightHooks = .{};
+        const tbl: abi.ModelTable = .{
+            .name = .of("bad_layout"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &ch,
+            .weights = &wh,
+        };
+    };
+    var bad_bind: plugin_config.Binding = .{ .table = &BadLayout.tbl };
+    const bad_cfg: model_mod.ModelConfig = .{
+        .model_type = "bad_layout",
+        .hidden_size = 4096,
+        .intermediate_size = 14336,
+        .num_hidden_layers = 160,
+        .num_attention_heads = 32,
+        .num_key_value_heads = 8,
+        .head_dim = 128,
+        .vocab_size = 32000,
+        .plugin = &bad_bind,
+    };
+    const bad_pl = placementForConfig(&bad_cfg, 2);
+    try std.testing.expect(!bad_pl.canServe());
+    try std.testing.expectEqual(@as(u64, 1000), bad_pl.rankBytes(1000, 0));
+
+    // 3. validatePluginTpHeader rejects mismatched mode/slots/rows and zero slot_id BEFORE tok_buf resize / recvNow.
+    const b_ok: PluginTpBounds = .{ .vocab_size = 1000, .max_context = 4096, .batches_decode = true };
+    const b_no_batch: PluginTpBounds = .{ .vocab_size = 1000, .max_context = 4096, .batches_decode = false };
+    try std.testing.expectError(error.DistBadMessage, validatePluginTpHeader(.{ OP_PLUGIN_TP, 1, 32768, @intFromEnum(abi.Mode.decode), 1, 0, 0, 0 }, b_ok));
+    try std.testing.expectError(error.DistBadMessage, validatePluginTpHeader(.{ OP_PLUGIN_TP, 32, 1, @intFromEnum(abi.Mode.prefill), 0, 0, 0, 0 }, b_ok));
+    try std.testing.expectError(error.DistUnsupportedFeature, validatePluginTpHeader(.{ OP_PLUGIN_TP, 4, 1, @intFromEnum(abi.Mode.batched_rows), 0, 0, 0, 0 }, b_no_batch));
+    try std.testing.expectError(error.DistBadMessage, validatePluginTpHeader(.{ OP_PLUGIN_TP, 1, 1, @intFromEnum(abi.Mode.decode), 0, 0, 5, 0 }, b_ok));
+    _ = try validatePluginTpHeader(.{ OP_PLUGIN_TP, 1, 1, @intFromEnum(abi.Mode.decode), 7, 0, 5, 0 }, b_ok);
+
+    // 4. OP_PLUGIN_TP_ROLLBACK rejects u32 overflow / OOB capture dims with ZERO KV cache mutation.
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var tbl = WorkerSlotTable.init(std.testing.allocator, 1, .dense, true, 1);
+    defer tbl.deinit();
+    const e = try tbl.prepareSlot(10, 0, s);
+    const kv_vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7 };
+    const kv_a = mlx.mlx_array_new_data(&kv_vals, &[_]c_int{ 1, 1, 7, 1 }, 4, .float32);
+    defer _ = mlx.mlx_array_free(kv_a);
+    _ = try e.cache.update(0, kv_a, kv_a, s, 64);
+    e.off = 7;
+    const conv_in = mlx.mlx_array_new_data(&[_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }, &[_]c_int{ 1, 4, 2 }, 3, .float32);
+    const seq_in = mlx.mlx_array_new_data(&[_]f32{ 1, 2, 3, 4 }, &[_]c_int{ 2, 1, 1, 1, 2 }, 5, .float32);
+    _ = mlx.mlx_array_eval(conv_in);
+    _ = mlx.mlx_array_eval(seq_in);
+    e.ssm_entries.?[0].spec_conv_input = conv_in;
+    e.ssm_entries.?[0].spec_state_seq = seq_in;
+    e.ssm_entries.?[0].initialized = true;
+
+    try std.testing.expectError(error.DistBadMessage, tbl.rollbackSlot(10, 5, 0xFFFF_FFFF, 0, s));
+    try std.testing.expectError(error.DistBadMessage, tbl.rollbackSlot(10, 5, 0x8000_0000, 0x8000_0001, s));
+    try std.testing.expectError(error.DistBadMessage, tbl.rollbackSlot(10, 5, 1, 8, s)); // verify_len > conv_in.shape[1]=4
+    try std.testing.expectError(error.DistBadMessage, tbl.rollbackSlot(10, 5, 2, 4, s)); // accepted=2 >= seq_in.shape[0]=2
+    // KV cache and slot offset must be completely untouched after all 4 rejected rollbacks!
+    try std.testing.expectEqual(@as(usize, 7), tbl.find(10).?.off);
+    try std.testing.expectEqual(@as(usize, 7), tbl.find(10).?.cache.entries[0].offset);
+
+    // 5. 132-layer all-linear hybrid must classify layers >= 128 as replicated (not truncated at 128).
+    const Linear132 = struct {
+        fn layout(_: *const abi.Parsed, _: ?*const abi.LayerSpan, out_l: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
+            const n: u32 = @min(cap, 132);
+            for (0..n) |i| out_l[i] = .{ .kind = .linear };
+            return 132;
+        }
+        const ch: abi.CacheHooks = .{ .layout = &layout };
+        const wh: abi.WeightHooks = .{};
+        const tbl_l: abi.ModelTable = .{
+            .name = .of("lin132"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &ch,
+            .weights = &wh,
+        };
+    };
+    var lin_bind: plugin_config.Binding = .{ .table = &Linear132.tbl_l };
+    const lin_cfg: model_mod.ModelConfig = .{
+        .model_type = "lin132",
+        .hidden_size = 4096,
+        .intermediate_size = 14336,
+        .num_hidden_layers = 132,
+        .num_attention_heads = 32,
+        .num_key_value_heads = 8,
+        .head_dim = 128,
+        .vocab_size = 32000,
+        .plugin = &lin_bind,
+    };
+    const lin_pl = placementForConfig(&lin_cfg, 4);
+    try std.testing.expect(lin_pl.canServe());
+    try std.testing.expect(!lin_pl.layer(127).attn_sharded);
+    try std.testing.expect(!lin_pl.layer(128).attn_sharded);
+    try std.testing.expect(!lin_pl.layer(131).attn_sharded);
+    try std.testing.expectEqual(@as(u32, 1), lin_pl.uniformKvHeadDiv());
+
+    // 6. MAX_TP_SLOTS overflow (32 active + 1 new) returns DistTooManySlots before allocation.
+    var full_tbl = WorkerSlotTable.init(std.testing.allocator, 1, .dense, false, 0);
+    defer full_tbl.deinit();
+    for (0..MAX_TP_SLOTS) |i| _ = try full_tbl.prepareSlot(@intCast(i + 1), 0, s);
+    try std.testing.expectEqual(@as(usize, MAX_TP_SLOTS), full_tbl.activeCount());
+    try std.testing.expectError(error.DistTooManySlots, validatePluginTpFrame(&full_tbl, b_ok, .{
+        .mode = .decode, .slots = 1, .rows = 1, .slot_ids = &.{MAX_TP_SLOTS + 1}, .positions = &.{0}, .tokens = &.{5},
+    }));
+
+    // 7. executePluginTpStep forces logits=.none, want_hidden=true, evaluates hidden root, and advances slot.off.
+    const StepModel = struct {
+        saw_logits_none: bool = false,
+        saw_want_hidden: bool = false,
+        fn fwd(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const self: *@This() = @ptrCast(@alignCast(mp));
+            self.saw_logits_none = (f.logits == .none);
+            self.saw_want_hidden = f.want_hidden;
+            const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+            const a = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, @intCast(f.rows), 2 }, 3, .float32);
+            out.hidden = .{ .ctx = a.ctx };
+            return .ok;
+        }
+        const ch: abi.CacheHooks = .{};
+        const wh: abi.WeightHooks = .{};
+        const tbl_m: abi.ModelTable = .{
+            .name = .of("step_stub"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = &fwd,
+            .cache = &ch,
+            .weights = &wh,
+        };
+    };
+    var sm: StepModel = .{};
+    const bound_m: plugin_driver.Bound = .{ .table = &StepModel.tbl_m, .model = @ptrCast(&sm) };
+    const step_cfg: model_mod.ModelConfig = .{ .model_type = "llama", .num_hidden_layers = 1, .vocab_size = 1000 };
+    var step_tbl = WorkerSlotTable.init(std.testing.allocator, 1, .dense, false, 0);
+    defer step_tbl.deinit();
+    try executePluginTpStep(&step_tbl, &bound_m, &step_cfg, b_ok, .{
+        .mode = .prefill, .slots = 1, .rows = 2, .slot_ids = &.{9}, .positions = &.{0}, .tokens = &.{ 3, 7 },
+    }, s);
+    try std.testing.expect(sm.saw_logits_none and sm.saw_want_hidden);
+    try std.testing.expectEqual(@as(usize, 2), step_tbl.find(9).?.off);
 }

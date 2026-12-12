@@ -109,6 +109,8 @@ pub fn DecoderAttention(comptime opts: Options) type {
             out_gate: Linear = .{},
             /// The model's angle rows for the fused hd-256 decode step; null = built per call.
             angles: ?*qk_rope.AngleCache = null,
+            /// Attention heads are tensor-sharded across `Ctx.tp` (`geo.heads`/`geo.kv_heads` hold local counts).
+            tp_sharded: bool = false,
         };
 
         fn shared(w: *const Weights) ?u32 {
@@ -236,7 +238,8 @@ pub fn DecoderAttention(comptime opts: Options) type {
             }
             const flat = try g.mergeHeads(out.?);
             const g_pre: Array = if (opts.gate != .none and fused_rows and w.qkv.widths[3] != 0) try w.qkv.part(g, all, 3) else .{};
-            return w.o.forward(g, try outGate(w, g, x, flat, g_pre));
+            const y = try w.o.forward(g, try outGate(w, g, x, flat, g_pre));
+            return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
         }
 
         /// A decoder embedder's padded batch `[N, S]` (no cache, every sequence from position 0): causal over its own
@@ -262,7 +265,8 @@ pub fn DecoderAttention(comptime opts: Options) type {
             if (out == null) out = try own(g, try sdpa.splitCausalSdpa(g.s, q_rope, kvs[0], kvs[1], geo.scale));
             if (out == null) out = try sdpaRaw(g, q_rope, kvs[0], kvs[1], geo.scale, "causal", .{}, sdpa.sdpaForceFused(q_rope, kvs[0]));
             const g_pre: Array = if (opts.gate != .none and fused_rows and w.qkv.widths[3] != 0) try w.qkv.part(g, all, 3) else .{};
-            return w.o.forward(g, try outGate(w, g, x, try g.mergeHeads(out.?), g_pre));
+            const y = try w.o.forward(g, try outGate(w, g, x, try g.mergeHeads(out.?), g_pre));
+            return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
         }
 
         /// N one-row slots: projections at width N, each slot roped at its own position, keys appended per slot
@@ -304,7 +308,8 @@ pub fn DecoderAttention(comptime opts: Options) type {
                 try slot_reads.perSlot(g, q_rope, dense[0..got], packed_reads[0..got], s, geo.scale)
             else
                 try slot_reads.stacked(g, q_rope, dense[0..got], s, geo.scale);
-            return w.o.forward(g, try outGate(w, g, x, try g.mergeHeads(attn), .{}));
+            const y = try w.o.forward(g, try outGate(w, g, x, try g.mergeHeads(attn), .{}));
+            return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
         }
 
         /// The output gate over `flat` `[N, S, heads * head_dim]`: one exact dispatch where it serves, else

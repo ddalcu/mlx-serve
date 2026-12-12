@@ -43,6 +43,8 @@ pub const SwiGlu = struct {
         gu: Joined = .{},
         /// The layer's q|k|v group is built: one-row steps join gate|up.
         rows_joined: bool = false,
+        /// Weights are tensor-sharded across `Ctx.tp`: run one `allSum` after `down`.
+        tp_sharded: bool = false,
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
@@ -58,7 +60,8 @@ pub const SwiGlu = struct {
             gate = try w.gate.forward(g, x);
             up = try w.up.forward(g, x);
         }
-        return w.down.forward(g, try swiglu(g, gate, up));
+        const y = try w.down.forward(g, try swiglu(g, gate, up));
+        return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
     }
 };
 
@@ -72,20 +75,22 @@ pub const GatedMlp = struct {
         up: Linear,
         down: Linear,
         gu: Joined = .{},
+        /// Weights are tensor-sharded across `Ctx.tp`: bypass offload and run one `allSum` after `down`.
+        tp_sharded: bool = false,
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
-        if (try c.offloadMlp(x)) |y| return y;
+        if (!c.tp.active()) if (try c.offloadMlp(x)) |y| return y;
         const g = c.g;
         const lane = c.row_exact;
-        if (w.gu.built() and row_exact.groupServes(lane, rowsOf(x))) {
+        const y = if (w.gu.built() and row_exact.groupServes(lane, rowsOf(x))) blk: {
             const both = try row_exact.linear(lane, g, &w.gu.lin, x);
             if (w.gu.widths[0] == w.gu.widths[1]) {
-                if (try fused_act.swigluJoined(g.s, both)) |act| return row_exact.linear(lane, g, &w.down, try g.adopt(act));
+                if (try fused_act.swigluJoined(g.s, both)) |act| break :blk try row_exact.linear(lane, g, &w.down, try g.adopt(act));
             }
-            return row_exact.linear(lane, g, &w.down, try swiglu(g, try w.gu.part(g, both, 0), try w.gu.part(g, both, 1)));
-        }
-        return row_exact.linear(lane, g, &w.down, try swiglu(g, try row_exact.linear(lane, g, &w.gate, x), try row_exact.linear(lane, g, &w.up, x)));
+            break :blk try row_exact.linear(lane, g, &w.down, try swiglu(g, try w.gu.part(g, both, 0), try w.gu.part(g, both, 1)));
+        } else try row_exact.linear(lane, g, &w.down, try swiglu(g, try row_exact.linear(lane, g, &w.gate, x), try row_exact.linear(lane, g, &w.up, x)));
+        return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
     }
 };
 

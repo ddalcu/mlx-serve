@@ -92,6 +92,8 @@ pub const Ctx = struct {
     offload: ?*const abi.Offload = null,
     /// A verify whose rows form a draft tree (`Forward.tree`); null = a chain.
     tree: ?Tree = null,
+    /// Tensor-parallel collective context; inactive (`world_size == 1`) when standalone.
+    tp: @import("tp.zig").Tp = .{},
 
     pub fn stream(c: *const Ctx) ops.Stream {
         return c.g.s;

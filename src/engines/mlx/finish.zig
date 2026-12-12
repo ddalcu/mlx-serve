@@ -17,7 +17,7 @@ const plugin_driver = @import("plugin/driver.zig");
 const Transformer = @import("transformer.zig").Transformer;
 
 fn releasesPluginSlotAtFinish(xfm: *const Transformer) bool {
-    return xfm.ownsModuleDecodeState() or plugin_driver.nativeDrafter(xfm) != null;
+    return xfm.ownsModuleDecodeState() or plugin_driver.nativeDrafter(xfm) != null or plugin_driver.usesDistTensor(xfm);
 }
 
 /// Both contexts name the same plugin slot. Clear them together before either can be destroyed.
@@ -517,4 +517,18 @@ test "releasePluginSlot gates on module decode state or a native drafter, never 
     bind.parsed.caps.owns_decode_state = false;
     tbl.spec = &drafter_spec;
     try testing.expect(releasesPluginSlotAtFinish(&xfm));
+    tbl.spec = &plain_spec;
+    try testing.expect(!releasesPluginSlotAtFinish(&xfm));
+
+    // A plain TP-only plugin (`llama`) with an active `.tensor` peer MUST release slots at finish (sending OP_PLUGIN_TP_FREE).
+    const dist = @import("cluster/distributed.zig");
+    var peer_pipe: dist.Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .pipeline, .model = "/m/L", .split = null };
+    bound.dist_peer = &peer_pipe;
+    try testing.expect(!plugin_driver.usesDistTensor(&xfm));
+    try testing.expect(releasesPluginSlotAtFinish(&xfm));
+    var peer_tp: dist.Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "/m/L", .split = null };
+    bound.dist_peer = &peer_tp;
+    try testing.expect(plugin_driver.usesDistTensor(&xfm));
+    try testing.expect(releasesPluginSlotAtFinish(&xfm));
+    bound.dist_peer = null;
 }

@@ -6,6 +6,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
 const abi = @import("../../abi/plugin.zig");
 const block = @import("block.zig");
+const tp_mod = @import("tp.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -64,9 +65,11 @@ pub const Run = struct {
     /// `Forward.ssm_checkpoints`: absolute positions after which a prompt forward files its recurrent state through
     /// `CacheOps.checkpoint`. Read by the model that serves it (`Caps.folds_prompt_tail`).
     prompt_checkpoints: []const u64 = &.{},
+    /// Tensor-parallel collective context (`world_size == 1` when standalone).
+    tp: tp_mod.Tp = .{},
 
     pub fn ctx(r: *const Run, g: *Graph, shared: *const block.Shared) Ctx {
-        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree };
+        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree, .tp = r.tp };
     }
 
     /// The embedded rows `h` with the media rows at their placeholders (a prompt chunk only, as the engine splices).
@@ -163,6 +166,8 @@ pub fn Model(comptime Base: type) type {
         placeholders: abi.PlaceholderIds = .{},
         /// The lane `Forward.row_exact` turns on; `off` = the weights are outside the row kernels.
         row_exact: row_exact.Lane = .off,
+        /// Tensor-parallel collective context populated at load (`tp.Tp.fromLoadCtx`).
+        tp: tp_mod.Tp = .{},
 
         pub fn of(m: *anyopaque) *@This() {
             return @ptrCast(@alignCast(m));
@@ -261,6 +266,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
         },
         .pipeline_every = f.pipeline_every,
         .prompt_checkpoints = promptCheckpoints(f),
+        .tp = m.tp,
     };
     const res = try Base.forward(&m.weights, &m.shared, &g, ids, r);
     if (caps.len > 0) {

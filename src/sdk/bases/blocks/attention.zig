@@ -43,6 +43,8 @@ pub const HybridAttention = struct {
         geo: Geo,
         /// The view's tail span on every append (the legacy passes `max_position_embeddings`).
         keep: u32 = 0,
+        /// Attention heads are tensor-sharded across `Ctx.tp` (`geo.heads`/`geo.kv_heads` hold local counts).
+        tp_sharded: bool = false,
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
@@ -79,7 +81,8 @@ pub const HybridAttention = struct {
                 try sdpaRaw(g, q_t, mxa(view.k), mxa(view.v), geo.scale, "causal", none, sdpa.sdpaForceFused(q_t, mxa(view.k)))
         else
             try sdpaRaw(g, q_t, mxa(view.k), mxa(view.v), geo.scale, "", none, false);
-        return row_exact.linear(lane, g, &w.o, try g.mergeHeads(out));
+        const y = try row_exact.linear(lane, g, &w.o, try g.mergeHeads(out));
+        return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
     }
 };
 

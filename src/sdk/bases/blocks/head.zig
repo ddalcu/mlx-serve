@@ -31,6 +31,7 @@ pub const LmHead = struct {
     pub const Weights = Linear;
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
+        if (w.w.ctx == null) return error.LmHeadAbsent;
         if (w.s.ctx != null) return row_exact.linear(c.row_exact, c.g, w, x);
         return project(c.g, w, x);
     }

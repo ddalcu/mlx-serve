@@ -1123,13 +1123,31 @@ pub fn loadMap(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     return loadTensors(io, a, config, model_dir, s, map, true, null);
 }
 
+/// Whether `xfm` is served by a tensor-parallel plugin peer on rank 0 (needs `OP_PLUGIN_TP_FREE` at finish).
+pub fn usesDistTensor(xfm: *const Transformer) bool {
+    const b = xfm.plugin orelse return false;
+    const p = b.dist_peer orelse return false;
+    return p.mode == .tensor;
+}
+
+/// Broadcasts `OP_PLUGIN_TP_ROLLBACK(slot_id, pos, accepted, verify_len)` to TP workers when `xfm` serves
+/// a tensor-parallel plugin on rank 0.
+pub fn rollbackDistTensor(xfm: *const Transformer, ctx: *const ForwardCtx, pos: usize, accepted: u32, verify_len: u32) !void {
+    const b = xfm.plugin orelse return;
+    const peer = b.dist_peer orelse return;
+    if (peer.mode != .tensor or ctx.plugin_slot == 0) return;
+    try distributed.broadcastPluginTpRollback(peer, ctx.plugin_slot, pos, accepted, verify_len);
+}
+
 /// `lend`: the plugin is handed `map` (`LoadCtx.weights`), else null.
 fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, map: model.Weights, lend: bool, worker_dist: ?*const abi.DistOps) !Transformer {
     const b = config.plugin.?;
     var res = Resident.adopt(map);
     // The model holds its own references: the map's go once the plugin has read it.
     defer res.deinit();
-    try quantizeHead(&res.weights, b, config, s);
+    if (worker_dist == null) try quantizeHead(&res.weights, b, config, s);
+    // Probe dense attention projections before `b.table.load`, which releases source tensors under TP.
+    const dense_attn_proj = @import("../load/init.zig").denseAttnProj(config, config.num_experts > 0, &res.weights);
     const src = res.source();
     var fs = try FsPackDir.open(io, model_dir);
     defer fs.close();
@@ -1197,6 +1215,19 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         }
     }
     config.kv_attn_auto_crossover = b.table.cache.kvAttnAutoCrossover(&b.parsed);
+    if (load_dist) |d| {
+        const pl = distributed.placementForConfig(config, d.world_size);
+        if (pl.canServe() and pl.uniformKvHeadDiv() > 1) {
+            var raw_bill: abi.Bill = .{};
+            b.table.bill(&b.parsed, &.{ .context = abi.stream_room_cell }, &raw_bill);
+            var full_cfg = config.*;
+            full_cfg.plugin = null;
+            const full_kv = if (raw_bill.kv_per_token > 0) raw_bill.kv_per_token else full_cfg.kvBytesPerToken();
+            var terms = b.billTerms();
+            terms.kv_per_token = pl.localKvBytesPerToken(full_kv);
+            b.bill_terms = terms;
+        }
+    }
     var xfm = try moduleShell(a, config.*, s);
     errdefer xfm.deinit();
     xfm.cache.deinit();
@@ -1212,21 +1243,23 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     }
     const caps = b.parsed.caps;
     // Drafters, an MTP head and a masked text encoder (LTX's, `Transformer.embedding`) read the trunk's table and head.
+    // TP worker ranks do not load untied heads or run drafters.
     const has_head = if (b.table.spec) |sp| sp.head != null else false;
-    const trunk = (caps.dflash_capture or caps.prefill_mask or has_head) and adoptTrunkWeights(&xfm, b.table, m);
+    const trunk = worker_dist == null and (caps.dflash_capture or caps.prefill_mask or has_head) and adoptTrunkWeights(&xfm, b.table, m);
     if (trunk) try adoptRotations(&xfm, b.table, m);
     intree.lendTrunk(&xfm);
-    xfm.dense_attn_proj = @import("../load/init.zig").denseAttnProj(&xfm.config, xfm.config.num_experts > 0, &res.weights);
-    // The measured MTP cost surfaces fingerprint the trunk's projections, read off the pack's tensors as loaded.
-    if (trunk) {
-        const f = mtp_nax_profile.trunkFlags(&xfm.config, xfm.lm_head_w, .{ .weights = .{ .w = &res.weights, .prefix = xfm.config.weight_prefix } });
-        xfm.mtp_uniform_affine_trunk = f.uniform;
-        xfm.mtp_oqe_affine_trunk = f.oqe;
-    }
-    // The engine's row-exact sampling reads coverage off the config, measured over the pack as the legacy load does.
-    if (trunk and xfm.config.rowExactArch()) {
-        const gather_only: Array = if (xfm.lm_head_w.ctx == xfm.emb_w.ctx) .{ .ctx = null } else xfm.emb_w;
-        xfm.config.row_exact_covered = firstRowExactMiss(.of(&xfm.config), &res.weights, gather_only) == null;
+    xfm.dense_attn_proj = dense_attn_proj;
+    // Post-load probes over `&res.weights` skip TP loads because TP releases source tensors during `b.table.load`.
+    if (load_dist == null) {
+        if (trunk) {
+            const f = mtp_nax_profile.trunkFlags(&xfm.config, xfm.lm_head_w, .{ .weights = .{ .w = &res.weights, .prefix = xfm.config.weight_prefix } });
+            xfm.mtp_uniform_affine_trunk = f.uniform;
+            xfm.mtp_oqe_affine_trunk = f.oqe;
+        }
+        if (trunk and xfm.config.rowExactArch()) {
+            const gather_only: Array = if (xfm.lm_head_w.ctx == xfm.emb_w.ctx) .{ .ctx = null } else xfm.emb_w;
+            xfm.config.row_exact_covered = firstRowExactMiss(.of(&xfm.config), &res.weights, gather_only) == null;
+        }
     }
     // An adapted model's delta matmuls pick their kernel by row count, so a verify row no longer reproduces serial
     // decode bit for bit: no row-exact claim, and no lane tiling (`tileLaneWeights`) under projections that read the
@@ -1502,10 +1535,112 @@ fn forwardDistPipeline(
     out.owed = out_pre.owed;
 }
 
-/// Rank 0 tensor-parallel forward: broadcasts the step's tokens/position/mode to every worker rank, then runs
-/// `table.forward` in lockstep over the group's JACCL collectives (capturing rank 0's `capture_layers` for DFlash/DSpark).
+/// Returns the first `Forward` feature not carried over the plugin TP wire, or null when clean.
+/// Refused on rank 0 BEFORE any broadcast or collective.
+pub fn tpUnsupportedFeature(f: *const abi.Forward) ?[]const u8 {
+    if (f.embeds.ctx != null) return "embeds";
+    if (f.mrope.ctx != null) return "mrope";
+    if (f.tree.table.ctx != null) return "tree";
+    if (f.adapter_id != 0) return "lora";
+    if (f.ablation != null) return "ablation";
+    if (f.media.ctx != null) return "media";
+    if (f.mask_add.ctx != null) return "mask_add";
+    if (f.defer_host) return "defer_host";
+    if (f.adopt_slot != 0) return "adopt_slot";
+    if (f.prompt_spans.len > 0) return "prompt_spans";
+    if (f.ssm_checkpoints.len > 0) return "ssm_checkpoints";
+    return null;
+}
+
+/// Validates TP token and context bounds on rank 0 BEFORE broadcasting so over-context prompts
+/// answer locally with `error.PromptPastServedContext` instead of triggering worker bell abort.
+fn checkTpBoundsPreBroadcast(config: *const ModelConfig, positions: []const u32, rows: u32, tokens: []const u32) !void {
+    const max_ctx = config.contextCap();
+    if (max_ctx > 0) {
+        for (positions) |pos| {
+            if (@as(u64, pos) + @as(u64, rows) > max_ctx) return error.PromptPastServedContext;
+        }
+    }
+    if (config.vocab_size > 0) {
+        for (tokens) |tok| if (tok >= config.vocab_size) return error.DistBadMessage;
+    }
+}
+
+fn drainTpOutputs(out: *const abi.ForwardOut, captured: []const abi.Array) !void {
+    const eval_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(eval_vec);
+    if (out.logits.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, .{ .ctx = out.logits.ctx });
+    if (out.hidden.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, .{ .ctx = out.hidden.ctx });
+    for (captured) |c| if (c.ctx != null) {
+        _ = mlx.mlx_vector_array_append_value(eval_vec, .{ .ctx = c.ctx });
+    };
+    if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
+}
+
+/// Concatenates evaluated TP prefill sub-chunk outputs along their row axis (`ndim - 2`: axis 0 for
+/// `[rows, vocab]`, axis 1 for `[1, rows, hidden]` or `[1, rows, vocab]`).
+fn concatRowParts(parts: []const mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (parts.len == 0) return error.PluginForwardFailed;
+    const sh = mlx.getShape(parts[0]);
+    if (sh.len < 2) return error.PluginForwardFailed;
+    const axis: c_int = @intCast(sh.len - 2);
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (parts) |p| _ = mlx.mlx_vector_array_append_value(vec, p);
+    var cat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, axis, s));
+    try mlx.check(mlx.mlx_array_eval(cat));
+    return cat;
+}
+
+/// Executes rank 0's forward and output drain after workers have been committed to a TP step.
+/// Any error here (forward verdict failure OR post-forward drain failure) frees and clears every output
+/// handle (preserving single ownership) and aborts the TP group out-of-band (`abortHostTpGroup`) so
+/// workers never hang in `allSum` and retries/cleanup fail immediately without blocking.
+fn runHostTpForward(
+    table: *const abi.ModelTable,
+    m: *anyopaque,
+    f_tp: *const abi.Forward,
+    peer: *distributed.Peer,
+    out: *abi.ForwardOut,
+    captured: []abi.Array,
+) !void {
+    return runHostTpForwardWith(drainTpOutputs, table, m, f_tp, peer, out, captured);
+}
+
+fn runHostTpForwardWith(
+    comptime drain_fn: fn (*const abi.ForwardOut, []const abi.Array) anyerror!void,
+    table: *const abi.ModelTable,
+    m: *anyopaque,
+    f_tp: *const abi.Forward,
+    peer: *distributed.Peer,
+    out: *abi.ForwardOut,
+    captured: []abi.Array,
+) !void {
+    errdefer {
+        freeOut(out, captured);
+        out.logits = .{};
+        out.hidden = .{};
+        out.draft_probs = .{};
+        @memset(captured, .{});
+        distributed.abortHostTpGroup(peer);
+    }
+    const v = table.forward(m, f_tp, out);
+    if (!v.isOk()) {
+        log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ table.name.slice(), v.why.slice() });
+        return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+    }
+    try drain_fn(out, captured);
+}
+
+/// Rank 0 tensor-parallel forward: validates supported features BEFORE broadcast, splits single-slot
+/// prefills exceeding `MAX_TP_ROWS` (including tail-merged chunks) into bounded sub-chunks while preserving
+/// every requested output (`.all_rows`/`.last_row` logits, `hidden`, `captured`), broadcasts each lockstep
+/// `OP_PLUGIN_TP` frame, runs rank 0's forward, and aborts the group out-of-band on any post-dispatch error.
 fn forwardDistTensor(
     a: std.mem.Allocator,
+    config: *const ModelConfig,
     table: *const abi.ModelTable,
     m: *anyopaque,
     f: *const abi.Forward,
@@ -1516,6 +1651,38 @@ fn forwardDistTensor(
     captured: []abi.Array,
     s: mlx.mlx_stream,
 ) !void {
+    const prod = struct {
+        fn send(p: *distributed.Peer, mode: abi.Mode, sid: u32, pos: usize, toks: []const u32, cap_spec: bool) !void {
+            try distributed.broadcastPluginTpStep(p, mode, sid, pos, toks, cap_spec);
+        }
+    };
+    return forwardDistTensorWith(prod.send, a, config, table, m, f, token_ids, offset, peer, out, captured, s);
+}
+
+fn forwardDistTensorWith(
+    comptime send_step: fn (*distributed.Peer, abi.Mode, u32, usize, []const u32, bool) anyerror!void,
+    a: std.mem.Allocator,
+    config: *const ModelConfig,
+    table: *const abi.ModelTable,
+    m: *anyopaque,
+    f: *const abi.Forward,
+    token_ids: Array,
+    offset: usize,
+    peer: *distributed.Peer,
+    out: *abi.ForwardOut,
+    captured: []abi.Array,
+    s: mlx.mlx_stream,
+) !void {
+    if (tpUnsupportedFeature(f)) |what| {
+        log.err("[plugin] {s}: dist tensor refuses unsupported feature `{s}` before broadcast\n", .{ table.name.slice(), what });
+        return error.DistUnsupportedFeature;
+    }
+    if (f.slots.len != 1 or f.slots.slice()[0] == 0) return error.DistBadMessage;
+    // Catch VL decode M-RoPE position deltas where `f.positions[0]` diverges from raw cache `offset`.
+    if (f.positions.len != 1 or f.positions.slice()[0] != offset) {
+        log.err("[plugin] {s}: dist tensor refuses M-RoPE/divergent position before broadcast\n", .{table.name.slice()});
+        return error.DistUnsupportedFeature;
+    }
     const n: usize = @intCast(f.rows);
     var stack_toks: [256]u32 = undefined;
     const toks: []u32 = if (n <= stack_toks.len) stack_toks[0..n] else try a.alloc(u32, n);
@@ -1532,30 +1699,138 @@ fn forwardDistTensor(
     const ptr = mlx.mlx_array_data_int32(ids_i32) orelse return error.PluginForwardFailed;
     for (0..n) |i| toks[i] = @intCast(ptr[i]);
 
-    try distributed.broadcastPluginTpStep(peer, f.mode, f.logits, offset, toks);
+    try checkTpBoundsPreBroadcast(config, f.positions.slice(), f.rows, toks);
 
+    const sid = f.slots.slice()[0];
+    if (n <= distributed.MAX_TP_ROWS) {
+        try send_step(peer, f.mode, sid, offset, toks, f.mode == .verify);
+        var f_tp = f.*;
+        f_tp.tokens = .of(toks);
+        f_tp.ids = .{};
+        if (f_tp.logits == .none) f_tp.want_hidden = true;
+        try runHostTpForward(table, m, &f_tp, peer, out, captured);
+        return;
+    }
+    if (f.mode != .prefill) return error.DistBadMessage;
+
+    var logits_parts: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (logits_parts.items) |arr| _ = mlx.mlx_array_free(arr);
+        logits_parts.deinit(a);
+    }
+    var hidden_parts: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (hidden_parts.items) |arr| _ = mlx.mlx_array_free(arr);
+        hidden_parts.deinit(a);
+    }
+    var cap_parts: [64]std.ArrayList(mlx.mlx_array) = @splat(.empty);
+    defer for (0..captured.len) |j| {
+        for (cap_parts[j].items) |arr| _ = mlx.mlx_array_free(arr);
+        cap_parts[j].deinit(a);
+    };
+    errdefer freeOut(out, captured);
+
+    var done: usize = 0;
+    while (done < n) {
+        const take = @min(n - done, distributed.MAX_TP_ROWS);
+        const is_last = (done + take) == n;
+        const sub_toks = toks[done .. done + take];
+        const sub_off = offset + done;
+        try send_step(peer, f.mode, sid, sub_off, sub_toks, false);
+
+        var sub_pos = [_]u32{@intCast(sub_off)};
+        var f_tp = f.*;
+        f_tp.rows = @intCast(take);
+        f_tp.tokens = .of(sub_toks);
+        f_tp.positions = .of(&sub_pos);
+        f_tp.ids = .{};
+        if (!is_last and f.logits == .last_row) f_tp.logits = .none;
+        if (f_tp.logits == .none) f_tp.want_hidden = true;
+
+        var sub_cap: [64]abi.Array = undefined;
+        @memset(sub_cap[0..captured.len], .{});
+        var sub_out: abi.ForwardOut = .{ .captured = if (captured.len > 0) &sub_cap else null };
+        try runHostTpForward(table, m, &f_tp, peer, &sub_out, sub_cap[0..captured.len]);
+        errdefer freeOut(&sub_out, sub_cap[0..captured.len]);
+
+        if (f.logits == .all_rows) {
+            if (sub_out.logits.ctx == null) return error.PluginForwardFailed;
+            try logits_parts.append(a, .{ .ctx = sub_out.logits.ctx });
+            sub_out.logits = .{};
+        } else if (f.logits == .last_row and is_last) {
+            out.logits = sub_out.logits;
+            sub_out.logits = .{};
+        } else if (sub_out.logits.ctx != null) {
+            _ = mlx.mlx_array_free(.{ .ctx = sub_out.logits.ctx });
+            sub_out.logits = .{};
+        }
+
+        if (f.want_hidden) {
+            if (sub_out.hidden.ctx == null) return error.PluginForwardFailed;
+            try hidden_parts.append(a, .{ .ctx = sub_out.hidden.ctx });
+            sub_out.hidden = .{};
+        } else if (sub_out.hidden.ctx != null) {
+            _ = mlx.mlx_array_free(.{ .ctx = sub_out.hidden.ctx });
+            sub_out.hidden = .{};
+        }
+
+        if (sub_out.draft_probs.ctx != null) {
+            _ = mlx.mlx_array_free(.{ .ctx = sub_out.draft_probs.ctx });
+            sub_out.draft_probs = .{};
+        }
+        for (0..captured.len) |j| {
+            if (sub_cap[j].ctx == null) return error.PluginForwardFailed;
+            try cap_parts[j].append(a, .{ .ctx = sub_cap[j].ctx });
+            sub_cap[j] = .{};
+        }
+        done += take;
+    }
+
+    if (f.logits == .all_rows) {
+        const cat_logits = try concatRowParts(logits_parts.items, s);
+        out.logits = .{ .ctx = cat_logits.ctx };
+    }
+    if (f.want_hidden) {
+        const cat_hidden = try concatRowParts(hidden_parts.items, s);
+        out.hidden = .{ .ctx = cat_hidden.ctx };
+    }
+    for (0..captured.len) |j| {
+        const cat_c = try concatRowParts(cap_parts[j].items, s);
+        captured[j] = .{ .ctx = cat_c.ctx };
+    }
+}
+
+/// Rank 0 tensor-parallel batched forward (`batched_rows` decode or batched verify).
+fn forwardDistTensorBatched(
+    config: *const ModelConfig,
+    table: *const abi.ModelTable,
+    m: *anyopaque,
+    f: *const abi.Forward,
+    rope_offsets: []const u32,
+    tokens: []const u32,
+    capture_spec: bool,
+    peer: *distributed.Peer,
+    out: *abi.ForwardOut,
+) !void {
+    if (tpUnsupportedFeature(f)) |what| {
+        log.err("[plugin] {s}: dist tensor batched refuses unsupported feature `{s}` before broadcast\n", .{ table.name.slice(), what });
+        return error.DistUnsupportedFeature;
+    }
+    const pos = f.positions.slice();
+    if (pos.len != rope_offsets.len) return error.DistBadMessage;
+    for (pos, rope_offsets) |p, off| {
+        if (p != off) {
+            log.err("[plugin] {s}: dist tensor batched refuses M-RoPE/divergent position before broadcast\n", .{table.name.slice()});
+            return error.DistUnsupportedFeature;
+        }
+    }
+    try checkTpBoundsPreBroadcast(config, pos, f.rows, tokens);
+    try distributed.broadcastPluginTpBatch(peer, f.slots.slice(), pos, f.rows, tokens, capture_spec);
     var f_tp = f.*;
-    f_tp.tokens = .of(toks);
+    f_tp.tokens = .of(tokens);
     f_tp.ids = .{};
     if (f_tp.logits == .none) f_tp.want_hidden = true;
-    const v = table.forward(m, &f_tp, out);
-    if (!v.isOk()) {
-        freeOut(out, captured);
-        log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ table.name.slice(), v.why.slice() });
-        return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
-    }
-    // Always drain this step's collectives before returning so rank 0 never broadcasts the next OP_PLUGIN_TP
-    // (or drops an unused warmup/prefill logits tensor) while workers are still inside this step's all_sum.
-    {
-        const eval_vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(eval_vec);
-        if (out.logits.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, .{ .ctx = out.logits.ctx });
-        if (out.hidden.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, .{ .ctx = out.hidden.ctx });
-        for (captured) |c| if (c.ctx != null) {
-            _ = mlx.mlx_vector_array_append_value(eval_vec, .{ .ctx = c.ctx });
-        };
-        if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
-    }
+    try runHostTpForward(table, m, &f_tp, peer, out, &.{});
 }
 
 /// `forwardWith` for a served model: logits `[1, rows, vocab]` as the legacy forward returns them (the final-normed
@@ -1611,7 +1886,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .positions = .of(&pos),
         .caches = .of(&handles),
         .capture_layers = .of(ids),
-        .defer_host = ctx.ple_defer,
+        .defer_host = ctx.ple_defer and settle.defersHost(xfm),
         .media = .{ .ctx = if (ctx.vision_embeddings) |ve| ve.ctx else null },
         .media_offset = @intCast(ctx.vision_splice_offset),
         .mrope = .{ .ctx = angles.ctx },
@@ -1643,7 +1918,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         intree.enter(ctx);
         defer intree.leave();
         if (peer.mode == .tensor) {
-            try forwardDistTensor(xfm.allocator, b.table, b.model, &f, token_ids, base, peer, &out, captured[0..ids.len], xfm.s);
+            try forwardDistTensor(xfm.allocator, &xfm.config, b.table, b.model, &f, token_ids, base, peer, &out, captured[0..ids.len], xfm.s);
         } else if (plugin_config.tableDist(b.table)) |dist| {
             try forwardDistPipeline(b.table, b.model, dist, &f, base, peer, &out, captured[0..ids.len]);
         } else {
@@ -1750,6 +2025,7 @@ pub fn nativeEveryRound(xfm: *const Transformer) bool {
 /// `ctx.cache.step` and `ctx.moe_seq_offset` move to the round's position.
 pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) !abi.Round {
     const b = xfm.plugin.?;
+    if (b.dist_peer) |peer| if (peer.mode == .tensor) return error.DistUnsupportedFeature;
     if (ctx.ablation != null) try roundServes(xfm, b, ctx);
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
@@ -1799,7 +2075,7 @@ pub fn noteSequence(xfm: *Transformer, slot: u32, prompt: []const u32, generated
 /// `noteSequence` with explicit `retain_slot` control: when false (deterministic requests whose drafter GPU state is
 /// never adopted), the token sequence is still kept for copy-drafting while `settle.release` frees the slot's GPU state.
 pub fn noteSequenceWith(xfm: *Transformer, slot: u32, prompt: []const u32, generated: []const u32, retain_slot: bool) void {
-    if (slot == 0 or nativeDrafter(xfm) == null) return;
+    if (slot == 0 or nativeDrafter(xfm) == null or usesDistTensor(xfm)) return;
     const b = xfm.plugin.?;
     var to: usize = 0;
     for (b.seqs, 0..) |q, i| {
@@ -1899,6 +2175,7 @@ pub const DraftLaw = struct { temperature: f32, seed: u64 };
 /// verify left open until `nativeFinish`. The caller frees `logits` and `law`.
 pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) !Verified {
     const b = xfm.plugin.?;
+    if (b.dist_peer) |peer| if (peer.mode == .tensor) return error.DistUnsupportedFeature;
     if (ctx.ablation != null) try roundServes(xfm, b, ctx);
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
@@ -1985,6 +2262,7 @@ pub fn nativeStepGroupAvail(xfm: *const Transformer) bool {
 /// split verify/finish).
 pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []const u32, asks: []const RoundAsk, out: []abi.Round) !void {
     const b = xfm.plugin.?;
+    if (b.dist_peer) |peer| if (peer.mode == .tensor) return error.DistUnsupportedFeature;
     const nd = nativeDrafter(xfm).?;
     const step_group = nd.step_group orelse return error.PluginStepGroupUnsupported;
     const n = ctxs.len;
@@ -2065,6 +2343,7 @@ pub fn nativeGroupWidth(xfm: *const Transformer) u32 {
 /// kept in its context for the settle. The caller frees every `out[k].logits` and `out[k].law`.
 pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []const u32, asks: []const RoundAsk, out: []Verified) !void {
     const b = xfm.plugin.?;
+    if (b.dist_peer) |peer| if (peer.mode == .tensor) return error.DistUnsupportedFeature;
     const nd = nativeDrafter(xfm).?;
     const n = ctxs.len;
     var tokens: [max_native_group][1]u32 = undefined;
@@ -2359,13 +2638,20 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
-    intree.enterBatch(ctxs);
-    const v = b.table.forward(b.model, &f, &out);
-    intree.leaveBatch();
-    if (!v.isOk()) {
-        freeOut(&out, &.{});
-        log.err("[plugin] {s}: batched forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
-        return error.PluginForwardFailed;
+    if (b.dist_peer) |peer| {
+        if (peer.mode != .tensor) return error.PluginForwardUnsupported;
+        intree.enterBatch(ctxs);
+        defer intree.leaveBatch();
+        try forwardDistTensorBatched(&xfm.config, b.table, b.model, &f, rope_offsets[0..n], next_tokens, false, peer, &out);
+    } else {
+        intree.enterBatch(ctxs);
+        const v = b.table.forward(b.model, &f, &out);
+        intree.leaveBatch();
+        if (!v.isOk()) {
+            freeOut(&out, &.{});
+            log.err("[plugin] {s}: batched forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+            return error.PluginForwardFailed;
+        }
     }
     // Module-owned state: no cache is appended to, so each slot's step moves here, as `forward`'s does.
     if (xfm.config.plugin.?.parsed.caps.owns_decode_state) for (ctxs) |c| {
@@ -2431,13 +2717,33 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
-    intree.enterBatch(ctxs);
-    const v = b.table.forward(b.model, &f, &out);
-    intree.leaveBatch();
-    if (!v.isOk()) {
-        freeOut(&out, &.{});
-        log.err("[plugin] {s}: batched verify failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
-        return error.PluginForwardFailed;
+    if (b.dist_peer) |peer| {
+        if (peer.mode != .tensor) return error.PluginForwardUnsupported;
+        const total: usize = n * @as(usize, @intCast(width));
+        const toks = try xfm.allocator.alloc(u32, total);
+        defer xfm.allocator.free(toks);
+        var ids_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ids_i32);
+        if (mlx.mlx_array_dtype(token_arr) == .int32) {
+            try mlx.check(mlx.mlx_array_set(&ids_i32, token_arr));
+        } else {
+            try mlx.check(mlx.mlx_astype(&ids_i32, token_arr, .int32, xfm.s));
+        }
+        try mlx.check(mlx.mlx_array_eval(ids_i32));
+        const ptr = mlx.mlx_array_data_int32(ids_i32) orelse return error.PluginForwardFailed;
+        for (0..total) |i| toks[i] = @intCast(ptr[i]);
+        intree.enterBatch(ctxs);
+        defer intree.leaveBatch();
+        try forwardDistTensorBatched(&xfm.config, b.table, b.model, &f, rope_offsets[0..n], toks, true, peer, &out);
+    } else {
+        intree.enterBatch(ctxs);
+        const v = b.table.forward(b.model, &f, &out);
+        intree.leaveBatch();
+        if (!v.isOk()) {
+            freeOut(&out, &.{});
+            log.err("[plugin] {s}: batched verify failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+            return error.PluginForwardFailed;
+        }
     }
     if (mg) |m| try m.finish(xfm, ctxs, true);
     settleTick(xfm, ctxs, f.defer_host, out.owed) catch |e| {
@@ -3601,4 +3907,391 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     defer _ = mlx.mlx_array_free(logits);
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
     try t.expectEqual(@as(u32, 1), rm.direct_calls);
+}
+
+test "plugin dist tensor: rank-0 post-dispatch failure aborts terminally and rejects retry before recv" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+
+    // Post-dispatch rank-0 forward error (e.g. OOM in token buffer allocation) shuts down worker bell
+    // out-of-band, marks peer terminally aborted so retry fails immediately before any READY receive,
+    // and leaves OP_PLUGIN_TP_FREE non-blocking.
+    var fds: [2]std.c.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+    defer {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+    }
+
+    var peer: distributed.Peer = .{
+        .link = .{ .group = .{ .ctx = null }, .rank = 0, .size = 2 },
+        .mode = .tensor,
+        .model = "/m/Llama",
+        .split = null,
+        .planned = true,
+        .ready = true,
+    };
+    peer.link.bells[1] = .{ .fd = fds[0] };
+
+    const FailTable = struct {
+        fn forward(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(.failed, "OutOfMemory");
+        }
+    };
+    const ch: abi.CacheHooks = .{};
+    const wh: abi.WeightHooks = .{};
+    const tbl: abi.ModelTable = .{
+        .name = .of("tp_oom"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = &FailTable.forward,
+        .cache = &ch,
+        .weights = &wh,
+    };
+    const cs = distributed.cluster_shared.get();
+    const prev_stopping = cs.stopping.swap(false, .acq_rel);
+    const prev_joined = cs.joined.swap(true, .acq_rel);
+    defer {
+        cs.stopping.store(prev_stopping, .release);
+        cs.joined.store(prev_joined, .release);
+    }
+
+    var dummy: u8 = 0;
+    const f_in: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .{} };
+    var f_out: abi.ForwardOut = .{};
+    try t.expectError(error.PluginForwardFailed, runHostTpForward(&tbl, &dummy, &f_in, &peer, &f_out, &.{}));
+    try t.expect(peer.aborted and peer.failed and !peer.ready and !peer.planned);
+    try t.expect(cs.stopping.load(.acquire) and !cs.joined.load(.acquire));
+    // Worker end of bell immediately observes EOF (never hangs in allSum).
+    var pfd = [_]std.posix.pollfd{.{ .fd = fds[1], .events = std.posix.POLL.IN, .revents = 0 }};
+    try t.expect((try std.posix.poll(&pfd, 500)) > 0);
+    var b: [1]u8 = undefined;
+    try t.expectEqual(@as(isize, 0), std.c.read(fds[1], &b, 1));
+    // Subsequent OP_PLUGIN_TP_FREE cleanup returns immediately without blocking on a stuck worker.
+    distributed.broadcastPluginTpFree(&peer, 7);
+    // Retry on the aborted peer fails terminally with DistWorkerLeft BEFORE entering awaitReady/recvMsg or send.
+    try t.expectError(error.DistWorkerLeft, distributed.broadcastPluginTpStep(&peer, .decode, 7, 0, &.{42}, false));
+    try t.expectError(error.DistWorkerLeft, distributed.broadcastPluginTpBatch(&peer, &.{7}, &.{0}, 1, &.{42}, false));
+    try t.expectError(error.DistWorkerLeft, distributed.broadcastPluginTpRollback(&peer, 7, 0, 0, 0));
+
+    // Post-forward drain failure (`MlxError` after `table.forward` returns `ok` with live arrays) frees and
+    // clears every output/capture handle with single ownership and aborts the group out-of-band.
+    var drain_fds: [2]std.c.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &drain_fds));
+    defer {
+        _ = std.c.close(drain_fds[0]);
+        _ = std.c.close(drain_fds[1]);
+    }
+    var drain_peer: distributed.Peer = .{
+        .link = .{ .group = .{ .ctx = null }, .rank = 0, .size = 2 },
+        .mode = .tensor,
+        .model = "/m/Llama",
+        .split = null,
+        .planned = true,
+        .ready = true,
+    };
+    drain_peer.link.bells[1] = .{ .fd = drain_fds[0] };
+    const OkOutputsTable = struct {
+        fn forward(_: *anyopaque, _: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const vals = [_]f32{ 1.0, 2.0 };
+            const l = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 2 }, 2, .float32);
+            const h = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 1, 2 }, 3, .float32);
+            const c = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 1, 2 }, 3, .float32);
+            out.logits = .{ .ctx = l.ctx };
+            out.hidden = .{ .ctx = h.ctx };
+            out.captured.?[0] = .{ .ctx = c.ctx };
+            return abi.Verdict.ok;
+        }
+        fn failDrain(_: *const abi.ForwardOut, _: []const abi.Array) !void {
+            return error.MlxError;
+        }
+    };
+    const ok_tbl: abi.ModelTable = .{
+        .name = .of("tp_drain_fail"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = &OkOutputsTable.forward,
+        .cache = &ch,
+        .weights = &wh,
+    };
+    var drain_cap = [_]abi.Array{.{}};
+    var drain_out: abi.ForwardOut = .{ .captured = &drain_cap };
+    try t.expectError(
+        error.MlxError,
+        runHostTpForwardWith(OkOutputsTable.failDrain, &ok_tbl, &dummy, &f_in, &drain_peer, &drain_out, &drain_cap),
+    );
+    try t.expect(drain_out.logits.ctx == null);
+    try t.expect(drain_out.hidden.ctx == null);
+    try t.expect(drain_out.draft_probs.ctx == null);
+    try t.expect(drain_cap[0].ctx == null);
+    freeOut(&drain_out, &drain_cap); // idempotent no-op after single-owner cleanup
+    try t.expect(drain_peer.aborted and drain_peer.failed and !drain_peer.ready and !drain_peer.planned);
+    var dpfd = [_]std.posix.pollfd{.{ .fd = drain_fds[1], .events = std.posix.POLL.IN, .revents = 0 }};
+    try t.expect((try std.posix.poll(&dpfd, 500)) > 0);
+    try t.expectEqual(@as(isize, 0), std.c.read(drain_fds[1], &b, 1));
+
+    // Pre-broadcast feature and bounds checks refuse unsupported features and over-context prompts locally.
+    const clean: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .{} };
+    try t.expect(tpUnsupportedFeature(&clean) == null);
+    var bad_f = clean;
+    bad_f.defer_host = true;
+    try t.expectEqualStrings("defer_host", tpUnsupportedFeature(&bad_f).?);
+    bad_f = clean;
+    bad_f.adopt_slot = 3;
+    try t.expectEqualStrings("adopt_slot", tpUnsupportedFeature(&bad_f).?);
+    bad_f = clean;
+    bad_f.adapter_id = 1;
+    try t.expectEqualStrings("lora", tpUnsupportedFeature(&bad_f).?);
+    const span_one = [_]u64{1};
+    const cp_one = [_]u64{1};
+    bad_f = clean;
+    bad_f.prompt_spans = .of(&span_one);
+    try t.expectEqualStrings("prompt_spans", tpUnsupportedFeature(&bad_f).?);
+    bad_f = clean;
+    bad_f.ssm_checkpoints = .of(&cp_one);
+    try t.expectEqualStrings("ssm_checkpoints", tpUnsupportedFeature(&bad_f).?);
+    bad_f = clean;
+    bad_f.mrope = .{ .ctx = @ptrFromInt(8) };
+    try t.expectEqualStrings("mrope", tpUnsupportedFeature(&bad_f).?);
+
+    const cfg_bounds: ModelConfig = .{ .vocab_size = 100, .max_position_embeddings = 64 };
+    try checkTpBoundsPreBroadcast(&cfg_bounds, &.{60}, 4, &.{ 1, 2, 3, 4 });
+    try t.expectError(error.PromptPastServedContext, checkTpBoundsPreBroadcast(&cfg_bounds, &.{60}, 5, &.{ 1, 2, 3, 4, 5 }));
+    try t.expectError(error.DistBadMessage, checkTpBoundsPreBroadcast(&cfg_bounds, &.{0}, 1, &.{100}));
+}
+
+test "plugin dist tensor: Llama-style 32769-row tail-merged prefill splits within MAX_TP_ROWS and preserves all_rows/last_row/captured outputs" {
+    const t = std.testing;
+    const total_rows: usize = distributed.MAX_TP_ROWS + 1; // 32,769 (tail-merged --prefill-chunk 32768)
+    const vocab: usize = 4;
+    const hidden_dim: usize = 2;
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const tok_buf = try t.allocator.alloc(i32, total_rows);
+    defer t.allocator.free(tok_buf);
+    for (0..total_rows) |i| tok_buf[i] = @intCast(i % 13);
+    const tok_arr = mlx.mlx_array_new_data(tok_buf.ptr, &[_]c_int{ 1, @intCast(total_rows) }, 2, .int32);
+    defer _ = mlx.mlx_array_free(tok_arr);
+
+    const Rec = struct {
+        var count: usize = 0;
+        var pos: [4]usize = undefined;
+        var rows: [4]usize = undefined;
+        var logit_modes: [4]abi.Logits = undefined;
+
+        fn reset() void {
+            count = 0;
+        }
+
+        fn send(_: *distributed.Peer, mode: abi.Mode, sid: u32, p: usize, toks: []const u32, cap_spec: bool) !void {
+            if (mode != .prefill or sid != 5 or cap_spec) return error.DistBadMessage;
+            if (toks.len == 0 or toks.len > distributed.MAX_TP_ROWS) return error.DistBadMessage;
+            if (count >= pos.len) return error.DistBadMessage;
+            pos[count] = p;
+            rows[count] = toks.len;
+            count += 1;
+        }
+
+        fn forward(ctx_ptr: *anyopaque, f_tp: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const idx_ptr: *usize = @ptrCast(@alignCast(ctx_ptr));
+            const call_i = idx_ptr.*;
+            idx_ptr.* += 1;
+            if (call_i < logit_modes.len) logit_modes[call_i] = f_tp.logits;
+            if (f_tp.rows == 0 or f_tp.rows > distributed.MAX_TP_ROWS) return abi.Verdict.refuse(.failed, "rows_gt_max");
+
+            const base_pos = f_tp.positions.slice()[0];
+            const n_rows: usize = @intCast(f_tp.rows);
+            if (f_tp.logits == .all_rows) {
+                const ldata = t.allocator.alloc(f32, n_rows * vocab) catch return abi.Verdict.refuse(.failed, "oom");
+                defer t.allocator.free(ldata);
+                for (0..n_rows) |r| {
+                    const row_id: f32 = @floatFromInt(base_pos + r);
+                    for (0..vocab) |v| ldata[r * vocab + v] = row_id * 10.0 + @as(f32, @floatFromInt(v));
+                }
+                const a = mlx.mlx_array_new_data(ldata.ptr, &[_]c_int{ @intCast(n_rows), @intCast(vocab) }, 2, .float32);
+                out.logits = .{ .ctx = a.ctx };
+            } else if (f_tp.logits == .last_row) {
+                const last_id: f32 = @floatFromInt(base_pos + n_rows - 1);
+                var ldata: [vocab]f32 = undefined;
+                for (0..vocab) |v| ldata[v] = last_id * 10.0 + @as(f32, @floatFromInt(v));
+                const a = mlx.mlx_array_new_data(&ldata, &[_]c_int{ 1, @intCast(vocab) }, 2, .float32);
+                out.logits = .{ .ctx = a.ctx };
+            }
+            if (f_tp.want_hidden) {
+                const hdata = t.allocator.alloc(f32, n_rows * hidden_dim) catch return abi.Verdict.refuse(.failed, "oom");
+                defer t.allocator.free(hdata);
+                for (0..n_rows) |r| {
+                    const row_id: f32 = @floatFromInt(base_pos + r);
+                    hdata[r * hidden_dim + 0] = row_id;
+                    hdata[r * hidden_dim + 1] = -row_id;
+                }
+                const a = mlx.mlx_array_new_data(hdata.ptr, &[_]c_int{ 1, @intCast(n_rows), @intCast(hidden_dim) }, 3, .float32);
+                out.hidden = .{ .ctx = a.ctx };
+            }
+            if (f_tp.capture_layers.len > 0) {
+                const cdata = t.allocator.alloc(f32, n_rows * hidden_dim) catch return abi.Verdict.refuse(.failed, "oom");
+                defer t.allocator.free(cdata);
+                for (0..n_rows) |r| {
+                    const row_id: f32 = @floatFromInt(base_pos + r);
+                    cdata[r * hidden_dim + 0] = row_id + 0.5;
+                    cdata[r * hidden_dim + 1] = row_id + 1.5;
+                }
+                const a = mlx.mlx_array_new_data(cdata.ptr, &[_]c_int{ 1, @intCast(n_rows), @intCast(hidden_dim) }, 3, .float32);
+                out.captured.?[0] = .{ .ctx = a.ctx };
+            }
+            return abi.Verdict.ok;
+        }
+    };
+
+    const ch: abi.CacheHooks = .{};
+    const wh: abi.WeightHooks = .{};
+    const tbl: abi.ModelTable = .{
+        .name = .of("llama_tp_prefill"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = &Rec.forward,
+        .cache = &ch,
+        .weights = &wh,
+    };
+    const cfg: ModelConfig = .{ .vocab_size = 16, .max_position_embeddings = 65536 };
+    var peer: distributed.Peer = .{
+        .link = .{ .group = .{ .ctx = null }, .rank = 0, .size = 2 },
+        .mode = .tensor,
+        .model = "/m/Llama",
+        .split = null,
+        .planned = true,
+        .ready = true,
+    };
+
+    // Case 1: Llama ordinary prefill (`logits = .all_rows`, `want_hidden = true`, 1 captured layer).
+    Rec.reset();
+    var calls: usize = 0;
+    const sids = [_]u32{5};
+    const pos0 = [_]u32{0};
+    const cap_ids = [_]u32{0};
+    var captured = [_]abi.Array{.{}};
+    const f_all: abi.Forward = .{
+        .mode = .prefill,
+        .logits = .all_rows,
+        .want_hidden = true,
+        .rows = @intCast(total_rows),
+        .tokens = .{},
+        .slots = .of(&sids),
+        .positions = .of(&pos0),
+        .capture_layers = .of(&cap_ids),
+    };
+    var out_all: abi.ForwardOut = .{ .captured = &captured };
+    defer freeOut(&out_all, &captured);
+    try forwardDistTensorWith(Rec.send, t.allocator, &cfg, &tbl, &calls, &f_all, tok_arr, 0, &peer, &out_all, &captured, s);
+    try t.expectEqual(@as(usize, 2), Rec.count);
+    try t.expectEqual(@as(usize, 0), Rec.pos[0]);
+    try t.expectEqual(@as(usize, distributed.MAX_TP_ROWS), Rec.rows[0]);
+    try t.expectEqual(@as(usize, distributed.MAX_TP_ROWS), Rec.pos[1]);
+    try t.expectEqual(@as(usize, 1), Rec.rows[1]);
+
+    const lsh = mlx.getShape(.{ .ctx = out_all.logits.ctx });
+    try t.expectEqual(@as(usize, 2), lsh.len);
+    try t.expectEqual(@as(c_int, @intCast(total_rows)), lsh[0]);
+    try t.expectEqual(@as(c_int, @intCast(vocab)), lsh[1]);
+    const lptr = mlx.mlx_array_data_float32(.{ .ctx = out_all.logits.ctx }).?;
+    try t.expectEqual(@as(f32, 0.0), lptr[0]);
+    try t.expectEqual(@as(f32, @as(f32, @floatFromInt(distributed.MAX_TP_ROWS - 1)) * 10.0 + 3.0), lptr[(distributed.MAX_TP_ROWS - 1) * vocab + 3]);
+    try t.expectEqual(@as(f32, @as(f32, @floatFromInt(distributed.MAX_TP_ROWS)) * 10.0 + 2.0), lptr[distributed.MAX_TP_ROWS * vocab + 2]);
+
+    const hsh = mlx.getShape(.{ .ctx = out_all.hidden.ctx });
+    try t.expectEqual(@as(c_int, @intCast(total_rows)), hsh[1]);
+    const hptr = mlx.mlx_array_data_float32(.{ .ctx = out_all.hidden.ctx }).?;
+    try t.expectEqual(@as(f32, @floatFromInt(distributed.MAX_TP_ROWS)), hptr[distributed.MAX_TP_ROWS * hidden_dim]);
+
+    const csh = mlx.getShape(.{ .ctx = captured[0].ctx });
+    try t.expectEqual(@as(c_int, @intCast(total_rows)), csh[1]);
+    const cptr = mlx.mlx_array_data_float32(.{ .ctx = captured[0].ctx }).?;
+    try t.expectEqual(@as(f32, @as(f32, @floatFromInt(distributed.MAX_TP_ROWS)) + 0.5), cptr[distributed.MAX_TP_ROWS * hidden_dim]);
+
+    // Case 2: `.last_row` prefill skips intermediate LM head and computes logits only on the final sub-chunk.
+    Rec.reset();
+    calls = 0;
+    const f_last: abi.Forward = .{
+        .mode = .prefill,
+        .logits = .last_row,
+        .want_hidden = false,
+        .rows = @intCast(total_rows),
+        .tokens = .{},
+        .slots = .of(&sids),
+        .positions = .of(&pos0),
+    };
+    var out_last: abi.ForwardOut = .{};
+    defer freeOut(&out_last, &.{});
+    try forwardDistTensorWith(Rec.send, t.allocator, &cfg, &tbl, &calls, &f_last, tok_arr, 0, &peer, &out_last, &.{}, s);
+    try t.expectEqual(@as(usize, 2), Rec.count);
+    try t.expectEqual(abi.Logits.none, Rec.logit_modes[0]);
+    try t.expectEqual(abi.Logits.last_row, Rec.logit_modes[1]);
+    const last_ptr = mlx.mlx_array_data_float32(.{ .ctx = out_last.logits.ctx }).?;
+    try t.expectEqual(@as(f32, @as(f32, @floatFromInt(distributed.MAX_TP_ROWS)) * 10.0 + 1.0), last_ptr[1]);
+
+    // Case 3: `.none` logits + `want_hidden = true` (skip_lm_head / capture_hidden_all) concatenates
+    // all 32,769 hidden rows without truncating intermediate sub-chunks.
+    Rec.reset();
+    calls = 0;
+    const f_hid: abi.Forward = .{
+        .mode = .prefill,
+        .logits = .none,
+        .want_hidden = true,
+        .rows = @intCast(total_rows),
+        .tokens = .{},
+        .slots = .of(&sids),
+        .positions = .of(&pos0),
+    };
+    var out_hid: abi.ForwardOut = .{};
+    defer freeOut(&out_hid, &.{});
+    try forwardDistTensorWith(Rec.send, t.allocator, &cfg, &tbl, &calls, &f_hid, tok_arr, 0, &peer, &out_hid, &.{}, s);
+    try t.expectEqual(@as(usize, 2), Rec.count);
+    try t.expect(out_hid.logits.ctx == null);
+    const nhsh = mlx.getShape(.{ .ctx = out_hid.hidden.ctx });
+    try t.expectEqual(@as(c_int, @intCast(total_rows)), nhsh[1]);
+    const nhptr = mlx.mlx_array_data_float32(.{ .ctx = out_hid.hidden.ctx }).?;
+    try t.expectEqual(@as(f32, 0.0), nhptr[0]);
+    try t.expectEqual(@as(f32, @floatFromInt(distributed.MAX_TP_ROWS - 1)), nhptr[(distributed.MAX_TP_ROWS - 1) * hidden_dim]);
+    try t.expectEqual(@as(f32, @floatFromInt(distributed.MAX_TP_ROWS)), nhptr[distributed.MAX_TP_ROWS * hidden_dim]);
+
+    // Case 4: non-prefill (`.verify`) past MAX_TP_ROWS still refuses before any wire broadcast.
+    Rec.reset();
+    calls = 0;
+    var f_ver = f_last;
+    f_ver.mode = .verify;
+    var out_ver: abi.ForwardOut = .{};
+    try t.expectError(error.DistBadMessage, forwardDistTensorWith(Rec.send, t.allocator, &cfg, &tbl, &calls, &f_ver, tok_arr, 0, &peer, &out_ver, &.{}, s));
+    try t.expectEqual(@as(usize, 0), Rec.count);
+
+    // Case 5: batched decode/verify rejects M-RoPE position deltas (positions[i] != rope_offsets[i]) before broadcast.
+    const b_sids = [_]u32{ 1, 2 };
+    const b_pos = [_]u32{ 5, 11 };
+    const b_offs = [_]u32{ 5, 10 };
+    const b_toks = [_]u32{ 3, 4 };
+    const f_bat: abi.Forward = .{
+        .mode = .batched_rows,
+        .rows = 1,
+        .tokens = .of(&b_toks),
+        .slots = .of(&b_sids),
+        .positions = .of(&b_pos),
+    };
+    var out_bat: abi.ForwardOut = .{};
+    try t.expectError(
+        error.DistUnsupportedFeature,
+        forwardDistTensorBatched(&cfg, &tbl, &calls, &f_bat, &b_offs, &b_toks, false, &peer, &out_bat),
+    );
 }
