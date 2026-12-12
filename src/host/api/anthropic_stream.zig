@@ -225,13 +225,10 @@ pub fn handleAnthropicStreaming(
     // with the parse result, so the retract check needs its own bytes).
     var tool_header_early_name: ?[]u8 = null;
     defer if (tool_header_early_name) |n| allocator.free(n);
-    // Set when the end-of-stream parse confirms calls but the first one's
-    // name differs from the early header — same retraction contract.
-    var early_name_mismatch = false;
-    // Quadratic bound (PRBot item 3): a prose lead-in must not reparse the
-    // whole buffer per delimiter token. The parse runs only once the buffer
-    // contains a byte that can begin any dialect's opener (`<` or `{`) and
-    // at most every 256 new bytes after the last attempt.
+    // Reparse bound: a prose lead-in must not reparse the whole buffer per
+    // delimiter token. The parse runs only once the buffer contains a byte
+    // that can begin any dialect's opener (`<` or `{`) and at most every
+    // 256 new bytes after the last attempt.
     var tool_scan_has_opener = false;
     var tool_parse_next_len: usize = 0;
 
@@ -428,7 +425,7 @@ pub fn handleAnthropicStreaming(
                 // long prose lead-in) the parse never runs, and once it runs
                 // it reruns at most every 256 new bytes, not per delimiter.
                 if (!tool_scan_has_opener and toolHeaderOpenerCandidate(token_text)) tool_scan_has_opener = true;
-                if (tool_scan_has_opener and text_buf.items.len >= tool_parse_next_len) {
+                if (toolHeaderParseDue(tool_scan_has_opener, text_buf.items.len, tool_parse_next_len)) {
                     tool_parse_next_len = text_buf.items.len + 256;
                     if (try parseToolCallsForRequest(allocator, toolParseText(text_buf.items, opens_think and !think_closed), tools_json, allow_parallel_tools)) |calls| {
                         defer {
@@ -756,13 +753,6 @@ pub fn handleAnthropicStreaming(
         const gen_text: []const u8 = norm_owned orelse text_buf.items;
         const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details)) try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools) else null;
         if (found_calls) |tool_calls| {
-            if (tool_header_sent) {
-                if (tool_calls.len == 0 or tool_header_early_name == null or
-                    !std.mem.eql(u8, tool_calls[0].name, tool_header_early_name.?))
-                {
-                    early_name_mismatch = true;
-                }
-            }
             defer {
                 for (tool_calls) |tc| {
                     allocator.free(tc.name);
@@ -782,6 +772,15 @@ pub fn handleAnthropicStreaming(
                 text_block_open = false;
             }
 
+            // Early-header reconciliation. A header the final parse did not
+            // confirm retracts with an SSE error — clients abort on error
+            // instead of executing a call the model never made, and a
+            // retracted stream cannot pour call B's arguments under call A's
+            // name. A confirmed header's opened block takes call 0's
+            // arguments and closes here, so the thinking emit below never
+            // opens a block at the still-open tool_use index.
+            if (!try reconcileEarlyToolHeader(allocator, stream, &block_index, tool_header_sent, tool_header_early_name, tool_calls)) return;
+
             // Emit thinking from buffered text if present — delivery does not
             // key on the request's thinking flag. Once the in-loop split
             // already emitted it, the remaining buffer has no template-opened
@@ -796,27 +795,8 @@ pub fn handleAnthropicStreaming(
                 try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
             }
 
-            // Early-header reconciliation (PRBot items 1-2). A header the
-            // final parse did not confirm is retracted with an SSE error
-            // event: clients abort on error instead of executing a call the
-            // model never made, and a retracted stream cannot pour call B's
-            // arguments under call A's name. `finish_reason` never becomes
-            // tool_use on a retracted stream.
-            if (tool_header_sent and (tool_calls.len == 0 or early_name_mismatch)) {
-                try sendAnthropicEvent(stream, "error", "{\"type\":\"error\",\"error\":{\"type\":\"runtime_error\",\"message\":\"early tool_use header retracted: the model's final tool parse did not confirm it\"}}");
-                early_name_mismatch = false;
-                return;
-            }
             for (tool_calls, 0..) |tc, ci| {
-                if (tool_header_sent and ci == 0) {
-                    // The header shipped mid-generation and the final parse
-                    // confirmed the same name; the opened block takes its
-                    // arguments whole here, repaired like any call.
-                    try sendInputJsonDelta(allocator, stream, block_index, tc.arguments);
-                    try sendBlockStop(stream, block_index);
-                    block_index += 1;
-                    continue;
-                }
+                if (tool_header_sent and ci == 0) continue;
                 const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
                 defer allocator.free(tc_id);
                 try sendToolUseStart(allocator, stream, block_index, tc_id, tc.name);
@@ -829,8 +809,7 @@ pub fn handleAnthropicStreaming(
             if (tool_header_sent) {
                 // No final parse result at all — the early header is
                 // unconfirmed, same retraction contract.
-                try sendAnthropicEvent(stream, "error", "{\"type\":\"error\",\"error\":{\"type\":\"runtime_error\",\"message\":\"early tool_use header retracted: the model's final tool parse did not confirm it\"}}");
-                early_name_mismatch = false;
+                try sendAnthropicEvent(stream, "error", tool_header_retract_json);
                 return;
             }
             // No tool calls — flush buffered tokens, splitting thinking from
@@ -1048,6 +1027,40 @@ fn endAnthropicThinking(allocator: std.mem.Allocator, stream: *Conn, index: *u32
     index.* += 1;
 }
 
+/// The SSE error payload retracting an early tool_use header the end-of-
+/// stream parse could not confirm. Clients abort on error instead of
+/// executing a call the model never made; the caller returns before any
+/// finish_reason, so a retracted stream never says tool_use.
+const tool_header_retract_json =
+    "{\"type\":\"error\",\"error\":{\"type\":\"runtime_error\",\"message\":\"early tool_use header retracted: the model's final tool parse did not confirm it\"}}";
+
+/// Reconcile an early tool_use header against the final parse. A confirmed
+/// header — the parse's first call carries the shipped name — pours that
+/// call's arguments into the still-open block and closes it, freeing the
+/// index before thinking or later calls emit there. Anything else (no
+/// calls, a renamed first call, a lost early name) retracts the stream with
+/// an SSE error and returns false; the caller returns without a stop reason.
+fn reconcileEarlyToolHeader(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    block_index: *u32,
+    tool_header_sent: bool,
+    early_name: ?[]const u8,
+    tool_calls: []const chat_mod.ParsedToolCall,
+) !bool {
+    if (!tool_header_sent) return true;
+    const confirmed = tool_calls.len > 0 and early_name != null and
+        std.mem.eql(u8, tool_calls[0].name, early_name.?);
+    if (!confirmed) {
+        try sendAnthropicEvent(stream, "error", tool_header_retract_json);
+        return false;
+    }
+    try sendInputJsonDelta(allocator, stream, block_index.*, tool_calls[0].arguments);
+    try sendBlockStop(stream, block_index.*);
+    block_index.* += 1;
+    return true;
+}
+
 // ─── /v1/responses (OpenAI Responses API) ────────────────────────────────
 
 // ── tests ──
@@ -1250,11 +1263,11 @@ fn nameDelimiterToken(token: []const u8) bool {
     return std.mem.indexOfAny(u8, token, "\"'>}=,: \t\n\r") != null;
 }
 
-/// Quadratic bound for the early tool header (PRBot item 3). The partial
-/// parse runs only once the buffered text contains a byte that can begin
-/// any dialect's opener (`<` for XML-shaped dialects, `{` for bare-JSON
-/// and raw-JSON inference) and only every `next_len - buf_len` bytes after
-/// the last attempt — a prose lead-in pays zero parses.
+/// Reparse bound for the early tool header. The partial parse runs only
+/// once the buffered text contains a byte that can begin any dialect's
+/// opener (`<` for XML-shaped dialects, `{` for bare-JSON and raw-JSON
+/// inference) and only every `next_len - buf_len` bytes after the last
+/// attempt — a prose lead-in pays zero parses.
 fn toolHeaderParseDue(has_opener: bool, buf_len: usize, next_parse_len: usize) bool {
     return has_opener and buf_len >= next_parse_len;
 }
@@ -1303,4 +1316,101 @@ test "nameDelimiterToken: only delimiter-bearing tokens can complete a name" {
     try std.testing.expect(nameDelimiterToken("Write>"));
     try std.testing.expect(!nameDelimiterToken("rite"));
     try std.testing.expect(nameDelimiterToken("\""));
+}
+
+const ReconcileResult = struct { raw: []u8, ok: bool, index: u32 };
+
+/// Drive the mid-stream tool_use emit plus the end-of-stream reconcile over a
+/// socketpair and return the wire bytes, the helper verdict, and the index it
+/// left — the same calls handleAnthropicStreaming makes.
+fn captureReconcile(
+    a: std.mem.Allocator,
+    sent_name: []const u8,
+    early_name: ?[]const u8,
+    tool_calls: []const chat_mod.ParsedToolCall,
+) !ReconcileResult {
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+    var index: u32 = 0;
+    try sendToolUseStart(a, &conn, index, "toolu_1", sent_name);
+    const ok = try reconcileEarlyToolHeader(a, &conn, &index, true, early_name, tool_calls);
+    _ = std.c.close(sv[0]);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.recv(sv[1], &buf, buf.len, 0);
+        if (n <= 0) break;
+        try out.appendSlice(a, buf[0..@intCast(n)]);
+    }
+    _ = std.c.close(sv[1]);
+    return .{ .raw = try out.toOwnedSlice(a), .ok = ok, .index = index };
+}
+
+/// Assert the `type` of every SSE data payload on the wire, in order.
+fn expectSseTypes(a: std.mem.Allocator, raw: []const u8, expected: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var types: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: ")) continue;
+        const ev = try std.json.parseFromSliceLeaky(std.json.Value, aa, line["data: ".len..], .{});
+        try types.append(aa, ev.object.get("type").?.string);
+    }
+    try testing.expectEqual(expected.len, types.items.len);
+    for (expected, types.items) |e, t| try testing.expectEqualStrings(e, t);
+}
+
+test "early tool header: a confirmed call pours its arguments into the opened block" {
+    const a = testing.allocator;
+    const calls = [_]chat_mod.ParsedToolCall{.{ .name = "Write", .arguments = "{\"file_path\":\"/tmp/a\"}" }};
+    const r = try captureReconcile(a, "Write", "Write", &calls);
+    defer a.free(r.raw);
+    try testing.expect(r.ok);
+    try testing.expectEqual(@as(u32, 1), r.index);
+    try expectSseTypes(a, r.raw, &.{ "content_block_start", "content_block_delta", "content_block_stop" });
+    try testing.expect(std.mem.containsAtLeast(u8, r.raw, 1, "\"type\":\"input_json_delta\""));
+    try testing.expect(std.mem.containsAtLeast(u8, r.raw, 1, "file_path"));
+}
+
+test "early tool header: an unconfirmed header retracts with SSE error and no stop reason" {
+    const a = testing.allocator;
+    const no_calls = [_]chat_mod.ParsedToolCall{};
+    const renamed = [_]chat_mod.ParsedToolCall{.{ .name = "Read", .arguments = "{}" }};
+    // No call in the final parse, and a first call renamed since the header —
+    // both end the stream with the same error event and no finish_reason.
+    for ([_][]const chat_mod.ParsedToolCall{ &no_calls, &renamed }) |calls| {
+        const r = try captureReconcile(a, "Write", "Write", calls);
+        defer a.free(r.raw);
+        try testing.expect(!r.ok);
+        try testing.expectEqual(@as(u32, 0), r.index);
+        try expectSseTypes(a, r.raw, &.{ "content_block_start", "error" });
+        try testing.expect(std.mem.containsAtLeast(u8, r.raw, 1, "early tool_use header retracted"));
+        try testing.expect(!std.mem.containsAtLeast(u8, r.raw, 1, "\"type\":\"input_json_delta\""));
+        try testing.expect(!std.mem.containsAtLeast(u8, r.raw, 1, "stop_reason"));
+    }
+}
+
+test "early tool header: lever off is a no-op at the reconcile" {
+    const a = testing.allocator;
+    const calls = [_]chat_mod.ParsedToolCall{
+        .{ .name = "Write", .arguments = "{}" },
+        .{ .name = "Read", .arguments = "{}" },
+    };
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+    var index: u32 = 0;
+    // tool_header_sent=false: nothing emits at the reconcile — the caller's
+    // per-call loop produces every block itself.
+    try testing.expect(try reconcileEarlyToolHeader(a, &conn, &index, false, null, &calls));
+    try testing.expectEqual(@as(u32, 0), index);
+    _ = std.c.close(sv[0]);
+    var buf: [256]u8 = undefined;
+    try testing.expect(std.c.recv(sv[1], &buf, buf.len, std.c.MSG.DONTWAIT) <= 0);
 }
