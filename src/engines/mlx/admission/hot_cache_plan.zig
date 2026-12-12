@@ -336,8 +336,9 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
         // `statePerTokenBilled` is 0 off qwen4_exp and a plugin that bills its own state.
         const ctx_kv: u64 = (kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config)) *|
             getEffectiveContextLength(config) +| slotFixedKvBytes(config, kv_bits, chunk);
-        const ask = ungatedHotCacheAsk(config, requested, http_server.launch().prefix_cache_mem_explicit, kv_bits, getEffectiveContextLength(config), chunk);
-        const idle_ceiling = idleCacheGpuMemoryCeiling(config, active_mem);
+        const explicit = http_server.launch().prefix_cache_mem_explicit;
+        const ask = ungatedHotCacheAsk(config, requested, explicit, kv_bits, getEffectiveContextLength(config), chunk);
+        const idle_ceiling = if (explicit) staticGpuMemoryCeiling() else idleCacheGpuMemoryCeiling(config, active_mem);
         const transient = prefillTransientReserve(config, kv_bits, chunk);
         // An auto context was sized beside a cache share (`computeMemoryContext`): the cache keeps that share of what
         // nobody holds, though the context's KV, not yet allocated, takes every byte past it.
@@ -698,6 +699,53 @@ test "an auto context leaves its hot cache the share it was sized beside" {
 
     http_server.serverState().server_config.max_context_size = 65536;
     try t.expect(prefixCacheMemForLoad(&cfg, PREFIX_CACHE_MEM_DEFAULT, .{ .quiet = true }, &idle) < GB);
+}
+
+test "explicit --prefix-cache-mem on ungated arch clamps against static ceiling, not transient idle RAM" {
+    // Bar: an explicit --prefix-cache-mem keeps its budget across low live idle readings (matching longCtxGated),
+    // while still clamping safely below staticGpuMemoryCeiling - (active + ctx_kv + transient).
+    const t = std.testing;
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    const GB: u64 = 1 << 30;
+    var cfg = model_mod.ModelConfig{};
+    cfg.model_type = "llama"; // arch-scan-exempt: test fixture, not a gate
+    cfg.num_hidden_layers = 28;
+    cfg.num_attention_heads = 24;
+    cfg.num_key_value_heads = 8;
+    cfg.head_dim = 128;
+    cfg.hidden_size = 3072;
+    cfg.intermediate_size = 8192;
+    cfg.max_position_embeddings = 131072;
+    try t.expect(!cfg.longCtxGated());
+
+    const saved = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved;
+    const orig_ctx = http_server.serverState().server_config.max_context_size;
+    defer http_server.serverState().server_config.max_context_size = orig_ctx;
+    const orig_explicit = http_server.launch().prefix_cache_mem_explicit;
+    defer http_server.launch().prefix_cache_mem_explicit = orig_explicit;
+    defer clearResolvedPrefixCacheMem();
+
+    memory_ceiling.overrides().static_ceiling = 25 * GB;
+    memory_ceiling.overrides().device_working_set = 25 * GB;
+    memory_ceiling.overrides().wired_limit_mb = 0;
+    memory_ceiling.overrides().machine_free = .{ .idle = 2 * GB, .request = 10 * GB };
+    memory_ceiling.overrides().mlx = .{ .active = 11 * GB, .pool = 0 };
+    http_server.serverState().server_config.max_context_size = 65536;
+
+    var idle: u64 = 0;
+    // Implicit ask still follows idleCacheGpuMemoryCeiling (clamped when idle RAM is low).
+    http_server.launch().prefix_cache_mem_explicit = false;
+    try t.expect(prefixCacheMemForLoad(&cfg, 2 * GB, .{ .quiet = true }, &idle) < GB);
+
+    // Explicit --prefix-cache-mem 2GB survives low live idle RAM under a 25 GB static ceiling.
+    http_server.launch().prefix_cache_mem_explicit = true;
+    try t.expectEqual(2 * GB, prefixCacheMemForLoad(&cfg, 2 * GB, .{ .quiet = true }, &idle));
+
+    // Oversized explicit ask is still clamped safely below the static ceiling.
+    const oversized = prefixCacheMemForLoad(&cfg, 40 * GB, .{ .quiet = true }, &idle);
+    try t.expect(oversized < 14 * GB);
+    try t.expect(oversized > 2 * GB);
 }
 
 /// A streamed plugin's bill whose prompt the engine prices (a built-in GLM's) or its plugin does (`Bill.prefill_bytes`).
