@@ -10825,6 +10825,72 @@ test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives
     try testing.expect(worst / peak < 1e-5);
 }
 
+test "dsv41 router mem16: the wide router's memory-fed launch gives the fragment launch's logits and routes, word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const ops = @import("../../mlx/ops.zig");
+    const gpa = testing.allocator;
+    const s = mlx.gpuStream();
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    m.cfg = .{};
+    m.route_kernel = try buildKernel("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
+    var key = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_key(&key, 71));
+    _ = try sc.keep(key);
+    var wr = mlx.mlx_array_new();
+    var ly: Layer = undefined;
+    ly.gate_w = try sc.res(mlx.mlx_random_normal(&wr, &[_]c_int{ 384, 5120 }, 2, .float16, 0, 0.02, key, s), &wr);
+    ly.gate_bias = try sc.astype(try bfRandom(&sc, 70, &.{ 1, 384 }, 0, 0.1), .float32);
+    ly.gate_bias_vl = null;
+    ly.top_k = 6;
+    for ([_]c_int{ 1707, 2048, 8192, 16383 }, 0..) |rows, k| {
+        const x = try bfRandom(&sc, 72 + k, &.{ rows, 5120 }, 0, 1);
+        const want = try sc.keep((try ggemm.routerArm(s, x, ly.gate_w, true, .frag)).?);
+        const got = try gateLogits(&sc, &m, &ly, x);
+        try ops.expectBitEqual(got, want);
+        const rw = try routeFrom(&sc, &m, &ly, want, none);
+        const rg = try routeFrom(&sc, &m, &ly, got, none);
+        try ops.expectBitEqual(rg.idx, rw.idx);
+        try ops.expectBitEqual(rg.wts, rw.wts);
+        // The memory-fed calls' destination halves swapped must move the words: the launch took those calls.
+        const planted = try hostF32(try sc.keep((try ggemm.routerArm(s, x, ly.gate_w, true, .planted)).?));
+        defer gpa.free(planted);
+        const frag = try hostF32(want);
+        defer gpa.free(frag);
+        try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(planted), std.mem.sliceAsBytes(frag)));
+    }
+    // Below 1,707 rows MLX runs its split K and the router keeps the chain.
+    try testing.expect(try ggemm.router(s, try bfRandom(&sc, 80, &.{ 1706, 5120 }, 0, 1), ly.gate_w, true) == null);
+    // Other float types load fragments in both launches.
+    const xs = try bfRandom(&sc, 81, &.{ 2048, 5120 }, 0, 1);
+    for ([_][2]mlx.mlx_dtype{ .{ .float32, .float16 }, .{ .bfloat16, .bfloat16 }, .{ .float16, .float16 }, .{ .bfloat16, .float32 } }) |dts| {
+        const xt = try sc.astype(xs, dts[0]);
+        const wt = try sc.astype(ly.gate_w, dts[1]);
+        const want = try sc.keep((try ggemm.routerArm(s, xt, wt, true, .frag)).?);
+        try ops.expectBitEqual(try sc.keep((try ggemm.router(s, xt, wt, true)).?), want);
+    }
+    if (!dkern.ubenchOn()) return;
+    const xb = try bfRandom(&sc, 79, &.{ 8192, 5120 }, 0, 1);
+    for ([_]ggemm.Arm{ .frag, .shipped, .frag, .shipped }) |arm| {
+        var ms: [5]f64 = undefined;
+        for (0..6) |rep| {
+            var bsc = Scope.init(gpa, s);
+            defer bsc.deinit();
+            var outs: [8]A = undefined;
+            for (&outs) |*o| o.* = try bsc.keep((try ggemm.routerArm(s, xb, ly.gate_w, true, arm)).?);
+            _ = mlx.mlx_synchronize(s);
+            const t0 = monoUs();
+            try evalAll(&outs);
+            _ = mlx.mlx_synchronize(s);
+            if (rep > 0) ms[rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3 / 8;
+        }
+        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
+        std.debug.print("[router-bench] {s}: {d:.3} ms ({d:.3}-{d:.3}) a launch at 8192 rows x 384 x 5120\n", .{ @tagName(arm), ms[2], ms[0], ms[4] });
+    }
+}
+
 test "dsv41 kv row: a head-width row launches and is normed by its own rms on this GPU" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
