@@ -509,7 +509,7 @@ fn getGdnKernelBlocked(tb: u32) !mlx.mlx_fast_metal_kernel {
 /// Which recurrence kernel a GDN call runs: the per-token stock kernel, the blocked-seq
 /// prefill kernel, or oMLX's software-pipelined one, which takes every call the blocked
 /// kernel would.
-pub const GdnRoute = enum { stock, blocked, pipelined };
+pub const GdnRoute = enum { stock, blocked, pipelined, pipelined_wide };
 
 var gdn_pipelined_cached: ?mlx.mlx_fast_metal_kernel = null;
 pub var gdn_pipelined_override: ?bool = null; // test seam
@@ -555,7 +555,7 @@ pub fn gdnRouteKernel(route: GdnRoute, tb: u32, vector_gate: bool) !mlx.mlx_fast
     return switch (route) {
         .stock => getGdnKernel(vector_gate),
         .blocked => getGdnKernelBlocked(tb),
-        .pipelined => getGdnKernelPipelined(),
+        .pipelined, .pipelined_wide => getGdnKernelPipelined(),
     };
 }
 
@@ -571,10 +571,12 @@ pub fn gdnSetGrid(config: mlx.mlx_fast_metal_kernel_config, route: GdnRoute, dv:
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 256 * @divExact(dv, 32), hv, batch));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1));
         },
-        // 128 threads own 16 value rows, 8 lanes each; Dv is a multiple of 32 on this route.
-        .pipelined => {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 128 * @divExact(dv, 16), hv, batch));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 128, 1, 1));
+        // Share K and Q across more value rows without changing the eight-lane reduction.
+        .pipelined, .pipelined_wide => {
+            const db: c_int = if (route == .pipelined_wide) 32 else 16;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DB", db));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 8 * dv, hv, batch));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 8 * db, 1, 1));
         },
     }
 }
@@ -1367,6 +1369,17 @@ fn gdnBlockedParityCase(case: GdnCase, s: mlx.mlx_stream) !void {
         defer al.free(got_y);
         const got_st = try evalToF32(al, got.state, sn, s);
         defer al.free(got_st);
+        if (route == .pipelined) {
+            const wide = try gdnRunYState(.pipelined_wide, case.tb, q, kk, v, g, beta, st, B, T, Hk, Hv, Dk, Dv, s);
+            defer _ = mlx.mlx_array_free(wide.y);
+            defer _ = mlx.mlx_array_free(wide.state);
+            const y = try evalToF32(al, wide.y, vn, s);
+            defer al.free(y);
+            const state = try evalToF32(al, wide.state, sn, s);
+            defer al.free(state);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got_y), std.mem.sliceAsBytes(y));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got_st), std.mem.sliceAsBytes(state));
+        }
         const y_err = maxAbsDiff(got_y, ref.y);
         const st_err = maxAbsDiff(got_st, ref.state);
         if (y_err > 1.5 * stock_y_err + 0.02 or st_err > 1.5 * stock_st_err + 0.02) {

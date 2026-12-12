@@ -36,6 +36,10 @@ pub fn prefillEvalCadenceApplies(seq_len: c_int) bool {
 /// not in the residual's graph, so `mlx_array_eval(h)` alone would leave it lazy
 /// and still holding its chunk parent. Re-appending an evaluated array is free.
 pub fn evalCadencePoint(h: mlx.mlx_array, ssm_entries: ?[]SSMCacheEntry) !void {
+    return submitCadencePoint(h, ssm_entries, false);
+}
+
+pub fn submitCadencePoint(h: mlx.mlx_array, ssm_entries: ?[]SSMCacheEntry, enqueue: bool) !void {
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
     _ = mlx.mlx_vector_array_append_value(vec, h);
@@ -53,7 +57,7 @@ pub fn evalCadencePoint(h: mlx.mlx_array, ssm_entries: ?[]SSMCacheEntry) !void {
         return;
     }
     checkpoint.cadence_conv_eval_count += extra;
-    try mlx.check(mlx.mlx_eval(vec));
+    try mlx.check(if (enqueue) mlx.mlx_async_eval(vec) else mlx.mlx_eval(vec));
 }
 
 /// Decode-side intra-step async-eval ladder.

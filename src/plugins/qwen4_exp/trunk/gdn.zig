@@ -50,6 +50,10 @@ const gdnRouteKernel = kernels.gdnRouteKernel;
 const gdnSetGrid = kernels.gdnSetGrid;
 const getGdnKernelSeq = kernels.getGdnKernelSeq;
 
+fn widePipeline(gpu: @import("../../../mlx/device.zig").Device, batch: c_int, hk: c_int, hv: c_int, dv: c_int) bool {
+    return gpu.nax and gpu.dies == 2 and batch == 1 and hk == 16 and hv == 32 and dv == 128;
+}
+
 pub fn gatedDeltaNet(
     self: *Trunk,
     x: mlx.mlx_array,
@@ -694,7 +698,14 @@ pub fn gatedDeltaNetProjected(
             gdnBlockTFor(GDN_BLOCK_T, dk, gdn_in_itemsize)
         else
             null;
-        const route: GdnRoute = if (blocked_tb == null) .stock else if (gdnPipelinedEnabled(cfg.model_type)) .pipelined else .blocked;
+        const route: GdnRoute = if (blocked_tb == null)
+            .stock
+        else if (!gdnPipelinedEnabled(cfg.model_type))
+            .blocked
+        else if (widePipeline(@import("../../../mlx/device.zig").device(), batch, num_k_heads, num_v_heads, dv))
+            .pipelined_wide
+        else
+            .pipelined;
         try gdnSetGrid(config, route, dv, num_v_heads, batch);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "InT", gdn_in_dtype));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "StT", gdn_state_dtype));
@@ -1019,4 +1030,14 @@ test "qwen4 GDN decode fold reads a joined solo projection without changing the 
     try std.testing.expect(!foldWidth(2, true));
     try std.testing.expect(!foldWidth(3, true));
     try std.testing.expect(foldWidth(4, false));
+}
+
+test "qwen4 GDN prefill doubles the value tile only on the measured dual-die geometry" {
+    const gpu = @import("../../../mlx/device.zig").Device{ .nax = true, .dies = 2 };
+    try std.testing.expect(widePipeline(gpu, 1, 16, 32, 128));
+    try std.testing.expect(!widePipeline(.{ .dies = 2 }, 1, 16, 32, 128));
+    try std.testing.expect(!widePipeline(.{ .nax = true }, 1, 16, 32, 128));
+    try std.testing.expect(!widePipeline(gpu, 2, 16, 32, 128));
+    try std.testing.expect(!widePipeline(gpu, 1, 16, 48, 128));
+    try std.testing.expect(!widePipeline(gpu, 1, 16, 32, 64));
 }
