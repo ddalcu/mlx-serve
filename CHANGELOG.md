@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`"keep_resident": true` in a model's `model-settings.json` entry keeps it loaded**: once loaded, the resident caps, `--idle-evict-secs` and the free-RAM unload of idle models never pick it; an explicit unload still does.
+
 ## v26.12.6 — NemoChonk, lighter and faster
 
 > **v26.12.6 updates v26.12.5 for NemoChonk.** NemoChonk Nano now reads long prompts and large pictures without running out of memory, and answers many chats at once about five times faster. Everything else is v26.12.5, below.

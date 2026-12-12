@@ -274,6 +274,9 @@ pub const LoadedModel = struct {
 
     // ── Bookkeeping. Updated under `ModelRegistry.mutex`. ──
 
+    /// `keep_resident` in model-settings.json, read at load: no automatic eviction (caps, idle sweep, RAM
+    /// preflight) picks this model; an explicit unload still does.
+    keep_resident: bool = false,
     /// Number of in-flight callers holding a borrowed pointer. Incremented
     /// by `ensureLoaded`, decremented by `release`. Eviction is blocked
     /// while refcount > 0. Atomic so the inference thread can observe it
@@ -1094,7 +1097,7 @@ pub const ModelRegistry = struct {
         while (it.next()) |entry_ptr| {
             const entry = entry_ptr.*;
             if (entry.state != .ready) continue;
-            if (entry.refcount.load(.acquire) != 0) continue;
+            if (entry.refcount.load(.acquire) != 0 or entry.keep_resident) continue;
             if (std.mem.eql(u8, entry.id, exclude_id)) continue;
             switch (which) {
                 .any => {},
@@ -1114,7 +1117,7 @@ pub const ModelRegistry = struct {
     /// and untouched for at least `window_ms`. The sweep's pick and its commit
     /// both ask THIS, so the two can never drift apart. Caller holds `mutex`.
     pub fn idleEvictable(entry: *LoadedModel, now_ms: i64, window_ms: i64) bool {
-        if (entry.state != .ready) return false;
+        if (entry.state != .ready or entry.keep_resident) return false;
         if (entry.refcount.load(.acquire) != 0) return false;
         if (mlx_engine.api().holds_pair(entry.path)) return false;
         // `now_ms - used` and not `used < deadline`: the boot clock's epoch
@@ -1153,6 +1156,7 @@ pub const ModelRegistry = struct {
         generations().last_unload.consume(bytes_resident);
         entry.state = .ready;
         entry.error_name = null;
+        entry.keep_resident = if (entry.config) |c| c.keep_resident else false;
         self.lru_clock += 1;
         entry.last_used_ns = self.lru_clock;
         // A model loaded and never used still has an idle window: without this
@@ -1277,6 +1281,18 @@ pub const ModelRegistry = struct {
         }
     }
 
+    /// An idle model the caps' planner would have picked but `keep_resident` holds, for a refusal to name.
+    /// Caller holds `mutex`.
+    pub fn keptResidentLocked(self: *ModelRegistry) ?*LoadedModel {
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| {
+            const m = e.*;
+            if (m.state != .ready or !m.keep_resident or m.refcount.load(.acquire) != 0) continue;
+            if (!mlx_engine.api().holds_pair(m.path)) return m;
+        }
+        return null;
+    }
+
     fn unloadInFlightLocked(self: *ModelRegistry) ?*LoadedModel {
         var it = self.entries.valueIterator();
         while (it.next()) |entry_ptr| {
@@ -1315,7 +1331,7 @@ pub const ModelRegistry = struct {
         var it = self.entries.valueIterator();
         while (it.next()) |entry_ptr| {
             const e = entry_ptr.*;
-            if (e.state != .ready or e.refcount.load(.acquire) != 0 or std.mem.eql(u8, e.id, exclude_id)) continue;
+            if (e.state != .ready or e.refcount.load(.acquire) != 0 or e.keep_resident or std.mem.eql(u8, e.id, exclude_id)) continue;
             if (e.servesGguf() or n_idle == idle.len) continue;
             if (mlx_engine.api().holds_pair(e.path)) continue;
             idle[n_idle] = e;
@@ -2720,4 +2736,30 @@ test "UnloadMark: models unloaded together count as one pending release" {
     try testing.expectEqual(@as(u64, 87), m.bytes);
     m.record(1_200 + UNLOAD_SETTLE_MS + 1, 5);
     try testing.expectEqual(@as(u64, 5), m.bytes);
+}
+
+test "keep_resident: no resident cap, idle sweep or RAM preflight unloads a pinned model" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    const pinned = try makeReadyStub(reg, "pinned", 40); // oldest
+    pinned.keep_resident = true;
+    const b = try makeReadyStub(reg, "b", 40);
+    const c = try beginLoad(reg, "c", 40);
+
+    reg.mutex.lockUncancelable(io);
+    defer reg.mutex.unlock(io);
+    try testing.expectEqual(b, reg.pickLruEvictable(c.id, false).?);
+    const far = b.last_used_ms.load(.acquire) + 900_000;
+    try testing.expectEqual(b, reg.pickIdleEvictable(far, 900_000).?);
+    try testing.expect(!ModelRegistry.idleEvictable(pinned, far, 900_000));
+    var buf: [16]*LoadedModel = undefined;
+    // RAM: only b's 40 bytes are reachable, so a load needing 80 unloads nothing.
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 0, 80));
+    // Cap 1: c fits only by unloading the pinned model too, so the plan refuses and rolls back.
+    try testing.expectEqual(@as(?usize, null), reg.planEvictionsLocked(c.id, &buf, 0));
+    try testing.expectEqual(LoadState.ready, pinned.state);
+    try testing.expectEqual(LoadState.ready, b.state);
+    try testing.expectEqual(pinned, reg.keptResidentLocked().?);
+    reg.markUnloadedLocked(c);
 }

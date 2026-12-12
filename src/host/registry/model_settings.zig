@@ -49,9 +49,11 @@ pub const Override = struct {
     loopcd: ?[]const u8 = null,
     /// A model's GLP vector as a JSON `{path, alpha?}` object, armed at load. Owned.
     glp: ?[]const u8 = null,
+    /// Never picked by automatic eviction once loaded (resident caps, idle sweep, RAM preflight).
+    keep_resident: ?bool = null,
 
     pub fn isEmpty(o: Override) bool {
-        return o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
+        return o.keep_resident == null and o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
             o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
     }
 
@@ -252,6 +254,10 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
     };
     if (obj.get("ane")) |m| switch (m) {
         .bool => |b| o.ane = b,
+        else => {},
+    };
+    if (obj.get("keep_resident")) |m| switch (m) {
+        .bool => |b| o.keep_resident = b,
         else => {},
     };
     if (obj.get("stream_experts")) |se| o.stream_experts = streamed.Setting.of(se);
@@ -478,7 +484,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         };
     };
     var rows_buf: [16]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s} keep_resident={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -497,6 +503,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.chat_template_kwargs orelse "none",
         o.config_overrides orelse "none",
         o.loopcd orelse "off",
+        if (o.keep_resident orelse false) "on" else "off",
     });
     return o;
 }
