@@ -326,7 +326,7 @@ const CH = 2 * NK * DK + NV * DV;
 const VD = NV * DV;
 const PLANE = NV * DV * DK;
 
-const Kind = enum { prework, normgate, k1, k2, k1s, fold, k1p, k1tr, k1r };
+const Kind = enum { prework, normgate, k1, k1_fold, k2, k1s, fold, k1p, k1tr, k1r };
 /// Which outputs a registration reads: those in the activation dtype, the wider ones (state, an f32 gate), or all.
 const Reads = enum { act, wide, all };
 
@@ -352,7 +352,7 @@ const Cfg = struct {
         const list: []const mlx.mlx_dtype = switch (c.kind) {
             .prework => &.{ d, d, d, d, c.gt(), d },
             .normgate, .k2, .k1tr => &.{d},
-            .k1 => &.{ d, d, c.st },
+            .k1, .k1_fold => &.{ d, d, c.st },
             .k1s => &.{ d, d, c.st, c.st },
             .fold => &.{ d, d, c.st, c.st, d },
             .k1p => &.{ .float32, .float32, .float32, .float32, d },
@@ -411,6 +411,17 @@ fn decLaunch(comptime c: Cfg) metal.Launch {
             .tg_bytes = (DK + DK + DV) * 4 + 8,
             .m1 = 1024,
             .m2 = 1024,
+        },
+        .k1_fold => .{
+            .name = "msv_gdn_decode_recur_fold",
+            .inputs = &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" },
+            .outputs = &.{ "gated", "conv_out", "state_out" },
+            .source = dec.K1_FOLD_SOURCE,
+            .header = dec.HEADER,
+            .tg_bytes = (DK + DK + DV + DV) * 4 + 8,
+            .m1 = 1024,
+            .m2 = 1024,
+            .min_gen = 17,
         },
         .k2 => .{
             .name = "msv_gdn_decode_normgate_rot",
@@ -544,14 +555,14 @@ const Dec = struct {
     /// Tokens a launch runs: K1 and K2 are one token whatever the shape's rows (gates 1 and 2 ask for several).
     fn toks(self: *const Dec, shape: Shape) usize {
         return switch (self.cfg.kind) {
-            .k1, .k2 => 1,
+            .k1, .k1_fold, .k2 => 1,
             else => shape.rows,
         };
     }
 
     fn rowsOk(self: *const Dec, s: usize) bool {
         return switch (self.cfg.kind) {
-            .k1, .k2 => s >= 1,
+            .k1, .k1_fold, .k2 => s >= 1,
             .k1s, .k1p, .k1tr, .k1r => s >= 1 and s <= dec.MAX_SEQ,
             .fold => s >= 1 and s <= dec.FOLD_MAX_SEQ,
             .prework, .normgate => s >= 1 and s <= 64,
@@ -595,13 +606,19 @@ const Dec = struct {
                 g.int("DV", DV);
                 g.int("J", @divExact(c.block, 32));
             },
-            .k1, .k1s, .fold, .k1p, .k1tr => {
+            .k1, .k1_fold, .k1s, .fold, .k1p, .k1tr => {
                 const B: usize = c.batch;
                 const Bi: c_int = @intCast(B);
                 switch (c.kind) {
                     .k1 => {
                         g = .{ .grid = .{ NV * 4 * 256, @intCast(B), 1 }, .tg = .{ 256, 1, 1 } };
                         g.out(&.{ Bi, 1, NV, DV }, d);
+                        g.out(&.{ Bi, 3, CH }, d);
+                        g.out(&.{ Bi, NV, DV, DK }, c.st);
+                    },
+                    .k1_fold => {
+                        g = .{ .grid = .{ NV * 1024, @intCast(B), 1 }, .tg = .{ 1024, 1, 1 } };
+                        g.out(&.{ Bi, 1, VD }, d);
                         g.out(&.{ Bi, 3, CH }, d);
                         g.out(&.{ Bi, NV, DV, DK }, c.st);
                     },
@@ -645,6 +662,12 @@ const Dec = struct {
                     .k1 => {
                         g.int("NT", 256);
                         g.int("SPLIT", 4);
+                    },
+                    .k1_fold => {
+                        g.int("NT", 1024);
+                        g.int("SWISH", @intFromBool(c.swish));
+                        inline for (.{ .{ "QSTRIDE", CH }, .{ "ZSTRIDE", VD }, .{ "ZOFF", 0 }, .{ "ASTRIDE", NV }, .{ "AOFF", 0 }, .{ "BSTRIDE", NV }, .{ "BOFF", 0 } }) |kv|
+                            g.int(kv[0], kv[1]);
                     },
                     .k1s => {
                         g.int("NT", c.nt);
@@ -806,10 +829,10 @@ const Dec = struct {
                 args[0..5].* = .{ try rig.input(dt, &.{ 1, 1, NV, DV }, self.y_in), try rig.input(dt, &.{ 1, 1, VD }, self.z), try rig.input(dt, &.{DV}, self.nw), try rig.scalar(@floatCast(self.eps)), try rig.input(.float32, &.{VD}, self.signs) };
                 n = 5;
             },
-            .k1, .k1s, .fold => {
+            .k1, .k1_fold, .k1s, .fold => {
                 args[0..10].* = .{ qkv, try rig.input(dt, &.{ Bi, Si, NV }, self.a_in), try rig.input(dt, &.{ Bi, Si, NV }, self.b_in), cs, try rig.input(c.st, &.{ Bi, NV, DV, DK }, self.s0), cw, try rig.input(dt, &.{NV}, self.alog), try rig.input(dt, &.{NV}, self.dtb), qs, ks };
                 n = 10;
-                if (c.kind == .fold) {
+                if (c.kind == .fold or c.kind == .k1_fold) {
                     args[10..13].* = .{ try rig.input(dt, &.{ Bi, Si, VD }, self.z), try rig.input(dt, &.{DV}, self.nw), try rig.scalar(@floatCast(self.eps)) };
                     n = 13;
                 }
@@ -854,7 +877,7 @@ const Dec = struct {
             .prework => &.{ S * NK * DK, S * NK * DK, S * VD, 3 * CH, S * NV, S * NV },
             .normgate, .k1tr => &.{S * VD},
             .k2 => &.{VD},
-            .k1 => &.{ B * VD, B * 3 * CH, B * PLANE },
+            .k1, .k1_fold => &.{ B * VD, B * 3 * CH, B * PLANE },
             .k1s => &.{ S * VD, 3 * CH, PLANE, S * PLANE },
             .fold => &.{ B * S * VD, B * 3 * CH, B * PLANE, S * B * PLANE, B * (3 + S) * CH },
             .k1p => &.{ S * NK * DK, S * NK * DK, S * VD, S * NV * 2, (3 + S) * CH },
@@ -1034,19 +1057,21 @@ const Dec = struct {
                 const gated = try self.normGate(a, 0, try exactRows(a, self.y_in), acc, order);
                 o[0] = try self.rotate(a, gated, acc);
             },
-            .k1, .k1s, .fold => {
+            .k1, .k1_fold, .k1s, .fold => {
+                const one_step = c.kind == .k1 or c.kind == .k1_fold;
+                const fused_ng = c.kind == .fold or c.kind == .k1_fold;
                 o[0] = try a.alloc(Val, B * S * VD);
                 o[1] = try a.alloc(Val, B * 3 * CH);
                 o[2] = try a.alloc(Val, B * PLANE);
-                if (c.kind != .k1) o[3] = try a.alloc(Val, S * B * PLANE);
+                if (!one_step) o[3] = try a.alloc(Val, S * B * PLANE);
                 if (c.kind == .fold) o[4] = try a.alloc(Val, B * (3 + S) * CH);
                 for (0..B) |b| {
                     const pw = try self.prework(a, b, win, null, order);
                     const ys = try a.alloc(Val, S * VD);
                     const final = o[2][b * PLANE ..][0..PLANE];
-                    const seq: ?[]Val = if (c.kind == .k1) null else try a.alloc(Val, S * PLANE);
+                    const seq: ?[]Val = if (one_step) null else try a.alloc(Val, S * PLANE);
                     try self.recur(a, b, pw, acc, order, ys, seq, final);
-                    const y_dst = if (c.kind == .fold) try self.normGate(a, b, ys, acc, order) else ys;
+                    const y_dst = if (fused_ng) try self.normGate(a, b, ys, acc, order) else ys;
                     @memcpy(o[0][b * S * VD ..][0 .. S * VD], y_dst);
                     @memcpy(o[1][b * 3 * CH ..][0 .. 3 * CH], try self.copyRows(a, b, next));
                     if (seq) |x| {
@@ -1207,6 +1232,9 @@ fn registerDecode(set: *kc.Set) !void {
     try addDec(set, "gdn_decode_recur bf16, f32 state (state, B=2)", .{ .kind = .k1, .st = f32s, .reads = .wide, .batch = 2 }, &.{1});
     try addDec(set, "gdn_decode_recur f16, f32 state (y, conv)", .{ .kind = .k1, .dt = f16s, .st = f32s, .reads = .act }, &.{1});
     try addDec(set, "gdn_decode_recur f16, f32 state (state)", .{ .kind = .k1, .dt = f16s, .st = f32s, .reads = .wide }, &.{1});
+    try addDec(set, "gdn_decode_recur_fold bf16 sigmoid, f32 state (gated, conv, B=4)", .{ .kind = .k1_fold, .st = f32s, .swish = false, .reads = .act, .batch = 4 }, &.{1});
+    try addDec(set, "gdn_decode_recur_fold bf16 sigmoid, f32 state (state, B=4)", .{ .kind = .k1_fold, .st = f32s, .swish = false, .reads = .wide, .batch = 4 }, &.{1});
+    try addDec(set, "gdn_decode_recur_fold bf16 swish, bf16 state (B=4)", .{ .kind = .k1_fold, .batch = 4 }, &.{1});
     try addDec(set, "gdn_decode_normgate_rot f16, block 512", .{ .kind = .k2, .dt = f16s, .st = f32s }, &.{1});
     try addDec(set, "gdn_decode_normgate_rot f16, block 1024", .{ .kind = .k2, .dt = f16s, .st = f32s, .block = 1024 }, &.{1});
     try addDec(set, "gdn_decode_recur_seq bf16, bf16 state, 256 threads", .{ .kind = .k1s }, &.{ 2, 8, 16 });
@@ -1284,7 +1312,7 @@ fn decInputs(t: *const Dec, state: mlx.mlx_array) dec.Inputs {
     const g = t.args;
     const none = mlx.mlx_array{ .ctx = null };
     if (t.cfg.kind == .k1p) return .{ .qkv = g[0], .a = g[1], .b = g[2], .conv_state = g[3], .ssm_state = state, .conv_w = g[4], .A_log = g[5], .dt_bias = g[6], .q_scale = g[7], .k_scale = g[8], .z = none, .norm_w = none, .eps = none, .signs = none };
-    const fold = t.cfg.kind == .fold;
+    const fold = t.cfg.kind == .fold or t.cfg.kind == .k1_fold;
     return .{ .qkv = g[0], .a = g[1], .b = g[2], .conv_state = g[3], .ssm_state = g[4], .conv_w = g[5], .A_log = g[6], .dt_bias = g[7], .q_scale = g[8], .k_scale = g[9], .z = if (fold) g[10] else none, .norm_w = if (fold) g[11] else none, .eps = if (fold) g[12] else none, .signs = none };
 }
 
@@ -1321,6 +1349,14 @@ fn decDrift(t: *Dec, name: []const u8, shape: Shape) !void {
             try runAll(t, shape);
             const r = (try dec.recur(geo_dec, decInputs(t, .{ .ctx = null }), s)) orelse return error.WrapperDeclined;
             const theirs = [_]mlx.mlx_array{ r.y, r.conv_state, r.ssm_state };
+            defer freeAll(&theirs);
+            for (theirs, 0..) |x, i| try expectSame(name, i, t.rig.output(i), x, 0, s);
+        },
+        .k1_fold => {
+            if (!@import("../../../mlx/device.zig").naxAvailable()) return;
+            try runAll(t, shape);
+            const r = (try dec.recurFold(geo_dec, decInputs(t, .{ .ctx = null }), null, c.swish, s)) orelse return error.WrapperDeclined;
+            const theirs = [_]mlx.mlx_array{ r.gated, r.conv_state, r.ssm_state };
             defer freeAll(&theirs);
             for (theirs, 0..) |x, i| try expectSame(name, i, t.rig.output(i), x, 0, s);
         },
@@ -1457,4 +1493,25 @@ test "kernel contract gdn: each declared launch is the shipped wrapper's, byte f
             try recurDrift(@ptrCast(@alignCast(k.ctx)), k.spec.name, shape);
         } else try decDrift(@ptrCast(@alignCast(k.ctx)), k.spec.name, shape);
     }
+}
+
+test "kernel contract gdn decode_k1 and decode_k1_fold: pass gates 1-4" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var mine: std.ArrayList(kc.gates.Kernel) = .empty;
+    defer mine.deinit(a);
+    for (set.kernels.items) |k| {
+        if (std.mem.startsWith(u8, k.spec.name, "gdn_decode_recur ") or
+            std.mem.startsWith(u8, k.spec.name, "gdn_decode_recur_fold "))
+        {
+            try mine.append(a, k);
+        }
+    }
+    try std.testing.expect(mine.items.len >= 12);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, mine.items, 0xc0de, &t);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
 }

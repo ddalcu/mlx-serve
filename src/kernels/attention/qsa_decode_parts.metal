@@ -1,4 +1,9 @@
+#ifdef QSA_TWO_SEG
+const int pL = pk_shape[2];
+const int kL = pL + k_shape[2];
+#else
 const int kL = k_shape[2];
+#endif
 const int split = int(threadgroup_position_in_grid.x);
 const int hk = int(threadgroup_position_in_grid.y);
 const ushort lane = ushort(thread_index_in_simdgroup);
@@ -6,16 +11,25 @@ const int head = hk * GQA + int(simdgroup_index_in_threadgroup);
 
 const int le = PLACED ? place[0] : kL;
 const int de = PLACED ? place[1] : kL;
+const bool use_draft = PLACED && (de == 0);
+const int dL = use_draft ? dk_shape[2] : 0;
 const int nb = le / RATIO;
 const int sel_len = metal::min(nb, KB) * RATIO;
 const int tail_start = nb * RATIO;
-const int L = sel_len + (kL - tail_start);
+const int live_tail = le - tail_start;
+const int L = use_draft ? (sel_len + live_tail + dL) : (sel_len + (kL - tail_start));
 const int j_lo = split * CH;
 const int j_hi = metal::min(j_lo + CH, L);
 const float scale_log2e = scl[0] * 1.44269504088896340736f;
 
+#ifdef QSA_TWO_SEG
+const device T* PKp = pk + (long)hk * pk_strides[1];
+const device T* PVp = pv + (long)hk * pv_strides[1];
+#endif
 const device T* Kp = k + (long)hk * k_strides[1];
 const device T* Vp = v + (long)hk * v_strides[1];
+const device T* DKp = dk + (long)hk * dk_strides[1];
+const device T* DVp = dv + (long)hk * dv_strides[1];
 
 // The chunk's block bases, loaded up front so no key waits on a block id.
 int bp[CH / RATIO];
@@ -41,9 +55,26 @@ for (int bi = 0; bi < CH / 8; ++bi) {
     for (int i = 0; i < 8; ++i) {
       const int jj = bi * 8 + i;
       const int j = j_lo + jj;
-      const int pos = (j >= j_hi) ? 0 : ((j < sel_len) ? bp[jj / RATIO] + jj % RATIO : tail_start + (j - sel_len));
-      kr[i] = *((const device uint4*)(Kp + (long)pos * k_strides[2]) + lane);
-      vr[i] = *((const device uint4*)(Vp + (long)pos * v_strides[2]) + lane);
+      if (use_draft && j >= sel_len + live_tail && j < j_hi) {
+        const int dp = j - (sel_len + live_tail);
+        kr[i] = *((const device uint4*)(DKp + (long)dp * dk_strides[2]) + lane);
+        vr[i] = *((const device uint4*)(DVp + (long)dp * dv_strides[2]) + lane);
+      } else {
+        const int pos = (j >= j_hi) ? 0 : ((j < sel_len) ? bp[jj / RATIO] + jj % RATIO : tail_start + (j - sel_len));
+#ifdef QSA_TWO_SEG
+        if (pos < pL) {
+          kr[i] = *((const device uint4*)(PKp + (long)pos * pk_strides[2]) + lane);
+          vr[i] = *((const device uint4*)(PVp + (long)pos * pv_strides[2]) + lane);
+        } else {
+          const long tpos = (long)(pos - pL);
+          kr[i] = *((const device uint4*)(Kp + tpos * k_strides[2]) + lane);
+          vr[i] = *((const device uint4*)(Vp + tpos * v_strides[2]) + lane);
+        }
+#else
+        kr[i] = *((const device uint4*)(Kp + (long)pos * k_strides[2]) + lane);
+        vr[i] = *((const device uint4*)(Vp + (long)pos * v_strides[2]) + lane);
+#endif
+      }
     }
     float part[8];
     #pragma unroll
@@ -59,7 +90,7 @@ for (int bi = 0; bi < CH / 8; ++bi) {
     const float total = msv_reduce8(part, lane);
     const int kj = jb + int(lane >> 2);
     const int tpos = tail_start + (kj - sel_len);
-    const bool dead = PLACED && (kj >= sel_len) && (tpos >= le) && (tpos < de);
+    const bool dead = PLACED && !use_draft && (kj >= sel_len) && (tpos >= le) && (tpos < de);
     const float y = (kj < j_hi && !dead) ? total : -INFINITY;
     float bm = metal::max(y, simd_shuffle_xor(y, 4));
     bm = metal::max(bm, simd_shuffle_xor(bm, 8));

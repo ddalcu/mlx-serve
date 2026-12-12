@@ -1,6 +1,7 @@
 //! Batched-decode verdicts: which slots share a forward, padding waste, exclusivity, admission fit.
 
 const std = @import("std");
+const device = @import("../../../mlx/device.zig");
 const transformer_mod = @import("../transformer.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const model_registry_mod = @import("../../../host/registry/registry.zig");
@@ -109,10 +110,12 @@ pub fn groupPadsKv(slot: *const Slot) bool {
     return cfg.caps().batch_pads_kv;
 }
 
-/// The per-slot attention arm serves every batched trunk but qwen4's QSA reads.
+/// The per-slot attention arm serves every batched trunk; on NAX with dense KV at S=1,
+/// qwen4's QSA decode also attends per slot without KV padding.
 pub fn groupAttendsPerSlot(slot: *const Slot) bool {
     const cfg = slot.model.config orelse return true;
-    return !cfg.longCtxGated();
+    if (!cfg.longCtxGated()) return true;
+    return device.naxAvailable() and slot.cache.config.scheme != .affine and transformer_mod.qsaBatchedGatherOn(1);
 }
 
 /// The padding waste the whole group would pay; reported by the cap's log.
@@ -137,7 +140,11 @@ pub fn batchKvLenOfWith(cache: *const KVCache, cfg: ?*const model_mod.ModelConfi
     const c = cfg orelse return raw;
     if (!c.longCtxGated()) return raw;
     const gather_on = transformer_mod.qsaBatchedGatherOn(seq_len);
-    const min_kv: u32 = @intCast(transformer_mod.qsaBatchedGatherFloor(seq_len, cache.config.scheme == .affine));
+    const is_quant = cache.config.scheme == .affine;
+    const min_kv: u32 = if (seq_len <= 1 and !is_quant and gather_on and device.naxAvailable())
+        0
+    else
+        @intCast(transformer_mod.qsaBatchedGatherFloor(seq_len, is_quant));
     return c.batchedEffectiveKvLen(raw, gather_on, min_kv);
 }
 
@@ -796,4 +803,46 @@ test "a pipeline rank-0 plugin stays exclusive via modelExclusiveDecode even wit
     // Pipeline exclusivity must win even if a plugin declares `slot_state = true`.
     binding.parsed.caps.slot_state = true;
     try testing.expect(slotExclusiveDecode(slot));
+}
+
+test "NAX dense qwen4 S=1 bills sparse budget across the 8K boundary without pad-waste splits" {
+    const prev_b = transformer_mod.qsa_batched_gather_override;
+    const prev_g = transformer_mod.qsa_gather_override;
+    const prev_d = transformer_mod.qsa_decode_gather_override;
+    defer {
+        transformer_mod.qsa_batched_gather_override = prev_b;
+        transformer_mod.qsa_gather_override = prev_g;
+        transformer_mod.qsa_decode_gather_override = prev_d;
+    }
+    transformer_mod.qsa_batched_gather_override = true;
+    transformer_mod.qsa_gather_override = true;
+    transformer_mod.qsa_decode_gather_override = true;
+    var q4 = model_mod.ModelConfig{
+        .model_type = "qwen4_exp",
+        .legacy = .{ .caps = .{ .long_ctx = true } },
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+    };
+    var c_below = try KVCache.init(testing.allocator, 32);
+    defer c_below.deinit();
+    c_below.entries[3].initialized = true;
+    c_below.entries[3].offset = 8192;
+    var c_above = try KVCache.init(testing.allocator, 32);
+    defer c_above.deinit();
+    c_above.entries[3].initialized = true;
+    c_above.entries[3].offset = 8193;
+    const ptrs = [_]*const KVCache{ &c_below, &c_above };
+    var billed: [2]u32 = undefined;
+    fillGroupPadWasteKvLens(&ptrs, &q4, 1, &billed);
+    if (device.naxAvailable()) {
+        try testing.expectEqual(@as(u32, 2052), billed[0]);
+        try testing.expectEqual(@as(u32, 2052), billed[1]);
+        try testing.expectEqual(@as(usize, 2), batchedKvKeepCount(&billed));
+    } else {
+        try testing.expectEqual(@as(u32, 8192), billed[0]);
+        try testing.expectEqual(@as(u32, 2052), billed[1]);
+    }
+    // Quantized KV still follows the non-dense floor even on NAX.
+    c_below.config = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
+    try testing.expectEqual(@as(u32, 8192), batchKvLenOfWith(&c_below, &q4, 1));
 }

@@ -43,6 +43,8 @@ const qwen4CompareTied = @import("../../sdk/testing/parity.zig").qwen4CompareTie
 const qwen4ReadF32 = @import("../../sdk/testing/parity.zig").qwen4ReadF32;
 const HcRead = @import("hc.zig").HcRead;
 const HcPending = @import("hc_fused.zig").HcPending;
+const AttnVerifyInputs = @import("trunk/verify.zig").AttnVerifyInputs;
+const GdnVerifyInputs = @import("trunk/verify.zig").GdnVerifyInputs;
 const Qwen4Trace = @import("mtp.zig").Qwen4Trace;
 const PleArmFixture = @import("ple.zig").PleArmFixture;
 const expectPleHistoryEqual = @import("ple.zig").expectPleHistoryEqual;
@@ -345,11 +347,13 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     var gens: [MAX_BATCH_ROWS]u64 = undefined;
     var offsets: [MAX_BATCH_ROWS]usize = undefined;
     var total: c_int = 0;
+    var max_seq: c_int = 0;
     var kv_end: u64 = 0;
     for (token_rows, ctxs, 0..) |tokens, ctx, i| {
         seqs[i] = mlx.getShape(tokens)[1];
         starts[i] = total;
         total += seqs[i];
+        max_seq = @max(max_seq, seqs[i]);
         offsets[i] = ctx.moe_seq_offset.*;
         kv_end = @max(kv_end, offsets[i] + @as(u64, @intCast(seqs[i])));
         self.fwd_gen +%= 1;
@@ -373,7 +377,9 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         _ = mlx.mlx_array_free(h);
         h = h32;
     }
-    const eval_cadence = prefillEvalCadenceFor(PREFILL_EVAL_CADENCE_DEFAULT, cfg, @intCast(total), kv_end, ctxs[0].cache.config.scheme != .off);
+    // Size the score transient against the widest single row (each row attends its own KV).
+    const eval_cadence = prefillEvalCadenceFor(PREFILL_EVAL_CADENCE_DEFAULT, cfg, @intCast(max_seq), kv_end, ctxs[0].cache.config.scheme != .off);
+    const batch_proj = self.outside == null and n >= 2;
     var pending: ?HcPending = null;
     defer if (pending) |*pd| pd.deinit();
     var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
@@ -405,21 +411,81 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
 
         var pre = try self.hcReadPending(&h, &lw.hc_attn.?, 1, total, &pending);
         defer pre.deinit();
-        for (0..n) |i| {
-            self.fwd_gen = gens[i];
-            const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
-            defer _ = mlx.mlx_array_free(x);
-            const entry = &ctxs[i].ssm_entries.?[layer_idx];
-            parts[i] = switch (lw.attn) {
-                .linear => |la| try self.gatedDeltaNet(x, &la, entry, layer_idx, 1, seqs[i], true),
-                .full => |fa| try self.qwen4AttnWith(ctxs[i], x, &fa, entry, @intCast(layer_idx), @intCast(offsets[i]), 0, 1, seqs[i], true),
-            };
-            made += 1;
-        }
-        const attn_out = try concatTokens(self.s, parts[0..n]);
+        const attn_out = switch (lw.attn) {
+            .linear => |la| blk: {
+                if (batch_proj and !la.combined_proj) {
+                    var gdn_in: GdnVerifyInputs = .{};
+                    defer gdn_in.deinit();
+                    gdn_in.qkv = try self.qmatmul(pre.mixed, la.qkv_w, la.qkv_s, la.qkv_b);
+                    gdn_in.z = try self.qmatmul(pre.mixed, la.z_w, la.z_s, la.z_b);
+                    gdn_in.a = try self.qmatmul(pre.mixed, la.a_w, la.a_s, la.a_b);
+                    gdn_in.b = try self.qmatmul(pre.mixed, la.b_w, la.b_s, la.b_b);
+                    for (0..n) |i| {
+                        self.fwd_gen = gens[i];
+                        const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
+                        defer _ = mlx.mlx_array_free(x);
+                        const vals = try gdn_in.slice(self.s, starts[i], seqs[i]);
+                        parts[i] = try self.gatedDeltaNetProjected(x, &la, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i], true, vals, true);
+                        made += 1;
+                    }
+                    const joined_flat = try concatTokens(self.s, parts[0..n]);
+                    defer _ = mlx.mlx_array_free(joined_flat);
+                    for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+                    made = 0;
+                    break :blk try self.qmatmul(joined_flat, la.out_w, la.out_s, la.out_b);
+                }
+                for (0..n) |i| {
+                    self.fwd_gen = gens[i];
+                    const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
+                    defer _ = mlx.mlx_array_free(x);
+                    parts[i] = try self.gatedDeltaNet(x, &la, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i], true);
+                    made += 1;
+                }
+                const out_cat = try concatTokens(self.s, parts[0..n]);
+                for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+                made = 0;
+                break :blk out_cat;
+            },
+            .full => |fa| blk: {
+                const layer_u32: u32 = @intCast(layer_idx);
+                if (batch_proj) {
+                    var attn_in: AttnVerifyInputs = .{};
+                    defer attn_in.deinit();
+                    attn_in.q = try self.attnProj(pre.mixed, fa.q_w, fa.q_s, fa.q_b, true, layer_u32);
+                    attn_in.k = try self.attnProj(pre.mixed, fa.k_w, fa.k_s, fa.k_b, true, layer_u32);
+                    attn_in.v = try self.attnProj(pre.mixed, fa.v_w, fa.v_s, fa.v_b, true, layer_u32);
+                    if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
+                        attn_in.idx_qk = try self.qmatmul(pre.mixed, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b);
+                    }
+                    for (0..n) |i| {
+                        self.fwd_gen = gens[i];
+                        const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
+                        defer _ = mlx.mlx_array_free(x);
+                        var vals = try attn_in.slice(self.s, starts[i], seqs[i]);
+                        defer vals.deinit();
+                        parts[i] = try self.qwen4AttnProjected(ctxs[i], x, &fa, &ctxs[i].ssm_entries.?[layer_idx], layer_u32, @intCast(offsets[i]), 0, 1, seqs[i], true, &vals, true);
+                        made += 1;
+                    }
+                    const joined_flat = try concatTokens(self.s, parts[0..n]);
+                    defer _ = mlx.mlx_array_free(joined_flat);
+                    for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+                    made = 0;
+                    break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, true, layer_u32);
+                }
+                for (0..n) |i| {
+                    self.fwd_gen = gens[i];
+                    const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
+                    defer _ = mlx.mlx_array_free(x);
+                    parts[i] = try self.qwen4AttnWith(ctxs[i], x, &fa, &ctxs[i].ssm_entries.?[layer_idx], layer_u32, @intCast(offsets[i]), 0, 1, seqs[i], true);
+                    made += 1;
+                }
+                const out_cat = try concatTokens(self.s, parts[0..n]);
+                for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+                made = 0;
+                break :blk out_cat;
+            },
+        };
         defer _ = mlx.mlx_array_free(attn_out);
-        for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
-        made = 0;
         try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total, lw.hc_mlp.?.inject_flat, &pending);
 
         var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, total, &pending);

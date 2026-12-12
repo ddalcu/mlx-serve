@@ -263,6 +263,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.enable_pld,
     );
     const use_mtp = wiring.use_mtp;
+    const pr_group = @import("batched/prefill_rows.zig").forSlot(slot);
     const use_drafter = wiring.use_drafter;
     const use_dflash = wiring.use_dflash;
     // Resident MTP head for lazy fallback inside DFlashPol when both are loaded.
@@ -457,14 +458,15 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     return self.fits(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.enable_mtp);
                 }
             };
+            const will_split = slot.cache.willSplitSharedPrefix(hot_matched);
             var probe = Probe{
                 .cfg = cfg,
                 .seq = slot.full_prompt.len,
                 .max_tokens = slot.max_tokens,
                 .kv_cfg = slot.cache.config,
                 .warm_matched = hot_matched,
-                .warm_capacity = slot.cache.residentCapacityTokens(),
-                .warm_will_donate = hot_checked_out,
+                .warm_capacity = if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
+                .warm_will_donate = hot_checked_out or will_split,
                 .enable_mtp = slot.enable_mtp,
                 .fits = fits_fn,
             };
@@ -481,7 +483,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 fits = Probe.call(&probe);
             };
             // A shared restore is billed a whole second copy; taking the entry over moves it instead.
-            if (!fits and !hot_checked_out and hot_matched > 0) if (slot.prefix_cache) |hc| {
+            if (!fits and !hot_checked_out and !will_split and hot_matched > 0) if (slot.prefix_cache) |hc| {
                 if (hc.checkoutRestored(@intFromPtr(slot), slot.full_prompt.len)) {
                     hot_checked_out = true;
                     probe.warm_will_donate = true;
@@ -521,6 +523,14 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     publishHotCacheResidency(sch);
                 };
                 if (!fits) {
+                    const live_peers = scheduler_mod.liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null) + @as(usize, if (pr_group) |g| g.n else 0);
+                    if (live_peers > 0) {
+                        if (!slot.memory_hold_logged) {
+                            slot.memory_hold_logged = true;
+                            log.info("[admission] held: {d} tokens do not fit beside {d} live request(s); waiting for next wave\n", .{ slot.full_prompt.len, live_peers });
+                        }
+                        return error.PrefillHeldForMemory;
+                    }
                     log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
                     if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
                         slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
@@ -538,14 +548,15 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const req_prefill_chunk: u32 = if (slot.model.config) |cfg| blk: {
         const pin = cfg.pinned_prefill_chunk;
         const pick = scheduler_mod.prefill_request_chunk orelse break :blk pin;
+        const will_split = slot.cache.willSplitSharedPrefix(hot_matched);
         const reasked = pick(
             cfg,
             slot.full_prompt.len,
             slot.max_tokens,
             slot.cache.config,
             hot_matched,
-            slot.cache.residentCapacityTokens(),
-            hot_checked_out,
+            if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
+            hot_checked_out or will_split,
             slot.enable_mtp,
         );
         const decision = postEvictionPrefillChunk(admitted_prefill_chunk, reasked);

@@ -1478,3 +1478,191 @@ test "KVCache: dense update and denseView report buffer capacity in kv_cap" {
     defer dv.deinit();
     try testing.expectEqual(@as(c_int, 1024), dv.kv_cap);
 }
+
+// Bar: two-segment split-prefix KVCache freezes restored prefix read-only with zero COW, grows a small private tail,
+// supports truncate (tail, boundary, prefix, zero), snapshot/restore, trimmedCopy, and compactRows bit-identically to contiguous KV.
+test "KVCache: two-segment shared-prefix update, truncate, snapshot, trimmedCopy and compactRows match contiguous bit-for-bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const expectKvEq = struct {
+        fn run(a: *KVCache, b: *KVCache, st: mlx.mlx_stream) !void {
+            try testing.expectEqual(b.entries[0].offset, a.entries[0].offset);
+            try testing.expectEqual(b.step, a.step);
+            var av = try a.denseView(0, st);
+            defer av.deinit();
+            var bv = try b.denseView(0, st);
+            defer bv.deinit();
+            try testing.expectEqualSlices(c_int, mlx.getShape(bv.k), mlx.getShape(av.k));
+            for ([_][2]mlx.mlx_array{ .{ av.k, bv.k }, .{ av.v, bv.v } }) |pair| {
+                var eq = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(eq);
+                try mlx.check(mlx.mlx_array_equal(&eq, pair[0], pair[1], false, st));
+                var same = false;
+                try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+                try testing.expect(same);
+            }
+        }
+    }.run;
+
+    // 1. Cold donor prefill of 300 tokens (stored in a 512-cap buffer).
+    var donor = try KVCache.init(testing.allocator, 1);
+    defer donor.deinit();
+    donor.reserve(512);
+    const k_pre = try kvAppendPacked(1, 300, 101, s);
+    defer _ = mlx.mlx_array_free(k_pre);
+    const v_pre = try kvAppendPacked(1, 300, 102, s);
+    defer _ = mlx.mlx_array_free(v_pre);
+    {
+        var dv = try donor.update(0, k_pre, v_pre, s, 0);
+        dv.deinit();
+    }
+    donor.evalState();
+    const donor_k_ptr = @intFromPtr(mlx.mlx_array_data_bfloat16(donor.entries[0].keys).?);
+    const donor_v_ptr = @intFromPtr(mlx.mlx_array_data_bfloat16(donor.entries[0].values).?);
+
+    var snap = try donor.snapshot();
+    defer snap.deinit();
+
+    // 2. Restore into split-enabled slot and contiguous reference slot.
+    var split = try KVCache.init(testing.allocator, 1);
+    defer split.deinit();
+    split.split_prefix_enabled = true;
+    split.min_split_prefix = 64;
+    split.reserve(1024); // Reservation must NOT bloat the private tail buffer.
+    try split.restore(&snap);
+    try testing.expect(split.willSplitSharedPrefix(300));
+
+    var ref = try KVCache.init(testing.allocator, 1);
+    defer ref.deinit();
+    try ref.restore(&snap);
+
+    // 3. First write (55-token suffix): freezes prefix read-only (exact same GPU pointer), allocates small 256-row tail.
+    const k_suf = try kvAppendPacked(1, 55, 201, s);
+    defer _ = mlx.mlx_array_free(k_suf);
+    const v_suf = try kvAppendPacked(1, 55, 202, s);
+    defer _ = mlx.mlx_array_free(v_suf);
+    {
+        var sv = try split.update(0, k_suf, v_suf, s, 0);
+        defer sv.deinit();
+        try testing.expect(sv.has_split_prefix);
+        try testing.expectEqual(@as(c_int, 300), mlx.getShape(sv.prefix_k)[2]);
+        try testing.expectEqual(@as(c_int, 55), mlx.getShape(sv.tail_k)[2]);
+        try testing.expectEqual(@as(c_int, 256), sv.kv_cap);
+    }
+    {
+        var rv = try ref.update(0, k_suf, v_suf, s, 0);
+        rv.deinit();
+    }
+    try testing.expectEqual(@as(usize, 300), split.entries[0].prefix_len);
+    try testing.expectEqual(donor_k_ptr, @intFromPtr(mlx.mlx_array_data_bfloat16(split.entries[0].prefix_keys).?));
+    try testing.expectEqual(donor_v_ptr, @intFromPtr(mlx.mlx_array_data_bfloat16(split.entries[0].prefix_values).?));
+    // residentBytes bills only the owned private tail, not the shared prefix.
+    const tail_only_bytes = KVCache.bufferCapacity(split.entries[0].keys) * 2 * kv_append_kv_h * kv_append_hd * 2;
+    try testing.expectEqual(tail_only_bytes, split.residentBytes());
+    try expectKvEq(&split, &ref, s);
+
+    // 4. Tail growth past 256 rows (append 220 more tokens -> tail=275, cap grows to 512, prefix untouched).
+    const k_g = try kvAppendPacked(1, 220, 301, s);
+    defer _ = mlx.mlx_array_free(k_g);
+    const v_g = try kvAppendPacked(1, 220, 302, s);
+    defer _ = mlx.mlx_array_free(v_g);
+    {
+        var sv = try split.update(0, k_g, v_g, s, 0);
+        sv.deinit();
+        var rv = try ref.update(0, k_g, v_g, s, 0);
+        rv.deinit();
+    }
+    try testing.expectEqual(@as(usize, 300), split.entries[0].prefix_len);
+    try testing.expectEqual(@as(usize, 512), KVCache.bufferCapacity(split.entries[0].keys));
+    try expectKvEq(&split, &ref, s);
+
+    // 5. Snapshot + restore of split cache preserves split; writing COWs only the small tail, prefix stays shared.
+    var split_snap = try split.snapshot();
+    defer split_snap.deinit();
+    var split2 = try KVCache.init(testing.allocator, 1);
+    defer split2.deinit();
+    split2.split_prefix_enabled = true;
+    split2.min_split_prefix = 64;
+    try split2.restore(&split_snap);
+    try testing.expectEqual(@as(usize, 300), split2.entries[0].prefix_len);
+    const k_one = try kvAppendPacked(1, 1, 401, s);
+    defer _ = mlx.mlx_array_free(k_one);
+    const v_one = try kvAppendPacked(1, 1, 402, s);
+    defer _ = mlx.mlx_array_free(v_one);
+    {
+        var sv = try split2.update(0, k_one, v_one, s, 0);
+        sv.deinit();
+    }
+    try testing.expectEqual(donor_k_ptr, @intFromPtr(mlx.mlx_array_data_bfloat16(split2.entries[0].prefix_keys).?));
+    // Original split_snap is untouched (still 575 rows).
+    try testing.expectEqual(@as(usize, 575), split_snap.entries[0].offset);
+
+    // 6. trimmedCopy both below and above prefix_len produces exact contiguous snapshots.
+    {
+        var tc_lo = try split_snap.trimmedCopy(180, s);
+        defer tc_lo.deinit();
+        var tc_hi = try split_snap.trimmedCopy(340, s);
+        defer tc_hi.deinit();
+        var ref_snap = try ref.snapshot();
+        defer ref_snap.deinit();
+        var rc_lo = try ref_snap.trimmedCopy(180, s);
+        defer rc_lo.deinit();
+        var rc_hi = try ref_snap.trimmedCopy(340, s);
+        defer rc_hi.deinit();
+        for ([_][2]mlx.mlx_array{
+            .{ tc_lo.entries[0].keys, rc_lo.entries[0].keys },
+            .{ tc_lo.entries[0].values, rc_lo.entries[0].values },
+            .{ tc_hi.entries[0].keys, rc_hi.entries[0].keys },
+            .{ tc_hi.entries[0].values, rc_hi.entries[0].values },
+        }) |pair| {
+            var eq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(eq);
+            try mlx.check(mlx.mlx_array_equal(&eq, pair[0], pair[1], false, s));
+            var same = false;
+            try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+            try testing.expect(same);
+        }
+    }
+
+    // 7. compactRows inside tail stays split and matches reference.
+    const rows = [_]u32{ 2, 5 };
+    try split.compactRows(320, &rows, s);
+    try ref.compactRows(320, &rows, s);
+    try split.truncate(323, s);
+    try ref.truncate(323, s);
+    try testing.expectEqual(@as(usize, 300), split.entries[0].prefix_len);
+    try expectKvEq(&split, &ref, s);
+
+    // 8. Truncate back to exact prefix_len: empty tail, single contiguous view, prefix still shared.
+    try split.truncate(300, s);
+    try ref.truncate(300, s);
+    {
+        var sv = try split.denseView(0, s);
+        defer sv.deinit();
+        try testing.expect(!sv.has_split_prefix);
+        try testing.expectEqual(@as(c_int, 300), mlx.getShape(sv.k)[2]);
+    }
+    try expectKvEq(&split, &ref, s);
+
+    // 9. Truncate INTO prefix (< 300): drops tail, narrows prefix_len zero-copy, next write opens fresh tail.
+    try split.truncate(200, s);
+    try ref.truncate(200, s);
+    try testing.expectEqual(@as(usize, 200), split.entries[0].prefix_len);
+    try testing.expectEqual(donor_k_ptr, @intFromPtr(mlx.mlx_array_data_bfloat16(split.entries[0].prefix_keys).?));
+    try expectKvEq(&split, &ref, s);
+    {
+        var sv = try split.update(0, k_one, v_one, s, 0);
+        defer sv.deinit();
+        try testing.expect(sv.has_split_prefix);
+        try testing.expectEqual(@as(c_int, 200), mlx.getShape(sv.prefix_k)[2]);
+        try testing.expectEqual(@as(c_int, 1), mlx.getShape(sv.tail_k)[2]);
+        var rv = try ref.update(0, k_one, v_one, s, 0);
+        rv.deinit();
+    }
+    try expectKvEq(&split, &ref, s);
+
+    // 10. Truncate to 0: full reset.
+    try split.truncate(0, s);
+    try testing.expect(!split.entries[0].initialized);
+    try testing.expectEqual(@as(usize, 0), split.entries[0].prefix_len);
+}

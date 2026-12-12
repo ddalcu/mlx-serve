@@ -51,6 +51,7 @@ pub fn gdnDecodeFusedEnabled() bool {
 }
 
 pub var gdn_decode_recur_engaged: bool = false;
+pub var gdn_decode_fold_engaged: bool = false;
 pub var gdn_verify_recur_engaged: bool = false;
 pub var gdn_verify_tree_engaged: bool = false;
 pub var attn_qkv_joined_engaged: bool = false;

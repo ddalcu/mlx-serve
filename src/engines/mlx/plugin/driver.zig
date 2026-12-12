@@ -1201,6 +1201,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     errdefer xfm.deinit();
     xfm.cache.deinit();
     xfm.cache = try KVCache.init(a, config.num_hidden_layers);
+    xfm.cache.split_prefix_enabled = config.indexer_budget > 0;
     // A drafter embedding through the trunk's table re-applies its scale (`Transformer.emb_scale`, freed by deinit).
     // bf16, as the legacy load builds it: an f32 scalar promotes every bf16 row it multiplies.
     if (b.parsed.spec.embed_scale > 0) xfm.emb_scale = bf16Scalar(b.parsed.spec.embed_scale, s);

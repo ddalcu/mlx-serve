@@ -84,6 +84,7 @@ pub const Trunk = struct {
     compiled_hc_write: ?mlx.mlx_closure = null,
     compiled_ple_gvn: ?mlx.mlx_closure = null,
     compiled_ple_tail: ?mlx.mlx_closure = null,
+    compiled_moe_shared_tail: ?mlx.mlx_closure = null,
     gdn_ones_w: ?mlx.mlx_array = null,
     gdn_q_scale: ?mlx.mlx_array = null,
     gdn_k_scale: ?mlx.mlx_array = null,
@@ -382,7 +383,7 @@ pub const Trunk = struct {
     pub fn deinit(self: *Trunk) void {
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));
-        inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail }) |c| {
+        inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail, self.compiled_moe_shared_tail }) |c| {
             if (c) |cl| _ = mlx.mlx_closure_free(cl);
         }
         inline for (.{ self.gdn_ones_w, self.gdn_q_scale, self.gdn_k_scale, self.gdn_eps, self.rope_freqs_yarn, self.yarn_mscale }) |a| {

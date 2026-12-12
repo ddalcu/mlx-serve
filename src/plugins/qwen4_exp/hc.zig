@@ -35,6 +35,7 @@ pub fn compileQwen4Hc(self: *Trunk) void {
         .{ &self.compiled_hc_write, &hcWriteCallback, true, me },
         .{ &self.compiled_ple_gvn, &pleGvnCallback, false, @as(*anyopaque, @ptrCast(&self.s)) },
         .{ &self.compiled_ple_tail, &pleTailCallback, false, @as(*anyopaque, @ptrCast(&self.s)) },
+        .{ &self.compiled_moe_shared_tail, &moeSharedTailCallback, true, me },
     };
     var n: usize = 0;
     inline for (specs) |sp| {
@@ -47,7 +48,26 @@ pub fn compileQwen4Hc(self: *Trunk) void {
             n += 1;
         }
     }
-    if (n > 0) log.info("[qwen4] hyper-connection and PLE tails compiled ({d}/6 kernels)\n", .{n});
+    if (n > 0) log.info("[qwen4] hyper-connection and PLE tails compiled ({d}/7 kernels)\n", .{n});
+}
+
+pub fn moeSharedTailCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+    const self: *Trunk = @ptrCast(@alignCast(payload.?));
+    const expert_sum = closureIn(input, 0) orelse return -1;
+    defer _ = mlx.mlx_array_free(expert_sum);
+    const gate_logit = closureIn(input, 1) orelse return -1;
+    defer _ = mlx.mlx_array_free(gate_logit);
+    const down = closureIn(input, 2) orelse return -1;
+    defer _ = mlx.mlx_array_free(down);
+    var gate_sig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gate_sig);
+    if (mlx.mlx_sigmoid(&gate_sig, gate_logit, self.s) != 0) return -1;
+    var shared_gated = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(shared_gated);
+    if (mlx.mlx_multiply(&shared_gated, gate_sig, down, self.s) != 0) return -1;
+    var result = mlx.mlx_array_new();
+    if (mlx.mlx_add(&result, expert_sum, shared_gated, self.s) != 0) return -1;
+    return closureOut(res, result);
 }
 
 pub fn hcSiluCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
