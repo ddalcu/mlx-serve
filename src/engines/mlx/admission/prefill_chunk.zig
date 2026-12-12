@@ -189,10 +189,11 @@ pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
 }
 
 /// The chunk this model is billed at, from the context ceiling and the bytes its weights actually hold on device
-/// (`ModelConfig.measured_resident`, stamped once at the pin): a reload under other memory pins the same width,
-/// and a pack whose static bill carries dequant or scratch headroom it never holds resident cannot size the chunk
-/// down behind it (the #1651 regression). 0 `measured_resident` (tests, headless paths) falls back to the static
-/// `resident_bill`.
+/// (`ModelConfig.measured_resident`, stamped by the load as the delta across this model's own weight load — never
+/// a process-wide read, so a second resident model cannot leak in): a reload under other memory pins the same
+/// width, and a pack whose static bill carries dequant or scratch headroom it never holds resident cannot size the
+/// chunk down behind it (the #1651 regression). 0 `measured_resident` (tests, headless paths, pre-weights) falls
+/// back to the static `resident_bill`.
 pub fn staticPrefillChunk(config: *const model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk != 0) return config.pinned_prefill_chunk;
     const kv_bits: u64 = defaultKvBits(config);
@@ -205,18 +206,13 @@ pub fn staticPrefillChunk(config: *const model_mod.ModelConfig) u32 {
     return billedPrefillChunk(config, kv_bits, contextCeiling(), resident, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, pin_override);
 }
 
-/// Freeze this model's prefill chunk at load (`staticPrefillChunk`). Idempotent. Runs before the served context is
+/// Freeze this model's prefill chunk at load (`staticPrefillChunk`). Runs before the served context is
 /// decided: the memory limit bills this chunk's transient reserve, and `checkAttentionMemory` and
 /// `generate.effectivePrefillChunk` then read the same frozen value, so the bill and the forward cannot drift.
+/// The load re-runs it once the weights are resident and `measured_resident` is stamped (`pinned_prefill_chunk`
+/// reset), so the final width bills what the model actually holds — and the served bound is re-decided beside it.
 pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk == 0) {
-        // Stamp the live reading once: the weights are resident here, the bytes are a function of the model and the
-        // device, so a reload reads the same number and pins the same width (the determinism #1365 wanted).
-        if (config.measured_resident == 0) {
-            var active: usize = 0;
-            _ = mlx.mlx_get_active_memory(&active);
-            config.measured_resident = active;
-        }
         config.pinned_prefill_chunk = staticPrefillChunk(config);
         pinPasses(config);
         // Say when the ctx bar is the binding one.
@@ -1346,30 +1342,38 @@ test "resolvePrefillChunk: a squeezed box steps the chunk down; a roomy one keep
     }
 }
 
-test "billedPrefillChunk bills the measured resident, not the static bill's headroom (#1651)" {
-    // A 256 GB-class ceiling, a ~209 GiB DeepSeek-V4.1-class pack: the static resident_bill carries dequant/scratch
-    // headroom the live device never holds, and sizing against it collapsed the chunk 2048 -> 512 (the runner's own
-    // ceiling is irrelevant here — the pin reads it through `contextCeiling()`, so the pure bill takes the ceiling
-    // as an argument and the numbers are the fixture's).
+test "pinPrefillChunk bills the pin's measured live resident, not the static bill's headroom (#1651)" {
+    const qsa_fused_off = qsaScoreFusedOffGuard();
+    defer qsa_fused_off.deinit();
     const t = std.testing;
-    const kv_bits: u64 = 16;
-    const ceiling: u64 = 229 * 1024 * 1024 * 1024;
+    // The ceiling is a fixture, not the runner's box: a 256 GB-class machine and a ~209 GiB pack whose static
+    // resident_bill carries dequant/scratch headroom the device never holds — sizing the pin against it collapsed
+    // the chunk (the #1651 regression). The residents are fractions of the pinned ceiling so the fixture keeps
+    // separating the two bills whatever the runner's OS reserve is.
+    const orig_ceiling = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = orig_ceiling;
+    memory_ceiling.overrides().static_ceiling = 229 * 1024 * 1024 * 1024;
+    memory_ceiling.overrides().device_working_set = 229 * 1024 * 1024 * 1024;
+    defer clearResolvedPrefixCacheMem();
+
     var cfg = longCtxTestConfig();
-    cfg.quant_bits = 4;
-    const live_resident: u64 = 210 * 1024 * 1024 * 1024;
-    const static_bill: u64 = 226 * 1024 * 1024 * 1024; // headroom the device never holds
+    const ceiling = contextCeiling();
+    cfg.resident_bill = ceiling * 15 / 16;
+    cfg.measured_resident = ceiling / 2;
+
+    const kv_bits: u64 = defaultKvBits(&cfg);
     const ctx_kv: u64 = sizerCtxKvBytes(&cfg, kv_bits);
-    const measured_width = billedPrefillChunk(&cfg, kv_bits, ceiling, live_resident, ctx_kv, 0, 0);
-    const fallback_width = billedPrefillChunk(&cfg, kv_bits, ceiling, static_bill, ctx_kv, 0, 0);
-    // Billing less resident never narrows the pin (the ladder walk is
-    // monotonic in the share it is given), so the headroom cannot size the
-    // chunk down behind it; the widths are equal only when both shares land
-    // the same rung.
-    try t.expect(measured_width >= fallback_width);
-    // The invariant the fix keeps: the pinned chunk's own transient reserve
-    // fits the share its resident leaves.
-    try t.expect(prefillTransientReserve(&cfg, kv_bits, measured_width) <=
-        (ceiling - live_resident) / PREFILL_RESERVE_BUDGET_SHARE);
+    const hot_cache_ask = resolvedPrefixCacheMem();
+    const measured_width = billedPrefillChunk(&cfg, kv_bits, ceiling, cfg.measured_resident, ctx_kv, hot_cache_ask, 0);
+    const static_width = billedPrefillChunk(&cfg, kv_bits, ceiling, cfg.resident_bill, ctx_kv, hot_cache_ask, 0);
+    // The fixture must separate the two bills, or the pin's choice is unobservable.
+    try t.expect(measured_width != static_width);
+    // The pin takes the measured width (fails on main, where only `resident_bill` sizes the pin).
+    try t.expectEqual(measured_width, pinPrefillChunk(&cfg));
+    // 0 `measured_resident` — a test, a headless path, the pre-weights pin — falls back to the static bill.
+    cfg.pinned_prefill_chunk = 0;
+    cfg.measured_resident = 0;
+    try t.expectEqual(static_width, pinPrefillChunk(&cfg));
 }
 
 test "a loaded DFlash drafter's context K/V is billed per prompt row" {

@@ -106,7 +106,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
     });
-    try decideServedContext(params, model_bytes, ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane)));
+    const declined = ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane));
+    const served_prior = params.entry.served;
+    try decideServedContext(params, model_bytes, declined);
     params.config.repro_inputs = @import("repro.zig").inputsDigest(sch.io, sch.allocator, params.model_dir);
 
     // GPU-memory pre-flight (MLX path). A Metal OOM during weight load / warmup
@@ -227,6 +229,24 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     else
         try Transformer.init(sch.io, sch.allocator, params.config.*);
     errdefer xfm_ptr.deinit();
+
+    // The pin and the served bound above ran before the weights: they billed the static
+    // `resident_bill`, whose dequant/scratch headroom collapsed the chunk (#1651). Now that
+    // the weights are resident, stamp `measured_resident` with this load's own delta — the
+    // baseline is `live_before`, after `makeRoomInRam`, so a second resident model never
+    // leaks in — then re-pin and re-decide so the hot-cache clamp and the forward read the
+    // measured width.
+    params.config.measured_resident = mlxActiveBytes() -| live_before;
+    params.config.pinned_prefill_chunk = 0;
+    // The served bound re-decides only when this load decided it: a remembered record keeps
+    // its number — a reload's context never moves with the memory of that moment (#1365).
+    const served_remembered = served_prior.key != 0 and served_prior.state == .decided and
+        served_prior.key == params.entry.served.key;
+    if (!served_remembered) {
+        const epoch = params.entry.served.epoch;
+        params.entry.served = .{ .epoch = epoch };
+    }
+    try decideServedContext(params, model_bytes, declined);
 
     served_context.logDecided(params.entry.id, &params.entry.served);
 
