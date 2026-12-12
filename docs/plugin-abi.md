@@ -170,7 +170,7 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `folds_prompt_tail` | `bool` | `false` | The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward, which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device. |
 | `batches_prefill` | `bool` | `false` | Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual. |
 | `glp` | `bool` | `false` | The load applies the launch's GLP control vector for its model dir (`--glp`, `sdk/weights/glp.zig` `launchFor`) at `residual_stream_post_layer` and fails when it does not fit. Without it the host refuses a model the launch names a vector for, by name, before reading a weight: never served bare. |
-| `_` | `u27` | `0` |  |
+| `_` | `u26` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 

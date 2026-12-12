@@ -170,7 +170,7 @@ pub const Caps = packed struct(u64) {
     /// at `residual_stream_post_layer` and fails when it does not fit. Without it the host refuses a model the launch
     /// names a vector for, by name, before reading a weight: never served bare.
     glp: bool = false,
-    _: u27 = 0,
+    _: u26 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
