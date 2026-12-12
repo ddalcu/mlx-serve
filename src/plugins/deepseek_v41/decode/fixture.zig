@@ -874,9 +874,9 @@ test "dsv41 picks hide: index picks sent ahead of the work before them keep two 
     defer in.deinit();
     const scatters = splitScatters(o, cut) + splitScatters(o, rows - cut);
     // One index group a half, then groups of four spans, as a long prompt's bound cuts them.
-    defer dsv41.test_index_group = null;
+    defer dsv41.index_group_override = null;
     for ([_]?usize{ null, 4 }) |group| {
-        dsv41.test_index_group = group;
+        dsv41.index_group_override = group;
         o.picks_hide = false;
         var today_calls: std.ArrayList(Group.Call) = .empty;
         defer today_calls.deinit(gpa);

@@ -8372,7 +8372,7 @@ fn runHalfLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
 const WideInput = struct { x: A, pa: Normed, src: SeqAttnIn };
 
 /// Tests: the spans of a wide layer's index group in place of `igroup.groupSpans`, whose bound only a long prompt passes.
-pub var test_index_group: ?usize = null;
+pub var index_group_override: ?usize = null;
 
 /// `Dsv41Model.picks_hide`: GPU work of a skewed layer that does not read a half's index picks, built by that half once
 /// its first picks are on the link (`wideAttention`), so it runs under the gather: half B's input under A's picks, half
@@ -8560,7 +8560,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     // an index layer's span picks evaluated a group at a time once the layer's indexer
     // scratch would pass the bound (a short prompt's layer: one group, its evaluation as before).
     const ig_r = m.ratio(li);
-    const ig_g: usize = if (ly.idx != null and ig_r > 0) test_index_group orelse igroup.groupSpans(n_spans, sp.span, (sp.p0 + sp.L) / ig_r) else n_spans;
+    const ig_g: usize = if (ly.idx != null and ig_r > 0) index_group_override orelse igroup.groupSpans(n_spans, sp.span, (sp.p0 + sp.L) / ig_r) else n_spans;
     var ig_start: usize = 0;
     // idx_group.zig's split: a tensor group makes an index group's picks in parts at the group's first span
     // (`idxSplitGroup`), one gather a group; `ig_split[k]` is set where span k's picks came that way.

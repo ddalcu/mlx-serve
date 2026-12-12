@@ -36,8 +36,8 @@ pub const Widths = struct {
     }
 };
 
-var hist: ?Kernel = null;
-var scatter: ?Kernel = null;
+var hist_kernel: ?Kernel = null;
+var scatter_kernel: ?Kernel = null;
 
 fn apply(sc: *dz.Scope, kern: Kernel, ins: []const A, groups: c_int, sizes: []const c_int, tmpl: []const dz.Tmpl, outs: []A) !void {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -64,15 +64,15 @@ pub fn sort(sc: *dz.Scope, x: A, idx: A, wts: A, experts: c_int, bm: Widths) !So
     const blocks = @divTrunc(n + block - 1, block);
     const ids = try sc.reshape(try sc.astype(idx, .uint32), &.{n});
     const words = try sc.view(try sc.reshape(wts, &.{n}), .uint32);
-    if (hist == null) hist = try dz.buildKernel("prefill_route_hist", &.{"ids"}, &.{"counts"}, source("kernels/moe/prefill_route_hist.metal"), "");
-    if (scatter == null) scatter = try dz.buildKernel("dsv41_moe_csort", &inputs, &outputs, scatter_source, scatter_header);
+    if (hist_kernel == null) hist_kernel = try dz.buildKernel("prefill_route_hist", &.{"ids"}, &.{"counts"}, source("kernels/moe/prefill_route_hist.metal"), "");
+    if (scatter_kernel == null) scatter_kernel = try dz.buildKernel("dsv41_moe_csort", &inputs, &outputs, scatter_source, scatter_header);
     const tmpl = [_]dz.Tmpl{ .{ .name = "E", .v = experts }, .{ .name = "TOPK", .v = k }, .{ .name = "GU", .v = bm.gate }, .{ .name = "DN", .v = bm.down } };
     var counts: [1]A = undefined;
-    try apply(sc, hist.?, &.{ids}, blocks, &.{blocks * experts}, tmpl[0..1], &counts);
+    try apply(sc, hist_kernel.?, &.{ids}, blocks, &.{blocks * experts}, tmpl[0..1], &counts);
     const gu = nax.Tiles.capacity(n, experts, bm.gate);
     const dn = nax.Tiles.capacity(n, experts, bm.down);
     var out: [outputs.len]A = undefined;
-    try apply(sc, scatter.?, &.{ ids, words, counts[0] }, @min(blocks, 64), &.{ n, n, n, n, 4 * gu, 1, 4 * dn, 1 }, &tmpl, &out);
+    try apply(sc, scatter_kernel.?, &.{ ids, words, counts[0] }, @min(blocks, 64), &.{ n, n, n, n, 4 * gu, 1, 4 * dn, 1 }, &tmpl, &out);
     const xs = mlx.getShape(x);
     return .{
         .x3 = try sc.reshape(x, &.{ xs[0], 1, xs[1] }),
