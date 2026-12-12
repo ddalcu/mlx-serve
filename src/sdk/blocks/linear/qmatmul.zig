@@ -88,6 +88,12 @@ pub fn qmvRows(dual_die: bool, m: c_int, k: c_int, n: c_int, group_size: c_int, 
 }
 
 pub fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, s: mlx.mlx_stream) !mlx.mlx_array {
+    return qmatmulProjected(x, w, sc, bi, bits, group_size, mode, false, s);
+}
+
+var solo_logged = false;
+
+pub fn qmatmulProjected(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, narrow_solo: bool, s: mlx.mlx_stream) !mlx.mlx_array {
     if (try foreign.linear(x, w, sc, s)) |y| return y;
     // A weight re-ordered in place is read in its tiled layout only.
     if (try lane_qmm.tiledQmm(x, w, s)) |y| return y;
@@ -129,6 +135,13 @@ pub fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     }
 
     if (bi.ctx != null) {
+        if (narrow_solo) if (try rowqmv.solo(x, w, sc, bi, bits, group_size, s)) |y| {
+            if (!solo_logged) {
+                solo_logged = true;
+                log.info("[rowqmv] narrow solo projection engaged at {d}-bit K={d} N={d}\n", .{ bits, mlx.mlx_array_size(x), mlx.getShape(w)[0] });
+            }
+            return y;
+        };
         if (try simdQmmDecode(x, w, sc, bi, bits, group_size, s)) |y| return y;
     }
 

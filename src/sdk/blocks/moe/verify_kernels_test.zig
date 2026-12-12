@@ -435,16 +435,16 @@ test "verify indexed expert inputs preserve projections without activation copie
     }
 }
 
-test "moeBatchedRoutePack and moePrefillExpertReduce serve NAX batched decode B=16,32 S=1" {
+test "moeBatchedRoutePack and moePrefillExpertReduce serve NAX batched decode with stable expert tiles" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xBA7C_1632);
     const rnd = prng.random();
-    for ([_]c_int{ 16, 32 }) |batch| {
+    for ([_]c_int{ 16, 29, 32, 33, 64 }) |batch| {
         const count = batch * 8;
         const ids_buf = try testing.allocator.alloc(u32, @intCast(count));
         defer testing.allocator.free(ids_buf);
-        for (ids_buf) |*v| v.* = rnd.intRangeLessThan(u32, 0, 256);
+        for (ids_buf, 0..) |*v, i| v.* = if (batch == 64 and i % 8 == 0) 255 else rnd.intRangeLessThan(u32, 0, 256);
         const input = mlx.mlx_array_new_data(ids_buf.ptr, &.{count}, 1, .uint32);
         defer _ = mlx.mlx_array_free(input);
 
@@ -465,6 +465,15 @@ test "moeBatchedRoutePack and moePrefillExpertReduce serve NAX batched decode B=
         try testing.expect(try qsaArraysAllEqual(got.inverse, inverse, s));
         try testing.expect(try qsaArraysAllEqual(got.sorted, sorted, s));
         try testing.expect(try qsaArraysAllEqual(got.lhs, lhs, s));
+
+        const tiles = got.tiles orelse return error.MissingExpertTiles;
+        const reference = try @import("gather_qmm_nax.zig").scanTiles(sorted, count, 256, 32, s);
+        defer reference.deinit();
+        try testing.expect(try qsaArraysAllEqual(tiles.count, reference.count, s));
+        try mlx.check(mlx.mlx_array_eval(tiles.tiles));
+        try mlx.check(mlx.mlx_array_eval(reference.tiles));
+        const n = (mlx.mlx_array_data_uint32(tiles.count) orelse return error.MissingCount)[0] * 4;
+        try testing.expectEqualSlices(u32, mlx.mlx_array_data_uint32(reference.tiles).?[0..n], mlx.mlx_array_data_uint32(tiles.tiles).?[0..n]);
 
         const down = try attn256RandBf16(rnd, &.{ count, 2048 }, s);
         defer _ = mlx.mlx_array_free(down);

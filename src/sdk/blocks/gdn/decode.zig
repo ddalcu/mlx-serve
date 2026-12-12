@@ -809,7 +809,7 @@ pub fn recurSeqFold(g: Geometry, t_len: c_int, in: Inputs, swish: bool, s: mlx.m
     return .{ .gated = out[0], .conv_state = out[1], .ssm_state = out[2], .state_seq = out[3], .conv_input = out[4] };
 }
 
-test "recurFold: bit-identical to recur + gdnNormGateFused for separate and joined inputs (B=4,16,32,64)" {
+test "recurFold: bit-identical to recur + gdnNormGateFused for separate and joined inputs (B=1,4,16,32,64)" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !naxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const rand = @import("../attention/attn256.zig").attn256RandBf16;
@@ -843,7 +843,7 @@ test "recurFold: bit-identical to recur + gdnNormGateFused for separate and join
     const eps = mlx.mlx_array_new_float(1e-6);
     defer _ = mlx.mlx_array_free(eps);
 
-    for ([_]c_int{ 4, 16, 32, 64 }) |batch| {
+    for ([_]c_int{ 1, 4, 16, 32, 64 }) |batch| {
         const qkv = try rand(rnd, &.{ batch, 1, c_dim }, s);
         defer _ = mlx.mlx_array_free(qkv);
         const z = try rand(rnd, &.{ batch, 1, v_dim }, s);

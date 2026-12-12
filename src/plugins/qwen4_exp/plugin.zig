@@ -296,6 +296,12 @@ fn tokenArray(f: *const abi.Forward, slots: usize) !Array {
     return mlx.mlx_array_new_data(&buf, &[_]c_int{ @intCast(slots), @intCast(f.rows) }, 2, .int32);
 }
 
+fn batchOps(d: device.Device, positions: []const u32) i32 {
+    // Short per-slot attention reads hit the op cap before the byte cap.
+    if (!d.nax or d.dies != 2 or positions.len < 32) return 0;
+    return if (std.mem.max(u32, positions) < 1024) 250 else 0;
+}
+
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "qwen4_exp: forward mode not declared");
@@ -305,7 +311,9 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     const slots = @max(f.positions.len, 1);
     if (f.mode != .batched_rows and slots != 1) return Verdict.refuse(.unsupported, "qwen4_exp: one slot's rows at a time outside batched rows");
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
-    m.split.follow(device.naxAvailable() and f.mode == .batched_rows and f.rows == 1 and slots >= 2);
+    const batched_decode = device.naxAvailable() and f.mode == .batched_rows and f.rows == 1 and slots >= 2;
+    m.split.target_ops = if (batched_decode) batchOps(device.device(), f.positions.slice()) else 0;
+    m.split.follow(batched_decode);
     const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out);
     r catch |e| {
         // The verdict text is static; the cause is only named here.
@@ -756,4 +764,15 @@ test "qwen4_exp BufferSplit: lifts MB limit on batched decode, restores on non-b
     sp_null.follow(true);
     sp_null.follow(false);
     try std.testing.expect(sp_null.gpu == null);
+}
+
+test "qwen4_exp BufferSplit: only wide short-context batches on dual-die NAX raise the op limit" {
+    const ultra = device.Device{ .nax = true, .dies = 2 };
+    var positions: [64]u32 = @splat(127);
+    try std.testing.expectEqual(@as(i32, 0), batchOps(ultra, positions[0..31]));
+    try std.testing.expectEqual(@as(i32, 250), batchOps(ultra, positions[0..32]));
+    try std.testing.expectEqual(@as(i32, 0), batchOps(.{ .nax = true }, &positions));
+    try std.testing.expectEqual(@as(i32, 0), batchOps(.{ .dies = 2 }, &positions));
+    positions[63] = 1024;
+    try std.testing.expectEqual(@as(i32, 0), batchOps(ultra, &positions));
 }
