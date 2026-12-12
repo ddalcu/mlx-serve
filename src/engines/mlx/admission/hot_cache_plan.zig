@@ -742,10 +742,14 @@ test "explicit --prefix-cache-mem on ungated arch clamps against static ceiling,
     http_server.launch().prefix_cache_mem_explicit = true;
     try t.expectEqual(2 * GB, prefixCacheMemForLoad(&cfg, 2 * GB, .{ .quiet = true }, &idle));
 
-    // Oversized explicit ask is still clamped safely below the static ceiling.
-    const oversized = prefixCacheMemForLoad(&cfg, 40 * GB, .{ .quiet = true }, &idle);
-    try t.expect(oversized < 14 * GB);
-    try t.expect(oversized > 2 * GB);
+    // Oversized explicit ask is clamped to the exact static headroom: static - (active + ctx_kv + transient).
+    const kv_bits: u64 = defaultKvBits(&cfg);
+    const chunk: u64 = pinPrefillChunk(&cfg);
+    const ctx_kv: u64 = (kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(&cfg)) *|
+        getEffectiveContextLength(&cfg) +| slotFixedKvBytes(&cfg, kv_bits, chunk);
+    const transient = prefillTransientReserve(&cfg, kv_bits, chunk);
+    const expected_clamp = 25 * GB - (11 * GB + ctx_kv + transient);
+    try t.expectEqual(expected_clamp, prefixCacheMemForLoad(&cfg, 40 * GB, .{ .quiet = true }, &idle));
 }
 
 /// A streamed plugin's bill whose prompt the engine prices (a built-in GLM's) or its plugin does (`Bill.prefill_bytes`).
