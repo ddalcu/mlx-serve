@@ -236,7 +236,14 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // baseline is `live_before`, after `makeRoomInRam`, so a second resident model never
     // leaks in — then re-pin and re-decide so the hot-cache clamp and the forward read the
     // measured width.
-    params.config.measured_resident = mlxActiveBytes() -| live_before;
+    const resident_delta = mlxActiveBytes() -| live_before;
+    // Lazy weights under-read the delta (unmaterialized arrays hold nothing yet): a non-streamed pack's
+    // resident can never come out under its on-disk bytes, so floor there. A streamed bank is exempt —
+    // resident under the pack's size is its whole point.
+    params.config.measured_resident = if (params.config.caps().streamed_weights)
+        resident_delta
+    else
+        @max(resident_delta, model_bytes);
     params.config.pinned_prefill_chunk = 0;
     // The served bound re-decides only when this load decided it: a remembered record keeps
     // its number — a reload's context never moves with the memory of that moment (#1365).

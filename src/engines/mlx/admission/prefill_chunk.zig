@@ -193,19 +193,12 @@ pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
 /// a process-wide read, so a second resident model cannot leak in): a reload under other memory pins the same
 /// width, and a pack whose static bill carries dequant or scratch headroom it never holds resident cannot size the
 /// chunk down behind it (the #1651 regression). 0 `measured_resident` (tests, headless paths, pre-weights) falls
-/// back to the static `resident_bill`, and a delta that comes out ABOVE the static bill is clamped to it: the
-/// `live_before`→weights window also holds init-live allocations that are not this pack's weights, and a bill
-/// bigger than the static one only ever narrows the pin — the #1694 finding.
-fn sizedResident(config: *const model_mod.ModelConfig) u64 {
-    if (config.measured_resident == 0) return config.resident_bill;
-    if (config.resident_bill == 0) return config.measured_resident;
-    return @min(config.measured_resident, config.resident_bill);
-}
-
+/// back to the static `resident_bill`; `ModelConfig.sizedResident` clamps a delta above the bill at the bill —
+/// the `live_before`→weights window also holds init-live allocations that are not this pack's weights (#1694).
 pub fn staticPrefillChunk(config: *const model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk != 0) return config.pinned_prefill_chunk;
     const kv_bits: u64 = defaultKvBits(config);
-    const resident = sizedResident(config);
+    const resident = config.sizedResident();
     // Which ask: the gated arch reads the resolved budget; every other arch reads the raw ask as before.
     const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
     // The override's precedence is the second gated input: ungated, `--prefill-chunk` still outranks the pin only at
@@ -227,7 +220,7 @@ pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
         if (config.longCtxGated() and explicitPrefillChunk() == 0) {
             const kv_bits: u64 = defaultKvBits(config);
             const hot_cache_ask = resolvedPrefixCacheMem();
-            const share_only = resolvePrefillChunk(config, kv_bits, contextCeiling(), sizedResident(config), 0, hot_cache_ask);
+            const share_only = resolvePrefillChunk(config, kv_bits, contextCeiling(), config.sizedResident(), 0, hot_cache_ask);
             if (share_only > config.pinned_prefill_chunk) {
                 log.info("[prefill] chunk {d} (ctx bar: the --ctx-size KV bill; share-only would allow {d})\n", .{ config.pinned_prefill_chunk, share_only });
             }
@@ -251,7 +244,7 @@ fn pinPasses(config: *model_mod.ModelConfig) void {
     if (config.passHooks() == null) return;
     const kv_bits: u64 = defaultKvBits(config);
     const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
-    const cap = prefillChunkCap(config, contextCeiling(), sizedResident(config), sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
+    const cap = prefillChunkCap(config, contextCeiling(), config.sizedResident(), sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
     const manual = manualServed(config);
     const context: u64 = if (manual > 0) manual else config.contextCap();
     const rows = config.passWidest(cap, context, explicitPrefillChunk(), config.pinned_prefill_chunk);

@@ -114,7 +114,7 @@ fn memoryLimitAt(config: *const model_mod.ModelConfig, pinned_chunk: u32) u32 {
         pinned_chunk,
     )));
     const ceiling = contextCeiling();
-    const resident = config.resident_bill;
+    const resident = config.sizedResident();
     const transient = prefillTransientReserve(config, kv_bits, chunk);
     return safeAutoContext(safeContextForBudget(
         ceiling,
@@ -313,6 +313,26 @@ test "the static memory limit prices the model's own resident bill under the sta
     try testing.expect(heavy < light);
     // The same inputs give the same number, whatever else the box holds.
     try testing.expectEqual(heavy, memoryLimitAt(&cfg, 2048));
+}
+
+test "the re-decided served context never shrinks under a lower measured resident (#1694)" {
+    const orig_reserve = system_vars.osReserveOverride().*;
+    defer system_vars.osReserveOverride().* = orig_reserve;
+    system_vars.osReserveOverride().* = 0;
+    var cfg = model_mod.ModelConfig{};
+    cfg.max_position_embeddings = 131072;
+    cfg.num_attention_heads = 8;
+    cfg.num_hidden_layers = 42;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 256;
+    cfg.resident_bill = contextCeiling() / 2;
+    // The pre-weights decide, billed on the static resident.
+    const static_ctx = memoryLimitAt(&cfg, 2048);
+    // The re-decide after the weights: the chunk pin may widen on the measured delta, but the context sizer
+    // must bill the same measured resident — the widened chunk's reserve never pairs with the static bill.
+    cfg.measured_resident = cfg.resident_bill / 2;
+    try testing.expectEqual(cfg.measured_resident, cfg.sizedResident());
+    try testing.expect(memoryLimitAt(&cfg, 2048) >= static_ctx);
 }
 
 test "getEffectiveContextLength uses ctx_size override" {

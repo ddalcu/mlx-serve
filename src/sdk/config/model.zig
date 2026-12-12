@@ -1313,6 +1313,16 @@ pub const ModelConfig = struct {
         return if (self.plugin) |b| b.parsed.caps else self.legacy.caps;
     }
 
+    /// The resident a sizer bills: the measured delta where it is lower, the static bill elsewhere — and the
+    /// static bill when no measurement exists. Both sizers (chunk pin, context limit) must bill the SAME
+    /// resident, or a widened chunk's reserve pairs with the static figure and the re-decided context
+    /// shrinks (#1694).
+    pub fn sizedResident(self: *const ModelConfig) u64 {
+        if (self.measured_resident == 0) return self.resident_bill;
+        if (self.resident_bill == 0) return self.measured_resident;
+        return @min(self.measured_resident, self.resident_bill);
+    }
+
     /// True when the full-attention layers are Multi-head Latent Attention
     /// (compressed KV latent + low-rank Q), not plain GQA projections.
     pub fn isMla(self: *const ModelConfig) bool {
