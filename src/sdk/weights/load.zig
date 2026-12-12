@@ -8,7 +8,7 @@ const log = @import("../util/log.zig");
 const resident = @import("resident.zig");
 const pd = @import("../util/pack_dir.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
-const env = @import("../../env.zig");
+const system = @import("../util/system.zig");
 const affineParamsFromGeometry = @import("../quant/params.zig").affineParamsFromGeometry;
 pub const Weights = resident.Weights;
 pub const loadWeightsFile = resident.loadWeightsFile;
@@ -22,9 +22,9 @@ pub fn loadWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
 /// How a load treats stored dtypes. `keep_f16`: a pack whose activation dtype
 /// is f16 (Prism Hadamard packs) keeps its f16 side tensors and tables as
 /// stored; narrowing them to bf16 drops 3 mantissa bits of every group scale.
-/// `dsv41` drops the vision/engram keys a text load does not read. `nocache` reads shards past the page
-/// cache (`nocache_reader`, default on; `MLX_SERVE_NOCACHE_LOAD=0` restores MLX's cached reader): a pack
-/// near the RAM size would have its weights compressed under the file cache.
+/// `dsv41` also reads past the page cache (`nocache_reader`): its weights all load at init, and a pack near the
+/// RAM size would have them compressed under the file cache. `nocache` opts any other load into the same reader;
+/// a directory load also takes it on its own when the shards it will open outweigh the memory that could cache them.
 /// `skip`: a tensor it names never enters the map (qwen4's embedded n-gram table, read from disk per lookup).
 /// Optional per-tensor key predicate passed by a plugin (`WeightHooks.keep_key`). When an index maps
 /// keys to shards, shards with zero kept keys are skipped before opening; boundary shards drop unkept
@@ -43,7 +43,7 @@ pub const LoadOpts = struct {
     keep_key: ?KeepKey = null,
     defer_qwen4_norms: bool = false,
     dsv41: bool = false,
-    nocache: bool = true,
+    nocache: bool = false,
     shard: []const u8 = "",
     owners: ?*const Owners = null,
     carriers: ?*const Carriers = null,
@@ -222,6 +222,12 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
         }
     }
 
+    // The reader choice is made once, before any shard opens: callers that always need uncached reads (dsv41,
+    // tensor-capable dist plugins) arrive with `nocache` set; for the rest, a pack whose shard bytes outweigh
+    // the memory that could hold them can never warm from the page cache — it only compresses what is resident.
+    const uncached = opts.nocache or packBytesBeatCache(packShardBytes(io, dir, referenced, kept_shards));
+    if (uncached and !opts.nocache) log.info("shards outweigh free memory; reading past the page cache\n", .{});
+
     var file_count: u32 = 0;
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
@@ -244,6 +250,7 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
         log.info("Loading {s}...\n", .{entry.name});
         var shard_opts = opts;
         shard_opts.shard = entry.name;
+        shard_opts.nocache = uncached;
         if (owners) |*o| {
             shard_opts.owners = o;
             shard_opts.carriers = &carriers;
@@ -262,6 +269,7 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
             log.info("Loading {s}...\n", .{name.*});
             var shard_opts = opts;
             shard_opts.shard = name.*;
+            shard_opts.nocache = uncached;
             if (owners) |_| shard_opts.carriers = &carriers;
             try loadSafetensorsFile(allocator, &weights, path, s, shard_opts);
             file_count += 1;
@@ -375,18 +383,37 @@ pub fn reportF16Narrowing() void {
     narrowed_1d = 0;
 }
 
-var nocache_load_env: ?bool = null;
-
-/// `MLX_SERVE_NOCACHE_LOAD=0` keeps MLX's cached reader; any other value reads past the page cache.
-fn nocacheWanted(raw: ?[*:0]const u8) bool {
-    return raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
+/// Total bytes of the `*.safetensors` shards this load will open: the dir's root files plus any
+/// index-named shards in a subdirectory (a ModelOpt `tensors/` layout). Only what the index and the
+/// kept-key filter let through counts — a shard the load skips is never read.
+fn packShardBytes(io: std.Io, dir: std.Io.Dir, referenced: ?std.StringHashMapUnmanaged(void), kept_shards: ?std.StringHashMapUnmanaged(void)) u64 {
+    var bytes: u64 = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        if (referenced) |r| if (!r.contains(entry.name)) continue;
+        if (kept_shards) |ks| if (!ks.contains(entry.name)) continue;
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        bytes += st.size;
+    }
+    if (referenced) |r| {
+        var kit = r.keyIterator();
+        while (kit.next()) |name| {
+            if (std.mem.indexOfScalar(u8, name.*, '/') == null or std.mem.indexOf(u8, name.*, "..") != null) continue;
+            if (kept_shards) |ks| if (!ks.contains(name.*)) continue;
+            const st = dir.statFile(io, name.*, .{}) catch continue;
+            bytes += st.size;
+        }
+    }
+    return bytes;
 }
 
-fn nocacheLoadEnabled() bool {
-    if (nocache_load_env) |v| return v;
-    const on = nocacheWanted(env.get(.MLX_SERVE_NOCACHE_LOAD));
-    nocache_load_env = on;
-    return on;
+/// A pack larger than the memory free to hold it can never stay cached — reading it cached would only
+/// compress the weights it just placed. On non-Metal hosts the cached reader is the only one anyway.
+fn packBytesBeatCache(pack_bytes: u64) bool {
+    if (comptime !builtin.os.tag.isDarwin()) return false;
+    return pack_bytes >= system.getAvailableMemBytes();
 }
 
 pub fn loadSafetensorsFile(
@@ -402,7 +429,7 @@ pub fn loadSafetensorsFile(
     var meta_map = mlx.mlx_map_string_to_string_new();
     defer _ = mlx.mlx_map_string_to_string_free(meta_map);
 
-    if (opts.nocache and nocacheLoadEnabled() and comptime builtin.os.tag.isDarwin())
+    if ((opts.dsv41 or opts.nocache) and comptime builtin.os.tag.isDarwin())
         try @import("nocache_reader.zig").loadSafetensors(&tensor_map, &meta_map, path, s)
     else
         try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path, s));
@@ -701,11 +728,32 @@ test "weights load: keep_key skips unowned shards before open and filters bounda
     try testing.expect(w.get("layers.0.w") == null);
 }
 
-test "weights load: nocache reads past the page cache by default, MLX_SERVE_NOCACHE_LOAD=0 restores the cached reader" {
-    try std.testing.expect(nocacheWanted(null));
-    try std.testing.expect(nocacheWanted("1"));
-    try std.testing.expect(nocacheWanted("on"));
-    try std.testing.expect(!nocacheWanted("0"));
+test "weights load: packShardBytes counts only the shards a load opens" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer root.close(io);
+    for ([_]struct { []const u8, usize }{ .{ "a.safetensors", 4096 }, .{ "b.safetensors", 2048 }, .{ "notes.txt", 512 } }) |f| {
+        var file = try tmp.dir.createFile(io, f[0], .{});
+        defer file.close(io);
+        try file.setLength(io, f[1]);
+    }
+    try std.testing.expectEqual(@as(u64, 6144), packShardBytes(io, root, null, null));
+    var keep: std.StringHashMapUnmanaged(void) = .empty;
+    defer keep.deinit(std.testing.allocator);
+    try keep.put(std.testing.allocator, "a.safetensors", {});
+    try std.testing.expectEqual(@as(u64, 4096), packShardBytes(io, root, null, keep));
+}
+
+test "weights load: the page-cache gate follows pack bytes against free memory" {
     const defaults: LoadOpts = .{};
-    try std.testing.expect(defaults.nocache);
+    try std.testing.expect(!defaults.nocache);
+    if (comptime builtin.os.tag.isDarwin()) {
+        const avail = system.getAvailableMemBytes();
+        try std.testing.expect(!packBytesBeatCache(1));
+        try std.testing.expect(!packBytesBeatCache(avail -| 1));
+        try std.testing.expect(packBytesBeatCache(avail));
+        try std.testing.expect(packBytesBeatCache(std.math.maxInt(u64)));
+    } else try std.testing.expect(!packBytesBeatCache(std.math.maxInt(u64)));
 }
