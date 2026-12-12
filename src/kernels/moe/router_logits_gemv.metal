@@ -16,8 +16,10 @@
 // Each slice writes its columns to the `rlg` scratch (the bits a Matmul would
 // have emitted), then one thread arrives on the row's `fctr` counter. The last
 // arriver falls through to the selection phase; the rest exit. The counter is
-// a persistent zeroed-once buffer: every call adds exactly SLICES increments,
-// so `old % SLICES == SLICES - 1` marks the last arriver of that call.
+// a fresh host-zeroed buffer per dispatch (the glm5 hc_pre shape): exactly
+// SLICES arrivals land on a zeroed cell, so `old == SLICES - 1` marks the last
+// arriver, and an aborted command buffer cannot strand a count that flips a
+// later call.
 {
   const uint slice = thread_position_in_grid.z;
   const uint sg = tid >> 5;
@@ -95,11 +97,11 @@
   // Arrival (the hc_pre_body pattern): the rlg stores above are relaxed
   // atomics, so they already sit at the L2 point of coherence; the seq_cst
   // device fence orders them before tid0's arrive-add, and the last
-  // arriver falls through while the rest exit. The counter is a
-  // persistent zeroed-once buffer: every call adds exactly SLICES
-  // increments per row, so old % SLICES == SLICES - 1 marks the last
-  // arriver; its trailing fence plus atomic loads acquire the siblings'
-  // rlg stores for the reload.
+  // arriver falls through while the rest exit. The counter is a fresh
+  // host-zeroed buffer per dispatch: exactly SLICES increments land on a
+  // zeroed cell, so old == SLICES - 1 marks the last arriver; its
+  // trailing fence plus atomic loads acquire the siblings' rlg stores
+  // for the reload.
   metal::atomic_thread_fence(mem_flags::mem_device,
       metal::memory_order_seq_cst, metal::thread_scope_device);
   threadgroup_barrier(mem_flags::mem_device);
@@ -109,7 +111,7 @@
             const_cast<device uint*>(fctr));
     const uint old = metal::atomic_fetch_add_explicit(
         &actr[row], 1u, metal::memory_order_relaxed);
-    ffin = (old % 8u == 7u) ? 1u : 0u;
+    ffin = (old == 7u) ? 1u : 0u; // ROUTER_FOLD_SLICES - 1
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (ffin == 0u) return;
