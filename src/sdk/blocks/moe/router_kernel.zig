@@ -62,7 +62,7 @@ pub const RouterMode = enum(u8) { softmax = 0, sigmoid_bias = 1, sigmoid_bias_gr
 /// 16 KiB of the 32 KiB budget.
 const ROUTER_MAX_EXPERTS: c_int = 2048;
 
-fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
+fn moeRouterSource(comptime mode: RouterMode, comptime fold: bool) [:0]const u8 {
     const logit_sel = mode == .logit_bias;
     const sigmoid = mode == .sigmoid_bias or mode == .sigmoid_bias_grouped or logit_sel;
     const grouped = mode == .sigmoid_bias_grouped;
@@ -72,8 +72,10 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             "threadgroup float rw[NE];\nthreadgroup float gs[NG];"
         else if (sigmoid)
             "threadgroup float rw[NE];"
+        else if (fold)
+            "threadgroup float ft[4 * 36];\nthreadgroup uint ffin;"
         else
-            "threadgroup float ft[4 * 36];",
+            "",
         if (gate)
             "threadgroup float gp[TG / 32];"
         else
@@ -93,8 +95,14 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             // prefill width and nothing measurable at decode.
 "for (uint e = tid; e < NE; e += TG) {\n" ++             kernelSource("kernels/moe/router_sigmoid_score.metal") ++ "\n  // kolibri1 selects on the raw logit + bias; the others on sigmoid + bias.\n  rk[e] = " ++ (if (logit_sel) "l" else "sg") ++ " + float(bias[e]);\n  rw[e] = sg;" ++ "\n}\n"
         else
-            "if (FOLD == 0) {\n  for (uint e = tid; e < NE; e += TG) {\n    rk[e] = float(logits[rbase + e]);\n  }\n}\n" ++
-                "else {\n" ++ kernelSource("kernels/moe/router_logits_gemv.metal") ++ "}\n",
+            if (fold)
+                // The fold's slice threadgroups publish their 32-column blocks
+                // to `rlg` and the last arriver falls through; the reload below
+                // is the same rk[] plane fill the plain kernel runs on `logits`.
+                kernelSource("kernels/moe/router_logits_gemv.metal") ++
+                    "\n  {\n    device metal::atomic_uint* arlg =\n        reinterpret_cast<device metal::atomic_uint*>(rlg);\n    for (uint e = tid; e < NE; e += TG) {\n      const size_t ai = rbase + e;\n      const uint pw = metal::atomic_load_explicit(\n          &arlg[ai >> 1], metal::memory_order_relaxed);\n      const ushort hw = (ai & 1) ? ushort(pw >> 16) : ushort(pw);\n      rk[e] = float(as_type<bfloat16_t>(hw));\n    }\n  }\n"
+            else
+                "for (uint e = tid; e < NE; e += TG) {\n    rk[e] = float(logits[rbase + e]);\n  }\n",
         if (gate)
             // Simdgroups 1.. take the shared-expert gate's dot while simdgroup 0 selects; their partials
             // meet after the selection, so the dot never waits on it nor the selection on the dot.
@@ -131,7 +139,10 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
         else
             // softmax(...) writes probabilities in the OUTPUT dtype, so the
             // per-expert rounding happens here, before the top-K sum.
-            "    w = float(TOUT(fast::exp(float(FOLD == 0 ? logits[rbase + myidx] : rk[myidx]) - smax) * snorm));",
+            if (fold)
+                "    w = float(TOUT(fast::exp(rk[myidx] - smax) * snorm));"
+            else
+                "    w = float(TOUT(fast::exp(float(logits[rbase + myidx]) - smax) * snorm));",
         if (sigmoid)
             // The hy3 chain sums FLOAT32 sigmoid scores, so the accumulator is
             // float — but still ascending, still sequential.
@@ -151,15 +162,18 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
     });
 }
 
-pub const ROUTER_SOURCES = [5][:0]const u8{ moeRouterSource(.softmax), moeRouterSource(.sigmoid_bias), moeRouterSource(.sigmoid_bias_grouped), moeRouterSource(.softmax_gate), moeRouterSource(.logit_bias) };
+pub const ROUTER_SOURCES = [5][:0]const u8{ moeRouterSource(.softmax, false), moeRouterSource(.sigmoid_bias, false), moeRouterSource(.sigmoid_bias_grouped, false), moeRouterSource(.softmax_gate, false), moeRouterSource(.logit_bias, false) };
+pub const ROUTER_FOLD_SOURCES = [2][:0]const u8{ moeRouterSource(.softmax, true), moeRouterSource(.softmax_gate, true) };
 const ROUTER_NAMES = [5][*:0]const u8{ "mlxserve_moe_router_softmax", "mlxserve_moe_router_sigmoid", "mlxserve_moe_router_sigmoid_grouped", "mlxserve_moe_router_softmax_gate", "mlxserve_moe_router_logit_bias" };
 var router_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
+const ROUTER_FOLD_NAMES = [2][*:0]const u8{ "mlxserve_moe_router_softmax_fold", "mlxserve_moe_router_softmax_gate_fold" };
+var router_fold_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 fn getMoeRouterKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
     const mi: usize = @backingInt(mode);
     if (router_kernels[mi]) |k| return k;
-    const softmax_inputs = [_][*:0]const u8{ "logits", "rx", "rw" };
-    const gate_inputs = [_][*:0]const u8{ "logits", "rx", "rw", "gx", "gw" };
+    const softmax_inputs = [_][*:0]const u8{"logits"};
+    const gate_inputs = [_][*:0]const u8{ "logits", "gx", "gw" };
     const sigmoid_inputs = [_][*:0]const u8{ "logits", "bias", "scale" };
     const input_names: []const [*:0]const u8 = switch (mode) {
         .softmax => &softmax_inputs,
@@ -185,6 +199,71 @@ fn getMoeRouterKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     router_kernels[mi] = kernel;
     return kernel;
+}
+
+/// The fold variant of `getMoeRouterKernel`: same selection/softmax body,
+/// but the logits arrive via the sliced GEMV above instead of a `logits` input,
+/// so the signature carries `rx`/`rw`, the per-row arrival counters `fctr`,
+/// and a `rlg` device-scratch output the last-arriving threadgroup reloads.
+fn getMoeRouterFoldKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
+    const fi: usize = if (mode == .softmax_gate) 1 else 0;
+    if (router_fold_kernels[fi]) |k| return k;
+    const softmax_inputs = [_][*:0]const u8{ "logits", "rx", "rw", "fctr" };
+    const gate_inputs = [_][*:0]const u8{ "logits", "rx", "rw", "gx", "gw", "fctr" };
+    const input_names: []const [*:0]const u8 = if (mode == .softmax_gate) &gate_inputs else &softmax_inputs;
+    const plain_outputs = [_][*:0]const u8{ "inds", "scores", "rlg" };
+    const gate_outputs = [_][*:0]const u8{ "inds", "scores", "glogit", "rlg" };
+    const output_names: []const [*:0]const u8 = if (mode == .softmax_gate) &gate_outputs else &plain_outputs;
+    const in_vec = mlx.mlx_vector_string_new_data(input_names.ptr, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(output_names.ptr, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        ROUTER_FOLD_NAMES[fi],
+        in_vec,
+        out_vec,
+        ROUTER_FOLD_SOURCES[fi],
+        "",
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    router_fold_kernels[fi] = kernel;
+    return kernel;
+}
+
+/// Slice threadgroups per row — matches gemv_t's one threadgroup per 32
+/// columns: the fold launches grid z = ROUTER_FOLD_SLICES, and the last
+/// arrival on `fctr[row]` runs the rest of the kernel.
+pub const ROUTER_FOLD_SLICES = 8;
+
+const FoldCtrSlot = struct {
+    key: usize = 0,
+    arr: mlx.mlx_array = .{ .ctx = null },
+};
+var fold_ctrs: [8]FoldCtrSlot = @splat(.{});
+var fold_ctr_next: usize = 0;
+
+/// Per-weight arrival counters for the fold's slice threadgroups, zeroed once
+/// and never reset: every launch adds exactly ROUTER_FOLD_SLICES increments to
+/// each row's cell, so `old % ROUTER_FOLD_SLICES == SLICES-1` always identifies
+/// the last arriver of the current call. Weight-pointer reuse is safe under
+/// the same invariant — every completed call leaves its cells a multiple of
+/// SLICES. Serving is single-stream per weight; two concurrent launches on
+/// the same router weight would share cells mid-flight.
+fn foldCtr(s: mlx.mlx_stream, w: mlx.mlx_array) !mlx.mlx_array {
+    const key = @intFromPtr(w.ctx);
+    for (&fold_ctrs) |*slot| {
+        if (slot.arr.ctx != null and slot.key == key) return slot.arr;
+    }
+    var ctr = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(ctr);
+    try mlx.check(mlx.mlx_zeros(&ctr, &[_]c_int{64}, 1, .uint32, s));
+    const slot = &fold_ctrs[fold_ctr_next];
+    fold_ctr_next = (fold_ctr_next + 1) % fold_ctrs.len;
+    if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
+    slot.* = .{ .key = key, .arr = ctr };
+    return ctr;
 }
 
 /// Threads per row. Selection needs a full simdgroup; phase 1 wants enough
@@ -233,6 +312,7 @@ const RouterCfgSlot = struct {
     scale_arr: mlx.mlx_array = .{ .ctx = null },
 };
 var router_cfg_cache: [5]RouterCfgSlot = .{ .{}, .{}, .{}, .{}, .{} };
+var router_fold_cfg_cache: [2]RouterCfgSlot = .{ .{}, .{} };
 
 pub var moe_router_fused_override: ?bool = null;
 var moe_router_engaged: bool = false;
@@ -286,7 +366,7 @@ pub fn moeRouterTopK(
         if (xsh.len < 2 or xsh.len > 4 or xsh[xsh.len - 1] != wsh[0]) return null;
         var xr: c_int = 1;
         for (xsh[0 .. xsh.len - 1]) |d| xr *= d;
-        if (xr < 1 or xr > 16) return null; // multi-row verified bit-identical through 16
+        if (xr < 1 or xr > 8) return null; // multi-row verified bit-identical through 8 (16 shows rare 1-ulp steel divergence)
         const ne = wsh[1];
         const fh = wsh[0];
         if (ne < k or ne < 4 or ne >= 1024 or ne > ROUTER_MAX_EXPERTS or fh < 256 or fh >= 16 * ne) return null;
@@ -348,7 +428,10 @@ pub fn moeRouterTopK(
         .gate_k = gate_k,
         .fold_h = fold_h,
     };
-    const slot = &router_cfg_cache[@backingInt(mode)];
+    const slot = if (fold != null)
+        &router_fold_cfg_cache[if (mode == .softmax_gate) 1 else 0]
+    else
+        &router_cfg_cache[@backingInt(mode)];
     if (slot.cfg.ctx == null or !std.meta.eql(slot.key, key)) {
         if (slot.cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(slot.cfg);
         if (slot.scale_arr.ctx != null) _ = mlx.mlx_array_free(slot.scale_arr);
@@ -364,15 +447,19 @@ pub fn moeRouterTopK(
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &[_]c_int{rows}, 1, out_dtype));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GK", gate_k));
         }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, tg, rows, 1));
+        if (fold != null) {
+            // The slice threadgroups' logits blocks land here; the finisher
+            // reloads them into rk[]. Same shape the removed Matmul produced.
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, lsh.ptr, @intCast(lsh.len), .bfloat16));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, tg, rows, if (fold != null) ROUTER_FOLD_SLICES else 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, tg, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "TOUT", out_dtype));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NE", num_experts));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NK", k));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TG", tg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NORM", @intFromBool(route_norm)));
-        if (!sigmoid_mode) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "FOLD", @intFromBool(fold != null)));
+        if (fold != null) {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "FH", fold_h));
         }
         if (mode == .sigmoid_bias_grouped) {
@@ -384,10 +471,16 @@ pub fn moeRouterTopK(
     }
     const config = slot.cfg;
 
-    const softmax_inputs = [_]mlx.mlx_array{ logits, if (fold) |f| f.x else logits, if (fold) |f| f.w else logits };
-    const gate_inputs = [_]mlx.mlx_array{ logits, if (fold) |f| f.x else logits, if (fold) |f| f.w else logits, if (gate) |gt| gt.x else logits, if (gate) |gt| gt.w else logits };
+    var fctr = mlx.mlx_array{ .ctx = null };
+    if (fold) |f| fctr = try foldCtr(s, f.w);
+    const softmax_inputs = [_]mlx.mlx_array{logits};
+    const gate_inputs = [_]mlx.mlx_array{ logits, if (gate) |gt| gt.x else logits, if (gate) |gt| gt.w else logits };
+    const softmax_fold_inputs = [_]mlx.mlx_array{ logits, if (fold) |f| f.x else logits, if (fold) |f| f.w else logits, fctr };
+    const gate_fold_inputs = [_]mlx.mlx_array{ logits, if (fold) |f| f.x else logits, if (fold) |f| f.w else logits, if (gate) |gt| gt.x else logits, if (gate) |gt| gt.w else logits, fctr };
     const sigmoid_inputs = [_]mlx.mlx_array{ logits, bias, slot.scale_arr };
-    const inputs_arr: []const mlx.mlx_array = switch (mode) {
+    const inputs_arr: []const mlx.mlx_array = if (fold != null)
+        (if (mode == .softmax_gate) &gate_fold_inputs else &softmax_fold_inputs)
+    else switch (mode) {
         .softmax => &softmax_inputs,
         .softmax_gate => &gate_inputs,
         .sigmoid_bias, .sigmoid_bias_grouped, .logit_bias => &sigmoid_inputs,
@@ -395,11 +488,12 @@ pub fn moeRouterTopK(
     const inputs_vec = mlx.mlx_vector_array_new_data(inputs_arr.ptr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
 
-    const kernel = try getMoeRouterKernel(mode);
+    const kernel = if (fold != null) try getMoeRouterFoldKernel(mode) else try getMoeRouterKernel(mode);
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, config, s));
-    if (mlx.mlx_vector_array_size(outputs_vec) != (if (mode == .softmax_gate) @as(usize, 3) else 2)) return error.MetalKernelBadOutputCount;
+    const want: usize = (if (mode == .softmax_gate) @as(usize, 3) else 2) + @intFromBool(fold != null);
+    if (mlx.mlx_vector_array_size(outputs_vec) != want) return error.MetalKernelBadOutputCount;
 
     var inds = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(inds);
@@ -411,6 +505,14 @@ pub fn moeRouterTopK(
     if (mode == .softmax_gate) {
         gate_logit = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_vector_array_get(&gate_logit, outputs_vec, 2));
+    }
+    if (fold != null) {
+        // rlg is internal scratch: the finisher reloads it into rk[] on the
+        // GPU; nothing CPU-side needs it. The op still materializes it when
+        // the shared outputs evaluate — freeing the handle is enough.
+        var rlg = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&rlg, outputs_vec, want - 1));
+        _ = mlx.mlx_array_free(rlg);
     }
 
     if (!moe_router_engaged) {
@@ -692,7 +794,9 @@ test "folded logits GEMV in the fused router is bit-identical to the Matmul it r
     // Multi-row parity: at S = 1 the Matmul arm is `gemv_t` (what the fold
     // replicates); at S > 1 gen-13 dispatches `steel_matmul`, yet its bf16
     // accumulation matches per-row `gemv_t` math bit-for-bit on M1 Ultra
-    // through S = 16, so the gate admits xr <= 16. If a future shape or
+    // through S = 8, so the gate admits xr <= 8; at 16 the steel tile
+    // config shifts accumulation order and rare columns land 1 ulp off.
+    // If a future shape or
     // arch breaks parity this fails loudly at the offending row count.
     if (mlx.cudaAvailable()) return;
     const s = mlx.gpuStream();
@@ -710,7 +814,7 @@ test "folded logits GEMV in the fused router is bit-identical to the Matmul it r
     const gw = try testRandUniformBf16(rnd, &.{H}, -0.02, 0.02, s);
     defer _ = mlx.mlx_array_free(gw);
 
-    inline for (.{ 1, 2, 4, 8, 16 }) |rows| {
+    inline for (.{ 2, 1, 4, 8 }) |rows| {
         const x = try testRandUniformBf16(rnd, &.{ 1, rows, H }, -4.0, 4.0, s);
         defer _ = mlx.mlx_array_free(x);
         const gx = try testRandUniformBf16(rnd, &.{ 1, rows, H }, -2.0, 2.0, s);
@@ -729,6 +833,19 @@ test "folded logits GEMV in the fused router is bit-identical to the Matmul it r
         defer _ = mlx.mlx_array_free(folded.norm_scores);
         defer _ = mlx.mlx_array_free(folded.gate_logit);
         try testing.expect(folded.gate_logit.ctx != null);
+        const folded2 = (try moeRouterTopK(s, x, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, .{ .x = x, .w = w })) orelse return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(folded2.inds);
+        defer _ = mlx.mlx_array_free(folded2.norm_scores);
+        defer _ = mlx.mlx_array_free(folded2.gate_logit);
+        {
+            const a = try allocator.alloc(f32, @intCast(rows * K));
+            defer allocator.free(a);
+            const b = try allocator.alloc(f32, @intCast(rows * K));
+            defer allocator.free(b);
+            try testReadF32(folded.inds, a, s);
+            try testReadF32(folded2.inds, b, s);
+            try testing.expectEqualSlices(f32, a, b);
+        }
 
         const kn: usize = @intCast(rows * K);
         inline for (.{ "inds", "norm_scores" }) |name| {
