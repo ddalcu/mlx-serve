@@ -20,6 +20,8 @@ const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMembe
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const QsaArmCounts = @import("qsa/arms.zig").QsaArmCounts;
 const ple = @import("ple.zig");
+const prompt_int8 = @import("w8a8.zig");
+const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Resident = @import("../../sdk/weights/resident.zig").Resident;
 const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const bill_mod = @import("bill.zig");
@@ -248,6 +250,20 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
         .expert_quant = config.of(ctx.parsed).expert_quant,
     });
+    errdefer m.trunk.deinit();
+    const requested = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
+    if (requested != .off) {
+        m.trunk.w8a8 = prompt_int8.Bank.init(&m.trunk, requested) catch |e| blk: {
+            log.warn("[qwen4-w8a8] keeping packed weights: {s}\n", .{@errorName(e)});
+            break :blk .{};
+        };
+        if (m.trunk.w8a8.mode != .off) {
+            try lane_qmm.setPrefillMode(@intFromPtr(m), if (requested == .experts) .w8a8_experts else .w8a8);
+            log.info("[qwen4-w8a8] lossy prefill armed ({s}, extra_bytes={d})\n", .{ @tagName(requested), m.trunk.w8a8.bytes });
+        }
+    } else if (@import("../../sdk/blocks/dit/w8a8.zig").w8a8State().qwen4 != .off) {
+        log.info("[qwen4-w8a8] declined by model layout, device, settings or memory budget\n", .{});
+    }
     m.trunk.prepare();
     m.split = BufferSplit.of(ctx.host, command_buffer_mb);
     return m;
@@ -255,6 +271,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    if (m.trunk.w8a8.mode != .off) lane_qmm.setInt8Prefill(@intFromPtr(m), false);
     m.split.follow(false);
     var it = m.recs.iterator();
     while (it.next()) |e| if (e.value_ptr.pending) |p| ple.releasePlePending(p);
@@ -601,16 +618,16 @@ fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
 }
 
 /// An n-gram table embedded in the shards is read from disk per lookup: never resident.
-fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    out.* = shards;
+fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     const c = config.of(p);
+    out.* = shards +| prompt_int8.resident(prompt_int8.requested(c, settings.slice()));
     if (!c.embedded_ngram) return .ok;
     var mc = toModelConfig(gpa, c, null) catch |e| return Verdict.named(.failed, @errorName(e));
     defer mc.deinit(gpa);
     const spec = model.qwen4EmbeddedSpec(&mc) catch |e| return Verdict.named(.failed, @errorName(e));
     const info = (@import("qwen4_exp.zig").inspectEmbedded(model_dir.slice(), spec) catch |e| return Verdict.named(.failed, @errorName(e))) orelse return .ok;
     if (info.payload_bytes > shards) return Verdict.named(.failed, "InvalidEmbeddedNgramTable");
-    out.* = shards - info.payload_bytes;
+    out.* -= info.payload_bytes;
     return .ok;
 }
 
@@ -775,4 +792,48 @@ test "qwen4_exp BufferSplit: only wide short-context batches on dual-die NAX rai
     try std.testing.expectEqual(@as(i32, 0), batchOps(.{ .dies = 2 }, &positions));
     positions[63] = 1024;
     try std.testing.expectEqual(@as(i32, 0), batchOps(ultra, &positions));
+}
+
+test "qwen4 W8A8 retains packed weights and honors accelerator refusal in the resident bill" {
+    const t = std.testing;
+    const w8 = @import("../../sdk/blocks/dit/w8a8.zig");
+    const old = w8.w8a8State().qwen4;
+    const nax = w8.nax_override;
+    defer {
+        w8.w8a8State().qwen4 = old;
+        w8.nax_override = nax;
+    }
+    var c = config.Config{
+        .num_hidden_layers = 40,
+        .hidden_size = 2048,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .quant_bits = 4,
+        .full_attention_interval = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+    };
+    const p: abi.Parsed = .{ .private = &c };
+    var bytes: u64 = 0;
+    w8.nax_override = true;
+    for ([_]w8.Qwen4Mode{ .off, .linears, .experts }, [_]u64{ 0, 1_407_754_240, 33_745_838_080 }) |mode, extra| {
+        w8.w8a8State().qwen4 = mode;
+        try t.expect(residentBytes(&p, .{}, .{}, 137, &bytes).isOk());
+        try t.expectEqual(137 + extra, bytes);
+    }
+    for ([_][]const u8{ "{\"accel\":false}", "{\"int8_prefill\":false}" }) |settings| {
+        try t.expect(residentBytes(&p, .{}, .of(settings), 137, &bytes).isOk());
+        try t.expectEqual(137, bytes);
+    }
+    w8.nax_override = false;
+    try t.expect(residentBytes(&p, .{}, .{}, 137, &bytes).isOk());
+    try t.expectEqual(137, bytes);
+    w8.nax_override = true;
+    c.hidden_size = 2560;
+    try t.expect(residentBytes(&p, .{}, .{}, 137, &bytes).isOk());
+    try t.expectEqual(137, bytes);
 }

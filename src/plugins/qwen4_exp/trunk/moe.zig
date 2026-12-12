@@ -597,7 +597,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             try mlx.check(mlx.mlx_astype(&indexed_lhs, lhs_idx, .uint32, self.s));
             break :blk try verifyIndexedExpertInput(self.s, x_flat, indexed_lhs, mlx.getShape(mw.switch_gate_w)[0]);
         } else null;
-        var fused_act: ?mlx.mlx_array = null;
+        const int8_tiles = try self.w8a8.scan(sorted_inds, self.s);
+        defer if (int8_tiles) |tiles| tiles.deinit();
+        var fused_act: ?mlx.mlx_array = if (int8_tiles) |tiles| try self.w8a8.expert(x_flat, mw.switch_gate_w, lhs_idx, tiles, self.s) else null;
         var mapped_gate: ?mlx.mlx_array = null;
         var mapped_up: ?mlx.mlx_array = null;
         errdefer {
@@ -611,7 +613,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         // gather_qmm falls back to per-row gather_qmv (re-reading shared experts once per row),
         // whereas sortedGateUpPrompt + sortedGatherPrompt (bm=32) read each active expert once.
         const nax_prompt_batched = !self.spec_capture_ssm and !row_block and total_inds >= 128 and gate_experts > 0 and total_inds * 2 >= gate_experts;
-        if (input_view == null and !self.verifyFeatureEnabled(.routing, skip_shared, B, S) and
+        if (fused_act == null and input_view == null and !self.verifyFeatureEnabled(.routing, skip_shared, B, S) and
             (row_block or nax_prompt_batched) and nax_available and gate_qp.mode == up_qp.mode and (gate_qp.mode == .affine or gate_qp.mode.isFp4()))
         {
             var x_tok = mlx.mlx_array_new();
@@ -733,7 +735,11 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             try verifyExpertReuse(self.s, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, sorted_inds)
         else
             null;
-        if (paired) |value| {
+        if (int8_tiles) |tiles| {
+            const out = try self.w8a8.expert(expert_act, mw.switch_down_w, null, tiles, self.s);
+            _ = mlx.mlx_array_free(down_3d);
+            down_3d = out;
+        } else if (paired) |value| {
             _ = mlx.mlx_array_free(down_3d);
             down_3d = value;
             verify_projection.mtp_verify_expert_pairs_calls +%= 1;

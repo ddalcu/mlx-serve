@@ -141,6 +141,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_plugin_kit.sh` **H** the kit builds `_example` and `_example_engine` from itself; `plugin new|check|fixture|install`; a kit-built dylib serves its pack, the engine its named folder
 
 **Architectures (live)**
+- `test_qwen4_w8a8.sh` **E** Qwen4-35B on NAX, packed decode and optional prompt projections with and without routed experts
 - `test_qwen4_head_quant.sh` **E** a gs 128 head in a gs 64 Qwen4 pack boots and answers · `test_qwen4_exp.sh` **E** Flash Next (external PLE or embedded `shards.N` / `shard_N`) · `test_qwen4_mtp_{padded_head,head_persist}.sh` **E** its MTP head
 - `test_qsa_nax_prefill.py` **R** QSA NAX prefill · `qsa_nax_precision.py` float64 QSA kernel oracle
 - `test_dsv4.sh` **E**, `test_dsv41.sh` **E** DeepSeek V4/V4.1 · `test_bailing_hybrid.sh` **E** Ling 3.0

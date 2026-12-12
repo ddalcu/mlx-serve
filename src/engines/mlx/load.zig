@@ -934,10 +934,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             var ns_buf: [128]u8 = undefined;
             var compose_buf: [224]u8 = undefined;
             var ids_buf: [64]u8 = undefined;
-            const int8 = if (xfm_ptr.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false;
+            const int8: lane_qmm.PrefillMode = if (xfm_ptr.plugin) |b| lane_qmm.prefillMode(@intFromPtr(b.model)) else .off;
             // A launch's adapters change what the stored K/V mean (runtime ones at least): the launch's
             // id joins the layout namespace, so each launch gets its own SSD root beside `base`.
-            const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8);
+            const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8) catch break :attach;
             const layout_ns: ?[]const u8 = blk: {
                 const ids = lora_stack.launchNamespace(&ids_buf, entry.path) orelse break :blk base_ns;
                 break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}", .{ base_ns orelse "", ids }) catch break :blk base_ns;
@@ -1055,7 +1055,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 /// this returns, so an idle model never leaves for an optional speed-up. An optional drafter is the preflight's to drop.
 fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
     const b = params.config.plugin orelse return billed;
-    if (scheduler_mod.skip_mem_preflight or params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
+    if (params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
+    if (@import("runtime/preflight.zig").accelOverCap(sch.io, params.config, billed, sch.registry.max_resident_mem))
+        return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
+    if (scheduler_mod.skip_mem_preflight) return billed;
     const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
     const with = billed + mtp_bytes + coarse_bytes;
     if (!memInsufficientForLoad(with, availForLoad(sch.io, with))) return billed;
@@ -1279,6 +1282,15 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     system.memoryOverrides().load_available = 4 << 30;
 
     const params = .{ .config = &config, .model_dir = dir, .mtp_enabled = false, .entry = .{ .id = @as([]const u8, "new") } };
+    try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
+    try testing.expect(config.accel_declined);
+    // The startup model enters here directly, without the scheduler's resident-cap check.
+    config.accel_declined = false;
+    system.memoryOverrides().load_available = 8 << 40;
+    system.memoryOverrides().device_working_set = 8 << 40;
+    sch.registry.max_resident_mem = 0;
+    try testing.expectEqual(billed, try fitAccel(&sch, params, billed));
+    sch.registry.max_resident_mem = 8 << 30;
     try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
     try testing.expect(config.accel_declined);
     try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
