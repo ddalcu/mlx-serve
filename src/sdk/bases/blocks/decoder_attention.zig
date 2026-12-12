@@ -13,6 +13,7 @@ const block = @import("../block.zig");
 const kv = @import("../kv.zig");
 const linear = @import("linear.zig");
 const slot_reads = @import("slot_reads.zig");
+const log = @import("../../util/log.zig");
 const qk_rope = @import("qk_rope.zig");
 const sliding = @import("sliding.zig");
 const attn256 = @import("../../blocks/attention/attn256.zig");
@@ -293,13 +294,41 @@ pub fn DecoderAttention(comptime opts: Options) type {
             const src = shared(w);
 
             const q_r = try g.reshape(try w.q.forward(g, x), &.{ n, s, geo.heads, geo.head_dim });
-            const q_n = if (w.q_norm.ctx != null) try g.rmsNorm(q_r, w.q_norm, c.shared.eps) else q_r;
-            const q_rope = try ropeDyn(g, try g.transpose(q_n, &perm), geo, offsets);
+            var own_k: Array = .{};
+            var own_v: Array = .{};
+            if (src == null) {
+                own_k = try w.k.forward(g, x);
+                own_v = if (opts.value_norm and w.k_eq_v) own_k else try w.v.forward(g, x);
+            }
+
+            // A multi-slot decode or verify at hd 128: one kernel norms, transposes and ropes q and
+            // k over all `n*s` rows (slot i's row j sits at `offsets[i]+j`). The declines mirror the
+            // single-slot arm — a value-normed layer keeps the composed chain and v's own norm.
+            var fused: ?[2]Array = null;
+            const has_vn = opts.value_norm and w.v_norm.ctx != null;
+            const kev = opts.value_norm and w.k_eq_v;
+            if (src == null and !kev and !geo.nope and geo.mscale == 1.0 and geo.ntk == null and n * s <= 32 and geo.head_dim == 128 and
+                w.q_norm.ctx != null and w.k_norm.ctx != null and !has_vn and c.mrope == null and qk_norm_rope.qkNormRopeFusedEnabled())
+            blk: {
+                const tab = qk_norm_rope.ropeAngleRowsDyn(g.s, geo.rope_dims, base(geo), geo.freqs, offsets, n, s, std.heap.c_allocator, geo.rope_scale) catch break :blk;
+                const ang = g.adopt(tab) catch break :blk;
+                fused = try qk_rope.fused128Rows(g, try g.reshape(q_r, &.{ 1, n * s, geo.heads * geo.head_dim }), try g.reshape(own_k, &.{ 1, n * s, geo.kv_heads * geo.head_dim }), w.q_norm, w.k_norm, ang, null, c.shared.eps_arr, geo.heads, geo.kv_heads, n * s, geo.rope_dims);
+                if (fused != null and !batched_fused_logged) {
+                    batched_fused_logged = true;
+                    log.info("[attn] batched fused QK-norm+RoPE engaged: n={d} s={d} rd={d}\n", .{ n, s, geo.rope_dims });
+                }
+            }
+
+            const q_rope = if (fused) |f| try dynRows(g, f[0], geo.heads, n, s, geo.head_dim) else blk: {
+                const q_n = if (w.q_norm.ctx != null) try g.rmsNorm(q_r, w.q_norm, c.shared.eps) else q_r;
+                break :blk try ropeDyn(g, try g.transpose(q_n, &perm), geo, offsets);
+            };
 
             if (src == null) {
-                const own_k = try w.k.forward(g, x);
-                const own_v = if (opts.value_norm and w.k_eq_v) own_k else try w.v.forward(g, x);
-                const kvs = try ownKv(w, c, n, own_k, own_v, DynRoper{ .geo = geo, .offsets = offsets });
+                const kvs: [2]Array = if (fused) |f|
+                    .{ try dynRows(g, f[1], geo.kv_heads, n, s, geo.head_dim), try g.transpose(try g.reshape(own_v, &.{ n, s, geo.kv_heads, geo.head_dim }), &perm) }
+                else
+                    try ownKv(w, c, n, own_k, own_v, DynRoper{ .geo = geo, .offsets = offsets });
                 try kv.appendRows(c, kvs[0], kvs[1], windowOf(w));
             }
 
@@ -349,6 +378,8 @@ const Roper = struct {
     }
 };
 
+var batched_fused_logged = false;
+
 const DynRoper = struct {
     geo: *const Geo,
     offsets: Array,
@@ -359,6 +390,12 @@ const DynRoper = struct {
 
 fn base(geo: *const Geo) mlx.mlx_optional_float {
     return .{ .value = geo.rope_base, .has_value = geo.freqs.ctx == null };
+}
+
+/// The fused kernel emits `[1, H, N*S, D]` (heads-major rows); the batched slot reads want
+/// `[N, H, S, D]` — the same elements re-laid, slots-major.
+fn dynRows(g: *Graph, a: Array, h: c_int, n: c_int, s: c_int, d: c_int) !Array {
+    return g.transpose(try g.reshape(a, &.{ h, n, s, d }), &.{ 1, 0, 2, 3 });
 }
 
 /// `x` `[B, H, S, D]` roped from `offset` (dynamic NTK's base for the positions it reaches).
