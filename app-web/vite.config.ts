@@ -13,6 +13,7 @@ export default defineConfig({
   // Svelte ships separate server/browser runtimes; tests need the browser one for effects.
   resolve: process.env.VITEST ? { conditions: ["browser"] } : undefined,
   server: { proxy },
-  build: { outDir: "../src/html", emptyOutDir: true, cssTarget: ["chrome120", "edge120", "firefox114", "safari16.4"], sourcemap: false, modulePreload: false },
+  // src/html also contains the standalone GLP page embedded by the Zig server.
+  build: { outDir: "../src/html", emptyOutDir: false, cssTarget: ["chrome120", "edge120", "firefox114", "safari16.4"], sourcemap: false, modulePreload: false },
   test: { environment: "happy-dom", setupFiles: ["./test/setup.ts"] },
 });

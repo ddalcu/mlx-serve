@@ -9,7 +9,7 @@ const model_mod = @import("../../sdk/config/model.zig");
 
 /// One vector of a model's list: its file, and the strength it applies at when the entry omits `alpha` (null = the
 /// file's own).
-pub const Entry = struct { path: []const u8, alpha: ?f32 = null };
+pub const Entry = struct { path: []const u8, alpha: ?f32 = null, enabled: bool = true };
 
 /// One entry of a model's list, resolved against the file on disk.
 pub const Row = struct {
@@ -82,14 +82,28 @@ pub fn listArm(model_dir: []const u8, config: *const model_mod.ModelConfig, io: 
     };
     defer parsed.deinit();
     if (parsed.value.len == 0) return null;
-    const rows = try allocator.alloc(Row, parsed.value.len);
+    // Disabled entries stay in the file (the UI keeps them for re-enabling)
+    // but never arm: the first ENABLED entry is what loads.
+    const enabled_count = blk: {
+        var n: usize = 0;
+        for (parsed.value) |e| {
+            if (e.enabled) n += 1;
+        }
+        break :blk n;
+    };
+    if (enabled_count == 0) return null;
+    const rows = try allocator.alloc(Row, enabled_count);
     defer allocator.free(rows);
     defer for (rows) |r| {
         allocator.free(r.path);
         allocator.free(r.problem);
     };
     var why: [512]u8 = undefined;
-    for (rows, parsed.value) |*r, e| {
+    var ri: usize = 0;
+    for (parsed.value) |e| {
+        if (!e.enabled) continue;
+        const r = &rows[ri];
+        ri += 1;
         r.* = .{ .path = try allocator.dupe(u8, e.path), .alpha = 0, .vector = null, .problem = "" };
         const v = try allocator.create(glp.Vector);
         r.vector = v;

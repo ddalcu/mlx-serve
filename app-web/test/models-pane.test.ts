@@ -24,9 +24,10 @@ describe("Models pane", () => {
 
   it("Use selects a model for chat, and marks it", async () => {
     ui = await mountApp({ hash: "#models", api: mockApi([chatModel, otherModel]) });
-    const use = () => ui!.qa<HTMLButtonElement>("#catalogue tbody button").map(text);
+    const useButtons = () => ui!.qa<HTMLButtonElement>('#catalogue tbody button[aria-label^="Select "]');
+    const use = () => useButtons().map(text);
     expect(use()).toEqual(["Selected", "Use"]);
-    await ui.click(ui.qa<HTMLButtonElement>("#catalogue tbody button")[1]!);
+    await ui.click(useButtons()[1]!);
     expect(ui.app.connection.selectedModel).toBe("m/other");
     expect(use()).toEqual(["Use", "Selected"]);
   });

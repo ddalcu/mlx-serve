@@ -135,7 +135,7 @@ class Client {
     );
   }
   async open(path: string, init: RequestInit = {}, options: RequestOptions = {}): Promise<OpenResponse> {
-    if (path !== "/metrics.json" && !/^\/(?!\/)[a-zA-Z0-9/_-]+$/.test(path))
+    if (path !== "/metrics.json" && !/^\/(?!\/)[a-zA-Z0-9/_-]+(?:\?[a-zA-Z0-9._~%!$&'()*+,;=:@/?-]*)?$/.test(path))
       throw new StudioError("protocol", t("Invalid API route."));
     const controller = new AbortController();
     const signals = [this.options.signal, options.signal].filter(

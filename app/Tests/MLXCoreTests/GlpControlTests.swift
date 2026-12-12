@@ -4,6 +4,18 @@ import XCTest
 /// GLP in Model Settings: JSON round-trip, default order, list edits and reload detection.
 final class GlpControlTests: XCTestCase {
 
+    func testDisabledVectorRoundTripsAndDefaultsTrue() {
+        let on = ModelOverride(json: ["glp": [["path": "/tmp/on.gguf"]]])
+        XCTAssertNil(on.glpVectors.first?.json["enabled"])   // true stays implicit
+
+        let off = ModelOverride(json: ["glp": [["path": "/tmp/off.gguf", "enabled": false]]])
+        XCTAssertEqual(off.glpVectors.first?.enabled, false)
+        XCTAssertEqual(off.glpVectors.first?.json["enabled"] as? Bool, false)
+
+        let round = ModelOverride(json: ["glp": off.glpVectors.map(\.json)])
+        XCTAssertEqual(round.glpVectors.first?.enabled, false)
+    }
+
     func testModelOverrideRoundTripsItsGlpList() {
         let original = ModelOverride(json: [
             "glp": [
