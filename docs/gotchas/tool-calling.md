@@ -403,3 +403,17 @@ every time, serial decode too (the model writes `{"name":"read_file"args":{"path
 `{}`. Fix: an unbalanced payload runs to its end tag (or the next call) and a body that does not parse ships the first
 `args` object that does (`salvageArgs`); a truncated one still ships `{}`. Guard: corpus `a payload missing the comma
 before args keeps its args`.
+
+### Token-id erasure and cross-family splitters corrupted prose quoting tags
+Defect: Qwen4 turns quoting `` `</think>` `` inside reasoning closed thinking early, spilled thought text into `content`,
+interleaved/re-emitted `reasoning_content` at stream end, or dropped tool calls; `thinking=false` transcriptions
+containing literal `<think>`, `</think>`, or Harmony `<|channel|>final<|message|>` truncated content. Cause: streaming
+discarded `token_id` before scanning UTF-8 for `</think>` and re-ran `normalizeEmbeddedThinkBlocks` + `splitThinkBlock`
+over post-split buffers, while `splitThinkBlockKeepingMarkup` ran every family's splitter unconditionally with
+`thinking=true`. Fix: scope splitters, normalizers, stop streams, and stream gates by `SplitDialect`
+(`dialectForTemplate` / `modelSplitDialect`), require a pos-0 opener for `.bare_think` when `thinking=false` and the
+prompt did not open a block, route atomic `.bare_think` models by `opener`/`closer` token ID in one pass
+(`AtomicThinkRouter` / `splitAtomicTokens` / `splitAtomicResponse`), and parse post-think tool calls through
+`parseToolCallsFromContent`. Guard: `AtomicThinkRouter`/`splitAtomicTokens`, `splitThinkBlockFor`,
+`resolveAtomicThink and splitAtomicResponse`, `parseToolCallsFromContent`, and the corpus `bare_think thinking=false
+and atomic routing` tests.

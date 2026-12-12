@@ -45,6 +45,7 @@ const parseRequestSeed = @import("../sampling.zig").parseRequestSeed;
 const clampJsonI32 = @import("../sampling.zig").clampJsonI32;
 const shouldParseToolCalls = @import("../../chat/tools/pipeline.zig").shouldParseToolCalls;
 const parseToolCallsForRequest = @import("../../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const parseToolCallsForRequestContent = @import("../../chat/tools/pipeline.zig").parseToolCallsForRequestContent;
 const toolParseText = @import("../../chat/tools/pipeline.zig").toolParseText;
 const getOrInitResponseStore = @import("store.zig").getOrInitResponseStore;
 const getEffectiveContextLength = @import("../admission.zig").getEffectiveContextLength;
@@ -59,14 +60,18 @@ const forcedReasoningBudget = @import("../../chat/reasoning/request.zig").forced
 const reasoningEffortFromWord = @import("../../chat/reasoning/request.zig").reasoningEffortFromWord;
 const resolveThinking = @import("../../chat/reasoning/request.zig").resolveThinking;
 const schemaMasksThinking = @import("../../chat/reasoning/request.zig").schemaMasksThinking;
+const modelSplitDialect = @import("../../chat/reasoning/request.zig").modelSplitDialect;
+const resolveAtomicThink = @import("../../chat/reasoning/request.zig").resolveAtomicThink;
+const splitAtomicResponse = @import("../../chat/reasoning/request.zig").splitAtomicResponse;
+const AtomicSplitResult = @import("../../chat/reasoning/request.zig").AtomicSplitResult;
 const requestCacheKey = @import("../request_text.zig").requestCacheKey;
 const echoModelName = @import("../request_text.zig").echoModelName;
 const requestPld = @import("../request_options.zig").requestPld;
 const StopStream = @import("../../chat/stops.zig").StopStream;
-const answerStopCut = @import("../../chat/stops.zig").answerStopCut;
+const answerStopCutFor = @import("../../chat/stops.zig").answerStopCutFor;
 const nonStreamingViaScheduler = @import("../submit.zig").nonStreamingViaScheduler;
 const emitConstrainedResponses = @import("../chat_completions.zig").emitConstrainedResponses;
-const splitConstrainedResponse = @import("../chat_completions.zig").splitConstrainedResponse;
+const splitConstrainedResponseFor = @import("../chat_completions.zig").splitConstrainedResponseFor;
 const StreamingTokenStream = @import("../chat_stream.zig").StreamingTokenStream;
 const requestEnableDrafter = @import("../request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("../request_options.zig").requestHasCompany;
@@ -903,6 +908,10 @@ fn handleResponsesInner(
     }
 
     var result: request_mod.GenerationResult = undefined;
+    var stream_atomic_active = false;
+    var stream_atomic_closed = false;
+    var stream_atomic_reasoning = std.ArrayList(u8).empty;
+    defer stream_atomic_reasoning.deinit(allocator);
     if (is_stream) {
         // Pick speculative-decoding mode for the streaming Responses path.
         const stream_mode = pickStreamMode(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
@@ -980,10 +989,17 @@ fn handleResponsesInner(
         // Prompt-derived, never flag-derived — see the chat streaming arm.
         const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
         const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
-        var in_think_block = opens_think and !constrained_proto;
+        const dialect = modelSplitDialect(lm);
+        const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
+        const atomic = if (constrained_proto) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
+        stream_atomic_active = atomic.active();
+        var atomic_stream = chat_mod.AtomicStream.init(atomic, enable_thinking, opens_think, active_has_tools, -1, true);
+        defer atomic_stream.deinit(allocator);
+        var in_think_block = opens_think and !constrained_proto and !atomic.active();
         var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
         defer if (delivery) |*d| d.deinit(allocator);
         var channel_armed = false; // the `<|channel>` marker that may open a Gemma 4 thought
+        var seen_plain_token = false;
         var think_buf = std.ArrayList(u8).empty;
         defer think_buf.deinit(allocator);
         var skipped_think_open = false;
@@ -991,9 +1007,11 @@ fn handleResponsesInner(
         var inkling_think = false;
         var live_output_index: u32 = 0;
         var tool_thought_open = active_has_tools;
-        var tool_think_scan: chat_mod.ThinkScan = .{};
+        var tool_think_scan: chat_mod.ThinkScan = .{ .dialect = dialect };
         var tool_gate_scan: chat_mod.ToolScan = .{};
-        var tool_reasoning_scan: chat_mod.ReasoningScan = .{};
+        var tool_reasoning_scan: chat_mod.ReasoningScan = .{ .dialect = dialect };
+        stop_stream.thinking = split_thinking;
+        stop_stream.dialect = dialect;
 
         while (true) {
             // A stop cut resolved on the previous token ends the turn here.
@@ -1031,8 +1049,12 @@ fn handleResponsesInner(
                 try token_ids_buf.append(allocator, token_id);
                 decode_buf.clearRetainingCapacity();
                 if (utf8_carry_len > 0) {
-                    try decode_buf.appendSlice(allocator, utf8_carry[0..utf8_carry_len]);
-                    utf8_carry_len = 0;
+                    if (atomic.active() and atomic.isBoundaryId(token_id)) {
+                        utf8_carry_len = 0;
+                    } else {
+                        try decode_buf.appendSlice(allocator, utf8_carry[0..utf8_carry_len]);
+                        utf8_carry_len = 0;
+                    }
                 }
                 const raw_start = decode_buf.items.len;
                 try decodeTokenAppend(allocator, lm, tok, token_id, &decode_buf);
@@ -1043,9 +1065,58 @@ fn handleResponsesInner(
                     utf8_carry_len = @intCast(tail);
                     decode_buf.shrinkRetainingCapacity(decode_buf.items.len - tail);
                 }
-                if (decode_buf.items.len == 0) continue;
+                if (decode_buf.items.len == 0) {
+                    if (atomic.active()) atomic_stream.noteCarryToken();
+                    continue;
+                }
                 break :blk decode_buf.items;
             } else try stop_stream.takeHeldInto(allocator, &decode_buf);
+
+            if (atomic.active()) {
+                const em = try atomic_stream.step(allocator, next_id, token_text);
+                if (em.reasoning.len > 0) {
+                    if (!streamed_reasoning_started) {
+                        streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
+                        streamed_reasoning_index = live_output_index;
+                        try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
+                        streamed_reasoning_started = true;
+                    }
+                    try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, em.reasoning);
+                    tool_reasoning_streamed = atomic_stream.reasoning_streamed;
+                }
+                if (em.thought_closed) {
+                    stream_atomic_closed = true;
+                    if (streamed_reasoning_started) live_output_index += 1;
+                }
+                if (!em.non_content) {
+                    var content_tok = em.content;
+                    if (stop_sequences.items.len > 0) {
+                        const fed = try stop_stream.feedInto(allocator, &raw_buf, content_tok, stop_sequences.items, null, &tok_buf);
+                        content_tok = fed.send;
+                        if (fed.stop != null) stopped = true;
+                        if (content_tok.len == 0) continue;
+                    } else try raw_buf.appendSlice(allocator, content_tok);
+                    if (!active_has_tools) {
+                        const vis = if (!streamed_message_started and atomic_stream.closed()) std.mem.trimStart(u8, content_tok, "\n ") else content_tok;
+                        if (vis.len > 0) {
+                            if (!streamed_message_started) {
+                                streamed_message_id = try responses_mod.makeId(stream.io, allocator, "msg");
+                                streamed_message_index = live_output_index;
+                                try emitResponsesMessageStart(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?);
+                                streamed_message_started = true;
+                            }
+                            try emitResponsesMessageDelta(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?, vis);
+                        }
+                    }
+                }
+                beatStreamKeepalive(stream, .sse_comment) catch {
+                    log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
+                    running.?.stream.cancel();
+                    client_gone = true;
+                    break;
+                };
+                continue;
+            }
 
             if (stop_sequences.items.len > 0) {
                 const fed = try stop_stream.feedInto(allocator, &raw_buf, token_text, stop_sequences.items, opens_think and !constrained_proto, &tok_buf);
@@ -1127,10 +1198,10 @@ fn handleResponsesInner(
                 // Detect close tag (</think>, <ctrl2>, <channel|>, or Inkling's
                 // <|end_message|>; a leading <|content_text|> is a DIRECT
                 // Inkling answer — close immediately with empty reasoning).
-                const tp = chat_mod.indexOfThinkCloseTag(think_buf.items, 0);
-                const cp = std.mem.indexOf(u8, think_buf.items, "<channel|>");
+                const tp = if (dialect == .any or dialect == .bare_think) chat_mod.indexOfThinkCloseTag(think_buf.items, 0) else null;
+                const cp = if (dialect == .any or dialect == .gemma) std.mem.indexOf(u8, think_buf.items, "<channel|>") else null;
                 const close_match: ?struct { pos: usize, len: usize } = blk: {
-                    if (std.mem.startsWith(u8, think_buf.items, "<|content_text|>")) break :blk .{ .pos = 0, .len = "<|content_text|>".len };
+                    if ((dialect == .any or dialect == .inkling) and std.mem.startsWith(u8, think_buf.items, "<|content_text|>")) break :blk .{ .pos = 0, .len = "<|content_text|>".len };
                     if (inkling_think) {
                         if (std.mem.indexOf(u8, think_buf.items, "<|end_message|>")) |p| break :blk .{ .pos = p, .len = "<|end_message|>".len };
                     }
@@ -1194,14 +1265,16 @@ fn handleResponsesInner(
                 // Skip Gemma 4 channel tags that may leak after the thinking block.
                 // A think block the MODEL opens: seeded like a template-injected one.
                 // Checked before the marker skip, which would swallow a bare `<think>`.
-                if (!streamed_message_started) if (chat_mod.modelThinkOpener(channel_armed, token_text)) |opener| {
+                const first_plain = !seen_plain_token;
+                seen_plain_token = true;
+                if (!streamed_message_started and (first_plain or split_thinking)) if (chat_mod.modelThinkOpenerFor(channel_armed, token_text, dialect)) |opener| {
                     channel_armed = false;
                     in_think_block = true;
                     try think_buf.appendSlice(allocator, opener);
                     continue;
                 };
-                if (chat_mod.isChannelMarkerToken(token_text)) {
-                    channel_armed = !streamed_message_started and std.mem.eql(u8, token_text, "<|channel>");
+                if (split_thinking and chat_mod.isChannelMarkerTokenFor(token_text, dialect)) {
+                    channel_armed = !streamed_message_started and (dialect == .any or dialect == .gemma) and std.mem.eql(u8, token_text, "<|channel>");
                     continue;
                 }
                 channel_armed = false;
@@ -1221,6 +1294,35 @@ fn handleResponsesInner(
                 try d.finish(allocator);
                 try emitConstrainedResponses(allocator, stream, seq_num, &streamed_reasoning_id, &streamed_reasoning_index, &streamed_reasoning_started, &streamed_message_id, &streamed_message_index, &streamed_message_started, d);
             }
+        }
+
+        if (!client_gone and atomic.active()) {
+            const tail_em = atomic_stream.finish();
+            if (tail_em.reasoning.len > 0) {
+                if (!streamed_reasoning_started) {
+                    streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
+                    streamed_reasoning_index = live_output_index;
+                    try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
+                    streamed_reasoning_started = true;
+                }
+                try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, tail_em.reasoning);
+                tool_reasoning_streamed = atomic_stream.reasoning_streamed;
+            }
+            if (tail_em.content.len > 0) {
+                try raw_buf.appendSlice(allocator, tail_em.content);
+                if (!active_has_tools) {
+                    if (!streamed_message_started) {
+                        streamed_message_id = try responses_mod.makeId(stream.io, allocator, "msg");
+                        streamed_message_index = live_output_index;
+                        try emitResponsesMessageStart(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?);
+                        streamed_message_started = true;
+                    }
+                    try emitResponsesMessageDelta(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?, tail_em.content);
+                }
+            }
+            // Hand off accumulated reasoning buffer to post-loop `output[]` assembly.
+            stream_atomic_reasoning = atomic_stream.reasoning_buf;
+            atomic_stream.reasoning_buf = .empty;
         }
 
         // Flush any remaining think buffer (no close tag found) as reasoning.
@@ -1268,42 +1370,64 @@ fn handleResponsesInner(
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
 
-    // ── apply stop sequences ──
+    // ── apply stop sequences & split thinking ──
     var final_text: []const u8 = result.text;
     var finish_reason = result.finish_reason;
     const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
-    if (answerStopCut(result.text, result.text.len, stop_sequences.items, opens_think and !constrained_proto)) |cut| {
-        final_text = result.text[0..cut.index];
-        finish_reason = "stop";
+    const dialect = modelSplitDialect(lm);
+    const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
+    const atomic = if (constrained_proto) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
+    const loop_trimmed = if (result.finish_details) |d| std.mem.eql(u8, d, "repetition_loop") else false;
+    var owned_atomic_content: ?[]u8 = null;
+    defer if (owned_atomic_content) |c| allocator.free(c);
+    const atomic_res: ?AtomicSplitResult = if (stream_atomic_active) blk: {
+        const r_trim = std.mem.trim(u8, stream_atomic_reasoning.items, "\n ");
+        const r_clean = if (has_tools) chat_mod.trimLeakedToolMarkup(r_trim) else r_trim;
+        const c_for_tools = if (stream_atomic_closed) std.mem.trimStart(u8, result.text, "\n ") else result.text;
+        const c_vis = if (has_tools) chat_mod.trimLeakedToolMarkup(c_for_tools) else c_for_tools;
+        break :blk AtomicSplitResult{
+            .split = .{ .reasoning_content = if (r_clean.len > 0) r_clean else null, .content = c_vis },
+            .content_for_tools = c_for_tools,
+            .final_text = result.text,
+        };
+    } else if (atomic.active())
+        splitAtomicResponse(allocator, lm, tok, result.text, result.token_ids, stop_sequences.items, enable_thinking, opens_think, !has_tools, loop_trimmed, atomic, &owned_atomic_content)
+    else
+        null;
+    var normalized_text: ?[]u8 = null;
+    defer if (normalized_text) |n| allocator.free(n);
+    if (atomic_res) |ar| {
+        final_text = ar.final_text;
+        if (ar.matched_stop != null) finish_reason = "stop";
+    } else {
+        if (answerStopCutFor(result.text, result.text.len, stop_sequences.items, opens_think and !constrained_proto, split_thinking, dialect)) |cut| {
+            final_text = result.text[0..cut.index];
+            finish_reason = "stop";
+        }
+        if (!constrained_proto and split_thinking) {
+            normalized_text = try chat_mod.normalizeEmbeddedThinkBlocksFor(allocator, final_text, dialect);
+            if (normalized_text) |n| final_text = n;
+        }
     }
 
     const status_str: []const u8 = if (std.mem.eql(u8, finish_reason, "length")) "incomplete" else "completed";
 
-    // Merge re-opened mid-text thought channels into the leading block so the
-    // split/parse below never leaks raw tags (Gemma 12B re-opens channels
-    // mid-turn). A span-routed constrained response skips this: its payload
-    // is authoritative and marker text inside it is DATA.
-    var normalized_text: ?[]u8 = null;
-    defer if (normalized_text) |n| allocator.free(n);
-    if (sampling.constraint == null or sampling.constraint.?.proto == null) {
-        normalized_text = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, final_text);
-        if (normalized_text) |n| final_text = n;
-    }
-
-    // ── split thinking & tool calls ──
-    // Reasoning the model actually generated is always delivered — the
-    // request's thinking flag shaped the PROMPT (chat.noThinkTailSuffix),
-    // never the delivery.
     var routed: ?rp_mod.Delivery = null;
     defer if (routed) |*d| d.deinit(allocator);
-    const think_split = try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, !has_tools, opens_think);
+    const think_split = if (atomic_res) |ar|
+        ar.split
+    else
+        try splitConstrainedResponseFor(allocator, &routed, sampling, final_text, result.constraint_payload_byte, !has_tools, opens_think, split_thinking, dialect);
     const reasoning_text: ?[]const u8 = think_split.reasoning_content;
     const visible_text: []const u8 = think_split.content;
 
     var tool_calls: ?[]chat_mod.ParsedToolCall = null;
     if (active_has_tools and shouldParseToolCalls(result.finish_details)) {
-        tool_calls = try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), active_tools_json, parallel_tool_calls_echo);
+        tool_calls = if (atomic_res) |ar|
+            try parseToolCallsForRequestContent(allocator, ar.content_for_tools, active_tools_json, parallel_tool_calls_echo)
+        else
+            try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), active_tools_json, parallel_tool_calls_echo);
     }
     defer if (tool_calls) |tcs| {
         for (tcs) |tc| {

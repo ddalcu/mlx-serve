@@ -38,6 +38,10 @@ const admitMtpForCtx = @import("request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const messageReasoningFromObj = @import("../chat/reasoning/request.zig").messageReasoningFromObj;
 const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
+const modelSplitDialect = @import("../chat/reasoning/request.zig").modelSplitDialect;
+const resolveAtomicThink = @import("../chat/reasoning/request.zig").resolveAtomicThink;
+const splitAtomicResponse = @import("../chat/reasoning/request.zig").splitAtomicResponse;
+const AtomicSplitResult = @import("../chat/reasoning/request.zig").AtomicSplitResult;
 const armThinkBound = @import("../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../chat/reasoning/request.zig").armToolForce;
 const resolveReasoningProtocol = @import("../chat/reasoning/request.zig").resolveReasoningProtocol;
@@ -53,6 +57,7 @@ const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinis
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const finishDetailsField = @import("../chat/tools/pipeline.zig").finishDetailsField;
 const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const parseToolCallsForRequestContent = @import("../chat/tools/pipeline.zig").parseToolCallsForRequestContent;
 const toolParseText = @import("../chat/tools/pipeline.zig").toolParseText;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const logStreamError = @import("../http/errors.zig").logStreamError;
@@ -75,7 +80,7 @@ const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const nChoicesRejectReason = @import("completions.zig").nChoicesRejectReason;
 const requestPld = @import("request_options.zig").requestPld;
-const answerStopCut = @import("../chat/stops.zig").answerStopCut;
+const answerStopCutFor = @import("../chat/stops.zig").answerStopCutFor;
 const visibleToolPreamble = @import("../chat/stops.zig").visibleToolPreamble;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
@@ -1050,6 +1055,10 @@ pub fn emitConstrainedResponses(a: std.mem.Allocator, stream: *Conn, seq: *u64, 
 }
 
 pub fn splitConstrainedResponse(allocator: std.mem.Allocator, routed: *?rp_mod.Delivery, sampling: request_mod.SamplingParams, text: []const u8, payload_byte: ?usize, keep_markup: bool, opened: bool) !chat_mod.ThinkSplit {
+    return splitConstrainedResponseFor(allocator, routed, sampling, text, payload_byte, keep_markup, opened, true, .any);
+}
+
+pub fn splitConstrainedResponseFor(allocator: std.mem.Allocator, routed: *?rp_mod.Delivery, sampling: request_mod.SamplingParams, text: []const u8, payload_byte: ?usize, keep_markup: bool, opened: bool, thinking: bool, dialect: chat_mod.SplitDialect) !chat_mod.ThinkSplit {
     if (sampling.constraint) |c| {
         if (c.proto) |p| {
             routed.* = rp_mod.Delivery.init(p);
@@ -1061,7 +1070,7 @@ pub fn splitConstrainedResponse(allocator: std.mem.Allocator, routed: *?rp_mod.D
             return .{ .reasoning_content = if (reasoning.len == 0) null else reasoning, .content = d.content.items };
         }
     }
-    return if (keep_markup) chat_mod.splitThinkBlockKeepingMarkup(text, true, opened) else chat_mod.splitThinkBlock(text, true, opened);
+    return if (keep_markup) chat_mod.splitThinkBlockKeepingMarkupFor(text, thinking, opened, dialect) else chat_mod.splitThinkBlockFor(text, thinking, opened, dialect);
 }
 
 fn handleNonStreamingGeneration(
@@ -1147,23 +1156,36 @@ fn handleNonStreamingGeneration(
     // still shows up here is real work the client gets to see.
     const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const dialect = modelSplitDialect(lm);
+    const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
+    const atomic = if (constrained_proto or speech != null) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
+    const loop_trimmed = if (result.finish_details) |d| std.mem.eql(u8, d, "repetition_loop") else false;
+    var owned_atomic_content: ?[]u8 = null;
+    defer if (owned_atomic_content) |c| allocator.free(c);
+    const atomic_res: ?AtomicSplitResult = if (atomic.active())
+        splitAtomicResponse(allocator, lm, tok, result.text, result.token_ids, stop_sequences, enable_thinking, opens_think, !has_tools, loop_trimmed, atomic, &owned_atomic_content)
+    else
+        null;
 
     var final_text: []const u8 = result.text;
     var finish_reason = result.finish_reason;
-    if (answerStopCut(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto)) |cut| {
-        final_text = result.text[0..cut.index];
-        finish_reason = "stop";
-    }
-
-    // Merge re-opened mid-text thought channels into the leading block so the
-    // split/parse below never leaks raw tags (Gemma 12B re-opens channels
-    // mid-turn). A span-routed constrained response skips this: its payload
-    // is authoritative and marker text inside it is DATA.
     var normalized_text: ?[]u8 = null;
     defer if (normalized_text) |n| allocator.free(n);
-    if (sampling.constraint == null or sampling.constraint.?.proto == null) {
-        normalized_text = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, final_text);
-        if (normalized_text) |n| final_text = n;
+    if (atomic_res) |ar| {
+        final_text = ar.final_text;
+        if (ar.matched_stop != null) finish_reason = "stop";
+    } else {
+        if (answerStopCutFor(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto, split_thinking, dialect)) |cut| {
+            final_text = result.text[0..cut.index];
+            finish_reason = "stop";
+        }
+        // Merge re-opened mid-text thought channels into the leading block so the
+        // split/parse below never leaks raw tags (Gemma 12B re-opens channels
+        // mid-turn). A span-routed constrained response or bare_think thinking-off turn skips this.
+        if (!constrained_proto and split_thinking) {
+            normalized_text = try chat_mod.normalizeEmbeddedThinkBlocksFor(allocator, final_text, dialect);
+            if (normalized_text) |n| final_text = n;
+        }
     }
 
     // Apply reasoning budget: truncate reasoning by token count
@@ -1173,7 +1195,12 @@ fn handleNonStreamingGeneration(
     defer if (budget_reasoning_allocated) allocator.free(budget_truncated_reasoning.?);
 
     if (enable_thinking and reasoning_budget >= 0) {
-        const think_split = if (has_tools) chat_mod.splitThinkBlock(final_text, true, opens_think) else chat_mod.splitThinkBlockKeepingMarkup(final_text, true, opens_think);
+        const think_split = if (atomic_res) |ar|
+            ar.split
+        else if (has_tools)
+            chat_mod.splitThinkBlockFor(final_text, true, opens_think, dialect)
+        else
+            chat_mod.splitThinkBlockKeepingMarkupFor(final_text, true, opens_think, dialect);
         if (think_split.reasoning_content) |reasoning| {
             // Count tokens in reasoning by encoding it
             const reasoning_ids = try tok.encode(allocator, reasoning);
@@ -1195,7 +1222,10 @@ fn handleNonStreamingGeneration(
     // Check for tool calls in the output
     if (has_tools and shouldParseToolCalls(result.finish_details)) {
         log.debug("  checking {d} bytes of generated text for tool calls\n", .{final_text.len});
-        const found_calls = try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), tools_json, allow_parallel_tools);
+        const found_calls = if (atomic_res) |ar|
+            try parseToolCallsForRequestContent(allocator, ar.content_for_tools, tools_json, allow_parallel_tools)
+        else
+            try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), tools_json, allow_parallel_tools);
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {
@@ -1231,9 +1261,7 @@ fn handleNonStreamingGeneration(
             }
             try tc_buf.appendSlice(allocator, "]");
 
-            // Reasoning is delivered whenever the model produced it — the
-            // request's thinking flag shaped the prompt, not the delivery.
-            const tc_think_split = chat_mod.splitThinkBlock(final_text, true, opens_think);
+            const tc_think_split = if (atomic_res) |ar| ar.split else chat_mod.splitThinkBlockFor(final_text, split_thinking, opens_think, dialect);
             var tc_reasoning_json: []const u8 = "";
             var tc_reasoning_allocated = false;
             {
@@ -1279,7 +1307,10 @@ fn handleNonStreamingGeneration(
     // stripped (tokens we discarded still counted against tok/s).
     var routed: ?rp_mod.Delivery = null;
     defer if (routed) |*d| d.deinit(allocator);
-    const think_split = try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, !has_tools, opens_think);
+    const think_split = if (atomic_res) |ar|
+        ar.split
+    else
+        try splitConstrainedResponseFor(allocator, &routed, sampling, final_text, result.constraint_payload_byte, !has_tools, opens_think, split_thinking, dialect);
     const content_text = think_split.content;
 
     const escaped = jsonEscapeOrEmpty(allocator, content_text);

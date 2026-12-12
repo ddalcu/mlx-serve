@@ -3,6 +3,7 @@
 const std = @import("std");
 
 const ThinkSplit = @import("think_tags.zig").ThinkSplit;
+const SplitDialect = @import("think_tags.zig").SplitDialect;
 const CTRL_THINK_OPEN = @import("think_tags.zig").CTRL_THINK_OPEN;
 const CTRL_THINK_CLOSE = @import("think_tags.zig").CTRL_THINK_CLOSE;
 const CTRL_TURN_END = @import("think_tags.zig").CTRL_TURN_END;
@@ -23,14 +24,29 @@ pub const INKLING_INVOKE_TAG = "<|content_invoke_tool_json|>";
 /// exact-match filtering at the delta level is complete — a marker can't be
 /// split across deltas. Shared by every streaming surface's flush path.
 pub fn isChannelMarkerToken(tt: []const u8) bool {
-    return std.mem.eql(u8, tt, "<|channel>") or std.mem.eql(u8, tt, "<channel|>") or
-        std.mem.eql(u8, tt, "<think>") or std.mem.eql(u8, tt, "</think>") or
-        std.mem.eql(u8, tt, CTRL_THINK_OPEN) or std.mem.eql(u8, tt, CTRL_THINK_CLOSE) or
-        std.mem.eql(u8, tt, CTRL_TURN_END) or
-        std.mem.eql(u8, tt, INKLING_TEXT_TAG) or std.mem.eql(u8, tt, INKLING_END_TAG) or
-        std.mem.eql(u8, tt, INKLING_MODEL_TAG) or std.mem.eql(u8, tt, INKLING_THINKING_TAG) or
-        std.mem.eql(u8, tt, MUSE_START_TAG) or std.mem.eql(u8, tt, MUSE_MSG_TAG) or
-        std.mem.eql(u8, tt, MUSE_EOM_TAG) or std.mem.eql(u8, tt, MUSE_EOT_TAG);
+    return isChannelMarkerTokenFor(tt, .any);
+}
+
+pub fn isChannelMarkerTokenFor(tt: []const u8, dialect: SplitDialect) bool {
+    return switch (dialect) {
+        .any => std.mem.eql(u8, tt, "<|channel>") or std.mem.eql(u8, tt, "<channel|>") or
+            std.mem.eql(u8, tt, "<think>") or std.mem.eql(u8, tt, "</think>") or
+            std.mem.eql(u8, tt, CTRL_THINK_OPEN) or std.mem.eql(u8, tt, CTRL_THINK_CLOSE) or
+            std.mem.eql(u8, tt, CTRL_TURN_END) or
+            std.mem.eql(u8, tt, INKLING_TEXT_TAG) or std.mem.eql(u8, tt, INKLING_END_TAG) or
+            std.mem.eql(u8, tt, INKLING_MODEL_TAG) or std.mem.eql(u8, tt, INKLING_THINKING_TAG) or
+            std.mem.eql(u8, tt, MUSE_START_TAG) or std.mem.eql(u8, tt, MUSE_MSG_TAG) or
+            std.mem.eql(u8, tt, MUSE_EOM_TAG) or std.mem.eql(u8, tt, MUSE_EOT_TAG),
+        .bare_think => std.mem.eql(u8, tt, "<think>") or std.mem.eql(u8, tt, "</think>") or
+            std.mem.eql(u8, tt, CTRL_THINK_OPEN) or std.mem.eql(u8, tt, CTRL_THINK_CLOSE) or
+            std.mem.eql(u8, tt, CTRL_TURN_END),
+        .gemma => std.mem.eql(u8, tt, "<|channel>") or std.mem.eql(u8, tt, "<channel|>"),
+        .inkling => std.mem.eql(u8, tt, INKLING_TEXT_TAG) or std.mem.eql(u8, tt, INKLING_END_TAG) or
+            std.mem.eql(u8, tt, INKLING_MODEL_TAG) or std.mem.eql(u8, tt, INKLING_THINKING_TAG),
+        .muse => std.mem.eql(u8, tt, MUSE_START_TAG) or std.mem.eql(u8, tt, MUSE_MSG_TAG) or
+            std.mem.eql(u8, tt, MUSE_EOM_TAG) or std.mem.eql(u8, tt, MUSE_EOT_TAG),
+        .harmony => false,
+    };
 }
 
 /// Strip a leading `<|message_model|>` (and, on raw completions, a leading

@@ -35,14 +35,25 @@ const parseHermesToolCall = @import("hermes.zig").parseHermesToolCall;
 const parseMiniCpm5ToolCalls = @import("minicpm5.zig").parseMiniCpm5ToolCalls;
 const parseCtrlToolCalls = @import("ctrl_tags.zig").parseCtrlToolCalls;
 
-/// Parse tool calls from model output text.
+/// Parse tool calls from model output text, stripping a leading think block if present.
 pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
+    return parseToolCallsInner(allocator, text, true);
+}
+
+/// Parse tool calls from post-think content whose reasoning block was already stripped.
+pub fn parseToolCallsFromContent(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
+    return parseToolCallsInner(allocator, text, false);
+}
+
+fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_think: bool) !?[]ParsedToolCall {
     // Strip thinking blocks if present
     var effective_text = text;
-    if (indexOfChannelCloseTag(text, 0)) |end| {
-        effective_text = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
-    } else if (indexOfThinkCloseTag(text, 0)) |close| {
-        effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
+    if (strip_think) {
+        if (indexOfChannelCloseTag(text, 0)) |end| {
+            effective_text = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
+        } else if (indexOfThinkCloseTag(text, 0)) |close| {
+            effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
+        }
     }
 
     var calls = std.ArrayList(ParsedToolCall).empty;
@@ -1423,5 +1434,25 @@ test "parseToolCalls: a Gemma <channel|> inside a hermes parameter value is payl
         try testing.expectEqual(@as(usize, 1), calls.len);
         try testing.expectEqualStrings("Edit", calls[0].name);
         try testing.expect(std.mem.indexOf(u8, calls[0].arguments, "<channel|>") != null);
+    }
+}
+
+test "parseToolCallsFromContent: literal </think> or <channel|> after a tool call does not drop the call" {
+    const allocator = testing.allocator;
+    const call = "<tool_call>\n<function=Read>\n<parameter=path>\nAGENTS.md\n</parameter>\n</function>\n</tool_call>";
+    for ([_][]const u8{
+        call ++ "\nCloses with </think>.",
+        call ++ "\nGemma closes with <channel|>.",
+    }) |text| {
+        const calls = (try parseToolCallsFromContent(allocator, text)) orelse return error.ExpectedToolCall;
+        defer {
+            for (calls) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(calls);
+        }
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("Read", calls[0].name);
     }
 }
