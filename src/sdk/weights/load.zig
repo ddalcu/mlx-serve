@@ -225,7 +225,8 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
     // The reader choice is made once, before any shard opens: callers that always need uncached reads (dsv41,
     // tensor-capable dist plugins) arrive with `nocache` set; for the rest, a pack whose shard bytes outweigh
     // the memory that could hold them can never warm from the page cache — it only compresses what is resident.
-    const uncached = opts.nocache or packBytesBeatCache(packShardBytes(io, dir, referenced, kept_shards));
+    const uncached = opts.nocache or (builtin.os.tag.isDarwin() and
+        packBytesBeatCache(packShardBytes(io, dir, referenced, kept_shards), system.getAvailableMemBytes()));
     if (uncached and !opts.nocache) log.info("shards outweigh free memory; reading past the page cache\n", .{});
 
     var file_count: u32 = 0;
@@ -410,10 +411,9 @@ fn packShardBytes(io: std.Io, dir: std.Io.Dir, referenced: ?std.StringHashMapUnm
 }
 
 /// A pack larger than the memory free to hold it can never stay cached — reading it cached would only
-/// compress the weights it just placed. On non-Metal hosts the cached reader is the only one anyway.
-fn packBytesBeatCache(pack_bytes: u64) bool {
-    if (comptime !builtin.os.tag.isDarwin()) return false;
-    return pack_bytes >= system.getAvailableMemBytes();
+/// compress the weights it just placed. Only Darwin has the uncached reader, so the caller asks there alone.
+fn packBytesBeatCache(pack_bytes: u64, avail_bytes: u64) bool {
+    return pack_bytes >= avail_bytes;
 }
 
 pub fn loadSafetensorsFile(
@@ -749,11 +749,9 @@ test "weights load: packShardBytes counts only the shards a load opens" {
 test "weights load: the page-cache gate follows pack bytes against free memory" {
     const defaults: LoadOpts = .{};
     try std.testing.expect(!defaults.nocache);
-    if (comptime builtin.os.tag.isDarwin()) {
-        const avail = system.getAvailableMemBytes();
-        try std.testing.expect(!packBytesBeatCache(1));
-        try std.testing.expect(!packBytesBeatCache(avail -| 1));
-        try std.testing.expect(packBytesBeatCache(avail));
-        try std.testing.expect(packBytesBeatCache(std.math.maxInt(u64)));
-    } else try std.testing.expect(!packBytesBeatCache(std.math.maxInt(u64)));
+    const avail: u64 = 24 << 30;
+    try std.testing.expect(!packBytesBeatCache(1, avail));
+    try std.testing.expect(!packBytesBeatCache(avail - 1, avail));
+    try std.testing.expect(packBytesBeatCache(avail, avail));
+    try std.testing.expect(packBytesBeatCache(std.math.maxInt(u64), avail));
 }
