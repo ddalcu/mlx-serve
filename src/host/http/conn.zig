@@ -108,6 +108,7 @@ pub const Conn = struct {
         c.client = .other;
         c.priority = false;
         c.clearAblation();
+        tuneSocket(stream.socket.handle);
         c.write_state = stream.writer(io, &c.write_buf);
         c.read_state = stream.reader(io, &c.read_buf);
         c.ws_mode = null;
@@ -118,6 +119,19 @@ pub const Conn = struct {
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
         c.heartbeat = .{ .last_write_ms = nowMsMonotonic(io) };
+    }
+
+    /// Disable Nagle (`TCP_NODELAY`) on accepted HTTP sockets so back-to-back SSE
+    /// frames flush without waiting on peer ACKs, and suppress `SIGPIPE` on Darwin.
+    /// Errors (e.g. AF_UNIX socketpairs in unit tests) are ignored.
+    fn tuneSocket(handle: std.Io.net.Socket.Handle) void {
+        if (comptime builtin.os.tag == .windows) return;
+        if (handle < 0) return;
+        const one: c_int = 1;
+        _ = std.c.setsockopt(handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &one, @sizeOf(c_int));
+        if (comptime builtin.os.tag.isDarwin()) {
+            _ = std.c.setsockopt(handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+        }
     }
 
     /// Replaces the previous request's client, so a request without a User-Agent never inherits it.
@@ -566,5 +580,32 @@ test "Conn: a request's X-Ablation line rides both response heads, and the next 
         try testing.expect(std.mem.indexOf(u8, got, "secret-value") == null);
         conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n");
         try testing.expect(conn.ablation_key == null and conn.ablation == null and conn.ablationHeader().len == 0);
+    }
+}
+
+test "Conn.init enables TCP_NODELAY (and SO_NOSIGPIPE on Darwin) on accepted TCP sockets" {
+    if (comptime builtin.os.tag == .windows) return;
+    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(testing.io, .{ .reuse_address = true });
+    defer listener.deinit(testing.io);
+
+    var client = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
+    defer client.close(testing.io);
+    const accepted = try listener.accept(testing.io);
+
+    var conn: Conn = undefined;
+    Conn.init(&conn, accepted, testing.io);
+    defer conn.stream.close(testing.io);
+
+    var nodelay: c_int = 0;
+    var opt_len: std.posix.socklen_t = @sizeOf(c_int);
+    try testing.expectEqual(@as(c_int, 0), std.c.getsockopt(conn.stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &nodelay, &opt_len));
+    try testing.expect(nodelay != 0);
+
+    if (comptime builtin.os.tag.isDarwin()) {
+        var nosigpipe: c_int = 0;
+        opt_len = @sizeOf(c_int);
+        try testing.expectEqual(@as(c_int, 0), std.c.getsockopt(conn.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, &nosigpipe, &opt_len));
+        try testing.expect(nosigpipe != 0);
     }
 }
