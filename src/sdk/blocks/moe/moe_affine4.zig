@@ -280,7 +280,7 @@ pub fn gateupRowsForDecode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: 
     }
     const gbind = if (views) |v| v.gate else gate;
     const ubind = if (views) |v| v.up else up;
-    return try apply(gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", 0 }, .{ "BITS", bits } }, s);
+    return try apply(gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", 0 }, .{ "BITS", bits }, .{ "SBITS", bits }, .{ "SGS", gs } }, s);
 }
 
 fn gateUpTile(rows: c_int, inter: c_int, bits: c_int, solo_dual_nax: bool) c_int {
