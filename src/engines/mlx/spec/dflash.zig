@@ -45,6 +45,7 @@ const sliceProbRow = @import("../sampling/spec_sampling.zig").sliceProbRow;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
 
+
 fn embedTrunk(ctx: *const anyopaque, ids: mlx.mlx_array) anyerror!mlx.mlx_array {
     const xfm: *const transformer_mod.Transformer = @ptrCast(@alignCast(ctx));
     return xfm.rawEmbedding(ids);
@@ -1529,6 +1530,7 @@ test "dflash sliding-window prefill skip matches full capture on first draft blo
     try testing.expectEqual(step_full.accepted_tokens, skip_acc);
 }
 
+
 test "lilicorr missing restored anchor takes a plain round and recovers it" {
     if (mlx.noGpuBackend()) return;
     const a = testing.allocator;
@@ -1933,6 +1935,7 @@ test "dflash: the round policy runs plain rounds between drafted ones, the strea
     _ = try policyArm(.{ .v2 = true, .trust = true, .sampled = true }, &serial);
 }
 
+
 test "dflash: lazy width planner probes wider on full-accept streak and jumps to m_draft on high acceptance" {
     var pol: DflashPol = .{};
     const m_draft: u32 = 7;
@@ -2013,8 +2016,7 @@ test "dflash: pre-append plus truncate rollback leaves assistant cache bit-ident
     // Path A: pre-append all bs rows, eval, then O(1) truncate to n_commit.
     try dflash_mod.appendContext(&dm, &ctx_pre, caps, 0);
     {
-        const ev = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(ev);
+        const ev = mlx.mlx_vector_array_new(); defer _ = mlx.mlx_vector_array_free(ev);
         ctx_pre.appendEvalArrays(ev);
         try mlx.check(mlx.mlx_eval(ev));
     }
@@ -2023,8 +2025,7 @@ test "dflash: pre-append plus truncate rollback leaves assistant cache bit-ident
     // Path B: reference sliced append of only n_commit rows.
     try dflash_mod.appendContext(&dm, &ctx_ref, sliced, 0);
     {
-        const ev = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(ev);
+        const ev = mlx.mlx_vector_array_new(); defer _ = mlx.mlx_vector_array_free(ev);
         ctx_ref.appendEvalArrays(ev);
         try mlx.check(mlx.mlx_eval(ev));
     }
@@ -2037,18 +2038,15 @@ test "dflash: pre-append plus truncate rollback leaves assistant cache bit-ident
     for (noise_f, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.1;
     const n_raw = mlx.mlx_array_new_data(noise_f.ptr, &[_]c_int{ 1, noise_ids.len, h }, 3, .float32);
     defer _ = mlx.mlx_array_free(n_raw);
-    var noise = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(noise);
+    var noise = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(noise);
     try mlx.check(mlx.mlx_astype(&noise, n_raw, .bfloat16, s));
 
     const y_pre = try dflash_mod.forwardBlock(&dm, &ctx_pre, noise, @intCast(n_commit));
     defer _ = mlx.mlx_array_free(y_pre);
     const y_ref = try dflash_mod.forwardBlock(&dm, &ctx_ref, noise, @intCast(n_commit));
     defer _ = mlx.mlx_array_free(y_ref);
-    var a32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(a32);
-    var b32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(b32);
+    var a32 = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(a32);
+    var b32 = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(b32);
     try mlx.check(mlx.mlx_astype(&a32, y_pre, .float32, s));
     try mlx.check(mlx.mlx_astype(&b32, y_ref, .float32, s));
     try mlx.check(mlx.mlx_array_eval(a32));

@@ -100,6 +100,7 @@ pub fn dflashGateShouldDisable(attempted: u64, accepted: u64, min_avg: f32) bool
 pub const YIELD_GATE_WARMUP: u64 = 8;
 pub const YIELD_GATE_MIN_YIELD: f32 = 0.25;
 
+
 pub fn yieldGateShouldDisable(steps_total: u64, accepted: u64) bool {
     if (steps_total < YIELD_GATE_WARMUP) return false;
     const yield_rate = @as(f32, @floatFromInt(accepted)) /
@@ -194,6 +195,7 @@ pub fn dflashRetireMtpStandby(self: *Generator, allocator: std.mem.Allocator) !v
 }
 
 // ── tests ──
+
 
 test "Generator.runtimeGateShouldDisable below warmup never trips" {
     // Even with zero accepts, before the warmup count we trust the prompt-time
