@@ -579,7 +579,8 @@ pub const Dsv41Model = struct {
     /// A batched decode call runs over the batch what each state took a launch for: the rows are roped in one launch a
     /// kernel at each row's own position, the states' attention is one launch a run of states
     /// (`dkern.attn.usersPartials`), and a layer reads the stream the layer before wrote where no state changed its
-    /// rows. Every kernel works a row at a time, so each row gets its own launch's words. Null: a launch a state.
+    /// rows. Every kernel works a row at a time, so each row gets its own launch's words. Built on a NAX GPU where
+    /// `extendBatched` serves; null: a launch a state.
     dec_batch: ?DecBatch = null,
     /// Tensor parallel: this rank's rows of the LM head (`vocabRange`). Every rank projects
     /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
@@ -2176,11 +2177,12 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.tp = opts.tp;
     m.tp_sum = opts.tp_sum;
     m.tp_moe_rows = opts.tp_moe_rows orelse tpMoeRowsWanted();
-    // Where `extendBatched` serves: not a layer split, not a streamed bank.
+    // Where `extendBatched` serves (not a layer split, not a streamed bank) on a NAX GPU. Without the matrix units
+    // each state keeps its own launches.
     const batches = mlx.streamIsGpu(s) and opts.pair == null and !opts.streamed_experts;
-    if (batches) {
+    if (batches and device.naxAvailable()) {
         m.dec_batch = try DecBatch.build();
-        log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention {s}, and keeps a layer's stream whole\n", .{if (m.dec_batch.?.attn != null) "a launch a run of states" else "a launch a state (no matrix units)"});
+        log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention a launch a run of states, and keeps a layer's stream whole\n", .{});
     }
     m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
     m.streamed_experts = opts.streamed_experts;

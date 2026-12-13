@@ -625,8 +625,10 @@ test "dsv41 dec batch: 1, 2, 5 and 16 states at their own positions decode the l
     const fx = try Fixture.initCedRank(gpa, 2, 8);
     defer fx.deinit();
     const m = fx.m;
-    // The load's own launches; each call below runs once without them (a launch a state) and once with them.
-    const batch = m.dec_batch orelse return error.TestUnexpectedResult;
+    // The load builds the batch's launches on a NAX GPU only. Each call below runs once without them (a launch a
+    // state) and once with them, built here where the load has none, so the bits are checked on every GPU.
+    try std.testing.expectEqual(device.naxAvailable(), m.dec_batch != null);
+    const batch = m.dec_batch orelse try dsv41.DecBatch.build();
     defer m.dec_batch = batch;
     // With the matrix units the states' attention takes the batch's launch, not a launch a state.
     try std.testing.expectEqual(device.naxAvailable(), batch.attn != null and m.dec.attn != null);
