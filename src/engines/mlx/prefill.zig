@@ -709,7 +709,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // parks in MLX's pool up to the cap and the first decode tick allocates on top of
     // it. Returned once here at the handover of a long prefill when no batch is decoding.
     if (slot.legacy_gen) |*g| {
-        if (finish_mod.returnsPoolBeforeDecode(sch, g.prompt_tokens)) {
+        if (finish_mod.returnsPoolBeforeDecode(sch, slot.model.transformer, g.prompt_tokens)) {
             g.clearPoolBeforeDecode();
         }
     }

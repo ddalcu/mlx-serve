@@ -259,6 +259,8 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     if (returnsPool(sch, keepsWarmPool(slot.model.transformer))) _ = mlx.mlx_clear_cache();
 }
 
+/// Prompt-token ceiling below which a model holding a warm SSM pool skips per-chunk
+/// and decode-handover pool clears so short-prompt waves reuse rotating buffers.
 pub const SHORT_PREFILL_POOL_KEEP_TOKENS: usize = 4096;
 
 /// Keep the MLX buffer pool warm across turns while an SSM group owns a bounded
@@ -268,13 +270,22 @@ pub fn keepsWarmPool(xfm: ?*const Transformer) bool {
     return t.hasWarmSsmPool() and !pool.isLowered();
 }
 
-/// The last finisher/cleanup returns the pool unless a bounded SSM pool stays warm.
+/// The last finisher returns the pool unless a bounded SSM pool stays warm.
 pub fn returnsPool(sch: *Scheduler, warm_ssm_pool: bool) bool {
     return liveDecodingCount(sch) == 0 and !warm_ssm_pool;
 }
 
-/// Long prefills return their transient pool at the decode handover once nobody else decodes.
-pub fn returnsPoolBeforeDecode(sch: *Scheduler, prompt_tokens: usize) bool {
+/// Slot-cleanup drain returns the pool unconditionally unless a warm SSM pool is active,
+/// preserving the #110 cancel-cleanup clear for all non-warm-SSM models.
+pub fn returnsPoolOnCleanup(warm_ssm_pool: bool) bool {
+    return !warm_ssm_pool;
+}
+
+/// Decode handover returns the prefill pool unconditionally for models without a warm SSM
+/// pool; a warm SSM pool defers only short prompts (`< SHORT_PREFILL_POOL_KEEP_TOKENS`)
+/// or handovers while another request is already decoding.
+pub fn returnsPoolBeforeDecode(sch: *Scheduler, xfm: ?*const Transformer, prompt_tokens: usize) bool {
+    if (!keepsWarmPool(xfm)) return true;
     return prompt_tokens >= SHORT_PREFILL_POOL_KEEP_TOKENS and liveDecodingCount(sch) == 0;
 }
 
@@ -540,15 +551,42 @@ test "warm SSM pool keeps short prefill chunks warm and yields to lowered media 
     xfm.ssm_group = .{ .pool_cap_held = true };
 
     try testing.expect(keepsWarmPool(&xfm));
+    try testing.expect(!returnsPoolOnCleanup(true));
     try testing.expect(!clearsPoolAfterPrefillChunk(false, &xfm, 256));
     try testing.expect(clearsPoolAfterPrefillChunk(false, &xfm, SHORT_PREFILL_POOL_KEEP_TOKENS));
     try testing.expect(!clearsPoolAfterPrefillChunk(true, &xfm, 8192));
+
+    // Models without a warm SSM pool keep the unconditional #110 guards on cleanup, handover, and chunks.
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    defer sch.decoding.deinit(testing.allocator);
+    var live_slot: Slot = undefined;
+    live_slot.cancelled = .init(false);
+    live_slot.finished = false;
+    live_slot.error_code = null;
+    try sch.decoding.append(testing.allocator, &live_slot);
+
+    var plain_xfm: Transformer = undefined;
+    plain_xfm.plugin = null;
+    plain_xfm.ssm_group = .{ .pool_cap_held = false };
+    try testing.expect(returnsPoolOnCleanup(false));
+    try testing.expect(returnsPoolBeforeDecode(&sch, &plain_xfm, 256));
+    try testing.expect(clearsPoolAfterPrefillChunk(false, &plain_xfm, 256));
+    // Warm SSM pool defers handover for short prompts or with live company.
+    try testing.expect(!returnsPoolBeforeDecode(&sch, &xfm, 256));
+    try testing.expect(!returnsPoolBeforeDecode(&sch, &xfm, SHORT_PREFILL_POOL_KEEP_TOKENS));
+    live_slot.finished = true;
+    try testing.expect(!returnsPoolBeforeDecode(&sch, &xfm, 256));
+    try testing.expect(returnsPoolBeforeDecode(&sch, &xfm, SHORT_PREFILL_POOL_KEEP_TOKENS));
 
     var set_prev: usize = 0;
     _ = mlx.mlx_set_cache_limit(&set_prev, 8 << 30);
     const media = pool.Cap.lower(2 << 30);
     defer media.restore();
     try testing.expect(!keepsWarmPool(&xfm));
+    try testing.expect(returnsPoolBeforeDecode(&sch, &xfm, 256));
     try testing.expect(clearsPoolAfterPrefillChunk(false, &xfm, 256));
 }
 

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const pool = @import("../../../mlx/pool.zig");
 const model_registry_mod = @import("../../../host/registry/registry.zig");
 const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
@@ -83,6 +84,8 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
     // mlx_arrays — same thread-stream invariant as cleanup_queue drain.
     evictResident(sch, req.evict_entries);
     req.evict_entries = &.{};
+    // Return any parked warm SSM pool buffers to the OS before loading another model.
+    if (pool.warmPoolReserveBytes() > 0) _ = mlx.mlx_clear_cache();
 
     // A Neural Engine build runs on its own thread while the GPU keeps serving; an engine plugin's model is its own.
     if (req.gguf == null and !req.ane_declined and aneWanted(req.config, req.ane) and !@import("../../../host/plugins/loader.zig").engineServes(req.model_dir)) {

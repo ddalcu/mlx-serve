@@ -23,6 +23,7 @@ const SSMCheckpoint = transformer_mod.SSMCheckpoint;
 const captureSsmCheckpoint = transformer_mod.captureSsmCheckpoint;
 const dflash_mod = @import("../spec/dflash/dflash.zig");
 const generate_mod = @import("../generate.zig");
+const finish_mod = @import("../finish.zig");
 const AdaptiveWidthState = @import("prefill_chunk.zig").AdaptiveWidthState;
 const DsparkArm = @import("../spec/dspark.zig").DsparkArm;
 const Generator = @import("generator.zig").Generator;
@@ -656,7 +657,7 @@ pub fn initWithOptions(
                 }
                 _ = mlx.mlx_eval(eval_vec);
             }
-            if (@import("../finish.zig").clearsPoolAfterPrefillChunk(from_prefill_rows, xfm, prompt_ids.len)) _ = mlx.mlx_clear_cache();
+            if (finish_mod.clearsPoolAfterPrefillChunk(from_prefill_rows, xfm, prompt_ids.len)) _ = mlx.mlx_clear_cache();
             if (trace_enabled) eval_ns += prefill_sw.read() - eval_start_ns;
 
             // This chunk's latch, read before anything persists it, snapshots it or yields

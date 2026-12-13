@@ -13,6 +13,13 @@ const PoolCapState = struct {
     base_cap: usize = 0,
     base_valid: bool = false,
     persistent_raise: usize = 0,
+    /// Published lock-free for connection-thread admission bills (`memory_ceiling.ceilingFor`).
+    reserve_bytes: std.atomic.Value(u64) = .init(0),
+
+    fn syncReserve(self: *PoolCapState) void {
+        const bytes: u64 = if (self.lower_depth > 0 or !self.base_valid) 0 else self.persistent_raise;
+        self.reserve_bytes.store(bytes, .release);
+    }
 };
 
 pub const poolCap_shared = Shared(PoolCapState, "mlx_pool_cap", .{}, @This());
@@ -26,11 +33,18 @@ pub fn isLowered() bool {
     return capState().lower_depth > 0;
 }
 
+/// Warm SSM pool target currently reserved against admission ceilings (0 when no persistent
+/// raise is active or a scoped media job lowered the cap). Thread-safe for connection threads.
+pub fn warmPoolReserveBytes() u64 {
+    return capState().reserve_bytes.load(.acquire);
+}
+
 /// Apply or clear a persistent buffer-pool raise (e.g. for live SSM groups). While a
 /// scoped `Cap.lower` is active, records the target without raising MLX's cap; the
 /// media job's final `restore()` applies `@max(base_cap, persistent_raise)`.
 pub fn setPersistentRaise(target: usize) bool {
     const st = capState();
+    defer st.syncReserve();
     const effective = if (st.base_valid and target <= st.base_cap) 0 else target;
     if (effective == 0) {
         st.persistent_raise = 0;
@@ -90,6 +104,7 @@ pub const Cap = struct {
             st.base_valid = true;
         }
         st.lower_depth += 1;
+        st.syncReserve();
         return .{ .prev = prev, .moved = true, .raised = false };
     }
 
@@ -115,6 +130,7 @@ pub const Cap = struct {
         var t: usize = 0;
         if (!self.raised) {
             const st = capState();
+            defer st.syncReserve();
             if (st.lower_depth > 0) st.lower_depth -= 1;
             if (st.lower_depth == 0) {
                 const target = if (st.base_valid) @max(st.base_cap, st.persistent_raise) else self.prev;
@@ -223,15 +239,18 @@ test "pool cap: persistent SSM raise respects an active media-job lower and rest
     try testing.expect(isLowered());
     try testing.expectEqual(@as(usize, 2 << 30), capNow());
     try testing.expect(setPersistentRaise(16 << 30));
+    try testing.expectEqual(@as(u64, 0), warmPoolReserveBytes());
     // Media cap stays enforced until the media job ends.
     try testing.expectEqual(@as(usize, 2 << 30), capNow());
     media.restore();
     try testing.expect(!isLowered());
-    // After media ends, the deferred SSM raise activates.
+    // After media ends, the deferred SSM raise activates and is billed to admission.
     try testing.expectEqual(@as(usize, 16 << 30), capNow());
+    try testing.expectEqual(@as(u64, 16 << 30), warmPoolReserveBytes());
     // After SSM model unload, the original 8 GiB process cap (not 2 GiB) is restored.
     _ = setPersistentRaise(0);
     try testing.expectEqual(@as(usize, 8 << 30), capNow());
+    try testing.expectEqual(@as(u64, 0), warmPoolReserveBytes());
 
     // Reverse: SSM active before media job, and SSM unloads while media job still runs.
     try testing.expect(setPersistentRaise(16 << 30));

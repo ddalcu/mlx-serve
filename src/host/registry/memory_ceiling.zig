@@ -4,6 +4,7 @@ const std = @import("std");
 const env = @import("../../env.zig");
 const builtin = @import("builtin");
 const mlx = @import("../../mlx/ffi.zig");
+const pool_mod = @import("../../mlx/pool.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const log = @import("../../sdk/util/log.zig");
 const system = @import("../../sdk/util/system.zig");
@@ -275,12 +276,13 @@ fn ceilingFor(config: ?*const model_mod.ModelConfig, active_mem: u64, holder: Ho
     // M1 Pro). Add them back and subtract the known figure once. Zero — and so
     // exactly the old expression — whenever no offload is resident.
     const ane_bytes = ane_mod.aneState().live_int8_bytes.load(.monotonic);
+    const warm_pool = pool_mod.warmPoolReserveBytes();
     return gpuCeilingWithWiredFloor(
         getGpuWorkingSetLimit(),
         active_mem +| system.memoryNow().pool,
         freeFor(holder) +| ane_bytes,
         wiredCeilingFloorFor(config),
-    ) -| ane_bytes;
+    ) -| ane_bytes -| warm_pool;
 }
 
 // ── tests ──

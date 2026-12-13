@@ -399,6 +399,25 @@ test "the ceiling, the headroom, the bill and the load figure read the one plant
     try t.expectEqual(7 * GB, @import("../runtime/preflight.zig").mlxActiveBytes());
     try t.expectEqual(@as(u64, mlx.maxRecommendedWorkingSet()) -| 7 * GB, @import("../../../sdk/media/job.zig").gpuHeadroom());
     try t.expectEqual(40 * GB, system.getLoadAvailableMemBytes());
+
+    // While a persistent SSM pool raise is warm, admission ceilings bill the raised pool target.
+    const pool = @import("../../../mlx/pool.zig");
+    var orig_cap: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&orig_cap, 0);
+    var tmp: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&tmp, orig_cap);
+    defer {
+        _ = pool.setPersistentRaise(0);
+        var r: usize = 0;
+        _ = mlx.mlx_set_cache_limit(&r, orig_cap);
+    }
+    _ = mlx.mlx_set_cache_limit(&tmp, 4 * GB);
+    try t.expect(pool.setPersistentRaise(16 * GB));
+    try t.expectEqual(44 * GB, currentGpuMemoryCeiling(&cfg, 7 * GB));
+    try t.expectEqual(37 * GB, @import("prefill_chunk.zig").prefillHeadroomNow(&cfg, 0));
+    try t.expectEqual(37 * GB, prefillAdmissionBill(&cfg, 1024, 64, null, null, .{}).available);
+    _ = pool.setPersistentRaise(0);
+    try t.expectEqual(53 * GB, prefillAdmissionBill(&cfg, 1024, 64, null, null, .{}).available);
 }
 
 test "pinnedResidentBytes names the entry a restore would share, and only that" {
