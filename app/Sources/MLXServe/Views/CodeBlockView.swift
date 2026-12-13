@@ -254,7 +254,7 @@ enum CodeBlockLayout {
     /// The code block's text, on the same ladder as everything else: the
     /// `callout` step, so a block reads at the same size as a chat bubble's
     /// secondary line instead of at a number of its own.
-    static let fontSize = AppType.pointSize(for: .callout)
+    static var fontSize: CGFloat { AppType.pointSize(for: .callout) }
     static let cornerRadius: CGFloat = 10
     static let lineSpacing: CGFloat = 2.5
 }

@@ -63,7 +63,7 @@ enum ModernAudioPlayer {
 @MainActor
 enum ModernDrawing {
     static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: AppType.pointSize(for: .caption), weight: .regular)
-    static let statusFont = AppType.system(.caption)
+    static var statusFont: NSFont { AppType.system(.caption) }
     /// The clocks' row under the waveform.
     static let clockRow: CGFloat = 14
     /// One waveform bar and the gap after it.

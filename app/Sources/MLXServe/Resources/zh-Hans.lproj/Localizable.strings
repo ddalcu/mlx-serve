@@ -2173,6 +2173,8 @@
 "Follow the system, or always use light or dark." = "跟随系统设置，或始终使用浅色或深色。";
 "Color for buttons, links and your message bubbles." = "按钮、链接和你的消息气泡的颜色。";
 "Size of the text in chats." = "聊天文字的大小。";
+"Interface Text Size" = "界面文字大小";
+"Size of the text in menus, lists and settings." = "菜单、列表和设置中的文字大小。";
 "How wide conversations are, also on ⌘⌥1–3." = "对话区域的宽度，也可用 ⌘⌥1–3 切换。";
 "Less space between messages, also on ⌘⌥C." = "缩小消息间距，也可用 ⌘⌥C 切换。";
 "Colors for new terminals; right-click a terminal to change just that one." = "新终端的配色，右键点按某个终端可单独更改。";
