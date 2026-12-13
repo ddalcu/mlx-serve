@@ -587,6 +587,7 @@ pub fn handleConnection(
     // The request's adapter, off the RAW client string (the resolution below maps an alias to its base
     // entry): every submit surface reads it off the conn.
     stream.adapter_id = request_model.adapterIdFor(registry, requested_model_id, path);
+    stream.fallback_from = null;
     switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested_model_id, path)) {
         .id => |id| requested_model_id = id,
         .unknown_path => {
@@ -601,6 +602,7 @@ pub fn handleConnection(
                 return;
             }
             if (routeExists(path) and registry.default_id.len > 0) noteModelFallback(method, path, requested_model_id, registry.default_id);
+            if (requested_model_id.len > 0) stream.fallback_from = requested_model_id;
             requested_model_id = "";
         },
     }

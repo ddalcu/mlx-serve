@@ -445,6 +445,18 @@ pub fn sendErrorResponseWithReason(allocator: std.mem.Allocator, stream: *Conn, 
     try sendResponse(stream, status, "application/json", body);
 }
 
+/// The 400 for a model that cannot serve this route. After an unknown-id fallback the client already named the
+/// right kind of model, so `message`'s advice about the default would mislead: name the id that is missing instead.
+pub fn sendWrongModel(allocator: std.mem.Allocator, stream: *Conn, message: []const u8, code: ?u32) !void {
+    var buf: [768]u8 = undefined;
+    return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", wrongModelMessage(&buf, stream.fallback_from, message), code);
+}
+
+fn wrongModelMessage(buf: []u8, fallback_from: ?[]const u8, message: []const u8) []const u8 {
+    const id = fallback_from orelse return message;
+    return std.fmt.bufPrint(buf, "Model \"{s}\" is not registered on this server, and the default model it fell back to cannot serve this request. GET /v1/models lists the registered ids; POST /v1/models/rescan adds a model downloaded after the server started.", .{id}) catch message;
+}
+
 pub fn buildErrorResponseBody(allocator: std.mem.Allocator, err_type: []const u8, message: []const u8, code: ?u32, reason: ?[]const u8) ![]u8 {
     const escaped_msg = try jsonEscape(allocator, message);
     defer allocator.free(escaped_msg);
@@ -787,4 +799,19 @@ test "shutdown maps to a 503 anthropic overloaded_error" {
     const body = try buildAnthropicStreamError(t.allocator, w);
     defer t.allocator.free(body);
     try t.expectEqualStrings("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Server is shutting down\"}}", body);
+}
+
+test "a wrong-model 400 after an unknown-id fallback names the id, not the default's shortcoming" {
+    const t = std.testing;
+    var buf: [768]u8 = undefined;
+    const own = "This model does not transcribe audio: target a Qwen3-ASR model";
+    try t.expectEqualStrings(own, wrongModelMessage(&buf, null, own));
+    const msg = wrongModelMessage(&buf, "org/Not-Downloaded-ASR", own);
+    try t.expect(std.mem.indexOf(u8, msg, "\"org/Not-Downloaded-ASR\" is not registered") != null);
+    try t.expect(std.mem.indexOf(u8, msg, "GET /v1/models") != null);
+    try t.expect(std.mem.indexOf(u8, msg, "POST /v1/models/rescan") != null);
+    try t.expect(std.mem.indexOf(u8, msg, "Qwen3-ASR") == null);
+    // An id too long for the buffer still gets the default's own message rather than none.
+    const long: [1024]u8 = @splat('x');
+    try t.expectEqualStrings(own, wrongModelMessage(&buf, &long, own));
 }
