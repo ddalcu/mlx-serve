@@ -1,28 +1,39 @@
 # Changelog
 
-## Unreleased
+## v26.12.3 — One Mac, 64 chats
 
-- **`--strict-model-ids` answers a model id the server does not serve with a 404** in the calling API's error shape, instead of the default model's reply; an omitted model, `"mlx-serve"` and Model Settings aliases still mean the default, and it is off by default.
-- **ACE-Music-V1-Flash makes songs on `/v1/audio/music-generations` and in the Music pane.** [ACE Music](https://acemusic.ai)'s model plans the tempo, key, meter and length from your prompt (or takes the ones you give), then sings or plays up to 10 minutes of 48 kHz stereo. It loads straight from ACE Music's repo, including its drafter, which writes the song faster; an earlier download fetches the drafter when the Music pane opens.
-- **Qwen3.8-Flash-Next long replies get faster when your Mac can spare the room.** The n-gram table is now gathered on the GPU automatically when RAM comfortably covers its ~30 GB plus a full 256k-token context — about 9–10% more decoded tokens a second from 50k-token contexts; Macs without that room keep the memory-light host read, and `--no-ple-gpu` (an app toggle) keeps it everywhere.
+**2,371 tokens per second at peak across 64 simultaneous chats.** We asked all 64 chats to “Build a simple website.” Running entirely on one M5 Ultra with 256 GB of memory, Qwen4-35B-A3B oQ4e hit that peak over two seconds and generated **120,928 tokens in the first minute**, averaging **2,015 tokens per second**.
 
-### Removed
-
-- **The embedded ds4 engine is gone.** Every `.gguf` now runs on llama.cpp (or on MLX with `--mlx-gguf`); `--engine ds4`, `--ssd-streaming` and `--no-ds4-mtp` are removed, and DeepSeek-V4-Flash runs on native MLX.
-
----
-
-## v26.12.3 — d1-2B Decisions
+In a separate coding test, we gave both versions the same short prompt. Across 64 chats, **oQ4e reached 1,858 tokens per second** and **8-bit reached 1,534**.
 
 ### Highlights
 
-- **LiquidAI d1-2B and d1-Omni-2B on `/v1/decisions`.** They read up to 16 questions in one pass, return calibrated probabilities, add multiple-choice and number-estimate questions, and d1-2B reads pictures too (`demo/d1-webcam.html` reads your webcam); D1-3B keeps working as before.
+- **One chat. Up to 578 tokens a second.** In llmprobe’s single-user test on the same Mac, Qwen4 oQ4e hit **578.2 tokens per second** repeating a supplied passage and **222.9** writing original prose. In a separate coding test, the 8-bit model reached **276** on automatic settings.
+- **Qwen4 read an 8,166-token prompt in just over half a second.** The 8-bit model reached **14,734 input tokens per second** on the M5 Ultra with **INT8 + Experts** in Model Settings. This optional mode uses about 31 GiB of extra memory and can change answers. Exact stays the default.
+- **Keep more conversations ready.** Both the concurrent request setting and the number of saved chat prefixes now go up to 64. Reusing the start of a conversation helps follow-ups start faster. On Macs with enough memory, Qwen3.8-Flash-Next also wrote replies 9–10% faster in our tests with 50,000 tokens of chat history.
+- **Turn a few lines of lyrics into a full song.** ACE-Music-V1-Flash can sing or play up to 10 minutes of stereo music. Pick the tempo and key yourself or let the Music pane take it from there.
+- **Ask 16 questions in one go.** LiquidAI’s d1-2B and d1-Omni-2B can choose between options, estimate numbers and tell you how confident they are. d1-2B can answer questions about pictures, too.
+- **Let the app restart the server for you.** Turn on automatic restarts in Settings → Server to recover from unexpected exits. Want to try new features early? You can now opt into beta releases in Settings → Updates.
 
-### Removed
+### Before you upgrade
 
-- **Hunyuan 3, MiMo-V2.6-Flash, Kolibri-1, Inkling Small, Laya and Kev are no longer supported.** Newer models replace them: Qwen4 and GLM-5.3-Flash for chat, Inkling 2 Mini for Inkling, and d1 or Clef for typed decisions. Hunyuan 3 GGUFs still run through llama.cpp.
-- **Sushi's EXL3 packs for Qwen3.8-Flash-Next and GLM-5.3-Flash are refused by name.** Both models' MLX and ModelOpt packs, and Qwen's EXL3 packs an outside plugin serves, still load.
-- **One OpenCode.** `mlx-serve launch opencode`, the app and the web console start OpenCode 2 or newer standalone, with the model pinned in its inline config; the `opencode2` agent, OpenCode 1.x support and the OpenCode 2 monitor plugin (sidebar stats, footer turn meter) are gone.
+| If you use | What’s changed |
+|---|---|
+| OpenCode | Launch version 2 or newer with `opencode`. We’ve retired the separate `opencode2` launcher, the monitor plugin and support for 1.x. |
+| DeepSeek or GGUF files | DeepSeek-V4-Flash now runs on native MLX. GGUF files use llama.cpp by default or MLX with `--mlx-gguf`. Remove `--engine ds4`, `--ssd-streaming` and `--no-ds4-mtp` from older launch commands. |
+| Older models | We’ve retired native support for Hunyuan 3, MiMo-V2.6-Flash, Kolibri-1, Inkling Small, Laya and Kev. Hunyuan 3 GGUFs still work with llama.cpp. |
+| Sushi’s EXL3 packs for Qwen3.8-Flash-Next or GLM-5.3-Flash | Switch to MLX or ModelOpt. Qwen EXL3 packs served by an external plugin still work. |
+| The API | Turn on `--strict-model-ids` to get a 404 error when you request an unknown model. By default, the server still answers with your default model. |
+
+### Thank you
+
+**Thank you to every [contributor](https://github.com/ddalcu/mlx-serve/graphs/contributors).** More than 150 commits went into this release. Thank you for the code, translations, reviews, bug reports and hours spent testing on your own machines.
+
+@abm9111, @alexborhani, @bberenberg, @beamivalice, @brandondyal, @CerebralCoding, @chrisvil, @cowboycoderhq, @daniel-bale, @davidtai, @ddalcu, @h9q2cyxvgm-ui, @huzi96, @jasontitus, @joshuaswarren, @jsirish, @lborloz, @Rhystic1, @sinanbinay, @STRML, @Teejer, @thoro, @trigger2k20, and @zjinh
+
+**A huge thank you to our Ko-fi donors** — jacklty, Ashley Hart, `@earwaen`, Paul, Hermit, JP, ifioravanti, Kev, kcwolfy, JM, Ayhan Cicek, R0xr1te, Hatsuri Shinonome, pp, fc, Ethpunker, Adam, Dejan, Alin, `@xm4st3r_`, BEAMSTERS, Mike, and everyone who gave anonymously. You’re helping us test MLX-Serve on the machines people actually use.
+
+**[Donate on Ko-fi](https://ko-fi.com/ddalcu)** to help us buy more Macs, test community pull requests on different chips and catch regressions before we ship.
 
 ---
 
