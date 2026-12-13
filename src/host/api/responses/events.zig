@@ -3,7 +3,7 @@
 const std = @import("std");
 
 const Conn = @import("../../http/conn.zig").Conn;
-const sendAnthropicEvent = @import("../anthropic.zig").sendAnthropicEvent;
+const sendAnthropicEvent = @import("server_root").http_routes.anthropic_api.sendAnthropicEvent;
 
 /// Wrap a Responses-API streaming event payload with `sequence_number` (which
 /// the OpenAI Responses streaming schema requires on every event), then send.

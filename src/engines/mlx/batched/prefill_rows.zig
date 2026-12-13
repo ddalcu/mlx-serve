@@ -17,7 +17,7 @@ const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Transformer = @import("../transformer.zig").Transformer;
 const MAX_BATCH_ROWS = @import("layered.zig").MAX_BATCH_ROWS;
 const Slot = @import("../slot.zig").Slot;
-const slotUncachedTail = @import("../prefill_interleave.zig").slotUncachedTail;
+const slotUncachedTail = @import("server_root").mlx_scheduler.interleave.slotUncachedTail;
 
 /// The most uncached tokens a slot brings to a group: one prefill chunk.
 pub const GROUP_MAX_TAIL: usize = 2048;

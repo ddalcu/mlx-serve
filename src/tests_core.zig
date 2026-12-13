@@ -3,6 +3,8 @@
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+pub const http_routes = @import("host/http/router.zig");
+pub const mlx_scheduler = @import("engines/mlx/scheduler.zig");
 pub const env = @import("env.zig");
 comptime {
     _ = @import("plugins/registry_test_core_llama.zig");
@@ -24,6 +26,7 @@ test {
     _ = @import("sdk/vision/splice_test.zig");
     _ = @import("engines/mlx/kv/cache_ops.zig");
     _ = @import("host/plugins/loader.zig");
+    _ = @import("host/plugins/kit_test.zig");
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");

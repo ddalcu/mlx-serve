@@ -14,11 +14,12 @@ const http_server = @import("server.zig");
 
 const Conn = @import("conn.zig").Conn;
 const AdmissionBill = @import("../../abi/engine.zig").Bill;
-const PROMPT_LOGPROBS_UNAVAILABLE_MSG = @import("../api/completions.zig").PROMPT_LOGPROBS_UNAVAILABLE_MSG;
+const routes = @import("server_root").http_routes;
+const PROMPT_LOGPROBS_UNAVAILABLE_MSG = routes.completions_api.PROMPT_LOGPROBS_UNAVAILABLE_MSG;
 const sendResponse = @import("respond.zig").sendResponse;
 const jsonEscape = @import("../api/format.zig").jsonEscape;
-const sendAnthropicErrorWithReason = @import("../api/anthropic.zig").sendAnthropicErrorWithReason;
-const sendAnthropicEvent = @import("../api/anthropic.zig").sendAnthropicEvent;
+const sendAnthropicErrorWithReason = routes.anthropic_api.sendAnthropicErrorWithReason;
+const sendAnthropicEvent = routes.anthropic_api.sendAnthropicEvent;
 const sendResponsesEvent = @import("../api/responses/events.zig").sendResponsesEvent;
 const engine_requests = @import("../engines/refusal.zig");
 

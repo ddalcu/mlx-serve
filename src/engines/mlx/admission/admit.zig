@@ -7,7 +7,7 @@ const transformer_mod = @import("../transformer.zig");
 const generate_mod = @import("../generate.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const log = @import("../../../sdk/util/log.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("server_root").mlx_scheduler;
 const model_registry_mod = @import("../../../host/registry/registry.zig");
 const http_server = @import("../../../host/http/server.zig");
 

@@ -8,10 +8,11 @@ const ModelConfig = model_mod.ModelConfig;
 const Generator = generate_mod.Generator;
 const testing = std.testing;
 
-const finishSlot = @import("../finish.zig").finishSlot;
-const Scheduler = @import("../scheduler.zig").Scheduler;
+const scheduler_mod = @import("server_root").mlx_scheduler;
+const finishSlot = scheduler_mod.finish.finishSlot;
+const Scheduler = @import("../../../host/gpu_thread/scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
-const Planner = @import("mtp_groups.zig").Planner;
+const Planner = scheduler_mod.Planner;
 
 /// What `runPrefill` arms in a slot's Generator init options.
 pub const SpecInitWiring = struct {

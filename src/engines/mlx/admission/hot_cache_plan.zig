@@ -6,7 +6,7 @@ const model_mod = @import("../../../sdk/config/model.zig");
 const log = @import("../../../sdk/util/log.zig");
 const shared = @import("../../../sdk/util/shared.zig");
 const prefix_cache_mod = @import("../cache/prefix_cache.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("../../../host/gpu_thread/scheduler.zig");
 const testing = std.testing;
 const http_server = @import("../../../host/http/server.zig");
 

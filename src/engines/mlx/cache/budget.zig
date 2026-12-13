@@ -16,9 +16,10 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const PressureGauge = @import("../../../host/gpu_thread/scheduler.zig").PressureGauge;
 const testing = std.testing;
 
-const Scheduler = @import("../scheduler.zig").Scheduler;
+const Scheduler = @import("../../../host/gpu_thread/scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
-const drainSideQueues = @import("../runtime/loop.zig").drainSideQueues;
+const scheduler_mod = @import("server_root").mlx_scheduler;
+const drainSideQueues = scheduler_mod.loop.drainSideQueues;
 
 /// Republish the hot cache's residency for the connection thread's admission guard.
 /// Called from the inference thread after a commit, eviction, invalidation or model switch.
@@ -65,7 +66,7 @@ pub fn reviseHotCacheBudgets(sch: *Scheduler, grow_only: bool) void {
 pub fn reclaimSqueezedCache(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) void {
     const victim = squeezedCacheVictim(sch, hc) orelse return;
     log.info("[hot-cache] budget squeezed to {d} MB: unloading idle media model id={s}\n", .{ hc.max_kv_bytes >> 20, victim.id });
-    @import("../runtime/load_requests.zig").unloadEntry(sch, victim);
+    scheduler_mod.loads.unloadEntry(sch, victim);
     sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
 }
 
@@ -680,7 +681,7 @@ test "module live residency is counted once per model and cannot be credited as 
     for (0..2) |_| {
         const module_bytes = moduleStateBytes(&sch);
         sch.queue_mu.lockUncancelable(sch.io);
-        @import("../step.zig").publishLiveKvResidency(&sch, null, module_bytes);
+        scheduler_mod.step.publishLiveKvResidency(&sch, null, module_bytes);
         sch.queue_mu.unlock(sch.io);
         try testing.expectEqual(@as(u64, 64), sch.resident_live_kv_bytes.load(.monotonic));
     }
