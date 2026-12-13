@@ -8,6 +8,7 @@ const thinkOpenTagLenAt = @import("think_tags.zig").thinkOpenTagLenAt;
 const indexOfThinkOpenTag = @import("think_tags.zig").indexOfThinkOpenTag;
 const indexOfThinkCloseTag = @import("think_tags.zig").indexOfThinkCloseTag;
 const indexOfChannelCloseTag = @import("think_tags.zig").indexOfChannelCloseTag;
+const nextCleanReasoningChunk = @import("think_tags.zig").nextCleanReasoningChunk;
 const trimLeakedToolMarkup = @import("../tools/markup_trim.zig").trimLeakedToolMarkup;
 const trimTrailingThinkClosers = @import("think_tags.zig").trimTrailingThinkClosers;
 const stripTrailingThinkOpen = @import("think_tags.zig").stripTrailingThinkOpen;
@@ -220,6 +221,7 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
     var style_set = false;
     var closed_blocks: usize = 0;
     var first_block_leading = false;
+    var has_interior_channel_thought = false;
     var pos: usize = 0;
 
     // Template-opened leading block: a close tag BEFORE any opener (Qwen
@@ -228,7 +230,9 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
     if (nextThinkClose(text, 0)) |lc| {
         const open_pos = if (nextThinkOpen(text, 0)) |o| o.pos else text.len;
         if (lc.pos < open_pos) {
-            try reasoning_parts.append(allocator, std.mem.trim(u8, text[0..lc.pos], "\n "));
+            const part = std.mem.trim(u8, text[0..lc.pos], "\n ");
+            if (std.mem.indexOf(u8, part, "<|channel>thought") != null) has_interior_channel_thought = true;
+            try reasoning_parts.append(allocator, part);
             style = lc.style;
             style_set = true;
             closed_blocks += 1;
@@ -248,13 +252,29 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
             .ctrl => CTRL_THINK_CLOSE,
         };
         const close_pos = std.mem.indexOfPos(u8, text, o.after, close_tag) orelse {
-            // Unclosed trailing opener — leave verbatim for the trailing-strip
-            // logic in splitThinkBlock.
+            // An unclosed thought block containing nested `<|channel>thought`
+            // markers gets only those interior markers stripped; otherwise keep
+            // the trailing unclosed opener verbatim for trailing-strip logic.
+            if (closed_blocks == 0 and o.style == .channel and
+                std.mem.indexOfPos(u8, text, o.after, "<|channel>thought") != null)
+            {
+                var out = std.ArrayList(u8).empty;
+                errdefer out.deinit(allocator);
+                try out.appendSlice(allocator, text[0..o.after]);
+                var cur: usize = 0;
+                const tail = text[o.after..];
+                while (nextCleanReasoningChunk(tail, &cur)) |chunk| {
+                    try out.appendSlice(allocator, chunk);
+                }
+                return try out.toOwnedSlice(allocator);
+            }
             try content_parts.append(allocator, text[pos..]);
             break;
         };
         try content_parts.append(allocator, text[pos..o.pos]);
-        try reasoning_parts.append(allocator, std.mem.trim(u8, text[o.after..close_pos], "\n "));
+        const part = std.mem.trim(u8, text[o.after..close_pos], "\n ");
+        if (std.mem.indexOf(u8, part, "<|channel>thought") != null) has_interior_channel_thought = true;
+        try reasoning_parts.append(allocator, part);
         if (!style_set) {
             style = o.style;
             style_set = true;
@@ -264,9 +284,9 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
         pos = skipContentChannelTag(text, close_pos + close_tag.len);
     }
 
-    // Rewrite only when a closed block exists beyond the single leading one.
+    // Rewrite only when merging blocks or cleaning interior `<|channel>thought`.
     if (closed_blocks == 0) return null;
-    if (closed_blocks == 1 and first_block_leading) return null;
+    if (closed_blocks == 1 and first_block_leading and !has_interior_channel_thought) return null;
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -279,7 +299,10 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
     for (reasoning_parts.items) |r| {
         if (r.len == 0) continue;
         if (!first) try out.appendSlice(allocator, "\n\n");
-        try out.appendSlice(allocator, r);
+        var cur: usize = 0;
+        while (nextCleanReasoningChunk(r, &cur)) |chunk| {
+            try out.appendSlice(allocator, chunk);
+        }
         first = false;
     }
     try out.appendSlice(allocator, switch (style) {
@@ -744,4 +767,26 @@ test "splitThinkBlock: a Gemma <channel|> inside a tool argument does not close 
     const split = splitThinkBlockKeepingMarkup(text, true, true);
     try testing.expectEqualStrings("Reasoning.", split.reasoning_content.?);
     try testing.expect(std.mem.startsWith(u8, split.content, "<tool_call>\n<function=Edit>"));
+}
+
+test "normalizeEmbeddedThinkBlocks strips interior <|channel>thought re-opened inside reasoning" {
+    const a = testing.allocator;
+    {
+        const raw = "<|channel>thought\nFirst step.\n<|channel>thought\nSecond step.<channel|>The answer is 42.";
+        const norm = (try normalizeEmbeddedThinkBlocks(a, raw)) orelse return error.ExpectedNormalization;
+        defer a.free(norm);
+        const split = splitThinkBlock(norm, true, false);
+        try testing.expectEqualStrings("The answer is 42.", split.content);
+        try testing.expect(std.mem.indexOf(u8, split.reasoning_content.?, "<|channel>thought") == null);
+        try testing.expectEqualStrings("First step.\nSecond step.", split.reasoning_content.?);
+    }
+    {
+        const raw = "I'll start.\n<|channel>thought\nNeed context.\n<|channel>thought\nCheck directory.";
+        const norm = (try normalizeEmbeddedThinkBlocks(a, raw)) orelse return error.ExpectedNormalization;
+        defer a.free(norm);
+        const split = splitThinkBlock(norm, true, false);
+        try testing.expectEqualStrings("I'll start.", split.content);
+        try testing.expect(std.mem.indexOf(u8, split.reasoning_content.?, "<|channel>thought") == null);
+        try testing.expectEqualStrings("Need context.\nCheck directory.", split.reasoning_content.?);
+    }
 }
