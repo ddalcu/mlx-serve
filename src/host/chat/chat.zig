@@ -52,6 +52,7 @@ pub const promptTailOpensThink = @import("reasoning/think_tags.zig").promptTailO
 pub const promptThinkTailClass = @import("reasoning/think_tags.zig").promptThinkTailClass;
 pub const continuationRequested = @import("continuation.zig").continuationRequested;
 pub const splitThinkBlock = @import("reasoning/split.zig").splitThinkBlock;
+pub const streamTailContent = @import("reasoning/split.zig").streamTailContent;
 pub const answerStopIndex = @import("reasoning/split.zig").answerStopIndex;
 pub const splitThinkBlockKeepingMarkup = @import("reasoning/split.zig").splitThinkBlockKeepingMarkup;
 pub const normalizeEmbeddedThinkBlocks = @import("reasoning/split.zig").normalizeEmbeddedThinkBlocks;

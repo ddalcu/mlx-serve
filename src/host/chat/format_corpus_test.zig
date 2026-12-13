@@ -2784,6 +2784,75 @@ test "format corpus: bare Hermes <function=> call never flushes at any prefix pa
     try testing.expect(checked > 0);
 }
 
+test "format corpus: bare Hermes <function= prose keeps whitespace at EOS stream parity" {
+    const allocator = testing.allocator;
+    const Case = struct {
+        raw: []const u8,
+        tokens: []const []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .raw = "x <function=search> y",
+            .tokens = &.{ "x", " <", "function", "=search", ">", " y" },
+        },
+        .{
+            .raw = "The opener <function=search> starts a call.",
+            .tokens = &.{ "The", " opener", " <function", "=search>", " starts", " a call." },
+        },
+        .{
+            .raw = "Line 1.\n<function=search> starts a call.",
+            .tokens = &.{ "Line 1.", "\n<", "function=search>", " starts a call." },
+        },
+        .{
+            .raw = "  <function=search> starts a call.",
+            .tokens = &.{ "  <", "function=search>", " starts a call." },
+        },
+    };
+    for (cases) |c| {
+        const expected = chat.splitThinkBlock(c.raw, true, false).content;
+        var slab = std.ArrayList(u8).empty;
+        defer slab.deinit(allocator);
+        var lens = std.ArrayList(usize).empty;
+        defer lens.deinit(allocator);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(allocator);
+        var tool_scan: chat.ToolScan = .{};
+        var think_scan: chat.ThinkScan = .{};
+        var content_started = false;
+        for (c.tokens) |tt| {
+            try slab.appendSlice(allocator, tt);
+            try lens.append(allocator, tt.len);
+            if (!tool_scan.holds(slab.items)) {
+                if (chat.streamThinkGateScan(slab.items, false, false, false, &think_scan) == .flush_text) {
+                    var off: usize = 0;
+                    for (lens.items) |tlen| {
+                        const tok = slab.items[off .. off + tlen];
+                        off += tlen;
+                        const vis = chat.streamContentLead(tok, content_started);
+                        if (vis.len == 0) continue;
+                        content_started = true;
+                        try out.appendSlice(allocator, vis);
+                    }
+                    slab.clearRetainingCapacity();
+                    lens.clearRetainingCapacity();
+                    tool_scan.reset();
+                    think_scan.reset();
+                }
+            }
+        }
+        if (slab.items.len > 0) {
+            try testing.expect((try chat.parseToolCalls(allocator, c.raw)) == null);
+            const flush_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, slab.items);
+            defer if (flush_norm) |n| allocator.free(n);
+            const flush_text: []const u8 = flush_norm orelse slab.items;
+            const split = chat.splitThinkBlock(flush_text, true, false);
+            const tail = chat.streamTailContent(flush_text, split, content_started);
+            try out.appendSlice(allocator, tail);
+        }
+        try testing.expectEqualStrings(expected, out.items);
+    }
+}
+
 test "format corpus: re-opened <|channel>thought preserves gate and stream parity" {
     const allocator = testing.allocator;
     // 1. Single closed block with interior `<|channel>thought` re-open: byte-exact stream vs non-stream.

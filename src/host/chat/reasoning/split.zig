@@ -35,6 +35,19 @@ pub fn splitThinkBlock(text: []const u8, thinking: bool, opened_by_template: boo
     return .{ .reasoning_content = reasoning, .content = trimLeakedToolMarkup(split.content) };
 }
 
+/// Content slice for a gated-stream EOS flush: restores leading whitespace
+/// trimmed by `splitThinkBlock` when visible content already started and
+/// nothing but whitespace preceded `split.content` in `flush_text`.
+pub fn streamTailContent(flush_text: []const u8, split: ThinkSplit, content_started: bool) []const u8 {
+    if (!content_started or split.content.len == 0) return split.content;
+    const base = @intFromPtr(flush_text.ptr);
+    const cur = @intFromPtr(split.content.ptr);
+    if (cur <= base or cur > base + flush_text.len) return split.content;
+    const lead = flush_text[0 .. cur - base];
+    if (std.mem.trim(u8, lead, "\n ").len != 0) return split.content;
+    return flush_text[0 .. (cur - base) + split.content.len];
+}
+
 /// First match of a client stop string at or after `from` that the split delivers as
 /// answer content, never reasoning. Judged on the text up to the match only, so a
 /// stream and its finished text cut at the same byte.
@@ -789,4 +802,25 @@ test "normalizeEmbeddedThinkBlocks strips interior <|channel>thought re-opened i
         try testing.expect(std.mem.indexOf(u8, split.reasoning_content.?, "<|channel>thought") == null);
         try testing.expectEqualStrings("Need context.\nCheck directory.", split.reasoning_content.?);
     }
+}
+
+test "streamTailContent preserves mid-stream leading whitespace only when nothing preceded content" {
+    // Mid-stream held prose keeps its leading space or newline.
+    const spaced = " <function=search> starts a call.";
+    try testing.expectEqualStrings(spaced, streamTailContent(spaced, splitThinkBlock(spaced, true, false), true));
+    // Start of turn still trims leading whitespace to match non-stream splitThinkBlock.
+    try testing.expectEqualStrings("<function=search> starts a call.", streamTailContent(spaced, splitThinkBlock(spaced, true, false), false));
+
+    const nl = "\n<function=search> y";
+    try testing.expectEqualStrings(nl, streamTailContent(nl, splitThinkBlock(nl, true, false), true));
+
+    // Leading think block or channel opener is never restored as whitespace.
+    const after_think = "<think>plan</think>\nanswer";
+    try testing.expectEqualStrings("answer", streamTailContent(after_think, splitThinkBlock(after_think, true, false), true));
+    const after_chan = " <|channel>\nanswer";
+    try testing.expectEqualStrings("answer", streamTailContent(after_chan, splitThinkBlock(after_chan, true, false), true));
+
+    // Empty content (e.g. scrubbed markup) never flushes dangling leading whitespace.
+    const scrubbed = " <function=Write></function>";
+    try testing.expectEqualStrings("", streamTailContent(scrubbed, splitThinkBlock(scrubbed, true, false), true));
 }

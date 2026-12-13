@@ -674,13 +674,14 @@ pub fn handleAnthropicStreaming(
                     think_tokens += @intCast(countTextTokens(allocator, lm, tok, reasoning));
                 }
                 try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
-                if (think_split.content.len > 0) {
+                const tail_content = chat_mod.streamTailContent(flush_text, think_split, content_started);
+                if (tail_content.len > 0) {
                     content_started = true;
                     if (!text_block_open) {
                         try openAnthropicTextBlock(stream, block_index);
                         text_block_open = true;
                     }
-                    try emitAnthropicTextDelta(allocator, stream, block_index, think_split.content);
+                    try emitAnthropicTextDelta(allocator, stream, block_index, tail_content);
                 }
             }
         }

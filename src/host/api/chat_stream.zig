@@ -836,14 +836,16 @@ pub fn handleStreamingGeneration(
                 while (chat_mod.nextUnstreamedCleanReasoning(end_rc, &reasoning_streamed)) |reasoning| {
                     try emitBudgetedChatReasoning(allocator, stream, lm, tok, chat_id, model_name, reasoning, reasoning_budget, &reasoning_tokens_sent);
                 }
-                if (think_split.content.len > 0) {
+                const tail_content = chat_mod.streamTailContent(flush_text, think_split, content_started);
+                if (tail_content.len > 0) {
                     // Locate against the RAW concatenation: it is always a true
                     // suffix of the generation, where `flush_text` may be a
                     // normalized rewrite. If the content cannot be found there
                     // (normalization moved it) nothing is skipped, which is the
                     // old behaviour rather than a wrong boundary.
-                    lps.skipToContent(token_slab.items, think_split.content);
-                    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = think_split.content }, null, null, null, .{ .logprobs_json = try lps.take() });
+                    lps.skipToContent(token_slab.items, tail_content);
+                    content_started = true;
+                    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = tail_content }, null, null, null, .{ .logprobs_json = try lps.take() });
                 } else {
                     // All reasoning, no content: those entries describe text the
                     // client never received.
