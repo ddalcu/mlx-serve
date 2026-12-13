@@ -276,6 +276,180 @@ const DecAttn = struct {
     pub const check = contract.AttnSplit.check;
 };
 
+const users_decl = kit.metal.Launch{
+    .name = "dsv41_dec_attn_users",
+    .inputs = &USERS_INS,
+    .outputs = &OUTS,
+    .source = USERS_SOURCE,
+    .header = HEADER,
+    .tg_bytes = TG_BYTES,
+    .offline = false,
+    .min_gen = 17,
+};
+
+/// The batch of states' launch: every query row's partials are `DecAttn`'s on its own state. A case of L rows holds
+/// (L + 1) / 2 states (at most `USERS`), each at its own position with its own ring, compressed rows and picks.
+const DecAttnUsers = struct {
+    pub const Params = contract.AttnSplit.Params;
+
+    /// One state of a case: its first query row, its rows, its first row's position and its compressed rows.
+    const State = struct { first: usize, rows: usize, p0: usize, nc: usize };
+
+    fn states(L: usize) usize {
+        return @min(USERS, (L + 1) / 2);
+    }
+
+    fn state(p: Params, L: usize, u: usize) State {
+        const n = states(L);
+        return .{ .first = u * (L / n) + @min(u, L % n), .rows = L / n + @intFromBool(u < L % n), .p0 = p.g.p0 + 517 * u, .nc = p.g.nc - 17 * u };
+    }
+
+    /// The state query row `r` belongs to.
+    fn stateOf(p: Params, L: usize, r: usize) usize {
+        var u: usize = 0;
+        while (r >= state(p, L, u).first + state(p, L, u).rows) u += 1;
+        return u;
+    }
+
+    pub fn geometry(p: Params, s: kit.Shape) ?kit.metal.Geometry {
+        // 1 to 7 picks would bind a state's pick table as a constant pointer (`usersPartials`).
+        if (s.rows > 2 * USERS or (s.k > 0 and s.k < 8)) return null;
+        return DecAttn.geometry(p, s);
+    }
+
+    /// q [L, H, HD]; a ring [cap, HD], compressed rows [nc, HD] and picks [rows, K] a state (a slot past the last
+    /// state and, without picks, the last two a slot hold what no row reads); meta, 8 ints a row; the scale.
+    pub fn fill(k: anytype, f: kit.Fill, rng: std.Random) !void {
+        const g = k.p.g;
+        const L = k.shape.rows;
+        const H = k.shape.n;
+        const K = k.shape.k;
+        const n = states(L);
+        const q = try k.add(act, &.{ L, H, HD });
+        kit.uniform(rng, q, -2, 2);
+        for (0..USERS) |u| kit.uniform(rng, try k.add(act, if (u < n) &.{ g.cap, HD } else &.{ 1, HD }), -2, 2);
+        for (0..USERS) |u| kit.uniform(rng, try k.add(act, if (u < n and K > 0) &.{ state(k.p, L, u).nc, HD } else &.{ 1, HD }), -2, 2);
+        for (0..USERS) |u| {
+            if (u >= n or K == 0) {
+                _ = try k.add(.int32, &.{8});
+                continue;
+            }
+            const st = state(k.p, L, u);
+            const topk = try k.add(.int32, &.{ st.rows, K });
+            for (topk, 0..) |*v, i| v.* = if (i % 37 == 5) -1 else if (i % 41 == 7) @floatFromInt(st.nc + 200) else @floatFromInt((i * 13 + u) % st.nc);
+        }
+        const meta = try k.add(.int32, &.{ L, dsv41.dec_batch_meta });
+        for (0..n) |u| {
+            const st = state(k.p, L, u);
+            for (0..st.rows) |r| @memcpy(meta[(st.first + r) * dsv41.dec_batch_meta ..][0..6], &[_]f64{ @floatFromInt(st.p0 + r), if (K > 0) @floatFromInt(st.nc) else 0, WINDOW, @floatFromInt(g.cap), @floatFromInt(u), @floatFromInt(r) });
+        }
+        (try k.add(.float32, &.{1}))[0] = g.scale;
+        if (f == .nonfinite) kit.plantRows(q, L * H, HD);
+    }
+
+    pub const count = contract.AttnSplit.count;
+
+    /// What `contract.AttnSplit` reads of a case, for one query row: the row, its state's tables, the row's partials.
+    const Row = struct {
+        shape: kit.Shape,
+        p: Params,
+        v: [4][]const f64,
+        a: std.mem.Allocator,
+        rig: struct {
+            b: []const u8 = &.{},
+
+            pub fn outputBytes(r: *const @This()) []const u8 {
+                return r.b;
+            }
+        } = .{},
+        msg: [256]u8 = undefined,
+
+        pub fn in(c: *const Row, i: usize) []const f64 {
+            return c.v[i];
+        }
+
+        pub fn scratch(c: *const Row) std.mem.Allocator {
+            return c.a;
+        }
+    };
+
+    fn rowOf(k: anytype, r: usize) Row {
+        const L = k.shape.rows;
+        const H = k.shape.n;
+        const K = k.shape.k;
+        const u = stateOf(k.p, L, r);
+        const st = state(k.p, L, u);
+        var p = k.p;
+        p.g.p0 = st.p0 + (r - st.first);
+        p.g.nc = st.nc;
+        return .{
+            .shape = .{ .rows = 1, .n = H, .k = K },
+            .p = p,
+            .v = .{ k.in(0)[r * H * HD ..][0 .. H * HD], k.in(1 + u), k.in(1 + USERS + u), if (K > 0) k.in(1 + 2 * USERS + u)[(r - st.first) * K ..][0..K] else &.{} },
+            .a = k.scratch(),
+        };
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: kit.Sum) !void {
+        const L = k.shape.rows;
+        const hs = k.shape.n * k.p.s;
+        const one = try k.scratch().alloc(f64, 2 * hs * (HD + 2));
+        defer k.scratch().free(one);
+        const got = one[0 .. hs * (HD + 2)];
+        for (0..L) |r| {
+            const row = rowOf(k, r);
+            try contract.AttnSplit.compute(&row, got, one[hs * (HD + 2) ..], sum);
+            @memcpy(out[r * hs * HD ..][0 .. hs * HD], got[0 .. hs * HD]);
+            @memcpy(out[L * hs * HD + r * hs ..][0..hs], got[hs * HD ..][0..hs]);
+            @memcpy(out[L * hs * (HD + 1) + r * hs ..][0..hs], got[hs * (HD + 1) ..][0..hs]);
+        }
+        @memset(mag, 0);
+    }
+
+    /// `contract.AttnSplit`'s rule on each query row's partials.
+    pub fn check(k: anytype, at: kit.spec.Gate) !?[]const u8 {
+        const L = k.shape.rows;
+        const hs = k.shape.n * k.p.s;
+        const all = k.rig.outputBytes();
+        const one = try k.scratch().alloc(u8, 4 * hs * (HD + 2));
+        defer k.scratch().free(one);
+        for (0..L) |r| {
+            @memcpy(one[0 .. 4 * hs * HD], all[4 * r * hs * HD ..][0 .. 4 * hs * HD]);
+            @memcpy(one[4 * hs * HD ..][0 .. 4 * hs], all[4 * (L * hs * HD + r * hs) ..][0 .. 4 * hs]);
+            @memcpy(one[4 * hs * (HD + 1) ..][0 .. 4 * hs], all[4 * (L * hs * (HD + 1) + r * hs) ..][0 .. 4 * hs]);
+            var row = rowOf(k, r);
+            row.rig.b = one;
+            if (try contract.AttnSplit.check(&row, at)) |why| return std.fmt.bufPrint(&k.msg, "query {d}: {s}", .{ r, why }) catch "a query row";
+        }
+        return null;
+    }
+
+    /// `dec_attn` on each state's rows alone, the states stacked.
+    pub fn replaced(k: anytype) ![]const u8 {
+        var sc = Scope.init(k.rig.a, k.rig.stream());
+        defer sc.deinit();
+        const kern = try build();
+        defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+        var m: dsv41.Dsv41Model = undefined;
+        m.cfg = .{};
+        m.cfg.sliding_window = WINDOW;
+        const L = k.shape.rows;
+        const K = k.shape.k;
+        const n = states(L);
+        var parts: [3][USERS]A = undefined;
+        for (0..n) |u| {
+            const st = state(k.p, L, u);
+            const win: dsv41.Ring = .{ .buf = k.args[1 + u], .cap = k.p.g.cap, .width = HD };
+            const q = try sc.slice(k.args[0], 0, st.first, st.first + st.rows);
+            const p = (try partials(&sc, kern, &m, q, win, if (K > 0) k.args[1 + USERS + u] else none, k.args[1 + 2 * USERS + u], st.p0, @floatCast(k.p.g.scale))) orelse return error.NaxOnly;
+            parts[0][u] = p.acc;
+            parts[1][u] = p.m;
+            parts[2][u] = p.l;
+        }
+        return k.rig.bytesOf(&.{ try sc.concat(parts[0][0..n], 0), try sc.concat(parts[1][0..n], 0), try sc.concat(parts[2][0..n], 0) });
+    }
+};
+
 pub fn register(set: *kc.Set) !void {
     const nan: kit.spec.Nan = .{ .stated = "a split whose weights go NaN reports max -inf and a NaN partial output and sum, which the merge propagates; else classes as float64 gives them" };
     try kit.add(set, DecAttn, &launch_decl, .{ .s = 8 }, .{
@@ -304,6 +478,27 @@ pub fn register(set: *kc.Set) !void {
         .nan = nan,
         .nax = true,
         .served = &.{ .{ .rows = 1, .n = 16, .k = 0 }, .{ .rows = 6, .n = 16, .k = 0 } },
+    });
+    const each = "dec_attn on each state's rows alone";
+    try kit.add(set, DecAttnUsers, &users_decl, .{ .s = 8 }, .{
+        .name = "dsv41 dec attn users S=8 (a batch of states)",
+        .accum = .none,
+        .depth = contract.depthAttn,
+        .out = .f32,
+        .replaces = each,
+        .nan = nan,
+        .nax = true,
+        .served = &.{ .{ .rows = 2, .n = 16, .k = 512 }, .{ .rows = 16, .n = 32, .k = 512 }, .{ .rows = 5, .n = 16, .k = 100 } },
+    });
+    try kit.add(set, DecAttnUsers, &users_decl, .{ .s = 4 }, .{
+        .name = "dsv41 dec attn users S=4, window only (a batch of states)",
+        .accum = .none,
+        .depth = contract.depthAttn,
+        .out = .f32,
+        .replaces = each,
+        .nan = nan,
+        .nax = true,
+        .served = &.{ .{ .rows = 2, .n = 16, .k = 0 }, .{ .rows = 16, .n = 16, .k = 0 } },
     });
 }
 
@@ -735,6 +930,39 @@ test "dsv41 dec attn: the declared launch is the wrapper's, byte for byte" {
         try testing.expectEqualSlices(u8, cs.rig.outputBytes(), got.items);
         const counters = mlx.mlx_array_data_uint32(p.counter) orelse return error.NoData;
         try testing.expect(std.mem.allEqual(u32, counters[0..decode.wo_a.counter_words], 0));
+    }
+    // The batch of states' launch through `usersPartials`.
+    const users_kern = try buildUsers();
+    defer _ = mlx.mlx_fast_metal_kernel_free(users_kern);
+    inline for (.{ .{ 8, 5, 16, 512 }, .{ 4, 16, 16, 0 } }) |c| {
+        const cs = try a.create(kit.Case(DecAttnUsers));
+        defer {
+            cs.deinit();
+            a.destroy(cs);
+        }
+        cs.* = .init(a, &users_decl, .{ .s = c[0] });
+        try testing.expect(try cs.prepare(.{ .rows = c[1], .n = c[2], .k = c[3] }, .random, 7));
+        try cs.run();
+        var users: [USERS]User = undefined;
+        const n = DecAttnUsers.states(c[1]);
+        for (users[0..n], 0..) |*u, i| {
+            const st = DecAttnUsers.state(cs.p, c[1], i);
+            u.* = .{ .win = .{ .buf = cs.args[1 + i], .cap = cs.p.g.cap, .width = HD }, .p0 = st.p0, .rows = st.rows };
+            if (c[3] > 0) {
+                u.comp = cs.args[1 + USERS + i];
+                u.topk = cs.args[1 + 2 * USERS + i];
+            }
+        }
+        const up = (try usersPartials(&sc, users_kern, &m, cs.args[0], users[0..n], @floatCast(cs.p.g.scale))) orelse return error.Declined;
+        try testing.expectEqual(@as(c_int, c[0]), up.p.splits);
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(a);
+        for ([_]A{ up.p.acc, up.p.m, up.p.l }) |x| {
+            const h = try dsv41.hostF32(x);
+            defer a.free(h);
+            try got.appendSlice(a, std.mem.sliceAsBytes(h));
+        }
+        try testing.expectEqualSlices(u8, cs.rig.outputBytes(), got.items);
     }
 }
 
