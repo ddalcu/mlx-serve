@@ -247,6 +247,9 @@ enum ThunderboltAddressJob {
         for w in $want; do
           ifc=${w%%/*} a=${w#*/}
           '\(ifconfig)' "$ifc" | /usr/bin/grep -qF "inet $a " || '\(ifconfig)' "$ifc" inet "$a" netmask 255.255.255.0 alias
+          # A port left in the Thunderbolt Bridge answers TCP to its pair address in ~100 ms a round trip
+          # (78 us once out), and the worker's bell rings over that TCP before every RDMA hop.
+          if '\(ifconfig)' bridge0 2>/dev/null | /usr/bin/grep -qE "member: $ifc( |$)"; then '\(ifconfig)' bridge0 deletem "$ifc"; fi
         done
 
         """

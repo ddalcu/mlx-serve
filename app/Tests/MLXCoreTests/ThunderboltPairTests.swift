@@ -87,7 +87,7 @@ final class ThunderboltPairTests: XCTestCase {
     /// The job's script run on stub `ibv_devinfo` and `ifconfig` with `line` in its role file: each interface's
     /// addresses after it, and every `ifconfig` call that changed one.
     private func runAddressScript(line: String, active: [String], down: [String] = [],
-                                  before: [String: [String]] = [:]) throws -> (after: [String: [String]], changes: [String]) {
+                                  before: [String: [String]] = [:], bridged: [String] = []) throws -> (after: [String: [String]], changes: [String], bridged: [String]) {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("tb-job-\(UUID())")
         let state = dir.appendingPathComponent("state")
@@ -97,6 +97,8 @@ final class ThunderboltPairTests: XCTestCase {
         for ifc in ifcs {
             try (before[ifc] ?? []).map { $0 + "\n" }.joined().write(to: state.appendingPathComponent(ifc), atomically: true, encoding: .utf8)
         }
+        let members = state.appendingPathComponent("bridge0")
+        try bridged.map { $0 + "\n" }.joined().write(to: members, atomically: true, encoding: .utf8)
         let blocks = active.map { "hca_id:\t\($0)\n\t\t\tstate:\t\t\tPORT_ACTIVE (4)\n" }
             + down.map { "hca_id:\t\($0)\n\t\t\tstate:\t\t\tPORT_DOWN (1)\n" }
         let ibv = dir.appendingPathComponent("ibv_devinfo")
@@ -106,6 +108,16 @@ final class ThunderboltPairTests: XCTestCase {
         #!/bin/sh
         f='\(state.path)'/"$1"
         [ "$1" = -l ] && { echo \(ifcs.joined(separator: " ")); exit 0; }
+        if [ "$1" = bridge0 ]; then
+          if [ $# -eq 1 ]; then
+            echo "bridge0: flags=8863<UP,BROADCAST,RUNNING>"
+            while read -r m; do printf '\\tmember: %s flags=3<LEARNING,DISCOVER>\\n' "$m"; done < "$f"
+            exit 0
+          fi
+          echo "$*" >> '\(dir.path)/changes'
+          /usr/bin/grep -vxF "$3" "$f" > "$f.new"; mv "$f.new" "$f"
+          exit 0
+        fi
         if [ $# -eq 1 ]; then
           echo "$1: flags=8863<UP,BROADCAST,RUNNING>"
           while read -r a; do printf '\\tinet %s netmask 0xffffff00\\n' "$a"; done < "$f"
@@ -136,7 +148,8 @@ final class ThunderboltPairTests: XCTestCase {
             after[ifc] = try String(contentsOf: state.appendingPathComponent(ifc), encoding: .utf8).split(separator: "\n").map(String.init)
         }
         let changes = (try? String(contentsOf: dir.appendingPathComponent("changes"), encoding: .utf8)) ?? ""
-        return (after, changes.split(separator: "\n").map(String.init))
+        let left = try String(contentsOf: members, encoding: .utf8).split(separator: "\n").map(String.init)
+        return (after, changes.split(separator: "\n").map(String.init), left)
     }
 
     /// Port k gets cable k's address, 10.254.(77 + k); a pair address on the wrong port moves, every other stays.
@@ -147,6 +160,15 @@ final class ThunderboltPairTests: XCTestCase {
         XCTAssertEqual(after["en4"], ["10.254.78.1"])
         XCTAssertEqual(after["en5"], [])
         XCTAssertEqual(after["en0"], ["192.168.1.5"])
+    }
+
+    /// A pair port leaves the Thunderbolt Bridge, whose TCP to it is ~100 ms a round trip; the bridge's other ports stay.
+    func testTheAddressJobTakesPairPortsOutOfTheBridge() throws {
+        let run = try runAddressScript(line: "host rdma_en3", active: ["rdma_en3", "rdma_en4"], bridged: ["en3", "en4", "en5"])
+        XCTAssertEqual(run.bridged, ["en4", "en5"])
+        XCTAssertEqual(run.changes.filter { $0.hasPrefix("bridge0") }, ["bridge0 deletem en3"])
+        let again = try runAddressScript(line: "host rdma_en3", active: ["rdma_en3"], before: ["en3": ["10.254.77.1"]], bridged: ["en4"])
+        XCTAssertEqual(again.changes, [])
     }
 
     /// With no ports named, the first port with a cable is the pair's; off takes every pair address away.
