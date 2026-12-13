@@ -1,7 +1,8 @@
 //! Plan 03 — hot prefix cache (Phase 1).
 //!
 //! Replaces the legacy single-slot `cached_prompt_ids` with a small bounded
-//! LRU keyed by `(prompt_ids ++ generated_ids, has_tools)`. Each entry owns a
+//! LRU keyed by `(prompt_ids ++ generated_ids, has_tools)`, the victim pick demand-aware
+//! (BraidKV: the coldest quartile's cheapest restore leaves first — `demandPick`). Each entry owns a
 //! `KVCacheSnapshot` of the live cache at the moment the request finished —
 //! refcount-shared handles point at the GPU buffers that filled positions
 //! 0..len. On a new request we longest-prefix match across entries, restore
@@ -557,6 +558,16 @@ pub var arc_override: ?bool = null;
 /// ARC picks RAM capacity victims; off, the victim is the LRU entry.
 pub fn arcEnabled() bool {
     return arc_override orelse env.notOff(.MLX_SERVE_PREFIX_CACHE_ARC);
+}
+
+/// Test/bench override for `demandEvictEnabled()`. Null = read the environment.
+pub var demand_evict_override: ?bool = null;
+
+/// BraidKV's bandwidth-demand-aware victim pick (Bandwidth-Demand-Aware KV Cache Placement): the
+/// victim of a capacity eviction is the coldest quartile's cheapest restore — resident bytes at the
+/// fetch tier's bandwidth — so a later refetch stalls the GPU least. Off keeps the pure-LRU order.
+pub fn demandEvictEnabled() bool {
+    return demand_evict_override orelse true;
 }
 
 /// Test/bench override for `restoreMoveEnabled()`. Null = read the environment.
@@ -3125,11 +3136,78 @@ pub const HotPrefixCache = struct {
     }
 
     fn lruTail(self: *const HotPrefixCache) ?usize {
+        return self.demandPick(.{ .tail_only = true });
+    }
+
+    /// A victim pass's eligibility inputs, one field per site's own filter.
+    const VictimFilter = struct {
+        /// `lruIndexWithFilter`'s exporting-entry skip.
+        skip_exporting: bool = false,
+        /// `lruIndexWithFilter`'s restored-entry protection (`last_used`).
+        protect: ?u64 = null,
+        /// `oldestIdleIndex`'s active-session exemption.
+        newest_used: u64 = 0,
+        /// `lruTail`: module tail entries only.
+        tail_only: bool = false,
+        /// `oldestIdleIndex`'s durability requirements: every entry durable (pass 2) or media
+        /// entries durable (pass 3, an unpersisted media entry's single copy exempt).
+        durable_req: enum { none, all, media_only } = .none,
+        /// `lruIndexWithFilter`'s tip pass: only conversations this deep in rungs count.
+        min_count: usize = 0,
+        /// `lruIndexWithFilter`'s incoming key, its own count term.
+        incoming_key: ?u64 = null,
+    };
+
+    fn victimEligible(self: *const HotPrefixCache, f: VictimFilter, e: *const Entry) bool {
+        if (e.checked_out_by != null) return false;
+        if (f.newest_used != 0 and e.last_used == f.newest_used) return false;
+        if (f.skip_exporting and self.entryExportOwed(e)) return false;
+        if (f.protect) |p| if (e.last_used == p) return false;
+        if (f.tail_only) {
+            const m = e.module orelse return false;
+            if (m.tail_from == 0) return false;
+        }
+        switch (f.durable_req) {
+            .none => {},
+            .all => if (!e.spill_durable) return false,
+            .media_only => if (e.media.len != 0 and !e.spill_durable) return false,
+        }
+        if (f.min_count != 0) {
+            var count: usize = if (f.incoming_key != null and f.incoming_key.? == e.cache_key) 1 else 0;
+            for (self.entries.items) |*o| {
+                if (o.checked_out_by != null or o.cache_key != e.cache_key) continue;
+                if (f.skip_exporting and self.entryExportOwed(o)) continue;
+                if (f.protect) |p| if (o.last_used == p) continue;
+                count += 1;
+            }
+            if (count < f.min_count) return false;
+        }
+        return true;
+    }
+
+    /// BraidKV's minimal-stall victim over a site's eligible set (the `demand_evict` path): the
+    /// coldest quartile of it by `last_used` — at least one entry — and among them the cheapest
+    /// restore: resident `kv_bytes`, the fetch's size at the tier's bandwidth, so a later refetch
+    /// stalls the GPU least. Ties on bytes take the older entry. With the pick off the cold set is
+    /// its floor alone — the pure-LRU victim, as before.
+    fn demandPick(self: *const HotPrefixCache, f: VictimFilter) ?usize {
+        var n: usize = 0;
+        for (self.entries.items) |*e| n += @intFromBool(self.victimEligible(f, e));
+        if (n == 0) return null;
+        const k: usize = if (demandEvictEnabled()) @max(1, n / 4) else 1;
         var best: ?usize = null;
+        var best_bytes: u64 = std.math.maxInt(u64);
+        var best_used: u64 = std.math.maxInt(u64);
         for (self.entries.items, 0..) |*e, i| {
-            const m = e.module orelse continue;
-            if (m.tail_from == 0 or e.checked_out_by != null) continue;
-            if (best == null or e.last_used < self.entries.items[best.?].last_used) best = i;
+            if (!self.victimEligible(f, e)) continue;
+            var older: usize = 0;
+            for (self.entries.items) |*o| older += @intFromBool(o.last_used < e.last_used and self.victimEligible(f, o));
+            if (older >= k) continue;
+            if (e.kv_bytes < best_bytes or (e.kv_bytes == best_bytes and e.last_used < best_used)) {
+                best_bytes = e.kv_bytes;
+                best_used = e.last_used;
+                best = i;
+            }
         }
         return best;
     }
@@ -4105,19 +4183,7 @@ pub const HotPrefixCache = struct {
     /// entry stays exempt from the non-durable shed — that single RAM copy is
     /// the only home of its media-suffix state until the tier holds one.
     fn oldestIdleIndex(self: *HotPrefixCache, newest_used: u64, durable_only: bool) ?usize {
-        var best: ?usize = null;
-        var best_used: u64 = std.math.maxInt(u64);
-        for (self.entries.items, 0..) |*e, i| {
-            if (e.last_used == newest_used) continue;
-            if (e.checked_out_by != null) continue;
-            if (durable_only and !e.spill_durable) continue;
-            if (!durable_only and e.media.len != 0 and !e.spill_durable) continue;
-            if (e.last_used < best_used) {
-                best_used = e.last_used;
-                best = i;
-            }
-        }
-        return best;
+        return self.demandPick(.{ .newest_used = newest_used, .durable_req = if (durable_only) .all else .media_only });
     }
 
     /// Why pass 1 could not leave a durable copy of `e` (for the log).
@@ -5294,7 +5360,7 @@ pub const HotPrefixCache = struct {
             const candidate = &arc_best[@backingInt(e.arc_list)];
             if (candidate.* == null or e.last_used < self.entries.items[candidate.*.?].last_used) candidate.* = i;
         }
-        const lru = best orelse return null;
+        const lru = self.demandPick(.{ .skip_exporting = skip_exporting, .protect = protect, .min_count = max_count, .incoming_key = incoming_key }) orelse (best orelse return null);
         if (!use_arc or self.evictionOwesDisk(&self.entries.items[lru])) return lru;
         const recent = listed[@backingInt(ArcList.recent)];
         const cold_floor = if (self.arc_cold_floor) |floor|
@@ -16720,4 +16786,38 @@ test "SSD spec sidecar: decode-end MTP restores the missing row after restart" {
     tier.entries.items[idx].spec_mtp.?.tail_width += 1;
     try testing.expectEqual(@as(?usize, null), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 600, s, .mtp));
     try testing.expectEqual(@as(?usize, 0), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 599, s, .mtp));
+
+test "demandPick: the coldest quartile's cheapest restore leaves first; off keeps pure LRU" {
+    var hc = HotPrefixCache.init(testing.allocator, 64);
+    defer hc.deinit();
+    defer demand_evict_override = null;
+
+    // Nine fabricated entries, oldest first; the second-oldest is the cheap restore.
+    inline for (0..9) |i| {
+        const used: u64 = @intCast(i + 1);
+        const bytes: u64 = if (i == 1) 100 else 5000;
+        try hc.entries.append(testing.allocator, .{
+            .tokens = try testing.allocator.dupe(u32, &[_]u32{@intCast(i + 1)}),
+            .has_tools = false,
+            .snapshot = .{ .entries = try testing.allocator.alloc(transformer_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = transformer_mod.KVQuantConfig.dense },
+            .last_used = used,
+            .quant_config = kv_quant.KVQuantConfig.dense,
+            .kv_bytes = bytes,
+            .ssm_checkpoints = null,
+            .ssm_bytes = 0,
+        });
+    }
+
+    // The active session (newest) is exempt; the 8 idle entries give a 2-deep cold set.
+    demand_evict_override = true;
+    const pick = hc.oldestIdleIndex(9, false).?;
+    try testing.expectEqual(@as(u64, 2), hc.entries.items[pick].last_used);
+    // The durable-only pass sees the same cold set through its own filter.
+    for (hc.entries.items) |*e| e.spill_durable = true;
+    try testing.expectEqual(@as(usize, pick), hc.oldestIdleIndex(9, true).?);
+
+    // With the pick off the cold set is its floor alone: the pure-LRU victim.
+    demand_evict_override = false;
+    const lru = hc.oldestIdleIndex(9, false).?;
+    try testing.expectEqual(@as(u64, 1), hc.entries.items[lru].last_used);
 }
