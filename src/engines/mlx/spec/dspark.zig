@@ -259,7 +259,7 @@ fn noteNative(self: *Generator, plan: NativePlan, verified: u32, accepted: u32) 
     switch (plan.kind) {
         .copy => ctl.copy.observe(plan.suffix, verified, accepted),
         // A block its drafter was not sure enough of to verify a draft is a miss.
-        .draft => ctl.acc.observe(@max(verified, 1), accepted),
+        .draft => ctl.acc.observe(@max(verified, 1), accepted, accepted == @max(verified, 1)),
         .plain => ctl.acc.idle(),
     }
 }
