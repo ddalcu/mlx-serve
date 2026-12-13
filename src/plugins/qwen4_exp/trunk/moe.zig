@@ -1333,11 +1333,9 @@ pub const MoeTopKPolicy = router_kernel.MoeTopKPolicy;
 pub fn effectiveMoeTopK(self: *const Trunk) MoeTopKPolicy {
     const pol = router_kernel.resolveMoeTopK("qwen4_exp", self.config.num_experts_per_tok, self.config.num_experts);
     if (pol.overridden) {
-        const Once = struct {
-            var logged = false;
-        };
-        if (!Once.logged) {
-            Once.logged = true;
+        const cli = router_kernel.moeTopKCli();
+        if (!cli.logged_qwen4) {
+            cli.logged_qwen4 = true;
             log.info("[moe] qwen4 top-k override active: k_train={d} -> k={d}, k_norm={d} (token_alpha={})\n", .{ pol.k_train, pol.k, pol.k_norm, pol.token_alpha });
         }
     }
