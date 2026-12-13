@@ -1635,6 +1635,9 @@ pub const DiskTier = struct {
         if (e.kind != .kv) return error.DiskCacheWrongKind;
         const quant = e.quant;
         if (!std.meta.eql(cache.config, quant)) return error.DiskCacheConfigMismatch;
+        // No seal record exists (the writer declines them); a hand-built one
+        // lacks mean records — decline, never decode a bank as affine.
+        if (quant.scheme == .seal) return error.DiskCacheConfigMismatch;
         if (limit == 0 or limit > e.kv_len) return error.DiskCacheEmptyEntry;
         const n_chunks: u32 = @intCast((@as(u64, limit) + self.chunk_tokens - 1) / self.chunk_tokens);
         if (n_chunks == 0) return error.DiskCacheEmptyEntry;
@@ -2040,6 +2043,9 @@ pub const DiskTier = struct {
         _ = self.harvestWriteFailures();
         self.dropPoisonedEntries();
 
+        // Seal entries carry mean records + raw tails the chunk format does
+        // not write — decline rather than persist restorable-but-wrong data.
+        if (config.scheme == .seal) return .skipped;
         const kv_target_u: usize = persistTargetLen(kv_entries, step, tokens.len);
         if (kv_target_u < MIN_PERSIST_TOKENS) return .skipped;
         const kv_target: u32 = @intCast(kv_target_u);
@@ -2545,6 +2551,10 @@ pub const DiskTier = struct {
 
     fn insertSpecTensors(self: *DiskTier, map: mlx.mlx_map_string_to_array, prefix: []const u8, sc: SpecCommit, s: mlx.mlx_stream) !SpecMeta {
         if (sc.step == 0) return error.DiskCacheEmptyEntry;
+        // Seal spec commits carry mean records + raw tails the sidecar format
+        // does not write — decline rather than persist a restorable-but-wrong
+        // record.
+        if (sc.config.scheme == .seal) return error.DiskCacheEmptyEntry;
         const limit: u32 = @intCast(sc.step);
         const affine = sc.config.scheme != .off;
         for (sc.entries, 0..) |*entry, li| {

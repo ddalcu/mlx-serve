@@ -22,14 +22,16 @@ const mlx = @import("../../../mlx/ffi.zig");
 /// KV-cache storage scheme.
 ///   * `off`      — dense bf16.
 ///   * `affine`   — group-wise affine quant via `mlx_quantize`/`mlx_dequantize`.
-pub const Scheme = enum { off, affine };
+pub const Scheme = enum { off, affine, seal };
 
 /// Configuration for the cache's storage backend. Stored on `KVCache.config`
 /// and switched on at every read/write boundary.
 pub const KVQuantConfig = struct {
     scheme: Scheme,
-    /// Affine: 4 or 8. Ignored when `scheme == .off`.
+    /// Affine/seal key width: 4 or 8. Ignored when `scheme == .off`.
     bits: u8,
+    /// Seal value width; 0 = same as `bits` (K4V2 = bits 4, v_bits 2).
+    v_bits: u8 = 0,
     /// Affine group size — number of consecutive elements that share one
     /// scale+bias pair along the last axis. mlx-c convention is 64 for
     /// 4-bit and 8-bit weights; we match that.
@@ -40,6 +42,18 @@ pub const KVQuantConfig = struct {
     pub fn affine(bits: u8) KVQuantConfig {
         std.debug.assert(bits == 4 or bits == 8);
         return .{ .scheme = .affine, .bits = bits, .group_size = 64 };
+    }
+
+    /// SealKV (arXiv:2612.02036): 16-token sealed blocks, 4-bit block-mean
+    /// offset, affine-quantized residual at `bits`/`v_bits`.
+    pub fn seal(bits: u8, v_bits: u8) KVQuantConfig {
+        std.debug.assert(bits == 4 or bits == 8);
+        std.debug.assert(v_bits == 0 or (v_bits >= 2 and v_bits <= 8));
+        return .{ .scheme = .seal, .bits = bits, .v_bits = v_bits, .group_size = 64 };
+    }
+
+    pub fn valueBits(self: KVQuantConfig) u8 {
+        return if (self.v_bits == 0) self.bits else self.v_bits;
     }
 
     pub fn isQuant(self: KVQuantConfig) bool {
@@ -54,6 +68,9 @@ pub const KVQuantConfig = struct {
                 if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0")) return dense;
                 if (std.mem.eql(u8, s, "4")) return affine(4);
                 if (std.mem.eql(u8, s, "8")) return affine(8);
+                if (std.mem.eql(u8, s, "seal4")) return seal(4, 0);
+                if (std.mem.eql(u8, s, "seal8")) return seal(8, 0);
+                if (std.mem.eql(u8, s, "seal-k4v2")) return seal(4, 2);
                 return null;
             },
             .integer => |i| {
@@ -71,6 +88,7 @@ pub const KVQuantConfig = struct {
         return switch (self.scheme) {
             .off => "off",
             .affine => if (self.bits == 4) "4" else "8",
+            .seal => if (self.bits == 4 and self.v_bits == 2) "seal-k4v2" else if (self.bits == 4) "seal4" else "seal8",
         };
     }
 };
@@ -1156,4 +1174,199 @@ test "quantAttention causal mask matches dense SDPA (prefill, T_q=T_k=4)" {
         if (e > max_err) max_err = e;
     }
     try testing.expect(max_err < 0.05);
+}
+
+/// Tokens per sealed block (arXiv:2612.02036 §3 BMS).
+pub const seal_block: usize = 16;
+
+/// Per-channel block-mean offset of `[B,H,nb,seal_block,D]` -> `[B,H,nb,D]`:
+/// 4-bit offset-binary + bf16 scale (u=clip(round(mu/m)+8,0,15),
+/// mu_hat=m*(u-8), m=max|mu|/7). Owned by the caller.
+pub fn sealMeanOffset(s: mlx.mlx_stream, block5d: mlx.mlx_array) !mlx.mlx_array {
+    var mu = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(mu);
+    try mlx.check(mlx.mlx_mean_axis(&mu, block5d, 3, false, s));
+
+    var abs_mu = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(abs_mu);
+    try mlx.check(mlx.mlx_abs(&abs_mu, mu, s));
+
+    var m = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(m);
+    try mlx.check(mlx.mlx_max_axis(&m, abs_mu, -1, true, s));
+
+    const seven = mlx.mlx_array_new_float(7.0);
+    defer _ = mlx.mlx_array_free(seven);
+    {
+        var m2 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_divide(&m2, m, seven, s));
+        _ = mlx.mlx_array_free(m);
+        m = m2;
+    }
+
+    const eps = mlx.mlx_array_new_float(1e-30);
+    defer _ = mlx.mlx_array_free(eps);
+    var denom = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(denom);
+    try mlx.check(mlx.mlx_maximum(&denom, m, eps, s));
+
+    var ratio = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ratio);
+    try mlx.check(mlx.mlx_divide(&ratio, mu, denom, s));
+    _ = mlx.mlx_array_free(mu);
+
+    var u = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(u);
+    {
+        var r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(r);
+        try mlx.check(mlx.mlx_round(&r, ratio, 0, s));
+        const eight = mlx.mlx_array_new_float(8.0);
+        defer _ = mlx.mlx_array_free(eight);
+        var shifted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(shifted);
+        try mlx.check(mlx.mlx_add(&shifted, r, eight, s));
+        const lo = mlx.mlx_array_new_float(0.0);
+        defer _ = mlx.mlx_array_free(lo);
+        const hi = mlx.mlx_array_new_float(15.0);
+        defer _ = mlx.mlx_array_free(hi);
+        try mlx.check(mlx.mlx_clip(&u, shifted, lo, hi, s));
+    }
+
+    var u_off = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(u_off);
+    {
+        const eight = mlx.mlx_array_new_float(8.0);
+        defer _ = mlx.mlx_array_free(eight);
+        try mlx.check(mlx.mlx_subtract(&u_off, u, eight, s));
+    }
+    var mu_hat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(mu_hat);
+    try mlx.check(mlx.mlx_multiply(&mu_hat, m, u_off, s));
+    _ = mlx.mlx_array_free(m);
+    return mu_hat;
+}
+
+/// Split `[B,H,T,D]` into sealed residual `[B,H,n_full,D]` (dense), mean
+/// records `[B,H,nb,D]`, and raw tail `[B,H,T-n_full,D]` (ctx-null when
+/// empty). Caller owns all three.
+pub const SealSplit = struct {
+    residual: mlx.mlx_array,
+    means: mlx.mlx_array,
+    tail: mlx.mlx_array,
+
+    pub fn deinit(self: *SealSplit) void {
+        _ = mlx.mlx_array_free(self.residual);
+        _ = mlx.mlx_array_free(self.means);
+        _ = mlx.mlx_array_free(self.tail);
+        self.residual = mlx.mlx_array_new();
+        self.means = mlx.mlx_array_new();
+        self.tail = mlx.mlx_array_new();
+    }
+};
+
+pub fn sealBlocks(s: mlx.mlx_stream, dense: mlx.mlx_array) !SealSplit {
+    const sh = mlx.getShape(dense);
+    const t: usize = @intCast(sh[2]);
+    const n_full = t / seal_block * seal_block;
+    var out: SealSplit = .{
+        .residual = mlx.mlx_array_new(),
+        .means = mlx.mlx_array_new(),
+        .tail = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+
+    const t_c: c_int = @intCast(t);
+    const n_full_c: c_int = @intCast(n_full);
+    const start0 = [_]c_int{ 0, 0, 0, 0 };
+    const stop_full = [_]c_int{ sh[0], sh[1], n_full_c, sh[3] };
+    const stop_all = [_]c_int{ sh[0], sh[1], t_c, sh[3] };
+    const ones = [_]c_int{ 1, 1, 1, 1 };
+
+    if (n_full == 0) {
+        try mlx.check(mlx.mlx_slice(&out.tail, dense, &start0, 4, &stop_all, 4, &ones, 4, s));
+        return out;
+    }
+
+    var full = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(full);
+    try mlx.check(mlx.mlx_slice(&full, dense, &start0, 4, &stop_full, 4, &ones, 4, s));
+
+    if (n_full < t) {
+        const start_tail = [_]c_int{ 0, 0, n_full_c, 0 };
+        try mlx.check(mlx.mlx_slice(&out.tail, dense, &start_tail, 4, &stop_all, 4, &ones, 4, s));
+    }
+
+    const nb: c_int = @intCast(n_full / seal_block);
+    const blk = [_]c_int{ sh[0], sh[1], nb, @intCast(seal_block), sh[3] };
+    var fb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fb);
+    try mlx.check(mlx.mlx_reshape(&fb, full, &blk, blk.len, s));
+
+    const mu_hat = try sealMeanOffset(s, fb);
+    out.means = mu_hat;
+
+    const mu5 = [_]c_int{ sh[0], sh[1], nb, 1, sh[3] };
+    var mu_b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mu_b);
+    try mlx.check(mlx.mlx_reshape(&mu_b, mu_hat, &mu5, mu5.len, s));
+
+    var res5 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(res5);
+    try mlx.check(mlx.mlx_subtract(&res5, fb, mu_b, s));
+
+    const flat = [_]c_int{ sh[0], sh[1], n_full_c, sh[3] };
+    try mlx.check(mlx.mlx_reshape(&out.residual, res5, &flat, flat.len, s));
+    return out;
+}
+
+/// Reconstruct `[B,H,T,D]`: dequantized residual + broadcast block mean,
+/// raw tail concatenated. `tail` may be ctx-null. Owned by the caller.
+pub fn sealReconstruct(
+    s: mlx.mlx_stream,
+    residual: mlx.mlx_array,
+    means: mlx.mlx_array,
+    tail: mlx.mlx_array,
+) !mlx.mlx_array {
+    var dense = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(dense);
+
+    if (residual.ctx == null) {
+        if (tail.ctx == null) return error.EmptySealReconstruct;
+        // Share, don't move: `tail` is owned by the caller.
+        try mlx.check(mlx.mlx_array_set(&dense, tail));
+        return dense;
+    }
+
+    const sh = mlx.getShape(residual);
+    const sealed: usize = @intCast(sh[2]);
+    const nb: c_int = @intCast(sealed / seal_block);
+
+    const blk = [_]c_int{ sh[0], sh[1], nb, @intCast(seal_block), sh[3] };
+    var rb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rb);
+    try mlx.check(mlx.mlx_reshape(&rb, residual, &blk, blk.len, s));
+
+    const mu5 = [_]c_int{ sh[0], sh[1], nb, 1, sh[3] };
+    var mu_b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mu_b);
+    try mlx.check(mlx.mlx_reshape(&mu_b, means, &mu5, mu5.len, s));
+
+    var recon = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(recon);
+    try mlx.check(mlx.mlx_add(&recon, rb, mu_b, s));
+
+    const flat = [_]c_int{ sh[0], sh[1], @intCast(sealed), sh[3] };
+    try mlx.check(mlx.mlx_reshape(&dense, recon, &flat, flat.len, s));
+
+    if (tail.ctx != null) {
+        const vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ dense, tail }, 2);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var cat = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(cat);
+        try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 2, s));
+        _ = mlx.mlx_array_free(dense);
+        return cat;
+    }
+    return dense;
 }

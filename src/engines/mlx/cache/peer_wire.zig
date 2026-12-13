@@ -266,6 +266,9 @@ pub fn writeEnvelopePrefix(out: []u8, in: EnvelopeInput) !usize {
     const scheme_byte: u8 = switch (in.quant_config.scheme) {
         .off => 0,
         .affine => 1,
+        // A sealed cache's mean records + raw tail are not on the wire
+        // format — the export refuses before reaching here, keep this loud.
+        .seal => return error.SealPeerWireUnsupported,
     };
     if (in.quant_config.scheme == .off) {
         if (in.quant_config.bits != 0 or in.quant_config.group_size != 0) return error.BadQuantConfig;

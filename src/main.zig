@@ -375,6 +375,8 @@ fn printUsage(io: std.Io) void {
         \\                        8192 past 128K on QSA models; pass 0 to force full).
         \\  --kv-quant <mode>   KV-cache quantization scheme:
         \\                        off (default), 4, 8     — affine group quant.
+        \\                        seal4, seal8, seal-k4v2 — SealKV 16-token
+        \\                          block-mean offset over the affine residual.
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
         \\  --ablation-profiles <dir> --ablation-key-file <path>
@@ -1271,7 +1273,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--llama-ubatch") and i + 1 < args.len) {
             i += 1;
             server_mod.llama_settings.ubatch = parseLlamaInt(args[i], "--llama-ubatch", 0, 8192);
-
         } else if (std.mem.eql(u8, args[i], "--ssm-checkpoint-stride") and i + 1 < args.len) {
             // Phase 1 (perf-plan): per-position SSM/conv state snapshots during
             // chunked prefill enable multi-turn warm reuse on hybrid SSM
@@ -1376,8 +1377,14 @@ pub fn main(init: std.process.Init) !void {
                 kv_quant_config = KVQuantConfig.affine(4);
             } else if (std.mem.eql(u8, args[i], "8")) {
                 kv_quant_config = KVQuantConfig.affine(8);
+            } else if (std.mem.eql(u8, args[i], "seal4")) {
+                kv_quant_config = KVQuantConfig.seal(4, 0);
+            } else if (std.mem.eql(u8, args[i], "seal8")) {
+                kv_quant_config = KVQuantConfig.seal(8, 0);
+            } else if (std.mem.eql(u8, args[i], "seal-k4v2")) {
+                kv_quant_config = KVQuantConfig.seal(4, 2);
             } else {
-                log.err("--kv-quant: expected one of {{off, 4, 8}}; got '{s}'\n", .{args[i]});
+                log.err("--kv-quant: expected one of {{off, 4, 8, seal4, seal8, seal-k4v2}}; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             }
         } else if (std.mem.eql(u8, args[i], "--engine") and i + 1 < args.len) {
@@ -1749,6 +1756,7 @@ pub fn main(init: std.process.Init) !void {
     switch (kv_quant_config.scheme) {
         .off => log.info("[args] kv-quant: off\n", .{}),
         .affine => log.info("[args] kv-quant: affine {d}-bit (group={d})\n", .{ kv_quant_config.bits, kv_quant_config.group_size }),
+        .seal => log.info("[args] kv-quant: seal k{d}/v{d}-bit, 16-token block-mean offset (group={d})\n", .{ kv_quant_config.bits, kv_quant_config.valueBits(), kv_quant_config.group_size }),
     }
     log.info("[args] kv-attn-mode: {s}\n", .{@tagName(kv_attn_mode)});
     server_mod.g_ablation = ablation_api.launch(allocator, io, ablation_profiles, ablation_key_file) catch std.process.exit(1);

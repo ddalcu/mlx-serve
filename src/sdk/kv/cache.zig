@@ -31,6 +31,14 @@ pub const KVCacheEntry = struct {
     values_scales: mlx.mlx_array,
     values_biases: mlx.mlx_array,
 
+    // Seal (scheme == .seal): raw pending tail rows (< seal_block tokens)
+    // and per-block mean offsets [B,H,nb,D]; the affine banks above hold
+    // the quantized residual for the first `offset` sealed rows.
+    k_tail: mlx.mlx_array,
+    v_tail: mlx.mlx_array,
+    k_means: mlx.mlx_array,
+    v_means: mlx.mlx_array,
+
     // Views: same layout as the storage fields above but trimmed to
     // [..., offset, ...] (or last `sw` entries during sliding-window decode).
     // SDPA reads dense arrays via `KVCache.denseView`; in `off` mode the
@@ -74,6 +82,10 @@ pub fn newEmptyKVEntry() KVCacheEntry {
         .keys_biases = mlx.mlx_array_new(),
         .values_scales = mlx.mlx_array_new(),
         .values_biases = mlx.mlx_array_new(),
+        .k_tail = mlx.mlx_array_new(),
+        .v_tail = mlx.mlx_array_new(),
+        .k_means = mlx.mlx_array_new(),
+        .v_means = mlx.mlx_array_new(),
         .key_view = mlx.mlx_array_new(),
         .value_view = mlx.mlx_array_new(),
         .key_scales_view = mlx.mlx_array_new(),
@@ -105,6 +117,10 @@ pub fn freeKVEntry(e: *KVCacheEntry) void {
     _ = mlx.mlx_array_free(e.keys_biases);
     _ = mlx.mlx_array_free(e.values_scales);
     _ = mlx.mlx_array_free(e.values_biases);
+    _ = mlx.mlx_array_free(e.k_tail);
+    _ = mlx.mlx_array_free(e.v_tail);
+    _ = mlx.mlx_array_free(e.k_means);
+    _ = mlx.mlx_array_free(e.v_means);
     _ = mlx.mlx_array_free(e.key_view);
     _ = mlx.mlx_array_free(e.value_view);
     _ = mlx.mlx_array_free(e.key_scales_view);
@@ -280,6 +296,12 @@ pub const KVCache = struct {
                 dst.shared_view = true;
                 dst.shared_rows = src.offset - src.base;
             }
+            if (self.config.scheme == .seal) {
+                if (src.k_tail.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.k_tail, src.k_tail));
+                if (src.v_tail.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.v_tail, src.v_tail));
+                if (src.k_means.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.k_means, src.k_means));
+                if (src.v_means.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.v_means, src.v_means));
+            }
         }
         self.step = snap.step;
     }
@@ -355,6 +377,12 @@ pub const KVCache = struct {
                 try mlx.check(mlx.mlx_array_set(&dst.keys_biases, src.keys_biases));
                 try mlx.check(mlx.mlx_array_set(&dst.values_scales, src.values_scales));
                 try mlx.check(mlx.mlx_array_set(&dst.values_biases, src.values_biases));
+            }
+            if (self.config.scheme == .seal) {
+                if (src.k_tail.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.k_tail, src.k_tail));
+                if (src.v_tail.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.v_tail, src.v_tail));
+                if (src.k_means.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.k_means, src.k_means));
+                if (src.v_means.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.v_means, src.v_means));
             }
             dst.shared_view = true;
             dst.shared_rows = src.offset - src.base;
@@ -446,6 +474,7 @@ pub const KVCache = struct {
         switch (self.config.scheme) {
             .off => return self.updateDense(layer, new_k, new_v, s, max_seq),
             .affine => return self.updateAffine(layer, new_k, new_v, s, max_seq),
+            .seal => return self.updateSealed(layer, new_k, new_v, s, max_seq),
         }
     }
 
@@ -785,11 +814,134 @@ pub const KVCache = struct {
         try buildSliceView(s, &entry.value_biases_view, entry.values_biases, total, view_start);
     }
 
+    /// SealKV (arXiv:2612.02036) phase 1 — block-mean subtraction: incoming
+    /// rows append to a raw tail; each full `seal_block` seals into the
+    /// affine banks as residual + one per-channel mean record. `offset`
+    /// counts sealed bank rows, `step` counts positions (rope/mask source).
+    fn updateSealed(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32) !DenseKVView {
+        const entry = &self.entries[layer];
+        // Sliding rings drop mid-block rows, which would misalign the sealed
+        // block/mean correspondence; seal is a full-context scheme only.
+        std.debug.assert(entry.keep == 0);
+        const incoming: usize = @intCast(mlx.getShape(new_k)[2]);
+
+        // 1. Append incoming rows to the raw tails.
+        try self.appendRows(s, &entry.k_tail, new_k);
+        try self.appendRows(s, &entry.v_tail, new_v);
+
+        // 2. Seal every full block.
+        const tail_len: usize = @intCast(mlx.getShape(entry.k_tail)[2]);
+        const n_full = tail_len / kv_quant.seal_block * kv_quant.seal_block;
+        if (n_full > 0) {
+            var ksp = try kv_quant.sealBlocks(s, entry.k_tail);
+            defer ksp.deinit();
+            var vsp = try kv_quant.sealBlocks(s, entry.v_tail);
+            defer vsp.deinit();
+            _ = mlx.mlx_array_free(entry.k_tail);
+            _ = mlx.mlx_array_free(entry.v_tail);
+            entry.k_tail = ksp.tail;
+            entry.v_tail = vsp.tail;
+            ksp.tail = mlx.mlx_array_new();
+            vsp.tail = mlx.mlx_array_new();
+
+            var kq = try kv_quant.quantizeAffine(s, ksp.residual, self.config.group_size, self.config.bits);
+            defer kq.deinit();
+            var vq = try kv_quant.quantizeAffine(s, vsp.residual, self.config.group_size, self.config.valueBits());
+            defer vq.deinit();
+            // step must gain `incoming` total; the write already banked
+            // n_full into it (safe to subtract — it is now >= n_full).
+            try self.writeAffineChunk(layer, kq, vq, s, 0);
+            if (layer == 0) self.step = self.step - n_full + incoming;
+            try self.appendRows(s, &entry.k_means, ksp.means);
+            try self.appendRows(s, &entry.v_means, vsp.means);
+        } else if (layer == 0) {
+            self.step += incoming;
+        }
+
+        // 3. Reconstruct dense K/V for SDPA (dequant residual + mean + tail).
+        const k = try self.sealedDense(s, entry, true);
+        errdefer _ = mlx.mlx_array_free(k);
+        const v = try self.sealedDense(s, entry, false);
+        errdefer _ = mlx.mlx_array_free(v);
+
+        // 4. max_seq bounds the tail span the caller reads (same contract
+        //    as affine/dense) — a verify batch may cap the read window.
+        if (max_seq > 0) {
+            const kt = try tailView(s, k, @intCast(max_seq));
+            _ = mlx.mlx_array_free(k);
+            const vt = try tailView(s, v, @intCast(max_seq));
+            _ = mlx.mlx_array_free(v);
+            return .{ .k = kt, .v = vt, .owned = true, .kv_cap = @intCast(bufferCapacity(entry.keys)) };
+        }
+        return .{ .k = k, .v = v, .owned = true, .kv_cap = @intCast(bufferCapacity(entry.keys)) };
+    }
+
+    /// Concat axis-2 append for the seal side buffers. `src` is not consumed.
+    fn appendRows(self: *KVCache, s: mlx.mlx_stream, dst: *mlx.mlx_array, src_arr: mlx.mlx_array) !void {
+        _ = self;
+        const sh = mlx.getShape(src_arr);
+        if (dst.ctx == null) {
+            const start = [_]c_int{ 0, 0, 0, 0 };
+            const stop = [_]c_int{ sh[0], sh[1], sh[2], sh[3] };
+            const ones = [_]c_int{ 1, 1, 1, 1 };
+            try mlx.check(mlx.mlx_slice(dst, src_arr, &start, 4, &stop, 4, &ones, 4, s));
+            return;
+        }
+        const vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ dst.*, src_arr }, 2);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 2, s));
+        _ = mlx.mlx_array_free(dst.*);
+        dst.* = out;
+    }
+
+    /// Dense reconstruction for one sealed operand: dequant residual +
+    /// broadcast mean + raw tail. Owned by the caller. A sealed bank with
+    /// no mean record is an error, never a silent affine read.
+    fn sealedDense(self: *KVCache, s: mlx.mlx_stream, entry: *KVCacheEntry, is_k: bool) !mlx.mlx_array {
+        const tail = if (is_k) entry.k_tail else entry.v_tail;
+        const means = if (is_k) entry.k_means else entry.v_means;
+        if (!entry.initialized or entry.offset == entry.base) {
+            if (tail.ctx == null) return error.EmptySealedEntry;
+            return self.copyRows(s, tail);
+        }
+        if (means.ctx == null) return error.MissingSealMeanOffset;
+        const bits = if (is_k) self.config.bits else self.config.valueBits();
+        const residual = try kv_quant.dequantizeAffine(
+            s,
+            if (is_k) entry.key_view else entry.value_view,
+            if (is_k) entry.key_scales_view else entry.value_scales_view,
+            if (is_k) entry.key_biases_view else entry.value_biases_view,
+            self.config.group_size,
+            bits,
+        );
+        defer _ = mlx.mlx_array_free(residual);
+        if (@as(usize, @intCast(mlx.getShape(means)[2])) != (entry.offset - entry.base) / kv_quant.seal_block)
+            return error.SealMeanCountMismatch;
+        return kv_quant.sealReconstruct(s, residual, means, tail);
+    }
+
+    fn copyRows(self: *KVCache, s: mlx.mlx_stream, a: mlx.mlx_array) !mlx.mlx_array {
+        _ = self;
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        const sh = mlx.getShape(a);
+        const start = [_]c_int{ 0, 0, 0, 0 };
+        const stop = [_]c_int{ sh[0], sh[1], sh[2], sh[3] };
+        const ones = [_]c_int{ 1, 1, 1, 1 };
+        try mlx.check(mlx.mlx_slice(&out, a, &start, 4, &stop, 4, &ones, 4, s));
+        return out;
+    }
+
     /// `update` for a layer that attends only its last `window` keys: the buffer keeps the newest
     /// `keep` rows (>= window) and drops the rest on its next grow, so it stays near keep + one
     /// chunk however long the sequence runs. Positions stay absolute (`offset`, `step`).
     pub fn updateSliding(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32, window: u32, keep: u32) !DenseKVView {
         std.debug.assert(keep >= window and max_seq <= keep + @as(u32, @intCast(mlx.getShape(new_k)[2])));
+        // A ring drops rows mid-block and misaligns the block/mean
+        // correspondence — refuse instead of drifting.
+        if (self.config.scheme == .seal) return error.SealSlidingUnsupported;
         const e = &self.entries[layer];
         e.keep = keep;
         e.window = window;
@@ -1081,6 +1233,12 @@ pub const KVCache = struct {
         if (entry.initialized and entry.key_view.ctx == null) try self.rebuildViews(entry, s);
         switch (self.config.scheme) {
             .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = if (entry.initialized) @intCast(bufferCapacity(entry.keys)) else 0 },
+            .seal => {
+                const k = try self.sealedDense(s, entry, true);
+                errdefer _ = mlx.mlx_array_free(k);
+                const v = try self.sealedDense(s, entry, false);
+                return .{ .k = k, .v = v, .owned = true, .kv_cap = @intCast(bufferCapacity(entry.keys)) };
+            },
             .affine => {
                 if (!entry.initialized) {
                     return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
@@ -1224,15 +1382,45 @@ pub const KVCache = struct {
         }
     }
 
+    /// The newest `max` rows of a dense `[B,H,T,D]` array as an owned view.
+    fn tailView(s: mlx.mlx_stream, a: mlx.mlx_array, max: usize) !mlx.mlx_array {
+        const sh = mlx.getShape(a);
+        const total: usize = @intCast(sh[2]);
+        if (total <= max) {
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_set(&out, a));
+            return out;
+        }
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        const v_start = [_]c_int{ 0, 0, @intCast(total - max), 0 };
+        const v_stop = [_]c_int{ sh[0], sh[1], sh[2], sh[3] };
+        const v_strides = [_]c_int{ 1, 1, 1, 1 };
+        try mlx.check(mlx.mlx_slice(&out, a, &v_start, 4, &v_stop, 4, &v_strides, 4, s));
+        return out;
+    }
+
     pub fn seqLen(self: *const KVCache, layer: u32) usize {
         const entry = &self.entries[layer];
-        if (!entry.initialized) return 0;
-        return entry.offset;
+        var n = entry.offset;
+        if (self.config.scheme == .seal and entry.k_tail.ctx != null) {
+            n += @intCast(mlx.getShape(entry.k_tail)[2]);
+        }
+        return n;
     }
 
     pub fn appendEvalArrays(self: *const KVCache, vec: mlx.mlx_vector_array) void {
         const affine = self.config.scheme != .off;
         for (self.entries) |*entry| {
+            // Seal tails/means live outside the banks — eval them even
+            // before the first block seals.
+            if (self.config.scheme == .seal) {
+                if (entry.k_tail.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, entry.k_tail);
+                if (entry.v_tail.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, entry.v_tail);
+                if (entry.k_means.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, entry.k_means);
+                if (entry.v_means.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, entry.v_means);
+            }
             if (!entry.initialized) continue;
             if (entry.prefix_len > 0) {
                 if (entry.prefix_keys.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, entry.prefix_keys);
@@ -1344,6 +1532,75 @@ pub const KVCache = struct {
         }
     }
 
+    /// Seal truncation: `len` counts total rows (sealed + tail); rows above
+    /// the cut fall back into a raw dense tail, offset lands on the new
+    /// block boundary, means keep their leading blocks.
+    fn truncateSealedEntry(self: *KVCache, entry: *KVCacheEntry, len: usize, s: mlx.mlx_stream) !void {
+        const tail_len: usize = if (entry.k_tail.ctx != null) @intCast(mlx.getShape(entry.k_tail)[2]) else 0;
+        const total = entry.offset + tail_len;
+        if (len >= total) return;
+        if (len == 0) {
+            const bufs = [_]*mlx.mlx_array{ &entry.keys, &entry.values, &entry.keys_scales, &entry.keys_biases, &entry.values_scales, &entry.values_biases, &entry.k_tail, &entry.v_tail, &entry.k_means, &entry.v_means, &entry.key_view, &entry.value_view, &entry.key_scales_view, &entry.key_biases_view, &entry.value_scales_view, &entry.value_biases_view };
+            for (bufs) |b| {
+                _ = mlx.mlx_array_free(b.*);
+                b.* = mlx.mlx_array_new();
+            }
+            entry.initialized = false;
+            entry.offset = 0;
+            entry.base = 0;
+            return;
+        }
+        const dense_k = try self.sealedDense(s, entry, true);
+        defer _ = mlx.mlx_array_free(dense_k);
+        const dense_v = try self.sealedDense(s, entry, false);
+        defer _ = mlx.mlx_array_free(dense_v);
+
+        const new_sealed = len / kv_quant.seal_block * kv_quant.seal_block;
+        const nb: c_int = @intCast(new_sealed / kv_quant.seal_block);
+        const k_sh = mlx.getShape(dense_k);
+        const v_sh = mlx.getShape(dense_v);
+        const len_c: c_int = @intCast(len);
+        const ns_c: c_int = @intCast(new_sealed);
+        const zeros = [_]c_int{ 0, 0, 0, 0 };
+        const ones = [_]c_int{ 1, 1, 1, 1 };
+
+        // Tail = the dense rows above the new block boundary (may be empty).
+        if (len > new_sealed) {
+            const ts = [_]c_int{ 0, 0, ns_c, 0 };
+            const k_stop = [_]c_int{ k_sh[0], k_sh[1], len_c, k_sh[3] };
+            _ = mlx.mlx_array_free(entry.k_tail);
+            entry.k_tail = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&entry.k_tail, dense_k, &ts, 4, &k_stop, 4, &ones, 4, s));
+            const v_stop = [_]c_int{ v_sh[0], v_sh[1], len_c, v_sh[3] };
+            _ = mlx.mlx_array_free(entry.v_tail);
+            entry.v_tail = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&entry.v_tail, dense_v, &ts, 4, &v_stop, 4, &ones, 4, s));
+        } else {
+            _ = mlx.mlx_array_free(entry.k_tail);
+            _ = mlx.mlx_array_free(entry.v_tail);
+            entry.k_tail = mlx.mlx_array_new();
+            entry.v_tail = mlx.mlx_array_new();
+        }
+
+        // Means keep their first nb blocks.
+        if (entry.k_means.ctx != null) {
+            const m_sh = mlx.getShape(entry.k_means);
+            const m_stop = [_]c_int{ m_sh[0], m_sh[1], nb, m_sh[3] };
+            var km = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&km, entry.k_means, &zeros, 4, &m_stop, 4, &ones, 4, s));
+            _ = mlx.mlx_array_free(entry.k_means);
+            entry.k_means = km;
+            var vm = mlx.mlx_array_new();
+            const mv_sh = mlx.getShape(entry.v_means);
+            const mv_stop = [_]c_int{ mv_sh[0], mv_sh[1], nb, mv_sh[3] };
+            try mlx.check(mlx.mlx_slice(&vm, entry.v_means, &zeros, 4, &mv_stop, 4, &ones, 4, s));
+            _ = mlx.mlx_array_free(entry.v_means);
+            entry.v_means = vm;
+        }
+        entry.offset = new_sealed;
+        try self.rebuildViews(entry, s);
+    }
+
     pub fn truncate(self: *KVCache, len: usize, s: mlx.mlx_stream) !void {
         // A sliding ring cannot rewind past the rows it dropped: refuse before touching any entry.
         for (self.entries) |*entry| {
@@ -1351,6 +1608,10 @@ pub const KVCache = struct {
         }
         self.step = len;
         for (self.entries) |*entry| {
+            if (self.config.scheme == .seal) {
+                try self.truncateSealedEntry(entry, len, s);
+                continue;
+            }
             if (!entry.initialized) continue;
             if (len >= entry.offset) continue;
 
@@ -1545,6 +1806,10 @@ pub const KVCacheSnapshot = struct {
             built = i + 1;
             out[i].initialized = src.initialized;
             out[i].offset = @min(src.offset, len);
+            // Seal banks are residuals — without the mean records + raw tail a
+            // trimmed copy restores wrong data. Peer export refuses seal for
+            // now rather than write a corrupt record.
+            if (self.config.scheme == .seal) return error.SealSnapshotUnsupported;
             out[i].base = src.base;
             out[i].keep = src.keep;
             out[i].window = src.window;
@@ -1731,4 +1996,106 @@ test "split prefix: a non-NAX GPU keeps a 6.7K-token shared prefix contiguous an
     try std.testing.expect(KVCache.splitPrefixMin(true) <= 6725);
     try std.testing.expect(KVCache.splitPrefixMin(false) > 6725);
     try std.testing.expect(KVCache.splitPrefixMin(false) <= 13437);
+}
+
+test "KVCache seal4 beats affine4 on offset-carried keys and round-trips offsets" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const ops = @import("../../mlx/ops.zig");
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+
+    // Offset-carried synthetic KV: a large per-channel mean plus a small
+    // residual — the class of signal BMS exists for. bf16, [1,2,64,128].
+    const B: c_int = 1;
+    const H: c_int = 2;
+    const T: c_int = 64;
+    const D: c_int = 128;
+    const n: usize = @intCast(B * H * T * D);
+    const kbuf = try testing.allocator.alloc(f32, n);
+    defer testing.allocator.free(kbuf);
+    const vbuf = try testing.allocator.alloc(f32, n);
+    defer testing.allocator.free(vbuf);
+    var prng = std.Random.DefaultPrng.init(0x5ea1);
+    const rng = prng.random();
+    for (0..n) |i| {
+        const d = i % @as(usize, @intCast(D));
+        const h = (i / (@as(usize, @intCast(T)) * @as(usize, @intCast(D)))) % @as(usize, @intCast(H));
+        const off = @as(f32, @floatFromInt(h)) * 2.0 + @as(f32, @floatFromInt(d)) * 0.02;
+        kbuf[i] = off + (rng.float(f32) - 0.5) * 0.4;
+        vbuf[i] = off * -0.5 + (rng.float(f32) - 0.5) * 0.4;
+    }
+    const shape = [_]c_int{ B, H, T, D };
+    const k_full = try g.astype(try g.fromSlice(f32, kbuf, &shape), .bfloat16);
+    const v_full = try g.astype(try g.fromSlice(f32, vbuf, &shape), .bfloat16);
+    try ops.evalMany(&.{ k_full, v_full });
+
+    var seal_c = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.seal(4, 0));
+    defer seal_c.deinit();
+    var aff_c = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.affine(4));
+    defer aff_c.deinit();
+
+    // Feed 8 tokens at a time: tail machinery + 4 seal events across 64.
+    var t: usize = 0;
+    while (t < 64) : (t += 8) {
+        const tc: c_int = @intCast(t);
+        const kc = try g.astype(try g.sliceAxis(k_full, 2, tc, tc + 8), .bfloat16);
+        const vc = try g.astype(try g.sliceAxis(v_full, 2, tc, tc + 8), .bfloat16);
+        var dv = try seal_c.update(0, kc, vc, s, 0);
+        dv.deinit();
+        var dv2 = try aff_c.update(0, kc, vc, s, 0);
+        dv2.deinit();
+    }
+    try testing.expectEqual(@as(usize, 64), seal_c.seqLen(0));
+    try testing.expectEqual(@as(usize, 64), seal_c.step);
+    try testing.expectEqual(@as(usize, 64), aff_c.step);
+
+    var sd = try seal_c.denseView(0, s);
+    defer sd.deinit();
+    var ad = try aff_c.denseView(0, s);
+    defer ad.deinit();
+    try testing.expect(!sd.has_quant_triple);
+
+    const kf32 = try g.astype(k_full, .float32);
+    const sk = try g.astype(sd.k, .float32);
+    const ak = try g.astype(ad.k, .float32);
+    const sv = try g.astype(sd.v, .float32);
+    const av = try g.astype(ad.v, .float32);
+    const vf32 = try g.astype(v_full, .float32);
+    try ops.evalMany(&.{ kf32, sk, ak, sv, av, vf32 });
+
+    const rms = struct {
+        fn run(a: mlx.mlx_array, b: mlx.mlx_array, cnt: usize) f64 {
+            const ad_ = mlx.mlx_array_data_float32(a).?;
+            const bd_ = mlx.mlx_array_data_float32(b).?;
+            var acc: f64 = 0;
+            for (0..cnt) |j| {
+                const e = @as(f64, ad_[j]) - @as(f64, bd_[j]);
+                acc += e * e;
+            }
+            return @sqrt(acc / @as(f64, @floatFromInt(cnt)));
+        }
+    }.run;
+    const seal_err_k = rms(sk, kf32, n);
+    const aff_err_k = rms(ak, kf32, n);
+    const seal_err_v = rms(sv, vf32, n);
+    const aff_err_v = rms(av, vf32, n);
+    // BMS must beat stock affine-4 on offset-carried data (omarchy-mlx
+    // receipt: 0.31 vs 0.39 rms on offset-carried keys).
+    try testing.expect(seal_err_k < aff_err_k);
+    try testing.expect(seal_err_v < aff_err_v);
+
+    // Spec-decode rewind: truncate(40) drops into block 2 — sealed prefix
+    // (rows 0-31) stays bit-identical, rows 32-39 land back in the raw tail.
+    try seal_c.truncate(40, s);
+    try testing.expectEqual(@as(usize, 40), seal_c.seqLen(0));
+    try testing.expectEqual(@as(usize, 40), seal_c.step);
+    try testing.expectEqual(@as(usize, 32), seal_c.entries[0].offset);
+    var sd2 = try seal_c.denseView(0, s);
+    defer sd2.deinit();
+    const k40 = try g.astype(try g.sliceAxis(k_full, 2, 0, 40), .float32);
+    const sk2 = try g.astype(sd2.k, .float32);
+    try ops.evalMany(&.{ k40, sk2 });
+    try testing.expect(rms(sk2, k40, 40 * @as(usize, @intCast(B * H * D))) < seal_err_k * 2.0);
 }
