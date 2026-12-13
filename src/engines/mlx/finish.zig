@@ -251,12 +251,18 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     // MLX parks freed buffers in a size-keyed pool rather than releasing them —
     // so without this a short turn hands everything it stranded to the next one
     // and the process footprint ratchets across a session (issue #110).
-    if (finishReturnsPool(sch)) _ = mlx.mlx_clear_cache();
+    if (finishClearsPool(sch, slot.model.transformer)) _ = mlx.mlx_clear_cache();
 }
 
 /// The last finisher returns the pool: company still decoding would re-allocate it on its next tick.
 fn finishReturnsPool(sch: *Scheduler) bool {
     return @import("batching/verdict.zig").liveDecodingCount(sch) == 0;
+}
+
+/// Skip the end-of-wave pool flush when a served plugin opted into a warm pool across waves.
+fn finishClearsPool(sch: *Scheduler, xfm: ?*const Transformer) bool {
+    if (!finishReturnsPool(sch)) return false;
+    return !(if (xfm) |x| x.hasWarmPluginPool() else false);
 }
 
 // ── tests ──
@@ -497,6 +503,34 @@ test "a finish returns the pool only once nobody else decodes" {
     try testing.expect(!finishReturnsPool(&sch));
     slots[1].finished = true;
     try testing.expect(finishReturnsPool(&sch));
+}
+
+test "finishClearsPool keeps warm plugin pools alive across waves and still clears default or non-plugin models" {
+    const env = @import("../../env.zig");
+    const saved = env.override(.MLX_SERVE_PLUGIN_WARM_POOL, null);
+    defer saved.restore();
+
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    defer sch.decoding.deinit(testing.allocator);
+
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+
+    // Default (env off): idle finisher clears for both non-plugin and plugin models.
+    try testing.expect(finishClearsPool(&sch, null));
+    try testing.expect(finishClearsPool(&sch, &xfm));
+    xfm.plugin = &bound;
+    try testing.expect(finishClearsPool(&sch, &xfm));
+
+    // Opted in: served plugin keeps its warm pool across waves; non-plugin models still clear.
+    env.set(.MLX_SERVE_PLUGIN_WARM_POOL, "1");
+    try testing.expect(!finishClearsPool(&sch, &xfm));
+    xfm.plugin = null;
+    try testing.expect(finishClearsPool(&sch, &xfm));
 }
 
 test "releasePluginSlot gates on module decode state or a native drafter, never plain release_slot plugins" {

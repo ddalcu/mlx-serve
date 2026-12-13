@@ -1778,9 +1778,17 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
     const n = ctxs.len;
     if (n == 0 or n > max_prefill_group or token_ids.len != n or logits_out.len != n) return error.PluginForwardUnsupported;
     if (b.dist_peer != null) return error.PluginForwardUnsupported;
-    var builds: [max_prefill_group]RowBuild = @splat(.{});
-    var fs: [max_prefill_group]abi.Forward = undefined;
-    var outs: [max_prefill_group]abi.ForwardOut = @splat(.{});
+    const builds = try xfm.allocator.alloc(RowBuild, n);
+    defer xfm.allocator.free(builds);
+    @memset(builds, .{});
+    const fs = try xfm.allocator.alloc(abi.Forward, n);
+    defer xfm.allocator.free(fs);
+    const outs = try xfm.allocator.alloc(abi.ForwardOut, n);
+    defer xfm.allocator.free(outs);
+    @memset(outs, .{});
+    const results = try xfm.allocator.alloc(Array, n);
+    defer xfm.allocator.free(results);
+    @memset(results, .{});
     var built: usize = 0;
     // Angles are freed here for built rows; every row's ablation table is freed by the defer
     // below, on success and on every error path (a per-iteration errdefer covers only its own
@@ -1788,7 +1796,7 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
     errdefer for (builds[0..built]) |*row| {
         if (row.angles.ctx != null) _ = mlx.mlx_array_free(row.angles);
     };
-    defer for (builds[0..n]) |*row| row.ablated.deinit();
+    defer for (builds) |*row| row.ablated.deinit();
     for (ctxs, token_ids, 0..) |ctx, ids, k| {
         const sh = mlx.getShape(ids);
         if (sh.len != 2 or sh[0] != 1 or sh[1] <= 0) return error.PluginForwardUnsupported;
@@ -1805,22 +1813,21 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
         if (ctx.prefill) ctx.adopt_slot = 0;
     }
     intree.enterBatch(ctxs);
-    const v = forward_group(b.model, &fs, &outs, @intCast(n));
+    const v = forward_group(b.model, fs.ptr, outs.ptr, @intCast(n));
     intree.leaveBatch();
-    for (builds[0..n]) |*row| {
+    for (builds) |*row| {
         if (row.angles.ctx != null) {
             _ = mlx.mlx_array_free(row.angles);
             row.angles = .{};
         }
     }
     if (!v.isOk()) {
-        for (outs[0..n]) |*o| freeOut(o, &.{});
+        for (outs) |*o| freeOut(o, &.{});
         log.err("[plugin] {s}: group forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
     }
     // Settle into a scratch array first: a settle failure frees the rows already settled and the
     // rows not yet reached, and hands the caller nothing.
-    var results: [max_prefill_group]Array = @splat(.{});
     for (ctxs, 0..) |ctx, k| {
         results[k] = settleRow(xfm, b, ctx, &builds[k], &outs[k]) catch |e| {
             for (results[0..k]) |r| {
@@ -1830,7 +1837,7 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
             return e;
         };
     }
-    for (results[0..n], 0..) |r, k| logits_out[k] = r;
+    for (results, 0..) |r, k| logits_out[k] = r;
 }
 
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
@@ -2123,8 +2130,11 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
     var slot_ids: [max_native_group][1]u32 = undefined;
     var pos: [max_native_group][1]u32 = undefined;
     var handles: [max_native_group][1]abi.Handle = undefined;
-    var fs: [max_native_group]abi.Forward = undefined;
-    var outs: [max_native_group]abi.ForwardOut = @splat(.{});
+    const fs = try xfm.allocator.alloc(abi.Forward, n);
+    defer xfm.allocator.free(fs);
+    const outs = try xfm.allocator.alloc(abi.ForwardOut, n);
+    defer xfm.allocator.free(outs);
+    @memset(outs, .{});
     var ablated: Ablated = .{};
     defer ablated.deinit();
     for (ctxs, t1s, asks, 0..) |ctx, t1, ask, k| {
@@ -2158,23 +2168,23 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
         };
     }
     if (n == 1) intree.enter(ctxs[0]);
-    const v = step_group(b.model, &fs, &outs, @intCast(n));
+    const v = step_group(b.model, fs.ptr, outs.ptr, @intCast(n));
     if (n == 1) intree.leave();
     if (v.code == .unsupported) return error.PluginStepGroupUnsupported;
     var ok = v.isOk();
-    for (outs[0..n]) |o| ok = ok and o.round.n > 0 and o.round.n <= abi.max_round_tokens;
+    for (outs) |o| ok = ok and o.round.n > 0 and o.round.n <= abi.max_round_tokens;
     if (!ok) {
         log.err("[plugin] {s}: step_group failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.PluginForwardFailed;
     }
-    for (ctxs, pos[0..n], outs[0..n], out[0..n]) |ctx, p, o, *r| {
+    for (ctxs, pos[0..n], outs, out[0..n]) |ctx, p, o, *r| {
         try settleNativeRound(xfm, ctx, p[0], o.round.n, o.round.position);
         r.* = o.round;
     }
 }
 
-/// The most slots one group round carries (the plugin's `max_open`; matches `MAX_BATCH_ROWS = 64`).
-pub const max_native_group = 64;
+/// The most slots one group round carries (the plugin's `max_open`; matches `MAX_BATCH_ROWS`).
+pub const max_native_group = MAX_BATCH_ROWS;
 
 /// Whether the served drafter opens the verifies of several slots as one forward (`NativeDrafter.verify_group`), on this
 /// load: a drafter whose group carries one slot (`group_width` 1: a load whose module batches no verify) runs solo rounds.
@@ -2197,12 +2207,16 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
     const b = xfm.plugin.?;
     const nd = nativeDrafter(xfm).?;
     const n = ctxs.len;
+    if (n == 0 or n > max_native_group) return error.PluginForwardUnsupported;
     var tokens: [max_native_group][1]u32 = undefined;
     var slot_ids: [max_native_group][1]u32 = undefined;
     var pos: [max_native_group][1]u32 = undefined;
     var handles: [max_native_group][1]abi.Handle = undefined;
-    var fs: [max_native_group]abi.Forward = undefined;
-    var outs: [max_native_group]abi.ForwardOut = @splat(.{});
+    const fs = try xfm.allocator.alloc(abi.Forward, n);
+    defer xfm.allocator.free(fs);
+    const outs = try xfm.allocator.alloc(abi.ForwardOut, n);
+    defer xfm.allocator.free(outs);
+    @memset(outs, .{});
     for (ctxs, t1s, asks, 0..) |ctx, t1, ask, k| {
         if (ctx.ablation != null) return error.PluginForwardUnsupported;
         try roundServes(xfm, b, ctx);
@@ -2230,15 +2244,15 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
             .settles_round = true,
         };
     }
-    const v = nd.verify_group.?(b.model, &fs, &outs, @intCast(n));
+    const v = nd.verify_group.?(b.model, fs.ptr, outs.ptr, @intCast(n));
     var ok = v.isOk();
-    for (outs[0..n]) |o| ok = ok and o.logits.ctx != null and o.round.n > 0 and o.round.n <= abi.max_round_tokens;
+    for (outs) |o| ok = ok and o.logits.ctx != null and o.round.n > 0 and o.round.n <= abi.max_round_tokens;
     if (!ok) {
-        for (outs[0..n]) |*o| freeOut(o, &.{});
+        for (outs) |*o| freeOut(o, &.{});
         log.err("[plugin] {s}: group verify failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.PluginForwardFailed;
     }
-    for (outs[0..n], out[0..n]) |o, *r| r.* = .{ .round = o.round, .logits = .{ .ctx = o.logits.ctx }, .law = .{ .ctx = o.draft_probs.ctx } };
+    for (outs, out[0..n]) |o, *r| r.* = .{ .round = o.round, .logits = .{ .ctx = o.logits.ctx }, .law = .{ .ctx = o.draft_probs.ctx } };
 }
 
 /// `nativeFinish` for the group `nativeVerifyGroup` left open: `accepted[k]` drafts kept of `ctxs[k]`'s round, in the
@@ -2247,15 +2261,18 @@ pub fn nativeFinishGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, accepted:
     const b = xfm.plugin.?;
     const nd = nativeDrafter(xfm).?;
     const n = ctxs.len;
+    if (n == 0 or n > max_native_group) return error.PluginForwardUnsupported;
     var slot_ids: [max_native_group]u32 = undefined;
-    var outs: [max_native_group]abi.ForwardOut = @splat(.{});
+    const outs = try xfm.allocator.alloc(abi.ForwardOut, n);
+    defer xfm.allocator.free(outs);
+    @memset(outs, .{});
     for (ctxs, slot_ids[0..n]) |ctx, *s| s.* = settle.slotId(b, ctx);
-    const v = nd.finish_group.?(b.model, &slot_ids, accepted.ptr, &outs, @intCast(n));
+    const v = nd.finish_group.?(b.model, &slot_ids, accepted.ptr, outs.ptr, @intCast(n));
     if (!v.isOk()) {
         log.err("[plugin] {s}: group finish failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.PluginForwardFailed;
     }
-    for (ctxs, accepted, outs[0..n]) |ctx, a, o| {
+    for (ctxs, accepted, outs) |ctx, a, o| {
         try settleNativeRound(xfm, ctx, ctx.native_p0, 1 + @as(u64, a), o.round.position);
     }
 }

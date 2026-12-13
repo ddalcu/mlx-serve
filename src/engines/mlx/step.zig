@@ -199,16 +199,21 @@ fn prefillBatchTokens(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefil
     }
     var run: BatchRun = .{ .sch = sch, .buf = buf, .len = len, .prefill = &prefill, .joins = &joins, .drain_after_ns = drain_after_ns, .n_group = n_group, .group_tokens = group_tokens, .end = n_group };
     if (n_group > 0) {
-        var group: prefill_rows.Group = .{ .members = buf[0..n_group], .rest = BatchRun.resume_, .rest_ctx = &run };
-        defer group.deinit();
-        run.group = &group;
-        while (run.n_group < prefill_rows.GROUP_MIN_ROWS and run.recruit()) {}
-        if (run.n_group >= prefill_rows.GROUP_MIN_ROWS) {
-            prefill_rows.active = &group;
-            defer prefill_rows.active = null;
-            run.go();
-        } else run.n_group = 0;
-        run.group = null;
+        if (sch.allocator.create(prefill_rows.Group)) |group| {
+            defer sch.allocator.destroy(group);
+            group.* = .{ .members = buf[0..n_group], .rest = BatchRun.resume_, .rest_ctx = &run };
+            defer group.deinit();
+            run.group = group;
+            while (run.n_group < prefill_rows.GROUP_MIN_ROWS and run.recruit()) {}
+            if (run.n_group >= prefill_rows.GROUP_MIN_ROWS) {
+                prefill_rows.active = group;
+                defer prefill_rows.active = null;
+                run.go();
+            } else run.n_group = 0;
+            run.group = null;
+        } else |_| {
+            run.n_group = 0;
+        }
     }
     run.end = run.len;
     run.go();
@@ -513,7 +518,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     //    `complete`; we just stop touching it.
     // A slot cancelled here by the engine (SIGTERM's `cancelAllInFlight`) tells its stream, whose reader waits on
     // the stream, not the slot; a client's cancel reached the stream first. Sent past `queue_mu` (the stream locks).
-    var cancelled: [64]*Slot = undefined;
+    var cancelled: [MAX_BATCH_ROWS]*Slot = undefined;
     var n_cancelled: usize = 0;
     const module_bytes = @import("cache/budget.zig").moduleStateBytes(sch);
     {
@@ -1029,7 +1034,7 @@ test "tickAdmitCap: cold long prompts cap at 16 per wave while short suffixes ad
     const long_eligible: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = prefill_rows.GROUP_MAX_TAIL });
     try testing.expectEqual(COLD_PREFILL_TICK_CAP, tickAdmitCap(&long_eligible));
 
-    const short_suffix: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
+    const short_suffix: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = prefill_rows.GROUP_MAX_TOKENS / MAX_BATCH_ROWS });
     try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), tickAdmitCap(&short_suffix));
 }
 

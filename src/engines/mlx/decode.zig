@@ -569,15 +569,22 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
     model.transformer = &xfm;
     model.config = &cfg;
     var trunk: @import("../../plugins/qwen4_exp/trunk.zig").Trunk = undefined;
-    var bounds: [MAX_BATCH_GROUP]generate_mod.ThinkBound = undefined;
-    var failing: [MAX_BATCH_GROUP]testing.FailingAllocator = undefined;
-    var slots: [MAX_BATCH_GROUP]Slot = undefined;
-    var active: [MAX_BATCH_GROUP]*Slot = undefined;
-    slots[0].model = &model;
-    const n = mtpCrowdThresholdFor(&slots[0]);
+    var probe_slot: Slot = undefined;
+    probe_slot.model = &model;
+    const n = mtpCrowdThresholdFor(&probe_slot);
     try testing.expect(n <= MAX_BATCH_GROUP);
-    var moe_seqs: [MAX_BATCH_GROUP]usize = @splat(0);
-    for (slots[0..n], bounds[0..n], failing[0..n], active[0..n], 0..) |*slot, *bound, *fa, *a, i| {
+    const bounds = try testing.allocator.alloc(generate_mod.ThinkBound, n);
+    defer testing.allocator.free(bounds);
+    const failing = try testing.allocator.alloc(testing.FailingAllocator, n);
+    defer testing.allocator.free(failing);
+    const slots = try testing.allocator.alloc(Slot, n);
+    defer testing.allocator.free(slots);
+    const active = try testing.allocator.alloc(*Slot, n);
+    defer testing.allocator.free(active);
+    const moe_seqs = try testing.allocator.alloc(usize, n);
+    defer testing.allocator.free(moe_seqs);
+    @memset(moe_seqs, 0);
+    for (slots, bounds, failing, active, 0..) |*slot, *bound, *fa, *a, i| {
         // A reasoning budget already due: the guard's forced commit allocates first and fails.
         bound.* = .{ .budget = 0, .opener_id = null, .closer_id = 9, .forced = &.{ 7, 9 }, .in_think = true };
         fa.* = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });

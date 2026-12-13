@@ -195,7 +195,9 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             import_n += 1;
         }
     }
+    var keep_warm_pool = false;
     for (cleanup_batch[0..cleanup_n]) |s| {
+        if (s.model.transformer) |xfm| keep_warm_pool = keep_warm_pool or xfm.hasWarmPluginPool();
         // Decode-phase cancel: `complete()` pulled this slot straight
         // into the cleanup queue, so it never went through finishSlot
         // and its committed KV (prompt + every emitted token) would die
@@ -224,7 +226,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
-        _ = mlx.mlx_clear_cache();
+        if (cleanupClearsPool(sch, keep_warm_pool)) _ = mlx.mlx_clear_cache();
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);
@@ -233,4 +235,29 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     return cleanup_n + vision_n + embed_n + export_n + import_n > 0;
 }
 
+/// Skip mid-wave cache clears while sibling slots are still decoding, or while a served plugin
+/// opted into keeping its Metal buffer pool warm across back-to-back waves.
+fn cleanupClearsPool(sch: *Scheduler, keep_warm_pool: bool) bool {
+    return @import("../batching/verdict.zig").liveDecodingCount(sch) == 0 and !keep_warm_pool;
+}
+
 // ── tests ──
+
+test "cleanupClearsPool skips mid-wave clears while siblings decode and respects warm plugin pools" {
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    defer sch.decoding.deinit(testing.allocator);
+    var slot: Slot = undefined;
+    slot.cancelled = .init(false);
+    slot.finished = false;
+    slot.error_code = null;
+    try sch.decoding.append(testing.allocator, &slot);
+
+    try testing.expect(!cleanupClearsPool(&sch, false));
+    try testing.expect(!cleanupClearsPool(&sch, true));
+    slot.finished = true;
+    try testing.expect(cleanupClearsPool(&sch, false));
+    try testing.expect(!cleanupClearsPool(&sch, true));
+}

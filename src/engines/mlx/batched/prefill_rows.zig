@@ -396,7 +396,7 @@ test "groupOrder: the first eligible slot's model leads, others keep their order
     var long_tails: [8]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TAIL });
     var long_ord: [8]usize = undefined;
     try testing.expectEqual(@as(usize, GROUP_MAX_TOKENS / GROUP_MAX_TAIL), groupOrder(&long_tails, &long_ord));
-    var short_tails: [MAX_BATCH_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = 64 });
+    var short_tails: [MAX_BATCH_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TOKENS / MAX_BATCH_ROWS });
     var short_ord: [MAX_BATCH_ROWS]usize = undefined;
     try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&short_tails, &short_ord));
 }
