@@ -12,7 +12,7 @@ const model_mod = @import("../../../sdk/config/model.zig");
 const dsv4_mod = @import("../../../plugins/deepseek_v4/deepseek_v4.zig");
 const log = @import("../../../sdk/util/log.zig");
 const prefix_cache_mod = @import("../cache/prefix_cache.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("server_root").mlx_scheduler;
 const http_server = @import("../../../host/http/server.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 

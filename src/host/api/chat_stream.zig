@@ -75,7 +75,7 @@ const beatStreamKeepalive = @import("../http/sse.zig").beatStreamKeepalive;
 /// `pld_drop_buf` is a heap-owned pending buffer (PLD can yield up to
 /// `1+max_draft_len`=16 tokens per step; drafter yields up to `block_size`).
 /// Caller must `deinit`.
-pub const StreamMode = enum { regular, pld, drafter, mtp };
+pub const StreamMode = @import("request_options.zig").StreamMode;
 
 /// How long a cancelled stream's numbers wait for the engine to stop: a decode round, or a prompt chunk, then the
 /// request's log line goes out with what it has.

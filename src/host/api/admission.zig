@@ -8,7 +8,7 @@ const KVQuantConfig = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuant
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 const Conn = @import("../http/conn.zig").Conn;
 const errors = @import("../http/errors.zig");
-const sendAnthropicErrorWithReason = @import("anthropic.zig").sendAnthropicErrorWithReason;
+const sendAnthropicErrorWithReason = @import("server_root").http_routes.anthropic_api.sendAnthropicErrorWithReason;
 
 const ModelConfig = model_mod.ModelConfig;
 const mlx_engine = @import("../engines/mlx.zig");

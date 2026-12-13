@@ -125,10 +125,7 @@ classes the composed chain treats differently):
   iOS root).
 - CUDA: the FLUX fault that made chat-beside-media unsafe has no root cause yet (chat does not interleave with media
   on CUDA).
-- Build times miss their targets: a one-line plugin edit rebuilds in ~55 s Debug under `-Dunits` (three units of
-  ~40 s in parallel plus an 8 s link; target 30 s), a clean ReleaseFast takes ~3:40 at full parallelism (target 1:30),
-  and the host unit is still the largest compile (~10 GB peak). `-Dunits` stays opt-in.
+- A change to a shared SDK file or model type can still trigger multiple LLVM compiles. Use `zig build -Doptimize=ReleaseFast --summary all` to see which objects rebuilt.
 - A multi-cable `--dist-device` (`rdma_en3+rdma_en4`) is checked on each Mac alone: a different cable count or order
   on the other Mac passes startup and hangs the first message of 512 KB or more.
-- `clef` and `qwen4_exp` still import engine internals (`zig build unit-closure` lists them as exceptions): an edit
-  there rebuilds the host.
+- `clef` and `qwen4_exp` still import engine internals (`zig build unit-closure` lists them as exceptions): changes to shared types such as the Qwen4 trunk can rebuild the host, engine, modules and plugin group together.

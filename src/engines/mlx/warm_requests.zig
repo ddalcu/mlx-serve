@@ -17,11 +17,11 @@ const plugin_driver = @import("plugin/driver.zig");
 const dsparkEnabled = @import("spec/dspark.zig").dsparkEnabled;
 const LoadedModel = @import("../../host/registry/registry.zig").LoadedModel;
 const request_options = @import("../../host/api/request_options.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("server_root").mlx_scheduler;
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = @import("slot.zig").Slot;
-const chatPass = @import("step.zig").chatPass;
-const drainSideQueues = @import("runtime/loop.zig").drainSideQueues;
+const chatPass = scheduler_mod.step.chatPass;
+const drainSideQueues = scheduler_mod.loop.drainSideQueues;
 const startup_work = @import("../../sdk/util/startup_work.zig");
 
 /// A prompt of `len` synthetic ids and `gen` tokens generated from it. The ids are the start of sequence `base`,

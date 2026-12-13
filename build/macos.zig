@@ -13,8 +13,9 @@ pub const Graph = struct {
     host: config.Host,
     version: []const u8,
     units: bool,
-    /// The server's module (`src/main.zig`; `src/exe.zig` under `-Dunits`) and the unit tests' modules.
+    /// The server's module (`src/single.zig`; `src/exe.zig` under `-Dunits`) and the unit tests' modules.
     exe_mod: *std.Build.Module,
+    check: *std.Build.Step,
     test_mod: *std.Build.Module,
     test_core_mod: *std.Build.Module,
     test_llm_mod: *std.Build.Module,
@@ -67,7 +68,7 @@ pub const Graph = struct {
             .c_modules = .init(b, target, optimize),
         };
         const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from mlx-serve and its main test binary");
-        const exe_mod = shared.engineModule(b, target, optimize, host, "src/main.zig", .{});
+        const exe_mod = shared.engineModule(b, target, optimize, host, "src/single.zig", .{});
         const test_mod = shared.engineModule(b, target, optimize, host, "src/tests.zig", .{});
         const test_core_mod = shared.engineModule(b, target, optimize, host, "src/tests_core.zig", .{ .mesh = false });
         const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig", .{ .llama = false, .mesh = false });
@@ -89,6 +90,7 @@ pub const Graph = struct {
             .version = version,
             .units = units,
             .exe_mod = exe_mod,
+            .check = b.step("check", "Type-check everything, emitting no binary"),
             .test_mod = test_mod,
             .test_core_mod = test_core_mod,
             .test_llm_mod = test_llm_mod,
@@ -155,6 +157,8 @@ const Shared = struct {
             },
         });
 
+        // Resolve imports through this compile root, including tests whose Zig root is the runner.
+        mod.addImport("server_root", mod);
         libs.addImageVendorSources(b, mod);
         if (deps.mesh) libs.addMeshVendorSources(b, mod);
 
@@ -210,32 +214,18 @@ pub fn addServer(g: *const Graph, plugin_names: []const []const u8) void {
     // Taken before any unit joins `mod`: an added object becomes one of its include sources, which would chain the units.
     const unit_includes = b.allocator.dupe(std.Build.Module.IncludeDir, mod.include_dirs.items) catch @panic("OOM");
     if (g.units) {
-        // The host is an object too, so it compiles beside the units; the exe's root only calls into it.
-        const host_obj = b.addObject(.{ .name = "host", .root_module = unitModule(g, unit_includes, "src/host_unit.zig") });
-        mod.addObject(host_obj);
-        units_step.dependOn(&b.addInstallFile(host_obj.getEmittedBin(), "units/host.o").step);
-        check_run.addFileArg(host_obj.getEmittedBin());
-        // The MLX engine (the host reaches it only through its table, `host/engines/mlx.zig`), and the module archs it
-        // calls through tables (`engines/mlx/modules/split.zig`).
-        for ([_][2][]const u8{ .{ "engine-mlx", "src/engine_unit.zig" }, .{ "engine-modules", "src/modules_unit.zig" } }) |u| {
-            const obj = b.addObject(.{ .name = u[0], .root_module = unitModule(g, unit_includes, u[1]) });
-            mod.addObject(obj);
-            units_step.dependOn(&b.addInstallFile(obj.getEmittedBin(), b.fmt("units/{s}.o", .{u[0]})).step);
-            check_run.addFileArg(obj.getEmittedBin());
-        }
+        const units: Units = .{ .g = g, .includes = unit_includes, .install = units_step, .globals = check_run };
+        units.add("host", "src/host_unit.zig", "host");
+        units.add("engine-mlx", "src/engine_unit.zig", "engine-mlx");
+        units.add("engine-modules", "src/modules_unit.zig", "engine-modules");
         mod.root_source_file = b.path("src/exe.zig");
-        // Plugins in at most `unit-groups` objects (`plugins.unitGroups`): added after host/engine because Zig's
-        // build runner starts dependencies LIFO, so the heavier plugin objects launch in wave 1.
         const cores = std.Thread.getCpuCount() catch 8;
-        const default_groups = std.math.clamp(cores, 2, 8);
-        const max_groups = b.option(usize, "unit-groups", "Most plugin objects under -Dunits (default: one per core, 2 to 8)") orelse default_groups;
+        const gib = (std.process.totalSystemMemory() catch 0) >> 30;
+        const default_groups = std.math.clamp(cores, 2, @as(usize, if (gib >= 48) 12 else 8));
+        const max_groups = b.option(usize, "unit-groups", "Most plugin objects under -Dunits (default: up to 8, or 12 with 48+ GiB)") orelse default_groups;
         const groups = plugins.unitGroups(b.allocator, plugin_names, max_groups, g.optimize) catch @panic("OOM");
         for (plugins.writeUnitRoots(b, groups), 0..) |root, gi| {
-            const um = unitModule(g, unit_includes, root);
-            const obj = b.addObject(.{ .name = b.fmt("unit-{d}", .{gi}), .root_module = um });
-            mod.addObject(obj);
-            units_step.dependOn(&b.addInstallFile(obj.getEmittedBin(), b.fmt("units/{d}.o", .{gi})).step);
-            check_run.addFileArg(obj.getEmittedBin());
+            units.add(b.fmt("unit-{d}", .{gi}), root, b.fmt("{d}", .{gi}));
         }
     }
 
@@ -252,13 +242,31 @@ pub fn addServer(g: *const Graph, plugin_names: []const []const u8) void {
     run_step.dependOn(&run_cmd.step);
 }
 
+const Units = struct {
+    g: *const Graph,
+    includes: []const std.Build.Module.IncludeDir,
+    install: *std.Build.Step,
+    globals: *std.Build.Step.Run,
+
+    fn add(u: Units, name: []const u8, root: []const u8, file: []const u8) void {
+        const b = u.g.b;
+        const mod = unitModule(u.g, u.includes, root);
+        const obj = b.addObject(.{ .name = name, .root_module = mod });
+        u.g.exe_mod.addObject(obj);
+        u.install.dependOn(&b.addInstallFile(obj.getEmittedBin(), b.fmt("units/{s}.o", .{file})).step);
+        u.globals.addFileArg(obj.getEmittedBin());
+        // A separate compile step shares the module without requesting its emitted object.
+        u.g.check.dependOn(&b.addObject(.{ .name = name, .root_module = mod }).step);
+    }
+};
+
 /// A `-Dunits` object's module rooted at `root`: the exe module's imports and include dirs, and no C sources (the exe
 /// links those once).
 fn unitModule(g: *const Graph, includes: []const std.Build.Module.IncludeDir, root: []const u8) *std.Build.Module {
     const b = g.b;
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = g.target, .optimize = g.optimize, .link_libcpp = true, .strip = g.exe_mod.strip });
     var it = g.exe_mod.import_table.iterator();
-    while (it.next()) |e| m.addImport(e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| m.addImport(e.key_ptr.*, if (e.value_ptr.* == g.exe_mod) m else e.value_ptr.*);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     libs.addMlxLib(b, m);
     return m;
@@ -503,15 +511,12 @@ fn defaultShards() u32 {
     return @intCast(std.math.clamp((gib -| 16) / 16, 1, 8));
 }
 
-/// `zig build check`: type-check the engine and its tests without generating
-/// code. The build system passes `-fno-emit-bin` when no step asks for the
-/// binary, so this is AstGen + Sema alone — the whole tree in seconds, where
-/// emitting it costs minutes (LLVM, single-threaded, ~4x more again at
-/// ReleaseFast). For the edit loop; a real build still gates every change.
+/// The linked module pulls every emitted object into its dependencies, even under -fno-emit-bin.
 pub fn addCheck(g: *const Graph, plugin_names: []const []const u8) void {
     const b = g.b;
-    const check = b.step("check", "Type-check everything, emitting no binary");
-    check.dependOn(&b.addExecutable(.{ .name = "mlx-serve", .root_module = g.exe_mod }).step);
+    const check = g.check;
+    const root = if (g.units) unitModule(g, &.{}, "src/exe.zig") else g.exe_mod;
+    check.dependOn(&b.addExecutable(.{ .name = "mlx-serve", .root_module = root }).step);
     if (g.units) {
         const pure_media = plugins.pureMediaNames(b, plugin_names);
         check.dependOn(&b.addTest(.{ .name = "test-core", .root_module = g.test_core_mod, .filters = coreTestFilters() }).step);

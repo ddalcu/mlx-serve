@@ -2208,7 +2208,7 @@ fn watchWorker(link: *const Link) void {
     // requests end by name and the process exits for the app (or a supervisor) to pair again.
     if (exitWaitsForRecv(link.size, if (cluster().group) |g| g.mode else .pipeline)) while (cluster().recvs.load(.acquire) == 0) crt.sleepMs(100);
     log.err("[dist] a step waits on worker rank {d}, which left; its requests end and this server exits\n", .{lost});
-    if (@import("../../../host/http/server.zig").launch().global_scheduler) |sch| @import("../scheduler.zig").failInFlight(sch, "DistWorkerLeft");
+    if (@import("../../../host/http/server.zig").launch().global_scheduler) |sch| @import("server_root").mlx_scheduler.failInFlight(sch, "DistWorkerLeft");
     crt.sleepMs(2000);
     std.process.exit(1);
 }

@@ -16,8 +16,6 @@ const tokenizer_mod = @import("sdk/tokenizer/tokenizer.zig");
 comptime {
     // The plugins' host surface: plugin_host.zig's list, every name re-exported here.
     @import("plugin_host_check.zig").reexports(@This());
-    // One compile unit: the engine's table is exported from here (under `-Dunits`, from `src/engine_unit.zig`).
-    if (!build_options.units) _ = @import("engines/mlx/api.zig");
 }
 const model_discovery = @import("host/registry/discovery.zig");
 const gguf_meta = @import("sdk/quant/gguf/engine_pick.zig");
@@ -29,7 +27,6 @@ const server_mod = @import("host/http/server.zig");
 const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 const ablation_api = @import("host/api/ablation.zig");
 const launchSsmCheckpointStride = @import("engines/mlx/admission/hot_cache_plan.zig").launchSsmCheckpointStride;
-const scheduler_mod = @import("engines/mlx/scheduler.zig");
 const ane_lm = @import("engines/ane/lm.zig");
 const status = @import("host/status.zig");
 const model_settings_mod = @import("host/registry/model_settings.zig");
@@ -1469,7 +1466,7 @@ pub fn main(init: std.process.Init) !void {
     // server config in reach); the env stays the benching override.
     ane_mod.aneState().media_offload = ane_media;
 
-    engine_flags.prefill_decode_share = scheduler_mod.resolveDecodeShare(decode_share_flag) catch {
+    engine_flags.prefill_decode_share = mlx_engine.resolveDecodeShare(decode_share_flag) catch {
         log.err("--prefill-decode-share: expected a number >= 0 (above 0.9 clamps to 0.9), got '{s}'\n", .{decode_share_flag.?});
         std.process.exit(1);
     };
@@ -1878,7 +1875,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var settings = model_settings_mod.overrideFor(allocator, io, model_dir);
         defer settings.deinit(allocator);
-        scheduler_mod.applyModelSettings(config, chat_config, &settings, enable_mtp);
+        @import("host/registry/model_settings_apply.zig").applyModelSettings(config, chat_config, &settings, enable_mtp);
     }
     config.applyTokenizer(tok, chat_config.eos_token);
     if (config.radio_vision) chat_config.video_placeholder = "<img>";
