@@ -4,7 +4,7 @@ using namespace mpp::tensor_ops;
 constexpr int BM = BMT;
 constexpr int BN = 32;
 constexpr int BK = 16;
-constexpr int NSG = 8;
+static_assert(NSG == 2 || NSG == 8);
 constexpr int K = KCONST;
 constexpr int K_bytes = K * BITS / 8;
 constexpr int K_by_gs = K / GS;
@@ -129,10 +129,13 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 
 for (int off = int(tid); off < BM * BN; off += NSG * 32) {
     float acc01 = partial[0][off] + partial[1][off];
-    float acc23 = partial[2][off] + partial[3][off];
-    float acc45 = partial[4][off] + partial[5][off];
-    float acc67 = partial[6][off] + partial[7][off];
-    float acc = (acc01 + acc23) + (acc45 + acc67);
+    float acc = acc01;
+    if constexpr (NSG == 8) {
+        float acc23 = partial[2][off] + partial[3][off];
+        float acc45 = partial[4][off] + partial[5][off];
+        float acc67 = partial[6][off] + partial[7][off];
+        acc = (acc01 + acc23) + (acc45 + acc67);
+    }
     int row = off / BN;
     int col = off - row * BN;
     y[row * N + n0 + col] = T(acc);

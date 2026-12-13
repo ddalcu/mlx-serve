@@ -43,8 +43,9 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc
         if (try qmv_nax2.qmm(x, w, sc, bi, qp.bits, qp.group_size, self.s)) |y| return y;
         if (try qmv2.qmm(x, w, sc, bi, qp.bits, qp.group_size, true, false, self.s)) |y| return y;
     }
+    const qm = @import("../../../sdk/blocks/linear/qmatmul.zig");
     const solo = soloProjection(@import("../../../mlx/device.zig").device(), self.config.hidden_size, k orelse 0, mlx.mlx_array_size(x));
-    return @import("../../../sdk/blocks/linear/qmatmul.zig").qmatmulProjected(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, solo, self.s);
+    return qm.qmatmulFor(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, if (solo) .solo else if (self.solo_decode) .verify else .standard, self.s);
 }
 
 /// The logits projection: a dense bf16 head is `[vocab, hidden]`, projected through a transposed view.

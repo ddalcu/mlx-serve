@@ -22,7 +22,7 @@ const computeQuantParams = @import("../../quant/params.zig").computeQuantParams;
 const quantParamsOrDense = @import("../../quant/params.zig").quantParamsOrDense;
 const prefillDqGemm = @import("prefill_dq_gemm.zig").prefillDqGemm;
 const VqmmTile = @import("verify_qmm.zig").VqmmTile;
-const verifyQmm = @import("verify_qmm.zig").verifyQmm;
+const verifyQmmProjected = @import("verify_qmm.zig").verifyQmmProjected;
 const verifyQmmTile = @import("verify_qmm_nax.zig").verifyQmmTile;
 
 // ── Core ops ──
@@ -92,8 +92,14 @@ pub fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
 }
 
 var solo_logged = false;
+pub var solo_wide_engaged = false;
+pub const Projection = enum { standard, solo, verify, router };
 
 pub fn qmatmulProjected(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, narrow_solo: bool, s: mlx.mlx_stream) !mlx.mlx_array {
+    return qmatmulFor(x, w, sc, bi, bits, group_size, mode, if (narrow_solo) .solo else .standard, s);
+}
+
+pub fn qmatmulFor(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, projection: Projection, s: mlx.mlx_stream) !mlx.mlx_array {
     if (try foreign.linear(x, w, sc, s)) |y| return y;
     // A weight re-ordered in place is read in its tiled layout only.
     if (try lane_qmm.tiledQmm(x, w, s)) |y| return y;
@@ -102,6 +108,7 @@ pub fn qmatmulProjected(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, b
     // projections in Qwen3.6 UD) unquantized. The weight is pre-transposed at
     // load to [in, out] so a single mlx_matmul does the contraction.
     if (sc.ctx == null) {
+        if (projection == .router) if (try rowqmv.soloRouter(x, w, s)) |y| return y;
         var fp_result = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(fp_result);
         try mlx.check(mlx.mlx_matmul(&fp_result, x, w, s));
@@ -135,7 +142,7 @@ pub fn qmatmulProjected(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, b
     }
 
     if (bi.ctx != null) {
-        if (narrow_solo) if (try rowqmv.solo(x, w, sc, bi, bits, group_size, s)) |y| {
+        if (projection == .solo) if (try rowqmv.solo(x, w, sc, bi, bits, group_size, s)) |y| {
             if (!solo_logged) {
                 solo_logged = true;
                 log.info("[rowqmv] narrow solo projection engaged at {d}-bit K={d} N={d}\n", .{ bits, mlx.mlx_array_size(x), mlx.getShape(w)[0] });
@@ -183,7 +190,16 @@ pub fn qmatmulProjected(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, b
     // Spec-verify fast path: M=2..6-row activations (verify forwards, small
     // decode batches) route through the split-K verify kernel when eligible
     // (see VERIFY_QMM_SOURCE) — stock qmm's qmv/steel dead zone.
-    if (try verifyQmm(s, x, w, sc, bi, bits, group_size)) |vy| return vy;
+    if (try verifyQmmProjected(s, x, w, sc, bi, bits, group_size, projection == .verify)) |vy| return vy;
+    if (projection == .verify and bits == 8) {
+        if (try @import("verify_projection.zig").soloWideProjection(s, x, w, sc, bi, group_size)) |y| {
+            if (!solo_wide_engaged) {
+                log.info("[verify] short wide g{d} engaged\n", .{group_size});
+                solo_wide_engaged = true;
+            }
+            return y;
+        }
+    }
     if (mode == .affine) if (try qmv_cuda.qmm(x, w, sc, bi, bits, group_size, s)) |y| return y;
 
     // Prefill-width fast path: M >= 2048 dequantizes + runs the steel bf16

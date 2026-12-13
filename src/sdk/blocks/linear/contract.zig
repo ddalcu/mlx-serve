@@ -147,16 +147,19 @@ const Qmm = struct {
                 g.dtype("T", self.dt);
             },
             .wide => {
-                // The joined verify's widths: the replica of qmv_wide's reduction is claimed at these K only.
-                if (d.n % 8 != 0 or (d.k != 640 and d.k != 2560 and d.k != 6144)) return null;
+                // Only widths where MLX uses the same qmv_wide reduction.
+                if (d.n % 8 != 0 or (d.k != 512 and d.k != 640 and d.k != 2048 and d.k != 2560 and d.k != 4096 and d.k != 6144)) return null;
                 const nv: c_int = @intCast(self.nv);
-                g = .{ .grid = .{ @divTrunc(m + nv - 1, nv) * 32, @divExact(n, 8) * 2, 1 }, .tg = .{ 32, 2, 1 } };
+                const parts = vp.wideParts(m <= 5, n, @intCast(d.k));
+                g = .{ .grid = .{ @divTrunc(m + nv - 1, nv) * 32, @divExact(n, 8) * 2 * parts, 1 }, .tg = .{ 32, 2, 1 } };
                 g.out(&.{ 1, m, n }, self.dt);
                 g.dtype("T", self.dt);
                 g.int("M", d.m);
                 g.int("N", d.n);
                 g.int("K", d.k);
                 g.int("NV", self.nv);
+                g.int("PARTS", parts);
+                g.int("GS", self.gs);
             },
             .splitk => {
                 const bn: c_int = @intCast(self.colTile());
@@ -181,7 +184,10 @@ const Qmm = struct {
             },
             .nax => {
                 if (d.n % 32 != 0 or d.k % 256 != 0) return null;
-                g = .{ .grid = .{ 256, @divExact(n, 32), 1 }, .tg = .{ 256, 1, 1 } };
+                // Keep the served split count when the gates sample fewer output tiles.
+                const groups = vqn.naxGroups(@intCast(self.bits), @intCast(d.k), if (shape.n != 0) @intCast(shape.n) else n);
+                g = .{ .grid = .{ 32 * groups, @divExact(n, 32), 1 }, .tg = .{ 32 * groups, 1, 1 } };
+                g.int("NSG", groups);
                 g.out(&.{ m, n }, self.dt);
                 g.dtype("T", self.dt);
                 g.int("BITS", self.bits);
@@ -209,7 +215,10 @@ const Qmm = struct {
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         try self.w.fill(a, rng, d.n, d.k, self.dt, fill == .stress);
-        if (fill == .stress) host.mirrored(rng, self.x, d.k) else host.uniformInto(rng, self.x, -2, 2, self.dt);
+        if (fill == .stress) {
+            // Short NAX reductions need larger cancelling terms to expose fp16 accumulation.
+            if (self.lane == .nax and d.k == 512) host.mirroredWide(rng, self.x, d.k) else host.mirrored(rng, self.x, d.k);
+        } else host.uniformInto(rng, self.x, -2, 2, self.dt);
         if (fill == .nonfinite) {
             // Input rows: NaN, +Inf, -Inf, both; past four rows the rest stay finite. With fewer rows (M baked at
             // 2..4) a NaN row and NaN scales on a few columns leave the others finite.
@@ -410,6 +419,7 @@ const Qmm = struct {
             .rows => try qmv_rows.msvQmvRows(s, x[0], x[1], x[2], x[3], self.bits, @intCast(self.gs)),
             .coarse => unreachable, // the wrapper takes the lm head's shape only: its own test below
             .wide => blk: {
+                if (m <= 5) break :blk try vp.soloWideProjection(s, x[0], x[1], x[2], x[3], @intCast(self.gs));
                 const outer = vp.verify_group_rows;
                 vp.verify_group_rows = 2;
                 defer vp.verify_group_rows = outer;
@@ -488,6 +498,13 @@ pub fn register(set: *kc.Set) !void {
         sp.nax = true; // the engine runs it only where verifySharedHardware(), which needs NAX
         try set.add(Qmm, q, sp, null);
     }
+    {
+        var q = Qmm.init(a, &wide_launch, .wide, 8, 128, 4);
+        q.nv = 2;
+        var sp = qmmSpec("verify_wide bf16 (8-bit g128, M 4, NV 2)", q, &.{.{ .rows = 64, .n = 4, .k = 2048 }}, "quantized_matmul (MLX qmv_wide)");
+        sp.nax = true;
+        try set.add(Qmm, q, sp, null);
+    }
     // Split-K at M 2..7, 4-bit g64 (N 640 and 2560 on the 4B trunk, 12288 past the K_PARTS switch).
     const ks_served: []const Shape = &.{ .{ .rows = 160, .n = 0, .k = 2560 }, .{ .rows = 128, .n = 0, .k = 640 }, .{ .rows = 1024, .n = 0, .k = 640 } };
     inline for (2..8) |m| {
@@ -510,6 +527,10 @@ pub fn register(set: *kc.Set) !void {
     {
         const q = Qmm.init(a, &msg_launches[6 - 2], .msg, 6, 64, 6);
         try set.add(Qmm, q, qmmSpec("vqmm msg bf16 (M 6, 6-bit g64)", q, &.{.{ .rows = 512, .n = 0, .k = 2560 }}, null), null);
+    }
+    inline for (.{ 64, 128 }) |gs| {
+        const q = Qmm.init(a, &nax_launch, .nax, 8, gs, 8);
+        try set.add(Qmm, q, qmmSpec(std.fmt.comptimePrint("vqmm nax two-way bf16 (8-bit g{d})", .{gs}), q, &.{.{ .rows = 64, .n = 2048, .k = 512 }}, null), null);
     }
     // The NAX m16 tile (and the M4 shader tile's 8 and 24 rows): 4-bit at every group, the mixed widths at g64.
     const nax_served: []const Shape = &.{ .{ .rows = 16, .n = 0, .k = 2560 }, .{ .rows = 8, .n = 0, .k = 5120 } };

@@ -1,10 +1,3 @@
-if (sg < 3 && (sg == 2 || hv % GRP == 0)) {
-  uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
-  for (int i = 0; i < 4; ++i) {
-    uint ch = cb + lane * 4 + i;
-    for (int w = 0; w < 3 + TL; ++w) conv_in[b * (3 + TL) * C + w * C + ch] = w < 3 ? conv_state[cs_b + w * C + ch] : qkv[qkv_b + (w - 3) * C + ch];
-  }
-}
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (sg < TL) {
   float xs[4];

@@ -332,6 +332,43 @@ fn soloQmvReference(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: m
     return out;
 }
 
+test "solo verify wide preserves the stock QMV bits at short widths" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !verify_projection.verifySharedCapable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x82ab53);
+    for ([_][3]c_int{ .{ 2048, 8192, 64 }, .{ 2048, 4096, 64 }, .{ 4096, 2048, 64 }, .{ 2048, 512, 64 }, .{ 2048, 512, 128 }, .{ 512, 2048, 128 }, .{ 512, 2048, 64 }, .{ 2048, 32, 64 }, .{ 2048, 256, 64 } }) |shape| {
+        const k, const n, const gs = shape;
+        const weights = try attn256RandBf16(prng.random(), &.{ n, k }, s);
+        defer _ = mlx.mlx_array_free(weights);
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, weights, mlx.mlx_optional_int.some(gs), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+        var bank: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (bank) |arr| {
+            _ = mlx.mlx_array_free(arr);
+        };
+        for (&bank, 0..) |*arr, i| try mlx.check(mlx.mlx_vector_array_get(arr, triple, i));
+        const w, const sc, const bi = bank;
+        for ([_]c_int{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+            const short_nax = m == 8 and k == 2048 and n == 8192;
+            if (m > 5 and k != 512 and !short_nax) continue;
+            const x = try attn256RandBf16(prng.random(), &.{ 1, m, k }, s);
+            defer _ = mlx.mlx_array_free(x);
+            const qm = @import("qmatmul.zig");
+            const ref = try qm.qmatmulProjected(x, w, sc, bi, 8, @intCast(gs), .affine, false, s);
+            defer _ = mlx.mlx_array_free(ref);
+            qm.solo_wide_engaged = false;
+            const got = try qm.qmatmulFor(x, w, sc, bi, 8, @intCast(gs), .affine, .verify, s);
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expectEqual(!short_nax, qm.solo_wide_engaged);
+            if (!try qsaArraysAllEqual(ref, got, s)) {
+                std.debug.print("wide mismatch K={} N={} M={} GS={}\n", .{ k, n, m, gs });
+                return error.WideMismatch;
+            }
+        }
+    }
+}
+
 test "the wide dense verify tile preserves the stock QMV reduction" {
     if (mlx.noGpuBackend() or !verifySharedHardware()) return error.SkipZigTest;
     const s = mlx.gpuStream();

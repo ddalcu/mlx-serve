@@ -52,12 +52,9 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     const shape = mlx.getShape(logits);
     const seq_len = shape[1];
 
-    // Greedy + seq_len==1 (the decode hot path): one mlx op total. argmax_axis
-    // over the vocab dim of a `[1, 1, V]` tensor yields a `[1, 1]` int array,
-    // which downstream (resolvePendingToken / lazyForward / async_eval vector)
-    // treats identically to `[1]`. Skipping the otherwise-needed reshape +
-    // argmax-on-2D combo cuts ~one FFI call per decode step.
+    // Preserve the [1,1] lazy id shape on the one-token greedy path.
     if (seq_len == 1 and sampling.temperature < 0.01) {
+        if (@import("../../../sdk/spec/mtp/mtp.zig").greedyTop1(s, logits) catch null) |ids| return ids;
         var result = mlx.mlx_array_new();
         _ = mlx.mlx_argmax_axis(&result, logits, -1, false, s);
         return result;
