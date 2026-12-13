@@ -510,13 +510,21 @@ pub fn fusedQkNormRope256(
 /// this — the kernels share the limit.
 pub const fused_wide_max_rows: c_int = 32;
 
-/// The decline list every wide fused arm's gate shares — head dim, row count, and the
-/// norm/NoPE/mrope facts: a NoPE, scaled or NTK layer stays composed, and the dispatch
-/// never exceeds `fused_wide_max_rows`. `geo` is any struct with the four fields; each
-/// site's own extras (norms bound, v stage, src, tree, mrope, laguna's NoPE-solo and
-/// YaRN-mscale arms) stay at the gate.
-pub fn wideArmOk(comptime head_dim: c_int, geo: anytype, rows_total: c_int) bool {
+/// The wide arm's context ceiling: on the M1 Ultra table (flint-int4) it held
+/// +12.5% near 512 tokens, was a wash at ~8.2k and went -10.9% at 16.3k —
+/// the wider dispatch stops paying once the KV is long. Decline past the
+/// measured crossover.
+pub const fused_wide_max_kv: c_int = 4096;
+
+/// The decline list every wide fused arm's gate shares — head dim, row count, the
+/// norm/NoPE/mrope facts, and the live context length: a NoPE, scaled or NTK layer
+/// stays composed, and the dispatch never exceeds `fused_wide_max_rows` or runs past
+/// `fused_wide_max_kv`. `geo` is any struct with the four fields; each site's own
+/// extras (norms bound, v stage, src, tree, mrope, laguna's NoPE-solo and YaRN-mscale
+/// arms) stay at the gate.
+pub fn wideArmOk(comptime head_dim: c_int, geo: anytype, rows_total: c_int, kv_len: c_int) bool {
     return geo.head_dim == head_dim and rows_total <= fused_wide_max_rows and
+        kv_len <= fused_wide_max_kv and
         !geo.nope and geo.mscale == 1.0 and geo.ntk == null;
 }
 
