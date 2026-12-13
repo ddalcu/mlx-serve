@@ -172,7 +172,7 @@ test "mlx pack: a fetch's slot rows hold each expert's nine parts as the pack's 
     const dir = try tmpPack(&tmp, &buf);
     var l = try Loaded.init(dir);
     defer l.deinit();
-    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2, 0);
     defer sw.close();
     try testing.expectEqual(@as(?u32, 0), sw.layerOf("model.layers.0.mlp"));
     try testing.expectEqual(@as(?u32, 1), sw.layerOf("model.layers.1.mlp"));
@@ -275,7 +275,7 @@ test "mlx pack: a pack opened on a CPU stream is refused by name (its reads land
     try writePack(dir);
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    try std.testing.expectError(error.StreamedNeedsGpuStream, streamed.Streamed.openPack(std.testing.allocator, dir, s, 2));
+    try std.testing.expectError(error.StreamedNeedsGpuStream, streamed.Streamed.openPack(std.testing.allocator, dir, s, 2, 0));
 }
 
 test "mlx pack: three distinct expert geometries stream bit-exact and bill every geometry's scratch" {

@@ -565,6 +565,11 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             /// both phases' rows over one buffer (`BankPool`); null: each phase's rows
             /// allocated at its change, as before. MLX slot memory and the transient release only.
             bank_pool: ?PoolOptions = null,
+            /// The prefill shed (the PocketTitan prompt-cache shed): a `shrink` may take `prompt_rows` under
+            /// `base.rows`, each layer past `pin_layers` down to `shedRows`' bound — a long prompt's chunked
+            /// prefill runs at the smaller cache, the pinned layers' residents untouched — and `grow` restores the
+            /// decode rows. `.div = 0` (or under 2): no shed; `shrink` takes exactly `base.rows` as before.
+            shed: Shed = .{},
         };
 
         /// The rate tally's settings (`expert.tally.Settings`) and the stream's geometry: each stream layer pins at most
@@ -590,6 +595,14 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             decode_rows: []const u32,
             /// The source's extra prompt arrays, in order (`Stream.poolSpare` hands each back).
             spare: []const SpareArray = &.{},
+        };
+        /// `Options.shed`: the prefill shed's bounds — `div` the shed divisor (2 = a halved cache), `pin_layers`
+        /// the leading routed layers never shed (layer 0's experts stay resident through the prompt pass).
+        pub const Shed = struct {
+            /// Each shed layer keeps `ceil(base.rows / div)` persistent rows; under 2, nothing sheds.
+            div: u32 = 0,
+            /// The first `pin_layers` routed layers keep their whole prompt rows.
+            pin_layers: u32 = 0,
         };
         /// `Stream.decodeWindow`'s rule over its inputs: the pool lays window 0 out before the stream exists (`grow`
         /// refuses a window that differs from the pool's).
@@ -1022,6 +1035,8 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             direct_block: u64 = 0,
             /// The bank pool (`Options.bank_pool`): null without it.
             bank_pool: ?*BankPool = null,
+            /// `Options.shed`: the prefill shed's bounds (`shedRows`).
+            shed: Shed = .{},
             /// Decode layer calls so far; a call's pre-reads and speculative records
             /// carry its tag, settled by its own step.
             clock: i64 = 0,
@@ -1372,6 +1387,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     .p7_rows = p7_rows,
                     .ahead_job = ahead_job,
                     .bank_pool = bank_pool,
+                    .shed = opt.shed,
                 };
                 // Relocation's copies (`p7Relocate`): at most every persistent row's components per call, reserved once.
                 if (opt.prompt_relocate) try self.promote_copies.ensureTotalCapacity(a, @as(usize, n_components) * bank.n_experts);
@@ -3637,6 +3653,16 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 if (i >= bp.spare.len or bp.spare[i].arr.ctx == null) return null;
                 return bp.spare[i].arr;
             }
+            /// Each layer's prompt rows under the shed (`Options.shed`): the first `pin_layers` keep their base
+            /// rows — layer 0's residents stay pinned — every other layer keeps `ceil(base.rows / div)` (at least
+            /// 1). Fill `out` (a per-layer array) and pass it to `shrink` as `prompt_rows`.
+            pub fn shedRows(self: *const Stream, out: []u32) []const u32 {
+                for (self.layers, 0..) |*ls, l| {
+                    out[l] = if (self.shed.div < 2 or l < self.shed.pin_layers) ls.base.rows else @max(1, (ls.base.rows + self.shed.div - 1) / self.shed.div);
+                }
+                return out[0..self.layers.len];
+            }
+
             pub fn grow(self: *Stream, decode_rows: []const u32) !void {
                 self.settleCopies();
                 if (std.Thread.getCurrentId() != self.owner) return error.NotInferenceThread;
@@ -3709,10 +3735,11 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 errdefer for (exts) |*e| if (e.*) |*rows| rows.deinit();
                 for (self.layers, decode_rows, exts, self.bank.layers, 0..) |*ls, rows, *e, *geom, l| {
                     // The bank pool: the pool's ext arrays referenced, the rest allocated as below (zeros evaluated
-                    // with every layer's in the one eval).
-                    if (rows > ls.policy.capacity) e.* = if (self.bank_pool) |bp| try bp.rows(geom, rows - ls.policy.capacity, &bp.ext[l], self.grow_fill, self.memory.mlx, true) else switch (self.grow_fill) {
-                        .zeros => try Rows.initLazy(geom, rows - ls.policy.capacity, self.memory),
-                        .unfilled => try Rows.initUnfilled(geom, rows - ls.policy.capacity, self.memory),
+                    // with every layer's in the one eval). The ext rows cover slots [base.rows, rows): a shed left
+                    // the policy capacity under base.rows, whose slots stay the base rows' own.
+                    if (rows > ls.base.rows) e.* = if (self.bank_pool) |bp| try bp.rows(geom, rows - ls.base.rows, &bp.ext[l], self.grow_fill, self.memory.mlx, true) else switch (self.grow_fill) {
+                        .zeros => try Rows.initLazy(geom, rows - ls.base.rows, self.memory),
+                        .unfilled => try Rows.initUnfilled(geom, rows - ls.base.rows, self.memory),
                     };
                 }
                 // Every layer's new MLX arrays in one eval (growth-overlap step 1: not nine evals per layer, 360 at 40); unfilled
@@ -3757,13 +3784,15 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             /// forgotten (`LayerPolicy.shrink`), the prompt rows' residents forgotten or kept (`residents`), decode's window 0
             /// freed under the release route; the stream is in its prompt phase with the scratch absent until `regrowTransient`,
             /// which the caller runs only after these frees landed. The bytes freed do not depend on `residents`.
+            /// `prompt_rows` may run under `base.rows` (the prefill shed, `shedRows`): the extra range's residents are
+            /// forgotten and its slots left empty until `grow`, whose restored capacity re-admits them.
             /// Returns the bytes freed. MLX rows: the allocator's active bytes must drop by them, else a holder survived.
             pub fn shrink(self: *Stream, prompt_rows: []const u32, residents: Residents) !u64 {
                 if (std.Thread.getCurrentId() != self.owner) return error.NotInferenceThread;
                 if (self.phase != .decode) return error.NotGrown;
                 if (self.failed) return error.StreamFailed;
                 if (prompt_rows.len != self.layers.len) return error.InvalidRows;
-                for (self.layers, prompt_rows) |*ls, rows| if (rows != ls.base.rows) return error.InvalidRows;
+                for (self.layers, prompt_rows) |*ls, rows| if (rows == 0 or rows > ls.base.rows) return error.InvalidRows;
                 try self.settleRoutes();
                 // The bank pool: the pool's arrays stay its own: the bytes freed are the rest (all of them without a
                 // pool).

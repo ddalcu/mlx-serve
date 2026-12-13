@@ -54,6 +54,19 @@ pub const Setting = union(enum) {
     }
 };
 
+/// The per-model `stream_shed` setting: the prefill shed's divisor — a prompt pass's routed layers past the
+/// pinned ones keep `ceil(rows / stream_shed)` slot rows (2 halves the cache). null when off or absent.
+pub fn shedOf(settings_json: []const u8) ?u32 {
+    if (settings_json.len == 0) return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, settings_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    return switch (parsed.value.object.get("stream_shed") orelse return null) {
+        .integer => |n| if (n > 0 and n <= std.math.maxInt(u32)) @intCast(n) else null,
+        else => null,
+    };
+}
+
 /// Whether pack tensor `key` is a routed expert's (a part `openPack` streams).
 pub fn expertTensor(key: []const u8) bool {
     return mlx_pack.routedOf(key) != null;
@@ -66,18 +79,18 @@ pub const Streamed = struct {
 
     /// The routed experts of the MLX pack in `dir` (`switch_mlp` stacked or one tensor per expert, affine or MXFP4),
     /// `rows` slot rows per layer (null: every expert), slot arrays on GPU stream `s` (a CPU stream would read slot
-    /// rows before their reads land).
-    pub fn openPack(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32) !Streamed {
+    /// rows before their reads land), `shed` the prefill shed's divisor (`stream_shed`; 0 or 1: the control).
+    pub fn openPack(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32, shed: u32) !Streamed {
         if (comptime !built) return error.StreamedWeightsUnsupported;
         if (!mlx.streamIsGpu(s)) return error.StreamedNeedsGpuStream;
-        return .{ .src = try Pack.open(a, dir, s, rows) };
+        return .{ .src = try Pack.open(a, dir, s, rows, shed) };
     }
 
     /// The load's pack with its routed experts (`n_experts` a layer) streamed when its settings ask for it
     /// (`stream_experts`); null = they stay in memory. Each layer binds through `moe.bindStreamed`.
     pub fn forLoad(a: std.mem.Allocator, ctx: *const plugin_abi.LoadCtx, n_experts: u32, s: mlx.mlx_stream) !?Streamed {
         const st = Setting.parse(ctx.settings_json.slice()) orelse return null;
-        return try openPack(a, ctx.model_dir.slice(), s, st.slotRows(n_experts));
+        return try openPack(a, ctx.model_dir.slice(), s, st.slotRows(n_experts), shedOf(ctx.settings_json.slice()) orelse 0);
     }
 
     /// What streaming the MLX pack in `dir` takes off its bill and puts on it: the routed experts' bytes in the pack,
@@ -131,8 +144,16 @@ pub const Streamed = struct {
                 const src: *P = @ptrCast(@alignCast(ctx));
                 return .of(src.settle());
             }
+            fn phase(ctx: *anyopaque, prompt: bool) routed.Ret(void) {
+                const src: *P = @ptrCast(@alignCast(ctx));
+                return .of(src.phase(prompt));
+            }
         };
-        return .{ .ctx = source, .math = .{ .trunk = C.fetch }, .settle_fn = C.settle, .decode_ids = mlx_pack.max_route_ids };
+        var r: Routed = .{ .ctx = source, .math = .{ .trunk = C.fetch }, .settle_fn = C.settle, .decode_ids = mlx_pack.max_route_ids };
+        // The shed alone runs phase changes on this source: without it a bank keeps its decode layout through
+        // prompts too, as before.
+        if (source.stream.shed.div >= 2) r.phase_fn = C.phase;
+        return r;
     }
 };
 
@@ -146,4 +167,7 @@ test "streamed: the stream_experts setting is true or a row count, a quarter of 
     try std.testing.expectEqual(@as(u32, 64), (Setting{ .on = {} }).slotRows(256));
     try std.testing.expectEqual(@as(u32, 1), (Setting{ .on = {} }).slotRows(2));
     try std.testing.expectEqual(@as(u32, 8), (Setting{ .rows = 300 }).slotRows(8));
+    try std.testing.expectEqual(@as(?u32, 2), shedOf("{\"stream_shed\":2}"));
+    try std.testing.expectEqual(@as(?u32, null), shedOf("{\"stream_experts\":true}"));
+    try std.testing.expectEqual(@as(?u32, null), shedOf("{\"stream_shed\":0}"));
 }
