@@ -1,5 +1,13 @@
 # Changelog
 
+## v26.12.4 — Qwen4 long-context fix
+
+**Fixes Qwen4 answers going wrong in long agent sessions.** In v26.12.3, when a request reused a cached prompt prefix and then added more than about 32,000 new tokens (a coding agent reading many files, for example), Qwen4's prefill on NAX Macs (M5 family) read the wrong cached values. Answers could then hallucinate, including made-up tool calls. Prompts that share a cached prefix now take the two-segment attention path that reads both parts correctly (#1752). Prefill of such turns is slower than in v26.12.3, but it is correct.
+
+If you run Qwen4 with long contexts on v26.12.3, update.
+
+---
+
 ## v26.12.3 — One Mac, 64 chats
 
 **2,371 tokens per second at peak across 64 simultaneous chats.** We asked all 64 chats to “Build a simple website.” Running entirely on one M5 Ultra with 256 GB of memory, Qwen4-35B-A3B oQ4e hit that peak over two seconds and generated **120,928 tokens in the first minute**, averaging **2,015 tokens per second**.
