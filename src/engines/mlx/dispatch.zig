@@ -38,9 +38,8 @@ pub const module_owned_state_fields = [_][]const u8{};
 /// Module pointer fields that hold READ-ONLY per-model state (qwen4: the trunk module with the
 /// n-gram hash + mmapped table). Every per-request thing lives on the
 /// slot's `SSMCacheEntry` (GDN pair, PLE window + tokens, QSA keys +
-/// pooled blocks), so slots interleave AND batch freely. The one
-/// module-owned piece on this arch is the MTP head's cache, and the
-/// scheduler makes the SLOT that uses it exclusive (`slotExclusiveDecode`).
+/// pooled blocks) and per-request `Qwen4MtpState`, so text and MTP slots
+/// interleave AND batch freely.
 pub const module_shared_readonly_fields = [_][]const u8{};
 
 /// A served model's caps; null on the legacy path.

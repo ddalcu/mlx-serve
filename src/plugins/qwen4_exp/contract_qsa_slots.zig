@@ -55,10 +55,6 @@ pub const RingSlots = struct {
     rings: []f64 = &.{},
     args: [1 + batched_slots.QSA_RING_SLOTS_MAX]mlx.mlx_array = undefined,
 
-    fn init(a: std.mem.Allocator) RingSlots {
-        return initSeq(a, 1);
-    }
-
     fn initSeq(a: std.mem.Allocator, seq_len: usize) RingSlots {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a), .seq_len = seq_len };
     }
@@ -186,10 +182,6 @@ pub const ScoreSlots = struct {
     q: []f64 = &.{},
     pools: []f64 = &.{},
     args: [2 + batched_slots.QSA_SCORE_SLOTS_MAX]mlx.mlx_array = undefined,
-
-    fn init(a: std.mem.Allocator) ScoreSlots {
-        return initSeq(a, 1);
-    }
 
     fn initSeq(a: std.mem.Allocator, seq_len: usize) ScoreSlots {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a), .seq_len = seq_len };

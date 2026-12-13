@@ -738,15 +738,8 @@ fn qsaMaskBatchedFast(
                             pick_i_owned = false;
                             any_blocks.* = true;
                         } else {
-                            if (seq_len == 1) {
-                                if (try qsa_row_mask.rowMask(self.s, pick_i, kv_lens[slot_i], ratio)) |m| {
-                                    masks[slot_i] = m;
-                                } else {
-                                    masks[slot_i] = try qsaMaskFromBlocks(self.s, pick_i, kv_lens[slot_i], ratio);
-                                }
-                            } else {
-                                masks[slot_i] = try qsaMaskFromBlocks(self.s, pick_i, kv_lens[slot_i], ratio);
-                            }
+                            masks[slot_i] = (if (seq_len == 1) try qsa_row_mask.rowMask(self.s, pick_i, kv_lens[slot_i], ratio) else null) orelse
+                                try qsaMaskFromBlocks(self.s, pick_i, kv_lens[slot_i], ratio);
                             any.* = true;
                         }
                     }

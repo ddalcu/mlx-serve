@@ -370,7 +370,7 @@ pub fn gatedDeltaNetProjected(
             .a_off = la.in.widths[0] + la.in.widths[1],
             .b_off = la.in.widths[0] + la.in.widths[1] + la.in.widths[2],
         } else null;
-        const ins = gdn_decode.Inputs{
+        var ins = gdn_decode.Inputs{
             .qkv = qkv,
             .z = z_proj,
             .a = a_proj,
@@ -420,24 +420,12 @@ pub fn gatedDeltaNetProjected(
             try la.in.part(&a_proj, in_all, 2, self.s);
             try la.in.part(&b_proj, in_all, 3, self.s);
         }
-        const ins_unfolded = gdn_decode.Inputs{
-            .qkv = qkv,
-            .z = z_proj,
-            .a = a_proj,
-            .b = b_proj,
-            .conv_state = ssm.conv_state,
-            .ssm_state = ssm.ssm_state,
-            .conv_w = la.conv1d_w,
-            .A_log = la.A_log,
-            .dt_bias = la.dt_bias,
-            .q_scale = inv_scale_sq,
-            .k_scale = inv_sqrt_sc,
-            .norm_w = la.norm_w,
-            .eps = self.gdn_eps.?,
-            .signs = .{ .ctx = null },
-            .rollback = deferred_rb,
-        };
-        const r = (try gdn_decode.recurSeq(geo, seq_len, ins_unfolded, self.s)) orelse break :fast;
+        ins.qkv = qkv;
+        ins.z = z_proj;
+        ins.a = a_proj;
+        ins.b = b_proj;
+        ins.row_map = null;
+        const r = (try gdn_decode.recurSeq(geo, seq_len, ins, self.s)) orelse break :fast;
         defer _ = mlx.mlx_array_free(r.y);
         var r_taken = false;
         errdefer if (!r_taken) {

@@ -42,6 +42,7 @@ const Slot = @import("slot.zig").Slot;
 const dflashGateMinimum = @import("spec/dflash_gate.zig").dflashGateMinimum;
 const specInitWiring = @import("spec/wiring.zig").specInitWiring;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
+const finish_mod = @import("finish.zig");
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
 
@@ -708,7 +709,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // parks in MLX's pool up to the cap and the first decode tick allocates on top of
     // it. Returned once here at the handover of a long prefill when no batch is decoding.
     if (slot.legacy_gen) |*g| {
-        if (g.prompt_tokens >= 4096 and @import("batching/verdict.zig").liveDecodingCount(sch) == 0) {
+        if (finish_mod.returnsPoolBeforeDecode(sch, g.prompt_tokens)) {
             g.clearPoolBeforeDecode();
         }
     }

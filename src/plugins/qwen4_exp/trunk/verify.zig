@@ -522,13 +522,14 @@ const SlicedVerifyOutputs = struct {
     all_rows: []mlx.mlx_array,
 };
 
-fn sliceMergedVerifyOutputs(
+fn sliceAndPublishMergedVerify(
     alloc: std.mem.Allocator,
     s: mlx.mlx_stream,
     n: usize,
     logits: mlx.mlx_array,
     hidden_last: mlx.mlx_array,
     hidden_all: mlx.mlx_array,
+    publish_slot: ?*mlx.mlx_array,
 ) !SlicedVerifyOutputs {
     const l_rows = try layered.sliceBatchRows(alloc, s, logits, n);
     errdefer {
@@ -541,38 +542,18 @@ fn sliceMergedVerifyOutputs(
         alloc.free(last_rows);
     }
     const all_rows = try layered.sliceBatchRows(alloc, s, hidden_all, n);
-    return .{ .l_rows = l_rows, .last_rows = last_rows, .all_rows = all_rows };
-}
-
-fn sliceAndPublishMergedVerify(
-    alloc: std.mem.Allocator,
-    s: mlx.mlx_stream,
-    n: usize,
-    logits: mlx.mlx_array,
-    hidden_last: mlx.mlx_array,
-    hidden_all: mlx.mlx_array,
-    publish_slot: ?*mlx.mlx_array,
-) !SlicedVerifyOutputs {
-    const out = try sliceMergedVerifyOutputs(alloc, s, n, logits, hidden_last, hidden_all);
     errdefer {
-        for (out.l_rows) |a| _ = mlx.mlx_array_free(a);
-        for (out.last_rows) |a| _ = mlx.mlx_array_free(a);
-        for (out.all_rows) |a| _ = mlx.mlx_array_free(a);
-        alloc.free(out.l_rows);
-        alloc.free(out.last_rows);
-        alloc.free(out.all_rows);
+        for (all_rows) |a| _ = mlx.mlx_array_free(a);
+        alloc.free(all_rows);
     }
-    if (publish_slot) |slot| try publishJoinedVerifyLogits(slot, logits);
-    return out;
-}
-
-/// Retain `logits` as the trunk's joined verify block (caller keeps ownership of `logits`).
-fn publishJoinedVerifyLogits(slot: *mlx.mlx_array, logits: mlx.mlx_array) !void {
-    var published = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(published);
-    try mlx.check(mlx.mlx_array_set(&published, logits));
-    if (slot.ctx != null) _ = mlx.mlx_array_free(slot.*);
-    slot.* = published;
+    if (publish_slot) |slot| {
+        var published = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(published);
+        try mlx.check(mlx.mlx_array_set(&published, logits));
+        if (slot.ctx != null) _ = mlx.mlx_array_free(slot.*);
+        slot.* = published;
+    }
+    return .{ .l_rows = l_rows, .last_rows = last_rows, .all_rows = all_rows };
 }
 
 /// The joined verify block of the last grouped verify, handed to the caller (null when it projected per row).

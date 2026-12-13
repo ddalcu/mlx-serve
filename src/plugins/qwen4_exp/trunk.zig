@@ -160,7 +160,6 @@ pub const Trunk = struct {
     pub const loadQwen4Mtp = @import("mtp.zig").loadQwen4Mtp;
     pub const mtpHeadForceBatched = @import("mtp.zig").mtpHeadForceBatched;
     pub const mtpMoeRows = @import("mtp.zig").mtpMoeRows;
-    pub const mtpPadSeq = @import("mtp.zig").mtpPadSeq;
     pub const qwen4BuildDraftRerank = @import("mtp.zig").qwen4BuildDraftRerank;
     pub const qwen4DraftRerankReady = @import("mtp.zig").qwen4DraftRerankReady;
     pub const qwen4DraftSelect = @import("mtp.zig").qwen4DraftSelect;

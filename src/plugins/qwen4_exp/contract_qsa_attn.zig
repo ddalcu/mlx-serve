@@ -695,10 +695,6 @@ const Slots = struct {
     bytes: std.ArrayList(u8) = .empty,
     msg: [300]u8 = undefined,
 
-    fn init(a: std.mem.Allocator, kv: Kv) Slots {
-        return initSeq(a, kv, 1);
-    }
-
     fn initSeq(a: std.mem.Allocator, kv: Kv, q_len: usize) Slots {
         var s: Slots = .{
             .rig = metal.Rig.init(a),

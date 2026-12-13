@@ -7,10 +7,9 @@ const float scale_log2e = scl[0] * 1.44269504088896340736f;
 // visible keys: `count` complete blocks, then the tail [tail_start, p].
 const int p = (kL - qL) + s;
 const int complete = (p + 1) / RATIO;
-// KB == 0 selects the dense causal prefix 0..p without dereferencing `blocks`.
-const int count = (KB == 0) ? 0 : metal::min(complete, KB);
+const int count = metal::min(complete, KB);
 const int sel_len = count * RATIO;
-const int tail_start = (KB == 0) ? 0 : (complete * RATIO);
+const int tail_start = complete * RATIO;
 const int L = sel_len + (p + 1 - tail_start);
 // Split-K. This threadgroup owns virtual keys [t_lo, t_hi) of the row's
 // own range [0, L). The virtual index already concatenates the row's

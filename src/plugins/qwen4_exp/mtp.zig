@@ -791,21 +791,6 @@ pub const Qwen4MtpBatchRow = struct {
     mrope_ctx: ?mrope.PositionContext = null,
 };
 
-pub fn mtpPadSeq(self: *Trunk, arr: mlx.mlx_array, want: c_int) !mlx.mlx_array {
-    const sh = mlx.getShape(arr);
-    if (sh[1] == want) {
-        var out = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&out, arr));
-        return out;
-    }
-    const high = [_]c_int{want - sh[1]};
-    const z = mlx.mlx_array_new_int(0);
-    defer _ = mlx.mlx_array_free(z);
-    var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_pad(&out, arr, &[_]c_int{1}, 1, &[_]c_int{0}, 1, &high, 1, z, "constant", self.s));
-    return out;
-}
-
 pub fn mtpHeadForceBatched() bool {
     return mtp_head_force_batched_override orelse false;
 }
@@ -868,23 +853,27 @@ fn sliceMtpBatchOutputs(
     var buf = try Qwen4MtpOutBuf.init(self.allocator, n);
     errdefer buf.deinit();
     const hdim = mlx.getShape(streams_all)[2];
-    const mdim = mlx.getShape(mixed_all)[2];
+    const mdim = if (mixed_all.ctx != null) mlx.getShape(mixed_all)[2] else 0;
     const vdim = if (logits_all.ctx != null) mlx.getShape(logits_all)[2] else 0;
     for (0..n) |i| {
         const i_c: c_int = @intCast(i);
         var stream_i = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(stream_i);
         try mlx.check(mlx.mlx_slice(&stream_i, streams_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, hdim }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-        if (project == .mixed_last_row) {
-            var mixed_i = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(mixed_i);
-            try mlx.check(mlx.mlx_slice(&mixed_i, mixed_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, mdim }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-            buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_i, .mixed = mixed_i };
-        } else {
-            var logits = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(logits);
-            try mlx.check(mlx.mlx_slice(&logits, logits_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, vdim }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-            buf.items[i] = .{ .logits = logits, .stream = stream_i };
+        switch (project) {
+            .none => buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_i },
+            .mixed_last_row => {
+                var mixed_i = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(mixed_i);
+                try mlx.check(mlx.mlx_slice(&mixed_i, mixed_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, mdim }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_i, .mixed = mixed_i };
+            },
+            else => {
+                var logits = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(logits);
+                try mlx.check(mlx.mlx_slice(&logits, logits_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, vdim }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                buf.items[i] = .{ .logits = logits, .stream = stream_i };
+            },
         }
         buf.built = i + 1;
     }
@@ -1076,18 +1065,7 @@ pub fn qwen4MtpForwardBatched(
         if (project == .none) {
             h = try self.hcWrite(h, mo_all, pre2.inj, N, 1);
             if (rows.len >= 2) try asyncEvalMtpQsaHistory(self, rows, h);
-            var buf = try Qwen4MtpOutBuf.init(self.allocator, rows.len);
-            errdefer buf.deinit();
-            const hdim = mlx.getShape(h)[2];
-            for (0..rows.len) |i| {
-                const i_c: c_int = @intCast(i);
-                var stream_i = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(stream_i);
-                try mlx.check(mlx.mlx_slice(&stream_i, h, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, hdim }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-                buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_i };
-                buf.built = i + 1;
-            }
-            return buf.abandon();
+            return sliceMtpBatchOutputs(self, rows.len, project, h, .{ .ctx = null }, .{ .ctx = null });
         }
         try self.hcWriteOrDefer(&h, mo_all, pre2.inj, N, 1, .{ .ctx = null }, &pending);
         const mix = try self.hcReadPending(&h, &m.mixer, N, 1, &pending);

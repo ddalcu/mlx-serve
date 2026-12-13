@@ -656,7 +656,7 @@ pub fn initWithOptions(
                 }
                 _ = mlx.mlx_eval(eval_vec);
             }
-            if (!from_prefill_rows) _ = mlx.mlx_clear_cache();
+            if (@import("../finish.zig").clearsPoolAfterPrefillChunk(from_prefill_rows, xfm, prompt_ids.len)) _ = mlx.mlx_clear_cache();
             if (trace_enabled) eval_ns += prefill_sw.read() - eval_start_ns;
 
             // This chunk's latch, read before anything persists it, snapshots it or yields

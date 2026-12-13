@@ -37,7 +37,6 @@ const SsmPoolCaps = struct {
     const Entry = struct { owner: usize = 0, target: usize = 0 };
 
     entries: [MAX_OWNERS]Entry = @splat(.{}),
-    base: pool.Cap = .{},
 
     fn maxTarget(self: *const SsmPoolCaps) usize {
         var best: usize = 0;
@@ -50,8 +49,12 @@ const SsmPoolCaps = struct {
     pub fn acquire(self: *SsmPoolCaps, owner: usize, target: usize) bool {
         if (owner == 0 or target == 0) return false;
         var slot: ?usize = null;
+        var existed = false;
+        var prev_target: usize = 0;
         for (&self.entries, 0..) |*e, i| {
             if (e.owner == owner) {
+                existed = true;
+                prev_target = e.target;
                 if (target > e.target) e.target = target;
                 slot = i;
                 break;
@@ -59,23 +62,14 @@ const SsmPoolCaps = struct {
             if (e.owner == 0 and slot == null) slot = i;
         }
         const idx = slot orelse return false;
-        if (self.entries[idx].owner == 0) self.entries[idx] = .{ .owner = owner, .target = target };
-        const best = self.maxTarget();
-        if (!self.base.moved) {
-            const raised = pool.Cap.raise(best);
-            if (raised.moved) {
-                self.base = raised;
-                return true;
-            }
+        if (!existed) self.entries[idx] = .{ .owner = owner, .target = target };
+        if (pool.setPersistentRaise(self.maxTarget())) return true;
+        if (!existed) {
             self.entries[idx] = .{};
-            return false;
+        } else {
+            self.entries[idx].target = prev_target;
         }
-        var cur: usize = 0;
-        if (mlx.mlx_set_cache_limit(&cur, best) == 0 and cur > best) {
-            var t: usize = 0;
-            _ = mlx.mlx_set_cache_limit(&t, cur);
-        }
-        return true;
+        return false;
     }
 
     pub fn release(self: *SsmPoolCaps, owner: usize) void {
@@ -88,15 +82,8 @@ const SsmPoolCaps = struct {
                 break;
             }
         }
-        if (!found or !self.base.moved) return;
-        const best = self.maxTarget();
-        if (best == 0) {
-            self.base.restore();
-            self.base = .{};
-            return;
-        }
-        var t: usize = 0;
-        _ = mlx.mlx_set_cache_limit(&t, @max(self.base.prev, best));
+        if (!found) return;
+        _ = pool.setPersistentRaise(self.maxTarget());
     }
 };
 
@@ -827,11 +814,7 @@ fn ssmExportRowInto(
 fn ssmExportRow(s: mlx.mlx_stream, group: *PersistentSsmGroup, row: usize) !void {
     const eval_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(eval_vec);
-    var n_exp: usize = 0;
-    errdefer if (n_exp > 0) {
-        _ = mlx.mlx_eval(eval_vec);
-    };
-    n_exp = try ssmExportRowInto(s, group, row, eval_vec);
+    const n_exp = try ssmExportRowInto(s, group, row, eval_vec);
     if (n_exp > 0) _ = mlx.mlx_eval(eval_vec);
 }
 
@@ -2233,7 +2216,6 @@ test "persistent group: batch drops tombstone in O(1) with zero ops until next b
 }
 
 fn ssmVerifySeedBatch(
-    s: mlx.mlx_stream,
     group: *PersistentSsmGroup,
     verify_len: u32,
     round: u32,
@@ -2305,7 +2287,6 @@ fn ssmVerifySeedBatch(
     group.verify_phase = .captured;
     group.verify_len = verify_len;
     @memset(group.pending_rollback[0..group.n], -1);
-    _ = s;
 }
 
 test "persistent group verify rollback: zero merge ops across rounds and zero GPU ops on all-full-accept" {
@@ -2333,7 +2314,7 @@ test "persistent group verify rollback: zero merge ops across rounds and zero GP
     _ = try ssmBindTickState(alloc, s, &group, &ctxs, kinds, true);
     // Consecutive all-full-accept verify rounds issue zero merge/split and zero rollback GPU ops.
     for (0..4) |round| {
-        try ssmVerifySeedBatch(s, &group, 2, @intCast(round));
+        try ssmVerifySeedBatch(&group, 2, @intCast(round));
         try std.testing.expect(group.hasPendingVerify());
         const ops0 = mlx.op_count.load(.monotonic);
         try ssmGroupFlushVerifyRollback(s, &group);
@@ -2384,7 +2365,7 @@ test "persistent group verify rollback: mixed accept/reject exact parity at S=2 
             var group: PersistentSsmGroup = .{ .allocator = alloc };
             defer group.deinit();
             _ = try ssmBindTickState(alloc, s, &group, p_ctxs, kinds, true);
-            try ssmVerifySeedBatch(s, &group, verify_len, 1);
+            try ssmVerifySeedBatch(&group, verify_len, 1);
 
             // Mirror the exact same verify captures onto ungrouped reference slots via ssmSplitAll.
             try ssmSplitAll(s, group.layers, o_ctxs, kinds);
@@ -2440,7 +2421,7 @@ test "persistent group verify rollback: defensive flush runs before ssmExportRow
     var group: PersistentSsmGroup = .{ .allocator = alloc };
     defer group.deinit();
     _ = try ssmBindTickState(alloc, s, &group, &p_ctxs, kinds, true);
-    try ssmVerifySeedBatch(s, &group, 2, 1);
+    try ssmVerifySeedBatch(&group, 2, 1);
     try ssmSplitAll(s, group.layers, &o_ctxs, kinds);
     const ple_l = kinds.len - 1;
     for (0..4) |b| {
@@ -2466,7 +2447,7 @@ test "persistent group verify rollback: defensive flush runs before ssmExportRow
     }
 
     // Re-seed pending verify on remaining rows and verify ssmGroupDropMember flushes defensively too.
-    try ssmVerifySeedBatch(s, &group, 2, 2);
+    try ssmVerifySeedBatch(&group, 2, 2);
     try ssmSplitAll(s, group.layers, &o_ctxs, kinds);
     for (0..4) |b| {
         for ([_]*SSMCacheEntry{ &p_slots[b].entries[ple_l], &o_slots[b].entries[ple_l] }) |e| {
@@ -2485,7 +2466,7 @@ test "persistent group verify rollback: defensive flush runs before ssmExportRow
     }
 }
 
-test "persistent group verify rollback: Stage 3B defers ssm_state across stable bind and flushes on release" {
+test "persistent group verify rollback: defers ssm_state across stable bind and flushes on release" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const s = mlx.gpuStream();
@@ -2512,7 +2493,7 @@ test "persistent group verify rollback: Stage 3B defers ssm_state across stable 
     var group: PersistentSsmGroup = .{ .allocator = alloc };
     defer group.deinit();
     _ = try ssmBindTickState(alloc, s, &group, &p_ctxs, kinds, true);
-    try ssmVerifySeedBatch(s, &group, 4, 3);
+    try ssmVerifySeedBatch(&group, 4, 3);
     try ssmSplitAll(s, group.layers, &o_ctxs, kinds);
     const ple_l = kinds.len - 1;
     for (0..8) |b| {
@@ -2558,7 +2539,7 @@ test "persistent group verify rollback: Stage 3B defers ssm_state across stable 
     }
 
     // Re-seed and defer, then verify ssmGroupReleaseCtx still flushes the deferred ssm_state.
-    try ssmVerifySeedBatch(s, &group, 2, 4);
+    try ssmVerifySeedBatch(&group, 2, 4);
     try ssmSplitAll(s, group.layers, &o_ctxs, kinds);
     for (0..8) |b| {
         for ([_]*SSMCacheEntry{ &p_slots[b].entries[ple_l], &o_slots[b].entries[ple_l] }) |e| {
@@ -2657,7 +2638,7 @@ test "persistent group sparse row_map: drop while deferred_ssm avoids repack unt
     try std.testing.expectEqual(@as(usize, 4), group.n);
 
     // Seed deferred_ssm rollback, drop slot 1 -> must NOT flush or repack on next 3-slot bind (3*2 > 4).
-    try ssmVerifySeedBatch(s, &group, 2, 2);
+    try ssmVerifySeedBatch(&group, 2, 2);
     group.pending_rollback[2] = 0;
     try ssmGroupDeferSsmRollback(s, &group);
     try std.testing.expectEqual(VerifyPhase.deferred_ssm, group.verify_phase);
@@ -2728,6 +2709,29 @@ test "SsmPoolCaps: two owners unload in either order and restore original cap" {
     caps.release(2);
     try std.testing.expectEqual(16 * GB, capNow.read());
     caps.release(1);
+    try std.testing.expectEqual(8 * GB, capNow.read());
+
+    // Order 3: group acquires during a scoped media-job lower -> stays lowered during job,
+    // activates after media restore, and returns to 8 GiB on model unload.
+    const media = pool.Cap.lower(2 * GB);
+    try std.testing.expectEqual(2 * GB, capNow.read());
+    try std.testing.expect(caps.acquire(1, 16 * GB));
+    try std.testing.expectEqual(2 * GB, capNow.read());
+    media.restore();
+    try std.testing.expectEqual(16 * GB, capNow.read());
+    caps.release(1);
+    try std.testing.expectEqual(8 * GB, capNow.read());
+
+    // Order 4: overlapping owners A(16 GiB) + B(4 GiB) on 8 GiB base; releasing A during media
+    // leaves B under base so media restore returns 8 GiB, not 16 GiB.
+    try std.testing.expect(caps.acquire(1, 16 * GB));
+    try std.testing.expect(caps.acquire(2, 4 * GB));
+    const media2 = pool.Cap.lower(2 * GB);
+    try std.testing.expectEqual(2 * GB, capNow.read());
+    caps.release(1);
+    media2.restore();
+    try std.testing.expectEqual(8 * GB, capNow.read());
+    caps.release(2);
     try std.testing.expectEqual(8 * GB, capNow.read());
 }
 

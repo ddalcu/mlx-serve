@@ -11,8 +11,9 @@ const testing = std.testing;
 const reviseHotCacheBudgets = @import("../scheduler.zig").reviseHotCacheBudgets;
 const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
 const commitSlotIfApplicable = @import("../commit.zig").commitSlotIfApplicable;
-const recordSlotCleanup = @import("../finish.zig").recordSlotCleanup;
-const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
+const finish_mod = @import("../finish.zig");
+const recordSlotCleanup = finish_mod.recordSlotCleanup;
+const releasePluginSlot = finish_mod.releasePluginSlot;
 const publishHotCacheResidency = @import("../cache/budget.zig").publishHotCacheResidency;
 const doLoadOnInferenceThread = @import("../load.zig").doLoadOnInferenceThread;
 const loadErrorName = @import("../../../host/media_jobs/plugin/engine.zig").loadErrorName;
@@ -197,7 +198,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     }
     var warm_ssm_pool = false;
     for (cleanup_batch[0..cleanup_n]) |s| {
-        if (s.model.transformer) |xfm| warm_ssm_pool = warm_ssm_pool or xfm.hasWarmSsmPool();
+        warm_ssm_pool = warm_ssm_pool or finish_mod.keepsWarmPool(s.model.transformer);
         // Decode-phase cancel: `complete()` pulled this slot straight
         // into the cleanup queue, so it never went through finishSlot
         // and its committed KV (prompt + every emitted token) would die
@@ -226,7 +227,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
-        if (@import("../batching/verdict.zig").liveDecodingCount(sch) == 0 and !warm_ssm_pool) _ = mlx.mlx_clear_cache();
+        if (finish_mod.returnsPool(sch, warm_ssm_pool)) _ = mlx.mlx_clear_cache();
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);

@@ -36,17 +36,15 @@ const loopGuardTick = @import("../loop_stop.zig").loopGuardTick;
 const ssmGroupDeferSsmRollback = @import("../ssm/group.zig").ssmGroupDeferSsmRollback;
 const ssmGroupFlushVerifyRollback = @import("../ssm/group.zig").ssmGroupFlushVerifyRollback;
 
-fn flushGroupVerifyRollback(slot: *Slot) !void {
+fn settleGroupVerifyRollback(slot: *Slot, defer_ssm: bool) !void {
     const xfm = slot.model.transformer orelse return;
     if (xfm.qwen4Trunk()) |qt| {
-        if (qt.ssm_group.hasPendingVerify()) try ssmGroupFlushVerifyRollback(xfm.s, &qt.ssm_group);
-    }
-}
-
-fn deferGroupVerifyRollback(slot: *Slot) !void {
-    const xfm = slot.model.transformer orelse return;
-    if (xfm.qwen4Trunk()) |qt| {
-        if (qt.ssm_group.hasPendingVerify()) try ssmGroupDeferSsmRollback(xfm.s, &qt.ssm_group);
+        if (!qt.ssm_group.hasPendingVerify()) return;
+        if (defer_ssm) {
+            try ssmGroupDeferSsmRollback(xfm.s, &qt.ssm_group);
+        } else {
+            try ssmGroupFlushVerifyRollback(xfm.s, &qt.ssm_group);
+        }
     }
 }
 
@@ -545,22 +543,6 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
 }
 
 
-/// Why this group cannot take the merged `[N, S]` verify forward, or null for a shape that may.
-/// Both Qwen4 and other GDN trunks support merged `[N, S]` verify at width >= 1.
-pub fn mergedVerifyDeclineReason(has_qwen4: bool, width: u32) ?[]const u8 {
-    _ = has_qwen4;
-    if (width == 0) return "empty verify width";
-    return null;
-}
-
-pub const VerifyShape = enum { solo, row_axis, merged };
-
-pub fn verifyShapeFor(rows: usize, has_qwen4: bool, width: u32) VerifyShape {
-    if (rows <= 1) return .solo;
-    if (mergedVerifyDeclineReason(has_qwen4, width) != null) return .row_axis;
-    return .merged;
-}
-
 fn mtpRoundsStaySolo(slot: *const Slot) bool {
     const t = slot.model.transformer orelse return true;
     // A stateless trunk (MiMo) has no grouped verify: its MTP rounds run alone.
@@ -725,7 +707,7 @@ fn runBatchedMtpHeadTickInner(sch: *Scheduler, group: []*Slot) !void {
     for (states[0..vn], 0..) |*st, i| sts[i] = st;
     if (generate_mod.Generator.mtpGroupVerify(vgens[0..vn], sts[0..vn])) |_| {
         generate_mod.Generator.mtpGroupAccept(vgens[0..vn], sts[0..vn]) catch |e| {
-            flushGroupVerifyRollback(vlive[0]) catch {};
+            settleGroupVerifyRollback(vlive[0], false) catch {};
             if (mlx.errorPending()) return e;
             for (vlive[0..vn]) |slot| slot.markError(@errorName(e));
             return;
@@ -747,7 +729,7 @@ fn runBatchedMtpHeadTickInner(sch: *Scheduler, group: []*Slot) !void {
             continue;
         };
     }
-    deferGroupVerifyRollback(vlive[0]) catch |e| {
+    settleGroupVerifyRollback(vlive[0], true) catch |e| {
         if (mlx.errorPending()) return e;
         for (vlive[0..vn]) |slot| slot.markError(@errorName(e));
     };
@@ -995,7 +977,7 @@ fn runBatchedMtpTickInner(sch: *Scheduler, group: []*Slot) !void {
             running += 1;
         }
     }
-    deferGroupVerifyRollback(live[0]) catch |e| {
+    settleGroupVerifyRollback(live[0], true) catch |e| {
         for (live[0..n]) |slot| slot.markError(@errorName(e));
     };
     if (running > 0) Generator.mtpGroupPreDraft(gens[0..running], allocator) catch |e| {
@@ -1214,26 +1196,6 @@ test "retained position: a padded row can never take the full-accept arm" {
     try testing.expect(!generate_mod.Generator.mtpFullAccept(1, 2, 3));
     try testing.expect(!generate_mod.Generator.mtpFullAccept(0, 2, 3));
     try testing.expectEqual(@as(u32, 1), generate_mod.Generator.mtpRetained(0));
-}
-
-test "merged verify: Qwen4 and other GDN trunks accept positive verify widths and decline width 0" {
-    try testing.expect(mergedVerifyDeclineReason(true, 5) == null);
-    try testing.expect(mergedVerifyDeclineReason(true, 2) == null);
-    try testing.expect(mergedVerifyDeclineReason(true, 1) == null);
-    try testing.expect(mergedVerifyDeclineReason(false, 5) == null);
-    try testing.expect(mergedVerifyDeclineReason(true, 0) != null);
-    try testing.expect(mergedVerifyDeclineReason(false, 0) != null);
-}
-
-test "group verify: two or more rows take merged verify on Qwen4 and other GDN trunks, one row runs solo" {
-    try testing.expectEqual(VerifyShape.merged, verifyShapeFor(4, true, 9));
-    try testing.expectEqual(VerifyShape.merged, verifyShapeFor(2, true, 2));
-    try testing.expectEqual(VerifyShape.merged, verifyShapeFor(4, false, 9));
-    try testing.expectEqual(VerifyShape.merged, verifyShapeFor(2, false, 3));
-    try testing.expectEqual(VerifyShape.row_axis, verifyShapeFor(2, true, 0));
-    // One row is a solo round on every trunk.
-    try testing.expectEqual(VerifyShape.solo, verifyShapeFor(1, true, 5));
-    try testing.expectEqual(VerifyShape.solo, verifyShapeFor(1, false, 5));
 }
 
 test "mtpCrowdThresholdFor: Qwen4 with MTP head lifts the crowd cap while preserving non-recurrent, solo, and Qwen3.5 policies" {

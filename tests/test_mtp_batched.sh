@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Concurrent MTP users on one model: every stream's greedy output at a FIXED draft depth
-# must match its solo run (near-ties acquitted on the batched verify), with all lanes
-# riding one batched verify (qwen3_5 dense/MoE and qwen4_exp). Four streams ride ONE
-# batched verify on Qwen4 and where a matmul2d verify tile is live (M4/M5 families), and
-# the plain batched tick elsewhere; either way they match solo.
+# must match its solo run (near-ties acquitted on the batched verify). The 3-stream arm
+# always asserts one batched verify; the 4-stream crowd arm asserts one batched verify on
+# Qwen4 and where a matmul2d verify tile is live (M4/M5), and a plain B=4 tick elsewhere.
 # Usage: MTP_BATCHED_MODEL=<dir with an MTP head> ./tests/test_mtp_batched.sh [port]
 set -u
 source "$(dirname "$0")/lib/server.sh"

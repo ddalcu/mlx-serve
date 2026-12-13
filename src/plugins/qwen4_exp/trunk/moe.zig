@@ -88,11 +88,11 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_arr
     var up: mlx.mlx_array = .{ .ctx = null };
     const xsh = mlx.getShape(x);
     const rows: c_int = if (lastDim(x)) |d| @divExact(@as(c_int, @intCast(mlx.mlx_array_size(x))), @as(c_int, @intCast(d))) else 0;
-    const batched_decode_gu = xsh.len == 3 and rows >= 8 and (xsh[1] == 1 or (xsh[0] >= 2 and xsh[1] <= 8)) and verifyQmmNaxAvailable();
-    if (proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and (self.rowGroupServes(rows) or batched_decode_gu)) {
+    const batched_gu = xsh.len == 3 and rows >= 8 and (xsh[1] == 1 or (xsh[0] >= 2 and xsh[1] <= 8)) and verifyQmmNaxAvailable();
+    if (proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and (self.rowGroupServes(rows) or batched_gu)) {
         const both = try self.qmatmul(x, mw.shared_gu.w, mw.shared_gu.s, mw.shared_gu.b);
         defer _ = mlx.mlx_array_free(both);
-        if (batched_decode_gu and mw.shared_gu.widths[0] == mw.shared_gu.widths[1]) {
+        if (batched_gu and mw.shared_gu.widths[0] == mw.shared_gu.widths[1]) {
             if (try swigluJoined(self.s, both)) |act| {
                 defer _ = mlx.mlx_array_free(act);
                 return self.moeSharedProject(proj, act, mw.shared_down_w, mw.shared_down_s, mw.shared_down_b, widths);

@@ -81,7 +81,6 @@ sdk.blocks.attention.sparse_block.decode.zero_place_arr
 sdk.blocks.dit.w8a8.signs_cache
 sdk.blocks.gdn.decode.k1_cache
 sdk.blocks.gdn.decode.k1f_cache
-sdk.blocks.gdn.decode.k1f_rb_cache
 sdk.blocks.gdn.decode.k1p_cache
 sdk.blocks.gdn.decode.k1s_cache
 sdk.blocks.gdn.decode.k1s_rb_cache

@@ -3,7 +3,7 @@ const testing = std.testing;
 
 pub const MAX_WIDTH: u32 = 16;
 pub const MAX_GROUP_ROWS: u32 = @import("../../../sdk/bases/run.zig").MAX_BATCH_ROWS;
-const N_BUCKETS = 9;
+const N_BUCKETS = 9; // log2 KV-length buckets (0..8), not row count
 pub const MIN_SAMPLES: u32 = 3;
 pub const BETA: f32 = 0.10;
 pub const RESEED_GAP: u32 = 64;

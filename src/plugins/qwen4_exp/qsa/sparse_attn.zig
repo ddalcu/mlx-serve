@@ -1614,8 +1614,8 @@ test "qsa sparse attn dense: one fused dispatch replaces the mask arm's op chain
 
 test "qsa sparse attn: the quantized kernel source is pinned" {
     // A change to these bytes owes an old-vs-new bit-identity run of the split outputs (pacc, pml).
-    try std.testing.expectEqual(@as(usize, 9000), QSA_ATTN_Q_SOURCE.len);
-    try std.testing.expectEqual(@as(u32, 3201840736), std.hash.Crc32.hash(QSA_ATTN_Q_SOURCE));
+    try std.testing.expectEqual(@as(usize, 8886), QSA_ATTN_Q_SOURCE.len);
+    try std.testing.expectEqual(@as(u32, 2181800867), std.hash.Crc32.hash(QSA_ATTN_Q_SOURCE));
     try std.testing.expectEqual(@as(u32, 4256800642), std.hash.Crc32.hash(QSA_ATTN_MERGE_SOURCE));
 }
 

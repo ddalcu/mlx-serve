@@ -102,22 +102,17 @@ pub const VerifyRollback = struct {
                         .initialized = entry.initialized,
                     };
                     const pick = struct {
-                        fn run(dst: *mlx.mlx_array, group_arr: mlx.mlx_array, entry_arr: mlx.mlx_array, init_new: bool) bool {
-                            if (group_arr.ctx != null) {
-                                if (init_new) dst.* = mlx.mlx_array_new();
-                                _ = mlx.mlx_array_set(dst, group_arr);
-                                return true;
-                            }
-                            if (entry_arr.ctx != null) {
-                                if (init_new) dst.* = mlx.mlx_array_new();
-                                _ = mlx.mlx_array_set(dst, entry_arr);
-                            }
-                            return false;
+                        fn run(dst: *mlx.mlx_array, group_arr: mlx.mlx_array, entry_arr: mlx.mlx_array) bool {
+                            const src = if (group_arr.ctx != null) group_arr else entry_arr;
+                            if (src.ctx == null) return false;
+                            if (dst.ctx == null) dst.* = mlx.mlx_array_new();
+                            _ = mlx.mlx_array_set(dst, src);
+                            return group_arr.ctx != null;
                         }
                     }.run;
                     var gf: GroupFields = .{};
                     var ssm_seq_idx: i32 = -1;
-                    gf.conv = pick(&snap.conv_state, m.conv_state, entry.conv_state, false);
+                    gf.conv = pick(&snap.conv_state, m.conv_state, entry.conv_state);
                     const max_partial: i32 = if (g.verify_len > 1) @intCast(g.verify_len - 1) else 0;
                     const acc = if (g.hasDeferredSsmRollback() and entry.group_row < g.n) g.pending_rollback[entry.group_row] else -1;
                     if (acc >= 0 and acc < max_partial and m.spec_state_seq.ctx != null) {
@@ -125,9 +120,9 @@ pub const VerifyRollback = struct {
                         gf.ssm = true;
                         ssm_seq_idx = acc;
                     } else {
-                        gf.ssm = pick(&snap.ssm_state, m.ssm_state, entry.ssm_state, false);
+                        gf.ssm = pick(&snap.ssm_state, m.ssm_state, entry.ssm_state);
                     }
-                    gf.aux = pick(&snap.aux_state, m.aux_state, entry.aux_state, true);
+                    gf.aux = pick(&snap.aux_state, m.aux_state, entry.aux_state);
                     if (entry.qsa_pooled.ctx != null) {
                         snap.qsa_pooled = mlx.mlx_array_new();
                         _ = mlx.mlx_array_set(&snap.qsa_pooled, entry.qsa_pooled);
@@ -211,30 +206,22 @@ pub const VerifyRollback = struct {
                 ssmFreeSpecCapture(entry);
                 ssmFreeQsaState(entry);
                 var ok = true;
-                entry.conv_state = takeOrMaterializeRow(s, &snap.conv_state, gf.conv, self.group_row, -1) catch blk: {
-                    ok = false;
-                    break :blk .{ .ctx = null };
-                };
-                entry.ssm_state = takeOrMaterializeRow(s, &snap.ssm_state, gf.ssm, self.group_row, saved.ssm_seq_idx) catch blk: {
-                    ok = false;
-                    break :blk .{ .ctx = null };
-                };
-                entry.aux_state = takeOrMaterializeRow(s, &snap.aux_state, gf.aux, self.group_row, -1) catch blk: {
-                    ok = false;
-                    break :blk .{ .ctx = null };
-                };
-                entry.qsa_pooled = snap.qsa_pooled;
-                snap.qsa_pooled = .{ .ctx = null };
-                for ([_]struct { flag: bool, arr: mlx.mlx_array }{
-                    .{ .flag = gf.conv, .arr = entry.conv_state },
-                    .{ .flag = gf.ssm, .arr = entry.ssm_state },
-                    .{ .flag = gf.aux, .arr = entry.aux_state },
+                for ([_]struct { dst: *mlx.mlx_array, src: *mlx.mlx_array, flag: bool, seq_idx: i32 }{
+                    .{ .dst = &entry.conv_state, .src = &snap.conv_state, .flag = gf.conv, .seq_idx = -1 },
+                    .{ .dst = &entry.ssm_state, .src = &snap.ssm_state, .flag = gf.ssm, .seq_idx = saved.ssm_seq_idx },
+                    .{ .dst = &entry.aux_state, .src = &snap.aux_state, .flag = gf.aux, .seq_idx = -1 },
                 }) |item| {
-                    if (item.flag and item.arr.ctx != null) {
-                        _ = mlx.mlx_vector_array_append_value(eval_vec, item.arr);
+                    item.dst.* = takeOrMaterializeRow(s, item.src, item.flag, self.group_row, item.seq_idx) catch blk: {
+                        ok = false;
+                        break :blk .{ .ctx = null };
+                    };
+                    if (item.flag and item.dst.ctx != null) {
+                        _ = mlx.mlx_vector_array_append_value(eval_vec, item.dst.*);
                         n_mat += 1;
                     }
                 }
+                entry.qsa_pooled = snap.qsa_pooled;
+                snap.qsa_pooled = .{ .ctx = null };
                 // Fail closed if any group row failed to materialize: clearing `initialized`
                 // ensures neither batched nor solo decode silently continues from empty state.
                 entry.initialized = ok and snap.initialized;

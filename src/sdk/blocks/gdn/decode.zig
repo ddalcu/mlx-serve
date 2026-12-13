@@ -14,7 +14,8 @@ const log = @import("../../util/log.zig");
 const rht = @import("../../quant/hadamard/rht.zig");
 
 pub const HEADER = kernelSource("kernels/gdn/log1p.metal");
-pub const ROLLBACK_HEADER = "#define MSV_GDN_ROLLBACK 1\n" ++ HEADER;
+const ROLLBACK_HEADER = "#define MSV_GDN_ROLLBACK 1\n" ++ HEADER;
+const FOLD_BASE_INPUTS = [_][*:0]const u8{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" };
 const ROWMAP_HEADER = "#define MSV_GDN_ROWMAP 1\n" ++ HEADER;
 const ROLLBACK_ROWMAP_HEADER = "#define MSV_GDN_ROLLBACK 1\n#define MSV_GDN_ROWMAP 1\n" ++ HEADER;
 const JOINED_HEADER = "#define MSV_GDN_JOINED 1\n" ++ HEADER;
@@ -417,11 +418,8 @@ pub fn recurFold(g: Geometry, in: Inputs, joined: ?JoinedDecode, swish: bool, s:
         };
         const headers = [_][*:0]const u8{ HEADER, ROWMAP_HEADER, ROLLBACK_HEADER, ROLLBACK_ROWMAP_HEADER };
         var in_names: [16][*:0]const u8 = undefined;
-        var ni: usize = 0;
-        for ([_][*:0]const u8{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" }) |nm| {
-            in_names[ni] = nm;
-            ni += 1;
-        }
+        @memcpy(in_names[0..FOLD_BASE_INPUTS.len], &FOLD_BASE_INPUTS);
+        var ni: usize = FOLD_BASE_INPUTS.len;
         if (has_rb) {
             in_names[ni] = "prev_state_seq";
             ni += 1;
@@ -436,18 +434,11 @@ pub fn recurFold(g: Geometry, in: Inputs, joined: ?JoinedDecode, swish: bool, s:
         kernel_compiles +%= 1;
     }
 
-    var prev_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (prev_c.ctx != null) {
-        _ = mlx.mlx_array_free(prev_c);
+    var keep: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (keep) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a);
     };
-    var idx_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (idx_c.ctx != null) {
-        _ = mlx.mlx_array_free(idx_c);
-    };
-    var rm_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (rm_c.ctx != null) {
-        _ = mlx.mlx_array_free(rm_c);
-    };
+    var kn: usize = 0;
     var ins_arr: [16]mlx.mlx_array = undefined;
     var n_in: usize = 0;
     for ([_]mlx.mlx_array{ srcs[0], srcs[1], srcs[2], in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, srcs[3], in.norm_w, in.eps }) |a| {
@@ -455,19 +446,19 @@ pub fn recurFold(g: Geometry, in: Inputs, joined: ?JoinedDecode, swish: bool, s:
         n_in += 1;
     }
     if (in.rollback) |rb| {
-        prev_c = mlx.mlx_array_new();
-        idx_c = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_contiguous(&prev_c, rb.prev_state_seq, false, s));
-        try mlx.check(mlx.mlx_contiguous(&idx_c, rb.idx, false, s));
-        ins_arr[n_in] = prev_c;
-        n_in += 1;
-        ins_arr[n_in] = idx_c;
-        n_in += 1;
+        for ([_]mlx.mlx_array{ rb.prev_state_seq, rb.idx }) |src| {
+            keep[kn] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_contiguous(&keep[kn], src, false, s));
+            ins_arr[n_in] = keep[kn];
+            kn += 1;
+            n_in += 1;
+        }
     }
     if (in.row_map) |rm| {
-        rm_c = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_contiguous(&rm_c, rm.map, false, s));
-        ins_arr[n_in] = rm_c;
+        keep[kn] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_contiguous(&keep[kn], rm.map, false, s));
+        ins_arr[n_in] = keep[kn];
+        kn += 1;
         n_in += 1;
     }
     const v1 = mlx.mlx_vector_array_new_data(&ins_arr, n_in);
@@ -1016,11 +1007,8 @@ pub fn recurSeqFoldJoined(g: Geometry, t_len: c_int, in: Inputs, joined: ?Joined
             JOINED_ROLLBACK_ROWMAP_HEADER,
         };
         var in_names: [16][*:0]const u8 = undefined;
-        var ni: usize = 0;
-        for ([_][*:0]const u8{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" }) |nm| {
-            in_names[ni] = nm;
-            ni += 1;
-        }
+        @memcpy(in_names[0..FOLD_BASE_INPUTS.len], &FOLD_BASE_INPUTS);
+        var ni: usize = FOLD_BASE_INPUTS.len;
         if (has_rb) {
             in_names[ni] = "prev_state_seq";
             ni += 1;
@@ -1035,90 +1023,42 @@ pub fn recurSeqFoldJoined(g: Geometry, t_len: c_int, in: Inputs, joined: ?Joined
         kernel_compiles +%= 1;
     }
 
-    var all_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (all_c.ctx != null) {
-        _ = mlx.mlx_array_free(all_c);
+    var keep: [10]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (keep) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a);
     };
-    var qkv_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (qkv_c.ctx != null) {
-        _ = mlx.mlx_array_free(qkv_c);
-    };
-    var a_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (a_c.ctx != null) {
-        _ = mlx.mlx_array_free(a_c);
-    };
-    var b_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (b_c.ctx != null) {
-        _ = mlx.mlx_array_free(b_c);
-    };
-    var z_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (z_c.ctx != null) {
-        _ = mlx.mlx_array_free(z_c);
-    };
-    var cs_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (cs_c.ctx != null) {
-        _ = mlx.mlx_array_free(cs_c);
-    };
-    var ss_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (ss_c.ctx != null) {
-        _ = mlx.mlx_array_free(ss_c);
-    };
-    var prev_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (prev_c.ctx != null) {
-        _ = mlx.mlx_array_free(prev_c);
-    };
-    var idx_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (idx_c.ctx != null) {
-        _ = mlx.mlx_array_free(idx_c);
-    };
-    var rm_c: mlx.mlx_array = .{ .ctx = null };
-    defer if (rm_c.ctx != null) {
-        _ = mlx.mlx_array_free(rm_c);
-    };
+    var kn: usize = 0;
+    const contig = struct {
+        fn push(buf: *[10]mlx.mlx_array, count: *usize, src: mlx.mlx_array, st_s: mlx.mlx_stream) !mlx.mlx_array {
+            buf[count.*] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_contiguous(&buf[count.*], src, false, st_s));
+            const out = buf[count.*];
+            count.* += 1;
+            return out;
+        }
+    }.push;
     var s_qkv: mlx.mlx_array = undefined;
     var s_a: mlx.mlx_array = undefined;
     var s_b: mlx.mlx_array = undefined;
     var s_z: mlx.mlx_array = undefined;
     if (joined) |j| {
-        if (batch > 1) {
-            all_c = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_contiguous(&all_c, j.all, false, s));
-            s_qkv = all_c;
-        } else {
-            s_qkv = j.all;
-        }
+        s_qkv = if (batch > 1) try contig(&keep, &kn, j.all, s) else j.all;
         s_a = s_qkv;
         s_b = s_qkv;
         s_z = s_qkv;
     } else if (batch > 1) {
-        qkv_c = mlx.mlx_array_new();
-        a_c = mlx.mlx_array_new();
-        b_c = mlx.mlx_array_new();
-        z_c = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_contiguous(&qkv_c, in.qkv, false, s));
-        try mlx.check(mlx.mlx_contiguous(&a_c, in.a, false, s));
-        try mlx.check(mlx.mlx_contiguous(&b_c, in.b, false, s));
-        try mlx.check(mlx.mlx_contiguous(&z_c, in.z, false, s));
-        s_qkv = qkv_c;
-        s_a = a_c;
-        s_b = b_c;
-        s_z = z_c;
+        s_qkv = try contig(&keep, &kn, in.qkv, s);
+        s_a = try contig(&keep, &kn, in.a, s);
+        s_b = try contig(&keep, &kn, in.b, s);
+        s_z = try contig(&keep, &kn, in.z, s);
     } else {
         s_qkv = in.qkv;
         s_a = in.a;
         s_b = in.b;
         s_z = in.z;
     }
-    var s_cs = in.conv_state;
-    var s_ss = in.ssm_state;
-    if (state_cap > 1) {
-        cs_c = mlx.mlx_array_new();
-        ss_c = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_contiguous(&cs_c, in.conv_state, false, s));
-        try mlx.check(mlx.mlx_contiguous(&ss_c, in.ssm_state, false, s));
-        s_cs = cs_c;
-        s_ss = ss_c;
-    }
+    const s_cs = if (state_cap > 1) try contig(&keep, &kn, in.conv_state, s) else in.conv_state;
+    const s_ss = if (state_cap > 1) try contig(&keep, &kn, in.ssm_state, s) else in.ssm_state;
     var in1: [16]mlx.mlx_array = undefined;
     var n_in: usize = 0;
     for ([_]mlx.mlx_array{ s_qkv, s_a, s_b, s_cs, s_ss, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, s_z, in.norm_w, in.eps }) |a| {
@@ -1126,19 +1066,13 @@ pub fn recurSeqFoldJoined(g: Geometry, t_len: c_int, in: Inputs, joined: ?Joined
         n_in += 1;
     }
     if (in.rollback) |rb| {
-        prev_c = mlx.mlx_array_new();
-        idx_c = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_contiguous(&prev_c, rb.prev_state_seq, false, s));
-        try mlx.check(mlx.mlx_contiguous(&idx_c, rb.idx, false, s));
-        in1[n_in] = prev_c;
+        in1[n_in] = try contig(&keep, &kn, rb.prev_state_seq, s);
         n_in += 1;
-        in1[n_in] = idx_c;
+        in1[n_in] = try contig(&keep, &kn, rb.idx, s);
         n_in += 1;
     }
     if (in.row_map) |rm| {
-        rm_c = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_contiguous(&rm_c, rm.map, false, s));
-        in1[n_in] = rm_c;
+        in1[n_in] = try contig(&keep, &kn, rm.map, s);
         n_in += 1;
     }
     const v1 = mlx.mlx_vector_array_new_data(&in1, n_in);
