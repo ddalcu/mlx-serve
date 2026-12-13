@@ -34,7 +34,6 @@ const dsv4DraftStages = @import("request_options.zig").dsv4DraftStages;
 const mtpCapable = @import("request_options.zig").mtpCapable;
 const admitMtpForCtx = @import("request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
-const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
 const armThinkBound = @import("../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../chat/reasoning/request.zig").armToolForce;
 const resolveReasoningProtocol = @import("../chat/reasoning/request.zig").resolveReasoningProtocol;
@@ -60,8 +59,7 @@ const reasoningEffortFromWord = @import("../chat/reasoning/request.zig").reasoni
 const parseAnthropicOutputConfig = @import("../chat/reasoning/request.zig").parseAnthropicOutputConfig;
 const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking;
 const schemaMasksThinking = @import("../chat/reasoning/request.zig").schemaMasksThinking;
-const modelSplitDialect = @import("../chat/reasoning/request.zig").modelSplitDialect;
-const resolveAtomicThink = @import("../chat/reasoning/request.zig").resolveAtomicThink;
+const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
 const splitAtomicResponse = @import("../chat/reasoning/request.zig").splitAtomicResponse;
 const AtomicSplitResult = @import("../chat/reasoning/request.zig").AtomicSplitResult;
 const continuationRejectReason = @import("request_text.zig").continuationRejectReason;
@@ -965,16 +963,14 @@ fn handleAnthropicNonStreaming(
     // as stop_reason "stop_sequence" + the echoed `stop_sequence` field).
     var final_text: []const u8 = result.text;
     var matched_stop_seq: ?[]const u8 = null;
-    const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
-    const dialect = modelSplitDialect(lm);
-    const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
-    const atomic = if (constrained_proto) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
-    const loop_trimmed = if (result.finish_details) |d| std.mem.eql(u8, d, "repetition_loop") else false;
-    var owned_atomic_content: ?[]u8 = null;
-    defer if (owned_atomic_content) |c| allocator.free(c);
+    const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
+    const opens_think = rp.opens_think;
+    const dialect = rp.dialect;
+    const split_thinking = rp.split_thinking;
+    const atomic = rp.atomic;
     const atomic_res: ?AtomicSplitResult = if (atomic.active())
-        splitAtomicResponse(allocator, lm, tok, result.text, result.token_ids, stop_sequences, enable_thinking, opens_think, true, loop_trimmed, atomic, &owned_atomic_content)
+        splitAtomicResponse(allocator, lm, tok, result.text, result.emittedIds(), stop_sequences, enable_thinking, opens_think, true, atomic)
     else
         null;
     var normalized_text: ?[]u8 = null;

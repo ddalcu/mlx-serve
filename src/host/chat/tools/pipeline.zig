@@ -144,6 +144,25 @@ pub fn parseToolCallsForRequestContent(
     return parseToolCallsForRequestOpts(allocator, text, tools_json, allow_parallel, false);
 }
 
+/// Parse tool calls after splitting reasoning once by dialect: `.bare_think` and `.gemma` pass
+/// only the separated answer without re-scanning for reasoning tags; channel-header dialects
+/// keep their segment headers.
+pub fn parseToolCallsForDialect(
+    allocator: std.mem.Allocator,
+    raw_text: []const u8,
+    split_content: []const u8,
+    dialect: chat_mod.SplitDialect,
+    opens_think: bool,
+    tools_json: ?[]const u8,
+    allow_parallel: bool,
+) !?[]chat_mod.ParsedToolCall {
+    return switch (dialect) {
+        .bare_think, .gemma => parseToolCallsForRequestContent(allocator, split_content, tools_json, allow_parallel),
+        .harmony, .muse, .inkling => parseToolCallsForRequestContent(allocator, raw_text, tools_json, allow_parallel),
+        .any => parseToolCallsForRequest(allocator, toolParseText(raw_text, opens_think), tools_json, allow_parallel),
+    };
+}
+
 fn parseToolCallsForRequestOpts(
     allocator: std.mem.Allocator,
     text: []const u8,
@@ -163,7 +182,13 @@ fn parseToolCallsForRequestOpts(
         if (tools_json) |tj| parsed_calls = try chat_mod.filterInferredBySchema(allocator, c, tj);
     }
     var calls = parsed_calls orelse
-        (if (tools_json) |tj| try chat_mod.inferBareJsonToolCalls(allocator, text, tj) else null) orelse
+        (if (tools_json) |tj|
+            (if (strip_think)
+                try chat_mod.inferBareJsonToolCalls(allocator, text, tj)
+            else
+                try chat_mod.inferBareJsonToolCallsFromContent(allocator, text, tj))
+        else
+            null) orelse
         return null;
     if (!allow_parallel and calls.len > 1) {
         log.info("  parallel_tool_calls=false: clamping {d} parsed calls to the first\n", .{calls.len});
@@ -614,4 +639,33 @@ test "parseToolCallsForRequest: bare <invoke> string params keep their bytes (pa
     try std.testing.expectEqualStrings("{\n  \"name\": \"x\"\n}", obj.get("content").?.string);
     try std.testing.expectEqualStrings("\"version\"", obj.get("old").?.string);
     try std.testing.expectEqual(true, obj.get("replace_all").?.bool);
+}
+
+test "parseToolCallsForRequestContent: prose JSON after quoted </think> is not promoted, foreign <channel|> preserves call" {
+    const allocator = std.testing.allocator;
+    const read_tools =
+        \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]
+    ;
+    // Prose example quoting `</think>` before a JSON snippet must not trigger bare-JSON inference.
+    const prose = "Example after </think> {\"path\":\"demo\"}";
+    try std.testing.expect(try parseToolCallsForRequestContent(allocator, prose, read_tools, true) == null);
+
+    // Non-atomic bare-think thinking-off answer mentioning foreign `<channel|>` keeps its tool call.
+    const write_tools =
+        \\[{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{}}}}]
+    ;
+    const raw = "<tool_call>{\"name\":\"write\",\"arguments\":{}}</tool_call> mention <channel|>";
+    const split = chat_mod.splitThinkBlockKeepingMarkupFor(raw, false, false, .bare_think);
+    const calls = (try parseToolCallsForDialect(allocator, raw, split.content, .bare_think, false, write_tools, true)) orelse
+        return error.TestExpectedEqual;
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    try std.testing.expectEqualStrings("write", calls[0].name);
+    try std.testing.expectEqualStrings("{}", calls[0].arguments);
 }

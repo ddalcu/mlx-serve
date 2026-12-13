@@ -32,18 +32,15 @@ const mtpCapable = @import("request_options.zig").mtpCapable;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const decodeTokenAppend = @import("tokenize.zig").decodeTokenAppend;
 const countTextTokens = @import("tokenize.zig").countTextTokens;
-const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
 const promptOpensMuseHeader = @import("../chat/reasoning/request.zig").promptOpensMuseHeader;
 const reasoningDialect = @import("../chat/reasoning/request.zig").reasoningDialect;
-const modelSplitDialect = @import("../chat/reasoning/request.zig").modelSplitDialect;
-const resolveAtomicThink = @import("../chat/reasoning/request.zig").resolveAtomicThink;
+const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
 const streamToolCallDelta = @import("../chat/tools/pipeline.zig").streamToolCallDelta;
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const appendRawToolDump = @import("../chat/tools/pipeline.zig").appendRawToolDump;
-const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
 const parseToolCallsForRequestContent = @import("../chat/tools/pipeline.zig").parseToolCallsForRequestContent;
-const toolParseText = @import("../chat/tools/pipeline.zig").toolParseText;
+const parseToolCallsForDialect = @import("../chat/tools/pipeline.zig").parseToolCallsForDialect;
 const slotFailure = @import("../http/errors.zig").slotFailure;
 const StopStream = @import("../chat/stops.zig").StopStream;
 const emitConstrainedChat = @import("chat_completions.zig").emitConstrainedChat;
@@ -219,8 +216,13 @@ pub fn handleStreamingGeneration(
     // thinking off its reasoning is tag-free prose the gate flushed as the
     // visible answer. Families that gate the opener on
     // enable_thinking render the closed signature and stay false here.
-    const prompt_opened_think = promptOpensThink(allocator, lm, tok, prompt_ids);
+    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
+    const prompt_opened_think = rp.opens_think;
     const opens_think = prompt_opened_think;
+    const dialect = rp.dialect;
+    const split_thinking = rp.split_thinking;
+    const atomic = rp.atomic;
 
     // Pick the speculative-decoding mode (regular / PLD / drafter). The
     // per-token state machine below is driven by `StreamingTokenStream`,
@@ -313,12 +315,8 @@ pub fn handleStreamingGeneration(
     defer raw_buf.deinit(allocator);
     var tok_buf = std.ArrayList(u8).empty;
     defer tok_buf.deinit(allocator);
-    const dialect = modelSplitDialect(lm);
-    const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
     stop_stream.thinking = split_thinking;
     stop_stream.dialect = dialect;
-    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
-    const atomic = if (constrained_proto) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
     var atomic_stream = chat_mod.AtomicStream.init(atomic, enable_thinking, prompt_opened_think, has_tools, reasoning_budget, false);
     defer atomic_stream.deinit(allocator);
     var think_scan: chat_mod.ThinkScan = .{ .dialect = dialect };
@@ -633,8 +631,9 @@ pub fn handleStreamingGeneration(
                         for (token_lens.items) |tlen| {
                             const tt = token_slab.items[off .. off + tlen];
                             off += tlen;
-                            // Skip bare channel/think tags that leak without a full block
-                            if ((enable_thinking or opens_think or dialect != .bare_think) and chat_mod.isChannelMarkerTokenFor(tt, dialect)) {
+                            // Skip bare channel/think tags that leak without a full block;
+                            // once a bare_think thought closes, subsequent tags are payload.
+                            if ((enable_thinking or opens_think or dialect != .bare_think) and !(dialect == .bare_think and think_closed) and chat_mod.isChannelMarkerTokenFor(tt, dialect)) {
                                 continue;
                             }
                             const vis = chat_mod.streamContentLead(tt, content_started);
@@ -844,6 +843,7 @@ pub fn handleStreamingGeneration(
                 }
                 think_buf.clearRetainingCapacity();
                 in_think_block = false;
+                think_closed = true;
                 think_close_tag = if (m.is_channel) "<channel|>" else "</think>";
             } else if (skipped_think_open) {
                 // Flush reasoning tokens that can't be part of a close tag.
@@ -883,14 +883,14 @@ pub fn handleStreamingGeneration(
             // Checked before the marker skip, which would swallow a bare `<think>`.
             const first_plain = !seen_plain_token;
             seen_plain_token = true;
-            if (!content_started and (first_plain or split_thinking)) if (chat_mod.modelThinkOpenerFor(channel_armed, token_text, dialect)) |opener| {
+            if (!content_started and !(dialect == .bare_think and think_closed) and (first_plain or split_thinking)) if (chat_mod.modelThinkOpenerFor(channel_armed, token_text, dialect)) |opener| {
                 channel_armed = false;
                 in_think_block = true;
                 saw_think_open = true;
                 try think_buf.appendSlice(allocator, opener);
                 continue;
             };
-            if (split_thinking and chat_mod.isChannelMarkerTokenFor(token_text, dialect)) {
+            if (split_thinking and !(dialect == .bare_think and think_closed) and chat_mod.isChannelMarkerTokenFor(token_text, dialect)) {
                 channel_armed = !content_started and (dialect == .any or dialect == .gemma) and std.mem.eql(u8, token_text, "<|channel>");
                 continue;
             }
@@ -980,8 +980,12 @@ pub fn handleStreamingGeneration(
         const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details))
             (if (atomic.active())
                 (if (!atomic_stream.inThink()) try parseToolCallsForRequestContent(allocator, text_buf.items, tools_json, allow_parallel_tools) else null)
-            else
-                try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools))
+            else if (dialect == .bare_think and think_closed)
+                try parseToolCallsForRequestContent(allocator, gen_text, tools_json, allow_parallel_tools)
+            else blk: {
+                const raw_split = chat_mod.splitThinkBlockKeepingMarkupFor(gen_text, split_thinking, opens_think and !think_closed, dialect);
+                break :blk try parseToolCallsForDialect(allocator, gen_text, raw_split.content, dialect, opens_think and !think_closed, tools_json, allow_parallel_tools);
+            })
         else
             null;
         if (found_calls) |tool_calls| {
@@ -1023,10 +1027,11 @@ pub fn handleStreamingGeneration(
                 try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .tool_calls_json = first_delta }, null, null, null, .{ .logprobs_json = try lps.take() });
             }
             finish_reason = toolCallFinishReason(finish_reason);
-        } else if (atomic.active()) {
-            if (!atomic_stream.inThink() and token_slab.items.len > 0) {
+        } else if (atomic.active() or (dialect == .bare_think and think_closed)) {
+            const can_emit = if (atomic.active()) !atomic_stream.inThink() else true;
+            if (can_emit and token_slab.items.len > 0) {
                 const vis = if (has_tools) chat_mod.trimLeakedToolMarkup(token_slab.items) else token_slab.items;
-                const lead = if (atomic_stream.closed()) chat_mod.streamContentLead(vis, content_started) else vis;
+                const lead = if ((if (atomic.active()) atomic_stream.closed() else true)) chat_mod.streamContentLead(vis, content_started) else vis;
                 if (lead.len > 0) {
                     lps.skipToContent(token_slab.items, lead);
                     try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = lead }, null, null, null, .{ .logprobs_json = try lps.take() });

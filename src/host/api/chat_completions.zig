@@ -37,9 +37,7 @@ const mtpCapable = @import("request_options.zig").mtpCapable;
 const admitMtpForCtx = @import("request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const messageReasoningFromObj = @import("../chat/reasoning/request.zig").messageReasoningFromObj;
-const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
-const modelSplitDialect = @import("../chat/reasoning/request.zig").modelSplitDialect;
-const resolveAtomicThink = @import("../chat/reasoning/request.zig").resolveAtomicThink;
+const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
 const splitAtomicResponse = @import("../chat/reasoning/request.zig").splitAtomicResponse;
 const AtomicSplitResult = @import("../chat/reasoning/request.zig").AtomicSplitResult;
 const armThinkBound = @import("../chat/reasoning/request.zig").armThinkBound;
@@ -56,9 +54,8 @@ const requestEosSlice = @import("sampling.zig").requestEosSlice;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const finishDetailsField = @import("../chat/tools/pipeline.zig").finishDetailsField;
-const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
 const parseToolCallsForRequestContent = @import("../chat/tools/pipeline.zig").parseToolCallsForRequestContent;
-const toolParseText = @import("../chat/tools/pipeline.zig").toolParseText;
+const parseToolCallsForDialect = @import("../chat/tools/pipeline.zig").parseToolCallsForDialect;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const logStreamError = @import("../http/errors.zig").logStreamError;
 const sendGenerationError = @import("../http/errors.zig").sendGenerationError;
@@ -1154,16 +1151,14 @@ fn handleNonStreamingGeneration(
     // never paid-for-and-dropped — thinking-off is enforced on the PROMPT side
     // (chat.noThinkTailSuffix commits the channel), so any reasoning that
     // still shows up here is real work the client gets to see.
-    const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
-    const dialect = modelSplitDialect(lm);
-    const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
-    const atomic = if (constrained_proto or speech != null) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
-    const loop_trimmed = if (result.finish_details) |d| std.mem.eql(u8, d, "repetition_loop") else false;
-    var owned_atomic_content: ?[]u8 = null;
-    defer if (owned_atomic_content) |c| allocator.free(c);
+    const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto or speech != null);
+    const opens_think = rp.opens_think;
+    const dialect = rp.dialect;
+    const split_thinking = rp.split_thinking;
+    const atomic = rp.atomic;
     const atomic_res: ?AtomicSplitResult = if (atomic.active())
-        splitAtomicResponse(allocator, lm, tok, result.text, result.token_ids, stop_sequences, enable_thinking, opens_think, !has_tools, loop_trimmed, atomic, &owned_atomic_content)
+        splitAtomicResponse(allocator, lm, tok, result.text, result.emittedIds(), stop_sequences, enable_thinking, opens_think, !has_tools, atomic)
     else
         null;
 
@@ -1219,13 +1214,15 @@ fn handleNonStreamingGeneration(
 
     const elapsed_ms = timer.read() / std.time.ns_per_ms;
 
-    // Check for tool calls in the output
+    // Check for tool calls in the separated answer (reasoning already split once above).
     if (has_tools and shouldParseToolCalls(result.finish_details)) {
         log.debug("  checking {d} bytes of generated text for tool calls\n", .{final_text.len});
         const found_calls = if (atomic_res) |ar|
             try parseToolCallsForRequestContent(allocator, ar.content_for_tools, tools_json, allow_parallel_tools)
-        else
-            try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), tools_json, allow_parallel_tools);
+        else blk: {
+            const raw_split = chat_mod.splitThinkBlockKeepingMarkupFor(final_text, split_thinking, opens_think, dialect);
+            break :blk try parseToolCallsForDialect(allocator, final_text, raw_split.content, dialect, opens_think, tools_json, allow_parallel_tools);
+        };
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {

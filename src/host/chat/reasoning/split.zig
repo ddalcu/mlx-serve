@@ -122,7 +122,10 @@ pub fn splitThinkBlockKeepingMarkupFor(text: []const u8, thinking: bool, opened_
             const content = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
             return .{
                 .reasoning_content = if (reasoning.len > 0) reasoning else null,
-                .content = trimTrailingThinkClosersFor(stripTrailingThinkOpenFor(content, dialect), dialect),
+                .content = if (dialect == .bare_think)
+                    (if (std.mem.endsWith(u8, content, CTRL_TURN_END)) content[0 .. content.len - CTRL_TURN_END.len] else content)
+                else
+                    trimTrailingThinkClosersFor(stripTrailingThinkOpenFor(content, dialect), dialect),
             };
         }
     }
@@ -143,14 +146,14 @@ pub fn splitThinkBlockKeepingMarkupFor(text: []const u8, thinking: bool, opened_
         // (Gemma 12B tail behavior): the text before the opener is the
         // answer; the dangling thought is reasoning. The raw opener tag must
         // never leak into visible content.
-        if (lastUnclosedThinkOpenFor(text, dialect)) |o| {
+        if (dialect != .bare_think) if (lastUnclosedThinkOpenFor(text, dialect)) |o| {
             const content = std.mem.trimEnd(u8, std.mem.trimStart(u8, text[0..o.pos], "\n "), "\n ");
             const reasoning = std.mem.trim(u8, text[o.after..], "\n ");
             return .{
                 .reasoning_content = if (reasoning.len > 0) reasoning else null,
                 .content = content,
             };
-        }
+        };
         // No thought block, but the model may have emitted (or been truncated
         // right after) a dangling Gemma 4 *content* channel opener `<|channel>`
         // / `<|channel>\n`. Strip it so a cut-off reply never leaks the raw
@@ -234,7 +237,7 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
 }
 
 pub fn normalizeEmbeddedThinkBlocksFor(allocator: std.mem.Allocator, text: []const u8, dialect: SplitDialect) !?[]u8 {
-    if (dialect != .any and dialect != .bare_think and dialect != .gemma) return null;
+    if (dialect != .any and dialect != .gemma) return null;
     var reasoning_parts = std.ArrayList([]const u8).empty;
     defer reasoning_parts.deinit(allocator);
     var content_parts = std.ArrayList([]const u8).empty;
@@ -816,8 +819,14 @@ test "splitThinkBlockFor: dialect scoping blocks foreign splitters and thinking=
     try testing.expectEqualStrings("Here.", g_tail.content);
     try testing.expectEqualStrings("wait", g_tail.reasoning_content.?);
 
-    // normalizeEmbeddedThinkBlocksFor ignores foreign Gemma channels on bare_think.
+    // normalizeEmbeddedThinkBlocksFor skips bare_think (only Gemma re-opens channels mid-answer),
+    // and splitThinkBlockKeepingMarkupFor keeps post-close bare_think content verbatim.
     const norm = try normalizeEmbeddedThinkBlocksFor(testing.allocator, gemma_prose, .bare_think);
     defer if (norm) |n| testing.allocator.free(n);
     try testing.expect(norm == null);
+    const bare_reopen = "plan</think>Use <think> and </think>";
+    try testing.expect(try normalizeEmbeddedThinkBlocksFor(testing.allocator, bare_reopen, .bare_think) == null);
+    const bare_split = splitThinkBlockKeepingMarkupFor(bare_reopen, true, true, .bare_think);
+    try testing.expectEqualStrings("plan", bare_split.reasoning_content.?);
+    try testing.expectEqualStrings("Use <think> and </think>", bare_split.content);
 }

@@ -34,7 +34,6 @@ const mtpCapable = @import("../request_options.zig").mtpCapable;
 const admitMtpForCtx = @import("../request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../../http/server.zig").getTimeoutNs;
 const decodeTokenAppend = @import("../tokenize.zig").decodeTokenAppend;
-const promptOpensThink = @import("../../chat/reasoning/request.zig").promptOpensThink;
 const armThinkBound = @import("../../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../../chat/reasoning/request.zig").armToolForce;
 const resolveReasoningProtocol = @import("../../chat/reasoning/request.zig").resolveReasoningProtocol;
@@ -44,9 +43,8 @@ const resolveRequestMaxTokens = @import("../sampling.zig").resolveRequestMaxToke
 const parseRequestSeed = @import("../sampling.zig").parseRequestSeed;
 const clampJsonI32 = @import("../sampling.zig").clampJsonI32;
 const shouldParseToolCalls = @import("../../chat/tools/pipeline.zig").shouldParseToolCalls;
-const parseToolCallsForRequest = @import("../../chat/tools/pipeline.zig").parseToolCallsForRequest;
 const parseToolCallsForRequestContent = @import("../../chat/tools/pipeline.zig").parseToolCallsForRequestContent;
-const toolParseText = @import("../../chat/tools/pipeline.zig").toolParseText;
+const parseToolCallsForDialect = @import("../../chat/tools/pipeline.zig").parseToolCallsForDialect;
 const getOrInitResponseStore = @import("store.zig").getOrInitResponseStore;
 const getEffectiveContextLength = @import("../admission.zig").getEffectiveContextLength;
 const sendGenerationError = @import("../../http/errors.zig").sendGenerationError;
@@ -60,8 +58,7 @@ const forcedReasoningBudget = @import("../../chat/reasoning/request.zig").forced
 const reasoningEffortFromWord = @import("../../chat/reasoning/request.zig").reasoningEffortFromWord;
 const resolveThinking = @import("../../chat/reasoning/request.zig").resolveThinking;
 const schemaMasksThinking = @import("../../chat/reasoning/request.zig").schemaMasksThinking;
-const modelSplitDialect = @import("../../chat/reasoning/request.zig").modelSplitDialect;
-const resolveAtomicThink = @import("../../chat/reasoning/request.zig").resolveAtomicThink;
+const resolveReasoningPolicy = @import("../../chat/reasoning/request.zig").resolveReasoningPolicy;
 const splitAtomicResponse = @import("../../chat/reasoning/request.zig").splitAtomicResponse;
 const AtomicSplitResult = @import("../../chat/reasoning/request.zig").AtomicSplitResult;
 const requestCacheKey = @import("../request_text.zig").requestCacheKey;
@@ -907,6 +904,13 @@ fn handleResponsesInner(
         enable_mtp_resp = false;
     }
 
+    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
+    const opens_think = rp.opens_think;
+    const dialect = rp.dialect;
+    const split_thinking = rp.split_thinking;
+    const atomic = rp.atomic;
+
     var result: request_mod.GenerationResult = undefined;
     var stream_atomic_active = false;
     var stream_atomic_closed = false;
@@ -987,15 +991,11 @@ fn handleResponsesInner(
         // asked for thinking off — generated reasoning is delivered, never
         // dropped (thinking-off is enforced prompt-side, noThinkTailSuffix).
         // Prompt-derived, never flag-derived — see the chat streaming arm.
-        const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
-        const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
-        const dialect = modelSplitDialect(lm);
-        const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
-        const atomic = if (constrained_proto) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
         stream_atomic_active = atomic.active();
         var atomic_stream = chat_mod.AtomicStream.init(atomic, enable_thinking, opens_think, active_has_tools, -1, true);
         defer atomic_stream.deinit(allocator);
         var in_think_block = opens_think and !constrained_proto and !atomic.active();
+        var plain_think_closed = false;
         var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
         defer if (delivery) |*d| d.deinit(allocator);
         var channel_armed = false; // the `<|channel>` marker that may open a Gemma 4 thought
@@ -1248,6 +1248,7 @@ fn handleResponsesInner(
                     }
                     think_buf.clearRetainingCapacity();
                     in_think_block = false;
+                    plain_think_closed = true;
                 } else if (skipped_think_open) {
                     const safe_len = thinkHoldBackLen(think_buf.items);
                     if (safe_len > 0) {
@@ -1267,13 +1268,13 @@ fn handleResponsesInner(
                 // Checked before the marker skip, which would swallow a bare `<think>`.
                 const first_plain = !seen_plain_token;
                 seen_plain_token = true;
-                if (!streamed_message_started and (first_plain or split_thinking)) if (chat_mod.modelThinkOpenerFor(channel_armed, token_text, dialect)) |opener| {
+                if (!streamed_message_started and !(dialect == .bare_think and plain_think_closed) and (first_plain or split_thinking)) if (chat_mod.modelThinkOpenerFor(channel_armed, token_text, dialect)) |opener| {
                     channel_armed = false;
                     in_think_block = true;
                     try think_buf.appendSlice(allocator, opener);
                     continue;
                 };
-                if (split_thinking and chat_mod.isChannelMarkerTokenFor(token_text, dialect)) {
+                if (split_thinking and !(dialect == .bare_think and plain_think_closed) and chat_mod.isChannelMarkerTokenFor(token_text, dialect)) {
                     channel_armed = !streamed_message_started and (dialect == .any or dialect == .gemma) and std.mem.eql(u8, token_text, "<|channel>");
                     continue;
                 }
@@ -1373,14 +1374,6 @@ fn handleResponsesInner(
     // ── apply stop sequences & split thinking ──
     var final_text: []const u8 = result.text;
     var finish_reason = result.finish_reason;
-    const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
-    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
-    const dialect = modelSplitDialect(lm);
-    const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
-    const atomic = if (constrained_proto) chat_mod.AtomicThink{} else resolveAtomicThink(allocator, lm, tok, prompt_ids, dialect, opens_think);
-    const loop_trimmed = if (result.finish_details) |d| std.mem.eql(u8, d, "repetition_loop") else false;
-    var owned_atomic_content: ?[]u8 = null;
-    defer if (owned_atomic_content) |c| allocator.free(c);
     const atomic_res: ?AtomicSplitResult = if (stream_atomic_active) blk: {
         const r_trim = std.mem.trim(u8, stream_atomic_reasoning.items, "\n ");
         const r_clean = if (has_tools) chat_mod.trimLeakedToolMarkup(r_trim) else r_trim;
@@ -1392,7 +1385,7 @@ fn handleResponsesInner(
             .final_text = result.text,
         };
     } else if (atomic.active())
-        splitAtomicResponse(allocator, lm, tok, result.text, result.token_ids, stop_sequences.items, enable_thinking, opens_think, !has_tools, loop_trimmed, atomic, &owned_atomic_content)
+        splitAtomicResponse(allocator, lm, tok, result.text, result.emittedIds(), stop_sequences.items, enable_thinking, opens_think, !has_tools, atomic)
     else
         null;
     var normalized_text: ?[]u8 = null;
@@ -1426,8 +1419,10 @@ fn handleResponsesInner(
     if (active_has_tools and shouldParseToolCalls(result.finish_details)) {
         tool_calls = if (atomic_res) |ar|
             try parseToolCallsForRequestContent(allocator, ar.content_for_tools, active_tools_json, parallel_tool_calls_echo)
-        else
-            try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), active_tools_json, parallel_tool_calls_echo);
+        else blk: {
+            const raw_split = chat_mod.splitThinkBlockKeepingMarkupFor(final_text, split_thinking, opens_think, dialect);
+            break :blk try parseToolCallsForDialect(allocator, final_text, raw_split.content, dialect, opens_think, active_tools_json, parallel_tool_calls_echo);
+        };
     }
     defer if (tool_calls) |tcs| {
         for (tcs) |tc| {

@@ -683,6 +683,7 @@ pub fn streamThinkGateScan(
             return if (scan.inkling_closed) .split_think else .hold_thinking;
         }
     }
+    if (dialect == .bare_think and think_closed) return .flush_text;
     const allow_gemma = dialect == .any or dialect == .gemma;
     const allow_think = dialect == .any or dialect == .bare_think;
     const bare_off = dialect == .bare_think and !enable_thinking and !prompt_opened_think;
@@ -959,6 +960,12 @@ test "streamThinkGate: a prompt-opened block is held even with thinking OFF" {
     // And once the block has closed, a prompt-opened flag must not re-hold the
     // visible answer — that would hide every reply after the first.
     try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGate2("Hi there, how are you?", false, true, true));
+
+    // On `.bare_think`, once a real thought closes, subsequent `<think>` / `</think>` in prose
+    // never re-splits already-flushed content back into reasoning.
+    var scan: ThinkScan = .{ .dialect = .bare_think };
+    try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGateScan("Use ", true, true, true, &scan));
+    try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGateScan("Use <think> and </think>", true, true, true, &scan));
 }
 
 test "unstreamedReasoning: only the remainder, and never a resend" {
