@@ -573,6 +573,15 @@ pub const Transformer = struct {
     // engines/mlx/ssm/group.zig
     pub const mergeSsmAcrossSlots = @import("ssm/group.zig").mergeSsmAcrossSlots;
     pub const splitSsmToSlots = @import("ssm/group.zig").splitSsmToSlots;
+
+    /// True once a batched recurrent group has raised the bounded MLX buffer pool cap
+    /// (`<= RAM/4`); the pool stays warm across back-to-back waves and returns to the OS
+    /// when `PersistentSsmGroup.deinit()` runs on model unload.
+    pub fn hasWarmSsmPool(self: *const Transformer) bool {
+        if (self.ssm_group.pool_cap_held) return true;
+        if (self.qwen4Trunk()) |qt| return qt.ssm_group.pool_cap_held;
+        return false;
+    }
     pub const ssmGroupDrop = @import("ssm/group.zig").ssmGroupDrop;
     pub const ssmGroupRelease = @import("ssm/group.zig").ssmGroupRelease;
     pub const ssmBindBatched = @import("ssm/group.zig").ssmBindBatched;

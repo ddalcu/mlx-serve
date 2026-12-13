@@ -195,7 +195,9 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             import_n += 1;
         }
     }
+    var warm_ssm_pool = false;
     for (cleanup_batch[0..cleanup_n]) |s| {
+        if (s.model.transformer) |xfm| warm_ssm_pool = warm_ssm_pool or xfm.hasWarmSsmPool();
         // Decode-phase cancel: `complete()` pulled this slot straight
         // into the cleanup queue, so it never went through finishSlot
         // and its committed KV (prompt + every emitted token) would die
@@ -224,7 +226,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
-        _ = mlx.mlx_clear_cache();
+        if (@import("../batching/verdict.zig").liveDecodingCount(sch) == 0 and !warm_ssm_pool) _ = mlx.mlx_clear_cache();
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);

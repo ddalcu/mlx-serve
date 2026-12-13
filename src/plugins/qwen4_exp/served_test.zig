@@ -766,3 +766,170 @@ test "qwen4_exp served: dense BF16 language_model.model.mtp head requantizes to 
     try testing.expect(out.logits.ctx != null);
     try mlx.check(mlx.mlx_array_eval(out.logits));
 }
+
+fn freeMtpBatchOut(alloc: std.mem.Allocator, out: []@import("mtp.zig").Qwen4MtpOut) void {
+    for (out) |o| {
+        if (o.logits.ctx != null) _ = mlx.mlx_array_free(o.logits);
+        if (o.stream.ctx != null) _ = mlx.mlx_array_free(o.stream);
+        if (o.mixed.ctx != null) _ = mlx.mlx_array_free(o.mixed);
+    }
+    alloc.free(out);
+}
+
+test "qwen4_exp served: batched MTP head (N=2/4/8/16/64, S=1) matches solo and survives rollback" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const mtp = @import("mtp.zig");
+    const p = try Pair.open(.q4, 43);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    const stream_dim: c_int = @intCast(trunk.config.hc_count * trunk.config.hidden_size);
+    var prng = std.Random.DefaultPrng.init(0x7464);
+
+    for ([_]usize{ 2, 4, 8, 16, 64 }) |n| {
+        const solo_st = try a.alloc(mtp.Qwen4MtpState, n);
+        defer a.free(solo_st);
+        const bat_st = try a.alloc(mtp.Qwen4MtpState, n);
+        defer a.free(bat_st);
+        var built_st: usize = 0;
+        defer for (0..built_st) |i| {
+            solo_st[i].deinit();
+            bat_st[i].deinit();
+        };
+        for (0..n) |i| {
+            solo_st[i] = try trunk.qwen4MtpStateNew();
+            errdefer solo_st[i].deinit();
+            bat_st[i] = try trunk.qwen4MtpStateNew();
+            built_st = i + 1;
+        }
+
+        const streams = try a.alloc(Array, n);
+        defer a.free(streams);
+        const toks = try a.alloc(Array, n);
+        defer a.free(toks);
+        const rows = try a.alloc(mtp.Qwen4MtpBatchRow, n);
+        defer a.free(rows);
+        const pos0 = try a.alloc(c_int, n);
+        defer a.free(pos0);
+
+        // Step 0 (.last_row) -> Step 1 (.all_rows) -> truncate back to 1 -> Step 2 (.last_row).
+        const step_projects = [_]mtp.Qwen4MtpProject{ .last_row, .all_rows, .last_row };
+        for (step_projects, 0..) |proj, step| {
+            if (step == 2) {
+                for (0..n) |i| {
+                    try trunk.qwen4MtpTruncateOn(&solo_st[i], 1);
+                    try trunk.qwen4MtpTruncateOn(&bat_st[i], 1);
+                    try testing.expectEqual(@as(usize, 1), solo_st[i].seq_offset);
+                    try testing.expectEqual(@as(usize, 1), bat_st[i].seq_offset);
+                    try testing.expectEqual(@as(usize, 1), solo_st[i].cache.step);
+                    try testing.expectEqual(@as(usize, 1), bat_st[i].cache.step);
+                }
+            }
+            var g = ops.Graph.init(a, s);
+            defer g.deinit();
+            const fbuf = try a.alloc(f32, @intCast(stream_dim));
+            defer a.free(fbuf);
+            for (0..n) |i| {
+                for (fbuf) |*v| v.* = prng.random().floatNorm(f32) * 0.25;
+                streams[i] = try g.astype(try g.adopt(mlx.mlx_array_new_data(fbuf.ptr, &[_]c_int{ 1, 1, stream_dim }, 3, .float32)), .bfloat16);
+                const id_val: i32 = @intCast((i * 7 + step * 19 + 3) % 120);
+                toks[i] = try g.adopt(mlx.mlx_array_new_data(&id_val, &[_]c_int{1}, 1, .int32));
+                if (step == 0) pos0[i] = 1 + @as(c_int, @intCast((i % 5) * 3));
+                const pos_i = pos0[i] + @as(c_int, @intCast(bat_st[i].seq_offset));
+                rows[i] = .{ .st = &bat_st[i], .stream = streams[i], .token_ids = toks[i], .pos_offset = pos_i };
+            }
+
+            mtp.qwen4_mtp_head_graphs = 0;
+            const bout = try trunk.qwen4MtpForwardBatched(rows, proj, 2);
+            defer freeMtpBatchOut(trunk.allocator, bout);
+            try testing.expectEqual(@as(usize, 1), mtp.qwen4_mtp_head_graphs);
+
+            for (0..n) |i| {
+                const pos_i = pos0[i] + @as(c_int, @intCast(solo_st[i].seq_offset));
+                const sout = try trunk.qwen4MtpForwardOn(&solo_st[i], streams[i], toks[i], pos_i, null, proj);
+                defer {
+                    if (sout.logits.ctx != null) _ = mlx.mlx_array_free(sout.logits);
+                    _ = mlx.mlx_array_free(sout.stream);
+                }
+                try testing.expect((try maxDiff(sout.logits, bout[i].logits, s)) <= 0.125);
+                try testing.expect((try maxDiff(sout.stream, bout[i].stream, s)) <= 0.125);
+                try testing.expectEqual(solo_st[i].seq_offset, bat_st[i].seq_offset);
+                try testing.expectEqual(solo_st[i].cache.step, bat_st[i].cache.step);
+            }
+        }
+    }
+}
+
+test "qwen4_exp served: ragged batched MTP head (N=8/16, variable widths) matches solo" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const mtp = @import("mtp.zig");
+    const p = try Pair.open(.q4, 43);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    const stream_dim: c_int = @intCast(trunk.config.hc_count * trunk.config.hidden_size);
+    var prng = std.Random.DefaultPrng.init(0x7416);
+
+    for ([_]usize{ 8, 16 }) |n| {
+        const solo_st = try a.alloc(mtp.Qwen4MtpState, n);
+        defer a.free(solo_st);
+        const bat_st = try a.alloc(mtp.Qwen4MtpState, n);
+        defer a.free(bat_st);
+        var built_st: usize = 0;
+        defer for (0..built_st) |i| {
+            solo_st[i].deinit();
+            bat_st[i].deinit();
+        };
+        for (0..n) |i| {
+            solo_st[i] = try trunk.qwen4MtpStateNew();
+            errdefer solo_st[i].deinit();
+            bat_st[i] = try trunk.qwen4MtpStateNew();
+            built_st = i + 1;
+        }
+
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        const streams = try a.alloc(Array, n);
+        defer a.free(streams);
+        const toks = try a.alloc(Array, n);
+        defer a.free(toks);
+        const rows = try a.alloc(mtp.Qwen4MtpBatchRow, n);
+        defer a.free(rows);
+        const pos = try a.alloc(c_int, n);
+        defer a.free(pos);
+
+        for (0..n) |i| {
+            const sl: c_int = 1 + @as(c_int, @intCast(i % 3));
+            const fbuf = try a.alloc(f32, @intCast(sl * stream_dim));
+            defer a.free(fbuf);
+            for (fbuf) |*v| v.* = prng.random().floatNorm(f32) * 0.25;
+            streams[i] = try g.astype(try g.adopt(mlx.mlx_array_new_data(fbuf.ptr, &[_]c_int{ 1, sl, stream_dim }, 3, .float32)), .bfloat16);
+            var id_buf: [3]i32 = undefined;
+            for (0..@intCast(sl)) |j| id_buf[j] = @intCast((i * 11 + j * 3 + 5) % 120);
+            toks[i] = try g.adopt(mlx.mlx_array_new_data(&id_buf, &[_]c_int{sl}, 1, .int32));
+            pos[i] = 1 + @as(c_int, @intCast((i % 4) * 2));
+            rows[i] = .{ .st = &bat_st[i], .stream = streams[i], .token_ids = toks[i], .pos_offset = pos[i] };
+        }
+
+        mtp.qwen4_mtp_head_graphs = 0;
+        const bout = try trunk.qwen4MtpForwardBatched(rows, .last_row, 2);
+        defer freeMtpBatchOut(trunk.allocator, bout);
+        try testing.expectEqual(@as(usize, 1), mtp.qwen4_mtp_head_graphs);
+
+        for (0..n) |i| {
+            const sout = try trunk.qwen4MtpForwardOn(&solo_st[i], streams[i], toks[i], pos[i], null, .last_row);
+            defer {
+                if (sout.logits.ctx != null) _ = mlx.mlx_array_free(sout.logits);
+                _ = mlx.mlx_array_free(sout.stream);
+            }
+            try testing.expect((try maxDiff(sout.logits, bout[i].logits, s)) <= 0.125);
+            try testing.expect((try maxDiff(sout.stream, bout[i].stream, s)) <= 0.125);
+            try testing.expectEqual(solo_st[i].seq_offset, bat_st[i].seq_offset);
+            try testing.expectEqual(solo_st[i].cache.step, bat_st[i].cache.step);
+        }
+    }
+}

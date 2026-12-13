@@ -613,6 +613,7 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
         slot.model = &model;
         slot.legacy_gen = gen;
         slot.enable_mtp = true;
+        slot.allow_batch_mtp = true;
         slot.enable_drafter = false;
         slot.enable_pld = false;
         slot.sampling = .{};

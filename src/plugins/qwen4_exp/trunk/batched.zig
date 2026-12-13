@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
+const decode_fused = @import("../../../sdk/blocks/gdn/decode_fused.zig");
 const log = @import("../../../sdk/util/log.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const ple = @import("../ple.zig");
@@ -68,27 +70,49 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
     defer _ = mlx.mlx_array_free(rope_offset_arr);
 
     // Each linear (and PLE) layer's per-slot state merged into one batch-N entry; `batchedGdnReady` gates on every
-    // slot carrying it. A verify pass (`capture_ssm`) always splits back so partial-accept rollbacks mutate per-slot
-    // entries without leaving a stale group binding.
-    const persist = !capture_ssm and (self.persistent_group_state_override orelse true);
+    // slot carrying it. Persistent verify keeps captures on `ssm_group.layers` until `ssmGroupFlushVerifyRollback`.
+    const persist = self.persistent_group_state_override orelse true;
     if (!persist and self.ssm_group.live) {
         for (ctxs) |ctx| try self.ssmGroupRelease(ctx);
     }
     self.ssm_group.allocator = self.allocator;
-    const stable = persist and self.ssm_group.live and self.ssm_group.matches(ctxs);
+    const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
+    const seq_w = mlx.getShape(token_arr)[1];
+    const fold_ready = seq_w == 1 or gdn_decode.foldProven(seq_w);
+    const allow_sparse = persist and mlx.streamIsGpu(self.s) and naxAvailable() and
+        decode_fused.gdnDecodeRecurEnabled() and decode_fused.gdnVerifyFoldEnabled() and
+        fold_ready and seq_w >= 1 and seq_w <= gdn_decode.FOLD_MAX_SEQ and
+        self.config.linear_conv_kernel_dim == 4 and self.config.linear_key_head_dim == 128 and self.config.linear_value_head_dim == 128;
     var kinds_buf: []group.SsmMergeKind = &.{};
     defer if (kinds_buf.len != 0) self.allocator.free(kinds_buf);
-    const kinds: []const group.SsmMergeKind = if (stable) self.ssm_group.kinds else blk: {
+    const kinds: []const group.SsmMergeKind = if (persist and self.ssm_group.live and self.ssm_group.kinds.len == ml.len) self.ssm_group.kinds else blk: {
         kinds_buf = try self.allocator.alloc(group.SsmMergeKind, ml.len);
         for (ml, 0..) |*lw, l| kinds_buf[l] = .{ .linear = lw.is_linear, .ple = lw.ple != null };
         break :blk kinds_buf;
     };
-    const bind = try group.ssmBindTickState(self.allocator, self.s, &self.ssm_group, ctxs, kinds, persist);
+    const bind = try group.ssmBindTickStateWithOpts(self.allocator, self.s, &self.ssm_group, ctxs, kinds, persist, allow_sparse);
     const merged = bind.merged;
     defer if (bind.owned) {
         for (merged) |*m| group.ssmFreeMergedLayer(m);
         self.allocator.free(merged);
     };
+    defer if (bind.deferred_rollback_idx.ctx != null) {
+        _ = mlx.mlx_array_free(bind.deferred_rollback_idx);
+    };
+    defer if (bind.row_map.ctx != null) {
+        _ = mlx.mlx_array_free(bind.row_map);
+    };
+    const prev_rb_idx = self.deferred_rollback_idx;
+    self.deferred_rollback_idx = bind.deferred_rollback_idx;
+    defer self.deferred_rollback_idx = prev_rb_idx;
+    const prev_row_map = self.ssm_row_map;
+    const prev_state_cap = self.ssm_state_cap;
+    self.ssm_row_map = bind.row_map;
+    self.ssm_state_cap = bind.state_cap;
+    defer {
+        self.ssm_row_map = prev_row_map;
+        self.ssm_state_cap = prev_state_cap;
+    }
 
     // `cache` and `moe_seq_offset` are never read on this path (attention reaches each slot's cache through
     // `batch_slots`, rope through the offsets array); slot 0's stand in for the non-optional fields.
@@ -105,9 +129,16 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         .batch_rope_offsets = rope_offset_arr,
         .ple_defer = true,
     };
-    // A verify's captures live on the merged entries until split below.
-    defer if (capture_ssm) {
+    // Persistent verify keeps captures on `ssm_group.layers` until `ssmGroupFlushVerifyRollback`;
+    // non-persistent verify splits them into slots and frees the temporary merged captures.
+    defer if (capture_ssm and !persist) {
         for (merged) |*m| ssmFreeSpecCapture(m);
+    };
+    errdefer if ((capture_ssm or bind.deferred_rollback_idx.ctx != null) and persist) {
+        for (merged) |*m| ssmFreeSpecCapture(m);
+        self.ssm_group.verify_phase = .none;
+        self.ssm_group.verify_len = 0;
+        @memset(&self.ssm_group.pending_rollback, -1);
     };
     const logits = self.forwardQwen4With(&bctx, token_arr) catch |e| {
         ple.discardDeferredPle(self, &bctx);
@@ -117,11 +148,28 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         ple.discardDeferredPle(self, &bctx);
         _ = mlx.mlx_array_free(logits);
     }
-    if (decode_ids) |ids| try ple.flushDecodePle(self, &bctx, ids) else try ple.flushDeferredPle(self, &bctx);
-    try asyncEvalQsaHistory(self, ctxs, logits);
+    if (decode_ids) |ids| {
+        try ple.flushDecodePle(self, &bctx, ids);
+        try asyncEvalQsaHistory(self, ctxs, logits);
+    } else if (bctx.ple_pending != null and bctx.ple_pending.?.gpu) {
+        // GPU PLE already read `prev_buf` at build time: dispatch the trunk first so the
+        // host token-id settle overlaps with trunk execution instead of stalling before it.
+        try asyncEvalQsaHistory(self, ctxs, logits);
+        try ple.flushDeferredPle(self, &bctx);
+    } else {
+        try ple.flushDeferredPle(self, &bctx);
+        try asyncEvalQsaHistory(self, ctxs, logits);
+    }
 
     if (persist) {
-        if (!stable) group.ssmBindSlotRefs(&self.ssm_group, ctxs);
+        if (!bind.reused) group.ssmBindSlotRefs(&self.ssm_group, ctxs);
+        if (capture_ssm) {
+            self.ssm_group.verify_phase = .captured;
+            self.ssm_group.verify_len = @intCast(mlx.getShape(token_arr)[1]);
+            @memset(self.ssm_group.pending_rollback[0..self.ssm_group.n], -1);
+        } else if (bind.deferred_rollback_idx.ctx != null) {
+            for (merged) |*m| ssmFreeSpecCapture(m);
+        }
     } else {
         try group.ssmSplitAll(self.s, merged, ctxs, kinds);
     }

@@ -588,7 +588,7 @@ pub const Generator = struct {
         self.completion_tokens += n;
         self.step += n;
         if (shouldClearAllocatorCache(self.step, self.last_cache_clear_step, CACHE_CLEAR_INTERVAL)) {
-            _ = mlx.mlx_clear_cache();
+            if (!self.xfm.hasWarmSsmPool()) _ = mlx.mlx_clear_cache();
             self.last_cache_clear_step = self.step;
         }
     }

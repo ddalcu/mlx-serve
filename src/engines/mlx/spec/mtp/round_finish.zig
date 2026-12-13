@@ -24,6 +24,7 @@ const mtpStopPrefix = @import("round.zig").mtpStopPrefix;
 const probsAllPositions = @import("../../sampling/spec_sampling.zig").probsAllPositions;
 const guardedResidualRows = @import("../../sampling/spec_sampling.zig").guardedResidualRows;
 const seedKey = @import("../../sampling/lazy.zig").seedKey;
+const ssmHasSpecCapture = @import("../../ssm/entry.zig").ssmHasSpecCapture;
 const verifyArgmax = @import("../verify.zig").verifyArgmax;
 const RoundBoundary = struct {
     accepted: u32,
@@ -588,7 +589,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     new_hidden = .{ .ctx = null };
 
     const gdn_captured = if (self.ctx.ssm_entries) |entries|
-        entries.len > 0 and entries[0].spec_state_seq.ctx != null
+        entries.len > 0 and ssmHasSpecCapture(&entries[0])
     else
         false;
 

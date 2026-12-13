@@ -91,6 +91,13 @@ pub const Trunk = struct {
     gdn_eps: ?mlx.mlx_array = null,
     /// A verify forward in flight: the recurrent layers keep each row's state for the partial-accept rollback.
     spec_capture_ssm: bool = false,
+    /// Borrowed `[B]` int32 rollback index for the current batched forward when the previous
+    /// verify round deferred its GDN `ssm_state` rollback into the next recurrence read.
+    deferred_rollback_idx: mlx.mlx_array = .{ .ctx = null },
+    /// Borrowed `[B]` int32 map from active batch row to persistent `ssm_group` row (`0..cap-1`)
+    /// when tombstoned rows are retained in place to avoid tail-shrink Metal buffer-pool misses.
+    ssm_row_map: mlx.mlx_array = .{ .ctx = null },
+    ssm_state_cap: c_int = 0,
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
@@ -100,6 +107,7 @@ pub const Trunk = struct {
     cost_trace_active: bool = false,
     cost_attention: u8 = 0,
     cost_moe: u8 = 0,
+    cost_kernel_compiled: bool = false,
     verify_laps: VerifyLaps = .{},
     /// The joined `[1, sum(rows), V]` logits of the last grouped verify whose head ran once (released by the next).
     verify_joined_logits: mlx.mlx_array = .{ .ctx = null },

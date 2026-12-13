@@ -10,6 +10,7 @@ const layered = @import("../../../engines/mlx/batched/layered.zig");
 const ple = @import("../ple.zig");
 const VerifyRollback = @import("../../../engines/mlx/batched/row_axis_verify.zig").VerifyRollback;
 const ssmFreeSpecCapture = @import("../../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
+const ssmRollbackFromCapture = @import("../../../engines/mlx/ssm/entry.zig").ssmRollbackFromCapture;
 const log = @import("../../../sdk/util/log.zig");
 const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
 const LinearAttnWeights = @import("../../../sdk/blocks/gdn/gated_delta_net.zig").LinearAttnWeights;
@@ -206,19 +207,30 @@ pub fn gdnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []con
     return self.verifyRowsJoined(.gdn, inputs, entries, &.{}, generations, layer, la);
 }
 
-fn qwen4MergedVerifyWidth(self: *const Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) ?c_int {
+const MergedVerifyPlan = struct {
+    width: c_int,
+    ragged: bool,
+};
+
+fn qwen4MergedVerifyPlan(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) ?MergedVerifyPlan {
     if (self.dist_tp != null or self.qwen4 == null or !mlx.streamIsGpu(self.s)) return null;
     if (token_rows.len < 2 or token_rows.len > MAX_BATCH_ROWS or token_rows.len != ctxs.len) return null;
-    const w0 = mlx.getShape(token_rows[0]);
-    if (w0.len != 2 or w0[0] != 1 or w0[1] < 2) return null;
-    const width = w0[1];
+    var min_w: c_int = std.math.maxInt(c_int);
+    var max_w: c_int = 0;
     for (token_rows, ctxs) |row, ctx| {
         const sh = mlx.getShape(row);
-        if (sh.len != 2 or sh[0] != 1 or sh[1] != width) return null;
+        if (sh.len != 2 or sh[0] != 1 or sh[1] < 1) return null;
         if (ctx.mrope_pos != null or ctx.vision_embeddings != null or ctx.capture_layers != null or ctx.capture_stream_all != null) return null;
+        min_w = @min(min_w, sh[1]);
+        max_w = @max(max_w, sh[1]);
     }
+    if (max_w < 2) return null;
+    const ragged = min_w != max_w;
+    // Small ragged groups stay on `forwardQwen4VerifyRows`; wide groups (N > 8) or
+    // ineligible ragged shapes right-pad to `max_w` so they never drop to serial forwards.
+    if (ragged and token_rows.len <= 8 and self.qwen4VerifyRowsEligible(token_rows, ctxs)) return null;
     if (!self.batchedGdnReady(ctxs)) return null;
-    return width;
+    return .{ .width = max_w, .ragged = ragged };
 }
 
 /// One verify block per slot (`[1, S]` rows): the grouped MoE rows where they fit (`qwen4VerifyRowsEligible`), else
@@ -255,9 +267,12 @@ pub fn forwardRowAxisVerify(
     var n_rollback: usize = 0;
     defer for (rollback[0..n_rollback]) |*saved| saved.deinit();
     errdefer for (rollback[0..n_rollback]) |*saved| saved.restore();
+    const merged_plan = qwen4MergedVerifyPlan(self, token_rows, ctxs);
     if (token_rows.len > 1) {
         if (token_rows.len > MAX_BATCH_ROWS) return error.MtpBatchTooWide;
-        for (ctxs) |ctx| try self.ssmGroupRelease(ctx);
+        if (merged_plan == null) {
+            for (ctxs) |ctx| try self.ssmGroupRelease(ctx);
+        }
         for (ctxs, 0..) |ctx, i| {
             var snapshot_lap = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
             rollback[i] = try VerifyRollback.capture(self.allocator, &self.fwd_gen, ctx);
@@ -280,13 +295,44 @@ pub fn forwardRowAxisVerify(
         }
     }
     var ple_already_flushed = false;
-    if (qwen4MergedVerifyWidth(self, token_rows, ctxs)) |width| {
+    if (merged_plan) |plan| {
         const n = token_rows.len;
-        const rows_vec = mlx.mlx_vector_array_new_data(token_rows.ptr, n);
+        const width = plan.width;
+        var orig_widths: [MAX_BATCH_ROWS]c_int = undefined;
+        var padded_rows: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+        var n_padded: usize = 0;
+        defer for (padded_rows[0..n_padded]) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        };
+        const rows_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(rows_vec);
+        for (token_rows, 0..) |row, i| {
+            const w = mlx.getShape(row)[1];
+            orig_widths[i] = w;
+            if (w < width) {
+                const pad = width - w;
+                const zero = mlx.mlx_array_new_int(0);
+                defer _ = mlx.mlx_array_free(zero);
+                var padded = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(padded);
+                try mlx.check(mlx.mlx_pad(&padded, row, &.{1}, 1, &.{0}, 1, &.{pad}, 1, zero, "constant", self.s));
+                padded_rows[n_padded] = padded;
+                n_padded += 1;
+                _ = mlx.mlx_vector_array_append_value(rows_vec, padded);
+            } else {
+                _ = mlx.mlx_vector_array_append_value(rows_vec, row);
+            }
+        }
         var token_arr = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(token_arr);
         try mlx.check(mlx.mlx_concatenate_axis(&token_arr, rows_vec, 0, self.s));
+        // Dispatch `token_arr` right behind the draft chain so GPU-PLE history settle reads
+        // it without waiting for the 40-layer verify trunk command buffer.
+        {
+            const tv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{token_arr}, 1);
+            defer _ = mlx.mlx_vector_array_free(tv);
+            try mlx.check(mlx.mlx_async_eval(tv));
+        }
         var rope_offsets: [MAX_BATCH_ROWS]u32 = undefined;
         for (ctxs, 0..) |ctx, i| rope_offsets[i] = @intCast(ctx.moe_seq_offset.*);
         var hidden_last = mlx.mlx_array_new();
@@ -295,25 +341,105 @@ pub fn forwardRowAxisVerify(
         defer _ = mlx.mlx_array_free(hidden_all);
         const logits = try self.forwardMoeBatchedVerify(token_arr, ctxs, rope_offsets[0..n], &hidden_last, &hidden_all);
         defer _ = mlx.mlx_array_free(logits);
-        for (ctxs) |ctx| ctx.moe_seq_offset.* += @intCast(width);
-        const l_rows = try layered.sliceBatchRows(self.allocator, self.s, logits, n);
-        defer self.allocator.free(l_rows);
-        errdefer for (l_rows) |a| {
+        // When `!plan.ragged`, every row has `orig_w == width`, so the loop below is
+        // infallible and publishing inside `sliceAndPublishMergedVerify` only runs after
+        // every fallible slice succeeds.
+        const sliced = try sliceAndPublishMergedVerify(self.allocator, self.s, n, logits, hidden_last, hidden_all, if (!plan.ragged) &self.verify_joined_logits else null);
+        defer self.allocator.free(sliced.l_rows);
+        defer self.allocator.free(sliced.last_rows);
+        defer self.allocator.free(sliced.all_rows);
+        const l_rows = sliced.l_rows;
+        const last_rows = sliced.last_rows;
+        const all_rows = sliced.all_rows;
+        var l_taken: usize = 0;
+        errdefer for (l_rows[l_taken..]) |a| {
             _ = mlx.mlx_array_free(a);
         };
-        const last_rows = try layered.sliceBatchRows(self.allocator, self.s, hidden_last, n);
-        defer self.allocator.free(last_rows);
-        errdefer for (last_rows) |a| {
+        var last_taken: usize = 0;
+        errdefer for (last_rows[last_taken..]) |a| {
             _ = mlx.mlx_array_free(a);
         };
-        const all_rows = try layered.sliceBatchRows(self.allocator, self.s, hidden_all, n);
-        defer self.allocator.free(all_rows);
+        var all_taken: usize = 0;
+        errdefer for (all_rows[all_taken..]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
         for (0..n) |i| {
-            out_logits[i] = l_rows[i];
-            out_last[i] = last_rows[i];
-            out_all[i] = all_rows[i];
+            const orig_w = orig_widths[i];
+            if (orig_w == width) {
+                ctxs[i].moe_seq_offset.* += @intCast(width);
+                out_logits[i] = l_rows[i];
+                l_taken = i + 1;
+                out_last[i] = last_rows[i];
+                last_taken = i + 1;
+                out_all[i] = all_rows[i];
+                all_taken = i + 1;
+                built = i + 1;
+                continue;
+            }
+            // Strip pad positions from outputs, KV, QSA, and pending GDN/PLE state so
+            // full-accept callers never retain pad-token-0 history.
+            const keep_len: usize = @intCast(orig_w);
+            const kv_step_snap = ctxs[i].cache.step;
+            try ctxs[i].cache.truncate(rope_offsets[i] + keep_len, self.s);
+            ctxs[i].cache.step = kv_step_snap;
+            ctxs[i].moe_seq_offset.* = rope_offsets[i] + keep_len;
+            if (ctxs[i].ssm_entries) |entries| {
+                const pad_i: c_int = width - orig_w;
+                const pad_u32: u32 = @intCast(pad_i);
+                for (entries) |*e| {
+                    try ssmRollbackFromCapture(e, @intCast(orig_w - 1), @intCast(width), self.s);
+                    if (e.spec_ple_len >= @as(u32, @intCast(width))) e.spec_ple_len -= pad_u32;
+                    if (e.spec_state_seq.ctx != null) {
+                        const ssh = mlx.getShape(e.spec_state_seq);
+                        const keep_s: c_int = @max(orig_w - 1, 1);
+                        if (ssh.len == 5 and ssh[0] > keep_s) {
+                            var trimmed = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(trimmed);
+                            try mlx.check(mlx.mlx_slice(&trimmed, e.spec_state_seq, &.{ 0, 0, 0, 0, 0 }, 5, &.{ keep_s, ssh[1], ssh[2], ssh[3], ssh[4] }, 5, &.{ 1, 1, 1, 1, 1 }, 5, self.s));
+                            _ = mlx.mlx_array_free(e.spec_state_seq);
+                            e.spec_state_seq = trimmed;
+                        }
+                    }
+                    if (e.spec_conv_input.ctx != null) {
+                        const csh = mlx.getShape(e.spec_conv_input);
+                        var trimmed = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(trimmed);
+                        try mlx.check(mlx.mlx_slice(&trimmed, e.spec_conv_input, &.{ 0, 0, 0 }, 3, &.{ csh[0], csh[1] - pad_i, csh[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+                        _ = mlx.mlx_array_free(e.spec_conv_input);
+                        e.spec_conv_input = trimmed;
+                    }
+                    if (e.spec_ple_input.ctx != null) {
+                        const psh = mlx.getShape(e.spec_ple_input);
+                        var trimmed = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(trimmed);
+                        try mlx.check(mlx.mlx_slice(&trimmed, e.spec_ple_input, &.{ 0, 0, 0 }, 3, &.{ psh[0], psh[1] - pad_i, psh[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+                        _ = mlx.mlx_array_free(e.spec_ple_input);
+                        e.spec_ple_input = trimmed;
+                    }
+                }
+            }
+            const lsh = mlx.getShape(l_rows[i]);
+            var l_trim = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(l_trim);
+            try mlx.check(mlx.mlx_slice(&l_trim, l_rows[i], &.{ 0, 0, 0 }, 3, &.{ lsh[0], orig_w, lsh[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            const ash = mlx.getShape(all_rows[i]);
+            var a_trim = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(a_trim);
+            try mlx.check(mlx.mlx_slice(&a_trim, all_rows[i], &.{ 0, 0, 0 }, 3, &.{ ash[0], orig_w, ash[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            var last_trim = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(last_trim);
+            try mlx.check(mlx.mlx_slice(&last_trim, all_rows[i], &.{ 0, orig_w - 1, 0 }, 3, &.{ ash[0], orig_w, ash[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            _ = mlx.mlx_array_free(l_rows[i]);
+            l_taken = i + 1;
+            _ = mlx.mlx_array_free(last_rows[i]);
+            last_taken = i + 1;
+            _ = mlx.mlx_array_free(all_rows[i]);
+            all_taken = i + 1;
+            out_logits[i] = l_trim;
+            out_last[i] = last_trim;
+            out_all[i] = a_trim;
+            built = i + 1;
         }
-        built = n;
         ple_already_flushed = true;
         const group_ns = lap.read();
         self.verify_laps.build_ns += group_ns;
@@ -390,9 +516,105 @@ pub fn forwardRowAxisVerify(
     }
 }
 
+const SlicedVerifyOutputs = struct {
+    l_rows: []mlx.mlx_array,
+    last_rows: []mlx.mlx_array,
+    all_rows: []mlx.mlx_array,
+};
+
+fn sliceMergedVerifyOutputs(
+    alloc: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    n: usize,
+    logits: mlx.mlx_array,
+    hidden_last: mlx.mlx_array,
+    hidden_all: mlx.mlx_array,
+) !SlicedVerifyOutputs {
+    const l_rows = try layered.sliceBatchRows(alloc, s, logits, n);
+    errdefer {
+        for (l_rows) |a| _ = mlx.mlx_array_free(a);
+        alloc.free(l_rows);
+    }
+    const last_rows = try layered.sliceBatchRows(alloc, s, hidden_last, n);
+    errdefer {
+        for (last_rows) |a| _ = mlx.mlx_array_free(a);
+        alloc.free(last_rows);
+    }
+    const all_rows = try layered.sliceBatchRows(alloc, s, hidden_all, n);
+    return .{ .l_rows = l_rows, .last_rows = last_rows, .all_rows = all_rows };
+}
+
+fn sliceAndPublishMergedVerify(
+    alloc: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    n: usize,
+    logits: mlx.mlx_array,
+    hidden_last: mlx.mlx_array,
+    hidden_all: mlx.mlx_array,
+    publish_slot: ?*mlx.mlx_array,
+) !SlicedVerifyOutputs {
+    const out = try sliceMergedVerifyOutputs(alloc, s, n, logits, hidden_last, hidden_all);
+    errdefer {
+        for (out.l_rows) |a| _ = mlx.mlx_array_free(a);
+        for (out.last_rows) |a| _ = mlx.mlx_array_free(a);
+        for (out.all_rows) |a| _ = mlx.mlx_array_free(a);
+        alloc.free(out.l_rows);
+        alloc.free(out.last_rows);
+        alloc.free(out.all_rows);
+    }
+    if (publish_slot) |slot| try publishJoinedVerifyLogits(slot, logits);
+    return out;
+}
+
+/// Retain `logits` as the trunk's joined verify block (caller keeps ownership of `logits`).
+fn publishJoinedVerifyLogits(slot: *mlx.mlx_array, logits: mlx.mlx_array) !void {
+    var published = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(published);
+    try mlx.check(mlx.mlx_array_set(&published, logits));
+    if (slot.ctx != null) _ = mlx.mlx_array_free(slot.*);
+    slot.* = published;
+}
+
 /// The joined verify block of the last grouped verify, handed to the caller (null when it projected per row).
 pub fn takeJoinedVerifyLogits(self: *Trunk) mlx.mlx_array {
     const out = self.verify_joined_logits;
     self.verify_joined_logits = .{ .ctx = null };
     return out;
+}
+
+test "joined verify logits stay unpublished when row slicing fails" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_zeros(&logits, &.{ 2, 2, 4 }, 3, .float32, s));
+    var hidden_last = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hidden_last);
+    try mlx.check(mlx.mlx_zeros(&hidden_last, &.{ 2, 1, 4 }, 3, .float32, s));
+    var hidden_all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hidden_all);
+    try mlx.check(mlx.mlx_zeros(&hidden_all, &.{ 2, 2, 4 }, 3, .float32, s));
+    var published: mlx.mlx_array = .{ .ctx = null };
+    defer if (published.ctx != null) {
+        _ = mlx.mlx_array_free(published);
+    };
+    // Fault each of the three row-slice allocations: none may leak or publish `logits`.
+    for (0..3) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        try std.testing.expectError(
+            error.OutOfMemory,
+            sliceAndPublishMergedVerify(failing.allocator(), s, 2, logits, hidden_last, hidden_all, &published),
+        );
+        try std.testing.expect(published.ctx == null);
+    }
+    const out = try sliceAndPublishMergedVerify(std.testing.allocator, s, 2, logits, hidden_last, hidden_all, &published);
+    defer {
+        for (out.l_rows) |a| _ = mlx.mlx_array_free(a);
+        for (out.last_rows) |a| _ = mlx.mlx_array_free(a);
+        for (out.all_rows) |a| _ = mlx.mlx_array_free(a);
+        std.testing.allocator.free(out.l_rows);
+        std.testing.allocator.free(out.last_rows);
+        std.testing.allocator.free(out.all_rows);
+    }
+    try std.testing.expect(published.ctx != null);
 }

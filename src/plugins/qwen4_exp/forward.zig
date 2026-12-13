@@ -308,14 +308,15 @@ pub fn forwardQwen4VerifyRows(
         defer _ = mlx.mlx_array_free(joined);
         try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
         if (try verifyLmHeadProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, lmhead_widths[0..initialized])) |logits| {
-            // The block stays published for the accept side; `out_logits`
-            // are views of it either way.
-            self.verify_joined_logits = logits;
+            errdefer _ = mlx.mlx_array_free(logits);
             var offset: c_int = 0;
             for (rows[0..initialized], 0..) |row, i| {
                 try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, offset, 0 }, 3, &.{ 1, offset + row.seq, mlx.getShape(logits)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
                 offset += row.seq;
             }
+            // Publish only after every view slice succeeds so an error never strands `logits` on the trunk.
+            if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
+            self.verify_joined_logits = logits;
             verify_projection.mtp_verify_lmhead_rows_calls +%= 1;
             const Once = struct {
                 var logged = false;
@@ -715,7 +716,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
         prof.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
-        if (ladder != 0 and seq_len == 1 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
+        if (ladder != 0 and (seq_len == 1 or (ctx.batch_slots != null and seq_len <= 8)) and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
             // A host-filled PLE leaf reads as zeros until `flushDeferredPle`, so fill it before the first early
             // eval; while its ids are still a lazy sample, skip the ladder for this forward rather than sync.
             if (ctx.ple_pending) |pp| if (!pp.gpu) {
@@ -723,7 +724,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else ladder_blocked = true;
             };
             // `mlp_out` rides along: the HC write that folds it into `h` is deferred to the next read.
-            if (!ladder_blocked) ladderStepMulti(&.{ h, mlp_out }, ladder, layer_idx, seq_len);
+            if (!ladder_blocked) ladderStepMulti(&.{ h, mlp_out }, ladder, layer_idx, 1);
         }
 
         if (!self.config.dflash_bound) if (ctx.capture_layers) |cl| {

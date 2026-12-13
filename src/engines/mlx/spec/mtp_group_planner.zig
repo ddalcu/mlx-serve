@@ -2,7 +2,7 @@ const std = @import("std");
 const env = @import("../../../env.zig");
 const testing = std.testing;
 
-pub const MAX_ROWS = 8;
+pub const MAX_ROWS = @import("../../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 pub const MAX_DEPTH = 16;
 pub const MIN_SAMPLES = 3;
 
@@ -147,29 +147,33 @@ pub fn choose(rows: []const Row, provider: anytype) Decision {
         var base: [MAX_ROWS]u8 = @splat(0);
         for (rows, 0..) |row, i| base[i] = @min(width, row.cap);
         consider(rows, provider, base[0..rows.len], baseline, &decision);
-        for (rows, 0..) |row, i| {
-            for ([_]u8{ base[i] -| 1, @min(base[i] + 1, row.cap), 0 }) |near| {
-                var candidate = base;
-                candidate[i] = near;
-                consider(rows, provider, candidate[0..rows.len], baseline, &decision);
-            }
-        }
-        for ([_]bool{ false, true }) |drop| {
-            var scores: [MAX_ROWS]f32 = @splat(0);
-            var order: [MAX_ROWS]usize = undefined;
+        // Wide groups require uniform verify widths, so skip O(N) ragged perturbations past `RAGGED_SEARCH_MAX_ROWS`.
+        const RAGGED_SEARCH_MAX_ROWS: usize = 8;
+        if (rows.len <= RAGGED_SEARCH_MAX_ROWS) {
             for (rows, 0..) |row, i| {
-                order[i] = i;
-                scores[i] = if (drop) 1 - row.history.expected(base[i]) else row.history.expected(@min(width * 2, @min(row.cap, MAX_DEPTH))) - row.history.expected(base[i]);
-            }
-            std.sort.insertion(usize, order[0..rows.len], scores, struct {
-                fn before(values: [MAX_ROWS]f32, a: usize, b: usize) bool {
-                    return values[a] > values[b];
+                for ([_]u8{ base[i] -| 1, @min(base[i] + 1, row.cap), 0 }) |near| {
+                    var candidate = base;
+                    candidate[i] = near;
+                    consider(rows, provider, candidate[0..rows.len], baseline, &decision);
                 }
-            }.before);
-            var candidate = base;
-            for (order[0 .. rows.len - 1]) |i| {
-                candidate[i] = if (drop) 0 else @min(width * 2, @min(rows[i].cap, MAX_DEPTH));
-                consider(rows, provider, candidate[0..rows.len], baseline, &decision);
+            }
+            for ([_]bool{ false, true }) |drop| {
+                var scores: [MAX_ROWS]f32 = @splat(0);
+                var order: [MAX_ROWS]usize = undefined;
+                for (rows, 0..) |row, i| {
+                    order[i] = i;
+                    scores[i] = if (drop) 1 - row.history.expected(base[i]) else row.history.expected(@min(width * 2, @min(row.cap, MAX_DEPTH))) - row.history.expected(base[i]);
+                }
+                std.sort.insertion(usize, order[0..rows.len], scores, struct {
+                    fn before(values: [MAX_ROWS]f32, a: usize, b: usize) bool {
+                        return values[a] > values[b];
+                    }
+                }.before);
+                var candidate = base;
+                for (order[0 .. rows.len - 1]) |i| {
+                    candidate[i] = if (drop) 0 else @min(width * 2, @min(rows[i].cap, MAX_DEPTH));
+                    consider(rows, provider, candidate[0..rows.len], baseline, &decision);
+                }
             }
         }
         if (width >= max_cap) break;
@@ -340,15 +344,50 @@ test "considers bounded width cohorts and zero-width members" {
     try testing.expect(fixture.calls <= 256);
 }
 
-test "declines unmeasured rounds and row counts above eight" {
+test "declines unmeasured rounds and row counts above MAX_ROWS" {
     const history = healthy();
-    const rows: [9]Row = @splat(.{ .history = &history });
+    const rows: [MAX_ROWS + 1]Row = @splat(.{ .history = &history });
     var fixture = Fixture{ .mode = .unknown };
     const decision = choose(rows[0..2], &fixture);
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, decision.widths[0..2]);
     fixture.calls = 0;
     _ = choose(&rows, &fixture);
     try testing.expectEqual(@as(usize, 0), fixture.calls);
+}
+
+test "choose and execution scale to MAX_ROWS and reject MAX_ROWS + 1" {
+    const WideProvider = struct {
+        calls: usize = 0,
+        pub fn price(self: *@This(), widths: []const u8) ?Price {
+            self.calls += 1;
+            if (std.mem.allEqual(u8, widths, 0)) return .{ .ms = 120, .samples = 100 };
+            if (std.mem.allEqual(u8, widths, 1)) return .{ .ms = 150, .samples = 100 };
+            return null;
+        }
+    };
+    const history = healthy();
+    const rows: [MAX_ROWS]Row = @splat(.{ .history = &history, .cap = 4, .latency_ms = std.math.floatMax(f32) });
+    var provider: WideProvider = .{};
+    const decision = choose(&rows, &provider);
+    try testing.expectEqual(@as(usize, MAX_ROWS), decision.n);
+    try testing.expect(std.mem.allEqual(u8, decision.widths[0..MAX_ROWS], 1));
+    try testing.expect(decision.rate > decision.plain_rate);
+    // Wide groups evaluate only plain + uniform base widths (1, 2, 4), staying O(1).
+    try testing.expect(provider.calls <= 6);
+
+    const stale_ok: [MAX_ROWS]bool = @splat(false);
+    const plan = execution(decision.widths[0..MAX_ROWS], &stale_ok);
+    try testing.expectEqual(@as(usize, MAX_ROWS), plan.n);
+    try testing.expectEqual(@as(usize, MAX_ROWS), plan.speculative_n);
+    try testing.expectEqual(@as(usize, 0), plan.plain_n);
+
+    const over_rows: [MAX_ROWS + 1]Row = @splat(.{ .history = &history });
+    provider.calls = 0;
+    try testing.expectEqual(@as(usize, 0), choose(&over_rows, &provider).n);
+    try testing.expectEqual(@as(usize, 0), provider.calls);
+    const over_w: [MAX_ROWS + 1]u8 = @splat(1);
+    const over_stale: [MAX_ROWS + 1]bool = @splat(false);
+    try testing.expectEqual(@as(usize, 0), execution(&over_w, &over_stale).n);
 }
 
 test "a new request starts from the model's calibration, weighted as a prior" {
@@ -535,8 +574,8 @@ test "execution primes fresh hidden before any selected row speculates" {
     try testing.expectEqual(@as(usize, 0), plan.speculative_n);
     try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, plan.plain[0..plan.plain_n]);
     try testing.expectEqualSlices(bool, &.{ false, true, true }, plan.capture[0..3]);
-    const overflow: [9]u8 = @splat(1);
-    const stale: [9]bool = @splat(false);
+    const overflow: [MAX_ROWS + 1]u8 = @splat(1);
+    const stale: [MAX_ROWS + 1]bool = @splat(false);
     try testing.expectEqual(@as(usize, 0), execution(&overflow, &stale).n);
 }
 

@@ -878,7 +878,7 @@ pub fn facts(c: *Config) abi.Parsed {
         .head_module_owned = true,
         // Module archs run only their own MTP head: PLD and drafters are unmeasured here. Flash Next drafts best at
         // the target's own temperature.
-        .policy = .{ .drafter_ok = false, .mtp_group_solo = true, .draft_temperature = 1.0 },
+        .policy = .{ .drafter_ok = false, .mtp_group_solo = false, .draft_temperature = 1.0 },
     };
     p.mtp_coarse_bits = QWEN4_DRAFT_HEAD_BITS;
     p.placeholder_ids = .{

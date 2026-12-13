@@ -128,7 +128,7 @@ const QSA_ATTN_D2SEG_GRID = kernelSource("plugins/qwen4_exp/kernels/qsa_attn_d2s
 pub const QSA_ATTN_D_2SEG_SOURCE = QSA_ATTN_CONSTS ++ QSA_ATTN_D2SEG_GRID ++ QSA_ATTN_D_STRIDES ++ QSA_ATTN_ROW ++
     QSA_ATTN_D_BASES ++ QSA_ATTN_TILE_OPEN ++ QSA_ATTN_D_KLOAD ++ QSA_ATTN_SCORES ++ QSA_ATTN_D_VLOAD ++ QSA_ATTN_TILE_CLOSE;
 
-/// The slot-batched quantized split pass: slot `bb` on grid z, `meta` = {Hq, Hk, KB, then kv length and
+/// The slot-batched quantized split pass: slot `bb` on grid z, `meta` = {Hq, Hk, KB, qL, then kv length and
 /// parent capacity per slot}.
 const QSA_ATTN_SLOTS_GRID = kernelSource("plugins/qwen4_exp/kernels/qsa_attn_slots_grid.metal");
 
@@ -527,7 +527,7 @@ pub fn qsaSparseAttn(
 }
 
 /// `qsaSparseAttn` under an explicit width floor (the batched decode floor for S=1 rows of a batch).
-/// One view and block list per q batch row: 2..4 quantized or 2..12 dense (NAX) S=1 slots share one
+/// One view and block list per q batch row: 2..4 quantized or 2..12 dense (NAX) S=1..15 slots share one
 /// launch, exactly as N solo launches.
 pub fn qsaSparseAttnFloor(
     s: mlx.mlx_stream,
@@ -551,7 +551,7 @@ pub fn qsaSparseAttnFloor(
     // `min_s` keeps a lone decode row on `qsaDecodeGatherAttn` (a batched step lowers it);
     // prefill keeps `gatherQsa256`; a dense cache follows `qsaAttnDenseEnabled`.
     if (!qsaSparseAttnServes(kv_view.has_quant_triple, seq_len, min_s)) return null;
-    if (qs[0] != n or qs[3] != 256 or (n > 1 and seq_len != 1)) return null;
+    if (qs[0] != n or qs[3] != 256 or (n > 1 and (seq_len < 1 or seq_len >= FUSED256_MIN_Q_LEN))) return null;
     if (mlx.mlx_array_dtype(q_rope) != .bfloat16) return null;
     if (mlx.mlx_array_dtype(blocks[0]) != .int32) return null;
     const bs = mlx.getShape(blocks[0]);
@@ -574,20 +574,20 @@ pub fn qsaSparseAttnFloor(
     // Slots: one geometry and dtype, `device`-bound KV buffers. The kernel cannot bind each slot's strides
     // (past Metal's 31) and a lazy view reports contiguous strides until evaluated, so `meta` carries each
     // slot's parent capacity; each slot's KV buffers are row-contiguous and share it on the kv axis.
-    var meta: [3 + 2 * QSA_ATTN_DSLOTS_MAX]i32 = .{ qs[1], h_kv, bs[2] } ++ @as([2 * QSA_ATTN_DSLOTS_MAX]i32, @splat(0));
+    var meta: [4 + 2 * QSA_ATTN_DSLOTS_MAX]i32 = .{ qs[1], h_kv, bs[2], seq_len } ++ @as([2 * QSA_ATTN_DSLOTS_MAX]i32, @splat(0));
     var inputs_arr: [28]mlx.mlx_array = undefined;
     if (n > 1) for (views, blocks, 0..) |*v, blk, i| {
         if (dense and v.has_split_prefix) return null;
         const kin = (if (dense) (if (v.has_quant_triple) null else qsaAttnDenseInputs(v)) else qsaAttnQuantInputs(v)) orelse return null;
         if (blk.ctx == null or mlx.mlx_array_dtype(blk) != .int32 or !std.mem.eql(c_int, mlx.getShape(blk), bs)) return null;
-        if (kin.bits != kvin.bits or kin.gs != kvin.gs or kin.h_kv != h_kv or kin.kv < 1 or v.kv_cap < kin.kv) return null;
+        if (kin.bits != kvin.bits or kin.gs != kvin.gs or kin.h_kv != h_kv or kin.kv < seq_len or v.kv_cap < kin.kv) return null;
         for (kin.arrays[0..kin.n], kvin.arrays[0..kvin.n]) |x, x0| if (mlx.mlx_array_size(x) < 8 or mlx.mlx_array_dtype(x) != mlx.mlx_array_dtype(x0)) return null;
         if (dense) for (kin.arrays[0..2]) |x| {
             if (mlx.arrayStridesIfAvailable(x)) |st| {
                 if (st[3] != 1 or st[2] != 256 or (h_kv > 1 and st[1] != @as(usize, @intCast(v.kv_cap)) * 256)) return null;
             }
         };
-        meta[3 + 2 * i ..][0..2].* = .{ kin.kv, v.kv_cap };
+        meta[4 + 2 * i ..][0..2].* = .{ kin.kv, v.kv_cap };
         if (dense) {
             inputs_arr[3 + 2 * i ..][0..2].* = kin.arrays[0..2].*;
         } else {
@@ -697,12 +697,12 @@ pub fn qsaSparseAttnFloor(
         _ = mlx.mlx_array_free(meta_arr);
     };
     if (n > 1) {
-        // The kernel computes the q and block offsets itself: q [N, Hq, 1, 256] and blocks [N, 1, KB], contiguous.
+        // The kernel computes the q and block offsets itself: q [N, Hq, S, 256] and blocks [N, S, KB], contiguous.
         try mlx.check(mlx.mlx_contiguous(&qc, q_rope, false, s));
         const bvec = mlx.mlx_vector_array_new_data(blocks.ptr, n);
         defer _ = mlx.mlx_vector_array_free(bvec);
         try mlx.check(mlx.mlx_concatenate_axis(&bst, bvec, 0, s));
-        const meta_len: c_int = if (dense) @intCast(meta.len) else 11;
+        const meta_len: c_int = if (dense) @intCast(meta.len) else 12;
         meta_arr = mlx.mlx_array_new_data(&meta, &[_]c_int{meta_len}, 1, .int32);
         inputs_arr[0] = qc;
         inputs_arr[2] = bst;
@@ -738,11 +738,11 @@ pub fn qsaSparseAttnFloor(
     // One bit per arm: width bucket (+4 dense) for one view, bit 8 for the slot launch (+1 dense).
     if (n > 1) {
         if (qsa_attn_engaged_bits.take(8 + @as(u5, @intFromBool(dense)))) {
-            var kv_lo: i32 = meta[3];
-            var kv_hi: i32 = meta[3];
+            var kv_lo: i32 = meta[4];
+            var kv_hi: i32 = meta[4];
             for (1..n) |i| {
-                kv_lo = @min(kv_lo, meta[3 + 2 * i]);
-                kv_hi = @max(kv_hi, meta[3 + 2 * i]);
+                kv_lo = @min(kv_lo, meta[4 + 2 * i]);
+                kv_hi = @max(kv_hi, meta[4 + 2 * i]);
             }
             log.info(
                 "[qsa-attn] engaged (slots={d} S={d} kv={d}..{d} kv-bits={d}/gs{d} gqa={d} bk={d} nsplit={d} tgs={d})\n",
@@ -1614,8 +1614,8 @@ test "qsa sparse attn dense: one fused dispatch replaces the mask arm's op chain
 
 test "qsa sparse attn: the quantized kernel source is pinned" {
     // A change to these bytes owes an old-vs-new bit-identity run of the split outputs (pacc, pml).
-    try std.testing.expectEqual(@as(usize, 8886), QSA_ATTN_Q_SOURCE.len);
-    try std.testing.expectEqual(@as(u32, 2181800867), std.hash.Crc32.hash(QSA_ATTN_Q_SOURCE));
+    try std.testing.expectEqual(@as(usize, 9000), QSA_ATTN_Q_SOURCE.len);
+    try std.testing.expectEqual(@as(u32, 3201840736), std.hash.Crc32.hash(QSA_ATTN_Q_SOURCE));
     try std.testing.expectEqual(@as(u32, 4256800642), std.hash.Crc32.hash(QSA_ATTN_MERGE_SOURCE));
 }
 

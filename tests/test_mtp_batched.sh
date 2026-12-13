@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Concurrent MTP users on one model: every stream's greedy output at a FIXED draft depth
-# must be byte-identical to its solo run (the byte bar for spec decode), whether the
-# rounds ride one batched verify (qwen3_5 dense/MoE) or interleave with their own head
-# state (qwen4_exp). Four streams ride ONE batched verify where a matmul2d verify tile is
-# live (M4/M5 families) and the plain batched tick elsewhere; either way they match solo.
+# must match its solo run (near-ties acquitted on the batched verify), with all lanes
+# riding one batched verify (qwen3_5 dense/MoE and qwen4_exp). Four streams ride ONE
+# batched verify on Qwen4 and where a matmul2d verify tile is live (M4/M5 families), and
+# the plain batched tick elsewhere; either way they match solo.
 # Usage: MTP_BATCHED_MODEL=<dir with an MTP head> ./tests/test_mtp_batched.sh [port]
 set -u
 source "$(dirname "$0")/lib/server.sh"
@@ -17,29 +17,25 @@ LOG=$(mktemp); OUT=$(mktemp -d)
 MLX_SERVE_ROUND_COST_PERSIST=0 "$BINARY" --mtp-min-depth 2 --mtp-max-depth 2 --model "$MODEL" --serve --port "$PORT" --no-pld --mtp --max-concurrent 8 --prefix-cache-entries 0 > "$LOG" 2>&1 &
 PID=$!; trap 'kill $PID 2>/dev/null; wait $PID 2>/dev/null; rm -rf "$LOG" "$OUT"' EXIT
 srv_wait_health "$BASE" 240 1 || { echo -e "${RED}FAIL${NC} server did not start"; tail -20 "$LOG"; exit 1; }
-IS_QWEN4=$(python3 -c "import json,sys; print(1 if json.load(open(sys.argv[1]+'/config.json')).get('model_type')=='qwen4_exp' else 0)" "$MODEL")
+IS_QWEN4=$(python3 -c "import json,sys; print(1 if json.load(open(sys.argv[1]+'/config.json')).get('model_type') in ('qwen4_exp','qwen4_exp_text','qwen4','qwen4_text','qwen4_moe','qwen4_moe_text') else 0)" "$MODEL")
 
 P=("Write a short essay about the history of quantum computing." "Explain how a compiler turns source code into machine code." "Describe the water cycle for a graduate seminar." "Summarize the causes of the French revolution.")
 req() { python3 -c "import json,sys; print(json.dumps({'model':'mlx-serve','messages':[{'role':'user','content':sys.argv[1]}],'max_tokens':150,'temperature':0}))" "$1" |
     curl -s -m 900 -X POST -H 'Content-Type: application/json' -d @- "$BASE/v1/chat/completions" |
     python3 -c "import sys,json; j=json.load(sys.stdin); print(j['choices'][0]['message']['content'])"; }
 
-# qwen4 rounds stay solo and two of them interleave; three go plain (a B=3 tick).
-N=$([ "$IS_QWEN4" = 1 ] && echo 2 || echo 3); LAST=$((N-1))
+N=3; LAST=$((N-1))
 req "${P[0]}" > /dev/null
 for i in $(seq 0 $LAST); do req "${P[$i]}" > "$OUT/solo$i"; done
 pids=(); for i in $(seq 0 $LAST); do req "${P[$i]}" > "$OUT/conc$i" & pids+=($!); done; wait "${pids[@]}"
 # A batched verify is a B>1 forward: like the plain batched tick it is not bit-identical
 # to serial, so a divergence is acquitted at a serial top-2 gap <= 0.15 nats (the MTP
-# equivalence bar). qwen4 rounds are solo forwards and must match byte for byte.
+# equivalence bar).
 fail=0
 # check_streams <prefix> <last index>: every "$OUT/<prefix>$i" against "$OUT/solo$i".
 check_streams() {
 for i in $(seq 0 $2); do
     if cmp -s "$OUT/solo$i" "$OUT/$1$i"; then continue; fi
-    if [ "$IS_QWEN4" = 1 ]; then
-        echo -e "${RED}FAIL${NC} stream $i ($1) differs from its solo run"; diff "$OUT/solo$i" "$OUT/$1$i" | head -6; fail=1; continue
-    fi
     gap=$(python3 - "$BASE" "${P[$i]}" "$OUT/solo$i" "$OUT/$1$i" <<'PYEOF'
 import sys, json, urllib.request
 base, prompt, solo, conc = sys.argv[1], sys.argv[2], open(sys.argv[3]).read(), open(sys.argv[4]).read()
@@ -67,24 +63,17 @@ done
 }
 check_streams conc $LAST
 [ "$fail" = 0 ] && echo -e "${GREEN}PASS${NC} $N concurrent MTP streams match solo (fixed depth 2; near-ties acquitted on the batched verify)"
-if [ "$IS_QWEN4" = 1 ]; then
-    grep -q "gdn batched verify engaged" "$LOG" && { echo -e "${RED}FAIL${NC} qwen4 rounds must stay solo (no batched verify yet)"; fail=1; }
-    [ "$fail" = 0 ] && echo -e "${GREEN}PASS${NC} qwen4 MTP users interleave on their own head state"
-else
-    grep -q "gdn batched verify engaged" "$LOG" || { echo -e "${RED}FAIL${NC} no batched verify engaged"; fail=1; }
-    [ "$fail" = 0 ] && echo -e "${GREEN}PASS${NC} batched verify engaged: $(grep -o 'gdn batched verify engaged.*' "$LOG" | head -1)"
-fi
+grep -q "gdn batched verify engaged" "$LOG" || { echo -e "${RED}FAIL${NC} no batched verify engaged"; fail=1; }
+[ "$fail" = 0 ] && echo -e "${GREEN}PASS${NC} batched verify engaged: $(grep -o 'gdn batched verify engaged.*' "$LOG" | head -1)"
 
 [ -s "$OUT/solo3" ] || req "${P[3]}" > "$OUT/solo3"
 pids=(); for i in 0 1 2 3; do req "${P[$i]}" > "$OUT/crowd$i" & pids+=($!); done; wait "${pids[@]}"
 for i in 0 1 2 3; do [ -s "$OUT/crowd$i" ] || { echo -e "${RED}FAIL${NC} crowd stream $i returned nothing"; fail=1; }; done
-if [ "$IS_QWEN4" = 0 ]; then
-    check_streams crowd 3
-    if grep -q "NAX verify lane engaged" "$LOG"; then
-        grep -q "gdn batched verify engaged (slots=4" "$LOG" || { echo -e "${YELLOW}NOT RUN${NC} the four MTP streams never shared one batched verify"; }
-    else
-        grep -q "gdn batched decode engaged (slots=4)" "$LOG" || { echo -e "${YELLOW}NOT RUN${NC} the four MTP streams never overlapped into one plain batched tick"; }
-    fi
+check_streams crowd 3
+if [ "$IS_QWEN4" = 1 ] || grep -q "NAX verify lane engaged" "$LOG"; then
+    grep -q "gdn batched verify engaged (slots=4" "$LOG" || { echo -e "${RED}FAIL${NC} the four MTP streams never shared one batched verify"; fail=1; }
+else
+    grep -q "gdn batched decode engaged (slots=4)" "$LOG" || { echo -e "${RED}FAIL${NC} the four MTP streams never overlapped into one plain batched tick"; fail=1; }
 fi
 [ "$fail" = 0 ] && echo -e "${GREEN}PASS${NC} four MTP streams match solo (crowd arm): $(grep -o 'gdn batched verify engaged (slots=4.*' "$LOG" | head -1)"
 grep -ciE "panic|Segmentation" "$LOG" | grep -q "^0$" || { echo -e "${RED}FAIL${NC} server log has a crash"; fail=1; }

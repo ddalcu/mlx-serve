@@ -680,13 +680,14 @@ const Split = struct {
     }
 };
 
-/// The batched decode step's split pass: 2..4 affine or 2..12 dense bf16 slots of one token, each over its
-/// own cache (rows = width, n = slot 0's kv, each later slot 37 keys longer, k = slots). Each slot is held
-/// to `Split`'s check on its share of the outputs.
+/// The batched decode/verify step's split pass: 2..4 affine or 2..12 dense bf16 slots of `q_len` tokens, each over
+/// its own cache (rows = width, n = slot 0's kv, each later slot 37 keys longer, k = slots). Each slot is held to
+/// `Split`'s check on its share of the outputs.
 const Slots = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     kv: Kv,
+    q_len: usize = 1,
     shape: Shape = undefined,
     slot: [sparse.QSA_ATTN_DSLOTS_MAX]Split,
     args: [28]mlx.mlx_array = undefined,
@@ -695,10 +696,15 @@ const Slots = struct {
     msg: [300]u8 = undefined,
 
     fn init(a: std.mem.Allocator, kv: Kv) Slots {
+        return initSeq(a, kv, 1);
+    }
+
+    fn initSeq(a: std.mem.Allocator, kv: Kv, q_len: usize) Slots {
         var s: Slots = .{
             .rig = metal.Rig.init(a),
             .launch = if (kv == .dense) &dslots_launch else &slots_launch,
             .kv = kv,
+            .q_len = q_len,
             .slot = undefined,
         };
         for (&s.slot) |*x| x.* = Split.init(a, kv);
@@ -723,17 +729,18 @@ const Slots = struct {
         self.rig.deinit();
     }
 
-    fn slotShape(shape: Shape, i: usize) Shape {
-        return .{ .rows = 1, .n = shape.n + 37 * i, .k = shape.rows };
+    fn slotShape(self: *const Slots, shape: Shape, i: usize) Shape {
+        return .{ .rows = self.q_len, .n = shape.n + 37 * i, .k = shape.rows };
     }
 
     pub fn geometry(self: *const Slots, shape: Shape) ?metal.Geometry {
         // The block lists bind as one array: under 8 elements MLX would pass it by value.
-        if (shape.k < 2 or shape.k > self.maxSlots() or shape.rows < 1 or shape.rows * shape.k < 8 or shape.n < 1) return null;
+        if (shape.k < 2 or shape.k > self.maxSlots() or shape.rows < 1 or self.q_len < 1 or self.q_len > 15 or self.q_len * shape.rows * shape.k < 8 or shape.n < self.q_len) return null;
         const n: c_int = @intCast(shape.k);
-        var g = metal.Geometry{ .grid = .{ 32, HK * NSG, n * @as(c_int, NS) }, .tg = .{ 32, NSG, 1 } };
-        g.out(&.{ n * HQ, 1, @as(c_int, NS), BD }, .float32);
-        g.out(&.{ n * HQ, 1, @as(c_int, NS), 2 }, .float32);
+        const ql: c_int = @intCast(self.q_len);
+        var g = metal.Geometry{ .grid = .{ ql * 32, HK * NSG, n * @as(c_int, NS) }, .tg = .{ 32, NSG, 1 } };
+        g.out(&.{ n * HQ, ql, @as(c_int, NS), BD }, .float32);
+        g.out(&.{ n * HQ, ql, @as(c_int, NS), 2 }, .float32);
         g.dtype("T", .bfloat16);
         g.int("NSG", NSG);
         g.int("BK", @as(c_int, BK));
@@ -746,37 +753,40 @@ const Slots = struct {
         return g;
     }
 
-    /// Each slot filled as `Split` fills one token; q and the block lists bound stacked, each slot's cache arrays
-    /// after them (an absent slot repeats slot 0's), then `meta`: Hq, Hk, the width, each slot's kv and capacity.
+    /// Each slot filled as `Split` fills `q_len` tokens; q and the block lists bound stacked, each slot's cache
+    /// arrays after them (an absent slot repeats slot 0's), then `meta`: Hq, Hk, KB, qL, each slot's kv and capacity.
     pub fn prepare(self: *Slots, shape: Shape, fill: spec.Fill, seed: u64) !bool {
         if (self.geometry(shape) == null) return false;
         self.shape = shape;
         const a = self.rig.a;
         const n = shape.k;
+        const ql = self.q_len;
         const ps = self.perSlot();
-        for (self.slot[0..n], 0..) |*x, i| try x.fillHost(slotShape(shape, i), fill, seed +% i);
+        const q_per_slot = HQ * ql * BD;
+        const blk_per_slot = ql * shape.rows;
+        for (self.slot[0..n], 0..) |*x, i| try x.fillHost(self.slotShape(shape, i), fill, seed +% i);
         self.rig.reset();
         for (&self.views) |*x| if (x.ctx != null) {
             _ = mlx.mlx_array_free(x.*);
             x.* = .{ .ctx = null };
         };
-        const q = try a.alloc(f64, n * HQ * BD);
+        const q = try a.alloc(f64, n * q_per_slot);
         defer a.free(q);
-        const blocks = try a.alloc(f64, n * shape.rows);
+        const blocks = try a.alloc(f64, n * blk_per_slot);
         defer a.free(blocks);
-        var meta_buf: [3 + 2 * sparse.QSA_ATTN_DSLOTS_MAX]f64 = @splat(0);
-        const meta = meta_buf[0 .. if (self.kv == .dense) meta_buf.len else 11];
-        meta[0..3].* = .{ HQ, HK, @floatFromInt(shape.rows) };
+        var meta_buf: [4 + 2 * sparse.QSA_ATTN_DSLOTS_MAX]f64 = @splat(0);
+        const meta = meta_buf[0 .. if (self.kv == .dense) meta_buf.len else 12];
+        meta[0..4].* = .{ HQ, HK, @floatFromInt(shape.rows), @floatFromInt(ql) };
         for (self.slot[0..n], 0..) |*x, i| {
-            @memcpy(q[i * HQ * BD ..][0 .. HQ * BD], x.q);
-            @memcpy(blocks[i * shape.rows ..][0..shape.rows], x.blocks);
+            @memcpy(q[i * q_per_slot ..][0..q_per_slot], x.q);
+            @memcpy(blocks[i * blk_per_slot ..][0..blk_per_slot], x.blocks);
             _ = try x.bindCaches(&self.rig, self.views[ps * i ..][0..ps], self.args[3 + ps * i ..][0..ps]);
-            meta[3 + 2 * i ..][0..2].* = .{ @floatFromInt(x.shape.n), @floatFromInt(x.cap()) };
+            meta[4 + 2 * i ..][0..2].* = .{ @floatFromInt(x.shape.n), @floatFromInt(x.cap()) };
         }
         for (n..self.maxSlots()) |i| @memcpy(self.args[3 + ps * i ..][0..ps], self.args[3 .. 3 + ps]);
-        self.args[0] = try self.rig.input(.bfloat16, &.{ @intCast(n), HQ, 1, BD }, q);
+        self.args[0] = try self.rig.input(.bfloat16, &.{ @intCast(n), HQ, @intCast(ql), BD }, q);
         self.args[1] = try self.rig.input(.float32, &.{1}, &.{SCALE});
-        self.args[2] = try self.rig.input(.int32, &.{ @intCast(n), 1, @intCast(shape.rows) }, blocks);
+        self.args[2] = try self.rig.input(.int32, &.{ @intCast(n), @intCast(ql), @intCast(shape.rows) }, blocks);
         self.args[27] = try self.rig.input(.int32, &.{@intCast(meta.len)}, meta);
         return true;
     }
@@ -785,8 +795,8 @@ const Slots = struct {
         try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
     }
 
-    fn per(_: *const Slots) [2]usize {
-        return .{ HQ * NS * BD, HQ * NS * 2 };
+    fn per(self: *const Slots) [2]usize {
+        return .{ HQ * self.q_len * NS * BD, HQ * self.q_len * NS * 2 };
     }
 
     pub fn count(self: *const Slots) usize {
@@ -840,8 +850,9 @@ const Slots = struct {
         try mlx.check(mlx.mlx_array_set(&pa, self.rig.output(0)));
         try mlx.check(mlx.mlx_array_set(&pm, self.rig.output(1)));
         const n: c_int = @intCast(self.shape.k);
-        var g = metal.Geometry{ .grid = .{ BD, 1, n * HQ }, .tg = .{ BD, 1, 1 } };
-        g.out(&.{ n, HQ, 1, BD }, .bfloat16);
+        const ql: c_int = @intCast(self.q_len);
+        var g = metal.Geometry{ .grid = .{ BD, ql, n * HQ }, .tg = .{ BD, 1, 1 } };
+        g.out(&.{ n, HQ, ql, BD }, .bfloat16);
         g.dtype("T", .bfloat16);
         try self.rig.launch(&merge_launch, g, &.{ pa, pm });
         const ours = try a.dupe(u8, self.rig.outputBytes());
@@ -863,7 +874,7 @@ const Slots = struct {
             blocks[i] = mlx.mlx_array_new();
             const k: c_int = @intCast(self.shape.rows);
             const ii: c_int = @intCast(i);
-            try mlx.check(mlx.mlx_slice(&blocks[i], self.args[2], &[_]c_int{ ii, 0, 0 }, 3, &[_]c_int{ ii + 1, 1, k }, 3, &[_]c_int{ 1, 1, 1 }, 3, st));
+            try mlx.check(mlx.mlx_slice(&blocks[i], self.args[2], &[_]c_int{ ii, 0, 0 }, 3, &[_]c_int{ ii + 1, ql, k }, 3, &[_]c_int{ 1, 1, 1 }, 3, st));
         }
         const y = (try sparse.qsaSparseAttnFloor(st, self.args[0], views[0..self.shape.k], blocks[0..self.shape.k], RATIO, SCALE, 1)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
@@ -1089,22 +1100,28 @@ pub fn register(set: *kc.Set) !void {
         }, null);
     }
     inline for (.{ Kv.dense, Kv.q8, Kv.q4 }) |kv| {
-        try set.add(Slots, .init(set.a, kv), .{
-            .name = "qsa_attn split slots " ++ switch (kv) {
-                .dense => "bf16 cache (batched decode, 16 splits)",
-                .q8 => "8-bit cache (g64) (batched decode, 16 splits)",
-                .q4 => "4-bit cache (g64) (batched decode, 16 splits)",
-            },
-            .accum = .f32,
-            .depth = noDepth,
-            .out = .f32,
-            // Two to twelve dense slots or two to four affine slots of one token, just past the budget and deep in a long cache.
-            .served = if (kv == .dense)
-                &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 4 }, .{ .rows = 512, .n = 2052, .k = 12 } }
-            else
-                &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 3 }, .{ .rows = 512, .n = 2052, .k = 4 } },
-            .known = nan_split,
-        }, null);
+        inline for (.{ 1, 2, 4 }) |ql| {
+            try set.add(Slots, .initSeq(set.a, kv, ql), .{
+                .name = "qsa_attn split slots " ++ switch (kv) {
+                    .dense => "bf16 cache",
+                    .q8 => "8-bit cache (g64)",
+                    .q4 => "4-bit cache (g64)",
+                } ++ std.fmt.comptimePrint(" (S={d}, 16 splits)", .{ql}),
+                .accum = .f32,
+                .depth = noDepth,
+                .out = .f32,
+                .served = if (kv == .dense)
+                    (if (ql == 1)
+                        &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 4 }, .{ .rows = 512, .n = 2052, .k = 12 } }
+                    else
+                        &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 2052, .k = 4 } })
+                else if (ql == 1)
+                    &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 3 }, .{ .rows = 512, .n = 2052, .k = 4 } }
+                else
+                    &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 2052, .k = 4 } },
+                .known = nan_split,
+            }, null);
+        }
     }
     try set.add(Merge, .init(set.a), .{
         .name = "qsa_attn merge (16 splits)",
@@ -1195,23 +1212,28 @@ test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cac
         }
     }
     inline for (.{ Kv.q8, Kv.q4 }) |kv| {
-        var p = Slots.init(a, kv);
-        defer p.deinit();
-        for ([_]usize{ 2, 4 }) |n| {
-            try std.testing.expect(try p.prepare(.{ .rows = 512, .n = 2100, .k = n }, .random, n));
-            const got = try p.chained();
-            defer a.free(got[0]);
-            try std.testing.expectEqualSlices(u8, got[1], got[0]);
+        for ([_]usize{ 1, 2, 4 }) |ql| {
+            var p = Slots.initSeq(a, kv, ql);
+            defer p.deinit();
+            for ([_]usize{ 2, 4 }) |n| {
+                try std.testing.expect(try p.prepare(.{ .rows = 512, .n = 2100, .k = n }, .random, n + ql * 17));
+                const got = try p.chained();
+                defer a.free(got[0]);
+                try std.testing.expectEqualSlices(u8, got[1], got[0]);
+            }
         }
     }
     if (device.naxAvailable()) {
-        var p = Slots.init(a, .dense);
-        defer p.deinit();
-        for ([_]usize{ 2, 4, 12 }) |n| {
-            try std.testing.expect(try p.prepare(.{ .rows = 512, .n = 2100, .k = n }, .random, n));
-            const got = try p.chained();
-            defer a.free(got[0]);
-            try std.testing.expectEqualSlices(u8, got[1], got[0]);
+        for ([_]usize{ 1, 2, 4 }) |ql| {
+            var p = Slots.initSeq(a, .dense, ql);
+            defer p.deinit();
+            const ns: []const usize = if (ql == 1) &[_]usize{ 2, 4, 12 } else &[_]usize{ 2, 4 };
+            for (ns) |n| {
+                try std.testing.expect(try p.prepare(.{ .rows = 512, .n = 2100, .k = n }, .random, n + ql * 23));
+                const got = try p.chained();
+                defer a.free(got[0]);
+                try std.testing.expectEqualSlices(u8, got[1], got[0]);
+            }
         }
     }
 }
@@ -1221,16 +1243,21 @@ test "kernel contract qwen4_exp: qsa_attn dense slots passes gates 1-4" {
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();
-    try set.add(Slots, .init(a, .dense), .{
-        .name = "qsa_attn split slots bf16 cache (batched decode, 16 splits)",
-        .accum = .f32,
-        .depth = noDepth,
-        .out = .f32,
-        .served = &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 4 }, .{ .rows = 512, .n = 2052, .k = 12 } },
-        .known = nan_split,
-    }, null);
+    inline for (.{ 1, 2, 4 }) |ql| {
+        try set.add(Slots, .initSeq(a, .dense, ql), .{
+            .name = std.fmt.comptimePrint("qsa_attn split slots bf16 cache (S={d}, 16 splits)", .{ql}),
+            .accum = .f32,
+            .depth = noDepth,
+            .out = .f32,
+            .served = if (ql == 1)
+                &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 4 }, .{ .rows = 512, .n = 2052, .k = 12 } }
+            else
+                &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 2052, .k = 4 } },
+            .known = nan_split,
+        }, null);
+    }
     var t: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
-    try std.testing.expectEqual(@as(usize, 1), t.passed);
+    try std.testing.expectEqual(@as(usize, 3), t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 }

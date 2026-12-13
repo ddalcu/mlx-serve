@@ -706,8 +706,12 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     slot.legacy_gen = gen;
     // The last chunks' transient is freed AFTER the loop's own per-chunk clear, so it
     // parks in MLX's pool up to the cap and the first decode tick allocates on top of
-    // it. Returned once here, at the handover — long-context gate only.
-    if (slot.legacy_gen) |*g| g.clearPoolBeforeDecode();
+    // it. Returned once here at the handover of a long prefill when no batch is decoding.
+    if (slot.legacy_gen) |*g| {
+        if (g.prompt_tokens >= 4096 and @import("batching/verdict.zig").liveDecodingCount(sch) == 0) {
+            g.clearPoolBeforeDecode();
+        }
+    }
     // The conn thread's `cached_tokens` counted against `xfm.cache` (legacy
     // global cache) which the slot doesn't use. The slot's `cached_tokens`
     // is the hot-cache match (or 0 if the hot cache missed / isn't

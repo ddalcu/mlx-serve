@@ -2,7 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 
 pub const MAX_WIDTH: u32 = 16;
-pub const MAX_GROUP_ROWS: u32 = 8;
+pub const MAX_GROUP_ROWS: u32 = @import("../../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 const N_BUCKETS = 9;
 pub const MIN_SAMPLES: u32 = 3;
 pub const BETA: f32 = 0.10;

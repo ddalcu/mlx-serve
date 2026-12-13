@@ -214,6 +214,9 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
     if (commit_cache) commitSlotIfApplicable(sch, slot);
+    if (slot.ssm_entries) |entries| {
+        if (slot.model.transformer) |xfm| xfm.ssmGroupDrop(entries);
+    }
     releasePluginSlot(slot);
     if (commit_cache) publishHotCacheResidency(sch);
     // Restore by move: a slot that ended without committing still holds its checkout, and
@@ -251,7 +254,7 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     // MLX parks freed buffers in a size-keyed pool rather than releasing them —
     // so without this a short turn hands everything it stranded to the next one
     // and the process footprint ratchets across a session (issue #110).
-    if (finishReturnsPool(sch)) _ = mlx.mlx_clear_cache();
+    if (finishReturnsPool(sch) and !(if (slot.model.transformer) |x| x.hasWarmSsmPool() else false)) _ = mlx.mlx_clear_cache();
 }
 
 /// The last finisher returns the pool: company still decoding would re-allocate it on its next tick.
