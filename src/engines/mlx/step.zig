@@ -392,9 +392,19 @@ const COLD_PREFILL_TICK_CAP: usize = 16;
 /// for short-suffix batched-prefill groups fitting within `prefillGroupMaxTokens()`, capped at
 /// `COLD_PREFILL_TICK_CAP` (16) otherwise so cold long prompts stay wave-paced.
 fn tickAdmitCap(facts: []const prefill_rows.Fact) usize {
-    var order: [MAX_BATCH_ROWS]usize = undefined;
     const n = @min(facts.len, MAX_BATCH_ROWS);
-    const group_n = prefill_rows.groupOrder(facts[0..n], order[0..n]);
+    const lead = for (facts[0..n]) |f| {
+        if (f.eligible) break f.model;
+    } else return @min(n, COLD_PREFILL_TICK_CAP);
+    const max_tokens = prefill_rows.prefillGroupMaxTokens();
+    var group_n: usize = 0;
+    var tokens: usize = 0;
+    for (facts[0..n]) |f| {
+        if (f.eligible and f.model == lead and (group_n < prefill_rows.GROUP_MIN_ROWS or tokens + f.tail <= max_tokens)) {
+            group_n += 1;
+            tokens += f.tail;
+        }
+    }
     return @min(n, @max(COLD_PREFILL_TICK_CAP, group_n));
 }
 
