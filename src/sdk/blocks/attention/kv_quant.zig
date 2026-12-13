@@ -34,6 +34,12 @@ pub const KVQuantConfig = struct {
     /// scale+bias pair along the last axis. mlx-c convention is 64 for
     /// 4-bit and 8-bit weights; we match that.
     group_size: u32,
+    /// Allotrope anchor policy (arXiv:2612.14202): when `anchor_layers > 0`,
+    /// the first and last that many attention layers store `anchor_bits`
+    /// (0 = dense) while the middle keeps `bits`. Applies only over an
+    /// affine base scheme; resolution is `KVCache.layerConfig`.
+    anchor_bits: u8 = 0,
+    anchor_layers: u16 = 0,
 
     pub const dense: KVQuantConfig = .{ .scheme = .off, .bits = 0, .group_size = 0 };
 

@@ -379,6 +379,10 @@ fn printUsage(io: std.Io) void {
         \\                        off (default), 4, 8     — affine group quant.
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
+        \\  --kv-anchor <b>:<n>   Allotrope anchor policy (arXiv:2612.14202):
+        \\                        the first and last <n> attention layers store
+        \\                        <b> bits (0 = dense), the middle keeps the
+        \\                        --kv-quant base. Requires --kv-quant 4|8.
         \\  --ablation-profiles <dir> --ablation-key-file <path>
         \\                      Per-request directional ablation (docs/api.md);
         \\                        the key file is 0600, at least 32 bytes.
@@ -1289,7 +1293,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--llama-ubatch") and i + 1 < args.len) {
             i += 1;
             server_mod.llama_settings.ubatch = parseLlamaInt(args[i], "--llama-ubatch", 0, 8192);
-
         } else if (std.mem.eql(u8, args[i], "--ssm-checkpoint-stride") and i + 1 < args.len) {
             // Phase 1 (perf-plan): per-position SSM/conv state snapshots during
             // chunked prefill enable multi-turn warm reuse on hybrid SSM
@@ -1398,6 +1401,23 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--kv-quant: expected one of {{off, 4, 8}}; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             }
+        } else if (std.mem.eql(u8, args[i], "--kv-anchor") and i + 1 < args.len) {
+            // Allotrope (arXiv:2612.14202) anchor layers: "<bits>:<layers>" —
+            // first and last <layers> attention layers store <bits>
+            // (0 = dense) while the middle keeps the --kv-quant base.
+            i += 1;
+            const sep = std.mem.indexOfScalar(u8, args[i], ':') orelse {
+                log.err("--kv-anchor: expected <bits>:<layers>; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            const abits = std.fmt.parseInt(u8, args[i][0..sep], 10) catch 255;
+            const alayers = std.fmt.parseInt(u16, args[i][sep + 1 ..], 10) catch 0;
+            if ((abits != 0 and abits != 4 and abits != 8) or alayers == 0) {
+                log.err("--kv-anchor: expected <bits>:<layers> with bits in {{0, 4, 8}} and layers > 0; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            }
+            kv_quant_config.anchor_bits = abits;
+            kv_quant_config.anchor_layers = alayers;
         } else if (std.mem.eql(u8, args[i], "--engine") and i + 1 < args.len) {
             i += 1;
             if (std.mem.eql(u8, args[i], "auto")) {
@@ -1787,6 +1807,16 @@ pub fn main(init: std.process.Init) !void {
     switch (kv_quant_config.scheme) {
         .off => log.info("[args] kv-quant: off\n", .{}),
         .affine => log.info("[args] kv-quant: affine {d}-bit (group={d})\n", .{ kv_quant_config.bits, kv_quant_config.group_size }),
+    }
+    if (kv_quant_config.anchor_layers > 0) {
+        if (kv_quant_config.scheme != .affine) {
+            log.err("--kv-anchor requires an affine --kv-quant base (4 or 8)\n", .{});
+            std.process.exit(1);
+        }
+        log.info("[args] kv-anchor: first+last {d} layers at {s} (Allotrope anchor policy)\n", .{
+            kv_quant_config.anchor_layers,
+            if (kv_quant_config.anchor_bits == 0) "dense" else if (kv_quant_config.anchor_bits == 4) "affine 4-bit" else "affine 8-bit",
+        });
     }
     log.info("[args] kv-attn-mode: {s}\n", .{@tagName(kv_attn_mode)});
     server_mod.g_ablation = ablation_api.launch(allocator, io, ablation_profiles, ablation_key_file) catch std.process.exit(1);
