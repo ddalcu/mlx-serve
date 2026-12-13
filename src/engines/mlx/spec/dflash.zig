@@ -121,6 +121,11 @@ pub const DflashPol = struct {
 /// this round's window. See spec/dflash/vocab_window.zig — verify always
 /// projects the full head, so the subset only shapes what gets proposed.
 fn draftVocabWindow(self: *Generator, model: *const dflash_mod.DflashModel, xfm: *const Transformer) dflash_mod.vocab_window.DraftVocabWindow {
+    // Opt-in (--dflash-vocab-window): on the MLX op-graph path the sliced
+    // draft head measured a small net loss on every Mac arm run so far —
+    // the row savings do not cover the narrower proposal vocab's acceptance
+    // hit. refract's win is on its own Metal kernels.
+    if (!transformer_mod.cli().dflash_vocab_window) return .full;
     if (self.dflash_vocab == null) {
         self.dflash_vocab = dflash_mod.vocab_window.AdaptiveDraftVocabController.init(model.draftHeadVocab(xfm), &.{});
         self.dflash_vocab.?.observePromptTail(self.prompt_ids_owned);

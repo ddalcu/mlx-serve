@@ -98,6 +98,7 @@ pub fn apply(f: *const host.Flags) void {
     generate_mod.prefillCli().machine_cap = @import("admission/prefill_chunk.zig").autoPrefillChunkCap(@import("../../mlx/ffi.zig").cudaAvailable());
     scheduler_mod.prefill_decode_share = f.prefill_decode_share;
     @import("transformer.zig").cli().mtp_head_kv_quant = f.mtp_head_kv_quant;
+    @import("transformer.zig").cli().dflash_vocab_window = f.dflash_vocab_window;
     generate_mod.mtp_acceptance_default = f.mtp_acceptance;
     // Recall: the launch flags become the store's Shared state, once, here.
     @import("spec/recall.zig").applyFlags(f);

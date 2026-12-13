@@ -7,6 +7,11 @@
 //! subset can only change which tokens the drafter PROPOSES — never what
 //! the target accepts. Lossless by construction for greedy and stochastic
 //! spec-decode alike.
+//!
+//! Opt-in: engages only under `--dflash-vocab-window`. On the MLX op-graph
+//! path the sliced head measured a small net loss on every Mac arm run so
+//! far — the row savings do not cover the narrower proposal vocab's
+//! acceptance hit — so it stays off unless an operator asks for it.
 
 const std = @import("std");
 

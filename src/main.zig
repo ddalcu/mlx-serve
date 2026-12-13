@@ -354,6 +354,12 @@ fn printUsage(io: std.Io) void {
         \\                        its target probability. Greedy requests are
         \\                        unchanged. A model's "mtp_greedy_tail" in
         \\                        model-settings.json outranks it. Default off.
+        \\  --dflash-vocab-window
+        \\                        Opt-in adaptive draft-vocab window for the
+        \\                        DFlash draft head: it proposes only a
+        \\                        frequent-token prefix plus the special-token
+        \\                        tail (verify always projects the full head,
+        \\                        so acceptance stays lossless). Default off.
         \\  --max-mtp-ctx <n>   Keep MTP speculative decoding OFF past <n>
         \\                        context tokens (default: 0 = no ceiling).
         \\                        A verify row is BYTES, so on a long-context
@@ -829,6 +835,7 @@ pub fn main(init: std.process.Init) !void {
     var enable_mtp = true; // Qwen native MTP head (auto when sidecar present; --no-mtp to disable)
     var mtp_forced = false;
     var mtp_head_kv_quant = false;
+    var dflash_vocab_window = false;
     var mtp_typical_raw: ?[]const u8 = null;
     var mtp_tokenv3_raw: ?[]const u8 = null;
     var kv_quant_config: KVQuantConfig = KVQuantConfig.dense;
@@ -1090,6 +1097,8 @@ pub fn main(init: std.process.Init) !void {
             mtp_forced = true;
         } else if (std.mem.eql(u8, args[i], "--mtp-head-kv-quant")) {
             mtp_head_kv_quant = true;
+        } else if (std.mem.eql(u8, args[i], "--dflash-vocab-window")) {
+            dflash_vocab_window = true;
         } else if (std.mem.eql(u8, args[i], "--ple-gpu")) {
             engine_flags.ple_gpu = .on;
         } else if (std.mem.eql(u8, args[i], "--no-ple-gpu")) {
@@ -1472,6 +1481,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     engine_flags.mtp_head_kv_quant = mtp_head_kv_quant;
+    engine_flags.dflash_vocab_window = dflash_vocab_window;
     engine_flags.mtp_acceptance = mtp_acceptance.parse(mtp_typical_raw, mtp_tokenv3_raw) catch |err| {
         log.err("MTP acceptance settings: {s} (--mtp-typical needs d > 0; --mtp-tokenv3 needs 0 <= a <= 1; choose one)\n", .{@errorName(err)});
         std.process.exit(1);
