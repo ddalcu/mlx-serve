@@ -165,8 +165,14 @@ P=$(api /api/ps | python3 -c 'import sys,json;m=json.load(sys.stdin)["models"];p
 [ "${P:-0}" -ge 1 ] && ok "/api/ps resident models ($P)" || bad "/api/ps"
 
 # ── 13. /api/pull fast-path: model already on disk -> success, no network ──
-api /api/pull -X POST -d '{"model":"qwen3.5:0.8b"}' > $T/ollama_pull.ndjson
-grep -q '"status":"success' $T/ollama_pull.ndjson && ok "/api/pull already-present fast path" || bad "/api/pull ($(head -c 200 $T/ollama_pull.ndjson))"
+# Steps 13 and 16 name qwen3.5:0.8b, so they need it in the model dir; without it the pull goes to the network.
+SMALL="$HOME/.mlx-serve/models/mlx-community/Qwen3.5-0.8B-MLX-4bit"
+if [ -d "$SMALL" ]; then
+  api /api/pull -X POST -d '{"model":"qwen3.5:0.8b"}' > $T/ollama_pull.ndjson
+  grep -q '"status":"success' $T/ollama_pull.ndjson && ok "/api/pull already-present fast path" || bad "/api/pull ($(head -c 200 $T/ollama_pull.ndjson))"
+else
+  echo "SKIP: /api/pull fast path and mlx-serve list (no Qwen3.5-0.8B-MLX-4bit in ~/.mlx-serve/models)"
+fi
 
 # ── 14. unsupported registry-mutating endpoint -> explicit 501 ──
 CODE=$(curl -s -o $T/ollama_del.json -w '%{http_code}' -m 30 -X POST "http://127.0.0.1:$PORT/api/delete" -d '{"model":"x"}')
@@ -177,7 +183,7 @@ CODE=$(curl -s -o $T/ollama_err.json -w '%{http_code}' -m 30 -X POST "http://127
 [ "$CODE" = "400" ] && python3 -c 'import json,sys;assert isinstance(json.load(open(sys.argv[1]))["error"],str)' $T/ollama_err.json 2>/dev/null && ok "missing messages -> 400 {error}" || bad "error shape (code $CODE)"
 
 # ── 16. CLI: mlx-serve list shows the model ──
-"$BIN" list | grep -q "Qwen3.5-0.8B" && ok "mlx-serve list" || bad "mlx-serve list"
+[ -d "$SMALL" ] && { "$BIN" list | grep -q "Qwen3.5-0.8B" && ok "mlx-serve list" || bad "mlx-serve list"; }
 
 # ── 17. (opt-in, network) real `mlx-serve pull` into a scratch HOME ──
 if [ "${OLLAMA_PULL_NET:-0}" = "1" ]; then

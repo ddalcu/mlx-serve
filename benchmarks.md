@@ -9,13 +9,13 @@
 
 ## Decode tok/s by release — Apple M4 Max 128 GB
 
-| Model | 26.10.1 | 26.10.2 | 26.10.3 | 26.11.2 | 26.11.3 | 26.11.4 | speedup |
+| Model | 26.10.2 | 26.10.3 | 26.11.2 | 26.11.3 | 26.11.4 | 26.12.3 | speedup |
 |---|---|---|---|---|---|---|---|
-| Gemma 4 E4B 4b | 129 pld | 129 | 127 pld | 129 pld | 129 pld | 128 pld | -1% |
-| Gemma 4 26B-A4B 4b | 126 pld | · | 128 pld | · | 128 pld | 128 pld | +2% |
-| Qwen3.6 35B-A3B 4b (MTP) | 238 mtp | · | 239 mtp | · | 236 mtp | · | -1% |
-| Qwen3.8 27B 4b (ddalcu) | 92 dflash | 109 dflash | 106 dflash | · | 103 dflash | · | +12% |
-| Qwen3.8 Flash-Next iQ-MLX 4.7bpw | · | · | · | 89 mtp | 88 mtp | 86 mtp | -3% |
+| Gemma 4 E4B 4b | 129 | 127 pld | 129 pld | 129 pld | 128 pld | 130 pld | +1% |
+| Gemma 4 26B-A4B 4b | · | 128 pld | · | 128 pld | 128 pld | 128 pld | 0% |
+| Qwen3.6 35B-A3B 4b (MTP) | · | 239 mtp | · | 236 mtp | · | 235 mtp | -2% |
+| Qwen3.8 27B 4b (ddalcu) | 109 dflash | 106 dflash | · | 103 dflash | · | · | -6% |
+| Qwen3.8 Flash-Next iQ-MLX 4.7bpw | · | · | 89 mtp | 88 mtp | 86 mtp | · | -3% |
 
 ## Decode tok/s by release — Apple M5 Ultra 80c 256 GB
 

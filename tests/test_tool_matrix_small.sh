@@ -156,6 +156,7 @@ run_model() {
     local logical="$1" display="$2" path="$3"
     echo -e "${BLUE}=== [$logical] $display ===${NC}"
     if [ ! -d "$path" ]; then echo -e "${YELLOW}SKIP${NC}: not on any model root"; return 0; fi
+    if ! model_fits "$path"; then echo -e "${YELLOW}SKIP${NC}: $(model_gb "$path") GB > $(max_model_gb) GB"; return 0; fi
 
     local log="$T/test_tool_matrix_$logical.log"
     srv_preclean "$PORT"
