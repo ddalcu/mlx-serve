@@ -23,6 +23,10 @@ pub const DraftVocabWindow = struct {
 /// 256-aligned special-token tail so EOS/chat/think tags stay draftable in
 /// compact mode. Observes the committed token stream: an out-of-window
 /// token escalates a tier at once, SHRINK_STREAK clean tokens shrink one.
+///
+/// COMPACT_PREFIX, MEDIUM_PREFIX, MIN_SUBSET_VOCAB, the tail row bounds and
+/// SHRINK_STREAK are refract's tuned values for its own DFlash drafters,
+/// carried verbatim with the port rather than re-measured here.
 pub const AdaptiveDraftVocabController = struct {
     pub const COMPACT_PREFIX: usize = 65_536;
     pub const MEDIUM_PREFIX: usize = 131_072;

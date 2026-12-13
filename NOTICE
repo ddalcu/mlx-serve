@@ -857,6 +857,11 @@ and they are listed because they made that work possible.
     `audio_output.py`. Written in Zig here, not shipped as their source; the
     ACE-Music-V1-Flash weights carry the ACE Music v1 Flash Community License
     and are downloaded at runtime, not redistributed.
+  * CerebralCoding/refract (Apache-2.0, https://github.com/CerebralCoding/refract),
+    the source of `src/engines/mlx/spec/dflash/vocab_window.zig`: its
+    `AdaptiveDraftVocabController` — the three-tier draft lm_head prefix
+    window plus special-token tail, the escalate-on-miss/shrink-on-streak
+    hysteresis, and its tuned thresholds — transcribed into Zig here.
 
 Model weights downloaded at runtime carry their own licenses from their
 publishers. mlx-serve does not redistribute them.
