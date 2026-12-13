@@ -1,6 +1,6 @@
 cask "mlx-serve" do
-  version "26.12.2"
-  sha256 "2d7f8296c96a7dc7e83d86bd9291ec74b7e1f62eb0f01db7131daf7cf0089903"
+  version "26.12.3"
+  sha256 "4662738d0120c9b2aa37cbc08e70ff9f969ffea9cce535a691ef703c66d75b7e"
 
   url "https://github.com/ddalcu/mlx-serve/releases/download/v#{version}/MLX-Serve.dmg"
   name "MLX-Serve"
