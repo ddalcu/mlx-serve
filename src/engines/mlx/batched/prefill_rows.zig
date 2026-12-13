@@ -5,6 +5,7 @@
 //! arrived meanwhile joins it from `pending` (the scheduler's `BatchRun.recruit`).
 
 const std = @import("std");
+const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const modules = @import("../modules/call.zig");
@@ -21,12 +22,20 @@ const slotUncachedTail = @import("server_root").mlx_scheduler.interleave.slotUnc
 
 /// The most uncached tokens a slot brings to a group: one prefill chunk.
 pub const GROUP_MAX_TAIL: usize = 2048;
-/// The most uncached tokens one joint forward carries across all rows: keeps activation
+/// The most uncached tokens one joint forward carries across all rows by default: keeps activation
 /// memory bounded at one prefill chunk while allowing up to `MAX_BATCH_ROWS` suffix rows.
 pub const GROUP_MAX_TOKENS: usize = 8192;
+pub const GROUP_MAX_TOKENS_MIN: usize = 2048;
+pub const GROUP_MAX_TOKENS_MAX: usize = 32768;
 /// The fewest rows that forward as one: a pair prefills one by one, so its first row decodes (and warms its MTP head)
 /// while the second prefills, which is worth more than one shared forward.
 pub const GROUP_MIN_ROWS: usize = 3;
+
+/// Per-wave token budget for batched prefill, clamped to `[2048, 32768]` (default `GROUP_MAX_TOKENS`).
+pub fn prefillGroupMaxTokens() usize {
+    const raw = env.int(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, usize, GROUP_MAX_TOKENS);
+    return std.math.clamp(raw, GROUP_MAX_TOKENS_MIN, GROUP_MAX_TOKENS_MAX);
+}
 
 pub const Fact = struct { model: usize, eligible: bool, tail: usize = 0 };
 
@@ -69,16 +78,17 @@ fn groupKind(xfm: *Transformer) GroupKind {
 }
 
 /// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS` and
-/// bounded by `GROUP_MAX_TOKENS`), then the rest, each in its own order. Returns the group's size: a lone eligible
+/// bounded by `prefillGroupMaxTokens()`), then the rest, each in its own order. Returns the group's size: a lone eligible
 /// slot opens a group later arrivals join.
 pub fn groupOrder(facts: []const Fact, order: []usize) usize {
     for (order[0..facts.len], 0..) |*o, i| o.* = i;
     const lead = for (facts) |f| {
         if (f.eligible) break f.model;
     } else return 0;
+    const max_tokens = prefillGroupMaxTokens();
     var n: usize = 0;
     var tokens: usize = 0;
-    for (facts, 0..) |f, i| if (f.eligible and f.model == lead and n < MAX_BATCH_ROWS and (n < GROUP_MIN_ROWS or tokens + f.tail <= GROUP_MAX_TOKENS)) {
+    for (facts, 0..) |f, i| if (f.eligible and f.model == lead and n < MAX_BATCH_ROWS and (n < GROUP_MIN_ROWS or tokens + f.tail <= max_tokens)) {
         order[n] = i;
         n += 1;
         tokens += f.tail;
@@ -393,12 +403,48 @@ test "groupOrder: the first eligible slot's model leads, others keep their order
     try testing.expectEqual(@as(usize, 0), wide[MAX_BATCH_ROWS]);
 
     // Total token budget bounds long-tail groups while letting up to MAX_BATCH_ROWS short suffixes join.
+    const unset_budget = env.override(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, null);
+    defer unset_budget.restore();
     var long_tails: [8]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TAIL });
     var long_ord: [8]usize = undefined;
     try testing.expectEqual(@as(usize, GROUP_MAX_TOKENS / GROUP_MAX_TAIL), groupOrder(&long_tails, &long_ord));
     var short_tails: [MAX_BATCH_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TOKENS / MAX_BATCH_ROWS });
     var short_ord: [MAX_BATCH_ROWS]usize = undefined;
     try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&short_tails, &short_ord));
+}
+
+test "prefillGroupMaxTokens: defaults to 8192 and clamps override to [2048, 32768]" {
+    const saved = env.override(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, null);
+    defer saved.restore();
+
+    try testing.expectEqual(@as(usize, 8192), prefillGroupMaxTokens());
+
+    env.set(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, "");
+    try testing.expectEqual(@as(usize, 8192), prefillGroupMaxTokens());
+
+    env.set(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, "not-a-number");
+    try testing.expectEqual(@as(usize, 8192), prefillGroupMaxTokens());
+
+    env.set(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, "0");
+    try testing.expectEqual(@as(usize, 2048), prefillGroupMaxTokens());
+
+    env.set(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, "1024");
+    try testing.expectEqual(@as(usize, 2048), prefillGroupMaxTokens());
+
+    env.set(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, "2048");
+    try testing.expectEqual(@as(usize, 2048), prefillGroupMaxTokens());
+
+    env.set(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, "16384");
+    try testing.expectEqual(@as(usize, 16384), prefillGroupMaxTokens());
+    var long_tails: [12]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TAIL });
+    var long_ord: [12]usize = undefined;
+    try testing.expectEqual(@as(usize, 8), groupOrder(&long_tails, &long_ord));
+
+    env.set(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, "32768");
+    try testing.expectEqual(@as(usize, 32768), prefillGroupMaxTokens());
+
+    env.set(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, "65536");
+    try testing.expectEqual(@as(usize, 32768), prefillGroupMaxTokens());
 }
 
 test "Row.take: spans in order, captures filled, a wrong width refused, the ctx released after the last" {
