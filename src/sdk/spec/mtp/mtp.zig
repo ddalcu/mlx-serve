@@ -96,6 +96,7 @@ pub const DepthCap = struct { cap: u32, label: []const u8, measured: bool = fals
 
 pub fn adaptiveDepthCapForMachine(chip: []const u8, default_cap: u32) DepthCap {
     if (std.mem.indexOf(u8, chip, "M1 Pro") != null) return .{ .cap = 4, .label = "m1-pro", .measured = true };
+    if (std.mem.indexOf(u8, chip, "M1 Ultra") != null) return .{ .cap = default_cap, .label = "m1-ultra", .measured = true };
     // Base M4 (tester report, Qwen3.5-9B-MTPLX 6-bit, 16 GB):
     // saturated echo, median of 5, decode tok/s by forced depth —
     //   3: 47.44   4: 55.50   5: 47.50   6: 47.28
@@ -5114,6 +5115,7 @@ test "adaptiveDepthCapForMachine names the row it applied" {
     // indistinguishable from the EV controller having chosen 4 by itself —
     // same reason `dflash.blockCapForMachine` carries a label.
     try testing.expectEqualStrings("m1-pro", adaptiveDepthCapForMachine("Apple M1 Pro", 6).label);
+    try testing.expectEqualStrings("m1-ultra", adaptiveDepthCapForMachine("Apple M1 Ultra", 6).label);
     try testing.expectEqualStrings("m4-max", adaptiveDepthCapForMachine("Apple M4 Max", 6).label);
     try testing.expectEqualStrings("default", adaptiveDepthCapForMachine("", 6).label);
 }
@@ -5127,7 +5129,7 @@ test "base M4 caps at 4 where M4 Pro/Max keep the default (2026-08-22 sweep)" {
     try testing.expectEqual(@as(u32, 6), adaptiveDepthCapForMachine("Apple M4 Pro", 6).cap);
     try testing.expectEqual(@as(u32, 6), adaptiveDepthCapForMachine("Apple M4 Max", 6).cap);
     // Every row above is a HUMAN sweep and outranks the boot probe.
-    for ([_][]const u8{ "Apple M4", "Apple M4 Max", "Apple M1 Pro", "Apple M5" }) |c| {
+    for ([_][]const u8{ "Apple M4", "Apple M4 Max", "Apple M1 Pro", "Apple M1 Ultra", "Apple M5" }) |c| {
         try testing.expect(adaptiveDepthCapForMachine(c, 6).measured);
     }
     try testing.expect(!adaptiveDepthCapForMachine("Apple M2 Pro", 6).measured);
@@ -5135,7 +5137,9 @@ test "base M4 caps at 4 where M4 Pro/Max keep the default (2026-08-22 sweep)" {
 
 test "adaptiveDepthCapForMachine: measured rows only, unmeasured chips keep the default" {
     try testing.expectEqual(@as(u32, 4), adaptiveDepthCapForMachine("Apple M1 Pro", 6).cap);
+    try testing.expectEqual(@as(u32, 6), adaptiveDepthCapForMachine("Apple M1 Ultra", 6).cap);
     try testing.expectEqual(@as(u32, 6), adaptiveDepthCapForMachine("Apple M1 Max", 6).cap);
+    try testing.expect(!adaptiveDepthCapForMachine("Apple M1 Max", 6).measured);
     try testing.expectEqual(@as(u32, 6), adaptiveDepthCapForMachine("", 6).cap);
 }
 
