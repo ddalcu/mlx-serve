@@ -1334,6 +1334,10 @@ pub fn scaleExperts(self: *const Trunk, out: *mlx.mlx_array, scale: mlx.mlx_arra
 /// Returns owned `inds` + `norm_scores` — caller must free both.
 pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate) !MoeRouting {
     const k: c_int = @intCast(self.config.num_experts_per_tok);
+    // --moe-top-k: Eq. 4 norm rescale over a runtime expert count. The fused and
+    // compiled arms carry only the trained k, so an override rides the chain.
+    const k_run: c_int = @intCast(@min(routing.moeRunTopK(self.config.num_experts_per_tok), self.config.num_experts));
+    if (k_run != k) return routing.moeRoutingChainRescaled(router_logits, k_run, k, self.s);
     if (try moeRouterTopK(
         self.s,
         router_logits,

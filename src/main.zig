@@ -1145,6 +1145,16 @@ pub fn main(init: std.process.Init) !void {
             @import("sdk/blocks/attention/decode_attn_quant.zig").cli().decode_attn_quant_flag = true;
         } else if (std.mem.eql(u8, args[i], "--no-decode-attn-quant")) {
             @import("sdk/blocks/attention/decode_attn_quant.zig").cli().decode_attn_quant_flag = false;
+        } else if (std.mem.eql(u8, args[i], "--moe-top-k") and i + 1 < args.len) {
+            i += 1;
+            // Only a real count earns it — 0 or a typo keeps the pack's
+            // trained num_experts_per_tok.
+            if (std.fmt.parseInt(u32, args[i], 10)) |v| {
+                if (v > 0) {
+                    @import("sdk/blocks/moe/routing.zig").cli().moe_top_k = v;
+                    log.info("--moe-top-k={d} (routed experts served; Eq. 4 norm rescale)\n", .{v});
+                }
+            } else |_| {}
         } else if (std.mem.eql(u8, args[i], "--mtp-min-depth") or std.mem.eql(u8, args[i], "--mtp-max-depth") or std.mem.eql(u8, args[i], "--mtp-depth")) {
             const is_min = std.mem.eql(u8, args[i], "--mtp-min-depth");
             const deprecated = std.mem.eql(u8, args[i], "--mtp-depth");

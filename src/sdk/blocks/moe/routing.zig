@@ -12,6 +12,28 @@ const moeRouterTopK = @import("router_kernel.zig").moeRouterTopK;
 /// `gate_logit` rides along when the router kernel also computed the shared-expert gate's logit.
 pub const MoeRouting = struct { inds: mlx.mlx_array, norm_scores: mlx.mlx_array, gate_logit: mlx.mlx_array = .{ .ctx = null } };
 
+/// Process-wide under `-Dunits` (sdk/util/shared.zig): one copy in the host.
+const CliState = struct {
+    /// Set by the CLI (`--moe-top-k`) before any load: the routed-expert count
+    /// served in place of the pack's trained `num_experts_per_tok`, with the
+    /// per-token norm rescale of `moeRoutingChainRescaled`. 0 = the pack's k.
+    moe_top_k: u32 = 0,
+};
+pub const cli_shared = @import("../../util/shared.zig").Shared(CliState, "moe_topk_cli", .{}, @This());
+pub inline fn cli() *CliState {
+    return cli_shared.get();
+}
+
+/// Test seam; a non-zero value beats the CLI cell.
+pub var moe_top_k_override: u32 = 0;
+
+/// The routed-expert count a serve uses: the `--moe-top-k` value when set, else
+/// the pack's trained `k_train`.
+pub fn moeRunTopK(k_train: u32) u32 {
+    const flag = if (moe_top_k_override != 0) moe_top_k_override else cli().moe_top_k;
+    return if (flag == 0) k_train else flag;
+}
+
 pub fn moeRoutingChain(router_logits: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !MoeRouting {
     var neg_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(neg_logits);
@@ -53,6 +75,95 @@ pub fn moeRoutingChain(router_logits: mlx.mlx_array, k: c_int, s: mlx.mlx_stream
     var norm_scores = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(norm_scores);
     try mlx.check(mlx.mlx_divide(&norm_scores, top_weights, weight_sum, s));
+
+    return .{ .inds = inds, .norm_scores = norm_scores };
+}
+
+fn sliceLast(x: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const p_shape = mlx.getShape(x);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    var start_arr: [4]c_int = undefined;
+    var stop_arr: [4]c_int = undefined;
+    var strides_arr: [4]c_int = undefined;
+    for (0..p_shape.len) |d| {
+        start_arr[d] = 0;
+        stop_arr[d] = if (d == p_shape.len - 1) k else p_shape[d];
+        strides_arr[d] = 1;
+    }
+    try mlx.check(mlx.mlx_slice(&out, x, &start_arr, p_shape.len, &stop_arr, p_shape.len, &strides_arr, p_shape.len, s));
+    return out;
+}
+
+/// EMNLP 2026 "Watch Your Norms", Eq. 4: serve `k_run` routed experts while
+/// keeping the norm the trained `k_train` saw. The selected weights are NOT
+/// renormalized to 1; each is scaled by the per-token factor
+///   alpha = sum(top_{k_run} p) / sum(top_{k_train} p)
+/// so a selected weight is p_i / sum(top_{k_train} p) — the same denominator
+/// training used. A shared expert (added downstream, outside this chain) is
+/// untouched. `k_run == k_train` reduces to `moeRoutingChain`'s output.
+/// Returns owned `inds` + `norm_scores` — caller must free both.
+pub fn moeRoutingChainRescaled(router_logits: mlx.mlx_array, k_run: c_int, k_train: c_int, s: mlx.mlx_stream) !MoeRouting {
+    const l_shape = mlx.getShape(router_logits);
+    const n_exp = l_shape[l_shape.len - 1];
+    const r = @min(k_run, n_exp);
+    const k = @min(k_train, n_exp);
+
+    var neg_logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(neg_logits);
+    try mlx.check(mlx.mlx_negative(&neg_logits, router_logits, s));
+
+    // Two partitions: the block ahead of an argpartition pivot is unordered, so
+    // the selected set (top-r) and the trained-mass set (top-k) each need their
+    // own when r != k.
+    var partitioned = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(partitioned);
+    try mlx.check(mlx.mlx_argpartition_axis(&partitioned, neg_logits, r - 1, -1, s));
+
+    const inds = try sliceLast(partitioned, r, s);
+    errdefer _ = mlx.mlx_array_free(inds);
+
+    var probs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(probs);
+    try mlx.check(mlx.mlx_softmax_axis(&probs, router_logits, -1, true, s));
+
+    var top_weights = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(top_weights);
+    try mlx.check(mlx.mlx_take_along_axis(&top_weights, probs, inds, -1, s));
+
+    var partitioned_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(partitioned_k);
+    try mlx.check(mlx.mlx_argpartition_axis(&partitioned_k, neg_logits, k - 1, -1, s));
+    const inds_k = try sliceLast(partitioned_k, k, s);
+    defer _ = mlx.mlx_array_free(inds_k);
+    var train_weights = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(train_weights);
+    try mlx.check(mlx.mlx_take_along_axis(&train_weights, probs, inds_k, -1, s));
+
+    var sum_r_raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_r_raw);
+    try mlx.check(mlx.mlx_sum_axis(&sum_r_raw, top_weights, -1, false, s));
+    var sum_r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_r);
+    try mlx.check(mlx.mlx_expand_dims(&sum_r, sum_r_raw, -1, s));
+
+    var sum_k_raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_k_raw);
+    try mlx.check(mlx.mlx_sum_axis(&sum_k_raw, train_weights, -1, false, s));
+    var sum_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_k);
+    try mlx.check(mlx.mlx_expand_dims(&sum_k, sum_k_raw, -1, s));
+
+    var normed = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(normed);
+    try mlx.check(mlx.mlx_divide(&normed, top_weights, sum_r, s));
+    var alpha = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(alpha);
+    try mlx.check(mlx.mlx_divide(&alpha, sum_r, sum_k, s));
+
+    var norm_scores = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(norm_scores);
+    try mlx.check(mlx.mlx_multiply(&norm_scores, normed, alpha, s));
 
     return .{ .inds = inds, .norm_scores = norm_scores };
 }
@@ -574,4 +685,117 @@ test "hy3RoutingChain route_norm=false keeps raw sigmoid weights (scaled only)" 
     const ss = mlx.mlx_array_data_float32(scores_sum) orelse return error.InvalidDtype;
     // (0.880797 + 0.731059) × 2.0 = 3.2237 — un-normalized, scaled.
     try testing.expect(@abs(ss[0] - 3.2237) < 0.02);
+}
+
+test "moeRunTopK returns the trained k without the flag, the flag and seam when set" {
+    const saved_cell = cli().moe_top_k;
+    defer cli().moe_top_k = saved_cell;
+    const saved_seam = moe_top_k_override;
+    defer moe_top_k_override = saved_seam;
+
+    cli().moe_top_k = 0;
+    moe_top_k_override = 0;
+    try testing.expectEqual(@as(u32, 8), moeRunTopK(8));
+
+    cli().moe_top_k = 4;
+    try testing.expectEqual(@as(u32, 4), moeRunTopK(8));
+
+    moe_top_k_override = 2;
+    try testing.expectEqual(@as(u32, 2), moeRunTopK(8));
+}
+
+fn rescaledSums(router_logits: mlx.mlx_array, k_run: c_int, k_train: c_int, s: mlx.mlx_stream, sums: *[2]f32, gathered: *[2]f32) !void {
+    const routed = try moeRoutingChainRescaled(router_logits, k_run, k_train, s);
+    defer _ = mlx.mlx_array_free(routed.inds);
+    defer _ = mlx.mlx_array_free(routed.norm_scores);
+
+    var gathered_logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gathered_logits);
+    try mlx.check(mlx.mlx_take_along_axis(&gathered_logits, router_logits, routed.inds, -1, s));
+    var gathered_sum = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gathered_sum);
+    try mlx.check(mlx.mlx_sum_axis(&gathered_sum, gathered_logits, -1, false, s));
+
+    var scores_sum = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scores_sum);
+    try mlx.check(mlx.mlx_sum_axis(&scores_sum, routed.norm_scores, -1, false, s));
+
+    {
+        const ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev);
+        _ = mlx.mlx_vector_array_append_value(ev, gathered_sum);
+        _ = mlx.mlx_vector_array_append_value(ev, scores_sum);
+        try mlx.check(mlx.mlx_eval(ev));
+    }
+    const gs = mlx.mlx_array_data_float32(gathered_sum) orelse return error.InvalidDtype;
+    const ss = mlx.mlx_array_data_float32(scores_sum) orelse return error.InvalidDtype;
+    gathered[0] = gs[0];
+    gathered[1] = gs[1];
+    sums[0] = ss[0];
+    sums[1] = ss[1];
+}
+
+const rescaled_logits = [2][6]f32{
+    .{ 10.0, 0.0, 0.0, 5.0, 0.0, 0.0 },
+    .{ 0.0, 10.0, 0.0, 0.0, 5.0, 0.0 },
+};
+
+fn rescaledFixture() mlx.mlx_array {
+    const data: []const f32 = @ptrCast(&rescaled_logits);
+    const shape = [_]c_int{ 2, 6 };
+    return mlx.mlx_array_new_data(data.ptr, &shape, 2, .float32);
+}
+
+test "moeRoutingChainRescaled at r<k keeps the trained norm: scores sum to S_r/S_k < 1" {
+    const s = mlx.gpuStream();
+    const logits = rescaledFixture();
+    defer _ = mlx.mlx_array_free(logits);
+
+    // r=1, k=2. Selected logit per row is 10; softmax top-2 mass is
+    // (e^10 + e^5)/Z, so the single weight is e^10/(e^10+e^5) ≈ 0.993307 —
+    // the expert keeps its trained share instead of renormalizing to 1.
+    var sums: [2]f32 = undefined;
+    var gathered: [2]f32 = undefined;
+    try rescaledSums(logits, 1, 2, s, &sums, &gathered);
+    const want: f32 = 0.9933071;
+    const tol: f32 = 1e-3;
+    try testing.expect(@abs(gathered[0] - 10.0) < tol);
+    try testing.expect(@abs(gathered[1] - 10.0) < tol);
+    try testing.expect(@abs(sums[0] - want) < tol);
+    try testing.expect(@abs(sums[1] - want) < tol);
+}
+
+test "moeRoutingChainRescaled at r==k matches the plain chain" {
+    const s = mlx.gpuStream();
+    const logits = rescaledFixture();
+    defer _ = mlx.mlx_array_free(logits);
+
+    var sums: [2]f32 = undefined;
+    var gathered: [2]f32 = undefined;
+    try rescaledSums(logits, 2, 2, s, &sums, &gathered);
+    const tol: f32 = 1e-3;
+    try testing.expect(@abs(gathered[0] - 15.0) < tol);
+    try testing.expect(@abs(gathered[1] - 15.0) < tol);
+    try testing.expect(@abs(sums[0] - 1.0) < tol);
+    try testing.expect(@abs(sums[1] - 1.0) < tol);
+}
+
+test "moeRoutingChainRescaled at r>k sums above 1 (extra mass over the trained norm)" {
+    const s = mlx.gpuStream();
+    const logits = rescaledFixture();
+    defer _ = mlx.mlx_array_free(logits);
+
+    // r=4, k=2: the 4 selected include two ~zero experts; S_4/S_2 =
+    // (e^10+e^5+2)/(e^10+e^5) ≈ 1.0000902.
+    var sums: [2]f32 = undefined;
+    var gathered: [2]f32 = undefined;
+    try rescaledSums(logits, 4, 2, s, &sums, &gathered);
+    const want: f32 = 1.0000902;
+    const tol: f32 = 1e-4;
+    try testing.expect(@abs(gathered[0] - 15.0) < 1e-3);
+    try testing.expect(@abs(gathered[1] - 15.0) < 1e-3);
+    try testing.expect(sums[0] > 1.0);
+    try testing.expect(sums[1] > 1.0);
+    try testing.expect(@abs(sums[0] - want) < tol);
+    try testing.expect(@abs(sums[1] - want) < tol);
 }
