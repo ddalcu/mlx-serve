@@ -88,6 +88,13 @@ pub fn specTreeSupported(self: *const Transformer) bool {
 
 /// The quantized head's first `rows` vocab rows only (a draft vocabulary).
 pub fn lmHeadRowsForDraft(self: *const Transformer, x: mlx.mlx_array, rows: c_int) !mlx.mlx_array {
+    return self.lmHeadRowRangeForDraft(x, 0, rows);
+}
+
+/// The quantized head's vocab rows `[row0..row1)` only — a draft vocabulary
+/// slice. A dense head can't row-slice and projects the full head instead,
+/// so callers that splice a window must check `lm_head_s.ctx != null` first.
+pub fn lmHeadRowRangeForDraft(self: *const Transformer, x: mlx.mlx_array, row0: c_int, row1: c_int) !mlx.mlx_array {
     if (self.lm_head_s.ctx == null) return self.lmHeadProject(x);
     var parts: [3]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } };
     defer for (parts) |p| {
@@ -97,7 +104,7 @@ pub fn lmHeadRowsForDraft(self: *const Transformer, x: mlx.mlx_array, rows: c_in
         if (a.ctx == null) continue;
         const cols = mlx.getShape(a)[1];
         out.* = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_slice(out, a, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ rows, cols }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+        try mlx.check(mlx.mlx_slice(out, a, &[_]c_int{ row0, 0 }, 2, &[_]c_int{ row1, cols }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
     }
     return self.qmatmul(x, parts[0], parts[1], parts[2]);
 }

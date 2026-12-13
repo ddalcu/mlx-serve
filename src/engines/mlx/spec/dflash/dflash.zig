@@ -27,6 +27,7 @@
 //!      truncate back — same math, no copy).
 
 const std = @import("std");
+pub const vocab_window = @import("vocab_window.zig");
 const env = @import("../../../../env.zig");
 const kernelSource = @import("../../../../mlx/kernels.zig").source;
 const mlx = @import("../../../../mlx/ffi.zig");
@@ -1143,25 +1144,152 @@ pub const DflashModel = struct {
     /// applied here — argmax drafts are invariant (monotone), but the
     /// selector sums these logits with codebook edges and the sampled arm
     /// softmaxes them, neither of which survives a scale change.
-    pub fn draftLogits(self: *const DflashModel, target: *const Transformer, x: mlx.mlx_array) !mlx.mlx_array {
-        var out: mlx.mlx_array = undefined;
-        if (self.own_lm_head) |*head| {
-            out = try head.apply(x, self.s);
-        } else if (self.draft_head) |*dh| {
-            out = try qmatmulBits(x, dh.w, dh.s, dh.b, self.draft_head_bits, self.draft_head_group, .affine, self.s);
-        } else if (target.config.draftVocab() > 0) {
-            out = try target.lmHeadRowsForDraft(x, target.config.draftVocab());
-        } else if (target.rht != null) {
-            // bf16 drafter over an f16 pack: uncast, the head product runs in f32.
-            out = try target.lmHeadForeign(x);
-        } else {
-            out = try target.lmHeadForDraft(x);
+    ///
+    /// `window` is the adaptive draft-vocab subset (spec/dflash/vocab_window.zig):
+    /// a sliceable head scores only rows `[0..prefix_len)` + `[tail_start..rows)`
+    /// and the logits are spliced back over `-inf` gaps so ids never remap.
+    /// Verify always projects the full head, so the window is lossless.
+    pub fn draftLogits(self: *const DflashModel, target: *const Transformer, x: mlx.mlx_array, window: vocab_window.DraftVocabWindow) !mlx.mlx_array {
+        const rows = self.draftHeadVocab(target);
+        const windowed = self.draftHeadSliceable(target) and window.prefix_len > 0 and window.prefix_len < rows;
+        if (!windowed) {
+            const out = try self.draftHeadRows(target, x, 0, @intCast(rows));
+            if (self.config.output_multiplier == 1.0 and self.config.logit_softcap <= 0) return out;
+            defer _ = mlx.mlx_array_free(out);
+            return applyLogitTransforms(out, self.config.output_multiplier, self.config.logit_softcap, self.s);
         }
-        if (self.config.output_multiplier == 1.0 and self.config.logit_softcap <= 0) return out;
-        defer _ = mlx.mlx_array_free(out);
-        return applyLogitTransforms(out, self.config.output_multiplier, self.config.logit_softcap, self.s);
+        const parts = try self.draftWindowParts(target, x, window, rows);
+        defer _ = mlx.mlx_array_free(parts[0]);
+        defer {
+            if (parts[1].ctx != null) _ = mlx.mlx_array_free(parts[1]);
+        }
+        return spliceDraftWindow(parts[0], parts[1], window.prefix_len, window.tail_start, rows, self.s);
+    }
+
+    /// Vocab width of the head that serves `draftLogits` — the own/draft
+    /// head's own row count, else `draftVocab()` or the trunk head's rows.
+    pub fn draftHeadVocab(self: *const DflashModel, target: *const Transformer) usize {
+        if (self.own_lm_head) |*head| {
+            const sh = mlx.getShape(head.w);
+            return @intCast(if (head.isQuantized()) sh[0] else sh[1]);
+        }
+        if (self.draft_head) |*dh| {
+            const sh = mlx.getShape(dh.w);
+            return @intCast(if (dh.s.ctx != null) sh[0] else sh[1]);
+        }
+        if (target.config.draftVocab() > 0) return @intCast(target.config.draftVocab());
+        return @intCast(mlx.getShape(target.lm_head_w)[0]);
+    }
+
+    /// A row-sliceable head is quantized — dense and foreign heads project
+    /// the full vocab no matter what window asks.
+    fn draftHeadSliceable(self: *const DflashModel, target: *const Transformer) bool {
+        if (self.own_lm_head) |*head| return head.isQuantized();
+        if (self.draft_head) |*dh| return dh.s.ctx != null;
+        if (target.rht != null) return false;
+        return target.lm_head_s.ctx != null;
+    }
+
+    /// Draft logits for vocab rows `[row0..row1)` of the serving head;
+    /// `[0..rows)` is the full projection. Non-sliceable heads return the
+    /// full projection regardless (callers gate on `draftHeadSliceable`).
+    fn draftHeadRows(self: *const DflashModel, target: *const Transformer, x: mlx.mlx_array, row0: c_int, row1: c_int) !mlx.mlx_array {
+        if (self.own_lm_head) |*head| {
+            if (!head.isQuantized() or (row0 <= 0 and row1 >= mlx.getShape(head.w)[0])) return head.apply(x, self.s);
+            var part = try head.sliceRows(row0, row1, self.s);
+            defer part.deinit();
+            return part.apply(x, self.s);
+        }
+        if (self.draft_head) |*dh| {
+            if (dh.s.ctx == null or (row0 <= 0 and row1 >= mlx.getShape(dh.w)[0]))
+                return qmatmulBits(x, dh.w, dh.s, dh.b, self.draft_head_bits, self.draft_head_group, .affine, self.s);
+            var parts: [3]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } };
+            defer for (parts) |p| {
+                if (p.ctx != null) _ = mlx.mlx_array_free(p);
+            };
+            for ([_]mlx.mlx_array{ dh.w, dh.s, dh.b }, &parts) |a, *o| {
+                if (a.ctx == null) continue;
+                const cols = mlx.getShape(a)[1];
+                o.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(o, a, &[_]c_int{ row0, 0 }, 2, &[_]c_int{ row1, cols }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+            }
+            return qmatmulBits(x, parts[0], parts[1], parts[2], self.draft_head_bits, self.draft_head_group, .affine, self.s);
+        }
+        if (target.config.draftVocab() > 0) {
+            const dv = target.config.draftVocab();
+            if (target.lm_head_s.ctx == null or (row0 <= 0 and row1 >= dv)) return target.lmHeadRowsForDraft(x, dv);
+            return target.lmHeadRowRangeForDraft(x, row0, @min(row1, dv));
+        }
+        if (target.rht != null) {
+            // bf16 drafter over an f16 pack: uncast, the head product runs in f32.
+            return target.lmHeadForeign(x);
+        }
+        const rows = mlx.getShape(target.lm_head_w)[0];
+        if (target.lm_head_s.ctx == null or (row0 <= 0 and row1 >= rows)) return target.lmHeadForDraft(x);
+        return target.lmHeadRowRangeForDraft(x, row0, row1);
+    }
+
+    /// The window's raw part logits — prefix `[0..prefix_len)` and, when it
+    /// lies inside the vocab, tail `[tail_start..rows)` — each with the
+    /// sidecar's declared transforms applied BEFORE the -inf splice (a
+    /// softcap would squash -inf to -cap, making dead rows live again).
+    fn draftWindowParts(self: *const DflashModel, target: *const Transformer, x: mlx.mlx_array, window: vocab_window.DraftVocabWindow, rows: usize) ![2]mlx.mlx_array {
+        var pre = try self.draftHeadRows(target, x, 0, @intCast(window.prefix_len));
+        errdefer _ = mlx.mlx_array_free(pre);
+        var tail: mlx.mlx_array = .{ .ctx = null };
+        errdefer {
+            if (tail.ctx != null) _ = mlx.mlx_array_free(tail);
+        }
+        if (window.tail_start > window.prefix_len and window.tail_start < rows) {
+            tail = try self.draftHeadRows(target, x, @intCast(window.tail_start), @intCast(rows));
+        }
+        if (self.config.output_multiplier != 1.0 or self.config.logit_softcap > 0) {
+            const t0 = try applyLogitTransforms(pre, self.config.output_multiplier, self.config.logit_softcap, self.s);
+            _ = mlx.mlx_array_free(pre);
+            pre = t0;
+            if (tail.ctx != null) {
+                const t1 = try applyLogitTransforms(tail, self.config.output_multiplier, self.config.logit_softcap, self.s);
+                _ = mlx.mlx_array_free(tail);
+                tail = t1;
+            }
+        }
+        return .{ pre, tail };
     }
 };
+
+/// Splice part logits back to full-vocab width: `pre` covers `[0..prefix_len)`,
+/// `tail` covers `[tail_start..vocab)` when present; every other row is
+/// `-inf` so argmax/top-k/softmax see real vocab ids with no remapping.
+fn spliceDraftWindow(pre: mlx.mlx_array, tail: mlx.mlx_array, prefix_len: usize, tail_start: usize, vocab: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    const dtype = mlx.mlx_array_dtype(pre);
+    const sh = mlx.getShape(pre);
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_vector_array_append_value(vec, pre));
+    var next: usize = prefix_len;
+    if (tail.ctx != null) {
+        if (tail_start > next) try appendNegInf(vec, sh[0 .. sh.len - 1], tail_start - next, dtype, s);
+        try mlx.check(mlx.mlx_vector_array_append_value(vec, tail));
+        next = vocab;
+    }
+    if (next < vocab) try appendNegInf(vec, sh[0 .. sh.len - 1], vocab - next, dtype, s);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, @intCast(sh.len - 1), s));
+    return out;
+}
+
+fn appendNegInf(vec: mlx.mlx_vector_array, leading: []const c_int, width: usize, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
+    var shape: [8]c_int = undefined;
+    const nd = leading.len + 1;
+    for (leading, 0..) |d, i| shape[i] = d;
+    shape[nd - 1] = @intCast(width);
+    const neg = try scalarAs(-std.math.inf(f32), dtype, s);
+    defer _ = mlx.mlx_array_free(neg);
+    var mid = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mid);
+    try mlx.check(mlx.mlx_full(&mid, &shape, nd, neg, dtype, s));
+    try mlx.check(mlx.mlx_vector_array_append_value(vec, mid));
+}
 
 /// Reference `compute_logits`: `l * multiplier`, then `tanh(l/cap) * cap`.
 /// Scalars are cast to the logits' own dtype — a f32 scalar would silently
@@ -4016,7 +4144,7 @@ test "dflash own head: dense and affine projections preserve trained logits and 
         defer allocator.free(expected_values);
         for ([_]bool{ false, true }) |tile| {
             if (tile) _ = try model.tileLaneWeights(.bfloat16, s);
-            const got = try model.draftLogits(&xfm, x);
+            const got = try model.draftLogits(&xfm, x, .full);
             defer _ = mlx.mlx_array_free(got);
             const values = try TinyFix.readF32(got, allocator, s);
             defer allocator.free(values);
@@ -4654,7 +4782,7 @@ test "dflash: the draft-only lm_head shrinks the draft read and leaves verify al
     // reads it through the ordinary forward).
     const x = try TinyFix.capArr(TinyFix.BLOCK, 800, s);
     defer _ = mlx.mlx_array_free(x);
-    const via_draft = try m.draftLogits(&xfm, x);
+    const via_draft = try m.draftLogits(&xfm, x, .full);
     defer _ = mlx.mlx_array_free(via_draft);
     const via_trunk = try xfm.lmHeadForDraft(x);
     defer _ = mlx.mlx_array_free(via_trunk);

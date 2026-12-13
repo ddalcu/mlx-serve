@@ -116,6 +116,27 @@ pub const DflashPol = struct {
 /// Drafts are greedy (argmax over the trunk lm_head on assistant
 /// hiddens, anchor row DROPPED — reference `[:, 1:]`); sampled requests
 /// use the same one-hot Leviathan acceptance the drafter/PLD paths use.
+/// Feed the generator's committed tokens to the adaptive draft-vocab
+/// controller (armed lazily on the serving head's vocab width) and take
+/// this round's window. See spec/dflash/vocab_window.zig — verify always
+/// projects the full head, so the subset only shapes what gets proposed.
+fn draftVocabWindow(self: *Generator, model: *const dflash_mod.DflashModel, xfm: *const Transformer) dflash_mod.vocab_window.DraftVocabWindow {
+    if (self.dflash_vocab == null) {
+        self.dflash_vocab = dflash_mod.vocab_window.AdaptiveDraftVocabController.init(model.draftHeadVocab(xfm), &.{});
+        self.dflash_vocab.?.observePromptTail(self.prompt_ids_owned);
+        const ctl = &self.dflash_vocab.?;
+        if (ctl.compact_prefix < ctl.vocab_size) {
+            log.info("[dflash] draft-vocab window: prefix {d} rows + tail [{d}..{d})\n", .{ ctl.compact_prefix, ctl.tail_start, ctl.vocab_size });
+        }
+    }
+    var ctl = &self.dflash_vocab.?;
+    while (self.dflash_vocab_seen < self.generated_ids.items.len) {
+        ctl.observeToken(self.generated_ids.items[self.dflash_vocab_seen]);
+        self.dflash_vocab_seen += 1;
+    }
+    return ctl.currentWindow();
+}
+
 pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
     // The budget's last token is the previous verify's: emit it without a round. (A pipelined plain
     // stretch has no such token: its last one comes out of `next`.)
@@ -429,7 +450,8 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     } else {
         try mlx.check(mlx.mlx_array_set(&blk_for_head, blk_hidden));
     }
-    const draft_logits_all = try model.draftLogits(xfm, blk_for_head);
+    const draft_window = draftVocabWindow(self, model, xfm);
+    const draft_logits_all = try model.draftLogits(xfm, blk_for_head, draft_window);
     defer _ = mlx.mlx_array_free(draft_logits_all);
 
     if (model.lilicorr) |*hd| {

@@ -226,6 +226,11 @@ pub const Generator = struct {
     // the trunk's capture_layers hiddens, freed in `deinit`.
     dflash: ?*DflashModel = null,
     dflash_ctx: ?dflash_mod.DflashCtx = null,
+    /// Adaptive draft-vocab window state (spec/dflash/vocab_window.zig) —
+    /// observes the committed token stream to size the draft head's rows.
+    /// `dflash_vocab_seen` counts the generated_ids already fed.
+    dflash_vocab: ?dflash_mod.vocab_window.AdaptiveDraftVocabController = null,
+    dflash_vocab_seen: usize = 0,
     /// Effective block size (assistant config, clamped by --draft-block-size).
     /// Drafts per round = dflash_block_size - 1.
     dflash_block_size: u32 = 0,

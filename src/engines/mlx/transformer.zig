@@ -726,6 +726,7 @@ pub const Transformer = struct {
     pub const tileLaneWeights = @import("spec/trunk_hooks.zig").tileLaneWeights;
     pub const specTreeSupported = @import("spec/trunk_hooks.zig").specTreeSupported;
     pub const lmHeadRowsForDraft = @import("spec/trunk_hooks.zig").lmHeadRowsForDraft;
+    pub const lmHeadRowRangeForDraft = @import("spec/trunk_hooks.zig").lmHeadRowRangeForDraft;
     // engines/mlx/warmup.zig
     pub const warmup = @import("warmup.zig").warmup;
     pub const sweepWidth = @import("warmup.zig").sweepWidth;
