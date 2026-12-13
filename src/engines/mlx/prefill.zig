@@ -507,6 +507,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 evicted_live_bytes = report.bytes;
                 fits = report.admitted;
                 if (!fits and hot_matched > 0) if (module_binding) |binding| {
+                    log.info("[hot-cache] module restore of {d} tokens dropped for admission; prefilling {d} tokens cold\n", .{ hot_matched, slot.full_prompt.len });
                     // The live state pins the buffers it shares with its entry. Drop it once.
                     try beginModulePrompt(slot, binding, 0);
                     hot_matched = 0;
