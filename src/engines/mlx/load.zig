@@ -956,12 +956,16 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const disk_ok = module_binding != null or !has_ssm_layers or enable_ssm_cps;
         if (params.prefix_cache_disk_bytes > 0 and disk_ok) attach: {
             var ns_buf: [128]u8 = undefined;
+            var moe_ns_buf: [160]u8 = undefined;
             var compose_buf: [224]u8 = undefined;
             var ids_buf: [64]u8 = undefined;
             const int8: lane_qmm.PrefillMode = if (xfm_ptr.plugin) |b| lane_qmm.prefillMode(@intFromPtr(b.model)) else .off;
+            const rk = @import("../../sdk/blocks/moe/router_kernel.zig");
+            const moe_pol = rk.resolveMoeTopK(params.config.model_type, params.config.num_experts_per_tok, params.config.num_experts);
             // A launch's adapters or GLP vector change what the stored K/V mean (runtime ones at least): their
             // ids join the layout namespace, so each launch gets its own SSD root beside `base`.
-            const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8) catch break :attach;
+            const int8_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8) catch break :attach;
+            const base_ns = kv_disk_cache.moeTopKNamespace(&moe_ns_buf, int8_ns, moe_pol) catch break :attach;
             var glp_buf: [64]u8 = undefined;
             const layout_ns: ?[]const u8 = blk: {
                 const adapters = lora_stack.launchNamespace(&ids_buf, entry.path);

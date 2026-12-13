@@ -13,6 +13,16 @@ const moeRouterTopK = @import("router_kernel.zig").moeRouterTopK;
 pub const MoeRouting = struct { inds: mlx.mlx_array, norm_scores: mlx.mlx_array, gate_logit: mlx.mlx_array = .{ .ctx = null } };
 
 pub fn moeRoutingChain(router_logits: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !MoeRouting {
+    return moeRoutingChainCalibrated(router_logits, k, k, s);
+}
+
+/// Softmax top-k routing with optional Watch Your Norms Eq. 4 per-token norm calibration:
+/// selects the top `k` experts and divides their probabilities by the probability mass of the
+/// top `k_norm` experts (`p_i / M_{k_norm} = (p_i / M_k) * (M_k / M_{k_norm})`).
+/// When `k_norm <= 0` or `k_norm == k`, runs standard top-k renormalization.
+pub fn moeRoutingChainCalibrated(router_logits: mlx.mlx_array, k: c_int, k_norm_in: c_int, s: mlx.mlx_stream) !MoeRouting {
+    const k_norm: c_int = if (k_norm_in > 0) k_norm_in else k;
+
     var neg_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(neg_logits);
     try mlx.check(mlx.mlx_negative(&neg_logits, router_logits, s));
@@ -46,7 +56,29 @@ pub fn moeRoutingChain(router_logits: mlx.mlx_array, k: c_int, s: mlx.mlx_stream
 
     var weight_sum_raw = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(weight_sum_raw);
-    try mlx.check(mlx.mlx_sum_axis(&weight_sum_raw, top_weights, -1, false, s));
+    if (k_norm == k) {
+        try mlx.check(mlx.mlx_sum_axis(&weight_sum_raw, top_weights, -1, false, s));
+    } else {
+        // Compute top-`k_norm` independently because `mlx_argpartition_axis` does not guarantee an ordered prefix.
+        var norm_part = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(norm_part);
+        try mlx.check(mlx.mlx_argpartition_axis(&norm_part, neg_logits, k_norm - 1, -1, s));
+        var norm_inds = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(norm_inds);
+        var start_arr: [4]c_int = undefined;
+        var stop_arr: [4]c_int = undefined;
+        var strides_arr: [4]c_int = undefined;
+        for (0..p_shape.len) |d| {
+            start_arr[d] = 0;
+            stop_arr[d] = if (d == p_shape.len - 1) k_norm else p_shape[d];
+            strides_arr[d] = 1;
+        }
+        try mlx.check(mlx.mlx_slice(&norm_inds, norm_part, &start_arr, p_shape.len, &stop_arr, p_shape.len, &strides_arr, p_shape.len, s));
+        var norm_weights = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(norm_weights);
+        try mlx.check(mlx.mlx_take_along_axis(&norm_weights, probs, norm_inds, -1, s));
+        try mlx.check(mlx.mlx_sum_axis(&weight_sum_raw, norm_weights, -1, false, s));
+    }
     var weight_sum = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(weight_sum);
     try mlx.check(mlx.mlx_expand_dims(&weight_sum, weight_sum_raw, -1, s));

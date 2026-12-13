@@ -1354,6 +1354,8 @@ const Router = struct {
         g.dtype("TOUT", self.out_dt);
         g.int("NE", e);
         g.int("NK", k);
+        g.int("NK_SEL", k);
+        g.int("NK_NORM", k);
         g.int("TG", tg);
         g.int("NORM", @intFromBool(self.norm));
         if (self.mode == .sigmoid_bias_grouped) {

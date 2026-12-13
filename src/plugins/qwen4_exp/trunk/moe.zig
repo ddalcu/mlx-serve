@@ -53,9 +53,11 @@ const router_kernel = @import("../../../sdk/blocks/moe/router_kernel.zig");
 const RouterGate = router_kernel.RouterGate;
 const moeRouterFusedEnabled = router_kernel.moeRouterFusedEnabled;
 const moeRouterTopK = router_kernel.moeRouterTopK;
+const moeRouterTopKCalibrated = router_kernel.moeRouterTopKCalibrated;
 const routing = @import("../../../sdk/blocks/moe/routing.zig");
 const MoeRouting = routing.MoeRouting;
 const moeRoutingChain = routing.moeRoutingChain;
+const moeRoutingChainCalibrated = routing.moeRoutingChainCalibrated;
 const verify_kernels = @import("../../../sdk/blocks/moe/verify_kernels.zig");
 const moeBatchedRoutePack = verify_kernels.moeBatchedRoutePack;
 const moePrefillExpertReduce = verify_kernels.moePrefillExpertReduce;
@@ -201,10 +203,11 @@ pub fn moeVerifyRowsSolo(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const
 }
 
 pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const MoeMlpWeights) ![]mlx.mlx_array {
+    const pol = self.effectiveMoeTopK();
     if (!mlx.streamIsGpu(self.s) or !moeRouterFusedEnabled() or
-        inputs.len < 2 or inputs.len > 8 or self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32 or
+        inputs.len < 2 or inputs.len > 8 or self.config.hidden_size < 32 or pol.k >= 32 or
         mw.shared_expert_gate_w == null or qwen4Standin().moe_shared or
-        self.config.num_experts == 0 or self.config.num_experts_per_tok == 0 or
+        self.config.num_experts == 0 or pol.k <= 0 or
         mw.expert_bias != null or mw.router_scale != null or mw.per_expert_scale != null)
     {
         return self.moeVerifyRowsSolo(inputs, mw);
@@ -217,7 +220,7 @@ pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const Moe
         if (hidden == 0) hidden = shape[2] else if (shape[2] != hidden) return self.moeVerifyRowsSolo(inputs, mw);
         total_tokens += @intCast(shape[1]);
     }
-    const total_inds = total_tokens * self.config.num_experts_per_tok;
+    const total_inds = total_tokens * @as(u64, @intCast(pol.k));
     if (total_inds / self.config.num_experts >= 4) return self.moeVerifyRowsSolo(inputs, mw);
 
     var router_parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
@@ -1323,15 +1326,34 @@ pub fn scaleExperts(self: *const Trunk, out: *mlx.mlx_array, scale: mlx.mlx_arra
     out.* = scaled;
 }
 
+pub const MoeTopKPolicy = router_kernel.MoeTopKPolicy;
+
+/// Resolve the active MoE top-k width and optional Watch Your Norms Eq. 4 calibration denominator.
+/// Preserves `config.num_experts_per_tok` as `k_train`; canonicalizes unset or `r == k_train` to the stock path.
+pub fn effectiveMoeTopK(self: *const Trunk) MoeTopKPolicy {
+    const pol = router_kernel.resolveMoeTopK("qwen4_exp", self.config.num_experts_per_tok, self.config.num_experts);
+    if (pol.overridden) {
+        const Once = struct {
+            var logged = false;
+        };
+        if (!Once.logged) {
+            Once.logged = true;
+            log.info("[moe] qwen4 top-k override active: k_train={d} -> k={d}, k_norm={d} (token_alpha={})\n", .{ pol.k_train, pol.k, pol.k_norm, pol.token_alpha });
+        }
+    }
+    return pol;
+}
+
 /// Apply the compiled MoE routing closure if available, else fall back.
 /// Returns owned `inds` + `norm_scores` — caller must free both.
 pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate) !MoeRouting {
-    const k: c_int = @intCast(self.config.num_experts_per_tok);
-    if (try moeRouterTopK(
+    const pol = self.effectiveMoeTopK();
+    if (try moeRouterTopKCalibrated(
         self.s,
         router_logits,
         .{ .ctx = null },
-        k,
+        pol.k,
+        pol.k_norm,
         .softmax,
         true,
         1.0,
@@ -1340,7 +1362,7 @@ pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate:
         0,
         gate,
     )) |fused| return fused;
-    if (self.compiled_moe_routing) |compiled| {
+    if (!pol.overridden) if (self.compiled_moe_routing) |compiled| {
         const in_arr = [_]mlx.mlx_array{router_logits};
         const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 1);
         defer _ = mlx.mlx_vector_array_free(in_vec);
@@ -1355,8 +1377,8 @@ pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate:
         errdefer _ = mlx.mlx_array_free(norm_scores);
         try mlx.check(mlx.mlx_vector_array_get(&norm_scores, out_vec, 1));
         return .{ .inds = inds, .norm_scores = norm_scores };
-    }
-    return self.moeRoutingUncompiled(router_logits, k);
+    };
+    return moeRoutingChainCalibrated(router_logits, pol.k, pol.k_norm, self.s);
 }
 
 /// Reference implementation of the MoE routing chain (used both as fallback

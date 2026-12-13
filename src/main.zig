@@ -310,6 +310,10 @@ fn printUsage(io: std.Io) void {
         \\  --qwen4-w8a8        Opt in to lossy int8 x int8 Qwen4-35B prefill on
         \\                       M5-class GPUs. Adds 1.31 GiB for projection copies.
         \\  --qwen4-w8a8=experts  Also convert routed experts (31.43 GiB total extra).
+        \\  --moe-topk <N>      Override Qwen4 MoE active experts per token (1..16;
+        \\                        0 = checkpoint default, e.g. 6 for speed or 12/16).
+        \\  --moe-token-alpha   Enable Watch Your Norms Eq. 4 per-token top-k norm
+        \\                        calibration (--no-moe-token-alpha disables).
         \\  --ane-split <f>     Force the media offload's ANE share (0..1) instead
         \\                        of calibrating it per model.
         \\  --mtp               Draft with a loaded MTP head, dense or MoE. The default
@@ -1140,6 +1144,19 @@ pub fn main(init: std.process.Init) !void {
             @import("engines/mlx/transformer.zig").cli().lm_head_mxfp8_cli = true;
         } else if (std.mem.eql(u8, args[i], "--no-lm-head-mxfp8")) {
             @import("engines/mlx/transformer.zig").cli().lm_head_mxfp8_cli = false;
+        } else if (std.mem.eql(u8, args[i], "--moe-topk") and i + 1 < args.len) {
+            i += 1;
+            const rk = @import("sdk/blocks/moe/router_kernel.zig");
+            const k = std.fmt.parseInt(c_int, args[i], 10) catch -1;
+            if (k < 0 or k > rk.MOE_TOPK_MAX) {
+                log.err("--moe-topk: expected an integer 0..{d}, got '{s}'\n", .{ rk.MOE_TOPK_MAX, args[i] });
+                std.process.exit(1);
+            }
+            rk.moeTopKCli().topk = k;
+        } else if (std.mem.eql(u8, args[i], "--moe-token-alpha")) {
+            @import("sdk/blocks/moe/router_kernel.zig").moeTopKCli().token_alpha = true;
+        } else if (std.mem.eql(u8, args[i], "--no-moe-token-alpha")) {
+            @import("sdk/blocks/moe/router_kernel.zig").moeTopKCli().token_alpha = false;
         } else if (std.mem.eql(u8, args[i], "--ane-image")) {
             ane_media.image = true;
         } else if (std.mem.eql(u8, args[i], "--ane-video")) {

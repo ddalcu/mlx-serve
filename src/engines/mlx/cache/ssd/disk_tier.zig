@@ -4486,6 +4486,7 @@ pub fn modelFingerprintWithLayout(
 }
 
 const PrefillMode = @import("../../../../sdk/blocks/qmm/lane_qmm.zig").PrefillMode;
+const MoeTopKPolicy = @import("../../../../sdk/blocks/moe/router_kernel.zig").MoeTopKPolicy;
 
 /// Each lossy prefill produces distinct K/V and recurrent state.
 pub fn int8PrefillNamespace(buf: []u8, base: ?[]const u8, mode: PrefillMode) !?[]const u8 {
@@ -4496,6 +4497,19 @@ pub fn int8PrefillNamespace(buf: []u8, base: ?[]const u8, mode: PrefillMode) !?[
         .w8a8_experts => "w8a8-experts-v1",
     };
     return try std.fmt.bufPrint(buf, "{s}{s}{s}", .{ base orelse "", if (base != null) "+" else "", tag });
+}
+
+/// Isolate SSD prefix-cache roots when Qwen4 MoE top-k routing is overridden, so changed
+/// K/V and SSM checkpoints never collide with stock `k_train` entries.
+pub fn moeTopKNamespace(buf: []u8, base: ?[]const u8, pol: MoeTopKPolicy) !?[]const u8 {
+    if (!pol.overridden) return base;
+    const suffix = if (pol.token_alpha) "-a" else "";
+    return try std.fmt.bufPrint(buf, "{s}{s}moe-k{d}{s}", .{
+        base orelse "",
+        if (base != null) "+" else "",
+        pol.k,
+        suffix,
+    });
 }
 
 /// Default persistence root: `~/.mlx-serve/kv-cache`.
@@ -6819,6 +6833,13 @@ test "modelFingerprint: a qwen4_exp f32 GatedDeltaNet state gets its own SSD roo
     const fp_bf16 = try modelFingerprintWithLayout(testing.allocator, io, dir, q4_bf16.cacheLayoutNamespace(), null);
     defer testing.allocator.free(fp_bf16);
     try testing.expectEqualStrings(old, fp_bf16);
+
+    var ns_buf: [64]u8 = undefined;
+    const pol_k6_a = MoeTopKPolicy{ .k_train = 8, .k = 6, .k_norm = 8, .overridden = true, .token_alpha = true };
+    const ns_k6 = try moeTopKNamespace(&ns_buf, q4.cacheLayoutNamespace(), pol_k6_a);
+    const fp_k6 = try modelFingerprintWithLayout(testing.allocator, io, dir, ns_k6, null);
+    defer testing.allocator.free(fp_k6);
+    try testing.expect(!std.mem.eql(u8, fp, fp_k6));
 }
 
 test "modelFingerprint: rolls with --config-overrides" {

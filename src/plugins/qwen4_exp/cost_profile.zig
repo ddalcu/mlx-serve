@@ -201,6 +201,7 @@ pub fn qwen4G17CostProfile(target: *const Trunk, trunk_kv: kv_quant.KVQuantConfi
 /// Mixed-pack prices use the request's actual KV format, including a slot
 /// override. The original all-4-bit classifier retains its existing scope.
 pub fn qwen4G17CostProfileForKv(target: *const Trunk, kv: kv_quant.KVQuantConfig) MtpCostProfile {
+    if (target.effectiveMoeTopK().overridden) return .generic;
     const head = if (target.qwen4_mtp) |*h| h else return .generic;
     const cfg = &target.config;
     const geometry = Qwen4MixedGeometry{

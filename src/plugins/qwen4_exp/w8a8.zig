@@ -15,6 +15,7 @@ const experts = 256;
 
 pub fn requested(c: *const Config, settings: []const u8) Mode {
     var mode = w8.w8a8State().qwen4;
+    if (@import("../../sdk/blocks/moe/router_kernel.zig").resolveMoeTopK("qwen4_exp", c.num_experts_per_tok, c.num_experts).overridden) return .off;
     if (c.hidden_size != h or c.num_hidden_layers != 40 or c.num_experts != experts or c.num_experts_per_tok != 8 or
         c.full_attention_interval != 4 or c.num_attention_heads != 16 or c.num_key_value_heads != 2 or c.head_dim != 256 or
         c.linear_num_key_heads != 16 or c.linear_num_value_heads != 32 or c.linear_key_head_dim != 128 or c.linear_value_head_dim != 128 or

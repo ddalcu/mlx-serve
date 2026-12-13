@@ -67,9 +67,10 @@ pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, 
     // A tensor shard's MoE is half of each expert until `moeTensorParallel` adds the
     // peer's half; the grouped arm calls `moeVerifyRows` directly and would skip it.
     if (self.tp != null) return false;
+    const pol = self.effectiveMoeTopK();
     if (self.qwen4 == null or !mlx.streamIsGpu(self.s) or !moeRouterFusedEnabled() or
         token_rows.len < 2 or token_rows.len > 8 or token_rows.len != ctxs.len or
-        self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32)
+        self.config.hidden_size < 32 or pol.k >= 32)
     {
         return false;
     }
@@ -90,8 +91,8 @@ pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, 
         }
         total_tokens += @intCast(shape[1]);
     }
-    if (self.config.num_experts == 0 or self.config.num_experts_per_tok == 0) return false;
-    return (total_tokens * self.config.num_experts_per_tok) / self.config.num_experts < 4;
+    if (self.config.num_experts == 0 or pol.k <= 0) return false;
+    return (total_tokens * @as(u64, @intCast(pol.k))) / self.config.num_experts < 4;
 }
 
 pub fn forwardQwen4VerifyRows(

@@ -14,6 +14,7 @@ const MoeRouting = @import("routing.zig").MoeRouting;
 const hy3RoutingChain = @import("routing.zig").hy3RoutingChain;
 const kolibriRoutingChain = @import("routing.zig").kolibriRoutingChain;
 const moeRoutingChain = @import("routing.zig").moeRoutingChain;
+const moeRoutingChainCalibrated = @import("routing.zig").moeRoutingChainCalibrated;
 
 // ── Fused MoE router (top-K selection + weight normalization in ONE kernel) ──
 //
@@ -136,7 +137,7 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             // float — but still ascending, still sequential.
             "  for (int j = 0; j < NK; ++j) tot += simd_shuffle(w, ushort(j));"
         else
-            "  for (int j = 0; j < NK; ++j) tot = float(TOUT(simd_shuffle(w, ushort(j)) + tot));",
+            "  for (int j = 0; j < NK_NORM; ++j) tot = float(TOUT(simd_shuffle(w, ushort(j)) + tot));",
         if (sigmoid)
             kernelSource("kernels/moe/router_sigmoid_norm.metal")
         else
@@ -218,6 +219,7 @@ pub const ShapeKey = struct {
 const RouterCfgKey = struct {
     shape: ShapeKey,
     k: c_int,
+    k_norm: c_int = 0,
     out_dtype: mlx.mlx_dtype,
     norm: bool,
     scale: f32,
@@ -231,6 +233,67 @@ const RouterCfgSlot = struct {
     scale_arr: mlx.mlx_array = .{ .ctx = null },
 };
 var router_cfg_cache: [5]RouterCfgSlot = .{ .{}, .{}, .{}, .{}, .{} };
+
+pub const MOE_TOPK_MAX: c_int = 16;
+
+pub const MoeTopKCli = struct {
+    topk: ?c_int = null,
+    token_alpha: ?bool = null,
+};
+
+var moe_topk_cli: MoeTopKCli = .{};
+var moe_topk_warned: bool = false;
+var moe_topk_ignored_arch_logged: bool = false;
+
+pub fn moeTopKCli() *MoeTopKCli {
+    return &moe_topk_cli;
+}
+
+pub const MoeTopKPolicy = struct {
+    k_train: c_int,
+    k: c_int,
+    k_norm: c_int,
+    overridden: bool,
+    token_alpha: bool,
+};
+
+/// Resolve the active MoE top-k width and Watch Your Norms Eq. 4 denominator for a loaded model.
+/// Restricted to Qwen4 MoE architectures where the router outputs softmax weights without a
+/// downstream per-expert-output RMSNorm. Preserves `k_train` and canonicalizes `req == k_train`
+/// to the stock path (`overridden = false`).
+pub fn resolveMoeTopK(model_type: []const u8, num_experts_per_tok: u32, num_experts: u32) MoeTopKPolicy {
+    const k_train: c_int = @intCast(num_experts_per_tok);
+    const req = moe_topk_cli.topk orelse env.int(.MLX_SERVE_MOE_TOPK, c_int, 0);
+    if (req == 0 or num_experts == 0 or num_experts_per_tok == 0) {
+        return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
+    }
+    if (!std.mem.startsWith(u8, model_type, "qwen4")) {
+        if (!moe_topk_ignored_arch_logged) {
+            moe_topk_ignored_arch_logged = true;
+            log.warn("[moe] ignoring --moe-topk={d} for model_type='{s}' (only supported on qwen4 MoE)\n", .{ req, model_type });
+        }
+        return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
+    }
+    if (req == k_train) {
+        return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
+    }
+    const max_k: c_int = @min(MOE_TOPK_MAX, @as(c_int, @intCast(num_experts)));
+    if (req < 0 or req > max_k) {
+        if (!moe_topk_warned) {
+            moe_topk_warned = true;
+            log.warn("[moe] ignoring invalid top-k override {d} (valid range 1..{d}); keeping k_train={d}\n", .{ req, max_k, k_train });
+        }
+        return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
+    }
+    const cal = moe_topk_cli.token_alpha orelse env.on(.MLX_SERVE_MOE_TOKEN_ALPHA);
+    return .{
+        .k_train = k_train,
+        .k = req,
+        .k_norm = if (cal) k_train else req,
+        .overridden = true,
+        .token_alpha = cal,
+    };
+}
 
 pub var moe_router_fused_override: ?bool = null;
 var moe_router_engaged: bool = false;
@@ -259,15 +322,37 @@ pub fn moeRouterTopK(
     topk_group: c_int,
     gate: ?RouterGate,
 ) !?MoeRouting {
+    return moeRouterTopKCalibrated(s, logits, bias, k, k, mode_in, route_norm, route_scale, out_dtype, n_group, topk_group, gate);
+}
+
+/// Fused MoE router with optional Watch Your Norms Eq. 4 per-token norm calibration
+/// (`k_norm != k` on `.softmax` / `.softmax_gate` with `route_norm=true`): selects top `k`
+/// experts and divides their probabilities by the top-`k_norm` probability mass in one dispatch.
+pub fn moeRouterTopKCalibrated(
+    s: mlx.mlx_stream,
+    logits: mlx.mlx_array,
+    bias: mlx.mlx_array,
+    k: c_int,
+    k_norm_in: c_int,
+    mode_in: RouterMode,
+    route_norm: bool,
+    route_scale: f32,
+    out_dtype: mlx.mlx_dtype,
+    n_group: c_int,
+    topk_group: c_int,
+    gate: ?RouterGate,
+) !?MoeRouting {
     if (!moeRouterFusedEnabled() or !mlx.streamOnGpuDevice(s)) return null;
-    if (mlx.cudaAvailable() and !(mode_in == .softmax and route_norm and route_scale == 1.0)) return null;
     const mode: RouterMode = if (gate != null and mode_in == .softmax) .softmax_gate else mode_in;
+    const norm_k: c_int = if (k_norm_in > 0 and (mode == .softmax or mode == .softmax_gate) and route_norm) k_norm_in else k;
+    const sel_k: c_int = @max(k, norm_k);
+    if (mlx.cudaAvailable() and !(mode_in == .softmax and route_norm and route_scale == 1.0 and norm_k == k)) return null;
     const sigmoid_mode = mode == .sigmoid_bias or mode == .sigmoid_bias_grouped or mode == .logit_bias;
     const lsh = mlx.getShape(logits);
     if (lsh.len < 1 or lsh.len > 4) return null;
     const num_experts = lsh[lsh.len - 1];
-    if (num_experts < k or num_experts > ROUTER_MAX_EXPERTS) return null;
-    if (k < 1 or k > 32) return null;
+    if (num_experts < sel_k or num_experts > ROUTER_MAX_EXPERTS) return null;
+    if (k < 1 or norm_k < 1 or sel_k > 32) return null;
     const ldt = mlx.mlx_array_dtype(logits);
     if (ldt != .bfloat16 and ldt != .float16 and ldt != .float32) return null;
     if (sigmoid_mode and bias.ctx == null) return null;
@@ -298,7 +383,7 @@ pub fn moeRouterTopK(
 
     const tg = moeRouterThreadGroup(num_experts);
     // The gate's dot runs on the simdgroups that sit out the selection: with one there is none to run it.
-    if (mode == .softmax_gate and tg < 64) return moeRouterTopK(s, logits, bias, k, .softmax, route_norm, route_scale, out_dtype, n_group, topk_group, null);
+    if (mode == .softmax_gate and tg < 64) return moeRouterTopKCalibrated(s, logits, bias, k, norm_k, .softmax, route_norm, route_scale, out_dtype, n_group, topk_group, null);
 
     // The whole point of the kernel is to spend ONE dispatch where the chain
     // spent a dozen; rebuilding the config every call would just move that cost
@@ -309,6 +394,7 @@ pub fn moeRouterTopK(
     const key = RouterCfgKey{
         .shape = ShapeKey.from(lsh),
         .k = k,
+        .k_norm = norm_k,
         .out_dtype = out_dtype,
         .norm = route_norm,
         .scale = route_scale,
@@ -337,6 +423,8 @@ pub fn moeRouterTopK(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "TOUT", out_dtype));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NE", num_experts));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NK", k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NK_SEL", sel_k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NK_NORM", norm_k));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TG", tg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NORM", @intFromBool(route_norm)));
         if (mode == .sigmoid_bias_grouped) {
@@ -379,7 +467,11 @@ pub fn moeRouterTopK(
 
     if (!moe_router_engaged) {
         moe_router_engaged = true;
-        log.info("[moe] fused router kernel engaged: mode={s} E={d} K={d} tg={d}\n", .{ @tagName(mode), num_experts, k, tg });
+        if (norm_k != k) {
+            log.info("[moe] fused router kernel engaged: mode={s} E={d} K={d} K_norm={d} tg={d}\n", .{ @tagName(mode), num_experts, k, norm_k, tg });
+        } else {
+            log.info("[moe] fused router kernel engaged: mode={s} E={d} K={d} tg={d}\n", .{ @tagName(mode), num_experts, k, tg });
+        }
     }
     return .{ .inds = inds, .norm_scores = scores, .gate_logit = gate_logit };
 }
@@ -983,4 +1075,194 @@ test "moeRouterThreadGroup keeps a full simdgroup and caps at 256" {
     try testing.expectEqual(@as(c_int, 128), moeRouterThreadGroup(128));
     try testing.expectEqual(@as(c_int, 256), moeRouterThreadGroup(256));
     try testing.expectEqual(@as(c_int, 256), moeRouterThreadGroup(2048));
+}
+
+test "moeRouterTopKCalibrated matches chain and float64 Eq. 4 across reduction and expansion" {
+    const allocator = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!mlx.streamOnGpuDevice(s)) return error.SkipZigTest;
+
+    const E: c_int = 256;
+    const ROWS: c_int = 4;
+    const K_TRAIN: c_int = 8;
+    const n: usize = @intCast(ROWS * E);
+
+    var prng = std.Random.DefaultPrng.init(0x2612_13386);
+    const rnd = prng.random();
+    const buf = try allocator.alloc(f32, n);
+    defer allocator.free(buf);
+    for (buf, 0..) |*v, i| v.* = (rnd.float(f32) - 0.5) * 6.0 + @as(f32, @floatFromInt(i % 13)) * 0.017;
+
+    const lsh = [_]c_int{ ROWS, E };
+    const l32 = mlx.mlx_array_new_data(buf.ptr, &lsh, 2, .float32);
+    defer _ = mlx.mlx_array_free(l32);
+    var lbf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lbf);
+    try mlx.check(mlx.mlx_astype(&lbf, l32, .bfloat16, s));
+
+    const host = try allocator.alloc(f32, n);
+    defer allocator.free(host);
+    try testReadF32(lbf, host, s);
+
+    // Stock baseline (k=8, k_norm=8) to verify top-8 weights stay bit-identical when expanding to k=16.
+    const stock = (try moeRouterTopKCalibrated(s, lbf, .{ .ctx = null }, K_TRAIN, K_TRAIN, .softmax, true, 1.0, .bfloat16, 0, 0, null)) orelse
+        return error.FusedRouterDeclined;
+    defer _ = mlx.mlx_array_free(stock.inds);
+    defer _ = mlx.mlx_array_free(stock.norm_scores);
+    const stock_ids = try allocator.alloc(f32, @intCast(ROWS * K_TRAIN));
+    defer allocator.free(stock_ids);
+    const stock_w = try allocator.alloc(f32, @intCast(ROWS * K_TRAIN));
+    defer allocator.free(stock_w);
+    try testReadF32(stock.inds, stock_ids, s);
+    try testReadF32(stock.norm_scores, stock_w, s);
+
+    // Also test .softmax_gate (Qwen4's fused shared-expert gate path).
+    const GK: c_int = 128;
+    const gx_buf = try allocator.alloc(f32, @intCast(ROWS * GK));
+    defer allocator.free(gx_buf);
+    const gw_buf = try allocator.alloc(f32, @intCast(GK));
+    defer allocator.free(gw_buf);
+    for (gx_buf) |*v| v.* = (rnd.float(f32) - 0.5) * 2.0;
+    for (gw_buf) |*v| v.* = (rnd.float(f32) - 0.5) * 0.5;
+    const gx32 = mlx.mlx_array_new_data(gx_buf.ptr, &[_]c_int{ ROWS, GK }, 2, .float32);
+    defer _ = mlx.mlx_array_free(gx32);
+    const gw32 = mlx.mlx_array_new_data(gw_buf.ptr, &[_]c_int{GK}, 1, .float32);
+    defer _ = mlx.mlx_array_free(gw32);
+    var gx = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gx);
+    var gw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gw);
+    try mlx.check(mlx.mlx_astype(&gx, gx32, .bfloat16, s));
+    try mlx.check(mlx.mlx_astype(&gw, gw32, .bfloat16, s));
+
+    const keys = try allocator.alloc(f64, @intCast(E));
+    defer allocator.free(keys);
+
+    for ([_]c_int{ 4, 6, 8, 12, 16 }) |K_OUT| {
+        const fused = (try moeRouterTopKCalibrated(s, lbf, .{ .ctx = null }, K_OUT, K_TRAIN, .softmax, true, 1.0, .bfloat16, 0, 0, null)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(fused.inds);
+        defer _ = mlx.mlx_array_free(fused.norm_scores);
+
+        const gated = (try moeRouterTopKCalibrated(s, lbf, .{ .ctx = null }, K_OUT, K_TRAIN, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw })) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(gated.inds);
+        defer _ = mlx.mlx_array_free(gated.norm_scores);
+        defer if (gated.gate_logit.ctx != null) {
+            _ = mlx.mlx_array_free(gated.gate_logit);
+        };
+
+        const chain = try moeRoutingChainCalibrated(lbf, K_OUT, K_TRAIN, s);
+        defer _ = mlx.mlx_array_free(chain.inds);
+        defer _ = mlx.mlx_array_free(chain.norm_scores);
+
+        const kn: usize = @intCast(ROWS * K_OUT);
+        const f_ids = try allocator.alloc(f32, kn);
+        defer allocator.free(f_ids);
+        const g_ids = try allocator.alloc(f32, kn);
+        defer allocator.free(g_ids);
+        const c_ids = try allocator.alloc(f32, kn);
+        defer allocator.free(c_ids);
+        const f_w = try allocator.alloc(f32, kn);
+        defer allocator.free(f_w);
+        const g_w = try allocator.alloc(f32, kn);
+        defer allocator.free(g_w);
+        const c_w = try allocator.alloc(f32, kn);
+        defer allocator.free(c_w);
+        try testReadF32(fused.inds, f_ids, s);
+        try testReadF32(gated.inds, g_ids, s);
+        try testReadF32(chain.inds, c_ids, s);
+        try testReadF32(fused.norm_scores, f_w, s);
+        try testReadF32(gated.norm_scores, g_w, s);
+        try testReadF32(chain.norm_scores, c_w, s);
+
+        // .softmax_gate must produce bit-identical ids and calibrated weights to .softmax.
+        try testing.expectEqualSlices(f32, f_ids, g_ids);
+        try testing.expectEqualSlices(f32, f_w, g_w);
+
+        const k_out: usize = @intCast(K_OUT);
+        const k_train: usize = @intCast(K_TRAIN);
+        var ref_all: [16]usize = undefined;
+        const n_sel = @max(k_out, k_train);
+        for (0..@intCast(ROWS)) |r| {
+            const row = host[r * @as(usize, @intCast(E)) ..][0..@intCast(E)];
+            var max_v: f64 = -std.math.inf(f64);
+            for (row, 0..) |v, i| {
+                keys[i] = @floatCast(v);
+                if (keys[i] > max_v) max_v = keys[i];
+            }
+            routerRefRow(keys, n_sel, ref_all[0..n_sel]);
+
+            var exp_sum: f64 = 0;
+            for (keys) |kv| exp_sum += @exp(kv - max_v);
+            var mass_r: f64 = 0;
+            for (ref_all[0..k_out]) |id| mass_r += @exp(keys[id] - max_v) / exp_sum;
+            var mass_train: f64 = 0;
+            for (ref_all[0..k_train]) |id| mass_train += @exp(keys[id] - max_v) / exp_sum;
+            const alpha = mass_r / mass_train;
+
+            var row_sum: f64 = 0;
+            for (0..k_out) |j| {
+                const fid: usize = @intFromFloat(f_ids[r * k_out + j]);
+                try testing.expectEqual(ref_all[j], fid);
+                // Eq. 4 formula: (p_i / mass_r) * (mass_r / mass_train)
+                const p_i = @exp(keys[fid] - max_v) / exp_sum;
+                const want_eq4 = (p_i / mass_r) * alpha;
+                const got_f: f64 = @floatCast(f_w[r * k_out + j]);
+                try testing.expectApproxEqAbs(want_eq4, got_f, 3e-3);
+                row_sum += got_f;
+
+                // Chain must match the same expert set and calibrated weight (within 1 bf16 ulp for sum order).
+                var slot: usize = 0;
+                while (slot < k_out and @as(usize, @intFromFloat(c_ids[r * k_out + slot])) != fid) : (slot += 1) {}
+                try testing.expect(slot < k_out);
+                try testing.expectApproxEqAbs(@as(f64, @floatCast(c_w[r * k_out + slot])), got_f, 3e-3);
+
+                // For expansion (k_out > k_train), the original top-k_train slots keep bit-identical stock weights!
+                if (k_out >= k_train and j < k_train) {
+                    try testing.expectEqual(stock_ids[r * k_train + j], f_ids[r * k_out + j]);
+                    try testing.expectEqual(stock_w[r * k_train + j], f_w[r * k_out + j]);
+                }
+            }
+            // Calibrated mass property: sum < 1 for reduction, sum > 1 for expansion.
+            if (k_out < k_train) try testing.expect(row_sum < 0.99);
+            if (k_out > k_train) try testing.expect(row_sum > 1.005);
+        }
+    }
+}
+
+test "resolveMoeTopK enforces range, qwen4 scope, and k_train preservation" {
+    const prev = moe_topk_cli;
+    defer moe_topk_cli = prev;
+
+    moe_topk_cli = .{};
+    const stock = resolveMoeTopK("qwen4_exp", 8, 256);
+    try testing.expect(!stock.overridden);
+    try testing.expectEqual(@as(c_int, 8), stock.k);
+    try testing.expectEqual(@as(c_int, 8), stock.k_norm);
+
+    moe_topk_cli = .{ .topk = 6, .token_alpha = true };
+    const red = resolveMoeTopK("qwen4_moe", 8, 256);
+    try testing.expect(red.overridden);
+    try testing.expectEqual(@as(c_int, 8), red.k_train);
+    try testing.expectEqual(@as(c_int, 6), red.k);
+    try testing.expectEqual(@as(c_int, 8), red.k_norm);
+
+    const exp = blk: {
+        moe_topk_cli = .{ .topk = 16, .token_alpha = false };
+        break :blk resolveMoeTopK("qwen4_exp", 8, 256);
+    };
+    try testing.expect(exp.overridden);
+    try testing.expectEqual(@as(c_int, 16), exp.k);
+    try testing.expectEqual(@as(c_int, 16), exp.k_norm);
+
+    moe_topk_cli = .{ .topk = 8, .token_alpha = true };
+    try testing.expect(!resolveMoeTopK("qwen4_exp", 8, 256).overridden);
+
+    moe_topk_cli = .{ .topk = 6, .token_alpha = true };
+    try testing.expect(!resolveMoeTopK("gemma4", 8, 128).overridden);
+
+    moe_topk_cli = .{ .topk = 24, .token_alpha = true };
+    try testing.expect(!resolveMoeTopK("qwen4_exp", 8, 256).overridden);
 }

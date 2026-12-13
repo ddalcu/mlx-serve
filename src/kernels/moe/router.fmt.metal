@@ -4,7 +4,7 @@ uint lane = thread_index_in_simdgroup;
 
 threadgroup float rk[NE];
 {s}
-threadgroup uint sel[NK];
+threadgroup uint sel[NK_SEL];
 {s}
 size_t rbase = (size_t)row * (size_t)NE;
 for (uint e = tid; e < NE; e += TG) {{
@@ -26,7 +26,7 @@ if (tid < 32) {{
     uint e = lane + 32 * i;
     mine[i] = (e < NE) ? rk[e] : -INFINITY;
   }}
-  for (uint r = 0; r < NK; ++r) {{
+  for (uint r = 0; r < NK_SEL; ++r) {{
     float best = -INFINITY;
     uint bslot = 0xFFFFFFFFu;
     for (uint i = 0; i < EPL; ++i) {{
@@ -42,7 +42,7 @@ if (tid < 32) {{
 
   float w = 0.0f;
   uint myidx = 0;
-  if (lane < NK) {{
+  if (lane < NK_SEL) {{
     myidx = sel[lane];
 {s}
   }}

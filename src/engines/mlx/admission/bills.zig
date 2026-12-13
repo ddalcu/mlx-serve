@@ -6,6 +6,7 @@ const transformer_mod = @import("../transformer.zig");
 const generate_mod = @import("../generate.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const ane_mod = @import("../../../sdk/ane/offload.zig");
+const router_kernel = @import("../../../sdk/blocks/moe/router_kernel.zig");
 const http_server = @import("../../../host/http/server.zig");
 
 const configuredKvQuantFor = @import("../../../host/http/server.zig").configuredKvQuantFor;
@@ -302,7 +303,7 @@ pub fn prefillStreamBytesPerTokenOn(config: *const model_mod.ModelConfig, nax: b
         per_tok += @min(linear_layers, cadence_window) * qkv * 2;
     }
     if (config.isMoe()) {
-        const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
+        const top_k: u64 = effectiveMoePerTok(config);
         // Puzzle experts contract in the latent width. The router and the
         // shared expert stay on hidden_size and are not this replica.
         const expert_in: u64 = if (config.moe_latent_size > 0) config.moe_latent_size else config.hidden_size;
@@ -310,6 +311,15 @@ pub fn prefillStreamBytesPerTokenOn(config: *const model_mod.ModelConfig, nax: b
             (expert_in + config.moe_intermediate_size) * 2;
     }
     return per_tok;
+}
+
+/// Active experts per token billed at prefill: preserves `k_train` on reduction
+/// and bills expanded `--moe-topk` widths (`k > k_train`) so admission never underestimates.
+fn effectiveMoePerTok(config: *const model_mod.ModelConfig) u64 {
+    const k_train: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
+    const pol = router_kernel.resolveMoeTopK(config.model_type, config.num_experts_per_tok, config.num_experts);
+    if (!pol.overridden) return k_train;
+    return @max(k_train, @as(u64, @intCast(pol.k)));
 }
 
 /// The dequantized-weight working set `transformer.prefillDqGemm` materializes
@@ -326,7 +336,7 @@ pub fn prefillDequantWeightBytes(config: *const model_mod.ModelConfig) u64 {
 }
 
 pub fn prefillFfnWidth(config: *const model_mod.ModelConfig) u64 {
-    const per_tok: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
+    const per_tok: u64 = effectiveMoePerTok(config);
     const moe_w: u64 = @as(u64, config.moe_intermediate_size) * per_tok +
         config.shared_expert_intermediate_size;
     const dense_w: u64 = if (config.intermediate_size_declared) config.intermediate_size else 0;

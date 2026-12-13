@@ -304,6 +304,7 @@ pub const Trunk = struct {
     pub const useGatherQmvDecode = @import("trunk/moe.zig").useGatherQmvDecode;
     pub const ggufSwiGLU = @import("trunk/moe.zig").ggufSwiGLU;
     pub const scaleExperts = @import("trunk/moe.zig").scaleExperts;
+    pub const effectiveMoeTopK = @import("trunk/moe.zig").effectiveMoeTopK;
     pub const computeMoeRouting = @import("trunk/moe.zig").computeMoeRouting;
     pub const moeRoutingUncompiled = @import("trunk/moe.zig").moeRoutingUncompiled;
     pub const compileMoeRouting = @import("trunk/moe.zig").compileMoeRouting;

@@ -1061,6 +1061,24 @@ test "prefillFfnWidth: a declared MoE width beats the struct default, which is o
     bare.moe_intermediate_size = 0;
     bare.shared_expert_intermediate_size = 0;
     try t.expectEqual(@as(u64, 15360), prefillFfnWidth(&bare));
+
+    // When Qwen4 MoE expands active experts (--moe-topk 16 on k_train=8), prefill bills the larger width;
+    // when reducing (--moe-topk 4), it stays conservative at k_train.
+    const rk = @import("../../../sdk/blocks/moe/router_kernel.zig");
+    const prev_cli = rk.moeTopKCli().*;
+    defer rk.moeTopKCli().* = prev_cli;
+    var qwen4 = bare;
+    qwen4.model_type = "qwen4_exp"; // arch-scan-exempt: test fixture, not a gate
+    qwen4.num_experts = 256;
+    qwen4.num_experts_per_tok = 8;
+    qwen4.moe_intermediate_size = 512;
+    qwen4.shared_expert_intermediate_size = 512;
+    qwen4.intermediate_size = 0;
+    try t.expectEqual(@as(u64, 512 * 8 + 512), prefillFfnWidth(&qwen4));
+    rk.moeTopKCli().* = .{ .topk = 16, .token_alpha = true };
+    try t.expectEqual(@as(u64, 512 * 16 + 512), prefillFfnWidth(&qwen4));
+    rk.moeTopKCli().* = .{ .topk = 4, .token_alpha = true };
+    try t.expectEqual(@as(u64, 512 * 8 + 512), prefillFfnWidth(&qwen4));
 }
 
 /// The qwen4_exp shape of the live #353 report: Qwen3.8-Flash-Next mixed-4-8bit, `--ctx-size 1048576 --kv-quant 8`.
