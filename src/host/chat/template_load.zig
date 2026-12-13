@@ -38,10 +38,11 @@ fn dirModelType(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8)
 }
 
 /// Our pinned template for a family whose packs can ship none (discovery reads it to mark them chat-capable):
-/// pipenetwork's REAP DSV4 builds and oMLX's Qwen4 packs carry only a Python encoder, and the generic fallback
-/// renders wrong-family markers the model echoes into degeneration.
+/// pipenetwork's REAP DSV4 builds, oMLX's Qwen4 packs and Baidu's ERNIE 5.5 carry only a Python encoder,
+/// and the generic fallback renders wrong-family markers the model echoes into degeneration.
 pub fn familyFallbackTemplate(model_type: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, model_type, "deepseek_v4")) return @embedFile("../../fixtures/dsv4_chat_template.jinja");
+    if (std.mem.eql(u8, model_type, "ernie5_5_moe")) return @embedFile("../../fixtures/ernie55_chat_template.jinja");
     for ([_][]const u8{ "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" }) |t| {
         if (std.mem.eql(u8, model_type, t)) return @embedFile("../../fixtures/qwen4_chat_template.jinja");
     }
@@ -439,6 +440,24 @@ test "loadChatConfig: a template-less Qwen4 pack (oMLX ships Qwen's Python encod
     var cc = try loadChatConfig(io, allocator, pbuf[0..plen]);
     defer cc.deinit();
     try testing.expectEqualStrings(@embedFile("../../fixtures/qwen4_chat_template.jinja"), cc.chat_template);
+}
+
+test "loadChatConfig: template-less ERNIE 5.5 pack (Baidu ships a Python encoder, no Jinja) gets the pinned ERNIE template" {
+    // Baidu's repo ships no chat_template (encoding_ernie.py only) — the
+    // generic fallback renders Gemma <start_of_turn> markers, which the
+    // model mirrors into hallucinated extra turns instead of stopping on
+    // <|ernie:im_end|> (live: answers repeat with a fake user turn).
+    const allocator = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"eos_token\": \"<|ernie:im_end|>\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\": \"ernie5_5_moe\"}" });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var cc = try loadChatConfig(io, allocator, pbuf[0..plen]);
+    defer cc.deinit();
+    try testing.expectEqualStrings(@embedFile("../../fixtures/ernie55_chat_template.jinja"), cc.chat_template);
 }
 
 test "loadChatConfig: template-less deepseek_v4 checkpoint gets the embedded DSV4 template" {
