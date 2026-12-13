@@ -195,9 +195,8 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             import_n += 1;
         }
     }
-    var keep_warm_pool = false;
+    const all_warm_pool = cleanupBatchAllWarmPool(cleanup_batch[0..cleanup_n]);
     for (cleanup_batch[0..cleanup_n]) |s| {
-        if (s.model.transformer) |xfm| keep_warm_pool = keep_warm_pool or xfm.hasWarmPluginPool();
         // Decode-phase cancel: `complete()` pulled this slot straight
         // into the cleanup queue, so it never went through finishSlot
         // and its committed KV (prompt + every emitted token) would die
@@ -226,7 +225,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
-        if (cleanupClearsPool(sch, keep_warm_pool)) _ = mlx.mlx_clear_cache();
+        if (cleanupClearsPool(sch, all_warm_pool)) _ = mlx.mlx_clear_cache();
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);
@@ -235,15 +234,32 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     return cleanup_n + vision_n + embed_n + export_n + import_n > 0;
 }
 
-/// Skip mid-wave cache clears while sibling slots are still decoding, or while a served plugin
-/// opted into keeping its Metal buffer pool warm across back-to-back waves.
-fn cleanupClearsPool(sch: *Scheduler, keep_warm_pool: bool) bool {
-    return @import("../batching/verdict.zig").liveDecodingCount(sch) == 0 and !keep_warm_pool;
+/// True only when `slots` is non-empty and every slot belongs to a served plugin with warm pool enabled.
+fn cleanupBatchAllWarmPool(slots: []const *Slot) bool {
+    if (slots.len == 0) return false;
+    for (slots) |s| {
+        const xfm = s.model.transformer orelse return false;
+        if (!xfm.hasWarmPluginPool()) return false;
+    }
+    return true;
+}
+
+/// Skip mid-wave cache clears while sibling slots are still decoding, or while every cleaned-up
+/// slot belongs to a served plugin that opted into keeping its Metal buffer pool warm across waves.
+fn cleanupClearsPool(sch: *Scheduler, all_warm_pool: bool) bool {
+    return @import("../batching/verdict.zig").liveDecodingCount(sch) == 0 and !all_warm_pool;
 }
 
 // ── tests ──
 
-test "cleanupClearsPool skips mid-wave clears while siblings decode and respects warm plugin pools" {
+test "cleanupClearsPool skips mid-wave clears while siblings decode and requires all cleaned slots to opt into warm pools" {
+    const env = @import("../../../env.zig");
+    const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
+    const Transformer = @import("../transformer.zig").Transformer;
+    const plugin_driver = @import("../plugin/driver.zig");
+    const saved = env.override(.MLX_SERVE_PLUGIN_WARM_POOL, null);
+    defer saved.restore();
+
     var sch: Scheduler = undefined;
     sch.io = testing.io;
     sch.queue_mu = .init;
@@ -260,4 +276,35 @@ test "cleanupClearsPool skips mid-wave clears while siblings decode and respects
     slot.finished = true;
     try testing.expect(cleanupClearsPool(&sch, false));
     try testing.expect(!cleanupClearsPool(&sch, true));
+
+    var bound: plugin_driver.Bound = undefined;
+    var warm_xfm: Transformer = undefined;
+    warm_xfm.plugin = &bound;
+    var plain_xfm: Transformer = undefined;
+    plain_xfm.plugin = null;
+
+    var warm_model: LoadedModel = undefined;
+    warm_model.transformer = &warm_xfm;
+    var plain_model: LoadedModel = undefined;
+    plain_model.transformer = &plain_xfm;
+    var empty_model: LoadedModel = undefined;
+    empty_model.transformer = null;
+
+    var warm_slot_a: Slot = undefined;
+    warm_slot_a.model = &warm_model;
+    var warm_slot_b: Slot = undefined;
+    warm_slot_b.model = &warm_model;
+    var plain_slot: Slot = undefined;
+    plain_slot.model = &plain_model;
+    var empty_slot: Slot = undefined;
+    empty_slot.model = &empty_model;
+
+    env.set(.MLX_SERVE_PLUGIN_WARM_POOL, "1");
+    try testing.expect(!cleanupBatchAllWarmPool(&.{}));
+    try testing.expect(cleanupBatchAllWarmPool(&.{ &warm_slot_a, &warm_slot_b }));
+    try testing.expect(!cleanupBatchAllWarmPool(&.{ &warm_slot_a, &plain_slot }));
+    try testing.expect(!cleanupBatchAllWarmPool(&.{ &warm_slot_a, &empty_slot }));
+
+    env.unset(.MLX_SERVE_PLUGIN_WARM_POOL);
+    try testing.expect(!cleanupBatchAllWarmPool(&.{ &warm_slot_a, &warm_slot_b }));
 }

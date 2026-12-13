@@ -592,12 +592,10 @@ pub const Generator = struct {
         }
     }
 
-    /// True while an active concurrent plugin batch or an opted-in plugin warm pool
-    /// (`MLX_SERVE_PLUGIN_WARM_POOL=1`) should keep MLX's buffer pool warm instead of
-    /// flushing mid-wave.
+    /// True while a served plugin explicitly opted into keeping MLX's buffer pool warm
+    /// (`MLX_SERVE_PLUGIN_WARM_POOL=1`) instead of flushing mid-wave.
     pub fn keepsWarmPool(self: *const Generator) bool {
-        if (self.xfm.hasWarmPluginPool()) return true;
-        return self.xfm.plugin != null and !self.spec_cost_solo;
+        return self.xfm.hasWarmPluginPool();
     }
     pub const hasPrePayloadConstraint = @import("../grammar/constraint.zig").hasPrePayloadConstraint;
     pub const takeConstraintSpan = @import("../grammar/constraint.zig").takeConstraintSpan;
@@ -1181,7 +1179,7 @@ test "Generator: syncThinkingTemperature switches temperature on think close and
     try testing.expectEqual(@as(?usize, null), gen.thinkingTempBoundary(CLOSE, &.{ 7, 8 }));
 }
 
-test "Generator: keepsWarmPool protects concurrent plugin waves and opted-in warm pools while preserving solo clears" {
+test "Generator: keepsWarmPool gates strictly on opted-in warm plugin pools" {
     const env = @import("../../../env.zig");
     const plugin_driver = @import("../plugin/driver.zig");
     const saved = env.override(.MLX_SERVE_PLUGIN_WARM_POOL, null);
@@ -1202,17 +1200,19 @@ test "Generator: keepsWarmPool protects concurrent plugin waves and opted-in war
     env.set(.MLX_SERVE_PLUGIN_WARM_POOL, "1");
     try testing.expect(!gen.keepsWarmPool());
 
-    // Plugin without env: solo still clears, active concurrent batch stays warm mid-wave.
+    // Plugin without env: preserves default 256-token clears whether solo or batched.
     env.unset(.MLX_SERVE_PLUGIN_WARM_POOL);
     xfm.plugin = &bound;
     gen.spec_cost_solo = true;
     try testing.expect(!gen.keepsWarmPool());
     gen.spec_cost_solo = false;
-    try testing.expect(gen.keepsWarmPool());
+    try testing.expect(!gen.keepsWarmPool());
 
-    // Plugin with MLX_SERVE_PLUGIN_WARM_POOL=1: stays warm even when solo between waves.
+    // Plugin with MLX_SERVE_PLUGIN_WARM_POOL=1: stays warm whether solo or batched.
     env.set(.MLX_SERVE_PLUGIN_WARM_POOL, "1");
     gen.spec_cost_solo = true;
+    try testing.expect(gen.keepsWarmPool());
+    gen.spec_cost_solo = false;
     try testing.expect(gen.keepsWarmPool());
 }
 
