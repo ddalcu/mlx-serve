@@ -33,7 +33,7 @@ const SharedProjKind = verify_projection.SharedProjKind;
 const sharedGateRowsEligible = verify_projection.sharedGateRowsEligible;
 const verifySharedProjection = verify_projection.verifySharedProjection;
 const verifyQmmNaxAvailable = @import("../../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
-const deviceGeneration = @import("../../../mlx/device.zig").deviceGeneration;
+const device = @import("../../../mlx/device.zig").device;
 const swigluClampLimit = @import("../../../sdk/blocks/mlp/activations.zig").swigluClampLimit;
 const swigluFusedEnabled = @import("../../../sdk/blocks/mlp/fused_activations.zig").swigluFusedEnabled;
 const swigluJoined = @import("../../../sdk/blocks/mlp/fused_activations.zig").swigluJoined;
@@ -378,11 +378,14 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     const a4_fold: ?moe_affine4.SharedFold = blk: {
         if (routed.gate_logit.ctx == null) break :blk null;
         if (!affine4Eligible(self.config, gate_qp, up_qp, down_qp)) break :blk null;
-        // Measured: the fold pays where decode is dispatch-bound — g13 (M1 Ultra, +19%). From
-        // g16 the wider gate/up rows cost more than the saved dispatches (M4 -2.8%), and on
-        // NAX the unfused shared chain runs the NAX matmul, whose rounding the fold can't
-        // reproduce anyway. Decline on every other generation until one is measured paying.
-        if (deviceGeneration().gen != 13) break :blk null;
+        // Measured: the fold pays where decode is dispatch-bound — g13d (M1 Ultra, +19%).
+        // g13 covers the whole M1 tier, and on the single-die parts (M1 Pro g13s) the fold
+        // engages, runs 3.5% slower at one stream and moves the greedy output — so the gate
+        // is gen AND dual-die, not gen alone. From g16 the wider gate/up rows cost more than
+        // the saved dispatches (M4 -2.8%), and on NAX the unfused shared chain runs the NAX
+        // matmul, whose rounding the fold can't reproduce anyway. Decline everywhere else
+        // until another Ultra is measured paying.
+        if (device().gen != 13 or device().dies != 2) break :blk null;
         const fxs = mlx.getShape(expert_x);
         if (fxs.len < 2) break :blk null;
         var frows: usize = 1;
