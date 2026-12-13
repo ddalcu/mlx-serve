@@ -33,12 +33,40 @@ Open an issue with:
 13. **ALWAYS SELF REVIEW** spawn a subagent to review your own code, and apply those fixes before pushing.
 14. **Remember the Swift app** when adding new flags to the CLI, or new features, consider exposing it in the swift app as well if it makes sense...but not always.
 
+## PR descriptions
+
+Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md). Aim for ten lines of prose. Screenshots, tables and diagrams are extra.
+
+- **Problem** — What did someone try to do, and what went wrong or cost too much? Link the issue if there is one.
+- **Solution** — What changes for them? Mention any tradeoff or change in supported behavior here.
+- **Verification** — Show the result. Give the machine, commands, pass/fail/skip counts, and what you checked by hand. Say what remains untested.
+- **Details** (optional) — Explain a design choice, compatibility constraint or reproduction step a reviewer needs. Omit this section if the first three cover it.
+
+### Screenshots and charts
+
+For UI changes, show the same task at the same size and theme before and after. Put the comparison under **Solution** and performance charts under **Verification**.
+Paste or drag images into the GitHub editor, or use `gh pr create` or `gh pr edit` with one `--attach` per image. GitHub hosts the files directly.
+
+`--body-file` replaces the whole description. For an existing PR, save the current text with `gh pr view 123 --json body --jq .body > pr.md`. Add this table in `pr.md` next to the PNGs.
+
+```markdown
+| Before | After |
+|---|---|
+| ![Original chat](./before.png) | ![Updated chat](./after.png) |
+```
+
+```sh
+gh pr edit 123 --body-file pr.md --attach ./before.png --attach ./after.png
+```
+
+Check that GitHub replaced every local path with a working attachment. If your CLI lacks `--attach`, use the browser editor.
+
 ## Showing the numbers
 
 A picture reads faster than a paragraph. Let it carry the PR, and keep the words to what it can't show.
 
 - **Draw the change.** A before/after in a fenced block, a few lines each: which dispatches, chunks or buffers exist on each side.
-- **Chart or table the claim.** One line per arm across context sizes or stream counts, every point labelled, machine and model in the caption; `tests/bench_chart.py` draws these from llmprobe reports (`.agents/skills/pr-charts/SKILL.md`). Exact numbers go in a table under it. `gh` can't attach images, so commit the PNG to a branch of your public fork and link its `raw.githubusercontent.com` URL.
+- **Chart or table the claim.** Use one line per arm across context sizes or stream counts, label every point and name the machine and model in the caption. `tests/bench_chart.py` draws these from llmprobe reports (`.agents/skills/pr-charts/SKILL.md`). Put exact numbers in a table under the chart.
 - **One line of method under it:** chip, macOS, model, flags, runs per point, how a point is reduced (median), arm order.
 - **Lead with the cost** when the win is small or trades something away: how much, where it declines, which part you'd split out. Then let the reviewer decide.
 - **Keep the losses.** A context size that got slower stays on the chart and in the text.
@@ -59,7 +87,7 @@ I read every diff by hand. A PR that is mostly comments is a PR I have to strip 
 - **Comments**: one to three lines, only where the code cannot say it (a WHY, a contract, a unit). No history, no measurements, no audit trail, no review-item numbers, no dates, no PR numbers, no "before this change". The commit message carries the story; a rule goes in `CLAUDE.md` + `docs/gotchas/*.md`, once.
 - **Tests**: one good test beats five. Test behaviour. No tests that scan the source text for a string, no helpers written only so a test can exist, no test whose comment is longer than its body.
 - **Docs**: a gotcha entry is defect, cause, fix, guard, under 20 lines. No process logs, no round numbers, no ledgers of what was gated where.
-- **PR description**: what changed, why, how you verified it, on what machine. Ten lines of prose is plenty; the diagram, chart and table don't count against it. Numbers only if they are final and name the arm they beat. No "audit passes", no "blast-radius ledger", no self-review transcripts.
+- **PR descriptions** follow the [format above](#pr-descriptions). Give final numbers against a named baseline. Leave out internal review notes.
 - **Commit messages**: subject line plus a few lines. The detail belongs in the code and the docs.
 - **Bar**: if a reviewer cannot tell which lines change behaviour by scrolling the diff once, it is too big. Split it or cut it.
 
