@@ -757,7 +757,8 @@ fn gatherQsa256Inner(
     const scl_data = [_]f32{scale};
     const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
     defer _ = mlx.mlx_array_free(scl);
-    if (use_nax and !qsaNaxRangeFailed()) {
+    // The range kernel binds only k/v. A split cache's block indices span both segments.
+    if (use_nax and !two_seg and !qsaNaxRangeFailed()) {
         const r_nsplit = qsaNaxRangeSplitCount(qs[2], ks[2], paired);
         if (r_nsplit > 1) {
             if (qsaNaxRangeSplit(s, q_c, k, v, scl, b_c, qs, ks[1], gqa, r_nsplit)) |out| {
@@ -1813,4 +1814,32 @@ test "gatherQsa256: lazy transposed q and strided blocks match contiguous refere
     const want = (try gatherQsa256(s, q_c, k, v, scale, fx.blocks, 4)) orelse return error.GatherDeclined;
     defer _ = mlx.mlx_array_free(want);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, want, s));
+}
+
+test "gatherQsa256 NAX: long two-segment prefill keeps selected prefix values" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !verifyQmmNaxAvailable() or !qsaNaxOsOk()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const rows = 1197;
+    const topk = 512;
+    const picks = try std.testing.allocator.alloc(i32, rows * topk);
+    defer std.testing.allocator.free(picks);
+    for (picks, 0..) |*b, i| b.* = @intCast(i % topk);
+    const blocks = mlx.mlx_array_new_data(picks.ptr, &[_]c_int{ 1, rows, topk }, 3, .int32);
+    defer _ = mlx.mlx_array_free(blocks);
+
+    var q = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q);
+    var prefix = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(prefix);
+    var tail = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tail);
+    try mlx.check(mlx.mlx_ones(&q, &[_]c_int{ 1, 16, rows, 256 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&prefix, &[_]c_int{ 1, 2, 4634, 256 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&tail, &[_]c_int{ 1, 2, 34288, 256 }, 4, .bfloat16, s));
+
+    // Every selected block is in the all-one prefix. Only the partial causal block can see zeros.
+    const got = (try gatherQsa256TwoSeg(s, q, prefix, prefix, tail, tail, 1.0 / 16.0, blocks, 4)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(got);
+    try std.testing.expect(qsa_gather_used_nax and qsa_gather_used_pair);
+    try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, q, s));
 }
