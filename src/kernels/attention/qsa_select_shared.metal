@@ -20,7 +20,7 @@ union QsaSelectScratch {
 
 threadgroup QsaSelectScratch scratch;
 threadgroup metal::atomic_uint tg_hist[(CAND_CAP > 0u) ? 256u : 1u];
-threadgroup uint sgs[2u * NSIMD];
+threadgroup uint sgs[NSIMD];
 threadgroup uint sh[4];
 
 const uint row  = threadgroup_position_in_grid.y;

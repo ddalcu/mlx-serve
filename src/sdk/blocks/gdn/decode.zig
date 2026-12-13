@@ -36,14 +36,14 @@ pub const K2_SOURCE = kernelSource("kernels/gdn/decode_k2.metal");
 // (state_seq[TL-1] is never written, as in the stock capture kernel).
 const K1S_HEAD = kernelSource("kernels/gdn/decode_k1s_head.metal");
 const K1S_TAIL = kernelSource("kernels/gdn/decode_k1s_tail.metal");
-pub const K1S_SOURCE = K1S_HEAD ++ "\n    if (lane == 0) y[((b * TL + t) * HV + hv) * DV + dv] = static_cast<T>(out);\n" ++ K1S_TAIL;
+pub const K1S_SOURCE = "device T* tape = nullptr;\n" ++ K1S_HEAD ++ "\n    if (lane == 0) y[((b * TL + t) * HV + hv) * DV + dv] = static_cast<T>(out);\n" ++ K1S_TAIL;
 
 // K1S at one threadgroup per head (NT=1024, SPLIT=1: the same 4 rows per
 // simdgroup, so each row's recurrence is unchanged) with the verify epilogues
 // folded in. A head's 128 y values stay in threadgroup
 // memory, rounded to T as the stored y was, and simdgroup t runs the norm-gate
 // kernel's exact reduction for token t. The conv-input rows rollback slices are copied out as well.
-pub const K1S_FOLD_SOURCE = "threadgroup float ys[TL][DV];\n" ++ K1S_HEAD ++ "\n    if (lane == 0) ys[t][dv] = float(static_cast<T>(out));\n" ++ K1S_TAIL ++ "\n" ++ kernelSource("kernels/gdn/decode_k1s_fold_epilogue.metal");
+pub const K1S_FOLD_SOURCE = "device T* tape = conv_in;\nthreadgroup float ys[TL][DV];\n" ++ K1S_HEAD ++ "\n    if (lane == 0) ys[t][dv] = float(static_cast<T>(out));\n" ++ K1S_TAIL ++ "\n" ++ kernelSource("kernels/gdn/decode_k1s_fold_epilogue.metal");
 
 // A draft tree runs in two launches, one simdgroup per job: K1P does each
 // row's conv/silu/q-k norm prework once per head (K1S's arithmetic), reading

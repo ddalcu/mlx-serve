@@ -36,7 +36,7 @@ const topk_launch: metal.Launch = .{
     .m2 = 704,
 };
 
-/// Threadgroup bytes: `sc_ord`, `sc_idx` [8 * 32].
+/// Threadgroup bytes: eight sorted lists of 32 (ordinal, index) pairs.
 const top32_partial_launch: metal.Launch = .{
     .name = "msv_mtp_top32_partial",
     .inputs = &.{"logits"},
