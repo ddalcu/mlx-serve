@@ -26,6 +26,12 @@ enum ModelBrowserMetrics {
     // trash/lock, reveal), read by the column header AND every row.
     static let localSizeWidth: CGFloat = 90
     static let localActionsWidth: CGFloat = 172
+    /// Opacity of the column header's tint, and of the tint on every other list row: lighter than
+    /// the header, so the header still reads as the title.
+    static let headerOpacity = 0.3
+    static let stripeOpacity = 0.12
+    static func isStripedRow(_ index: Int) -> Bool { index % 2 == 1 }
+
     /// Two override chips and a "+N" (`ModelOverrideBadges.maxVisible`).
     static let localSettingsWidth: CGFloat = 176
 

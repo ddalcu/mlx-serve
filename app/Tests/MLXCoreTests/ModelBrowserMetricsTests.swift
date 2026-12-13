@@ -124,4 +124,12 @@ final class ModelBrowserMetricsTests: XCTestCase {
             fullDetail + ModelBrowserMetrics.sidebarIdealWidth
         )
     }
+
+    /// Alternate rows are tinted so a click on the trash lands on the row the eye followed;
+    /// the tint stays lighter than the column header's 0.3 so the header reads as the title.
+    func testEveryOtherListRowIsStripedAndLighterThanTheHeader() {
+        XCTAssertEqual((0..<4).map(ModelBrowserMetrics.isStripedRow), [false, true, false, true])
+        XCTAssertLessThan(ModelBrowserMetrics.stripeOpacity, ModelBrowserMetrics.headerOpacity)
+        XCTAssertGreaterThan(ModelBrowserMetrics.stripeOpacity, 0)
+    }
 }
