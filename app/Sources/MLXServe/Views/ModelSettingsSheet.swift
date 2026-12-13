@@ -134,14 +134,18 @@ struct ModelSettingsSheet: View {
 
     /// llama.cpp reads only the context size from model-settings.json.
     private var isGguf: Bool {
-        request.path.hasSuffix(".gguf") || appState.localModels.first { $0.path == request.path }?.quantFile != nil
+        request.path.hasSuffix(".gguf") || local?.quantFile != nil
     }
 
     private var engineChoices: [String] {
         ModelSettingsApply.engineChoices(engines: live?.engines ?? [], stored: override.engineChoice)
     }
 
-    private var modelType: String? { appState.localModels.first { $0.path == request.path }?.modelType }
+    private var local: LocalModel? { appState.localModels.first { $0.path == request.path } }
+    private var modelType: String? { local?.modelType }
+    private var hasQwen4Prefill: Bool {
+        !isGguf && local?.supportsQwen4Prefill == true && AnePrefillAdvice.liveIsM5Family
+    }
     private var hasInt8PrefillRoute: Bool { ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType) }
     private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
@@ -171,7 +175,7 @@ struct ModelSettingsSheet: View {
 
     private var formHeight: CGFloat {
         var n = isGguf ? 2 : 3
-        if hasInt8PrefillRoute { n += 1 }
+        if hasInt8PrefillRoute || hasQwen4Prefill { n += 1 }
         if hasLoopCdRoute { n += 1 }
         if !engineChoices.isEmpty { n += 1 }
         if !isGguf { n += 2 + (specLine == nil ? 0 : 1) }
@@ -210,6 +214,31 @@ struct ModelSettingsSheet: View {
             }
             Button { override.templateKwargs[key] = nil } label: { Image(systemName: "xmark") }
                 .buttonStyle(.plain).foregroundStyle(.secondary).font(.app(.body))
+        }
+    }
+
+    @ViewBuilder
+    private var qwen4PrefillPicker: some View {
+        let memory = SystemMemoryInfo.current()
+        let cap = appState.serverOptions.maxResidentMemGB
+        let resident = live?.bytesResident ?? 0
+        let extra = live?.qwen4Prefill?.extraBytes ?? 0
+        let bytes = resident > extra ? resident - extra : UInt64(max(0, local?.sizeBytes ?? 0))
+        Picker("Prefill acceleration", selection: $override.qwen4Choice) {
+            Text("Server default (normally Exact)").tag(Qwen4Prefill?.none)
+            ForEach(Qwen4Prefill.allCases, id: \.self) { mode in
+                let fits = mode.fits(modelBytes: bytes, memory: memory, capGB: cap)
+                let size = String(format: "%.2f GiB", Double(mode.extraBytes) / 1_073_741_824)
+                let label = mode == .off ? mode.label : "\(mode.label)  +\(size)"
+                Text(fits ? label : label + " · " + L10n.text("Insufficient memory"))
+                    .tag(Optional(mode)).disabled(!fits)
+            }
+        }
+        .help("INT8 accelerates prompt chunks of 256+ tokens. Routed experts need 2,048+. The server checks available memory again at load.")
+        Text("Both INT8 modes are lossy and may change answers. Decode keeps the original weights.")
+            .font(.app(.caption)).foregroundStyle(.secondary)
+        if let mode = live?.qwen4Prefill {
+            Text(mode.status(requested: initialOverride.qwen4Choice)).font(.app(.caption))
         }
     }
 
@@ -288,6 +317,7 @@ struct ModelSettingsSheet: View {
                 }
                 .help("Sampled requests draft only the first MTP token from the sampler and take the head's argmax after it. Pays with Typical acceptance.")
                 }
+                if hasQwen4Prefill { qwen4PrefillPicker }
                 if hasInt8PrefillRoute {
                 Picker("Int8 prefill (lossy)", selection: Binding(
                     get: { override.int8Prefill.map { $0 ? 1 : 0 } ?? -1 },

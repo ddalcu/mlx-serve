@@ -114,6 +114,7 @@ pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, 
 
 /// What the host reads about a loaded MLX model.
 pub const Facts = struct {
+    qwen4_w8a8: ?@import("../registry/model_settings.zig").Qwen4Mode = null,
     has_mtp: bool = false,
     has_transformer: bool = false,
     /// The model keeps per-request decode state outside the KV cache (no prompt logprobs, no prefix reuse).

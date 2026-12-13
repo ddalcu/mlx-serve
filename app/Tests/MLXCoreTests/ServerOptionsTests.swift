@@ -267,14 +267,17 @@ final class ServerOptionsTests: XCTestCase {
                                flag: "--prefix-cache-mem", value: "2GB"))
     }
 
-    /// The n-gram gather is auto by default (the server picks by RAM); the app only emits
-    /// `--no-ple-gpu` when the user forces the disk read, and never emits `--ple-gpu`.
-    func testPleGpuAutoDefaultEmitsNoFlag() {
+    func testPleGpuModes() throws {
         var opts = ServerOptions()
         XCTAssertFalse(opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB).contains("--no-ple-gpu"))
         XCTAssertFalse(opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB).contains("--ple-gpu"))
-        opts.pleGpuHostRead = true
-        XCTAssertTrue(opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB).contains("--no-ple-gpu"))
+        for mode in PleGather.allCases {
+            opts.pleGather = mode
+            let args = opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB)
+            XCTAssertEqual(args.contains("--no-ple-gpu"), mode == .host)
+            XCTAssertEqual(args.contains("--ple-gpu"), mode == .gpu)
+            XCTAssertEqual(try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(opts)).pleGather, mode)
+        }
     }
 
     /// Old blobs stored `pleGpu` as an opt-in Bool; both stored values meant "the default", which is now auto.
@@ -282,7 +285,9 @@ final class ServerOptionsTests: XCTestCase {
         for legacy in ["false", "true"] {
             let blob = Data("{\"pleGpu\":\(legacy)}".utf8)
             let opts = try JSONDecoder().decode(ServerOptions.self, from: blob)
-            XCTAssertFalse(opts.pleGpuHostRead)
+            XCTAssertEqual(opts.pleGather, .auto)
+            let previous = Data("{\"pleGpuHostRead\":\(legacy)}".utf8)
+            XCTAssertEqual(try JSONDecoder().decode(ServerOptions.self, from: previous).pleGather, legacy == "true" ? .host : .auto)
         }
     }
 
@@ -297,6 +302,18 @@ final class ServerOptionsTests: XCTestCase {
         opts.migrateLegacyPrefixCacheMem(defaults)
         XCTAssertTrue(contains(opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB),
                                flag: "--prefix-cache-mem", value: "2GB"))
+    }
+
+    func testHighConcurrencySettingsSurviveReloadAndLaunch() throws {
+        var opts = ServerOptions()
+        opts.maxConcurrent = ServerOptions.concurrentRequestRange.upperBound
+        opts.prefixCacheEntries = ServerOptions.prefixEntryRange.upperBound
+        let saved = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(opts))
+        let args = saved.toCLIArgs(physicalMemoryBytes: 256 * Self.GiB)
+        XCTAssertTrue(contains(args, flag: "--max-concurrent", value: "64"))
+        XCTAssertTrue(contains(args, flag: "--prefix-cache-entries", value: "64"))
+        let small = saved.toCLIArgs(physicalMemoryBytes: 32 * Self.GiB)
+        XCTAssertTrue(contains(small, flag: "--prefix-cache-entries", value: "8"))
     }
 
     func testPrefixCacheEntriesAlwaysEmitted() {

@@ -267,13 +267,12 @@ fn printUsage(io: std.Io) void {
         \\  --no-mtp            Disable the Qwen native MTP head (auto-loaded
         \\                        when the model dir ships mtp/weights.safetensors;
         \\                        priority: MTP > drafter > PLD).
-        \\  --ple-gpu           Qwen3.8-Flash-Next: force the n-gram table's GPU gather
-        \\                        (~30 GB resident copy beside the weights). The
-        \\                        default is auto: the GPU gather only when RAM
-        \\                        covers the table, headroom and a 256k-token
-        \\                        context; declines log the numbers by name.
-        \\  --no-ple-gpu        Qwen3.8-Flash-Next: read the n-gram table's rows from
-        \\                        the mmapped file on demand; never the resident copy.
+        \\  --ple-gpu           Qwen3.8-Flash-Next and Qwen4 with n-gram PLE: prefer
+        \\                        GPU gather when the table fits the working set.
+        \\                        Auto (default) also reserves room in RAM for
+        \\                        context up to 256k tokens and working headroom.
+        \\  --no-ple-gpu        Read n-gram PLE rows on the host instead of
+        \\                        keeping the whole table resident on the GPU.
         \\  --ane-prefill       Offload a share of each prefill chunk's dense
         \\                        MLP rows to the Neural Engine (qwen3_5-family
         \\                        only; int8/fp16, lossy; needs >= 96 GB RAM).

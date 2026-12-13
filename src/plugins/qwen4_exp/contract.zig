@@ -531,8 +531,7 @@ const PleGatherFp8 = struct {
         const rows = self.hash.total_rows;
         var nan_rows: []const u64 = &.{};
         if (nan) {
-            const all = try std.testing.allocator.alloc(u64, @intCast(rows));
-            defer std.testing.allocator.free(all);
+            const all = try self.arena.allocator().alloc(u64, @intCast(rows));
             for (all, 0..) |*r, i| r.* = i;
             nan_rows = all;
         }

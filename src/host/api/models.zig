@@ -221,6 +221,9 @@ pub fn renderModelEntry(
             entry.engineBacked(),
         );
         const mf = mlx_engine.facts(entry);
+        const prefill = if (mf.qwen4_w8a8) |mode| switch (mode) {
+            inline else => |m| ",\"qwen4_w8a8\":\"" ++ @tagName(m) ++ "\"",
+        } else "";
         const has_vision = mf.images;
         const has_audio = mf.audio;
         var caps = try readyCapsJson(allocator, .{
@@ -298,11 +301,11 @@ pub fn renderModelEntry(
 
         // The rope recipe the plugin advertises for this pack: a client renders it instead of deciding
         // which arch scales and by how much. Absent when the plugin offers none.
-        const yarn_str = if (config.scalingRecipe()) |sc|
-            try std.fmt.allocPrint(allocator, ",\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ sc.overrides.slice(), sc.window })
+        const extra_meta: ?[]u8 = if (config.scalingRecipe()) |sc|
+            try std.fmt.allocPrint(allocator, "{s},\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ prefill, sc.overrides.slice(), sc.window })
         else
-            "";
-        defer if (yarn_str.len > 0) allocator.free(yarn_str);
+            null;
+        defer if (extra_meta) |meta| allocator.free(meta);
 
         return std.fmt.allocPrint(allocator,
             \\{{"id":{s},"object":"model","created":{d},"owned_by":"mlx-serve","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"context_length":{s},"max_model_len":{s},"batched_decode":{s},"capabilities":{s},"input_modalities":{s}{s}{s},"meta":{{"architecture":"{s}","engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{s},"context_length":{s},{s}"model_max_tokens":{d},"embedding_max_length":{s},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"spec_exact":{s},"kv_quant":"{s}","gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s}{s}}}}}
@@ -342,7 +345,7 @@ pub fn renderModelEntry(
             gen_temp_str,
             gen_top_p_str,
             gen_top_k_str,
-            yarn_str,
+            extra_meta orelse prefill,
         });
     }
 

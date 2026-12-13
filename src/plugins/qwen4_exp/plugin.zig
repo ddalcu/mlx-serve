@@ -820,12 +820,17 @@ test "qwen4 W8A8 retains packed weights and honors accelerator refusal in the re
     const p: abi.Parsed = .{ .private = &c };
     var bytes: u64 = 0;
     w8.nax_override = true;
+    w8.w8a8State().qwen4 = .off;
+    for ([_][]const u8{ "{\"qwen4_w8a8\":\"linears\"}", "{\"qwen4_w8a8\":\"experts\"}" }, [_]u64{ 1_407_754_240, 33_745_838_080 }) |settings, extra| {
+        try t.expect(residentBytes(&p, .{}, .of(settings), 137, &bytes).isOk());
+        try t.expectEqual(137 + extra, bytes);
+    }
     for ([_]w8.Qwen4Mode{ .off, .linears, .experts }, [_]u64{ 0, 1_407_754_240, 33_745_838_080 }) |mode, extra| {
         w8.w8a8State().qwen4 = mode;
         try t.expect(residentBytes(&p, .{}, .{}, 137, &bytes).isOk());
         try t.expectEqual(137 + extra, bytes);
     }
-    for ([_][]const u8{ "{\"accel\":false}", "{\"int8_prefill\":false}" }) |settings| {
+    for ([_][]const u8{ "{\"accel\":false}", "{\"int8_prefill\":false}", "{\"qwen4_w8a8\":\"off\"}", "{\"qwen4_w8a8\":\"experts\",\"accel\":false}", "{\"qwen4_w8a8\":\"experts\",\"int8_prefill\":false}" }) |settings| {
         try t.expect(residentBytes(&p, .{}, .of(settings), 137, &bytes).isOk());
         try t.expectEqual(137, bytes);
     }
