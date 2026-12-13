@@ -30,6 +30,9 @@ pub const GROUP_MAX_TOKENS_MAX: usize = 32768;
 /// The fewest rows that forward as one: a pair prefills one by one, so its first row decodes (and warms its MTP head)
 /// while the second prefills, which is worth more than one shared forward.
 pub const GROUP_MIN_ROWS: usize = 3;
+/// Cap rows per single batched-prefill wave to bound `BatchRun.go` -> `Group.arrive` recursion depth
+/// well inside stack limits while consecutive waves (`step.zig`) drain up to `MAX_BATCH_ROWS` slots.
+pub const GROUP_MAX_WAVE_ROWS: usize = @min(MAX_BATCH_ROWS, 64);
 
 /// Per-wave token budget for batched prefill, clamped to `[2048, 32768]` (default `GROUP_MAX_TOKENS`).
 pub fn prefillGroupMaxTokens() usize {
@@ -88,7 +91,7 @@ pub fn groupOrder(facts: []const Fact, order: []usize) usize {
     const max_tokens = prefillGroupMaxTokens();
     var n: usize = 0;
     var tokens: usize = 0;
-    for (facts, 0..) |f, i| if (f.eligible and f.model == lead and n < MAX_BATCH_ROWS and (n < GROUP_MIN_ROWS or tokens + f.tail <= max_tokens)) {
+    for (facts, 0..) |f, i| if (f.eligible and f.model == lead and n < GROUP_MAX_WAVE_ROWS and (n < GROUP_MIN_ROWS or tokens + f.tail <= max_tokens)) {
         order[n] = i;
         n += 1;
         tokens += f.tail;
@@ -394,23 +397,23 @@ test "groupOrder: the first eligible slot's model leads, others keep their order
     try testing.expectEqualSlices(usize, &.{ 1, 0 }, order[0..2]);
     const none = [_]Fact{.{ .model = 1, .eligible = false }};
     try testing.expectEqual(@as(usize, 0), groupOrder(&none, order[0..1]));
-    var many: [MAX_BATCH_ROWS + 2]Fact = @splat(.{ .model = 7, .eligible = true });
-    var wide: [MAX_BATCH_ROWS + 2]usize = undefined;
-    try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&many, &wide));
+    var many: [GROUP_MAX_WAVE_ROWS + 2]Fact = @splat(.{ .model = 7, .eligible = true });
+    var wide: [GROUP_MAX_WAVE_ROWS + 2]usize = undefined;
+    try testing.expectEqual(@as(usize, GROUP_MAX_WAVE_ROWS), groupOrder(&many, &wide));
     for (wide, 0..) |o, i| try testing.expectEqual(i, o);
     many[0].eligible = false;
-    try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&many, &wide));
-    try testing.expectEqual(@as(usize, 0), wide[MAX_BATCH_ROWS]);
+    try testing.expectEqual(@as(usize, GROUP_MAX_WAVE_ROWS), groupOrder(&many, &wide));
+    try testing.expectEqual(@as(usize, 0), wide[GROUP_MAX_WAVE_ROWS]);
 
-    // Total token budget bounds long-tail groups while letting up to MAX_BATCH_ROWS short suffixes join.
+    // Total token budget bounds long-tail groups while letting up to GROUP_MAX_WAVE_ROWS short suffixes join.
     const unset_budget = env.override(.MLX_SERVE_PREFILL_GROUP_MAX_TOKENS, null);
     defer unset_budget.restore();
     var long_tails: [8]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TAIL });
     var long_ord: [8]usize = undefined;
     try testing.expectEqual(@as(usize, GROUP_MAX_TOKENS / GROUP_MAX_TAIL), groupOrder(&long_tails, &long_ord));
-    var short_tails: [MAX_BATCH_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TOKENS / MAX_BATCH_ROWS });
-    var short_ord: [MAX_BATCH_ROWS]usize = undefined;
-    try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&short_tails, &short_ord));
+    var short_tails: [GROUP_MAX_WAVE_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TOKENS / GROUP_MAX_WAVE_ROWS });
+    var short_ord: [GROUP_MAX_WAVE_ROWS]usize = undefined;
+    try testing.expectEqual(@as(usize, GROUP_MAX_WAVE_ROWS), groupOrder(&short_tails, &short_ord));
 }
 
 test "prefillGroupMaxTokens: defaults to 8192 and clamps override to [2048, 32768]" {

@@ -68,7 +68,8 @@ fn listenExclusiveLinux(addr: std.Io.net.IpAddress) !std.Io.net.Server {
         .ACCES => return error.AccessDenied,
         else => return error.Unexpected,
     }
-    if (std.c.listen(fd, std.Io.net.default_kernel_backlog) != 0) return error.Unexpected;
+    const listen_backlog: c_int = @max(@as(c_int, std.Io.net.default_kernel_backlog), 512);
+    if (std.c.listen(fd, listen_backlog) != 0) return error.Unexpected;
     if (std.c.getsockname(fd, &sa.any, &len) != 0) return error.Unexpected;
     var bound = addr;
     switch (bound) {

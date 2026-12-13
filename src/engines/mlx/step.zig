@@ -314,7 +314,7 @@ const BatchRun = struct {
     fn recruit(run: *BatchRun) bool {
         const g = run.group orelse return false;
         const group_rows = run.n_group - run.group_start;
-        if (g.done or group_rows == MAX_BATCH_ROWS or run.len == run.buf.len) return false;
+        if (g.done or group_rows == prefill_rows.GROUP_MAX_WAVE_ROWS or run.len == run.buf.len) return false;
         const sch = run.sch;
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);

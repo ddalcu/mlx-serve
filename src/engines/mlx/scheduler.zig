@@ -327,7 +327,7 @@ pub fn init(
     };
 
     const ctx = ThreadCtx{ .scheduler = self, .params = params };
-    self.inference_thread = try std.Thread.spawn(.{}, inferenceLoop, .{ctx});
+    self.inference_thread = try std.Thread.spawn(.{ .stack_size = 16 * 1024 * 1024 }, inferenceLoop, .{ctx});
 
     // Wait until inference thread has loaded the model and (optionally)
     // warmed up. submit() relies on xfm/weights being live.
