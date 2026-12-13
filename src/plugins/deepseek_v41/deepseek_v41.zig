@@ -576,6 +576,11 @@ pub const Dsv41Model = struct {
     tp: ?Shard = null,
     /// How the tensor sums carry their parts (`TpSumMode`): rank 0's choice on every rank.
     tp_sum: TpSumMode = .auto,
+    /// A batched decode call runs over the batch what each state took a launch for: the rows are roped in one launch a
+    /// kernel at each row's own position, the states' attention is one launch a run of states
+    /// (`dkern.attn.usersPartials`), and a layer reads the stream the layer before wrote where no state changed its
+    /// rows. Every kernel works a row at a time, so each row gets its own launch's words. Null: a launch a state.
+    dec_batch: ?DecBatch = null,
     /// Tensor parallel: this rank's rows of the LM head (`vocabRange`). Every rank projects
     /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
     head_part: ?HeadPart = null,
@@ -666,6 +671,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
+        if (self.dec_batch) |*b| b.deinit();
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_abl_kernel);
         self.dec.deinit();
@@ -1848,6 +1854,65 @@ pub const FP8_HEADER = kernelSource("plugins/deepseek_v41/kernels/fp8_header.met
 /// rms_norm, the tail rope, then (QAT) the fp8 / 32 / ue8m0 round trip.
 pub const KV_ROW_SOURCE = kernelSource("plugins/deepseek_v41/kernels/kv_row.metal");
 
+/// `text` with its one `old` replaced by `new`. A compile error where `old` is not there exactly once, so an edit to
+/// the kernel a variant is cut from cannot pass unseen.
+pub fn patched(comptime text: [:0]const u8, comptime old: []const u8, comptime new: []const u8) [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(40 * text.len + 10_000);
+        if (std.mem.count(u8, text, old) != 1) @compileError("kernel text to replace is not there exactly once: " ++ old);
+        const at = std.mem.indexOf(u8, text, old).?;
+        const n = text.len - old.len + new.len;
+        var buf: [n:0]u8 = undefined;
+        @memcpy(buf[0..at], text[0..at]);
+        @memcpy(buf[at..][0..new.len], new);
+        @memcpy(buf[at + new.len .. n], text[at + old.len ..]);
+        buf[n] = 0;
+        const final = buf;
+        return &final;
+    }
+}
+
+/// The ints a row of `DecBatch`'s `meta` holds (`dec_attn_users.metal`): the row's position first.
+pub const dec_batch_meta: usize = 8;
+
+/// `ROPE_TAIL_SOURCE` with a position a row (`off` `[L]` int32), where it ropes consecutive rows from one.
+pub const ROPE_ROWS_SOURCE = patched(ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
+/// `KV_ROW_SOURCE` with a position a row.
+pub const KV_ROWS_SOURCE = patched(KV_ROW_SOURCE, "float(l + off)", "float(off[l])");
+/// `ATTN_MERGE_SOURCE` with a position a row, the first int of the row's `dec_batch_meta` ints.
+pub const ATTN_MERGE_ROWS_SOURCE = patched(ATTN_MERGE_SOURCE, "meta[0] + i", "meta[8 * i]");
+
+/// `Dsv41Model.dec_batch`'s kernels. Each is an existing kernel's text with one position a row in place of one
+/// position for consecutive rows; the attention's also takes a window ring, compressed rows and picks a state.
+pub const DecBatch = struct {
+    rope: mlx.mlx_fast_metal_kernel,
+    kv_row: mlx.mlx_fast_metal_kernel,
+    merge: mlx.mlx_fast_metal_kernel,
+    /// `dkern.attn.usersPartials`'; null without the matrix units, where each state keeps its own launch.
+    attn: ?mlx.mlx_fast_metal_kernel,
+
+    comptime {
+        std.debug.assert(dec_batch_meta == 8);
+    }
+
+    pub fn build() !DecBatch {
+        const rope = try buildKernel("dsv41_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_ROWS_SOURCE, FP8_HEADER);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(rope);
+        const kv_row = try buildKernel("dsv41_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROWS_SOURCE, FP8_HEADER);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(kv_row);
+        const merge = try buildKernel("dsv41_attn_merge_rows", &ATTN_MERGE_INS, &.{"out"}, ATTN_MERGE_ROWS_SOURCE, UNROPE_HEADER);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(merge);
+        return .{ .rope = rope, .kv_row = kv_row, .merge = merge, .attn = if (device.naxAvailable()) try dkern.attn.buildUsers() else null };
+    }
+
+    pub fn deinit(b: *DecBatch) void {
+        _ = mlx.mlx_fast_metal_kernel_free(b.rope);
+        _ = mlx.mlx_fast_metal_kernel_free(b.kv_row);
+        _ = mlx.mlx_fast_metal_kernel_free(b.merge);
+        if (b.attn) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+    }
+};
+
 pub fn buildKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8, header: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(iv);
@@ -2111,6 +2176,12 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.tp = opts.tp;
     m.tp_sum = opts.tp_sum;
     m.tp_moe_rows = opts.tp_moe_rows orelse tpMoeRowsWanted();
+    // Where `extendBatched` serves: not a layer split, not a streamed bank.
+    const batches = mlx.streamIsGpu(s) and opts.pair == null and !opts.streamed_experts;
+    if (batches) {
+        m.dec_batch = try DecBatch.build();
+        log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention {s}, and keeps a layer's stream whole\n", .{if (m.dec_batch.?.attn != null) "a launch a run of states" else "a launch a state (no matrix units)"});
+    }
     m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
     m.streamed_experts = opts.streamed_experts;
     m.quant = opts.quant;
@@ -2803,6 +2874,17 @@ pub fn ropeTail(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A, s
 }
 
 pub fn ropeQat(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A, scale: f32, qk: ?Qat, out_dt: ?mlx.mlx_dtype) !A {
+    return ropeQatOn(sc, m, m.rope_kernel, x, periods, offset, scale, qk, out_dt);
+}
+
+/// `ropeTail` of rows that each have a position of their own, `pos` `[L]` int32 (`DecBatch.rope`): a batch's states
+/// in one launch, each row the words its state's own `ropeTail` gives it.
+pub fn ropeRows(sc: *Scope, m: *const Dsv41Model, b: *const DecBatch, x: A, periods: A, pos: A) !A {
+    return ropeQatOn(sc, m, b.rope, x, periods, pos, 1.0, null, null);
+}
+
+/// `ropeQat` on `kern`: `m.rope_kernel` with `offset` the first row's position, or `DecBatch.rope` with one a row.
+fn ropeQatOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_kernel, x: A, periods: A, offset: A, scale: f32, qk: ?Qat, out_dt: ?mlx.mlx_dtype) !A {
     const n: usize = mlx.mlx_array_size(x);
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -2822,7 +2904,7 @@ pub fn ropeQat(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A, sc
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.rope_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -4014,6 +4096,12 @@ fn attnMeta(sc: *Scope, m: *const Dsv41Model, q: A, win: Ring, comp_rows: A, top
 /// The `splits` partials (weighted rows, maxes, sums) of each (row, head) merged with the sink (`ATTN_MERGE_SOURCE`):
 /// the heads `[L, H, D]`, inverse-roped with `inv`.
 fn attnMerge(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, parts: [3]A, splits: c_int, meta: A, inv: ?A) !A {
+    return attnMergeOn(sc, m, m.attn_merge_kernel, ly, parts, splits, meta, inv);
+}
+
+/// `attnMerge` on `kern`: `m.attn_merge_kernel`, whose `meta` starts with the first row's position, or
+/// `DecBatch.merge`, whose `meta` is `dec_batch_meta` ints a row, the row's position first.
+pub fn attnMergeOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const Layer, parts: [3]A, splits: c_int, meta: A, inv: ?A) !A {
     const rd: c_int = if (inv != null) @intCast(m.cfg.dsv4_rope_head_dim) else 0;
     const periods = inv orelse try sc.zeros(&.{1}, .float32);
     const L = dim(parts[0], 0);
@@ -4032,7 +4120,7 @@ fn attnMerge(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, parts: [3]A, sp
     defer _ = mlx.mlx_vector_array_free(mv);
     var mo = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(mo);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&mo, m.attn_merge_kernel, mv, mc, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&mo, kern, mv, mc, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, mo, 0), &o);
 }
@@ -4086,6 +4174,16 @@ pub fn ropeProj(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, rows: 
 
 /// The projected window row `kv` normed, roped and fp8 round-tripped.
 pub fn kvRow(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, kv: A, pos: A) !A {
+    return kvRowOn(sc, m, m.kv_row_kernel, ly, periods, kv, pos);
+}
+
+/// `kvRow` of rows that each have a position of their own, `pos` `[L]` int32 (`DecBatch.kv_row`).
+pub fn kvRows(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, ly: *const Layer, periods: A, kv: A, pos: A) !A {
+    return kvRowOn(sc, m, b.kv_row, ly, periods, kv, pos);
+}
+
+/// `kvRow` on `kern`: `m.kv_row_kernel` with `pos` the first row's position, or `DecBatch.kv_row` with one a row.
+fn kvRowOn(sc: *Scope, m: *Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const Layer, periods: A, kv: A, pos: A) !A {
     const L = dim(kv, 0);
     const D = dim(kv, 1);
     const eps = try sc.keep(if (flashShape(&m.cfg)) sc.out(m.kv_eps) else newScalar(m.cfg.rms_norm_eps));
@@ -4101,7 +4199,7 @@ pub fn kvRow(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, kv: A, po
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.kv_row_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -7977,7 +8075,8 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         for (m.engrams, tables[0..m.engrams.len]) |*e, *t| t.* = &e.table;
         prefetch = try engram.Prefetch.startBatch(gpa, tables[0..m.engrams.len], specs[0..N], ncols, widest);
     }
-    const held = try gpa.alloc(A, N * (4 + targets));
+    // (+ 2: `Spans.whole`'s slots, the stream and mix a layer wrote over the batch, under `dec_batch`)
+    const held = try gpa.alloc(A, N * (4 + targets) + 2);
     defer {
         for (held) |x| if (x.ctx != null) {
             _ = mlx.mlx_array_free(x);
@@ -7986,6 +8085,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     }
     @memset(held, none);
     var sp = spansOf(held, N, targets, 1, R, 0);
+    if (m.dec_batch != null) sp.whole = held[held.len - 2 ..][0..2];
     sp.offs = offs;
     sp.eng_ids = eng_ids;
     sp.ncols = ncols;
@@ -8048,7 +8148,18 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     const parts = try gpa.alloc(A, N);
     defer gpa.free(parts);
     for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, sp, li, k);
-    if (m.tp != null and try batchedFused(&sc, m, states, sp, li, parts)) return;
+    // `dec_batch`: the layer before wrote the batch's stream and mix as one array each, and no state's rows changed
+    // since (`spanIn` hands a state its held rows back where no Engram layer adds to them): they are read as they
+    // are, where joining the states' rows again copies them.
+    const whole = sp.whole.len == 2 and sp.whole[0].ctx != null and (for (parts, sp.xs) |part, held| {
+        if (part.ctx != held.ctx) break false;
+    } else true);
+    // A layer that leaves this function early writes each state's rows alone.
+    if (!whole) for (sp.whole) |*w| hold(w, none);
+    if (m.tp != null and try batchedFused(&sc, m, states, sp, li, parts)) {
+        for (sp.whole) |*w| hold(w, none);
+        return;
+    }
     if (li >= m.regions.len or !compiledAt(m, sp.L)) {
         // No compiled stretch at this width: each state's block alone.
         for (parts, states, 0..) |x, st, k| {
@@ -8060,30 +8171,34 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
             hold(&sp.topks[k], sh.topk);
             hold(&sp.cands[k], sh.cand);
         }
+        for (sp.whole) |*w| hold(w, none);
         return;
     }
-    const x = try sc.concat(parts, 0);
+    const x = if (whole) sp.whole[0] else try sc.concat(parts, 0);
     var a: [4]A = undefined; // the attention's pre, post, comb; its input
-    try runRegion(&sc, m, li, .attn_in, &.{ x, try sc.concat(sp.pres, 0) }, &a);
+    try runRegion(&sc, m, li, .attn_in, &.{ x, if (whole) sp.whole[1] else try sc.concat(sp.pres, 0) }, &a);
     // The projections read their weights once for every state's rows; the rope, the state and the attention are each
     // state's own.
     var q: [3]A = undefined; // query heads, window rows, query latents
     try runRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
-    const heads = try gpa.alloc(A, N);
-    defer gpa.free(heads);
-    for (heads, states, 0..) |*o, st, k| {
-        var ssc = Scope.init(gpa, m.s);
-        defer ssc.deinit();
-        const lo, const hi = sp.bounds(k);
-        var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
-        const rows: Proj = .{ .q = try ssc.slice(q[0], 0, lo, hi), .kv = try ssc.slice(q[1], 0, lo, hi), .qr = try ssc.slice(q[2], 0, lo, hi) };
-        const pj = try ropeProj(&ssc, m, &m.layers[li], ropeFor(m, li).fwd, rows, try ssc.i(ci(st.n)));
-        o.* = try sc.keep(ssc.out(try attentionHeads(&ssc, m, st, li, try ssc.slice(a[3], 0, lo, hi), st.n, &sh, pj)));
-        hold(&sp.topks[k], sh.topk);
-        hold(&sp.cands[k], sh.cand);
-    }
+    const all_heads = if (m.dec_batch) |*b| try batchedHeads(&sc, m, gpa, b, states, sp, li, a[3], q) else blk: {
+        const heads = try gpa.alloc(A, N);
+        defer gpa.free(heads);
+        for (heads, states, 0..) |*o, st, k| {
+            var ssc = Scope.init(gpa, m.s);
+            defer ssc.deinit();
+            const lo, const hi = sp.bounds(k);
+            var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
+            const rows: Proj = .{ .q = try ssc.slice(q[0], 0, lo, hi), .kv = try ssc.slice(q[1], 0, lo, hi), .qr = try ssc.slice(q[2], 0, lo, hi) };
+            const pj = try ropeProj(&ssc, m, &m.layers[li], ropeFor(m, li).fwd, rows, try ssc.i(ci(st.n)));
+            o.* = try sc.keep(ssc.out(try attentionHeads(&ssc, m, st, li, try ssc.slice(a[3], 0, lo, hi), st.n, &sh, pj)));
+            hold(&sp.topks[k], sh.topk);
+            hold(&sp.cands[k], sh.cand);
+        }
+        break :blk try sc.concat(heads, 0);
+    };
     var ao: [1]A = undefined;
-    try runRegion(&sc, m, li, .attn_out, &.{try sc.concat(heads, 0)}, &ao);
+    try runRegion(&sc, m, li, .attn_out, &.{all_heads}, &ao);
     var o: [2]A = undefined; // the new stream, the FFN's mix
     if (m.tp != null) {
         o[0] = try tpFfn(&sc, m, li, x, try glp.steerAttnOut(&sc, m, li, try tpSum(&sc, m, ao[0])), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
@@ -8093,6 +8208,79 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         hold(&sp.xs[k], try sc.slice(o[0], 0, lo, hi));
         hold(&sp.pres[k], try sc.slice(o[1], 0, lo, hi));
     }
+    if (sp.whole.len == 2) for (sp.whole, o) |*w, y| hold(w, y);
+}
+
+/// `batchedLayer`'s heads under `Dsv41Model.dec_batch`, `[R, H, hd]` inverse-roped: the batch's query heads and window
+/// rows `q` (`qkvRows`) roped in one launch each at every row's own position, then each state's window write,
+/// compressor and indexer, then the states' attention at once (`attnUsers`). Where that declines each state takes
+/// its own launch on the same roped rows. `h` is the batch's normed attention input.
+fn batchedHeads(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, b: *const DecBatch, states: []const *State, sp: *const Spans, li: usize, h: A, q: [3]A) !A {
+    const ly = &m.layers[li];
+    const N = states.len;
+    var pos_v: [region_rows]i32 = undefined;
+    for (states, 0..) |st, k| {
+        const lo, const hi = sp.bounds(k);
+        for (pos_v[lo..hi], 0..) |*o, r| o.* = @intCast(st.n + r);
+    }
+    const pos = try sc.ints(pos_v[0..sp.L], &.{ci(sp.L)});
+    const fwd = ropeFor(m, li).fwd;
+    const q_all = try ropeRows(sc, m, b, q[0], fwd, pos);
+    const kv_all = try kvRows(sc, m, b, ly, fwd, q[1], pos);
+    var users: [region_rows]dkern.attn.User = undefined;
+    for (states, users[0..N], 0..) |st, *u, k| {
+        var ssc = Scope.init(gpa, m.s);
+        defer ssc.deinit();
+        const lo, const hi = sp.bounds(k);
+        var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
+        const ls = &st.layers[li];
+        try ls.win.write(try ssc.slice(kv_all, 0, lo, hi), st.n, ssc.s);
+        const comp_rows, _ = try compressed(&ssc, m, st, li, try ssc.slice(h, 0, lo, hi), try ssc.slice(q[2], 0, lo, hi), st.n, &sh);
+        hold(&sp.topks[k], sh.topk);
+        hold(&sp.cands[k], sh.cand);
+        // The picks are the span's held ones from here: the state's scope ends with this pass.
+        u.* = .{ .win = ls.win, .comp = if (comp_rows.ctx != null) try sc.keep(ssc.out(comp_rows)) else none, .topk = sp.topks[k], .p0 = st.n, .rows = hi - lo };
+    }
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
+    const inv = ropeFor(m, li).inv;
+    return (try attnUsers(sc, m, b, ly, q_all, users[0..N], scale, inv)) orelse blk: {
+        var heads: [region_rows]A = undefined;
+        for (users[0..N], heads[0..N], 0..) |u, *o, k| {
+            const lo, const hi = sp.bounds(k);
+            o.* = try attnDecode(sc, m, ly, try sc.slice(q_all, 0, lo, hi), u.win, u.comp, u.topk, u.p0, scale, inv);
+        }
+        break :blk try sc.concat(heads[0..N], 0);
+    };
+}
+
+/// `attnDecode` of a batch's states at once on the matrix units, the heads `[R, H, hd]` inverse-roped: a run of
+/// consecutive states with the same pick and split counts is one launch of the split kernel's partials
+/// (`dkern.attn.usersPartials`) and one merge, cut at `dkern.attn.USERS` states. Each row gets the words of its
+/// state's own launch. Null where a run is not served, or where a state's own launch would run another kernel.
+pub fn attnUsers(sc: *Scope, m: *const Dsv41Model, b: *const DecBatch, ly: *const Layer, q: A, users: []const dkern.attn.User, scale: f32, inv: A) !?A {
+    const kern = b.attn orelse return null;
+    if (m.dec.attn == null) return null;
+    const heads = mlx.getShape(q)[1];
+    var runs: [region_rows]A = undefined;
+    var n: usize = 0;
+    var first: usize = 0;
+    var row0: usize = 0;
+    while (first < users.len) : (n += 1) {
+        const picks = users[first].picks();
+        const keys = m.cfg.sliding_window + picks;
+        var last = first + 1;
+        var rows = users[first].rows;
+        const splits = dkern.attn.splitsFor(keys, rows, heads) orelse return null;
+        while (last < users.len and last - first < dkern.attn.USERS and users[last].picks() == picks) : (last += 1) {
+            if (dkern.attn.splitsFor(keys, users[last].rows, heads) != splits) break;
+            rows += users[last].rows;
+        }
+        const run = (try dkern.attn.usersPartials(sc, kern, m, try sc.slice(q, 0, row0, row0 + rows), users[first..last], scale)) orelse return null;
+        runs[n] = try attnMergeOn(sc, m, b.merge, ly, .{ run.p.acc, run.p.m, run.p.l }, run.p.splits, run.meta, inv);
+        first = last;
+        row0 += rows;
+    }
+    return if (n == 1) runs[0] else try sc.concat(runs[0..n], 0);
 }
 
 /// A tensor split's `batchedLayer` on the fused decode kernels, false (before any state moves) where they decline: the

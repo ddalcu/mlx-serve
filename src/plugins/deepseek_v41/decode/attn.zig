@@ -32,6 +32,31 @@ pub fn build() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41_dec_attn", &INS, &OUTS, SOURCE, HEADER);
 }
 
+/// The states one `usersPartials` launch holds. Its inputs are the rows, a ring, a compressed table and a pick table
+/// a state, `meta` and `scal`. With four outputs that uses all 31 buffers a Metal function binds.
+pub const USERS = 8;
+
+/// `SOURCE` for a batch of states (`Dsv41Model.dec_batch`): `dec_attn_users.metal` in place of its first line gives
+/// each query row its own position and its state's ring, compressed rows and picks. The rest is `SOURCE`'s text, so
+/// a row's threadgroups run the launch its state would have run alone.
+pub const USERS_SOURCE = dsv41.patched(
+    dsv41.patched(SOURCE, "const int p0 = meta[0], nc = meta[1], window = meta[2], cap = meta[3];\n", kernelSource("plugins/deepseek_v41/kernels/dec_attn_users.metal")),
+    "topk[qi * K + t - nw]",
+    "topk[urow_ * K + t - nw]",
+);
+pub const USERS_INS = [_][*:0]const u8{"q"} ++ perUser("ring") ++ perUser("comp") ++ perUser("topk") ++ [_][*:0]const u8{ "meta", "scal" };
+
+/// `name0` .. `name7`: one input a state.
+fn perUser(comptime name: []const u8) [USERS][*:0]const u8 {
+    var out: [USERS][*:0]const u8 = undefined;
+    for (&out, 0..) |*o, u| o.* = std.fmt.comptimePrint("{s}{d}", .{ name, u });
+    return out;
+}
+
+pub fn buildUsers() !mlx.mlx_fast_metal_kernel {
+    return dsv41.buildKernel("dsv41_dec_attn_users", &USERS_INS, &OUTS, USERS_SOURCE, HEADER);
+}
+
 /// What `attn_split_epilogue.metal` writes: each split's unnormalised weighted keys `acc` [R, H, splits, 512], its max
 /// score `m` and weight sum `l` [R, H, splits], all f32. `m` is -inf and `l` 0 where no key counted.
 pub const Partials = struct { acc: A, m: A, l: A, meta: A, counter: A, splits: c_int };
@@ -42,7 +67,10 @@ fn dimOf(x: A, axis: usize) c_int {
 
 /// The splits for a list of `keys`: at most BK keys each, and for a short list about 32, which is all the parallelism
 /// a row's 16-head groups get. Null: the list needs more than MAX_SPLITS.
-fn splitsFor(keys: usize) ?c_int {
+pub fn splitsFor(keys: usize, rows: usize, heads: c_int) ?c_int {
+    // Five full splits already occupy at least 100 groups at verify width.
+    // Extra partials are read repeatedly by the output projection's tiles.
+    if (rows >= 5 and heads == 64 and keys == 5 * BK) return 5;
     const least = (keys + BK - 1) / BK;
     if (least > MAX_SPLITS) return null;
     const s: c_int = @intCast(@max(least, @min(MAX_SPLITS, (keys + 31) / 32)));
@@ -72,14 +100,18 @@ fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, 
     const nc: c_int = if (K > 0) dimOf(comp_rows, 0) else 0;
     if (K > 0 and nc == 0) return null;
     const keys = m.cfg.sliding_window + @as(usize, @intCast(K));
-    // Five full splits already occupy at least 100 groups at verify width.
-    // Extra partials are read repeatedly by the output projection's tiles.
-    const S: c_int = if (R >= 5 and H == 64 and keys == 5 * BK) 5 else splitsFor(keys) orelse return null;
+    const S = splitsFor(keys, @intCast(R), H) orelse return null;
     const meta_v = [_]i32{ @intCast(p0), nc, @intCast(m.cfg.sliding_window), @intCast(win.cap) };
     const meta = try sc.ints(&meta_v, &.{meta_v.len});
     const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
     const ids = if (K > 0 and !draft) try sc.astype(topk, .int32) else meta;
+    return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal }, R, H, S, K, draft);
+}
 
+/// One launch of the split kernel, or of the batch of states' (`USERS_SOURCE`), on `inputs`: `R` rows of `H` heads,
+/// each in `S` splits, with `K` picks a row.
+fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, inputs: []const A, R: c_int, H: c_int, S: c_int, K: c_int, draft: bool) !Partials {
+    const meta = inputs[inputs.len - 2]; // Both input lists end in meta, scal.
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ R, H, S, HD }, 4, .float32));
@@ -92,8 +124,7 @@ fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, 
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", K));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", H));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "DRAFT", @intFromBool(draft)));
-    const inputs = [_]A{ q, win.buf, comp, ids, meta, scal };
-    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -105,6 +136,74 @@ fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, 
         _ = try sc.keep(x.*);
     }
     return .{ .acc = parts[0], .m = parts[1], .l = parts[2], .meta = meta, .counter = parts[3], .splits = S };
+}
+
+/// One state of a batch (`usersPartials`): its window ring, already holding its rows' keys, its latest KV source's
+/// compressed rows and its rows' picks `[rows, K]` (both none at ratio 0 or before a compressed row), its first row's
+/// position and its rows.
+pub const User = struct {
+    win: dsv41.Ring,
+    comp: A = none,
+    topk: A = none,
+    p0: usize,
+    rows: usize,
+
+    /// The picks a row carries into the attention: 0 without compressed rows.
+    pub fn picks(u: User) usize {
+        return if (u.comp.ctx != null) @intCast(dimOf(u.topk, 1)) else 0;
+    }
+};
+
+/// `partials` and the launch's `meta` (`dsv41.dec_batch_meta` ints a row, which the merge reads its positions from).
+pub const UsersPartials = struct { p: Partials, meta: A };
+
+/// `partials` of up to `USERS` states at once: rows `q` `[R, H, 512]` bf16, the states' rows in order (roped), each
+/// state's rows at its own positions against its own ring, compressed rows and picks. Every state must carry the same
+/// number of picks and use the same split count. A row's threadgroups read what they read in the
+/// state's own launch, so its partials are the same words. Null where the state's own launch would not serve either,
+/// and for 1 to 7 picks: MLX hands a table under 8 elements over as a constant pointer, which the kernel's choice
+/// among the states' tables cannot hold.
+pub fn usersPartials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, users: []const User, scale: f32) !?UsersPartials {
+    if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable() or users.len == 0 or users.len > USERS) return null;
+    const qs = mlx.getShape(q);
+    if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or mlx.mlx_array_dtype(q) != .bfloat16) return null;
+    const K: c_int = @intCast(users[0].picks());
+    if (K > 0 and K < 8) return null;
+    const keys = m.cfg.sliding_window + @as(usize, @intCast(K));
+    const S = splitsFor(keys, users[0].rows, qs[1]) orelse return null;
+    var rows: usize = 0;
+    for (users) |u| {
+        if (u.rows < 1 or u.rows > decode.max_rows or u.picks() != K) return null;
+        if (splitsFor(keys, u.rows, qs[1]) != S) return null;
+        if (mlx.mlx_array_dtype(u.win.buf) != .bfloat16 or u.win.width != HD) return null;
+        if (K > 0 and (dimOf(u.comp, 0) == 0 or dimOf(u.topk, 0) != u.rows)) return null;
+        rows += u.rows;
+    }
+    if (rows != qs[0]) return null;
+    const w = dsv41.dec_batch_meta;
+    const meta_v = try sc.a.alloc(i32, rows * w);
+    defer sc.a.free(meta_v);
+    @memset(meta_v, 0);
+    var at: usize = 0;
+    for (users, 0..) |u, ui| for (0..u.rows) |r| {
+        const nc: i32 = if (K > 0) dimOf(u.comp, 0) else 0;
+        @memcpy(meta_v[at * w ..][0..6], &[_]i32{ @intCast(u.p0 + r), nc, @intCast(m.cfg.sliding_window), @intCast(u.win.cap), @intCast(ui), @intCast(r) });
+        at += 1;
+    };
+    const meta = try sc.ints(meta_v, &.{ @intCast(rows), w });
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
+    // A slot past the last state repeats the first: no row names it.
+    var inputs: [3 * USERS + 3]A = undefined;
+    inputs[0] = q;
+    for (0..USERS) |slot| {
+        const u = users[if (slot < users.len) slot else 0];
+        inputs[1 + slot] = u.win.buf;
+        inputs[1 + USERS + slot] = if (K > 0) try sc.astype(u.comp, .bfloat16) else u.win.buf;
+        inputs[1 + 2 * USERS + slot] = if (K > 0) try sc.astype(u.topk, .int32) else meta;
+    }
+    inputs[3 * USERS + 1] = meta;
+    inputs[3 * USERS + 2] = scal;
+    return .{ .p = try launch(sc, kern, &inputs, qs[0], qs[1], S, K, false), .meta = meta };
 }
 
 // ── the kernel contract: the split kernel's reference and rule, on this kernel's launch ──
@@ -333,6 +432,12 @@ fn mergeToday(sc: *Scope, m: *const dsv41.Dsv41Model, p: Partials, sink: A, p0: 
     return sc.res(mlx.mlx_vector_array_get(&o, mo, 0), &o);
 }
 
+test "dsv41 dec attn: a five-row verify keeps its five splits in a batch" {
+    try testing.expectEqual(@as(?c_int, 5), splitsFor(WINDOW + 512, 5, 64));
+    try testing.expectEqual(@as(?c_int, 8), splitsFor(WINDOW + 512, 4, 64));
+    try testing.expectEqual(@as(?c_int, 8), splitsFor(WINDOW + 512, 5, 32));
+}
+
 test "dsv41 dec attn: every DSpark query sees the same committed window and all five draft keys" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !device.naxAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -515,6 +620,87 @@ test "dsv41 dec attn and wo_a: launches pass kernel contract gates 1-4" {
     try kc.gates.runAll(testing.allocator, set.kernels.items, 0xc0de, &tally);
     try testing.expectEqual(@as(usize, 0), tally.problems());
     try testing.expectEqual(set.kernels.items.len, tally.kernels + tally.skipped);
+}
+
+test "dsv41 dec attn: 1, 2, 5 and 16 states in launches of states get the heads of a launch a state, bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !device.naxAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m = try todayModel();
+    defer freeTodayModel(&m);
+    m.cfg.dsv4_rope_head_dim = 64;
+    const kern = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    m.dec = .{ .attn = kern };
+    var batch = try dsv41.DecBatch.build();
+    defer batch.deinit();
+    // A state's first position, its rows, its compressed rows and its picks. The first two have no compressed rows,
+    // one inside the window and one past it. Then full picks, fewer picks than a full set, nine states with full
+    // picks in a row (a launch holds eight), and verify blocks of five and three rows with different split counts.
+    const Shape = struct { p0: usize, rows: usize = 1, nc: usize = 0, k: usize = 0 };
+    const shapes = [16]Shape{
+        .{ .p0 = 40 },                                    .{ .p0 = 300 },
+        .{ .p0 = 5000, .nc = 2500, .k = 512 },            .{ .p0 = 90001, .nc = 45000, .k = 512 },
+        .{ .p0 = 700, .nc = 350, .k = 100 },              .{ .p0 = 2000, .nc = 1000, .k = 512 },
+        .{ .p0 = 2001, .nc = 1000, .k = 512 },            .{ .p0 = 3000, .nc = 600, .k = 512 },
+        .{ .p0 = 130, .nc = 520, .k = 512 },              .{ .p0 = 4097, .nc = 2048, .k = 512 },
+        .{ .p0 = 8191, .nc = 4095, .k = 512 },            .{ .p0 = 1234, .nc = 617, .k = 512 },
+        .{ .p0 = 20000, .nc = 10000, .k = 512 },          .{ .p0 = 20001, .nc = 10000, .k = 512 },
+        .{ .p0 = 5000, .rows = 5, .nc = 2500, .k = 512 }, .{ .p0 = 6000, .rows = 3, .nc = 3000, .k = 512 },
+    };
+    var rigs: [16]*Rig = undefined;
+    var made: usize = 0;
+    defer for (rigs[0..made]) |r| r.deinit();
+    for (shapes, 0..) |s, i| {
+        rigs[i] = try Rig.init(&sc, s.rows, s.nc, s.k, 1, 1, s.p0, 40 + 10 * i);
+        made += 1;
+    }
+    var ly: dsv41.Layer = undefined;
+    ly.sink = rigs[0].sink;
+    // Rope periods like the model's: every row is inverse-roped at its own position.
+    var periods_v: [32]f32 = undefined;
+    for (&periods_v, 0..) |*p, i| p.* = std.math.pow(f32, 10000.0, @as(f32, @floatFromInt(i)) / 32.0);
+    const periods = try sc.keep(mlx.mlx_array_new_data(&periods_v, &[_]c_int{32}, 1, .float32));
+    for ([_]usize{ 1, 2, 5, 16 }) |n| {
+        var users: [16]User = undefined;
+        var qs: [16]A = undefined;
+        for (rigs[0..n], users[0..n], qs[0..n]) |r, *u, *q| {
+            u.* = .{ .win = r.win(), .comp = r.comps[0], .topk = r.picks[0], .p0 = r.p0, .rows = r.rows };
+            q.* = r.q;
+        }
+        const all = if (n == 1) qs[0] else try sc.concat(qs[0..n], 0);
+        const got = try dsv41.hostF32((try dsv41.attnUsers(&sc, &m, &batch, &ly, all, users[0..n], SCALE, periods)) orelse return error.Declined);
+        defer gpa.free(got);
+        var at: usize = 0;
+        for (rigs[0..n], 0..) |r, i| {
+            const want = try dsv41.hostF32(try dsv41.attnDecode(&sc, &m, &ly, r.q, r.win(), r.comps[0], r.picks[0], r.p0, SCALE, periods));
+            defer gpa.free(want);
+            testing.expectEqualSlices(f32, want, got[at..][0..want.len]) catch |e| {
+                std.debug.print("[dec] attn users: state {d} of {d} differs from its own launch\n", .{ i, n });
+                return e;
+            };
+            at += want.len;
+        }
+        try testing.expectEqual(got.len, at);
+    }
+    // Control: states 5 and 6 (one position apart, the same compressed rows) traded, so each query row reads the other
+    // state's ring, picks and position. Their heads must move, or the comparison above could not see a wrong state.
+    var users: [7]User = undefined;
+    var qs: [7]A = undefined;
+    for (rigs[0..7], &users, &qs) |r, *u, *q| {
+        u.* = .{ .win = r.win(), .comp = r.comps[0], .topk = r.picks[0], .p0 = r.p0, .rows = r.rows };
+        q.* = r.q;
+    }
+    const all = try sc.concat(&qs, 0);
+    const right = try dsv41.hostF32((try dsv41.attnUsers(&sc, &m, &batch, &ly, all, &users, SCALE, periods)) orelse return error.Declined);
+    defer gpa.free(right);
+    std.mem.swap(User, &users[5], &users[6]);
+    const traded = try dsv41.hostF32((try dsv41.attnUsers(&sc, &m, &batch, &ly, all, &users, SCALE, periods)) orelse return error.Declined);
+    defer gpa.free(traded);
+    const row = right.len / 7;
+    try testing.expectEqualSlices(f32, right[0 .. 5 * row], traded[0 .. 5 * row]);
+    try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(right[5 * row ..]), std.mem.sliceAsBytes(traded[5 * row ..])));
 }
 
 test "dsv41 dec attn: the declared launch is the wrapper's, byte for byte" {
