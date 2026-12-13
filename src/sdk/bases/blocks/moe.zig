@@ -256,6 +256,7 @@ fn route(w: *const Moe.Weights, g: *Graph, logits: Array, fold: ?router_kernel.R
             return adoptRouting(g, try routing.hy3RoutingChain(logits, r.expert_bias, w.top_k, r.norm, r.scale, g.s));
         },
         .softmax => {
+            if (routing.moeTopKOverride(w.top_k)) |ovr| return adoptRouting(g, try routing.moeRoutingChainScaled(logits, w.top_k, ovr, g.s));
             if (try router_kernel.moeRouterTopK(g.s, logits, .{ .ctx = null }, w.top_k, .softmax, true, 1.0, ops.dtype(logits), 0, 0, fold)) |r| return adoptRouting(g, r);
             if (w.route_fn.ctx != null) if (try compiled.apply(g, w.route_fn, &.{logits}, 2)) |o| return .{ .inds = o[0], .scores = o[1] };
             return adoptRouting(g, try routing.moeRoutingChain(logits, w.top_k, g.s));

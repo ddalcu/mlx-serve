@@ -56,6 +56,8 @@ const moeRouterTopK = router_kernel.moeRouterTopK;
 const routing = @import("../../../sdk/blocks/moe/routing.zig");
 const MoeRouting = routing.MoeRouting;
 const moeRoutingChain = routing.moeRoutingChain;
+const moeTopKOverride = routing.moeTopKOverride;
+const moeRoutingChainScaled = routing.moeRoutingChainScaled;
 const verify_kernels = @import("../../../sdk/blocks/moe/verify_kernels.zig");
 const moeBatchedRoutePack = verify_kernels.moeBatchedRoutePack;
 const moePrefillExpertReduce = verify_kernels.moePrefillExpertReduce;
@@ -1334,6 +1336,7 @@ pub fn scaleExperts(self: *const Trunk, out: *mlx.mlx_array, scale: mlx.mlx_arra
 /// Returns owned `inds` + `norm_scores` — caller must free both.
 pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate) !MoeRouting {
     const k: c_int = @intCast(self.config.num_experts_per_tok);
+    if (moeTopKOverride(k)) |r| return moeRoutingChainScaled(router_logits, k, r, self.s);
     if (try moeRouterTopK(
         self.s,
         router_logits,

@@ -377,6 +377,12 @@ fn printUsage(io: std.Io) void {
         \\                        off (default), 4, 8     — affine group quant.
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
+        \\  --moe-top-k <r>    Serve r routed experts per token instead of the
+        \\                        model's trained num_experts_per_tok, with the
+        \\                        routed mass preserved per "Watch Your Norms"
+        \\                        (EMNLP 2026) Eq. 4: w = top_r(p) / sum(top_k(p)).
+        \\                        No-op at r >= the trained k; unset (or
+        \\                        MLX_SERVE_MOE_TOP_K unset) keeps stock routing.
         \\  --ablation-profiles <dir> --ablation-key-file <path>
         \\                      Per-request directional ablation (docs/api.md);
         \\                        the key file is 0600, at least 32 bytes.
@@ -835,6 +841,7 @@ pub fn main(init: std.process.Init) !void {
     var mtp_typical_raw: ?[]const u8 = null;
     var mtp_tokenv3_raw: ?[]const u8 = null;
     var kv_quant_config: KVQuantConfig = KVQuantConfig.dense;
+    var moe_top_k: ?u32 = null;
     // Phase 2 (Plan ricky): fused attention reads K/V triples directly via
     // mlx_quantized_matmul instead of dequantizing through DenseKVView.
     // Off by default — only the `.affine` cache scheme has a fused path.
@@ -1380,6 +1387,23 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--kv-quant: expected one of {{off, 4, 8}}; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             }
+        } else if (std.mem.eql(u8, args[i], "--moe-top-k") and i + 1 < args.len) {
+            // "Watch Your Norms" (EMNLP 2026) Eq. 4: serve r < num_experts_per_tok
+            // routed experts with the trained routed mass preserved.
+            i += 1;
+            const r = std.fmt.parseInt(u32, args[i], 10) catch {
+                log.err("--moe-top-k: expected a positive integer; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            if (r == 0) {
+                log.err("--moe-top-k: expected a positive integer; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            }
+            moe_top_k = r;
+            var r_buf: [16]u8 = undefined;
+            const r_slice = std.fmt.bufPrint(&r_buf, "{d}", .{r}) catch unreachable;
+            r_buf[r_slice.len] = 0;
+            env.set(.MLX_SERVE_MOE_TOP_K, r_buf[0..r_slice.len :0]);
         } else if (std.mem.eql(u8, args[i], "--engine") and i + 1 < args.len) {
             i += 1;
             if (std.mem.eql(u8, args[i], "auto")) {
@@ -1750,6 +1774,7 @@ pub fn main(init: std.process.Init) !void {
         .off => log.info("[args] kv-quant: off\n", .{}),
         .affine => log.info("[args] kv-quant: affine {d}-bit (group={d})\n", .{ kv_quant_config.bits, kv_quant_config.group_size }),
     }
+    if (moe_top_k) |r| log.info("[args] moe-top-k: serving {d} routed experts per token (Eq. 4 rescale)\n", .{r});
     log.info("[args] kv-attn-mode: {s}\n", .{@tagName(kv_attn_mode)});
     server_mod.g_ablation = ablation_api.launch(allocator, io, ablation_profiles, ablation_key_file) catch std.process.exit(1);
 

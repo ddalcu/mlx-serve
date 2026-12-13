@@ -3,7 +3,9 @@
 
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
+const env = @import("../../../env.zig");
 const testing = @import("std").testing;
+const std = @import("std");
 const RouterGate = @import("router_kernel.zig").RouterGate;
 const moeRouterTopK = @import("router_kernel.zig").moeRouterTopK;
 
@@ -12,7 +14,18 @@ const moeRouterTopK = @import("router_kernel.zig").moeRouterTopK;
 /// `gate_logit` rides along when the router kernel also computed the shared-expert gate's logit.
 pub const MoeRouting = struct { inds: mlx.mlx_array, norm_scores: mlx.mlx_array, gate_logit: mlx.mlx_array = .{ .ctx = null } };
 
+/// "Watch Your Norms" (EMNLP 2026) Eq. 4 serving top-r, set by
+/// `MLX_SERVE_MOE_TOP_K` / `--moe-top-k`: returns r when the knob selects
+/// fewer routed experts than the trained k, else null — callers keep the
+/// stock path, which stays bit-exact.
+pub fn moeTopKOverride(k_train: c_int) ?c_int {
+    const r = env.int(.MLX_SERVE_MOE_TOP_K, i64, 0);
+    if (r <= 0 or r >= k_train) return null;
+    return @intCast(r);
+}
+
 pub fn moeRoutingChain(router_logits: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !MoeRouting {
+    if (moeTopKOverride(k)) |r| return moeRoutingChainScaled(router_logits, k, r, s);
     var neg_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(neg_logits);
     try mlx.check(mlx.mlx_negative(&neg_logits, router_logits, s));
@@ -574,4 +587,152 @@ test "hy3RoutingChain route_norm=false keeps raw sigmoid weights (scaled only)" 
     const ss = mlx.mlx_array_data_float32(scores_sum) orelse return error.InvalidDtype;
     // (0.880797 + 0.731059) × 2.0 = 3.2237 — un-normalized, scaled.
     try testing.expect(@abs(ss[0] - 3.2237) < 0.02);
+}
+
+/// Eq. 4 rescale branch ("Watch Your Norms", EMNLP 2026): serve the top
+/// r < k experts with w = top_r(p) / sum(top_k(p)) — the routed weights keep
+/// the trained mass instead of over-inflating at the smaller r. The shared
+/// expert is untouched, and r == k never enters (stock path stays
+/// bit-exact). Same softmax probs + same k-partition as the stock chain;
+/// the r winners are a second partition over the k masses.
+pub fn moeRoutingChainScaled(router_logits: mlx.mlx_array, k: c_int, r: c_int, s: mlx.mlx_stream) !MoeRouting {
+    std.debug.assert(r >= 1 and r < k);
+    var neg_logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(neg_logits);
+    try mlx.check(mlx.mlx_negative(&neg_logits, router_logits, s));
+
+    var partitioned = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(partitioned);
+    try mlx.check(mlx.mlx_argpartition_axis(&partitioned, neg_logits, k - 1, -1, s));
+
+    const p_shape = mlx.getShape(partitioned);
+    var inds_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inds_k);
+    {
+        var start_arr: [4]c_int = undefined;
+        var stop_arr: [4]c_int = undefined;
+        var strides_arr: [4]c_int = undefined;
+        for (0..p_shape.len) |d| {
+            start_arr[d] = 0;
+            stop_arr[d] = if (d == p_shape.len - 1) k else p_shape[d];
+            strides_arr[d] = 1;
+        }
+        try mlx.check(mlx.mlx_slice(&inds_k, partitioned, &start_arr, p_shape.len, &stop_arr, p_shape.len, &strides_arr, p_shape.len, s));
+    }
+
+    var probs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(probs);
+    try mlx.check(mlx.mlx_softmax_axis(&probs, router_logits, -1, true, s));
+
+    var top_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(top_k);
+    try mlx.check(mlx.mlx_take_along_axis(&top_k, probs, inds_k, -1, s));
+
+    var sum_k_raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_k_raw);
+    try mlx.check(mlx.mlx_sum_axis(&sum_k_raw, top_k, -1, false, s));
+    var sum_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_k);
+    try mlx.check(mlx.mlx_expand_dims(&sum_k, sum_k_raw, -1, s));
+
+    // Re-partition the k masses for the r winners.
+    var neg_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(neg_k);
+    try mlx.check(mlx.mlx_negative(&neg_k, top_k, s));
+    var part_r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(part_r);
+    try mlx.check(mlx.mlx_argpartition_axis(&part_r, neg_k, r - 1, -1, s));
+    const r_shape = mlx.getShape(part_r);
+    var loc_r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(loc_r);
+    {
+        var start_arr: [4]c_int = undefined;
+        var stop_arr: [4]c_int = undefined;
+        var strides_arr: [4]c_int = undefined;
+        for (0..r_shape.len) |d| {
+            start_arr[d] = 0;
+            stop_arr[d] = if (d == r_shape.len - 1) r else r_shape[d];
+            strides_arr[d] = 1;
+        }
+        try mlx.check(mlx.mlx_slice(&loc_r, part_r, &start_arr, r_shape.len, &stop_arr, r_shape.len, &strides_arr, r_shape.len, s));
+    }
+
+    var inds = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(inds);
+    try mlx.check(mlx.mlx_take_along_axis(&inds, inds_k, loc_r, -1, s));
+
+    var top_r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(top_r);
+    try mlx.check(mlx.mlx_take_along_axis(&top_r, top_k, loc_r, -1, s));
+
+    var norm_scores = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(norm_scores);
+    try mlx.check(mlx.mlx_divide(&norm_scores, top_r, sum_k, s));
+    return .{ .inds = inds, .norm_scores = norm_scores };
+}
+
+test "moeRoutingChain top-r rescale: Eq. 4 keeps the trained routed mass" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+
+    // [1,1,1,8] logits, k_train = 4, serving r = 2.
+    const lshape = [_]c_int{ 1, 1, 1, 8 };
+    const ldata = [_]f32{ 0.1, 0.4, -0.7, 1.3, 0.9, -0.2, 0.6, -1.1 };
+    const logits = mlx.mlx_array_new_data(&ldata, &lshape, 4, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+
+    var ov = env.override(.MLX_SERVE_MOE_TOP_K, "2");
+    defer ov.restore();
+
+    const routed = try moeRoutingChain(logits, 4, s);
+    defer _ = mlx.mlx_array_free(routed.inds);
+    defer _ = mlx.mlx_array_free(routed.norm_scores);
+    try mlx.check(mlx.mlx_array_eval(routed.inds));
+    try mlx.check(mlx.mlx_array_eval(routed.norm_scores));
+
+    const ish = mlx.getShape(routed.inds);
+    try testing.expectEqual(@as(c_int, 2), ish[ish.len - 1]);
+
+    // Reference, computed by hand from the same logits: p = softmax →
+    // top-4 = {1.3, 0.9, 0.6, 0.4} (expert order may differ), mass m4;
+    // top-2 = {1.3, 0.9}, mass m2; w_i = p_i / m4.
+    var pm: [8]f64 = undefined;
+    var psum: f64 = 0;
+    for (ldata, 0..) |v, i| {
+        pm[i] = @exp(@as(f64, v));
+        psum += pm[i];
+    }
+    var p: [8]f64 = undefined;
+    var sorted: [8]f64 = undefined;
+    for (0..8) |i| {
+        p[i] = pm[i] / psum;
+        sorted[i] = p[i];
+    }
+    std.mem.sort(f64, &sorted, {}, std.sort.desc(f64));
+    const m4 = sorted[0] + sorted[1] + sorted[2] + sorted[3];
+    const m2 = sorted[0] + sorted[1];
+    const alpha = m2 / m4;
+
+    const w = mlx.mlx_array_data_float32(routed.norm_scores) orelse return error.InvalidDtype;
+    const iw = mlx.mlx_array_data_int32(routed.inds) orelse return error.InvalidDtype;
+    var wsum: f64 = 0;
+    for (0..2) |i| {
+        wsum += w[i];
+        // Each served weight equals renorm(top_r)_i * alpha.
+        const ref_w = (p[@intCast(iw[i])] / m2) * alpha;
+        try testing.expectApproxEqAbs(ref_w, @as(f64, w[i]), 1e-5);
+    }
+    // The served mass is exactly alpha = m2/m4 — the Eq. 4 invariant.
+    try testing.expectApproxEqAbs(alpha, wsum, 1e-5);
+    // The two largest logits won: experts 3 (1.3) and 4 (0.9).
+    try testing.expect((iw[0] == 3 and iw[1] == 4) or (iw[0] == 4 and iw[1] == 3));
+
+    // Knob restored: stock path returns k_train experts.
+    ov.restore();
+    const stock = try moeRoutingChain(logits, 4, s);
+    defer _ = mlx.mlx_array_free(stock.inds);
+    defer _ = mlx.mlx_array_free(stock.norm_scores);
+    try mlx.check(mlx.mlx_array_eval(stock.inds));
+    const ssh = mlx.getShape(stock.inds);
+    try testing.expectEqual(@as(c_int, 4), ssh[ssh.len - 1]);
 }

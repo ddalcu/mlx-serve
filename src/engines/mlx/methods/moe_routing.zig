@@ -10,6 +10,8 @@ const groupLimitedRouting = @import("../../../sdk/blocks/moe/routing.zig").group
 const hy3RoutingChain = @import("../../../sdk/blocks/moe/routing.zig").hy3RoutingChain;
 const kolibriRoutingChain = @import("../../../sdk/blocks/moe/routing.zig").kolibriRoutingChain;
 const moeRoutingChain = @import("../../../sdk/blocks/moe/routing.zig").moeRoutingChain;
+const moeTopKOverride = @import("../../../sdk/blocks/moe/routing.zig").moeTopKOverride;
+const moeRoutingChainScaled = @import("../../../sdk/blocks/moe/routing.zig").moeRoutingChainScaled;
 
 /// Compile MoE routing (negate→argpartition→slice→softmax→take_along_axis→sum→expand→divide)
 /// into a single fused kernel. Input: router_logits. Outputs: inds, norm_scores.
@@ -180,6 +182,9 @@ pub fn computeHy3Routing(self: *const Transformer, router_logits: mlx.mlx_array,
 /// Returns owned `inds` + `norm_scores` — caller must free both.
 pub fn computeMoeRouting(self: *const Transformer, router_logits: mlx.mlx_array, gate: ?RouterGate) !MoeRouting {
     const k: c_int = @intCast(self.config.num_experts_per_tok);
+    // Eq. 4 override: the fused kernel bakes k and the compiled closure bakes
+    // whichever arm the knob held at trace time, so the scaled chain runs.
+    if (moeTopKOverride(k)) |r| return moeRoutingChainScaled(router_logits, k, r, self.s);
     if (try moeRouterTopK(
         self.s,
         router_logits,
