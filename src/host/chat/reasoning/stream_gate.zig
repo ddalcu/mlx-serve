@@ -701,6 +701,7 @@ pub fn streamThinkGate2(buf: []const u8, enable_thinking: bool, think_closed: bo
     const has_thinking = ((enable_thinking or prompt_opened_think) and !think_closed) or
         std.mem.indexOf(u8, buf, "<|channel>thought") != null or
         indexOfThinkOpenTag(buf, 0) != null or
+        std.mem.indexOf(u8, buf, "<ernie:think>") != null or
         (std.mem.startsWith(u8, buf, "<|channel>") and buf.len < 18) or
         (std.mem.startsWith(u8, buf, "<think") and buf.len < 7) or
         // A partial opener at the buffer TAIL (mid-text re-opened channel
@@ -709,7 +710,8 @@ pub fn streamThinkGate2(buf: []const u8, enable_thinking: bool, think_closed: bo
         endsWithPartialThinkOpen(buf);
     if (!has_thinking) return .flush_text;
     const has_close = std.mem.indexOf(u8, buf, "<channel|>") != null or
-        indexOfThinkCloseTag(buf, 0) != null;
+        indexOfThinkCloseTag(buf, 0) != null or
+        std.mem.indexOf(u8, buf, "</ernie:think>") != null;
     return if (has_close) .split_think else .hold_thinking;
 }
 
@@ -937,6 +939,14 @@ test "streamThinkGate: a prompt-opened block is held even with thinking OFF" {
     // And once the block has closed, a prompt-opened flag must not re-hold the
     // visible answer — that would hide every reply after the first.
     try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGate2("Hi there, how are you?", false, true, true));
+}
+
+test "streamThinkGate: ERNIE prompt-opened block holds, then splits on its closer" {
+    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate2("The user wants a title.", false, false, true));
+    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGate2("thinking about it</ernie:think>ERNIE plugin speedup", false, false, true));
+    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate2("<ernie:think>thinking", false, false, false));
+    // A partial ERNIE closer at the buffer tail is held back from reasoning deltas.
+    try testing.expectEqualStrings("reasoning", streamableReasoning("reasoning</ernie:th"));
 }
 
 test "unstreamedReasoning: only the remainder, and never a resend" {

@@ -177,7 +177,7 @@ pub fn indexOfChannelCloseTag(text: []const u8, from: usize) ?usize {
 ///   • without the second, an unclosed opener inside a thought (the leaked-
 ///     markup case, which `trimLeakedToolMarkup` handles downstream) would
 ///     swallow the answer that follows the close.
-fn thinkCloseIsToolCallPayload(text: []const u8, pos: usize) bool {
+pub fn thinkCloseIsToolCallPayload(text: []const u8, pos: usize) bool {
     // `streamThinkGate2` calls the close scan once per TOKEN on a growing
     // buffer, so the common case — text with no tool markup at all — must cost
     // cheap substring checks, not a walk per opener spelling.
@@ -221,6 +221,7 @@ pub fn partialThinkCloseSuffixLen(buf: []const u8) usize {
         if (buf[i] != '<') continue;
         const tail = buf[i..];
         if (isPartialSuffixedTag(tail, "</think")) return tail.len;
+        if (isPartialSuffixedTag(tail, "</ernie:think")) return tail.len;
         if (tail.len < "<channel|>".len and std.mem.startsWith(u8, "<channel|>", tail)) return tail.len;
         if (tail.len < CTRL_THINK_CLOSE.len and std.mem.startsWith(u8, CTRL_THINK_CLOSE, tail)) return tail.len;
     }
@@ -306,7 +307,11 @@ pub fn modelThinkOpener(channel_armed: bool, token_text: []const u8) ?[]const u8
 /// render ends with a CLOSED `</think>` block and must not match.
 pub fn promptTailOpensThink(tail: []const u8) bool {
     const trimmed = std.mem.trimEnd(u8, tail, "\n\r\t ");
-    return endsWithThinkOpenTag(trimmed) != null or k2ThinkOpenerAt(trimmed) != null;
+    // ERNIE 5.5 (`<ernie:think>`) is recognized at the split arms only, not by
+    // the generation-side tail classes — recognized here so template-opened
+    // ERNIE reasoning is held as reasoning while streaming.
+    return endsWithThinkOpenTag(trimmed) != null or k2ThinkOpenerAt(trimmed) != null or
+        std.mem.endsWith(u8, trimmed, "<ernie:think>");
 }
 
 /// K2-Horizon's three RENDERED think openers (one per effort). The tokenizer
@@ -405,6 +410,7 @@ pub fn contentChannelTail(tpl: []const u8, rendered: []const u8, allow_channel_c
         }
     }
     if (std.mem.endsWith(u8, tail, CTRL_THINK_OPEN)) return CTRL_THINK_CLOSE;
+    if (std.mem.endsWith(u8, tail, "<ernie:think>")) return "</ernie:think>";
     if (promptTailOpensThink(tail)) return "</think>";
     return "";
 }
@@ -455,6 +461,9 @@ test "promptTailOpensThink detects template-injected opener" {
     // Gemma 4 prompt tail (no injected opener)
     try testing.expect(!promptTailOpensThink("<|turn>model\n"));
     try testing.expect(!promptTailOpensThink(""));
+    // ERNIE 5.5 generation prompt ends inside <ernie:think>
+    try testing.expect(promptTailOpensThink("<|ernie:im_start|>assistant\n<ernie:think>\n"));
+    try testing.expect(!promptTailOpensThink("<|ernie:im_start|>assistant\n<ernie:think>\n</ernie:think>\n"));
 }
 
 test "promptThinkTailClass resolves bare, suffixed, and plain tails" {

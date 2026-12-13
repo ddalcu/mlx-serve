@@ -7,6 +7,7 @@ const lastUnclosedThinkOpen = @import("think_tags.zig").lastUnclosedThinkOpen;
 const thinkOpenTagLenAt = @import("think_tags.zig").thinkOpenTagLenAt;
 const indexOfThinkOpenTag = @import("think_tags.zig").indexOfThinkOpenTag;
 const indexOfThinkCloseTag = @import("think_tags.zig").indexOfThinkCloseTag;
+const thinkCloseIsToolCallPayload = @import("think_tags.zig").thinkCloseIsToolCallPayload;
 const indexOfChannelCloseTag = @import("think_tags.zig").indexOfChannelCloseTag;
 const trimLeakedToolMarkup = @import("../tools/markup_trim.zig").trimLeakedToolMarkup;
 const trimTrailingThinkClosers = @import("think_tags.zig").trimTrailingThinkClosers;
@@ -91,6 +92,25 @@ pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_
             .content = trimTrailingThinkClosers(stripTrailingThinkOpen(content)),
         };
     }
+    // ERNIE 5.5 style: <ernie:think>...</ernie:think>. The opener is
+    // template-injected, so generated text usually starts INSIDE the block
+    // (no literal opener); a literal opener at the start is stripped too.
+    {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, "</ernie:think>")) |end| {
+            if (!thinkCloseIsToolCallPayload(text, end)) {
+                const opener = "<ernie:think>";
+                const reasoning_start: usize = if (std.mem.startsWith(u8, text, opener)) opener.len else 0;
+                const reasoning = std.mem.trim(u8, text[reasoning_start..end], "\n ");
+                const content = std.mem.trimStart(u8, text[end + "</ernie:think>".len ..], "\n ");
+                return .{
+                    .reasoning_content = if (reasoning.len > 0) reasoning else null,
+                    .content = trimTrailingThinkClosers(stripTrailingThinkOpen(content)),
+                };
+            }
+            from = end + "</ernie:think>".len;
+        }
+    }
     // Standard style: <think>...</think> (or the Hy3-suffixed variant)
     if (indexOfThinkCloseTag(text, 0)) |close| {
         const reasoning_start: usize = thinkOpenTagLenAt(text) orelse 0;
@@ -111,8 +131,8 @@ pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_
         //     an unclosed tail is truncated reasoning, never content.
         //   • No literal opener + no template opener → the model answered
         //     directly (Gemma style); keep the answer visible as content.
-        if (thinkOpenTagLenAt(text) != null or std.mem.startsWith(u8, text, "<|channel>thought")) {
-            const start: usize = if (thinkOpenTagLenAt(text)) |l| l else if (std.mem.startsWith(u8, text, "<|channel>thought\n")) "<|channel>thought\n".len else "<|channel>thought".len;
+        if (thinkOpenTagLenAt(text) != null or std.mem.startsWith(u8, text, "<|channel>thought") or std.mem.startsWith(u8, text, "<ernie:think>")) {
+            const start: usize = if (thinkOpenTagLenAt(text)) |l| l else if (std.mem.startsWith(u8, text, "<ernie:think>")) "<ernie:think>".len else if (std.mem.startsWith(u8, text, "<|channel>thought\n")) "<|channel>thought\n".len else "<|channel>thought".len;
             const reasoning = std.mem.trimStart(u8, text[start..], "\n ");
             return .{ .reasoning_content = if (reasoning.len > 0) reasoning else null, .content = "" };
         }
@@ -316,6 +336,21 @@ test "split content: think tags never reach content" {
     try testing.expectEqualStrings("Hello", splitThinkBlock("<think>reasoning</think>Hello", true, false).content);
     try testing.expectEqualStrings("Hello", splitThinkBlock("<think>reasoning</think>\nHello", true, false).content);
     try testing.expectEqualStrings("Hello", splitThinkBlock("<think>reasoning</think>\n\nHello", true, false).content);
+}
+
+test "split content: ERNIE think tags never reach content" {
+    // Template-injected opener: generated text starts inside the block.
+    const injected = splitThinkBlock("deep thought</ernie:think>Paris.", true, true);
+    try testing.expectEqualStrings("deep thought", injected.reasoning_content.?);
+    try testing.expectEqualStrings("Paris.", injected.content);
+    // Literal opener emitted by the model.
+    const literal = splitThinkBlock("<ernie:think>\ndeep thought\n</ernie:think>\nParis.", true, false);
+    try testing.expectEqualStrings("deep thought", literal.reasoning_content.?);
+    try testing.expectEqualStrings("Paris.", literal.content);
+    // Unclosed literal opener is truncated reasoning, never content.
+    try testing.expectEqualStrings("", splitThinkBlock("<ernie:think>still thinking", true, false).content);
+    // Unclosed, template-opened: reasoning held, no content (streaming tail).
+    try testing.expectEqualStrings("", splitThinkBlock("still thinking", true, true).content);
 }
 
 test "split content: empty for open think tag (truncated thought is never content)" {
