@@ -567,3 +567,27 @@ test "Acceptance: the counts split by the last round outcome (full vs refused)" 
     c.fill(&cp);
     for (bp, cp) |x, y| try testing.expectApproxEqAbs(x, y, 1e-6);
 }
+
+test "Controller: a refused-then-full stretch moves the verify width, not just the counts" {
+    // The behaviour the split is for: under a partial-acceptance regime
+    // (mostly refused blocks, occasional full landings) the round after a
+    // full block sizes from the full chain - wider than a single chain,
+    // which has the place-3 refusals mixed into its keep-rate.
+    var split: Controller = .{ .ladder = testLadder(4.5, 1.3, 3), .acc = .{ .prior = 0.7 } };
+    var merged: Controller = .{ .ladder = testLadder(4.5, 1.3, 3), .acc = .{ .prior = 0.7 } };
+    for (0..80) |i| {
+        const full = @mod(i, 10) == 9;
+        split.acc.observe(7, if (full) 7 else 3, full);
+        // The same history on one chain: every round lands together.
+        merged.acc.observe(7, if (full) 7 else 3, false);
+    }
+    const wide = split.drafted(15);
+    const narrow = merged.drafted(15);
+    try testing.expect(wide.rows > narrow.rows);
+    // The read tracks the last outcome: one refused round sizes the next
+    // round from the refused chain, no wider than the merged history's.
+    split.acc.observe(7, 3, false);
+    const refused = split.drafted(15);
+    try testing.expect(refused.rows < wide.rows);
+    try testing.expect(refused.rows <= narrow.rows);
+}
