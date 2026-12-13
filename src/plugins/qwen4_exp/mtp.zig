@@ -2863,7 +2863,7 @@ test "single-stream verify optimizations preserve native outputs and captures (Q
         try testing.expect(!ladder.decode_ladder_engaged);
         var candidate = try singleVerifyTestRound(&shell, slots[1], input);
         defer candidate.deinit();
-        try testing.expectEqual(gpu.nax and gpu.dies == 2 and config.hidden_size == 2048 and width > 1, ladder.decode_ladder_engaged);
+        try testing.expectEqual(gpu.nax and gpu.dies == 2 and config.hidden_size == @import("forward.zig").SOLO_HIDDEN and width > 1, ladder.decode_ladder_engaged);
         const after = [_]u64{ verify_projection.mtp_verify_kernel_calls[2], verify_projection.mtp_verify_indexed_input_calls, verify_projection.mtp_verify_expert_pairs_calls, verify_projection.mtp_verify_expert_reduce_calls };
         inline for (.{ "logits", "last", "all" }) |field| try expectRowsByteEqual(a, xfm.s, @field(reference, field), @field(candidate, field), "single verify " ++ field);
         for (slots[0].entries, slots[1].entries) |*left, *right| {

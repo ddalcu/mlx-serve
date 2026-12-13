@@ -16,6 +16,9 @@ const layerCap = @import("../../engines/mlx/diag/profile.zig").layerCap;
 const env = @import("../../env.zig");
 const profileFwdOn = @import("prof.zig").profileFwdOn;
 const PREFILL_EVAL_CADENCE_DEFAULT = @import("../../engines/mlx/eval_cadence.zig").PREFILL_EVAL_CADENCE_DEFAULT;
+/// The trunk width the single-stream verify kernels and ladder were tuned and measured at (Qwen4-35B-A3B);
+/// other widths keep the stock path until measured.
+pub const SOLO_HIDDEN = 2048;
 const evalCadencePoint = @import("../../engines/mlx/eval_cadence.zig").evalCadencePoint;
 const submitLadder = @import("../../engines/mlx/eval_cadence.zig").submitLadder;
 const prefillEvalCadenceApplies = @import("../../engines/mlx/eval_cadence.zig").prefillEvalCadenceApplies;
@@ -660,7 +663,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         const gpu = @import("../../mlx/device.zig").device();
         break :blk gpu.nax and gpu.dies == 2;
     } else false;
-    const solo = dual_nax and batch == 1 and cfg.hidden_size == 2048 and
+    const solo = dual_nax and batch == 1 and cfg.hidden_size == SOLO_HIDDEN and
         (!@import("builtin").is_test or verify_projection.single_verify_test_features[@backingInt(verify_projection.SingleVerifyFeature.solo)]);
     const ladder = if (is_prefill)
         verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo)
@@ -2448,8 +2451,10 @@ test "qwen4 verify ladder overlaps short MTP rounds only on dual NAX" {
     try testing.expectEqual(0, verifyLadder(4, false, true, true));
     try testing.expect(verifyLadder(4, true, false, true) > 0);
     try testing.expectEqual(0, verifyLadder(4, true, true, false));
-    try testing.expectEqual(0, verifyLadder(1, true, true, true));
-    try testing.expectEqual(0, verifyLadder(8192, true, true, true));
+    try testing.expect(verifyLadder(2, true, false, true) > 0);
+    try testing.expect(verifyLadder(8, true, false, true) > 0);
+    try testing.expectEqual(0, verifyLadder(1, true, false, true));
+    try testing.expectEqual(0, verifyLadder(9, true, false, true));
 }
 
 test "qwen4 decode ladder: serial decode keeps the default off; an explicit stride fills host ids first, skips lazy ones" {
