@@ -14,7 +14,9 @@ const log = @import("../../util/log.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
 const mxfp8_qmv = @import("../qmm/mxfp8_qmv.zig");
 const lastDim = @import("../../../mlx/array.zig").lastDim;
-const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
+const device = @import("../../../mlx/device.zig");
+const deviceGeneration = device.deviceGeneration;
+const naxAvailable = device.naxAvailable;
 const BITS_CACHE_CAP = @import("../../quant/params.zig").BITS_CACHE_CAP;
 const BitsCache = @import("../../quant/params.zig").BitsCache;
 const QuantParams = @import("../../quant/params.zig").QuantParams;
@@ -23,7 +25,8 @@ const quantParamsOrDense = @import("../../quant/params.zig").quantParamsOrDense;
 const prefillDqGemm = @import("prefill_dq_gemm.zig").prefillDqGemm;
 const VqmmTile = @import("verify_qmm.zig").VqmmTile;
 const verifyQmmProjected = @import("verify_qmm.zig").verifyQmmProjected;
-const verifyQmmTile = @import("verify_qmm_nax.zig").verifyQmmTile;
+const verify_qmm_nax = @import("verify_qmm_nax.zig");
+const verifyQmmTile = verify_qmm_nax.verifyQmmTile;
 
 // ── Core ops ──
 
@@ -39,22 +42,22 @@ pub fn rowExactQmm(rowqmv_only: bool, x: mlx.mlx_array, w: mlx.mlx_array, sc: ml
     return rowqmv.qmv(x, w, sc, bi, bits, group_size, s);
 }
 
-/// The verify lanes cover 2..7 rows everywhere and take 8+ only with a NAX or shader tile,
-/// so simd_qmm starts at 8 rows where there is no tile and stays off where there is.
-pub fn simdQmmDecodeMinRows(tile: VqmmTile) c_int {
-    return if (tile == .off) 8 else 0;
+/// Verify lanes cover 2..7 rows everywhere and take 8+ with a NAX or shader tile;
+/// simd_qmm covers 8..16 where no tile exists, except G13 (M1, 448-thread mma cap) where stock qmm wins.
+pub fn simdQmmDecodeMinRows(tile: VqmmTile, gen: u32) c_int {
+    if (tile != .off or gen == 13) return 0;
+    return 8;
 }
 
-var simd_qmm_decode_rows: ?c_int = null;
+var simd_qmm_decode_logged: bool = false;
 /// Affine projections of N to simd_qmm.MAX_ROWS rows go through simd_qmm with no drafter
 /// bound (batched decode widths). N comes from `simdQmmDecodeMinRows`.
 pub fn simdQmmDecode(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
-    const min_rows = simd_qmm_decode_rows orelse blk: {
-        const v = simdQmmDecodeMinRows(verifyQmmTile());
-        simd_qmm_decode_rows = v;
-        if (v > 0) log.info("[simd_qmm] batched projections of {d}..{d} rows\n", .{ v, simd_qmm.MAX_ROWS });
-        break :blk v;
-    };
+    const min_rows = simdQmmDecodeMinRows(verifyQmmTile(), deviceGeneration().gen);
+    if (min_rows > 0 and !simd_qmm_decode_logged and device.device_gen_override == null and verify_qmm_nax.vqmm_nax_probe_override == null) {
+        simd_qmm_decode_logged = true;
+        log.info("[simd_qmm] batched projections of {d}..{d} rows\n", .{ min_rows, simd_qmm.MAX_ROWS });
+    }
     if (min_rows <= 0) return null;
     const xs = mlx.getShape(x);
     var rows: c_int = 1;
