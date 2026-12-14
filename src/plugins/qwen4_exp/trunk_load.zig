@@ -272,16 +272,17 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         if (table.fmt == .trellis) try trellisHeadBias(table, weights, st.hash.n_heads);
         var weights_bytes: usize = 0;
         _ = mlx.mlx_get_active_memory(&weights_bytes);
-        // A pipeline rank without the PLE layer, or a tensor worker, never reads the table.
-        if (config.pleLocalLayer() != null and !(if (config.dist_shard) |sh| sh.rank != 0 else false)) {
+        // A pipeline rank without the PLE layer never reads the table; every tensor rank runs the whole trunk.
+        if (config.pleLocalLayer() != null) {
             st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, weights_bytes, ple_gpu.autoCtxRoom(config));
             if (st.gpu == null) table.calibrateArm();
             // The weights load just evicted the table from page cache; an embedded pack's GPU arm holds its own copy.
             if (st.gpu == null or table.embedded == null) table.startWarm();
         }
     }
-    // A pipeline split's head would read the last layer's stream, which lives on the worker.
-    var head = if (config.dist_span != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
+    // A pipeline split's head would read the last layer's stream, which lives on the worker; a tensor worker's
+    // recurrent state follows rank 0 only forward, so a rejected draft would leave it past rank 0's.
+    var head = if (config.dist_span != null or config.dist_shard != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
     errdefer if (head) |*h| h.deinit(a);
     if (ext) |o| {
         if (head) |*h| if (h.layer.mlp == .moe) {
@@ -337,7 +338,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         .yarn_mscale = yarn_mscale,
         .yarn_inv_freq = yarn_inv_freq,
         .dist_peer = if (config.dist_span) |sp| if (sp.first()) distributed_mod.peer() else null else null,
-        .dist_tp = if (config.dist_shard) |sh| if (sh.rank == 0) distributed_mod.peer() else null else null,
+        .tp = if (opts.ctx) |c| if (c.distOps()) |o| o.* else null else null,
         .mtp_uniform_affine_trunk = calibrated and uniform_bits and mtp_nax_profile.mtpNaxUniformAffineTrunkFrom(config, ml.moe_layers),
         .mtp_oqe_affine_trunk = calibrated and config.quant_bits == 4 and mtp_nax_profile.mtpNaxOqeAffineTrunkFrom(config, ml.moe_layers),
         .outside = ext,

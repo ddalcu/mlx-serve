@@ -1150,7 +1150,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     var grant: abi.ContextGrant = .{};
     const abi_span: abi.LayerSpan = if (config.dist_span) |sp| .{ .first = sp.start, .count = sp.len() } else .{};
     const tp_peer: ?*distributed.Peer = if (worker_dist == null and config.dist_shard != null and
-        plugin_config.supportsTensor(config, config.dist_shard.?.size) and distributed.serves(model_dir))
+        distributed.lockstepTensor(config, config.dist_shard.?.size) and distributed.serves(model_dir))
         if (distributed.peer()) |p| (if (p.mode == .tensor) p else null) else null
     else
         null;
@@ -1545,6 +1545,8 @@ fn forwardDistTensor(
     var f_tp = f.*;
     f_tp.tokens = .of(toks);
     f_tp.ids = .{};
+    // The drain below evaluates the step at once: host work deferred past it would land after its reads.
+    f_tp.defer_host = false;
     if (f_tp.logits == .none) f_tp.want_hidden = true;
     const v = table.forward(m, &f_tp, out);
     if (!v.isOk()) {

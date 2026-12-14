@@ -4,7 +4,6 @@
 const std = @import("std");
 const modules = @import("../modules/call.zig");
 const env = @import("../../../env.zig");
-const distributed_mod = @import("../cluster/distributed.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const KVQuantConfig = @import("../cache/kv_quant.zig").KVQuantConfig;
 const model_mod = @import("../../../sdk/config/model.zig");
@@ -564,9 +563,8 @@ test "a tensor-parallel rank 0 never takes the grouped verify, whose MoE skips t
     const ctxs = [_]*ForwardCtx{ &slots.group[0].ctx, &slots.group[1].ctx };
 
     if (!xfm.qwen4VerifyRowsEligible(&rows, &ctxs)) return error.SkipZigTest;
-    var peer: distributed_mod.Peer = undefined;
-    xfm.dist_tp = &peer;
-    defer xfm.dist_tp = null;
+    xfm.tp = .{ .all_sum = undefined, .all_gather = undefined };
+    defer xfm.tp = null;
     try testing.expect(!xfm.qwen4VerifyRowsEligible(&rows, &ctxs));
 }
 

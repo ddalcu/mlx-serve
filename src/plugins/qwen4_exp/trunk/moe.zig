@@ -8,7 +8,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const outside_mod = @import("../outside.zig");
-const distributed_mod = @import("../../../engines/mlx/cluster/distributed.zig");
+const abi = @import("../../../abi/plugin.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
 const gather_qmv = @import("../../../sdk/blocks/moe/gather_qmv.zig");
 const gather_qmv_rows = @import("../../../sdk/blocks/moe/gather_qmv_rows.zig");
@@ -292,25 +292,18 @@ pub fn moeMLP(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx
     return self.moeMLP2(x, x, mw);
 }
 
-/// Tensor-parallel MoE: this rank's slice of every expert plus the worker's, both
-/// routed by the logits computed here so the two halves pick the same experts.
-pub fn moeTensorParallel(self: *Trunk, tp: *distributed_mod.Peer, x: mlx.mlx_array, mw: *const MoeMlpWeights, layer: u32) !mlx.mlx_array {
-    const logits = try self.moeRouterLogits(x, mw);
-    defer _ = mlx.mlx_array_free(logits);
-    try tp.sendMoe(x, logits, layer);
-    const mine = try self.moeMLP2WithRouter(x, x, mw, logits, false);
+/// Tensor-parallel MoE, on every rank: this rank's slice of every routed and shared expert, summed over the group in
+/// the graph. Every rank holds the same `x` (each layer's sum feeds every rank's stream), so all route alike.
+pub fn moeTensorParallel(self: *Trunk, tp: abi.DistOps, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
+    const mine = try self.moeMLP(x, mw);
     defer _ = mlx.mlx_array_free(mine);
-    const theirs = try tp.recvLike(x);
-    defer _ = mlx.mlx_array_free(theirs);
-    var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_add(&out, mine, theirs, self.s));
-    return out;
-}
-
-/// The worker's half of `moeTensorParallel`: its expert slices under rank 0's routing.
-pub fn moeExpertsRouted(self: *Trunk, x: mlx.mlx_array, layer: u32, logits: mlx.mlx_array) !mlx.mlx_array {
-    const mw = &self.moe_layers[layer].mlp.moe;
-    return self.moeMLP2WithRouter(x, x, mw, logits, false);
+    var out: abi.Array = .{};
+    const v = tp.all_sum(tp.ctx, .{ .ctx = mine.ctx }, &out);
+    if (!v.isOk()) {
+        log.err("[qwen4] tensor sum failed: {s}\n", .{v.why.slice()});
+        return error.DistSumFailed;
+    }
+    return .{ .ctx = out.ctx };
 }
 
 pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw: *const MoeMlpWeights, router_override: ?mlx.mlx_array, skip_shared: bool) !mlx.mlx_array {

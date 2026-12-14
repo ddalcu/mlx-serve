@@ -558,11 +558,10 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 7;
+const VERSION: i32 = 8;
 pub const Msg = wire.Msg;
 const OP_FORWARD: i32 = 1;
 pub const OP_STOP = wire.OP_STOP;
-const OP_MOE: i32 = 3;
 pub const OP_H3_JOB = wire.OP_H3_JOB;
 pub const OP_H3_STEP = wire.OP_H3_STEP;
 pub const OP_H3_END = wire.OP_H3_END;
@@ -940,15 +939,6 @@ pub const Peer = struct {
         self.peer_pos = offset + @as(usize, @intCast(sh[1]));
         self.exchanges += 1;
         return self.recvLike(h);
-    }
-
-    /// Tensor mode: one MoE layer's input and router logits to the worker.
-    pub fn sendMoe(self: *Peer, x: mlx.mlx_array, logits: mlx.mlx_array, layer: u32) !void {
-        if (!self.ready) try self.awaitReady();
-        const xs = mlx.getShape(x);
-        const ls = mlx.getShape(logits);
-        self.exchanges += 1;
-        try self.sendOrdered(1, .{ OP_MOE, xs[0], xs[1], xs[2], ls[ls.len - 1], @backingInt(mlx.mlx_array_dtype(x)), @intCast(layer), @backingInt(mlx.mlx_array_dtype(logits)) }, &.{ x, logits });
     }
 
     /// Receives a tensor shaped like `x` from the previous rank in the ring (`1` in a pair, `size - 1` on rank 0).
@@ -1364,6 +1354,12 @@ pub fn pluginSupportsTensor(config: *const model_mod.ModelConfig, size: u32) boo
     return plugin_config.supportsTensor(config, size);
 }
 
+/// Whether every rank of a `size`-Mac tensor group runs the plugin's whole forward on its slice, summing over the
+/// group's collectives (`makeDistOps`): a `ModelTable.dist` plugin, or Qwen4's expert split across a pair.
+pub fn lockstepTensor(config: *const model_mod.ModelConfig, size: u32) bool {
+    return pluginSupportsTensor(config, size) or (config.isQwen4() and size == 2);
+}
+
 /// Whether `config` supports N-rank pipeline parallelism (legacy Qwen4 or a `ModelTable.dist` plugin).
 pub fn supportsPipeline(config: *const model_mod.ModelConfig) bool {
     return config.isQwen4() or pluginHasDist(config);
@@ -1382,7 +1378,7 @@ pub fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: u64,
         return whole * (n - (r[1] - r[0])) / n;
     }
     return switch (g.mode) {
-        .tensor => if ((config.isQwen4() and g.size == 2) or pluginSupportsTensor(config, g.size)) tensorShare(whole, g.size) else whole,
+        .tensor => if (lockstepTensor(config, g.size)) tensorShare(whole, g.size) else whole,
         .rows => whole,
         .pipeline => blk: {
             if (!supportsPipeline(config)) return whole;
@@ -1554,7 +1550,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
     try groupFits(self.mode, config, cluster().group.?.size);
     if (config.isDsv41()) return planDsv41(self, config, model_dir);
     const can_pipe = self.mode == .pipeline and supportsPipeline(config);
-    const can_tensor = self.mode == .tensor and (config.isQwen4() or pluginSupportsTensor(config, self.link.size));
+    const can_tensor = self.mode == .tensor and lockstepTensor(config, self.link.size);
     if (!can_pipe and !can_tensor) {
         log.err("[dist] {s}: this architecture ({s}) has no multi-Mac {s} path yet\n", .{ self.model, config.model_type, @tagName(self.mode) });
         return error.DistArchUnsupported;
@@ -2424,7 +2420,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
-    if (pl.mode == .tensor and pluginSupportsTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config) catch |err| {
+    if (pl.mode == .tensor and lockstepTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -2475,27 +2471,6 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
                 try evalOne(sent);
                 forwards += 1;
                 if (m[1] * m[2] > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: forward {d}: {d}x{d} rows, now at {d} tokens\n", .{ link.rank, forwards, m[1], m[2], xfm.off });
-            },
-            OP_MOE => {
-                const x = try queuedRecv(link, &.{ m[1], m[2], m[3] }, @fromBackingInt(@intCast(m[5])), 0);
-                defer _ = mlx.mlx_array_free(x);
-                const logits = try queuedRecv(link, &.{ m[1], m[2], m[4] }, @fromBackingInt(@intCast(m[7])), 0);
-                defer _ = mlx.mlx_array_free(logits);
-                const raw = try t.moeExpertsRouted(x, @intCast(m[6]), logits);
-                defer _ = mlx.mlx_array_free(raw);
-                if (!std.mem.eql(c_int, mlx.getShape(raw), mlx.getShape(x))) return error.DistBadMessage;
-                var out = raw;
-                if (mlx.mlx_array_dtype(raw) != mlx.mlx_array_dtype(x)) {
-                    out = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_astype(&out, raw, mlx.mlx_array_dtype(x), t.s));
-                }
-                defer if (out.ctx != raw.ctx) {
-                    _ = mlx.mlx_array_free(out);
-                };
-                const sent = try link.send(out, 0);
-                defer _ = mlx.mlx_array_free(sent);
-                try evalOne(sent);
-                forwards += 1;
             },
             else => return error.DistBadMessage,
         }
@@ -2866,8 +2841,7 @@ fn load(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, config: *mode
     if (!config.isQwen4()) return error.DistArchUnsupported;
     switch (mode) {
         .pipeline => try config.applyLayerSpan(span),
-        .tensor => try config.applyShard(.{ .rank = 1, .size = 2 }),
-        .rows => return error.DistArchUnsupported,
+        .tensor, .rows => return error.DistArchUnsupported,
     }
     var w = try model_mod.loadModelWeights(io, allocator, dir, config, false);
     errdefer w.deinit();
