@@ -230,13 +230,12 @@ pub fn gatedFullAttnProjected(
         k_rope = pair[1];
         fused_qk = true;
     }
-    if (!fused_qk and batch >= 2 and batch <= MAX_BATCH_ROWS and hd == 256 and seq_len <= 32 and
+    if (!fused_qk and batch >= 2 and batch <= MAX_BATCH_ROWS and hd == 256 and seq_len > 1 and seq_len <= 32 and
         ctx.mrope_cos_cur == null and ctx.head_rope_pos.ctx == null and ctx.batch_rope_offsets != null and
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
         self.rms_eps_arr.ctx != null and qkNormRopeFusedEnabled())
     blk: {
-        const angles = ropeAngleRowsDynScaled(self.s, rope_dims, rope_base, rope_freqs, ctx.batch_rope_offsets.?, batch, seq_len, self.allocator, rope_mscale, 1.0) catch break :blk;
-        defer _ = mlx.mlx_array_free(angles);
+        const angles = self.batchedQkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, ctx.batch_rope_offsets.?, batch, seq_len, rope_mscale) catch break :blk;
         const pair = (fusedQkNormRope256Batched(self.s, queries, k_r, fa.q_norm, fa.k_norm, angles, self.rms_eps_arr, h_count, kv_h, seq_len, rope_dims) catch null) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);
         _ = mlx.mlx_array_free(k_rope);
@@ -521,6 +520,37 @@ pub fn qkAngleRowsFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_opti
     slot.rd = rd;
     slot.rows = rows;
     slot.scale = scale;
+    return slot.arr;
+}
+
+/// Build and cache batched RoPE angle rows once per forward (`fwd_gen`) across all full-attention layers.
+pub fn batchedQkAngleRowsFor(
+    self: *Trunk,
+    family: usize,
+    rd: c_int,
+    base: mlx.mlx_optional_float,
+    freqs: mlx.mlx_array,
+    offsets: mlx.mlx_array,
+    batch: c_int,
+    rows: c_int,
+    mscale: f32,
+) !mlx.mlx_array {
+    const slot = &self.batched_qk_angles;
+    if (slot.arr.ctx != null and slot.fwd_gen == self.fwd_gen and slot.offsets_ctx == offsets.ctx and
+        slot.family == family and slot.batch == batch and slot.rows == rows and slot.rd == rd and slot.mscale == mscale)
+    {
+        return slot.arr;
+    }
+    if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
+    slot.arr = .{ .ctx = null };
+    slot.arr = try ropeAngleRowsDynScaled(self.s, rd, base, freqs, offsets, batch, rows, self.allocator, mscale, 1.0);
+    slot.fwd_gen = self.fwd_gen;
+    slot.offsets_ctx = offsets.ctx;
+    slot.family = family;
+    slot.batch = batch;
+    slot.rows = rows;
+    slot.rd = rd;
+    slot.mscale = mscale;
     return slot.arr;
 }
 

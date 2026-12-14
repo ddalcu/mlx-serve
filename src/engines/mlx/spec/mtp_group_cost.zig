@@ -72,8 +72,13 @@ pub const GroupShape = struct {
         return result;
     }
 
-    fn same(a: GroupShape, b: GroupShape) bool {
-        return std.meta.eql(a, b);
+    fn same(a: *const GroupShape, b: *const GroupShape) bool {
+        if (a.n != b.n or a.kv_format != b.kv_format or a.head_format != b.head_format or
+            a.padding != b.padding or a.attention != b.attention or a.moe != b.moe or a.head_calls != b.head_calls)
+        {
+            return false;
+        }
+        return std.mem.eql(u64, a.rows[0..a.n], b.rows[0..b.n]);
     }
 };
 
@@ -102,8 +107,8 @@ pub const Table = struct {
         const key = input.canonical();
         var victim: usize = 0;
         var oldest: u32 = std.math.maxInt(u32);
-        for (self.shapes, 0..) |entry, i| {
-            if (entry.cell.n > 0 and GroupShape.same(entry.shape, key)) {
+        for (&self.shapes, 0..) |*entry, i| {
+            if (entry.cell.n > 0 and GroupShape.same(&entry.shape, &key)) {
                 victim = i;
                 break;
             }
@@ -117,7 +122,7 @@ pub const Table = struct {
             }
         }
         var entry = &self.shapes[victim];
-        if (entry.cell.n == 0 or !GroupShape.same(entry.shape, key)) entry.* = .{ .shape = key };
+        if (entry.cell.n == 0 or !GroupShape.same(&entry.shape, &key)) entry.* = .{ .shape = key };
         if (entry.cell.n > 0 and entry.cell.wall != wall) return .wall_mismatch;
         self.shape_seq +%= 1;
         const old = entry.cell;
@@ -144,7 +149,7 @@ pub const Table = struct {
     pub fn shapeCell(self: *const Table, input: GroupShape) ?ShapeCell {
         if (!input.valid()) return null;
         const key = input.canonical();
-        for (self.shapes) |entry| if (entry.cell.n > 0 and GroupShape.same(entry.shape, key)) return entry;
+        for (&self.shapes) |*entry| if (entry.cell.n > 0 and GroupShape.same(&entry.shape, &key)) return entry.*;
         return null;
     }
 

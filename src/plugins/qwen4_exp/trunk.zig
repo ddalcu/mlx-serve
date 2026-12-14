@@ -104,6 +104,17 @@ pub const Trunk = struct {
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
     w8a8: @import("w8a8.zig").Bank = .{},
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
+    /// Per-forward cached batched RoPE angles for `fusedQkNormRope256Batched` (keyed by `fwd_gen`).
+    batched_qk_angles: struct {
+        arr: mlx.mlx_array = .{ .ctx = null },
+        fwd_gen: u64 = 0,
+        offsets_ctx: ?*anyopaque = null,
+        family: usize = 0,
+        batch: c_int = 0,
+        rows: c_int = 0,
+        rd: c_int = 0,
+        mscale: f32 = 0,
+    } = .{},
     /// The round-cost tracer's per-forward arm bits.
     cost_trace_active: bool = false,
     cost_attention: u8 = 0,
@@ -258,6 +269,7 @@ pub const Trunk = struct {
     pub const gatedFullAttnProjected = @import("trunk/attn.zig").gatedFullAttnProjected;
     pub const gatedAttnTail = @import("trunk/attn.zig").gatedAttnTail;
     pub const qkAngleRowsFor = @import("trunk/attn.zig").qkAngleRowsFor;
+    pub const batchedQkAngleRowsFor = @import("trunk/attn.zig").batchedQkAngleRowsFor;
     pub const qkAngleFor = @import("trunk/attn.zig").qkAngleFor;
     pub const ropeCosSinFromFreqs = @import("trunk/attn.zig").ropeCosSinFromFreqs;
     pub const ropeInvFreq = @import("trunk/attn.zig").ropeInvFreq;
@@ -418,6 +430,7 @@ pub const Trunk = struct {
         for (&self.qk_angle_cache) |*slot| {
             if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
         }
+        if (self.batched_qk_angles.arr.ctx != null) _ = mlx.mlx_array_free(self.batched_qk_angles.arr);
         self.ssm_group.deinit();
         self.allocator.free(self.moe_layers);
         if (self.qwen4_mtp) |*m| {

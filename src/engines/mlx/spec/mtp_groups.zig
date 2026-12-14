@@ -100,16 +100,9 @@ pub fn plannerShape(slots: []const *Slot, widths: []const u8) group_cost_mod.Gro
     return shape;
 }
 
-fn plannerInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape) bool {
-    var aa = a;
-    var bb = b;
-    aa.attention = 0;
-    aa.moe = 0;
-    aa.head_calls = 0;
-    bb.attention = 0;
-    bb.moe = 0;
-    bb.head_calls = 0;
-    return std.meta.eql(aa, bb);
+fn plannerInputSame(a: *const group_cost_mod.GroupShape, b: *const group_cost_mod.GroupShape) bool {
+    if (a.n != b.n or a.kv_format != b.kv_format or a.head_format != b.head_format or a.padding != b.padding) return false;
+    return std.mem.eql(u64, a.rows[0..a.n], b.rows[0..b.n]);
 }
 
 /// Whether a tick's wall may price its shape: a row's first decode step also evaluates its prefill's lazy tail (the
@@ -123,8 +116,9 @@ fn plannerPriceTransition(previous: u8, width: u8, pending: bool) bool {
     return width > 0 and (pending or previous != width);
 }
 
-fn plannerRecurringInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape, allow_cold_key: bool) bool {
-    if (a.n != b.n or a.width() == 0 or b.width() == 0) return false;
+fn plannerRecurringInputSame(a: *const group_cost_mod.GroupShape, b: *const group_cost_mod.GroupShape, allow_cold_key: bool) bool {
+    if (a.n != b.n or a.kv_format != b.kv_format or a.head_format != b.head_format or a.padding != b.padding) return false;
+    if (a.n == 0 or a.width() == 0 or b.width() == 0) return false;
     inline for (.{ @as(u6, 24), @as(u6, 32) }) |shift| {
         var a_max: u8 = 0;
         var b_max: u8 = 0;
@@ -134,15 +128,17 @@ fn plannerRecurringInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.Gro
         }
         if (a_max != b_max) return false;
     }
-    var aa = a;
-    var bb = b;
     const recurring_mask = ~((@as(u64, 0xff) << 24) | (@as(u64, 0xff) << 32) | (@as(u64, 0xff) << 40));
-    for (aa.rows[0..aa.n], bb.rows[0..bb.n]) |*arow, *brow| {
-        if ((!allow_cold_key and group_cost_mod.GroupShape.part(arow.*, 40) < 2) or group_cost_mod.GroupShape.part(brow.*, 40) < 2) return false;
-        arow.* &= recurring_mask;
-        brow.* &= recurring_mask;
+    var a_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = undefined;
+    var b_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = undefined;
+    for (a.rows[0..a.n], b.rows[0..b.n], 0..) |arow, brow, i| {
+        if ((!allow_cold_key and group_cost_mod.GroupShape.part(arow, 40) < 2) or group_cost_mod.GroupShape.part(brow, 40) < 2) return false;
+        a_rows[i] = arow & recurring_mask;
+        b_rows[i] = brow & recurring_mask;
     }
-    return plannerInputSame(aa.canonical(), bb.canonical());
+    std.sort.pdq(u64, a_rows[0..a.n], {}, std.sort.asc(u64));
+    std.sort.pdq(u64, b_rows[0..b.n], {}, std.sort.asc(u64));
+    return std.mem.eql(u64, a_rows[0..a.n], b_rows[0..b.n]);
 }
 
 const PlannerPrices = struct {
@@ -182,8 +178,8 @@ const PlannerPrices = struct {
         var mean_upper: f32 = 0;
         var mean_lower: f32 = std.math.inf(f32);
         const plain = key.width() == 0;
-        for (table.shapes) |entry| {
-            if (entry.cell.n == 0 or !plannerInputSame(key, entry.shape)) continue;
+        for (&table.shapes) |*entry| {
+            if (entry.cell.n == 0 or !plannerInputSame(&key, &entry.shape)) continue;
             if (trusted and entry.cell.n < Planner.MIN_SAMPLES) continue;
             const deviation = 2 * @sqrt(entry.variance);
             const mean_deviation = 2 * @sqrt(entry.variance * entry.mean_weight_sq);
@@ -210,38 +206,38 @@ const PlannerPrices = struct {
     fn samplePool(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8, trusted: bool, allow_cold_key: bool) ?Planner.Price {
         const key = self.keyFor(slots, widths);
         const table = &slots[0].model.transformer.?.mtp_group_cost;
-        var trusted_n: u32 = 0;
-        if (trusted) {
-            for (table.shapes) |entry| {
-                if (entry.cell.n < Planner.MIN_SAMPLES or !plannerRecurringInputSame(key, entry.shape, allow_cold_key)) continue;
-                trusted_n +|= entry.cell.n;
+        const Acc = struct {
+            n: u32 = 0,
+            sum: f64 = 0,
+            sum_sq: f64 = 0,
+            mean_sum_sq: f64 = 0,
+            max_gap: f32 = 0,
+            fn add(acc: *@This(), entry: *const group_cost_mod.ShapeCell, row_n: usize) void {
+                const n: f64 = @floatFromInt(entry.cell.n);
+                const mean: f64 = entry.cell.ms;
+                acc.n +|= entry.cell.n;
+                acc.sum += n * mean;
+                acc.sum_sq += n * (@as(f64, entry.variance) + mean * mean);
+                // History-to-history differences remain uncertainty in a pooled prediction.
+                acc.mean_sum_sq += n * (@as(f64, entry.variance) * entry.mean_weight_sq + mean * mean);
+                for (entry.gap_ms[0..row_n]) |gap| acc.max_gap = @max(acc.max_gap, gap);
             }
+        };
+        var trusted_acc: Acc = .{};
+        var all_acc: Acc = .{};
+        for (&table.shapes) |*entry| {
+            if (entry.cell.n == 0 or !plannerRecurringInputSame(&key, &entry.shape, allow_cold_key)) continue;
+            if (trusted and entry.cell.n >= Planner.MIN_SAMPLES) trusted_acc.add(entry, key.n);
+            all_acc.add(entry, key.n);
         }
-        const only_trusted = trusted and trusted_n >= Planner.MIN_SAMPLES;
-        var pooled_n: u32 = 0;
-        var sum: f64 = 0;
-        var sum_sq: f64 = 0;
-        var mean_sum_sq: f64 = 0;
-        var max_gap: f32 = 0;
-        for (table.shapes) |entry| {
-            if (entry.cell.n == 0 or !plannerRecurringInputSame(key, entry.shape, allow_cold_key)) continue;
-            if (only_trusted and entry.cell.n < Planner.MIN_SAMPLES) continue;
-            const n: f64 = @floatFromInt(entry.cell.n);
-            const mean: f64 = entry.cell.ms;
-            pooled_n +|= entry.cell.n;
-            sum += n * mean;
-            sum_sq += n * (@as(f64, entry.variance) + mean * mean);
-            // History-to-history differences remain uncertainty in a pooled prediction.
-            mean_sum_sq += n * (@as(f64, entry.variance) * entry.mean_weight_sq + mean * mean);
-            for (entry.gap_ms[0..key.n]) |gap| max_gap = @max(max_gap, gap);
-        }
+        const picked = if (trusted and trusted_acc.n >= Planner.MIN_SAMPLES) trusted_acc else all_acc;
         const required: u32 = if (trusted) Planner.MIN_SAMPLES else 1;
-        if (pooled_n < required) return null;
-        const n: f64 = @floatFromInt(pooled_n);
-        const mean = sum / n;
-        const variance = @max(0, sum_sq / n - mean * mean);
-        const mean_variance = @max(0, mean_sum_sq / n - mean * mean);
-        return .{ .ms = @floatCast(mean), .variance = @floatCast(variance), .samples = pooled_n, .max_gap_ms = max_gap, .mean_upper_ms = @floatCast(mean + 2 * @sqrt(mean_variance)) };
+        if (picked.n < required) return null;
+        const n: f64 = @floatFromInt(picked.n);
+        const mean = picked.sum / n;
+        const variance = @max(0, picked.sum_sq / n - mean * mean);
+        const mean_variance = @max(0, picked.mean_sum_sq / n - mean * mean);
+        return .{ .ms = @floatCast(mean), .variance = @floatCast(variance), .samples = picked.n, .max_gap_ms = picked.max_gap, .mean_upper_ms = @floatCast(mean + 2 * @sqrt(mean_variance)) };
     }
 
     pub fn price(self: *PlannerPrices, widths: []const u8) ?Planner.Price {

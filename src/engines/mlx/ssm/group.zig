@@ -185,7 +185,7 @@ pub const PersistentSsmGroup = struct {
         return if (identity) .dense else .sparse;
     }
 
-    fn clear(self: *PersistentSsmGroup) void {
+    fn clearLayers(self: *PersistentSsmGroup) void {
         if (!self.live) return;
         ssmUnbindAll(self);
         for (self.layers) |*m| ssmFreeMergedLayer(m);
@@ -209,12 +209,19 @@ pub const PersistentSsmGroup = struct {
         self.deferred_rollback_idx = .{ .ctx = null };
     }
 
+    fn releasePoolCap(self: *PersistentSsmGroup) void {
+        if (!self.pool_cap_held) return;
+        ssmGroup().pool_caps.release(@intFromPtr(self));
+        self.pool_cap_held = false;
+    }
+
+    fn clear(self: *PersistentSsmGroup) void {
+        self.clearLayers();
+        self.releasePoolCap();
+    }
+
     pub fn deinit(self: *PersistentSsmGroup) void {
         self.clear();
-        if (self.pool_cap_held) {
-            ssmGroup().pool_caps.release(@intFromPtr(self));
-            self.pool_cap_held = false;
-        }
     }
 };
 
@@ -351,7 +358,8 @@ fn ssmGroupAdopt(
     kinds: []const SsmMergeKind,
     merged: []SSMCacheEntry,
 ) !void {
-    group.clear();
+    group.clearLayers();
+    errdefer group.releasePoolCap();
     group.allocator = alloc;
     const n = ctxs.len;
     const keys = try alloc.alloc(usize, n);
@@ -388,26 +396,37 @@ fn ssmGroupAdopt(
 }
 
 /// Pure sizing for a live batched recurrent group's MLX buffer pool: holds two rotating
-/// generations of `ssm_state` + `spec_state_seq` (up to depth 3) plus headroom, capped at RAM/4.
-pub fn ssmGroupPoolTargetBytes(ssm_bytes: u64, total_ram: u64) u64 {
+/// generations of `ssm_state` + `spec_state_seq` (up to depth 3) plus headroom, capped at RAM/4
+/// and remaining GPU working-set headroom (`ws - active`).
+pub fn ssmGroupPoolTargetBytes(ssm_bytes: u64, total_ram: u64, ws_headroom: ?u64) u64 {
     if (ssm_bytes == 0 or total_ram == 0) return 0;
     const GB: u64 = 1 << 30;
     const needed = ssm_bytes *| 8 +| (2 * GB);
-    return @min(needed, total_ram / 4);
+    const cap = @min(needed, total_ram / 4);
+    return if (ws_headroom) |room| @min(cap, room) else cap;
 }
 
 fn ssmGroupRaisePoolCap(group: *PersistentSsmGroup) void {
-    if (!group.live or group.n < 2) return;
-    if (env.span(.MLX_SERVE_CACHE_LIMIT) != null) return;
+    if (!group.live or group.n < 2 or env.span(.MLX_SERVE_CACHE_LIMIT) != null) {
+        group.releasePoolCap();
+        return;
+    }
     var ssm_bytes: u64 = 0;
     for (group.layers, group.kinds) |*m, kind| {
         if (!kind.linear) continue;
         ssm_bytes +|= ssmEntryBytes(m);
     }
-    const target = ssmGroupPoolTargetBytes(ssm_bytes, system.getTotalMemBytes());
-    if (target == 0) return;
+    const ws = system.deviceWorkingSet();
+    const ws_headroom: ?u64 = if (ws > 0) ws -| system.memoryNow().active else null;
+    const target = ssmGroupPoolTargetBytes(ssm_bytes, system.getTotalMemBytes(), ws_headroom);
+    if (target == 0) {
+        group.releasePoolCap();
+        return;
+    }
     if (ssmGroup().pool_caps.acquire(@intFromPtr(group), @intCast(target))) {
         group.pool_cap_held = true;
+    } else {
+        group.releasePoolCap();
     }
 }
 
@@ -2604,14 +2623,17 @@ pub fn ssmBindBatched(self: *Transformer, ctxs: []const *ForwardCtx, kinds: []co
     }
 }
 
-test "ssmGroupPoolTargetBytes: sizes for rotating GDN verify buffers and caps at RAM/4" {
+test "ssmGroupPoolTargetBytes: sizes for rotating GDN verify buffers and caps at RAM/4 and headroom" {
     const GB: u64 = 1 << 30;
-    try std.testing.expectEqual(@as(u64, 0), ssmGroupPoolTargetBytes(0, 256 * GB));
-    try std.testing.expectEqual(@as(u64, 0), ssmGroupPoolTargetBytes(4 * GB, 0));
+    try std.testing.expectEqual(@as(u64, 0), ssmGroupPoolTargetBytes(0, 256 * GB, null));
+    try std.testing.expectEqual(@as(u64, 0), ssmGroupPoolTargetBytes(4 * GB, 0, null));
     // 64 slots x 30L fp32 (~4 GB live state) -> 34 GB target on 256 GB Studio (covers depth 1..3).
-    try std.testing.expectEqual(34 * GB, ssmGroupPoolTargetBytes(4 * GB, 256 * GB));
+    try std.testing.expectEqual(34 * GB, ssmGroupPoolTargetBytes(4 * GB, 256 * GB, 170 * GB));
     // Capped at RAM/4 on smaller machines (64 GB -> 16 GB ceiling).
-    try std.testing.expectEqual(16 * GB, ssmGroupPoolTargetBytes(4 * GB, 64 * GB));
+    try std.testing.expectEqual(16 * GB, ssmGroupPoolTargetBytes(4 * GB, 64 * GB, 40 * GB));
+    // Clamped to remaining GPU working-set headroom (36 GB Mac: 27 GB ws - 21 GB active = 6 GB).
+    try std.testing.expectEqual(6 * GB, ssmGroupPoolTargetBytes(2 * GB, 36 * GB, 6 * GB));
+    try std.testing.expectEqual(@as(u64, 0), ssmGroupPoolTargetBytes(2 * GB, 36 * GB, 0));
 }
 
 test "persistent group sparse row_map: drop while deferred_ssm avoids repack until n_live <= cap/2" {
@@ -2772,4 +2794,135 @@ test "persistent group 3-to-2 transition repacks dense when verify fold is not p
     try std.testing.expect(!b1.reused);
     try std.testing.expect(b1.row_map.ctx == null);
     try std.testing.expectEqual(@as(usize, 2), group.n);
+}
+
+test "persistent group drain releases pool cap to pre-burst level, serves solo + second burst, preserves live owner" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    const admit = @import("../admission/admit.zig");
+    const model_mod = @import("../../../sdk/config/model.zig");
+    const capNow = struct {
+        fn read() usize {
+            var cur: usize = 0;
+            _ = mlx.mlx_set_cache_limit(&cur, 0);
+            var tmp: usize = 0;
+            _ = mlx.mlx_set_cache_limit(&tmp, cur);
+            return cur;
+        }
+        fn write(v: usize) void {
+            var tmp: usize = 0;
+            _ = mlx.mlx_set_cache_limit(&tmp, v);
+        }
+    };
+    const orig_cap = capNow.read();
+    const saved_ov = memory_ceiling.overrides().*;
+    defer {
+        memory_ceiling.overrides().* = saved_ov;
+        _ = pool.setPersistentRaise(0);
+        capNow.write(orig_cap);
+    }
+
+    const GB: u64 = 1 << 30;
+    // Plant a tight 36 GB M5 Max reading (27 GB working set, 21 GB active, 6 GB real headroom).
+    memory_ceiling.overrides().* = .{
+        .static_ceiling = 27 * GB,
+        .device_working_set = 27 * GB,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 10 * GB, .request = 10 * GB },
+        .mlx = .{ .active = 21 * GB, .pool = 0 },
+    };
+    const cfg = model_mod.ModelConfig{
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 4,
+        .head_dim = 256,
+        .hidden_size = 2048,
+        .vocab_size = 248320,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+    };
+    // Lower baseline below the 2 GiB minimum target so any host RAM raises on bind.
+    const pre_burst_cap: usize = 1 * GB;
+    capNow.write(pre_burst_cap);
+
+    const alloc = std.testing.allocator;
+    const s = mlx.gpuStream();
+    var cache = try KVCache.init(alloc, 1);
+    defer cache.deinit();
+    const kinds = try ssmTickKinds(alloc, 1);
+    defer alloc.free(kinds);
+
+    var slots_a: [4]SsmTickSlot = undefined;
+    var built_a: usize = 0;
+    defer for (slots_a[0..built_a]) |*sl| sl.deinit(alloc);
+    for (0..4) |i| {
+        slots_a[i] = try SsmTickSlot.init(alloc, s, kinds, &cache, @floatFromInt(10 + i * 5));
+        built_a = i + 1;
+    }
+    var slots_b: [2]SsmTickSlot = undefined;
+    var built_b: usize = 0;
+    defer for (slots_b[0..built_b]) |*sl| sl.deinit(alloc);
+    for (0..2) |i| {
+        slots_b[i] = try SsmTickSlot.init(alloc, s, kinds, &cache, @floatFromInt(40 + i * 5));
+        built_b = i + 1;
+    }
+
+    var group_a: PersistentSsmGroup = .{};
+    defer group_a.deinit();
+    var group_b: PersistentSsmGroup = .{};
+    defer group_b.deinit();
+
+    // Burst 1: bind 4 slots into group_a; cap raises, and a concurrent 10-token request still fits.
+    const all4 = [_]*ForwardCtx{ &slots_a[0].ctx, &slots_a[1].ctx, &slots_a[2].ctx, &slots_a[3].ctx };
+    _ = try ssmBindTickState(alloc, s, &group_a, &all4, kinds, true);
+    try std.testing.expect(group_a.pool_cap_held);
+    try std.testing.expect(capNow.read() > pre_burst_cap);
+    try std.testing.expect(pool.warmPoolReserveBytes() > 0);
+    const mid_bill = admit.prefillAdmissionBill(&cfg, 10, 16, null, null, .{});
+    try std.testing.expectEqual(6 * GB, mid_bill.available);
+    try std.testing.expect(mid_bill.fits());
+
+    // Drain burst 1 without calling deinit() (model stays loaded): reservation stays while n_live > 0,
+    // and returns to pre_burst_cap as soon as the final live slot leaves.
+    for (0..3) |i| {
+        try ssmGroupDropMember(&group_a, slots_a[i].entries);
+        try std.testing.expect(group_a.pool_cap_held);
+    }
+    try ssmGroupDropMember(&group_a, slots_a[3].entries);
+    try std.testing.expect(!group_a.live);
+    try std.testing.expect(!group_a.pool_cap_held);
+    try std.testing.expectEqual(pre_burst_cap, capNow.read());
+    try std.testing.expectEqual(@as(u64, 0), pool.warmPoolReserveBytes());
+
+    // Serve a 10-token idle request and a second burst on the SAME group_a without unloading.
+    const idle_bill = admit.prefillAdmissionBill(&cfg, 10, 16, null, null, .{});
+    try std.testing.expectEqual(6 * GB, idle_bill.available);
+    try std.testing.expect(idle_bill.fits());
+
+    const burst2_bill = admit.prefillAdmissionBill(&cfg, 256, 256, null, null, .{});
+    try std.testing.expect(burst2_bill.fits());
+    _ = try ssmBindTickState(alloc, s, &group_a, &all4, kinds, true);
+    try std.testing.expect(group_a.pool_cap_held);
+    try std.testing.expect(capNow.read() > pre_burst_cap);
+    try std.testing.expect(pool.warmPoolReserveBytes() > 0);
+
+    // Multi-owner: bind sibling group_b, then drain group_a to 0 via releaseCtx; group_b stays raised.
+    const pair_b = [_]*ForwardCtx{ &slots_b[0].ctx, &slots_b[1].ctx };
+    _ = try ssmBindTickState(alloc, s, &group_b, &pair_b, kinds, true);
+    try std.testing.expect(group_b.pool_cap_held);
+    for (0..4) |i| try ssmGroupReleaseCtx(&group_a, s, &slots_a[i].ctx);
+    try std.testing.expect(!group_a.live);
+    try std.testing.expect(!group_a.pool_cap_held);
+    try std.testing.expect(group_b.pool_cap_held);
+    try std.testing.expect(capNow.read() > pre_burst_cap);
+    try std.testing.expect(pool.warmPoolReserveBytes() > 0);
+
+    // Drain group_b -> pre-burst cap restored cleanly.
+    for (0..2) |i| try ssmGroupDropMember(&group_b, slots_b[i].entries);
+    try std.testing.expect(!group_b.pool_cap_held);
+    try std.testing.expectEqual(pre_burst_cap, capNow.read());
+    try std.testing.expectEqual(@as(u64, 0), pool.warmPoolReserveBytes());
 }

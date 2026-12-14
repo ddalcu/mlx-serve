@@ -13,7 +13,7 @@ const PoolCapState = struct {
     base_cap: usize = 0,
     base_valid: bool = false,
     persistent_raise: usize = 0,
-    /// Published lock-free for connection-thread admission bills (`memory_ceiling.ceilingFor`).
+    /// Published lock-free so loads and media jobs know when to flush parked warm pool buffers.
     reserve_bytes: std.atomic.Value(u64) = .init(0),
 
     fn syncReserve(self: *PoolCapState) void {
@@ -33,8 +33,8 @@ pub fn isLowered() bool {
     return capState().lower_depth > 0;
 }
 
-/// Warm SSM pool target currently reserved against admission ceilings (0 when no persistent
-/// raise is active or a scoped media job lowered the cap). Thread-safe for connection threads.
+/// Active persistent SSM buffer-pool raise target (0 when no group holds a raise or a
+/// scoped media job lowered the cap). Reclaimable cache; loads/media flush it before starting.
 pub fn warmPoolReserveBytes() u64 {
     return capState().reserve_bytes.load(.acquire);
 }

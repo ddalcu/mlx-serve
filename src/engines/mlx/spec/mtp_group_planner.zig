@@ -151,7 +151,11 @@ pub fn choose(rows: []const Row, provider: anytype) Decision {
         const RAGGED_SEARCH_MAX_ROWS: usize = 8;
         if (rows.len <= RAGGED_SEARCH_MAX_ROWS) {
             for (rows, 0..) |row, i| {
-                for ([_]u8{ base[i] -| 1, @min(base[i] + 1, row.cap), 0 }) |near| {
+                const down = base[i] -| 1;
+                const up = @min(base[i] + 1, row.cap);
+                for ([_]u8{ down, up, 0 }, 0..) |near, k| {
+                    if (near == base[i]) continue;
+                    if (k == 2 and down == 0) continue;
                     var candidate = base;
                     candidate[i] = near;
                     consider(rows, provider, candidate[0..rows.len], baseline, &decision);
