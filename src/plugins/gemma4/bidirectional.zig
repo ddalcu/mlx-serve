@@ -1,8 +1,6 @@
-//! Gemma trained as a bidirectional encoder (EmbeddingGemma on the Gemma 3 trunk, EmbeddingGemma 2 on Gemma 4's):
-//! no cache, no causality. Full layers attend over every key, sliding layers within a symmetric band, both under the
-//! batch's key mask (`Run.mask`); sandwich-normed attention and GeGLU, then (EmbeddingGemma 2) the per-layer input
-//! block from the embeddings alone and the layer scalar. The forward returns the final-normed hidden rows; the
-//! engine pools them and `project` maps pooled rows through the pack's projection head.
+//! Bidirectional Gemma encoder. Full layers attend over every key, sliding layers within a symmetric band, both
+//! under the batch's key mask. Sandwich-normed attention and GeGLU optionally feed a per-layer input block and
+//! layer scalar. The engine pools the final-normed hidden rows and `project` applies the pack's projection head.
 //! copied_from: plugins/gemma3/encoder.zig (`forwardGemma3EncoderWith`), engines/mlx/forward/encoder_head.zig
 //! (`embedProjection`).
 
@@ -42,7 +40,7 @@ pub const Attn = struct {
     o: Linear,
     q_norm: Array,
     k_norm: Array,
-    /// The weight-less value norm (EmbeddingGemma 2); null = none.
+    /// The weight-less value norm, if present.
     v_norm: Array = .{},
     geo: da.Geo,
     global: bool,
@@ -59,6 +57,12 @@ pub const Layer = struct {
     layer_scalar: Array = .{},
 };
 
+/// A plugin can supply exact replacements for the encoder's operations. A null result keeps the MLX path.
+pub const FastPath = struct {
+    geglu: Array,
+    product: *const fn (g: *Graph, gate: Array, up: Array, table: Array) anyerror!?Array,
+};
+
 pub const Weights = struct {
     embed: Embed.Weights,
     layers: []const Layer,
@@ -71,6 +75,7 @@ pub const Weights = struct {
     ple_dim: c_int = 0,
     projection: ?Projection = null,
     compiled: *const compiled_mod.Compiled,
+    fast: ?FastPath = null,
 };
 
 /// `q`, `k`, `v` of `x` normed and roped at 0..T-1, one bidirectional read under `mask`, the output projection.
@@ -91,12 +96,35 @@ fn attend(a: *const Attn, g: *Graph, x: Array, mask: Array, eps: f32) !Array {
 }
 
 /// Every layer's per-layer input `[B, T, layers, ple_dim]`: `rms(project(h) * hidden^-0.5)`.
-fn pleInput(w: *const Weights, g: *Graph, h: Array, eps: f32) !Array {
+pub fn pleInput(w: *const Weights, g: *Graph, h: Array, eps: f32) !Array {
     const sh = ops.shape(h);
     const proj = try b.head.project(g, &w.ple_proj, h);
     const scaled = try g.mul(proj, try g.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(sh[2]))), ops.dtype(proj)));
     const n: c_int = @intCast(w.layers.len);
     return g.rmsNorm(try g.reshape(scaled, &.{ sh[0], sh[1], n, w.ple_dim }), w.ple_proj_norm, eps);
+}
+
+fn feedForward(w: *const Weights, c: *Ctx, m: *const Mlp.Weights, x: Array) !Array {
+    const g = c.g;
+    if (w.fast) |fast| {
+        const gate = try m.gate.forward(g, x);
+        const up = try m.up.forward(g, x);
+        if (try fast.product(g, gate, up, fast.geglu)) |z| return m.down.forward(g, z);
+    }
+    return Mlp.forward(m, c, x);
+}
+
+fn pleProject(w: *const Weights, c: *Ctx, p: *const decoder.Ple, h: Array, input: Array) !Array {
+    const g = c.g;
+    if (w.fast) |fast| {
+        const sh = ops.shape(input);
+        const i: c_int = @intCast(c.layer);
+        const slice = try g.slice(input, &.{ 0, 0, i, 0 }, &.{ sh[0], sh[1], i + 1, sh[3] });
+        const up = try g.reshape(slice, &.{ sh[0], sh[1], sh[3] });
+        const gate = try p.gate.forward(g, h);
+        if (try fast.product(g, gate, up, w.layers[c.layer].mlp.table)) |z| return p.proj.forward(g, z);
+    }
+    return decoder.pleProject(w.compiled, c, p, h, input);
 }
 
 /// The hidden rows `[B, T, hidden]` of `ids` (`[B, T]`), media rows spliced at their placeholders.
@@ -128,9 +156,9 @@ pub fn forward(w: *const Weights, shared: *const bases.Shared, g: *Graph, ids: A
         c.layer = @intCast(i);
         const attn = try attend(&L.attn, &lg, try lg.rmsNorm(h, L.input_norm, eps), if (L.attn.global) key_mask else sliding, eps);
         var x = try lg.add(h, try lg.rmsNorm(attn, L.post_attn_norm, eps));
-        const down = try Mlp.forward(&L.mlp, &c, try lg.rmsNorm(x, L.pre_ff_norm, eps));
+        const down = try feedForward(w, &c, &L.mlp, try lg.rmsNorm(x, L.pre_ff_norm, eps));
         x = try lg.add(x, try lg.rmsNorm(down, L.post_ff_norm, eps));
-        if (L.ple) |*p| x = try lg.add(x, try lg.rmsNorm(try decoder.pleProject(w.compiled, &c, p, x, ple_input), p.norm, eps));
+        if (L.ple) |*p| x = try lg.add(x, try lg.rmsNorm(try pleProject(w, &c, p, x, ple_input), p.norm, eps));
         if (L.layer_scalar.ctx != null) x = try lg.mul(x, L.layer_scalar);
         c.g = g;
         const old = h;
@@ -144,9 +172,8 @@ pub fn forward(w: *const Weights, shared: *const bases.Shared, g: *Graph, ids: A
 
 // ── load ──
 
-/// Which encoder a pack is: EmbeddingGemma's (Gemma 3 trunk, `dense.0`/`dense.1` at the root) or EmbeddingGemma 2's
-/// (per-layer inputs in a `ple_block`, layer scalars, an `embedding_projection` head).
-pub const Kind = enum { embedding_gemma, embedding_gemma2 };
+/// Gemma 3 has a root dense head. Gemma 4 has per-layer inputs, layer scalars and an embedding projection.
+pub const Kind = enum { gemma3, gemma4 };
 
 pub const Loaded = struct {
     base: bases.Model(Encoder),
@@ -162,7 +189,9 @@ pub const Loaded = struct {
     }
 };
 
-pub fn load(ctx: *const abi.LoadCtx, kind: Kind) !*Loaded {
+const InitFastPath = *const fn (*Loaded, *const Config) anyerror!?FastPath;
+
+fn load(ctx: *const abi.LoadCtx, comptime kind: Kind, comptime init: ?InitFastPath) !*Loaded {
     const c = gemma.of(ctx.parsed);
     var r = try load_mod.Reader.open(ctx, c);
     defer r.close();
@@ -175,7 +204,7 @@ pub fn load(ctx: *const abi.LoadCtx, kind: Kind) !*Loaded {
     m.layers = try gpa.alloc(Layer, c.num_hidden_layers);
     const o = &m.owned;
     const sh = try load_mod.AttnShared.build(o, c, s);
-    const scale: f32 = if (kind == .embedding_gemma2) 1.0 else 1.0 / @sqrt(@as(f32, @floatFromInt(c.query_pre_attn_scalar)));
+    const scale: f32 = if (kind == .gemma4) 1.0 else 1.0 / @sqrt(@as(f32, @floatFromInt(c.query_pre_attn_scalar)));
     const off = c.norm_has_offset;
     var nb: [256]u8 = undefined;
     for (m.layers, 0..) |*L, i| {
@@ -188,7 +217,7 @@ pub fn load(ctx: *const abi.LoadCtx, kind: Kind) !*Loaded {
             .mlp = try load_mod.mlpAt(&r, o, c, li, false, &m.compiled),
             .post_ff_norm = try r.norm(o, try r.name(&nb, "layers.{d}.post_feedforward_layernorm.weight", .{li}), off),
         };
-        if (kind == .embedding_gemma2) {
+        if (kind == .gemma4) {
             L.layer_scalar = try r.need(try r.name(&nb, "layers.{d}.layer_scalar", .{li}));
             try o.own(L.layer_scalar);
             const pd = c.hidden_size_per_layer_input;
@@ -208,15 +237,15 @@ pub fn load(ctx: *const abi.LoadCtx, kind: Kind) !*Loaded {
         .embed = .{ .table = embed, .hidden = @intCast(c.hidden_size), .act = .bfloat16, .scale = emb_scale },
         .layers = m.layers,
         .final_norm = try r.norm(o, try r.name(&nb, "norm.weight", .{}), off),
-        .band = if (!c.has_sliding_window) 0 else if (kind == .embedding_gemma2) c.sliding_window + 1 else c.sliding_window,
+        .band = if (!c.has_sliding_window) 0 else if (kind == .gemma4) c.sliding_window + 1 else c.sliding_window,
         .compiled = &m.compiled,
     };
     switch (kind) {
-        .embedding_gemma => if (r.has("dense.0.weight")) {
+        .gemma3 => if (r.has("dense.0.weight")) {
             const first = try ownedTable(&r, o, "dense.0", c.hidden_size);
             w.projection = .{ .first = first, .second = if (r.has("dense.1.weight")) try ownedTable(&r, o, "dense.1", @intCast(mlx.getShape(first.w)[0])) else null };
         },
-        .embedding_gemma2 => {
+        .gemma4 => {
             w.projection = .{ .first = try ownedTable(&r, o, try r.name(&nb, "embedding_projection", .{}), c.hidden_size) };
             w.ple_proj = try ownedTable(&r, o, try r.name(&nb, "ple.per_layer_model_projection", .{}), c.hidden_size);
             w.ple_proj_norm = try r.norm(o, try r.name(&nb, "ple.per_layer_projection_norm.weight", .{}), false);
@@ -226,6 +255,7 @@ pub fn load(ctx: *const abi.LoadCtx, kind: Kind) !*Loaded {
     try mlx.check(mlx.mlx_array_eval(w.final_norm));
     m.base.weights = w;
     if (gemma.ternaryCandidate(c)) try load_mod.armTernary(.{ &m.layers, &m.base.weights.projection, &m.base.weights.ple_proj }, null, embed.w, s);
+    if (init) |prepare| m.base.weights.fast = try prepare(m, c);
     return m;
 }
 
@@ -268,10 +298,10 @@ fn attnAt(r: *load_mod.Reader, o: *load_mod.Owned, c: *const Config, sh: *const 
 
 // ── the table's entry points ──
 
-pub fn loadAs(comptime kind: Kind) *const fn (*const abi.LoadCtx, *abi.Verdict) callconv(.c) ?*anyopaque {
+pub fn loadAs(comptime kind: Kind, comptime init: ?InitFastPath) *const fn (*const abi.LoadCtx, *abi.Verdict) callconv(.c) ?*anyopaque {
     return &struct {
         fn f(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
-            return load(ctx, kind) catch |e| {
+            return load(ctx, kind, init) catch |e| {
                 out.* = .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
                 return null;
             };

@@ -5,6 +5,10 @@
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const sdk = @import("../../sdk/root.zig");
+const mlx = @import("../../mlx/ffi.zig");
+const ops = @import("../../mlx/ops.zig");
+const Linear = @import("../../sdk/bases/blocks/linear.zig").Linear;
+const cuda = @import("encoder_cuda.zig");
 const encoder = @import("../gemma4/bidirectional.zig");
 pub const config = @import("config.zig");
 
@@ -16,13 +20,54 @@ pub const table = abi.ModelTable{
     .parse = &config.parse,
     .free_parsed = &config.freeParsed,
     .bill = &encoder.bill,
-    .load = encoder.loadAs(.embedding_gemma2),
+    .load = encoder.loadAs(.gemma4, &loadFastPath),
     .unload = &encoder.unload,
     .forward = &encoder.tableForward,
     .cache = &.{ .layout = &config.layout },
     .embed = &.{ .project = &encoder.project },
     .weights = &.{},
 };
+
+fn loadFastPath(m: *encoder.Loaded, c: *const config.Config) !?encoder.FastPath {
+    const w = &m.base.weights;
+    const eligible = cuda.supported(m.base.s) and c.quant.bits == 0 and
+        c.hidden_size == 512 and c.hidden_size_per_layer_input == 512 and c.intermediate_size == 2048 and
+        c.num_hidden_layers == 24 and c.num_attention_heads == 4 and c.num_key_value_heads == 2 and
+        c.head_dim == 256 and c.global_head_dim == 512 and c.num_global_key_value_heads == 1 and
+        m.compiled.geglu.ctx != null and m.layers[0].mlp.table.ctx != null and denseBf16Projections(w);
+    if (!eligible) return null;
+    const geglu = try cuda.gegluTable(&m.compiled);
+    try m.owned.own(geglu);
+    return fastPath(geglu);
+}
+
+fn fastPath(geglu: ops.Array) encoder.FastPath {
+    return .{
+        .geglu = geglu,
+        .product = &cuda.product,
+    };
+}
+
+fn denseBf16(projections: []const *const Linear) bool {
+    for (projections) |l| {
+        if (l.w.ctx == null or l.s.ctx != null or ops.dtype(l.w) != .bfloat16) return false;
+    }
+    return true;
+}
+
+// A pack with no model-wide quantization can still have individually quantized projections.
+fn denseBf16Projections(w: *const encoder.Weights) bool {
+    if (w.projection == null or w.projection.?.second != null) return false;
+    if (!denseBf16(&.{ &w.embed.table, &w.projection.?.first, &w.ple_proj })) return false;
+    for (w.layers) |*l| {
+        if (l.ple == null) return false;
+        const a = &l.attn;
+        const m = &l.mlp;
+        const p = &l.ple.?;
+        if (!denseBf16(&.{ &a.q, &a.k, &a.v, &a.o, &m.gate, &m.up, &m.down, &p.gate, &p.proj })) return false;
+    }
+    return true;
+}
 
 /// The release's tiny checkpoint (`tests/dump_embeddinggemma2_fixtures.py tiny`, f32, its image tower beside it).
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
@@ -36,4 +81,42 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
 test {
     _ = config;
+}
+
+test "embedding_gemma2: a mixed pack cannot use the dense bf16 CUDA path" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const dense: Linear = .{ .w = try g.ones(&.{ 64, 64 }, .bfloat16) };
+    const scales = try g.ones(&.{ 64, 1 }, .bfloat16);
+    var layers: [2]encoder.Layer = @splat(.{
+        .input_norm = .{},
+        .attn = .{ .q = dense, .k = dense, .v = dense, .o = dense, .q_norm = .{}, .k_norm = .{}, .geo = undefined, .global = false },
+        .post_attn_norm = .{},
+        .pre_ff_norm = .{},
+        .mlp = .{ .gate = dense, .up = dense, .down = dense },
+        .post_ff_norm = .{},
+        .ple = .{ .gate = dense, .proj = dense, .norm = .{} },
+    });
+    var w: encoder.Weights = .{
+        .embed = .{ .table = dense, .hidden = 64 },
+        .layers = &layers,
+        .final_norm = .{},
+        .ple_proj = dense,
+        .projection = .{ .first = dense },
+        .compiled = undefined,
+    };
+    try std.testing.expect(denseBf16Projections(&w));
+    const quantized: Linear = .{ .w = try g.ones(&.{ 64, 8 }, .uint32), .s = scales, .bits = 4, .group_size = 64 };
+    for ([_]*Linear{ &layers[1].mlp.down, &layers[0].ple.?.gate, &w.ple_proj, &w.projection.?.first }) |l| {
+        l.* = quantized;
+        try std.testing.expect(!denseBf16Projections(&w));
+        l.* = dense;
+    }
+    layers[0].attn.k.s = scales;
+    try std.testing.expect(!denseBf16Projections(&w));
+    layers[0].attn.k = dense;
+    w.projection.?.first.w = try g.astype(dense.w, .float16);
+    try std.testing.expect(!denseBf16Projections(&w));
 }

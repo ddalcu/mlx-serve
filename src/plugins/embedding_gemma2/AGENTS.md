@@ -9,6 +9,9 @@ Owns `embedding_gemma2` (the release's layout): the Gemma 4 text trunk trained a
 - `plugin.zig`: the table over `gemma4/bidirectional.zig` (projection-only per-layer inputs, layer scalars, the
   inclusive band floored under the key mask), `EmbedHooks.project` = `embedding_projection`; `conformanceFixture` =
   the release's tiny checkpoint (`fixtures/embedding_gemma2_tiny*`).
+- `encoder_cuda.zig` + `kernels/{geglu,rms,residual,rope}.cu` use `plugin.zig`'s `loadFastPath` gate (GB10
+  `sm_121`, 24-layer geometry, dense bf16). If `warmKernels` fails at load, the encoder falls back to MLX.
+  Fused norms start at `min_norm_rows` (8192 padded rows).
 - `proof_test.zig`: 4-bit and bf16 packs through a served shell, one sequence / padded batch / image rows / head /
   vectors bit-equal to tapes recorded from the legacy path (`fixtures/`).
 - `generate.zig`: the transformers-reference tests (tiny checkpoint, towers) on the served model. The legacy forward
