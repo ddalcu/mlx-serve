@@ -5,6 +5,7 @@
 //! parts after: each block waits for its gather.
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const device = @import("../../../mlx/device.zig");
 const abi = @import("../../../abi/plugin.zig");
 const io_util = @import("../../util/io_util.zig");
 
@@ -36,6 +37,57 @@ pub const Shares = struct {
         return w;
     }
 };
+
+/// This Mac's rows of a split step, set around its blocks. MLX tiles a narrow product (a LoRA's rank-r `x@A`) by
+/// row count, and two tilings round differently: one over `mine` rows runs as over the `whole` sequence
+/// (`matmulAsWhole`), so every Mac's rows come out as one Mac's do.
+pub const Share = struct { mine: usize, whole: usize };
+pub var share: ?Share = null;
+
+/// The row count a kernel over `rows` rows picks its path by.
+pub fn judged(rows: usize) usize {
+    const sh = share orelse return rows;
+    return if (rows == sh.mine) sh.whole else rows;
+}
+
+/// `x @ w` over a share's rows, rounded as over the whole sequence's. MLX sums a product's K in another order at few
+/// rows: on NAX below 2048 (more K splits per threadgroup of a narrow product) or a third of K (split K), without
+/// NAX while K is at least the row count (split K). Zero rows appended past that, or up to the whole's count if that
+/// is fewer, make the share tile as the whole does; a share past it already runs as it is.
+pub fn matmulAsWhole(x: mlx.mlx_array, w: mlx.mlx_array, s: S) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    const d = mlx.getShape(x);
+    const in = d[d.len - 1];
+    const rows: usize = mlx.mlx_array_size(x) / @as(usize, @intCast(in));
+    const k: usize = @intCast(in);
+    const tiled_alike = if (device.naxAvailable()) @max(2048, k / 3 + 1) else k + 1;
+    const whole = @min(judged(rows), @max(rows, tiled_alike));
+    if (whole == rows) {
+        try mlx.check(mlx.mlx_matmul(&out, x, w, s));
+        return out;
+    }
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ @intCast(rows), in }, 2, s));
+    var z = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z);
+    try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ @intCast(whole - rows), in }, 2, mlx.mlx_array_dtype(x), s));
+    const padded = try cat(&.{ flat, z }, 0, s);
+    defer _ = mlx.mlx_array_free(padded);
+    var y = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_matmul(&y, padded, w, s));
+    const r = mlx.getShape(w)[1];
+    var mine = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mine);
+    try mlx.check(mlx.mlx_slice(&mine, y, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(rows), r }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    var shape: [8]c_int = undefined;
+    @memcpy(shape[0..d.len], d);
+    shape[d.len - 1] = r;
+    try mlx.check(mlx.mlx_reshape(&out, mine, &shape, d.len, s));
+    return out;
+}
 
 /// Each rank's rows, by speed, or null when splitting would not make a step `MIN_GAIN` faster than rank 0 alone.
 /// `calib_us[r]`: rank r's time for `CALIB_ROWS` rows through every block; a step is priced linearly in rows from it

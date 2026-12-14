@@ -10,7 +10,6 @@ const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const wire = @import("../../sdk/util/wire.zig");
 const row_split = @import("../../sdk/blocks/dit/row_split.zig");
-const mage_flow = @import("../mage_flow/mage_flow.zig");
 const h3 = @import("h3.zig");
 const config = @import("config.zig");
 
@@ -28,12 +27,10 @@ pub const RowSplit = struct {
         return row_split.gatherKv(self.ops, &self.shares, k, v, s);
     }
 
-    /// Every linear over this Mac's rows takes the matmul path one Mac takes over the whole sequence
-    /// (`mage_flow.mf_dq_gemm_share`): a share past the dq-gemm floor on one rank and under it on another would mix
-    /// two arithmetics in one step. Returns what to restore.
-    pub fn judgeWhole(self: *const RowSplit) @TypeOf(mage_flow.mf_dq_gemm_share) {
-        const prev = mage_flow.mf_dq_gemm_share;
-        mage_flow.mf_dq_gemm_share = .{ .mine = self.shares.count(self.ops.rank), .whole = self.shares.rows() };
+    /// This Mac's rows round as one Mac's over the whole sequence do (`row_split.share`). Returns what to restore.
+    pub fn judgeWhole(self: *const RowSplit) ?row_split.Share {
+        const prev = row_split.share;
+        row_split.share = .{ .mine = self.shares.count(self.ops.rank), .whole = self.shares.rows() };
         return prev;
     }
 
@@ -254,7 +251,10 @@ pub fn serveWorker(allocator: std.mem.Allocator, io: std.Io, link: *const wire.L
     defer _ = mlx.mlx_stream_free(s);
     const dit = try std.fs.path.join(allocator, &.{ dir, "transformer.safetensors" });
     defer allocator.free(dit);
-    var model = try h3.loadDit(allocator, dit, .{}, .bfloat16, s);
+    // The pack's own geometry, as rank 0 loads it: a published default (an eps, a two-time gate) would compute other rows.
+    var cbuf: [1 << 16]u8 = undefined;
+    const geo = try @import("config.zig").geometry(allocator, try @import("../../sdk/media/config_fields.zig").read(io, &cbuf, dir, "config.json"));
+    var model = try h3.loadDit(allocator, dit, geo.dit, .bfloat16, s);
     defer model.deinit();
     if (model.cfg.hidden_size != hidden or model.blocks.len != blocks) return error.DistModelMismatch;
     try model.evalWeights();
@@ -267,10 +267,6 @@ pub fn serveWorker(allocator: std.mem.Allocator, io: std.Io, link: *const wire.L
     try link.sendOp(.{ wire.MAGIC, 0, @intCast(active >> 20), @intCast(calib), 0, 0, 0, 0 }, 0);
     log.info("[dist] worker ready ({d} MiB resident, {d} us per {d}-row pass)\n", .{ active >> 20, calib, CALIB_ROWS });
     _ = try row_split.measureGather(ops, io);
-    // The floor one Mac's denoise runs at (`h3.generate`), judged on the whole sequence (`RowSplit.judgeWhole`).
-    const dq_prev = mage_flow.mf_dq_gemm_override;
-    mage_flow.mf_dq_gemm_override = @as(?usize, h3.DQ_GEMM_FLOOR);
-    defer mage_flow.mf_dq_gemm_override = dq_prev;
 
     var bcast: ?h3.AttnBroadcast = null;
     defer if (bcast) |*b| b.deinit();
