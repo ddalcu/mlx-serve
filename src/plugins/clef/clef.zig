@@ -8,7 +8,9 @@ const tokenizer = @import("../../sdk/tokenizer/tokenizer.zig");
 const transformer = @import("../../engines/mlx/transformer.zig");
 const plugin_config = @import("../../engines/mlx/plugin/config.zig");
 const plugin_driver = @import("../../engines/mlx/plugin/driver.zig");
-const qwen3_5 = @import("../qwen3_5/plugin.zig");
+// Use the registered table so Clef doesn't compile a second copy of the trunk.
+const qwen3_5_meta = @import("../qwen3_5/config.zig").plugin;
+const qwen3_5_table = @import("../../sdk/plugin.zig").externEntries(&.{qwen3_5_meta})[0].model.?;
 const cache_mod = @import("../../engines/mlx/kv/cache.zig");
 const entry_mod = @import("../../engines/mlx/ssm/entry.zig");
 const history = @import("../qwen4_exp/qsa/history.zig");
@@ -623,7 +625,7 @@ pub const Engine = struct {
         self.tok = try tokenizer.loadTokenizer(io, a, dir);
         errdefer self.tok.deinit();
         if (self.tok.definedVocabSize() > self.config.vocab_size) return error.ClefVocabMismatch;
-        self.config.plugin = try plugin_config.bindTable(io, a, dir, &qwen3_5.table) orelse return error.ClefUnsupportedBase;
+        self.config.plugin = try plugin_config.bindTable(io, a, dir, qwen3_5_table) orelse return error.ClefUnsupportedBase;
         // The vision tower's tensors (the plugin never reads them).
         self.weights = model.Weights.init(a);
         errdefer self.weights.deinit();

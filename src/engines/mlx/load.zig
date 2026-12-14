@@ -216,20 +216,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             return error.LoraUnsupported;
         }
     }
-    // The launch's GLP vector names one model the same way: a plugin that applies none is refused, never served bare.
-    if (glp.launchFor(params.model_dir)) |armed| {
-        defer glp.releaseVector(armed.vector);
-        const pb = params.config.plugin.?;
-        if (!pb.parsed.caps.glp) {
-            log.err("[glp] {s} ({s}): this pack takes no GLP vector\n", .{ params.model_dir, pb.table.name.slice() });
-            return error.GlpUnsupported;
-        }
-    }
-    // Its own list in model-settings.json arms it when the launch does not: the first vector is its default.
+    // A GLP vector names one model the same way: the launch's, else the model's saved one.
     const launch_armed = glp.armedOrigin(params.model_dir) == .launch;
     if (!launch_armed) {
         _ = glp.setSettings(params.model_dir, null);
-        if (try glp_settings.listArm(params.model_dir, params.config, sch.io, sch.allocator)) |armed| {
+        if (try glp_settings.savedArm(params.model_dir, sch.io, sch.allocator)) |armed| {
             if (!glp.setSettings(params.model_dir, armed)) {
                 log.err("[glp] {s}: too many models have GLP vectors armed\n", .{params.model_dir});
                 return error.GlpUnsupported;
@@ -240,6 +231,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     errdefer if (!launch_armed) {
         _ = glp.setSettings(params.model_dir, null);
     };
+    // A plugin that applies none is refused, never served bare.
+    if (glp.launchFor(params.model_dir)) |armed| {
+        defer glp.releaseVector(armed.vector);
+        const pb = params.config.plugin.?;
+        if (!pb.parsed.caps.glp) {
+            log.err("[glp] {s} ({s}): this pack takes no GLP vector\n", .{ params.model_dir, pb.table.name.slice() });
+            return error.GlpUnsupported;
+        }
+    }
     weights_ptr.* = if (served) Weights.init(sch.allocator) else try model_mod.loadModelWeights(sch.io, sch.allocator, params.model_dir, params.config, params.load_vision);
     errdefer weights_ptr.deinit();
     if (!served) {

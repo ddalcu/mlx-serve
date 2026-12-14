@@ -4,6 +4,8 @@
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+pub const http_routes = @import("host/http/router.zig");
+pub const mlx_scheduler = @import("engines/mlx/scheduler.zig");
 pub const env = @import("env.zig");
 comptime {
     // Every plugin compiled in, exporting the tables `plugins/registry.zig` takes by name under `-Dunits`.
@@ -94,6 +96,7 @@ test {
     _ = @import("engines/mlx/kv/cache_ops.zig");
     _ = @import("plugins/registry.zig");
     _ = @import("host/plugins/loader.zig");
+    _ = @import("host/plugins/kit_test.zig");
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");
@@ -224,6 +227,7 @@ test {
     _ = @import("sdk/blocks/qmm/lane_qmm.zig");
     _ = @import("sdk/blocks/attention/lane_attn.zig");
     _ = @import("sdk/blocks/norms/add_norm.zig");
+    _ = @import("sdk/blocks/project_out.zig");
     _ = @import("sdk/blocks/moe/moe_fp4.zig");
     _ = @import("sdk/quant/fp8_rows.zig");
     _ = @import("sdk/quant/outside_model.zig");

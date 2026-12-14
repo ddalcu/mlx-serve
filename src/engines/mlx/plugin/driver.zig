@@ -161,6 +161,7 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
+    if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;
     if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
@@ -2172,8 +2173,8 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
     }
 }
 
-/// The most slots one group round carries (the plugin's `max_open`).
-pub const max_native_group = 16;
+/// The most slots one group round carries (the plugin's `max_open`; matches `MAX_BATCH_ROWS = 64`).
+pub const max_native_group = 64;
 
 /// Whether the served drafter opens the verifies of several slots as one forward (`NativeDrafter.verify_group`), on this
 /// load: a drafter whose group carries one slot (`group_width` 1: a load whose module batches no verify) runs solo rounds.

@@ -47,7 +47,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // The server and its unit tests (`zig build test`, root src/tests.zig) share one module setup.
     const mlx_stamp = config.mlxStampModule(b, if (windows) "lib/mlx-win/.version" else "lib/mlx/.version");
     var mods: [2]*std.Build.Module = undefined;
-    for (&mods, [_][]const u8{ "src/main.zig", "src/tests.zig" }) |*slot, root| {
+    for (&mods, [_][]const u8{ "src/single.zig", "src/tests.zig" }) |*slot, root| {
         const mod = b.createModule(.{
             .root_source_file = b.path(root),
             .target = target,
@@ -64,6 +64,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             },
         });
 
+        // Resolve imports through this compile root, including tests whose Zig root is the runner.
+        mod.addImport("server_root", mod);
         libs.addVendoredSources(b, mod);
 
         // ANE offload C ABI → unavailable stubs on Linux (src/ane_stub.c); ane.zig
@@ -184,7 +186,7 @@ fn unitModule(
 ) *std.Build.Module {
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = optimize, .strip = strip, .link_libcpp = true });
     var it = exe_mod.import_table.iterator();
-    while (it.next()) |e| m.addImport(e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| m.addImport(e.key_ptr.*, if (e.value_ptr.* == exe_mod) m else e.value_ptr.*);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     if (target.result.os.tag != .windows) libs.addMlxLib(b, m);
     return m;

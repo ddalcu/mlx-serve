@@ -2049,9 +2049,10 @@ private struct LocalModelRow: View {
         let socket = model.quantFile == nil
             ? DrafterGems.badge(override, modelDir: model.path, hasMtpHead: model.hasMtpHead, options: appState.serverOptions)
             : SocketBadge(stone: nil, skull: false)
-        settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType,
-                                                   engines: ModelSettingsApply.row(for: model.path, in: appState.server.allModels)?.engines,
-                                                   socket: socket)
+        let live = ModelSettingsApply.row(for: model.path, in: server.allModels)
+        settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType, engines: live?.engines,
+                                                   socket: socket, qwen4: model.supportsQwen4Prefill && AnePrefillAdvice.liveIsM5Family,
+                                                   loadedPrefill: live?.qwen4Prefill)
     }
 
     private func revealInFinder() {
@@ -2338,6 +2339,7 @@ private struct LocalModelRow: View {
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
         .sheet(item: $settings, onDismiss: refreshOverrides) { ModelSettingsSheet(request: $0).environmentObject(appState).environmentObject(server).environmentObject(downloads) }
         .onAppear(perform: refreshOverrides)
+        .onChange(of: ModelSettingsApply.row(for: model.path, in: server.allModels)?.qwen4Prefill) { refreshOverrides() }
         .contextMenu {
             if model.isChatPickable, useState == .idle {
                 Button {

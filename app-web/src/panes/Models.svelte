@@ -2,13 +2,10 @@
   import { displayName, t } from "../lib/i18n/i18n";
   import type { App } from "../lib/app.svelte";
   import Icon from "../components/Icon.svelte";
-  import ModelSettingsDialog from "./models/ModelSettingsDialog.svelte";
-  import type { Model } from "../lib/core/models";
 
   let { app }: { app: App } = $props();
   const connection = $derived(app.connection);
   let query = $state("");
-  let settingsModel = $state<Model | null>(null);
   const shown = $derived(connection.models.filter((m) => m.id.toLowerCase().includes(query.toLowerCase())));
 </script>
 
@@ -50,12 +47,9 @@
                 <td>{m.id}</td>
                 <td>{m.capabilities.map(displayName).join(", ") || t("Not advertised")}</td>
                 <td>
-                  <div class="model-actions">
-                    <button class="icon-button" aria-label={t("Model settings: %@", [m.id])} title={t("Model Settings")} onclick={() => (settingsModel = m)}><Icon name="settings" /></button>
-                    <button aria-label={t("Select %@", [m.id])} onclick={() => connection.chooseModel(m.id)}>
-                      {#if connection.selectedModel === m.id}<Icon name="check" />{t("Selected")}{:else}{t("Use")}{/if}
-                    </button>
-                  </div>
+                  <button aria-label={t("Select %@", [m.id])} onclick={() => connection.chooseModel(m.id)}>
+                    {#if connection.selectedModel === m.id}<Icon name="check" />{t("Selected")}{:else}{t("Use")}{/if}
+                  </button>
                 </td>
               </tr>
             {/each}
@@ -66,11 +60,3 @@
     <p class="native-note">{t("Downloading, loading and deleting models are available in the Mac app.")}</p>
   </div>
 </section>
-
-{#if settingsModel}
-  <ModelSettingsDialog model={settingsModel} client={connection.client()} onclose={() => (settingsModel = null)} />
-{/if}
-
-<style>
-  .model-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-</style>

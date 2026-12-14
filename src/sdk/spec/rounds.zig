@@ -143,42 +143,73 @@ pub const Acceptance = struct {
     const IDLE_KEEP: f32 = 0.9;
 
     prior: f32,
+    /// Counts conditioned on the last block having refused a draft.
     hit: [MAX_DRAFTS]f32 = @splat(0),
     tries: [MAX_DRAFTS]f32 = @splat(0),
     all_hit: f32 = 0,
     all_tries: f32 = 0,
+    /// The same counts conditioned on the last block verified IN FULL: a
+    /// full block leaves the drafter's context cleaner, so the per-place
+    /// rate differs by the last round's outcome (the oMLX 0.8.6 depth
+    /// controller's split; greedy outputs are unaffected either way - the
+    /// counts only size the next verify width).
+    hit_full: [MAX_DRAFTS]f32 = @splat(0),
+    tries_full: [MAX_DRAFTS]f32 = @splat(0),
+    all_hit_full: f32 = 0,
+    all_tries_full: f32 = 0,
+    /// The last round's outcome: the chain fill and overall read. Cold
+    /// start and plain steps read the refused-block chain, as before.
+    last_full: ?bool = null,
 
-    /// The rate over every place.
+    /// The rate over every place on the chain matching the last outcome.
     pub fn overall(self: *const Acceptance) f32 {
-        return (self.all_hit + PRIOR_WEIGHT * self.prior) / (self.all_tries + PRIOR_WEIGHT);
+        const full = self.last_full orelse false;
+        const ah = if (full) self.all_hit_full else self.all_hit;
+        const at = if (full) self.all_tries_full else self.all_tries;
+        return (ah + PRIOR_WEIGHT * self.prior) / (at + PRIOR_WEIGHT);
     }
 
     /// `p[k]`: the probability draft k is kept given the drafts before it were.
     pub fn fill(self: *const Acceptance, p: []f32) void {
+        const full = self.last_full orelse false;
+        const hit = if (full) &self.hit_full else &self.hit;
+        const tries = if (full) &self.tries_full else &self.tries;
         const base = self.overall();
-        for (p, self.hit[0..p.len], self.tries[0..p.len]) |*o, h, t| o.* = (h + PLACE_WEIGHT * base) / (t + PLACE_WEIGHT);
+        for (p, hit[0..p.len], tries[0..p.len]) |*o, h, t| o.* = (h + PLACE_WEIGHT * base) / (t + PLACE_WEIGHT);
     }
 
     /// A round that verified `drafts` drafts and kept the first `accepted`: it tested them and the first one refused.
-    pub fn observe(self: *Acceptance, drafts: u32, accepted: u32) void {
+    /// `full` splits the counts by outcome: a block kept whole teaches the
+    /// full chain, a refused one the refused chain.
+    pub fn observe(self: *Acceptance, drafts: u32, accepted: u32, full: bool) void {
+        const hit = if (full) &self.hit_full else &self.hit;
+        const tries = if (full) &self.tries_full else &self.tries;
+        const all_hit = if (full) &self.all_hit_full else &self.all_hit;
+        const all_tries = if (full) &self.all_tries_full else &self.all_tries;
         const tested = @min(drafts, accepted + 1, MAX_DRAFTS);
         const kept = @min(accepted, tested);
-        for (self.hit[0..tested], self.tries[0..tested], 0..) |*h, *t, k| {
+        for (hit[0..tested], tries[0..tested], 0..) |*h, *t, k| {
             h.* = h.* * KEEP + @as(f32, if (k < kept) 1 else 0);
             t.* = t.* * KEEP + 1;
         }
-        self.all_hit = self.all_hit * ROUND_KEEP + @as(f32, @floatFromInt(kept));
-        self.all_tries = self.all_tries * ROUND_KEEP + @as(f32, @floatFromInt(tested));
+        all_hit.* = all_hit.* * ROUND_KEEP + @as(f32, @floatFromInt(kept));
+        all_tries.* = all_tries.* * ROUND_KEEP + @as(f32, @floatFromInt(tested));
+        self.last_full = full;
     }
 
     /// A plain step.
     pub fn idle(self: *Acceptance) void {
-        for (&self.hit, &self.tries) |*h, *t| {
+        for (&self.hit, &self.tries, &self.hit_full, &self.tries_full) |*h, *t, *hf, *tf| {
             h.* *= IDLE_KEEP;
             t.* *= IDLE_KEEP;
+            hf.* *= IDLE_KEEP;
+            tf.* *= IDLE_KEEP;
         }
         self.all_hit *= IDLE_KEEP;
         self.all_tries *= IDLE_KEEP;
+        self.all_hit_full *= IDLE_KEEP;
+        self.all_tries_full *= IDLE_KEEP;
+        self.last_full = null;
     }
 };
 
@@ -339,7 +370,7 @@ test "Acceptance: the prior, then the request's own rounds, a place of its own o
     a.fill(&p);
     for (p) |x| try testing.expectApproxEqAbs(@as(f32, 0.7), x, 1e-6);
     // The first draft always lands, the second never: the third is never tested.
-    for (0..40) |_| a.observe(7, 1);
+    for (0..40) |_| a.observe(7, 1, false);
     a.fill(&p);
     try testing.expect(p[0] > 0.9 and p[1] < 0.15);
     try testing.expectApproxEqAbs(a.overall(), p[2], 1e-6);
@@ -348,7 +379,7 @@ test "Acceptance: the prior, then the request's own rounds, a place of its own o
 
 test "Acceptance: plain steps fade a losing stretch back to the prior" {
     var a: Acceptance = .{ .prior = 0.7 };
-    for (0..30) |_| a.observe(4, 0);
+    for (0..30) |_| a.observe(4, 0, false);
     var p: [4]f32 = undefined;
     a.fill(&p);
     try testing.expect(p[0] < 0.2);
@@ -402,7 +433,7 @@ test "Controller: plain when no round pays, the drafter's block while it lands, 
     try testing.expectEqual(Timing.Kind.draft, first.kind);
     try testing.expect(first.drafts >= 3);
     // Drafts that keep missing: a plain step.
-    for (0..20) |_| c.acc.observe(first.drafts, 0);
+    for (0..20) |_| c.acc.observe(first.drafts, 0, false);
     try testing.expectEqual(Timing.Kind.plain, c.choose(7, 0, 0).kind);
     // A strong copy is verified whatever the drafter does, and whole once copies have been landing.
     const copy = c.choose(7, 40, 15);
@@ -500,4 +531,63 @@ test "Timing: block == 0 yields a finite ladder with drafts[0] == copies[0]" {
     try testing.expectEqual(@as(f32, 10), l.plain);
     try testing.expectEqual(@as(f32, 15), l.copies[0]);
     try testing.expectEqual(@as(f32, 15), l.drafts[0]);
+}
+
+test "Acceptance: the counts split by the last round outcome (full vs refused)" {
+    // oMLX 0.8.6 depth.py: a block verified IN FULL leaves the drafter
+    // context cleaner than one that refused a draft, so the per-place rate
+    // differs by outcome. A fresh Acceptance reads the refused chain, so
+    // cold start is the old behaviour exactly.
+    var a: Acceptance = .{ .prior = 0.7 };
+    var p: [4]f32 = undefined;
+    a.fill(&p);
+    for (p) |x| try testing.expectApproxEqAbs(@as(f32, 0.7), x, 1e-6);
+    // Full blocks lift only the full chain; refused blocks pull only the
+    // refused chain down; the read follows the last outcome.
+    for (0..40) |_| a.observe(4, 4, true);
+    var full_p: [4]f32 = undefined;
+    a.fill(&full_p);
+    for (0..40) |_| a.observe(4, 0, false);
+    a.fill(&p);
+    try testing.expect(full_p[0] > p[0]);
+    // The same refused rounds on a fresh Acceptance reproduce the refused
+    // read: the full-block history sits in the other chain.
+    var b: Acceptance = .{ .prior = 0.7 };
+    for (0..40) |_| b.observe(4, 0, false);
+    var bp: [4]f32 = undefined;
+    b.fill(&bp);
+    for (p, bp) |x, y| try testing.expectApproxEqAbs(x, y, 1e-6);
+    // And the refused chain keeps the old numbers bit-for-bit: the
+    // full-block rounds never touched it.
+    var c: Acceptance = .{ .prior = 0.7 };
+    for (0..40) |_| c.observe(4, 0, false);
+    for (0..40) |_| c.observe(4, 4, true);
+    c.last_full = null;
+    var cp: [4]f32 = undefined;
+    c.fill(&cp);
+    for (bp, cp) |x, y| try testing.expectApproxEqAbs(x, y, 1e-6);
+}
+
+test "Controller: a refused-then-full stretch moves the verify width, not just the counts" {
+    // The behaviour the split is for: under a partial-acceptance regime
+    // (mostly refused blocks, occasional full landings) the round after a
+    // full block sizes from the full chain - wider than a single chain,
+    // which has the place-3 refusals mixed into its keep-rate.
+    var split: Controller = .{ .ladder = testLadder(4.5, 1.3, 3), .acc = .{ .prior = 0.7 } };
+    var merged: Controller = .{ .ladder = testLadder(4.5, 1.3, 3), .acc = .{ .prior = 0.7 } };
+    for (0..80) |i| {
+        const full = @mod(i, 10) == 9;
+        split.acc.observe(7, if (full) 7 else 3, full);
+        // The same history on one chain: every round lands together.
+        merged.acc.observe(7, if (full) 7 else 3, false);
+    }
+    const wide = split.drafted(15);
+    const narrow = merged.drafted(15);
+    try testing.expect(wide.rows > narrow.rows);
+    // The read tracks the last outcome: one refused round sizes the next
+    // round from the refused chain, no wider than the merged history's.
+    split.acc.observe(7, 3, false);
+    const refused = split.drafted(15);
+    try testing.expect(refused.rows < wide.rows);
+    try testing.expect(refused.rows <= narrow.rows);
 }

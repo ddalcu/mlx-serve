@@ -63,7 +63,6 @@ export function mockApi(models: object[] = [chatModel, otherModel]) {
     if (path === "/health") return json({ status: "ok" });
     if (path === "/api/version") return json({ version: "9.9.9" });
     if (path === "/props") return json({ memory: { active_bytes: 2 * 1024 ** 3 } });
-    if (path.startsWith("/v1/models/") && path.endsWith("/glp-settings")) return json({ vectors: [], armed: false });
     if (path === "/v1/models") return json({ data: models });
     if (path === "/metrics.json") return state.metrics ? json(state.metrics) : json({ error: { message: "metrics disabled" } }, 503);
     if (path === "/v1/images/generations" || path.startsWith("/v1/audio/")) {

@@ -16,6 +16,7 @@ const dsv41 = @import("deepseek_v41.zig");
 const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
 const Scope = dsv41.Scope;
+const projectOut = @import("../../sdk/blocks/project_out.zig").projectOut;
 pub const probe = @import("probe.zig");
 
 pub const Refusal = error{ AblationStrength, AblationSlots };
@@ -198,9 +199,7 @@ pub fn ablate(sc: *Scope, m: *const dsv41.Dsv41Model, y: A) !A {
 }
 
 pub fn ablateWith(sc: *Scope, ab: Ablation, y: A) !A {
-    const yf = try sc.astype(y, .float32);
-    const proj = try sc.mul(try sc.matmul(yf, ab.col), ab.s);
-    return sc.astype(try sc.sub(yf, try sc.mul(proj, ab.r)), mlx.mlx_array_dtype(y));
+    return sc.keep(try projectOut(y, ab.col, ab.s, ab.r, sc.s));
 }
 
 /// `ablate` of an FFN output an expand already wrote into the stream (`x2 = post y + comb^T x1`, `[L, hc, dim]`, its

@@ -21,17 +21,28 @@ ask() {
 }
 
 pad=$(jq -nr '[range(160) | "The weather on day \(.) was clear."] | join(" ")')
-for mode in packed linears experts; do
+mkdir -p "$WORK/.mlx-serve"
+for mode in packed linears experts override limited exact; do
+    expected=$mode
+    request=
     case "$mode" in
-        packed) flags=(--w8a8) ;;
+        packed) flags=(--w8a8); expected=off ;;
         linears) flags=(--no-w8a8 --qwen4-w8a8) ;;
         experts) flags=(--qwen4-w8a8=experts) ;;
+        override) flags=(--no-w8a8); request=experts; expected=experts ;;
+        limited) flags=(--no-ple-gpu --max-resident-mem 45GB); request=experts; expected=off ;;
+        exact) flags=(--qwen4-w8a8=experts); request=off; expected=off ;;
     esac
+    if [[ -n "$request" ]]; then
+        jq -n --arg path "$MODEL" --arg mode "$request" '{($path):{qwen4_w8a8:$mode}}' > "$WORK/.mlx-serve/model-settings.json"
+    fi
     log="$WORK/$mode.log"
     HOME="$WORK" "$BIN" --serve --host 127.0.0.1 --port "$PORT" --model "$MODEL" --ctx-size 8192 \
         --prefix-cache-entries 0 --no-mtp --no-pld --log-level info "${flags[@]}" > "$log" 2>&1 &
     PID=$!
     srv_wait_health "$U" 300 1 "$PID" || { tail -20 "$log"; exit 1; }
+    curl -fsS "$U/v1/models" | jq -e --arg mode "$expected" 'any(.data[]; .loaded and .meta.qwen4_w8a8 == $mode)' >/dev/null \
+        || { echo "FAIL $mode expected loaded mode $expected"; tail -30 "$log"; exit 1; }
     answer=$(ask "What is the capital of France? One word." | jq -er '.choices[0].message.content')
     if [ "$mode" = packed ]; then ref="$answer"; fi
     [[ "$answer" == "$ref" && "$answer" == *Paris* ]]
@@ -41,8 +52,8 @@ for mode in packed linears experts; do
     linear=off; routed=off
     grep -qF '[w8a8] engaged: NAX int8 x int8' "$log" && linear=on
     grep -qF '[qwen4-w8a8] routed experts engaged' "$log" && routed=on
-    case "$mode/$linear/$routed" in
-        packed/off/off|linears/on/off|experts/on/on) echo "PASS $mode" ;;
+    case "$expected/$linear/$routed" in
+        off/off/off|linears/on/off|experts/on/on) echo "PASS $mode" ;;
         *) echo "FAIL $mode linears=$linear routed=$routed"; tail -25 "$log"; exit 1 ;;
     esac
     srv_stop "$PID"

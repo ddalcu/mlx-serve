@@ -257,7 +257,7 @@ test "openTable: a launch's GLP vector is never dropped on an engine beside MLX"
     const fake = &@import("../../testing/fake_engine.zig").own_thread;
     const layers = [_]u32{1};
     const directions = [_]f32{1};
-    const v: glp.Vector = .{ .hook = .residual_stream_post_layer, .spec_version = 1, .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t", .base_model = "" };
+    const v: glp.Vector = .{ .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t" };
     const opened = try Served.openTable(std.testing.allocator, .llama, fake, .{ .model_dir = "/m.gguf" }, &progress, &gauges, null);
     opened.close();
     glp.setLaunch("/m.gguf", .{ .vector = &v, .alpha = 1 });

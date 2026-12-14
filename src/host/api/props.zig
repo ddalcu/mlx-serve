@@ -281,14 +281,14 @@ pub fn loraPropsJson(allocator: std.mem.Allocator, adapters: []const lora_stack.
     return out.toOwnedSlice(allocator);
 }
 
-/// The loaded model's GLP control vector (its launch flag or saved list): the file's name, the layers it steers,
-/// the alpha and the site — never a path. Empty when nothing armed it.
+/// The loaded model's GLP control vector (its launch flag or saved setting): the file's name, the layers it steers and
+/// the alpha, never a path. Empty when nothing armed it.
 pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8 {
     const a = armed orelse return allocator.dupe(u8, "");
     const v = a.vector;
     const name = try jsonEscape(allocator, v.name);
     defer allocator.free(name);
-    return std.fmt.allocPrint(allocator, ",\"glp\":{{\"name\":{s},\"layers\":{d},\"first_layer\":{d},\"last_layer\":{d},\"alpha\":{d:.4},\"hook\":\"{s}\"}}", .{ name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], a.alpha, v.hook.name() });
+    return std.fmt.allocPrint(allocator, ",\"glp\":{{\"name\":{s},\"layers\":{d},\"first_layer\":{d},\"last_layer\":{d},\"alpha\":{d:.4}}}", .{ name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], a.alpha });
 }
 
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
@@ -518,7 +518,7 @@ test "loraPropsJson: the /props lora object names identity, never a path" {
 test "glpPropsJson: the /props glp object names the vector, never its path" {
     const layers = [_]u32{ 1, 2 };
     const directions = [_]f32{ 1, 0, 0, 1 };
-    const v: glp_stack.Vector = .{ .hook = .residual_stream_post_layer, .spec_version = 1, .width = 2, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "qwen4 \"refusal\"", .base_model = "" };
+    const v: glp_stack.Vector = .{ .width = 2, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "qwen4 \"refusal\"" };
     const frag = try glpPropsJson(testing.allocator, .{ .vector = &v, .alpha = 4 });
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
@@ -533,7 +533,6 @@ test "glpPropsJson: the /props glp object names the vector, never its path" {
     try testing.expectEqual(@as(i64, 1), glp.object.get("first_layer").?.integer);
     try testing.expectEqual(@as(i64, 2), glp.object.get("last_layer").?.integer);
     try testing.expectEqual(@as(f64, 4), glp.object.get("alpha").?.float);
-    try testing.expectEqualStrings("residual_stream_post_layer", glp.object.get("hook").?.string);
     // Nothing armed: no object.
     const empty = try glpPropsJson(testing.allocator, null);
     defer testing.allocator.free(empty);

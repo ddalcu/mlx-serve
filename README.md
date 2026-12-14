@@ -11,6 +11,11 @@ Run open models on your Mac: chat, coding agents, images, video, music, speech a
 
 **[Download for Mac](https://github.com/ddalcu/mlx-serve/releases/latest/download/MLX-Serve.dmg)** · [Homebrew](#install) · [iPhone](https://apps.apple.com/us/app/mlx-chat-local-ai/id6787603518) · [Linux](#linux-and-windows) · [mlxserve.com](https://mlxserve.com/) · [简体中文](README.zh-CN.md)
 
+<p align="center">
+  <a href="https://ko-fi.com/ddalcu"><img src="https://storage.ko-fi.com/cdn/kofi6.png?v=6" height="44" alt="Donate to MLX-Serve on Ko-fi"></a><br>
+  <strong>Help us test on more Macs.</strong> <a href="https://ko-fi.com/ddalcu">Please donate on Ko-fi</a> to help us buy hardware, test community pull requests and catch bugs before they reach you.
+</p>
+
 ![Chatting with a local model, making a picture and coding with Claude Code, all on one Mac](website/assets/demo.gif)
 
 ## Install
@@ -114,7 +119,7 @@ Questions, ideas and things you made: the [community chat on X](https://x.com/i/
 
 ## Thank you
 
-Thank you to the sponsors who back mlx-serve: @jcprichard, @skudinov, @davidfekke, @lojza3d, @cpko, @d-b, @alinselea, @sbusso, @Yue-Hao, @HLGRL, @iTAGXX, @abeansits, @VincentRK, @davecrist, @djnmrjnvc, @travishaby, Ivan Fioravanti, Patrik Svancara, Jaroslav, Marius, Johnny Dang, @R0xr1te, @fishright, @Beamsters1, @xm4st3r_, @adamjpush, @Siddhartha__me, @besteverfrank, @4noha_, @CicekAyhan, @JJJ40526907, @kcwolfy_, @Kevrsub and two supporters who gave anonymously. If it's useful to you, you can support it on [GitHub Sponsors](https://github.com/sponsors/ddalcu), [Ko-fi](https://ko-fi.com/ddalcu) or [Buy Me a Coffee](https://buymeacoffee.com/ddalcu). Nothing is paywalled: it's MIT now and stays MIT.
+Thank you to the sponsors who back mlx-serve: @jcprichard, @skudinov, @davidfekke, @lojza3d, @cpko, @d-b, @alinselea, @sbusso, @Yue-Hao, @HLGRL, @iTAGXX, @abeansits, @VincentRK, @davecrist, @djnmrjnvc, @travishaby, Ivan Fioravanti, Patrik Svancara, Jaroslav, Marius, Johnny Dang, @R0xr1te, @fishright, @Beamsters1, @xm4st3r_, @adamjpush, @Siddhartha__me, @besteverfrank, @4noha_, @CicekAyhan, @JJJ40526907, @kcwolfy_, @Kevrsub and everyone who gave anonymously. You can support MLX-Serve on [GitHub Sponsors](https://github.com/sponsors/ddalcu), [Ko-fi](https://ko-fi.com/ddalcu) or [Buy Me a Coffee](https://buymeacoffee.com/ddalcu). Nothing is paywalled: it's MIT now and stays MIT.
 
 Thank you also to everyone who sends code, reports and ideas. The [contributors page](https://github.com/ddalcu/mlx-serve/graphs/contributors) shows the code side, and the [changelog](CHANGELOG.md) thanks people release by release.
 

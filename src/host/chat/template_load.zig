@@ -98,12 +98,21 @@ fn chatTemplateFromValue(v: ?std.json.Value) ?[]const u8 {
     }
 }
 
+/// `name` in the tokenizer's dir, else beside the weights: a release can keep `tokenizer.json` in
+/// `tokenizer-compat/` and its config and template at the root. Caller frees.
+fn sidecarPath(io: std.Io, allocator: std.mem.Allocator, tok_dir: []const u8, model_dir: []const u8, name: []const u8) ![]u8 {
+    const own = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ tok_dir, name });
+    if (std.Io.Dir.accessAbsolute(io, own, .{})) |_| return own else |_| {}
+    allocator.free(own);
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, name });
+}
+
 /// Load chat template configuration from tokenizer_config.json.
 pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ChatConfig {
     const tok_dir = try tokenizerDir(io, allocator, model_dir);
     defer allocator.free(tok_dir);
     const content = (try mlx_gguf.sidecar(io, allocator, model_dir, .tokenizer_config)) orelse blk: {
-        const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{tok_dir});
+        const path = try sidecarPath(io, allocator, tok_dir, model_dir, "tokenizer_config.json");
         defer allocator.free(path);
 
         const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
@@ -138,7 +147,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         try allocator.dupe(u8, t)
     else blk: {
         // Fall back to chat_template.jinja file (e.g. Qwen3.5 models)
-        const jinja_path = try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{tok_dir});
+        const jinja_path = try sidecarPath(io, allocator, tok_dir, model_dir, "chat_template.jinja");
         defer allocator.free(jinja_path);
         if (std.Io.Dir.openFileAbsolute(io, jinja_path, .{})) |f| {
             defer f.close(io);
@@ -425,6 +434,24 @@ test "loadChatConfig: a pack whose HF tokenizer sits in tokenizer-compat/ reads 
     var cc = try loadChatConfig(io, allocator, pbuf[0..plen]);
     defer cc.deinit();
     try testing.expectEqualStrings("COMPAT", cc.chat_template);
+}
+
+test "loadChatConfig: a tokenizer-compat/ pack keeps its config and template at the root, beside the weights" {
+    const allocator = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\": \"qwen4_moe\"}" });
+    try tmp.dir.createDirPath(io, "tokenizer-compat");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"eos_token\": \"<|im_end|>\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "ROOT" });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var cc = try loadChatConfig(io, allocator, pbuf[0..plen]);
+    defer cc.deinit();
+    try testing.expectEqualStrings("ROOT", cc.chat_template);
+    try testing.expectEqualStrings("<|im_end|>", cc.eos_token.?);
 }
 
 test "loadChatConfig: a template-less Qwen4 pack (oMLX ships Qwen's Python encoder) gets Qwen's pinned template" {

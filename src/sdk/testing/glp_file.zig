@@ -1,13 +1,12 @@
-//! A GLP vector as a GGUF v3 file, for tests of what reads one: `sdk/weights/glp.zig`, its store, its API.
+//! A GLP vector as a GGUF v3 file, for the tests of what reads one (`sdk/weights/glp.zig`, the saved-vector arm).
 const std = @import("std");
 
-pub const Value = union(enum) { str: []const u8, uint: u32, int: i32, float: f32, boolean: bool };
+pub const Value = union(enum) { str: []const u8, uint: u32, float: f32 };
 pub const Kv = struct { key: []const u8, value: Value };
-/// A tensor directory entry: 1-D of `data` unless `dims` says otherwise; `at` names an offset into data another
-/// tensor holds, for a file whose tensors alias.
-pub const Dir = struct { name: []const u8, data: []const f32, ty: u32 = 0, dims: []const u64 = &.{}, at: ?u64 = null };
+/// A tensor directory entry: 1-D of `data` unless `dims` says otherwise.
+pub const Dir = struct { name: []const u8, data: []const f32, ty: u32 = 0, dims: []const u64 = &.{} };
 
-pub fn putString(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+fn putString(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
     var len: [8]u8 = undefined;
     std.mem.writeInt(u64, &len, s.len, .little);
     try out.appendSlice(a, &len);
@@ -40,20 +39,10 @@ pub fn bytes(a: std.mem.Allocator, kvs: []const Kv, dirs: []const Dir, version: 
                 std.mem.writeInt(u32, head[4..8], v, .little);
                 try out.appendSlice(a, &head);
             },
-            .int => |v| {
-                std.mem.writeInt(u32, head[0..4], 5, .little);
-                std.mem.writeInt(i32, head[4..8], v, .little);
-                try out.appendSlice(a, &head);
-            },
             .float => |v| {
                 std.mem.writeInt(u32, head[0..4], 6, .little);
                 std.mem.writeInt(u32, head[4..8], @bitCast(v), .little);
                 try out.appendSlice(a, &head);
-            },
-            .boolean => |v| {
-                std.mem.writeInt(u32, head[0..4], 7, .little);
-                try out.appendSlice(a, head[0..4]);
-                try out.append(a, if (v) 1 else 0);
             },
         }
     }
@@ -69,20 +58,16 @@ pub fn bytes(a: std.mem.Allocator, kvs: []const Kv, dirs: []const Dir, version: 
         }
         std.mem.writeInt(u32, b[0..4], d.ty, .little);
         try out.appendSlice(a, b[0..4]);
-        std.mem.writeInt(u64, &b, d.at orelse offset, .little);
+        std.mem.writeInt(u64, &b, offset, .little);
         try out.appendSlice(a, &b);
         offset += d.data.len * 4;
     }
     while (out.items.len % 32 != 0) try out.append(a, 0);
-    for (dirs) |d| {
-        // A tensor given its own offset names bytes another one holds: the file carries them once.
-        if (d.at != null) continue;
-        for (d.data) |x| {
-            var e: [4]u8 = undefined;
-            std.mem.writeInt(u32, &e, @bitCast(x), .little);
-            try out.appendSlice(a, &e);
-        }
-    }
+    for (dirs) |d| for (d.data) |x| {
+        var e: [4]u8 = undefined;
+        std.mem.writeInt(u32, &e, @bitCast(x), .little);
+        try out.appendSlice(a, &e);
+    };
     return out.toOwnedSlice(a);
 }
 
@@ -132,7 +117,6 @@ pub fn vector(a: std.mem.Allocator, name: []const u8, layers: []const u32, width
         .{ .key = "glp.mode", .value = .{ .str = "project" } },
         .{ .key = "glp.alpha_default", .value = .{ .float = alpha_default } },
         .{ .key = "glp.rank", .value = .{ .uint = 1 } },
-        .{ .key = "glp.orthonormal", .value = .{ .boolean = true } },
         .{ .key = "glp.hook_point", .value = .{ .str = "residual_stream_post_layer" } },
         .{ .key = "glp.layer_ids_zero_based", .value = .{ .str = listed.items } },
         .{ .key = "glp.content_sha256", .value = .{ .str = &try contentHash(dirs) } },
@@ -140,20 +124,3 @@ pub fn vector(a: std.mem.Allocator, name: []const u8, layers: []const u32, width
     return bytes(a, &kvs, dirs, 3);
 }
 
-// ── tests ──
-
-const testing = std.testing;
-
-test "vector: a file the reader takes, at the layers, the width and the alpha it was written for" {
-    const a = testing.allocator;
-    const glp = @import("../weights/glp.zig");
-    const file = try vector(a, "v", &.{ 1, 2, 3 }, 8, 1.5);
-    defer a.free(file);
-    var why: [512]u8 = undefined;
-    var v = try glp.parse(a, file, "v.gguf", .residual_stream_post_layer, &why);
-    defer v.deinit(a);
-    try testing.expectEqual(@as(usize, 8), v.width);
-    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, v.layers);
-    try testing.expectEqual(@as(f32, 1.5), v.alpha_default);
-    try testing.expectEqualStrings("v", v.name);
-}

@@ -1638,7 +1638,9 @@ const Qwen4HeadRig = struct {
         const rig = try alloc.create(Qwen4HeadRig);
         errdefer alloc.destroy(rig);
         rig.config = try model_mod.parseConfig(io, alloc, std.mem.span(model_dir));
+        errdefer rig.config.deinit(alloc);
         rig.weights = try model_mod.loadWeights(io, alloc, std.mem.span(model_dir));
+        errdefer rig.weights.deinit();
         model_mod.resolveWeightPrefix(&rig.config, &rig.weights);
         rig.xfm = try Trunk.init(io, alloc, rig.config, &rig.weights);
         rig.xfm.compileQwen4Hc();
@@ -1650,7 +1652,7 @@ const Qwen4HeadRig = struct {
     fn deinit(rig: *Qwen4HeadRig, alloc: std.mem.Allocator) void {
         rig.xfm.deinit();
         rig.weights.deinit();
-        if (rig.config.ngram_table_path) |p| alloc.free(p);
+        rig.config.deinit(alloc);
         alloc.destroy(rig);
     }
 
@@ -2845,7 +2847,12 @@ test "single-stream verify optimizations preserve native outputs and captures (Q
     }
     try testing.expectEqual(prefill_routes, verify_projection.mtp_verify_kernel_calls[2]);
     var position = prefix_len;
-    for ([_]usize{ 1, 2, 3, 4, 5, 6, 7 }) |width| {
+    const ladder = @import("../../sdk/blocks/moe/gather_qmv.zig");
+    const old_ladder = ladder.decode_ladder_engaged;
+    defer ladder.decode_ladder_engaged = old_ladder;
+    const gpu = @import("../../mlx/device.zig").device();
+    for (1..9) |width| {
+        ladder.decode_ladder_engaged = false;
         const input = mlx.mlx_array_new_data(@ptrCast(ids[position..][0..width].ptr), &.{ 1, @as(c_int, @intCast(width)) }, 2, .int32);
         defer _ = mlx.mlx_array_free(input);
         verify_projection.single_verify_test_features = @splat(false);
@@ -2853,8 +2860,10 @@ test "single-stream verify optimizations preserve native outputs and captures (Q
         defer reference.deinit();
         const before = [_]u64{ verify_projection.mtp_verify_kernel_calls[2], verify_projection.mtp_verify_indexed_input_calls, verify_projection.mtp_verify_expert_pairs_calls, verify_projection.mtp_verify_expert_reduce_calls };
         verify_projection.single_verify_test_features = @splat(true);
+        try testing.expect(!ladder.decode_ladder_engaged);
         var candidate = try singleVerifyTestRound(&shell, slots[1], input);
         defer candidate.deinit();
+        try testing.expectEqual(gpu.nax and gpu.dies == 2 and config.hidden_size == @import("forward.zig").SOLO_HIDDEN and width > 1, ladder.decode_ladder_engaged);
         const after = [_]u64{ verify_projection.mtp_verify_kernel_calls[2], verify_projection.mtp_verify_indexed_input_calls, verify_projection.mtp_verify_expert_pairs_calls, verify_projection.mtp_verify_expert_reduce_calls };
         inline for (.{ "logits", "last", "all" }) |field| try expectRowsByteEqual(a, xfm.s, @field(reference, field), @field(candidate, field), "single verify " ++ field);
         for (slots[0].entries, slots[1].entries) |*left, *right| {

@@ -166,9 +166,9 @@ pub const Caps = packed struct(u64) {
     /// prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin
     /// runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual.
     batches_prefill: bool = false,
-    /// The load applies the launch's GLP control vector for its model dir (`--glp`, `sdk/weights/glp.zig` `launchFor`)
-    /// at `residual_stream_post_layer` and fails when it does not fit. Without it the host refuses a model the launch
-    /// names a vector for, by name, before reading a weight: never served bare.
+    /// The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`)
+    /// at `residual_stream_post_layer` and fails when it does not fit. Without it the host refuses a model that has a
+    /// vector armed, by name, before reading a weight: never served bare.
     glp: bool = false,
     _: u26 = 0,
 };

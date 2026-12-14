@@ -16,8 +16,6 @@ const tokenizer_mod = @import("sdk/tokenizer/tokenizer.zig");
 comptime {
     // The plugins' host surface: plugin_host.zig's list, every name re-exported here.
     @import("plugin_host_check.zig").reexports(@This());
-    // One compile unit: the engine's table is exported from here (under `-Dunits`, from `src/engine_unit.zig`).
-    if (!build_options.units) _ = @import("engines/mlx/api.zig");
 }
 const model_discovery = @import("host/registry/discovery.zig");
 const gguf_meta = @import("sdk/quant/gguf/engine_pick.zig");
@@ -29,7 +27,6 @@ const server_mod = @import("host/http/server.zig");
 const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 const ablation_api = @import("host/api/ablation.zig");
 const launchSsmCheckpointStride = @import("engines/mlx/admission/hot_cache_plan.zig").launchSsmCheckpointStride;
-const scheduler_mod = @import("engines/mlx/scheduler.zig");
 const ane_lm = @import("engines/ane/lm.zig");
 const status = @import("host/status.zig");
 const model_settings_mod = @import("host/registry/model_settings.zig");
@@ -272,13 +269,12 @@ fn printUsage(io: std.Io) void {
         \\  --no-mtp            Disable the Qwen native MTP head (auto-loaded
         \\                        when the model dir ships mtp/weights.safetensors;
         \\                        priority: MTP > drafter > PLD).
-        \\  --ple-gpu           Qwen3.8-Flash-Next: force the n-gram table's GPU gather
-        \\                        (~30 GB resident copy beside the weights). The
-        \\                        default is auto: the GPU gather only when RAM
-        \\                        covers the table, headroom and a 256k-token
-        \\                        context; declines log the numbers by name.
-        \\  --no-ple-gpu        Qwen3.8-Flash-Next: read the n-gram table's rows from
-        \\                        the mmapped file on demand; never the resident copy.
+        \\  --ple-gpu           Qwen3.8-Flash-Next and Qwen4 with n-gram PLE: prefer
+        \\                        GPU gather when the table fits the working set.
+        \\                        Auto (default) also reserves room in RAM for
+        \\                        context up to 256k tokens and working headroom.
+        \\  --no-ple-gpu        Read n-gram PLE rows on the host instead of
+        \\                        keeping the whole table resident on the GPU.
         \\  --ane-prefill       Offload a share of each prefill chunk's dense
         \\                        MLP rows to the Neural Engine (qwen3_5-family
         \\                        only; int8/fp16, lossy; needs >= 96 GB RAM).
@@ -1491,7 +1487,7 @@ pub fn main(init: std.process.Init) !void {
     // server config in reach); the env stays the benching override.
     ane_mod.aneState().media_offload = ane_media;
 
-    engine_flags.prefill_decode_share = scheduler_mod.resolveDecodeShare(decode_share_flag) catch {
+    engine_flags.prefill_decode_share = mlx_engine.resolveDecodeShare(decode_share_flag) catch {
         log.err("--prefill-decode-share: expected a number >= 0 (above 0.9 clamps to 0.9), got '{s}'\n", .{decode_share_flag.?});
         std.process.exit(1);
     };
@@ -1568,13 +1564,13 @@ pub fn main(init: std.process.Init) !void {
         }
         var why: [512]u8 = undefined;
         const v = allocator.create(glp_stack.Vector) catch std.process.exit(1);
-        v.* = glp_stack.read(allocator, io, path, .residual_stream_post_layer, &why) catch {
+        v.* = glp_stack.read(allocator, io, path, &why) catch {
             log.err("[glp] {s} refused: {s}\n", .{ path, std.mem.sliceTo(&why, 0) });
             std.process.exit(1);
         };
         const alpha = glp_alpha orelse v.alpha_default;
         glp_stack.setLaunch(model_dir, .{ .vector = v, .alpha = alpha });
-        log.info("[glp] {s}: {d} layers {d}..{d} at {s}, width {d}, alpha {d}\n", .{ v.name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], v.hook.name(), v.width, alpha });
+        log.info("[glp] {s}: {d} layers {d}..{d}, width {d}, alpha {d}\n", .{ v.name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], v.width, alpha });
     }
     if (use_default_models_root) serve_mode = true;
     // Offline mode is one --prompt; without one, serving is the default (--serve stays accepted).
@@ -1920,7 +1916,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var settings = model_settings_mod.overrideFor(allocator, io, model_dir);
         defer settings.deinit(allocator);
-        scheduler_mod.applyModelSettings(config, chat_config, &settings, enable_mtp);
+        @import("host/registry/model_settings_apply.zig").applyModelSettings(config, chat_config, &settings, enable_mtp);
     }
     config.applyTokenizer(tok, chat_config.eos_token);
     if (config.radio_vision) chat_config.video_placeholder = "<img>";

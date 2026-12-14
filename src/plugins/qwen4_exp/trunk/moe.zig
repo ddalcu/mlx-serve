@@ -28,7 +28,7 @@ const qwen4Standin = @import("../../../sdk/diag/standin.zig").qwen4Standin;
 const standinOnes = @import("../../../sdk/diag/standin.zig").standinOnes;
 const QuantParams = @import("../../../sdk/quant/params.zig").QuantParams;
 const QuantMode = @FieldType(QuantParams, "mode");
-const qmatmulBits = @import("../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
+const qm = @import("../../../sdk/blocks/linear/qmatmul.zig");
 const SharedProjKind = verify_projection.SharedProjKind;
 const sharedGateRowsEligible = verify_projection.sharedGateRowsEligible;
 const verifySharedProjection = verify_projection.verifySharedProjection;
@@ -78,7 +78,7 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
-    return qmatmulBits(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
+    return qm.qmatmulFor(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, if (self.solo_decode) .router else .standard, self.s);
 }
 
 /// Gate/up/geglu/down of the shared expert. Only `.verify_rows` declines (null);
@@ -152,7 +152,7 @@ pub fn moeAddSharedDown(self: *Trunk, expert_sum: mlx.mlx_array, expert_x: mlx.m
     if (gate_logit_in) |logit| return self.moeSharedGateTail(expert_sum, logit, down);
     const seg_w = mw.shared_expert_gate_w.?;
     const seg_qp = self.quantParamsHinted(seg_w, mw.shared_expert_gate_s.?, lastDim(expert_x));
-    const gate_logit = try qmatmulBits(expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp.bits, seg_qp.group_size, seg_qp.mode, self.s);
+    const gate_logit = try qm.qmatmulBits(expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp.bits, seg_qp.group_size, seg_qp.mode, self.s);
     defer _ = mlx.mlx_array_free(gate_logit);
     return self.moeSharedGateTail(expert_sum, gate_logit, down);
 }
@@ -1136,7 +1136,7 @@ pub fn moeDecodeGatherQmvRows(
             if (xd == .bfloat16 or xd == .float16) {
                 const sigtab = try swigluSigTable(self.s, xd, std.heap.c_allocator);
                 const Bank = moe_affine4.Bank;
-                if (try moe_affine4.gateupRows(self.s, x_2d, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, mw.bank_views, inds_u32, sigtab, gate_qp.group_size)) |a| break :blk a;
+                if (try moe_affine4.gateupRowsForDecode(self.s, x_2d, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, mw.bank_views, inds_u32, sigtab, gate_qp.group_size, self.solo_decode)) |a| break :blk a;
             }
         }
         break :blk (try gatherQmvGateUpRows(

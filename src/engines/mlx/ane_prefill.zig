@@ -468,6 +468,7 @@ pub fn anePlan(cfg: *const model_mod.ModelConfig, layers: []const AneLayer, shar
         .z_out = gdn_z_out,
     };
     for (layers) |*l| {
+        if (l.gdn != null and p.eng_qkv > 0 and p.eng_z > 0) p.gdn_layers += 1;
         if (l.mlp) |*dw| {
             p.dense_layers += 1;
             const k = ane_offload.channelSliceWidthUnits(l.mlp_ffn, share, units);
@@ -479,9 +480,7 @@ pub fn anePlan(cfg: *const model_mod.ModelConfig, layers: []const AneLayer, shar
                 (if (dw.down_b.ctx != null) mlx.mlx_array_size(dw.down_b) * mlx.mlx_array_itemsize(dw.down_b) else 0);
             p.rest_bytes += down_bytes * (l.mlp_ffn - units * k) / l.mlp_ffn;
         }
-        if (l.gdn != null and gdn_qkv_out > 0 and gdn_z_out > 0) p.gdn_layers += 1;
     }
-    if (p.eng_qkv == 0 or p.eng_z == 0) p.gdn_layers = 0;
     return p;
 }
 
@@ -872,6 +871,18 @@ test "ane channel-split GPU complement: axis-0 slice VIEW of a packed weight thr
     std.debug.print("[ane-chan] qmm slice: copy_err={d} view_err={d}\n", .{ copy_err, view_err });
     try std.testing.expectEqual(@as(f32, 0), copy_err);
     try std.testing.expectEqual(@as(f32, 0), view_err);
+}
+
+test "anePlan: a narrow MLP does not exclude the same layer's GDN projections" {
+    const cfg: model_mod.ModelConfig = .{ .linear_num_key_heads = 2, .linear_num_value_heads = 4 };
+    const layer: AneLayer = .{
+        .mlp = std.mem.zeroes(DenseMlpWeights),
+        .mlp_ffn = 128,
+        .gdn = std.mem.zeroes(GdnIn),
+    };
+    const plan = anePlan(&cfg, &.{layer}, 0.5, 1);
+    try std.testing.expectEqual(0, plan.mlp_slices);
+    try std.testing.expectEqual(1, plan.gdn_layers);
 }
 
 test "anePlan: each lent MLP plans at its own width, not cfg.intermediate_size" {

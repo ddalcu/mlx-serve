@@ -348,6 +348,7 @@ test "keyOf: every launch flag and every per-model setting field moves the key" 
         .mtp_acceptance = .exact,
         .mtp_greedy_tail = true,
         .int8_prefill = true,
+        .qwen4_w8a8 = .experts,
         .lm_head_mxfp8 = true,
         .ane = true,
         .stream_experts = .on,
@@ -355,7 +356,7 @@ test "keyOf: every launch flag and every per-model setting field moves the key" 
         .chat_template_kwargs = "{}",
         .drafter = "off",
         .loopcd = "{}",
-        .glp = "[{\"path\":\"/v.gguf\"}]",
+        .glp = "{\"path\":\"/v.gguf\"}",
         .config_overrides = "{}",
     };
     inline for (@typeInfo(Settings).@"struct".field_names) |name| {

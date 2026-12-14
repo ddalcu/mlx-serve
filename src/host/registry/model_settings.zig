@@ -16,6 +16,7 @@ const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 /// What can serve a model; the per-model `engine` setting (Model Settings' engine picker) and each
 /// `/v1/models` row's `engines` use these names. No setting leaves the choice to the server.
 pub const Engine = enum { mlx, ane, llama };
+pub const Qwen4Mode = @import("../../sdk/blocks/dit/w8a8.zig").Qwen4Mode;
 
 pub const Override = struct {
     ctx_size: ?u32 = null,
@@ -25,6 +26,7 @@ pub const Override = struct {
     mtp_greedy_tail: ?bool = null,
     /// LOSSY int8-activation prefill for 2-bit Prism packs (`qmm_int8`).
     int8_prefill: ?bool = null,
+    qwen4_w8a8: ?Qwen4Mode = null,
     /// LOSSY: a dense bf16 head quantized to MXFP8 at load (`--lm-head-mxfp8`, on by default on integrated CUDA).
     lm_head_mxfp8: ?bool = null,
     /// Serve this model on the Neural Engine (`arch/ane_lm.zig`) instead of the GPU.
@@ -45,12 +47,12 @@ pub const Override = struct {
     drafter: ?[]const u8 = null,
     /// A looped model's LoopCD decoding, as its plugin's parse reads it: the entry's JSON value. Owned.
     loopcd: ?[]const u8 = null,
-    /// A model's GLP vector list as a JSON array of `{path, alpha?}` entries; the first is its default. Owned.
+    /// A model's GLP vector as a JSON `{path, alpha?}` object, armed at load. Owned.
     glp: ?[]const u8 = null,
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
-            o.mtp_greedy_tail == null and o.int8_prefill == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
+            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
     }
 
     /// Whether the model runs on the Neural Engine: the engine setting's choice, else the `ane` switch.
@@ -228,6 +230,10 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
         .bool => |b| o.int8_prefill = b,
         else => {},
     };
+    if (obj.get("qwen4_w8a8")) |m| switch (m) {
+        .string => |name| o.qwen4_w8a8 = std.meta.stringToEnum(Qwen4Mode, name),
+        else => {},
+    };
     if (obj.get("lm_head_mxfp8")) |m| switch (m) {
         .bool => |b| o.lm_head_mxfp8 = b,
         else => {},
@@ -258,7 +264,7 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
     };
     if (obj.get("loopcd")) |l| o.loopcd = std.json.Stringify.valueAlloc(alloc, l, .{}) catch null;
     if (obj.get("glp")) |value| {
-        if (value == .array) o.glp = std.json.Stringify.valueAlloc(alloc, value, .{}) catch null;
+        if (value == .object) o.glp = std.json.Stringify.valueAlloc(alloc, value, .{}) catch null;
     }
     return o;
 }
@@ -739,6 +745,17 @@ test "model_settings: engine names an engine; it outranks the ane switch and for
     try std.testing.expectEqual(@as(?bool, true), s.lookup(t, "/m/g").aneChoice());
 }
 
+test "qwen4 W8A8 settings select a per-model mode" {
+    const a = std.testing.allocator;
+    var s = try parse(a,
+        \\{"/a":{"qwen4_w8a8":"off"},"/b":{"qwen4_w8a8":"experts"},"/c":{"qwen4_w8a8":"bogus"}}
+    );
+    defer s.deinit();
+    try std.testing.expectEqual(.off, s.lookup(a, "/a").qwen4_w8a8.?);
+    try std.testing.expectEqual(.experts, s.lookup(a, "/b").qwen4_w8a8.?);
+    try std.testing.expect(s.lookup(a, "/c").isEmpty());
+}
+
 test "model_settings: int8_prefill is a boolean, anything else is unset" {
     var s = try parse(std.testing.allocator,
         \\{"/m/a": {"int8_prefill": true}, "/m/b": {"int8_prefill": false}, "/m/c": {"int8_prefill": "yes"}}
@@ -867,9 +884,9 @@ test "model_settings: the alias cache rereads the file only after it changes, at
     try std.testing.expect(c.aliasForPath(io, .{ .path = "/m/a" }, &buf) == null);
 }
 
-test "model_settings: a GLP vector list survives lookup and deinit" {
+test "model_settings: a GLP vector survives lookup and deinit" {
     var s = try parse(std.testing.allocator,
-        \\{"/m/a": {"glp": [{"path": "/tmp/v.gguf", "alpha": 1.5}]}}
+        \\{"/m/a": {"glp": {"path": "/tmp/v.gguf", "alpha": 1.5}}}
     );
     defer s.deinit();
     var o = lookupPack(&s, std.testing.allocator, std.testing.io, "/m/a");

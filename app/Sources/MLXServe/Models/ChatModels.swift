@@ -508,6 +508,7 @@ struct ModelInfo {
     /// the server loaded the native multi-token-prediction head. Drives the
     /// "+MTP" speedup badge under the model name in the tray.
     var mtpLoaded: Bool = false
+    var qwen4Prefill: Qwen4Prefill?
     /// `meta.mtp_available`: the checkpoint ships an MTP head. nil on older servers.
     var mtpAvailable: Bool? = nil
     /// `meta.spec_exact`: drafted output is byte-identical to serial decoding. nil on older servers.
@@ -1053,6 +1054,7 @@ struct LocalModel: Identifiable, Hashable {
     var numExperts: Int? = nil
     /// Active MoE experts per token (`num_experts_per_tok`).
     var activeExperts: Int? = nil
+    var supportsQwen4Prefill = false
     /// The dir ships an MTP head (`DownloadManager.dirHasMtpHead`).
     var hasMtpHead: Bool = false
     /// The `.gguf` basename this model IS, when it's one quant of a GGUF repo.

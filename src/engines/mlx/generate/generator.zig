@@ -26,7 +26,6 @@ const dflash_policy = @import("../spec/dflash/policy.zig");
 const group_cost = @import("../spec/mtp_group_cost.zig");
 const group_planner = @import("../spec/mtp_group_planner.zig");
 const ane_mod = @import("../../../sdk/ane/offload.zig");
-const scheduler_mod = @import("../scheduler.zig");
 const recall_mod = @import("../spec/recall.zig");
 
 const Transformer = transformer_mod.Transformer;
@@ -262,6 +261,8 @@ pub const Generator = struct {
     dflash_mtp_rounds: u64 = 0,
     /// Rounds elapsed in the current MTP fallback stretch (lets MTP's depth planner settle before sampling).
     dflash_mtp_stretch_rounds: u32 = 0,
+    /// The standby MTP head lost its own gate under DFlash: no more fallback stretches this request.
+    dflash_mtp_retired: bool = false,
     /// Tree rounds that verified a context copy: consecutive ones that kept
     /// none of it, and rounds left without copies after four of those.
     dflash_copy_misses: u8 = 0,

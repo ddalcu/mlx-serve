@@ -948,62 +948,7 @@ test "llama cache default keeps shared prefixes warm" {
 }
 
 test {
-    _ = @import("../api/request_options.zig");
-    _ = @import("../api/admission.zig");
-    _ = @import("../api/anthropic.zig");
-    _ = @import("../api/anthropic_stream.zig");
-    _ = @import("../api/audio.zig");
-    _ = @import("../api/chat_completions.zig");
-    _ = @import("../api/cache_transfer.zig");
-    _ = @import("../api/cache_rdma.zig");
-    _ = @import("../api/chat_stream.zig");
-    _ = @import("../api/completions.zig");
-    _ = @import("../api/embeddings.zig");
-    _ = @import("../api/format.zig");
-    _ = @import("../api/logprobs.zig");
-    _ = @import("../api/media_gate.zig");
-    _ = @import("../api/models.zig");
-    _ = @import("../api/ollama_routes.zig");
-    _ = @import("../api/props.zig");
-    _ = @import("../api/recall.zig");
-    _ = @import("../api/request_model.zig");
-    _ = @import("../api/request_text.zig");
-    _ = @import("../api/responses/envelope.zig");
-    _ = @import("../api/responses/events.zig");
-    _ = @import("../api/responses/handler.zig");
-    _ = @import("../api/responses/store.zig");
-    _ = @import("../api/responses/ws.zig");
-    _ = @import("../api/sampling.zig");
-    _ = @import("../api/submit.zig");
-    _ = @import("../api/tokenize.zig");
-    _ = @import("../chat/reasoning/request.zig");
-    _ = @import("../chat/stops.zig");
-    _ = @import("../chat/tools/pipeline.zig");
-    _ = @import("auth.zig");
-    _ = @import("conn.zig");
-    _ = @import("errors.zig");
-    _ = @import("listen.zig");
-    _ = @import("request.zig");
-    _ = @import("respond.zig");
-    _ = @import("router.zig");
-    _ = @import("sse.zig");
-    _ = @import("../lan/http.zig");
-    _ = @import("../launch/http.zig");
-    _ = @import("../media/decode.zig");
-    _ = @import("../media/encode.zig");
-    _ = @import("../media/placeholders.zig");
-    _ = @import("../media/prepare.zig");
-    _ = @import("../media/request_media.zig");
-    _ = @import("../media_jobs/http.zig");
-    _ = @import("../registry/memory_ceiling.zig");
-    _ = @import("../../mlx/state.zig");
-    _ = @import("../../plugins/deepseek_v4/bill.zig");
-    _ = @import("../../plugins/deepseek_v41/bill.zig");
-    _ = @import("../../plugins/lfm2/media.zig");
-    _ = @import("../../plugins/nemotron_h/media.zig");
-    _ = @import("../../plugins/qwen3_5/minicpm_media.zig");
-    _ = @import("../../plugins/qwen4_exp/bill.zig");
-    _ = @import("../media/qwen_mrope.zig");
+    _ = @import("server_root").http_routes;
 }
 
 test "armShutdownDeadline: the first SIGTERM sets the deadline and a second never moves it" {

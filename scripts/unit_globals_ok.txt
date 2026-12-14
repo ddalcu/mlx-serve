@@ -97,6 +97,7 @@ engines.mlx.methods.moe.moeMLP2WithRouter.Once.logged.4
 plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.2
 plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.3
 plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.4
+plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.5
 sdk.blocks.moe.moe_cuda.env_enabled
 sdk.blocks.moe.moe_prefill_cuda.env_enabled
 sdk.blocks.qmm.lane_qmm.mdims_cache
@@ -128,6 +129,10 @@ plugins.deepseek_v41.ablation.tap_tie
 ~^plugins\.ming_tts\.fused\.(enabled_cache|k_\w+)$
 plugins.ming_tts.model.act_cls
 plugins.ming_tts.model.act_stream
+
+# Each launch can rebuild its config from MmKey. Only the local decoder attention tests read the fire count.
+sdk.blocks.moe.gather_qmm_nax.mm_configs
+sdk.blocks.rope.qk_norm_rope.qk_fused_fires
 
 # Constant zero-weight placeholder array (same class as `no_bias`) and deterministic engine build-id cache
 sdk.blocks.moe.gather_qmm_nax.no_wt

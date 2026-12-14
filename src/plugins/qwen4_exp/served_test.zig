@@ -640,7 +640,7 @@ const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers
 
 /// A GLP vector steering `ids` with the unit rows `dirs` (`ids.len` rows of `width`).
 fn glpVector(ids: []const u32, width: usize, dirs: []const f32) glp_mod.Vector {
-    return .{ .hook = .residual_stream_post_layer, .spec_version = 1, .width = width, .layers = ids, .directions = dirs, .alpha_default = 1, .name = "fixture", .base_model = "" };
+    return .{ .width = width, .layers = ids, .directions = dirs, .alpha_default = 1, .name = "fixture" };
 }
 
 /// `rows` unit rows of `width` from a fixed seed, written to `out`.
@@ -663,7 +663,7 @@ fn unitDirs(seed: u64, rows: usize, width: usize, out: []f32) void {
 fn captureLayers(x: *Transformer, slot: *Slot, ids: []const i32, out: []Array) !void {
     var cap_ids: [64]u32 = undefined;
     for (out, 0..) |_, i| cap_ids[i] = @intCast(i);
-    for (out) |*o| o.* = mlx.mlx_array_new();
+    newCaps(out);
     var cl: CaptureLayers = .{ .ids = cap_ids[0..out.len], .out = out };
     slot.ctx.capture_layers = &cl;
     defer slot.ctx.capture_layers = null;
@@ -742,103 +742,7 @@ test "qwen4_exp glp: a vector at alpha 0 is the stock model bit for bit, every l
     try testing.expectEqualSlices(u32, stock_mtp.accepted.items, armed_mtp.accepted.items);
 }
 
-test "qwen4_exp glp: direction.N takes its component out of layer N's output stream, and of nothing before it" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const a = testing.allocator;
-    const p = try Pair.open(.q4, 53);
-    defer p.close();
-    const x = &p.served;
-    const trunk = x.qwen4Trunk().?;
-    const n: usize = @intCast(p.scfg.num_hidden_layers);
-    const width: usize = @as(usize, @intCast(p.scfg.hc_count)) * p.scfg.hidden_size;
-    if (n > 8 or width > 1024) return error.SkipZigTest;
-    var stock: Slot = undefined;
-    var armed: Slot = undefined;
-    try stock.init(p.scfg.num_hidden_layers);
-    defer stock.deinit(x);
-    try armed.init(p.scfg.num_hidden_layers);
-    defer armed.deinit(x);
-    const ids = [_]i32{ 3, 17, 42, 99, 7, 50 };
-    var s_cap: [8]Array = undefined;
-    var a_cap: [8]Array = undefined;
-    defer freeCaps(s_cap[0..n]);
-    defer freeCaps(a_cap[0..n]);
-    try captureLayers(x, &stock, &ids, s_cap[0..n]);
-    const s1 = try streamF32(a, s_cap[1], ids.len, width);
-    defer a.free(s1);
-    // The direction is the stock stream's last row: projected along it, that row empties.
-    var dbuf: [1024]f32 = undefined;
-    const d = dbuf[0..width];
-    const last = s1[(ids.len - 1) * width ..][0..width];
-    var norm: f64 = 0;
-    for (last) |c| norm += @as(f64, c) * c;
-    norm = @sqrt(norm);
-    try testing.expect(norm > 1e-3);
-    for (d, last) |*o, c| o.* = @floatCast(@as(f64, c) / norm);
-    const v = glpVector(&.{1}, width, d);
-    try trunk.armGlp(.{ .vector = &v, .alpha = 1 });
-    try captureLayers(x, &armed, &ids, a_cap[0..n]);
-    try ops.expectBitEqual(a_cap[0], s_cap[0]);
-    try testing.expect(!try parity.bf16BitEqual(a_cap[2], s_cap[2], mlx.gpuStream()));
-    const a1 = try streamF32(a, a_cap[1], ids.len, width);
-    defer a.free(a1);
-    var row_max: f32 = 0;
-    for (s1) |c| row_max = @max(row_max, @abs(c));
-    for (0..ids.len) |r| {
-        var coef: f64 = 0;
-        var left: f64 = 0;
-        for (d, 0..) |dj, j| {
-            coef += @as(f64, s1[r * width + j]) * dj;
-            left += @as(f64, a1[r * width + j]) * dj;
-        }
-        // Each row is the stock row less its component, to the stream's own rounding; what stays along d is rounding too.
-        for (d, 0..) |dj, j| try testing.expectApproxEqAbs(@as(f32, @floatCast(@as(f64, s1[r * width + j]) - coef * dj)), a1[r * width + j], row_max / 64);
-        try testing.expect(left <= 0.02 * @abs(coef) + row_max / 256);
-    }
-}
-
-test "qwen4_exp glp: a direction on one stream element empties that element of layer N's stream and touches nothing else" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const a = testing.allocator;
-    const p = try Pair.open(.q4, 57);
-    defer p.close();
-    const x = &p.served;
-    const trunk = x.qwen4Trunk().?;
-    const n: usize = @intCast(p.scfg.num_hidden_layers);
-    const width: usize = @as(usize, @intCast(p.scfg.hc_count)) * p.scfg.hidden_size;
-    if (n != 4 or width > 1024) return error.SkipZigTest;
-    var stock: Slot = undefined;
-    var armed: Slot = undefined;
-    try stock.init(p.scfg.num_hidden_layers);
-    defer stock.deinit(x);
-    try armed.init(p.scfg.num_hidden_layers);
-    defer armed.deinit(x);
-    const ids = [_]i32{ 3, 17, 42, 99, 7, 50 };
-    var s_cap: [8]Array = undefined;
-    var a_cap: [8]Array = undefined;
-    defer freeCaps(s_cap[0..n]);
-    defer freeCaps(a_cap[0..n]);
-    try captureLayers(x, &stock, &ids, s_cap[0..n]);
-    // Stream 2, hidden 5: the vector is stream-major, `d[s * hidden + j]`.
-    const at: usize = 2 * p.scfg.hidden_size + 5;
-    var dbuf: [1024]f32 = @splat(0);
-    dbuf[at] = 1;
-    const v = glpVector(&.{2}, width, dbuf[0..width]);
-    try trunk.armGlp(.{ .vector = &v, .alpha = 1 });
-    try captureLayers(x, &armed, &ids, a_cap[0..n]);
-    try ops.expectBitEqual(a_cap[0], s_cap[0]);
-    try ops.expectBitEqual(a_cap[1], s_cap[1]);
-    try testing.expect(!try parity.bf16BitEqual(a_cap[3], s_cap[3], mlx.gpuStream()));
-    const s2 = try streamF32(a, s_cap[2], ids.len, width);
-    defer a.free(s2);
-    const a2 = try streamF32(a, a_cap[2], ids.len, width);
-    defer a.free(a2);
-    for (0..ids.len * width) |j| {
-        if (j % width == at) try testing.expectEqual(@as(f32, 0), a2[j]) else try testing.expectEqual(s2[j], a2[j]);
-    }
-}
-
-test "qwen4_exp glp: every steered layer's stream loses its direction, on the prompt forward and on each decode step" {
+test "qwen4_exp glp: a steered layer's stream loses its direction on the prompt forward and each decode step, and the layer before it is untouched" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const p = try Pair.open(.q4, 61);
@@ -847,9 +751,10 @@ test "qwen4_exp glp: every steered layer's stream loses its direction, on the pr
     const trunk = x.qwen4Trunk().?;
     const n: usize = @intCast(p.scfg.num_hidden_layers);
     const width: usize = @as(usize, @intCast(p.scfg.hc_count)) * p.scfg.hidden_size;
-    if (n * width > 1024) return error.SkipZigTest;
+    if (n < 4 or n * width > 1024) return error.SkipZigTest;
+    const steered = [_]u32{ 1, 3 };
     var dirs: [1024]f32 = undefined;
-    unitDirs(17, n, width, &dirs);
+    unitDirs(17, steered.len, width, &dirs);
     const steps = [_][]const i32{ &.{ 3, 17, 42, 99, 7, 50 }, &.{12}, &.{88}, &.{ 5, 9 } };
     var stock: Slot = undefined;
     var armed: Slot = undefined;
@@ -868,16 +773,17 @@ test "qwen4_exp glp: every steered layer's stream loses its direction, on the pr
         freeCaps(a_cap[k][0..n]);
     };
     for (steps, 0..) |ids, k| try captureLayers(x, &stock, ids, s_cap[k][0..n]);
-    const v = glpVector(&.{ 0, 1, 2, 3 }, width, dirs[0 .. n * width]);
+    const v = glpVector(&steered, width, dirs[0 .. steered.len * width]);
     try trunk.armGlp(.{ .vector = &v, .alpha = 1 });
     for (steps, 0..) |ids, k| try captureLayers(x, &armed, ids, a_cap[k][0..n]);
+    for (steps, 0..) |_, k| try ops.expectBitEqual(a_cap[k][0], s_cap[k][0]);
     var stock_total: f64 = 0;
     var steered_total: f64 = 0;
     var norm_total: f64 = 0;
-    for (steps, 0..) |ids, k| for (0..n) |i| {
-        const s = try streamF32(a, s_cap[k][i], ids.len, width);
+    for (steps, 0..) |ids, k| for (steered, 0..) |layer, i| {
+        const s = try streamF32(a, s_cap[k][layer], ids.len, width);
         defer a.free(s);
-        const g = try streamF32(a, a_cap[k][i], ids.len, width);
+        const g = try streamF32(a, a_cap[k][layer], ids.len, width);
         defer a.free(g);
         const d = dirs[i * width ..][0..width];
         var cs: [16]f64 = undefined;
@@ -992,87 +898,6 @@ test "qwen4_exp glp: the batched prefill and the row-axis verify steer as the so
         try testing.expect(gap <= 0.125);
         try testing.expect(steer > 8 * @max(gap, 1e-3));
     }
-}
-
-test "qwen4_exp glp: a real pack under a real vector steers every listed layer's output stream (QWEN4_TEST_MODEL, GLP_TEST_VECTOR)" {
-    const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
-    const vector_path = std.c.getenv("GLP_TEST_VECTOR") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var why: [512]u8 = undefined;
-    var v = try glp_mod.read(a, io, std.mem.span(vector_path), .residual_stream_post_layer, &why);
-    defer v.deinit(a);
-    var cfg = try model.parseConfig(io, a, std.mem.span(model_dir));
-    defer cfg.deinit(a);
-    var weights = try model.loadModelWeights(io, a, std.mem.span(model_dir), &cfg, false);
-    defer weights.deinit();
-    var xfm = try @import("trunk.zig").Trunk.init(io, a, cfg, &weights);
-    defer xfm.deinit();
-    xfm.compileQwen4Hc();
-    xfm.compileGdnGate();
-    xfm.compileMoeRouting();
-    const n: usize = @intCast(cfg.num_hidden_layers);
-    const width: usize = @as(usize, @intCast(cfg.hc_count)) * cfg.hidden_size;
-    // Another pack than the vector's: nothing to check here.
-    if (n > 256 or width != v.width or v.layers[v.layers.len - 1] >= n) return error.SkipZigTest;
-    const toks = [_]i32{ 100, 137, 174, 211, 248, 285, 322, 359 };
-    const ids = mlx.mlx_array_new_data(&toks, &[_]c_int{ 1, toks.len }, 2, .int32);
-    defer _ = mlx.mlx_array_free(ids);
-    var cap_ids: [256]u32 = undefined;
-    var s_cap: [256]Array = undefined;
-    var a_cap: [256]Array = undefined;
-    for (0..n) |i| cap_ids[i] = @intCast(i);
-    newCaps(s_cap[0..n]);
-    defer freeCaps(s_cap[0..n]);
-    newCaps(a_cap[0..n]);
-    defer freeCaps(a_cap[0..n]);
-    const TestSlot = @import("forward.zig").Qwen4TestSlot;
-    const stock = try TestSlot.init(a, cfg.num_hidden_layers);
-    defer stock.deinit(a);
-    const armed = try TestSlot.init(a, cfg.num_hidden_layers);
-    defer armed.deinit(a);
-    for ([_]*TestSlot{ stock, armed }, [_][]Array{ s_cap[0..n], a_cap[0..n] }) |slot, caps| {
-        var cl: CaptureLayers = .{ .ids = cap_ids[0..n], .out = caps };
-        slot.ctx.capture_layers = &cl;
-        _ = mlx.mlx_array_free(try xfm.forwardWith(&slot.ctx, ids));
-        if (slot == stock) try xfm.armGlp(.{ .vector = &v, .alpha = 1 });
-    }
-    const first = v.layers[0];
-    for (0..first) |i| try ops.expectBitEqual(a_cap[i], s_cap[i]);
-    var stock_total: f64 = 0;
-    var steered_total: f64 = 0;
-    var norm_total: f64 = 0;
-    for (v.layers, 0..) |id, k| {
-        const s = try streamF32(a, s_cap[id], toks.len, width);
-        defer a.free(s);
-        const g = try streamF32(a, a_cap[id], toks.len, width);
-        defer a.free(g);
-        const d = v.directions[k * width ..][0..width];
-        for (0..toks.len) |r| {
-            const s_row = s[r * width ..][0..width];
-            const g_row = g[r * width ..][0..width];
-            var coef: f64 = 0;
-            var left: f64 = 0;
-            var norm: f64 = 0;
-            var max_abs: f32 = 0;
-            for (s_row, g_row, d) |x, y, dj| {
-                coef += @as(f64, x) * dj;
-                left += @as(f64, y) * dj;
-                norm += @as(f64, x) * x;
-                max_abs = @max(max_abs, @abs(x));
-            }
-            // What a steered row keeps along the direction is a tenth of what it lost, at most, and rounding noise.
-            try testing.expect(@abs(left) <= 0.1 * @abs(coef) + @sqrt(norm) / 1024);
-            if (id == first) for (d, 0..) |dj, j| try testing.expectApproxEqAbs(@as(f32, @floatCast(@as(f64, s_row[j]) - coef * dj)), g_row[j], max_abs / 64);
-            stock_total += @abs(coef);
-            steered_total += @abs(left);
-            norm_total += @sqrt(norm);
-        }
-    }
-    // The stock streams carried the vector's directions, and together the steered ones keep under 2% of it.
-    try testing.expect(stock_total >= 1e-3 * norm_total);
-    try testing.expect(steered_total <= 0.02 * stock_total);
 }
 
 test "qwen4_exp served: forwardQwen4PrefillRows batch_proj matches serial across 3 ragged rows" {

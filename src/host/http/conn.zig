@@ -93,6 +93,9 @@ pub const Conn = struct {
     /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
     /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
     adapter_id: u64 = 0,
+    /// The id the current request named when the registry did not know it and the router fell back to the default,
+    /// borrowed from the router's frame; null when the request named a registered model or none.
+    fallback_from: ?[]const u8 = null,
     /// The current request's `X-Session-Key`, hashed by `sessionTag` (0 = none).
     session_key: u64 = 0,
     cache_deadline_ms: ?u64 = null,
@@ -116,6 +119,7 @@ pub const Conn = struct {
         c.sse_headers_sent = false;
         c.length_framed = false;
         c.session_key = 0;
+        c.fallback_from = null;
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
         c.heartbeat = .{ .last_write_ms = nowMsMonotonic(io) };

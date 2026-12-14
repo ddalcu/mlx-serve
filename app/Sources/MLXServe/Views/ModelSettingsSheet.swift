@@ -95,10 +95,6 @@ struct ModelSettingsSheet: View {
     @State private var socket: DrafterSocket = .automatic
     @State private var initialSocket: DrafterSocket = .automatic
     @State private var modelGB: Double = 0
-    @State private var glpPath = ""
-    /// Read-only file identity per vector path (GLP.md settings-surface
-    /// contract: the UI displays the file's own fields, it never edits them).
-    @State private var glpMeta: [String: Result<GlpFileMetadata, GlpFileError>] = [:]
     /// The pack's own drafter folder, read once (`DrafterGems.packDrafterFolder`).
     @State private var packDrafter: String?
 
@@ -144,14 +140,18 @@ struct ModelSettingsSheet: View {
 
     /// llama.cpp reads only the context size from model-settings.json.
     private var isGguf: Bool {
-        request.path.hasSuffix(".gguf") || appState.localModels.first { $0.path == request.path }?.quantFile != nil
+        request.path.hasSuffix(".gguf") || local?.quantFile != nil
     }
 
     private var engineChoices: [String] {
         ModelSettingsApply.engineChoices(engines: live?.engines ?? [], stored: override.engineChoice)
     }
 
-    private var modelType: String? { appState.localModels.first { $0.path == request.path }?.modelType }
+    private var local: LocalModel? { appState.localModels.first { $0.path == request.path } }
+    private var modelType: String? { local?.modelType }
+    private var hasQwen4Prefill: Bool {
+        !isGguf && local?.supportsQwen4Prefill == true && AnePrefillAdvice.liveIsM5Family
+    }
     private var hasInt8PrefillRoute: Bool { ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType) }
     private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
@@ -181,7 +181,7 @@ struct ModelSettingsSheet: View {
 
     private var formHeight: CGFloat {
         var n = isGguf ? 2 : 3
-        if hasInt8PrefillRoute { n += 1 }
+        if hasInt8PrefillRoute || hasQwen4Prefill { n += 1 }
         if hasLoopCdRoute { n += 1 }
         if !engineChoices.isEmpty { n += 1 }
         if !isGguf { n += 2 + (specLine == nil ? 0 : 1) }
@@ -189,7 +189,7 @@ struct ModelSettingsSheet: View {
         if live?.loaded == true { n += 1 }
         if !isGguf { n += 2 } // the config_overrides box and its explainer
         if !isGguf { n += 2 + override.templateKwargs.count + (addingCustom ? 1 : 0) }
-        if ModelSettingsApply.hasGlpRoute(modelType: modelType) { n += 3 + override.glpVectors.count }
+        if ModelSettingsApply.hasGlpRoute(modelType: modelType) { n += 3 }
         return min(650, CGFloat(44 * n + 50 + 10 * 72))
     }
 
@@ -224,6 +224,31 @@ struct ModelSettingsSheet: View {
         }
     }
 
+    @ViewBuilder
+    private var qwen4PrefillPicker: some View {
+        let memory = SystemMemoryInfo.current()
+        let cap = appState.serverOptions.maxResidentMemGB
+        let resident = live?.bytesResident ?? 0
+        let extra = live?.qwen4Prefill?.extraBytes ?? 0
+        let bytes = resident > extra ? resident - extra : UInt64(max(0, local?.sizeBytes ?? 0))
+        Picker("Prefill acceleration", selection: $override.qwen4Choice) {
+            Text("Server default (normally Exact)").tag(Qwen4Prefill?.none)
+            ForEach(Qwen4Prefill.allCases, id: \.self) { mode in
+                let fits = mode.fits(modelBytes: bytes, memory: memory, capGB: cap)
+                let size = String(format: "%.2f GiB", Double(mode.extraBytes) / 1_073_741_824)
+                let label = mode == .off ? mode.label : "\(mode.label)  +\(size)"
+                Text(fits ? label : label + " · " + L10n.text("Insufficient memory"))
+                    .tag(Optional(mode)).disabled(!fits)
+            }
+        }
+        .help("INT8 accelerates prompt chunks of 256+ tokens. Routed experts need 2,048+. The server checks available memory again at load.")
+        Text("Both INT8 modes are lossy and may change answers. Decode keeps the original weights.")
+            .font(.app(.caption)).foregroundStyle(.secondary)
+        if let mode = live?.qwen4Prefill {
+            Text(mode.status(requested: initialOverride.qwen4Choice)).font(.app(.caption))
+        }
+    }
+
     private func commitCustom() {
         let key = customKey.trimmingCharacters(in: .whitespaces)
         guard !key.isEmpty, let v = TemplateKwargs.parse(customValue) else { return }
@@ -241,173 +266,40 @@ struct ModelSettingsSheet: View {
 
     private var glpSection: some View {
         Section {
-            if override.glpVectors.isEmpty {
-                Text("No GLP vectors for this model.").font(.app(.callout)).foregroundStyle(.secondary)
+            HStack {
+                TextField(text: Binding(
+                    get: { override.glpPath ?? "" },
+                    set: {
+                        let t = $0.trimmingCharacters(in: .whitespaces)
+                        override.glpPath = t.isEmpty ? nil : t
+                        if t.isEmpty { override.glpAlpha = nil }
+                    }),
+                          prompt: Text("none")) { Text("Vector").font(.app(.body)) }
+                    .font(.app(.body))
+                Button("Choose…") { pickGlpVector() }
             }
-            ForEach(Array(override.glpVectors.enumerated()), id: \.element.path) { index, vector in
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .center, spacing: 8) {
-                        Toggle("", isOn: Binding(
-                            get: { override.glpVectors[index].enabled },
-                            set: { override.glpVectors[index].enabled = $0 }))
-                            .toggleStyle(.switch).controlSize(.mini).labelsHidden()
-                            .help("Off = keep the entry but load the model stock")
-                        Text(vector.name).font(.app(.callout)).lineLimit(1).truncationMode(.tail)
-                            .foregroundStyle(vector.enabled ? .primary : .secondary)
-                        if index == 0 && vector.enabled {
-                            Text("default").font(.app(.caption2)).foregroundStyle(.secondary)
-                        } else {
-                            Button("Make default") {
-                                override.glpVectors = GlpVectorList.makingDefault(path: vector.path, in: override.glpVectors)
-                            }
-                            .buttonStyle(.plain).font(.app(.caption))
-                        }
-                        Spacer(minLength: 4)
-                        Button {
-                            override.glpVectors = GlpVectorList.removing(path: vector.path, from: override.glpVectors)
-                        } label: {
-                            Image(systemName: "xmark").font(.app(.caption2, weight: .semibold)).foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain).help("Remove this vector")
-                    }
-                    HStack(alignment: .center, spacing: 8) {
-                        Text("Alpha").font(.app(.caption)).foregroundStyle(.secondary)
-                        Slider(value: Binding(
-                            get: { override.glpVectors[index].alpha ?? glpFileDefault(vector.path) },
-                            set: { override.glpVectors[index].alpha = $0 }), in: 0...8, step: 0.25)
-                            .frame(maxWidth: 200)
-                        Text(String(format: "%.2f", override.glpVectors[index].alpha ?? glpFileDefault(vector.path)))
-                            .font(.app(.callout, design: .monospaced)).foregroundStyle(.primary)
-                            .frame(width: 56, alignment: .trailing)
-                        Stepper("", onIncrement: {
-                            override.glpVectors[index].alpha = min(8, (override.glpVectors[index].alpha ?? glpFileDefault(vector.path)) + 0.25)
-                        }, onDecrement: {
-                            override.glpVectors[index].alpha = max(0, (override.glpVectors[index].alpha ?? glpFileDefault(vector.path)) - 0.25)
-                        })
-                            .labelsHidden().font(.app(.caption))
-                            .help("Steering dose in 0.25 steps; starts at the file's own default")
-                        Text(vector.alpha == nil ? "file" : "custom")
-                            .font(.app(.caption2)).foregroundStyle(.secondary)
-                            .frame(width: 44, alignment: .leading)
-                    }
+            HStack {
+                Slider(value: Binding(get: { override.glpAlpha ?? 1 }, set: { override.glpAlpha = $0 }), in: 0...8, step: 0.25) {
+                    Text("Alpha").font(.app(.body))
                 }
-                .padding(.vertical, 2)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(override.glpAlpha.map { String(format: "%.2f", $0) } ?? "file default")
+                    .font(.app(.callout).monospaced()).foregroundStyle(.secondary)
             }
-            HStack(spacing: 6) {
-                TextField("Path to a .gguf vector", text: $glpPath)
-                    .textFieldStyle(.roundedBorder).font(.app(.caption))
-                Button("Choose…") { pickGlpVector() }.buttonStyle(.plain).font(.app(.caption))
-                Button("Add") { addGlpVector() }
-                    .buttonStyle(.plain).font(.app(.caption))
-                    .disabled(glpPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
+            .disabled(override.glpPath == nil)
         } header: {
             Text("GLP steering").font(.app(.body))
-
-            Group {
-                if let first = override.glpVectors.first, case .success(let m)? = glpMeta[first.path] {
-                    GlpIdentityView(meta: m)
-                } else if let first = override.glpVectors.first, case .failure(let err)? = glpMeta[first.path] {
-                    Label("Vector file unreadable: \(err.message)", systemImage: "exclamationmark.triangle.fill")
-                        .font(.app(.caption)).foregroundStyle(.orange)
-                }
-            }
-            .onAppear { refreshGlpMeta() }
-            .onChange(of: override.glpVectors) { _, _ in refreshGlpMeta() }
         } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("The first vector is the default. Applied when this model loads; requests cannot override it.")
-                    .font(.app(.caption)).foregroundStyle(.secondary)
-                Link("More information about GLP direction steering on weightle.ss", destination: URL(string: "https://weightle.ss")!)
-                    .font(.app(.caption))
-            }
+            Text("A GLP control vector (.gguf) applied when this model loads; requests cannot change it.")
+                .font(.app(.caption)).foregroundStyle(.secondary)
         }
-    }
-
-    private struct GlpIdentityView: View {
-        let meta: GlpFileMetadata
-        @State private var identityExpanded = false
-
-        private func row(_ label: String, _ value: String) -> some View {
-            HStack(alignment: .firstTextBaseline) {
-                Text(label).font(.app(.caption)).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
-                Text(value).font(.app(.caption, design: .monospaced)).textSelection(.enabled)
-                Spacer(minLength: 0)
-            }
-        }
-
-        var body: some View {
-            DisclosureGroup(isExpanded: $identityExpanded) {
-                VStack(alignment: .leading, spacing: 3) {
-                    row("mode", meta.mode.isEmpty ? "—" : meta.mode)
-                    row("spec version", "v\(meta.specVersion) · rank \(meta.rank)\(meta.orthonormal ? " · orthonormal" : "")")
-                    row("hook point", meta.hookPoint.isEmpty ? "—" : meta.hookPoint)
-                    row("directions", "\(meta.layerIDs.count) layers (\(meta.layerIDs.first.map(String.init) ?? "?")–\(meta.layerIDs.last.map(String.init) ?? "?")) · \(meta.directionWidth)-d")
-                    if let base = meta.baseURL {
-                        row("base model", base + (meta.baseRevision.map { " @ \($0.prefix(12))…" } ?? ""))
-                    }
-                    switch meta.verifyState {
-                    case .verified:
-                        Label("content sha256 verified", systemImage: "checkmark.seal.fill")
-                            .font(.app(.caption)).foregroundStyle(.green)
-                    case .mismatch(let expected):
-                        Label("content sha256 MISMATCH (file declares \(expected.prefix(16))…)", systemImage: "xmark.seal.fill")
-                            .font(.app(.caption)).foregroundStyle(.red)
-                    case .notDeclared:
-                        Text("content sha256: not declared").font(.app(.caption)).foregroundStyle(.secondary)
-                    case .failed(let why):
-                        Label("hash verify failed: \(why)", systemImage: "exclamationmark.triangle.fill")
-                            .font(.app(.caption)).foregroundStyle(.orange)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 2)
-            } label: {
-                Text("File identity (read-only)").font(.app(.caption))
-            }
-        }
-    }
-
-    /// The file's own alpha_default when the setting is nil; 1.0 when unknown.
-    private func glpFileDefault(_ path: String) -> Double {
-        if case .success(let m)? = glpMeta[path], let a = m.alphaDefault { return a }
-        return 1.0
-    }
-
-    /// Load (once per path) the read-only identity of every listed vector.
-    private func refreshGlpMeta() {
-        for vector in override.glpVectors where glpMeta[vector.path] == nil {
-            let path = vector.path
-            DispatchQueue.global(qos: .userInitiated).async {
-                let result = GlpFileMetadata.load(path: path)
-                DispatchQueue.main.async { glpMeta[path] = result }
-            }
-        }
-    }
-
-    private func addGlpVector() {
-        let path = glpPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !path.isEmpty else { return }
-        // alpha stays nil = the file's own alpha_default; the row control
-        // (or the server-side per-request lane) is where a custom dose is set
-        override.glpVectors = GlpVectorList.adding(path: path, alpha: nil, to: override.glpVectors)
-        glpPath = ""
     }
 
     private func pickGlpVector() {
         let panel = OpenPanel.make()
         panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [UTType(filenameExtension: "gguf") ?? .data]
-        panel.message = "Choose a GLP vector (.gguf)"
-        panel.prompt = "Add"
         AppActivation.beginPanel(panel) { response in
-            guard response == .OK, let url = panel.url else { return }
-            glpPath = url.path
-            addGlpVector()   // picking a file IS the intent to add it; a staged
-                             // path that vanishes on close read as "removed"
+            if response == .OK, let url = panel.url { override.glpPath = url.path }
         }
     }
 
@@ -471,6 +363,7 @@ struct ModelSettingsSheet: View {
                 }
                 .help("Sampled requests draft only the first MTP token from the sampler and take the head's argmax after it. Pays with Typical acceptance.")
                 }
+                if hasQwen4Prefill { qwen4PrefillPicker }
                 if hasInt8PrefillRoute {
                 Picker("Int8 prefill (lossy)", selection: Binding(
                     get: { override.int8Prefill.map { $0 ? 1 : 0 } ?? -1 },

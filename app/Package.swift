@@ -24,10 +24,6 @@ let package = Package(
         // Ogg/Opus voice notes, which AVFoundation can't read. Used only by
         // `VoicePreprocessor`; statically linked, so no dylib bundling/signing.
         .package(url: "https://github.com/element-hq/swift-ogg.git", from: "0.0.4"),
-        // Native TeX parser/layout + bundled KaTeX fonts for assistant chat.
-        // Keeping this in Swift avoids a WebView/JavaScript renderer and the
-        // security, selection, and streaming seams that would come with one.
-        .package(url: "https://github.com/PhraseHQ/SwaTex", "0.5.0" ..< "0.6.0"),
     ],
     targets: [
         .executableTarget(
@@ -36,7 +32,6 @@ let package = Package(
                 .product(name: "MCP", package: "swift-sdk"),
                 .product(name: "OrderedCollections", package: "swift-collections"),
                 .product(name: "SwiftOGG", package: "swift-ogg"),
-                .product(name: "SwaTexRender", package: "SwaTex"),
             ],
             path: "Sources/MLXServe",
             exclude: ["Resources"]

@@ -53,28 +53,30 @@ for (int pw = int(sg); pw < 3 * TL; pw += NSG) {
     }
   }
 }
-if (sg < 3) {
-  uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
-  if (part == 0 && (sg == 2 || hv % GRP == 0)) {
+// The last four simdgroups can copy the conv window and compute all gates alongside Q/K/V.
+if (sg >= NSG - 3) {
+  const uint component = NSG - 1 - sg;
+  uint cb = component == 0 ? hk * DK : (component == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
+  if (part == 0 && (component == 2 || hv % GRP == 0)) {
     for (int i = 0; i < 4; ++i) {
       uint ch = cb + lane * 4 + i;
-      for (int j = 0; j < 3; ++j) {
-        int w = TL + j;
-        conv_out[cs_b + j * C + ch] = w < 3 ? conv_state[cs_b + w * C + ch] : qkv[qkv_b + (w - 3) * C + ch];
+      for (int w = tape ? 0 : TL; w < 3 + TL; ++w) {
+        const T x = w < 3 ? conv_state[cs_b + w * C + ch] : qkv[qkv_b + (w - 3) * C + ch];
+        if (tape) tape[b * (3 + TL) * C + w * C + ch] = x;
+        if (w >= TL) conv_out[cs_b + (w - TL) * C + ch] = x;
       }
     }
   }
 }
-if (sg == (NSG > 3 ? 3 : 0) && lane == 31) {
+if (sg == NSG - 4 && lane < TL) {
   float ea = metal::precise::exp(float(A_log[hv]));
-  for (int t = 0; t < TL; ++t) {
-    const T bv = b_in[ab_b + t * HV + hv];
-    T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); T bsig = bv < T(0) ? by : T(1) - by;
-    gb[t][1] = float(bsig);
-    const GT apd = GT(float(a_in[ab_b + t * HV + hv]) + float(dt_bias[hv]));
-    float sp = msv_log1p(metal::precise::exp(float(apd)));
-    gb[t][0] = float(GT(metal::precise::exp(-(ea * sp))));
-  }
+  const int t = lane;
+  const T bv = b_in[ab_b + t * HV + hv];
+  T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); T bsig = bv < T(0) ? by : T(1) - by;
+  gb[t][1] = float(bsig);
+  const GT apd = GT(float(a_in[ab_b + t * HV + hv]) + float(dt_bias[hv]));
+  float sp = msv_log1p(metal::precise::exp(float(apd)));
+  gb[t][0] = float(GT(metal::precise::exp(-(ea * sp))));
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (int t = 0; t < TL; ++t) {

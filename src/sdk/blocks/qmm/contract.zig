@@ -376,6 +376,7 @@ const Router = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     arena: std.heap.ArenaAllocator,
+    solo: bool = false,
     shape: Shape = undefined,
     x: []f64 = &.{},
     w: []f64 = &.{},
@@ -390,18 +391,23 @@ const Router = struct {
         self.arena.deinit();
     }
 
-    pub fn geometry(_: *const Router, shape: Shape) ?metal.Geometry {
+    pub fn geometry(self: *const Router, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.rows > rowqmv.MAX_ROWS or shape.k % 32 != 0 or shape.n == 0) return null;
-        var g = metal.Geometry{ .grid = .{ 256, cInt(shape.n), 1 }, .tg = .{ 256, 1, 1 } };
+        if (self.solo and (shape.rows != 1 or shape.k != 2048 or shape.n != 256)) return null;
+        const sg: usize = if (self.solo) 1 else 8;
+        var g = metal.Geometry{ .grid = .{ cInt(sg * 32), cInt(shape.n), 1 }, .tg = .{ cInt(sg * 32), 1, 1 } };
         g.out(&.{ cInt(shape.rows), cInt(shape.n) }, .bfloat16);
         g.int("D", shape.k);
         g.int("E", shape.n);
-        g.int("SG", 8);
+        g.int("SG", sg);
         g.int("MAX_ROWS", rowqmv.MAX_ROWS);
         return g;
     }
 
-    pub fn prepare(self: *Router, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+    pub fn prepare(self: *Router, requested: Shape, fill: spec.Fill, seed: u64) !bool {
+        // The nonfinite gate requests five rows. The solo path has one, so plant by expert instead.
+        var shape = requested;
+        if (self.solo) shape.rows = 1;
         if (self.geometry(shape) == null) return false;
         self.shape = shape;
         _ = self.arena.reset(.retain_capacity);
@@ -412,7 +418,7 @@ const Router = struct {
         self.w = try host.uniform(a, rng, shape.n * shape.k, -0.05, 0.05, .bfloat16);
         switch (fill) {
             .random => {},
-            .nonfinite => host.plant(self.x, shape.rows, shape.k),
+            .nonfinite => if (self.solo) host.plant(self.w, shape.n, shape.k) else host.plant(self.x, shape.rows, shape.k),
             .stress => {
                 const codes = try a.alloc(u32, shape.n * shape.k);
                 stressCodes(rng, codes, shape.n, shape.k, 0, 15, false);
@@ -458,7 +464,17 @@ const Router = struct {
     }
 
     fn wrapper(self: *Router) ![]const u8 {
-        const got = (try rowqmv.router(self.args[0], self.args[1], self.rig.stream())) orelse return error.Declined;
+        const s = self.rig.stream();
+        const got = if (self.solo) blk: {
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_reshape(&x, self.args[0], &.{ 1, cInt(self.shape.rows), cInt(self.shape.k) }, 3, s));
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            try mlx.check(mlx.mlx_transpose(&wt, self.args[1], s));
+            try mlx.check(mlx.mlx_array_eval(wt));
+            break :blk (try rowqmv.soloRouter(x, wt, s)) orelse return error.Declined;
+        } else (try rowqmv.router(self.args[0], self.args[1], s)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(got);
         return self.rig.bytesOf(&.{got});
     }
@@ -2251,6 +2267,9 @@ pub fn register(set: *kc.Set) !void {
         try set.add(Int8, .init(a, r[1], r[2]), sp, null);
     }
     try set.add(Router, .init(a), affineSpec("msv_rowqmv_router bf16", .bf16, comptime &.{ shp(1, 128, 2688), shp(16, 128, 2688) }, .{ .{ .size = 8, .step = 1, .min = 1 }, .{}, .{} }, null), null);
+    var solo_router = Router.init(a);
+    solo_router.solo = true;
+    try set.add(Router, solo_router, affineSpec("msv_rowqmv_router solo bf16", .bf16, comptime &.{shp(1, 256, 2048)}, .{ .{}, .{}, .{} }, null), null);
     try set.add(Iq, .init(a, false), iqSpec("msv_int8_quant f16", 128), null);
     try set.add(Iq, .init(a, true), iqSpec("msv_int8_rotate_quant f16", 1024), null);
     inline for (.{ 4, 6, 8 }, &lane_int8_launches) |bits, *l| {
@@ -2273,7 +2292,7 @@ test "kernel contract qmm: each declared launch is the shipped wrapper's, byte f
     defer set.deinit();
     try register(&set);
     var at: usize = 0;
-    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 1 }, .{ Iq, 2 }, .{ LaneInt8, 3 }, .{ LaneQuant, 2 } }) |fam| {
+    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 2 }, .{ Iq, 2 }, .{ LaneInt8, 3 }, .{ LaneQuant, 2 } }) |fam| {
         for (set.kernels.items[at..][0..fam[1]]) |k| {
             const t: *fam[0] = @ptrCast(@alignCast(k.ctx));
             // simd_qmm's prep rides the frag chain; the tensor-unit kernels need NAX.

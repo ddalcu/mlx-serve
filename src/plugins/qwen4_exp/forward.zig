@@ -16,8 +16,11 @@ const layerCap = @import("../../engines/mlx/diag/profile.zig").layerCap;
 const env = @import("../../env.zig");
 const profileFwdOn = @import("prof.zig").profileFwdOn;
 const PREFILL_EVAL_CADENCE_DEFAULT = @import("../../engines/mlx/eval_cadence.zig").PREFILL_EVAL_CADENCE_DEFAULT;
+/// The trunk width the single-stream verify kernels and ladder were tuned and measured at (Qwen4-35B-A3B);
+/// other widths keep the stock path until measured.
+pub const SOLO_HIDDEN = 2048;
 const evalCadencePoint = @import("../../engines/mlx/eval_cadence.zig").evalCadencePoint;
-const ladderStepMulti = @import("../../engines/mlx/eval_cadence.zig").ladderStepMulti;
+const submitLadder = @import("../../engines/mlx/eval_cadence.zig").submitLadder;
 const prefillEvalCadenceApplies = @import("../../engines/mlx/eval_cadence.zig").prefillEvalCadenceApplies;
 const prefillEvalCadenceFor = @import("../../engines/mlx/eval_cadence.zig").prefillEvalCadenceFor;
 const MoeLayerWeights = @import("../../engines/mlx/layer_weights.zig").MoeLayerWeights;
@@ -129,7 +132,7 @@ pub fn forwardQwen4VerifyRows(
         var h = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_tile(&h, emb, &.{ 1, 1, hc }, 3, self.s));
         errdefer _ = mlx.mlx_array_free(h);
-        if (streamF32(self)) {
+        if (self.qwen4_stream_f32 or env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32)) {
             var h32 = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_astype(&h32, h, .float32, self.s));
             _ = mlx.mlx_array_free(h);
@@ -373,7 +376,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         defer _ = mlx.mlx_array_free(emb);
         try mlx.check(mlx.mlx_tile(&h, emb, &.{ 1, 1, hc }, 3, self.s));
     }
-    if (streamF32(self)) {
+    if (self.qwen4_stream_f32 or env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32)) {
         var h32 = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_astype(&h32, h, .float32, self.s));
         _ = mlx.mlx_array_free(h);
@@ -554,6 +557,12 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
 
 const CadenceAction = enum { skip, submit, wait };
 
+// Overlap graph construction with GPU work on short, single-stream verification passes.
+fn verifyLadder(seq: c_int, verify: bool, captures: bool, dual_nax: bool) u32 {
+    if (!dual_nax or !verify or seq < 2 or seq > 8) return 0;
+    return if (captures) 0 else 8;
+}
+
 fn prefillCheckpoint(seq: c_int, done: usize, layers: usize, cadence: u32, dual_nax: bool) CadenceAction {
     if (!prefillEvalCadenceApplies(seq) or (done != layers and done % cadence != 0)) return .skip;
     return if (dual_nax and cadence > 1 and done != layers) .submit else .wait;
@@ -623,7 +632,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const seq_len: c_int = x_shape[1];
     const is_prefill = seq_len > 1;
 
-    if (streamF32(self)) {
+    if (self.qwen4_stream_f32 or env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32)) {
         var h32 = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_astype(&h32, h, .float32, self.s));
         _ = mlx.mlx_array_free(h);
@@ -653,11 +662,20 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     var pending: ?HcPending = null;
     defer if (pending) |*pd| pd.deinit();
 
-    const dual_nax = if (is_prefill and ctx.batch_slots == null and self.dist_peer == null and mlx.streamIsGpu(self.s)) blk: {
+    const dual_nax = if (ctx.batch_slots == null and self.dist_peer == null and mlx.streamIsGpu(self.s)) blk: {
         const gpu = @import("../../mlx/device.zig").device();
         break :blk gpu.nax and gpu.dies == 2;
     } else false;
-    const ladder = if (ctx.batch_slots != null) self.decode_async_ladder_qwen4 else self.decode_async_ladder;
+    const solo = dual_nax and batch == 1 and cfg.hidden_size == SOLO_HIDDEN and
+        (!@import("builtin").is_test or verify_projection.single_verify_test_features[@backingInt(verify_projection.SingleVerifyFeature.solo)]);
+    const ladder = if (is_prefill)
+        verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo)
+    else if (ctx.batch_slots != null)
+        self.decode_async_ladder_qwen4
+    else
+        self.decode_async_ladder;
+    self.solo_decode = solo and (!is_prefill or ladder != 0);
+    defer self.solo_decode = false;
     var ladder_blocked = false;
     for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
         const li: u32 = @intCast(layer_idx);
@@ -719,7 +737,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         try glp.steer(self, layer_idx, &h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
         prof.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
-        if (ladder != 0 and seq_len == 1 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
+        if (ladder != 0 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
             // A host-filled PLE leaf reads as zeros until `flushDeferredPle`, so fill it before the first early
             // eval; while its ids are still a lazy sample, skip the ladder for this forward rather than sync.
             if (ctx.ple_pending) |pp| if (!pp.gpu) {
@@ -727,7 +745,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else ladder_blocked = true;
             };
             // `mlp_out` rides along: the HC write that folds it into `h` is deferred to the next read.
-            if (!ladder_blocked) ladderStepMulti(&.{ h, mlp_out }, ladder, layer_idx, seq_len);
+            if (!ladder_blocked) submitLadder(&.{ h, mlp_out }, ladder);
         }
 
         if (!self.config.dflash_bound) if (ctx.capture_layers) |cl| {
@@ -802,16 +820,6 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
 /// =all: per-block GPU ms with a sync per block, never on by default;
 /// QWEN4_OPCOUNT=1: FFI op attribution per block, no syncs.
 var qwen4_stream_f32_env: ?bool = null;
-
-/// The diag lever alone (`QWEN4_STREAM_F32`).
-pub fn streamF32Lever() bool {
-    return env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32);
-}
-
-/// The residual streams in f32 (the fixture oracle's tighter bar): the pack's own choice or the diag lever.
-pub fn streamF32(self: *const Trunk) bool {
-    return self.qwen4_stream_f32 or streamF32Lever();
-}
 
 // ── tests ──
 
@@ -2440,6 +2448,17 @@ fn expectLogitBitsEqual(want: []const f32, got: []const f32) !void {
     }
     std.debug.print("logits differ in {d}/{d} entries, max |diff| {d}\n", .{ n, want.len, max });
     return error.TestExpectedEqual;
+}
+
+test "qwen4 verify ladder overlaps short MTP rounds only on dual NAX" {
+    try testing.expectEqual(0, verifyLadder(4, true, true, true));
+    try testing.expectEqual(0, verifyLadder(4, false, true, true));
+    try testing.expect(verifyLadder(4, true, false, true) > 0);
+    try testing.expectEqual(0, verifyLadder(4, true, true, false));
+    try testing.expect(verifyLadder(2, true, false, true) > 0);
+    try testing.expect(verifyLadder(8, true, false, true) > 0);
+    try testing.expectEqual(0, verifyLadder(1, true, false, true));
+    try testing.expectEqual(0, verifyLadder(9, true, false, true));
 }
 
 test "qwen4 decode ladder: serial decode keeps the default off; an explicit stride fills host ids first, skips lazy ones" {

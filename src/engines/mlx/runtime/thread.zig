@@ -3,7 +3,7 @@
 const std = @import("std");
 const gguf_meta = @import("../../../sdk/quant/gguf/engine_pick.zig");
 
-const Scheduler = @import("../scheduler.zig").Scheduler;
+const Scheduler = @import("../../../host/gpu_thread/scheduler.zig").Scheduler;
 const LoadParams = @import("../scheduler/params.zig").LoadParams;
 
 pub const ThreadCtx = struct {

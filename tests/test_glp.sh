@@ -3,8 +3,9 @@
 # [1] a file the reader cannot apply as written stops the launch by name, and so do `--glp` without `--model` and
 # `--glp-alpha` without `--glp`; [2] a vector of another width is refused at the load, and so is a model an engine
 # beside MLX serves; [3] /props and the log name what got armed; [4] `--glp-alpha 0` answers as the stock model,
-# tokens and logprobs alike; [5] the vector moves the logits. SKIPs without the pack. Without GLP_TEST_VECTOR the
-# script writes its own vector for layers 1..8.
+# tokens and logprobs alike; [5] the vector moves the logits; [6] the model's saved vector arms at load and one that
+# does not fit is refused. SKIPs without the pack. Without GLP_TEST_VECTOR the script writes its own vector for
+# layers 1..8.
 #
 #   GLP_TEST_MODEL=<dir> GLP_TEST_VECTOR=<file.gguf> BINARY=./zig-out/bin/mlx-serve ./tests/test_glp.sh [port]
 source "$(dirname "$0")/_lib_models.sh"
@@ -194,7 +195,7 @@ armed = load("steered.props")
 same = zero == stock
 print(f"[{'ok' if same else 'fail'}] --glp-alpha 0: tokens and logprobs equal the stock model's")
 fails += 0 if same else 1
-if load("stock.props") is None and armed and armed["alpha"] == 1 and armed["layers"] > 0 and armed["hook"] == "residual_stream_post_layer":
+if load("stock.props") is None and armed and armed["alpha"] == 1 and armed["layers"] > 0:
     print(f"[ok] /props names the armed vector: {armed['name']} steering {armed['layers']} layers")
 else:
     print("[fail] /props: stock " + json.dumps(load("stock.props")) + ", steered " + json.dumps(armed))
@@ -216,20 +217,20 @@ else
     echo "[fail] no engagement line in:"; grep -i glp "$WORK/steered.log" | tail -5; fails=$((fails + 1))
 fi
 
-# [6] The model's saved list arms it at load, with no --glp flag and no request field. An empty list is the stock model.
+# [6] The model's saved vector arms it at load, with no --glp flag and no request field. An empty value is the stock model.
 mkdir -p "$WORK/.mlx-serve"
 python3 -I - "$MODEL" "$VECTOR" "$WORK/.mlx-serve/model-settings.json" <<'PYEOF'
 import json, sys
 model, vector, path = sys.argv[1:]
-json.dump({model: {"glp": [{"path": vector, "alpha": 1}]}}, open(path, "w"))
+json.dump({model: {"glp": {"path": vector, "alpha": 1}}}, open(path, "w"))
 PYEOF
-start "$WORK/settings.log" || { echo "[fail] settings-list server did not start"; tail -5 "$WORK/settings.log"; exit 1; }
+start "$WORK/settings.log" || { echo "[fail] saved-vector server did not start"; tail -5 "$WORK/settings.log"; exit 1; }
 python3 -I "$WORK/probe.py" "$PORT" props >"$WORK/settings.props" || fails=$((fails + 1))
 python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/settings.json" || fails=$((fails + 1))
 srv_stop "$SERVER_PID"; SERVER_PID=""
 
-printf '%s\n' "{\"$MODEL\":{\"glp\":[]}}" >"$WORK/.mlx-serve/model-settings.json"
-start "$WORK/settings-empty.log" || { echo "[fail] empty-list server did not start"; tail -5 "$WORK/settings-empty.log"; exit 1; }
+printf '%s\n' "{\"$MODEL\":{}}" >"$WORK/.mlx-serve/model-settings.json"
+start "$WORK/settings-empty.log" || { echo "[fail] no-vector server did not start"; tail -5 "$WORK/settings-empty.log"; exit 1; }
 python3 -I "$WORK/probe.py" "$PORT" props >"$WORK/settings-empty.props" || fails=$((fails + 1))
 python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/settings-empty.json" || fails=$((fails + 1))
 srv_stop "$SERVER_PID"; SERVER_PID=""
@@ -241,21 +242,21 @@ settings = json.load(open(w + "/settings.props"))
 empty = json.load(open(w + "/settings-empty.props"))
 assert settings and settings["alpha"] == 1.0, settings
 assert empty is None, empty
-assert json.load(open(w + "/settings.json")) == json.load(open(w + "/steered.json")), "saved list differs from --glp"
-assert json.load(open(w + "/settings-empty.json")) == json.load(open(w + "/stock.json")), "empty list differs from stock"
-print("[ok] model-settings.json GLP list arms at load; an empty list is the stock model")
+assert json.load(open(w + "/settings.json")) == json.load(open(w + "/steered.json")), "saved vector differs from --glp"
+assert json.load(open(w + "/settings-empty.json")) == json.load(open(w + "/stock.json")), "no vector differs from stock"
+print("[ok] model-settings.json GLP vector arms at load; without one the model is stock")
 PYEOF
 [ $? -eq 0 ] || fails=$((fails + 1))
 
-# A default that cannot apply is refused at the load, never served bare.
-printf '%s\n' "{\"$MODEL\":{\"glp\":[{\"path\":\"$WORK/wide.gguf\"}]}}" >"$WORK/.mlx-serve/model-settings.json"
+# A saved vector that cannot apply is refused at the load, never served bare.
+printf '%s\n' "{\"$MODEL\":{\"glp\":{\"path\":\"$WORK/wide.gguf\"}}}" >"$WORK/.mlx-serve/model-settings.json"
 if start "$WORK/settings-refused.log"; then
-    echo "[fail] an incompatible saved default loaded"
+    echo "[fail] an incompatible saved vector loaded"
     fails=$((fails + 1))
-elif grep -q "its default vector .* cannot apply" "$WORK/settings-refused.log"; then
-    echo "[ok] incompatible saved default refused by name"
+elif grep -q "GlpWidth" "$WORK/settings-refused.log"; then
+    echo "[ok] incompatible saved vector refused by name"
 else
-    echo "[fail] saved-default refusal has no named reason"
+    echo "[fail] saved-vector refusal has no named reason"
     fails=$((fails + 1))
 fi
 
