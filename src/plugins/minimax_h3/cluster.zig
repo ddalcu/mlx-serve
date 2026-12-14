@@ -242,11 +242,10 @@ pub const Job = struct {
     }
 };
 
-pub fn begin(pack_dir: []const u8, io: std.Io, model: *h3.Model, turbo: bool, user_loras: usize, resident: bool, rows: u32, bcast: bool, s: S) !?Job {
+pub fn begin(pack_dir: []const u8, io: std.Io, model: *h3.Model, turbo: bool, user_loras: usize, rows: u32, bcast: bool, s: S) !?Job {
     const h = hooks();
     if (!(if (h.serves) |f| f(pack_dir) else false)) return null;
     const name = std.fs.path.basename(pack_dir);
-    if (!resident) return alone("this Mac could not keep {s} loaded between jobs", .{name});
     if (user_loras > 0) return alone("the request's LoRAs live on this Mac only", .{});
     const p = h.plan_rows.?(pack_dir, @intCast(model.cfg.hidden_size), @intCast(model.blocks.len)) catch |err| switch (err) {
         error.DistWorkerNotJoined => return alone("the worker Mac has not joined", .{}),
