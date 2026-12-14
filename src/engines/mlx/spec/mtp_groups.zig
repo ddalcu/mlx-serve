@@ -200,7 +200,9 @@ const PlannerPrices = struct {
         }
         if (plain) return null;
 
-        return self.samplePool(slots, widths, trusted, false);
+        // Allow cold-head (`history == 1`) requests on a calibrated wave to price against trusted
+        // recurring (`history >= 2`) cells; cold stored cells (`brow`) stay excluded inside `samplePool`.
+        return self.samplePool(slots, widths, trusted, true);
     }
 
     fn samplePool(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8, trusted: bool, allow_cold_key: bool) ?Planner.Price {
@@ -1090,8 +1092,22 @@ fn observeGroupRound(live: []*Slot, states: []const Generator.MtpRoundState, exp
         published[i] = slot.state == .decoding and !slot.cancelled.load(.acquire);
         gaps[i] = slot.mtp_publish_gap_ms;
     }
+    var pool_warming = false;
+    if (xfm.qwen4Trunk()) |t| {
+        if (t.ssm_group.pool_cap_held and states.len > 0) {
+            const vlen: c_int = @intCast(states[0].verify_len);
+            if (vlen >= 3 and vlen > t.ssm_group.pool_warmed_verify_len) {
+                t.ssm_group.pool_warmed_verify_len = vlen;
+                t.ssm_group.pool_warmup_rounds = 2;
+            }
+        }
+        if (t.ssm_group.pool_warmup_rounds > 0) {
+            t.ssm_group.pool_warmup_rounds -= 1;
+            pool_warming = true;
+        }
+    }
     if (!groupCostSampleComplete(expected, emitted[0..live.len], published[0..live.len])) return;
-    if (price_transition) return;
+    if (price_transition or pool_warming) return;
     if (xfm.qwen4Trunk()) |t| if (t.cost_kernel_compiled) return;
     var key = group_cost_mod.GroupShape{
         .n = @intCast(live.len),
@@ -1506,6 +1522,15 @@ test "trusted samplePool ignores unconfirmed one-sample outlier cells when trust
     const pooled = prices.price(&.{ 2, 2 }).?;
     try testing.expectEqual(@as(u32, 10), pooled.samples);
     try testing.expectApproxEqAbs(@as(f32, 58), pooled.mean_upper_ms.?, 0.01);
+
+    // Cold-head requests (`history == 1`) on a fresh wave reuse the trusted recurring pool
+    // instead of falling back to plain decode for 48 ticks waiting on Recovery.
+    var cold_wave = geometry;
+    @memset(cold_wave.rows[0..2], group_cost_mod.GroupShape.row(2, 2, 2, 4, 4, 1, 1));
+    var cold_prices = PlannerPrices{ .slots = &slots, .geometry = cold_wave };
+    const cold_pooled = cold_prices.price(&.{ 2, 2 }).?;
+    try testing.expectEqual(@as(u32, 10), cold_pooled.samples);
+    try testing.expectApproxEqAbs(@as(f32, 58), cold_pooled.mean_upper_ms.?, 0.01);
 }
 
 test "runBatchedMtpHeadTick consumes a latched MLX error and spares the next decode" {

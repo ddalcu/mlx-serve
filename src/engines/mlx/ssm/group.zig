@@ -139,6 +139,10 @@ pub const PersistentSsmGroup = struct {
     /// `>= 0` reads `spec_state_seq[idx[b], b]` inline on the next GDN kernel.
     deferred_rollback_idx: mlx.mlx_array = .{ .ctx = null },
     /// True while this group holds a process-wide MLX buffer-pool raise in `ssmGroup().pool_caps`.
+    /// Highest verify sequence length whose double-buffered Metal pool has already warmed since
+    /// this group became live, plus remaining cold-pool verify rounds to exclude from planner pricing.
+    pool_warmed_verify_len: c_int = 0,
+    pool_warmup_rounds: u8 = 0,
     pool_cap_held: bool = false,
 
     pub fn hasPendingVerify(self: *const PersistentSsmGroup) bool {
@@ -207,6 +211,8 @@ pub const PersistentSsmGroup = struct {
         self.verify_len = 0;
         self.pending_rollback = @splat(-1);
         self.deferred_rollback_idx = .{ .ctx = null };
+        self.pool_warmed_verify_len = 0;
+        self.pool_warmup_rounds = 0;
     }
 
     fn releasePoolCap(self: *PersistentSsmGroup) void {
