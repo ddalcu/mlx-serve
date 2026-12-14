@@ -146,6 +146,9 @@ fn printUsage(io: std.Io) void {
         \\  dist-probe          Measure the RDMA link: --rank R [--size N]
         \\                      --coordinator <ip:port> --device <rdma_enX>
         \\                      [--ring] [--soak N | --soak-secs S] [--chain]
+        \\  dist-cut <model_dir> --in-place --rank R --size N [--stages]
+        \\                      Rewrite a copy of the pack in place for one
+        \\                      --dist tensor rank. --stages cuts DSpark too.
         \\  launch <agent>      Configure + launch a coding agent CLI against the
         \\                      local server (claude, pi, omp, opencode, codex,
         \\                      hermes, aider, zcode); starts the MLX-Serve app if the
@@ -757,6 +760,16 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, cmd, "dist-probe")) {
             if (mlx_engine.api().cluster_probe(io, args[2..]) != null) std.process.exit(1);
             return;
+        } else if (std.mem.eql(u8, cmd, "dist-cut")) {
+            @import("sdk/weights/dist_cut.zig").run(io, allocator, args[2..]) catch |err| {
+                if (err == error.Usage)
+                    log.err("usage: mlx-serve dist-cut <model_dir> --in-place --rank R --size N [--stages] (N >= 2, 0 <= R < N)\n" ++
+                        "dist-cut rewrites the pack's files. Run it on a copy.\n", .{})
+                else
+                    log.err("dist-cut failed: {s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            return;
         } else if (std.mem.eql(u8, cmd, "plugin")) {
             // `plugin check` hands a media plugin the host table, whose model claimant asks the built-ins.
             @import("host/plugins/loader.zig").process.get().builtins = &@import("plugins/registry.zig").entries;
@@ -770,7 +783,7 @@ pub fn main(init: std.process.Init) !void {
             try launch_mod.cmdLaunch(allocator, io, args[2..]);
             return;
         } else {
-            log.err("unknown command '{s}' (expected run, pull, list, launch, serve, plugin, worker, or dist-probe)\n", .{cmd});
+            log.err("unknown command '{s}' (expected run, pull, list, launch, serve, plugin, worker, dist-probe, or dist-cut)\n", .{cmd});
             std.process.exit(1);
         }
     }
@@ -1289,7 +1302,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--llama-ubatch") and i + 1 < args.len) {
             i += 1;
             server_mod.llama_settings.ubatch = parseLlamaInt(args[i], "--llama-ubatch", 0, 8192);
-
         } else if (std.mem.eql(u8, args[i], "--ssm-checkpoint-stride") and i + 1 < args.len) {
             // Phase 1 (perf-plan): per-position SSM/conv state snapshots during
             // chunked prefill enable multi-turn warm reuse on hybrid SSM

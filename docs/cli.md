@@ -23,6 +23,27 @@ Outside plugins (dylibs built with the plugin kit, [plugins.md](plugins.md)) loa
 
 Short names, `org/repo` HuggingFace ids, and `name:tag` all work. Models land in a shared `~/.mlx-serve/models` store the MLX-Serve app uses too.
 
+## Preparing a pack for each tensor rank
+
+`mlx-serve dist-cut <model_dir> --rank R --size N [--stages]` **rewrites safetensors in place**.
+Keep an original pack. Start with a separate copy of the same model on each Mac, with the same folder name.
+For a pair, run the first command on the host and the second on the worker.
+
+```bash
+mlx-serve dist-cut ~/models/Flash --rank 0 --size 2
+mlx-serve dist-cut ~/models/Flash --rank 1 --size 2
+```
+
+Use the same size and stage setting on every Mac. Ranks start at 0. Each copy loads only for its
+`--dist tensor` rank. Use this with the built-in tensor split. ModelOpt banks and plugins that split
+their own weights require whole packs.
+
+By default, DeepSeek-V4.1's DSpark stages stay whole on disk and can split at load. Add `--stages`
+only if every rank drafts. That copy requires split stages. Engram tables and vocabulary heads stay whole.
+
+Allow space for one replacement shard. If interrupted, rerun the same command to skip completed files.
+Finish on every Mac before joining the group, since the cluster checks that file sizes match.
+
 ## Driving the server directly
 
 What you want for scripts, launchd, or a headless Mac:
