@@ -45,6 +45,9 @@ fn fastPath(geglu: ops.Array) encoder.FastPath {
     return .{
         .geglu = geglu,
         .product = &cuda.product,
+        .min_norm_rows = cuda.min_norm_rows,
+        .residual = &cuda.residual,
+        .normRope = &cuda.normRope,
     };
 }
 
@@ -81,6 +84,15 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
 test {
     _ = config;
+}
+
+test "embedding_gemma2: fused norms start at 8192 padded rows" {
+    const fast = fastPath(.{});
+    try std.testing.expect(fast.forNorms(16 * 230) == null);
+    try std.testing.expect(fast.forNorms(8191) == null);
+    try std.testing.expect(fast.forNorms(8192) != null);
+    try std.testing.expect(fast.forNorms(8193) != null);
+    try std.testing.expect(fast.forNorms(64 * 230) != null);
 }
 
 test "embedding_gemma2: a mixed pack cannot use the dense bf16 CUDA path" {

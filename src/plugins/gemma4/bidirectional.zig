@@ -61,6 +61,13 @@ pub const Layer = struct {
 pub const FastPath = struct {
     geglu: Array,
     product: *const fn (g: *Graph, gate: Array, up: Array, table: Array) anyerror!?Array,
+    min_norm_rows: usize,
+    residual: *const fn (g: *Graph, h: Array, x: Array, norm: Array, eps: Array, scale: Array, has_scale: bool) anyerror!?Array,
+    normRope: *const fn (g: *Graph, x: Array, norm: Array, eps: Array, base: f32) anyerror!?Array,
+
+    pub fn forNorms(f: *const FastPath, rows: usize) ?*const FastPath {
+        return if (rows >= f.min_norm_rows) f else null;
+    }
 };
 
 pub const Weights = struct {
@@ -78,19 +85,29 @@ pub const Weights = struct {
     fast: ?FastPath = null,
 };
 
+fn normRope(c: *Ctx, x: Array, norm: Array, geo: *const da.Geo, fast: ?*const FastPath) !Array {
+    const g = c.g;
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+    if (fast != null and !geo.nope and geo.rope_dims == geo.head_dim and geo.rope_scale == 1 and geo.mscale == 1 and geo.freqs.ctx == null and geo.ntk == null) {
+        if (try fast.?.normRope(g, x, norm, c.shared.eps_arr, geo.rope_base)) |z| return g.transpose(z, &perm);
+    }
+    return da.ropeAt(g, try g.transpose(try g.rmsNorm(x, norm, c.shared.eps), &perm), geo, 0);
+}
+
 /// `q`, `k`, `v` of `x` normed and roped at 0..T-1, one bidirectional read under `mask`, the output projection.
-fn attend(a: *const Attn, g: *Graph, x: Array, mask: Array, eps: f32) !Array {
+fn attend(a: *const Attn, c: *Ctx, x: Array, mask: Array, fast: ?*const FastPath) !Array {
+    const g = c.g;
     const geo = &a.geo;
     const sh = ops.shape(x);
     const perm = [_]c_int{ 0, 2, 1, 3 };
     const kv_shape = [_]c_int{ sh[0], sh[1], geo.kv_heads, geo.head_dim };
     const q = try g.reshape(try a.q.forward(g, x), &.{ sh[0], sh[1], geo.heads, geo.head_dim });
-    const q_rope = try da.ropeAt(g, try g.transpose(try g.rmsNorm(q, a.q_norm, eps), &perm), geo, 0);
+    const q_rope = try normRope(c, q, a.q_norm, geo, fast);
     const k_raw = try a.k.forward(g, x);
     const k = try g.reshape(k_raw, &kv_shape);
-    const k_rope = try da.ropeAt(g, try g.transpose(try g.rmsNorm(k, a.k_norm, eps), &perm), geo, 0);
+    const k_rope = try normRope(c, k, a.k_norm, geo, fast);
     var v = try g.reshape(if (a.v.w.ctx == a.k.w.ctx) k_raw else try a.v.forward(g, x), &kv_shape);
-    if (a.v_norm.ctx != null) v = try g.rmsNorm(v, a.v_norm, eps);
+    if (a.v_norm.ctx != null) v = try g.rmsNorm(v, a.v_norm, c.shared.eps);
     const out = try da.sdpaRaw(g, q_rope, k_rope, try g.transpose(v, &perm), geo.scale, if (mask.ctx != null) "array" else "", mask, false);
     return a.o.forward(g, try g.mergeHeads(out));
 }
@@ -110,6 +127,16 @@ fn projectInputs(w: *const Weights, g: *Graph, h: Array, eps: f32) !Array {
     const scaled = try g.mul(proj, try g.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(sh[2]))), ops.dtype(proj)));
     const n: c_int = @intCast(w.layers.len);
     return g.rmsNorm(try g.reshape(scaled, &.{ sh[0], sh[1], n, w.ple_dim }), w.ple_proj_norm, eps);
+}
+
+fn residual(c: *Ctx, h: Array, x: Array, norm: Array, layer: *const Layer, last: bool, fast: ?*const FastPath) !Array {
+    const scale = layer.layer_scalar;
+    const has_scale = last and scale.ctx != null;
+    if (fast) |f| {
+        if (try f.residual(c.g, h, x, norm, c.shared.eps_arr, scale, has_scale)) |y| return y;
+    }
+    const sum = try c.g.add(h, try c.g.rmsNorm(x, norm, c.shared.eps));
+    return if (has_scale) c.g.mul(sum, scale) else sum;
 }
 
 fn feedForward(w: *const Weights, c: *Ctx, m: *const Mlp.Weights, x: Array) !Array {
@@ -140,6 +167,7 @@ pub fn forward(w: *const Weights, shared: *const bases.Shared, g: *Graph, ids: A
     if (run.mode != .prefill) return error.EncoderPrefillOnly;
     var c = run.ctx(g, shared);
     const eps = shared.eps;
+    const norms = if (w.fast) |*f| f.forNorms(mlx.mlx_array_size(ids)) else null;
     var h = try run.splice(g, try Embed.forward(&w.embed, &c, ids), ids);
     const ple_input: Array = if (w.ple_dim > 0) try pleInput(w, g, h, eps) else .{};
 
@@ -162,12 +190,11 @@ pub fn forward(w: *const Weights, shared: *const bases.Shared, g: *Graph, ids: A
         defer lg.deinit();
         c.g = &lg;
         c.layer = @intCast(i);
-        const attn = try attend(&L.attn, &lg, try lg.rmsNorm(h, L.input_norm, eps), if (L.attn.global) key_mask else sliding, eps);
-        var x = try lg.add(h, try lg.rmsNorm(attn, L.post_attn_norm, eps));
+        const attn = try attend(&L.attn, &c, try lg.rmsNorm(h, L.input_norm, eps), if (L.attn.global) key_mask else sliding, norms);
+        var x = try residual(&c, h, attn, L.post_attn_norm, L, false, norms);
         const down = try feedForward(w, &c, &L.mlp, try lg.rmsNorm(x, L.pre_ff_norm, eps));
-        x = try lg.add(x, try lg.rmsNorm(down, L.post_ff_norm, eps));
-        if (L.ple) |*p| x = try lg.add(x, try lg.rmsNorm(try pleProject(w, &c, p, x, ple_input), p.norm, eps));
-        if (L.layer_scalar.ctx != null) x = try lg.mul(x, L.layer_scalar);
+        x = try residual(&c, x, down, L.post_ff_norm, L, L.ple == null, norms);
+        if (L.ple) |*p| x = try residual(&c, x, try pleProject(w, &c, p, x, ple_input), p.norm, L, true, norms);
         c.g = g;
         const old = h;
         h = try g.keep(x);
