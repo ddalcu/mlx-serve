@@ -5,6 +5,7 @@ pub const block = @import("block.zig");
 pub const kv = @import("kv.zig");
 pub const run = @import("run.zig");
 pub const tp = @import("tp.zig");
+pub const span = @import("span.zig");
 pub const Decoder = @import("decoder.zig").Decoder;
 pub const Hybrid = @import("hybrid.zig").Hybrid;
 pub const Encoder = @import("encoder.zig").Encoder;

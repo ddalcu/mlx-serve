@@ -43,8 +43,13 @@ pub const table = abi.ModelTable{
     .cache = &.{},
     .spec = &.{ .trunk_weight = b.trunk_weight.trunkWeightHook(Loaded(Dense)) },
     .dist = &dist_hooks,
-    .weights = &.{},
+    .weights = &.{ .keep_key = &keepKey },
 };
+
+/// A pipeline span loads its own layers, and rank 0 the ends too.
+fn keepKey(p: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+    return config.of(p).span.keeps(key.slice());
+}
 
 /// Single-source-of-truth TP placement for dense llama-family decoders.
 pub fn tpPlacement(c: *const config.Config, world_size: u32) bases.tp.TpPlacement {
@@ -67,12 +72,15 @@ fn distPlanStub(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callc
     return 0;
 }
 
-fn distServeStub(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
-    return abi.Verdict.refuse(.unsupported, "DistArchUnsupported");
+fn distServe(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    const m: *Loaded(Dense) = @ptrCast(@alignCast(mp));
+    return run_mod.tableServe(Dense, &m.base, f, out);
 }
 
-fn distSupportsPipeline(_: *const abi.Parsed, _: u32) callconv(.c) bool {
-    return false;
+/// Every Mac takes at least one layer; a GGUF pack's loader reads no span.
+fn distSupportsPipeline(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
+    const c = config.of(p);
+    return c.quant.mode != .gguf and c.num_hidden_layers >= hosts;
 }
 
 fn distSupportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
@@ -83,7 +91,7 @@ fn distSupportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
 
 const dist_hooks: abi.DistHooks = .{
     .plan = &distPlanStub,
-    .serve = &distServeStub,
+    .serve = &distServe,
     .supports_tensor = &distSupportsTensor,
     .supports_pipeline = &distSupportsPipeline,
 };
@@ -131,7 +139,9 @@ pub const prefixes = [_][]const u8{ "model", "language_model.model", "model.lang
 /// the model already) into `D`'s norm weights.
 pub fn loadDense(comptime D: type, ctx: *const abi.LoadCtx, comptime normOf: anytype) !*Loaded(D) {
     const c = config.of(ctx.parsed);
-    var r = try loader.Reader.open(ctx, c.block_json, &prefixes, "embed_tokens.weight");
+    var probe_buf: [64]u8 = undefined;
+    const probe = if (c.span.holdsEnds()) "embed_tokens.weight" else try std.fmt.bufPrint(&probe_buf, "layers.{d}.input_layernorm.weight", .{c.span.first});
+    var r = try loader.Reader.open(ctx, c.block_json, &prefixes, probe);
     defer r.close();
     const s = r.s;
 
@@ -140,7 +150,7 @@ pub fn loadDense(comptime D: type, ctx: *const abi.LoadCtx, comptime normOf: any
     errdefer gpa.destroy(m);
     m.* = .{ .base = .{ .weights = undefined, .shared = bases.Shared.init(c.rms_norm_eps, c.rms_norm_eps), .a = gpa, .s = s, .tp = r.tp } };
     errdefer m.release();
-    m.layers = try gpa.alloc(D.Layer, c.num_hidden_layers);
+    m.layers = try gpa.alloc(D.Layer, c.span.count);
     const o = &m.owned;
 
     const placement = if (r.tp.active()) tpPlacement(c, r.tp.world_size) else bases.tp.TpPlacement{};
@@ -154,8 +164,9 @@ pub fn loadDense(comptime D: type, ctx: *const abi.LoadCtx, comptime normOf: any
     const q_rows = c.num_attention_heads * c.head_dim;
     const kv_rows = c.num_key_value_heads * c.head_dim;
     var nb: [256]u8 = undefined;
-    for (m.layers, 0..) |*L, i| {
-        const dec = placement.layer(@intCast(i));
+    for (m.layers, 0..) |*L, j| {
+        const i = c.span.layer(j);
+        const dec = placement.layer(i);
         const attn_row: bases.tp.Cut = if (dec.attn_sharded) .rows else .none;
         const attn_col: bases.tp.Cut = if (dec.attn_sharded) .cols else .none;
         const mlp_row: bases.tp.Cut = if (dec.mlp_sharded) .rows else .none;
@@ -211,6 +222,12 @@ pub fn loadDense(comptime D: type, ctx: *const abi.LoadCtx, comptime normOf: any
         };
     }
 
+    // A pipeline worker's span holds no ends: its forwards start from the residual and end before the final norm
+    // (`run.Stage`), so those weights are never read.
+    if (!c.span.holdsEnds()) {
+        m.base.weights = .{ .embed = undefined, .layers = m.layers, .final_norm = undefined, .head = undefined };
+        return m;
+    }
     const embed = try r.tableAt(try r.name(&nb, "embed_tokens", .{}), hidden);
     try o.linear(embed);
     const final_norm = try r.need(try r.name(&nb, "norm.weight", .{}));
@@ -294,7 +311,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
 // ── tests ──
 
-test "llama dist hooks: TP-only (accepts tensor, refuses pipeline with DistArchUnsupported, rejects GGUF)" {
+test "llama dist hooks: tensor and pipeline both serve, a pipeline only as many Macs as layers, neither GGUF" {
     const testing = std.testing;
     const d = table.dist.?;
     const cfg_json =
@@ -308,22 +325,125 @@ test "llama dist hooks: TP-only (accepts tensor, refuses pipeline with DistArchU
     try testing.expect(table.parse(&dir, .of(cfg_json), .of(""), null, false, &parsed).isOk());
     defer table.free_parsed(&parsed);
 
-    try testing.expect(!d.supportsPipeline(&parsed, 2));
-    try testing.expect(!d.supportsPipeline(&parsed, 4));
+    try testing.expect(d.supportsPipeline(&parsed, 2));
+    try testing.expect(!d.supportsPipeline(&parsed, 3));
     try testing.expect(d.supportsTensor(&parsed, 2));
     try testing.expect(d.supportsTensor(&parsed, 4));
     var spans: [4]abi.LayerSpan = undefined;
     try testing.expectEqual(@as(u32, 0), d.plan(&parsed, 2, &spans, 4));
-    var f_in: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .{} };
-    var f_out: abi.ForwardOut = .{};
-    const v = d.serve(@ptrCast(&parsed), &f_in, &f_out);
-    try testing.expect(v.code == .unsupported);
-    try testing.expectEqualStrings("DistArchUnsupported", v.why.slice());
 
-    // GGUF mode is refused for tensor parallelism.
+    // A span parses to its own layers; one past the checkpoint is refused.
+    var half: abi.Parsed = .{};
+    try testing.expect(table.parse(&dir, .of(cfg_json), .of(""), &.{ .first = 1, .count = 1 }, false, &half).isOk());
+    defer table.free_parsed(&half);
+    try testing.expectEqual(@as(u32, 1), half.shell.num_hidden_layers);
+    try testing.expect(!table.weights.keep_key.?(&half, .of("model.embed_tokens.weight")));
+    try testing.expect(table.weights.keep_key.?(&half, .of("model.layers.1.mlp.up_proj.weight")));
+    var past: abi.Parsed = .{};
+    try testing.expect(!table.parse(&dir, .of(cfg_json), .of(""), &.{ .first = 1, .count = 2 }, false, &past).isOk());
+
     const cfg_mut: *config.Config = @ptrCast(@alignCast(parsed.private.?));
     cfg_mut.quant.mode = .gguf;
     try testing.expect(!d.supportsTensor(&parsed, 2));
+    try testing.expect(!d.supportsPipeline(&parsed, 2));
+}
+
+test "llama pipeline: two and three Macs' spans, driven stage by stage, give one Mac's logits (prefill, then decode)" {
+    const testing = std.testing;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const test_cache = @import("../../sdk/testing/cache_ops.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const layers = 3;
+    const cfg_json =
+        \\{"model_type":"llama","hidden_size":128,"intermediate_size":256,"num_hidden_layers":3,"num_attention_heads":8,
+        \\ "num_key_value_heads":4,"head_dim":16,"vocab_size":64,"rms_norm_eps":1e-5,"rope_theta":10000.0,
+        \\ "max_position_embeddings":4096,"hidden_act":"silu","eos_token_id":2,"tie_word_embeddings":false}
+    ;
+    var mem: sdk.fixture.MemDir = .{ .files = &.{} };
+    const dir = mem.packDir();
+    const Rank = struct {
+        parsed: abi.Parsed = .{},
+        res: @import("../../sdk/weights/resident.zig").Resident = undefined,
+        m: ?*anyopaque = null,
+        cache: test_cache.TestCache = undefined,
+
+        fn load(r: *@This(), d: *const abi.PackDir, json: []const u8, span: ?*const abi.LayerSpan, st: mlx.mlx_stream) !void {
+            if (!table.parse(d, .of(json), .of(""), span, false, &r.parsed).isOk()) return error.ParseFailed;
+            r.res = try testWeights(testing.allocator, layers);
+            const src = r.res.source();
+            var why: Verdict = .{};
+            r.m = table.load(&.{ .model_dir = .of("/tmp/llama-pp"), .dir = d, .parsed = &r.parsed, .stream = .{ .ctx = st.ctx }, .stream_kind = .cpu, .weights = &src }, &why) orelse return error.LoadFailed;
+            r.cache = try test_cache.TestCache.init(testing.allocator, r.parsed.shell.num_hidden_layers);
+        }
+        fn deinit(r: *@This()) void {
+            if (r.m) |m| {
+                table.unload(m);
+                r.cache.deinit();
+            }
+            r.res.deinit();
+            table.free_parsed(&r.parsed);
+        }
+        fn step(r: *@This(), serve: bool, tokens: []const u32, rows_in: Array, hidden_in: bool, logits: abi.Logits, pos: u32) !abi.ForwardOut {
+            const h = [_]abi.Handle{r.cache.handle()};
+            const p = [_]u32{pos};
+            const sl = [_]u32{1};
+            var f: abi.Forward = .{
+                .mode = if (@max(tokens.len, if (rows_in.ctx != null) @as(usize, @intCast(mlx.getShape(rows_in)[1])) else 0) == 1) .decode else .prefill,
+                .logits = logits,
+                .want_hidden = logits == .none,
+                .rows = @intCast(if (rows_in.ctx != null) mlx.getShape(rows_in)[1] else @as(c_int, @intCast(tokens.len))),
+                .tokens = .of(tokens),
+                .slots = .of(&sl),
+                .positions = .of(&p),
+                .caches = .of(&h),
+                .cache_ops = &test_cache.ops,
+            };
+            if (hidden_in) f.hidden_in = .{ .ctx = rows_in.ctx } else f.embeds = .{ .ctx = rows_in.ctx };
+            var out: abi.ForwardOut = .{};
+            const v = if (serve) table.dist.?.serve(r.m.?, &f, &out) else table.forward(r.m.?, &f, &out);
+            if (!v.isOk()) return error.ForwardFailed;
+            return out;
+        }
+    };
+
+    var whole: Rank = .{};
+    defer whole.deinit();
+    try whole.load(&dir, cfg_json, null, s);
+    const prompt = [_]u32{ 1, 4, 9, 16, 25 };
+    const next = [_]u32{36};
+    var want: [2]Array = undefined;
+    for ([_][]const u32{ &prompt, &next }, 0..) |toks, k| {
+        const o = try whole.step(false, toks, .{}, false, .last_row, if (k == 0) 0 else prompt.len);
+        want[k] = .{ .ctx = o.logits.ctx };
+    }
+    defer for (want) |w| {
+        _ = mlx.mlx_array_free(w);
+    };
+
+    for ([_][]const abi.LayerSpan{
+        &.{ .{ .first = 0, .count = 2 }, .{ .first = 2, .count = 1 } },
+        &.{ .{ .first = 0, .count = 1 }, .{ .first = 1, .count = 1 }, .{ .first = 2, .count = 1 } },
+    }) |spans| {
+        var ranks: [3]Rank = @splat(.{});
+        defer for (ranks[0..spans.len]) |*r| r.deinit();
+        for (spans, 0..) |*sp, r| try ranks[r].load(&dir, cfg_json, sp, s);
+        for ([_][]const u32{ &prompt, &next }, 0..) |toks, k| {
+            const pos: u32 = if (k == 0) 0 else prompt.len;
+            // Rank 0's layers over the ids, each worker's over the last residual, then rank 0's head.
+            var h: Array = .{ .ctx = (try ranks[0].step(true, toks, .{}, false, .none, pos)).hidden.ctx };
+            for (1..spans.len) |r| {
+                const o = try ranks[r].step(true, &.{}, h, false, .none, pos);
+                _ = mlx.mlx_array_free(h);
+                h = .{ .ctx = o.hidden.ctx };
+            }
+            const o = try ranks[0].step(true, &.{}, h, true, .last_row, pos);
+            _ = mlx.mlx_array_free(h);
+            const got: Array = .{ .ctx = o.logits.ctx };
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expect(try @import("../../sdk/testing/parity.zig").maxAbsDiffF32(got, want[k], s) < 1e-4);
+        }
+    }
 }
 
 test "llama loader TP refusal: fp8_block128 and fp8_rows projections return DistQuantUnsupported under active TP" {
@@ -387,14 +507,66 @@ test "llama loader TP refusal: fp8_block128 and fp8_rows projections return Dist
     try testing.expectError(error.DistQuantUnsupported, r.projCut("model.frows", 128, 128, .rows));
 }
 
+/// A llama pack of `layers` layers (width 128, 8 heads over 4 KV heads, biased q/k/v, an untied head): seeded f32
+/// tensors, for one rank's load.
+fn testWeights(al: std.mem.Allocator, layers: usize) !@import("../../sdk/weights/resident.zig").Resident {
+    const Resident = @import("../../sdk/weights/resident.zig").Resident;
+    const Weights = @import("../../sdk/weights/resident.zig").Weights;
+
+    var w = Weights.init(al);
+    errdefer w.deinit();
+    var seed: u64 = 9001;
+    const add = struct {
+        fn f(m: *Weights, a: std.mem.Allocator, sd: *u64, name: []const u8, shape: []const c_int, scale: f32) !void {
+            var total: usize = 1;
+            for (shape) |d| total *= @intCast(d);
+            const buf = try a.alloc(f32, total);
+            defer a.free(buf);
+            var rng = std.Random.DefaultPrng.init(sd.*);
+            sd.* += 1;
+            for (buf) |*x| x.* = (rng.random().float(f32) * 2.0 - 1.0) * scale;
+            const arr = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+            try mlx.check(mlx.mlx_array_eval(arr));
+            try m.map.put(try a.dupe(u8, name), arr);
+        }
+    }.f;
+    const addOnes = struct {
+        fn f(m: *Weights, a: std.mem.Allocator, name: []const u8, len: c_int) !void {
+            const buf = try a.alloc(f32, @intCast(len));
+            defer a.free(buf);
+            @memset(buf, 1.0);
+            const arr = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{len}, 1, .float32);
+            try mlx.check(mlx.mlx_array_eval(arr));
+            try m.map.put(try a.dupe(u8, name), arr);
+        }
+    }.f;
+        try add(&w, al, &seed, "model.embed_tokens.weight", &.{ 64, 128 }, 0.4);
+    try add(&w, al, &seed, "lm_head.weight", &.{ 64, 128 }, 0.15);
+    try addOnes(&w, al, "model.norm.weight", 128);
+    for (0..layers) |li| {
+        var nb: [128]u8 = undefined;
+        try addOnes(&w, al, try std.fmt.bufPrint(&nb, "model.layers.{d}.input_layernorm.weight", .{li}), 128);
+        try addOnes(&w, al, try std.fmt.bufPrint(&nb, "model.layers.{d}.post_attention_layernorm.weight", .{li}), 128);
+        try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.q_proj.weight", .{li}), &.{ 128, 128 }, 0.08);
+        try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.q_proj.bias", .{li}), &.{128}, 0.05);
+        try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.k_proj.weight", .{li}), &.{ 64, 128 }, 0.08);
+        try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.k_proj.bias", .{li}), &.{64}, 0.05);
+        try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.v_proj.weight", .{li}), &.{ 64, 128 }, 0.08);
+        try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.v_proj.bias", .{li}), &.{64}, 0.05);
+        try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.o_proj.weight", .{li}), &.{ 128, 128 }, 0.08);
+        try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.gate_proj.weight", .{li}), &.{ 256, 128 }, 0.08);
+        try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.up_proj.weight", .{li}), &.{ 256, 128 }, 0.08);
+        try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.down_proj.weight", .{li}), &.{ 128, 256 }, 0.08);
+    }
+    return Resident.adopt(w);
+}
+
 test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode, batched_rows, verify, worker untied head release)" {
     const testing = std.testing;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const tp_test = @import("../../sdk/bases/tp_test.zig");
     const test_cache = @import("../../sdk/testing/cache_ops.zig");
     const parity = @import("../../sdk/testing/parity.zig");
-    const Resident = @import("../../sdk/weights/resident.zig").Resident;
-    const Weights = @import("../../sdk/weights/resident.zig").Weights;
 
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -410,61 +582,8 @@ test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode,
     try testing.expect(table.parse(&dir, .of(cfg_json), .of(""), null, false, &parsed).isOk());
     defer table.free_parsed(&parsed);
 
-    // Helper building a fresh Resident map with deterministic f32 tensors for one rank's load.
-    const BuildWeights = struct {
-        fn make(al: std.mem.Allocator, st: mlx.mlx_stream) !Resident {
-            var w = Weights.init(al);
-            errdefer w.deinit();
-            var seed: u64 = 9001;
-            const add = struct {
-                fn f(m: *Weights, a: std.mem.Allocator, sd: *u64, name: []const u8, shape: []const c_int, scale: f32) !void {
-                    var total: usize = 1;
-                    for (shape) |d| total *= @intCast(d);
-                    const buf = try a.alloc(f32, total);
-                    defer a.free(buf);
-                    var rng = std.Random.DefaultPrng.init(sd.*);
-                    sd.* += 1;
-                    for (buf) |*x| x.* = (rng.random().float(f32) * 2.0 - 1.0) * scale;
-                    const arr = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
-                    try mlx.check(mlx.mlx_array_eval(arr));
-                    try m.map.put(try a.dupe(u8, name), arr);
-                }
-            }.f;
-            const addOnes = struct {
-                fn f(m: *Weights, a: std.mem.Allocator, name: []const u8, len: c_int) !void {
-                    const buf = try a.alloc(f32, @intCast(len));
-                    defer a.free(buf);
-                    @memset(buf, 1.0);
-                    const arr = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{len}, 1, .float32);
-                    try mlx.check(mlx.mlx_array_eval(arr));
-                    try m.map.put(try a.dupe(u8, name), arr);
-                }
-            }.f;
-            _ = st;
-            try add(&w, al, &seed, "model.embed_tokens.weight", &.{ 64, 128 }, 0.4);
-            try add(&w, al, &seed, "lm_head.weight", &.{ 64, 128 }, 0.15);
-            try addOnes(&w, al, "model.norm.weight", 128);
-            for (0..2) |li| {
-                var nb: [128]u8 = undefined;
-                try addOnes(&w, al, try std.fmt.bufPrint(&nb, "model.layers.{d}.input_layernorm.weight", .{li}), 128);
-                try addOnes(&w, al, try std.fmt.bufPrint(&nb, "model.layers.{d}.post_attention_layernorm.weight", .{li}), 128);
-                try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.q_proj.weight", .{li}), &.{ 128, 128 }, 0.08);
-                try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.q_proj.bias", .{li}), &.{128}, 0.05);
-                try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.k_proj.weight", .{li}), &.{ 64, 128 }, 0.08);
-                try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.k_proj.bias", .{li}), &.{64}, 0.05);
-                try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.v_proj.weight", .{li}), &.{ 64, 128 }, 0.08);
-                try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.v_proj.bias", .{li}), &.{64}, 0.05);
-                try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.o_proj.weight", .{li}), &.{ 128, 128 }, 0.08);
-                try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.gate_proj.weight", .{li}), &.{ 256, 128 }, 0.08);
-                try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.up_proj.weight", .{li}), &.{ 256, 128 }, 0.08);
-                try add(&w, al, &seed, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.down_proj.weight", .{li}), &.{ 128, 256 }, 0.08);
-            }
-            return Resident.adopt(w);
-        }
-    };
-
     // Load TP1 reference model through `table.load`.
-    var ref_res = try BuildWeights.make(testing.allocator, s);
+    var ref_res = try testWeights(testing.allocator, 2);
     defer ref_res.deinit();
     const ref_src = ref_res.source();
     var why: Verdict = .{};
@@ -488,7 +607,7 @@ test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode,
         defer for (0..loaded_n) |r| table.unload(models[r]);
         var dops: [4]abi.DistOps = undefined;
         for (0..n_ranks) |r| {
-            var res = try BuildWeights.make(testing.allocator, s);
+            var res = try testWeights(testing.allocator, 2);
             defer res.deinit();
             const src = res.source();
             dops[r] = mg.distOps(@intCast(r));
