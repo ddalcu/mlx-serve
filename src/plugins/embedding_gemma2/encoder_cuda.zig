@@ -19,16 +19,45 @@ pub fn supported(s: mlx.mlx_stream) bool {
 // On short batches MLX's own norms are faster, including the separate adds and rotations.
 pub const min_norm_rows = 8192;
 
-/// MLX fuses the gate's cubic with its add in GeGLU but separates them in GELU.
-/// Tabulate the MLP's closure with an identity multiplier to preserve its rounding.
-pub fn gegluTable(c: *const compiled.Compiled) !Array {
+/// Run each CUDA specialization at load and return the MLP's GeGLU table.
+pub fn warmKernels(c: *const compiled.Compiled, embed: Array) !Array {
     var g = Graph.init(std.heap.c_allocator, c.s);
     defer g.deinit();
+    // MLX fuses the gate's cubic with its add in GeGLU but separates them in GELU.
+    // Tabulate the MLP's closure with an identity multiplier to preserve its rounding.
     const bits = try g.astype(try g.arange(0, 65536, 1, .int32), .uint16);
     const gate = try g.call(mlx.mlx_view, .{ bits, mlx.mlx_dtype.bfloat16 });
     const up = try g.ones(&.{65536}, .bfloat16);
-    // Leave CUDA compilation to the first embedding request.
-    return compiled.apply(c.geglu, &.{ gate, up });
+    const table = try g.adopt(try compiled.apply(c.geglu, &.{ gate, up }));
+
+    // The short path also needs MLX's embedding gather and the strided per-layer product.
+    const dense = try g.ones(&.{ 1, 2, 2048 }, .bfloat16);
+    const x = try g.take(embed, try g.zeros(&.{ 1, 2 }, .int32), 0);
+    const ple = try g.sliceAxis(try g.ones(&.{ 1, 2, 24 * 512 }, .bfloat16), 2, 0, 512);
+    try ops.evalMany(&.{
+        try product(&g, dense, dense, table) orelse return error.KernelDeclined,
+        try product(&g, x, ple, try c.geluTable(.bfloat16)) orelse return error.KernelDeclined,
+    });
+
+    const eps = try g.scalar(1e-6, .float32);
+    const h = try g.ones(&.{ 1, min_norm_rows, 512 }, .bfloat16);
+    const w = try g.ones(&.{512}, .bfloat16);
+    const scale = try g.ones(&.{1}, .bfloat16);
+    for ([_]bool{ false, true }) |has_scale| {
+        try ops.eval(try residual(&g, h, h, w, eps, scale, has_scale) orelse return error.KernelDeclined);
+    }
+    for ([_]c_int{ 256, 512 }) |hd| {
+        const base: f32 = if (hd == 256) 10000 else 1000000;
+        const kv: c_int = if (hd == 256) 2 else 1;
+        for ([_]c_int{ 4, kv }) |heads| {
+            var tmp = g.scope();
+            defer tmp.deinit();
+            const qk = try tmp.ones(&.{ 1, min_norm_rows, heads, hd }, .bfloat16);
+            const norm = try tmp.ones(&.{hd}, .bfloat16);
+            try ops.eval(try normRope(&tmp, qk, norm, eps, base) orelse return error.KernelDeclined);
+        }
+    }
+    return g.escape(table);
 }
 
 pub fn product(g: *Graph, gate: Array, up: Array, table: Array) !?Array {
@@ -99,7 +128,7 @@ const batches = [_][2]c_int{
     .{ 3, 2733 }, .{ 40, 230 }, .{ 64, 230 }, .{ 32, 512 }, .{ 64, 512 },
 };
 
-test "embedding_gemma2_cuda: lazy GeGLU and strided per-layer GELU match MLX for every bf16 gate bit pattern and padded batches" {
+test "embedding_gemma2_cuda: load warms the kernels and both gate products match MLX for every bf16 pattern and padded batches" {
     if (!mlx.cudaAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
@@ -107,9 +136,12 @@ test "embedding_gemma2_cuda: lazy GeGLU and strided per-layer GELU match MLX for
     var c: compiled.Compiled = undefined;
     c.init(s, 0);
     defer c.deinit();
-    const mlp = try gegluTable(&c);
+    var weights = Graph.init(std.testing.allocator, s);
+    defer weights.deinit();
+    const mlp = try warmKernels(&c, try weights.ones(&.{ 2, 512 }, .bfloat16));
     defer _ = mlx.mlx_array_free(mlp);
-    try std.testing.expect(!mlx.arrayIsAvailable(mlp));
+    try std.testing.expect(mlx.arrayIsAvailable(mlp));
+    try std.testing.expect(geglu_kernel != null and residual_kernel != null and rope_kernel != null);
     var prng = std.Random.DefaultPrng.init(0x9e91);
     inline for ([_]c_int{ 2048, 512 }) |width| {
         const table = if (width == 512) try c.geluTable(.bfloat16) else mlp;

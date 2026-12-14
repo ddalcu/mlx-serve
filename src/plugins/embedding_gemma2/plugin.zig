@@ -7,6 +7,7 @@ const abi = @import("../../abi/plugin.zig");
 const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
+const log = @import("../../sdk/util/log.zig");
 const Linear = @import("../../sdk/bases/blocks/linear.zig").Linear;
 const cuda = @import("encoder_cuda.zig");
 const encoder = @import("../gemma4/bidirectional.zig");
@@ -35,8 +36,16 @@ fn loadFastPath(m: *encoder.Loaded, c: *const config.Config) !?encoder.FastPath 
         c.num_hidden_layers == 24 and c.num_attention_heads == 4 and c.num_key_value_heads == 2 and
         c.head_dim == 256 and c.global_head_dim == 512 and c.num_global_key_value_heads == 1 and
         m.compiled.geglu.ctx != null and m.layers[0].mlp.table.ctx != null and denseBf16Projections(w);
-    if (!eligible) return null;
-    const geglu = try cuda.gegluTable(&m.compiled);
+    const inject = @import("builtin").is_test and fail_warmup_for_test;
+    if (!eligible and !inject) return null;
+
+    const had_error = mlx.errorPending();
+    if (inject) mlx.armLatchingFaultForTest(1);
+    const geglu = cuda.warmKernels(&m.compiled, w.embed.table.w) catch |err| {
+        mlx.dropLatchedErrorUnless(had_error);
+        log.info("[embedding_gemma2] CUDA warm-up failed ({s}), using MLX\n", .{@errorName(err)});
+        return null;
+    };
     try m.owned.own(geglu);
     return fastPath(geglu);
 }
@@ -159,4 +168,43 @@ test "embedding_gemma2: only the GB10 path releases projection temporaries early
     try std.testing.expectEqualSlices(c_int, &.{ 2, 3, 4, 8 }, ops.shape(inputs));
     try std.testing.expectEqual(before + 1, ops.liveForTest());
     try ops.expectBitEqual(reference, inputs);
+}
+
+var fail_warmup_for_test = false;
+
+test "embedding_gemma2: failed CUDA warm-up still loads and returns the MLX encoder bits" {
+    const conformance = @import("../../sdk/testing/conformance.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    mlx.dropLatchedErrorUnless(false);
+    mlx.armLatchingFaultForTest(0);
+    fail_warmup_for_test = true;
+    defer fail_warmup_for_test = false;
+    defer mlx.armLatchingFaultForTest(0);
+    defer mlx.dropLatchedErrorUnless(false);
+
+    // The bare encoder must not try to warm kernels, even for the same pack.
+    var plain = table;
+    plain.load = encoder.loadAs(.gemma4, null);
+    var reference = try conformance.Loaded.open(std.testing.io, a, plugin.name, &plain, try conformanceFixture(a));
+    defer reference.close();
+    try std.testing.expect(!mlx.latchingFaultFiredForTest());
+
+    var fallback = try conformance.Pack(@This()).open(a);
+    defer fallback.close();
+    try std.testing.expect(mlx.latchingFaultFiredForTest());
+    try std.testing.expect(!mlx.errorPending());
+    const m: *encoder.Loaded = @ptrCast(@alignCast(fallback.model));
+    try std.testing.expect(m.base.weights.fast == null);
+
+    const f: abi.Forward = .{ .mode = .prefill, .rows = 4, .tokens = .of(&.{ 2, 17, 7, 1 }), .positions = .of(&.{0}) };
+    var want: abi.ForwardOut = .{};
+    try std.testing.expect(encoder.tableForward(reference.model, &f, &want).isOk());
+    defer _ = mlx.mlx_array_free(.{ .ctx = want.hidden.ctx });
+    var got: abi.ForwardOut = .{};
+    try std.testing.expect(encoder.tableForward(fallback.model, &f, &got).isOk());
+    defer _ = mlx.mlx_array_free(.{ .ctx = got.hidden.ctx });
+    try ops.expectBitEqual(.{ .ctx = want.hidden.ctx }, .{ .ctx = got.hidden.ctx });
 }
