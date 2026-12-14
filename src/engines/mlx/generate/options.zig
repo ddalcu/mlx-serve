@@ -8,6 +8,7 @@ const ForwardCtx = transformer_mod.ForwardCtx;
 const SSMCheckpoint = transformer_mod.SSMCheckpoint;
 const DrafterModel = drafter_mod.DrafterModel;
 const dflash_mod = @import("../spec/dflash/dflash.zig");
+const params_mod = @import("../../../host/gpu_thread/params.zig");
 const DflashModel = dflash_mod.DflashModel;
 const testing = std.testing;
 const AdaptiveWidthState = @import("prefill_chunk.zig").AdaptiveWidthState;
@@ -223,6 +224,12 @@ pub const InitOptions = struct {
     /// Total tokens this prefill will forward (post-cache tail, same scale
     /// as `prefill_progress`), published once; null on the bypass engines.
     prefill_expected: ?*std.atomic.Value(u64) = null,
+
+    /// A `return_progress` request's own cell (the request Stream embeds it):
+    /// the chunk loop stores the ABSOLUTE position — restored prefix plus
+    /// forwarded — once per chunk, beside the scheduler gauge. Null on every
+    /// other request; the store is one predictable branch, like the two above.
+    progress_cell: ?*params_mod.PrefillProgress = null,
 
     /// Called once per completed prefill chunk boundary (chunk state
     /// evaluated, allocator cache cleared), except the final one. The

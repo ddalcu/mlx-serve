@@ -398,6 +398,11 @@ pub fn handleChatCompletions(
     const max_tokens_origin = maxTokensOrigin(requested_max_tokens, launchMaxTokensDefault());
 
     const is_stream = if (root.get("stream")) |v| v == .bool and v.bool else false;
+    // `return_progress`: stream `prompt_progress` frames while the prompt
+    // forwards (the llama.cpp/vLLM convention a progress bar renders from).
+    // Only the streaming chat arm consumes it; every other surface ignores
+    // the field, and its absence costs nothing.
+    const return_progress = if (root.get("return_progress")) |v| v == .bool and v.bool else false;
     if (export_mode and cache_transfer.speechAsked(root)) {
         try sendErrorResponse(allocator, stream, "422 Unprocessable Entity", "invalid_request_error", "Cache export does not support speech output", 422);
         return;
@@ -969,7 +974,7 @@ pub fn handleChatCompletions(
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };
     } else if (is_stream) {
-        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, include_usage, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
+        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, include_usage, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, return_progress) catch |err| {
             logStreamError(err);
             // One mapping with the non-streaming arm: an HTTP status before the SSE head, an SSE `error` event after.
             sendGenerationError(allocator, stream, err, .openai) catch {};

@@ -10,6 +10,7 @@ const drafter_mod = @import("../../plugins/gemma4/assistant_drafter.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const metrics_mod = @import("../../host/metrics/metrics.zig");
+const params_mod = @import("../../host/gpu_thread/params.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const KVCache = transformer_mod.KVCache;
 const SSMCacheEntry = transformer_mod.SSMCacheEntry;
@@ -127,6 +128,10 @@ pub const Slot = struct {
     kv_attn_fused: bool,
     kv_attn_verify_fused: bool,
     cached_tokens: u32,
+    /// `return_progress` wiring (SubmitParams.progress): the host's cell for
+    /// this request, published by the chunk loop. Null unless asked for — every
+    /// publish site is one null check.
+    progress: ?*params_mod.PrefillProgress = null,
     logprobs_n: u32,
     /// A spoken reply (`SubmitParams.speech`).
     speech: ?@import("../../sdk/request/speech.zig").Request = null,
@@ -363,6 +368,7 @@ pub const Slot = struct {
             .kv_attn_fused = params.kv_attn_fused,
             .kv_attn_verify_fused = params.kv_attn_verify_fused,
             .cached_tokens = params.cached_tokens,
+            .progress = params.progress,
             .logprobs_n = params.logprobs_n,
             .state = .pending_prefill,
             .sink = params.sink,

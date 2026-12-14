@@ -699,6 +699,10 @@ pub fn initWithOptions(
             // Publish progress once per chunk — same cadence discipline as
             // `inflight_generated_tokens` (once per decode tick), never per token.
             if (options.prefill_progress) |p| p.store(@intCast(pos), .monotonic);
+            // The request's own cell, if it asked: ABSOLUTE (restored prefix +
+            // forwarded), the scale `prompt_progress` frames report. Same
+            // once-per-chunk cadence, one more predictable branch.
+            if (options.progress_cell) |pc| pc.processed.store(@intCast(pos + ssm_cp_offset), .monotonic);
             // Persist this chunk now: the KV bytes for [0, pos) are final.
             if (options.write_through_hook) |wt| {
                 wt.call(wt.ctx, pos + ssm_cp_offset, ssm_checkpoints.items);

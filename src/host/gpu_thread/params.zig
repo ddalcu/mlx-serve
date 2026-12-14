@@ -159,6 +159,26 @@ pub const LoadParams = struct {
     ctx_size: u32 = 0,
 };
 
+/// A `return_progress` request's live prefill progress. Running.submit embeds
+/// one in the request's Stream and hands its address to the engine through
+/// SubmitParams.progress; the prefill chunk loop publishes absolute positions
+/// into it once per chunk, and the connection thread reads it between idle
+/// wakeups to render prompt-progress frames. Atomics only — no allocation, no
+/// lock — and nothing touches it unless the request asked for progress.
+pub const PrefillProgress = struct {
+    /// Absolute position: the restored prefix plus everything forwarded so far.
+    processed: std.atomic.Value(u64) = .init(0),
+    /// The whole prompt as submitted, cache included.
+    total: std.atomic.Value(u64) = .init(0),
+    /// Prefix-cache tokens restored before forwarding began.
+    cached: std.atomic.Value(u64) = .init(0),
+    /// Boot-clock nanoseconds stamped when forwarding began; 0 until the seed
+    /// runs, which doubles as the reader's "nothing published yet" gate. It is
+    /// stored LAST with release ordering, so an acquire load of it orders the
+    /// three counts above.
+    start_ns: std.atomic.Value(u64) = .init(0),
+};
+
 /// Submit-time parameters. `prompt_ids` and `eos_token_ids` are duped into the
 /// slot so callers can free their copies immediately. `vision_embeddings`
 /// ownership transfers into the slot when non-null (the slot will free on
@@ -171,6 +191,14 @@ pub const SubmitParams = struct {
     /// `prompt_ids` (PLD's lookup table = full_prompt + generated).
     full_prompt: ?[]const u32 = null,
     cached_tokens: u32 = 0,
+    /// `return_progress: true` on a streaming request: Running.submit resolves
+    /// it to `progress`, the cell wired to the request Stream. The engine reads
+    /// the pointer, never this flag.
+    return_progress: bool = false,
+    /// The request's progress cell (see PrefillProgress); null unless
+    /// `return_progress` asked for one. Wired by Running.submit, written by the
+    /// engine's chunk loop, read by the connection thread.
+    progress: ?*PrefillProgress = null,
     has_tools: bool = false,
     /// The server's final resolved thinking mode after request overrides and
     /// model defaults. DFlash economics key off this, not tool presence.

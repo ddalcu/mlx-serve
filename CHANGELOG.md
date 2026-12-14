@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A streaming chat request can ask for live prefill progress (`return_progress: true`).** `/v1/chat/completions` interleaves the llama.cpp/vLLM `prompt_progress` object — absolute `processed`/`cache`/`total` counts and a processing-time `time_ms` stamped when the request's prefill starts, so queue wait stays out — about once a second while the prompt forwards, letting a client tell a long prefill from a hang. The engine publishes once per chunk into a cell the request's own stream owns (refcounted: a cancelled request's last store cannot outrun its memory), and a request that does not ask pays nothing: no seed, no store, no frame. Guard: `tests/test_return_progress.sh`.
 - **A GLP control vector steers Qwen4 at launch (`--glp`) or from Model Settings.** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — Model Settings keeps one vector per model, `--glp-alpha` sets the launch strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
 - **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
 
