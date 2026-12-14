@@ -20,6 +20,7 @@ const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const q4 = @import("plugin.zig");
 const fixture = @import("fixture.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
+const weights_util = @import("../../engines/mlx/load/weights.zig");
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -830,6 +831,21 @@ test "qwen4_exp tensor split: rank 0's experts plus the other rank's, summed onc
         // The MTP head never loads on a tensor rank (the worker follows rank 0 only forward); the whole pack has one.
         try testing.expect(t.xfm.qwen4_mtp != null);
         try testing.expect(ranks[0].xfm.qwen4_mtp == null);
+        // The final mixer is resident before the first step: a lazy load there would hang the pair's first step.
+        {
+            const mixer = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(mixer);
+            weights_util.appendStructArrays(mixer, &ranks[0].xfm.qwen4_mixer);
+            try testing.expect(mlx.mlx_vector_array_size(mixer) > 0);
+            for (0..mlx.mlx_vector_array_size(mixer)) |i| {
+                var w = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(w);
+                try mlx.check(mlx.mlx_vector_array_get(&w, mixer, i));
+                var avail = false;
+                try mlx.check(mlx._mlx_array_is_available(&avail, w));
+                try testing.expect(avail);
+            }
+        }
         var key = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(key);
         try mlx.check(mlx.mlx_random_key(&key, 5));
