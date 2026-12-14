@@ -249,10 +249,11 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         }
         switch (part) {
             .span => |sp| try m.cfg.applyLayerSpan(sp),
-            .shard => |sh| try m.cfg.applyShard(sh),
-            .remote => {},
+            .shard, .remote => {},
         }
     };
+    // A tensor rank's map holds its slice of every expert, on rank 0 and on a worker alike.
+    if (taken != null and ctx.tp_size > 1) try m.cfg.applyShard(.{ .rank = ctx.tp_rank, .size = ctx.tp_size });
     model.resolveWeightPrefix(&m.cfg, &m.weights);
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
         .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
