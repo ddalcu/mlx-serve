@@ -1345,9 +1345,10 @@ pub fn pluginSupportsTensor(config: *const model_mod.ModelConfig, size: u32) boo
 }
 
 /// Whether every rank of a `size`-Mac tensor group runs the plugin's whole forward on its slice, summing over the
-/// group's collectives (`makeDistOps`): a `ModelTable.dist` plugin, or Qwen4's expert split across a pair.
+/// group's collectives (`makeDistOps`): a `ModelTable.dist` plugin, or Qwen4's expert split when `size` divides
+/// every expert evenly.
 pub fn lockstepTensor(config: *const model_mod.ModelConfig, size: u32) bool {
-    return pluginSupportsTensor(config, size) or (config.isQwen4() and size == 2);
+    return pluginSupportsTensor(config, size) or (config.isQwen4() and config.shardUneven(size) == null);
 }
 
 /// Whether `config` supports N-rank pipeline parallelism (legacy Qwen4 or a `ModelTable.dist` plugin that serves it).
@@ -1494,7 +1495,7 @@ fn checkJoined(g: Group) !void {
 }
 
 /// Whether `size` Macs can serve `config` in `mode`: `size` in `2..max_ranks`,
-/// tensor past a pair for DeepSeek-V4.1 only (dividing heads/groups/experts evenly), and pipeline
+/// tensor past a pair for DeepSeek-V4.1 and Qwen4 (dividing heads/groups/experts evenly), and pipeline
 /// for `2..max_ranks` (DeepSeek-V4.1 pipeline stays pair-only) with enough layers for every rank.
 fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void {
     if (size < 2 or size > max_ranks) {
@@ -1505,8 +1506,8 @@ fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void 
         .rows => {},
         .tensor => {
             if (pluginSupportsTensor(config, size)) return;
-            if (size > 2 and !config.isDsv41()) {
-                log.err("[dist] {d} Macs with --dist tensor serve only DeepSeek-V4.1 or a tensor-capable plugin; {s} pairs two\n", .{ size, config.model_type });
+            if (size > 2 and !config.isDsv41() and !config.isQwen4()) {
+                log.err("[dist] {d} Macs with --dist tensor serve only DeepSeek-V4.1, Qwen4 or a tensor-capable plugin; {s} pairs two\n", .{ size, config.model_type });
                 return error.DistNeedsPair;
             }
             if (config.shardUneven(size)) |dim| {
@@ -1535,7 +1536,7 @@ fn tensorPlanShard(config: *const model_mod.ModelConfig, size: u32) !Shard {
     if (pluginSupportsTensor(config, size)) return .{ .rank = 0, .size = size };
     if (!config.isQwen4()) return error.DistArchUnsupported;
     if (config.num_experts == 0) return error.DistTensorNeedsMoe;
-    return .{ .rank = 0, .size = 2 };
+    return .{ .rank = 0, .size = size };
 }
 
 fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
@@ -1555,7 +1556,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
             if (pluginSupportsTensor(config, self.link.size))
                 log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
             else
-                log.info("[dist] tensor: each expert of {s} split across this Mac and the worker\n", .{std.fs.path.basename(self.model)});
+                log.info("[dist] tensor: each expert of {s} split across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size });
         },
         .rows => return error.DistArchUnsupported,
         .pipeline => {
@@ -3911,21 +3912,27 @@ test "dist: a worker runs rank 0's fused MoE cap over its own; a cap past its la
     try t.expectError(error.DistProtocolMismatch, Hello.parse(old));
 }
 
-test "dist N-rank: past a pair only DeepSeek-V4.1's tensor split forms a group, and only one its heads divide" {
+test "dist N-rank: past a pair DeepSeek-V4.1's and Qwen4's tensor splits form a group, only where their widths divide" {
     var c: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .num_attention_heads = 64, .dsv4_o_groups = 8, .moe_intermediate_size = 2304 };
     try groupFits(.tensor, &c, 2);
     try groupFits(.tensor, &c, 4);
     try groupFits(.pipeline, &c, 2);
     try std.testing.expectError(error.DistShardUneven, groupFits(.tensor, &c, 3));
     try std.testing.expectError(error.DistNeedsPair, groupFits(.pipeline, &c, 4));
-    try std.testing.expectError(error.DistNeedsPair, groupFits(.rows, &c, 4));
+    try groupFits(.rows, &c, 4);
+    try groupFits(.rows, &c, 8);
     var q: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .num_hidden_layers = 8, .num_experts = 4, .moe_intermediate_size = 512 };
     try groupFits(.tensor, &q, 2);
-    try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &q, 4));
-    // A Qwen4 pair runs the lockstep forward on both Macs (the worker loads through the plugin driver); no other
-    // in-tree model, and no Qwen4 group past a pair, does.
+    try groupFits(.tensor, &q, 4);
+    try groupFits(.tensor, &q, 8);
+    try std.testing.expectEqual(Shard{ .rank = 0, .size = 4 }, try tensorPlanShard(&q, 4));
+    // 512 wide in 64-wide quant groups: three Macs, or sixteen, cannot each take whole groups.
+    try std.testing.expectError(error.DistShardUneven, groupFits(.tensor, &q, 3));
+    // A Qwen4 group runs the lockstep forward on every Mac (workers load through the plugin driver); no other
+    // in-tree model does.
     try std.testing.expect(lockstepTensor(&q, 2));
-    try std.testing.expect(!lockstepTensor(&q, 4));
+    try std.testing.expect(lockstepTensor(&q, 4));
+    try std.testing.expect(!lockstepTensor(&q, 3));
     try std.testing.expect(!lockstepTensor(&c, 2));
 }
 

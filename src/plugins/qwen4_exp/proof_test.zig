@@ -777,11 +777,11 @@ const TpRank = struct {
     weights: model.Weights,
     xfm: Trunk,
 
-    fn open(r: *TpRank, dir: []const u8, rank: u32) !void {
+    fn open(r: *TpRank, dir: []const u8, rank: u32, size: u32) !void {
         const a = testing.allocator;
         r.cfg = try model.parseConfigLegacy(testing.io, a, dir);
         errdefer r.cfg.deinit(a);
-        try r.cfg.applyShard(.{ .rank = rank, .size = 2 });
+        try r.cfg.applyShard(.{ .rank = rank, .size = size });
         r.weights = try model.loadModelWeights(testing.io, a, dir, &r.cfg, false);
         errdefer r.weights.deinit();
         model.resolveWeightPrefix(&r.cfg, &r.weights);
@@ -795,39 +795,44 @@ const TpRank = struct {
     }
 };
 
-/// A pair's `all_sum` seen from one rank: its part plus the other rank's, counted.
-const PairSum = struct {
-    other: Array,
+/// A group's `all_sum` seen from rank 0: its part plus every other rank's, counted.
+const GroupSum = struct {
+    others: []const Array,
     calls: u32 = 0,
 
     fn sum(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
-        const p: *PairSum = @ptrCast(@alignCast(ctx.?));
+        const p: *GroupSum = @ptrCast(@alignCast(ctx.?));
         p.calls += 1;
-        var r = mlx.mlx_array_new();
-        mlx.check(mlx.mlx_add(&r, .{ .ctx = x.ctx }, p.other, mlx.gpuStream())) catch return .{ .code = .failed, .why = .of("add") };
-        out.* = .{ .ctx = r.ctx };
+        var acc: Array = .{ .ctx = x.ctx };
+        for (p.others) |o| {
+            var r = mlx.mlx_array_new();
+            mlx.check(mlx.mlx_add(&r, acc, o, mlx.gpuStream())) catch return .{ .code = .failed, .why = .of("add") };
+            if (acc.ctx != x.ctx) _ = mlx.mlx_array_free(acc);
+            acc = r;
+        }
+        out.* = .{ .ctx = acc.ctx };
         return .ok;
     }
 };
 
-// Bar: on a pair, each rank's MoE over its expert slices, summed across the pair once per layer in the graph, is the
-// whole layer's MoE (routed and gated shared experts), at decode and prompt widths, bf16 and 4-bit.
-test "qwen4_exp tensor split: rank 0's experts plus the other rank's, summed once per layer, are the whole layer's MoE" {
+// Bar: on a pair and on four Macs, each rank's MoE over its expert slices, summed across the group once per layer in
+// the graph, is the whole layer's MoE (routed and gated shared experts), at decode and prompt widths, bf16 and 4-bit.
+test "qwen4_exp tensor split: rank 0's experts plus every other rank's, summed once per layer, are the whole layer's MoE" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const s = mlx.gpuStream();
     for ([_]fixture.Precision{ .bf16, .q4 }) |prec| {
-        const t = try Twin.open(try fixture.filesWith(arena.allocator(), 81, prec, .{ .expert_width = 128 }));
+      for ([_]u32{ 2, 4 }) |size| {
+        const t = try Twin.open(try fixture.filesWith(arena.allocator(), 81, prec, .{ .expert_width = 256 }));
         defer t.close();
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = buf[0..try t.tmp.dir.realPath(testing.io, &buf)];
-        var ranks: [2]TpRank = undefined;
-        try ranks[0].open(dir, 0);
-        defer ranks[0].close();
-        try ranks[1].open(dir, 1);
-        defer ranks[1].close();
-        try testing.expectEqual(@as(u32, 64), @as(u32, @intCast(ranks[0].xfm.config.moe_intermediate_size)));
+        var ranks: [4]TpRank = undefined;
+        var opened: u32 = 0;
+        defer for (ranks[0..opened]) |*r| r.close();
+        while (opened < size) : (opened += 1) try ranks[opened].open(dir, opened, size);
+        try testing.expectEqual(256 / size, @as(u32, @intCast(ranks[0].xfm.config.moe_intermediate_size)));
         // The MTP head never loads on a tensor rank (the worker follows rank 0 only forward); the whole pack has one.
         try testing.expect(t.xfm.qwen4_mtp != null);
         try testing.expect(ranks[0].xfm.qwen4_mtp == null);
@@ -856,17 +861,21 @@ test "qwen4_exp tensor split: rank 0's experts plus the other rank's, summed onc
             const li = 1;
             const want = try t.xfm.moeMLP(x, &t.xfm.moe_layers[li].mlp.moe);
             defer _ = mlx.mlx_array_free(want);
-            const theirs = try ranks[1].xfm.moeMLP(x, &ranks[1].xfm.moe_layers[li].mlp.moe);
-            defer _ = mlx.mlx_array_free(theirs);
-            var pair: PairSum = .{ .other = theirs };
-            ranks[0].xfm.tp = .{ .ctx = &pair, .rank = 0, .world_size = 2, .all_sum = &PairSum.sum, .all_gather = undefined };
+            var theirs: [3]Array = undefined;
+            for (1..size) |r| theirs[r - 1] = try ranks[r].xfm.moeMLP(x, &ranks[r].xfm.moe_layers[li].mlp.moe);
+            defer for (theirs[0 .. size - 1]) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            var group: GroupSum = .{ .others = theirs[0 .. size - 1] };
+            ranks[0].xfm.tp = .{ .ctx = &group, .rank = 0, .world_size = size, .all_sum = &GroupSum.sum, .all_gather = undefined };
             defer ranks[0].xfm.tp = null;
             const got = try ranks[0].xfm.moeTensorParallel(ranks[0].xfm.tp.?, x, &ranks[0].xfm.moe_layers[li].mlp.moe);
             defer _ = mlx.mlx_array_free(got);
-            try testing.expectEqual(@as(u32, 1), pair.calls);
+            try testing.expectEqual(@as(u32, 1), group.calls);
             const err = try relErr(got, want);
-            errdefer std.debug.print("{s} rows={d}: rel err {d}\n", .{ @tagName(prec), rows, err });
+            errdefer std.debug.print("{s} {d} Macs rows={d}: rel err {d}\n", .{ @tagName(prec), size, rows, err });
             try testing.expect(err < 1e-2);
         }
+      }
     }
 }
