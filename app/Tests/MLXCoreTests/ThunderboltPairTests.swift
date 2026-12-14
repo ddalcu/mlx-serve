@@ -162,7 +162,7 @@ final class ThunderboltPairTests: XCTestCase {
         XCTAssertEqual(after["en0"], ["192.168.1.5"])
     }
 
-    /// A pair port leaves the Thunderbolt Bridge, whose TCP to it is ~100 ms a round trip; the bridge's other ports stay.
+    /// A pair port leaves the Thunderbolt Bridge, whose slow path its TCP would take; the bridge's other ports stay.
     func testTheAddressJobTakesPairPortsOutOfTheBridge() throws {
         let run = try runAddressScript(line: "host rdma_en3", active: ["rdma_en3", "rdma_en4"], bridged: ["en3", "en4", "en5"])
         XCTAssertEqual(run.bridged, ["en4", "en5"])
