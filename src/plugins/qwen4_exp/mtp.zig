@@ -804,6 +804,9 @@ pub fn mtpHeadForceBatched() bool {
     return mtp_head_force_batched_override orelse false;
 }
 
+/// The 1-layer in-checkpoint MTP head intentionally inherits the trunk's `--moe-topk` /
+/// `--moe-token-alpha` routing policy via `self.moeMLP` so speculative drafting tracks the
+/// steered trunk distribution (`cost_profile.zig` falls back to `.generic` when overridden).
 pub fn mtpMoeRows(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     if (mw.shared_ungated or mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return self.moeMLP(x, mw);
     var routed = mw.*;
@@ -1225,6 +1228,7 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, batch, seq_len, &pending);
     defer pre2.deinit();
     const mlp_out = switch (lw.mlp) {
+        // Intentionally follows `--moe-topk` / `--moe-token-alpha` via `self.moeMLP` (`cost_profile.zig` is `.generic`).
         .moe => |*mw| try self.moeMLP(pre2.mixed, mw),
         .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
     };

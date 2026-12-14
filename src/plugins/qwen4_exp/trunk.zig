@@ -384,6 +384,13 @@ pub const Trunk = struct {
 
     /// The compiled routing, GDN gate and hyper-connection closures the forward reads.
     pub fn prepare(self: *Trunk) void {
+        const pol = self.effectiveMoeTopK();
+        if (pol.overridden) {
+            @import("../../sdk/util/log.zig").info(
+                "[moe] qwen4 top-k override active: k_train={d} -> k={d}, k_norm={d} (token_alpha={})\n",
+                .{ pol.k_train, pol.k, pol.k_norm, pol.token_alpha },
+            );
+        }
         if (mlx.noGpuBackend()) return;
         self.compileMoeRouting();
         if (self.config.linear_num_key_heads > 0) self.compileGdnGate();

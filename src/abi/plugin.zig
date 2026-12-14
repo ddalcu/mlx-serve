@@ -171,7 +171,10 @@ pub const Caps = packed struct(u64) {
     /// steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector
     /// armed, by name, before reading a weight.
     glp: bool = false,
-    _: u26 = 0,
+    /// The plugin honors the launch's test-time MoE active-expert override (`--moe-topk` / `--moe-token-alpha`,
+    /// `sdk/blocks/moe/router_kernel.zig` `resolveMoeTopK`). Plugins without this cap keep `k_train`.
+    moe_topk_override: bool = false,
+    _: u25 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1546,15 +1549,17 @@ test "abi plugin: caps fit one word with the generic defaults" {
     try testing.expect(c.prefix_cache and c.batch_per_slot_attn and c.batch_pads_kv and !c.batches_decode);
 }
 
-// Bar: `folds_prompt_tail` follows `lora`, `batches_prefill` follows it, and `glp` follows both, so a caps word from a
-// plugin built before them reads them unset, and no bit after them is a cap.
+// Bar: `folds_prompt_tail` follows `lora`, `batches_prefill` follows it, `glp` follows that, and
+// `moe_topk_override` follows `glp`, so a caps word from a plugin built before them reads them unset,
+// and no bit after them is a cap.
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
     try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "batches_prefill"));
     try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "glp"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "moe_topk_override"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "moe_topk_override") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
-    try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill and !older.glp);
+    try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill and !older.glp and !older.moe_topk_override);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

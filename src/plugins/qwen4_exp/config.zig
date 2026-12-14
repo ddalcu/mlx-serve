@@ -829,6 +829,8 @@ pub fn facts(c: *Config) abi.Parsed {
         .video = c.qwen_vision,
         // The launch's GLP vector steers every pass that runs the decoder layers (`glp.zig`).
         .glp = true,
+        // Supports test-time active-expert override and Eq. 4 norm calibration (`trunk/moe.zig`).
+        .moe_topk_override = c.num_experts > 0,
     };
     const s = &p.shell;
     s.* = .{

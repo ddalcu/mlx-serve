@@ -1069,6 +1069,7 @@ test "prefillFfnWidth: a declared MoE width beats the struct default, which is o
     defer rk.moeTopKCli().* = prev_cli;
     var qwen4 = bare;
     qwen4.model_type = "qwen4_exp"; // arch-scan-exempt: test fixture, not a gate
+    qwen4.legacy.caps.moe_topk_override = true;
     qwen4.num_experts = 256;
     qwen4.num_experts_per_tok = 8;
     qwen4.moe_intermediate_size = 512;

@@ -1310,6 +1310,8 @@ const Router = struct {
     topkg: usize = 0,
     /// The shared-expert gate's width.
     gk: usize = 0,
+    /// Optional Watch Your Norms Eq. 4 denominator (`0` = `shape.n`).
+    k_norm: usize = 0,
     sp: spec.Spec = undefined,
     shape: Shape = undefined,
     logits: []f64 = &.{},
@@ -1339,7 +1341,9 @@ const Router = struct {
     pub fn geometry(self: *const Router, shape: Shape) ?metal.Geometry {
         const e: c_int = @intCast(shape.k);
         const k: c_int = @intCast(shape.n);
-        if (shape.rows == 0 or k < 1 or k > 32 or e < k or e > 2048) return null;
+        const k_norm: c_int = if (self.k_norm > 0) @intCast(self.k_norm) else k;
+        const k_sel: c_int = @max(k, k_norm);
+        if (shape.rows == 0 or k < 1 or k_norm < 1 or k_sel > 32 or e < k_sel or e > 2048) return null;
         if (self.mode == .sigmoid_bias_grouped and (shape.k % self.ng != 0 or shape.k / self.ng < 2)) return null;
         const tg = rk.moeRouterThreadGroup(e);
         if (self.mode == .softmax_gate and tg < 64) return null;
@@ -1354,8 +1358,8 @@ const Router = struct {
         g.dtype("TOUT", self.out_dt);
         g.int("NE", e);
         g.int("NK", k);
-        g.int("NK_SEL", k);
-        g.int("NK_NORM", k);
+        g.int("NK_SEL", k_sel);
+        g.int("NK_NORM", k_norm);
         g.int("TG", tg);
         g.int("NORM", @intFromBool(self.norm));
         if (self.mode == .sigmoid_bias_grouped) {
@@ -1435,8 +1439,12 @@ const Router = struct {
         const outer = rk.moe_router_fused_override;
         rk.moe_router_fused_override = false;
         defer rk.moe_router_fused_override = outer;
+        const k_norm: c_int = if (self.k_norm > 0) @intCast(self.k_norm) else k;
         const r = switch (self.mode) {
-            .softmax, .softmax_gate => try routing.moeRoutingChain(x[0], k, s),
+            .softmax, .softmax_gate => if (k_norm != k)
+                try routing.moeRoutingChainCalibrated(x[0], k, k_norm, s)
+            else
+                try routing.moeRoutingChain(x[0], k, s),
             .sigmoid_bias => try routing.hy3RoutingChain(x[0], x[1], k, self.norm, self.scale, s),
             .sigmoid_bias_grouped => try routing.groupLimitedRouting(x[0], x[1], k, @intCast(self.ng), @intCast(self.topkg), self.norm, self.scale, s),
             .logit_bias => try routing.kolibriRoutingChain(x[0], x[1], k, s),
@@ -1561,7 +1569,8 @@ const Router = struct {
         const mode: RouterMode = if (self.mode == .softmax_gate) .softmax else self.mode;
         const gate: ?rk.RouterGate = if (self.mode == .softmax_gate) .{ .x = x[1], .w = x[2] } else null;
         const bias = if (self.sigmoidArm()) x[1] else mlx.mlx_array{ .ctx = null };
-        const r = (try rk.moeRouterTopK(s, x[0], bias, @intCast(self.shape.n), mode, self.norm, self.scale, self.out_dt, @intCast(self.ng), @intCast(self.topkg), gate)) orelse return error.Declined;
+        const k_norm: c_int = if (self.k_norm > 0) @intCast(self.k_norm) else @intCast(self.shape.n);
+        const r = (try rk.moeRouterTopKCalibrated(s, x[0], bias, @intCast(self.shape.n), k_norm, mode, self.norm, self.scale, self.out_dt, @intCast(self.ng), @intCast(self.topkg), gate)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(r.inds);
         defer _ = mlx.mlx_array_free(r.norm_scores);
         defer if (r.gate_logit.ctx != null) {
@@ -1631,6 +1640,18 @@ fn registerRouter(set: *kc.Set) !void {
         r.out_dt = .float32;
         r.norm = false;
         try addRouter(set, r, "router f32 (kolibri1 logit + bias)", &.{ .{ .rows = 1, .n = 6, .k = 384 }, .{ .rows = 256, .n = 6, .k = 384 } }, "kolibriRoutingChain" ++ by_id);
+        // Watch Your Norms Eq. 4 calibrated router (`k_norm != k`): reduction (4 vs 8) and expansion (16 vs 8),
+        // exercising both `.softmax` and `.softmax_gate` through nonfinite, repeatability and chain gates.
+        r = Router.init(a, .softmax);
+        r.k_norm = 8;
+        try addRouter(set, r, "router bf16 (softmax calibrated reduction, k=4 k_norm=8)", &.{ .{ .rows = 1, .n = 4, .k = 256 }, .{ .rows = 64, .n = 4, .k = 256 } }, "moeRoutingChainCalibrated" ++ by_id);
+        r = Router.init(a, .softmax);
+        r.k_norm = 8;
+        try addRouter(set, r, "router bf16 (softmax calibrated expansion, k=16 k_norm=8)", &.{ .{ .rows = 1, .n = 16, .k = 256 }, .{ .rows = 64, .n = 16, .k = 256 } }, "moeRoutingChainCalibrated" ++ by_id);
+        r = Router.init(a, .softmax_gate);
+        r.gk = 2048;
+        r.k_norm = 8;
+        try addRouter(set, r, "router bf16 (softmax_gate calibrated k=4/16 k_norm=8)", &.{ .{ .rows = 1, .n = 4, .k = 256 }, .{ .rows = 1, .n = 16, .k = 256 }, .{ .rows = 64, .n = 16, .k = 256 } }, null);
     }
 }
 

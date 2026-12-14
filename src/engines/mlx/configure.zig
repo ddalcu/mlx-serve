@@ -74,7 +74,18 @@ fn modelPropsJsonOrErr(lm: *const LoadedModel, gpa: std.mem.Allocator) ![]u8 {
     defer if (glp_armed) |armed| glp_stack.releaseVector(armed.vector);
     const glp_json = try props.glpPropsJson(gpa, glp_armed);
     defer gpa.free(glp_json);
-    return std.mem.concat(gpa, u8, &.{ ane_json, ngram_json, lora_json, glp_json });
+    const moe_topk_facts: ?host.MoeTopKFacts = if (lm.transformer) |xfm| if (xfm.qwen4Trunk()) |t| blk: {
+        const p = t.effectiveMoeTopK();
+        break :blk if (p.overridden) .{
+            .k_train = @intCast(p.k_train),
+            .k = @intCast(p.k),
+            .k_norm = @intCast(p.k_norm),
+            .token_alpha = p.token_alpha,
+        } else null;
+    } else null else null;
+    const moe_topk_json = try props.moeTopkPropsJson(gpa, moe_topk_facts);
+    defer gpa.free(moe_topk_json);
+    return std.mem.concat(gpa, u8, &.{ ane_json, ngram_json, lora_json, glp_json, moe_topk_json });
 }
 
 pub fn clusterJson(gpa: std.mem.Allocator) ?[]u8 {

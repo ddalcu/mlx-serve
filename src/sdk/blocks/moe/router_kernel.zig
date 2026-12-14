@@ -240,8 +240,8 @@ pub const MoeTopKCli = struct {
     topk: ?c_int = null,
     token_alpha: ?bool = null,
     warned: bool = false,
+    warned_w8a8: bool = false,
     ignored_arch_logged: bool = false,
-    logged_qwen4: bool = false,
 };
 
 /// Process-wide under `-Dunits` (`sdk/util/shared.zig`): one copy in the host so CLI flags
@@ -260,20 +260,19 @@ pub const MoeTopKPolicy = struct {
 };
 
 /// Resolve the active MoE top-k width and Watch Your Norms Eq. 4 denominator for a loaded model.
-/// Restricted to Qwen4 MoE architectures where the router outputs softmax weights without a
-/// downstream per-expert-output RMSNorm. Preserves `k_train` and canonicalizes `req == k_train`
-/// to the stock path (`overridden = false`).
-pub fn resolveMoeTopK(model_type: []const u8, num_experts_per_tok: u32, num_experts: u32) MoeTopKPolicy {
+/// Driven by `supported` (`Caps.moe_topk_override`) so SDK code never compares `model_type` strings.
+/// Preserves `k_train` and canonicalizes `req == k_train` to the stock path (`overridden = false`).
+pub fn resolveMoeTopK(supported: bool, num_experts_per_tok: u32, num_experts: u32) MoeTopKPolicy {
     const k_train: c_int = @intCast(num_experts_per_tok);
     const cli = moeTopKCli();
     const req = cli.topk orelse env.int(.MLX_SERVE_MOE_TOPK, c_int, 0);
     if (req == 0 or num_experts == 0 or num_experts_per_tok == 0) {
         return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
     }
-    if (!std.mem.startsWith(u8, model_type, "qwen4")) {
+    if (!supported) {
         if (!cli.ignored_arch_logged) {
             cli.ignored_arch_logged = true;
-            log.warn("[moe] ignoring --moe-topk={d} for model_type='{s}' (only supported on qwen4 MoE)\n", .{ req, model_type });
+            log.warn("[moe] ignoring --moe-topk={d} (model plugin does not support moe_topk_override)\n", .{req});
         }
         return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
     }
@@ -1235,19 +1234,19 @@ test "moeRouterTopKCalibrated matches chain and float64 Eq. 4 across reduction a
     }
 }
 
-test "resolveMoeTopK enforces range, qwen4 scope, and k_train preservation" {
+test "resolveMoeTopK enforces range, capability scope, and k_train preservation" {
     const cli = moeTopKCli();
     const prev = cli.*;
     defer cli.* = prev;
 
     cli.* = .{};
-    const stock = resolveMoeTopK("qwen4_exp", 8, 256);
+    const stock = resolveMoeTopK(true, 8, 256);
     try testing.expect(!stock.overridden);
     try testing.expectEqual(@as(c_int, 8), stock.k);
     try testing.expectEqual(@as(c_int, 8), stock.k_norm);
 
     cli.* = .{ .topk = 6, .token_alpha = true };
-    const red = resolveMoeTopK("qwen4_moe", 8, 256);
+    const red = resolveMoeTopK(true, 8, 256);
     try testing.expect(red.overridden);
     try testing.expectEqual(@as(c_int, 8), red.k_train);
     try testing.expectEqual(@as(c_int, 6), red.k);
@@ -1255,18 +1254,18 @@ test "resolveMoeTopK enforces range, qwen4 scope, and k_train preservation" {
 
     const exp = blk: {
         cli.* = .{ .topk = 16, .token_alpha = false };
-        break :blk resolveMoeTopK("qwen4_exp", 8, 256);
+        break :blk resolveMoeTopK(true, 8, 256);
     };
     try testing.expect(exp.overridden);
     try testing.expectEqual(@as(c_int, 16), exp.k);
     try testing.expectEqual(@as(c_int, 16), exp.k_norm);
 
     cli.* = .{ .topk = 8, .token_alpha = true };
-    try testing.expect(!resolveMoeTopK("qwen4_exp", 8, 256).overridden);
+    try testing.expect(!resolveMoeTopK(true, 8, 256).overridden);
 
     cli.* = .{ .topk = 6, .token_alpha = true };
-    try testing.expect(!resolveMoeTopK("gemma4", 8, 128).overridden);
+    try testing.expect(!resolveMoeTopK(false, 8, 128).overridden);
 
     cli.* = .{ .topk = 24, .token_alpha = true };
-    try testing.expect(!resolveMoeTopK("qwen4_exp", 8, 256).overridden);
+    try testing.expect(!resolveMoeTopK(true, 8, 256).overridden);
 }

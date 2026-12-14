@@ -112,9 +112,18 @@ pub const Offline = struct {
 /// What discovery reads of a served pack: the stub parse's shell and caps.
 pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, speaks: bool = false };
 
+/// Active test-time MoE expert override (`--moe-topk`, `--moe-token-alpha`) on a loaded model.
+pub const MoeTopKFacts = struct {
+    k_train: u32,
+    k: u32,
+    k_norm: u32,
+    token_alpha: bool,
+};
+
 /// What the host reads about a loaded MLX model.
 pub const Facts = struct {
     qwen4_w8a8: ?@import("../registry/model_settings.zig").Qwen4Mode = null,
+    moe_topk: ?MoeTopKFacts = null,
     has_mtp: bool = false,
     has_transformer: bool = false,
     /// The model keeps per-request decode state outside the KV cache (no prompt logprobs, no prefix reuse).

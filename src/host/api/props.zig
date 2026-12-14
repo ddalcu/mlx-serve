@@ -389,6 +389,12 @@ pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8
     return std.fmt.allocPrint(allocator, ",\"glp\":{{\"name\":{s},\"layers\":{d},\"first_layer\":{d},\"last_layer\":{d},\"alpha\":{d:.4}}}", .{ name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], a.alpha });
 }
 
+/// Active test-time MoE active-expert override (`--moe-topk`, `--moe-token-alpha`). Empty when using checkpoint `k_train`.
+pub fn moeTopkPropsJson(allocator: std.mem.Allocator, mt: ?mlx_engine.MoeTopKFacts) ![]u8 {
+    const f = mt orelse return allocator.dupe(u8, "");
+    return std.fmt.allocPrint(allocator, ",\"moe_topk\":{{\"k_train\":{d},\"k\":{d},\"k_norm\":{d},\"token_alpha\":{}}}", .{ f.k_train, f.k, f.k_norm, f.token_alpha });
+}
+
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
     const ctx_len = getEffectiveContextLength(config);
@@ -975,4 +981,24 @@ test "mlxPropsSettingsWithProfile overrides no-model defaults with loaded model 
     try testing.expectApproxEqAbs(@as(f32, 0.5), loaded.sampling_defaults.thinking_temperature.?, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 0.85), loaded.sampling_defaults.top_p.?, 1e-4);
     try testing.expectEqual(@as(?u32, 30), loaded.sampling_defaults.top_k);
+}
+
+test "moeTopkPropsJson emits moe_topk fragment when active" {
+    const empty = try moeTopkPropsJson(testing.allocator, null);
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings("", empty);
+
+    const frag = try moeTopkPropsJson(testing.allocator, .{ .k_train = 8, .k = 16, .k_norm = 8, .token_alpha = true });
+    defer testing.allocator.free(frag);
+    var config = model_mod.ModelConfig{};
+    config.model_type = "qwen4_exp";
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
+    defer testing.allocator.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const mt = (parsed.value.object.get("moe_topk") orelse return error.MissingMoeTopk).object;
+    try testing.expectEqual(@as(i64, 8), mt.get("k_train").?.integer);
+    try testing.expectEqual(@as(i64, 16), mt.get("k").?.integer);
+    try testing.expectEqual(@as(i64, 8), mt.get("k_norm").?.integer);
+    try testing.expect(mt.get("token_alpha").?.bool);
 }

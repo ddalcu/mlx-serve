@@ -1331,15 +1331,7 @@ pub const MoeTopKPolicy = router_kernel.MoeTopKPolicy;
 /// Resolve the active MoE top-k width and optional Watch Your Norms Eq. 4 calibration denominator.
 /// Preserves `config.num_experts_per_tok` as `k_train`; canonicalizes unset or `r == k_train` to the stock path.
 pub fn effectiveMoeTopK(self: *const Trunk) MoeTopKPolicy {
-    const pol = router_kernel.resolveMoeTopK("qwen4_exp", self.config.num_experts_per_tok, self.config.num_experts);
-    if (pol.overridden) {
-        const cli = router_kernel.moeTopKCli();
-        if (!cli.logged_qwen4) {
-            cli.logged_qwen4 = true;
-            log.info("[moe] qwen4 top-k override active: k_train={d} -> k={d}, k_norm={d} (token_alpha={})\n", .{ pol.k_train, pol.k, pol.k_norm, pol.token_alpha });
-        }
-    }
-    return pol;
+    return router_kernel.resolveMoeTopK(self.config.num_experts > 0, self.config.num_experts_per_tok, self.config.num_experts);
 }
 
 /// Apply the compiled MoE routing closure if available, else fall back.

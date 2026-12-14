@@ -225,6 +225,11 @@ pub fn renderModelEntry(
         const prefill = if (mf.qwen4_w8a8) |mode| switch (mode) {
             inline else => |m| ",\"qwen4_w8a8\":\"" ++ @tagName(m) ++ "\"",
         } else "";
+        const moe_topk_part = if (mf.moe_topk) |mt|
+            try std.fmt.allocPrint(allocator, "{s},\"moe_topk\":{d},\"moe_token_alpha\":{}", .{ prefill, mt.k, mt.token_alpha })
+        else
+            try allocator.dupe(u8, prefill);
+        defer allocator.free(moe_topk_part);
         const has_vision = mf.images;
         const has_audio = mf.audio;
         var caps = try readyCapsJson(allocator, .{
@@ -303,7 +308,7 @@ pub fn renderModelEntry(
         // The rope recipe the plugin advertises for this pack: a client renders it instead of deciding
         // which arch scales and by how much. Absent when the plugin offers none.
         const extra_meta: ?[]u8 = if (config.scalingRecipe()) |sc|
-            try std.fmt.allocPrint(allocator, "{s},\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ prefill, sc.overrides.slice(), sc.window })
+            try std.fmt.allocPrint(allocator, "{s},\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ moe_topk_part, sc.overrides.slice(), sc.window })
         else
             null;
         defer if (extra_meta) |meta| allocator.free(meta);
@@ -346,7 +351,7 @@ pub fn renderModelEntry(
             gen_temp_str,
             gen_top_p_str,
             gen_top_k_str,
-            extra_meta orelse prefill,
+            extra_meta orelse moe_topk_part,
         });
     }
 
