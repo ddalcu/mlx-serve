@@ -21,7 +21,7 @@ pub const HEADER = kernelSource("kernels/qmm/rowqmv_header.metal");
 pub const QMV_SOURCE = kernelSource("kernels/qmm/rowqmv_qmv.metal");
 
 var qmv_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const CfgKey = struct { rows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, relu2: bool, narrow: bool };
+const CfgKey = struct { rows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, relu2: bool, narrow: bool, tree_pack_bits: u32 };
 var cfg_cache: std.AutoHashMapUnmanaged(CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
 pub fn newKernel(name: [*:0]const u8, inputs: []const [*:0]const u8, outputs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
@@ -34,16 +34,40 @@ pub fn newKernel(name: [*:0]const u8, inputs: []const [*:0]const u8, outputs: []
     return k;
 }
 
+const Launch = struct { tile: c_int, rps: c_int, blocks: c_int };
+
+pub fn treeLaunch(rows: c_int, bits: u32, n: c_int, k: c_int, pack_bits: u32) Launch {
+    // A vocabulary tile amortizes each lane's activation sum over many output columns.
+    if ((bits == 6 or bits == 8) and k == 2048 and (rows == 8 or rows == 12) and n >= 65536) {
+        const blocks: c_int = if (bits == 8) 32 else 16;
+        if (@rem(n, blocks) == 0) return .{ .tile = rows, .rps = 1, .blocks = blocks };
+    }
+    if (bits == 8) {
+        if ((rows == 8 and (n >= 8192 or (k == 4096 and n == 2048))) or (rows > 8 and n >= 8192 and pack_bits == 8))
+            return .{ .tile = rows, .rps = 1, .blocks = 1 };
+        if (pack_bits != 8 and n == 2048 and k == 512 and rows == 8) return .{ .tile = 2, .rps = 2, .blocks = 2 };
+        if (pack_bits != 8 or rows > 8) return .{ .tile = @divExact(rows, 2), .rps = 1, .blocks = 2 };
+    }
+    return .{ .tile = 2, .rps = 2, .blocks = 2 };
+}
+
 fn qmvConfig(key: CfgKey) !mlx.mlx_fast_metal_kernel_config {
     if (cfg_cache.get(key)) |c| return c;
     const config = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
     const out_shape = [_]c_int{ key.rows, key.n };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 2, .bfloat16));
-    const rps: c_int = if (key.narrow) 1 else RPS;
-    const blocks: c_int = if (key.rows <= 8) 2 else 1;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32 * key.rows, @divExact(key.n, rps), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32 * key.rows, blocks, 1));
+    const launch_cfg = if (key.tree_pack_bits != 0 and @rem(key.rows, 4) == 0 and @rem(key.k, 512) == 0)
+        treeLaunch(key.rows, key.bits, key.n, key.k, key.tree_pack_bits)
+    else
+        Launch{ .tile = 1, .rps = if (key.narrow) 1 else RPS, .blocks = if (key.rows <= 8) 2 else 1 };
+    const tile = launch_cfg.tile;
+    const rps = launch_cfg.rps;
+    const blocks = launch_cfg.blocks;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BLOCKS", blocks));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TILE", tile));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32 * @divExact(key.rows, tile), @divExact(key.n, rps), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32 * @divExact(key.rows, tile), blocks, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "K", key.k));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "N", key.n));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
@@ -80,16 +104,20 @@ pub fn qmv(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_ar
 
 /// `qmv` with mlx-lm's relu2 on the bf16 output (`relu2`): bf16(max(bf16(acc), 0)^2).
 pub fn qmvAct(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return launch(x, w, sc, bi, bits, group_size, relu2, false, s);
+    return launch(x, w, sc, bi, bits, group_size, relu2, false, 0, s);
 }
 
 /// Spread the output over four times as many simdgroups without changing the dot order.
 /// Only whole passes match the stock one-row reduction.
 pub fn solo(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return launch(x, w, sc, bi, bits, group_size, false, true, s);
+    return launch(x, w, sc, bi, bits, group_size, false, true, 0, s);
 }
 
-fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, narrow: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+pub fn treeQmv(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, pack_bits: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return launch(x, w, sc, bi, bits, group_size, false, false, pack_bits, s);
+}
+
+fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, narrow: bool, tree_pack_bits: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !fits(w, sc, bi, bits, group_size) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const ws = mlx.getShape(w);
     if (ws.len != 2) return null;
@@ -109,7 +137,7 @@ fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_arr
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, qmv_kernel.?, in_vec, try qmvConfig(.{ .rows = rows, .n = n, .k = k, .bits = bits, .gs = group_size, .relu2 = relu2, .narrow = narrow }), s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, qmv_kernel.?, in_vec, try qmvConfig(.{ .rows = rows, .n = n, .k = k, .bits = bits, .gs = group_size, .relu2 = relu2, .narrow = narrow, .tree_pack_bits = tree_pack_bits }), s));
     var y = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
@@ -215,9 +243,15 @@ pub fn router(x: mlx.mlx_array, w: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_a
 }
 
 pub fn soloRouter(x: mlx.mlx_array, wt: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
+    const shape = mlx.getShape(x);
+    if (shape.len != 3 or shape[1] != 1) return null;
+    return treeRouter(x, wt, s);
+}
+
+pub fn treeRouter(x: mlx.mlx_array, wt: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(wt) != .bfloat16) return null;
     const xs = mlx.getShape(x);
-    if (!std.mem.eql(c_int, xs, &.{ 1, 1, 2048 }) or !std.mem.eql(c_int, mlx.getShape(wt), &.{ 2048, 256 })) return null;
+    if (xs.len != 3 or xs[0] != 1 or xs[1] < 1 or xs[1] > MAX_ROWS or xs[2] != 2048 or !std.mem.eql(c_int, mlx.getShape(wt), &.{ 2048, 256 })) return null;
     // A contiguous [in, out] weight takes a different MLX reduction.
     const strides = mlx.arrayStridesIfAvailable(wt) orelse return null;
     if (strides[0] != 1 or strides[1] != 2048) return null;
@@ -235,7 +269,7 @@ fn runRouter(x: mlx.mlx_array, w: mlx.mlx_array, key: RouterKey, s: mlx.mlx_stre
         const sg: c_int = if (key.solo) 1 else ROUTER_SG;
         const shape: []const c_int = if (key.solo) &.{ 1, key.rows, key.e } else &.{ key.rows, key.e };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, shape.ptr, shape.len, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * sg, key.e, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * sg, key.e, if (key.solo) key.rows else 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * sg, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "D", key.d));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E", key.e));
@@ -669,4 +703,58 @@ test "rowqmv.router: rows are width-invariant bit for bit and match f32 truth" {
     defer _ = mlx.mlx_array_free(d);
     try mlx.check(mlx.mlx_subtract(&d, gf, truth, s));
     try testing.expect(@sqrt(try sumSq(d, s) / try sumSq(truth, s)) < 1e-2);
+}
+
+test "treeQmv: vocabulary tiles share input sums only across complete groups" {
+    for ([_]c_int{ 8, 12 }) |rows| {
+        const wide = treeLaunch(rows, 8, 248320, 2048, 8);
+        try testing.expectEqual(rows, wide.tile);
+        try testing.expectEqual(@as(c_int, 32), wide.blocks);
+        try testing.expectEqual(@as(c_int, 1), wide.rps);
+        const vocab = treeLaunch(rows, 6, 248320, 2048, 4);
+        try testing.expectEqual(rows, vocab.tile);
+        try testing.expectEqual(@as(c_int, 16), vocab.blocks);
+        try testing.expectEqual(@as(c_int, 1), vocab.rps);
+    }
+    try testing.expectEqual(@as(c_int, 2), treeLaunch(4, 6, 248320, 2048, 4).tile);
+    try testing.expectEqual(@as(c_int, 2), treeLaunch(8, 6, 248328, 2048, 4).tile);
+    try testing.expectEqual(@as(c_int, 2), treeLaunch(8, 6, 2048, 2048, 4).tile);
+}
+
+test "treeQmv: wide byte matrices share each weight across the full tile" {
+    const wide = treeLaunch(8, 8, 9216, 2048, 8);
+    try testing.expectEqual(wide, treeLaunch(8, 8, 9216, 2048, 4));
+    try testing.expectEqual(wide, treeLaunch(8, 8, 2048, 4096, 4));
+    try testing.expectEqual(@as(c_int, 4), treeLaunch(8, 8, 1024, 2048, 4).tile);
+    try testing.expectEqual(@as(c_int, 2), treeLaunch(8, 8, 2048, 512, 4).tile);
+    try testing.expectEqual(@as(c_int, 8), wide.tile);
+    try testing.expectEqual(@as(c_int, 1), wide.rps);
+    try testing.expectEqual(@as(c_int, 1), wide.blocks);
+    try testing.expectEqual(@as(c_int, 2), treeLaunch(4, 8, 9216, 2048, 8).rps);
+    try testing.expectEqual(@as(c_int, 2), treeLaunch(8, 4, 12352, 2048, 4).tile);
+}
+
+test "treeQmv: 4, 8 and 12 verify rows preserve independent projections across widths" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x35b);
+    const rnd = prng.random();
+    for ([_]u32{ 4, 6, 8 }) |bits| for ([_]c_int{ 32, 64, 128 }) |gs| {
+        const k: c_int = if (gs == 64) 4096 else 2048;
+        const n: c_int = if (bits == 8 and gs == 128) 8192 else 256;
+        const wf = try randBf16(a, &.{ n, k }, 0.02, rnd, s);
+        defer _ = mlx.mlx_array_free(wf);
+        const q = try quantize(wf, gs, @intCast(bits), s);
+        defer q.deinit();
+        for ([_]c_int{ 4, 8, 12 }) |rows| {
+            const x = try randBf16(a, &.{ rows, k }, 1.0, rnd, s);
+            defer _ = mlx.mlx_array_free(x);
+            const got = (try treeQmv(x, q.w, q.sc, q.bi, bits, @intCast(gs), bits, s)) orelse return error.Declined;
+            defer _ = mlx.mlx_array_free(got);
+            const want = (try qmv(x, q.w, q.sc, q.bi, bits, @intCast(gs), s)) orelse return error.Declined;
+            defer _ = mlx.mlx_array_free(want);
+            try expectBitEqual(got, want, s);
+        }
+    };
 }

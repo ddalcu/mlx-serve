@@ -1,7 +1,7 @@
 //! The trunk's full-attention layer: gated q/k/v projections, QK norm and partial (M-)RoPE (YaRN), the KV append,
 //! the QSA-served or dense attention arm, the sigmoid output gate; the batched-decode arms over each slot's cache.
 //! copied_from: sdk/blocks/attention/{gated_full,proj,batched}.zig, sdk/blocks/rope/{rope,mrope,yarn}.zig (the
-//! qwen4_exp arms: no spec tree, no row-exact lanes).
+//! qwen4_exp arms: dense tree verification, no row-exact lanes).
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -220,7 +220,12 @@ pub fn gatedFullAttnProjected(
         // The kernel has no mscale slot: YaRN's factor is uniform across the
         // rotated slice, so folding it into the angle rows scales exactly the
         // rotation and nothing else (the pass-through dims never appear).
-        const angles = self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale, 1.0) catch break :blk;
+        var angles = self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale, 1.0) catch break :blk;
+        var ag = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer ag.deinit();
+        if (ctx.tree) |tree| if (tree.attn.max_depth + 1 != seq_len) {
+            angles = try ag.reshape(try ag.take(try ag.reshape(angles, &.{ seq_len, rope_dims }), tree.attn.depth, 0), &.{seq_len * rope_dims});
+        };
         const none_v = mlx.mlx_array{ .ctx = null };
         const pair = (fusedQkNormRope256(self.s, queries, k_r, none_v, fa.q_norm, fa.k_norm, none_v, angles, self.rms_eps_arr, h_count, kv_h, seq_len, rope_dims) catch null) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);
@@ -377,7 +382,39 @@ pub fn gatedFullAttnProjected(
     // (kernel-or-DENSE — a declined kernel falls to the arms below).
     const sel_mode_moe: []const u8 = if (is_prefill) "causal" else "";
     var kv_fused_done = false;
-    if (ctx.qsa_blocks.ctx != null or ctx.qsa_mask.ctx != null) {
+    if (ctx.tree) |tree| tree_attn: {
+        const prefix = mlx.getShape(full_k)[2] - seq_len;
+        // A full chain can read the original KV views unless it straddles MLX's two-pass cutoff.
+        if (tree.attn.max_depth + 1 == seq_len and (prefix + seq_len < 1024 or prefix >= 1023)) {
+            if (try splitCausalSdpa(self.s, q_rope, full_k, full_v, attn_scale)) |rows| {
+                _ = mlx.mlx_array_free(attn_out);
+                attn_out = rows;
+                kv_fused_done = true;
+                break :tree_attn;
+            }
+        }
+        var graph = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer graph.deinit();
+        const width = tree.attn.max_depth + 1;
+        const positions = try graph.arange(@floatFromInt(-prefix - 1), @floatFromInt(width - 1), 1, .int32);
+        const mask = try graph.less(positions, try graph.reshape(tree.attn.depth, &.{ seq_len, 1, 1, 1 }));
+        var kv: [2]mlx.mlx_array = undefined;
+        inline for (.{ full_k, full_v }, 0..) |arr, i| {
+            const pre = try graph.broadcast(try graph.sliceAxis(arr, 2, 0, prefix), &.{ seq_len, kv_h, prefix, hd });
+            const tail = try graph.take(try graph.sliceAxis(arr, 2, prefix, prefix + seq_len), tree.attn.path, 2);
+            const order = try graph.transpose(try graph.reshape(tail, &.{ kv_h, seq_len, width, hd }), &.{ 1, 0, 2, 3 });
+            kv[i] = try graph.concat(&.{ pre, order }, 2);
+        }
+        const queries_one = try graph.transpose(q_rope, &.{ 2, 1, 0, 3 });
+        var rows = try graph.sdpa(queries_one, kv[0], kv[1], attn_scale, .{ .array = mask });
+        // MLX switches to two-pass SDPA at 1024 keys. The ancestors before that split need one pass.
+        if (prefix + 1 < 1024 and prefix + width >= 1024) {
+            const early = try graph.sdpa(queries_one, try graph.sliceAxis(kv[0], 2, 0, 1023), try graph.sliceAxis(kv[1], 2, 0, 1023), attn_scale, .{ .array = try graph.sliceAxis(mask, 3, 0, 1023) });
+            rows = try graph.where(try graph.sliceAxis(mask, 3, 1023, 1024), rows, early);
+        }
+        try mlx.check(mlx.mlx_transpose_axes(&attn_out, rows, &.{ 2, 1, 0, 3 }, 4, self.s));
+        kv_fused_done = true;
+    } else if (ctx.qsa_blocks.ctx != null or ctx.qsa_mask.ctx != null) {
         // qwen4_exp QSA: the indexer already chose the visible blocks
         // (causal folded in). Prefill gathers them by index; decode/
         // verify widths (and a declined gather) run under the bool mask.

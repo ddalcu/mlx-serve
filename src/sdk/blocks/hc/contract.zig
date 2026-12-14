@@ -882,6 +882,7 @@ const Up = struct {
         if (self.vec) {
             g.int("ROWS", rows);
             g.int("SGS", hd2.UPV_SGS);
+            g.int("TRANSPOSE", 0);
         } else g.int("COLS", 16);
         return g;
     }

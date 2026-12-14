@@ -155,7 +155,24 @@ pub fn pleEmbeddingGpu(self: *Trunk, ctx: *ForwardCtx, tbl: ple_gpu.Table, token
     const st = self.qwen4.?;
     if (ctx.ple_defer and ctx.ple_pending != null) return error.PlePendingAlreadySet;
     const ctx_len: usize = st.hash.ngram_size - 1;
-    const flat = if (ctx.batch_slots) |slots| blk: {
+    const branches = if (ctx.tree) |tree| tree.attn.max_depth + 1 != seq_len else false;
+    const flat = if (branches) blk: {
+        const tree = ctx.tree.?;
+        var history: [16 * qwen4_mod.MAX_NGRAM_SIZE]u32 = undefined;
+        const prev = plePrevOf(entry, st.hash.eos);
+        const parents = mlx.mlx_array_data_int32(tree.parents).?;
+        const toks = mlx.mlx_array_data_int32(token_ids) orelse return error.TokenIdsUnreadable;
+        const rows: usize = @intCast(seq_len);
+        if (rows > 16) return error.SpecTreeUnsupported;
+        for (0..rows) |i| {
+            var p = parents[i];
+            for (0..ctx_len) |d| {
+                history[(i + 1) * ctx_len - 1 - d] = if (p < 0) prev[ctx_len - @as(usize, @intCast(-p))] else @intCast(toks[@intCast(p)]);
+                p = if (p < 0) p - 1 else parents[@intCast(p)];
+            }
+        }
+        break :blk try ple_gpu.embedBatched(self.s, tbl, &st.hash, &st.table.?, token_ids, history[0 .. rows * ctx_len], rows, 1);
+    } else if (ctx.batch_slots) |slots| blk: {
         var prev_buf: [MAX_BATCH_ROWS * qwen4_mod.MAX_NGRAM_SIZE]u32 = undefined;
         if (slots.len > MAX_BATCH_ROWS) return error.PleGroupTooWide;
         for (slots, 0..) |sc, i| {
@@ -546,7 +563,26 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     const out = if (fused) (try applyClosure(self.compiled_ple_tail, &.{ cat, pw.conv_w, value4, g_sig })) orelse return error.PleClosure else blk: {
         var conv = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(conv);
-        try mlx.check(mlx.mlx_conv1d(&conv, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
+        if (ctx.tree != null and ctx.tree.?.attn.max_depth + 1 != seq_len) {
+            const tree = ctx.tree.?;
+            const kernel: usize = @intCast(cfg.ple_conv_kernel);
+            var indices: [16 * 16]i32 = undefined;
+            if (seq_len > 16 or kernel > 16) return error.SpecTreeUnsupported;
+            const parents = mlx.mlx_array_data_int32(tree.parents).?;
+            for (0..@intCast(seq_len)) |i| {
+                var p: i32 = @intCast(i);
+                for (0..kernel) |d| {
+                    indices[(i + 1) * kernel - 1 - d] = state_len + p;
+                    for (0..@intCast(dilation)) |_| p = if (p < 0) p - 1 else parents[@intCast(p)];
+                }
+            }
+            var graph = @import("../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+            defer graph.deinit();
+            const index = try graph.fromSlice(i32, indices[0 .. @as(usize, @intCast(seq_len)) * kernel], &.{ seq_len, @intCast(kernel) });
+            const gathered = try graph.reshape(try graph.take(cat, index, 1), &.{ seq_len, @intCast(kernel), hc * hidden });
+            const result = try graph.conv1d(gathered, pw.conv_w, 1, 0, 1, hc * hidden);
+            try mlx.check(mlx.mlx_reshape(&conv, result, &.{ 1, seq_len, hc * hidden }, 3, self.s));
+        } else try mlx.check(mlx.mlx_conv1d(&conv, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
         const conv_act = try self.silu(conv);
         defer _ = mlx.mlx_array_free(conv_act);
         var sum = mlx.mlx_array_new();

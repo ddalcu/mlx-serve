@@ -78,6 +78,12 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
+    if (self.spec_tree != null and mw.router_s.ctx == null) {
+        if (try @import("../../../sdk/blocks/qmm/rowqmv.zig").treeRouter(router_x, mw.router_w, self.s)) |y| return y;
+    }
+    if (self.spec_tree != null and qp.mode == .affine and mw.router_s.ctx != null) {
+        if (try @import("../../../sdk/blocks/qmm/rowqmv.zig").treeQmv(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, self.config.quant_bits, self.s)) |y| return y;
+    }
     return qm.qmatmulFor(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, if (self.solo_decode) .router else .standard, self.s);
 }
 
@@ -499,7 +505,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         moe_reduced = true;
         shared_fused = fp4_shared != null;
         cost_arm = 1;
-    } else if (B * S == 1 and affine4Eligible(self.config, gate_qp, up_qp, down_qp) and
+    } else if ((B * S == 1 or self.spec_tree != null) and affine4Eligible(self.config, gate_qp, up_qp, down_qp) and
         try self.moeAffine4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null, null))
     {
         moe_reduced = true;
@@ -1197,16 +1203,16 @@ pub fn moeAffine4Decode(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_arr
     const k = ks[ks.len - 1];
     var x1 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x1);
-    try mlx.check(mlx.mlx_reshape(&x1, expert_x, &.{xs[2]}, 1, self.s));
+    try mlx.check(mlx.mlx_reshape(&x1, expert_x, &.{xs[2] * xs[1]}, 1, self.s));
     var ind1 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ind1);
-    try mlx.check(mlx.mlx_reshape(&ind1, inds, &.{k}, 1, self.s));
+    try mlx.check(mlx.mlx_reshape(&ind1, inds, &.{k * xs[1]}, 1, self.s));
     var ind_u = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ind_u);
     try mlx.check(mlx.mlx_astype(&ind_u, ind1, .uint32, self.s));
     var sc1 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sc1);
-    try mlx.check(mlx.mlx_reshape(&sc1, norm_scores, &.{k}, 1, self.s));
+    try mlx.check(mlx.mlx_reshape(&sc1, norm_scores, &.{k * xs[1]}, 1, self.s));
     const sigtab = try swigluSigTable(self.s, mlx.mlx_array_dtype(expert_x), std.heap.c_allocator);
     const Bank = moe_affine4.Bank;
     const y = (try moe_affine4.decode(self.s, x1, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, mw.bank_views, shared, ungated, ind_u, sc1, sigtab, group_size)) orelse return false;

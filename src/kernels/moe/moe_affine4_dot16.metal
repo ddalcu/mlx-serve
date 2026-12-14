@@ -1,3 +1,14 @@
+// Interleave short output stripes across routes so neighboring threadgroups share cached weights.
+template <uint Width, uint Stripe>
+inline uint2 aff_tile(uint3 pos, uint depth) {
+  if constexpr (Stripe > 1 && Width % Stripe == 0) {
+    const uint i = pos.z * Width + pos.y;
+    const uint section = (i / Stripe) / depth;
+    return uint2(section * Stripe + i % Stripe, i / Stripe - section * depth);
+  }
+  return pos.yz;
+}
+
 inline float mlxserve_a4_dot16(uint2 w, thread const float* x) {
   float a = 0.0f, b = 0.0f;
   for (int j = 0; j < 8; ++j) {

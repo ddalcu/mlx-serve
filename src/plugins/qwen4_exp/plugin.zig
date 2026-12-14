@@ -401,6 +401,8 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         .capture_hidden = null,
         .capture_hidden_all = if (f.want_hidden and f.logits != .none) &hidden else null,
         .capture_layers = if (cap_ids.len > 0) &cl else null,
+        .tree = if (ec) |e| e.tree else null,
+        .pipeline_build = if (ec) |e| e.pipeline_build else 0,
         .capture_ssm_seq = f.mode == .verify,
         .vision_embeddings = if (f.media.ctx != null) Array{ .ctx = f.media.ctx } else null,
         .vision_splice_offset = f.media_offset,

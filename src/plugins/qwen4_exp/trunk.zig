@@ -94,6 +94,7 @@ pub const Trunk = struct {
     /// A verify forward in flight: the recurrent layers keep each row's state for the partial-accept rollback.
     spec_capture_ssm: bool = false,
     solo_decode: bool = false,
+    spec_tree: ?*const @import("../../engines/mlx/forward_ctx.zig").SpecTree = null,
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
@@ -217,6 +218,7 @@ pub const Trunk = struct {
     pub const qsaInstallRing = @import("qsa/indexer.zig").qsaInstallRing;
     pub const qsaMask = @import("qsa/indexer.zig").qsaMask;
     pub const qsaMaskBatched = @import("qsa/indexer.zig").qsaMaskBatched;
+    pub const commitTreeAux = @import("attention.zig").commitTreeAux;
     pub const qsaMaskFromQk = @import("qsa/indexer.zig").qsaMaskFromQk;
     pub const qsaPooledCosSin = @import("qsa/indexer.zig").qsaPooledCosSin;
     pub const qsaPooledKeys = @import("qsa/indexer.zig").qsaPooledKeys;

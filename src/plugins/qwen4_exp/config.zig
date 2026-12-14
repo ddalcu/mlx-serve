@@ -822,6 +822,7 @@ pub fn facts(c: *Config) abi.Parsed {
         .shared_readonly_state = true,
         .dflash_capture = true,
         .dflash_policy = true,
+        .spec_tree = true,
         .long_ctx = true,
         .moe = c.num_experts > 0,
         .spec_rollback = true,

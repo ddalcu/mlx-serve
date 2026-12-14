@@ -131,16 +131,21 @@ pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
     if (hidden <= 0 or inter <= 0 or @rem(gsh[2] * 32, hidden) != 0) return null;
     const bits: c_int = @divExact(gsh[2] * 32, hidden);
     if (!servesBits(bits) or dsh[2] * 32 != inter * bits) return null;
-    if (@rem(hidden, gs) != 0 or @rem(inter, gs) != 0 or @rem(inter, ROWS * SGS) != 0 or @rem(hidden, ROWS * SGS) != 0) return null;
+    if (@rem(hidden, gs) != 0 or @rem(inter, gs) != 0) return null;
     if (@rem(hidden, 16) != 0 or @rem(inter, 16) != 0) return null;
     const xsh = mlx.getShape(x);
-    if (xsh.len != 1 or xsh[0] != hidden) return null;
+    if (xsh.len != 1 or @mod(xsh[0], hidden) != 0) return null;
+    const nrows = @divExact(xsh[0], hidden);
+    const rows: c_int = if (nrows > 1) 2 else ROWS;
+    if (@rem(inter, rows * SGS) != 0 or @rem(hidden, rows * SGS) != 0) return null;
+    if (nrows < 1 or nrows > 16 or (nrows != 1 and ungated != null)) return null;
     const ish = mlx.getShape(inds);
     if (ish.len != 1 or !std.mem.eql(c_int, ish, mlx.getShape(scores))) return null;
-    const topk: c_int = ish[0];
+    if (@mod(ish[0], nrows) != 0) return null;
+    const topk: c_int = @divExact(ish[0], nrows);
     if (shared) |sh| {
-        if (mlx.mlx_array_dtype(sh.down) != dt or mlx.mlx_array_dtype(sh.logit) != dt or mlx.mlx_array_size(sh.logit) != 1) return null;
-        if (mlx.mlx_array_size(sh.down) != @as(usize, @intCast(hidden))) return null;
+        if (mlx.mlx_array_dtype(sh.down) != dt or mlx.mlx_array_dtype(sh.logit) != dt or mlx.mlx_array_size(sh.logit) != @as(usize, @intCast(nrows))) return null;
+        if (mlx.mlx_array_size(sh.down) != @as(usize, @intCast(hidden * nrows))) return null;
     }
     var si: c_int = 0;
     if (ungated) |u| {
@@ -170,10 +175,10 @@ pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
     // Without a shared expert its operands are never read; any array of the right type binds.
     const ug = ungated orelse Ungated{ .gate = bound.gate, .up = bound.up, .down = bound.down };
     const se = @divExact(si, inter);
-    const act = try apply(gateup_kernel.?, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, ug.gate.w, ug.gate.s, ug.gate.b, ug.up.w, ug.up.s, ug.up.b }, &.{ topk + se, inter }, dt, .{ 32, @divExact(inter, ROWS), topk + se }, ROWS, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", se }, .{ "BITS", bits } }, s);
+    const act = try apply(gateup_kernel.?, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, ug.gate.w, ug.gate.s, ug.gate.b, ug.up.w, ug.up.s, ug.up.b }, &.{ nrows * topk + se, inter }, dt, .{ 32, @divExact(inter, rows), nrows * topk + se }, rows, &.{ .{ "STRIPE", if (nrows > 1) 16 else 1 }, .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", se }, .{ "BITS", bits } }, s);
     defer _ = mlx.mlx_array_free(act);
     const sh = shared orelse Shared{ .down = scores, .logit = scores };
-    const y = try apply(downred_kernel.?, &.{ act, bound.down.w, bound.down.s, bound.down.b, inds, scores, sh.down, sh.logit, ug.down.w, ug.down.s, ug.down.b }, &.{hidden}, dt, .{ 32, @divExact(hidden, ROWS), 1 }, ROWS, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SHARED", @intFromBool(shared != null) }, .{ "SI", si }, .{ "BITS", bits } }, s);
+    const y = try apply(downred_kernel.?, &.{ act, bound.down.w, bound.down.s, bound.down.b, inds, scores, sh.down, sh.logit, ug.down.w, ug.down.s, ug.down.b }, &.{nrows * hidden}, dt, .{ 32, @divExact(hidden, rows), nrows }, rows, &.{ .{ "STRIPE", if (nrows > 1) 32 else 1 }, .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SHARED", @intFromBool(shared != null) }, .{ "SI", si }, .{ "BITS", bits } }, s);
     if (!engaged) {
         engaged = true;
         log.info("[moe] affine-{d} decode kernels engaged: topk={d} inter={d} hidden={d} gs={d} ungated_shared={d}\n", .{ bits, topk, inter, hidden, gs, si });
@@ -218,7 +223,7 @@ pub fn gateupRowsForDecode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: 
     }
     const gbind = if (views) |v| v.gate else gate;
     const ubind = if (views) |v| v.up else up;
-    return try apply(gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", 0 }, .{ "BITS", bits } }, s);
+    return try apply(gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{ .{ "STRIPE", 1 }, .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", 0 }, .{ "BITS", bits } }, s);
 }
 
 fn gateUpTile(rows: c_int, inter: c_int, bits: c_int, solo_dual_nax: bool) c_int {

@@ -171,13 +171,14 @@ const dflashContractObject = dflash_contract.object;
 
 /// The width a DFlash sidecar at `dir` is quantized to at load: 0 when it is
 /// not one, ships packed already (`quantization` in its config) or loads dense.
-pub fn sidecarQuantBits(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) u32 {
+pub fn sidecarQuantBits(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, bits: u32) u32 {
+    if (bits == 0) return 0;
     const content = readConfigFile(io, allocator, dir) catch return 0;
     defer allocator.free(content);
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return 0;
     defer parsed.deinit();
     if (parsed.value != .object or !isDflashConfigJson(parsed.value.object)) return 0;
-    return if (parsed.value.object.get("quantization") != null) 0 else defaultQuantBits(transformer_mod.verifyQmmNaxAvailable());
+    return if (parsed.value.object.get("quantization") != null) 0 else bits;
 }
 
 /// Read `<dir>/config.json` and answer whether it declares DFlash. Any
@@ -612,6 +613,26 @@ pub const QUANT_GROUP: u32 = 64;
 /// A NAX chip (M5) drafts faster from a 4-bit assistant; M1-M4 keep 8-bit.
 pub fn defaultQuantBits(nax: bool) u32 {
     return if (nax) 4 else DEFAULT_QUANT_BITS;
+}
+
+pub fn qwen4TreeTarget(cfg: *const ModelConfig, gpu: @import("../../../../mlx/device.zig").Device) bool {
+    return gpu.nax and gpu.dies == 2 and cfg.isQwen4() and cfg.hidden_size == 2048 and
+        cfg.num_hidden_layers == 40 and cfg.quant_mode == .affine and (cfg.quant_bits == 4 or cfg.quant_bits == 8);
+}
+
+test "Qwen4 tree draft only keeps native precision for supported Ultra targets" {
+    const ultra = @import("../../../../mlx/device.zig").Device{ .nax = true, .dies = 2 };
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .hidden_size = 2048, .num_hidden_layers = 40, .quant_mode = .affine, .quant_bits = 4 };
+    try testing.expect(qwen4TreeTarget(&cfg, ultra));
+    cfg.quant_bits = 8;
+    try testing.expect(qwen4TreeTarget(&cfg, ultra));
+    try testing.expect(!qwen4TreeTarget(&cfg, .{ .nax = true }));
+    try testing.expect(!qwen4TreeTarget(&cfg, .{ .dies = 2 }));
+    cfg.quant_bits = 6;
+    try testing.expect(!qwen4TreeTarget(&cfg, ultra));
+    cfg.quant_bits = 4;
+    cfg.model_type = "qwen3_5_moe";
+    try testing.expect(!qwen4TreeTarget(&cfg, ultra));
 }
 
 test "defaultQuantBits: 4-bit assistant on NAX, 8-bit elsewhere" {
@@ -2165,7 +2186,33 @@ pub fn topKRows(logits: mlx.mlx_array, k: usize, s: mlx.mlx_stream) !?[2]mlx.mlx
     return out;
 }
 
+// The shortlist only proposes tree nodes. The verifier still reads the full target head.
+pub fn treeShortlist(model: *const DflashModel, target: *const Transformer, x: mlx.mlx_array) !?struct { ids: mlx.mlx_array, scores: mlx.mlx_array } {
+    const rc = if (model.rerank_coarse) |*c| c else return null;
+    const s = model.s;
+    const coarse = try qmatmulBits(x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, s);
+    defer _ = mlx.mlx_array_free(coarse);
+    const top = (try topKRows(coarse, RERANK_SHORTLIST_K, s)) orelse return null;
+    defer _ = mlx.mlx_array_free(top[1]);
+    errdefer _ = mlx.mlx_array_free(top[0]);
+    const qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
+    const scores = try scoreDraftRows(x, top[0], target.lm_head_w, target.lm_head_s, target.lm_head_b, qp.bits, qp.group_size, s);
+    return .{ .ids = top[0], .scores = scores };
+}
+
+fn scoreDraftRows(x: mlx.mlx_array, cands: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, gs: u32, s: mlx.mlx_stream) !mlx.mlx_array {
+    var g = @import("../../../../mlx/ops.zig").Graph.init(std.heap.page_allocator, s);
+    defer g.deinit();
+    // Use draft positions as the batch axis so each sees only its own candidate rows.
+    const sh = mlx.getShape(cands);
+    const ids = try g.reshape(cands, &.{ sh[1], sh[2] });
+    const rows = try g.reshape(x, &.{ sh[1], 1, mlx.getShape(x)[2] });
+    const scores = try g.qmm(rows, try g.take(w, ids, 0), try g.take(sc, ids, 0), try g.take(bi, ids, 0), @intCast(gs), @intCast(bits));
+    return g.escape(try g.reshape(scores, sh));
+}
+
 pub fn lattice(
+    shortlist: ?mlx.mlx_array,
     allocator: std.mem.Allocator,
     sel: *const Selector,
     top_k: u32,
@@ -2206,6 +2253,13 @@ pub fn lattice(
         defer _ = mlx.mlx_array_free(unary);
         try mlx.check(mlx.mlx_take_along_axis(&unary, draft_logits, cands_i32, 2, s));
         try mlx.check(mlx.mlx_astype(&unary_f32, unary, .float32, s));
+    }
+
+    if (shortlist) |ids| {
+        var vocab_ids = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(vocab_ids);
+        try mlx.check(mlx.mlx_take_along_axis(&vocab_ids, ids, cands_i32, 2, s));
+        try mlx.check(mlx.mlx_array_set(&cands_i32, vocab_ids));
     }
 
     // ── Hidden projection over the draft rows ──
@@ -2369,6 +2423,8 @@ pub fn lattice(
 /// node taken next. Parameters follow TensorFold's fit (MIT): the head's raw
 /// scores are overconfident and its pairwise term too strong.
 pub const TreeParams = struct {
+    /// Cost per row relative to the fixed round cost, for four-row verify tiles.
+    row_cost: ?f32 = null,
     max_nodes: usize,
     children: usize = 4,
     tau: f32 = 1.5,
@@ -2434,6 +2490,9 @@ pub fn bestFirstTree(allocator: std.mem.Allocator, lat: *const Lattice, p: TreeP
         }
     };
     try Push.run(allocator, &queue, lat, scores[0..k], p, -1, null, 0, 0);
+    var expected: f32 = 1;
+    var best_rate: f32 = 0;
+    var best_count: usize = 0;
     var n: usize = 0;
     while (n < p.max_nodes and queue.items.len > 0) {
         var bi: usize = 0;
@@ -2446,7 +2505,19 @@ pub fn bestFirstTree(allocator: std.mem.Allocator, lat: *const Lattice, p: TreeP
         tree.depth[n] = it.depth;
         if (it.depth + 1 < lat.m) try Push.run(allocator, &queue, lat, scores[0..k], p, @intCast(n), it.cand, it.depth + 1, it.value);
         n += 1;
+        if (p.row_cost) |cost| {
+            expected += @exp(it.value);
+            if ((n + 1) % 4 == 0) {
+                const rate = expected / (1 + @as(f32, @floatFromInt(n + 1)) * cost);
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_count = n;
+                }
+            }
+            if (n == lat.m and it.depth + 1 == n) break;
+        }
     }
+    if (best_count != 0) n = best_count;
     if (n < p.max_nodes) {
         tree.tokens = try allocator.realloc(tree.tokens, n);
         tree.parents = try allocator.realloc(tree.parents, n);
@@ -2528,7 +2599,7 @@ pub fn selectPath(
     rand: std.Random,
     s: mlx.mlx_stream,
 ) !SelectedPath {
-    var lat = try lattice(allocator, sel, top_k, blk_hidden, draft_logits, anchor_id, s);
+    var lat = try lattice(null, allocator, sel, top_k, blk_hidden, draft_logits, anchor_id, s);
     defer lat.deinit(allocator);
     const m = lat.m;
     const k = lat.k;
@@ -5193,6 +5264,23 @@ test "dflash2 fixture parity: conv block forward + greedy selector path vs z-lab
     }
 }
 
+test "bestFirstTree: pick the tile with the most expected tokens per unit time" {
+    const a = std.testing.allocator;
+    var cands: [28]i32 = undefined;
+    for (&cands, 0..) |*c, j| c.* = @intCast(j);
+    var unary: [28]f32 = @splat(0);
+    var e0: [4]f32 = @splat(0);
+    var e: [96]f32 = @splat(0);
+    const lat = Lattice{ .m = 7, .k = 4, .cands = &cands, .unary = &unary, .e0 = &e0, .e = &e };
+    var uncertain = try bestFirstTree(a, &lat, .{ .max_nodes = 11, .row_cost = 0.125 });
+    defer uncertain.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), uncertain.tokens.len);
+    for (0..7) |i| unary[i * 4] = 30;
+    var certain = try bestFirstTree(a, &lat, .{ .max_nodes = 11, .row_cost = 0.125 });
+    defer certain.deinit(a);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 4, 8, 12, 16, 20, 24 }, certain.tokens);
+}
+
 test "bestFirstTree: the confident chain comes first, then its likeliest sibling" {
     const allocator = std.testing.allocator;
     // m = 3 positions, k = 3 candidates; candidate 0 dominates, candidate 1 is
@@ -5436,6 +5524,18 @@ test "dflash: rerankSelectApply matches CPU selectPath when true top-K lies insi
     for (0..M) |t| for (0..RK) |j| { cands_data[t * RK + j] = @intCast(j); };
     const cands = mlx.mlx_array_new_data(&cands_data, &[_]c_int{ 1, M, RK }, 3, .int32);
     defer _ = mlx.mlx_array_free(cands);
+    const scored = try scoreDraftRows(x_rows, cands, lm_w, lm_s, lm_b, 6, 64, s);
+    defer _ = mlx.mlx_array_free(scored);
+    try testing.expectEqualSlices(c_int, mlx.getShape(logits), mlx.getShape(scored));
+    var expected = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(expected);
+    var actual = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(actual);
+    try mlx.check(mlx.mlx_astype(&expected, logits, .float32, s));
+    try mlx.check(mlx.mlx_astype(&actual, scored, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(expected));
+    try mlx.check(mlx.mlx_array_eval(actual));
+    try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(expected).?[0..M * RK], mlx.mlx_array_data_float32(actual).?[0..M * RK]);
     const hp = try sel.hidden_projection.apply(x_rows, s);
     defer _ = mlx.mlx_array_free(hp);
     const aid: i32 = @intCast(anchor_id);

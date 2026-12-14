@@ -608,6 +608,8 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const entries = ctx.ssm_entries orelse return error.MissingSsmEntries;
     const hc: c_int = @intCast(cfg.hc_count);
 
+    self.spec_tree = ctx.tree;
+    defer self.spec_tree = null;
     self.spec_capture_ssm = ctx.capture_ssm_seq;
     defer self.spec_capture_ssm = false;
 
@@ -668,13 +670,13 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     } else false;
     const solo = dual_nax and batch == 1 and cfg.hidden_size == SOLO_HIDDEN and
         (!@import("builtin").is_test or verify_projection.single_verify_test_features[@backingInt(verify_projection.SingleVerifyFeature.solo)]);
-    const ladder = if (is_prefill)
+    const ladder = if (ctx.tree != null) ctx.pipeline_build else if (is_prefill)
         verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo)
     else if (ctx.batch_slots != null)
         self.decode_async_ladder_qwen4
     else
         self.decode_async_ladder;
-    self.solo_decode = solo and (!is_prefill or ladder != 0);
+    self.solo_decode = ctx.tree == null and solo and (!is_prefill or ladder != 0);
     defer self.solo_decode = false;
     var ladder_blocked = false;
     for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
@@ -2565,4 +2567,96 @@ test "qwen4 prefill submits intermediate checkpoints but waits at the last layer
     try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 4, 40, 4, false));
     try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 39, 39, 4, true));
     try std.testing.expectEqual(CadenceAction.submit, prefillCheckpoint(4096, 4, 40, 4, true));
+}
+
+test "Qwen4 tree verify every chosen ancestor has serial logits (QWEN4_TEST_MODEL)" {
+    const path = env.get(.QWEN4_TEST_MODEL) orelse return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = try model_mod.parseConfig(io, a, std.mem.span(path));
+    defer config.deinit(a);
+    var shell = try @import("../../engines/mlx/plugin/driver.zig").load(io, a, &config, std.mem.span(path), mlx.gpuStream());
+    defer shell.deinit();
+    const xfm = shell.qwen4Trunk().?;
+    xfm.config.dflash_bound = true;
+    const prefix_len = if (env.get(.SINGLE_MTP_TEST_CONTEXT)) |value| try std.fmt.parseInt(usize, std.mem.span(value), 10) else 1019;
+    const ids = try a.alloc(i32, prefix_len + 20);
+    defer a.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast(1 + (i * 7919) % 40000);
+    for ([_]usize{ 4, 8, 12 }) |width| {
+        const serial = try Qwen4TestSlot.init(a, config.num_hidden_layers);
+        defer serial.deinit(a);
+        const verify = try Qwen4TestSlot.init(a, config.num_hidden_layers);
+        defer verify.deinit(a);
+        for ([_]*Qwen4TestSlot{ serial, verify }) |slot| {
+            slot.ctx.skip_lm_head = true;
+            const prompt = try slot.forward(xfm, ids[0..prefix_len]);
+            defer _ = mlx.mlx_array_free(prompt);
+            try mlx.check(mlx.mlx_array_eval(prompt));
+            slot.ctx.skip_lm_head = false;
+        }
+        verify.ctx.capture_ssm_seq = true;
+        verify.ctx.spec_verify = true;
+        var parents = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 1, 8, 9, 10 };
+        var depth = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 2, 3, 4, 5 };
+        if (width == 4) {
+            parents[3] = 1;
+            depth[3] = 2;
+        }
+        const tree = @import("../../engines/mlx/spec/tree.zig").specTreeFor(parents[0..width], depth[0..width], if (width == 4) 2 else 7);
+        defer tree.deinit();
+        verify.ctx.tree = &tree;
+        verify.ctx.pipeline_build = @import("../../engines/mlx/spec/dflash_tree.zig").VERIFY_PIPELINE_LAYERS;
+        const row = ids[prefix_len..][0..width];
+        const all = try verify.forward(xfm, row);
+        defer _ = mlx.mlx_array_free(all);
+        const yy = try qwen4ReadF32(a, all, xfm.s);
+        defer a.free(yy);
+        const kept: []const usize = switch (width) {
+            4 => &.{ 0, 1, 3 },
+            8 => &.{ 0, 1, 2, 3, 4, 5 },
+            else => &.{ 0, 1, 8, 9, 10, 11 },
+        };
+        for (kept) |j| {
+            const one = try serial.forward(xfm, row[j..][0..1]);
+            defer _ = mlx.mlx_array_free(one);
+            const xx = try qwen4ReadF32(a, one, xfm.s);
+            defer a.free(xx);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(xx), std.mem.sliceAsBytes(yy[j * xx.len ..][0..xx.len]));
+        }
+        verify.ctx.tree = null;
+        verify.ctx.pipeline_build = 0;
+        verify.ctx.capture_ssm_seq = false;
+        verify.ctx.spec_verify = false;
+        var path_buf: [6]i32 = undefined;
+        const path_rows = path_buf[0..kept.len];
+        for (kept, 0..) |r, i| path_rows[i] = @intCast(r);
+        if (width == 4) try verify.cache.compactRows(prefix_len, &.{ 1, 3 }, xfm.s);
+        if (width == 12) try verify.cache.compactRows(prefix_len, &.{ 1, 8, 9, 10, 11 }, xfm.s);
+        try verify.cache.truncate(prefix_len + kept.len, xfm.s);
+        verify.off = prefix_len + kept.len;
+        for (verify.entries) |*e| {
+            try @import("../../engines/mlx/ssm/entry.zig").ssmCommitTreePath(e, path_rows, switch (width) {
+                4 => .{ 3, 4, 6 },
+                8 => .{ 6, 7, 8 },
+                else => .{ 12, 13, 14 },
+            }, xfm.s);
+        }
+        try xfm.commitTreeAux(&verify.ctx, path_rows, width, prefix_len);
+        for (verify.entries) |*e| ssmFreeSpecCapture(e);
+        // At the last eligible prefix this also checks the first sparse QSA reads.
+        for (0..8) |k| {
+            const tail = ids[prefix_len + parents.len + k ..][0..1];
+            const got = try verify.forward(xfm, tail);
+            defer _ = mlx.mlx_array_free(got);
+            const want = try serial.forward(xfm, tail);
+            defer _ = mlx.mlx_array_free(want);
+            const a1 = try qwen4ReadF32(a, got, xfm.s);
+            defer a.free(a1);
+            const a2 = try qwen4ReadF32(a, want, xfm.s);
+            defer a.free(a2);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a2), std.mem.sliceAsBytes(a1));
+        }
+    }
 }

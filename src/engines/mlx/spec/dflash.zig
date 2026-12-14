@@ -297,7 +297,18 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // A plain round supplies a fresh committed row for the next draft.
     if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null))
         return try self.dflashPlainRound(allocator, t1, serial, stochastic, mtp_seed_round);
-    if (self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
+    // Keep the entire tree inside dense QSA. Sparse reads need a separate index per branch.
+    const qtree = !serial and !stochastic and m_draft == 7 and model.selector != null and model.markov == null and
+        @import("../../../env.zig").one(.QWEN4_TREE) and self.ctx.cache.config.scheme == .off and
+        self.ctx.batch_slots == null and self.ctx.ssm_entries != null and self.ctx.mrope_pos == null and
+        @import("../../../sdk/blocks/gdn/decode_fused.zig").gdnDecodeRecurEnabled() and
+        if (xfm.qwen4Trunk()) |t| blk: {
+            const cfg = t.config;
+            break :blk dflash_mod.qwen4TreeTarget(&cfg, @import("../../../mlx/device.zig").device()) and
+                t.qwen4 != null and t.qwen4.?.gpu != null and
+                anchor_pos + @import("dflash_tree.zig").QWEN4_TREE_W <= cfg.indexer_budget;
+        } else false;
+    if (!qtree and self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
     // DFlash2 path selector: when the sidecar ships one, drafts come from
     // the pairwise-scored path trace instead of per-position argmax /
     // block sampling. Greedy requests keep the byte-equality bar (a
@@ -312,12 +323,12 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // is what the head is for — dropping it drafts every position from
     // an uncorrected distribution the sidecar was never trained to emit.
     const use_markov = model.markov != null;
-    const tree_round = use_selector and !use_markov and (serial or !stochastic) and xfm.specTreeSupported() and self.dflash_pol == null;
+    const tree_round = qtree or use_selector and !use_markov and (serial or !stochastic) and xfm.specTreeSupported() and self.dflash_pol == null;
     // A continuation the context backs long enough to fill the tree is
     // verified as the round's chain, with no assistant forward.
     if (tree_round and self.dflash_copy_silent > 0) {
         self.dflash_copy_silent -= 1;
-    } else if (tree_round) {
+    } else if (tree_round and !qtree) {
         const prompt = self.prompt_ids_owned;
         const gen = self.generated_ids.items;
         const committed = try allocator.alloc(u32, @min(prompt.len + gen.len + 1, DFLASH_COPY_WINDOW));
@@ -344,7 +355,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             }
         }
         if (tree_copy) |chain| {
-            const res = try self.dflashTreeRound(allocator, model, dctx, null, null, t1, m, anchor_pos, kv_step_snap, serial, chain);
+            const res = try self.dflashTreeRound(allocator, model, dctx, null, null, null, t1, m, anchor_pos, kv_step_snap, serial, chain);
             if (from_record) {
                 if (self.recall) |*rd| rd.observe(@intCast(chain.len), @intCast(res.accepted_tokens), self.recall_round);
                 self.dflash_recalls += 1;
@@ -358,7 +369,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // DFlash reads mask rows 1..bs-1 (anchor row dropped), DSpark reads
     // ALL rows starting at the anchor — so DSpark needs only m noise rows
     // for the same m drafts and the same verify width.
-    const lazy_rerank = use_selector and !use_markov and !stochastic and !serial and
+    const lazy_rerank = !qtree and use_selector and !use_markov and !stochastic and !serial and
         self.dflash_pol != null and model.rerank_coarse != null and
         model.lilicorr == null and !model.config.anchor_row_drafts and mlx.streamIsGpu(s);
     var m_plan: u32 = m_draft;
@@ -432,7 +443,11 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     } else {
         try mlx.check(mlx.mlx_array_set(&blk_for_head, blk_hidden));
     }
-    const draft_logits_all = try model.draftLogits(xfm, blk_for_head);
+    const shortlist = if (qtree and pre_sliced) try dflash_mod.treeShortlist(model, xfm, blk_for_head) else null;
+    defer if (shortlist) |sl| {
+        _ = mlx.mlx_array_free(sl.ids);
+    };
+    const draft_logits_all = if (shortlist) |sl| sl.scores else try model.draftLogits(xfm, blk_for_head);
     defer _ = mlx.mlx_array_free(draft_logits_all);
 
     if (model.lilicorr) |*hd| {
@@ -493,7 +508,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         try mlx.check(mlx.mlx_slice(&draft_logits, draft_logits_all, &start, 3, &stop, 3, &strides, 3, s));
     }
     if (tree_round) {
-        return try self.dflashTreeRound(allocator, model, dctx, blk_hidden, draft_logits, t1, m, anchor_pos, kv_step_snap, serial, &.{});
+        return try self.dflashTreeRound(allocator, model, dctx, blk_hidden, draft_logits, if (shortlist) |sl| sl.ids else null, t1, m, anchor_pos, kv_step_snap, serial, &.{});
     }
     var sel_path: ?dflash_mod.SelectedPath = null;
     defer if (sel_path) |*sp| sp.deinit(allocator);

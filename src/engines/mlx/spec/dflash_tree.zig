@@ -14,7 +14,6 @@ const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
 const isEosId = @import("../../../sdk/request/stops.zig").isEosId;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
 
-
 var dflash_tree_logged = false;
 var dflash_copy_logged = false;
 /// A verify forward goes to the GPU every this many layers while the rest
@@ -22,6 +21,8 @@ var dflash_copy_logged = false;
 pub const VERIFY_PIPELINE_LAYERS: u32 = 4;
 /// Rows of a draft-tree verify: the pending token and up to 15 nodes.
 pub const DFLASH_TREE_W = 16;
+/// Anchor, seven draft positions and up to four alternatives.
+pub const QWEN4_TREE_W = 12;
 /// Context tokens that must back a copied continuation (TensorFold's
 /// "confident" bar: shorter backing lost more rounds than it won at 4k-16k).
 pub const DFLASH_COPY_MATCH = 24;
@@ -58,6 +59,7 @@ pub fn dflashTreeRound(
     dctx: *dflash_mod.DflashCtx,
     blk_hidden: ?mlx.mlx_array,
     draft_logits: ?mlx.mlx_array,
+    shortlist: ?mlx.mlx_array,
     t1: u32,
     m: u32,
     anchor_pos: usize,
@@ -70,7 +72,8 @@ pub fn dflashTreeRound(
     const MAX_W = DFLASH_TREE_W;
     const tracing = dflashTraceEnabled();
     var ph = io_util.Stopwatch.init(self.timer.io);
-    const max_nodes = dflashTreeNodes(m);
+    const qwen4 = xfm.qwen4Trunk() != null;
+    const max_nodes = if (qwen4) QWEN4_TREE_W - 1 else dflashTreeNodes(m);
     if (!dflash_tree_logged) {
         dflash_tree_logged = true;
         log.info("[dflash] draft trees engaged: up to {d} nodes a round\n", .{max_nodes});
@@ -86,13 +89,16 @@ pub fn dflashTreeRound(
     depth[0] = 0;
     toks[0] = @intCast(t1);
     if (copy.len == 0) {
-        var lat = try dflash_mod.lattice(allocator, &model.selector.?, model.config.selector_top_k, blk_hidden.?, draft_logits.?, t1, s);
+        var lat = try dflash_mod.lattice(shortlist, allocator, &model.selector.?, model.config.selector_top_k, blk_hidden.?, draft_logits.?, t1, s);
         defer lat.deinit(allocator);
         // A sampled target's scores carry its own noise at each position's candidates.
         const noise: ?[]f32 = if (serial) try self.treeNoise(allocator, &lat) else null;
         defer if (noise) |nz| allocator.free(nz);
         var tree = try dflash_mod.bestFirstTree(allocator, &lat, .{
             .max_nodes = max_nodes,
+            .row_cost = if (qwen4) 0.125 else null,
+            .tau = if (qwen4) 1.25 else 1.5,
+            .edge_w = if (qwen4) 1.0 else 0.6,
             .temperature = if (serial) self.sampling.temperature else 1.0,
             .noise = noise,
         });
@@ -135,17 +141,20 @@ pub fn dflashTreeRound(
     var cl = transformer_mod.CaptureLayers{ .ids = model.config.captureIds(), .out = cap_out };
     self.ctx.capture_layers = &cl;
     self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
+    const prev_verify = self.ctx.spec_verify;
+    if (qwen4) self.ctx.spec_verify = true;
     self.ctx.tree = &spec_tree;
     self.ctx.pipeline_build = VERIFY_PIPELINE_LAYERS;
     const verify_logits = xfm.forwardWith(&self.ctx, verify_input);
     self.ctx.capture_layers = null;
     self.ctx.capture_ssm_seq = false;
     self.ctx.tree = null;
+    self.ctx.spec_verify = prev_verify;
     self.ctx.pipeline_build = 0;
-    const logits = try verify_logits;
     defer if (self.ctx.ssm_entries) |entries| {
         for (entries) |*entry| transformer_mod.ssmFreeSpecCapture(entry);
     };
+    const logits = try verify_logits;
     self.dflash_attempted += 1;
 
     var targets = blk: {
@@ -181,6 +190,9 @@ pub fn dflashTreeRound(
     // Commit: the accepted path's KV rows move to consecutive positions,
     // the GDN state is the last kept node's, the conv window its path's.
     const n_commit: usize = 1 + @as(usize, accepted);
+    // Qwen4 can update the drafter on the GPU while the host builds the recurrent replay.
+    const early = qwen4 and !tracing;
+    if (early) try appendTreeContext(allocator, model, dctx, cap_out, path_rows[0..n_commit], anchor_pos, false);
     var moved = false;
     for (1..n_commit) |j| {
         if (path_rows[j] != j) moved = true;
@@ -197,6 +209,7 @@ pub fn dflashTreeRound(
         var kept: [MAX_W]i32 = undefined;
         for (path_rows[0..n_commit], kept[0..n_commit]) |r, *k| k.* = @intCast(r);
         for (entries) |*entry| try transformer_mod.ssmCommitTreePath(entry, kept[0..n_commit], conv_rows, s);
+        if (xfm.qwen4Trunk()) |t| try t.commitTreeAux(&self.ctx, kept[0..n_commit], w, anchor_pos);
     }
     self.ctx.moe_seq_offset.* = anchor_pos + n_commit;
     if (accepted + 1 < w) self.partial_rounds += 1;
@@ -205,33 +218,9 @@ pub fn dflashTreeRound(
         ph.reset();
     }
 
-    // The assistant context grows by the kept rows' captures.
-    {
-        var idx_buf: [MAX_W]i32 = undefined;
-        for (0..n_commit) |j| idx_buf[j] = @intCast(path_rows[j]);
-        const idx = mlx.mlx_array_new_data(&idx_buf, &[_]c_int{@intCast(n_commit)}, 1, .int32);
-        defer _ = mlx.mlx_array_free(idx);
-        const kept = try allocator.alloc(mlx.mlx_array, cap_out.len);
-        var kept_n: usize = 0;
-        defer {
-            for (kept[0..kept_n]) |a| _ = mlx.mlx_array_free(a);
-            allocator.free(kept);
-        }
-        for (cap_out, kept) |full, *out| {
-            out.* = mlx.mlx_array_new();
-            kept_n += 1;
-            try mlx.check(mlx.mlx_take_axis(out, full, idx, 1, s));
-        }
-        try dflash_mod.appendContext(model, dctx, kept, anchor_pos);
-        const eval_vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(eval_vec);
-        dctx.appendEvalArrays(eval_vec);
-        if (tracing) {
-            try mlx.check(mlx.mlx_eval(eval_vec));
-            self.dflash_trace.add(.append, ph.read());
-        } else {
-            try mlx.check(mlx.mlx_async_eval(eval_vec));
-        }
+    if (!early) {
+        try appendTreeContext(allocator, model, dctx, cap_out, path_rows[0..n_commit], anchor_pos, tracing);
+        if (tracing) self.dflash_trace.add(.append, ph.read());
     }
 
     const tokens = try allocator.alloc(u32, n_commit);
@@ -250,6 +239,31 @@ pub fn dflashTreeRound(
         self.dflash_gap_watch = io_util.Stopwatch.init(self.timer.io);
     }
     return DrafterStepResult{ .tokens = tokens, .accepted_tokens = accepted };
+}
+
+fn appendTreeContext(allocator: std.mem.Allocator, model: *DflashModel, dctx: *dflash_mod.DflashCtx, cap_out: []const mlx.mlx_array, path: []const u32, anchor_pos: usize, sync: bool) !void {
+    const s = model.s;
+    const n_commit = path.len;
+    var idx_buf: [DFLASH_TREE_W]i32 = undefined;
+    for (0..n_commit) |j| idx_buf[j] = @intCast(path[j]);
+    const idx = mlx.mlx_array_new_data(&idx_buf, &[_]c_int{@intCast(n_commit)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(idx);
+    const kept = try allocator.alloc(mlx.mlx_array, cap_out.len);
+    var kept_n: usize = 0;
+    defer {
+        for (kept[0..kept_n]) |a| _ = mlx.mlx_array_free(a);
+        allocator.free(kept);
+    }
+    for (cap_out, kept) |full, *out| {
+        out.* = mlx.mlx_array_new();
+        kept_n += 1;
+        try mlx.check(mlx.mlx_take_axis(out, full, idx, 1, s));
+    }
+    try dflash_mod.appendContext(model, dctx, kept, anchor_pos);
+    const eval_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(eval_vec);
+    dctx.appendEvalArrays(eval_vec);
+    try mlx.check(if (sync) mlx.mlx_eval(eval_vec) else mlx.mlx_async_eval(eval_vec));
 }
 
 /// Walk the target's predicted tokens down the verified tree from row 0,

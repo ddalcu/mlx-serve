@@ -355,6 +355,27 @@ pub fn gatedDeltaNetProjected(
             .eps = self.gdn_eps.?,
             .signs = .{ .ctx = null },
         };
+        if (self.spec_tree) |tree| {
+            const r = (try gdn_decode.recurTree(geo, seq_len, ins, null, tree.parents, self.s)) orelse return error.SpecTreeUnsupported;
+            defer _ = mlx.mlx_array_free(r.y);
+            errdefer inline for (.{ r.conv_input, r.prework.k, r.prework.v, r.prework.gb }) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            const flat = (try gdnNormGateFused(self.s, r.y, z_proj, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, 1, seq_len)) orelse return error.SpecTreeUnsupported;
+            defer _ = mlx.mlx_array_free(flat);
+            // The states stay the round's input; the commit replays the kept path from it.
+            var state_in = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&state_in, ssm.ssm_state));
+            inline for (.{ &ssm.spec_state_seq, &ssm.spec_conv_input, &ssm.spec_state_in, &ssm.spec_prework.k, &ssm.spec_prework.v, &ssm.spec_prework.gb }) |h| if (h.ctx != null) {
+                _ = mlx.mlx_array_free(h.*);
+                h.* = .{ .ctx = null };
+            };
+            ssm.spec_conv_input = r.conv_input;
+            ssm.spec_state_in = state_in;
+            ssm.spec_prework = r.prework;
+
+            return if (skip_output) standinRef(flat) else self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
+        }
         // A chain in one dispatch: recurrence, norm-gate and the rollback conv input.
         if (gdnVerifyFoldEnabled()) fold: {
             const f = (try gdn_decode.recurSeqFold(geo, seq_len, ins, false, self.s)) orelse break :fold;
@@ -405,6 +426,8 @@ pub fn gatedDeltaNetProjected(
         }
         return if (skip_output) standinRef(flat) else self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
     }
+
+    if (self.spec_tree != null) return error.SpecTreeUnsupported;
 
     var q_scaled = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q_scaled);

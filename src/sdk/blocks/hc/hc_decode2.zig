@@ -211,7 +211,7 @@ pub fn read(
         const up = try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * COLS_TG, @divExact(hidden, COLS_TG), rows }, 32 * COLS_TG, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "COLS", COLS_TG } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(up);
         const upv: ?mlx.mlx_fast_metal_kernel_config = if (upVectorized(rows, hc, R, bits, gs))
-            try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * UPV_SGS * @divExact(hidden, 2 * UPV_SGS), 1, 1 }, 32 * UPV_SGS, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "ROWS", rows }, .{ "SGS", UPV_SGS } }, dt)
+            try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * UPV_SGS * @divExact(hidden, 2 * UPV_SGS), 1, 1 }, 32 * UPV_SGS, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "ROWS", rows }, .{ "SGS", UPV_SGS }, .{ "TRANSPOSE", @intFromBool(transposeUp(gpu, key)) } }, dt)
         else
             null;
         if (armed[armed_next]) |old| {
@@ -258,10 +258,18 @@ pub fn read(
     return .{ .mixed = upmix[0], .inj = inj_out, .stream = stream };
 }
 
+fn soloQwen4(d: @import("../../../mlx/device.zig").Device, key: Key) bool {
+    return key.solo and d.nax and d.dies == 2 and key.hc == 4 and key.h == 2048 and key.r == 256 and
+        key.bits == 8 and key.gs == 64;
+}
+
 // With just 132 groups on two dies, spreading rows beats reusing each weight in a loop.
 fn adjacentDownRows(d: @import("../../../mlx/device.zig").Device, key: Key) bool {
-    return key.solo and d.nax and d.dies == 2 and key.hc == 4 and key.h == 2048 and key.r == 256 and
-        key.bits == 8 and key.gs == 64 and key.rows >= 2 and key.rows <= 8;
+    return soloQwen4(d, key) and key.rows >= 2 and key.rows <= 8;
+}
+
+fn transposeUp(d: @import("../../../mlx/device.zig").Device, key: Key) bool {
+    return soloQwen4(d, key) and (key.rows == 8 or key.rows == 12);
 }
 
 test "HC down row parallelism on dual-die NAX for short Qwen4 reads" {
@@ -277,6 +285,17 @@ test "HC down row parallelism on dual-die NAX for short Qwen4 reads" {
     other.bits = 4;
     try std.testing.expect(!adjacentDownRows(gpu, other));
     other = key;
+    other.rows = 8;
+    try std.testing.expect(transposeUp(gpu, other));
+    other.rows = 12;
+    try std.testing.expect(transposeUp(gpu, other));
+    try std.testing.expect(!adjacentDownRows(gpu, other));
+    try std.testing.expect(!transposeUp(.{ .nax = true }, other));
+    try std.testing.expect(!transposeUp(gpu, key));
+    other.solo = false;
+    try std.testing.expect(!transposeUp(gpu, other));
+    other = key;
     other.rows = 16;
+    try std.testing.expect(!transposeUp(gpu, other));
     try std.testing.expect(!adjacentDownRows(gpu, other));
 }

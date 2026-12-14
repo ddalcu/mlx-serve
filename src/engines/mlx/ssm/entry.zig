@@ -51,6 +51,7 @@ pub const SSMCacheEntry = struct {
     /// `[B, state_len + T, hc*hidden]` and the token history (prev ++ ids)
     /// of the verify forward, so a partial accept slices instead of
     /// re-forwarding. Null / 0 outside a capturing verify.
+    spec_idx_qk: mlx.mlx_array = .{ .ctx = null },
     spec_ple_input: mlx.mlx_array = .{ .ctx = null },
     spec_ple_tokens: [32]u32 = @splat(0),
     spec_ple_len: u32 = 0,
@@ -282,6 +283,10 @@ pub fn ssmFreeSpecCapture(entry: *SSMCacheEntry) void {
         _ = mlx.mlx_array_free(a.*);
         a.* = .{ .ctx = null };
     };
+    if (entry.spec_idx_qk.ctx != null) {
+        _ = mlx.mlx_array_free(entry.spec_idx_qk);
+        entry.spec_idx_qk = .{ .ctx = null };
+    }
     if (entry.spec_ple_input.ctx != null) {
         _ = mlx.mlx_array_free(entry.spec_ple_input);
         entry.spec_ple_input = .{ .ctx = null };

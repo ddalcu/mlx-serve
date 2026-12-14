@@ -5,7 +5,7 @@ const int R = rows;
 // Single-token reduction order of the native 32-lane GEMV.
 if constexpr (SG == 1) {
   const device bfloat4* ww = (const device bfloat4*)(w + e * D);
-  const device bfloat4* xx = (const device bfloat4*)x;
+  const device bfloat4* xx = (const device bfloat4*)(x + threadgroup_position_in_grid.z * D);
   float sum = 0.0f;
   for (int j = lane; j < D / 4; j += 32) {
     float4 wv = float4(ww[j]), xv = float4(xx[j]);
@@ -13,7 +13,7 @@ if constexpr (SG == 1) {
   }
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) sum += simd_shuffle_down(sum, off);
-  if (lane == 0) y[e] = bfloat(sum);
+  if (lane == 0) y[e + threadgroup_position_in_grid.z * E] = bfloat(sum);
   return;
 }
 constexpr int PART = D / SG;
