@@ -96,7 +96,15 @@ fn attend(a: *const Attn, g: *Graph, x: Array, mask: Array, eps: f32) !Array {
 }
 
 /// Every layer's per-layer input `[B, T, layers, ple_dim]`: `rms(project(h) * hidden^-0.5)`.
-pub fn pleInput(w: *const Weights, g: *Graph, h: Array, eps: f32) !Array {
+pub fn pleInput(w: *const Weights, parent: *Graph, h: Array, eps: f32) !Array {
+    if (w.fast == null) return projectInputs(w, parent, h, eps);
+    // Let MLX reuse the all-layer projection for the scale and norm.
+    var g = parent.scope();
+    defer g.deinit();
+    return parent.keep(try projectInputs(w, &g, h, eps));
+}
+
+fn projectInputs(w: *const Weights, g: *Graph, h: Array, eps: f32) !Array {
     const sh = ops.shape(h);
     const proj = try b.head.project(g, &w.ple_proj, h);
     const scaled = try g.mul(proj, try g.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(sh[2]))), ops.dtype(proj)));

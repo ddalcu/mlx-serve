@@ -120,3 +120,31 @@ test "embedding_gemma2: a mixed pack cannot use the dense bf16 CUDA path" {
     w.projection.?.first.w = try g.astype(dense.w, .float16);
     try std.testing.expect(!denseBf16Projections(&w));
 }
+
+test "embedding_gemma2: only the GB10 path releases projection temporaries early" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    try std.testing.expect(!cuda.supported(s));
+    var g = ops.Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const h = try g.ones(&.{ 2, 3, 16 }, .bfloat16);
+    const layers: [4]encoder.Layer = undefined;
+    var w: encoder.Weights = .{
+        .layers = &layers,
+        .embed = undefined,
+        .compiled = undefined,
+        .final_norm = .{},
+        .ple_dim = 8,
+        .ple_proj = .{ .w = try g.ones(&.{ 32, 16 }, .bfloat16) },
+        .ple_proj_norm = try g.ones(&.{8}, .bfloat16),
+    };
+    const start = ops.liveForTest();
+    const reference = try encoder.pleInput(&w, &g, h, 1e-6);
+    try std.testing.expect(ops.liveForTest() > start + 1);
+    w.fast = fastPath(try g.ones(&.{65536}, .bfloat16));
+    const before = ops.liveForTest();
+    const inputs = try encoder.pleInput(&w, &g, h, 1e-6);
+    try std.testing.expectEqualSlices(c_int, &.{ 2, 3, 4, 8 }, ops.shape(inputs));
+    try std.testing.expectEqual(before + 1, ops.liveForTest());
+    try ops.expectBitEqual(reference, inputs);
+}
