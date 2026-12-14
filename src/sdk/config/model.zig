@@ -4735,7 +4735,8 @@ fn retainPart(weights: *Weights, keep: anytype) !void {
     var it = weights.map.iterator();
     while (it.next()) |kv| {
         var buf: [512]u8 = undefined;
-        const name = keep.remap(kv.key_ptr.*, &buf) orelse {
+        // A worker dropping whole stages must still reject a stage cut on disk in shardExperts.
+        const name = keep.remap(kv.key_ptr.*, &buf) orelse if (weights.tensor_parts.contains(kv.key_ptr.*)) kv.key_ptr.* else {
             _ = mlx.mlx_array_free(kv.value_ptr.*);
             a.free(kv.key_ptr.*);
             continue;
@@ -4759,12 +4760,21 @@ fn shardExperts(weights: *Weights, sh: distributed.Shard, banks_sliced: bool) !v
     defer _ = mlx.mlx_stream_free(s);
     var it = weights.map.iterator();
     while (it.next()) |kv| {
-        const axis = sh.axisOf(kv.key_ptr.*) orelse continue;
-        if (banks_sliced and std.mem.indexOf(u8, kv.key_ptr.*, ".switch_mlp.") != null) continue;
+        const name = kv.key_ptr.*;
+        const cut = sh.axisOf(name);
+        if (weights.tensor_parts.get(name)) |part| {
+            if (banks_sliced or cut == null or part.rank != sh.rank or part.size != sh.size) {
+                log.err("[dist] {s} holds tensor part {d}/{d}, incompatible with load {d}/{d} (stages={})\n", .{ name, part.rank, part.size, sh.rank, sh.size, sh.stages });
+                return error.DistTensorPartMismatch;
+            }
+            continue;
+        }
+        const axis = cut orelse continue;
+        if (banks_sliced and std.mem.indexOf(u8, name, ".switch_mlp.") != null) continue;
         const shape = mlx.getShape(kv.value_ptr.*);
         const ax = axis.of(shape.len);
         if (@rem(shape[ax], @as(c_int, @intCast(sh.size))) != 0) {
-            log.err("[dist] {d} ranks cannot split {s} ({d} wide) evenly\n", .{ sh.size, kv.key_ptr.*, shape[ax] });
+            log.err("[dist] {d} ranks cannot split {s} ({d} wide) evenly\n", .{ sh.size, name, shape[ax] });
             return error.DistShardUneven;
         }
         const part: c_int = @divExact(shape[ax], @as(c_int, @intCast(sh.size)));
@@ -4781,6 +4791,7 @@ fn shardExperts(weights: *Weights, sh: distributed.Shard, banks_sliced: bool) !v
         _ = mlx.mlx_array_free(kv.value_ptr.*);
         kv.value_ptr.* = owned;
     }
+    weights.tensor_parts.clearAndFree(weights.allocator);
 }
 
 test "dist N-rank: a tensor split refuses a size that does not divide the heads, the output groups or the widths" {
@@ -4914,12 +4925,13 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     } else null;
     // A pack an outside quant plugin reads keeps its tensors as stored: the plugin reads its own dtypes.
     const keep_f16 = config.actDtype() == .float16 or @import("../quant/outside.zig").claimsPack(io, allocator, model_dir);
-    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt });
+    const plugin_dist = plugin_config.hasDist(config);
+    const shard_experts = config.dist_shard != null and !plugin_dist and !config.modelopt and config.dist_span == null and config.dist_dsv41 == null;
+    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt, .shard_experts = shard_experts });
     errdefer weights.deinit();
     // Still lazy here, so the other ranks' tensors are dropped before any byte is read.
     // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering,
     // and slices its own tensor-parallel shards at `ModelTable.load`.
-    const plugin_dist = plugin_config.hasDist(config);
     if (config.dist_span) |sp| if (!plugin_dist) try retainPart(&weights, sp);
     if (config.dist_dsv41) |p| try retainPart(&weights, Dsv41Keep{ .pair = p });
     if (config.dist_shard) |sh| if (!plugin_dist and sh.rank != 0) try retainPart(&weights, TensorWorker{ .stages = sh.stages });
@@ -10259,6 +10271,13 @@ test "loadModelWeights: .shard skips applyShard and enables nocache only for ten
     try std.testing.expectEqual(@as(u32, 512), pcfg.moe_intermediate_size);
     try std.testing.expect(pluginTensorNocache(&pcfg));
 
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try writeRankWeight(tmp.dir, "model.safetensors", "layers.0.ffn.experts.w2.weight", true);
+    pcfg.dist_shard = .{ .rank = 1, .size = 2 };
+    try testing.expectError(error.DistTensorPartMismatch, loadModelWeights(io, a, buf[0..try tmp.dir.realPath(io, &buf)], &pcfg, false));
+
     // In-tree tensor path still calls `applyShard` and does NOT trigger plugin nocache.
     var qcfg: ModelConfig = .{
         .model_type = "qwen4_exp",
@@ -10307,4 +10326,113 @@ test "parseConfigWith: raw Mistral 5 params.json without model_type hands off to
     try std.testing.expectEqual(@as(u32, 10), cfg.num_experts_per_tok);
     try std.testing.expectEqual(@as(?f32, 1.0), cfg.gen_temperature);
     try std.testing.expect(cfg.plugin != null);
+}
+
+fn writeRankWeight(dir: std.Io.Dir, file: []const u8, comptime name: []const u8, cut: bool) !void {
+    const key = "language_model." ++ name;
+    const header: []const u8 = if (cut)
+        "{\"__metadata__\":{\"mlx_serve.tensor_part\":\"1/2\",\"mlx_serve.tensor_cut\":\"" ++ key ++ "\"},\"" ++ key ++ "\":{\"dtype\":\"F32\",\"shape\":[1,2],\"data_offsets\":[0,8]}}"
+    else
+        "{\"" ++ key ++ "\":{\"dtype\":\"F32\",\"shape\":[1,4],\"data_offsets\":[0,16]}}";
+    const data = [_]f32{ 1, 2, 3, 4 };
+    const f = try dir.createFile(testing.io, file, .{});
+    defer f.close(testing.io);
+    var len: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len, header.len, .little);
+    try f.writeStreamingAll(testing.io, &len);
+    try f.writeStreamingAll(testing.io, header);
+    try f.writeStreamingAll(testing.io, if (cut) std.mem.sliceAsBytes(data[2..]) else std.mem.asBytes(&data));
+}
+
+test "loadModelWeights: a tensor rank gets the same arrays from whole, half-cut and fully cut shards" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const trunk = "layers.0.ffn.experts.w2.weight";
+    const stage = "mtp.0.attn.wo_b.weight";
+    var cfg: ModelConfig = .{ .model_type = "deepseek_v41", .dist_shard = .{ .rank = 1, .size = 2, .stages = true } };
+    for (0..3) |n| {
+        try writeRankWeight(tmp.dir, "trunk.safetensors", trunk, n >= 1);
+        try writeRankWeight(tmp.dir, "draft.safetensors", stage, n == 2);
+        var w = try loadModelWeights(testing.io, testing.allocator, dir, &cfg, false);
+        defer w.deinit();
+        for ([_][]const u8{ trunk, stage }) |name| {
+            const arr = w.get(name).?;
+            try testing.expectEqualSlices(c_int, &.{ 1, 2 }, mlx.getShape(arr));
+            try mlx.check(mlx.mlx_array_eval(arr));
+            try testing.expectEqualSlices(f32, &.{ 3, 4 }, (mlx.mlx_array_data_float32(arr) orelse return error.NoData)[0..2]);
+        }
+    }
+}
+
+test "loadModelWeights: a cut pack refuses another rank, whole stages on a worker and non-tensor loads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    try writeRankWeight(tmp.dir, "draft.safetensors", "mtp.0.attn.wo_b.weight", true);
+    for ([_]ModelConfig{
+        .{ .dist_shard = .{ .rank = 0, .size = 2, .stages = true } },
+        .{ .dist_shard = .{ .rank = 1, .size = 4, .stages = true } },
+        .{ .dist_shard = .{ .rank = 1, .size = 2 } },
+        .{ .modelopt = true, .dist_shard = .{ .rank = 1, .size = 2, .stages = true } },
+        .{ .dist_span = .{ .start = 0, .end = 1, .total = 2 } },
+        .{ .dist_dsv41 = .{ .lo = 1, .hi = 2, .worker = false } },
+        .{},
+    }) |base| {
+        var cfg = base;
+        cfg.model_type = "deepseek_v41";
+        try testing.expectError(error.DistTensorPartMismatch, loadModelWeights(testing.io, testing.allocator, dir, &cfg, false));
+    }
+}
+
+const missing_cut_hdr =
+    \\{"__metadata__":{"mlx_serve.tensor_part":"0/2","mlx_serve.tensor_cut":"absent"},"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}
+;
+
+test "loadModelWeights: cut metadata must name tensors in its own file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeShardPack(testing.io, tmp.dir, &.{.{ .name = "model.safetensors", .hdr = missing_cut_hdr, .body = 4 }}, null);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var cfg: ModelConfig = .{ .dist_shard = .{ .rank = 0, .size = 2 } };
+    try testing.expectError(error.InvalidTensorCut, loadModelWeights(testing.io, testing.allocator, buf[0..try tmp.dir.realPath(testing.io, &buf)], &cfg, false));
+}
+
+test "loadSafetensorsFile: dist-cut metadata and bytes match on cached and nocache reads" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "layers.0.ffn.experts.w2.weight";
+    const key = "language_model." ++ name;
+    try writeRankWeight(tmp.dir, "cut.safetensors", name, true);
+    try writeShardPack(io, tmp.dir, &.{.{ .name = "bad.safetensors", .hdr = missing_cut_hdr, .body = 4 }}, null);
+    const path = try tmp.dir.realPathFileAlloc(io, "cut.safetensors", a);
+    defer a.free(path);
+    const bad = try tmp.dir.realPathFileAlloc(io, "bad.safetensors", a);
+    defer a.free(bad);
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    for ([_]bool{ false, true }) |nocache| {
+        if (nocache and !builtin.os.tag.isDarwin()) {
+            std.debug.print("Skipping nocache reads (Darwin only)\n", .{});
+            break;
+        }
+        const opts: weights_load.LoadOpts = .{ .shard_experts = true, .nocache = nocache };
+        var w = Weights.init(a);
+        defer w.deinit();
+        try loadSafetensorsFile(a, &w, path, s, opts);
+        try testing.expectEqual(1, w.count());
+        try testing.expectEqual(@as(?distributed.Shard, .{ .rank = 1, .size = 2 }), w.tensor_parts.get(key));
+        const arr = w.get(key).?;
+        try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(arr));
+        try testing.expectEqualSlices(c_int, &.{ 1, 2 }, mlx.getShape(arr));
+        try mlx.check(mlx.mlx_array_eval(arr));
+        const data = mlx.mlx_array_data_float32(arr) orelse return error.NoData;
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&[_]f32{ 3, 4 }), std.mem.sliceAsBytes(data[0..2]));
+        try testing.expectError(error.InvalidTensorCut, loadSafetensorsFile(a, &w, bad, s, opts));
+    }
 }

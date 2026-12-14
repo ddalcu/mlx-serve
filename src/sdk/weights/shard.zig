@@ -2,6 +2,43 @@
 
 const std = @import("std");
 
+pub const dsv41_text_prefix = "language_model.";
+
+/// oMLX nests V4.1's text model, including its `mtp.` stages, under this prefix.
+pub fn dsv41Name(key: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, key, dsv41_text_prefix)) key[dsv41_text_prefix.len..] else key;
+}
+
+pub const TensorCut = struct {
+    pub const part_key = "mlx_serve.tensor_part";
+    pub const cut_key = "mlx_serve.tensor_cut";
+
+    part: ?Shard = null,
+    names: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Names borrow the metadata. The reader checks them against the file before any filtering or renaming.
+    pub fn parse(a: std.mem.Allocator, part: ?[]const u8, cut: ?[]const u8) !TensorCut {
+        if (part == null and cut == null) return .{};
+        const text = part orelse return error.InvalidTensorCut;
+        const slash = std.mem.indexOfScalar(u8, text, '/') orelse return error.InvalidTensorCut;
+        const rank = try decimal(text[0..slash]);
+        const size = try decimal(text[slash + 1 ..]);
+        if (size < 2 or rank >= size) return error.InvalidTensorCut;
+        var result: TensorCut = .{ .part = .{ .rank = rank, .size = size } };
+        errdefer result.names.deinit(a);
+        var it = std.mem.splitScalar(u8, cut orelse return error.InvalidTensorCut, ',');
+        while (it.next()) |name| {
+            if (name.len == 0 or (try result.names.getOrPut(a, name)).found_existing) return error.InvalidTensorCut;
+        }
+        return result;
+    }
+
+    pub fn decimal(text: []const u8) !u32 {
+        for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidTensorCut;
+        return std.fmt.parseUnsigned(u32, text, 10) catch error.InvalidTensorCut;
+    }
+};
+
 /// The trunk layers one pipeline rank holds: `[start, end)` of `total`. The rank
 /// loads them renumbered from 0, so its config, caches and bills are those of a
 /// short model; the hidden stream crosses ranks at `end`.
@@ -134,4 +171,29 @@ test "Shard: with the stages split, DeepSeek-V4.1's DSpark stages cut as its tru
     const off: Shard = .{ .rank = 1, .size = 4 };
     try std.testing.expect(off.axisOf("mtp.0.ffn.experts.w1.weight") == null);
     try std.testing.expect(off.axisOf("layers.3.ffn.experts.w1.weight").? == .rows);
+}
+
+test "tensor cut metadata requires both keys, a valid decimal rank/size and distinct stored names" {
+    const t = std.testing;
+    const a = t.allocator;
+    try t.expect((try TensorCut.parse(a, null, null)).part == null);
+    try t.expectError(error.InvalidTensorCut, TensorCut.parse(a, null, "w"));
+    try t.expectError(error.InvalidTensorCut, TensorCut.parse(a, "1/2", null));
+    for ([_][]const u8{ "", "0", "1/", "/2", "1/2/3", "0/1", "0/0", "2/2", "+0/2", "0/2_0", "-1/4", "0/4294967296" }) |bad| {
+        try t.expectError(error.InvalidTensorCut, TensorCut.parse(a, bad, "w"));
+    }
+    for ([_][]const u8{ "", "a,", ",a", "a,,b", "a,a" }) |bad| {
+        try t.expectError(error.InvalidTensorCut, TensorCut.parse(a, "0/2", bad));
+    }
+    var cut = try TensorCut.parse(a, "1/2", "language_model.mtp.0.attn.attn_sink,b");
+    defer cut.names.deinit(a);
+    try t.expectEqual(Shard{ .rank = 1, .size = 2 }, cut.part.?);
+    try t.expect(cut.names.contains("language_model.mtp.0.attn.attn_sink") and cut.names.contains("b"));
+}
+
+test "tensor cuts use DeepSeek-V4.1 release names to identify prefixed stages" {
+    const sh: Shard = .{ .rank = 0, .size = 2, .stages = true };
+    const name = "mtp.0.attn.attn_sink";
+    try std.testing.expectEqualStrings(name, dsv41Name(name));
+    try std.testing.expectEqual(Shard.Axis.vec, sh.axisOf(dsv41Name("language_model." ++ name)).?);
 }
