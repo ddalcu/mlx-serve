@@ -1,0 +1,308 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a9a3ed1..91c8c9f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -62,6 +62,7 @@ set(mlxc-src
+     ${CMAKE_CURRENT_LIST_DIR}/mlx/c/metal.cpp
+     # ${CMAKE_CURRENT_LIST_DIR}/mlx/c/object.cpp
+     ${CMAKE_CURRENT_LIST_DIR}/mlx/c/ops.cpp
++    ${CMAKE_CURRENT_LIST_DIR}/mlx/c/precompiled_graph.cpp
+     ${CMAKE_CURRENT_LIST_DIR}/mlx/c/random.cpp
+     ${CMAKE_CURRENT_LIST_DIR}/mlx/c/stream.cpp
+     ${CMAKE_CURRENT_LIST_DIR}/mlx/c/string.cpp
+diff --git a/mlx/c/mlx.h b/mlx/c/mlx.h
+index 2aa9077..6230de6 100644
+--- a/mlx/c/mlx.h
++++ b/mlx/c/mlx.h
+@@ -24,6 +24,7 @@
+ #include "mlx/c/metal.h"
+ #include "mlx/c/ops.h"
+ #include "mlx/c/optional.h"
++#include "mlx/c/precompiled_graph.h"
+ #include "mlx/c/random.h"
+ #include "mlx/c/stream.h"
+ #include "mlx/c/string.h"
+diff --git a/mlx/c/precompiled_graph.cpp b/mlx/c/precompiled_graph.cpp
+new file mode 100644
+index 0000000..ac7432f
+--- /dev/null
++++ b/mlx/c/precompiled_graph.cpp
+@@ -0,0 +1,139 @@
++/* Copyright © 2026 Apple Inc. */
++
++#include "mlx/c/precompiled_graph.h"
++#include "mlx/c/error.h"
++#include "mlx/c/private/mlx.h"
++#include "mlx/precompiled_graph.h"
++
++extern "C" mlx_precompiled_graph mlx_precompiled_graph_new(void) {
++  try {
++    return mlx_precompiled_graph_new_();
++  } catch (std::exception& e) {
++    mlx_error("%s", e.what());
++  }
++  return {nullptr};
++}
++
++extern "C" int mlx_precompiled_graph_free(mlx_precompiled_graph g) {
++  try {
++    mlx_precompiled_graph_free_(g);
++    return 0;
++  } catch (std::exception& e) {
++    mlx_error("%s", e.what());
++    return 1;
++  }
++}
++
++extern "C" int mlx_precompile_graph(
++    mlx_precompiled_graph* res,
++    const mlx_closure fun,
++    const mlx_vector_array sample_inputs,
++    const mlx_stream s,
++    bool allow_fusion,
++    int early_kick_ops) {
++  try {
++    if (!res) {
++      throw std::invalid_argument(
++          "mlx_precompile_graph: res pointer cannot be null");
++    }
++    mlx::core::PrecompiledGraphOptions opts;
++    opts.allow_fusion = allow_fusion;
++    opts.early_kick_ops = early_kick_ops;
++    mlx::core::StreamOrDevice stream_or_dev =
++        s.ctx ? mlx::core::StreamOrDevice(mlx_stream_get_(s))
++              : mlx::core::StreamOrDevice{};
++    mlx_precompiled_graph_set_(
++        *res,
++        mlx::core::precompile_graph(
++            mlx_closure_get_(fun),
++            mlx_vector_array_get_(sample_inputs),
++            stream_or_dev,
++            opts));
++  } catch (std::exception& e) {
++    mlx_error("%s", e.what());
++    return 1;
++  }
++  return 0;
++}
++
++extern "C" int mlx_precompiled_graph_run(
++    mlx_vector_array* res,
++    const mlx_precompiled_graph g,
++    const mlx_vector_array inputs,
++    bool async) {
++  try {
++    if (!res) {
++      throw std::invalid_argument(
++          "mlx_precompiled_graph_run: res pointer cannot be null");
++    }
++    auto& graph = mlx_precompiled_graph_get_(g);
++    mlx_vector_array_set_(
++        *res, graph->run(mlx_vector_array_get_(inputs), async));
++  } catch (std::exception& e) {
++    mlx_error("%s", e.what());
++    return 1;
++  }
++  return 0;
++}
++
++extern "C" int mlx_precompiled_graph_run_lazy(
++    mlx_vector_array* res,
++    const mlx_precompiled_graph g,
++    const mlx_vector_array inputs) {
++  try {
++    if (!res) {
++      throw std::invalid_argument(
++          "mlx_precompiled_graph_run_lazy: res pointer cannot be null");
++    }
++    auto& graph = mlx_precompiled_graph_get_(g);
++    mlx_vector_array_set_(
++        *res, graph->run_lazy(mlx_vector_array_get_(inputs)));
++  } catch (std::exception& e) {
++    mlx_error("%s", e.what());
++    return 1;
++  }
++  return 0;
++}
++
++extern "C" int mlx_precompiled_graph_run_into(
++    const mlx_precompiled_graph g,
++    const mlx_vector_array inputs,
++    mlx_vector_array outputs,
++    bool async) {
++  try {
++    auto& graph = mlx_precompiled_graph_get_(g);
++    graph->run_into(
++        mlx_vector_array_get_(inputs), mlx_vector_array_get_(outputs), async);
++  } catch (std::exception& e) {
++    mlx_error("%s", e.what());
++    return 1;
++  }
++  return 0;
++}
++
++extern "C" int mlx_precompiled_graph_stats(
++    const mlx_precompiled_graph g,
++    size_t* num_ops,
++    size_t* arena_bytes,
++    size_t* num_inputs,
++    size_t* num_outputs) {
++  try {
++    auto& graph = mlx_precompiled_graph_get_(g);
++    if (num_ops) {
++      *num_ops = graph->num_ops();
++    }
++    if (arena_bytes) {
++      *arena_bytes = graph->arena_bytes();
++    }
++    if (num_inputs) {
++      *num_inputs = graph->num_inputs();
++    }
++    if (num_outputs) {
++      *num_outputs = graph->num_outputs();
++    }
++  } catch (std::exception& e) {
++    mlx_error("%s", e.what());
++    return 1;
++  }
++  return 0;
++}
+diff --git a/mlx/c/precompiled_graph.h b/mlx/c/precompiled_graph.h
+new file mode 100644
+index 0000000..0c9ad04
+--- /dev/null
++++ b/mlx/c/precompiled_graph.h
+@@ -0,0 +1,67 @@
++/* Copyright © 2026 Apple Inc. */
++
++#ifndef MLX_PRECOMPILED_GRAPH_H
++#define MLX_PRECOMPILED_GRAPH_H
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#include "mlx/c/closure.h"
++#include "mlx/c/stream.h"
++#include "mlx/c/vector.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * \defgroup precompiled_graph Precompiled execution graph operations
++ */
++/**@{*/
++
++typedef struct mlx_precompiled_graph_ {
++  void* ctx;
++} mlx_precompiled_graph;
++
++mlx_precompiled_graph mlx_precompiled_graph_new(void);
++int mlx_precompiled_graph_free(mlx_precompiled_graph g);
++
++int mlx_precompile_graph(
++    mlx_precompiled_graph* res,
++    const mlx_closure fun,
++    const mlx_vector_array sample_inputs,
++    const mlx_stream s,
++    bool allow_fusion,
++    int early_kick_ops);
++
++int mlx_precompiled_graph_run(
++    mlx_vector_array* res,
++    const mlx_precompiled_graph g,
++    const mlx_vector_array inputs,
++    bool async);
++
++int mlx_precompiled_graph_run_lazy(
++    mlx_vector_array* res,
++    const mlx_precompiled_graph g,
++    const mlx_vector_array inputs);
++
++int mlx_precompiled_graph_run_into(
++    const mlx_precompiled_graph g,
++    const mlx_vector_array inputs,
++    mlx_vector_array outputs,
++    bool async);
++
++int mlx_precompiled_graph_stats(
++    const mlx_precompiled_graph g,
++    size_t* num_ops,
++    size_t* arena_bytes,
++    size_t* num_inputs,
++    size_t* num_outputs);
++
++/**@}*/
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/mlx/c/private/mlx.h b/mlx/c/private/mlx.h
+index fef3761..f613d2c 100644
+--- a/mlx/c/private/mlx.h
++++ b/mlx/c/private/mlx.h
+@@ -12,6 +12,7 @@
+ #include "mlx/c/private/graph_utils.h"
+ #include "mlx/c/private/io.h"
+ #include "mlx/c/private/map.h"
++#include "mlx/c/private/precompiled_graph.h"
+ #include "mlx/c/private/stream.h"
+ #include "mlx/c/private/string.h"
+ #include "mlx/c/private/vector.h"
+diff --git a/mlx/c/private/precompiled_graph.h b/mlx/c/private/precompiled_graph.h
+new file mode 100644
+index 0000000..a89df3b
+--- /dev/null
++++ b/mlx/c/private/precompiled_graph.h
+@@ -0,0 +1,48 @@
++/* Copyright © 2026 Apple Inc. */
++
++#ifndef MLX_PRECOMPILED_GRAPH_PRIVATE_H
++#define MLX_PRECOMPILED_GRAPH_PRIVATE_H
++
++#include <memory>
++#include <stdexcept>
++#include <utility>
++
++#include "mlx/c/precompiled_graph.h"
++#include "mlx/precompiled_graph.h"
++
++inline mlx_precompiled_graph mlx_precompiled_graph_new_() {
++  return mlx_precompiled_graph({nullptr});
++}
++
++inline mlx_precompiled_graph& mlx_precompiled_graph_set_(
++    mlx_precompiled_graph& d,
++    std::shared_ptr<mlx::core::PrecompiledGraph> s) {
++  if (d.ctx) {
++    *static_cast<std::shared_ptr<mlx::core::PrecompiledGraph>*>(d.ctx) =
++        std::move(s);
++  } else {
++    d.ctx = new std::shared_ptr<mlx::core::PrecompiledGraph>(std::move(s));
++  }
++  return d;
++}
++
++inline std::shared_ptr<mlx::core::PrecompiledGraph>& mlx_precompiled_graph_get_(
++    mlx_precompiled_graph d) {
++  if (!d.ctx) {
++    throw std::runtime_error("expected a non-empty mlx_precompiled_graph");
++  }
++  auto& ptr =
++      *static_cast<std::shared_ptr<mlx::core::PrecompiledGraph>*>(d.ctx);
++  if (!ptr) {
++    throw std::runtime_error("expected a non-null mlx_precompiled_graph");
++  }
++  return ptr;
++}
++
++inline void mlx_precompiled_graph_free_(mlx_precompiled_graph d) {
++  if (d.ctx) {
++    delete static_cast<std::shared_ptr<mlx::core::PrecompiledGraph>*>(d.ctx);
++  }
++}
++
++#endif
