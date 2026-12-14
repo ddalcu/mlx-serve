@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **A GLP control vector steers Qwen4 at launch (`--glp`) or from Model Settings.** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — Model Settings keeps one vector per model, `--glp-alpha` sets the launch strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
+- **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
+
+---
+
 ## v26.12.4 — One Mac, 64 chats (hotfix)
 
 > **v26.12.4 is a hotfix for v26.12.3.** It fixes Qwen4 reading the wrong KV cache values on long prompts that reuse a cached prefix (more than about 32,000 new tokens on an M5-family Mac, such as a coding agent reading many files), which made answers and tool calls hallucinate (#1752). Everything else is v26.12.3, below.

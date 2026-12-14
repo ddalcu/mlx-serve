@@ -169,7 +169,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `lora` | `bool` | `false` | The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig` `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by name, before reading a weight: never served bare. |
 | `folds_prompt_tail` | `bool` | `false` | The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward, which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device. |
 | `batches_prefill` | `bool` | `false` | Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual. |
-| `_` | `u27` | `0` |  |
+| `glp` | `bool` | `false` | The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`) at `residual_stream_post_layer` and fails when it does not fit. Without it the host refuses a model that has a vector armed, by name, before reading a weight: never served bare. |
+| `_` | `u26` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -1128,7 +1129,7 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `speech` | `?*const SpeechHooks` | `null` |  |
 | `passes` | `?*const PassHooks` | `null` | The model sizes and cuts its own prompt passes; null = the engine's chunk ladder. Read it only when `size` reaches it (`passHooks`). |
 | `ready` | `?*const fn (m: *anyopaque) callconv(.c) void` | `null` | The load's own warm-up has run and the model serves requests from now on: work the plugin does only while it warms stops here. Once per load, on the inference thread, after the load's own requests (`--warmup-full`) and before the first one it serves. Read it through `readyOf`. |
-| `forward_group` | `?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | Several slots' prompt spans as one call (`Caps.batches_prefill`, the engine's batched prefill): `fs[k]` is slot k's forward exactly as a single-slot prefill would carry it, and `outs[k]` receives its result (logits and hidden rows over that slot's span). Every `fs[k]` names one slot and one position. The plugin may run them as one batched trunk; it writes every `outs[k]`. Null = the plugin prefills one slot at a time. |
+| `forward_group` | `?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | Several slots' prompt spans as one call (`Caps.batches_prefill`, the engine's batched prefill): `fs[k]` is slot k's forward exactly as a single-slot prefill would carry it, and `outs[k]` receives its result (logits and hidden rows over that slot's span). Every `fs[k]` names one slot and one position. The plugin may run them as one batched trunk; it writes every `outs[k]`. Null = the plugin prefills one slot at a time. One call can mix row kinds: a 1-token span rides as a single `.decode` row among `.prefill` rows, and rows may carry different `adapter_id`s. |
 
 ### `declaresMode(caps: Caps, mode: Mode) bool`
 
