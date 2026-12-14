@@ -284,7 +284,7 @@ struct ModelSettingsSheet: View {
                     Text("Alpha").font(.app(.body))
                 }
                 Text(override.glpAlpha.map { String(format: "%.2f", $0) } ?? "file default")
-                    .font(.app(.callout).monospaced()).foregroundStyle(.secondary)
+                    .font(.app(.callout).monospacedDigit()).foregroundStyle(.secondary)
             }
             .disabled(override.glpPath == nil)
         } header: {
