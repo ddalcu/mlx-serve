@@ -18,6 +18,7 @@ const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
+const parallel = @import("../../sdk/mesh/parallel.zig");
 const scope_mod = @import("../../mlx/scope.zig");
 
 const A = mlx.mlx_array;
@@ -28,8 +29,7 @@ const Linear = scope_mod.Linear;
 /// Kernel volume of the only convolution this model uses.
 pub const KV: usize = 27;
 pub const AXIS_BITS = 21;
-const MAX_THREADS = 8;
-const MIN_ROWS_PER_THREAD = 16384;
+const MIN_ROWS_PER_THREAD = parallel.MIN_ROWS_PER_THREAD;
 /// A convolution gathers `rows * 27 * Ci` values at a time; this bounds that block.
 const GATHER_BYTES: usize = 1 << 30;
 const LN_EPS: f32 = 1e-6;
@@ -92,23 +92,7 @@ pub const Table = struct {
     }
 };
 
-pub fn parallelRange(comptime Ctx: type, ctx: Ctx, n: usize, comptime body: fn (Ctx, usize, usize) void) void {
-    const parts = std.math.clamp(n / MIN_ROWS_PER_THREAD, 1, MAX_THREADS);
-    if (parts == 1) return body(ctx, 0, n);
-    const Run = struct {
-        fn run(c: Ctx, lo: usize, hi: usize) void {
-            body(c, lo, hi);
-        }
-    };
-    var threads: [MAX_THREADS]?std.Thread = @splat(null);
-    for (1..parts) |k| {
-        threads[k] = std.Thread.spawn(.{}, Run.run, .{ ctx, n * k / parts, n * (k + 1) / parts }) catch null;
-    }
-    body(ctx, 0, n / parts);
-    for (1..parts) |k| {
-        if (threads[k]) |t| t.join() else body(ctx, n * k / parts, n * (k + 1) / parts);
-    }
-}
+pub const parallelRange = parallel.parallelRange;
 
 /// `[n, 27]` neighbour rows: tap `(dx+1)*9 + (dy+1)*3 + (dz+1)` of voxel i is the row
 /// of the voxel at `+ (dx, dy, dz)`, or `n` (the zero row) where none is active.

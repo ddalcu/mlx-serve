@@ -636,6 +636,8 @@ struct Model3DGenSettings: Codable, Equatable {
     var decimationTarget: Int = 300_000
     var textureSize: Int = 2048
     var finish: Model3DFinish = .model
+    /// Direct3D-V3 refinement after a mesh model.
+    var refine: Model3DRefine = .off
     /// Idol: sampler steps, guidance, Gaussians generated, the kind of picture.
     var splatSteps: Int = 50
     var splatGuidance: Double = 3.0
@@ -692,6 +694,7 @@ extension Model3DGenSettings {
         }
         if let v = try c.decodeIfPresent(Int.self, forKey: .textureSize) { textureSize = v }
         if let v = try c.decodeIfPresent(Model3DFinish.self, forKey: .finish) { finish = v }
+        if let v = try c.decodeIfPresent(Model3DRefine.self, forKey: .refine) { refine = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .splatSteps) { splatSteps = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .splatGuidance) { splatGuidance = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .splatGaussians) {

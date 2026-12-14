@@ -428,6 +428,23 @@ extension MediaBundle {
         ])
     }
 
+    /// Direct3D-V3: the three stage transformers and the DINOv3 encoder (`scripts/convert_direct3d_weights.py`).
+    static func direct3d(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        let files = [512, 1024, 1536].map { "shape_transformers_\($0)/model.safetensors" } + ["dinov3/model.safetensors"]
+        return MediaBundle(
+            id: "direct3d:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, keepSafetensors: ["model.safetensors"]),
+                    readyMarkers: ["model_index.json", "dinov3/config.json"] + files
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
     /// Idol: the three transformers, BiRefNet, and the two image encoders (DINOv3 and the FLUX.2 VAE) it reads, all
     /// under the paths the server loads them from (`tests/convert_idol_weights.py` writes this layout).
     static func idol(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {

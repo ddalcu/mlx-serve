@@ -116,14 +116,11 @@ final class Model3DGenService: ObservableObject {
                     phase = .failed("Server returned no 3D model data.")
                     return
                 }
-                try glb.write(to: URL(fileURLWithPath: outputPath))
-                phase = .completed(path: outputPath)
-                insertRecent(outputPath)
-                // History-shelf thumbnail, rendered off the main actor (SceneKit
-                // offscreen). Best-effort — a failed render just leaves the
-                // shelf's cube placeholder.
-                Task.detached(priority: .utility) {
-                    Model3DThumbnailer.ensure(glbPath: outputPath)
+                try save(glb, to: outputPath)
+                // The mesh as generated stays on the shelf; the refined one is shown.
+                if request.refine != .off && request.model.family.refinable {
+                    let refined = try await runRefine(glb: glb, photoPath: photoPath, level: request.refine, keep: keep, server: server)
+                    try save(refined, to: Self.refinedPath(for: outputPath))
                 }
             } catch is CancellationError {
                 await releaseIfNeeded()
@@ -138,6 +135,96 @@ final class Model3DGenService: ObservableObject {
     func cancel() {
         task?.cancel()
         task = nil
+    }
+
+    // MARK: - Refine (Direct3D-V3)
+
+    /// Refine a finished mesh from the photo it was made from, without generating it again.
+    func refine(glbPath: String, photoPath: String, level: Model3DRefine, keepResident: Bool, server: ServerManager) {
+        guard level != .off, let glb = FileManager.default.contents(atPath: glbPath) else { return }
+        task?.cancel()
+        log = []
+        task = Task {
+            do {
+                let refined = try await runRefine(glb: glb, photoPath: photoPath, level: level, keep: keepResident, server: server)
+                try save(refined, to: Self.refinedPath(for: glbPath))
+            } catch is CancellationError {
+                phase = .idle
+            } catch {
+                phase = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Loads the refiner (the mesh model is released first), streams its stages with a live ETA, unloads it.
+    private func runRefine(glb: Data, photoPath: String, level: Model3DRefine, keep: Bool, server: ServerManager) async throws -> Data {
+        phase = .running(step: 0, total: 1, message: L10n.text("Loading refiner…"))
+        // The refiner crops to the subject's alpha, whichever cutout the mesh model was given.
+        let imageB64: String? = await Task.detached(priority: .userInitiated) {
+            guard let raw = try? Data(contentsOf: URL(fileURLWithPath: photoPath)) else { return nil }
+            return SubjectCutout.cutoutKeepingAlpha(imageData: raw).base64EncodedString()
+        }.value
+        guard let imageB64 else { throw RefineError("Couldn't read the photo. Pick a PNG or JPEG.") }
+        let (port, modelId, unloadId) = try await server.prepareGenModel(lanModelId: nil, repo: Direct3DRefiner.repo)
+        func release() async {
+            if !keep, let id = unloadId { try? await server.unloadModel(id: id) }
+        }
+        let started = Date()
+        var out: Data? = nil
+        do {
+            for try await ev in api.streamGeneration(port: port, path: "/v1/3d/generations",
+                                                     json: Self.refineJson(modelName: modelId, imageB64: imageB64, glb: glb, level: level)) {
+                switch ev["type"] as? String {
+                case "progress":
+                    let step = ev["step"] as? Int ?? 0
+                    let total = max(ev["total"] as? Int ?? 1, 1)
+                    let res = Model3DRefine.stageResolution(ev["stage"] as? String) ?? level.rawValue
+                    let left = level.secondsLeft(stage: res, step: step, total: total, elapsed: Date().timeIntervalSince(started))
+                    phase = .running(step: step, total: total,
+                                     message: L10n.format("Refining at %lld… about %@ left", res, Model3DRefine.clock(left)))
+                case "complete":
+                    out = Self.decodeGlb(ev)
+                case "error":
+                    throw RefineError(ev["message"] as? String ?? L10n.text("Refinement failed."))
+                default:
+                    break
+                }
+            }
+        } catch {
+            await release()
+            throw error
+        }
+        await release()
+        guard let out, out.count > 12 else { throw RefineError("The refiner returned no 3D model data.") }
+        return out
+    }
+
+    struct RefineError: LocalizedError {
+        let message: String
+        init(_ message: String) { self.message = message }
+        var errorDescription: String? { L10n.text(message) }
+    }
+
+    /// The `/v1/3d/generations` body that refines `glb`: the photo's cutout and the mesh, to `level`.
+    static func refineJson(modelName: String, imageB64: String, glb: Data, level: Model3DRefine) -> [String: Any] {
+        ["model": modelName, "image": imageB64, "mesh": glb.base64EncodedString(), "resolution": level.rawValue]
+    }
+
+    /// `<file>-refined.glb` beside the mesh it refines.
+    nonisolated static func refinedPath(for glbPath: String) -> String {
+        (glbPath as NSString).deletingPathExtension + "-refined.glb"
+    }
+
+    /// Writes a GLB, shows it and puts it on the shelf.
+    private func save(_ glb: Data, to path: String) throws {
+        try glb.write(to: URL(fileURLWithPath: path))
+        phase = .completed(path: path)
+        insertRecent(path)
+        // History-shelf thumbnail, rendered off the main actor (SceneKit offscreen). Best-effort: a failed render
+        // leaves the shelf's cube placeholder.
+        Task.detached(priority: .utility) {
+            Model3DThumbnailer.ensure(glbPath: path)
+        }
     }
 
     // MARK: - Request / response (pure so tests pin the wire contract)
