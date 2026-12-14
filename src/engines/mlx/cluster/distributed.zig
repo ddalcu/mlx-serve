@@ -1360,9 +1360,9 @@ pub fn lockstepTensor(config: *const model_mod.ModelConfig, size: u32) bool {
     return pluginSupportsTensor(config, size) or (config.isQwen4() and size == 2);
 }
 
-/// Whether `config` supports N-rank pipeline parallelism (legacy Qwen4 or a `ModelTable.dist` plugin).
+/// Whether `config` supports N-rank pipeline parallelism (legacy Qwen4 or a `ModelTable.dist` plugin that serves it).
 pub fn supportsPipeline(config: *const model_mod.ModelConfig) bool {
-    return config.isQwen4() or pluginHasDist(config);
+    return config.isQwen4() or plugin_config.supportsPipeline(config, 2);
 }
 
 /// Pure, side-effect-free estimate of rank 0's share of `whole` across `avail` (`2..max_ranks`, free MiB per rank).
