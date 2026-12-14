@@ -1,6 +1,7 @@
 //! DFlash block-drafter rounds: verify, copy, plain/pipelined policy rounds, parked taps.
 const std = @import("std");
-const DFLASH_GATE_WARMUP = @import("gates.zig").DFLASH_GATE_WARMUP;
+const gates = @import("gates.zig");
+const DFLASH_GATE_WARMUP = gates.DFLASH_GATE_WARMUP;
 const mlx = @import("../../../mlx/ffi.zig");
 const transformer_mod = @import("../transformer.zig");
 const tokenizer_mod = @import("../../../sdk/tokenizer/tokenizer.zig");
@@ -198,6 +199,8 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
                 if (try self.checkStop()) return null;
                 const mtp_watch = io_util.Stopwatch.init(self.timer.io);
                 const res = try self.nextMtp(allocator);
+                errdefer if (res) |r| allocator.free(r.tokens);
+                try gates.dflashRetireMtpStandby(self, allocator);
                 if (res) |r| {
                     const ms = @as(f32, @floatFromInt(mtp_watch.read())) / @as(f32, std.time.ns_per_ms);
                     self.dflash_mtp_rounds += 1;
@@ -1324,7 +1327,7 @@ pub fn dflashSettle(self: *Generator, allocator: std.mem.Allocator, covers: usiz
 }
 
 pub fn dflashMtpFallbackActive(self: *const Generator) bool {
-    return self.dflash_pol != null and self.mtp != null and self.dflash != null and
+    return self.dflash_pol != null and self.mtp != null and self.dflash != null and !self.dflash_mtp_retired and
         self.dflash.?.lilicorr == null and self.dflash.?.markov == null and
         mtp_mod.mtpCtxWithinLimit(generate_mod.max_mtp_ctx, self.mtpKvLen());
 }
@@ -1415,7 +1418,7 @@ pub fn dflashLazyPlanWidth(pol: *DflashPol, m_draft: u32, plain_ms: f32) u32 {
 /// Record a lazy round's outcome and arm a width probe after `DFLASH_PROBE_STREAK`
 /// consecutive full-block accepts.
 pub fn dflashLazyObserve(pol: *DflashPol, m: u32, m_draft: u32, accepted: u32) void {
-    pol.acc.observe(m, accepted);
+    pol.acc.observe(m, accepted, accepted == m);
     if (accepted == m and m < m_draft) {
         pol.full_streak +|= 1;
         if (pol.full_streak >= DFLASH_PROBE_STREAK) {
@@ -2202,3 +2205,106 @@ test "dflash: lazy MTP fallback inside DFlashPol preserves both cache cursors an
     try testing.expectEqualSlices(u32, &serial, &got);
 }
 
+test "dflash: a standby MTP round that trips the head's acceptance gate retires the head, and DFlash keeps probing" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp_trunk = testing.tmpDir(.{});
+    defer tmp_trunk.cleanup();
+    var trunk_buf: [512]u8 = undefined;
+    const trunk_path = trunk_buf[0..try tmp_trunk.dir.realPath(io, &trunk_buf)];
+    try dflash_mod.TinyFix.writeTrunk(io, tmp_trunk.dir, trunk_path, s);
+
+    var tmp_asst = testing.tmpDir(.{});
+    defer tmp_asst.cleanup();
+    var asst_buf: [512]u8 = undefined;
+    const asst_path = asst_buf[0..try tmp_asst.dir.realPath(io, &asst_buf)];
+    try dflash_mod.TinyFix.writeAssistant(io, tmp_asst.dir, asst_path, s);
+
+    var tmp_mtp = testing.tmpDir(.{});
+    defer tmp_mtp.cleanup();
+    var mtp_buf: [512]u8 = undefined;
+    const mtp_path = mtp_buf[0..try tmp_mtp.dir.realPath(io, &mtp_buf)];
+    try writeTinyMtpForTrunk(io, tmp_mtp.dir, mtp_path, s);
+
+    var config = try model_mod.parseConfig(io, allocator, trunk_path);
+    defer config.deinit(allocator);
+
+    var tok_dummy: Tokenizer = undefined;
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22 };
+    const greedy = SamplingParams{ .temperature = 0.0 };
+    const want: usize = 24;
+
+    var serial: [want]u32 = undefined;
+    {
+        var xfm = try plugin_driver.load(io, allocator, &config, trunk_path, mlx.gpuStream());
+        defer xfm.deinit();
+        var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, @intCast(want), greedy, &.{}, .{
+            .skip_lazy_preforward = true,
+        });
+        defer gen.deinit(allocator);
+        var n: usize = 0;
+        while (n < want) : (n += 1) serial[n] = (try gen.next(allocator)).?;
+    }
+
+    var xfm = try plugin_driver.load(io, allocator, &config, trunk_path, mlx.gpuStream());
+    defer xfm.deinit();
+    var dm = try dflash_mod.loadDflash(io, allocator, mlx.gpuStream(), asst_path);
+    defer dm.deinit();
+    try dm.bind(&xfm);
+    var mm = try mtp_mod.loadMtp(io, allocator, mlx.gpuStream(), mtp_path);
+    defer mm.deinit();
+    xfm.config.attn_output_gate = true;
+    try mm.bind(&xfm);
+    xfm.config.attn_output_gate = false;
+
+    var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, @intCast(want), greedy, &.{}, .{
+        .dflash_enabled = true,
+        .dflash = &dm,
+        .dflash_policy = true,
+        .dflash_min_accepted_per_round = 0,
+        .mtp_enabled = false,
+        .mtp = .{ .qwen = &mm },
+        .mtp_depth = 1,
+    });
+    defer gen.deinit(allocator);
+
+    var got: [want]u32 = undefined;
+    var emitted: usize = 0;
+    var round: usize = 0;
+    var attempted_at_trip: u64 = 0;
+    while (emitted < want) : (round += 1) {
+        const pol = &gen.dflash_pol.?;
+        // Round 0 DFlash -> round 1 plain seed -> round 2 MTP, whose head enters it past warmup with a
+        // depth-one window one round short of full and no accepted first draft, so the round trips the
+        // acceptance gate -> round 3 DFlash probe -> round 4..5 a fallback stretch that would arm MTP
+        // again -> round 6+ DFlash.
+        if (round == 0 or round == 3 or round >= 6) {
+            pol.drafting.owed = 0;
+        } else if (round == 1 or round == 4) {
+            pol.drafting.owed = 8;
+        } else if (round == 2) {
+            gen.mtp_ev_rounds = Generator.MTP_EV_WARMUP_ROUNDS;
+            gen.mtp_window_idx = Generator.MTP_DEPTH_WINDOW - 1;
+            gen.mtp_window_accepted = @splat(0);
+        }
+        const res = (try gen.nextDflash(allocator)) orelse break;
+        defer allocator.free(res.tokens);
+        for (res.tokens) |t| {
+            got[emitted] = t;
+            emitted += 1;
+        }
+        if (round == 2) {
+            try testing.expectEqual(@as(u64, 1), gen.dflash_mtp_rounds);
+            attempted_at_trip = gen.dflash_attempted;
+        }
+    }
+    try testing.expectEqual(want, emitted);
+    try testing.expect(round > 6);
+    try testing.expect(!gen.spec_disabled_runtime);
+    try testing.expect(gen.dflash_attempted > attempted_at_trip);
+    try testing.expectEqual(@as(u64, 1), gen.dflash_mtp_rounds);
+    try testing.expectEqualSlices(u32, &serial, &got);
+}

@@ -547,8 +547,8 @@ pub const BlockCap = struct {
 /// cap is a MACHINE measurement, so each row is one: the M4 row is
 /// NO_WIDE_LANE_BLOCK_CAP (see above); the M3 Ultra row is 8 on oMLX PR
 /// #2850's evidence — block-8 DFlash2 measured 1.33-1.43x over serial at
-/// T=0.7 on the same Qwen3.8-27B + incoai drafter pairing there. New
-/// silicon rows are one-liners (an M1 row lands when the user measures it).
+/// T=0.7 on the same Qwen3.8-27B + incoai drafter pairing there; the M1 Ultra
+/// row is 8 (Qwen4-35B-A3B oQ4e and 8-bit DFlash2 sweeps).
 /// `chip` is sysctl machdep.cpu.brand_string ("Apple M3 Ultra"); the GPU
 /// arch string cannot tell Ultra from Max, hence the CPU brand.
 /// `tree`: a DFlash2 draft-tree round (selector + `specTreeSupported`), whose
@@ -556,6 +556,7 @@ pub const BlockCap = struct {
 pub fn blockCapForMachine(chip: []const u8, tree: bool) BlockCap {
     if (tree) return .{ .cap = TREE_BLOCK_CAP, .label = "draft tree", .measured = true };
     if (std.mem.indexOf(u8, chip, "M3 Ultra") != null) return .{ .cap = 8, .label = "m3-ultra", .measured = true };
+    if (std.mem.indexOf(u8, chip, "M1 Ultra") != null) return .{ .cap = 8, .label = "m1-ultra", .measured = true };
     // The DEFAULT VALUE and the M4 ROW are the same number doing two
     // different jobs: on an M4 it is the measured sweep at the top of this
     // file (block 5 -> 1.97x serial, 7 -> 1.43x), on an unknown chip it is a
@@ -3505,6 +3506,12 @@ test "dflash: per-silicon cap table — M3 Ultra rides oMLX's block-8 evidence" 
     const ultra = blockCapForMachine("Apple M3 Ultra", false);
     try testing.expectEqual(@as(u32, 8), ultra.cap);
     try testing.expectEqualStrings("m3-ultra", ultra.label);
+    const m1_ultra = blockCapForMachine("Apple M1 Ultra", false);
+    try testing.expectEqual(@as(u32, 8), m1_ultra.cap);
+    try testing.expectEqualStrings("m1-ultra", m1_ultra.label);
+    try testing.expect(m1_ultra.measured);
+    try testing.expectEqual(NO_WIDE_LANE_BLOCK_CAP, blockCapForMachine("Apple M1 Max", false).cap);
+    try testing.expect(!blockCapForMachine("Apple M1 Max", false).measured);
     try testing.expectEqual(NO_WIDE_LANE_BLOCK_CAP, blockCapForMachine("Apple M4 Max", false).cap);
     try testing.expectEqual(NO_WIDE_LANE_BLOCK_CAP, blockCapForMachine("Apple M3 Max", false).cap);
     try testing.expectEqual(NO_WIDE_LANE_BLOCK_CAP, blockCapForMachine("", false).cap);

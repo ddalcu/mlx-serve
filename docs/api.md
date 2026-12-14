@@ -37,6 +37,26 @@ A profile is a directory: `manifest.json` (`"format": "mlx-serve-ablation"`, `"v
 `direction`, `[hidden]`, F32/F16/BF16, normalized at load). Make the key with
 `openssl rand -hex 32 > key && chmod 600 key` and serve only over TLS or loopback: the header is a bearer secret.
 
+### GLP control vector
+
+`--glp <file>` steers the whole model with a GLP control vector (the
+[GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)): a GGUF v3 file of per-layer unit
+directions, `direction.N` for layer `N`, applied in project mode at `residual_stream_post_layer`, so every request
+runs as `h <- h - alpha (h . d) d` at the output of each steered layer. `--glp-alpha` overrides the file's
+`glp.alpha_default`; `0` is the stock model, bit for bit. Served on `qwen4_exp` packs (Qwen3.8-Flash-Next, Qwen4,
+Qwen4-MoE), where a direction is `hc_count x hidden_size` wide (the concatenated hyper-connection streams); it needs
+`--model`. `GET /props` reports what is armed: `"glp": {"name", "layers", "first_layer", "last_layer", "alpha"}`.
+
+A model can keep a vector in `~/.mlx-serve/model-settings.json`, keyed by its pack path:
+`"glp": {"path": "/vectors/qwen.gguf", "alpha": 1.0}` (`alpha` optional, the file's own by default). The app's Model
+Settings dialog edits it. A load without `--glp` arms it, a change applies on the next load, and there is no
+per-request override; `--glp` wins for that launch.
+
+A file the reader cannot apply as written (another mode, hook point, spec version or rank, a non-unit or corrupt
+direction, a content hash that does not match) stops the launch by name; a vector of another width or past the
+model's depth, a model whose plugin takes no vector, and every engine beside MLX are refused at the load. A model is
+never steered another way or served unsteered.
+
 ### Request priority
 
 `X-MLX-Priority: high` on a request to any of the chat, completion, messages, responses, speech or Ollama routes lets

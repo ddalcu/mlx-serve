@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **A GLP control vector steers Qwen4 at launch (`--glp`) or from Model Settings.** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — Model Settings keeps one vector per model, `--glp-alpha` sets the launch strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
+- **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
+
+---
+
 ## v26.12.4 — One Mac, 64 chats (hotfix)
 
 > **v26.12.4 is a hotfix for v26.12.3.** It fixes Qwen4 reading the wrong KV cache values on long prompts that reuse a cached prefix (more than about 32,000 new tokens on an M5-family Mac, such as a coding agent reading many files), which made answers and tool calls hallucinate (#1752). Everything else is v26.12.3, below.
@@ -45,30 +52,36 @@ In a separate coding test, we gave both versions the same short prompt. Across 6
 
 **2,371 tokens per second at peak across 64 simultaneous chats.** We asked all 64 chats to “Build a simple website.” Running entirely on one M5 Ultra with 256 GB of memory, Qwen4-35B-A3B oQ4e hit that peak over two seconds and generated **120,928 tokens in the first minute**, averaging **2,015 tokens per second**.
 
-In a separate coding test, we gave both versions the same short prompt. Across 64 chats, **oQ4e reached 1,858 tokens per second** and **8-bit reached 1,534**.
+In a separate coding test, we gave both versions the same short prompt. Across 64 chats, **oQ4e reached 1,858 tokens per second** and **8-bit reached 1,534**. With just one chat, oQ4e went from **240 to 258 tokens per second** in our side-by-side coding benchmark against v26.12.2.
 
 ### Highlights
 
 - **One chat. Up to 578 tokens a second.** In llmprobe’s single-user test on the same Mac, Qwen4 oQ4e hit **578.2 tokens per second** repeating a supplied passage and **222.9** writing original prose. In a separate coding test, the 8-bit model reached **276** on automatic settings.
 - **Qwen4 read an 8,166-token prompt in just over half a second.** The 8-bit model reached **14,734 input tokens per second** on the M5 Ultra with **INT8 + Experts** in Model Settings. This optional mode uses about 31 GiB of extra memory and can change answers. Exact stays the default.
-- **Keep more conversations ready.** Both the concurrent request setting and the number of saved chat prefixes now go up to 64. Reusing the start of a conversation helps follow-ups start faster. On Macs with enough memory, Qwen3.8-Flash-Next also wrote replies 9–10% faster in our tests with 50,000 tokens of chat history.
+- **Keep more conversations ready.** You can now set up to 64 simultaneous requests and save up to 64 chat prefixes for faster follow-ups. Gemma 4 models with experts can generate multiple replies in parallel. On Macs with enough memory, Qwen3.8-Flash-Next also wrote replies 9–10% faster in our tests with 50,000 tokens of chat history.
 - **Turn a few lines of lyrics into a full song.** ACE-Music-V1-Flash can sing or play up to 10 minutes of stereo music. Pick the tempo and key yourself or let the Music pane take it from there.
+- **Watch your image take shape.** Turn on live previews with supported image models, try Krea 2 Raw, or use LoKr styles with FLUX.2 and Krea 2. If an image or video won’t start for lack of memory, the app can unload idle models and try again.
 - **Ask 16 questions in one go.** LiquidAI’s d1-2B and d1-Omni-2B can choose between options, estimate numbers and tell you how confident they are. d1-2B can answer questions about pictures, too.
-- **Let the app restart the server for you.** Turn on automatic restarts in Settings → Server to recover from unexpected exits. Want to try new features early? You can now opt into beta releases in Settings → Updates.
+- **Free up memory between tasks.** Pause an agent session to stop its virtual machine and resume it when you’re ready. You can also enable automatic restarts after a crash in Settings → Server and opt into beta releases in Settings → Updates.
 
-### Before you upgrade
+### New options and upgrade notes
 
 | If you use | What’s changed |
 |---|---|
 | OpenCode | Launch version 2 or newer with `opencode`. We’ve retired the separate `opencode2` launcher, the monitor plugin and support for 1.x. |
-| DeepSeek or GGUF files | DeepSeek-V4-Flash now runs on native MLX. GGUF files use llama.cpp by default or MLX with `--mlx-gguf`. Remove `--engine ds4`, `--ssd-streaming` and `--no-ds4-mtp` from older launch commands. |
+| Qwen4 or Qwen3.8 Flash-Next | Leave **N-gram table (PLE)** on **Auto** to let the server choose based on available memory. Qwen4 can now use compatible DFlash2 drafts. For our Flash-Next packs, use the built-in MTP. Manually attaching `incoai/Qwen3.8-Flash-Next-DFlash2` prevents them from loading. |
+| DeepSeek or GGUF files | DeepSeek-V4-Flash and V4.1 still run on native MLX. GGUF files use llama.cpp by default. Try `--mlx-gguf` if a Qwen4 GGUF fails to load. Remove `--engine ds4`, `--ssd-streaming` and `--no-ds4-mtp` from older launch commands. |
 | Older models | We’ve retired native support for Hunyuan 3, MiMo-V2.6-Flash, Kolibri-1, Inkling Small, Laya and Kev. Hunyuan 3 GGUFs still work with llama.cpp. |
 | Sushi’s EXL3 packs for Qwen3.8-Flash-Next or GLM-5.3-Flash | Switch to MLX or ModelOpt. Qwen EXL3 packs served by an external plugin still work. |
-| The API | Turn on `--strict-model-ids` to get a 404 error when you request an unknown model. By default, the server still answers with your default model. |
+| Custom models | You can now use LoRA adapters with Gemma 4 and Ling 3.0 models loaded fully into memory. |
+| Two Macs | Connect the same pair with multiple Thunderbolt cables to split large transfers across them. Select the matching ports in the same order on both Macs. |
+| Repeated prompts or code | Optional `--recall` can speed up repeated passages. It saves prompts and replies on disk in a form that can be converted back to text. It’s off by default. |
+| The API | Set `thinking_temperature` to adjust randomness during reasoning separately from the final answer. Turn on `--strict-model-ids` to get a 404 for an unknown model instead of a reply from the default model. |
+| Health checks | `/health` now returns 503 with `warming` while the model gets ready. Wait for 200 before sending traffic. |
 
 ### Thank you
 
-**Thank you to every [contributor](https://github.com/ddalcu/mlx-serve/graphs/contributors).** More than 150 commits went into this release. Thank you for the code, translations, reviews, bug reports and hours spent testing on your own machines.
+**Thank you to every [contributor](https://github.com/ddalcu/mlx-serve/graphs/contributors).** This release spans more than 150 commits, including **149 pull requests from 24 contributors**. Thank you for the code, translations, reviews, bug reports and hours spent testing on your own machines.
 
 @abm9111, @alexborhani, @bberenberg, @beamivalice, @brandondyal, @CerebralCoding, @chrisvil, @cowboycoderhq, @daniel-bale, @davidtai, @ddalcu, @h9q2cyxvgm-ui, @huzi96, @jasontitus, @joshuaswarren, @jsirish, @lborloz, @Rhystic1, @sinanbinay, @STRML, @Teejer, @thoro, @trigger2k20, and @zjinh
 

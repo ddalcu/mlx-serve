@@ -183,6 +183,17 @@ pub fn checkDrafterRuntimeGate(self: *Generator) void {
     self.spec_disabled_runtime = true;
 }
 
+/// A standby MTP round under DFlash that trips the head's acceptance gate takes only the head out
+/// of the request's fallback: the drafter keeps probing. Any other disable still ends speculation.
+pub fn dflashRetireMtpStandby(self: *Generator, allocator: std.mem.Allocator) !void {
+    if (!self.spec_disabled_runtime or self.spec_disable_reason != .acceptance) return;
+    log.info("  mtp standby=retired (acceptance): dflash keeps probing, other rounds decode plain\n", .{});
+    self.dflash_mtp_retired = true;
+    self.spec_disabled_runtime = false;
+    self.spec_disable_reason = .none;
+    try self.dflashDrainMtpToDflash(allocator);
+}
+
 // ── tests ──
 
 
