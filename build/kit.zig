@@ -149,7 +149,7 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
     // mlx-c's headers, and for the server's MLX shims (`build.zig` `testHost`) MLX's own, metal-cpp's and mlx-c's
     // private bridge to MLX, all at the pinned MLX.
     _ = wf.addCopyDirectory(b.path("lib/mlx/include/mlx"), b.fmt("{s}/include/mlx", .{name}), .{ .include_extensions = &.{".h"} });
-    _ = wf.addCopyDirectory(b.path("lib/mlx/include/metal_cpp"), b.fmt("{s}/include/metal_cpp", .{name}), .{ .include_extensions = &.{".hpp"} });
+    if (@import("builtin").os.tag == .macos) _ = wf.addCopyDirectory(b.path("lib/mlx/include/metal_cpp"), b.fmt("{s}/include/metal_cpp", .{name}), .{ .include_extensions = &.{".hpp"} });
     _ = wf.addCopyDirectory(b.path("lib/mlxc-src/mlx/c/private"), b.fmt("{s}/include/mlx/c/private", .{name}), .{ .include_extensions = &.{".h"} });
     _ = wf.addCopyFile(b.path("lib/mlxc-src/LICENSE"), b.fmt("{s}/include/mlx/LICENSE", .{name}));
     _ = wf.addCopyFile(header, b.fmt("{s}/include/mlx_serve_plugin.h", .{name}));

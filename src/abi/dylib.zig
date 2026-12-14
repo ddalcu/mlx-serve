@@ -78,8 +78,9 @@ pub const OptionKind = enum(u8) { bool, number, text, _ };
 
 /// One setting (`Manifest.options`).
 pub const Option = extern struct {
-    /// The plugin's name upper-cased, `_`, then [A-Z0-9_] (`optionNameOk`), never `MLX_`, `MTL_`, `METAL_` or `DYLD_`. Two
-    /// plugins whose names nest (`foo`, `foo_bar`) can still declare one name: the loader sets it for the first.
+    /// The plugin's name upper-cased, `_`, then [A-Z0-9_] (`optionNameOk`). Reserved prefixes are `MLX_`, `MTL_`,
+    /// `METAL_` and `DYLD_`. Linux also reserves the prefixes `LD_`, `CUDA_`, `NCCL_` and the exact names
+    /// `GLIBC_TUNABLES`, `GCONV_PATH` and `LOCPATH`. The first plugin to set a shared option wins.
     name: Str,
     kind: OptionKind,
     /// The plugin's own value when none is set ("" when it names none), else a value of `kind` (`valueOk`).
@@ -91,8 +92,11 @@ pub const Option = extern struct {
 /// Whether plugin `plugin` may declare option `name` (`Option.name`); at most 128 bytes.
 pub fn optionNameOk(plugin: []const u8, name: []const u8) bool {
     if (name.len <= plugin.len + 1 or name.len > 128) return false;
-    // mlx-serve's and MLX's own variables, Metal's, and the loader's (inherited by every child process).
     for ([_][]const u8{ "MLX_", "MTL_", "METAL_", "DYLD_" }) |reserved| if (std.mem.startsWith(u8, name, reserved)) return false;
+    if (@import("builtin").os.tag == .linux) {
+        for ([_][]const u8{ "LD_", "CUDA_", "NCCL_" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) return false;
+        for ([_][]const u8{ "GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH" }) |key| if (std.mem.eql(u8, name, key)) return false;
+    }
     for (plugin, name[0..plugin.len]) |p, n| if (std.ascii.toUpper(p) != n) return false;
     if (name[plugin.len] != '_') return false;
     for (name[plugin.len + 1 ..]) |c| if (!(std.ascii.isUpper(c) or std.ascii.isDigit(c) or c == '_')) return false;
@@ -471,6 +475,14 @@ test "abi dylib: option names carry the plugin's name upper-cased; values follow
     for ([_][]const u8{ "TURBOEXL3_DS41_", "TURBOEXL3_DS41", "TURBOEXL3_DS41_frac", "TURBOEXL3_DS4_FRAC", "OTHER_X", "TURBOEXL3_DS41_A-B" }) |n|
         try testing.expect(!optionNameOk("turboexl3_ds41", n));
     try testing.expect(!optionNameOk("mlx_serve", "MLX_SERVE_CTX") and !optionNameOk("dyld", "DYLD_INSERT_LIBRARIES"));
+    const other_os = @import("builtin").os.tag != .linux;
+    try testing.expectEqual(other_os, optionNameOk("ld", "LD_PRELOAD"));
+    try testing.expectEqual(other_os, optionNameOk("glibc", "GLIBC_TUNABLES"));
+    try testing.expectEqual(other_os, optionNameOk("cuda", "CUDA_VISIBLE_DEVICES"));
+    try testing.expectEqual(other_os, optionNameOk("nccl", "NCCL_DEBUG"));
+    try testing.expectEqual(other_os, optionNameOk("gconv", "GCONV_PATH"));
+    try testing.expect(!optionNameOk("locpath", "LOCPATH"));
+    try testing.expect(optionNameOk("glibc", "GLIBC_TUNABLES_EXTRA") and optionNameOk("gconv", "GCONV_OTHER"));
     try testing.expect(!optionNameOk("mlx", "MLX_METAL_FAST_SYNCH") and !optionNameOk("mtl", "MTL_DEBUG_LAYER") and !optionNameOk("metal", "METAL_DEVICE_WRAPPER_TYPE"));
     for ([_][]const u8{ "1", "-2.5", "1e3", "0.25E-2" }) |v| try testing.expect(valueOk(.number, v));
     for ([_][]const u8{ "", "x", "1.", ".5", "nan", "inf", "1_000", "0x10", "0.5\n" }) |v| try testing.expect(!valueOk(.number, v));
