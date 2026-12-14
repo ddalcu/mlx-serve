@@ -27,10 +27,14 @@ pub const History = struct {
     }
 
     pub fn expected(self: *const History, depth: u8) f32 {
+        return self.expectedWithPrior(depth, 1);
+    }
+
+    fn expectedWithPrior(self: *const History, depth: u8, weight: f32) f32 {
         var result: f32 = 1;
         var survival: f32 = 1;
         for (0..@min(depth, MAX_DEPTH)) |j| {
-            const probability = (@as(f32, @floatFromInt(self.accepted[j])) + 0.5) / (@as(f32, @floatFromInt(self.trials[j])) + 1);
+            const probability = (@as(f32, @floatFromInt(self.accepted[j])) + 0.5 * weight) / (@as(f32, @floatFromInt(self.trials[j])) + weight);
             survival = @min(survival, probability);
             result += survival;
         }
@@ -58,6 +62,13 @@ pub const Calibration = struct {
     pub fn observe(self: *Calibration, drafted: u32, retained: u32, probes: u8) void {
         self.history.observe(drafted, retained);
         self.probes = @max(self.probes, probes);
+    }
+
+    pub fn seedForRows(self: Calibration, rows: usize) Seed {
+        // Wide batches get enough observations locally. A different workload's completed
+        // calibration would skip both narrow probes even when this geometry has no prices.
+        if (rows > 8) return .{ .history = .{}, .probes = 0 };
+        return self.seed();
     }
 
     pub fn seed(self: Calibration) Seed {
@@ -107,6 +118,9 @@ fn validPrice(price: Price) bool {
 
 fn consider(rows: []const Row, provider: anytype, widths: []const u8, baseline: f32, decision: *Decision) void {
     var tokens: f32 = 0;
+    // A wide group makes one shared width decision. Spread one prior across
+    // its rows instead of adding a synthetic trial for every request.
+    const prior: f32 = if (rows.len > 8) 1 / @as(f32, @floatFromInt(rows.len)) else 1;
     var speculative = false;
     for (rows, widths) |row, width| {
         if (width > row.cap or width > MAX_DEPTH) return;
@@ -114,7 +128,7 @@ fn consider(rows: []const Row, provider: anytype, widths: []const u8, baseline: 
             speculative = true;
             if (row.history.trials[width - 1] < MIN_SAMPLES) return;
         }
-        tokens += row.history.expected(width);
+        tokens += row.history.expectedWithPrior(width, prior);
     }
     if (!speculative) return;
     const price = provider.price(widths) orelse return;
@@ -423,6 +437,14 @@ pub fn probeWidth(rounds: u8, remaining: u32, cap: u8) ?u8 {
     return if (width <= cap) width else null;
 }
 
+pub fn probeForRows(rows: usize, rounds: u8, remaining: u32, cap: u8) ?u8 {
+    if (rows <= 8) return probeWidth(rounds, remaining, cap);
+    if (remaining < PROBE_MIN_REMAINING or rounds >= PROBES_NARROW) return null;
+    // Each width loses its transition round before it can accumulate trusted samples.
+    const width: u8 = if (rounds < PROBES_NARROW / 2) 1 else 2;
+    return if (width <= cap) width else null;
+}
+
 pub fn shouldProbe(decision: Decision, rounds: u8) bool {
     if (rounds < PROBES_NARROW) return true;
     for (decision.widths[0..decision.n]) |width| if (width > 0) return false;
@@ -590,4 +612,63 @@ test "entry drains a returning plain pipeline so new MTP rows can regroup" {
     try testing.expectEqual(Entry.wait_predraft, entry(false, true));
     try testing.expectEqual(Entry.wait_predraft, entry(true, true));
     try testing.expectEqual(Entry.choose, entry(false, false));
+}
+
+test "wide MTP batches calibrate their own narrow widths" {
+    var model: Calibration = .{};
+    for (0..64) |_| model.observe(2, 0, PROBES_DONE);
+    const seed = model.seedForRows(64);
+    try testing.expectEqual(@as(u8, 0), seed.probes);
+    try testing.expectEqual(@as(u16, 0), seed.history.trials[0]);
+    try testing.expectEqual(PROBES_DONE, model.seedForRows(4).probes);
+}
+
+test "wide MTP spends the narrow budget evenly and declines a losing wide probe" {
+    for (0..PROBES_NARROW) |i| {
+        const width: u8 = if (i < 6) 1 else 2;
+        try testing.expectEqual(width, probeForRows(64, @intCast(i), 200, 6).?);
+    }
+    try testing.expect(probeForRows(64, PROBES_NARROW, 200, 6) == null);
+    try testing.expectEqual(@as(u8, 4), probeForRows(4, PROBES_NARROW, 200, 6).?);
+    try testing.expect(probeForRows(64, 0, 16, 6) == null);
+}
+
+test "wide MTP uses measured narrow prices and falls back on poor acceptance" {
+    const Prices = struct {
+        depth_two: f32 = 85,
+        pub fn price(self: *@This(), widths: []const u8) ?Price {
+            return .{ .ms = switch (widths[0]) {
+                0 => 30,
+                1 => 51,
+                2 => self.depth_two,
+                else => return null,
+            }, .samples = 5 };
+        }
+    };
+    var prices: Prices = .{};
+    var history: History = .{};
+    const rows: [64]Row = @splat(.{ .history = &history });
+    for (0..PROBES_NARROW) |i| {
+        const depth = probeForRows(rows.len, @intCast(i), 200, 6).?;
+        history.observe(depth, depth);
+    }
+    try testing.expectEqual(@as(u8, 1), choose(&rows, &prices).widths[0]);
+    prices.depth_two = 65;
+    try testing.expectEqual(@as(u8, 2), choose(&rows, &prices).widths[0]);
+    for (0..32) |_| history.observe(2, 0);
+    try testing.expectEqual(@as(u8, 0), choose(&rows, &prices).widths[0]);
+}
+
+test "wide MTP uniform pricing counts one prior across the batch" {
+    const Prices = struct {
+        pub fn price(_: *@This(), widths: []const u8) ?Price {
+            return .{ .ms = if (widths[0] == 0) 27 else 49.2, .samples = 5 };
+        }
+    };
+    var history: History = .{};
+    for (0..12) |i| history.observe(1, @intFromBool(i != 0));
+    const rows: [64]Row = @splat(.{ .history = &history, .cap = 1 });
+    var prices: Prices = .{};
+    try testing.expectEqual(@as(u8, 1), choose(&rows, &prices).widths[0]);
+    try testing.expectEqual(@as(u8, 0), choose(rows[0..2], &prices).widths[0]);
 }

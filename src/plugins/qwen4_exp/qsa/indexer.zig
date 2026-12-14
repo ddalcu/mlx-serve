@@ -475,6 +475,33 @@ pub fn qsaMaskBatched(self: *Trunk, slots: []const *ForwardCtx, qk: mlx.mlx_arra
     return concatAxis0(self.s, padded);
 }
 
+const Graph = @import("../../../mlx/ops.zig").Graph;
+const max_slots = @import("../../../sdk/bases/run.zig").MAX_BATCH_ROWS;
+
+fn commonPoolBase(bases: []const c_int) bool {
+    return std.mem.allEqual(c_int, bases, bases[0]);
+}
+
+// With different block starts the kernel's block axis doubles as the
+// slot axis, giving every row its own angle without changing reductions.
+fn poolReady(self: *Trunk, g: *Graph, ctx: *ForwardCtx, keys: mlx.mlx_array, bases: []const c_int, ratio: c_int, norm: mlx.mlx_array, rd: c_int) !?mlx.mlx_array {
+    const n: c_int = @intCast(bases.len);
+    if (commonPoolBase(bases)) {
+        const kb = try g.reshape(keys, &.{ n, 1, ratio, 128 });
+        return try g.adopt(try self.qsaPooledKeys(ctx, kb, norm, rd, bases[0]));
+    }
+    var pos: [max_slots]f32 = undefined;
+    for (bases, 0..) |base, i| pos[i] = @floatFromInt(base);
+    const positions = try g.fromSlice(f32, pos[0..bases.len], &.{n});
+    const freq = try g.adopt(try self.ropeInvFreq(rd, self.config.rope_theta));
+    const cs = try @import("../trunk/attn.zig").ropeCosSinAtPositions(self, freq, positions, n, .bfloat16);
+    defer _ = mlx.mlx_array_free(cs.cos);
+    defer _ = mlx.mlx_array_free(cs.sin);
+    const kb = try g.reshape(keys, &.{ 1, n, ratio, 128 });
+    const out = (try qsaPoolNormRopeFused(self.s, kb, norm, self.config.rms_norm_eps, cs.cos, cs.sin, rd)) orelse return null;
+    return try g.reshape(try g.adopt(out), &.{ n, 1, 128 });
+}
+
 /// Fast path for batched S=1..4 decode/verify on GPU: packs ring key shifts (up to 24 slots), batches
 /// query norm + RoPE once across all N slots, and packs pure-SIMD block scoring + radix top-k
 /// selection in balanced chunks of up to 12 slots. Returns false to fall back to the serial loop.
@@ -530,56 +557,76 @@ fn qsaMaskBatchedFast(
     const nbs = try self.allocator.alloc(c_int, N);
     defer self.allocator.free(nbs);
 
-    // 1. Per-slot pooling for slots crossing a block boundary (reads pre-shift aux_state).
-    for (slots, 0..) |sc, i| {
-        const e = qsaSlotEntry(sc, layer);
-        const offset: c_int = @intCast(sc.moe_seq_offset.*);
-        offsets[i] = offset;
-        const kv = offset + seq_len;
-        kv_lens[i] = kv;
-        if (kv > kv_max.*) kv_max.* = kv;
-        e.qsa_ratio = ratio;
-        const nb = @divTrunc(kv, ratio);
-        nbs[i] = nb;
-        const nb_cached: c_int = if (e.qsa_pooled.ctx != null) mlx.getShape(e.qsa_pooled)[1] else 0;
-        if (nb > nb_cached) {
-            const leftover_n = offset - nb_cached * ratio;
-            if (leftover_n < 0) return error.QsaHistoryGap;
-            const held: c_int = if (e.aux_state.ctx != null) mlx.getShape(e.aux_state)[1] else 0;
-            if (leftover_n > held) return error.QsaHistoryGap;
-            const n_new = nb - nb_cached;
-            const need = n_new * ratio;
-            const from_k = need - leftover_n;
-            if (from_k < 0 or from_k > seq_len) return error.QsaHistoryGap;
-            const i_c: c_int = @intCast(i);
-            var k_i = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(k_i);
-            try mlx.check(mlx.mlx_slice(&k_i, k_raw_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, seq_len, idx_hd }, 3, &strides3, 3, self.s));
-            var kb_flat = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(kb_flat);
-            if (leftover_n == 0) {
-                try mlx.check(mlx.mlx_slice(&kb_flat, k_i, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, need, idx_hd }, 3, &strides3, 3, self.s));
-            } else {
-                const ash = mlx.getShape(e.aux_state);
-                var leftover = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(leftover);
-                try mlx.check(mlx.mlx_slice(&leftover, e.aux_state, &[_]c_int{ 0, held - leftover_n, 0 }, 3, &[_]c_int{ ash[0], held, ash[2] }, 3, &strides3, 3, self.s));
-                var k_part = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(k_part);
-                try mlx.check(mlx.mlx_slice(&k_part, k_i, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, from_k, idx_hd }, 3, &strides3, 3, self.s));
-                const parts = [_]mlx.mlx_array{ leftover, k_part };
-                const vec = mlx.mlx_vector_array_new_data(&parts, 2);
-                defer _ = mlx.mlx_vector_array_free(vec);
-                try mlx.check(mlx.mlx_concatenate_axis(&kb_flat, vec, 1, self.s));
+    // Read the old ring before shifting. Concatenate the fragments once for all ready slots.
+    {
+        var g = Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        var parts: [2 * max_slots]mlx.mlx_array = undefined;
+        var bases: [max_slots]c_int = undefined;
+        var ready: [max_slots]usize = undefined;
+        var count: usize = 0;
+        var used: usize = 0;
+        const pack = N <= max_slots and qsaIdxRopeFusedEnabled() and mlx.mlx_array_dtype(fa.idx_k_norm) == .bfloat16;
+        for (slots, 0..) |sc, i| {
+            const e = qsaSlotEntry(sc, layer);
+            const offset: c_int = @intCast(sc.moe_seq_offset.*);
+            offsets[i] = offset;
+            const kv = offset + seq_len;
+            kv_lens[i] = kv;
+            if (kv > kv_max.*) kv_max.* = kv;
+            e.qsa_ratio = ratio;
+            const nb = @divTrunc(kv, ratio);
+            nbs[i] = nb;
+            const nb_cached: c_int = if (e.qsa_pooled.ctx != null) mlx.getShape(e.qsa_pooled)[1] else 0;
+            if (nb > nb_cached) {
+                const leftover_n = offset - nb_cached * ratio;
+                if (leftover_n < 0) return error.QsaHistoryGap;
+                const held: c_int = if (e.aux_state.ctx != null) mlx.getShape(e.aux_state)[1] else 0;
+                if (leftover_n > held) return error.QsaHistoryGap;
+                const n_new = nb - nb_cached;
+                const need = n_new * ratio;
+                const from_k = need - leftover_n;
+                if (from_k < 0 or from_k > seq_len) return error.QsaHistoryGap;
+                const i_c: c_int = @intCast(i);
+                const start = used;
+                if (leftover_n > 0) {
+                    parts[used] = try g.sliceAxis(e.aux_state, 1, held - leftover_n, held);
+                    used += 1;
+                }
+                parts[used] = try g.slice(k_raw_all, &.{ i_c, 0, 0 }, &.{ i_c + 1, from_k, idx_hd });
+                used += 1;
+                const base = sc.qsa_pos_base + nb_cached * ratio;
+                if (pack and n_new == 1 and sc.mrope_pos == null and (leftover_n == 0 or mlx.mlx_array_dtype(e.aux_state) == .bfloat16)) {
+                    ready[count] = i;
+                    bases[count] = base;
+                    count += 1;
+                    continue;
+                }
+                const flat = if (used == start + 1) parts[start] else try g.concat(parts[start..used], 1);
+                used = start;
+                const kb4 = try g.reshape(flat, &.{ 1, n_new, ratio, idx_hd });
+                const new3 = try self.qsaPooledKeys(sc, kb4, fa.idx_k_norm, rope_dims, base);
+                defer _ = mlx.mlx_array_free(new3);
+                try self.qsaAppendPooled(e, new3, nb_cached);
             }
-            const want: usize = @as(usize, @intCast(n_new)) * @as(usize, @intCast(ratio)) * @as(usize, @intCast(idx_hd));
-            if (mlx.mlx_array_size(kb_flat) != want) return error.QsaHistoryGap;
-            var kb4 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(kb4);
-            try mlx.check(mlx.mlx_reshape(&kb4, kb_flat, &[_]c_int{ 1, n_new, ratio, idx_hd }, 4, self.s));
-            const new3 = try self.qsaPooledKeys(sc, kb4, fa.idx_k_norm, rope_dims, sc.qsa_pos_base + nb_cached * ratio);
-            defer _ = mlx.mlx_array_free(new3);
-            try self.qsaAppendPooled(e, new3, nb_cached);
+        }
+        if (count > 0) {
+            const keys = if (count == N and used == N and seq_len == ratio)
+                k_raw_all
+            else if (used == 1)
+                parts[0]
+            else
+                try g.concat(parts[0..used], 1);
+            const pooled = try poolReady(self, &g, slots[ready[0]], keys, bases[0..count], ratio, fa.idx_k_norm, rope_dims);
+            const kb4_all = if (pooled == null) try g.reshape(keys, &.{ @intCast(count), 1, ratio, idx_hd }) else mlx.mlx_array_new();
+            for (ready[0..count], 0..) |i, j| {
+                const row: c_int = @intCast(j);
+                const new3 = if (pooled) |out| try g.sliceAxis(out, 0, row, row + 1) else blk: {
+                    const kb = try g.sliceAxis(kb4_all, 0, row, row + 1);
+                    break :blk try g.adopt(try self.qsaPooledKeys(slots[i], kb, fa.idx_k_norm, rope_dims, bases[j]));
+                };
+                try self.qsaAppendPooled(qsaSlotEntry(slots[i], layer), new3, nbs[i] - 1);
+            }
         }
     }
 
@@ -1718,4 +1765,21 @@ test "qsaMaskBatched: N=6 S=2,4 fast path matches serial qsaMaskFromQk across al
 
 test {
     _ = batched_slots;
+}
+
+test "qsa slot planning: poolReady fallback reshapes packed [N, ratio, 128] keys cleanly" {
+    try testing.expect(commonPoolBase(&@as([64]c_int, @splat(128))));
+    try testing.expect(!commonPoolBase(&.{ 128, 132, 128 }));
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    var data: [2 * 4 * 128]f32 = undefined;
+    for (&data, 0..) |*v, i| v.* = @floatFromInt(i % 17);
+    const k_raw_all = try g.fromSlice(f32, &data, &.{ 2, 4, 128 });
+    const kb4_all = try g.reshape(k_raw_all, &.{ 2, 1, 4, 128 });
+    const row0 = try g.sliceAxis(kb4_all, 0, 0, 1);
+    const row1 = try g.sliceAxis(kb4_all, 0, 1, 2);
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 4, 128 }, mlx.getShape(row0));
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 4, 128 }, mlx.getShape(row1));
 }

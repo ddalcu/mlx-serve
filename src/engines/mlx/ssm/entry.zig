@@ -22,13 +22,9 @@ pub const SSMCacheEntry = struct {
     conv_state: mlx.mlx_array, // [B, kernel-1, conv_dim]
     ssm_state: mlx.mlx_array, // [B, Hv, Dv, Dk]
     initialized: bool,
-    /// PLD spec-decode capture: per-position SSM states recorded by the GDN
-    /// verify forward (`Transformer.spec_capture_ssm`). Shape [T, B, Hv, Dv, Dk]
-    /// where T = verify length. Lets partial-accept rollback pick the
-    /// accepted-position state WITHOUT a re-forward — the verify already ran the
-    /// (sequential, expensive on a 48-layer GatedDeltaNet trunk) recurrence, so
-    /// re-running it for the accepted prefix is pure waste. Null outside a
-    /// capturing verify; freed at the end of every `nextPld` round.
+    /// Persistent verify retains replay inputs until the host knows which rows rejected.
+    fold_replay: ?gdn_decode.FoldReplay = null,
+    /// [T-1,B,Hv,Dv,Dk]. After sparse replay only the selected cells are valid.
     spec_state_seq: mlx.mlx_array = .{ .ctx = null },
     /// PLD spec-decode capture: the conv1d input `[B, (kernel-1)+T, conv_dim]`
     /// of the verify forward, so the accepted-position `conv_state` is just a
@@ -271,9 +267,9 @@ pub fn ssmRestore(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot) !void
 /// True when this entry (or its live persistent group layer during a verify round)
 /// holds per-step SSM capture state for partial-accept rollback.
 pub fn ssmHasSpecCapture(entry: *const SSMCacheEntry) bool {
-    if (entry.spec_state_seq.ctx != null) return true;
+    if (entry.spec_state_seq.ctx != null or entry.fold_replay != null) return true;
     if (entry.group) |g| {
-        if (g.hasPendingVerify() and entry.group_layer < g.layers.len and g.layers[entry.group_layer].spec_state_seq.ctx != null) return true;
+        if (g.hasPendingVerify() and entry.group_layer < g.layers.len and (g.layers[entry.group_layer].spec_state_seq.ctx != null or g.layers[entry.group_layer].fold_replay != null)) return true;
     }
     return false;
 }
@@ -283,6 +279,8 @@ pub fn ssmHasSpecCapture(entry: *const SSMCacheEntry) bool {
 /// entry that never captured. Called at the end of every `nextPld` round and
 /// in the cache teardown paths so the capture never outlives a round.
 pub fn ssmFreeSpecCapture(entry: *SSMCacheEntry) void {
+    if (entry.fold_replay) |capture| capture.deinit();
+    entry.fold_replay = null;
     if (entry.spec_state_seq.ctx != null) {
         _ = mlx.mlx_array_free(entry.spec_state_seq);
         entry.spec_state_seq = .{ .ctx = null };
@@ -404,7 +402,7 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
                 g.pending_rollback[entry.group_row] = @intCast(accepted);
                 deferred = true;
             }
-            if (m.spec_state_seq.ctx != null or m.spec_conv_input.ctx != null) {
+            if (m.spec_state_seq.ctx != null or m.spec_conv_input.ctx != null or m.fold_replay != null) {
                 g.pending_rollback[entry.group_row] = @intCast(accepted);
                 deferred = true;
             }

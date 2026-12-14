@@ -440,11 +440,11 @@ test "moeBatchedRoutePack and moePrefillExpertReduce serve NAX batched decode wi
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xBA7C_1632);
     const rnd = prng.random();
-    for ([_]c_int{ 16, 29, 32, 33, 64 }) |batch| {
+    for ([_]c_int{ 16, 29, 32, 33, 64, 65, 128, 192, 256 }) |batch| {
         const count = batch * 8;
         const ids_buf = try testing.allocator.alloc(u32, @intCast(count));
         defer testing.allocator.free(ids_buf);
-        for (ids_buf, 0..) |*v, i| v.* = if (batch == 64 and i % 8 == 0) 255 else rnd.intRangeLessThan(u32, 0, 256);
+        for (ids_buf, 0..) |*v, i| v.* = if (batch >= 64 and i % 8 == 0) 255 else rnd.intRangeLessThan(u32, 0, 256);
         const input = mlx.mlx_array_new_data(ids_buf.ptr, &.{count}, 1, .uint32);
         defer _ = mlx.mlx_array_free(input);
 
@@ -467,7 +467,7 @@ test "moeBatchedRoutePack and moePrefillExpertReduce serve NAX batched decode wi
         try testing.expect(try qsaArraysAllEqual(got.lhs, lhs, s));
 
         const tiles = got.tiles orelse return error.MissingExpertTiles;
-        const reference = try @import("gather_qmm_nax.zig").scanTiles(sorted, count, 256, 32, s);
+        const reference = try @import("gather_qmm_nax.zig").scanTiles(sorted, count, 256, if (count < 1024) 32 else 64, s);
         defer reference.deinit();
         try testing.expect(try qsaArraysAllEqual(tiles.count, reference.count, s));
         try mlx.check(mlx.mlx_array_eval(tiles.tiles));

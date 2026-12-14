@@ -145,6 +145,43 @@ pub const VerifyRollback = struct {
         arr.* = .{ .ctx = null };
         if (src.ctx == null or !from_group) return src;
         defer _ = mlx.mlx_array_free(src);
+        const view = try rowView(s, src, row, seq_idx);
+        defer _ = mlx.mlx_array_free(view);
+        return materializedOwnedCopy(s, view);
+    }
+
+    fn committedRow(s: mlx.mlx_stream, final: mlx.mlx_array, seq: mlx.mlx_array, row: usize, accepted: i32, len: u32) !mlx.mlx_array {
+        if (seq.ctx != null and accepted >= 0 and accepted < len -| 1)
+            return rowView(s, seq, row, accepted);
+        return rowView(s, final, row, -1);
+    }
+
+    // The checkpoint makes owned copies. Give it just the retiring row so survivors
+    // can still fold deferred rollback into their next GDN read.
+    pub fn detachFinisher(s: mlx.mlx_stream, entries: []SSMCacheEntry) !void {
+        if (entries.len == 0) return;
+        const g = entries[0].group orelse return;
+        if (!g.hasDeferredSsmRollback()) return;
+        const row = entries[0].group_row;
+        for (entries, g.layers) |*e, m| {
+            inline for (.{ "conv_state", "ssm_state", "aux_state" }) |field| {
+                const src = @field(m, field);
+                if (src.ctx != null) {
+                    const view = if (comptime std.mem.eql(u8, field, "ssm_state"))
+                        try committedRow(s, src, m.spec_state_seq, row, g.pending_rollback[row], g.verify_len)
+                    else
+                        try rowView(s, src, row, -1);
+                    const dst = &@field(e, field);
+                    if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
+                    dst.* = view;
+                }
+            }
+        }
+        try ssmGroupDropMember(g, entries);
+        ssmDetachFromGroup(entries);
+    }
+
+    fn rowView(s: mlx.mlx_stream, src: mlx.mlx_array, row: usize, seq_idx: i32) !mlx.mlx_array {
         const shape = mlx.getShape(src);
         const row_axis: usize = if (seq_idx >= 0) 1 else 0;
         if (shape.len <= row_axis or shape.len > 8) return error.SsmRollbackShapeInvalid;
@@ -161,15 +198,16 @@ pub const VerifyRollback = struct {
         start[row_axis] = @intCast(row);
         stop[row_axis] = @intCast(row + 1);
         var view = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(view);
+        errdefer _ = mlx.mlx_array_free(view);
         try mlx.check(mlx.mlx_slice(&view, src, &start, @intCast(shape.len), &stop, @intCast(shape.len), &strides, @intCast(shape.len), s));
         if (seq_idx >= 0) {
             var view4 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(view4);
+            errdefer _ = mlx.mlx_array_free(view4);
             try mlx.check(mlx.mlx_reshape(&view4, view, &[_]c_int{ 1, shape[2], shape[3], shape[4] }, 4, s));
-            return try materializedOwnedCopy(s, view4);
+            _ = mlx.mlx_array_free(view);
+            return view4;
         }
-        return try materializedOwnedCopy(s, view);
+        return view;
     }
 
     pub fn restore(self: *@This()) void {
@@ -1137,4 +1175,96 @@ test "offset rollback preserves dense affine growth and cold initialization" {
         try verifyRollbackKvCase(config, 8, true);
         try verifyRollbackKvCase(config, 0, false);
     }
+}
+
+test "wide MTP retirement selects the committed state on CPU" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const seq = mlx.mlx_array_new_data(&[_]f32{ 10, 11, 20, 21 }, &.{ 2, 2, 1, 1, 1 }, 5, .float32);
+    defer _ = mlx.mlx_array_free(seq);
+    const final = mlx.mlx_array_new_data(&[_]f32{ 30, 31 }, &.{ 2, 1, 1, 1 }, 4, .float32);
+    defer _ = mlx.mlx_array_free(final);
+    for ([_]i32{ -1, 0, 1, 2 }, [_]f32{ 31, 11, 21, 31 }) |accepted, expected| {
+        const a = try VerifyRollback.committedRow(s, final, seq, 1, accepted, 3);
+        defer _ = mlx.mlx_array_free(a);
+        try mlx.check(mlx.mlx_array_eval(a));
+        try testing.expectEqual(expected, mlx.mlx_array_data_float32(a).?[0]);
+    }
+}
+
+test "wide MTP retirement preserves the survivor's deferred rollback on CPU" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const seq = mlx.mlx_array_new_data(&[_]f32{ 10, 11, 20, 21 }, &.{ 2, 2, 1, 1, 1 }, 5, .float32);
+    defer _ = mlx.mlx_array_free(seq);
+    const final = mlx.mlx_array_new_data(&[_]f32{ 30, 31 }, &.{ 2, 1, 1, 1 }, 4, .float32);
+    defer _ = mlx.mlx_array_free(final);
+    const indices = mlx.mlx_array_new_data(&[_]i32{ 0, 1 }, &.{2}, 1, .int32);
+    defer _ = mlx.mlx_array_free(indices);
+    var layers = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = final, .spec_state_seq = seq, .initialized = true }};
+    var entries = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .group_row = 1 }};
+    defer if (entries[0].ssm_state.ctx != null) {
+        _ = mlx.mlx_array_free(entries[0].ssm_state);
+    };
+    var keys = [_]usize{ 1, @intFromPtr(&entries) };
+    var gens = [_]u64{ 1, 2 };
+    var members = [_][]SSMCacheEntry{ &.{}, &entries };
+    var group = @import("../ssm/group.zig").PersistentSsmGroup{
+        .live = true,
+        .n = 2,
+        .n_live = 2,
+        .layers = &layers,
+        .keys = &keys,
+        .gens = &gens,
+        .member_entries = &members,
+        .verify_phase = .deferred_ssm,
+        .verify_len = 3,
+        .deferred_rollback_idx = indices,
+    };
+    group.pending_rollback[0] = 0;
+    group.pending_rollback[1] = 1;
+    entries[0].group = &group;
+    try VerifyRollback.detachFinisher(s, &entries);
+    try testing.expect(group.hasDeferredSsmRollback());
+    try testing.expectEqual(@as(usize, 1), group.n_live);
+    try testing.expectEqual(@as(i32, 0), group.pending_rollback[0]);
+    try testing.expect(entries[0].group == null);
+    try mlx.check(mlx.mlx_array_eval(entries[0].ssm_state));
+    try testing.expectEqual(@as(f32, 21), mlx.mlx_array_data_float32(entries[0].ssm_state).?[0]);
+}
+
+test "wide MTP retirement takes the last live row before freeing the group on CPU" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const alloc = testing.allocator;
+    var entries = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .group_row = 1 }};
+    defer if (entries[0].ssm_state.ctx != null) {
+        _ = mlx.mlx_array_free(entries[0].ssm_state);
+    };
+    const group_mod = @import("../ssm/group.zig");
+    var group = group_mod.PersistentSsmGroup{
+        .allocator = alloc,
+        .live = true,
+        .n = 2,
+        .n_live = 1,
+        .layers = try alloc.dupe(SSMCacheEntry, &.{.{
+            .conv_state = .{ .ctx = null },
+            .ssm_state = mlx.mlx_array_new_data(&[_]f32{ 30, 31 }, &.{ 2, 1, 1, 1 }, 4, .float32),
+            .spec_state_seq = mlx.mlx_array_new_data(&[_]f32{ 10, 11, 20, 21 }, &.{ 2, 2, 1, 1, 1 }, 5, .float32),
+            .initialized = true,
+        }}),
+        .keys = try alloc.dupe(usize, &.{ 0, @intFromPtr(&entries) }),
+        .gens = try alloc.dupe(u64, &.{ 0, 2 }),
+        .member_entries = try alloc.dupe([]SSMCacheEntry, &.{ &.{}, &entries }),
+        .verify_phase = .deferred_ssm,
+        .verify_len = 3,
+        .deferred_rollback_idx = mlx.mlx_array_new_data(&[_]i32{ -1, 0 }, &.{2}, 1, .int32),
+    };
+    defer group.deinit();
+    group.pending_rollback[1] = 0;
+    entries[0].group = &group;
+    try VerifyRollback.detachFinisher(s, &entries);
+    try testing.expect(!group.live and entries[0].group == null);
+    try mlx.check(mlx.mlx_array_eval(entries[0].ssm_state));
+    try testing.expectEqual(@as(f32, 11), mlx.mlx_array_data_float32(entries[0].ssm_state).?[0]);
 }

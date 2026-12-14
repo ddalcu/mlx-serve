@@ -683,6 +683,34 @@ METAL_FUNC bool tile_of(
   return true;
 }
 
+template <typename T, typename Q, bool PAIR>
+METAL_FUNC void load_b_direct_u8_g64(
+    thread NAXTile<T, 2, 4>& B,
+    const device uint8_t* w0,
+    const device uint8_t* w1,
+    const int K,
+    const thread Q& q0,
+    const thread Q& q1,
+    const int col,
+    const int k,
+    const short2 sc) {
+  STEEL_PRAGMA_UNROLL
+  for (short j = 0; j < 2; ++j) {
+    STEEL_PRAGMA_UNROLL
+    for (short h = 0; h < 2; ++h) {
+      const uint row = col + j * 16 + h * 8 + sc.y;
+      TileLoader<Q, Geo<32, 64>, PAIR> loader(w0, w1, K, q0, q1, row);
+      const auto p = loader.q.params(k / 64);
+      STEEL_PRAGMA_UNROLL
+      for (short t = 0; t < 4; ++t) {
+        const uchar4 v = as_type<uchar4>(loader.src[(k + sc.x) / 4 + t * 4]);
+        STEEL_PRAGMA_UNROLL
+        for (short c = 0; c < 4; ++c) B.frag_at(j, t)[h * 4 + c] = Q::dq(p, v[c]);
+      }
+    }
+  }
+}
+
 } // namespace omlx_gqmm
 
 using namespace metal;

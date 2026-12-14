@@ -328,7 +328,7 @@ const CH = 2 * NK * DK + NV * DV;
 const VD = NV * DV;
 const PLANE = NV * DV * DK;
 
-const Kind = enum { prework, normgate, k1, k1_fold, k2, k1s, fold, k1p, k1tr, k1r };
+const Kind = enum { prework, normgate, k1, k1_fold, k2, k1s, fold, k1p, k1tr, k1r, replay };
 /// Which outputs a registration reads: those in the activation dtype, the wider ones (state, an f32 gate), or all.
 const Reads = enum { act, wide, all };
 
@@ -359,6 +359,7 @@ const Cfg = struct {
             .fold => &.{ d, d, c.st, c.st, d },
             .k1p => &.{ .float32, .float32, .float32, .float32, d },
             .k1r => &.{ c.st, d },
+            .replay => &.{c.st},
         };
         @memcpy(buf[0..list.len], list);
         return buf[0..list.len];
@@ -485,6 +486,16 @@ fn decLaunch(comptime c: Cfg) metal.Launch {
             .m1 = 1024,
             .m2 = 1024,
         },
+        .replay => .{
+            .name = "msv_gdn_replay",
+            .inputs = &.{ "state_in", "tape", "rows" },
+            .outputs = &.{"state_seq"},
+            .source = dec.K1S_REPLAY_SOURCE,
+            .header = dec.HEADER,
+            .tg_bytes = dec.FOLD_MAX_SEQ * ((DK + DK + DV) * 4 + 8),
+            .m1 = 1024,
+            .m2 = 1024,
+        },
     };
 }
 
@@ -566,6 +577,7 @@ const Dec = struct {
         return switch (self.cfg.kind) {
             .k1, .k1_fold, .k2 => s >= 1,
             .k1s, .k1p, .k1tr, .k1r => s >= 1 and s <= dec.MAX_SEQ,
+            .replay => s >= 1 and s <= dec.FOLD_MAX_SEQ,
             .fold => s >= 1 and s <= dec.FOLD_MAX_SEQ,
             .prework, .normgate => s >= 1 and s <= 64,
         };
@@ -693,6 +705,12 @@ const Dec = struct {
                 g.out(&.{ 1, 3, CH }, d);
                 g.dtype("StT", c.st);
                 inline for (.{ .{ "HK", NK }, .{ "HV", NV }, .{ "DK", DK }, .{ "DV", DV }, .{ "C", CH } }) |kv| g.int(kv[0], kv[1]);
+            },
+            .replay => {
+                g = .{ .grid = .{ NV * 4 * 256, @intCast(S), 1 }, .tg = .{ 256, 1, 1 } };
+                g.out(&.{ S, NV, DV, DK }, c.st);
+                g.dtype("StT", c.st);
+                inline for (.{ .{ "HK", NV }, .{ "HV", NV }, .{ "DK", DK }, .{ "DV", DV }, .{ "NT", 256 }, .{ "SPLIT", 4 }, .{ "TL", S } }) |kv| g.int(kv[0], kv[1]);
             },
         }
         var buf: [metal.max_buffers]mlx.mlx_dtype = undefined;
@@ -853,6 +871,29 @@ const Dec = struct {
                 args[0..8].* = .{ try rig.input(c.st, &.{ 1, NV, DV, DK }, self.s0), try rig.input(.float32, &.{ Si, NK, DK }, self.pk), try rig.input(.float32, &.{ Si, NV, DV }, self.pv), try rig.input(.float32, &.{ Si, NV, 2 }, self.pg), try rig.input(.int32, &.{@intCast(self.path.len)}, self.path), try rig.input(.int32, &.{1}, &.{@floatFromInt(self.path.len)}), try rig.input(dt, &.{ 1, 3 + Si, CH }, self.conv_in), try rig.input(.int32, &.{3}, &self.rows3) };
                 n = 8;
             },
+            .replay => {
+                const stride = DK + DV + 2;
+                const tape = try a.alloc(f64, S * NV * stride);
+                for (0..S) |t| for (0..NV) |hv| {
+                    const hk = hv / (NV / NK);
+                    const dst = tape[(t * NV + hv) * stride ..][0..stride];
+                    @memcpy(dst[0..DK], self.pk[(t * NK + hk) * DK ..][0..DK]);
+                    @memcpy(dst[DK .. DK + DV], self.pv[(t * NV + hv) * DV ..][0..DV]);
+                    dst[DK + DV] = self.pg[(t * NV + hv) * 2];
+                    dst[DK + DV + 1] = self.pg[(t * NV + hv) * 2 + 1];
+                };
+                const row_vals = try a.alloc(f64, 2 * S);
+                for (0..S) |t| {
+                    row_vals[2 * t] = 0;
+                    row_vals[2 * t + 1] = @floatFromInt(t);
+                }
+                args[0..3].* = .{
+                    try rig.input(c.st, &.{ 1, NV, DV, DK }, self.s0),
+                    try rig.input(.float32, &.{ Si, 1, NV, stride }, tape),
+                    try rig.input(.int32, &.{ Si, 2 }, row_vals),
+                };
+                n = 3;
+            },
         }
         self.n_args = n;
         return true;
@@ -887,6 +928,7 @@ const Dec = struct {
             .fold => &.{ B * S * VD, B * 3 * CH, B * PLANE, seq_cap * B * PLANE, B * (3 + S) * CH },
             .k1p => &.{ S * NK * DK, S * NK * DK, S * VD, S * NV * 2, (3 + S) * CH },
             .k1r => &.{ PLANE, 3 * CH },
+            .replay => &.{S * PLANE},
         };
         @memcpy(lens[0..l.len], l);
     }
@@ -1097,7 +1139,7 @@ const Dec = struct {
                 }
                 o[0..5].* = .{ pw.q, pw.k, pw.v, gb, try self.copyRows(a, 0, all) };
             },
-            .k1tr, .k1r => {
+            .k1tr, .k1r, .replay => {
                 const pw = Pw{ .q = try exactRows(a, self.pq), .k = try exactRows(a, self.pk), .v = try exactRows(a, self.pv), .g = try a.alloc(Val, S * NV), .beta = try a.alloc(Val, S * NV) };
                 for (0..S * NV) |i| {
                     pw.g[i] = .exact(self.pg[2 * i]);
@@ -1107,6 +1149,10 @@ const Dec = struct {
                 if (c.kind == .k1tr) {
                     o[0] = try a.alloc(Val, S * VD);
                     try self.recur(a, 0, pw, acc, order, o[0], null, final);
+                } else if (c.kind == .replay) {
+                    o[0] = try a.alloc(Val, S * PLANE);
+                    try self.recur(a, 0, pw, acc, order, null, if (S > 1) o[0][0 .. (S - 1) * PLANE] else null, final);
+                    @memcpy(o[0][(S - 1) * PLANE ..][0..PLANE], final);
                 } else {
                     try self.recur(a, 0, pw, acc, order, null, null, final);
                     o[0] = final;
@@ -1262,6 +1308,7 @@ fn registerDecode(set: *kc.Set) !void {
     try addDec(set, "gdn_decode_replay bf16 state", .{ .kind = .k1r }, &.{ 2, 8, 16 });
     try addDec(set, "gdn_decode_replay f32 state (conv)", .{ .kind = .k1r, .st = f32s, .reads = .act }, &.{ 2, 8 });
     try addDec(set, "gdn_decode_replay f32 state (state)", .{ .kind = .k1r, .st = f32s, .reads = .wide }, &.{ 2, 8 });
+    try addDec(set, "gdn_sparse_replay f32 state", .{ .kind = .replay, .st = f32s, .reads = .wide }, &.{ 1, 2 });
 }
 
 pub fn register(set: *kc.Set) !void {
@@ -1329,6 +1376,46 @@ fn runAll(t: *Dec, shape: Shape) !void {
     var g = t.geometry(shape).?;
     g.unread = 0;
     try t.rig.launch(t.launch, g, t.args[0..t.n_args]);
+}
+
+fn checkFoldReplay(t: *Dec, width: c_int) !void {
+    const s = t.rig.stream();
+    var in = decInputs(t, .{ .ctx = null });
+    const parts = [_]mlx.mlx_array{ in.qkv, in.z, in.a, in.b };
+    const vec = mlx.mlx_vector_array_new_data(&parts, parts.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(all);
+    try mlx.check(mlx.mlx_concatenate_axis(&all, vec, 2, s));
+    const joined = dec.JoinedDecode{ .all = all, .z_off = CH, .a_off = CH + VD, .b_off = CH + VD + NV };
+    const idx = mlx.mlx_array_new_data(&[_]i32{ width - 2, -1 }, &.{2}, 1, .int32);
+    defer _ = mlx.mlx_array_free(idx);
+    const rows = mlx.mlx_array_new_data(&[_]i32{ 0, width - 2 }, &.{ 1, 2 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(rows);
+    var prior = mlx.mlx_array{ .ctx = null };
+    defer if (prior.ctx != null) {
+        _ = mlx.mlx_array_free(prior);
+    };
+    for (0..2) |round| {
+        const ref = (try dec.recurSeqFold(geo_dec, width, in, false, s)) orelse return error.WrapperDeclined;
+        defer freeAll(&.{ ref.gated, ref.conv_state, ref.ssm_state, ref.state_seq, ref.conv_input });
+        const f = (try dec.foldJoined(geo_dec, width, in, joined, false, true, s)) orelse return error.WrapperDeclined;
+        defer freeAll(&.{ f.gated, f.conv_state, f.ssm_state, f.state_seq, f.conv_input });
+        try expectSame("gdn tape", 0, ref.gated, f.gated, 0, s);
+        try expectSame("gdn tape", 2, ref.ssm_state, f.ssm_state, 0, s);
+        const capture = dec.FoldReplay{ .base = in.ssm_state, .tape = f.state_seq, .previous = in.rollback };
+        const seq = try capture.select(rows, s);
+        errdefer _ = mlx.mlx_array_free(seq);
+        const axisView = @import("../../../mlx/array.zig").axisView;
+        const want = try axisView(s, ref.state_seq, 0, @intCast(width - 2));
+        defer _ = mlx.mlx_array_free(want);
+        const got = try axisView(s, seq, 0, @intCast(width - 2));
+        defer _ = mlx.mlx_array_free(got);
+        try expectSame("gdn sparse replay", round, want, got, PLANE * @sizeOf(f32), s);
+        if (prior.ctx != null) _ = mlx.mlx_array_free(prior);
+        prior = seq;
+        in.rollback = .{ .prev_state_seq = prior, .idx = idx };
+    }
 }
 
 fn decDrift(t: *Dec, name: []const u8, shape: Shape) !void {
@@ -1436,6 +1523,13 @@ fn decDrift(t: *Dec, name: []const u8, shape: Shape) !void {
             defer freeAll(&theirs);
             for (theirs, 0..) |x, i| try expectSame(name, i, t.rig.output(i), x, 0, s);
         },
+        .replay => {
+            try runAll(t, shape);
+            const capture = dec.FoldReplay{ .base = t.args[0], .tape = t.args[1], .previous = null };
+            const got = try capture.select(t.args[2], s);
+            defer _ = mlx.mlx_array_free(got);
+            try expectSame(name, 0, t.rig.output(0), got, 0, s);
+        },
     }
 }
 
@@ -1502,7 +1596,18 @@ test "kernel contract gdn: each declared launch is the shipped wrapper's, byte f
         const shape = k.spec.served[k.spec.served.len - 1];
         if (std.mem.startsWith(u8, k.spec.name, "gated_delta")) {
             try recurDrift(@ptrCast(@alignCast(k.ctx)), k.spec.name, shape);
-        } else try decDrift(@ptrCast(@alignCast(k.ctx)), k.spec.name, shape);
+        } else {
+            const fixture: *Dec = @ptrCast(@alignCast(k.ctx));
+            try decDrift(fixture, k.spec.name, shape);
+            if (fixture.cfg.kind == .fold and fixture.cfg.batch == 2 and fixture.cfg.reads == .wide) {
+                for ([_]c_int{ 2, 3 }) |width| {
+                    var test_shape = shape;
+                    test_shape.rows = @intCast(width);
+                    try std.testing.expect(try fixture.prepare(test_shape, .random, 7));
+                    checkFoldReplay(fixture, width) catch |e| if (e == error.WrapperDeclined) continue else return e;
+                }
+            }
+        }
     }
 }
 

@@ -165,6 +165,7 @@ var verify_route_pack_configs = QsaCfgCache(c_int, 1){};
 const Tiles = @import("gather_qmm_nax.zig").Tiles;
 const VerifyRoutePack = struct {
     tiles: ?Tiles = null,
+    tile_bm: c_int = 32,
     inverse: mlx.mlx_array = .{},
     sorted: mlx.mlx_array = .{},
     lhs: mlx.mlx_array = .{},
@@ -223,9 +224,10 @@ pub fn verifyRoutePack(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int) !?Ve
 const PREFILL_ROUTE_BLOCK: c_int = 256;
 pub const PREFILL_ROUTE_HIST_SOURCE = kernelSource("kernels/moe/prefill_route_hist.metal");
 pub const PREFILL_ROUTE_SCAN_SOURCE = kernelSource("kernels/moe/prefill_route_scan.metal");
+pub const PREFILL_ROUTE_TILES_SOURCE = "\n#define ROUTE_TILES 1\n" ++ PREFILL_ROUTE_SCAN_SOURCE;
 pub const PREFILL_ROUTE_SCATTER_SOURCE = kernelSource("kernels/moe/prefill_route_scatter.metal");
-var prefill_route_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
-var prefill_route_configs = QsaCfgCache([3]c_int, 3){};
+var prefill_route_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
+var prefill_route_configs = QsaCfgCache([4]c_int, 3){};
 
 fn prefillRouteKernel(slot: usize, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (prefill_route_kernels[slot]) |kernel| return kernel;
@@ -251,7 +253,7 @@ fn prefillRouteApply(s: mlx.mlx_stream, kernel: mlx.mlx_fast_metal_kernel, input
 /// `verifyRoutePack`'s outputs at prefill widths, where its all-pairs rank is
 /// quadratic. Ties keep input order, which is what MLX's argsort does.
 pub fn moePrefillRoutePack(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, experts: c_int) !?VerifyRoutePack {
-    return routePackCounting(s, ids, top_k, experts, 33);
+    return routePackCounting(s, ids, top_k, experts, false);
 }
 
 pub const DECODE_ROUTE_SOURCE = kernelSource("kernels/moe/decode_route.metal");
@@ -287,10 +289,11 @@ pub fn moeBatchedRoutePack(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, 
         const sh = mlx.getShape(ids);
         if (sh.len == 1 and sh[0] >= 128 and sh[0] <= 512 and @rem(sh[0], 8) == 0) return try decodeRoute(s, ids, sh[0]);
     }
-    return routePackCounting(s, ids, top_k, experts, 9);
+    return routePackCounting(s, ids, top_k, experts, true);
 }
 
-fn routePackCounting(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, experts: c_int, min_tokens: c_int) !?VerifyRoutePack {
+fn routePackCounting(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, experts: c_int, batched: bool) !?VerifyRoutePack {
+    const min_tokens: c_int = if (batched) 9 else 33;
     if (!mlx.streamIsGpu(s) or ids.ctx == null or mlx.mlx_array_dtype(ids) != .uint32) return null;
     if (top_k < 1 or experts < 1 or experts > 1024) return null;
     const shape = mlx.getShape(ids);
@@ -298,10 +301,18 @@ fn routePackCounting(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, expert
     const n = shape[0];
     const blocks = @divTrunc(n + PREFILL_ROUTE_BLOCK - 1, PREFILL_ROUTE_BLOCK);
     const hist = try prefillRouteKernel(0, "prefill_route_hist", &.{"ids"}, &.{"counts"}, PREFILL_ROUTE_HIST_SOURCE);
-    const scan = try prefillRouteKernel(1, "prefill_route_scan", &.{"counts"}, &.{"offsets"}, PREFILL_ROUTE_SCAN_SOURCE);
+    // Batched top-8 routes already have the expert histogram. Emit the descriptors
+    // before scatter so neither projection has to rediscover runs in sorted ids.
+    const fused = batched and experts == 256 and top_k == 8 and n > 512 and n <= 2048;
+    const bm: c_int = if (n < 1024) 32 else 64;
+    const cap = @divTrunc(n + bm - 1, bm) + experts;
+    const scan = if (fused)
+        try prefillRouteKernel(4, "prefill_route_tiles", &.{"counts"}, &.{ "offsets", "tiles", "tile_count" }, PREFILL_ROUTE_TILES_SOURCE)
+    else
+        try prefillRouteKernel(1, "prefill_route_scan", &.{"counts"}, &.{"offsets"}, PREFILL_ROUTE_SCAN_SOURCE);
     const scatter = try prefillRouteKernel(2, "prefill_route_scatter", &.{ "ids", "offsets" }, &.{ "inverse", "sorted", "lhs" }, PREFILL_ROUTE_SCATTER_SOURCE);
     const cfgs = blk: {
-        const key = [3]c_int{ n, top_k, experts };
+        const key = [4]c_int{ n, top_k, experts, @intFromBool(fused) };
         if (prefill_route_configs.get(key)) |hit| break :blk hit;
         var made: [3]mlx.mlx_fast_metal_kernel_config = undefined;
         var built: usize = 0;
@@ -315,6 +326,11 @@ fn routePackCounting(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, expert
             if (i < 2) {
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg.*, &table, 1, .uint32));
             } else for (0..3) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg.*, shape.ptr, 1, .uint32));
+            if (i == 1 and fused) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg.*, &.{4 * cap}, 1, .uint32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg.*, &.{1}, 1, .uint32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg.*, "BM", bm));
+            }
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg.*, if (i == 1) 256 else blocks * PREFILL_ROUTE_BLOCK, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg.*, 256, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg.*, "E", experts));
@@ -328,9 +344,13 @@ fn routePackCounting(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, expert
     try prefillRouteApply(s, hist, &.{ids}, cfgs[0], &.{&counts});
     var offsets = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(offsets);
-    try prefillRouteApply(s, scan, &.{counts}, cfgs[1], &.{&offsets});
     var result: VerifyRoutePack = .{ .inverse = mlx.mlx_array_new(), .sorted = mlx.mlx_array_new(), .lhs = mlx.mlx_array_new() };
     errdefer result.deinit();
+    if (fused) {
+        result.tile_bm = bm;
+        result.tiles = .{ .tiles = mlx.mlx_array_new(), .count = mlx.mlx_array_new(), .max_tiles = cap };
+        try prefillRouteApply(s, scan, &.{counts}, cfgs[1], &.{ &offsets, &result.tiles.?.tiles, &result.tiles.?.count });
+    } else try prefillRouteApply(s, scan, &.{counts}, cfgs[1], &.{&offsets});
     try prefillRouteApply(s, scatter, &.{ ids, offsets }, cfgs[2], &.{ &result.inverse, &result.sorted, &result.lhs });
     return result;
 }

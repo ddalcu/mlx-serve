@@ -112,6 +112,11 @@ fn mapKernel(paired: bool) !mlx.mlx_fast_metal_kernel {
     return value;
 }
 
+fn scanThreads(rows: c_int, experts: c_int) c_int {
+    // Four rows per thread per pass. Keep the SIMD totals loop short for small batches.
+    return if (experts <= 256 and rows <= 2048) 256 else 1024;
+}
+
 pub const Tiles = struct {
     tiles: mlx.mlx_array,
     count: mlx.mlx_array,
@@ -133,10 +138,11 @@ pub fn scanTiles(idx: mlx.mlx_array, m: c_int, e: c_int, bm: c_int, s: mlx.mlx_s
     const one = [_]c_int{1};
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &tile_shape, 1, .uint32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &one, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 1024, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 1024, 1, 1));
+    const threads = scanThreads(m, e);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, threads, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", bm));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MAXE", 2048));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MAXE", if (e <= 256) 256 else 2048));
     const params = mlx.mlx_array_new_data(&[_]c_int{ m, e, max_tiles }, &[_]c_int{3}, 1, .int32);
     defer _ = mlx.mlx_array_free(params);
     const inputs = [_]mlx.mlx_array{ idx, params };
@@ -1667,4 +1673,11 @@ test "sortedGateUpPromptWithTiles and sortedGatherPromptWithTiles match separate
     defer _ = mlx.mlx_array_free(got_down);
     try expectBitEqual(got_down, ref_down, s);
     try std.testing.expectEqual(before_down, mm_configs.builds);
+}
+
+test "tile scan geometry covers batched routes in one expert pass" {
+    const threads = scanThreads(1536, 256);
+    try std.testing.expectEqual(@as(c_int, 256), threads);
+    try std.testing.expectEqual(@as(c_int, 1024), scanThreads(32768, 2048));
+    try std.testing.expectEqual(plan(1536, 256, 2048, 512, true).bm, plan(1536, 256, 512, 2048, false).bm);
 }

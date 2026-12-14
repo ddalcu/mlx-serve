@@ -154,6 +154,17 @@ pub fn fillGroupPadWasteKvLens(
     seq_len: c_int,
     out: []u32,
 ) void {
+    // Qwen4 NAX reads each unmasked slot independently. S=2 also stands for
+    // ragged verify, so reserve the widest possible append before ruling out a mask.
+    if (cfg) |c| {
+        const append: u32 = if (seq_len == 1) 1 else 1 + @import("../spec/mtp_group_planner.zig").MAX_DEPTH;
+        if (c.longCtxGated() and c.head_dim == 256 and device.naxAvailable() and
+            @as(u64, groupCtxMax(caches)) + append <= c.indexer_budget)
+        {
+            @memset(out[0..caches.len], 0);
+            return;
+        }
+    }
     for (caches, 0..) |c, i| out[i] = batchKvLenOfWith(c, cfg, seq_len);
 }
 
@@ -844,4 +855,34 @@ test "NAX dense qwen4 S=1 bills sparse budget across the 8K boundary without pad
     // Quantized KV still follows the non-dense floor even on NAX.
     c_below.config = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
     try testing.expectEqual(@as(u32, 8192), batchKvLenOfWith(&c_below, &q4, 1));
+}
+
+test "mtp_group short Qwen4 rows pay no padding until verify can reach a QSA mask" {
+    var cfg = model_mod.ModelConfig{
+        .model_type = "qwen4_exp",
+        .legacy = .{ .caps = .{ .long_ctx = true } },
+        .head_dim = 256,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+    };
+    var a = try KVCache.init(testing.allocator, 2);
+    defer a.deinit();
+    var b = try KVCache.init(testing.allocator, 2);
+    defer b.deinit();
+    a.entries[1].initialized = true;
+    a.entries[1].offset = 48;
+    b.entries[1].initialized = true;
+    b.entries[1].offset = 164;
+    var billed: [2]u32 = undefined;
+    for ([_]c_int{ 1, 2 }) |seq| {
+        fillGroupPadWasteKvLens(&.{ &a, &b }, &cfg, seq, &billed);
+        try testing.expectEqual(@as(usize, if (device.naxAvailable()) 2 else 0), groupKeepCount(&billed, false, 164));
+    }
+    b.entries[1].offset = 2047;
+    fillGroupPadWasteKvLens(&.{ &a, &b }, &cfg, 2, &billed);
+    try testing.expectEqual(@as(usize, 0), groupKeepCount(&billed, false, 2047));
+    b.entries[1].offset = 164;
+    cfg.head_dim = 128;
+    fillGroupPadWasteKvLens(&.{ &a, &b }, &cfg, 2, &billed);
+    try testing.expectEqual(@as(usize, 0), groupKeepCount(&billed, false, 164));
 }

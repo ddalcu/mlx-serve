@@ -391,17 +391,38 @@ pub fn gatedDeltaNetProjected(
         // A chain in one dispatch: recurrence, norm-gate and the rollback conv input.
         if (gdnVerifyFoldEnabled()) fold: {
             const compiles_before = gdn_decode.kernel_compiles;
-            const rf = try gdn_decode.recurSeqFoldJoined(geo, seq_len, ins, joined_v, false, self.s);
+            const group = &self.ssm_group;
+            const tape = joined_v != null and sparse_rm == null and seq_len >= 2 and seq_len <= 3 and
+                batch > 1 and group.live and layer_idx < group.layers.len and ssm == &group.layers[layer_idx] and
+                mlx.mlx_array_dtype(ssm.ssm_state) == .float32;
+            const rf = try gdn_decode.foldJoined(geo, seq_len, ins, joined_v, false, tape, self.s);
             if (self.cost_trace_active and gdn_decode.kernel_compiles != compiles_before) self.cost_kernel_compiled = true;
             const f = rf orelse break :fold;
             defer _ = mlx.mlx_array_free(f.gated);
+            var previous = deferred_rb;
+            if (tape and previous != null) {
+                errdefer inline for (.{ f.state_seq, f.conv_input, f.conv_state, f.ssm_state }) |a| {
+                    _ = mlx.mlx_array_free(a);
+                };
+                previous.?.idx = try standinRef(previous.?.idx);
+            }
             if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
             ssm.spec_conv_input = f.conv_input;
-            if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
-            ssm.spec_state_seq = f.state_seq;
+            if (ssm.fold_replay) |prev_replay| {
+                prev_replay.deinit();
+                ssm.fold_replay = null;
+            }
+            if (tape) {
+                if (previous == null and ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
+                ssm.fold_replay = .{ .base = ssm.ssm_state, .tape = f.state_seq, .previous = previous };
+                ssm.spec_state_seq = .{ .ctx = null };
+            } else {
+                if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
+                ssm.spec_state_seq = f.state_seq;
+            }
             _ = mlx.mlx_array_free(ssm.conv_state);
             ssm.conv_state = f.conv_state;
-            _ = mlx.mlx_array_free(ssm.ssm_state);
+            if (!tape) _ = mlx.mlx_array_free(ssm.ssm_state);
             ssm.ssm_state = f.ssm_state;
             if (!decode_fused.gdn_verify_fold_engaged) {
                 decode_fused.gdn_verify_fold_engaged = true;

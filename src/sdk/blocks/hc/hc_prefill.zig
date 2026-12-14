@@ -150,10 +150,13 @@ pub fn mix(s: mlx.mlx_stream, up: mlx.mlx_array, normalized: mlx.mlx_array, batc
 
 /// Whether MLX's quantized matmul takes its unsplit NAX tile loop at this shape (MLX splits K for few output tiles,
 /// which sums in another order): only there does `upMix` reproduce its bits.
-pub fn plainQmmNax(rows: c_int, n: c_int) bool {
+pub fn plainQmmNax(rows: c_int, n: c_int, rank: c_int) bool {
     const t64 = @divTrunc(n + 63, 64) * @divTrunc(rows + 63, 64);
     const t32 = @divTrunc(n + 31, 32) * @divTrunc(rows + 31, 32);
-    return rows > 64 and t64 >= 256 and @divTrunc(512, t32) <= 1;
+    // NAX needs two aligned partitions of at least 256 columns. The generic
+    // split-K fallback independently targets 512 groups of 32 x 32.
+    const nax_splits = t64 <= 128 and rank >= 512 and @mod(rank, 128) == 0;
+    return rows > 32 and !nax_splits and t32 > 256;
 }
 
 /// The up projection with `mix` in its epilogue on the tensor units (4 streams, group 64): MLX's qmm_t_nax tile loop
@@ -169,7 +172,7 @@ pub fn upMix(s: mlx.mlx_stream, act: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.ml
     const r = as[as.len - 1];
     const rows = batch * seq;
     if (@mod(hidden, 16) != 0 or @mod(r, 64) != 0 or mlx.mlx_array_size(act) != @as(usize, @intCast(rows * r))) return null;
-    if (!plainQmmNax(rows, 4 * hidden)) return null;
+    if (!plainQmmNax(rows, 4 * hidden, r)) return null;
     if (mlx.mlx_array_dtype(act) != .bfloat16 or mlx.mlx_array_dtype(normalized) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or
         mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16) return null;
     const ws = mlx.getShape(w);
@@ -221,7 +224,7 @@ test "hc prefill up+mix: bit-equal to the quantized up projection then the mix, 
     var prng = std.Random.DefaultPrng.init(0x7e5d);
     const rnd = prng.random();
     // seq, hidden, low rank, bits: Qwen4 (4 x 2048, 256) and Flash Next (4 x 2560, 320) at prefill widths.
-    for ([_][4]c_int{ .{ 65, 2048, 256, 8 }, .{ 300, 2048, 256, 4 }, .{ 2048, 2560, 320, 8 }, .{ 4097, 2048, 256, 6 }, .{ 8703, 2048, 256, 8 } }) |c| {
+    for ([_][4]c_int{ .{ 64, 2048, 256, 8 }, .{ 65, 2048, 256, 8 }, .{ 300, 2048, 256, 4 }, .{ 2048, 2560, 320, 8 }, .{ 4097, 2048, 256, 6 }, .{ 8703, 2048, 256, 8 } }) |c| {
         const seq = c[0];
         const hidden = c[1];
         const r = c[2];
@@ -253,4 +256,12 @@ test "hc prefill up+mix: bit-equal to the quantized up projection then the mix, 
         try std.testing.expectEqual(@as(f32, 0), try maxDiff(got, want, s));
         try std.testing.expect((try upMix(s, act, q[0], q[1], q[2], normed, bits, 32, 1, seq)) == null);
     }
+}
+
+test "HC upMix accepts a single NAX partition at 64 rows" {
+    try std.testing.expect(plainQmmNax(64, 8192, 256));
+    try std.testing.expect(!plainQmmNax(64, 8192, 512));
+    try std.testing.expect(!plainQmmNax(64, 4096, 320));
+    try std.testing.expect(!plainQmmNax(32, 8192, 256));
+    try std.testing.expect(plainQmmNax(192, 8192, 512));
 }

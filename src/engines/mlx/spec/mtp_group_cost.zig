@@ -81,10 +81,41 @@ pub const ShapeCell = struct {
     shape: GroupShape = .{},
     cell: Cell = .{},
     variance: f32 = 0,
+    startup_ms: [4]f32 = @splat(0),
+    startup_n: u8 = 0,
     // A restored estimate starts conservatively as one observation.
     mean_weight_sq: f32 = 1,
     emitted: [MAX_GROUP_ROWS]u32 = @splat(0),
     gap_ms: [MAX_GROUP_ROWS]f32 = @splat(0),
+
+    // A new speculative shape may compile on an early round. Keep the probe count,
+    // but estimate timing confidence from the warm rounds after a twofold drop.
+    fn filterStartup(self: *ShapeCell, ms: f32) void {
+        if (self.startup_n >= self.startup_ms.len) return;
+        self.startup_ms[self.startup_n] = ms;
+        self.startup_n += 1;
+        const times = self.startup_ms[0..self.startup_n];
+        const min_ms = std.mem.min(f32, times);
+        if (min_ms <= 0) return;
+        const limit = 2 * min_ms;
+        if (ms > limit or std.mem.max(f32, times) <= limit) return;
+
+        var count: f32 = 0;
+        var mean: f32 = 0;
+        var m2: f32 = 0;
+        for (times) |t| {
+            if (t > limit) continue;
+            count += 1;
+            const delta = t - mean;
+            mean += delta / count;
+            m2 += delta * (t - mean);
+        }
+        // One fast round cannot overturn a series of slow ones.
+        if (count < 2 and times.len > 2) return;
+        self.cell.ms = mean;
+        self.variance = m2 / count;
+        self.mean_weight_sq = 1 / count;
+    }
 };
 
 pub const Table = struct {
@@ -127,6 +158,11 @@ pub const Table = struct {
         const delta = ms - old.ms;
         entry.variance = if (old.n == 0) 0 else (1 - beta) * (entry.variance + beta * delta * delta);
         entry.mean_weight_sq = if (old.n == 0) 1 else (1 - beta) * (1 - beta) * entry.mean_weight_sq + beta * beta;
+        if (old.n > 0 and result == .reseeded) {
+            entry.startup_n = @intCast(entry.startup_ms.len);
+        } else if (key.width() != 0 and entry.startup_n < entry.startup_ms.len and old.n == entry.startup_n) {
+            entry.filterStartup(ms);
+        }
         var order: [MAX_GROUP_ROWS]usize = undefined;
         for (0..input.n) |i| order[i] = i;
         std.sort.insertion(usize, order[0..input.n], input, struct {
@@ -196,6 +232,15 @@ test "mean cost weights track EMA memory and lose confidence after a reseed" {
     var shape = GroupShape{ .n = 1 };
     shape.rows[0] = GroupShape.row(2, 2, 2, 1, 0, 3, 1);
     for (0..3) |_| _ = table.observeShape(shape, 75, &.{3}, &.{75}, .round);
+    // Stale reseed mid-startup must not leave a zero entry in startup_ms.
+    var reseed_table: Table = .{};
+    _ = reseed_table.observeShape(shape, 240, &.{3}, &.{240}, .round);
+    reseed_table.shape_seq += RESEED_GAP + 1;
+    try testing.expectEqual(Verdict.reseeded, reseed_table.observeShape(shape, 56, &.{3}, &.{56}, .round));
+    try testing.expectEqual(Verdict.folded, reseed_table.observeShape(shape, 56, &.{3}, &.{56}, .round));
+    const cell = reseed_table.shapeCell(shape).?;
+    try testing.expect(cell.cell.ms > 50 and cell.cell.ms < 160);
+    try testing.expectEqual(@as(u8, 4), cell.startup_n);
     try testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), table.shapeCell(shape).?.mean_weight_sq, 0.00001);
     for (0..200) |_| _ = table.observeShape(shape, 75, &.{3}, &.{75}, .round);
     const mature = table.shapeCell(shape).?.mean_weight_sq;

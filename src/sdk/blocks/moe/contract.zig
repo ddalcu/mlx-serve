@@ -1957,14 +1957,15 @@ fn stablePack(a: std.mem.Allocator, ids: []const f64, topk: usize) ![3][]u32 {
     return .{ inverse, sorted, lhs };
 }
 
-const RouteKind = enum { pack, hist, scan, scatter, decode };
+const RouteKind = enum { pack, hist, scan, scatter, decode, tiles };
 
-const route_launches = [5]metal.Launch{
+const route_launches = [6]metal.Launch{
     .{ .name = "verify_route_pack", .inputs = &.{"ids"}, .outputs = &.{ "inverse", "sorted", "lhs" }, .source = vk.VERIFY_ROUTE_PACK_SOURCE, .tg_bytes = 320 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "prefill_route_hist", .inputs = &.{"ids"}, .outputs = &.{"counts"}, .source = vk.PREFILL_ROUTE_HIST_SOURCE, .tg_bytes = 1024 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "prefill_route_scan", .inputs = &.{"counts"}, .outputs = &.{"offsets"}, .source = vk.PREFILL_ROUTE_SCAN_SOURCE, .tg_bytes = 1024 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "prefill_route_scatter", .inputs = &.{ "ids", "offsets" }, .outputs = &.{ "inverse", "sorted", "lhs" }, .source = vk.PREFILL_ROUTE_SCATTER_SOURCE, .tg_bytes = 256 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "decode_route", .inputs = &.{"ids"}, .outputs = &.{ "inverse", "sorted", "lhs", "tiles", "tile_count" }, .source = vk.DECODE_ROUTE_SOURCE, .tg_bytes = (17 * 256 + 9) * 4, .m1 = 1024, .m2 = 1024, .min_gen = 17 },
+    .{ .name = "prefill_route_tiles", .inputs = &.{"counts"}, .outputs = &.{ "offsets", "tiles", "tile_count" }, .source = vk.PREFILL_ROUTE_TILES_SOURCE, .tg_bytes = 8 * 4, .m1 = 1024, .m2 = 1024 },
 };
 
 /// The routed-id sorts: verify's all-pairs rank (`verify_route_pack`) and prefill's counting sort in three
@@ -2025,11 +2026,18 @@ const Route = struct {
                 return g;
             },
             .hist, .scatter => g = .{ .grid = .{ @intCast(blocks(shape) * BLOCK), 1, 1 }, .tg = .{ 256, 1, 1 } },
-            .scan => g = .{ .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 } },
+            .scan, .tiles => g = .{ .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 } },
         }
         if (self.kind == .scatter) {
             for (0..3) |_| g.out(&.{ni}, .uint32);
         } else g.out(&.{table}, .uint32);
+        if (self.kind == .tiles) {
+            if (n > 2048 or shape.k != 8) return null;
+            const bm: usize = if (n < 1024) 32 else 64;
+            g.out(&.{@intCast(4 * naxMaxTiles(n, self.ne, bm))}, .uint32);
+            g.out(&.{1}, .uint32);
+            g.int("BM", bm);
+        }
         g.int("E", self.ne);
         g.int("TOPK", shape.k);
         return g;
@@ -2071,7 +2079,7 @@ const Route = struct {
                 self.args[0] = try rig.input(.uint32, &.{ni}, self.ids);
                 self.n_args = 1;
             },
-            .scan => {
+            .scan, .tiles => {
                 const c = try a.alloc(f64, self.counts.len);
                 defer a.free(c);
                 for (c, self.counts) |*o, v| o.* = @floatFromInt(v);
@@ -2109,6 +2117,7 @@ const Route = struct {
     }
 
     pub fn count(self: *const Route) usize {
+        if (self.kind == .tiles) return self.counts.len + 4 * naxMaxTiles(self.ids.len, self.ne, if (self.ids.len < 1024) 32 else 64) + 1;
         if (self.kind == .decode) return 3 * total(self.shape) + 4 * naxMaxTiles(total(self.shape), self.ne, 32) + 1;
         return if (self.kind == .pack or self.kind == .scatter) 3 * total(self.shape) else self.counts.len;
     }
@@ -2137,6 +2146,18 @@ const Route = struct {
             },
             .hist => return a.dupe(u32, self.counts),
             .scan => return self.offsets(),
+            .tiles => {
+                const off = try self.offsets();
+                defer a.free(off);
+                const sorted = try a.dupe(f64, self.ids);
+                defer a.free(sorted);
+                std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
+                const out = try a.alloc(u32, self.count());
+                @memcpy(out[0..off.len], off);
+                const tiles = out[off.len .. out.len - 1];
+                out[out.len - 1] = hostTiles(sorted, self.ne, if (sorted.len < 1024) 32 else 64, tiles.len / 4, tiles);
+                return out;
+            },
         }
     }
 
@@ -2147,6 +2168,7 @@ const Route = struct {
         defer a.free(w);
         const out = self.rig.outputBytes();
         for (w, 0..) |v, i| {
+            if (self.kind == .tiles and i >= self.counts.len + 4 * w[w.len - 1] and i < w.len - 1) continue;
             const got = std.mem.readInt(u32, out[4 * i ..][0..4], .little);
             if (got != v) return std.fmt.bufPrint(&self.msg, "output {d} is {d} where the exact {t} gives {d}", .{ i, got, self.kind, v }) catch &self.msg;
         }
@@ -2194,6 +2216,7 @@ fn registerVerify(set: *kc.Set) !void {
     const argsort = "argsort -> argsort (inverse), take, floor_divide (MLX, stable)";
     try set.add(Route, .init(a, .pack, 512), routeSpec("verify_route_pack (top-10, 2..32 tokens)", &.{ .{ .rows = 2, .n = 1, .k = 10 }, .{ .rows = 8, .n = 1, .k = 10 }, .{ .rows = 32, .n = 1, .k = 10 } }, argsort), null);
     const prefill: []const Shape = &.{ .{ .rows = 33, .n = 1, .k = 8 }, .{ .rows = 1000, .n = 1, .k = 8 } };
+    try set.add(Route, .init(a, .tiles, 256), routeSpec("prefill_route_tiles (256 experts, top-8)", &.{ .{ .rows = 65, .n = 1, .k = 8 }, .{ .rows = 192, .n = 1, .k = 8 }, .{ .rows = 256, .n = 1, .k = 8 } }, null), null);
     try set.add(Route, .init(a, .decode, 256), routeSpec("gather_qmm_nax decode_route (256 experts, top-8, BM32)", &.{ .{ .rows = 16, .n = 1, .k = 8 }, .{ .rows = 33, .n = 1, .k = 8 }, .{ .rows = 64, .n = 1, .k = 8 } }, null), null);
     try set.add(Route, .init(a, .hist, 256), routeSpec("prefill_route_hist (256 experts, top-8)", prefill, null), null);
     try set.add(Route, .init(a, .scan, 256), routeSpec("prefill_route_scan (256 experts, top-8)", prefill, null), null);
@@ -2297,11 +2320,12 @@ const NaxScan = struct {
 
     pub fn geometry(self: *const NaxScan, shape: Shape) ?metal.Geometry {
         if (shape.rows == 0 or self.ne > 2048 or (shape.n != 64 and shape.n != 96 and shape.n != 128)) return null;
-        var g = metal.Geometry{ .grid = .{ 1024, 1, 1 }, .tg = .{ 1024, 1, 1 } };
+        const threads: c_int = if (self.ne <= 256 and shape.rows <= 2048) 256 else 1024;
+        var g = metal.Geometry{ .grid = .{ threads, 1, 1 }, .tg = .{ threads, 1, 1 } };
         g.out(&.{@intCast(4 * self.maxTiles(shape))}, .uint32);
         g.out(&.{1}, .uint32);
         g.int("BM", shape.n);
-        g.int("MAXE", 2048);
+        g.int("MAXE", @as(c_int, if (self.ne <= 256) 256 else 2048));
         return g;
     }
 
@@ -2419,7 +2443,8 @@ const GqmmNax = struct {
         const cols = @divTrunc(width + 63, 64);
         const gx = if (p.gx > 0) p.gx else cols;
         const gy = if (p.gx > 0) @divTrunc(mt + p.gx - 1, p.gx) * cols else mt;
-        var g = metal.Geometry{ .grid = .{ @intCast(gx * 32), @intCast(gy * 2), @intCast(@divTrunc(p.bm, 32)) }, .tg = .{ 32, 2, @intCast(@divTrunc(p.bm, 32)) } };
+        const groups = @divTrunc(p.bm, 32);
+        var g = metal.Geometry{ .grid = .{ @intCast(gx * 32), @intCast(gy * 2), @intCast(groups) }, .tg = .{ 32, 2, @intCast(groups) } };
         g.out(&.{ @intCast(self.routed(shape)), 1, n }, .bfloat16);
         g.dtype("T", .bfloat16);
         g.int("GS", self.banks[0].aff.gs);
@@ -2678,6 +2703,7 @@ fn registerNax(set: *kc.Set) !void {
     const Case = struct { name: []const u8, f: Fmt, bits: u32, gs: usize, served: []const Shape };
     const cases = [_]Case{
         .{ .name = "gather_qmm_nax bf16 (4-bit g64)", .f = .affine, .bits = 4, .gs = 64, .served = plans },
+        .{ .name = "gather_qmm_nax bf16 (8-bit g64)", .f = .affine, .bits = 8, .gs = 64, .served = plans[0..2] },
         .{ .name = "gather_qmm_nax bf16 (8-bit g32)", .f = .affine, .bits = 8, .gs = 32, .served = plans[0..2] },
         .{ .name = "gather_qmm_nax bf16 (3-bit g64)", .f = .affine, .bits = 3, .gs = 64, .served = plans[0..2] },
         .{ .name = "gather_qmm_nax bf16 (2-bit g64)", .f = .affine, .bits = 2, .gs = 64, .served = plans[0..2] },
@@ -2688,9 +2714,11 @@ fn registerNax(set: *kc.Set) !void {
     // Mapped rows are tokens (four routed rows each): the plain plans' first two, then the paired plans: db 64,
     // seg 96 x 128 with 32 groups (K under 1024), seg 128 x 128 with the pad (K 1024).
     try set.add(GqmmNax, .init(a, .mapped, .affine, 4, 64, 32), .{ .name = "gather_qmm_nax mapped bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = "take (the row map) -> " ++ gather, .served = &.{ .{ .rows = 256, .n = 128, .k = 256 }, .{ .rows = 1024, .n = 128, .k = 512 } } }, null);
+    try set.add(GqmmNax, .init(a, .mapped, .affine, 8, 64, 32), .{ .name = "gather_qmm_nax mapped bf16 (8-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = "take (the row map) -> " ++ gather, .served = &.{ .{ .rows = 256, .n = 128, .k = 256 }, .{ .rows = 1024, .n = 128, .k = 512 } } }, null);
     const paired: []const Shape = &.{ .{ .rows = 512, .n = 128, .k = 512 }, .{ .rows = 960, .n = 128, .k = 512 }, .{ .rows = 1024, .n = 128, .k = 1024 } };
     const chain = "take (the row map) -> " ++ gather ++ " for gate and up -> sigmoid -> multiply -> multiply";
     try set.add(GqmmNax, .init(a, .paired, .affine, 4, 64, 32), .{ .name = "gather_qmm_nax paired bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = chain, .served = paired }, null);
+    try set.add(GqmmNax, .init(a, .paired, .affine, 8, 64, 32), .{ .name = "gather_qmm_nax paired bf16 (8-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = chain, .served = paired }, null);
     try set.add(GqmmNax, .init(a, .paired, .mxfp4, 4, 32, 32), .{ .name = "gather_qmm_nax paired bf16 (MXFP4)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = chain, .served = paired[0..1] }, null);
     var lim = GqmmNax.init(a, .paired, .affine, 4, 64, 32);
     lim.limit = 7;
@@ -3165,6 +3193,48 @@ test "kernel contract moe: each verify launch is its wrapper's bytes, the prefil
         };
         try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{ got.inverse, got.sorted, got.lhs }), ours);
     }
+    {
+        // hist -> tiles -> scatter through the declared launches, against moeBatchedRoutePack (513..2048).
+        const shape = Shape{ .rows = 192, .n = 1, .k = 8 };
+        var t = Route.init(a, .hist, 256);
+        defer t.deinit();
+        try std.testing.expect(try t.prepare(shape, .random, 11));
+        try t.run();
+        var counts = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(counts);
+        try mlx.check(mlx.mlx_array_set(&counts, t.rig.output(0)));
+        var scan = Route.init(a, .tiles, 256);
+        defer scan.deinit();
+        try t.rig.launch(&route_launches[@backingInt(RouteKind.tiles)], scan.geometry(shape).?, &.{counts});
+        var offsets = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(offsets);
+        try mlx.check(mlx.mlx_array_set(&offsets, t.rig.output(0)));
+        var tiles_arr = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tiles_arr);
+        try mlx.check(mlx.mlx_array_set(&tiles_arr, t.rig.output(1)));
+        var tile_cnt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tile_cnt);
+        try mlx.check(mlx.mlx_array_set(&tile_cnt, t.rig.output(2)));
+        const scatter = Route.init(a, .scatter, 256);
+        try t.rig.launch(&route_launches[@backingInt(RouteKind.scatter)], scatter.geometry(shape).?, &.{ t.args[0], offsets });
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        var got = (try vk.moeBatchedRoutePack(t.rig.stream(), t.args[0], 8, 256)) orelse return error.Declined;
+        defer got.deinit();
+        const tiles = got.tiles orelse return error.Declined;
+        try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{ got.inverse, got.sorted, got.lhs }), ours);
+        const got_cnt = try a.dupe(u8, try t.rig.bytesOf(&.{tiles.count}));
+        defer a.free(got_cnt);
+        try std.testing.expectEqualSlices(u8, got_cnt, try t.rig.bytesOf(&.{tile_cnt}));
+        var cnt_host = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cnt_host);
+        try mlx.check(mlx.mlx_contiguous(&cnt_host, tile_cnt, false, t.rig.stream()));
+        try mlx.check(mlx.mlx_array_eval(cnt_host));
+        const used_bytes = @as(usize, mlx.mlx_array_data_uint32(cnt_host).?[0]) * 16;
+        const got_tiles = try a.dupe(u8, (try t.rig.bytesOf(&.{tiles.tiles}))[0..used_bytes]);
+        defer a.free(got_tiles);
+        try std.testing.expectEqualSlices(u8, got_tiles, (try t.rig.bytesOf(&.{tiles_arr}))[0..used_bytes]);
+    }
 }
 
 test "kernel contract moe: the NAX scan chained into each NAX gather launch is the wrapper's bytes" {
@@ -3173,10 +3243,13 @@ test "kernel contract moe: the NAX scan chained into each NAX gather launch is t
     const Case = struct { kind: NaxKind, f: Fmt = .affine, bits: u32 = 4, gs: usize = 64, shape: Shape };
     const cases = [_]Case{
         .{ .kind = .mm, .shape = .{ .rows = 1024, .n = 128, .k = 256 } },
+        .{ .kind = .mm, .bits = 8, .shape = .{ .rows = 1024, .n = 128, .k = 256 } },
         .{ .kind = .mm, .shape = .{ .rows = 2048, .n = 96, .k = 256 } },
         .{ .kind = .mm, .f = .nvfp4, .gs = 16, .shape = .{ .rows = 4096, .n = 128, .k = 512 } },
         .{ .kind = .mapped, .shape = .{ .rows = 1024, .n = 128, .k = 512 } },
+        .{ .kind = .mapped, .bits = 8, .shape = .{ .rows = 1024, .n = 128, .k = 512 } },
         .{ .kind = .paired, .shape = .{ .rows = 960, .n = 128, .k = 512 } },
+        .{ .kind = .paired, .bits = 8, .shape = .{ .rows = 512, .n = 128, .k = 512 } },
         .{ .kind = .paired, .f = .mxfp4, .gs = 32, .shape = .{ .rows = 1024, .n = 128, .k = 1024 } },
     };
     for (cases) |c| {

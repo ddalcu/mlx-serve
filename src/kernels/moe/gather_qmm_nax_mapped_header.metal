@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
 namespace omlx_gqmm {
-template <typename T, short R>
+template <typename T, short R, short C>
 METAL_FUNC void load_a_map(
-    thread NAXTile<T, R, kTK>& A,
+    thread NAXTile<T, R, C>& A,
     const device T* xk,
     const thread uint (&a_off)[kTM][2],
     const short i0) {
@@ -13,7 +13,7 @@ METAL_FUNC void load_a_map(
     for (short h = 0; h < 2; h++) {
       const device T* xp = xk + a_off[i0 + r][h];
       STEEL_PRAGMA_UNROLL
-      for (short kk = 0; kk < kTK; kk++) {
+      for (short kk = 0; kk < C; kk++) {
         const vec<T, 4> v = *(const device vec<T, 4>*)(xp + kk * 16);
         STEEL_PRAGMA_UNROLL
         for (short c = 0; c < 4; c++) {

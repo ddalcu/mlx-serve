@@ -537,6 +537,10 @@ pub fn ropeCosSinFromFreqs(self: *Trunk, rope_dims: c_int, inv_freq: mlx.mlx_arr
     var pos = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(pos);
     try mlx.check(mlx.mlx_arange(&pos, base, base + step * @as(f32, @floatFromInt(n)) - step * 0.5, step, .float32, self.s)); // [n]
+    return ropeCosSinAtPositions(self, inv_freq, pos, n, dt);
+}
+
+pub fn ropeCosSinAtPositions(self: *Trunk, inv_freq: mlx.mlx_array, pos: mlx.mlx_array, n: c_int, dt: mlx.mlx_dtype) !MropeCosSin {
     var pos2 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(pos2);
     try mlx.check(mlx.mlx_reshape(&pos2, pos, &[_]c_int{ n, 1 }, 2, self.s));

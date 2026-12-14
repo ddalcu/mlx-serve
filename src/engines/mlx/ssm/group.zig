@@ -574,6 +574,36 @@ pub fn ssmMaterializeDeferredState(s: mlx.mlx_stream, m: *SSMCacheEntry, rollbac
     m.spec_state_seq = .{ .ctx = null };
 }
 
+fn replayRows(buf: *[MAX_BATCH_ROWS][2]i32, pending: []const i32, width: u32) []const [2]i32 {
+    var n: usize = 0;
+    for (pending, 0..) |acc, row| {
+        if (acc < 0 or acc + 1 >= width) continue;
+        buf[n] = .{ @intCast(row), acc };
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+fn replayPartial(s: mlx.mlx_stream, group: *PersistentSsmGroup) !void {
+    var rows: mlx.mlx_array = .{ .ctx = null };
+    defer if (rows.ctx != null) {
+        _ = mlx.mlx_array_free(rows);
+    };
+    for (group.layers) |*m| {
+        const capture = m.fold_replay orelse continue;
+        if (rows.ctx == null) {
+            var buf: [MAX_BATCH_ROWS][2]i32 = undefined;
+            const plan = replayRows(&buf, group.pending_rollback[0..group.n], group.verify_len);
+            rows = mlx.mlx_array_new_data(plan.ptr, &[_]c_int{ @intCast(plan.len), 2 }, 2, .int32);
+        }
+        const next_seq = try capture.select(rows, s);
+        if (m.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(m.spec_state_seq);
+        m.spec_state_seq = next_seq;
+        capture.deinit();
+        m.fold_replay = null;
+    }
+}
+
 /// Flushes tiny conv/PLE verify captures now and defers the large per-layer GDN
 /// `ssm_state` rollback into the next stable batched GDN kernel read (zero extra
 /// DRAM copy). If every slot full-accepted, frees all captures with zero GPU ops.
@@ -602,6 +632,7 @@ pub fn ssmGroupDeferSsmRollback(s: mlx.mlx_stream, group: *PersistentSsmGroup) !
         return;
     }
     if (verify_len > 33) return error.SsmVerifyLenTooWide;
+    try replayPartial(s, group);
 
     var keep_3d: mlx.mlx_array = .{ .ctx = null };
     defer if (keep_3d.ctx != null) {
@@ -692,6 +723,7 @@ pub fn ssmGroupFlushVerifyRollback(s: mlx.mlx_stream, group: *PersistentSsmGroup
         return;
     }
     if (verify_len > 33) return error.SsmVerifyLenTooWide;
+    try replayPartial(s, group);
 
     var keep_4d: mlx.mlx_array = .{ .ctx = null };
     defer if (keep_4d.ctx != null) {
@@ -2772,4 +2804,41 @@ test "persistent group 3-to-2 transition repacks dense when verify fold is not p
     try std.testing.expect(!b1.reused);
     try std.testing.expect(b1.row_map.ctx == null);
     try std.testing.expectEqual(@as(usize, 2), group.n);
+}
+
+test "gdn replay plans only partial rows across consecutive verifies and retirement" {
+    var rows: [MAX_BATCH_ROWS][2]i32 = undefined;
+    try std.testing.expectEqualSlices([2]i32, &.{ .{ 0, 0 }, .{ 2, 1 } }, replayRows(&rows, &.{ 0, -1, 1, 2 }, 3));
+    try std.testing.expectEqualSlices([2]i32, &.{ .{ 0, 0 }, .{ 3, 0 } }, replayRows(&rows, &.{ 0, -1, 1, 0 }, 2));
+    try std.testing.expectEqualSlices([2]i32, &.{.{ 1, 1 }}, replayRows(&rows, &.{ -1, 1 }, 3));
+    try std.testing.expectEqual(@as(usize, 0), replayRows(&rows, &.{ 1, -1 }, 2).len);
+}
+
+test "gdn replay sparse checkpoints export committed rows on direct and deferred retirement" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    for ([_]u32{ 2, 3 }) |width| for ([_]bool{ false, true }) |delayed| {
+        const poison = std.math.nan(f32);
+        const seq = [_]f32{ 11, poison, if (width == 2) 31 else poison, poison, poison, 32 };
+        var layer = SSMCacheEntry{
+            .initialized = true,
+            .conv_state = mlx.mlx_array_new_data(&[_]f32{ 1, 2, 3 }, &.{ 3, 1, 1 }, 3, .float32),
+            .ssm_state = mlx.mlx_array_new_data(&[_]f32{ 13, 23, 33 }, &.{ 3, 1, 1, 1 }, 4, .float32),
+            .spec_state_seq = mlx.mlx_array_new_data(&seq, &.{ @intCast(width - 1), 3, 1, 1, 1 }, 5, .float32),
+        };
+        defer ssmFreeMergedLayer(&layer);
+        var kind = SsmMergeKind{ .linear = true };
+        var members: [3][]SSMCacheEntry = undefined;
+        var group = PersistentSsmGroup{ .live = true, .n = 3, .n_live = 3, .layers = (&layer)[0..1], .member_entries = &members, .kinds = (&kind)[0..1], .verify_phase = .captured, .verify_len = width };
+        group.pending_rollback[0..3].* = .{ 0, -1, @intCast(width - 2) };
+        if (delayed) try ssmGroupDeferSsmRollback(s, &group);
+        for ([_]f32{ 11, 23, if (width == 2) 31 else 32 }, 0..) |want, i| {
+            var slot = SSMCacheEntry{ .initialized = false, .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .group = &group };
+            defer ssmFreeMergedLayer(&slot);
+            members[i] = (&slot)[0..1];
+            try ssmExportRow(s, &group, i);
+            try std.testing.expect(slot.group == null);
+            try std.testing.expectEqual(want, mlx.mlx_array_data_float32(slot.ssm_state).?[0]);
+        }
+    };
 }

@@ -175,6 +175,15 @@ pub fn publishFirstToken(slot: *Slot) void {
     slot.early_first = t1;
 }
 
+fn finishSpeculative(sch: *Scheduler, slot: *Slot, gen: *Generator, reason: []const u8) void {
+    if (gen.mtp != null and slot.prefix_cache != null) {
+        if (slot.ssm_entries) |entries| {
+            @import("../batched/row_axis_verify.zig").VerifyRollback.detachFinisher(gen.xfm.s, entries) catch {};
+        }
+    }
+    finishSlot(sch, slot, reason);
+}
+
 pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, tokens: []const u32) void {
     if (gen.mtp != null and tokens.len > 0) {
         plannerOutputClock(slot, gen);
@@ -189,14 +198,14 @@ pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, to
             return;
         }
         if (generate_mod.isEosId(t, slot.eos_token_ids)) {
-            finishSlot(sch, slot, "stop");
+            finishSpeculative(sch, slot, gen, "stop");
             return;
         }
         slot.pushToken(t);
         slot.completion_tokens += 1;
         if (t != 0) slot.was_pad_only = false;
         if (slot.completion_tokens >= slot.max_tokens) {
-            finishSlot(sch, slot, "length");
+            finishSpeculative(sch, slot, gen, "length");
             return;
         }
     }

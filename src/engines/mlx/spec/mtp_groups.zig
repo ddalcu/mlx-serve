@@ -324,7 +324,7 @@ fn planProbe(
     for (active, rows, 0..) |slot, row, i| {
         const gen = &slot.legacy_gen.?;
         candidate[i] = switch (source) {
-            .calibrate => Planner.probeWidth(gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
+            .calibrate => Planner.probeForRows(active.len, gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
             .recovery => gen.mtp_planner_recovery.width(gen.completion_tokens, gen.max_tokens -| gen.completion_tokens, row.cap, gen.mtp_planner_probes),
         } orelse return false;
     }
@@ -348,14 +348,19 @@ fn planProbe(
     return true;
 }
 
-/// The planner takes a request over once, starting it from the model's calibration.
-fn plannerOwn(xfm: *Transformer, gen: *Generator) void {
+/// Take over each request once, preserving its history across subsequent ticks.
+fn plannerOwn(xfm: *Transformer, gen: *Generator, rows: usize) void {
     if (!gen.mtp_planner_owned) {
-        const seed = xfm.mtp_group_calibration.seed();
+        const seed = xfm.mtp_group_calibration.seedForRows(rows);
         gen.mtp_planner_history = seed.history;
         gen.mtp_planner_probes = seed.probes;
     }
     gen.mtp_planner_owned = true;
+}
+
+fn canPublishLastToken(gen: *const Generator) bool {
+    return gen.completion_tokens + 1 >= gen.max_tokens and gen.step + 1 >= gen.max_tokens and
+        !gen.has_pending_logits and !gen.has_pending_token and gen.logprobs_n == 0;
 }
 
 pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
@@ -409,7 +414,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         for (active, rows[0..active.len]) |slot, row| {
             const gen = &slot.legacy_gen.?;
             if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
-            if (row.cap > 0) plannerOwn(xfm, gen);
+            if (row.cap > 0) plannerOwn(xfm, gen, active.len);
             slot.planner_plain_transition = true;
             slot.mtp_plain_tick = row.cap > 0;
         }
@@ -427,13 +432,9 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
             finishSlot(sch, slot, gen.finish_reason);
             continue;
         }
-        // Final-token fast exit: `gen.next_token_id` was already sampled on the prior step and
-        // passed `checkStop()`. Emitting it directly avoids splitting a 1-token finisher into a
-        // separate plain batched forward and evicting the active speculative `ssm_group`.
-        if (gen.completion_tokens + 1 >= gen.max_tokens and gen.step + 1 >= gen.max_tokens and
-            !gen.has_pending_logits and !gen.has_pending_token and gen.logprobs_n == 0 and
-            gen.sampling.think_bound == null and !slot.cancelled.load(.acquire))
-        {
+        // loopGuardTick already handled forced thinking boundaries. The final token
+        // needs no successor, whose separate plain forward would evict the SSM group.
+        if (canPublishLastToken(gen) and !slot.cancelled.load(.acquire)) {
             const emit = gen.next_token_id;
             gen.generated_ids.append(slot.allocator, emit) catch |err| {
                 slot.markError(@errorName(err));
@@ -454,7 +455,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         return true;
     }
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
-        plannerOwn(xfm, &slot.legacy_gen.?);
+        plannerOwn(xfm, &slot.legacy_gen.?, active.len);
     };
     var decision: Planner.Decision = .{ .n = active.len };
     var probe = false;
@@ -471,7 +472,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
             probe_rounds = @min(probe_rounds, slot.legacy_gen.?.mtp_planner_probes);
         };
-        if (!planner_depth_two_reject_logged and probe_rounds >= 12 and Planner.shouldProbe(decision, probe_rounds)) {
+        if (!planner_depth_two_reject_logged and probe_rounds >= Planner.PROBES_NARROW and Planner.shouldProbe(decision, probe_rounds)) {
             var depth_two: [Planner.MAX_ROWS]u8 = @splat(0);
             var expected: f32 = 0;
             for (rows[0..active.len], 0..) |row, i| {
@@ -541,7 +542,6 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     if (zn > 0) try runBatchedDecodeTick(sch, plains[0..zn]);
     return true;
 }
-
 
 fn mtpRoundsStaySolo(slot: *const Slot) bool {
     const t = slot.model.transformer orelse return true;
@@ -1597,4 +1597,72 @@ test "runBatchedMtpHeadTick consumes a latched MLX error and spares the next dec
     try testing.expect(!mlx.errorPending());
     // Next unrelated decode checkpoint sees a clean latch and succeeds.
     try mlx.checkErrorDecode();
+}
+
+test "wide MTP final token after the thinking guard needs no separate forward" {
+    var tb = @import("../../../sdk/request/forced.zig").ThinkBound{
+        .budget = 512,
+        .opener_id = 10,
+        .closer_id = 11,
+        .forced = &.{11},
+        .in_think = true,
+    };
+    var gen: Generator = undefined;
+    gen.sampling = .{ .think_bound = &tb };
+    gen.completion_tokens = 255;
+    gen.step = 255;
+    gen.max_tokens = 256;
+    gen.has_pending_logits = false;
+    gen.has_pending_token = false;
+    gen.logprobs_n = 0;
+    try testing.expect(canPublishLastToken(&gen));
+    gen.has_pending_token = true;
+    try testing.expect(!canPublishLastToken(&gen));
+    gen.has_pending_token = false;
+    gen.completion_tokens = 254;
+    try testing.expect(!canPublishLastToken(&gen));
+}
+
+test "mtp_planner prices warm wide probes and declines slow or poorly accepted rounds" {
+    var xfm: Transformer = undefined;
+    var model: LoadedModel = undefined;
+    model.transformer = &xfm;
+    var storage: [64]Slot = undefined;
+    var slots: [64]*Slot = undefined;
+    for (&storage, &slots) |*slot, *ptr| {
+        slot.model = &model;
+        ptr.* = slot;
+    }
+    var geometry = group_cost_mod.GroupShape{ .n = 64 };
+    @memset(geometry.rows[0..64], group_cost_mod.GroupShape.row(2, 2, 2, 1, 0, 3, 1));
+    var prices = PlannerPrices{ .slots = &slots, .geometry = geometry };
+    const plain = prices.keyFor(&slots, &@as([64]u8, @splat(0)));
+    for ([_][4]f32{
+        .{ 240, 56, 56, 57 },
+        .{ 65, 179, 240, 56 },
+        .{ 100, 120, 110, 115 },
+        .{ 120, 120, 120, 45 },
+    }, 0..) |times, i| {
+        xfm.mtp_group_cost = .{};
+        var history: Planner.History = .{};
+        const rows: [64]Planner.Row = @splat(.{ .history = &history, .latency_ms = std.math.floatMax(f32) });
+        for (times) |ms| {
+            _ = xfm.mtp_group_cost.observeShape(plain, 30, &@as([64]u32, @splat(1)), &@as([64]f32, @splat(30)), .round);
+            _ = xfm.mtp_group_cost.observeShape(geometry, ms, &@as([64]u32, @splat(3)), &@as([64]f32, @splat(ms)), .round);
+            history.observe(2, 2);
+        }
+        const price = prices.price(&@as([64]u8, @splat(2))).?;
+        switch (i) {
+            0 => {
+                try testing.expectApproxEqAbs(@as(f32, 56), price.ms, 1);
+                try testing.expect(price.mean_upper_ms.? < 65);
+            },
+            1 => try testing.expect(price.mean_upper_ms.? < 70),
+            2 => try testing.expect(price.ms > 105 and price.variance > 30 and price.mean_upper_ms.? > 115),
+            else => try testing.expect(price.mean_upper_ms.? > 100),
+        }
+        try testing.expectEqual(@as(u8, if (i >= 2) 0 else 2), Planner.choose(&rows, &prices).widths[0]);
+        for (0..32) |_| history.observe(2, 0);
+        try testing.expectEqual(@as(u8, 0), Planner.choose(&rows, &prices).widths[0]);
+    }
 }

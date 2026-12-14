@@ -535,7 +535,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         else
             try moePrefillRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts));
         var shared_tiles: ?gather_qmm_nax.Tiles = if (route_pack) |packed_rows| packed_rows.tiles else null;
-        var shared_tiles_bm: c_int = if (shared_tiles != null) 32 else 0;
+        var shared_tiles_bm: c_int = if (shared_tiles != null) route_pack.?.tile_bm else 0;
         defer if (shared_tiles) |t| t.deinit();
         var inv_order = if (route_pack) |value| value.inverse else mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(inv_order);
@@ -567,7 +567,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             };
             if (!Once.logged) {
                 Once.logged = true;
-                log.info("[moe] fused decode routing and tile scan engaged (slots={d})\n", .{B});
+                log.info("[moe] fused routing and tile scan engaged (slots={d})\n", .{B});
             }
         } else {
             const Once = struct {
@@ -628,17 +628,14 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 gate_qp.bits == up_qp.bits and gate_qp.group_size == up_qp.group_size)
             {
                 const sigtab = try @import("../../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(self.s);
-                if (shared_tiles == null and nax_prompt_batched and mlx.mlx_array_dtype(sorted_inds) == .uint32 and
+                if (shared_tiles == null and mlx.streamIsGpu(self.s) and
                     gather_qmm_nax.promptSupported(x_tok, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, sorted_inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), row_map))
                 {
                     const gu_plan = gather_qmm_nax.plan(total_inds, gate_experts, D, mlx.getShape(mw.switch_gate_w)[1], true);
                     shared_tiles = try gather_qmm_nax.scanTiles(sorted_inds, total_inds, gate_experts, gu_plan.bm, self.s);
                     shared_tiles_bm = gu_plan.bm;
                 }
-                const maybe_act = if (row_block)
-                    try gather_qmm_nax.sortedGateUp(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, sigtab, clamp.?, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s)
-                else
-                    try gather_qmm_nax.sortedGateUpPromptWithTiles(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, sigtab, clamp.?, shared_tiles, shared_tiles_bm, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s);
+                const maybe_act = try gather_qmm_nax.sortedGateUpPromptWithTiles(x_tok, row_map, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, sorted_inds, sigtab, clamp.?, shared_tiles, shared_tiles_bm, gate_qp.bits, gate_qp.group_size, gate_qp.mode.isFp4(), nax_available, self.s);
                 if (maybe_act) |act3| {
                     // The kernel writes [M, 1, n]; the down gather below takes [M, n] like the squeezed stock path.
                     defer _ = mlx.mlx_array_free(act3);
@@ -750,7 +747,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 Once.logged = true;
                 log.info("[mtp-verify] paired expert down verify engaged (assignments={d})\n", .{total_inds});
             }
-        } else if (nax_prompt_batched and nax_available and mw.switch_down_s.ctx != null and (down_qp.mode == .affine or down_qp.mode.isFp4())) {
+        } else if ((nax_prompt_batched or (row_block and shared_tiles != null)) and nax_available and mw.switch_down_s.ctx != null and
+            mlx.getShape(mw.switch_down_w)[0] == gate_experts and (down_qp.mode == .affine or down_qp.mode.isFp4()))
+        {
             if (try gather_qmm_nax.sortedGatherPromptWithTiles(act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, sorted_inds, shared_tiles, shared_tiles_bm, down_qp.bits, down_qp.group_size, down_qp.mode.isFp4(), nax_available, self.s)) |out| {
                 _ = mlx.mlx_array_free(down_3d);
                 down_3d = out;
