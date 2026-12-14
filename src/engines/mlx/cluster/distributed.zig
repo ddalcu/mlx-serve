@@ -585,29 +585,26 @@ pub const OP_RELEASE = wire.OP_RELEASE;
 
 /// `link` as a plugin's split job talks over it (`sdk/util/wire.zig`).
 pub fn wireOf(link: *const Link) wire.Link {
-    return .{ .ctx = link, .vt = &WireOps.vt };
+    return .{ .ctx = link, .vt = &WireOps.vt, .rank = link.rank, .size = link.size };
 }
 
 const WireOps = struct {
-    const vt: wire.Link.VTable = .{ .send_op = sendOp_, .recv_op = recvOp_, .send_now = sendNow_, .recv_now = recvNow_, .all_gather = allGather_ };
+    const vt: wire.Link.VTable = .{ .send_op = sendOp_, .recv_op = recvOp_, .send_now = sendNow_, .recv_now = recvNow_ };
 
     fn of(ctx: *const anyopaque) *const Link {
         return @ptrCast(@alignCast(ctx));
     }
-    fn sendOp_(ctx: *const anyopaque, m: Msg) anyerror!void {
-        return sendOp(of(ctx), m);
+    fn sendOp_(ctx: *const anyopaque, m: Msg, dst: u32) anyerror!void {
+        return sendMsg(of(ctx), m, dst);
     }
-    fn recvOp_(ctx: *const anyopaque) anyerror!Msg {
-        return recvOp(of(ctx));
+    fn recvOp_(ctx: *const anyopaque, src: u32) anyerror!Msg {
+        return recvMsg(of(ctx), src);
     }
     fn sendNow_(ctx: *const anyopaque, x: mlx.mlx_array, dst: u32) anyerror!void {
         return sendNow(of(ctx), x, dst);
     }
     fn recvNow_(ctx: *const anyopaque, shape: []const c_int, dtype: mlx.mlx_dtype, src: u32) anyerror!mlx.mlx_array {
         return recvNow(of(ctx), shape, dtype, src);
-    }
-    fn allGather_(ctx: *const anyopaque, x: mlx.mlx_array) anyerror!mlx.mlx_array {
-        return of(ctx).allGather(x);
     }
 };
 
@@ -619,15 +616,6 @@ pub fn ringNext(rank: u32, size: u32) u32 {
 /// Previous rank counter-clockwise in an N-rank ring (`(rank + size - 1) % size`; equals `1 - rank` for a pair).
 pub fn ringPrev(rank: u32, size: u32) u32 {
     return (rank + size - 1) % size;
-}
-
-/// A control message to the other rank of a two-Mac group (the rows wire pairs two Macs only).
-pub fn sendOp(link: *const Link, m: Msg) !void {
-    return sendMsg(link, m, 1 - link.rank);
-}
-
-pub fn recvOp(link: *const Link) !Msg {
-    return recvMsg(link, 1 - link.rank);
 }
 
 /// `x` sent and complete before this returns.
@@ -873,6 +861,8 @@ const Remote = struct {
     name_buf: [64]u8 = undefined,
     name_len: usize = 0,
     resident_mib: u32 = 0,
+    /// Rows mode: this worker's time for one calibration pass.
+    calib_us: u64 = 0,
 
     fn name(r: *const Remote) []const u8 {
         return r.name_buf[0..r.name_len];
@@ -886,7 +876,7 @@ pub const Peer = struct {
     /// The model the group serves, by folder name (`--dist-model`, else `--model`).
     model: []const u8,
     split: ?u32,
-    /// Each worker by rank (entry 0 unused). A pair's worker is rank 1, which the pipeline and rows wires talk to.
+    /// Each worker by rank (entry 0 unused). A pair's worker is rank 1, which the pipeline wire talks to.
     remotes: [max_ranks]Remote = @splat(.{}),
     /// Set by the first load of `model` (`planFor`), reused by every reload.
     span: LayerSpan = .{ .start = 0, .end = 0, .total = 0 },
@@ -905,9 +895,9 @@ pub const Peer = struct {
     exchanges: u64 = 0,
     /// Tokens the worker's caches hold. Every forward must continue them or start over at 0.
     peer_pos: usize = 0,
-    /// Rows mode: each Mac's time for one calibration pass, and the link's measured rate.
+    /// Rows mode: this Mac's time for one calibration pass (each worker's is its `Remote.calib_us`), and the bytes
+    /// per microsecond a rank receives through an all_gather.
     host_calib_us: u64 = 0,
-    worker_calib_us: u64 = 0,
     link_bytes_per_us: f64 = 0,
     /// `link` as the rows job talks over it (`rowsPair`).
     split_link: wire.Link = undefined,
@@ -998,8 +988,8 @@ pub const Peer = struct {
                     log.info("[dist] worker rank {d} ready: layers {d}..{d} resident, {d} MiB\n", .{ k, self.spans[k].start, self.spans[k].end, m[2] }),
                 .tensor => log.info("[dist] worker rank {d} ready: its 1/{d} of every expert and head resident, {d} MiB\n", .{ k, self.link.size, m[2] }),
                 .rows => {
-                    self.worker_calib_us = @intCast(m[3]);
-                    log.info("[dist] worker ready: the whole DiT resident, {d} MiB\n", .{m[2]});
+                    self.remotes[k].calib_us = @intCast(m[3]);
+                    log.info("[dist] worker rank {d} ready: the whole DiT resident, {d} MiB\n", .{ k, m[2] });
                 },
             }
         }
@@ -1157,7 +1147,7 @@ fn clusterJson(allocator: std.mem.Allocator, p: *const Peer) ![]u8 {
     while (!cluster().last_job_mu.tryLock()) std.atomic.spinLoopHint();
     defer cluster().last_job_mu.unlock();
     // Rows mode: the worker's speed relative to this Mac and the link, once measured.
-    const speed: f64 = if (p.worker_calib_us > 0 and p.host_calib_us > 0) @as(f64, @floatFromInt(p.host_calib_us)) / @as(f64, @floatFromInt(p.worker_calib_us)) else 0;
+    const speed: f64 = if (p.worker().calib_us > 0 and p.host_calib_us > 0) @as(f64, @floatFromInt(p.host_calib_us)) / @as(f64, @floatFromInt(p.worker().calib_us)) else 0;
     // Every worker by rank; the pair's fields above them stay rank 1's.
     var workers: std.Io.Writer.Allocating = .init(allocator);
     defer workers.deinit();
@@ -1430,19 +1420,24 @@ fn samePath(a: []const u8, b: []const u8) bool {
 fn rowsPair(model_dir: []const u8, hidden: i32, blocks: i32) anyerror!h3_split.Pair {
     const p = try planRows(model_dir, hidden, blocks);
     p.split_link = wireOf(&p.link);
-    return .{
+    var pair: h3_split.Pair = .{
         .link = &p.split_link,
+        .ops = makeDistOps(&p.link),
         .host_calib_us = &p.host_calib_us,
         .link_bytes_per_us = &p.link_bytes_per_us,
         .exchanges = &p.exchanges,
-        .worker_calib_us = p.worker_calib_us,
-        .worker_free_mib = @as(u64, @intCast(@max(p.worker().hello.avail_mib, 0))) -| p.worker().resident_mib,
+        .worker_free_mib = std.math.maxInt(u64),
     };
+    for (1..p.link.size) |k| {
+        const r = &p.remotes[k];
+        pair.worker_calib_us[k] = r.calib_us;
+        pair.worker_free_mib = @min(pair.worker_free_mib, @as(u64, @intCast(@max(r.hello.avail_mib, 0))) -| r.resident_mib);
+    }
+    return pair;
 }
 
-/// Rows mode: the worker told to load the group's video model whole, and ready.
+/// Rows mode: every worker told to load the group's video model whole, and ready.
 fn planRows(model_dir: []const u8, hidden: i32, blocks: i32) !*Peer {
-    if (cluster().group.?.size > 2) return error.DistNeedsPair; // the rows wire talks to rank 1 alone
     const p = try join();
     if (!p.planned) {
         p.mode = .rows;
@@ -1498,7 +1493,7 @@ fn checkJoined(g: Group) !void {
     return error.DistWorkerNotJoined;
 }
 
-/// Whether `size` Macs can serve `config` in `mode`: `size` in `2..max_ranks`, rows pair-only,
+/// Whether `size` Macs can serve `config` in `mode`: `size` in `2..max_ranks`,
 /// tensor past a pair for DeepSeek-V4.1 only (dividing heads/groups/experts evenly), and pipeline
 /// for `2..max_ranks` (DeepSeek-V4.1 pipeline stays pair-only) with enough layers for every rank.
 fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void {
@@ -1507,10 +1502,7 @@ fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void 
         return error.InvalidArgs;
     }
     switch (mode) {
-        .rows => if (size > 2) {
-            log.err("[dist] {d} Macs cannot run --dist rows: it pairs two Macs\n", .{size});
-            return error.DistNeedsPair;
-        },
+        .rows => {},
         .tensor => {
             if (pluginSupportsTensor(config, size)) return;
             if (size > 2 and !config.isDsv41()) {
@@ -2106,7 +2098,7 @@ fn recvBytes(link: *const Link, out: []u8, src: u32) !void {
 /// inference thread, when `model` loads (`planFor`).
 pub fn connect(io: std.Io, allocator: std.mem.Allocator, cfg: Config, mode: Mode, model: []const u8, split: ?u32, join_timeout_s: ?u32) !void {
     if (comptime builtin.os.tag != .macos) return error.RdmaUnavailable; // a cluster exists only on macOS
-    try checkHost(cfg, mode);
+    try checkHost(cfg);
     preferFastSynch();
     cluster().group = .{ .io = io, .allocator = allocator, .mode = mode, .model = try allocator.dupe(u8, model), .split = split, .size = cfg.size, .join_timeout_s = join_timeout_s orelse defaultJoinTimeout(cfg.size), .started_us = io_util.nowUsMonotonic(io) };
     h3_split.hooks().* = .{ .serves = &serves, .plan_rows = &rowsPair, .note_job = &noteJob };
@@ -2120,15 +2112,11 @@ fn defaultJoinTimeout(size: u32) u32 {
     return if (size > 2) 600 else 0;
 }
 
-/// The host's flags, refused at startup rather than on the link's thread: the size, the mode past a pair, the device list.
-fn checkHost(cfg: Config, mode: Mode) !void {
+/// The host's flags, refused at startup rather than on the link's thread: the size and the device list.
+fn checkHost(cfg: Config) !void {
     if (cfg.size < 2 or cfg.size > max_ranks) {
         log.err("[dist] --dist-size takes 2..{d} Macs, got {d}\n", .{ max_ranks, cfg.size });
         return error.InvalidArgs;
-    }
-    if (cfg.size > 2 and mode == .rows) {
-        log.err("[dist] --dist-size {d} needs --dist pipeline or tensor: --dist rows pairs two Macs\n", .{cfg.size});
-        return error.DistNeedsPair;
     }
     var buf: [1024]u8 = undefined;
     _ = deviceMatrixJson(cfg, &buf) catch |err| {
@@ -2397,7 +2385,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
     defer allocator.free(dir);
     if (pl.mode == .rows) {
         const wl = wireOf(link);
-        const released = h3_split.serveWorker(allocator, io, &wl, dir, pl.hidden, @intCast(pl.span.total)) catch |err| {
+        const released = h3_split.serveWorker(allocator, io, &wl, makeDistOps(link), dir, pl.hidden, @intCast(pl.span.total)) catch |err| {
             log.err("[dist] worker load failed: {s}\n", .{@errorName(err)});
             fail.send(link, if (err == error.DistModelMismatch) MISMATCH else LOAD_FAILED);
             return err;
@@ -4049,19 +4037,19 @@ test "dist N-rank: ring next and prev peer indexing forms a single cycle for N =
 }
 
 test "dist N-rank: checkHost validates 2, 4, 8 ranks for pipeline and tensor and refuses bad size, rank, mode, or devices" {
-    try checkHost(.{ .rank = 0, .size = 2, .coordinator = "10.0.0.1:5", .device = "rdma_en1" }, .pipeline);
-    try checkHost(.{ .rank = 0, .size = 2, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1" }, .rows);
-    try checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3" }, .pipeline);
-    try checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3" }, .tensor);
-    try checkHost(.{ .rank = 0, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3,rdma_en4,rdma_en5,rdma_en6,rdma_en7" }, .pipeline);
-    try checkHost(.{ .rank = 0, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3,rdma_en4,rdma_en5,rdma_en6,rdma_en7" }, .tensor);
-    try std.testing.expectError(error.InvalidArgs, checkHost(.{ .rank = 0, .size = 1, .coordinator = "10.0.0.1:5", .device = "-" }, .pipeline));
-    try std.testing.expectError(error.InvalidArgs, checkHost(.{ .rank = 0, .size = max_ranks + 1, .coordinator = "10.0.0.1:5", .device = "-,a,b,c,d,e,f,g,h" }, .pipeline));
-    try std.testing.expectError(error.DistDeviceList, checkHost(.{ .rank = 4, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,a,b,c" }, .pipeline));
-    try std.testing.expectError(error.DistDeviceList, checkHost(.{ .rank = 8, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,a,b,c,d,e,f,g" }, .pipeline));
-    try std.testing.expectError(error.DistNeedsPair, checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,a,b,c" }, .rows));
-    try std.testing.expectError(error.DistDeviceList, checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "rdma_en1" }, .pipeline));
-    try std.testing.expectError(error.DistDeviceList, checkHost(.{ .rank = 0, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,a,b,c,d,e,f" }, .pipeline));
+    try checkHost(.{ .rank = 0, .size = 2, .coordinator = "10.0.0.1:5", .device = "rdma_en1" });
+    try checkHost(.{ .rank = 0, .size = 2, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1" });
+    try checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3" });
+    try checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3" });
+    try checkHost(.{ .rank = 0, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3,rdma_en4,rdma_en5,rdma_en6,rdma_en7" });
+    try checkHost(.{ .rank = 0, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3,rdma_en4,rdma_en5,rdma_en6,rdma_en7" });
+    try std.testing.expectError(error.InvalidArgs, checkHost(.{ .rank = 0, .size = 1, .coordinator = "10.0.0.1:5", .device = "-" }));
+    try std.testing.expectError(error.InvalidArgs, checkHost(.{ .rank = 0, .size = max_ranks + 1, .coordinator = "10.0.0.1:5", .device = "-,a,b,c,d,e,f,g,h" }));
+    try std.testing.expectError(error.DistDeviceList, checkHost(.{ .rank = 4, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,a,b,c" }));
+    try std.testing.expectError(error.DistDeviceList, checkHost(.{ .rank = 8, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,a,b,c,d,e,f,g" }));
+    try checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,a,b,c" });
+    try std.testing.expectError(error.DistDeviceList, checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "rdma_en1" }));
+    try std.testing.expectError(error.DistDeviceList, checkHost(.{ .rank = 0, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,a,b,c,d,e,f" }));
 }
 
 test "dist N-rank: groupFits, hostShare, and /props scale across 2, 4, 8 pipeline ranks" {

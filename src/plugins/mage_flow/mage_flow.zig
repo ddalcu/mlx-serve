@@ -485,6 +485,9 @@ fn dequantizeAffine(weight: mlx.mlx_array, scales: mlx.mlx_array, biases: mlx.ml
 const OptFloor = ?usize;
 /// `some(null)` forces off, `some(f)` sets floor `f`.
 pub var mf_dq_gemm_override: ?OptFloor = null;
+/// A row split's share (`minimax_h3/cluster.zig`): a linear over this Mac's `mine` rows is judged by the `whole`
+/// sequence's, so every Mac computes its rows the way one Mac computes the whole.
+pub var mf_dq_gemm_share: ?struct { mine: usize, whole: usize } = null;
 /// Engagement is COUNTED, never inferred from output equality (a rejected
 /// guard is a silent no-op that is output-identical to the fallback).
 pub var mf_dq_gemm_engaged: u64 = 0;
@@ -623,7 +626,8 @@ pub const MfLinear = struct {
         const last: usize = @intCast(shp[shp.len - 1]);
         if (last == 0) return null;
         const rows = mlx.mlx_array_size(xc) / last;
-        if (rows < min_m) return null;
+        const judged = if (mf_dq_gemm_share) |sh| (if (rows == sh.mine) sh.whole else rows) else rows;
+        if (judged < min_m) return null;
 
         var dq = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(dq);
@@ -4592,7 +4596,7 @@ fn retainedBytes(
     return if (after > before) after - before else 0;
 }
 
-test "MfLinear wide-M dq-gemm: engages and is no worse than qmm vs fp32 ground truth" {
+test "MfLinear wide-M dq-gemm: engages, is no worse than qmm vs fp32 ground truth, and a row split's share takes the whole's path" {
     const s = mlx.mlx_default_gpu_stream_new();
     const rows: c_int = 2048;
     const in_f: c_int = 1024;
@@ -4671,6 +4675,29 @@ test "MfLinear wide-M dq-gemm: engages and is no worse than qmm vs fp32 ground t
     // meaningfully worse than the kernel it replaces.
     try testing.expect(std.math.isFinite(err_dq));
     try testing.expect(err_dq <= err_qmm * 1.25 + 0.05);
+
+    // A row split's share under the floor takes the path the whole sequence takes on one Mac, and its rows come out
+    // exactly as the whole's do; any other row count keeps its own judgement.
+    mf_dq_gemm_override = @as(?usize, @intCast(rows));
+    mf_dq_gemm_share = .{ .mine = @intCast(rows / 2), .whole = @intCast(rows) };
+    defer mf_dq_gemm_share = null;
+    var share = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(share);
+    try mlx.check(mlx.mlx_slice(&share, xb, &[_]c_int{ rows / 2, 0 }, 2, &[_]c_int{ rows, in_f }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    const share_before = mf_dq_gemm_engaged;
+    const y_share = try lin.forward(share, null, s);
+    defer _ = mlx.mlx_array_free(y_share);
+    try testing.expectEqual(share_before + 1, mf_dq_gemm_engaged);
+    var want = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(want);
+    try mlx.check(mlx.mlx_slice(&want, y_dq, &[_]c_int{ rows / 2, 0 }, 2, &[_]c_int{ rows, out_f }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try testing.expectEqual(@as(f32, 0), try maxAbsDiff(y_share, want, s));
+    var other = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(other);
+    try mlx.check(mlx.mlx_slice(&other, xb, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 100, in_f }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    const y_other = try lin.forward(other, null, s);
+    defer _ = mlx.mlx_array_free(y_other);
+    try testing.expectEqual(share_before + 1, mf_dq_gemm_engaged);
 }
 
 test "materializing helpers hand back every array they take" {

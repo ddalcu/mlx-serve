@@ -1836,6 +1836,9 @@ fn gateNormMod(h: *mlx.mlx_array, pend: *?PendingGate, w: mlx.mlx_array, shift: 
 // ── Timestep rows ───────────────────────────────────────────────────────────
 
 pub const MAX_UNIQUE_T = 4;
+/// The fewest rows a DiT linear dequantizes and runs as a GEMM at (`mage_flow.mf_dq_gemm_override`): every denoise
+/// on one Mac, and every Mac of a row split, judged there on the whole sequence.
+pub const DQ_GEMM_FLOOR: usize = 2048;
 
 /// The distinct timesteps a forward needs, and the per-run modulation rows.
 ///
@@ -2892,6 +2895,8 @@ pub const Model = struct {
     /// Every block over the rows in `h` (all of them, or one rank's run under a row split,
     /// whose attention then gathers the other rank's keys): `h` is replaced by the output.
     pub fn runBlocks(self: *const Model, h: *mlx.mlx_array, t_emb: mlx.mlx_array, zero_mods: mlx.mlx_array, runs: []const ModRun, rope: RopeTables, layout: ?*const PackedLayout, attn_bcast: ?*AttnBroadcast, attn_refresh: bool, s: S) !void {
+        const dq_share = if (self.split) |sp| sp.judgeWhole() else mage_flow.mf_dq_gemm_share;
+        defer mage_flow.mf_dq_gemm_share = dq_share;
         const a = self.allocator;
         const cfg = self.cfg;
         // Each block ends in a gated add that the NEXT norm absorbs (`gateNormMod`), so a branch
@@ -4186,7 +4191,7 @@ fn generateOne(
     // the wide-M dequant+GEMM route measured −13%/step on the 8-bit pack
     // (2/2 adjacent pairs): on for THIS backend only.
     const dq_override_prev = mage_flow.mf_dq_gemm_override;
-    mage_flow.mf_dq_gemm_override = @as(?usize, 2048);
+    mage_flow.mf_dq_gemm_override = @as(?usize, DQ_GEMM_FLOOR);
     defer mage_flow.mf_dq_gemm_override = dq_override_prev;
 
     // ── 1. tokenize (raw ids, NO special tokens and no chat template) ──
