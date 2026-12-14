@@ -1484,12 +1484,13 @@ fn expectPairedGatherMasksValues(comptime nax: bool) !void {
     const saved_gather = transformer.qsa_gather_override;
     const saved_nax = qsa_nax_override;
     const saved_pair = qsa_pair_override;
-    const saved_probe = qsa_nax_probe_state.load(.acquire);
+    const probe = qsa_nax_probe_shared.get();
+    const saved_probe = probe.load(.acquire);
     defer {
         transformer.qsa_gather_override = saved_gather;
         qsa_nax_override = saved_nax;
         qsa_pair_override = saved_pair;
-        qsa_nax_probe_state.store(saved_probe, .release);
+        probe.store(saved_probe, .release);
     }
     transformer.qsa_gather_override = true;
     qsa_nax_override = nax;
