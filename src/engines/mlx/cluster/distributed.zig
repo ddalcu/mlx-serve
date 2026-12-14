@@ -3934,6 +3934,11 @@ test "dist N-rank: past a pair only DeepSeek-V4.1's tensor split forms a group, 
     var q: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .num_hidden_layers = 8, .num_experts = 4, .moe_intermediate_size = 512 };
     try groupFits(.tensor, &q, 2);
     try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &q, 4));
+    // A Qwen4 pair runs the lockstep forward on both Macs (the worker loads through the plugin driver); no other
+    // in-tree model, and no Qwen4 group past a pair, does.
+    try std.testing.expect(lockstepTensor(&q, 2));
+    try std.testing.expect(!lockstepTensor(&q, 4));
+    try std.testing.expect(!lockstepTensor(&c, 2));
 }
 
 test "dist N-rank: plugin with DistHooks.supports_tensor takes tensor mode and 1/N share; one without is refused" {
