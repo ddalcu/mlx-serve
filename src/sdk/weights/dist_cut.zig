@@ -27,7 +27,7 @@ fn arguments(args: []const []const u8) !Shard {
         }
         i += 1;
         if (i == args.len) return error.Usage;
-        const n = Cut.decimal(args[i]) catch return error.Usage;
+        const n = Cut.decimal(u32, args[i]) catch return error.Usage;
         if (std.mem.eql(u8, flag, "--rank") and rank == null) {
             rank = n;
         } else if (std.mem.eql(u8, flag, "--size") and size == null) {
@@ -130,7 +130,7 @@ fn parseCut(a: Allocator, meta: Value) !Cut {
     return Cut.parse(a, if (part) |v| v.string else null, if (list) |v| v.string else null);
 }
 
-/// Preflight splits the whole pack later. Restore only the missing slices of the listed tensors.
+/// Pairing and preflight need the original header size too. Older cuts only tell us the missing payload.
 pub fn wholeFileBytes(io: Io, dir: Io.Dir, name: []const u8) u64 {
     const st = dir.statFile(io, name, .{}) catch return 0;
     if (st.kind != .file) return 0;
@@ -141,13 +141,23 @@ pub fn wholeFileBytes(io: Io, dir: Io.Dir, name: []const u8) u64 {
     const a = arena.allocator();
     var reader = file.reader(io, &.{});
     const doc = readHeader(a, &reader.interface) catch return st.size;
-    const cut = parseCut(a, doc.object.get("__metadata__") orelse return st.size) catch return st.size;
+    var meta = doc.object.get("__metadata__") orelse return st.size;
+    if (meta != .object) return st.size;
+    // A malformed optional size must not invalidate the rank and tensor list.
+    const recorded = meta.object.fetchSwapRemove(Cut.whole_key);
+    const cut = parseCut(a, meta) catch return st.size;
     const part = cut.part orelse return st.size;
     var bytes: u64 = 0;
     var it = cut.names.keyIterator();
     while (it.next()) |key| {
         const t = Tensor.parse(key.*, doc.object.get(key.*) orelse return st.size) catch return st.size;
         bytes +|= t.end - t.start;
+    }
+    if (recorded) |entry| {
+        if (entry.value == .string) {
+            const whole = Cut.decimal(u64, entry.value.string) catch 0;
+            if (whole >= st.size) return whole;
+        }
     }
     return st.size +| (part.size - 1) *| bytes;
 }
@@ -159,7 +169,8 @@ const Plan = struct {
 };
 
 /// Header order is independent of data order. Keep the original ranges for reading while rewriting the JSON offsets.
-fn plan(a: Allocator, doc: *Value, bytes: usize, sh: Shard, out: *Io.Writer) !Plan {
+fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, out: *Io.Writer) !Plan {
+    const bytes: usize = @intCast(whole - base);
     var meta = doc.object.get("__metadata__") orelse Value{ .object = .empty };
     const cut = try parseCut(a, meta);
     if (cut.part) |p| {
@@ -201,6 +212,7 @@ fn plan(a: Allocator, doc: *Value, bytes: usize, sh: Shard, out: *Io.Writer) !Pl
     if (result.count > 0) {
         try meta.object.put(a, Cut.part_key, .{ .string = try std.fmt.allocPrint(a, "{d}/{d}", .{ sh.rank, sh.size }) });
         try meta.object.put(a, Cut.cut_key, .{ .string = try std.mem.join(a, ",", names.items) });
+        try meta.object.put(a, Cut.whole_key, .{ .string = try std.fmt.allocPrint(a, "{d}", .{whole}) });
         try doc.object.put(a, "__metadata__", meta);
     }
     return result;
@@ -224,7 +236,7 @@ fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, app
     var reader = file.reader(io, try a.alloc(u8, 256 * 1024));
     var doc = try readHeader(a, &reader.interface);
     const base = reader.logicalPos();
-    const p = try plan(a, &doc, @intCast(stat.size - base), sh, out);
+    const p = try plan(a, &doc, stat.size, base, sh, out);
     if (!apply or p.count == 0) return .{ .payload = p.bytes };
 
     const tmp = try std.mem.concat(a, u8, &.{ name, ".cut.tmp" });
@@ -334,6 +346,60 @@ fn fixture(dir: Io.Dir, file: []const u8, header: []const u8, data: []const u8) 
     try f.writeStreamingAll(testing.io, data);
 }
 
+/// One split tensor and a whole MTP projection for the preflight and cluster tests.
+pub fn writeTestPack(dir: Io.Dir, file: []const u8, rank: ?u32, comptime fc_bytes: usize) !u64 {
+    const header = std.fmt.comptimePrint(
+        \\{{"mtp.0.attn.attn_sink":{{"dtype":"BF16","shape":[256],"data_offsets":[0,512]}},
+        \\"mtp.fc.weight":{{"dtype":"U8","shape":[1,{d}],"data_offsets":[512,{d}]}}}}
+    , .{ fc_bytes, 512 + fc_bytes });
+    const data: [512 + fc_bytes]u8 = @splat(0);
+    try fixture(dir, file, header, &data);
+    const whole = (try dir.statFile(testing.io, file, .{})).size;
+    if (rank) |r| {
+        var out: Io.Writer.Discarding = .init(&.{});
+        try cutDir(testing.allocator, testing.io, dir, .{ .rank = r, .size = 2, .stages = true }, &out.writer);
+        try testing.expect((try dir.statFile(testing.io, file, .{})).size < whole);
+    }
+    return whole;
+}
+
+test "dist-cut recovers the source file size even when the header grows" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const file = "w.safetensors";
+    for (0..2) |rank| {
+        const whole = try writeTestPack(tmp.dir, file, @intCast(rank), 4);
+        try testing.expectEqual(whole, wholeFileBytes(testing.io, tmp.dir, file));
+    }
+}
+
+test "dist-cut accepts a decimal whole size only on a cut file and falls back to the missing slices" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = "w.safetensors";
+    const tensor =
+        \\{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},
+    ;
+    const prefix = tensor ++
+        \\"__metadata__":{"mlx_serve.tensor_part":"0/2","mlx_serve.tensor_cut":"w"
+    ;
+    const key = ",\"mlx_serve.tensor_whole\":";
+    inline for (.{ "", "500", "\"\"", "\"1\"", "\"+500\"", "\"5_00\"", "\"500 \"", "\"18446744073709551616\"" }) |value| {
+        const hdr = prefix ++ (if (value.len == 0) "" else key ++ value) ++ "}}";
+        try fixture(tmp.dir, file, hdr, "abcd");
+        try testing.expectEqual(8 + hdr.len + 8, wholeFileBytes(testing.io, tmp.dir, file));
+    }
+    try fixture(tmp.dir, file, prefix ++ key ++ "\"5000000000\"}}", "abcd");
+    try testing.expectEqual(5_000_000_000, wholeFileBytes(testing.io, tmp.dir, file));
+    inline for (.{
+        tensor ++ "\"__metadata__\":{\"mlx_serve.tensor_whole\":\"500\"}}",
+        \\{"__metadata__":{"mlx_serve.tensor_part":"0/2","mlx_serve.tensor_cut":"absent","mlx_serve.tensor_whole":"500"}}
+    }) |uncut| {
+        try fixture(tmp.dir, file, uncut, "abcd");
+        try testing.expectEqual(8 + uncut.len + 4, wholeFileBytes(testing.io, tmp.dir, file));
+    }
+}
+
 test "dist-cut header round trip preserves dtype, offsets, names and metadata and aligns the payload" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -376,6 +442,8 @@ test "dist-cut 3-D and 2-D rows, columns and sinks match Shard.slice for every r
         const got = try tmp.dir.readFileAlloc(testing.io, file, a, .limited(4096));
         var r = Io.Reader.fixed(got);
         const doc = try readHeader(a, &r);
+        // On this tiny file the list of cut names costs more than the slices saved.
+        try testing.expect(got.len > 8 + raw.len + data.len);
         try testing.expectEqual(r.seek + data.len, wholeFileBytes(testing.io, tmp.dir, file));
         var expected: [73]u8 = undefined;
         sh.slice(expected[0..12], data[0..48], 2, 8, 3);
@@ -386,7 +454,8 @@ test "dist-cut 3-D and 2-D rows, columns and sinks match Shard.slice for every r
         sh.slice(expected[69..73], data[267..], 1, 8, 2);
         try testing.expectEqualSlices(u8, &expected, got[r.seek..]);
         const meta = doc.object.get("__metadata__").?.object;
-        try testing.expectEqual(@as(usize, 3), meta.count());
+        try testing.expectEqual(@as(usize, 4), meta.count());
+        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{8 + raw.len + data.len}), meta.get("mlx_serve.tensor_whole").?.string);
         try testing.expectEqualStrings("mlx", meta.get("format").?.string);
         try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{d}/4", .{rank}), meta.get("mlx_serve.tensor_part").?.string);
         const list = "language_model.layers.0.ffn.experts.w1.weight,language_model.layers.0.ffn.experts.w2.scales,layers.0.ffn.shared_experts.w3.weight,layers.0.attn.wo_b.weight,layers.0.attn.attn_sink";

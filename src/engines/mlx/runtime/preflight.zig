@@ -447,13 +447,12 @@ test "pleTableBill: the GPU arm bills the n-gram table, embedded shards included
 }
 
 test "residentModelDiskBytes: whole and pre-cut packs cost the same on either tensor rank" {
+    const writeTestPack = @import("../../../sdk/weights/dist_cut.zig").writeTestPack;
     const io = testing.io;
     const a = testing.allocator;
     const config: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 1 };
-    // Pad the headers equally so only the sink's payload changes.
-    const whole = 8 + 256 + 4 + 128;
     inline for (.{ "mtp.safetensors", "mtp/weights.safetensors" }) |file| {
-        var tmp = testing.tmpDir(.{});
+        var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         try tmp.dir.createDirPath(io, "mtp");
         var path: [std.fs.max_path_bytes]u8 = undefined;
@@ -466,23 +465,8 @@ test "residentModelDiskBytes: whole and pre-cut packs cost the same on either te
             .sub_path = "model.safetensors.index.json",
             .data = "{\"weight_map\":{\"mtp.fc.weight\":\"" ++ file ++ "\",\"mtp.0.attn.attn_sink\":\"" ++ file ++ "\"}}",
         });
-        inline for (.{ "", "0/2", "1/2" }) |part| {
-            const cut = part.len != 0;
-            const fc =
-                \\{"mtp.fc.weight":{"dtype":"U8","shape":[2,2],"data_offsets":[0,4]},
-            ;
-            const header = fc ++ if (cut)
-                \\"mtp.0.attn.attn_sink":{"dtype":"BF16","shape":[32],"data_offsets":[4,68]},
-                \\"__metadata__":{"mlx_serve.tensor_part":"
-            ++ part ++
-                \\","mlx_serve.tensor_cut":"mtp.0.attn.attn_sink"}}
-            else
-                \\"mtp.0.attn.attn_sink":{"dtype":"BF16","shape":[64],"data_offsets":[4,132]}}
-            ;
-            var buf: [whole]u8 = @splat(' ');
-            std.mem.writeInt(u64, buf[0..8], 256, .little);
-            @memcpy(buf[8..][0..header.len], header);
-            try tmp.dir.writeFile(io, .{ .sub_path = file, .data = buf[0..if (cut) whole - 64 else whole] });
+        for ([_]?u32{ null, 0, 1 }) |rank| {
+            const whole = try writeTestPack(tmp.dir, file, rank, 4);
             try testing.expectEqual(whole, try residentModelDiskBytes(a, io, dir, &config));
             try testing.expectEqual(whole / 2 + whole / 10, try residentModelDiskBytesCore(a, io, dir, &config, null, pair));
             try testing.expectEqual(whole, mtpSidecarDiskBytes(io, a, dir, true));

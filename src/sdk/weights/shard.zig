@@ -12,6 +12,7 @@ pub fn dsv41Name(key: []const u8) []const u8 {
 pub const TensorCut = struct {
     pub const part_key = "mlx_serve.tensor_part";
     pub const cut_key = "mlx_serve.tensor_cut";
+    pub const whole_key = "mlx_serve.tensor_whole";
 
     part: ?Shard = null,
     names: std.StringHashMapUnmanaged(void) = .empty,
@@ -21,8 +22,8 @@ pub const TensorCut = struct {
         if (part == null and cut == null) return .{};
         const text = part orelse return error.InvalidTensorCut;
         const slash = std.mem.indexOfScalar(u8, text, '/') orelse return error.InvalidTensorCut;
-        const rank = try decimal(text[0..slash]);
-        const size = try decimal(text[slash + 1 ..]);
+        const rank = try decimal(u32, text[0..slash]);
+        const size = try decimal(u32, text[slash + 1 ..]);
         if (size < 2 or rank >= size) return error.InvalidTensorCut;
         var result: TensorCut = .{ .part = .{ .rank = rank, .size = size } };
         errdefer result.names.deinit(a);
@@ -33,9 +34,9 @@ pub const TensorCut = struct {
         return result;
     }
 
-    pub fn decimal(text: []const u8) !u32 {
+    pub fn decimal(comptime T: type, text: []const u8) !T {
         for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidTensorCut;
-        return std.fmt.parseUnsigned(u32, text, 10) catch error.InvalidTensorCut;
+        return std.fmt.parseUnsigned(T, text, 10) catch error.InvalidTensorCut;
     }
 };
 
