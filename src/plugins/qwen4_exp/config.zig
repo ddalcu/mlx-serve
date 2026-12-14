@@ -170,6 +170,8 @@ pub const Config = struct {
     gen_min_p: ?f32 = null,
     gen_enable_thinking: ?bool = null,
 
+    /// The caller budgets only the checkpoint, without resident accelerator copies.
+    accel_declined: bool = false,
     /// The pack's index names n-gram shards beside the weights (oMLX, ModelOpt) instead of `ngram_table.bin`.
     embedded_ngram: bool = false,
     /// `ngram_table.file`: the n-gram table's file in the pack (an `exl3_ngram_trellis` table); none: `ngram_table.bin`.
@@ -747,11 +749,8 @@ fn indexNamesNgramShards(dir: *const abi.PackDir) bool {
     const bytes = dir.readFile("model.safetensors.index.json", buf, &why) orelse return false;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{}) catch return false;
-    if (v != .object) return false;
-    const wm = v.object.get("weight_map") orelse return false;
-    if (wm != .object) return false;
-    var it = wm.object.iterator();
+    const wm = ple_table.weightMap(arena.allocator(), bytes) catch return false;
+    var it = wm.iterator();
     while (it.next()) |e| if (ple_table.embeddedTensorName(e.key_ptr.*)) return true;
     return false;
 }
@@ -762,6 +761,11 @@ const gpa = std.heap.c_allocator;
 
 pub fn of(p: *const abi.Parsed) *const Config {
     return @ptrCast(@alignCast(p.private.?));
+}
+
+pub fn declineAccelerators(p: *abi.Parsed) void {
+    const c: *Config = @ptrCast(@alignCast(p.private.?));
+    c.accel_declined = true;
 }
 
 /// config.json (and, unless `stub`, the pack's sidecars) into `c`.

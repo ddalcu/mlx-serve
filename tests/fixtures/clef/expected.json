@@ -403,7 +403,109 @@
       }
     }
   },
+  "clef-2": {
+    "text": {
+      "model": "Cloudflare/clef-2",
+      "answers": {
+        "refund": {
+          "type": "noul",
+          "noul": 0.9917
+        },
+        "route": {
+          "type": "choice",
+          "choice": "support",
+          "confidence": 0.9787,
+          "probabilities": {
+            "sales": 0.013,
+            "support": 0.9787,
+            "spam": 0.0083
+          }
+        },
+        "urgency": {
+          "type": "score",
+          "score": 0.9184,
+          "confidence": 0.8883,
+          "legend": {
+            "0": "Routine",
+            "1": "Prompt attention",
+            "2": "Emergency"
+          },
+          "probabilities": {
+            "0": 0.0967,
+            "1": 0.8883,
+            "2": 0.0151
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 336,
+        "output_tokens": 0
+      }
+    },
+    "negative": {
+      "model": "Cloudflare/clef-2",
+      "answers": {
+        "refund": {
+          "type": "noul",
+          "noul": 0.009
+        },
+        "route": {
+          "type": "choice",
+          "choice": "sales",
+          "confidence": 0.9786,
+          "probabilities": {
+            "sales": 0.9786,
+            "support": 0.0123,
+            "spam": 0.009
+          }
+        },
+        "urgency": {
+          "type": "score",
+          "score": 0.1842,
+          "confidence": 0.8209,
+          "legend": {
+            "0": "Routine",
+            "1": "Prompt attention",
+            "2": "Emergency"
+          },
+          "probabilities": {
+            "0": 0.8209,
+            "1": 0.174,
+            "2": 0.0051
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 343,
+        "output_tokens": 0
+      }
+    },
+    "image": {
+      "model": "Cloudflare/clef-2",
+      "answers": {
+        "robot": {
+          "type": "noul",
+          "noul": 0.9919
+        },
+        "subject": {
+          "type": "choice",
+          "choice": "robot",
+          "confidence": 0.9982,
+          "probabilities": {
+            "animal": 0.0011,
+            "robot": 0.9982,
+            "landscape": 0.0007
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 361,
+        "output_tokens": 0
+      }
+    }
+  },
   "_reference": {
+    "clef-2": "Cloudflare/clef-2, joint_schema_model.systemone, Transformers 5.27.1, BF16 on GB10",
     "mlx": "0.32.3",
     "mlx_vlm": "0.7.4",
     "loader": "mlx-community/clef-flash-8bit/clef_mlx.py",

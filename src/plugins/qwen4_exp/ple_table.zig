@@ -71,6 +71,12 @@ pub fn embeddedTensorName(name: []const u8) bool {
     return parseKey(name) != null or isScaleName(name) != null;
 }
 
+/// An external table may still have its global scale in the index.
+pub fn hasEmbeddedShards(weights: std.json.ObjectMap) bool {
+    for (weights.keys()) |name| if (parseKey(name) != null) return true;
+    return false;
+}
+
 /// Bytes of one scale (bf16 affine, e4m3 nvfp4) and the parts each row has.
 pub fn scaleBytes(fmt: Format) usize {
     return if (fmt == .nvfp4) 1 else 2;
@@ -154,6 +160,15 @@ pub fn headerRegion(obj: std.json.ObjectMap, name: []const u8, dtype: []const u8
     const abs_end = std.math.add(u64, data_off, r.end) catch return error.TensorTruncated;
     if (abs_end > map_len) return error.TensorTruncated;
     return r;
+}
+
+/// The mapped part of one indexed tensor, checked against its own shard before admission.
+pub fn embeddedRegion(obj: std.json.ObjectMap, name: []const u8, size: usize, data_off: usize) !HeaderRegion {
+    const dt = try tensorDtype(obj, name);
+    const width = std.StaticStringMap(u64).initComptime(.{
+        .{ "BF16", 2 }, .{ "F16", 2 }, .{ "U32", 4 }, .{ "F32", 4 }, .{ "U8", 1 }, .{ "F8_E4M3", 1 },
+    }).get(dt) orelse return error.TensorDtype;
+    return headerRegion(obj, name, dt, width, size, data_off, if (isScaleName(name) != null) .scalar else .matrix);
 }
 
 const Candidate = struct {
@@ -289,7 +304,7 @@ pub const EmbeddedTable = struct {
 };
 
 /// A shard the index names: a relative path, a subdirectory allowed (NVIDIA's `tensors/`).
-fn validFileName(name: []const u8) bool {
+pub fn validFileName(name: []const u8) bool {
     return name.len > 0 and std.mem.endsWith(u8, name, ".safetensors") and name[0] != '/' and std.mem.indexOfScalar(u8, name, '\\') == null and std.mem.indexOf(u8, name, "..") == null;
 }
 
@@ -324,12 +339,20 @@ fn tensor(file: File, file_id: usize, name: []const u8, dtype: []const u8, elem:
     return .{ .file = file_id, .off = file.data_off + @as(usize, @intCast(region.start)), .len = @intCast(region.end - region.start), .rows = region.rows, .cols = @intCast(region.cols) };
 }
 
-fn tensorDtype(file: File, name: []const u8) ![]const u8 {
-    const v = file.obj.get(name) orelse return error.EmbeddedPleHeader;
+fn tensorDtype(obj: std.json.ObjectMap, name: []const u8) ![]const u8 {
+    const v = obj.get(name) orelse return error.EmbeddedPleHeader;
     if (v != .object) return error.EmbeddedPleHeader;
     const dt = v.object.get("dtype") orelse return error.EmbeddedPleHeader;
     if (dt != .string) return error.EmbeddedPleHeader;
     return dt.string;
+}
+
+pub fn weightMap(a: std.mem.Allocator, index: []const u8) !std.json.ObjectMap {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, index, .{}) catch return error.EmbeddedPleIndex;
+    if (parsed != .object) return error.EmbeddedPleIndex;
+    const weights = parsed.object.get("weight_map") orelse return error.EmbeddedPleIndex;
+    if (weights != .object) return error.EmbeddedPleIndex;
+    return weights.object;
 }
 
 pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTable {
@@ -342,10 +365,7 @@ pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTab
     var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{});
     defer dir.close(io);
     const index = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 * 1024 * 1024)) catch return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, index, .{}) catch return error.EmbeddedPleIndex;
-    if (parsed != .object) return error.EmbeddedPleIndex;
-    const weights = parsed.object.get("weight_map") orelse return error.EmbeddedPleIndex;
-    if (weights != .object) return error.EmbeddedPleIndex;
+    const weights = try weightMap(a, index);
     const candidates = try a.alloc(Candidate, @max(expected.shards, expected.n_heads));
     for (candidates) |*c| c.* = .{};
     var fmt: ?Format = null;
@@ -354,7 +374,7 @@ pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTab
     var scale_file: ?[]const u8 = null;
     var found: usize = 0;
     var scale_parts: usize = 0;
-    var it = weights.object.iterator();
+    var it = weights.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
         if (isScaleName(name)) |m| {
@@ -409,7 +429,7 @@ pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTab
     var form = fmt.?;
     if (form == .nvfp4 and scale_parts == 0) {
         const id = try openNamed(&files, &file_ids, a, model_dir, candidates[0].files[0] orelse return error.EmbeddedPleMissing);
-        const dt = try tensorDtype(files.items[id], candidates[0].names[0] orelse return error.EmbeddedPleMissing);
+        const dt = try tensorDtype(files.items[id].obj, candidates[0].names[0] orelse return error.EmbeddedPleMissing);
         form = if (std.mem.eql(u8, dt, "F8_E4M3")) .fp8 else if (std.mem.eql(u8, dt, "BF16")) .bf16 else if (std.mem.eql(u8, dt, "U8")) .nvfp4 else return error.EmbeddedPleDtype;
     }
     const nparts = partCount(form);

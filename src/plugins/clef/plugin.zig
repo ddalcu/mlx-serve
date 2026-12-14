@@ -1,5 +1,5 @@
-//! Cloudflare Clef joint schema decisions on the media table: `POST /v1/decisions` through a qwen3_5 trunk (with its
-//! Qwen3-VL tower when the pack has one) and the joint head; images ride the body. One request at a time.
+//! Cloudflare Clef joint schema decisions on the media table. A dense Qwen3.5 or Qwen4-MoE trunk,
+//! optional Qwen3-VL tower and the joint head serve one POST /v1/decisions at a time.
 
 const std = @import("std");
 const abi = @import("../../abi/media.zig");
@@ -75,10 +75,22 @@ const config_json =
 /// one decoder layer.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     const hidden = sdk.tiny_qwen35.hidden;
-    const w = 32;
-    const ff = 64;
     var t = sdk.tensors.Tensors.init(a, 91);
     try sdk.tiny_qwen35.weights(&t);
+    return jointFixture(a, hidden, &.{
+        .{ .name = "config.json", .bytes = config_json },
+        .{ .name = "model.safetensors", .bytes = try t.bytes() },
+        .{ .name = "tokenizer.json", .bytes = try sdk.byte_tokenizer.json(a, &.{
+            .{ .id = 256, .content = "<|im_start|>" }, .{ .id = 257, .content = "<|im_end|>" },
+            .{ .id = 258, .content = "<think>" },      .{ .id = 259, .content = "</think>" },
+        }) },
+        .{ .name = "tokenizer_config.json", .bytes = "{}" },
+    });
+}
+
+fn jointFixture(a: std.mem.Allocator, comptime hidden: usize, trunk: []const sdk.fixture.File) !sdk.fixture.Fixture {
+    const w = 32;
+    const ff = 64;
     var h = sdk.tensors.Tensors.init(a, 92);
     const Norm = struct {
         fn add(x: *sdk.tensors.Tensors, comptime base: []const u8, args: anytype, n: u64) !void {
@@ -113,16 +125,14 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     try Norm.lin(&h, "layers.0.linear1", .{}, w, ff, true);
     try Norm.lin(&h, "layers.0.linear2", .{}, ff, w, true);
     return .{
-        .files = try a.dupe(sdk.fixture.File, &.{
-            .{ .name = "config.json", .bytes = config_json },
-            .{ .name = "tokenizer.json", .bytes = try sdk.byte_tokenizer.json(a, &.{
-                .{ .id = 256, .content = "<|im_start|>" }, .{ .id = 257, .content = "<|im_end|>" },
-                .{ .id = 258, .content = "<think>" },      .{ .id = 259, .content = "</think>" },
-            }) },
-            .{ .name = "tokenizer_config.json", .bytes = "{}" },
-            .{ .name = "model.safetensors", .bytes = try t.bytes() },
-            .{ .name = "joint_head.safetensors", .bytes = try h.bytes() },
-            .{ .name = "joint_head_config.json", .bytes = "{\"hidden_size\":256,\"width\":32,\"routing_layers\":1,\"layers\":1,\"heads\":2,\"feedforward\":64}" },
+        .files = try std.mem.concat(a, sdk.fixture.File, &.{
+            trunk,
+            &.{
+                .{ .name = "joint_head.safetensors", .bytes = try h.bytes() },
+                .{ .name = "joint_head_config.json", .bytes = std.fmt.comptimePrint(
+                    \\{{"hidden_size":{d},"width":32,"routing_layers":1,"layers":1,"heads":2,"feedforward":64}}
+                , .{hidden}) },
+            },
         }),
         .body =
         \\{"state":"the order arrived broken","questions":{"refund":{"type":"noul","instructions":"refund?"},"tone":{"type":"choice","instructions":"tone","criteria":{"calm":"","angry":""}}}}
@@ -149,3 +159,50 @@ test "clef plugin: a decision on the tiny pack is deterministic JSON; truncate a
 }
 
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());
+
+fn decisionJson(pack: *MediaPack, body: []const u8) ![]const u8 {
+    return switch (try pack.run(body)) {
+        .ok => |json_bytes| json_bytes,
+        .refused => |v| {
+            std.debug.print("clef refused the fixture: {s}\n", .{v.why.slice()});
+            return error.DecisionRefused;
+        },
+    };
+}
+
+test "clef plugin: qwen4_moe decisions are isolated across requests" {
+    const mlx = @import("../../mlx/ffi.zig");
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tiny = @import("../qwen4_exp/fixture.zig");
+    var ranks: std.ArrayList(u8) = .empty;
+    for (0..tiny.vocab) |id| {
+        var buf: [4]u8 = undefined;
+        const key = std.base64.standard.Encoder.encode(&buf, &.{@intCast(id)});
+        try ranks.print(a, "{s} {d}\n", .{ key, id });
+    }
+    const trunk = try std.mem.concat(a, sdk.fixture.File, &.{
+        try tiny.files(a, 7, .bf16),
+        &.{
+            .{ .name = "tiktoken.model", .bytes = ranks.items },
+            .{ .name = "tokenizer_config.json", .bytes = "{\"pretokenize_regex\":\".\"}" },
+        },
+    });
+    trunk[0].bytes = try std.mem.replaceOwned(u8, a, trunk[0].bytes, "qwen4_exp", "qwen4_moe");
+    const fx = try jointFixture(a, 64, trunk);
+    var pack = try MediaPack.openFixture(a, fx);
+    defer pack.close();
+    const first = try a.dupe(u8, try decisionJson(&pack, fx.body));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, first, .{});
+    const answers = parsed.object.get("answers").?.object;
+    try testing.expectEqualStrings("noul", answers.get("refund").?.object.get("type").?.string);
+    try testing.expectEqualStrings("choice", answers.get("tone").?.object.get("type").?.string);
+    const second = try decisionJson(&pack,
+        \\{"state":"fine","questions":{"rating":{"type":"score","criteria":["bad","good"]}}}
+    );
+    const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, second, .{});
+    try testing.expectEqualStrings("score", reply.object.get("answers").?.object.get("rating").?.object.get("type").?.string);
+    try testing.expectEqualStrings(first, try decisionJson(&pack, fx.body));
+}

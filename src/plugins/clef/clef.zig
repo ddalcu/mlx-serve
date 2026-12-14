@@ -1,4 +1,4 @@
-//! Cloudflare Clef joint schema decisions, matching the mlx-community MLX packs.
+//! Cloudflare Clef joint schema decisions for Clef-1 MLX packs and Clef-2.
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const djson = @import("../../sdk/decision/json.zig");
@@ -8,9 +8,12 @@ const tokenizer = @import("../../sdk/tokenizer/tokenizer.zig");
 const transformer = @import("../../engines/mlx/transformer.zig");
 const plugin_config = @import("../../engines/mlx/plugin/config.zig");
 const plugin_driver = @import("../../engines/mlx/plugin/driver.zig");
-// Use the registered table so Clef doesn't compile a second copy of the trunk.
-const qwen3_5_meta = @import("../qwen3_5/config.zig").plugin;
-const qwen3_5_table = @import("../../sdk/plugin.zig").externEntries(&.{qwen3_5_meta})[0].model.?;
+const q4 = @import("../qwen4_exp/config.zig");
+// Bind the registered tables so Clef doesn't compile a second copy of either trunk.
+const trunks = @import("../../sdk/plugin.zig").externEntries(&.{
+    @import("../qwen3_5/config.zig").plugin,
+    q4.plugin,
+});
 const cache_mod = @import("../../engines/mlx/kv/cache.zig");
 const entry_mod = @import("../../engines/mlx/ssm/entry.zig");
 const history = @import("../qwen4_exp/qsa/history.zig");
@@ -112,7 +115,7 @@ pub const Question = struct {
 pub const Questions = struct {
     qs: []Question,
 
-    pub fn init(a: Allocator, v: V, max_questions: usize) !Questions {
+    fn init(a: Allocator, v: V, max_questions: usize, clef2: bool) !Questions {
         if (v != .object or v.object.count() == 0) return error.ClefNoQuestions;
         if (v.object.count() > max_questions) return error.TooManyQuestions;
         var qs: std.ArrayList(Question) = .empty;
@@ -123,7 +126,7 @@ pub const Questions = struct {
         var it = v.object.iterator();
         var size: usize = 0;
         while (it.next()) |entry| {
-            var q = try parseQuestion(a, entry.key_ptr.*, entry.value_ptr.*);
+            var q = try parseQuestion(a, entry.key_ptr.*, entry.value_ptr.*, clef2);
             errdefer q.deinit(a);
             size += q.id.len + q.instruction.len;
             for (q.options) |o| size += o.text.len;
@@ -161,7 +164,7 @@ fn optionLess(_: void, x: Option, y: Option) bool {
     return less({}, x.id, y.id);
 }
 
-fn parseQuestion(a: Allocator, id: []const u8, v: V) !Question {
+fn parseQuestion(a: Allocator, id: []const u8, v: V, clef2: bool) !Question {
     if (v != .object or id.len == 0 or !std.unicode.utf8ValidateSlice(id)) return error.ClefBadQuestion;
     const tv = v.object.get("type") orelse return error.ClefBadType;
     if (tv != .string) return error.ClefBadType;
@@ -179,7 +182,8 @@ fn parseQuestion(a: Allocator, id: []const u8, v: V) !Question {
         },
     }
     var instruction = v.object.get("instructions") orelse .null;
-    if (!truthy(instruction)) instruction = .{ .string = id };
+    const missing = if (clef2) instruction == .null or (instruction == .string and instruction.string.len == 0) else !truthy(instruction);
+    if (missing) instruction = .{ .string = id };
     const instr = try render(a, instruction);
     errdefer a.free(instr);
     var opts: std.ArrayList(Option) = .empty;
@@ -578,6 +582,14 @@ fn geluClosure(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload:
     return 0;
 }
 
+fn bindTrunk(io: std.Io, a: Allocator, dir: []const u8, qwen4: bool) !*plugin_config.Binding {
+    const table = if (qwen4) trunks[1].model.? else trunks[0].model.?;
+    const binding = try plugin_config.bindTable(io, a, dir, table) orelse return error.ClefUnsupportedBase;
+    // A decision reads the prompt once. Its media bill omits the GPU table and extra int8 banks.
+    if (qwen4) q4.declineAccelerators(&binding.parsed);
+    return binding;
+}
+
 pub const Engine = struct {
     allocator: Allocator,
     stream: S,
@@ -598,7 +610,9 @@ pub const Engine = struct {
         // The legacy parse alone: Clef's marker keeps the registry's claim off the pack, so the trunk is bound here.
         self.config = try model.parseConfigLegacy(io, a, dir);
         errdefer self.config.deinit(a);
-        if (!std.mem.startsWith(u8, self.config.model_type, "qwen3_5") or self.config.isMoe() or self.config.hadamard_block != 0) return error.ClefUnsupportedBase;
+        const qwen4 = self.config.isQwen4() and self.config.isMoe();
+        const qwen35 = std.mem.startsWith(u8, self.config.model_type, "qwen3_5") and !self.config.isMoe();
+        if ((!qwen35 and !qwen4) or self.config.hadamard_block != 0) return error.ClefUnsupportedBase;
         const cfg_path = try std.fmt.allocPrint(a, "{s}/joint_head_config.json", .{dir});
         defer a.free(cfg_path);
         const f = try std.Io.Dir.openFileAbsolute(io, cfg_path, .{});
@@ -622,10 +636,10 @@ pub const Engine = struct {
             free(w.*);
             w.* = cast;
         }
-        self.tok = try tokenizer.loadTokenizer(io, a, dir);
+        self.tok = if (qwen4) try tokenizer.loadTokenizerAny(io, a, dir) else try tokenizer.loadTokenizer(io, a, dir);
         errdefer self.tok.deinit();
         if (self.tok.definedVocabSize() > self.config.vocab_size) return error.ClefVocabMismatch;
-        self.config.plugin = try plugin_config.bindTable(io, a, dir, qwen3_5_table) orelse return error.ClefUnsupportedBase;
+        self.config.plugin = try bindTrunk(io, a, dir, qwen4);
         // The vision tower's tensors (the plugin never reads them).
         self.weights = model.Weights.init(a);
         errdefer self.weights.deinit();
@@ -654,8 +668,8 @@ pub const Engine = struct {
         self.allocator.destroy(self);
     }
 
-    pub fn parseQuestions(_: *const Engine, a: Allocator, questions: V, max_questions: usize) !Questions {
-        return Questions.init(a, questions, max_questions);
+    pub fn parseQuestions(self: *const Engine, a: Allocator, questions: V, max_questions: usize) !Questions {
+        return Questions.init(a, questions, max_questions, self.config.isQwen4());
     }
 
     fn imagePreproc(self: *const Engine) chat.VisionPreproc {
@@ -726,15 +740,6 @@ pub const Engine = struct {
             embeddings[i] = try media_ops.own(try tower.forward(pixels, im.grid_h, im.grid_w));
             grids[i] = .{ .t = 1, .h = im.grid_h, .w = im.grid_w };
         }
-        const positions = try a.alloc(i32, 3 * ids.len);
-        defer a.free(positions);
-        var delta: i32 = 0;
-        {
-            var ri = try mrope.getRopeIndex(a, ids, grids, &.{}, self.config.image_token_id, self.config.video_token_id, self.config.vision_start_token_id, self.config.qv_merge);
-            defer ri.deinit();
-            for (0..3) |axis| @memcpy(positions[axis * ids.len ..][0..ids.len], ri.pos[axis]);
-            delta = ri.delta;
-        }
         var cache = try cache_mod.KVCache.init(a, self.config.num_hidden_layers);
         defer cache.deinit();
         const entries = try a.alloc(entry_mod.SSMCacheEntry, self.config.num_hidden_layers);
@@ -749,14 +754,24 @@ pub const Engine = struct {
         }
         var offset: usize = 0;
         var ctx = self.xfm.defaultCtx();
+        defer @import("../../engines/mlx/plugin/settle.zig").release(&self.xfm, &ctx);
         ctx.cache = &cache;
         ctx.ssm_entries = entries;
         ctx.moe_seq_offset = &offset;
         ctx.capture_hidden = null;
         ctx.skip_lm_head = true;
-        ctx.mrope_pos = positions;
-        ctx.mrope_total = ids.len;
-        ctx.mrope_delta = delta;
+        // Text-only Qwen4 uses ordinary RoPE and need not declare an M-RoPE spectrum.
+        const use_table = images.len != 0 or !self.config.isQwen4();
+        const positions = try a.alloc(i32, if (use_table) 3 * ids.len else 0);
+        defer a.free(positions);
+        if (use_table) {
+            var ri = try mrope.getRopeIndex(a, ids, grids, &.{}, self.config.image_token_id, self.config.video_token_id, self.config.vision_start_token_id, self.config.qv_merge);
+            defer ri.deinit();
+            for (0..3) |axis| @memcpy(positions[axis * ids.len ..][0..ids.len], ri.pos[axis]);
+            ctx.mrope_pos = positions;
+            ctx.mrope_total = ids.len;
+            ctx.mrope_delta = ri.delta;
+        }
         if (images.len != 0) {
             ctx.vision_embeddings = try media_ops.cat(embeddings, 1);
         }
@@ -936,7 +951,7 @@ test "clef: rendering, option ordering and confidence follow the joint schema co
     const a = std.testing.allocator;
     const p = try djson.parseRequestJson(a, "{\"q\":{\"type\":\"choice\",\"criteria\":{\"z\":null,\"a\":{\"z\":2,\"a\":\"é\"}}},\"s\":{\"type\":\"score\",\"criteria\":[\"low\",\"high\"]}}");
     defer p.deinit();
-    var qs = try Questions.init(a, p.value, 64);
+    var qs = try Questions.init(a, p.value, 64, false);
     defer qs.deinit(a);
     try std.testing.expectEqualStrings("q", qs.qs[0].instruction);
     try std.testing.expectEqualStrings("{\"description\":{\"a\":\"é\",\"z\":2},\"option_id\":\"a\"}", qs.qs[0].options[0].text);
@@ -954,12 +969,32 @@ test "clef: rendering, option ordering and confidence follow the joint schema co
     try std.testing.expectEqual(@as(f64, 0.75), s.get("confidence").?.float);
 }
 
+test "clef: only null and empty string instructions fall back to the field id in Clef-2" {
+    const a = std.testing.allocator;
+    const p = try djson.parseRequestJson(a,
+        \\{"a":{"type":"noul","instructions":false},"b":{"type":"noul","instructions":0},
+        \\ "c":{"type":"noul","instructions":[]},"d":{"type":"noul","instructions":{}},
+        \\ "e":{"type":"noul","instructions":null},"f":{"type":"noul","instructions":""}}
+    );
+    defer p.deinit();
+    var engine: Engine = undefined;
+    engine.config.model_type = "qwen4_exp";
+    var qs = try engine.parseQuestions(a, p.value, 64);
+    defer qs.deinit(a);
+    for (qs.qs, [_][]const u8{ "false", "0", "[]", "{}", "e", "f" }) |q, want|
+        try std.testing.expectEqualStrings(want, q.instruction);
+    engine.config.model_type = "qwen3_5";
+    var legacy = try engine.parseQuestions(a, p.value, 64);
+    defer legacy.deinit(a);
+    for (legacy.qs) |q| try std.testing.expectEqualStrings(q.id, q.instruction);
+}
+
 test "clef: reject malformed schemas before inference" {
     const a = std.testing.allocator;
     for ([_][]const u8{ "{\"q\":{\"type\":\"choice\",\"criteria\":[]}}", "{\"q\":{\"type\":\"score\",\"criteria\":{}}}", "{\"q\":{\"type\":\"noul\",\"criteria\":2}}", "{\"q\":null}", "{}" }) |body| {
         const p = try djson.parseRequestJson(a, body);
         defer p.deinit();
-        if (Questions.init(a, p.value, 64)) |result| {
+        if (Questions.init(a, p.value, 64, false)) |result| {
             var qs = result;
             qs.deinit(a);
             return error.ExpectedInvalidSchema;
@@ -970,7 +1005,7 @@ test "clef: reject malformed schemas before inference" {
 fn checkSchemaAllocation(a: Allocator) !void {
     const parsed = try djson.parseRequestJson(a, "{\"q\":{\"type\":\"choice\",\"criteria\":{\"a\":null,\"b\":\"second\"}},\"s\":{\"type\":\"score\",\"criteria\":[\"low\",\"high\"]}}");
     defer parsed.deinit();
-    var qs = try Questions.init(a, parsed.value, 64);
+    var qs = try Questions.init(a, parsed.value, 64, false);
     defer qs.deinit(a);
     var answer: std.ArrayList(u8) = .empty;
     defer answer.deinit(a);
@@ -1003,7 +1038,7 @@ test "clef: live joint head agrees with the published MLX loader" {
     defer a.free(body);
     const p = try djson.parseRequestJson(a, body);
     defer p.deinit();
-    var qs = try Questions.init(a, p.value.object.get("questions").?, 64);
+    var qs = try engine.parseQuestions(a, p.value.object.get("questions").?, 64);
     defer qs.deinit(a);
     var enc = try encode(a, &engine.tok, p.value.object.get("state").?, qs.qs, &.{}, MAX_LENGTH, true);
     defer enc.deinit(a);
@@ -1058,7 +1093,7 @@ test "clef: live joint head agrees with the published MLX loader" {
     defer a.free(request);
     const image_req = try djson.parseRequestJson(a, request);
     defer image_req.deinit();
-    var image_qs = try Questions.init(a, image_req.value.object.get("questions").?, 64);
+    var image_qs = try engine.parseQuestions(a, image_req.value.object.get("questions").?, 64);
     defer image_qs.deinit(a);
     const image_response = try engine.predict(a, "clef", image_req.value.object.get("state").?, &image_qs, MAX_LENGTH, true, &.{image});
     defer a.free(image_response);
@@ -1104,4 +1139,53 @@ test "clef: the served qwen3_5 trunk's hidden rows are bit-equal to the engine's
     var tape = try tape_mod.Tape.player(@embedFile("fixtures/trunk.tape"));
     try tape.expectNext(h, false);
     try tape.expectDone();
+}
+
+test "clef: qwen4_exp decisions use host gather and decline extra banks in every launch mode" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpu = @import("../qwen4_exp/ple_gpu.zig");
+    const w8 = @import("../../sdk/blocks/dit/w8a8.zig");
+    const int8 = @import("../qwen4_exp/w8a8.zig");
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try @import("../qwen4_exp/ple_table.zig").writeBf16Fixture(&td);
+    try td.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"model_type":"qwen4_moe","hidden_size":2048,"num_hidden_layers":40,"num_experts":256,"num_experts_per_tok":8,
+        \\ "moe_intermediate_size":512,"shared_expert_intermediate_size":512,"full_attention_interval":4,
+        \\ "num_key_value_heads":2,"linear_num_key_heads":16,"linear_num_value_heads":32,
+        \\ "ple_layer_ids":[2],"ple_embed_dim":4,"ngram_size":2,
+        \\ "heads_per_ngram":1,"ngram_vocab_size_base":2,"make_ngram_vocab_size_divisible_by":3,"split_ngram_parts":2}
+    });
+    try td.dir.writeFile(io, .{ .sub_path = "joint_head.safetensors", .data = "head" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try td.dir.realPath(io, &buf)];
+    const text = (try plugin_config.bindTable(io, a, path, trunks[1].model.?)).?;
+    defer text.destroy(a);
+    const bound = try bindTrunk(io, a, path, true);
+    defer bound.destroy(a);
+    var chat_mc = try @import("../qwen4_exp/model_config.zig").toModelConfig(a, q4.of(&text.parsed), path);
+    defer chat_mc.deinit(a);
+    var mc = try @import("../qwen4_exp/model_config.zig").toModelConfig(a, q4.of(&bound.parsed), path);
+    defer mc.deinit(a);
+    const fs = @import("../../sdk/util/pack_dir.zig").FsPackDir{ .io = io, .root = td.dir };
+    const dir = fs.packDir();
+    const total = dir.fileBytes("a.safetensors") + dir.fileBytes("b.safetensors") + 4;
+    const saved = gpu.pleGpu().mode;
+    defer gpu.pleGpu().mode = saved;
+    for ([_]gpu.Mode{ .auto, .on, .off }) |mode| {
+        gpu.pleGpu().mode = mode;
+        try std.testing.expectEqual(mode, gpu.modeFor(&chat_mc));
+        try std.testing.expectEqual(gpu.Mode.off, gpu.modeFor(&mc));
+        try std.testing.expectEqual(total - mc.embedded_ple_payload_bytes.?, @import("config.zig").billLoad(&dir, &.{ .ram_total = 512 << 30, .gpu_working_set = 400 << 30 }));
+    }
+    const nax = w8.nax_override;
+    defer w8.nax_override = nax;
+    w8.nax_override = true;
+    const saved_int8 = w8.w8a8State().qwen4;
+    defer w8.w8a8State().qwen4 = saved_int8;
+    w8.w8a8State().qwen4 = .experts;
+    try std.testing.expectEqual(w8.Qwen4Mode.experts, int8.requested(q4.of(&text.parsed), ""));
+    try std.testing.expectEqual(w8.Qwen4Mode.off, int8.requested(q4.of(&bound.parsed), ""));
 }

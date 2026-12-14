@@ -32,6 +32,10 @@ pub inline fn pleGpu() *PleGpuState {
     return pleGpu_shared.get();
 }
 
+pub fn modeFor(config: *const @import("../../sdk/config/model.zig").ModelConfig) Mode {
+    return if (config.accel_declined) .off else pleGpu().mode;
+}
+
 pub const Budget = struct {
     page: usize,
     max_buffer: u64,
@@ -200,7 +204,7 @@ pub fn load(table: *qwen4.NgramTable, mode: Mode, model_bytes: u64, ctx_room: u6
     const len: usize = if (src) |e| @intCast(e.repackedLen()) else if (table.fmt == .ggml) table.rows * table.row_bytes else table.map.len;
     const arm = chooseArm(mode, table.bits, base, len, b);
     if (arm == .off) {
-        log.info("[qwen4] ple gather: cpu (--no-ple-gpu; the GPU gather keeps the {d:.1} GB table resident)\n", .{gb(len)});
+        log.info("[qwen4] ple gather: cpu (GPU gather disabled, would keep the {d:.1} GB table resident)\n", .{gb(len)});
         return null;
     }
     if (arm == .auto_tight) {
