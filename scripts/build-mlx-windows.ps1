@@ -60,7 +60,19 @@ foreach ($p in $patches) {
     if ($p.Name -like "mlxc-*") {
         # Reset what the patch touches first, so an edited patch replaces the old one in a tree that built before.
         $files = git -C $Mlxc apply --numstat $p.FullName | ForEach-Object { ($_ -split "`t")[2] }
-        git -C $Mlxc checkout -- $files
+        foreach ($f in $files) {
+            if (-not $f) { continue }
+            $ErrorActionPreference = "Continue"
+            git -C $Mlxc ls-files --error-unmatch -- $f 2>$null | Out-Null
+            $tracked = ($LASTEXITCODE -eq 0)
+            $ErrorActionPreference = "Stop"
+            if ($tracked) {
+                git -C $Mlxc checkout -- $f
+            } else {
+                $target = Join-Path $Mlxc $f
+                if (Test-Path $target) { Remove-Item -Force $target }
+            }
+        }
         Apply-Patch $Mlxc $p.FullName
     } else {
         Apply-Patch $Mlx $p.FullName
