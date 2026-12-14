@@ -19,7 +19,6 @@ const sampleResidual = @import("../sampling/spec_sampling.zig").sampleResidual;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
 
-
 /// Result of one `nextDrafter` step. Same shape as PLD's result so the
 /// outer wrapper can share token-emit / EOS-check logic.
 pub const DrafterStepResult = struct {
@@ -319,6 +318,14 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
         try mlx.check(mlx.mlx_array_eval(verify_argmax.lazy()));
     }
 
+    // The rejected position's distribution, kept for the correction below:
+    // the same deterministic function of the same row, so recomputing it is
+    // pure tax. Reused only while no later position was evaluated after it.
+    var saved_p: mlx.mlx_array = .{ .ctx = null };
+    defer if (saved_p.ctx != null) {
+        _ = mlx.mlx_array_free(saved_p);
+    };
+    var saved_k: u32 = 0;
     var accepted: u32 = 0;
     if (stochastic) {
         // Stochastic verify (Leviathan et al. probability-ratio test).
@@ -329,11 +336,15 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
         var k: u32 = 0;
         while (k < m) : (k += 1) {
             const target_p = try probsAtLastPos(per_pos_logits.?[k], self.sampling, s);
-            defer _ = mlx.mlx_array_free(target_p);
             const p_draft = try probAt(target_p, drafts[k], s);
             const accept_prob: f32 = @min(1.0, p_draft);
             const u: f32 = self.prng.random().float(f32);
-            if (u >= accept_prob) break;
+            if (u >= accept_prob) {
+                saved_p = target_p;
+                saved_k = k;
+                break;
+            }
+            _ = mlx.mlx_array_free(target_p);
             accepted += 1;
         }
     } else {
@@ -367,8 +378,16 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
     // on partial accept per Leviathan et al).
     const next_pending: u32 = blk: {
         if (stochastic) {
-            const correction_logits = per_pos_logits.?[accepted];
-            const probs = try probsAtLastPos(correction_logits, self.sampling, s);
+            // The rejection row already holds this exact distribution
+            // unless the token budget moved `accepted` below it.
+            const probs = reuse: {
+                if (saved_p.ctx != null and saved_k == accepted) {
+                    const reused = saved_p;
+                    saved_p = .{ .ctx = null };
+                    break :reuse reused;
+                }
+                break :reuse try probsAtLastPos(per_pos_logits.?[accepted], self.sampling, s);
+            };
             defer _ = mlx.mlx_array_free(probs);
             if (accepted < m) {
                 const onehot = try pldOneHotRow(drafts[accepted], vl_shape[2], s);
