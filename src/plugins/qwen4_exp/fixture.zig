@@ -126,12 +126,13 @@ fn writeLayer(p: *Pack, comptime L: []const u8, li: usize, full: bool, with_ple:
     }
     try p.t.rand(L ++ ".mlp.gate.weight", .{li}, &.{ experts, hidden }, .BF16, 0.1);
     try p.t.rand(L ++ ".mlp.shared_expert_gate.weight", .{li}, &.{ 1, hidden }, .BF16, 0.1);
-    try p.proj(L ++ ".mlp.shared_expert.gate_proj", .{li}, &.{}, shared, hidden, 0.1);
-    try p.proj(L ++ ".mlp.shared_expert.up_proj", .{li}, &.{}, shared, hidden, 0.1);
-    try p.proj(L ++ ".mlp.shared_expert.down_proj", .{li}, &.{}, hidden, shared, 0.1);
-    try p.proj(L ++ ".mlp.switch_mlp.gate_proj", .{li}, &.{experts}, inter, hidden, 0.1);
-    try p.proj(L ++ ".mlp.switch_mlp.up_proj", .{li}, &.{experts}, inter, hidden, 0.1);
-    try p.proj(L ++ ".mlp.switch_mlp.down_proj", .{li}, &.{experts}, hidden, inter, 0.1);
+    const w = opts.expert_width;
+    try p.proj(L ++ ".mlp.shared_expert.gate_proj", .{li}, &.{}, w, hidden, 0.1);
+    try p.proj(L ++ ".mlp.shared_expert.up_proj", .{li}, &.{}, w, hidden, 0.1);
+    try p.proj(L ++ ".mlp.shared_expert.down_proj", .{li}, &.{}, hidden, w, 0.1);
+    try p.proj(L ++ ".mlp.switch_mlp.gate_proj", .{li}, &.{experts}, w, hidden, 0.1);
+    try p.proj(L ++ ".mlp.switch_mlp.up_proj", .{li}, &.{experts}, w, hidden, 0.1);
+    try p.proj(L ++ ".mlp.switch_mlp.down_proj", .{li}, &.{experts}, hidden, w, 0.1);
     if (opts.expert_scale) |v| try p.t.fill(L ++ ".mlp.switch_mlp.expert_scale", .{li}, &.{experts}, .BF16, v);
     if (opts.gate_expert_scale) |v| try p.t.fill(L ++ ".mlp.switch_mlp.gate_proj.expert_scale", .{li}, &.{experts}, .BF16, v);
     if (with_ple) {
@@ -164,6 +165,9 @@ pub const Opts = struct {
     nested_mtp: bool = false,
     /// Emit the MTP head tensors as dense BF16 even when the trunk is 4-bit quantized (e.g. raw HF MTP shard copied beside quantized trunk shards).
     dense_mtp: bool = false,
+    /// Every routed and shared expert's intermediate width: 128 splits across a pair of tensor ranks in whole
+    /// quantization groups (`shardUneven`).
+    expert_width: usize = inter,
 };
 
 fn writeMtpHead(p: *Pack, comptime M: []const u8, opts: Opts) !void {
@@ -201,6 +205,10 @@ pub fn filesWith(a: std.mem.Allocator, seed: u64, precision: Precision, opts: Op
     if (opts.vision) {
         const rope = try std.mem.replaceOwned(u8, a, cfg, "\"partial_rotary_factor\":0.25}", "\"partial_rotary_factor\":0.25,\"mrope_section\":[2,1,1],\"mrope_interleaved\":true}");
         cfg = try std.mem.concat(a, u8, &.{ "{\"image_token_id\":120,\"video_token_id\":123,\"vision_start_token_id\":121,\"vision_end_token_id\":122,\"vision_config\":{\"depth\":2,\"hidden_size\":32,\"num_heads\":2,\"intermediate_size\":64,\"patch_size\":16,\"out_hidden_size\":64},", rope[1..] });
+    }
+    if (opts.expert_width != inter) {
+        const widths = std.fmt.comptimePrint("\"moe_intermediate_size\":{d},\"shared_expert_intermediate_size\":{d}", .{ inter, shared });
+        cfg = try std.mem.replaceOwned(u8, a, cfg, widths, try std.fmt.allocPrint(a, "\"moe_intermediate_size\":{d},\"shared_expert_intermediate_size\":{d}", .{ opts.expert_width, opts.expert_width }));
     }
     if (p.q) cfg = try std.mem.concat(a, u8, &.{ cfg[0 .. cfg.len - 1], ",", quant_block, "}" });
     const out = try a.alloc(sdk.fixture.File, if (opts.dense) 2 else 3);
