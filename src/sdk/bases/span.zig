@@ -27,6 +27,13 @@ pub const Span = struct {
         return self.first + @as(u32, @intCast(j));
     }
 
+    /// The tensor a loader finds the pack's prefix by: the embedding, which a worker's span does not load, or its
+    /// first layer's input norm.
+    pub fn probe(self: Span, buf: []u8) []const u8 {
+        if (self.holdsEnds()) return "embed_tokens.weight";
+        return std.fmt.bufPrint(buf, "layers.{d}.input_layernorm.weight", .{self.first}) catch unreachable;
+    }
+
     /// Whether this span loads tensor `key`: a `layers.<i>.` tensor when `i` is one of its layers, any other tensor
     /// (embedding, final norm, head) when it holds the ends.
     pub fn keeps(self: Span, key: []const u8) bool {
@@ -34,6 +41,11 @@ pub const Span = struct {
         return i >= self.first and i - self.first < self.count;
     }
 };
+
+/// `DistHooks.plan` for a plugin whose spans the engine cuts (by free memory, `chooseSplits`).
+pub fn planByEngine(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+    return 0;
+}
 
 /// The `<i>` of a key's `layers.<i>.` component; null when it names no layer.
 fn layerIndex(key: []const u8) ?u32 {
@@ -56,6 +68,9 @@ test "Span: rank 0 keeps the ends and its layers, a worker only its own layers" 
     try std.testing.expect(!tail.keeps("model.embed_tokens.weight") and !tail.keeps("lm_head.weight"));
     try std.testing.expect(tail.keeps("language_model.model.layers.7.self_attn.q_proj.scales") and !tail.keeps("model.layers.2.input_layernorm.weight"));
     try std.testing.expectEqual(@as(u32, 4), tail.layer(1));
+    var pb: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("embed_tokens.weight", head.probe(&pb));
+    try std.testing.expectEqualStrings("layers.3.input_layernorm.weight", tail.probe(&pb));
     try std.testing.expectError(error.SpanOutOfRange, Span.of(&.{ .first = 6, .count = 3 }, total));
     try std.testing.expectError(error.SpanOutOfRange, Span.of(&.{ .first = 0, .count = 0 }, total));
     const whole: Span = try .of(null, total);

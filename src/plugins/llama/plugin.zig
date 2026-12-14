@@ -68,10 +68,6 @@ pub fn tpPlacement(c: *const config.Config, world_size: u32) bases.tp.TpPlacemen
     });
 }
 
-fn distPlanStub(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
-    return 0;
-}
-
 fn distServe(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded(Dense) = @ptrCast(@alignCast(mp));
     return run_mod.tableServe(Dense, &m.base, f, out);
@@ -90,7 +86,7 @@ fn distSupportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
 }
 
 const dist_hooks: abi.DistHooks = .{
-    .plan = &distPlanStub,
+    .plan = &bases.span.planByEngine,
     .serve = &distServe,
     .supports_tensor = &distSupportsTensor,
     .supports_pipeline = &distSupportsPipeline,
@@ -140,8 +136,7 @@ pub const prefixes = [_][]const u8{ "model", "language_model.model", "model.lang
 pub fn loadDense(comptime D: type, ctx: *const abi.LoadCtx, comptime normOf: anytype) !*Loaded(D) {
     const c = config.of(ctx.parsed);
     var probe_buf: [64]u8 = undefined;
-    const probe = if (c.span.holdsEnds()) "embed_tokens.weight" else try std.fmt.bufPrint(&probe_buf, "layers.{d}.input_layernorm.weight", .{c.span.first});
-    var r = try loader.Reader.open(ctx, c.block_json, &prefixes, probe);
+    var r = try loader.Reader.open(ctx, c.block_json, &prefixes, c.span.probe(&probe_buf));
     defer r.close();
     const s = r.s;
 

@@ -47,5 +47,6 @@ test {
     _ = blocks.decoder_attention;
     _ = @import("reader.zig");
     _ = @import("tp_test.zig");
+    _ = span;
     _ = @import("../testing/cache_ops.zig");
 }

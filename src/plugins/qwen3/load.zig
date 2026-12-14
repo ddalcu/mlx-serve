@@ -187,10 +187,10 @@ pub fn join(r: *Reader, o: *Owned, parts: []const *Linear) !Joined {
 
 /// `weight_prefix`: the config's `preferred` when the checkpoint has its embedding there, else the first layout
 /// mlx-lm writes that it does have (the engine's `resolveWeightPrefix`).
-pub fn probePrefix(src: *const quant_abi.Source, preferred: []const u8) ?[]const u8 {
+pub fn probePrefix(src: *const quant_abi.Source, preferred: []const u8, leaf: []const u8) ?[]const u8 {
     for ([_][]const u8{ preferred, "language_model.model", "model.language_model", "model" }) |p| {
         var nb: [96]u8 = undefined;
-        const key = std.fmt.bufPrint(&nb, "{s}.embed_tokens.weight", .{p}) catch continue;
+        const key = std.fmt.bufPrint(&nb, "{s}.{s}", .{ p, leaf }) catch continue;
         if (src.tensor(key).ctx != null) return p;
     }
     return null;
