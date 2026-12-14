@@ -9,7 +9,7 @@ const Conn = @import("conn.zig").Conn;
 const finishDetailsField = @import("../chat/tools/pipeline.zig").finishDetailsField;
 const logHttpSseData = @import("respond.zig").logHttpSseData;
 const writeJsonString = @import("../../sdk/util/json_text.zig").write;
-const sendAnthropicEvent = @import("../api/anthropic.zig").sendAnthropicEvent;
+const sendAnthropicEvent = @import("server_root").http_routes.anthropic_api.sendAnthropicEvent;
 
 const DeltaFields = struct {
     role: ?[]const u8,

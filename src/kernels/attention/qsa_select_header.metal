@@ -25,3 +25,16 @@ inline void msv_qsa_hist_push(
     run = 1u;
   }
 }
+
+// A scan spans at most 1024 threads x 4 entries. Count greater and equal keys
+// together, then unpack before adding to the running totals across scans.
+inline uint2 msv_qsa_scan(uint gt, uint eq, uint lane, uint sg, uint nsg, threadgroup uint* sums) {
+  const uint counts = gt | (eq << 16);
+  const uint pre = metal::simd_prefix_exclusive_sum(counts);
+  const uint total = metal::simd_sum(counts);
+  if (lane == 0u) sums[sg] = total;
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  const uint group = lane < nsg ? sums[lane] : 0u;
+  const uint off = metal::simd_shuffle(metal::simd_prefix_exclusive_sum(group), sg);
+  return uint2(pre + off, metal::simd_sum(group));
+}

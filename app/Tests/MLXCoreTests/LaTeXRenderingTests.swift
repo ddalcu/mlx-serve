@@ -36,6 +36,21 @@ final class LaTeXRenderingTests: XCTestCase {
         XCTAssertEqual(LaTeXCopyText.string(from: rendered), source)
     }
 
+    func testStreamingReusesTheImageButKeepsEachSpellingForCopy() throws {
+        func render(_ raw: String, _ theme: LaTeXTheme = .light, _ size: CGFloat = 16) throws -> NSImage {
+            let result = try XCTUnwrap(InlineLaTeXRenderer.attributedAttachment(
+                latex: "x^2", raw: raw, theme: theme, fontSize: size
+            ))
+            XCTAssertEqual(LaTeXCopyText.string(from: result), raw)
+            let attachment = try XCTUnwrap(result.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment)
+            return try XCTUnwrap(attachment.image)
+        }
+        let first = try render("$x^2$")
+        XCTAssertTrue(try render(#"\(x^2\)"#) === first)
+        XCTAssertFalse(try render("$x^2$", .dark) === first)
+        XCTAssertGreaterThan(try render("$x^2$", .light, 24).size.height, first.size.height)
+    }
+
     func testInlineFormulaRendersInsideATableCell() {
         // Exercises the MarkdownTableView → renderInline path: a cell string
         // containing an inline LaTeX formula must produce an attachment with
@@ -73,17 +88,37 @@ final class LaTeXRenderingTests: XCTestCase {
         XCTAssertEqual(rendered.string, source)
     }
 
-    func testDisplayPreflightAcceptsMathAndRejectsMalformedTeX() {
-        XCTAssertTrue(DisplayLaTeXRenderer.canRender(
-            #"\int_0^1 x^2\,dx"#,
-            theme: .light,
-            fontSize: 20
-        ))
-        XCTAssertFalse(DisplayLaTeXRenderer.canRender(
-            #"\frac{"#,
-            theme: .light,
-            fontSize: 20
-        ))
+    func testDisplayLayout() throws {
+        func image(_ source: String) throws -> NSImage {
+            try XCTUnwrap(LaTeXRenderer.render(source, theme: .light, fontSize: 20, display: true)?.image, source)
+        }
+        let x = try image("x").size
+        for source in [
+            #"\int_0^1 x^2\,dx"#, #"\sum_{i=1}^n i"#, #"x_i^{j+1}"#,
+            #"\frac{-b\pm\sqrt{b^2-4ac}}{2a}"#, #"\begin{pmatrix}1&2\\3&4\end{pmatrix}"#,
+            #"\begin{align*}a &= b+c \\ d &= e\end{align*}"#,
+            #"\boxed{\left(\frac{1}{x}\right)^2}"#,
+        ] {
+            let size = try image(source).size
+            XCTAssertGreaterThan(size.height, x.height, source)
+            XCTAssertGreaterThan(size.width, x.width, source)
+        }
+        XCTAssertGreaterThan(try image(#"\frac{1}{\frac{2}{3}}"#).size.height,
+                             try image(#"\frac{1}{2}"#).size.height)
+    }
+
+    func testUnsupportedIncompleteAndExcessiveInputDeclinesTheWholeFormula() {
+        for source in [
+            "", "x^", "x^2^3", "x}", #"\frac{"#, #"\frac{1}"#, #"\sqrt{}"#,
+            #"\unknown{x}"#, #"\left(x"#, #"\begin{matrix}a\end{cases}"#,
+            #"\mathrm{x^2}"#, #"\!\!\!\!x+1"#,
+            String(repeating: "{", count: 100) + "x" + String(repeating: "}", count: 100),
+            String(repeating: "x", count: 10_000),
+        ] {
+            XCTAssertNil(LaTeXRenderer.render(source, theme: .light, fontSize: 20, display: true), source)
+        }
+        let source = #"Unknown $\unknown{x}$."#
+        XCTAssertEqual(MarkdownText.attributedString(for: source).string, source)
     }
 
     func testCopyRehydratesOnlyTheSelectedEquation() {

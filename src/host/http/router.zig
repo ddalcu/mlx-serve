@@ -49,11 +49,11 @@ const handleStatusPage = @import("../api/props.zig").handleStatusPage;
 const handleEmbeddings = @import("../api/embeddings.zig").handleEmbeddings;
 const handleTokenize = @import("../api/tokenize.zig").handleTokenize;
 const handleDetokenize = @import("../api/tokenize.zig").handleDetokenize;
-const handleChatCompletions = @import("../api/chat_completions.zig").handleChatCompletions;
-const chat_completions_api = @import("../api/chat_completions.zig");
-const completions_api = @import("../api/completions.zig");
-const anthropic_api = @import("../api/anthropic.zig");
-const handleCompletions = @import("../api/completions.zig").handleCompletions;
+const handleChatCompletions = chat_completions_api.handleChatCompletions;
+pub const chat_completions_api = @import("../api/chat_completions.zig");
+pub const completions_api = @import("../api/completions.zig");
+pub const anthropic_api = @import("../api/anthropic.zig");
+const handleCompletions = completions_api.handleCompletions;
 const handleCacheImport = @import("../api/cache_transfer.zig").handleCacheImport;
 const handleCacheExportRoute = @import("../api/cache_transfer.zig").handleExportRoute;
 const cache_rdma = @import("../api/cache_rdma.zig");
@@ -86,12 +86,13 @@ const sendUnauthorized = @import("auth.zig").sendUnauthorized;
 const sendEnsureLoadedError = @import("errors.zig").sendEnsureLoadedError;
 const sendErrorResponse = @import("errors.zig").sendErrorResponse;
 const ablation = @import("../api/ablation.zig");
-const sendAnthropicError = @import("../api/anthropic.zig").sendAnthropicError;
-const handleAnthropicMessages = @import("../api/anthropic.zig").handleAnthropicMessages;
-const handleResponsesGet = @import("../api/responses/handler.zig").handleResponsesGet;
-const handleResponsesDelete = @import("../api/responses/handler.zig").handleResponsesDelete;
-const handleResponsesCompact = @import("../api/responses/handler.zig").handleResponsesCompact;
-const handleResponses = @import("../api/responses/handler.zig").handleResponses;
+const sendAnthropicError = anthropic_api.sendAnthropicError;
+const handleAnthropicMessages = anthropic_api.handleAnthropicMessages;
+pub const responses = @import("../api/responses/handler.zig");
+const handleResponsesGet = responses.handleResponsesGet;
+const handleResponsesDelete = responses.handleResponsesDelete;
+const handleResponsesCompact = responses.handleResponsesCompact;
+const handleResponses = responses.handleResponses;
 const handleResponsesWebSocket = @import("../api/responses/ws.zig").handleResponsesWebSocket;
 
 /// Every path `handleConnection` dispatches. Kept beside the chain rather than
@@ -586,6 +587,7 @@ pub fn handleConnection(
     // The request's adapter, off the RAW client string (the resolution below maps an alias to its base
     // entry): every submit surface reads it off the conn.
     stream.adapter_id = request_model.adapterIdFor(registry, requested_model_id, path);
+    stream.fallback_from = null;
     switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested_model_id, path)) {
         .id => |id| requested_model_id = id,
         .unknown_path => {
@@ -600,6 +602,7 @@ pub fn handleConnection(
                 return;
             }
             if (routeExists(path) and registry.default_id.len > 0) noteModelFallback(method, path, requested_model_id, registry.default_id);
+            if (requested_model_id.len > 0) stream.fallback_from = requested_model_id;
             requested_model_id = "";
         },
     }
@@ -1519,4 +1522,62 @@ test "an unknown model id logs at info the first time it is seen, at debug after
     try std.testing.expect(!seen.firstSight("gpt-4o"));
     try std.testing.expect(!seen.firstSight("gpt-4o"));
     try std.testing.expect(seen.firstSight("claude-3-opus"));
+}
+
+test {
+    _ = @import("../api/request_options.zig");
+    _ = @import("../api/admission.zig");
+    _ = @import("../api/anthropic.zig");
+    _ = @import("../api/anthropic_stream.zig");
+    _ = @import("../api/audio.zig");
+    _ = @import("../api/chat_completions.zig");
+    _ = @import("../api/cache_transfer.zig");
+    _ = @import("../api/cache_rdma.zig");
+    _ = @import("../api/chat_stream.zig");
+    _ = @import("../api/completions.zig");
+    _ = @import("../api/embeddings.zig");
+    _ = @import("../api/format.zig");
+    _ = @import("../api/logprobs.zig");
+    _ = @import("../api/media_gate.zig");
+    _ = @import("../api/models.zig");
+    _ = @import("../api/ollama_routes.zig");
+    _ = @import("../api/props.zig");
+    _ = @import("../api/recall.zig");
+    _ = @import("../api/request_model.zig");
+    _ = @import("../api/request_text.zig");
+    _ = @import("../api/responses/envelope.zig");
+    _ = @import("../api/responses/events.zig");
+    _ = responses;
+    _ = @import("../api/responses/store.zig");
+    _ = @import("../api/responses/ws.zig");
+    _ = @import("../api/sampling.zig");
+    _ = @import("../api/submit.zig");
+    _ = @import("../api/tokenize.zig");
+    _ = @import("../chat/reasoning/request.zig");
+    _ = @import("../chat/stops.zig");
+    _ = @import("../chat/tools/pipeline.zig");
+    _ = @import("auth.zig");
+    _ = @import("conn.zig");
+    _ = @import("errors.zig");
+    _ = @import("listen.zig");
+    _ = @import("request.zig");
+    _ = @import("respond.zig");
+    _ = @import("sse.zig");
+    _ = @import("../lan/http.zig");
+    _ = @import("../launch/http.zig");
+    _ = @import("../media/decode.zig");
+    _ = @import("../media/encode.zig");
+    _ = @import("../media/placeholders.zig");
+    _ = @import("../media/prepare.zig");
+    _ = @import("../media/request_media.zig");
+    _ = @import("../media_jobs/http.zig");
+    _ = @import("../registry/memory_ceiling.zig");
+    _ = @import("../../mlx/state.zig");
+    _ = @import("../../plugins/deepseek_v4/bill.zig");
+    _ = @import("../../plugins/deepseek_v41/bill.zig");
+    _ = @import("../../plugins/lfm2/media.zig");
+    _ = @import("../../plugins/nemotron_h/media.zig");
+    _ = @import("../../plugins/qwen3_5/minicpm_media.zig");
+    _ = @import("../../plugins/qwen4_exp/bill.zig");
+    _ = @import("../media/qwen_mrope.zig");
 }

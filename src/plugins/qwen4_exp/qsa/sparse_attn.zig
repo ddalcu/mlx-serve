@@ -1616,7 +1616,7 @@ test "qsa sparse attn: the quantized kernel source is pinned" {
     // A change to these bytes owes an old-vs-new bit-identity run of the split outputs (pacc, pml).
     try std.testing.expectEqual(@as(usize, 8886), QSA_ATTN_Q_SOURCE.len);
     try std.testing.expectEqual(@as(u32, 2181800867), std.hash.Crc32.hash(QSA_ATTN_Q_SOURCE));
-    try std.testing.expectEqual(@as(u32, 4256800642), std.hash.Crc32.hash(QSA_ATTN_MERGE_SOURCE));
+    try std.testing.expectEqual(@as(u32, 3647604178), std.hash.Crc32.hash(QSA_ATTN_MERGE_SOURCE));
 }
 
 test "qsa sparse attn: the width gate, the kill switch and the quant preconditions all decline cleanly" {

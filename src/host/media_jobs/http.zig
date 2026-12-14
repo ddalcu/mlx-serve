@@ -12,6 +12,7 @@ const http_server = @import("../http/server.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
+const sendWrongModel = @import("../http/errors.zig").sendWrongModel;
 
 /// Media-generation job payload. Carries the connection + body + resolved
 /// model into the inference thread, where `genJobRun` runs the actual
@@ -65,7 +66,7 @@ pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, 
         return;
     };
     if (!PluginEngine.serves(lm.media_plugin, route.modality())) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Target model does not support this modality. Load the matching image/audio/video/3D/decision model and target it by id.", 400);
+        try sendWrongModel(allocator, stream, "Target model does not support this modality. Load the matching image/audio/video/3D/decision model and target it by id.", 400);
         return;
     }
     var job = GenJob{ .allocator = allocator, .conn = stream, .body = body, .lm = lm, .route = route };

@@ -98,6 +98,7 @@ pub const Trunk = struct {
     /// when tombstoned rows are retained in place to avoid tail-shrink Metal buffer-pool misses.
     ssm_row_map: mlx.mlx_array = .{ .ctx = null },
     ssm_state_cap: c_int = 0,
+    solo_decode: bool = false,
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,

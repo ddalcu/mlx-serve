@@ -31,7 +31,7 @@ const testing = std.testing;
 /// The block geometry the score tests run at (Qwen3.8-Flash-Next's).
 const blocks4: Blocks = .{ .size = 4, .top_k = 512 };
 
-pub const QsaScoreLayout = enum(u8) { base = 0, h4 = 1 };
+pub const QsaScoreLayout = enum(u8) { base = 0, h4 = 1, joined = 2 };
 
 pub var qsa_score_probe_flip_override: bool = false;
 pub var qsa_score_layout_override: ?QsaScoreLayout = null;
@@ -112,7 +112,10 @@ pub fn qsaPooledRowContiguous(pooled: mlx.mlx_array) bool {
 }
 
 pub fn qsaScoreLayoutFor(rows: c_int) QsaScoreLayout {
-    if (qsa_score_layout_override) |v| return v;
+    if (qsa_score_layout_override) |v| {
+        if (v != .joined or rows <= 8) return v;
+    }
+    if (rows <= 8) return .joined;
     return if (rows >= 128) .h4 else .base;
 }
 
@@ -121,6 +124,7 @@ pub fn qsaScoreNsg(layout: QsaScoreLayout) c_int {
 }
 
 pub fn qsaScoreRowsPerTg(layout: QsaScoreLayout, nsg: c_int) c_int {
+    if (layout == .joined) return 8;
     return nsg * (if (layout == .h4) @as(c_int, 16) else 4);
 }
 
@@ -130,18 +134,14 @@ pub fn qsaScoreNslab(nb: c_int) u32 {
     return @intCast(@divTrunc(nb + QSA_SCORE_SLAB_BLOCKS - 1, QSA_SCORE_SLAB_BLOCKS));
 }
 
-/// One threadgroup per (row-group, slab): direct-tensor cooperative matmul2d holds no
-/// persistent Q register tile across slabs, so exposing every slab to the GPU scheduler
-/// gives full occupancy with zero threadgroup memory.
+/// Each group owns one slab. The joined layout launches all four heads together.
 pub fn qsaScoreNsh(nslab: u32) u32 {
     return @max(@as(u32, 1), nslab);
 }
 
 pub const QSA_SCORE_KERNEL_HEADER = @import("../kv_quant_attn.zig").QSA_SCORE_KERNEL_HEADER;
 
-// Cooperative MPP matmul2d over direct Q and POOL tensor views (zero threadgroup memory,
-// zero barriers). K stays 8 ascending 16-deep `op.run` calls: that is the stock tf32
-// GEMM's order and the bit-identity contract for `qsaScoreFused`.
+// All layouts preserve the stock tf32 GEMM order of eight 16-deep K steps.
 pub const QSA_SCORE_KERNEL_SOURCE = kernelSource("kernels/attention/qsa_score.metal");
 // Pure-SIMD narrow decode/verify kernel (S <= 4, NAX long-context): sums across 16 lanes
 // via a 4-step `simd_shuffle_xor` butterfly (within 1e-3 f32 of `qsaScoreFused`, not bit-identical).
@@ -150,6 +150,10 @@ pub const QSA_SCORE_NARROW_SOURCE = kernelSource("kernels/attention/qsa_score_na
 pub const QSA_SCORE_NARROW_MAX_ROWS: c_int = 4;
 pub const QSA_SCORE_NARROW_NSG: c_int = 4;
 pub const QSA_SCORE_NARROW_BPS: c_int = 8;
+
+pub fn narrowBlocksPerStep(gpu: device.Device) c_int {
+    return if (gpu.nax and gpu.dies == 2) 1 else QSA_SCORE_NARROW_BPS;
+}
 /// Minimum pooled blocks where pure-SIMD narrow scoring beats NAX matmul2d on M5+ (~64K ctx).
 pub const QSA_SCORE_NARROW_NAX_MIN_NB: c_int = 16384;
 
@@ -222,7 +226,7 @@ fn qsaScoreFusedFillConfig(config: mlx.mlx_fast_metal_kernel_config, rows: c_int
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, nsh * nsg * 32, ngrp, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, nsg * 32, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSGVAL", nsg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "USEH4VAL", if (layout == .h4) 1 else 0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "LAYOUT", @backingInt(layout)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SLABVAL", QSA_SCORE_SLAB_BLOCKS));
 }
 
@@ -263,7 +267,7 @@ fn qsaScoreFusedDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_ar
     if (qsa_score_engaged_bits.take(qsaWidthBucket(rows))) {
         log.info(
             "[qsa-score] engaged (S={d} nb={d} layout={s} nsg={d} nsh={d})\n",
-            .{ rows, nb, if (layout == .h4) "h4" else "base", nsg, nsh },
+            .{ rows, nb, @tagName(layout), nsg, nsh },
         );
     }
     return out;
@@ -287,7 +291,7 @@ fn qsaScoreFusedProbeLayout(s: mlx.mlx_stream, rows: c_int, nb: c_int) bool {
     }
     if (mlx.mlx_array_eval(got) != 0 or mlx.mlx_array_eval(want) != 0) return false;
     if (!qsaProbeBitEqual(s, got, want)) {
-        log.info("[qsa-score] disabled: probe mismatch ({s})\n", .{if (rows >= 128) "h4" else "base"});
+        log.info("[qsa-score] disabled: probe mismatch ({s})\n", .{@tagName(qsaScoreLayoutFor(rows))});
         return false;
     }
     return true;
@@ -307,6 +311,7 @@ fn qsaScoreFusedRunProbe() bool {
         log.info("[qsa-score] disabled: {s}\n", .{@errorName(e)});
         return false;
     };
+    if (!qsaScoreFusedProbeLayout(s, 3, 700)) return false;
     if (!qsaScoreFusedProbeLayout(s, 16, 700)) return false;
     if (!qsaScoreFusedProbeLayout(s, 128, 700)) return false;
     return true;
@@ -357,7 +362,8 @@ pub fn qsaScoreNarrow(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array
     if (!qsaPooledRowContiguous(pooled)) return null;
     const rows = qs[2];
     const nb = ps[1];
-    const blocks_per_tg = QSA_SCORE_NARROW_NSG * 2 * QSA_SCORE_NARROW_BPS;
+    const bps = narrowBlocksPerStep(device.device());
+    const blocks_per_tg = QSA_SCORE_NARROW_NSG * 2 * bps;
     const ntg = @divTrunc(nb + blocks_per_tg - 1, blocks_per_tg);
     const kernel = try getQsaScoreNarrowKernel();
     const config = mlx.mlx_fast_metal_kernel_config_new();
@@ -368,7 +374,7 @@ pub fn qsaScoreNarrow(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, QSA_SCORE_NARROW_NSG * 32, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", QSA_SCORE_NARROW_NSG));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SVAL", rows));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BPS", QSA_SCORE_NARROW_BPS));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BPS", bps));
     const inputs_arr = [_]mlx.mlx_array{ q, pooled };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -380,7 +386,7 @@ pub fn qsaScoreNarrow(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
     if (!qsa_score_narrow_logged) {
         qsa_score_narrow_logged = true;
-        log.info("[qsa-score-narrow] engaged (S={d} nb={d} nsg={d} bps={d})\n", .{ rows, nb, QSA_SCORE_NARROW_NSG, QSA_SCORE_NARROW_BPS });
+        log.info("[qsa-score-narrow] engaged (S={d} nb={d} nsg={d} bps={d})\n", .{ rows, nb, QSA_SCORE_NARROW_NSG, bps });
     }
     return out;
 }
@@ -566,7 +572,8 @@ test "qsa score kernel: fused score sheet is bit-identical to the composed chain
             defer _ = mlx.mlx_array_free(k32t);
             const want = try qsaScoreSheetComposed(s, q, k32t);
             defer _ = mlx.mlx_array_free(want);
-            for (layouts) |layout| {
+            for (std.enums.values(QsaScoreLayout)) |layout| {
+                if (layout == .joined and rows > 8) continue;
                 qsa_score_layout_override = layout;
                 const got = (try qsaScoreFused(s, q, pooled)) orelse return error.ScoreKernelDeclined;
                 defer _ = mlx.mlx_array_free(got);
@@ -829,8 +836,17 @@ test "qsa score kernel: TF32 off declines" {
     try testing.expect(!qsaScoreFusedEligible(1, 4, 128, .bfloat16, .bfloat16));
 }
 
+test "qsa score narrow: spread blocks across the two NAX dies" {
+    try testing.expectEqual(1, narrowBlocksPerStep(.{ .nax = true, .dies = 2 }));
+    try testing.expectEqual(8, narrowBlocksPerStep(.{ .nax = true }));
+    try testing.expectEqual(8, narrowBlocksPerStep(.{ .dies = 2 }));
+}
+
 test "qsa score fused: sizing policy" {
-    try testing.expectEqual(QsaScoreLayout.base, qsaScoreLayoutFor(1));
+    const short = qsaScoreLayoutFor(1);
+    try testing.expectEqual(short, qsaScoreLayoutFor(8));
+    try testing.expectEqual(@as(c_int, 8), qsaScoreRowsPerTg(short, qsaScoreNsg(short)));
+    try testing.expectEqual(QsaScoreLayout.base, qsaScoreLayoutFor(9));
     try testing.expectEqual(QsaScoreLayout.base, qsaScoreLayoutFor(127));
     try testing.expectEqual(QsaScoreLayout.h4, qsaScoreLayoutFor(128));
     try testing.expectEqual(@as(c_int, 4), qsaScoreNsg(.base));

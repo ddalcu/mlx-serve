@@ -121,9 +121,32 @@ pub fn writeUnitRoots(b: *std.Build, groups: []const []const []const u8) []const
     return paths;
 }
 
-/// `-Dunits` plugin groups packed so plugins that compile the same SDK code share an object, each at most as costly as
-/// the largest round-robin group for 8, 4 and 3 groups: same longest compile, about half the code compiled in total.
-/// Regenerate with `scripts/unit_groups.py` when plugins come or go; a test names any plugin the table misses.
+/// Keep the two engine-dependent plugins together. Group the rest by shared SDK code and
+/// split media by workload so an edit to one family doesn't recompile all media backends.
+const families = [_][]const []const u8{
+    &.{ "clef", "qwen4_exp" },
+    &.{ "moss_image", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next" },
+    &.{ "bert", "d1", "embedding_gemma", "embedding_gemma2", "gemma3", "gemma4", "lfm2", "lfm3" },
+    &.{ "nemotron_diarization", "nemotron_h", "nemotron_transcribe" },
+    &.{ "flint", "gpt_oss", "inkling2", "k2_horizon", "laguna", "llama", "muse_glimmer", "spark2_5" },
+    &.{ "deepseek_v4", "deepseek_v41" },
+    &.{ "bailing_hybrid", "glm5_next" },
+    &.{ "hunyuan3d", "idol", "pixal3d", "trellis2" },
+    &.{ "flux2", "krea", "mage_flow", "ming_image", "qwen_image" },
+    &.{ "ltx", "minimax_h3", "minimax_h3_image" },
+    &.{ "kokoro", "ming_tts", "qwen3_tts" },
+    &.{ "acemusic", "acestep", "heartmula", "music3", "stable_audio3", "yue2" },
+};
+
+const group_tables = [_][]const []const []const u8{
+    &families,
+    &.{
+        families[0],                families[1], families[2] ++ families[3], families[4],
+        families[5] ++ families[6], families[7], families[8] ++ families[9], families[10] ++ families[11],
+    },
+} ++ packed_groups;
+
+// Smaller builds use the compact tables from scripts/unit_groups.py.
 const packed_groups = [_][]const []const []const u8{
     &.{
         &.{ "clef", "d1", "gemma3", "gemma4", "lfm2", "ltx", "moss_image", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next", "qwen4_exp" },
@@ -151,7 +174,7 @@ pub fn assignGroups(a: std.mem.Allocator, names: []const []const u8, max_groups:
         for (solo, names) |*s, *n| s.* = n[0..1];
         return solo;
     }
-    const table: []const []const []const u8 = for (packed_groups) |t| {
+    const table: []const []const []const u8 = for (group_tables) |t| {
         if (t.len <= max_groups) break t;
     } else &.{names};
     const groups = try a.alloc(std.ArrayList([]const u8), table.len);
@@ -611,7 +634,7 @@ test "build plugins: without -Dunits the registry is the full one" {
     try testing.expect(std.mem.indexOf(u8, src, "/plugin.zig\")") == null);
 }
 
-test "build plugins: every packed table holds every registered plugin once (else rerun scripts/unit_groups.py)" {
+test "build plugins: every group table holds every registered plugin once" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -625,13 +648,13 @@ test "build plugins: every packed table holds every registered plugin once (else
         try registered.append(a, f);
     }
     try testing.expect(registered.items.len > 0);
-    for (packed_groups) |table| {
+    for (group_tables) |table| {
         var count: usize = 0;
         for (table) |g| count += g.len;
         for (registered.items) |n| {
             var seen: usize = 0;
             for (table) |g| seen += @intFromBool(contains(g, n));
-            if (seen != 1) std.debug.print("plugin {s} is in {d} groups of a {d}-group packed table: rerun scripts/unit_groups.py\n", .{ n, seen, table.len });
+            if (seen != 1) std.debug.print("plugin {s} is in {d} groups of a {d}-group table: update families or regenerate the compact tables\n", .{ n, seen, table.len });
             try testing.expectEqual(@as(usize, 1), seen);
         }
         try testing.expectEqual(registered.items.len, count);
@@ -657,6 +680,32 @@ test "build plugins: assignGroups takes the largest packed table that fits and d
     try testing.expectEqual(@as(usize, 1), one.len);
     try testing.expectEqual(names.len, one[0].len);
     try testing.expectEqual(@as(usize, 0), (try assignGroups(a, &.{}, 4)).len);
+}
+
+test "build plugins: large builds keep independent plugin families in separate objects" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const names = [_][]const u8{ "qwen4_exp", "qwen3_5", "deepseek_v4", "deepseek_v41", "flux2", "idol", "ming_tts", "music3", "qwen_image", "trellis2", "kokoro" };
+    const groups = try assignGroups(arena.allocator(), &names, 8);
+    for (groups) |g| {
+        if (contains(g, "qwen4_exp")) try testing.expect(!contains(g, "qwen3_5"));
+        if (contains(g, "flux2")) {
+            try testing.expect(!contains(g, "idol"));
+            try testing.expect(!contains(g, "ming_tts"));
+        }
+    }
+}
+
+test "build plugins: spare cores isolate image, video, speech and music edits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const names = [_][]const u8{ "flux2", "krea", "ltx", "mage_flow", "ming_image", "minimax_h3", "minimax_h3_image", "qwen_image", "acemusic", "acestep", "heartmula", "kokoro", "ming_tts", "music3", "qwen3_tts", "stable_audio3", "yue2" };
+    const groups = try assignGroups(arena.allocator(), &names, 12);
+    try testing.expectEqual(@as(usize, 4), groups.len);
+    for (groups) |g| {
+        if (contains(g, "flux2")) try testing.expect(!contains(g, "ltx"));
+        if (contains(g, "music3")) try testing.expect(!contains(g, "ming_tts"));
+    }
 }
 
 test "build plugins: unitGroups uses the SDK-affinity packed groups for both Debug and ReleaseFast" {

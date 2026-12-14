@@ -14,7 +14,7 @@ const http_server = @import("../http/server.zig");
 
 const ServerConfig = http_server.ServerConfig;
 const configuredKvQuantFor = http_server.configuredKvQuantFor;
-const StreamMode = @import("chat_stream.zig").StreamMode;
+pub const StreamMode = enum { regular, pld, drafter, mtp };
 
 /// Adaptive spec-decode gate threshold. Per-request, we score the prompt's
 /// 3-gram repetition density; if `score < spec_gate_threshold` AND the user

@@ -14660,8 +14660,8 @@ test "failed and cancelled requests keep the restored module entry and its expor
         slot.legacy_gen = null;
         slot.ctx.plugin_slot = 1;
         slot.cached_tokens = 512;
-        var scheduler: @import("../scheduler.zig").Scheduler = undefined;
-        @import("../commit.zig").commitSlotIfApplicable(&scheduler, &slot);
+        var scheduler: @import("../../../host/gpu_thread/scheduler.zig").Scheduler = undefined;
+        @import("server_root").mlx_scheduler.commit.commitSlotIfApplicable(&scheduler, &slot);
         try testing.expectEqual(@as(usize, 0), snap.frees);
         const cpu = mlx.weightLoadStream();
         defer _ = mlx.mlx_stream_free(cpu);

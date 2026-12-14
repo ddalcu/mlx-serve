@@ -525,6 +525,19 @@ pub fn verifyQmm(
     bits: u32,
     group_size: u32,
 ) !?mlx.mlx_array {
+    return verifyQmmProjected(s, x, w, sc, bi, bits, group_size, false);
+}
+
+pub fn verifyQmmProjected(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    bi: mlx.mlx_array,
+    bits: u32,
+    group_size: u32,
+    solo_verify: bool,
+) !?mlx.mlx_array {
     if (!verifyQmmEnabled() or !mlx.streamIsGpu(s)) return null;
     // The plain-SIMD split-K/msg kernels carry byte-addressed 5/6/8-bit unpack,
     // but mixed-width adoption remains restricted to measured width/shape
@@ -569,9 +582,12 @@ pub fn verifyQmm(
     };
     switch (lane) {
         .none => return null,
-        // NAX m16 tile (M5-class): M 8..16 by default — past the plain-SIMD
-        // register cliff. Construction stays strictly behind the probe.
-        .nax => return try runVerifyQmmNax(s, x, w, sc, bi, bits, group_size, m, vqmmTileRows(tile, m), K, N, xd, xsh),
+        .nax => {
+            // Eight solo GDN rows fill a native tile without padding or slicing.
+            const compact = solo_verify and m == 8 and bits == 8 and K == 2048 and N == 8192;
+            const rows = if (compact) m else vqmmTileRows(tile, m);
+            return try runVerifyQmmNax(s, x, w, sc, bi, bits, group_size, m, rows, K, N, xd, xsh);
+        },
         // Huge-N (lm_head class): the tiny-tile split-K grid thrashes the
         // scheduler there (measured 2.1x stock at M=4) — route through the
         // wide multi-simdgroup tile instead (2-column tile at M=7).

@@ -271,35 +271,20 @@ if (used_tg_fast) {
       if (u > T) gt = 1u;
       else if (u == T) eq = 1u;
     }
-    const uint pg = metal::simd_prefix_exclusive_sum(gt);
-    const uint pe = metal::simd_prefix_exclusive_sum(eq);
-    const uint sg_g = metal::simd_sum(gt);
-    const uint sg_e = metal::simd_sum(eq);
-    if (lane == 0u) { sgs[sg] = sg_g; sgs[NSIMD + sg] = sg_e; }
-    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    uint off_g = 0u, off_e = 0u, tot_g = 0u, tot_e = 0u;
-    {
-      const uint a = (lane < NSIMD) ? sgs[lane] : 0u;
-      const uint b = (lane < NSIMD) ? sgs[NSIMD + lane] : 0u;
-      const uint pa = metal::simd_prefix_exclusive_sum(a);
-      const uint pb = metal::simd_prefix_exclusive_sum(b);
-      off_g = metal::simd_shuffle(pa, sg);
-      off_e = metal::simd_shuffle(pb, sg);
-      tot_g = metal::simd_sum(a);
-      tot_e = metal::simd_sum(b);
-    }
+    const uint2 scan = msv_qsa_scan(gt, eq, lane, sg, NSIMD, sgs);
+    const uint pg = scan.x & 0xffffu, pe = scan.x >> 16;
     if (gt != 0u) {
-      const uint pos = (run_gt + off_g + pg) + metal::min(run_eq + off_e + pe, need_eq);
+      const uint pos = (run_gt + pg) + metal::min(run_eq + pe, need_eq);
       if (pos < KTOP) outp[pos] = cid;
     } else if (eq != 0u) {
-      const uint eb = run_eq + off_e + pe;
+      const uint eb = run_eq + pe;
       if (eb < need_eq) {
-        const uint pos = (run_gt + off_g + pg) + eb;
+        const uint pos = (run_gt + pg) + eb;
         if (pos < KTOP) outp[pos] = cid;
       }
     }
-    run_gt += tot_g;
-    run_eq += tot_e;
+    run_gt += scan.y & 0xffffu;
+    run_eq += scan.y >> 16;
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     if (run_gt + metal::min(run_eq, need_eq) >= KTOP) break;
   }
@@ -352,26 +337,11 @@ if (used_tg_fast) {
 #endif
     const uint gtf = metal::popcount(gmask);
     const uint ec  = metal::popcount(emask);
-    const uint pg = metal::simd_prefix_exclusive_sum(gtf);
-    const uint pe = metal::simd_prefix_exclusive_sum(ec);
-    const uint sg_g = metal::simd_sum(gtf);
-    const uint sg_e = metal::simd_sum(ec);
-    if (lane == 0u) { sgs[sg] = sg_g; sgs[NSIMD + sg] = sg_e; }
-    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    uint off_g = 0u, off_e = 0u, tot_g = 0u, tot_e = 0u;
-    {
-      const uint a = (lane < NSIMD) ? sgs[lane] : 0u;
-      const uint b = (lane < NSIMD) ? sgs[NSIMD + lane] : 0u;
-      const uint pa = metal::simd_prefix_exclusive_sum(a);
-      const uint pb = metal::simd_prefix_exclusive_sum(b);
-      off_g = metal::simd_shuffle(pa, sg);
-      off_e = metal::simd_shuffle(pb, sg);
-      tot_g = metal::simd_sum(a);
-      tot_e = metal::simd_sum(b);
-    }
+    const uint2 scan = msv_qsa_scan(gtf, ec, lane, sg, NSIMD, sgs);
+    const uint pg = scan.x & 0xffffu, pe = scan.x >> 16;
     if ((gmask | emask) != 0u) {
-      uint gb = run_gt + off_g + pg;
-      uint eb = run_eq + off_e + pe;
+      uint gb = run_gt + pg;
+      uint eb = run_eq + pe;
       #pragma unroll
       for (uint e = 0u; e < EPT; ++e) {
         if ((gmask & (1u << e)) != 0u) {
@@ -387,8 +357,8 @@ if (used_tg_fast) {
         }
       }
     }
-    run_gt += tot_g;
-    run_eq += tot_e;
+    run_gt += scan.y & 0xffffu;
+    run_eq += scan.y >> 16;
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     if (run_gt + metal::min(run_eq, need_eq) >= KTOP) break;
   }

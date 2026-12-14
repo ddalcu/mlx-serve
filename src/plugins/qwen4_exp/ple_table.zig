@@ -45,18 +45,23 @@ fn isScaleName(name: []const u8) ?ScaleMatch {
     return null;
 }
 
+/// A decimal index as a writer prints it: digits only, no sign, separator or leading zero.
+fn canonicalIndex(text: []const u8) ?u32 {
+    if (text.len == 0 or (text.len > 1 and text[0] == '0')) return null;
+    for (text) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return std.fmt.parseInt(u32, text, 10) catch null;
+}
+
 fn parseKeyAs(name: []const u8, sp: Spelling) ?Key {
     const layer_prefix = sp.layer_prefix;
     const shard_marker = sp.shard_marker;
     if (!std.mem.startsWith(u8, name, layer_prefix)) return null;
     const tail = name[layer_prefix.len..];
     const marker = std.mem.indexOf(u8, tail, shard_marker) orelse return null;
-    if (marker == 0 or (marker > 1 and tail[0] == '0')) return null;
-    const layer = std.fmt.parseInt(u32, tail[0..marker], 10) catch return null;
+    const layer = canonicalIndex(tail[0..marker]) orelse return null;
     const rest = tail[marker + shard_marker.len ..];
     const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
-    if (dot == 0 or (dot > 1 and rest[0] == '0')) return null;
-    const shard = std.fmt.parseInt(u32, rest[0..dot], 10) catch return null;
+    const shard = canonicalIndex(rest[0..dot]) orelse return null;
     const leaf = rest[dot + 1 ..];
     const part: Part = if (std.mem.eql(u8, leaf, "weight")) .weight else if (std.mem.eql(u8, leaf, if (sp.fmt == .nvfp4) "weight_scale" else "scales")) .scales else if (sp.fmt == .affine and std.mem.eql(u8, leaf, "biases")) .biases else return null;
     return .{ .layer = layer, .shard = shard, .part = part, .fmt = sp.fmt, .per_head = sp.per_head };
@@ -919,6 +924,15 @@ test "embedded PLE names: each spelling's shard keys, never a non-canonical numb
     try std.testing.expect(embeddedTensorName("model.layers.1.ple.ple_embedding.ngram_embedding.127.scales"));
     try std.testing.expect(parseKey("model.layers.1.ple.ple_embedding.ngram_embedding.07.weight") == null);
     try std.testing.expect(!embeddedTensorName("model.layers.1.ple.key_proj.weight"));
+    var buf: [256]u8 = undefined;
+    for (spellings) |sp| {
+        for ([_][]const u8{ "+3", "1_0", "-0", "+03", "", "4294967296", "3x" }) |bad| {
+            const as_shard = try std.fmt.bufPrint(&buf, "{s}1{s}{s}.weight", .{ sp.layer_prefix, sp.shard_marker, bad });
+            try std.testing.expect(parseKeyAs(as_shard, sp) == null);
+            const as_layer = try std.fmt.bufPrint(&buf, "{s}{s}{s}3.weight", .{ sp.layer_prefix, bad, sp.shard_marker });
+            try std.testing.expect(parseKeyAs(as_layer, sp) == null);
+        }
+    }
 }
 
 test "embedded PLE accepts F16 affine scales and biases and rejects mixed BF16/F16" {

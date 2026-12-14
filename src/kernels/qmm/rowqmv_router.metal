@@ -2,6 +2,20 @@ const uint lane = thread_index_in_simdgroup;
 const uint g = simdgroup_index_in_threadgroup;
 const int e = int(threadgroup_position_in_grid.y);
 const int R = rows;
+// Single-token reduction order of the native 32-lane GEMV.
+if constexpr (SG == 1) {
+  const device bfloat4* ww = (const device bfloat4*)(w + e * D);
+  const device bfloat4* xx = (const device bfloat4*)x;
+  float sum = 0.0f;
+  for (int j = lane; j < D / 4; j += 32) {
+    float4 wv = float4(ww[j]), xv = float4(xx[j]);
+    for (int i = 0; i < 4; ++i) sum += wv[i] * xv[i];
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) sum += simd_shuffle_down(sum, off);
+  if (lane == 0) y[e] = bfloat(sum);
+  return;
+}
 constexpr int PART = D / SG;
 threadgroup float part[MAX_ROWS][SG];
 float acc[MAX_ROWS];

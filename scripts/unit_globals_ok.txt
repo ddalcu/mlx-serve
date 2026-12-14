@@ -132,6 +132,10 @@ plugins.deepseek_v41.ablation.tap_tie
 plugins.ming_tts.model.act_cls
 plugins.ming_tts.model.act_stream
 
+# Each launch can rebuild its config from MmKey. Only the local decoder attention tests read the fire count.
+sdk.blocks.moe.gather_qmm_nax.mm_configs
+sdk.blocks.rope.qk_norm_rope.qk_fused_fires
+
 # Constant zero-weight placeholder array (same class as `no_bias`) and deterministic engine build-id cache
 sdk.blocks.moe.gather_qmm_nax.no_wt
 ~^engines\.mlx\.spec\.round_cost\.build_id_(buf|len|mu)$

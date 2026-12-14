@@ -200,7 +200,7 @@ pub const ROUTER_SOURCE = kernelSource("kernels/qmm/rowqmv_router.metal");
 
 const ROUTER_SG = 8;
 var router_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const RouterKey = struct { rows: c_int, e: c_int, d: c_int };
+const RouterKey = struct { rows: c_int, e: c_int, d: c_int, solo: bool };
 var router_cfgs: std.AutoHashMapUnmanaged(RouterKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
 /// `x [R, D] @ w.T` for a dense bf16 w [E, D] (a router), 1..MAX_ROWS rows,
@@ -211,17 +211,35 @@ pub fn router(x: mlx.mlx_array, w: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_a
     const ws = mlx.getShape(w);
     if (xs.len != 2 or ws.len != 2 or xs[1] != ws[1] or @rem(ws[1], 4 * ROUTER_SG) != 0) return null;
     if (xs[0] < 1 or xs[0] > MAX_ROWS) return null;
-    const key = RouterKey{ .rows = xs[0], .e = ws[0], .d = ws[1] };
+    return try runRouter(x, w, .{ .rows = xs[0], .e = ws[0], .d = ws[1], .solo = false }, s);
+}
+
+pub fn soloRouter(x: mlx.mlx_array, wt: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(wt) != .bfloat16) return null;
+    const xs = mlx.getShape(x);
+    if (!std.mem.eql(c_int, xs, &.{ 1, 1, 2048 }) or !std.mem.eql(c_int, mlx.getShape(wt), &.{ 2048, 256 })) return null;
+    // A contiguous [in, out] weight takes a different MLX reduction.
+    const strides = mlx.arrayStridesIfAvailable(wt) orelse return null;
+    if (strides[0] != 1 or strides[1] != 2048) return null;
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_transpose(&w, wt, s));
+    return try runRouter(x, w, .{ .rows = xs[1], .e = 256, .d = 2048, .solo = true }, s);
+}
+
+fn runRouter(x: mlx.mlx_array, w: mlx.mlx_array, key: RouterKey, s: mlx.mlx_stream) !mlx.mlx_array {
     if (router_kernel == null) router_kernel = try newKernel("msv_rowqmv_router", &.{ "x", "w", "rows" }, &.{"y"}, ROUTER_SOURCE);
     const config = router_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ key.rows, key.e }, 2, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * ROUTER_SG, key.e, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * ROUTER_SG, 1, 1));
+        const sg: c_int = if (key.solo) 1 else ROUTER_SG;
+        const shape: []const c_int = if (key.solo) &.{ 1, key.rows, key.e } else &.{ key.rows, key.e };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, shape.ptr, shape.len, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * sg, key.e, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * sg, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "D", key.d));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E", key.e));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "SG", ROUTER_SG));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "SG", sg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAX_ROWS", MAX_ROWS));
         try router_cfgs.put(std.heap.c_allocator, key, c);
         break :blk c;
@@ -580,6 +598,36 @@ test "rowqmv.experts: rows are width-invariant bit for bit and match the f32 Swi
     }
     try testing.expect(worst < 2e-2);
     }
+}
+
+test "rowqmv: solo dense router matches native gemv and defers wide reductions" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpu = @import("../../../mlx/device.zig").device();
+    if (!gpu.nax or gpu.dies != 2) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x72a7);
+    const rnd = prng.random();
+    const w = try randBf16(testing.allocator, &.{ 256, 2048 }, 0.05, rnd, s);
+    defer _ = mlx.mlx_array_free(w);
+    var wt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wt);
+    try mlx.check(mlx.mlx_transpose(&wt, w, s));
+    try mlx.check(mlx.mlx_array_eval(wt));
+    const contiguous = try randBf16(testing.allocator, &.{ 2048, 256 }, 0.05, rnd, s);
+    defer _ = mlx.mlx_array_free(contiguous);
+    try mlx.check(mlx.mlx_array_eval(contiguous));
+    const x = try randBf16(testing.allocator, &.{ 1, 1, 2048 }, 1.0, rnd, s);
+    defer _ = mlx.mlx_array_free(x);
+    const multi = try randBf16(testing.allocator, &.{ 1, 2, 2048 }, 1.0, rnd, s);
+    defer _ = mlx.mlx_array_free(multi);
+    try testing.expect(try soloRouter(x, contiguous, s) == null);
+    try testing.expect(try soloRouter(multi, wt, s) == null);
+    var native = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(native);
+    try mlx.check(mlx.mlx_matmul(&native, x, wt, s));
+    const got = (try soloRouter(x, wt, s)) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(got);
+    try expectBitEqual(native, got, s);
 }
 
 test "rowqmv.router: rows are width-invariant bit for bit and match f32 truth" {
