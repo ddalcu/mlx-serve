@@ -1418,7 +1418,7 @@ pub fn dflashLazyPlanWidth(pol: *DflashPol, m_draft: u32, plain_ms: f32) u32 {
 /// Record a lazy round's outcome and arm a width probe after `DFLASH_PROBE_STREAK`
 /// consecutive full-block accepts.
 pub fn dflashLazyObserve(pol: *DflashPol, m: u32, m_draft: u32, accepted: u32) void {
-    pol.acc.observe(m, accepted);
+    pol.acc.observe(m, accepted, accepted == m);
     if (accepted == m and m < m_draft) {
         pol.full_streak +|= 1;
         if (pol.full_streak >= DFLASH_PROBE_STREAK) {
