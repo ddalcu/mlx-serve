@@ -50,7 +50,9 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) !void {
 }
 
 fn readHeader(a: Allocator, r: *Io.Reader) !Value {
-    const len = try r.takeInt(u64, .little);
+    var prefix: [8]u8 = undefined;
+    try r.readSliceAll(&prefix);
+    const len = std.mem.readInt(u64, &prefix, .little);
     if (len > 100_000_000) return error.InvalidSafetensors;
     const raw = try r.readAllocAll(a, @intCast(len));
     const doc = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
@@ -120,6 +122,36 @@ const Tensor = struct {
     }
 };
 
+fn parseCut(a: Allocator, meta: Value) !Cut {
+    if (meta != .object) return error.InvalidSafetensors;
+    for (meta.object.values()) |v| if (v != .string) return error.InvalidSafetensors;
+    const part = meta.object.get(Cut.part_key);
+    const list = meta.object.get(Cut.cut_key);
+    return Cut.parse(a, if (part) |v| v.string else null, if (list) |v| v.string else null);
+}
+
+/// Preflight splits the whole pack later. Restore only the missing slices of the listed tensors.
+pub fn wholeFileBytes(io: Io, dir: Io.Dir, name: []const u8) u64 {
+    const st = dir.statFile(io, name, .{}) catch return 0;
+    if (st.kind != .file) return 0;
+    const file = dir.openFile(io, name, .{}) catch return st.size;
+    defer file.close(io);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var reader = file.reader(io, &.{});
+    const doc = readHeader(a, &reader.interface) catch return st.size;
+    const cut = parseCut(a, doc.object.get("__metadata__") orelse return st.size) catch return st.size;
+    const part = cut.part orelse return st.size;
+    var bytes: u64 = 0;
+    var it = cut.names.keyIterator();
+    while (it.next()) |key| {
+        const t = Tensor.parse(key.*, doc.object.get(key.*) orelse return st.size) catch return st.size;
+        bytes +|= t.end - t.start;
+    }
+    return st.size +| (part.size - 1) *| bytes;
+}
+
 const Plan = struct {
     tensors: []Tensor = &.{},
     count: usize = 0,
@@ -129,11 +161,7 @@ const Plan = struct {
 /// Header order is independent of data order. Keep the original ranges for reading while rewriting the JSON offsets.
 fn plan(a: Allocator, doc: *Value, bytes: usize, sh: Shard, out: *Io.Writer) !Plan {
     var meta = doc.object.get("__metadata__") orelse Value{ .object = .empty };
-    if (meta != .object) return error.InvalidSafetensors;
-    for (meta.object.values()) |v| if (v != .string) return error.InvalidSafetensors;
-    const part = meta.object.get(Cut.part_key);
-    const list = meta.object.get(Cut.cut_key);
-    const cut = try Cut.parse(a, if (part) |v| v.string else null, if (list) |v| v.string else null);
+    const cut = try parseCut(a, meta);
     if (cut.part) |p| {
         var it = cut.names.keyIterator();
         while (it.next()) |name| {
@@ -348,6 +376,7 @@ test "dist-cut 3-D and 2-D rows, columns and sinks match Shard.slice for every r
         const got = try tmp.dir.readFileAlloc(testing.io, file, a, .limited(4096));
         var r = Io.Reader.fixed(got);
         const doc = try readHeader(a, &r);
+        try testing.expectEqual(r.seek + data.len, wholeFileBytes(testing.io, tmp.dir, file));
         var expected: [73]u8 = undefined;
         sh.slice(expected[0..12], data[0..48], 2, 8, 3);
         @memcpy(expected[12..15], data[48..51]);

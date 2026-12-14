@@ -18,6 +18,7 @@ const status = @import("../../../host/status.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 const streamed = @import("../../../sdk/weights/streamed.zig");
 const defaultKvBits = @import("../admission/bills.zig").defaultKvBits;
+const wholeFileBytes = @import("../../../sdk/weights/dist_cut.zig").wholeFileBytes;
 const testing = std.testing;
 
 /// A load whose own bill exceeds the memory cap is refused whatever else is resident.
@@ -100,7 +101,7 @@ pub fn pleTableBill(io: std.Io, config: *const model_mod.ModelConfig, model_byte
     return bytes;
 }
 
-/// Sum of `*.safetensors` bytes in `model_dir` — the MLX weight footprint used
+/// Whole-pack `*.safetensors` bytes in `model_dir` — the MLX weight footprint used
 /// by the load pre-flight. Returns 0 if the dir can't be read (treated as
 /// "unknown" by the caller, which then skips the check). Symlinked weights
 /// count (statFile follows links) — an HF hub-cache snapshot is ALL symlinks.
@@ -118,16 +119,13 @@ pub fn modelDiskBytes(io: std.Io, model_dir: []const u8) u64 {
         if (entry.kind != .file and entry.kind != .sym_link) continue;
         if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
         if (referenced) |r| if (!r.contains(entry.name)) continue;
-        const st = dir.statFile(io, entry.name, .{}) catch continue;
-        if (st.kind != .file) continue;
-        total += @intCast(st.size);
+        total +|= wholeFileBytes(io, dir, entry.name);
     }
     if (referenced) |r| {
         var kit = r.keyIterator();
         while (kit.next()) |name| {
             if (std.mem.indexOfScalar(u8, name.*, '/') == null or std.mem.indexOf(u8, name.*, "..") != null) continue;
-            const st = dir.statFile(io, name.*, .{}) catch continue;
-            if (st.kind == .file) total += @intCast(st.size);
+            total +|= wholeFileBytes(io, dir, name.*);
         }
     }
     return total;
@@ -360,8 +358,7 @@ pub fn mtpSidecarDiskBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: 
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return 0;
     defer dir.close(io);
     const rel = mtp_mod.resolveMtpSidecarInDir(io, allocator, dir) orelse return 0;
-    const st = dir.statFile(io, rel, .{}) catch return 0;
-    return @intCast(st.size);
+    return wholeFileBytes(io, dir, rel);
 }
 
 /// The coarse shortlist head an MTP bind builds from the trunk head (`mtp.buildRerankCoarse`, or the draft-only head
@@ -447,6 +444,50 @@ test "pleTableBill: the GPU arm bills the n-gram table, embedded shards included
     try std.testing.expectEqual(@as(u64, 120), pleTableBill(io, &config, std.math.maxInt(u64)));
     config = .{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } } };
     try std.testing.expectEqual(@as(u64, 0), pleTableBill(io, &config, 0));
+}
+
+test "residentModelDiskBytes: whole and pre-cut packs cost the same on either tensor rank" {
+    const io = testing.io;
+    const a = testing.allocator;
+    const config: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 1 };
+    // Pad the headers equally so only the sink's payload changes.
+    const whole = 8 + 256 + 4 + 128;
+    inline for (.{ "mtp.safetensors", "mtp/weights.safetensors" }) |file| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "mtp");
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path[0..try tmp.dir.realPath(io, &path)];
+        const pair: GroupShare = .{
+            .group = .{ .io = io, .allocator = a, .mode = .tensor, .model = dir, .split = null },
+            .avail = &.{ 100, 100 },
+        };
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "model.safetensors.index.json",
+            .data = "{\"weight_map\":{\"mtp.fc.weight\":\"" ++ file ++ "\",\"mtp.0.attn.attn_sink\":\"" ++ file ++ "\"}}",
+        });
+        inline for (.{ "", "0/2", "1/2" }) |part| {
+            const cut = part.len != 0;
+            const fc =
+                \\{"mtp.fc.weight":{"dtype":"U8","shape":[2,2],"data_offsets":[0,4]},
+            ;
+            const header = fc ++ if (cut)
+                \\"mtp.0.attn.attn_sink":{"dtype":"BF16","shape":[32],"data_offsets":[4,68]},
+                \\"__metadata__":{"mlx_serve.tensor_part":"
+            ++ part ++
+                \\","mlx_serve.tensor_cut":"mtp.0.attn.attn_sink"}}
+            else
+                \\"mtp.0.attn.attn_sink":{"dtype":"BF16","shape":[64],"data_offsets":[4,132]}}
+            ;
+            var buf: [whole]u8 = @splat(' ');
+            std.mem.writeInt(u64, buf[0..8], 256, .little);
+            @memcpy(buf[8..][0..header.len], header);
+            try tmp.dir.writeFile(io, .{ .sub_path = file, .data = buf[0..if (cut) whole - 64 else whole] });
+            try testing.expectEqual(whole, try residentModelDiskBytes(a, io, dir, &config));
+            try testing.expectEqual(whole / 2 + whole / 10, try residentModelDiskBytesCore(a, io, dir, &config, null, pair));
+            try testing.expectEqual(whole, mtpSidecarDiskBytes(io, a, dir, true));
+        }
+    }
 }
 
 test "residentModelDiskBytes: a ModelOpt pack is billed its decoded expert banks" {
