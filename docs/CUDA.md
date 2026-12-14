@@ -40,6 +40,7 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
 - **A fast path is on by default only where it was MEASURED**; one whose verdict differs per device keeps an env switch to measure the next device.
   - Mac-tuned paths are re-measured on CUDA: `prefillDqGemm` ran 13% slower there and stacked ~5 GB into the prefill peak (default off on CUDA), and a prefill chunk past 2048 bought no speed for GBs of peak (`autoPrefillChunkCap`).
   - A path tuned on one CUDA device loses on another: GB10 (128 GB unified memory) and a discrete RTX 5060 Ti flip on the same kernel.
+- **Dense BF16 MoE prefill on GB10 (sm_121)** uses MLX's grouped GEMM for sorted rows and packed banks at ten or more assignments per expert on average. Its reduction order can change generated text. `MLX_ENABLE_TF32=0` keeps the original gather because MLX also disables its BF16 tensor-core tile.
 - **Quantized matmul at 2..8 rows** (speculative verify, batched decode):
   - sm_120 runs `sdk/blocks/qmm/qmv_cuda.zig` (`MLX_SERVE_CUDA_QMV_TC=0|1`).
   - GB10 runs 2..6 rows through `patches/mlx-cuda-qmv-rows.patch` (`MLX_CUDA_QMV_MAX_ROWS`).
