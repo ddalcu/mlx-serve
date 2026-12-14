@@ -17,8 +17,7 @@ PORT="${DROP_TEST_PORT:-19048}"
 BASE="http://127.0.0.1:$PORT"
 LINES="${DROP_PROMPT_LINES:-9000}"
 CTX="${DROP_CTX:-262144}"
-mkdir -p "$HOME/claude-tmp"
-OUT=$(mktemp -d "$HOME/claude-tmp/module-restore-drop.XXXXXX")
+OUT=$(mktemp -d)
 SERVER_PID=""
 
 cleanup() {
