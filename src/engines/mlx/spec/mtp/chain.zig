@@ -222,6 +222,11 @@ pub const MtpPreDraft = struct {
     }
 };
 
+/// Typical acceptance reads only target `p` and its entropy threshold, never proposal `q`.
+pub fn mtpChainNeedsQProbs(sharp_drafts: bool, accept_prefix: mtp_acceptance.PrefixFn) bool {
+    return sharp_drafts and accept_prefix != mtp_acceptance.typicalPrefix;
+}
+
 /// Allocate an empty draft chain for `plan` (nothing built yet).
 pub fn mtpChainInit(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32) !MtpPreDraft {
     const consider_ext = plan.m_hi > plan.m_lo;
@@ -232,7 +237,7 @@ pub fn mtpChainInit(self: *Generator, allocator: std.mem.Allocator, plan: MtpRou
     errdefer allocator.free(draft_arrs);
     const conf_arrs: ?[]mlx.mlx_array = if (consider_ext) try allocator.alloc(mlx.mlx_array, plan.m_lo) else null;
     errdefer if (conf_arrs) |slots| allocator.free(slots);
-    const q_probs: ?[]mlx.mlx_array = if (sharp_drafts) try allocator.alloc(mlx.mlx_array, plan.m_hi) else null;
+    const q_probs: ?[]mlx.mlx_array = if (mtpChainNeedsQProbs(sharp_drafts, self.mtp_accept_prefix)) try allocator.alloc(mlx.mlx_array, plan.m_hi) else null;
     const t1_i32: i32 = @intCast(t1);
     const t1_shape = [_]c_int{1};
     return .{
@@ -572,6 +577,98 @@ pub fn mtpLazyVerdictStochastic(
     return .{ .a = a, .t1 = t1, .h_prev = h_prev };
 }
 
+/// Deterministic typical-acceptance verdict on the GPU: exact match to
+/// `mtp_acceptance.typicalPrefix` without consuming any PRNG draw.
+pub fn mtpLazyVerdictTypical(
+    s: mlx.mlx_stream,
+    accept_p: mlx.mlx_array,
+    accept_threshold: mlx.mlx_array,
+    corr_batch: mlx.mlx_array,
+    verify_hidden_all: mlx.mlx_array,
+) !MtpLazyVerdict {
+    const m: c_int = mlx.getShape(accept_p)[0];
+    var p_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p_flat);
+    try mlx.check(mlx.mlx_reshape(&p_flat, accept_p, &[_]c_int{m}, 1, s));
+    var p32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p32);
+    try mlx.check(mlx.mlx_astype(&p32, p_flat, .float32, s));
+
+    var t_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(t_flat);
+    try mlx.check(mlx.mlx_reshape(&t_flat, accept_threshold, &[_]c_int{m}, 1, s));
+    var t32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(t32);
+    try mlx.check(mlx.mlx_astype(&t32, t_flat, .float32, s));
+
+    var fin_p = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fin_p);
+    try mlx.check(mlx.mlx_isfinite(&fin_p, p32, s));
+    var fin_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fin_t);
+    try mlx.check(mlx.mlx_isfinite(&fin_t, t32, s));
+    var valid = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(valid);
+    try mlx.check(mlx.mlx_logical_and(&valid, fin_p, fin_t, s));
+
+    const one = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(one);
+    var ge_one = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ge_one);
+    try mlx.check(mlx.mlx_greater_equal(&ge_one, t32, one, s));
+    var p_ge_one = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p_ge_one);
+    try mlx.check(mlx.mlx_greater_equal(&p_ge_one, p32, one, s));
+    var p_gt_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p_gt_t);
+    try mlx.check(mlx.mlx_greater(&p_gt_t, p32, t32, s));
+    var pass = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pass);
+    try mlx.check(mlx.mlx_where(&pass, ge_one, p_ge_one, p_gt_t, s));
+
+    var keep = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(keep);
+    try mlx.check(mlx.mlx_logical_and(&keep, valid, pass, s));
+    var miss = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(miss);
+    try mlx.check(mlx.mlx_logical_not(&miss, keep, s));
+
+    const tail = mlx.mlx_array_new_data(&[_]bool{true}, &[_]c_int{1}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(tail);
+    var miss_ext = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(miss_ext);
+    const parts = [_]mlx.mlx_array{ miss, tail };
+    const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_concatenate_axis(&miss_ext, vec, 0, s));
+    var miss_i = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(miss_i);
+    try mlx.check(mlx.mlx_astype(&miss_i, miss_ext, .int32, s));
+    var a_u = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_u);
+    try mlx.check(mlx.mlx_argmax_axis(&a_u, miss_i, 0, false, s));
+
+    var a = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(a);
+    try mlx.check(mlx.mlx_astype(&a, a_u, .int32, s));
+    var a1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a1);
+    try mlx.check(mlx.mlx_reshape(&a1, a, &[_]c_int{1}, 1, s));
+
+    var corr_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(corr_flat);
+    try mlx.check(mlx.mlx_reshape(&corr_flat, corr_batch, &[_]c_int{-1}, 1, s));
+    var corr_i32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(corr_i32);
+    try mlx.check(mlx.mlx_astype(&corr_i32, corr_flat, .int32, s));
+    var t1 = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(t1);
+    try mlx.check(mlx.mlx_take(&t1, corr_i32, a1, s));
+    var h_prev = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_take_axis(&h_prev, verify_hidden_all, a1, 1, s));
+    return .{ .a = a, .t1 = t1, .h_prev = h_prev };
+}
+
 /// `[n]` int32 ids from n one-element lazy ids of any rank and integer dtype.
 /// Draft producers disagree on rank ([1] from the head, [1,1] from a sampler).
 pub fn concatIds(out: *mlx.mlx_array, ids: []const mlx.mlx_array, s: mlx.mlx_stream) !void {
@@ -661,6 +758,24 @@ pub fn mtpLazyPreDraftStochastic(
     const u_slice = u_buf[0..chain.m];
     for (u_slice) |*u| u.* = tmp_prng.random().float(f32);
     var v = try mtpLazyVerdictStochastic(self.xfm.s, accept_p, accept_q, corr_batch, u_slice, verify_hidden_all);
+    defer v.deinit();
+    return mtpLazyPreDraftWithVerdict(self, allocator, chain, plan, &v, verify_hidden_all);
+}
+
+/// Typical-acceptance twin of `mtpLazyPreDraftStochastic`: deterministic GPU verdict so
+/// round N+1's padded history append and draft chain queue behind round N's verify.
+pub fn mtpLazyPreDraftTypical(
+    self: *Generator,
+    allocator: std.mem.Allocator,
+    chain: *const MtpPreDraft,
+    accept_p: mlx.mlx_array,
+    accept_threshold: mlx.mlx_array,
+    corr_batch: mlx.mlx_array,
+    verify_hidden_all: mlx.mlx_array,
+) !?MtpPreDraft {
+    const plan = self.mtpRoundPlan();
+    if (self.spec_disabled_runtime or self.mtp_serial_left > 0) return null;
+    var v = try mtpLazyVerdictTypical(self.xfm.s, accept_p, accept_threshold, corr_batch, verify_hidden_all);
     defer v.deinit();
     return mtpLazyPreDraftWithVerdict(self, allocator, chain, plan, &v, verify_hidden_all);
 }
@@ -893,6 +1008,63 @@ test "lazy predraft: the stochastic lazy verdict matches exactPrefix across zero
             try testing.expectEqualSlices(f32, vh_host[want * 2 .. want * 2 + 2], mlx.mlx_array_data_float32(h).?[0..2]);
         }
     }
+}
+
+test "lazy predraft: typical GPU verdict matches typicalPrefix across boundary, strict, and non-finite cases" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const corr_host = [_]i32{ 201, 202, 203, 204 };
+    const corr = mlx.mlx_array_new_data(&corr_host, &[_]c_int{4}, 1, .int32);
+    defer _ = mlx.mlx_array_free(corr);
+    var vh_host: [4 * 2]f32 = undefined;
+    for (&vh_host, 0..) |*v, i| v.* = @floatFromInt(40 + i);
+    const vh = mlx.mlx_array_new_data(&vh_host, &[_]c_int{ 1, 4, 2 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(vh);
+
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const Case = struct { p: [3]f32, t: [3]f32 };
+    const cases = [_]Case{
+        .{ .p = .{ 0.1, 0.9, 0.9 }, .t = .{ 0.2, 0.2, 0.2 } }, // zero accept
+        .{ .p = .{ 0.2, 0.9, 0.9 }, .t = .{ 0.2, 0.2, 0.2 } }, // strict equality rejects
+        .{ .p = .{ 0.5, 0.3, 0.1 }, .t = .{ 0.2, 0.3, 0.05 } }, // partial accept (1)
+        .{ .p = .{ 0.5, 0.4, 0.25 }, .t = .{ 0.2, 0.3, 0.2 } }, // full accept (3)
+        .{ .p = .{ 1.0, 0.9999, 0.8 }, .t = .{ 1.0, 1.0, 0.2 } }, // threshold==1.0 boundary (1)
+        .{ .p = .{ 1.0, 1.0, 0.8 }, .t = .{ 1.2, 1.0, 0.2 } }, // threshold>=1.0 full accept (3)
+        .{ .p = .{ 0.5, nan, 0.8 }, .t = .{ 0.2, 0.2, 0.2 } }, // NaN p rejects at 1
+        .{ .p = .{ 0.5, 0.8, 0.8 }, .t = .{ 0.2, nan, 0.2 } }, // NaN threshold rejects at 1
+        .{ .p = .{ 0.5, 0.8, 0.8 }, .t = .{ 0.2, inf, 0.2 } }, // Inf threshold rejects at 1
+    };
+    var prng = std.Random.DefaultPrng.init(1);
+    for (cases) |c| {
+        const p_arr = mlx.mlx_array_new_data(&c.p, &[_]c_int{3}, 1, .float32);
+        defer _ = mlx.mlx_array_free(p_arr);
+        const t_arr = mlx.mlx_array_new_data(&c.t, &[_]c_int{3}, 1, .float32);
+        defer _ = mlx.mlx_array_free(t_arr);
+        const want = mtp_acceptance.typicalPrefix(&c.p, &c.t, null, &prng);
+        var got = try Generator.mtpLazyVerdictTypical(s, p_arr, t_arr, corr, vh);
+        defer got.deinit();
+        var a: i32 = -1;
+        try mlx.check(mlx.mlx_array_eval(got.a));
+        try mlx.check(mlx.mlx_array_item_int32(&a, got.a));
+        try testing.expectEqual(@as(i32, @intCast(want)), a);
+        try mlx.check(mlx.mlx_array_eval(got.t1));
+        try testing.expectEqual(corr_host[want], mlx.mlx_array_data_int32(got.t1).?[0]);
+        var h = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(h);
+        try mlx.check(mlx.mlx_contiguous(&h, got.h_prev, false, s));
+        try mlx.check(mlx.mlx_array_eval(h));
+        try testing.expectEqualSlices(f32, vh_host[want * 2 .. want * 2 + 2], mlx.mlx_array_data_float32(h).?[0..2]);
+    }
+}
+
+test "mtpChainNeedsQProbs: typical mode skips dense proposal buffers while exact and TokenV3 keep them" {
+    try testing.expect(mtpChainNeedsQProbs(true, mtp_acceptance.exactPrefix));
+    try testing.expect(mtpChainNeedsQProbs(true, mtp_acceptance.tokenV3Prefix));
+    try testing.expect(!mtpChainNeedsQProbs(true, mtp_acceptance.typicalPrefix));
+    try testing.expect(!mtpChainNeedsQProbs(false, mtp_acceptance.exactPrefix));
+    try testing.expect(!mtpChainNeedsQProbs(false, mtp_acceptance.tokenV3Prefix));
+    try testing.expect(!mtpChainNeedsQProbs(false, mtp_acceptance.typicalPrefix));
 }
 
 test "lazy predraft: only solo greedy padded rounds with speculation live build a lazy chain" {

@@ -371,13 +371,7 @@ pub fn selectorQRow(sp: *const dflash_mod.SelectedPath, step: usize, m: u32, voc
 /// row the verify's accept ratio and residual read for that depth.
 const StepProposal = struct { id: mlx.mlx_array, q: mlx.mlx_array };
 
-/// Sampled draft from the exact re-scored top-32: q is the draft sampler's
-/// filtered softmax over the shortlist, the draft is drawn from that q, and q
-/// goes to the verify as a dense `[1, V]` row that is zero off the shortlist.
-/// Leviathan is exact for any q, so the residual reaches the tokens the
-/// shortlist missed; filtering inside 32 rows costs acceptance at most. The
-/// contract: the row the verify sees is the array the draft was drawn from.
-pub fn shortlistProposal(sl: mtp_mod.Shortlist, sampling: SamplingParams, s: mlx.mlx_stream) !StepProposal {
+fn shortlistDraw(sl: mtp_mod.Shortlist, sampling: SamplingParams, s: mlx.mlx_stream) !struct { id: mlx.mlx_array, q32: mlx.mlx_array } {
     const shape = mlx.getShape(sl.exact);
     const n = shape[shape.len - 1];
 
@@ -409,10 +403,29 @@ pub fn shortlistProposal(sl: mtp_mod.Shortlist, sampling: SamplingParams, s: mlx
         try mlx.check(mlx.mlx_take_axis(&picked, sl.cands, pick, 0, s));
         try mlx.check(mlx.mlx_astype(&id, picked, .int32, s));
     }
+    return .{ .id = id, .q32 = q32 };
+}
 
-    const q = try scatterShortlistQ(sl, q32, s);
-    _ = mlx.mlx_array_free(q32);
-    return .{ .id = id, .q = q };
+/// Sampled draft id from the exact re-scored top-32 without scattering a
+/// dense `[1, V]` proposal row (used by acceptance modes that never read `q`).
+pub fn shortlistSampleId(sl: mtp_mod.Shortlist, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    const draw = try shortlistDraw(sl, sampling, s);
+    _ = mlx.mlx_array_free(draw.q32);
+    return draw.id;
+}
+
+/// Sampled draft from the exact re-scored top-32: q is the draft sampler's
+/// filtered softmax over the shortlist, the draft is drawn from that q, and q
+/// goes to the verify as a dense `[1, V]` row that is zero off the shortlist.
+/// Leviathan is exact for any q, so the residual reaches the tokens the
+/// shortlist missed; filtering inside 32 rows costs acceptance at most. The
+/// contract: the row the verify sees is the array the draft was drawn from.
+pub fn shortlistProposal(sl: mtp_mod.Shortlist, sampling: SamplingParams, s: mlx.mlx_stream) !StepProposal {
+    const draw = try shortlistDraw(sl, sampling, s);
+    errdefer _ = mlx.mlx_array_free(draw.id);
+    defer _ = mlx.mlx_array_free(draw.q32);
+    const q = try scatterShortlistQ(sl, draw.q32, s);
+    return .{ .id = draw.id, .q = q };
 }
 
 /// An argmax depth of a chain that carries densities (consumes `amax`): the id
@@ -1015,5 +1028,32 @@ test "sampleResidual: an empty residual (one-hot target, q rounded to 1 on it) d
     for (0..8) |d| {
         const sp: SamplingParams = .{ .seed = 7, .draw = d };
         try testing.expectEqual(@as(u32, 2), try sampleResidual(p, q, sp, s));
+    }
+}
+
+test "shortlistSampleId: matches shortlistProposal token draw without scattering full-vocab q" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const logits_data = [_]f32{ 0.5, 2.2, 1.8, -0.3, 1.1, 0.9 };
+    const cands_data = [_]i32{ 10, 42, 77, 105, 200, 311 };
+    const exact = mlx.mlx_array_new_data(&logits_data, &[_]c_int{ 1, 6 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(exact);
+    const cands = mlx.mlx_array_new_data(&cands_data, &[_]c_int{6}, 1, .int32);
+    defer _ = mlx.mlx_array_free(cands);
+    const sl: mtp_mod.Shortlist = .{ .cands = cands, .exact = exact, .rows = 512 };
+    for (0..12) |draw| {
+        const sp: SamplingParams = .{ .temperature = 0.8, .top_p = 0.95, .seed = 0xBEEF, .draw = draw };
+        const prop = try shortlistProposal(sl, sp, s);
+        defer _ = mlx.mlx_array_free(prop.id);
+        defer _ = mlx.mlx_array_free(prop.q);
+        const fast_id = try shortlistSampleId(sl, sp, s);
+        defer _ = mlx.mlx_array_free(fast_id);
+        try mlx.check(mlx.mlx_array_eval(prop.id));
+        try mlx.check(mlx.mlx_array_eval(fast_id));
+        var want: i32 = -1;
+        var got: i32 = -2;
+        try mlx.check(mlx.mlx_array_item_int32(&want, prop.id));
+        try mlx.check(mlx.mlx_array_item_int32(&got, fast_id));
+        try testing.expectEqual(want, got);
     }
 }

@@ -343,11 +343,15 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         c.deinit(allocator);
         self.mtp_cache.?.truncate(mtp_off0, s) catch {};
     };
-    const stochastic_lazy_ok = stochastic and corr_batch.ctx != null and accept_defer_vec.ctx == null and self.acceptPrefixFor(chain.lookup) == mtp_acceptance.exactPrefix;
+    const accept_fn = self.acceptPrefixFor(chain.lookup);
+    const stochastic_typical = accept_fn == mtp_acceptance.typicalPrefix and accept_q_vec.ctx != null;
+    const stochastic_lazy_ok = stochastic and corr_batch.ctx != null and accept_defer_vec.ctx == null and (accept_fn == mtp_acceptance.exactPrefix or stochastic_typical);
     if (mtpLazyPredraftAllowedFor(self.mtpLazyGate(st, !stochastic or stochastic_lazy_ok, group_argmax or prepared))) {
         const lazy_lap = SubLap.start(tracing, self.timer.io);
         lazy_planned = true;
-        lazy = if (stochastic)
+        lazy = if (stochastic_typical)
+            try self.mtpLazyPreDraftTypical(allocator, chain, accept_p_vec, accept_q_vec, corr_batch, verify_hidden_all)
+        else if (stochastic)
             try self.mtpLazyPreDraftStochastic(allocator, chain, accept_p_vec, accept_q_vec, corr_batch, verify_hidden_all)
         else
             try self.mtpLazyPreDraft(allocator, chain, verify_argmax.lazy(), verify_hidden_all);

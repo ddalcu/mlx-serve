@@ -20,6 +20,7 @@ const sampleRowsHomogeneous = @import("../../sampling/lazy.zig").sampleRowsHomog
 const sampleTokenLazy = @import("../../sampling/lazy.zig").sampleTokenLazy;
 const shortlistProposal = @import("../../sampling/spec_sampling.zig").shortlistProposal;
 const shortlistProposalRows = @import("../../sampling/spec_sampling.zig").shortlistProposalRows;
+const shortlistSampleId = @import("../../sampling/spec_sampling.zig").shortlistSampleId;
 const shortlistStepProposal = @import("../../sampling/spec_sampling.zig").shortlistStepProposal;
 
 
@@ -125,6 +126,15 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
                 slots[i] = prop.q;
             }
             chain.n_qp = i + 1;
+        } else if (use_rerank and draft_sampling.temperature > 0.01) {
+            const rerank_x = if (step_out.rerank_x.ctx != null) step_out.rerank_x else step_out.hidden_next;
+            if (try head.draftShortlist(xfm, rerank_x, draft_sampling.suppress_mask)) |shortlist| {
+                var sl = shortlist;
+                defer sl.deinit();
+                chain.draft_arrs[i] = try shortlistSampleId(sl, self.mtpSamplingDraw(draft_sampling), s);
+            } else {
+                chain.draft_arrs[i] = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
+            }
         } else if (use_rerank) {
             const rerank_x = if (step_out.rerank_x.ctx != null) step_out.rerank_x else step_out.hidden_next;
             chain.draft_arrs[i] = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
@@ -243,7 +253,7 @@ pub fn mtpRerankDrafts(self: *const Generator) bool {
 
 pub fn mtpRowRerankMode(g: *Generator, c: *const MtpPreDraft, step: u32) bool {
     const conf_needed = c.conf_arrs != null and step < c.plan.m_lo;
-    return mtpDraftStepPath(g.mtpRerankDrafts(), c.q_probs != null, conf_needed) != .full_logits;
+    return mtpDraftStepPath(g.mtpRerankDrafts(), c.q_probs != null or g.mtpDraftSampling(step).temperature > 0.01, conf_needed) != .full_logits;
 }
 
 pub fn mtpChainBuildBatched(gens: []const *Generator, chains: []MtpPreDraft, from: u32, to: u32) !void {
@@ -368,15 +378,18 @@ pub fn mtpGroupSampledDrafts(
     var params: [32]SamplingParams = undefined;
     var samples: [32]bool = @splat(false);
     var k_sampled: usize = 0;
+    var all_need_q = true;
     for (gens, chains, 0..) |g, *c, row| {
         const row_params = g.mtpDraftSampling(step);
-        if (c.q_probs == null or row_params.temperature <= 0.01) continue;
+        if (row_params.temperature <= 0.01) continue;
+        if (c.q_probs == null) all_need_q = false;
         samples[row] = true;
         sampled[k_sampled] = row;
         params[k_sampled] = row_params;
         k_sampled += 1;
     }
     const batched = k_sampled > 1 and
+        all_need_q and
         sampleRowsHomogeneous(params[0..k_sampled]) and
         !sampleRowsAnySeed(params[0..k_sampled]);
 
@@ -392,11 +405,16 @@ pub fn mtpGroupSampledDrafts(
     }
     if (!batched) {
         for (sampled[0..k_sampled], params[0..k_sampled]) |row, row_params| {
-            const prop = try shortlistProposal(shortlists[row], gens[row].mtpSamplingDraw(row_params), s);
-            chains[row].draft_arrs[step] = prop.id;
-            chains[row].n_drafted = step + 1;
-            chains[row].q_probs.?[step] = prop.q;
-            chains[row].n_qp = step + 1;
+            if (chains[row].q_probs) |slots| {
+                const prop = try shortlistProposal(shortlists[row], gens[row].mtpSamplingDraw(row_params), s);
+                chains[row].draft_arrs[step] = prop.id;
+                chains[row].n_drafted = step + 1;
+                slots[step] = prop.q;
+                chains[row].n_qp = step + 1;
+            } else {
+                chains[row].draft_arrs[step] = try shortlistSampleId(shortlists[row], gens[row].mtpSamplingDraw(row_params), s);
+                chains[row].n_drafted = step + 1;
+            }
         }
         return;
     }
@@ -450,8 +468,8 @@ pub fn mtpChainBuildLanes(gens: []const *Generator, chains: []MtpPreDraft, from:
         try mlx.check(mlx.mlx_reshape(&stacked_x, post, &[_]c_int{ @intCast(n), 1, hidden_size }, 3, s));
 
         var any_sampled = false;
-        for (chains) |*c| {
-            if (c.q_probs != null) any_sampled = true;
+        for (gens, chains) |g, *c| {
+            if (c.q_probs != null or g.mtpDraftSampling(i).temperature > 0.01) any_sampled = true;
         }
         if (any_sampled) {
             try mtpGroupSampledDrafts(gens, chains, stacked_x, i);
@@ -574,8 +592,8 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
             defer _ = mlx.mlx_array_free(stacked_x);
             try mlx.check(mlx.mlx_concatenate_axis(&stacked_x, mvec, 0, xfm.s));
             var any_sampled = false;
-            for (chains) |*c| {
-                if (c.q_probs != null) any_sampled = true;
+            for (gens, chains) |g, *c| {
+                if (c.q_probs != null or g.mtpDraftSampling(i).temperature > 0.01) any_sampled = true;
             }
             if (any_sampled) {
                 try mtpGroupSampledDrafts(gens, chains, stacked_x, i);
