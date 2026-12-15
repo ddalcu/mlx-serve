@@ -644,6 +644,12 @@ fn sendMsg(link: *const Link, m: Msg, dst: u32) !void {
 
 fn recvMsg(link: *const Link, src: u32) !Msg {
     if (link.rank != 0 and try link.bells[0].wait() == Bell.pipe_byte) return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 };
+    // Rank 0 waiting on a worker (its READY after a load) counts as a receive: when that worker has left,
+    // `watchWorker` ends the wait instead of holding the server until a request's receive begins.
+    if (link.rank == 0) _ = cluster().recvs.fetchAdd(1, .acq_rel);
+    defer if (link.rank == 0) {
+        _ = cluster().recvs.fetchSub(1, .acq_rel);
+    };
     const r = try link.recv(&.{8}, .int32, src);
     defer _ = mlx.mlx_array_free(r);
     try evalOne(r);
