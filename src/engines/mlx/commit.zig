@@ -10,6 +10,7 @@ const plugin_settle = @import("plugin/settle.zig");
 const plugin_abi = @import("../../abi/plugin.zig");
 const log = @import("../../sdk/util/log.zig");
 const Generator = generate_mod.Generator;
+const MtpCacheRef = @import("spec/mtp_head_ref.zig").MtpCacheRef;
 const testing = std.testing;
 
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
@@ -23,6 +24,40 @@ fn dflashContextCoversPrefix(context_len: usize, prefix_len: usize) bool {
 /// Only an all-pad generation poisons the prefix; a zero-token one still holds a real prefill.
 fn commitDeclinesPadOnly(n_gen: usize, all_pad: bool) bool {
     return n_gen > 0 and all_pad;
+}
+
+/// PURE: settle the deferred MTP history stash at commit only when it reaches the
+/// committed end (or one row short with `last_hidden`), so decode-end restore adopts it.
+fn mtpStashSettleWanted(
+    base_pos: usize,
+    off0: usize,
+    n: usize,
+    total_len: usize,
+    has_mtp: bool,
+    has_last_hidden: bool,
+) bool {
+    if (!has_mtp or n == 0) return false;
+    const after_off = std.math.add(usize, base_pos, off0) catch return false;
+    const settled = std.math.add(usize, after_off, n) catch return false;
+    if (settled == total_len) return true;
+    if (!has_last_hidden) return false;
+    const with_tail = std.math.add(usize, settled, 1) catch return false;
+    return with_tail == total_len;
+}
+
+/// Materialize arrays written by `mtpApplyStash` so the cached snapshot does not pin
+/// the previous verify round's lazy graph.
+fn evalMtpCacheForCommit(mc: *MtpCacheRef) !void {
+    const eval_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(eval_vec);
+    mc.appendEvalArrays(eval_vec);
+    if (mc.head()) |t| {
+        if (t.qwen4_mtp) |*hm| {
+            if (hm.entry.aux_state.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, hm.entry.aux_state);
+            if (hm.entry.qsa_pooled.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, hm.entry.qsa_pooled);
+        }
+    }
+    if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
 }
 
 /// Snapshot the live SSM state at the committed length so the next turn resumes after this
@@ -253,14 +288,9 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             null
     else
         null;
-    // MTP committed history: unlike dflash there is no exact-coverage
-    // requirement — the restore clamps to the matched length and declines a
-    // history that ends short, so a partial history (the deferred-stash lag,
-    // a runtime disable) is still worth committing. What MUST hold is that
-    // only COMMITTED entries are snapshotted: truncate off the speculative
-    // draft tail first (offset-only, cheap).
-    // The last committed position's hidden pairs with the next prompt's first token: kept, a
-    // decode-end restore appends the head's missing row instead of drafting blind.
+    // MTP committed history: settle any pending last-round stash that reaches `total_len`
+    // (or one row short with `last_hidden`), truncate off any speculative draft tail, and
+    // pair `last_hidden` so the next turn's decode-end restore adopts the head history.
     var mtp_tail: mlx.mlx_array = .{ .ctx = null };
     defer if (mtp_tail.ctx != null) {
         _ = mlx.mlx_array_free(mtp_tail);
@@ -270,6 +300,20 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         // A released module head is another slot's to read now; the history stopped
         // growing at the switch anyway.
         if (gen_ptr.mtpModuleHeadReleased()) break :blk null;
+        if (gen_ptr.mtp_hist_stash) |st| {
+            if (mtpStashSettleWanted(gen_ptr.mtp_position_base, st.off0, st.n, total_len, gen_ptr.mtp != null, gen_ptr.has_last_hidden)) {
+                gen_ptr.mtpApplyStash() catch |err| {
+                    log.warn("[hot-cache] mtp stash settle failed: {s} — not committed\n", .{@errorName(err)});
+                    break :blk null;
+                };
+                if (mlx.errorPending()) break :blk null;
+                evalMtpCacheForCommit(mc) catch |err| {
+                    log.warn("[hot-cache] mtp stash eval failed: {s} — not committed\n", .{@errorName(err)});
+                    break :blk null;
+                };
+                if (mlx.errorPending()) break :blk null;
+            }
+        }
         const committed = gen_ptr.mtpCommittedHistoryLen();
         if (committed == 0) break :blk null;
         if (gen_ptr.has_last_hidden and gen_ptr.mtp_position_base + committed + 1 == total_len) {
@@ -626,5 +670,51 @@ test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpa
         const tail_snap = entry.module.?.snapshot.?;
         var exp: plugin_abi.AuxExport = .{};
         try testing.expect(plugin_driver.auxExportArrays(binding.xfm, tail_snap, &exp).isOk());
+    }
+}
+
+test "mtpStashSettleWanted: settles only when the stash lands on the committed prefix or its one-row tail" {
+    const max = std.math.maxInt(usize);
+    // Exact one-row tail (normal EOS / max_tokens / lookup ending with last_hidden).
+    try testing.expect(mtpStashSettleWanted(0, 100, 4, 105, true, true));
+    try testing.expect(!mtpStashSettleWanted(0, 100, 4, 105, true, false));
+    try testing.expect(!mtpStashSettleWanted(0, 100, 4, 105, false, true));
+    // Exact flush onto total_len (no tail row needed).
+    try testing.expect(mtpStashSettleWanted(0, 100, 4, 104, true, false));
+    try testing.expect(mtpStashSettleWanted(0, 100, 4, 104, true, true));
+    try testing.expect(!mtpStashSettleWanted(0, 100, 4, 104, false, true));
+    // Gap from an earlier serial block or probe: settling would not make the snap adoptable.
+    try testing.expect(!mtpStashSettleWanted(120800, 14099, 3, 134910, true, true));
+    try testing.expect(!mtpStashSettleWanted(166453, 20825, 3, 187315, true, true));
+    // Overshoot and empty stash.
+    try testing.expect(!mtpStashSettleWanted(0, 100, 5, 104, true, true));
+    try testing.expect(!mtpStashSettleWanted(0, 100, 0, 101, true, true));
+    // Overflow safety.
+    try testing.expect(!mtpStashSettleWanted(max, 1, 1, max, true, true));
+    try testing.expect(!mtpStashSettleWanted(1, max, 1, max, true, true));
+    try testing.expect(!mtpStashSettleWanted(0, max, 1, max, true, true));
+}
+
+test "mtpStashSettleWanted: settling a 1..6-token decode-end stash flips restore from skip to adopt" {
+    const Plan = std.meta;
+    for ([_]usize{ 0, 163616 }) |base_pos| {
+        const off0: usize = 2833;
+        for (1..7) |n| {
+            const total_len = base_pos + off0 + n + 1;
+            // Before settling, the snapshot ends n+1 short and decode-end restore skips it.
+            try testing.expect(!prefix_cache_mod.specCarriesOneRow(base_pos, off0, total_len, true));
+            try testing.expectEqual(
+                Plan.Tag(prefix_cache_mod.SpecAdopt).skip,
+                Plan.activeTag(prefix_cache_mod.specAdoptPlan(base_pos, off0, total_len, true, true)),
+            );
+            // Settling the stash lands one row before total_len so carry + adopt succeed.
+            try testing.expect(mtpStashSettleWanted(base_pos, off0, n, total_len, true, true));
+            const settled = off0 + n;
+            try testing.expectEqual(total_len, base_pos + settled + 1);
+            try testing.expect(prefix_cache_mod.specCarriesOneRow(base_pos, settled, total_len, true));
+            const adopted = prefix_cache_mod.specAdoptPlan(base_pos, settled, total_len - 1, true, true);
+            try testing.expectEqual(Plan.Tag(prefix_cache_mod.SpecAdopt).head, Plan.activeTag(adopted));
+            try testing.expectEqual(settled, adopted.head);
+        }
     }
 }
