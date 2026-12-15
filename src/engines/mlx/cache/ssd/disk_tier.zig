@@ -1654,10 +1654,8 @@ pub const DiskTier = struct {
         else
             &.{ "k", "v", "ks", "kb", "vs", "vb" };
 
-        // Pre-allocate destination KV buffers on first chunk touch and update
-        // them incrementally per chunk via in-place buffer donation (`slice_update`).
-        // Keeping only one chunk's staging arrays alive at a time avoids holding
-        // all source chunks alongside the concatenated destination (halving peak RAM).
+        // Each chunk writes into one preallocated destination per layer (`slice_update` donates it in
+        // place), so a restore never holds every chunk next to a concatenated copy.
         const n_layers = cache.entries.len;
         const dst_bufs = try self.allocator.alloc(mlx.mlx_array, n_layers * kinds.len);
         @memset(dst_bufs, .{ .ctx = null });
@@ -1777,7 +1775,6 @@ pub const DiskTier = struct {
             const ring_layer = if (e.ring) |r| r.holds(li) else false;
             if (p and n != limit - (if (ring_layer) ring_start else 0)) return error.DiskCacheCorruptChunk;
         }
-        // Transfer evaluated destination buffers into `cache` (no second concat copy).
         for (cache.entries, 0..) |*dst, li| {
             transformer_mod.resetKVEntry(dst);
             if (!present[li]) continue;
@@ -10385,8 +10382,6 @@ test "DiskTier restoreKvInto: incremental chunk restore stays well below 2x KV p
     var buf: [512]u8 = undefined;
     const base = try tmpRoot(&tmp, io, &buf);
 
-    // 8 layers x 2 (K,V) x 8 heads x 1024 tokens (8 chunks of 128) x 128 hd x 2B = 32 MiB payload;
-    // destination capacity is nextCapacity(1024, 1025) = 1280 rows = 40 MiB.
     const n_layers: u32 = 8;
     const total_toks: usize = 1024;
     const chunk_toks: u32 = 128;
@@ -10433,8 +10428,7 @@ test "DiskTier restoreKvInto: incremental chunk restore stays well below 2x KV p
     const dst_bytes: usize = @intCast(dst.residentBytes());
     const peak_delta: usize = peak_after -| active_before;
     const chunk_bytes: usize = dst_bytes / 10; // 128 / 1280 = 1/10 of dst capacity (4 MiB)
-    // Old full-concat restore held dst (40 MiB) + all 8 chunks (32 MiB) = 72 MiB (1.8x dst).
-    // Incremental in-place donation holds dst (40 MiB) + 1 chunk (4 MiB) = ~44 MiB (<= 1.3x dst).
+    // The bar: the destination plus a few chunks, where a full concat holds every chunk at once.
     try testing.expect(dst_bytes >= 38 * 1024 * 1024);
     try testing.expect(peak_delta < dst_bytes + 3 * chunk_bytes);
 }
