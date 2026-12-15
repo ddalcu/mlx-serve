@@ -11,7 +11,7 @@ struct EngineVersion: Identifiable, Equatable, Sendable {
 /// booting the server. `--version` is a print-and-exit path (no port bind, no
 /// model load), so `probe` spawns the bundled binary as a one-shot subprocess
 /// and parses its output — letting Settings show MLX / mlx-c / ggml / llama.cpp
-/// / GGUF / ds4 versions even when the server isn't running. The Zig side
+/// / GGUF versions even when the server isn't running. The Zig side
 /// (src/version.zig) is the source of the output format.
 enum EngineVersions {
 
@@ -47,7 +47,6 @@ enum EngineVersions {
         case "ggml": return "ggml"
         case "llama.cpp": return "llama.cpp"
         case "gguf": return "GGUF format"
-        case "ds4": return "ds4"
         default: return name
         }
     }
@@ -61,7 +60,6 @@ enum EngineVersions {
         case "ggml": return "The tensor library under the llama.cpp GGUF engine (with its short commit)."
         case "llama.cpp": return "Pinned llama.cpp release serving `.gguf` models. Ships inside the app download."
         case "gguf": return "GGUF file-format version the engine reads."
-        case "ds4": return "Embedded ds4 engine (DeepSeek-V4-Flash), pinned commit."
         default: return ""
         }
     }

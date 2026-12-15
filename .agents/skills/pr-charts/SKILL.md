@@ -5,7 +5,7 @@ description: Turn llmprobe reports into the charts a perf PR embeds (one line pe
 
 ## PR charts
 
-The chart goes above the table in "How I verified it". A reviewer sees in two seconds whether a win holds at every context size or only at one.
+Put the chart above the table in **Verification** so reviewers can see whether a win holds at every context size or only at one.
 
 1. **Measure each arm with `tests/bench.sh`, alternating.** Run the ladder once per arm, then again in reverse order (A B B A), all in one session. Tag each run by arm and round (`--tag main-1`, `--tag pr-1`, `--tag pr-2`, `--tag main-2`) so the reports land in `~/claude-tmp/bench-<tag>/`. Serve arms from one binary with an env switch where you can, and use `--url` for a server you started yourself. `--full` gives a median of 3 per rung, out to 64k.
 2. **Chart them.**
@@ -14,11 +14,11 @@ The chart goes above the table in "How I verified it". A reviewer sees in two se
    ```
    The script writes `decode.png`, `prefill.png` and `ttft.png`. Each point is the median across that arm's reports, and the caption names the machine, model, engine version and report count. It reads `bench.contextScaling` and times nothing itself.
 3. **Look at the PNGs before posting.** A flat line at zero, a missing arm, or two arms that match to the digit means a bad run, not a result. Check each arm's server log for the engagement line (`.agents/skills/bench/SKILL.md`).
-4. **Host them.** `gh` can't attach images. Commit the PNGs to a branch of your public fork, for example `pr-charts` with a directory per PR, and link the raw URL. A private repo's raw URL renders for nobody else.
+4. **Attach them directly to the PR.** Follow [Screenshots and charts](../../../CONTRIBUTING.md#screenshots-and-charts). Use one `--attach` per chart and matching paths in the body.
    ```markdown
    | Prompt processing | Generation |
    |---|---|
-   | ![prefill](https://raw.githubusercontent.com/<you>/mlx-serve/pr-charts/<pr>/prefill.png) | ![decode](https://raw.githubusercontent.com/<you>/mlx-serve/pr-charts/<pr>/decode.png) |
+   | ![Prefill throughput](./charts/prefill.png) | ![Decode throughput](./charts/decode.png) |
    ```
 5. **One line of method under the charts:** chip, macOS, model, flags, runs per arm, arm order.
 

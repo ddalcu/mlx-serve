@@ -106,7 +106,7 @@ pub fn resolutionRefusal(req: *const abi.Request, resolution: u32) ?Verdict {
     const room = job.gpuHeadroom();
     if (need <= room) return null;
     const gb: f64 = 1 << 30;
-    return req.refuseFmt(.unsupported, "this resolution needs more GPU memory than is free: send a lower 'resolution'", "resolution {d} needs ~{d:.1} GB of free GPU memory but {d:.1} GB is free: send a lower 'resolution' (1024 needs ~{d:.0} GB)", .{
+    return req.refuseFmt(.too_large, "this resolution needs more GPU memory than is free: send a lower 'resolution'", "resolution {d} needs ~{d:.1} GB of free GPU memory but {d:.1} GB is free: send a lower 'resolution' (1024 needs ~{d:.0} GB)", .{
         resolution, @as(f64, @floatFromInt(need)) / gb, @as(f64, @floatFromInt(room)) / gb, @as(f64, @floatFromInt(config.peakBytes(1024))) / gb,
     });
 }

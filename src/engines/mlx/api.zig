@@ -35,6 +35,7 @@ pub const table: host.Api = .{
     .release_status = scheduler.releaseStatus,
     .load_error_name = scheduler.loadErrorName,
     .unload = unload,
+    .unload_if_idle = unloadIfIdle,
     .free_model_state = model_state.freeMlx,
     .unload_resident = model_state.unloadResident,
     .holds_pair = distributed.holds,
@@ -131,6 +132,11 @@ fn unload(sch: *Scheduler, id: []const u8, window_ms: ?i64) ?[]const u8 {
     return null;
 }
 
+fn unloadIfIdle(sch: *Scheduler, id: []const u8) ?[]const u8 {
+    scheduler.unloadModelOnlyIfIdle(sch, id) catch |e| return @errorName(e);
+    return null;
+}
+
 fn hotCacheBytes(lm: *const LoadedModel) u64 {
     return if (lm.prefix_cache) |hc| hc.residentBytes() else 0;
 }
@@ -207,7 +213,9 @@ fn supportsVideo(lm: *const LoadedModel) bool {
 }
 
 fn facts(lm: *const LoadedModel, out: *host.Facts) void {
+    const trunk = if (lm.transformer) |xfm| xfm.qwen4Trunk() else null;
     out.* = .{
+        .qwen4_w8a8 = if (trunk) |t| t.w8a8.mode else null,
         .has_mtp = lm.mtp != null,
         .has_transformer = lm.transformer != null,
         .module_owned = if (lm.transformer) |t| t.ownsModuleDecodeState() else false,

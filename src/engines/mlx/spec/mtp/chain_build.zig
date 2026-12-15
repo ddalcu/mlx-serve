@@ -637,6 +637,7 @@ test "GroupMask: a shared mask stays one handle, differing rows stack to [N,1,V]
     const b = mlx.mlx_array_new_data(&b_data, &[_]c_int{4}, 1, .bool_);
     defer _ = mlx.mlx_array_free(b);
     var g: [3]Generator = undefined;
+    for (&g) |*x| x.penalty_counts = .{};
     for (&g) |*x| x.xfm = &xfm;
     g[0].sampling = .{ .suppress_mask = a };
     g[1].sampling = .{ .suppress_mask = a };

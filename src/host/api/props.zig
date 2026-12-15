@@ -30,6 +30,7 @@ const computeMaxSafeContext = @import("admission.zig").computeMaxSafeContext;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const glp_stack = @import("../../sdk/weights/glp.zig");
 
 /// Pure body-builder for `GET /props`. Split out from `handleProps` so it
 /// can be unit-tested without standing up a real `LoadedModel`. Caller owns
@@ -142,12 +143,11 @@ const PropsSettings = struct {
 
 const PropsEngine = @import("../engines/served.zig").Kind;
 
-/// ds4 and llama.cpp bypass generate.zig: MLX decode levers, PLD and the MLX drafters never run there.
+/// llama.cpp and the other engines beside MLX bypass generate.zig: MLX decode levers, PLD and the MLX drafters never run there.
 fn embeddedEngineSettings(st: PropsSettings, engine: PropsEngine, engine_mtp: bool) PropsSettings {
     if (engine == .mlx) return st;
     var out = st;
     out.engine = @tagName(engine);
-    if (engine == .ds4) out.kv_quant = "off";
     out.decode_attn_quant = false;
     out.prefill_chunk = 0;
     out.mtp_loaded = engine_mtp;
@@ -281,6 +281,16 @@ pub fn loraPropsJson(allocator: std.mem.Allocator, adapters: []const lora_stack.
     return out.toOwnedSlice(allocator);
 }
 
+/// The loaded model's GLP control vector (its launch flag or saved setting): the file's name, the layers it steers and
+/// the alpha, never a path. Empty when nothing armed it.
+pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8 {
+    const a = armed orelse return allocator.dupe(u8, "");
+    const v = a.vector;
+    const name = try jsonEscape(allocator, v.name);
+    defer allocator.free(name);
+    return std.fmt.allocPrint(allocator, ",\"glp\":{{\"name\":{s},\"layers\":{d},\"first_layer\":{d},\"last_layer\":{d},\"alpha\":{d:.4}}}", .{ name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], a.alpha });
+}
+
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
     const ctx_len = getEffectiveContextLength(config);
@@ -295,13 +305,13 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     var active_mem: usize = 0;
     var peak_mem: usize = 0;
     // MLX's reclaimable buffer pool. Always read from MLX — the embedded
-    // engines don't feed it, so it correctly reads ~0 on a ds4/llama session
+    // engines don't feed it, so it correctly reads ~0 on a llama.cpp session
     // rather than needing a per-engine branch.
     var cache_mem: usize = 0;
     _ = mlx.mlx_get_cache_memory(&cache_mem);
     if (lm.servesGguf()) {
-        // A GGUF engine allocates outside MLX's counters: what it says it holds (ds4: the GGUF and its
-        // session's KV/scratch; llama.cpp: the GGUF, its KV unexposed), so the app's memory bar is not 0/0.
+        // A GGUF engine allocates outside MLX's counters: what it says it holds (llama.cpp: the
+        // GGUF, its KV unexposed), so the app's memory bar is not 0/0.
         active_mem = @intCast(lm.engine.?.residentBytes());
         peak_mem = active_mem;
     } else {
@@ -324,10 +334,14 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(cluster_json);
     const plugins_json = try plugin_loader.processStatusJson(allocator, auth.peerIsLoopback(stream));
     defer allocator.free(plugins_json);
+    const glp_armed = glp_stack.launchFor(lm.path);
+    defer if (glp_armed) |armed| glp_stack.releaseVector(armed.vector);
+    const glp_json = try glpPropsJson(allocator, glp_armed);
+    defer allocator.free(glp_json);
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, build_options.version, plugins_json, registryGeneration() });
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, glp_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(extra_json);
 
     const kv_cache_mem: u64 = if (http_server.launch().global_scheduler) |sch|
@@ -501,6 +515,30 @@ test "loraPropsJson: the /props lora object names identity, never a path" {
     try testing.expectEqual(@as(usize, 0), empty.len);
 }
 
+test "glpPropsJson: the /props glp object names the vector, never its path" {
+    const layers = [_]u32{ 1, 2 };
+    const directions = [_]f32{ 1, 0, 0, 1 };
+    const v: glp_stack.Vector = .{ .width = 2, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "qwen4 \"refusal\"" };
+    const frag = try glpPropsJson(testing.allocator, .{ .vector = &v, .alpha = 4 });
+    defer testing.allocator.free(frag);
+    var config = model_mod.ModelConfig{};
+    config.model_type = "qwen4_exp";
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
+    defer testing.allocator.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const glp = parsed.value.object.get("glp") orelse return error.MissingGlp;
+    try testing.expectEqualStrings("qwen4 \"refusal\"", glp.object.get("name").?.string);
+    try testing.expectEqual(@as(i64, 2), glp.object.get("layers").?.integer);
+    try testing.expectEqual(@as(i64, 1), glp.object.get("first_layer").?.integer);
+    try testing.expectEqual(@as(i64, 2), glp.object.get("last_layer").?.integer);
+    try testing.expectEqual(@as(f64, 4), glp.object.get("alpha").?.float);
+    // Nothing armed: no object.
+    const empty = try glpPropsJson(testing.allocator, null);
+    defer testing.allocator.free(empty);
+    try testing.expectEqual(@as(usize, 0), empty.len);
+}
+
 test "settingsPropsJson: /props names the effective serving settings a benchmark ran under" {
     const frag = try settingsPropsJson(testing.allocator, .{
         .engine = "mlx",
@@ -569,20 +607,15 @@ test "settingsPropsJson: /props reports the prefill decode share" {
 test "embeddedEngineSettings: an engine-backed model reports only the levers its engine runs" {
     const base: PropsSettings = .{ .engine = "mlx", .kv_quant = "8", .kv_attn_mode = .auto, .decode_attn_quant = true, .prefill_chunk = 8192, .mtp_loaded = false, .mtp_default_on = false, .mtp_acceptance = .exact, .mtp_depth = 0, .mtp_adaptive = true, .max_mtp_ctx = 0, .drafter = "assistant", .pld = .{ .enable = true, .draft_len = 5, .key_len = 3 }, .max_concurrent = 4, .prefix_cache_mem_bytes = 2048, .prefix_cache_disk_bytes = 0, .prefill_decode_share = 0.5 };
 
-    const ds4 = embeddedEngineSettings(base, .ds4, true);
-    try testing.expectEqualStrings("ds4", ds4.engine);
-    try testing.expectEqualStrings("off", ds4.kv_quant);
-    try testing.expect(!ds4.decode_attn_quant and !ds4.pld.enable and !ds4.mtp_adaptive);
-    try testing.expect(ds4.mtp_loaded and ds4.mtp_default_on);
-    try testing.expectEqualStrings("none", ds4.drafter);
-    try testing.expectEqual(@as(usize, 0), ds4.prefill_chunk);
-    try testing.expectEqual(@as(f32, 0), ds4.prefill_decode_share);
-
     const llama = embeddedEngineSettings(base, .llama, false);
     try testing.expectEqualStrings("llama", llama.engine);
     try testing.expectEqualStrings("8", llama.kv_quant);
     try testing.expect(!llama.decode_attn_quant and !llama.pld.enable and !llama.mtp_default_on);
     try testing.expectEqual(@as(f32, 0), llama.prefill_decode_share);
+    const llama_mtp = embeddedEngineSettings(base, .llama, true);
+    try testing.expect(llama_mtp.mtp_loaded and llama_mtp.mtp_default_on and !llama_mtp.mtp_adaptive);
+    try testing.expectEqualStrings("none", llama_mtp.drafter);
+    try testing.expectEqual(@as(usize, 0), llama_mtp.prefill_chunk);
 
     // The Neural Engine: none of the MLX levers either.
     const ane = embeddedEngineSettings(base, .ane, false);

@@ -1,6 +1,7 @@
 //! W8A8 for media DiT linears on NAX GPUs (M5+), on by default only with 64 GiB of RAM
 //! (`--w8a8` / `--no-w8a8` override). LOSSY: the tensor unit's int8 x int8 rate is ~1.7x its bf16
 //! rate there, and a DiT forward is GEMM-bound at every resolution.
+//! Qwen4 prefill opts in separately and uses transient configs for variable prompt lengths.
 //!
 //! Weights and activations are rotated along K by the same block-256
 //! Hadamard with fixed signs (orthogonal, so `x W^T` is unchanged), which
@@ -27,8 +28,21 @@ pub fn defaultOn(nax_present: bool, ram_bytes: u64) bool {
     return nax_present and ram_bytes >= DEFAULT_MIN_RAM_BYTES;
 }
 
+pub const Qwen4Mode = enum {
+    off,
+    linears,
+    experts,
+
+    pub fn parse(arg: []const u8) ?Qwen4Mode {
+        if (std.mem.eql(u8, arg, "--qwen4-w8a8")) return .linears;
+        if (std.mem.eql(u8, arg, "--qwen4-w8a8=experts")) return .experts;
+        return null;
+    }
+};
+
 /// Process-wide under `-Dunits` (sdk/util/shared.zig): one copy in the host.
 const W8a8State = struct {
+    qwen4: Qwen4Mode = .off,
     /// Process switch; `main` sets it from `defaultOn` before it reads `--w8a8` / `--no-w8a8`. Off under
     /// `zig build test`, so every other oracle keeps its packed numerics and the tests of this route opt in.
     enabled: bool = false,
@@ -430,6 +444,7 @@ pub const RQ_SOURCE = kernelSource("kernels/dit/w8a8_rq.metal");
 /// A BM x BN output tile per threadgroup (four simdgroups share one tensor op),
 /// K stepped by 64, tiles row-major. The epilogue follows (`EPI_*`).
 pub const GEMM_BODY = kernelSource("kernels/dit/w8a8_gemm_body.metal");
+pub const EXPERT_BODY = "#define W8A8_EXPERT\n" ++ GEMM_BODY;
 
 /// Full tiles store through the destination tensor; an edge tile stores
 /// element by element, since the tensor store does not clip.
@@ -442,6 +457,7 @@ pub const EPI_SWIGLU = kernelSource("kernels/dit/w8a8_epi_swiglu.metal");
 var rq_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gemm_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var swiglu_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var expert_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 const RqKey = struct { m: c_int, k: c_int, dt: mlx.mlx_dtype };
 const GemmKey = struct { m: c_int, n: c_int, dt: mlx.mlx_dtype, swiglu: bool };
 var rq_cfg: std.AutoHashMapUnmanaged(RqKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -458,8 +474,8 @@ fn newKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0
     return k;
 }
 
-fn rqConfig(key: RqKey) !mlx.mlx_fast_metal_kernel_config {
-    if (rq_cfg.get(key)) |c| return c;
+fn rqConfig(key: RqKey, cache: bool) !mlx.mlx_fast_metal_kernel_config {
+    if (cache) if (rq_cfg.get(key)) |c| return c;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.m, key.k }, 2, .int8));
@@ -468,25 +484,41 @@ fn rqConfig(key: RqKey) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", key.dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CH", @divTrunc(@divExact(key.k, BLOCK) + 7, 8)));
-    try rq_cfg.put(std.heap.c_allocator, key, cfg);
+    if (cache) try rq_cfg.put(std.heap.c_allocator, key, cfg);
     return cfg;
 }
 
-fn gemmConfig(key: GemmKey) !mlx.mlx_fast_metal_kernel_config {
-    if (gemm_cfg.get(key)) |c| return c;
+pub const GemmKind = enum { media, prompt, expert };
+pub const Runs = struct {
+    tiles: mlx.mlx_array,
+    count: mlx.mlx_array,
+    max_tiles: c_int,
+    experts: c_int,
+};
+
+pub fn gemmTile(m: c_int, kind: GemmKind) [2]c_int {
+    return switch (kind) {
+        .media => if (m < 8192) .{ 128, 64 } else .{ 64, 128 },
+        .prompt => if (m <= 2048) .{ 64, 64 } else .{ 128, 64 },
+        .expert => .{ 64, 128 },
+    };
+}
+
+fn gemmConfig(key: GemmKey, kind: GemmKind, runs: ?Runs) !mlx.mlx_fast_metal_kernel_config {
+    if (kind == .media) if (gemm_cfg.get(key)) |c| return c;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const out_n = if (key.swiglu) @divExact(key.n, 2) else key.n;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.m, out_n }, 2, key.dt));
-    // Measured on M5 Ultra: tall tiles win below ~8k rows, wide tiles above.
-    const bm: c_int = if (key.m < 8192) 128 else 64;
-    const bn: c_int = @divExact(8192, bm);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(key.n + bn - 1, bn) * 128, @divTrunc(key.m + bm - 1, bm), 1));
+    const bm, const bn = gemmTile(key.m, kind);
+    const gy = if (runs) |r| r.max_tiles else @divTrunc(key.m + bm - 1, bm);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(key.n + bn - 1, bn) * 128, gy, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", key.dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", bm));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BN", bn));
-    try gemm_cfg.put(std.heap.c_allocator, key, cfg);
+    if (runs) |r| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "E", r.experts));
+    if (kind == .media) try gemm_cfg.put(std.heap.c_allocator, key, cfg);
     return cfg;
 }
 
@@ -502,6 +534,14 @@ pub const Act = struct {
 
 /// Rotate + quantize `x2` [M, K] (float) in one launch.
 pub fn quantize(x2: mlx.mlx_array, s: mlx.mlx_stream) !Act {
+    return quantizeImpl(x2, s, true);
+}
+
+pub fn quantizePrompt(x2: mlx.mlx_array, s: mlx.mlx_stream) !Act {
+    return quantizeImpl(x2, s, false);
+}
+
+fn quantizeImpl(x2: mlx.mlx_array, s: mlx.mlx_stream, cache: bool) !Act {
     const sh = mlx.getShape(x2);
     const m = sh[0];
     const k = sh[1];
@@ -512,7 +552,11 @@ pub fn quantize(x2: mlx.mlx_array, s: mlx.mlx_stream) !Act {
     defer _ = mlx.mlx_vector_array_free(iv);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, rq_kernel.?, iv, try rqConfig(.{ .m = m, .k = k, .dt = dt }), s));
+    const cfg = try rqConfig(.{ .m = m, .k = k, .dt = dt }, cache);
+    defer if (!cache) {
+        _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    };
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, rq_kernel.?, iv, cfg, s));
     var xq = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(xq);
     var xs = mlx.mlx_array_new();
@@ -525,18 +569,37 @@ pub fn quantize(x2: mlx.mlx_array, s: mlx.mlx_stream) !Act {
 /// `act @ w^T` in `dt`: [M, N], or [M, N/2] `silu(gate) * up` when `swiglu`
 /// (`w` from `Weight.interleave`).
 pub fn gemm(act: Act, w: *const Weight, dt: mlx.mlx_dtype, swiglu: bool, s: mlx.mlx_stream) !mlx.mlx_array {
+    return gemmImpl(act, w, dt, swiglu, s, .media, null);
+}
+
+pub fn promptGemm(act: Act, w: *const Weight, dt: mlx.mlx_dtype, swiglu: bool, s: mlx.mlx_stream, runs: ?Runs) !mlx.mlx_array {
+    return gemmImpl(act, w, dt, swiglu, s, if (runs == null) .prompt else .expert, runs);
+}
+
+fn gemmImpl(act: Act, w: *const Weight, dt: mlx.mlx_dtype, swiglu: bool, s: mlx.mlx_stream, kind: GemmKind, runs: ?Runs) !mlx.mlx_array {
     const m = mlx.getShape(act.xq)[0];
-    const kp = if (swiglu) &swiglu_kernel else &gemm_kernel;
-    if (kp.* == null) kp.* = if (swiglu)
+    const kp = if (runs != null) &expert_kernels[@intFromBool(swiglu)] else if (swiglu) &swiglu_kernel else &gemm_kernel;
+    if (kp.* == null) kp.* = if (runs != null)
+        try newKernel(if (swiglu) "msv_w8a8_expert_gu" else "msv_w8a8_expert_down", &.{ "xq", "wq", "xs", "ws", "tiles", "tile_count" }, &.{"y"}, if (swiglu) EXPERT_BODY ++ EPI_SWIGLU else EXPERT_BODY ++ EPI_PLAIN, HEADER)
+    else if (swiglu)
         try newKernel("msv_w8a8_swiglu", &.{ "xq", "wq", "xs", "ws" }, &.{"y"}, GEMM_BODY ++ EPI_SWIGLU, HEADER)
     else
         try newKernel("msv_w8a8_gemm", &.{ "xq", "wq", "xs", "ws" }, &.{"y"}, GEMM_BODY ++ EPI_PLAIN, HEADER);
-    const inputs = [_]mlx.mlx_array{ act.xq, w.wq, act.xs, w.ws };
-    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    var inputs = [_]mlx.mlx_array{ act.xq, w.wq, act.xs, w.ws, undefined, undefined };
+    if (runs) |r| {
+        inputs[4] = r.tiles;
+        inputs[5] = r.count;
+    }
+    const iv = mlx.mlx_vector_array_new_data(&inputs, if (runs != null) 6 else 4);
     defer _ = mlx.mlx_vector_array_free(iv);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kp.*.?, iv, try gemmConfig(.{ .m = m, .n = w.n, .dt = dt, .swiglu = swiglu }), s));
+    const n = if (runs) |r| @divExact(w.n, r.experts) else w.n;
+    const cfg = try gemmConfig(.{ .m = m, .n = n, .dt = dt, .swiglu = swiglu }, kind, runs);
+    defer if (kind != .media) {
+        _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    };
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kp.*.?, iv, cfg, s));
     var y = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
     if (!engaged_logged) {
@@ -568,7 +631,11 @@ fn retained(a: mlx.mlx_array) !mlx.mlx_array {
 
 /// `x[..., K] @ w^T` → `[..., N]` in x's dtype.
 pub fn forward(x: mlx.mlx_array, w: *const Weight, s: mlx.mlx_stream) !mlx.mlx_array {
-    return forwardImpl(x, w, false, s);
+    return forwardImpl(x, w, false, s, .media);
+}
+
+pub fn forwardPrompt(x: mlx.mlx_array, w: *const Weight, s: mlx.mlx_stream) !mlx.mlx_array {
+    return forwardImpl(x, w, false, s, .prompt);
 }
 
 /// `forward` for an activation stream in any float dtype, the result in `dt`: bf16 and f16 run as they
@@ -590,14 +657,14 @@ pub fn forwardAs(x: mlx.mlx_array, w: *const Weight, dt: mlx.mlx_dtype, s: mlx.m
 
 /// `silu(x @ gate^T) * (x @ up^T)` → `[..., N/2]`, `w` from `Weight.interleave`.
 pub fn forwardSwiglu(x: mlx.mlx_array, w: *const Weight, s: mlx.mlx_stream) !mlx.mlx_array {
-    return forwardImpl(x, w, true, s);
+    return forwardImpl(x, w, true, s, .media);
 }
 
 /// The two projections of an interleaved pair, apart (an attached LoRA acts on each).
 pub const Pair = struct { gate: mlx.mlx_array, up: mlx.mlx_array };
 
 pub fn forwardPair(x: mlx.mlx_array, w: *const Weight, s: mlx.mlx_stream) !Pair {
-    const y = try forwardImpl(x, w, false, s);
+    const y = try forwardImpl(x, w, false, s, .media);
     defer _ = mlx.mlx_array_free(y);
     const sh = mlx.getShape(y);
     const half = @divExact(sh[sh.len - 1], 2);
@@ -622,7 +689,7 @@ pub fn forwardPair(x: mlx.mlx_array, w: *const Weight, s: mlx.mlx_stream) !Pair 
     return .{ .gate = out[0], .up = out[1] };
 }
 
-fn forwardImpl(x: mlx.mlx_array, w: *const Weight, swiglu: bool, s: mlx.mlx_stream) !mlx.mlx_array {
+fn forwardImpl(x: mlx.mlx_array, w: *const Weight, swiglu: bool, s: mlx.mlx_stream, kind: GemmKind) !mlx.mlx_array {
     const sh = mlx.getShape(x);
     if (sh.len == 0 or sh[sh.len - 1] != w.k) return error.W8a8BadInput;
     const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(w.k))));
@@ -632,13 +699,13 @@ fn forwardImpl(x: mlx.mlx_array, w: *const Weight, swiglu: bool, s: mlx.mlx_stre
         var x2 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x2);
         try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ rows, w.k }, 2, s));
-        const act = try quantize(x2, s);
+        const act = try quantizeImpl(x2, s, kind == .media);
         quantize_calls += 1;
         dropMemo();
         memo_act = act;
         memo_x = try retained(x);
     }
-    const y2 = try gemm(memo_act.?, w, dt, swiglu, s);
+    const y2 = try gemmImpl(memo_act.?, w, dt, swiglu, s, kind, null);
     defer _ = mlx.mlx_array_free(y2);
     var osh: [8]c_int = undefined;
     @memcpy(osh[0..sh.len], sh);
@@ -1096,12 +1163,14 @@ test "w8a8 resident bytes re-bill each convertible linear at its int8 copy" {
         "decoder.layers.3.mlp.down_proj.weight",                    "transformer_blocks.4.ff_in.weight",
         "transformer_blocks.4.attn.to_out.0.weight",                "blocks.9.attn2.k.weight",
         "blocks.9.moe.shared.fc1.weight",                           "blocks.12.skip.linear.weight",
+        "model.transformer.layers.2.linear_attn.in_proj_qkv.weight", "model.transformer.layers.3.self_attn.o_proj.weight",
     }) |n| try testing.expect(converted(n));
     for ([_][]const u8{
         "transformer.patchify_proj.weight",                  "transformer.adaln_single.linear.weight",
         "encoder.lyric_encoder.layers.0.mlp.up_proj.weight", "decoder.condition_embedder.weight",
         "blocks.9.moe.experts.fc1.weight",                   "blocks.9.moe.gate.weight",
         "x_embedder.weight",                                 "proj_in.weight",
+        "prompt_encoder.transformer.layers.0.mlp.up_proj.weight",
     }) |n| try testing.expect(!converted(n));
 }
 
@@ -1245,4 +1314,22 @@ test "w8a8 serves f16 activations as they are: right answer, one quantization fo
     defer _ = mlx.mlx_array_free(ref);
     try mlx.check(mlx.mlx_matmul(&ref, xf, wtr, s));
     try testing.expect(try relRms(y, ref, s) < 0.03);
+}
+
+test "qwen4 W8A8 CLI is independent of the media default and distinguishes the expert bank" {
+    const t = std.testing;
+    try t.expectEqual(Qwen4Mode.off, (W8a8State{ .enabled = true }).qwen4);
+    try t.expectEqual(Qwen4Mode.linears, Qwen4Mode.parse("--qwen4-w8a8").?);
+    try t.expectEqual(Qwen4Mode.experts, Qwen4Mode.parse("--qwen4-w8a8=experts").?);
+    try t.expect(Qwen4Mode.parse("--w8a8") == null);
+    try t.expect(Qwen4Mode.parse("--qwen4-w8a8=unknown") == null);
+}
+
+test "qwen4 W8A8 prompt tiles leave the media tiles alone" {
+    const t = std.testing;
+    try t.expectEqual([2]c_int{ 128, 64 }, gemmTile(512, .media));
+    try t.expectEqual([2]c_int{ 64, 128 }, gemmTile(8192, .media));
+    try t.expectEqual([2]c_int{ 64, 64 }, gemmTile(2048, .prompt));
+    try t.expectEqual([2]c_int{ 128, 64 }, gemmTile(8192, .prompt));
+    try t.expectEqual([2]c_int{ 64, 128 }, gemmTile(8192, .expert));
 }

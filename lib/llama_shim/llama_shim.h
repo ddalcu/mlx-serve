@@ -1,11 +1,10 @@
-// Clean C API over llama.cpp's libllama, in the spirit of ds4.h.
+// Clean C API over llama.cpp's libllama.
 //
 // libllama exposes large, ABI-fragile structs (llama_model_params,
 // llama_context_params) and a verbose decode/sample protocol. Rather than mirror
 // those structs in Zig (where a field drift silently corrupts memory), this shim
 // compiles against the real llama.h (so the ABI is always correct) and exports a
-// small, stable surface that src/llama_ffi.zig mirrors 1:1 — exactly how
-// src/ds4_ffi.zig mirrors ds4.h.
+// small, stable surface that src/engines/llama/ffi.zig mirrors 1:1.
 //
 // Lifetimes & threading: the engine wraps a loaded model + vocab (and an
 // optional MTP draft head); a context wraps ONE llama_context holding n_seq

@@ -82,6 +82,16 @@ struct MusicGenView: View {
     @State private var topK: Int? = nil
     /// Keep the model resident after generating (default off → unload).
     @State private var keepResident: Bool = false
+    /// An ACE-Music pack downloaded before the bundle kept `drafter/` fetches it
+    /// once, into the pack: the server drafts music with it from the next load.
+    private func fetchAceMusicDrafter() {
+        guard model.family == .acemusic,
+              let dir = ServerManager.resolveModelDir(repo: model.repo),
+              AceMusicDrafter.missing(packDir: dir) else { return }
+        let gem = AceMusicDrafter.gem(repo: model.repo)
+        if !downloads.isFetchingGem(gem) { downloads.startGem(gem, modelDir: dir) }
+    }
+
     /// Hydration guard — see ImageGenView for the full rationale.
     @State private var hydrating: Bool = false
     @State private var didHydrate: Bool = false
@@ -101,6 +111,7 @@ struct MusicGenView: View {
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .task(id: model) { fetchAceMusicDrafter() }
         .onChange(of: model) { _, m in
             guard !hydrating else { return }
             durationSeconds = min(max(durationSeconds, m.durationRange.lowerBound), m.durationRange.upperBound)
@@ -178,9 +189,6 @@ struct MusicGenView: View {
                     // whether or not a drag is in the air, so the Voice pane's
                     // well opens this gap for free and Duration does not.
                     advancedSection.padding(.top, 8)
-                    // Generate stands apart from the settings it acts on.
-                    actionRow.padding(.top, 14)
-                    LoadingModelsRow()
                 }
                 // Full-width, leading-aligned frame OUTSIDE the padding — see
                 // AudioGenView.
@@ -191,6 +199,19 @@ struct MusicGenView: View {
             .opacity(radio.isOn ? 0.45 : 1)
             .safeAreaInset(edge: .top, spacing: 0) {
                 if radio.isOn { RadioLockBanner() }
+            }
+            // Generate is pinned under the form, so a long one never scrolls it away.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        actionRow
+                        LoadingModelsRow()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+                .background(.bar)
             }
             .frame(minWidth: 340, idealWidth: 380)
 
@@ -333,6 +354,7 @@ struct MusicGenView: View {
         case .minimaxMusic3: return "MiniMax Music 3"
         case .yue2: return "YuE2"
         case .heartmula: return "HeartMuLa"
+        case .acemusic: return "ACE-Music"
         }
     }
 
@@ -701,6 +723,12 @@ struct MusicGenView: View {
     private var modelSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             modelChooser
+            // ACE Music asks to be credited wherever its model is offered.
+            if model.family == .acemusic {
+                Link(destination: URL(string: "https://acemusic.ai")!) {
+                    Text("Model by ACE Music").font(.app(.caption))
+                }
+            }
             if lanModel == nil && !downloads.bundleReady(model.bundle) {
                 // Local-only models have no HF download yet — steer the user to
                 // the on-device conversion instead of a Download button.
@@ -750,7 +778,9 @@ struct MusicGenView: View {
                 }
                 .toggleStyle(.checkbox)
                 if autoLength {
-                    Text("The model ends the song after the last lyric.")
+                    Text(L10n.text(model.family == .acemusic
+                         ? "The model picks the length, at least 30 seconds."
+                         : "The model ends the song after the last lyric."))
                         .font(.app(.caption2)).foregroundStyle(.secondary)
                 }
             }
@@ -759,7 +789,7 @@ struct MusicGenView: View {
                 // against the pane margin puts a number and its name at opposite
                 // ends of a wide row with nothing between them to tie the two.
                 HStack(spacing: 6) {
-                    Text(model.supportsAutoLength ? "Limit" : "Duration").font(.app(.headline).weight(.semibold))
+                    Text(model.endsOwnSong ? "Limit" : "Duration").font(.app(.headline).weight(.semibold))
                     // Typed entry beside the slider: the slider steps by 5 and
                     // landing on 95 s by dragging is not a thing anyone should do.
                     NumberField(range: durationRangeInt,
@@ -771,7 +801,7 @@ struct MusicGenView: View {
                     Spacer()
                 }
                 Slider(value: $durationSeconds, in: model.durationRange, step: 5)
-                if model.supportsAutoLength {
+                if model.endsOwnSong {
                     Text("A limit with a few seconds of grace — the model ends the song earlier when it can.")
                         .font(.app(.caption2)).foregroundStyle(.secondary)
                 } else if model.family != .acestep {

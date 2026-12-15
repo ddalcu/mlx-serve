@@ -598,7 +598,7 @@ pub const Table = struct {
                         continue;
                     }
                     if (row >= tb.rows or
-                        !edir.readRow(tb.fd, r.w[i * tb.wlen ..][0..tb.wlen], tb.w_off + row * tb.w_stride) or
+                        !edir.readRow(tb.wfd(), r.w[i * tb.wlen ..][0..tb.wlen], tb.w_off + row * tb.w_stride) or
                         !sb.read(tb.fd, r.s[i * tb.slen ..][0..tb.slen], tb.s_off + row * tb.s_stride) or
                         (tb.mode == .affine and !bb.read(tb.fd, r.b[i * tb.slen ..][0..tb.slen], tb.b_off + row * tb.s_stride)))
                     {
@@ -635,10 +635,10 @@ pub const Table = struct {
             return .{ .w = w, .s = sc, .b = bi };
         }
         // A DSpark verify's 6 x 24 rows wait at the first Engram layer: 16 rows per thread, this one included.
-        // A direct read waits on the drive, not on a page fault: twice the threads.
+        // A direct read takes the drive's thread count (`PAR_THREADS_DIRECT`), a page-cache one `PAR_THREADS`.
         const parts = std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, @as(usize, if (self.direct) PAR_THREADS_DIRECT else PAR_THREADS));
         if (parts > 1) {
-            var threads: [PAR_THREADS_DIRECT]?std.Thread = @splat(null);
+            var threads: [@max(PAR_THREADS, PAR_THREADS_DIRECT)]?std.Thread = @splat(null);
             for (threads[1..parts], 1..) |*t, k| t.* = std.Thread.spawn(.{}, Job.runVoid, .{ &job, k, parts }) catch null;
             var failed = !job.run(0, parts);
             for (threads[1..parts], 1..) |t, k| {
@@ -897,7 +897,7 @@ pub const Prefetch = struct {
     fn readGrid(self: *Prefetch, g: *Grid, layer: usize) bool {
         const n_spans = g.items.len / self.tables.len;
         if (self.stop.load(.acquire)) return false;
-        if (g.len >= grid_rows and self.tables[layer].direct) {
+        if (readsWhole(g.len, self.tables[layer])) {
             self.readGridTable(g, self.tables[layer], layer, n_spans);
             return true;
         }
@@ -908,6 +908,13 @@ pub const Prefetch = struct {
             item.state.store(if (item.raw != null) done else failed, .release);
         }
         return true;
+    }
+
+    /// Whether a grid of `len` tokens reads `table` whole, its distinct rows once: past the page cache (a streamed
+    /// bank's table, or a resident pack's codes while RAM is tight) a row recurring across spans would be read again
+    /// from the drive.
+    fn readsWhole(len: usize, table: *const Table) bool {
+        return len >= grid_rows and (table.direct or table.past_cache.load(.acquire));
     }
 
     /// The direct Engram reads: table `layer`'s rows of the whole grid: its ids sorted and made distinct, read once
@@ -1057,14 +1064,13 @@ const PAR_ROWS_PER_THREAD = 16;
 const PAR_THREADS = 32;
 
 /// The direct Engram reads: a prompt span's read threads when the reads go past the cache.
-const PAR_THREADS_DIRECT = 64;
-/// a prompt grid's table read's threads (the stock: 64), a deeper queue for the drive (a machine
-/// parameter, not the cell's). The table's distinct rows, about 155K on a cold 16K card at about 4 KB each, one direct
-/// pread a row; the first Engram layer otherwise waits on table 0 with the GPU idle. Exact: the same rows into the same
-/// buffers; only how many threads read them.
-const GRID_THREADS = 128;
+const PAR_THREADS_DIRECT = 20;
+/// A prompt grid's table read's threads: one direct 4 KB pread a row. Past ~20 the drive gives no more reads while the
+/// kernel's contention multiplies each read's CPU. Exact: the same rows into the same buffers; only how many threads
+/// read them.
+const GRID_THREADS = 20;
 comptime {
-    if (GRID_THREADS < PAR_THREADS_DIRECT) @compileError("GRID_THREADS below the stock 64");
+    if (GRID_THREADS < PAR_THREADS_DIRECT) @compileError("GRID_THREADS below PAR_THREADS_DIRECT");
 }
 /// The direct Engram reads: a grid of at least this many tokens (a prompt's) reads each table whole.
 const grid_rows = 1024;
@@ -1510,6 +1516,39 @@ test "dsv41 engram: a prompt grid read whole past the cache (a streamed bank's t
     for (ids, 0..) |*id, i| id.* = @intCast((i * 7 + 3) % 4);
     var pfs: [2]*Prefetch = undefined;
     for (&pfs, [_]*const Table{ &plain, &direct }) |*pf, t| pf.* = try Prefetch.start(testing.allocator, &.{t}, &.{.{ .at = 0, .len = grid_rows, .ids = ids }}, 2, 256);
+    defer for (pfs) |pf| pf.finish();
+    for (0..grid_rows / 256) |k| {
+        const a = try pfs[0].take(0, 0, k);
+        defer a.deinit(testing.allocator);
+        const b = try pfs[1].take(0, 0, k);
+        defer b.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, a.w, b.w);
+        try testing.expectEqualSlices(u8, a.s, b.s);
+    }
+}
+
+test "dsv41 engram: a resident table read past the cache reads a prompt grid whole, and hands each span the span read's rows" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRawFp8Fixture(io, td.dir);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    var plain = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
+    defer plain.close();
+    var past = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
+    defer past.close();
+    past.openCodes();
+    try testing.expect(!Prefetch.readsWhole(grid_rows, &past));
+    past.pastCache(true);
+    try testing.expect(Prefetch.readsWhole(grid_rows, &past) and !Prefetch.readsWhole(grid_rows - 1, &past));
+    try testing.expect(!Prefetch.readsWhole(grid_rows, &plain));
+    const ids = try testing.allocator.alloc(u32, grid_rows * 2);
+    defer testing.allocator.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast((i * 5 + 1) % 4);
+    var pfs: [2]*Prefetch = undefined;
+    for (&pfs, [_]*const Table{ &plain, &past }) |*pf, t| pf.* = try Prefetch.start(testing.allocator, &.{t}, &.{.{ .at = 0, .len = grid_rows, .ids = ids }}, 2, 256);
     defer for (pfs) |pf| pf.finish();
     for (0..grid_rows / 256) |k| {
         const a = try pfs[0].take(0, 0, k);

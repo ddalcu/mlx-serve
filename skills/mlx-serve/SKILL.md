@@ -69,7 +69,8 @@ It is OFF unless the operator started the server with the flag.
 - Any request names its model with `"model": "<id>"`. An unloaded model loads on
   the first request, which can take seconds to minutes.
   `POST /v1/load-model {"model": "<id>"}` pre-warms one;
-  `POST /v1/unload-model {"model": "<id>"}` frees it. While a load runs,
+  `POST /v1/unload-model {"model": "<id>"}` frees it (pass `"if_idle": true`
+  to get 409 `model_busy` instead of unloading a busy or loading model). While a load runs,
   `GET /v1/load-progress` lists each loading model's `phase`, `done`/`total`
   and `eta_s`.
 - Everything runs on ONE machine and ONE GPU: the chat model you are running on,

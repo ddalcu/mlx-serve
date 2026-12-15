@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const env = @import("../../env.zig");
+const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
 const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../blocks/attention/kv_quant.zig");
 const KVQuantConfig = kv_quant.KVQuantConfig;
@@ -54,6 +55,15 @@ pub const KVCacheEntry = struct {
     shared_view: bool = false,
     /// Rows the restored snapshot had written; only read while `shared_view`.
     shared_rows: usize = 0,
+
+    /// Read-only shared prefix segment (dense bf16 mode, `keep == 0`). When
+    /// `prefix_len > 0`, logical rows `[0, prefix_len)` live in `prefix_keys` /
+    /// `prefix_values` and `[prefix_len, offset)` live in private tail `keys` / `values`.
+    prefix_keys: mlx.mlx_array = .{ .ctx = null },
+    prefix_values: mlx.mlx_array = .{ .ctx = null },
+    prefix_key_view: mlx.mlx_array = .{ .ctx = null },
+    prefix_value_view: mlx.mlx_array = .{ .ctx = null },
+    prefix_len: usize = 0,
 };
 
 pub fn newEmptyKVEntry() KVCacheEntry {
@@ -72,6 +82,11 @@ pub fn newEmptyKVEntry() KVCacheEntry {
         .value_biases_view = mlx.mlx_array_new(),
         .offset = 0,
         .initialized = false,
+        .prefix_keys = mlx.mlx_array_new(),
+        .prefix_values = mlx.mlx_array_new(),
+        .prefix_key_view = mlx.mlx_array_new(),
+        .prefix_value_view = mlx.mlx_array_new(),
+        .prefix_len = 0,
     };
 }
 
@@ -96,9 +111,23 @@ pub fn freeKVEntry(e: *KVCacheEntry) void {
     _ = mlx.mlx_array_free(e.key_biases_view);
     _ = mlx.mlx_array_free(e.value_scales_view);
     _ = mlx.mlx_array_free(e.value_biases_view);
+    _ = mlx.mlx_array_free(e.prefix_keys);
+    _ = mlx.mlx_array_free(e.prefix_values);
+    _ = mlx.mlx_array_free(e.prefix_key_view);
+    _ = mlx.mlx_array_free(e.prefix_value_view);
 }
 
 pub const KVCache = struct {
+    /// Minimum shared-prefix length (tokens) to freeze into a read-only prefix segment on first write.
+    pub const MIN_SPLIT_PREFIX: usize = 4096;
+    /// Without NAX the per-step prefix+tail read costs more than the copy it saves on a short prefix: on M4 Max,
+    /// 16 slots over a 6.7K-token shared prefix decoded 8.5% slower split, while 13.4K and up came out ahead.
+    pub const MIN_SPLIT_PREFIX_NON_NAX: usize = 12288;
+
+    pub fn splitPrefixMin(nax: bool) usize {
+        return if (nax) MIN_SPLIT_PREFIX else MIN_SPLIT_PREFIX_NON_NAX;
+    }
+
     entries: []KVCacheEntry,
     step: usize, // absolute sequence position (not affected by sliding window trimming)
     allocator: std.mem.Allocator,
@@ -110,6 +139,10 @@ pub const KVCache = struct {
     /// The most tokens a grow allocates for: the context plus the widest verify (0: no limit). The proportional
     /// policy's slack past it would never be written.
     grow_limit: usize = 0,
+    /// Opt-in for QSA dense-KV models: freeze long restored prefixes read-only instead of COW copying them.
+    split_prefix_enabled: bool = false,
+    /// Per-cache threshold; null takes the GPU's (`splitPrefixMin`). Lowered in unit tests.
+    min_split_prefix: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator, num_layers: u32) !KVCache {
         return initWithConfig(allocator, num_layers, KVQuantConfig.dense);
@@ -139,9 +172,29 @@ pub const KVCache = struct {
     /// re-init behind a deinit"; keeping the order inside ONE helper is what
     /// stops it recurring, so the call sites are scan-pinned to use it.
     pub fn reinit(self: *KVCache, num_layers: u32, config: KVQuantConfig) !void {
-        const fresh = try initWithConfig(self.allocator, num_layers, config);
+        var fresh = try initWithConfig(self.allocator, num_layers, config);
+        fresh.split_prefix_enabled = self.split_prefix_enabled;
+        fresh.min_split_prefix = self.min_split_prefix;
         self.deinit();
         self.* = fresh;
+    }
+
+    fn splitMin(self: *const KVCache) usize {
+        return self.min_split_prefix orelse splitPrefixMin(naxAvailable());
+    }
+
+    /// Whether a warm restore of `matched` tokens will freeze its prefix read-only on first write
+    /// instead of copying the full prefix buffer (used by admission billing).
+    pub fn willSplitSharedPrefix(self: *const KVCache, matched: usize) bool {
+        if (!self.split_prefix_enabled or self.config.scheme != .off) return false;
+        if (matched < self.splitMin()) return false;
+        var has_init = false;
+        for (self.entries) |e| {
+            if (!e.initialized) continue;
+            has_init = true;
+            if (e.keep > 0 or e.base > 0) return false;
+        }
+        return has_init;
     }
 
     /// Capture cache state for speculative-decoding rollback (PLD/drafter).
@@ -178,9 +231,14 @@ pub const KVCache = struct {
             out[i].base = src.base;
             out[i].keep = src.keep;
             out[i].window = src.window;
+            out[i].prefix_len = src.prefix_len;
             if (src.initialized) {
-                try mlx.check(mlx.mlx_array_set(&out[i].keys, src.keys));
-                try mlx.check(mlx.mlx_array_set(&out[i].values, src.values));
+                if (src.prefix_len > 0) {
+                    try mlx.check(mlx.mlx_array_set(&out[i].prefix_keys, src.prefix_keys));
+                    try mlx.check(mlx.mlx_array_set(&out[i].prefix_values, src.prefix_values));
+                }
+                if (src.keys.ctx != null) try mlx.check(mlx.mlx_array_set(&out[i].keys, src.keys));
+                if (src.values.ctx != null) try mlx.check(mlx.mlx_array_set(&out[i].values, src.values));
                 if (self.config.scheme != .off) {
                     try mlx.check(mlx.mlx_array_set(&out[i].keys_scales, src.keys_scales));
                     try mlx.check(mlx.mlx_array_set(&out[i].keys_biases, src.keys_biases));
@@ -205,9 +263,14 @@ pub const KVCache = struct {
             dst.base = src.base;
             dst.keep = src.keep;
             dst.window = src.window;
+            dst.prefix_len = src.prefix_len;
             if (src.initialized) {
-                try mlx.check(mlx.mlx_array_set(&dst.keys, src.keys));
-                try mlx.check(mlx.mlx_array_set(&dst.values, src.values));
+                if (src.prefix_len > 0) {
+                    try mlx.check(mlx.mlx_array_set(&dst.prefix_keys, src.prefix_keys));
+                    try mlx.check(mlx.mlx_array_set(&dst.prefix_values, src.prefix_values));
+                }
+                if (src.keys.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.keys, src.keys));
+                if (src.values.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.values, src.values));
                 if (self.config.scheme != .off) {
                     try mlx.check(mlx.mlx_array_set(&dst.keys_scales, src.keys_scales));
                     try mlx.check(mlx.mlx_array_set(&dst.keys_biases, src.keys_biases));
@@ -800,6 +863,74 @@ pub const KVCache = struct {
         const new_len: usize = @intCast(new_shape[2]);
         const v_head_dim = mlx.getShape(new_v)[3];
 
+        // Freeze a long restored dense prefix read-only instead of copying it into a private buffer.
+        if (entry.prefix_len == 0 and self.split_prefix_enabled and entry.shared_view and entry.initialized and
+            entry.keep == 0 and entry.base == 0 and max_seq == 0 and entry.offset >= self.splitMin())
+        {
+            var pk_view = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(pk_view);
+            var pv_view = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(pv_view);
+            const plen_c: c_int = @intCast(entry.offset);
+            try buildSliceView(s, &pk_view, entry.keys, plen_c, 0);
+            try buildSliceView(s, &pv_view, entry.values, plen_c, 0);
+            _ = mlx.mlx_array_free(entry.prefix_keys);
+            _ = mlx.mlx_array_free(entry.prefix_values);
+            _ = mlx.mlx_array_free(entry.prefix_key_view);
+            _ = mlx.mlx_array_free(entry.prefix_value_view);
+            entry.prefix_keys = entry.keys;
+            entry.prefix_values = entry.values;
+            entry.prefix_key_view = pk_view;
+            entry.prefix_value_view = pv_view;
+            pk_view = .{ .ctx = null };
+            pv_view = .{ .ctx = null };
+            entry.prefix_len = entry.offset;
+            entry.keys = mlx.mlx_array_new();
+            entry.values = mlx.mlx_array_new();
+            entry.shared_view = false;
+            entry.shared_rows = 0;
+        }
+
+        if (entry.prefix_len > 0) {
+            if (max_seq > 0) {
+                try flattenSplitEntry(entry, s);
+            } else {
+                const tail_rows = entry.offset - entry.prefix_len;
+                const tail_cap: usize = if (entry.keys.ctx != null) bufferCapacity(entry.keys) else 0;
+                const tail_needed = tail_rows + new_len;
+                const tail_limit: usize = if (self.grow_limit > 0) self.grow_limit -| entry.prefix_len else 0;
+                const need_grow = entry.keys.ctx == null or tail_needed > tail_cap;
+                if (entry.shared_view) {
+                    if (!need_grow and tail_rows > 0) {
+                        const k_owned = try materializedOwnedCopy(s, entry.keys);
+                        _ = mlx.mlx_array_free(entry.keys);
+                        entry.keys = k_owned;
+                        const v_owned = try materializedOwnedCopy(s, entry.values);
+                        _ = mlx.mlx_array_free(entry.values);
+                        entry.values = v_owned;
+                    }
+                    entry.shared_view = false;
+                    entry.shared_rows = 0;
+                }
+                if (need_grow) {
+                    const cap = limitedCapacity(nextCapacity(tail_cap, tail_needed), tail_needed, tail_limit);
+                    const g: Grow = .{ .cap = @intCast(cap), .drop = 0, .kept = tail_rows };
+                    const dtype = mlx.mlx_array_dtype(new_k);
+                    kv_cap_buf_grows += 1;
+                    try growQuantBuf(s, &entry.keys, g, new_shape[0], new_shape[1], new_shape[3], dtype);
+                    try growQuantBuf(s, &entry.values, g, new_shape[0], new_shape[1], v_head_dim, dtype);
+                }
+                try writeAtOffset(s, &entry.keys, tail_rows, new_k);
+                try writeAtOffset(s, &entry.values, tail_rows, new_v);
+                entry.offset += new_len;
+                if (layer == 0) self.step += new_len;
+                const tail_total: c_int = @intCast(entry.offset - entry.prefix_len);
+                try buildSliceView(s, &entry.key_view, entry.keys, tail_total, 0);
+                try buildSliceView(s, &entry.value_view, entry.values, tail_total, 0);
+                return buildSplitDenseView(entry, s);
+            }
+        }
+
         const grow = self.planGrow(entry, new_len);
         if (entry.shared_view) {
             if (entry.initialized and grow == null) {
@@ -855,6 +986,88 @@ pub const KVCache = struct {
         return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = @intCast(bufferCapacity(entry.keys)) };
     }
 
+    fn buildSplitDenseView(entry: *KVCacheEntry, s: mlx.mlx_stream) !DenseKVView {
+        const plen_c: c_int = @intCast(entry.prefix_len);
+        if (entry.prefix_key_view.ctx == null) {
+            try buildSliceView(s, &entry.prefix_key_view, entry.prefix_keys, plen_c, 0);
+            try buildSliceView(s, &entry.prefix_value_view, entry.prefix_values, plen_c, 0);
+        }
+        const tail_len = entry.offset - entry.prefix_len;
+        if (tail_len == 0) {
+            return .{
+                .k = entry.prefix_key_view,
+                .v = entry.prefix_value_view,
+                .owned = false,
+                .kv_cap = @intCast(bufferCapacity(entry.prefix_keys)),
+            };
+        }
+        if (entry.key_view.ctx == null) {
+            const tlen_c: c_int = @intCast(tail_len);
+            try buildSliceView(s, &entry.key_view, entry.keys, tlen_c, 0);
+            try buildSliceView(s, &entry.value_view, entry.values, tlen_c, 0);
+        }
+        // Lazy concat fallback so callers unaware of `has_split_prefix` still see the full [0, offset) KV.
+        // MLX never evaluates these nodes when two-segment QSA kernels read `prefix_k/v` + `tail_k/v`.
+        const k_parts = [_]mlx.mlx_array{ entry.prefix_key_view, entry.key_view };
+        const k_vec = mlx.mlx_vector_array_new_data(&k_parts, 2);
+        defer _ = mlx.mlx_vector_array_free(k_vec);
+        var concat_k = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(concat_k);
+        try mlx.check(mlx.mlx_concatenate_axis(&concat_k, k_vec, 2, s));
+
+        const v_parts = [_]mlx.mlx_array{ entry.prefix_value_view, entry.value_view };
+        const v_vec = mlx.mlx_vector_array_new_data(&v_parts, 2);
+        defer _ = mlx.mlx_vector_array_free(v_vec);
+        var concat_v = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(concat_v);
+        try mlx.check(mlx.mlx_concatenate_axis(&concat_v, v_vec, 2, s));
+
+        return .{
+            .k = concat_k,
+            .v = concat_v,
+            .owned = true,
+            .prefix_k = entry.prefix_key_view,
+            .prefix_v = entry.prefix_value_view,
+            .tail_k = entry.key_view,
+            .tail_v = entry.value_view,
+            .has_split_prefix = true,
+            .kv_cap = @intCast(bufferCapacity(entry.keys)),
+        };
+    }
+
+    fn flattenSplitEntry(entry: *KVCacheEntry, s: mlx.mlx_stream) !void {
+        if (entry.prefix_len == 0) return;
+        const tail_len = entry.offset - entry.prefix_len;
+        const k_flat = if (tail_len == 0)
+            try trimRowsOwned(entry.prefix_keys, entry.prefix_len, s)
+        else
+            try concatRowsOwned(entry.prefix_keys, entry.prefix_len, entry.keys, tail_len, s);
+        errdefer _ = mlx.mlx_array_free(k_flat);
+        const v_flat = if (tail_len == 0)
+            try trimRowsOwned(entry.prefix_values, entry.prefix_len, s)
+        else
+            try concatRowsOwned(entry.prefix_values, entry.prefix_len, entry.values, tail_len, s);
+        _ = mlx.mlx_array_free(entry.keys);
+        _ = mlx.mlx_array_free(entry.values);
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        _ = mlx.mlx_array_free(entry.prefix_keys);
+        _ = mlx.mlx_array_free(entry.prefix_values);
+        _ = mlx.mlx_array_free(entry.prefix_key_view);
+        _ = mlx.mlx_array_free(entry.prefix_value_view);
+        entry.keys = k_flat;
+        entry.values = v_flat;
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
+        entry.prefix_keys = mlx.mlx_array_new();
+        entry.prefix_values = mlx.mlx_array_new();
+        entry.prefix_key_view = mlx.mlx_array_new();
+        entry.prefix_value_view = mlx.mlx_array_new();
+        entry.prefix_len = 0;
+        entry.shared_view = false;
+        entry.shared_rows = 0;
+    }
+
     /// Read-side accessor: return a dense `[B,H,T,D]` K/V pair for the layer.
     /// In dense mode this aliases `key_view`/`value_view` (no-op deinit).
     /// In quant mode this dequantizes on the fly from the cache's stored
@@ -862,6 +1075,9 @@ pub const KVCache = struct {
     /// SDPA call sites use this so they don't have to know the scheme.
     pub fn denseView(self: *KVCache, layer: u32, s: mlx.mlx_stream) !DenseKVView {
         const entry = &self.entries[layer];
+        if (self.config.scheme == .off and entry.initialized and entry.prefix_len > 0) {
+            return buildSplitDenseView(entry, s);
+        }
         if (entry.initialized and entry.key_view.ctx == null) try self.rebuildViews(entry, s);
         switch (self.config.scheme) {
             .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = if (entry.initialized) @intCast(bufferCapacity(entry.keys)) else 0 },
@@ -927,7 +1143,16 @@ pub const KVCache = struct {
     pub fn residentCapacityTokens(self: *const KVCache) usize {
         var fold = CapacityFold{};
         // A sliding ring is billed as a fixed per-slot term, never by its capacity.
-        for (self.entries) |*e| fold.add(if (e.initialized and e.keep == 0) bufferCapacity(e.keys) else null);
+        for (self.entries) |*e| {
+            if (!e.initialized or e.keep > 0) {
+                fold.add(null);
+            } else if (e.prefix_len > 0) {
+                const tcap: usize = if (e.keys.ctx != null) bufferCapacity(e.keys) else 0;
+                fold.add(e.prefix_len + tcap);
+            } else {
+                fold.add(bufferCapacity(e.keys));
+            }
+        }
         return fold.result();
     }
 
@@ -938,27 +1163,28 @@ pub const KVCache = struct {
     pub fn growQuantBuf(s: mlx.mlx_stream, buf: *mlx.mlx_array, g: Grow, B: c_int, heads: c_int, last_dim: c_int, dtype: mlx.mlx_dtype) !void {
         const buf_shape = [_]c_int{ B, heads, g.cap, last_dim };
         if (g.kept > 0) {
-            var new_buf = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(new_buf);
-            try mlx.check(mlx.mlx_zeros(&new_buf, &buf_shape, 4, dtype, s));
             const off_c: c_int = @intCast(g.kept);
             const drop_c: c_int = @intCast(g.drop);
-            const su_start = [_]c_int{ 0, 0, 0, 0 };
-            const su_stop = [_]c_int{ B, heads, off_c, last_dim };
             const su_strides = [_]c_int{ 1, 1, 1, 1 };
             var old_data = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(old_data);
+            defer _ = mlx.mlx_array_free(old_data);
             try mlx.check(mlx.mlx_slice(&old_data, buf.*, &[_]c_int{ 0, 0, drop_c, 0 }, 4, &[_]c_int{ B, heads, drop_c + off_c, last_dim }, 4, &su_strides, 4, s));
-            var updated = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(updated);
-            try mlx.check(mlx.mlx_slice_update(&updated, new_buf, old_data, &su_start, 4, &su_stop, 4, &su_strides, 4, s));
-            _ = mlx.mlx_array_free(old_data);
-            old_data = .{ .ctx = null };
-            _ = mlx.mlx_array_free(new_buf);
-            new_buf = .{ .ctx = null };
+            const tail_rows: c_int = g.cap - off_c;
+            const updated = if (tail_rows > 0) blk: {
+                var out = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out);
+                var tail_zeros = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(tail_zeros);
+                const tail_shape = [_]c_int{ B, heads, tail_rows, last_dim };
+                try mlx.check(mlx.mlx_zeros(&tail_zeros, &tail_shape, 4, dtype, s));
+                const parts = [_]mlx.mlx_array{ old_data, tail_zeros };
+                const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 2, s));
+                break :blk out;
+            } else try materializedOwnedCopy(s, old_data);
             _ = mlx.mlx_array_free(buf.*);
             buf.* = updated;
-            updated = .{ .ctx = null };
         } else {
             var new_buf = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(new_buf);
@@ -1008,8 +1234,12 @@ pub const KVCache = struct {
         const affine = self.config.scheme != .off;
         for (self.entries) |*entry| {
             if (!entry.initialized) continue;
-            _ = mlx.mlx_vector_array_append_value(vec, entry.keys);
-            _ = mlx.mlx_vector_array_append_value(vec, entry.values);
+            if (entry.prefix_len > 0) {
+                if (entry.prefix_keys.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, entry.prefix_keys);
+                if (entry.prefix_values.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, entry.prefix_values);
+            }
+            if (entry.keys.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, entry.keys);
+            if (entry.values.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, entry.values);
             if (affine) {
                 _ = mlx.mlx_vector_array_append_value(vec, entry.keys_scales);
                 _ = mlx.mlx_vector_array_append_value(vec, entry.keys_biases);
@@ -1053,6 +1283,44 @@ pub const KVCache = struct {
         if (rows.len > idx_buf.len) return error.SpecTreeUnsupported;
         for (self.entries) |*entry| {
             if (!entry.initialized) continue;
+            if (entry.prefix_len > 0) {
+                var all_in_tail = entry.keys.ctx != null and base + 1 >= entry.prefix_len;
+                if (all_in_tail) {
+                    for (rows) |r| if (base + r < entry.prefix_len) {
+                        all_in_tail = false;
+                        break;
+                    };
+                }
+                if (all_in_tail) {
+                    if (entry.shared_view) {
+                        const k_owned = try materializedOwnedCopy(s, entry.keys);
+                        _ = mlx.mlx_array_free(entry.keys);
+                        entry.keys = k_owned;
+                        const v_owned = try materializedOwnedCopy(s, entry.values);
+                        _ = mlx.mlx_array_free(entry.values);
+                        entry.values = v_owned;
+                        entry.shared_view = false;
+                        entry.shared_rows = 0;
+                    }
+                    for (rows, 0..) |r, i| idx_buf[i] = @intCast(base + r - entry.prefix_len);
+                    const idx = mlx.mlx_array_new_data(&idx_buf, &[_]c_int{@intCast(rows.len)}, 1, .int32);
+                    defer _ = mlx.mlx_array_free(idx);
+                    for ([_]*mlx.mlx_array{ &entry.keys, &entry.values }) |buf| {
+                        const sh = mlx.getShape(buf.*);
+                        var picked = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(picked);
+                        try mlx.check(mlx.mlx_take_axis(&picked, buf.*, idx, 2, s));
+                        const lo: c_int = @intCast(base + 1 - entry.prefix_len);
+                        const hi: c_int = lo + @as(c_int, @intCast(rows.len));
+                        var moved = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_slice_update(&moved, buf.*, picked, &[_]c_int{ 0, 0, lo, 0 }, 4, &[_]c_int{ sh[0], sh[1], hi, sh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+                        _ = mlx.mlx_array_free(buf.*);
+                        buf.* = moved;
+                    }
+                    continue;
+                }
+                try flattenSplitEntry(entry, s);
+            }
             // Row indices are absolute; a sliding ring's buffer starts at `base`.
             for (rows, 0..) |r, i| idx_buf[i] = @intCast(base + r - entry.base);
             const idx = mlx.mlx_array_new_data(&idx_buf, &[_]c_int{@intCast(rows.len)}, 1, .int32);
@@ -1107,6 +1375,17 @@ pub const KVCache = struct {
                 _ = mlx.mlx_array_free(entry.values);
                 entry.keys = mlx.mlx_array_new();
                 entry.values = mlx.mlx_array_new();
+                _ = mlx.mlx_array_free(entry.prefix_keys);
+                _ = mlx.mlx_array_free(entry.prefix_values);
+                _ = mlx.mlx_array_free(entry.prefix_key_view);
+                _ = mlx.mlx_array_free(entry.prefix_value_view);
+                entry.prefix_keys = mlx.mlx_array_new();
+                entry.prefix_values = mlx.mlx_array_new();
+                entry.prefix_key_view = mlx.mlx_array_new();
+                entry.prefix_value_view = mlx.mlx_array_new();
+                entry.prefix_len = 0;
+                entry.shared_view = false;
+                entry.shared_rows = 0;
                 if (self.config.scheme != .off) {
                     _ = mlx.mlx_array_free(entry.keys_scales);
                     _ = mlx.mlx_array_free(entry.keys_biases);
@@ -1120,6 +1399,36 @@ pub const KVCache = struct {
                 entry.initialized = false;
                 entry.offset = 0;
                 entry.base = 0;
+                continue;
+            }
+
+            if (entry.prefix_len > 0) {
+                if (len < entry.prefix_len) {
+                    // Truncated inside the read-only prefix: drop tail, narrow prefix view (still zero-copy).
+                    _ = mlx.mlx_array_free(entry.keys);
+                    _ = mlx.mlx_array_free(entry.values);
+                    entry.keys = mlx.mlx_array_new();
+                    entry.values = mlx.mlx_array_new();
+                    _ = mlx.mlx_array_free(entry.prefix_key_view);
+                    _ = mlx.mlx_array_free(entry.prefix_value_view);
+                    entry.prefix_key_view = mlx.mlx_array_new();
+                    entry.prefix_value_view = mlx.mlx_array_new();
+                    entry.prefix_len = len;
+                    entry.offset = len;
+                    entry.shared_view = false;
+                    entry.shared_rows = 0;
+                    const plen_c: c_int = @intCast(len);
+                    try buildSliceView(s, &entry.prefix_key_view, entry.prefix_keys, plen_c, 0);
+                    try buildSliceView(s, &entry.prefix_value_view, entry.prefix_values, plen_c, 0);
+                } else {
+                    // Stayed inside the private tail: O(1) offset rewind, prefix untouched.
+                    entry.offset = len;
+                    if (len > entry.prefix_len) {
+                        const tlen_c: c_int = @intCast(len - entry.prefix_len);
+                        try buildSliceView(s, &entry.key_view, entry.keys, tlen_c, 0);
+                        try buildSliceView(s, &entry.value_view, entry.values, tlen_c, 0);
+                    }
+                }
                 continue;
             }
 
@@ -1182,9 +1491,12 @@ pub const KVCacheSnapshot = struct {
         var total: u64 = 0;
         for (self.entries) |e| {
             if (!e.initialized) continue;
+            if (e.prefix_len > 0) {
+                total += arrayBytes(e.prefix_keys) + arrayBytes(e.prefix_values);
+            }
             const arrays = [_]mlx.mlx_array{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases };
             for (arrays[0..if (self.config.scheme != .off) 6 else 2]) |arr| {
-                total += @as(u64, mlx.mlx_array_size(arr)) * @as(u64, mlx.mlx_array_itemsize(arr));
+                total += arrayBytes(arr);
             }
         }
         return total;
@@ -1239,8 +1551,18 @@ pub const KVCacheSnapshot = struct {
             if (src.initialized and src.base > 0 and out[i].offset < src.offset and out[i].offset < src.base + src.window) return error.SlidingRowsDropped;
             if (src.initialized) {
                 const keep = out[i].offset - src.base;
-                out[i].keys = try trimRowsOwned(src.keys, keep, s);
-                out[i].values = try trimRowsOwned(src.values, keep, s);
+                if (src.prefix_len > 0) {
+                    if (keep <= src.prefix_len) {
+                        out[i].keys = try trimRowsOwned(src.prefix_keys, keep, s);
+                        out[i].values = try trimRowsOwned(src.prefix_values, keep, s);
+                    } else {
+                        out[i].keys = try concatRowsOwned(src.prefix_keys, src.prefix_len, src.keys, keep - src.prefix_len, s);
+                        out[i].values = try concatRowsOwned(src.prefix_values, src.prefix_len, src.values, keep - src.prefix_len, s);
+                    }
+                } else {
+                    out[i].keys = try trimRowsOwned(src.keys, keep, s);
+                    out[i].values = try trimRowsOwned(src.values, keep, s);
+                }
                 if (self.config.scheme != .off) {
                     out[i].keys_scales = try trimRowsOwned(src.keys_scales, keep, s);
                     out[i].keys_biases = try trimRowsOwned(src.keys_biases, keep, s);
@@ -1274,6 +1596,26 @@ pub const KVCacheSnapshot = struct {
 /// `materializedOwnedCopy` for why a plain slice keeps the parent alive).
 fn trimRowsOwned(x: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
     return sliceRowsOwned(x, 0, rows, s);
+}
+
+/// Concatenate `prefix[0:plen]` and `tail[0:tlen]` on axis 2 into an owned contiguous buffer.
+fn concatRowsOwned(prefix: mlx.mlx_array, plen: usize, tail: mlx.mlx_array, tlen: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    const psh = mlx.mlx_array_shape(prefix);
+    const tsh = mlx.mlx_array_shape(tail);
+    var p_slice = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p_slice);
+    var t_slice = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(t_slice);
+    const strides = [_]c_int{ 1, 1, 1, 1 };
+    try mlx.check(mlx.mlx_slice(&p_slice, prefix, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ psh[0], psh[1], @intCast(plen), psh[3] }, 4, &strides, 4, s));
+    try mlx.check(mlx.mlx_slice(&t_slice, tail, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ tsh[0], tsh[1], @intCast(tlen), tsh[3] }, 4, &strides, 4, s));
+    const parts = [_]mlx.mlx_array{ p_slice, t_slice };
+    const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 2, s));
+    return materializedOwnedCopy(s, cat);
 }
 
 /// `trimRowsOwned` over buffer rows `[from, to)`.
@@ -1383,4 +1725,10 @@ test "KVCache.appendSpans matches per-lane update bit-for-bit across affine 4/8-
             }
         }
     }
+}
+
+test "split prefix: a non-NAX GPU keeps a 6.7K-token shared prefix contiguous and splits from 13.4K" {
+    try std.testing.expect(KVCache.splitPrefixMin(true) <= 6725);
+    try std.testing.expect(KVCache.splitPrefixMin(false) > 6725);
+    try std.testing.expect(KVCache.splitPrefixMin(false) <= 13437);
 }

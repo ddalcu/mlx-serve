@@ -13,7 +13,7 @@ const http_server = @import("../http/server.zig");
 const request_model = @import("../api/request_model.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
-const isRoute = @import("../http/router.zig").isRoute;
+const isRoute = @import("server_root").http_routes.isRoute;
 const resolveRequestModelId = @import("../api/request_model.zig").resolveRequestModelId;
 const parseModelFromRequest = @import("../api/request_model.zig").parseModelFromRequest;
 const sendResponse = @import("../http/respond.zig").sendResponse;
@@ -43,7 +43,7 @@ pub fn isTunneledRequest(raw_headers: []const u8) bool {
 
 /// LAN-share gate decision for one non-loopback request; null = allowed.
 /// The effective model resolves exactly like dispatch will (unknown/absent
-/// ids fall back to the default model), so the gate can never disagree with
+/// ids fall back to the default model, or 404 under `--strict-model-ids`), so the gate can never disagree with
 /// what would actually run.
 pub fn lanShareDenial(l: *lan_mod.Lan, registry: *ModelRegistry, method: []const u8, path: []const u8, body: []const u8, content_type: []const u8, tunneled: bool) ?[]const u8 {
     switch (lan_mod.routeClass(method, path)) {
@@ -71,7 +71,7 @@ pub fn lanShareDenial(l: *lan_mod.Lan, registry: *ModelRegistry, method: []const
     }
     const effective = switch (resolveRequestModelId(registry, &request_model.g_model_aliases, mid, path)) {
         .id => |id| if (id.len > 0 and !std.mem.eql(u8, id, "mlx-serve")) id else registry.default_id,
-        .unknown_name => registry.default_id,
+        .unknown_name => if (http_server.g_strict_model_ids) return null else registry.default_id,
         // Dispatch answers 404 and runs nothing.
         .unknown_path => return null,
     };

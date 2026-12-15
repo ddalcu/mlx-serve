@@ -48,7 +48,7 @@ final class MusicGenService: ObservableObject {
         ]
         // YuE2's duration is a cap the model ends the song before. Auto sends none (the server's own
         // ceiling applies); a set length gets grace so the last line can finish rather than be cut.
-        if request.model.supportsAutoLength {
+        if request.model.endsOwnSong {
             duration = min(duration + Self.lengthGrace(duration), Int(range.upperBound))
         }
         if !(request.model.supportsAutoLength && request.autoLength) { body["duration_seconds"] = duration }

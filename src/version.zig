@@ -10,7 +10,7 @@ const std = @import("std");
 
 /// Every version string surfaced by `--version`. Runtime-queryable ones
 /// (`mlx`, `ggml`, `ggml_commit`) come from the linked libraries; the rest are
-/// build-time pins (Homebrew mlx-c, the pinned ds4 submodule commit, the
+/// build-time pins (Homebrew mlx-c, the
 /// fetch-llama.sh `LLAMA_TAG`, the compiled GGUF file-format version).
 pub const Info = struct {
     /// mlx-serve app version (`build_options.version`).
@@ -31,8 +31,6 @@ pub const Info = struct {
     llama_tag: []const u8,
     /// GGUF file-format version (compiled `GGUF_VERSION`).
     gguf_format: []const u8,
-    /// Pinned ds4 submodule short commit (no runtime API).
-    ds4_commit: []const u8,
 };
 
 /// Render one `name value` line per component in a stable order. Machine-
@@ -52,7 +50,6 @@ pub fn writeReport(w: *std.Io.Writer, info: Info) !void {
     }
     try w.print("llama.cpp {s}\n", .{val(info.llama_tag)});
     try w.print("gguf {s}\n", .{val(info.gguf_format)});
-    try w.print("ds4 {s}\n", .{val(info.ds4_commit)});
 }
 
 /// Allocate the report as a string (test/caller convenience).
@@ -79,7 +76,6 @@ test "version: report renders one name-value line per component" {
         .ggml_commit = "47c786924",
         .llama_tag = "b9999",
         .gguf_format = "3",
-        .ds4_commit = "80ebbc3",
     });
     defer std.testing.allocator.free(s);
     try std.testing.expectEqualStrings(
@@ -90,7 +86,6 @@ test "version: report renders one name-value line per component" {
         \\ggml 0.16.0 (47c786924)
         \\llama.cpp b9999
         \\gguf 3
-        \\ds4 80ebbc3
         \\
     , s);
 }
@@ -105,7 +100,6 @@ test "version: empty ggml commit drops the parenthetical; blank pins read as unk
         .ggml_commit = "",
         .llama_tag = "b9999",
         .gguf_format = "3",
-        .ds4_commit = "",
     });
     defer std.testing.allocator.free(s);
     try std.testing.expectEqualStrings(
@@ -116,7 +110,6 @@ test "version: empty ggml commit drops the parenthetical; blank pins read as unk
         \\ggml 0.16.0
         \\llama.cpp b9999
         \\gguf 3
-        \\ds4 unknown
         \\
     , s);
 }

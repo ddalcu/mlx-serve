@@ -4,8 +4,7 @@
 // Zig-friendly wrapper that owns lifetimes and errors lives in
 // `src/engines/llama/bridge.zig`. Mirroring the small purpose-built shim (rather than the
 // raw, ABI-fragile llama.h structs) means an upstream header drift surfaces as a
-// shim compile error in C, not as silent memory corruption in Zig — the same
-// discipline as `src/engines/ds4/ffi.zig` over `ds4.h`.
+// shim compile error in C, not as silent memory corruption in Zig.
 
 pub const Engine = opaque {};
 pub const Ctx = opaque {};

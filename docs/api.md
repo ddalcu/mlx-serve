@@ -37,6 +37,26 @@ A profile is a directory: `manifest.json` (`"format": "mlx-serve-ablation"`, `"v
 `direction`, `[hidden]`, F32/F16/BF16, normalized at load). Make the key with
 `openssl rand -hex 32 > key && chmod 600 key` and serve only over TLS or loopback: the header is a bearer secret.
 
+### GLP control vector
+
+`--glp <file>` steers the whole model with a GLP control vector (the
+[GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)): a GGUF v3 file of per-layer unit
+directions, `direction.N` for layer `N`, applied in project mode at `residual_stream_post_layer`, so every request
+runs as `h <- h - alpha (h . d) d` at the output of each steered layer. `--glp-alpha` overrides the file's
+`glp.alpha_default`; `0` is the stock model, bit for bit. Served on `qwen4_exp` packs (Qwen3.8-Flash-Next, Qwen4,
+Qwen4-MoE), where a direction is `hc_count x hidden_size` wide (the concatenated hyper-connection streams); it needs
+`--model`. `GET /props` reports what is armed: `"glp": {"name", "layers", "first_layer", "last_layer", "alpha"}`.
+
+A model can keep a vector in `~/.mlx-serve/model-settings.json`, keyed by its pack path:
+`"glp": {"path": "/vectors/qwen.gguf", "alpha": 1.0}` (`alpha` optional, the file's own by default). The app's Model
+Settings dialog edits it. A load without `--glp` arms it, a change applies on the next load, and there is no
+per-request override; `--glp` wins for that launch.
+
+A file the reader cannot apply as written (another mode, hook point, spec version or rank, a non-unit or corrupt
+direction, a content hash that does not match) stops the launch by name; a vector of another width or past the
+model's depth, a model whose plugin takes no vector, and every engine beside MLX are refused at the load. A model is
+never steered another way or served unsteered.
+
 ### Request priority
 
 `X-MLX-Priority: high` on a request to any of the chat, completion, messages, responses, speech or Ollama routes lets
@@ -92,10 +112,10 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 - `POST /v1/images/generations`, `POST /v1/images/edits` — image generation and instruction edits; the edits endpoint speaks the OpenAI SDK's multipart shape (`client.images.edit`), including repeated `image[]` for multi-reference. Opt-in `"preview": true` on `/v1/images/generations` with `"stream": true` attaches a Latent2RGB JPEG (`preview_max_side`, default 256, `0` = latent native) to each denoise `progress` event (MiniMax-H3-Image, FLUX.2, MOSS-Image, Krea, Qwen-Image, Ming-Image; not Mage-Flow)
 - `POST /v1/audio/speech` — Qwen3-TTS (Base: `ref_audio` clones a voice; CustomVoice: `voice` names a built-in speaker, `instructions` style it; VoiceDesign: `instructions` describe the voice; `seed`), Kokoro (`voice` picks or blends one of 54) or Ming-3.0-tts (below), WAV out; on Qwen3-TTS and Kokoro `response_format: "pcm"` answers the same samples with no header (`audio/pcm`, not with `stream`)
 - `POST /v1/audio/transcriptions` — speech to text with Qwen3-ASR (mlx-community's `Qwen3-ASR-0.6B`/`1.7B` packs), the OpenAI SDK's multipart form (`client.audio.transcriptions.create`): a WAV `file` (any rate and channel count; one past 20 minutes is transcribed in pieces cut where it is quietest), optional `language` (ISO code or name; omitted, the model detects it), `prompt` (context such as names to spell), `temperature`, `response_format` `json`, `text`, `verbose_json`, `srt`, `vtt` or `diarized_json`, and `timestamp_granularities[]` (`word` adds `words`). Times come from Qwen3-ForcedAligner (`mlx-community/Qwen3-ForcedAligner-0.6B-8bit`, listed with the `alignment` capability and loaded when a request asks for times): `verbose_json` segments end at sentences and pauses, every word carries `start`/`end`, `srt`/`vtt` are those segments, and a clip past 180 s is cut where it is quietest and each piece transcribed and timed, as the official toolkit does. It times Chinese, Cantonese, English, German, Spanish, French, Italian, Portuguese, Russian, Korean and Japanese; another language, or no aligner on disk, gives one segment over the clip (`srt`/`vtt` without an aligner are a named 400). `diarized_json` is OpenAI's speaker-labelled shape (`segments` with `speaker` "A", "B", … in the order they first speak) from Nemotron 3 Diarization (`mlx-community/Nemotron-3-Diarization-8bit`, up to eight speakers, listed with the `diarization` capability), run once over the whole clip; a segment also closes where the speaker changes. Without the diarizer on disk it is a named 400; `known_speaker_names[]` is too. With Nemotron 3.5 Transcribe loaded none of this needs a companion: it times every word with its own CTC head (NVIDIA's banded aligner; a pack converted without the head, like mlx-audio's, answers `verbose_json` untimed and `srt`/`vtt` with a named 400), `diarized_json` asks it for the card's speaker-tagged transcript and names each word's speaker from its own speaker model, and it drafts with its MTP head. No `stream`; other audio formats are named 400s
-- `POST /v1/audio/music-generations` — text-to-music, WAV out: ACE-Step (48 kHz stereo, fast) MiniMax Music 3 (`lyrics` required, 44.1 kHz, songs up to six minutes) or YuE2 (`lyrics` required, 48 kHz, plans an editable ABC score: `cot` and `abc`)
+- `POST /v1/audio/music-generations` — text-to-music, WAV out: ACE-Step (48 kHz stereo, fast) MiniMax Music 3 (`lyrics` required, 44.1 kHz, songs up to six minutes) or YuE2 (`lyrics` required, 48 kHz, plans an editable ABC score: `cot` and `abc`), or ACE-Music-V1-Flash by [ACE Music](https://acemusic.ai) (48 kHz stereo, up to 10 minutes; the model plans tempo, key and length unless you give them)
 - `POST /v1/video/generations` — LTX-Video 2.3 / 2.5 or MiniMax-H3; base64 `rgb8` frames plus `pcm_s16le` audio, mux on your side. LTX 2.5 takes `"decoder": "diffusion"` for its sharper diffusion decoder; long H3 clips chain via `chain_windows`. Opt-in `"preview": true` on `"stream": true` attaches a Latent2RGB JPEG to each denoise `progress` event (`preview_frames`, `preview_max_side`)
 - `POST /v1/3d/generations` — Hunyuan3D-2.1, TRELLIS.2, Pixal3D and Idol (an image to a 3D Gaussian splat: a GLB with `KHR_gaussian_splatting`), base64 GLB
-- `POST /v1/load-model`, `POST /v1/unload-model` — load a discovered model (or one by absolute path), free one now; `"default": true` makes the loaded model the serving default without a restart
+- `POST /v1/load-model`, `POST /v1/unload-model` — load a discovered model (or one by absolute path), free one now; `"default": true` makes the loaded model the serving default without a restart, and `"if_idle": true` on unload returns 409 `model_busy` instead of waiting on or evicting a busy or loading model
 - `POST /v1/models/rescan` — pick up models downloaded while the server runs (the app calls it after every download)
 - `POST /tokenize`, `POST /detokenize`, `GET /props` — tokenizer round-trip and llama.cpp-style server props
 - `GET /metrics`, `GET /metrics.json` — Prometheus + JSON (needs `--metrics`)
@@ -141,7 +161,7 @@ edited image with its alpha channel.
 
 Opt-in peer transfer moves a committed prefix-cache snapshot between `mlx-serve` instances without re-prefilling. Disabled by default: `/v1/cache/export`, `/v1/cache/import` and `/v1/cache/rdma/*` return `404`. `GET /props` advertises live support under `"cache_transfer": {"enabled": bool, "http": bool, "rdma": bool}`.
 
-MLX text models with a prefix cache transfer (Llama, Qwen 3, Qwen 3.5 dense and MoE...): a text entry goes as per-layer K/V plus, on a hybrid, its SSM state at that length; a session export sends the session's newest RAM entry. `deepseek_v41` sends its module state (`AuxHooks.export_arrays` / `import_arrays`), with session tips on the SSD too. A model served by ds4 or llama.cpp, one whose pack turns prefix reuse off (`deepseek_v4`), or one whose state holds more than K/V and SSM (`qwen4_exp`) answers `422 unsupported_model`.
+MLX text models with a prefix cache transfer (Llama, Qwen 3, Qwen 3.5 dense and MoE...): a text entry goes as per-layer K/V plus, on a hybrid, its SSM state at that length; a session export sends the session's newest RAM entry. `deepseek_v41` sends its module state (`AuxHooks.export_arrays` / `import_arrays`), with session tips on the SSD too. A model served by llama.cpp, one whose pack turns prefix reuse off (`deepseek_v4`), or one whose state holds more than K/V and SSM (`qwen4_exp`) answers `422 unsupported_model`.
 
 - **Auth:** `--cache-transfer` admits loopback peers only (`403` from remote IPs; honors `--api-key-strict`). `--cache-transfer-key-file <path>` requires `Authorization: Bearer <key>` from any IP (including loopback), validated in constant time against a `0600` file (>= 32 bytes, owned by the server user, distinct from `--api-key`; `401` on mismatch).
 - **Session tagging:** passing `X-Session-Key: <id>` on chat requests tags the committed prefix-cache entry (and SSD session index) for bodyless session export; untrusted remote peers cannot tag sessions.

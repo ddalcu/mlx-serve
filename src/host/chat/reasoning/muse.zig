@@ -167,18 +167,21 @@ pub fn museRouteVerdict(route: ?MuseRoute, closed: bool) StreamThinkGate {
 /// next token decides whether it names a tool) or resolved to a TOOL
 /// recipient (the body is ATEM payload — parse runs on the end flush).
 pub fn museHeaderHoldsForTools(buf: []const u8) bool {
-    var header_from: usize = 0;
-    if (std.mem.lastIndexOf(u8, buf, MUSE_START_TAG)) |p| {
-        header_from = p + MUSE_START_TAG.len;
-    } else {
-        const lead = std.mem.trimStart(u8, buf, " \n");
-        // A strict prefix of "to=" could still become a header (" to" leaked
-        // as a text delta live) — hold it.
-        if (lead.len < "to=".len) return lead.len > 0 and std.mem.startsWith(u8, "to=", lead);
-        if (!std.mem.startsWith(u8, lead, "to=")) return false;
-        header_from = buf.len - lead.len;
-    }
-    const seg = buf[header_from..];
+    if (std.mem.lastIndexOf(u8, buf, MUSE_START_TAG)) |p| return museSegmentHoldsForTools(buf[p + MUSE_START_TAG.len ..]);
+    return museBareHeaderHoldsForTools(buf);
+}
+
+/// `museHeaderHoldsForTools` for a buffer with no `<|start|>`: a header the model opened in plain text.
+pub fn museBareHeaderHoldsForTools(buf: []const u8) bool {
+    const lead = std.mem.trimStart(u8, buf, " \n");
+    // A strict prefix of "to=" could still become a header (" to" leaked
+    // as a text delta live) — hold it.
+    if (lead.len < "to=".len) return lead.len > 0 and std.mem.startsWith(u8, "to=", lead);
+    if (!std.mem.startsWith(u8, lead, "to=")) return false;
+    return museSegmentHoldsForTools(lead);
+}
+
+fn museSegmentHoldsForTools(seg: []const u8) bool {
     if (std.mem.indexOf(u8, seg, MUSE_MSG_TAG)) |msg_rel| {
         const header = seg[0..msg_rel];
         const recipient: []const u8 = if (std.mem.indexOf(u8, header, "to=")) |t|

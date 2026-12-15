@@ -92,7 +92,7 @@ pub fn cachedFormatChat(
     if (cache_ptr) |cache| if (key_opt) |key| {
         if (try cache.get(io, key, allocator)) |cached| return cached;
     };
-    // ds4 renders through the GGUF engine's own template, which never reads
+    // An engine-owned template never reads
     // the effort string — only the Jinja paths thread it.
     // Backstop only. Both surfaces consult `continuationRejectReason` before
     // they get here, because an error returned from this depth reaches no

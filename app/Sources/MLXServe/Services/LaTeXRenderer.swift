@@ -1,122 +1,73 @@
 import AppKit
-import Foundation
-import SwaTex
-import SwaTexRender
+import CoreText
 
 extension NSAttributedString.Key {
-    /// Exact model output represented by an inline math attachment. NSTextView
-    /// copy uses it to put TeX on the pasteboard instead of U+FFFC.
+    /// Exact model output represented by an inline math attachment.
     static let mlxLaTeXSource = NSAttributedString.Key("com.dalcu.mlx-core.latex-source")
 }
 
 enum LaTeXTheme: String, Sendable {
-    case light
-    case dark
-
-    var mathColor: SwaTex.Color {
-        switch self {
-        case .light: .black
-        case .dark: .white
-        }
-    }
+    case light, dark
 }
 
-/// Thin AppKit adapter around SwaTex. Parsing, TeX layout, KaTeX metrics, font
-/// selection, and drawing all stay in the library; this type only turns the
-/// resulting native image into an NSTextAttachment for the existing chat view.
-enum InlineLaTeXRenderer {
-    private static let maximumWidth: CGFloat = 2_048
-    private static let maximumHeight: CGFloat = 512
+final class LaTeXRenderer {
+    let image: NSImage
+    let descent: CGFloat
 
-    static func attributedAttachment(
-        latex: String,
-        raw: String,
-        theme: LaTeXTheme,
-        fontSize: CGFloat = ChatMetrics.transcriptFontSize,
-        fontsAvailable: Bool = LaTeXFonts.isAvailable
-    ) -> NSAttributedString? {
-        // No KaTeX fonts means SwaTex would trap in its own resource-bundle
-        // accessor (issue #233); the caller falls back to the exact source.
-        guard fontsAvailable else { return nil }
+    private init(image: NSImage, descent: CGFloat) {
+        self.image = image
+        self.descent = descent
+    }
 
-        let list: DisplayList
-        do {
-            list = try SwaTexEngine.displayList(
-                for: latex,
-                style: .text,
-                color: theme.mathColor,
-                cache: .shared
-            )
-        } catch {
-            return nil
-        }
+    // A growing prose run misses the Markdown cache on each token.
+    private static let cache: NSCache<NSString, LaTeXRenderer> = {
+        let cache = NSCache<NSString, LaTeXRenderer>()
+        cache.countLimit = 128
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
 
-        let options = RenderOptions(fontSize: fontSize, padding: 0)
-        let metrics = DisplayListRenderer.metrics(for: list, options: options)
-        guard metrics.width.isFinite,
-              metrics.height.isFinite,
-              metrics.baseline.isFinite,
-              metrics.width <= maximumWidth,
-              metrics.height <= maximumHeight,
-              let cgImage = ImageRenderer.image(
-                  for: list,
-                  options: options,
-                  displayScale: 2
-              ) else { return nil }
+    static func render(_ latex: String, theme: LaTeXTheme, fontSize: CGFloat, display: Bool) -> LaTeXRenderer? {
+        guard (1...128).contains(fontSize), latex.utf8.count <= 4096 else { return nil }
+        let key = "\(theme.rawValue):\(fontSize):\(display):\(latex)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
 
-        let size = NSSize(width: metrics.width, height: metrics.height)
-        let image = NSImage(cgImage: cgImage, size: size)
+        var parser = MathParser(input: latex[...], display: display)
+        guard let box = try? parser.row(fontSize), parser.input.isEmpty else { return nil }
+        guard box.width > 0, box.above + box.below > 0 else { return nil }
+        let width = ceil(box.width) + 2
+        let descent = ceil(box.below) + 1
+        let height = ceil(box.above) + descent + 1
+        guard width <= (display ? 8192 : 2048), height <= (display ? 4096 : 512),
+              width * height <= 262144,
+              let ctx = CGContext(data: nil, width: Int(width * 2), height: Int(height * 2),
+                                  bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.scaleBy(x: 2, y: 2)
+        let color = CGColor(gray: theme == .dark ? 1 : 0, alpha: 1)
+        ctx.setFillColor(color)
+        ctx.setStrokeColor(color)
+        box.draw(ctx, 1, descent)
+        guard let bitmap = ctx.makeImage() else { return nil }
+        let image = NSImage(cgImage: bitmap, size: NSSize(width: width, height: height))
         image.accessibilityDescription = "LaTeX: \(latex)"
-
-        let attachment = NSTextAttachment()
-        attachment.image = image
-        // NSTextAttachment's origin is relative to the surrounding text
-        // baseline. SwaTex reports baseline-from-top, so the remaining height
-        // is the descent below that baseline.
-        attachment.bounds = NSRect(
-            x: 0,
-            y: -(metrics.height - metrics.baseline),
-            width: metrics.width,
-            height: metrics.height
-        )
-
-        let attributed = NSMutableAttributedString(attachment: attachment)
-        attributed.addAttribute(
-            .mlxLaTeXSource,
-            value: raw,
-            range: NSRange(location: 0, length: attributed.length)
-        )
-        return attributed
+        let result = LaTeXRenderer(image: image, descent: descent)
+        cache.setObject(result, forKey: key, cost: bitmap.bytesPerRow * bitmap.height)
+        return result
     }
 }
 
-enum DisplayLaTeXRenderer {
-    private static let maximumWidth: CGFloat = 8_192
-    private static let maximumHeight: CGFloat = 4_096
-
-    /// Preflight MathView so malformed or pathological model output can fall
-    /// back to its exact source rather than showing a renderer error surface.
-    static func canRender(
-        _ latex: String,
-        theme: LaTeXTheme,
-        fontSize: CGFloat,
-        fontsAvailable: Bool = LaTeXFonts.isAvailable
-    ) -> Bool {
-        guard fontsAvailable else { return false }
-        guard let list = try? SwaTexEngine.displayList(
-            for: latex,
-            style: .display,
-            color: theme.mathColor,
-            cache: .shared
-        ) else { return false }
-        let metrics = DisplayListRenderer.metrics(
-            for: list,
-            options: RenderOptions(fontSize: fontSize, padding: 0)
-        )
-        return metrics.width.isFinite
-            && metrics.height.isFinite
-            && metrics.width <= maximumWidth
-            && metrics.height <= maximumHeight
+enum InlineLaTeXRenderer {
+    static func attributedAttachment(
+        latex: String, raw: String, theme: LaTeXTheme, fontSize: CGFloat = ChatMetrics.transcriptFontSize
+    ) -> NSAttributedString? {
+        guard let math = LaTeXRenderer.render(latex, theme: theme, fontSize: fontSize, display: false) else { return nil }
+        let attachment = NSTextAttachment()
+        attachment.image = math.image
+        attachment.bounds = NSRect(origin: CGPoint(x: 0, y: -math.descent), size: math.image.size)
+        let result = NSMutableAttributedString(attachment: attachment)
+        result.addAttribute(.mlxLaTeXSource, value: raw, range: NSRange(location: 0, length: result.length))
+        return result
     }
 }
 

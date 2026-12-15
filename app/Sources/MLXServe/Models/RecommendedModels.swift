@@ -110,11 +110,11 @@ struct RecommendedModelPick: Identifiable, Hashable {
     /// Used by DeepSeek-V4-Flash, where ×1.2 overshoots the real footprint by
     /// enough to hide the model from the Mac it was converted for.
     var ramOverrideGB: Double? = nil
-    /// For a GGUF/ds4 pick: the specific `.gguf` file this recommendation
+    /// For a GGUF pick: the specific `.gguf` file this recommendation
     /// downloads (the repo ships many; the curated pick names one known-good
     /// quant). nil for a safetensors pick, whose whole repo is fetched. When
-    /// set, the pane downloads via the GGUF path (and auto-pulls the ds4 MTP
-    /// draft head) instead of the safetensors-tree path.
+    /// set, the pane downloads via the GGUF path instead of the safetensors-tree
+    /// path.
     var ggufFilename: String? = nil
 
     var sizeLabel: String { String(format: "~%.1f GB", sizeGB) }

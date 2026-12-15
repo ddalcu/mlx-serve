@@ -5,7 +5,7 @@ import Foundation
 struct OverrideBadge: Equatable, Identifiable {
     /// Declaration order is display order: what decides where and how the model
     /// runs comes first, so the overflow cuts the prompt-level knobs.
-    enum Kind: Int { case engine, speculation, kvCache, sampling, kwargs }
+    enum Kind: Int { case engine, prefill, speculation, kvCache, sampling, kwargs }
 
     let kind: Kind
     var text: String
@@ -26,7 +26,8 @@ enum ModelOverrideBadges {
     /// which shows without any override: a pack's own MTP head is not a setting.
     /// `engines` is what the running server says can serve the model (nil or empty:
     /// unknown); a stored engine outside it is not in effect and shows no badge.
-    static func badges(_ o: ModelOverride, modelType: String, engines: [String]?, socket: SocketBadge) -> [OverrideBadge] {
+    static func badges(_ o: ModelOverride, modelType: String, engines: [String]?, socket: SocketBadge,
+                       qwen4: Bool = false, loadedPrefill: Qwen4Prefill? = nil) -> [OverrideBadge] {
         var out: [OverrideBadge] = []
 
         if let e = o.engineChoice, engines.map({ $0.isEmpty || $0.contains(e) }) ?? true {
@@ -36,6 +37,11 @@ enum ModelOverrideBadges {
                   on != ModelSettingsApply.int8PrefillByDefault(modelType: modelType) {
             out.append(on ? OverrideBadge(kind: .engine, text: "Int8", help: "Engine: lossy int8 prefill", lossy: true)
                           : OverrideBadge(kind: .engine, text: "Int8 off", help: "Engine: int8 prefill off"))
+        }
+
+        if qwen4, let mode = loadedPrefill ?? o.qwen4Choice, mode != .off || o.qwen4Choice != nil {
+            let help = loadedPrefill?.status(requested: o.qwen4Choice) ?? L10n.format("Prefill on next load: %@", mode.label)
+            out.append(OverrideBadge(kind: .prefill, text: mode.label, help: help, lossy: mode != .off))
         }
 
         let lossyAcceptance = o.mtpAcceptance == .typical || o.mtpAcceptance == .tokenv3

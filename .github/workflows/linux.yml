@@ -23,7 +23,7 @@ name: Linux
 # PR's copy is unreadable to every other PR and pushed the repo over the 10 GB cap.
 #
 # The tarball keeps the repo layout the binary's $ORIGIN rpaths expect
-# (zig-out/bin/mlx-serve next to lib/mlx/lib, lib/llama/lib, lib/ds4-linux; lib/mlx/include holds the
+# (zig-out/bin/mlx-serve next to lib/mlx/lib, lib/llama/lib; lib/mlx/include holds the
 # headers MLX JIT-compiles its kernels against, CCCL included). Running it
 # needs an NVIDIA driver >= 580 (CUDA 13), the CUDA 13 toolkit (MLX JIT-compiles
 # kernels against its headers) and cuDNN 9, plus OpenBLAS/LAPACKE, libwebp and
@@ -74,26 +74,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # ZIG_CPU / NATIVE_CPU_FLAG: portable CPU code, so the runner's own CPU features stay out.
+          # ZIG_CPU: portable CPU code, so the runner's own CPU features stay out.
           - name: x64
             runner: ubuntu-24.04
             cuda_repo: x86_64
             cuda_arch: "75;86;120"
             zig_cpu: x86_64_v3
-            cpu_flag: -march=x86-64-v3
           - name: arm64
             runner: ubuntu-24.04-arm
             cuda_repo: sbsa
             cuda_arch: "90;110;121"
             zig_cpu: baseline
-            cpu_flag: -march=armv8.2-a+dotprod
     name: cuda (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     env:
       CUDA_ARCH: ${{ matrix.cuda_arch }}
       ZIG_CPU: ${{ matrix.zig_cpu }}
-      NATIVE_CPU_FLAG: ${{ matrix.cpu_flag }}
       ZIG_OPTIMIZE: ${{ github.event_name == 'pull_request' && 'Debug' || 'ReleaseFast' }}
       ZIG_BUILD_ARGS: ${{ github.event_name == 'pull_request' && '-Dunits=true -Dunit-groups=2 -Dstrip=true' || '' }}
     steps:
@@ -106,7 +103,6 @@ jobs:
           pin() { git ls-tree HEAD "$1" | awk '{print substr($3,1,12)}'; }
           echo "submodules=$(git ls-tree HEAD lib | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
           echo "mlx=$(pin lib/mlx-src)-$(pin lib/mlxc-src)" >> "$GITHUB_OUTPUT"
-          echo "ds4=$(pin lib/ds4)" >> "$GITHUB_OUTPUT"
           echo "arch=$(echo "$CUDA_ARCH" | tr ';' '-')" >> "$GITHUB_OUTPUT"
 
       - name: Restore submodules cache
@@ -120,20 +116,13 @@ jobs:
       - name: Check out submodules
         run: git submodule update --init --depth 1 --jobs 8
 
-      # The MLX and ds4 stages take an hour to rebuild, so a PR that changes their inputs saves its own copy.
+      # The MLX stage takes an hour to rebuild, so a PR that changes their inputs saves its own copy.
       - name: Cache MLX stage
         id: mlx
         uses: actions/cache@v4
         with:
           path: lib/mlx
           key: mlx-linux-${{ matrix.name }}-${{ steps.pins.outputs.mlx }}-${{ steps.pins.outputs.arch }}-${{ hashFiles('patches/mlx*.patch', 'scripts/build-mlx-linux.sh') }}
-
-      - name: Cache ds4 stage
-        id: ds4
-        uses: actions/cache@v4
-        with:
-          path: lib/ds4-linux
-          key: ds4-linux-${{ matrix.name }}-${{ steps.pins.outputs.ds4 }}-${{ steps.pins.outputs.arch }}-${{ env.NATIVE_CPU_FLAG }}-${{ hashFiles('scripts/build-ds4-linux.sh') }}
 
       - name: Restore llama.cpp stage
         id: llama
@@ -156,11 +145,11 @@ jobs:
           path: ~/.cache/zig
           key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
 
-      # With both stages cached the build compiles only mlx-serve, which needs no toolkit.
+      # With the MLX stage cached the build compiles only mlx-serve, which needs no toolkit.
       - name: Is the build only mlx-serve
         id: warm
         env:
-          WARM: ${{ steps.mlx.outputs.cache-hit == 'true' && steps.ds4.outputs.cache-hit == 'true' }}
+          WARM: ${{ steps.mlx.outputs.cache-hit == 'true' }}
         run: echo "warm=$WARM" >> "$GITHUB_OUTPUT"
 
       # CUDA and a stage build do not fit the runner's default free space.
@@ -202,13 +191,13 @@ jobs:
         run: |
           bin=zig-out/bin/mlx-serve
           rpaths=$(readelf -d "$bin" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*Library r\(un\)\?path: \[\(.*\)\]/\3/p' | tr ':' '\n')
-          for d in lib/mlx/lib lib/llama/lib lib/ds4-linux; do
+          for d in lib/mlx/lib lib/llama/lib; do
             echo "$rpaths" | grep -Fq "/$d" || { echo "missing RUNPATH for $d" >&2; exit 1; }
           done
           needed=$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p')
           echo "$needed"
           for lib in $needed; do
-            if [ -e "lib/mlx/lib/$lib" ] || [ -e "lib/llama/lib/$lib" ] || [ -e "lib/ds4-linux/$lib" ]; then
+            if [ -e "lib/mlx/lib/$lib" ] || [ -e "lib/llama/lib/$lib" ]; then
               continue
             fi
             if ldconfig -p | grep -Fq $'\t'"$lib "; then
@@ -228,7 +217,7 @@ jobs:
       - name: Package
         if: github.event_name != 'pull_request'
         run: |
-          tar czf mlx-serve-linux-${{ matrix.name }}-cuda13.tar.gz zig-out/bin/mlx-serve lib/mlx/lib lib/mlx/include lib/llama/lib lib/ds4-linux/libds4.so LICENSE LICENSE-APACHE-2.0 NOTICE
+          tar czf mlx-serve-linux-${{ matrix.name }}-cuda13.tar.gz zig-out/bin/mlx-serve lib/mlx/lib lib/mlx/include lib/llama/lib LICENSE LICENSE-APACHE-2.0 NOTICE
 
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'

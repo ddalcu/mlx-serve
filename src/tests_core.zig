@@ -3,6 +3,8 @@
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+pub const http_routes = @import("host/http/router.zig");
+pub const mlx_scheduler = @import("engines/mlx/scheduler.zig");
 pub const env = @import("env.zig");
 comptime {
     _ = @import("plugins/registry_test_core_llama.zig");
@@ -23,8 +25,9 @@ test {
     _ = @import("sdk/vision/qwen_vision_test.zig");
     _ = @import("sdk/vision/splice_test.zig");
     _ = @import("engines/mlx/kv/cache_ops.zig");
-    _ = @import("engines/ds4/engine.zig");
     _ = @import("host/plugins/loader.zig");
+    _ = @import("host/registry/glp_settings.zig");
+    _ = @import("host/plugins/kit_test.zig");
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");
@@ -100,6 +103,7 @@ test {
     _ = @import("host/api/responses/model.zig");
     _ = @import("host/http/ws.zig");
     _ = @import("sdk/spec/pld_index.zig");
+    _ = @import("sdk/util/token_scan.zig");
     _ = @import("sdk/spec/rounds.zig");
     _ = @import("host/registry/model_settings.zig");
     _ = @import("host/registry/load_progress.zig");
@@ -137,10 +141,6 @@ test {
     _ = @import("host/registry/pack_dir.zig");
     _ = @import("host/registry/registry.zig");
     _ = @import("engines/mlx/scheduler.zig");
-    if (@import("build_options").ds4_engine) {
-        _ = @import("engines/ds4/ffi.zig");
-        _ = @import("engines/ds4/bridge.zig");
-    }
     if (@import("build_options").llama_engine) {
         _ = @import("engines/llama/ffi.zig");
         _ = @import("engines/llama/bridge.zig");

@@ -4854,7 +4854,7 @@ fn registerStreamed(set: *kc.Set) !void {
         });
     }
     try kit.add(set, GateGemm, &gate_gemm_l, .{}, .{
-        .name = "dsv41 gate_gemm (MLX's NAX GEMM over bf16 x and f16 gate_w)",
+        .name = "dsv41 gate_gemm (MLX's NAX GEMM over bf16 x and f16 gate_w, whole tiles memory-fed)",
         .accum = .f32,
         .depth = depthK,
         .out = .f32,

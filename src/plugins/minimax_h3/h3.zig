@@ -2392,7 +2392,7 @@ pub const Model = struct {
                 for (0..hidden) |r| @memcpy(fc2_slice[r * k ..][0..k], fc2[r * ffn + c0 ..][0..k]);
                 // `up` carries the fp16 range scale for the whole program.
                 for (up_slice, fused[up_base + r0 ..][0..kh]) |*d, v| d.* = v / ane.OUT_PLANE_SCALE;
-                eng.addMlpLayer(u, i, fused[r0..][0..kh], up_slice, fc2_slice) catch |err| {
+                eng.addMlpLayer(u, i, k, fused[r0..][0..kh], up_slice, fc2_slice) catch |err| {
                     log.warn("[ane] block {d} unit {d} enqueue failed ({s})\n", .{ i, u, @errorName(err) });
                     break;
                 };

@@ -17,13 +17,12 @@ final class EngineVersionsTests: XCTestCase {
     ggml 0.16.0 (47c786924)
     llama.cpp b9999
     gguf 3
-    ds4 80ebbc3
     """
 
     func testParsesEveryComponentInOrder() {
         let rows = EngineVersions.parse(sample)
-        XCTAssertEqual(rows.map(\.name), ["mlx-serve", "mlx", "mlx-c", "nax", "ggml", "llama.cpp", "gguf", "ds4"])
-        XCTAssertEqual(rows.map(\.version), ["26.7.9", "0.32.0", "fba4470b8907", "off (requires M5-class GPU)", "0.16.0 (47c786924)", "b9999", "3", "80ebbc3"])
+        XCTAssertEqual(rows.map(\.name), ["mlx-serve", "mlx", "mlx-c", "nax", "ggml", "llama.cpp", "gguf"])
+        XCTAssertEqual(rows.map(\.version), ["26.7.9", "0.32.0", "fba4470b8907", "off (requires M5-class GPU)", "0.16.0 (47c786924)", "b9999", "3"])
     }
 
     func testNaxRowDisplayLabelAndExplainer() {
@@ -61,10 +60,10 @@ final class EngineVersionsTests: XCTestCase {
         mlx 0.32.0
 
         bare-token-no-version
-        ds4 80ebbc3
+        gguf 3
         """
         let rows = EngineVersions.parse(text)
-        XCTAssertEqual(rows.map(\.name), ["mlx", "ds4"], "blank + single-token lines are skipped")
+        XCTAssertEqual(rows.map(\.name), ["mlx", "gguf"], "blank + single-token lines are skipped")
     }
 
     func testEmptyInputYieldsNothing() {

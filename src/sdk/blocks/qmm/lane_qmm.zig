@@ -59,9 +59,9 @@ pub fn int8Header() ![:0]const u8 {
 }
 var int8_header: ?[:0]const u8 = null;
 
-/// Owners whose tiled weights take the int8 prefill. Shared: the engine keys the SSD cache root on it
-/// (`int8Armed`), and under `-Dunits` the plugin that arms it is another unit.
-pub const int8_owners_shared = @import("../../util/shared.zig").Shared(std.AutoHashMapUnmanaged(usize, void), "lane_qmm_int8_owners", .{}, @This());
+/// The plugin and the engine must agree on a cache namespace across build units.
+pub const PrefillMode = enum(u8) { off, lane, w8a8, w8a8_experts };
+pub const int8_owners_shared = @import("../../util/shared.zig").Shared(std.AutoHashMapUnmanaged(usize, PrefillMode), "lane_qmm_int8_owners", .{}, @This());
 
 /// Test seam: prompt-width calls the int8 prefill served.
 pub var int8_prefill_engaged: u64 = 0;
@@ -70,13 +70,23 @@ var int8_declined_logged = false;
 
 /// Turns the int8 prefill on or off for `owner`'s tiled weights.
 pub fn setInt8Prefill(owner: usize, on: bool) void {
+    setPrefillMode(owner, if (on) .lane else .off) catch {};
+}
+
+pub fn setPrefillMode(owner: usize, mode: PrefillMode) !void {
     const o = int8_owners_shared.get();
-    if (on) o.put(std.heap.c_allocator, owner, {}) catch {} else _ = o.remove(owner);
+    if (mode == .off) {
+        _ = o.remove(owner);
+    } else try o.put(std.heap.c_allocator, owner, mode);
+}
+
+pub fn prefillMode(owner: usize) PrefillMode {
+    return int8_owners_shared.get().get(owner) orelse .off;
 }
 
 /// Whether `owner`'s tiled weights read prompts through the int8 prefill.
 pub fn int8Armed(owner: usize) bool {
-    return int8_owners_shared.get().contains(owner);
+    return prefillMode(owner) == .lane;
 }
 
 /// MLX's steel NAX headers in include order, their own includes and
@@ -1005,4 +1015,17 @@ fn bitEqual(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !bool {
     var v: bool = false;
     try mlx.check(mlx.mlx_array_item_bool(&v, e));
     return v;
+}
+
+test "qwen4 W8A8 cache identity follows the loaded model without arming tiled lanes" {
+    const owner = 0xb6e32;
+    defer release(owner);
+    try setPrefillMode(owner, .w8a8);
+    try std.testing.expectEqual(PrefillMode.w8a8, prefillMode(owner));
+    try std.testing.expect(!int8Armed(owner));
+    try setPrefillMode(owner, .w8a8_experts);
+    try std.testing.expectEqual(PrefillMode.w8a8_experts, prefillMode(owner));
+    try std.testing.expect(!int8Armed(owner));
+    release(owner);
+    try std.testing.expectEqual(PrefillMode.off, prefillMode(owner));
 }

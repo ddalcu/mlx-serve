@@ -25,7 +25,7 @@ final class ModelOverrideBadgesTests: XCTestCase {
         XCTAssertEqual(badges(o, engines: ["mlx"]), [], "a stored value on a model the engine cannot take is not in effect")
         XCTAssertEqual(badges(o).map(\.text), ["ANE"], "with no server row the stored choice shows")
         o.engineChoice = "llama"
-        XCTAssertEqual(badges(o, engines: ["llama", "ds4"]).map(\.text), ["llama.cpp"])
+        XCTAssertEqual(badges(o, engines: ["llama"]).map(\.text), ["llama.cpp"])
         o.engineChoice = nil
         XCTAssertEqual(badges(o, engines: ["mlx", "ane"]), [])
     }
@@ -43,6 +43,18 @@ final class ModelOverrideBadgesTests: XCTestCase {
         XCTAssertEqual(badges(o, type: "qwen3_5_text").map(\.text), ["Int8 off"])
         XCTAssertFalse(badges(o, type: "qwen3_5")[0].lossy)
         XCTAssertEqual(badges(o, type: "prism_hadamard_qwen35"), [])
+    }
+
+    func testQwen4PrefillModes() {
+        var o = ModelOverride()
+        o.qwen4Choice = .experts
+        let b = ModelOverrideBadges.badges(o, modelType: "qwen4_moe", engines: ["mlx"], socket: none, qwen4: true)
+        XCTAssertEqual(b.map(\.text), ["INT8 + Experts"])
+        XCTAssertTrue(b[0].lossy)
+        XCTAssertTrue(badges(o).isEmpty)
+        let fallback = ModelOverrideBadges.badges(o, modelType: "qwen4_moe", engines: ["mlx"], socket: none, qwen4: true, loadedPrefill: .off)
+        XCTAssertEqual(fallback.map(\.text), ["Exact"])
+        XCTAssertFalse(fallback[0].lossy)
     }
 
     func testKvCacheAndContextShareOneBadge() {

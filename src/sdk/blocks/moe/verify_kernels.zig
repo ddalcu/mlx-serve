@@ -4,6 +4,7 @@
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const QsaCfgCache = @import("../../../mlx/kernel_cache.zig").QsaCfgCache;
 const verifySharedCapable = @import("../linear/verify_projection.zig").verifySharedCapable;
 const verifySharedHardware = @import("../linear/verify_projection.zig").verifySharedHardware;
@@ -89,13 +90,15 @@ pub fn verifyExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.m
     return expertReduceApply(s, down, inverse, scores, &verify_expert_reduce_cfgs);
 }
 
-/// The verify reduction at prefill widths, on every GPU: it only removes the
+/// The verify reduction at prefill and NAX batched-decode widths: it removes the
 /// [B*S*K, hidden] unsorted and weighted intermediates.
 pub fn moePrefillExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, scores: mlx.mlx_array) !?mlx.mlx_array {
     if (scores.ctx == null) return null;
     const ss = mlx.getShape(scores);
-    // Verify widths (<= 32 tokens) keep verifyExpertReduce's own gates.
-    if (ss.len != 3 or ss[0] * ss[1] <= 32) return null;
+    if (ss.len != 3) return null;
+    // Verify widths (B==1, S<=32) keep verifyExpertReduce's own gates; NAX batched decode (B>8, S==1) rides this arm too.
+    const batched_decode = ss[1] == 1 and ss[0] > 8 and naxAvailable();
+    if (!batched_decode and ss[0] * ss[1] <= 32) return null;
     if (mlx.cudaAvailable()) return @import("moe_prefill_cuda.zig").weightedSum(s, down, inverse, scores);
     return expertReduceApply(s, down, inverse, scores, &prefill_expert_reduce_cfgs);
 }
@@ -159,11 +162,14 @@ fn expertReduceApply(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_ar
 pub const VERIFY_ROUTE_PACK_SOURCE = kernelSource("kernels/moe/verify_route_pack.metal");
 var verify_route_pack_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var verify_route_pack_configs = QsaCfgCache(c_int, 1){};
+const Tiles = @import("gather_qmm_nax.zig").Tiles;
 const VerifyRoutePack = struct {
+    tiles: ?Tiles = null,
     inverse: mlx.mlx_array = .{},
     sorted: mlx.mlx_array = .{},
     lhs: mlx.mlx_array = .{},
     pub fn deinit(self: *VerifyRoutePack) void {
+        if (self.tiles) |t| t.deinit();
         inline for (.{ "inverse", "sorted", "lhs" }) |name| {
             if (@field(self, name).ctx != null) _ = mlx.mlx_array_free(@field(self, name));
         }
@@ -218,7 +224,7 @@ const PREFILL_ROUTE_BLOCK: c_int = 256;
 pub const PREFILL_ROUTE_HIST_SOURCE = kernelSource("kernels/moe/prefill_route_hist.metal");
 pub const PREFILL_ROUTE_SCAN_SOURCE = kernelSource("kernels/moe/prefill_route_scan.metal");
 pub const PREFILL_ROUTE_SCATTER_SOURCE = kernelSource("kernels/moe/prefill_route_scatter.metal");
-var prefill_route_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
+var prefill_route_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var prefill_route_configs = QsaCfgCache([3]c_int, 3){};
 
 fn prefillRouteKernel(slot: usize, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
@@ -245,11 +251,50 @@ fn prefillRouteApply(s: mlx.mlx_stream, kernel: mlx.mlx_fast_metal_kernel, input
 /// `verifyRoutePack`'s outputs at prefill widths, where its all-pairs rank is
 /// quadratic. Ties keep input order, which is what MLX's argsort does.
 pub fn moePrefillRoutePack(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, experts: c_int) !?VerifyRoutePack {
+    return routePackCounting(s, ids, top_k, experts, 33);
+}
+
+pub const DECODE_ROUTE_SOURCE = kernelSource("kernels/moe/decode_route.metal");
+var decode_route_configs = QsaCfgCache(c_int, 1){};
+
+fn decodeRoute(s: mlx.mlx_stream, ids: mlx.mlx_array, n: c_int) !VerifyRoutePack {
+    const kernel = try prefillRouteKernel(3, "decode_route", &.{"ids"}, &.{ "inverse", "sorted", "lhs", "tiles", "tile_count" }, DECODE_ROUTE_SOURCE);
+    const cap = @divTrunc(n + 31, 32) + @min(n, 256);
+    const cfg = blk: {
+        if (decode_route_configs.get(n)) |hit| break :blk hit[0];
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        for ([_]c_int{ n, n, n, 4 * cap, 1 }) |size| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{size}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        decode_route_configs.put(n, .{c});
+        break :blk c;
+    };
+    var r = VerifyRoutePack{ .inverse = mlx.mlx_array_new(), .sorted = mlx.mlx_array_new(), .lhs = mlx.mlx_array_new(), .tiles = .{
+        .tiles = mlx.mlx_array_new(),
+        .count = mlx.mlx_array_new(),
+        .max_tiles = cap,
+    } };
+    errdefer r.deinit();
+    try prefillRouteApply(s, kernel, &.{ids}, cfg, &.{ &r.inverse, &r.sorted, &r.lhs, &r.tiles.?.tiles, &r.tiles.?.count });
+    return r;
+}
+
+/// Counting-sort route pack for NAX batched decode (`B > 8, S == 1`), avoiding double argsort at C=16/32.
+pub fn moeBatchedRoutePack(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, experts: c_int) !?VerifyRoutePack {
+    if (!naxAvailable()) return null;
+    if (top_k == 8 and experts == 256 and mlx.streamIsGpu(s) and ids.ctx != null and mlx.mlx_array_dtype(ids) == .uint32) {
+        const sh = mlx.getShape(ids);
+        if (sh.len == 1 and sh[0] >= 128 and sh[0] <= 512 and @rem(sh[0], 8) == 0) return try decodeRoute(s, ids, sh[0]);
+    }
+    return routePackCounting(s, ids, top_k, experts, 9);
+}
+
+fn routePackCounting(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, experts: c_int, min_tokens: c_int) !?VerifyRoutePack {
     if (!mlx.streamIsGpu(s) or ids.ctx == null or mlx.mlx_array_dtype(ids) != .uint32) return null;
     if (top_k < 1 or experts < 1 or experts > 1024) return null;
     const shape = mlx.getShape(ids);
-    // Verify widths (<= 32 tokens) keep verifyRoutePack's own gates.
-    if (shape.len != 1 or @mod(shape[0], top_k) != 0 or @divTrunc(shape[0], top_k) <= 32) return null;
+    if (shape.len != 1 or @mod(shape[0], top_k) != 0 or @divTrunc(shape[0], top_k) < min_tokens) return null;
     const n = shape[0];
     const blocks = @divTrunc(n + PREFILL_ROUTE_BLOCK - 1, PREFILL_ROUTE_BLOCK);
     const hist = try prefillRouteKernel(0, "prefill_route_hist", &.{"ids"}, &.{"counts"}, PREFILL_ROUTE_HIST_SOURCE);

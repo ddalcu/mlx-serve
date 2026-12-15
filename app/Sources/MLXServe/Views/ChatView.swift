@@ -2,7 +2,6 @@ import SwiftUI
 import PDFKit
 import UniformTypeIdentifiers
 import AppKit
-import SwaTexRender
 
 /// A tool-call awaiting user approval. The agent loop suspends on
 /// `continuation` while the SwiftUI sheet shows the request; the sheet's
@@ -1749,7 +1748,7 @@ struct ChatSidebar: View {
                 }
             }
             .padding(.leading, ChatMetrics.sidebarRowInset)
-            .padding(.trailing, ChatMetrics.sidebarRowInset + 18)
+            .padding(.trailing, ChatMetrics.sidebarRowInset + (t.canSuspend ? 44 : 18))
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity, minHeight: ChatMetrics.sidebarButtonHeight,
                    alignment: .leading)
@@ -1766,17 +1765,31 @@ struct ChatSidebar: View {
             if let badge = quickSwitchBadge(for: t.id) {
                 badge
             } else if hoveredSessionId == t.id {
-                Button {
-                    requestCloseTerminal(t.id)
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.app(.body))
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    if t.canSuspend {
+                        Button {
+                            appState.suspendTerminal(t.id)
+                        } label: {
+                            Image(systemName: "pause.circle.fill")
+                                .font(.app(.body))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Pause session (stops VM to free memory)")
+                    }
+                    Button {
+                        requestCloseTerminal(t.id)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.app(.body))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(t.isActive ? "End session" : "Close")
                 }
-                .buttonStyle(.plain)
                 .padding(.trailing, ChatMetrics.sidebarRowInset)
-                .help(t.isActive ? "End session" : "Close")
             }
         }
         .onHover { isHovered in
@@ -1804,6 +1817,13 @@ struct ChatSidebar: View {
                         set: { _ in terminals.setTheme(t.id, themeId: theme.id) }))
                 }
             }
+            if t.canSuspend {
+                Button { appState.suspendTerminal(t.id) } label: { Text("Pause Session")
+                    .font(.app(.body)) }
+            } else if t.phase == .suspended {
+                Button { showTerminal(t.id) } label: { Text("Resume Session")
+                    .font(.app(.body)) }
+            }
             Button(role: .destructive) {
                 requestCloseTerminal(t.id)
             } label: { Text(L10n.text(t.isActive ? "End Session" : "Close"))
@@ -1816,13 +1836,17 @@ struct ChatSidebar: View {
             isPresented: Binding(get: { appState.pendingTerminalClose == t.id },
                                  set: { if !$0 { appState.pendingTerminalClose = nil } })
         ) {
-            Button(role: .destructive) { appState.closeTerminal(t.id) } label: { Text("End Session")
+            if t.canSuspend {
+                Button { appState.suspendTerminal(t.id) } label: { Text("Pause & Free Memory")
+                    .font(.app(.body)) }
+            }
+            Button(role: .destructive) { appState.closeTerminal(t.id) } label: { Text("End & Remove")
                 .font(.app(.body)) }
                 .keyboardShortcut(.defaultAction)
             Button(role: .cancel) { appState.pendingTerminalClose = nil } label: { Text("Cancel")
                 .font(.app(.body)) }
         } message: {
-            Text(L10n.text("The session running inside the sandbox will be terminated. Files it wrote are kept."))
+            Text(L10n.text("Pause stops the VM to free memory while keeping this row to resume later. End removes the row; files written in the workspace are kept."))
         }
     }
 
@@ -4119,8 +4143,7 @@ struct ChatDetailView: View {
     private var canContinue: Bool {
         ContinueReply.isEligible(session?.messages ?? [],
                                  serverRunning: server.status == .running,
-                                 busy: composerState != .idle,
-                                 engine: server.chatModelInfo?.engine)
+                                 busy: composerState != .idle)
     }
 
     /// Hand the last reply back to the model to finish. Same turn config as a
@@ -6622,8 +6645,6 @@ struct MarkdownText: View {
 }
 
 /// A complete display equation is its own horizontally scrollable surface.
-/// SwaTex's MathView performs all parsing/layout/drawing; malformed model
-/// output falls back to the exact delimiters and TeX the model streamed.
 fileprivate struct DisplayLaTeXView: View {
     let latex: String
     let raw: String
@@ -6632,11 +6653,10 @@ fileprivate struct DisplayLaTeXView: View {
     private var fontSize: CGFloat { ChatMetrics.transcriptFontSize + 4 }
 
     var body: some View {
-        if DisplayLaTeXRenderer.canRender(latex, theme: theme, fontSize: fontSize) {
+        if let math = LaTeXRenderer.render(latex, theme: theme, fontSize: fontSize, display: true) {
             ScrollView(.horizontal) {
-                MathView(latex)
-                    .font(size: fontSize)
-                    .mathColor(SwiftUI.Color.primary)
+                Image(nsImage: math.image)
+                    .accessibilityLabel(Text(verbatim: latex))
                     .padding(.vertical, 2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

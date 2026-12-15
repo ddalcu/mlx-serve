@@ -531,7 +531,6 @@ test "outside plugins: open refuses unsupported builds before loading a library"
 
 test {
     _ = @import("cli.zig");
-    _ = @import("kit_test.zig");
     _ = dylib_abi;
     _ = @import("../../sdk/dylib.zig");
 }

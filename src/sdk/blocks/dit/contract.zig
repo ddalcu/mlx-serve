@@ -988,20 +988,37 @@ fn gemmLaunch(comptime name: [:0]const u8, comptime epi: [:0]const u8) metal.Lau
 const gemm_plain = gemmLaunch("msv_w8a8_gemm", w8.EPI_PLAIN);
 const gemm_swiglu = gemmLaunch("msv_w8a8_swiglu", w8.EPI_SWIGLU);
 
+fn expertLaunch(comptime name: [:0]const u8, comptime epi: [:0]const u8) metal.Launch {
+    var l = gemmLaunch(name, epi);
+    l.inputs = &.{ "xq", "wq", "xs", "ws", "tiles", "tile_count" };
+    l.source = w8.EXPERT_BODY ++ epi;
+    return l;
+}
+const expert_plain = expertLaunch("msv_w8a8_expert_down", w8.EPI_PLAIN);
+const expert_swiglu = expertLaunch("msv_w8a8_expert_gu", w8.EPI_SWIGLU);
+
 const Gemm = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     swiglu: bool,
+    kind: w8.GemmKind = .media,
     dt: mlx.mlx_dtype = .bfloat16,
     shape: Shape = undefined,
     xq: []f64 = &.{},
     wq: []f64 = &.{},
     xs: []f64 = &.{},
     ws: []f64 = &.{},
-    args: [4]mlx.mlx_array = undefined,
+    args: [6]mlx.mlx_array = undefined,
 
     fn init(a: std.mem.Allocator, swiglu: bool) Gemm {
         return .{ .rig = metal.Rig.init(a), .launch = if (swiglu) &gemm_swiglu else &gemm_plain, .swiglu = swiglu };
+    }
+
+    fn prompt(a: std.mem.Allocator, kind: w8.GemmKind, swiglu: bool) Gemm {
+        var gm = init(a, swiglu);
+        gm.kind = kind;
+        if (kind == .expert) gm.launch = if (swiglu) &expert_swiglu else &expert_plain;
+        return gm;
     }
 
     pub fn deinit(self: *Gemm) void {
@@ -1018,13 +1035,14 @@ const Gemm = struct {
         if (shape.rows == 0 or shape.n == 0 or shape.n % 64 != 0 or shape.k == 0 or shape.k % 256 != 0) return null;
         const m: c_int = @intCast(shape.rows);
         const n: c_int = @intCast(shape.n);
-        const bm: c_int = if (m < 8192) 128 else 64;
-        const bn: c_int = @divExact(8192, bm);
+        const bm, const bn = w8.gemmTile(m, self.kind);
         var g = metal.Geometry{ .grid = .{ @divTrunc(n + bn - 1, bn) * 128, @divTrunc(m + bm - 1, bm), 1 }, .tg = .{ 128, 1, 1 } };
+        if (self.kind == .expert) g.grid[1] += 2;
         g.out(&.{ m, @intCast(self.outN(shape)) }, self.dt);
         g.dtype("T", self.dt);
         g.int("BM", bm);
         g.int("BN", bn);
+        if (self.kind == .expert) g.int("E", 2);
         return g;
     }
 
@@ -1033,7 +1051,8 @@ const Gemm = struct {
         if (!w8.nax()) return error.NaxOnly;
         const a = self.rig.a;
         self.shape = shape;
-        for ([_]*[]f64{ &self.xq, &self.wq, &self.xs, &self.ws }, [_]usize{ shape.rows * shape.k, shape.n * shape.k, shape.rows, shape.n }) |p, len| {
+        const bank_n = shape.n * @as(usize, if (self.kind == .expert) 2 else 1);
+        for ([_]*[]f64{ &self.xq, &self.wq, &self.xs, &self.ws }, [_]usize{ shape.rows * shape.k, bank_n * shape.k, shape.rows, bank_n }) |p, len| {
             a.free(p.*);
             p.* = &.{};
             p.* = try a.alloc(f64, len);
@@ -1055,17 +1074,32 @@ const Gemm = struct {
         }
         self.rig.reset();
         const m: c_int = @intCast(shape.rows);
-        const n: c_int = @intCast(shape.n);
+        const n: c_int = @intCast(bank_n);
         const k: c_int = @intCast(shape.k);
         self.args[0] = try self.rig.input(.int8, &.{ m, k }, self.xq);
         self.args[1] = try self.rig.input(.int8, &.{ n, k }, self.wq);
         self.args[2] = try self.rig.input(.float32, &.{m}, self.xs);
         self.args[3] = try self.rig.input(.float32, &.{n}, self.ws);
+        if (self.kind == .expert) {
+            const cap = self.geometry(shape).?.grid[1];
+            const tiles = try a.alloc([4]u32, @intCast(cap));
+            defer a.free(tiles);
+            @memset(tiles, @splat(0));
+            var start: u32 = 0;
+            var used: u32 = 0;
+            while (start < shape.rows) : (used += 1) {
+                const rows: u32 = @intCast(@min(if (start == 0) @as(u32, 31) else 64, shape.rows - start));
+                tiles[used] = .{ start, @intFromBool(start != 0), rows, 0 };
+                start += rows;
+            }
+            self.args[4] = try self.rig.inputRaw(.uint32, &.{cap * 4}, std.mem.sliceAsBytes(tiles));
+            self.args[5] = try self.rig.inputRaw(.uint32, &.{1}, std.mem.asBytes(&used));
+        }
         return true;
     }
 
     pub fn run(self: *Gemm) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.launch.inputs.len]);
     }
 
     pub fn count(self: *const Gemm) usize {
@@ -1074,7 +1108,8 @@ const Gemm = struct {
 
     fn acc(self: *const Gemm, m: usize, n: usize) f64 {
         const k = self.shape.k;
-        return host.dot(self.xq[m * k ..][0..k], self.wq[n * k ..][0..k])[0] * self.xs[m] * self.ws[n];
+        const col = if (self.kind == .expert and m >= 31) self.shape.n + n else n;
+        return host.dot(self.xq[m * k ..][0..k], self.wq[col * k ..][0..k])[0] * self.xs[m] * self.ws[col];
     }
 
     pub fn reference(self: *const Gemm, want: []f64, mag: []f64) !void {
@@ -1090,8 +1125,9 @@ const Gemm = struct {
 
     fn wrapper(self: *Gemm) ![]const u8 {
         const act = w8.Act{ .xq = self.args[0], .xs = self.args[2] };
-        const w = w8.Weight{ .wq = self.args[1], .ws = self.args[3], .n = @intCast(self.shape.n), .k = @intCast(self.shape.k) };
-        const y = try w8.gemm(act, &w, self.dt, self.swiglu, self.rig.stream());
+        const w = w8.Weight{ .wq = self.args[1], .ws = self.args[3], .n = @intCast(self.ws.len), .k = @intCast(self.shape.k) };
+        const runs: ?w8.Runs = if (self.kind == .expert) .{ .tiles = self.args[4], .count = self.args[5], .max_tiles = self.geometry(self.shape).?.grid[1], .experts = 2 } else null;
+        const y = if (self.kind == .media) try w8.gemm(act, &w, self.dt, self.swiglu, self.rig.stream()) else try w8.promptGemm(act, &w, self.dt, self.swiglu, self.rig.stream(), runs);
         defer _ = mlx.mlx_array_free(y);
         return self.rig.bytesOf(&.{y});
     }
@@ -1138,6 +1174,9 @@ pub fn register(set: *kc.Set) !void {
     try set.add(Gemm, .init(a, false), gemmSpec("w8a8 gemm bf16 (NAX; BM 128)", false, &.{ .{ .rows = 129, .n = 256, .k = 3072 }, .{ .rows = 300, .n = 320, .k = 512 } }), null);
     try set.add(Gemm, .init(a, false), gemmSpec("w8a8 gemm bf16 (NAX; BM 64 past 8192 rows)", false, &.{.{ .rows = 8200, .n = 128, .k = 256 }}), null);
     try set.add(Gemm, .init(a, true), gemmSpec("w8a8 gemm + swiglu bf16 (NAX; BM 128)", true, &.{ .{ .rows = 129, .n = 256, .k = 3072 }, .{ .rows = 300, .n = 320, .k = 512 } }), null);
+    try set.add(Gemm, .prompt(a, .prompt, false), gemmSpec("w8a8 gemm prompt bf16 (NAX)", false, &.{ .{ .rows = 513, .n = 128, .k = 2048 }, .{ .rows = 2049, .n = 128, .k = 512 } }), null);
+    try set.add(Gemm, .prompt(a, .expert, true), gemmSpec("w8a8 gemm expert SwiGLU bf16 (NAX)", true, &.{.{ .rows = 137, .n = 256, .k = 2048 }}), null);
+    try set.add(Gemm, .prompt(a, .expert, false), gemmSpec("w8a8 gemm expert down bf16 (NAX)", false, &.{.{ .rows = 137, .n = 256, .k = 512 }}), null);
 }
 
 // ── tests ──

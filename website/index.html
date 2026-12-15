@@ -52,7 +52,7 @@
       "KV-cache quantization (4-bit, 8-bit)",
       "Continuous batching",
       "Built-in agent mode with MCP tool calling",
-      "DeepSeek V4 Flash via embedded ds4 engine",
+      "DeepSeek V4 Flash on native MLX",
       "Vision: Gemma 4 SigLIP and Qwen 3.5 / 3.6 image understanding",
       "Local image generation (Krea-2-Turbo and FLUX.2, native MLX)",
       "Generate images inline from the agent chat",
@@ -85,7 +85,7 @@
         "name": "Does mlx-serve replace LM Studio?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "For most use cases, yes. mlx-serve runs the same MLX and GGUF models, exposes an OpenAI-compatible API, and ships a native menu-bar app instead of an Electron one. It goes deeper on the API surface than LM Studio's newer compatibility endpoints — fuller Anthropic Messages and OpenAI Responses coverage, plus a WebSocket transport — and adds things LM Studio doesn't have: MCP tool calling, agent mode with 10 built-in tools, KV-cache quantization, continuous batching, and the antirez/ds4 engine for DeepSeek V4 Flash."
+          "text": "For most use cases, yes. mlx-serve runs the same MLX and GGUF models, exposes an OpenAI-compatible API, and ships a native menu-bar app instead of an Electron one. It goes deeper on the API surface than LM Studio's newer compatibility endpoints — fuller Anthropic Messages and OpenAI Responses coverage, plus a WebSocket transport — and adds things LM Studio doesn't have: MCP tool calling, agent mode with 10 built-in tools, KV-cache quantization, and continuous batching."
         }
       },
       {
@@ -101,7 +101,7 @@
         "name": "Can I run GGUF models on Mac without Python?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "Yes. mlx-serve embeds llama.cpp's inference library (libllama) inside the same signed, notarized binary. Point --model at any .gguf file and the server auto-detects the format and routes to the right engine — no pip, no venv, no llama-server to install separately. DeepSeek V4 Flash GGUFs go through the dedicated antirez/ds4 engine instead, also embedded."
+          "text": "Yes. mlx-serve embeds llama.cpp's inference library (libllama) inside the same signed, notarized binary. Point --model at any .gguf file and the server auto-detects the format and routes to the right engine — no pip, no venv, no llama-server to install separately."
         }
       },
       {
@@ -125,7 +125,7 @@
         "name": "Can mlx-serve run DeepSeek V4 Flash locally on a Mac?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "Yes, on 96 GB+ Apple Silicon Macs. Open the MLX-Serve Model Browser, pick DeepSeek-V4-Flash, hit Download — the server routes the GGUF through the embedded antirez/ds4 engine with native Metal kernels, byte-validated against the reference forward. Agent mode and MCP tools work on DSV4 too."
+          "text": "Yes, on 96 GB+ Apple Silicon Macs. Open the MLX-Serve Model Browser, pick DeepSeek-V4-Flash, hit Download — it runs on mlx-serve's own MLX engine: 284B with 13B active, 1M context. Agent mode and MCP tools work on DSV4 too."
         }
       },
       {
@@ -1723,10 +1723,10 @@
           <h2>Run <span class="grad">DeepSeek&nbsp;V4&nbsp;Flash</span> locally on your Mac</h2>
           <p>The 284-billion-parameter flagship — running on your own machine, no cloud, no API key. If you have a 96&nbsp;GB+ Apple Silicon Mac, it's one click away in the Model Browser.</p>
           <ul class="deepseek-bullets">
-            <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span>Built on Salvatore Sanfilippo's <a href="https://github.com/antirez/ds4" target="_blank" rel="noopener"><b>antirez/ds4</b></a> engine — native Metal kernels, byte-validated against the reference forward.</span></li>
+            <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span>Runs on mlx-serve's <b>own MLX engine</b> — 284B with 13B active, 1M context, with the checkpoint's DSpark draft stages.</span></li>
             <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span><b>One-click download</b>, served from the same model picker as everything else.</span></li>
             <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span><b>Agent mode and MCP tool calling</b> work on DSV4 too — the full toolset is inlined into the prompt.</span></li>
-            <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span>A <b>single self-contained binary</b> — kernel sources are embedded and staged at first launch.</span></li>
+            <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span>A <b>single self-contained binary</b> — no Python, no separate engine to install.</span></li>
           </ul>
           <a href="https://github.com/ddalcu/mlx-serve/releases/latest/download/MLX-Serve.dmg" class="deepseek-cta">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -2211,7 +2211,7 @@
       </details>
       <details class="faq-item">
         <summary>Does mlx-serve replace LM Studio?</summary>
-        <p>For most use cases, yes. mlx-serve runs the same MLX and GGUF models, exposes an OpenAI-compatible API on the same kind of port, and ships a native menu-bar app instead of an Electron one. It goes deeper on the API surface than LM Studio's newer compatibility endpoints — fuller <b>Anthropic Messages</b> and <b>OpenAI Responses</b> coverage, plus a WebSocket transport — and adds things LM Studio doesn't have: <b>MCP tool calling</b>, agent mode with 10 built-in tools, KV-cache quantization, continuous batching, and the <a href="https://github.com/antirez/ds4" target="_blank" rel="noopener">antirez/ds4</a> engine for DeepSeek V4 Flash.</p>
+        <p>For most use cases, yes. mlx-serve runs the same MLX and GGUF models, exposes an OpenAI-compatible API on the same kind of port, and ships a native menu-bar app instead of an Electron one. It goes deeper on the API surface than LM Studio's newer compatibility endpoints — fuller <b>Anthropic Messages</b> and <b>OpenAI Responses</b> coverage, plus a WebSocket transport — and adds things LM Studio doesn't have: <b>MCP tool calling</b>, agent mode with 10 built-in tools, KV-cache quantization, and continuous batching.</p>
       </details>
       <details class="faq-item">
         <summary>Does mlx-serve replace Ollama on Mac?</summary>
@@ -2219,7 +2219,7 @@
       </details>
       <details class="faq-item">
         <summary>Can I run GGUF models on Mac without Python?</summary>
-        <p>Yes. mlx-serve embeds llama.cpp's inference library (<code>libllama</code>) inside the same signed, notarized binary. Point <code>--model</code> at any <code>.gguf</code> file and the server auto-detects the format and routes to the right engine — no <code>pip</code>, no venv, no <code>llama-server</code> to install separately. DeepSeek V4 Flash GGUFs go through the dedicated antirez/ds4 engine instead, also embedded.</p>
+        <p>Yes. mlx-serve embeds llama.cpp's inference library (<code>libllama</code>) inside the same signed, notarized binary. Point <code>--model</code> at any <code>.gguf</code> file and the server auto-detects the format and routes to the right engine — no <code>pip</code>, no venv, no <code>llama-server</code> to install separately.</p>
       </details>
       <details class="faq-item">
         <summary>Does mlx-serve work with Claude Code?</summary>
@@ -2231,7 +2231,7 @@
       </details>
       <details class="faq-item">
         <summary>Can mlx-serve run DeepSeek V4 Flash locally?</summary>
-        <p>Yes, on 96 GB+ Apple Silicon Macs. Open the MLX-Serve Model Browser, pick DeepSeek-V4-Flash, hit Download — the server routes the GGUF through the embedded ds4 engine (native Metal kernels, byte-validated against the reference forward). Agent mode and MCP tools work on DSV4 too.</p>
+        <p>Yes, on 96 GB+ Apple Silicon Macs. Open the MLX-Serve Model Browser, pick DeepSeek-V4-Flash, hit Download — it runs on mlx-serve's own MLX engine: 284B with 13B active, 1M context. Agent mode and MCP tools work on DSV4 too.</p>
       </details>
       <details class="faq-item">
         <summary>What models are supported?</summary>

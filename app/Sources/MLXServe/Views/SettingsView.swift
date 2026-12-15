@@ -2634,7 +2634,7 @@ private struct PerformanceSectionContent: View {
                 isDirty: dirty.dirty(\.maxConcurrent)
             ) {
                 VStack(alignment: .trailing, spacing: 4) {
-                    Stepper(value: opts.maxConcurrent, in: 1...8) {
+                    Stepper(value: opts.maxConcurrent, in: ServerOptions.concurrentRequestRange) {
                         Text("\(appState.serverOptions.maxConcurrent)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -2822,7 +2822,7 @@ private struct MemorySectionContent: View {
                     explainer: m.explainer + capNote,
                     isDirty: dirty.dirty(\.prefixCacheEntries)
                 ) {
-                    Stepper(value: opts.prefixCacheEntries, in: 1...16) {
+                    Stepper(value: opts.prefixCacheEntries, in: ServerOptions.prefixEntryRange) {
                         Text("\(appState.serverOptions.prefixCacheEntries)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -2839,17 +2839,20 @@ private struct MemorySectionContent: View {
                         .frame(width: 110)
                 }
             }
-            if let m = meta["pleGpuHostRead"] {
+            if let m = meta["pleGather"] {
                 SettingsRow(
                     title: m.title,
                     explainer: m.explainer,
-                    isDirty: dirty.dirty(\.pleGpuHostRead),
+                    isDirty: dirty.dirty(\.pleGather),
                     cost: m.cost,
-                    costActive: !appState.serverOptions.pleGpuHostRead
+                    costActive: appState.serverOptions.pleGather == .gpu
                 ) {
-                    Toggle("", isOn: opts.pleGpuHostRead)
-                        .labelsHidden()
-                        .toggleStyle(.switch).font(.app(.body))
+                    Picker(m.title, selection: opts.pleGather) {
+                        Text("Auto").tag(PleGather.auto)
+                        Text(verbatim: "GPU").tag(PleGather.gpu)
+                        Text("Host").tag(PleGather.host)
+                    }
+                    .labelsHidden().pickerStyle(.segmented).font(.app(.body))
                 }
             }
         }
@@ -2858,7 +2861,7 @@ private struct MemorySectionContent: View {
 
 // MARK: - Common-engine performance section
 
-/// Knobs that apply to every backend (MLX / llama.cpp / ds4). Today this
+/// Knobs that apply to every backend (MLX / llama.cpp). Today this
 /// is just the chat-template tokenize cache — the warm-path tokenize
 /// stripper that brought a 1813-token Gemma 4 repeat from 240 ms to
 /// 0.002 ms. Reorg-friendly: anything we add later that crosses engines
@@ -3043,15 +3046,6 @@ private struct EnginesSectionContent: View {
                 }
             }
         }
-        EngineGroup(name: "ds4", blurb: "Serves DeepSeek-V4-Flash GGUF files.", boxed: grouped) {
-            if let m = meta["ssdStreaming"] {
-                SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.ssdStreaming)) {
-                    Toggle("", isOn: opts.ssdStreaming)
-                        .labelsHidden()
-                        .toggleStyle(.switch).font(.app(.body))
-                }
-            }
-        }
     }
 }
 
@@ -3097,6 +3091,7 @@ private struct InterfaceSectionContent: View {
     @AppStorage(InterfacePrefKey.compactMode) private var compactMode = false
     @AppStorage(InterfacePrefKey.terminalTheme) private var terminalThemeId = TerminalTheme.defaultId
     @AppStorage(InterfacePrefKey.terminalBackground) private var terminalBackgroundHex = ""
+    @AppStorage(InterfacePrefKey.terminalClipboard) private var terminalClipboard = false
     @AppStorage(InterfacePrefKey.audioPlayerStyle) private var audioPlayerStyle = AudioPlayerStyle.defaultStyle
 
     var body: some View {
@@ -3187,6 +3182,12 @@ private struct InterfaceSectionContent: View {
                         .controlSize(.small)
                 }
             }
+        }
+        SettingsRow(title: "Terminal Clipboard",
+                    explainer: "Let programs in a terminal set your clipboard (OSC 52, e.g. a yank over ssh). Off keeps anything printed in a pane — a sandbox guest's output included — from replacing it.") {
+            Toggle("", isOn: $terminalClipboard)
+                .labelsHidden()
+                .toggleStyle(.switch).font(.app(.body))
         }
         SettingsRow(title: "Quick Launcher Shortcut",
                     explainer: "The key combo that opens the Quick Launcher from any app.") {
@@ -3925,6 +3926,20 @@ private struct UpdatesSectionContent: View {
             Toggle("", isOn: Binding(
                 get: { updates.autoCheckEnabled },
                 set: { updates.autoCheckEnabled = $0 }))
+                .toggleStyle(.switch)
+                .labelsHidden().font(.app(.body))
+        }
+
+        SettingsRow(
+            title: "Include pre-releases",
+            explainer: "Also offer test builds published before a release. They get new models first and can have bugs."
+        ) {
+            Toggle("", isOn: Binding(
+                get: { updates.includePrereleases },
+                set: {
+                    updates.includePrereleases = $0
+                    if updates.autoCheckEnabled { Task { await updates.check() } }
+                }))
                 .toggleStyle(.switch)
                 .labelsHidden().font(.app(.body))
         }

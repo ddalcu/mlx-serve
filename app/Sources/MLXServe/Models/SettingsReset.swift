@@ -94,7 +94,7 @@ enum SettingsReset {
                 f("hotPrefixCacheEnabled") { $0.hotPrefixCacheEnabled = $1.hotPrefixCacheEnabled },
                 f("prefixCacheEntries") { $0.prefixCacheEntries = $1.prefixCacheEntries },
                 f("prefixCacheMem") { $0.prefixCacheMem = $1.prefixCacheMem },
-                f("pleGpuHostRead") { $0.pleGpuHostRead = $1.pleGpuHostRead },
+                f("pleGather") { $0.pleGather = $1.pleGather },
             ]
 
         // One section, so one reset: the universal knob and the MLX-only ones.
@@ -125,7 +125,6 @@ enum SettingsReset {
                 f("llamaCacheEntries") { $0.llamaCacheEntries = $1.llamaCacheEntries },
                 f("llamaMtpDrafts") { $0.llamaMtpDrafts = $1.llamaMtpDrafts },
                 f("llamaUbatch") { $0.llamaUbatch = $1.llamaUbatch },
-                f("ssdStreaming") { $0.ssdStreaming = $1.ssdStreaming },
             ]
 
         case .requestDefaults:

@@ -2,7 +2,7 @@ import XCTest
 @testable import MLXCore
 
 /// The terminal theme catalogue + how a session's colors are decided. Pure —
-/// SwiftTerm only ever sees the resolved 16 + 2 colors.
+/// The terminal view only ever sees the resolved 16 + 2 colors.
 final class TerminalThemeTests: XCTestCase {
 
     func testEveryThemeIsAComplete16ColorPaletteWithAUniqueId() {

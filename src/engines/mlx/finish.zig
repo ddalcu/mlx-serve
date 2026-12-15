@@ -186,6 +186,10 @@ fn recordSlotFinish(metrics: ?*metrics_mod.Metrics, inflight: *std.atomic.Value(
 }
 
 pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
+    finishSlotWithCommit(sch, slot, reason, true);
+}
+
+pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, commit_cache: bool) void {
     // Emit the `[spec-stats]` summary (no-op for non-speculative slots).
     // The legacy generate() path logs this itself; scheduler-driven slots
     // finalize here instead.
@@ -209,9 +213,9 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
         log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote\n", .{ name, reason });
     }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
-    commitSlotIfApplicable(sch, slot);
+    if (commit_cache) commitSlotIfApplicable(sch, slot);
     releasePluginSlot(slot);
-    publishHotCacheResidency(sch);
+    if (commit_cache) publishHotCacheResidency(sch);
     // Restore by move: a slot that ended without committing still holds its checkout, and
     // the record now describes bytes that die with `slot.cache`. Above every early return.
     if (slot.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(slot), reason);

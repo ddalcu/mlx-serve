@@ -38,7 +38,7 @@ pub fn enginesFor(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mo
         if (mlx_gguf) set.insert(.mlx);
         const file = discovery.resolveGgufFile(io, allocator, path) catch return set;
         defer allocator.free(file);
-        inline for (.{ .ds4, .llama }) |kind| if (served.table(kind)) |tbl| if (accepts(tbl.probe, file)) set.insert(kind);
+        if (served.table(.llama)) |tbl| if (accepts(tbl.probe, file)) set.insert(.llama);
         return set;
     }
     set.insert(.mlx);

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-shot Linux (NVIDIA CUDA) build from a fresh checkout: checks prerequisites,
-# initializes the submodules, stages Zig, MLX + mlx-c, ds4 and llama.cpp, then
+# initializes the submodules, stages Zig, MLX + mlx-c and llama.cpp, then
 # builds zig-out/bin/mlx-serve.
 #
 #   ./scripts/build-linux.sh
@@ -8,7 +8,6 @@
 # CUDA_ARCH  GPU compute capabilities to build for, e.g. "120" or "75;86;120"
 #            (one build for RTX 20-50). Default: the local GPUs' (nvidia-smi).
 # ZIG_CPU    CPU baseline for the zig build, e.g. x86_64_v3 (CI); default native.
-#            ds4 reads NATIVE_CPU_FLAG the same way (default -march=native).
 # ZIG_OPTIMIZE    `zig build -Doptimize=`, default ReleaseFast (CI: Debug on a PR, never for a binary anyone runs).
 # ZIG_BUILD_ARGS  Extra `zig build` arguments, space separated (CI: -Dunits=true -Dunit-groups=4 -Dstrip=true on a PR).
 set -euo pipefail
@@ -57,19 +56,11 @@ mlx_staged() {
     "$(cat lib/mlx/.version 2>/dev/null)" == "mlx=$commit mlxc=$mlxc target=unknown backend=cuda cuda_arch=$CUDA_ARCH inputs=$inputs" ]]
 }
 
-ds4_staged() {
-  local flavor
-  flavor="$(git -C "$ROOT/lib/ds4" rev-parse HEAD) $CUDA_ARCH ${NATIVE_CPU_FLAG:-native} $(sha256sum "$ROOT/scripts/build-ds4-linux.sh" | cut -c1-12)"
-  [[ -f "$ROOT/lib/ds4-linux/libds4.so" && "$(cat "$ROOT/lib/ds4-linux/.flavor" 2>/dev/null)" == "$flavor" ]]
-}
-
 # ── Stage-stamp checks before CUDA/build tool prerequisites ─────────────────
 mlx_warm=false
-ds4_warm=false
 mlx_staged && mlx_warm=true
-ds4_staged && ds4_warm=true
 
-if [[ "$mlx_warm" != true || "$ds4_warm" != true ]]; then
+if [[ "$mlx_warm" != true ]]; then
   need_cmd nvcc "CUDA toolkit 13 (nvcc; Arch: cuda, Ubuntu: cuda-toolkit-13 from NVIDIA's repo)"
 fi
 if [[ "$mlx_warm" != true ]]; then
@@ -77,30 +68,21 @@ if [[ "$mlx_warm" != true ]]; then
   need_file "cuDNN (Arch: cudnn, Ubuntu: cudnn9-cuda-13)" /usr/include/cudnn.h /usr/include/x86_64-linux-gnu/cudnn.h /usr/include/aarch64-linux-gnu/cudnn.h /opt/cuda/include/cudnn.h /usr/local/cuda/include/cudnn.h
   need_file "LAPACKE + OpenBLAS (Arch: lapacke openblas cblas, Ubuntu: liblapacke-dev libopenblas-dev)" /usr/include/lapacke.h /usr/local/include/lapacke.h /usr/include/openblas/lapacke.h
 fi
-if [[ "$ds4_warm" != true ]]; then
-  need_cmd make "make"
-  need_cmd g++  "g++ (GCC)"
-fi
 if ((${#missing[@]})); then
   echo "error: missing build prerequisites:" >&2
   printf '  - %s\n' "${missing[@]}" >&2
   exit 1
 fi
 
-# ── Engines: MLX + mlx-c, ds4, llama.cpp ────────────────────────────────────
+# ── Engines: MLX + mlx-c, llama.cpp ─────────────────────────────────────────
 if [[ "$mlx_warm" != true ]]; then
   MLX_BACKEND=cuda MLX_CUDA_ARCHITECTURES="$CUDA_ARCH" ZIG="$ZIG" bash scripts/build-mlx-linux.sh
 else
   echo "== lib/mlx already staged — nothing to do"
 fi
-if [[ "$ds4_warm" != true ]]; then
-  CUDA_ARCH="$CUDA_ARCH" bash scripts/build-ds4-linux.sh
-else
-  echo "== lib/ds4-linux/libds4.so already staged — nothing to do"
-fi
 bash scripts/fetch-llama.sh
 
 # ── mlx-serve ───────────────────────────────────────────────────────────────
 # shellcheck disable=SC2086
-"$ZIG" build -Doptimize="${ZIG_OPTIMIZE:-ReleaseFast}" --summary all ${ZIG_CPU:+-Dcpu=$ZIG_CPU} -Dds4-commit="$(git -C lib/ds4 rev-parse --short HEAD)" ${ZIG_BUILD_ARGS:-}
+"$ZIG" build -Doptimize="${ZIG_OPTIMIZE:-ReleaseFast}" --summary all ${ZIG_CPU:+-Dcpu=$ZIG_CPU} ${ZIG_BUILD_ARGS:-}
 echo "== built $ROOT/zig-out/bin/mlx-serve"

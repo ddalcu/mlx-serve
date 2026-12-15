@@ -39,10 +39,9 @@ MODELS=(
     "gemma4-31b-4bit|Gemma 4 31B (4-bit)|$HOME/.lmstudio/models/mlx-community/gemma-4-31b-it-4bit|mlx"
     "qwen36-27b-4bit|Qwen 3.6 27B dense (4-bit)|$HOME/.lmstudio/models/mlx-community/Qwen3.6-27B-4bit|mlx"
     "qwen36-35b-moe-ud|Qwen 3.6 35B-A3B MoE UD (4-bit)|$HOME/.lmstudio/models/unsloth/Qwen3.6-35B-A3B-UD-MLX-4bit|mlx"
-    "dsv4-flash-gguf|DeepSeek-V4-Flash (GGUF, ds4)|$HOME/projects/agents/ds4/ds4flash.gguf|gguf"
 )
 
-# Allow SWEEP_MODELS=gemma4-e2b-4bit,dsv4-flash-gguf to override.
+# Allow SWEEP_MODELS=gemma4-e2b-4bit,qwen36-27b-4bit to override.
 if [[ -n "${SWEEP_MODELS:-}" ]]; then
     IFS=',' read -r -a WANTED <<< "$SWEEP_MODELS"
     FILTERED=()

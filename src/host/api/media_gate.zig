@@ -21,7 +21,7 @@ pub const TextGenTarget = struct {
     has_video_engine: bool = false,
     has_mesh_engine: bool = false,
     has_decision_engine: bool = false,
-    /// A text-capable LM is resident (transformer / ds4 / llama engine) —
+    /// A text-capable LM is resident (transformer / llama engine) —
     /// or the entry isn't loaded yet, in which case stubs default to
     /// "assume text until the arch hint or a load says otherwise".
     has_text_lm: bool = true,

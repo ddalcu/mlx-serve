@@ -11,8 +11,7 @@ const RPS = 4;
 
 /// MLX's `qmv_fast` loop (load_vector + qdot) at BITS 4, 6 or 8. A lane
 /// loads VPL inputs a block (16 at 4-bit, else 8), pre-divided so masked
-/// fields need no shift; the 4/6-bit sum adds each run of 4 in bf16 first, as
-/// MLX does on bfloat16_t, the 8-bit one adds each input in float. The tail of
+/// fields need no shift; the input sum uses float for every width. The tail of
 /// a K that is not a multiple of the 32 * VPL block runs one more chunk on the
 /// lanes below (K % block) / VPL. Reads nothing but its own row of x.
 pub const HEADER = kernelSource("kernels/qmm/rowqmv_header.metal");
@@ -22,7 +21,7 @@ pub const HEADER = kernelSource("kernels/qmm/rowqmv_header.metal");
 pub const QMV_SOURCE = kernelSource("kernels/qmm/rowqmv_qmv.metal");
 
 var qmv_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const CfgKey = struct { rows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, relu2: bool };
+const CfgKey = struct { rows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, relu2: bool, narrow: bool };
 var cfg_cache: std.AutoHashMapUnmanaged(CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
 pub fn newKernel(name: [*:0]const u8, inputs: []const [*:0]const u8, outputs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
@@ -41,13 +40,14 @@ fn qmvConfig(key: CfgKey) !mlx.mlx_fast_metal_kernel_config {
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
     const out_shape = [_]c_int{ key.rows, key.n };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 2, .bfloat16));
+    const rps: c_int = if (key.narrow) 1 else RPS;
     const blocks: c_int = if (key.rows <= 8) 2 else 1;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32 * key.rows, @divExact(key.n, RPS), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32 * key.rows, @divExact(key.n, rps), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32 * key.rows, blocks, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "K", key.k));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "N", key.n));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RPS", RPS));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RPS", rps));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(config, "RELU2", key.relu2));
     try cfg_cache.put(std.heap.c_allocator, key, config);
@@ -80,6 +80,16 @@ pub fn qmv(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_ar
 
 /// `qmv` with mlx-lm's relu2 on the bf16 output (`relu2`): bf16(max(bf16(acc), 0)^2).
 pub fn qmvAct(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return launch(x, w, sc, bi, bits, group_size, relu2, false, s);
+}
+
+/// Spread the output over four times as many simdgroups without changing the dot order.
+/// Only whole passes match the stock one-row reduction.
+pub fn solo(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return launch(x, w, sc, bi, bits, group_size, false, true, s);
+}
+
+fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, narrow: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !fits(w, sc, bi, bits, group_size) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const ws = mlx.getShape(w);
     if (ws.len != 2) return null;
@@ -90,6 +100,7 @@ pub fn qmvAct(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx
     var rows: c_int = 1;
     for (xs[0 .. xs.len - 1]) |d| rows *= d;
     if (rows < 1 or rows > MAX_ROWS) return null;
+    if (narrow and (rows != 1 or @rem(k, 512) != 0)) return null;
     const n = ws[0];
 
     if (qmv_kernel == null) qmv_kernel = try newKernel("msv_rowqmv", &.{ "x", "w", "scales", "biases" }, &.{"y"}, QMV_SOURCE);
@@ -98,7 +109,7 @@ pub fn qmvAct(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, qmv_kernel.?, in_vec, try qmvConfig(.{ .rows = rows, .n = n, .k = k, .bits = bits, .gs = group_size, .relu2 = relu2 }), s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, qmv_kernel.?, in_vec, try qmvConfig(.{ .rows = rows, .n = n, .k = k, .bits = bits, .gs = group_size, .relu2 = relu2, .narrow = narrow }), s));
     var y = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
@@ -189,7 +200,7 @@ pub const ROUTER_SOURCE = kernelSource("kernels/qmm/rowqmv_router.metal");
 
 const ROUTER_SG = 8;
 var router_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const RouterKey = struct { rows: c_int, e: c_int, d: c_int };
+const RouterKey = struct { rows: c_int, e: c_int, d: c_int, solo: bool };
 var router_cfgs: std.AutoHashMapUnmanaged(RouterKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
 /// `x [R, D] @ w.T` for a dense bf16 w [E, D] (a router), 1..MAX_ROWS rows,
@@ -200,17 +211,35 @@ pub fn router(x: mlx.mlx_array, w: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_a
     const ws = mlx.getShape(w);
     if (xs.len != 2 or ws.len != 2 or xs[1] != ws[1] or @rem(ws[1], 4 * ROUTER_SG) != 0) return null;
     if (xs[0] < 1 or xs[0] > MAX_ROWS) return null;
-    const key = RouterKey{ .rows = xs[0], .e = ws[0], .d = ws[1] };
+    return try runRouter(x, w, .{ .rows = xs[0], .e = ws[0], .d = ws[1], .solo = false }, s);
+}
+
+pub fn soloRouter(x: mlx.mlx_array, wt: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(wt) != .bfloat16) return null;
+    const xs = mlx.getShape(x);
+    if (!std.mem.eql(c_int, xs, &.{ 1, 1, 2048 }) or !std.mem.eql(c_int, mlx.getShape(wt), &.{ 2048, 256 })) return null;
+    // A contiguous [in, out] weight takes a different MLX reduction.
+    const strides = mlx.arrayStridesIfAvailable(wt) orelse return null;
+    if (strides[0] != 1 or strides[1] != 2048) return null;
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_transpose(&w, wt, s));
+    return try runRouter(x, w, .{ .rows = xs[1], .e = 256, .d = 2048, .solo = true }, s);
+}
+
+fn runRouter(x: mlx.mlx_array, w: mlx.mlx_array, key: RouterKey, s: mlx.mlx_stream) !mlx.mlx_array {
     if (router_kernel == null) router_kernel = try newKernel("msv_rowqmv_router", &.{ "x", "w", "rows" }, &.{"y"}, ROUTER_SOURCE);
     const config = router_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ key.rows, key.e }, 2, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * ROUTER_SG, key.e, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * ROUTER_SG, 1, 1));
+        const sg: c_int = if (key.solo) 1 else ROUTER_SG;
+        const shape: []const c_int = if (key.solo) &.{ 1, key.rows, key.e } else &.{ key.rows, key.e };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, shape.ptr, shape.len, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * sg, key.e, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * sg, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "D", key.d));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E", key.e));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "SG", ROUTER_SG));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "SG", sg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAX_ROWS", MAX_ROWS));
         try router_cfgs.put(std.heap.c_allocator, key, c);
         break :blk c;
@@ -569,6 +598,36 @@ test "rowqmv.experts: rows are width-invariant bit for bit and match the f32 Swi
     }
     try testing.expect(worst < 2e-2);
     }
+}
+
+test "rowqmv: solo dense router matches native gemv and defers wide reductions" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpu = @import("../../../mlx/device.zig").device();
+    if (!gpu.nax or gpu.dies != 2) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x72a7);
+    const rnd = prng.random();
+    const w = try randBf16(testing.allocator, &.{ 256, 2048 }, 0.05, rnd, s);
+    defer _ = mlx.mlx_array_free(w);
+    var wt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wt);
+    try mlx.check(mlx.mlx_transpose(&wt, w, s));
+    try mlx.check(mlx.mlx_array_eval(wt));
+    const contiguous = try randBf16(testing.allocator, &.{ 2048, 256 }, 0.05, rnd, s);
+    defer _ = mlx.mlx_array_free(contiguous);
+    try mlx.check(mlx.mlx_array_eval(contiguous));
+    const x = try randBf16(testing.allocator, &.{ 1, 1, 2048 }, 1.0, rnd, s);
+    defer _ = mlx.mlx_array_free(x);
+    const multi = try randBf16(testing.allocator, &.{ 1, 2, 2048 }, 1.0, rnd, s);
+    defer _ = mlx.mlx_array_free(multi);
+    try testing.expect(try soloRouter(x, contiguous, s) == null);
+    try testing.expect(try soloRouter(multi, wt, s) == null);
+    var native = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(native);
+    try mlx.check(mlx.mlx_matmul(&native, x, wt, s));
+    const got = (try soloRouter(x, wt, s)) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(got);
+    try expectBitEqual(native, got, s);
 }
 
 test "rowqmv.router: rows are width-invariant bit for bit and match f32 truth" {

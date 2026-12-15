@@ -1,8 +1,7 @@
 import Foundation
 
 /// A terminal color scheme: the 16 ANSI slots plus the default text and
-/// ground. SwiftTerm ships none (one dim xterm palette), so these are ours.
-/// Pure — the SwiftTerm mapping lives in `EmbeddedTerminalView`.
+/// ground. Pure — the mapping onto the view lives in `EmbeddedTerminalView`.
 struct TerminalTheme: Identifiable, Equatable {
 
     struct RGB: Equatable {

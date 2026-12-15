@@ -7,13 +7,6 @@ decided: the measured default stays, the losing opt-in was deleted. Engine code 
 (`spec/`, `cache/`, `kv/`, `sampling/`, `generate/`), shared blocks and kernels under `src/sdk/blocks/` and
 `src/kernels/`.
 
-### ds4's disk-only tails are not resident weights
-Qwen's BF16 n-grams and V4.1's encoded Engram rows live outside ds4's weight mapping. Billing the full file can
-refuse a model whose mapped weights and session fit. Deduct their tensor bytes only after the header's encoding,
-types, shapes, offsets, page alignment and file bounds satisfy the pinned native unmapping rules. Carry that
-count through ds4 routes, the load gate and adapter estimates; llama routes retain the full bill.
-Guards: `GGUF accounting` tests in the reader, CPU route, preflight and ds4 adapter.
-
 ## Sampling
 
 ### `top_p: 0` masked every token and sampled uniform garbage
@@ -302,8 +295,11 @@ delta-encoded (the layer computes `1 + w`), and an unfolded head engages at ~0% 
 tests; OptiQ quantizes `embed_tokens` to 8-bit beside a 4-bit trunk and reading it as 4-bit crashed the server. Fix:
 quant params solved per weight from geometry; norms auto-fold when delta-encoded (`mtpNormNeedsRepair` reads the
 negative fraction); embed params resolved per weight; verification always uses the trunk head; a pending history stash
-makes `mc.step` stale (`mtpRoundOff0`). Guard: the detect/fold and optiq tests in `sdk/spec/mtp/mtp.zig`,
-`tests/test_mtp_equivalence.sh`.
+makes `mc.step` stale (`mtpRoundOff0`). A raw-HF head can still slip the whole-head probe: delta gammas are not
+uniformly negative — Qwen3.5-2B's tight norms carry 0-1% negatives under the 5% bar while the wide pre_fc norms run
+~99%, so `mtpNormsAreDeltaEncoded` must probe every norm the head owns, not a subset (a sidecar file's weights map
+has no trunk anchors, so the per-norm repair never sees it either). Guard: the detect/fold and optiq tests in
+`sdk/spec/mtp/mtp.zig`, `tests/test_mtp_equivalence.sh`.
 
 ### MTP auto-depth profiles are full-round tensor fingerprints
 Defect: the Qwen3.8-27B 4-bit pack stayed at auto depth 6 though depth 8 ran 1.21x faster on the G17 NAX lane;
@@ -1523,13 +1519,6 @@ is dropped. Under steady pressure the retry timed out again as often as not, so 
 a time instead of all ~70 GB at once: 0 of 23 of the same reloads timed out, and the eval took 6-24 s where one batch
 took up to 59 s. Guard: `a load the GPU timed out or ran out of memory on fails for that reason, not as a broken pack`;
 live, warm reloads beside a busy 32 GB app after the last model's memory is freed.
-
-### A DeepSeek-V4.1 GGUF with its DSpark file beside it failed to load on ds4
-Defect: ivanfioravanti's DS4 IQ2 pack died at boot on the ds4 engine (`error: LoadFailed`) unless `--no-ds4-mtp`.
-Cause: the adapter hands ds4 any `-DSpark-`/`-MTP-` GGUF in the model's folder, and the pinned ds4 refuses every
-support GGUF (and `--dspark`) for the V4.1 family. Fix: `engine_pick.ds4Spec` says which archs take one; the adapter
-logs and skips the file for the rest (`--mlx-gguf` still drafts with it). Guard: `open: a support GGUF beside the
-model reaches ds4 only for an arch that takes one` + `ds4Spec: DeepSeek-V4.1 takes no support GGUF in ds4`.
 
 ### A DeepSeek-V4.1 pack whose vision tower the build cannot read failed the whole load
 Defect: the EXL3 repack (its tower EXL3 too) died at boot with `EngineFailed` instead of serving text with vision off.

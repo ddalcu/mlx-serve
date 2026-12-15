@@ -242,7 +242,7 @@ pub fn harmonyHeaderHoldsForTools(buf: []const u8) bool {
     // side of the channel marker) to `<|message|>`. No `<|message|>` yet means
     // the header is still growing — hold, the next token may name a tool.
     const msg_rel = std.mem.indexOfPos(u8, buf, chan, HARMONY_MSG_TAG) orelse return true;
-    const seg_start = std.mem.lastIndexOf(u8, buf, HARMONY_START_TAG) orelse 0;
+    const seg_start = std.mem.lastIndexOf(u8, buf[0..msg_rel], HARMONY_START_TAG) orelse 0;
     return std.mem.indexOf(u8, buf[seg_start..msg_rel], "to=functions.") != null;
 }
 
@@ -327,4 +327,11 @@ test "splitHarmonyChannels: declines muse traffic (no <|channel|> marker)" {
     // that keys on it alone — <|channel|> is the discriminator, and harmony
     // must not claim a muse turn (or vice versa).
     try std.testing.expect(splitHarmonyChannels(" to=self<|message|>notes<|eom|>") == null);
+}
+
+test "harmonyHeaderHoldsForTools: a segment opened after the header's message reads that header" {
+    // Bar: the header is the bytes before its own `<|message|>`; a later `<|start|>` is the next segment's.
+    const testing = std.testing;
+    try testing.expect(!harmonyHeaderHoldsForTools("<|channel|>analysis<|message|>a<|end|><|start|>assistant"));
+    try testing.expect(harmonyHeaderHoldsForTools("<|start|>assistant to=functions.f<|channel|>commentary<|message|>{}<|call|><|start|>"));
 }

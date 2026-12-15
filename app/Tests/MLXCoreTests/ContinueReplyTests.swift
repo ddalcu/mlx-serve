@@ -87,34 +87,6 @@ final class ContinueReplyTests: XCTestCase {
         failed.failedRetry = true
         XCTAssertFalse(ContinueReply.isEligible([user(), failed], serverRunning: true, busy: false))
     }
-
-    // MARK: - The engine has to be able to serve one
-
-    func testTheEmbeddedDs4EngineIsNotOfferedAContinuation() {
-        // ds4 renders its chat template INSIDE the engine, so there is nowhere
-        // to append the prefill and the server refuses by name. A live button
-        // over a guaranteed 400 is the dead-control class — the click buys an
-        // error card and nothing else.
-        XCTAssertFalse(ContinueReply.isEligible([user(), reply()], serverRunning: true,
-                                                busy: false, engine: .dsv4))
-    }
-
-    func testEveryOtherEngineRendersThroughOurOwnJinjaAndIsOffered() {
-        // MLX and the generic llama.cpp path both render here, where the
-        // prefill has somewhere to go — `encodeChatViaLlama` takes the flag.
-        for engine in [ServerEngine.mlx, .llama] {
-            XCTAssertTrue(ContinueReply.isEligible([user(), reply()], serverRunning: true,
-                                                   busy: false, engine: engine),
-                          "\(engine) renders through our Jinja and can serve a continuation")
-        }
-    }
-
-    func testAnUnknownEngineIsNotRefused() {
-        // nil is "no model info yet", which the serverRunning gate covers.
-        // Refusing on it would hide the button during every model switch.
-        XCTAssertTrue(ContinueReply.isEligible([user(), reply()], serverRunning: true,
-                                               busy: false, engine: nil))
-    }
 }
 
 /// A continuation streams into a message that already holds a finished

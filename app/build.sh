@@ -68,7 +68,7 @@ fi
 
 cd "$SCRIPT_DIR"
 
-# Preflight: make sure the pinned submodules (lib/ds4, lib/mlx-src, lib/mlxc-src)
+# Preflight: make sure the pinned submodules (lib/mlx-src, lib/mlxc-src)
 # are actually checked out at their pins before anything links against them. A
 # drifted engine submodule otherwise fails the Zig build with a cryptic
 # missing-file error (or compiles against a mismatched struct ABI). --fix snaps
@@ -91,9 +91,8 @@ if [ -z "${DEVELOPER_DIR:-}" ] && ! xcodebuild -version >/dev/null 2>&1; then
     echo "→ Using Xcode at $XCODE_APP (xcode-select points at the Command Line Tools)"
 fi
 
-# Xcode 26+ ships the Metal compiler as a separate component. SwiftTerm's shader
-# needs it before build-mlx.sh's own check runs, and SwiftPM reports only a
-# missing Shaders.dia, so fetch it here like the submodules above.
+# Xcode 26+ ships the Metal compiler as a separate component; MLX's metallib
+# needs it, so fetch it here like the submodules above.
 if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
     echo "→ Metal Toolchain missing — downloading (xcodebuild -downloadComponent MetalToolchain)..."
     xcodebuild -downloadComponent MetalToolchain
@@ -219,15 +218,14 @@ build_engine() {
     bash "$PROJECT_ROOT/scripts/fetch-zig.sh"
     # Engine-version pins surfaced by `mlx-serve --version` (parsed by the app so
     # Settings can show engine versions without booting the server — src/version.zig).
-    # MLX + ggml self-report at runtime; these three have no runtime API:
-    local mlxc_version ds4_commit llama_tag
+    # MLX + ggml self-report at runtime; these two have no runtime API:
+    local mlxc_version llama_tag
     mlxc_version="$(git -C "$PROJECT_ROOT/lib/mlxc-src" describe --tags --always 2>/dev/null)"
-    ds4_commit="$(git -C "$PROJECT_ROOT/lib/ds4" rev-parse --short HEAD 2>/dev/null)"
     llama_tag="$(cat "$PROJECT_ROOT/lib/llama/.version" 2>/dev/null)"
     echo "→ zig build ${ZIG_OPT[*]}..."
     local start=$SECONDS
     DEVELOPER_DIR="$ZIG_DEVELOPER_DIR" "$ZIG" build "${ZIG_OPT[@]}" -Dversion="$MLX_SERVE_VERSION" \
-      -Dmlx-c-version="${mlxc_version:-unknown}" -Dds4-commit="${ds4_commit:-unknown}" -Dllama-tag="${llama_tag:-unknown}" \
+      -Dmlx-c-version="${mlxc_version:-unknown}" -Dllama-tag="${llama_tag:-unknown}" \
       ${ZIG_MODE_FLAGS[@]+"${ZIG_MODE_FLAGS[@]}"} 2>&1 | tail -3
     # The bundled guest agent (static aarch64-linux ELF) rides inside the app.
     DEVELOPER_DIR="$ZIG_DEVELOPER_DIR" "$ZIG" build vz-agent 2>&1 | tail -1
@@ -241,11 +239,6 @@ trap 'kill "$ENGINE_PID" 2>/dev/null || true' ERR
 
 # ── Phase 1: Build Swift app ──
 echo "→ Compiling Swift..."
-# SwiftPM owns each target's language mode. MLXCore's 5.9 manifest keeps the app
-# in Swift 5 mode, while modern dependencies (swift-sdk 0.12.x, SwaTex 0.5.x)
-# compile in the mode their own manifests declare. A global `-swift-version 5`
-# override reaches the whole graph and makes SwaTex's Swift 6.1 source invalid.
-#
 # The configuration is the single biggest lever in this script: `-c release`
 # turns on Whole Module Optimization, so touching one file recompiles the whole
 # module (and SwiftUI's type-checker is what makes that minutes, not seconds —
@@ -258,12 +251,6 @@ else
     SWIFT_CONFIG=release
 fi
 SWIFT_BUILD_FLAGS=(-c "$SWIFT_CONFIG" ${SWIFT_MODE_FLAGS[@]+"${SWIFT_MODE_FLAGS[@]}"})
-# SwaTexRender's generated `Bundle.module` looks for its KaTeX fonts beside the
-# .app, which codesign refuses to seal — so it can never find them in a bundle
-# we assemble by hand and traps on the first equation (issue #233). Patch the
-# lookup before compiling; the script is idempotent and fails loudly.
-swift package resolve
-bash "$PROJECT_ROOT/scripts/patch-swatex-font-lookup.sh" "$SCRIPT_DIR/.build/checkouts/SwaTex"
 # No test step here, and never add one: this script is also the FAST_DEV
 # iteration loop (build, look, adjust — about two seconds when nothing
 # changed), and the Swift suite costs ~30s. Run `bash app/test.sh`
@@ -288,13 +275,8 @@ swift build "${SWIFT_BUILD_FLAGS[@]}" 2>&1 | tee "$SWIFT_LOG" \
 echo "  Swift build done in $((SECONDS - SWIFT_START))s"
 SWIFT_BIN_DIR="$(swift build "${SWIFT_BUILD_FLAGS[@]}" --show-bin-path)"
 SWIFT_BIN="$SWIFT_BIN_DIR/MLXCore"
-SWATEX_RESOURCE_BUNDLE="$SWIFT_BIN_DIR/SwaTex_SwaTexRender.bundle"
 if [ ! -f "$SWIFT_BIN" ]; then
     echo "ERROR: Swift build failed"
-    exit 1
-fi
-if [ ! -d "$SWATEX_RESOURCE_BUNDLE" ]; then
-    echo "ERROR: SwaTex font resource bundle missing"
     exit 1
 fi
 echo "  Swift binary: $(du -h "$SWIFT_BIN" | cut -f1)"
@@ -368,10 +350,6 @@ cp -R "$PROJECT_ROOT/skills/mlx-serve" "$CONTENTS/Resources/agent-skills/"
 # The codex current-contract instructions (AgentConfigs.codexInstructionsText); the CLI embeds the same file.
 mkdir -p "$CONTENTS/Resources/codex"
 cp "$PROJECT_ROOT/src/assets/codex_model_instructions.md" "$CONTENTS/Resources/codex/model-instructions.md"
-
-# SwiftPM does not embed resource bundles when we assemble the .app by hand.
-# SwaTex loads its KaTeX fonts from this bundle at runtime.
-cp -R "$SWATEX_RESOURCE_BUNDLE" "$CONTENTS/Resources/"
 
 # License + third-party attributions. The bundled mlx-serve binary links
 # Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels) whose section 4

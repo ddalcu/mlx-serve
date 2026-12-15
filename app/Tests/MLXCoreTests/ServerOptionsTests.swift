@@ -61,7 +61,6 @@ final class ServerOptionsTests: XCTestCase {
         XCTAssertEqual(d.llamaUbatch, 0)              // scheduler.zig LlamaSettings.ubatch (libllama default)
         XCTAssertEqual(d.prefillChunk, 0)             // main.zig: no --prefill-chunk = machine-sized width
         XCTAssertEqual(d.skipMemPreflight, false)     // scheduler.zig skip_mem_preflight
-        XCTAssertEqual(d.ssdStreaming, false)         // main.zig ds4_ssd_streaming
         // Deliberate divergence from main.zig's metrics_enabled=false: the tray
         // reads /metrics.json for its throughput rows.
         XCTAssertEqual(d.enableMetrics, true)
@@ -75,7 +74,7 @@ final class ServerOptionsTests: XCTestCase {
         for flag in ["--ctx-size", "--timeout", "--no-vision", "--max-concurrent",
                      "--kv-quant", "--prefix-cache-mem", "--tokenize-cache-entries",
                      "--llama-kv-quant", "--llama-cache-entries", "--skip-mem-preflight",
-                     "--ssd-streaming", "--mlx-gguf", "--top-k", "--drafter"] {
+                     "--mlx-gguf", "--top-k", "--drafter"] {
             XCTAssertFalse(args.contains(flag),
                 "\(flag) appeared at default — its Swift default or emit-guard drifted from the server")
         }
@@ -268,14 +267,17 @@ final class ServerOptionsTests: XCTestCase {
                                flag: "--prefix-cache-mem", value: "2GB"))
     }
 
-    /// The n-gram gather is auto by default (the server picks by RAM); the app only emits
-    /// `--no-ple-gpu` when the user forces the disk read, and never emits `--ple-gpu`.
-    func testPleGpuAutoDefaultEmitsNoFlag() {
+    func testPleGpuModes() throws {
         var opts = ServerOptions()
         XCTAssertFalse(opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB).contains("--no-ple-gpu"))
         XCTAssertFalse(opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB).contains("--ple-gpu"))
-        opts.pleGpuHostRead = true
-        XCTAssertTrue(opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB).contains("--no-ple-gpu"))
+        for mode in PleGather.allCases {
+            opts.pleGather = mode
+            let args = opts.toCLIArgs(physicalMemoryBytes: 128 * Self.GiB)
+            XCTAssertEqual(args.contains("--no-ple-gpu"), mode == .host)
+            XCTAssertEqual(args.contains("--ple-gpu"), mode == .gpu)
+            XCTAssertEqual(try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(opts)).pleGather, mode)
+        }
     }
 
     /// Old blobs stored `pleGpu` as an opt-in Bool; both stored values meant "the default", which is now auto.
@@ -283,7 +285,9 @@ final class ServerOptionsTests: XCTestCase {
         for legacy in ["false", "true"] {
             let blob = Data("{\"pleGpu\":\(legacy)}".utf8)
             let opts = try JSONDecoder().decode(ServerOptions.self, from: blob)
-            XCTAssertFalse(opts.pleGpuHostRead)
+            XCTAssertEqual(opts.pleGather, .auto)
+            let previous = Data("{\"pleGpuHostRead\":\(legacy)}".utf8)
+            XCTAssertEqual(try JSONDecoder().decode(ServerOptions.self, from: previous).pleGather, legacy == "true" ? .host : .auto)
         }
     }
 
@@ -298,6 +302,18 @@ final class ServerOptionsTests: XCTestCase {
         opts.migrateLegacyPrefixCacheMem(defaults)
         XCTAssertTrue(contains(opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB),
                                flag: "--prefix-cache-mem", value: "2GB"))
+    }
+
+    func testHighConcurrencySettingsSurviveReloadAndLaunch() throws {
+        var opts = ServerOptions()
+        opts.maxConcurrent = ServerOptions.concurrentRequestRange.upperBound
+        opts.prefixCacheEntries = ServerOptions.prefixEntryRange.upperBound
+        let saved = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(opts))
+        let args = saved.toCLIArgs(physicalMemoryBytes: 256 * Self.GiB)
+        XCTAssertTrue(contains(args, flag: "--max-concurrent", value: "64"))
+        XCTAssertTrue(contains(args, flag: "--prefix-cache-entries", value: "64"))
+        let small = saved.toCLIArgs(physicalMemoryBytes: 32 * Self.GiB)
+        XCTAssertTrue(contains(small, flag: "--prefix-cache-entries", value: "8"))
     }
 
     func testPrefixCacheEntriesAlwaysEmitted() {
@@ -469,11 +485,8 @@ final class ServerOptionsTests: XCTestCase {
                              contextLength: 0, modelMaxTokens: 0,
                              architecture: "gguf")
         XCTAssertEqual(info.engine, .llama)
-        // Legacy fallback: pre-`meta.engine` servers serve deepseek_v4 ONLY
-        // via the embedded ds4 engine (the native arch ships with the same
-        // release that added the field), so the old mapping stays correct.
         info.architecture = "deepseek_v4"
-        XCTAssertEqual(info.engine, .dsv4)
+        XCTAssertEqual(info.engine, .mlx)
         info.architecture = "gemma4"
         XCTAssertEqual(info.engine, .mlx)
         info.architecture = "qwen3_5_moe"
@@ -489,11 +502,7 @@ final class ServerOptionsTests: XCTestCase {
     }
 
     func testEngineFromServerReport() {
-        // `meta.engine` outranks the architecture inference — the case that
-        // forced it: NATIVE deepseek_v4 (safetensors mirror, MLX engine) and
-        // the DeepSeek GGUF (embedded ds4 engine) report the SAME
-        // architecture string, so only the server's own engine field can
-        // label the Settings UI correctly.
+        // `meta.engine` outranks the architecture inference.
         var info = ModelInfo(name: "ddalcu/DeepSeek-V4-Flash-MLX-Serve",
                              quantBits: 4, layers: 43,
                              hiddenSize: 4096, vocabSize: 129280,
@@ -501,8 +510,9 @@ final class ServerOptionsTests: XCTestCase {
                              architecture: "deepseek_v4")
         info.engineName = "mlx"
         XCTAssertEqual(info.engine, .mlx, "native dsv4 must get the MLX Settings profile")
+        // A removed engine (an older LAN peer's ds4) reads as unknown.
         info.engineName = "ds4"
-        XCTAssertEqual(info.engine, .dsv4)
+        XCTAssertEqual(info.engine, .mlx)
         info.engineName = "llama"
         XCTAssertEqual(info.engine, .llama)
         // Unloaded GGUF stub: engine undetermined until load — treat as the
@@ -512,7 +522,8 @@ final class ServerOptionsTests: XCTestCase {
         // Unknown future value: fall back to the architecture inference
         // rather than guessing.
         info.engineName = "quantum"
-        XCTAssertEqual(info.engine, .dsv4)
+        info.architecture = "gguf"
+        XCTAssertEqual(info.engine, .llama)
     }
 
     // MARK: helpers
@@ -575,7 +586,6 @@ extension ServerOptionsTests {
         o.prefixCacheEntries = 3   // off the default (8) so the round-trip moves it
         o.prefixCacheMem = "4GB"
         o.skipMemPreflight = true
-        o.ssdStreaming = true
         o.llamaKvQuant = .q8
         o.llamaCacheEntries = 2   // off the default (4) so the round-trip moves it
         o.llamaMtpDrafts = 4
@@ -698,14 +708,6 @@ extension ServerOptionsTests {
 }
 
 extension ServerOptionsTests {
-    // MARK: - ds4 SSD weight-streaming CLI flag (--ssd-streaming, issue #39)
-    //
-    // DeepSeek-V4-Flash can be larger than RAM; --ssd-streaming makes the
-    // embedded ds4 engine stream expert weights from SSD instead of holding the
-    // full model resident (skips warmup + residency). ds4-only — the MLX and
-    // llama.cpp engines ignore it. Same bare-boolean shape as --skip-mem-preflight,
-    // so it shows in --help, in `ps`, and in the launch-command echo.
-
     func testMlxGgufIsOptIn() {
         // Mirrors main.zig `mlx_gguf_enabled = false`: the experimental engine
         // never claims a GGUF unless the user turned it on.
@@ -716,60 +718,12 @@ extension ServerOptionsTests {
         XCTAssertTrue(opts.toCLIArgs().contains("--mlx-gguf"))
     }
 
-    func testSsdStreamingDefaultsOff() {
-        // Mirrors main.zig `var ds4_ssd_streaming: bool = false` — the Swift
-        // default must equal the server default (see the defaults-mirror gotcha).
-        XCTAssertFalse(ServerOptions().ssdStreaming,
-                       "ds4 SSD streaming must be opt-in")
-    }
-
-    func testSsdStreamingOmittedByDefault() {
-        XCTAssertFalse(ServerOptions().toCLIArgs().contains("--ssd-streaming"),
-                       "default (off) must not emit the flag")
-    }
-
-    func testSsdStreamingEmitsFlagWhenOn() {
-        var opts = ServerOptions()
-        opts.ssdStreaming = true
-        XCTAssertTrue(opts.toCLIArgs().contains("--ssd-streaming"))
-    }
-
-    func testSsdStreamingTakesNoValueArg() {
-        var opts = ServerOptions()
-        opts.ssdStreaming = true
-        let args = opts.toCLIArgs()
-        guard let i = args.firstIndex(of: "--ssd-streaming") else {
-            return XCTFail("flag missing")
-        }
-        // Bare boolean flag — the next token must be another flag (or end),
-        // never a value the server would mis-parse.
-        if i + 1 < args.count {
-            XCTAssertTrue(args[i + 1].hasPrefix("--"),
-                          "boolean flag must not be followed by a value token")
-        }
-    }
-
-    func testSsdStreamingChangeTriggersRestart() {
-        var a = ServerOptions()
-        var b = ServerOptions()
-        b.ssdStreaming = true
-        XCTAssertFalse(a.serverLaunchEquals(b),
-                       "toggling ds4 SSD streaming must require a server restart")
-        a.ssdStreaming = true
-        XCTAssertTrue(a.serverLaunchEquals(b))
-    }
-
-    /// The ds4 Settings section renders via `if let m = serverFlagFields["ssdStreaming"]`
-    /// — a missing key would silently drop the toggle from the UI with no error.
-    /// Pin the metadata's presence + restart flag (the testable slice of the
-    /// otherwise-untestable SwiftUI wiring).
-    func testSsdStreamingHasSettingsMetadata() {
-        guard let field = ServerOptions.serverFlagFields["ssdStreaming"] else {
-            return XCTFail("ssdStreaming metadata missing — the Settings toggle would silently disappear")
-        }
-        XCTAssertFalse(field.title.isEmpty)
-        XCTAssertFalse(field.explainer.isEmpty)
-        XCTAssertTrue(field.needsRestart, "ssd-streaming is a launch flag — must flag a restart")
+    func testAStaleSsdStreamingKeyStillDecodes() throws {
+        // A settings file saved while the ds4 engine shipped carries the key; it must not fail the load.
+        let json = #"{"ssdStreaming": true, "mlxGguf": true}"#.data(using: .utf8)!
+        let o = try JSONDecoder().decode(ServerOptions.self, from: json)
+        XCTAssertTrue(o.mlxGguf)
+        XCTAssertFalse(o.toCLIArgs().contains("--ssd-streaming"))
     }
 
     // ── Tool-call auto-correct (--no-tool-autocorrect) ──

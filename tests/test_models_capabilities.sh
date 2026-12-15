@@ -260,7 +260,7 @@ run_test "modality only on media rows, in the capability vocabulary" \
 ENGINES=$(echo "$RESULT" | python3 -c '
 import sys, json
 r = json.loads(sys.stdin.read())
-known = {"mlx", "ane", "ds4", "llama"}
+known = {"mlx", "ane", "llama"}
 for m in r["data"]:
     if m.get("lan_peer") or m.get("provider"):
         continue

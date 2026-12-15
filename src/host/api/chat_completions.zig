@@ -136,7 +136,7 @@ pub fn handleChatCompletions(
     export_mode: bool,
 ) !void {
     // NOTE: no `lm.transformer.?` here — this handler also serves engine-backed
-    // models (GGUF/llama, ds4) whose `transformer` is null. The only MLX-specific
+    // models (GGUF/llama) whose `transformer` is null. The only MLX-specific
     // gate below reads `config.has_hybrid_layers` (valid for every model incl. the
     // GGUF stub), so the transformer is never needed at this level.
     const tok = lm.tokenizer.?;
@@ -704,16 +704,13 @@ pub fn handleChatCompletions(
     }
     const tools_len = if (tools_json) |tj| tj.len else 0;
 
-    // Format chat template. ds4-backed models render through the engine's
-    // built-in template/tokenizer; the MLX path renders via Jinja and
-    // tokenizes through the loaded BPE tokenizer. Both paths now thread
-    // `tools_json` + `tool_choice_instruction` through — the ds4 helper
-    // synthesizes a system-message fallback when the GGUF chat template
-    // doesn't model `tools` natively (which is the DSV4 case).
+    // Format chat template. An engine that owns its template renders through
+    // it; the MLX path renders via Jinja and tokenizes through the loaded BPE
+    // tokenizer. Both paths thread `tools_json` + `tool_choice_instruction`.
     //
     // Phase 4 instrumentation + Iteration 2 cache: time the render+tokenize
     // step. The cache is engine-agnostic — same hit even when the
-    // underlying call is ds4 / llama / MLX formatChat.
+    // underlying call is an engine or MLX formatChat.
     // Continuation is EXPLICIT on this surface (`continue_final_message`, the
     // spelling vLLM uses). It cannot be implied by a trailing assistant
     // message the way /v1/messages implies it: agent frameworks legitimately

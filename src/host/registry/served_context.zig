@@ -282,12 +282,12 @@ test "decide and confirm: a streamed bank decides at load from its grant; the st
 }
 
 test "confirm: a runtime holding more keeps the record; less moves an auto record and refuses a per-model ctx_size" {
-    const auto = decide(.{ .model_max = 1_048_576, .runtime_limit = 1_048_576, .runtime = .ds4 });
+    const auto = decide(.{ .model_max = 1_048_576, .runtime_limit = 1_048_576, .runtime = .llama });
     try testing.expectEqual(@as(u32, 1_048_576), confirm(auto, 1_048_576, "").tokens);
-    const fell = confirm(auto, 32_768, "ds4: trained session refused");
+    const fell = confirm(auto, 32_768, "llama: trained session refused");
     try testing.expectEqual(@as(u32, 32_768), fell.tokens);
     try testing.expectEqual(@as(u32, 1), fell.epoch);
-    const floor = decide(.{ .model_ctx = 1024, .runtime_limit = 2048, .runtime = .ds4 });
+    const floor = decide(.{ .model_ctx = 1024, .runtime_limit = 2048, .runtime = .llama });
     try testing.expectEqual(@as(u32, 1024), confirm(floor, 2048, "").tokens);
     const exact = decide(.{ .model_max = 1_048_576, .model_ctx = 500_000, .runtime_limit = null, .runtime = .mlx_bank });
     try testing.expectEqual(Ask.exact, askOf(&exact));
@@ -348,6 +348,7 @@ test "keyOf: every launch flag and every per-model setting field moves the key" 
         .mtp_acceptance = .exact,
         .mtp_greedy_tail = true,
         .int8_prefill = true,
+        .qwen4_w8a8 = .experts,
         .lm_head_mxfp8 = true,
         .ane = true,
         .stream_experts = .on,
@@ -355,6 +356,7 @@ test "keyOf: every launch flag and every per-model setting field moves the key" 
         .chat_template_kwargs = "{}",
         .drafter = "off",
         .loopcd = "{}",
+        .glp = "{\"path\":\"/v.gguf\"}",
         .config_overrides = "{}",
     };
     inline for (@typeInfo(Settings).@"struct".field_names) |name| {
