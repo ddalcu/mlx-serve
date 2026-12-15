@@ -187,14 +187,14 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
     defer scan_arena.deinit();
     var owners: ?Owners = indexOwners(io, scan_arena.allocator(), dir);
     var kept_shards: ?std.StringHashMapUnmanaged(void) = null;
-    if (owners) |o| {
+    if (referenced != null) if (owners) |o| {
         var ks: std.StringHashMapUnmanaged(void) = .empty;
         var oit = o.iterator();
         while (oit.next()) |e| {
             if (keepsShardKey(e.key_ptr.*, opts)) try ks.put(scan_arena.allocator(), e.value_ptr.*, {});
         }
         kept_shards = ks;
-    }
+    };
     var carriers: Carriers = .empty;
     var hbuf: []u8 = &.{};
     if (owners) |_| hbuf = scan_arena.allocator().alloc(u8, 1 << 20) catch hbuf;
