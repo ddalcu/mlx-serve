@@ -2,16 +2,20 @@
 //! Reads `[1+m, V]` verify logits + optional `[m, V]` draft logits and returns `[1+m, 2]` u32
 //! (`accept_flag, tok_id`), avoiding `[1+m, V]` softmax/residual materialization.
 const std = @import("std");
-const kernelSource = @import("../../../mlx/kernels.zig").source;
+const kernels = @import("../../../mlx/kernels.zig");
+const kernelSource = kernels.source;
 const mlx = @import("../../../mlx/ffi.zig");
 const SamplingParams = @import("params.zig").SamplingParams;
 
 pub const HEADER = kernelSource("kernels/sampling/gumbel_reject_header.metal");
-pub const SOURCE = kernelSource("kernels/sampling/gumbel_reject.metal");
+/// The 1024-thread kernels (`SOURCE`, `FINAL_SOURCE`) take `HEADER_1024`: M1/M2 would otherwise compile a pipeline
+/// capped below 1024 on register pressure and fail the launch at eval.
+pub const HEADER_1024 = HEADER ++ kernels.tg1024_header;
+pub const SOURCE = kernelSource("kernels/sampling/gumbel_reject.metal") ++ kernels.tg1024_tail;
 pub const MAX_SOURCE = kernelSource("kernels/sampling/gumbel_1row_max.metal");
 pub const HIST_SOURCE = kernelSource("kernels/sampling/gumbel_1row_hist.metal");
 pub const GATHER_SOURCE = kernelSource("kernels/sampling/gumbel_1row_gather.metal");
-pub const FINAL_SOURCE = kernelSource("kernels/sampling/gumbel_1row_final.metal");
+pub const FINAL_SOURCE = kernelSource("kernels/sampling/gumbel_1row_final.metal") ++ kernels.tg1024_tail;
 
 const FAST_NG: c_int = 64;
 const FAST_MIN_V: c_int = 8192;
@@ -82,13 +86,13 @@ const FastKernels = struct {
     final: mlx.mlx_fast_metal_kernel,
 };
 
-fn makeKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
+fn makeKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8, header: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (slot.*) |k| return k;
     const in_n = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(in_n);
     const out_n = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
     defer _ = mlx.mlx_vector_string_free(out_n);
-    const k = mlx.mlx_fast_metal_kernel_new(name, in_n, out_n, src, HEADER, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new(name, in_n, out_n, src, header, true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
     slot.* = k;
     return k;
@@ -96,10 +100,10 @@ fn makeKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []con
 
 fn fastKernels() !FastKernels {
     return .{
-        .max = try makeKernel(&max_kernel, "msv_gumbel_1row_max", &.{"logits"}, &.{"block_max"}, MAX_SOURCE),
-        .hist = try makeKernel(&hist_kernel, "msv_gumbel_1row_hist", &.{ "logits", "block_max", "fparams", "uparams", "keys" }, &.{ "row_m", "tg_hist", "tg_best_v", "tg_best_i" }, HIST_SOURCE),
-        .gather = try makeKernel(&gather_kernel, "msv_gumbel_1row_gather", &.{ "logits", "row_m", "tg_hist", "fparams", "uparams" }, &.{ "meta", "cand_k", "cand_e", "cand_i", "tg_rest" }, GATHER_SOURCE),
-        .final = try makeKernel(&final_kernel, "msv_gumbel_1row_final", &.{ "logits", "row_m", "meta", "cand_k", "cand_e", "cand_i", "tg_rest", "tg_best_v", "tg_best_i", "fparams", "uparams", "keys" }, &.{"tok"}, FINAL_SOURCE),
+        .max = try makeKernel(&max_kernel, "msv_gumbel_1row_max", &.{"logits"}, &.{"block_max"}, MAX_SOURCE, HEADER),
+        .hist = try makeKernel(&hist_kernel, "msv_gumbel_1row_hist", &.{ "logits", "block_max", "fparams", "uparams", "keys" }, &.{ "row_m", "tg_hist", "tg_best_v", "tg_best_i" }, HIST_SOURCE, HEADER),
+        .gather = try makeKernel(&gather_kernel, "msv_gumbel_1row_gather", &.{ "logits", "row_m", "tg_hist", "fparams", "uparams" }, &.{ "meta", "cand_k", "cand_e", "cand_i", "tg_rest" }, GATHER_SOURCE, HEADER),
+        .final = try makeKernel(&final_kernel, "msv_gumbel_1row_final", &.{ "logits", "row_m", "meta", "cand_k", "cand_e", "cand_i", "tg_rest", "tg_best_v", "tg_best_i", "fparams", "uparams", "keys" }, &.{"tok"}, FINAL_SOURCE, HEADER_1024),
     };
 }
 
@@ -177,7 +181,7 @@ pub fn reject(
         defer _ = mlx.mlx_vector_string_free(in_n);
         const out_n = mlx.mlx_vector_string_new_data(&names_out, names_out.len);
         defer _ = mlx.mlx_vector_string_free(out_n);
-        const k = mlx.mlx_fast_metal_kernel_new("msv_gumbel_reject", in_n, out_n, SOURCE, HEADER, true, false);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_gumbel_reject", in_n, out_n, SOURCE, HEADER_1024, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         kernel = k;
     }
