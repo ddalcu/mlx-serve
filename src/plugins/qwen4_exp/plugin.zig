@@ -3,6 +3,7 @@
 //! head) runs `forwardQwen4With` and the batched GDN tick on each slot's caches.
 
 const std = @import("std");
+const KVQuantConfig = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
 const abi = @import("../../abi/plugin.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const sdk = @import("../../sdk/root.zig");
@@ -224,6 +225,15 @@ fn headMxfp8Setting(settings_json: []const u8) ?bool {
     return parsed.value.lm_head_mxfp8;
 }
 
+fn kvBitsSetting(settings_json: []const u8) u64 {
+    if (settings_json.len == 0) return 16;
+    const S = struct { kv_quant: ?std.json.Value = null };
+    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return 16;
+    defer parsed.deinit();
+    const kv = KVQuantConfig.fromJsonValue(parsed.value.kv_quant orelse return 16) orelse return 16;
+    return if (kv.isQuant()) kv.bits else 16;
+}
+
 /// The trunk module keeps the loader's whole map (folds and n-gram shards included): the engine's own when the
 /// driver loaded it with this config (`Resident.take`), else read here. The vision tower stays the engine's.
 fn loadModel(ctx: *const abi.LoadCtx) !*Model {
@@ -259,6 +269,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .ctx = ctx,
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
         .expert_quant = config.of(ctx.parsed).expert_quant,
+        .kv_bits = kvBitsSetting(ctx.settings_json.slice()),
     });
     errdefer m.trunk.deinit();
     const requested = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
@@ -858,4 +869,15 @@ test "qwen4 W8A8 retains packed weights and honors accelerator refusal in the re
     c.hidden_size = 2560;
     try t.expect(residentBytes(&p, .{}, .{}, 137, &bytes).isOk());
     try t.expectEqual(137, bytes);
+}
+
+test "qwen4 kvBitsSetting: parses active kv_quant wire names" {
+    // Bar: wire names "4" and "8" select quantized bit widths; "off", absent, or invalid fall back to 16.
+    const t = std.testing;
+    try t.expectEqual(@as(u64, 16), kvBitsSetting(""));
+    try t.expectEqual(@as(u64, 16), kvBitsSetting("{}"));
+    try t.expectEqual(@as(u64, 16), kvBitsSetting("{\"kv_quant\":\"off\"}"));
+    try t.expectEqual(@as(u64, 8), kvBitsSetting("{\"kv_quant\":\"8\"}"));
+    try t.expectEqual(@as(u64, 4), kvBitsSetting("{\"kv_quant\":\"4\"}"));
+    try t.expectEqual(@as(u64, 16), kvBitsSetting("{\"kv_quant\":\"bogus\"}"));
 }
