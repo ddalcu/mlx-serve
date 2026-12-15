@@ -6,10 +6,8 @@ weight tensors sit in the 2..16 MiB band this leaves serial.
 
 Lower batch_size_ to 2 MiB: those reads now batch across the existing pool
 (n_cores/2 pread workers, unchanged behavior for reads under 2 MiB). The
-same constant at 2 MiB measured ~4.3-4.6x on mid-size safetensors reads on
-Apple silicon for the same reader code (joshuaswarren/omarchy-mlx#1832);
-the omarchy backend tree carries it merged already, so this patch applies
-only to the pinned upstream source the cuda and cpu Linux builds stage.
+omarchy backend tree carries it merged already, so this patch applies only
+to the pinned upstream source the cuda and cpu Linux builds stage.
 
 Retires when the pinned MLX lowers or parameterizes batch_size_.
 diff --git a/mlx/io/load.h b/mlx/io/load.h
