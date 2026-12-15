@@ -896,7 +896,7 @@ test "qwen4_exp outside trunk: a whole prompt's axis positions match the engine'
         [_]i32{ 0, 1, 2, 3, 2, 3, 4, 5, 6, 7, 8, 9 };
     const pos = mlx.mlx_array_new_data(&axes, &.{ 3, ids.len }, 2, .int32);
     defer _ = mlx.mlx_array_free(pos);
-    var f: abi.Forward = .{ .mode = .prefill, .rows = ids.len, .logits = .none, .want_hidden = true, .mrope = .{ .ctx = pos.ctx } };
+    var f: abi.Forward = .{ .mode = .prefill, .rows = ids.len, .tokens = .{}, .logits = .none, .want_hidden = true, .mrope = .{ .ctx = pos.ctx } };
     var out: abi.ForwardOut = .{};
     defer q4.table.release_slot.?(t.m, 0);
     const device_ids = mlx.mlx_array_new_data(&ids, &.{ 1, ids.len }, 2, .uint32);
