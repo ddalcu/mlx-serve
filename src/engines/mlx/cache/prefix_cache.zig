@@ -813,6 +813,11 @@ pub const HotPrefixCache = struct {
     entries: std.ArrayList(Entry),
     arc_ghosts: std.ArrayList(ArcGhost) = .empty,
     arc_recent_target: u64 = 0,
+    /// Until the first ghost returns after a reset (null from then on): the largest frequent list seen at a capacity
+    /// eviction. The recent list keeps its entries while it holds less, so a round of new prefixes takes the room an
+    /// idle reused round holds instead of evicting its own members, while a scan against a small reused set still
+    /// evicts itself.
+    arc_cold_floor: ?u64 = 0,
     max_entries: u32,
     /// An entry untouched this long is evicted before the workload-fair rule applies.
     stale_after_ms: i64 = 30 * 60 * 1000,
@@ -4712,6 +4717,7 @@ pub const HotPrefixCache = struct {
         const unit_changed = (self.max_kv_bytes == 0) != (max_kv_bytes == 0);
         self.max_kv_bytes = max_kv_bytes;
         self.arc_recent_target = if (unit_changed) self.arcStartTarget() else @min(self.arc_recent_target, self.arcCapacity());
+        if (unit_changed) self.arc_cold_floor = 0;
         if (!shrank) return;
         _ = self.evictModuleBytesToFit(max_kv_bytes, "budget revised", null, null);
         self.shedCheckpointsToFit();
@@ -4832,12 +4838,24 @@ pub const HotPrefixCache = struct {
             .recent => @min(self.arcCapacity(), self.arc_recent_target +| step),
             .frequent => self.arc_recent_target -| step,
         };
+        self.arc_cold_floor = null;
         return ghost.list;
     }
 
     fn evictCapacityAt(self: *HotPrefixCache, idx: usize, reason: []const u8, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
-        if (!self.ssd_first and self.max_entries > 0 and arcEnabled()) self.recordArcGhost(&self.entries.items[idx]);
+        if (!self.ssd_first and self.max_entries > 0 and arcEnabled()) {
+            if (self.arc_cold_floor) |floor| self.arc_cold_floor = @max(floor, self.arcListCost(.frequent));
+            self.recordArcGhost(&self.entries.items[idx]);
+        }
         self.evictAtWithCancellation(idx, reason, cancellation);
+    }
+
+    fn arcListCost(self: *const HotPrefixCache, list: ArcList) u64 {
+        var cost: u64 = 0;
+        for (self.entries.items) |*e| {
+            if (e.arc_list == list) cost +|= self.arcCost(e.kv_bytes);
+        }
+        return cost;
     }
 
     fn recordArcGhost(self: *HotPrefixCache, e: *const Entry) void {
@@ -5187,10 +5205,10 @@ pub const HotPrefixCache = struct {
         }
         if (best != null) return best;
         const use_arc = allow_arc and !self.ssd_first and arcEnabled();
-        var recent: u64 = 0;
+        var listed = [_]u64{ 0, 0 };
         var arc_best = [_]?usize{ null, null };
         for (self.entries.items, 0..) |*e, i| {
-            if (use_arc and e.arc_list == .recent) recent +|= self.arcCost(e.kv_bytes);
+            if (use_arc) listed[@backingInt(e.arc_list)] +|= self.arcCost(e.kv_bytes);
             // Held by a live slot that owns its buffers: evicting it frees nothing.
             if (e.checked_out_by != null) continue;
             if (skip_exporting and self.entryExportOwed(e)) continue;
@@ -5219,8 +5237,13 @@ pub const HotPrefixCache = struct {
         }
         const lru = best orelse return null;
         if (!use_arc or self.evictionOwesDisk(&self.entries.items[lru])) return lru;
-        const prefer_recent = recent > self.arc_recent_target or
-            (recent == self.arc_recent_target and arc_incoming == .frequent);
+        const recent = listed[@backingInt(ArcList.recent)];
+        const cold_floor = if (self.arc_cold_floor) |floor|
+            @min(@max(floor, listed[@backingInt(ArcList.frequent)]), self.arcCapacity())
+        else
+            0;
+        const prefer_recent = recent >= cold_floor and (recent > self.arc_recent_target or
+            (recent == self.arc_recent_target and arc_incoming == .frequent));
         const preferred: ArcList = if (prefer_recent) .recent else .frequent;
         const arc = arc_best[@backingInt(preferred)] orelse return lru;
         if (arc == lru) return lru;
@@ -5263,6 +5286,7 @@ pub const HotPrefixCache = struct {
         self.syncModuleLosses();
         self.disk_dirty = false;
         self.arc_recent_target = self.arcStartTarget();
+        self.arc_cold_floor = 0;
         self.arc_ghosts.clearRetainingCapacity();
         self.dropPendingSnapshots();
         if (self.entries.items.len == 0) return;
@@ -13888,6 +13912,7 @@ test "prefix_cache ARC adapts to recent and frequent entries that return after e
 const ArcColdBurst = struct { new: [4]bool, old: [2]bool };
 
 /// Six slots: four entries reused once, then four new ones; which of the new ones stay findable, and old 0 and 1.
+/// `recent_target`: a target a returned ghost already moved there, so the cold floor no longer applies.
 fn testArcColdBurst(arc: ?bool, recent_target: ?u64) !ArcColdBurst {
     const saved = arc_override;
     arc_override = arc;
@@ -13899,7 +13924,10 @@ fn testArcColdBurst(arc: ?bool, recent_target: ?u64) !ArcColdBurst {
     const dense = kv_quant.KVQuantConfig.dense;
     var cache = HotPrefixCache.init(testing.allocator, 6);
     defer cache.deinit();
-    if (recent_target) |t| cache.arc_recent_target = t;
+    if (recent_target) |t| {
+        cache.arc_recent_target = t;
+        cache.arc_cold_floor = null;
+    }
     var ids: [8][3]u32 = undefined;
     var snaps: [8]ModuleFake.Snap = undefined;
     for (&ids, &snaps, 0..) |*tokens, *snap, i| {
@@ -13936,10 +13964,14 @@ test "prefix_cache ARC starts the recent target at half the capacity, so a burst
     defer count.deinit();
     try testing.expectEqual(@as(u64, 3), count.arc_recent_target);
     count.arc_recent_target = 0;
+    count.arc_cold_floor = null;
     count.invalidateAll("test");
     try testing.expectEqual(@as(u64, 3), count.arc_recent_target);
+    try testing.expectEqual(@as(?u64, 0), count.arc_cold_floor);
+    count.arc_cold_floor = null;
     count.setBudget(1000);
     try testing.expectEqual(@as(u64, 500), count.arc_recent_target);
+    try testing.expectEqual(@as(?u64, 0), count.arc_cold_floor);
     var bytes = HotPrefixCache.initWithMem(testing.allocator, 6, 1000);
     defer bytes.deinit();
     try testing.expectEqual(@as(u64, 500), bytes.arc_recent_target);
@@ -13947,6 +13979,86 @@ test "prefix_cache ARC starts the recent target at half the capacity, so a burst
     const arc = try testArcColdBurst(true, null);
     try testing.expectEqual([4]bool{ true, true, true, true }, arc.new);
     try testing.expectEqual([2]bool{ false, false }, arc.old);
+}
+
+/// A 48 GiB budget in MB: eight ~100k-token entries reused over three turns, then a round of five new ~200k-token
+/// entries, at the sizes a 48 GiB run billed; which of the five stay findable for their next turn.
+fn testArcBurstRound(cold: bool, recent_target: ?u64) ![5]bool {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const dense = kv_quant.KVQuantConfig.dense;
+    var cache = HotPrefixCache.initWithMem(testing.allocator, 32, 49152);
+    defer cache.deinit();
+    if (!cold) cache.arc_cold_floor = null;
+    if (recent_target) |t| cache.arc_recent_target = t;
+    var ids: [13][3]u32 = undefined;
+    var snaps: [13]ModuleFake.Snap = undefined;
+    for (&ids, &snaps, 0..) |*tokens, *snap, i| {
+        const base: u32 = @intCast(10 * i + 1);
+        tokens.* = .{ base, base + 1, 9 };
+        snap.* = ModuleDiskTest.snap(&fake, tokens[0..2]);
+        snap.bytes = if (i < 8) 4715 else 6909;
+    }
+    for (snaps[0..8]) |*snap| _ = try snap.put(&cache, binding, &.{});
+    for (0..3) |_| for (ids[0..8]) |*tokens| {
+        const hit = cache.findModuleMatch(binding, tokens, false, &.{}, null, dense) orelse return error.TestExpectedHit;
+        try testing.expectEqual(@as(usize, 2), cache.restoreModule(binding, hit.entry_id, 0));
+    };
+    for (snaps[8..]) |*snap| {
+        _ = try snap.put(&cache, binding, &.{});
+        try testing.expect(cache.residentBytes() <= 49152);
+    }
+    var found: [5]bool = undefined;
+    for (&found, ids[8..]) |*f, *tokens| f.* = cache.findModuleMatch(binding, tokens, false, &.{}, null, dense) != null;
+    return found;
+}
+
+test "prefix_cache ARC keeps a whole round of new long prefixes over idle reused entries before any ghost returns" {
+    try testing.expectEqual([5]bool{ true, true, true, true, true }, try testArcBurstRound(true, null));
+    // The half-capacity start alone: the round outgrows the target and evicts its oldest member.
+    try testing.expectEqual([5]bool{ false, true, true, true, true }, try testArcBurstRound(false, null));
+    // A target a ghost brought to 0 lets the round evict all but its last member.
+    try testing.expectEqual([5]bool{ false, false, false, false, true }, try testArcBurstRound(false, 0));
+}
+
+/// One conversation and a sweep of twelve one-shot documents through a budget of eight documents; whether the
+/// conversation is still findable after the sweep. `talking`: the conversation takes a turn after every document.
+fn testArcConversationSweep(talking: bool, lru: bool) !bool {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const dense = kv_quant.KVQuantConfig.dense;
+    var cache = HotPrefixCache.initWithMem(testing.allocator, 32, 480);
+    defer cache.deinit();
+    cache.ssd_first = lru;
+    var ids: [13][3]u32 = undefined;
+    var snaps: [13]ModuleFake.Snap = undefined;
+    for (&ids, &snaps, 0..) |*tokens, *snap, i| {
+        const base: u32 = @intCast(10 * i + 1);
+        tokens.* = .{ base, base + 1, 9 };
+        snap.* = ModuleDiskTest.snap(&fake, tokens[0..2]);
+        snap.bytes = if (i == 0) 100 else 60;
+    }
+    _ = try snaps[0].put(&cache, binding, &.{});
+    const first = cache.findModuleMatch(binding, &ids[0], false, &.{}, null, dense) orelse return error.TestExpectedHit;
+    try testing.expectEqual(@as(usize, 2), cache.restoreModule(binding, first.entry_id, 0));
+    for (snaps[1..]) |*snap| {
+        _ = try snap.put(&cache, binding, &.{});
+        try testing.expect(cache.residentBytes() <= 480);
+        if (!talking) continue;
+        const hit = cache.findModuleMatch(binding, &ids[0], false, &.{}, null, dense) orelse return false;
+        try testing.expectEqual(@as(usize, 2), cache.restoreModule(binding, hit.entry_id, 0));
+    }
+    return cache.findModuleMatch(binding, &ids[0], false, &.{}, null, dense) != null;
+}
+
+test "prefix_cache ARC keeps a conversation through a sweep of one-shot documents from a cold start" {
+    try testing.expect(try testArcConversationSweep(true, false));
+    try testing.expect(try testArcConversationSweep(false, false));
+    try testing.expect(!try testArcConversationSweep(false, true));
 }
 
 const ArcBurstTurns = struct { start: u64, target: u64, found: [5]bool };
@@ -13963,7 +14075,7 @@ fn testArcTurnCommit(cache: *HotPrefixCache, s: mlx.mlx_stream, tokens: []const 
 /// the last answer, so its commit leaves the previous turn's entry behind; the budget evicts that one, and the next
 /// turn's prompt meets its ghost while the newer turn is resident. The recent target before the round, and which of
 /// the five stay findable for their next turn.
-fn testArcBurstTurns() !ArcBurstTurns {
+fn testArcBurstTurns(cold_floor: bool) !ArcBurstTurns {
     const s = mlx.gpuStream();
     const a = testing.allocator;
     const per_token = blk: {
@@ -13976,6 +14088,7 @@ fn testArcBurstTurns() !ArcBurstTurns {
     };
     var cache = HotPrefixCache.initWithMem(a, 32, 49152 * per_token);
     defer cache.deinit();
+    if (!cold_floor) cache.arc_cold_floor = null;
     const dense = kv_quant.KVQuantConfig.dense;
 
     for ([_]u32{ 227, 254 }, 0..) |len, k| {
@@ -14029,16 +14142,17 @@ fn testArcBurstTurns() !ArcBurstTurns {
 
 test "prefix_cache ARC: a ghost whose conversation is resident in a newer turn does not move the recent target" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const r = try testArcBurstTurns();
+    const r = try testArcBurstTurns(true);
     try testing.expectEqual(r.start, r.target);
-    // The half-capacity target alone lets the round evict its oldest member.
-    try testing.expectEqual([5]bool{ false, true, true, true, true }, r.found);
+    try testing.expectEqual([5]bool{ true, true, true, true, true }, r.found);
+    // Without the cold floor the half-capacity target alone lets the round evict its oldest member.
+    try testing.expectEqual([5]bool{ false, true, true, true, true }, (try testArcBurstTurns(false)).found);
 }
 
 /// The same burst through module snapshots, in MB: eight conversations whose prompt each turn extends, over four
 /// turns, then a round of five new prompts. The budget evicts a conversation's older rungs, and its next turn meets
 /// their ghosts while its newest rung is resident.
-fn testArcModuleBurstTurns() !ArcBurstTurns {
+fn testArcModuleBurstTurns(cold_floor: bool) !ArcBurstTurns {
     var fake: ModuleFake = .{ .text_key = 7 };
     var bound: plugin_driver.Bound = undefined;
     var xfm: transformer_mod.Transformer = undefined;
@@ -14050,6 +14164,7 @@ fn testArcModuleBurstTurns() !ArcBurstTurns {
     var round_snaps: [5]ModuleFake.Snap = undefined;
     var cache = HotPrefixCache.initWithMem(testing.allocator, 32, 49152);
     defer cache.deinit();
+    if (!cold_floor) cache.arc_cold_floor = null;
     for (&ids, 0..) |*conv, c| {
         for (conv, 0..) |*t, i| t.* = @intCast(1_000_000 * (c + 1) + i);
     }
@@ -14076,9 +14191,10 @@ fn testArcModuleBurstTurns() !ArcBurstTurns {
 }
 
 test "prefix_cache ARC: a module ghost whose conversation is resident in a newer rung does not move the recent target" {
-    const r = try testArcModuleBurstTurns();
+    const r = try testArcModuleBurstTurns(true);
     try testing.expectEqual(r.start, r.target);
-    try testing.expectEqual([5]bool{ false, true, true, true, true }, r.found);
+    try testing.expectEqual([5]bool{ true, true, true, true, true }, r.found);
+    try testing.expectEqual([5]bool{ false, true, true, true, true }, (try testArcModuleBurstTurns(false)).found);
 }
 
 test "prefix_cache ARC protects a growing native prefix from its own capacity eviction" {
