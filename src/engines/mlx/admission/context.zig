@@ -225,7 +225,7 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
 /// The cache reserve the context sizer bills. Gated: the ask-independent constant. Ungated:
 /// the raw `--prefix-cache-mem`. Both load-time wrappers must pass the same value.
 pub fn ctxSizingCacheReserve(config: *const model_mod.ModelConfig) u64 {
-    if (http_server.launch().prefix_cache_capacity == 0) return 0;
+    if (http_server.launch().prefix_cache_capacity == 0 or !http_server.launch().prefix_cache_ram_enabled) return 0;
     return if (config.longCtxGated()) CTX_SIZING_CACHE_RESERVE else legacyPrefixCacheAsk();
 }
 
@@ -522,5 +522,24 @@ test "ctxSizingCacheReserve: the advertised context is unchanged on every other 
     const small = safeContextForBudget(ceiling, active, 2 * GiB +| transient, per_tok, 0);
     const big = safeContextForBudget(ceiling, active, 40 * GiB +| transient, per_tok, 0);
     try t.expect(big < small);
+}
+
+test "ctxSizingCacheReserve: --no-prefix-cache-ram reserves zero bytes even with nonzero capacity" {
+    const t = std.testing;
+    const saved_cap = http_server.launch().prefix_cache_capacity;
+    const saved_ram = http_server.launch().prefix_cache_ram_enabled;
+    defer {
+        http_server.launch().prefix_cache_capacity = saved_cap;
+        http_server.launch().prefix_cache_ram_enabled = saved_ram;
+    }
+    http_server.launch().prefix_cache_capacity = 32;
+    http_server.launch().prefix_cache_ram_enabled = false;
+    var q4 = longCtxTestConfig();
+    var other = longCtxTestConfig();
+    other.model_type = "qwen3_5_moe";
+    other.legacy.caps.long_ctx = false;
+    try t.expectEqual(@as(u64, 0), ctxSizingCacheReserve(&q4));
+    try t.expectEqual(@as(u64, 0), ctxSizingCacheReserve(&other));
+    try t.expectEqual(@as(u64, 0), legacyPrefixCacheAsk());
 }
 

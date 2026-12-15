@@ -10,6 +10,7 @@ const http_server = @import("../../../host/http/server.zig");
 
 const configuredKvQuantFor = @import("../../../host/http/server.zig").configuredKvQuantFor;
 const resolvedPrefixCacheMem = @import("hot_cache_plan.zig").resolvedPrefixCacheMem;
+const launchSsmCheckpointStride = @import("hot_cache_plan.zig").launchSsmCheckpointStride;
 const getEffectiveContextLength = @import("context.zig").getEffectiveContextLength;
 const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
 
@@ -366,23 +367,33 @@ pub fn reservedCacheTokens(seq: u64, max_tokens: u64, chunk: u64, ctx: u64) u64 
     return transformer_mod.KVCache.reservedTokens(seq, max_tokens, chunk, ctx);
 }
 
+/// Actual forward rows remaining to process after a warm restore (floored at 1,
+/// because even a full-prefix match truncates by 1 and re-forwards the last token).
+pub const warmForwardRows = sdk_bill.warmForwardRows;
+
 /// Bytes of SSM checkpoints a prefill is still holding at its last chunk (~1.9 GB on a 36-layer
 /// GDN trunk, billed at zero before #353). Mirrors the prefill loop's stride. `matched` is the
 /// restored prefix: a warm prefill captures only over `seq - matched` (the entry's own
 /// checkpoints are already resident and merged, never re-allocated).
 pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64, matched: u64, chunk: u64) u64 {
     const per_cp = config.ssmCheckpointBytes();
-    if (per_cp == 0 or http_server.launch().ssm_checkpoint_stride == 0) return 0;
+    const launch_stride = launchSsmCheckpointStride();
+    if (per_cp == 0 or launch_stride == 0) return 0;
     const stride: u64 = generate_mod.effectiveSsmCheckpointStride(
-        http_server.launch().ssm_checkpoint_stride,
+        launch_stride,
         @max(@as(usize, @intCast(chunk)), generate_mod.prefillCli().override),
     );
     if (stride == 0) return 0;
-    // Stride-aligned capture positions in `(matched, seq]` plus the always-on end-of-prompt
-    // snapshot, the only capture a warm append shorter than one stride makes.
-    const span: u64 = seq -| @min(matched, seq);
-    var n: u64 = seq / stride -| @min(matched, seq) / stride;
-    if (span > generate_mod.SSM_SNAPSHOT_BACKOFF) n += 1;
+    const clamped_matched: u64 = @min(matched, seq);
+    const span: u64 = seq -| clamped_matched;
+    if (span <= 1) return 0;
+    const prefix_len: u64 = span - 1;
+    const backoff: u64 = generate_mod.ssmSnapshotBackoff(true, @intCast(prefix_len), clamped_matched > 0);
+    const loop_end: u64 = prefix_len -| backoff;
+    if (loop_end == 0) return 0;
+    const end_pos: u64 = clamped_matched + loop_end;
+    var n: u64 = end_pos / stride -| clamped_matched / stride;
+    if (n == 0 or end_pos % stride != 0) n += 1;
     if (http_server.launch().ssm_checkpoint_max > 0) n = @min(n, http_server.launch().ssm_checkpoint_max);
     return n * per_cp;
 }
@@ -427,6 +438,7 @@ pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_t
     // Arch gate for the reservation and state terms (measured on qwen4_exp alone; the
     // reservation's allocator twin is gated too, so an ungated guard billed memory never reserved).
     const dq_min_rows: u64 = transformer_mod.prefillDqGemmMinRows(config.quant_bits);
+    const fwd_rows: u64 = warmForwardRows(seq, warm.matched_tokens);
     // A request's chunk is never longer than its prompt.
     const ring_reach = seq +| @min(max_tokens, transformer_mod.KVCache.RESERVE_GEN_HEADROOM);
     const slot_fixed = slotFixedKvBytesUpTo(config, kv_bits, @min(chunk, seq), ring_reach);
@@ -439,6 +451,7 @@ pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_t
             .grow_coexist_bytes = growCoexistBytes(config, warm, seq, kv_per_tok),
             .slot_fixed_kv_bytes = slot_fixed,
             .dq_min_rows = dq_min_rows,
+            .fwd_rows = fwd_rows,
         };
     }
     // `reservedTokens` returns 0 below its length threshold; floor the reserved length at `seq`.
@@ -462,5 +475,6 @@ pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_t
         .slot_fixed_kv_bytes = slot_fixed +| head_qsa_ring,
         .mtp_head_kv_bytes = reserved *| head_per_tok,
         .dq_min_rows = dq_min_rows,
+        .fwd_rows = fwd_rows,
     };
 }
