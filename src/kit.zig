@@ -193,6 +193,7 @@ pub const blocks = struct {
         pub const prefill_dq_gemm = @import("sdk/blocks/linear/prefill_dq_gemm.zig");
         pub const qmatmul = @import("sdk/blocks/linear/qmatmul.zig");
         pub const qmv_rows = @import("sdk/blocks/linear/qmv_rows.zig");
+        pub const qmv_rows_shared = @import("sdk/blocks/linear/qmv_rows_shared.zig");
         pub const verify_projection = @import("sdk/blocks/linear/verify_projection.zig");
         pub const verify_qmm = @import("sdk/blocks/linear/verify_qmm.zig");
         pub const verify_qmm_nax = @import("sdk/blocks/linear/verify_qmm_nax.zig");
