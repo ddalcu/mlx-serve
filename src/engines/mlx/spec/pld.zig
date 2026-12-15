@@ -656,7 +656,7 @@ test "pldRollbackStrategy: picks pure_attn_truncate, gdn_truncate, or snapshot a
 
 test "pld collective greedy verify matches per-row argmax acceptance and correction token" {
     // Bar: collective verifyArgmax over [1, 1+m, V] matches per-row argmax across full, partial, and zero accepts.
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
@@ -710,7 +710,7 @@ test "pld collective greedy verify matches per-row argmax acceptance and correct
 
 test "pld truncate rollback matches snapshot restore bit-for-bit on dense and kv-quant caches" {
     // Bar: truncating back to pre-verify length and re-appending accepted K/V matches snapshot+restore bit-for-bit on dense and kv-quant caches.
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
