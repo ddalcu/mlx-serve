@@ -13,6 +13,7 @@ const qmm_int8 = @import("../qmm/qmm_int8.zig");
 const log = @import("../../util/log.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
 const mxfp8_qmv = @import("../qmm/mxfp8_qmv.zig");
+const qmv_rows_shared = @import("qmv_rows_shared.zig");
 const lastDim = @import("../../../mlx/array.zig").lastDim;
 const device = @import("../../../mlx/device.zig");
 const deviceGeneration = device.deviceGeneration;
@@ -203,6 +204,13 @@ pub fn qmatmulFor(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx
             return y;
         }
     }
+    // Below stock's non-NAX row cutovers every input row of an affine matmul
+    // re-reads the whole weight (the per-row qmv kernels): the Ultra's
+    // qmv_mma only engages from 4 rows up. The shared kernel folds up to 4
+    // rows into one weight pass, bit-exact per row (2- and 3-row verify
+    // forwards and small decode batches).
+    if (mode == .affine and projection != .solo and projection != .router)
+        if (try qmv_rows_shared.msvQmvShared(s, x, w, sc, bi, bits, group_size)) |y| return y;
     if (mode == .affine) if (try qmv_cuda.qmm(x, w, sc, bi, bits, group_size, s)) |y| return y;
 
     // Prefill-width fast path: M >= 2048 dequantizes + runs the steel bf16
