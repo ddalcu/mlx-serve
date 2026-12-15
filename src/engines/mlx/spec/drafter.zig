@@ -19,6 +19,7 @@ const sampleResidual = @import("../sampling/spec_sampling.zig").sampleResidual;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
 
+
 /// Result of one `nextDrafter` step. Same shape as PLD's result so the
 /// outer wrapper can share token-emit / EOS-check logic.
 pub const DrafterStepResult = struct {
@@ -336,6 +337,7 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
         var k: u32 = 0;
         while (k < m) : (k += 1) {
             const target_p = try probsAtLastPos(per_pos_logits.?[k], self.sampling, s);
+            errdefer _ = mlx.mlx_array_free(target_p);
             const p_draft = try probAt(target_p, drafts[k], s);
             const accept_prob: f32 = @min(1.0, p_draft);
             const u: f32 = self.prng.random().float(f32);
