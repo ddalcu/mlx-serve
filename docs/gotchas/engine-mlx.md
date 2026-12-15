@@ -1832,6 +1832,16 @@ test never returned: the process sat in `Event::wait` at 0% CPU. Cause: the forw
 threadgroups always finish and device writes become visible to spinning reads; Metal guarantees neither. It was also
 flat on the Ultra. Fix: dropped; the two launches stay. Rule in `src/engines/mlx/AGENTS.md`.
 
+### Two `wo_a` dispatches shared one arrival counter and a prompt answered NaN
+Defect: DeepSeek-V4.1 now and then answered a cached-prefix prompt with `<｜begin▁of▁sentence｜>` and null logprobs.
+Cause: the decode `wo_a` kernel reduces across threadgroups (the last of a tile's heads to bump its counter word adds
+the partials) and every dispatch used one counter the model zeroed at load, counting modulo the heads, which holds only
+while dispatches never overlap. A prompt crossing its snapshot runs as a head and a 1-row tail evaluated together; the
+tail's `wo_a` depends on the head's KV write, not on the head's `wo_a`, so MLX ran both at once. Their arrivals
+interleaved: one tile reduced early, another never wrote its output, which kept a recycled buffer's bytes (with MLX's
+buffer cache off it was a zero page, and nothing showed). Fix: each dispatch takes its own zeroed counter. Rule in
+`src/engines/mlx/AGENTS.md`. Guard: `dsv41 dec wo_a: launches in flight together give the answers they give alone`.
+
 ### A CPU f16 addmm read past its output
 Defect: an f16 `addmm` on the CPU stream could fault with SIGBUS when its output ended just before an unreadable page.
 Cause: MLX's CPU `AddMM` fills the output with C and then calls Accelerate's BNNS GEMM with beta=1. With beta=1 and B

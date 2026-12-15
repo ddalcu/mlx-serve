@@ -918,6 +918,13 @@ A logprob that is NaN (a forward that overflowed) or -inf was printed with `{d:.
 has neither, so the client's parser died instead of reading a value. Fix: every logprob float goes through
 `logprobs.jsonLogprob` (NaN `null`, -inf OpenAI's -9999). Guard: `logprobs: a non-finite value is valid JSON ...`.
 
+### `/v1/completions` lost the top alternative when it was half a character
+
+Every token that is part of a multi-byte character (Hindi, Korean, emoji) escaped to U+FFFD, so a `top_logprobs` map
+held several `"\ufffd"` keys and a JSON parser kept the last, smallest one: a token at probability 1 read as -31, and a
+KL scorer saw 30 nats where there were none. Fix: `logprobs.legacyToken` spells such a token `bytes:\xNN...` (OpenAI's
+form) in `tokens` and the map alike. Guard: `formatCompletionsLogprobs: byte fragments of one character ...`.
+
 ### A malformed request loaded the default model to earn its 400
 
 Defect: a client's capability probe (`POST /v1/chat/completions {}`, llmprobe sends four) reloaded a 70 GB default the
