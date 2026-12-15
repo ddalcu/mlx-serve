@@ -112,7 +112,7 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
         if (gumbel_reject.sample1Row(current, sampling, k[0], k[1], s)) |tok| {
             _ = mlx.mlx_array_free(current);
             return tok;
-        } else |_| {}
+        } else |err| log.warn("[sampling] GPU Gumbel-Max draw failed ({s}); this draw takes the multi-op path\n", .{@errorName(err)});
     }
 
     // Scale by 1/temperature
