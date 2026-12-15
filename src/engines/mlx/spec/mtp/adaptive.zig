@@ -304,10 +304,10 @@ pub fn mtpLowAcceptStreak(streak: u32, round_tokens: f32) u32 {
     return if (round_tokens < MTP_PROBE_LOW_TOK) streak +| 1 else 0;
 }
 
-/// The module head's switch was calibrated with an immediate probe; a sidecar head wins
-/// wherever it accepts, so only a run of near-serial rounds buys its probe.
-pub fn mtpSerialProbeEarned(module_head: bool, low_streak: u32) bool {
-    return module_head or low_streak >= MTP_PROBE_LOW_ROUNDS;
+/// Probing serial mid-turn punches a gap in the head's KV history and costs warm
+/// adoption on the next turn, so every head earns its probe only on low acceptance.
+pub fn mtpSerialProbeEarned(low_streak: u32) bool {
+    return low_streak >= MTP_PROBE_LOW_ROUNDS;
 }
 
 pub fn mtpAdaptiveSerialStep(self: *Generator, m_lo: u32, kv_len: u32) bool {
@@ -342,7 +342,7 @@ pub fn mtpAdaptiveSerialStep(self: *Generator, m_lo: u32, kv_len: u32) bool {
         }
         // Nothing to decide with: teach the bucket a serial token, once.
         const idle = self.mtp_serial_left == 0 and self.mtp_serial_exit == .none;
-        const useful = mtpSerialProbeUseful(window_ms_tok) and mtpSerialProbeEarned(if (self.xfm.qwen4Trunk()) |trunk| trunk.qwen4_mtp != null else false, self.mtp_low_accept);
+        const useful = mtpSerialProbeUseful(window_ms_tok) and mtpSerialProbeEarned(self.mtp_low_accept);
         if (mtpSerialProbeArm(t, b, self.spec_cost_solo, idle, self.mtpAdaptiveHeadMayResume(), useful)) |own| {
             self.mtp_serial_left = MTP_ADAPTIVE_PROBE_TOKENS;
             self.mtp_probe = .{ .bucket = own, .n0 = t.serial[own].n };
@@ -721,11 +721,11 @@ test "mtpSerialCaptureReady: the capture step's entry invariant is a RUNTIME che
     try testing.expect(!G.mtpSerialCaptureReady(true, true));
 }
 
-test "mtpSerialProbeEarned: a sidecar head probes only after a run of low-acceptance rounds" {
+test "mtpSerialProbeEarned: every head probes only after a run of low-acceptance rounds" {
     const G = Generator;
-    try testing.expect(G.mtpSerialProbeEarned(true, 0)); // the calibrated module head probes at once
-    try testing.expect(!G.mtpSerialProbeEarned(false, G.MTP_PROBE_LOW_ROUNDS - 1));
-    try testing.expect(G.mtpSerialProbeEarned(false, G.MTP_PROBE_LOW_ROUNDS));
+    try testing.expect(!G.mtpSerialProbeEarned(0));
+    try testing.expect(!G.mtpSerialProbeEarned(G.MTP_PROBE_LOW_ROUNDS - 1));
+    try testing.expect(G.mtpSerialProbeEarned(G.MTP_PROBE_LOW_ROUNDS));
     var streak: u32 = 0;
     for (0..20) |_| streak = G.mtpLowAcceptStreak(streak, 1.0);
     try testing.expectEqual(@as(u32, 20), streak);

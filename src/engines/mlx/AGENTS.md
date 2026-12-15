@@ -218,7 +218,7 @@ Spec decode:
 - **A warm-up request teaches the round-cost table nothing** (`Generator.warm` from `Slot.warm`): its rounds time first-use compiles, and a cold first cell kept a fresh build's Flash Next drafting 2 wide for its first requests.
 - **Width trials** (`mtpWidthTrialTarget`): m_lo then m_lo+1, NEVER m_lo−1; `[spec-stats]` carries `width_trials= table=`.
 - **Auto MTP depth**: below 8192 KV plan tokens from acceptance EMAs + table round TIME in ONE chunk (`MtpDepthPolicy.accept`); past 8k legacy. Rank policies in `src/engines/mlx/spec/mtp_replay_test.zig`, never live tok/s.
-- **The adaptive serial switch serves sidecar heads too** (`mtpSerialProbeEarned`: 16 rounds, EMA < 2.0, floor 32k KV).
+- **The adaptive serial switch probes serial only after a low-acceptance streak** (`mtpSerialProbeEarned`: 16 rounds, EMA < 2.0, floor 32k KV).
 - **Auto-mode MTP output is NOT byte-reproducible**; byte bar = `--mtp-min-depth n --mtp-max-depth n`. Acceptance is a PROMPT-TYPE property — measure per index (`acc_idx=`) before touching round cost.
 - **EV cost tables are refit whenever the verify forward changes** (`MTP_EV_DEFAULT_COSTS`); `MtpCostProfile` comes from the runtime fingerprint, never the sidecar; qwen4 has its own G17 surface. A/B profiles with persistence OFF on both arms.
 - **Drafts shortlist on a coarse lm_head and re-score exactly** (`buildRerankCoarse`/`rerankShortlist`, from the MIXER output). Proposal is per REQUEST (`mtpDraftStepPath`): greedy = argmax, sampled = q over the exact top-32; sampled group rows stay batched (`shortlistProposalRows`).
