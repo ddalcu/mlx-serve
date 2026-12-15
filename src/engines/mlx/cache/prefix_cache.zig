@@ -1075,6 +1075,7 @@ pub const HotPrefixCache = struct {
             .head_aux = loaded.head_aux,
             .head_pos_base = loaded.head_pos_base,
             .head_marks = loaded.head_marks,
+            .tail_hidden = loaded.tail_hidden,
         };
         defer snap.deinit();
         return restoreSpecSnap(&snap, target, matched, s, switch (which) {
@@ -1233,6 +1234,9 @@ pub const HotPrefixCache = struct {
             }
             total += snap.head_marks.bytes();
         }
+        if (snap.tail_hidden) |h| if (h.ctx != null) {
+            total += @as(u64, mlx.mlx_array_size(h)) * @as(u64, mlx.mlx_array_itemsize(h));
+        };
         return total;
     }
 
@@ -3914,6 +3918,7 @@ pub const HotPrefixCache = struct {
                     .head_aux = if (m2.head) |h| transformer_mod.ssmSnapshot(h) else null,
                     .head_pos_base = m2.head_pos_base,
                     .head_marks = transformer_mod.QsaHeadMarkSet.share(m2.head_marks),
+                    .tail_hidden = if (m2.tail_hidden) |h| shareArray(h) else null,
                 };
             } else |_| {}
         }
@@ -3944,6 +3949,7 @@ pub const HotPrefixCache = struct {
                 .head_aux = if (mm.head_aux) |*a| a else null,
                 .head_pos_base = mm.head_pos_base,
                 .head_marks = mm.head_marks.slice(),
+                .tail_hidden = mm.tail_hidden,
             } else null,
         };
     }
@@ -16176,4 +16182,105 @@ test "HotPrefixCache module: claimCovering checks session tip even when older bo
         try testing.expectEqual(@as(?ModuleCommit, null), hc.claimCovering(other_variant, ids[0..512], &.{}, false, dense, 7));
         try testing.expectEqual(tip_before.seq, hc.sessionTip(7).?.seq);
     }
+}
+
+test "HotPrefixCache: diskRestoreSpec adopts decode-end MTP snapshot via persisted tail_hidden" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base_len = try tmp.dir.realPathFile(io, ".", &buf);
+    const base = buf[0..base_len];
+
+    var trunk = try KVCache.init(testing.allocator, 1);
+    defer trunk.deinit();
+    var mtp = try KVCache.init(testing.allocator, 1);
+    defer mtp.deinit();
+    {
+        const sh_trunk = [_]c_int{ 1, 1, 600, 8 };
+        const sh_mtp = [_]c_int{ 1, 1, 99, 8 };
+        const z = mlx.mlx_array_new_float(1.0);
+        defer _ = mlx.mlx_array_free(z);
+        var tk = mlx.mlx_array_new();
+        var tv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tk);
+        defer _ = mlx.mlx_array_free(tv);
+        try mlx.check(mlx.mlx_full(&tk, &sh_trunk, 4, z, .float32, s));
+        try mlx.check(mlx.mlx_full(&tv, &sh_trunk, 4, z, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(tk));
+        try mlx.check(mlx.mlx_array_eval(tv));
+        _ = mlx.mlx_array_free(trunk.entries[0].keys);
+        _ = mlx.mlx_array_free(trunk.entries[0].values);
+        trunk.entries[0].keys = shareArray(tk);
+        trunk.entries[0].values = shareArray(tv);
+        trunk.entries[0].offset = 600;
+        trunk.entries[0].initialized = true;
+        trunk.step = 600;
+
+        var mk = mlx.mlx_array_new();
+        var mv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mk);
+        defer _ = mlx.mlx_array_free(mv);
+        try mlx.check(mlx.mlx_full(&mk, &sh_mtp, 4, z, .float32, s));
+        try mlx.check(mlx.mlx_full(&mv, &sh_mtp, 4, z, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(mk));
+        try mlx.check(mlx.mlx_array_eval(mv));
+        _ = mlx.mlx_array_free(mtp.entries[0].keys);
+        _ = mlx.mlx_array_free(mtp.entries[0].values);
+        mtp.entries[0].keys = shareArray(mk);
+        mtp.entries[0].values = shareArray(mv);
+        mtp.entries[0].offset = 99;
+        mtp.entries[0].initialized = true;
+        mtp.step = 99;
+    }
+
+    const tail_vals = [_]f32{ 0.5, -1.5, 2.25, 3.0, -4.5, 5.75, 6.0, -7.25 };
+    const tail_arr = mlx.mlx_array_new_data(&tail_vals, &[_]c_int{ 1, 1, 8 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(tail_arr);
+
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 50);
+
+    {
+        var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-disk-tail-restore", 0, 128);
+        defer tier.deinit();
+        _ = try tier.appendCommitWithSpec(
+            trunk.entries,
+            trunk.step,
+            trunk.config,
+            &tokens,
+            false,
+            &.{},
+            null,
+            null,
+            .{ .entries = mtp.entries, .step = 99, .config = mtp.config, .base_pos = 0, .tail_hidden = tail_arr },
+            s,
+        );
+    }
+
+    var tier2 = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-disk-tail-restore", 0, 128);
+    defer tier2.deinit();
+    const m = tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, &.{}).?;
+
+    var dst = try KVCache.init(testing.allocator, 1);
+    defer dst.deinit();
+    var dst_base: usize = 999;
+    var restored_tail: mlx.mlx_array = .{ .ctx = null };
+    defer if (restored_tail.ctx != null) {
+        _ = mlx.mlx_array_free(restored_tail);
+    };
+    const adopted = HotPrefixCache.diskRestoreSpec(&tier2, m.idx, .{
+        .cache = &dst,
+        .base_pos = &dst_base,
+        .tail_hidden = &restored_tail,
+    }, 100, s, .mtp);
+    try testing.expectEqual(@as(?usize, 0), adopted);
+    try testing.expectEqual(@as(usize, 0), dst_base);
+    try testing.expectEqual(@as(usize, 99), dst.step);
+    try testing.expect(restored_tail.ctx != null);
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 8 }, mlx.getShape(restored_tail));
+    const got = mlx.mlx_array_data_float32(restored_tail) orelse return error.MlxArrayDataNull;
+    try testing.expectEqualSlices(f32, &tail_vals, got[0..8]);
 }

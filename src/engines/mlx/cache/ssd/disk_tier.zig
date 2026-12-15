@@ -265,6 +265,8 @@ pub const SpecMeta = struct {
     /// v5, qwen4_exp MTP head only: the head's QSA aux half in the same sidecar. Null = a
     /// head-only miss at restore; the trunk entry is unaffected.
     head: ?SpecHeadMeta = null,
+    /// MTP decode-end hidden row (`{prefix}tail`) paired with `step == matched - 1`.
+    has_tail: bool = false,
 };
 
 /// v5 head half of a `SpecMeta`: the scalars the head's position bookkeeping needs.
@@ -292,6 +294,7 @@ pub const SpecCommit = struct {
     head_aux: ?*const transformer_mod.SSMCacheEntrySnapshot = null,
     head_pos_base: c_int = 0,
     head_marks: []const transformer_mod.QsaHeadMark = &.{},
+    tail_hidden: ?mlx.mlx_array = null,
 };
 
 /// What a commit actually achieved on disk. The old bool meant "nothing more to write", and
@@ -2508,6 +2511,9 @@ pub const DiskTier = struct {
             // v5 upgrade: an entry persisted with a KV-only MTP snap gains the head's QSA half.
             (mtp != null and mtp.?.head_aux != null and
                 (e.spec_mtp == null or e.spec_mtp.?.head == null)) or
+            // Decode-end upgrade: an entry persisted without `tail_hidden` gains its carry row.
+            (mtp != null and mtp.?.tail_hidden != null and
+                (e.spec_mtp == null or !e.spec_mtp.?.has_tail)) or
             // A sidecar written under another KV scheme is declined at restore, so it
             // must be rewritten or the entry would draft blind forever.
             (mtp != null and e.spec_mtp != null and !std.meta.eql(e.spec_mtp.?.quant, mtp.?.config));
@@ -2597,12 +2603,18 @@ pub const DiskTier = struct {
                 head = hm;
             }
         }
+        var has_tail = false;
+        if (sc.tail_hidden) |h| if (h.ctx != null) {
+            try self.insertSpecArray(map, prefix, "tail", h);
+            has_tail = true;
+        };
         return .{
             .base = sc.base_pos,
             .step = limit,
             .layers = @intCast(sc.entries.len),
             .quant = sc.config,
             .head = head,
+            .has_tail = has_tail,
         };
     }
 
@@ -2684,6 +2696,8 @@ pub const DiskTier = struct {
         /// v8: the head's checkpoint-position leftovers. Empty on a v5..v7 sidecar, which
         /// clamps as it does today (a mid-block warm clamp declines, head starts blind).
         head_marks: transformer_mod.QsaHeadMarkSet = .{},
+        /// Decode-end carry row (`{prefix}tail`), or null when absent or unreadable.
+        tail_hidden: ?mlx.mlx_array = null,
     } {
         if (idx >= self.entries.items.len or self.entries.items[idx].kind != .kv) return null;
         const e = &self.entries.items[idx];
@@ -2844,7 +2858,20 @@ pub const DiskTier = struct {
                 head_marks.put(pos, arr);
             }
         }
-        return .{ .snap = snap, .base = meta.base, .head_aux = head_aux, .head_pos_base = head_pos_base, .head_marks = head_marks };
+        var tail_hidden: ?mlx.mlx_array = null;
+        if (meta.has_tail) {
+            if (getSpecArray(tensor_map, self.allocator, prefix, "tail")) |arr| {
+                const one = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(one);
+                _ = mlx.mlx_vector_array_append_value(one, arr);
+                if (mlx.check(mlx.mlx_eval(one))) {
+                    tail_hidden = arr;
+                } else |_| {
+                    _ = mlx.mlx_array_free(arr);
+                }
+            }
+        }
+        return .{ .snap = snap, .base = meta.base, .head_aux = head_aux, .head_pos_base = head_pos_base, .head_marks = head_marks, .tail_hidden = tail_hidden };
     }
 
     /// One optional non-layer tensor out of the loaded sidecar map (+1 handle), or null.
@@ -4666,6 +4693,7 @@ fn writeSpecMetaJson(a: std.mem.Allocator, w: *std.ArrayList(u8), name: []const 
         }
         try w.appendSlice(a, "}");
     }
+    if (sm.has_tail) try w.appendSlice(a, ",\"tail\":true");
     try w.appendSlice(a, "}");
 }
 
@@ -4702,7 +4730,8 @@ fn parseSpecMeta(obj: std.json.ObjectMap, key: []const u8) ?SpecMeta {
         }
         head = hm;
     }
-    return .{ .base = base, .step = step, .layers = layers, .quant = quant, .head = head };
+    const has_tail = if (o.get("tail")) |tv| tv == .bool and tv.bool else false;
+    return .{ .base = base, .step = step, .layers = layers, .quant = quant, .head = head, .has_tail = has_tail };
 }
 
 // ── Tests ──
@@ -10571,4 +10600,126 @@ test "DiskTier: two-segment spec snapshots persist and reload across prefix and 
     lb.snap.deinit();
     try testing.expectEqual(try cacheValueAt(&pref, 0, 47, 2, s), try cacheValueAt(&got_b, 0, 47, 2, s));
     try testing.expectEqual(try cacheBufValueAt(&pref, 0, 47, 2, s, true), try cacheBufValueAt(&got_b, 0, 47, 2, s, true));
+}
+
+test "spec meta json and specWorkPending: has_tail round-trips and upgrades tail-less entries" {
+    var w = std.ArrayList(u8).empty;
+    defer w.deinit(testing.allocator);
+    const with_tail: SpecMeta = .{
+        .base = 0,
+        .step = 599,
+        .layers = 1,
+        .quant = kv_quant.KVQuantConfig.dense,
+        .has_tail = true,
+    };
+    try writeSpecMetaJson(testing.allocator, &w, "mtp", with_tail);
+    const rec = try std.fmt.allocPrint(testing.allocator, "{{\"bytes\":1{s}}}", .{w.items});
+    defer testing.allocator.free(rec);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, rec, .{});
+    defer parsed.deinit();
+    const back = parseSpecMeta(parsed.value.object, "mtp") orelse return error.TestUnexpectedResult;
+    try testing.expect(back.has_tail);
+
+    const legacy = "{\"mtp\":{\"base\":0,\"step\":599,\"layers\":1,\"scheme\":\"off\",\"bits\":0,\"group_size\":0}}";
+    var pl = try std.json.parseFromSlice(std.json.Value, testing.allocator, legacy, .{});
+    defer pl.deinit();
+    const old = parseSpecMeta(pl.value.object, "mtp") orelse return error.TestUnexpectedResult;
+    try testing.expect(!old.has_tail);
+
+    var entry: IndexEntry = .{
+        .id = 1,
+        .tokens = &.{},
+        .kv_len = 600,
+        .has_tools = false,
+        .quant = kv_quant.KVQuantConfig.dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+        .spec_mtp = old,
+    };
+    const fake_tail: mlx.mlx_array = .{ .ctx = @ptrFromInt(1) };
+    const no_tail_commit: SpecCommit = .{ .entries = &.{}, .step = 599, .config = kv_quant.KVQuantConfig.dense, .base_pos = 0 };
+    const tail_commit: SpecCommit = .{ .entries = &.{}, .step = 599, .config = kv_quant.KVQuantConfig.dense, .base_pos = 0, .tail_hidden = fake_tail };
+    try testing.expect(!DiskTier.specWorkPending(&entry, null, no_tail_commit));
+    try testing.expect(DiskTier.specWorkPending(&entry, null, tail_commit));
+    entry.spec_mtp = back;
+    try testing.expect(!DiskTier.specWorkPending(&entry, null, tail_commit));
+}
+
+test "DiskTier: MTP tail_hidden persists and reloads across reopen" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-spec-tail", 0, 128);
+    defer tier.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 600, 8, 0.0, .float32);
+
+    var mtp = try KVCache.init(testing.allocator, 1);
+    defer mtp.deinit();
+    try fillCache(&mtp, s, 1, 599, 8, 2.0, .float32);
+
+    const tail_vals = [_]f32{ 1.25, -2.5, 3.75, 4.0, -5.5, 6.25, 7.5, -8.0 };
+    const tail_arr = mlx.mlx_array_new_data(&tail_vals, &[_]c_int{ 1, 1, 8 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(tail_arr);
+
+    var tokens_a: [600]u32 = undefined;
+    for (&tokens_a, 0..) |*t, i| t.* = @intCast(i + 100);
+    _ = try tier.appendCommitWithSpec(
+        cache.entries,
+        cache.step,
+        cache.config,
+        &tokens_a,
+        false,
+        &.{},
+        null,
+        null,
+        .{ .entries = mtp.entries, .step = 599, .config = mtp.config, .base_pos = 0, .tail_hidden = tail_arr },
+        s,
+    );
+    try testing.expect(tier.entries.items[0].spec_mtp.?.has_tail);
+
+    var tokens_b: [600]u32 = undefined;
+    for (&tokens_b, 0..) |*t, i| t.* = @intCast(i + 20_000);
+    _ = try tier.appendCommitWithSpec(
+        cache.entries,
+        cache.step,
+        cache.config,
+        &tokens_b,
+        false,
+        &.{},
+        null,
+        null,
+        .{ .entries = mtp.entries, .step = 599, .config = mtp.config, .base_pos = 0 },
+        s,
+    );
+    try testing.expect(!tier.entries.items[1].spec_mtp.?.has_tail);
+
+    var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-spec-tail", 0, 128);
+    defer tier2.deinit();
+
+    const ma = tier2.bestMatch(&tokens_a, false, kv_quant.KVQuantConfig.dense, &.{}).?;
+    var la = tier2.loadSpecSnap(ma.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
+    defer la.snap.deinit();
+    defer if (la.tail_hidden) |h| {
+        _ = mlx.mlx_array_free(h);
+    };
+    const got_tail = la.tail_hidden orelse return error.TestExpectedTailHidden;
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 8 }, mlx.getShape(got_tail));
+    const ptr = mlx.mlx_array_data_float32(got_tail) orelse return error.MlxArrayDataNull;
+    try testing.expectEqualSlices(f32, &tail_vals, ptr[0..8]);
+
+    const mb = tier2.bestMatch(&tokens_b, false, kv_quant.KVQuantConfig.dense, &.{}).?;
+    var lb = tier2.loadSpecSnap(mb.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
+    defer lb.snap.deinit();
+    try testing.expect(lb.tail_hidden == null);
 }
