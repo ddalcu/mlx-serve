@@ -130,7 +130,9 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
     // mid-graph eval, no GPU sync inside the layer loop.
     const pk = try self.allocator.alloc(u16, n * emb_dim);
     defer self.allocator.free(pk);
-    if (ctx.ple_defer) {
+    // A streamed MoE layer evaluates router ids mid-forward (`hostIds`), so the PLE leaf cannot stay zero-filled
+    // until `flushDeferredPle` after the forward: compute it synchronously when `stream_experts` is active.
+    if (ctx.ple_defer and !self.hasStreamedExperts()) {
         if (ctx.ple_pending != null) return error.PlePendingAlreadySet;
         @memset(pk, 0);
         const emb = mlx.mlx_array_new_data(pk.ptr, &shape, 3, .bfloat16);

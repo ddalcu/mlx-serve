@@ -824,6 +824,7 @@ pub fn facts(c: *Config) abi.Parsed {
         .dflash_policy = true,
         .long_ctx = true,
         .moe = c.num_experts > 0,
+        .experts_stream = c.num_experts > 0 and !c.expert_quant,
         .spec_rollback = true,
         .images = c.qwen_vision,
         .video = c.qwen_vision,

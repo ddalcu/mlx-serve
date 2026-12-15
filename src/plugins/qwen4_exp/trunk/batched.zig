@@ -103,7 +103,7 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         .vision_embeddings = null,
         .batch_slots = ctxs,
         .batch_rope_offsets = rope_offset_arr,
-        .ple_defer = true,
+        .ple_defer = !self.hasStreamedExperts(),
     };
     // A verify's captures live on the merged entries until split below.
     defer if (capture_ssm) {
