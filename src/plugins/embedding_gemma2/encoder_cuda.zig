@@ -12,8 +12,9 @@ var geglu_kernel: ?mlx.mlx_fast_cuda_kernel = null;
 var residual_kernel: ?mlx.mlx_fast_cuda_kernel = null;
 var rope_kernel: ?mlx.mlx_fast_cuda_kernel = null;
 
+// Blackwell sm_12x: the RTX 5060 Ti (sm_120) gains as GB10 (sm_121) does, +11% at 64x243 tokens with bit-equal vectors.
 pub fn supported(s: mlx.mlx_stream) bool {
-    return mlx.cudaAvailable() and mlx.streamOnGpuDevice(s) and mlx.cudaComputeCapability(.major) == 12 and mlx.cudaComputeCapability(.minor) == 1;
+    return mlx.cudaAvailable() and mlx.streamOnGpuDevice(s) and mlx.cudaComputeCapability(.major) == 12;
 }
 
 // On short batches MLX's own norms are faster, including the separate adds and rotations.
