@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Cloudflare Clef-2 serves decisions.** `POST /v1/decisions` runs the released BF16 pack (text and images) on the Qwen4 MoE trunk; Clef-1 is unchanged.
 - **A GLP control vector steers Qwen4 at launch (`--glp`) or from Model Settings.** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — Model Settings keeps one vector per model, `--glp-alpha` sets the launch strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
 - **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
 
