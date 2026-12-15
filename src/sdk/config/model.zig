@@ -1554,6 +1554,16 @@ pub const ModelConfig = struct {
         // DeepSeek-V4.1: a query scores its window and its index picks, never the prompt.
         if (self.isDsv41()) return 0;
         if (self.isMla()) return self.mlaQkHeadDim();
+        if (self.global_head_dim > self.head_dim) {
+            // Do not promote an unfused sliding width (e.g. 192) onto fused 256 and hide its score scratch.
+            const hides_unfused = self.global_head_dim == 256 and self.head_dim > 128;
+            if (!hides_unfused) {
+                if (self.num_hidden_layers == 0) return self.global_head_dim;
+                for (0..self.num_hidden_layers) |i| {
+                    if (self.isGlobalLayer(@intCast(i))) return self.global_head_dim;
+                }
+            }
+        }
         return self.head_dim;
     }
 

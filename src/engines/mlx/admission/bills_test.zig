@@ -1775,3 +1775,34 @@ test "retainedSsmCheckpointBytes: zero when both RAM and disk prefix caching are
     try t.expectEqual(@as(u64, 0), retainedSsmCheckpointBytes(&cfg, 8200, 8169, 4096));
     try t.expectEqual(cfg.ssmCheckpointBytes(), retainedSsmCheckpointBytes(&cfg, 8200, 8168, 4096));
 }
+
+test "prefillScoreHeadDim: dual-head-dim global layers (Gemma 4 HD512) bill unfused score scratch" {
+    const t = std.testing;
+    var g4: model_mod.ModelConfig = .{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .num_global_key_value_heads = 2,
+        .head_dim = 256,
+        .global_head_dim = 512,
+        .hidden_size = 2816,
+        .intermediate_size = 2112,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+    };
+    try t.expectEqual(@as(u32, 512), g4.prefillScoreHeadDim());
+    try t.expect(!transformer_mod.prefillHeadDimFused(@intCast(g4.prefillScoreHeadDim())));
+    const seq: u64 = 131_072;
+    const chunk: u64 = 512;
+    const with_hd512 = prefillMemoryNeeded(seq, g4.num_attention_heads, g4.num_key_value_heads, g4.kvBytesPerToken(), g4.head_dim, g4.prefillScoreHeadDim(), g4.hidden_size, prefillFfnWidth(&g4), 16, chunk, g4.prefillAttnKeys(seq), prefillStreamBytesPerToken(&g4), prefillDequantWeightBytes(&g4), .{});
+    const if_hd256 = prefillMemoryNeeded(seq, g4.num_attention_heads, g4.num_key_value_heads, g4.kvBytesPerToken(), g4.head_dim, 256, g4.hidden_size, prefillFfnWidth(&g4), 16, chunk, g4.prefillAttnKeys(seq), prefillStreamBytesPerToken(&g4), prefillDequantWeightBytes(&g4), .{});
+    const expected_scores: u64 = @as(u64, g4.num_attention_heads) * chunk * seq * 2;
+    try t.expectEqual(expected_scores * 5 / 4, with_hd512 - if_hd256);
+
+    // An all-sliding config with no global layers stays at its sliding head_dim.
+    g4.has_explicit_layer_types = true;
+    g4.layer_is_global = @splat(false);
+    try t.expectEqual(@as(u32, 256), g4.prefillScoreHeadDim());
+}
