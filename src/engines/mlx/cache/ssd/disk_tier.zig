@@ -2547,8 +2547,14 @@ pub const DiskTier = struct {
         const affine = sc.config.scheme != .off;
         for (sc.entries, 0..) |*entry, li| {
             if (!entry.initialized) continue;
-            try self.insertSpecSlice(map, prefix, li, "k", entry.keys, limit, s);
-            try self.insertSpecSlice(map, prefix, li, "v", entry.values, limit, s);
+            if (entry.prefix_len > 0) {
+                const pl: u32 = @intCast(entry.prefix_len);
+                try self.insertSpecSplitSlice(map, prefix, li, "k", entry.prefix_keys, entry.keys, pl, limit, s);
+                try self.insertSpecSplitSlice(map, prefix, li, "v", entry.prefix_values, entry.values, pl, limit, s);
+            } else {
+                try self.insertSpecSlice(map, prefix, li, "k", entry.keys, limit, s);
+                try self.insertSpecSlice(map, prefix, li, "v", entry.values, limit, s);
+            }
             if (affine) {
                 try self.insertSpecSlice(map, prefix, li, "ks", entry.keys_scales, limit, s);
                 try self.insertSpecSlice(map, prefix, li, "kb", entry.keys_biases, limit, s);
@@ -2604,6 +2610,42 @@ pub const DiskTier = struct {
         const key = try std.fmt.allocPrint(self.allocator, "{s}{s}\x00", .{ prefix, kind });
         defer self.allocator.free(key);
         try mlx.check(mlx.mlx_map_string_to_array_insert(map, @ptrCast(key.ptr), arr));
+    }
+
+    fn insertSpecSplitSlice(
+        self: *DiskTier,
+        map: mlx.mlx_map_string_to_array,
+        prefix: []const u8,
+        layer: usize,
+        kind: []const u8,
+        prefix_buf: mlx.mlx_array,
+        tail_buf: mlx.mlx_array,
+        plen: u32,
+        limit: u32,
+        s: mlx.mlx_stream,
+    ) !void {
+        if (limit <= plen) return self.insertSpecSlice(map, prefix, layer, kind, prefix_buf, limit, s);
+        const tail_need: u32 = limit - plen;
+        const psh = mlx.getShape(prefix_buf);
+        const tsh = mlx.getShape(tail_buf);
+        if (psh.len != 4 or tsh.len != 4) return error.DiskCacheBadShape;
+        if (psh[2] < @as(c_int, @intCast(plen)) or tsh[2] < @as(c_int, @intCast(tail_need))) return error.DiskCacheBadShape;
+        const sd = [_]c_int{ 1, 1, 1, 1 };
+        var ps = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ps);
+        var ts = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ts);
+        try mlx.check(mlx.mlx_slice(&ps, prefix_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ psh[0], psh[1], @intCast(plen), psh[3] }, 4, &sd, 4, s));
+        try mlx.check(mlx.mlx_slice(&ts, tail_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ tsh[0], tsh[1], @intCast(tail_need), tsh[3] }, 4, &sd, 4, s));
+        const parts = [_]mlx.mlx_array{ ps, ts };
+        const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var joined = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(joined);
+        try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 2, s));
+        const key = try std.fmt.allocPrint(self.allocator, "{s}{d}.{s}\x00", .{ prefix, layer, kind });
+        defer self.allocator.free(key);
+        try mlx.check(mlx.mlx_map_string_to_array_insert(map, @ptrCast(key.ptr), joined));
     }
 
     fn insertSpecSlice(self: *DiskTier, map: mlx.mlx_map_string_to_array, prefix: []const u8, layer: usize, kind: []const u8, buf: mlx.mlx_array, limit: u32, s: mlx.mlx_stream) !void {
@@ -10431,4 +10473,102 @@ test "DiskTier restoreKvInto: incremental chunk restore stays well below 2x KV p
     // The bar: the destination plus a few chunks, where a full concat holds every chunk at once.
     try testing.expect(dst_bytes >= 38 * 1024 * 1024);
     try testing.expect(peak_delta < dst_bytes + 3 * chunk_bytes);
+}
+
+test "DiskTier: two-segment spec snapshots persist and reload across prefix and tail" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-spec-2seg", 0, 128);
+    defer tier.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 600, 8, 0.0, .float32);
+
+    // Build a two-segment dense MTP cache: 64 rows in prefix_keys + 36 rows in tail keys.
+    var pref = try KVCache.init(testing.allocator, 1);
+    defer pref.deinit();
+    try fillCache(&pref, s, 1, 64, 8, 1.5, .float32);
+    var tail = try KVCache.init(testing.allocator, 1);
+    defer tail.deinit();
+    try fillCache(&tail, s, 1, 36, 8, 50.0, .float32);
+
+    var split = try KVCache.init(testing.allocator, 1);
+    defer split.deinit();
+    try mlx.check(mlx.mlx_array_set(&split.entries[0].prefix_keys, pref.entries[0].keys));
+    try mlx.check(mlx.mlx_array_set(&split.entries[0].prefix_values, pref.entries[0].values));
+    try mlx.check(mlx.mlx_array_set(&split.entries[0].keys, tail.entries[0].keys));
+    try mlx.check(mlx.mlx_array_set(&split.entries[0].values, tail.entries[0].values));
+    split.entries[0].prefix_len = 64;
+    split.entries[0].offset = 100;
+    split.entries[0].initialized = true;
+    split.step = 100;
+
+    var tokens_a: [600]u32 = undefined;
+    for (&tokens_a, 0..) |*t, i| t.* = @intCast(i + 11);
+    _ = try tier.appendCommitWithSpec(
+        cache.entries,
+        cache.step,
+        cache.config,
+        &tokens_a,
+        false,
+        &.{},
+        null,
+        null,
+        .{ .entries = split.entries, .step = 100, .config = split.config, .base_pos = 0 },
+        s,
+    );
+    try testing.expect(tier.entries.items[0].spec_bytes > 0);
+
+    // Prefix-only slice (limit <= prefix_len) must also round-trip cleanly.
+    var tokens_b: [600]u32 = undefined;
+    for (&tokens_b, 0..) |*t, i| t.* = @intCast(i + 10_000);
+    _ = try tier.appendCommitWithSpec(
+        cache.entries,
+        cache.step,
+        cache.config,
+        &tokens_b,
+        false,
+        &.{},
+        null,
+        null,
+        .{ .entries = split.entries, .step = 48, .config = split.config, .base_pos = 0 },
+        s,
+    );
+    try testing.expect(tier.entries.items[1].spec_bytes > 0);
+
+    var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-spec-2seg", 0, 128);
+    defer tier2.deinit();
+
+    const ma = tier2.bestMatch(&tokens_a, false, kv_quant.KVQuantConfig.dense, &.{}).?;
+    var la = tier2.loadSpecSnap(ma.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
+    try testing.expectEqual(@as(usize, 100), la.snap.step);
+    var got_a = try KVCache.init(testing.allocator, 1);
+    defer got_a.deinit();
+    try got_a.restore(&la.snap);
+    la.snap.deinit();
+    for ([_]u32{ 0, 63 }) |pos| {
+        try testing.expectEqual(try cacheValueAt(&pref, 0, pos, 3, s), try cacheValueAt(&got_a, 0, pos, 3, s));
+        try testing.expectEqual(try cacheBufValueAt(&pref, 0, pos, 3, s, true), try cacheBufValueAt(&got_a, 0, pos, 3, s, true));
+    }
+    for ([_]u32{ 0, 35 }) |tpos| {
+        try testing.expectEqual(try cacheValueAt(&tail, 0, tpos, 5, s), try cacheValueAt(&got_a, 0, 64 + tpos, 5, s));
+        try testing.expectEqual(try cacheBufValueAt(&tail, 0, tpos, 5, s, true), try cacheBufValueAt(&got_a, 0, 64 + tpos, 5, s, true));
+    }
+
+    const mb = tier2.bestMatch(&tokens_b, false, kv_quant.KVQuantConfig.dense, &.{}).?;
+    var lb = tier2.loadSpecSnap(mb.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
+    try testing.expectEqual(@as(usize, 48), lb.snap.step);
+    var got_b = try KVCache.init(testing.allocator, 1);
+    defer got_b.deinit();
+    try got_b.restore(&lb.snap);
+    lb.snap.deinit();
+    try testing.expectEqual(try cacheValueAt(&pref, 0, 47, 2, s), try cacheValueAt(&got_b, 0, 47, 2, s));
+    try testing.expectEqual(try cacheBufValueAt(&pref, 0, 47, 2, s, true), try cacheBufValueAt(&got_b, 0, 47, 2, s, true));
 }
