@@ -160,10 +160,14 @@ pub fn percentDecoded(buf: []u8, v: []const u8) ?[]const u8 {
 pub fn parseModelFromRequest(body: []const u8, content_type: []const u8) ?[]const u8 {
     if (multipart.boundaryFromContentType(content_type)) |boundary| {
         var it = multipart.Iterator.init(body, boundary) catch return null;
+        // A form that carries its JSON body as a `request` part (`/v1/systemone/image`) names it there, unless a
+        // `model` part does.
+        var in_request: ?[]const u8 = null;
         while (it.next()) |part| {
             if (std.mem.eql(u8, part.name, "model") and part.data.len > 0) return part.data;
+            if (std.mem.eql(u8, part.name, "request")) in_request = parseModelFromBody(part.data);
         }
-        return null;
+        return in_request;
     }
     return parseModelFromBody(body);
 }
@@ -284,6 +288,20 @@ test "parseModelFromRequest reads the model out of a multipart form, not just JS
     // A multipart content-type with a JSON body (or a truncated form) degrades
     // to "no id" rather than misreading one.
     try std.testing.expect(parseModelFromRequest("{\"model\":\"m1\"}", ct) == null);
+}
+
+test "parseModelFromRequest: a form's JSON `request` part names the model; a `model` part wins wherever it sits" {
+    // `/v1/systemone/image` carries the decision body as a part; dispatch must read the model there.
+    const ct = "multipart/form-data; boundary=b";
+    const request = "--b\r\nContent-Disposition: form-data; name=\"request\"\r\n\r\n{\"model\":\"jev-latest\",\"state\":\"s\"}\r\n";
+    const image = "--b\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n";
+    const model = "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm2\r\n";
+    const end = "--b--\r\n";
+    try testing.expectEqualStrings("jev-latest", parseModelFromRequest(image ++ request ++ end, ct).?);
+    try testing.expectEqualStrings("m2", parseModelFromRequest(request ++ model ++ end, ct).?);
+    try testing.expectEqualStrings("m2", parseModelFromRequest(model ++ request ++ end, ct).?);
+    const no_model = "--b\r\nContent-Disposition: form-data; name=\"request\"\r\n\r\n{\"state\":\"s\"}\r\n";
+    try testing.expect(parseModelFromRequest(no_model ++ image ++ end, ct) == null);
 }
 
 test "queryModel: GET /props?model=<id> routes to that model, percent-decoded" {

@@ -343,9 +343,28 @@ pub fn forwardQwen4VerifyRows(
 /// mixer and the n-gram PLE over its own row and state. `out_logits[i]` is row i's last-token `[1, 1, V]`; a ctx's
 /// `capture_hidden` / `capture_hidden_all` are filled as the solo forward fills them.
 pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array) !void {
+    const logits = try forwardQwen4PrefillRowsLogits(self, token_rows, ctxs, null);
+    defer _ = mlx.mlx_array_free(logits);
+    const vocab = mlx.getShape(logits)[2];
+    var done: usize = 0;
+    errdefer for (out_logits[0..done]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (0..token_rows.len) |i| {
+        const r: c_int = @intCast(i);
+        out_logits[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        done += 1;
+    }
+}
+
+/// `forwardQwen4PrefillRows`' head as one array: `[1, n, V]`, row i at row i's last token, or `[1, n, K]` over the
+/// head rows `cand_ids` names (`lmHeadProjectRows`). The caller owns it.
+pub fn forwardQwen4PrefillRowsLogits(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, cand_ids: ?[]const u32) !mlx.mlx_array {
     const cfg = &self.config;
     const ml = self.moe_layers;
     const n = token_rows.len;
+    if (n == 0 or n > MAX_BATCH_ROWS or ctxs.len != n) return error.BatchTooWide;
     const hc: c_int = @intCast(cfg.hc_count);
     var seqs: [MAX_BATCH_ROWS]c_int = undefined;
     var starts: [MAX_BATCH_ROWS]c_int = undefined;
@@ -540,19 +559,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     const mix = try self.hcReadPending(&lasts, &self.qwen4_mixer, 1, @intCast(n), &no_pending);
     if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
     defer _ = mlx.mlx_array_free(mix.mixed);
-    const logits = try self.lmHeadProject(mix.mixed);
-    defer _ = mlx.mlx_array_free(logits);
-    const vocab = mlx.getShape(logits)[2];
-    var done: usize = 0;
-    errdefer for (out_logits[0..done]) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    for (0..n) |i| {
-        const r: c_int = @intCast(i);
-        out_logits[i] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
-        done += 1;
-    }
+    return if (cand_ids) |ids| self.lmHeadProjectRows(mix.mixed, ids) else self.lmHeadProject(mix.mixed);
 }
 
 const CadenceAction = enum { skip, submit, wait };

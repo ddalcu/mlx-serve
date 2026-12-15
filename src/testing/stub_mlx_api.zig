@@ -169,6 +169,11 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
+    .decision_score = struct {
+        fn call(_: *LoadedModel, _: []const u32, _: []const []const u32, _: []const u32, _: []f32, _: ?*const host_mlx.DecisionVision, _: *u64) host_mlx.Err {
+            unreached();
+        }
+    }.call,
     .compute_embeddings = struct {
         fn call(_: *Scheduler, _: *requests.EmbedRequest, _: *[][]f32) host_mlx.Err {
             unreached();

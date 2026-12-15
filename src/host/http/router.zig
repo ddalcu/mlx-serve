@@ -42,6 +42,8 @@ const handleLoadModelStrict = @import("../api/models.zig").handleLoadModelStrict
 const handleTranscriptions = @import("../api/audio.zig").handleTranscriptions;
 const handleSpeech = @import("../api/audio.zig").handleSpeech;
 const handleGen = @import("../media_jobs/http.zig").handleGen;
+const handleDecision = @import("../media_jobs/http.zig").handleDecision;
+const handleDecisionImage = @import("../media_jobs/http.zig").handleDecisionImage;
 const handleUnloadModelStrict = @import("../api/models.zig").handleUnloadModelStrict;
 const handleProps = @import("../api/props.zig").handleProps;
 const handlePropsNoModel = @import("../api/props.zig").handlePropsNoModel;
@@ -119,6 +121,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/launch",
     "/metrics",
     "/metrics.json",
+    "/predict",
     "/props",
     "/tokenize",
     "/v1/3d/generations",
@@ -132,6 +135,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/completions",
     "/v1/decisions",
     "/v1/systemone",
+    "/v1/systemone/image",
     "/v1/embeddings",
     "/v1/images/edits",
     "/v1/images/generations",
@@ -178,23 +182,22 @@ pub const max_media_request_bytes: usize = 512 * 1024 * 1024;
 /// A coding agent keeps its screenshots in the history, as base64: chat takes what media takes.
 pub const max_request_bytes: usize = max_media_request_bytes;
 
-/// A decision prompt keeps at most `max_len` state tokens, so a larger body only
-/// buys tokenizer work on the inference thread.
-pub const max_decision_request_bytes: usize = 4 * 1024 * 1024;
+/// A decision body is a small text prompt plus at most 16 images, as base64 or form files.
+pub const max_decision_request_bytes: usize = 64 * 1024 * 1024;
 pub const max_cache_transfer_body_bytes: usize = 4 * 1024 * 1024 * 1024;
 pub const max_cache_export_bytes: usize = max_cache_transfer_body_bytes;
 
 /// Per-route request-body cap. Media bodies are base64 payloads — a single
 /// ref2va reference video is ~100 MB of JPEG frames, three plus full-res
 /// reference images approach 500 MB (issue #151) — and a vision agent's chat
-/// history carries its screenshots the same way. Only a decision prompt is small.
+/// history carries its screenshots the same way. A decision body is capped lower.
 pub fn maxRequestBytesFor(target: []const u8) usize {
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
     if (isRoute(path, "/v1/cache/import")) return max_cache_transfer_body_bytes + 16 * 1024;
     if (cache_rdma.isRdmaPath(path)) return 1024 * 1024;
     for ([_][]const u8{ "/v1/images/", "/v1/video/", "/v1/audio/", "/v1/3d/" }) |p|
         if (std.mem.startsWith(u8, path, p)) return max_media_request_bytes;
-    if (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone")) return max_decision_request_bytes;
+    if (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone") or isRoute(path, "/predict") or isRoute(path, "/v1/systemone/image")) return max_decision_request_bytes;
     return max_request_bytes;
 }
 
@@ -800,10 +803,14 @@ pub fn handleConnection(
         // A language model that speaks (LFM3-Audio) answers here itself; media TTS backends go through the gen path.
         const speaks = if (lm.config) |c| c.speech() != null else false;
         if (speaks) try handleSpeech(allocator, stream, body, lm) else try handleGen(allocator, stream, body, lm, .speech);
-    } else if (std.mem.eql(u8, method, "POST") and (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone"))) {
+    } else if (std.mem.eql(u8, method, "POST") and (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone") or isRoute(path, "/predict"))) {
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
-        try handleGen(allocator, stream, body, lm, .decisions);
+        try handleDecision(allocator, stream, body, lm, if (isRoute(path, "/predict")) .predict else .decisions);
+    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/systemone/image")) {
+        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
+        const ct = findHeaderValue(request[0..header_end], "content-type") orelse "";
+        try handleDecisionImage(allocator, stream, request[header_end + 4 .. total_read], ct, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/music-generations")) {
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
@@ -1101,6 +1108,8 @@ test "request body cap is per route: media bodies are base64 frame payloads" {
         try std.testing.expectEqual(max_request_bytes, maxRequestBytesFor(p));
     try std.testing.expectEqual(max_decision_request_bytes, maxRequestBytesFor("/v1/decisions"));
     try std.testing.expectEqual(max_decision_request_bytes, maxRequestBytesFor("/v1/decisions?x=1"));
+    try std.testing.expectEqual(max_decision_request_bytes, maxRequestBytesFor("/predict"));
+    try std.testing.expectEqual(max_decision_request_bytes, maxRequestBytesFor("/v1/systemone/image"));
 }
 
 test "the chat body cap admits an agent session that keeps its screenshots" {
@@ -1535,6 +1544,7 @@ test {
     _ = @import("../api/cache_rdma.zig");
     _ = @import("../api/chat_stream.zig");
     _ = @import("../api/completions.zig");
+    _ = @import("../api/decisions.zig");
     _ = @import("../api/embeddings.zig");
     _ = @import("../api/format.zig");
     _ = @import("../api/logprobs.zig");
@@ -1571,6 +1581,7 @@ test {
     _ = @import("../media/prepare.zig");
     _ = @import("../media/request_media.zig");
     _ = @import("../media_jobs/http.zig");
+    _ = @import("../media_jobs/trunk_decisions.zig");
     _ = @import("../registry/memory_ceiling.zig");
     _ = @import("../../mlx/state.zig");
     _ = @import("../../plugins/deepseek_v4/bill.zig");

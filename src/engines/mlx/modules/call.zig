@@ -29,6 +29,8 @@ pub const fns = struct {
     pub const qwen4_row_axis_verify = Trunk.forwardRowAxisVerify;
     pub const qwen4_prefill_rows = Trunk.forwardQwen4PrefillRows;
     pub const qwen4_warmup_spec_verify = Trunk.warmupSpecVerify;
+    // qwen4_exp's decision passes on its own trunk (`/predict`, `/v1/decisions` on the chat model)
+    pub const qwen4_decision_score = @import("../../../plugins/qwen4_exp/decision.zig").score;
 };
 
 const Dsv41Vision = @import("../../../plugins/deepseek_v41/vision.zig").Dsv41Vision;

@@ -118,6 +118,8 @@ pub const Trunk = struct {
     mtp_oqe_affine_trunk: bool = false,
     /// The outside quant plugin claiming the pack: the linears and routed banks it runs (null: none claims it).
     outside: ?*Outside = null,
+    /// Decision passes' prefix snapshots (`decision.zig`).
+    decision_cache: @import("decision.zig").DecisionPrefixCache = .{},
 
     pub var qwen4_trace: ?*mtp.Qwen4Trace = null;
     pub var qsa_engaged_logged: bool = false;
@@ -129,6 +131,7 @@ pub const Trunk = struct {
     pub const forwardQwen4Stream = @import("forward.zig").forwardQwen4Stream;
     pub const forwardQwen4VerifyRows = @import("forward.zig").forwardQwen4VerifyRows;
     pub const forwardQwen4PrefillRows = @import("forward.zig").forwardQwen4PrefillRows;
+    pub const forwardQwen4PrefillRowsLogits = @import("forward.zig").forwardQwen4PrefillRowsLogits;
     pub const forwardQwen4With = @import("forward.zig").forwardQwen4With;
     pub const QWEN4_DECODE_ASYNC_LADDER_DEFAULT = @import("forward.zig").QWEN4_DECODE_ASYNC_LADDER_DEFAULT;
     pub const qwen4VerifyRowsEligible = @import("forward.zig").qwen4VerifyRowsEligible;
@@ -235,6 +238,7 @@ pub const Trunk = struct {
     // trunk/linear.zig
     pub const qmatmul = @import("trunk/linear.zig").qmatmul;
     pub const lmHeadProject = @import("trunk/linear.zig").lmHeadProject;
+    pub const lmHeadProjectRows = @import("trunk/linear.zig").lmHeadProjectRows;
     pub const quantParamsHinted = @import("trunk/linear.zig").quantParamsHinted;
     pub const mtpProjectionRows = @import("trunk/linear.zig").mtpProjectionRows;
     pub const verifyFeatureEnabled = @import("trunk/linear.zig").verifyFeatureEnabled;
@@ -387,6 +391,7 @@ pub const Trunk = struct {
     }
 
     pub fn deinit(self: *Trunk) void {
+        self.decision_cache.deinit(self);
         self.w8a8.deinit(self.allocator);
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));

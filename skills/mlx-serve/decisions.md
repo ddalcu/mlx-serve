@@ -59,6 +59,28 @@ Two families share this endpoint (also available as `POST /v1/systemone`):
   limit is 16,384 tokens: the state is truncated by default, preserving the
   schema. Set `truncate: false` to reject an oversized state instead.
 
+## Images
+
+- `images`: up to 16 base64 strings or `data:image/...;base64,` URLs, at the
+  top level of the body. Remote URLs are a 400; they are never fetched.
+- A Qwen4 chat model with its vision tower loaded also answers decisions on its
+  own weights, and takes `images` in every request shape. In the OpenAI shape
+  (`questions` an array, `input` an array of items), an `input_image` part
+  (`{"type": "input_image", "image_url": "data:image/png;base64,..."}`) in a
+  message's `content` or a tool output's `output` adds its image too; the
+  transcript marks it `[image N]`, N counting the top-level `images` first. A
+  question's `instructions` cannot carry an image: every question sees them all.
+- `POST /v1/systemone/image` takes the same decision as `multipart/form-data`:
+  the JSON body in a `request` part and the pictures as `image` file parts (up to
+  16, in form order), so a browser can send a canvas blob without base64:
+
+```js
+const form = new FormData();
+form.append("request", JSON.stringify({ model, state, questions }));
+form.append("image", await canvas.convertToBlob(), "board.png");
+const answer = await (await fetch(`${BASE}/v1/systemone/image`, { method: "POST", body: form })).json();
+```
+
 ## Response
 
 ```json

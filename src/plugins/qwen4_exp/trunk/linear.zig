@@ -8,6 +8,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const fp8_rows = @import("../../../sdk/quant/fp8_rows.zig");
+const fp8_block128 = @import("../../../sdk/quant/fp8_block128.zig");
 const mlx_gguf = @import("../../../sdk/quant/gguf/root.zig");
 const decode_attn_quant = @import("../../../sdk/blocks/attention/decode_attn_quant.zig");
 const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
@@ -59,6 +60,69 @@ pub inline fn lmHeadProject(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array
         return result;
     }
     return self.qmatmul(x, self.lm_head_w, self.lm_head_s, self.lm_head_b);
+}
+
+/// The head over the vocabulary rows `cand_ids` names, in that order: `x [..., hidden]` -> `[..., cand_ids.len]`.
+/// A layout whose rows cannot be gathered runs the whole head and takes the columns. A quantized head's params are
+/// read off the resident weight first: the bits cache keys a scales handle, and a gathered one is transient.
+pub fn lmHeadProjectRows(self: *const Trunk, x: mlx.mlx_array, cand_ids: []const u32) !mlx.mlx_array {
+    if (cand_ids.len == 0) return error.NoCandidateRows;
+    for (cand_ids) |id| if (id >= self.config.vocab_size) return error.CandidatePastVocab;
+    const w = self.lm_head_w;
+    const sc = self.lm_head_s;
+    const bi = self.lm_head_b;
+    const idx = mlx.mlx_array_new_data(cand_ids.ptr, &[_]c_int{@intCast(cand_ids.len)}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(idx);
+    const gguf = mlx_gguf.kernels.infoOf(w, sc);
+    const qp = if (sc.ctx != null and gguf == null) self.quantParamsHinted(w, sc, lastDim(x)) else null;
+    const whole = self.outsideLinear(w) != null or fp8_rows.isRowScaledFp8(w, sc) or fp8_block128.isBlockScaled(w, sc) or
+        (if (gguf) |g| g.tiled != null else false) or (if (qp) |p| p.mode == .gguf or (p.mode == .affine and bi.ctx == null) else false);
+    if (whole) {
+        const full = try self.lmHeadProject(x);
+        defer _ = mlx.mlx_array_free(full);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_take_axis(&out, full, idx, @intCast(mlx.getShape(full).len - 1), self.s));
+        return out;
+    }
+    var sub_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sub_w);
+    try mlx.check(mlx.mlx_take_axis(&sub_w, w, idx, 0, self.s));
+    // The gathered rows as `[K, hidden]` in the activation dtype (a dense head's rows as they are).
+    var dense: mlx.mlx_array = .{ .ctx = null };
+    defer if (dense.ctx != null) {
+        _ = mlx.mlx_array_free(dense);
+    };
+    if (gguf) |g| {
+        dense = try mlx_gguf.kernels.dequantize(g.ty, sub_w, mlx.mlx_array_dtype(x), self.s);
+    } else if (qp) |p| {
+        var sub_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sub_s);
+        try mlx.check(mlx.mlx_take_axis(&sub_s, sc, idx, 0, self.s));
+        // Bias-less modes (nvfp4/mxfp4/mxfp8) carry no biases to gather.
+        var sub_b = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sub_b);
+        if (bi.ctx != null) try mlx.check(mlx.mlx_take_axis(&sub_b, bi, idx, 0, self.s));
+        const b_arg: mlx.mlx_array = if (bi.ctx != null) sub_b else .{ .ctx = null };
+        const gs = mlx.mlx_optional_int.some(@intCast(p.group_size));
+        const bits = mlx.mlx_optional_int.some(@intCast(p.bits));
+        // Past a few hundred rows the quantized matmul reads fewer bytes than a dense copy of them; a decision's
+        // 255 codes (510 rows, 2 MiB dense at hidden 2048) stay dense.
+        if (cand_ids.len > 256) {
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_quantized_matmul(&out, x, sub_w, sub_s, b_arg, true, gs, bits, p.mode.cstr(), self.s));
+            return out;
+        }
+        dense = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_dequantize(&dense, sub_w, sub_s, b_arg, gs, bits, p.mode.cstr(), .{ .ctx = null }, .{ .value = mlx.mlx_array_dtype(x), .has_value = true }, self.s));
+    }
+    const wt = try transposeBf16Weight(if (dense.ctx != null) dense else sub_w, self.s);
+    defer _ = mlx.mlx_array_free(wt);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_matmul(&out, x, wt, self.s));
+    return out;
 }
 
 /// Per-weight (bits, group_size, mode), cached by the scales array; `in_dim` pins an override's geometry.

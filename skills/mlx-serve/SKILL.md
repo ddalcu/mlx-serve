@@ -40,7 +40,7 @@ Each row has `id` (like `org/name`), `capabilities`, `state` (`ready`,
 | `transcription` | `POST /v1/audio/transcriptions` (speech to text, word times, subtitles) | media.md |
 | `video` | `POST /v1/video/generations` | media.md |
 | `3d` | `POST /v1/3d/generations` | media.md |
-| `decisions` | `POST /v1/decisions`, `POST /v1/systemone` | decisions.md |
+| `decisions` | `POST /v1/decisions`, `POST /v1/systemone`, `POST /v1/systemone/image` (multipart) | decisions.md |
 
 Read the linked file (next to this one) before writing client code for that
 endpoint. If no model has the capability the user needs, say so and tell them to

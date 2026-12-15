@@ -83,7 +83,8 @@ fn piecesOf(item: MediaItem) usize {
     return if (item == .image) item.image.len else 1;
 }
 
-fn pieceKey(piece: scheduler_mod.VisionItem) u64 {
+/// The encoder cache's key for one piece (`EmbeddingCache`): every caller keys a piece alike, so they share its rows.
+pub fn pieceKey(piece: scheduler_mod.VisionItem) u64 {
     var h = std.hash.Wyhash.init(@backingInt(std.meta.activeTag(piece)));
     switch (piece) {
         .image => |im| {

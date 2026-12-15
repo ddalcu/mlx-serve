@@ -695,6 +695,7 @@ test {
     _ = @import("cost_profile.zig");
     _ = @import("trunk.zig");
     _ = @import("outside.zig");
+    _ = @import("decision.zig");
     _ = trunk_load;
 }
 
