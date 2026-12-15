@@ -24,6 +24,14 @@ const shortlistSampleId = @import("../../sampling/spec_sampling.zig").shortlistS
 const shortlistStepProposal = @import("../../sampling/spec_sampling.zig").shortlistStepProposal;
 
 
+fn reshapeDraftId1d(id: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    defer _ = mlx.mlx_array_free(id);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, id, &[_]c_int{1}, 1, s));
+    return out;
+}
+
 /// Build draft steps [from..to) of `chain` — graph construction only, no
 /// sync; the caller dispatches. Each step's sampled token ([1] lazy
 /// array) feeds the next step's embedding lookup; the MTP post-norm
@@ -133,11 +141,11 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
                 defer sl.deinit();
                 chain.draft_arrs[i] = try shortlistSampleId(sl, self.mtpSamplingDraw(draft_sampling), s);
             } else {
-                chain.draft_arrs[i] = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
+                chain.draft_arrs[i] = try reshapeDraftId1d(try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask), s);
             }
         } else if (use_rerank) {
             const rerank_x = if (step_out.rerank_x.ctx != null) step_out.rerank_x else step_out.hidden_next;
-            chain.draft_arrs[i] = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
+            chain.draft_arrs[i] = try reshapeDraftId1d(try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask), s);
         } else if (chain.q_probs) |slots| {
             const prop = try logitsStepProposal(step_out.logits, self.mtpSamplingDraw(draft_sampling), s);
             slots[i] = prop.q;
@@ -366,7 +374,7 @@ pub fn mtpGroupSampledDrafts(
                 c.draft_arrs[step] = prop.id;
                 slots[step] = prop.q;
                 c.n_qp = step + 1;
-            } else c.draft_arrs[step] = id;
+            } else c.draft_arrs[step] = try reshapeDraftId1d(id, s);
             c.n_drafted = step + 1;
         }
         return;
@@ -400,7 +408,7 @@ pub fn mtpGroupSampledDrafts(
             c.draft_arrs[step] = prop.id;
             slots[step] = prop.q;
             c.n_qp = step + 1;
-        } else c.draft_arrs[step] = try mtp_mod.shortlistArgmax(s, shortlists[row]);
+        } else c.draft_arrs[step] = try reshapeDraftId1d(try mtp_mod.shortlistArgmax(s, shortlists[row]), s);
         c.n_drafted = step + 1;
     }
     if (!batched) {
@@ -674,4 +682,29 @@ test "GroupMask: a shared mask stays one handle, differing rows stack to [N,1,V]
     try mlx.check(mlx.mlx_array_eval(rows));
     const got = mlx.mlx_array_data_int32(rows) orelse return error.MlxArrayDataNull;
     try testing.expectEqualSlices(i32, &.{ 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0 }, got[0..12]);
+}
+
+test "reshapeDraftId1d: greedy-tail argmax draft shares rank [1] with shortlistSampleId for typical concat" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const logits_data = [_]f32{ 0.5, 2.2, 1.8, -0.3 };
+    const cands_data = [_]i32{ 10, 42, 77, 105 };
+    const exact = mlx.mlx_array_new_data(&logits_data, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(exact);
+    const cands = mlx.mlx_array_new_data(&cands_data, &[_]c_int{4}, 1, .int32);
+    defer _ = mlx.mlx_array_free(cands);
+    const sl: mtp_mod.Shortlist = .{ .cands = cands, .exact = exact, .rows = 128 };
+    const d0 = try shortlistSampleId(sl, .{ .temperature = 0.8, .top_p = 0.95, .seed = 1, .draw = 0 }, s);
+    defer _ = mlx.mlx_array_free(d0);
+    const d1 = try reshapeDraftId1d(try mtp_mod.shortlistArgmax(s, sl), s);
+    defer _ = mlx.mlx_array_free(d1);
+    try testing.expectEqualSlices(c_int, &.{1}, mlx.getShape(d0));
+    try testing.expectEqualSlices(c_int, &.{1}, mlx.getShape(d1));
+    const vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ d0, d1 }, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_concatenate_axis(&flat, vec, 0, s));
+    try mlx.check(mlx.mlx_array_eval(flat));
+    try testing.expectEqualSlices(c_int, &.{2}, mlx.getShape(flat));
 }
