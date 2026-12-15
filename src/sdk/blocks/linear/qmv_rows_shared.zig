@@ -17,9 +17,17 @@ const qmvBatchLimit = @import("qmatmul.zig").qmvBatchLimit;
 
 pub const MSV_QMV_SHR_SOURCE = kernelSource("kernels/linear/qmv_rows_shared.metal");
 
-/// The most input rows one call folds; 4 keeps `x_thread` inside the register
-/// budget and matches the Ultra's `use_qmv_mma` gap (rows 2 and 3).
-const ROWS_PER_SLICE: c_int = 4;
+/// Rows folded per slice. Measured on M1 Ultra (metal-xray pick, K=2048
+/// N=6144): the `x_thread[R][vpt]` + `result[R][4]` register arrays halve
+/// threadgroup occupancy by R=4 and spill at R=6+, so only R=2 beats the
+/// per-row path (0.90x at R=2, 1.01x at R=3, 1.13x at R=4, 4.2x at R=6).
+/// Rows 1-3 keep a single slice (R=3 is break-even and saves a dispatch);
+/// rows 4+ fold in R=2 slices. On Ultra the mma gate keeps this kernel at
+/// rows <=3 anyway; the slices matter for mma-uncovered shapes (small n,
+/// n%16!=0, nk<2M) where up to 16 rows arrive.
+fn sliceRows(nrows: c_int) c_int {
+    return if (nrows >= 4) 2 else nrows;
+}
 
 pub var msv_qmv_shr_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const MsvQmvShrCfgKey = struct { nrows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype };
@@ -117,8 +125,8 @@ pub fn msvQmvShared(
         try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ nrows, K }, 2, s));
     }
 
-    const slices = @divTrunc(nrows + ROWS_PER_SLICE - 1, ROWS_PER_SLICE);
-    const r: c_int = @min(nrows, ROWS_PER_SLICE);
+    const r = sliceRows(nrows);
+    const slices = @divTrunc(nrows + r - 1, r);
     const key = MsvQmvShrCfgKey{ .nrows = nrows, .n = Nout, .k = K, .bits = bits, .gs = group_size, .dtype = xd };
     const config = blk: {
         if (msv_qmv_shr_cfgs.get(key)) |hit| break :blk hit[0];
