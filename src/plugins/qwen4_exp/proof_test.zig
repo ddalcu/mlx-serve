@@ -66,6 +66,10 @@ const Twin = struct {
     m: *anyopaque,
 
     fn open(files: []const sdk.fixture.File) !*Twin {
+        return openWithSettings(files, "");
+    }
+
+    fn openWithSettings(files: []const sdk.fixture.File, settings: []const u8) !*Twin {
         const a = testing.allocator;
         const io = testing.io;
         const t = try a.create(Twin);
@@ -87,7 +91,7 @@ const Twin = struct {
         const pd = mem.packDir();
         try testing.expect(q4.table.parse(&pd, .of(files[0].bytes), .{}, null, false, &t.parsed).isOk());
         var why: abi.Verdict = .{};
-        t.m = q4.table.load(&.{ .model_dir = .of(dir), .dir = &pd, .parsed = &t.parsed, .stream = .{ .ctx = mlx.gpuStream().ctx } }, &why) orelse {
+        t.m = q4.table.load(&.{ .model_dir = .of(dir), .dir = &pd, .parsed = &t.parsed, .settings_json = .of(settings), .stream = .{ .ctx = mlx.gpuStream().ctx } }, &why) orelse {
             std.debug.print("load: {s}\n", .{why.why.slice()});
             return error.PluginLoad;
         };
@@ -892,23 +896,67 @@ test "qwen4_exp outside trunk: a whole prompt's axis positions match the engine'
         [_]i32{ 0, 1, 2, 3, 2, 3, 4, 5, 6, 7, 8, 9 };
     const pos = mlx.mlx_array_new_data(&axes, &.{ 3, ids.len }, 2, .int32);
     defer _ = mlx.mlx_array_free(pos);
-    var f: abi.Forward = .{ .mode = .prefill, .rows = ids.len, .tokens = .of(&ids), .logits = .none, .want_hidden = true, .mrope = .{ .ctx = pos.ctx } };
+    var f: abi.Forward = .{ .mode = .prefill, .rows = ids.len, .logits = .none, .want_hidden = true, .mrope = .{ .ctx = pos.ctx } };
     var out: abi.ForwardOut = .{};
     defer q4.table.release_slot.?(t.m, 0);
-    f.rows -= 1;
-    try testing.expect(!q4.table.forward(t.m, &f, &out).isOk());
-    f.rows += 1;
+    const device_ids = mlx.mlx_array_new_data(&ids, &.{ 1, ids.len }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(device_ids);
+    f.ids = .{ .ctx = device_ids.ctx };
+    for ([_]c_int{ ids.len - 1, ids.len + 1 }) |n| {
+        const bad = mlx.mlx_array_new_data(&@as([3 * (ids.len + 1)]i32, @splat(0)), &.{ 3, n }, 2, .int32);
+        defer _ = mlx.mlx_array_free(bad);
+        f.mrope.ctx = bad.ctx;
+        try testing.expectEqual(.unsupported, q4.table.forward(t.m, &f, &out).code);
+    }
+    f.mrope.ctx = pos.ctx;
+    const short = mlx.mlx_array_new_data(&ids, &.{ 1, ids.len - 1 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(short);
+    f.ids.ctx = short.ctx;
+    try testing.expectEqual(.unsupported, q4.table.forward(t.m, &f, &out).code);
+    f.ids.ctx = device_ids.ctx;
     try testing.expect(q4.table.forward(t.m, &f, &out).isOk());
     const got = Array{ .ctx = out.hidden.ctx };
     defer _ = mlx.mlx_array_free(got);
+    const m: *q4.Model = @ptrCast(@alignCast(t.m));
+    try testing.expect(m.trunk.qsa_pooled_rope.stale.load(.acquire));
+    out = .{};
+    try testing.expectEqual(.unsupported, q4.table.forward(t.m, &.{ .mode = .decode, .rows = 1, .tokens = .of(&.{1}), .positions = .of(&.{ids.len}) }, &out).code);
+    try testing.expectEqual(.unsupported, q4.table.forward(t.m, &f, &out).code);
     q4.table.release_slot.?(t.m, 0);
+
     var off: usize = 0;
-    var ctx: ForwardCtx = .{ .cache = undefined, .ssm_entries = null, .moe_seq_offset = &off, .capture_hidden = null, .vision_embeddings = null, .mrope_pos = &axes, .mrope_total = ids.len, .mrope_delta = -2 };
+    var ctx: ForwardCtx = .{ .cache = undefined, .ssm_entries = null, .moe_seq_offset = &off, .capture_hidden = null, .vision_embeddings = null };
     q4.engineCtx().* = &ctx;
     defer q4.engineCtx().* = null;
-    f.mrope = .{};
-    out = .{};
     try testing.expect(q4.table.forward(t.m, &f, &out).isOk());
     defer _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
     try ops.expectBitEqual(got, .{ .ctx = out.hidden.ctx });
+    q4.table.release_slot.?(t.m, 0);
+
+    ctx.mrope_pos = &axes;
+    ctx.mrope_total = ids.len;
+    ctx.mrope_delta = -2;
+    f.mrope = .{};
+    var engine: abi.ForwardOut = .{};
+    try testing.expect(q4.table.forward(t.m, &f, &engine).isOk());
+    defer _ = mlx.mlx_array_free(.{ .ctx = engine.hidden.ctx });
+    try ops.expectBitEqual(got, .{ .ctx = engine.hidden.ctx });
+}
+
+test "qwen4_exp outside trunk: host PLE suppresses only this load's Metal table" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpu = @import("ple_gpu.zig");
+    if (!mlx.metalKernelsAvailable() or mlx.maxRecommendedWorkingSet() <= gpu.HEADROOM) return error.SkipZigTest;
+    const saved = gpu.pleGpu().mode;
+    defer gpu.pleGpu().mode = saved;
+    gpu.pleGpu().mode = .on;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.files(arena.allocator(), 51, .q4);
+    for ([_]bool{ true, false }) |host| {
+        const t = try Twin.openWithSettings(files, if (host) "{\"host_ple\":true}" else "{}");
+        defer t.close();
+        const m: *q4.Model = @ptrCast(@alignCast(t.m));
+        try testing.expectEqual(host, m.trunk.qwen4.?.gpu == null);
+    }
 }

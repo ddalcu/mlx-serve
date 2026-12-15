@@ -608,7 +608,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `capture_layers` | `Span(u32)` | `.{}` | Layers whose hidden rows the forward publishes (DFlash); filled into `ForwardOut.captured`. |
 | `media` | `Array` | `.{}` | Media rows `[1, n, hidden]` to splice at the placeholder ids (`Parsed.placeholder_ids`) in token order, from row `media_offset` on (a chunked prefill resumes there). |
 | `media_offset` | `u32` | `0` |  |
-| `mrope` | `Array` | `.{}` | A prompt chunk's M-RoPE angles, cos and sin stacked `[2, 1, 1, rows, rope_dims]` (built from `Parsed.mrope`); null = 1-D positions, which then carry the slot's M-RoPE delta. For a Qwen4 trunk's single prefill at offset zero, pass the whole prompt's contiguous, host-readable int32 positions `[3, rows]` in `[0, rows)`. |
+| `mrope` | `Array` | `.{}` | A chunk's M-RoPE cos and sin stacked `[2, 1, 1, rows, rope_dims]`, or null for 1-D positions with the slot's delta. A trunk taking whole-prompt axes accepts contiguous host-readable int32 `[3, rows]` values in `[0, rows)` at offset zero (prefill only, release before reuse with `release_slot`). |
 | `cache_ops` | `?*const CacheOps` | `null` | How the forward reads and writes `caches`; null = a forward that keeps no state (an encoder). |
 | `ids` | `Array` | `.{}` | The token ids as a device array `[slots, rows]` (a still-lazy sampled token); when set, `tokens` is empty. |
 | `eval_every` | `u32` | `0` | A wide forward evaluates its residual after every this many layers and after the last (0 = never): the engine's bound on a prompt chunk's transient memory. |

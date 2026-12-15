@@ -170,6 +170,8 @@ test "pack index: only the indexed n-gram region of a relative shard can be page
     try t.expect(validFileName(weights.get(key).?.string));
     try t.expect(!validFileName("../part.safetensors"));
     try t.expect(embeddedTensorName(key));
+    try t.expect(hasEmbeddedShards(weights));
+    try t.expect(!hasEmbeddedShards(try weightMap(a, "{\"weight_map\":{\"lm_head.weight\":\"part.safetensors\"}}")));
     const header = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"" ++ key ++ "\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[4,12]}}", .{});
     const region = try embeddedRegion(header.object, key, 112, 100);
     try t.expectEqual(8, region.end - region.start);

@@ -48,10 +48,10 @@ if (progress.boundary(progress.ctx)) return error.ClientLeft;       // chat runs
   own table: `kit.bases.trunk.Trunk.parseVia(io, a, dir, ctx.host, "{}")` asks `Host.model_claimant` for it, then
   `load` and `forward` (`.bidirectional = true` reads the prompt both ways). Load the tokenizer with `kit.tokenizer`.
   A host older than the member answers `error.HostHasNoModelClaimant`; refuse the load by that name.
-- For a Qwen4 trunk, call the returned table's `load` with `weights = null` so it opens its own paged n-gram table.
+- For a Qwen4 trunk, call the returned table's `load` with `weights = null` to let it load the pack.
   In that load's `settings_json`, `host_ple: true` keeps the table on the host and `int8_prefill: false` declines extra
-  W8A8 banks. Omit both to follow the server settings. For images, pass the full `[3, rows]` position table in
-  `Forward.mrope` on a single prefill at offset zero. Call `release_slot` after each independent prompt.
+  W8A8 banks. Omit both to follow the server settings. For images, pass contiguous host-readable int32 `[3, rows]` axes
+  in `Forward.mrope` at offset zero (prefill only, release before reuse with `release_slot`).
 
 ## Check and try it
 
