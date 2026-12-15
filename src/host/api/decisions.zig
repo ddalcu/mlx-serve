@@ -305,6 +305,16 @@ fn optionLine(p: *Parser, text: []const u8, desc: ?std.json.Value, i: usize) Err
     return std.fmt.allocPrint(p.a, "{s}: {s}", .{ text, d.string });
 }
 
+/// SystemOne criteria value: a string or any structured JSON value serialized via `jsonText`.
+fn criteriaLine(p: *Parser, text: []const u8, desc: ?std.json.Value) Error![]const u8 {
+    const d = desc orelse return text;
+    return switch (d) {
+        .null => text,
+        .string => |s| if (s.len == 0) text else std.fmt.allocPrint(p.a, "{s}: {s}", .{ text, s }),
+        else => std.fmt.allocPrint(p.a, "{s}: {s}", .{ text, try jsonText(p, d) }),
+    };
+}
+
 /// A question's instructions: a string, or content parts (text and JSON; every question sees the request's images).
 fn instructionText(p: *Parser, v: ?std.json.Value, i: usize) Error![]const u8 {
     const x = v orelse return "";
@@ -451,9 +461,9 @@ fn systemOneQuestion(p: *Parser, id: []const u8, v: std.json.Value, i: usize) Er
     switch (kind) {
         .predicate => {
             const c = crit orelse return .{ .qtype = .predicate, .name = id, .instructions = instructions, .options = &YES_NO };
-            if (c != .object) return p.fail("question #{d}: noul \"criteria\" must be an object with \"true\" and \"false\" strings", .{i});
+            if (c != .object) return p.fail("question #{d}: noul \"criteria\" must be an object with \"true\" and \"false\" entries", .{i});
             const options = try p.a.alloc([]const u8, 2);
-            for (options, [_][]const u8{ "true", "false" }, YES_NO) |*line, key, word| line.* = try optionLine(p, word, field(c.object, key), i);
+            for (options, [_][]const u8{ "true", "false" }, YES_NO) |*line, key, word| line.* = try criteriaLine(p, word, field(c.object, key));
             return .{ .qtype = .predicate, .name = id, .instructions = instructions, .options = options };
         },
         .choice => {
@@ -481,7 +491,7 @@ fn systemOneQuestion(p: *Parser, id: []const u8, v: std.json.Value, i: usize) Er
                 }
                 for (values[0..j]) |prev| if (std.mem.eql(u8, prev.text, label)) return p.fail("question #{d}: choice labels must be unique", .{i});
                 val_out.* = .{ .text = label };
-                line.* = try optionLine(p, label, desc, i);
+                line.* = try criteriaLine(p, label, desc);
             }
             return .{ .qtype = .choice, .name = id, .instructions = instructions, .options = options, .values = values };
         },
@@ -492,9 +502,13 @@ fn systemOneQuestion(p: *Parser, id: []const u8, v: std.json.Value, i: usize) Er
             const options = try p.a.alloc([]const u8, c.array.items.len);
             const values = try p.a.alloc(Value, c.array.items.len);
             for (c.array.items, options, values) |x, *line, *val_out| {
-                if (x != .string) return p.fail("question #{d}: score levels must be strings", .{i});
-                line.* = x.string;
-                val_out.* = .{ .text = x.string };
+                const text = switch (x) {
+                    .string => |s| s,
+                    .object, .array => try jsonText(p, x),
+                    else => return p.fail("question #{d}: score levels must be strings, objects or arrays", .{i}),
+                };
+                line.* = text;
+                val_out.* = .{ .text = text };
             }
             return .{ .qtype = .score, .name = id, .instructions = instructions, .options = options, .values = values };
         },
@@ -1238,3 +1252,18 @@ test "decisions response: /predict, OpenAI and SystemOne bodies" {
             "\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}", body);
     }
 }
+
+test "decisions SystemOne: structured object and array criteria values serialize as JSON" {
+    const a = testing.allocator;
+    var r = try parse(a,
+        \\{"state":"fen","questions":{
+        \\ "move":{"type":"choice","instructions":"pick","criteria":{"c8e8":{"uci":"c8e8","san":"Re8"},"a1a2":["rook","quiet"]}},
+        \\ "rank":{"type":"score","instructions":"rate","criteria":[{"tier":1},{"tier":2}]}}}
+    , .decisions);
+    defer r.ok.deinit();
+    try testing.expectEqualStrings("c8e8: {\"uci\": \"c8e8\", \"san\": \"Re8\"}", r.ok.questions[0].options[0]);
+    try testing.expectEqualStrings("a1a2: [\"rook\", \"quiet\"]", r.ok.questions[0].options[1]);
+    try testing.expectEqualStrings("{\"tier\": 1}", r.ok.questions[1].options[0]);
+    try testing.expectEqualStrings("{\"tier\": 2}", r.ok.questions[1].options[1]);
+}
+
