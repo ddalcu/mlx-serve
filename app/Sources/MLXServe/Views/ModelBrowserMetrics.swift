@@ -30,7 +30,10 @@ enum ModelBrowserMetrics {
     /// the header, so the header still reads as the title.
     static let headerOpacity = 0.3
     static let stripeOpacity = 0.12
-    static func isStripedRow(_ index: Int) -> Bool { index % 2 == 1 }
+    /// Which rows of each group carry the tint; every group starts plain.
+    static func stripedRows(groupSizes: [Int]) -> [[Bool]] {
+        groupSizes.map { size in (0..<size).map { $0 % 2 == 1 } }
+    }
 
     /// Two override chips and a "+N" (`ModelOverrideBadges.maxVisible`).
     static let localSettingsWidth: CGFloat = 176

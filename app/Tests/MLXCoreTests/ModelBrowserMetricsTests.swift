@@ -125,11 +125,12 @@ final class ModelBrowserMetricsTests: XCTestCase {
         )
     }
 
-    /// Alternate rows are tinted so a click on the trash lands on the row the eye followed;
-    /// the tint stays lighter than the column header's 0.3 so the header reads as the title.
-    func testEveryOtherListRowIsStripedAndLighterThanTheHeader() {
-        XCTAssertEqual((0..<4).map(ModelBrowserMetrics.isStripedRow), [false, true, false, true])
-        XCTAssertLessThan(ModelBrowserMetrics.stripeOpacity, ModelBrowserMetrics.headerOpacity)
-        XCTAssertGreaterThan(ModelBrowserMetrics.stripeOpacity, 0)
+    /// Every group starts unstriped again, so a group header never sits above a tinted first row.
+    func testStripesRestartInEveryGroup() {
+        XCTAssertEqual(
+            ModelBrowserMetrics.stripedRows(groupSizes: [3, 2, 4]),
+            [[false, true, false], [false, true], [false, true, false, true]]
+        )
+        XCTAssertEqual(ModelBrowserMetrics.stripedRows(groupSizes: [0, 1]), [[], [false]])
     }
 }

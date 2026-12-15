@@ -804,14 +804,15 @@ private struct MyModelsPane: View {
 
             ScrollView {
                 LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    ForEach(groups) { group in
+                    let stripes = ModelBrowserMetrics.stripedRows(groupSizes: groups.map { $0.models.count })
+                    ForEach(Array(groups.enumerated()), id: \.element.id) { groupIndex, group in
                         Section {
                             ForEach(Array(group.models.enumerated()), id: \.element.id) { index, model in
                                 VStack(spacing: 0) {
                                     LocalModelRow(model: model, showsSettings: showsSettings)
                                     Divider().padding(.horizontal, 12)
                                 }
-                                .background(ModelBrowserMetrics.isStripedRow(index)
+                                .background(stripes[groupIndex][index]
                                     ? AnyShapeStyle(.quaternary.opacity(ModelBrowserMetrics.stripeOpacity))
                                     : AnyShapeStyle(.clear))
                             }
